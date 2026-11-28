@@ -153,6 +153,16 @@ const (
 	// durable value to discriminate any repository on, so every live identity
 	// stays suspect. Remedy: archive the sessions that are the project's.
 	classUnattributed
+	// classUnnameable covers a session that can NEVER name its repository:
+	// its materialized row predates af's repository-path recording (the
+	// pre-#1933 off-box shape), so no retry publishes one. A bare
+	// `af sessions` command cannot be the remedy: the CLI scopes a bare
+	// title to the current checkout's project, so it misses this session
+	// or hits a same-titled one (#7957 Codex). The refusal names the TUI's
+	// session list instead — which reaches this session only when af is
+	// scoped to the project the daemon keys it under (#7919 item 6;
+	// naming that project is the #7965 follow-up, #7957 review R3).
+	classUnnameable
 )
 
 // absentRootSuspect is one live session the delete could not clear of
@@ -241,7 +251,22 @@ func classifyRepoIdentities(sets map[string]*liveRepoIdentity, checkoutID string
 		case checkoutID == "":
 			suspect(repoID, set, classUnattributed, "", false)
 		case !set.rootKnown:
-			suspect(repoID, set, classTransient, "it has not named its repository yet", false)
+			// Two shapes, not one: a title with no materialized row behind
+			// it is mid-flight — its root arrives, so retry settles it —
+			// while a row WITH a session id that still names no repository
+			// is a pre-#1933 record and never will name one (#7919 item 6:
+			// "retry the delete" never settles that session).
+			for title, sess := range set.sessions {
+				class, reason := classTransient, "it has not named its repository yet"
+				if sess.sessionID != "" {
+					class, reason = classUnnameable, "its session row predates af's repository paths, so no repository can be named for it"
+				}
+				suspects = append(suspects, absentRootSuspect{
+					title: title, repoID: repoID, root: set.identityRoot,
+					worktreePath: sess.worktreePath, sessionID: sess.sessionID,
+					unarchivable: sess.unarchivable, class: class, reason: reason,
+				})
+			}
 		default:
 			verdict := awaitRootBelonging(set.identityRoot, checkoutID)
 			switch {
@@ -439,10 +464,15 @@ func probeRootBelonging(root, checkoutID string) rootBelongingVerdict {
 		// and its bare shape both answered absent — cannot be the clone a
 		// pre-#3358 identity rooted here would mean, so whatever sits under
 		// an agent-factory name inside it cannot be the row's marker and
-		// never makes this root unproven (#7914 review). A child af cannot
-		// describe — an unreadable one included — stays in the sweep: it
-		// could still be a bare clone holding the row's marker, and its own
-		// marker-directory read decides.
+		// never makes this root unproven (#7914 review). Every other child
+		// stays in the sweep whatever it looks like: a child's current
+		// owner uid and mode cannot prove af never wrote a marker into it —
+		// chown, chmod, a group change or a uid-shifting restore all
+		// postdate af's write — so an indescribable or unreadable child is
+		// UNPROVEN, never exempted (#7919 item 4's skip was removed in
+		// #7957 review R2: nothing but af-written evidence that survives a
+		// later permission change could exempt one). Its marker-directory
+		// read below decides.
 		if childPlainDir(childDir) {
 			continue
 		}
@@ -453,7 +483,11 @@ func probeRootBelonging(root, checkoutID string) rootBelongingVerdict {
 	for _, dir := range sweep {
 		ids, present, err := config.CheckoutIDsInCommonDir(dir)
 		if err != nil {
-			unproven = err.Error()
+			// The reason names the failing entry's own path: the refusal
+			// must tell the human WHICH directory under the identity root
+			// could not be read, so they can make it readable to the
+			// daemon user or move it out and retry (#7957 review R2).
+			unproven = dir + ": " + err.Error()
 			continue
 		}
 		if !present {
@@ -646,14 +680,27 @@ func identityRootBareShaped(root string) bool {
 }
 
 // absentRootBelongingScan is the absent-recorded-root ownership scan run at
-// target resolution, before any durable write: every live repository identity
-// is cleared, or its sessions are suspects.
-func (m *Manager) absentRootBelongingScan(checkoutID string) *absentRootBelonging {
+// target resolution, before any durable write: every live repository
+// identity the delete would LEAVE live is cleared, or its sessions are
+// suspects. The delete's own identity is excluded on purpose — every
+// session keyed under it is archived or killed by the teardown loop below
+// before the row comes off, so none of them can outlive this delete
+// whatever the scan makes of them. Vetting that identity would refuse the
+// delete over the very sessions it is about to remove (#7957 review R1: an
+// own-identity session belongs to the teardown loop, never the suspect
+// list). The cleared mark carries the same ownership into the
+// post-deregister re-scan: a mid-delete arrival under this identity is the
+// escaped-session check's catch, not an unvetted identity's.
+func (m *Manager) absentRootBelongingScan(checkoutID, ownID string) *absentRootBelonging {
 	m.mu.Lock()
 	sets := m.liveRepoIdentitiesLocked()
 	m.mu.Unlock()
 
+	delete(sets, ownID)
 	cleared, suspects := classifyRepoIdentities(sets, checkoutID)
+	if ownID != "" {
+		cleared[ownID] = struct{}{}
+	}
 	return &absentRootBelonging{checkoutID: checkoutID, cleared: cleared, suspects: suspects}
 }
 
@@ -684,6 +731,20 @@ func suspectRef(s absentRootSuspect) string {
 // or a remote session has no worktree to relocate — archive.go refuses
 // them) gets no command: it must be stopped or removed by the user.
 func suspectRemedy(s absentRootSuspect) string {
+	if s.class == classUnnameable {
+		// No repository can be named for this session — and a bare
+		// `af sessions` command cannot reach it either: the CLI scopes a
+		// bare title to the current checkout's project, so it misses the
+		// session or, worse, hits a same-titled session there (#7957
+		// Codex). The TUI's session list is named instead: it acts on the
+		// selected row by stable id, and it shows this session when af is
+		// scoped to the project the daemon keys it under — naming that
+		// project is the #7965 follow-up (#7957 review R3).
+		if s.unarchivable {
+			return fmt.Sprintf("%s cannot be archived — in-place, root-agent and remote sessions have no worktree archive can relocate — so it must be stopped or removed; the TUI's session list shows it, and acting there resolves the session by its own id rather than its title", suspectRef(s))
+		}
+		return fmt.Sprintf("archive %s from the TUI's session list, where acting on it resolves the session by its own id rather than its title", suspectRef(s))
+	}
 	if s.unarchivable {
 		return fmt.Sprintf("%s cannot be archived — in-place, root-agent and remote sessions have no worktree archive can relocate — so it must be stopped or removed by the user", suspectRef(s))
 	}
@@ -708,7 +769,7 @@ func suspectRemedies(ss []absentRootSuspect) string {
 // resolves THAT class — archiving resolves possibly-owned sessions; retrying
 // resolves the ones af could not finish describing.
 func absentRootBelongingRefusal(repoID, repoPath string, suspects []absentRootSuspect) error {
-	var owners, transients, persistents, unattributed []absentRootSuspect
+	var owners, transients, persistents, unattributed, unnameable []absentRootSuspect
 	for _, s := range suspects {
 		switch s.class {
 		case classOwner:
@@ -717,6 +778,8 @@ func absentRootBelongingRefusal(repoID, repoPath string, suspects []absentRootSu
 			transients = append(transients, s)
 		case classUnattributed:
 			unattributed = append(unattributed, s)
+		case classUnnameable:
+			unnameable = append(unnameable, s)
 		default:
 			persistents = append(persistents, s)
 		}
@@ -773,14 +836,27 @@ func absentRootBelongingRefusal(repoID, repoPath string, suspects []absentRootSu
 			"session(s) %v are live under a repository af cannot describe (%s) — for the ones that are this project's: %s; for the rest, making the repository readable again (restoring it, fixing permissions, or removing the unreadable entry) also clears them",
 			names(persistents), strings.Join(parts, "; "), suspectRemedies(persistents)))
 	}
+	if len(unnameable) > 0 {
+		clauses = append(clauses, fmt.Sprintf(
+			"session(s) %v predate af's repository paths, so no repository can be named to clear them — for the ones that are this project's: %s",
+			names(unnameable), suspectRemedies(unnameable)))
+	}
 	if len(unattributed) > 0 {
 		clauses = append(clauses, fmt.Sprintf(
 			"session(s) %v are live and this record predates checkout ids, so nothing af wrote can clear them — for the ones that are this project's: %s",
 			names(unattributed), suspectRemedies(unattributed)))
 	}
+	// Only a row filed under an invented d- id predates repository
+	// identities; a row that recorded a real RepoID must not be told it
+	// "predates af's repository identities" — the diagnosis names the wrong
+	// era (#7926 review R7).
+	predates := ""
+	if config.IsDerivedRepoID(repoID) {
+		predates = " and the record predates af's repository identities"
+	}
 	return fmt.Errorf(
-		"delete project %s: its recorded root %s is absent and the record predates af's repository identities, so af cannot establish which live sessions it owned — and it could not clear session(s) %v; nothing was changed. %s",
-		repoID, repoPath, titles, strings.Join(clauses, " "),
+		"delete project %s: its recorded root %s is absent%s, so af cannot establish which live sessions it owned — and it could not clear session(s) %v; nothing was changed. %s",
+		repoID, repoPath, predates, titles, strings.Join(clauses, " "),
 	)
 }
 
