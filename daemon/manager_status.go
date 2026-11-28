@@ -455,6 +455,7 @@ func (m *Manager) observeTaskRunWhilePaused(repoID, key string, instance *sessio
 func (m *Manager) RefreshStatuses() {
 	sweepStart := nowFunc()
 	type entry struct {
+		key      string
 		repoID   string
 		instance *session.Instance
 	}
@@ -462,7 +463,7 @@ func (m *Manager) RefreshStatuses() {
 	entries := make([]entry, 0, len(m.instances))
 	for key, inst := range m.instances {
 		repoID, _ := splitDaemonInstanceKey(key)
-		entries = append(entries, entry{repoID: repoID, instance: inst})
+		entries = append(entries, entry{key: key, repoID: repoID, instance: inst})
 	}
 	// Reclaim lifecycle intents whose session is gone, in the same hold that
 	// already has the instance map (#2595).
@@ -486,10 +487,21 @@ func (m *Manager) RefreshStatuses() {
 	probes := make([]worktreeProbeTarget, 0, len(entries))
 	for _, e := range entries {
 		probes = append(probes, worktreeProbeTarget{repoID: e.repoID, instance: e.instance})
+		// Shell-exit evidence also refreshes here: a web-only client takes no
+		// snapshots, so the poll's kick is the only thing that ever looks
+		// (#7944 N3). The pass is once-in-flight and never blocks the loop —
+		// its stamp lands on a later read, and an edge publishes
+		// session.updated itself through the ordered roster channel.
+		inst := e.instance
+		key := e.key
+		inst.KickShellExitProbe(func() {
+			m.publishShellExitEdge(key, inst)
+		})
 	}
 	m.refreshWorktreesMissing(probes)
 
 	m.refreshStatusProbes(probes)
+
 	lastStatusSweepNs.Store(int64(nowFunc().Sub(sweepStart)))
 }
 

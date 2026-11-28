@@ -369,13 +369,14 @@ func (m *Manager) SnapshotWithSkipped(repoID string) ([]session.InstanceData, []
 	}
 	sort.Strings(keys)
 	type snapshotEntry struct {
+		key      string
 		instance *session.Instance
 		pending  session.InstanceData
 	}
 	entries := make([]snapshotEntry, 0, len(keys))
 	for _, key := range keys {
 		if inst := m.instances[key]; inst != nil {
-			entries = append(entries, snapshotEntry{instance: inst})
+			entries = append(entries, snapshotEntry{key: key, instance: inst})
 			continue
 		}
 		if pending, ok := m.pendingCreates[key]; ok {
@@ -389,6 +390,21 @@ func (m *Manager) SnapshotWithSkipped(repoID string) ([]session.InstanceData, []
 	for _, entry := range entries {
 		projected := entry.pending
 		if entry.instance != nil {
+			// Kick the shell-exit refresh — never wait on it. Snapshot latency
+			// must not depend on tmux responsiveness (#7944): exit evidence is
+			// only discovered when something looks, and on a live instance only
+			// a restore or a reader looks, so the probe pass runs in the
+			// background and its stamp lands on the NEXT read. A shell whose
+			// session vanished since the last pass reports exit: null until
+			// then — the truthful "not provably ended" answer, not a guess. A
+			// pass that lands an edge publishes it through the ordered roster
+			// channel, so a live web client sees the stamp within one event
+			// rather than on the next manual poll.
+			inst := entry.instance
+			key := entry.key
+			inst.KickShellExitProbe(func() {
+				m.publishShellExitEdge(key, inst)
+			})
 			// The client payload is a PROJECTION: InstanceData doubles as the
 			// instances.json record, so it carries the daemon-side limit-wall
 			// machinery (raw pane anchors, runtime pins, the retired shadow)

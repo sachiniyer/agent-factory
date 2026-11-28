@@ -1690,6 +1690,13 @@ body[data-project-color] [data-af-theme="dark"] {
   border-bottom-color: transparent;
 }
 
+/* A shell tab whose exit is stamped (#7944) — its tmux session is proven gone:
+ * muted ink, matching the TUI tree row's " · dead" marker. The active-tab
+ * underline survives — it still answers "which pane" — only the name dims. */
+.af-tab-dead {
+  color: var(--af-ink-muted);
+}
+
 /* The tab is a drag source (feat: split tabs): a grab cursor cues that it can be
  * dragged into a pane to split. */
 .af-tab {
