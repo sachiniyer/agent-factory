@@ -573,8 +573,8 @@ never mislabels a newer daemon's observation.
 
 ### Session operation state
 
-Two more `<session>` fields describe an operation in flight rather than an idle
-verdict. Both are **diagnostic**: they report what the daemon is doing to the
+Other `<session>` fields describe an operation in flight rather than an idle
+verdict. They are **diagnostic**: they report what the daemon is doing to the
 row, not a state to filter or branch lifecycle decisions on.
 
 **`in_flight_op`** (integer, omitted when `0`) — the client/executor operation
@@ -598,6 +598,22 @@ fence recognizes as the recorded transaction's retry rather than a new one. The
 object's `to` names the committed target account and `from` the outgoing one
 (omitted for the ambient identity); the rest is recovery bookkeeping —
 conversation carry and delivery evidence — that consumers should treat as
+opaque rather than a vocabulary.
+
+**`off_box_swap_in_flight`** (object, omitted when absent) — the durable
+record of an off-box account swap prepared for sending but with no reconciled
+verdict yet (#7793). The record is written before the request crosses to the
+host, so a daemon restart after the write but before the send still finds the
+field present and reconciles a "never ran" verdict; treat its presence as
+evidence of a durably prepared swap, not proof the request crossed. Like
+`pending_account_swap` it is durable: it survives a daemon restart because the
+unresolved swap does, and its presence is the admission fence — a further
+swap, relaunch, reprovision, recovery, and archive are refused while it
+stays. The fence clears only on a definite verdict from the agent-server (a
+daemon restart re-runs the reconcile before anything binds) or `af sessions
+kill`; no operator verb lifts it yet (#7797). The object's `to` names the
+target account and `from` the outgoing one (omitted for the ambient
+identity); the rest is recovery bookkeeping that consumers should treat as
 opaque rather than a vocabulary.
 
 ### Session warnings
