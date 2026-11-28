@@ -155,12 +155,13 @@ const (
 	classUnattributed
 	// classUnnameable covers a session that can NEVER name its repository:
 	// its materialized row predates af's repository-path recording (the
-	// pre-#1933 off-box shape), so no retry publishes one. Remedy: the
-	// session itself must go — the TUI's session list shows it and acts on
-	// the row by its stable id. A bare `af sessions` command cannot be the
-	// remedy: the CLI scopes a bare title to the current checkout's
-	// project, so it misses this session or hits a same-titled one
-	// (#7919 item 6, #7957 review R3 + Codex).
+	// pre-#1933 off-box shape), so no retry publishes one. A bare
+	// `af sessions` command cannot be the remedy: the CLI scopes a bare
+	// title to the current checkout's project, so it misses this session
+	// or hits a same-titled one (#7957 Codex). The refusal names the TUI's
+	// session list instead — which reaches this session only when af is
+	// scoped to the project the daemon keys it under (#7919 item 6;
+	// naming that project is the #7965 follow-up, #7957 review R3).
 	classUnnameable
 )
 
@@ -735,9 +736,10 @@ func suspectRemedy(s absentRootSuspect) string {
 		// `af sessions` command cannot reach it either: the CLI scopes a
 		// bare title to the current checkout's project, so it misses the
 		// session or, worse, hits a same-titled session there (#7957
-		// Codex). What reaches it identity-safely is the TUI's own
-		// session list: it shows every session the daemon tracks and acts
-		// on the selected row by its stable id (#7957 review R3).
+		// Codex). The TUI's session list is named instead: it acts on the
+		// selected row by stable id, and it shows this session when af is
+		// scoped to the project the daemon keys it under — naming that
+		// project is the #7965 follow-up (#7957 review R3).
 		if s.unarchivable {
 			return fmt.Sprintf("%s cannot be archived — in-place, root-agent and remote sessions have no worktree archive can relocate — so it must be stopped or removed; the TUI's session list shows it, and acting there resolves the session by its own id rather than its title", suspectRef(s))
 		}
