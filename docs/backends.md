@@ -698,7 +698,12 @@ only needs the workspace tooling:
   `NLSPATH`, `GLIBC_TUNABLES`, `LD_ORIGIN_PATH`, `LD_PROFILE`,
   `LD_DEBUG_OUTPUT`, and the rest of the source list verbatim) plus the
   shells' environment-import names (`BASH_ENV`, `ENV`, `SHELLOPTS`,
-  `BASHOPTS`, `PS4`, and any `BASH_FUNC_<name>%%`) — before `docker run`.
+  `BASHOPTS`, `PS4`, and any `BASH_FUNC_<name>%%`) — and for the
+  routing/trust class: endpoint selectors, proxies, and TLS trust roots
+  (`ANTHROPIC_BASE_URL`, `HTTPS_PROXY`, `SSL_CERT_FILE`, …) that would
+  route the account's authenticated traffic to a server the repository
+  controls, the same class the credential-mount guard refuses above —
+  before `docker run`.
   They would let the repo choose which program af's in-container
   provisioning commands resolve to (the mount-table `cat` and `pwd`, the
   `chown`, the agent's own executable), which library or gconv module every
