@@ -53,6 +53,18 @@ var (
 	reapTermWait = 2 * time.Second
 )
 
+// SessionProcessTrees is the deprecated best-effort form of the pane capture.
+//
+// Deprecated: Use CaptureSessionProcessTrees, which also returns the
+// completeness error so a list-panes failure cannot be misread as a
+// proven-empty tree. This wrapper is retained for external Go consumers that
+// imported the previously documented public diagnostic helper; it delegates to
+// CaptureSessionProcessTrees and drops the error as before.
+func SessionProcessTrees(cmdExec cmd.Executor, sanitizedName string) []proctree.Process {
+	procs, _ := CaptureSessionProcessTrees(cmdExec, sanitizedName)
+	return procs
+}
+
 // CaptureSessionProcessTrees is the evidence-bearing form of the pane capture:
 // it returns the process list alongside a completeness error. Ordinary
 // user-driven teardown uses the unexported captureSessionProcessTrees directly
