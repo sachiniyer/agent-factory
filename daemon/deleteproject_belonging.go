@@ -156,9 +156,11 @@ const (
 	// classUnnameable covers a session that can NEVER name its repository:
 	// its materialized row predates af's repository-path recording (the
 	// pre-#1933 off-box shape), so no retry publishes one. Remedy: the
-	// session itself must go — the bare `af sessions archive <title>` or
-	// `af sessions kill <title>` resolves it all-repo where no --repo scope
-	// can be named, and the TUI's own session list shows it (#7919 item 6).
+	// session itself must go — the TUI's session list shows it and acts on
+	// the row by its stable id. A bare `af sessions` command cannot be the
+	// remedy: the CLI scopes a bare title to the current checkout's
+	// project, so it misses this session or hits a same-titled one
+	// (#7919 item 6, #7957 review R3 + Codex).
 	classUnnameable
 )
 
@@ -729,18 +731,17 @@ func suspectRef(s absentRootSuspect) string {
 // them) gets no command: it must be stopped or removed by the user.
 func suspectRemedy(s absentRootSuspect) string {
 	if s.class == classUnnameable {
-		// No repository can be named for this session, so no --repo scope
-		// or project-scoped list can reach it: the web and the TUI's
-		// project rail list a session only under a project, and this one
-		// belongs to none. What DOES reach it is the bare title — the CLI
-		// resolves it across every repository — and the TUI's own session
-		// list, which shows every session the daemon tracks (#7957 review
-		// R3).
+		// No repository can be named for this session — and a bare
+		// `af sessions` command cannot reach it either: the CLI scopes a
+		// bare title to the current checkout's project, so it misses the
+		// session or, worse, hits a same-titled session there (#7957
+		// Codex). What reaches it identity-safely is the TUI's own
+		// session list: it shows every session the daemon tracks and acts
+		// on the selected row by its stable id (#7957 review R3).
 		if s.unarchivable {
-			return fmt.Sprintf("%s cannot be archived — in-place, root-agent and remote sessions have no worktree archive can relocate — so it must be stopped or removed: %s (the TUI's session list shows it too)", suspectRef(s), shellsuggest.PositionalCommand("af", []string{"sessions", "kill"}, s.title))
+			return fmt.Sprintf("%s cannot be archived — in-place, root-agent and remote sessions have no worktree archive can relocate — so it must be stopped or removed; the TUI's session list shows it, and acting there resolves the session by its own id rather than its title", suspectRef(s))
 		}
-		return fmt.Sprintf("archive %s — the bare title resolves it across every repository — run %s (the TUI's session list shows it too)",
-			suspectRef(s), shellsuggest.PositionalCommand("af", []string{"sessions", "archive"}, s.title))
+		return fmt.Sprintf("archive %s from the TUI's session list, where acting on it resolves the session by its own id rather than its title", suspectRef(s))
 	}
 	if s.unarchivable {
 		return fmt.Sprintf("%s cannot be archived — in-place, root-agent and remote sessions have no worktree archive can relocate — so it must be stopped or removed by the user", suspectRef(s))

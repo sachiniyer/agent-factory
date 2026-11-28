@@ -22,6 +22,7 @@ package daemon
 // temp AGENT_FACTORY_HOME, the in-process fake backend, no real daemon.
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -454,9 +455,14 @@ func TestAbsentRootDeleteStillRefusesAnUnreadableChild(t *testing.T) {
 // publishes one — so the refusal must name a surface that actually
 // reaches it. The project-scoped surfaces do not: the web lists a session
 // only under a project, and the TUI's project rail skips a row with no
-// RepoPath. The bare title resolves it across every repository, and the
-// TUI's own session list shows it (#7957 review R3). The test then follows
-// the named remedy and a re-delete proceeds.
+// RepoPath. A bare `af sessions` command cannot be the remedy either —
+// the CLI scopes a bare title to the current checkout's project, missing
+// the session or hitting a same-titled one there (#7957 Codex). The
+// surface that reaches it identity-safely is the TUI's own session list:
+// it shows every session the daemon tracks and acts on the selected row
+// by its stable id (#7957 review R3). The test then follows that surface
+// — the same ID-addressed request the TUI sends — and a re-delete
+// proceeds.
 func TestAbsentRootDeleteNamesASettlingRemedyForAPreRootPathSession(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
 	installOptionsRecordingBackend(t)
@@ -487,6 +493,17 @@ func TestAbsentRootDeleteNamesASettlingRemedyForAPreRootPathSession(t *testing.T
 	inst := runningInstance(t, "offbox-sandbox", "/remote/box-7/workspace", "")
 	inst.PinStorageRepoID(offboxID)
 	inst.SetBackend(fakeRemoteBackend{session.NewFakeBackend()})
+	// Its durable row, filed under the same rid the daemon keys it by:
+	// a materialized session is on disk — its pre-#1933 record just has
+	// no RepoPath — and the remedy's storage delete removes exactly this
+	// row.
+	raw, err := json.Marshal([]session.InstanceData{inst.ToInstanceData()})
+	if err != nil {
+		t.Fatalf("marshal the offbox row: %v", err)
+	}
+	if err := config.SaveRepoInstances(offboxID, raw); err != nil {
+		t.Fatalf("write the offbox row: %v", err)
+	}
 	manager.mu.Lock()
 	manager.instances[daemonInstanceKey(offboxID, "offbox-sandbox")] = inst
 	manager.mu.Unlock()
@@ -495,20 +512,23 @@ func TestAbsentRootDeleteNamesASettlingRemedyForAPreRootPathSession(t *testing.T
 	if delErr == nil {
 		t.Fatalf("a live session nothing can clear must refuse the delete")
 	}
-	for _, want := range []string{"nothing was changed", "offbox-sandbox", inst.ID, "predate af's repository paths", "af sessions kill", "session list"} {
+	for _, want := range []string{"nothing was changed", "offbox-sandbox", inst.ID, "predate af's repository paths", "session list", "by its own id"} {
 		if !strings.Contains(delErr.Error(), want) {
 			t.Fatalf("the refusal must name %q: %v", want, delErr)
 		}
 	}
 	// The transient clause's remedy — "retry the delete once that
 	// settles" — never settles for a session that can never name a
-	// repository, so it must not be what this refusal advises. Nor may it
-	// point at a project-scoped surface the session never appears on.
+	// repository, so it must not be what this refusal advises.
 	if strings.Contains(delErr.Error(), "retry the delete once that settles") {
 		t.Fatalf("a session that can never name a repository must not get a remedy that never settles: %v", delErr)
 	}
-	if strings.Contains(delErr.Error(), "--repo") {
-		t.Fatalf("no --repo scope can reach a session with no nameable repository: %v", delErr)
+	// No printed `af sessions` command can reach it either: the CLI
+	// scopes a bare title to the current checkout's project — missing
+	// the session, or hitting a same-titled one there — and no --repo
+	// scope can be named (#7957 Codex).
+	if strings.Contains(delErr.Error(), "af sessions") {
+		t.Fatalf("a bare `af sessions` command must not be the remedy for a session the CLI cannot scope to: %v", delErr)
 	}
 	if len(result.Archived) != 0 || len(result.Killed) != 0 || result.Deregistered {
 		t.Fatalf("a refused delete must archive, kill and deregister nothing: archived=%d killed=%d deregistered=%v",
@@ -516,11 +536,11 @@ func TestAbsentRootDeleteNamesASettlingRemedyForAPreRootPathSession(t *testing.T
 	}
 	assertAbsentRowSurvives(t, manager, project.ID, []string{derived}, [][2]string{{offboxID, "offbox-sandbox"}})
 
-	// Following the named remedy must settle: the bare-title kill
-	// resolves the session across every repository and removes it, and
-	// the re-delete then proceeds.
-	if _, killErr := manager.KillSession(KillSessionRequest{Title: "offbox-sandbox"}); killErr != nil {
-		t.Fatalf("the named remedy must reach the session: %v", killErr)
+	// Following the named surface must settle: the TUI's session list
+	// acts on the row by its stable id — the ID-addressed kill request
+	// the TUI itself sends — and the re-delete then proceeds.
+	if _, killErr := manager.KillSession(KillSessionRequest{ID: inst.ID}); killErr != nil {
+		t.Fatalf("the named surface must reach the session: %v", killErr)
 	}
 	result, delErr = manager.DeleteProject(DeleteProjectRequest{RepoPath: worktree})
 	if delErr != nil {
