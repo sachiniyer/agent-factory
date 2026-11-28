@@ -21,7 +21,6 @@ package daemon
 // temp AGENT_FACTORY_HOME, the in-process fake backend, no real daemon.
 
 import (
-	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,35 +31,6 @@ import (
 	"github.com/sachiniyer/agent-factory/internal/testguard"
 	"github.com/sachiniyer/agent-factory/session"
 )
-
-// clearRecordedCheckoutID rewrites a record without its checkout id, which
-// is the shape every record written before checkout markers carries — the
-// row a vacuous probe must never "disprove" (#7919).
-func clearRecordedCheckoutID(t *testing.T, projectID string) {
-	t.Helper()
-	dir, err := config.ProjectRegistryDir()
-	if err != nil {
-		t.Fatalf("ProjectRegistryDir: %v", err)
-	}
-	path := filepath.Join(dir, projectID, "project.json")
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read record: %v", err)
-	}
-	var record map[string]any
-	if err := json.Unmarshal(raw, &record); err != nil {
-		t.Fatalf("parse record: %v", err)
-	}
-	delete(record, "checkout_id")
-	record["schema_version"] = 1
-	out, err := json.MarshalIndent(record, "", "  ")
-	if err != nil {
-		t.Fatalf("marshal record: %v", err)
-	}
-	if err := os.WriteFile(path, out, 0o644); err != nil {
-		t.Fatalf("write record: %v", err)
-	}
-}
 
 // TestAbsentRootRealIDDeleteRefusesWhileAPre3358SessionKeysUnderTheClonesParent
 // pins the reported #7926 shape against a row that recorded its REAL RepoID:
@@ -186,11 +156,11 @@ func TestAbsentRootRealIDDeleteRefusesWhileASiblingKeysUnderTheBareIdentity(t *t
 // makes the widening safe (#7926 review R1/R4): a real-id delete whose
 // recorded root is PRESENT gets no absence probe, no new refusal and none
 // of the scan's latency — a slow or spun-down mount must never make an
-// ordinary delete refuse. The sibling session under the bare identity is
-// exactly the session the scan would refuse over if it ran; asserting the
-// delete still reports Deregistered beside it names the gap #7813 already
-// owns for present-root deletes — this test must stay green on master AND
-// with the widening, which is the point of the property.
+// ordinary delete refuse. The sibling session keys under the bare
+// identity, which for a linked-worktree registration IS the row's own real
+// id — exactly the session the scan would refuse over if it ran — so the
+// hook never firing is what proves the scan stayed off while the ordinary
+// path did its own teardown beside it.
 func TestOrdinaryRealIDDeleteNeverRunsTheBelongingScan(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
 	installOptionsRecordingBackend(t)
@@ -202,11 +172,14 @@ func TestOrdinaryRealIDDeleteNeverRunsTheBelongingScan(t *testing.T) {
 		t.Fatalf("the fixture must keep the row's real identity, got %q", realID)
 	}
 	bareID := repoID(t, bare)
+	if bareID != realID {
+		t.Fatalf("a linked-worktree row's real identity is the bare common dir's — got real %q vs bare %q", realID, bareID)
+	}
 	manager, err := NewManager(config.DefaultConfig())
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
-	liveSessionUnderIdentity(t, manager, bareID, "sibling-session", sibling)
+	inst := liveSessionUnderIdentity(t, manager, bareID, "sibling-session", sibling)
 
 	probed := false
 	previousHook := probeRootBelongingHookForTest
@@ -223,15 +196,17 @@ func TestOrdinaryRealIDDeleteNeverRunsTheBelongingScan(t *testing.T) {
 	if !result.Deregistered {
 		t.Fatalf("the ordinary delete must deregister the row")
 	}
-	// The sibling stays live beside the deregistered row: a present-root
-	// delete only tears down sessions under the deleted identity, which is
-	// the known gap #7813 owns — never something this scan may newly
-	// "fix" by refusing.
-	manager.mu.Lock()
-	inst := manager.instances[daemonInstanceKey(bareID, "sibling-session")]
-	manager.mu.Unlock()
-	if inst == nil || inst.GetStatus() != session.Running {
-		t.Fatalf("the sibling must stay live through the ordinary delete (#7813)")
+	// The sibling sits under the deleted identity itself, so the ordinary
+	// delete archives it — unchanged master behavior, and the answer the
+	// scan would have replaced with a refusal had it run.
+	archived := false
+	for _, s := range result.Archived {
+		if s.ID == inst.ID {
+			archived = true
+		}
+	}
+	if !archived {
+		t.Fatalf("the ordinary delete must still archive the session under the deleted identity")
 	}
 }
 
@@ -548,13 +523,14 @@ func TestHealProbeStaysInconclusiveForARowWithNoCheckoutID(t *testing.T) {
 		t.Fatalf("no candidate may publish off a verdict the probe could not reach")
 	}
 
-	// The delete path must read that probe the same way: install it as the
-	// row's settled observation, give the row a plain directory at its
-	// recorded root, and the #7829 refusal — restore-or-remove, not a
-	// release — is what answers.
+	// The delete path must read that probe the same way: the snapshot's
+	// unresolved record carries the empty checkout id (the registry row
+	// itself keeps a valid one — today's schema would not load it
+	// otherwise), the probe the pass installed for it stays inconclusive,
+	// and a plain directory at the recorded root gets the #7829 refusal —
+	// restore-or-remove, not a release.
 	derived := config.DerivedRepoIDForUnresolvedRoot(filepath.Clean(worktree))
 	clearRecordedRepoID(t, project.ID)
-	clearRecordedCheckoutID(t, project.ID)
 	if err := os.RemoveAll(worktree); err != nil {
 		t.Fatalf("remove the recorded root: %v", err)
 	}
@@ -565,6 +541,15 @@ func TestHealProbeStaysInconclusiveForARowWithNoCheckoutID(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
+	layers := *manager.rootAgentLayers.Load()
+	layers.unresolvedRoots = cloneUnresolvedMap(layers.unresolvedRoots)
+	layers.unresolvedRoots[derived] = unresolvedProjectRecord{
+		root:             worktree,
+		projectID:        project.ID,
+		identityMismatch: probe.mismatch,
+		// checkoutID empty — the pre-marker record.
+	}
+	manager.rootAgentLayers.Store(&layers)
 	manager.mu.Lock()
 	manager.rootHealProbes[derived] = probe
 	manager.mu.Unlock()
