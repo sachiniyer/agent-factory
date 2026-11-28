@@ -136,9 +136,9 @@ func boundedTmuxCommand(ctx context.Context, args ...string) *exec.Cmd {
 }
 
 // runTmuxBoundedWith runs a tmux command under ctx against an explicit executor,
-// discarding output. The receiver-less teardown helpers (sessionExists,
-// SessionProcessTrees) are handed a cmd.Executor rather than a TmuxSession, so
-// they cannot use the methods below; this is the same body they share.
+// discarding output. The receiver-less teardown helper sessionExists is handed
+// a cmd.Executor rather than a TmuxSession, so it cannot use the methods below;
+// this is the same body it shares.
 func runTmuxBoundedWith(ctx context.Context, cmdExec cmd.Executor, args ...string) error {
 	c := boundedTmuxCommand(ctx, args...)
 	err := cmdExec.Run(c)

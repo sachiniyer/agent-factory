@@ -16,7 +16,7 @@ import (
 // holding a per-session kills-in-flight guard, so ANY unbounded step below is
 // enough to reproduce the reported symptom. Before the fix every tmux command on
 // the teardown path used bare exec.Command: display-message (panePID),
-// list-panes (SessionProcessTrees), kill-session and has-session (Close). Each is
+// list-panes (captureSessionProcessTrees), kill-session and has-session (Close). Each is
 // now bounded by tmuxCommandTimeout.
 //
 // These tests drive a REAL fake tmux on PATH rather than a MockCmdExec that
@@ -76,17 +76,17 @@ func TestTeardownTmuxCommandsDoNotWedgeTheKill(t *testing.T) {
 	}
 }
 
-// TestSessionProcessTreesDoesNotWedgeTheKill covers the teardown's other tmux
-// command. It is best-effort (nil on any failure) rather than error-returning, so
-// it gets its own test: the contract is that it RETURNS, and returns nil — a
+// TestCaptureSessionProcessTreesDoesNotWedgeTheKill covers the teardown's other
+// tmux command. It gets its own test because it is a receiver-less best-effort
+// probe rather than a TmuxSession method: the contract is that it RETURNS — a
 // wedged server has told us nothing about which processes are leaked, and reaping
 // on a guess would SIGKILL a live session's tree.
-func TestSessionProcessTreesDoesNotWedgeTheKill(t *testing.T) {
+func TestCaptureSessionProcessTreesDoesNotWedgeTheKill(t *testing.T) {
 	stallingTmuxOnPath(t)
 	shortTmuxTimeout(t, 200*time.Millisecond)
 
 	done := make(chan []proctree.Process, 1)
-	go func() { done <- SessionProcessTrees(cmd.MakeExecutor(), "wedge-1917") }()
+	go func() { p, _ := CaptureSessionProcessTrees(cmd.MakeExecutor(), "wedge-1917"); done <- p }()
 
 	select {
 	case procs := <-done:
@@ -94,7 +94,7 @@ func TestSessionProcessTreesDoesNotWedgeTheKill(t *testing.T) {
 			t.Fatalf("a stalled list-panes must yield no reap set, got %d processes", len(procs))
 		}
 	case <-time.After(30 * time.Second):
-		t.Fatal("SessionProcessTrees hung against a stalled tmux (#1917): it is the FIRST tmux " +
+		t.Fatal("CaptureSessionProcessTrees hung against a stalled tmux (#1917): it is the FIRST tmux " +
 			"command on the kill teardown, so a stall here wedges the kill before kill-session runs")
 	}
 }

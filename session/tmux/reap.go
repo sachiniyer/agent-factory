@@ -53,31 +53,10 @@ var (
 	reapTermWait = 2 * time.Second
 )
 
-// SessionProcessTrees enumerates every live process belonging to the named
-// tmux session's panes: each pane root (verified to be a live child of a tmux
-// server), its ppid-descendants, and its kernel-session members. The
-// teardown paths call it BEFORE kill-session; `af doctor` uses it to map a
-// live session's legitimate processes. This public diagnostic form is strictly
-// best-effort: a command/snapshot failure returns nil, while malformed individual
-// pane rows are omitted and any independently verified panes are still returned.
-// Report-bearing callers that must not render a failed read as an empty result
-// (or as a concrete finding) use CaptureSessionProcessTrees below so they also
-// receive the completeness error and can refuse to classify on a nil that only
-// means "could not be read".
-//
-// The list-panes probe is bounded by tmuxCommandTimeout (#1917): it runs first
-// on the kill teardown, so an unbounded stall here wedges the kill before
-// kill-session is even attempted. A tripped deadline degrades to the existing
-// nil (best-effort) result — nothing is reaped, which is the safe direction: a
-// wedged server has told us nothing about which processes are actually leaked.
-func SessionProcessTrees(cmdExec cmd.Executor, sanitizedName string) []proctree.Process {
-	procs, _ := CaptureSessionProcessTrees(cmdExec, sanitizedName)
-	return procs
-}
-
-// CaptureSessionProcessTrees is the evidence-bearing half of
-// SessionProcessTrees. Ordinary user-driven teardown remains best-effort and uses
-// any partial result via SessionProcessTrees above, but a caller about to delete
+// CaptureSessionProcessTrees is the evidence-bearing form of the pane capture:
+// it returns the process list alongside a completeness error. Ordinary
+// user-driven teardown uses the unexported captureSessionProcessTrees directly
+// (it needs the full paneCapture for protection), but a caller about to delete
 // or move the worktree — or to report on pane membership — also needs to know
 // whether the capture itself was complete. Returning that answer separately
 // prevents "no descendants" from being confused with "the process table/list-panes

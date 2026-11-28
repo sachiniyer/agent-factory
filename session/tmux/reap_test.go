@@ -1335,7 +1335,7 @@ func TestCaptureRejectsNonTmuxPaneRoots(t *testing.T) {
 			return []byte(fmt.Sprintf("%d\n", os.Getpid())), nil
 		},
 	}
-	procs := SessionProcessTrees(cmdExec, "af_bogus")
+	procs, _ := CaptureSessionProcessTrees(cmdExec, "af_bogus")
 	require.Empty(t, procs, "a pane root whose parent is not tmux must never be captured")
 }
 
@@ -1346,7 +1346,8 @@ func TestCaptureIgnoresGarbageOutput(t *testing.T) {
 		RunFunc:    func(cmd *exec.Cmd) error { return nil },
 		OutputFunc: func(cmd *exec.Cmd) ([]byte, error) { return []byte("output"), nil },
 	}
-	require.Empty(t, SessionProcessTrees(cmdExec, "af_bogus"))
+	garbage, _ := CaptureSessionProcessTrees(cmdExec, "af_bogus")
+	require.Empty(t, garbage)
 }
 
 // TestCloseDoesNotReapWhenSessionSurvives: if kill-session fails and the
