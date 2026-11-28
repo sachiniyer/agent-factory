@@ -559,9 +559,25 @@ func (m *Manager) resolveDeleteProjectTarget(req DeleteProjectRequest) (deletePr
 	// nothing for it (a legacy row recorded no RepoID), so the only thing a
 	// scan there could add is a refusal that protects nothing, and master's
 	// unattributed refusal already names the record and its sessions.
+	//
+	// A row that DID record a real RepoID needs the scan for the same
+	// reason (#7926): a session created before #3358 from a sibling
+	// worktree of the row's bare clone is keyed under that clone's
+	// PARENT-directory identity, and no gate reads that today, so the row
+	// deregisters while it stays live. But the widening reaches only the
+	// case that needs it — a recorded root DETERMINATELY absent — because
+	// every other answer is an ordinary delete that must stay exactly as
+	// on master: present, a stat error, or a probe that could not answer
+	// in time all leave this delete with no probe, no refusal and none of
+	// the scan's latency, so a slow or spun-down mount never costs a
+	// present-root real-id delete anything (#7926 review R1/R4).
 	belongingRoot, belongingCheckoutID := "", ""
-	if rowFound && config.IsDerivedRepoID(repoID) && repoPath != "" {
-		belongingRoot, belongingCheckoutID = repoPath, recordedCheckoutID
+	if rowFound && repoPath != "" {
+		if config.IsDerivedRepoID(repoID) {
+			belongingRoot, belongingCheckoutID = repoPath, recordedCheckoutID
+		} else if absent, timedOut, err := boundedRecordRootAbsentVerdict(repoPath); err == nil && !timedOut && absent {
+			belongingRoot, belongingCheckoutID = repoPath, recordedCheckoutID
+		}
 	}
 	if belongingRoot != "" {
 		absent, timedOut, err := boundedRecordRootAbsentVerdict(belongingRoot)

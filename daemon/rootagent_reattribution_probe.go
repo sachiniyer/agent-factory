@@ -109,6 +109,16 @@ func runRootReattributionProbe(probe *rootReattributionProbe, record unresolvedP
 		probe.completedAt = nowFunc()
 		close(probe.done)
 	}()
+	// A row recorded before checkout ids has no marker to compare —
+	// `exists && id == ""` is always false, so any checkout the probe
+	// resolved at the recorded path "disproved" it, and every release that
+	// read rested on a vacuous proof (#7919). Nothing here can verify or
+	// disprove such a row: resolve nothing, store no candidate —
+	// inconclusive is the only honest verdict, and it retries on the
+	// cadence like every other unanswered probe.
+	if record.checkoutID == "" {
+		return
+	}
 	repo, err := probeResolveRecordedRoot(record.root)
 	if err != nil {
 		// Nothing established and nothing gated yet, so this is inconclusive

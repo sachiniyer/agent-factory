@@ -23,11 +23,13 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/shellsuggest"
 	"github.com/sachiniyer/agent-factory/session"
+	"golang.org/x/sys/unix"
 )
 
 // absentBelongingProbeTimeout bounds one identity root's whole ownership
@@ -153,6 +155,12 @@ const (
 	// durable value to discriminate any repository on, so every live identity
 	// stays suspect. Remedy: archive the sessions that are the project's.
 	classUnattributed
+	// classUnnameable covers a session that can NEVER name its repository:
+	// its materialized row predates af's repository-path recording (the
+	// pre-#1933 off-box shape), so no retry publishes one. Remedy: the
+	// session itself must go — archive it, or stop and remove it where
+	// archive cannot act (#7919 item 6).
+	classUnnameable
 )
 
 // absentRootSuspect is one live session the delete could not clear of
@@ -241,7 +249,22 @@ func classifyRepoIdentities(sets map[string]*liveRepoIdentity, checkoutID string
 		case checkoutID == "":
 			suspect(repoID, set, classUnattributed, "", false)
 		case !set.rootKnown:
-			suspect(repoID, set, classTransient, "it has not named its repository yet", false)
+			// Two shapes, not one: a title with no materialized row behind
+			// it is mid-flight — its root arrives, so retry settles it —
+			// while a row WITH a session id that still names no repository
+			// is a pre-#1933 record and never will name one (#7919 item 6:
+			// "retry the delete" never settles that session).
+			for title, sess := range set.sessions {
+				class, reason := classTransient, "it has not named its repository yet"
+				if sess.sessionID != "" {
+					class, reason = classUnnameable, "its session row predates af's repository paths, so no repository can be named for it"
+				}
+				suspects = append(suspects, absentRootSuspect{
+					title: title, repoID: repoID, root: set.identityRoot,
+					worktreePath: sess.worktreePath, sessionID: sess.sessionID,
+					unarchivable: sess.unarchivable, class: class, reason: reason,
+				})
+			}
 		default:
 			verdict := awaitRootBelonging(set.identityRoot, checkoutID)
 			switch {
@@ -440,10 +463,18 @@ func probeRootBelonging(root, checkoutID string) rootBelongingVerdict {
 		// pre-#3358 identity rooted here would mean, so whatever sits under
 		// an agent-factory name inside it cannot be the row's marker and
 		// never makes this root unproven (#7914 review). A child af cannot
-		// describe — an unreadable one included — stays in the sweep: it
-		// could still be a bare clone holding the row's marker, and its own
-		// marker-directory read decides.
+		// describe stays in the sweep only when af could once have written
+		// a marker into it: a foreign-owned directory af cannot walk never
+		// admitted one, and holding the whole root unproven over a
+		// container's mode-000 pgdata/ refuses a delete nothing could
+		// clarify (#7919 item 4). Every other indescribable child — af's
+		// own, or one it can still read — stays: it could still be a bare
+		// clone holding the row's marker, and its own marker-directory
+		// read decides.
 		if childPlainDir(childDir) {
+			continue
+		}
+		if childNeverMintable(childDir) {
 			continue
 		}
 		sweep = append(sweep, childDir)
@@ -486,6 +517,38 @@ func childPlainDir(dir string) bool {
 		}
 	}
 	return true
+}
+
+// childOwnerUID reads a sweep child's owner uid — a var so a test can give
+// a directory foreign ownership without chown(2), which only a root runner
+// may perform (#7919 item 4's shape needs a foreign owner to exist at all).
+var childOwnerUID = func(dir string) (uint32, bool) {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return 0, false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, false
+	}
+	return st.Uid, true
+}
+
+// childNeverMintable reports that a child the sweep could not describe is a
+// directory af could NEVER have written a marker into: it is owned by a
+// different uid than the daemon, and af cannot even traverse it now. A
+// checkout marker exists only where registration created one, and af's
+// writes were always refused inside a foreign-owned directory it cannot
+// walk — the shape a container leaves beside the clone, like a mode-000
+// pgdata/ (#7919 item 4). Any other indescribable child — af-owned, or one
+// af can still read — stays in the sweep, where its own marker-directory
+// read decides.
+func childNeverMintable(dir string) bool {
+	uid, ok := childOwnerUID(dir)
+	if !ok || uid == uint32(os.Geteuid()) {
+		return false
+	}
+	return unix.Access(dir, unix.R_OK|unix.X_OK) != nil
 }
 
 // identityRootShape is what an identity root's .git entry says the root is:
@@ -708,7 +771,7 @@ func suspectRemedies(ss []absentRootSuspect) string {
 // resolves THAT class — archiving resolves possibly-owned sessions; retrying
 // resolves the ones af could not finish describing.
 func absentRootBelongingRefusal(repoID, repoPath string, suspects []absentRootSuspect) error {
-	var owners, transients, persistents, unattributed []absentRootSuspect
+	var owners, transients, persistents, unattributed, unnameable []absentRootSuspect
 	for _, s := range suspects {
 		switch s.class {
 		case classOwner:
@@ -717,6 +780,8 @@ func absentRootBelongingRefusal(repoID, repoPath string, suspects []absentRootSu
 			transients = append(transients, s)
 		case classUnattributed:
 			unattributed = append(unattributed, s)
+		case classUnnameable:
+			unnameable = append(unnameable, s)
 		default:
 			persistents = append(persistents, s)
 		}
@@ -773,14 +838,27 @@ func absentRootBelongingRefusal(repoID, repoPath string, suspects []absentRootSu
 			"session(s) %v are live under a repository af cannot describe (%s) — for the ones that are this project's: %s; for the rest, making the repository readable again (restoring it, fixing permissions, or removing the unreadable entry) also clears them",
 			names(persistents), strings.Join(parts, "; "), suspectRemedies(persistents)))
 	}
+	if len(unnameable) > 0 {
+		clauses = append(clauses, fmt.Sprintf(
+			"session(s) %v predate af's repository paths, so no repository can be named to clear them — for the ones that are this project's: %s",
+			names(unnameable), suspectRemedies(unnameable)))
+	}
 	if len(unattributed) > 0 {
 		clauses = append(clauses, fmt.Sprintf(
 			"session(s) %v are live and this record predates checkout ids, so nothing af wrote can clear them — for the ones that are this project's: %s",
 			names(unattributed), suspectRemedies(unattributed)))
 	}
+	// Only a row filed under an invented d- id predates repository
+	// identities; a row that recorded a real RepoID must not be told it
+	// "predates af's repository identities" — the diagnosis names the wrong
+	// era (#7926 review R7).
+	predates := ""
+	if config.IsDerivedRepoID(repoID) {
+		predates = " and the record predates af's repository identities"
+	}
 	return fmt.Errorf(
-		"delete project %s: its recorded root %s is absent and the record predates af's repository identities, so af cannot establish which live sessions it owned — and it could not clear session(s) %v; nothing was changed. %s",
-		repoID, repoPath, titles, strings.Join(clauses, " "),
+		"delete project %s: its recorded root %s is absent%s, so af cannot establish which live sessions it owned — and it could not clear session(s) %v; nothing was changed. %s",
+		repoID, repoPath, predates, titles, strings.Join(clauses, " "),
 	)
 }
 
