@@ -197,16 +197,17 @@ func TestOrdinaryRealIDDeleteNeverRunsTheBelongingScan(t *testing.T) {
 		t.Fatalf("the ordinary delete must deregister the row")
 	}
 	// The sibling sits under the deleted identity itself, so the ordinary
-	// delete archives it — unchanged master behavior, and the answer the
-	// scan would have replaced with a refusal had it run.
-	archived := false
-	for _, s := range result.Archived {
+	// delete tears it down — killed, since an in-place worktree cannot be
+	// archived — exactly as on master. Its teardown is the answer the scan
+	// would have replaced with a refusal had it run.
+	tornDown := false
+	for _, s := range result.Killed {
 		if s.ID == inst.ID {
-			archived = true
+			tornDown = true
 		}
 	}
-	if !archived {
-		t.Fatalf("the ordinary delete must still archive the session under the deleted identity")
+	if !tornDown {
+		t.Fatalf("the ordinary delete must still tear down the session under the deleted identity")
 	}
 }
 
