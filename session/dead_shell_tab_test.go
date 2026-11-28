@@ -413,6 +413,36 @@ func TestSetupTabsRespawnsAShellWhoseSessionIsGone(t *testing.T) {
 	assert.Equal(t, 1, spawns, "a shell whose session is definitively gone is replaced, as on master")
 }
 
+// A shell whose RestoreWithResult FAILS — the respawn command itself errors —
+// lands in the #991 fresh-sibling bind, which must clear a stamped exit that
+// described the old incarnation. Dropping that clear (M8) leaves the live
+// replacement reading dead on every surface.
+func TestDeadShellBindClearsStampedExit(t *testing.T) {
+	const agentName = "af_dead_shell"
+	shellName := agentName + tmuxTabSeparator + "terminal"
+	cmdExec := nameKeyedExecWithFinishedPanes(map[string]bool{agentName: true}, nil)
+	base := cmdExec.RunFunc
+	newSessionCalls := 0
+	cmdExec.RunFunc = func(c *exec.Cmd) error {
+		s := c.String()
+		if strings.Contains(s, "new-session") && strings.Contains(s, shellName) {
+			newSessionCalls++
+			if newSessionCalls == 1 {
+				return fmt.Errorf("respawn refused")
+			}
+		}
+		return base(c)
+	}
+	inst := shellTabFixtureExec(t, cmdExec)
+	inst.Tabs[1].Exit = &TabExit{At: time.Unix(1726000000, 0)}
+
+	require.NoError(t, (&LocalBackend{}).setupTabs(inst))
+	assert.Equal(t, 2, newSessionCalls,
+		"Restore's in-place respawn was refused once; the #991 sibling spawned instead")
+	assert.Nil(t, inst.Tabs[1].Exit,
+		"the fresh-sibling bind clears the exit that described the dead incarnation")
+}
+
 // The daemon's roster is authoritative end to end (R1): ReconcileTabsFromData
 // mirrors the stamped exit onto the local row AND mirrors a cleared one back
 // off — a running TUI cannot keep the old incarnation's death against a live

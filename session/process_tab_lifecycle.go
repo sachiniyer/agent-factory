@@ -252,7 +252,7 @@ func (i *Instance) probeShellExits() (changed bool) {
 // agent-server runs would report an un-stamped Exit on /v1/agent/tabs forever. The roster handler runs this
 // first. The evidence differs by kind: a process tab's held dead pane answers
 // pane_dead/status (#4479); a shell's session is gone outright and only a
-// probeLiveness-proven absence counts (unproven absence would fabricate the
+// ProbeSessionStrict-proven absence counts (unproven absence would fabricate the
 // record this field exists to keep honest). Inert or tmux-less rows are
 // skipped rather than probed (restoreProcessTab's rule). The eligible rows
 // AND their tmux handles are captured under i.mu: the kill path nils tab.tmux

@@ -1785,7 +1785,7 @@ _expect_dead_shell_tab_renders() {
     if [ "$rc" -eq 0 ]; then
         # The daemon stamps the exit on its next probe pass (async — a
         # shell's session is gone outright, so the evidence is a
-        # liveness-proven absence, and `exit` carries no status). Select the
+        # strict-probe-proven absence, and `exit` carries no status). Select the
         # dead tab by name — the step created exactly the "shell" tab, and a
         # positional select would silently pass on the wrong row.
         deadline=$(( $(_af_now) + 15 ))

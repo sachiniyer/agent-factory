@@ -244,6 +244,39 @@ func (m *Manager) CreateTab(req CreateTabRequest) (CreateTabResponse, error) {
 	}, nil
 }
 
+// publishShellExitEdge is KickShellExitProbe's onChanged for a local instance:
+// a probe pass that stamped (or un-stamped) a shell row publishes the refreshed
+// projection under the repo ordering lock the other roster publishers hold —
+// opLock→repoStartLock, CreateTab's contract above — so the event announces in
+// the same order the roster mutations persisted, and a late pass can never
+// publish an older projection over a newer one. The tracked check, taken
+// inside the same hold, keeps a pass that outlived its session from re-adding
+// a killed row: m.instances maps a key to THE instance object, so identity
+// decides "still tracked", never a surviving title (#7944 review).
+//
+// The callback runs on the probe goroutine, so a blocked repoStartLock stalls
+// a background pass, never the poll loop or a snapshot. Persist-then-publish
+// mirrors CreateTab's order so no client reads a stamp that isn't durable.
+func (m *Manager) publishShellExitEdge(key string, inst *session.Instance) {
+	repoID, _ := splitDaemonInstanceKey(key)
+	repoStartLock := m.startLockForRepo(repoID)
+	repoStartLock.Lock()
+	defer repoStartLock.Unlock()
+
+	m.mu.Lock()
+	tracked := m.instances[key] == inst
+	m.mu.Unlock()
+	if !tracked {
+		return
+	}
+
+	data := inst.ToInstanceData()
+	if err := persistInstanceData(repoID, data); err != nil {
+		m.warn().Printf("shell-exit edge for %q could not persist (%v); publishing the in-memory roster anyway", inst.Title, err)
+	}
+	m.publishEvent(agentproto.EventSessionUpdated, data)
+}
+
 // tabTmuxNameByID returns the persisted tmux session name of the tab with this
 // stable id, or "" when it has none (a web/vscode tab) or the id is absent.
 func tabTmuxNameByID(tabs []session.TabData, id string) string {
