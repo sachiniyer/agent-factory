@@ -536,19 +536,24 @@ var childOwnerUID = func(dir string) (uint32, bool) {
 
 // childNeverMintable reports that a child the sweep could not describe is a
 // directory af could NEVER have written a marker into: it is owned by a
-// different uid than the daemon, and af cannot even traverse it now. A
-// checkout marker exists only where registration created one, and af's
-// writes were always refused inside a foreign-owned directory it cannot
-// walk — the shape a container leaves beside the clone, like a mode-000
-// pgdata/ (#7919 item 4). Any other indescribable child — af-owned, or one
-// af can still read — stays in the sweep, where its own marker-directory
-// read decides.
+// different uid than the daemon, and af cannot even TRAVERSE it now. The
+// bound is traversal, not readability — every marker check in the sweep
+// names paths inside the child (its .git entry, the bare triplet, the
+// agent-factory marker directory), and naming a path needs only execute
+// permission on the directory. A foreign child af can still walk — the
+// mode-0711 bare clone a sudo checkout leaves — keeps its full marker
+// inspection: the marker read by name still works, so it stays and
+// decides. Only a foreign directory af cannot walk at all is skipped —
+// af's writes were always refused inside one in that state, the mode-000
+// pgdata/ a container drops beside the clone (#7919 item 4). An af-owned
+// child, however unreadable, always stays: af could once have minted a
+// marker into it.
 func childNeverMintable(dir string) bool {
 	uid, ok := childOwnerUID(dir)
 	if !ok || uid == uint32(os.Geteuid()) {
 		return false
 	}
-	return unix.Access(dir, unix.R_OK|unix.X_OK) != nil
+	return unix.Access(dir, unix.X_OK) != nil
 }
 
 // identityRootShape is what an identity root's .git entry says the root is:

@@ -403,10 +403,12 @@ func TestAbsentRootDeleteStillRefusesAnUnreadableAFOwnedChild(t *testing.T) {
 }
 
 // TestAbsentRootDeleteStillSweepsAForeignOwnedChildAfCanRead pins the
-// second condition in the skip: a foreign-owned child af CAN still read is
-// not "never mintable" — a clone created under another uid can legitimately
-// hold the row's marker, so it stays in the sweep and its marker read
-// decides. Dropping the readability check would skip a real owner.
+// second condition in the skip: a foreign-owned child af can still
+// TRAVERSE is not "never mintable" — the mode-0711 bare clone a sudo
+// checkout leaves lets af name every marker path inside it, so it stays
+// in the sweep and its marker read decides. Skipping on read permission
+// alone — R_OK instead of X_OK — is the Codex P1 shape: it would drop a
+// real owner whose marker is fully reachable by name.
 func TestAbsentRootDeleteStillSweepsAForeignOwnedChildAfCanRead(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
 	installOptionsRecordingBackend(t)
@@ -423,17 +425,22 @@ func TestAbsentRootDeleteStillSweepsAForeignOwnedChildAfCanRead(t *testing.T) {
 		t.Fatalf("NewManager: %v", err)
 	}
 
-	// The identity root's child is fully readable but foreign-owned — and
-	// it holds the row's own marker, so keeping it in the sweep is what
-	// refuses the delete.
+	// The identity root's child is traverse-only and foreign-owned — af
+	// can name every path inside it but cannot list it — and it holds the
+	// row's own marker, so keeping it in the sweep is what refuses the
+	// delete.
 	stranger := filepath.Join(parent, "stranger")
 	checkoutID := markerCheckoutID(t, bare)
-	fakeCommonDir(t, filepath.Join(stranger, "clone"), checkoutID)
+	clone := filepath.Join(stranger, "clone")
+	fakeCommonDir(t, clone, checkoutID)
+	if err := os.Chmod(clone, 0o711); err != nil {
+		t.Fatalf("chmod clone: %v", err)
+	}
 	strangerID := sessionUnderRoot(t, manager, "stranger-session", stranger)
 
 	previous := childOwnerUID
 	childOwnerUID = func(dir string) (uint32, bool) {
-		if dir == filepath.Join(stranger, "clone") {
+		if dir == clone {
 			return 65534, true
 		}
 		return previous(dir)
