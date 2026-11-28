@@ -37,7 +37,7 @@ func (failingPtyFactory) Start(*exec.Cmd) (*os.File, error) {
 
 // shrinkAfterListPanes is a cmd.Executor that leaves every tmux call at the
 // package's normal bound and tightens tmuxCommandTimeout only once the
-// pty-start-failure cleanup's list-panes (SessionProcessTrees, the last call
+// pty-start-failure cleanup's list-panes (captureSessionProcessTrees, the last call
 // before the cleanup kill-session) has answered. The old test shrank the bound for
 // the whole of Start, so on a slow macOS runner the up-front has-session probe or
 // the post-failure existence probe could overrun 200ms and Start failed on THAT
@@ -67,7 +67,7 @@ func (e *shrinkAfterListPanes) Output(c *exec.Cmd) ([]byte, error) {
 //     existence gate passes and the create proceeds to ptyFactory.Start;
 //   - answers every LATER has-session "exists" (exit 0), so the post-failure
 //     ExistsOrUnknown reports the session present and the cleanup kill-session runs;
-//   - answers list-panes (SessionProcessTrees) cleanly with no panes;
+//   - answers list-panes (captureSessionProcessTrees) cleanly with no panes;
 //   - WEDGES kill-session by sleeping in a child, standing in for a wedged server —
 //     the command whose unbounded Run this test pins.
 func wedgeKillSessionAfterCreateOnPath(t *testing.T) {

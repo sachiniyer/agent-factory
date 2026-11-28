@@ -23,7 +23,7 @@ import (
 // failure on a LIVE session must not be read as a proven-empty pane tree.
 //
 // Before the fix, checkOrphanedProcesses consumed the best-effort
-// tmux.SessionProcessTrees, which returns nil and DROPS the completeness error
+// capture form, which returns nil and DROPS the completeness error
 // on any list-panes failure. The live-session arm read that nil as "tree
 // enumerated, empty", so with inSession empty every marked process of the live
 // session fell through to an escaped-process advisory — a concrete leak finding

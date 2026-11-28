@@ -121,7 +121,7 @@ func checkOrphanedProcesses(ctx *scanContext, report *Report) {
 			// and title, not AF home: a same-named session on another server
 			// is a different session, and a member of that other copy compared
 			// against only the first socket's tree would misclassify as
-			// escaped. The best-effort SessionProcessTrees returns nil on any
+			// escaped. The best-effort capture returns nil on any
 			// list-panes failure, and reading that nil as a proven-empty tree
 			// is the defect this arm exists to avoid: with inSession empty,
 			// every marked process for this live session would render as an
