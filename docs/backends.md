@@ -453,10 +453,13 @@ user's real home and mounts it only if it exists, so:
       when absent and the write best-effort since a claimed file may be
       read-only or unmounted — plus the agent's own resolved global,
       which `agentGitConfigFile` follows through the same claim and whose
-      write takes the same shape when the global slot is claimed — a
-      defined-empty `GIT_CONFIG_GLOBAL` leaves the agent's git with no
-      global file to mark, so that half is skipped with a warning rather
-      than naming a file the agent ignores.
+      write takes the same shape when the global slot is claimed — while
+      the lockdown stays active, a defined-empty `GIT_CONFIG_GLOBAL`
+      leaves the agent's git with no global file to mark, so that half is
+      skipped with a warning rather than naming a file the agent ignores
+      (claiming every route slot lifts the lockdown whole, so
+      `agentGitConfigFile` is never called and the original `--global`
+      write runs against the empty path instead, with no warning).
       An operator-FORWARDED trust name is
       not a pin and is never unset — the clone needs that CA to reach a
       private-CA remote. The sibling exception to the SSL pair's unset is
