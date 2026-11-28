@@ -23,13 +23,11 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/shellsuggest"
 	"github.com/sachiniyer/agent-factory/session"
-	"golang.org/x/sys/unix"
 )
 
 // absentBelongingProbeTimeout bounds one identity root's whole ownership
@@ -158,8 +156,9 @@ const (
 	// classUnnameable covers a session that can NEVER name its repository:
 	// its materialized row predates af's repository-path recording (the
 	// pre-#1933 off-box shape), so no retry publishes one. Remedy: the
-	// session itself must go — archive it, or stop and remove it where
-	// archive cannot act (#7919 item 6).
+	// session itself must go — the bare `af sessions archive <title>` or
+	// `af sessions kill <title>` resolves it all-repo where no --repo scope
+	// can be named, and the TUI's own session list shows it (#7919 item 6).
 	classUnnameable
 )
 
@@ -462,19 +461,16 @@ func probeRootBelonging(root, checkoutID string) rootBelongingVerdict {
 		// and its bare shape both answered absent — cannot be the clone a
 		// pre-#3358 identity rooted here would mean, so whatever sits under
 		// an agent-factory name inside it cannot be the row's marker and
-		// never makes this root unproven (#7914 review). A child af cannot
-		// describe stays in the sweep only when af could once have written
-		// a marker into it: a foreign-owned directory af cannot walk never
-		// admitted one, and holding the whole root unproven over a
-		// container's mode-000 pgdata/ refuses a delete nothing could
-		// clarify (#7919 item 4). Every other indescribable child — af's
-		// own, or one it can still read — stays: it could still be a bare
-		// clone holding the row's marker, and its own marker-directory
-		// read decides.
+		// never makes this root unproven (#7914 review). Every other child
+		// stays in the sweep whatever it looks like: a child's current
+		// owner uid and mode cannot prove af never wrote a marker into it —
+		// chown, chmod, a group change or a uid-shifting restore all
+		// postdate af's write — so an indescribable or unreadable child is
+		// UNPROVEN, never exempted (#7919 item 4's skip was removed in
+		// #7957 review R2: nothing but af-written evidence that survives a
+		// later permission change could exempt one). Its marker-directory
+		// read below decides.
 		if childPlainDir(childDir) {
-			continue
-		}
-		if childNeverMintable(childDir) {
 			continue
 		}
 		sweep = append(sweep, childDir)
@@ -484,7 +480,11 @@ func probeRootBelonging(root, checkoutID string) rootBelongingVerdict {
 	for _, dir := range sweep {
 		ids, present, err := config.CheckoutIDsInCommonDir(dir)
 		if err != nil {
-			unproven = err.Error()
+			// The reason names the failing entry's own path: the refusal
+			// must tell the human WHICH directory under the identity root
+			// could not be read, so they can make it readable to the
+			// daemon user or move it out and retry (#7957 review R2).
+			unproven = dir + ": " + err.Error()
 			continue
 		}
 		if !present {
@@ -517,43 +517,6 @@ func childPlainDir(dir string) bool {
 		}
 	}
 	return true
-}
-
-// childOwnerUID reads a sweep child's owner uid — a var so a test can give
-// a directory foreign ownership without chown(2), which only a root runner
-// may perform (#7919 item 4's shape needs a foreign owner to exist at all).
-var childOwnerUID = func(dir string) (uint32, bool) {
-	info, err := os.Lstat(dir)
-	if err != nil {
-		return 0, false
-	}
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		return 0, false
-	}
-	return st.Uid, true
-}
-
-// childNeverMintable reports that a child the sweep could not describe is a
-// directory af could NEVER have written a marker into: it is owned by a
-// different uid than the daemon, and af cannot even TRAVERSE it now. The
-// bound is traversal, not readability — every marker check in the sweep
-// names paths inside the child (its .git entry, the bare triplet, the
-// agent-factory marker directory), and naming a path needs only execute
-// permission on the directory. A foreign child af can still walk — the
-// mode-0711 bare clone a sudo checkout leaves — keeps its full marker
-// inspection: the marker read by name still works, so it stays and
-// decides. Only a foreign directory af cannot walk at all is skipped —
-// af's writes were always refused inside one in that state, the mode-000
-// pgdata/ a container drops beside the clone (#7919 item 4). An af-owned
-// child, however unreadable, always stays: af could once have minted a
-// marker into it.
-func childNeverMintable(dir string) bool {
-	uid, ok := childOwnerUID(dir)
-	if !ok || uid == uint32(os.Geteuid()) {
-		return false
-	}
-	return unix.Access(dir, unix.X_OK) != nil
 }
 
 // identityRootShape is what an identity root's .git entry says the root is:
@@ -714,14 +677,27 @@ func identityRootBareShaped(root string) bool {
 }
 
 // absentRootBelongingScan is the absent-recorded-root ownership scan run at
-// target resolution, before any durable write: every live repository identity
-// is cleared, or its sessions are suspects.
-func (m *Manager) absentRootBelongingScan(checkoutID string) *absentRootBelonging {
+// target resolution, before any durable write: every live repository
+// identity the delete would LEAVE live is cleared, or its sessions are
+// suspects. The delete's own identity is excluded on purpose — every
+// session keyed under it is archived or killed by the teardown loop below
+// before the row comes off, so none of them can outlive this delete
+// whatever the scan makes of them. Vetting that identity would refuse the
+// delete over the very sessions it is about to remove (#7957 review R1: an
+// own-identity session belongs to the teardown loop, never the suspect
+// list). The cleared mark carries the same ownership into the
+// post-deregister re-scan: a mid-delete arrival under this identity is the
+// escaped-session check's catch, not an unvetted identity's.
+func (m *Manager) absentRootBelongingScan(checkoutID, ownID string) *absentRootBelonging {
 	m.mu.Lock()
 	sets := m.liveRepoIdentitiesLocked()
 	m.mu.Unlock()
 
+	delete(sets, ownID)
 	cleared, suspects := classifyRepoIdentities(sets, checkoutID)
+	if ownID != "" {
+		cleared[ownID] = struct{}{}
+	}
 	return &absentRootBelonging{checkoutID: checkoutID, cleared: cleared, suspects: suspects}
 }
 
@@ -752,6 +728,20 @@ func suspectRef(s absentRootSuspect) string {
 // or a remote session has no worktree to relocate — archive.go refuses
 // them) gets no command: it must be stopped or removed by the user.
 func suspectRemedy(s absentRootSuspect) string {
+	if s.class == classUnnameable {
+		// No repository can be named for this session, so no --repo scope
+		// or project-scoped list can reach it: the web and the TUI's
+		// project rail list a session only under a project, and this one
+		// belongs to none. What DOES reach it is the bare title — the CLI
+		// resolves it across every repository — and the TUI's own session
+		// list, which shows every session the daemon tracks (#7957 review
+		// R3).
+		if s.unarchivable {
+			return fmt.Sprintf("%s cannot be archived — in-place, root-agent and remote sessions have no worktree archive can relocate — so it must be stopped or removed: %s (the TUI's session list shows it too)", suspectRef(s), shellsuggest.PositionalCommand("af", []string{"sessions", "kill"}, s.title))
+		}
+		return fmt.Sprintf("archive %s — the bare title resolves it across every repository — run %s (the TUI's session list shows it too)",
+			suspectRef(s), shellsuggest.PositionalCommand("af", []string{"sessions", "archive"}, s.title))
+	}
 	if s.unarchivable {
 		return fmt.Sprintf("%s cannot be archived — in-place, root-agent and remote sessions have no worktree archive can relocate — so it must be stopped or removed by the user", suspectRef(s))
 	}

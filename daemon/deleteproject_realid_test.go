@@ -10,10 +10,11 @@ package daemon
 // DETERMINATELY absent before a real-id delete scans, so an ordinary
 // present-root delete — or one whose root cannot even be observed in time —
 // stays exactly as on master: no probe, no refusal, no latency (#7926
-// review R1/R4). And inside the sweep, a directory af could never have
-// written a marker into no longer holds the whole root unproven (#7919 item
-// 4), while a session that can never name a repository gets a remedy that
-// settles rather than a retry that cannot (#7919 item 6).
+// review R1/R4). Inside it the scan vets only the identities the delete
+// would LEAVE live — a session keyed under the row's own identity is the
+// teardown loop's to archive or kill, never a suspect (#7957 review R1).
+// And a session that can never name a repository gets a remedy that
+// actually reaches it rather than a retry that cannot (#7919 item 6).
 //
 // These tests share the helpers in deleteproject_belonging_test.go
 // (bareWorktreeFixture, liveSessionUnderIdentity, sessionUnderRoot,
@@ -21,11 +22,13 @@ package daemon
 // temp AGENT_FACTORY_HOME, the in-process fake backend, no real daemon.
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/testguard"
@@ -104,11 +107,15 @@ func TestAbsentRootRealIDDeleteRefusesWhileAPre3358SessionKeysUnderTheClonesPare
 	assertAbsentRowSurvives(t, manager, project.ID, []string{realID, parentID}, [][2]string{{parentID, "legacy-sibling"}})
 }
 
-// TestAbsentRootRealIDDeleteRefusesWhileASiblingKeysUnderTheBareIdentity is
-// the post-#3358 twin of the same row: the sibling worktree's session keys
-// under the bare identity itself, where the row's marker lives at the
-// root. Real-id rows reach the scan exactly as derived rows do.
-func TestAbsentRootRealIDDeleteRefusesWhileASiblingKeysUnderTheBareIdentity(t *testing.T) {
+// TestAbsentRootRealIDDeleteTearsDownASessionKeyedUnderItsOwnBareIdentity
+// pins the #7957-review regression the other way: the scan vets only
+// identities the delete would leave live, and a session keyed under the
+// row's OWN real identity is not one of them. For a linked-worktree
+// registration the bare common dir's id IS the row's real RepoID, so the
+// "sibling" session here is keyed under the deleted identity itself — the
+// teardown loop archives or kills it exactly as on master, then the row
+// deregisters. Refusing over it would be refusing the delete its own job.
+func TestAbsentRootRealIDDeleteTearsDownASessionKeyedUnderItsOwnBareIdentity(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
 	installOptionsRecordingBackend(t)
 	parent := testguard.CanonicalTempDir(t)
@@ -119,6 +126,9 @@ func TestAbsentRootRealIDDeleteRefusesWhileASiblingKeysUnderTheBareIdentity(t *t
 		t.Fatalf("the fixture must keep the row's real identity, got %q", realID)
 	}
 	bareID := repoID(t, bare)
+	if bareID != realID {
+		t.Fatalf("a linked-worktree row's real identity is the bare common dir's — got real %q vs bare %q", realID, bareID)
+	}
 	if err := os.RemoveAll(worktree); err != nil {
 		t.Fatalf("remove the recorded root: %v", err)
 	}
@@ -126,30 +136,76 @@ func TestAbsentRootRealIDDeleteRefusesWhileASiblingKeysUnderTheBareIdentity(t *t
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
-	inst := liveSessionUnderIdentity(t, manager, bareID, "sibling-session", sibling)
+	inst := liveSessionUnderIdentity(t, manager, realID, "sibling-session", sibling)
 
-	for _, req := range []DeleteProjectRequest{
-		{RepoPath: worktree},
-		{RepoID: realID},
-	} {
-		result, delErr := manager.DeleteProject(req)
-		if delErr == nil {
-			t.Fatalf("request %+v: the delete deregistered a real-id row while a sibling-worktree session stayed live", req)
-		}
-		for _, want := range []string{"nothing was changed", "sibling-session", bare, "checkout marker", inst.ID} {
-			if !strings.Contains(delErr.Error(), want) {
-				t.Fatalf("request %+v: the refusal must name %q: %v", req, want, delErr)
-			}
-		}
-		if strings.Contains(delErr.Error(), "predates af's repository identities") {
-			t.Fatalf("request %+v: a real-id row must not be told it predates repository identities: %v", req, delErr)
-		}
-		if len(result.Archived) != 0 || len(result.Killed) != 0 || result.Deregistered {
-			t.Fatalf("request %+v: a refused delete must archive, kill and deregister nothing: archived=%d killed=%d deregistered=%v",
-				req, len(result.Archived), len(result.Killed), result.Deregistered)
+	result, delErr := manager.DeleteProject(DeleteProjectRequest{RepoPath: worktree})
+	if delErr != nil {
+		t.Fatalf("a session under the delete's own identity is the teardown loop's, never a suspect: %v", delErr)
+	}
+	if !result.Deregistered {
+		t.Fatalf("the delete must deregister the row once its own-identity session is torn down")
+	}
+	// The sibling is an in-place session — archive cannot relocate an
+	// external worktree — so its teardown lands in Killed, exactly as on
+	// master.
+	tornDown := false
+	for _, s := range result.Killed {
+		if s.ID == inst.ID {
+			tornDown = true
 		}
 	}
-	assertAbsentRowSurvives(t, manager, project.ID, []string{realID, bareID}, [][2]string{{bareID, "sibling-session"}})
+	if !tornDown {
+		t.Fatalf("the session under the deleted identity must be torn down by the delete: %+v", result)
+	}
+}
+
+// TestAbsentRootRealIDDeleteTearsDownItsOwnSessionThenProceeds is the
+// #7957 review's exact setup: a bare clone plus a registered linked
+// workspace W, a live session of the project whose workspace is W itself,
+// then W is removed. The delete proceeds as on master — the session is
+// under the deleted identity, so the teardown loop removes it rather than
+// the scan refusing over it — and the row comes off.
+func TestAbsentRootRealIDDeleteTearsDownItsOwnSessionThenProceeds(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
+	installOptionsRecordingBackend(t)
+	parent := testguard.CanonicalTempDir(t)
+	bare, worktree, _ := bareWorktreeFixture(t, parent)
+	project := registerTestProject(t, worktree)
+	realID := project.RepoID
+	if realID == "" || config.IsDerivedRepoID(realID) {
+		t.Fatalf("the fixture must keep the row's real identity, got %q", realID)
+	}
+	bareID := repoID(t, bare)
+	if bareID != realID {
+		t.Fatalf("a linked-worktree row's real identity is the bare common dir's — got real %q vs bare %q", realID, bareID)
+	}
+	manager, err := NewManager(config.DefaultConfig())
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	// The session's workspace is the recorded root itself: the "removed
+	// the checkout, now delete the project" flow the review describes.
+	inst := liveSessionUnderIdentity(t, manager, realID, "own-session", worktree)
+	if err := os.RemoveAll(worktree); err != nil {
+		t.Fatalf("remove the recorded root: %v", err)
+	}
+
+	result, delErr := manager.DeleteProject(DeleteProjectRequest{RepoID: realID})
+	if delErr != nil {
+		t.Fatalf("a live session of the project must be torn down, never refused over: %v", delErr)
+	}
+	if !result.Deregistered {
+		t.Fatalf("the row must be deregistered")
+	}
+	tornDown := false
+	for _, s := range result.Killed {
+		if s.ID == inst.ID {
+			tornDown = true
+		}
+	}
+	if !tornDown {
+		t.Fatalf("the project's own session must be torn down by the delete: %+v", result)
+	}
 }
 
 // TestOrdinaryRealIDDeleteNeverRunsTheBelongingScan pins the boundary that
@@ -211,6 +267,80 @@ func TestOrdinaryRealIDDeleteNeverRunsTheBelongingScan(t *testing.T) {
 	}
 }
 
+// TestPresentRealIDDeleteProceedsWhenTheAbsenceProbeCannotAnswer pins the
+// other half of the same gate's fail direction (#7957 review R4): for a
+// real-id row the scan admits only a DETERMINATE absent answer — a stat
+// error, or a bound that lapses on an unresponsive filesystem, selects
+// master's own path: the ordinary delete that was never in question. The
+// hook never firing is what proves the scan stayed off, and the delete's
+// own teardown still runs beside it.
+func TestPresentRealIDDeleteProceedsWhenTheAbsenceProbeCannotAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		probe func(<-chan struct{}) func(string) (bool, error)
+	}{
+		{"stat error", func(<-chan struct{}) func(string) (bool, error) {
+			return func(string) (bool, error) { return false, errors.New("stat failed: i/o error") }
+		}},
+		{"bound lapses", func(block <-chan struct{}) func(string) (bool, error) {
+			return func(string) (bool, error) { <-block; return false, nil }
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
+			installOptionsRecordingBackend(t)
+			parent := testguard.CanonicalTempDir(t)
+			_, worktree, sibling := bareWorktreeFixture(t, parent)
+			project := registerTestProject(t, worktree)
+			realID := project.RepoID
+			if realID == "" || config.IsDerivedRepoID(realID) {
+				t.Fatalf("the fixture must keep the row's real identity, got %q", realID)
+			}
+			manager, err := NewManager(config.DefaultConfig())
+			if err != nil {
+				t.Fatalf("NewManager: %v", err)
+			}
+			inst := liveSessionUnderIdentity(t, manager, realID, "sibling-session", sibling)
+
+			probed := false
+			previousHook := probeRootBelongingHookForTest
+			probeRootBelongingHookForTest = func(string) { probed = true }
+			t.Cleanup(func() { probeRootBelongingHookForTest = previousHook })
+
+			// The gate's seam returns the non-answer: an outright error,
+			// or a probe that never resolves inside a shrunken bound.
+			block := make(chan struct{})
+			t.Cleanup(func() { close(block) })
+			previousProbe := recordRootAbsentProbe
+			recordRootAbsentProbe = tc.probe(block)
+			t.Cleanup(func() { recordRootAbsentProbe = previousProbe })
+			previousTimeout := boundedRecordRootAbsentTimeout
+			boundedRecordRootAbsentTimeout = 20 * time.Millisecond
+			t.Cleanup(func() { boundedRecordRootAbsentTimeout = previousTimeout })
+
+			result, delErr := manager.DeleteProject(DeleteProjectRequest{RepoPath: worktree})
+			if delErr != nil {
+				t.Fatalf("a present-root real-id delete whose absence probe cannot answer must proceed exactly as on master: %v", delErr)
+			}
+			if probed {
+				t.Fatalf("the belonging scan ran on a delete that never observed an absent root")
+			}
+			if !result.Deregistered {
+				t.Fatalf("the ordinary delete must deregister the row")
+			}
+			tornDown := false
+			for _, s := range result.Killed {
+				if s.ID == inst.ID {
+					tornDown = true
+				}
+			}
+			if !tornDown {
+				t.Fatalf("the ordinary delete must tear down the session under the deleted identity")
+			}
+		})
+	}
+}
+
 // TestAbsentRootRealIDDeleteProceedsWhenNothingCouldBelong pins the
 // proceed half: with the root determinately absent and no live session the
 // scan cannot clear, a real-id delete deregisters exactly as it did on
@@ -261,77 +391,14 @@ func TestAbsentRootRealIDDeleteProceedsWhenNothingCouldBelong(t *testing.T) {
 	}
 }
 
-// TestAbsentRootDeleteIgnoresAChildAFCouldNeverMintInto pins #7919 item 4:
-// a child directory af could NEVER have written a marker into — owned by a
-// different uid than the daemon and not even traversable, the shape a
-// container drops beside the clone as a mode-000 pgdata/ — must not hold
-// the whole identity root unproven. On master the sweep kept it, its
-// marker-directory read failed, and the delete refused over a directory
-// nothing af wrote could ever have occupied. The foreign owner is the load-
-// bearing half: af cannot chown a directory foreign on this box, so the
-// owner seam is what lets the test name the case.
-func TestAbsentRootDeleteIgnoresAChildAFCouldNeverMintInto(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
-	installOptionsRecordingBackend(t)
-	parent := testguard.CanonicalTempDir(t)
-	_, worktree, _ := bareWorktreeFixture(t, parent)
-	project := registerTestProject(t, worktree)
-	clearRecordedRepoID(t, project.ID)
-	if err := os.RemoveAll(worktree); err != nil {
-		t.Fatalf("remove the recorded root: %v", err)
-	}
-	manager, err := NewManager(config.DefaultConfig())
-	if err != nil {
-		t.Fatalf("NewManager: %v", err)
-	}
-
-	// The session's identity root holds a readable bare-shaped child that
-	// provably carries no marker, and beside it a directory af could never
-	// have written into — foreign-owned and unwalkable, the mode-000
-	// pgdata/ a container leaves. One unreadable stranger's child must not
-	// hold the whole root unproven.
-	stranger := filepath.Join(parent, "stranger")
-	fakeCommonDir(t, filepath.Join(stranger, "clone"), "")
-	pgdata := filepath.Join(stranger, "pgdata")
-	if err := os.MkdirAll(pgdata, 0o755); err != nil {
-		t.Fatalf("mkdir pgdata: %v", err)
-	}
-	if err := os.Chmod(pgdata, 0o000); err != nil {
-		t.Fatalf("chmod pgdata: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(pgdata, 0o755) })
-	strangerID := sessionUnderRoot(t, manager, "stranger-session", stranger)
-
-	previous := childOwnerUID
-	childOwnerUID = func(dir string) (uint32, bool) {
-		if dir == pgdata {
-			return 65534, true // nobody — a container's uid
-		}
-		return previous(dir)
-	}
-	t.Cleanup(func() { childOwnerUID = previous })
-
-	result, delErr := manager.DeleteProject(DeleteProjectRequest{RepoPath: worktree})
-	if delErr != nil {
-		t.Fatalf("a child af could never have minted a marker into must not make the root unproven: %v", delErr)
-	}
-	if !result.Deregistered {
-		t.Fatalf("the delete must deregister the row once the only unreadable child is one af never owned")
-	}
-	manager.mu.Lock()
-	inst := manager.instances[daemonInstanceKey(strangerID, "stranger-session")]
-	manager.mu.Unlock()
-	if inst == nil || inst.GetStatus() != session.Running {
-		t.Fatalf("the stranger session must stay live through the delete")
-	}
-}
-
-// TestAbsentRootDeleteStillRefusesAnUnreadableAFOwnedChild pins the other
-// half of the same line: a child af's OWN uid cannot read stays in the
-// sweep — af could once have written a marker into it, so its unproven
-// read refuses the delete rather than trusting absence. This is the
-// mutation pin for narrowing the skip past foreign-owned children.
-func TestAbsentRootDeleteStillRefusesAnUnreadableAFOwnedChild(t *testing.T) {
+// TestAbsentRootDeleteStillRefusesAnUnreadableChild pins the fail-closed
+// half of #7919 item 4 after its never-mintable skip was removed (#7957
+// review R2): a child af cannot read stays in the sweep, because a child's
+// current owner uid and mode cannot prove af never wrote a marker into it
+// — chown, chmod, a group change or a uid-shifting restore all postdate
+// af's write. The delete refuses, and the refusal names the offending
+// entry's own path and what clears it.
+func TestAbsentRootDeleteStillRefusesAnUnreadableChild(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("a root runner walks a mode-000 directory, so the unreadable shape cannot exist for it")
 	}
@@ -364,9 +431,12 @@ func TestAbsentRootDeleteStillRefusesAnUnreadableAFOwnedChild(t *testing.T) {
 
 	result, delErr := manager.DeleteProject(DeleteProjectRequest{RepoPath: worktree})
 	if delErr == nil {
-		t.Fatalf("an af-owned child af cannot read could still hold the row's marker — the delete must refuse")
+		t.Fatalf("a child af cannot read could still hold the row's marker — the delete must refuse")
 	}
-	for _, want := range []string{"nothing was changed", "opaque-session", "cannot describe", "unreadable entry"} {
+	// The refusal names the offending entry's own path and the remedy that
+	// clears it — make it readable to the daemon user or move it out of
+	// the parent, then delete again (#7957 review R2).
+	for _, want := range []string{"nothing was changed", "opaque-session", "cannot describe", private, "unreadable entry"} {
 		if !strings.Contains(delErr.Error(), want) {
 			t.Fatalf("the refusal must name %q: %v", want, delErr)
 		}
@@ -378,74 +448,15 @@ func TestAbsentRootDeleteStillRefusesAnUnreadableAFOwnedChild(t *testing.T) {
 	assertAbsentRowSurvives(t, manager, project.ID, []string{derived}, [][2]string{{opaqueID, "opaque-session"}})
 }
 
-// TestAbsentRootDeleteStillSweepsAForeignOwnedChildAfCanRead pins the
-// second condition in the skip: a foreign-owned child af can still
-// TRAVERSE is not "never mintable" — the mode-0711 bare clone a sudo
-// checkout leaves lets af name every marker path inside it, so it stays
-// in the sweep and its marker read decides. Skipping on read permission
-// alone — R_OK instead of X_OK — is the Codex P1 shape: it would drop a
-// real owner whose marker is fully reachable by name.
-func TestAbsentRootDeleteStillSweepsAForeignOwnedChildAfCanRead(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
-	installOptionsRecordingBackend(t)
-	parent := testguard.CanonicalTempDir(t)
-	bare, worktree, _ := bareWorktreeFixture(t, parent)
-	project := registerTestProject(t, worktree)
-	derived := config.DerivedRepoIDForUnresolvedRoot(filepath.Clean(worktree))
-	clearRecordedRepoID(t, project.ID)
-	if err := os.RemoveAll(worktree); err != nil {
-		t.Fatalf("remove the recorded root: %v", err)
-	}
-	manager, err := NewManager(config.DefaultConfig())
-	if err != nil {
-		t.Fatalf("NewManager: %v", err)
-	}
-
-	// The identity root's child is traverse-only and foreign-owned — af
-	// can name every path inside it but cannot list it — and it holds the
-	// row's own marker, so keeping it in the sweep is what refuses the
-	// delete.
-	stranger := filepath.Join(parent, "stranger")
-	checkoutID := markerCheckoutID(t, bare)
-	clone := filepath.Join(stranger, "clone")
-	fakeCommonDir(t, clone, checkoutID)
-	if err := os.Chmod(clone, 0o711); err != nil {
-		t.Fatalf("chmod clone: %v", err)
-	}
-	strangerID := sessionUnderRoot(t, manager, "stranger-session", stranger)
-
-	previous := childOwnerUID
-	childOwnerUID = func(dir string) (uint32, bool) {
-		if dir == clone {
-			return 65534, true
-		}
-		return previous(dir)
-	}
-	t.Cleanup(func() { childOwnerUID = previous })
-
-	result, delErr := manager.DeleteProject(DeleteProjectRequest{RepoPath: worktree})
-	if delErr == nil {
-		t.Fatalf("a readable foreign-owned child holding the row's marker is a real owner — the delete must refuse")
-	}
-	for _, want := range []string{"nothing was changed", "stranger-session", "checkout marker"} {
-		if !strings.Contains(delErr.Error(), want) {
-			t.Fatalf("the refusal must name %q: %v", want, delErr)
-		}
-	}
-	if len(result.Archived) != 0 || len(result.Killed) != 0 || result.Deregistered {
-		t.Fatalf("a refused delete must archive, kill and deregister nothing: archived=%d killed=%d deregistered=%v",
-			len(result.Archived), len(result.Killed), result.Deregistered)
-	}
-	assertAbsentRowSurvives(t, manager, project.ID, []string{derived}, [][2]string{{strangerID, "stranger-session"}})
-}
-
 // TestAbsentRootDeleteNamesASettlingRemedyForAPreRootPathSession pins #7919
 // item 6: a materialized session whose durable row predates af's
 // repository-path recording can NEVER name its repository — no retry
-// publishes one — so a refusal that tells the user "retry the delete once
-// that settles" describes a remedy that never settles. The session gets the
-// remedy that resolves it instead: archive it, or stop and remove it where
-// archive cannot act.
+// publishes one — so the refusal must name a surface that actually
+// reaches it. The project-scoped surfaces do not: the web lists a session
+// only under a project, and the TUI's project rail skips a row with no
+// RepoPath. The bare title resolves it across every repository, and the
+// TUI's own session list shows it (#7957 review R3). The test then follows
+// the named remedy and a re-delete proceeds.
 func TestAbsentRootDeleteNamesASettlingRemedyForAPreRootPathSession(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
 	installOptionsRecordingBackend(t)
@@ -464,10 +475,11 @@ func TestAbsentRootDeleteNamesASettlingRemedyForAPreRootPathSession(t *testing.T
 
 	// A pre-#1933 off-box row: a materialized session (it has a session
 	// id) whose row never recorded a RepoPath, so no repository can ever
-	// be named for it. Its daemon key is whatever identity the row
-	// hashed — any non-empty one reaches the scan.
+	// be named for it — and being remote it has no local worktree for
+	// archive to relocate, so archive cannot act on it either.
 	offboxID := config.RepoIDFromRoot(filepath.Clean("/remote/box-7"))
 	inst := runningInstance(t, "offbox-sandbox", "/remote/box-7/workspace", "")
+	inst.SetBackend(fakeRemoteBackend{session.NewFakeBackend()})
 	manager.mu.Lock()
 	manager.instances[daemonInstanceKey(offboxID, "offbox-sandbox")] = inst
 	manager.mu.Unlock()
@@ -476,97 +488,38 @@ func TestAbsentRootDeleteNamesASettlingRemedyForAPreRootPathSession(t *testing.T
 	if delErr == nil {
 		t.Fatalf("a live session nothing can clear must refuse the delete")
 	}
-	for _, want := range []string{"nothing was changed", "offbox-sandbox", inst.ID, "predate af's repository paths", "archive"} {
+	for _, want := range []string{"nothing was changed", "offbox-sandbox", inst.ID, "predate af's repository paths", "af sessions kill", "session list"} {
 		if !strings.Contains(delErr.Error(), want) {
 			t.Fatalf("the refusal must name %q: %v", want, delErr)
 		}
 	}
 	// The transient clause's remedy — "retry the delete once that
 	// settles" — never settles for a session that can never name a
-	// repository, so it must not be what this refusal advises.
+	// repository, so it must not be what this refusal advises. Nor may it
+	// point at a project-scoped surface the session never appears on.
 	if strings.Contains(delErr.Error(), "retry the delete once that settles") {
 		t.Fatalf("a session that can never name a repository must not get a remedy that never settles: %v", delErr)
+	}
+	if strings.Contains(delErr.Error(), "--repo") {
+		t.Fatalf("no --repo scope can reach a session with no nameable repository: %v", delErr)
 	}
 	if len(result.Archived) != 0 || len(result.Killed) != 0 || result.Deregistered {
 		t.Fatalf("a refused delete must archive, kill and deregister nothing: archived=%d killed=%d deregistered=%v",
 			len(result.Archived), len(result.Killed), result.Deregistered)
 	}
 	assertAbsentRowSurvives(t, manager, project.ID, []string{derived}, [][2]string{{offboxID, "offbox-sandbox"}})
-}
 
-// TestHealProbeStaysInconclusiveForARowWithNoCheckoutID pins the third
-// false-refusal cause named on #7919: a row recorded before checkout ids
-// has no marker to compare, and `exists && id == ""` is always false — so
-// any checkout a probe resolved at the recorded path "disproved" the row,
-// and every delete that read that probe treated a vacuous observation as
-// proof. The probe's only honest verdict for such a row is inconclusive.
-func TestHealProbeStaysInconclusiveForARowWithNoCheckoutID(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
-	installOptionsRecordingBackend(t)
-	parent := testguard.CanonicalTempDir(t)
-	_, worktree, _ := bareWorktreeFixture(t, parent)
-	project := registerTestProject(t, worktree)
-
-	probe := &rootReattributionProbe{done: make(chan struct{})}
-	runRootReattributionProbe(probe, unresolvedProjectRecord{
-		root:      worktree,
-		projectID: project.ID,
-		// checkoutID empty — the pre-marker record.
-	})
-	verified, disproven := probeProvedItsCheckout(probe)
-	if verified || disproven {
-		t.Fatalf("an empty-checkout-id record can neither be verified nor disproven — the marker read is vacuous: verified=%v disproven=%v", verified, disproven)
+	// Following the named remedy must settle: the bare-title kill
+	// resolves the session across every repository and removes it, and
+	// the re-delete then proceeds.
+	if _, killErr := manager.KillSession(KillSessionRequest{Title: "offbox-sandbox"}); killErr != nil {
+		t.Fatalf("the named remedy must reach the session: %v", killErr)
 	}
-	if !probe.inconclusive() {
-		t.Fatalf("inconclusive is the only honest verdict a probe can give a marker-less record")
+	result, delErr = manager.DeleteProject(DeleteProjectRequest{RepoPath: worktree})
+	if delErr != nil {
+		t.Fatalf("a re-delete after following the named remedy must proceed: %v", delErr)
 	}
-	if probe.candidate.Load() != nil {
-		t.Fatalf("no candidate may publish off a verdict the probe could not reach")
+	if !result.Deregistered {
+		t.Fatalf("the row must deregister once the unnameable session is removed")
 	}
-
-	// The delete path must read that probe the same way: the snapshot's
-	// unresolved record carries the empty checkout id (the registry row
-	// itself keeps a valid one — today's schema would not load it
-	// otherwise), the probe the pass installed for it stays inconclusive,
-	// and a plain directory at the recorded root gets the #7829 refusal —
-	// restore-or-remove, not a release.
-	derived := config.DerivedRepoIDForUnresolvedRoot(filepath.Clean(worktree))
-	clearRecordedRepoID(t, project.ID)
-	if err := os.RemoveAll(worktree); err != nil {
-		t.Fatalf("remove the recorded root: %v", err)
-	}
-	if err := os.MkdirAll(worktree, 0o755); err != nil {
-		t.Fatalf("materialize the plain dir: %v", err)
-	}
-	manager, err := NewManager(config.DefaultConfig())
-	if err != nil {
-		t.Fatalf("NewManager: %v", err)
-	}
-	layers := *manager.rootAgentLayers.Load()
-	layers.unresolvedRoots = cloneUnresolvedMap(layers.unresolvedRoots)
-	layers.unresolvedRoots[derived] = unresolvedProjectRecord{
-		root:             worktree,
-		projectID:        project.ID,
-		identityMismatch: probe.mismatch,
-		// checkoutID empty — the pre-marker record.
-	}
-	manager.rootAgentLayers.Store(&layers)
-	manager.mu.Lock()
-	manager.rootHealProbes[derived] = probe
-	manager.mu.Unlock()
-
-	result, delErr := manager.DeleteProject(DeleteProjectRequest{RepoPath: worktree})
-	if delErr == nil {
-		t.Fatalf("a probe that could not disprove the row must not release the delete")
-	}
-	for _, want := range []string{"nothing was changed", worktree, "no longer a git checkout", "restore the checkout's git metadata"} {
-		if !strings.Contains(delErr.Error(), want) {
-			t.Fatalf("the #7829 refusal must name %q: %v", want, delErr)
-		}
-	}
-	if len(result.Archived) != 0 || len(result.Killed) != 0 || result.Deregistered {
-		t.Fatalf("a refused delete must archive, kill and deregister nothing: archived=%d killed=%d deregistered=%v",
-			len(result.Archived), len(result.Killed), result.Deregistered)
-	}
-	assertAbsentRowSurvives(t, manager, project.ID, []string{derived}, nil)
 }

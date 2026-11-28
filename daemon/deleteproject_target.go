@@ -544,9 +544,9 @@ func (m *Manager) resolveDeleteProjectTarget(req DeleteProjectRequest) (deletePr
 	// bare repository created from a sibling worktree, keyed under the bare
 	// identity with no path that touches the root. The row could still be
 	// deregistered while it stayed live. The scan below asks, for every live
-	// repository identity the daemon holds, whether evidence af itself wrote
-	// — never git's worktree ledger, which its own archive path erases —
-	// clears it of owning that root. Identities it cannot clear refuse the
+	// repository identity the delete would leave live, whether evidence af
+	// itself wrote — never git's worktree ledger, which its own archive path
+	// erases — clears it of owning that root. Identities it cannot clear refuse the
 	// delete with the sessions named; the ones it does clear are carried into
 	// the post-deregister re-scan so a session materializing mid-delete under
 	// an unvetted identity fails closed too. Nothing has been mutated yet, so
@@ -593,7 +593,7 @@ func (m *Manager) resolveDeleteProjectTarget(req DeleteProjectRequest) (deletePr
 			// responsive filesystem.
 			return deleteProjectTarget{repoID: repoID}, fmt.Errorf("delete project %s: could not observe whether its recorded root %s is absent within %s, so af cannot establish which live sessions it owned — nothing was changed; retry the delete", repoID, belongingRoot, boundedRecordRootAbsentTimeout)
 		case absent:
-			belonging := m.absentRootBelongingScan(belongingCheckoutID)
+			belonging := m.absentRootBelongingScan(belongingCheckoutID, repoID)
 			if len(belonging.suspects) > 0 {
 				return deleteProjectTarget{repoID: repoID}, absentRootBelongingRefusal(repoID, belongingRoot, belonging.suspects)
 			}
@@ -638,7 +638,7 @@ func (m *Manager) resolveDeleteProjectTarget(req DeleteProjectRequest) (deletePr
 			resolved, gitErr := config.RepoFromPath(filepath.Clean(belongingRoot))
 			switch {
 			case errors.Is(gitErr, config.ErrNotGitRepository) && m.recordedRootIdentityDisproven(repoID):
-				belonging := m.absentRootBelongingScan(belongingCheckoutID)
+				belonging := m.absentRootBelongingScan(belongingCheckoutID, repoID)
 				if len(belonging.suspects) > 0 {
 					return deleteProjectTarget{repoID: repoID}, absentRootBelongingRefusal(repoID, belongingRoot, belonging.suspects)
 				}
