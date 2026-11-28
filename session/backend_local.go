@@ -939,16 +939,18 @@ func (b *LocalBackend) setupTabs(i *Instance) (setupErr error) {
 	// every restored tab, so the id is a reliable key.
 	i.mu.Lock()
 	for k := range bindings {
-		for _, t := range i.Tabs {
+		for idx, t := range i.Tabs {
 			if t.ID == bindings[k].id {
-				if t.tmux != bindings[k].tmux {
-					t.tmux = bindings[k].tmux
-					i.touchLocked()
-				}
-				if t.Exit != nil {
+				hadExit := t.Exit != nil
+				i.replaceTabFieldLocked(idx, func(c *Tab) {
+					c.tmux = bindings[k].tmux
 					// The stamped exit described the OLD incarnation's end —
 					// keeping it would read this live replacement as dead.
-					t.Exit = nil
+					c.Exit = nil
+				})
+				if hadExit {
+					// replaceTabFieldLocked only touches on identity changes;
+					// the Exit clear is a roster mutation of its own.
 					i.touchLocked()
 				}
 				bindings[k].bound = true

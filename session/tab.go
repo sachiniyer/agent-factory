@@ -307,6 +307,13 @@ type Tab struct {
 	// gen is this incarnation's identity (see TabData.Gen). Not persisted: it
 	// scopes a live process, and a restart that loses the process loses it too.
 	gen string
+	// launches counts how many runtimes af has launched for this tab on this
+	// daemon — bumped by recordSiblingLaunch on every (re)spawn, even one that
+	// reuses the tmux handle (#386). recordTabExit's launch fence compares it
+	// against the count captured with the probed handle so a probe that ran
+	// before a respawn cannot stamp or clear evidence onto the live
+	// replacement (#7944 N2). Not persisted: like gen it scopes a live process.
+	launches int
 	// sandboxTmux is the tmux session the sandbox spawned for this off-box tab,
 	// as the sandbox reported it at create. The daemon holds no tmux binding for
 	// such a tab (tmux stays nil); the name is what a restarted agent-server is

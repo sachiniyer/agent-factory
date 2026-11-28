@@ -452,6 +452,17 @@ test("moving the active tab or the shown-set CHANGES the sig", () => {
   assert.notEqual(tabBarSig(base), tabBarSig(state({ sessions: [sess(twoTabs)], shownTabs: [0, 1] })));
 });
 
+test("a tab's exit stamp CHANGES the sig — the strip must rebuild into/out of dead (#7944)", () => {
+  const live = { tabs: [{ name: "agent", kind: 0 }, { name: "shell", kind: 1 }] };
+  const dead = { tabs: [{ name: "agent", kind: 0 }, { name: "shell", kind: 1, exit: { status_known: false } }] };
+  const liveSig = tabBarSig(state({ sessions: [sess(live)] }));
+  const deadSig = tabBarSig(state({ sessions: [sess(dead)] }));
+  assert.notEqual(liveSig, deadSig, "a stamped shell must rebuild the bar into the dead class");
+  // And back again: a daemon-cleared stamp (the shell was respawned or the
+  // absence was superseded) must rebuild the bar back to live in one event.
+  assert.notEqual(deadSig, tabBarSig(state({ sessions: [sess(live)] })));
+});
+
 test("the shown-set sig is order-independent (a set, not a list)", () => {
   const twoTabs = { tabs: [{ name: "agent", kind: 0 }, { name: "shell", kind: 1 }] };
   assert.equal(

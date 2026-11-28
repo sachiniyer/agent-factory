@@ -1,15 +1,20 @@
 package session
 
 import (
+	"errors"
+	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/sachiniyer/agent-factory/cmd/cmd_test"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session/git"
 	"github.com/sachiniyer/agent-factory/session/tmux"
@@ -17,25 +22,27 @@ import (
 
 // #7944: a shell tab whose $SHELL exited used to read as live on every surface
 // — its tmux session vanished with it, so nothing observed the death and
-// `exit` stayed null. The fix stamps the exit on positive evidence only: a
-// liveness probe whose answer is "server answered AND the session is gone"
-// (#4135's proven absence — a shell is never remain-on-exit, so there is no
-// pane to read a status from). Every non-answer — timeout, unlinked socket
-// under a possibly-live server, EACCES — is unknown, never dead, because the
-// guard built on the stamp must not steer a user into closing a shell that
-// might be live. The probe pass is async off the snapshot path
+// `exit` stayed null. The fix stamps the exit on positive evidence only: the
+// STRICT absence probe (probeSessionStrict) reporting the session provably
+// gone — tmux's exact "can't find session", a definitive no-server on the
+// session's own socket (ECONNREFUSED, or an ENOENT the ownership sweep finds
+// unclaimed), or an unrecognized exit 1 the server's own session listing
+// corroborates. Every other outcome — timeout, EACCES, a fork failure, an
+// unrecognized diagnostic with no corroboration, an unlinked socket whose
+// owner may still be live — is unknown and never stamps, because the guard
+// built on the stamp must not steer a user into closing a shell that might
+// be live. A stamp is also REVERSIBLE: a session later proven to exist
+// un-writes it. The probe pass is async off the snapshot path
 // (KickShellExitProbe) so projection latency never depends on tmux; tests run
-// its synchronous body.
+// its synchronous body, through the REAL classifier with stubbed tmux stderr
+// — the (exists, known) pair is never faked, so the classifier itself is
+// under test.
 
 // shellTabFixture builds a started local instance whose agent tab and one
 // shell tab share a mock-backed executor and a real-file PTY factory: sessions
 // named in alive report existing, and every executor call lands in commands.
 func shellTabFixture(t *testing.T, alive map[string]bool) (*Instance, *[]string) {
 	t.Helper()
-	log.Initialize(false)
-	t.Cleanup(log.Close)
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
-
 	var commands []string
 	cmdExec := nameKeyedExecWithFinishedPanes(alive, nil)
 	baseRun := cmdExec.RunFunc
@@ -43,6 +50,18 @@ func shellTabFixture(t *testing.T, alive map[string]bool) (*Instance, *[]string)
 		commands = append(commands, c.String())
 		return baseRun(c)
 	}
+	return shellTabFixtureExec(t, cmdExec), &commands
+}
+
+// shellTabFixtureExec is shellTabFixture for a caller-supplied executor — the
+// strict-probe tests hand in strictProbe.exec() so tmux's stderr reaches the
+// real classifier.
+func shellTabFixtureExec(t *testing.T, cmdExec cmd_test.MockCmdExec) *Instance {
+	t.Helper()
+	log.Initialize(false)
+	t.Cleanup(log.Close)
+	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+
 	pty := persistPtyFactory{t: t, cmdExec: cmdExec}
 	repoPath := "/tmp/dead-shell-repo"
 	gw, err := git.NewGitWorktreeFromStorage(
@@ -52,7 +71,7 @@ func shellTabFixture(t *testing.T, alive map[string]bool) (*Instance, *[]string)
 
 	const agentName = "af_dead_shell"
 	shellName := agentName + tmuxTabSeparator + "terminal"
-	inst := &Instance{
+	return &Instance{
 		Title:       "dead-shell",
 		Path:        repoPath,
 		Program:     "bash",
@@ -65,74 +84,236 @@ func shellTabFixture(t *testing.T, alive map[string]bool) (*Instance, *[]string)
 				tmux: tmux.NewTmuxSessionFromSanitizedNameWithDeps(shellName, defaultShell(), pty, cmdExec)},
 		},
 	}
-	return inst, &commands
 }
 
-// livenessAnswers stubs the proven-absence probe (probeTabLiveness is the
-// #4135 liveness probe) so the stamp matrix — exists/known pairs — is
-// exercised without tmux.
-func livenessAnswers(t *testing.T, answers map[string][2]bool) {
-	t.Helper()
-	prev := probeTabLiveness
-	t.Cleanup(func() { probeTabLiveness = prev })
-	probeTabLiveness = func(ts *tmux.TmuxSession) (bool, bool) {
-		a, ok := answers[ts.SanitizedName()]
-		if !ok {
-			return true, true // unstubbed sessions read live-and-known
-		}
-		return a[0], a[1]
+// tmuxExitErr returns a genuine *exec.ExitError carrying the given exit code
+// and Stderr — the shape probeSessionStrict's classifier reads
+// (tmuxExitOneDiagnostic requires code 1; the stderr is its diagnostic).
+func tmuxExitErr(code int, stderr string) *exec.ExitError {
+	var e *exec.ExitError
+	if err := exec.Command(shForSessionTests, "-c", fmt.Sprintf("exit %d", code)).Run(); err != nil {
+		_ = errors.As(err, &e)
+	}
+	if e == nil {
+		e = &exec.ExitError{}
+	}
+	e.Stderr = []byte(stderr)
+	return e
+}
+
+// strictProbe is the mock tmux's answer set for the strict classifier:
+// per-session has-session answers, the `ls` corroboration answer, and a count
+// of probes run — so tests can also assert WHO was probed.
+type strictProbe struct {
+	mu     sync.Mutex
+	ans    map[string]func(*exec.Cmd) error
+	ls     func() ([]byte, error)
+	probed map[string]int
+}
+
+func newStrictProbe() *strictProbe {
+	return &strictProbe{ans: map[string]func(*exec.Cmd) error{}, probed: map[string]int{}}
+}
+
+func (p *strictProbe) set(name string, a func(*exec.Cmd) error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.ans[name] = a
+}
+
+func (p *strictProbe) count(name string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.probed[name]
+}
+
+func (p *strictProbe) exec() cmd_test.MockCmdExec {
+	return cmd_test.MockCmdExec{
+		RunFunc: func(*exec.Cmd) error { return nil },
+		OutputFunc: func(c *exec.Cmd) ([]byte, error) {
+			s := c.String()
+			if strings.Contains(s, "has-session") {
+				n := hasSessionTargetName(c.Args)
+				p.mu.Lock()
+				p.probed[n]++
+				a := p.ans[n]
+				p.mu.Unlock()
+				if a != nil {
+					return nil, a(c)
+				}
+				return nil, nil // unstubbed sessions exist
+			}
+			// listSessionField corroborates an unrecognized exit 1 with
+			// `tmux ls -F #{session_name}` — answered per test row, failed by
+			// default so an unanswered corroboration stays unknown.
+			if strings.Contains(s, " ls ") {
+				p.mu.Lock()
+				ls := p.ls
+				p.mu.Unlock()
+				if ls != nil {
+					return ls()
+				}
+				return nil, fmt.Errorf("ls: no answer")
+			}
+			return nil, nil
+		},
 	}
 }
 
-// The roster refresh stamps a shell whose session is provably gone — for the
-// local probe pass and the remote roster read alike, through the same
-// evidence rule.
-func TestShellExitStampedOnProvenAbsence(t *testing.T) {
+// Strict-probe answer constructors — stderr text reaches the REAL classifier.
+func liveAnswer(*exec.Cmd) error { return nil }
+
+func absentAnswer(name string) func(*exec.Cmd) error {
+	return func(*exec.Cmd) error { return tmuxAbsentExitErr(name) }
+}
+
+func tmuxErrAnswer(code int, stderr string) func(*exec.Cmd) error {
+	return func(*exec.Cmd) error { return tmuxExitErr(code, stderr) }
+}
+
+func plainErrAnswer(err error) func(*exec.Cmd) error {
+	return func(*exec.Cmd) error { return err }
+}
+
+// wedgedAnswer never answers: the probe pays its full bounded wait, which is
+// what a wedged server costs in production — the answer is the ctx trip.
+// Outlasting tmuxCommandTimeout (10s) trips the probe's own deadline.
+func wedgedAnswer(*exec.Cmd) error {
+	time.Sleep(12 * time.Second)
+	return fmt.Errorf("wedged")
+}
+
+// The evidence matrix — one row per outcome tmux's stderr can carry through
+// the REAL probeSessionStrict. Only tmux's PROVEN absences stamp; every
+// "could not look" is unknown and never stamps (#7944 N1).
+func TestShellExitStampsOnlyOnProvenAbsence(t *testing.T) {
 	const agentName = "af_dead_shell"
 	shellName := agentName + tmuxTabSeparator + "terminal"
-	for _, run := range []struct {
-		name string
-		call func(*Instance)
+	sock := "/tmp/af-strict-probe.sock"
+	lsErr := func() ([]byte, error) { return nil, fmt.Errorf("ls: no answer") }
+	lsAbsent := func() ([]byte, error) { return []byte("other-session\n"), nil }
+	eacces := tmuxErrAnswer(1, "error connecting to "+sock+" (Permission denied)")
+
+	for _, row := range []struct {
+		name      string
+		answer    func(*exec.Cmd) error
+		ls        func() ([]byte, error)
+		pin       bool
+		pids      []int
+		wantStamp bool
 	}{
-		{"async pass", func(i *Instance) { i.probeShellExits() }},
-		{"roster refresh", func(i *Instance) { i.RecordTabExits() }},
+		{"live session", liveAnswer, nil, false, nil, false},
+		{"can't find session", absentAnswer(shellName), nil, false, nil, true},
+		{"no server running (ECONNREFUSED)", tmuxErrAnswer(1, "no server running on "+sock), nil, false, nil, true},
+		{"unlinked socket, no live owner (ENOENT)", tmuxErrAnswer(1, "error connecting to "+sock+" (No such file or directory)"), nil, true, nil, true},
+		{"unlinked socket, owner still live (ENOENT)", tmuxErrAnswer(1, "error connecting to "+sock+" (No such file or directory)"), lsErr, true, []int{os.Getpid()}, false},
+		{"unrecognized exit 1, listing corroborates", tmuxErrAnswer(1, "no current target"), lsAbsent, false, nil, true},
+		{"unrecognized exit 1, listing unanswered", tmuxErrAnswer(1, "lost server"), lsErr, false, nil, false},
+		{"EACCES on connect", eacces, lsErr, false, nil, false},
+		{"fork EAGAIN (not an ExitError)", plainErrAnswer(fmt.Errorf("fork/exec /usr/bin/tmux: resource temporarily unavailable")), nil, false, nil, false},
+		{"tmux binary missing", plainErrAnswer(&exec.Error{Name: "tmux", Err: exec.ErrNotFound}), nil, false, nil, false},
+		{"protocol version mismatch", tmuxErrAnswer(1, "protocol version mismatch (client 8, server 7)"), lsErr, false, nil, false},
+		{"exit code other than 1", tmuxErrAnswer(2, "can't find session: "+shellName), nil, false, nil, false},
+		{"wedged (probe timeout)", wedgedAnswer, nil, false, nil, false},
 	} {
-		t.Run(run.name, func(t *testing.T) {
-			livenessAnswers(t, map[string][2]bool{shellName: {false, true}})
-			inst, _ := shellTabFixture(t, map[string]bool{agentName: true, shellName: true})
-
-			run.call(inst)
-
-			exit := inst.TabsData()[1].Exit
-			require.NotNil(t, exit, "a provably-gone shell carries a stamped exit on the roster")
-			assert.False(t, exit.StatusKnown, "a vanished session has no status to report")
-			assert.False(t, exit.At.IsZero(), "the stamp records when the death was observed")
-		})
-	}
-}
-
-// Every non-answer is unknown, never dead — the R2 matrix that keeps a
-// maybe-live shell from reading dead and the guard from steering a `w` at it.
-func TestShellExitSkipsUnprovenAnswers(t *testing.T) {
-	const agentName = "af_dead_shell"
-	shellName := agentName + tmuxTabSeparator + "terminal"
-	for name, answer := range map[string][2]bool{
-		"live and known":         {true, true},
-		"wedged / timed out":     {false, false},
-		"socket unverified":      {false, false},
-		"answered but ambiguous": {true, false},
-	} {
-		t.Run(name, func(t *testing.T) {
-			livenessAnswers(t, map[string][2]bool{shellName: answer})
-			inst, _ := shellTabFixture(t, map[string]bool{agentName: true, shellName: true})
+		t.Run(row.name, func(t *testing.T) {
+			if row.pin {
+				t.Cleanup(tmux.PinServerProbeForTest(row.pids...))
+			}
+			probe := newStrictProbe()
+			probe.set(shellName, row.answer)
+			probe.ls = row.ls
+			inst := shellTabFixtureExec(t, probe.exec())
 
 			inst.probeShellExits()
 			inst.RecordTabExits()
 
-			assert.Nil(t, inst.TabsData()[1].Exit,
-				"no stamp without a server-answered absence — %s", name)
+			if row.wantStamp {
+				require.NotNil(t, inst.TabsData()[1].Exit,
+					"a server-PROVEN absence stamps the exit")
+			} else {
+				assert.Nil(t, inst.TabsData()[1].Exit,
+					"anything short of a proven absence is unknown — never dead")
+			}
 		})
 	}
+}
+
+// A stamp is reversible (N1): a shell later PROVEN to exist un-writes it —
+// the stamp is only as good as the answer that wrote it, and a stale absence
+// must not read a live shell dead forever. Both probe passes probe stamped
+// rows, so the reversal happens on the next pass either way.
+func TestShellExitUnstampsWhenSessionExistsAgain(t *testing.T) {
+	const agentName = "af_dead_shell"
+	shellName := agentName + tmuxTabSeparator + "terminal"
+	probe := newStrictProbe()
+	probe.set(shellName, absentAnswer(shellName))
+	inst := shellTabFixtureExec(t, probe.exec())
+
+	inst.probeShellExits()
+	require.NotNil(t, inst.TabsData()[1].Exit, "setup: the proven absence stamped")
+
+	probe.set(shellName, liveAnswer)
+	inst.probeShellExits()
+	assert.Nil(t, inst.TabsData()[1].Exit,
+		"the async pass un-stamps a shell whose session exists again")
+
+	probe.set(shellName, absentAnswer(shellName))
+	inst.RecordTabExits()
+	require.NotNil(t, inst.TabsData()[1].Exit, "the roster pass re-stamps on proven absence")
+	probe.set(shellName, liveAnswer)
+	inst.RecordTabExits()
+	assert.Nil(t, inst.TabsData()[1].Exit,
+		"the roster pass un-stamps too — stamped shell rows are never skipped")
+}
+
+// Only shell rows feed the shell probe (M5): a mutation that probes every
+// kind would stamp the agent tab on the same "can't find session" answer.
+func TestShellProbeNeverTouchesOtherKinds(t *testing.T) {
+	const agentName = "af_dead_shell"
+	shellName := agentName + tmuxTabSeparator + "terminal"
+	probe := newStrictProbe()
+	probe.set(shellName, absentAnswer(shellName))
+	probe.set(agentName, absentAnswer(agentName)) // even "gone" must not stamp
+	inst := shellTabFixtureExec(t, probe.exec())
+
+	inst.probeShellExits()
+
+	assert.Zero(t, probe.count(agentName), "the shell-exit pass must not probe the agent tab")
+	assert.Nil(t, inst.TabsData()[0].Exit, "the agent tab can never carry a shell-exit stamp")
+	require.NotNil(t, inst.TabsData()[1].Exit, "the shell tab still stamps")
+}
+
+// The launch fence (N2): the #386 respawn REUSES the tab's tmux handle, so
+// the handle fence alone cannot see a relaunch that began after the probe's
+// capture — the launch counter is the incarnation generation. A probe whose
+// captured generation is stale can neither stamp nor clear.
+func TestShellStampAndClearFenceOnRelaunchGeneration(t *testing.T) {
+	const agentName = "af_dead_shell"
+	shellName := agentName + tmuxTabSeparator + "terminal"
+	probe := newStrictProbe()
+	probe.set(shellName, absentAnswer(shellName))
+	inst := shellTabFixtureExec(t, probe.exec())
+
+	inst.mu.RLock()
+	tab := inst.Tabs[1]
+	stale := exitProbe{id: tab.ID, kind: tab.Kind, tmux: tab.tmux, launch: tab.launches}
+	inst.mu.RUnlock()
+
+	// The relaunch lands between capture and stamp — same handle (#386), but
+	// recordSiblingLaunch has already bumped the generation.
+	recordSiblingLaunch(inst, tab.ID, tab.tmux)
+	assert.False(t, probeShellTab(inst, stale),
+		"a pre-relaunch probe must not stamp the live replacement")
+	assert.Nil(t, inst.Tabs[1].Exit)
+
+	// The clear side is fenced the same way: a stale "exists" answer cannot
+	// un-write evidence captured before the relaunch either.
+	inst.Tabs[1].Exit = &TabExit{At: time.Unix(1726000000, 0)}
+	probe.set(shellName, liveAnswer)
+	assert.False(t, probeShellTab(inst, stale),
+		"a pre-relaunch probe must not clear either")
+	assert.NotNil(t, inst.Tabs[1].Exit)
 }
 
 // recordExitsBudget bounds one RecordTabExits pass: a wedged tmux pays its
@@ -142,16 +323,16 @@ func TestRecordTabExitsBudgetStopsProbing(t *testing.T) {
 	const agentName = "af_dead_shell"
 	shellA := agentName + tmuxTabSeparator + "terminal"
 	shellB := agentName + tmuxTabSeparator + "extra"
-	livenessAnswers(t, map[string][2]bool{shellA: {false, true}, shellB: {false, true}})
 	inst, _ := shellTabFixture(t, map[string]bool{agentName: true, shellA: true, shellB: true})
 	inst.Tabs = append(inst.Tabs, &Tab{ID: "shell-b", Name: "extra", Kind: TabKindShell,
 		tmux: inst.Tabs[1].tmux})
 	probed := 0
 	prev := probeTabLiveness
+	t.Cleanup(func() { probeTabLiveness = prev })
 	probeTabLiveness = func(ts *tmux.TmuxSession) (bool, bool) {
 		probed++
 		time.Sleep(recordExitsBudget + 500*time.Millisecond)
-		return prev(ts)
+		return false, true
 	}
 
 	inst.RecordTabExits()
@@ -162,17 +343,52 @@ func TestRecordTabExitsBudgetStopsProbing(t *testing.T) {
 }
 
 // The async kick is once-in-flight: snapshot reads may call it every poll
-// without ever waiting on tmux (R4) or stacking probes.
+// without ever waiting on tmux (R4) or stacking probes. The count is observed
+// through the real exec, so removing the CAS fails this test (M3).
 func TestKickShellExitProbeOnceInFlight(t *testing.T) {
-	livenessAnswers(t, nil)
-	inst, _ := shellTabFixture(t, map[string]bool{"af_dead_shell": true, "af_dead_shell__terminal": true})
+	const agentName = "af_dead_shell"
+	shellName := agentName + tmuxTabSeparator + "terminal"
+	probe := newStrictProbe()
+	probe.set(shellName, absentAnswer(shellName))
+	inst := shellTabFixtureExec(t, probe.exec())
+
 	inst.shellExitProbeRunning.Store(true) // simulate an in-flight pass
-	inst.KickShellExitProbe()              // must return without starting another
-	assert.True(t, inst.shellExitProbeRunning.Load())
+	inst.KickShellExitProbe(nil)           // must return without starting another
+	assert.Never(t, func() bool { return probe.count(shellName) > 0 },
+		500*time.Millisecond, 25*time.Millisecond,
+		"an in-flight pass must suppress the kick — no second probe runs")
+
 	inst.shellExitProbeRunning.Store(false)
-	inst.KickShellExitProbe()
+	inst.KickShellExitProbe(nil)
 	assert.Eventually(t, func() bool { return !inst.shellExitProbeRunning.Load() },
 		5*time.Second, 5*time.Millisecond, "the kicked pass completes and clears the flag")
+}
+
+// The kick's onChanged callback is the publish edge (N3): it fires only when
+// a pass actually changed a row, so a web client sees the stamp within one
+// event and steady-state passes publish nothing.
+func TestKickShellExitProbeCallbackFiresOnEdge(t *testing.T) {
+	const agentName = "af_dead_shell"
+	shellName := agentName + tmuxTabSeparator + "terminal"
+	probe := newStrictProbe()
+	probe.set(shellName, absentAnswer(shellName))
+	inst := shellTabFixtureExec(t, probe.exec())
+
+	fired := make(chan struct{}, 1)
+	inst.KickShellExitProbe(func() { fired <- struct{}{} })
+	select {
+	case <-fired:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a pass that stamped must run onChanged")
+	}
+
+	// A second pass with the same answer changes nothing — no callback.
+	inst.KickShellExitProbe(func() { fired <- struct{}{} })
+	select {
+	case <-fired:
+		t.Fatal("a no-change pass must not run onChanged")
+	case <-time.After(300 * time.Millisecond):
+	}
 }
 
 // A shell whose exit was stamped before its session was lost still respawns
@@ -267,9 +483,6 @@ func TestTabDead(t *testing.T) {
 		assert.True(t, inst.TabDead(1))
 	})
 	t.Run("unstamped is never dead", func(t *testing.T) {
-		// Even a definitively-absent session answers not-dead until the stamp
-		// lands: absence is evidence only once a liveness probe PROVES it.
-		livenessAnswers(t, map[string][2]bool{shellName: {false, true}})
 		inst, _ := shellTabFixture(t, map[string]bool{agentName: true, shellName: true})
 		assert.False(t, inst.TabDead(1))
 	})

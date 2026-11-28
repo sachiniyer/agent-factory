@@ -4,6 +4,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/agentproto"
 	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/task"
 )
@@ -486,6 +487,15 @@ func (m *Manager) RefreshStatuses() {
 	probes := make([]worktreeProbeTarget, 0, len(entries))
 	for _, e := range entries {
 		probes = append(probes, worktreeProbeTarget{repoID: e.repoID, instance: e.instance})
+		// Shell-exit evidence also refreshes here: a web-only client takes no
+		// snapshots, so the poll's kick is the only thing that ever looks
+		// (#7944 N3). The pass is once-in-flight and never blocks the loop —
+		// its stamp lands on a later read, and an edge publishes
+		// session.updated itself.
+		inst := e.instance
+		inst.KickShellExitProbe(func() {
+			m.publishEvent(agentproto.EventSessionUpdated, inst.ToInstanceData())
+		})
 	}
 	m.refreshWorktreesMissing(probes)
 

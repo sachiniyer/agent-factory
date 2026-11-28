@@ -7068,7 +7068,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "3730d1d73adb";
+var CLIENT_VERSION = "a8fdb7629b4c";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -21592,7 +21592,7 @@ function tabBarSig(state) {
   const shown = [...new Set(state.shownTabs)].sort((a, b) => a - b);
   return JSON.stringify([
     selected.id ?? "",
-    tabs.map((t) => [t.kind, t.name]),
+    tabs.map((t) => [t.kind, t.name, t.exit != null]),
     active,
     shown,
     canRename,

@@ -78,6 +78,31 @@ func TestSidebarTreeRendersTabChildren(t *testing.T) {
 	assert.NotContains(t, out, "├ 1 Agent · open")
 }
 
+// TestSidebarTreeDeadMarkerShellOnly pins the " · dead" tree row at the
+// WIRING level (#7944): renderTabRow must pass the stamped exit down for a
+// SHELL tab (a mutation dropping that plumbing leaves no unit failure
+// otherwise) and must NOT pass it for a process tab, whose pane already
+// carries tmux's own "Pane is dead" screen (R5).
+func TestSidebarTreeDeadMarkerShellOnly(t *testing.T) {
+	s := newTreeSidebar(t, 1)
+	s.SetSize(60, 24)
+	s.SetSelectedInstance(0)
+	inst := s.proj.GetInstances()[0]
+	inst.Tabs[1].Exit = &session.TabExit{} // the shell tab, stamped
+	inst.AddTabForTest("proc", session.TabKindProcess)
+	inst.Tabs[2].Exit = &session.TabExit{} // a dead process tab
+
+	out := s.String()
+	assert.Contains(t, out, "Terminal · dead",
+		"the stamped shell tab's tree row reads dead")
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "proc") {
+			assert.NotContains(t, line, "· dead",
+				"the process tab's row keeps master's unmarked form")
+		}
+	}
+}
+
 // TestSidebarTreeOpenMarkerClearsWithLastPane is the first #3996 regression:
 // hiding the only workspace pane leaves no tab marked open in the rail.
 func TestSidebarTreeOpenMarkerClearsWithLastPane(t *testing.T) {

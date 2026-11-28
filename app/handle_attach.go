@@ -340,7 +340,7 @@ func interactiveTabGuard(inst *session.Instance, tabIdx int) error {
 		return nil
 	}
 	return fmt.Errorf("tab '%s' is dead — press %s to close it, then %s for a new one",
-		tabs[tabIdx].Name,
+		session.TabLabel(tabs[tabIdx]),
 		keys.GlobalKeyBindings[keys.KeyCloseTab].Help().Key,
 		keys.GlobalKeyBindings[keys.KeyNewTab].Help().Key)
 }

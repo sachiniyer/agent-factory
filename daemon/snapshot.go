@@ -6,6 +6,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/agentproto"
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/session"
 )
@@ -395,8 +396,13 @@ func (m *Manager) SnapshotWithSkipped(repoID string) ([]session.InstanceData, []
 			// a restore or a reader looks, so the probe pass runs in the
 			// background and its stamp lands on the NEXT read. A shell whose
 			// session vanished since the last pass reports exit: null until
-			// then — the truthful "not provably ended" answer, not a guess.
-			entry.instance.KickShellExitProbe()
+			// then — the truthful "not provably ended" answer, not a guess. A
+			// pass that lands an edge publishes it, so a live web client sees
+			// the stamp within one event rather than on the next manual poll.
+			inst := entry.instance
+			inst.KickShellExitProbe(func() {
+				m.publishEvent(agentproto.EventSessionUpdated, inst.ToInstanceData())
+			})
 			// The client payload is a PROJECTION: InstanceData doubles as the
 			// instances.json record, so it carries the daemon-side limit-wall
 			// machinery (raw pane anchors, runtime pins, the retired shadow)

@@ -99,8 +99,12 @@ func TestDeadTabClause(t *testing.T) {
 	inst := &session.Instance{Tabs: []*session.Tab{
 		{Kind: session.TabKindAgent, Name: "Agent"},
 		{Kind: session.TabKindShell, Name: "terminal", Exit: &session.TabExit{StatusKnown: true}},
+		{Kind: session.TabKindProcess, Name: "serve", Exit: &session.TabExit{StatusKnown: true, Status: 0}},
 	}}
-	assert.Equal(t, " · dead", deadTabClause(inst, 1), "a tab with a recorded exit names itself dead")
+	assert.Equal(t, " · dead", deadTabClause(inst, 1), "a dead shell tab names itself dead")
 	assert.Equal(t, "", deadTabClause(inst, 0), "a live tab carries no dead clause")
 	assert.Equal(t, "", deadTabClause(inst, 5), "an out-of-range tab carries no dead clause")
+	// Shell kind only: a stamped PROCESS exit keeps master's unmarked header —
+	// its pane carries tmux's own "Pane is dead" screen (#7944 R5).
+	assert.Equal(t, "", deadTabClause(inst, 2), "a dead process tab never gets the header marker")
 }

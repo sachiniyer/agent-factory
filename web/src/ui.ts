@@ -3527,7 +3527,7 @@ export function tabBarSig(state: AppState): string {
   const shown = [...new Set(state.shownTabs)].sort((a, b) => a - b);
   return JSON.stringify([
     selected.id ?? "",
-    tabs.map((t) => [t.kind, t.name]),
+    tabs.map((t) => [t.kind, t.name, t.exit != null]),
     active,
     shown,
     canRename,

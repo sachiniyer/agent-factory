@@ -372,11 +372,12 @@ func (m *home) interactivePollPauseCmd() tea.Cmd {
 // enforceInteractiveInvariant drops back to nav mode whenever interactive mode's
 // premise breaks: the mode means "keystrokes forward into the FOCUSED pane's live
 // attachment", so a closed/hidden pane, focus moved off the pane, a missing
-// attachment, or a tab whose PTY has recorded its exit each end it. A dead pane
-// keeps its repaint-only attachment — the "Pane is dead" screen is live content —
-// so the missing-attachment check alone never fires for it; the stamped Exit is
-// the readable signal, landing via the roster reconcile a poll or two after tmux
-// held the pane (#7944). Every keystroke and every sync tick funnels through
+// attachment, or a shell tab with a stamped exit each end it. A dead shell's
+// tmux session is gone outright — there is no held pane, so the missing-
+// attachment check alone never says so; the stamped Exit is the readable
+// signal, landing via the async probe pass or the roster reconcile a poll or
+// two after the death is provable (#7944). Every keystroke and every sync
+// tick funnels through
 // this, so the stale-mode window is at most one tick. Idempotent.
 func (m *home) enforceInteractiveInvariant() {
 	if !m.interactive {
@@ -389,12 +390,12 @@ func (m *home) enforceInteractiveInvariant() {
 }
 
 // tabExited reports whether the SHELL tab at idx already carries a recorded
-// exit — the stamped evidence the roster reconcile mirrors — without probing
-// tmux. Callers running per-keystroke pay only a lock; a provable death that
-// has not been stamped yet is interactiveTabGuard's read, not this one
-// (#7944). Only the shell kind ends interactive mode: a dead process tab's
-// pane still exists (remain-on-exit), so interactive there stays exactly as
-// on master.
+// exit — the stamp the async probe pass or the roster reconcile wrote —
+// without probing tmux. Callers running per-keystroke pay only a lock; a
+// provable death that has not been stamped yet is interactiveTabGuard's
+// read, not this one (#7944). Only the shell kind ends interactive mode: a
+// dead process tab's pane still exists, so interactive there stays exactly
+// as on master.
 func tabExited(inst *session.Instance, idx int) bool {
 	if inst == nil {
 		return false

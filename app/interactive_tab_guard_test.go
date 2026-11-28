@@ -28,7 +28,7 @@ func TestInteractiveTabGuard(t *testing.T) {
 	assert.Contains(t, err.Error(), "is dead", "the hint says the tab is dead")
 	assert.Contains(t, err.Error(), "press w to close it, then t for a new one",
 		"the hint names the existing close-then-recreate affordance")
-	assert.Contains(t, err.Error(), "'terminal'", "the hint names the tab")
+	assert.Contains(t, err.Error(), "'Terminal'", "the hint names the tab as every surface renders it")
 
 	// The agent tab's liveness is interactiveGuard's session-level fence — the
 	// tab guard must not double-fence it, and an out-of-range index is not a

@@ -316,11 +316,12 @@ export interface TabData {
   /** The proposal slug of a docs tab (TabKind.Docs); absent for other kinds.
    *  Mirrors session.TabData.Proposal (session/storage.go). */
   proposal?: string;
-  /** How the tab's PTY ended (TabKind.Shell / TabKind.Process), when the daemon
-   *  observed it — the remain-on-exit dead pane's status/time, or af's own stop
-   *  reason. Absent means the tab is live (or never provably ended), NOT that
-   *  the field is unimplemented. Mirrors session.TabExitData; the tab strip
-   *  reads only its presence (#7944). */
+  /** How the tab's runtime ended (TabKind.Shell / TabKind.Process), when the
+   *  daemon has proven it — a process tab's held-pane status, a shell tab's
+   *  proven-gone tmux session, or af's own stop reason. Absent means the tab
+   *  is live (or never provably ended), NOT that the field is unimplemented.
+   *  Mirrors session.TabExitData; the tab strip reads only its presence
+   *  (#7944). */
   exit?: TabExitData | null;
   /** Daemon proxy decision; absent only on older daemon records. */
   web_proxied?: boolean;

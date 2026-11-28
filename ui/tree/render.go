@@ -848,11 +848,12 @@ func formatPaneChurnAge(churnAt, now time.Time) string {
 // previews another tab. Reserve it before truncating the label.
 const activeTabMarker = " · open"
 
-// deadTabMarker names a tab whose PTY has recorded its exit (#7944): it
+// deadTabMarker names a SHELL tab whose exit is stamped (#7944) — proven
+// absence of its tmux session, stamped by the daemon's async probe pass. It
 // replaces activeTabMarker — a dead tab open in a pane still reads dead,
-// because the pane shows the "Pane is dead" screen, and " · open" on it would
-// repeat exactly the live-looking lie the bug reported. Reserve it before
-// truncating the label, same as the live marker.
+// because its session is gone and " · open" on it would repeat exactly the
+// live-looking lie the bug reported. Reserve it before truncating the label,
+// same as the live marker.
 const deadTabMarker = " · dead"
 
 // RenderTab renders one tab child row of an expanded instance: an indented

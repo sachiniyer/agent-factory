@@ -1785,11 +1785,12 @@ _expect_dead_shell_tab_renders() {
     if [ "$rc" -eq 0 ]; then
         # The daemon stamps the exit on its next probe pass (async — a
         # shell's session is gone outright, so the evidence is a
-        # liveness-proven absence, and `exit` carries no status). kind_name is
-        # the wire's kind string; kind is an integer.
+        # liveness-proven absence, and `exit` carries no status). Select the
+        # dead tab by name — the step created exactly the "shell" tab, and a
+        # positional select would silently pass on the wrong row.
         deadline=$(( $(_af_now) + 15 ))
         until AGENT_FACTORY_HOME="$AGENT_FACTORY_HOME" "$bin" sessions get cycle --repo "$AF_DRIVER_REPO" 2>/dev/null \
-            | jq -e '.tabs[] | select(.kind_name == "shell") | .exit != null' >/dev/null 2>&1; do
+            | jq -e '.tabs[] | select(.name == "shell") | .exit != null' >/dev/null 2>&1; do
             if [ "$(_af_now)" -ge "$deadline" ]; then
                 _af_fail 'the dead shell tab never reported a stamped exit'
                 rc=1
@@ -1806,10 +1807,11 @@ _expect_dead_shell_tab_renders() {
         af_resize "$saved_cols" 40 || rc=1
         deadline=$(( $(_af_now) + AF_DRIVER_TIMEOUT ))
         while [ "$rc" -eq 0 ]; do
-            # "Terminal · dead" is text only the fix produces, on the shell
-            # tab's row only — never the one-shot's row, never tmux's own
-            # "Pane is dead" banner (which says nothing about the tab row).
-            if af_capture | grep -qE -- 'Terminal · dead' \
+            # The tree ROW is what must read dead — anchor on the ├/└
+            # connector so the pane header's own "Terminal · dead" can't
+            # satisfy the first half. The label may render truncated
+            # ("Termin… · dead"), so match the name loosely.
+            if af_capture | grep -qE -- '[├└].*Termin.*· dead' \
                 && _af_pane_header_row | grep -qE -- '· dead'; then
                 break
             fi
