@@ -476,9 +476,16 @@ func TestAbsentRootDeleteNamesASettlingRemedyForAPreRootPathSession(t *testing.T
 	// A pre-#1933 off-box row: a materialized session (it has a session
 	// id) whose row never recorded a RepoPath, so no repository can ever
 	// be named for it — and being remote it has no local worktree for
-	// archive to relocate, so archive cannot act on it either.
-	offboxID := config.RepoIDFromRoot(filepath.Clean("/remote/box-7"))
+	// archive to relocate, so archive cannot act on it either. The
+	// daemon keys a session under the repo file its durable row was
+	// loaded from — for a worktree-less row, the path-derived rid its
+	// own storage checkpoint resolves — so the fixture's map key and
+	// storage identity agree the way a loaded row always has them
+	// agree; keying them apart would make the checkpoint write a second
+	// repo's file and the title stop resolving unscoped.
+	offboxID := session.RepoIDForStoragePath("/remote/box-7/workspace")
 	inst := runningInstance(t, "offbox-sandbox", "/remote/box-7/workspace", "")
+	inst.PinStorageRepoID(offboxID)
 	inst.SetBackend(fakeRemoteBackend{session.NewFakeBackend()})
 	manager.mu.Lock()
 	manager.instances[daemonInstanceKey(offboxID, "offbox-sandbox")] = inst
