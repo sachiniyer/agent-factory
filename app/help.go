@@ -380,7 +380,7 @@ func (h helpTypeGeneral) toContentWidth(contentWidth int) string {
 			{helpKey(keys.KeyCloseTab), "Delete tab · asks first; agent stays"},
 			{helpKey(keys.KeyRenameTab), "Rename a web, process, VS Code or docs tab"},
 			{helpKey(keys.KeyMoveTabLeft) + "/" + helpKey(keys.KeyMoveTabRight), "Move tab left or right"},
-			{helpKey(keys.KeyShiftUp) + "/" + helpKey(keys.KeyShiftDown), "Scroll preview in navigation mode"},
+			{helpKey(keys.KeyShiftUp) + "/" + helpKey(keys.KeyShiftDown), "Scroll the selected tab's pane in navigation mode"},
 		}},
 		{title: "Full-screen scrolling:", rows: []helpRow{
 			{"Claude", claudeAttachedScrollControls},
@@ -448,7 +448,7 @@ func (h helpTypeInstanceAttach) toContent() string {
 		titleStyle.Render("Attaching to session"),
 		"",
 		descStyle.Render("The attached program owns input and scrolling."),
-		descStyle.Render("AF's ") + keyStyle.Render(helpKey(keys.KeyShiftUp)+"/"+helpKey(keys.KeyShiftDown)) + descStyle.Render(" preview scrolling works only in navigation mode."),
+		descStyle.Render("AF's ") + keyStyle.Render(helpKey(keys.KeyShiftUp)+"/"+helpKey(keys.KeyShiftDown)) + descStyle.Render(" pane scrolling works only in navigation mode."),
 	}
 	if agent, controls := attachedScrollControls(h.agent); agent != "" {
 		lines = append(lines, descStyle.Render(fmt.Sprintf("%s owns attached scrolling: %s.", agent, controls)))

@@ -110,7 +110,7 @@ show. A TUI running behind its keys could otherwise skip the target, or let
 | `a` | archive | | `r` | restore |
 | `q` | quit |
 | `e` | hooks editor |
-| `Ctrl-P` | switch project | | `Ctrl-U`/`Ctrl-D` | preview scroll |
+| `Ctrl-P` | switch project | | `Ctrl-U`/`Ctrl-D` | scroll pane |
 | `Ctrl-W` | detach (full-screen) |
 
 While naming a new instance the form owns the keyboard and its keys are fixed:

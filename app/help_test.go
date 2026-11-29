@@ -319,7 +319,7 @@ func TestInstanceAttachHelpShowsProceedCancelAndDetach(t *testing.T) {
 
 	for _, want := range []string{
 		"The attached program owns input and scrolling",
-		"preview scrolling works only in navigation mode",
+		"pane scrolling works only in navigation mode",
 		"enter attach full-screen · esc cancel",
 		"Detach later with",
 		"ctrl+w",
@@ -434,10 +434,10 @@ func TestHelpAttachOnlyNamesControlsForAgentTab(t *testing.T) {
 		"a remote tab with no local resolved command must not guess controls from Instance.Program")
 }
 
-func TestGeneralHelpSeparatesPreviewAndAttachedScrolling(t *testing.T) {
+func TestGeneralHelpSeparatesPaneAndAttachedScrolling(t *testing.T) {
 	content := helpTypeGeneral{}.toContent()
 
-	require.Contains(t, content, "Scroll preview in navigation mode")
+	require.Contains(t, content, "Scroll the selected tab's pane in navigation mode")
 	require.Contains(t, content, "Claude")
 	require.Contains(t, content, claudeAttachedScrollControls)
 	require.Contains(t, content, "Codex")
