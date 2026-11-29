@@ -141,6 +141,8 @@ func TestDeadPaneProcesses_UnreapedArmRequiresThisSessionsMarker(t *testing.T) {
 	require.Error(t, perr, "an unmarked live pid behind an unreaped dead row must surface a capture error, not a successful empty capture")
 	require.ErrorIs(t, perr, errDeadPaneOwnershipAmbiguous,
 		"the refusal must carry the sentinel every kill-session path gates on")
+	require.Contains(t, perr.Error(), "af sessions kill",
+		"the refusal must name the remedy, as the sibling pane-row errors do")
 	require.False(t, asLive, "an unmarked live pid behind an unreaped dead row must not be captured as a live root")
 	require.Empty(t, procs, "an unmarked live pid behind an unreaped dead row must capture no survivors")
 
