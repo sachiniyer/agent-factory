@@ -348,11 +348,19 @@ func distinguishListingMiss(porcelain, worktreePath, repoPath string) error {
 // that survived a symlinked-ancestor retarget is still in the listing under a
 // different spelling, and its shared leaf name is the available evidence that
 // the miss was a comparison artifact rather than proven absence. The comparison
-// is deliberately lexical (no symlink resolution): a same-basename entry whose
-// own resolution currently fails still counts, because its presence is the
-// evidence the registration may still exist.
+// uses the resolved leaf basename, not the recorded path's lexical leaf, for
+// the same reason worktreeListed does: a leaf symlink whose name differs from
+// its target must not be filtered out before the frozen registration it still
+// lists under the target's basename is counted. A resolution failure (a
+// dangling leaf, an unreadable ancestor — #7286/#7295) falls back to the
+// recorded lexical leaf, the conservative refuse-leaning direction: a
+// same-basename entry under the recorded spelling still counts as evidence
+// the registration survived.
 func listingHasBasename(porcelain, worktreePath string) bool {
 	targetBase := filepath.Base(filepath.Clean(worktreePath))
+	if resolved, err := pathutil.ResolveForCompareWith(worktreePath, filepath.EvalSymlinks, os.Lstat); err == nil {
+		targetBase = filepath.Base(resolved)
+	}
 	for _, field := range strings.Split(strings.TrimSuffix(porcelain, "\x00"), "\x00") {
 		if !strings.HasPrefix(field, "worktree ") {
 			continue
@@ -526,7 +534,18 @@ func worktreeListed(porcelain, worktreePath string) (bool, error) {
 		}
 		return false, fmt.Errorf("cannot normalize worktree path %s: %w", worktreePath, err)
 	}
-	targetBase := filepath.Base(filepath.Clean(worktreePath))
+	// The registered entry's leaf name is git's frozen (resolved-at-add-time)
+	// spelling, not the recorded path's lexical leaf: a leaf symlink whose name
+	// differs from its target would otherwise be filtered out before
+	// resolution, so a frozen registration that survived a leaf-symlink
+	// retarget — still listed under the target's basename while the recorded
+	// symlink now resolves to a differently-named occupant — would be missed
+	// and the miss read as genuine deregistration. target is already resolved
+	// through the error-aware resolver above, so its basename is the resolved
+	// leaf name. The dangling-leaf case never reaches here: it is settled by
+	// listTargetViaDanglingLeaf above, which compares against the link target's
+	// resolved spelling instead.
+	targetBase := filepath.Base(target)
 	// TrimSuffix first so the terminator does not yield a trailing empty record;
 	// the empty records that remain are the entry separators, skipped below.
 	for _, field := range strings.Split(strings.TrimSuffix(porcelain, "\x00"), "\x00") {

@@ -473,3 +473,121 @@ func TestWorktreeListed_DanglingLeafSymlinkStillRegisteredViaFrozenListing(t *te
 	require.NoError(t, err, "the dangling-leaf fallback must not surface an error when the listing answers")
 	assert.True(t, listed, "the surviving registration must be reported as registered, not settled away")
 }
+
+// retargetedLeafSymlinkToUnregisteredOccupantRepo builds the variant of the
+// retarget reproduction where the recorded worktree path is itself a LEAF
+// symlink (not a symlinked ancestor) whose name differs from its target, and
+// that symlink is then re-pointed at a different existing directory that shares
+// the original registration's leaf basename but carries no `.git` pointer.
+//
+// git froze the registration at the real path the symlink resolved to at
+// `worktree add` time; AF stores the symlink. After the retarget, the stored
+// spelling resolves to the unrelated occupant (no .git pointer) while
+// `git worktree list` still names the frozen registration under its own
+// (different) basename. The basename filter in worktreeListed and the
+// same-basename arbitration in distinguishListingMiss must use the resolved
+// leaf basename so the frozen registration is still counted: a lexical filter
+// on the recorded symlink's name skips it, the miss reads as genuine
+// deregistration, and RemoveWorktreeDir authorizes os.RemoveAll of the symlink
+// and reports success while the registration survives — losing the session
+// record and risking the branch's unique commits.
+//
+// It returns (repoRoot, worktreePath, frozenRegistration, canary) where
+// worktreePath is the leaf symlink AF stores, frozenRegistration is the real
+// path git still lists, and canary is a file planted in the unrelated occupant.
+func retargetedLeafSymlinkToUnregisteredOccupantRepo(t *testing.T) (string, string, string, string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation needs privileges on Windows")
+	}
+
+	base := t.TempDir()
+	repoRoot := filepath.Join(base, "repo")
+	require.NoError(t, os.MkdirAll(repoRoot, 0o755))
+	runGit(t, repoRoot, "init", "-q", "-b", "master", ".")
+	runGit(t, repoRoot, "commit", "-q", "--allow-empty", "-m", "initial")
+
+	// git froze the registration at the real path; AF stores the leaf symlink
+	// whose name differs from the real checkout's basename.
+	frozenRegistration := filepath.Join(base, "orig", "realWt")
+	require.NoError(t, os.MkdirAll(filepath.Dir(frozenRegistration), 0o755))
+	runGit(t, repoRoot, "worktree", "add", "-q", "-b", "af-leaf", frozenRegistration)
+	worktreePath := filepath.Join(base, "ln")
+	require.NoError(t, os.Symlink(frozenRegistration, worktreePath))
+
+	// Sanity: git lists the real path (basename realWt), not the symlink.
+	listing := gitOut(t, realGitPath(t), repoRoot, "worktree", "list", "--porcelain", "-z")
+	require.Contains(t, listing, frozenRegistration,
+		"sanity: git froze the registration at the real path the leaf symlink resolved to")
+
+	// Re-point the leaf symlink at a different existing directory that shares
+	// the registration's leaf basename (realWt) but carries no `.git` pointer —
+	// an operator re-point onto a different mount with the same leaf name.
+	unrelatedDir := filepath.Join(base, "other", "realWt")
+	require.NoError(t, os.MkdirAll(unrelatedDir, 0o755))
+	canary := filepath.Join(unrelatedDir, "unrelated-file.txt")
+	require.NoError(t, os.WriteFile(canary, []byte("must survive — not a worktree"), 0o644))
+	require.NoError(t, os.Remove(worktreePath))
+	require.NoError(t, os.Symlink(unrelatedDir, worktreePath))
+
+	// Sanity: the stored spelling now resolves to the unrelated occupant (no
+	// .git pointer), while git's registration is untouched (still names the
+	// frozen real path).
+	_, statErr := os.Stat(filepath.Join(worktreePath, ".git"))
+	require.True(t, os.IsNotExist(statErr),
+		"sanity: the retargeted occupant carries no .git pointer")
+	listing = gitOut(t, realGitPath(t), repoRoot, "worktree", "list", "--porcelain", "-z")
+	require.Contains(t, listing, frozenRegistration,
+		"sanity: git still lists the worktree at its frozen spelling")
+
+	return repoRoot, worktreePath, frozenRegistration, canary
+}
+
+// TestDistinguishListingMiss_LeafSymlinkRetargetToSameBasenameRefuses is the
+// probe-level regression for the resolved-leaf-basename finding. When the
+// recorded worktree path is a leaf symlink whose name differs from its target
+// and the symlink is retargeted to a different existing directory (no .git
+// pointer) that shares the registration's leaf basename, distinguishListingMiss
+// must NOT classify the miss as a genuine deregistration: the listing still
+// names the frozen registration under the target's basename, which the
+// resolved-leaf-basename arbitration must count.
+func TestDistinguishListingMiss_LeafSymlinkRetargetToSameBasenameRefuses(t *testing.T) {
+	sandboxHome(t)
+	repoRoot, worktreePath, _, _ := retargetedLeafSymlinkToUnregisteredOccupantRepo(t)
+
+	porcelain := gitOut(t, realGitPath(t), repoRoot, "worktree", "list", "--porcelain", "-z")
+
+	missErr := distinguishListingMiss(porcelain, worktreePath, repoRoot)
+	require.Error(t, missErr,
+		"a leaf-symlink retarget to an unregistered same-basename occupant must not authorize removal — the listing still names the frozen registration")
+}
+
+// TestRemoveWorktreeDir_LeafSymlinkRetargetToSameBasenameRetainsRegistration is
+// the end-to-end regression for the resolved-leaf-basename finding. In the
+// leaf-symlink retarget state, `git worktree remove -f` cannot remove the
+// stored spelling (it resolves to the unrelated occupant, not a registration),
+// so RemoveWorktreeDir must refuse with ErrWorktreeStillRegistered and leave
+// the frozen registration and its branch intact rather than os.RemoveAll-ing
+// the symlink and reporting success while git still owns the worktree.
+func TestRemoveWorktreeDir_LeafSymlinkRetargetToSameBasenameRetainsRegistration(t *testing.T) {
+	sandboxHome(t)
+	repoRoot, worktreePath, frozenRegistration, canary := retargetedLeafSymlinkToUnregisteredOccupantRepo(t)
+
+	_, err := RemoveWorktreeDir(repoRoot, worktreePath)
+
+	require.Error(t, err, "RemoveWorktreeDir must not succeed against a retargeted leaf symlink with a surviving registration")
+	require.ErrorIs(t, err, ErrWorktreeStillRegistered,
+		"the failure must be classifiable so reset PRESERVES the session record for a re-run")
+	// The frozen registration and its branch must survive.
+	listing := gitOut(t, realGitPath(t), repoRoot, "worktree", "list", "--porcelain", "-z")
+	require.Contains(t, listing, frozenRegistration,
+		"the surviving registration must not be swept away while the record is dropped")
+	branches := gitOut(t, realGitPath(t), repoRoot, "branch", "--list", "af-leaf")
+	require.Contains(t, branches, "af-leaf",
+		"the branch's unique commits must not be left unreachable by a dropped record")
+	// The unrelated occupant's files survive regardless (RemoveAll on the symlink
+	// would only remove the link, but the registration surviving is the data-loss
+	// signal this test pins).
+	assert.FileExists(t, canary,
+		"the unrelated occupant's files must survive")
+}
