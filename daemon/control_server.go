@@ -343,7 +343,7 @@ func (s *controlServer) ExplainConfig(req ExplainConfigRequest, resp *ExplainCon
 // set` and the TUI editor call it over the control socket — so the mutation
 // admission gate above answers "is a config write admissible right now"
 // identically for all of them, and a refusal lands before anything reaches
-// disk. The daemon does not own config.toml (see the control_types.go note);
+// disk. The daemon does not own config.toml (see the control_types_config.go note);
 // the file lock inside SetGlobalConfigValue is what makes this safe against a
 // concurrent hand-edit or daemonless CLI write, so this method must not
 // pre-read, cache, or merge anything around it.

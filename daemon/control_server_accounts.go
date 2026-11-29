@@ -4,7 +4,7 @@ package daemon
 // sit alongside its request/response types (control_types_accounts.go) so the
 // three handlers that act on the registered-account roster read as one surface.
 // The config-agent pair (SpawnConfigAgent/ReapConfigAgent) is a different
-// surface — its types stayed in control_types.go — so it stays put too.
+// surface — its types live in control_types_config.go — so it stays put too.
 
 import "context"
 
