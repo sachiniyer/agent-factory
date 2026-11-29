@@ -374,6 +374,16 @@ func TestProjectPickerRebindConflictClampsCursor(t *testing.T) {
 	}
 }
 
+// setRebindConflictPreserving performs the three steps the rebind-conflict
+// path runs when the conflict-time session snapshot never answered: merge the
+// registry-side union into the kept rows, reseat the cursor and rebind target
+// on the rebuilt list, then surface the refusal message.
+func (p *ProjectPickerOverlay) setRebindConflictPreserving(msg string, projects []Project, registryDegraded bool) {
+	p.all = MergePreservingSessionRows(p.all, projects, registryDegraded)
+	p.reseatAfterConflictRebuild()
+	p.SetRebindError(msg)
+}
+
 // TestProjectPickerRebindConflictPreservesRowsOnFailedSnapshot pins the #4888
 // round-4 review finding: when the conflict-time session snapshot never
 // answers, the refreshed list holds only the registry-side union — installing
@@ -399,7 +409,7 @@ func TestProjectPickerRebindConflictPreservesRowsOnFailedSnapshot(t *testing.T) 
 	// alpha's record moved (/old/alpha → /new/alpha, new repo identity, no
 	// longer missing), gone's record is deleted, and a registration newer
 	// than the picker appears. No row carries a session count.
-	p.SetRebindConflictPreserving("Rebound elsewhere, to /new/alpha · Enter retries from there", []Project{
+	p.setRebindConflictPreserving("Rebound elsewhere, to /new/alpha · Enter retries from there", []Project{
 		{Name: "alpha", Root: "/new/alpha", RepoID: "repo-new", RegistryID: "prj_aaa", RegistryRoot: "/new/alpha"},
 		{Name: "newbie", Root: "/repos/newbie", RepoID: "repo-nb", RegistryID: "prj_new", RegistryRoot: "/repos/newbie"},
 	}, false)
@@ -466,7 +476,7 @@ func TestProjectPickerRebindConflictPreservesRowsWhenRegistryIsDegraded(t *testi
 
 	// Both reads failed: the fresh list cannot describe any registry record,
 	// so nothing is proven gone — the old rows stay, counts included.
-	p.SetRebindConflictPreserving("Rebound elsewhere — refresh and retry", nil, true)
+	p.setRebindConflictPreserving("Rebound elsewhere — refresh and retry", nil, true)
 
 	if len(p.all) != 2 {
 		t.Fatalf("with both reads failed the existing rows must be kept whole, got %+v", p.all)
@@ -969,7 +979,7 @@ func TestProjectPickerRebindConflictCoalescesAReboundOntoASessionRepo(t *testing
 		// The conflict refresh failed on the session side: the fresh rows carry
 		// the registry union only, and the alpha record's rebind landed it on
 		// the repo the "sessions" row already owns — under a DIFFERENT RepoID.
-		p.SetRebindConflictPreserving("Rebound elsewhere, to /repos/shared · Enter retries from there", []Project{
+		p.setRebindConflictPreserving("Rebound elsewhere, to /repos/shared · Enter retries from there", []Project{
 			{Name: "alpha", Root: "/repos/shared", RepoID: "repo-shared", RegistryID: "prj_aaa", RegistryRoot: "/repos/shared", RegistryCheckoutID: "chk_new"},
 		}, false)
 
@@ -1014,7 +1024,7 @@ func TestProjectPickerRebindConflictCoalescesAReboundOntoASessionRepo(t *testing
 	if _, ok := p.TakeRebindRequest(); !ok {
 		t.Fatalf("the submitted rebind should reach the caller")
 	}
-	p.SetRebindConflictPreserving("Rebound elsewhere, to /repos/shared · Enter retries from there", []Project{
+	p.setRebindConflictPreserving("Rebound elsewhere, to /repos/shared · Enter retries from there", []Project{
 		{Name: "alpha", Root: "/repos/shared", RepoID: "repo-shared", RegistryID: "prj_aaa", RegistryRoot: "/repos/shared", RegistryCheckoutID: "chk_new"},
 	}, false)
 	p.HandleKeyPress(tea.KeyMsg{Type: tea.KeyEsc})
@@ -1044,7 +1054,7 @@ func TestProjectPickerRebindConflictDropsAStaleRowOnAReusedRoot(t *testing.T) {
 		t.Fatalf("the submitted rebind should reach the caller")
 	}
 
-	p.SetRebindConflictPreserving("Rebound elsewhere, to /repo · Enter retries from there", []Project{
+	p.setRebindConflictPreserving("Rebound elsewhere, to /repo · Enter retries from there", []Project{
 		{Name: "new", Root: "/repo", RepoID: "repo-new", RegistryID: "prj_aaa", RegistryRoot: "/repo", RegistryCheckoutID: "chk_new"},
 	}, false)
 
@@ -1068,7 +1078,7 @@ func TestProjectPickerRebindConflictKeepsADistinctSessionWorkspace(t *testing.T)
 		t.Fatalf("the submitted rebind should reach the caller")
 	}
 
-	p.SetRebindConflictPreserving("Rebound elsewhere, to /repo · Enter retries from there", []Project{
+	p.setRebindConflictPreserving("Rebound elsewhere, to /repo · Enter retries from there", []Project{
 		{Name: "new", Root: "/repo", RepoID: "repo-new", RegistryID: "prj_aaa", RegistryRoot: "/repo", RegistryCheckoutID: "chk_new"},
 	}, false)
 
@@ -1111,7 +1121,7 @@ func TestProjectPickerRebindConflictDropsARegistrationOnlyRowOnRepoChange(t *tes
 		t.Fatalf("the submitted rebind should reach the caller")
 	}
 
-	p.SetRebindConflictPreserving("Rebound elsewhere, to /repo-new · Enter retries from there", []Project{
+	p.setRebindConflictPreserving("Rebound elsewhere, to /repo-new · Enter retries from there", []Project{
 		{Name: "new", Root: "/repo-new", RepoID: "repo-new", RegistryID: "prj_aaa", RegistryRoot: "/repo-new", RegistryCheckoutID: "chk_new"},
 	}, false)
 
@@ -1360,7 +1370,7 @@ func TestRebindConflictReseatParksCursorWhenTheRecordVanishes(t *testing.T) {
 	// The registry read proves the record deleted; the failed session
 	// snapshot keeps its row only as session-only provenance — nothing in the
 	// rebuild still carries prj_gone's registration identity.
-	p.SetRebindConflictPreserving("Rebound elsewhere — its record is gone", []Project{
+	p.setRebindConflictPreserving("Rebound elsewhere — its record is gone", []Project{
 		{Name: "a", Root: "/repos/a", RepoID: "repo-a", RegistryID: "prj_a", RegistryRoot: "/repos/a"},
 	}, false)
 	p.HandleKeyPress(tea.KeyMsg{Type: tea.KeyEsc})

@@ -225,7 +225,8 @@ func TestProjectsSection_SnapshotRefreshUpdatesRowsLive(t *testing.T) {
 // old root on screen for as long as the poll stays unhealthy — the sidebar
 // must merge fresh registry truth into its last-known rows (registry fields
 // replace registry fields; session rows and counts survive as last-known),
-// the same merge the picker's SetRebindConflictPreserving applies.
+// the same merge — MergePreservingSessionRows — the picker's rebind-conflict
+// refresh applies.
 func TestProjectsSection_FailedSnapshotMergesFreshRegistryRows(t *testing.T) {
 	h := newTestHome(t)
 	h.repoRoot = "/repos/active"
