@@ -53,6 +53,11 @@ import (
 // command as the wrapper's last word — which is also what makes it runnable
 // here: tmux executes the string through the default shell, so the pane runs
 // `sh -c <command>` with the marker present in its environment.
+//
+// The session is created with `-e AF_SESSION=<name>`, mirroring production's
+// sessionEnvFlags: an af-launched pane root always carries that ownership
+// marker, and deadPaneProcesses' not-reaped arm relies on it to prove a live
+// pid behind an unreaped dead row is still this session's own pane root.
 func afPaneLaunch(command string) string {
 	return "env " + sessionenv.ExecMarker + "=1 sh -c " + shellquote.Quote(command)
 }
@@ -91,7 +96,8 @@ func startHeldPaneWithHook(t *testing.T, name, command string, hookOverride []st
 	// running (DeadPaneWithARunningRootStopsTheRoot) would leave the pane
 	// undead forever.
 	program := "exec sh " + shellquote.Quote(script)
-	require.NoError(t, exec.Command("tmux", "new-session", "-d", "-s", name, afPaneLaunch(program),
+	require.NoError(t, exec.Command("tmux", "new-session", "-d", "-s", name,
+		"-e", EnvMarkerSession+"="+name, afPaneLaunch(program),
 		";", "set-option", "-w", "-t", ExactTarget(name), "remain-on-exit", "on").Run())
 	require.NoError(t, exec.Command("tmux", panePidStampArgs(ExactTarget(name))...).Run())
 	if hookOverride != nil {
