@@ -1088,3 +1088,274 @@ func TestAbsentRootRefusalPrintsNoCommandWhenTheRootCannotProveTheKey(t *testing
 	}
 	assertAbsentRowSurvives(t, manager, project.ID, []string{derived, foreignID}, [][2]string{{foreignID, "foreign-keyed"}})
 }
+
+// TestProbeRootBelongingSweepsASymlinkedBareCloneChild pins the fix for the
+// dirent-type hazard in the one-level-down child sweep: os.ReadDir's
+// fs.DirEntry.IsDir() reports the LINK's type, not the target's, so a
+// symlink-to-directory child reports IsDir()==false. The buggy skip
+// (`if !child.IsDir() { continue }`) silently exempted it — fail-open,
+// violating the file's own fail-closed contract. The fix keeps a symlink
+// child as a sweep candidate and lets childPlainDir's Lstat probes (which
+// follow intermediate symlinks) classify the target.
+func TestProbeRootBelongingSweepsASymlinkedBareCloneChild(t *testing.T) {
+	parent := testguard.CanonicalTempDir(t)
+
+	// A bare-clone-shaped child inside a plain parent — the pre-#3358
+	// identity shape — holding the row's checkout marker.
+	clone := filepath.Join(parent, "clone.git")
+	chk := "chk_" + strings.Repeat("a", 32)
+	fakeCommonDir(t, clone, chk)
+
+	// Move the clone outside the root and replace it with a symlink. The
+	// marker is still readable through the link path (os.ReadDir and
+	// CheckoutIDsInCommonDir both follow symlinks), but the dirent type
+	// of the child is ModeSymlink, so IsDir()==false.
+	outside := testguard.CanonicalTempDir(t)
+	realClone := filepath.Join(outside, "clone.git")
+	if err := os.Rename(clone, realClone); err != nil {
+		t.Fatalf("move clone out: %v", err)
+	}
+	if err := os.Symlink(realClone, clone); err != nil {
+		t.Fatalf("symlink clone: %v", err)
+	}
+
+	verdict := probeRootBelonging(parent, chk)
+	if !verdict.owner {
+		t.Fatalf("a symlinked bare clone holding the row's marker must be swept and classified owner, not %+v", verdict)
+	}
+	if verdict.evidence != clone {
+		t.Fatalf("the evidence must name the symlinked child path %s: got %s", clone, verdict.evidence)
+	}
+}
+
+// TestProbeRootBelongingSkipsASymlinkedPlainChild pins the fix's discrimination:
+// a symlinked child whose target is DETERMINATELY not a repository (no .git,
+// no bare shape) is classified plain by childPlainDir — whose Lstat probes
+// follow the intermediate symlink — and correctly skipped. The fix does not
+// over-sweep: only repository-shaped or indeterminate symlink children stay.
+func TestProbeRootBelongingSkipsASymlinkedPlainChild(t *testing.T) {
+	parent := testguard.CanonicalTempDir(t)
+
+	// A symlinked child whose target is a plain directory — no .git, no
+	// HEAD/objects/refs — so childPlainDir answers "determinately not a
+	// repository" through the link.
+	plain := filepath.Join(parent, "plain")
+	if err := os.MkdirAll(plain, 0o755); err != nil {
+		t.Fatalf("mkdir plain: %v", err)
+	}
+	outside := testguard.CanonicalTempDir(t)
+	realPlain := filepath.Join(outside, "plain")
+	if err := os.Rename(plain, realPlain); err != nil {
+		t.Fatalf("move plain out: %v", err)
+	}
+	if err := os.Symlink(realPlain, plain); err != nil {
+		t.Fatalf("symlink plain: %v", err)
+	}
+
+	verdict := probeRootBelonging(parent, "chk_"+strings.Repeat("x", 32))
+	if !verdict.cleared {
+		t.Fatalf("a symlinked plain child with no marker must clear, not %+v", verdict)
+	}
+}
+
+// TestProbeRootBelongingMarksADanglingSymlinkChildUnproven pins the
+// fail-closed verdict for an indirection whose target cannot be resolved: a
+// symlinked child under a pre-#3358 parent could be the row's bare clone on
+// an unmounted volume — the row's recorded root can be absent precisely
+// because that volume is gone — so the unanswerable child is UNPROVEN,
+// never exempted. The file already rules a dangling .git GITFILE target
+// unproven for the same reason: a missing answer is not evidence that no
+// clone holds the marker (#7999 review).
+func TestProbeRootBelongingMarksADanglingSymlinkChildUnproven(t *testing.T) {
+	parent := testguard.CanonicalTempDir(t)
+
+	// A dangling symlink — its target does not exist. childPlainDir's Lstat
+	// probes would surface through the missing target as ErrNotExist on
+	// every shape check, reading "absent" where nothing was answered.
+	childDir := filepath.Join(parent, "dangling")
+	if err := os.Symlink(filepath.Join(parent, "nonexistent-target"), childDir); err != nil {
+		t.Fatalf("symlink dangling: %v", err)
+	}
+
+	verdict := probeRootBelonging(parent, "chk_"+strings.Repeat("x", 32))
+	if !verdict.unproven {
+		t.Fatalf("a dangling symlink child is unanswerable and fails closed to unproven, not %+v", verdict)
+	}
+	if !strings.Contains(verdict.reason, childDir) {
+		t.Fatalf("the unproven reason must name the child af could not resolve %s: %q", childDir, verdict.reason)
+	}
+}
+
+// TestProbeRootBelongingMarksASymlinkLoopChildUnproven pins the same
+// fail-closed verdict for an indirection that resolves only to itself: a
+// symlink loop is another unanswerable child — os.Stat's ELOOP — so it is
+// UNPROVEN rather than exempted on the dirent's say-so alone.
+func TestProbeRootBelongingMarksASymlinkLoopChildUnproven(t *testing.T) {
+	parent := testguard.CanonicalTempDir(t)
+
+	if err := os.Symlink(filepath.Join(parent, "loop-b"), filepath.Join(parent, "loop-a")); err != nil {
+		t.Fatalf("symlink a->b: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(parent, "loop-a"), filepath.Join(parent, "loop-b")); err != nil {
+		t.Fatalf("symlink b->a: %v", err)
+	}
+
+	verdict := probeRootBelonging(parent, "chk_"+strings.Repeat("x", 32))
+	if !verdict.unproven {
+		t.Fatalf("a symlink loop child is unanswerable and fails closed to unproven, not %+v", verdict)
+	}
+	if !strings.Contains(verdict.reason, "loop-") {
+		t.Fatalf("the unproven reason must name an unresolvable child: %q", verdict.reason)
+	}
+}
+
+// TestProbeRootBelongingMarksASymlinkThroughARegularFileUnproven pins the
+// fail-closed verdict for an indirection whose target path traverses a
+// non-directory — os.Stat's ENOTDIR: the target cannot be resolved to
+// anything, so the child is UNPROVEN, not read as absent.
+func TestProbeRootBelongingMarksASymlinkThroughARegularFileUnproven(t *testing.T) {
+	parent := testguard.CanonicalTempDir(t)
+
+	if err := os.WriteFile(filepath.Join(parent, "afile"), []byte("x\n"), 0o644); err != nil {
+		t.Fatalf("write afile: %v", err)
+	}
+	childDir := filepath.Join(parent, "through-file")
+	if err := os.Symlink(filepath.Join(parent, "afile", "inner"), childDir); err != nil {
+		t.Fatalf("symlink through a regular file: %v", err)
+	}
+
+	verdict := probeRootBelonging(parent, "chk_"+strings.Repeat("x", 32))
+	if !verdict.unproven {
+		t.Fatalf("a symlink whose target traverses a regular file is unanswerable and fails closed to unproven, not %+v", verdict)
+	}
+	if !strings.Contains(verdict.reason, childDir) {
+		t.Fatalf("the unproven reason must name the child af could not resolve %s: %q", childDir, verdict.reason)
+	}
+}
+
+// TestProbeRootBelongingSkipsASymlinkToARegularFile pins the exemption the
+// resolution buys: a symlinked child whose target EXISTS and is not a
+// directory — a top-level file link like AGENTS.md -> CLAUDE.md — is
+// determinately not a clone, because a marker directory cannot live inside
+// a file. Without the resolution such a child stayed in the sweep and its
+// marker read failed ENOTDIR, making an unrelated root unproven over an
+// ordinary file link (#7999 review).
+func TestProbeRootBelongingSkipsASymlinkToARegularFile(t *testing.T) {
+	parent := testguard.CanonicalTempDir(t)
+
+	if err := os.WriteFile(filepath.Join(parent, "CLAUDE.md"), []byte("# notes\n"), 0o644); err != nil {
+		t.Fatalf("write CLAUDE.md: %v", err)
+	}
+	if err := os.Symlink("CLAUDE.md", filepath.Join(parent, "AGENTS.md")); err != nil {
+		t.Fatalf("symlink AGENTS.md -> CLAUDE.md: %v", err)
+	}
+
+	verdict := probeRootBelonging(parent, "chk_"+strings.Repeat("x", 32))
+	if !verdict.cleared {
+		t.Fatalf("a symlink to an existing regular file is determinately not a clone and is exempt — the root must clear, not %+v", verdict)
+	}
+}
+
+// TestProbeRootBelongingClearsASymlinkedBareCloneWithADifferentMarker pins
+// the fix's discrimination through a symlink: a symlinked bare clone whose
+// marker directory reads cleanly but carries a DIFFERENT checkout id does not
+// own the row. The sweep reads through the link, finds no matching marker,
+// and clears — the same behavior as a non-symlinked child with a different
+// marker.
+func TestProbeRootBelongingClearsASymlinkedBareCloneWithADifferentMarker(t *testing.T) {
+	parent := testguard.CanonicalTempDir(t)
+
+	clone := filepath.Join(parent, "clone.git")
+	otherChk := "chk_" + strings.Repeat("d", 32)
+	fakeCommonDir(t, clone, otherChk)
+
+	outside := testguard.CanonicalTempDir(t)
+	realClone := filepath.Join(outside, "clone.git")
+	if err := os.Rename(clone, realClone); err != nil {
+		t.Fatalf("move clone out: %v", err)
+	}
+	if err := os.Symlink(realClone, clone); err != nil {
+		t.Fatalf("symlink clone: %v", err)
+	}
+
+	rowChk := "chk_" + strings.Repeat("a", 32)
+	verdict := probeRootBelonging(parent, rowChk)
+	if !verdict.cleared {
+		t.Fatalf("a symlinked bare clone with a different marker must clear, not %+v", verdict)
+	}
+}
+
+// TestAbsentRootDeleteRefusesWhileASymlinkedBareCloneHoldsTheRowsMarker pins
+// the end-to-end fix: the pre-#3358 parent-identity shape — a session keyed
+// under the bare clone's PARENT directory — with the clone moved outside and
+// replaced by a symlink inside the parent. The row's checkout marker is
+// readable through the link, so the probe must classify the root as owner and
+// the delete must refuse, rather than deregistering over the live session
+// (the #7854 failure mode resurrected for the symlinked-clone variant).
+func TestAbsentRootDeleteRefusesWhileASymlinkedBareCloneHoldsTheRowsMarker(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
+	installOptionsRecordingBackend(t)
+	parent := testguard.CanonicalTempDir(t)
+	// The parent is a repository in its own right — the dotfiles checkout the
+	// review describes — so its own common dir is provably not the row's.
+	if err := exec.Command("git", "init", parent).Run(); err != nil {
+		t.Fatalf("git init %s: %v", parent, err)
+	}
+	bare, worktree, _ := bareWorktreeFixture(t, parent)
+	project := registerTestProject(t, worktree)
+	parentID := repoID(t, parent)
+	derived := config.DerivedRepoIDForUnresolvedRoot(filepath.Clean(worktree))
+	clearRecordedRepoID(t, project.ID)
+
+	// Move the bare clone outside the parent and replace it with a symlink —
+	// the dirent-type hazard: os.ReadDir reports the symlink child as
+	// IsDir()==false, so the buggy skip dropped it without inspection, and
+	// the row's marker — still readable through the link — was never swept.
+	outside := testguard.CanonicalTempDir(t)
+	realBare := filepath.Join(outside, "bare.git")
+	if err := os.Rename(bare, realBare); err != nil {
+		t.Fatalf("move bare clone out: %v", err)
+	}
+	if err := os.Symlink(realBare, bare); err != nil {
+		t.Fatalf("symlink bare clone: %v", err)
+	}
+
+	if err := os.RemoveAll(worktree); err != nil {
+		t.Fatalf("remove the recorded root: %v", err)
+	}
+	manager, err := NewManager(config.DefaultConfig())
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	if recorded := onlyIdentityFor(t, project.ID); recorded != "" {
+		t.Fatalf("fixture must keep the row unreconciled, got %q", recorded)
+	}
+	// The pre-#3358 row persisted the unrelated parent as BOTH the workspace
+	// and the identity root (manager_create_legacy_bare.go).
+	inst := runningInstance(t, "legacy-symlinked", parent, parent)
+	manager.mu.Lock()
+	manager.instances[daemonInstanceKey(parentID, "legacy-symlinked")] = inst
+	manager.mu.Unlock()
+
+	result, delErr := manager.DeleteProject(DeleteProjectRequest{RepoPath: worktree})
+	if delErr == nil {
+		t.Fatalf("a session keyed under the clone's parent is as suspect as one keyed under the clone — the marker lives one level down, through a symlink")
+	}
+	for _, want := range []string{"nothing was changed", "legacy-symlinked", "checkout marker", bare, "af sessions archive --repo"} {
+		if !strings.Contains(delErr.Error(), want) {
+			t.Fatalf("the refusal must name %q: %v", want, delErr)
+		}
+	}
+	// The parent is a repository in its own right whose path provably hashes
+	// to this session's key, so --repo may be printed — but the bare-title
+	// form, which resolves by cwd onto a possibly different session, must
+	// not appear anywhere.
+	if strings.Contains(delErr.Error(), "af sessions archive -- ") {
+		t.Fatalf("the refusal must never print a bare-title command: %v", delErr)
+	}
+	if len(result.Archived) != 0 || len(result.Killed) != 0 || result.Deregistered {
+		t.Fatalf("a refused delete must archive, kill and deregister nothing: archived=%d killed=%d deregistered=%v",
+			len(result.Archived), len(result.Killed), result.Deregistered)
+	}
+	assertAbsentRowSurvives(t, manager, project.ID, []string{derived, parentID}, [][2]string{{parentID, "legacy-symlinked"}})
+}
