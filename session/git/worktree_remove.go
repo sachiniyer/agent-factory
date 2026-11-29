@@ -463,6 +463,7 @@ func worktreeListed(porcelain, worktreePath string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("cannot normalize worktree path %s: %w", worktreePath, err)
 	}
+	targetBase := filepath.Base(filepath.Clean(worktreePath))
 	// TrimSuffix first so the terminator does not yield a trailing empty record;
 	// the empty records that remain are the entry separators, skipped below.
 	for _, field := range strings.Split(strings.TrimSuffix(porcelain, "\x00"), "\x00") {
@@ -470,6 +471,21 @@ func worktreeListed(porcelain, worktreePath string) (bool, error) {
 			continue
 		}
 		entry := strings.TrimPrefix(field, "worktree ")
+		// An entry whose basename differs from the target's cannot denote the
+		// target (symlink resolution of ancestors preserves a real directory's
+		// leaf name), so skip it WITHOUT resolving. An unrelated registered
+		// worktree whose path cannot currently resolve — a locked, prunable
+		// entry under a dangling symlink — would otherwise surface its
+		// resolution error here before the target is proven absent, and
+		// RemoveWorktreeDir would then remove its target and fail the final
+		// verification with ErrWorktreeStillRegistered, retaining that session
+		// record indefinitely because `git worktree prune` preserves the
+		// unrelated locked entry. worktreeListedBranchBounded already filters
+		// this way using the basename; resolution failures of a candidate that
+		// CAN denote the target remain errors.
+		if filepath.Base(filepath.Clean(entry)) != targetBase {
+			continue
+		}
 		resolved, err := pathutil.ResolveForCompareWith(entry, filepath.EvalSymlinks, os.Lstat)
 		if err != nil {
 			return false, fmt.Errorf("cannot normalize listed worktree path %s: %w", entry, err)
