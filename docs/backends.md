@@ -299,10 +299,7 @@ user's real home and mounts it only if it exists, so:
       the mount's real roots, `SHELL` to `/bin/sh`, `PATH` to the image's own
       `Config.Env` `PATH`, `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM` to the
       locations git would consult under the boundary's own roots (an empty
-      pin there is not neutral — it breaks `git config --global`),
-      `GIT_CONFIG_NOSYSTEM` to `1` so the image's `/etc/gitconfig` cannot
-      hand any git af or the agent runs an `http.sslVerify=false` or a
-      repo-chosen `sslCAInfo` (#7891), the
+      pin there is not neutral — it breaks `git config --global`), the
       program-selector names to working defaults — `GIT_SSH`/`GIT_SSH_COMMAND`
       to `ssh` (empty literally names `""` as the executable and every SSH
       transport fails), `GIT_ASKPASS`/`SSH_ASKPASS`/`EDITOR`/`VISUAL` to
