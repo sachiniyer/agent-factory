@@ -982,3 +982,130 @@ test('#5776: a deleted stacked base branch does not abort the sweep', async () =
   const authFail = await run({ compare: notFound, ref: () => { throw ghFailure('gh: Bad credentials (HTTP 401)'); } });
   assert.match(authFail.body, /sweep incomplete/);
 });
+
+// #7967: the incident that filed it. Four primary rate-limit rejections a
+// minute apart, then the sweep gave up — six minutes before the core quota
+// reset, a horizon `gh api rate_limit` publishes without spending core quota.
+// The give-up path now probes for that reset and waits it out inside a bound;
+// the injected clock below runs the scenario with no real network or sleep.
+const RATE_LIMIT_403 = 'gh: API rate limit exceeded for user ID 38194905 (HTTP 403)';
+
+function fakeRateLimitClock(start) {
+  let nowMs = Date.parse(start);
+  return {
+    now: () => nowMs,
+    advance: (ms) => { nowMs += ms; },
+    // The core reset the probe reports: a fixed instant `offsetMs` ahead of
+    // whenever the give-up path asks, as unix seconds.
+    resetEpochAhead: (offsetMs) => Math.floor((nowMs + offsetMs) / 1000),
+  };
+}
+
+// `failing` maps route parts to a rejection count: each matching call throws
+// the incident's rate-limit 403 that many times before answering.
+// `probeFor(clock)` answers `gh api rate_limit` each time the give-up path
+// probes; it may return the status object, a raw body string, or throw.
+async function runRateLimitedSweep({ probeFor, failing = {} }) {
+  const clock = fakeRateLimitClock('2026-11-29T04:26:00.000Z');
+  const sleeps = [];
+  let probes = 0;
+  const left = new Map(Object.entries(failing));
+  const { calls, writes, execFileSync } = fakeGh((route, args) => {
+    if (route === 'rate_limit') { probes += 1; return probeFor(clock); }
+    const part = [...left.keys()].find(key => route.includes(key));
+    if (part && left.get(part) > 0) {
+      left.set(part, left.get(part) - 1);
+      throw ghFailure(RATE_LIMIT_403);
+    }
+    return outageScanFixture(route, args);
+  });
+  const api = createGhApi({ execFileSync,
+    sleep: async ms => { sleeps.push(ms); clock.advance(ms); },
+    now: clock.now, delays: [0, 0, 0], log: () => {} });
+  await sweep(api, 'owner/repo', t(10));
+  return { calls, writes, sleeps, probes };
+}
+
+test('#7967: a core reset inside the bound is waited out — the incident\'s shape completes', async () => {
+  const { calls, writes, sleeps, probes } = await runRateLimitedSweep({
+    failing: { '/pulls/2/reviews': 4 },
+    probeFor: clock => ({ resources: { core: { remaining: 0, reset: clock.resetEpochAhead(6 * 60000) } } }),
+  });
+  assert.equal(callCount(calls, '/pulls/2/reviews'), 5,
+    'four rejections on today\'s schedule, then the waited retry answers');
+  assert.equal(probes, 1, 'the quota probe runs once, at the give-up point');
+  assert.deepEqual(sleeps, [60000, 60000, 60000, 370000],
+    'the three 60s retries, then a wait for the reset plus margin');
+  assert.equal(writes.length, 1);
+  assert.doesNotMatch(writes[0], /incomplete/i);
+  assert.match(writes[0], /unavailable since 2026-09-05T02/);
+});
+
+test('#7967: a core reset beyond the bound gives up and the record names the reset time', async () => {
+  const resetIso = '2026-11-29T04:59:22.000Z';
+  const { writes, sleeps, probes } = await runRateLimitedSweep({
+    failing: { '/pulls/2/reviews': 4 },
+    probeFor: () => ({ resources: { core: { remaining: 0, reset: Date.parse(resetIso) / 1000 } } }),
+  });
+  assert.equal(probes, 1);
+  assert.deepEqual(sleeps, [60000, 60000, 60000],
+    'a reset past the bound is not waited out — the retries run and stop, as today');
+  assert.equal(writes.length, 1);
+  assert.match(writes[0], /incomplete/i);
+  assert.ok(writes[0].includes(resetIso), 'the incomplete record names the quota reset as a UTC time');
+});
+
+test('#7967: an unreadable rate_limit answer keeps today\'s give-up', async () => {
+  for (const [name, probeFor] of [
+    ['a probe that fails', () => { throw ghFailure('gh: Forbidden (HTTP 403)'); }],
+    ['a probe answer that is not JSON', () => 'not json'],
+  ]) {
+    const { writes, sleeps, probes } = await runRateLimitedSweep({
+      failing: { '/pulls/2/reviews': 4 }, probeFor });
+    assert.equal(probes, 1, `${name}: the probe still runs at the give-up point`);
+    assert.deepEqual(sleeps, [60000, 60000, 60000],
+      `${name}: today's bounded retries run unchanged and stop`);
+    assert.equal(writes.length, 1);
+    assert.match(writes[0], /incomplete/i, name);
+    assert.doesNotMatch(writes[0], /core quota resets at/,
+      `${name}: nothing is named that could not be read`);
+  }
+});
+
+test('#7967: core quota remaining means a secondary limit — today\'s schedule runs', async () => {
+  const { writes, sleeps, probes } = await runRateLimitedSweep({
+    failing: { '/pulls/2/reviews': 4 },
+    probeFor: clock => ({ resources: { core: { remaining: 3821, reset: clock.resetEpochAhead(6 * 60000) } } }),
+  });
+  assert.equal(probes, 1);
+  assert.deepEqual(sleeps, [60000, 60000, 60000],
+    'a secondary/abuse limit publishes no usable reset — the bounded retries run and stop');
+  assert.equal(writes.length, 1);
+  assert.match(writes[0], /incomplete/i);
+  assert.doesNotMatch(writes[0], /core quota resets at/, 'no core exhaustion was observed to name');
+});
+
+test('#7967: a later core exhaustion after a reset wait is bounded the same way', async () => {
+  // Two exhaustions waited out (the waits each inside B and the budget), then
+  // a third whose reset would push total reset-waiting past the budget — that
+  // one gives up naming its reset, so waiting can never loop forever.
+  const offsets = [6 * 60000, 8 * 60000, 7 * 60000];
+  let probeIndex = 0;
+  const probeFor = clock => ({ resources: { core: { remaining: 0,
+    reset: clock.resetEpochAhead(offsets[Math.min(probeIndex++, offsets.length - 1)]) } } });
+  const { calls, writes, sleeps, probes } = await runRateLimitedSweep({
+    failing: { '/pulls/2/comments': 4, '/issues/2/comments': 4, '/pulls/2/reviews': 4 },
+    probeFor,
+  });
+  assert.equal(callCount(calls, '/pulls/2/comments'), 5);
+  assert.equal(callCount(calls, '/issues/2/comments'), 5);
+  assert.equal(callCount(calls, '/pulls/2/reviews'), 4, 'the third exhaustion is never answered');
+  assert.equal(probes, 3);
+  assert.deepEqual(sleeps,
+    [60000, 60000, 60000, 370000, 60000, 60000, 60000, 490000, 60000, 60000, 60000],
+    'each later rejection waits within the same bound; the budget drains and the third gives up');
+  assert.equal(writes.length, 1);
+  assert.match(writes[0], /incomplete/i);
+  assert.ok(writes[0].includes('2026-11-29T04:56:20.000Z'),
+    'the record names the reset it could not wait for');
+});

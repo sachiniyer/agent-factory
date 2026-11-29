@@ -401,6 +401,19 @@ const GH_API_RETRY_DELAYS_MS = [2000, 8000, 30000];
 // extends the throttle.
 const GH_API_RATE_LIMIT_MIN_DELAY_MS = 60000;
 
+// #7967: a primary core exhaustion is the one rate-limit window with a known
+// recovery horizon — `gh api rate_limit` reports resources.core.reset (unix
+// seconds) and spends no core quota itself. When a rate-limited call has
+// outlived the bounded retries above, the sweep waits out that reset rather
+// than degrading, but only inside bounds: RESET_MAX_WAIT_MS caps any single
+// wait and RESET_BUDGET_MS caps all reset waits in one run, so the sweep stays
+// well inside Master Health Watch's hourly cadence (its prompt forbids
+// overlapping write sweeps). RESET_MARGIN_MS lands the retry just past the
+// reset second.
+const GH_API_RATE_LIMIT_RESET_MAX_WAIT_MS = 10 * 60 * 1000;
+const GH_API_RATE_LIMIT_RESET_MARGIN_MS = 10 * 1000;
+const GH_API_RATE_LIMIT_RESET_BUDGET_MS = 20 * 60 * 1000;
+
 function ghFailureText(error) {
   return [error?.stderr, error?.message].filter(Boolean).join('\n');
 }
@@ -435,6 +448,25 @@ function isGhGenerationTimeout(error) {
     /taking too long to generate/i.test(ghFailureText(error));
 }
 
+// The quota probe for the give-up path in createGhApi. Returns null — "keep
+// today's schedule" — when the answer cannot be read (the probe failed or its
+// JSON is malformed) or when it is not a primary core exhaustion:
+// remaining > 0 means a secondary/abuse limit, whose duration GitHub does not
+// publish. A readable core exhaustion returns the reset instant as a UTC
+// timestamp and how long a wait reaches it, margin included.
+function readCoreRateLimitReset(execFileSync, now) {
+  let status;
+  try {
+    status = JSON.parse(execFileSync('gh', ['api', 'rate_limit'], { encoding: 'utf8' }));
+  } catch { return null; }
+  const core = status?.resources?.core;
+  if (core?.remaining !== 0 || !Number.isFinite(core?.reset)) return null;
+  return {
+    resetAt: new Date(core.reset * 1000).toISOString(),
+    waitMs: core.reset * 1000 + GH_API_RATE_LIMIT_RESET_MARGIN_MS - now(),
+  };
+}
+
 function isRetryableGhFailure(error, method) {
   // The record-create POST is the one non-idempotent call. Only a rate-limit
   // refusal is a definitive "nothing was created" worth replaying — the gate's
@@ -453,11 +485,15 @@ function isRetryableGhFailure(error, method) {
   return status >= 500 || status === 408 || isGhRateLimit(error) || isGhGenerationTimeout(error);
 }
 
-// The sweep's gh-backed route helper. execFileSync and sleep are injectable so
-// the retry policy is pinned by tests without a live gh. One transient failure
-// inside the multi-hundred-call scan must not kill the run; a failure that
-// outlives the bounded backoff rethrows for sweep() to degrade on.
-function createGhApi({ execFileSync, sleep = delay, delays = GH_API_RETRY_DELAYS_MS, log = console.error }) {
+// The sweep's gh-backed route helper. execFileSync, sleep and the clock are
+// injectable so the retry policy is pinned by tests without a live gh. One
+// transient failure inside the multi-hundred-call scan must not kill the run;
+// a failure that outlives the bounded backoff rethrows for sweep() to degrade
+// on — unless it is a rate-limit refusal whose core quota reset is near
+// enough to wait out within the shared budget (#7967).
+function createGhApi({ execFileSync, sleep = delay, delays = GH_API_RETRY_DELAYS_MS,
+  now = Date.now, rateLimitResetBoundMs = GH_API_RATE_LIMIT_RESET_MAX_WAIT_MS,
+  rateLimitResetBudgetMs = GH_API_RATE_LIMIT_RESET_BUDGET_MS, log = console.error }) {
   const run = (route, options) => {
     if (options.query) {
       const args = ['api', 'graphql', '-f', `query=${options.query}`];
@@ -488,6 +524,10 @@ function createGhApi({ execFileSync, sleep = delay, delays = GH_API_RETRY_DELAYS
     }
     return JSON.parse(output);
   };
+  // Reset waits share one budget across the whole sweep: every waited reset
+  // spends from it, so repeated exhaustions can never push the run's added
+  // wall time past the ceiling (#7967).
+  let resetBudget = rateLimitResetBudgetMs;
   return async (route, options = {}) => {
     if (options.method && process.argv.includes('--dry-run')) {
       console.log(options.body);
@@ -497,6 +537,24 @@ function createGhApi({ execFileSync, sleep = delay, delays = GH_API_RETRY_DELAYS
       try {
         return run(route, options);
       } catch (error) {
+        // The give-up point for a rate-limit refusal: the bounded retries are
+        // spent. Before rethrowing, read the quota — a core exhaustion with a
+        // reset inside the bound is waited out and the call retried once more;
+        // every other probe outcome falls through to today's rethrow, naming
+        // the reset when it was readable so the incomplete record can say when
+        // the quota returns.
+        if (isGhRateLimit(error) && attempt >= delays.length) {
+          const reset = readCoreRateLimitReset(execFileSync, now);
+          if (reset?.waitMs > 0 && reset.waitMs <= Math.min(rateLimitResetBoundMs, resetBudget)) {
+            const detail = String(error?.stderr || error?.message || error).trim().split('\n').pop().slice(0, 200);
+            log(`codex-outage: gh api ${options.query ? 'graphql' : route} rate-limited (${detail}); ` +
+              `the core quota is exhausted until ${reset.resetAt} — waiting ${reset.waitMs}ms for the reset`);
+            await sleep(reset.waitMs);
+            resetBudget -= reset.waitMs;
+            continue;
+          }
+          if (reset) error.message = `${error.message} — core quota resets at ${reset.resetAt}`;
+        }
         if (!isRetryableGhFailure(error, options.method) || attempt >= delays.length) throw error;
         const waitMs = isGhRateLimit(error)
           ? Math.max(delays[attempt], GH_API_RATE_LIMIT_MIN_DELAY_MS)
