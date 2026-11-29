@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync/atomic"
@@ -108,6 +109,25 @@ func seedWorktreeRetryTask(t *testing.T, id, repoPath string) {
 	}
 }
 
+// persistedSessionRows counts the repo's durable session rows. The repo id is
+// a sha256 of the fixture repo's unique t.TempDir root (RepoIDFromRoot), so
+// the count can only ever be this test's own sessions. LoadRepoInstances
+// returns the raw envelope — it must be decoded before counting: len() on the
+// RawMessage measures bytes, not records (an empty store is the two bytes of
+// "[]").
+func persistedSessionRows(t *testing.T, repoID string) []map[string]json.RawMessage {
+	t.Helper()
+	raw, err := config.LoadRepoInstances(repoID)
+	if err != nil {
+		t.Fatalf("LoadRepoInstances: %v", err)
+	}
+	var rows []map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		t.Fatalf("decode instances file: %v", err)
+	}
+	return rows
+}
+
 // TestRunTask_WorktreeSetupTransientFailureRetries covers the reported fire:
 // `git worktree add` fails transiently once, then succeeds. The bounded retry
 // must deliver exactly one session and record the run started — the bug this
@@ -138,11 +158,7 @@ func TestRunTask_WorktreeSetupTransientFailureRetries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RepoFromPath: %v", err)
 	}
-	rows, err := config.LoadRepoInstances(repo.ID)
-	if err != nil {
-		t.Fatalf("LoadRepoInstances: %v", err)
-	}
-	if len(rows) != 1 {
+	if rows := persistedSessionRows(t, repo.ID); len(rows) != 1 {
 		t.Fatalf("persisted sessions = %d, want exactly 1 — no session per failed attempt", len(rows))
 	}
 }
@@ -191,11 +207,7 @@ func TestRunTask_WorktreeSetupPersistentFailureBounded(t *testing.T) {
 	if rerr != nil {
 		t.Fatalf("RepoFromPath: %v", rerr)
 	}
-	rows, lerr := config.LoadRepoInstances(repo.ID)
-	if lerr != nil {
-		t.Fatalf("LoadRepoInstances: %v", lerr)
-	}
-	if len(rows) != 0 {
+	if rows := persistedSessionRows(t, repo.ID); len(rows) != 0 {
 		t.Fatalf("persisted sessions = %d, want 0 — every attempt's cleanup proved no debris", len(rows))
 	}
 }
