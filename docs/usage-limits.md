@@ -573,7 +573,12 @@ differs per backend:
   keeps the ordinary contract — no `-e`, so the image's own value stands.
   `docker.run_args` entries naming a classified name — or the indexed
   `GIT_CONFIG_KEY_*`/`GIT_CONFIG_VALUE_*` pairs — are refused: forward the
-  pairs through `session_env_passthrough` instead.
+  pairs through `session_env_passthrough` instead. A `=`-valued entry for
+  any forwarded name is refused too — the agent env filter admits every
+  forwarded name, so the repo's value would override the operator's claim
+  (a bare `-e NAME` is not refused by this check, since it carries only
+  the daemon environment's own value — though a name that is also
+  classified is still refused by the checks above); drop the entry.
 - **SSH and sandbox** — in the remote launch shell, evaluated against the
   *remote* environment, because that is where a forwarded value lives. A name
   set remotely — including defined-empty — keeps its remote value; a forwarded
