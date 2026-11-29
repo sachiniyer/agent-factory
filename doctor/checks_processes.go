@@ -132,6 +132,13 @@ func checkOrphanedProcesses(ctx *scanContext, report *Report) {
 			var tree []proctree.Process
 			var failedSockets int
 			liveOnAnySocket := false
+			// vanishedSockets records the sockets whose per-socket pane
+			// capture returned the sentinel: that copy conclusively exited
+			// between the union listing and this read. A marked process
+			// whose own TMUX env stamps one of these sockets is a survivor
+			// of a conclusively-vanished copy — see the per-process
+			// attribution in the escaped emission below.
+			vanishedSockets := map[string]bool{}
 			for _, sock := range liveSockets {
 				sub, paneErr := captureSessionProcessTrees(ctx, name, sock)
 				tree = append(tree, sub...)
@@ -142,6 +149,7 @@ func checkOrphanedProcesses(ctx *scanContext, report *Report) {
 					// This copy conclusively exited. The name can still be
 					// live on another socket: not blindness, and by itself
 					// not proof of death.
+					vanishedSockets[sock] = true
 				default:
 					failedSockets++
 				}
@@ -202,6 +210,63 @@ func checkOrphanedProcesses(ctx *scanContext, report *Report) {
 					if cls.verdict != ownershipThisInstall {
 						report.addAdvisoryFinding(nonOwningFinding(p, name, cls, true))
 						continue
+					}
+					// Per-process attribution (#6339 + the same-name vanish
+					// racy shape). A session name can be live on two sockets at
+					// once, and one copy can vanish between the union listing
+					// and its pane capture while another stays live; the union
+					// rule keeps sessionLive true, so a survivor of the
+					// vanished copy reaches this emission. Asserting it was
+					// "left alone while the session is alive" is factually
+					// wrong — the run's own per-socket vanishing sentinel proves
+					// the copy its env stamps is dead. Consult the process's
+					// own TMUX env (via the same sessionDeathProof the dead arm
+					// uses), and let its closed-list verdict route the process
+					// before emitting an escaped-process finding the run's own
+					// evidence refutes:
+					//
+					//   - deathProven (env-stamped server live but its socket
+					//     lists no session, or the stamped server is provably
+					//     gone): the survivor of the vanished copy is a verified
+					//     orphan of a dead session — route through the dead-arm
+					//     classification (orphaned-process with the kill fix)
+					//     the !liveOnAnySocket fall-through already feeds.
+					//
+					//   - deathLiveElsewhere on a socket whose per-socket
+					//     capture returned the vanishing sentinel: the proof's
+					//     "live" answer came from the stale pre-vanish listing,
+					//     and a fresh read contradicts it. Leave the process for
+					//     the next run rather than assert either way on this
+					//     racing world — mirrors the dead arm's existing
+					//     ErrSessionVanishedBeforeCapture handling.
+					//
+					// A process whose env is not found, names no socket, or
+					// otherwise yields no conclusive result keeps today's
+					// conservative escaped row — without env evidence the union
+					// listing's name "live" on another socket is all the run
+					// knows.
+					if tmuxEnv, st := proctree.LookupEnv(p.PID, "TMUX"); st == proctree.EnvFound {
+						if procSocket, _, _ := strings.Cut(tmuxEnv, ","); strings.TrimSpace(procSocket) != "" {
+							verdict, proofSocket := deathProof(ctx, p, name)
+							if verdict == deathProven {
+								report.addActionableFinding(Finding{
+									Check: "orphaned-process",
+									Detail: fmt.Sprintf("%s was spawned by dead session %s (home %s)",
+										describeProc(p), name, cls.marker),
+									FixAction: fmt.Sprintf("kill pid %d", p.PID),
+									fix:       killFix(ctx, p),
+								})
+								continue
+							}
+							if verdict == deathLiveElsewhere && proofSocket != "" && vanishedSockets[proofSocket] {
+								// The proof's "live" answer is contradicted by
+								// the run's own per-socket vanishing sentinel on
+								// the env-named socket — the listing memo predates
+								// the kill. Leave the process for the next run
+								// rather than assert either way on a racing world.
+								continue
+							}
+						}
 					}
 					report.addAdvisoryFinding(Finding{
 						Check: "escaped-process",
