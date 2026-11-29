@@ -18,6 +18,7 @@ package daemon
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -453,8 +454,13 @@ func probeRootBelonging(root, checkoutID string) rootBelongingVerdict {
 		return rootBelongingVerdict{unproven: true, reason: "the directory could not be listed for a bare clone inside it: " + err.Error()}
 	}
 	for _, child := range children {
-		if !child.IsDir() {
-			continue
+		if child.Type()&fs.ModeSymlink == 0 && !child.IsDir() {
+			continue // a non-directory, non-symlink entry cannot hold a
+			// clone; a symlink child stays a candidate, because
+			// os.ReadDir's dirent type describes the LINK, not its
+			// target's directory-ness (a symlink to a directory reports
+			// IsDir()==false), and childPlainDir's Lstat probes follow
+			// intermediate symlinks to classify the target instead.
 		}
 		childDir := filepath.Join(root, child.Name())
 		if shape == shapeCommonDir && childDir == commonDir {
