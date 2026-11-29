@@ -140,23 +140,32 @@ func TestRestoreWithResult_LiveSessionClearsClosedConclusively(t *testing.T) {
 		"reattaching to a live session must clear the stale ClosedConclusively latch")
 }
 
-// TestReattachOnlyUnansweredPreservesClosedConclusivelyAndProvenNoPane pins the
-// unanswered half of the reattach latch contract that the #4506 merge broke: a
-// process tab whose session af conclusively stopped during a previous account
-// swap (ClosedConclusively latched, and independently ProvenNoPane set) must
-// keep that proof through restoreProcessTab's unanswered rebind —
-// ReattachOnly(worktreePath, false).
+// TestReattachOnlyUnansweredPreservesClosedConclusivelyAndClearsProvenNoPane pins
+// the unanswered half of the reattach latch contract: a process tab whose
+// session af conclusively stopped during a previous account swap (ClosedConclusively
+// latched) must keep that proof through restoreProcessTab's unanswered rebind —
+// ReattachOnly(worktreePath, false) — while ProvenNoPane must still clear.
 //
 // The unanswered rebind claims no liveness (a wedged has-session answered
 // nothing), so reattaching through this path cannot invalidate the earlier
-// absence proof. Clearing either flag here leaves the next account swap's stop
-// pass reading the already-dead process tab as "vanished unobserved" and
-// refusing the whole swap with ErrAccountSwapAgentTeardownBlind — the exact
-// regression #703b4a70's latch and restoreProcessTab's inert flag were built to
-// prevent. The flags' sole consumer (stopForAccountSwap) already re-proves
-// absence through ClosedConclusivelyAndStillAbsent, so keeping the latch on an
-// unanswered rebind is safe: a stale latch fails closed and runs the real close.
-func TestReattachOnlyUnansweredPreservesClosedConclusivelyAndProvenNoPane(t *testing.T) {
+// CONCLUSIVE-CLOSE proof. Clearing ClosedConclusively here leaves the next
+// account swap's stop pass reading the already-dead process tab as "vanished
+// unobserved" and refusing the whole swap with ErrAccountSwapAgentTeardownBlind
+// — the exact regression #703b4a70's latch and restoreProcessTab's inert flag
+// were built to prevent. ClosedConclusively's sole consumer (stopForAccountSwap)
+// re-proves absence through ClosedConclusivelyAndStillAbsent, so keeping that
+// latch on an unanswered rebind is safe: a stale latch fails closed and runs the
+// real close.
+//
+// ProvenNoPane is the OTHER latch and must NOT survive an unanswered rebind.
+// Unlike ClosedConclusively, its bare getter is consumed WITHOUT a fresh absence
+// probe in closeTabForDestructiveTeardown (teardown.go) and stopForAccountSwap
+// (account_swap.go). A stale bit carried through an unanswered rebind — a handle
+// whose name was recreated after the pre-spawn failure that latched it — would
+// skip stopping a live pane and let destructive teardown delete the worktree
+// under it. The unanswered rebind is no evidence the pre-spawn absence still
+// holds, so the bit must clear on every rebind.
+func TestReattachOnlyUnansweredPreservesClosedConclusivelyAndClearsProvenNoPane(t *testing.T) {
 	// Build a conclusive non-blind close so ClosedConclusively latches.
 	pid := exitedProcess(t).PID
 	cmdExec := cmd_test.MockCmdExec{
@@ -185,15 +194,15 @@ func TestReattachOnlyUnansweredPreservesClosedConclusivelyAndProvenNoPane(t *tes
 	require.True(t, s.ProvenNoPane(), "proven-no-pane proof latched for the test")
 
 	// Phase 2: the unanswered rebind (restoreProcessTab's wedge path) claims no
-	// liveness, so it must not discard the absence proof the rebind never
-	// invalidated. ReattachOnly(worktreePath, false) runs no tmux commands on
-	// this path — every gated step (generation probe, account refresh,
+	// liveness, so it must not discard the conclusive-close proof the rebind
+	// never invalidated. ReattachOnly(worktreePath, false) runs no tmux commands
+	// on this path — every gated step (generation probe, account refresh,
 	// window-size pin) is skipped on !answered — so the close cmdExec is inert.
 	require.NoError(t, s.ReattachOnly("/some/work/dir", false))
 	require.True(t, s.ClosedConclusively(),
 		"an unanswered rebind must preserve the latched ClosedConclusively proof — clearing it fences the next swap off")
-	require.True(t, s.ProvenNoPane(),
-		"an unanswered rebind must preserve the ProvenNoPane proof — clearing it fences the next swap off")
+	require.False(t, s.ProvenNoPane(),
+		"an unanswered rebind must clear ProvenNoPane — its bare getter has no fresh absence probe, so a stale bit would let destructive teardown delete a worktree under a recreated live pane")
 }
 
 // TestReattachOnlyAnsweredClearsClosedConclusivelyAndProvenNoPane pins the
