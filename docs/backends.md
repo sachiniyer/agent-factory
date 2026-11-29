@@ -333,8 +333,12 @@ user's real home and mounts it only if it exists, so:
       compiled CAfile, codex treats `CODEX_CA_CERTIFICATE=''` as unset,
       grpc-js skips `GRPC_DEFAULT_SSL_ROOTS_FILE_PATH=''` — so they keep
       the plain defined-empty pin. `SSL_CERT_FILE` is the measured
-      path-valued name — OpenSSL and rustls-native-certs read its empty
-      value as a path and lose every platform root. `SSL_CERT_DIR` is
+      path-valued name — rustls-native-certs reads its empty value as a
+      path and loses every platform root on it alone; OpenSSL's empty
+      FILE slot loads zero CAs into the store yet `openssl verify` still
+      resolves a real root through the default hashed DIR, so OpenSSL's
+      loss needs the empty FILE+DIR pair — the state both pins hold until
+      they resolve (#7922). `SSL_CERT_DIR` is
       resolved defensively beside it: an empty hashed dir is falsy-safe
       for current readers — OpenSSL tolerates it and rustls-native-certs
       ≥ 0.8.4 filters empty entries — but older rustls read `Some("")`
@@ -491,11 +495,12 @@ user's real home and mounts it only if it exists, so:
       where the pinned slot keeps its defined-empty claim for the reason
       above (#7889). The presence-read git names
       are dropped there instead — no defined spelling neutralizes them —
-      unless the operator forwarded one (#7891); the agent-server applies
-      the same resolve-or-strip at startup, gated on exactly the names it
-      received as `--session-env-empty` — a session carrying no
-      credential pins emits none and its other env stays byte-identical
-      (#7895) — so its non-pane children
+      unless the operator forwarded one (#7891); the agent-server re-runs
+      the pin resolve at startup, gated on exactly the names it received
+      as `--session-env-empty` — a session carrying no credential pins
+      emits none and its other env stays byte-identical (#7895) — while
+      the git-name drop is the spawned-command env filter rather than
+      that call, so its non-pane children
       (hooks, helpers) never inherit an image's trust claim either.
     - On tmux: every tmux invocation the agent-server runs carries
       `-f /dev/null`, so the image's `/etc/tmux.conf` or a `~/.tmux.conf`

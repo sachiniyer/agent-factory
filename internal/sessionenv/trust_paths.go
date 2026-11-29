@@ -33,11 +33,14 @@ var caBundleDirCandidates = []string{
 // empties the trust store instead of neutralizing the name — plus the
 // sibling dir slot resolved defensively beside it:
 //
-//   - SSL_CERT_FILE is the measured path-valued name: OpenSSL treats the
-//     empty value as a path that loads zero CAs (measured: Python 3.12
-//     ssl.create_default_context cert_store_stats goes from ~120 CAs to 0),
-//     and rustls-native-certs reads Some("") and skips the platform roots
-//     (codex's websocket TLS).
+//   - SSL_CERT_FILE is the measured path-valued name: rustls-native-certs
+//     reads Some("") and skips the platform roots on the empty FILE alone
+//     (codex's websocket TLS). OpenSSL's empty FILE slot loads zero CAs
+//     into the store (measured: Python 3.12 ssl.create_default_context
+//     cert_store_stats goes from ~120 CAs to 0) but `openssl verify` still
+//     resolves a real root through the default hashed DIR — its loss needs
+//     the empty FILE+DIR pair, the state both pins hold until they resolve
+//     (#7922's measurement).
 //   - SSL_CERT_DIR is resolved defensively beside it: an empty hashed dir is
 //     falsy-safe for current readers — OpenSSL tolerates it (~120 CAs) and
 //     rustls-native-certs ≥ 0.8.4 filters empty entries — but older rustls
