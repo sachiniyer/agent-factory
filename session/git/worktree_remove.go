@@ -228,9 +228,9 @@ func repoRegistersNothing(repoRoot string) bool {
 // distinguishListingMiss before it is returned: a binding or
 // binding-to-this-origin mismatch proves the worktree is still git-owned and
 // the miss was a comparison artifact (returned as an error so the caller
-// retains the record), while an absent admin leaf or .git pointer proves
-// genuine deregistration (#802, returned as (false, nil) so the removal
-// fallback may proceed).
+// retains the record), while an absent admin leaf or .git pointer with no
+// same-basename entry left in the listing proves genuine deregistration
+// (#802, returned as (false, nil) so the removal fallback may proceed).
 func worktreeRegisteredIn(repoRoot, worktreePath string) (bool, error) {
 	// Bounded (#3096), and the SUBTLEST of the three. This is the verification read
 	// on the error path, so an unbounded stall here hangs a reset that has already
@@ -250,7 +250,7 @@ func worktreeRegisteredIn(repoRoot, worktreePath string) (bool, error) {
 	if listed {
 		return true, nil
 	}
-	if missErr := distinguishListingMiss(worktreePath, repoRoot); missErr != nil {
+	if missErr := distinguishListingMiss(string(out), worktreePath, repoRoot); missErr != nil {
 		return false, missErr
 	}
 	return false, nil
@@ -286,8 +286,15 @@ func worktreeRegisteredIn(repoRoot, worktreePath string) (bool, error) {
 //     pointer resolves into a different origin (a foreign repo's worktree parked
 //     at the path). Still git-owned; the miss was a comparison artifact. Unknown.
 //   - It returns an os.ErrNotExist-class error (pathutil.IsAbsent) when the
-//     admin leaf or the .git pointer is GONE — genuine deregistration (#802).
-//     This is the only case that authorizes the removal fallback.
+//     admin leaf or .git pointer is GONE. This is genuine deregistration ONLY
+//     when the listing also carries no same-basename entry: a symlinked-ancestor
+//     retarget to a different existing directory leaves the new occupant without
+//     a .git pointer while the listing still names the frozen registration at
+//     its old spelling, and authorizing removal there would delete the new
+//     occupant's unrelated files. A same-basename entry in the listing is
+//     evidence the registration survived under a different spelling, so that
+//     case is unknown; an IsAbsent occupant with no same-basename entry is the
+//     genuine #802 deregistration that authorizes the removal fallback.
 //   - Any other error (EACCES, EIO, a deadline) is an unreadable occupant:
 //     unknown, never "not ours".
 //
@@ -297,7 +304,7 @@ func worktreeRegisteredIn(repoRoot, worktreePath string) (bool, error) {
 // reset to the same fail-close for the cases the miss is unprovable, while
 // preserving the #802 deregistration path that the registered-only mode never
 // needed because a genuine archive is always registered.
-func distinguishListingMiss(worktreePath, repoPath string) error {
+func distinguishListingMiss(porcelain, worktreePath, repoPath string) error {
 	occupantErr := VerifyRegisteredWorktreeOccupant(worktreePath, repoPath)
 	switch {
 	case occupantErr == nil:
@@ -311,13 +318,51 @@ func distinguishListingMiss(worktreePath, repoPath string) error {
 				"likely a symlinked-ancestor retarget; cannot determine whether git deregistered it, so the directory, the registration and the record are left in place: %w",
 			worktreePath, occupantErr)
 	case pathutil.IsAbsent(occupantErr):
-		// Genuine deregistration (#802): the admin leaf or .git pointer the
-		// occupant's linkage depends on is PROVEN gone. The removal fallback
-		// may proceed.
+		// The occupant's pointer is gone, but that alone does not prove the
+		// registration is gone: a symlinked-ancestor retarget to a different
+		// existing directory leaves the new occupant without a `.git` pointer
+		// while `git worktree list` still names the frozen registration at its
+		// old (now prunable) spelling. Authorizing os.RemoveAll here would
+		// delete the new occupant's unrelated files. A listing that still names
+		// a worktree with the same leaf name is evidence the registration
+		// survived under a different spelling, so this is unknown, not
+		// permission to remove. Only a listing that carries no same-basename
+		// entry is a genuine #802 deregistration the removal fallback may act
+		// on.
+		if listingHasBasename(porcelain, worktreePath) {
+			return fmt.Errorf(
+				"git's worktree listing did not match the recorded spelling for %s, the occupant carries no .git pointer, but the listing still names a worktree with the same leaf name — "+
+					"likely a symlinked-ancestor retarget to an unregistered occupant; cannot determine whether git deregistered this worktree, so the directory, the registration and the record are left in place",
+				worktreePath)
+		}
 		return nil
 	default:
 		return fmt.Errorf("cannot determine whether git still owns worktree %s after a listing miss: %w", worktreePath, occupantErr)
 	}
+}
+
+// listingHasBasename reports whether a `git worktree list --porcelain -z`
+// listing names any worktree whose leaf basename matches the basename of
+// worktreePath. It is the lexical signal distinguishListingMiss uses to refuse
+// to treat a missing occupant pointer as deregistration: a frozen registration
+// that survived a symlinked-ancestor retarget is still in the listing under a
+// different spelling, and its shared leaf name is the available evidence that
+// the miss was a comparison artifact rather than proven absence. The comparison
+// is deliberately lexical (no symlink resolution): a same-basename entry whose
+// own resolution currently fails still counts, because its presence is the
+// evidence the registration may still exist.
+func listingHasBasename(porcelain, worktreePath string) bool {
+	targetBase := filepath.Base(filepath.Clean(worktreePath))
+	for _, field := range strings.Split(strings.TrimSuffix(porcelain, "\x00"), "\x00") {
+		if !strings.HasPrefix(field, "worktree ") {
+			continue
+		}
+		entry := strings.TrimPrefix(field, "worktree ")
+		if filepath.Base(filepath.Clean(entry)) == targetBase {
+			return true
+		}
+	}
+	return false
 }
 
 // worktreeStillRegisteredError builds the ACTIONABLE failure for a worktree git
@@ -461,6 +506,24 @@ func worktreeListed(porcelain, worktreePath string) (bool, error) {
 	}
 	target, err := pathutil.ResolveForCompareWith(worktreePath, filepath.EvalSymlinks, os.Lstat)
 	if err != nil {
+		// A target-side resolution failure is not automatically unknown. When
+		// the recorded worktree path is itself a symlink, `git worktree remove -f`
+		// follows it, deletes the checkout and registration, and leaves the link
+		// dangling; the post-remove verification would otherwise hit
+		// ErrUnresolvedComponent here and report ErrWorktreeStillRegistered on
+		// every retry, permanently retaining a record for a worktree that no
+		// longer has a registration. When the leaf is the dangling symlink,
+		// compare git's frozen listing against the link target's resolved
+		// spelling instead: a listing that no longer names it settles as
+		// (false, nil), and a listing that still names a surviving (e.g. locked)
+		// registration's frozen path settles as (true, nil). An ancestor-side
+		// resolution failure (a dangling symlink ABOVE the leaf) is left as an
+		// error so the #7286/#7295 unknown is preserved.
+		if !pathutil.IsAbsent(err) {
+			if listed, ok := listTargetViaDanglingLeaf(porcelain, worktreePath); ok {
+				return listed, nil
+			}
+		}
 		return false, fmt.Errorf("cannot normalize worktree path %s: %w", worktreePath, err)
 	}
 	targetBase := filepath.Base(filepath.Clean(worktreePath))
@@ -495,6 +558,49 @@ func worktreeListed(porcelain, worktreePath string) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// listTargetViaDanglingLeaf is worktreeListed's fallback for the case the
+// recorded worktree path is itself a dangling symlink — `git worktree remove
+// -f` followed it, deleted the checkout and registration, and left the link
+// pointing at the gone checkout. The target cannot resolve through
+// EvalSymlinks, so compare git's frozen listing against the link target's
+// resolved spelling instead. It returns (listed, true) when it could compute a
+// comparison key from the link target and scan the listing; (false, false)
+// when worktreePath is not a symlink or its link target also cannot be
+// resolved cleanly (an ancestor is dangling too), leaving the caller's
+// original error in place so the #7286/#7295 unknown for an unresolved
+// ancestor is preserved.
+func listTargetViaDanglingLeaf(porcelain, worktreePath string) (bool, bool) {
+	info, lerr := os.Lstat(worktreePath)
+	if lerr != nil || info.Mode()&os.ModeSymlink == 0 {
+		return false, false
+	}
+	linkTarget, rerr := os.Readlink(worktreePath)
+	if rerr != nil {
+		return false, false
+	}
+	if !filepath.IsAbs(linkTarget) {
+		linkTarget = filepath.Join(filepath.Dir(worktreePath), linkTarget)
+	}
+	target, terr := pathutil.ResolveForCompareWith(linkTarget, filepath.EvalSymlinks, os.Lstat)
+	if terr != nil {
+		return false, false
+	}
+	for _, field := range strings.Split(strings.TrimSuffix(porcelain, "\x00"), "\x00") {
+		if !strings.HasPrefix(field, "worktree ") {
+			continue
+		}
+		entry := strings.TrimPrefix(field, "worktree ")
+		resolved, eerr := pathutil.ResolveForCompareWith(entry, filepath.EvalSymlinks, os.Lstat)
+		if eerr != nil {
+			continue
+		}
+		if resolved == target {
+			return true, true
+		}
+	}
+	return false, true
 }
 
 // normalizeWorktreePath cleans the path and resolves symlinks so `worktree list`

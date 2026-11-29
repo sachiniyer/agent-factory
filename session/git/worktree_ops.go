@@ -618,9 +618,10 @@ func (r *cleanupRun) prune() {
 // miss via the occupant's frozen backpointer: a binding or binding-to-this-origin
 // mismatch (the retarget case) latches r.unknown so prune, branch -D and
 // removeDir all refuse — preserving the directory, the registration, the branch
-// and the session record — while an absent admin leaf (#802) authorizes the
-// removal fallback as before. Without this, a fabricated negative authorized
-// unbounded os.RemoveAll of a live worktree git still owned.
+// and the session record — while an absent admin leaf with no same-basename
+// listing entry (#802) authorizes the removal fallback as before. Without this,
+// a fabricated negative authorized unbounded os.RemoveAll of a live worktree git
+// still owned.
 func (r *cleanupRun) registered() (yes bool, ok bool) {
 	output, err := r.git("worktree", "list", "--porcelain", "-z")
 	if err != nil {
@@ -649,7 +650,7 @@ func (r *cleanupRun) registered() (yes bool, ok bool) {
 	// backpointer proof and returns nil only for a genuine deregistration; any
 	// other outcome latches r.unknown so the directory, the prunable
 	// registration, the branch and the session record all survive.
-	if missErr := distinguishListingMiss(r.g.worktreePath, r.g.repoPath); missErr != nil {
+	if missErr := distinguishListingMiss(output, r.g.worktreePath, r.g.repoPath); missErr != nil {
 		r.unknown = true
 		r.errs = append(r.errs, missErr)
 		return false, false

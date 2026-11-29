@@ -261,3 +261,215 @@ func TestRemoveWorktreeDir_StillRemovesDirWhenGenuinelyDeregistered(t *testing.T
 	assert.True(t, os.IsNotExist(statErr),
 		"the orphaned worktree directory must be removed")
 }
+
+// retargetedToUnregisteredOccupantRepo builds the P1 finding's variant of the
+// retarget reproduction: the symlinked ancestor is re-pointed at a DIFFERENT
+// existing directory that carries no `.git` pointer (unrelated files), while
+// `git worktree list` still names the frozen registration at its old spelling.
+// The occupant check returns an ENOENT-class (pathutil.IsAbsent) error here —
+// the new occupant has no .git pointer — so the old distinguishListingMiss would
+// have classified this as a genuine #802 deregistration and authorized
+// os.RemoveAll of the unrelated occupant's files. The fix refuses unless the
+// listing also carries no same-basename entry.
+func retargetedToUnregisteredOccupantRepo(t *testing.T) (string, string, string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation needs privileges on Windows")
+	}
+
+	base := t.TempDir()
+	repoRoot := filepath.Join(base, "repo")
+	require.NoError(t, os.MkdirAll(repoRoot, 0o755))
+	runGit(t, repoRoot, "init", "-q", "-b", "master", ".")
+	runGit(t, repoRoot, "commit", "-q", "--allow-empty", "-m", "initial")
+
+	// Two physical ancestors; the symlink AF's stored spelling goes through.
+	// At `worktree add` time ln -> a, so git freezes the registration to
+	// <base>/a/wt while AF stores the lexical <base>/ln/wt.
+	require.NoError(t, os.MkdirAll(filepath.Join(base, "a"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(base, "b"), 0o755))
+	require.NoError(t, os.Symlink(filepath.Join(base, "a"), filepath.Join(base, "ln")))
+
+	worktreePath := filepath.Join(base, "ln", "wt")
+	runGit(t, repoRoot, "worktree", "add", "-q", "-b", "af-unreg", worktreePath)
+
+	// Sanity: git froze the registration through the symlink at add time.
+	listing := gitOut(t, realGitPath(t), repoRoot, "worktree", "list", "--porcelain", "-z")
+	require.Contains(t, listing, filepath.Join(base, "a", "wt"),
+		"sanity: git froze the registration through the symlink at add time")
+
+	// Plant an unrelated occupant under the second ancestor — a real directory
+	// with a canary file but NO .git pointer — and re-point the symlink at it,
+	// exactly what an operator re-point of a symlinked mount/home onto a
+	// different mount does.
+	unrelatedDir := filepath.Join(base, "b", "wt")
+	require.NoError(t, os.MkdirAll(unrelatedDir, 0o755))
+	canary := filepath.Join(unrelatedDir, "unrelated-file.txt")
+	require.NoError(t, os.WriteFile(canary, []byte("must survive — not a worktree"), 0o644))
+	require.NoError(t, os.Remove(filepath.Join(base, "ln")))
+	require.NoError(t, os.Symlink(filepath.Join(base, "b"), filepath.Join(base, "ln")))
+
+	// Sanity: the stored spelling now resolves to the unrelated occupant (no
+	// .git pointer), while git's registration is untouched (still names
+	// <base>/a/wt, now prunable).
+	_, statErr := os.Stat(filepath.Join(worktreePath, ".git"))
+	require.True(t, os.IsNotExist(statErr),
+		"sanity: the retargeted occupant carries no .git pointer")
+	listing = gitOut(t, realGitPath(t), repoRoot, "worktree", "list", "--porcelain", "-z")
+	require.Contains(t, listing, filepath.Join(base, "a", "wt"),
+		"sanity: git still lists the worktree at its frozen spelling (prunable)")
+
+	return repoRoot, worktreePath, canary
+}
+
+// TestDistinguishListingMiss_RetargetToUnregisteredOccupantRefuses is the
+// probe-level regression for the P1 finding. When the symlinked ancestor is
+// retargeted to a different existing directory that lacks a .git pointer, the
+// occupant check returns an IsAbsent error even though git still lists the
+// frozen registration at its old spelling. distinguishListingMiss must NOT
+// classify this as a genuine deregistration (nil) — it must return an error so
+// the caller treats the miss as unknown and refuses to delete the unrelated
+// occupant's files.
+func TestDistinguishListingMiss_RetargetToUnregisteredOccupantRefuses(t *testing.T) {
+	sandboxHome(t)
+	repoRoot, worktreePath, _ := retargetedToUnregisteredOccupantRepo(t)
+
+	porcelain := gitOut(t, realGitPath(t), repoRoot, "worktree", "list", "--porcelain", "-z")
+
+	missErr := distinguishListingMiss(porcelain, worktreePath, repoRoot)
+	require.Error(t, missErr,
+		"a retarget to an unregistered occupant must not authorize removal — the listing still names the worktree under a different spelling")
+}
+
+// TestRemoveWorktreeDir_RetargetToUnregisteredOccupantRetainsUnrelatedFiles is
+// the end-to-end regression for the P1 finding. In the retarget-to-unregistered
+// state, `git worktree remove -f` cannot remove the stored spelling (it
+// resolves to the unrelated occupant, not a registration), so RemoveWorktreeDir
+// must refuse with ErrWorktreeStillRegistered and leave the unrelated
+// occupant's files intact rather than os.RemoveAll-ing them.
+func TestRemoveWorktreeDir_RetargetToUnregisteredOccupantRetainsUnrelatedFiles(t *testing.T) {
+	sandboxHome(t)
+	repoRoot, worktreePath, canary := retargetedToUnregisteredOccupantRepo(t)
+
+	_, err := RemoveWorktreeDir(repoRoot, worktreePath)
+
+	require.Error(t, err, "RemoveWorktreeDir must not succeed against a retargeted, unregistered occupant")
+	require.ErrorIs(t, err, ErrWorktreeStillRegistered,
+		"the failure must be classifiable so reset PRESERVES the session record for a re-run")
+	assert.FileExists(t, canary,
+		"the unrelated occupant's files must survive — a missing .git pointer is not permission to os.RemoveAll them")
+}
+
+// TestWorktreeListed_DanglingLeafSymlinkSettlesAfterGitRemove is the probe-level
+// regression for the P2 finding. When the recorded worktree path is itself a
+// symlink, `git worktree remove -f` follows it, deletes the checkout and
+// registration, and leaves the symlink dangling. The post-remove verification
+// must settle as (false, nil) — the registration is gone — instead of returning
+// ErrUnresolvedComponent, which would permanently retain the session record.
+func TestWorktreeListed_DanglingLeafSymlinkSettlesAfterGitRemove(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation needs privileges on Windows")
+	}
+	sandboxHome(t)
+	base := t.TempDir()
+	repoRoot := filepath.Join(base, "repo")
+	require.NoError(t, os.MkdirAll(repoRoot, 0o755))
+	runGit(t, repoRoot, "init", "-q", "-b", "master", ".")
+	runGit(t, repoRoot, "commit", "-q", "--allow-empty", "-m", "initial")
+
+	// git froze the registration at the real path; AF stores the symlink.
+	realWt := filepath.Join(base, "realWt")
+	runGit(t, repoRoot, "worktree", "add", "-q", "-b", "af-dangle", realWt)
+	worktreePath := filepath.Join(base, "ln")
+	require.NoError(t, os.Symlink(realWt, worktreePath))
+
+	// git follows the symlink, deletes the checkout and registration, and
+	// leaves the symlink dangling.
+	runGit(t, repoRoot, "worktree", "remove", "-f", worktreePath)
+
+	// Sanity: the symlink is dangling, the real checkout is gone, and the
+	// listing no longer names the registration.
+	_, lerr := os.Lstat(worktreePath)
+	require.NoError(t, lerr, "sanity: the symlink itself survives the remove")
+	_, rerr := os.Stat(realWt)
+	require.True(t, os.IsNotExist(rerr), "sanity: the real checkout was removed")
+	porcelain := gitOut(t, realGitPath(t), repoRoot, "worktree", "list", "--porcelain", "-z")
+	require.NotContains(t, porcelain, realWt,
+		"sanity: git no longer lists the removed worktree")
+
+	listed, err := worktreeListed(porcelain, worktreePath)
+	require.NoError(t, err,
+		"after git removed the worktree the symlink pointed at, the dangling leaf must settle as not-registered, "+
+			"not report ErrWorktreeStillRegistered on every retry")
+	assert.False(t, listed, "the removed worktree must not be reported as registered")
+}
+
+// TestRemoveWorktreeDir_DanglingLeafSymlinkSettlesAfterRemove is the end-to-end
+// regression for the P2 finding. With the worktree path a symlink to the real
+// checkout, RemoveWorktreeDir must complete (git remove follows the symlink and
+// deletes the checkout and registration; the verification settles) instead of
+// returning ErrWorktreeStillRegistered and permanently retaining the record
+// behind a dangling symlink no retry could clear.
+func TestRemoveWorktreeDir_DanglingLeafSymlinkSettlesAfterRemove(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation needs privileges on Windows")
+	}
+	sandboxHome(t)
+	base := t.TempDir()
+	repoRoot := filepath.Join(base, "repo")
+	require.NoError(t, os.MkdirAll(repoRoot, 0o755))
+	runGit(t, repoRoot, "init", "-q", "-b", "master", ".")
+	runGit(t, repoRoot, "commit", "-q", "--allow-empty", "-m", "initial")
+
+	realWt := filepath.Join(base, "realWt")
+	runGit(t, repoRoot, "worktree", "add", "-q", "-b", "af-dangle", realWt)
+	worktreePath := filepath.Join(base, "ln")
+	require.NoError(t, os.Symlink(realWt, worktreePath))
+
+	removed, err := RemoveWorktreeDir(repoRoot, worktreePath)
+	require.NoError(t, err,
+		"RemoveWorktreeDir must complete when git removes the symlinked worktree, not retain the record behind a dangling symlink")
+	assert.True(t, removed)
+
+	// Sanity: the real checkout is gone, and the registration is gone.
+	_, statErr := os.Stat(realWt)
+	assert.True(t, os.IsNotExist(statErr), "the real checkout must be removed")
+	listing := gitOut(t, realGitPath(t), repoRoot, "worktree", "list", "--porcelain", "-z")
+	assert.NotContains(t, listing, realWt, "the registration must be gone")
+}
+
+// TestWorktreeListed_DanglingLeafSymlinkStillRegisteredViaFrozenListing is the
+// safety counterpart to the P2 fix: when the worktree path is a dangling
+// symlink but the registration SURVIVED (the directory was deleted out from
+// under a still-listed worktree), the fallback must settle as (true, nil) — the
+// listing still names the frozen registration — so the record is retained
+// rather than the dangling leaf being read as proven deregistration.
+func TestWorktreeListed_DanglingLeafSymlinkStillRegisteredViaFrozenListing(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation needs privileges on Windows")
+	}
+	sandboxHome(t)
+	base := t.TempDir()
+	repoRoot := filepath.Join(base, "repo")
+	require.NoError(t, os.MkdirAll(repoRoot, 0o755))
+	runGit(t, repoRoot, "init", "-q", "-b", "master", ".")
+	runGit(t, repoRoot, "commit", "-q", "--allow-empty", "-m", "initial")
+
+	realWt := filepath.Join(base, "realWt")
+	runGit(t, repoRoot, "worktree", "add", "-q", "-b", "af-survive", realWt)
+	worktreePath := filepath.Join(base, "ln")
+	require.NoError(t, os.Symlink(realWt, worktreePath))
+
+	// Delete the checkout out from under the registration (admin entry
+	// survives, so the listing still names realWt as prunable). The symlink
+	// is left dangling.
+	require.NoError(t, os.RemoveAll(realWt))
+
+	porcelain := gitOut(t, realGitPath(t), repoRoot, "worktree", "list", "--porcelain", "-z")
+	require.Contains(t, porcelain, realWt,
+		"sanity: the registration survives the directory deletion (prunable)")
+
+	listed, err := worktreeListed(porcelain, worktreePath)
+	require.NoError(t, err, "the dangling-leaf fallback must not surface an error when the listing answers")
+	assert.True(t, listed, "the surviving registration must be reported as registered, not settled away")
+}
