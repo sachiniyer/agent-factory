@@ -435,6 +435,37 @@ exec "$AF_REAL_GIT" "$@"
 		"the unanswered-probe classification must survive the selector's wrapping, as it does for the selected path's own probe")
 }
 
+// TestResolveProjectSelectorResolvesMovedCheckoutOldRootReusedByGitRepo covers
+// the remaining shape a caller's filesystem can leave at a moved checkout's old
+// path: an unrelated git repository (a live checkout with a .git entry and a
+// different common directory, but no matching checkout marker). The
+// duplicate-marker guard must not read "different common directory" alone as
+// "the marker appears at both" — the recorded root provably does not carry this
+// checkout's marker, so the marker lives only at the new path and the selector
+// must resolve. This mirrors the marker prescreen the registry's own writers
+// perform (oldRootHasMarker) and that the selector now shares.
+func TestResolveProjectSelectorResolvesMovedCheckoutOldRootReusedByGitRepo(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("AGENT_FACTORY_HOME", filepath.Join(base, "af-home"))
+	before := initProjectRegistryRepo(t, filepath.Join(base, "before"))
+	original, err := RegisterProject(before)
+	require.NoError(t, err)
+
+	after := filepath.Join(base, "after")
+	require.NoError(t, os.Rename(before, after),
+		"moving the whole checkout moves the marker with it")
+	// Reuse the old path with an UNRELATED git repository: a live checkout with
+	// its own .git and a different common directory, but none of this project's
+	// checkout marker.
+	initProjectRegistryRepo(t, before)
+
+	resolved, err := ResolveProjectSelector(after)
+	require.NoError(t, err,
+		"an old path reused by an unrelated git repository carries no matching marker, so it is not a duplicate marker site")
+	assert.Equal(t, original.ID, resolved.ID)
+	assert.Equal(t, original.CheckoutID, resolved.CheckoutID)
+}
+
 func TestResolveProjectSelectorUnknownID(t *testing.T) {
 	registeredTestProject(t)
 	_, err := ResolveProjectSelector("prj_ffffffffffffffffffffffffffffffff")

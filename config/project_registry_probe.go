@@ -303,11 +303,17 @@ func projectRootHasCheckoutIDContext(ctx context.Context, root, checkoutID strin
 //
 // The bool it returns is the verdict the duplicate-marker guards want directly:
 // true means "this root competes — refuse", false means "this root does not
-// compete — accept". That mapping is what lets ResolveProjectSelector drop the
-// prescreen the registry's own writers perform: a determinately-absent or
-// non-git old root answers false here, not the false of a live different-common
-// directory that the old Collapse-to-false turned into the bogus "appears at
-// both" refusal.
+// compete — accept". The duplicate-marker guards gate this call on the same
+// marker prescreen the registry's own writers perform
+// (projectRootHasCheckoutID, the oldRootHasMarker check): a recorded root that
+// no longer carries the matching checkout marker cannot host a competing copy,
+// so it is accepted without asking git about its common directory — including
+// the case where a moved checkout's old path was reused by an unrelated git
+// repository (a live checkout with a different common directory but no
+// matching marker). This function is reached only for a root the prescreen
+// confirmed still carries the marker, so a live different-common directory here
+// is a genuine competing copy, not the bogus "appears at both" refusal the old
+// Collapse-to-false produced for a moved checkout's dead old root.
 func projectRootCompetesByGitCommonDir(root, commonDir string) (bool, error) {
 	info, statErr := os.Stat(root)
 	// Same rule as storedProjectMarkerPath and projectRootHasCheckoutIDContext:
