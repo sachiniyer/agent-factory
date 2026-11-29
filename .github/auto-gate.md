@@ -947,23 +947,14 @@ and the hand gate's jq are unchanged.
 
 A `gh api` read that fails retries on a bounded backoff — and a rate-limit
 refusal floors each retry at a minute. When even that is spent, the sweep
-reads `gh api rate_limit` (a free probe that spends no core quota) before
-giving up: a primary core exhaustion with a reset inside the bounds is worth
-waiting out, because the hourly cadence tolerates it and the alternative is
-an "unknown" record. One wait may run at most 10 minutes, all reset waits in
-a run share a 20-minute budget, and the retried call lands a 10-second
-margin past the reset second. Before any wait, this run's incomplete record
-is first written through `gh api graphql` — `updateIssueComment`, or
-`addComment` when no record exists yet — because the GraphQL pool is
-independent of the exhausted core pool; a failed pre-wait write vetoes the
-wait and the run gives up as before — as does `--dry-run`, whose preview can
-never mutate or wait on the live record. So a run cut short mid-wait leaves the
-record honestly marked incomplete, stamped with the cut run's time and
-naming the reset instant it was waiting for — never the previous sweep's
-record posing as current. Resets beyond the bound, an unreadable probe,
-quota remaining (a secondary limit), and every non-rate-limit failure all
-keep the original give-up: the incomplete record then names the reset in a
-`quotaResetAt` field whenever the probe could read it.
+gives up exactly as it always has — but first it reads `gh api rate_limit`
+(a free probe that spends no core quota): a primary core exhaustion publishes
+its own recovery instant, and the incomplete record names it — in a
+`quotaResetAt` field of the marker JSON and as "The core quota resets at
+<ISO>." in the human text, so the instant survives whatever the length of
+the error message. An unreadable probe, quota remaining (a secondary
+limit), and every non-rate-limit failure name nothing and change nothing:
+the give-up and the record are the same as before.
 
 On a degraded evaluation, Auto Gate reads this record once and writes the
 outage duration to the job summary. It labels the watch's observation time;
