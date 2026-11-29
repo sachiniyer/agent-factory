@@ -278,7 +278,13 @@ settings may be seeded; notices explaining them are printed to stderr.`,
 		for _, notice := range agentaccount.RegistrationNotices(agent, dir) {
 			fmt.Fprintln(cmd.ErrOrStderr(), notice)
 		}
-		entry := accountEntry{Agent: agent, Name: name, Dir: dir, LoggedIn: loggedIn}
+		// RegistrationOnly mirrors the list path: like list --json and the
+		// daemon's register/list routes, this surface sets the field from
+		// sessionenv.AccountRegistrationOnly. The field is always emitted
+		// (never omitempty), so the uncomputed zero value would read as a
+		// "false" claim even for a registration-only agent (#3609 review).
+		entry := accountEntry{Agent: agent, Name: name, Dir: dir,
+			RegistrationOnly: sessionenv.AccountRegistrationOnly(agent), LoggedIn: loggedIn}
 		if accountsJSONFlag {
 			return apiproto.WriteEnvelope(cmd.OutOrStdout(), apiproto.Success(entry))
 		}
