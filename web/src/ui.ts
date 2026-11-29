@@ -37,7 +37,7 @@ import {
 import { type ArchiveState, archiveHasMore, archivedCount, railKindCounts } from "./archive.js";
 import { projectMeta, projectName, type ProjectSummary, projectSummaries, scopeToProject } from "./project.js";
 import type { RegisteredProject } from "./api.js";
-import { replaceProjectMenuChildren } from "./project-menu-focus.js";
+import { replaceProjectMenuChildren, replaceFilterMenuChildren } from "./project-menu-focus.js";
 import { serializeProjectRoute } from "./route.js";
 import { applyProjectColor, applyProjectFavicon, projectColor, projectColorRow } from "./project_color.js";
 import {
@@ -2231,7 +2231,7 @@ export class AppShell {
       this.actions.resetStatusFilter();
     });
     children.push(h("div", { class: "af-filter-menu-foot" }, reset));
-    this.filterMenu.replaceChildren(...children);
+    replaceFilterMenuChildren(this.filterMenu, children, this.filterBtn);
   }
 
   /** One state's checkbox in the filter menu: a check when shown, the state's label
