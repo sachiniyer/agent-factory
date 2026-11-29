@@ -237,6 +237,7 @@ function render(episodes, now, incomplete = null) {
     'Degraded merges are reconstructed from pre-merge reviewer-unavailable notices and absence of a verdict covering the merged head — where coverage admits the content head the gate\'s update-branch proof verifies, the same head set the gate accepts (the #3932 method, #4238\'s equivalence).', ''];
   if (incomplete) {
     lines.push(`**This sweep was incomplete** — ${escapeCommentDelimiters(incomplete.reason)}. ` +
+      `${incomplete.quotaResetAt ? `The core quota resets at ${escapeCommentDelimiters(incomplete.quotaResetAt)}. ` : ''}` +
       `The episode history below is the last complete record${incomplete.observedAt ? `, observed ${incomplete.observedAt}` : ''}; nothing in it reflects this run.`, '');
   }
   // An open episode's elapsed time stops at the last complete observation —
@@ -256,7 +257,13 @@ function render(episodes, now, incomplete = null) {
   const json = JSON.stringify({
     episodes,
     observedAt: incomplete?.observedAt || now,
-    ...(incomplete ? { incomplete: { at: incomplete.at, reason: incomplete.reason } } : {}),
+    ...(incomplete ? { incomplete: {
+      at: incomplete.at, reason: incomplete.reason,
+      // The reset instant travels in its own field: the reason above is the
+      // error message sliced to fit, and gh's real shape already fills it
+      // (#7967 R2), so the reset can never be truncated away here.
+      ...(incomplete.quotaResetAt ? { quotaResetAt: incomplete.quotaResetAt } : {}),
+    } } : {}),
   }).replace(/--/g, '-\\u002d');
   lines.push(`${MARKER}${json} -->`);
   return lines.join('\n');
@@ -381,6 +388,7 @@ async function sweep(api, repo, now = new Date().toISOString()) {
   const body = render(episodes, now, scanError && {
     at: now,
     reason: String(scanError.message || scanError).slice(0, 300),
+    quotaResetAt: scanError.quotaResetAt,
     observedAt: previousState?.observedAt,
   });
   if (records.length) {
@@ -400,6 +408,12 @@ const GH_API_RETRY_DELAYS_MS = [2000, 8000, 30000];
 // retries; continuing at transport pace inside a secondary-limit window only
 // extends the throttle.
 const GH_API_RATE_LIMIT_MIN_DELAY_MS = 60000;
+
+// #7967: a primary core exhaustion is the one rate-limit window with a known
+// recovery horizon — `gh api rate_limit` reports resources.core.reset (unix
+// seconds) and spends no core quota itself. When a rate-limited call has
+// outlived the bounded retries above, the give-up path reads that instant so
+// the incomplete record can name when the quota returns.
 
 function ghFailureText(error) {
   return [error?.stderr, error?.message].filter(Boolean).join('\n');
@@ -435,6 +449,22 @@ function isGhGenerationTimeout(error) {
     /taking too long to generate/i.test(ghFailureText(error));
 }
 
+// The quota probe for the give-up path in createGhApi. Returns null — "name
+// nothing" — when the answer cannot be read (the probe failed or its JSON is
+// malformed) or when it is not a primary core exhaustion: remaining > 0 means
+// a secondary/abuse limit, whose duration GitHub does not publish. A readable
+// core exhaustion returns the reset instant as a UTC timestamp. Every failure
+// inside the try — including a toISOString RangeError on an out-of-range
+// reset — leaves the original error untouched (#7967).
+function readCoreRateLimitReset(execFileSync) {
+  try {
+    const status = JSON.parse(execFileSync('gh', ['api', 'rate_limit'], { encoding: 'utf8' }));
+    const core = status?.resources?.core;
+    if (core?.remaining !== 0 || !Number.isFinite(core?.reset)) return null;
+    return { resetAt: new Date(core.reset * 1000).toISOString() };
+  } catch { return null; }
+}
+
 function isRetryableGhFailure(error, method) {
   // The record-create POST is the one non-idempotent call. Only a rate-limit
   // refusal is a definitive "nothing was created" worth replaying — the gate's
@@ -453,10 +483,12 @@ function isRetryableGhFailure(error, method) {
   return status >= 500 || status === 408 || isGhRateLimit(error) || isGhGenerationTimeout(error);
 }
 
-// The sweep's gh-backed route helper. execFileSync and sleep are injectable so
-// the retry policy is pinned by tests without a live gh. One transient failure
-// inside the multi-hundred-call scan must not kill the run; a failure that
-// outlives the bounded backoff rethrows for sweep() to degrade on.
+// The sweep's gh-backed route helper. execFileSync and sleep are injectable
+// so the retry policy is pinned by tests without a live gh. One transient
+// failure inside the multi-hundred-call scan must not kill the run; a failure
+// that outlives the bounded backoff rethrows for sweep() to degrade
+// on — a rate-limit refusal carries its core quota reset on the error's own
+// field first, so the incomplete record can name it (#7967).
 function createGhApi({ execFileSync, sleep = delay, delays = GH_API_RETRY_DELAYS_MS, log = console.error }) {
   const run = (route, options) => {
     if (options.query) {
@@ -497,6 +529,15 @@ function createGhApi({ execFileSync, sleep = delay, delays = GH_API_RETRY_DELAYS
       try {
         return run(route, options);
       } catch (error) {
+        // #7967: at the give-up point for a rate-limit refusal — the moment
+        // master rethrows — probe the quota once. A primary core exhaustion
+        // names its own recovery instant; it rides the error's own field so
+        // the record's sliced reason can never truncate it away. Every other
+        // probe outcome leaves the error untouched.
+        if (isGhRateLimit(error) && attempt >= delays.length) {
+          const reset = readCoreRateLimitReset(execFileSync);
+          if (reset) error.quotaResetAt = reset.resetAt;
+        }
         if (!isRetryableGhFailure(error, options.method) || attempt >= delays.length) throw error;
         const waitMs = isGhRateLimit(error)
           ? Math.max(delays[attempt], GH_API_RATE_LIMIT_MIN_DELAY_MS)

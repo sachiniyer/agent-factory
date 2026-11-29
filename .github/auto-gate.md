@@ -945,6 +945,17 @@ verdict parsing, and the update-branch content-head proof, so the record and the
 gate cannot drift apart on what a covering verdict may name. Finding predicates
 and the hand gate's jq are unchanged.
 
+A `gh api` read that fails retries on a bounded backoff — and a rate-limit
+refusal floors each retry at a minute. When even that is spent, the sweep
+gives up exactly as it always has — but first it reads `gh api rate_limit`
+(a free probe that spends no core quota): a primary core exhaustion publishes
+its own recovery instant, and the incomplete record names it — in a
+`quotaResetAt` field of the marker JSON and as "The core quota resets at
+<ISO>." in the human text, so the instant survives whatever the length of
+the error message. An unreadable probe, quota remaining (a secondary
+limit), and every non-rate-limit failure name nothing and change nothing:
+the give-up and the record are the same as before.
+
 On a degraded evaluation, Auto Gate reads this record once and writes the
 outage duration to the job summary. It labels the watch's observation time;
 between sweeps, or if the record cannot be read, it falls back to the duration

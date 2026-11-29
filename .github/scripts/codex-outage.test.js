@@ -982,3 +982,123 @@ test('#5776: a deleted stacked base branch does not abort the sweep', async () =
   const authFail = await run({ compare: notFound, ref: () => { throw ghFailure('gh: Bad credentials (HTTP 401)'); } });
   assert.match(authFail.body, /sweep incomplete/);
 });
+
+// #7967: the incident that filed it. Four primary rate-limit rejections a
+// minute apart, then the sweep gave up — six minutes before the core quota
+// reset, a horizon `gh api rate_limit` publishes without spending core quota.
+// The give-up path now probes for that reset and names it in the incomplete
+// record; injected execFileSync and sleep run the scenario with no real
+// network or sleeping.
+const RATE_LIMIT_403 = 'gh: API rate limit exceeded for user ID 38194905 (HTTP 403)';
+
+// gh's real message shape: `Command failed: gh api <route> --paginate
+// --jq @json` plus a multi-line stderr carrying a request ID — over 300
+// characters, so the sweep's 300-char reason slice would eat a reset appended
+// to the message.
+const realRateLimit403 = (route) => {
+  const stderr = 'gh: API rate limit exceeded for user ID 38194905. If you reach out to GitHub Support for help, ' +
+    'please include the request ID E5FD:1A2B3C:4D5E6F:789ABC:692A1B2C and the timestamp 2026-11-29T04:29:23Z. (HTTP 403)';
+  return Object.assign(new Error(`Command failed: gh api ${route} --paginate --jq @json\n${stderr}`),
+    { stderr, status: 1 });
+};
+
+// `failing` maps route parts to a rejection count: each matching call throws
+// `throwing` (default the incident's rate-limit 403, or gh's real long
+// message shape under `realMessage`) that many times before answering.
+// `probeFor()` answers `gh api rate_limit` when the give-up path probes; it
+// may return the status object, a raw body string, or throw.
+async function runRateLimitedSweep({ probeFor, failing = {}, throwing, realMessage }) {
+  const sleeps = [];
+  let probes = 0;
+  const left = new Map(Object.entries(failing));
+  const { calls, writes, execFileSync } = fakeGh((route, args) => {
+    if (route === 'rate_limit') { probes += 1; return probeFor(); }
+    const part = [...left.keys()].find(key => route.includes(key));
+    if (part && left.get(part) > 0) {
+      left.set(part, left.get(part) - 1);
+      throw throwing || (realMessage ? realRateLimit403(route) : ghFailure(RATE_LIMIT_403));
+    }
+    return outageScanFixture(route, args);
+  });
+  // No delays override: the recorded sleep sequence is master's own schedule —
+  // rate-limit floors dominate the [2s, 8s, 30s] retries.
+  const api = createGhApi({ execFileSync,
+    sleep: async ms => sleeps.push(ms), log: () => {} });
+  await sweep(api, 'owner/repo', t(10));
+  return { calls, writes, sleeps, probes };
+}
+const incompleteRecordOf = (body) => readRecord({ body, user: { login: 'sachiniyer' } }).incomplete;
+
+test('#7967: a rate-limit give-up names the core quota reset — the incident\'s shape and message', async () => {
+  const resetIso = '2026-11-29T04:35:22.000Z';
+  const { calls, writes, sleeps, probes } = await runRateLimitedSweep({
+    realMessage: true,
+    failing: { '/pulls/2/reviews': 4 },
+    probeFor: () => ({ resources: { core: { remaining: 0, reset: Date.parse(resetIso) / 1000 } } }),
+  });
+  assert.equal(callCount(calls, '/pulls/2/reviews'), 4,
+    'four rejections, then the give-up — exactly master\'s retry count');
+  assert.equal(probes, 1, 'the quota probe runs once, at the give-up point');
+  assert.deepEqual(sleeps, [60000, 60000, 60000],
+    'the sleep sequence is master\'s rate-limit schedule and nothing else — no extra sleep anywhere');
+  assert.equal(writeCount(calls), 1, 'exactly one #3932 write');
+  assert.match(writes[0], /incomplete/i);
+  const incomplete = incompleteRecordOf(writes[0]);
+  assert.equal(incomplete.quotaResetAt, resetIso,
+    'the reset travels its own field — the 300-char reason slice cannot truncate it away');
+  assert.ok(writes[0].includes(resetIso), 'the human-readable record names the reset');
+  assert.ok(incomplete.reason.length <= 300);
+});
+
+test('#7967: an unreadable or unusable probe answer leaves the error exactly as master rethrows it', async () => {
+  for (const [name, probeFor] of [
+    ['a probe that fails', () => { throw ghFailure('gh: Forbidden (HTTP 403)'); }],
+    ['a probe answer that is not JSON', () => 'not json'],
+    ['an out-of-range reset', () => ({ resources: { core: { remaining: 0, reset: 1e13 } } })],
+    ['a null reset', () => ({ resources: { core: { remaining: 0, reset: null } } })],
+  ]) {
+    const { calls, writes, sleeps, probes } = await runRateLimitedSweep({
+      failing: { '/pulls/2/reviews': 4 }, probeFor });
+    assert.equal(probes, 1, `${name}: the probe still runs at the give-up point`);
+    assert.deepEqual(sleeps, [60000, 60000, 60000],
+      `${name}: master's bounded retries run unchanged and stop`);
+    assert.equal(writeCount(calls), 1, `${name}: exactly one #3932 write`);
+    assert.match(writes[0], /incomplete/i, name);
+    assert.match(writes[0], /rate limit/i,
+      `${name}: the original rate-limit reason survives untouched`);
+    assert.doesNotMatch(writes[0], /Invalid time value/, name);
+    assert.equal(incompleteRecordOf(writes[0]).quotaResetAt, undefined,
+      `${name}: nothing is named that could not be read`);
+  }
+});
+
+test('#7967: core quota remaining means a secondary limit — today\'s schedule, no annotation', async () => {
+  const { calls, writes, sleeps, probes } = await runRateLimitedSweep({
+    failing: { '/pulls/2/reviews': 4 },
+    probeFor: () => ({ resources: { core: { remaining: 3821, reset: 1764000000 } } }),
+  });
+  assert.equal(probes, 1);
+  assert.deepEqual(sleeps, [60000, 60000, 60000],
+    'a secondary/abuse limit publishes no usable reset — the bounded retries run and stop');
+  assert.equal(writeCount(calls), 1, 'exactly one #3932 write');
+  assert.match(writes[0], /incomplete/i);
+  assert.equal(incompleteRecordOf(writes[0]).quotaResetAt, undefined,
+    'no core exhaustion was observed to name');
+});
+
+test('#7967: non-rate-limit failures never run the quota probe', async () => {
+  for (const [name, throwing, expectedSleeps] of [
+    ['an immediate verdict failure', ghFailure('gh: Bad credentials (HTTP 401)'), []],
+    ['a retryable 5xx that outlives its retries',
+      ghFailure('gh: HTTP 500 Internal Server Error (HTTP 500)'), [2000, 8000, 30000]],
+  ]) {
+    const { calls, writes, sleeps, probes } = await runRateLimitedSweep({
+      failing: { '/pulls/2/reviews': 4 }, throwing,
+      probeFor: () => { throw new Error('the probe must not run'); },
+    });
+    assert.equal(probes, 0, `${name}: the give-up path probes only rate-limit refusals`);
+    assert.deepEqual(sleeps, expectedSleeps, `${name}: master's schedule for this failure class`);
+    assert.equal(writeCount(calls), 1, `${name}: exactly one #3932 write`);
+    assert.match(writes[0], /incomplete/i, name);
+  }
+});
