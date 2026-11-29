@@ -289,12 +289,23 @@ func (g *GitWorktree) recordStall(state RelocationRecoveryState, claim *Relocati
 	}
 	recovery := RelocationRecovery{State: state}
 	if claim != nil && claim.Path == g.worktreePath {
-		recovery.IdentityKnown = true
-		recovery.Device = claim.identity.device
-		recovery.Inode = claim.identity.inode
-		recovery.FileType = claim.identity.fileType
-		recovery.AlternatePath = claim.AlternatePath
-		recovery.CleanupGeneration = claim.cleanupGeneration
+		if claim.cleanupFinalizing {
+			// A deadline on a finalizing claim must not demote the durable
+			// finalizing evidence to a bare stall: a restart restores
+			// cleanup_stalled as cleanup_ready, and an absent empty root then
+			// refuses every claim as an unresolvable stalled path, leaving the
+			// session undeletable. The claim already carries everything the
+			// checkpointed record did — re-materialize cleanup_finalizing so
+			// the root's later absence still settles.
+			recovery = recoveryFromClaim(*claim)
+		} else {
+			recovery.IdentityKnown = true
+			recovery.Device = claim.identity.device
+			recovery.Inode = claim.identity.inode
+			recovery.FileType = claim.identity.fileType
+			recovery.AlternatePath = claim.AlternatePath
+			recovery.CleanupGeneration = claim.cleanupGeneration
+		}
 	}
 	g.relocationRecovery = &recovery
 	g.releaseRelocationClaimLocked(claim)
@@ -354,6 +365,10 @@ func (g *GitWorktree) ClaimRelocationSource() (RelocationClaim, error) {
 			}
 			return RelocationClaim{}, fmt.Errorf("cannot claim worktree path %s: %w", primary, err)
 		}
+		if repoGoneCleanupRootFenced(identity) {
+			return RelocationClaim{}, errors.Join(
+				repoGoneCleanupRootFencedError(primary), ErrRelocateStateUnknown)
+		}
 		return RelocationClaim{Path: primary, identity: identity}, nil
 	}
 
@@ -366,6 +381,15 @@ func (g *GitWorktree) ClaimRelocationSource() (RelocationClaim, error) {
 	// carry a newly resolved identity the durable record never had (#5555).
 	originSnapshot := normalized
 	g.relocationRecoveryOrigin = &originSnapshot
+	// A repo-gone cleanup worker abandoned at its deadline holds the root's
+	// process fence until it returns — on either side of the finalization
+	// checkpoint. Every claim that would resolve that same root identity
+	// refuses while the worker is outstanding, or a second worker could start
+	// on the half-renamed tree the first still owns (#7997 review).
+	if normalized.IdentityKnown && repoGoneCleanupRootFenced(normalized.identity()) {
+		return RelocationClaim{}, errors.Join(
+			repoGoneCleanupRootFencedError(primary), ErrRelocateStateUnknown)
+	}
 	switch normalized.State {
 	case RelocationRecoveryCleanupFinalizing:
 		expected := normalized.identity()
@@ -438,6 +462,10 @@ func (g *GitWorktree) ClaimRelocationSource() (RelocationClaim, error) {
 			return RelocationClaim{}, errors.Join(fmt.Errorf(
 				"cannot resolve stalled worktree path %s: %w", primary, err,
 			), ErrRelocateStateUnknown)
+		}
+		if repoGoneCleanupRootFenced(identity) {
+			return RelocationClaim{}, errors.Join(
+				repoGoneCleanupRootFencedError(primary), ErrRelocateStateUnknown)
 		}
 		if normalized.IdentityKnown && !normalized.identity().same(identity) {
 			g.relocationRecovery.State = RelocationRecoveryClaimStale

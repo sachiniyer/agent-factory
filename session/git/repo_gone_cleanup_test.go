@@ -1007,7 +1007,9 @@ func TestCleanupClaimedRepoGone_FinalizingBranchHasDeadline(t *testing.T) {
 
 	previousDeadline := repoGoneCleanupDeadline
 	previousBeforeClaim := removeTreeBeforeEntryClaim
-	fire := make(chan time.Time)
+	// Buffered: an unbuffered send that nobody receives would hang the test to
+	// the package timeout instead of failing it (#7997 review).
+	fire := make(chan time.Time, 1)
 	started := make(chan struct{})
 	release := make(chan struct{})
 	repoGoneCleanupDeadline = func() (<-chan time.Time, func()) { return fire, func() {} }
@@ -1053,19 +1055,27 @@ func TestCleanupClaimedRepoGone_FinalizingBranchHasDeadline(t *testing.T) {
 		t.Fatal("finalizing cleanup deadline must hand back its late result for reconciliation")
 	}
 	recovery, retained := finalizing.GetRelocationRecovery()
-	if !retained || recovery.State != RelocationRecoveryCleanupStalled || !recovery.IdentityKnown {
+	// A deadline on a finalizing claim leaves cleanup_finalizing, never a
+	// demoted cleanup_stalled: the root's later absence must still settle.
+	if !retained || recovery.State != RelocationRecoveryCleanupFinalizing || !recovery.IdentityKnown {
 		close(release)
-		t.Fatalf("deadline must retain the identity-qualified cleanup claim; retained=%v recovery=%+v", retained, recovery)
+		t.Fatalf("deadline must retain the identity-qualified finalizing claim; retained=%v recovery=%+v", retained, recovery)
 	}
 
 	close(release)
 	// The deadline released ownership before the worker reached the checkpoint,
-	// so the late result is the checkpoint refusal — the durable stall record
-	// remains the retry handle.
-	if lateErr := <-observed.late; lateErr == nil {
+	// so the late result is the checkpoint refusal — the durable finalizing
+	// record remains the retry handle.
+	var lateErr error
+	select {
+	case lateErr = <-observed.late:
+	case <-time.After(deadlineObservationBudget):
+		t.Fatal("the abandoned finalizing worker never reported its late result")
+	}
+	if lateErr == nil {
 		t.Fatal("late finalizing cleanup should report the checkpoint refusal after the deadline released ownership")
 	}
-	if recovery, retained := finalizing.GetRelocationRecovery(); !retained || recovery.State != RelocationRecoveryCleanupStalled {
-		t.Fatalf("late finalizing failure dropped the durable stall record; retained=%v recovery=%+v", retained, recovery)
+	if recovery, retained := finalizing.GetRelocationRecovery(); !retained || recovery.State != RelocationRecoveryCleanupFinalizing {
+		t.Fatalf("late finalizing failure dropped the durable finalizing record; retained=%v recovery=%+v", retained, recovery)
 	}
 }
