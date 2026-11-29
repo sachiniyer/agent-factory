@@ -20,6 +20,15 @@ var taskFireWorktreeSetupAttempts = 3
 // a test shrinks it.
 var taskFireWorktreeSetupBackoff = time.Second
 
+// testHookWorktreeSetupRetryParked runs on the retrying fire's own goroutine
+// each time the fire enters its backoff park, before the park's wait loop
+// starts counting. A test uses it to prove a fire IS parked — signalling from
+// inside the hook — and to hold that park open while it observes a concurrent
+// fire, so fire-versus-fire isolation is shown causally rather than by wall
+// clock (#7974). It is a no-op in production: the park's timing, its drain and
+// cancel checks, and the retry's attempt count are untouched.
+var testHookWorktreeSetupRetryParked = func() {}
+
 // worktreeSetupRetriable marks the one failure a task fire may re-attempt: the
 // create died inside git worktree setup AND its failed-create teardown proved
 // it left nothing behind — no worktree dir, registration, branch, or record
@@ -82,6 +91,7 @@ func (m *Manager) CreateSession(ctx context.Context, req CreateSessionRequest) (
 // context — an abandoned or cancelled create must not sleep out the backoff —
 // which parkFor's daemon-drain check alone does not cover.
 func parkForCreateRetry(ctx context.Context, d time.Duration) (stopped bool) {
+	testHookWorktreeSetupRetryParked()
 	deadline := time.Now().Add(d)
 	for {
 		if daemonDrainingFn() || ctx.Err() != nil {

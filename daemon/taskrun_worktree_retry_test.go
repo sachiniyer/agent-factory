@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -325,14 +326,14 @@ func TestRunTask_WorktreeSetupRetryAbortsOnDrain(t *testing.T) {
 
 // TestRunTask_WorktreeSetupRetryDoesNotDelayOtherTaskFires is the isolation
 // property: each fire is its own scheduler goroutine, so one task's retrying
-// fire cannot delay another task's. A second task's run must complete while
-// the retrying one is still parked in backoff.
+// fire cannot delay another task's. The proof is causal, not timed: the seam
+// in parkForCreateRetry reports the moment the retrying fire enters its
+// backoff, and the test holds that park open until a second task's whole
+// RunTask has returned inside it. Nothing here compares an elapsed duration —
+// a retrying fire that blocks other fires never lets the second run return,
+// which lands on the hang guard instead of a timing verdict.
 func TestRunTask_WorktreeSetupRetryDoesNotDelayOtherTaskFires(t *testing.T) {
 	repoPath := setupWorktreeRetryRun(t)
-	// Park the retrying task for far longer than an instant create needs.
-	origBackoff := taskFireWorktreeSetupBackoff
-	taskFireWorktreeSetupBackoff = 500 * time.Millisecond
-	t.Cleanup(func() { taskFireWorktreeSetupBackoff = origBackoff })
 
 	var attempts atomic.Int32
 	restoreSetup := session.SetWorktreeSetupFuncForTest(func(gw *sessiongit.GitWorktree) error {
@@ -351,29 +352,59 @@ func TestRunTask_WorktreeSetupRetryDoesNotDelayOtherTaskFires(t *testing.T) {
 		restoreSetup()
 		restoreFactory()
 	})
+
+	// The parked signal IS the synchronization point the old sleep stood in
+	// for: the hook runs inside parkForCreateRetry on the retrying fire's own
+	// goroutine, so close(parked) proves that fire is in its backoff, and
+	// blocking on release keeps it there. Every later park of the same fire
+	// re-enters the hook and must pass through once released. Releasing is a
+	// cleanup so no failure path can leave the fire's goroutine held.
+	parked := make(chan struct{})
+	release := make(chan struct{})
+	var parkOnce sync.Once
+	prevParkHook := testHookWorktreeSetupRetryParked
+	testHookWorktreeSetupRetryParked = func() {
+		parkOnce.Do(func() { close(parked) })
+		<-release
+	}
+	t.Cleanup(func() { testHookWorktreeSetupRetryParked = prevParkHook })
+	var releaseOnce sync.Once
+	releasePark := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releasePark)
+
 	seedWorktreeRetryTask(t, "wretry05", repoPath)
 	seedWorktreeRetryTask(t, "wretry06", repoPath)
 
 	slowDone := make(chan error, 1)
 	go func() { slowDone <- RunTask("wretry05", task.ProjectExpectation{}) }()
-	// Let the retrying fire reach its backoff, then run the other task to
-	// completion inside that window.
-	time.Sleep(150 * time.Millisecond)
-	fastStart := time.Now()
-	if err := RunTask("wretry06", task.ProjectExpectation{}); err != nil {
-		t.Fatalf("other task's RunTask: %v", err)
+	select {
+	case <-parked:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the retrying fire never reached its backoff park")
 	}
-	fastElapsed := time.Since(fastStart)
+
+	// RunTask runs in a goroutine so a fire that cannot proceed while another
+	// is parked — the regression this test exists to catch — surfaces as the
+	// hang guard expiring, not as a wedged test.
+	otherDone := make(chan error, 1)
+	go func() { otherDone <- RunTask("wretry06", task.ProjectExpectation{}) }()
+	select {
+	case err := <-otherDone:
+		if err != nil {
+			t.Fatalf("other task's RunTask: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the other task's fire did not complete while a retrying fire sat parked in its backoff — a retrying fire blocked it")
+	}
+	releasePark()
+
 	select {
 	case err := <-slowDone:
 		if err == nil {
 			t.Fatal("retrying task: want its bounded failure")
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("retrying task never returned — the bound did not hold")
-	}
-	if fastElapsed >= taskFireWorktreeSetupBackoff {
-		t.Fatalf("the other task's fire took %s, longer than one backoff %s — a retrying fire delayed it", fastElapsed, taskFireWorktreeSetupBackoff)
 	}
 	got, err := task.GetTask("wretry06")
 	if err != nil {
