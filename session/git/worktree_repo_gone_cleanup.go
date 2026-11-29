@@ -162,22 +162,56 @@ func (g *GitWorktree) cleanupClaimedRepoGone(claim RelocationClaim) (CleanupStat
 	}()
 	checkpoint := g.repoGoneFinalizationCheckpointSnapshot()
 	if claim.cleanupFinalizing {
-		if !claim.cleanupRootGone {
-			if err := removeFinalizingRepoGoneRoot(
-				claim.Path, claim.identity, claim.cleanupGeneration,
-				func(securedPath string) error {
-					return g.checkpointRepoGoneFinalization(claim, securedPath, checkpoint)
-				},
-			); err != nil {
-				return CleanupStateUnknown, fmt.Errorf(
-					"finish repo-gone cleanup root %s: %w", claim.Path, err,
-				), nil
+		// The finalizing root consumption runs inside the same deadline-bound
+		// worker contract as the descriptor walk below: removeFinalizingRepoGoneRoot
+		// issues raw unbounded syscalls (open/fstatat/fgetxattr/getdents/renameat2/
+		// unlinkat) plus a synchronous durable checkpoint write, and a stalled
+		// NFS/FUSE mount blocks each one indefinitely. Without a worker the kill
+		// goroutine holds killsInFlight and the per-session op lock forever — the
+		// #1917 wedge shape — so the caller must return at the deadline and leave
+		// a late-result channel for ghost cleanup to reconcile.
+		deleteDone := make(chan error, 1)
+		go func() {
+			if !claim.cleanupRootGone {
+				if err := removeFinalizingRepoGoneRoot(
+					claim.Path, claim.identity, claim.cleanupGeneration,
+					func(securedPath string) error {
+						return g.checkpointRepoGoneFinalization(claim, securedPath, checkpoint)
+					},
+				); err != nil {
+					deleteDone <- fmt.Errorf(
+						"finish repo-gone cleanup root %s: %w", claim.Path, err,
+					)
+					return
+				}
+				if err := g.completeRemovedRelocationClaim(claim); err != nil {
+					deleteDone <- err
+					return
+				}
+			} else if err := g.completeRepoGoneFinalization(claim); err != nil {
+				deleteDone <- err
+				return
 			}
-			if err := g.completeRemovedRelocationClaim(claim); err != nil {
+			deleteDone <- nil
+		}()
+		deadline, stopDeadline := repoGoneCleanupDeadline()
+		defer stopDeadline()
+		select {
+		case err := <-deleteDone:
+			if err != nil {
 				return CleanupStateUnknown, err, nil
 			}
-		} else if err := g.completeRepoGoneFinalization(claim); err != nil {
-			return CleanupStateUnknown, err, nil
+		case <-deadline:
+			// The worker may be stuck in an uninterruptible filesystem syscall and
+			// cannot safely be killed. Its opened handles identify only the
+			// claimed root, so it may finish in the background; the caller still
+			// returns and the durable record remains the retry/recovery handle.
+			g.markCleanupStalledWithClaim(&claim)
+			completed = true
+			return CleanupStateUnknown, fmt.Errorf(
+				"repo-gone finalizing cleanup of %s did not finish within %s: %w",
+				claim.Path, repoGoneCleanupTimeout, context.DeadlineExceeded,
+			), deleteDone
 		}
 		completed = true
 		return CleanupSettled, nil, nil
