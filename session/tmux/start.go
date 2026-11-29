@@ -759,8 +759,34 @@ type reattachOptions struct {
 // ReattachOnly and ReattachInert.
 func (t *TmuxSession) reattach(opts reattachOptions) error {
 	answered, confirmedFresh := opts.answered, opts.confirmedFresh
+	// Clear ClosedConclusively only when this rebind has positive evidence the
+	// session is LIVE: reattaching in front of a pane that genuinely exists
+	// invalidates any earlier absence proof (the justification written into
+	// restoreWithResult's live-session branch). An UNANSWERED rebind —
+	// ReattachOnly(dir, false) from restoreProcessTab's wedge path, or
+	// ReattachInert under a wedged has-session — establishes no liveness, so a
+	// latched ClosedConclusively from a prior conclusive close is still the best
+	// evidence the next swap's stop pass has. Clearing it here would make a
+	// conclusively-dead process tab read as "vanished unobserved" and refuse the
+	// entire swap with ErrAccountSwapAgentTeardownBlind. The flag's sole consumer
+	// (stopForAccountSwap) already re-proves absence through
+	// ClosedConclusivelyAndStillAbsent, so keeping the latch on an unanswered
+	// rebind is safe: a stale latch fails closed and runs the real close. This
+	// mirrors the monitor's generation carry: a wedged probe is no evidence the
+	// request resolved, so the generation — like the proof — is preserved.
+	//
+	// ProvenNoPane is cleared UNCONDITIONALLY. Unlike ClosedConclusively, its bare
+	// getter is consumed without a fresh absence probe in
+	// closeTabForDestructiveTeardown (teardown.go) and stopForAccountSwap
+	// (account_swap.go); a stale bit carried through an unanswered rebind would
+	// skip stopping a live pane whose name was recreated after a pre-spawn
+	// failure and let destructive teardown delete the worktree under it. The
+	// unanswered rebind is no evidence the pre-spawn absence still holds, so the
+	// bit must go.
 	t.setProvenNoPane(false)
-	t.setClosedConclusively(false)
+	if answered || confirmedFresh {
+		t.setClosedConclusively(false)
+	}
 	monitor := newStatusMonitor()
 	if opts.baseline {
 		monitor = newReattachStatusMonitor()
