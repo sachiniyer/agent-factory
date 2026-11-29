@@ -148,7 +148,7 @@ For a named long-running command or a web preview with a URL/port, use
   active preview as another pane.
 - **`Left`** / **`Right`** move focus between open workspace panes when a pane
   has focus.
-- **`ctrl+u`** / **`ctrl+d`** preview-scroll the current tab. In a full-screen attach the child program owns input and scrolling; these only work in AF's navigation mode.
+- **`ctrl+u`** / **`ctrl+d`** scroll the selected tab's pane. In a full-screen attach the child program owns input and scrolling; these only work in AF's navigation mode.
 - **`ctrl+p`** switches the active project without restarting the TUI. It works
   from navigation only — while you're attached to a pane, `ctrl+p` is forwarded
   to the running program, so detach (`ctrl+]`) first.
