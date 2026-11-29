@@ -61,20 +61,31 @@ func deadPaneProcesses(snap map[int]proctree.Process, sanitizedName string, row 
 		// are direct children of a tmux server). The fail-closed direction the
 		// sibling row.reaped arm already takes applies here too: a launch
 		// marker naming THIS session is the only positive proof the live pid is
-		// still ours. Absent, unreadable, or naming another session, the pid
-		// was reused and must never be captured or signalled.
+		// still ours. A marker naming ANOTHER session proves the pid was reused
+		// by a determinate foreign process, so the pane is not captured and the
+		// teardown proceeds with an empty capture. An ABSENT or unreadable
+		// marker is ambiguous — a pre-marker session, tmux older than 3.2, or a
+		// transient env-read failure all leave this session's own pane root
+		// unmarked — so unlike a mismatched marker it must surface as a capture
+		// error rather than a successful empty capture: captureErr keeps the
+		// close from being marked clean, so the markerless-occupant backstop
+		// (the vanished-session marker scan in closeAndWaitForPaneExit) still
+		// engages instead of authorizing destructive cleanup over a detached
+		// descendant.
 		marker, status := proctree.LookupEnv(row.pid, EnvMarkerSession)
-		if status != proctree.EnvFound || marker != sanitizedName {
-			if status == proctree.EnvFound {
-				log.InfoLog.Printf("tmux session %s: dead pane pid %d belongs to session %s; not capturing it",
-					sanitizedName, row.pid, marker)
-			} else {
-				log.InfoLog.Printf("tmux session %s: dead pane pid %d does not carry this session's marker; not capturing it",
-					sanitizedName, row.pid)
-			}
+		switch {
+		case status == proctree.EnvFound && marker == sanitizedName:
+			return nil, true, nil
+		case status == proctree.EnvFound:
+			log.InfoLog.Printf("tmux session %s: dead pane pid %d belongs to session %s; not capturing it",
+				sanitizedName, row.pid, marker)
 			return nil, false, nil
+		default:
+			log.InfoLog.Printf("tmux session %s: dead pane pid %d does not carry this session's marker; not capturing it",
+				sanitizedName, row.pid)
+			return nil, false, fmt.Errorf("tmux session %s: dead pane pid %d carries no %s marker; cannot prove the live pid is still this session's pane root",
+				sanitizedName, row.pid, EnvMarkerSession)
 		}
-		return nil, true, nil
 	}
 	members := proctree.SessionMembers(snap, row.pid)
 	if len(members) == 0 || pidGone(row.pid) {
