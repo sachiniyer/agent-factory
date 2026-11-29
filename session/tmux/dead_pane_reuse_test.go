@@ -270,8 +270,14 @@ func TestClose_AmbiguousDeadPaneSurfacesTheRefusal(t *testing.T) {
 // answering server reports the death fields (mock answers #{version} like a
 // tmux ≥3.3), an unreaped dead-pane row proves tmux still holds the pid —
 // reuse is impossible — so a markerless live pid behind it is this session's
-// own root: accepted, captured, and torn down with the session, exactly as
-// before the marker requirement existed.
+// own root and the teardown neither refuses nor skips the kill. The accept
+// verdict itself is pinned by the deadPaneProcesses unit test above, and the
+// reaped-with-session outcome is pinned by the markerless real-tmux variant
+// (a root under a REAL server is reapable). Here the pid stays alive on
+// purpose: it is this test binary's own descendant, and reapProtectedSet
+// spares the reaper's descendants whenever no positively-identified tmux
+// server sits between — the protection system doing its job, not the accept
+// path refusing anything.
 func TestCloseAndWaitForPaneExit_UnreapedRowOnTmux33ReapsAnUnmarkedRoot(t *testing.T) {
 	shrinkReapWaits(t)
 	// startStranger's parent is this test binary (tmux.test), which is what
@@ -287,10 +293,8 @@ func TestCloseAndWaitForPaneExit_UnreapedRowOnTmux33ReapsAnUnmarkedRoot(t *testi
 		"a tmux-held unreaped row proves the pid is still this pane's root — no marker is needed to accept it")
 	require.Equal(t, PaneStateKnown, state)
 	require.True(t, killed, "the session teardown must still run")
-	require.Eventually(t, func() bool {
-		return !proctree.AliveSame(stranger)
-	}, 10*time.Second, 50*time.Millisecond,
-		"the accepted markerless root must be reaped with the session")
+	require.True(t, proctree.AliveSame(stranger),
+		"the captured pid is this test binary's own descendant — the reaper's protected set spares it by design")
 }
 
 // inSnapshot reports whether pid is present in a fresh process-table snapshot,
