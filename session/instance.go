@@ -794,6 +794,16 @@ type Instance struct {
 	// Persisted so a daemon restart cannot re-arm the destructive path.
 	startupStateUnknown bool
 
+	// failedCreateCleanupClear is the worktree-cleanup verdict
+	// CleanupFailedCreate captured from the failed attempt's GitWorktree before
+	// the kill boundary could flatten it (#7969): true only when the bounded
+	// cleanup reported CleanupSettled with no error — the worktree, its
+	// registration and its branch provably gone. The task-fire retry reads it
+	// through FailedCreateCleanupProvedClear; false is the default a discarded
+	// instance carries, which is the conservative "debris may remain" answer.
+	// Process-local: the instance it describes is never persisted or started.
+	failedCreateCleanupClear bool
+
 	// archivedAt records when this session's archive committed — the moment the
 	// worktree move and teardown were declared done, local or remote (#5136).
 	// It is the timestamp `af sessions prune --older-than` measures age from:

@@ -197,6 +197,15 @@ type GitWorktree struct {
 	// not run because the project config could not be read (#7079); "" when
 	// they ran or the project has none. Surfaced with setupOverlayErr.
 	hookConfigNote string
+	// lastCleanupProvedClear records the verdict of the most recent bounded
+	// cleanup (Cleanup or CleanupRegisteredOnly): true only when the run
+	// reported CleanupSettled with no error — every command answered and
+	// nothing recorded a failure or a deliberate leave. Kill's best-effort
+	// contract flattens an answered-but-failed cleanup into a log line, so a
+	// caller that must prove the teardown it ordered actually left the
+	// worktree, its registration and its branch gone asks this instead
+	// (#7969). False until a cleanup has run — the conservative default.
+	lastCleanupProvedClear atomic.Bool
 }
 
 // RelocationRecovery is the durable, non-authoritative second handle retained
