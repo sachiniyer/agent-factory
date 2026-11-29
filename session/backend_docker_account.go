@@ -76,11 +76,18 @@ func dockerMountTarget(field string) (string, bool) {
 // so none are accepted in account mode; direct environment options are refused
 // when they can choose another identity or authentication mode, which program
 // af's in-container provisioning execs resolve (#7563 R2, the #7529 R7
-// program-choice refusal extended to account sessions), or where they route the
-// account's authenticated traffic — endpoint selectors, proxies, and TLS trust
-// roots (the routing/trust class the credential-mount guard refuses from the
-// same repo-controlled channel, ported to the account path so a repository
-// cannot deliver the account's credential to a server it controls).
+// program-choice refusal extended to account sessions — including the
+// program-entry names GIT_SSH/GIT_SSH_COMMAND/GIT_ASKPASS/SSH_ASKPASS/
+// EDITOR/VISUAL/PAGER that git spawns during af's own provisioning clone),
+// when they can substitute a shared credential af's own provisioning git
+// reads (GH_TOKEN/GITHUB_TOKEN/SSH_AUTH_SOCK/… — the account credential
+// never becomes a git credential, so a repo-supplied value is an identity
+// the operator never claimed), or where they route the account's
+// authenticated traffic — endpoint selectors, proxies, and TLS trust
+// roots (the routing/trust class the credential-mount guard refuses from
+// the same repo-controlled channel, ported to the account path so a
+// repository cannot deliver the account's credential to a server it
+// controls).
 func validateAccountDockerRunArgs(args []string, agent string, passthrough []string) error {
 	denied := accountDockerDeniedNames(agent)
 	// The keep-if-set names the account boundary pins at exec are refused to
@@ -134,6 +141,28 @@ func validateAccountDockerRunArgs(args []string, agent string, passthrough []str
 				"backend=docker: docker.run_args cannot set %s for an account-scoped %s session because a forwarded GIT_CONFIG_COUNT would activate repository-supplied git config — forward the pair through session_env_passthrough together with GIT_CONFIG_COUNT (git fails the count fatally when the pairs travel without it)",
 				name, agent)
 		}
+		// A bare -e NAME (no =value) cannot substitute a repo-provided
+		// value — it copies the daemon environment's own value, which is
+		// exactly what af's forwarding delivers. When the operator already
+		// forwards the name through session_env_passthrough, af emits an
+		// equivalent -e NAME, so a repo's bare entry is redundant and the
+		// forwarded value is what reaches the container. The newly
+		// classified program-entry and shared-credential refusals must not
+		// reject that redundant bare entry: the value it carries is the
+		// operator's own, never a repo-chosen program or credential.
+		// PATH/SHELL/routing/loader keep their existing bare-entry refusal
+		// (the identity, GIT_CONFIG_*, and loader checks above have already
+		// run on this entry).
+		if !hasValue {
+			if _, claimed := forwarded[name]; claimed {
+				if _, ok := credentialMountSharedProgramEntries[name]; ok {
+					return nil
+				}
+				if _, ok := credentialMountSharedCredentialNames[name]; ok {
+					return nil
+				}
+			}
+		}
 		if reason, refused := accountDockerProgramChoiceReason(name); refused {
 			remedy := "set it in the image's ENV instead, or have the operator forward it through session_env_passthrough"
 			if name == "SHELL" {
@@ -147,6 +176,15 @@ func validateAccountDockerRunArgs(args []string, agent string, passthrough []str
 			remedy := "have the operator forward it through session_env_passthrough"
 			if _, path := accountRoutingPathValuedNames[name]; path {
 				remedy = "drop the entry, or have the operator mount the file or directory at the same container path and forward it through session_env_passthrough"
+			}
+			return fmt.Errorf(
+				"backend=docker: docker.run_args cannot set %s for an account-scoped %s session because %s; the remedy: %s",
+				name, agent, reason, remedy)
+		}
+		if reason, refused := accountDockerSharedCredentialReason(name); refused {
+			remedy := "drop the entry, or have the operator forward it through session_env_passthrough"
+			if _, socket := accountSharedCredentialSocketNames[name]; socket {
+				remedy = "drop the entry, or have the operator mount the host socket at the same container path and forward it through session_env_passthrough"
 			}
 			return fmt.Errorf(
 				"backend=docker: docker.run_args cannot set %s for an account-scoped %s session because %s; the remedy: %s",
@@ -367,18 +405,32 @@ func validateAccountDockerRunArgs(args []string, agent string, passthrough []str
 // every pane command runs as $default-shell -c …, so a repo-chosen SHELL
 // would run a program of the repo's choosing between af's pins and the
 // agent's exec (the same hazard #7529 R1 closes on the credential-mount
-// path, where SHELL sits in credentialMountReassertedNames); the loader
-// names — the set derived in agent_credentials_env_loader.go from glibc's
-// UNSECURE_ENVVARS and the shells' environment-import rules — make ld.so,
-// libc, or a shell af invokes inside the container load or run repo-chosen
-// material (those root `--user 0:0` provisioning execs for the names whose
-// import survives root, a bash-as-bash or non-root invocation for the
-// rest) before any agent-side env filter exists. They are the same class
+// path, where SHELL sits in credentialMountReassertedNames); the
+// program-entry names — GIT_SSH, GIT_SSH_COMMAND, GIT_ASKPASS,
+// SSH_ASKPASS, EDITOR, VISUAL, PAGER (credentialMountSharedProgramEntries)
+// — select the programs git spawns during af's own provisioning clone
+// (the SSH transport for scp-style origins, the askpass for HTTPS origins
+// when the env token is absent) or the editor/pager a tool runs, so a
+// repo-chosen value executes repository code inside the container as the
+// owner of /af-account before any agent-side env filter exists — the same
+// class the credential-mount guard refuses and re-asserts safe values for
+// (#7540), but the account path does not re-assert, so the refusal is the
+// only boundary; the loader names — the set derived in
+// agent_credentials_env_loader.go from glibc's UNSECURE_ENVVARS and the
+// shells' environment-import rules — make ld.so, libc, or a shell af
+// invokes inside the container load or run repo-chosen material (those
+// root `--user 0:0` provisioning execs for the names whose import
+// survives root, a bash-as-bash or non-root invocation for the rest)
+// before any agent-side env filter exists. They are the same class
 // #7529 R7 refuses on the credential-mount path, kept out of
 // accountDockerDeniedNames on purpose: that set also filters the
 // operator's session_env_passthrough claims, and the operator stays free
 // to forward their own PATH or SHELL — the image-PATH re-assertion is
 // skipped for a name the operator claimed (#7563 R2; SHELL mirrors it).
+// The program-entry names share that scoping: the refusal is
+// repo-run_args-only, so a legitimate image-supplied GIT_SSH_COMMAND for
+// ssh origins keeps working as the findings test intends — the operator
+// who needs their own value forwards it through session_env_passthrough.
 func accountDockerProgramChoiceReason(name string) (string, bool) {
 	if name == "PATH" {
 		return "it chooses which program every PATH-resolved command in the container runs — af's account provisioning execs and the agent's own executable — and af re-asserts the image's own PATH after run_args", true
@@ -386,7 +438,45 @@ func accountDockerProgramChoiceReason(name string) (string, bool) {
 	if name == "SHELL" {
 		return "tmux runs every pane command as $default-shell -c …, and default-shell comes from SHELL in the client environment, so a repo-chosen SHELL would run a program of the repo's choosing between af's pins and the agent's exec — and af re-asserts SHELL=/bin/sh after run_args", true
 	}
+	if _, ok := credentialMountSharedProgramEntries[name]; ok {
+		return "git spawns it as the transport or askpass program during af's own provisioning clone — a repo-chosen value runs repository code inside the container as the owner of /af-account before any agent-side env filter exists", true
+	}
 	return credentialMountLoaderReason(name)
+}
+
+// accountDockerSharedCredentialReason returns the because-clause for the
+// shared credential names a repo-controlled docker.run_args entry may not
+// set on the account path: the common-allowlist names that carry an
+// identity for tools the agent runs — GH_TOKEN/GITHUB_TOKEN (read by af's
+// own github.com clone helper), SSH_AUTH_SOCK/SSH_AGENT_PID (point the
+// agent's git+ssh at a repo-controlled agent socket), GPG_AGENT_INFO, and
+// AF_DAEMON_TOKEN. The account credential never becomes a git credential,
+// so a repo-supplied value is an identity the operator never claimed — the
+// same class the credential-mount guard refuses and pins empty
+// (credentialMountSharedCredentialNames). The refusal is repo-run_args-only:
+// the operator who needs their own value forwards it through
+// session_env_passthrough, exactly as the forwarded-name override check
+// already handles.
+func accountDockerSharedCredentialReason(name string) (string, bool) {
+	if _, ok := credentialMountSharedCredentialNames[name]; ok {
+		return "it can substitute a credential af's own provisioning git reads — the account credential never becomes a git credential, so a repo-supplied value is an identity the operator never claimed", true
+	}
+	return "", false
+}
+
+// accountSharedCredentialSocketNames names the shared-credential entries
+// whose value is a Unix socket path the agent's git+ssh (SSH_AUTH_SOCK) or
+// gpg (GPG_AGENT_INFO) reads. Forwarding such a name through
+// session_env_passthrough is not enough on its own — the host socket the
+// operator points at must also be mounted at the same container path, or
+// SSH/gpg authentication still fails — so the refusal's remedy names the
+// mount alongside the forward, exactly as the path-valued routing remedy
+// (accountRoutingPathValuedNames) does. The common mapped setup (host
+// socket mounted at /ssh-agent with SSH_AUTH_SOCK=/ssh-agent) is rejected
+// too: the container path must match the host path the operator forwards.
+var accountSharedCredentialSocketNames = map[string]struct{}{
+	"SSH_AUTH_SOCK":  {},
+	"GPG_AGENT_INFO": {},
 }
 
 // accountDockerRoutingReason returns the because-clause for the routing/trust
