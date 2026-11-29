@@ -278,10 +278,22 @@ func paneRecoveryStatusHint() string {
 	if key := bindingKeyWithDesc("pane list"); key != "" {
 		return fmt.Sprintf(" or `%s` pane list", key)
 	}
+	if hint := openPaneBindingHint(); hint != "" {
+		return " or " + hint
+	}
+	return ""
+}
+
+// openPaneBindingHint renders the key the user's [keys] config binds for
+// opening a pane, in the `key` desc fragment form TUI hints print ("`s` open
+// pane"). Resolved from the effective binding table like every other key
+// glyph, so a rebound action names the rebound key — never a hard-coded
+// letter. Empty when the action has no usable binding to name.
+func openPaneBindingHint() string {
 	if binding, ok := keys.GlobalKeyBindings[keys.KeyOpenPane]; ok {
 		help := binding.Help()
 		if help.Key != "" && help.Desc != "" {
-			return fmt.Sprintf(" or `%s` %s", help.Key, help.Desc)
+			return fmt.Sprintf("`%s` %s", help.Key, help.Desc)
 		}
 	}
 	return ""

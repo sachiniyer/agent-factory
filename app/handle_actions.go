@@ -100,14 +100,14 @@ func (m *home) handleDefaultKeyPress(msg tea.KeyMsg, name keys.KeyName) (tea.Mod
 			pane.ScrollHalfPageUp()
 			return m, m.selectionChanged()
 		}
-		return m, m.handleNotice(errNothingToScroll)
+		return m, m.handleNotice(m.nothingToScrollNotice())
 	case keys.KeyShiftDown:
 		m.syncPaneScrollOwners()
 		if pane, _ := m.focusedContentPane(); pane != nil {
 			pane.ScrollHalfPageDown()
 			return m, m.selectionChanged()
 		}
-		return m, m.handleNotice(errNothingToScroll)
+		return m, m.handleNotice(m.nothingToScrollNotice())
 
 	// Focus ring (#1088): Tab cycles tree → open panes (in order) →
 	// automations. Tabs themselves are reached via the tree and the 1-9
@@ -163,6 +163,26 @@ func (m *home) handleDefaultKeyPress(msg tea.KeyMsg, name keys.KeyName) (tea.Mod
 // selection's active tab exists — the same dead case focusedContentPane's
 // (nil, nil) return used to swallow.
 var errNothingToScroll = errors.New("nothing to scroll — no pane is showing the selected tab")
+
+// nothingToScrollNotice splits the #7700 refusal by what is on screen. When
+// the selection's tab shows only as a transient #1321 preview — rendered
+// inside a visible owner pane but bound to nothing — "no pane is showing the
+// selected tab" reads as contradicting the screen, and the refusal teaches no
+// remedy (#7971). That case says the view is a preview and names the way to a
+// scrollable pane through the open-pane key the user's [keys] config binds
+// (openPaneBindingHint, the same resolution the "hidden — too narrow" hint
+// uses) — never a hard-coded letter. Every other dead case keeps
+// errNothingToScroll byte for byte.
+func (m *home) nothingToScrollNotice() error {
+	txn := m.panePreviewTxn
+	if txn != nil && m.visiblePaneByID(txn.ownerPaneID) != nil {
+		if hint := openPaneBindingHint(); hint != "" {
+			return fmt.Errorf("preview only — %s to scroll", hint)
+		}
+		return errors.New("preview only — open a pane to scroll it")
+	}
+	return errNothingToScroll
+}
 
 // inFlightOpNotice names the non-teardown operation fencing a row's lifecycle
 // verbs (#7551): the op can arrive between the last painted frame and the key

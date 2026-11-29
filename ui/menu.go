@@ -232,7 +232,7 @@ func (m *Menu) SetInteractive(on bool) {
 }
 
 // SetScrollAvailable controls whether pane/instance options advertise the AF
-// preview scroll keys. The key binding remains global; its controller is also a
+// pane scroll keys. The key binding remains global; its controller is also a
 // no-op for child/unknown owners, so menu and behavior share the same truth.
 func (m *Menu) SetScrollAvailable(available bool) {
 	if m.scrollAvailable == available {
@@ -817,8 +817,8 @@ type hintSpan struct {
 // hintPairs are adjacent options the row renders as ONE chip, keyed by the
 // leading option. Both bindings in a pair carry the identical description, so
 // printing each on its own spent 44 cells saying one thing twice —
-// `ctrl+u preview scroll · ctrl+d preview scroll` — in a row that sheds hints by
-// width (#2580). The chip is `ctrl+u/ctrl+d preview scroll`, the form the help
+// `ctrl+u scroll pane · ctrl+d scroll pane` — in a row that sheds hints by
+// width (#2580). The chip is `ctrl+u/ctrl+d scroll pane`, the form the help
 // overlay already uses for this pair.
 //
 // The glyphs come from the effective bindings rather than a pinned helpLabel:
