@@ -453,17 +453,25 @@ func probeRootBelonging(root, checkoutID string) rootBelongingVerdict {
 	if err != nil {
 		return rootBelongingVerdict{unproven: true, reason: "the directory could not be listed for a bare clone inside it: " + err.Error()}
 	}
+	unproven := ""
 	for _, child := range children {
-		if child.Type()&fs.ModeSymlink == 0 && !child.IsDir() {
-			continue // a non-directory, non-symlink entry cannot hold a
-			// clone; a symlink child stays a candidate, because
-			// os.ReadDir's dirent type describes the LINK, not its
-			// target's directory-ness (a symlink to a directory reports
-			// IsDir()==false), and childPlainDir's Lstat probes follow
-			// intermediate symlinks to classify the target instead.
-		}
 		childDir := filepath.Join(root, child.Name())
 		if shape == shapeCommonDir && childDir == commonDir {
+			continue
+		}
+		// A child leaves the sweep here only on POSITIVE evidence that it
+		// cannot hold the marker — an entry that resolves to an existing
+		// non-directory. An entry af cannot answer — an indirection whose
+		// target does not resolve (a dangling link, a loop) or an entry
+		// that cannot be inspected — is UNPROVEN, never exempted: its
+		// unresolvable target could be the clone that holds the row's
+		// marker, e.g. on an unmounted volume (#7999 review).
+		isDir, err := childResolvesToDir(child, childDir)
+		switch {
+		case err != nil:
+			unproven = childDir + ": " + err.Error()
+			continue
+		case !isDir:
 			continue
 		}
 		// A child that is DETERMINATELY not a repository — its .git entry
@@ -485,7 +493,6 @@ func probeRootBelonging(root, checkoutID string) rootBelongingVerdict {
 		sweep = append(sweep, childDir)
 	}
 
-	unproven := ""
 	for _, dir := range sweep {
 		ids, present, err := config.CheckoutIDsInCommonDir(dir)
 		if err != nil {
@@ -509,6 +516,58 @@ func probeRootBelonging(root, checkoutID string) rootBelongingVerdict {
 		return rootBelongingVerdict{unproven: true, reason: unproven}
 	}
 	return rootBelongingVerdict{cleared: true, repoFlagRoot: repoFlagRoot}
+}
+
+// childResolvesToDir answers the one question the one-level-down sweep
+// needs from a child entry: does it resolve to a DIRECTORY, so a bare clone
+// could live under its name? The dirent byte alone is not that answer —
+// os.ReadDir reports a symlink-to-directory child as IsDir()==false
+// (#7989's hazard), and a filesystem that cannot type its dirents reports
+// nothing at all — so a child earns its exemption only on positive evidence
+// that it cannot hold the marker:
+//
+//   - a directory — dirent-typed, a link's target, or Lstat-confirmed —
+//     stays a sweep candidate, and childPlainDir's own probes (which follow
+//     intermediate symlinks) classify what it is;
+//   - an entry that resolves to an EXISTING non-directory — a regular file,
+//     a link to a file such as AGENTS.md -> CLAUDE.md, a pipe, a socket — is
+//     determinately not a clone and is exempt, the verdict the
+//     non-symlink-aware sweep already gave every non-directory;
+//   - an entry af cannot answer — an indirection whose target does not
+//     resolve (a dangling link, a loop, a path through a non-directory) or
+//     an entry that cannot be inspected at all — returns the failure: an
+//     unanswerable child is UNPROVEN, never exempted, because its
+//     unresolvable target could be the clone that holds the row's marker
+//     (the file's own rule, applied where the marker could sit behind a
+//     link to an unmounted volume).
+func childResolvesToDir(child fs.DirEntry, path string) (bool, error) {
+	typ := child.Type()
+	switch {
+	case typ.IsDir():
+		return true, nil
+	case typ&fs.ModeSymlink != 0:
+		// A symlink: the answer belongs to the target, resolved below.
+	case typ != 0:
+		// A typed non-directory — pipe, socket, device, irregular — can
+		// never hold a marker directory.
+		return false, nil
+	default:
+		// No dirent type: a regular file, or an entry the filesystem could
+		// not type at all. Only the entry's own Lstat is positive evidence.
+		info, err := child.Info()
+		if err != nil {
+			return false, fmt.Errorf("the entry could not be inspected: %w", err)
+		}
+		if info.Mode()&fs.ModeSymlink == 0 {
+			return info.IsDir(), nil
+		}
+		// An untyped dirent that proves to be a link resolves below.
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return false, fmt.Errorf("the symlink could not be resolved: %w", err)
+	}
+	return info.IsDir(), nil
 }
 
 // childPlainDir reports whether a directory is DETERMINATELY not a

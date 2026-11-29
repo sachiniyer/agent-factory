@@ -1158,22 +1158,101 @@ func TestProbeRootBelongingSkipsASymlinkedPlainChild(t *testing.T) {
 	}
 }
 
-// TestProbeRootBelongingSkipsADanglingSymlinkChild pins the fix's handling of
-// a dangling symlink: its target does not exist, so childPlainDir's Lstat
-// probes surface through the missing target as ErrNotExist on every shape
-// check, classifying it plain — which is correct, since nothing readable
-// lives there. The sweep does not stall or go unproven on a dangling link.
-func TestProbeRootBelongingSkipsADanglingSymlinkChild(t *testing.T) {
+// TestProbeRootBelongingMarksADanglingSymlinkChildUnproven pins the
+// fail-closed verdict for an indirection whose target cannot be resolved: a
+// symlinked child under a pre-#3358 parent could be the row's bare clone on
+// an unmounted volume — the row's recorded root can be absent precisely
+// because that volume is gone — so the unanswerable child is UNPROVEN,
+// never exempted. The file already rules a dangling .git GITFILE target
+// unproven for the same reason: a missing answer is not evidence that no
+// clone holds the marker (#7999 review).
+func TestProbeRootBelongingMarksADanglingSymlinkChildUnproven(t *testing.T) {
 	parent := testguard.CanonicalTempDir(t)
 
-	// A dangling symlink — its target does not exist.
-	if err := os.Symlink(filepath.Join(parent, "nonexistent-target"), filepath.Join(parent, "dangling")); err != nil {
+	// A dangling symlink — its target does not exist. childPlainDir's Lstat
+	// probes would surface through the missing target as ErrNotExist on
+	// every shape check, reading "absent" where nothing was answered.
+	childDir := filepath.Join(parent, "dangling")
+	if err := os.Symlink(filepath.Join(parent, "nonexistent-target"), childDir); err != nil {
 		t.Fatalf("symlink dangling: %v", err)
 	}
 
 	verdict := probeRootBelonging(parent, "chk_"+strings.Repeat("x", 32))
+	if !verdict.unproven {
+		t.Fatalf("a dangling symlink child is unanswerable and fails closed to unproven, not %+v", verdict)
+	}
+	if !strings.Contains(verdict.reason, childDir) {
+		t.Fatalf("the unproven reason must name the child af could not resolve %s: %q", childDir, verdict.reason)
+	}
+}
+
+// TestProbeRootBelongingMarksASymlinkLoopChildUnproven pins the same
+// fail-closed verdict for an indirection that resolves only to itself: a
+// symlink loop is another unanswerable child — os.Stat's ELOOP — so it is
+// UNPROVEN rather than exempted on the dirent's say-so alone.
+func TestProbeRootBelongingMarksASymlinkLoopChildUnproven(t *testing.T) {
+	parent := testguard.CanonicalTempDir(t)
+
+	if err := os.Symlink(filepath.Join(parent, "loop-b"), filepath.Join(parent, "loop-a")); err != nil {
+		t.Fatalf("symlink a->b: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(parent, "loop-a"), filepath.Join(parent, "loop-b")); err != nil {
+		t.Fatalf("symlink b->a: %v", err)
+	}
+
+	verdict := probeRootBelonging(parent, "chk_"+strings.Repeat("x", 32))
+	if !verdict.unproven {
+		t.Fatalf("a symlink loop child is unanswerable and fails closed to unproven, not %+v", verdict)
+	}
+	if !strings.Contains(verdict.reason, "loop-") {
+		t.Fatalf("the unproven reason must name an unresolvable child: %q", verdict.reason)
+	}
+}
+
+// TestProbeRootBelongingMarksASymlinkThroughARegularFileUnproven pins the
+// fail-closed verdict for an indirection whose target path traverses a
+// non-directory — os.Stat's ENOTDIR: the target cannot be resolved to
+// anything, so the child is UNPROVEN, not read as absent.
+func TestProbeRootBelongingMarksASymlinkThroughARegularFileUnproven(t *testing.T) {
+	parent := testguard.CanonicalTempDir(t)
+
+	if err := os.WriteFile(filepath.Join(parent, "afile"), []byte("x\n"), 0o644); err != nil {
+		t.Fatalf("write afile: %v", err)
+	}
+	childDir := filepath.Join(parent, "through-file")
+	if err := os.Symlink(filepath.Join(parent, "afile", "inner"), childDir); err != nil {
+		t.Fatalf("symlink through a regular file: %v", err)
+	}
+
+	verdict := probeRootBelonging(parent, "chk_"+strings.Repeat("x", 32))
+	if !verdict.unproven {
+		t.Fatalf("a symlink whose target traverses a regular file is unanswerable and fails closed to unproven, not %+v", verdict)
+	}
+	if !strings.Contains(verdict.reason, childDir) {
+		t.Fatalf("the unproven reason must name the child af could not resolve %s: %q", childDir, verdict.reason)
+	}
+}
+
+// TestProbeRootBelongingSkipsASymlinkToARegularFile pins the exemption the
+// resolution buys: a symlinked child whose target EXISTS and is not a
+// directory — a top-level file link like AGENTS.md -> CLAUDE.md — is
+// determinately not a clone, because a marker directory cannot live inside
+// a file. Without the resolution such a child stayed in the sweep and its
+// marker read failed ENOTDIR, making an unrelated root unproven over an
+// ordinary file link (#7999 review).
+func TestProbeRootBelongingSkipsASymlinkToARegularFile(t *testing.T) {
+	parent := testguard.CanonicalTempDir(t)
+
+	if err := os.WriteFile(filepath.Join(parent, "CLAUDE.md"), []byte("# notes\n"), 0o644); err != nil {
+		t.Fatalf("write CLAUDE.md: %v", err)
+	}
+	if err := os.Symlink("CLAUDE.md", filepath.Join(parent, "AGENTS.md")); err != nil {
+		t.Fatalf("symlink AGENTS.md -> CLAUDE.md: %v", err)
+	}
+
+	verdict := probeRootBelonging(parent, "chk_"+strings.Repeat("x", 32))
 	if !verdict.cleared {
-		t.Fatalf("a dangling symlink child with no readable target must clear, not %+v", verdict)
+		t.Fatalf("a symlink to an existing regular file is determinately not a clone and is exempt — the root must clear, not %+v", verdict)
 	}
 }
 
