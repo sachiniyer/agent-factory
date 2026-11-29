@@ -956,7 +956,8 @@ margin past the reset second. Before any wait, this run's incomplete record
 is first written through `gh api graphql` — `updateIssueComment`, or
 `addComment` when no record exists yet — because the GraphQL pool is
 independent of the exhausted core pool; a failed pre-wait write vetoes the
-wait and the run gives up as before. So a run cut short mid-wait leaves the
+wait and the run gives up as before — as does `--dry-run`, whose preview can
+never mutate or wait on the live record. So a run cut short mid-wait leaves the
 record honestly marked incomplete, stamped with the cut run's time and
 naming the reset instant it was waiting for — never the previous sweep's
 record posing as current. Resets beyond the bound, an unreadable probe,

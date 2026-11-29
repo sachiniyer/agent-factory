@@ -353,10 +353,14 @@ async function sweep(api, repo, now = new Date().toISOString()) {
   // through rawGh — one bare `gh` call with no retry wrapper — and a failure
   // vetoes the wait, so the call gives up exactly as today. When no record
   // exists yet, addComment creates it and registers the created id so the
-  // end-of-sweep write still updates one comment in place, never a second.
+  // end-of-sweep write still updates one comment in place, never a second —
+  // and if the rate-limited call was that record's own create-POST, its retry
+  // is retargeted to PATCH the comment just written. A dry-run preview writes
+  // nothing: the veto leaves today's give-up, whose final write only prints.
   if (api.rawGh && api.beforeResetWait !== undefined) {
     const [owner, name] = repo.split('/');
-    api.beforeResetWait = async (reset) => {
+    api.beforeResetWait = async (reset, pending) => {
+      if (process.argv.includes('--dry-run')) return false;
       const body = render(previous, now, {
         at: now,
         reason: 'a rate-limit refusal outlived its retries; the sweep is waiting for the core quota reset',
@@ -381,6 +385,10 @@ async function sweep(api, repo, now = new Date().toISOString()) {
       const node = created?.data?.addComment?.commentEdge?.node;
       if (!node?.databaseId) return false;
       records.push({ id: node.databaseId, node_id: node.id, user: { login: 'sachiniyer' }, body });
+      if (pending?.route === `${root}/issues/${POLICY_ISSUE}/comments` && pending.options?.method === 'POST') {
+        return { redirect: { route: `${root}/issues/comments/${node.databaseId}`,
+          options: { ...pending.options, method: 'PATCH' } } };
+      }
       return true;
     };
   }
@@ -598,9 +606,16 @@ function createGhApi({ execFileSync, sleep = delay, delays = GH_API_RETRY_DELAYS
           if (reset?.waitMs > 0 && reset.waitMs <= Math.min(rateLimitResetBoundMs, resetBudget)) {
             let durable = false;
             try {
-              durable = !!(api.beforeResetWait && await api.beforeResetWait(reset));
+              durable = api.beforeResetWait && await api.beforeResetWait(reset, { route, options });
             } catch { durable = false; }
             if (durable) {
+              // The hook may retarget this pending call — when it created the
+              // record for an in-flight create-POST, the retry must PATCH the
+              // comment it just wrote, never POST a second record.
+              if (durable.redirect) {
+                route = durable.redirect.route;
+                options = durable.redirect.options;
+              }
               const detail = String(error?.stderr || error?.message || error).trim().split('\n').pop().slice(0, 200);
               log(`codex-outage: gh api ${options.query ? 'graphql' : route} rate-limited (${detail}); ` +
                 `the core quota is exhausted until ${reset.resetAt} — the incomplete record is written; waiting ${reset.waitMs}ms for the reset`);

@@ -1025,7 +1025,9 @@ const recordScanFixture = (route, args = []) => {
 };
 
 // `failing` maps route parts to a rejection count: each matching call throws
-// the incident's rate-limit 403 that many times before answering.
+// the incident's rate-limit 403 that many times before answering. A `write:`
+// prefix narrows a part to method-carrying calls only — the record-read and
+// record-create routes share a part, so failing the create alone needs it.
 // `probeFor(clock)` answers `gh api rate_limit` each time the give-up path
 // probes; it may return the status object, a raw body string, or throw.
 // `graphql.throws` makes every GraphQL call fail (the pre-wait write then
@@ -1051,7 +1053,11 @@ async function runRateLimitedSweep({ probeFor, failing = {}, fixture = recordSca
       return { data: { repository: { pullRequest: { timelineItems: {
         pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } } } };
     }
-    const part = [...left.keys()].find(key => route.includes(key));
+    const part = [...left.keys()].find(key => {
+      const writeOnly = key.startsWith('write:');
+      return route.includes(writeOnly ? key.slice(6) : key) &&
+        (!writeOnly || args.includes('--method'));
+    });
     if (part && left.get(part) > 0) {
       left.set(part, left.get(part) - 1);
       throw realMessage ? realRateLimit403(route) : ghFailure(RATE_LIMIT_403);
@@ -1243,4 +1249,45 @@ test('#7967: a later core exhaustion after a reset wait is bounded the same way'
   assert.match(writes[0], /incomplete/i);
   assert.ok(writes[0].includes('2026-11-29T04:56:20.000Z'),
     'the record names the reset it could not wait for');
+});
+
+test('#7967: a rate-limited record-create POST is retargeted to PATCH the comment the pre-wait wrote', async () => {
+  // The create-POST itself exhausts its retries: the pre-wait write creates
+  // the record through GraphQL, and the pending call's retry must PATCH that
+  // comment — replaying the POST would leave a second record the next sweep
+  // aborts on.
+  const { calls, writes, sleeps, graphqlWrites } = await runRateLimitedSweep({
+    fixture: outageScanFixture,
+    failing: { 'write:issues/3932/comments': 4 },
+    probeFor: clock => ({ resources: { core: { remaining: 0, reset: clock.resetEpochAhead(6 * 60000) } } }),
+  });
+  assert.equal(graphqlWrites.length, 1, 'the pre-wait addComment writes the durable record');
+  const createPosts = calls.filter(args =>
+    String(args[1]).includes('issues/3932/comments') && args.includes('--method'));
+  assert.equal(createPosts.length, 4, 'the create-POST is never replayed after the wait');
+  assert.ok(calls.some(args => String(args[1]).includes('issues/comments/4242') && args.includes('--method')),
+    'the retried call PATCHes the comment the pre-wait write created');
+  assert.deepEqual(sleeps.slice(3), [370000]);
+  assert.equal(writes.length, 1);
+  assert.doesNotMatch(writes[0], /incomplete/i, 'the final PATCH lands the complete record in place');
+});
+
+test('#7967: a dry-run preview never performs the pre-wait write — no wait, no mutation', async () => {
+  process.argv.push('--dry-run');
+  const log = console.log;
+  console.log = () => {};
+  try {
+    const { graphqlWrites, writes, sleeps } = await runRateLimitedSweep({
+      failing: { '/pulls/2/reviews': 4 },
+      probeFor: clock => ({ resources: { core: { remaining: 0, reset: clock.resetEpochAhead(6 * 60000) } } }),
+    });
+    assert.equal(graphqlWrites.length, 0,
+      'a documented preview cannot overwrite or create the live record');
+    assert.deepEqual(sleeps, [60000, 60000, 60000],
+      'dry-run gives up as today rather than waiting out the reset');
+    assert.equal(writes.length, 0, 'the final write prints instead of writing');
+  } finally {
+    console.log = log;
+    process.argv.splice(process.argv.indexOf('--dry-run'), 1);
+  }
 });
