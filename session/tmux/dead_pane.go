@@ -34,6 +34,21 @@ import (
 // still has it as a session id, so while the pid is not a live process, every
 // process whose SID equals it was started inside that pane.
 
+// errDeadPaneOwnershipAmbiguous marks the refusal a held dead pane's live pid
+// gets when neither the marker nor the row can prove the pid is still this
+// session's own pane root (#7988): the answering server cannot report the
+// death fields that would prove tmux still holds it (tmux <3.3, or a reply
+// that cannot name its server), and the pid carries no AF_SESSION marker. It
+// is a sentinel because the ownership decision must OUTLIVE the attempt that
+// found it: every kill-session path — close, the verified-incarnation reap,
+// the failed-start cleanup — refuses to run on this signal, exactly the rule
+// CleanupSessions already follows for an incompletely captured session. The
+// row and the session stay, so the next teardown attempt re-decides the same
+// evidence instead of dropping the record over a live process, and a
+// non-waiting Close() keeps the refusal in its returned error rather than
+// discarding it with the other capture failures.
+var errDeadPaneOwnershipAmbiguous = errors.New("a dead pane's live pid cannot be proven to be the session's own pane root")
+
 // deadPaneProcesses resolves one held dead pane for the process capture.
 //
 // asLive is true when the pid should be handled exactly like a live pane root:
@@ -52,17 +67,53 @@ func deadPaneProcesses(snap map[int]proctree.Process, sanitizedName string, row 
 			sanitizedName, row.pid)
 		return nil, false, nil
 	case present:
-		// Not reaped, so tmux still holds the pid as its child: normally the
-		// root, still running after its terminal closed. tmux older than 3.3
-		// never reports a signal death, though, so there the pid may have been
-		// reaped and reused. A launch marker naming a different session proves
-		// that. Without one, the live-root checks decide.
-		if marker, status := proctree.LookupEnv(row.pid, EnvMarkerSession); status == proctree.EnvFound && marker != sanitizedName {
+		// Not reaped. Where the answering server reports the death fields
+		// (tmux ≥3.3 — row.deathFields, read off the same row), an unreaped
+		// row PROVES tmux still holds the pid as this pane's child: the kernel
+		// cannot have reissued it, so the live pid is still this pane's root
+		// and needs no marker. Where the row cannot prove that (tmux older
+		// than 3.3 never reports a signal death, so an unreaped row there
+		// cannot tell "root still running" from "reaped and reused", and a
+		// reply that cannot name its server reads the same way), the live pid
+		// may instead be a reuse — including the unmarked pane root of another
+		// session on the same server, which the live-root checks in reap.go
+		// cannot tell from this session's own pane root (both are direct
+		// children of a tmux server). The fail-closed direction the sibling
+		// row.reaped arm already takes applies to that second kind: a launch
+		// marker naming THIS session is the only positive proof the live pid
+		// is still ours. A marker naming ANOTHER session is a determinate
+		// foreign process — the pane is not captured and the teardown
+		// proceeds with an empty capture. An ABSENT or unreadable marker is
+		// ambiguous — a pre-marker session, a root that exec'd under env -i,
+		// a setuid root, or a transient env-read failure all leave this
+		// session's own pane root unmarked — so unlike a mismatched marker it
+		// surfaces as a capture error carrying errDeadPaneOwnershipAmbiguous:
+		// kill-session then does not run at all (close, the verified-
+		// incarnation reap, and the failed-start cleanup all refuse on that
+		// signal — the rule CleanupSessions already follows), so the row and
+		// the session outlive the attempt and every retry re-decides the same
+		// evidence while that process lives. The markerless-occupant backstop
+		// — the vanished-session marker scan in closeAndWaitForPaneExit — is
+		// the retry's check for a session that disappears anyway; it does not
+		// engage on this call.
+		marker, status := proctree.LookupEnv(row.pid, EnvMarkerSession)
+		switch {
+		case status == proctree.EnvFound && marker == sanitizedName:
+			return nil, true, nil
+		case status == proctree.EnvFound:
 			log.InfoLog.Printf("tmux session %s: dead pane pid %d belongs to session %s; not capturing it",
 				sanitizedName, row.pid, marker)
 			return nil, false, nil
+		case row.deathFields:
+			// tmux still holds the pid: it is this pane's root, no reuse
+			// possible, so no marker is needed to accept it.
+			return nil, true, nil
+		default:
+			log.InfoLog.Printf("tmux session %s: dead pane pid %d does not carry this session's marker; not capturing it",
+				sanitizedName, row.pid)
+			return nil, false, fmt.Errorf("tmux session %s: dead pane pid %d carries no %s marker and the row cannot prove tmux still holds it — the workspace is left intact, the session was not killed so the ownership decision survives for the retry, and `af sessions kill` re-run drives the same teardown to completion: %w",
+				sanitizedName, row.pid, EnvMarkerSession, errDeadPaneOwnershipAmbiguous)
 		}
-		return nil, true, nil
 	}
 	members := proctree.SessionMembers(snap, row.pid)
 	if len(members) == 0 || pidGone(row.pid) {
@@ -101,9 +152,10 @@ var paneRootGone = pidGone
 // paneRowHasNoPane recognizes the reply a missing session produces on this
 // multi-field format: every pane-sourced field empty. Field 1 — pane_dead —
 // is the discriminator because it is a boolean tmux always answers for a real
-// pane, while on an empty target it stays empty; the only non-empty field in
-// the missing-session reply is the trailing command-equality digit, which is
-// "1" even there (empty == empty). Measured on tmux 3.8: `||||||1`. A bare
+// pane, while on an empty target it stays empty; the non-empty fields in the
+// missing-session reply are only the command-equality digit, which is "1"
+// even there (empty == empty), and the server-global trailing fields that
+// answer without a session. Measured on tmux 3.8: `||||||1||3.8`. A bare
 // pane_pid reply has no separator at all and is not this shape.
 func paneRowHasNoPane(trimmed string) bool {
 	parts := strings.Split(trimmed, paneFieldSeparator)

@@ -1,6 +1,7 @@
 package tmux
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -345,7 +346,14 @@ func (t *TmuxSession) killVerifiedIncarnation(gen *tmuxGeneration) IncarnationRe
 	// daemon spawned inside this pane out from under the server, and protection
 	// decided from a later table is decided from the wrong one (Codex on #7433,
 	// #7435 item 3).
-	captured, captureNote := t.captureVerifiedTrees(r, gen)
+	captured, captureNote, captureErr := t.captureVerifiedTrees(r, gen)
+	if errors.Is(captureErr, errDeadPaneOwnershipAmbiguous) {
+		// A dead pane's live pid is undecidable and the guarded kill is still
+		// a kill-session: the same rule close() follows (#7988) — kill nothing
+		// while ownership is undecided, so the row outlives the attempt and a
+		// retry re-decides the same evidence while that process lives.
+		return IncarnationReap{Why: fmt.Sprintf("session %q holds a dead pane whose live pid cannot be proven to be its own root; leaving it so the ownership decision outlives the attempt: %v", name, captureErr)}
+	}
 	protected := reapProtectedSet(captured.Snapshot, captured.Procs, nil)
 
 	out, err := r.output(guardedKillArgs(gen)...)
@@ -383,32 +391,38 @@ func (t *TmuxSession) killVerifiedIncarnation(gen *tmuxGeneration) IncarnationRe
 // only rows the server itself stamped with the verified pid and creation stamp.
 // A listing it cannot verify, or any failure, yields no processes and a note: the
 // kill that follows is independently guarded, and nothing unverified is reaped.
-// The whole paneCapture is returned so the caller computes protection from the
+// The one failure that is NOT a note is errDeadPaneOwnershipAmbiguous (#7988): a
+// dead pane's live pid whose ownership cannot be decided must stop the kill
+// itself, not just the reaping, so it is returned as the error instead. The
+// whole paneCapture is returned so the caller computes protection from the
 // same snapshot the process list came from (#7435 item 3).
-func (t *TmuxSession) captureVerifiedTrees(r *closeRun, gen *tmuxGeneration) (paneCapture, string) {
+func (t *TmuxSession) captureVerifiedTrees(r *closeRun, gen *tmuxGeneration) (paneCapture, string, error) {
 	out, err := r.output("list-panes", "-s", "-t", gen.sessionID, "-F", guardedPaneListingFormat())
 	if err != nil {
-		return paneCapture{}, fmt.Sprintf("its panes could not be listed (%v), so no processes will be reaped", err)
+		return paneCapture{}, fmt.Sprintf("its panes could not be listed (%v), so no processes will be reaped", err), nil
 	}
 	prefix := gen.sessionID + paneFieldSeparator + gen.serverPID + paneFieldSeparator + gen.created + paneFieldSeparator
 	var rows []string
 	for _, field := range splitPaneRows(string(out)) {
 		row, ok := strings.CutPrefix(field, prefix)
 		if !ok {
-			return paneCapture{}, "a pane row was not stamped with the verified server pid and creation stamp, so no processes will be reaped"
+			return paneCapture{}, "a pane row was not stamped with the verified server pid and creation stamp, so no processes will be reaped", nil
 		}
 		rows = append(rows, row)
 	}
 	captured, err := incarnationPaneProcesses(strings.Join(rows, "\n"), t.sanitizedName)
+	if errors.Is(err, errDeadPaneOwnershipAmbiguous) {
+		return captured, "", err
+	}
 	if err != nil {
-		return captured, fmt.Sprintf("the pane process capture was incomplete (%v)", err)
+		return captured, fmt.Sprintf("the pane process capture was incomplete (%v)", err), nil
 	}
 	// No server-identity read here: nothing on the incarnation path
 	// consumes captured.Server — the guarded kill judges the verified
 	// (id, pid, created) triple, never the socket record — so the
 	// #{pid} #{socket_path} round trip and the namespace proof are never
 	// paid on this path (#7581 item 4).
-	return captured, ""
+	return captured, "", nil
 }
 
 // confirmIncarnation re-reads the incarnation's identity by its id and demands the

@@ -18,7 +18,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/sachiniyer/agent-factory/cmd/cmd_test"
 	"github.com/sachiniyer/agent-factory/internal/proctree"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/internal/shellquote"
@@ -53,6 +52,13 @@ import (
 // command as the wrapper's last word — which is also what makes it runnable
 // here: tmux executes the string through the default shell, so the pane runs
 // `sh -c <command>` with the marker present in its environment.
+//
+// The session is created with `-e AF_SESSION=<name>`, mirroring production's
+// sessionEnvFlags: an af-launched pane root always carries that ownership
+// marker, and deadPaneProcesses' not-reaped arm relies on it to prove a live
+// pid behind an unreaped dead row is still this session's own pane root.
+// startHeldPaneWithoutMarker is the variant without it, for the rows that
+// arm cannot prove.
 func afPaneLaunch(command string) string {
 	return "env " + sessionenv.ExecMarker + "=1 sh -c " + shellquote.Quote(command)
 }
@@ -79,6 +85,19 @@ func startHeldPaneWithHookLag(t *testing.T, name, command string) string {
 // the pane's recorded program — the wrapped command afPaneLaunch leaves as
 // pane_start_command's last word — for the TmuxSession that probes it.
 func startHeldPaneWithHook(t *testing.T, name, command string, hookOverride []string) string {
+	return startHeldPaneMarked(t, name, command, hookOverride, true)
+}
+
+// startHeldPaneWithoutMarker is startHeldPane whose session is created
+// WITHOUT `-e AF_SESSION`: the shape a pre-marker session, a tmux <3.2 launch
+// that could not stamp the env, or a root that exec'd under env -i produces —
+// the pane root carries no ownership marker for deadPaneProcesses' not-reaped
+// arm to read.
+func startHeldPaneWithoutMarker(t *testing.T, name, command string) string {
+	return startHeldPaneMarked(t, name, command, nil, false)
+}
+
+func startHeldPaneMarked(t *testing.T, name, command string, hookOverride []string, mark bool) string {
 	t.Helper()
 	dir := t.TempDir()
 	release := filepath.Join(dir, "release")
@@ -91,8 +110,13 @@ func startHeldPaneWithHook(t *testing.T, name, command string, hookOverride []st
 	// running (DeadPaneWithARunningRootStopsTheRoot) would leave the pane
 	// undead forever.
 	program := "exec sh " + shellquote.Quote(script)
-	require.NoError(t, exec.Command("tmux", "new-session", "-d", "-s", name, afPaneLaunch(program),
-		";", "set-option", "-w", "-t", ExactTarget(name), "remain-on-exit", "on").Run())
+	args := []string{"new-session", "-d", "-s", name}
+	if mark {
+		args = append(args, "-e", EnvMarkerSession+"="+name)
+	}
+	args = append(args, afPaneLaunch(program),
+		";", "set-option", "-w", "-t", ExactTarget(name), "remain-on-exit", "on")
+	require.NoError(t, exec.Command("tmux", args...).Run())
 	require.NoError(t, exec.Command("tmux", panePidStampArgs(ExactTarget(name))...).Run())
 	if hookOverride != nil {
 		require.NoError(t, exec.Command("tmux", append([]string{
@@ -588,6 +612,76 @@ func TestCloseAndWaitForPaneExit_DeadPaneWithARunningRootStopsTheRoot(t *testing
 	require.False(t, proctree.AliveSame(root), "the running root of a dead pane survived the teardown")
 }
 
+// The markerless variant of the fixture above (#7988): a dead pane whose
+// uncollected root is still running but carries no AF_SESSION marker — the
+// shape a pre-marker session, a tmux <3.2 launch, or a root that exec'd
+// under env -i produces. What the teardown owes it depends on which kind of
+// row the answering server produces, and this test asserts whichever kind
+// the real tmux in front of it answers:
+//
+//   - tmux ≥3.3 reports the death fields, so an unreaped row PROVES tmux
+//     still holds the pid as this pane's child: reuse is impossible and the
+//     markerless root is accepted and reaped exactly like the marked one —
+//     no needless refusal.
+//   - tmux <3.3 cannot prove that, so the markerless root is ambiguous: the
+//     teardown refuses, kill-session does NOT run — the row and the session
+//     are the evidence every retry re-decides — and the root is left
+//     untouched and alive.
+//
+// Linux only, same as the marked variant.
+func TestCloseAndWaitForPaneExit_DeadPaneWithAMarkerlessRunningRootOutlivesTheAttempt(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skipf("a pane is held dead with its root running only on Linux ptys, not on %s", runtime.GOOS)
+	}
+	testguard.IsolateTmux(t)
+	shrinkReapWaits(t)
+	name := fmt.Sprintf("af_test_dead_pane_unmarked_%d", time.Now().UnixNano())
+	program := startHeldPaneWithoutMarker(t, name,
+		`sh -c 'trap "" HUP; exec </dev/null >/dev/null 2>&1; exec sleep 300'`)
+
+	out, err := exec.Command("tmux", "display-message", "-p", "-t", ExactTarget(name),
+		"#{pane_pid}|#{pane_dead_status}#{pane_dead_signal}#{pane_dead_time}|#{version}").Output()
+	require.NoError(t, err)
+	fields := strings.Split(strings.TrimSpace(string(out)), "|")
+	require.Len(t, fields, 3)
+	require.Empty(t, fields[1], "the fixture must hold a dead pane whose root tmux has not reaped")
+	rootPID, err := strconv.Atoi(fields[0])
+	require.NoError(t, err)
+	root := processIdentity(t, rootPID)
+	t.Cleanup(func() { _ = syscall.Kill(rootPID, syscall.SIGKILL) })
+
+	// The fixture must be genuinely markerless — a pane launched without -e
+	// AF_SESSION on a fresh server — or it proves nothing about the arm.
+	_, markerStatus := proctree.LookupEnv(rootPID, EnvMarkerSession)
+	require.NotEqual(t, proctree.EnvFound, markerStatus,
+		"the root must not carry an AF_SESSION marker — the variant exercises the unmarked row")
+
+	s := NewTmuxSessionFromSanitizedName(name, program)
+	if tmuxVersionAtLeast(strings.TrimSpace(fields[2]), 3, 3) {
+		// The row proves tmux still holds the pid: accept and reap it.
+		state, err := s.CloseAndWaitForPaneExit()
+		require.NoError(t, err,
+			"a tmux ≥3.3 unreaped row proves tmux still holds the markerless pid — refusing would be needless")
+		require.Equal(t, PaneStateKnown, state)
+		requireSessionGone(t, name)
+		require.False(t, proctree.AliveSame(root),
+			"the markerless running root of a tmux-held dead pane must be reaped with the session")
+		return
+	}
+	// The row cannot prove tmux still holds the pid: refuse, and let the
+	// ambiguity outlive the attempt — kill-session must not have run, so
+	// the session and the row survive for every retry to re-decide.
+	state, err := s.CloseAndWaitForPaneExit()
+	require.Error(t, err,
+		"a markerless live pid behind an unprovable unreaped row must refuse the teardown")
+	require.ErrorIs(t, err, errDeadPaneOwnershipAmbiguous)
+	require.Equal(t, PaneStateUnknown, state)
+	require.NoError(t, exec.Command("tmux", "has-session", "-t", ExactTarget(name)).Run(),
+		"kill-session must not have run — the session outlives the attempt so the retry re-decides the row")
+	require.True(t, proctree.AliveSame(root),
+		"the ambiguous markerless root must not be signalled")
+}
+
 // tmux marks a pane dead when its pty hits EOF, and the kernel closes a dying
 // process's descriptors before the process becomes a zombie. A root that closes
 // its terminal and exits a moment later is therefore, for that moment, a dead
@@ -656,159 +750,6 @@ func TestProbePaneExit_AStatusRecordedBetweenTheReadAndTheLivenessCheckIsNotLost
 	status, _ := probeHeldExit(t, NewTmuxSessionFromSanitizedName(name, program), name)
 	require.Equal(t, 7, status)
 	require.True(t, raced.Load(), "the fixture never reached the liveness check")
-}
-
-// shimStartCommand is what #{pane_start_command} answers for a pane af
-// launched through its exec shim: the sessionenv marker and the recorded
-// command as the wrapper's last word are what paneLaunchIsRecorded reads as
-// launch provenance — the fixture sessions run program "true", so that is the
-// command the string must end with — and as stampCmd it is what the stamp's
-// command pin (@af_pane_cmd) byte-matches against.
-const shimStartCommand = "/usr/bin/af " + sessionenv.ExecMarker + " sh 0 true"
-
-// paneState is the part of a dead pane's row the stamp's freshness is judged
-// against: the deaths counter the pane-died hook maintains, the pane's
-// reported pty name, the command the stamp pinned (@af_pane_cmd), and the
-// start command tmux records now. stampCmd == startCmd is what a commandless
-// respawn — which re-ran the shim — reports.
-type paneState struct {
-	deaths, tty, stampCmd, startCmd string
-}
-
-// freshPane is the state a shim-stamped pane reports after its first death:
-// its own exit is the counter's first increment, so the stamp's deaths field
-// is exactly one behind.
-func freshPane() paneState {
-	return paneState{deaths: "1", tty: "/dev/pts/0", stampCmd: shimStartCommand, startCmd: shimStartCommand}
-}
-
-func (s paneState) cmdMatch() string {
-	if s.stampCmd == s.startCmd {
-		return "1"
-	}
-	return "0"
-}
-
-// heldPaneExec answers every pane query as tmux would for one held dead pane:
-// it expands whatever format was asked for, so the fixture tracks the query
-// instead of a canned shape. Every command is accepted, including kill-session.
-func heldPaneExec(t *testing.T, pid int, status, signal, deadTime string, killed *bool) cmd_test.MockCmdExec {
-	return deadPaneExec(t, strconv.Itoa(pid), strconv.Itoa(pid)+":0:/dev/pts/0", freshPane(), status, signal, deadTime, killed)
-}
-
-// deadPaneExpand builds the row expander deadPaneExec answers with.
-func deadPaneExpand(panePID, stamp string, state paneState, status, signal, deadTime string) *strings.Replacer {
-	return strings.NewReplacer(
-		"#{pane_pid}", panePID,
-		"#{pane_dead}", "1",
-		"#{pane_dead_status}", status,
-		"#{pane_dead_signal}", signal,
-		"#{pane_dead_time}", deadTime,
-		"#{"+PanePidMarker+"}", stamp,
-		"#{"+paneDeathsMarker+"}", state.deaths,
-		"#{pane_tty}", state.tty,
-		paneCommandMatchField, state.cmdMatch(),
-		// After paneCommandMatchField so the == token is consumed whole: the
-		// raw start command is the probe's last field.
-		"#{pane_start_command}", state.startCmd,
-	)
-}
-
-// deadPaneExec is heldPaneExec with independent control over the pid fields
-// and the pane's incarnation state: panePID is what #{pane_pid} expands to —
-// "" models tmux ≥3.8's held dead pane (#5319) — stamp is what the pane's
-// @af_pane_pid bundle answers ("" for a pane that was never recorded), and
-// state carries the freshness inputs: the deaths counter, the reported pty
-// name, and the stamped/recorded commands the server-side equality reads.
-func deadPaneExec(t *testing.T, panePID, stamp string, state paneState, status, signal, deadTime string, killed *bool) cmd_test.MockCmdExec {
-	expand := deadPaneExpand(panePID, stamp, state, status, signal, deadTime)
-	return cmd_test.MockCmdExec{
-		RunFunc: func(c *exec.Cmd) error {
-			if strings.Contains(c.String(), "kill-session") && killed != nil {
-				*killed = true
-			}
-			return nil
-		},
-		OutputFunc: func(c *exec.Cmd) ([]byte, error) {
-			s := c.String()
-			if strings.Contains(s, "list-panes") || strings.Contains(s, "display-message") {
-				return []byte(expand.Replace(c.Args[len(c.Args)-1]) + "\n"), nil
-			}
-			return nil, nil
-		},
-	}
-}
-
-// laggingDeathsExec is deadPaneExec whose deaths counter stays empty for the
-// first 150ms of row reads — pane_dead already visible while the queued
-// pane-died hook has not incremented @af_pane_deaths yet (#5335) — then
-// counts the death. The lag is wall-clock, not read-counted: the race is a
-// server-queue delay, and both the panePID read AND the later list-panes
-// capture have to see it for the window to matter.
-func laggingDeathsExec(t *testing.T, panePID, stamp string, state paneState, status, signal, deadTime string, killed *bool) cmd_test.MockCmdExec {
-	lagging := state
-	lagging.deaths = ""
-	lagExpand := deadPaneExpand(panePID, stamp, lagging, status, signal, deadTime)
-	liveExpand := deadPaneExpand(panePID, stamp, state, status, signal, deadTime)
-	var lagUntil time.Time
-	return cmd_test.MockCmdExec{
-		RunFunc: func(c *exec.Cmd) error {
-			if strings.Contains(c.String(), "kill-session") && killed != nil {
-				*killed = true
-			}
-			return nil
-		},
-		OutputFunc: func(c *exec.Cmd) ([]byte, error) {
-			s := c.String()
-			if strings.Contains(s, "list-panes") || strings.Contains(s, "display-message") {
-				if lagUntil.IsZero() {
-					lagUntil = time.Now().Add(150 * time.Millisecond)
-				}
-				expand := liveExpand
-				if time.Now().Before(lagUntil) {
-					expand = lagExpand
-				}
-				return []byte(expand.Replace(c.Args[len(c.Args)-1]) + "\n"), nil
-			}
-			return nil, nil
-		},
-	}
-}
-
-// uncollectedDeathsExec models the Ubuntu utempter failure mode the deaths
-// wait must survive: tmux marks pane_dead but never collects the root's exit
-// status — SIGCHLD lost in utempter's SIG_DFL window (#4682) — and pane-died,
-// which fires on collection rather than on pane_dead, never increments the
-// counter. The first run-shell nudge delivers the SIGCHLD that collects the
-// root; the status bundle and the deaths counter then land together.
-func uncollectedDeathsExec(t *testing.T, panePID, stamp string, state paneState, status, signal, deadTime string, killed *bool) cmd_test.MockCmdExec {
-	before := deadPaneExpand(panePID, stamp,
-		paneState{deaths: "", tty: state.tty, stampCmd: state.stampCmd, startCmd: state.startCmd}, "", "", "")
-	after := deadPaneExpand(panePID, stamp, state, status, signal, deadTime)
-	var collected bool
-	return cmd_test.MockCmdExec{
-		RunFunc: func(c *exec.Cmd) error {
-			s := c.String()
-			if strings.Contains(s, "kill-session") && killed != nil {
-				*killed = true
-			}
-			if strings.Contains(s, "run-shell") {
-				collected = true
-			}
-			return nil
-		},
-		OutputFunc: func(c *exec.Cmd) ([]byte, error) {
-			s := c.String()
-			if strings.Contains(s, "list-panes") || strings.Contains(s, "display-message") {
-				expand := before
-				if collected {
-					expand = after
-				}
-				return []byte(expand.Replace(c.Args[len(c.Args)-1]) + "\n"), nil
-			}
-			return nil, nil
-		},
-	}
 }
 
 // The #4682 shape through the #5335 wait: pane_dead is up, the status bundle

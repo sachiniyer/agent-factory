@@ -25,19 +25,28 @@ const paneFieldSeparator = "|"
 // cannot expand the later fields, or a test executor, returns. It reads as a
 // live pane, the behaviour from before #4479.
 //
-// The last two fields are the SERVER identity #7469 persists — server pid and
-// session id — repeated identically on every pane row of a session, so any
+// Fields seven and eight are the SERVER identity #7469 persists — server pid
+// and session id — repeated identically on every pane row of a session, so any
 // row stamps it. The SOCKET PATH is deliberately NOT a row field: it is
 // free-form text (a TMUX_TMPDIR can hold spaces, commas, or the separator
 // itself), and a free-form field in a listing's output can change its row
 // count — a newline in the path prints raw and invents a pane that never
 // existed (R5). Every site that needs the socket reads it once, as a single
 // value, corroborated to the answering server pid (serverSocketPID).
+//
+// The last field is the answering SERVER's version — the same evidence
+// paneExitFormat already reads for the nudge log line. It is what lets an
+// unreaped held-dead-pane row tell "tmux still holds the pid" (≥3.3 reports
+// pane_dead_signal/pane_dead_time, so a missing answer means the root is
+// still tmux's child) from "the row cannot prove that" (<3.3, where a signal
+// death reports identically): the launch marker is needed only for the
+// second kind (#7988).
 const paneRowFormat = "#{pane_pid}" + paneFieldSeparator + "#{pane_dead}" + paneFieldSeparator +
 	"#{pane_dead_status}#{pane_dead_signal}#{pane_dead_time}" + paneFieldSeparator + "#{" + PanePidMarker + "}" +
 	paneFieldSeparator + "#{" + paneDeathsMarker + "}" + paneFieldSeparator + "#{pane_tty}" +
 	paneFieldSeparator + paneCommandMatchField +
-	paneFieldSeparator + "#{pid}" + paneFieldSeparator + "#{session_id}"
+	paneFieldSeparator + "#{pid}" + paneFieldSeparator + "#{session_id}" +
+	paneFieldSeparator + "#{version}"
 
 // paneCommandMatchField asks the server — not the row — whether the pane's
 // recorded start command is still the exact command the stamp pinned: one
@@ -73,6 +82,13 @@ type paneRow struct {
 	dead bool
 	// reaped: tmux collected the root, so the pid no longer names it.
 	reaped bool
+	// deathFields: the answering server reports the pane_dead_signal and
+	// pane_dead_time fields (tmux ≥3.3), so an UNREAPED dead-pane row proves
+	// tmux still holds the pid as this pane's child — a live pid behind it
+	// cannot have been reused. On older tmux — or a reply that cannot name
+	// its server, which reads exactly like one — an unreaped row cannot
+	// prove that, and the live pid's ownership needs another proof.
+	deathFields bool
 	// server: the tmux server this pane's session belongs to.
 	server ServerIdentity
 }
@@ -130,6 +146,9 @@ func parsePaneRow(field string) (paneRow, error) {
 	}
 	row.pid = pid
 	row.server = parsePaneServerFields(parts)
+	if len(parts) > 9 {
+		row.deathFields = tmuxVersionAtLeast(strings.TrimSpace(parts[9]), 3, 3)
+	}
 	return row, nil
 }
 

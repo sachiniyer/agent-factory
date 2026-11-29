@@ -339,7 +339,7 @@ func (t *TmuxSession) start(workDir string) error {
 		// session. ExistsOrUnknown is safe here: the only action gated on true is a
 		// bounded best-effort kill-session, never a false liveness claim.
 		if t.ExistsOrUnknown() {
-			captured, _ := captureSessionProcessTrees(t.cmdExec, t.sanitizedName, "", false)
+			captured, captureErr := captureSessionProcessTrees(t.cmdExec, t.sanitizedName, "", false)
 			leaked := captured.Procs
 			// Protection is decided from the SAME snapshot the capture used —
 			// even a partial one is better than a second, later table: a pane
@@ -347,21 +347,29 @@ func (t *TmuxSession) start(workDir string) error {
 			// spawned, and protection decided afterwards is decided from the
 			// wrong tree (Codex on #7433, #7435 item 3).
 			protected := reapProtectedSet(captured.Snapshot, leaked, nil)
-			// Bound the cleanup kill-session (#2028): on bare exec.Command it could
-			// hang forever on a wedged tmux server, and Start is on the daemon's
-			// create/launch path, so an unbounded stall here wedges that handler. Route
-			// it through the same bounded runner as the rest of the package's tmux
-			// commands (#1917) — a tripped deadline degrades to a best-effort cleanup
-			// failure, the same as any other kill-session error below.
-			ctx, cancel := tmuxTimeoutContext()
-			cleanupErr := t.runTmuxBounded(ctx, "kill-session", "-t", ExactTarget(t.sanitizedName))
-			cancel()
-			if cleanupErr != nil {
-				err = fmt.Errorf("%w (cleanup error: %w)", err, cleanupErr)
-			} else if len(leaked) > 0 {
-				// Start failed and we are tearing the partial session down ourselves;
-				// its processes are going with it by design, not escaping (#2765).
-				go reapSessionProcesses(reapOnRequest, t.sanitizedName, leaked, reapGraceWait, reapTermWait, protected, nil)
+			if errors.Is(captureErr, errDeadPaneOwnershipAmbiguous) {
+				// A dead pane's live pid is undecidable (#7988): kill-session
+				// must not run while its ownership is undecided — the row it
+				// comes from is the evidence every retry re-decides. Leave
+				// the session and report the start error with the refusal.
+				err = fmt.Errorf("%w (a dead pane's live pid is undecidable, so the session was left for the retry: %w)", err, captureErr)
+			} else {
+				// Bound the cleanup kill-session (#2028): on bare exec.Command it could
+				// hang forever on a wedged tmux server, and Start is on the daemon's
+				// create/launch path, so an unbounded stall here wedges that handler. Route
+				// it through the same bounded runner as the rest of the package's tmux
+				// commands (#1917) — a tripped deadline degrades to a best-effort cleanup
+				// failure, the same as any other kill-session error below.
+				ctx, cancel := tmuxTimeoutContext()
+				cleanupErr := t.runTmuxBounded(ctx, "kill-session", "-t", ExactTarget(t.sanitizedName))
+				cancel()
+				if cleanupErr != nil {
+					err = fmt.Errorf("%w (cleanup error: %w)", err, cleanupErr)
+				} else if len(leaked) > 0 {
+					// Start failed and we are tearing the partial session down ourselves;
+					// its processes are going with it by design, not escaping (#2765).
+					go reapSessionProcesses(reapOnRequest, t.sanitizedName, leaked, reapGraceWait, reapTermWait, protected, nil)
+				}
 			}
 		}
 		return fmt.Errorf("%w: error starting tmux session: %w", ErrSessionNotStarted, err)

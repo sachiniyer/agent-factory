@@ -207,6 +207,22 @@ func (t *TmuxSession) close(waitForProcesses bool) (PaneState, error, closeProce
 	leaked := captured.Procs
 	protected := reapProtectedSet(captured.Snapshot, leaked, nil)
 
+	// A held dead pane whose live pid cannot be proven to be this session's
+	// own root refuses the whole teardown BEFORE any kill-session (#7988):
+	// the kill would leave the ambiguous pid running with the row and the
+	// session — the only evidence a retry re-decides — gone behind it. This
+	// is the rule CleanupSessions already follows for an incompletely
+	// captured session (cleanup.go): kill nothing while ownership is
+	// undecided. The session, the record and the refusal all outlive this
+	// attempt, and every retry re-reads the same dead-pane row while that
+	// process lives. errs carries the refusal so Close's callers — the
+	// non-waiting ones that gate on the error, never on the state — keep
+	// their cleanup handle instead of dropping the tab over it.
+	if errors.Is(captureErr, errDeadPaneOwnershipAmbiguous) {
+		errs = append(errs, captureErr)
+		return r.state(), errors.Join(errs...), closeProcessOutcome{captureErr: captureErr, protected: protected}
+	}
+
 	// Bounded by tmuxCommandTimeout (#1917), through the run so the deadline counts
 	// itself: an unbounded kill-session against a wedged server blocks
 	// daemon.KillSession forever behind its kills-in-flight guard, leaving the
