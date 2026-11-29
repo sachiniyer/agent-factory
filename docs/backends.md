@@ -717,7 +717,9 @@ only needs the workspace tooling:
   for a `=`-valued entry naming a name the operator forwards through
   `session_env_passthrough`, refused on both docker paths so the repo's
   value cannot last-wins-override the operator's claim (a bare `-e NAME`
-  carries only the daemon environment's own value and is not refused) —
+  carries only the daemon environment's own value, so this forwarded-value
+  refusal does not apply to it — though a name that is also classified
+  above is still refused by those checks) —
   before `docker run`.
   They would let the repo choose which program af's in-container
   provisioning commands resolve to (the mount-table `cat` and `pwd`, the
