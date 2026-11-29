@@ -427,8 +427,12 @@ func (b *LocalBackend) launch(i *Instance, firstTimeSetup bool, prepared *Create
 		}
 
 		// Setup git worktree first
-		if err := gw.Setup(); err != nil {
+		if err := worktreeSetup(gw); err != nil {
 			setupErr = fmt.Errorf("failed to setup git worktree: %w", err)
+			// Tag it: a task fire retries only a start that died inside this
+			// step, and classifying by type must never mean matching git's
+			// stderr (#7969).
+			setupErr = WorktreeSetupError(setupErr)
 			return setupErr
 		}
 		// A staged setup payload that failed to copy in, or post_worktree_commands

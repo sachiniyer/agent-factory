@@ -75,7 +75,42 @@ func (i *Instance) CleanupFailedCreate(startErr error) error {
 	if errors.Is(startErr, git.ErrSetupRemovalOwnershipUnproven) {
 		return nil
 	}
-	return i.Kill()
+	// Snapshot the worktree BEFORE the kill: teardownKill.finalize clears
+	// i.gitWorktree on a settled teardown, and GetGitWorktree refuses an
+	// instance that never Started — so the cleanup verdict the failed-create
+	// gate needs would be unreadable afterwards. The verdict lives on the
+	// GitWorktree itself (noteCleanupOutcome inside the bounded cleanup run),
+	// because kill's nil is best-effort: a cleanup that settled WITH recorded
+	// errors is logged and reported stateKnown exactly like a clean one, and
+	// only the run's own (state, err) distinguishes "nothing was left" from
+	// "something was left and we know what".
+	i.mu.RLock()
+	gw := i.gitWorktree
+	i.mu.RUnlock()
+	killErr := i.Kill()
+	// Overwrite the verdict only when a worktree actually drove this kill.
+	// Both the local launch defer and the manager run this method for one
+	// failed create; once the first settle clears i.gitWorktree, the second
+	// finds nil here — and a nil handle must not erase the clear the first
+	// cleanup already proved.
+	if gw != nil {
+		i.mu.Lock()
+		i.failedCreateCleanupClear = gw.CleanupProvedClear()
+		i.mu.Unlock()
+	}
+	return killErr
+}
+
+// FailedCreateCleanupProvedClear reports whether the worktree cleanup a
+// failed create's teardown ran proved it left nothing behind: every bounded
+// command answered and none recorded a failure or a deliberate leave. False
+// when no cleanup ran (the ownership-unproven refusal above skips Kill
+// entirely) or when the run could not fully answer — the only safe verdicts a
+// retry gate can act on are the positive ones (#7969).
+func (i *Instance) FailedCreateCleanupProvedClear() bool {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.failedCreateCleanupClear
 }
 
 // KillTrustingOwnLifecycleLock is Kill for the callers that hold this session's

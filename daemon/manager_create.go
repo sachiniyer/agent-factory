@@ -19,7 +19,12 @@ import (
 // production.
 var testHookCreateLimitObservedBeforePublication = func() {}
 
-func (m *Manager) CreateSession(ctx context.Context, req CreateSessionRequest) (_ session.InstanceData, retErr error) {
+// createSession is one session-create attempt. CreateSession, the exported
+// entry point, wraps it in the task-fire worktree-setup retry (#7969): a fire
+// whose start died inside `git worktree add` — and whose failed-create teardown
+// proved it left nothing behind — is re-attempted a small bounded number of
+// times, because the observed transient clears in well under a second.
+func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (_ session.InstanceData, retErr error) {
 	// CreateSession owns the portion of the pre-reservation boundary before it
 	// delegates to reserveCreate. That function takes ownership from its entry to
 	// the exact reservedTitles commit. The two defers make the whole interval
@@ -417,7 +422,19 @@ func (m *Manager) CreateSession(ctx context.Context, req CreateSessionRequest) (
 		// the journaled id. The failed keepFailedCreate above deliberately
 		// reaches no clear: an unrecorded leftover may still be out there.
 		clearPendingCreate(pending.ID)
-		return session.InstanceData{}, fmt.Errorf("failed to start instance: %w", serr)
+		finalErr := fmt.Errorf("failed to start instance: %w", serr)
+		if req.TaskOrigin && killErr == nil && session.IsWorktreeSetupError(serr) && instance.FailedCreateCleanupProvedClear() {
+			// The ONE failure a task fire may re-attempt (#7969): the start
+			// died inside git worktree setup, and the failed attempt's own
+			// teardown PROVED it left nothing behind — its bounded cleanup
+			// answered every step with no error, so no worktree dir, no
+			// registration, no branch and no record survives. A settled-but-
+			// errored cleanup, an unknown one, a pane the teardown could not
+			// confirm dead (killErr != nil), or any other start failure keeps
+			// today's single shot.
+			finalErr = &worktreeSetupRetriable{err: finalErr}
+		}
+		return session.InstanceData{}, finalErr
 	}
 	if instance.LimitReached() {
 		testHookCreateLimitObservedBeforePublication()

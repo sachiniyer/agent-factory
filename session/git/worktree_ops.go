@@ -642,7 +642,13 @@ func (r *cleanupRun) state() CleanupState {
 // on to delete the session's record MUST gate on the state, not on the error.
 // If the worktree was not created by agent-factory (externalWorktree), only prune
 // is done. The exported entry points live in worktree_cleanup_modes.go.
-func (g *GitWorktree) cleanup(allowUnregisteredRemoval bool) (CleanupState, error) {
+func (g *GitWorktree) cleanup(allowUnregisteredRemoval bool) (state CleanupState, err error) {
+	// Record the run's verdict no matter which return wins it (#7969): the
+	// kill boundary flattens a settled-with-error cleanup into a log line, so
+	// this is the only place the "every step answered and nothing reported a
+	// failure or a deliberate leave" answer survives for the create path that
+	// must prove a failed attempt left no worktree, registration or branch.
+	defer func() { g.noteCleanupOutcome(state, err) }()
 	// The run owns the state from the first line, so even the early returns below
 	// derive it instead of asserting one (#1917). Nothing in this function names a
 	// CleanupState constant: that is the rule that makes the next command added here
