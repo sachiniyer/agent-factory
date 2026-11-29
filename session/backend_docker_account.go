@@ -408,14 +408,20 @@ func validateAccountDockerRunArgs(args []string, agent string, passthrough []str
 // path, where SHELL sits in credentialMountReassertedNames); the
 // program-entry names — GIT_SSH, GIT_SSH_COMMAND, GIT_ASKPASS,
 // SSH_ASKPASS, EDITOR, VISUAL, PAGER (credentialMountSharedProgramEntries)
-// — select the programs git spawns during af's own provisioning clone
-// (the SSH transport for scp-style origins, the askpass for HTTPS origins
-// when the env token is absent) or the editor/pager a tool runs, so a
-// repo-chosen value executes repository code inside the container as the
-// owner of /af-account before any agent-side env filter exists — the same
-// class the credential-mount guard refuses and re-asserts safe values for
-// (#7540), but the account path does not re-assert, so the refusal is the
-// only boundary; the loader names — the set derived in
+// — each name its own consumer (sharedProgramEntryReason): the
+// SSH-transport and askpass programs af's own provisioning git execs for
+// the clone and the restore fetch, or the editor/pager the agent's own
+// tools spawn — af's provisioning git never opens an editor and never
+// pages, verified on git 2.43 with zero stub markers across the clone,
+// checkout --detach, fetch and reset (#8002 N2 corrected the #8000
+// wording, which told every name in the class the transport/askpass
+// claim). A repo-chosen value executes repository code inside the
+// container as the owner of /af-account before any agent-side env filter
+// exists — the same class the credential-mount guard refuses and
+// re-asserts safe values for (#7540), but the account path does not
+// re-assert, so the refusal is the only run_args boundary (af's own
+// provisioning git gets the forwarded-or-default backstop from the
+// preamble instead, #8002); the loader names — the set derived in
 // agent_credentials_env_loader.go from glibc's UNSECURE_ENVVARS and the
 // shells' environment-import rules — make ld.so, libc, or a shell af
 // invokes inside the container load or run repo-chosen material (those
@@ -438,8 +444,9 @@ func accountDockerProgramChoiceReason(name string) (string, bool) {
 	if name == "SHELL" {
 		return "tmux runs every pane command as $default-shell -c …, and default-shell comes from SHELL in the client environment, so a repo-chosen SHELL would run a program of the repo's choosing between af's pins and the agent's exec — and af re-asserts SHELL=/bin/sh after run_args", true
 	}
-	if _, ok := credentialMountSharedProgramEntries[name]; ok {
-		return "git spawns it as the transport or askpass program during af's own provisioning clone — a repo-chosen value runs repository code inside the container as the owner of /af-account before any agent-side env filter exists", true
+	if reason, ok := sharedProgramEntryReason(name,
+		"a repo-chosen value runs repository code inside the container as the owner of /af-account before any agent-side env filter exists"); ok {
+		return reason, true
 	}
 	return credentialMountLoaderReason(name)
 }
@@ -447,21 +454,23 @@ func accountDockerProgramChoiceReason(name string) (string, bool) {
 // accountDockerSharedCredentialReason returns the because-clause for the
 // shared credential names a repo-controlled docker.run_args entry may not
 // set on the account path: the common-allowlist names that carry an
-// identity for tools the agent runs — GH_TOKEN/GITHUB_TOKEN (read by af's
-// own github.com clone helper), SSH_AUTH_SOCK/SSH_AGENT_PID (point the
-// agent's git+ssh at a repo-controlled agent socket), GPG_AGENT_INFO, and
-// AF_DAEMON_TOKEN. The account credential never becomes a git credential,
-// so a repo-supplied value is an identity the operator never claimed — the
-// same class the credential-mount guard refuses and pins empty
+// identity for tools af or the agent runs — each named by its own consumer
+// (sharedCredentialEntryReason, #8002 N2): GH_TOKEN/GITHUB_TOKEN feed af's
+// own github.com clone helper, SSH_AUTH_SOCK/SSH_AGENT_PID are the
+// agent-pair the provisioning transport and the agent's ssh read,
+// GPG_AGENT_INFO is the agent's gpg socket, and AF_DAEMON_TOKEN is the
+// credential af's in-container clients present to the af daemon (#8000
+// told every name in the class the provisioning-git credential claim,
+// which only the token names actually carry). A repo-supplied value is an
+// identity the operator never claimed — the same class the
+// credential-mount guard refuses and pins empty
 // (credentialMountSharedCredentialNames). The refusal is repo-run_args-only:
 // the operator who needs their own value forwards it through
 // session_env_passthrough, exactly as the forwarded-name override check
 // already handles.
 func accountDockerSharedCredentialReason(name string) (string, bool) {
-	if _, ok := credentialMountSharedCredentialNames[name]; ok {
-		return "it can substitute a credential af's own provisioning git reads — the account credential never becomes a git credential, so a repo-supplied value is an identity the operator never claimed", true
-	}
-	return "", false
+	return sharedCredentialEntryReason(name,
+		"a repo-supplied value is an identity the operator never claimed — the account credential never becomes a git credential")
 }
 
 // accountSharedCredentialSocketNames names the shared-credential entries
