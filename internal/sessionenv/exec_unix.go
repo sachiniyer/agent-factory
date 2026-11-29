@@ -314,9 +314,10 @@ func execInvocation(args []string) error {
 // can only read the empty one.
 //
 // A path-valued trust pin resolves instead (#7889): SSL_CERT_FILE is the
-// measured name — defined-empty is a PATH its readers load, OpenSSL gets
-// zero CAs and rustls-native-certs reads Some("") and skips the platform
-// roots — and SSL_CERT_DIR resolves defensively beside it (an empty hashed
+// measured name — defined-empty is a PATH its readers load,
+// rustls-native-certs reads Some("") and skips the platform roots on it
+// alone, and OpenSSL loses roots only once the empty DIR completes the
+// pair — and SSL_CERT_DIR resolves defensively beside it (an empty hashed
 // dir is falsy-safe for current readers but older rustls read it the same
 // way) — so the shim points each at the first platform bundle location
 // that exists in the container (resolveTrustPathPin). The name stays
