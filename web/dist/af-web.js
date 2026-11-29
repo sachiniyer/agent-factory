@@ -7068,7 +7068,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "a8fdb7629b4c";
+var CLIENT_VERSION = "7662a013b8a9";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -18985,17 +18985,23 @@ function connectionWords(notice) {
 }
 
 // src/project-menu-focus.ts
-function replaceProjectMenuChildren(menu, children, fallback) {
+function replaceMenuChildrenPreservingFocus(menu, children, fallback, keyOf, selector) {
   const active = menu.ownerDocument.activeElement;
-  const key = active && menu.contains(active) ? active.dataset.projectFocus : void 0;
+  const key = active && menu.contains(active) ? keyOf(active) : void 0;
   menu.replaceChildren(...children);
   if (key === void 0) return;
   if (menu.getClientRects().length === 0) {
     fallback.focus({ preventScroll: true });
     return;
   }
-  const replacement = Array.from(menu.querySelectorAll("[data-project-focus]")).find((control) => control.dataset.projectFocus === key && !control.disabled);
+  const replacement = Array.from(menu.querySelectorAll(selector)).find((control) => keyOf(control) === key && !control.disabled);
   (replacement ?? fallback).focus({ preventScroll: true });
+}
+function replaceProjectMenuChildren(menu, children, fallback) {
+  replaceMenuChildrenPreservingFocus(menu, children, fallback, (el2) => el2.dataset.projectFocus, "[data-project-focus]");
+}
+function replaceFilterMenuChildren(menu, children, fallback) {
+  replaceMenuChildrenPreservingFocus(menu, children, fallback, (el2) => el2.dataset.kind, ".af-filter-item");
 }
 
 // src/project_color.ts
@@ -20626,7 +20632,7 @@ var AppShell = class {
       this.actions.resetStatusFilter();
     });
     children.push(h("div", { class: "af-filter-menu-foot" }, reset));
-    this.filterMenu.replaceChildren(...children);
+    replaceFilterMenuChildren(this.filterMenu, children, this.filterBtn);
   }
   /** One state's checkbox in the filter menu: a check when shown, the state's label
    *  (the row's own words — status.ts OPERATOR_KIND_LABELS), and how many sessions in this

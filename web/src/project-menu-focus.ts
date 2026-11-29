@@ -1,7 +1,17 @@
-/** Rebuild live project counts without dropping keyboard focus with the old row. */
-export function replaceProjectMenuChildren(menu: HTMLElement, children: HTMLElement[], fallback: HTMLElement): void {
+/** Rebuild a menu's children without dropping keyboard focus from the old row.
+ *  Captures the focused control's key (via `keyOf`) before `replaceChildren` and
+ *  re-focuses the matching replacement after — or `fallback` if the menu is no
+ *  longer rendered or the focused control has no replacement. Mirrors the
+ *  rail-row capture/restore (#6409, #6684) for the rail's popover menus. */
+export function replaceMenuChildrenPreservingFocus(
+  menu: HTMLElement,
+  children: HTMLElement[],
+  fallback: HTMLElement,
+  keyOf: (el: HTMLElement) => string | undefined,
+  selector: string,
+): void {
   const active = menu.ownerDocument.activeElement as HTMLElement | null;
-  const key = active && menu.contains(active) ? active.dataset.projectFocus : undefined;
+  const key = active && menu.contains(active) ? keyOf(active) : undefined;
   menu.replaceChildren(...children);
   if (key === undefined) return;
   // Ask whether the menu renders, not whether it is `hidden`: the phone More panel
@@ -11,7 +21,21 @@ export function replaceProjectMenuChildren(menu: HTMLElement, children: HTMLElem
     fallback.focus({ preventScroll: true });
     return;
   }
-  const replacement = Array.from(menu.querySelectorAll<HTMLElement>("[data-project-focus]"))
-    .find(control => control.dataset.projectFocus === key && !(control as HTMLButtonElement).disabled);
+  const replacement = Array.from(menu.querySelectorAll<HTMLElement>(selector))
+    .find(control => keyOf(control) === key && !(control as HTMLButtonElement).disabled);
   (replacement ?? fallback).focus({ preventScroll: true });
+}
+
+/** Rebuild live project counts without dropping keyboard focus with the old row. */
+export function replaceProjectMenuChildren(menu: HTMLElement, children: HTMLElement[], fallback: HTMLElement): void {
+  replaceMenuChildrenPreservingFocus(menu, children, fallback, el => el.dataset.projectFocus, "[data-project-focus]");
+}
+
+/** Rebuild the rail's status-filter menu without dropping keyboard focus from the
+ *  focused checkbox. A live session event (status flip, archive, create) or a
+ *  direct click rebuilds the menu in place; without capture/restore the focused
+ *  `<button role="checkbox">` is detached and `document.activeElement` falls to
+ *  `<body>`, stranding keyboard/AT users in the open menu (#1914). */
+export function replaceFilterMenuChildren(menu: HTMLElement, children: HTMLElement[], fallback: HTMLElement): void {
+  replaceMenuChildrenPreservingFocus(menu, children, fallback, el => el.dataset.kind, ".af-filter-item");
 }
