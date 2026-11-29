@@ -55,11 +55,23 @@ func deadPaneProcesses(snap map[int]proctree.Process, sanitizedName string, row 
 		// Not reaped, so tmux still holds the pid as its child: normally the
 		// root, still running after its terminal closed. tmux older than 3.3
 		// never reports a signal death, though, so there the pid may have been
-		// reaped and reused. A launch marker naming a different session proves
-		// that. Without one, the live-root checks decide.
-		if marker, status := proctree.LookupEnv(row.pid, EnvMarkerSession); status == proctree.EnvFound && marker != sanitizedName {
-			log.InfoLog.Printf("tmux session %s: dead pane pid %d belongs to session %s; not capturing it",
-				sanitizedName, row.pid, marker)
+		// reaped and reused by an unrelated process — including the unmarked
+		// pane root of another session on the same server, which the live-root
+		// checks in reap.go cannot tell from this session's own pane root (both
+		// are direct children of a tmux server). The fail-closed direction the
+		// sibling row.reaped arm already takes applies here too: a launch
+		// marker naming THIS session is the only positive proof the live pid is
+		// still ours. Absent, unreadable, or naming another session, the pid
+		// was reused and must never be captured or signalled.
+		marker, status := proctree.LookupEnv(row.pid, EnvMarkerSession)
+		if status != proctree.EnvFound || marker != sanitizedName {
+			if status == proctree.EnvFound {
+				log.InfoLog.Printf("tmux session %s: dead pane pid %d belongs to session %s; not capturing it",
+					sanitizedName, row.pid, marker)
+			} else {
+				log.InfoLog.Printf("tmux session %s: dead pane pid %d does not carry this session's marker; not capturing it",
+					sanitizedName, row.pid)
+			}
 			return nil, false, nil
 		}
 		return nil, true, nil
