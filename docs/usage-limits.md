@@ -603,9 +603,13 @@ plus the pinned credential and endpoint selectors — are refused when they
 appear in `docker.run_args`; the remedy is identical.
 
 `GIT_CONFIG` itself is deliberately not pinned: git reads a defined-empty
-value as a real config-file path and `git config` would break. On claude and
-codex sessions none of these names are pinned, so the `GIT_CONFIG_*`
-`safe.directory` passthrough those agents use keeps working.
+value as a real config-file path and `git config` would break. The
+`GIT_CONFIG_*` `safe.directory` workaround `docker.run_args` once carried on
+claude and codex account sessions is now refused like every other agent's —
+the env-config pair it activates was silently dead under the agent-env pin,
+so the count, `GIT_CONFIG_PARAMETERS`, and the indexed
+`GIT_CONFIG_KEY_*`/`GIT_CONFIG_VALUE_*` pairs are all refused on the
+account path; forward the pairs through `session_env_passthrough` instead.
 
 ### Account-scoped handoff
 
