@@ -578,3 +578,125 @@ func TestCleanupClaimedRepoGone_PreCheckpointDeadlineLeavesSettlingRecord(t *tes
 		t.Fatalf("the restored durable record did not settle an absent root: state=%v err=%v", state, err)
 	}
 }
+
+// TestCleanupClaimedRepoGone_AbnormalWorkerExitPublishesNothing pins the
+// abnormal-exit half of the deadline-worker contract (#8006 review N4): a
+// worker publishes a result only if its body returned. If the body unwinds
+// without returning — a panic in the daemon's checkpoint persist callback or
+// anything else on its stack, modeled deterministically by runtime.Goexit,
+// which runs the same defers without killing the test binary — the deferred
+// send must publish nothing: the zero err it was carrying would otherwise be
+// read by the caller as CleanupSettled while the root is still on disk. With
+// nothing sent the caller exits only through its deadline, reporting Unknown;
+// release() stays deferred, so the dead worker's root fence still drops on
+// the way out.
+func TestCleanupClaimedRepoGone_AbnormalWorkerExitPublishesNothing(t *testing.T) {
+	// awaitAbnormalDeadline drives the assertion shared by both workers: the
+	// seam has already made the worker body Goexit, so once the unwind's
+	// deferred release drops the fence, an unconditional deferred send — the
+	// shape under test — has already delivered its nil result or never will.
+	awaitAbnormalDeadline := func(
+		t *testing.T,
+		gw *GitWorktree, claim RelocationClaim, worktree string,
+		started <-chan struct{}, fire chan<- time.Time,
+		done <-chan repoGoneCleanupResult,
+		expectedRecovery RelocationRecoveryState,
+	) {
+		t.Helper()
+		awaitOrDump(t, started, "the cleanup worker to reach its Goexit seam")
+		fenceDeadline := time.Now().Add(deadlineObservationBudget)
+		for repoGoneCleanupRootFenced(claim.identity) {
+			if time.Now().After(fenceDeadline) {
+				t.Fatal("the aborted worker never released the root fence")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		// The fence is down, so the deferred send decision is already made; a
+		// bounded grace receive separates "published" from "published nothing"
+		// before the deadline is armed.
+		select {
+		case early := <-done:
+			t.Fatalf(
+				"an abnormal worker exit published a result the caller read as state=%v err=%v while the root is still on disk at %s",
+				early.state, early.err, worktree,
+			)
+		case <-time.After(2 * time.Second):
+		}
+		fire <- time.Now()
+		observed := awaitRepoGoneCleanupResult(t, done, "the cleanup call to return at its deadline")
+		if observed.state != CleanupStateUnknown || !errors.Is(observed.err, context.DeadlineExceeded) {
+			t.Fatalf(
+				"an abnormal worker exit must leave the caller to its deadline, not publish a result: state=%v err=%v",
+				observed.state, observed.err,
+			)
+		}
+		if _, err := os.Stat(worktree); err != nil {
+			t.Fatalf("the aborted worker must leave the root on disk: %v", err)
+		}
+		if recovery, retained := gw.GetRelocationRecovery(); !retained || recovery.State != expectedRecovery {
+			t.Fatalf("the deadline's durable record is %+v retained=%v, want state %s", recovery, retained, expectedRecovery)
+		}
+	}
+
+	t.Run("finalizing worker", func(t *testing.T) {
+		finalizing, claim, worktree := finalizingRepoGoneClaim(t)
+		previousDeadline := repoGoneCleanupDeadline
+		previousBefore := removeTreeBeforeEntryClaim
+		fire := make(chan time.Time, 1)
+		started := make(chan struct{})
+		var once sync.Once
+		repoGoneCleanupDeadline = func() (<-chan time.Time, func()) { return fire, func() {} }
+		removeTreeBeforeEntryClaim = func(directory *os.File, path string) error {
+			if path == filepath.Dir(worktree) {
+				once.Do(func() { close(started) })
+				runtime.Goexit()
+			}
+			return nil
+		}
+		t.Cleanup(func() {
+			repoGoneCleanupDeadline = previousDeadline
+			removeTreeBeforeEntryClaim = previousBefore
+		})
+		done := make(chan repoGoneCleanupResult, 1)
+		go func() {
+			state, err, late := finalizing.CleanupClaimedRepoGoneWithLateResult(claim)
+			done <- repoGoneCleanupResult{state, err, late}
+		}()
+		awaitAbnormalDeadline(
+			t, finalizing, claim, worktree, started, fire, done,
+			RelocationRecoveryCleanupFinalizing,
+		)
+	})
+
+	t.Run("descriptor worker", func(t *testing.T) {
+		gw, claim, worktree := repoGoneCleanupClaim(t)
+		previousDeadline := repoGoneCleanupDeadline
+		previousRetained := repoGoneCleanupRetainedTrees
+		previousReap := repoGoneReapMatching
+		repoGoneReapMatching = func(string, func(int) bool) {}
+		fire := make(chan time.Time, 1)
+		started := make(chan struct{})
+		var once sync.Once
+		repoGoneCleanupDeadline = func() (<-chan time.Time, func()) { return fire, func() {} }
+		// The first call inside the descriptor worker's body.
+		repoGoneCleanupRetainedTrees = func(*GitWorktree) error {
+			once.Do(func() { close(started) })
+			runtime.Goexit()
+			return nil
+		}
+		t.Cleanup(func() {
+			repoGoneCleanupDeadline = previousDeadline
+			repoGoneCleanupRetainedTrees = previousRetained
+			repoGoneReapMatching = previousReap
+		})
+		done := make(chan repoGoneCleanupResult, 1)
+		go func() {
+			state, err, late := gw.CleanupClaimedRepoGoneWithLateResult(claim)
+			done <- repoGoneCleanupResult{state, err, late}
+		}()
+		awaitAbnormalDeadline(
+			t, gw, claim, worktree, started, fire, done,
+			RelocationRecoveryCleanupStalled,
+		)
+	})
+}

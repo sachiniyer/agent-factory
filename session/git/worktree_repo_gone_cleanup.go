@@ -255,29 +255,36 @@ func (g *GitWorktree) cleanupClaimedRepoGone(claim RelocationClaim) (CleanupStat
 		}
 		go func() {
 			var err error
+			returned := false
 			defer func() {
-				// The fence drops immediately before the result is sent, so a
-				// claim is refused only while this worker can still touch the
-				// root; the send is the late result's arrival.
+				// The fence drops on the way out whether the body returned or
+				// unwound — a dead worker can never touch the root again. But a
+				// result is published only for a body that returned: a panic or
+				// Goexit before then carries the zero err, which the caller
+				// would read as CleanupSettled while the root is still on disk
+				// (#8006 review N4). Abandoned callers fall to their deadline.
 				release()
-				deleteDone <- err
-			}()
-			if !claim.cleanupRootGone {
-				if err = removeFinalizingRepoGoneRoot(
-					claim.Path, claim.identity, claim.cleanupGeneration,
-					func(securedPath string) error {
-						return g.checkpointRepoGoneFinalization(claim, securedPath, checkpoint)
-					},
-				); err != nil {
-					err = fmt.Errorf(
-						"finish repo-gone cleanup root %s: %w", claim.Path, err,
-					)
-					return
+				if returned {
+					deleteDone <- err
 				}
-				err = g.completeRemovedRelocationClaim(claim)
-			} else {
-				err = g.completeRepoGoneFinalization(claim)
-			}
+			}()
+			err = func() error {
+				if !claim.cleanupRootGone {
+					if err := removeFinalizingRepoGoneRoot(
+						claim.Path, claim.identity, claim.cleanupGeneration,
+						func(securedPath string) error {
+							return g.checkpointRepoGoneFinalization(claim, securedPath, checkpoint)
+						},
+					); err != nil {
+						return fmt.Errorf(
+							"finish repo-gone cleanup root %s: %w", claim.Path, err,
+						)
+					}
+					return g.completeRemovedRelocationClaim(claim)
+				}
+				return g.completeRepoGoneFinalization(claim)
+			}()
+			returned = true
 		}()
 		deadline, stopDeadline := repoGoneCleanupDeadline()
 		defer stopDeadline()
@@ -322,37 +329,44 @@ func (g *GitWorktree) cleanupClaimedRepoGone(claim RelocationClaim) (CleanupStat
 	cleanupRetained, removeDirectory := repoGoneCleanupRetainedTrees, repoGoneRemoveDirectory
 	go func() {
 		var err error
+		returned := false
 		defer func() {
-			// The fence drops immediately before the result is sent, so a
-			// claim is refused only while this worker can still touch the
-			// root; the send is the late result's arrival.
+			// The fence drops on the way out whether the body returned or
+			// unwound — a dead worker can never touch the root again. But a
+			// result is published only for a body that returned: a panic or
+			// Goexit before then carries the zero err, which the caller would
+			// read as CleanupSettled while the root is still on disk (#8006
+			// review N4). Abandoned callers fall to their deadline.
 			release()
-			deleteDone <- err
+			if returned {
+				deleteDone <- err
+			}
 		}()
-		// Current archives may carry complete retained source trees for files the
-		// published copy could not read. Consume those handles and the primary
-		// archive inside one deadline-bound transaction.
-		//
-		// The retained phase runs under the shared per-tree fence
-		// (worktree_archive_cleanup.go): if this worker is itself abandoned at
-		// the deadline mid-tree, a later attempt's retained cleanup — this path's
-		// own retry or the plain kill's — refuses fast instead of stacking a
-		// second worker onto the same stalled tree (#7928 review R2).
-		err = runRetainedCleanupClaimed(g, cleanupRetained)
-		if err != nil {
-			err = fmt.Errorf("remove retained archive trees before repo-gone cleanup: %w", err)
-			return
-		}
-		if err = g.RevalidateRelocationClaim(claim); err != nil {
-			err = fmt.Errorf("repo-gone cleanup identity changed before reaping writers: %w", err)
-			return
-		}
-		err = removeDirectory(claim.Path, claim.identity, claim.cleanupGeneration, func(securedPath string) error {
-			return g.checkpointRepoGoneFinalization(claim, securedPath, checkpoint)
-		})
-		if err == nil {
-			err = g.completeRemovedRelocationClaim(claim)
-		}
+		err = func() error {
+			// Current archives may carry complete retained source trees for
+			// files the published copy could not read. Consume those handles
+			// and the primary archive inside one deadline-bound transaction.
+			//
+			// The retained phase runs under the shared per-tree fence
+			// (worktree_archive_cleanup.go): if this worker is itself abandoned
+			// at the deadline mid-tree, a later attempt's retained cleanup —
+			// this path's own retry or the plain kill's — refuses fast instead
+			// of stacking a second worker onto the same stalled tree (#7928
+			// review R2).
+			if err := runRetainedCleanupClaimed(g, cleanupRetained); err != nil {
+				return fmt.Errorf("remove retained archive trees before repo-gone cleanup: %w", err)
+			}
+			if err := g.RevalidateRelocationClaim(claim); err != nil {
+				return fmt.Errorf("repo-gone cleanup identity changed before reaping writers: %w", err)
+			}
+			if err := removeDirectory(claim.Path, claim.identity, claim.cleanupGeneration, func(securedPath string) error {
+				return g.checkpointRepoGoneFinalization(claim, securedPath, checkpoint)
+			}); err != nil {
+				return err
+			}
+			return g.completeRemovedRelocationClaim(claim)
+		}()
+		returned = true
 	}()
 	deadline, stopDeadline := repoGoneCleanupDeadline()
 	defer stopDeadline()
