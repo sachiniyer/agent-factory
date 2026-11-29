@@ -136,7 +136,7 @@ func MergePreservingSessionRows(old, projects []Project, registryDegraded bool) 
 			//
 			// Two callers reach this branch with opposite old-count semantics.
 			// The snapshot-FAILED caller (a sidebar poll whose fetchErr != nil,
-			// or the picker's SetRebindConflictPreserving) passes old rows whose
+			// or the picker's rebind-conflict path) passes old rows whose
 			// counts are last-known while the fresh row's own are zero — the
 			// snapshot could not recount — so the copy restores the live tallies
 			// the failed read lost. The snapshot-LANDED caller (a degraded
@@ -293,18 +293,8 @@ func MergePreservingSessionRows(old, projects []Project, registryDegraded bool) 
 	return out
 }
 
-// SetRebindConflictPreserving is SetRebindConflict for a conflict refresh whose
-// session snapshot never answered (#4888 review): the picker's rows merge with
-// the registry-side union rather than being replaced by it — see
-// MergePreservingSessionRows, which the sidebar shares for the same failure.
-func (p *ProjectPickerOverlay) SetRebindConflictPreserving(msg string, projects []Project, registryDegraded bool) {
-	p.all = MergePreservingSessionRows(p.all, projects, registryDegraded)
-	p.reseatAfterConflictRebuild()
-	p.SetRebindError(msg)
-}
-
 // coalesceReboundRows resolves the rebound-onto-a-live-repo collision
-// SetRebindConflictPreserving can produce: a registration that moved onto a
+// a rebind-conflict refresh can produce: a registration that moved onto a
 // repository the picker already listed from live sessions would otherwise
 // appear twice — once as the fresh registry row (carrying counts tallied
 // against the OLD root, before the snapshot failed) and once as the preserved
