@@ -163,9 +163,14 @@ func RegisterProject(path string) (Project, error) {
 					if err != nil {
 						return err
 					}
-					if oldRootHasMarker && projectPathExists(binding.root) &&
-						!projectRootUsesGitCommonDir(record.Root, binding.gitCommonDir) {
-						return fmt.Errorf("checkout marker %s appears at both %s and %s — move or remove one copy; af will not choose between them", checkoutID, record.Root, binding.root)
+					if oldRootHasMarker && projectPathExists(binding.root) {
+						competes, err := projectRootCompetesByGitCommonDir(record.Root, binding.gitCommonDir)
+						if err != nil {
+							return err
+						}
+						if competes {
+							return fmt.Errorf("checkout marker %s appears at both %s and %s — move or remove one copy; af will not choose between them", checkoutID, record.Root, binding.root)
+						}
 					}
 					if !oldRootHasMarker {
 						if err := verifyBindingStillCurrent(binding, checkoutID, "rediscovering its moved checkout for"); err != nil {
@@ -400,9 +405,14 @@ func RebindProjectIfRoot(id, expectedRoot, expectedCheckoutID, path string) (Pro
 			if err != nil {
 				return err
 			}
-			if oldRootHasMarker && projectPathExists(binding.root) &&
-				!projectRootUsesGitCommonDir(record.Root, binding.gitCommonDir) {
-				return fmt.Errorf("checkout marker %s appears at both %s and %s — move or remove one copy; af will not choose between them", checkoutID, record.Root, binding.root)
+			if oldRootHasMarker && projectPathExists(binding.root) {
+				competes, err := projectRootCompetesByGitCommonDir(record.Root, binding.gitCommonDir)
+				if err != nil {
+					return err
+				}
+				if competes {
+					return fmt.Errorf("checkout marker %s appears at both %s and %s — move or remove one copy; af will not choose between them", checkoutID, record.Root, binding.root)
+				}
 			}
 		}
 		if err := verifyBindingStillCurrent(binding, checkoutID, "rebinding"); err != nil {

@@ -277,9 +277,68 @@ func projectRootHasCheckoutIDContext(ctx context.Context, root, checkoutID strin
 	return exists && id == checkoutID, nil
 }
 
-func projectRootUsesGitCommonDir(root, commonDir string) bool {
+// projectRootCompetesByGitCommonDir reports whether root is a live git checkout
+// whose git common directory DIFFERS from commonDir — the one shape that
+// genuinely hosts a competing copy of a shared checkout marker. It is the
+// duplicate-marker verdict the ambiguity guards in ResolveProjectSelector,
+// RegisterProject and RebindProjectIfRoot consult, and it distinguishes three
+// answers the way the rest of the probe layer does (#3599):
+//
+//   - (false, nil) for a root that cannot host a competing marker. A moved or
+//     deleted checkout leaves a determinately-absent last-known root, and a
+//     caller-owned directory may legitimately reuse that path — with no .git
+//     entry it cannot carry this checkout's marker. A registered project's
+//     root always has a .git entry (resolveProjectBinding refuses a bare
+//     repository), so the Lstat is independent evidence; the shortcut runs
+//     BEFORE the git probe so a plain directory never forks git at all.
+//   - (true, nil) for a root that is a live checkout using a common directory
+//     different from commonDir: the marker could live at both, so the guard
+//     refuses to choose between them.
+//   - (_, err) for a probe that never answered (a transient stat or git
+//     failure, an unreadable path): the question stays UNKNOWN and the caller
+//     must surface it rather than read "we could not ask git" as "the marker is
+//     not there" — the rule projectRootHasCheckoutIDContext states and the old
+//     bool form of this function violated by collapsing every failure to
+//     "different common directory".
+//
+// The bool it returns is the verdict the duplicate-marker guards want directly:
+// true means "this root competes — refuse", false means "this root does not
+// compete — accept". That mapping is what lets ResolveProjectSelector drop the
+// prescreen the registry's own writers perform: a determinately-absent or
+// non-git old root answers false here, not the false of a live different-common
+// directory that the old Collapse-to-false turned into the bogus "appears at
+// both" refusal.
+func projectRootCompetesByGitCommonDir(root, commonDir string) (bool, error) {
+	info, statErr := os.Stat(root)
+	// Same rule as storedProjectMarkerPath and projectRootHasCheckoutIDContext:
+	// a root that resolves to nothing carries no marker, and saying so is what
+	// lets a moved checkout resolve (or re-register) against a dead old path.
+	if determinatelyAbsent(statErr) {
+		return false, nil
+	}
+	if statErr != nil {
+		return false, fmt.Errorf("inspect last-known project root %s: %w", root, statErr)
+	}
+	if !info.IsDir() {
+		return false, nil
+	}
+	if _, lstatErr := os.Lstat(filepath.Join(root, ".git")); determinatelyAbsent(lstatErr) {
+		// A caller-owned directory may legitimately reuse a moved checkout's
+		// old path. With no .git entry it cannot carry this checkout marker,
+		// the same shortcut projectRootHasCheckoutIDContext takes — independent
+		// filesystem evidence that survives an unanswered probe.
+		return false, nil
+	} else if lstatErr != nil {
+		return false, fmt.Errorf("inspect git metadata at last-known project root %s: %w", root, lstatErr)
+	}
 	binding, err := resolveProjectBinding(root)
-	return err == nil && sameProjectPath(binding.gitCommonDir, commonDir)
+	if err != nil {
+		// Every .git-bearing root that reaches here is one git can plausibly
+		// answer about, so a binding failure is an unanswered probe — never a
+		// verdict about the marker. Propagate it; never collapse it to false.
+		return false, fmt.Errorf("inspect git common directory at last-known project root %s: %w", root, err)
+	}
+	return !sameProjectPath(binding.gitCommonDir, commonDir), nil
 }
 
 // CheckoutIDsInCommonDir lists every checkout id a repository's common

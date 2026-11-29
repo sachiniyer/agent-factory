@@ -787,7 +787,11 @@ func ResolveProjectSelector(selector string) (Project, error) {
 	if markerExists {
 		for _, p := range projects {
 			if sameProjectIdentity(checkoutID, binding.relativeRoot, p.CheckoutID, p.RelativeRoot) {
-				if !projectRootUsesGitCommonDir(p.Root, binding.gitCommonDir) {
+				competes, err := projectRootCompetesByGitCommonDir(p.Root, binding.gitCommonDir)
+				if err != nil {
+					return Project{}, fmt.Errorf("checkout marker %s matches project %s, but af could not confirm whether the recorded root %s still hosts it: %w", checkoutID, p.ID, p.Root, err)
+				}
+				if competes {
 					return Project{}, fmt.Errorf("checkout marker %s appears at both %s and %s — move or remove one copy; af will not choose between them", checkoutID, p.Root, binding.root)
 				}
 				return p, nil

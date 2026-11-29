@@ -512,6 +512,67 @@ func TestRegisterProjectRejectsCopiedCheckoutMarkerAtTwoLiveRoots(t *testing.T) 
 	require.Contains(t, err.Error(), "appears at both")
 }
 
+// TestRegisterProjectSurfacesUnansweredProbeOfLiveRecordedRoot pins the
+// fail-closed half of the moved-checkout fix at the RegisterProject guard. The
+// guard's prescreen (projectRootHasCheckoutID) already resolves a dead old
+// root as "no marker", so the move case never reaches the collapsing probe; the
+// remaining reachable state is a LIVE recorded root whose marker is present
+// (here a genuine copy, so the marker is at two live common directories) while
+// the probe that re-resolves the recorded root's common directory never
+// answers. The old bool probe collapsed that unanswered probe into a definitive
+// "different common directory" verdict — asserting "appears at both" without
+// proof. The fix surfaces the probe failure instead, so the registry never
+// claims a duplicate it could not confirm and never silently accepts one.
+//
+// The git shim lets the recorded root's FIRST common-directory probe succeed
+// (the one projectRootHasCheckoutID runs, so the marker prescreen answers
+// "present") and kills the SECOND (the one projectRootCompetesByGitCommonDir
+// runs). The toggle keys on the exact command shape resolveProjectBinding's
+// common probe uses, so the binding's own follow-up probes and the selected
+// path's probes stay on the real git.
+func TestRegisterProjectSurfacesUnansweredProbeOfLiveRecordedRoot(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("AGENT_FACTORY_HOME", filepath.Join(base, "af-home"))
+	before := initProjectRegistryRepo(t, filepath.Join(base, "before"))
+	first, err := RegisterProject(before)
+	require.NoError(t, err)
+
+	after := filepath.Join(base, "after")
+	require.NoError(t, exec.Command("cp", "-R", before, after).Run(),
+		"a copied checkout genuinely places the marker at two live common directories")
+
+	realGit, err := exec.LookPath("git")
+	require.NoError(t, err)
+	countPath := filepath.Join(t.TempDir(), "probe-count")
+	t.Setenv("AF_RECORDED_ROOT", first.Root)
+	t.Setenv("AF_REAL_GIT", realGit)
+	t.Setenv("AF_PROBE_COUNT", countPath)
+	installFakeGit(t, `#!/bin/sh
+# Match ONLY resolveProjectBinding's common probe for the recorded root:
+#   git -C <root> rev-parse --show-toplevel --git-common-dir
+# (the $4=--show-toplevel clause excludes RepoFromPath's
+#   git -C <toplevel> rev-parse --git-dir --git-common-dir, which shares $5.)
+if [ "$1" = "-C" ] && [ "$2" = "$AF_RECORDED_ROOT" ] && [ "$3" = "rev-parse" ] && \
+   [ "$4" = "--show-toplevel" ] && [ "$5" = "--git-common-dir" ]; then
+  n=$(cat "$AF_PROBE_COUNT" 2>/dev/null || echo 0)
+  n=$((n + 1))
+  echo "$n" > "$AF_PROBE_COUNT"
+  if [ "$n" -ge 2 ]; then
+    kill -9 $$
+  fi
+fi
+exec "$AF_REAL_GIT" "$@"
+`)
+
+	_, err = RegisterProject(after)
+	require.Error(t, err,
+		"an unanswered probe of the live recorded root is unknown, not a duplicate and not an accept")
+	assert.NotContains(t, err.Error(), "appears at both",
+		"the registry must not claim a duplicate it could not confirm")
+	assert.True(t, RepoProbeUnanswered(err),
+		"the unanswered-probe classification must survive the registry's wrapping")
+}
+
 func TestRebindProjectCarriesProjectIDToNewCheckoutIdentity(t *testing.T) {
 	base := t.TempDir()
 	t.Setenv("AGENT_FACTORY_HOME", filepath.Join(base, "af-home"))
