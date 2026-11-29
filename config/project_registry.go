@@ -163,9 +163,25 @@ func RegisterProject(path string) (Project, error) {
 					if err != nil {
 						return err
 					}
-					if oldRootHasMarker && projectPathExists(binding.root) &&
-						!projectRootUsesGitCommonDir(record.Root, binding.gitCommonDir) {
-						return fmt.Errorf("checkout marker %s appears at both %s and %s — move or remove one copy; af will not choose between them", checkoutID, record.Root, binding.root)
+					if oldRootHasMarker && projectPathExists(binding.root) {
+						competes, err := projectRootCompetesByGitCommonDir(record.Root, binding.gitCommonDir)
+						if err != nil {
+							return err
+						}
+						if competes {
+							return fmt.Errorf("checkout marker %s appears at both %s and %s — move or remove one copy; af will not choose between them", checkoutID, record.Root, binding.root)
+						}
+						// The competes probe ran AFTER the marker prescreen. If the
+						// recorded root vanished between those two probes the
+						// prescreen's "marker present" verdict is stale, and
+						// leaving oldRootHasMarker true would skip the rediscovery
+						// below and keep the registry pointed at the dead path.
+						// Recheck the marker so the verdict the rediscovery branch
+						// reads reflects the world the competes probe just observed.
+						oldRootHasMarker, err = projectRootHasCheckoutID(record.Root, checkoutID)
+						if err != nil {
+							return err
+						}
 					}
 					if !oldRootHasMarker {
 						if err := verifyBindingStillCurrent(binding, checkoutID, "rediscovering its moved checkout for"); err != nil {
@@ -400,9 +416,14 @@ func RebindProjectIfRoot(id, expectedRoot, expectedCheckoutID, path string) (Pro
 			if err != nil {
 				return err
 			}
-			if oldRootHasMarker && projectPathExists(binding.root) &&
-				!projectRootUsesGitCommonDir(record.Root, binding.gitCommonDir) {
-				return fmt.Errorf("checkout marker %s appears at both %s and %s — move or remove one copy; af will not choose between them", checkoutID, record.Root, binding.root)
+			if oldRootHasMarker && projectPathExists(binding.root) {
+				competes, err := projectRootCompetesByGitCommonDir(record.Root, binding.gitCommonDir)
+				if err != nil {
+					return err
+				}
+				if competes {
+					return fmt.Errorf("checkout marker %s appears at both %s and %s — move or remove one copy; af will not choose between them", checkoutID, record.Root, binding.root)
+				}
 			}
 		}
 		if err := verifyBindingStillCurrent(binding, checkoutID, "rebinding"); err != nil {
