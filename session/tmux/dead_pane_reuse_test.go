@@ -38,8 +38,12 @@ import (
 // pid as this session's own pane root, the live-root check in reap.go passed
 // (the victim IS a child of a tmux server), and the teardown reaped the foreign
 // pane tree cleanly while reporting PaneStateKnown/err=nil. After the fix, the
-// not-reaped arm requires THIS session's marker, so an unmarked pid is refused
-// the same way a mismatched one is, and the victim is left untouched.
+// not-reaped arm requires THIS session's marker; an unmarked pid is ambiguous
+// rather than determinate-foreign, so it refuses with a CAPTURE ERROR. That
+// keeps captureErr non-nil, so closeAndWaitForPaneExit refuses worktree cleanup
+// (PaneStateUnknown) instead of marking the close clean and authorizing
+// destructive cleanup over a detached descendant — while still never capturing
+// or signalling the victim, which is left untouched.
 func TestCloseAndWaitForPaneExit_UnreapedDeadPaneSkipsAnUnmarkedForeignPaneRoot(t *testing.T) {
 	testguard.IsolateTmux(t)
 	shrinkReapWaits(t)
@@ -82,8 +86,8 @@ func TestCloseAndWaitForPaneExit_UnreapedDeadPaneSkipsAnUnmarkedForeignPaneRoot(
 		heldPaneExec(t, victimPID, "", "", "", nil))
 
 	state, err := s.CloseAndWaitForPaneExit()
-	require.NoError(t, err)
-	require.Equal(t, PaneStateKnown, state)
+	require.Error(t, err, "an unmarked pid behind an unreaped dead row must refuse the teardown rather than mark the close clean")
+	require.Equal(t, PaneStateUnknown, state)
 	require.True(t, proctree.AliveSame(victimRoot),
 		"the teardown signalled an unmarked process that reused the dead pane's pid — a foreign session's pane tree was captured")
 	require.NoError(t, exec.Command("tmux", "has-session", "-t", ExactTarget(victim)).Run(),
@@ -97,7 +101,11 @@ func TestCloseAndWaitForPaneExit_UnreapedDeadPaneSkipsAnUnmarkedForeignPaneRoot(
 // TestCloseAndWaitForPaneExit_DeadPaneWithARunningRootStopsTheRoot (an
 // af-launched pane root carries AF_SESSION and is reaped). Both negative
 // shapes must refuse (asLive=false, no procs), so the live-root checks in
-// reap.go are never even consulted for a pid that was reused.
+// reap.go are never even consulted for a pid that was reused. They differ
+// in how they refuse: a marker naming another session is a determinate
+// foreign process, so the mismatch guard returns a successful empty
+// capture; an ABSENT marker is ambiguous, so the not-reaped arm surfaces a
+// capture error instead, keeping the close from being marked clean.
 func TestDeadPaneProcesses_UnreapedArmRequiresThisSessionsMarker(t *testing.T) {
 	const session = "af_dead_pane_reuse"
 
@@ -105,19 +113,25 @@ func TestDeadPaneProcesses_UnreapedArmRequiresThisSessionsMarker(t *testing.T) {
 	// the dead pane's pid, and the new owner carries no ownership marker. This
 	// is the population the bug shipped on (a foreign session's pane root).
 	// The snapshot is taken AFTER the process starts so it is PRESENT — the
-	// not-reaped arm's case-present branch, the one the fix tightens.
+	// not-reaped arm's case-present branch, the one the fix tightens. An
+	// unmarked pid is ambiguous (it may be this session's own pre-marker root),
+	// so the arm refuses with a capture error rather than a successful empty
+	// capture, so the close cannot authorize destructive cleanup over a
+	// detached descendant.
 	stranger := startStranger(t, nil)
 	require.True(t, inSnapshot(t, stranger.PID), "the stranger must be present in the snapshot for the not-reaped arm to fire")
 	snap, err := proctree.Snapshot()
 	require.NoError(t, err)
 	row := paneRow{pid: stranger.PID, dead: true, reaped: false}
 	procs, asLive, perr := deadPaneProcesses(snap, session, row)
-	require.NoError(t, perr)
+	require.Error(t, perr, "an unmarked live pid behind an unreaped dead row must surface a capture error, not a successful empty capture")
 	require.False(t, asLive, "an unmarked live pid behind an unreaped dead row must not be captured as a live root")
 	require.Empty(t, procs, "an unmarked live pid behind an unreaped dead row must capture no survivors")
 
 	// A live process whose marker names ANOTHER session: the existing
-	// marker-mismatch guard, unchanged by this fix.
+	// marker-mismatch guard, unchanged by this fix. A mismatched marker is a
+	// determinate foreign process, so this refuses with a successful empty
+	// capture (no error), unlike the unmarked shape above.
 	foreign := startStranger(t, []string{EnvMarkerSession + "=af_someone_else"})
 	require.True(t, inSnapshot(t, foreign.PID), "the foreign process must be present in the snapshot for the not-reaped arm to fire")
 	snap, err = proctree.Snapshot()
