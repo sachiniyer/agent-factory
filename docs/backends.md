@@ -441,9 +441,10 @@ user's real home and mounts it only if it exists, so:
       a repo `-e GIT_TRACE_PACKET=/af-account/x` would otherwise plant a
       file as the owner of the account mount), the whole `GIT_TEST_*`
       class, the git TLS/env names no defined or resolved value is safe
-      for, the indexed `GIT_CONFIG_*` machinery, the image's proxy and
-      trust-root names, and the library-read family — all dropped
-      unless the operator forwards them. That shift changes what the
+      for, the indexed `GIT_CONFIG_*` machinery, the image's proxy
+      names, and the library-read family — all dropped unless the
+      operator forwards them (the `SSL_CERT_FILE`/`SSL_CERT_DIR` pair is
+      the one deliberate exception, documented below). That shift changes what the
       image and the repository can hand af's provisioning git, class
       by class (#8017 N13):
 
@@ -538,14 +539,27 @@ user's real home and mounts it only if it exists, so:
       write runs against the empty path instead, with no warning).
       An operator-FORWARDED trust name is
       not a pin and always passes the wall — the clone needs that CA to
-      reach a private-CA remote. The SSL pair keeps its ambient
-      sibling-guarded unset BEFORE the wall for the same reason it exists
-      at the exec shim: beside a non-empty (forwarded) sibling the pinned
-      slot keeps its defined-empty claim, because unset would restore the
-      platform default and resolved would add the image's roots — the
-      empty slot is the only spelling that contributes nothing to the
-      operator's trust, and a defined survivor passes with its ambient
-      value (#7889).
+      reach a private-CA remote — and it wins over whatever the image
+      set. The `SSL_CERT_FILE`/`SSL_CERT_DIR` pair keeps master's
+      ambient rule, documented here exactly (#8017 N9): before the
+      re-exec, a member whose sibling is empty or absent is unset; a
+      name still defined after that guard passes the wall with its
+      ambient value verbatim. So on the account path an image `ENV`
+      `SSL_CERT_FILE`/`SSL_CERT_DIR` pair — or a member beside a
+      forwarded sibling — still reaches af's git, by design: an image
+      trust root is free power the image already has (it can rewrite
+      its own CA store), and dropping it would break corporate-CA
+      images whose bundle exists only inside the image — a remedy
+      `session_env_passthrough` cannot provide, since it forwards a
+      HOST value. On credential-mount af's own `-e NAME=` blanks leave
+      each sibling empty, so both are unset there; an unpaired image
+      member is unset the same way. What never rides in is a defined-
+      empty LITERAL `NAME=` arg — af's own blank pins stay excluded
+      from the emission leg since a defined-empty CA path is a broken
+      store to openssl rather than an absence. When both names are
+      unset openssl reads its compiled platform store, so the image's
+      own CAs keep working — and an operator-forwarded CA must sit at
+      the host value's path, since nothing rewrites it.
       The container `sh -c` execs af runs WITHOUT this preamble are inert
       by content — each is an af-composed probe or bookkeeping script that
       spawns no TLS-reading child (#7895): the account and session-user
