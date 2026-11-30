@@ -32,8 +32,8 @@ func promptTargetLivenessError(title string, liveness session.Liveness) error {
 // tmux's raw exit status (#8025). The way out has to work on that exact state:
 // `af sessions restore` refuses a row until the status poll catches its
 // liveness up to Lost or Dead (RestoreSession admits only those), so the
-// refusal names the marking first — the next status pass publishes this same
-// probe evidence as Lost — and the restore verb it unlocks.
+// refusal names the marking first — the next status pass publishes the same
+// absence verdict as Lost — and the restore verb it unlocks.
 func sessionNotRunningPromptRefusal(title string) error {
 	return fmt.Errorf("target session %q is not running; prompt not delivered; its runtime is gone — af marks it lost on the next status pass; restore it then (%s)",
 		title, shellsuggest.PositionalCommand("af", []string{"sessions", "restore"}, title))
