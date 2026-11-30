@@ -656,6 +656,19 @@ func (m *Manager) refreshInstanceStatus(repoID string, instance *session.Instanc
 		return
 	}
 	if m.isPollPaused(repoID, instance.Title, instance.ID) {
+		// The pause is not blindness (#8024): a CONCLUSIVE "the runtime is gone"
+		// is still observed and recorded while a client is attached — the pause
+		// exists to keep capture-pane traffic out of the attached client's way
+		// (#1160), not to hide a death the data plane can prove. See
+		// notePausedRuntimeGone for the probe and the compatibility argument. A
+		// recorded-gone row is done here: RestoreLostSessions owns its respawn
+		// later in this same tick, an unanswered probe falls through to the
+		// ordinary paused skip, and an in-flight op keeps its own writer.
+		if m.notePausedRuntimeGone(repoID, key, instance) {
+			m.clearRemoteLoss(key)
+			instance.ClearUnreachable()
+			return
+		}
 		// EXCEPT when a task run is still in flight: the concurrency cap (#1892)
 		// releases that run's slot when the agent goes idle, and this poll is the
 		// only thing that can see that happen. Left un-probed for the whole attach,
@@ -677,18 +690,17 @@ func (m *Manager) refreshInstanceStatus(repoID string, instance *session.Instanc
 		// shared tmux server for the attach duration; the daemon's capture-pane
 		// liveness probe here would needlessly contend with the live attach and
 		// hurt input responsiveness (Fix A follow-up to #1157). Skip the probe.
-		// The status is left UNCHANGED — a paused instance is known-attached-and-
-		// alive, never marked Lost (#1108): it has not vanished. Leak-safe: the
-		// pause is lease-bounded (statusPollLease), so a crashed TUI that never
-		// sends Resume auto-resumes within one lease and real death is detected
-		// on the next tick — the pause can never permanently blind the daemon.
+		// Reaching here means the conclusive-absence probe above already answered
+		// alive or ambiguous, so the status is left UNCHANGED: an unanswered probe
+		// is never evidence of death (#1794). Leak-safe: the pause is
+		// lease-bounded (statusPollLease), so a crashed TUI that never sends
+		// Resume auto-resumes within one lease — the pause can never permanently
+		// blind the daemon.
 		//
-		// The attach is also positive evidence: the client is streaming this
-		// session's PTY off the sandbox, which no dead sandbox can serve. Dropping
-		// the episode here is not merely conservative, it is what the counter's
-		// definition demands — a pause can outlast remoteLostGracePeriod (the TUI
-		// renews it for the whole attach), so a surviving count would let the first
-		// blip after detach re-provision a sandbox the user was just typing into.
+		// The pause also keeps the remote-loss episode dropped: a pause can
+		// outlast remoteLostGracePeriod (the TUI renews it for the whole
+		// attach), so a surviving count would let the first blip after detach
+		// re-provision a sandbox the user was just typing into.
 		m.clearRemoteLoss(key)
 		instance.ClearUnreachable()
 		return

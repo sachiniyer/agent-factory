@@ -148,11 +148,13 @@ func TestAttachedTaskRunKeepsItsSlotWhileWorking(t *testing.T) {
 	}
 }
 
-// TestAttachedTaskRunIsNeverMarkedLost: the backstop observes idleness, but it
-// must never conclude DEATH. A pause outlasts remoteLostGracePeriod, so a blip
-// settling Lost during an attach would hand RestoreLostSessions a session the
-// user is typing into — and a remote Recover RE-PROVISIONS, orphaning the live
-// sandbox and its unpushed work (#1794). The attach is positive evidence of life.
+// TestAttachedTaskRunIsNeverMarkedLost: the backstop observes idleness, but
+// nothing on the paused path may GUESS death. A pause outlasts
+// remoteLostGracePeriod, so a blip settling Lost during an attach would hand
+// RestoreLostSessions a session the user is typing into — and a remote Recover
+// RE-PROVISIONS, orphaning the live sandbox and its unpushed work (#1794).
+// Since #8024 a CONCLUSIVE absence IS recorded while paused; this keeps the
+// other half of that contract: an UNANSWERABLE probe stays untouched.
 func TestAttachedTaskRunIsNeverMarkedLost(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
 	installInstantBackend(t)
@@ -177,10 +179,11 @@ func TestAttachedTaskRunIsNeverMarkedLost(t *testing.T) {
 	inst := manager.instances[daemonInstanceKey(repo.ID, data.Title)]
 	manager.mu.Unlock()
 
-	// The session's tmux would probe as gone — but a TUI is attached to it, which
-	// no dead session could serve. The normal poll marks this Lost; the backstop
-	// must not.
-	inst.SetBackend(deadTmuxBackend{session.NewFakeBackend()})
+	// The session's liveness probe cannot be answered — a wedged transport, not
+	// a dead runtime. The normal poll debounces this into unreachable; the
+	// paused path must keep it untouched: an unanswered probe authorizes
+	// nothing (#8024 keeps the conclusive arm only).
+	inst.SetBackend(unreachableTmuxBackend{session.NewFakeBackend()})
 	manager.PauseStatusPollFor(repo.ID, data.Title, "", "")
 	for i := 0; i < 3; i++ {
 		advance(taskRunPollBackstop + time.Second)
@@ -188,6 +191,6 @@ func TestAttachedTaskRunIsNeverMarkedLost(t *testing.T) {
 		manager.RefreshStatuses()
 	}
 	if got := inst.GetStatus(); got == session.Lost {
-		t.Fatal("the backstop must never conclude death: a Lost mark here feeds a remote Recover that re-provisions the sandbox the user is attached to (#1794)")
+		t.Fatal("an ambiguous probe must never settle Lost: a Lost mark here feeds a remote Recover that re-provisions the sandbox the user is attached to (#1794)")
 	}
 }
