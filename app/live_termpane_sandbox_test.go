@@ -29,21 +29,28 @@ func sandboxInstance(t *testing.T, title string) *session.Instance {
 }
 
 // A sandbox tab has no local tmux session, so it binds by its stable tab id —
-// the same identity the daemon streams it by (#5571 W4.8).
+// the same identity the daemon streams it by (#5571 W4.8). The remote hook
+// backend ("remote") shares the identical agent-server WS stream plane since
+// #1592 Phase 4 PR7 deleted its standalone terminal_cmd attach machinery, so its
+// tabs bind by stable id the same way.
 func TestLiveSessionNameAdmitsSandboxTabsByStableID(t *testing.T) {
 	inst := sandboxInstance(t, "sbx")
 	assert.Equal(t, "tab-agent-id", liveSessionName(inst, 0))
 	assert.Equal(t, "tab-shell-id", liveSessionName(inst, 1))
-}
 
-func TestLiveSessionNameStillRefusesWhatCannotStream(t *testing.T) {
-	// The remote hook backend attaches through its terminal_cmd, not the daemon WS.
+	// A hook-backed remote row streams over the same agent-server WS plane as
+	// docker/ssh/sandbox, so its tabs resolve to their stable id for in-pane
+	// streaming rather than keeping the full-screen attach.
 	hook := instanceWithFakeBackend(t, "hook")
 	hook.SetBackend(remoteFakeBackend{session.NewFakeBackend()})
 	hook.SetStatusForTest(session.Running)
-	hook.AddTabWithIDForTest("hook-tab", "agent", session.TabKindAgent)
-	assert.Empty(t, liveSessionName(hook, 0), "a hook-backed remote row keeps the full-screen attach")
+	hook.AddTabWithIDForTest("hook-agent-id", "agent", session.TabKindAgent)
+	hook.AddTabWithIDForTest("hook-shell-id", "shell", session.TabKindShell)
+	assert.Equal(t, "hook-agent-id", liveSessionName(hook, 0))
+	assert.Equal(t, "hook-shell-id", liveSessionName(hook, 1))
+}
 
+func TestLiveSessionNameStillRefusesWhatCannotStream(t *testing.T) {
 	// A tab with no stable id yet has nothing to bind a stream to.
 	noID := sandboxInstance(t, "noid")
 	noID.AddTabWithIDForTest("", "legacy", session.TabKindShell)

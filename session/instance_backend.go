@@ -33,17 +33,20 @@ func (i *Instance) currentBackend() Backend {
 }
 
 // StreamsViaAgentServer reports whether this instance runs in a provisioned
-// sandbox (docker/ssh/sandbox) whose PTY the daemon streams over its WS by
-// stable tab id (#5571 W4.4, W4.8). The remote hook backend is also
-// WorkspaceRemote and shares the agent-server base, but it attaches through its
-// own terminal_cmd, so Workspace alone cannot answer this.
+// off-box workspace (docker/ssh/sandbox/hook) whose PTY the daemon streams over
+// its WS by stable tab id (#5571 W4.4, W4.8). All four embed remoteAgentBackend:
+// they differ only in how they provision and reap the workspace, and after
+// provisioning share the identical agent-server WS stream plane. The hook backend
+// ("remote") joined that plane when #1592 Phase 4 PR7 deleted its standalone
+// terminal_cmd attach machinery and re-scoped it onto the agent-server, so it
+// streams by tab id the same way docker/ssh/sandbox do.
 func (i *Instance) StreamsViaAgentServer() bool {
 	b := i.currentBackend()
 	if b == nil {
 		return false
 	}
 	switch b.Type() {
-	case "docker", "ssh", "sandbox":
+	case "docker", "ssh", "sandbox", "remote":
 		return true
 	}
 	return false
