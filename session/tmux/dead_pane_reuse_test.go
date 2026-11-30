@@ -197,35 +197,47 @@ func TestDeadPaneProcesses_UnreapedRowOnTmux33AcceptsAnUnmarkedRoot(t *testing.T
 }
 
 // TestDeadPaneProcesses_UnreapedRowWithANonServerChildPidIsAReuse pins the
-// #8010 arm: on a row that cannot prove tmux still holds the pid, the
-// snapshot's parent link settles reuse directly — an unreaped pane root
-// stays a direct child of its tmux server until tmux reaps it, so a live
-// pid that is NOT such a child is a determinate reuse. It gets the reaped
-// arm's empty capture and never the ambiguity sentinel: the sentinel is
-// what stalls kill-session, archive and swap for as long as the occupant
-// lives, so a clearly-reused pid must not produce it.
+// reuse arm: on a row that cannot prove tmux still holds the pid, the parent
+// link settles reuse — an unreaped pane root stays a direct child of its tmux
+// server until tmux reaps it, so a live pid that is NOT such a child is a
+// determinate reuse. That verdict is valid ONLY where the named server is
+// itself verifiably alive in the snapshot (present and tmux-commed): a server
+// that dies without reaping reparents its still-running root to init, which
+// reads the same "not the server's child" way, so a dead or non-tmux server
+// pid — and a row that names no server at all — falls through to the
+// ambiguity sentinel (#7988), never the determinate empty capture.
 func TestDeadPaneProcesses_UnreapedRowWithANonServerChildPidIsAReuse(t *testing.T) {
 	const session = "af_dead_pane_reuse"
 
-	// The row names its server (row.server.PID, the #{pid} the answering
-	// server evaluated): a live pid whose parent is not that server is a
-	// determinate reuse — an own unreaped root would still be the server's
-	// child. The stranger's real parent is this test binary, never pid 1.
+	// Determinate reuse: the row names a server that is VERIFIABLY ALIVE —
+	// its pid is present in the snapshot and tmux-commed — and the live
+	// pid's parent is not it. An own unreaped pane root would still be that
+	// server's child, so a pid that is not is a kernel reissue: the reaped
+	// arm's empty capture, never the sentinel. A real tmux server so the
+	// named pid is genuinely tmux-commed in the snapshot — the only shape
+	// the speed-up (#8010) was ever sound for.
+	tmuxServerPID := startIsolatedTmuxServerPID(t)
 	stranger := startStranger(t, nil)
 	require.True(t, inSnapshot(t, stranger.PID), "the pid must be present in the snapshot for the not-reaped arm to fire")
 	snap, err := proctree.Snapshot()
 	require.NoError(t, err)
-	row := paneRow{pid: stranger.PID, dead: true, reaped: false, server: ServerIdentity{PID: 1}}
+	server, ok := snap[tmuxServerPID]
+	require.True(t, ok && strings.HasPrefix(server.Comm, "tmux"),
+		"the named server pid must be present and tmux-commed in the snapshot for the determinate-reuse arm to fire")
+	require.NotEqual(t, snap[stranger.PID].PPID, tmuxServerPID,
+		"the stranger's parent must not be the named server, so the pid is not the server's child")
+	row := paneRow{pid: stranger.PID, dead: true, reaped: false, server: ServerIdentity{PID: tmuxServerPID}}
 	procs, asLive, perr := deadPaneProcesses(snap, session, row)
 	require.NoError(t, perr,
-		"a live pid that is not the answering server's child is a determinate reuse, not an ambiguity")
+		"a live pid that is not the verifiably-live named server's child is a determinate reuse, not an ambiguity")
 	require.False(t, asLive, "a reused pid is never captured as the pane's live root")
 	require.Empty(t, procs, "a reused pid captures nothing, exactly as the reaped arm returns")
 
 	// The complement the property keeps: the same unmarked pid that IS the
 	// named server's child stays ambiguous — it may still be this session's
 	// own pre-marker pane root. The stranger's real parent is this test
-	// binary, so naming os.Getpid() as the server keeps the child relation.
+	// binary (os.Getpid()), so naming os.Getpid() as the server keeps the
+	// child relation, and the arm refuses with the sentinel.
 	row.server = ServerIdentity{PID: os.Getpid()}
 	procs, asLive, perr = deadPaneProcesses(snap, session, row)
 	require.ErrorIs(t, perr, errDeadPaneOwnershipAmbiguous,
@@ -233,15 +245,26 @@ func TestDeadPaneProcesses_UnreapedRowWithANonServerChildPidIsAReuse(t *testing.
 	require.False(t, asLive)
 	require.Empty(t, procs)
 
-	// Where the row cannot name its server at all, the parent must still
-	// read as A tmux server — the same identification the live-root check
-	// in reap.go makes — because a pane root's parent is never anything
-	// else. This test binary is a child of its go test runner, never of a
-	// tmux-commed process, so it is a determinate reuse too.
+	// A named server pid that is present but NOT tmux-commed (a server that
+	// died and whose pid was recycled by a non-tmux process, or a row whose
+	// named server was never a tmux server) cannot prove the reuse: the
+	// still-running root may have been orphaned to init when the server
+	// died. Pid 1 (init) is present in every snapshot but never tmux-commed.
+	row = paneRow{pid: stranger.PID, dead: true, reaped: false, server: ServerIdentity{PID: 1}}
+	procs, asLive, perr = deadPaneProcesses(snap, session, row)
+	require.ErrorIs(t, perr, errDeadPaneOwnershipAmbiguous,
+		"a named server pid that is not tmux-commed may be a dead server — refuse rather than drop an orphaned root")
+	require.False(t, asLive)
+	require.Empty(t, procs)
+
+	// Where the row names no server at all, parent evidence alone was never
+	// enough to negate ownership: an orphaned root reparented to init reads
+	// identically to a reuse under a non-tmux parent, so the sentinel is the
+	// only sound verdict.
 	row = paneRow{pid: os.Getpid(), dead: true, reaped: false}
 	procs, asLive, perr = deadPaneProcesses(snap, session, row)
-	require.NoError(t, perr,
-		"a live pid whose parent is not a tmux server is a determinate reuse even when the row names no server")
+	require.ErrorIs(t, perr, errDeadPaneOwnershipAmbiguous,
+		"an unnamed server can never prove a reuse — the parent link alone cannot exclude an orphaned root")
 	require.False(t, asLive)
 	require.Empty(t, procs)
 }
@@ -367,6 +390,28 @@ func inSnapshot(t *testing.T, pid int) bool {
 	require.NoError(t, err)
 	_, ok := snap[pid]
 	return ok
+}
+
+// startIsolatedTmuxServerPID starts a throwaway tmux session on the test's
+// private server and returns that server's pid — the #{pid} a real pane row
+// would carry — so a test can name a verifiably live, tmux-commed server for
+// the determinate-reuse arm.
+func startIsolatedTmuxServerPID(t *testing.T) int {
+	t.Helper()
+	testguard.IsolateTmux(t)
+	name := fmt.Sprintf("af_test_server_%d", time.Now().UnixNano())
+	require.NoError(t, exec.Command("tmux", "new-session", "-d", "-s", name, "sleep", "300").Run())
+	t.Cleanup(func() { _ = exec.Command("tmux", "kill-session", "-t", ExactTarget(name)).Run() })
+	var serverPID int
+	require.Eventually(t, func() bool {
+		out, err := exec.Command("tmux", "display-message", "-p", "-t", ExactTarget(name), "#{pid}").Output()
+		if err != nil {
+			return false
+		}
+		serverPID, err = strconv.Atoi(strings.TrimSpace(string(out)))
+		return err == nil && serverPID > 1
+	}, 5*time.Second, 20*time.Millisecond, "the tmux server never reported its pid")
+	return serverPID
 }
 
 // shimStartCommand is what #{pane_start_command} answers for a pane af

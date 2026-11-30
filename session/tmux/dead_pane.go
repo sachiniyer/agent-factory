@@ -91,8 +91,19 @@ func deadPaneProcesses(snap map[int]proctree.Process, sanitizedName string, row 
 		// DIRECT CHILD of its tmux server until tmux reaps it, so a live
 		// pid the snapshot shows is not such a child is a determinate
 		// reuse — the same empty capture the reaped arm returns, never
-		// the ambiguity sentinel (#8010). An ABSENT or unreadable marker
-		// on a pid that IS still a tmux child is ambiguous — a pre-marker
+		// the ambiguity sentinel (#8010). That premise holds only while the
+		// server is itself verifiably alive in the snapshot: a tmux server
+		// that dies without reaping reparents its still-running root to
+		// init, which reads the same "not the server's child" way, so only
+		// a row that NAMES its server — whose pid the snapshot shows
+		// present and still tmux-commed — can prove a reuse. A row that
+		// names no server, or whose named server is gone (or no longer
+		// tmux-commed), keeps that shape on the ambiguity sentinel the
+		// default arm returns: the parent link alone cannot exclude an
+		// orphaned root, and dropping the session's own live root as an
+		// empty capture would route teardown to kill-session and worktree
+		// deletion over a process still writing. An ABSENT or unreadable
+		// marker on a pid that IS still a tmux child is ambiguous — a pre-marker
 		// session, a root that exec'd under env -i, a setuid root, or a
 		// transient env-read failure all leave this session's own pane
 		// root unmarked — so unlike a mismatched marker it surfaces as a
@@ -133,11 +144,18 @@ func deadPaneProcesses(snap map[int]proctree.Process, sanitizedName string, row 
 			// tmux still holds the pid: it is this pane's root, no reuse
 			// possible, so no marker is needed to accept it.
 			return nil, true, nil
-		case !paneRootStillServerChild(snap, row):
-			// An unreaped pane root stays a direct child of its tmux
-			// server until tmux reaps it, so a live pid that is not such
-			// a child is a determinate reuse — the same empty capture the
-			// reaped arm returns, never the ambiguity sentinel.
+		case paneRootReuseProved(snap, row):
+			// A live pid the snapshot shows is not the named tmux server's
+			// child is a determinate reuse — the same empty capture the
+			// reaped arm returns — but ONLY where that server is itself
+			// verifiably alive in the snapshot (paneRootReuseProved). An
+			// unreaped pane root stays the server's direct child only
+			// until the server reaps it; a server that dies without
+			// reaping reparents its still-running root to init, which
+			// reads the same "not the server's child" way, so that shape
+			// stays on the ambiguity sentinel the default arm returns
+			// (#7988), keeping the session and workspace intact while the
+			// live root runs.
 			log.InfoLog.Printf("tmux session %s: dead pane pid %d is no longer a tmux server's child; not capturing it",
 				sanitizedName, row.pid)
 			return nil, false, nil
@@ -173,25 +191,52 @@ func deadPaneProcesses(snap map[int]proctree.Process, sanitizedName string, row 
 	}
 }
 
-// paneRootStillServerChild reports whether the live pid could still be the
-// held pane's root: an unreaped pane root stays a direct child of its tmux
-// server until tmux reaps it, so the snapshot's parent link decides. Where
-// the row names its server (row.server.PID, the #{pid} the answering server
-// evaluated) the parent must be that pid. Where it cannot, the parent must
-// still read as A tmux server — the same identification the live-root check
-// in reap.go makes — because a pane root's parent is never anything else,
-// and a parent the snapshot cannot show at all cannot be a live server.
-// Reading the pid as not-such-a-child is what makes the reuse determinate
-// (#8010): a kernel reissue under a non-tmux parent (or under a DIFFERENT
-// tmux server, which a session-row server pin already rules out) can never
-// have been this pane's still-held root.
-func paneRootStillServerChild(snap map[int]proctree.Process, row paneRow) bool {
-	ppid := snap[row.pid].PPID
-	if row.server.PID > 0 {
-		return ppid == row.server.PID
+// paneRootReuseProved reports whether a markerless live pid behind an unreaped
+// dead-pane row — whose answering server cannot prove tmux still holds it
+// (deathFields=false) — is PROVABLY a pid reuse: a kernel reissue that can
+// never have been this pane's still-held root. It is the verdict that lets the
+// not-reaped arm return the reaped arm's empty capture (nil error) instead of
+// the ambiguity sentinel, so a clearly-reused pid does not stall kill-session
+// for as long as the occupant lives (#8010).
+//
+// The premise that makes reuse determinate is: an unreaped pane root stays a
+// DIRECT CHILD of its tmux server until tmux reaps it, so a live pid the
+// snapshot shows is NOT such a child is reused. That premise holds only while
+// the server is verifiably alive — present in the snapshot and still
+// tmux-commed — because a server that dies without reaping reparents its
+// still-running root to init, which reads the same "not the server's child"
+// way. A server pid ABSENT from the snapshot (server gone) or one no longer
+// tmux-commed (its pid recycled to a non-tmux process) cannot prove the root
+// was not an orphan, so the reuse verdict falls through to the default arm's
+// ambiguity sentinel. Where the row names no server at all, parent evidence
+// alone was never enough to NEGATE ownership — an orphaned root reparented to
+// init is indistinguishable from a reuse under a non-tmux parent — and the
+// sentinel is the only sound verdict.
+func paneRootReuseProved(snap map[int]proctree.Process, row paneRow) bool {
+	if row.server.PID <= 0 {
+		// No named server: the parent link cannot prove the pid is not
+		// this session's own root. A dead server's still-running root is
+		// reparented to init and reads identically to a reuse under a
+		// non-tmux parent, so the sentinel is the only sound verdict.
+		return false
 	}
-	parent, ok := snap[ppid]
-	return ok && strings.HasPrefix(parent.Comm, "tmux")
+	if snap[row.pid].PPID == row.server.PID {
+		// The pid is still the named server's direct child, so it may be
+		// this session's own unreaped pane root — the markerless shape a
+		// pre-marker session, an env -i exec, a setuid root, or a
+		// transient env-read failure leaves. The ambiguity sentinel
+		// decides it.
+		return false
+	}
+	// The pid is not the named server's child. That is a determinate reuse
+	// only when the server is itself verifiably alive — its pid present in
+	// the snapshot and still tmux-commed. A server that died without
+	// reaping leaves its still-running root orphaned to init (absent from
+	// the snapshot), and a pid the snapshot no longer shows as tmux is one
+	// whose server is gone (or was never a tmux server); in both, the
+	// verdict falls through to the ambiguity sentinel.
+	server, ok := snap[row.server.PID]
+	return ok && strings.HasPrefix(server.Comm, "tmux")
 }
 
 // pidGone reports whether no process has this pid. EPERM means one does.
