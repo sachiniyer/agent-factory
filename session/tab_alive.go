@@ -10,7 +10,7 @@ package session
 // caller that needs existence as EVIDENCE must use TmuxSession.ProbeSession
 // directly and handle !known.
 //
-// A streamed sandbox tab (ssh/sandbox/docker) has no local tmux binding by
+// A streamed off-box tab (ssh/sandbox/docker/hook) has no local tmux binding by
 // construction; its liveness is the agent-server's roster, which the snapshot
 // projects into Tabs: a PTY-bearing tab whose command has not recorded an exit
 // is alive (#5874).

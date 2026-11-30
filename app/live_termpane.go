@@ -467,17 +467,17 @@ func (m *home) liveBindCandidate(p *store.OpenPane) (key string, addr apiclient.
 
 // liveSessionName resolves an (instance, tab) to the name a live attachment would
 // stream, or "" when embedding is not possible: not-started/transitional/dead/
-// lost instances, tabs with no stream, and remote workspaces that have no daemon
-// stream (the remote hook backend, which attaches through its terminal_cmd). It
-// doubles as the eligibility predicate the Enter path uses to choose in-pane
-// interactive vs full-screen attach.
+// lost instances, in-flight ops, and tabs with no stream. It doubles as the
+// eligibility predicate the Enter path uses to choose in-pane interactive vs
+// full-screen attach.
 //
 // Two shapes qualify. A local-worktree tab streams under its tmux session name.
-// A sandbox tab (ssh/sandbox/docker, #5571 W4.8) has no local tmux session, so
-// its bind identity is the tab's stable id: the daemon already serves its PTY
+// An off-box tab (ssh/sandbox/docker/hook, #5571 W4.8) has no local tmux session,
+// so its bind identity is the tab's stable id: the daemon already serves its PTY
 // over the same WS by that id (W4.4), with the grid repaint, cursor and size
 // from W4.2, so the pane streams exactly like a local one instead of polling
-// Preview.
+// Preview. The hook backend ("remote") shares that agent-server WS stream plane
+// since #1592 Phase 4 PR7 deleted its standalone terminal_cmd attach machinery.
 func liveSessionName(inst *session.Instance, tab int) string {
 	if inst == nil || !inst.Started() {
 		return ""
