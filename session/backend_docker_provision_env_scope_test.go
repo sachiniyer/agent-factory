@@ -49,11 +49,17 @@ import (
 // every name that is not explicitly kept is absent from af's git unless
 // the operator forwards it with a host value.
 const (
-	// gitEnvDropped — absent from af's provisioning env unless the
-	// operator forwards it with a host value. This is the allowlist's
-	// universal class: every name not in a keep/pin/guard leg lands here,
-	// whether it was ever individually enumerated or not — the note
-	// records why a forward of it is still safe (or why it matters).
+	// gitEnvDropped — no image or repository value reaches af's
+	// provisioning env unless the operator forwards it with a host
+	// value. This is the allowlist's universal class: every name not in
+	// a keep/pin/guard leg lands here, whether it was ever individually
+	// enumerated or not — the note records why a forward of it is still
+	// safe (or why it matters). Two af-owned shapes still land: af's
+	// own -e NAME= boundary pins ride in defined-empty (af's value, and
+	// for the classified members defined-empty is the inert shape —
+	// Codex on #8014: dropping af's GIT_CONFIG_VALUE_0= while its
+	// forwarded pair passed broke every git invocation), and the
+	// trust-pin pair survives ambient-defined beside a live sibling.
 	gitEnvDropped = iota
 	// gitEnvPinned — af emits its own value for af's provisioning env
 	// (af-computed: the selector defaults, the config-route slots af
@@ -723,10 +729,23 @@ func TestProvisionScopedNamesReachRealExecs(t *testing.T) {
 			"every git-running provisioning exec must re-exec under the env -i allowlist: %q", script)
 		require.Contains(t, script, `exec "$@" `,
 			"every git-running provisioning exec must exec the filtered env: %q", script)
+		// af's own defined-empty keep args — the bare `set -- "$@" NAME=`
+		// clauses — carry af's -e blanks, never an ambient or image
+		// value, so they are stripped before checking that no dropped
+		// name rides a valued or ambient-resolving arg.
+		var valuedClauses []string
+		for _, clause := range strings.Split(script, "; ") {
+			rest, bare := strings.CutPrefix(clause, `set -- "$@" `)
+			if bare && strings.HasSuffix(rest, "=") && !strings.ContainsAny(rest, `"'$ `) {
+				continue
+			}
+			valuedClauses = append(valuedClauses, clause)
+		}
+		valued := strings.Join(valuedClauses, "; ")
 		for _, name := range catalogClassNames(gitEnvDropped) {
-			require.NotContainsf(t, script, " "+name+"=",
+			require.NotContainsf(t, valued, " "+name+"=",
 				"every git-running provisioning exec must leave %s absent from the allowlist: %q", name, script)
-			require.NotContainsf(t, script, fmt.Sprintf(`; set -- "$@" "%s=$%s"`, name, name),
+			require.NotContainsf(t, valued, fmt.Sprintf(`; set -- "$@" "%s=$%s"`, name, name),
 				"every git-running provisioning exec must not pass %s unconditionally: %q", name, script)
 		}
 		for name, def := range map[string]string{
@@ -1155,4 +1174,50 @@ func TestProvisionPreambleAllowlistPassesForwarded(t *testing.T) {
 	require.Contains(t, env, "GIT_ASKPASS=/bin/false")
 	require.Contains(t, env, "SSH_ASKPASS=/bin/false")
 	require.NotContains(t, env, "/image/askpass")
+}
+
+// TestProvisionPreambleCarriesAfBlankedValues pins the Codex round-3
+// finding on #8014: af's own `-e NAME=` emissions must survive the env -i
+// wall. On an account session whose agent has loader-filled names
+// (gemini), a forwarded-but-host-unset indexed pair travels as af's
+// defined-empty blank — `-e GIT_CONFIG_VALUE_0=` — while its forwarded
+// GIT_CONFIG_COUNT and GIT_CONFIG_KEY_0 pass with host values. Before
+// the fix the wall dropped the blank (it is not in forwardedEnvNames),
+// so git saw a live count and key with NO value and every provisioning
+// invocation failed "missing config value GIT_CONFIG_VALUE_0". The
+// replay uses the REAL preamble: the ambient mirrors what the `docker
+// run -e` assembly leaves in the container — the two host-valued
+// forwards plus af's own blank — and the stub git must see all three.
+func TestProvisionPreambleCarriesAfBlankedValues(t *testing.T) {
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "http.sslVerify")
+	if old, was := os.LookupEnv("GIT_CONFIG_VALUE_0"); was {
+		require.NoError(t, os.Unsetenv("GIT_CONFIG_VALUE_0"))
+		t.Cleanup(func() { os.Setenv("GIT_CONFIG_VALUE_0", old) })
+	}
+	p := &dockerProvisioner{spec: ProvisionSpec{
+		Account: sessionenv.Account{Agent: "gemini", Name: "work", Dir: "/af-account"},
+		SessionEnvPassthrough: []string{
+			"GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0",
+		},
+	}}
+	// The -e assembly really does emit af's blank for the hostless pair —
+	// pin that contract too, since the wall's fix keys on it.
+	require.Contains(t, p.containerEnvironmentNames(), "GIT_CONFIG_VALUE_0=",
+		"the account loader must blank the forwarded-but-unset pair member")
+	got := replayPreambleEnv(t, p,
+		gitIdentityCommand("/workspace", "af", "af@example.invalid"),
+		[]string{
+			// What `docker run -e` leaves ambient: the operator's two
+			// host-valued forwards plus af's own defined-empty blank.
+			"GIT_CONFIG_COUNT=1",
+			"GIT_CONFIG_KEY_0=http.sslVerify",
+			"GIT_CONFIG_VALUE_0=",
+			"HOME=/af-home",
+		})
+	require.Contains(t, got, "GIT_CONFIG_COUNT=1")
+	require.Contains(t, got, "GIT_CONFIG_KEY_0=http.sslVerify")
+	require.Contains(t, got, "GIT_CONFIG_VALUE_0=",
+		"af's own defined-empty pair blank must survive the wall — "+
+			"a live count+key with no value fails every git invocation")
 }

@@ -465,8 +465,15 @@ func (p *dockerProvisioner) trustPathUnpinnedScript(script string) string {
 		clauses = append(clauses, "unset "+name)
 	}
 	keep := make([]string, 0, len(afProvisionKeepNames)+len(forwarded)+8)
+	// emitted records every name the re-exec argv already speaks for, so a
+	// later leg can never shadow it with a duplicate NAME= arg — duplicate
+	// entries resolve last-wins in `env`, so a blank GIT_CONFIG_NOSYSTEM=
+	// appended after the literal GIT_CONFIG_NOSYSTEM=1 would reopen the
+	// system gitconfig the literal exists to close.
+	emitted := make(map[string]bool)
 	for _, name := range afProvisionKeepNames {
 		keep = append(keep, fmt.Sprintf(`"%s=$%s"`, name, name))
+		emitted[name] = true
 	}
 	// The literals the keep list may carry — a name the operator
 	// forwarded must not also appear as an af literal (duplicate NAME=
@@ -474,6 +481,7 @@ func (p *dockerProvisioner) trustPathUnpinnedScript(script string) string {
 	for _, pin := range [][2]string{{"LC_ALL", "C"}, {"GIT_TERMINAL_PROMPT", "0"}} {
 		if !slices.Contains(forwarded, pin[0]) {
 			keep = append(keep, pin[0]+"="+pin[1])
+			emitted[pin[0]] = true
 		}
 	}
 	for _, pair := range afProvisionSelectorPairs {
@@ -486,12 +494,14 @@ func (p *dockerProvisioner) trustPathUnpinnedScript(script string) string {
 		for _, name := range pair {
 			def, _ := sessionenv.GitSelectorDefault(name)
 			keep = append(keep, name+"="+shellQuote(def))
+			emitted[name] = true
 		}
 	}
 	claimed := p.afGitConfigClaims(forwarded)
 	if afGitConfigActive(claimed) {
 		if !claimed["GIT_CONFIG_NOSYSTEM"] && !claimed["GIT_CONFIG_SYSTEM"] {
 			keep = append(keep, "GIT_CONFIG_NOSYSTEM=1")
+			emitted["GIT_CONFIG_NOSYSTEM"] = true
 		}
 		switch {
 		case claimed["GIT_CONFIG_GLOBAL"]:
@@ -502,17 +512,48 @@ func (p *dockerProvisioner) trustPathUnpinnedScript(script string) string {
 			// point the redirect at the claimed file instead, which also
 			// keeps the image's ~/.gitconfig shadowed (Codex on #7891 N1).
 			keep = append(keep, `"GIT_CONFIG_GLOBAL=${XDG_CONFIG_HOME%/}/git/config"`)
+			emitted["GIT_CONFIG_GLOBAL"] = true
 		default:
 			keep = append(keep, "GIT_CONFIG_GLOBAL="+shellQuote(p.afGitConfigFile()))
+			emitted["GIT_CONFIG_GLOBAL"] = true
 		}
 	}
 	clauses = append(clauses, "set -- env -i "+strings.Join(keep, " "))
-	base := map[string]bool{"PATH": true, "HOME": true, "LC_ALL": true, "GIT_TERMINAL_PROMPT": true}
 	for _, name := range forwarded {
-		if base[name] {
+		if emitted[name] {
 			continue
 		}
+		emitted[name] = true
 		clauses = append(clauses, fmt.Sprintf(`set -- "$@" "%s=$%s"`, name, name))
+	}
+	// Names af itself emits defined-empty (`-e NAME=`: the falsy-safe
+	// pins, the loader and indexed-pair blanks, the pane-boundary blanks,
+	// the GIT_CONFIG_COUNT neutralizer) keep af's empty INSIDE the wall
+	// — a dropped af blank is not the same as an absent image name:
+	// GIT_CONFIG_VALUE_0= is a legal value its forwarded count and key
+	// need, and a falsy-safe pin's defined-empty is the claim (Codex on
+	// #8014: dropping VALUE_0 while its pair passed failed every git
+	// invocation). The literal `NAME=` arg carries af's own value, so no
+	// ambient spelling can smuggle through. A name already emitted — a
+	// keep literal or a forwarded pass — is never re-argued, and neither
+	// is the trust-pin pair: its -e NAME= boundary blanks must not ride
+	// in as literals either (a defined-empty SSL_CERT_FILE is a broken
+	// CA file to openssl) — the sibling-guarded unset above and the
+	// survivor clauses below are its only legs.
+	blanked := slices.Clone(p.credentialEnvPins)
+	for _, entry := range p.containerEnvironmentNames() {
+		if name, value, isBlank := strings.Cut(entry, "="); isBlank && value == "" {
+			blanked = append(blanked, name)
+		}
+	}
+	slices.Sort(blanked)
+	trustPins := sessionenv.TrustPathPinNames()
+	for _, name := range slices.Compact(blanked) {
+		if emitted[name] || slices.Contains(trustPins, name) {
+			continue
+		}
+		emitted[name] = true
+		clauses = append(clauses, "set -- \"$@\" "+name+"=")
 	}
 	for _, name := range sessionenv.TrustPathPinNames() {
 		if slices.Contains(forwarded, name) {

@@ -419,9 +419,14 @@ user's real home and mounts it only if it exists, so:
       (`GIT_SSH`/`GIT_SSH_COMMAND` → `ssh`, `GIT_ASKPASS`/`SSH_ASKPASS` →
       `/bin/false`, emitted only while the pair carries no operator claim
       — a claimed member passes through and the unclaimed siblings are
-      simply absent, so no image value outranks the claim); and every
-      name the operator forwarded through `session_env_passthrough` with
-      a host value. Everything else is absent for af's children: the
+      simply absent, so no image value outranks the claim); af's own
+      `-e NAME=` boundary pins verbatim-defined-empty (the falsy-safe
+      pins, the account loader's blanks, the `GIT_CONFIG_COUNT=`
+      neutralizer, and the `GIT_CONFIG_KEY_*`/`GIT_CONFIG_VALUE_*`
+      pair blanks a forwarded count needs — literal `NAME=` args, so
+      no ambient spelling rides them in); and every name the operator
+      forwarded through `session_env_passthrough` with a host value.
+      Everything else is absent for af's children: the
       program/directory/proxy selectors (`GIT_EXEC_PATH`, `GIT_DIR`,
       `GIT_COMMON_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`,
       `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`,
