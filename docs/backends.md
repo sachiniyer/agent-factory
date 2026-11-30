@@ -810,9 +810,10 @@ only needs the workspace tooling:
   tools run it) and for the shared-credential names whose own consumers
   carry an identity for tools af or the agent runs (`GH_TOKEN`/
   `GITHUB_TOKEN` — the token af's own provisioning git reads for its
-  github.com clone helper; `GH_ENTERPRISE_TOKEN`/`GITHUB_ENTERPRISE_TOKEN`
-  — the token af's own provisioning git reads for its GH_HOST-scoped
-  enterprise clone helper; `SSH_AUTH_SOCK` — the ssh-agent socket both
+  github.com clone helper and its GitHub Enterprise Cloud (`.ghe.com`)
+  helper; `GH_ENTERPRISE_TOKEN`/`GITHUB_ENTERPRISE_TOKEN` — the token
+  af's own provisioning git reads for its GH_HOST-configured Enterprise
+  Server clone helper; `SSH_AUTH_SOCK` — the ssh-agent socket both
   the provisioning transport and the agent's ssh authenticate through;
   `SSH_AGENT_PID` — the pid half of the pair, agent-side metadata the
   agent's own ssh tooling reads alongside the socket, never the
