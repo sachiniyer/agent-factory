@@ -11,7 +11,7 @@ import (
 
 // pendingSwapReadyFixture stages the exact #8022 blind spot: a committed
 // MANUAL account swap whose replacement delivery failed and left the durable
-// pending record on a row that still projects Started + LiveReady — the state
+// pending record on a row that still projects Started + LiveRunning — the state
 // a post-reboot row reloads to while its backing tmux session is gone. alive
 // selects what the next probe answers: false is the conclusive-absence arm
 // (probeAbsent) the fix acts on, true the answered-alive arm it must leave
@@ -31,8 +31,8 @@ func pendingSwapReadyFixture(t *testing.T, alive bool) (*Manager, string, *sessi
 	_, _, pending := inst.PendingAccountSwap()
 	require.True(t, pending, "the stranded delivery must leave the committed swap pending")
 	require.True(t, inst.Started())
-	require.Equal(t, session.LiveReady, inst.GetLiveness(),
-		"the fixture must project the blind Ready the bug reports")
+	require.Equal(t, session.LiveRunning, inst.GetLiveness(),
+		"the fixture must project the blind live liveness the bug reports")
 
 	backend.mu.Lock()
 	backend.sendPromptErr = nil
@@ -69,10 +69,10 @@ func TestNotePendingSwapRuntimeGoneKeepsALiveCheckpoint(t *testing.T) {
 
 	m.notePendingSwapRuntimeGone(repo, daemonInstanceKey(repo, inst.Title), inst)
 
-	require.Equal(t, session.LiveReady, inst.GetLiveness(),
+	require.Equal(t, session.LiveRunning, inst.GetLiveness(),
 		"a live answer must not disturb the checkpointed liveness")
 	saved := persistedInstanceByTitle(t, repo, inst.Title)
-	require.Equal(t, session.LiveReady, saved.Liveness)
+	require.Equal(t, session.LiveRunning, saved.Liveness)
 }
 
 // unknownAliveBackend turns the local probe's "no answer" into probeUnknown:
@@ -95,7 +95,7 @@ func TestNotePendingSwapRuntimeGoneStaysSilentOnAmbiguousProbe(t *testing.T) {
 
 	m.notePendingSwapRuntimeGone(repo, daemonInstanceKey(repo, inst.Title), inst)
 
-	require.Equal(t, session.LiveReady, inst.GetLiveness(),
+	require.Equal(t, session.LiveRunning, inst.GetLiveness(),
 		"an ambiguous probe must keep the checkpoint — never guess a death")
 }
 
@@ -107,13 +107,13 @@ func TestNotePendingSwapRuntimeGoneYieldsToAFenceAndToItself(t *testing.T) {
 	m, repo, inst, _ := pendingSwapReadyFixture(t, false)
 	inst.SetInFlightOpForTest(session.OpReplacing)
 	m.notePendingSwapRuntimeGone(repo, daemonInstanceKey(repo, inst.Title), inst)
-	require.Equal(t, session.LiveReady, inst.GetLiveness(),
+	require.Equal(t, session.LiveRunning, inst.GetLiveness(),
 		"an in-flight op owns the row — the poll observation must not race it")
 
 	m2, repo2, inst2, _ := pendingSwapReadyFixture(t, false)
 	inst2.SetStartedForTest(false)
 	m2.notePendingSwapRuntimeGone(repo2, daemonInstanceKey(repo2, inst2.Title), inst2)
-	require.Equal(t, session.LiveReady, inst2.GetLiveness(),
+	require.Equal(t, session.LiveRunning, inst2.GetLiveness(),
 		"a not-started row is the wedge's own territory — untouched")
 
 	m3, repo3, inst3, _ := pendingSwapReadyFixture(t, false)

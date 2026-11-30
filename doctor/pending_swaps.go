@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/daemon"
 	"github.com/sachiniyer/agent-factory/internal/shellsuggest"
 	"github.com/sachiniyer/agent-factory/session"
 )
@@ -26,7 +27,15 @@ const pendingSwapStaleThreshold = 10 * time.Minute
 // reported age never overstates what the record can show. Each stuck row is
 // named with its escape: the committed swap's own retry, the --delivered
 // attestation when its notice may already have landed, or kill.
-func checkPendingAccountSwaps(ctx *scanContext, report *Report) {
+func checkPendingAccountSwaps(ctx *scanContext, report *Report, health daemon.HealthStatus) {
+	// A pending swap's only clock lives in the daemon's global inventory — the
+	// durable record rides its session rows — so a daemon that is not answering
+	// leaves nothing to read: the daemon checks above already named that outage.
+	// Gating on the same health every daemon-facing check shares also keeps the
+	// hook-hosts property that a home with nothing to check never dials at all.
+	if health.PingErr != nil {
+		return
+	}
 	instances, err := ctx.opts.sessionInventory()
 	if err != nil {
 		report.Warn(sectionDaemon, "pending account swap",

@@ -580,7 +580,7 @@ func Run(opts Options) (*Report, error) {
 	checkRemoteSetup(ctx, report)
 	checkOrphanedHookHosts(ctx, report)
 	checkListedHosts(ctx, report, cfg, health)
-	checkPendingAccountSwaps(ctx, report)
+	checkPendingAccountSwaps(ctx, report, health)
 
 	if ctx.opts.Fix {
 		for i := range report.Findings {

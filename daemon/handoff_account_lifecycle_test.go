@@ -37,7 +37,10 @@ func TestHandoffAccountCheckpointFailureLeavesRecoverableOldIdentity(t *testing.
 }
 
 func TestHandoffAccountRestartRefreshPreservesHealthyCheckpoint(t *testing.T) {
-	m, repo, inst, backend := newAutoResumeManager(t, "", false, "continue", time.Now().Add(time.Hour))
+	// alive=true pins the healthy-checkpoint contract: under #8022 the pending-swap
+	// skip still probes the runtime, and only a conclusive death may move the row —
+	// an answered-alive probe must leave the checkpointed Running alone.
+	m, repo, inst, backend := newAutoResumeManager(t, "", true, "continue", time.Now().Add(time.Hour))
 	configureLimitAccountCandidate(t, m, "personal")
 	inst.Account = "work"
 	inst.ClearLimitReached()

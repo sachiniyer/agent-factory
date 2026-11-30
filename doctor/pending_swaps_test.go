@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/daemon"
 	"github.com/sachiniyer/agent-factory/session"
 	"github.com/stretchr/testify/require"
 )
@@ -18,8 +19,21 @@ func pendingSwapInventory(rows []session.InstanceData) func() ([]session.Instanc
 func runPendingSwapCheck(inventory func() ([]session.InstanceData, error)) *Report {
 	report := &Report{}
 	ctx := &scanContext{opts: Options{sessionInventory: inventory}}
-	checkPendingAccountSwaps(ctx, report)
+	checkPendingAccountSwaps(ctx, report, daemon.HealthStatus{})
 	return report
+}
+
+// TestCheckPendingAccountSwapsSkipsWhenDaemonIsSilent pins the gate every
+// daemon-facing check shares: with no daemon answering there is no inventory
+// to read, and the outage is already reported by the daemon checks — this one
+// must neither dial nor warn.
+func TestCheckPendingAccountSwapsSkipsWhenDaemonIsSilent(t *testing.T) {
+	report := &Report{}
+	ctx := &scanContext{opts: Options{sessionInventory: func() ([]session.InstanceData, error) {
+		return nil, errors.New("must never be called")
+	}}}
+	checkPendingAccountSwaps(ctx, report, daemon.HealthStatus{PingErr: errors.New("no daemon")})
+	require.Empty(t, report.Checks, "a silent daemon leaves nothing for this check to read")
 }
 
 // TestCheckPendingAccountSwapsStaleRowNamesTheEscapes is the #8022 SURFACED
