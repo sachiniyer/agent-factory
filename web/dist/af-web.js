@@ -7068,7 +7068,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "7662a013b8a9";
+var CLIENT_VERSION = "e5b474557322";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -18987,10 +18987,11 @@ function connectionWords(notice) {
 // src/project-menu-focus.ts
 function replaceMenuChildrenPreservingFocus(menu, children, fallback, keyOf, selector) {
   const active = menu.ownerDocument.activeElement;
-  const key = active && menu.contains(active) ? keyOf(active) : void 0;
+  const wasInMenu = active != null && menu.contains(active);
+  const key = wasInMenu ? keyOf(active) : void 0;
   menu.replaceChildren(...children);
-  if (key === void 0) return;
-  if (menu.getClientRects().length === 0) {
+  if (!wasInMenu) return;
+  if (key === void 0 || menu.getClientRects().length === 0) {
     fallback.focus({ preventScroll: true });
     return;
   }
@@ -20626,6 +20627,7 @@ var AppShell = class {
       children.push(this.filterItem(kind, state.statusFilter[kind], counts[kind]));
     }
     const reset = h("button", { type: "button", class: "af-ghost af-filter-reset" }, "Reset to default");
+    reset.dataset.kind = "reset";
     reset.disabled = !narrowed;
     reset.addEventListener("click", (e) => {
       e.stopPropagation();

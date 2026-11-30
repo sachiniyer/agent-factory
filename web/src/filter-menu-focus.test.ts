@@ -93,6 +93,73 @@ test("a refresh keeps focus in an inlined menu despite its hidden attribute", ()
   assert.equal(doc.activeElement, replacement);
 });
 
+test("a focused keyless in-menu control falls back to the filter button, not <body>", () => {
+  // Reproduces the regression: the filter menu's "Reset to default" footer
+  // button carried no data-kind, so a rebuild while it held focus left the
+  // helper with an undefined key. The undefined case was overloaded — it
+  // returned early after replaceChildren as if focus were elsewhere, dropping
+  // document.activeElement to <body> (null in the stub) with the menu still
+  // open and Escape (bound on filterWrap) unreachable. A focused in-menu child
+  // with no key must hand focus to the fallback instead.
+  const reset = new Control("reset");
+  delete reset.dataset.kind;
+  const menu = new Menu([reset]);
+  reset.focus();
+  const fallback = new Control("filterBtn");
+  replace(menu, [new Control("working")], fallback);
+  assert.equal(doc.activeElement, fallback);
+  assert.notEqual(doc.activeElement, null);
+});
+
+test("the filter menu's keyed Reset footer hands focus to the filter button across a rebuild", () => {
+  // Mirrors the production reset button after keying: it carries
+  // data-kind="reset" but sits in .af-filter-menu-foot, so the .af-filter-item
+  // lookup selector does not match it. A rebuild while it holds focus must land
+  // on the filter button fallback rather than <body>. Unlike the shared stub
+  // above, this harness's querySelectorAll honors the selector — the only
+  // faithful model of which controls the helper actually considers as
+  // replacement candidates.
+  class Btn {
+    dataset: Record<string, string> = {};
+    disabled = false;
+    classList = new Set<string>();
+    constructor(kind: string, cls: string) {
+      this.dataset.kind = kind;
+      if (cls) for (const c of cls.split(/\s+/)) this.classList.add(c);
+    }
+    focus() { rdoc.activeElement = this; }
+  }
+  const rdoc = { activeElement: null as Btn | null };
+  class FMenu {
+    ownerDocument = rdoc;
+    hidden = false;
+    rendered = true;
+    children: Btn[] = [];
+    constructor(c: Btn[]) { this.children = c; }
+    contains(n: unknown) { return this.children.includes(n as Btn); }
+    replaceChildren(...c: Btn[]) {
+      if (this.contains(rdoc.activeElement)) rdoc.activeElement = null;
+      this.children = c;
+    }
+    querySelectorAll(selector: string): Btn[] {
+      const classes = selector.split(",").map(s => s.trim().replace(/^\./, ""));
+      return this.children.filter(b => classes.some(c => b.classList.has(c)));
+    }
+    getClientRects() { return this.rendered ? [{}] : []; }
+  }
+  const reset = new Btn("reset", "af-ghost af-filter-reset");
+  const menu = new FMenu([reset]);
+  reset.focus();
+  const fallback = new Btn("filterBtn", "af-rail-filter");
+  replaceFilterMenuChildren(
+    menu as unknown as HTMLElement,
+    [new Btn("working", "af-filter-item"), new Btn("reset", "af-ghost af-filter-reset")] as unknown as HTMLElement[],
+    fallback as unknown as HTMLElement,
+  );
+  assert.equal(rdoc.activeElement, fallback);
+  assert.notEqual(rdoc.activeElement, null);
+});
+
 test("contrast: the project menu's rebuild also restores focus (same harness)", () => {
   // Isolates the defect to the filter menu: the same harness run through the
   // real replaceProjectMenuChildren restores focus, proving the stub models
