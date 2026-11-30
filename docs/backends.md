@@ -443,11 +443,39 @@ user's real home and mounts it only if it exists, so:
       class, the git TLS/env names no defined or resolved value is safe
       for, the indexed `GIT_CONFIG_*` machinery, the image's proxy and
       trust-root names, and the library-read family — all dropped
-      unless the operator forwards them. One consequence of the
-      mechanism's shape: an image `ENV` proxy (`ENV HTTPS_PROXY=…`) no
-      longer reaches af's provisioning git — only a
-      `session_env_passthrough` forward does; the agent's panes still
-      receive the image's environment verbatim. The scripts
+      unless the operator forwards them. That shift changes what the
+      image and the repository can hand af's provisioning git, class
+      by class (#8017 N13):
+
+      - Every `docker exec` step now runs `env -i`, so the image must
+        ship an `env` binary (coreutils or busybox); without one every
+        provisioning step fails before git runs.
+      - `LC_ALL=C` is pinned, not ambient — an image locale no longer
+        applies to af's git.
+      - On the account path, an image `ENV` `GH_TOKEN`/`GITHUB_TOKEN`
+        or `SSH_AUTH_SOCK` no longer reaches the provisioning clone —
+        private and agent-socket clones that relied on the image's
+        environment fail until the operator forwards the name through
+        `session_env_passthrough`, and for the socket mounts it at the
+        host value's path (`-v "$SSH_AUTH_SOCK:$SSH_AUTH_SOCK"`), since
+        nothing rewrites the value the operator set.
+      - `LD_LIBRARY_PATH` and `KRB5CCNAME` drop on both paths —
+        `docker.run_args -e` can still carry them into the container,
+        but the wall strips them from af's git — so an image or repo
+        library path or credential cache no longer applies. The remedy
+        is the same: forward the name and mount the library or cache
+        at the host value's path.
+      - On the account path, an image `GIT_SSH_COMMAND` (for example
+        `-i deploykey`) no longer reaches the agent-server's own fetch
+        or archive push — the selector pins `ssh` unless the operator
+        forwards `GIT_SSH_COMMAND`/`GIT_SSH`; `ssh.identity_file`
+        remains the supported route to a deploy key.
+      - An image `ENV` proxy (`ENV HTTPS_PROXY=…`) no longer reaches
+        af's provisioning git — only a `session_env_passthrough`
+        forward does.
+
+      The agent's panes still receive the image's environment
+      verbatim. The scripts
       then point af's OWN git at config files af created and nothing
       else: `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL` at a file af
       creates fresh in the session home (only safe.directory written into
