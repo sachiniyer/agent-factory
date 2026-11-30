@@ -93,11 +93,13 @@ func (p *dockerProvisioner) agentServerCommand() (string, error) {
 	// af's git reads cannot reach the agent's panes (#7891 N5). Gated on
 	// the credential-carrying paths like the -e emission: on a plain
 	// session af emits nothing and admitting the names would pass an
-	// image's own AF_GIT_* values through to the agent-server env.
+	// image's own AF_GIT_* values through to the agent-server env. The
+	// emission is unconditional on those paths (#8002 N1): the marker is
+	// also what scopes the SSH/askpass selectors af's own git runs, so the
+	// all-route-claimed edge must still carry it.
 	afGitMarkerNames := func() []string {
 		forwarded := p.forwardedEnvNames()
-		if (len(p.credentialMounts) == 0 && p.spec.Account.Dir == "") ||
-			!afGitConfigActive(p.afGitConfigClaims(forwarded)) {
+		if len(p.credentialMounts) == 0 && p.spec.Account.Dir == "" {
 			return nil
 		}
 		// AF_GIT_FORWARDED is admitted only when the -e actually carries a

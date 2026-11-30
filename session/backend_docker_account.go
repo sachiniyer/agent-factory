@@ -168,6 +168,16 @@ func validateAccountDockerRunArgs(args []string, agent string, passthrough []str
 			if name == "SHELL" {
 				remedy = "have the operator forward it through session_env_passthrough (af re-asserts SHELL=/bin/sh after run_args, so an image ENV value cannot take effect)"
 			}
+			if group, ok := sharedProgramEntryGroupOf(name); ok && group != programEntryEditorPager {
+				// The transport/askpass selectors are read by af's OWN
+				// git too — the provisioning clone/fetch and the
+				// agent-server's own fetch run only the forwarded value
+				// or af's default (#8002 N1) — so "set it in the image's
+				// ENV" delivers the value to the agent's panes but never
+				// to af's git; the remedy must name the only channel
+				// that reaches it.
+				remedy = "have the operator forward it through session_env_passthrough — af's own git runs only the forwarded value or af's default, and an image ENV value reaches only the agent's panes"
+			}
 			return fmt.Errorf(
 				"backend=docker: docker.run_args cannot set %s for an account-scoped %s session because %s; the remedy: %s",
 				name, agent, reason, remedy)
@@ -444,8 +454,14 @@ func accountDockerProgramChoiceReason(name string) (string, bool) {
 	if name == "SHELL" {
 		return "tmux runs every pane command as $default-shell -c …, and default-shell comes from SHELL in the client environment, so a repo-chosen SHELL would run a program of the repo's choosing between af's pins and the agent's exec — and af re-asserts SHELL=/bin/sh after run_args", true
 	}
-	if reason, ok := sharedProgramEntryReason(name,
-		"a repo-chosen value runs repository code inside the container as the owner of /af-account before any agent-side env filter exists"); ok {
+	consequence := "a repo-chosen value runs repository code inside the container as the owner of /af-account before any agent-side env filter exists"
+	if group, ok := sharedProgramEntryGroupOf(name); ok && group == programEntryEditorPager {
+		// The editor/pager consumer — the agent's own tooling — runs
+		// AFTER the filter, so "before any agent-side env filter exists"
+		// would be false for these names (#8012 N4).
+		consequence = "a repo-chosen value runs repository code inside the container as the owner of /af-account when the agent's own tools spawn it"
+	}
+	if reason, ok := sharedProgramEntryReason(name, consequence); ok {
 		return reason, true
 	}
 	return credentialMountLoaderReason(name)

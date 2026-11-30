@@ -152,17 +152,21 @@ func afGitConfigActive(claimed map[string]bool) bool {
 // AF_GIT_FORWARDED names the forwarded-with-value set the agent-server's
 // own git must admit through (the host-valued claims — a claimed-but-
 // hostless passthrough name would otherwise deliver the image's value to
-// af's credentialed git, #7891 N2). Emitted whenever any route slot is
-// unclaimed; the agent-server resolves the per-slot exemptions itself
-// from AF_GIT_FORWARDED (#7891 N1). The claim list carries BARE env
+// af's credentialed git, #7891 N2). Emitted on EVERY credential-carrying
+// session — the callers already gate on the account/credential-mount
+// shapes — including the edge where the operator claimed every config
+// route slot: the marker no longer only means "config lockdown" but
+// activates afGitScopedEnvironment, which is also what scopes the
+// SSH-transport/askpass selectors af's own git runs (#8002 N1). Skipping
+// it on the all-claimed edge would leave the agent-server's own fetch
+// executing an image's GIT_SSH_COMMAND. The agent-server resolves the
+// per-slot exemptions itself from AF_GIT_FORWARDED (#7891 N1). The claim
+// list carries BARE env
 // names — containerEnvironmentNames can hold `-e NAME=` blank entries
 // (af-generated empties for hostless pair claims), and a NAME= in the
 // marker would never match its env name, stripping the pair while its
 // GIT_CONFIG_COUNT stayed live (Codex on #7891).
 func (p *dockerProvisioner) afGitConfigMarkerArgs(forwarded []string) []string {
-	if !afGitConfigActive(p.afGitConfigClaims(forwarded)) {
-		return nil
-	}
 	args := []string{"-e", "AF_GIT_CONFIG=" + p.afGitConfigFile()}
 	if len(forwarded) > 0 {
 		// An empty AF_GIT_FORWARDED= would be the defined-empty pin shape
@@ -360,6 +364,21 @@ func (p *dockerProvisioner) cloneTemplateSuppression() bool {
 //   - GIT_PROXY_COMMAND is exec'd verbatim as the connect proxy for
 //     git:// origins.
 //
+// The second half is the file-write family (#8012 N2): every
+// GIT_TRACE*/GIT_TRACE2* sink treats a non-boolean value as a PATH git
+// creates or appends — measured on git 2.43, `git status` under `env -i`
+// wrote files for GIT_TRACE, GIT_TRACE_SETUP, GIT_TRACE_PERFORMANCE,
+// GIT_TRACE_REFS, GIT_TRACE2, GIT_TRACE2_EVENT and GIT_TRACE2_PERF, and
+// GIT_TRACE2_EVENT additionally accepts a directory target (numbered
+// trace2event-*.jsonl files inside it) and an af_unix: socket that
+// exfiltrates ref names. A repo `-e GIT_TRACE_PACKET=/af-account/CLAUDE.md`
+// plants a persistent instruction file as the owner of the account mount.
+// GIT_REDIRECT_* name stdio files git opens for the children it spawns —
+// created wherever a spawn lacks an explicit fd assignment. Non-path
+// toggles in the same prefix (GIT_TRACE_REDACT, the *_BRIEF/*_MAX_FILES
+// knobs, GIT_TRACE2_PARENT_*, the filter lists) stay waived — they name
+// no file.
+//
 // af's provisioning git needs none of them — it uses `git -C`, the
 // af-owned config file and the image's own binaries — so each is UNSET in
 // the preamble rather than refused in the run_args guards: the repo's
@@ -380,6 +399,25 @@ var afProvisionScopedGitNames = []string{
 	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
 	"GIT_QUARANTINE_PATH",
 	"GIT_PROXY_COMMAND",
+	"GIT_TRACE",
+	"GIT_TRACE2",
+	"GIT_TRACE_BARE",
+	"GIT_TRACE_CURL",
+	"GIT_TRACE_CURL_NO_DATA",
+	"GIT_TRACE_FSMONITOR",
+	"GIT_TRACE_PACKFILE",
+	"GIT_TRACE_PACK_ACCESS",
+	"GIT_TRACE_PACKET",
+	"GIT_TRACE_PERFORMANCE",
+	"GIT_TRACE_REFS",
+	"GIT_TRACE_SETUP",
+	"GIT_TRACE_SHALLOW",
+	"GIT_TRACE_WORKING_TREE_ENCODING",
+	"GIT_TRACE2_EVENT",
+	"GIT_TRACE2_PERF",
+	"GIT_REDIRECT_STDIN",
+	"GIT_REDIRECT_STDOUT",
+	"GIT_REDIRECT_STDERR",
 }
 
 // afProvisionSelectorPairs are the precedence pairs af's provisioning git
@@ -396,11 +434,10 @@ var afProvisionScopedGitNames = []string{
 // uses. EDITOR/VISUAL/PAGER stay out of the pair list: af's provisioning
 // git never spawns an editor or pager (verified — the clone is quiet and
 // non-interactive), so those names keep their agent-facing guard posture
-// unchanged.
-var afProvisionSelectorPairs = [][2]string{
-	{"GIT_SSH_COMMAND", "GIT_SSH"},
-	{"GIT_ASKPASS", "SSH_ASKPASS"},
-}
+// unchanged. The table is the sessionenv-shared one so the agent-server's
+// own scoped git env (afGitScopedEnvironment, #8002 N1) reads the same
+// pairs the preamble installs.
+var afProvisionSelectorPairs = sessionenv.GitTransportSelectorPairs
 
 // trustPathUnpinnedScript prefixes a provisioning script on a
 // credential-carrying session (credential-mount or account) with the env
@@ -425,8 +462,10 @@ var afProvisionSelectorPairs = [][2]string{
 //     whatever indexed pairs the image ships, spelling http.sslVerify=false
 //     for af's credentialed git.
 //   - afProvisionScopedGitNames: the program/directory/proxy selectors
-//     (GIT_EXEC_PATH, GIT_DIR, GIT_WORK_TREE, GIT_PROXY_COMMAND, …) af's
-//     provisioning git must never inherit — UNSET (#8002).
+//     (GIT_EXEC_PATH, GIT_DIR, GIT_WORK_TREE, GIT_PROXY_COMMAND, …) AND
+//     the file-write sinks (every GIT_TRACE*/GIT_TRACE2* path-valued
+//     name, GIT_REDIRECT_*) af's provisioning git must never inherit —
+//     UNSET (#8002, #8012 N2).
 //   - afProvisionSelectorPairs: the SSH-transport and askpass precedence
 //     pairs get af's own defaults — or the operator's claim, with the
 //     unclaimed siblings unset so an image value cannot outrank it
@@ -512,7 +551,8 @@ func (p *dockerProvisioner) trustPathUnpinnedScript(script string) string {
 			continue
 		}
 		for _, name := range pair {
-			clauses = append(clauses, "export "+name+"="+shellQuote(credentialMountSharedProgramEntries[name]))
+			def, _ := sessionenv.GitSelectorDefault(name)
+			clauses = append(clauses, "export "+name+"="+shellQuote(def))
 		}
 	}
 	claimed := p.afGitConfigClaims(forwarded)

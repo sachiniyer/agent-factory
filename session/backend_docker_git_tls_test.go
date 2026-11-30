@@ -171,13 +171,19 @@ func TestAfGitConfigMarkerEmittedOnCredentialPaths(t *testing.T) {
 		"AF_GIT_FORWARDED must not name it — af's git would redirect into the image-controlled home")
 
 	// On the account path — where the XDG forward IS deliverable — claiming
-	// every route name still lifts the lockdown whole.
+	// every route name still lifts the CONFIG lockdown: af's git reads the
+	// operator's files. But the marker -e's now emit unconditionally
+	// (#8002 N1) — AF_GIT_CONFIG is also what scopes the SSH/askpass
+	// selectors af's own git runs, so the all-claimed edge must still
+	// carry it or the agent-server's fetch would exec an image's
+	// GIT_SSH_COMMAND.
 	p = &dockerProvisioner{spec: ProvisionSpec{
 		Account:               sessionenv.Account{Agent: "gemini", Dir: "/acct"},
 		SessionEnvPassthrough: afGitConfigRouteNames,
 	}}
-	require.Empty(t, p.afGitConfigMarkerArgs(p.forwardedEnvNames()),
-		"claiming every route slot lifts the lockdown whole on the account path — no marker")
+	require.Contains(t, strings.Join(p.afGitConfigMarkerArgs(p.forwardedEnvNames()), "\x00"),
+		"AF_GIT_CONFIG=",
+		"claiming every route slot lifts the config lockdown, but the marker still rides for the selector scoping (#8002 N1)")
 
 	// AF_GIT_CONFIG and AF_GIT_FORWARDED are refused to run_args on both
 	// paths — a repo value would aim af's git at a repo file or smuggle

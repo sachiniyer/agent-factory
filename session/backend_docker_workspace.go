@@ -14,13 +14,11 @@ import (
 // is pointed at it through AF_GIT_CONFIG. An af-created file is the only
 // way to guarantee no image- or repo-authored config entry — http.sslVerify,
 // an include.path, a credential helper — reaches a git run carrying af's
-// credential. Skipped when the session carries no credential and when the
-// operator claimed the git-config route (no lockdown, no file).
+// credential. Created on EVERY credential-carrying session — the marker
+// now always names it (#8002 N1), and a claimed global slot simply never
+// reads it. Skipped when the session carries no credential.
 func (p *dockerProvisioner) prepareAfGitConfig() error {
 	if len(p.credentialMounts) == 0 && p.spec.Account.Dir == "" {
-		return nil
-	}
-	if !afGitConfigActive(p.afGitConfigClaims(p.forwardedEnvNames())) {
 		return nil
 	}
 	file := p.afGitConfigFile()
@@ -106,10 +104,12 @@ func (p *dockerProvisioner) cloneWorkspace() error {
 	if err != nil {
 		hint := ""
 		if len(p.credentialMounts) > 0 || p.spec.Account.Dir != "" {
-			// A TLS failure here most often means the clone needed a CA or
-			// git config the lockdown withheld — name the documented
-			// operator channel rather than leaving it to guess (#7891 R5).
-			hint = "; af locks down the clone's TLS trust and git config to af-created files on a credential-carrying session — if it needs a custom CA, proxy, or git config, mount the file with docker.run_args (-v) and forward the name through session_env_passthrough"
+			// A failure here most often means the clone needed a CA, a
+			// transport program, or git config the scoping withheld —
+			// name the env names af scopes (#8012 N5) and the one channel
+			// that actually delivers a value to af's git rather than
+			// leaving it to guess (#7891 R5).
+			hint = "; on a credential-carrying session af's own provisioning git runs with an af-owned environment — GIT_EXEC_PATH, GIT_DIR, GIT_COMMON_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY, GIT_ALTERNATE_OBJECT_DIRECTORIES, GIT_QUARANTINE_PATH and GIT_PROXY_COMMAND are unset, the file sinks GIT_TRACE, GIT_TRACE2, GIT_TRACE_BARE, GIT_TRACE_CURL, GIT_TRACE_CURL_NO_DATA, GIT_TRACE_FSMONITOR, GIT_TRACE_PACKFILE, GIT_TRACE_PACK_ACCESS, GIT_TRACE_PACKET, GIT_TRACE_PERFORMANCE, GIT_TRACE_REFS, GIT_TRACE_SETUP, GIT_TRACE_SHALLOW, GIT_TRACE_WORKING_TREE_ENCODING, GIT_TRACE2_EVENT, GIT_TRACE2_PERF, GIT_REDIRECT_STDIN, GIT_REDIRECT_STDOUT and GIT_REDIRECT_STDERR are unset, GIT_SSH/GIT_SSH_COMMAND are pinned to ssh and GIT_ASKPASS/SSH_ASKPASS to /bin/false, and TLS trust plus git config come only from af-created files — if the clone needs a custom CA, proxy, transport program, or git config, mount the file or socket with docker.run_args (-v) and forward the name through session_env_passthrough"
 		}
 		return fmt.Errorf("backend=docker: cloning %q into the container failed (is git in the image, and the URL reachable from inside the container?%s): %s: %w",
 			p.spec.CloneURL, hint, strings.TrimSpace(string(out)), err)

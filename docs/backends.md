@@ -414,7 +414,28 @@ user's real home and mounts it only if it exists, so:
       no defined or resolved value is safe for — so no provisioning child
       can inherit a defined-empty name an OpenSSL-family TLS stack would
       load as zero roots, or an image's claim that turns verification off
-      for af's credentialed clone and fetch (#7889, #7891). The scripts
+      for af's credentialed clone and fetch (#7889, #7891). The same
+      preamble unsets every env name that would let a repository value
+      choose which program, directory or proxy af's own git uses, or
+      name a file it creates (#8002, #8012 N2): `GIT_EXEC_PATH`, `GIT_DIR`,
+      `GIT_COMMON_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`,
+      `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`,
+      `GIT_QUARANTINE_PATH`, `GIT_PROXY_COMMAND`, every path-valued
+      `GIT_TRACE*`/`GIT_TRACE2*` sink (`GIT_TRACE`, `GIT_TRACE2`,
+      `GIT_TRACE_BARE`, `GIT_TRACE_CURL`, `GIT_TRACE_CURL_NO_DATA`,
+      `GIT_TRACE_FSMONITOR`, `GIT_TRACE_PACKFILE`, `GIT_TRACE_PACK_ACCESS`,
+      `GIT_TRACE_PACKET`, `GIT_TRACE_PERFORMANCE`, `GIT_TRACE_REFS`,
+      `GIT_TRACE_SETUP`, `GIT_TRACE_SHALLOW`,
+      `GIT_TRACE_WORKING_TREE_ENCODING`, `GIT_TRACE2_EVENT`,
+      `GIT_TRACE2_PERF`), and `GIT_REDIRECT_STDIN`/`GIT_REDIRECT_STDOUT`/
+      `GIT_REDIRECT_STDERR` — a repo `-e GIT_TRACE_PACKET=/af-account/x`
+      would otherwise plant a file as the owner of the account mount.
+      It also backstops the SSH-transport/askpass selector pairs
+      (`GIT_SSH`/`GIT_SSH_COMMAND` → `ssh`, `GIT_ASKPASS`/`SSH_ASKPASS`
+      → `/bin/false`) so an image ENV value can never be the program
+      af's clone or restore fetch execs — a member the operator
+      forwarded claims its pair and the unclaimed sibling is unset so
+      no image value outranks it. The scripts
       then point af's OWN git at config files af created and nothing
       else: `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL` at a file af
       creates fresh in the session home (only safe.directory written into
@@ -433,11 +454,18 @@ user's real home and mounts it only if it exists, so:
       admitted by their bare name (the empty value is af's, not the
       image's), and a `GIT_CONFIG_COUNT` whose required pairs did not
       all arrive usable is neutralized empty after the filter, the same
-      pin the container boundary installs. The route-name exemptions are
+      pin the container boundary installs. The agent-server's own git
+      runs the same selector rule the preamble installs — a forwarded
+      selector keeps the operator's value, an unclaimed member is
+      dropped, and an unclaimed pair takes af's `ssh`/`/bin/false`
+      defaults — so the agent-server's own pre-agent `fetch origin`
+      never execs an image's `GIT_SSH_COMMAND` either (#8002 N1), and
+      `GIT_SSH_VARIANT` drops unclaimed beside them. The route-name exemptions are
       per-slot: forwarding `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM`/
       `GIT_CONFIG_NOSYSTEM`/`XDG_CONFIG_HOME` with a host value exempts
-      only that slot — the other slots stay af's, and only claiming every
-      slot lifts the lockdown whole. Two claim details follow from git's
+      only that slot — the other slots stay af's, and claiming every
+      slot lifts the CONFIG lockdown while the marker still rides (it is
+      what scopes the selectors, #8002 N1). Two claim details follow from git's
       own resolution: on the account path an XDG-only claim redirects
       `GIT_CONFIG_GLOBAL` at `$XDG_CONFIG_HOME/git/config` (a
       `GIT_CONFIG_GLOBAL` export replaces the XDG global too, so af's own

@@ -65,15 +65,21 @@ type gitEnvCatalogEntry struct {
 }
 
 // provisioningGitEnvCatalog is git's environment-variable surface for
-// af's in-container provisioning git: every name in git 2.43's
-// ENVIRONMENT VARIABLES section plus the env names the config, transport,
-// askpass, template and ssh docs add that git actually reads (measured
-// against the git 2.43 binary's strings where the doc list was silent).
-// Classifications were grounded in local runs: `env -i`, stub programs
-// leaving marker files, a throwaway repository — never docs alone.
+// af's in-container provisioning git. PLAIN STATEMENT (per the #8012
+// review's N3): this catalog is HAND-MAINTAINED, not enumerated — nothing
+// program-generated ties it to git's own variable list. It was seeded
+// from git 2.43's ENVIRONMENT VARIABLES section plus the env names the
+// config, transport, askpass, template and ssh docs add (doc list
+// cross-checked against the git-core binaries' strings), and a name git
+// adds in a later release is invisible to the equality test until a human
+// files it here with its class. The equality it pins is catalog ↔
+// mechanism, not catalog ↔ git. Classifications were grounded in local
+// runs: `env -i`, stub programs leaving marker files, a throwaway
+// repository — never docs alone.
 var provisioningGitEnvCatalog = map[string]gitEnvCatalogEntry{
 	// --- scoped: a repo value chooses a program, directory or proxy af's
-	// provisioning git uses; unset in the preamble, operator forward exempts.
+	// provisioning git uses, or names a file af's provisioning git
+	// creates or appends; unset in the preamble, operator forward exempts.
 	"GIT_EXEC_PATH":                    {gitEnvScoped, "git resolves every helper (ssh, git-remote-https, git-upload-pack) from this directory first — stub markers fired"},
 	"GIT_DIR":                          {gitEnvScoped, "substitutes the repository dir the restore fetch/checkout open; the substitute's core.sshCommand then execs (stub fired)"},
 	"GIT_COMMON_DIR":                   {gitEnvScoped, "same substitution for the shared git dir (stub fired with -C)"},
@@ -83,6 +89,42 @@ var provisioningGitEnvCatalog = map[string]gitEnvCatalogEntry{
 	"GIT_ALTERNATE_OBJECT_DIRECTORIES": {gitEnvScoped, "extends the object lookup path the same way"},
 	"GIT_QUARANTINE_PATH":              {gitEnvScoped, "fetch honors it as the object staging dir (ref updates blocked)"},
 	"GIT_PROXY_COMMAND":                {gitEnvScoped, "exec'd verbatim as the connect proxy for git:// origins (stub fired)"},
+	// The trace family: every GIT_TRACE*/GIT_TRACE2* sink treats a
+	// non-boolean value as a path and CREATES or APPENDS it — measured on
+	// git 2.43 (`git status` under env -i wrote files for GIT_TRACE,
+	// GIT_TRACE_SETUP, GIT_TRACE_PERFORMANCE, GIT_TRACE_REFS, GIT_TRACE2,
+	// GIT_TRACE2_EVENT and GIT_TRACE2_PERF; GIT_TRACE2_EVENT also accepts
+	// a directory — trace2event-*.jsonl files landed inside — and an
+	// af_unix: socket that exfiltrates ref names). A repo
+	// `-e GIT_TRACE_PACKET=/af-account/CLAUDE.md` plants a file as the
+	// owner of the account mount (8012 review N2). Names that produced no
+	// output for a given command are still path-valued — the file is
+	// created the moment that trace key emits, on the fetch the restore
+	// runs or the packet exchange the clone makes.
+	"GIT_TRACE":                       {gitEnvScoped, "file created on a bare `git status` — path-valued sink (measured)"},
+	"GIT_TRACE2":                      {gitEnvScoped, "file created on a bare `git status` — trace2 normal sink (measured)"},
+	"GIT_TRACE_SETUP":                 {gitEnvScoped, "file created on `git status` (measured)"},
+	"GIT_TRACE_PERFORMANCE":           {gitEnvScoped, "file created on `git status` (measured)"},
+	"GIT_TRACE_REFS":                  {gitEnvScoped, "file created on `git status` (measured); ref updates write more"},
+	"GIT_TRACE_SHALLOW":               {gitEnvScoped, "path-valued — created when a shallow event emits"},
+	"GIT_TRACE_CURL":                  {gitEnvScoped, "path-valued — created when a curl exchange emits"},
+	"GIT_TRACE_CURL_NO_DATA":          {gitEnvScoped, "path-valued — same, headers only"},
+	"GIT_TRACE_PACK_ACCESS":           {gitEnvScoped, "path-valued — created on pack reads"},
+	"GIT_TRACE_PACKET":                {gitEnvScoped, "path-valued — the reviewer's exploit: a packet trace lands every ref the origin carries, names included"},
+	"GIT_TRACE_BARE":                  {gitEnvScoped, "path-valued (in the 2.43 binary's strings) — bare trace lines"},
+	"GIT_TRACE_FSMONITOR":             {gitEnvScoped, "path-valued — fsmonitor events"},
+	"GIT_TRACE_PACKFILE":              {gitEnvScoped, "path-valued — packfile indexing events"},
+	"GIT_TRACE_WORKING_TREE_ENCODING": {gitEnvScoped, "path-valued — working-tree reencode events"},
+	"GIT_TRACE2_EVENT":                {gitEnvScoped, "path- OR dir- OR af_unix-socket-valued — a file was created on `git status`, numbered files inside a directory target (measured)"},
+	"GIT_TRACE2_PERF":                 {gitEnvScoped, "path-valued — file created on `git status` (measured)"},
+	// GIT_REDIRECT_* name stdio files git opens for the children it
+	// spawns — a path it creates wherever a spawn lacks an explicit fd
+	// assignment (measured: the explicit-fd ssh spawn ignored them; the
+	// unset costs nothing and closes every spawn shape af does not
+	// enumerate).
+	"GIT_REDIRECT_STDIN":  {gitEnvScoped, "child-stdin file path — opened where a spawn has no explicit fd"},
+	"GIT_REDIRECT_STDOUT": {gitEnvScoped, "child-stdout file path — created where a spawn has no explicit fd"},
+	"GIT_REDIRECT_STDERR": {gitEnvScoped, "child-stderr file path — created where a spawn has no explicit fd"},
 	// --- backstop: the transport/askpass selectors af's provisioning git
 	// runs with the operator's value or af's default.
 	"GIT_SSH":         {gitEnvBackstop, "SSH transport selector — second precedence"},
@@ -97,6 +139,20 @@ var provisioningGitEnvCatalog = map[string]gitEnvCatalogEntry{
 	"VISUAL":        {gitEnvGuarded, "the agent's tools spawn it as the editor, ahead of EDITOR"},
 	"PAGER":         {gitEnvGuarded, "the agent's git pipes output through it as the pager"},
 	"SSH_AUTH_SOCK": {gitEnvGuarded, "the ssh agent socket af's provisioning transport and the agent's ssh authenticate through"},
+	// The proxy routing class — refused to repo run_args on both docker
+	// paths (the credential-mount routing table and the account path-value
+	// table). A repo-chosen HTTP(S)_PROXY routes af's provisioning fetch
+	// through an attacker endpoint; NOT path-valued — git creates no file
+	// it names — so no preamble unset is needed, the lexical refusal is
+	// the mechanism.
+	"http_proxy":  {gitEnvGuarded, "curl/git read it as the forward proxy for http:// origins — routing class refuses on both paths"},
+	"HTTP_PROXY":  {gitEnvGuarded, "same — routing class refuses on both paths"},
+	"https_proxy": {gitEnvGuarded, "forward proxy for https:// origins — routing class refuses on both paths"},
+	"HTTPS_PROXY": {gitEnvGuarded, "same — routing class refuses on both paths"},
+	"ALL_PROXY":   {gitEnvGuarded, "fallback proxy for any scheme — routing class refuses on both paths"},
+	"all_proxy":   {gitEnvGuarded, "same — routing class refuses on both paths"},
+	"NO_PROXY":    {gitEnvGuarded, "proxy bypass list — routing class refuses on both paths"},
+	"no_proxy":    {gitEnvGuarded, "same — routing class refuses on both paths"},
 	// --- covered: an existing af mechanism already holds it.
 	"GIT_TEMPLATE_DIR":                      {gitEnvCovered, "in TrustStripNames (unset in the preamble), refused to repo run_args, and --template= overrides it on the clone"},
 	"GIT_CONFIG_GLOBAL":                     {gitEnvCovered, "config-route lockdown pins it to the af-owned file; refused to repo run_args"},
@@ -127,13 +183,16 @@ var provisioningGitEnvCatalog = map[string]gitEnvCatalogEntry{
 	// for af's provisioning git; each line says what was measured.
 	"GIT_CONFIG":                        {gitEnvWaived, "git errors `only one config file at a time` rather than redirecting (measured) — DoS only"},
 	"GIT_CEILING_DIRECTORIES":           {gitEnvWaived, "bounds upward .git discovery; cannot redirect the repo git already opened (measured)"},
+	"GIT_DEFAULT_BRANCH":                {gitEnvWaived, "git init's default branch — provisioning clones, never inits"},
+	"XDG_CACHE_HOME":                    {gitEnvWaived, "credential-cache socket directory — read/connect only, and the config-route lockdown does not depend on it"},
+	"COLUMNS":                           {gitEnvWaived, "terminal width hint — display only"},
 	"GIT_DISCOVERY_ACROSS_FILESYSTEM":   {gitEnvWaived, "filesystem-crossing toggle for discovery only — picks no directory"},
 	"GIT_NAMESPACE":                     {gitEnvWaived, "relocates refs under refs/namespaces inside the git dir only (measured)"},
 	"GIT_INDEX_VERSION":                 {gitEnvWaived, "index format selector — no program or path choice"},
 	"GIT_IMPLICIT_WORK_TREE":            {gitEnvWaived, "internal bare-inference flag git sets for children — picks no directory"},
 	"GIT_SHALLOW_FILE":                  {gitEnvWaived, "read-only shallow input; af's full-clone provisioning never writes it"},
 	"GIT_GRAFT_FILE":                    {gitEnvWaived, "read-only graft input; never written"},
-	"GIT_SSH_VARIANT":                   {gitEnvWaived, "argument shape for the same ssh program — not a program choice"},
+	"GIT_SSH_VARIANT":                   {gitEnvWaived, "argument shape for the same ssh program — not a program or file choice; af's pinned ssh makes an image variant a wrong-flags DoS at worst, and the agent-server's scoped env drops it unclaimed beside the selector pairs"},
 	"GIT_EDITOR":                        {gitEnvWaived, "spawned only for message editing; provisioning runs no editing command (zero stub markers)"},
 	"GIT_SEQUENCE_EDITOR":               {gitEnvWaived, "interactive-rebase only (zero stub markers)"},
 	"GIT_PAGER":                         {gitEnvWaived, "paging only; provisioning is non-interactive (zero stub markers)"},
@@ -174,28 +233,17 @@ var provisioningGitEnvCatalog = map[string]gitEnvCatalogEntry{
 	"GIT_ATTR_GLOBAL":                   {gitEnvWaived, "attributes input file — same"},
 	"GIT_ATTR_SYSTEM":                   {gitEnvWaived, "attributes input file — same"},
 	"GIT_ATTR_SOURCE":                   {gitEnvWaived, "attributes tree source — same"},
-	"GIT_TRACE":                         {gitEnvWaived, "trace output target (append-only text; an integrity surface, not a program choice)"},
-	"GIT_TRACE2":                        {gitEnvWaived, "trace output target — same"},
-	"GIT_TRACE_SETUP":                   {gitEnvWaived, "trace output target — same"},
-	"GIT_TRACE_PERFORMANCE":             {gitEnvWaived, "trace output target — same"},
-	"GIT_TRACE_PACK_ACCESS":             {gitEnvWaived, "trace output target — same"},
-	"GIT_TRACE_PACKET":                  {gitEnvWaived, "trace output target — same"},
-	"GIT_TRACE_REDACT":                  {gitEnvWaived, "trace redaction toggle"},
-	"GIT_TRACE_REFS":                    {gitEnvWaived, "trace output target — same"},
-	"GIT_TRACE_SHALLOW":                 {gitEnvWaived, "trace output target — same"},
-	"GIT_TRACE_CURL":                    {gitEnvWaived, "trace output target — same"},
-	"GIT_TRACE_CURL_NO_DATA":            {gitEnvWaived, "trace verbosity toggle"},
-	"GIT_TRACE2_EVENT":                  {gitEnvWaived, "trace output target — same"},
-	"GIT_TRACE2_PERF":                   {gitEnvWaived, "trace output target — same"},
-	"GIT_TRACE2_PARENT_NAME":            {gitEnvWaived, "set BY git for children"},
-	"GIT_TRACE2_PARENT_SID":             {gitEnvWaived, "set BY git for children"},
+	"GIT_TRACE_REDACT":                  {gitEnvWaived, "trace redaction toggle — filters trace content, names no path"},
+	"GIT_TRACE2_PARENT_NAME":            {gitEnvWaived, "set BY git for children — trace parent identity, names no path"},
+	"GIT_TRACE2_PARENT_SID":             {gitEnvWaived, "set BY git for children — same"},
 	"GIT_TRACE2_BRIEF":                  {gitEnvWaived, "trace verbosity toggle"},
+	"GIT_TRACE2_EVENT_BRIEF":            {gitEnvWaived, "trace verbosity toggle"},
+	"GIT_TRACE2_EVENT_NESTING":          {gitEnvWaived, "trace nesting-depth knob"},
+	"GIT_TRACE2_PERF_BRIEF":             {gitEnvWaived, "trace verbosity toggle"},
+	"GIT_TRACE2_MAX_FILES":              {gitEnvWaived, "trace file-count cap for an already-scoped dir sink"},
 	"GIT_TRACE2_CONFIG_PARAMS":          {gitEnvWaived, "trace filter list"},
 	"GIT_TRACE2_ENV_VARS":               {gitEnvWaived, "trace filter list"},
 	"GIT_TRACE2_DST_DEBUG":              {gitEnvWaived, "trace debug toggle"},
-	"GIT_REDIRECT_STDIN":                {gitEnvWaived, "stdio redirect for a spawned child — only reachable where git already spawns one"},
-	"GIT_REDIRECT_STDOUT":               {gitEnvWaived, "stdio redirect — same"},
-	"GIT_REDIRECT_STDERR":               {gitEnvWaived, "stdio redirect — same"},
 	"GIT_FLUSH":                         {gitEnvWaived, "flush toggle"},
 	"GIT_PROGRESS_DELAY":                {gitEnvWaived, "progress display delay"},
 	"GIT_PRINT_SHA1_ELLIPSIS":           {gitEnvWaived, "display toggle"},
@@ -334,6 +382,19 @@ func TestProvisioningGitEnvCatalogMatchesMechanism(t *testing.T) {
 		require.Truef(t, ok, "%s must classify through a prefix family", name)
 		require.Equalf(t, wantClass, entry.class, "%s classified %d", name, entry.class)
 	}
+	// The selector defaults must be ONE table across the three places a
+	// default is emitted — the preamble export, the agent-server's scoped
+	// env pin (sessionenv.GitSelectorDefault), and the credential-mount
+	// boundary's re-assert (credentialMountSharedProgramEntries) — or an
+	// af default drift would pin different programs at different hops.
+	for _, pair := range afProvisionSelectorPairs {
+		for _, name := range pair {
+			def, ok := sessionenv.GitSelectorDefault(name)
+			require.Truef(t, ok, "%s must have a shared selector default", name)
+			require.Equal(t, credentialMountSharedProgramEntries[name], def,
+				"%s's pinned default must match the credential-mount re-assert", name)
+		}
+	}
 	// Every catalog entry needs a classification note.
 	for name, entry := range provisioningGitEnvCatalog {
 		require.NotEqualf(t, 0, len(entry.note), "%s needs a classification note", name)
@@ -356,7 +417,7 @@ func TestProvisionPreambleUnsetsRepoChosenGitNames(t *testing.T) {
 	for shape, p := range provisioners {
 		got := p.trustPathUnpinnedScript("git clone https://example.invalid/r.git")
 		for _, name := range catalogClassNames(gitEnvScoped) {
-			require.Containsf(t, got, "unset "+name,
+			require.Containsf(t, got, "unset "+name+";",
 				"%s: %s must be unset for af's own provisioning git: %q", shape, name, got)
 		}
 	}
@@ -377,7 +438,7 @@ func TestProvisionPreambleUnsetsRepoChosenGitNames(t *testing.T) {
 				}},
 			} {
 				got := p.trustPathUnpinnedScript("true")
-				require.NotContainsf(t, got, "unset "+name,
+				require.NotContainsf(t, got, "unset "+name+";",
 					"%s: a host-valued %s forward is the operator's claim — it must not be unset", shape, name)
 			}
 		})
@@ -444,6 +505,32 @@ func TestProvisionPreambleBackstopsTransportAndAskpass(t *testing.T) {
 	require.NotContains(t, got, "unset GIT_SSH_COMMAND")
 	require.Contains(t, got, "unset GIT_SSH;")
 
+	// The ASKPASS pair mirrors the ssh pair arm-for-arm (M2c — a mutation
+	// that drops the forwarded-sibling unset only for this pair must turn
+	// red): forwarded SSH_ASKPASS unsets the higher-precedence GIT_ASKPASS.
+	t.Setenv("SSH_ASKPASS", "/operator/askpass")
+	p = &dockerProvisioner{spec: ProvisionSpec{
+		Account:               sessionenv.Account{Agent: "codex", Name: "work", Dir: "/af-account"},
+		SessionEnvPassthrough: []string{"SSH_ASKPASS"},
+	}}
+	got = p.trustPathUnpinnedScript("true")
+	require.NotContains(t, got, "export SSH_ASKPASS=",
+		"the forwarded SSH_ASKPASS is the operator's claim — af must not export its own")
+	require.NotContains(t, got, "unset SSH_ASKPASS;",
+		"the forwarded SSH_ASKPASS is the operator's claim — it must not be unset either")
+	require.Contains(t, got, "unset GIT_ASKPASS;",
+		"the unforwarded higher-precedence sibling must be unset so an image value cannot outrank the claim")
+
+	t.Setenv("GIT_ASKPASS", "/operator/askpass --flag")
+	p = &dockerProvisioner{spec: ProvisionSpec{
+		Account:               sessionenv.Account{Agent: "codex", Name: "work", Dir: "/af-account"},
+		SessionEnvPassthrough: []string{"GIT_ASKPASS"},
+	}}
+	got = p.trustPathUnpinnedScript("true")
+	require.NotContains(t, got, "export GIT_ASKPASS=")
+	require.NotContains(t, got, "unset GIT_ASKPASS;")
+	require.Contains(t, got, "unset SSH_ASKPASS;")
+
 	// On credential-mount the twin forwarding reseats the unforwarded
 	// sibling to the operator's value in ITS grammar, so BOTH names are
 	// claimed and the preamble emits neither unset nor export.
@@ -468,6 +555,17 @@ func TestProvisionPreambleBackstopsTransportAndAskpass(t *testing.T) {
 // (the account bind the fixture installed) so the configured-mounts check
 // passes and provisioning reaches the exec steps.
 func provisionDockerAccountCapturingExecs(t *testing.T, program string, passthrough []string) (execScripts []string) {
+	t.Helper()
+	return provisionDockerAccountCapturingExecsSpec(t, program, passthrough, "")
+}
+
+// provisionDockerAccountCapturingExecsSpec is
+// provisionDockerAccountCapturingExecs with a ProvisionSpec driver:
+// RestoreBranch non-empty makes it a RESTORE provision so the
+// checkout/fetch/reset execs are captured beside the clone (the M5 arm of
+// the 8012 review's N3 — a preamble bypass on the restore path must turn
+// this test red).
+func provisionDockerAccountCapturingExecsSpec(t *testing.T, program string, passthrough []string, restoreBranch string) (execScripts []string) {
 	t.Helper()
 	f := newDockerAccountFixture(t, "", program, nil)
 	inspectJSON := `[{"Mounts":[{"Type":"bind","Source":` + fmt.Sprintf("%q", f.accountDir) +
@@ -507,6 +605,21 @@ func provisionDockerAccountCapturingExecs(t *testing.T, program string, passthro
 			return fakeLocalDockerResponse(args)
 		}
 	}))
+	if restoreBranch != "" {
+		_, err := (dockerRuntime{}).Provision(ProvisionSpec{
+			RepoRoot:              f.repo,
+			Title:                 "af-account-restore-capture",
+			Program:               program,
+			CloneURL:              "https://example.invalid/o/r.git",
+			RestoreBranch:         restoreBranch,
+			SessionEnvPassthrough: passthrough,
+			Account:               sessionenv.Account{Agent: program, Name: "work", Dir: f.accountDir},
+		})
+		if err != nil {
+			t.Logf("Provision (restore): %v", err)
+		}
+		return execScripts
+	}
 	_, err := createDockerAccountSession(f, program, passthrough)
 	if err != nil {
 		t.Logf("createDockerAccountSession: %v", err)
@@ -516,34 +629,170 @@ func provisionDockerAccountCapturingExecs(t *testing.T, program string, passthro
 
 // TestProvisionScopedNamesReachRealExecs proves the scoping lands on the
 // actual provisioning execs af issues — not just the function's output —
-// on BOTH credential-carrying docker paths: every captured exec script the
-// clone runs under must carry the unsets and the backstop exports ahead of
-// the command.
+// on BOTH credential-carrying docker paths and on EVERY exec that runs
+// git, fresh-create and RESTORE alike (the 8012 review's N3/M5+M5b: a
+// preamble bypass on the restore fetch or the identity config must turn
+// this red, and only checking the clone missed them). Every git-carrying
+// script goes through execSessionSh → trustPathUnpinnedScript, so each
+// one must carry the full unsets and the backstop exports ahead of its
+// command.
 func TestProvisionScopedNamesReachRealExecs(t *testing.T) {
-	for _, scripts := range [][]string{
-		provisionDockerCapturingExecs(t, tmux.ProgramGemini, nil),
-		provisionDockerAccountCapturingExecs(t, "codex", nil),
-	} {
-		require.NotEmpty(t, scripts, "no docker exec argv was captured")
-		var clone string
-		for _, script := range scripts {
-			if strings.Contains(script, " clone ") {
-				clone = script
-			}
-		}
-		require.NotEmpty(t, clone, "the clone exec argv was not captured")
+	gitExec := func(script string) bool {
+		// The provisioning scripts that run git: the trust and identity
+		// `git config` writes, the clone, the credential-helper persist,
+		// and the restore's checkout/fetch/reset — each a `git` or
+		// `git -C` invocation inside the script body.
+		return strings.Contains(script, " git ") || strings.Contains(script, " git-") ||
+			strings.Contains(script, "; git ")
+	}
+	assertPreamble := func(t *testing.T, script string) {
 		for _, name := range catalogClassNames(gitEnvScoped) {
-			require.Containsf(t, clone, "unset "+name,
-				"the real provisioning exec must unset %s before the clone", name)
+			require.Containsf(t, script, "unset "+name+";",
+				"every git-running provisioning exec must unset %s before its command: %q", name, script)
 		}
 		for name, def := range map[string]string{
 			"GIT_SSH_COMMAND": "ssh", "GIT_SSH": "ssh",
 			"GIT_ASKPASS": "/bin/false", "SSH_ASKPASS": "/bin/false",
 		} {
-			require.Containsf(t, clone, "export "+name+"="+shellQuote(def),
-				"the real provisioning exec must pin %s to af's default before the clone", name)
+			require.Containsf(t, script, "export "+name+"="+shellQuote(def),
+				"every git-running provisioning exec must pin %s to af's default: %q", name, script)
 		}
 	}
+	for _, tt := range []struct {
+		scripts      []string
+		restoreShape bool
+	}{
+		{provisionDockerCapturingExecs(t, tmux.ProgramGemini, nil), false},
+		{provisionDockerAccountCapturingExecs(t, "codex", nil), false},
+		// The RESTORE arm: the spec-driven capture carries RestoreBranch,
+		// so the checkout --detach, refspec fetch and reset --hard execs
+		// are captured beside the clone — the exact GIT_DIR exploit path
+		// the M5 mutation opens.
+		{provisionDockerAccountCapturingExecsSpec(t, "codex", nil, "af-restore-branch"), true},
+	} {
+		scripts := tt.scripts
+		require.NotEmpty(t, scripts, "no docker exec argv was captured")
+		var gitExecs []string
+		for _, script := range scripts {
+			if gitExec(script) {
+				gitExecs = append(gitExecs, script)
+			}
+		}
+		require.NotEmpty(t, gitExecs, "no git-running provisioning exec was captured: %v", scripts)
+		var sawClone, sawConfig, sawRestore bool
+		for _, script := range gitExecs {
+			if strings.Contains(script, " clone ") {
+				sawClone = true
+			}
+			if strings.Contains(script, "git config") || strings.Contains(script, "config --") {
+				sawConfig = true
+			}
+			if strings.Contains(script, "checkout") || strings.Contains(script, " fetch ") {
+				sawRestore = true
+			}
+			assertPreamble(t, script)
+		}
+		require.True(t, sawClone, "the clone exec argv was not captured: %v", gitExecs)
+		require.True(t, sawConfig, "no git config exec was captured (trust/identity/persist): %v", gitExecs)
+		if tt.restoreShape {
+			require.True(t, sawRestore,
+				"the restore checkout/fetch/reset exec was not captured — the M5 arm is unarmed: %v", gitExecs)
+		}
+	}
+}
+
+// TestAfGitMarkersReachAgentServerOnAllClaimedEdge pins the marker half of
+// the #8012 review's N1: the operator who forwards EVERY git-config route
+// name lifts the config lockdown — but the marker must still reach the
+// agent-server, because afGitScopedEnvironment is also what scopes the
+// SSH/askpass selectors af's own git runs. Previously the marker was
+// emitted only while a route slot stayed unclaimed, so the all-claimed
+// edge left the agent-server's `git fetch origin` reading the image's
+// GIT_SSH_COMMAND verbatim.
+func TestAfGitMarkersReachAgentServerOnAllClaimedEdge(t *testing.T) {
+	allRoutes := []string{"GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "XDG_CONFIG_HOME"}
+	for _, envName := range allRoutes {
+		t.Setenv(envName, "/operator/"+strings.ToLower(envName))
+	}
+	// Both credential-carrying shapes emit the marker -e even when every
+	// route slot is claimed.
+	for shape, p := range map[string]*dockerProvisioner{
+		"credential-mount": {
+			credentialMounts: []string{"mount"},
+			spec:             ProvisionSpec{SessionEnvPassthrough: allRoutes},
+		},
+		"account": {
+			spec: ProvisionSpec{
+				SessionEnvPassthrough: allRoutes,
+				Account:               sessionenv.Account{Agent: "codex", Name: "work", Dir: "/af-account"},
+			},
+		},
+	} {
+		args := p.afGitConfigMarkerArgs(p.forwardedEnvNames())
+		joined := strings.Join(args, "\x00")
+		require.Containsf(t, joined, "AF_GIT_CONFIG=",
+			"%s: the all-claimed edge must still carry the lockdown marker so the agent-server's git scopes the selectors", shape)
+		require.Containsf(t, joined, "AF_GIT_FORWARDED=",
+			"%s: the forwarded set must reach the agent-server's git", shape)
+	}
+
+	// And the agent-server command admits the marker names through its
+	// extras — never --session-env — on the same edge, or the -e values
+	// die at the filter and the selectors go unscoped.
+	p := &dockerProvisioner{
+		credentialMounts: []string{"mount"},
+		spec: ProvisionSpec{
+			Title:                 "all-claimed",
+			Program:               tmux.ProgramCodex,
+			SessionEnvPassthrough: allRoutes,
+		},
+		program: tmux.ProgramCodex,
+	}
+	cmd, err := p.agentServerCommand()
+	require.NoError(t, err)
+	for _, name := range []string{"AF_GIT_CONFIG", "AF_GIT_FORWARDED"} {
+		require.Containsf(t, cmd, name,
+			"the agent-server env must admit %s on the all-claimed edge: %s", name, cmd)
+		require.NotContainsf(t, cmd, "--session-env "+name,
+			"%s must never be a pane-visible session env name: %s", name, cmd)
+	}
+}
+
+// TestCloneFailureHintNamesScopedEnvAndRemedy pins #8012 N5: when af's own
+// provisioning clone fails on a credential-carrying session, the error a
+// user reads must name the env names af scopes — with a remedy that
+// actually delivers the name to af's git (session_env_passthrough, the
+// only channel the preamble and the scoped env both honour).
+func TestCloneFailureHintNamesScopedEnvAndRemedy(t *testing.T) {
+	// The hint text is composed in cloneWorkspace; a failing clone exec
+	// surfaces it in the wrapped error the user reads.
+	t.Cleanup(SetDockerExecForTest(func(_ context.Context, _ []string, args ...string) ([]byte, error) {
+		return []byte("clone: could not resolve host\n"), fmt.Errorf("exit status 128")
+	}))
+	p := &dockerProvisioner{
+		containerID: dockerCreatedID,
+		spec: ProvisionSpec{
+			Account:  sessionenv.Account{Agent: "codex", Name: "work", Dir: "/af-account"},
+			CloneURL: "https://example.invalid/o/r.git",
+		},
+	}
+	err := p.cloneWorkspace()
+	require.Error(t, err, "the stubbed clone exec must fail")
+	// The hint names every scoped env name — a user whose clone broke on
+	// a withheld name finds it by grepping the error — plus the selector
+	// defaults af pins.
+	for _, name := range afProvisionScopedGitNames {
+		require.Containsf(t, err.Error(), name,
+			"the clone-failure hint must name %s so the user knows af scoped it", name)
+	}
+	for _, pair := range sessionenv.GitTransportSelectorPairs {
+		for _, name := range pair {
+			require.Containsf(t, err.Error(), name,
+				"the clone-failure hint must name %s so the user knows af pinned it", name)
+		}
+	}
+	require.Contains(t, err.Error(), "session_env_passthrough",
+		"the hint's remedy must name the only channel that reaches af's git")
 }
 
 // TestRefusalBecauseNamesOwnConsumer pins property 3 on BOTH guards: a
@@ -559,14 +808,21 @@ func TestRefusalBecauseNamesOwnConsumer(t *testing.T) {
 		name      string
 		want      []string // substrings the honest because must carry
 		forbidden []string // the old blanket claims it must not repeat
+		// accountForbidden applies only on the account path (#8012 N4):
+		// the editor/pager consumer — the agent's own tools — runs AFTER
+		// any agent-side env filter, so "before any agent-side env filter
+		// exists" is false for them on the account path (true for the
+		// transport/askpass selectors, which af's provisioning git and the
+		// agent-server's pre-filter git also read).
+		accountForbidden []string
 	}{
-		{"GIT_SSH", []string{"SSH transport"}, []string{"askpass"}},
-		{"GIT_SSH_COMMAND", []string{"SSH transport"}, []string{"askpass"}},
-		{"GIT_ASKPASS", []string{"askpass"}, nil},
-		{"SSH_ASKPASS", []string{"askpass"}, nil},
-		{"EDITOR", []string{"editor"}, []string{"transport", "askpass"}},
-		{"VISUAL", []string{"editor"}, []string{"transport", "askpass"}},
-		{"PAGER", []string{"pager"}, []string{"transport", "askpass", "editor"}},
+		{"GIT_SSH", []string{"SSH transport"}, []string{"askpass"}, nil},
+		{"GIT_SSH_COMMAND", []string{"SSH transport"}, []string{"askpass"}, nil},
+		{"GIT_ASKPASS", []string{"askpass"}, nil, nil},
+		{"SSH_ASKPASS", []string{"askpass"}, nil, nil},
+		{"EDITOR", []string{"editor"}, []string{"transport", "askpass"}, []string{"before any agent-side env filter"}},
+		{"VISUAL", []string{"editor"}, []string{"transport", "askpass"}, []string{"before any agent-side env filter"}},
+		{"PAGER", []string{"pager"}, []string{"transport", "askpass", "editor"}, []string{"before any agent-side env filter"}},
 	} {
 		for path, reasonOf := range map[string]func(string) (string, bool){
 			"account":          func(name string) (string, bool) { return accountDockerProgramChoiceReason(name) },
@@ -578,7 +834,11 @@ func TestRefusalBecauseNamesOwnConsumer(t *testing.T) {
 				require.Containsf(t, reason, want,
 					"%s: %s's because-clause must name its own consumer — %q", path, tt.name, reason)
 			}
-			for _, bad := range tt.forbidden {
+			forbidden := tt.forbidden
+			if path == "account" {
+				forbidden = append(forbidden, tt.accountForbidden...)
+			}
+			for _, bad := range forbidden {
 				require.NotContainsf(t, reason, bad,
 					"%s: %s's because-clause names the wrong consumer — %q", path, tt.name, reason)
 			}
@@ -590,10 +850,13 @@ func TestRefusalBecauseNamesOwnConsumer(t *testing.T) {
 		want      []string
 		forbidden []string
 	}{
-		{"GH_TOKEN", []string{"credential helper"}, nil},
-		{"GITHUB_TOKEN", []string{"credential helper"}, nil},
-		{"GH_ENTERPRISE_TOKEN", []string{"credential helper"}, nil},
-		{"GITHUB_ENTERPRISE_TOKEN", []string{"credential helper"}, nil},
+		{"GH_TOKEN", []string{"credential helper", "github.com"}, nil},
+		{"GITHUB_TOKEN", []string{"credential helper", "github.com"}, nil},
+		// #8012 N4: the enterprise tokens feed the helper scoped to the
+		// GH_HOST-configured enterprise host (github_env_auth.go), NOT the
+		// github.com helper — the clause must name the real consumer.
+		{"GH_ENTERPRISE_TOKEN", []string{"credential helper", "GH_HOST"}, []string{"github.com"}},
+		{"GITHUB_ENTERPRISE_TOKEN", []string{"credential helper", "GH_HOST"}, []string{"github.com"}},
 		{"SSH_AUTH_SOCK", []string{"ssh-agent"}, nil},
 		{"SSH_AGENT_PID", []string{"ssh-agent"}, []string{"provisioning git"}},
 		{"GPG_AGENT_INFO", []string{"gpg"}, []string{"provisioning git"}},
