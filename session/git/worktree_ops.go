@@ -609,6 +609,19 @@ func (r *cleanupRun) prune() {
 // registered reports whether git still lists the worktree. The bool is only
 // meaningful when ok is true; a timed-out probe reports ok=false AND marks the run
 // unknown via run.git, so no caller can mistake "could not ask" for "not there".
+//
+// A listing miss is NOT a settled "not registered": the comparison resolves the
+// record's stored spelling through symlinks at cleanup time while git froze the
+// registration spelling at `worktree add` time, and a symlinked-ancestor retarget
+// can make the two spellings resolve differently even though `git worktree list`
+// still lists the worktree (now prunable). distinguishListingMiss arbitrates the
+// miss via the occupant's frozen backpointer: a binding or binding-to-this-origin
+// mismatch (the retarget case) latches r.unknown so prune, branch -D and
+// removeDir all refuse — preserving the directory, the registration, the branch
+// and the session record — while an absent admin leaf with no same-basename
+// listing entry (#802) authorizes the removal fallback as before. Without this,
+// a fabricated negative authorized unbounded os.RemoveAll of a live worktree git
+// still owned.
 func (r *cleanupRun) registered() (yes bool, ok bool) {
 	output, err := r.git("worktree", "list", "--porcelain", "-z")
 	if err != nil {
@@ -620,13 +633,29 @@ func (r *cleanupRun) registered() (yes bool, ok bool) {
 		// (#3423). Latching r.unknown is what makes shouldRemoveWorktreeDir refuse
 		// outright instead of falling through to the "validation failed" string
 		// gate — the same move requireRegisteredBranchMatch already makes when its
-		// sibling parser cannot read an entry (#3278 review).
+		// sibling parser cannot read an entry (#3278 review). A resolution error
+		// the old ResolveForCompare swallowed (#7286/#7295) surfaces here now too:
+		// worktreeListed returns it instead of a guessed lexical miss.
 		r.unknown = true
 		r.errs = append(r.errs, fmt.Errorf(
 			"cannot read the worktree listing for %s: %w", r.g.worktreePath, parseErr))
 		return false, false
 	}
-	return listed, true
+	if listed {
+		return true, true
+	}
+	// Listing miss: distinguish a genuine deregistration (#802) from a fabricated
+	// negative caused by a symlinked-ancestor retarget or an asymmetric
+	// resolution failure. distinguishListingMiss runs the occupant's frozen
+	// backpointer proof and returns nil only for a genuine deregistration; any
+	// other outcome latches r.unknown so the directory, the prunable
+	// registration, the branch and the session record all survive.
+	if missErr := distinguishListingMiss(output, r.g.worktreePath, r.g.repoPath); missErr != nil {
+		r.unknown = true
+		r.errs = append(r.errs, missErr)
+		return false, false
+	}
+	return false, true
 }
 
 // state derives the run's outcome. Settled ONLY if nothing tripped a deadline.
