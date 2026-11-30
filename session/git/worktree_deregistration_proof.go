@@ -261,6 +261,7 @@ func followRepoCommonDir(gitdir string) (string, error) {
 	if !filepath.IsAbs(target) {
 		target = filepath.Join(gitdir, target)
 	}
+	target = filepath.Clean(target)
 	info, err := os.Stat(target)
 	if err != nil {
 		return "", metadataRootUnidentified(
@@ -271,7 +272,29 @@ func followRepoCommonDir(gitdir string) (string, error) {
 			fmt.Sprintf("commondir target %s is not a directory", target),
 			errors.New("commondir target is not a directory"))
 	}
-	return filepath.Clean(target), nil
+	// A commondir identifies the root only when it is one git actually writes:
+	// inside <common>/worktrees/<name>, pointing back at <common>. Both halves
+	// are required — anything that can rewrite git's admin files can plant a
+	// redirect at ANOTHER repository's common dir, whose absent worktrees/
+	// then reads vacuously complete while the real registry's leaves are still
+	// live (#8003's post-#8015 item 1), or chain it through a target that is
+	// itself an admin dir.
+	resolvedGitdir := pathutil.ResolveForCompare(gitdir)
+	resolvedTarget := pathutil.ResolveForCompare(target)
+	if filepath.Dir(resolvedGitdir) != filepath.Join(resolvedTarget, "worktrees") {
+		return "", metadataRootUnidentified(
+			fmt.Sprintf("commondir %s names %s, which does not own the redirecting gitdir %s under its worktrees/", commondirPath, target, gitdir),
+			errors.New("commondir target does not own the redirecting gitdir"))
+	}
+	if _, err := os.Lstat(filepath.Join(resolvedTarget, "commondir")); err == nil {
+		return "", metadataRootUnidentified(
+			fmt.Sprintf("commondir target %s carries a commondir of its own — a chained redirect, not a common dir", target),
+			errors.New("chained commondir redirect"))
+	} else if !os.IsNotExist(err) {
+		return "", metadataRootUnidentified(
+			fmt.Sprintf("commondir target %s could not be checked for a redirect of its own", target), err)
+	}
+	return resolvedTarget, nil
 }
 
 // requireCompleteAbsenceProof finishes the miss arbitration for an occupant
