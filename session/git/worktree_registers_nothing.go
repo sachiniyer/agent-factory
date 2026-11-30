@@ -316,14 +316,53 @@ func registrationMetadataRemainsError(repoRoot string, blockers []registrationMe
 
 // rootIsBareMetadata reports whether the root is shown to be PURE repository
 // metadata — every member of a bare layout (HEAD, config, objects/, refs/)
-// present with the right shape — so that suggesting the whole directory's
-// removal could destroy nothing a project kept there (#8003 M4). A failed
-// observation is not "bare": when the layout cannot be read, the whole-
-// directory suggestion is withheld and only the entry-level remedy stands.
+// present with the right shape AND no other name beside it (#8003 M4). The
+// shape check alone cannot earn the whole-directory suggestion: a project
+// directory carrying HEAD/config/objects/refs alongside its sources reads as
+// bare-shaped while holding files a removal would destroy. Only a root whose
+// contents are exclusively git's admin names gets it. A failed observation is
+// not "bare": the whole-directory suggestion is withheld and only the
+// entry-level remedy stands.
 func rootIsBareMetadata(repoRoot string) bool {
-	bare, err := BoundedFSOp("checking whether "+repoRoot+" is pure repository metadata",
-		func() (bool, error) { return bareMetadataLayout(repoRoot, os.Stat) })
-	return err == nil && bare
+	pure, err := BoundedFSOp("checking whether "+repoRoot+" is pure repository metadata",
+		func() (bool, error) {
+			bare, err := bareMetadataLayout(repoRoot, os.Stat)
+			if err != nil || !bare {
+				return false, err
+			}
+			entries, err := os.ReadDir(repoRoot)
+			if err != nil {
+				return false, err
+			}
+			for _, e := range entries {
+				if !bareMetadataNames[e.Name()] {
+					return false, nil
+				}
+			}
+			return true, nil
+		})
+	return err == nil && pure
+}
+
+// bareMetadataNames is every top-level name a bare repository's metadata may
+// legitimately carry: the layout members plus the admin entries git writes
+// and reads itself (hooks/, info/, packed-refs, branches/, logs/, the
+// worktree registry, the commondir/gitdir links, shallow, and the transient
+// state files and dirs). Anything else at the root is not shown to be
+// repository metadata, so a directory containing it never earns the
+// whole-directory suggestion.
+var bareMetadataNames = map[string]bool{
+	"HEAD": true, "config": true, "description": true,
+	"hooks": true, "info": true, "objects": true, "refs": true,
+	"packed-refs": true, "branches": true, "logs": true,
+	"worktrees": true, "commondir": true, "gitdir": true, "shallow": true,
+	"index": true, "modules": true,
+	"FETCH_HEAD": true, "ORIG_HEAD": true, "MERGE_HEAD": true,
+	"CHERRY_PICK_HEAD": true, "REVERT_HEAD": true, "BISECT_LOG": true,
+	"MERGE_MSG": true, "MERGE_MODE": true, "MERGE_RR": true,
+	"SQUASH_MSG": true, "COMMIT_EDITMSG": true, "AUTO_MERGE": true,
+	"rebase-merge": true, "rebase-apply": true, "sequencer": true,
+	"rr-cache": true, "bisect": true,
 }
 
 // moveAsideDestination names the set-aside target the way out suggests. It is

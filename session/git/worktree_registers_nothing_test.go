@@ -194,6 +194,27 @@ func TestRemoveWorktreeDir_RefusalWayOutPinsTheRemedy(t *testing.T) {
 			"a root shown to be pure repository metadata may offer the whole-directory way out")
 	})
 
+	t.Run("project file beside bare members drops the suggestion", func(t *testing.T) {
+		sandboxHome(t)
+		root, worktreePath, _ := deGittedRootFixture(t, func(root string) {
+			// Codex's repro: the bare layout's four members in the right
+			// shapes plus a project file — bare-SHAPED but not pure
+			// metadata, so the whole-directory suggestion would destroy
+			// what the file holds.
+			require.NoError(t, os.WriteFile(filepath.Join(root, "HEAD"), []byte("project file\n"), 0o644))
+			require.NoError(t, os.WriteFile(filepath.Join(root, "config"), []byte("[core]\nbare = false\n"), 0o644))
+			require.NoError(t, os.MkdirAll(filepath.Join(root, "objects"), 0o755))
+			require.NoError(t, os.MkdirAll(filepath.Join(root, "refs"), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(root, "main.go"), []byte("package main\n"), 0o644))
+		})
+		requireRevParseRefuses(t, root)
+
+		_, err := RemoveWorktreeDir(root, worktreePath)
+		require.ErrorIs(t, err, ErrWorktreeStillRegistered)
+		assert.NotContains(t, err.Error(), "the whole directory",
+			"non-metadata content beside the bare members means the root is not shown to be pure")
+	})
+
 	t.Run("uninspectable entry gets fix-access and no not-a-repository claim", func(t *testing.T) {
 		if os.Geteuid() == 0 {
 			t.Skip("chmod-based unreadability is bypassed by root")
