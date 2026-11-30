@@ -760,6 +760,11 @@ func parseGitdirPointerLine(label, pointerPath, baseDir, line string) (string, e
 	// refuses: it must never be resolved into a leaf af then proves gone.
 	target, ok := strings.CutPrefix(line, "gitdir: ")
 	if !ok {
+		if strings.HasPrefix(line, "gitdir:") {
+			return "", worktreeIdentityMismatchf(
+				"%s %s carries a 'gitdir:' line with no space after the colon, which git rejects as an invalid gitfile",
+				label, pointerPath)
+		}
 		return "", worktreeIdentityMismatchf("%s %s does not begin with a gitdir line", label, pointerPath)
 	}
 	// git's trim: while (len && (buf[len-1]=='\n'||buf[len-1]=='\r')) len--.
