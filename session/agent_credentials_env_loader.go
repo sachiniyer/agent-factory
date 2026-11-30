@@ -195,9 +195,11 @@ func credentialMountLoaderReason(name string) (string, bool) {
 // sharedProgramEntryGroup is which consumer subgroup a refused
 // program-entry name belongs to — the account path picks its
 // because-clause consequence by subgroup (#8012 N4): the transport and
-// askpass selectors are also read by af's own git before any agent-side
-// env filter exists, while the editor/pager consumer — the agent's own
-// tooling — runs only after it.
+// askpass selectors are read by the agent's own git, while the
+// editor/pager consumer is the agent's own tooling — af's own
+// provisioning git no longer counts on either path, since the env -i
+// wall lets it see only the pinned default or the operator's forward
+// (#8017 N10).
 type sharedProgramEntryGroup int
 
 const (
@@ -234,9 +236,9 @@ func sharedProgramEntryReason(name, consequence string) (string, bool) {
 	var consumer string
 	switch name {
 	case "GIT_SSH", "GIT_SSH_COMMAND":
-		consumer = "the SSH transport program git execs for scp-style origins — af's own provisioning clone and restore fetch run it, and the agent's own git reads the same names"
+		consumer = "the SSH transport program git execs for scp-style origins — the agent's own git runs it, while af's own provisioning git sees only the pinned default or the operator's forward"
 	case "GIT_ASKPASS", "SSH_ASKPASS":
-		consumer = "the askpass program git spawns for a credential prompt — af's own provisioning clone consults it when the env token is absent, and the agent's own git reads the same names"
+		consumer = "the askpass program git spawns for a credential prompt — the agent's own git runs it, while af's own provisioning git sees only the pinned default or the operator's forward"
 	case "EDITOR", "VISUAL":
 		consumer = "the editor the agent's own tools and git spawn — af's own provisioning git never opens one"
 	case "PAGER":

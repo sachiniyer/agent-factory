@@ -184,13 +184,6 @@ func TrustStripName(name string) bool {
 	return ok
 }
 
-// TrustPathSibling returns the sibling name whose forwarded claim keeps a
-// path pin defined-empty, and whether the pair applies.
-func TrustPathSibling(name string) (string, bool) {
-	sibling, ok := trustPathSiblingPairs[name]
-	return sibling, ok
-}
-
 // TrustPathPinNames returns the sorted trust-path pin names — the names af's
 // in-container provisioning execs unset so every process af starts sees them
 // unset-or-resolved, never defined-empty.

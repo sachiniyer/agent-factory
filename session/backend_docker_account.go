@@ -419,15 +419,16 @@ func validateAccountDockerRunArgs(args []string, agent string, passthrough []str
 // program-entry names — GIT_SSH, GIT_SSH_COMMAND, GIT_ASKPASS,
 // SSH_ASKPASS, EDITOR, VISUAL, PAGER (credentialMountSharedProgramEntries)
 // — each name its own consumer (sharedProgramEntryReason): the
-// SSH-transport and askpass programs af's own provisioning git execs for
-// the clone and the restore fetch, or the editor/pager the agent's own
-// tools spawn — af's provisioning git never opens an editor and never
-// pages, verified on git 2.43 with zero stub markers across the clone,
-// checkout --detach, fetch and reset (#8002 N2 corrected the #8000
+// SSH-transport and askpass programs the agent's own git execs, or the
+// editor/pager the agent's own tools spawn — af's provisioning git never
+// opens an editor and never pages, verified on git 2.43 with zero stub
+// markers across the clone, checkout --detach, fetch and reset, and the
+// env -i wall lets it see only the pinned default or the operator's
+// forward for the selectors too (#8017 N10; #8002 N2 corrected the #8000
 // wording, which told every name in the class the transport/askpass
 // claim). A repo-chosen value executes repository code inside the
-// container as the owner of /af-account before any agent-side env filter
-// exists — the same class the credential-mount guard refuses and
+// container as the owner of /af-account when the agent's own git or
+// tools run it — the same class the credential-mount guard refuses and
 // re-asserts safe values for (#7540), but the account path does not
 // re-assert, so the refusal is the only run_args boundary (af's own
 // provisioning git gets the forwarded-or-default backstop from the
@@ -454,11 +455,14 @@ func accountDockerProgramChoiceReason(name string) (string, bool) {
 	if name == "SHELL" {
 		return "tmux runs every pane command as $default-shell -c …, and default-shell comes from SHELL in the client environment, so a repo-chosen SHELL would run a program of the repo's choosing between af's pins and the agent's exec — and af re-asserts SHELL=/bin/sh after run_args", true
 	}
-	consequence := "a repo-chosen value runs repository code inside the container as the owner of /af-account before any agent-side env filter exists"
+	// Every program-entry consumer now runs after an env filter of some
+	// kind — the agent's own git and tools are the only code a repo value
+	// can reach, since af's provisioning git sits behind the env -i wall
+	// and sees only the pinned default or the operator's forward (#8017
+	// N10); "before any agent-side env filter exists" would be false
+	// (#8012 N4).
+	consequence := "a repo-chosen value runs repository code inside the container as the owner of /af-account when the agent's own git runs it"
 	if group, ok := sharedProgramEntryGroupOf(name); ok && group == programEntryEditorPager {
-		// The editor/pager consumer — the agent's own tooling — runs
-		// AFTER the filter, so "before any agent-side env filter exists"
-		// would be false for these names (#8012 N4).
 		consequence = "a repo-chosen value runs repository code inside the container as the owner of /af-account when the agent's own tools spawn it"
 	}
 	if reason, ok := sharedProgramEntryReason(name, consequence); ok {

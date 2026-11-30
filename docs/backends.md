@@ -531,14 +531,18 @@ user's real home and mounts it only if it exists, so:
       write runs against the empty path instead, with no warning).
       An operator-FORWARDED trust name is
       not a pin and always passes the wall — the clone needs that CA to
-      reach a private-CA remote. The SSL pair keeps its ambient
-      sibling-guarded unset BEFORE the wall for the same reason it exists
-      at the exec shim: beside a non-empty (forwarded) sibling the pinned
-      slot keeps its defined-empty claim, because unset would restore the
-      platform default and resolved would add the image's roots — the
-      empty slot is the only spelling that contributes nothing to the
-      operator's trust, and a defined survivor passes with its ambient
-      value (#7889).
+      reach a private-CA remote. The `SSL_CERT_FILE`/`SSL_CERT_DIR` pair
+      rides ONLY that forward: an unforwarded member is absent inside
+      the wall, so neither an image `ENV` nor af's own `-e NAME=` blank
+      (a defined-empty CA path is a broken store to openssl, not an
+      absence) can plant a trust root af did not choose, and a claimed
+      sibling does not re-admit the image's member either (#8017 N9 —
+      the earlier sibling-guarded unsets plus ambient survivors let an
+      account-path image pair through; the exec shim keeps its own
+      sibling rule because the AGENT's env still honors it, below).
+      When both names are unset openssl reads its compiled platform
+      store, so the image's own CAs keep working — a mounted CA must
+      sit at the host value's path since nothing rewrites it.
       The container `sh -c` execs af runs WITHOUT this preamble are inert
       by content — each is an af-composed probe or bookkeeping script that
       spawns no TLS-reading child (#7895): the account and session-user

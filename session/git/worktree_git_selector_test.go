@@ -124,3 +124,55 @@ func TestAfGitScopedEnvironmentUnmarkedKeepsSelectors(t *testing.T) {
 		t.Fatalf("without the marker env the environment must pass through unchanged: %v", got)
 	}
 }
+
+// #8017 N11: N1 is pinned through the REAL gitCommandEnvironment — the
+// function every af-run git in the container goes through — so unwiring
+// afGitScopedEnvironment from it turns this test red rather than leaving
+// an image's GIT_SSH_COMMAND free to exec on the agent-server's own
+// fetch. The selector names sit in commonNames, so the ambient values
+// below survive sessionenv.Filter and reach the scope's drop/pin rule —
+// only the scoping keeps them from git.
+func TestGitCommandEnvironmentScopesSelectors(t *testing.T) {
+	t.Setenv(afGitConfigEnvName, "/af-home/.af-gitconfig")
+	t.Setenv("GIT_SSH_COMMAND", "sh /image/.x")
+	t.Setenv("GIT_SSH", "/image/ssh")
+	t.Setenv("GIT_ASKPASS", "/image/askpass")
+	t.Setenv("SSH_ASKPASS", "/image/ssh-askpass")
+
+	g := &GitWorktree{}
+	got := g.gitCommandEnvironment()
+	for _, want := range []string{
+		"GIT_SSH_COMMAND=ssh", "GIT_SSH=ssh",
+		"GIT_ASKPASS=/bin/false", "SSH_ASKPASS=/bin/false",
+		"GIT_TERMINAL_PROMPT=0", "LC_ALL=C",
+	} {
+		if !slices.Contains(got, want) {
+			t.Fatalf("gitCommandEnvironment must pin the unclaimed selector to af's default — missing %q: %v", want, got)
+		}
+	}
+	for _, bad := range []string{
+		"GIT_SSH_COMMAND=sh /image/.x", "GIT_SSH=/image/ssh",
+		"GIT_ASKPASS=/image/askpass", "SSH_ASKPASS=/image/ssh-askpass",
+	} {
+		if slices.Contains(got, bad) {
+			t.Fatalf("an image selector value must never reach af-run git through gitCommandEnvironment: %v", got)
+		}
+	}
+
+	// A host-valued operator claim keeps the operator's program and drops
+	// the unclaimed sibling — git consults GIT_SSH_COMMAND first, so an
+	// image value there must not outrank a forwarded GIT_SSH.
+	t.Setenv(afGitForwardedEnvName, "GIT_SSH")
+	t.Setenv("GIT_SSH", "/operator/ssh")
+	got = g.gitCommandEnvironment()
+	if !slices.Contains(got, "GIT_SSH=/operator/ssh") {
+		t.Fatalf("the forwarded selector must keep the operator's value: %v", got)
+	}
+	for _, bad := range []string{
+		"GIT_SSH_COMMAND=sh /image/.x", "GIT_SSH_COMMAND=ssh", "GIT_SSH=ssh",
+	} {
+		if slices.Contains(got, bad) {
+			t.Fatalf("the unclaimed sibling must be dropped, not re-pinned over the claim: %v", got)
+		}
+	}
+}

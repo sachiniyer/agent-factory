@@ -351,8 +351,8 @@ var provisioningGitEnvCatalog = map[string]gitEnvCatalogEntry{
 	// p11-kit, curl) inside af's provisioning git process. The allowlist
 	// covers them the same way — each is absent unless forwarded — which
 	// is why they need no per-name ground beyond that.
-	"SSL_CERT_FILE":          {gitEnvDropped, "openssl default CA file — the trust-pin pair unsets it when its sibling is empty; a defined ambient value passes only beside a defined sibling (the operator's chain)"},
-	"SSL_CERT_DIR":           {gitEnvDropped, "openssl default CA dir — same trust-pin pair rule"},
+	"SSL_CERT_FILE":          {gitEnvDropped, "openssl default CA file — absent unless the operator forwards the name itself; no image ENV or af blank may plant a trust root (#8017 N9); the image's platform store still applies"},
+	"SSL_CERT_DIR":           {gitEnvDropped, "openssl default CA dir — same forwarded-only rule"},
 	"OPENSSL_CONF":           {gitEnvDropped, "openssl config file — selects engines/modules git's TLS stack loads"},
 	"OPENSSL_MODULES":        {gitEnvDropped, "openssl module search dir — same class"},
 	"OPENSSL_ENGINES":        {gitEnvDropped, "openssl engine search dir — same class"},
@@ -721,7 +721,12 @@ func provisionDockerAccountCapturingExecsSpec(t *testing.T, program string, pass
 	// emitter path — accountEnv resolves against the fixture's
 	// registered account exactly as the real provision's did — so its
 	// containerEnvEmissions is the expected set the wall must carry.
+	// The real pipeline filters refused passthrough names before
+	// runContainer sees them (backend_docker.go), so the mirror's spec
+	// gets the same filter — otherwise it emits forwards the argv never
+	// carried.
 	spec.RestoreBranch = ""
+	spec.SessionEnvPassthrough = filterAccountPassthrough(spec.SessionEnvPassthrough, spec.Account.Agent)
 	mirror = &dockerProvisioner{program: program, spec: spec}
 	var err error
 	mirror.accountMount, mirror.accountEnv, err = accountMountAndEnv(spec.Account, false)
@@ -951,17 +956,17 @@ func TestRefusalBecauseNamesOwnConsumer(t *testing.T) {
 		want      []string // substrings the honest because must carry
 		forbidden []string // the old blanket claims it must not repeat
 		// accountForbidden applies only on the account path (#8012 N4):
-		// the editor/pager consumer — the agent's own tools — runs AFTER
-		// any agent-side env filter, so "before any agent-side env filter
-		// exists" is false for them on the account path (true for the
-		// transport/askpass selectors, which af's provisioning git and the
-		// agent-server's pre-filter git also read).
+		// every program-entry consumer — the agent's own git or tools —
+		// runs AFTER an env filter, so "before any agent-side env filter
+		// exists" is false for all of them (#8017 N10: af's own
+		// provisioning git is walled and sees only the pinned default or
+		// the operator's forward, so it no longer counts as a consumer).
 		accountForbidden []string
 	}{
-		{"GIT_SSH", []string{"SSH transport"}, []string{"askpass"}, nil},
-		{"GIT_SSH_COMMAND", []string{"SSH transport"}, []string{"askpass"}, nil},
-		{"GIT_ASKPASS", []string{"askpass"}, nil, nil},
-		{"SSH_ASKPASS", []string{"askpass"}, nil, nil},
+		{"GIT_SSH", []string{"SSH transport", "agent's own git"}, []string{"askpass", "provisioning clone and restore fetch run it"}, []string{"before any agent-side env filter"}},
+		{"GIT_SSH_COMMAND", []string{"SSH transport", "agent's own git"}, []string{"askpass", "provisioning clone and restore fetch run it"}, []string{"before any agent-side env filter"}},
+		{"GIT_ASKPASS", []string{"askpass", "agent's own git"}, []string{"provisioning clone consults it"}, []string{"before any agent-side env filter"}},
+		{"SSH_ASKPASS", []string{"askpass", "agent's own git"}, []string{"provisioning clone consults it"}, []string{"before any agent-side env filter"}},
 		{"EDITOR", []string{"editor"}, []string{"transport", "askpass"}, []string{"before any agent-side env filter"}},
 		{"VISUAL", []string{"editor"}, []string{"transport", "askpass"}, []string{"before any agent-side env filter"}},
 		{"PAGER", []string{"pager"}, []string{"transport", "askpass", "editor"}, []string{"before any agent-side env filter"}},
@@ -1309,6 +1314,9 @@ func TestProvisionPreambleCarriesEveryAfEmission(t *testing.T) {
 		"GIT_TEST_FSMONITOR=/repo/fsmonitor",
 		"OPENSSL_CONF=/repo/openssl.cnf",
 		"LD_PRELOAD=/repo/preload.so",
+		// N9: an unforwarded image trust root must never reach af's git —
+		// the allowed-map below fails on it wherever it rides in.
+		"SSL_CERT_DIR=/image-cts",
 		"AF_FOREIGN_NOISE=repo-value",
 	}
 	assertArm := func(t *testing.T, runArgv []string, mirror *dockerProvisioner) {
@@ -1349,13 +1357,24 @@ func TestProvisionPreambleCarriesEveryAfEmission(t *testing.T) {
 		// af's own keep literals outrank the -e entry for the same name
 		// — the keep args sit ahead in `env -i` and the emission leg
 		// skips them — so an af -e for a pinned name resolves the pin's
-		// value, which is also af's own.
-		keepValues := map[string]string{
-			"GIT_CONFIG_NOSYSTEM": "1",
-			"GIT_CONFIG_GLOBAL":   mirror.afGitConfigFile(),
-			"LC_ALL":              "C", "GIT_TERMINAL_PROMPT": "0",
-			"GIT_SSH_COMMAND": "ssh", "GIT_SSH": "ssh",
-			"GIT_ASKPASS": "/bin/false", "SSH_ASKPASS": "/bin/false",
+		// value, which is also af's own. Which literal actually stands is
+		// claim-dependent (a claimed GIT_CONFIG_SYSTEM suppresses the
+		// NOSYSTEM pin and its -e blank wins), so read them off the real
+		// preamble rather than re-deriving each rule.
+		keepValues := map[string]string{}
+		{
+			head := strings.TrimPrefix(
+				strings.SplitN(mirror.trustPathUnpinnedScript("true"), "; ", 2)[0],
+				"set -- env -i ")
+			for _, tok := range strings.Fields(head) {
+				// Literal args only — a "$NAME" pass or a
+				// "${XDG_CONFIG_HOME%/}" redirect is claim-shaped and
+				// resolved ambient-side, never an override for an af -e.
+				if name, v, ok := strings.Cut(strings.Trim(tok, `"`), "="); ok &&
+					!strings.Contains(v, "$") {
+					keepValues[name] = strings.Trim(v, "'")
+				}
+			}
 		}
 		for _, entry := range argvEntries {
 			name, value, hasEq := strings.Cut(entry, "=")
@@ -1366,23 +1385,23 @@ func TestProvisionPreambleCarriesEveryAfEmission(t *testing.T) {
 				// PATH so `git` resolves; the keep pass carries it.
 				expected[name] = ""
 				continue
+			case !hasEq:
+				// A bare NAME is a host-valued forward — the pass
+				// carries whatever ambient resolves, here a sentinel.
+				expected[name] = name + ".forwarded-sentinel"
+				ambient = append(ambient, name+"="+expected[name])
+				continue
 			case keepValues[name] != "":
 				expected[name] = keepValues[name]
 			case name == "SSL_CERT_FILE" || name == "SSL_CERT_DIR":
-				// The trust-pin pair is sibling-guarded — af's -e blank
-				// unsets rather than riding in as a broken CA path.
+				// The trust-pin pair's only route in is an operator
+				// forward — af's -e blank stays absent rather than
+				// riding in as a broken CA path.
 				expected[name] = ""
 			default:
-				if !hasEq {
-					value = name + ".forwarded-sentinel"
-				}
 				expected[name] = value
 			}
-			if hasEq {
-				ambient = append(ambient, entry)
-			} else {
-				ambient = append(ambient, name+"="+value)
-			}
+			ambient = append(ambient, entry)
 		}
 		got := replayPreambleEnv(t, mirror,
 			gitIdentityCommand("/workspace", "af", "af@example.invalid"),
@@ -1395,10 +1414,12 @@ func TestProvisionPreambleCarriesEveryAfEmission(t *testing.T) {
 		trustPins := sessionenv.TrustPathPinNames()
 		for name, want := range expected {
 			switch {
-			case slices.Contains(trustPins, name):
+			case slices.Contains(trustPins, name) && want == "":
+				// Only an operator forward carries the pair — an af -e
+				// blank must never ride the wall defined-empty.
 				_, present := gotMap[name]
 				require.Falsef(t, present,
-					"the trust pin %s must not ride the wall even defined-empty: %v", name, got)
+					"the unforwarded trust pin %s must be absent inside the wall: %v", name, got)
 			case name == "PATH":
 				_, present := gotMap[name]
 				require.Truef(t, present,
@@ -1434,4 +1455,39 @@ func TestProvisionPreambleCarriesEveryAfEmission(t *testing.T) {
 	acctScripts, acctArgv, acctMirror := provisionDockerAccountCapturingExecs(t, "gemini", nil)
 	require.NotEmpty(t, acctScripts)
 	assertArm(t, acctArgv, acctMirror)
+
+	// A passthrough matrix row fires every conditional emitter the nil
+	// arm cannot reach (#8017 N11): bare forwards, the loader's hostless
+	// blanks and proxy-twin synthesis, the claimed config routes that
+	// suppress af's valued -e and keep literals, the forwarded trust pin,
+	// the reassert-suppressed name, the count/pair machinery, and the
+	// AF_GIT_FORWARDED marker. The complementary arm — unforwarded
+	// SHELL/GIT_CONFIG_* emitting af's valued -e — is the nil row above.
+	richPassthrough := []string{
+		"HTTP_PROXY", "http_proxy", "SHELL",
+		"GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+		"GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0",
+		"SSL_CERT_FILE", "CODE_ASSIST_ENDPOINT", "GH_TOKEN", "GIT_SSH",
+	}
+	t.Setenv("HTTP_PROXY", "http://operator-proxy:3128")
+	os.Unsetenv("http_proxy") // claimed-but-hostless: af synthesizes the twin
+	t.Setenv("SHELL", "/bin/zsh")
+	t.Setenv("GIT_CONFIG_GLOBAL", "/operator/global.gitconfig")
+	t.Setenv("GIT_CONFIG_SYSTEM", "/operator/system.gitconfig")
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "http.extraHeader")
+	// Defined-empty parses on the host (the helpers run real git) but is
+	// no host value to af — the loader's claimed-but-hostless pair blank
+	// and the count neutralizer fire on it.
+	t.Setenv("GIT_CONFIG_VALUE_0", "")
+	t.Setenv("SSL_CERT_FILE", "/operator/ca.pem")
+	t.Setenv("CODE_ASSIST_ENDPOINT", "http://operator-endpoint")
+	t.Setenv("GH_TOKEN", "operator-token")
+	t.Setenv("GIT_SSH", "/operator/ssh")
+	richMountScripts, richMountArgv, richMountMirror := provisionDockerCapturingExecs(t, tmux.ProgramGemini, richPassthrough)
+	require.NotEmpty(t, richMountScripts)
+	assertArm(t, richMountArgv, richMountMirror)
+	richAcctScripts, richAcctArgv, richAcctMirror := provisionDockerAccountCapturingExecs(t, "gemini", richPassthrough)
+	require.NotEmpty(t, richAcctScripts)
+	assertArm(t, richAcctArgv, richAcctMirror)
 }
