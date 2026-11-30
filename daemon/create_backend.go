@@ -25,6 +25,11 @@ func (r CreateSessionRequest) backendSelection() session.InstanceOptions {
 
 // applyBackendSelection stamps the selection onto the options a launch builds,
 // so NewInstance resolves the backend from exactly what validation resolved.
+// The admission-resolved backend KIND is stamped separately by createSession
+// (launchOpts.ResolvedBackendKind), binding admission and launch to one
+// resolution — NewInstance uses that threaded answer instead of re-reading the
+// in-repo config, so the two cannot drift on a config change in the window
+// between them.
 func (r CreateSessionRequest) applyBackendSelection(opts *session.InstanceOptions) {
 	sel := r.backendSelection()
 	opts.Backend, opts.Host, opts.ForceRemote, opts.InPlace = sel.Backend, sel.Host, sel.ForceRemote, sel.InPlace

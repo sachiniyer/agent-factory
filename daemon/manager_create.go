@@ -85,7 +85,7 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 		return session.InstanceData{}, err
 	}
 	reservationBoundaryDelegated = true
-	repo, title, release, renamedArchived, err := m.reserveCreateForSession(req)
+	repo, title, release, renamedArchived, admissionBackendKind, err := m.reserveCreateForSession(req)
 	if err != nil {
 		return session.InstanceData{}, err
 	}
@@ -233,6 +233,20 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 	}
 	// The backend/target selection comes from the one resolver validation used.
 	req.applyBackendSelection(&launchOpts)
+	// Bind the admission-time backend kind onto the launch options so NewInstance
+	// reuses THIS answer instead of making its own independent fresh disk read of
+	// the repo's in-repo config. Without this binding a config change landing in
+	// the window between admission's last read and NewInstance's re-read (a window
+	// widened by the repo start-lock wait behind a sibling create's provisioning)
+	// makes admission and launch disagree: a create admission judged `local` (so
+	// it skipped the hook-slug reservation) can launch on `hook`, bypassing the
+	// global hook-slug namespace, or an in-place create admission accepted can be
+	// refused at launch AFTER the archived session it collided with has already
+	// been irreversibly renamed. This is the exact remedy the account-licence
+	// threading (#7304) and BranchPrefix freezing already apply: freeze the
+	// answer once and thread it through, so admission and provision share it.
+	resolvedBackendKind := admissionBackendKind
+	launchOpts.ResolvedBackendKind = &resolvedBackendKind
 	// Journal the attempt BEFORE session.NewInstance can spawn anything (#6301):
 	// the fire-marker binds above exist only on the fire path, so this entry is
 	// the only durable record of a plain create's minted id — and therefore the
@@ -535,7 +549,7 @@ func (m *Manager) admitTaskRunFast(repoID, taskID string, limit int) error {
 // Production never reassigns it.
 var repoFromPathForCreate = config.RepoFromPath
 
-func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, holdWorktreeAdmission bool) (_ *config.RepoContext, _ string, _ func(), _ *session.InstanceData, retErr error) {
+func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, holdWorktreeAdmission bool) (_ *config.RepoContext, _ string, _ func(), _ *session.InstanceData, _ session.BackendKind, retErr error) {
 	reservationCommitted := false
 	defer func() {
 		if !reservationCommitted {
@@ -543,8 +557,22 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 		}
 	}()
 
+	// admissionBackendKind is resolved once here and threaded through to
+	// NewInstance (via launchOpts.ResolvedBackendKind in createSession) so the
+	// admission namespace decisions below and NewInstance's launch gates share a
+	// single resolution and cannot drift on a config change between this read
+	// and NewInstance's. The ForceRemote-defaultable and the createBackendKind
+	// override are computed where they already are; this declaration is hoisted
+	// to the top so every error return below can carry it. It is only read on
+	// the success path (createSession uses it after err == nil), so its value on
+	// an error return is irrelevant.
+	admissionBackendKind := session.BackendLocal
+	if req.ForceRemote {
+		admissionBackendKind = session.BackendHook
+	}
+
 	if req.RepoPath == "" {
-		return nil, "", nil, nil, fmt.Errorf("repo path is required")
+		return nil, "", nil, nil, admissionBackendKind, fmt.Errorf("repo path is required")
 	}
 
 	// Sample the fence-transition counter BEFORE resolving the repo, because
@@ -563,14 +591,14 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 
 	repo, err := repoFromPathForCreate(req.RepoPath)
 	if err != nil {
-		return nil, "", nil, nil, err
+		return nil, "", nil, nil, admissionBackendKind, err
 	}
 	warnLegacyBareCloneSessions(repo)
 	warnLegacyBareCloneTasks(repo)
 	workspace := repo.WorkspacePath()
 	identityRoot := repo.IdentityPath()
 	if req.TaskRepoID != "" && req.TaskRepoID != repo.ID {
-		return nil, "", nil, nil, fmt.Errorf("task is bound to repo %s, but project path %q now resolves to repo %s; session was not created and prompt not delivered — rebind the task to use this project", req.TaskRepoID, req.RepoPath, repo.ID)
+		return nil, "", nil, nil, admissionBackendKind, fmt.Errorf("task is bound to repo %s, but project path %q now resolves to repo %s; session was not created and prompt not delivered — rebind the task to use this project", req.TaskRepoID, req.RepoPath, repo.ID)
 	}
 
 	// Resolve the runtime BEFORE taking the manager lock (#2931).
@@ -617,7 +645,7 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 	// an ordinary create after a completed delete, not a race.
 	deleteActive, deleteMoved := m.projectDeleteStateFor(repo.ID, deleteSeq)
 	if deleteActive || deleteMoved {
-		return nil, "", nil, nil, projectDeleteRefusal(repo.ID, deleteActive)
+		return nil, "", nil, nil, admissionBackendKind, projectDeleteRefusal(repo.ID, deleteActive)
 	}
 
 	// Same reasoning for the task-run cap, which the hoist also moved behind the
@@ -634,13 +662,9 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 	// retry — the same tradeoff releaseTaskRunLocked already documents for its
 	// momentary over-count, and the opposite of admitting one too many.
 	if err := m.admitTaskRunFast(repo.ID, req.TaskID, req.MaxConcurrentRuns); err != nil {
-		return nil, "", nil, nil, err
+		return nil, "", nil, nil, admissionBackendKind, err
 	}
 
-	runtimeKind := session.BackendLocal
-	if req.ForceRemote {
-		runtimeKind = session.BackendHook
-	}
 	backendOpts := req.backendSelection()
 	// A kerr means either an unusable `backend` value or, since #5807, an in-repo
 	// project config that exists but cannot be resolved (broken TOML, invalid
@@ -653,10 +677,20 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 	// behind the project-delete fence, exactly where it was (#2778/#2415).
 	kind, backendResolveErr := createBackendKind(req, workspace)
 	if backendResolveErr == nil {
-		runtimeKind = kind
+		admissionBackendKind = kind
 	}
-	inPlaceConflict := session.InPlaceBackendConflict(backendOpts, workspace)
-	nameNamespace := runtimeNamespaceForKind(runtimeKind)
+	// Judge the in-place/off-box contradiction against the SAME admission-time
+	// resolution (admissionBackendKind) rather than a second independent disk read
+	// through session.InPlaceBackendConflict. Threading the single resolved-kind
+	// answer through to NewInstance (via launchOpts.ResolvedBackendKind) is what
+	// binds admission and launch; judging the contradiction off a second fresh
+	// read here — unbound from the first — was the exact shape of the drift the
+	// #2806 fix's comment claimed sharing a resolver function prevented, while
+	// the two calls' results could still disagree with one another and with
+	// NewInstance's. Using admissionBackendKind here too is what makes the
+	// binding real.
+	inPlaceConflict := session.InPlaceBackendConflictForKind(admissionBackendKind, backendOpts)
+	nameNamespace := runtimeNamespaceForKind(admissionBackendKind)
 
 	// Keep the create's final branch/path observation reserved until its live row
 	// is published. Without this lock, two --here creates can both observe no
@@ -670,7 +704,7 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 		// create in the repository and a timeout leaves no mutation to undo.
 		lock, waited, acquired := m.lockWorktreeAdmissionWithin(repo.ID)
 		if !acquired {
-			return nil, "", nil, nil, fmt.Errorf(
+			return nil, "", nil, nil, admissionBackendKind, fmt.Errorf(
 				"cannot create session: timed out after %s waiting for another worktree operation in this repository; retry after that operation finishes",
 				waited,
 			)
@@ -691,23 +725,23 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 	// pre-resolver check could not see.
 	_, deleting := m.projectDeletes[repo.ID]
 	if deleting || m.projectDeleteMovedLocked(repo.ID, deleteSeq) {
-		return nil, "", nil, nil, projectDeleteRefusal(repo.ID, deleting)
+		return nil, "", nil, nil, admissionBackendKind, projectDeleteRefusal(repo.ID, deleting)
 	}
 	// A root-agent create's own commit check, in this same section: the title
 	// reserved below is what DeleteProject's fence installation is serialized
 	// against (rootCommitRefusalLocked, #7182).
 	if req.rootCommitGuard != nil {
 		if err := req.rootCommitGuard(); err != nil {
-			return nil, "", nil, nil, err
+			return nil, "", nil, nil, admissionBackendKind, err
 		}
 	}
 	if err := m.refreshLocked(); err != nil {
-		return nil, "", nil, nil, err
+		return nil, "", nil, nil, admissionBackendKind, err
 	}
 
 	diskData, err := loadRepoInstanceData(repo.ID)
 	if err != nil {
-		return nil, "", nil, nil, err
+		return nil, "", nil, nil, admissionBackendKind, err
 	}
 
 	// Admission control for a task's session-per-event deliveries (#1892), read-
@@ -721,14 +755,14 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 	// the gap. On refusal the watch-task delivery path parks the event on the
 	// durable queue and retries when a slot frees, so nothing is dropped by the cap.
 	if err := m.admitTaskRunLocked(repo.ID, req.TaskID, req.MaxConcurrentRuns); err != nil {
-		return nil, "", nil, nil, err
+		return nil, "", nil, nil, admissionBackendKind, err
 	}
 
 	// Refuse the captured backend-resolution error before the archived rename
 	// (see the capture above); InPlaceBackendConflict's nil-on-error clause
 	// would otherwise carry it straight into the rename.
 	if backendResolveErr != nil {
-		return nil, "", nil, nil, backendResolveErr
+		return nil, "", nil, nil, admissionBackendKind, backendResolveErr
 	}
 	// An in-place session and an off-box runtime are contradictory, and
 	// NewInstance is where that is enforced — but it runs long after this
@@ -743,12 +777,14 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 	// docker/ssh/hook repo now fails before a title is reserved, rather than
 	// after provisioning work has begun.
 	//
-	// Through session.InPlaceBackendConflict rather than a local comparison
-	// against runtimeKind, so the daemon's answer and NewInstance's cannot drift.
-	// A kind that will not resolve yields nil here; the backendResolveErr check
-	// above carries the canonical factory error instead.
+	// Through session.InPlaceBackendConflictForKind — the pre-resolved-kind
+	// variant — judged against admissionBackendKind rather than a second
+	// independent disk read, so the daemon's answer and NewInstance's share one
+	// resolution and cannot drift. A kind that will not resolve yields nil here;
+	// the backendResolveErr check above carries the canonical factory error
+	// instead.
 	if inPlaceConflict != nil {
-		return nil, "", nil, nil, inPlaceConflict
+		return nil, "", nil, nil, admissionBackendKind, inPlaceConflict
 	}
 
 	var renamedArchived *session.InstanceData
@@ -756,18 +792,18 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 	if title == "" {
 		base := req.TitleBase
 		if base == "" {
-			return nil, "", nil, nil, fmt.Errorf("session title is required")
+			return nil, "", nil, nil, admissionBackendKind, fmt.Errorf("session title is required")
 		}
 		// A derived title_base keeps auto-suffixing around every existing session,
 		// archived rows included — the archived-name-reuse rename is reserved for an
 		// EXPLICIT title the caller asked for by name (below).
 		title, err = m.nextAvailableTitleLocked(repo.ID, identityRoot, base, req.Program, nameNamespace, diskData, req.InPlace)
 		if err != nil {
-			return nil, "", nil, nil, err
+			return nil, "", nil, nil, admissionBackendKind, err
 		}
 		if req.InPlace {
 			if err := m.refuseLiveHeldBranchLocked(identityRoot, workspace, title, nameNamespace, true, diskData); err != nil {
-				return nil, "", nil, nil, err
+				return nil, "", nil, nil, admissionBackendKind, err
 			}
 		}
 	} else {
@@ -781,7 +817,7 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 		// created. The title conflict is the useful, established diagnosis; the
 		// worktree refusal is reserved for a genuinely different live lane.
 		if err := m.refuseNonReusableTitleConflictLocked(repo.ID, identityRoot, title, nameNamespace, diskData); err != nil {
-			return nil, "", nil, nil, err
+			return nil, "", nil, nil, admissionBackendKind, err
 		}
 		//
 		// Ahead of that rename, refuse when the branch this create would derive is
@@ -791,10 +827,10 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 		// for a create that then did not happen, which is exactly the state the
 		// admission comment above promises this function never produces.
 		if err := m.refuseLiveHeldBranchLocked(identityRoot, workspace, title, nameNamespace, req.InPlace, diskData); err != nil {
-			return nil, "", nil, nil, err
+			return nil, "", nil, nil, admissionBackendKind, err
 		}
 		if err := m.refuseHeldBranchReuseLocked(repo.ID, identityRoot, title, nameNamespace, req.InPlace, diskData); err != nil {
-			return nil, "", nil, nil, err
+			return nil, "", nil, nil, admissionBackendKind, err
 		}
 		// And refuse for every other reason the rename cannot clear, still ahead
 		// of it (#2415). Freeing the title does not free an orphan tmux session of
@@ -805,14 +841,14 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 		// produce. Asking the record-independent half first turns those into
 		// side-effect-free refusals.
 		if err := m.refuseUnclaimableTitleReuseLocked(repo.ID, identityRoot, title, req.Program, nameNamespace, req.allowReserved, diskData, req.InPlace, workspace); err != nil {
-			return nil, "", nil, nil, err
+			return nil, "", nil, nil, admissionBackendKind, err
 		}
 		renamedArchived, err = m.renameArchivedForReuseLocked(repo.ID, identityRoot, title, req.Program, nameNamespace, &diskData)
 		if err != nil {
-			return nil, "", nil, nil, err
+			return nil, "", nil, nil, admissionBackendKind, err
 		}
 		if err := m.validateTitleAvailableLocked(repo.ID, identityRoot, title, req.Program, nameNamespace, req.allowReserved, diskData, req.InPlace, workspace); err != nil {
-			return nil, "", nil, nil, err
+			return nil, "", nil, nil, admissionBackendKind, err
 		}
 	}
 
@@ -828,7 +864,7 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 		// reservedRemoteNames).
 		remoteName = session.Slugify(title)
 		if _, ok := m.reservedRemoteNames[remoteName]; ok {
-			return nil, "", nil, nil, fmt.Errorf("remote hook name %q is already reserved", remoteName)
+			return nil, "", nil, nil, admissionBackendKind, fmt.Errorf("remote hook name %q is already reserved", remoteName)
 		}
 	}
 
@@ -875,7 +911,7 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 	}
 
 	worktreeAdmissionHeld = false
-	return repo, title, release, renamedArchived, nil
+	return repo, title, release, renamedArchived, admissionBackendKind, nil
 }
 
 // errTitleCheckFatal marks a title-availability failure that is NOT "this

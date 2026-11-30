@@ -46,12 +46,16 @@ func (m *Manager) branchForTitle(title string) string {
 
 // reserveCreate keeps the established unit-test seam free of a long-lived
 // reservation. Production uses reserveCreateForSession and holds admission from
-// its final observation through live-row publication.
+// its final observation through live-row publication. The admission-resolved
+// backend kind the production path threads into NewInstance (so admission and
+// launch share one resolution) is discarded here: the test seam never reaches
+// NewInstance, so the binding it exists to provide has nothing to bind.
 func (m *Manager) reserveCreate(req CreateSessionRequest) (*config.RepoContext, string, func(), *session.InstanceData, error) {
-	return m.reserveCreateWithWorktreeAdmission(req, false)
+	repo, title, release, renamed, _, err := m.reserveCreateWithWorktreeAdmission(req, false)
+	return repo, title, release, renamed, err
 }
 
-func (m *Manager) reserveCreateForSession(req CreateSessionRequest) (*config.RepoContext, string, func(), *session.InstanceData, error) {
+func (m *Manager) reserveCreateForSession(req CreateSessionRequest) (*config.RepoContext, string, func(), *session.InstanceData, session.BackendKind, error) {
 	return m.reserveCreateWithWorktreeAdmission(req, true)
 }
 

@@ -130,7 +130,7 @@ func TestCreateAdmissionWaitIsBoundedBeforeReservation(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		_, _, release, renamed, err := manager.reserveCreateForSession(CreateSessionRequest{
+		_, _, release, renamed, _, err := manager.reserveCreateForSession(CreateSessionRequest{
 			RepoPath: repoPath,
 			Title:    "bounded-create-admission",
 			Program:  "claude",
