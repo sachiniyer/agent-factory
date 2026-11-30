@@ -229,9 +229,22 @@ func pendingSwapRestoreRefusal(title string, instance *session.Instance, from, t
 	return fmt.Errorf("cannot restore session %q: %s. %s", title, reason, strings.Join(exits, "; "))
 }
 
+// startupUnknownRestoreCandidate reports whether the runtime-action refusal a
+// row just produced is the one restore may still overrule: startup-unknown
+// and not user-killed (a killed row's refusal is pending-kill and never lifts).
+// The locked arm of restoreLostOrDeadSession owns the probe-backed door.
+func startupUnknownRestoreCandidate(v session.LifecycleView) bool {
+	return v.StartupStateUnknown && !v.UserKilled
+}
+
 func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *session.Instance, force bool) (string, error) {
 	if err := instance.ValidateRuntimeAction(session.RuntimeActionRestoreLostOrDead); err != nil {
-		return "", fmt.Errorf("cannot restore: %w", err)
+		// The startup-unknown refusal is not decided by this cheap pre-check:
+		// the locked validation below owns that row's probe-backed door
+		// (#8022) — the marker waits for an inspection only a probe supplies.
+		if !startupUnknownRestoreCandidate(instance.LifecycleView()) {
+			return "", fmt.Errorf("cannot restore: %w", err)
+		}
 	}
 	if session.IsReservedTitle(instance.Title) {
 		return "", fmt.Errorf("cannot manually restore reserved session %q", title)
@@ -345,7 +358,7 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 	view := instance.LifecycleView()
 	afterRestoreLivenessSnapshot()
 	if err := view.ValidateRuntimeAction(session.RuntimeActionRestoreLostOrDead); err != nil {
-		if !view.StartupStateUnknown || view.UserKilled {
+		if !startupUnknownRestoreCandidate(view) {
 			return "", fmt.Errorf("cannot restore: %w", err)
 		}
 		// The startup-unknown refusal is the one this verb may still overrule.
