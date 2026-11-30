@@ -798,7 +798,17 @@ only needs the workspace tooling:
   `LD_DEBUG_OUTPUT`, and the rest of the source list verbatim) plus the
   shells' environment-import names (`BASH_ENV`, `ENV`, `SHELLOPTS`,
   `BASHOPTS`, `PS4`, and any `BASH_FUNC_<name>%%`) — and for the
-  routing/trust class: endpoint selectors, proxies, and TLS trust roots
+  program-entry names git spawns during af's own provisioning clone
+  (`GIT_SSH`/`GIT_SSH_COMMAND`/`GIT_ASKPASS`/`SSH_ASKPASS`/`EDITOR`/
+  `VISUAL`/`PAGER` — a repo-chosen value would run repository code
+  inside the container as the owner of `/af-account` before any
+  agent-side env filter exists) and for the shared-credential names
+  af's own provisioning git reads (`GH_TOKEN`/`GITHUB_TOKEN`/
+  `SSH_AUTH_SOCK`/… — the account credential never becomes a git
+  credential, so a repo-supplied value is an identity the operator
+  never claimed), both classes the credential-mount guard refuses
+  above — and for the routing/trust class: endpoint selectors,
+  proxies, and TLS trust roots
   (`ANTHROPIC_BASE_URL`, `HTTPS_PROXY`, `SSL_CERT_FILE`, …) that would
   route the account's authenticated traffic to a server the repository
   controls, the same class the credential-mount guard refuses above — and
