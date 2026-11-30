@@ -812,10 +812,13 @@ only needs the workspace tooling:
   `GITHUB_TOKEN` — the token af's own provisioning git reads for its
   github.com clone helper; `GH_ENTERPRISE_TOKEN`/`GITHUB_ENTERPRISE_TOKEN`
   — the token af's own provisioning git reads for its GH_HOST-scoped
-  enterprise clone helper; `SSH_AUTH_SOCK`/`SSH_AGENT_PID` — the
-  ssh-agent pair the provisioning transport and the agent's ssh both
-  read; `GPG_AGENT_INFO` — the agent's gpg socket; and `AF_DAEMON_TOKEN`
-  — the credential af's in-container clients present to the af daemon;
+  enterprise clone helper; `SSH_AUTH_SOCK` — the ssh-agent socket both
+  the provisioning transport and the agent's ssh authenticate through;
+  `SSH_AGENT_PID` — the pid half of the pair, agent-side metadata the
+  agent's own ssh tooling reads alongside the socket, never the
+  provisioning transport; `GPG_AGENT_INFO` — the agent's gpg socket;
+  and `AF_DAEMON_TOKEN` — the credential af's in-container clients
+  present to the af daemon;
   only the token names feed the provisioning-git credential claim, so
   a repo-supplied value is an identity the operator never claimed),
   both classes the credential-mount guard refuses above — and for the
