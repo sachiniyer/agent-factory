@@ -53,11 +53,16 @@ var newBoundaryNonce = func() string {
 // keeps its cause and gains the session name plus tmux's own stderr diagnostic,
 // so no user-facing path prints a bare "exit status 1" with no session and no
 // reason.
-func (t *TmuxSession) submitCommandError(op string, err error) error {
+//
+// goneOp is the command name sessionGoneError prints inside its sentinel
+// message ("paste-buffer" the way io.go passes "capture-pane"); wrapText is
+// the non-gone arm's lead-in, kept byte-for-byte compatible with the message
+// each call site already produced.
+func (t *TmuxSession) submitCommandError(goneOp, wrapText string, err error) error {
 	if tmuxProvedSessionAbsent(t.cmdExec, err, t.sanitizedName, "") {
-		return t.sessionGoneError(op, err)
+		return t.sessionGoneError(goneOp, err)
 	}
-	return fmt.Errorf("%s for tmux session %q%s: %w", op, t.sanitizedName, tmuxDiagnosticSuffix(err), err)
+	return fmt.Errorf("%s for tmux session %q%s: %w", wrapText, t.sanitizedName, tmuxDiagnosticSuffix(err), err)
 }
 
 // sendEnterAndCaptureBoundary submits whatever is pending and captures the pane
@@ -101,7 +106,7 @@ func (t *TmuxSession) sendEnterAndCaptureBoundary() (joined, grid string, enterO
 		// Enter never left the client. If tmux says the session is gone, the
 		// honest verdict is the ErrSessionGone sentinel — the paste's bytes
 		// reached a pane that no longer exists (#8025).
-		return "", "", false, t.submitCommandError("send-keys Enter", err)
+		return "", "", false, t.submitCommandError("send-keys Enter", "send-keys Enter", err)
 	}
 	if !enterSent {
 		// A successful command queue proves both commands completed. Keeping this
