@@ -33,12 +33,34 @@ func (g *GitWorktree) Setup() error {
 		return err
 	}
 
-	// Check if branch exists using git CLI (much faster than go-git PlainOpen)
-	_, err := g.runGitCommand(g.repoPath, "show-ref", "--verify", fmt.Sprintf("refs/heads/%s", g.branchName))
-	branchExists := err == nil
+	// Route on a DETERMINATE branch-existence answer, not the raw probe error.
+	// The earlier raw `git show-ref --verify` probe classified existence solely
+	// by `err == nil`, which conflates a genuine missing ref (silent exit 1,
+	// confirmed absent) with indeterminate operational failures — a loud
+	// non-zero exit, an unreadable loose ref, a transient fork/exec or IO
+	// failure, an OOM-killed probe. Reading any of those as "branch does not
+	// exist" routes into setupNewWorktree(), whose deleteStaleSetupBranch()
+	// runs an unconditional `git branch -D` whose every non-deadline error
+	// setupCleanupGit silently discards: when the branch exists but is not
+	// checked out in any worktree, that delete SUCCEEDS, an empty replacement
+	// branch is created at the base commit, branchCreatedByUs is flipped true
+	// (so a later Cleanup() treats the user's branch as disposable too), and
+	// the create returns success while the branch's unique unmerged commits
+	// become unreachable. The repo's hardened probe (LocalBranchExists) returns
+	// a determinate answer only when err is nil and fails closed otherwise,
+	// mirroring RebuildFromExistingBranch and every other destructive caller of
+	// the probe (#3243/#3262). It is also the determinate-absence discipline a
+	// fork/exec failure demands: existence "could not be established", not
+	// "absent", so the branch-destroying path stays unreachable. The CLI probe
+	// remains the cost 19d20d1's perf change kept — LocalBranchExists adds only
+	// cheap filesystem stats around the identical show-ref fork.
+	exists, probeErr := LocalBranchExists(g.repoPath, g.branchName)
+	if probeErr != nil {
+		return fmt.Errorf("cannot determine whether branch %s exists: %w", g.branchName, probeErr)
+	}
 
 	var setupErr error
-	if branchExists {
+	if exists {
 		setupErr = g.setupFromExistingBranch()
 	} else {
 		setupErr = g.setupNewWorktree()
