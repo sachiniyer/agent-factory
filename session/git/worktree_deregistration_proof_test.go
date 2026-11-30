@@ -23,12 +23,12 @@ import (
 //     silently omits a registration whose gitdir it cannot read (P1);
 //   - `af reset`'s repoRegistersNothing shortcut needs git, or a positively
 //     identified root, to say a repo registers nothing (P2);
-//   - an unrelated registered worktree sharing the leaf name must not keep the
-//     record forever: an occupant whose own .git names an admin leaf under a
-//     positively identified root, with that leaf gone, proves deregistration
-//     whatever else shares the name; and the reset's post-remove verification,
-//     which authorizes no delete, may drop the same-basename rule because
-//     `git branch -D` is refused while any worktree holds the branch (P2);
+//   - the reset's post-remove verification, which authorizes no delete, may
+//     drop the same-basename rule because `git branch -D` is refused while any
+//     worktree holds the branch (P2, option (a)); the delete-authorizing
+//     probes keep the rule on BOTH proven-candidate arms — a gone leaf cannot
+//     distinguish this worktree's deregistration from a same-repository
+//     orphan's stale pointer (N1, found on the #8013 review);
 //   - the refusal names the evidence that caused it and the recovery,
 //     including `git worktree repair <path>` where it applies (P3).
 //
@@ -268,14 +268,14 @@ func TestRemoveWorktreeDir_BareOriginRetainsLiveOccupant(t *testing.T) {
 		"the registration leaf must survive")
 }
 
-// TestCleanup_SameBasenameSiblingDoesNotBlockProvenDeregistration is the
-// property-4 kill-path regression: an unrelated registered worktree with the
-// same leaf name in another directory must not keep the record forever. The
-// occupant's own .git names its admin leaf under the positively identified
-// metadata root; with that leaf gone (the #802 partial-remove state),
-// deregistration is proven whatever else shares the name — so the kill settles
-// instead of reporting Unknown on every retry.
-func TestCleanup_SameBasenameSiblingDoesNotBlockProvenDeregistration(t *testing.T) {
+// TestCleanup_SameBasenameSiblingStillRefusesLeafGoneCandidate pins the N1
+// boundary on the kill path: an occupant whose .git names a gone admin leaf
+// is only a deregistration CANDIDATE — a listed entry sharing the leaf name
+// stays disqualifying on a probe that can authorize a delete, because a
+// same-repository orphan's stale pointer produces identical evidence while
+// the real registration survives in the listing. The kill must refuse and
+// keep the directory, the sibling and the record.
+func TestCleanup_SameBasenameSiblingStillRefusesLeafGoneCandidate(t *testing.T) {
 	sandboxHome(t)
 	repoRoot := createGitRepo(t)
 	runGit(t, repoRoot, "commit", "-q", "--allow-empty", "-m", "initial")
@@ -288,8 +288,8 @@ func TestCleanup_SameBasenameSiblingDoesNotBlockProvenDeregistration(t *testing.
 	runGit(t, repoRoot, "worktree", "add", "-q", "-b", "af-one", worktreePath)
 	runGit(t, repoRoot, "worktree", "add", "-q", "-b", "af-two", sibling)
 
-	// The #802 partial-remove state: our admin leaf is gone, the directory —
-	// including the .git pointer that names the gone leaf — survives.
+	// The leaf-gone state: our admin leaf is gone, the directory — including
+	// the .git pointer that names the gone leaf — survives.
 	leaf := filepath.Join(repoRoot, ".git", "worktrees", "fix")
 	require.NoError(t, os.RemoveAll(leaf))
 
@@ -303,13 +303,16 @@ func TestCleanup_SameBasenameSiblingDoesNotBlockProvenDeregistration(t *testing.
 
 	state, cleanupErr := gw.Cleanup()
 
-	// THE assertion: deregistration is proven by the gone leaf, so the kill
-	// settles — the unrelated same-basename entry may not hold the record.
-	require.NoError(t, cleanupErr,
-		"an occupant whose .git names a gone admin leaf is proven deregistered; "+
-			"an unrelated same-basename worktree must not keep the record forever")
-	assert.Equal(t, CleanupSettled, state)
-	assert.NoDirExists(t, worktreePath, "the deregistered directory must be removed")
+	// THE assertion: a listed same-basename entry keeps the leaf-gone miss
+	// unprovable — the run stays unknown and deletes nothing.
+	assert.NotEqual(t, CleanupSettled, state,
+		"a gone leaf cannot override a listed same-basename entry — "+
+			"a same-repository orphan's stale pointer looks identical (N1)")
+	require.Error(t, cleanupErr,
+		"a cleanup that could not prove deregistration must surface an error")
+	assert.False(t, gw.CleanupProvedClear(),
+		"an unknown answer must leave CleanupProvedClear() false")
+	assert.DirExists(t, worktreePath, "the directory must survive the unproven miss")
 
 	// The sibling is untouched: still registered, on disk, on its own branch.
 	assert.DirExists(t, sibling, "the unrelated sibling must survive")
@@ -350,11 +353,12 @@ func TestRemoveWorktreeDir_SameBasenameSiblingDoesNotBlockVerify(t *testing.T) {
 	assert.Contains(t, porcelain, sibling, "the sibling's registration must survive")
 }
 
-// TestRemoveWorktreeDir_SameBasenameSiblingDoesNotBlockDeregisteredDir pins
-// the same proof on the reset's delete-authorizing probe: the #802 partial
-// state (leaf gone, directory with .git survives) must remove through the
-// occupant's own pointer even while a same-basename sibling stays registered.
-func TestRemoveWorktreeDir_SameBasenameSiblingDoesNotBlockDeregisteredDir(t *testing.T) {
+// TestRemoveWorktreeDir_SameBasenameSiblingStillRefusesLeafGoneCandidate pins
+// the same N1 boundary on the reset's delete-authorizing probe: the leaf-gone
+// state (admin leaf gone, directory with .git survives) must NOT remove while
+// a same-basename sibling stays registered — the occupant's stale pointer
+// cannot be distinguished from a same-repository orphan's.
+func TestRemoveWorktreeDir_SameBasenameSiblingStillRefusesLeafGoneCandidate(t *testing.T) {
 	sandboxHome(t)
 	repoRoot := createGitRepo(t)
 	runGit(t, repoRoot, "commit", "-q", "--allow-empty", "-m", "initial")
@@ -369,12 +373,124 @@ func TestRemoveWorktreeDir_SameBasenameSiblingDoesNotBlockDeregisteredDir(t *tes
 
 	removed, err := RemoveWorktreeDir(repoRoot, worktreePath)
 
-	require.NoError(t, err,
-		"the occupant's .git names the gone admin leaf — deregistration is proven "+
-			"whatever else shares the leaf name")
-	assert.True(t, removed)
-	assert.NoDirExists(t, worktreePath)
+	assert.False(t, removed,
+		"a listed same-basename entry keeps the leaf-gone miss unprovable — nothing may be deleted")
+	require.ErrorIs(t, err, ErrWorktreeStillRegistered,
+		"the failure must be classifiable so reset PRESERVES the session record")
+	assert.DirExists(t, worktreePath, "the directory must survive the unproven miss")
 	assert.DirExists(t, sibling, "the unrelated sibling must survive")
+}
+
+// sameRepoOrphanRetargetRepo builds the N1 fixture from the #8013 round-3
+// review: the retargeted occupant is a same-repository ORPHAN with the same
+// leaf name. Its own .git names an admin leaf that is gone — evidence
+// indistinguishable from THIS worktree's deregistration on the leaf-gone arm,
+// while the listing still carries the session's own frozen registration under
+// that leaf name. A gone leaf may not override a listed same-basename entry
+// on any probe that can authorize a delete.
+//
+// Steps (the reviewer's setup): ln -> a, `worktree add -b af-sess ln/wt`
+// (git freezes <base>/a/wt under leaf "wt"); `worktree add -b old b/wt` (git
+// dedupes the admin leaf to "wt1") with uncommitted work; the leaf wt1 is
+// removed out of band (what the reviewer's move-away / `worktree prune` /
+// move-back sequence produces); then ln -> b, so the stored spelling ln/wt
+// resolves to the orphan b/wt.
+func sameRepoOrphanRetargetRepo(t *testing.T) (repoRoot, worktreePath, canary string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation needs privileges on Windows")
+	}
+	base := t.TempDir()
+	repoRoot = filepath.Join(base, "repo")
+	require.NoError(t, os.MkdirAll(repoRoot, 0o755))
+	runGit(t, repoRoot, "init", "-q", "-b", "master", ".")
+	runGit(t, repoRoot, "commit", "-q", "--allow-empty", "-m", "initial")
+
+	require.NoError(t, os.MkdirAll(filepath.Join(base, "a"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(base, "b"), 0o755))
+	require.NoError(t, os.Symlink(filepath.Join(base, "a"), filepath.Join(base, "ln")))
+
+	worktreePath = filepath.Join(base, "ln", "wt")
+	runGit(t, repoRoot, "worktree", "add", "-q", "-b", "af-sess", worktreePath)
+
+	orphan := filepath.Join(base, "b", "wt")
+	runGit(t, repoRoot, "worktree", "add", "-q", "-b", "old", orphan)
+	canary = filepath.Join(orphan, "uncommitted-work.txt")
+	require.NoError(t, os.WriteFile(canary, []byte("the orphan's uncommitted work"), 0o644))
+	orphanLeaf := filepath.Join(repoRoot, ".git", "worktrees", "wt1")
+	require.DirExists(t, orphanLeaf, "sanity: git deduped the orphan's admin leaf to wt1")
+	require.NoError(t, os.RemoveAll(orphanLeaf))
+
+	require.NoError(t, os.Remove(filepath.Join(base, "ln")))
+	require.NoError(t, os.Symlink(filepath.Join(base, "b"), filepath.Join(base, "ln")))
+
+	// Sanity: the listing names only the session's own frozen a/wt
+	// registration; the orphan is unlisted but still carries a .git pointer
+	// into the gone leaf wt1.
+	listing := gitOut(t, realGitPath(t), repoRoot, "worktree", "list", "--porcelain", "-z")
+	require.Contains(t, listing, filepath.Join(base, "a", "wt"),
+		"sanity: the session's own registration is still listed under its frozen spelling")
+	require.NotContains(t, listing, filepath.Join(base, "b", "wt"),
+		"sanity: the orphan is not listed — its admin leaf is gone")
+	pointer, err := os.ReadFile(filepath.Join(orphan, ".git"))
+	require.NoError(t, err, "sanity: the orphan still carries its .git pointer")
+	require.Contains(t, string(pointer), filepath.Join("worktrees", "wt1"),
+		"sanity: the orphan's .git names the gone admin leaf wt1")
+	return repoRoot, worktreePath, canary
+}
+
+// TestSameRepoOrphanSameLeafRefusesDelete is the N1 regression (the #8013
+// round-3 review's new P1): a gone admin leaf the occupant's .git names is
+// not proof of THIS worktree's deregistration when a same-basename entry is
+// still listed — a same-repository orphan's stale pointer produces exactly
+// that evidence while the session's own registration survives at a/wt. The
+// kill path and the reset must both refuse, keep the orphan's uncommitted
+// work, and keep the session's registration, leaf and branch — what master
+// did via the unconditional same-basename rule.
+func TestSameRepoOrphanSameLeafRefusesDelete(t *testing.T) {
+	t.Run("cleanup refuses", func(t *testing.T) {
+		sandboxHome(t)
+		repoRoot, worktreePath, canary := sameRepoOrphanRetargetRepo(t)
+
+		gw, err := NewGitWorktreeFromStorage(repoRoot, worktreePath, "sess", "af-sess", "abc123", false, true)
+		require.NoError(t, err)
+
+		state, cleanupErr := gw.Cleanup()
+
+		if _, statErr := os.Stat(filepath.Dir(canary)); statErr != nil {
+			t.Fatalf("Cleanup() deleted the same-repository orphan at %s because a gone admin leaf was "+
+				"read as THIS worktree's deregistration over a listed same-basename entry: %v\nA gone leaf "+
+				"proves deregistration only when no listed registration shares the leaf name — the orphan's "+
+				"stale .git pointer produces identical evidence.", filepath.Dir(canary), statErr)
+		}
+		assert.NotEqual(t, CleanupSettled, state,
+			"a listed same-basename entry must keep the leaf-gone miss unprovable — the run stays unknown")
+		require.Error(t, cleanupErr,
+			"a cleanup that could not prove deregistration must surface an error")
+		assert.False(t, gw.CleanupProvedClear(),
+			"an unknown answer must leave CleanupProvedClear() false — the #7970 retry trusts it")
+		assert.FileExists(t, canary, "the orphan's uncommitted work must survive")
+		assert.DirExists(t, filepath.Join(repoRoot, ".git", "worktrees", "wt"),
+			"the session's own registration leaf must survive")
+		branches := gitOut(t, realGitPath(t), repoRoot, "branch", "--list", "af-sess")
+		assert.NotEmpty(t, strings.TrimSpace(branches),
+			"the session's branch must survive — the listing shows a/wt still holds it")
+	})
+
+	t.Run("reset refuses", func(t *testing.T) {
+		sandboxHome(t)
+		repoRoot, worktreePath, canary := sameRepoOrphanRetargetRepo(t)
+
+		removed, err := RemoveWorktreeDir(repoRoot, worktreePath)
+
+		assert.False(t, removed,
+			"the reset must not delete the same-repository orphan over a listed same-basename entry")
+		require.ErrorIs(t, err, ErrWorktreeStillRegistered,
+			"the failure must be classifiable so reset PRESERVES the session record")
+		assert.FileExists(t, canary, "the orphan's uncommitted work must survive")
+		assert.DirExists(t, filepath.Join(repoRoot, ".git", "worktrees", "wt"),
+			"the session's own registration leaf must survive")
+	})
 }
 
 // TestWorktreeListed_UnresolvableUnrelatedEntrySkipped pins the #7992

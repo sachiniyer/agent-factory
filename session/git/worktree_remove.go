@@ -328,10 +328,15 @@ func worktreeRegisteredIn(repoRoot, worktreePath string, missAuthorizesDelete bo
 //   - The occupant's own .git names an admin leaf under a POSITIVELY
 //     IDENTIFIED metadata root and that leaf is gone, with the listing still
 //     proven complete (a second leaf could hide a surviving registration for
-//     this path while silently dropped): PROVEN deregistration, whatever else
-//     in the listing shares the leaf name. This is also what frees the
-//     same-basename deadlock — an unrelated registered worktree with the same
-//     leaf name no longer keeps the record forever.
+//     this path while silently dropped): PROVEN deregistration — unless, on a
+//     delete-authorizing probe, a listing entry still shares the leaf name.
+//     A gone leaf cannot distinguish this worktree's deregistration from a
+//     same-repository ORPHAN's stale pointer (the orphan's .git names a gone
+//     leaf while the session's registration survives in the listing under
+//     that basename — N1), so the same-basename rule stays on this arm too.
+//     The reset's post-remove verification, which authorizes no delete,
+//     remains the one unblock for a same-basename sibling (#8003 item 4,
+//     option (a)).
 //   - The occupant carries no .git pointer: ambiguous (a #802 orphan or an
 //     unrelated retarget occupant). When missAuthorizesDelete is set, a
 //     listing entry sharing the leaf name stays disqualifying evidence —
@@ -346,10 +351,12 @@ func worktreeRegisteredIn(repoRoot, worktreePath string, missAuthorizesDelete bo
 //
 // missAuthorizesDelete marks the one arbitration that differs by caller: the
 // kill path and the reset's pre-remove probe may delete on the answer, so the
-// same-basename rule keeps the retarget protection for the no-pointer
-// occupant; the reset's post-remove verification authorizes no delete, so it
-// drops that rule — `git branch -D` is refused while any worktree holds the
-// branch, which backstops a wrongly settled record.
+// same-basename rule keeps the retarget protection on both proven-candidate
+// arms — a .git-less retarget occupant, and a same-repository orphan whose
+// stale .git names a gone leaf (N1). The reset's post-remove verification
+// authorizes no delete, so it drops that rule — `git branch -D` is refused
+// while any worktree holds the branch, which backstops a wrongly settled
+// record.
 //
 // The registered-only sibling (requireRegisteredBranchMatch /
 // worktreeListedBranchBounded) already fail-closed on every miss with the
@@ -375,10 +382,33 @@ func distinguishListingMiss(porcelain, worktreePath, repoPath string, missAuthor
 				"Restore the origin's metadata (its .git directory, or the bare layout's HEAD/config/objects/refs), then retry",
 			worktreePath, occupantErr)
 	case errors.Is(occupantErr, errRegistrationLeafGone):
-		// The occupant's own leaf is gone under the identified root — but a
-		// SECOND leaf could still name this path while being silently dropped
-		// from the listing (an unreadable admin gitdir), so the listing must
-		// still be proven complete before the miss counts as deregistration.
+		// The occupant's own leaf is gone under the identified root — but on a
+		// probe that can authorize a delete, a listing entry sharing the leaf
+		// name stays disqualifying evidence here too (N1): a same-repository
+		// orphan whose own leaf is gone produces exactly this state — a stale
+		// .git naming a gone leaf, while the SESSION's registration survives in
+		// the listing under that basename. A gone leaf cannot distinguish the
+		// two, so it no longer overrides a same-basename entry; the post-remove
+		// verification may still drop the rule (option (a): it authorizes no
+		// delete, and `git branch -D` is refused while any worktree holds the
+		// branch). Then, on either mode, the listing must still be proven
+		// complete — a second leaf could hide a surviving registration for
+		// this path while being silently dropped (an unreadable admin gitdir).
+		if missAuthorizesDelete {
+			if colliding := listingBasenameCollision(porcelain, worktreePath); colliding != "" {
+				return fmt.Errorf(
+					"git's worktree listing did not match the recorded spelling for %s and the admin leaf the "+
+						"occupant's .git names is gone, but the listing still names %s with the same leaf name — "+
+						"a gone leaf cannot distinguish this worktree's deregistration from a same-repository "+
+						"orphan's stale pointer, so a same-basename entry stays disqualifying evidence on a "+
+						"probe that can authorize a delete; cannot determine whether git deregistered it, so "+
+						"the directory, the registration and the record are left in place. If %s is a stale "+
+						"registration, drop it with `git -C %s worktree prune`; if the worktree moved, re-link "+
+						"it with `git -C %s worktree repair %s`",
+					worktreePath, colliding, colliding,
+					config.ShellQuotePath(repoPath), config.ShellQuotePath(repoPath), config.ShellQuotePath(colliding))
+			}
+		}
 		if err := requireCompleteAbsenceProof(porcelain, repoPath, worktreePath); err != nil {
 			return fmt.Errorf(
 				"git's worktree listing did not match the recorded spelling for %s and the admin leaf the "+

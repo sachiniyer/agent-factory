@@ -33,9 +33,12 @@ import (
 //   - OCCUPANT ARBITRATION. The occupant at the recorded path arbitrates what
 //     the listing cannot: its own .git pointer names the admin leaf it was
 //     registered under, and a leaf that is GONE under the positively
-//     identified root proves deregistration whatever else shares the leaf
-//     name — closing the same-basename deadlock where an unrelated registered
-//     worktree kept the record forever.
+//     identified root is a deregistration CANDIDATE. On a probe that can
+//     authorize a delete, a listed same-basename entry still disqualifies it —
+//     a gone leaf cannot distinguish this worktree's deregistration from a
+//     same-repository orphan's stale pointer (N1) — so only the reset's
+//     post-remove verification, which authorizes no delete, may drop the
+//     same-basename rule on this arm (#8003 item 4, option (a)).
 //
 // The fail-closed sentinels below let distinguishListingMiss classify the
 // occupant probe's answer without mistaking a wrapped error for absence.
@@ -58,10 +61,11 @@ func metadataRootUnidentified(what string, inner error) error {
 var errOccupantPointerGone = errors.New(
 	"the occupant at the recorded path carries no .git pointer")
 
-// errRegistrationLeafGone marks PROVEN deregistration: the occupant's own .git
-// names an admin leaf under a positively identified metadata root, and that
-// leaf is gone — git released the registration regardless of what else in the
-// listing shares the leaf name.
+// errRegistrationLeafGone marks a deregistration CANDIDATE: the occupant's own
+// .git names an admin leaf under a positively identified metadata root, and
+// that leaf is gone. The candidate still needs the listing proven complete —
+// and, on a delete-authorizing probe, no listed same-basename entry (N1: a
+// same-repository orphan's stale .git produces identical evidence).
 var errRegistrationLeafGone = errors.New(
 	"the registration leaf the occupant's .git names is gone")
 
@@ -73,7 +77,8 @@ var errRegistrationLeafGone = errors.New(
 //   - nil — the occupant is bound bidirectionally to its live registration:
 //     still git-owned; the miss was a comparison artifact (retarget).
 //   - errRegistrationLeafGone — the occupant's .git names a leaf under the
-//     identified root, and that leaf is gone: proven deregistration.
+//     identified root, and that leaf is gone: a deregistration candidate the
+//     caller must still clear against the listing.
 //   - errOccupantPointerGone — no .git pointer at the occupant: ambiguous, the
 //     caller must finish the proof from the listing's completeness.
 //   - errMetadataRootUnidentified — the root could not be positively
