@@ -95,6 +95,31 @@ func TestNotePendingSwapRuntimeGoneDefersToTheScheduler(t *testing.T) {
 		"a scheduler-owned row must not be moved even on conclusive absence — its owner retries it this tick")
 }
 
+// TestRefreshStatuses_AutomaticSwapRecordedDeadKeepsTheRecoveryDoor pins the
+// #8022 review finding: a pending swap on a recorded-dead row is
+// transaction-owned under ANY swap kind — an ordinary probe answering alive
+// must not undo the recorded death and strand an AUTOMATIC swap on
+// Running + pending (restore-ineligible, scheduler-ineligible, kill-only).
+// The recovery door stays exactly where the strand-guard left it.
+func TestRefreshStatuses_AutomaticSwapRecordedDeadKeepsTheRecoveryDoor(t *testing.T) {
+	manager, repoID, inst, backend := deadCommittedSwapFixture(t)
+	// The committed retry's respawn left a live replacement behind when its
+	// notice failed — the strand-guard recorded Lost over it.
+	backend.mu.Lock()
+	backend.alive = true
+	backend.mu.Unlock()
+
+	manager.refreshInstanceStatus(repoID, inst)
+
+	require.Equal(t, session.LiveLost, inst.GetLiveness(),
+		"a live answer must not undo the recorded death on a pending-swap row — only its own recovery door may")
+	if _, _, pending := inst.PendingAccountSwap(); !pending {
+		t.Fatal("the poll must not touch the committed obligation")
+	}
+	require.Equal(t, session.LiveLost, persistedInstanceByTitle(t, repoID, inst.Title).Liveness,
+		"the recorded death stays durable — Running+pending on disk is the strand the guard removed")
+}
+
 // unknownAliveBackend turns the local probe's "no answer" into probeUnknown:
 // an unreachable agent server is an error, never an absence — the arm the fix
 // must keep silent (an ambiguous probe keeps today's behaviour).

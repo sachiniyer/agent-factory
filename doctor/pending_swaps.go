@@ -146,21 +146,34 @@ func pendingSwapConfirmable(inst session.InstanceData) bool {
 // the --delivered attestation while the verdict is confirmable, the committed
 // swap's own door — restore for a recorded-dead row, the handoff retry for a
 // live one — and kill as the destructive exit (#8022).
+//
+// Every command carries the session's own project: the inventory spans every
+// project the daemon holds, but these verbs default --repo to the caller's
+// current directory — a same-titled session there would otherwise take the
+// action this row was reported for (#8022 review). A record with no RepoPath
+// cannot spell its scope as a path, so those remedies stay title-scoped; the
+// warning already names its display path.
 func pendingSwapRemedies(inst session.InstanceData) []string {
+	scoped := func(argv []string) []string {
+		if inst.Worktree.RepoPath == "" {
+			return argv
+		}
+		return append(argv, "--repo", inst.Worktree.RepoPath)
+	}
 	var remedies []string
 	if pendingSwapConfirmable(inst) {
-		delivered := shellsuggest.PositionalCommand("af", []string{"sessions", "retry-limit", "--delivered"}, inst.Title)
+		delivered := shellsuggest.PositionalCommand("af", scoped([]string{"sessions", "retry-limit", "--delivered"}), inst.Title)
 		remedies = append(remedies, fmt.Sprintf("attest the notice landed with `%s`", delivered))
 	}
 	if pendingSwapCommitted(inst) {
 		if inst.Liveness == session.LiveLost || inst.Liveness == session.LiveDead {
-			restore := shellsuggest.PositionalCommand("af", []string{"sessions", "restore"}, inst.Title)
+			restore := shellsuggest.PositionalCommand("af", scoped([]string{"sessions", "restore"}), inst.Title)
 			remedies = append(remedies, fmt.Sprintf("restore it under the committed account with `%s`", restore))
 		} else {
-			retry := shellsuggest.PositionalCommand("af", []string{"sessions", "handoff", "--account", inst.PendingAccountSwap.To}, inst.Title)
+			retry := shellsuggest.PositionalCommand("af", scoped([]string{"sessions", "handoff", "--account", inst.PendingAccountSwap.To}), inst.Title)
 			remedies = append(remedies, fmt.Sprintf("retry the committed swap with `%s`", retry))
 		}
 	}
-	kill := shellsuggest.PositionalCommand("af", []string{"sessions", "kill"}, inst.Title)
+	kill := shellsuggest.PositionalCommand("af", scoped([]string{"sessions", "kill"}), inst.Title)
 	return append(remedies, fmt.Sprintf("remove the row with `%s`", kill))
 }

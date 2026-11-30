@@ -608,11 +608,19 @@ func (m *Manager) refreshInstanceStatus(repoID string, instance *session.Instanc
 		return
 	}
 	manualSwap, _ := instance.PendingManualAccountSwap()
-	if _, _, pending := instance.PendingAccountSwap(); pending && (manualSwap || instance.GetLiveness() == session.LiveLimitReached) {
+	liveness := instance.GetLiveness()
+	recordedGone := liveness == session.LiveLost || liveness == session.LiveDead
+	if _, _, pending := instance.PendingAccountSwap(); pending && (manualSwap || liveness == session.LiveLimitReached || recordedGone) {
 		// The selected identity is durable but its replacement launch/notice is not
 		// complete. ResumeLimitedSessions owns this row later in the same tick; a
 		// normal status probe must not rewrite its checkpointed liveness and route
-		// it through ordinary recovery. Manual checkpoints can also be healthy.
+		// it through ordinary recovery. A recorded-dead row under ANY swap kind
+		// stays skipped for the same reason in reverse: the pending record owns
+		// its recovery door (the committed retry restore re-proves), and an
+		// ordinary probe answering alive here would undo the recorded death and
+		// strand an automatic swap on Running + pending — restore-ineligible,
+		// scheduler-ineligible, kill-only (#8022). Manual checkpoints can also
+		// be healthy.
 		// Its pane still feeds the notice re-verification watch (#6767): the one
 		// observation this row needs while every other consumer stays skipped.
 		// The skip protects the checkpointed liveness from an ordinary probe's

@@ -210,6 +210,37 @@ func TestCheckPendingAccountSwapsAutomaticKind(t *testing.T) {
 		"no committed target means no handoff retry can be suggested")
 }
 
+// TestCheckPendingAccountSwapsRemediesScopeToTheRowsProject pins the #8022
+// review finding: the inventory spans every project the daemon holds, so a
+// remedy that names only a title would act on a same-titled session in the
+// caller's own project — every generated command carries --repo.
+func TestCheckPendingAccountSwapsRemediesScopeToTheRowsProject(t *testing.T) {
+	report := runPendingSwapCheck(pendingSwapInventory([]session.InstanceData{{
+		Title:               "stuck swap",
+		Liveness:            session.LiveLost,
+		Account:             "work",
+		AccountAutoSelected: true,
+		Worktree:            session.GitWorktreeData{RepoPath: "/srv/projects/other"},
+		PendingAccountSwap: &session.AccountSwapData{
+			To:                       "work",
+			ReplacementPanesStarted:  true,
+			MissionDeliveryStatus:    session.PromptCouldNotConfirm,
+			MissionDeliveryAttemptAt: time.Now().Add(-pendingSwapStaleThreshold - time.Minute),
+		},
+		UpdatedAt: time.Now().Add(-time.Hour),
+	}}))
+
+	rows := findCheckRows(report, "pending account swap")
+	require.Len(t, rows, 1)
+	require.Contains(t, rows[0].Remediation, "--repo /srv/projects/other",
+		"every remedy must target the reported session's project, not the caller's cwd")
+	for _, verb := range []string{"retry-limit", "restore", "sessions kill"} {
+		require.Contains(t, rows[0].Remediation, verb)
+	}
+	// The scoped form places --repo before the -- positional terminator.
+	require.Regexp(t, `retry-limit --delivered --repo \S+ -- `, rows[0].Remediation)
+}
+
 // TestCheckPendingAccountSwapsBlindInventoryIsAWarning mirrors every other
 // inventory consumer: an unreadable session list is a warning plus an
 // incomplete mark, never a silent pass.

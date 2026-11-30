@@ -389,6 +389,10 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 		stateKey := stableSessionKey(repoID, instance)
 		m.clearRemoteLoss(stateKey)
 		m.clearLostRestoreEpisode(stateKey)
+		// The heal rebuilds no worktree, so admission's span ends here —
+		// persistSettlement takes the repo start lock, and holding admission
+		// across it inverts CreateSession's start->admission order (#6197).
+		releaseAdmission()
 		if settleErr := m.persistSettlement(repoID, key, instance); settleErr != nil {
 			failure := fmt.Errorf(
 				"session %q was confirmed alive, but its healed state could not be written to disk: %w",
