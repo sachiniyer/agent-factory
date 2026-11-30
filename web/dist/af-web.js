@@ -7068,7 +7068,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "e5b474557322";
+var CLIENT_VERSION = "4b9f4acf4d0c";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -15825,6 +15825,18 @@ var SplitView = class {
   // sets stopped before xterm tears the textarea down), so the callback alone would
   // leave it stale-true across a session switch and arm a spurious refocus.
   termHoldsFocus = false;
+  // The session and leaf whose terminal held the keyboard when a deselect tore
+  // the view down — the only memory that the keyboard was interrupted rather
+  // than deliberately detached, since the disposed terminal's suppressed blur
+  // never reaches onPaneFocus. The different-session branch consumes it: when
+  // the SAME session is re-shown right after (its row flapped unopenable
+  // mid-op and came back — e.g. a lost session's restore fence projects no
+  // lifecycle_action until ConfirmLive, so isOpenableSession drops it for the
+  // op's duration), the rebuilt pane gets the keyboard back instead of leaving
+  // it silently on document.body while store.focus still reads "terminal"
+  // (#8053). Null when the deselected view had no terminal attached — a
+  // detached (rail-mode) operator is never re-attached.
+  interruptedTermFocus = null;
   // Last values reported via onLayout, so a no-op reconcile never re-fires it (which
   // would re-enter the store→rerender→setSession loop).
   lastFocusedTab = -1;
@@ -15873,6 +15885,7 @@ var SplitView = class {
     const tabCount = tabIds.length > 0 ? tabIds.length : 1;
     const nextSynth = synthIdentities(tabKinds, tabNames);
     if (sessionId === null || token2 === null) {
+      this.captureInterruptedTermFocus();
       this.teardown();
       this.sessionId = null;
       this.tree = null;
@@ -15906,8 +15919,12 @@ var SplitView = class {
       tabKinds
     );
     this.retain(sessionId, this.tree, tabIds);
-    this.focusedId = leaves(this.tree)[0]?.id ?? null;
+    const interrupted = this.takeInterruptedTermFocus(sessionId);
+    this.focusedId = this.reselectFocusedLeaf(interrupted);
     this.reconcile();
+    if (interrupted && this.focusParkedOnBody()) {
+      this.reEngageFocusedPane();
+    }
     this.report();
   }
   /** The tab `sessionId` will actually be shown on once selected: the focused pane's
@@ -16019,6 +16036,7 @@ var SplitView = class {
   /** Takes the keyboard away from every pane (back to rail nav). */
   blur() {
     this.pendingRefocus = false;
+    this.interruptedTermFocus = null;
     for (const pane of this.panes.values()) {
       pane.term?.blur();
     }
@@ -16077,6 +16095,7 @@ var SplitView = class {
     this.trees.clear();
     this.sessionId = null;
     this.tree = null;
+    this.interruptedTermFocus = null;
     this.lastFocusedTab = -1;
     this.lastShown = "";
     this.lastPaneCount = 0;
@@ -16456,6 +16475,16 @@ var SplitView = class {
     if (!focusedRebuilt && !focusedDropped || !this.termHoldsFocus) {
       return;
     }
+    this.reEngageFocusedPane();
+  }
+  /** The outcome half of reEngageFocusAfterRebuild: the focused pane gets the
+   *  keyboard back when it has a terminal, else the suppressed blur is reported
+   *  so store.focus lands on "rail" (the right mode when the focused pane ceases
+   *  to be a terminal) instead of staying pinned on a dead "terminal". setSession
+   *  also calls it directly for the deselect→reselect flap (#8053): there the
+   *  same desync stands, but the reEngageFocusAfterRebuild gate does not reach
+   *  it — teardown cleared termHoldsFocus during the gap. */
+  reEngageFocusedPane() {
     const focused = this.focusedId ? this.panes.get(this.focusedId) : null;
     if (focused?.term) {
       this.refocus();
@@ -16463,6 +16492,42 @@ var SplitView = class {
       this.cb.onFocusChange(false);
       this.termHoldsFocus = false;
     }
+  }
+  /** Records that the session about to be torn down held the keyboard, and in
+   *  which pane. Called by setSession's deselect branch BEFORE teardown clears
+   *  termHoldsFocus; the disposed terminal's blur is suppressed, so without
+   *  this record the interruption is invisible to the re-show (#8053).
+   *  Deliberately does NOT clear an existing record on a no-op deselect: a
+   *  second setSession(null) during the same unbound gap (syncSplit runs on
+   *  every store change) has nothing attached, and overwriting with null would
+   *  forget the interruption before the session comes back. */
+  captureInterruptedTermFocus() {
+    if (this.termHoldsFocus && this.sessionId) {
+      this.interruptedTermFocus = { sessionId: this.sessionId, leafId: this.focusedId };
+    }
+  }
+  /** Answers whether `sessionId` is the session the last deselect interrupted
+   *  mid-keystroke, and clears the record either way — consumption is
+   *  unconditional so a stale record cannot arm a later, unrelated show. */
+  takeInterruptedTermFocus(sessionId) {
+    const record = this.interruptedTermFocus?.sessionId === sessionId ? { leafId: this.interruptedTermFocus.leafId } : null;
+    this.interruptedTermFocus = null;
+    return record;
+  }
+  /** The leaf the newly shown session's focus should start on: the leaf the
+   *  keyboard was interrupted in when this show re-selects that same session
+   *  and the leaf survived the gap, else the tree's first leaf (#8053). */
+  reselectFocusedLeaf(interrupted) {
+    if (interrupted?.leafId && this.tree && findLeaf(this.tree, interrupted.leafId)) {
+      return interrupted.leafId;
+    }
+    return this.tree ? leaves(this.tree)[0]?.id ?? null : null;
+  }
+  /** Whether DOM focus still sits where a teardown leaves it — parked on
+   *  document.body (or nowhere) — rather than on a control the operator chose
+   *  during the deselect gap (#8053). */
+  focusParkedOnBody() {
+    return document.activeElement === null || document.activeElement === document.body;
   }
   createPane(leaf) {
     const container = el("div", "af-pane");
