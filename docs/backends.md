@@ -468,8 +468,15 @@ user's real home and mounts it only if it exists, so:
       - On the account path, an image `GIT_SSH_COMMAND` (for example
         `-i deploykey`) no longer reaches the agent-server's own fetch
         or archive push — the selector pins `ssh` unless the operator
-        forwards `GIT_SSH_COMMAND`/`GIT_SSH`; `ssh.identity_file`
-        remains the supported route to a deploy key.
+        forwards `GIT_SSH_COMMAND`/`GIT_SSH` through
+        `session_env_passthrough` with a host value, and
+        `afGitScopedEnvironment` keeps that forwarded value verbatim for
+        every git af itself runs in the container. For a deploy key:
+        forward `GIT_SSH_COMMAND` set to e.g. `ssh -i /keys/deploy` and
+        mount the key into the container at that same path with
+        `docker.run_args -v` (`ssh.identity_file` only feeds the remote
+        SSH runtime's login key — nothing hands it to git inside a
+        docker container).
       - An image `ENV` proxy (`ENV HTTPS_PROXY=…`) no longer reaches
         af's provisioning git — only a `session_env_passthrough`
         forward does.
