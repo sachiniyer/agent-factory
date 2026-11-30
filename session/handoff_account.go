@@ -58,6 +58,22 @@ func (i *Instance) pendingAccountSwapRetryTargetLocked(agent, account string) bo
 	return true
 }
 
+// pendingAccountSwapCommittedLocked is the session-domain mirror of the
+// daemon's committedAccountSwap decision minus its backend-capability check
+// (which cannot run under i.mu and is meaningless on a client-side rebuild
+// with no backend bound): the pending record's identity checkpoint landed —
+// its To IS the session's Account, written in the same critical section — and
+// the selection is consistent with the record's kind. It is what lets a
+// recorded-dead row project the restore verb only when the committed swap's
+// own recovery would admit it (#8022): an undecidable record's restore always
+// refuses, so projecting it would offer a control that can never succeed.
+// Caller holds i.mu.
+func (i *Instance) pendingAccountSwapCommittedLocked() bool {
+	pending := i.pendingAccountSwap
+	return pending != nil && strings.TrimSpace(pending.To) != "" &&
+		pending.To == i.Account && (i.accountAutoSelected || pending.Manual)
+}
+
 // PendingAccountSwapTarget reports the agent enum the committed manual swap was
 // requested under — the trailing ledger entry's To — or "" when no committed
 // manual transaction is pending. A same-agent alias (`--to aider` whose

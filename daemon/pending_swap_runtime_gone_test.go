@@ -75,6 +75,26 @@ func TestNotePendingSwapRuntimeGoneKeepsALiveCheckpoint(t *testing.T) {
 	require.Equal(t, session.LiveRunning, saved.Liveness)
 }
 
+// TestNotePendingSwapRuntimeGoneDefersToTheScheduler pins the ownership gate
+// (#8022 N1): a pending swap the scheduler itself re-admits — a retriable
+// verdict on a live manual row, or any non-uncommitted limit-parked one — is
+// mid-flight, not orphaned. The probe may still answer conclusive-absent, but
+// ResumeLimitedSessions owns the retirement this tick; recording Lost first
+// would steal the row from its automatic owner.
+func TestNotePendingSwapRuntimeGoneDefersToTheScheduler(t *testing.T) {
+	m, repo, inst, _ := pendingSwapReadyFixture(t, false)
+	from, to, pending := inst.PendingAccountSwap()
+	require.True(t, pending)
+	// Retire the unconfirmed verdict for a positively-missed one: that is the
+	// exact half of the durable record the scheduler's admission reads.
+	require.NoError(t, inst.RecordPendingAccountSwapNoticeDelivery(from, to, session.PromptNotDelivered))
+
+	m.notePendingSwapRuntimeGone(repo, daemonInstanceKey(repo, inst.Title), inst)
+
+	require.Equal(t, session.LiveRunning, inst.GetLiveness(),
+		"a scheduler-owned row must not be moved even on conclusive absence — its owner retries it this tick")
+}
+
 // unknownAliveBackend turns the local probe's "no answer" into probeUnknown:
 // an unreachable agent server is an error, never an absence — the arm the fix
 // must keep silent (an ambiguous probe keeps today's behaviour).

@@ -147,7 +147,7 @@ func opIsTeardown(op InFlightOp) bool {
 // a worktree the daemon cannot reach, and Restore's live recheck would refuse
 // — both verbs fail on press exactly like the #2500 fence above, so the flag
 // hides them for the outage's duration while Kill stays available.
-func lifecycleActionFor(id, title string, liveness Liveness, op InFlightOp, startupStateUnknown, userKilled, pendingAccountSwap, unreachable, pruned bool) LifecycleAction {
+func lifecycleActionFor(id, title string, liveness Liveness, op InFlightOp, startupStateUnknown, userKilled, pendingAccountSwap, pendingSwapCommitted, unreachable, pruned bool) LifecycleAction {
 	// A pruned row's worktree is gone by design: restore would refuse it by naming
 	// the kept branch, so projecting the verb offers a control that can never
 	// succeed (#5189).
@@ -161,11 +161,14 @@ func lifecycleActionFor(id, title string, liveness Liveness, op InFlightOp, star
 	if pendingAccountSwap {
 		// A pending swap on a live row still refuses every verb: the committed
 		// transaction's own retry owns it (#6773). A row whose runtime is
-		// recorded gone under that swap is different — its only move left is
-		// the restore door, which routes through the swap's own recovery under
-		// the committed incoming account (#8022). Archive still refuses on the
-		// record, so it must not be the verb offered here.
-		if liveness == LiveLost || liveness == LiveDead {
+		// recorded gone under that swap is different — but only a COMMITTED
+		// record gets the restore door, which routes through the swap's own
+		// recovery under the committed incoming account (#8022). An
+		// undecidable record's restore always refuses, so the row offers no
+		// verb at all — its exits (--delivered, kill) live on other axes.
+		// Archive still refuses on the record, so it must not be the verb
+		// offered here either way.
+		if (liveness == LiveLost || liveness == LiveDead) && pendingSwapCommitted {
 			return LifecycleActionRestore
 		}
 		return LifecycleActionNone
@@ -232,7 +235,7 @@ func canKillFor(id string, op InFlightOp) bool {
 func (i *Instance) LifecycleAction() LifecycleAction {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
-	return lifecycleActionFor(i.ID, i.Title, i.liveness, i.inFlightOp, i.startupStateUnknown, i.userKilled, i.pendingAccountSwap != nil, i.unreachableDataLocked() != nil, !i.prune.prunedAt.IsZero())
+	return lifecycleActionFor(i.ID, i.Title, i.liveness, i.inFlightOp, i.startupStateUnknown, i.userKilled, i.pendingAccountSwap != nil, i.pendingAccountSwapCommittedLocked(), i.unreachableDataLocked() != nil, !i.prune.prunedAt.IsZero())
 }
 
 // CanKill reports whether interactive clients may offer explicit teardown for

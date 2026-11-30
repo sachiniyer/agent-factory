@@ -880,14 +880,16 @@ func TestPendingAccountSwapRecoveryAdmitsTheCommittedRetryOnAGoneRuntime(t *test
 	require.Equal(t, LifecycleActionNone, live.LifecycleAction())
 	require.Equal(t, LifecycleActionNone, live.ToInstanceData().LifecycleAction)
 
-	// An UNCOMMITTED pending marker on a dead row keeps its restore door but
-	// no retry suppression: the record cannot prove which side owns the row,
-	// so the begins keep their ordinary refusals.
+	// An UNCOMMITTED pending marker on a dead row projects no restore verb at
+	// all — the restore fork always refuses on a record that cannot prove
+	// commitment, so projecting Restore would offer a door that cannot open —
+	// and the begins keep their ordinary refusals.
 	uncommitted := newPending()
 	uncommitted.liveness = LiveLost
 	uncommitted.Account = "ambient"
-	require.Equal(t, LifecycleActionRestore, uncommitted.LifecycleAction(),
-		"a recorded-dead row keeps its restore door even when the pending record cannot route it")
+	require.Equal(t, LifecycleActionNone, uncommitted.LifecycleAction(),
+		"restore always refuses an uncommitted record — the verb must not be projected")
+	require.Equal(t, LifecycleActionNone, uncommitted.ToInstanceData().LifecycleAction)
 	require.ErrorContains(t, uncommitted.ValidateHandoffRuntimeAction("", "work"), "account swap")
 	require.ErrorContains(t, uncommitted.BeginManualAccountSwap(), "account swap")
 	require.ErrorContains(t, uncommitted.BeginLimitResume(), "not blocked on a usage limit")

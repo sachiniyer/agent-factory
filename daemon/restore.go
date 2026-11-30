@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/agentproto"
@@ -152,10 +153,14 @@ func (m *Manager) RestoreSession(req RestoreSessionRequest) (string, session.Ins
 // panes, verdict, or durable obligation, and the committed retry's own
 // machinery already owns every lock the recovery needs.
 //
-// An UNCOMMITTED record cannot say which side owns recovery — the identity
-// checkpoint never landed — so the refusal names the row's two exits:
-// attesting the notice landed retires the obligation and hands the row to
-// ordinary restore, and kill is the destructive exit.
+// A record the committed-swap test does not recognize splits two ways. An
+// UNCOMMITTED one (its To never became the session's Account) cannot say
+// which side owns recovery — the identity checkpoint never landed — so the
+// refusal names only the exits THIS row admits: the --delivered attestation
+// when its verdict is still confirmable, and kill. A record whose To DID land
+// as the account is committed — the refusal says so — but the swap's own
+// recovery cannot drive it (an unsupported backend, or a record that no
+// longer matches the selection), so the same exits apply.
 func (m *Manager) restorePendingSwapLostSession(repoID, title string, instance *session.Instance) (string, error) {
 	key := daemonInstanceKey(repoID, title)
 	unlock := m.lockTarget(repoID, title)
@@ -178,12 +183,7 @@ func (m *Manager) restorePendingSwapLostSession(repoID, title string, instance *
 		if !stillPending {
 			return "", fmt.Errorf("session %q's pending account swap retired before restore could start; retry the restore", title)
 		}
-		delivered := shellsuggest.PositionalCommand("af", []string{"sessions", "retry-limit", "--delivered"}, title)
-		kill := shellsuggest.PositionalCommand("af", []string{"sessions", "kill"}, title)
-		return "", fmt.Errorf(
-			"cannot restore session %q: its account swap from %q to %q never committed, so af cannot prove which account a recovery would run under. "+
-				"If you know the replacement's notice already landed, `%s` retires the pending record and hands the row to ordinary restore; otherwise `%s` removes the row",
-			title, from, to, delivered, kill)
+		return "", pendingSwapRestoreRefusal(title, instance, from, to)
 	}
 	outcome, _, err := m.resumeFromLimitLockedOutcome(repoID, key, instance, title, swap, true)
 	if err != nil {
@@ -196,6 +196,37 @@ func (m *Manager) restorePendingSwapLostSession(repoID, title string, instance *
 		return "", fmt.Errorf("cannot restore session %q: its committed account swap declined the retry", title)
 	}
 	return restoredArchiveResult(instance, instance.GetWorktreePath())
+}
+
+// pendingSwapRestoreRefusal renders the dead-row pending-swap refusal: the
+// reason the swap's own recovery could not drive this row, then ONLY the
+// exits the row actually admits. "Never committed" is stated only when the
+// record's To never landed as the session's Account — To == Account is sound
+// proof of commitment, and calling that record uncommitted would misdirect
+// the operator. --delivered is named only while CanConfirmPendingAccountSwapDelivery
+// admits it; kill is always the destructive exit.
+func pendingSwapRestoreRefusal(title string, instance *session.Instance, from, to string) error {
+	current, currentAuto := instance.AccountSelection()
+	manual, _ := instance.PendingManualAccountSwap()
+	var reason string
+	switch {
+	case strings.TrimSpace(to) == "" || current != to:
+		reason = fmt.Sprintf("its account swap from %q to %q never committed — the identity checkpoint never landed — so af cannot prove which account a recovery would run under", from, to)
+	case !instance.SupportsAutomaticAccountSwap():
+		reason = fmt.Sprintf("its account swap committed to %q, but this session's backend cannot run the swap's own recovery", to)
+	case !currentAuto && !manual:
+		reason = fmt.Sprintf("its account swap committed to %q, but the recorded transaction no longer matches the session's account selection", to)
+	default:
+		reason = fmt.Sprintf("its account swap committed to %q, but af cannot prove the recorded transaction still owns recovery", to)
+	}
+	var exits []string
+	if instance.CanConfirmPendingAccountSwapDelivery() {
+		delivered := shellsuggest.PositionalCommand("af", []string{"sessions", "retry-limit", "--delivered"}, title)
+		exits = append(exits, fmt.Sprintf("if the replacement's notice already landed, `%s` retires the pending record and hands the row to ordinary restore", delivered))
+	}
+	kill := shellsuggest.PositionalCommand("af", []string{"sessions", "kill"}, title)
+	exits = append(exits, fmt.Sprintf("`%s` removes the row", kill))
+	return fmt.Errorf("cannot restore session %q: %s. %s", title, reason, strings.Join(exits, "; "))
 }
 
 func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *session.Instance, force bool) (string, error) {

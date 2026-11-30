@@ -37,17 +37,21 @@ func TestCheckPendingAccountSwapsSkipsWhenDaemonIsSilent(t *testing.T) {
 }
 
 // TestCheckPendingAccountSwapsStaleRowNamesTheEscapes is the #8022 SURFACED
-// property: a swap that outlived the re-verification window is reported with
-// the session, its age, and every exit the operator can take — the committed
-// swap's own retry, the --delivered attestation, and kill.
+// property: an orphaned swap — an unconfirmed verdict nothing retries — that
+// outlived the re-verification window is reported with the session, its age,
+// and every exit the operator can take: the committed swap's own retry, the
+// --delivered attestation, and kill.
 func TestCheckPendingAccountSwapsStaleRowNamesTheEscapes(t *testing.T) {
 	report := runPendingSwapCheck(pendingSwapInventory([]session.InstanceData{{
 		Title:    "stuck swap",
 		Liveness: session.LiveReady,
+		Account:  "personal",
 		PendingAccountSwap: &session.AccountSwapData{
 			Manual:                   true,
 			From:                     "work",
 			To:                       "personal",
+			ReplacementPanesStarted:  true,
+			MissionDeliveryStatus:    session.PromptCouldNotConfirm,
 			MissionDeliveryAttemptAt: time.Now().Add(-pendingSwapStaleThreshold - time.Minute),
 		},
 		UpdatedAt: time.Now().Add(-time.Hour),
@@ -117,6 +121,41 @@ func TestCheckPendingAccountSwapsSkipsRowsThatAreNotStuck(t *testing.T) {
 			},
 			UpdatedAt: now.Add(-time.Hour),
 		},
+		{ // parked at the incoming account's wall: the scheduler's own owner —
+			// however old, mid-flight is not stuck (#8022 N6)
+			Title:    "wall-parked swap",
+			Liveness: session.LiveLimitReached,
+			PendingAccountSwap: &session.AccountSwapData{
+				To:                       "work",
+				MissionDeliveryAttemptAt: now.Add(-24 * time.Hour),
+			},
+			UpdatedAt: now.Add(-24 * time.Hour),
+		},
+		{ // a live committed manual swap with a retriable verdict: the scheduler
+			// re-admits it, so however stale the row looks it is owned
+			Title:    "owned manual swap",
+			Liveness: session.LiveRunning,
+			PendingAccountSwap: &session.AccountSwapData{
+				Manual:                   true,
+				To:                       "work",
+				MissionDeliveryAttemptAt: now.Add(-24 * time.Hour),
+			},
+			UpdatedAt: now.Add(-24 * time.Hour),
+		},
+		{ // startup-unknown gating: the scheduler refuses it too, but an
+			// unproved row is a boot question, not a stuck swap
+			Title:               "unknown swap",
+			Liveness:            session.LiveReady,
+			StartupStateUnknown: true,
+			PendingAccountSwap: &session.AccountSwapData{
+				Manual:                   true,
+				To:                       "work",
+				ReplacementPanesStarted:  true,
+				MissionDeliveryStatus:    session.PromptCouldNotConfirm,
+				MissionDeliveryAttemptAt: now.Add(-24 * time.Hour),
+			},
+			UpdatedAt: now.Add(-24 * time.Hour),
+		},
 		{ // no pending swap at all
 			Title:    "plain session",
 			Liveness: session.LiveReady,
@@ -150,11 +189,15 @@ func TestCheckPendingAccountSwapsUsesTheEarlierClock(t *testing.T) {
 
 // TestCheckPendingAccountSwapsAutomaticKind distinguishes the automatic swap
 // wording, and a missing To omits the committed-retry remedy it cannot name.
+// The verdict is unconfirmed so the scheduler has already declined the row —
+// that is what makes a limit-parked swap warnable.
 func TestCheckPendingAccountSwapsAutomaticKind(t *testing.T) {
 	report := runPendingSwapCheck(pendingSwapInventory([]session.InstanceData{{
 		Title:    "auto swap",
 		Liveness: session.LiveLimitReached,
 		PendingAccountSwap: &session.AccountSwapData{
+			ReplacementPanesStarted:  true,
+			MissionDeliveryStatus:    session.PromptCouldNotConfirm,
 			MissionDeliveryAttemptAt: time.Now().Add(-pendingSwapStaleThreshold - time.Minute),
 		},
 		UpdatedAt: time.Now().Add(-time.Hour),

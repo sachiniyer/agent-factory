@@ -51,7 +51,10 @@ func (i *Instance) CanConfirmPendingAccountSwapDelivery() bool {
 // attestation speaks only for the obligation, so the transaction retires and
 // the recorded liveness stands — the ordinary restore path then owns the
 // runtime question under the committed incoming account, never the swapped-
-// away one the pending record's From names.
+// away one the pending record's From names. A startup-unknown flag on such a
+// row stands too: it is runtime proof the skipped probe never supplied, and
+// it keeps the lost-restore loop out of a worktree a detached child may still
+// be writing until a recovery's own probe resolves it.
 //
 // A row parked at its usage-limit wall splits on the wall's ATTRIBUTION, not
 // the swap's kind (#6799). Either kind may be parked at the INCOMING
@@ -98,7 +101,17 @@ func (i *Instance) ConfirmPendingAccountSwapDelivery(from, to string) error {
 		return fmt.Errorf("session %q is busy (%v)", i.Title, i.inFlightOp)
 	}
 	lv, op, resetAt := i.lifecycleStateLocked()
-	i.resolveStartupStateLocked()
+	if i.liveness != LiveLost && i.liveness != LiveDead {
+		// The daemon probed the pane alive before honoring this attestation —
+		// the runtime proof that discharges a startup-unknown flag. A
+		// recorded-dead row was attested WITHOUT that probe (#8022): the
+		// attestation retires only the delivery obligation, so a blind-teardown
+		// marker (ErrAccountSwapAgentTeardownBlind's suppress-retries record)
+		// stays until a recovery's own probe proves the binding — clearing it
+		// here would let the lost-restore loop respawn into a worktree a
+		// detached child may still be writing.
+		i.resolveStartupStateLocked()
+	}
 	if i.inFlightOp == OpRespawning {
 		// The daemon holds the op lock while calling, so a respawn fence still
 		// up here is orphaned bookkeeping — a crashed/abandoned resume — not a

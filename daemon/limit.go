@@ -367,6 +367,12 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 			m.publishSessionSnapshot(repoID, instance)
 		}
 	}()
+	// Registered AFTER the EndLimitResume defer above so it runs while
+	// OpRespawning is still held — RestoreLivenessUnderResumeFence refuses
+	// otherwise (#8022 N2: the strand-guard's own comment explains the shape).
+	defer func() {
+		m.unstrandDeadOriginSwapRetry(instance, requestedTitle, accountSwap, originalLiveness, resultErr)
+	}()
 
 	forceRespawn := false
 	configFenceHeld := false

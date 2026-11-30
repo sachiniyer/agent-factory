@@ -1138,11 +1138,7 @@ func TestResumeLimitedSessions_CommittedSwapFinishesAfterAutoResumeOptOut(t *tes
 
 func TestRefreshStatuses_PendingAccountSwapKeepsLimitStateForDelivery(t *testing.T) {
 	manager, repoID, repoPath := newStatusTestManager(t)
-	// A live backend pins the protection half of #8022's split: an answered-alive
-	// probe under the pending swap never rewrites the checkpointed limit state.
-	// The conclusive-absence arm is covered by pending_swap_runtime_gone_test.go
-	// and PendingAccountSwapDoesNotSuppressNonLimitRows below.
-	backend := session.NewFakeBackend()
+	backend := &deadTmuxBackend{FakeBackend: session.NewFakeBackend()}
 	inst := registerStarted(t, manager, repoID, repoPath, "pending-swap", backend, true, session.Running)
 	inst.SetLimitReached(time.Now().Add(time.Hour))
 	if err := inst.BeginLimitResume(); err != nil {

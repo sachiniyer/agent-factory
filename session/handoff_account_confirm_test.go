@@ -570,6 +570,10 @@ func TestConfirmPendingAccountSwapDeliveryOnAGoneRuntimeRetiresOnlyTheObligation
 			inst := confirmableManualSwap(PromptSentUnverified)
 			inst.ID = "swap-id"
 			inst.liveness = tc.dead
+			// The blind-teardown marker shape: startup-unknown is runtime proof
+			// the skipped probe never supplied, so --delivered must leave it
+			// gated on a recovery's own probe (#8022 N3).
+			inst.MarkStartupStateUnknown()
 			require.True(t, inst.CanConfirmPendingAccountSwapDelivery())
 
 			require.NoError(t, inst.ConfirmPendingAccountSwapDelivery("work", "personal"))
@@ -578,8 +582,10 @@ func TestConfirmPendingAccountSwapDeliveryOnAGoneRuntimeRetiresOnlyTheObligation
 			require.Nil(t, inst.accountSwapLaunch, "and its admitted launch plan")
 			require.Equal(t, tc.dead, inst.GetLiveness(),
 				"the recorded death stands — no Running is published for a pane nothing proved alive")
-			require.Equal(t, LifecycleActionRestore, inst.LifecycleAction(),
-				"the now-unfenced row offers the restore door that owns its runtime")
+			require.True(t, inst.StartupStateUnknown(),
+				"the startup-unknown marker stays — only a recovery's own probe may resolve it")
+			require.Equal(t, LifecycleActionNone, inst.LifecycleAction(),
+				"the marker still fences every verb — the restore door opens only once a probe resolves it")
 			require.NoError(t, inst.TabSpawnBlocked())
 		})
 	}
