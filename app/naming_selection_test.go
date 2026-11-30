@@ -136,8 +136,10 @@ func TestNamingRowKeepsSelectionThroughAnExistingTitle(t *testing.T) {
 	require.Contains(t, h.errBox.String(), `session with title "alpha" already exists`)
 	requireNamingRowSelected(t, h, naming, "after the conflict refusal")
 
-	typeRunes(t, h, "x")
-	requireNamingRowSelected(t, h, naming, "free suffix past the existing title")
+	// The refusal left the taken title armed for replace-on-type (#8026), so
+	// the correction is a retype of the whole name, not a suffix append.
+	typeRunes(t, h, "alphax")
+	requireNamingRowSelected(t, h, naming, "free retype past the existing title")
 
 	require.True(t, submitNaming(t, h), "the create must be submitted")
 	created := h.sidebar.GetSelectedInstance()

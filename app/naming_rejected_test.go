@@ -250,7 +250,7 @@ func TestHandleStateNewRefusalRearmsAfterAmendment(t *testing.T) {
 	// Amend back to the same colliding title through ordinary editing.
 	_, _ = h.handleStateNew(tea.KeyMsg{Type: tea.KeyBackspace})
 	require.False(t, h.namingTitleRejected.Load())
-	_, _ = h.handleStateNew(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("ha")})
+	_, _ = h.handleStateNew(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a")})
 	require.Equal(t, "alpha", h.namingInstance.Title)
 
 	_, _ = h.handleStateNew(tea.KeyMsg{Type: tea.KeyEnter})
