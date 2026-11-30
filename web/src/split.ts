@@ -452,6 +452,19 @@ export class SplitView {
   // leave it stale-true across a session switch and arm a spurious refocus.
   private termHoldsFocus = false;
 
+  // The session and leaf whose terminal held the keyboard when a deselect tore
+  // the view down — the only memory that the keyboard was interrupted rather
+  // than deliberately detached, since the disposed terminal's suppressed blur
+  // never reaches onPaneFocus. The different-session branch consumes it: when
+  // the SAME session is re-shown right after (its row flapped unopenable
+  // mid-op and came back — e.g. a lost session's restore fence projects no
+  // lifecycle_action until ConfirmLive, so isOpenableSession drops it for the
+  // op's duration), the rebuilt pane gets the keyboard back instead of leaving
+  // it silently on document.body while store.focus still reads "terminal"
+  // (#8053). Null when the deselected view had no terminal attached — a
+  // detached (rail-mode) operator is never re-attached.
+  private interruptedTermFocus: { sessionId: string; leafId: string | null } | null = null;
+
   // Last values reported via onLayout, so a no-op reconcile never re-fires it (which
   // would re-enter the store→rerender→setSession loop).
   private lastFocusedTab = -1;
@@ -536,6 +549,10 @@ export class SplitView {
     const tabCount = tabIds.length > 0 ? tabIds.length : 1;
     const nextSynth = synthIdentities(tabKinds, tabNames);
     if (sessionId === null || token === null) {
+      // A disposed terminal's blur is suppressed, so the deselect never reports
+      // that the keyboard was interrupted — record it here, BEFORE teardown
+      // clears the mirror, so re-showing the same session can hand it back.
+      this.captureInterruptedTermFocus();
       this.teardown();
       this.sessionId = null;
       this.tree = null;
@@ -609,9 +626,25 @@ export class SplitView {
       tabKinds,
     );
     this.retain(sessionId, this.tree, tabIds);
-    // Focus the first pane of the newly shown session by default.
-    this.focusedId = leaves(this.tree)[0]?.id ?? null;
+    // Was this show the same session a deselect just interrupted mid-keystroke?
+    // Consumed regardless, so a stale record can never arm a later show.
+    const interrupted = this.takeInterruptedTermFocus(sessionId);
+    // Focus the first pane of the newly shown session by default — or, when the
+    // deselect interrupted THIS session while its terminal held the keyboard,
+    // the pane the keyboard was actually in, so a multi-pane layout cannot
+    // re-attach the operator to a sibling's PTY (#8053).
+    this.focusedId = this.reselectFocusedLeaf(interrupted);
     this.reconcile();
+    // A deselect interrupted THIS session mid-keystroke: its terminal held the
+    // keyboard, the suppressed blur left DOM focus on document.body, and
+    // store.focus still reads "terminal" — the same desync
+    // reEngageFocusAfterRebuild closes for a same-session rebuild. Hand the
+    // rebuilt pane the keyboard, but only while focus still sits where the
+    // teardown parked it: an operator who moved it into a control during the
+    // gap is not yanked back.
+    if (interrupted && this.focusParkedOnBody()) {
+      this.reEngageFocusedPane();
+    }
     this.report();
   }
 
@@ -816,6 +849,9 @@ export class SplitView {
     this.trees.clear();
     this.sessionId = null;
     this.tree = null;
+    // Logout forgets the interrupted-focus record too: a later login's re-show
+    // of the same session is a fresh session switch, not a flap (#8053).
+    this.interruptedTermFocus = null;
     // Reset the onLayout dedup trackers so the first select after a fresh login always
     // re-reports its (single-leaf) layout to the store.
     this.lastFocusedTab = -1;
@@ -1365,6 +1401,17 @@ export class SplitView {
     if ((!focusedRebuilt && !focusedDropped) || !this.termHoldsFocus) {
       return;
     }
+    this.reEngageFocusedPane();
+  }
+
+  /** The outcome half of reEngageFocusAfterRebuild: the focused pane gets the
+   *  keyboard back when it has a terminal, else the suppressed blur is reported
+   *  so store.focus lands on "rail" (the right mode when the focused pane ceases
+   *  to be a terminal) instead of staying pinned on a dead "terminal". setSession
+   *  also calls it directly for the deselect→reselect flap (#8053): there the
+   *  same desync stands, but the reEngageFocusAfterRebuild gate does not reach
+   *  it — teardown cleared termHoldsFocus during the gap. */
+  private reEngageFocusedPane(): void {
     const focused = this.focusedId ? this.panes.get(this.focusedId) : null;
     if (focused?.term) {
       this.refocus();
@@ -1372,6 +1419,46 @@ export class SplitView {
       this.cb.onFocusChange(false);
       this.termHoldsFocus = false;
     }
+  }
+
+  /** Records that the session about to be torn down held the keyboard, and in
+   *  which pane. Called by setSession's deselect branch BEFORE teardown clears
+   *  termHoldsFocus; the disposed terminal's blur is suppressed, so without
+   *  this record the interruption is invisible to the re-show (#8053).
+   *  Deliberately does NOT clear an existing record on a no-op deselect: a
+   *  second setSession(null) during the same unbound gap (syncSplit runs on
+   *  every store change) has nothing attached, and overwriting with null would
+   *  forget the interruption before the session comes back. */
+  private captureInterruptedTermFocus(): void {
+    if (this.termHoldsFocus && this.sessionId) {
+      this.interruptedTermFocus = { sessionId: this.sessionId, leafId: this.focusedId };
+    }
+  }
+
+  /** Answers whether `sessionId` is the session the last deselect interrupted
+   *  mid-keystroke, and clears the record either way — consumption is
+   *  unconditional so a stale record cannot arm a later, unrelated show. */
+  private takeInterruptedTermFocus(sessionId: string): { leafId: string | null } | null {
+    const record = this.interruptedTermFocus?.sessionId === sessionId ? { leafId: this.interruptedTermFocus.leafId } : null;
+    this.interruptedTermFocus = null;
+    return record;
+  }
+
+  /** The leaf the newly shown session's focus should start on: the leaf the
+   *  keyboard was interrupted in when this show re-selects that same session
+   *  and the leaf survived the gap, else the tree's first leaf (#8053). */
+  private reselectFocusedLeaf(interrupted: { leafId: string | null } | null): string | null {
+    if (interrupted?.leafId && this.tree && findLeaf(this.tree, interrupted.leafId)) {
+      return interrupted.leafId;
+    }
+    return this.tree ? (leaves(this.tree)[0]?.id ?? null) : null;
+  }
+
+  /** Whether DOM focus still sits where a teardown leaves it — parked on
+   *  document.body (or nowhere) — rather than on a control the operator chose
+   *  during the deselect gap (#8053). */
+  private focusParkedOnBody(): boolean {
+    return document.activeElement === null || document.activeElement === document.body;
   }
 
   private createPane(leaf: LeafNode): Pane {
