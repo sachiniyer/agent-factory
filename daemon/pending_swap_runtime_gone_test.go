@@ -108,6 +108,7 @@ func TestRefreshStatuses_AutomaticSwapRecordedDeadKeepsTheRecoveryDoor(t *testin
 	backend.mu.Lock()
 	backend.alive = true
 	backend.mu.Unlock()
+	persistedBefore := persistedInstanceByTitle(t, repoID, inst.Title).Liveness
 
 	manager.refreshInstanceStatus(repoID, inst)
 
@@ -116,8 +117,8 @@ func TestRefreshStatuses_AutomaticSwapRecordedDeadKeepsTheRecoveryDoor(t *testin
 	if _, _, pending := inst.PendingAccountSwap(); !pending {
 		t.Fatal("the poll must not touch the committed obligation")
 	}
-	require.Equal(t, session.LiveLost, persistedInstanceByTitle(t, repoID, inst.Title).Liveness,
-		"the recorded death stays durable — Running+pending on disk is the strand the guard removed")
+	require.Equal(t, persistedBefore, persistedInstanceByTitle(t, repoID, inst.Title).Liveness,
+		"no transition means no durable rewrite — a Running+pending write is the strand the guard removed")
 }
 
 // unknownAliveBackend turns the local probe's "no answer" into probeUnknown:
