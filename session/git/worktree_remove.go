@@ -73,6 +73,16 @@ func RemoveWorktreeDir(repoRoot, worktreePath string) (bool, error) {
 		return false, registersErr
 	}
 	if registersNothing {
+		// The recorded root's verdict authorizes nothing about the OCCUPANT's
+		// own registration (#8003 N1): its .git names the admin leaf the
+		// registration lives under — under ANY metadata root — and a leaf
+		// that exists or cannot be inspected there means the checkout is
+		// still registered, so the root's "not a git repository" authorizes
+		// no delete. Only a leaf proven gone (or no pointer at all) may
+		// delete.
+		if err := proveOccupantRegistrationGone(worktreePath); err != nil {
+			return false, err
+		}
 		if _, err := os.Stat(worktreePath); os.IsNotExist(err) {
 			return false, nil
 		}

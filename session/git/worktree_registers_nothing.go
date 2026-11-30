@@ -7,6 +7,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/pathutil"
 )
 
 // This file owns the "registers nothing" proof behind the factory reset's
@@ -94,10 +97,12 @@ func repoRegistersNothing(repoRoot string) (bool, error) {
 // registration metadata git's own repository-layout check could still use, or
 // an entry that could not be inspected — an uninspectable entry is never read
 // as absent. path is the blocking entry's full path (what the refusal names);
-// why is the one-line reason it counts.
+// why is the one-line reason it counts; uninspectable marks the entries the
+// refusal must offer "fix access" for — never "remove" (#8003 N2).
 type registrationMetadataBlocker struct {
-	path string
-	why  string
+	path          string
+	why           string
+	uninspectable bool
 }
 
 // registrationMetadataBlockers enumerates the top-level entries under repoRoot
@@ -119,17 +124,18 @@ type registrationMetadataBlocker struct {
 // named in the refusal so the operator knows what to remove.
 func registrationMetadataBlockers(repoRoot, dotGit string) []registrationMetadataBlocker {
 	var blockers []registrationMetadataBlocker
-	block := func(path, why string) {
-		blockers = append(blockers, registrationMetadataBlocker{path: path, why: why})
+	block := func(path, why string, uninspectable bool) {
+		blockers = append(blockers,
+			registrationMetadataBlocker{path: path, why: why, uninspectable: uninspectable})
 	}
 
 	// A `.git` that Stat read as absent may still be a DANGLING symlink: the
 	// name is occupied and its target — an unmounted volume, a moved mount —
 	// may carry the registry. Only Lstat sees it.
 	if lst, err := BoundedLstat(dotGit); err == nil {
-		block(dotGit, describeMetadataEntry(lst)+" is still present — its target may hold the registry")
+		block(dotGit, describeMetadataEntry(lst)+" is still present — its target may hold the registry", false)
 	} else if !os.IsNotExist(err) {
-		block(dotGit, "could not be inspected: "+err.Error())
+		block(dotGit, "could not be inspected: "+err.Error(), true)
 	}
 
 	// HEAD counts only in the shape git's own layout check could use: a
@@ -149,13 +155,13 @@ func registrationMetadataBlockers(repoRoot, dotGit string) []registrationMetadat
 		lst, err := BoundedLstat(member)
 		switch {
 		case err == nil && lst.IsDir():
-			block(member, "a directory git's repository-layout check could still use")
+			block(member, "a directory git's repository-layout check could still use", false)
 		case err == nil:
 			block(member, describeMetadataEntry(lst)+
-				" cannot be inspected as the directory git's repository layout expects")
+				" cannot be inspected as the directory git's repository layout expects", true)
 		case os.IsNotExist(err):
 		default:
-			block(member, "could not be inspected: "+err.Error())
+			block(member, "could not be inspected: "+err.Error(), true)
 		}
 	}
 
@@ -170,22 +176,22 @@ func registrationMetadataBlockers(repoRoot, dotGit string) []registrationMetadat
 	switch lst, err := BoundedLstat(worktreesDir); {
 	case err == nil && !lst.IsDir():
 		block(worktreesDir, describeMetadataEntry(lst)+
-			" occupies the registry path without being a directory git could enumerate")
+			" occupies the registry path without being a directory git could enumerate", true)
 	case err == nil:
 		entries, readErr := BoundedReadDir(worktreesDir)
 		switch {
 		case readErr != nil:
-			block(worktreesDir, "could not be read: "+readErr.Error())
+			block(worktreesDir, "could not be read: "+readErr.Error(), true)
 		case len(entries) > 0:
 			names := make([]string, 0, len(entries))
 			for _, e := range entries {
 				names = append(names, e.Name())
 			}
-			block(worktreesDir, "still holds registration leaf(s): "+strings.Join(names, ", "))
+			block(worktreesDir, "still holds registration leaf(s): "+strings.Join(names, ", "), false)
 		}
 	case os.IsNotExist(err):
 	default:
-		block(worktreesDir, "could not be inspected: "+err.Error())
+		block(worktreesDir, "could not be inspected: "+err.Error(), true)
 	}
 	return blockers
 }
@@ -208,15 +214,17 @@ func headRegistrationBlocker(headPath string) (registrationMetadataBlocker, bool
 		func() (string, error) { return readBoundedPointerLine("repository HEAD", headPath) })
 	switch {
 	case err == nil && refShapedHEAD(content):
-		return registrationMetadataBlocker{headPath,
-			fmt.Sprintf("a HEAD file git's repository-layout check could still use (%q)",
+		return registrationMetadataBlocker{path: headPath,
+			why: fmt.Sprintf("a HEAD file git's repository-layout check could still use (%q)",
 				strings.TrimSpace(content))}, true
 	case err == nil:
 		return registrationMetadataBlocker{}, false
 	case errors.Is(err, os.ErrNotExist):
 		return registrationMetadataBlocker{}, false
 	default:
-		return registrationMetadataBlocker{headPath, "could not be inspected: " + err.Error()}, true
+		return registrationMetadataBlocker{path: headPath,
+			why:           "could not be inspected: " + err.Error(),
+			uninspectable: true}, true
 	}
 }
 
@@ -273,25 +281,157 @@ func describeMetadataEntry(info os.FileInfo) string {
 // repository, but the named entries either are repository metadata its layout
 // check could still use or could not be inspected — so "registers nothing"
 // was never proven and nothing may be deleted. Each blocking entry is named
-// with the reason it counts, and the remedy is spelled out: remove the named
-// entries for a decommissioned repository, or restore the metadata for a live
-// one, then re-run — a remedied re-run can finish where the bare "fatal: not
-// a git repository" loop never could. ErrWorktreeStillRegistered wraps it so
-// reset retains the record as the handle for that re-run.
+// with the reason it counts, and the remedy is spelled out so a remedied
+// re-run can finish where the bare "fatal: not a git repository" loop never
+// could. ErrWorktreeStillRegistered wraps it so reset retains the record as
+// the handle for that re-run.
+//
+// The way out is shaped by what was found (#8003 N2):
+//
+//   - the NON-DESTRUCTIVE option comes first — move the directory aside,
+//     re-run, restore it afterwards if it is still needed;
+//   - an entry that could not be INSPECTED is offered "fix access", never
+//     "remove": it cannot be confirmed unused, and the headline cannot claim
+//     "not a git repository" while an observation failed;
+//   - removal is suggested only behind its confirmation — nothing may be
+//     removed until the operator has checked that nothing uses the named
+//     entries (for a worktrees/ leaf, that each leaf's `gitdir` names no live
+//     checkout).
 func registrationMetadataRemainsError(repoRoot string, blockers []registrationMetadataBlocker) error {
+	uninspectable := false
+	for _, b := range blockers {
+		uninspectable = uninspectable || b.uninspectable
+	}
 	var msg strings.Builder
-	fmt.Fprintf(&msg,
-		"%s is not a git repository, but it is not proven to register nothing — the entries below are "+
-			"registration metadata git's repository-layout check could still use, or could not be inspected:",
-		repoRoot)
+	if uninspectable {
+		fmt.Fprintf(&msg,
+			"%s could not be fully inspected, so it is not proven to register nothing — the entries below "+
+				"are registration metadata git's repository-layout check could still use, or could not be inspected:",
+			repoRoot)
+	} else {
+		fmt.Fprintf(&msg,
+			"%s is not a git repository, but it is not proven to register nothing — the entries below are "+
+				"registration metadata git's repository-layout check could still use:",
+			repoRoot)
+	}
 	for _, b := range blockers {
 		fmt.Fprintf(&msg, "\n  - %s: %s", b.path, b.why)
+		if b.uninspectable {
+			msg.WriteString(" — fix access so it can be inspected")
+		}
+	}
+	quoted := config.ShellQuotePath(repoRoot)
+	fmt.Fprintf(&msg,
+		"\nWay out: move the directory aside — `mv %s %s.aside` — and re-run `af reset`, restoring it "+
+			"afterwards if it is still needed.", quoted, quoted)
+	if uninspectable {
+		msg.WriteString(" Entries that could not be inspected need their access repaired, not removed —" +
+			" fix the permissions or the dangling link, then re-run.")
 	}
 	fmt.Fprintf(&msg,
-		"\nIf the repository is decommissioned, remove the named entries (or the whole directory) and re-run "+
-			"`af reset`; if it is still in use, restore its metadata first. "+
+		" If the repository is decommissioned, confirm nothing still uses the named entries — for a "+
+			"`worktrees/` leaf, that each leaf's `gitdir` names no live checkout — and only then remove "+
+			"the confirmed-unused entries")
+	if !uninspectable {
+		msg.WriteString(" (or the whole directory)")
+	}
+	fmt.Fprintf(&msg,
+		" and re-run `af reset`. If the repository is still in use, restore its metadata first. "+
 			"The recorded worktree, its registration and the session record are left in place")
 	return fmt.Errorf("%w: %s", ErrWorktreeStillRegistered, msg.String())
+}
+
+// proveOccupantRegistrationGone is the OCCUPANT half of the shortcut's
+// authorization (#8003 N1): repoRegistersNothing proves only that the
+// RECORDED root holds no registry — it says nothing about the worktree
+// itself, whose own .git names the admin leaf its registration lives under,
+// under ANY metadata root. A live leaf there means the checkout is still
+// registered and the recorded root's "not a git repository" verdict
+// authorizes nothing for it — the delete of a live bare-linked
+// registration's checkout the round-3 review measured.
+//
+// nil means proven: the occupant carries no .git pointer (nothing names a
+// leaf), or the leaf its .git names is proven gone — the registration cannot
+// exist anywhere git could find it. Anything else refuses with
+// ErrWorktreeStillRegistered, naming the entry and the way out:
+//
+//   - the .git pointer could not be read, parsed or followed — uninspectable
+//     is never absent;
+//   - the leaf it names EXISTS — a live registration, whatever the recorded
+//     root says;
+//   - the leaf's own ENOENT could not be proven absence — the admin
+//     directory that must hold it could not answer (proveAdminLeafGone's
+//     dangling-ancestor guard, shared with the listing-miss proof).
+func proveOccupantRegistrationGone(worktreePath string) error {
+	_, err := BoundedFSOp("verifying the occupant's .git names no live registration leaf under "+worktreePath,
+		func() (struct{}, error) {
+			pointerPath := filepath.Join(worktreePath, ".git")
+			target, err := readGitdirPointerFile("worktree .git pointer", pointerPath, worktreePath)
+			if err != nil {
+				if pathutil.IsAbsent(err) {
+					return struct{}{}, nil // no pointer names a leaf
+				}
+				return struct{}{}, occupantRegistrationUnknownError(worktreePath,
+					fmt.Sprintf("the occupant's .git pointer %s could not be inspected: %v", pointerPath, err))
+			}
+			switch _, lerr := os.Lstat(target); {
+			case lerr == nil:
+				return struct{}{}, occupantLiveLeafError(worktreePath, target)
+			case !pathutil.IsAbsent(lerr):
+				return struct{}{}, occupantRegistrationUnknownError(worktreePath,
+					fmt.Sprintf("the admin leaf %s the occupant's .git names could not be inspected: %v", target, lerr))
+			default:
+				if err := proveAdminLeafGone(target); err != nil {
+					return struct{}{}, occupantRegistrationUnknownError(worktreePath, err.Error())
+				}
+				return struct{}{}, nil
+			}
+		})
+	return err
+}
+
+// occupantLiveLeafError is the refusal for the leaf that still exists: the
+// checkout IS still registered — the leaf lives under a different metadata
+// root than the recorded one, so the recorded root's verdict authorizes
+// nothing. For an admin-leaf-shaped target (<root>/worktrees/<name>) the
+// remedy names the git commands that drop the registration at its real root;
+// any other live gitdir target gets the generic inspect-or-move-aside way
+// out. Both keep the non-destructive option first.
+func occupantLiveLeafError(worktreePath, leaf string) error {
+	if filepath.Base(filepath.Dir(leaf)) == "worktrees" {
+		metadataRoot := filepath.Dir(filepath.Dir(leaf))
+		return fmt.Errorf(
+			"%w: %s is still registered — its .git names the live admin leaf %s under %s, so the "+
+				"recorded root's \"not a git repository\" verdict authorizes nothing for it. Move %s "+
+				"aside and re-run `af reset`, restoring it afterwards if it is still needed; or drop "+
+				"the registration first — `git -C %s worktree remove %s` for a live checkout, "+
+				"`git -C %s worktree prune` for a stale one. The directory, the registration and "+
+				"the session record are left in place",
+			ErrWorktreeStillRegistered, worktreePath, leaf, metadataRoot, worktreePath,
+			config.ShellQuotePath(metadataRoot), config.ShellQuotePath(worktreePath),
+			config.ShellQuotePath(metadataRoot))
+	}
+	return fmt.Errorf(
+		"%w: %s is bound by its .git pointer to live repository metadata at %s, so the recorded "+
+			"root's \"not a git repository\" verdict authorizes nothing — the checkout belongs to "+
+			"metadata that is still on disk. Move %s aside and re-run `af reset`, restoring it "+
+			"afterwards if it is still needed; or inspect %s and drop the registration it belongs "+
+			"to first. The directory, the registration and the session record are left in place",
+		ErrWorktreeStillRegistered, worktreePath, leaf, worktreePath, leaf)
+}
+
+// occupantRegistrationUnknownError is the refusal for the leaf state that
+// could not be established: a live registration cannot be ruled out, so the
+// recorded root's verdict authorizes nothing. "Fix access", not "remove" —
+// the entry that could not be inspected cannot be confirmed unused either.
+func occupantRegistrationUnknownError(worktreePath, detail string) error {
+	return fmt.Errorf(
+		"%w: %s — a live registration cannot be ruled out, so the recorded root's \"not a git "+
+			"repository\" verdict authorizes nothing. Fix access to the named entry — permissions, "+
+			"a dangling link — or move %s aside and re-run `af reset`, restoring it afterwards if "+
+			"it is still needed. The directory, the registration and the session record are left "+
+			"in place",
+		ErrWorktreeStillRegistered, detail, worktreePath)
 }
 
 // definitiveNotARepository reports only git's own C-locale refusal of the
