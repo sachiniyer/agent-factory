@@ -2,6 +2,7 @@ package git
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -9,6 +10,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/sachiniyer/agent-factory/internal/pathutil"
 )
 
 // These tests pin the deregistration proof on the kill path and the factory
@@ -630,11 +633,11 @@ func TestDistinguishListingMiss_LinkedWorktreeRootFollowsCommondir(t *testing.T)
 }
 
 // TestRemoveWorktreeDir_BareOriginUnreadableHeadRefuses is the N3 reset
-// regression: `chmod 000 HEAD` on a bare origin (the reviewer's EIO stand-in)
-// makes even the pinned `rev-parse` answer "not a git repository" — but a
-// live registered worktree's admin leaf is still under worktrees/, so
-// "registers nothing" is unprovable: HEAD/objects/refs are not all ENOENT and
-// a worktrees/ leaf remains. The unconditional shortcut must not run.
+// regression, split so each arm is tested alone: `chmod 000 HEAD` on a bare
+// origin (the reviewer's EIO stand-in) makes even the pinned `rev-parse`
+// answer "not a git repository" — but the HEAD file is still THERE. With
+// objects/, refs/ and worktrees/ stripped, only the HEAD member check can
+// refuse. (The live-leaf half is TestRemoveWorktreeDir_BareOriginLiveLeafAloneRefuses.)
 func TestRemoveWorktreeDir_BareOriginUnreadableHeadRefuses(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("chmod-based EACCES is bypassed by root; this scenario needs a non-root uid")
@@ -648,10 +651,14 @@ func TestRemoveWorktreeDir_BareOriginUnreadableHeadRefuses(t *testing.T) {
 	runGit(t, base, "clone", "-q", "--bare", "src", "origin.git")
 
 	worktreePath := filepath.Join(base, "wt")
-	runGit(t, bareRoot, "worktree", "add", "-q", "-b", "wt-bare", worktreePath)
+	require.NoError(t, os.MkdirAll(worktreePath, 0o755))
 	canary := filepath.Join(worktreePath, "uncommitted-work.txt")
 	require.NoError(t, os.WriteFile(canary, []byte("live checkout work"), 0o644))
 
+	// Strip every other metadata member: only the HEAD check can refuse now.
+	for _, member := range []string{"objects", "refs", "worktrees"} {
+		require.NoError(t, os.RemoveAll(filepath.Join(bareRoot, member)))
+	}
 	head := filepath.Join(bareRoot, "HEAD")
 	require.NoError(t, os.Chmod(head, 0o000))
 	t.Cleanup(func() { _ = os.Chmod(head, 0o644) })
@@ -664,8 +671,7 @@ func TestRemoveWorktreeDir_BareOriginUnreadableHeadRefuses(t *testing.T) {
 	require.ErrorIs(t, err, ErrWorktreeStillRegistered,
 		"the failure must be classifiable so reset PRESERVES the session record")
 	assert.FileExists(t, canary, "the live checkout must survive")
-	assert.DirExists(t, filepath.Join(bareRoot, "worktrees", "wt"),
-		"the registration leaf must survive")
+	assert.FileExists(t, head, "the surviving HEAD must itself survive")
 }
 
 // TestRemoveWorktreeDir_DanglingDotGitSymlinkRefuses is the second N3 reset
@@ -858,4 +864,421 @@ func TestDistinguishListingMiss_RefusalNamesEvidenceAndRecovery(t *testing.T) {
 		"the refusal must name the colliding listing entry, not just the missing pointer")
 	assert.Contains(t, missErr.Error(), "worktree repair",
 		"the refusal must name the recovery: git worktree repair re-links a moved registration")
+}
+
+// =============================================================================
+// #8003 post-#8015 items: commondir redirect validation (item 1), the
+// registers-nothing fail-closed arm pins (item 3), and the dangling
+// worktrees link (item 5).
+// =============================================================================
+
+// plantCommondirRedirect writes target into the commondir of the linked
+// worktree main's per-worktree admin dir (<base>/origin.git/worktrees/main)
+// — the redirect followRepoCommonDir otherwise trusts. A real commondir
+// names the common dir that owns the gitdir (<common>/worktrees/<name>);
+// anything that rewrites git's admin files can point it elsewhere.
+func plantCommondirRedirect(t *testing.T, linkedRoot, target string) {
+	t.Helper()
+	adminDir := filepath.Join(filepath.Dir(linkedRoot), "origin.git", "worktrees", "main")
+	require.NoError(t, os.WriteFile(filepath.Join(adminDir, "commondir"), []byte(target+"\n"), 0o644))
+}
+
+// linkedAdminDir returns main's per-worktree admin dir for the
+// bareLinkedWorktreeRootRepo fixture.
+func linkedAdminDir(t *testing.T, linkedRoot string) string {
+	t.Helper()
+	return filepath.Join(filepath.Dir(linkedRoot), "origin.git", "worktrees", "main")
+}
+
+// TestPlantedCommondirRedirectRefusesDelete is the item-1 P1: a commondir
+// that does not point back at the common dir owning the redirecting gitdir
+// must not redirect the metadata root. A planted <other>.git makes the
+// completeness check enumerate the WRONG registry — other.git/worktrees is
+// absent, so it reads vacuously complete — while origin.git/worktrees/wt is
+// still live with the session's registration. Kill and reset must both
+// refuse.
+func TestPlantedCommondirRedirectRefusesDelete(t *testing.T) {
+	t.Run("cleanup refuses", func(t *testing.T) {
+		sandboxHome(t)
+		root, worktreePath, canary := bareLinkedWorktreeRootRepo(t)
+		other := filepath.Join(filepath.Dir(root), "other.git")
+		runGit(t, filepath.Dir(root), "init", "-q", "--bare", "other.git")
+		plantCommondirRedirect(t, root, other)
+
+		gw, err := NewGitWorktreeFromStorage(root, worktreePath, "sess", "af-sess", "abc123", false, true)
+		require.NoError(t, err)
+
+		state, cleanupErr := gw.Cleanup()
+
+		if _, statErr := os.Stat(filepath.Dir(canary)); statErr != nil {
+			t.Fatalf("Cleanup() deleted the unrelated occupant at %s because a planted commondir "+
+				"redirected the metadata root into %s, whose worktrees/ reads vacuously complete: %v\n"+
+				"A commondir identifies the root only when the redirecting gitdir is "+
+				"<target>/worktrees/<name> and the target carries no commondir of its own.",
+				filepath.Dir(canary), other, statErr)
+		}
+		assert.NotEqual(t, CleanupSettled, state,
+			"a commondir that does not own its gitdir must keep the root unidentified")
+		require.Error(t, cleanupErr)
+		assert.False(t, gw.CleanupProvedClear(),
+			"an unknown answer must leave CleanupProvedClear() false")
+		assert.FileExists(t, canary, "the unrelated occupant's files must survive")
+		assert.DirExists(t, filepath.Join(filepath.Dir(root), "origin.git", "worktrees", "wt"),
+			"the registration leaf under the real common dir must survive")
+	})
+
+	t.Run("reset refuses", func(t *testing.T) {
+		sandboxHome(t)
+		root, worktreePath, canary := bareLinkedWorktreeRootRepo(t)
+		other := filepath.Join(filepath.Dir(root), "other.git")
+		runGit(t, filepath.Dir(root), "init", "-q", "--bare", "other.git")
+		plantCommondirRedirect(t, root, other)
+
+		removed, err := RemoveWorktreeDir(root, worktreePath)
+
+		assert.False(t, removed,
+			"the reset must not delete over a planted commondir redirect")
+		require.Error(t, err,
+			"an unprovable miss must surface, not a settled removal")
+		assert.FileExists(t, canary, "the unrelated occupant's files must survive")
+		assert.DirExists(t, filepath.Join(filepath.Dir(root), "origin.git", "worktrees", "wt"),
+			"the registration leaf under the real common dir must survive")
+	})
+}
+
+// TestChainedCommondirRedirectRefusesDelete is the chained form of item 1:
+// main's commondir names x.git, and x.git carries a commondir of its own
+// pointing back at origin.git — git agrees that is a common dir, but a
+// chained redirect cannot be validated the same way (the target's own
+// commondir means it is itself an admin dir, not a common dir). Kill and
+// reset must both refuse.
+func TestChainedCommondirRedirectRefusesDelete(t *testing.T) {
+	t.Run("cleanup refuses", func(t *testing.T) {
+		sandboxHome(t)
+		root, worktreePath, canary := bareLinkedWorktreeRootRepo(t)
+		base := filepath.Dir(root)
+		bare := filepath.Join(base, "origin.git")
+		xGit := filepath.Join(base, "x.git")
+		runGit(t, base, "init", "-q", "--bare", "x.git")
+		plantCommondirRedirect(t, root, xGit)
+		require.NoError(t, os.WriteFile(filepath.Join(xGit, "commondir"),
+			[]byte(bare+"\n"), 0o644))
+
+		gw, err := NewGitWorktreeFromStorage(root, worktreePath, "sess", "af-sess", "abc123", false, true)
+		require.NoError(t, err)
+
+		state, cleanupErr := gw.Cleanup()
+
+		if _, statErr := os.Stat(filepath.Dir(canary)); statErr != nil {
+			t.Fatalf("Cleanup() deleted the unrelated occupant at %s because a chained commondir "+
+				"redirected the metadata root into %s: %v", filepath.Dir(canary), xGit, statErr)
+		}
+		assert.NotEqual(t, CleanupSettled, state,
+			"a chained commondir must keep the root unidentified")
+		require.Error(t, cleanupErr)
+		assert.False(t, gw.CleanupProvedClear(),
+			"an unknown answer must leave CleanupProvedClear() false")
+		assert.FileExists(t, canary, "the unrelated occupant's files must survive")
+	})
+
+	t.Run("reset refuses", func(t *testing.T) {
+		sandboxHome(t)
+		root, worktreePath, canary := bareLinkedWorktreeRootRepo(t)
+		base := filepath.Dir(root)
+		bare := filepath.Join(base, "origin.git")
+		xGit := filepath.Join(base, "x.git")
+		runGit(t, base, "init", "-q", "--bare", "x.git")
+		plantCommondirRedirect(t, root, xGit)
+		require.NoError(t, os.WriteFile(filepath.Join(xGit, "commondir"),
+			[]byte(bare+"\n"), 0o644))
+
+		removed, err := RemoveWorktreeDir(root, worktreePath)
+
+		assert.False(t, removed,
+			"the reset must not delete over a chained commondir redirect")
+		require.Error(t, err,
+			"an unprovable miss must surface, not a settled removal")
+		assert.FileExists(t, canary, "the unrelated occupant's files must survive")
+	})
+}
+
+// TestDistinguishListingMiss_SymlinkedCommondirIsUnknown pins the
+// load-bearing arm of the commondir read (the review's M5): a commondir
+// that is itself a LINK must fail the identification — the bounded reader
+// opens O_NOFOLLOW — not read as "no commondir". git still works with a
+// symlinked commondir; reading the failure as absence makes the per-worktree
+// admin dir the root, and its absent worktrees/ reads vacuously complete.
+func TestDistinguishListingMiss_SymlinkedCommondirIsUnknown(t *testing.T) {
+	sandboxHome(t)
+	root, worktreePath, _ := bareLinkedWorktreeRootRepo(t)
+	adminDir := linkedAdminDir(t, root)
+	require.NoError(t, os.WriteFile(filepath.Join(adminDir, "commondir-target"),
+		[]byte("../..\n"), 0o644))
+	// git wrote a real commondir on `worktree add`; swap it for the link (git
+	// itself follows a symlinked commondir — only our O_NOFOLLOW read refuses).
+	require.NoError(t, os.Remove(filepath.Join(adminDir, "commondir")))
+	require.NoError(t, os.Symlink("commondir-target", filepath.Join(adminDir, "commondir")))
+
+	porcelain := gitOut(t, realGitPath(t), root, "worktree", "list", "--porcelain", "-z")
+
+	missErr := distinguishListingMiss(porcelain, worktreePath, root, true)
+	require.Error(t, missErr,
+		"a symlinked commondir must fail the identification, not read as 'no commondir'")
+	assert.Contains(t, missErr.Error(), "commondir",
+		"the refusal must name the evidence that failed the identification")
+}
+
+// (The unreadable-commondir half of M5 lives at the unit level —
+// TestFollowRepoCommonDir_ValidatesRedirect/unreadable commondir refuses —
+// because git's own `worktree list` fails on it before a listing can reach
+// distinguishListingMiss.)
+
+// TestFollowRepoCommonDir_ValidatesRedirect pins the item-1 property at the
+// unit level, one arm per subtest: a commondir identifies the root only when
+// the redirecting gitdir is <target>/worktrees/<name> (compared resolved)
+// and the target carries no commondir of its own.
+func TestFollowRepoCommonDir_ValidatesRedirect(t *testing.T) {
+	t.Run("legit linked redirect follows", func(t *testing.T) {
+		sandboxHome(t)
+		base := t.TempDir()
+		src := filepath.Join(base, "src")
+		runGit(t, base, "init", "-q", "-b", "master", "src")
+		runGit(t, src, "commit", "-q", "--allow-empty", "-m", "init")
+		bareRoot := filepath.Join(base, "origin.git")
+		runGit(t, base, "clone", "-q", "--bare", "src", "origin.git")
+		runGit(t, bareRoot, "worktree", "add", "-q", filepath.Join(base, "main"), "master")
+
+		got, err := followRepoCommonDir(filepath.Join(bareRoot, "worktrees", "main"))
+		require.NoError(t, err, "a real commondir (../..) must still identify the common dir")
+		assert.Equal(t, pathutil.ResolveForCompare(bareRoot), pathutil.ResolveForCompare(got))
+	})
+
+	t.Run("planted redirect refuses", func(t *testing.T) {
+		sandboxHome(t)
+		base := t.TempDir()
+		src := filepath.Join(base, "src")
+		runGit(t, base, "init", "-q", "-b", "master", "src")
+		runGit(t, src, "commit", "-q", "--allow-empty", "-m", "init")
+		bareRoot := filepath.Join(base, "origin.git")
+		runGit(t, base, "clone", "-q", "--bare", "src", "origin.git")
+		gitdir := filepath.Join(bareRoot, "worktrees", "main")
+		runGit(t, bareRoot, "worktree", "add", "-q", filepath.Join(base, "main"), "master")
+		// Rewrite the commondir at another bare repository — the gitdir is not
+		// <other>/worktrees/<name>, so the redirect cannot be valid.
+		runGit(t, base, "init", "-q", "--bare", "other.git")
+		require.NoError(t, os.WriteFile(filepath.Join(gitdir, "commondir"),
+			[]byte(filepath.Join(base, "other.git")+"\n"), 0o644))
+
+		_, err := followRepoCommonDir(gitdir)
+		require.ErrorIs(t, err, errMetadataRootUnidentified,
+			"a redirect into a gitdir it does not live under is not a common dir")
+	})
+
+	t.Run("chained target refuses", func(t *testing.T) {
+		sandboxHome(t)
+		base := t.TempDir()
+		// A gitdir that DOES sit under <target>/worktrees/<name> — but the
+		// target carries a commondir of its own, so it is itself an admin dir,
+		// not a common dir. This shape isolates the no-chains arm.
+		target := filepath.Join(base, "x.git")
+		gitdir := filepath.Join(target, "worktrees", "m")
+		require.NoError(t, os.MkdirAll(gitdir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(gitdir, "commondir"), []byte("../..\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(target, "commondir"),
+			[]byte(filepath.Join(base, "real.git")+"\n"), 0o644))
+
+		_, err := followRepoCommonDir(gitdir)
+		require.ErrorIs(t, err, errMetadataRootUnidentified,
+			"a redirect target that carries its own commondir is a chain, not a common dir")
+	})
+
+	t.Run("redirect outside worktrees shape refuses", func(t *testing.T) {
+		sandboxHome(t)
+		// A commondir inside a MAIN gitdir — git never writes one, and the
+		// gitdir is not <target>/worktrees/<name>.
+		gitdir := filepath.Join(t.TempDir(), "repo", ".git")
+		require.NoError(t, os.MkdirAll(gitdir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(gitdir, "commondir"), []byte("..\n"), 0o644))
+
+		_, err := followRepoCommonDir(gitdir)
+		require.ErrorIs(t, err, errMetadataRootUnidentified,
+			"a commondir outside the <target>/worktrees/<name> shape is not a common dir")
+	})
+
+	t.Run("symlinked commondir refuses", func(t *testing.T) {
+		sandboxHome(t)
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink creation needs privileges on Windows")
+		}
+		gitdir := filepath.Join(t.TempDir(), "gitdir")
+		require.NoError(t, os.MkdirAll(gitdir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(gitdir, "commondir-target"), []byte("../..\n"), 0o644))
+		require.NoError(t, os.Symlink("commondir-target", filepath.Join(gitdir, "commondir")))
+
+		_, err := followRepoCommonDir(gitdir)
+		require.ErrorIs(t, err, errMetadataRootUnidentified,
+			"a symlinked commondir must fail the read, not read as absent (M5)")
+	})
+
+	t.Run("unreadable commondir refuses", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod-based EACCES is bypassed by root; this scenario needs a non-root uid")
+		}
+		sandboxHome(t)
+		gitdir := filepath.Join(t.TempDir(), "gitdir")
+		require.NoError(t, os.MkdirAll(gitdir, 0o755))
+		commondir := filepath.Join(gitdir, "commondir")
+		require.NoError(t, os.WriteFile(commondir, []byte("../..\n"), 0o644))
+		require.NoError(t, os.Chmod(commondir, 0o000))
+		t.Cleanup(func() { _ = os.Chmod(commondir, 0o644) })
+
+		_, err := followRepoCommonDir(gitdir)
+		require.ErrorIs(t, err, errMetadataRootUnidentified,
+			"an unreadable commondir must fail the read, not read as absent (M5)")
+	})
+}
+
+// =============================================================================
+// Item 3: each check of the registers-nothing proof, pinned alone.
+// =============================================================================
+
+// deGittedRootFixture builds a would-be repository root holding ONLY the
+// members fn creates, plus a sibling "worktree" directory with a canary —
+// the reset's target.
+func deGittedRootFixture(t *testing.T, fn func(root string)) (root, worktreePath, canary string) {
+	t.Helper()
+	base := t.TempDir()
+	root = filepath.Join(base, "root")
+	require.NoError(t, os.MkdirAll(root, 0o755))
+	worktreePath = filepath.Join(base, "wt")
+	require.NoError(t, os.MkdirAll(worktreePath, 0o755))
+	canary = filepath.Join(worktreePath, "uncommitted-work.txt")
+	require.NoError(t, os.WriteFile(canary, []byte("live checkout work"), 0o644))
+	fn(root)
+	return root, worktreePath, canary
+}
+
+// requireRevParseRefuses pins the fixture shape the arm tests depend on:
+// the pinned rev-parse must fail "not a git repository" — the metadata check
+// under test is the only thing keeping that verdict from meaning "registers
+// nothing".
+func requireRevParseRefuses(t *testing.T, root string) {
+	t.Helper()
+	cmd := exec.Command("git", "rev-parse", "--git-dir")
+	cmd.Env = append(repositoryPathEnvironment(os.Environ()),
+		"GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "GIT_DIR="+root)
+	out, err := cmd.CombinedOutput()
+	require.Error(t, err, "sanity: the fixture's root must make git refuse")
+	assert.Contains(t, string(out), "not a git repository")
+}
+
+// requireResetShortcutRefused asserts the registers-nothing shortcut did NOT
+// run: the reset refuses, and the occupant's files survive.
+func requireResetShortcutRefused(t *testing.T, root, worktreePath, canary string) {
+	t.Helper()
+	removed, err := RemoveWorktreeDir(root, worktreePath)
+	assert.False(t, removed,
+		"surviving metadata means 'registers nothing' is unproven")
+	require.ErrorIs(t, err, ErrWorktreeStillRegistered,
+		"the failure must be classifiable so reset PRESERVES the session record")
+	assert.FileExists(t, canary, "the occupant's files must survive")
+}
+
+// TestRemoveWorktreeDir_StaleLayoutMemberAloneRefuses pins each member check
+// of the registers-nothing proof alone (the review's M2b–M2d mutants): a
+// de-git'd root carrying ONLY a HEAD file, an objects/ directory, or a
+// refs/ directory still has registration metadata to protect, so git's "not
+// a git repository" verdict cannot authorize the shortcut on its own.
+func TestRemoveWorktreeDir_StaleLayoutMemberAloneRefuses(t *testing.T) {
+	for _, member := range []string{"HEAD", "objects", "refs"} {
+		member := member
+		t.Run(member+" alone", func(t *testing.T) {
+			sandboxHome(t)
+			root, worktreePath, canary := deGittedRootFixture(t, func(root string) {
+				if member == "HEAD" {
+					require.NoError(t, os.WriteFile(filepath.Join(root, "HEAD"),
+						[]byte("ref: refs/heads/master\n"), 0o644))
+					return
+				}
+				require.NoError(t, os.MkdirAll(filepath.Join(root, member), 0o755))
+			})
+			requireRevParseRefuses(t, root)
+			requireResetShortcutRefused(t, root, worktreePath, canary)
+		})
+	}
+}
+
+// TestRemoveWorktreeDir_BareOriginLiveLeafAloneRefuses is the other half of
+// the HEAD-test split: a bare origin whose ONLY surviving metadata is the
+// registration leaf under worktrees/ — HEAD, objects and refs are all gone —
+// still has a live registration to protect. Only the worktrees/ arm can
+// refuse.
+func TestRemoveWorktreeDir_BareOriginLiveLeafAloneRefuses(t *testing.T) {
+	sandboxHome(t)
+	base := t.TempDir()
+	src := filepath.Join(base, "src")
+	runGit(t, base, "init", "-q", "-b", "master", "src")
+	runGit(t, src, "commit", "-q", "--allow-empty", "-m", "init")
+	bareRoot := filepath.Join(base, "origin.git")
+	runGit(t, base, "clone", "-q", "--bare", "src", "origin.git")
+
+	worktreePath := filepath.Join(base, "wt")
+	runGit(t, bareRoot, "worktree", "add", "-q", "-b", "wt-bare", worktreePath)
+	canary := filepath.Join(worktreePath, "uncommitted-work.txt")
+	require.NoError(t, os.WriteFile(canary, []byte("live checkout work"), 0o644))
+
+	// Strip every other metadata member: only the worktrees/ leaf remains.
+	for _, member := range []string{"HEAD", "objects", "refs"} {
+		require.NoError(t, os.RemoveAll(filepath.Join(bareRoot, member)))
+	}
+
+	requireRevParseRefuses(t, bareRoot)
+	requireResetShortcutRefused(t, bareRoot, worktreePath, canary)
+	assert.DirExists(t, filepath.Join(bareRoot, "worktrees", "wt"),
+		"the surviving registration leaf must itself survive")
+}
+
+// TestRemoveWorktreeDir_UnreadableWorktreesAloneRefuses pins the unreadable
+// worktrees/ arm alone: a worktrees/ that cannot be read is not an absent or
+// empty one — it cannot prove no leaf survives.
+func TestRemoveWorktreeDir_UnreadableWorktreesAloneRefuses(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod-based EACCES is bypassed by root; this scenario needs a non-root uid")
+	}
+	sandboxHome(t)
+	root, worktreePath, canary := deGittedRootFixture(t, func(root string) {
+		wt := filepath.Join(root, "worktrees")
+		require.NoError(t, os.MkdirAll(wt, 0o755))
+		require.NoError(t, os.Chmod(wt, 0o000))
+		t.Cleanup(func() { _ = os.Chmod(wt, 0o755) })
+	})
+	requireRevParseRefuses(t, root)
+	requireResetShortcutRefused(t, root, worktreePath, canary)
+}
+
+// TestRemoveWorktreeDir_DanglingHeadLinkRefuses pins Lstat over Stat for the
+// layout members: a HEAD that is a link to a missing target reads ENOENT
+// under Stat while the link itself is metadata claiming a repository.
+func TestRemoveWorktreeDir_DanglingHeadLinkRefuses(t *testing.T) {
+	sandboxHome(t)
+	root, worktreePath, canary := deGittedRootFixture(t, func(root string) {
+		require.NoError(t, os.Symlink(filepath.Join(root, "missing-target"),
+			filepath.Join(root, "HEAD")))
+	})
+	requireRevParseRefuses(t, root)
+	requireResetShortcutRefused(t, root, worktreePath, canary)
+}
+
+// TestRemoveWorktreeDir_DanglingWorktreesLinkRefuses is item 5: a worktrees
+// that is itself a link ReadDir cannot follow counts as metadata present,
+// not absent — the registry it names may hold live leaves on a volume the
+// stat could not see.
+func TestRemoveWorktreeDir_DanglingWorktreesLinkRefuses(t *testing.T) {
+	sandboxHome(t)
+	root, worktreePath, canary := deGittedRootFixture(t, func(root string) {
+		require.NoError(t, os.Symlink(filepath.Join(root, "missing-target"),
+			filepath.Join(root, "worktrees")))
+	})
+	requireRevParseRefuses(t, root)
+	requireResetShortcutRefused(t, root, worktreePath, canary)
 }

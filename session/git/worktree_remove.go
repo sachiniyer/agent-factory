@@ -273,12 +273,23 @@ func noRegistrationMetadataRemains(repoRoot, dotGit string) bool {
 		}
 	}
 	// A surviving admin leaf is a registration; an unreadable worktrees/
-	// cannot prove otherwise. Only a readable-empty or absent one can.
-	entries, err := BoundedReadDir(filepath.Join(repoRoot, "worktrees"))
+	// cannot prove otherwise. Only a readable-empty or absent one can. Lstat
+	// first: a `worktrees` that is itself a link — resolvable or not — counts
+	// as metadata present (item 5): ReadDir follows links, so a dangling one
+	// reads absent while the registry it names may hold live leaves on a
+	// volume the stat could not see. The same Lstat rationale as `.git` above.
+	worktreesDir := filepath.Join(repoRoot, "worktrees")
+	lst, err := BoundedLstat(worktreesDir)
 	switch {
+	case err == nil && !lst.IsDir():
+		return false
 	case err == nil:
+		entries, readErr := BoundedReadDir(worktreesDir)
+		if readErr != nil {
+			return false
+		}
 		return len(entries) == 0
-	case pathutil.IsAbsent(err):
+	case os.IsNotExist(err):
 		return true
 	default:
 		return false
