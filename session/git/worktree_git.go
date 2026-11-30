@@ -313,14 +313,17 @@ func (g *GitWorktree) gitCommandEnvironment() []string {
 		"GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
 }
 
-// afGitConfigEnvName marks "af's own git reads only config files af
-// created" on a credential-carrying docker session: the runtime emits it
-// into the container env with the af-owned global gitconfig path, and the
-// agent-server's env filter admits it, so it is present exactly where the
-// lockdown was applied for provisioning children (#7891 R1). It is unset
-// on the host daemon, on plain sessions, and whenever the operator claimed
-// every git-config route slot — in all of which git keeps its ambient
-// config roots unchanged.
+// afGitConfigEnvName marks "af's own git runs in an af-scoped
+// environment" on a credential-carrying docker session: the runtime
+// emits it into the container env with the af-owned global gitconfig
+// path, and the agent-server's env filter admits it, so it is present
+// exactly where the lockdown was applied for provisioning children
+// (#7891 R1). It is unset on the host daemon and on plain sessions.
+// It is emitted even when the operator claimed every git-config route
+// slot (#8002 N1): the marker no longer only means "config lockdown" —
+// it also activates the SSH-transport/askpass selector scoping, which
+// the all-claimed edge must not skip or the agent-server's own fetch
+// would exec an image's GIT_SSH_COMMAND.
 const afGitConfigEnvName = "AF_GIT_CONFIG"
 
 // afGitForwardedEnvName carries the forwarded-WITH-value name set the
@@ -342,6 +345,21 @@ const afGitForwardedEnvName = "AF_GIT_FORWARDED"
 // (#7891 N2): a claimed-but-hostless passthrough name would otherwise
 // admit the image's GIT_SSL_NO_VERIFY or GIT_CONFIG_* pairs into af's
 // credentialed git through the filter extras.
+//
+// The SSH-transport/askpass selector pairs get the same
+// forwarded-or-default rule the provisioning preamble installs (#8002
+// N1): this is the env EVERY git af itself runs in the container —
+// the agent-server's own `fetch origin`, the archive push,
+// worktree_push — so an image's GIT_SSH_COMMAND or GIT_ASKPASS must
+// never exec for af's own fetch on the account path, where no
+// container-env re-assert ever dominated it. A member the operator
+// forwarded with a host value keeps the operator's value; every
+// unclaimed member is dropped; a pair with no claim at all takes
+// GitSelectorDefault's values — ssh and /bin/false, the same defaults
+// the preamble exports and the credential-mount boundary re-asserts.
+// GIT_SSH_VARIANT rides the drop rule too: an image's variant grammar
+// would misshape the arguments af's pinned ssh reads. The agent's panes
+// keep the image's own values — this filter is af's git only.
 func afGitScopedEnvironment(environ []string) []string {
 	file := os.Getenv(afGitConfigEnvName)
 	if file == "" {
@@ -351,10 +369,22 @@ func afGitScopedEnvironment(environ []string) []string {
 	out := make([]string, 0, len(environ)+2)
 	for _, entry := range environ {
 		name, _, _ := strings.Cut(entry, "=")
-		if afGitTrustName(name) && !forwarded[name] {
+		if !forwarded[name] && (afGitTrustName(name) || sessionenv.GitSelectorScopedName(name)) {
 			continue
 		}
 		out = append(out, entry)
+	}
+	for _, pair := range sessionenv.GitTransportSelectorPairs {
+		if forwarded[pair[0]] || forwarded[pair[1]] {
+			// A claim on either member stands for the pair — the
+			// unclaimed members were already dropped, so no image
+			// value can outrank the operator's program.
+			continue
+		}
+		for _, name := range pair {
+			def, _ := sessionenv.GitSelectorDefault(name)
+			out = append(out, name+"="+def)
+		}
 	}
 	if !forwarded["GIT_CONFIG_NOSYSTEM"] && !forwarded["GIT_CONFIG_SYSTEM"] {
 		out = append(out, "GIT_CONFIG_NOSYSTEM=1")

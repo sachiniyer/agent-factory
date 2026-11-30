@@ -103,6 +103,72 @@ func (p *dockerProvisioner) forwardedEnvNames() []string {
 	return names
 }
 
+// containerEnvEmissions returns every `-e` ENTRY af itself emits for the
+// container environment in runContainer — bare `NAME` (a host-valued
+// forward), `NAME=` (an af-defined-empty pin or blank) and `NAME=value`
+// (an af-synthesized or re-asserted value). The provisioning wall carries
+// every assignment here into af's own git env exactly as af emits it:
+// ambient IS af's value, because a docker -e dominates the image's ENV
+// and every af-emitted name is refused to docker.run_args or appended
+// after it last-wins. The list mirrors runContainer's emission sites
+// deliberately — the exec-coverage test diffs it against the captured
+// `docker run` argv, so a new af emitter lands here or fails the test.
+// Two emissions are absent because the wall's own legs already carry
+// them: PATH (whose image-PATH re-assert needs a docker inspect the wall
+// must not pay for) resolves through the ambient keep pass, and HOME the
+// same way.
+func (p *dockerProvisioner) containerEnvEmissions() []string {
+	forwardedNames := p.containerEnvironmentNames()
+	entries := []string{"HOME=" + p.sessionHome()}
+	entries = append(entries, forwardedNames...)
+	for _, name := range p.credentialEnvPins {
+		entries = append(entries, name+"=")
+	}
+	for _, name := range credentialMountPaneBoundaryNamesSorted() {
+		entries = append(entries, name+"=")
+	}
+	// accountEnv and the af-git markers arrive as alternating "-e"/entry
+	// pairs — the -e token is argv plumbing, not an assignment.
+	for _, arg := range p.accountEnv {
+		if arg != "-e" {
+			entries = append(entries, arg)
+		}
+	}
+	if p.spec.Account.Dir != "" {
+		entries = append(entries, "HOME="+p.sessionHome())
+		if !slices.Contains(forwardedNames, "SHELL") {
+			entries = append(entries, "SHELL=/bin/sh")
+		}
+	} else if len(p.credentialMounts) > 0 {
+		home := p.sessionHome()
+		entries = append(entries,
+			"HOME="+home,
+			"XDG_DATA_HOME="+home+"/.local/share",
+			"XDG_CONFIG_HOME="+home+"/.config",
+			"XDG_CACHE_HOME="+home+"/.cache",
+			"XDG_STATE_HOME="+home+"/.local/state")
+		if !slices.Contains(forwardedNames, "SHELL") {
+			entries = append(entries, "SHELL=/bin/sh")
+		}
+		if !slices.Contains(p.spec.SessionEnvPassthrough, "GIT_CONFIG_GLOBAL") {
+			entries = append(entries, "GIT_CONFIG_GLOBAL="+home+"/.gitconfig")
+		}
+		if !slices.Contains(p.spec.SessionEnvPassthrough, "GIT_CONFIG_SYSTEM") {
+			entries = append(entries, "GIT_CONFIG_SYSTEM=/etc/gitconfig")
+		}
+		entries = append(entries,
+			credentialMountReassertEntries(p.agentName(), p.spec.SessionEnvPassthrough, os.Environ())...)
+	}
+	if p.spec.Account.Dir != "" || len(p.credentialMounts) > 0 {
+		for _, arg := range p.afGitConfigMarkerArgs(forwardedNames) {
+			if arg != "-e" {
+				entries = append(entries, arg)
+			}
+		}
+	}
+	return entries
+}
+
 // afGitConfigFile is the global gitconfig af creates fresh inside the
 // container for its own credentialed git — the file af's lockdown points
 // GIT_CONFIG_GLOBAL at so no image- or repo-authored config file reaches
@@ -152,17 +218,21 @@ func afGitConfigActive(claimed map[string]bool) bool {
 // AF_GIT_FORWARDED names the forwarded-with-value set the agent-server's
 // own git must admit through (the host-valued claims — a claimed-but-
 // hostless passthrough name would otherwise deliver the image's value to
-// af's credentialed git, #7891 N2). Emitted whenever any route slot is
-// unclaimed; the agent-server resolves the per-slot exemptions itself
-// from AF_GIT_FORWARDED (#7891 N1). The claim list carries BARE env
+// af's credentialed git, #7891 N2). Emitted on EVERY credential-carrying
+// session — the callers already gate on the account/credential-mount
+// shapes — including the edge where the operator claimed every config
+// route slot: the marker no longer only means "config lockdown" but
+// activates afGitScopedEnvironment, which is also what scopes the
+// SSH-transport/askpass selectors af's own git runs (#8002 N1). Skipping
+// it on the all-claimed edge would leave the agent-server's own fetch
+// executing an image's GIT_SSH_COMMAND. The agent-server resolves the
+// per-slot exemptions itself from AF_GIT_FORWARDED (#7891 N1). The claim
+// list carries BARE env
 // names — containerEnvironmentNames can hold `-e NAME=` blank entries
 // (af-generated empties for hostless pair claims), and a NAME= in the
 // marker would never match its env name, stripping the pair while its
 // GIT_CONFIG_COUNT stayed live (Codex on #7891).
 func (p *dockerProvisioner) afGitConfigMarkerArgs(forwarded []string) []string {
-	if !afGitConfigActive(p.afGitConfigClaims(forwarded)) {
-		return nil
-	}
 	args := []string{"-e", "AF_GIT_CONFIG=" + p.afGitConfigFile()}
 	if len(forwarded) > 0 {
 		// An empty AF_GIT_FORWARDED= would be the defined-empty pin shape
@@ -337,51 +407,6 @@ func (p *dockerProvisioner) cloneTemplateSuppression() bool {
 	return !slices.Contains(p.forwardedEnvNames(), "GIT_TEMPLATE_DIR")
 }
 
-// afProvisionScopedGitNames are the env names — beyond the trust,
-// config-route and template names the preamble already handles — that let
-// a container-env value choose which program, directory or proxy af's OWN
-// provisioning git uses (#8002). af's provisioning execs inherit the raw
-// container env, so a repo's `docker run -e` entry or the repo-chosen
-// image's ENV reaches them unfiltered. Each member was verified on git
-// 2.43 with `env -i`, stub programs and a throwaway repository (no
-// network):
-//   - GIT_EXEC_PATH resolves every helper git spawns — ssh,
-//     git-remote-https, git-upload-pack — from its directory first.
-//   - GIT_DIR/GIT_COMMON_DIR substitute the repository dir the restore
-//     fetch and checkout --detach open; the substitute dir's local config
-//     (core.sshCommand) never passed through af's lockdown.
-//   - GIT_WORK_TREE redirects where the restore's checkout and reset
-//     --hard write — a repo can point it at /af-account.
-//   - GIT_INDEX_FILE relocates the index file those commands write — a
-//     file write to a repo-chosen path.
-//   - GIT_OBJECT_DIRECTORY/GIT_ALTERNATE_OBJECT_DIRECTORIES relocate the
-//     object store the fetch writes and the checkout reads.
-//   - GIT_QUARANTINE_PATH is honored by the fetch's object staging.
-//   - GIT_PROXY_COMMAND is exec'd verbatim as the connect proxy for
-//     git:// origins.
-//
-// af's provisioning git needs none of them — it uses `git -C`, the
-// af-owned config file and the image's own binaries — so each is UNSET in
-// the preamble rather than refused in the run_args guards: the repo's
-// `-e` keeps working for everything else that reads the container env,
-// and an operator who needs the name inside af's git forwards it through
-// session_env_passthrough. Names verified unable to redirect a program,
-// directory or proxy for these commands stay waived (GIT_CONFIG errors
-// out rather than redirecting; GIT_CEILING_DIRECTORIES bounds discovery;
-// GIT_NAMESPACE relocates refs inside the git dir; GIT_SHALLOW_FILE and
-// GIT_GRAFT_FILE are read-only inputs af's git never writes).
-var afProvisionScopedGitNames = []string{
-	"GIT_EXEC_PATH",
-	"GIT_DIR",
-	"GIT_COMMON_DIR",
-	"GIT_WORK_TREE",
-	"GIT_INDEX_FILE",
-	"GIT_OBJECT_DIRECTORY",
-	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
-	"GIT_QUARANTINE_PATH",
-	"GIT_PROXY_COMMAND",
-}
-
 // afProvisionSelectorPairs are the precedence pairs af's provisioning git
 // consults for its SSH transport and askpass programs (#8002's backstop):
 // git runs GIT_SSH_COMMAND before GIT_SSH and GIT_ASKPASS before
@@ -396,48 +421,66 @@ var afProvisionScopedGitNames = []string{
 // uses. EDITOR/VISUAL/PAGER stay out of the pair list: af's provisioning
 // git never spawns an editor or pager (verified — the clone is quiet and
 // non-interactive), so those names keep their agent-facing guard posture
-// unchanged.
-var afProvisionSelectorPairs = [][2]string{
-	{"GIT_SSH_COMMAND", "GIT_SSH"},
-	{"GIT_ASKPASS", "SSH_ASKPASS"},
-}
+// unchanged. The table is the sessionenv-shared one so the agent-server's
+// own scoped git env (afGitScopedEnvironment, #8002 N1) reads the same
+// pairs the preamble installs.
+var afProvisionSelectorPairs = sessionenv.GitTransportSelectorPairs
 
-// trustPathUnpinnedScript prefixes a provisioning script on a
-// credential-carrying session (credential-mount or account) with the env
-// fixups af's credentialed children need (#7889, #7891). Provisioning
-// execs inherit the RAW container env — no FilterForCommand hop — so this
-// is the one boundary where the unsets are load-bearing. Everything else
-// af spawns (pane shims, the agent-server wrap, its children) is filtered:
-// a name that is neither allowlisted nor forwarded never survives, which
-// is why no other hop needs to strip these names.
+// afProvisionKeepNames are the ambient names af's provisioning execs pass
+// VERBATIM into the allowlisted environment — the runtime's own process
+// state, never a repository claim. Everything else reaching the exec is
+// either an af-computed value or an operator-forwarded name; any third
+// origin (an image ENV, a run_args `-e` the guards let through) is
+// dropped. PATH is refused to repo run_args on both guards, so its
+// ambient value is the image's own — the same trust every provisioning
+// command already relies on to resolve `git` and `env`.
+var afProvisionKeepNames = []string{"PATH", "HOME"}
+
+// trustPathUnpinnedScript re-execs a provisioning script on a
+// credential-carrying session (credential-mount or account) under an
+// ALLOWLISTED environment (#8014 N6): the exec wraps itself in
+// `env -i`, so the only names af's children see are af's own values,
+// the names the operator forwarded with a host value, and the
+// afProvisionKeepNames ambient set. Provisioning execs inherit the RAW
+// container env — no FilterForCommand hop — so this is the one boundary
+// where environment hygiene is load-bearing, and a denylist could never
+// be complete: git 2.43's release builds honor GIT_TEST_FSMONITOR as the
+// core.fsmonitor hook the moment they read the index (measured: four
+// executions on the real restore script), and the OPENSSL_*/KRB5_*/
+// CURL_* names af's git loads are library-read, outside git's own
+// variable list entirely. The allowlist covers the whole class — an
+// env name that is not kept simply is not there — while the repo's `-e`
+// or the image's ENV value still stands for every OTHER in-container
+// consumer (the agent's panes keep the image's environment).
 //
-// Six groups, each skipped for names carrying a forwarded VALUE
-// (forwardedEnvNames — never the bare claim, #7891 R6):
-//   - SSL_CERT_FILE/SSL_CERT_DIR: the pinned trust names a defined-empty
-//     value empties the trust store for; unset falls them back to the
-//     compiled platform store, sibling-guarded where the empty slot
-//     contributes nothing beside a forwarded sibling (#7889).
-//   - The git trust names (sessionenv.TrustStripNames): UNSET, never
-//     resolved — `GIT_SSL_NO_VERIFY=` itself disables verification, an
-//     env CAINFO outranks a config-file CA the operator forwarded, and a
-//     resolved bundle widens a dir-only forward (#7891 R3).
-//   - GIT_CONFIG_COUNT/GIT_CONFIG_PARAMETERS: an image ENV count animates
-//     whatever indexed pairs the image ships, spelling http.sslVerify=false
-//     for af's credentialed git.
-//   - afProvisionScopedGitNames: the program/directory/proxy selectors
-//     (GIT_EXEC_PATH, GIT_DIR, GIT_WORK_TREE, GIT_PROXY_COMMAND, …) af's
-//     provisioning git must never inherit — UNSET (#8002).
-//   - afProvisionSelectorPairs: the SSH-transport and askpass precedence
-//     pairs get af's own defaults — or the operator's claim, with the
-//     unclaimed siblings unset so an image value cannot outrank it
-//     (#8002's backstop).
-//   - The git-config lockdown, PER SLOT (#7891 R1/N1): af's own git reads
-//     only files af created — GIT_CONFIG_NOSYSTEM=1 plus GIT_CONFIG_GLOBAL
-//     pointed at the fresh af-owned file, with GIT_CONFIG_SYSTEM and
-//     XDG_CONFIG_HOME dropped. A route name the operator forwarded with a
-//     host value exempts only ITS slot; every other slot stays af's. A
-//     claimed GIT_CONFIG_SYSTEM additionally needs ambient NOSYSTEM
-//     dropped or the pin would defeat the claimed file.
+// What the re-exec carries, by leg:
+//   - afProvisionKeepNames verbatim: PATH and HOME (the exec's -e or the
+//     image's runtime values — never a repo name; PATH is refused to
+//     run_args).
+//   - af's pins: LC_ALL=C, GIT_TERMINAL_PROMPT=0, the SSH-transport and
+//     askpass selector defaults (afProvisionSelectorPairs, only when the
+//     pair carries no operator claim — a claimed member passes below and
+//     the unclaimed siblings are simply absent, so no image value
+//     outranks the claim), and the git-config lockdown PER SLOT (#7891
+//     R1/N1): GIT_CONFIG_NOSYSTEM=1 plus GIT_CONFIG_GLOBAL pointed at the
+//     fresh af-owned file unless the operator claimed the slot — an XDG
+//     claim redirects the export at the claimed base so the image's
+//     ~/.gitconfig stays shadowed.
+//   - Every name the operator forwarded with a host value
+//     (forwardedEnvNames — never the bare claim, #7891 R6): passed with
+//     its ambient value, which on this boundary IS the operator's —
+//     af emitted it into the container env itself.
+//   - SSL_CERT_FILE/SSL_CERT_DIR survivors: the trust-pin pair keeps its
+//     ambient-value-dependent semantics — the sibling-guarded unset
+//     clauses run before the re-exec, and a name still defined after
+//     them passes with its ambient value (the operator's forward, the
+//     defined-empty pin, or the account path's image setting).
+//
+// Everything else is gone for af's children: the program/directory/proxy
+// selectors (#8002), the file-write trace and redirect sinks (#8012 N2),
+// the GIT_TEST_* knobs, the TLS strip names, the indexed config
+// machinery, and every non-git name the linked libraries would read
+// (#8014 N6/N7).
 //
 // The other container `sh -c` execs af issues bypass this preamble on
 // purpose — each is inert by CONTENT, an af-composed probe or bookkeeping
@@ -459,7 +502,13 @@ var afProvisionSelectorPairs = [][2]string{
 // The one bypassing exec that is NOT inert is startAgentServer's detached
 // launch — the child it spawns is the agent-server itself, which runs the
 // startup neutralize gated on its --session-env-empty names before it
-// spawns children of its own (#7889 R1, #7895).
+// spawns children of its own (#7889 R1, #7895). Its git children get the
+// same allowlist shape from the other side: the agent-server's env is
+// built by FilterForCommand, which admits only commonNames plus the
+// operator's forwarded names, and afGitScopedEnvironment applies the
+// selector rule on top — a name like GIT_TEST_FSMONITOR is not in the
+// allowlist upstream, so it cannot reach the agent-server's git unless
+// the operator forwards it.
 //
 // Plain sessions keep image TLS config verbatim: with no credential
 // carried the image's own CA setup is the operator's choice.
@@ -469,6 +518,8 @@ func (p *dockerProvisioner) trustPathUnpinnedScript(script string) string {
 	}
 	forwarded := p.forwardedEnvNames()
 	var clauses []string
+	// The trust pin pair's ambient mutations run BEFORE the re-exec: the
+	// unset-vs-defined rule depends on the ambient values themselves.
 	for _, name := range sessionenv.TrustPathPinNames() {
 		if slices.Contains(forwarded, name) {
 			continue
@@ -479,75 +530,111 @@ func (p *dockerProvisioner) trustPathUnpinnedScript(script string) string {
 		}
 		clauses = append(clauses, "unset "+name)
 	}
-	for _, name := range sessionenv.TrustStripNames() {
-		if slices.Contains(forwarded, name) {
-			continue
-		}
-		clauses = append(clauses, "unset "+name)
+	keep := make([]string, 0, len(afProvisionKeepNames)+len(forwarded)+8)
+	// emitted records every name the re-exec argv already speaks for, so a
+	// later leg can never shadow it with a duplicate NAME= arg — duplicate
+	// entries resolve last-wins in `env`, so a blank GIT_CONFIG_NOSYSTEM=
+	// appended after the literal GIT_CONFIG_NOSYSTEM=1 would reopen the
+	// system gitconfig the literal exists to close.
+	emitted := make(map[string]bool)
+	for _, name := range afProvisionKeepNames {
+		keep = append(keep, fmt.Sprintf(`"%s=$%s"`, name, name))
+		emitted[name] = true
 	}
-	for _, name := range []string{"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"} {
-		if slices.Contains(forwarded, name) {
-			continue
+	// The literals the keep list may carry — a name the operator
+	// forwarded must not also appear as an af literal (duplicate NAME=
+	// args resolve inconsistently across env implementations).
+	for _, pin := range [][2]string{{"LC_ALL", "C"}, {"GIT_TERMINAL_PROMPT", "0"}} {
+		if !slices.Contains(forwarded, pin[0]) {
+			keep = append(keep, pin[0]+"="+pin[1])
+			emitted[pin[0]] = true
 		}
-		clauses = append(clauses, "unset "+name)
-	}
-	for _, name := range afProvisionScopedGitNames {
-		if slices.Contains(forwarded, name) {
-			continue
-		}
-		clauses = append(clauses, "unset "+name)
 	}
 	for _, pair := range afProvisionSelectorPairs {
-		claimed0 := slices.Contains(forwarded, pair[0])
-		claimed1 := slices.Contains(forwarded, pair[1])
-		if claimed0 || claimed1 {
-			// An operator's claim on either member must win whichever
-			// name git consults first — drop the unclaimed members so
-			// an image value cannot outrank it.
-			for i, name := range pair {
-				if claimed := []bool{claimed0, claimed1}[i]; !claimed {
-					clauses = append(clauses, "unset "+name)
-				}
-			}
+		if slices.Contains(forwarded, pair[0]) || slices.Contains(forwarded, pair[1]) {
+			// An operator's claim on either member wins whichever name
+			// git consults first — the forwarded members pass below and
+			// the unclaimed ones are simply absent.
 			continue
 		}
 		for _, name := range pair {
-			clauses = append(clauses, "export "+name+"="+shellQuote(credentialMountSharedProgramEntries[name]))
+			def, _ := sessionenv.GitSelectorDefault(name)
+			keep = append(keep, name+"="+shellQuote(def))
+			emitted[name] = true
 		}
 	}
 	claimed := p.afGitConfigClaims(forwarded)
 	if afGitConfigActive(claimed) {
-		if !claimed["GIT_CONFIG_SYSTEM"] {
-			clauses = append(clauses, "unset GIT_CONFIG_SYSTEM")
-		}
-		if !claimed["XDG_CONFIG_HOME"] {
-			clauses = append(clauses, "unset XDG_CONFIG_HOME")
-		}
-		switch {
-		case !claimed["GIT_CONFIG_NOSYSTEM"] && !claimed["GIT_CONFIG_SYSTEM"]:
-			clauses = append(clauses, "export GIT_CONFIG_NOSYSTEM=1")
-		case claimed["GIT_CONFIG_SYSTEM"] && !claimed["GIT_CONFIG_NOSYSTEM"]:
-			// A claimed system file still loses to an ambient or pinned
-			// NOSYSTEM — drop it so the operator's file is read.
-			clauses = append(clauses, "unset GIT_CONFIG_NOSYSTEM")
+		if !claimed["GIT_CONFIG_NOSYSTEM"] && !claimed["GIT_CONFIG_SYSTEM"] {
+			keep = append(keep, "GIT_CONFIG_NOSYSTEM=1")
+			emitted["GIT_CONFIG_NOSYSTEM"] = true
 		}
 		switch {
 		case claimed["GIT_CONFIG_GLOBAL"]:
-			// The operator's file is af's global — keep it.
+			// The operator's file is af's global — it passes below.
 		case claimed["XDG_CONFIG_HOME"]:
 			// GIT_CONFIG_GLOBAL replaces the XDG global too, so an
 			// XDG-only claim would deliver nothing under af's own file —
 			// point the redirect at the claimed file instead, which also
 			// keeps the image's ~/.gitconfig shadowed (Codex on #7891 N1).
-			clauses = append(clauses, `export GIT_CONFIG_GLOBAL="${XDG_CONFIG_HOME%/}/git/config"`)
+			keep = append(keep, `"GIT_CONFIG_GLOBAL=${XDG_CONFIG_HOME%/}/git/config"`)
+			emitted["GIT_CONFIG_GLOBAL"] = true
 		default:
-			clauses = append(clauses, "export GIT_CONFIG_GLOBAL="+shellQuote(p.afGitConfigFile()))
+			keep = append(keep, "GIT_CONFIG_GLOBAL="+shellQuote(p.afGitConfigFile()))
+			emitted["GIT_CONFIG_GLOBAL"] = true
 		}
 	}
-	if len(clauses) == 0 {
-		return script
+	clauses = append(clauses, "set -- env -i "+strings.Join(keep, " "))
+	for _, name := range forwarded {
+		if emitted[name] {
+			continue
+		}
+		emitted[name] = true
+		clauses = append(clauses, fmt.Sprintf(`set -- "$@" "%s=$%s"`, name, name))
 	}
-	return strings.Join(clauses, "; ") + "; " + script
+	// Every env assignment af itself emits -e for rides the wall — the
+	// container-env boundary af built is af's own, so an ambient pass or
+	// an empty literal carries af's value and nothing else can reach it.
+	// A defined-empty `NAME=` emission becomes a literal arg — provably
+	// af's empty whatever an image ENV or a shadowing spelling left
+	// ambient (the account loader's GIT_CONFIG_VALUE_0= blank a forwarded
+	// count needs, Codex round-3 on #8014). Any other af emission — the
+	// synthesized proxy twins, the valued re-asserts, the af markers —
+	// passes ambient, which IS af's value because docker -e dominates the
+	// image's ENV and every af-emitted name is refused to docker.run_args
+	// or appended after it last-wins (Codex round-4: the blank-only leg
+	// still dropped the loader's nonempty `http_proxy=<operator value>`,
+	// so HTTP clones bypassed the forwarded proxy). A name already
+	// emitted — a keep literal or a forwarded pass — is never re-argued,
+	// and neither is the trust-pin pair: its -e NAME= blanks must not
+	// ride in as literals either (a defined-empty SSL_CERT_FILE is a
+	// broken CA file to openssl) — the sibling-guarded unset above and
+	// the survivor clauses below are its only legs.
+	trustPins := sessionenv.TrustPathPinNames()
+	for _, entry := range p.containerEnvEmissions() {
+		name, value, hasEq := strings.Cut(entry, "=")
+		if !hasEq {
+			continue // bare NAME — a host-valued forward; the pass above owns it
+		}
+		if emitted[name] || slices.Contains(trustPins, name) {
+			continue
+		}
+		emitted[name] = true
+		if value == "" {
+			clauses = append(clauses, "set -- \"$@\" "+name+"=")
+		} else {
+			clauses = append(clauses, fmt.Sprintf(`set -- "$@" "%s=$%s"`, name, name))
+		}
+	}
+	for _, name := range sessionenv.TrustPathPinNames() {
+		if slices.Contains(forwarded, name) {
+			continue // the forwarded pass above already carried it
+		}
+		clauses = append(clauses,
+			fmt.Sprintf(`[ -n "${%s+x}" ] && set -- "$@" "%s=$%s"`, name, name, name))
+	}
+	clauses = append(clauses, `exec "$@" `+dockerContainerShell+" -c "+shellQuote(script))
+	return strings.Join(clauses, "; ")
 }
 
 func (p *dockerProvisioner) shortID() string {

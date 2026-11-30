@@ -14,13 +14,11 @@ import (
 // is pointed at it through AF_GIT_CONFIG. An af-created file is the only
 // way to guarantee no image- or repo-authored config entry — http.sslVerify,
 // an include.path, a credential helper — reaches a git run carrying af's
-// credential. Skipped when the session carries no credential and when the
-// operator claimed the git-config route (no lockdown, no file).
+// credential. Created on EVERY credential-carrying session — the marker
+// now always names it (#8002 N1), and a claimed global slot simply never
+// reads it. Skipped when the session carries no credential.
 func (p *dockerProvisioner) prepareAfGitConfig() error {
 	if len(p.credentialMounts) == 0 && p.spec.Account.Dir == "" {
-		return nil
-	}
-	if !afGitConfigActive(p.afGitConfigClaims(p.forwardedEnvNames())) {
 		return nil
 	}
 	file := p.afGitConfigFile()
@@ -106,10 +104,12 @@ func (p *dockerProvisioner) cloneWorkspace() error {
 	if err != nil {
 		hint := ""
 		if len(p.credentialMounts) > 0 || p.spec.Account.Dir != "" {
-			// A TLS failure here most often means the clone needed a CA or
-			// git config the lockdown withheld — name the documented
-			// operator channel rather than leaving it to guess (#7891 R5).
-			hint = "; af locks down the clone's TLS trust and git config to af-created files on a credential-carrying session — if it needs a custom CA, proxy, or git config, mount the file with docker.run_args (-v) and forward the name through session_env_passthrough"
+			// A failure here most often means the clone needed a CA, a
+			// transport program, or git config the allowlist withheld —
+			// name what af's env carries (#8012 N5) and the one channel
+			// that actually delivers a value to af's git rather than
+			// leaving it to guess (#7891 R5).
+			hint = "; on a credential-carrying session af's own provisioning git runs under an af-owned environment (env -i): only PATH, HOME, af's own pins LC_ALL, GIT_TERMINAL_PROMPT, GIT_CONFIG_NOSYSTEM and GIT_CONFIG_GLOBAL, af's own -e emissions (the defined-empty pins like GIT_CONFIG_COUNT= and the GIT_CONFIG_KEY_*/GIT_CONFIG_VALUE_* blanks a forwarded pair needs, and the values af itself synthesizes or re-asserts), the transport/askpass selectors GIT_SSH/GIT_SSH_COMMAND (pinned to ssh) and GIT_ASKPASS/SSH_ASKPASS (pinned to /bin/false), and the names forwarded through session_env_passthrough reach it — every other image or repository env name (GIT_DIR, GIT_EXEC_PATH, GIT_PROXY_COMMAND, the GIT_TRACE*/GIT_REDIRECT_* file sinks, GIT_TEST_*, HTTP(S)_PROXY, SSL_CERT_FILE/SSL_CERT_DIR, OPENSSL_* and the rest) is absent, and TLS trust plus git config come only from af-created files — if the clone needs a custom CA, proxy, transport program, or git config, mount the file or socket with docker.run_args (-v) and forward the name through session_env_passthrough"
 		}
 		return fmt.Errorf("backend=docker: cloning %q into the container failed (is git in the image, and the URL reachable from inside the container?%s): %s: %w",
 			p.spec.CloneURL, hint, strings.TrimSpace(string(out)), err)
@@ -150,15 +150,21 @@ func (p *dockerProvisioner) cloneWorkspace() error {
 // followed by detach + reset --hard to free the branch for the agent-server's
 // later `git worktree add`; a fetch that leaves HEAD unborn (the restore branch
 // is not the one HEAD is unborn on) needs no cleanup.
-func (p *dockerProvisioner) fetchRestoreBranch(branch string) error {
-	ws := shellQuote(dockerWorkspaceDir)
+// restoreBranchScript is the exact script fetchRestoreBranch execs —
+// extracted so the env-scope tests replay the real assembly rather than a
+// copy (#8014 N6): a preamble regression must fail against THIS script.
+func restoreBranchScript(workspace, branch string) string {
+	ws := shellQuote(workspace)
 	refspec := shellQuote(branch + ":" + branch)
-	script := fmt.Sprintf(
+	return fmt.Sprintf(
 		"if git -C %[1]s rev-parse -q --verify HEAD >/dev/null; then git -C %[1]s checkout -q --detach && git -C %[1]s fetch origin %[2]s; "+
 			"else git -C %[1]s fetch --update-head-ok origin %[2]s && if git -C %[1]s rev-parse -q --verify HEAD >/dev/null; then git -C %[1]s checkout -q --detach && git -C %[1]s reset -q --hard; fi; "+
 			"fi",
 		ws, refspec)
-	out, err := p.execSessionSh(dockerProvisionStepTimeout, script)
+}
+
+func (p *dockerProvisioner) fetchRestoreBranch(branch string) error {
+	out, err := p.execSessionSh(dockerProvisionStepTimeout, restoreBranchScript(dockerWorkspaceDir, branch))
 	if err != nil {
 		return fmt.Errorf("backend=docker: restoring archived branch %q into the container failed (was it pushed to origin?): %s: %w",
 			branch, strings.TrimSpace(string(out)), err)

@@ -13,68 +13,68 @@ import (
 
 // #7889: af's own provisioning execs inherit the container env where
 // `-e SSL_CERT_FILE=` stands because `docker run` cannot unset an image ENV.
-// The exec helpers prefix each script with an unset of the pinned
-// path-valued trust names — the two whose measured empty read is a PATH —
-// so no provisioning child (the clone's git, hooks, helpers) can inherit a
-// defined-empty name an OpenSSL/rustls reader would load as zero roots.
-// Each unset is conditioned on its SIBLING being empty: beside a forwarded
-// sibling the pinned slot must keep defined-empty, since unset would
-// restore the platform default and widen the operator's claimed trust
-// (#7889, Codex 4722476016).
+// The exec helpers re-exec each script under `env -i` (the #8014 N6
+// allowlist) so no image or repository name reaches af's provisioning
+// git unless af pinned it or the operator forwarded it — the pinned
+// path-valued trust names get ambient sibling-guarded unsets BEFORE the
+// wall so a defined value survives only beside a forwarded sibling, and
+// defined-empty pins keep their claim. Each unset is conditioned on its
+// SIBLING being empty: beside a forwarded sibling the pinned slot must
+// keep defined-empty, since unset would restore the platform default and
+// widen the operator's claimed trust (#7889, Codex 4722476016).
 func TestTrustPathUnpinnedScriptUnsetsPinnedTrustNames(t *testing.T) {
 	p := &dockerProvisioner{credentialMounts: []string{"mount"}}
 	got := p.trustPathUnpinnedScript("git clone https://example.invalid/r.git")
 	if !strings.Contains(got, `[ -n "$SSL_CERT_DIR" ] || unset SSL_CERT_FILE`) {
-		t.Fatalf("SSL_CERT_FILE's unset must be conditioned on the dir slot being empty: %q", got)
+		t.Fatalf("SSL_CERT_FILE's ambient unset must still be conditioned on the dir slot being empty: %q", got)
 	}
 	if !strings.Contains(got, `[ -n "$SSL_CERT_FILE" ] || unset SSL_CERT_DIR`) {
-		t.Fatalf("SSL_CERT_DIR's unset must be conditioned on the file slot being empty: %q", got)
+		t.Fatalf("SSL_CERT_DIR's ambient unset must still be conditioned on the file slot being empty: %q", got)
 	}
-	// Every git trust name is UNSET, never resolved (#7891 R3): a resolved
-	// env CAINFO outranks a config-file CA the operator forwarded, and a
-	// resolved bundle widens a dir-only forward — the image's value must
-	// never survive to af's credentialed git.
+	// The env -i wall makes every other withheld name absent — no per-name
+	// unset needed: an image value can only survive as an af keep/pinned
+	// literal or a forwarded pass arg, and neither exists for these.
+	if !strings.Contains(got, "set -- env -i ") {
+		t.Fatalf("the preamble must open the env -i allowlist: %q", got)
+	}
 	for _, name := range sessionenv.TrustStripNames() {
-		if !strings.Contains(got, "unset "+name) {
-			t.Fatalf("the preamble must unset %s — no defined or resolved value is safe for it: %q", name, got)
+		if strings.Contains(got, " "+name+"=") {
+			t.Fatalf("the allowlist must emit no literal or pass for %s — no defined or resolved value is safe for it: %q", name, got)
 		}
 	}
-	// And the env-config injection names go too: an image GIT_CONFIG_COUNT
-	// would animate whatever indexed pairs the image ships — including
-	// http.sslVerify=false — for af's credentialed git.
+	// And the env-config injection names are absent the same way: an
+	// image GIT_CONFIG_COUNT would animate whatever indexed pairs the
+	// image ships for af's credentialed git.
 	for _, name := range []string{"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"} {
-		if !strings.Contains(got, "unset "+name) {
-			t.Fatalf("the preamble must unset %s — an image count animates the image's own config pairs: %q", name, got)
+		if strings.Contains(got, name+"=") {
+			t.Fatalf("the allowlist must emit nothing for %s — an image count animates the image's own config pairs: %q", name, got)
 		}
 	}
 	// The config lockdown (#7891 R1): af's own git reads only files af
 	// created — system config off, global pointed at the af-owned file,
-	// both redirect names dropped.
+	// both redirect names absent.
 	for _, clause := range []string{
-		"unset GIT_CONFIG_SYSTEM", "unset XDG_CONFIG_HOME",
-		"export GIT_CONFIG_NOSYSTEM=1", "export GIT_CONFIG_GLOBAL='/root/.af-gitconfig'",
+		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL='/root/.af-gitconfig'",
 	} {
 		if !strings.Contains(got, clause) {
-			t.Fatalf("the preamble must own every unclaimed config slot — missing %q: %q", clause, got)
+			t.Fatalf("the preamble must pin every unclaimed config slot — missing %q: %q", clause, got)
 		}
 	}
-	if !strings.HasPrefix(got, "[ -n ") && !strings.HasPrefix(got, "unset ") {
-		t.Fatalf("the unset clauses must lead the script so every later command sees them: %q", got)
-	}
-	if !strings.HasSuffix(got, "git clone https://example.invalid/r.git") {
-		t.Fatalf("the operator's script must run verbatim after the preamble: %q", got)
-	}
-	// Everything else stays pinned defined-empty: the five falsy-safe
-	// bundle spellings whose measured empty read is harmless (unset would
-	// let a repo .env claim the name), and non-path pins where empty IS
-	// the semantics (no proxy, no endpoint).
-	for _, name := range []string{
-		"NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
-		"CODEX_CA_CERTIFICATE", "HTTP_PROXY",
-	} {
-		if strings.Contains(got, "unset "+name) {
-			t.Fatalf("%s keeps its defined-empty pin — it must not be unset: %q", name, got)
+	// The unclaimed redirect names ride only as af's own -e emission —
+	// the ambient pass resolves af's re-asserted value, never the
+	// image's: after stripping the `"NAME=$NAME"` pass clauses the name
+	// must leave no literal arg behind.
+	for _, name := range []string{"GIT_CONFIG_SYSTEM", "XDG_CONFIG_HOME"} {
+		withoutPasses := strings.ReplaceAll(got, `"`+name+"=$"+name+`"`, "")
+		if strings.Contains(withoutPasses, name+"=") {
+			t.Fatalf("the unclaimed redirect name %s may carry only af's -e emission — no literal arg: %q", name, got)
 		}
+	}
+	if !strings.HasPrefix(got, "[ -n ") {
+		t.Fatalf("the sibling-guarded ambient unsets must lead the script: %q", got)
+	}
+	if !strings.HasSuffix(got, "git clone https://example.invalid/r.git'") {
+		t.Fatalf("the operator's script must run verbatim behind the re-exec: %q", got)
 	}
 }
 
@@ -103,12 +103,15 @@ func TestTrustPathUnpinnedScriptKeepsForwardedValues(t *testing.T) {
 		if strings.Contains(got, "unset "+name) {
 			t.Fatalf("a trust name forwarded WITH a host value must not be unset: %q", got)
 		}
+		if !strings.Contains(got, `"`+name+"=$"+name+`"`) {
+			t.Fatalf("a trust name forwarded WITH a host value must pass the env -i wall: %q", got)
+		}
 	}
-	if !strings.Contains(got, "unset GIT_SSL_CAPATH") {
-		t.Fatalf("a claimed-but-hostless passthrough name emits no -e — the image's ENV would survive, so the unset must stand: %q", got)
+	if strings.Contains(got, "GIT_SSL_CAPATH") {
+		t.Fatalf("a claimed-but-hostless passthrough name emits no -e — the image's ENV would survive, so it must emit nothing at all under the allowlist: %q", got)
 	}
-	if !strings.Contains(got, "unset SSL_CERT_DIR") {
-		t.Fatalf("an unforwarded trust name must be unset: %q", got)
+	if !strings.Contains(got, `[ -n "$SSL_CERT_FILE" ] || unset SSL_CERT_DIR`) {
+		t.Fatalf("an unforwarded trust name's ambient unset must stay sibling-guarded: %q", got)
 	}
 }
 
@@ -129,52 +132,55 @@ func TestTrustPathUnpinnedScriptLockdownIsPerSlot(t *testing.T) {
 	// Forwarded GIT_CONFIG_GLOBAL: only the global slot is claimed.
 	t.Setenv("GIT_CONFIG_GLOBAL", "/operator/global.gitconfig")
 	got := newP("GIT_CONFIG_GLOBAL").trustPathUnpinnedScript("true")
-	for _, clause := range []string{
-		"export GIT_CONFIG_NOSYSTEM=1", "unset GIT_CONFIG_SYSTEM", "unset XDG_CONFIG_HOME",
-	} {
-		if !strings.Contains(got, clause) {
-			t.Fatalf("forwarding GIT_CONFIG_GLOBAL claims only the global slot — %q must still apply: %q", clause, got)
+	if !strings.Contains(got, "GIT_CONFIG_NOSYSTEM=1") {
+		t.Fatalf("forwarding GIT_CONFIG_GLOBAL claims only the global slot — NOSYSTEM must still pin: %q", got)
+	}
+	for _, name := range []string{"GIT_CONFIG_SYSTEM", "XDG_CONFIG_HOME"} {
+		withoutPasses := strings.ReplaceAll(got, `"`+name+"=$"+name+`"`, "")
+		if strings.Contains(withoutPasses, name+"=") {
+			t.Fatalf("the unclaimed %s may carry only af's -e emission — no literal arg: %q", name, got)
 		}
 	}
-	if strings.Contains(got, "export GIT_CONFIG_GLOBAL=") {
-		t.Fatalf("the claimed global slot must keep the operator's file — af must not export its own: %q", got)
+	if !strings.Contains(got, `"GIT_CONFIG_GLOBAL=$GIT_CONFIG_GLOBAL"`) {
+		t.Fatalf("the claimed global slot must pass the operator's file through the wall: %q", got)
+	}
+	if strings.Contains(got, " GIT_CONFIG_GLOBAL=") {
+		t.Fatalf("the claimed global slot must keep the operator's file — af must not pin its own: %q", got)
 	}
 
 	// Forwarded GIT_CONFIG_NOSYSTEM: the flag is the operator's, every file
 	// slot stays af's.
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	got = newP("GIT_CONFIG_NOSYSTEM").trustPathUnpinnedScript("true")
-	for _, clause := range []string{
-		"export GIT_CONFIG_GLOBAL='/root/.af-gitconfig'",
-		"unset GIT_CONFIG_SYSTEM", "unset XDG_CONFIG_HOME",
-	} {
-		if !strings.Contains(got, clause) {
-			t.Fatalf("forwarding GIT_CONFIG_NOSYSTEM claims only the flag — %q must still apply: %q", clause, got)
+	if !strings.Contains(got, "GIT_CONFIG_GLOBAL='/root/.af-gitconfig'") {
+		t.Fatalf("forwarding GIT_CONFIG_NOSYSTEM claims only the flag — af's global must still pin: %q", got)
+	}
+	for _, name := range []string{"GIT_CONFIG_SYSTEM", "XDG_CONFIG_HOME"} {
+		withoutPasses := strings.ReplaceAll(got, `"`+name+"=$"+name+`"`, "")
+		if strings.Contains(withoutPasses, name+"=") {
+			t.Fatalf("the unclaimed %s may carry only af's -e emission — no literal arg: %q", name, got)
 		}
 	}
-	for _, clause := range []string{"export GIT_CONFIG_NOSYSTEM", "unset GIT_CONFIG_NOSYSTEM"} {
-		if strings.Contains(got, clause) {
-			t.Fatalf("the claimed NOSYSTEM slot must keep the operator's value — %q must not appear: %q", clause, got)
-		}
+	if !strings.Contains(got, `"GIT_CONFIG_NOSYSTEM=$GIT_CONFIG_NOSYSTEM"`) {
+		t.Fatalf("the claimed NOSYSTEM slot must pass the operator's value through the wall: %q", got)
+	}
+	if strings.Contains(got, " GIT_CONFIG_NOSYSTEM=") {
+		t.Fatalf("the claimed NOSYSTEM slot must keep the operator's value — af must not pin its own: %q", got)
 	}
 
 	// Forwarded GIT_CONFIG_SYSTEM: the claimed file would still lose to an
-	// ambient or pinned NOSYSTEM, so that name is dropped rather than af's
-	// =1 asserted over the operator's claim.
+	// ambient or pinned NOSYSTEM, so that name is absent entirely rather
+	// than af's =1 asserted over the operator's claim.
 	t.Setenv("GIT_CONFIG_SYSTEM", "/operator/gitconfig")
 	got = newP("GIT_CONFIG_SYSTEM").trustPathUnpinnedScript("true")
-	if !strings.Contains(got, "export GIT_CONFIG_GLOBAL='/root/.af-gitconfig'") {
+	if !strings.Contains(got, "GIT_CONFIG_GLOBAL='/root/.af-gitconfig'") {
 		t.Fatalf("the unclaimed global slot stays af's when SYSTEM is claimed: %q", got)
 	}
-	for _, clause := range []string{
-		"unset GIT_CONFIG_SYSTEM", "export GIT_CONFIG_NOSYSTEM=1",
-	} {
-		if strings.Contains(got, clause) {
-			t.Fatalf("the claimed system slot must survive — %q would defeat it: %q", clause, got)
-		}
+	if !strings.Contains(got, `"GIT_CONFIG_SYSTEM=$GIT_CONFIG_SYSTEM"`) {
+		t.Fatalf("the claimed system slot must pass through the wall: %q", got)
 	}
-	if !strings.Contains(got, "unset GIT_CONFIG_NOSYSTEM") {
-		t.Fatalf("an ambient NOSYSTEM must be dropped so the claimed system file is read: %q", got)
+	if strings.Contains(got, "GIT_CONFIG_NOSYSTEM") {
+		t.Fatalf("an ambient NOSYSTEM must be absent so the claimed system file is read: %q", got)
 	}
 
 	// Forwarded XDG_CONFIG_HOME with the global slot unclaimed: on
@@ -188,12 +194,15 @@ func TestTrustPathUnpinnedScriptLockdownIsPerSlot(t *testing.T) {
 	// own file would silently shadow it (Codex on #7891 N1).
 	t.Setenv("XDG_CONFIG_HOME", "/operator/xdg")
 	got = newP("XDG_CONFIG_HOME").trustPathUnpinnedScript("true")
-	for _, clause := range []string{
-		"export GIT_CONFIG_GLOBAL='/root/.af-gitconfig'", "unset XDG_CONFIG_HOME",
-	} {
-		if !strings.Contains(got, clause) {
-			t.Fatalf("an undeliverable XDG claim must not exempt its slot — %q must still apply: %q", clause, got)
-		}
+	if !strings.Contains(got, "GIT_CONFIG_GLOBAL='/root/.af-gitconfig'") {
+		t.Fatalf("an undeliverable XDG claim must not exempt its slot — af's global must still pin: %q", got)
+	}
+	// The name is still af's own -e re-assert (`-e XDG_CONFIG_HOME=<session
+	// home>/.config`), so it rides the wall only as af's ambient pass —
+	// resolving af's value, never the operator's undeliverable file.
+	withoutXDGPass := strings.ReplaceAll(got, `"XDG_CONFIG_HOME=$XDG_CONFIG_HOME"`, "")
+	if strings.Contains(withoutXDGPass, "XDG_CONFIG_HOME") {
+		t.Fatalf("an undeliverable XDG claim must not exempt its slot — only af's -e pass may name it: %q", got)
 	}
 	if strings.Contains(got, "${XDG_CONFIG_HOME%/}/git/config") {
 		t.Fatalf("the XDG redirect must never point at the image-controlled home: %q", got)
@@ -204,46 +213,54 @@ func TestTrustPathUnpinnedScriptLockdownIsPerSlot(t *testing.T) {
 			SessionEnvPassthrough: []string{"XDG_CONFIG_HOME"},
 		},
 	}).trustPathUnpinnedScript("true")
-	if !strings.Contains(got, `export GIT_CONFIG_GLOBAL="${XDG_CONFIG_HOME%/}/git/config"`) {
+	if !strings.Contains(got, `GIT_CONFIG_GLOBAL=${XDG_CONFIG_HOME%/}/git/config`) {
 		t.Fatalf("an XDG-only claim must redirect af's global at the claimed XDG file where the forward is deliverable: %q", got)
 	}
 	os.Unsetenv("XDG_CONFIG_HOME")
 
 	// Every DELIVERABLE route name claimed on credential-mount: the XDG
 	// slot can never be claimed there (the forward never reaches the
-	// container), so its unset stands while the other slots exempt.
+	// container), so af emits nothing for it while the other slots pass.
 	t.Setenv("GIT_CONFIG_GLOBAL", "/operator/global.gitconfig")
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	t.Setenv("XDG_CONFIG_HOME", "/operator/xdg")
 	got = newP("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "XDG_CONFIG_HOME").
 		trustPathUnpinnedScript("true")
 	for _, clause := range []string{
-		"export GIT_CONFIG_NOSYSTEM", "export GIT_CONFIG_GLOBAL", "af-gitconfig",
-		"unset GIT_CONFIG_SYSTEM", "unset GIT_CONFIG_NOSYSTEM",
+		" GIT_CONFIG_NOSYSTEM=", " GIT_CONFIG_GLOBAL=", "af-gitconfig",
 	} {
 		if strings.Contains(got, clause) {
 			t.Fatalf("claiming the deliverable route names exempts their slots — %q must not appear: %q", clause, got)
 		}
 	}
-	if !strings.Contains(got, "unset XDG_CONFIG_HOME") {
-		t.Fatalf("XDG_CONFIG_HOME cannot be claimed on credential-mount — its unset must stand: %q", got)
+	// XDG_CONFIG_HOME cannot be claimed on credential-mount — but af's own
+	// -e re-assert still emits it, so the only spelling allowed inside the
+	// wall is af's ambient pass resolving af's session-home value.
+	withoutXDGPass = strings.ReplaceAll(got, `"XDG_CONFIG_HOME=$XDG_CONFIG_HOME"`, "")
+	if strings.Contains(withoutXDGPass, "XDG_CONFIG_HOME") {
+		t.Fatalf("XDG_CONFIG_HOME cannot be claimed on credential-mount — only af's -e pass may name it: %q", got)
+	}
+	for _, name := range []string{"GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"} {
+		if !strings.Contains(got, `"`+name+"=$"+name+`"`) {
+			t.Fatalf("a deliverable route claim must pass through the wall: %q", got)
+		}
 	}
 
 	// On the account path every route name claimed lifts the lockdown
 	// whole — XDG is deliverable there, so the ambient environment IS the
-	// operator's claim.
+	// operator's claim and every name passes.
 	got = (&dockerProvisioner{
 		spec: ProvisionSpec{
 			Account:               sessionenv.Account{Agent: "gemini", Dir: "/acct"},
 			SessionEnvPassthrough: afGitConfigRouteNames,
 		},
 	}).trustPathUnpinnedScript("true")
-	for _, clause := range []string{
-		"export GIT_CONFIG_NOSYSTEM", "export GIT_CONFIG_GLOBAL", "af-gitconfig",
-		"unset GIT_CONFIG_SYSTEM", "unset XDG_CONFIG_HOME", "unset GIT_CONFIG_NOSYSTEM",
-	} {
-		if strings.Contains(got, clause) {
-			t.Fatalf("claiming every route name lifts the lockdown on the account path — %q must not appear: %q", clause, got)
+	if strings.Contains(got, "af-gitconfig") {
+		t.Fatalf("claiming every route name lifts the lockdown on the account path — af's file must not pin: %q", got)
+	}
+	for _, name := range afGitConfigRouteNames {
+		if !strings.Contains(got, `"`+name+"=$"+name+`"`) {
+			t.Fatalf("claiming every route name lifts the lockdown — %s must pass through the wall: %q", name, got)
 		}
 	}
 
@@ -253,7 +270,7 @@ func TestTrustPathUnpinnedScriptLockdownIsPerSlot(t *testing.T) {
 		os.Unsetenv(name)
 	}
 	got = newP("GIT_CONFIG_GLOBAL").trustPathUnpinnedScript("true")
-	if !strings.Contains(got, "export GIT_CONFIG_GLOBAL='/root/.af-gitconfig'") {
+	if !strings.Contains(got, "GIT_CONFIG_GLOBAL='/root/.af-gitconfig'") {
 		t.Fatalf("a hostless config-route claim must not exempt even its own slot: %q", got)
 	}
 }
@@ -278,8 +295,11 @@ func TestTrustPathUnpinnedScriptAppliesOnAccountSessions(t *testing.T) {
 		Account: sessionenv.Account{Agent: "codex", Name: "work", Dir: "/acct"},
 	}}
 	got := p.trustPathUnpinnedScript("git fetch origin")
-	if !strings.Contains(got, "unset GIT_SSL_NO_VERIFY") {
-		t.Fatalf("an account session's provisioning git must not see an image GIT_SSL_NO_VERIFY: %q", got)
+	if !strings.Contains(got, "set -- env -i ") {
+		t.Fatalf("an account session's provisioning git must run under the env -i allowlist: %q", got)
+	}
+	if strings.Contains(got, "GIT_SSL_NO_VERIFY") {
+		t.Fatalf("an account session's provisioning git must not see an image GIT_SSL_NO_VERIFY — it emits nothing for it: %q", got)
 	}
 }
 

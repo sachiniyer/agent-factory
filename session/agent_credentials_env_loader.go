@@ -192,15 +192,44 @@ func credentialMountLoaderReason(name string) (string, bool) {
 	return "", false
 }
 
+// sharedProgramEntryGroup is which consumer subgroup a refused
+// program-entry name belongs to — the account path picks its
+// because-clause consequence by subgroup (#8012 N4): the transport and
+// askpass selectors are also read by af's own git before any agent-side
+// env filter exists, while the editor/pager consumer — the agent's own
+// tooling — runs only after it.
+type sharedProgramEntryGroup int
+
+const (
+	programEntryTransport sharedProgramEntryGroup = iota
+	programEntryAskpass
+	programEntryEditorPager
+)
+
+// sharedProgramEntryGroupOf reports a refused program-entry name's
+// consumer subgroup.
+func sharedProgramEntryGroupOf(name string) (sharedProgramEntryGroup, bool) {
+	switch name {
+	case "GIT_SSH", "GIT_SSH_COMMAND":
+		return programEntryTransport, true
+	case "GIT_ASKPASS", "SSH_ASKPASS":
+		return programEntryAskpass, true
+	case "EDITOR", "VISUAL", "PAGER":
+		return programEntryEditorPager, true
+	}
+	return 0, false
+}
+
 // sharedProgramEntryReason returns the because-clause for a
 // credentialMountSharedProgramEntries name — shared by both run_args
-// guards so each names the name's OWN consumer rather than a blanket
-// claim (#8002 N2): GIT_SSH*/SSH_* are the transport and askpass programs
-// af's own provisioning git execs, while EDITOR/VISUAL/PAGER are spawned
-// by the agent's own tools — af's provisioning git never opens an editor
-// or pages (verified on git 2.43: the clone, checkout, fetch and reset
-// spawn neither). consequence is each path's tail: the account path's
-// owner-of-/af-account warning, or the credential-mount re-assert note.
+// guards so each names the name's OWN consumer (#8002 N3): the selectors
+// are git's transport and askpass programs, and the editor/pager names are
+// spawned by the agent's own tools — af's provisioning git never opens an
+// editor or pages (verified on git 2.43: the clone, checkout, fetch and
+// reset spawn neither). consequence is each path's tail: the account
+// path's owner-of-/af-account warning — picked per subgroup, since the
+// editor/pager consumer runs only after the agent-side env filter — or
+// the credential-mount re-assert note.
 func sharedProgramEntryReason(name, consequence string) (string, bool) {
 	var consumer string
 	switch name {
@@ -230,8 +259,13 @@ func sharedProgramEntryReason(name, consequence string) (string, bool) {
 func sharedCredentialEntryReason(name, consequence string) (string, bool) {
 	var consumer string
 	switch name {
-	case "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN":
+	case "GH_TOKEN", "GITHUB_TOKEN":
 		consumer = "the token af's own provisioning git reads for the github.com credential helper"
+	case "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN":
+		// githubEnvironmentCredential (github_env_auth.go) reads these
+		// only in the helper scoped to the GH_HOST-configured enterprise
+		// host — naming github.com here would be false (#8012 N4).
+		consumer = "the token af's own provisioning git reads for the GH_HOST-configured enterprise credential helper"
 	case "SSH_AUTH_SOCK":
 		consumer = "the ssh-agent socket af's own provisioning transport and the agent's ssh authenticate through"
 	case "SSH_AGENT_PID":
