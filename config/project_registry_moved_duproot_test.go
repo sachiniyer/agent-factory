@@ -1,7 +1,9 @@
 package config
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -229,5 +231,67 @@ func TestRegisterProjectGlobalScanBoundedProbe(t *testing.T) {
 			"the refusal must name the record's root")
 		require.Greater(t, entered(), 0,
 			"the scan must route the record-root stat through fsprobe.Stat; a direct os.Stat regression would read the responsive root and never touch the seam")
+	})
+
+	// markerlessTimedOutProbeRefusesWithoutMintingMarker pins the two follow-on
+	// properties of the bounded global scan (Codex P2s on the second head):
+	//
+	//  1. The refusal-capable probe runs BEFORE the checkout marker is minted,
+	//     so a markerless checkout whose registration refuses on a wedged
+	//     unrelated root leaves NO stray marker behind. Before the restructure
+	//     ensureCheckoutID wrote the marker first, the bounded scan then
+	//     refused, and no project record owned the resulting marker —
+	//     ResetProjectRegistry discovers markers only through loaded records,
+	//     so the failed add permanently mutated the checkout.
+	//  2. The refusal preserves the bounded probe's error chain: the
+	//     fsprobe.Stat deadline (context.DeadlineExceeded, paired with
+	//     fsprobe.ErrProbeTimedOut) is wrapped with %w rather than discarded,
+	//     so the HTTP layer's deadline_exceeded classifier still sees it.
+	t.Run("markerlessTimedOutProbeRefusesWithoutMintingMarker", func(t *testing.T) {
+		base := t.TempDir()
+		t.Setenv("AGENT_FACTORY_HOME", filepath.Join(base, "af-home"))
+
+		// A registered project whose root later goes unreadable, and a fresh
+		// markerless checkout at a distinct path that has never been registered
+		// (so it carries no checkout marker yet).
+		wedgedRoot := initProjectRegistryRepo(t, filepath.Join(base, "checkout-wedged"))
+		freshCheckout := initProjectRegistryRepo(t, filepath.Join(base, "checkout-fresh"))
+		projectW, err := RegisterProject(wedgedRoot)
+		require.NoError(t, err)
+		freshMarker := projectCheckoutMarkerPath(t, freshCheckout)
+		_, statErr := os.Stat(freshMarker)
+		require.True(t, errors.Is(statErr, os.ErrNotExist),
+			"premise: the fresh checkout has no marker before registration is attempted")
+
+		// Wedge fsprobe.Stat for the registered root only: a stalled mount that
+		// never answers. The fresh checkout stays healthy and responsive.
+		entered := wedgeStatForTest(t, wedgedRoot)
+
+		start := time.Now()
+		_, err = RegisterProject(freshCheckout)
+		elapsed := time.Since(start)
+		require.Error(t, err, "a wedged unrelated record root must refuse a markerless registration rather than hang")
+		require.Less(t, elapsed, 2*time.Second,
+			"a wedged stat must not hang the markerless registration the global scan runs before the marker is minted")
+		require.Contains(t, err.Error(), "could not be probed",
+			"the refusal must state that the probe did not answer")
+		require.Contains(t, err.Error(), projectW.ID,
+			"the refusal must name the record whose root could not be probed")
+		require.Contains(t, err.Error(), wedgedRoot,
+			"the refusal must name the record's root")
+		require.Greater(t, entered(), 0,
+			"the scan must route the record-root stat through fsprobe.Stat; a direct os.Stat regression would read the responsive root and never touch the seam")
+
+		// Property 1: no stray marker. The refusal ran before ensureCheckoutID,
+		// so the fresh checkout's marker file was never written.
+		_, statErr = os.Stat(freshMarker)
+		require.True(t, errors.Is(statErr, os.ErrNotExist),
+			"a refused markerless registration must not mint a checkout marker no record owns")
+
+		// Property 2: the bounded probe's deadline is preserved through %w, so
+		// writeHTTPError's deadline_exceeded classifier (errors.Is(err,
+		// context.DeadlineExceeded)) still matches on the wire.
+		require.ErrorIs(t, err, context.DeadlineExceeded,
+			"the refusal must preserve the fsprobe deadline so remote clients see deadline_exceeded rather than a generic failure")
 	})
 }

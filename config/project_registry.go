@@ -151,10 +151,6 @@ func RegisterProject(path string) (Project, error) {
 					return fmt.Errorf("path %s is already the last-known root of project %s, but this checkout has no marker instead of %s — run `af projects rebind %s <replacement-path>` if this checkout replaces it; otherwise move the new checkout", binding.root, record.ID, record.CheckoutID, record.ID)
 				}
 			}
-			checkoutID, err = ensureCheckoutID(binding.checkoutMarkerPath)
-			if err != nil {
-				return err
-			}
 		}
 		// Prove the registration path belongs to nobody else's record BEFORE
 		// the identity/rediscovery loop runs. That loop returns the moment it
@@ -178,16 +174,29 @@ func RegisterProject(path string) (Project, error) {
 		// (which would silently readmit the duplicate-root state this pass
 		// exists to prevent). When every probe answers the verdict is identical
 		// to sameProjectPath.
+		//
+		// This scan runs BEFORE a markerless checkout's marker is minted, so a
+		// probe that refuses leaves no stray marker behind: the marker is
+		// written by ensureCheckoutID only after this scan admits, and no
+		// project record owns one written just before a refusal —
+		// ResetProjectRegistry discovers markers only through loaded records, so
+		// such a marker could not otherwise be removed.
 		for _, record := range records {
 			if sameProjectIdentity(checkoutID, binding.relativeRoot, record.CheckoutID, record.RelativeRoot) {
 				continue
 			}
 			same, err := sameProjectPathBounded(record.Root, binding.root)
 			if err != nil {
-				return fmt.Errorf("refusing to register %s: project %s's last-known root %s could not be probed (the filesystem did not answer — likely a stalled or unreadable mount); an unreadable root is not provably a different path, so registration refuses rather than risk a duplicate root — repair or unmount %s, or remove project %s's record, then retry", binding.root, record.ID, record.Root, record.Root, record.ID)
+				return fmt.Errorf("refusing to register %s: project %s's last-known root %s could not be probed (the filesystem did not answer — likely a stalled or unreadable mount); an unreadable root is not provably a different path, so registration refuses rather than risk a duplicate root — repair or unmount %s, or remove project %s's record, then retry: %w", binding.root, record.ID, record.Root, record.Root, record.ID, err)
 			}
 			if same {
 				return fmt.Errorf("path %s is already the last-known root of project %s, but this checkout has marker %s instead of %s — run `af projects rebind %s <replacement-path>` if this checkout replaces it; otherwise move the new checkout", binding.root, record.ID, checkoutID, record.CheckoutID, record.ID)
+			}
+		}
+		if !markerExists {
+			checkoutID, err = ensureCheckoutID(binding.checkoutMarkerPath)
+			if err != nil {
+				return err
 			}
 		}
 		for _, record := range records {
