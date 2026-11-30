@@ -156,6 +156,23 @@ func RegisterProject(path string) (Project, error) {
 				return err
 			}
 		}
+		// Prove the registration path belongs to nobody else's record BEFORE
+		// the identity/rediscovery loop runs. That loop returns the moment it
+		// finds the matching checkout record, so a path-collision refusal left
+		// inside it would never reach a LATER record claiming this root under a
+		// different identity. Records iterate in opaque (random project ID)
+		// order, so whether such a collision was caught was a coin flip — a
+		// moved checkout landing on another project's last-known root silently
+		// succeeded half the time, rewriting the moved record's root and
+		// leaving two records claiming one path. A global first pass makes the
+		// refusal deterministic and order-independent, mirroring the no-marker
+		// scan above; the identity loop's former in-loop refusal is now dead.
+		for _, record := range records {
+			if !sameProjectIdentity(checkoutID, binding.relativeRoot, record.CheckoutID, record.RelativeRoot) &&
+				sameProjectPath(record.Root, binding.root) {
+				return fmt.Errorf("path %s is already the last-known root of project %s, but this checkout has marker %s instead of %s — run `af projects rebind %s <replacement-path>` if this checkout replaces it; otherwise move the new checkout", binding.root, record.ID, checkoutID, record.CheckoutID, record.ID)
+			}
+		}
 		for _, record := range records {
 			if sameProjectIdentity(checkoutID, binding.relativeRoot, record.CheckoutID, record.RelativeRoot) {
 				if !sameProjectPath(record.Root, binding.root) {
@@ -219,9 +236,6 @@ func RegisterProject(path string) (Project, error) {
 				}
 				registered = projectFromRecord(record)
 				return nil
-			}
-			if sameProjectPath(record.Root, binding.root) {
-				return fmt.Errorf("path %s is already the last-known root of project %s, but this checkout has marker %s instead of %s — run `af projects rebind %s <replacement-path>` if this checkout replaces it; otherwise move the new checkout", binding.root, record.ID, checkoutID, record.CheckoutID, record.ID)
 			}
 		}
 		projectID, err := newOpaqueID(projectIDPrefix)
