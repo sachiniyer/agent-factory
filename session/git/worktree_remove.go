@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -66,7 +65,24 @@ func RemoveWorktreeDir(repoRoot, worktreePath string) (bool, error) {
 	// skip-and-proceed rule for deleted repo roots, and `af reset` legitimately
 	// iterates over records whose repo the user has since deleted, moved,
 	// unmounted, or stripped of its .git.
-	if repoRegistersNothing(repoRoot) {
+	registersNothing, registersErr := repoRegistersNothing(repoRoot)
+	if registersErr != nil {
+		// The root is definitively not a repository but registration metadata
+		// remains — or could not be inspected. The refusal names each blocking
+		// entry and the way out, so a re-run after the remedy can finish (#8003).
+		return false, registersErr
+	}
+	if registersNothing {
+		// The recorded root's verdict authorizes nothing about the OCCUPANT's
+		// own registration (#8003 N1): its .git names the admin leaf the
+		// registration lives under — under ANY metadata root — and a leaf
+		// that exists or cannot be inspected there means the checkout is
+		// still registered, so the root's "not a git repository" authorizes
+		// no delete. Only a leaf proven gone (or no pointer at all) may
+		// delete.
+		if err := proveOccupantRegistrationGone(worktreePath); err != nil {
+			return false, err
+		}
 		if _, err := os.Stat(worktreePath); os.IsNotExist(err) {
 			return false, nil
 		}
@@ -188,127 +204,10 @@ func classifyRemoveAllFailure(worktreePath string, registered bool, probeErr, rm
 	return fmt.Errorf("remove worktree dir %s: %w", worktreePath, rmErr)
 }
 
-// repoRegistersNothing reports whether repoRoot definitively cannot hold a
-// worktree registration: the directory is gone, or git itself says the
-// directory is not a repository.
-//
-// "Registers nothing" needs git, or a positively identified root, to say so
-// (#8003): a bare origin has no `.git` child — its metadata lives directly at
-// the root — yet registers worktrees at its top level, so reading the absent
-// `.git` as "registers nothing" made `af reset` remove the recorded path
-// unconditionally, never probing the registry, never pruning the registration
-// or checking the occupant. It deleted an unrelated retarget occupant's files
-// and left the registration's admin leaf behind.
-//
-// The de-git'd directory — the case this gate exists for (#2110) — is settled
-// by git's own verdict instead: GIT_DIR is pinned to this exact directory so
-// `rev-parse` answers for IT and cannot discover an enclosing repo upward (the
-// pin DeleteLocalBranch's bare layout needs, #5136); only git's C-locale
-// "not a git repository" refusal counts, and even that verdict is determinate
-// only when no registration metadata remains (N3) — git gives the same
-// refusal for a repo it cannot inspect (an unreadable HEAD on a bare origin
-// with live registrations) as for a directory that was never a repo. Anything
-// else — a bare layout that works, a stall, a spawn failure, surviving
-// metadata — is not "registers nothing": the flow below then runs its git
-// commands under runBoundedWorktreeGit's own pin, so they answer about this
-// directory too (or fail closed), and the listing-miss arbitration proves
-// what it can.
-//
-// The alternative — letting a de-git'd repo fall through to the probe — reads
-// worse than it sounds: the probe fails, the worktree is reported as possibly
-// still registered, and reset retains the session record. But no re-run could
-// ever clear it, so the user is left with a permanent record and advice to
-// unlock a worktree that no longer has a repo to be registered with. That is the
-// same unactionable dead end #2110 is about, so this case is settled here.
-func repoRegistersNothing(repoRoot string) bool {
-	if _, err := BoundedStat(repoRoot); err != nil {
-		return os.IsNotExist(err)
-	}
-	// .git is a directory in a main worktree and a file in a linked one; Stat
-	// accepts either. A failed observation that is not "does not exist" cannot
-	// say "registers nothing" either — leave the conservative path to handle it.
-	dotGit := filepath.Join(repoRoot, ".git")
-	if _, err := BoundedStat(dotGit); err == nil {
-		return false
-	} else if !os.IsNotExist(err) {
-		return false
-	}
-	absRepoRoot, err := filepath.Abs(repoRoot)
-	if err != nil {
-		return false
-	}
-	env := append(repositoryPathEnvironment(os.Environ()),
-		"GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "GIT_DIR="+absRepoRoot)
-	_, probeErr := runBoundedBranchGit(repoRoot, env, false, "rev-parse", "--git-dir")
-	return definitiveNotARepository(probeErr) && noRegistrationMetadataRemains(repoRoot, dotGit)
-}
-
-// noRegistrationMetadataRemains reports whether git's "not a git repository"
-// verdict really means "registers nothing" (#8003's N3): git produces the same
-// refusal for a repo it cannot INSPECT as for a directory that was never a
-// repo — `chmod 000 HEAD` on a bare origin with live registrations reproduces
-// it — so the verdict is determinate only when no registration metadata
-// remains to protect: .git is not a dangling link (its target may hold the
-// registry it points at), HEAD/objects/refs are all absent, and no leaf
-// survives under worktrees/. Anything present or uninspectable means
-// "registers nothing" was not proven — the caller falls through to the
-// git-driven flow, fail-closed.
-func noRegistrationMetadataRemains(repoRoot, dotGit string) bool {
-	// A `.git` that Stat read as absent may still be a DANGLING symlink: the
-	// name is occupied and its target — an unmounted volume, a moved mount —
-	// may carry the registry. Only Lstat sees it.
-	if _, err := BoundedLstat(dotGit); err == nil {
-		return false
-	} else if !os.IsNotExist(err) {
-		return false
-	}
-	// The bare-layout members a live origin carries at its top level. Lstat,
-	// not Stat: a `HEAD` or `objects` symlink to an unmounted target reads as
-	// absent under Stat while the link itself is metadata claiming a repo.
-	for _, name := range []string{"HEAD", "objects", "refs"} {
-		if _, err := BoundedLstat(filepath.Join(repoRoot, name)); err == nil {
-			return false
-		} else if !os.IsNotExist(err) {
-			return false
-		}
-	}
-	// A surviving admin leaf is a registration; an unreadable worktrees/
-	// cannot prove otherwise. Only a readable-empty or absent one can. Lstat
-	// first: a `worktrees` that is itself a link — resolvable or not — counts
-	// as metadata present (item 5): ReadDir follows links, so a dangling one
-	// reads absent while the registry it names may hold live leaves on a
-	// volume the stat could not see. The same Lstat rationale as `.git` above.
-	worktreesDir := filepath.Join(repoRoot, "worktrees")
-	lst, err := BoundedLstat(worktreesDir)
-	switch {
-	case err == nil && !lst.IsDir():
-		return false
-	case err == nil:
-		entries, readErr := BoundedReadDir(worktreesDir)
-		if readErr != nil {
-			return false
-		}
-		return len(entries) == 0
-	case os.IsNotExist(err):
-		return true
-	default:
-		return false
-	}
-}
-
-// definitiveNotARepository reports only git's own C-locale refusal of the
-// pinned directory — "fatal: not a git repository" — as determinate
-// "registers nothing". Every other outcome (a timeout, a spawn failure, a
-// different diagnostic, success) is not determinate: the caller falls through
-// to the ordinary git-driven flow, fail-closed.
-func definitiveNotARepository(probeErr error) bool {
-	var exitErr *exec.ExitError
-	if !errors.As(probeErr, &exitErr) {
-		return false
-	}
-	return strings.HasPrefix(strings.TrimSpace(string(exitErr.Stderr)),
-		"fatal: not a git repository")
-}
+// The "registers nothing" proof behind the shortcut above —
+// repoRegistersNothing, its blocker enumeration, the ref-shaped-HEAD
+// classifier and the named refusal — lives in worktree_registers_nothing.go
+// (#1145 file-length split).
 
 // worktreeRegisteredIn reports whether git still lists worktreePath as a linked
 // worktree of the repo at repoRoot. The free-function counterpart of
