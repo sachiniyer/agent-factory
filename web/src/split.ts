@@ -779,6 +779,11 @@ export class SplitView {
     // must win over the deferred refocus — deferred focus never overrides a
     // later user choice.
     this.pendingRefocus = false;
+    // The same for a pending flap resume (#8053): a Ctrl+] (or view switch)
+    // issued during the deselected gap is an explicit detach, so the re-show
+    // must not re-attach the terminal — DOM focus stays on document.body
+    // through it, which focusParkedOnBody alone cannot tell from the flap.
+    this.interruptedTermFocus = null;
     for (const pane of this.panes.values()) {
       pane.term?.blur();
     }

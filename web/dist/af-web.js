@@ -7068,7 +7068,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "a7e753e39266";
+var CLIENT_VERSION = "4b9f4acf4d0c";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -16036,6 +16036,7 @@ var SplitView = class {
   /** Takes the keyboard away from every pane (back to rail nav). */
   blur() {
     this.pendingRefocus = false;
+    this.interruptedTermFocus = null;
     for (const pane of this.panes.values()) {
       pane.term?.blur();
     }

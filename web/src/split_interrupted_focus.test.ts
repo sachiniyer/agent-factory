@@ -137,6 +137,17 @@ test("re-showing the interrupted session returns the record and clears it", () =
   assert.equal(internals.interruptedTermFocus, null, "consumption is unconditional");
 });
 
+test("an explicit detach during the gap cancels the pending resume", () => {
+  // Ctrl+] → focusRail() → splitView.blur(): the operator chose rail nav while
+  // deselected, but DOM focus never leaves document.body — so focusParkedOnBody
+  // alone cannot tell the detach from the flap. blur() must drop the record.
+  const { internals } = makeView();
+  internals.interruptedTermFocus = { sessionId: "session-a", leafId: "leaf-2" };
+  (internals as unknown as { blur: () => void }).blur();
+  assert.equal(internals.interruptedTermFocus, null, "a later user choice wins over the pending handoff");
+  assert.equal(internals.takeInterruptedTermFocus("session-a"), null);
+});
+
 test("showing a DIFFERENT session returns null and still clears the record", () => {
   // A stale record must never arm an unrelated later show: if session-a was
   // interrupted but session-b is what comes up, nothing is resumed.
