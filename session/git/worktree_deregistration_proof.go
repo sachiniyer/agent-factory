@@ -165,6 +165,115 @@ func proveAdminLeafGone(leaf string) error {
 	}
 }
 
+// resolveRepoMetadataRoot returns the origin's actual git metadata directory:
+// `<repoPath>/.git` when that is a directory, or the target of its gitdir
+// redirect for a `git init --separate-git-dir` layout (#3278 review) — the
+// repo is present in the callers' mode, so the redirect is readable — or
+// repoPath itself when the bare layout proves itself. Either resolved dir is
+// then followed through commondir: a LINKED worktree's .git names its
+// per-worktree admin dir, which is never the root — the root is the common
+// dir that owns the shared registry (N2).
+//
+// Only a POSITIVELY identified root is returned (#8003): every failure to
+// locate or inspect the metadata — an absent `.git` with a bare layout that
+// cannot verify, a stat that could not answer, an unreadable redirect — is
+// errMetadataRootUnidentified, whatever error it wraps. The listing-miss
+// arbitration used to read the raw ENOENT of a bare root whose metadata could
+// not be inspected as a proven deregistration; a failure here is unknown, and
+// only a positively identified root can yield absence.
+func resolveRepoMetadataRoot(repoPath string) (string, error) {
+	dotGit := filepath.Join(repoPath, ".git")
+	// A `.git` symlink — to the metadata directory OR to a gitdir redirect
+	// file — is a layout git accepts (#3278 review). Resolve it first: the
+	// bounded redirect reader deliberately refuses to follow links, so
+	// handing it the unresolved symlink would always fail with ELOOP and
+	// refuse every ordinary kill of such an origin's archives.
+	resolved := dotGit
+	if lst, err := os.Lstat(dotGit); err == nil && lst.Mode()&os.ModeSymlink != 0 {
+		if r, evalErr := filepath.EvalSymlinks(dotGit); evalErr == nil {
+			resolved = r
+		}
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			// No `.git` child: the only layout that can still identify a
+			// metadata root at repoPath is the bare one — and it must prove
+			// itself. bareMetadataLayout's determinate answers both fail the
+			// identification (not bare is not "no root": it is "the root could
+			// not be found"), and its failed observations cannot answer at all.
+			bare, bareErr := bareMetadataLayout(repoPath, os.Stat)
+			switch {
+			case bareErr != nil:
+				return "", metadataRootUnidentified(
+					fmt.Sprintf("the origin has no .git at %s and its bare layout could not be inspected", repoPath),
+					bareErr)
+			case bare:
+				return repoPath, nil
+			}
+		}
+		return "", metadataRootUnidentified(
+			fmt.Sprintf("origin metadata %s could not be inspected", resolved), err)
+	}
+	if info.IsDir() {
+		return followRepoCommonDir(resolved)
+	}
+	target, err := readGitdirPointerFile("origin metadata redirect", resolved, repoPath)
+	if err != nil {
+		return "", metadataRootUnidentified(
+			fmt.Sprintf("origin metadata redirect %s could not be read", resolved), err)
+	}
+	return followRepoCommonDir(target)
+}
+
+// followRepoCommonDir returns the repository's COMMON dir for a resolved
+// .git/gitdir: the directory itself, or the target of its commondir redirect
+// when it is a LINKED worktree's per-worktree admin dir. git writes commondir
+// only inside a linked worktree's gitdir (<common>/worktrees/<name>),
+// pointing back at the real common dir — the directory that owns worktrees/,
+// HEAD, objects and refs.
+//
+// A per-worktree admin dir is never a positively identified metadata root
+// (#8003's carried N2): config's repo discovery can record a bare
+// repository's linked worktree as the session root (config/repo.go), and its
+// .git resolves to <bare>/worktrees/<name> — which has no worktrees/ of its
+// own, so the completeness check enumerated nothing and read the listing as
+// trivially complete while the shared registry silently dropped an
+// unreadable leaf. Only the common dir can answer for the registry.
+func followRepoCommonDir(gitdir string) (string, error) {
+	commondirPath := filepath.Join(gitdir, "commondir")
+	// The bounded pointer reader — O_NOFOLLOW, regular-file check, size cap —
+	// not os.ReadFile: an oversized or special commondir (a link to
+	// /dev/zero) must fail the identification, not exhaust the heap.
+	target, err := readBoundedPointerLine("commondir redirect", commondirPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return gitdir, nil // a main gitdir carries no commondir
+		}
+		return "", metadataRootUnidentified(
+			fmt.Sprintf("commondir %s could not be read", commondirPath), err)
+	}
+	if target == "" {
+		return "", metadataRootUnidentified(
+			fmt.Sprintf("commondir %s is empty", commondirPath),
+			errors.New("empty commondir redirect"))
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(gitdir, target)
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		return "", metadataRootUnidentified(
+			fmt.Sprintf("commondir target %s could not be inspected", target), err)
+	}
+	if !info.IsDir() {
+		return "", metadataRootUnidentified(
+			fmt.Sprintf("commondir target %s is not a directory", target),
+			errors.New("commondir target is not a directory"))
+	}
+	return filepath.Clean(target), nil
+}
+
 // requireCompleteAbsenceProof finishes the miss arbitration for an occupant
 // with no .git pointer: the ONLY evidence left is the listing itself, and a
 // listing proves absence only when every admin leaf under a positively

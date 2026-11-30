@@ -204,11 +204,15 @@ func classifyRemoveAllFailure(worktreePath string, registered bool, probeErr, rm
 // by git's own verdict instead: GIT_DIR is pinned to this exact directory so
 // `rev-parse` answers for IT and cannot discover an enclosing repo upward (the
 // pin DeleteLocalBranch's bare layout needs, #5136); only git's C-locale
-// "not a git repository" refusal counts as determinate. Anything else — a bare
-// layout that works, a stall, a spawn failure — is not "registers nothing":
-// the flow below then runs its git commands under runBoundedWorktreeGit's own
-// pin, so they answer about this directory too (or fail closed), and the
-// listing-miss arbitration proves what it can.
+// "not a git repository" refusal counts, and even that verdict is determinate
+// only when no registration metadata remains (N3) — git gives the same
+// refusal for a repo it cannot inspect (an unreadable HEAD on a bare origin
+// with live registrations) as for a directory that was never a repo. Anything
+// else — a bare layout that works, a stall, a spawn failure, surviving
+// metadata — is not "registers nothing": the flow below then runs its git
+// commands under runBoundedWorktreeGit's own pin, so they answer about this
+// directory too (or fail closed), and the listing-miss arbitration proves
+// what it can.
 //
 // The alternative — letting a de-git'd repo fall through to the probe — reads
 // worse than it sounds: the probe fails, the worktree is reported as possibly
@@ -223,7 +227,8 @@ func repoRegistersNothing(repoRoot string) bool {
 	// .git is a directory in a main worktree and a file in a linked one; Stat
 	// accepts either. A failed observation that is not "does not exist" cannot
 	// say "registers nothing" either — leave the conservative path to handle it.
-	if _, err := BoundedStat(filepath.Join(repoRoot, ".git")); err == nil {
+	dotGit := filepath.Join(repoRoot, ".git")
+	if _, err := BoundedStat(dotGit); err == nil {
 		return false
 	} else if !os.IsNotExist(err) {
 		return false
@@ -235,7 +240,49 @@ func repoRegistersNothing(repoRoot string) bool {
 	env := append(repositoryPathEnvironment(os.Environ()),
 		"GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "GIT_DIR="+absRepoRoot)
 	_, probeErr := runBoundedBranchGit(repoRoot, env, false, "rev-parse", "--git-dir")
-	return definitiveNotARepository(probeErr)
+	return definitiveNotARepository(probeErr) && noRegistrationMetadataRemains(repoRoot, dotGit)
+}
+
+// noRegistrationMetadataRemains reports whether git's "not a git repository"
+// verdict really means "registers nothing" (#8003's N3): git produces the same
+// refusal for a repo it cannot INSPECT as for a directory that was never a
+// repo — `chmod 000 HEAD` on a bare origin with live registrations reproduces
+// it — so the verdict is determinate only when no registration metadata
+// remains to protect: .git is not a dangling link (its target may hold the
+// registry it points at), HEAD/objects/refs are all absent, and no leaf
+// survives under worktrees/. Anything present or uninspectable means
+// "registers nothing" was not proven — the caller falls through to the
+// git-driven flow, fail-closed.
+func noRegistrationMetadataRemains(repoRoot, dotGit string) bool {
+	// A `.git` that Stat read as absent may still be a DANGLING symlink: the
+	// name is occupied and its target — an unmounted volume, a moved mount —
+	// may carry the registry. Only Lstat sees it.
+	if _, err := BoundedLstat(dotGit); err == nil {
+		return false
+	} else if !os.IsNotExist(err) {
+		return false
+	}
+	// The bare-layout members a live origin carries at its top level. Lstat,
+	// not Stat: a `HEAD` or `objects` symlink to an unmounted target reads as
+	// absent under Stat while the link itself is metadata claiming a repo.
+	for _, name := range []string{"HEAD", "objects", "refs"} {
+		if _, err := BoundedLstat(filepath.Join(repoRoot, name)); err == nil {
+			return false
+		} else if !os.IsNotExist(err) {
+			return false
+		}
+	}
+	// A surviving admin leaf is a registration; an unreadable worktrees/
+	// cannot prove otherwise. Only a readable-empty or absent one can.
+	entries, err := BoundedReadDir(filepath.Join(repoRoot, "worktrees"))
+	switch {
+	case err == nil:
+		return len(entries) == 0
+	case pathutil.IsAbsent(err):
+		return true
+	default:
+		return false
+	}
 }
 
 // definitiveNotARepository reports only git's own C-locale refusal of the
