@@ -108,6 +108,16 @@ func deadPaneProcesses(snap map[int]proctree.Process, sanitizedName string, row 
 		marker, status := proctree.LookupEnv(row.pid, EnvMarkerSession)
 		switch {
 		case status == proctree.EnvFound && marker == sanitizedName:
+			if row.deathFields {
+				// The answering server reports the death fields (tmux
+				// ≥3.3), so an unreaped row already proves tmux still
+				// holds the pid as THIS pane's child — reuse is
+				// impossible, so the pid IS this pane's root whatever
+				// its environment says, and the launch identity is not
+				// needed (#8008). The proof below gates only the rows
+				// that cannot prove the hold.
+				return nil, true, nil
+			}
 			// The name marker alone does not make the pid this pane's
 			// root: it carries only the reusable session name, so a pid
 			// reused by a same-titled session from ANOTHER AF home — on

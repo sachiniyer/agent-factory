@@ -26,11 +26,12 @@ import (
 //     equals row.generation — the session environment's own answer on the
 //     same row. af mints the generation once per new-session and never
 //     rewrites it, so a pid stamped by another launch reads a different
-//     value, and a pid never stamped reads none — both determinate: this
-//     launch's own root provably carries the marker (the name and the
-//     generation ride the same -e batch, and the found name proves the
-//     batch landed). A row whose session answers no generation — a
-//     pre-generation launch — cannot distinguish same-titled launches.
+//     value — a determinate reuse. An ABSENT generation is not a
+//     contradiction, though: this launch's own root can lose the variable
+//     at exec (an env -u or whitelist-filtered re-exec keeps AF_SESSION
+//     and drops the rest), so absence is undecidable, never a match and
+//     never a foreign verdict. A row whose session answers no generation —
+//     a pre-generation launch — cannot distinguish same-titled launches.
 //   - home: the AF_HOME in the pid's environment classifies homeSame
 //     against this af home. The name marker is reusable across homes; the
 //     directory is not. An absent or unclassifiable home is undecidable —
@@ -73,10 +74,17 @@ func deadPaneOwnRootProof(snap map[int]proctree.Process, row paneRow) (bool, err
 			row.pid, errDeadPaneOwnershipAmbiguous)
 	}
 	generation, hasGeneration := processEnvValue(env, EnvMarkerGeneration)
-	if !hasGeneration || generation != row.generation {
+	switch {
+	case hasGeneration && generation != row.generation:
 		log.InfoLog.Printf("tmux: dead pane pid %d was stamped by another launch (%s %q; this session's is %q); not capturing it",
 			row.pid, EnvMarkerGeneration, generation, row.generation)
 		return false, nil
+	case !hasGeneration:
+		// The environment was read and the generation is definitively not
+		// in it — but this launch's own root can lose the variable at exec
+		// while keeping AF_SESSION, so absence cannot prove foreignness.
+		return false, fmt.Errorf("dead pane pid %d carries this session's name but no %s, so its launch cannot be told from another same-titled launch: %w",
+			row.pid, EnvMarkerGeneration, errDeadPaneOwnershipAmbiguous)
 	}
 	ownHome, err := afHomeDir()
 	if err != nil {

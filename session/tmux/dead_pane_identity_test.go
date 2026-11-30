@@ -146,10 +146,10 @@ func TestDeadPaneProcesses_MarkedForeignPidBehindUnreapedRowIsAReuse(t *testing.
 
 	t.Run("a pid carrying no generation", func(t *testing.T) {
 		// The environment WAS read and the generation marker is definitively
-		// not in it. The name and the generation ride the same new-session -e
-		// batch, so the found name proves the batch landed — this launch's
-		// own root provably carries one, and a pid that positively does not
-		// is a determinate reuse, never an ambiguity.
+		// not in it — but this launch's own root can lose the variable at
+		// exec (env -u or a whitelist-filtered re-exec keeps AF_SESSION and
+		// drops the rest), so absence cannot prove foreignness. Undecidable,
+		// never a match.
 		stranger := startStranger(t, []string{
 			EnvMarkerSession + "=" + session,
 			EnvMarkerHome + "=" + ownHome,
@@ -159,9 +159,28 @@ func TestDeadPaneProcesses_MarkedForeignPidBehindUnreapedRowIsAReuse(t *testing.
 		require.NoError(t, err)
 		procs, asLive, perr := deadPaneProcesses(snap, session,
 			deadPaneRowFor(t, stranger.PID, os.Getpid(), "$0", "3.2", "gen-own"))
-		require.NoError(t, perr,
-			"a pid the env-read proves was never stamped with the launch generation is a determinate reuse, not an ambiguity")
+		require.ErrorIs(t, perr, errDeadPaneOwnershipAmbiguous,
+			"a marker-matched pid whose generation cannot be read is undecidable — never a match")
 		require.False(t, asLive)
+		require.Empty(t, procs)
+	})
+
+	t.Run("a marked pid on a row that proves the hold", func(t *testing.T) {
+		// The #8008 pin inside the marker arm: when the answering server
+		// reports the death fields (version ≥3.3 on the row), an unreaped
+		// row already proves tmux still holds the pid as THIS pane's child
+		// — reuse is impossible, so the pid IS this pane's root and the
+		// launch identity is never consulted. Even a pid whose generation
+		// does not match is accepted on that proof alone.
+		stranger := startStranger(t, markedLaunchEnv(session, "gen-foreign", foreignHome))
+		require.True(t, inSnapshot(t, stranger.PID))
+		snap, err := proctree.Snapshot()
+		require.NoError(t, err)
+		procs, asLive, perr := deadPaneProcesses(snap, session,
+			deadPaneRowFor(t, stranger.PID, os.Getpid(), "$0", "3.4", "gen-own"))
+		require.NoError(t, perr)
+		require.True(t, asLive,
+			"a row that proves tmux still holds the pid needs no launch identity — the pid IS the pane's root")
 		require.Empty(t, procs)
 	})
 
