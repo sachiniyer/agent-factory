@@ -242,7 +242,10 @@ func resolveRepoMetadataRoot(repoPath string) (string, error) {
 // unreadable leaf. Only the common dir can answer for the registry.
 func followRepoCommonDir(gitdir string) (string, error) {
 	commondirPath := filepath.Join(gitdir, "commondir")
-	data, err := os.ReadFile(commondirPath)
+	// The bounded pointer reader — O_NOFOLLOW, regular-file check, size cap —
+	// not os.ReadFile: an oversized or special commondir (a link to
+	// /dev/zero) must fail the identification, not exhaust the heap.
+	target, err := readBoundedPointerLine("commondir redirect", commondirPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return gitdir, nil // a main gitdir carries no commondir
@@ -250,7 +253,6 @@ func followRepoCommonDir(gitdir string) (string, error) {
 		return "", metadataRootUnidentified(
 			fmt.Sprintf("commondir %s could not be read", commondirPath), err)
 	}
-	target := strings.TrimSpace(string(data))
 	if target == "" {
 		return "", metadataRootUnidentified(
 			fmt.Sprintf("commondir %s is empty", commondirPath),

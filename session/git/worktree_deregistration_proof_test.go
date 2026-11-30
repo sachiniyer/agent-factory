@@ -157,6 +157,9 @@ func TestDistinguishListingMiss_UnidentifiableMetadataRootIsUnknown(t *testing.T
 // pruning the registration, deleting the branch and orphaning the live
 // checkout at the moved location.
 func TestCleanup_UnreadableAdminLeafDoesNotDelete(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod-based EACCES is bypassed by root; this scenario needs a non-root uid")
+	}
 	sandboxHome(t)
 	repoRoot, worktreePath, canary := retargetedToUnregisteredOccupantRepo(t)
 
@@ -200,6 +203,9 @@ func TestCleanup_UnreadableAdminLeafDoesNotDelete(t *testing.T) {
 // property-2 regression: a listing that omits a still-present admin leaf must
 // not yield a proven miss.
 func TestDistinguishListingMiss_UnaccountedAdminLeafIsUnknown(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod-based EACCES is bypassed by root; this scenario needs a non-root uid")
+	}
 	sandboxHome(t)
 	repoRoot, worktreePath, _ := retargetedToUnregisteredOccupantRepo(t)
 
@@ -514,6 +520,9 @@ func bareLinkedWorktreeRootRepo(t *testing.T) (root, worktreePath, canary string
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink creation needs privileges on Windows")
 	}
+	if os.Geteuid() == 0 {
+		t.Skip("chmod-based EACCES is bypassed by root; this scenario needs a non-root uid")
+	}
 	base := t.TempDir()
 	src := filepath.Join(base, "src")
 	runGit(t, base, "init", "-q", "-b", "master", "src")
@@ -627,6 +636,9 @@ func TestDistinguishListingMiss_LinkedWorktreeRootFollowsCommondir(t *testing.T)
 // "registers nothing" is unprovable: HEAD/objects/refs are not all ENOENT and
 // a worktrees/ leaf remains. The unconditional shortcut must not run.
 func TestRemoveWorktreeDir_BareOriginUnreadableHeadRefuses(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod-based EACCES is bypassed by root; this scenario needs a non-root uid")
+	}
 	sandboxHome(t)
 	base := t.TempDir()
 	src := filepath.Join(base, "src")
@@ -727,6 +739,9 @@ func TestDistinguishListingMiss_UnreadableWorktreesDirIsUnknown(t *testing.T) {
 	sandboxHome(t)
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink creation needs privileges on Windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("chmod-based EACCES is bypassed by root; this scenario needs a non-root uid")
 	}
 	base := t.TempDir()
 	repoRoot := filepath.Join(base, "repo")
