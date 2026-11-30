@@ -167,9 +167,26 @@ func RegisterProject(path string) (Project, error) {
 		// leaving two records claiming one path. A global first pass makes the
 		// refusal deterministic and order-independent, mirroring the no-marker
 		// scan above; the identity loop's former in-loop refusal is now dead.
+		//
+		// The probe is BOUNDED: this pass touches every record's root, so an
+		// unbounded os.Stat on a stalled NFS/FUSE mount would hang even an
+		// idempotent registration of a healthy checkout (previously the
+		// identity loop returned before such later records were reached).
+		// sameProjectPathBounded runs the stat inside fsprobe.Stat's flight and
+		// refuses — naming the record and its root — when a probe times out or
+		// errors, rather than collapsing the non-answer to "not the same path"
+		// (which would silently readmit the duplicate-root state this pass
+		// exists to prevent). When every probe answers the verdict is identical
+		// to sameProjectPath.
 		for _, record := range records {
-			if !sameProjectIdentity(checkoutID, binding.relativeRoot, record.CheckoutID, record.RelativeRoot) &&
-				sameProjectPath(record.Root, binding.root) {
+			if sameProjectIdentity(checkoutID, binding.relativeRoot, record.CheckoutID, record.RelativeRoot) {
+				continue
+			}
+			same, err := sameProjectPathBounded(record.Root, binding.root)
+			if err != nil {
+				return fmt.Errorf("refusing to register %s: project %s's last-known root %s could not be probed (the filesystem did not answer — likely a stalled or unreadable mount); an unreadable root is not provably a different path, so registration refuses rather than risk a duplicate root — repair or unmount %s, or remove project %s's record, then retry", binding.root, record.ID, record.Root, record.Root, record.ID)
+			}
+			if same {
 				return fmt.Errorf("path %s is already the last-known root of project %s, but this checkout has marker %s instead of %s — run `af projects rebind %s <replacement-path>` if this checkout replaces it; otherwise move the new checkout", binding.root, record.ID, checkoutID, record.CheckoutID, record.ID)
 			}
 		}
@@ -729,6 +746,52 @@ func sameProjectPath(left, right string) bool {
 	leftInfo, leftErr := os.Stat(left)
 	rightInfo, rightErr := os.Stat(right)
 	return leftErr == nil && rightErr == nil && os.SameFile(leftInfo, rightInfo)
+}
+
+// sameProjectPathBounded is sameProjectPath whose filesystem probes run inside
+// fsprobe.Stat's bounded flight, with an indeterminate result propagated
+// instead of collapsed.
+//
+// sameProjectPath collapses every stat failure — including a timeout on a
+// stalled NFS/FUSE mount — to "not the same path" (false). That collapse is
+// safe for the identity loop's only in-loop caller: it takes the "path changed"
+// branch on false and immediately re-probes the same root through
+// projectRootHasCheckoutID, which propagates the identical failure as an error
+// so the registration fails loudly. RegisterProject's global first-pass
+// collision scan has no such mask: a false there just SKIPS the record and
+// moves on, so a timed-out root was read as "not the same path" and the
+// collision was silently missed — readmitting the duplicate-root state this PR
+// exists to prevent, and hanging the registration on the stalled mount into the
+// bargain.
+//
+// This variant refuses instead. left is the record's last-known root and right
+// is the live registration path; left is probed first. A probe that times out
+// or fails for anything other than a determinate absence — the same set
+// projectPathExists and projectRootHasCheckoutID already treat as evidence of
+// NOTHING — returns (false, err), so the scan refuses naming the record and its
+// root rather than guessing not-same. A determinately-absent root cannot name
+// the same directory as the live registration path, so provable absence stays a
+// determinate "not the same" (no error): only an UNANSWERED probe refuses.
+// When every probe answers the verdict is identical to sameProjectPath's.
+func sameProjectPathBounded(left, right string) (bool, error) {
+	if filepath.Clean(left) == filepath.Clean(right) {
+		return true, nil
+	}
+	leftInfo, leftErr := fsprobe.Stat(left)
+	if leftErr != nil {
+		if determinatelyAbsent(leftErr) {
+			return false, nil
+		}
+		return false, fmt.Errorf("probe last-known root %s: %w", left, leftErr)
+	}
+	rightInfo, rightErr := fsprobe.Stat(right)
+	if rightErr != nil {
+		if determinatelyAbsent(rightErr) {
+			return false, nil
+		}
+		return false, fmt.Errorf("probe registration root %s: %w", right, rightErr)
+	}
+	return os.SameFile(leftInfo, rightInfo), nil
 }
 
 // sameProjectPathSpelling is the first half of sameProjectPath WITHOUT the

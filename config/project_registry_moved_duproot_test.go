@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -132,4 +133,101 @@ func setProjectRecordID(t *testing.T, registryDir, oldID, newID string) {
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(oldRecordDir, projectMetadataFileName), append(newData, '\n'), 0o644))
 	require.NoError(t, os.Rename(oldRecordDir, filepath.Join(registryDir, newID)))
+}
+
+// TestRegisterProjectGlobalScanBoundedProbe pins the three outcomes the global
+// collision scan's bounded filesystem probe must produce (Codex's P1 and the
+// hold on this PR): a probe that times out or errors on a record's root is
+// indeterminate and registration REFUSES; an answered collision refuses; an
+// answered non-collision admits.
+//
+// The global first pass runs BEFORE the identity loop and stats every record's
+// root. Before bounding, an unbounded os.Stat on a stalled NFS/FUSE mount on
+// any UNRELATED record hung the whole registration — even an idempotent
+// re-registration of an otherwise healthy checkout — and a stat failure
+// collapsed to "not the same path", silently readmitting the duplicate-root
+// state this PR exists to prevent. sameProjectPathBounded runs the stat inside
+// fsprobe.Stat's bounded flight and refuses (naming the record and its root)
+// when the probe does not answer.
+func TestRegisterProjectGlobalScanBoundedProbe(t *testing.T) {
+	t.Run("answeredNonCollisionAdmits", func(t *testing.T) {
+		base := t.TempDir()
+		t.Setenv("AGENT_FACTORY_HOME", filepath.Join(base, "af-home"))
+
+		// Two distinct checkouts at distinct paths, each with its own marker.
+		checkoutA := initProjectRegistryRepo(t, filepath.Join(base, "checkout-a"))
+		checkoutB := initProjectRegistryRepo(t, filepath.Join(base, "checkout-b"))
+		projectA, err := RegisterProject(checkoutA)
+		require.NoError(t, err)
+		projectB, err := RegisterProject(checkoutB)
+		require.NoError(t, err, "a distinct checkout at a distinct path admits; no collision")
+		require.NotEqual(t, projectA.ID, projectB.ID)
+		require.NotEqual(t, projectA.CheckoutID, projectB.CheckoutID)
+	})
+
+	t.Run("answeredCollisionRefuses", func(t *testing.T) {
+		base := t.TempDir()
+		t.Setenv("AGENT_FACTORY_HOME", filepath.Join(base, "af-home"))
+
+		checkoutA := initProjectRegistryRepo(t, filepath.Join(base, "checkout-a"))
+		checkoutB := initProjectRegistryRepo(t, filepath.Join(base, "checkout-b"))
+		projectA, err := RegisterProject(checkoutA)
+		require.NoError(t, err)
+		projectB, err := RegisterProject(checkoutB)
+		require.NoError(t, err)
+		require.NotEqual(t, projectA.CheckoutID, projectB.CheckoutID)
+
+		// B's checkout is abandoned; A's checkout — carrying chk_A — is moved
+		// onto B's recorded root. Registering A at its new location must
+		// refuse because B's record still claims that path under a different
+		// identity. Every probe answers (no wedge), so this is the
+		// behaves-exactly-as-the-first-head case.
+		require.NoError(t, os.RemoveAll(checkoutB))
+		require.NoError(t, os.Rename(checkoutA, checkoutB),
+			"move the registered checkout A onto project B's last-known root")
+
+		_, err = RegisterProject(checkoutB)
+		require.Error(t, err, "registering a moved checkout onto another project's last-known root must refuse")
+		require.Contains(t, err.Error(), "is already the last-known root of project")
+		require.Contains(t, err.Error(), projectB.ID,
+			"the refusal must name the stale record whose root was claimed")
+	})
+
+	t.Run("timedOutProbeRefuses", func(t *testing.T) {
+		base := t.TempDir()
+		t.Setenv("AGENT_FACTORY_HOME", filepath.Join(base, "af-home"))
+
+		checkoutA := initProjectRegistryRepo(t, filepath.Join(base, "checkout-a"))
+		checkoutB := initProjectRegistryRepo(t, filepath.Join(base, "checkout-b"))
+		projectA, err := RegisterProject(checkoutA)
+		require.NoError(t, err)
+		projectB, err := RegisterProject(checkoutB)
+		require.NoError(t, err)
+		require.NotEqual(t, projectA.CheckoutID, projectB.CheckoutID,
+			"the two checkouts must carry distinct markers so only A's record matches the re-registration")
+
+		// Wedge fsprobe.Stat for B's recorded root only: a stalled mount that
+		// never answers. A's checkout stays healthy and responsive.
+		entered := wedgeStatForTest(t, checkoutB)
+
+		// Idempotently re-register A. The global scan stats B's root (an
+		// unrelated record, different identity) through the bounded probe; the
+		// wedged stat must REFUSE rather than hang or read as "not the same
+		// path". A's own record matches by identity and is skipped before any
+		// probe, so only B's wedged root is stat'd.
+		start := time.Now()
+		_, err = RegisterProject(checkoutA)
+		elapsed := time.Since(start)
+		require.Error(t, err, "a wedged record root must refuse registration rather than hang")
+		require.Less(t, elapsed, 2*time.Second,
+			"a wedged stat must not hang the registration the global scan runs before the identity loop")
+		require.Contains(t, err.Error(), "could not be probed",
+			"the refusal must state that the probe did not answer")
+		require.Contains(t, err.Error(), projectB.ID,
+			"the refusal must name the record whose root could not be probed")
+		require.Contains(t, err.Error(), checkoutB,
+			"the refusal must name the record's root")
+		require.Greater(t, entered(), 0,
+			"the scan must route the record-root stat through fsprobe.Stat; a direct os.Stat regression would read the responsive root and never touch the seam")
+	})
 }
