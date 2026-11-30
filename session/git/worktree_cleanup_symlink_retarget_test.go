@@ -248,7 +248,7 @@ func TestRemoveWorktreeDir_StillRemovesDirWhenGenuinelyDeregistered(t *testing.T
 	adminDir := filepath.Join(repoRoot, ".git", "worktrees", filepath.Base(worktreePath))
 	require.NoError(t, os.RemoveAll(adminDir))
 
-	registered, regErr := worktreeRegisteredIn(repoRoot, worktreePath)
+	registered, regErr := worktreeRegisteredIn(repoRoot, worktreePath, true)
 	require.NoError(t, regErr, "sanity: a genuine deregistration must report (false, nil), not an unknown")
 	require.False(t, registered)
 
@@ -336,7 +336,7 @@ func TestDistinguishListingMiss_RetargetToUnregisteredOccupantRefuses(t *testing
 
 	porcelain := gitOut(t, realGitPath(t), repoRoot, "worktree", "list", "--porcelain", "-z")
 
-	missErr := distinguishListingMiss(porcelain, worktreePath, repoRoot)
+	missErr := distinguishListingMiss(porcelain, worktreePath, repoRoot, true)
 	require.Error(t, missErr,
 		"a retarget to an unregistered occupant must not authorize removal — the listing still names the worktree under a different spelling")
 }
@@ -557,7 +557,7 @@ func TestDistinguishListingMiss_LeafSymlinkRetargetToSameBasenameRefuses(t *test
 
 	porcelain := gitOut(t, realGitPath(t), repoRoot, "worktree", "list", "--porcelain", "-z")
 
-	missErr := distinguishListingMiss(porcelain, worktreePath, repoRoot)
+	missErr := distinguishListingMiss(porcelain, worktreePath, repoRoot, true)
 	require.Error(t, missErr,
 		"a leaf-symlink retarget to an unregistered same-basename occupant must not authorize removal — the listing still names the frozen registration")
 }

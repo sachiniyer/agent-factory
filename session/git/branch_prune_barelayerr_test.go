@@ -116,36 +116,43 @@ func TestBareMetadataLayout_DistinguishesENOENTFromFailedObservation(t *testing.
 	}
 }
 
-// TestBareMetadataLayout_BareMetadataDirectoryIgnoresErrorForResolveRepoMetadataRoot
-// pins the inherited-caller invariant the fix's doc comment promises: the
-// resolveRepoMetadataRoot caller goes through bareMetadataDirectory, which
-// discards the error and reports only the bool. A non-ENOENT stat inside the
-// probe still reads as "not bare" there, so resolveRepoMetadataRoot — which
-// already reports the outer `.git` stat as an inspection error in that branch —
-// is unaffected by the fail-closed tightening.
-func TestBareMetadataLayout_BareMetadataDirectoryIgnoresErrorForResolveRepoMetadataRoot(t *testing.T) {
+// TestResolveRepoMetadataRoot_BareLayoutStatErrorIsUnidentified pins the
+// positive-identification contract resolveRepoMetadataRoot grew in #8003: a
+// non-ENOENT stat inside the bare-layout probe is a failed observation, so the
+// root cannot be positively identified — the answer is
+// errMetadataRootUnidentified, NEVER the raw ENOENT the listing-miss
+// arbitration used to read as a proven deregistration. Only a positively
+// identified root can yield absence.
+func TestResolveRepoMetadataRoot_BareLayoutStatErrorIsUnidentified(t *testing.T) {
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "config"), []byte("[core]\n"), 0o644))
 	require.NoError(t, os.Mkdir(filepath.Join(dir, "objects"), 0o755))
 	require.NoError(t, os.Mkdir(filepath.Join(dir, "refs"), 0o755))
 
-	// Inject an ELOOP on HEAD through the package's test seam for BoundedStat.
-	// bareMetadataDirectory calls bareMetadataLayout(repoPath, os.Stat) — the
-	// seam is NOT used there, so drive the failure through a real self-referential
-	// symlink that os.Stat follows into ELOOP.
+	// Drive the failure through a real self-referential symlink that os.Stat
+	// follows into ELOOP — a failed observation, not a determinate "not bare".
 	head := filepath.Join(dir, "HEAD")
 	require.NoError(t, os.Remove(head))
-	require.NoError(t, os.Symlink("HEAD", head)) // self-referential → os.Stat reports ELOOP
+	require.NoError(t, os.Symlink("HEAD", head))
 	t.Cleanup(func() {
 		require.NoError(t, os.Remove(head))
 		require.NoError(t, os.WriteFile(head, []byte("ref: refs/heads/main\n"), 0o644))
 	})
 
-	// bareMetadataDirectory must keep reporting "not bare" (discarding the
-	// error) so resolveRepoMetadataRoot's behavior is unchanged by the fix.
-	assert.False(t, bareMetadataDirectory(dir),
-		"bareMetadataDirectory keeps its inherited meaning for resolveRepoMetadataRoot: a failed observation reads as 'not bare' there")
+	root, err := resolveRepoMetadataRoot(dir)
+	require.Error(t, err,
+		"a failed observation inside the bare layout must fail the identification, not read as 'not bare'")
+	assert.ErrorIs(t, err, errMetadataRootUnidentified,
+		"the failure is unidentified — unknown — never a root a listing's absence could be read from")
+	assert.Empty(t, root)
+
+	// Control: with the layout restored, the same root identifies as bare.
+	require.NoError(t, os.Remove(head))
+	require.NoError(t, os.WriteFile(head, []byte("ref: refs/heads/main\n"), 0o644))
+	root, err = resolveRepoMetadataRoot(dir)
+	require.NoError(t, err)
+	assert.Equal(t, dir, root)
 }
 
 // TestLocalBranchExists_BareLayoutStatErrorIsFailedProbeNotAbsence is THE

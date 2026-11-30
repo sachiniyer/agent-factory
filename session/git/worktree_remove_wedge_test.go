@@ -118,7 +118,7 @@ func TestStalledRegistrationProbeIsNotAnAbsence(t *testing.T) {
 	}
 	got := make(chan probe, 1)
 	go func() {
-		reg, err := worktreeRegisteredIn(repoRoot, worktreePath)
+		reg, err := worktreeRegisteredIn(repoRoot, worktreePath, true)
 		got <- probe{reg, err}
 	}()
 	var registered bool
@@ -158,7 +158,7 @@ func TestRemoveWorktreeDirStillRemovesWhenGitIsHealthy(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, removed)
 	assert.NoDirExists(t, worktreePath)
-	stillThere, probeErr := worktreeRegisteredIn(repoRoot, worktreePath)
+	stillThere, probeErr := worktreeRegisteredIn(repoRoot, worktreePath, true)
 	require.NoError(t, probeErr)
 	assert.False(t, stillThere, "the registration must be gone, or the branch delete that follows is blocked")
 }
@@ -214,7 +214,7 @@ func TestKillableStallTakesTheOrdinaryTimeoutPath(t *testing.T) {
 	stallingGitFor(t, "list")
 	shortenLocalTimeout(t, 200*time.Millisecond)
 
-	_, err := worktreeRegisteredIn(repoRoot, filepath.Join(t.TempDir(), "wt"))
+	_, err := worktreeRegisteredIn(repoRoot, filepath.Join(t.TempDir(), "wt"), true)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "made no progress",

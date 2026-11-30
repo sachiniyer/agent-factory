@@ -29,7 +29,7 @@ func TestRepositoryNamedProbes(t *testing.T) {
 			for _, path := range []string{wt, filepath.Join(t.TempDir(), "absent")} {
 				want := path == wt
 				t.Run(filepath.Base(path), func(t *testing.T) {
-					registered, err := worktreeRegisteredIn(repo, path)
+					registered, err := worktreeRegisteredIn(repo, path, true)
 					require.NoError(t, err)
 					assert.Equal(t, want, registered, "reset registration")
 					g.worktreePath = path
@@ -80,7 +80,7 @@ func TestRepositoryNamedRemovalPreservesLockedWorktree(t *testing.T) {
 func TestRepositoryNamedProbeFromGitHook(t *testing.T) {
 	if os.Getenv("AF_4198_HOOK_PROBE") == "1" {
 		require.NotEmpty(t, os.Getenv("GIT_DIR"), "Git must supply the trigger")
-		registered, err := worktreeRegisteredIn(os.Getenv("AF_4198_REPO"), os.Getenv("AF_4198_WORKTREE"))
+		registered, err := worktreeRegisteredIn(os.Getenv("AF_4198_REPO"), os.Getenv("AF_4198_WORKTREE"), true)
 		require.NoError(t, err)
 		require.True(t, registered)
 		return

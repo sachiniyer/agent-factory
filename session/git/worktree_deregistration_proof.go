@@ -1,0 +1,239 @@
+package git
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/sachiniyer/agent-factory/internal/pathutil"
+)
+
+// This file owns the deregistration PROOF behind distinguishListingMiss: the
+// evidence a `git worktree list` miss must carry before it may authorize the
+// os.RemoveAll fallback (#8003, the round-2 review of #7992).
+//
+// A miss proves deregistration only when every one of these holds:
+//
+//   - POSITIVE IDENTIFICATION. The origin's metadata root is positively
+//     identified — a present .git directory or gitdir redirect, or a bare
+//     layout every one of whose structural observations answered. A failure
+//     to locate or inspect the root is UNKNOWN whatever error it wraps: only
+//     a positively identified root can yield absence, so resolveRepoMetadataRoot
+//     now reports its failures as errMetadataRootUnidentified instead of the
+//     raw ENOENT distinguishListingMiss used to read as a proven miss.
+//   - COMPLETE LISTING. Every admin leaf under the identified root's
+//     worktrees/ is accounted for in the listing. `git worktree list` silently
+//     omits a registration whose admin gitdir it cannot read (measured, git
+//     2.43), so a leaf whose gitdir cannot be read, or whose gitdir names a
+//     path the listing omits, makes the listing incomplete and the miss
+//     unprovable. A leaf still naming this worktree while the listing misses
+//     it is likewise disqualifying.
+//   - OCCUPANT ARBITRATION. The occupant at the recorded path arbitrates what
+//     the listing cannot: its own .git pointer names the admin leaf it was
+//     registered under, and a leaf that is GONE under the positively
+//     identified root proves deregistration whatever else shares the leaf
+//     name — closing the same-basename deadlock where an unrelated registered
+//     worktree kept the record forever.
+//
+// The fail-closed sentinels below let distinguishListingMiss classify the
+// occupant probe's answer without mistaking a wrapped error for absence.
+
+// errMetadataRootUnidentified marks a failure to positively identify the
+// origin's metadata root: <repo>/.git absent without the bare layout proving
+// itself, a stat that could not answer, or an unreadable gitdir redirect.
+// Whatever error it wraps, the classification is UNKNOWN — absence can only
+// come out of a positively identified root.
+var errMetadataRootUnidentified = errors.New(
+	"the origin's metadata root could not be positively identified")
+
+func metadataRootUnidentified(what string, inner error) error {
+	return fmt.Errorf("%w: %s: %w", errMetadataRootUnidentified, what, inner)
+}
+
+// errOccupantPointerGone marks the occupant carrying no .git pointer at all —
+// ambiguous evidence: a genuine deregistration orphan (the #802 partial-remove
+// state) or an unrelated directory the recorded path was retargeted onto.
+var errOccupantPointerGone = errors.New(
+	"the occupant at the recorded path carries no .git pointer")
+
+// errRegistrationLeafGone marks PROVEN deregistration: the occupant's own .git
+// names an admin leaf under a positively identified metadata root, and that
+// leaf is gone — git released the registration regardless of what else in the
+// listing shares the leaf name.
+var errRegistrationLeafGone = errors.New(
+	"the registration leaf the occupant's .git names is gone")
+
+// probeMissedOccupantRegistration runs the occupant side of the miss
+// arbitration under the shared pointer-check deadline: the occupant's .git
+// pointer, the positively identified metadata root it must resolve into, and
+// the admin leaf it names. It returns the resolved leaf and:
+//
+//   - nil — the occupant is bound bidirectionally to its live registration:
+//     still git-owned; the miss was a comparison artifact (retarget).
+//   - errRegistrationLeafGone — the occupant's .git names a leaf under the
+//     identified root, and that leaf is gone: proven deregistration.
+//   - errOccupantPointerGone — no .git pointer at the occupant: ambiguous, the
+//     caller must finish the proof from the listing's completeness.
+//   - errMetadataRootUnidentified — the root could not be positively
+//     identified: unknown.
+//   - errWorktreeIdentityMismatch — the occupant vouches for the worktree but
+//     its registration describes a different path or a different origin:
+//     still git-owned; unknown.
+//   - any other error — the occupant's linkage could not be examined: unknown.
+//
+// This is VerifyRegisteredWorktreeOccupant's logic plus the one extra
+// arbitration the deletion path needs: the leaf-gone proof the archive-path
+// twin never needed (a genuine archive is always registered). The check runs
+// under one boundedPointerCheckValue flight keyed apart from the archive
+// path's "occupant" kind so the two never share an in-flight answer.
+func probeMissedOccupantRegistration(worktreePath, repoPath string) (string, error) {
+	return boundedPointerCheckValue("miss\x00"+repoPath, worktreePath, func(path string) (string, error) {
+		leaf, err := verifyWorktreePointerShape(path)
+		if err != nil {
+			if pathutil.IsAbsent(err) {
+				return "", fmt.Errorf("%w: %v", errOccupantPointerGone, err)
+			}
+			return "", err
+		}
+		// The origin's REAL metadata directory, positively identified: a
+		// failure to locate or inspect it is errMetadataRootUnidentified —
+		// unknown — never a root the listing's absence could be read from.
+		metadataRoot, err := resolveRepoMetadataRoot(repoPath)
+		if err != nil {
+			return "", err
+		}
+		targetRoot := filepath.Dir(filepath.Dir(leaf))
+		if pathutil.ResolveForCompare(targetRoot) != pathutil.ResolveForCompare(metadataRoot) {
+			return "", worktreeIdentityMismatchf(
+				"worktree pointer under %s resolves into %s, not this origin's metadata %s — the occupant belongs to a different repository",
+				path, targetRoot, metadataRoot,
+			)
+		}
+		// A leaf the occupant's .git names but that no longer exists is the
+		// deregistration proof this arbitration exists for — IF the absence is
+		// real. The leaf's own ENOENT also reports a dangling or unreadable
+		// ancestor, so the admin directory that must hold it has to answer.
+		if _, err := os.Lstat(leaf); err != nil {
+			if !pathutil.IsAbsent(err) {
+				return "", fmt.Errorf("registration leaf %s could not be inspected: %w", leaf, err)
+			}
+			if err := proveAdminLeafGone(leaf); err != nil {
+				return "", err
+			}
+			return leaf, fmt.Errorf("%w: %s", errRegistrationLeafGone, leaf)
+		}
+		// The leaf is present: the bidirectional binding decides. Its gitdir
+		// backpointer must name the occupant back — a registration describing a
+		// different path (the retarget case) is still git-owned.
+		backpointer, err := readWorktreeBackpointer(leaf)
+		if err != nil {
+			return "", err
+		}
+		occupantPointer := filepath.Join(path, ".git")
+		if pathutil.ResolveForCompare(backpointer) != pathutil.ResolveForCompare(occupantPointer) {
+			return "", worktreeIdentityMismatchf(
+				"worktree registration %s points back at %s, not this occupant's %s — the occupant is not the worktree its registration describes",
+				leaf, backpointer, occupantPointer,
+			)
+		}
+		return leaf, nil
+	})
+}
+
+// proveAdminLeafGone verifies an ENOENT answer on the leaf itself really means
+// "the leaf is gone": the same ENOENT reports a dangling or unreadable
+// ancestor, so the directory that must hold the leaf has to answer — either by
+// listing (the leaf is absent inside a readable admin directory) or by being
+// absent itself (no admin leaves exist at all, so no registration can).
+func proveAdminLeafGone(leaf string) error {
+	_, err := os.ReadDir(filepath.Dir(leaf))
+	switch {
+	case err == nil:
+		return nil
+	case pathutil.IsAbsent(err):
+		return nil
+	default:
+		return fmt.Errorf("cannot prove registration leaf %s is gone: its admin directory could not be read: %w",
+			leaf, err)
+	}
+}
+
+// requireCompleteAbsenceProof finishes the miss arbitration for an occupant
+// with no .git pointer: the ONLY evidence left is the listing itself, and a
+// listing proves absence only when every admin leaf under a positively
+// identified metadata root is accounted for in it. It runs under one bounded
+// op so a stalled metadata filesystem surfaces as a deadline (unknown), not an
+// unbounded syscall.
+func requireCompleteAbsenceProof(porcelain, repoPath, worktreePath string) error {
+	_, err := BoundedFSOp("proving every admin leaf under "+repoPath+" is accounted for in the listing",
+		func() (struct{}, error) {
+			metadataRoot, err := resolveRepoMetadataRoot(repoPath)
+			if err != nil {
+				return struct{}{}, err
+			}
+			return struct{}{}, requireAdminLeavesAccounted(porcelain, metadataRoot, worktreePath)
+		})
+	return err
+}
+
+// requireAdminLeavesAccounted fails the absence proof unless every admin leaf
+// under the identified root is accounted for in the listing: each leaf's
+// gitdir must be readable and must name a worktree the listing carries. git
+// silently omits a registration whose gitdir it cannot read (measured, git
+// 2.43: chmod 000, empty and missing gitdir all drop the entry while the leaf
+// stays behind), so an unaccountable leaf makes the listing incomplete and a
+// miss under it proves nothing. A leaf still naming THIS worktree while the
+// listing missed it disqualifies the proof the same way — the registration
+// survived under a spelling the listing did not match. Non-directory entries
+// git ignores are skipped; symlinked leaves are accounted like real ones
+// because git's scan follows them.
+func requireAdminLeavesAccounted(porcelain, metadataRoot, worktreePath string) error {
+	worktreesDir := filepath.Join(metadataRoot, "worktrees")
+	entries, err := os.ReadDir(worktreesDir)
+	if err != nil {
+		if pathutil.IsAbsent(err) {
+			return nil // no admin leaves exist — the listing is trivially complete
+		}
+		return fmt.Errorf("the admin worktree directory %s could not be read: %w", worktreesDir, err)
+	}
+	resolvedTarget := pathutil.ResolveForCompare(worktreePath)
+	for _, entry := range entries {
+		if t := entry.Type(); !t.IsDir() && t&os.ModeSymlink == 0 {
+			continue // a stray non-directory entry is invisible to git's scan too
+		}
+		leaf := filepath.Join(worktreesDir, entry.Name())
+		backpointer, err := readWorktreeBackpointer(leaf)
+		if err != nil {
+			return fmt.Errorf("admin leaf %s could not be accounted for in the listing: %w", leaf, err)
+		}
+		registered := filepath.Dir(backpointer)
+		if pathutil.ResolveForCompare(registered) == resolvedTarget {
+			return fmt.Errorf("admin leaf %s still names this worktree at %s although the listing missed it — "+
+				"the registration survived under a spelling the listing could not match", leaf, registered)
+		}
+		if !listingNamesPath(porcelain, registered) {
+			return fmt.Errorf("admin leaf %s names worktree %s, which the listing omits — "+
+				"the listing is not complete", leaf, registered)
+		}
+	}
+	return nil
+}
+
+// listingNamesPath reports whether the porcelain listing carries an entry for
+// path — the same frozen-spelling comparison worktreeListed performs, applied
+// to the admin leaf's gitdir target (git prints that path verbatim).
+func listingNamesPath(porcelain, path string) bool {
+	resolved := pathutil.ResolveForCompare(path)
+	for _, field := range strings.Split(strings.TrimSuffix(porcelain, "\x00"), "\x00") {
+		if !strings.HasPrefix(field, "worktree ") {
+			continue
+		}
+		entry := strings.TrimPrefix(field, "worktree ")
+		if entry == path || pathutil.ResolveForCompare(entry) == resolved {
+			return true
+		}
+	}
+	return false
+}
