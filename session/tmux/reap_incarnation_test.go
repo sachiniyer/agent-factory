@@ -581,3 +581,29 @@ func TestReapProvenIncarnationReportsAKillThatDidNotTake(t *testing.T) {
 	require.False(t, got.Stopped)
 	require.True(t, srv.has(reapName))
 }
+
+// TestReapProvenIncarnationDeclinesTheKillOnAnAmbiguousDeadPane pins the
+// sentinel gate in killVerifiedIncarnation (#8010): a dead pane's live pid
+// whose ownership cannot be decided is the one capture failure that must
+// stop the guarded kill itself — kill-session would destroy the row that is
+// the retry's evidence, so nothing is killed and nothing is reaped while
+// the ambiguity holds. Deleting the errors.Is(captureErr,
+// errDeadPaneOwnershipAmbiguous) gate lets the kill through, which is what
+// the executedKills assertion fails on.
+func TestReapProvenIncarnationDeclinesTheKillOnAnAmbiguousDeadPane(t *testing.T) {
+	srv := newFakeTmuxServer(t, provenEnv())
+	prev := incarnationPaneProcesses
+	incarnationPaneProcesses = func(_, _ string) (paneCapture, error) {
+		return paneCapture{}, fmt.Errorf("tmux session %s: dead pane pid 123 carries no %s marker, so af cannot tell whether it belongs to this session: %w",
+			reapName, EnvMarkerSession, errDeadPaneOwnershipAmbiguous)
+	}
+	t.Cleanup(func() { incarnationPaneProcesses = prev })
+
+	got := ReapProvenIncarnation(srv.executor(), "claude", reapProof())
+
+	require.False(t, got.Stopped, "an ambiguous dead pane must leave the session alone")
+	require.NotEmpty(t, got.Why, "the refusal must name the condition that kept the session alone")
+	require.Empty(t, srv.kills(),
+		"the guarded kill-session must not run while the dead pane's ownership is undecided — the row is the retry's evidence")
+	require.True(t, srv.has(reapName), "the session must be left standing for the retry")
+}
