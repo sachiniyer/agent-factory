@@ -8,6 +8,7 @@ import (
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/session"
 	sessiongit "github.com/sachiniyer/agent-factory/session/git"
+	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
 // errSessionNotFound classifies only a resolver's authoritative miss. Its text
@@ -539,6 +540,15 @@ func (m *Manager) sendPromptGuarded(req SendPromptRequest, guard func(inst *sess
 		releaseObservationFence()
 		return session.PromptCouldNotConfirm, notAttempted(livenessErr)
 	}
+	// The row can still project a live liveness while the runtime underneath is
+	// conclusively gone — the stale-Ready state #8024 left send-prompt answering
+	// with tmux's raw exit status (#8025). There is deliberately no liveness
+	// PRE-check here: the probe the poll uses conflates any non-timeout
+	// has-session failure with absence, so it cannot refuse without being able
+	// to refuse a live session (#8025 property 2). The send is attempted
+	// exactly as today, and the refusal below fires only on ErrSessionGone —
+	// produced solely when tmux's own answer to THIS delivery command proves
+	// the absence (submitCommandError's tmuxProvedSessionAbsent classification).
 	// A successful send is the user's answer to an attention request. Capture the
 	// request BEFORE transport: an agent that raises a new one while the prompt
 	// is in flight is asking a question the user never saw, and the keyed clear
@@ -581,6 +591,14 @@ func (m *Manager) sendPromptGuarded(req SendPromptRequest, guard func(inst *sess
 		// sentinel alone would be flattened to text by net/rpc.
 		if errors.Is(err, session.ErrDischargeRefusedDelivery) {
 			return status, notAttempted(err)
+		}
+		// ErrSessionGone is the OTHER send-path error that is not ambiguous
+		// (#8025): the tmux layer surfaces it only when tmux's own answer to
+		// this very delivery proved the session gone — so the paste provably
+		// reached no pane, the attempt delivered nothing, and the honest verdict
+		// is the named not-running refusal rather than tmux's raw exit status.
+		if errors.Is(err, tmux.ErrSessionGone) {
+			return status, notAttempted(sessionNotRunningPromptRefusal(req.Title))
 		}
 		return status, fmt.Errorf("failed to send prompt: %w", err)
 	}

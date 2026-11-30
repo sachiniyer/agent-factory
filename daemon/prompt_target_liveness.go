@@ -26,6 +26,19 @@ func promptTargetLivenessError(title string, liveness session.Liveness) error {
 	return nil
 }
 
+// sessionNotRunningPromptRefusal is the named refusal for a send aimed at a
+// session whose runtime is conclusively gone while its row still projects a
+// live liveness — the stale-Ready state #8024 left send-prompt answering with
+// tmux's raw exit status (#8025). The way out has to work on that exact state:
+// `af sessions restore` refuses a row until the status poll catches its
+// liveness up to Lost or Dead (RestoreSession admits only those), so the
+// refusal names the marking first — the next status pass publishes the same
+// absence verdict as Lost — and the restore verb it unlocks.
+func sessionNotRunningPromptRefusal(title string) error {
+	return fmt.Errorf("target session %q is not running; prompt not delivered; its runtime is gone — af marks it lost on the next status pass; restore it then (%s)",
+		title, shellsuggest.PositionalCommand("af", []string{"sessions", "restore"}, title))
+}
+
 // taskPromptTargetLivenessError extends the ordinary target guard only for an
 // automated task delivery. LiveLimitReached is intentionally allowed by the
 // manual helper above: typing into a limit or credits picker can be the only way

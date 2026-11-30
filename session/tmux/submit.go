@@ -235,7 +235,7 @@ func (t *TmuxSession) sendKeysPasteBuffer(text string) (PromptDeliveryStatus, *a
 		if loadTimedOut {
 			return PromptCouldNotConfirm, nil, fmt.Errorf("%w: load-buffer after %s", ErrTmuxTimeout, tmuxCommandTimeout)
 		}
-		return PromptCouldNotConfirm, nil, fmt.Errorf("error loading paste buffer: %w", err)
+		return PromptCouldNotConfirm, nil, t.submitCommandError("load-buffer", "error loading paste buffer", err)
 	}
 
 	// Clear any draft stranded in the composer BEFORE this paste (#2070/#1982
@@ -325,7 +325,7 @@ func (t *TmuxSession) sendKeysPasteBuffer(text string) (PromptDeliveryStatus, *a
 		if pasteTimedOut {
 			return PromptCouldNotConfirm, nil, fmt.Errorf("%w: paste-buffer after %s", ErrTmuxTimeout, tmuxCommandTimeout)
 		}
-		return PromptCouldNotConfirm, nil, fmt.Errorf("error pasting buffer: %w", pasteErr)
+		return PromptCouldNotConfirm, nil, t.submitCommandError("paste-buffer", "error pasting buffer", pasteErr)
 	}
 	// Remember only a payload tmux actually accepted. Reusing the delivery
 	// probe's exact completion suffix keeps one source of truth for what tmux was

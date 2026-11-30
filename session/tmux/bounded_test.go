@@ -134,6 +134,33 @@ func TestBoundedTmuxCommandsSucceedWhenTmuxIsHealthy(t *testing.T) {
 	}
 }
 
+// TestRunBoundedFailureCarriesStderr pins the Run-path stderr graft: Run does
+// not populate (*exec.ExitError).Stderr the way Output does, so without the
+// capture every Run-based bounded command would answer a failure with a bare
+// "exit status 1" — the diagnostic missingTmuxSession, NoServerRunning and
+// CommandDiagnostic all read (#8025). A fake tmux that answers on stderr and
+// exits 1 proves the graft end to end.
+func TestRunBoundedFailureCarriesStderr(t *testing.T) {
+	dir := t.TempDir()
+	// has-session answers "present" so the send-keys error itself — not the
+	// probe's gone verdict — is what surfaces to CommandDiagnostic.
+	script := "#!/bin/sh\nif [ \"$1\" = \"has-session\" ]; then exit 0; fi\necho \"can't find session: nobody\" >&2\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake tmux: %v", err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	shortTmuxTimeout(t, 10*time.Second)
+	ts := NewTmuxSessionWithDeps("stderr-1787", "sh", MakePtyFactory(), cmd.MakeExecutor())
+
+	err := ts.SendRawKeys([]byte("hi"))
+	if err == nil {
+		t.Fatal("expected the send-keys failure to surface")
+	}
+	if got := CommandDiagnostic(err); got != "can't find session: nobody" {
+		t.Fatalf("Run-executed failure must carry tmux's stderr, got diagnostic %q (err %v)", got, err)
+	}
+}
+
 // TestRealPipePaneStreamsPastTheReap pins the invariant that makes the reap in
 // runTmuxBounded/outputTmuxBounded safe: boundedTmuxCommand puts each tmux
 // command in its OWN process group and SIGKILLs that group on every exit path —

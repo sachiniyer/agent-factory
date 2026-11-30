@@ -1,6 +1,7 @@
 package tmux
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -141,11 +142,12 @@ func boundedTmuxCommand(ctx context.Context, args ...string) *exec.Cmd {
 // this is the same body it shares.
 func runTmuxBoundedWith(ctx context.Context, cmdExec cmd.Executor, args ...string) error {
 	c := boundedTmuxCommand(ctx, args...)
+	stderr := attachStderrCapture(c)
 	err := cmdExec.Run(c)
 	// Reap any process that outlived the tmux client on every exit path, so a
 	// wedged server never leaves a pipe-holding child behind.
 	execgroup.Reap(c)
-	return normalizeWaitDelay(err)
+	return graftStderrCapture(normalizeWaitDelay(err), stderr)
 }
 
 // outputTmuxBoundedWith is outputTmuxBounded against an explicit executor.
@@ -185,8 +187,38 @@ func (t *TmuxSession) outputTmuxBounded(ctx context.Context, args ...string) ([]
 func runTmuxBoundedStdin(ctx context.Context, cmdExec cmd.Executor, r io.Reader, args ...string) error {
 	c := boundedTmuxCommand(ctx, args...)
 	c.Stdin = r
+	stderr := attachStderrCapture(c)
 	err := cmdExec.Run(c)
 	execgroup.Reap(c)
+	return graftStderrCapture(err, stderr)
+}
+
+// attachStderrCapture points c's stderr at a fresh buffer when the caller did
+// not set one — Run leaves a nil Stderr connected to the null device, so tmux's
+// reason would be discarded. stderr is the only place tmux's reason lives:
+// missingTmuxSession, NoServerRunning and CommandDiagnostic all read it off
+// *exec.ExitError.Stderr, which only (*exec.Cmd).Output populates.
+func attachStderrCapture(c *exec.Cmd) *bytes.Buffer {
+	if c.Stderr != nil {
+		return nil
+	}
+	buf := &bytes.Buffer{}
+	c.Stderr = buf
+	return buf
+}
+
+// graftStderrCapture copies the capture onto the command's *exec.ExitError —
+// the field Output would have filled — so Run-executed failures carry tmux's
+// own words. An error without an ExitError (deadline, exec failure) has no
+// place to put it and is returned untouched.
+func graftStderrCapture(err error, stderr *bytes.Buffer) error {
+	if stderr == nil || stderr.Len() == 0 {
+		return err
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && len(exitErr.Stderr) == 0 {
+		exitErr.Stderr = stderr.Bytes()
+	}
 	return err
 }
 
