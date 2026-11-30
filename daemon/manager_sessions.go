@@ -8,6 +8,7 @@ import (
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/session"
 	sessiongit "github.com/sachiniyer/agent-factory/session/git"
+	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
 // errSessionNotFound classifies only a resolver's authoritative miss. Its text
@@ -539,6 +540,23 @@ func (m *Manager) sendPromptGuarded(req SendPromptRequest, guard func(inst *sess
 		releaseObservationFence()
 		return session.PromptCouldNotConfirm, notAttempted(livenessErr)
 	}
+	// The row can still project a live liveness while the runtime underneath is
+	// conclusively gone — the stale-Ready state #8024 left send-prompt answering
+	// with tmux's raw exit status (#8025). Ask the runtime the same question the
+	// status poll asks: a local agent-server's Alive is in-process evidence — a
+	// "no" is the conclusive absence the poll itself would publish as Lost on its
+	// next pass, so the refusal fires BEFORE any byte is attempted. A probe that
+	// cannot answer is not absence: the send proceeds exactly as today and any
+	// failure it meets carries the tmux-layer evidence below. Remote runtimes are
+	// excluded on purpose — their sends never reach the tmux paste layer, their
+	// dead-sandbox path is already named, and the refusal's restore way-out is a
+	// local-runtime off-ramp.
+	if !isRemoteWorkspace(instance) {
+		if alive, aliveErr := instance.AgentServer().Alive(); aliveErr == nil && !alive {
+			releaseObservationFence()
+			return session.PromptCouldNotConfirm, notAttempted(sessionNotRunningPromptRefusal(req.Title))
+		}
+	}
 	// A successful send is the user's answer to an attention request. Capture the
 	// request BEFORE transport: an agent that raises a new one while the prompt
 	// is in flight is asking a question the user never saw, and the keyed clear
@@ -581,6 +599,14 @@ func (m *Manager) sendPromptGuarded(req SendPromptRequest, guard func(inst *sess
 		// sentinel alone would be flattened to text by net/rpc.
 		if errors.Is(err, session.ErrDischargeRefusedDelivery) {
 			return status, notAttempted(err)
+		}
+		// ErrSessionGone is the OTHER send-path error that is not ambiguous
+		// (#8025): the tmux layer surfaces it only when tmux itself reported the
+		// session gone — so the paste provably reached no pane, the attempt
+		// delivered nothing, and the verdict is the same named refusal the
+		// pre-send probe above would have issued had it seen the death.
+		if errors.Is(err, tmux.ErrSessionGone) {
+			return status, notAttempted(sessionNotRunningPromptRefusal(req.Title))
 		}
 		return status, fmt.Errorf("failed to send prompt: %w", err)
 	}

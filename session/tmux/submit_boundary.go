@@ -42,6 +42,24 @@ var newBoundaryNonce = func() string {
 	return hex.EncodeToString(value[:])
 }
 
+// submitCommandError classifies a failed tmux command on the submit path.
+// When the failure IS tmux's conclusive answer that this session is gone —
+// "can't find session: <name>", a definitive no-server answer, or an
+// unclassified exit 1 the server's own listing corroborates
+// (tmuxProvedSessionAbsent, the same evidence the liveness poll trusts) — the
+// honest verdict is the ErrSessionGone sentinel via sessionGoneError, so the
+// daemon can refuse with a named reason instead of leaking tmux's raw exit
+// status to `af sessions send-prompt` users (#8025). Every other failure
+// keeps its cause and gains the session name plus tmux's own stderr diagnostic,
+// so no user-facing path prints a bare "exit status 1" with no session and no
+// reason.
+func (t *TmuxSession) submitCommandError(op string, err error) error {
+	if tmuxProvedSessionAbsent(t.cmdExec, err, t.sanitizedName, "") {
+		return t.sessionGoneError(op, err)
+	}
+	return fmt.Errorf("%s for tmux session %q%s: %w", op, t.sanitizedName, tmuxDiagnosticSuffix(err), err)
+}
+
 // sendEnterAndCaptureBoundary submits whatever is pending and captures the pane
 // in the same tmux command queue — twice. The first capture keeps the status
 // monitor's `-e -J` convention (escaped, wrapped lines joined) for text
@@ -80,7 +98,10 @@ func (t *TmuxSession) sendEnterAndCaptureBoundary() (joined, grid string, enterO
 		if ctx.Err() != nil {
 			return "", "", false, fmt.Errorf("%w: send-keys Enter after %s", ErrTmuxTimeout, tmuxCommandTimeout)
 		}
-		return "", "", false, err
+		// Enter never left the client. If tmux says the session is gone, the
+		// honest verdict is the ErrSessionGone sentinel — the paste's bytes
+		// reached a pane that no longer exists (#8025).
+		return "", "", false, t.submitCommandError("send-keys Enter", err)
 	}
 	if !enterSent {
 		// A successful command queue proves both commands completed. Keeping this
