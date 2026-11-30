@@ -1282,3 +1282,8 @@ func TestRemoveWorktreeDir_DanglingWorktreesLinkRefuses(t *testing.T) {
 	requireRevParseRefuses(t, root)
 	requireResetShortcutRefused(t, root, worktreePath, canary)
 }
+
+// The git-driven-flow twin of item 5 (a .git/worktrees that is a dangling
+// symlink or non-directory while .git is present and positively identified)
+// is pinned in worktree_deregistration_dangling_registry_test.go — the two
+// ReadDir+IsAbsent sites in worktree_deregistration_proof.go itself.
