@@ -41,6 +41,10 @@ func TestMain(m *testing.M) {
 
 	// Run all tests
 	exitCode := m.Run()
+	// The CLI↔daemon integration tests share one af binary built once for the
+	// whole package (buildIntegrationBinary), so its temp directory is a
+	// package-lifetime resource and this is the only place that can remove it.
+	removeIntegrationBinary()
 	log.Close()
 	restoreTmux()
 	restoreHome()
