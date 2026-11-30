@@ -271,14 +271,16 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 			requestedTitle, accountSwapIdentity(accountSwap.accountNamespace(), accountSwap.to), resultErr)}
 	}()
 	originalLiveness := instance.GetLiveness()
-	restorePendingLiveness := func(resetAt time.Time) error {
+	restorePendingLiveness := func(resetAt time.Time, swapSettled session.Liveness) error {
 		if accountSwap != nil && (originalLiveness == session.LiveLost || originalLiveness == session.LiveDead) {
-			// A committed swap parked on a recorded-dead row restores that death
-			// (#8022): nothing in this attempt observed a limit wall, and reparking
-			// one would fabricate quota evidence the same way a healthy-handoff
-			// restore would below. The pending record stays the recovery
-			// obligation; Lost/Dead is what its probe proved.
-			return instance.RestoreLivenessUnderResumeFence(originalLiveness)
+			// A committed swap parked on a recorded-dead row never reparks a
+			// limit wall — nothing in this attempt observed quota evidence
+			// (#8022). The failure call site restores the recorded death itself;
+			// a successful respawn proved a live runtime and settles
+			// LiveRunning, so the completed delivery below publishes the answer
+			// it earned rather than a death it disproved. Either way the
+			// pending record keeps owning the row.
+			return instance.RestoreLivenessUnderResumeFence(swapSettled)
 		}
 		if manual && (originalLiveness == session.LiveRunning || originalLiveness == session.LiveReady) {
 			// The pending manual transaction is the recovery obligation. A healthy
@@ -695,7 +697,7 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 		releaseAdmission()
 		if rerr != nil {
 			if accountSwap != nil {
-				if perr := restorePendingLiveness(resetAt); perr != nil {
+				if perr := restorePendingLiveness(resetAt, originalLiveness); perr != nil {
 					rerr = errors.Join(rerr, perr)
 				}
 				if errors.Is(rerr, session.ErrAccountSwapAgentTeardownBlind) {
@@ -782,7 +784,7 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 		// through prompt delivery now (#2997), and the plain SetLimitReached refuses
 		// while any op is in flight — it would no-op here and lose this episode's
 		// reset time, which the auto-resume scheduler schedules off.
-		if perr := restorePendingLiveness(resetAt); perr != nil {
+		if perr := restorePendingLiveness(resetAt, session.LiveRunning); perr != nil {
 			return resumeNotPerformed, conversation, fmt.Errorf("failed to restore the limit window for %q: %w", requestedTitle, perr)
 		}
 		// Write the respawn's durable state NOW, not at the end of the happy path
