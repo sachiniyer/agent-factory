@@ -151,17 +151,33 @@ func probeMissedOccupantRegistration(worktreePath, repoPath string) (string, err
 // "the leaf is gone": the same ENOENT reports a dangling or unreadable
 // ancestor, so the directory that must hold the leaf has to answer — either by
 // listing (the leaf is absent inside a readable admin directory) or by being
-// absent itself (no admin leaves exist at all, so no registration can).
+// absent itself (no admin directory exists at all, so no registration can).
+//
+// "Has to answer" is Lstat-first, not a bare ReadDir (#8003, the completeness
+// twin of item 5 in noRegistrationMetadataRemains): ReadDir follows the final
+// symlink, so a `worktrees` that is itself a dangling link — or a
+// non-directory — reads ENOENT/ENOTDIR and pathutil.IsAbsent folds both into
+// "absent itself", vacuously proving the leaf gone while the registry a
+// dangling link names may hold live leaves on a volume the stat could not see.
+// Lstat does not follow links, so a non-directory at the admin path (a link,
+// resolvable or not, or a plain file) is a FAILED proof, never absence — only
+// a genuine directory, readable, or a name proven genuinely absent (its name
+// unoccupied, reached through a resolvable component) may answer.
 func proveAdminLeafGone(leaf string) error {
-	_, err := os.ReadDir(filepath.Dir(leaf))
+	adminDir := filepath.Dir(leaf)
+	lst, lerr := os.Lstat(adminDir)
 	switch {
-	case err == nil:
+	case lerr == nil && !lst.IsDir():
+		return fmt.Errorf("cannot prove registration leaf %s is gone: its admin directory %s is not a directory (a symlink or file)", leaf, adminDir)
+	case lerr == nil:
+		if _, err := os.ReadDir(adminDir); err != nil {
+			return fmt.Errorf("cannot prove registration leaf %s is gone: its admin directory %s could not be read: %w", leaf, adminDir, err)
+		}
 		return nil
-	case pathutil.IsAbsent(err):
-		return nil
+	case pathutil.IsAbsent(lerr):
+		return nil // no admin directory exists at all — no registration can
 	default:
-		return fmt.Errorf("cannot prove registration leaf %s is gone: its admin directory could not be read: %w",
-			leaf, err)
+		return fmt.Errorf("cannot prove registration leaf %s is gone: its admin directory %s could not be inspected: %w", leaf, adminDir, lerr)
 	}
 }
 
@@ -328,11 +344,30 @@ func requireCompleteAbsenceProof(porcelain, repoPath, worktreePath string) error
 // because git's scan follows them.
 func requireAdminLeavesAccounted(porcelain, metadataRoot, worktreePath string) error {
 	worktreesDir := filepath.Join(metadataRoot, "worktrees")
+	// Lstat before ReadDir (#8003, the completeness twin of item 5 in
+	// noRegistrationMetadataRemains): ReadDir follows the final symlink, so a
+	// `worktrees` that is itself a dangling link — or a non-directory — reads
+	// ENOENT/ENOTDIR and pathutil.IsAbsent folds both into "absent", which read
+	// the registry as empty and the listing as trivially complete while the
+	// registry a dangling link names may hold live leaves on a volume the stat
+	// could not see — exactly the fabricated negative the completeness arm of
+	// this proof exists to refuse. Lstat does not follow links: a non-directory
+	// at the registry path (a link, resolvable or not, or a plain file) makes the
+	// listing's completeness UNKNOWN; only a genuine directory, readable and
+	// enumerated, or a name proven genuinely absent, may answer.
+	lst, lerr := os.Lstat(worktreesDir)
+	switch {
+	case lerr == nil && !lst.IsDir():
+		return fmt.Errorf("the admin worktree registry %s is not a directory (a symlink or file), so the listing cannot be proven complete", worktreesDir)
+	case lerr == nil:
+		// A genuine directory — read and enumerate it below.
+	case pathutil.IsAbsent(lerr):
+		return nil // no admin leaves exist — the listing is trivially complete
+	default:
+		return fmt.Errorf("the admin worktree directory %s could not be inspected: %w", worktreesDir, lerr)
+	}
 	entries, err := os.ReadDir(worktreesDir)
 	if err != nil {
-		if pathutil.IsAbsent(err) {
-			return nil // no admin leaves exist — the listing is trivially complete
-		}
 		return fmt.Errorf("the admin worktree directory %s could not be read: %w", worktreesDir, err)
 	}
 	resolvedTarget := pathutil.ResolveForCompare(worktreePath)
