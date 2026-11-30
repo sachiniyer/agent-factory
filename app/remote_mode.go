@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 
+	tea "github.com/charmbracelet/bubbletea"
+
 	"github.com/sachiniyer/agent-factory/apiclient"
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/session"
@@ -537,4 +539,19 @@ func (m *home) takePendingPaneNotice() string {
 	n := m.pendingPaneNotice
 	m.pendingPaneNotice = ""
 	return n
+}
+
+// handleRemoteAddProject registers a project on the target daemon. The path is a
+// path ON THE DAEMON'S HOST, so nothing here probes it with this machine's git
+// or filesystem: it is validated only for shape (absolute, or ~/…, never
+// relative) and sent as typed — the daemon expands ~ against its own home and
+// owns every other check. Unlike the local add there is no optimistic switch, so
+// handleProjectAdded reports a refusal instead of logging it.
+func (m *home) handleRemoteAddProject(path string) (tea.Model, tea.Cmd) {
+	if _, err := config.ResolveDaemonHostPath(path); err != nil {
+		m.projectPickerOverlay.SetAddError(err.Error())
+		return m, nil
+	}
+	m.closeProjectPicker()
+	return m, m.addProjectCmd(path)
 }

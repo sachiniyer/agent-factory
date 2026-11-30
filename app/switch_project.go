@@ -857,6 +857,22 @@ func (m *home) commitProjectSwitch(repo *config.RepoContext, data []session.Inst
 	m.store.ResetInstances()
 	m.initialPaneOpened = false
 	m.hasLastTUIViewState = false
+	// Drop the outgoing project's visibility state so the incoming restore
+	// consumes a fresh auto-hide baseline (#1535). closePaneWindow removes each
+	// pane from the store but leaves m.visiblePanes pointing at the (now
+	// closed) outgoing panes; on the switch path the restore-time relayout
+	// runs at REAL terminal dimensions — not the (0,0)→fallback→nil the
+	// cold-launch contract assumes — so a non-empty previousVisible keeps the
+	// len(previousVisible)==0 gate in relayout() from firing. The baseline is
+	// never consumed, restored panes that do not fit are silently auto-hidden,
+	// and the lingering baseline can later raise a misattributed notice on an
+	// unrelated fallback→recovery resize. Clearing both fields here makes the
+	// switch-path restore behave exactly like cold launch: the first sized
+	// relayout sees an empty previousVisible, consumes the baseline the
+	// incoming restore seeds, and surfaces the "X hidden — too narrow" notice
+	// for any restored pane the terminal cannot fit.
+	m.visiblePanes = nil
+	m.restoredPaneBaseline = nil
 
 	m.repoID = repo.ID
 	m.repoRoot = repo.Root
@@ -976,19 +992,4 @@ func (m *home) commitProjectSwitch(repo *config.RepoContext, data []session.Inst
 	m.focusTreeForNav()
 	m.relayout()
 	return m, tea.Sequence(tea.WindowSize(), m.selectionChanged())
-}
-
-// handleRemoteAddProject registers a project on the target daemon. The path is a
-// path ON THE DAEMON'S HOST, so nothing here probes it with this machine's git
-// or filesystem: it is validated only for shape (absolute, or ~/…, never
-// relative) and sent as typed — the daemon expands ~ against its own home and
-// owns every other check. Unlike the local add there is no optimistic switch, so
-// handleProjectAdded reports a refusal instead of logging it.
-func (m *home) handleRemoteAddProject(path string) (tea.Model, tea.Cmd) {
-	if _, err := config.ResolveDaemonHostPath(path); err != nil {
-		m.projectPickerOverlay.SetAddError(err.Error())
-		return m, nil
-	}
-	m.closeProjectPicker()
-	return m, m.addProjectCmd(path)
 }
