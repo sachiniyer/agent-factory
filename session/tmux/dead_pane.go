@@ -81,7 +81,10 @@ func deadPaneProcesses(snap map[int]proctree.Process, sanitizedName string, row 
 		// children of a tmux server). The fail-closed direction the sibling
 		// row.reaped arm already takes applies to that second kind: a launch
 		// marker naming THIS session is the only positive proof the live pid
-		// is still ours. A marker naming ANOTHER session is a determinate
+		// could still be ours — and even it must be re-proven against the
+		// launch identity, because the name alone is reusable by a
+		// same-titled session from another AF home (#8007). A marker naming
+		// ANOTHER session is a determinate
 		// foreign process — the pane is not captured and the teardown
 		// proceeds with an empty capture. One more shape is determinate
 		// before the marker ever matters: an unreaped pane root stays a
@@ -105,7 +108,13 @@ func deadPaneProcesses(snap map[int]proctree.Process, sanitizedName string, row 
 		marker, status := proctree.LookupEnv(row.pid, EnvMarkerSession)
 		switch {
 		case status == proctree.EnvFound && marker == sanitizedName:
-			return nil, true, nil
+			// The name marker alone does not make the pid this pane's
+			// root: it carries only the reusable session name, so a pid
+			// reused by a same-titled session from ANOTHER AF home — on
+			// another tmux server — matches it too (#8007). Its launch
+			// identity must prove it is this launch's own root.
+			own, err := deadPaneOwnRootProof(snap, row)
+			return nil, own, err
 		case status == proctree.EnvFound:
 			log.InfoLog.Printf("tmux session %s: dead pane pid %d belongs to session %s; not capturing it",
 				sanitizedName, row.pid, marker)

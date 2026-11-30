@@ -53,10 +53,11 @@ import (
 // here: tmux executes the string through the default shell, so the pane runs
 // `sh -c <command>` with the marker present in its environment.
 //
-// The session is created with `-e AF_SESSION=<name>`, mirroring production's
-// sessionEnvFlags: an af-launched pane root always carries that ownership
-// marker, and deadPaneProcesses' not-reaped arm relies on it to prove a live
-// pid behind an unreaped dead row is still this session's own pane root.
+// The session is created with `-e AF_SESSION=<name>` plus the AF_SESSION_GEN
+// and AF_HOME this af home's launch stamps — mirroring production's
+// sessionEnvFlags: an af-launched pane root carries that full marker set,
+// and deadPaneProcesses' not-reaped arm relies on it to prove a live pid
+// behind an unreaped dead row is still THIS launch's own pane root (#8007).
 // startHeldPaneWithoutMarker is the variant without it, for the rows that
 // arm cannot prove.
 func afPaneLaunch(command string) string {
@@ -112,7 +113,14 @@ func startHeldPaneMarked(t *testing.T, name, command string, hookOverride []stri
 	program := "exec sh " + shellquote.Quote(script)
 	args := []string{"new-session", "-d", "-s", name}
 	if mark {
-		args = append(args, "-e", EnvMarkerSession+"="+name)
+		// The marker set a real af launch stamps (sessionEnvFlags): the
+		// name, this launch's generation and this af home — the not-reaped
+		// arm's proof needs all three to accept a live pid as this launch's
+		// own pane root.
+		args = append(args,
+			"-e", EnvMarkerSession+"="+name,
+			"-e", EnvMarkerGeneration+"=af-test-gen",
+			"-e", EnvMarkerHome+"="+fixtureAFHome(t))
 	}
 	args = append(args, afPaneLaunch(program),
 		";", "set-option", "-w", "-t", ExactTarget(name), "remain-on-exit", "on")
@@ -130,6 +138,17 @@ func startHeldPaneMarked(t *testing.T, name, command string, hookOverride []stri
 		return err == nil && strings.TrimSpace(string(out)) == "1"
 	}, 5*time.Second, 20*time.Millisecond, "the pane never died")
 	return program
+}
+
+// fixtureAFHome is the AF_HOME a marked fixture's session env stamps: this
+// test run's own af home, so the marker classifies homeSame against the
+// home afHomeDir resolves here — the same value sessionEnvFlags stamps on
+// a real launch.
+func fixtureAFHome(t *testing.T) string {
+	t.Helper()
+	home, err := afHomeDir()
+	require.NoError(t, err)
+	return home
 }
 
 // probeHeldExit probes a held dead pane once and requires its exit status. One

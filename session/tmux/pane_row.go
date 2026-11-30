@@ -34,19 +34,31 @@ const paneFieldSeparator = "|"
 // existed (R5). Every site that needs the socket reads it once, as a single
 // value, corroborated to the answering server pid (serverSocketPID).
 //
-// The last field is the answering SERVER's version — the same evidence
+// The version field is the answering SERVER's version — the same evidence
 // paneExitFormat already reads for the nudge log line. It is what lets an
 // unreaped held-dead-pane row tell "tmux still holds the pid" (≥3.3 reports
 // pane_dead_signal/pane_dead_time, so a missing answer means the root is
 // still tmux's child) from "the row cannot prove that" (<3.3, where a signal
 // death reports identically): the launch marker is needed only for the
 // second kind (#7988).
+//
+// The last field is the session environment's own AF_SESSION_GEN — the
+// launch generation sessionEnvFlags stamped into new-session -e. af mints
+// it once per launch and never rewrites it (the only post-launch
+// set-environment writes are the account-boundary names), so the value the
+// answering server reports here IS this launch's record. That is what lets
+// a marker-matched live pid tell "stamped by this launch" from "stamped by a
+// same-titled session another AF home launched" — the name marker is
+// reusable across homes, the generation is not (#8007). A session whose
+// environment names no generation — a pre-generation launch — answers an
+// empty field, which the marker proof reads as undecidable, never as a
+// match.
 const paneRowFormat = "#{pane_pid}" + paneFieldSeparator + "#{pane_dead}" + paneFieldSeparator +
 	"#{pane_dead_status}#{pane_dead_signal}#{pane_dead_time}" + paneFieldSeparator + "#{" + PanePidMarker + "}" +
 	paneFieldSeparator + "#{" + paneDeathsMarker + "}" + paneFieldSeparator + "#{pane_tty}" +
 	paneFieldSeparator + paneCommandMatchField +
 	paneFieldSeparator + "#{pid}" + paneFieldSeparator + "#{session_id}" +
-	paneFieldSeparator + "#{version}"
+	paneFieldSeparator + "#{version}" + paneFieldSeparator + "#{" + EnvMarkerGeneration + "}"
 
 // paneCommandMatchField asks the server — not the row — whether the pane's
 // recorded start command is still the exact command the stamp pinned: one
@@ -91,6 +103,13 @@ type paneRow struct {
 	deathFields bool
 	// server: the tmux server this pane's session belongs to.
 	server ServerIdentity
+	// generation: the session environment's AF_SESSION_GEN — the launch
+	// generation af stamped into new-session -e and never rewrites. It is
+	// the launch record a marker-matched live pid is proven against (#8007):
+	// the pid's own environment must carry the same value for the pid to be
+	// this launch's pane root. Empty where the session's environment names
+	// none — a pre-generation launch — which is undecidable, never a match.
+	generation string
 }
 
 func parsePaneRow(field string) (paneRow, error) {
@@ -148,6 +167,9 @@ func parsePaneRow(field string) (paneRow, error) {
 	row.server = parsePaneServerFields(parts)
 	if len(parts) > 9 {
 		row.deathFields = tmuxVersionAtLeast(strings.TrimSpace(parts[9]), 3, 3)
+	}
+	if len(parts) > 10 {
+		row.generation = strings.TrimSpace(parts[10])
 	}
 	return row, nil
 }
