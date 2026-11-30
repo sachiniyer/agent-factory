@@ -88,3 +88,87 @@ test("1914: clicking a filter checkbox keeps focus on the rebuilt checkbox", asy
   await page.keyboard.press("Escape");
   await expect(page.locator(".af-filter-menu")).toBeHidden();
 });
+
+// #8001: the menu's "Reset to default" footer button carries no key the focus
+// helper recognized, so a rebuild while it held focus dropped document.activeElement
+// to <body> with the menu still open and Escape (bound on filterWrap) unreachable.
+// Keying the reset (data-kind="reset") and hardening the helper's keyless branch
+// hands focus to the filter button fallback instead. This is the gap that let the
+// #1914 helper ship: every existing spec exercised a keyed checkbox, never the
+// keyless footer button. Two triggers — a keyboard Enter that calls
+// resetStatusFilter (synchronous rebuild in the same call stack) and a live
+// session.updated that changes per-kind counts while Reset is merely focused.
+test("8001: keyboard-activating Reset hands focus to the funnel, not <body>", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto("/");
+  await page.locator("#app[data-af-resync-settled]").waitFor();
+
+  const funnel = page.locator(".af-rail-filter");
+  await funnel.click();
+  await expect(page.locator(".af-filter-menu")).toBeVisible();
+  // Narrow the filter (toggle Working OFF) so Reset is ENABLED and focusable.
+  const working = page.locator('.af-filter-item[data-kind="working"]');
+  await working.click();
+  await expect(working).toHaveAttribute("aria-checked", "false");
+  const reset = page.locator(".af-filter-reset");
+  await expect(reset).toBeEnabled();
+  // Focus Reset and activate it by keyboard. resetStatusFilter rebuilds the menu
+  // synchronously in the same call stack while the old reset button is focused.
+  await reset.focus();
+  await expect(reset).toBeFocused();
+  await page.keyboard.press("Enter");
+  // The menu stays open: the reset click stopPropagation and resetStatusFilter
+  // never closes it.
+  await expect(page.locator(".af-filter-menu")).toBeVisible();
+  // Focus landed on the funnel fallback — NOT <body>.
+  await expect(page.locator("body")).not.toBeFocused();
+  await expect(funnel, "focus hands to the funnel after a reset-keyboard rebuild").toBeFocused();
+  // Escape still closes the menu: pre-fix, focus stranded on <body> never reached
+  // the filterWrap keydown handler, so the menu was undismissable by keyboard.
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".af-filter-menu"), "Escape dismisses the menu").toBeHidden();
+  await expect(funnel).toBeFocused();
+  // The filter is back to the default after a reset, so Reset is disabled again.
+  await expect(page.locator(".af-filter-reset")).toBeDisabled();
+});
+
+test("8001: a live refresh while Reset holds focus hands focus to the funnel, not <body>", async ({ page, request }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const snapshot = await (await request.post("/v1/Snapshot", { data: {} })).json();
+  const session = snapshot.data.instances.find((s: { title: string }) =>
+    s.title === (process.env.AF_WEB_SESSION_A ?? "probe-a"));
+  expect(session?.id).toBeTruthy();
+  let events!: WebSocketRoute;
+  await page.routeWebSocket("**/v1/events*", socket => { events = socket; });
+  await page.goto(`/#/session/${encodeURIComponent(session.id)}`);
+  await page.locator("#app[data-af-resync-settled]").waitFor();
+
+  const funnel = page.locator(".af-rail-filter");
+  await funnel.click();
+  await expect(page.locator(".af-filter-menu")).toBeVisible();
+  // Narrow the filter (toggle Working OFF) so Reset is ENABLED and focusable.
+  const working = page.locator('.af-filter-item[data-kind="working"]');
+  await working.click();
+  await expect(working).toHaveAttribute("aria-checked", "false");
+  const reset = page.locator(".af-filter-reset");
+  await expect(reset).toBeEnabled();
+  await reset.focus();
+  await expect(reset).toBeFocused();
+  // Mark the focused reset so the barrier below proves the menu was rebuilt.
+  await reset.evaluate(el => { el.dataset.af8001Stale = ""; });
+
+  // Flip the session from Running (liveness 1) to Dead (liveness 4): the working
+  // count drops and the broken count rises, so the filter signature changes and
+  // renderFilterMenu rebuilds the menu in place while the reset button holds focus.
+  const updated = { ...session, liveness: 4 };
+  events.send(JSON.stringify({ type: "session.updated", data: updated }));
+  // The rebuild replaced the focused reset button — the stale marker is gone.
+  await expect(page.locator("[data-af8001-stale]"), "the refresh replaced the focused reset button").toHaveCount(0);
+  // Focus landed on the funnel fallback — NOT <body>.
+  await expect(page.locator("body")).not.toBeFocused();
+  await expect(funnel, "focus hands to the funnel after a reset-focused rebuild").toBeFocused();
+  // Escape still closes the menu.
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".af-filter-menu")).toBeHidden();
+  await expect(funnel).toBeFocused();
+});

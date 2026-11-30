@@ -2225,6 +2225,12 @@ export class AppShell {
       children.push(this.filterItem(kind, state.statusFilter[kind], counts[kind]));
     }
     const reset = h("button", { type: "button", class: "af-ghost af-filter-reset" }, "Reset to default");
+    // Keyed, like the checkboxes and the project menu's footer buttons, so an
+    // in-place rebuild while this button holds focus hands focus to the filter
+    // button fallback instead of dropping it to <body>: without a key the focus
+    // helper conflated "focus is on a keyless in-menu child" with "focus is
+    // elsewhere" and returned early after replaceChildren (#1914/#8001).
+    reset.dataset.kind = "reset";
     reset.disabled = !narrowed;
     reset.addEventListener("click", (e) => {
       e.stopPropagation();
