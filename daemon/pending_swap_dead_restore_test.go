@@ -189,3 +189,135 @@ func TestConfirmHandoffDelivery_DeadSwapRowRetiresDeliveryOnly(t *testing.T) {
 	require.Equal(t, session.LiveLost, inst.GetLiveness(),
 		"--delivered may not repaint the recorded death")
 }
+
+// TestResumeFromLimit_DeadOriginSwapNoticeFailurePersistsLost pins the
+// strand-guard's durability (#8022 review): an automatic committed swap
+// retried from a recorded death whose respawn succeeds but whose notice send
+// fails must persist the restored Lost — the respawn arm already wrote
+// LiveRunning, so an in-memory-only restore reloads as Running+pending after
+// a restart, the exact strand the guard removes.
+func TestResumeFromLimit_DeadOriginSwapNoticeFailurePersistsLost(t *testing.T) {
+	manager, repoID, inst, backend := deadCommittedSwapFixture(t)
+	key := daemonInstanceKey(repoID, inst.Title)
+	backend.mu.Lock()
+	backend.sendPromptErr = errors.New("notice send failed")
+	backend.mu.Unlock()
+
+	swap := committedAccountSwap(inst)
+	require.NotNil(t, swap)
+
+	unlock := manager.lockTarget(repoID, inst.Title)
+	defer unlock()
+	opLock := manager.opLockFor(key)
+	opLock.Lock()
+	defer opLock.Unlock()
+	outcome, _, err := manager.resumeFromLimitLockedOutcome(repoID, key, inst, inst.Title, swap, false)
+	require.Error(t, err, "a failed notice delivery must surface")
+	require.Equal(t, resumeNotPerformed, outcome)
+
+	_, respawns, _ := backend.snapshot()
+	require.Equal(t, 2, respawns, "the dead row's retry respawned before its notice failed")
+	require.Equal(t, session.LiveLost, inst.GetLiveness(),
+		"the strand-guard restores the recorded death on a post-respawn failure")
+	if _, to, pending := inst.PendingAccountSwap(); !pending || to != "work" {
+		t.Fatalf("failed retry must retain the committed obligation, got (%q,%v)", to, pending)
+	}
+	saved := persistedInstanceByTitle(t, repoID, inst.Title)
+	require.Equal(t, session.LiveLost, saved.Liveness,
+		"the restored death must be durable before the fence drops — else restart reloads Running+pending, the strand this guard removes")
+	require.NotNil(t, saved.PendingAccountSwap,
+		"the committed obligation must survive on disk too")
+}
+
+// TestResumeFromLimit_DeadOriginSwapProbeAliveSettlesRunning pins the
+// already-live arm (#8022 review): a dead-origin automatic retry whose probe
+// answers alive runs no respawn, so restorePendingLiveness never settles —
+// after the notice delivers, the row must publish the live answer both the
+// probe and the delivery proved, not persist a dead row with its pending
+// swap already cleared.
+func TestResumeFromLimit_DeadOriginSwapProbeAliveSettlesRunning(t *testing.T) {
+	manager, repoID, inst, backend := deadCommittedSwapFixture(t)
+	key := daemonInstanceKey(repoID, inst.Title)
+	// The recorded death lied — the runtime answers alive.
+	backend.mu.Lock()
+	backend.alive = true
+	backend.mu.Unlock()
+
+	swap := committedAccountSwap(inst)
+	require.NotNil(t, swap)
+
+	unlock := manager.lockTarget(repoID, inst.Title)
+	defer unlock()
+	opLock := manager.opLockFor(key)
+	opLock.Lock()
+	defer opLock.Unlock()
+	outcome, _, err := manager.resumeFromLimitLockedOutcome(repoID, key, inst, inst.Title, swap, false)
+	require.NoError(t, err)
+	require.Equal(t, resumePerformed, outcome)
+
+	_, respawns, prompts := backend.snapshot()
+	require.Equal(t, 1, respawns, "a probe-alive retry delivers without respawning")
+	require.Len(t, prompts, 1, "the committed swap's notice delivered exactly once")
+	if _, _, pending := inst.PendingAccountSwap(); pending {
+		t.Fatal("successful delivery retained the pending swap")
+	}
+	require.Equal(t, session.LiveRunning, inst.GetLiveness(),
+		"a delivered dead-origin retry publishes the live answer, not the stale recorded death")
+	require.Equal(t, session.LiveRunning, persistedInstanceByTitle(t, repoID, inst.Title).Liveness,
+		"the settled live answer must be durable")
+}
+
+// TestRestoreSession_StartupUnknownDeadRowProbe pins the explicit recovery
+// door (#8022 review): after --delivered retires a dead row's pending swap
+// under the startup-unknown marker, restore is the inspection the marker
+// waits for — a probe-alive answer resolves the marker and heals the row,
+// while any other answer refuses honestly and leaves kill as the exit.
+func TestRestoreSession_StartupUnknownDeadRowProbe(t *testing.T) {
+	t.Run("probe alive heals", func(t *testing.T) {
+		manager, repoID, inst, backend := deadCommittedSwapFixture(t)
+		inst.MarkStartupStateUnknown()
+		// Retire the delivery obligation the way --delivered does on a dead row.
+		performed, err := manager.confirmHandoffDelivery(ConfirmHandoffDeliveryRequest{
+			Title: inst.Title, RepoID: repoID, ID: inst.ID,
+		})
+		require.NoError(t, err)
+		require.True(t, performed)
+		// The runtime answers after all — the recorded death and the marker
+		// both stood only for want of a probe.
+		backend.mu.Lock()
+		backend.alive = true
+		backend.mu.Unlock()
+
+		_, _, err = manager.RestoreSession(RestoreSessionRequest{
+			Title: inst.Title, RepoID: repoID, ID: inst.ID,
+		})
+		require.NoError(t, err)
+		require.False(t, inst.StartupStateUnknown(),
+			"a live probe answer is the proof the marker waits for")
+		require.Equal(t, session.LiveRunning, inst.GetLiveness(),
+			"the probe-backed restore heals the recorded death")
+		saved := persistedInstanceByTitle(t, repoID, inst.Title)
+		require.Equal(t, session.LiveRunning, saved.Liveness)
+		require.False(t, saved.StartupStateUnknown)
+	})
+
+	t.Run("probe absent refuses honestly", func(t *testing.T) {
+		manager, repoID, inst, _ := deadCommittedSwapFixture(t)
+		inst.MarkStartupStateUnknown()
+		performed, err := manager.confirmHandoffDelivery(ConfirmHandoffDeliveryRequest{
+			Title: inst.Title, RepoID: repoID, ID: inst.ID,
+		})
+		require.NoError(t, err)
+		require.True(t, performed)
+
+		_, _, err = manager.RestoreSession(RestoreSessionRequest{
+			Title: inst.Title, RepoID: repoID, ID: inst.ID,
+		})
+		require.Error(t, err, "silence under the recorded name cannot prove the runtime is gone")
+		require.Contains(t, err.Error(), "inspect",
+			"the refusal names the inspection the marker waits for")
+		require.True(t, inst.StartupStateUnknown(),
+			"the marker stands while no proof exists")
+		require.Equal(t, session.LiveLost, inst.GetLiveness())
+	})
+}

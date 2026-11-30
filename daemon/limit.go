@@ -371,7 +371,7 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 	// OpRespawning is still held — RestoreLivenessUnderResumeFence refuses
 	// otherwise (#8022 N2: the strand-guard's own comment explains the shape).
 	defer func() {
-		m.unstrandDeadOriginSwapRetry(instance, requestedTitle, accountSwap, originalLiveness, resultErr)
+		m.unstrandDeadOriginSwapRetry(repoID, key, instance, requestedTitle, accountSwap, originalLiveness, resultErr)
 	}()
 
 	forceRespawn := false
@@ -953,6 +953,16 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 	if manual {
 		// Successful delivery starts work even if the outgoing agent was idle.
 		// Keep original liveness only on the failure paths above.
+		_ = instance.Transition(session.ObserveLiveness(session.LiveRunning))
+	} else if accountSwap != nil &&
+		(originalLiveness == session.LiveLost || originalLiveness == session.LiveDead) &&
+		instance.GetLiveness() == originalLiveness {
+		// A committed automatic swap retried from a recorded death on the
+		// probe-alive arm never ran a respawn, so restorePendingLiveness never
+		// settled the answer its probe and this delivery both proved — and
+		// ClearLimitReachedSent above no-ops on Lost/Dead. Publishing the
+		// recorded death here would persist a dead row with its pending swap
+		// already cleared: kill-only until a later poll repairs it.
 		_ = instance.Transition(session.ObserveLiveness(session.LiveRunning))
 	}
 	// Lower the fence HERE, before the completion payload is built (#3004 review).

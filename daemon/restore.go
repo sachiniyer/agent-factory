@@ -345,7 +345,44 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 	view := instance.LifecycleView()
 	afterRestoreLivenessSnapshot()
 	if err := view.ValidateRuntimeAction(session.RuntimeActionRestoreLostOrDead); err != nil {
-		return "", fmt.Errorf("cannot restore: %w", err)
+		if !view.StartupStateUnknown || view.UserKilled {
+			return "", fmt.Errorf("cannot restore: %w", err)
+		}
+		// The startup-unknown refusal is the one this verb may still overrule.
+		// The marker suppresses AUTOMATIC recovery because a probe under the
+		// recorded spelling cannot prove the runtime absent (#2207) — and an
+		// explicit restore is the inspection the marker exists to wait for, so
+		// its operator-budget probe is the proof: a live answer re-establishes
+		// the binding — resolve the marker and heal the row in place. Any other
+		// answer leaves kill as the honest exit: silence under the recorded
+		// name does not prove the runtime is gone under its true one.
+		//
+		// This is also the door a Lost/Dead row keeps when --delivered retires
+		// its pending swap under this marker (#8022 review): the committed
+		// retry dies with the record, so this probe-backed heal is the
+		// recovery that remains — explicit, and never an automatic loop's.
+		if probe := probeLivenessForOperator(instance, instance.AgentServer()); probe != probeAlive {
+			return "", fmt.Errorf(
+				"cannot restore session %q: its startup state was never proven and its recorded binding did not answer alive — the runtime may still exist under a name af cannot address; inspect its workspace and runtime before explicitly removing it",
+				title)
+		}
+		m.info().Printf("restore of %q: its startup state was unproven, but the recorded binding answers as alive — resolving the marker and clearing the recorded death", title)
+		instance.ResolveStartupState()
+		_ = instance.Transition(session.ObserveLiveness(session.LiveRunning))
+		instance.ClearLostRestoreFailure()
+		instance.ClearLostRestoreWait()
+		// The probe answered: transport evidence, so the outage flag retires too.
+		instance.ClearUnreachable()
+		stateKey := stableSessionKey(repoID, instance)
+		m.clearRemoteLoss(stateKey)
+		m.clearLostRestoreEpisode(stateKey)
+		if settleErr := m.persistSettlement(repoID, key, instance); settleErr != nil {
+			failure := fmt.Errorf(
+				"session %q was confirmed alive, but its healed state could not be written to disk: %w",
+				title, settleErr)
+			return restoredArchiveResult(instance, instance.GetWorktreePath(), failure)
+		}
+		return restoredArchiveResult(instance, instance.GetWorktreePath())
 	}
 	switch view.Liveness {
 	case session.LiveLost:

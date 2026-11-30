@@ -198,8 +198,14 @@ func ambiguousSwapNoticeVerdict(status session.PromptDeliveryStatus) bool {
 // shape its scheduled retry already admits — and this is a no-op whenever the
 // swap retired (successful delivery) or the wall/death shape another arm
 // already wrote stands.
+//
+// The restore must be DURABLE before the resume fence drops: the respawn arm
+// already persisted LiveRunning (and a failed-verdict arm may persist again
+// on its way out), so an in-memory-only correction is overwritten — a restart
+// would reload Running with a pending swap the scheduler cannot re-admit,
+// which is the stranded shape this guard exists to remove.
 func (m *Manager) unstrandDeadOriginSwapRetry(
-	instance *session.Instance, requestedTitle string,
+	repoID, key string, instance *session.Instance, requestedTitle string,
 	accountSwap *autoAccountSwap, originalLiveness session.Liveness, resultErr error,
 ) {
 	if resultErr == nil || accountSwap == nil || accountSwap.manual ||
@@ -214,6 +220,10 @@ func (m *Manager) unstrandDeadOriginSwapRetry(
 	}
 	if err := instance.RestoreLivenessUnderResumeFence(originalLiveness); err != nil {
 		m.warn().Printf("account-swap recovery for %q could not restore its recorded death: %v", requestedTitle, err)
+		return
+	}
+	if err := m.persistSettlement(repoID, key, instance); err != nil {
+		m.warn().Printf("account-swap recovery for %q restored its recorded death but could not persist it: %v", requestedTitle, err)
 	}
 }
 
