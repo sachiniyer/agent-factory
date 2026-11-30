@@ -110,7 +110,7 @@ func runBoundedWorktreeGit(repoRoot string, combined bool, args ...string) ([]by
 	// (e.g. German "Validierung fehlgeschlagen ..."), the gate's match silently
 	// fails, and the #726 corrupted-.git-pointer deletion allowance is disabled —
 	// stranding both the session record and the worktree directory (#2531).
-	cmd.Env = append(repositoryPathEnvironment(os.Environ()), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
+	cmd.Env = worktreeGitEnvironment(repoRoot)
 	// Own process group, so the deadline tears down git AND anything it spawned.
 	// exec.CommandContext's default Cancel SIGKILLs only the direct child, which on
 	// a stalled unlink leaves the work still running against the dead mount.
@@ -150,6 +150,26 @@ func runBoundedWorktreeGit(repoRoot string, combined bool, args ...string) ([]by
 		return out, fmt.Errorf("git %s failed: %s (%w)", strings.Join(args, " "), detail, err)
 	}
 	return out, err
+}
+
+// worktreeGitEnvironment builds the environment for a path-scoped git call:
+// the sanitized ambient environment plus the prompt and C-locale pins. When
+// <repoRoot>/.git cannot be positively stat'd — a bare origin has no .git
+// child, and a de-git'd root is the same shape — GIT_DIR is pinned to the
+// absolute repoRoot so `-C`'s discovery cannot walk upward and let the command
+// answer for — or worse, delete — an enclosing repository's worktree (#8003;
+// the pin DeleteLocalBranch's bare layout needs, #5136). A bare origin then
+// answers for itself under the pin; a de-git'd root fails "not a git
+// repository" everywhere downstream. A failed stat that is not ENOENT pins
+// too: an uninspectable anchor is not a license to discover a different repo.
+func worktreeGitEnvironment(repoRoot string) []string {
+	env := append(repositoryPathEnvironment(os.Environ()), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
+	if _, err := BoundedStat(filepath.Join(repoRoot, ".git")); err != nil {
+		if abs, absErr := filepath.Abs(repoRoot); absErr == nil {
+			env = append(env, "GIT_DIR="+abs)
+		}
+	}
+	return env
 }
 
 // waitAbandonGrace is how long past the command's own deadline af waits for the

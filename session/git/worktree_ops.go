@@ -650,7 +650,7 @@ func (r *cleanupRun) registered() (yes bool, ok bool) {
 	// backpointer proof and returns nil only for a genuine deregistration; any
 	// other outcome latches r.unknown so the directory, the prunable
 	// registration, the branch and the session record all survive.
-	if missErr := distinguishListingMiss(output, r.g.worktreePath, r.g.repoPath); missErr != nil {
+	if missErr := distinguishListingMiss(output, r.g.worktreePath, r.g.repoPath, true); missErr != nil {
 		r.unknown = true
 		r.errs = append(r.errs, missErr)
 		return false, false

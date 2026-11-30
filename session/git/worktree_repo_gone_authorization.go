@@ -855,7 +855,16 @@ func requireWorktreesLeafGitdir(pointerPath, target string) (string, error) {
 // resolveRepoMetadataRoot returns the origin's actual git metadata directory:
 // `<repoPath>/.git` when that is a directory, or the target of its gitdir
 // redirect for a `git init --separate-git-dir` layout (#3278 review) — the
-// repo is present in the callers' mode, so the redirect is readable.
+// repo is present in the callers' mode, so the redirect is readable — or
+// repoPath itself when the bare layout proves itself.
+//
+// Only a POSITIVELY identified root is returned (#8003): every failure to
+// locate or inspect the metadata — an absent `.git` with a bare layout that
+// cannot verify, a stat that could not answer, an unreadable redirect — is
+// errMetadataRootUnidentified, whatever error it wraps. The listing-miss
+// arbitration used to read the raw ENOENT of a bare root whose metadata could
+// not be inspected as a proven deregistration; a failure here is unknown, and
+// only a positively identified root can yield absence.
 func resolveRepoMetadataRoot(repoPath string) (string, error) {
 	dotGit := filepath.Join(repoPath, ".git")
 	// A `.git` symlink — to the metadata directory OR to a gitdir redirect
@@ -871,26 +880,34 @@ func resolveRepoMetadataRoot(repoPath string) (string, error) {
 	}
 	info, err := os.Stat(resolved)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) && bareMetadataDirectory(repoPath) {
-			return repoPath, nil
+		if errors.Is(err, os.ErrNotExist) {
+			// No `.git` child: the only layout that can still identify a
+			// metadata root at repoPath is the bare one — and it must prove
+			// itself. bareMetadataLayout's determinate answers both fail the
+			// identification (not bare is not "no root": it is "the root could
+			// not be found"), and its failed observations cannot answer at all.
+			bare, bareErr := bareMetadataLayout(repoPath, os.Stat)
+			switch {
+			case bareErr != nil:
+				return "", metadataRootUnidentified(
+					fmt.Sprintf("the origin has no .git at %s and its bare layout could not be inspected", repoPath),
+					bareErr)
+			case bare:
+				return repoPath, nil
+			}
 		}
-		return "", fmt.Errorf("origin metadata %s could not be inspected: %w", resolved, err)
+		return "", metadataRootUnidentified(
+			fmt.Sprintf("origin metadata %s could not be inspected", resolved), err)
 	}
 	if info.IsDir() {
 		return resolved, nil
 	}
-	return readGitdirPointerFile("origin metadata redirect", resolved, repoPath)
-}
-
-// bareMetadataDirectory recognizes the direct metadata layout produced by a
-// bare clone. The caller has already established that repoPath is the live Git
-// origin; this structural check keeps resolveRepoMetadataRoot from accepting an
-// arbitrary directory merely because it lacks a .git child. Its callers run it
-// inside a bounded worker, and any failed observation reads as "not bare",
-// which resolveRepoMetadataRoot then reports as an error, never as absence.
-func bareMetadataDirectory(repoPath string) bool {
-	bare, _ := bareMetadataLayout(repoPath, os.Stat)
-	return bare
+	target, err := readGitdirPointerFile("origin metadata redirect", resolved, repoPath)
+	if err != nil {
+		return "", metadataRootUnidentified(
+			fmt.Sprintf("origin metadata redirect %s could not be read", resolved), err)
+	}
+	return target, nil
 }
 
 // bareMetadataLayout is the structural bare-layout check over a caller-chosen
@@ -902,10 +919,9 @@ func bareMetadataDirectory(repoPath string) bool {
 //     is a failed probe and is returned as an error, never "not bare": a
 //     caller that reads "not bare" as determinate absence (localBranchExists,
 //     the gate of DeleteLocalBranch) must not fabricate absence from an
-//     observation that proved nothing (#3243). bareMetadataDirectory discards
-//     the error for its caller (resolveRepoMetadataRoot), which already
-//     reports a non-ENOENT stat of `.git` as an inspection error and is
-//     unaffected by the distinction.
+//     observation that proved nothing (#3243). resolveRepoMetadataRoot takes
+//     the error as a failed identification: "not bare" there is not absence —
+//     it is "the root could not be positively identified" (#8003).
 func bareMetadataLayout(repoPath string, stat func(string) (os.FileInfo, error)) (bool, error) {
 	for _, entry := range []struct {
 		name string
