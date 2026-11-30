@@ -387,6 +387,20 @@ func proveOccupantRegistrationGone(worktreePath string) error {
 				return struct{}{}, nil
 			}
 		})
+	if err != nil && !errors.Is(err, ErrWorktreeStillRegistered) {
+		// The bounded op's own deadline — a stalled filesystem — escaped every
+		// inner wrapper. The registration is still unknown, so the refusal must
+		// stay sentinel-classified or reset would drop the record on an answer
+		// nobody got (the same rule worktreeStalledError applies to a stalled
+		// `git worktree remove`, #2531).
+		return fmt.Errorf(
+			"%w: the occupant registration check under %s could not complete, so a live "+
+				"registration cannot be ruled out and the recorded root's \"not a git repository\" "+
+				"verdict authorizes nothing: %w — check the filesystem the worktree lives on (a "+
+				"hung network mount, a stuck process) and re-run `af reset`; the directory, the "+
+				"registration and the session record are left in place",
+			ErrWorktreeStillRegistered, worktreePath, err)
+	}
 	return err
 }
 

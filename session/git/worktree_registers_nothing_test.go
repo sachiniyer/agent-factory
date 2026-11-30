@@ -1,11 +1,13 @@
 package git
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -304,6 +306,25 @@ func TestRemoveWorktreeDir_GoneOccupantLeafStillAdmits(t *testing.T) {
 	require.NoError(t, err, "a leaf proven gone is a registration that cannot exist")
 	assert.True(t, removed, "the orphaned directory is removed")
 	assert.NoDirExists(t, worktreePath)
+}
+
+// TestProveOccupantRegistrationGone_StalledCheckKeepsTheSentinel pins the
+// Codex finding on 1067567b9: when the bounded filesystem op itself cannot
+// answer — a stalled mount, a spent budget — its error escapes the inner
+// wrappers. The registration is still unknown, so the refusal must stay
+// classified ErrWorktreeStillRegistered or reset would drop the session
+// record on an answer nobody got (worktreeStalledError's rule for a stalled
+// `git worktree remove`, #2531).
+func TestProveOccupantRegistrationGone_StalledCheckKeepsTheSentinel(t *testing.T) {
+	clear := SetOperationBudget(time.Now().Add(-time.Second)) // already spent
+	defer clear()
+
+	err := proveOccupantRegistrationGone(filepath.Join(t.TempDir(), "wt"))
+
+	require.ErrorIs(t, err, ErrWorktreeStillRegistered,
+		"a check that could not run leaves the registration unknown — the sentinel keeps the record")
+	require.ErrorIs(t, err, context.DeadlineExceeded,
+		"the deadline cause must survive the wrap")
 }
 
 // TestRemoveWorktreeDir_NonRefShapedHeadAdmits is item A's one newly admitted
