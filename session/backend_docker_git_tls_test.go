@@ -251,11 +251,11 @@ func TestForwardedGitCAPathStaysOnlyEnvRoot(t *testing.T) {
 		spec:             ProvisionSpec{SessionEnvPassthrough: []string{"GIT_SSL_CAPATH"}},
 	}
 	got := p.trustPathUnpinnedScript("git fetch origin")
-	require.NotContains(t, got, "unset GIT_SSL_CAPATH",
-		"the forwarded CA dir is the operator's claim — it must survive")
+	require.Contains(t, got, `"GIT_SSL_CAPATH=$GIT_SSL_CAPATH"`,
+		"the forwarded CA dir is the operator's claim — it must pass the wall")
 	for _, name := range []string{"GIT_SSL_CAINFO", "GIT_PROXY_SSL_CAINFO"} {
-		require.Contains(t, got, "unset "+name,
-			"an unforwarded env CA file must be unset so the forwarded dir is git's only env root")
+		require.NotContains(t, got, name,
+			"an unforwarded env CA file must be absent so the forwarded dir is git's only env root")
 	}
 }
 
@@ -274,27 +274,27 @@ func TestForwardedGitConfigCARouteStaysOnlyRoot(t *testing.T) {
 		}},
 	}
 	got := p.trustPathUnpinnedScript("git fetch origin")
-	require.NotContains(t, got, "unset GIT_CONFIG_COUNT",
-		"the operator's forwarded count must reach af's git")
+	require.Contains(t, got, `"GIT_CONFIG_COUNT=$GIT_CONFIG_COUNT"`,
+		"the operator's forwarded count must pass the wall to af's git")
 	for _, name := range sessionenv.TrustStripNames() {
-		require.Contains(t, got, "unset "+name,
-			"every env CA route must be unset so the config-route CA is git's only root")
+		require.NotContains(t, got, " "+name+"=",
+			"every env CA route must be absent so the config-route CA is git's only root")
 	}
-	require.Contains(t, got, "export GIT_CONFIG_NOSYSTEM=1",
+	require.Contains(t, got, "GIT_CONFIG_NOSYSTEM=1",
 		"the af-owned global still applies — an env-config forward does not claim the file route")
 }
 
-// A forwarded git TLS name claims it outright — no unset may stand between
-// the operator's value and git at the preamble.
+// A forwarded git TLS name claims it outright — it must pass the env -i
+// wall between the operator's value and af's git.
 func TestForwardedGitTLSNameExemptsAllGuards(t *testing.T) {
 	t.Setenv("GIT_SSL_CAINFO", "/operator/ca.pem")
 	p := &dockerProvisioner{
 		credentialMounts: []string{"mount"},
 		spec:             ProvisionSpec{SessionEnvPassthrough: []string{"GIT_SSL_CAINFO"}},
 	}
-	require.NotContains(t,
-		p.trustPathUnpinnedScript("true"), "unset GIT_SSL_CAINFO",
-		"a forwarded GIT_SSL_CAINFO must survive the preamble verbatim")
+	require.Contains(t,
+		p.trustPathUnpinnedScript("true"), `"GIT_SSL_CAINFO=$GIT_SSL_CAINFO"`,
+		"a forwarded GIT_SSL_CAINFO must pass the env -i wall verbatim")
 	pinned := credentialMountPinnedNames("opencode", []string{"GIT_SSL_CAINFO"})
 	require.NotContains(t, pinned, "GIT_SSL_CAINFO",
 		"a forwarded GIT_SSL_CAINFO must leave the pin set")
@@ -388,10 +388,10 @@ func TestXdgClaimOnCredentialMountKeepsAfGitGlobal(t *testing.T) {
 	require.True(t, afGitConfigActive(claimed))
 
 	got := p.trustPathUnpinnedScript("true")
-	require.Contains(t, got, "export GIT_CONFIG_GLOBAL='/root/.af-gitconfig'",
+	require.Contains(t, got, "GIT_CONFIG_GLOBAL='/root/.af-gitconfig'",
 		"af's own file stays the global — the claim cannot redirect it")
-	require.Contains(t, got, "unset XDG_CONFIG_HOME",
-		"the undeliverable name is unset like every unclaimed route name")
+	require.NotContains(t, got, "XDG_CONFIG_HOME",
+		"the undeliverable name is absent from the allowlist like every unclaimed route name")
 	require.NotContains(t, got, "git/config",
 		"the XDG redirect must never point at the image-controlled home")
 
@@ -434,7 +434,7 @@ func TestAfGitForwardedMarkerCarriesBareNames(t *testing.T) {
 func TestProvisionCloneScriptSuppressesImageTemplate(t *testing.T) {
 	var clone string
 	for _, script := range provisionDockerCapturingExecs(t, tmux.ProgramGemini, nil) {
-		if strings.Contains(script, " git ") && strings.Contains(script, " clone ") {
+		if strings.Contains(script, "'git ") && strings.Contains(script, " clone ") {
 			clone = script
 		}
 	}
@@ -460,9 +460,9 @@ func TestProvisionTrustWritesBothGitconfigs(t *testing.T) {
 		"a claimed global's directory may be absent in the container — create it before writing")
 	require.Contains(t, trust, `--file "$GIT_CONFIG_GLOBAL"`,
 		"af's effective global must get the safe.directory mark under the lockdown")
-	require.Contains(t, trust, "export GIT_CONFIG_GLOBAL='/root/.af-gitconfig'",
+	require.Contains(t, trust, "GIT_CONFIG_GLOBAL='/root/.af-gitconfig'",
 		"with nothing claimed the preamble must resolve that global to af's file")
-	require.Contains(t, trust, "--file '/root/.gitconfig'",
+	require.Contains(t, trust, "/root/.gitconfig",
 		"the agent's own gitconfig must keep master's safe.directory mark (M3)")
 
 	// With GIT_CONFIG_GLOBAL claimed the agent's file is the operator's too
@@ -476,9 +476,11 @@ func TestProvisionTrustWritesBothGitconfigs(t *testing.T) {
 		}
 	}
 	require.NotEmpty(t, trust, "the safe.directory exec was not captured under a claimed global")
-	require.Contains(t, trust, `mkdir -p "$(dirname '/operator/global.gitconfig')"`,
+	require.Contains(t, trust, "dirname",
 		"the claimed agent global's directory must be created before writing")
-	require.Contains(t, trust, `--file '/operator/global.gitconfig' --add safe.directory "*" 2>/dev/null || true`,
+	require.Contains(t, trust, "/operator/global.gitconfig",
+		"the claimed agent global's path must be the write target")
+	require.Contains(t, trust, `--add safe.directory "*" 2>/dev/null || true`,
 		"a claimed global may be read-only or already marked — the write must be best-effort")
 }
 

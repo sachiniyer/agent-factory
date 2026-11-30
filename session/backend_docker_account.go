@@ -784,11 +784,11 @@ func (p *dockerProvisioner) sessionExecOptions() []string {
 
 // execSessionSh runs a `sh -c <script>` inside the container as the session
 // user — the provisioning steps that work on the account- or session-owned
-// home and workspace (trust, clone, git identity). The trust-path unset is
-// applied here too: a defined-empty SSL_CERT_FILE pin is a path an
-// OpenSSL-family stack in any of these children would load as zero roots,
-// and SSL_CERT_DIR is stripped alongside it as the defended sibling
-// (#7889).
+// home and workspace (trust, clone, git identity). The env -i allowlist is
+// applied here too: no image or repository env name reaches these children
+// unless af pinned it or the operator forwarded it (#8014 N6), and the
+// trust-path pair keeps its sibling-guarded ambient unset ahead of the
+// wall (#7889).
 func (p *dockerProvisioner) execSessionSh(timeout time.Duration, script string) ([]byte, error) {
 	args := []string{"exec"}
 	args = append(args, p.sessionExecOptions()...)

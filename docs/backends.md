@@ -377,10 +377,10 @@ user's real home and mounts it only if it exists, so:
       verification (git reads it by getenv, so `=0` disables too), an env
       `GIT_SSL_CAINFO` outranks a config-file CA the operator forwarded,
       and a resolved bundle widens a dir-only forward — so the only safe
-      spelling is absent. The provisioning preamble unsets each one an
-      image or `docker.run_args` could set, and every filtered hop simply
-      drops them — while a name the operator forwards with a host value
-      reaches git verbatim. The agent's own git in the pane keeps master's
+      spelling is absent. The provisioning preamble's `env -i` wall drops
+      each one an image or `docker.run_args` could set (below), and every
+      filtered hop simply drops them — while a name the operator forwards
+      with a host value reaches git verbatim. The agent's own git in the pane keeps master's
       pins and config writes (safe.directory, identity) unchanged — the
       lockdown scopes to af's own git only, and the residual there is
       #7528: af's credential helper is persisted into the clone's
@@ -407,35 +407,37 @@ user's real home and mounts it only if it exists, so:
       repo-written `sh` to intercept the agent-server launch. Commands
       *inside* those scripts (`git`, `cat`, `chmod`) resolve through the
       `PATH` re-asserted above — the image's own binaries. Each script also
-      opens by unsetting the session's trust names — the path-valued pins
-      (`SSL_CERT_FILE`, the measured name, and `SSL_CERT_DIR`, defended for
-      older rustls — see above) whose empty read must never reach a child,
-      and every git TLS/env name (git's real env set — see above)
-      no defined or resolved value is safe for — so no provisioning child
-      can inherit a defined-empty name an OpenSSL-family TLS stack would
-      load as zero roots, or an image's claim that turns verification off
-      for af's credentialed clone and fetch (#7889, #7891). The same
-      preamble unsets every env name that would let a repository value
-      choose which program, directory or proxy af's own git uses, or
-      name a file it creates (#8002, #8012 N2): `GIT_EXEC_PATH`, `GIT_DIR`,
+      re-execs itself under an ALLOWLISTED environment — `env -i` with only
+      the names af keeps — because provisioning execs inherit the raw
+      container env and a per-name denylist can never be complete (#8014
+      N6: git 2.43 release builds honor `GIT_TEST_FSMONITOR` as the
+      `core.fsmonitor` hook the moment they read the index, and the
+      `OPENSSL_*`/`SSLKEYLOGFILE`/`KRB5_*`/`CURL_HOME` names af's git loads
+      are library-read, outside git's own variable list). What survives
+      the wall: `PATH` and `HOME` verbatim; af's own pins — `LC_ALL`,
+      `GIT_TERMINAL_PROMPT`, the SSH-transport/askpass selector defaults
+      (`GIT_SSH`/`GIT_SSH_COMMAND` → `ssh`, `GIT_ASKPASS`/`SSH_ASKPASS` →
+      `/bin/false`, emitted only while the pair carries no operator claim
+      — a claimed member passes through and the unclaimed siblings are
+      simply absent, so no image value outranks the claim); and every
+      name the operator forwarded through `session_env_passthrough` with
+      a host value. Everything else is absent for af's children: the
+      program/directory/proxy selectors (`GIT_EXEC_PATH`, `GIT_DIR`,
       `GIT_COMMON_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`,
       `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`,
-      `GIT_QUARANTINE_PATH`, `GIT_PROXY_COMMAND`, every path-valued
-      `GIT_TRACE*`/`GIT_TRACE2*` sink (`GIT_TRACE`, `GIT_TRACE2`,
-      `GIT_TRACE_BARE`, `GIT_TRACE_CURL`, `GIT_TRACE_CURL_NO_DATA`,
-      `GIT_TRACE_FSMONITOR`, `GIT_TRACE_PACKFILE`, `GIT_TRACE_PACK_ACCESS`,
-      `GIT_TRACE_PACKET`, `GIT_TRACE_PERFORMANCE`, `GIT_TRACE_REFS`,
-      `GIT_TRACE_SETUP`, `GIT_TRACE_SHALLOW`,
-      `GIT_TRACE_WORKING_TREE_ENCODING`, `GIT_TRACE2_EVENT`,
-      `GIT_TRACE2_PERF`), and `GIT_REDIRECT_STDIN`/`GIT_REDIRECT_STDOUT`/
-      `GIT_REDIRECT_STDERR` — a repo `-e GIT_TRACE_PACKET=/af-account/x`
-      would otherwise plant a file as the owner of the account mount.
-      It also backstops the SSH-transport/askpass selector pairs
-      (`GIT_SSH`/`GIT_SSH_COMMAND` → `ssh`, `GIT_ASKPASS`/`SSH_ASKPASS`
-      → `/bin/false`) so an image ENV value can never be the program
-      af's clone or restore fetch execs — a member the operator
-      forwarded claims its pair and the unclaimed sibling is unset so
-      no image value outranks it. The scripts
+      `GIT_QUARANTINE_PATH`, `GIT_PROXY_COMMAND`), the file-write sinks
+      (every path-valued `GIT_TRACE*`/`GIT_TRACE2*` name and
+      `GIT_REDIRECT_STDIN`/`GIT_REDIRECT_STDOUT`/`GIT_REDIRECT_STDERR` —
+      a repo `-e GIT_TRACE_PACKET=/af-account/x` would otherwise plant a
+      file as the owner of the account mount), the whole `GIT_TEST_*`
+      class, the git TLS/env names no defined or resolved value is safe
+      for, the indexed `GIT_CONFIG_*` machinery, the image's proxy and
+      trust-root names, and the library-read family — all dropped
+      unless the operator forwards them. One consequence of the
+      mechanism's shape: an image `ENV` proxy (`ENV HTTPS_PROXY=…`) no
+      longer reaches af's provisioning git — only a
+      `session_env_passthrough` forward does; the agent's panes still
+      receive the image's environment verbatim. The scripts
       then point af's OWN git at config files af created and nothing
       else: `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL` at a file af
       creates fresh in the session home (only safe.directory written into
@@ -490,13 +492,15 @@ user's real home and mounts it only if it exists, so:
       `agentGitConfigFile` is never called and the original `--global`
       write runs against the empty path instead, with no warning).
       An operator-FORWARDED trust name is
-      not a pin and is never unset — the clone needs that CA to reach a
-      private-CA remote. The sibling exception to the SSL pair's unset is
-      the mirror of the one at the exec shim: beside a non-empty
-      (forwarded) sibling the pinned slot keeps its defined-empty claim,
-      because unset would restore the platform default and resolved would
-      add the image's roots — the empty slot is the only spelling that
-      contributes nothing to the operator's trust (#7889).
+      not a pin and always passes the wall — the clone needs that CA to
+      reach a private-CA remote. The SSL pair keeps its ambient
+      sibling-guarded unset BEFORE the wall for the same reason it exists
+      at the exec shim: beside a non-empty (forwarded) sibling the pinned
+      slot keeps its defined-empty claim, because unset would restore the
+      platform default and resolved would add the image's roots — the
+      empty slot is the only spelling that contributes nothing to the
+      operator's trust, and a defined survivor passes with its ambient
+      value (#7889).
       The container `sh -c` execs af runs WITHOUT this preamble are inert
       by content — each is an af-composed probe or bookkeeping script that
       spawns no TLS-reading child (#7895): the account and session-user

@@ -105,11 +105,11 @@ func (p *dockerProvisioner) cloneWorkspace() error {
 		hint := ""
 		if len(p.credentialMounts) > 0 || p.spec.Account.Dir != "" {
 			// A failure here most often means the clone needed a CA, a
-			// transport program, or git config the scoping withheld —
-			// name the env names af scopes (#8012 N5) and the one channel
+			// transport program, or git config the allowlist withheld —
+			// name what af's env carries (#8012 N5) and the one channel
 			// that actually delivers a value to af's git rather than
 			// leaving it to guess (#7891 R5).
-			hint = "; on a credential-carrying session af's own provisioning git runs with an af-owned environment — GIT_EXEC_PATH, GIT_DIR, GIT_COMMON_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY, GIT_ALTERNATE_OBJECT_DIRECTORIES, GIT_QUARANTINE_PATH and GIT_PROXY_COMMAND are unset, the file sinks GIT_TRACE, GIT_TRACE2, GIT_TRACE_BARE, GIT_TRACE_CURL, GIT_TRACE_CURL_NO_DATA, GIT_TRACE_FSMONITOR, GIT_TRACE_PACKFILE, GIT_TRACE_PACK_ACCESS, GIT_TRACE_PACKET, GIT_TRACE_PERFORMANCE, GIT_TRACE_REFS, GIT_TRACE_SETUP, GIT_TRACE_SHALLOW, GIT_TRACE_WORKING_TREE_ENCODING, GIT_TRACE2_EVENT, GIT_TRACE2_PERF, GIT_REDIRECT_STDIN, GIT_REDIRECT_STDOUT and GIT_REDIRECT_STDERR are unset, GIT_SSH/GIT_SSH_COMMAND are pinned to ssh and GIT_ASKPASS/SSH_ASKPASS to /bin/false, and TLS trust plus git config come only from af-created files — if the clone needs a custom CA, proxy, transport program, or git config, mount the file or socket with docker.run_args (-v) and forward the name through session_env_passthrough"
+			hint = "; on a credential-carrying session af's own provisioning git runs under an af-owned environment (env -i): only PATH, HOME, af's own pins LC_ALL, GIT_TERMINAL_PROMPT, GIT_CONFIG_NOSYSTEM and GIT_CONFIG_GLOBAL, the transport/askpass selectors GIT_SSH/GIT_SSH_COMMAND (pinned to ssh) and GIT_ASKPASS/SSH_ASKPASS (pinned to /bin/false), and the names forwarded through session_env_passthrough reach it — every other image or repository env name (GIT_DIR, GIT_EXEC_PATH, GIT_PROXY_COMMAND, the GIT_TRACE*/GIT_REDIRECT_* file sinks, GIT_TEST_*, HTTP(S)_PROXY, SSL_CERT_FILE/SSL_CERT_DIR, OPENSSL_* and the rest) is absent, and TLS trust plus git config come only from af-created files — if the clone needs a custom CA, proxy, transport program, or git config, mount the file or socket with docker.run_args (-v) and forward the name through session_env_passthrough"
 		}
 		return fmt.Errorf("backend=docker: cloning %q into the container failed (is git in the image, and the URL reachable from inside the container?%s): %s: %w",
 			p.spec.CloneURL, hint, strings.TrimSpace(string(out)), err)
@@ -150,15 +150,21 @@ func (p *dockerProvisioner) cloneWorkspace() error {
 // followed by detach + reset --hard to free the branch for the agent-server's
 // later `git worktree add`; a fetch that leaves HEAD unborn (the restore branch
 // is not the one HEAD is unborn on) needs no cleanup.
-func (p *dockerProvisioner) fetchRestoreBranch(branch string) error {
-	ws := shellQuote(dockerWorkspaceDir)
+// restoreBranchScript is the exact script fetchRestoreBranch execs —
+// extracted so the env-scope tests replay the real assembly rather than a
+// copy (#8014 N6): a preamble regression must fail against THIS script.
+func restoreBranchScript(workspace, branch string) string {
+	ws := shellQuote(workspace)
 	refspec := shellQuote(branch + ":" + branch)
-	script := fmt.Sprintf(
+	return fmt.Sprintf(
 		"if git -C %[1]s rev-parse -q --verify HEAD >/dev/null; then git -C %[1]s checkout -q --detach && git -C %[1]s fetch origin %[2]s; "+
 			"else git -C %[1]s fetch --update-head-ok origin %[2]s && if git -C %[1]s rev-parse -q --verify HEAD >/dev/null; then git -C %[1]s checkout -q --detach && git -C %[1]s reset -q --hard; fi; "+
 			"fi",
 		ws, refspec)
-	out, err := p.execSessionSh(dockerProvisionStepTimeout, script)
+}
+
+func (p *dockerProvisioner) fetchRestoreBranch(branch string) error {
+	out, err := p.execSessionSh(dockerProvisionStepTimeout, restoreBranchScript(dockerWorkspaceDir, branch))
 	if err != nil {
 		return fmt.Errorf("backend=docker: restoring archived branch %q into the container failed (was it pushed to origin?): %s: %w",
 			branch, strings.TrimSpace(string(out)), err)
