@@ -350,8 +350,15 @@ func (t *TmuxSession) start(workDir string) error {
 			if errors.Is(captureErr, errDeadPaneOwnershipAmbiguous) {
 				// A dead pane's live pid is undecidable (#7988): kill-session
 				// must not run while its ownership is undecided — the row it
-				// comes from is the evidence every retry re-decides. Leave
-				// the session and report the start error with the refusal.
+				// comes from is the evidence every retry re-decides. The tmux
+				// session is left standing; the create is not: the refusal
+				// rides inside the start error, which still wraps
+				// ErrSessionNotStarted, so the caller drops the create and
+				// removes the worktree (backend_local.go). That is correct
+				// only because a session found on this path cannot be THIS
+				// start's — a failed PtyFactory.Start means the new-session
+				// command never ran, so whatever answers the name is not
+				// this attempt's pane.
 				err = fmt.Errorf("%w (a dead pane's live pid is undecidable, so the session was left for the retry: %w)", err, captureErr)
 			} else {
 				// Bound the cleanup kill-session (#2028): on bare exec.Command it could

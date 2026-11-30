@@ -192,6 +192,60 @@ func credentialMountLoaderReason(name string) (string, bool) {
 	return "", false
 }
 
+// sharedProgramEntryReason returns the because-clause for a
+// credentialMountSharedProgramEntries name — shared by both run_args
+// guards so each names the name's OWN consumer rather than a blanket
+// claim (#8002 N2): GIT_SSH*/SSH_* are the transport and askpass programs
+// af's own provisioning git execs, while EDITOR/VISUAL/PAGER are spawned
+// by the agent's own tools — af's provisioning git never opens an editor
+// or pages (verified on git 2.43: the clone, checkout, fetch and reset
+// spawn neither). consequence is each path's tail: the account path's
+// owner-of-/af-account warning, or the credential-mount re-assert note.
+func sharedProgramEntryReason(name, consequence string) (string, bool) {
+	var consumer string
+	switch name {
+	case "GIT_SSH", "GIT_SSH_COMMAND":
+		consumer = "the SSH transport program git execs for scp-style origins — af's own provisioning clone and restore fetch run it, and the agent's own git reads the same names"
+	case "GIT_ASKPASS", "SSH_ASKPASS":
+		consumer = "the askpass program git spawns for a credential prompt — af's own provisioning clone consults it when the env token is absent, and the agent's own git reads the same names"
+	case "EDITOR", "VISUAL":
+		consumer = "the editor the agent's own tools and git spawn — af's own provisioning git never opens one"
+	case "PAGER":
+		consumer = "the pager the agent's own git and tools pipe output through — af's own provisioning git never pages"
+	default:
+		return "", false
+	}
+	return "it chooses " + consumer + " — " + consequence, true
+}
+
+// sharedCredentialEntryReason returns the because-clause for a
+// credentialMountSharedCredentialNames name — shared by both run_args
+// guards so each names the name's OWN consumer (#8002 N2): the token
+// names feed af's provisioning git's github.com credential helper,
+// SSH_AUTH_SOCK is the agent socket the provisioning transport and the
+// agent's ssh authenticate through, SSH_AGENT_PID/GPG_AGENT_INFO complete
+// the agent-side socket pairs the agent's tooling reads, and
+// AF_DAEMON_TOKEN is the credential af's own in-container clients present
+// to the af daemon. consequence is each path's identity tail.
+func sharedCredentialEntryReason(name, consequence string) (string, bool) {
+	var consumer string
+	switch name {
+	case "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN":
+		consumer = "the token af's own provisioning git reads for the github.com credential helper"
+	case "SSH_AUTH_SOCK":
+		consumer = "the ssh-agent socket af's own provisioning transport and the agent's ssh authenticate through"
+	case "SSH_AGENT_PID":
+		consumer = "the pid half of the ssh-agent pair the agent's own ssh tooling reads alongside SSH_AUTH_SOCK"
+	case "GPG_AGENT_INFO":
+		consumer = "the agent socket the agent's own gpg tooling reads"
+	case "AF_DAEMON_TOKEN":
+		consumer = "the credential af's own in-container clients present to the af daemon"
+	default:
+		return "", false
+	}
+	return "it can substitute " + consumer + " — " + consequence, true
+}
+
 // credentialMountDeniedReason returns, for a refused run_args name, the
 // because-clause the refusal prints — worded for the mechanism the name's
 // class defends, so "substitute" is only claimed where substitution is the
@@ -206,8 +260,8 @@ func credentialMountDeniedReason(agent, name string) (string, bool) {
 	if reason, ok := credentialMountLoaderReason(name); ok {
 		return reason + " before the agent-side env filter applies", true
 	}
-	if _, ok := credentialMountSharedCredentialNames[name]; ok {
-		return "it can substitute an identity the operator did not forward", true
+	if reason, ok := sharedCredentialEntryReason(name, "an identity the operator did not forward"); ok {
+		return reason, true
 	}
 	if _, ok := credentialMountSharedRoutingNames[name]; ok {
 		return "it changes where the agent sends the mounted credential", true
@@ -215,8 +269,8 @@ func credentialMountDeniedReason(agent, name string) (string, bool) {
 	if _, ok := credentialMountSharedConfigRootNames[name]; ok {
 		return "it can redirect where the agent reads credential-bearing state", true
 	}
-	if _, ok := credentialMountSharedProgramEntries[name]; ok {
-		return "it chooses which program af's tools or the agent run in the container, and af re-asserts a working default after run_args", true
+	if reason, ok := sharedProgramEntryReason(name, "af re-asserts a working default after run_args"); ok {
+		return reason, true
 	}
 	if _, ok := credentialMountSharedAFStateNames[name]; ok {
 		return "it relocates af's own state or falsifies af's session and tool selection", true
