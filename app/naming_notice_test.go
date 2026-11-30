@@ -305,8 +305,9 @@ func TestNamingFormAcceptedSubmitRetractsTheRefusal(t *testing.T) {
 	naming := h.namingInstance
 	require.NotNil(t, naming)
 
-	// The issue's repro: the field keeps the rejected input for editing, so
-	// the second attempt appends to it and lands "alphadelta".
+	// The issue's repro: the field keeps the rejected input armed for
+	// replace-on-type (#8026), so the second attempt retypes it wholesale and
+	// lands "delta".
 	typeRunes(t, h, "alpha")
 	pressFormKey(t, h, tea.KeyMsg{Type: tea.KeyEnter})
 	require.Equal(t, stateNew, h.state, "precondition: a taken name is refused, the form stays open")
@@ -317,7 +318,7 @@ func TestNamingFormAcceptedSubmitRetractsTheRefusal(t *testing.T) {
 	require.True(t, submitNaming(t, h), "the retried create must land")
 	created := h.sidebar.GetSelectedInstance()
 	require.NotNil(t, created)
-	require.Equal(t, "alphadelta", created.Title,
+	require.Equal(t, "delta", created.Title,
 		"precondition: the create landed under the corrected name")
 
 	assert.Empty(t, h.errBox.FullError(),

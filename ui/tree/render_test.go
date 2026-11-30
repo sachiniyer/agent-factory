@@ -223,6 +223,56 @@ func TestInstanceRendererNamePlaceholder(t *testing.T) {
 	assert.NotContains(t, plain(naming), "brave-otter", "a cleared placeholder is not rendered")
 }
 
+// boldSeq matches an SGR sequence whose FIRST parameter is 1 — the bold
+// attribute lipgloss emits ahead of its color parameters.
+var boldSeq = regexp.MustCompile(`\x1b\[1;|\x1b\[1m`)
+
+// TestInstanceRendererNamingTitleRejected pins the create form's refused-name
+// mark (#8026): while the naming row's rejected title stays armed for
+// replace-on-type, its title line renders bold on top of the selected-row
+// treatment — "type to replace" rather than an ordinary selected title.
+func TestInstanceRendererNamingTitleRejected(t *testing.T) {
+	// Force a real color profile so lipgloss emits the SGR sequences the
+	// assertions match on; the Ascii profile used by default in non-TTY test
+	// runs strips all styling, bold included.
+	prevProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(prevProfile) })
+
+	mk := func(title string) *session.Instance {
+		inst, err := session.NewInstance(session.InstanceOptions{Title: title, Path: t.TempDir(), Program: "test"})
+		require.NoError(t, err)
+		return inst
+	}
+	naming := mk("alpha")
+	other := mk("beta")
+
+	r := NewInstanceRenderer()
+	r.SetWidth(60)
+	r.SetNamingTitleRejectedCheck(func(inst *session.Instance) bool {
+		return inst == naming
+	})
+
+	render := func(inst *session.Instance) string {
+		return r.Render(inst, 1, true, false, false)
+	}
+
+	armed := render(naming)
+	assert.Regexp(t, boldSeq, armed,
+		"the armed naming row's title must carry the bold mark")
+	assert.NotRegexp(t, boldSeq, render(other),
+		"an instance the check does not arm renders as a plain selected row")
+
+	// Clearing the predicate renders the same row without the mark, so the
+	// mark — not the row or its title — is what changed the render.
+	r.SetNamingTitleRejectedCheck(nil)
+	unarmed := render(naming)
+	assert.NotRegexp(t, boldSeq, unarmed,
+		"an unarmed naming row renders as a plain selected row")
+	assert.NotEqual(t, armed, unarmed,
+		"the mark must change the armed row's own render, not just the check")
+}
+
 // effectiveWidth models a sidebar-style content buffer (narrower than the
 // allocation) so the renderer tests exercise an effective content width the
 // way the sidebar passes one to SetWidth in production. Inlined rather than

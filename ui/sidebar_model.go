@@ -253,6 +253,15 @@ func (s *Sidebar) SetNamingPlaceholder(inst *session.Instance, text string) {
 	s.renderer.SetNamePlaceholder(inst, text)
 }
 
+// SetNamingTitleRejectedCheck threads the create form's armed predicate
+// (#8026) down to the row renderer: each paint asks whether the row is the
+// naming row with its refused title still armed for replace-on-type, and
+// marks it if so. The predicate reads the app's flag under its own guard, so
+// a render off the event loop stays race-free.
+func (s *Sidebar) SetNamingTitleRejectedCheck(f func(*session.Instance) bool) {
+	s.renderer.SetNamingTitleRejectedCheck(f)
+}
+
 // SetNowForTest replaces the session row renderer's wall clock. Production
 // leaves the clock installed by NewSidebar intact.
 func (s *Sidebar) SetNowForTest(now func() time.Time) {

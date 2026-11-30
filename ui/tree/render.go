@@ -260,6 +260,16 @@ type InstanceRenderer struct {
 	namingInstance  *session.Instance
 	namePlaceholder string
 
+	// namingTitleRejected asks whether the row being rendered is the create
+	// form's row with its refused title still armed for replace-on-type
+	// (#8026): while armed the title line renders in the theme's selection
+	// mark, so the retained text reads as "type to replace", not ordinary
+	// input. The caller wires it, so a render off the event loop reads the
+	// form's armed flag through whatever guard that flag lives behind — the
+	// same pull the tab pane's isNaming check makes. nil means "no form can
+	// be armed": every other render (and every pre-wiring test) is unchanged.
+	namingTitleRejected func(*session.Instance) bool
+
 	// now supplies wall time for limit-reset and idle-age labels. Production uses
 	// time.Now; deterministic app-model stills replace it through SetNowForTest.
 	now func() time.Time
@@ -287,6 +297,14 @@ func (r *InstanceRenderer) SetWidth(width int) {
 func (r *InstanceRenderer) SetNamePlaceholder(inst *session.Instance, text string) {
 	r.namingInstance = inst
 	r.namePlaceholder = text
+}
+
+// SetNamingTitleRejectedCheck wires the predicate that asks, per row at paint
+// time, whether it is the create form's row with its refused title still armed
+// for replace-on-type (#8026) — the mark that makes the retained text read as
+// "type to replace". nil clears it.
+func (r *InstanceRenderer) SetNamingTitleRejectedCheck(f func(*session.Instance) bool) {
+	r.namingTitleRejected = f
 }
 
 // branchIcon is the real terminal branch glyph ⎇ (U+2387), matching the web
@@ -363,6 +381,15 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	if !selected {
 		titleS = titleStyle
 		descS = listDescStyle
+	}
+	// A create-form row still holding its refused title marks it for
+	// replace-on-type (#8026): the naming row is always the rail's selected
+	// row, so bold on top of the selected treatment is what distinguishes
+	// "retype replaces this" from an ordinary selected title. The armed flag
+	// is pulled through the wired predicate so a render off the event loop
+	// reads it under the flag's own guard.
+	if r.namingTitleRejected != nil && r.namingTitleRejected(i) {
+		titleS = titleS.Bold(true)
 	}
 
 	// The detail block's bottom padding spaces the branch (or warning) line

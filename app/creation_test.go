@@ -161,6 +161,11 @@ func newTestHome(t *testing.T) *home {
 	h.previewFetcher = testPreviewFetcher(h)
 
 	h.sidebar = ui.NewSidebar(proj)
+	// The same refused-name mark newHome wires (#8026): each render asks whether
+	// the row is the naming row with its title still armed for replace-on-type.
+	h.sidebar.SetNamingTitleRejectedCheck(func(inst *session.Instance) bool {
+		return inst != nil && inst == proj.Naming() && h.namingTitleRejected.Load()
+	})
 	wireTestPanes(h, proj)
 	return h
 }
