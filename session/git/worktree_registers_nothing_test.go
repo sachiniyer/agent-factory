@@ -11,6 +11,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/sachiniyer/agent-factory/config"
 )
 
 // =============================================================================
@@ -120,7 +122,7 @@ func TestRemoveWorktreeDir_RefusalNamesTheBlockingEntry(t *testing.T) {
 }
 
 // =============================================================================
-// #8003 N2 (round-3 review): the refusal's way out must never advise removing
+// #8003 N2 (round-2 review): the refusal's way out must never advise removing
 // objects/, refs/, a worktrees/ leaf or the root without first saying how to
 // confirm nothing uses them; an uninspectable entry gets "fix access", not
 // "remove"; the headline cannot assert "not a git repository" while an
@@ -152,6 +154,44 @@ func TestRemoveWorktreeDir_RefusalWayOutPinsTheRemedy(t *testing.T) {
 			"the non-destructive way out comes before any removal suggestion")
 		assert.Contains(t, msg, "restore", "the way out covers putting the directory back")
 		assert.Contains(t, msg, "re-run `af reset`")
+
+		// M5: the set-aside destination is OUTSIDE the AF home — under
+		// worktree_root=subdirectory a copy parked inside would be wiped by
+		// the very re-run the message recommends.
+		afHome, cfgErr := config.GetConfigDir()
+		require.NoError(t, cfgErr)
+		dest := filepath.Join(filepath.Dir(afHome), filepath.Base(root)+".aside")
+		assert.NotContains(t, dest, afHome,
+			"sanity: the named destination must not sit inside the AF home")
+		assert.Contains(t, msg, config.ShellQuotePath(dest),
+			"the way out names a destination outside the AF home")
+		assert.NotContains(t, msg, config.ShellQuotePath(root+".aside"),
+			"a copy parked beside the root is not offered — it sits inside the wiped area")
+
+		// M4: a non-bare project directory is never offered the whole-
+		// directory suggestion — only a root shown to be pure repository
+		// metadata earns it.
+		assert.NotContains(t, msg, "the whole directory",
+			"a lone objects/ dir is not a bare layout — no whole-directory suggestion")
+	})
+
+	t.Run("bare layout earns the whole-directory suggestion", func(t *testing.T) {
+		sandboxHome(t)
+		root, worktreePath, _ := deGittedRootFixture(t, func(root string) {
+			// HEAD + config + objects/ + refs/ in the right shapes — pure
+			// repository metadata, a bare layout. The HEAD content is debris
+			// so git still refuses to identify the root as a repository.
+			require.NoError(t, os.WriteFile(filepath.Join(root, "HEAD"), []byte("project file\n"), 0o644))
+			require.NoError(t, os.WriteFile(filepath.Join(root, "config"), []byte("[core]\n"), 0o644))
+			require.NoError(t, os.MkdirAll(filepath.Join(root, "objects"), 0o755))
+			require.NoError(t, os.MkdirAll(filepath.Join(root, "refs"), 0o755))
+		})
+		requireRevParseRefuses(t, root)
+
+		_, err := RemoveWorktreeDir(root, worktreePath)
+		require.ErrorIs(t, err, ErrWorktreeStillRegistered)
+		assert.Contains(t, err.Error(), "the whole directory",
+			"a root shown to be pure repository metadata may offer the whole-directory way out")
 	})
 
 	t.Run("uninspectable entry gets fix-access and no not-a-repository claim", func(t *testing.T) {
@@ -177,22 +217,27 @@ func TestRemoveWorktreeDir_RefusalWayOutPinsTheRemedy(t *testing.T) {
 			"an uninspectable entry is offered access repair, not removal")
 		assert.Contains(t, msg, "access repaired, not removed",
 			"the way out must not advise removing what it cannot confirm unused")
+		// M7: "fix access" comes BEFORE "move aside" while an entry is
+		// uninspectable — the failed observation is the first thing to fix.
+		fixIdx := strings.Index(msg, "access repaired, not removed")
+		asideIdx := strings.Index(msg, "move the directory aside")
+		require.NotEqual(t, -1, asideIdx, "the non-destructive way out is still offered")
+		assert.Less(t, fixIdx, asideIdx,
+			"fix access must precede move aside when an entry could not be inspected")
 		assert.Contains(t, msg, "each leaf's `gitdir` names no live checkout",
 			"the confirmation clause still precedes any removal suggestion")
-		assert.Contains(t, msg, "move the directory aside",
-			"the non-destructive way out is still offered")
 		assert.NotContains(t, msg, "the whole directory",
 			"removal of the whole directory is not suggested while an entry is uninspectable")
 	})
 }
 
 // =============================================================================
-// #8003 N1 (round-3 review): the recorded root's "not a git repository" verdict
+// #8003 N1 (round-2 review): the recorded root's "not a git repository" verdict
 // authorizes nothing about the OCCUPANT's own registration — its .git names the
 // admin leaf the registration lives under, under ANY metadata root.
 // =============================================================================
 
-// bareLinkedDeGittedRootRepo builds the N1 shape from the round-3 review: a
+// bareLinkedDeGittedRootRepo builds the N1 shape from the round-2 review: a
 // bare origin, its linked worktree `main` recorded as the session root, and
 // the session worktree `wt` registered under the origin's SHARED worktrees/
 // registry. degit then removes (or removes the whole of) the recorded root,
@@ -236,16 +281,21 @@ func TestRemoveWorktreeDir_LiveOccupantLeafBlocksShortcut(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		degit func(t *testing.T, root string)
+		// named is the entry the refusal must name. With a surviving HEAD
+		// the root-level blocker fires first (the debris-HEAD admit is
+		// dropped under the round-3 stop rule — no input newly admits); with
+		// no HEAD or no root the occupant gate's live leaf blocks instead.
+		named func(root, leaf string) string
 	}{
 		{"debris HEAD", func(t *testing.T, root string) {
 			deGitted(t, root)
 			require.NoError(t, os.WriteFile(filepath.Join(root, "HEAD"),
 				[]byte("project file\n"), 0o644))
-		}},
-		{"no HEAD at all", deGitted},
+		}, func(root, _ string) string { return filepath.Join(root, "HEAD") }},
+		{"no HEAD at all", deGitted, func(_, leaf string) string { return leaf }},
 		{"root removed entirely", func(t *testing.T, root string) {
 			require.NoError(t, os.RemoveAll(root))
-		}},
+		}, func(_, leaf string) string { return leaf }},
 	} {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
@@ -259,8 +309,8 @@ func TestRemoveWorktreeDir_LiveOccupantLeafBlocksShortcut(t *testing.T) {
 					"root's verdict authorizes nothing for it")
 			require.ErrorIs(t, err, ErrWorktreeStillRegistered,
 				"the refusal must stay classifiable so reset PRESERVES the session record")
-			assert.Contains(t, err.Error(), leaf,
-				"the refusal must name the live leaf that blocked the delete")
+			assert.Contains(t, err.Error(), tc.named(root, leaf),
+				"the refusal must name the entry that blocked the delete")
 			assert.DirExists(t, worktreePath,
 				"the live checkout must survive")
 			assert.FileExists(t, filepath.Join(worktreePath, "uncommitted-work.txt"),
@@ -327,14 +377,13 @@ func TestProveOccupantRegistrationGone_StalledCheckKeepsTheSentinel(t *testing.T
 		"the deadline cause must survive the wrap")
 }
 
-// TestRemoveWorktreeDir_NonRefShapedHeadAdmits is item A's one newly admitted
-// input: a top-level HEAD that is a regular file whose content git's own
-// validate_headref provably could not use — no "ref: <target>" symref, no
-// object id. git cannot register a worktree through it, so with every other
-// member absent the root registers nothing and the orphaned directory may be
-// removed. On master this shape refused on presence alone, pinning the
-// session record on an unnamed dead end.
-func TestRemoveWorktreeDir_NonRefShapedHeadAdmits(t *testing.T) {
+// TestRemoveWorktreeDir_NonRefShapedHeadRefuses pins the round-3 stop rule
+// (#8003): the debris-HEAD admit is dropped — no input may newly admit at the
+// root level, so a readable HEAD of ANY content (a "project file", an empty
+// file, an empty symref, not-hex text) blocks exactly as it did on master.
+// The refusal names the HEAD entry so the record is no longer pinned on an
+// unnamed dead end, which is the part of item A that stays.
+func TestRemoveWorktreeDir_NonRefShapedHeadRefuses(t *testing.T) {
 	for _, content := range []string{
 		"",
 		"this file is not a git HEAD\n",
@@ -351,9 +400,162 @@ func TestRemoveWorktreeDir_NonRefShapedHeadAdmits(t *testing.T) {
 
 			removed, err := RemoveWorktreeDir(root, worktreePath)
 
-			require.NoError(t, err, "a HEAD git provably cannot use is debris, not metadata")
-			assert.True(t, removed, "the orphaned directory is removed")
-			assert.NoFileExists(t, canary)
+			assert.False(t, removed,
+				"a surviving HEAD blocks the shortcut on presence alone — no input newly admits")
+			require.ErrorIs(t, err, ErrWorktreeStillRegistered,
+				"the refusal must stay classifiable so reset PRESERVES the session record")
+			assert.Contains(t, err.Error(), filepath.Join(root, "HEAD"),
+				"the refusal names the HEAD entry that blocked it")
+			assert.FileExists(t, canary, "the occupant's files must survive")
+		})
+	}
+}
+
+// =============================================================================
+// #8003 round-3 (final round, stop rule): the debris-HEAD admit is dropped.
+// The round-2 review measured three shapes that the admit deleted but master
+// refused; each must now REFUSE on top of shape (i) — a de-git'd root that
+// still carries a debris HEAD — so the root-level blocker, not any occupant
+// observation, settles them. Their master-carried forms (no HEAD, or the root
+// gone) stay tracked on #8003.
+// =============================================================================
+
+// TestRemoveWorktreeDir_DroppedAdmitRefusesRound2Shapes pins M1–M3 in their
+// new-here forms: a debris HEAD on the recorded root plus the occupant-side
+// hazard the review measured. Under the dropped admit each refuses through
+// the surviving-HEAD blocker, named, and the live checkout survives.
+func TestRemoveWorktreeDir_DroppedAdmitRefusesRound2Shapes(t *testing.T) {
+	debrisHEAD := func(t *testing.T, root string) {
+		require.NoError(t, os.Remove(filepath.Join(root, ".git")))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "HEAD"),
+			[]byte("project file\n"), 0o644))
+	}
+	for _, tc := range []struct {
+		name  string
+		shape func(t *testing.T, root, worktreePath, leaf string)
+	}{
+		{"M1: CRLF .git pointer", func(t *testing.T, _, worktreePath, leaf string) {
+			// git strips every trailing CR and LF from a gitdir line, so
+			// `gitdir: <leaf>\r\n` names <leaf> to git but "<leaf>\r" to a
+			// parser that strips only LF — a live leaf that reads absent.
+			require.NoError(t, os.WriteFile(filepath.Join(worktreePath, ".git"),
+				[]byte("gitdir: "+leaf+"\r\n"), 0o644))
+		}},
+		{"M2: origin symlink to unmounted volume", func(t *testing.T, _, _, leaf string) {
+			// The leaf sits behind a dangling ancestor: rename origin.git
+			// aside and park a symlink to an unmounted path in its place, so
+			// the leaf path reads absent through it.
+			origin := filepath.Dir(filepath.Dir(leaf))
+			realOrigin := origin + "-real"
+			require.NoError(t, os.Rename(origin, realOrigin))
+			require.NoError(t, os.Symlink(filepath.Join(filepath.Dir(origin), "unmounted"), origin))
+		}},
+		{"M3: locked worktree with no .git", func(t *testing.T, _, worktreePath, leaf string) {
+			// A locked registration git itself refuses to remove, carrying no
+			// .git pointer — the occupant gate reads "no pointer" as gone.
+			runGit(t, filepath.Dir(filepath.Dir(leaf)), "worktree", "lock", worktreePath)
+			require.NoError(t, os.Remove(filepath.Join(worktreePath, ".git")))
+		}},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			if runtime.GOOS == "windows" && strings.Contains(tc.name, "symlink") {
+				t.Skip("symlink creation needs privileges on Windows")
+			}
+			sandboxHome(t)
+			root, worktreePath, leaf := bareLinkedDeGittedRootRepo(t, debrisHEAD)
+			tc.shape(t, root, worktreePath, leaf)
+
+			removed, err := RemoveWorktreeDir(root, worktreePath)
+
+			assert.False(t, removed,
+				"with the debris-HEAD admit dropped, every round-2 shape refuses as master did")
+			require.ErrorIs(t, err, ErrWorktreeStillRegistered,
+				"the refusal must stay classifiable so reset PRESERVES the session record")
+			assert.Contains(t, err.Error(), filepath.Join(root, "HEAD"),
+				"the surviving debris HEAD is the entry that blocks — named in the refusal")
+			assert.DirExists(t, worktreePath, "the live checkout must survive")
+			assert.FileExists(t, filepath.Join(worktreePath, "uncommitted-work.txt"),
+				"the checkout's contents must survive")
+		})
+	}
+}
+
+// =============================================================================
+// #8003 M6 (round-3): the occupant gate's fail-closed arms are pinned so each
+// named mutation turns a test red — a pointer error is never "no pointer", a
+// leaf Lstat error is never absent, proveAdminLeafGone is never skipped, and
+// a live gitdir outside worktrees/ is never admitted.
+// =============================================================================
+
+// TestRemoveWorktreeDir_OccupantGateFailClosedArms exercises the gate on a
+// de-git'd root with no HEAD, where the root admits and every answer comes
+// from the occupant's own .git. Each subtest refuses for a different arm.
+func TestRemoveWorktreeDir_OccupantGateFailClosedArms(t *testing.T) {
+	deGitted := func(t *testing.T, root string) {
+		require.NoError(t, os.Remove(filepath.Join(root, ".git")))
+	}
+	for _, tc := range []struct {
+		name    string
+		mutate  func(t *testing.T, root, worktreePath, leaf string)
+		armPins string
+	}{
+		{"dangling symlink pointer is not no-pointer", func(t *testing.T, _, worktreePath, _ string) {
+			// A .git that cannot be opened — a dangling symlink fails the
+			// O_NOFOLLOW open with ELOOP, not absence. A mutation treating a
+			// pointer error as "no pointer names a leaf" deletes the live
+			// checkout while its registration stays live.
+			dotGit := filepath.Join(worktreePath, ".git")
+			require.NoError(t, os.Remove(dotGit))
+			require.NoError(t, os.Symlink(filepath.Join(worktreePath, "unmounted"), dotGit))
+		}, "pointer error treated as \"no pointer\""},
+		{"leaf Lstat error is not absent", func(t *testing.T, _, worktreePath, leaf string) {
+			// An overlong leaf name fails Lstat with ENAMETOOLONG — a
+			// non-absent error, while the admin directory itself answers
+			// empty. A mutation treating any Lstat error as absence reaches
+			// the readable-empty admin dir and deletes.
+			longLeaf := filepath.Join(filepath.Dir(leaf), strings.Repeat("l", 300))
+			require.NoError(t, os.WriteFile(filepath.Join(worktreePath, ".git"),
+				[]byte("gitdir: "+longLeaf+"\n"), 0o644))
+		}, "a leaf Lstat error treated as absent"},
+		{"proveAdminLeafGone must not be skipped", func(t *testing.T, _, worktreePath, leaf string) {
+			// The leaf's admin parent is a FILE: the leaf reads absent-class
+			// (ENOTDIR under IsAbsent), but the directory that must hold it
+			// cannot answer — proveAdminLeafGone refuses. A mutation skipping
+			// it admits on the leaf's own ENOENT and deletes.
+			admin := filepath.Join(filepath.Dir(filepath.Dir(leaf)), "registry-file")
+			require.NoError(t, os.WriteFile(admin, []byte("not a directory"), 0o644))
+			require.NoError(t, os.WriteFile(filepath.Join(worktreePath, ".git"),
+				[]byte("gitdir: "+filepath.Join(admin, "wt")+"\n"), 0o644))
+		}, "skipping proveAdminLeafGone"},
+		{"live gitdir outside worktrees refuses", func(t *testing.T, _, worktreePath, leaf string) {
+			// The .git names an existing gitdir that is not admin-leaf shaped
+			// — a live binding whatever the recorded root says. A mutation
+			// admitting live targets outside worktrees/ deletes.
+			foreign := filepath.Join(filepath.Dir(filepath.Dir(leaf)), "foreign-gitdir")
+			require.NoError(t, os.MkdirAll(foreign, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(worktreePath, ".git"),
+				[]byte("gitdir: "+foreign+"\n"), 0o644))
+		}, "admitting a live gitdir outside worktrees/"},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			if runtime.GOOS == "windows" && strings.Contains(tc.name, "symlink") {
+				t.Skip("symlink creation needs privileges on Windows")
+			}
+			sandboxHome(t)
+			root, worktreePath, leaf := bareLinkedDeGittedRootRepo(t, deGitted)
+			tc.mutate(t, root, worktreePath, leaf)
+
+			removed, err := RemoveWorktreeDir(root, worktreePath)
+
+			assert.False(t, removed,
+				"fail-closed: "+tc.armPins+" must turn this test red")
+			require.ErrorIs(t, err, ErrWorktreeStillRegistered,
+				"the refusal must stay classifiable so reset PRESERVES the session record")
+			assert.DirExists(t, worktreePath, "the live checkout must survive")
+			assert.FileExists(t, filepath.Join(worktreePath, "uncommitted-work.txt"),
+				"the checkout's contents must survive")
 		})
 	}
 }
