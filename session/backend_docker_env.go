@@ -103,6 +103,72 @@ func (p *dockerProvisioner) forwardedEnvNames() []string {
 	return names
 }
 
+// containerEnvEmissions returns every `-e` ENTRY af itself emits for the
+// container environment in runContainer — bare `NAME` (a host-valued
+// forward), `NAME=` (an af-defined-empty pin or blank) and `NAME=value`
+// (an af-synthesized or re-asserted value). The provisioning wall carries
+// every assignment here into af's own git env exactly as af emits it:
+// ambient IS af's value, because a docker -e dominates the image's ENV
+// and every af-emitted name is refused to docker.run_args or appended
+// after it last-wins. The list mirrors runContainer's emission sites
+// deliberately — the exec-coverage test diffs it against the captured
+// `docker run` argv, so a new af emitter lands here or fails the test.
+// Two emissions are absent because the wall's own legs already carry
+// them: PATH (whose image-PATH re-assert needs a docker inspect the wall
+// must not pay for) resolves through the ambient keep pass, and HOME the
+// same way.
+func (p *dockerProvisioner) containerEnvEmissions() []string {
+	forwardedNames := p.containerEnvironmentNames()
+	entries := []string{"HOME=" + p.sessionHome()}
+	entries = append(entries, forwardedNames...)
+	for _, name := range p.credentialEnvPins {
+		entries = append(entries, name+"=")
+	}
+	for _, name := range credentialMountPaneBoundaryNamesSorted() {
+		entries = append(entries, name+"=")
+	}
+	// accountEnv and the af-git markers arrive as alternating "-e"/entry
+	// pairs — the -e token is argv plumbing, not an assignment.
+	for _, arg := range p.accountEnv {
+		if arg != "-e" {
+			entries = append(entries, arg)
+		}
+	}
+	if p.spec.Account.Dir != "" {
+		entries = append(entries, "HOME="+p.sessionHome())
+		if !slices.Contains(forwardedNames, "SHELL") {
+			entries = append(entries, "SHELL=/bin/sh")
+		}
+	} else if len(p.credentialMounts) > 0 {
+		home := p.sessionHome()
+		entries = append(entries,
+			"HOME="+home,
+			"XDG_DATA_HOME="+home+"/.local/share",
+			"XDG_CONFIG_HOME="+home+"/.config",
+			"XDG_CACHE_HOME="+home+"/.cache",
+			"XDG_STATE_HOME="+home+"/.local/state")
+		if !slices.Contains(forwardedNames, "SHELL") {
+			entries = append(entries, "SHELL=/bin/sh")
+		}
+		if !slices.Contains(p.spec.SessionEnvPassthrough, "GIT_CONFIG_GLOBAL") {
+			entries = append(entries, "GIT_CONFIG_GLOBAL="+home+"/.gitconfig")
+		}
+		if !slices.Contains(p.spec.SessionEnvPassthrough, "GIT_CONFIG_SYSTEM") {
+			entries = append(entries, "GIT_CONFIG_SYSTEM=/etc/gitconfig")
+		}
+		entries = append(entries,
+			credentialMountReassertEntries(p.agentName(), p.spec.SessionEnvPassthrough, os.Environ())...)
+	}
+	if p.spec.Account.Dir != "" || len(p.credentialMounts) > 0 {
+		for _, arg := range p.afGitConfigMarkerArgs(forwardedNames) {
+			if arg != "-e" {
+				entries = append(entries, arg)
+			}
+		}
+	}
+	return entries
+}
+
 // afGitConfigFile is the global gitconfig af creates fresh inside the
 // container for its own credentialed git — the file af's lockdown points
 // GIT_CONFIG_GLOBAL at so no image- or repo-authored config file reaches
@@ -526,34 +592,39 @@ func (p *dockerProvisioner) trustPathUnpinnedScript(script string) string {
 		emitted[name] = true
 		clauses = append(clauses, fmt.Sprintf(`set -- "$@" "%s=$%s"`, name, name))
 	}
-	// Names af itself emits defined-empty (`-e NAME=`: the falsy-safe
-	// pins, the loader and indexed-pair blanks, the pane-boundary blanks,
-	// the GIT_CONFIG_COUNT neutralizer) keep af's empty INSIDE the wall
-	// — a dropped af blank is not the same as an absent image name:
-	// GIT_CONFIG_VALUE_0= is a legal value its forwarded count and key
-	// need, and a falsy-safe pin's defined-empty is the claim (Codex on
-	// #8014: dropping VALUE_0 while its pair passed failed every git
-	// invocation). The literal `NAME=` arg carries af's own value, so no
-	// ambient spelling can smuggle through. A name already emitted — a
-	// keep literal or a forwarded pass — is never re-argued, and neither
-	// is the trust-pin pair: its -e NAME= boundary blanks must not ride
-	// in as literals either (a defined-empty SSL_CERT_FILE is a broken
-	// CA file to openssl) — the sibling-guarded unset above and the
-	// survivor clauses below are its only legs.
-	blanked := slices.Clone(p.credentialEnvPins)
-	for _, entry := range p.containerEnvironmentNames() {
-		if name, value, isBlank := strings.Cut(entry, "="); isBlank && value == "" {
-			blanked = append(blanked, name)
-		}
-	}
-	slices.Sort(blanked)
+	// Every env assignment af itself emits -e for rides the wall — the
+	// container-env boundary af built is af's own, so an ambient pass or
+	// an empty literal carries af's value and nothing else can reach it.
+	// A defined-empty `NAME=` emission becomes a literal arg — provably
+	// af's empty whatever an image ENV or a shadowing spelling left
+	// ambient (the account loader's GIT_CONFIG_VALUE_0= blank a forwarded
+	// count needs, Codex round-3 on #8014). Any other af emission — the
+	// synthesized proxy twins, the valued re-asserts, the af markers —
+	// passes ambient, which IS af's value because docker -e dominates the
+	// image's ENV and every af-emitted name is refused to docker.run_args
+	// or appended after it last-wins (Codex round-4: the blank-only leg
+	// still dropped the loader's nonempty `http_proxy=<operator value>`,
+	// so HTTP clones bypassed the forwarded proxy). A name already
+	// emitted — a keep literal or a forwarded pass — is never re-argued,
+	// and neither is the trust-pin pair: its -e NAME= blanks must not
+	// ride in as literals either (a defined-empty SSL_CERT_FILE is a
+	// broken CA file to openssl) — the sibling-guarded unset above and
+	// the survivor clauses below are its only legs.
 	trustPins := sessionenv.TrustPathPinNames()
-	for _, name := range slices.Compact(blanked) {
+	for _, entry := range p.containerEnvEmissions() {
+		name, value, hasEq := strings.Cut(entry, "=")
+		if !hasEq {
+			continue // bare NAME — a host-valued forward; the pass above owns it
+		}
 		if emitted[name] || slices.Contains(trustPins, name) {
 			continue
 		}
 		emitted[name] = true
-		clauses = append(clauses, "set -- \"$@\" "+name+"=")
+		if value == "" {
+			clauses = append(clauses, "set -- \"$@\" "+name+"=")
+		} else {
+			clauses = append(clauses, fmt.Sprintf(`set -- "$@" "%s=$%s"`, name, name))
+		}
 	}
 	for _, name := range sessionenv.TrustPathPinNames() {
 		if slices.Contains(forwarded, name) {

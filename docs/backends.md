@@ -419,12 +419,17 @@ user's real home and mounts it only if it exists, so:
       (`GIT_SSH`/`GIT_SSH_COMMAND` → `ssh`, `GIT_ASKPASS`/`SSH_ASKPASS` →
       `/bin/false`, emitted only while the pair carries no operator claim
       — a claimed member passes through and the unclaimed siblings are
-      simply absent, so no image value outranks the claim); af's own
-      `-e NAME=` boundary pins verbatim-defined-empty (the falsy-safe
-      pins, the account loader's blanks, the `GIT_CONFIG_COUNT=`
-      neutralizer, and the `GIT_CONFIG_KEY_*`/`GIT_CONFIG_VALUE_*`
-      pair blanks a forwarded count needs — literal `NAME=` args, so
-      no ambient spelling rides them in); and every name the operator
+      simply absent, so no image value outranks the claim); every `-e`
+      entry af itself emits for the container — the defined-empty `NAME=`
+      pins and blanks (the falsy-safe pins, the account loader's blanks,
+      the `GIT_CONFIG_COUNT=` neutralizer, the
+      `GIT_CONFIG_KEY_*`/`GIT_CONFIG_VALUE_*` pair blanks a forwarded
+      count needs — literal `NAME=` args, so no ambient spelling rides
+      them in) and the nonempty `NAME=value` emissions (the loader's
+      synthesized twins, the re-asserts, the af-git markers — ambient
+      passes, since a `docker -e` dominates the image's `ENV` and every
+      af-emitted name is refused to `docker.run_args` or appended after
+      it last-wins, ambient *is* af's value); and every name the operator
       forwarded through `session_env_passthrough` with a host value.
       Everything else is absent for af's children: the
       program/directory/proxy selectors (`GIT_EXEC_PATH`, `GIT_DIR`,

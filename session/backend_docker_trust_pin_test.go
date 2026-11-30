@@ -60,9 +60,14 @@ func TestTrustPathUnpinnedScriptUnsetsPinnedTrustNames(t *testing.T) {
 			t.Fatalf("the preamble must pin every unclaimed config slot — missing %q: %q", clause, got)
 		}
 	}
+	// The unclaimed redirect names ride only as af's own -e emission —
+	// the ambient pass resolves af's re-asserted value, never the
+	// image's: after stripping the `"NAME=$NAME"` pass clauses the name
+	// must leave no literal arg behind.
 	for _, name := range []string{"GIT_CONFIG_SYSTEM", "XDG_CONFIG_HOME"} {
-		if strings.Contains(got, name) {
-			t.Fatalf("the unclaimed redirect name %s must be absent from af's env: %q", name, got)
+		withoutPasses := strings.ReplaceAll(got, `"`+name+"=$"+name+`"`, "")
+		if strings.Contains(withoutPasses, name+"=") {
+			t.Fatalf("the unclaimed redirect name %s may carry only af's -e emission — no literal arg: %q", name, got)
 		}
 	}
 	if !strings.HasPrefix(got, "[ -n ") {
@@ -131,8 +136,9 @@ func TestTrustPathUnpinnedScriptLockdownIsPerSlot(t *testing.T) {
 		t.Fatalf("forwarding GIT_CONFIG_GLOBAL claims only the global slot — NOSYSTEM must still pin: %q", got)
 	}
 	for _, name := range []string{"GIT_CONFIG_SYSTEM", "XDG_CONFIG_HOME"} {
-		if strings.Contains(got, name) {
-			t.Fatalf("the unclaimed %s must be absent from af's env: %q", name, got)
+		withoutPasses := strings.ReplaceAll(got, `"`+name+"=$"+name+`"`, "")
+		if strings.Contains(withoutPasses, name+"=") {
+			t.Fatalf("the unclaimed %s may carry only af's -e emission — no literal arg: %q", name, got)
 		}
 	}
 	if !strings.Contains(got, `"GIT_CONFIG_GLOBAL=$GIT_CONFIG_GLOBAL"`) {
@@ -150,8 +156,9 @@ func TestTrustPathUnpinnedScriptLockdownIsPerSlot(t *testing.T) {
 		t.Fatalf("forwarding GIT_CONFIG_NOSYSTEM claims only the flag — af's global must still pin: %q", got)
 	}
 	for _, name := range []string{"GIT_CONFIG_SYSTEM", "XDG_CONFIG_HOME"} {
-		if strings.Contains(got, name) {
-			t.Fatalf("the unclaimed %s must be absent from af's env: %q", name, got)
+		withoutPasses := strings.ReplaceAll(got, `"`+name+"=$"+name+`"`, "")
+		if strings.Contains(withoutPasses, name+"=") {
+			t.Fatalf("the unclaimed %s may carry only af's -e emission — no literal arg: %q", name, got)
 		}
 	}
 	if !strings.Contains(got, `"GIT_CONFIG_NOSYSTEM=$GIT_CONFIG_NOSYSTEM"`) {
@@ -190,8 +197,12 @@ func TestTrustPathUnpinnedScriptLockdownIsPerSlot(t *testing.T) {
 	if !strings.Contains(got, "GIT_CONFIG_GLOBAL='/root/.af-gitconfig'") {
 		t.Fatalf("an undeliverable XDG claim must not exempt its slot — af's global must still pin: %q", got)
 	}
-	if strings.Contains(got, "XDG_CONFIG_HOME") {
-		t.Fatalf("an undeliverable XDG claim must not exempt its slot — the name must be absent from af's env: %q", got)
+	// The name is still af's own -e re-assert (`-e XDG_CONFIG_HOME=<session
+	// home>/.config`), so it rides the wall only as af's ambient pass —
+	// resolving af's value, never the operator's undeliverable file.
+	withoutXDGPass := strings.ReplaceAll(got, `"XDG_CONFIG_HOME=$XDG_CONFIG_HOME"`, "")
+	if strings.Contains(withoutXDGPass, "XDG_CONFIG_HOME") {
+		t.Fatalf("an undeliverable XDG claim must not exempt its slot — only af's -e pass may name it: %q", got)
 	}
 	if strings.Contains(got, "${XDG_CONFIG_HOME%/}/git/config") {
 		t.Fatalf("the XDG redirect must never point at the image-controlled home: %q", got)
@@ -222,8 +233,12 @@ func TestTrustPathUnpinnedScriptLockdownIsPerSlot(t *testing.T) {
 			t.Fatalf("claiming the deliverable route names exempts their slots — %q must not appear: %q", clause, got)
 		}
 	}
-	if strings.Contains(got, "XDG_CONFIG_HOME") {
-		t.Fatalf("XDG_CONFIG_HOME cannot be claimed on credential-mount — it must be absent from af's env: %q", got)
+	// XDG_CONFIG_HOME cannot be claimed on credential-mount — but af's own
+	// -e re-assert still emits it, so the only spelling allowed inside the
+	// wall is af's ambient pass resolving af's session-home value.
+	withoutXDGPass = strings.ReplaceAll(got, `"XDG_CONFIG_HOME=$XDG_CONFIG_HOME"`, "")
+	if strings.Contains(withoutXDGPass, "XDG_CONFIG_HOME") {
+		t.Fatalf("XDG_CONFIG_HOME cannot be claimed on credential-mount — only af's -e pass may name it: %q", got)
 	}
 	for _, name := range []string{"GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"} {
 		if !strings.Contains(got, `"`+name+"=$"+name+`"`) {

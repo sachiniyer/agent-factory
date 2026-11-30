@@ -306,7 +306,7 @@ func TestForwardedGitTLSNameExemptsAllGuards(t *testing.T) {
 // the steps up to the clone and then fails the agent-server start so the
 // capture stays bounded (#7891 N4: the script-carrying mutations M1 and M3
 // need the argv itself, not a stubbed predicate).
-func provisionDockerCapturingExecs(t *testing.T, program string, passthrough []string) (execScripts []string) {
+func provisionDockerCapturingExecs(t *testing.T, program string, passthrough []string) (execScripts, runArgv []string, mirror *dockerProvisioner) {
 	t.Helper()
 	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
 	t.Setenv("DOCKER_HOST", "unix:///var/run/docker.sock")
@@ -333,6 +333,7 @@ func provisionDockerCapturingExecs(t *testing.T, program string, passthrough []s
 		case len(args) > 0 && args[0] == "info":
 			return []byte("credential-test-engine\n"), nil
 		case len(args) > 0 && args[0] == "run":
+			runArgv = args
 			return []byte(dockerCreatedID + "\n"), nil
 		case len(args) > 0 && args[0] == "inspect":
 			return []byte("sha256:resolved\n"), nil
@@ -359,7 +360,18 @@ func provisionDockerCapturingExecs(t *testing.T, program string, passthrough []s
 		CloneURL:              "https://example.invalid/o/r.git",
 		SessionEnvPassthrough: passthrough,
 	})
-	return execScripts
+	// The mirror provisioner carries the same spec through af's own
+	// emitter path so its containerEnvEmissions is the expected set the
+	// wall must carry — derived from af's emitters, not a hand-written
+	// list (#8014 round-4) — and its trustPathUnpinnedScript is the wall
+	// a replay asserts it against.
+	mirror = &dockerProvisioner{
+		program:          program,
+		spec:             ProvisionSpec{Program: program, SessionEnvPassthrough: passthrough},
+		credentialMounts: []string{"mount"},
+	}
+	mirror.credentialEnvPins = credentialMountPinnedNames(mirror.agentName(), passthrough)
+	return execScripts, runArgv, mirror
 }
 
 // #7891 F15/F16 (the hard-stop fix): a forwarded XDG_CONFIG_HOME on a
@@ -433,7 +445,8 @@ func TestAfGitForwardedMarkerCarriesBareNames(t *testing.T) {
 // the predicate.
 func TestProvisionCloneScriptSuppressesImageTemplate(t *testing.T) {
 	var clone string
-	for _, script := range provisionDockerCapturingExecs(t, tmux.ProgramGemini, nil) {
+	execScripts, _, _ := provisionDockerCapturingExecs(t, tmux.ProgramGemini, nil)
+	for _, script := range execScripts {
 		if strings.Contains(script, "'git ") && strings.Contains(script, " clone ") {
 			clone = script
 		}
@@ -450,7 +463,8 @@ func TestProvisionCloneScriptSuppressesImageTemplate(t *testing.T) {
 // the agent-file write leaves the pane's git broken.
 func TestProvisionTrustWritesBothGitconfigs(t *testing.T) {
 	var trust string
-	for _, script := range provisionDockerCapturingExecs(t, tmux.ProgramGemini, nil) {
+	execScripts, _, _ := provisionDockerCapturingExecs(t, tmux.ProgramGemini, nil)
+	for _, script := range execScripts {
 		if strings.Contains(script, "safe.directory") {
 			trust = script
 		}
@@ -470,7 +484,8 @@ func TestProvisionTrustWritesBothGitconfigs(t *testing.T) {
 	// same mkdir + best-effort shape (Codex on #7891 N1).
 	t.Setenv("GIT_CONFIG_GLOBAL", "/operator/global.gitconfig")
 	trust = ""
-	for _, script := range provisionDockerCapturingExecs(t, tmux.ProgramGemini, []string{"GIT_CONFIG_GLOBAL"}) {
+	execScripts, _, _ = provisionDockerCapturingExecs(t, tmux.ProgramGemini, []string{"GIT_CONFIG_GLOBAL"})
+	for _, script := range execScripts {
 		if strings.Contains(script, "safe.directory") {
 			trust = script
 		}
