@@ -17,17 +17,10 @@ func (i *Instance) ValidateHandoffRuntimeAction(agent, account string) error {
 	view := i.lifecycleViewLocked()
 	if view.PendingAccountSwap && i.pendingAccountSwapRetryTargetLocked(agent, account) {
 		// Recovery owns this exact committed transaction, including the
-		// post-commit blind-teardown wedge. The latter marks
-		// StartupStateUnknown and clears Started while preserving the committed
-		// swap; this retry is the inspection the marker waits for, so suppress
-		// those gates alongside the pending-swap one. RebuildTeardownPending
-		// must lift too: the retry's respawn is the teardown's OWNER — the gate
-		// exists to fence NEW bindings, not the path that discharges the
-		// obligation (#5371 review).
-		view.PendingAccountSwap = false
-		view.StartupStateUnknown = false
-		view.Started = true
-		view.RebuildTeardownPending = false
+		// post-commit blind-teardown wedge and a row whose runtime provably
+		// died under the pending swap (#8022). LiveReady is the shape
+		// RuntimeActionHandoff admits for a replacement retry.
+		view = committedSwapRecoveryView(view, LiveReady)
 	}
 	i.mu.RUnlock()
 	return view.ValidateRuntimeAction(RuntimeActionHandoff)
@@ -65,6 +58,22 @@ func (i *Instance) pendingAccountSwapRetryTargetLocked(agent, account string) bo
 	return true
 }
 
+// pendingAccountSwapCommittedLocked is the session-domain mirror of the
+// daemon's committedAccountSwap decision minus its backend-capability check
+// (which cannot run under i.mu and is meaningless on a client-side rebuild
+// with no backend bound): the pending record's identity checkpoint landed —
+// its To IS the session's Account, written in the same critical section — and
+// the selection is consistent with the record's kind. It is what lets a
+// recorded-dead row project the restore verb only when the committed swap's
+// own recovery would admit it (#8022): an undecidable record's restore always
+// refuses, so projecting it would offer a control that can never succeed.
+// Caller holds i.mu.
+func (i *Instance) pendingAccountSwapCommittedLocked() bool {
+	pending := i.pendingAccountSwap
+	return pending != nil && strings.TrimSpace(pending.To) != "" &&
+		pending.To == i.Account && (i.accountAutoSelected || pending.Manual)
+}
+
 // PendingAccountSwapTarget reports the agent enum the committed manual swap was
 // requested under — the trailing ledger entry's To — or "" when no committed
 // manual transaction is pending. A same-agent alias (`--to aider` whose
@@ -94,18 +103,12 @@ func (i *Instance) BeginManualAccountSwap() error {
 	view := i.lifecycleViewLocked()
 	if pending := i.pendingAccountSwap; pending != nil && pending.Manual && pending.To == i.Account {
 		// Recovery owns this exact committed transaction, including healthy
-		// checkpoints and the post-commit blind-teardown wedge. The latter
-		// (ErrAccountSwapAgentTeardownBlind) marks StartupStateUnknown and
-		// clears Started while preserving the committed swap, so the explicit
-		// retry — the inspection the marker waits for — must reach the alreadySet
-		// recovery branches of resumeFromLimitLockedOutcome. Suppress the gates
-		// that exist to hold automatic retries back until that inspection lands
-		// — including RebuildTeardownPending, whose retrying respawn IS this
-		// path's destination (#5371 review).
-		view.PendingAccountSwap = false
-		view.StartupStateUnknown = false
-		view.Started = true
-		view.RebuildTeardownPending = false
+		// checkpoints, the post-commit blind-teardown wedge, and a row whose
+		// runtime provably died under the pending swap (#8022) — the explicit
+		// retry must reach the alreadySet recovery branches of
+		// resumeFromLimitLockedOutcome. LiveReady is the shape
+		// RuntimeActionHandoff admits for a replacement retry.
+		view = committedSwapRecoveryView(view, LiveReady)
 	}
 	if err := view.ValidateRuntimeAction(RuntimeActionHandoff); err != nil {
 		return err
@@ -581,134 +584,6 @@ func (i *Instance) CanRetryPendingAccountSwapNoticeDelivery() bool {
 func (i *Instance) pendingAutomaticAccountSwapDeliveryUnconfirmedLocked() bool {
 	return i.pendingAccountSwap != nil && !i.pendingAccountSwap.Manual &&
 		i.pendingAccountSwapDeliveryUnconfirmedLocked()
-}
-
-// CanConfirmPendingAccountSwapDelivery reports whether an operator can
-// retire a pending account swap's mission on the attestation that it
-// already landed — the same "it is already running" exit the agent-handoff
-// path gained in #4429, and the exit an ambiguous AUTOMATIC notice needs when
-// its re-verification window closed unanswered or never armed (#6767). Unlike
-// the retry predicate this DOES admit startup-unknown and orphaned-fence rows:
-// the daemon probes the pane before honoring the attestation, which is the
-// runtime proof those rows were missing.
-func (i *Instance) CanConfirmPendingAccountSwapDelivery() bool {
-	i.mu.RLock()
-	defer i.mu.RUnlock()
-	knownLive := i.liveness == LiveRunning || i.liveness == LiveReady || i.liveness == LiveLimitReached
-	dead := i.liveness == LiveLost || i.liveness == LiveDead || i.liveness == LiveArchived
-	return !i.userKilled && !dead && (i.startupStateUnknown || knownLive) &&
-		(i.inFlightOp == OpNone || i.inFlightOp == OpRespawning) &&
-		i.pendingAccountSwap != nil &&
-		i.pendingAccountSwap.ReplacementPanesStarted &&
-		confirmableHandoffDelivery(i.pendingAccountSwap.MissionDeliveryStatus)
-}
-
-// ConfirmPendingAccountSwapDelivery retires the pending account swap on the
-// operator's attestation that its mission already landed (#4429; any swap kind
-// since #6767). It is the account-swap half of ConfirmPendingHandoffDelivery:
-// the daemon has already probed the pane alive, so this method re-checks the
-// durable facts and then clears the transaction and its admitted launch plan,
-// lifts any orphaned replacement fence, and resolves a startup-unknown flag
-// the probe just disproved — all in one critical section so no later reader
-// can rebuild the wedge.
-//
-// The attestation also decides the row's liveness (#5023): a mission the
-// replacement agent already received means the agent HAS work, including on a
-// row a failed delivery left reading idle — clearing the marker there would
-// publish a record indistinguishable from an ordinary settled-idle session,
-// and fleet watch would emit the working → idle edge an automated driver acts
-// on. The row therefore settles on LiveRunning, the same state a successfully
-// delivered prompt leaves, and only the status monitor's own idle observation
-// — real pane evidence — moves it back.
-//
-// A row parked at its usage-limit wall splits on the wall's ATTRIBUTION, not
-// the swap's kind (#6799). Either kind may be parked at the INCOMING
-// identity's own wall — a manual swap whose replacement hit its quota before
-// mission submission (ParkManualAccountSwapAtLimit), an automatic swap whose
-// retry's readiness wait found the replacement's own quota
-// (ParkAutomaticAccountSwapAtLimit), or a committed swap whose pre-spawn wall
-// re-check found the committed identity limited before launch
-// (ParkCommittedAccountSwapAtLimit, #6925) — and LiveLimitReached is still the
-// honest state, it already publishes not-idle to fleet watch, and
-// ResumeLimitedSessions only owns rows that still carry it — flattening it
-// would strand a session whose poll is paused by an attach. The wall is the
-// incoming identity's only when its attribution matches on BOTH axes — the
-// account label (limit_account == pending.To) and the agent namespace
-// (limit_agent == pending.AccountAgent): a cross-agent manual swap may reuse
-// the outgoing label in a different provider's namespace (Claude `work` →
-// Codex `work`), where the account axis alone misattributes the outgoing
-// provider's wall to the incoming identity. Any OTHER parked wall is the
-// OUTGOING/ambient identity's (the #6764 shape): the confirm nils the
-// PendingAccountSwap pointer that AccountLimitEvidenceFromData guards
-// against re-attributing that wall to the committed replacement, so the
-// wall retires with the transaction — a confirmed notice already runs on
-// the incoming identity's own quota.
-func (i *Instance) ConfirmPendingAccountSwapDelivery(from, to string) error {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	pending := i.pendingAccountSwap
-	if pending == nil || pending.From != from || pending.To != to {
-		return fmt.Errorf("account swap from %q to %q is no longer pending", from, to)
-	}
-	if !pending.ReplacementPanesStarted {
-		return fmt.Errorf("account swap from %q to %q has no replacement panes; nothing could have been delivered", from, to)
-	}
-	if !confirmableHandoffDelivery(pending.MissionDeliveryStatus) {
-		return fmt.Errorf("account swap from %q to %q has no ambiguous delivery to confirm (status %q); retry-limit owns the resend", from, to, pending.MissionDeliveryStatus)
-	}
-	if i.userKilled {
-		return fmt.Errorf("session %q has a pending kill", i.Title)
-	}
-	if i.liveness == LiveLost || i.liveness == LiveDead || i.liveness == LiveArchived {
-		return fmt.Errorf("session %q has no live runtime to confirm against (liveness %v); restore owns this row", i.Title, i.liveness)
-	}
-	if i.inFlightOp != OpNone && i.inFlightOp != OpRespawning {
-		return fmt.Errorf("session %q is busy (%v)", i.Title, i.inFlightOp)
-	}
-	lv, op, resetAt := i.lifecycleStateLocked()
-	i.resolveStartupStateLocked()
-	if i.inFlightOp == OpRespawning {
-		// The daemon holds the op lock while calling, so a respawn fence still
-		// up here is orphaned bookkeeping — a crashed/abandoned resume — not a
-		// live operation. ClearOp preserves liveness and releases the row.
-		if err := i.transitionLocked(ClearOp()); err != nil {
-			return err
-		}
-	}
-	// Retire the launch plan with the transaction, as ClearPendingAccountSwap
-	// does: tabSpawnBlockedLocked refuses on either, so leaving the plan behind
-	// would keep new tabs refused until the daemon restarted.
-	i.stampHandoffConversationLocked()
-	i.pendingAccountSwap = nil
-	i.pendingAccountSwapUnwritten = false
-	i.accountSwapLaunch = nil
-	// The confirmed mission is work the incoming agent already has (#5023):
-	// publish working — the same liveness a delivered prompt produces — and
-	// leave the settle back to Ready to the monitor's own pane evidence. A
-	// limit-blocked row splits on the wall's attribution alone (doc comment
-	// above): either kind parked at the incoming identity's own wall keeps
-	// it, while a wall recorded against any other identity retires with the
-	// transaction it justified.
-	if !pending.Manual {
-		i.taskRunIdleEdgeHeld = false
-		i.taskRunTurnGateHeld = false
-	}
-	if i.liveness == LiveLimitReached {
-		if !i.pendingSwapIncomingWallLocked(pending) {
-			i.assignLivenessLocked(LiveRunning)
-			i.limitResetAt = time.Time{}
-			i.limitAgent = ""
-			i.limitAccount = ""
-			i.lastLimitWall.retired = true
-			i.lastLimitWall.retiredKnown = true
-			i.limitWallUnpersisted = true
-		}
-	} else {
-		_ = i.transitionLocked(ObserveLiveness(LiveRunning))
-	}
-	i.touchLocked()
-	i.noteStateChangeLocked(lv, op, resetAt)
-	return nil
 }
 
 // ReconcileAccountHandoffSnapshot mirrors the daemon-owned account identity —

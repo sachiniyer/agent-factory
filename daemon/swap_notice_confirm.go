@@ -185,6 +185,48 @@ func ambiguousSwapNoticeVerdict(status session.PromptDeliveryStatus) bool {
 // and announcement the send path's own success settles with. attemptedAt is
 // the compare-and-set carried into the session: a newer send's verdict refuses
 // evidence bound to the attempt before it (#6767).
+// unstrandDeadOriginSwapRetry is the #8022 N2 strand-guard, deferred from
+// resumeFromLimitLockedOutcome while its resume fence is still held. A
+// committed swap retried from a recorded-dead row settles LiveRunning the
+// moment its respawn proves a live runtime (the restorePendingLiveness call
+// there). If a LATER phase then fails — pane repair, readiness, or the notice
+// send — an AUTOMATIC swap would strand on Running: the scheduler's resume
+// admission is limit-or-manual only, so nothing re-admits the row but kill.
+// Restore the recorded death on that failure instead: the pending record
+// keeps owning the row, and Lost projects exactly the restore door that
+// re-enters this retry. A manual swap needs no such restore — Running is the
+// shape its scheduled retry already admits — and this is a no-op whenever the
+// swap retired (successful delivery) or the wall/death shape another arm
+// already wrote stands.
+//
+// The restore must be DURABLE before the resume fence drops: the respawn arm
+// already persisted LiveRunning (and a failed-verdict arm may persist again
+// on its way out), so an in-memory-only correction is overwritten — a restart
+// would reload Running with a pending swap the scheduler cannot re-admit,
+// which is the stranded shape this guard exists to remove.
+func (m *Manager) unstrandDeadOriginSwapRetry(
+	repoID, key string, instance *session.Instance, requestedTitle string,
+	accountSwap *autoAccountSwap, originalLiveness session.Liveness, resultErr error,
+) {
+	if resultErr == nil || accountSwap == nil || accountSwap.manual ||
+		(originalLiveness != session.LiveLost && originalLiveness != session.LiveDead) {
+		return
+	}
+	if _, _, stillPending := instance.PendingAccountSwap(); !stillPending {
+		return
+	}
+	if instance.GetLiveness() != session.LiveRunning {
+		return
+	}
+	if err := instance.RestoreLivenessUnderResumeFence(originalLiveness); err != nil {
+		m.warn().Printf("account-swap recovery for %q could not restore its recorded death: %v", requestedTitle, err)
+		return
+	}
+	if err := m.persistSettlement(repoID, key, instance); err != nil {
+		m.warn().Printf("account-swap recovery for %q restored its recorded death but could not persist it: %v", requestedTitle, err)
+	}
+}
+
 func (m *Manager) settlePendingSwapNotice(repoID, key string, instance *session.Instance, from, to string, attemptedAt time.Time) {
 	if err := instance.SettlePendingAccountSwapNoticeDelivery(from, to, attemptedAt); err != nil {
 		m.pausedMu.Lock()
@@ -204,4 +246,53 @@ func (m *Manager) settlePendingSwapNotice(repoID, key string, instance *session.
 	m.pausedMu.Lock()
 	delete(m.pendingSwapNoticeWatches, key)
 	m.pausedMu.Unlock()
+}
+
+// notePendingSwapRuntimeGone is the pending-swap skip's second observation
+// (#8022). The checkpointed liveness the skip protects answers "what state did
+// the swap record", never "is the runtime still there" — so a backing tmux
+// session's death went unobserved and the row projected Ready forever while
+// refusing every verb. A CONCLUSIVE absence answer — the tmux session
+// positively gone, or the sandbox's own not-provisioned sentinel — is the one
+// observation that hands the row to the pending record's own recovery: the
+// committed swap's retry owns its restore, and a Lost row under a pending
+// swap projects exactly the verb that reaches it. An answered-alive probe
+// keeps the checkpoint untouched, and an unanswered or ambiguous one keeps
+// today's behaviour: the row stays owned by ResumeLimitedSessions exactly as
+// the skip intends. Liveness is OBSERVED, not overwritten: ObserveLiveness
+// rides the epoch captured before the probe, so a fence that rose mid-probe
+// wins the race and keeps its own writer's liveness.
+//
+// The observation may move only the row no automatic owner retires — the
+// #8022 orphan shape, a pending swap whose unconfirmed verdict keeps it off
+// the scheduler by design. accountSwapScheduledResumeEligible is exactly the
+// scheduler's own admission: a committed swap whose verdict permits a retry
+// (never attempted or positively missed) is recovered by
+// ResumeLimitedSessions in the SAME tick, and recording Lost first would
+// steal the row back from that owner mid-flight — the restore door admits it,
+// but its scheduler had already owned it.
+func (m *Manager) notePendingSwapRuntimeGone(repoID, key string, instance *session.Instance) {
+	op, epoch := instance.InFlightOpAndEpoch()
+	if op != session.OpNone || !instance.Started() {
+		return
+	}
+	if accountSwapScheduledResumeEligible(instance) {
+		return
+	}
+	switch probeLiveness(instance, instance.AgentServer()) {
+	case probeAbsent, probeAnsweredDead:
+	default:
+		return
+	}
+	before := instance.GetLiveness()
+	if before == session.LiveLost {
+		return // already converged — nothing left to record
+	}
+	beforeReset, _ := instance.LimitResetAt()
+	beforeEvidence := instance.LimitResetEvidence()
+	if err := instance.Transition(session.ObserveLiveness(session.LiveLost).AtEpoch(epoch)); err != nil {
+		return
+	}
+	m.warn().Printf("session %q's runtime is provably gone under a pending account swap — marking it lost so the committed swap's recovery owns it (#8022)", instance.Title)
+	m.persistPollChange(repoID, instance, before, beforeReset, beforeEvidence, false)
 }

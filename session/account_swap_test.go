@@ -816,16 +816,83 @@ func TestPendingAccountSwapHandoffAdmitsOnlySameTargetRetry(t *testing.T) {
 	stale.Account = "ambient"
 	require.ErrorContains(t, stale.ValidateHandoffRuntimeAction("", "work"), "account swap")
 
-	// The exemption clears only the pending-swap axis: a pending swap on a lost
-	// session still refuses on liveness, and an in-flight operation still
-	// refuses on the op fence.
+	// The exemption clears only the pending-swap axis, and it also owns the
+	// liveness axis for a committed retry: a swap whose runtime provably died
+	// under the pending record converges through this same retry (#8022) —
+	// the recorded death is normalized into the handoff admission shape so
+	// the committed transaction's own recovery can re-spawn under the
+	// committed account. A NON-committed pending marker on a lost row keeps
+	// the liveness refusal, and an in-flight operation still refuses on the
+	// op fence.
 	lost := newPending()
 	lost.liveness = LiveLost
-	require.ErrorContains(t, lost.ValidateHandoffRuntimeAction("", "work"), "restore it first")
+	require.NoError(t, lost.ValidateHandoffRuntimeAction("", "work"),
+		"the committed swap's retry is the recorded-death recovery path (#8022)")
+
+	lostUncommitted := newPending()
+	lostUncommitted.liveness = LiveLost
+	lostUncommitted.Account = "ambient"
+	require.ErrorContains(t, lostUncommitted.ValidateHandoffRuntimeAction("", "work"), "account swap",
+		"an uncommitted record still cannot decide which side owns the row")
 
 	busy := newPending()
 	busy.inFlightOp = OpReplacing
 	require.ErrorContains(t, busy.ValidateHandoffRuntimeAction("", "work"), "busy")
+}
+
+// TestPendingAccountSwapRecoveryAdmitsTheCommittedRetryOnAGoneRuntime is the
+// #8022 convergence: a session recorded Lost/Dead under a committed pending
+// swap is no longer verb-less — the lifecycle projection offers Restore, and
+// the transaction's own recovery enters through the same begins the healthy
+// wedge uses: the --account retry's handoff admission, BeginManualAccountSwap
+// (the manual committed retry), and BeginLimitResume (the resume-limit-axis
+// retry). Each normalizes the recorded death into the admission shape its
+// action requires rather than refusing on a liveness the recovery's own probe
+// is about to re-decide.
+func TestPendingAccountSwapRecoveryAdmitsTheCommittedRetryOnAGoneRuntime(t *testing.T) {
+	newPending := func() *Instance {
+		inst := accountSwapTestInstance("claude")
+		_, err := inst.SelectAccountForHandoff("ambient", "work", "claude", "claude", false, HandoffReasonManual, "", "continue the mission")
+		require.NoError(t, err)
+		inst.inFlightOp = OpNone
+		return inst
+	}
+
+	for _, dead := range []Liveness{LiveLost, LiveDead} {
+		lost := newPending()
+		lost.liveness = dead
+		// The verb a recorded-dead pending row projects is Restore — routing
+		// to the committed swap's recovery — on BOTH halves of the shared
+		// predicate (the domain read and the serialized projection).
+		require.Equal(t, LifecycleActionRestore, lost.LifecycleAction())
+		require.Equal(t, LifecycleActionRestore, lost.ToInstanceData().LifecycleAction)
+
+		require.NoError(t, lost.ValidateHandoffRuntimeAction("", "work"))
+		require.NoError(t, lost.BeginManualAccountSwap())
+		lost.inFlightOp = OpNone
+		require.NoError(t, lost.BeginLimitResume())
+		lost.inFlightOp = OpNone
+	}
+
+	// Live rows behave exactly as before the fix: the pending fence still
+	// hides every lifecycle verb while the committed retry alone is admitted.
+	live := newPending()
+	require.Equal(t, LifecycleActionNone, live.LifecycleAction())
+	require.Equal(t, LifecycleActionNone, live.ToInstanceData().LifecycleAction)
+
+	// An UNCOMMITTED pending marker on a dead row projects no restore verb at
+	// all — the restore fork always refuses on a record that cannot prove
+	// commitment, so projecting Restore would offer a door that cannot open —
+	// and the begins keep their ordinary refusals.
+	uncommitted := newPending()
+	uncommitted.liveness = LiveLost
+	uncommitted.Account = "ambient"
+	require.Equal(t, LifecycleActionNone, uncommitted.LifecycleAction(),
+		"restore always refuses an uncommitted record — the verb must not be projected")
+	require.Equal(t, LifecycleActionNone, uncommitted.ToInstanceData().LifecycleAction)
+	require.ErrorContains(t, uncommitted.ValidateHandoffRuntimeAction("", "work"), "account swap")
+	require.ErrorContains(t, uncommitted.BeginManualAccountSwap(), "account swap")
+	require.ErrorContains(t, uncommitted.BeginLimitResume(), "not blocked on a usage limit")
 }
 
 // TestPendingAccountSwapRefusalsNameAccountsAndRetry is the #6773 property for

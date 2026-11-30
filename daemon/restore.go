@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/agentproto"
+	"github.com/sachiniyer/agent-factory/internal/shellsuggest"
 	"github.com/sachiniyer/agent-factory/session"
 )
 
@@ -112,6 +114,13 @@ func (m *Manager) RestoreSession(req RestoreSessionRequest) (string, session.Ins
 		path, restoreErr := m.restoreArchivedInstance(instance, repoID, title)
 		return path, resolved, restoreErr
 	case session.LiveLost, session.LiveDead:
+		// A row recorded gone under a pending account swap does not take the
+		// ordinary restore: the durable transaction, not the liveness record,
+		// owns which account a recovery runs under (#8022).
+		if _, _, pending := instance.PendingAccountSwap(); pending {
+			path, restoreErr := m.restorePendingSwapLostSession(repoID, title, instance)
+			return path, resolved, restoreErr
+		}
 		path, restoreErr := m.restoreLostOrDeadSession(repoID, title, instance, req.ForceReap)
 		return path, resolved, restoreErr
 	default:
@@ -129,9 +138,113 @@ func (m *Manager) RestoreSession(req RestoreSessionRequest) (string, session.Ins
 	}
 }
 
+// restorePendingSwapLostSession is the Lost/Dead arm of a pending account swap
+// (#8022): the runtime is recorded gone while the durable transaction still
+// owns the row, and the transaction — not the liveness record — decides which
+// account a recovery runs under.
+//
+// A COMMITTED swap has already moved the session's account to the incoming
+// one, so it converges through the committed transaction's own retry:
+// resumeFromLimitLockedOutcome re-proves the runtime and repairs or re-spawns
+// the replacement under the COMMITTED account — never the swapped-away one the
+// pending record's From names. That is also why this forks BEFORE
+// restoreLostOrDeadSession's claim and fence: an ordinary Lost restore would
+// respawn under whatever account the row last had without the transaction's
+// panes, verdict, or durable obligation, and the committed retry's own
+// machinery already owns every lock the recovery needs.
+//
+// A record the committed-swap test does not recognize splits two ways. An
+// UNCOMMITTED one (its To never became the session's Account) cannot say
+// which side owns recovery — the identity checkpoint never landed — so the
+// refusal names only the exits THIS row admits: the --delivered attestation
+// when its verdict is still confirmable, and kill. A record whose To DID land
+// as the account is committed — the refusal says so — but the swap's own
+// recovery cannot drive it (an unsupported backend, or a record that no
+// longer matches the selection), so the same exits apply.
+func (m *Manager) restorePendingSwapLostSession(repoID, title string, instance *session.Instance) (string, error) {
+	key := daemonInstanceKey(repoID, title)
+	unlock := m.lockTarget(repoID, title)
+	defer unlock()
+	beforeRestoreOperationLock()
+	opLock, _, err := m.lockSessionOperationWithin(key, "restore", title)
+	if err != nil {
+		return "", err
+	}
+	defer opLock.Unlock()
+	m.mu.Lock()
+	current := m.instances[key]
+	m.mu.Unlock()
+	if current != instance {
+		return "", fmt.Errorf("session %q changed state before restore could start", title)
+	}
+	swap := committedAccountSwap(instance)
+	if swap == nil {
+		from, to, stillPending := instance.PendingAccountSwap()
+		if !stillPending {
+			return "", fmt.Errorf("session %q's pending account swap retired before restore could start; retry the restore", title)
+		}
+		return "", pendingSwapRestoreRefusal(title, instance, from, to)
+	}
+	outcome, _, err := m.resumeFromLimitLockedOutcome(repoID, key, instance, title, swap, true)
+	if err != nil {
+		if outcome == resumePerformed || isMutationCommitted(err) {
+			return restoredArchiveResult(instance, instance.GetWorktreePath(), err)
+		}
+		return "", err
+	}
+	if outcome != resumePerformed {
+		return "", fmt.Errorf("cannot restore session %q: its committed account swap declined the retry", title)
+	}
+	return restoredArchiveResult(instance, instance.GetWorktreePath())
+}
+
+// pendingSwapRestoreRefusal renders the dead-row pending-swap refusal: the
+// reason the swap's own recovery could not drive this row, then ONLY the
+// exits the row actually admits. "Never committed" is stated only when the
+// record's To never landed as the session's Account — To == Account is sound
+// proof of commitment, and calling that record uncommitted would misdirect
+// the operator. --delivered is named only while CanConfirmPendingAccountSwapDelivery
+// admits it; kill is always the destructive exit.
+func pendingSwapRestoreRefusal(title string, instance *session.Instance, from, to string) error {
+	current, currentAuto := instance.AccountSelection()
+	manual, _ := instance.PendingManualAccountSwap()
+	var reason string
+	switch {
+	case strings.TrimSpace(to) == "" || current != to:
+		reason = fmt.Sprintf("its account swap from %q to %q never committed — the identity checkpoint never landed — so af cannot prove which account a recovery would run under", from, to)
+	case !instance.SupportsAutomaticAccountSwap():
+		reason = fmt.Sprintf("its account swap committed to %q, but this session's backend cannot run the swap's own recovery", to)
+	case !currentAuto && !manual:
+		reason = fmt.Sprintf("its account swap committed to %q, but the recorded transaction no longer matches the session's account selection", to)
+	default:
+		reason = fmt.Sprintf("its account swap committed to %q, but af cannot prove the recorded transaction still owns recovery", to)
+	}
+	var exits []string
+	if instance.CanConfirmPendingAccountSwapDelivery() {
+		delivered := shellsuggest.PositionalCommand("af", []string{"sessions", "retry-limit", "--delivered"}, title)
+		exits = append(exits, fmt.Sprintf("if the replacement's notice already landed, `%s` retires the pending record and hands the row to ordinary restore", delivered))
+	}
+	kill := shellsuggest.PositionalCommand("af", []string{"sessions", "kill"}, title)
+	exits = append(exits, fmt.Sprintf("`%s` removes the row", kill))
+	return fmt.Errorf("cannot restore session %q: %s. %s", title, reason, strings.Join(exits, "; "))
+}
+
+// startupUnknownRestoreCandidate reports whether the runtime-action refusal a
+// row just produced is the one restore may still overrule: startup-unknown
+// and not user-killed (a killed row's refusal is pending-kill and never lifts).
+// The locked arm of restoreLostOrDeadSession owns the probe-backed door.
+func startupUnknownRestoreCandidate(v session.LifecycleView) bool {
+	return v.StartupStateUnknown && !v.UserKilled
+}
+
 func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *session.Instance, force bool) (string, error) {
 	if err := instance.ValidateRuntimeAction(session.RuntimeActionRestoreLostOrDead); err != nil {
-		return "", fmt.Errorf("cannot restore: %w", err)
+		// The startup-unknown refusal is not decided by this cheap pre-check:
+		// the locked validation below owns that row's probe-backed door
+		// (#8022) — the marker waits for an inspection only a probe supplies.
+		if !startupUnknownRestoreCandidate(instance.LifecycleView()) {
+			return "", fmt.Errorf("cannot restore: %w", err)
+		}
 	}
 	if session.IsReservedTitle(instance.Title) {
 		return "", fmt.Errorf("cannot manually restore reserved session %q", title)
@@ -245,7 +358,48 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 	view := instance.LifecycleView()
 	afterRestoreLivenessSnapshot()
 	if err := view.ValidateRuntimeAction(session.RuntimeActionRestoreLostOrDead); err != nil {
-		return "", fmt.Errorf("cannot restore: %w", err)
+		if !startupUnknownRestoreCandidate(view) {
+			return "", fmt.Errorf("cannot restore: %w", err)
+		}
+		// The startup-unknown refusal is the one this verb may still overrule.
+		// The marker suppresses AUTOMATIC recovery because a probe under the
+		// recorded spelling cannot prove the runtime absent (#2207) — and an
+		// explicit restore is the inspection the marker exists to wait for, so
+		// its operator-budget probe is the proof: a live answer re-establishes
+		// the binding — resolve the marker and heal the row in place. Any other
+		// answer leaves kill as the honest exit: silence under the recorded
+		// name does not prove the runtime is gone under its true one.
+		//
+		// This is also the door a Lost/Dead row keeps when --delivered retires
+		// its pending swap under this marker (#8022 review): the committed
+		// retry dies with the record, so this probe-backed heal is the
+		// recovery that remains — explicit, and never an automatic loop's.
+		if probe := probeLivenessForOperator(instance, instance.AgentServer()); probe != probeAlive {
+			return "", fmt.Errorf(
+				"cannot restore session %q: its startup state was never proven and its recorded binding did not answer alive — the runtime may still exist under a name af cannot address; inspect its workspace and runtime before explicitly removing it",
+				title)
+		}
+		m.info().Printf("restore of %q: its startup state was unproven, but the recorded binding answers as alive — resolving the marker and clearing the recorded death", title)
+		instance.ResolveStartupState()
+		_ = instance.Transition(session.ObserveLiveness(session.LiveRunning))
+		instance.ClearLostRestoreFailure()
+		instance.ClearLostRestoreWait()
+		// The probe answered: transport evidence, so the outage flag retires too.
+		instance.ClearUnreachable()
+		stateKey := stableSessionKey(repoID, instance)
+		m.clearRemoteLoss(stateKey)
+		m.clearLostRestoreEpisode(stateKey)
+		// The heal rebuilds no worktree, so admission's span ends here —
+		// persistSettlement takes the repo start lock, and holding admission
+		// across it inverts CreateSession's start->admission order (#6197).
+		releaseAdmission()
+		if settleErr := m.persistSettlement(repoID, key, instance); settleErr != nil {
+			failure := fmt.Errorf(
+				"session %q was confirmed alive, but its healed state could not be written to disk: %w",
+				title, settleErr)
+			return restoredArchiveResult(instance, instance.GetWorktreePath(), failure)
+		}
+		return restoredArchiveResult(instance, instance.GetWorktreePath())
 	}
 	switch view.Liveness {
 	case session.LiveLost:

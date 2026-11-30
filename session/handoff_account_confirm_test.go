@@ -373,9 +373,12 @@ func TestCanConfirmPendingAccountSwapDelivery(t *testing.T) {
 		{name: "replacement panes never started", mutate: func(i *Instance) { i.pendingAccountSwap.ReplacementPanesStarted = false }},
 		{name: "no pending swap", mutate: func(i *Instance) { i.pendingAccountSwap = nil }},
 		{name: "kill tombstone", mutate: func(i *Instance) { i.userKilled = true }},
-		{name: "lost", mutate: func(i *Instance) { i.liveness = LiveLost }},
-		{name: "lost and startup unknown", mutate: func(i *Instance) { i.liveness = LiveLost; i.startupStateUnknown = true }},
-		{name: "dead", mutate: func(i *Instance) { i.liveness = LiveDead }},
+		// A row recorded Lost/Dead is admitted (#8022): the attestation there
+		// retires the delivery obligation alone — restore owns the runtime
+		// question — so it needs no pane-alive proof and none is asked of it.
+		{name: "lost — retires the obligation, restore owns the runtime", mutate: func(i *Instance) { i.liveness = LiveLost }, want: true},
+		{name: "lost and startup unknown", mutate: func(i *Instance) { i.liveness = LiveLost; i.startupStateUnknown = true }, want: true},
+		{name: "dead", mutate: func(i *Instance) { i.liveness = LiveDead }, want: true},
 		{name: "archived", mutate: func(i *Instance) { i.liveness = LiveArchived }},
 		{name: "no proven liveness", mutate: func(i *Instance) { i.liveness = LivenessUnset }},
 		{name: "another op in flight", mutate: func(i *Instance) { i.inFlightOp = OpKilling }},
@@ -527,7 +530,7 @@ func TestConfirmPendingAccountSwapDeliveryRefusals(t *testing.T) {
 		{name: "no replacement panes", from: "work", to: "personal", mutate: func(i *Instance) { i.pendingAccountSwap.ReplacementPanesStarted = false }},
 		{name: "not delivered", from: "work", to: "personal", mutate: func(i *Instance) { i.pendingAccountSwap.MissionDeliveryStatus = PromptNotDelivered }},
 		{name: "kill tombstone", from: "work", to: "personal", mutate: func(i *Instance) { i.userKilled = true }},
-		{name: "lost", from: "work", to: "personal", mutate: func(i *Instance) { i.liveness = LiveLost }},
+		{name: "archived — archive restore, not a delivery attestation, owns it", from: "work", to: "personal", mutate: func(i *Instance) { i.liveness = LiveArchived }},
 		{name: "busy", from: "work", to: "personal", mutate: func(i *Instance) { i.inFlightOp = OpArchiving }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -549,4 +552,41 @@ func TestConfirmPendingAccountSwapDeliveryRefusals(t *testing.T) {
 		inst.pendingAccountSwap = nil
 		require.Error(t, inst.ConfirmPendingAccountSwapDelivery("work", "personal"))
 	})
+}
+
+// The #8022 exit: a row recorded Lost/Dead under a confirmable pending swap
+// admits the attestation — it retires the obligation alone while restore keeps
+// owning the runtime question, so the recorded liveness stands instead of
+// publishing Running for a pane nothing proved alive.
+func TestConfirmPendingAccountSwapDeliveryOnAGoneRuntimeRetiresOnlyTheObligation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		dead Liveness
+	}{
+		{name: "lost", dead: LiveLost},
+		{name: "dead", dead: LiveDead},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inst := confirmableManualSwap(PromptSentUnverified)
+			inst.ID = "swap-id"
+			inst.liveness = tc.dead
+			// The blind-teardown marker shape: startup-unknown is runtime proof
+			// the skipped probe never supplied, so --delivered must leave it
+			// gated on a recovery's own probe (#8022 N3).
+			inst.MarkStartupStateUnknown()
+			require.True(t, inst.CanConfirmPendingAccountSwapDelivery())
+
+			require.NoError(t, inst.ConfirmPendingAccountSwapDelivery("work", "personal"))
+
+			require.Nil(t, inst.pendingAccountSwap, "the confirm retires the pending swap")
+			require.Nil(t, inst.accountSwapLaunch, "and its admitted launch plan")
+			require.Equal(t, tc.dead, inst.GetLiveness(),
+				"the recorded death stands — no Running is published for a pane nothing proved alive")
+			require.True(t, inst.StartupStateUnknown(),
+				"the startup-unknown marker stays — only a recovery's own probe may resolve it")
+			require.Equal(t, LifecycleActionNone, inst.LifecycleAction(),
+				"the marker still fences every verb — the restore door opens only once a probe resolves it")
+			require.NoError(t, inst.TabSpawnBlocked())
+		})
+	}
 }

@@ -271,7 +271,17 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 			requestedTitle, accountSwapIdentity(accountSwap.accountNamespace(), accountSwap.to), resultErr)}
 	}()
 	originalLiveness := instance.GetLiveness()
-	restorePendingLiveness := func(resetAt time.Time) error {
+	restorePendingLiveness := func(resetAt time.Time, swapSettled session.Liveness) error {
+		if accountSwap != nil && (originalLiveness == session.LiveLost || originalLiveness == session.LiveDead) {
+			// A committed swap parked on a recorded-dead row never reparks a
+			// limit wall — nothing in this attempt observed quota evidence
+			// (#8022). The failure call site restores the recorded death itself;
+			// a successful respawn proved a live runtime and settles
+			// LiveRunning, so the completed delivery below publishes the answer
+			// it earned rather than a death it disproved. Either way the
+			// pending record keeps owning the row.
+			return instance.RestoreLivenessUnderResumeFence(swapSettled)
+		}
 		if manual && (originalLiveness == session.LiveRunning || originalLiveness == session.LiveReady) {
 			// The pending manual transaction is the recovery obligation. A healthy
 			// handoff must never manufacture quota evidence for the selected account.
@@ -281,7 +291,11 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 		}
 		return m.reparkLimitUnderResumeFence(instance, resetAt)
 	}
-	if !instance.LimitReached() && !manual {
+	if !instance.LimitReached() && !manual && !(accountSwap != nil && accountSwap.alreadySet) {
+		// A committed swap is admitted at any liveness: its checkpointed
+		// transaction — not a limit wall — is what this recovery finishes, and a
+		// row recorded gone under it would otherwise refuse the only verb that
+		// converges it (#8022).
 		return resumeNotPerformed, conversation, nil
 	}
 	m.mu.Lock()
@@ -352,6 +366,12 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 		if instance.EndLimitResume() {
 			m.publishSessionSnapshot(repoID, instance)
 		}
+	}()
+	// Registered AFTER the EndLimitResume defer above so it runs while
+	// OpRespawning is still held — RestoreLivenessUnderResumeFence refuses
+	// otherwise (#8022 N2: the strand-guard's own comment explains the shape).
+	defer func() {
+		m.unstrandDeadOriginSwapRetry(repoID, key, instance, requestedTitle, accountSwap, originalLiveness, resultErr)
 	}()
 
 	forceRespawn := false
@@ -683,7 +703,7 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 		releaseAdmission()
 		if rerr != nil {
 			if accountSwap != nil {
-				if perr := restorePendingLiveness(resetAt); perr != nil {
+				if perr := restorePendingLiveness(resetAt, originalLiveness); perr != nil {
 					rerr = errors.Join(rerr, perr)
 				}
 				if errors.Is(rerr, session.ErrAccountSwapAgentTeardownBlind) {
@@ -770,7 +790,7 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 		// through prompt delivery now (#2997), and the plain SetLimitReached refuses
 		// while any op is in flight — it would no-op here and lose this episode's
 		// reset time, which the auto-resume scheduler schedules off.
-		if perr := restorePendingLiveness(resetAt); perr != nil {
+		if perr := restorePendingLiveness(resetAt, session.LiveRunning); perr != nil {
 			return resumeNotPerformed, conversation, fmt.Errorf("failed to restore the limit window for %q: %w", requestedTitle, perr)
 		}
 		// Write the respawn's durable state NOW, not at the end of the happy path
@@ -933,6 +953,16 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 	if manual {
 		// Successful delivery starts work even if the outgoing agent was idle.
 		// Keep original liveness only on the failure paths above.
+		_ = instance.Transition(session.ObserveLiveness(session.LiveRunning))
+	} else if accountSwap != nil &&
+		(originalLiveness == session.LiveLost || originalLiveness == session.LiveDead) &&
+		instance.GetLiveness() == originalLiveness {
+		// A committed automatic swap retried from a recorded death on the
+		// probe-alive arm never ran a respawn, so restorePendingLiveness never
+		// settled the answer its probe and this delivery both proved — and
+		// ClearLimitReachedSent above no-ops on Lost/Dead. Publishing the
+		// recorded death here would persist a dead row with its pending swap
+		// already cleared: kill-only until a later poll repairs it.
 		_ = instance.Transition(session.ObserveLiveness(session.LiveRunning))
 	}
 	// Lower the fence HERE, before the completion payload is built (#3004 review).

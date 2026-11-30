@@ -139,13 +139,22 @@ func (m *Manager) confirmHandoffDeliveryConversation(req ConfirmHandoffDeliveryR
 	// This is an operator one-shot RPC under the per-session op lock, so the
 	// probe uses probeLivenessForOperator's budget (remoteConfirmProbeTimeout),
 	// not the poll loop's 5s tie-break budget — see remoteloss.go.
-	switch probe := probeLivenessForOperator(instance, instance.AgentServer()); probe {
-	case probeAlive:
-	default:
-		return false, session.HandoffConversation{}, fmt.Errorf(
-			"session %q's runtime could not be confirmed live (%s); "+
-				"if the pane is gone, restore or kill owns this row — confirmation retires the mission, it does not resurrect the runtime",
-			title, probe.notAliveReason())
+	//
+	// The exception is a row already recorded Lost/Dead under a pending account
+	// swap (#8022): the probe could only re-answer what the record already
+	// says, and requiring alive here would make --delivered unreachable on the
+	// rows it exists to release. The attestation retires the delivery
+	// obligation alone — the recorded liveness stands and restore owns the
+	// runtime question.
+	if !(confirmSwap && (instance.GetLiveness() == session.LiveLost || instance.GetLiveness() == session.LiveDead)) {
+		switch probe := probeLivenessForOperator(instance, instance.AgentServer()); probe {
+		case probeAlive:
+		default:
+			return false, session.HandoffConversation{}, fmt.Errorf(
+				"session %q's runtime could not be confirmed live (%s); "+
+					"if the pane is gone, restore or kill owns this row — confirmation retires the mission, it does not resurrect the runtime",
+				title, probe.notAliveReason())
+		}
 	}
 
 	switch {

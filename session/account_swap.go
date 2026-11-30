@@ -557,3 +557,30 @@ func setTabAccountEnvironment(tab *Tab, agent, account string) error {
 	}
 	return nil
 }
+
+// committedSwapRecoveryView returns the lifecycle view the committed swap's own
+// recovery may act on. The suppressed gates exist to hold OTHER transactions
+// and automatic retries back — the pending-swap fence refuses every runtime
+// action but the recorded transaction's own retry, StartupStateUnknown and the
+// cleared Started flag are the post-commit blind-teardown wedge's "suppress
+// automatic retries until inspection" marker (the explicit retry IS the
+// inspection), and RebuildTeardownPending fences NEW bindings while this
+// retry's respawn is the teardown's owner (#5371 review).
+//
+// A row whose runtime provably died under the pending swap arrives Lost/Dead
+// (#8022): the liveness the recovery validated against is gone, but the
+// committed transaction still owns the retry — its own probe re-decides
+// liveness, and its respawn arm already handles a gone runtime. normalized is
+// the live shape the action admission expects: LiveReady for the handoff-axis
+// begins (RuntimeActionHandoff admits Running/Ready/LimitReached), or
+// LiveLimitReached for BeginLimitResume's RuntimeActionResumeLimit.
+func committedSwapRecoveryView(view LifecycleView, normalized Liveness) LifecycleView {
+	view.PendingAccountSwap = false
+	view.StartupStateUnknown = false
+	view.Started = true
+	view.RebuildTeardownPending = false
+	if view.Liveness == LiveLost || view.Liveness == LiveDead {
+		view.Liveness = normalized
+	}
+	return view
+}
