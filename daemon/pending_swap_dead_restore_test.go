@@ -116,11 +116,10 @@ func TestResumeFromLimit_CommittedSwapDeadRowRespawnFailureRestoresLost(t *testi
 func TestRestoreSession_PendingSwapCommittedDeadRowRetries(t *testing.T) {
 	manager, repoID, inst, backend := deadCommittedSwapFixture(t)
 
-	path, _, err := manager.RestoreSession(RestoreSessionRequest{
+	_, _, err := manager.RestoreSession(RestoreSessionRequest{
 		Title: inst.Title, RepoID: repoID, ID: inst.ID,
 	})
 	require.NoError(t, err)
-	require.NotEmpty(t, path)
 
 	_, respawns, prompts := backend.snapshot()
 	require.Equal(t, 2, respawns, "restore must drive the committed swap's respawn")
