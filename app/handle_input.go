@@ -62,8 +62,11 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 	// The line-clear key empties the title, as it does in every other TUI text
-	// field (#4846).
+	// field (#4846). It is also an editing key, so it ends any replace-on-type
+	// arming a refusal set: typing after it appends to the cleared field as
+	// usual (#8026).
 	if ui.IsClearLineKey(msg) {
+		m.namingTitleRejected.Store(false)
 		if err := instance.SetTitle(""); err != nil {
 			return m, m.handleError(err)
 		}
@@ -94,14 +97,14 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			title = m.namingPlaceholder
 		}
 		if strings.TrimSpace(title) == "" {
-			return m, m.handleNotice(fmt.Errorf("title cannot be empty"))
+			return m.refuseNamingTitle(fmt.Errorf("title cannot be empty"))
 		}
 		// The input paths all clamp to the cap, so an overlong title here means
 		// the field was seeded some other way (a restored failed-create draft).
 		// Refusing keeps the field editable and creates nothing — the same
 		// contract the naming-row input keeps (#5481).
 		if runewidth.StringWidth(title) > 32 {
-			return m, m.handleNotice(fmt.Errorf("title cannot be longer than 32 characters"))
+			return m.refuseNamingTitle(fmt.Errorf("title cannot be longer than 32 characters"))
 		}
 		// "root" is reserved for the daemon-managed root agent (#1106). The
 		// daemon's reserveCreate is the authoritative gate; rejecting here
@@ -114,7 +117,7 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// here too — and a hand-copied message is exactly what let this check
 		// and the daemon drift into refusing different sets in the first place.
 		if err := session.ReservedTitleRefusalFor(title, instance.Path); err != nil {
-			return m, m.handleNotice(err)
+			return m.refuseNamingTitle(err)
 		}
 		for _, other := range m.store.GetInstances() {
 			if other == instance {
@@ -132,9 +135,9 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				// different sessions (#7136). A case or branch variant names
 				// both titles, because there they differ.
 				if other.Title == title {
-					return m, m.handleNotice(fmt.Errorf("session with title %q already exists", title))
+					return m.refuseNamingTitle(fmt.Errorf("session with title %q already exists", title))
 				}
-				return m, m.handleNotice(fmt.Errorf("a session titled %q conflicts with existing session %q", title, other.Title))
+				return m.refuseNamingTitle(fmt.Errorf("a session titled %q conflicts with existing session %q", title, other.Title))
 			}
 		}
 		// Which runtime this create lands on, resolved from the PENDING selection
@@ -154,7 +157,7 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}, instance.Path)
 		if backendKindErr == nil && backendKind == session.BackendHook {
 			if !session.RemoteHookTitleHasSpecificSlug(title) {
-				return m, m.handleNotice(fmt.Errorf(
+				return m.refuseNamingTitle(fmt.Errorf(
 					"remote hook session title %q must retain at least one ASCII letter or digit after hook-name sanitization",
 					title,
 				))
@@ -170,7 +173,7 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				existing = append(existing, other)
 			}
 			if dup := session.FindSlugCollision(title, existing); dup != "" {
-				return m, m.handleNotice(fmt.Errorf(
+				return m.refuseNamingTitle(fmt.Errorf(
 					"a remote session titled %q already maps to hook name %q",
 					dup, session.Slugify(title),
 				))
@@ -390,6 +393,10 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m.appendToNamingTitle(string(cleanRunes))
 	case tea.KeyBackspace:
+		// An editing key keeps the rejected text for amendment, so it also
+		// ends the replace-on-type arming a refusal set (#8026): the next
+		// typed character appends to what is left, as usual.
+		m.namingTitleRejected.Store(false)
 		runes := []rune(instance.Title)
 		if len(runes) == 0 {
 			return m, nil
@@ -427,6 +434,15 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// refuseNamingTitle reports the naming field's refusal of the title it still
+// holds: the rejected text stays, armed for replace-on-type (#8026), so the
+// next printable keystroke retypes it wholesale rather than appending to it.
+// An editing key disarms first, so the text can also be amended in place.
+func (m *home) refuseNamingTitle(err error) (tea.Model, tea.Cmd) {
+	m.namingTitleRejected.Store(true)
+	return m, m.handleNotice(err)
+}
+
 // appendToNamingTitle appends suffix to the naming field's title, clamping the
 // result to the 32-cell cap. Overflow input is TRUNCATED with a notice saying
 // so rather than refused (#5481): a paste can arrive split across several
@@ -437,11 +453,20 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 // reports that the rest was dropped. Typed input at the cap behaves the same —
 // the extra keystroke is dropped and the notice explains why.
 //
+// While a refused title is armed (#8026), the first printable input REPLACES
+// it instead of appending — the safe retype after a rejection. An input that
+// lands no printable runes (a control-only paste payload) is not a keystroke,
+// so it neither replaces nor disarms.
+//
 // The length cap and its notice are user feedback; the SetTitle error is not
 // (see the commit site in handleStateNew) — it keeps ERROR severity here too.
 func (m *home) appendToNamingTitle(suffix string) (tea.Model, tea.Cmd) {
 	instance := m.namingInstance
 	newTitle := instance.Title + suffix
+	if suffix != "" && m.namingTitleRejected.Load() {
+		newTitle = suffix
+		m.namingTitleRejected.Store(false)
+	}
 	truncated := runewidth.StringWidth(newTitle) > 32
 	if truncated {
 		newTitle = runewidth.Truncate(newTitle, 32, "")
@@ -676,6 +701,10 @@ func (m *home) suggestSessionName(naming *session.Instance) string {
 // (#7060). Set it before selecting a newly named row.
 func (m *home) setNamingInstance(inst *session.Instance) {
 	m.namingInstance = inst
+	// The replace-on-type arming (#8026) belongs to the naming session being
+	// entered or left, so it resets with the row: a fresh form starts unarmed,
+	// and a closed or submitted one cannot leak its arming into the next.
+	m.namingTitleRejected.Store(false)
 	m.store.SetNaming(inst)
 }
 

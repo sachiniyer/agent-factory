@@ -210,6 +210,14 @@ type home struct {
 	// untouched field adopts it as the session name (the "autocreate"); it is
 	// generated once per naming in startNewInstance and cleared with namingInstance.
 	namingPlaceholder string
+	// namingTitleRejected is armed when the naming form refuses the title its
+	// field still holds (#8026): the rejected text stays, marked by the row
+	// renderer, and the next printable keystroke replaces it wholesale instead
+	// of appending to it. An editing key (backspace, the line-clear key) disarms
+	// it, so the text can also be amended in place. atomic because the sidebar's
+	// rejected check reads it from whichever goroutine renders the frame — and a
+	// render can run off the event loop that writes it.
+	namingTitleRejected atomic.Bool
 
 	// -- UI Components --
 
@@ -717,6 +725,14 @@ func newHome(ctx context.Context, program, configuredDefault string, repo *confi
 		appState:                    appState,
 	}
 	h.sidebar = ui.NewSidebar(proj)
+	// The refused-name mark is asked rather than pushed (#8026): each render
+	// asks whether the row it is painting is the naming row with its title
+	// still armed for replace-on-type — the same pull the tab pane's isNaming
+	// check makes, for the same reason: a render can run off the event loop,
+	// which is also why the flag itself is atomic.
+	h.sidebar.SetNamingTitleRejectedCheck(func(inst *session.Instance) bool {
+		return inst != nil && inst == proj.Naming() && h.namingTitleRejected.Load()
+	})
 	h.wireZoneRegistry()
 	// No panes are open at startup: the focus ring is tree → automations →
 	// projects until the first pane opens (relayout rebuilds the ring's pane
