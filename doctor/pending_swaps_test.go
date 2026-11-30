@@ -1,0 +1,168 @@
+package doctor
+
+import (
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/sachiniyer/agent-factory/session"
+	"github.com/stretchr/testify/require"
+)
+
+// pendingSwapInventory returns a sessionInventory seam answering exactly the
+// rows the test staged — the check reads the daemon's global list, never disk.
+func pendingSwapInventory(rows []session.InstanceData) func() ([]session.InstanceData, error) {
+	return func() ([]session.InstanceData, error) { return rows, nil }
+}
+
+func runPendingSwapCheck(inventory func() ([]session.InstanceData, error)) *Report {
+	report := &Report{}
+	ctx := &scanContext{opts: Options{sessionInventory: inventory}}
+	checkPendingAccountSwaps(ctx, report)
+	return report
+}
+
+// TestCheckPendingAccountSwapsStaleRowNamesTheEscapes is the #8022 SURFACED
+// property: a swap that outlived the re-verification window is reported with
+// the session, its age, and every exit the operator can take — the committed
+// swap's own retry, the --delivered attestation, and kill.
+func TestCheckPendingAccountSwapsStaleRowNamesTheEscapes(t *testing.T) {
+	report := runPendingSwapCheck(pendingSwapInventory([]session.InstanceData{{
+		Title:    "stuck swap",
+		Liveness: session.LiveReady,
+		PendingAccountSwap: &session.AccountSwapData{
+			Manual:                   true,
+			From:                     "work",
+			To:                       "personal",
+			MissionDeliveryAttemptAt: time.Now().Add(-pendingSwapStaleThreshold - time.Minute),
+		},
+		UpdatedAt: time.Now().Add(-time.Hour),
+	}}))
+
+	rows := findCheckRows(report, "pending account swap")
+	require.Len(t, rows, 1)
+	require.Equal(t, StatusWarn, rows[0].Status)
+	require.Contains(t, rows[0].Detail, `"stuck swap"`)
+	require.Contains(t, rows[0].Detail, "manual account swap")
+	require.Contains(t, rows[0].Detail, `"personal"`)
+	require.Contains(t, rows[0].Remediation, "retry-limit --delivered",
+		"the attestation exit must be named")
+	require.Contains(t, rows[0].Remediation, "sessions kill",
+		"the remove-the-row exit must be named")
+	require.Contains(t, rows[0].Remediation, "handoff --account personal",
+		"a committed target's own retry is the first remedy offered")
+}
+
+// TestCheckPendingAccountSwapsGoneRuntimeAnnotatesTheRow is the #8022
+// converge-safely mirror in the surface: a pending swap on a recorded-dead
+// runtime is the same warning with the runtime state spelled out, so the
+// operator reads "stuck AND gone" in one row rather than correlating two.
+func TestCheckPendingAccountSwapsGoneRuntimeAnnotatesTheRow(t *testing.T) {
+	report := runPendingSwapCheck(pendingSwapInventory([]session.InstanceData{{
+		Title:    "gone swap",
+		Liveness: session.LiveLost,
+		PendingAccountSwap: &session.AccountSwapData{
+			To:                       "work",
+			MissionDeliveryAttemptAt: time.Now().Add(-pendingSwapStaleThreshold - time.Minute),
+		},
+		UpdatedAt: time.Now().Add(-time.Hour),
+	}}))
+
+	rows := findCheckRows(report, "pending account swap")
+	require.Len(t, rows, 1)
+	require.Contains(t, rows[0].Detail, "runtime is recorded gone")
+}
+
+// TestCheckPendingAccountSwapsSkipsRowsThatAreNotStuck pins the no-regression
+// half: a pending swap inside its own delivery contract — fresh, timestamped,
+// or operator-killed — raises nothing.
+func TestCheckPendingAccountSwapsSkipsRowsThatAreNotStuck(t *testing.T) {
+	now := time.Now()
+	report := runPendingSwapCheck(pendingSwapInventory([]session.InstanceData{
+		{ // fresh: inside the re-verification window
+			Title:    "fresh swap",
+			Liveness: session.LiveReady,
+			PendingAccountSwap: &session.AccountSwapData{
+				To:                       "work",
+				MissionDeliveryAttemptAt: now.Add(-time.Minute),
+			},
+			UpdatedAt: now.Add(-time.Minute),
+		},
+		{ // no durable clock at all — age is unprovable, stay silent
+			Title:              "undated swap",
+			Liveness:           session.LiveReady,
+			PendingAccountSwap: &session.AccountSwapData{To: "work"},
+		},
+		{ // user-killed rows are exits already taken, not stuck deliveries
+			Title:      "killed swap",
+			Liveness:   session.LiveDead,
+			UserKilled: true,
+			PendingAccountSwap: &session.AccountSwapData{
+				To:                       "work",
+				MissionDeliveryAttemptAt: now.Add(-time.Hour),
+			},
+			UpdatedAt: now.Add(-time.Hour),
+		},
+		{ // no pending swap at all
+			Title:    "plain session",
+			Liveness: session.LiveReady,
+		},
+	}))
+
+	require.Empty(t, findCheckRows(report, "pending account swap"))
+}
+
+// TestCheckPendingAccountSwapsUsesTheEarlierClock pins the lower-bound rule:
+// the reported age is the EARLIER of the send attempt and the row's last
+// write, so a recently-touched row under an old attempt still reports the
+// attempt's age — never a smaller number the record cannot prove.
+func TestCheckPendingAccountSwapsUsesTheEarlierClock(t *testing.T) {
+	oldAttempt := time.Now().Add(-2 * time.Hour)
+	report := runPendingSwapCheck(pendingSwapInventory([]session.InstanceData{{
+		Title:    "touched swap",
+		Liveness: session.LiveReady,
+		PendingAccountSwap: &session.AccountSwapData{
+			To:                       "work",
+			MissionDeliveryAttemptAt: oldAttempt,
+		},
+		UpdatedAt: time.Now().Add(-time.Minute), // row wrote recently; attempt is older
+	}}))
+
+	rows := findCheckRows(report, "pending account swap")
+	require.Len(t, rows, 1)
+	require.Contains(t, rows[0].Detail, "2h",
+		"the age must reflect the older send attempt, not the recent row write")
+}
+
+// TestCheckPendingAccountSwapsAutomaticKind distinguishes the automatic swap
+// wording, and a missing To omits the committed-retry remedy it cannot name.
+func TestCheckPendingAccountSwapsAutomaticKind(t *testing.T) {
+	report := runPendingSwapCheck(pendingSwapInventory([]session.InstanceData{{
+		Title:    "auto swap",
+		Liveness: session.LiveLimitReached,
+		PendingAccountSwap: &session.AccountSwapData{
+			MissionDeliveryAttemptAt: time.Now().Add(-pendingSwapStaleThreshold - time.Minute),
+		},
+		UpdatedAt: time.Now().Add(-time.Hour),
+	}}))
+
+	rows := findCheckRows(report, "pending account swap")
+	require.Len(t, rows, 1)
+	require.Contains(t, rows[0].Detail, "automatic account swap")
+	require.NotContains(t, rows[0].Remediation, "handoff --account",
+		"no committed target means no handoff retry can be suggested")
+}
+
+// TestCheckPendingAccountSwapsBlindInventoryIsAWarning mirrors every other
+// inventory consumer: an unreadable session list is a warning plus an
+// incomplete mark, never a silent pass.
+func TestCheckPendingAccountSwapsBlindInventoryIsAWarning(t *testing.T) {
+	report := runPendingSwapCheck(func() ([]session.InstanceData, error) {
+		return nil, errors.New("daemon unreachable")
+	})
+
+	rows := findCheckRows(report, "pending account swap")
+	require.Len(t, rows, 1)
+	require.Equal(t, StatusWarn, rows[0].Status)
+	require.Contains(t, rows[0].Detail, "daemon unreachable")
+}

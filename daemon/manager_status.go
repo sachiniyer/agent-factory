@@ -615,7 +615,12 @@ func (m *Manager) refreshInstanceStatus(repoID string, instance *session.Instanc
 		// it through ordinary recovery. Manual checkpoints can also be healthy.
 		// Its pane still feeds the notice re-verification watch (#6767): the one
 		// observation this row needs while every other consumer stays skipped.
+		// The skip protects the checkpointed liveness from an ordinary probe's
+		// rewrite — it never protected the row from a CONCLUSIVE absence answer,
+		// which is the one observation that hands the row to the pending record's
+		// own recovery (#8022).
 		m.notePendingSwapNoticeEvidence(repoID, key, instance)
+		m.notePendingSwapRuntimeGone(repoID, key, instance)
 		m.clearRemoteLoss(key)
 		instance.ClearUnreachable()
 		return

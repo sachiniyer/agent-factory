@@ -272,6 +272,14 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 	}()
 	originalLiveness := instance.GetLiveness()
 	restorePendingLiveness := func(resetAt time.Time) error {
+		if accountSwap != nil && (originalLiveness == session.LiveLost || originalLiveness == session.LiveDead) {
+			// A committed swap parked on a recorded-dead row restores that death
+			// (#8022): nothing in this attempt observed a limit wall, and reparking
+			// one would fabricate quota evidence the same way a healthy-handoff
+			// restore would below. The pending record stays the recovery
+			// obligation; Lost/Dead is what its probe proved.
+			return instance.RestoreLivenessUnderResumeFence(originalLiveness)
+		}
 		if manual && (originalLiveness == session.LiveRunning || originalLiveness == session.LiveReady) {
 			// The pending manual transaction is the recovery obligation. A healthy
 			// handoff must never manufacture quota evidence for the selected account.
@@ -281,7 +289,11 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 		}
 		return m.reparkLimitUnderResumeFence(instance, resetAt)
 	}
-	if !instance.LimitReached() && !manual {
+	if !instance.LimitReached() && !manual && !(accountSwap != nil && accountSwap.alreadySet) {
+		// A committed swap is admitted at any liveness: its checkpointed
+		// transaction — not a limit wall — is what this recovery finishes, and a
+		// row recorded gone under it would otherwise refuse the only verb that
+		// converges it (#8022).
 		return resumeNotPerformed, conversation, nil
 	}
 	m.mu.Lock()

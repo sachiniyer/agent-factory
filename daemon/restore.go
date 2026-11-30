@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/sachiniyer/agent-factory/agentproto"
+	"github.com/sachiniyer/agent-factory/internal/shellsuggest"
 	"github.com/sachiniyer/agent-factory/session"
 )
 
@@ -112,6 +113,13 @@ func (m *Manager) RestoreSession(req RestoreSessionRequest) (string, session.Ins
 		path, restoreErr := m.restoreArchivedInstance(instance, repoID, title)
 		return path, resolved, restoreErr
 	case session.LiveLost, session.LiveDead:
+		// A row recorded gone under a pending account swap does not take the
+		// ordinary restore: the durable transaction, not the liveness record,
+		// owns which account a recovery runs under (#8022).
+		if _, _, pending := instance.PendingAccountSwap(); pending {
+			path, restoreErr := m.restorePendingSwapLostSession(repoID, title, instance)
+			return path, resolved, restoreErr
+		}
 		path, restoreErr := m.restoreLostOrDeadSession(repoID, title, instance, req.ForceReap)
 		return path, resolved, restoreErr
 	default:
@@ -127,6 +135,67 @@ func (m *Manager) RestoreSession(req RestoreSessionRequest) (string, session.Ins
 		}
 		return "", session.InstanceData{}, fmt.Errorf("session %q is not archived, lost, or dead", title)
 	}
+}
+
+// restorePendingSwapLostSession is the Lost/Dead arm of a pending account swap
+// (#8022): the runtime is recorded gone while the durable transaction still
+// owns the row, and the transaction — not the liveness record — decides which
+// account a recovery runs under.
+//
+// A COMMITTED swap has already moved the session's account to the incoming
+// one, so it converges through the committed transaction's own retry:
+// resumeFromLimitLockedOutcome re-proves the runtime and repairs or re-spawns
+// the replacement under the COMMITTED account — never the swapped-away one the
+// pending record's From names. That is also why this forks BEFORE
+// restoreLostOrDeadSession's claim and fence: an ordinary Lost restore would
+// respawn under whatever account the row last had without the transaction's
+// panes, verdict, or durable obligation, and the committed retry's own
+// machinery already owns every lock the recovery needs.
+//
+// An UNCOMMITTED record cannot say which side owns recovery — the identity
+// checkpoint never landed — so the refusal names the row's two exits:
+// attesting the notice landed retires the obligation and hands the row to
+// ordinary restore, and kill is the destructive exit.
+func (m *Manager) restorePendingSwapLostSession(repoID, title string, instance *session.Instance) (string, error) {
+	key := daemonInstanceKey(repoID, title)
+	unlock := m.lockTarget(repoID, title)
+	defer unlock()
+	beforeRestoreOperationLock()
+	opLock, _, err := m.lockSessionOperationWithin(key, "restore", title)
+	if err != nil {
+		return "", err
+	}
+	defer opLock.Unlock()
+	m.mu.Lock()
+	current := m.instances[key]
+	m.mu.Unlock()
+	if current != instance {
+		return "", fmt.Errorf("session %q changed state before restore could start", title)
+	}
+	swap := committedAccountSwap(instance)
+	if swap == nil {
+		from, to, stillPending := instance.PendingAccountSwap()
+		if !stillPending {
+			return "", fmt.Errorf("session %q's pending account swap retired before restore could start; retry the restore", title)
+		}
+		delivered := shellsuggest.PositionalCommand("af", []string{"sessions", "retry-limit", "--delivered"}, title)
+		kill := shellsuggest.PositionalCommand("af", []string{"sessions", "kill"}, title)
+		return "", fmt.Errorf(
+			"cannot restore session %q: its account swap from %q to %q never committed, so af cannot prove which account a recovery would run under. "+
+				"If you know the replacement's notice already landed, `%s` retires the pending record and hands the row to ordinary restore; otherwise `%s` removes the row",
+			title, from, to, delivered, kill)
+	}
+	outcome, _, err := m.resumeFromLimitLockedOutcome(repoID, key, instance, title, swap, true)
+	if err != nil {
+		if outcome == resumePerformed || isMutationCommitted(err) {
+			return restoredArchiveResult(instance, instance.GetWorktreePath(), err)
+		}
+		return "", err
+	}
+	if outcome != resumePerformed {
+		return "", fmt.Errorf("cannot restore session %q: its committed account swap declined the retry", title)
+	}
+	return restoredArchiveResult(instance, instance.GetWorktreePath())
 }
 
 func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *session.Instance, force bool) (string, error) {

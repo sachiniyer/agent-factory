@@ -356,13 +356,11 @@ func (i *Instance) BeginLimitResume() error {
 	if pending := i.pendingAccountSwap; pending != nil && pending.To == i.Account {
 		// A committed account swap whose post-commit respawn went blind
 		// (ErrAccountSwapAgentTeardownBlind) is recoverable through the
-		// alreadySet branches of resumeFromLimitLockedOutcome. That error path
-		// marks StartupStateUnknown and clears Started while preserving the
-		// committed swap; the explicit Retry RPC is the inspection the marker
-		// waits for, so the gates that suppress automatic retries until
-		// inspection must not block re-entering the recovery branches.
-		view.StartupStateUnknown = false
-		view.Started = true
+		// alreadySet branches of resumeFromLimitLockedOutcome, and so is a
+		// committed swap whose runtime provably died pending (#8022). The
+		// explicit Retry RPC is the inspection the wedge's marker waits for;
+		// LiveLimitReached is the shape RuntimeActionResumeLimit admits.
+		view = committedSwapRecoveryView(view, LiveLimitReached)
 	}
 	if err := view.ValidateRuntimeAction(RuntimeActionResumeLimit); err != nil {
 		return err

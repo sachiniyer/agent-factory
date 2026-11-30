@@ -155,7 +155,19 @@ func lifecycleActionFor(id, title string, liveness Liveness, op InFlightOp, star
 		return LifecycleActionNone
 	}
 	if id == "" || op == OpCreating || op == OpReplacing || op == OpRespawning || op == OpRestoring ||
-		opIsTeardown(op) || startupStateUnknown || userKilled || pendingAccountSwap || unreachable {
+		opIsTeardown(op) || startupStateUnknown || userKilled || unreachable {
+		return LifecycleActionNone
+	}
+	if pendingAccountSwap {
+		// A pending swap on a live row still refuses every verb: the committed
+		// transaction's own retry owns it (#6773). A row whose runtime is
+		// recorded gone under that swap is different — its only move left is
+		// the restore door, which routes through the swap's own recovery under
+		// the committed incoming account (#8022). Archive still refuses on the
+		// record, so it must not be the verb offered here.
+		if liveness == LiveLost || liveness == LiveDead {
+			return LifecycleActionRestore
+		}
 		return LifecycleActionNone
 	}
 	// The daemon refuses archive and restore of the reserved root session

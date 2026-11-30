@@ -205,3 +205,40 @@ func (m *Manager) settlePendingSwapNotice(repoID, key string, instance *session.
 	delete(m.pendingSwapNoticeWatches, key)
 	m.pausedMu.Unlock()
 }
+
+// notePendingSwapRuntimeGone is the pending-swap skip's second observation
+// (#8022). The checkpointed liveness the skip protects answers "what state did
+// the swap record", never "is the runtime still there" — so a backing tmux
+// session's death went unobserved and the row projected Ready forever while
+// refusing every verb. A CONCLUSIVE absence answer — the tmux session
+// positively gone, or the sandbox's own not-provisioned sentinel — is the one
+// observation that hands the row to the pending record's own recovery: the
+// committed swap's retry owns its restore, and a Lost row under a pending
+// swap projects exactly the verb that reaches it. An answered-alive probe
+// keeps the checkpoint untouched, and an unanswered or ambiguous one keeps
+// today's behaviour: the row stays owned by ResumeLimitedSessions exactly as
+// the skip intends. Liveness is OBSERVED, not overwritten: ObserveLiveness
+// rides the epoch captured before the probe, so a fence that rose mid-probe
+// wins the race and keeps its own writer's liveness.
+func (m *Manager) notePendingSwapRuntimeGone(repoID, key string, instance *session.Instance) {
+	op, epoch := instance.InFlightOpAndEpoch()
+	if op != session.OpNone || !instance.Started() {
+		return
+	}
+	switch probeLiveness(instance, instance.AgentServer()) {
+	case probeAbsent, probeAnsweredDead:
+	default:
+		return
+	}
+	before := instance.GetLiveness()
+	if before == session.LiveLost {
+		return // already converged — nothing left to record
+	}
+	beforeReset, _ := instance.LimitResetAt()
+	beforeEvidence := instance.LimitResetEvidence()
+	if err := instance.Transition(session.ObserveLiveness(session.LiveLost).AtEpoch(epoch)); err != nil {
+		return
+	}
+	m.warn().Printf("session %q's runtime is provably gone under a pending account swap — marking it lost so the committed swap's recovery owns it (#8022)", instance.Title)
+	m.persistPollChange(repoID, instance, before, beforeReset, beforeEvidence, false)
+}
