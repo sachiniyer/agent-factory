@@ -402,8 +402,13 @@ func TestXdgClaimOnCredentialMountKeepsAfGitGlobal(t *testing.T) {
 	got := p.trustPathUnpinnedScript("true")
 	require.Contains(t, got, "GIT_CONFIG_GLOBAL='/root/.af-gitconfig'",
 		"af's own file stays the global — the claim cannot redirect it")
-	require.NotContains(t, got, "XDG_CONFIG_HOME",
-		"the undeliverable name is absent from the allowlist like every unclaimed route name")
+	// The operator's claim stays dropped — but af's own -e re-assert
+	// (`-e XDG_CONFIG_HOME=<session home>/.config`) still emits the name,
+	// so the only spelling allowed inside the wall is af's ambient pass
+	// resolving af's session-home value, never the claimed file.
+	withoutXDGPass := strings.ReplaceAll(got, `"XDG_CONFIG_HOME=$XDG_CONFIG_HOME"`, "")
+	require.NotContains(t, withoutXDGPass, "XDG_CONFIG_HOME",
+		"the undeliverable claim may not ride the wall — only af's own -e re-assert may name it")
 	require.NotContains(t, got, "git/config",
 		"the XDG redirect must never point at the image-controlled home")
 
