@@ -1,6 +1,7 @@
 package session
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"slices"
@@ -15,19 +16,32 @@ import (
 // `-e SSL_CERT_FILE=` stands because `docker run` cannot unset an image ENV.
 // The exec helpers re-exec each script under `env -i` (the #8014 N6
 // allowlist) so no image or repository name reaches af's provisioning
-// git unless af pinned it or the operator forwarded it. The trust-pin
-// pair is no exception (#8017 N9): an unforwarded SSL_CERT_FILE/
-// SSL_CERT_DIR is absent inside the wall — the old sibling-guarded
-// unsets and ambient survivors re-admitted an image pair on the account
-// path, and a defined-empty sibling is a broken CA store to openssl
-// rather than an absence. The image's platform store still applies:
-// openssl reads its compiled defaults when the names are unset.
+// git unless af pinned it or the operator forwarded it — the pinned
+// path-valued trust names keep the sibling-guarded ambient rule #8017
+// N9 documents rather than tightens: a member whose sibling is empty or
+// absent is unset, and a name still defined after the guard passes its
+// ambient value — so an account-path image pair still reaches af's git
+// (the image already owns its CA store; dropping it would break
+// corporate-CA images passthrough cannot remedy, since it forwards a
+// host value). Each clause is spelled with `case`, never `[ -n ]`,
+// so nothing image-defined can shadow a builtin ahead of the wall
+// (#8017 N12).
 func TestTrustPathUnpinnedScriptUnsetsPinnedTrustNames(t *testing.T) {
 	p := &dockerProvisioner{credentialMounts: []string{"mount"}}
 	got := p.trustPathUnpinnedScript("git clone https://example.invalid/r.git")
+	if !strings.Contains(got, `case $SSL_CERT_FILE in "") unset SSL_CERT_DIR;; esac`) {
+		t.Fatalf("SSL_CERT_DIR's ambient unset must stay conditioned on the file slot being empty: %q", got)
+	}
+	if !strings.Contains(got, `case $SSL_CERT_DIR in "") unset SSL_CERT_FILE;; esac`) {
+		t.Fatalf("SSL_CERT_FILE's ambient unset must stay conditioned on the dir slot being empty: %q", got)
+	}
+	// The ambient survivors re-admit a name still defined after the
+	// guard — an image pair, an af blank beside a defined sibling, or a
+	// forwarded sibling's partner.
 	for _, name := range []string{"SSL_CERT_FILE", "SSL_CERT_DIR"} {
-		if strings.Contains(got, name) {
-			t.Fatalf("an unforwarded %s must appear nowhere in the wall — no literal, pass, unset or survivor clause: %q", name, got)
+		survivor := fmt.Sprintf(`case ${%s+x} in x) set -- "$@" "%s=$%s";; esac`, name, name, name)
+		if !strings.Contains(got, survivor) {
+			t.Fatalf("the defined-after-guard %s must pass its ambient value: %q", name, got)
 		}
 	}
 	// The env -i wall makes every other withheld name absent — no per-name
@@ -69,8 +83,11 @@ func TestTrustPathUnpinnedScriptUnsetsPinnedTrustNames(t *testing.T) {
 			t.Fatalf("the unclaimed redirect name %s may carry only af's -e emission — no literal arg: %q", name, got)
 		}
 	}
-	if !strings.HasPrefix(got, "set -- env -i ") {
-		t.Fatalf("the env -i argv must lead the script — no pre-wall clause may consult ambient values: %q", got)
+	if !strings.HasPrefix(got, "case $SSL_CERT_FILE in ") {
+		t.Fatalf("the sibling-guarded ambient unsets must lead the script: %q", got)
+	}
+	if strings.Contains(got, "[ -n ") {
+		t.Fatalf("no pre-wall clause may use the `[` builtin — a bash-as-sh image's BASH_FUNC_[ import would shadow it and run image code: %q", got)
 	}
 	if !strings.HasSuffix(got, "git clone https://example.invalid/r.git'") {
 		t.Fatalf("the operator's script must run verbatim behind the re-exec: %q", got)
@@ -79,12 +96,12 @@ func TestTrustPathUnpinnedScriptUnsetsPinnedTrustNames(t *testing.T) {
 
 // An operator-forwarded trust name is claimed by session_env_passthrough
 // and the clone needs that forwarded CA to reach a private-CA remote —
-// the wall passes a name carrying the operator's forwarded VALUE, while
-// an unforwarded trust name appears nowhere at all (#7891 R6: a
-// passthrough claim the daemon env lacks emits no -e, so exempting the
-// claim would let the image's own ENV through — the exemption keys on
-// forwardedEnvNames, not the raw list; #8017 N9: a claimed sibling no
-// longer re-admits the image's member either).
+// the preamble never unsets a name carrying the operator's forwarded
+// VALUE; it may appear only as the sibling condition guarding a pinned
+// slot's unset or passing its ambient value through the survivor
+// (#7891 R6: a passthrough claim the daemon env lacks emits no -e, so
+// exempting the claim would let the image's own ENV through — the
+// exemption keys on forwardedEnvNames, not the raw list).
 func TestTrustPathUnpinnedScriptKeepsForwardedValues(t *testing.T) {
 	t.Setenv("SSL_CERT_FILE", "/operator/ca.pem")
 	t.Setenv("GIT_SSL_NO_VERIFY", "1")
@@ -110,8 +127,11 @@ func TestTrustPathUnpinnedScriptKeepsForwardedValues(t *testing.T) {
 	if strings.Contains(got, "GIT_SSL_CAPATH") {
 		t.Fatalf("a claimed-but-hostless passthrough name emits no -e — the image's ENV would survive, so it must emit nothing at all under the allowlist: %q", got)
 	}
-	if strings.Contains(got, "SSL_CERT_DIR") {
-		t.Fatalf("an unforwarded trust name must appear nowhere in the wall — its sibling's forward does not re-admit the image's member: %q", got)
+	if !strings.Contains(got, `case $SSL_CERT_FILE in "") unset SSL_CERT_DIR;; esac`) {
+		t.Fatalf("an unforwarded trust name's ambient unset must stay sibling-guarded: %q", got)
+	}
+	if !strings.Contains(got, `case ${SSL_CERT_DIR+x} in x) set -- "$@" "SSL_CERT_DIR=$SSL_CERT_DIR";; esac`) {
+		t.Fatalf("an unforwarded trust name must keep its ambient survivor beside the forwarded sibling: %q", got)
 	}
 }
 

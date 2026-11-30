@@ -470,11 +470,17 @@ var afProvisionKeepNames = []string{"PATH", "HOME"}
 //     (forwardedEnvNames — never the bare claim, #7891 R6): passed with
 //     its ambient value, which on this boundary IS the operator's —
 //     af emitted it into the container env itself.
-//   - SSL_CERT_FILE/SSL_CERT_DIR reach af's git ONLY through the
-//     operator's forward above — an unforwarded pair is absent, so no
-//     image ENV or af blank can plant a trust root af did not choose
-//     (#8017 N9: the survivor clauses used to re-admit a defined
-//     ambient, which let an account-path image pair ride in).
+//   - SSL_CERT_FILE/SSL_CERT_DIR survivors: the trust-pin pair keeps
+//     master's ambient-value-dependent semantics, kept deliberately
+//     (#8017 N9 documents the rule rather than tightening it — an
+//     image's own trust root is free power it already has, since it can
+//     rewrite its own CA store, and dropping it would break corporate-CA
+//     images the operator cannot fix: passthrough forwards a HOST value
+//     and the bundle lives inside the image). The sibling-guarded unset
+//     clauses run before the re-exec — a member whose sibling is empty
+//     or absent is unset — and a name still defined after them passes
+//     with its ambient value (the operator's forward, the defined-empty
+//     pin, or the account path's image setting).
 //
 // Everything else is gone for af's children: the program/directory/proxy
 // selectors (#8002), the file-write trace and redirect sinks (#8012 N2),
@@ -518,6 +524,24 @@ func (p *dockerProvisioner) trustPathUnpinnedScript(script string) string {
 	}
 	forwarded := p.forwardedEnvNames()
 	var clauses []string
+	// The trust pin pair's ambient mutations run BEFORE the re-exec: the
+	// unset-vs-defined rule depends on the ambient values themselves.
+	// Each clause is written with `case` — a shell reserved word, never
+	// function-dispatched — rather than `[ -n ... ]`, because on a
+	// bash-as-sh image an ENV-exported BASH_FUNC_[ function shadows the
+	// regular `[` builtin and would run image-defined code before the
+	// wall (#8017 N12). `unset` and `set`/`exec` below are special
+	// builtins for the same reason.
+	for _, name := range sessionenv.TrustPathPinNames() {
+		if slices.Contains(forwarded, name) {
+			continue
+		}
+		if sibling, paired := sessionenv.TrustPathSibling(name); paired {
+			clauses = append(clauses, fmt.Sprintf(`case $%s in "") unset %s;; esac`, sibling, name))
+			continue
+		}
+		clauses = append(clauses, "unset "+name)
+	}
 	keep := make([]string, 0, len(afProvisionKeepNames)+len(forwarded)+8)
 	// emitted records every name the re-exec argv already speaks for, so a
 	// later leg can never shadow it with a duplicate NAME= arg — duplicate
@@ -596,8 +620,11 @@ func (p *dockerProvisioner) trustPathUnpinnedScript(script string) string {
 	// emitted — a keep literal or a forwarded pass — is never re-argued,
 	// and neither is the trust-pin pair: its -e NAME= blanks must not
 	// ride in as literals either (a defined-empty SSL_CERT_FILE is a
-	// broken CA file to openssl), so the pair's only route past the
-	// wall is the operator's own forward.
+	// broken CA file to openssl) — the sibling-guarded unset above and
+	// the survivor clauses below are its only legs (#8017 N9 keeps
+	// the master's ambient semantics: an image's own pair is free power
+	// the image already had — it can rewrite its own CA store — and an
+	// operator forward wins over it).
 	trustPins := sessionenv.TrustPathPinNames()
 	for _, entry := range p.containerEnvEmissions() {
 		name, value, hasEq := strings.Cut(entry, "=")
@@ -613,6 +640,16 @@ func (p *dockerProvisioner) trustPathUnpinnedScript(script string) string {
 		} else {
 			clauses = append(clauses, fmt.Sprintf(`set -- "$@" "%s=$%s"`, name, name))
 		}
+	}
+	// The survivors are `case` for the same N12 reason as the unsets:
+	// `${NAME+x}` expands to x only when NAME is defined, and the `x`
+	// pattern matches exactly that — no test builtin runs.
+	for _, name := range sessionenv.TrustPathPinNames() {
+		if slices.Contains(forwarded, name) {
+			continue // the forwarded pass above already carried it
+		}
+		clauses = append(clauses,
+			fmt.Sprintf(`case ${%s+x} in x) set -- "$@" "%s=$%s";; esac`, name, name, name))
 	}
 	clauses = append(clauses, `exec "$@" `+dockerContainerShell+" -c "+shellQuote(script))
 	return strings.Join(clauses, "; ")
