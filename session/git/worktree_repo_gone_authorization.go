@@ -852,64 +852,6 @@ func requireWorktreesLeafGitdir(pointerPath, target string) (string, error) {
 	return target, nil
 }
 
-// resolveRepoMetadataRoot returns the origin's actual git metadata directory:
-// `<repoPath>/.git` when that is a directory, or the target of its gitdir
-// redirect for a `git init --separate-git-dir` layout (#3278 review) — the
-// repo is present in the callers' mode, so the redirect is readable — or
-// repoPath itself when the bare layout proves itself.
-//
-// Only a POSITIVELY identified root is returned (#8003): every failure to
-// locate or inspect the metadata — an absent `.git` with a bare layout that
-// cannot verify, a stat that could not answer, an unreadable redirect — is
-// errMetadataRootUnidentified, whatever error it wraps. The listing-miss
-// arbitration used to read the raw ENOENT of a bare root whose metadata could
-// not be inspected as a proven deregistration; a failure here is unknown, and
-// only a positively identified root can yield absence.
-func resolveRepoMetadataRoot(repoPath string) (string, error) {
-	dotGit := filepath.Join(repoPath, ".git")
-	// A `.git` symlink — to the metadata directory OR to a gitdir redirect
-	// file — is a layout git accepts (#3278 review). Resolve it first: the
-	// bounded redirect reader deliberately refuses to follow links, so
-	// handing it the unresolved symlink would always fail with ELOOP and
-	// refuse every ordinary kill of such an origin's archives.
-	resolved := dotGit
-	if lst, err := os.Lstat(dotGit); err == nil && lst.Mode()&os.ModeSymlink != 0 {
-		if r, evalErr := filepath.EvalSymlinks(dotGit); evalErr == nil {
-			resolved = r
-		}
-	}
-	info, err := os.Stat(resolved)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			// No `.git` child: the only layout that can still identify a
-			// metadata root at repoPath is the bare one — and it must prove
-			// itself. bareMetadataLayout's determinate answers both fail the
-			// identification (not bare is not "no root": it is "the root could
-			// not be found"), and its failed observations cannot answer at all.
-			bare, bareErr := bareMetadataLayout(repoPath, os.Stat)
-			switch {
-			case bareErr != nil:
-				return "", metadataRootUnidentified(
-					fmt.Sprintf("the origin has no .git at %s and its bare layout could not be inspected", repoPath),
-					bareErr)
-			case bare:
-				return repoPath, nil
-			}
-		}
-		return "", metadataRootUnidentified(
-			fmt.Sprintf("origin metadata %s could not be inspected", resolved), err)
-	}
-	if info.IsDir() {
-		return resolved, nil
-	}
-	target, err := readGitdirPointerFile("origin metadata redirect", resolved, repoPath)
-	if err != nil {
-		return "", metadataRootUnidentified(
-			fmt.Sprintf("origin metadata redirect %s could not be read", resolved), err)
-	}
-	return target, nil
-}
-
 // bareMetadataLayout is the structural bare-layout check over a caller-chosen
 // stat. It follows symlinks, as os.Stat does. The answer is determinate for
 // every observation the probe makes:

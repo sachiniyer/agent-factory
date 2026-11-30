@@ -493,6 +493,271 @@ func TestSameRepoOrphanSameLeafRefusesDelete(t *testing.T) {
 	})
 }
 
+// bareLinkedWorktreeRootRepo builds the N2 fixture from the #8013 review: the
+// session's recorded root is a bare repository's LINKED WORKTREE — what
+// config/repo.go's repo discovery stores as the root. Its `.git` is a gitfile
+// into <bare>/worktrees/main, a per-worktree admin dir that is never a
+// positively identified metadata root: the root must be the common dir,
+// followed through commondir. Without the follow, the completeness check
+// enumerated <bare>/worktrees/main/worktrees — which does not exist — and
+// read the listing as trivially complete.
+//
+// Steps: clone --bare a committed src; `worktree add main` (the linked
+// worktree that becomes the recorded root); ln -> a and `worktree add -b
+// af-sess ln/wt` through main, so the session registration lands in the
+// bare's SHARED admin dir as leaf "wt" (frozen spelling <base>/a/wt); plant
+// a .git-less occupant at b/wt with a canary and retarget ln -> b; then
+// `chmod 000 <bare>/worktrees/wt/gitdir` — the N7 silent-drop — so the
+// listing from main carries no trace of the still-present leaf.
+func bareLinkedWorktreeRootRepo(t *testing.T) (root, worktreePath, canary string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation needs privileges on Windows")
+	}
+	base := t.TempDir()
+	src := filepath.Join(base, "src")
+	runGit(t, base, "init", "-q", "-b", "master", "src")
+	runGit(t, src, "commit", "-q", "--allow-empty", "-m", "init")
+	bareRoot := filepath.Join(base, "origin.git")
+	runGit(t, base, "clone", "-q", "--bare", "src", "origin.git")
+
+	// The recorded root is the bare repository's own linked worktree — a
+	// gitfile, not a common dir.
+	root = filepath.Join(base, "main")
+	runGit(t, bareRoot, "worktree", "add", "-q", root, "master")
+	gitfile, err := os.ReadFile(filepath.Join(root, ".git"))
+	require.NoError(t, err, "sanity: the linked-worktree root carries a gitfile")
+	require.Contains(t, string(gitfile), filepath.Join("worktrees", "main"),
+		"sanity: the gitfile names the per-worktree admin dir")
+
+	require.NoError(t, os.MkdirAll(filepath.Join(base, "a"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(base, "b"), 0o755))
+	require.NoError(t, os.Symlink(filepath.Join(base, "a"), filepath.Join(base, "ln")))
+
+	worktreePath = filepath.Join(base, "ln", "wt")
+	runGit(t, root, "worktree", "add", "-q", "-b", "af-sess", worktreePath)
+
+	occupant := filepath.Join(base, "b", "wt")
+	require.NoError(t, os.MkdirAll(occupant, 0o755))
+	canary = filepath.Join(occupant, "uncommitted-work.txt")
+	require.NoError(t, os.WriteFile(canary, []byte("must survive — not a worktree"), 0o644))
+	require.NoError(t, os.Remove(filepath.Join(base, "ln")))
+	require.NoError(t, os.Symlink(filepath.Join(base, "b"), filepath.Join(base, "ln")))
+
+	gitdir := filepath.Join(bareRoot, "worktrees", "wt", "gitdir")
+	require.NoError(t, os.Chmod(gitdir, 0o000))
+	t.Cleanup(func() { _ = os.Chmod(gitdir, 0o644) })
+
+	porcelain := gitOut(t, realGitPath(t), root, "worktree", "list", "--porcelain", "-z")
+	require.NotContains(t, porcelain, filepath.Join(base, "a", "wt"),
+		"sanity: git silently omitted the unreadable registration")
+	require.DirExists(t, filepath.Join(bareRoot, "worktrees", "wt"),
+		"sanity: the admin leaf is still present under the common dir")
+	return root, worktreePath, canary
+}
+
+// TestBareLinkedWorktreeRootRefusesUnreadableLeaf is the N2 regression (the
+// #8013 review's carried P1): when the recorded root is a bare repository's
+// linked worktree, the completeness check must run against the COMMON dir —
+// the metadata root followed through commondir — not the per-worktree admin
+// dir, whose absent worktrees/ read as trivially complete and let the kill
+// and the reset delete over a silently dropped live registration.
+func TestBareLinkedWorktreeRootRefusesUnreadableLeaf(t *testing.T) {
+	t.Run("cleanup refuses", func(t *testing.T) {
+		sandboxHome(t)
+		root, worktreePath, canary := bareLinkedWorktreeRootRepo(t)
+
+		gw, err := NewGitWorktreeFromStorage(root, worktreePath, "sess", "af-sess", "abc123", false, true)
+		require.NoError(t, err)
+
+		state, cleanupErr := gw.Cleanup()
+
+		if _, statErr := os.Stat(filepath.Dir(canary)); statErr != nil {
+			t.Fatalf("Cleanup() deleted the unrelated occupant at %s because the metadata root was read "+
+				"as the linked worktree's own admin dir, whose worktrees/ does not exist: %v\nA per-worktree "+
+				"admin dir is never a positively identified root — the root is the common dir, followed "+
+				"through commondir.", filepath.Dir(canary), statErr)
+		}
+		assert.NotEqual(t, CleanupSettled, state,
+			"an unaccountable admin leaf under the common dir must keep the miss unprovable")
+		require.Error(t, cleanupErr)
+		assert.False(t, gw.CleanupProvedClear(),
+			"an unknown answer must leave CleanupProvedClear() false")
+		assert.FileExists(t, canary, "the unrelated occupant's files must survive")
+		assert.DirExists(t, filepath.Join(root, "..", "origin.git", "worktrees", "wt"),
+			"the registration leaf under the common dir must survive")
+	})
+
+	t.Run("reset refuses", func(t *testing.T) {
+		sandboxHome(t)
+		root, worktreePath, canary := bareLinkedWorktreeRootRepo(t)
+
+		removed, err := RemoveWorktreeDir(root, worktreePath)
+
+		assert.False(t, removed,
+			"the reset must not delete over a silently dropped registration")
+		require.Error(t, err,
+			"an unprovable miss must surface, not a settled removal")
+		assert.FileExists(t, canary, "the unrelated occupant's files must survive")
+		assert.DirExists(t, filepath.Join(root, "..", "origin.git", "worktrees", "wt"),
+			"the registration leaf under the common dir must survive")
+	})
+}
+
+// TestDistinguishListingMiss_LinkedWorktreeRootFollowsCommondir is the
+// probe-level N2 pin: the metadata root for a bare repository's linked
+// worktree must be its common dir, so the silently dropped leaf under it is
+// unaccountable — the miss is unknown, not proven.
+func TestDistinguishListingMiss_LinkedWorktreeRootFollowsCommondir(t *testing.T) {
+	sandboxHome(t)
+	root, worktreePath, _ := bareLinkedWorktreeRootRepo(t)
+
+	porcelain := gitOut(t, realGitPath(t), root, "worktree", "list", "--porcelain", "-z")
+
+	missErr := distinguishListingMiss(porcelain, worktreePath, root, true)
+	require.Error(t, missErr,
+		"a linked worktree's admin dir is not a metadata root — the common dir's "+
+			"silently dropped leaf makes the listing incomplete")
+}
+
+// TestRemoveWorktreeDir_BareOriginUnreadableHeadRefuses is the N3 reset
+// regression: `chmod 000 HEAD` on a bare origin (the reviewer's EIO stand-in)
+// makes even the pinned `rev-parse` answer "not a git repository" — but a
+// live registered worktree's admin leaf is still under worktrees/, so
+// "registers nothing" is unprovable: HEAD/objects/refs are not all ENOENT and
+// a worktrees/ leaf remains. The unconditional shortcut must not run.
+func TestRemoveWorktreeDir_BareOriginUnreadableHeadRefuses(t *testing.T) {
+	sandboxHome(t)
+	base := t.TempDir()
+	src := filepath.Join(base, "src")
+	runGit(t, base, "init", "-q", "-b", "master", "src")
+	runGit(t, src, "commit", "-q", "--allow-empty", "-m", "init")
+	bareRoot := filepath.Join(base, "origin.git")
+	runGit(t, base, "clone", "-q", "--bare", "src", "origin.git")
+
+	worktreePath := filepath.Join(base, "wt")
+	runGit(t, bareRoot, "worktree", "add", "-q", "-b", "wt-bare", worktreePath)
+	canary := filepath.Join(worktreePath, "uncommitted-work.txt")
+	require.NoError(t, os.WriteFile(canary, []byte("live checkout work"), 0o644))
+
+	head := filepath.Join(bareRoot, "HEAD")
+	require.NoError(t, os.Chmod(head, 0o000))
+	t.Cleanup(func() { _ = os.Chmod(head, 0o644) })
+
+	removed, err := RemoveWorktreeDir(bareRoot, worktreePath)
+
+	assert.False(t, removed,
+		"git's 'not a git repository' means 'registers nothing' only when no "+
+			"registration metadata remains — HEAD is unreadable, not absent")
+	require.ErrorIs(t, err, ErrWorktreeStillRegistered,
+		"the failure must be classifiable so reset PRESERVES the session record")
+	assert.FileExists(t, canary, "the live checkout must survive")
+	assert.DirExists(t, filepath.Join(bareRoot, "worktrees", "wt"),
+		"the registration leaf must survive")
+}
+
+// TestRemoveWorktreeDir_DanglingDotGitSymlinkRefuses is the second N3 reset
+// regression: a non-bare root whose `.git` is a symlink to a missing target
+// (an unmounted volume) reads as an absent `.git` under Stat — but the
+// dangling link still occupies the name and its target may hold live
+// registration metadata. "Registers nothing" must not be claimed.
+func TestRemoveWorktreeDir_DanglingDotGitSymlinkRefuses(t *testing.T) {
+	sandboxHome(t)
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation needs privileges on Windows")
+	}
+	base := t.TempDir()
+	repoRoot := filepath.Join(base, "root")
+	require.NoError(t, os.MkdirAll(repoRoot, 0o755))
+	require.NoError(t, os.Symlink(filepath.Join(base, "unmounted"), filepath.Join(repoRoot, ".git")))
+
+	worktreePath := filepath.Join(base, "wt")
+	require.NoError(t, os.MkdirAll(worktreePath, 0o755))
+	canary := filepath.Join(worktreePath, "uncommitted-work.txt")
+	require.NoError(t, os.WriteFile(canary, []byte("live checkout work"), 0o644))
+
+	removed, err := RemoveWorktreeDir(repoRoot, worktreePath)
+
+	assert.False(t, removed,
+		"a dangling .git link is registration metadata that cannot be inspected — "+
+			"the unconditional shortcut must not run")
+	require.ErrorIs(t, err, ErrWorktreeStillRegistered,
+		"the failure must be classifiable so reset PRESERVES the session record")
+	assert.FileExists(t, canary, "the recorded path must survive")
+}
+
+// TestDistinguishListingMiss_VanishedDotGitUnderParentRepoIsUnknown is the N4
+// pin for the M1b arm: a determinate "not bare" answer is not a metadata
+// root. The session's repo root lost its .git and sits inside a parent
+// repository — the layout the #8003 body describes, where an unpinned git
+// call answers about the parent. The occupant carries no pointer, so the
+// completeness arm is the only proof left — and a root that cannot be
+// positively identified is unknown, whatever bareMetadataLayout's determinate
+// "not bare" says.
+func TestDistinguishListingMiss_VanishedDotGitUnderParentRepoIsUnknown(t *testing.T) {
+	sandboxHome(t)
+	base := t.TempDir()
+	parent := filepath.Join(base, "parent")
+	require.NoError(t, os.MkdirAll(parent, 0o755))
+	runGit(t, parent, "init", "-q", "-b", "master", ".")
+	runGit(t, parent, "commit", "-q", "--allow-empty", "-m", "initial")
+
+	// The session's repo root: .git vanished, inside the parent repo.
+	repoRoot := filepath.Join(parent, "sessionrepo")
+	require.NoError(t, os.MkdirAll(repoRoot, 0o755))
+	// The occupant carries no .git pointer.
+	worktreePath := filepath.Join(parent, "occupant")
+	require.NoError(t, os.MkdirAll(worktreePath, 0o755))
+
+	// The listing the unpinned flow would have produced: the parent's own.
+	porcelain := gitOut(t, realGitPath(t), parent, "worktree", "list", "--porcelain", "-z")
+
+	missErr := distinguishListingMiss(porcelain, worktreePath, repoRoot, true)
+	require.Error(t, missErr,
+		"a root that cannot be positively identified is unknown — a determinate "+
+			"not-bare answer does not make the plain directory a metadata root")
+}
+
+// TestDistinguishListingMiss_UnreadableWorktreesDirIsUnknown is the N4 pin
+// for the M2e arm: an unreadable worktrees/ under the identified root is not
+// an empty one. A retargeted occupant with no pointer and no same-basename
+// listing entry can only be refused by the completeness arm — and an
+// admin directory that cannot be read cannot be proven complete.
+func TestDistinguishListingMiss_UnreadableWorktreesDirIsUnknown(t *testing.T) {
+	sandboxHome(t)
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation needs privileges on Windows")
+	}
+	base := t.TempDir()
+	repoRoot := filepath.Join(base, "repo")
+	require.NoError(t, os.MkdirAll(repoRoot, 0o755))
+	runGit(t, repoRoot, "init", "-q", "-b", "master", ".")
+	runGit(t, repoRoot, "commit", "-q", "--allow-empty", "-m", "initial")
+
+	require.NoError(t, os.MkdirAll(filepath.Join(base, "a"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(base, "b"), 0o755))
+	require.NoError(t, os.Symlink(filepath.Join(base, "a"), filepath.Join(base, "ln")))
+
+	// Frozen registration a/wt (leaf wt); the retargeted occupant sits under a
+	// DIFFERENT leaf name so the completeness arm is what must refuse.
+	runGit(t, repoRoot, "worktree", "add", "-q", "-b", "af-unreg", filepath.Join(base, "ln", "wt"))
+	worktreePath := filepath.Join(base, "ln", "other")
+	require.NoError(t, os.MkdirAll(filepath.Join(base, "b", "other"), 0o755))
+	require.NoError(t, os.Remove(filepath.Join(base, "ln")))
+	require.NoError(t, os.Symlink(filepath.Join(base, "b"), filepath.Join(base, "ln")))
+
+	worktreesDir := filepath.Join(repoRoot, ".git", "worktrees")
+	require.NoError(t, os.Chmod(worktreesDir, 0o000))
+	t.Cleanup(func() { _ = os.Chmod(worktreesDir, 0o755) })
+
+	porcelain := gitOut(t, realGitPath(t), repoRoot, "worktree", "list", "--porcelain", "-z")
+
+	missErr := distinguishListingMiss(porcelain, worktreePath, repoRoot, true)
+	require.Error(t, missErr,
+		"an admin directory that cannot be read is not an empty one — "+
+			"the listing cannot be proven complete (M2e)")
+}
+
 // TestWorktreeListed_UnresolvableUnrelatedEntrySkipped pins the #7992
 // unrelated-entry guard: an entry whose basename differs from the target's
 // cannot denote the target, so it is skipped WITHOUT resolving — a locked,
