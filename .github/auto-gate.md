@@ -947,33 +947,44 @@ and the hand gate's jq are unchanged.
 
 A `gh api` read that fails retries on a bounded backoff — a rate-limit
 refusal floors each retry at a minute, and honors a retry delay if one's
-text ever surfaces. When even that is spent, the sweep reads
-`gh api rate_limit` (a free probe that spends no quota itself, so waiting
-polls nothing that is limited) before giving up: a primary exhaustion of
-the pool the refused call draws from — `core` for REST routes, `graphql`
-for the force-push timeline query — publishes its own recovery instant,
-and a reset inside the bounds is waited out rather than degrading the run.
-One wait may run at most 10 minutes, all reset waits in a run share a
-20-minute budget, each reset instant is waited at most once, and the
-retried call lands a 10-second margin past the reset second with a fresh
-call's retry schedule — bounds that keep the sweep well inside Master
-Health Watch's hourly cadence, whose prompt forbids overlapping sweeps.
-Before any wait, this run's incomplete record is first written through
+text ever surfaces ("retry after 90 seconds"; only a number of seconds
+counts, never a date or a bare number). When even that is spent, the
+sweep reads `gh api rate_limit` (a free probe that spends no quota
+itself, so waiting polls nothing that is limited) before giving up: a
+primary exhaustion of the pool the refused call draws from — `core` for
+REST routes, `graphql` for the force-push timeline query — publishes its
+own recovery instant, and a reset inside the bounds is waited out rather
+than degrading the run. The hard bound is a deadline fixed at sweep
+start: start + the hourly cadence − a 45-minute finish margin chosen
+because observed scans run 30–40 minutes and a wait admitted early could
+still have nearly the whole scan ahead of it, leaving the tail for the
+rest of the scan and the final write. Every sleep counts against the
+deadline — reset waits, the fixed retries, and any honored retry delay —
+and a sleep that would cross it does not start: the sweep gives up
+there, exactly as it does after the bounded retries run out. One wait
+may also run at most 10 minutes, each reset instant is waited at most
+once, and the retried call lands a 10-second margin plus a small jitter
+past the reset second with a fresh call's retry schedule — bounds that
+keep the sweep from overlapping Master Health Watch's next hourly fire,
+which its prompt forbids. Before any wait, this run's incomplete record
+is first written through a call on the pool the probe did *not* find
+exhausted: a graphql-pool refusal is made durable by a REST `PATCH
+/issues/comments/{id}` on the core pool, and a core-pool refusal by
 `gh api graphql updateIssueComment` on the record's node id — the body
-riding stdin, since the live record can exceed the argv limit — a write
-on the GraphQL pool the exhausted core pool cannot refuse; a failed
-pre-wait write vetoes the wait and the run gives up as before, as does
-`--dry-run`, whose preview can never mutate or wait on the live record,
-and as does the absence of an existing record, which nothing stale can
-pose as. So a run cut short mid-wait — the task's shell may not outlive
-the wait — leaves the record honestly marked incomplete, stamped with
-the cut run's time and naming the reset it was waiting for, never the
-previous sweep's record posing as current. Resets beyond the bound, an
-already-waited reset, an unreadable probe, quota remaining (a secondary
-limit), and every non-rate-limit failure keep the original give-up: the
-incomplete record then names the reset in a `quotaResetAt` field
-whenever the probe could read it, and as "The core quota resets at
-<ISO>." in the human text.
+riding stdin either way, since the live record can exceed the argv
+limit; a failed pre-wait write vetoes the wait and the run gives up as
+before, as does `--dry-run`, whose preview can never mutate or wait on
+the live record, and as does the absence of an existing record, which
+nothing stale can pose as. So a run cut short mid-wait — the task's
+shell may not outlive the wait — leaves the record honestly marked
+incomplete, stamped with the cut run's time and naming the reset it was
+waiting for, never the previous sweep's record posing as current. Resets
+that do not fit, an already-waited reset, an unreadable probe, quota
+remaining (a secondary limit), and every non-rate-limit failure keep the
+original give-up: the incomplete record then names the reset in a
+`quotaResetAt` field and its pool in `quotaResetPool` whenever the probe
+could read them, and as "The <pool> quota resets at <ISO>." in the
+human text.
 
 On a degraded evaluation, Auto Gate reads this record once and writes the
 outage duration to the job summary. It labels the watch's observation time;
