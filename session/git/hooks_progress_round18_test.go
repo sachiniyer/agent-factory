@@ -157,12 +157,32 @@ func TestHookProgressPreviousJournalReadDoesNotWedgePublicationLock(t *testing.T
 	var releaseOnce sync.Once
 	blocked := make(chan struct{})
 	var blockedOnce sync.Once
+	compressed := scaledRelocationIdentityTestTimeout(60*time.Millisecond, relocationIdentityProductionBound)
+	var stalledOnce atomic.Bool
 	restoreRead := SetArchiveReadFileForTest(path, func(path string) ([]byte, error) {
-		blockedOnce.Do(func() { close(blocked) })
-		<-release
+		if stalledOnce.CompareAndSwap(false, true) {
+			blockedOnce.Do(func() { close(blocked) })
+			// The stall is one-shot and self-releasing: the seam still
+			// intercepts this journal path after the flight times out, so
+			// later readers (or joins of this still-registered flight) must
+			// not wait out the widened bound on a worker parked on release.
+			select {
+			case <-release:
+			case <-time.After(3 * compressed):
+			}
+		}
 		return os.ReadFile(path)
 	})
-	useRelocationIdentityTimeoutForTest(t, 60*time.Millisecond)
+	// The stalled read is the assertion and keeps a compressed bound. The
+	// wrapper narrows it only while the flight's timer is armed — publication's
+	// other real work keeps the completion bound, so this test never fails
+	// because a loaded runner took longer to write a journal.
+	previousRead := previousHookProgressReadFile
+	previousHookProgressReadFile = func(readPath string) ([]byte, error) {
+		defer setRelocationIdentityTimeoutForTest(compressed)()
+		return previousRead(readPath)
+	}
+	t.Cleanup(func() { previousHookProgressReadFile = previousRead })
 	result := make(chan error, 1)
 	publisherDone := make(chan struct{})
 	go func() {
@@ -174,7 +194,7 @@ func TestHookProgressPreviousJournalReadDoesNotWedgePublicationLock(t *testing.T
 		releaseOnce.Do(func() { close(release) })
 		select {
 		case <-publisherDone:
-		case <-time.After(5 * time.Second):
+		case <-time.After(relocationTimeoutObservationBudget):
 			t.Error("blocked publisher did not drain")
 		}
 		waitForBoundedReadFlightToDrain(t, path)
@@ -182,7 +202,7 @@ func TestHookProgressPreviousJournalReadDoesNotWedgePublicationLock(t *testing.T
 	})
 	select {
 	case <-blocked:
-	case <-time.After(5 * time.Second):
+	case <-time.After(relocationTimeoutObservationBudget):
 		t.Fatal("previous journal read did not reach the storage seam")
 	}
 	select {
@@ -233,6 +253,10 @@ func TestHookProgressPruneUsesOneReadDeadlineForStalledJournals(t *testing.T) {
 	}
 	boundedReadFileFlights.Unlock()
 	useRelocationIdentityTimeoutForTest(t, 70*time.Millisecond)
+	// The shared read deadline is the assertion; the prune pass's owner scan
+	// is incidental real work, so inject its answer rather than let it run
+	// under the compressed bound on a loaded runner.
+	stubHookProgressOwnerScan(t)
 	t.Cleanup(func() {
 		releaseOnce.Do(func() { close(release) })
 		for _, path := range paths {
@@ -318,7 +342,7 @@ func waitForPath(t *testing.T, path string, within time.Duration) {
 
 func waitForBoundedReadFlightToDrain(t *testing.T, path string) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(relocationTimeoutObservationBudget)
 	for {
 		boundedReadFileFlights.Lock()
 		flight := boundedReadFileFlights.byPath[path]

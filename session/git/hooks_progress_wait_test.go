@@ -61,7 +61,7 @@ func TestHookProgressRetireDoesNotWaitForPublisher(t *testing.T) {
 		if retirementErr != nil {
 			t.Fatal(retirementErr)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(relocationTimeoutObservationBudget):
 		t.Fatal("retirement waited for the publisher lock")
 	}
 	if _, err := os.Stat(path); err != nil {
@@ -79,7 +79,7 @@ func TestHookProgressRetireDoesNotWaitForPublisher(t *testing.T) {
 	}
 	// Archive changes this field after teardown; the retry must retain the old journal path.
 	g.worktreePath = filepath.Join(t.TempDir(), "archived")
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(relocationTimeoutObservationBudget)
 	for time.Now().Before(deadline) {
 		if _, err := os.Stat(path); os.IsNotExist(err) {
 			break
@@ -87,7 +87,7 @@ func TestHookProgressRetireDoesNotWaitForPublisher(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	if g.hooksRetirementDone != nil {
-		waitForClosed(t, g.hooksRetirementDone, 3*time.Second, "retirement retry did not finish")
+		waitForClosed(t, g.hooksRetirementDone, relocationTimeoutObservationBudget, "retirement retry did not finish")
 	}
 	for _, file := range []string{path, p.Directory} {
 		if _, err := os.Stat(file); !os.IsNotExist(err) {

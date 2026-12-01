@@ -221,7 +221,7 @@ func TestTerminalHookAbandonmentSharesRestoreBudget(t *testing.T) {
 		for range candidates {
 			select {
 			case <-batchReadFinished:
-			case <-time.After(5 * time.Second):
+			case <-time.After(relocationTimeoutObservationBudget):
 				t.Fatal("terminal restore journal reads did not drain")
 			}
 		}
@@ -268,6 +268,10 @@ func TestHookProgressPruneBoundsReceiptMetadata(t *testing.T) {
 		return originalLstat(path)
 	}
 	useRelocationIdentityTimeoutForTest(t, 60*time.Millisecond)
+	// The receipt-metadata bound is the assertion; the prune pass's owner
+	// scan is incidental real work, so inject its answer rather than let it
+	// run under the compressed bound on a loaded runner.
+	stubHookProgressOwnerScan(t)
 	// Registered BEFORE the draining cleanup below, so LIFO runs it AFTER.
 	// A t.Fatal in that drain calls runtime.Goexit and skips the rest of
 	// ITS OWN body, but cannot skip a separately registered cleanup (#4160).
@@ -276,7 +280,7 @@ func TestHookProgressPruneBoundsReceiptMetadata(t *testing.T) {
 	})
 	t.Cleanup(func() {
 		releaseOnce.Do(func() { close(release) })
-		deadline := time.Now().Add(5 * time.Second)
+		deadline := time.Now().Add(relocationTimeoutObservationBudget)
 		for {
 			boundedLstatFlights.Lock()
 			flight := boundedLstatFlights.byPath[boundedStatKey{path: blockedPath}]

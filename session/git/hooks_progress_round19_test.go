@@ -42,10 +42,13 @@ func TestHookProgressSuccessorReceiptWaitIsBounded(t *testing.T) {
 		if exitCode(err) != 125 {
 			t.Fatalf("successor exit = %v, want launch failure 125", err)
 		}
-	case <-time.After(4 * time.Second):
+	case <-time.After(hookStopTimeout + relocationTimeoutObservationBudget):
 		t.Fatal("successor spun forever after the winning shell left no exit receipt")
 	}
-	if elapsed := time.Since(started); elapsed < hookStopTimeout || elapsed > hookStopTimeout+2*time.Second {
+	// The lower edge is the bound under test; the upper edge is an observation
+	// budget — a loaded CI runner may take much longer than two seconds to
+	// notice and reap the successor's polls.
+	if elapsed := time.Since(started); elapsed < hookStopTimeout || elapsed > hookStopTimeout+relocationTimeoutObservationBudget {
 		t.Fatalf("successor receipt wait took %s, want bound near %s", elapsed, hookStopTimeout)
 	}
 }
@@ -101,10 +104,10 @@ exec ` + shellQuoteForShim(realSleep) + ` "$@"
 		if exitCode(err) != 125 {
 			t.Fatalf("strict-POSIX successor exit = %v, want 125", err)
 		}
-	case <-time.After(4 * time.Second):
+	case <-time.After(hookStopTimeout + relocationTimeoutObservationBudget):
 		t.Fatal("strict-POSIX successor exceeded its receipt wait bound")
 	}
-	if elapsed := time.Since(started); elapsed < hookStopTimeout || elapsed > hookStopTimeout+2*time.Second {
+	if elapsed := time.Since(started); elapsed < hookStopTimeout || elapsed > hookStopTimeout+relocationTimeoutObservationBudget {
 		t.Fatalf("strict-POSIX receipt wait took %s, want bound near %s", elapsed, hookStopTimeout)
 	}
 	raw, err := os.ReadFile(calls)

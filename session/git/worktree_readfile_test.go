@@ -14,6 +14,8 @@ import (
 
 func TestArchiveReadFileStallIsBoundedAndDeduplicated(t *testing.T) {
 	path := t.TempDir()
+	// The stall is the assertion, so it keeps a short bound.
+	useRelocationIdentityTimeoutForTest(t, 50*time.Millisecond)
 	entered, unblock := make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	release := func() { once.Do(func() { close(unblock) }) }

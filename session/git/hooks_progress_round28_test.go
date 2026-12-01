@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,7 +24,18 @@ func TestHookProgressFailedPublicationRollbackReleasesProgressLock(t *testing.T)
 	}
 	originalSync := hookProgressSyncDirectory
 	originalDiscard := hookProgressDiscardPrepared
-	useRelocationIdentityTimeoutForTest(t, 50*time.Millisecond)
+	// The stalled rollback discard keeps a compressed bound, narrowed to the
+	// flights armed after the rollback cleanup's lock acquisition — the
+	// publication's real work ahead of it keeps the completion bound.
+	originalLockHook := hookProgressLockAcquired
+	var lockAcquires atomic.Int32
+	hookProgressLockAcquired = func() {
+		if lockAcquires.Add(1) == 2 {
+			useRelocationIdentityTimeoutForTest(t, 50*time.Millisecond)
+		}
+		originalLockHook()
+	}
+	t.Cleanup(func() { hookProgressLockAcquired = originalLockHook })
 	hookProgressSyncDirectory = func(string) error { return errors.New("journal sync failed") }
 	rollbackEntered := make(chan struct{})
 	releaseRollback := make(chan struct{})
@@ -46,7 +58,7 @@ func TestHookProgressFailedPublicationRollbackReleasesProgressLock(t *testing.T)
 		releaseOnce.Do(func() { close(releaseRollback) })
 		select {
 		case <-rollbackDrained:
-		case <-time.After(5 * time.Second):
+		case <-time.After(relocationTimeoutObservationBudget):
 			t.Fatal("publication rollback did not drain")
 		}
 	})
@@ -61,7 +73,7 @@ func TestHookProgressFailedPublicationRollbackReleasesProgressLock(t *testing.T)
 	}()
 	select {
 	case <-rollbackEntered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(relocationTimeoutObservationBudget):
 		t.Fatal("failed publication did not reach rollback")
 	}
 	acquired, err := config.TryWithFileLock(filepath.Join(filepath.Dir(journal), ".progress"), func() error { return nil })
@@ -74,7 +86,7 @@ func TestHookProgressFailedPublicationRollbackReleasesProgressLock(t *testing.T)
 		if err == nil {
 			t.Fatal("failed journal sync reported publication success")
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(relocationTimeoutObservationBudget):
 		t.Fatal("publication did not return after rollback drained")
 	}
 }
@@ -111,7 +123,7 @@ func TestHookProgressTerminalMarkerWriteIsBoundedBeforeHooksDone(t *testing.T) {
 		releaseOnce.Do(func() { close(release) })
 		select {
 		case <-drained:
-		case <-time.After(5 * time.Second):
+		case <-time.After(relocationTimeoutObservationBudget):
 			t.Fatal("terminal-marker write did not drain")
 		}
 	})
@@ -119,10 +131,10 @@ func TestHookProgressTerminalMarkerWriteIsBoundedBeforeHooksDone(t *testing.T) {
 	done := runPostWorktreeHooks(context.Background(), hookRun{worktreePath: tree, progress: p})
 	select {
 	case <-entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(relocationTimeoutObservationBudget):
 		t.Fatal("runner did not reach terminal-marker write")
 	}
-	waitForClosed(t, done, 3*relocationIdentityTimeout.Load(), "terminal-marker write held HooksDone past its bound")
+	waitForClosed(t, done, relocationTimeoutObservationBudget, "terminal-marker write held HooksDone past its bound")
 	if p.finished() {
 		t.Fatal("inconclusive terminal-marker write reported a finished journal")
 	}
@@ -168,7 +180,7 @@ func TestHookProgressTimedOutLeaseCloseDoesNotHoldFlightMutex(t *testing.T) {
 		releaseCloseOnce.Do(func() { close(releaseClose) })
 		select {
 		case <-closeDrained:
-		case <-time.After(5 * time.Second):
+		case <-time.After(relocationTimeoutObservationBudget):
 			t.Fatal("timed-out lease close did not drain")
 		}
 	})
@@ -180,7 +192,7 @@ func TestHookProgressTimedOutLeaseCloseDoesNotHoldFlightMutex(t *testing.T) {
 	}()
 	select {
 	case <-openEntered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(relocationTimeoutObservationBudget):
 		t.Fatal("lease open did not reach stalled seam")
 	}
 	select {
@@ -194,7 +206,7 @@ func TestHookProgressTimedOutLeaseCloseDoesNotHoldFlightMutex(t *testing.T) {
 	releaseOpenOnce.Do(func() { close(releaseOpen) })
 	select {
 	case <-closeEntered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(relocationTimeoutObservationBudget):
 		t.Fatal("timed-out lease descriptor did not reach close")
 	}
 
@@ -213,7 +225,7 @@ func TestHookProgressTimedOutLeaseCloseDoesNotHoldFlightMutex(t *testing.T) {
 			t.Fatal(result.err)
 		}
 		_ = result.file.Close()
-	case <-time.After(3 * relocationIdentityTimeout.Load()):
+	case <-time.After(relocationTimeoutObservationBudget):
 		t.Fatal("timed-out descriptor close held the lease-flight mutex")
 	}
 	releaseCloseOnce.Do(func() { close(releaseClose) })
@@ -251,7 +263,7 @@ func TestHookProgressLockFileOpenIsBounded(t *testing.T) {
 		releaseOnce.Do(func() { close(release) })
 		select {
 		case <-drained:
-		case <-time.After(5 * time.Second):
+		case <-time.After(relocationTimeoutObservationBudget):
 			t.Fatal("lock-file open did not drain")
 		}
 	})
@@ -266,7 +278,7 @@ func TestHookProgressLockFileOpenIsBounded(t *testing.T) {
 	}()
 	select {
 	case <-entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(relocationTimeoutObservationBudget):
 		t.Fatal("progress lock did not reach stalled lock-file open")
 	}
 	select {

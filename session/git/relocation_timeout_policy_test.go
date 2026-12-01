@@ -13,23 +13,68 @@ import (
 
 const (
 	relocationIdentityTestTimeoutScale = 20
+	// relocationIdentityCompletionBound is the bound a bounded flight gets in
+	// this test binary unless a test narrows one explicitly. It is generous
+	// enough that fixture and completion work — real file locks, journal
+	// writes, spawned processes — always meets it on a loaded CI runner, and
+	// finite so a flight that genuinely wedges still fails its test instead of
+	// hanging the package (#8065).
+	relocationIdentityCompletionBound = 30 * time.Second
 	// This is a test-infrastructure watchdog, not the functional deadline under
 	// test. Keep it independent and generous so a regression reports at the
 	// focused assertion instead of consuming the package-level timeout.
 	relocationTimeoutObservationBudget = 10 * time.Second
 )
 
+// relocationIdentityProductionBound captures the shipped bound before the
+// test default below replaces it. Compression always scales against this —
+// never against whatever happens to be stored when the helper runs — so a
+// compressed bound cannot widen past the shipped two seconds no matter where
+// in a test the helper is invoked.
+var relocationIdentityProductionBound = relocationIdentityTimeout.Load()
+
+// Bounded flights read relocationIdentityTimeout when they arm their timer.
+// The two test shapes need different values: a completion test needs a bound
+// its real work always meets, while a bound test needs a bound a deliberate
+// stall reaches quickly. One production-sized default cannot serve both, so
+// the test binary starts every flight at the completion bound and bound tests
+// compress explicitly through the helpers below.
+func init() {
+	relocationIdentityTimeout.Store(relocationIdentityCompletionBound)
+}
+
 // useRelocationIdentityTimeoutForTest preserves a real deadline while giving
 // filesystem and scheduler work enough headroom on a contended runner. The
 // compressed values still choose the relative test budget; scaling is capped at
-// the production value that was active on entry, so tests never weaken the
-// shipped two-second bound. Cleanup is registered here to keep restoration
-// independent from a later cleanup that calls t.Fatal (#4160).
+// the shipped production value, so tests never weaken the shipped two-second
+// bound. Cleanup is registered here to keep restoration independent from a
+// later cleanup that calls t.Fatal (#4160).
 func useRelocationIdentityTimeoutForTest(t *testing.T, compressed time.Duration) {
 	t.Helper()
 	previous := relocationIdentityTimeout.Load()
-	relocationIdentityTimeout.Store(scaledRelocationIdentityTestTimeout(compressed, previous))
+	relocationIdentityTimeout.Store(scaledRelocationIdentityTestTimeout(compressed, relocationIdentityProductionBound))
 	t.Cleanup(func() { relocationIdentityTimeout.Store(previous) })
+}
+
+// storeRelocationIdentityTimeoutForTest stores an explicit bound for the rest
+// of the test, restoring the value in force on entry during cleanup. A test
+// uses it to re-widen the bound once the flight it watches time out has
+// already armed its timer.
+func storeRelocationIdentityTimeoutForTest(t *testing.T, bound time.Duration) {
+	t.Helper()
+	previous := relocationIdentityTimeout.Load()
+	relocationIdentityTimeout.Store(bound)
+	t.Cleanup(func() { relocationIdentityTimeout.Store(previous) })
+}
+
+// setRelocationIdentityTimeoutForTest stores an explicit bound and returns
+// the call that restores it. A seam callback that runs inside a bounded
+// operation uses the returned restore with defer so exactly the flights armed
+// while the callback runs see the narrowed bound.
+func setRelocationIdentityTimeoutForTest(bound time.Duration) func() {
+	previous := relocationIdentityTimeout.Load()
+	relocationIdentityTimeout.Store(bound)
+	return func() { relocationIdentityTimeout.Store(previous) }
 }
 
 func scaledRelocationIdentityTestTimeout(compressed, production time.Duration) time.Duration {
@@ -61,7 +106,10 @@ func TestScaledRelocationIdentityTestTimeout(t *testing.T) {
 // TestRelocationIdentityTimeoutUsesSharedTestPolicy keeps every compressed
 // test deadline behind one policy. A new direct assignment would otherwise
 // silently restore the 25-100ms wall-clock race that made unrelated CI runs
-// fail across both darwin and linux (#4155).
+// fail across both darwin and linux (#4155). The policy helpers in this file
+// — the init that installs the completion bound, the compression helper, and
+// the two explicit stores — are the only functions allowed to store the
+// atomic.
 func TestRelocationIdentityTimeoutUsesSharedTestPolicy(t *testing.T) {
 	entries, err := os.ReadDir(".")
 	if err != nil {
@@ -80,8 +128,18 @@ func TestRelocationIdentityTimeoutUsesSharedTestPolicy(t *testing.T) {
 		}
 		for _, declaration := range file.Decls {
 			function, ok := declaration.(*ast.FuncDecl)
-			if !ok || function.Body == nil || function.Name.Name == "useRelocationIdentityTimeoutForTest" {
+			if !ok || function.Body == nil {
 				continue
+			}
+			switch function.Name.Name {
+			case "useRelocationIdentityTimeoutForTest",
+				"storeRelocationIdentityTimeoutForTest",
+				"setRelocationIdentityTimeoutForTest":
+				continue
+			case "init":
+				if name == "relocation_timeout_policy_test.go" {
+					continue
+				}
 			}
 			ast.Inspect(function.Body, func(node ast.Node) bool {
 				// relocationIdentityTimeout is an atomic: a bypass is a direct

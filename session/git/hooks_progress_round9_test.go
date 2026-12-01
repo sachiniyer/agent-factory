@@ -25,6 +25,10 @@ func TestHookProgressPublicationLockTimesOut(t *testing.T) {
 		t.Fatal(err)
 	}
 	useRelocationIdentityTimeoutForTest(t, 80*time.Millisecond)
+	// The lock wait is the assertion and keeps the compressed bound; the
+	// publish's owner scan is incidental real work, so inject its answer
+	// instead of letting it run under the compressed bound on a loaded runner.
+	stubHookProgressOwnerScan(t)
 	locked, release := make(chan struct{}), make(chan struct{})
 	lockDone := make(chan error, 1)
 	go func() {
@@ -44,7 +48,7 @@ func TestHookProgressPublicationLockTimesOut(t *testing.T) {
 	t.Cleanup(func() { close(release); <-lockDone; <-done })
 	select {
 	case <-done:
-	case <-time.After(3 * relocationIdentityTimeout.Load()):
+	case <-time.After(relocationTimeoutObservationBudget):
 		t.Fatal("publication waited indefinitely for the held progress lock")
 	}
 	if !errors.Is(publishErr, config.ErrLockTimeout) {

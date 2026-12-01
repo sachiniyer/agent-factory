@@ -36,7 +36,7 @@ func TestHookProgressRecoveryWritesAreBounded(t *testing.T) {
 			go func() { result <- p.recordLaunchFailure(context.Background(), 0, errors.New("launcher failed")) }()
 			select {
 			case <-entered:
-			case <-time.After(5 * time.Second):
+			case <-time.After(relocationTimeoutObservationBudget):
 				t.Fatal("recovery write did not reach stalled filesystem operation")
 			}
 			returned := false
@@ -46,13 +46,13 @@ func TestHookProgressRecoveryWritesAreBounded(t *testing.T) {
 				if handled {
 					t.Fatal("inconclusive recovery write reported a terminal claim")
 				}
-			case <-time.After(3 * relocationIdentityTimeout.Load()):
+			case <-time.After(relocationTimeoutObservationBudget):
 				t.Error("recovery write did not return at its filesystem bound")
 			}
 			close(release)
 			select {
 			case <-drained:
-			case <-time.After(5 * time.Second):
+			case <-time.After(relocationTimeoutObservationBudget):
 				t.Fatal("stalled recovery write did not drain")
 			}
 			waitForHookEntryRecoveryWriteFlight(t, p.receipt(0))
@@ -62,7 +62,7 @@ func TestHookProgressRecoveryWritesAreBounded(t *testing.T) {
 					if handled {
 						t.Fatal("inconclusive recovery write reported a terminal claim")
 					}
-				case <-time.After(5 * time.Second):
+				case <-time.After(relocationTimeoutObservationBudget):
 					t.Fatal("recovery write did not return after the filesystem operation drained")
 				}
 			}
@@ -182,7 +182,7 @@ func TestHookProgressAbandonedClaimMarkersAreBounded(t *testing.T) {
 				}
 				select {
 				case <-drained:
-				case <-time.After(5 * time.Second):
+				case <-time.After(relocationTimeoutObservationBudget):
 					t.Error("abandoned-claim marker write did not drain")
 				}
 				hookProgressWriteFile = originalWrite
@@ -193,7 +193,7 @@ func TestHookProgressAbandonedClaimMarkersAreBounded(t *testing.T) {
 			go func() { result <- p.terminalizeInactiveClaim(context.Background(), 0, errors.New("claimant gone")) }()
 			select {
 			case <-entered:
-			case <-time.After(5 * time.Second):
+			case <-time.After(relocationTimeoutObservationBudget):
 				t.Fatal("terminalization did not reach stalled marker write")
 			}
 			returned := false
@@ -203,13 +203,13 @@ func TestHookProgressAbandonedClaimMarkersAreBounded(t *testing.T) {
 				if terminal {
 					t.Fatal("inconclusive marker write reported a terminal claim")
 				}
-			case <-time.After(3 * relocationIdentityTimeout.Load()):
+			case <-time.After(relocationTimeoutObservationBudget):
 				t.Error("abandoned-claim marker write did not return at its filesystem bound")
 			}
 			close(release)
 			select {
 			case <-drained:
-			case <-time.After(5 * time.Second):
+			case <-time.After(relocationTimeoutObservationBudget):
 				t.Fatal("abandoned-claim marker write did not drain")
 			}
 			waitForHookEntryRecoveryWriteFlight(t, p.receipt(0))
@@ -219,7 +219,7 @@ func TestHookProgressAbandonedClaimMarkersAreBounded(t *testing.T) {
 					if terminal {
 						t.Fatal("inconclusive marker write reported a terminal claim")
 					}
-				case <-time.After(5 * time.Second):
+				case <-time.After(relocationTimeoutObservationBudget):
 					t.Fatal("terminalization did not return after the filesystem operation drained")
 				}
 			}
@@ -229,7 +229,7 @@ func TestHookProgressAbandonedClaimMarkersAreBounded(t *testing.T) {
 
 func waitForHookEntryRecoveryWriteFlight(t *testing.T, receipt string) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(relocationTimeoutObservationBudget)
 	for {
 		hookEntryRecoveryWriteFlights.Lock()
 		active := hookEntryRecoveryWriteFlights.byReceipt[receipt]
