@@ -561,7 +561,9 @@ func paneRowsHoldRoot(fields []string, pid int, startID uint64) (bool, error) {
 // the oldest tmux af supports.
 //
 // The known contract matches ProbeSession: known=false means tmux could not
-// answer (timeout, socket policy), never that the pane is alive. status is
+// name a live pane — a timeout, a socket-policy failure, or the
+// answered-but-pane-less reply a KILLED SESSION produces while the tmux server
+// stays alive (readPaneExit) — never that the pane is alive. status is
 // meaningful only when statusKnown: a signal death, a tmux too old to report
 // the field, or a root tmux did not collect within paneStatusWait leaves it
 // unknown.
@@ -720,7 +722,21 @@ func (t *TmuxSession) readPaneExit(budget time.Duration) (exit paneExit, uncolle
 		return ""
 	}
 	if field(0) != "1" {
-		return paneExit{known: true}, false
+		// pane_dead != "1" is a LIVE pane ("0") — unless tmux answered with
+		// no pane at all. That is the shape a KILLED SESSION produces while the
+		// tmux server stays alive: display-message answers exit 0 with every
+		// pane-sourced field empty (only the server-global fields — version,
+		// the command-equality digit "1" from empty==empty — fill). readPaneRow
+		// classifies the identical reply as errPaneQueryFoundNoPane (#7469);
+		// folding it into known:true (alive) here made a vanished-session
+		// process tab read as a still-running command forever, so its Tab.Exit
+		// was never recorded while the daemon stayed live. pane_pid (field 4)
+		// is the discriminator: tmux always populates it for a real pane, so an
+		// empty one on this branch is the answered-but-pane-less reply — known:
+		// false, the same fail-safe direction a timeout takes ("tmux could not
+		// say the pane is alive"), leaving a caller to stamp a proven absence.
+		alive := field(4) != ""
+		return paneExit{known: alive}, false
 	}
 	// The reading comes from the session's ACTIVE pane — what `=name:`
 	// resolves to (see ExactTarget) — and under remain-on-exit a user who
