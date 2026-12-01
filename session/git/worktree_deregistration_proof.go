@@ -175,6 +175,16 @@ func proveAdminLeafGone(leaf string) error {
 		}
 		return nil
 	case pathutil.IsAbsent(lerr):
+		// "No admin directory" counts only when every path component above it
+		// resolved (#8003 M2): the same ENOENT reports a dangling ancestor —
+		// an origin.git symlink to an unmounted volume reads absent through
+		// the dead link while the registry it names may hold live leaves on
+		// the volume the stat could not see. ResolveForCompareWith reports
+		// exactly that component as ErrUnresolvedComponent; a component it
+		// could not inspect is likewise not proven absent.
+		if _, rerr := pathutil.ResolveForCompareWith(adminDir, filepath.EvalSymlinks, os.Lstat); rerr != nil {
+			return fmt.Errorf("cannot prove registration leaf %s is gone: its admin directory %s reads absent through a component that could not be resolved: %w", leaf, adminDir, rerr)
+		}
 		return nil // no admin directory exists at all — no registration can
 	default:
 		return fmt.Errorf("cannot prove registration leaf %s is gone: its admin directory %s could not be inspected: %w", leaf, adminDir, lerr)

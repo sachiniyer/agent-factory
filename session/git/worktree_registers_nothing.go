@@ -409,7 +409,21 @@ func proveOccupantRegistrationGone(worktreePath string) error {
 			target, err := readGitdirPointerFile("worktree .git pointer", pointerPath, worktreePath)
 			if err != nil {
 				if pathutil.IsAbsent(err) {
-					return struct{}{}, nil // no pointer names a leaf
+					// "No .git pointer" never proves a registration gone
+					// (#8003 M3): a worktree whose pointer was removed reads
+					// identically while git still lists it — git's own
+					// worktree remove refuses a locked one outright and
+					// refuses an unlocked one on validation. Only a pointer
+					// naming a leaf proven gone proves deregistration. An
+					// absent OCCUPANT stays a clean no-op.
+					if _, serr := os.Stat(worktreePath); serr != nil {
+						if pathutil.IsAbsent(serr) {
+							return struct{}{}, nil
+						}
+						return struct{}{}, occupantRegistrationUnknownError(worktreePath,
+							fmt.Sprintf("the occupant %s could not be inspected: %v", worktreePath, serr))
+					}
+					return struct{}{}, occupantNoPointerError(worktreePath)
 				}
 				return struct{}{}, occupantRegistrationUnknownError(worktreePath,
 					fmt.Sprintf("the occupant's .git pointer %s could not be inspected: %v", pointerPath, err))
@@ -423,6 +437,9 @@ func proveOccupantRegistrationGone(worktreePath string) error {
 			default:
 				if err := proveAdminLeafGone(target); err != nil {
 					return struct{}{}, occupantRegistrationUnknownError(worktreePath, err.Error())
+				}
+				if err := proveOccupantRegistryHoldsNoLeaf(worktreePath, target); err != nil {
+					return struct{}{}, err
 				}
 				return struct{}{}, nil
 			}
@@ -487,6 +504,123 @@ func occupantRegistrationUnknownError(worktreePath, detail string) error {
 			"if it is still needed. The directory, the registration and the session record are left "+
 			"in place",
 		ErrWorktreeStillRegistered, detail, config.ShellQuotePath(moveAsideDestination(worktreePath)))
+}
+
+// occupantNoPointerError is the refusal for an occupant that exists but
+// carries no `.git` pointer (#8003 M3): an absent pointer is not a
+// deregistration proof — git still lists the worktree and its own `worktree
+// remove` refuses it — so the delete is refused with the non-destructive way
+// out first and the drop-the-registration way out second.
+func occupantNoPointerError(worktreePath string) error {
+	return fmt.Errorf(
+		"%w: %s carries no .git pointer — a worktree whose pointer was removed reads identically "+
+			"while git still lists it, so the recorded root's \"not a git repository\" verdict "+
+			"authorizes nothing. Move it aside to %s and re-run `af reset`, restoring it afterwards "+
+			"if it is still needed; or confirm no repository's worktrees/ leaf names this path and "+
+			"remove it only then. The directory, the registration and the session record are left "+
+			"in place",
+		ErrWorktreeStillRegistered, worktreePath,
+		config.ShellQuotePath(moveAsideDestination(worktreePath)))
+}
+
+// proveOccupantRegistryHoldsNoLeaf finishes the deregistration proof a gone
+// pointer leaf only STARTS (#8003 M9): the occupant's `.git` names
+// `<root>/worktrees/<name>` and that leaf is proven gone — but a SURVIVING
+// leaf in the same registry can still hold this path's registration (the
+// occupant's pointer was retargeted, or the leaf renamed), and git reads the
+// registration from the leaf's `gitdir` backpointer, not the occupant's
+// pointer. The pointer's root must therefore be a positively identified
+// repository metadata root — anything else proves nothing about the registry
+// — and no leaf in it may name this worktree's `.git`.
+func proveOccupantRegistryHoldsNoLeaf(worktreePath, leaf string) error {
+	adminDir := filepath.Dir(leaf)
+	lst, lerr := os.Lstat(adminDir)
+	switch {
+	case lerr == nil && lst.IsDir():
+		// fall through to the root identification below
+	case lerr != nil && pathutil.IsAbsent(lerr):
+		return nil // no registry exists at all — nothing could hold a leaf
+	case lerr != nil:
+		return occupantRegistrationUnknownError(worktreePath,
+			fmt.Sprintf("the admin directory %s the occupant's .git resolves into could not be inspected: %v", adminDir, lerr))
+	default:
+		return occupantRegistrationUnknownError(worktreePath,
+			fmt.Sprintf("the admin directory %s the occupant's .git resolves into is not a directory (a symlink or file)", adminDir))
+	}
+	root := filepath.Dir(adminDir)
+	bare, berr := bareMetadataLayout(root, os.Stat)
+	switch {
+	case berr != nil:
+		return occupantRegistrationUnknownError(worktreePath,
+			fmt.Sprintf("the metadata root %s the occupant's .git resolves into could not be inspected: %v", root, berr))
+	case !bare:
+		return occupantRegistrationUnknownError(worktreePath,
+			fmt.Sprintf("the metadata root %s the occupant's .git resolves into is not a positively identified repository root — the registry under it cannot prove the leaf's absence is a deregistration", root))
+	}
+	entries, rerr := os.ReadDir(adminDir)
+	if rerr != nil {
+		return occupantRegistrationUnknownError(worktreePath,
+			fmt.Sprintf("the admin directory %s could not be read: %v", adminDir, rerr))
+	}
+	resolvedTarget := pathutil.ResolveForCompare(worktreePath)
+	for _, entry := range entries {
+		if t := entry.Type(); !t.IsDir() && t&os.ModeSymlink == 0 {
+			continue // a stray non-directory entry is invisible to git's scan too
+		}
+		leafDir := filepath.Join(adminDir, entry.Name())
+		backpointer, err := readWorktreeBackpointer(leafDir)
+		if err != nil {
+			if pathutil.IsAbsent(err) {
+				return occupantUnbackpointedLeafError(worktreePath, leafDir)
+			}
+			return occupantRegistrationUnknownError(worktreePath,
+				fmt.Sprintf("admin leaf %s could not be accounted for: %v", leafDir, err))
+		}
+		if pathutil.ResolveForCompare(filepath.Dir(backpointer)) == resolvedTarget {
+			return occupantSiblingLeafError(worktreePath, leafDir)
+		}
+	}
+	return nil
+}
+
+// occupantSiblingLeafError is the refusal for the leaf the registry SCAN found
+// (#8003 M9, F5): the occupant's own .git names a DIFFERENT leaf — one proven
+// gone — so it is not the evidence. The evidence is the surviving leaf under
+// the same registry whose `gitdir` backpointer names this worktree: the live
+// registration git reads it as. The remedy mirrors the live-leaf refusal —
+// move-aside first, then the git commands that drop the registration at the
+// registry it lives under.
+func occupantSiblingLeafError(worktreePath, leaf string) error {
+	registry := filepath.Dir(filepath.Dir(leaf))
+	aside := "Move it aside to " + config.ShellQuotePath(moveAsideDestination(worktreePath)) +
+		" and re-run `af reset`, restoring it afterwards if it is still needed"
+	return fmt.Errorf(
+		"%w: %s is still registered — the admin leaf %s under %s names this worktree through its "+
+			"gitdir backpointer, so the recorded root's \"not a git repository\" verdict authorizes "+
+			"nothing. %s; or drop the registration first — `git -C %s worktree remove %s` for a "+
+			"live checkout, `git -C %s worktree prune` for a stale one. The directory, the "+
+			"registration and the session record are left in place",
+		ErrWorktreeStillRegistered, worktreePath, leaf, registry, aside,
+		config.ShellQuotePath(registry), config.ShellQuotePath(worktreePath),
+		config.ShellQuotePath(registry))
+}
+
+// occupantUnbackpointedLeafError is the refusal for a leaf under the pointer's
+// registry whose `gitdir` backpointer is missing: git silently omits such a
+// leaf from its listing while the leaf stays behind, so whether it holds this
+// worktree's registration cannot be proven. `git worktree prune` clears the
+// leaf — the remedy that works — not "fix access", which does not apply to a
+// file that is simply absent (F5).
+func occupantUnbackpointedLeafError(worktreePath, leaf string) error {
+	registry := filepath.Dir(filepath.Dir(leaf))
+	return fmt.Errorf(
+		"%w: the admin leaf %s under %s has no gitdir backpointer, so whether it holds %s's "+
+			"registration cannot be proven — git omits such a leaf from its listing while it stays "+
+			"behind. Clear it with `git -C %s worktree prune` and re-run `af reset`; or move the "+
+			"worktree aside to %s and re-run, restoring it afterwards if it is still needed. The "+
+			"directory, the registration and the session record are left in place",
+		ErrWorktreeStillRegistered, leaf, registry, worktreePath,
+		config.ShellQuotePath(registry), config.ShellQuotePath(moveAsideDestination(worktreePath)))
 }
 
 // definitiveNotARepository reports only git's own C-locale refusal of the

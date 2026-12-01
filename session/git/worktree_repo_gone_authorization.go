@@ -751,15 +751,27 @@ func readGitdirPointerFile(label, pointerPath, baseDir string) (string, error) {
 }
 
 func parseGitdirPointerLine(label, pointerPath, baseDir, line string) (string, error) {
-	target, ok := strings.CutPrefix(line, "gitdir:")
+	// The parse must resolve exactly the leaf git would resolve from the same
+	// bytes (#8003 M1): git's read_gitfile_gently requires the literal
+	// "gitdir: " prefix — separator space included — and strips EVERY
+	// trailing CR and LF from the buffer before using the path. Content git
+	// reads differently from af, or rejects outright (a "gitdir:" with no
+	// space is "invalid gitfile format" to git), is uninspectable and
+	// refuses: it must never be resolved into a leaf af then proves gone.
+	target, ok := strings.CutPrefix(line, "gitdir: ")
 	if !ok {
+		if strings.HasPrefix(line, "gitdir:") {
+			return "", worktreeIdentityMismatchf(
+				"%s %s carries a 'gitdir:' line with no space after the colon, which git rejects as an invalid gitfile",
+				label, pointerPath)
+		}
 		return "", worktreeIdentityMismatchf("%s %s does not begin with a gitdir line", label, pointerPath)
 	}
-	// Strip only the format's single separator space (#3278 review): git
-	// writes the path literally after "gitdir: ", and a path that genuinely
-	// ends (or continues) with whitespace must survive the parse — TrimSpace
-	// truncated real separate-git-dir names ending in a space.
-	target = strings.TrimPrefix(target, " ")
+	// git's trim: while (len && (buf[len-1]=='\n'||buf[len-1]=='\r')) len--.
+	// Trailing CR and LF are the format's line terminators; a newline INSIDE
+	// the path still survives literally, exactly as git resolves it (#3278
+	// review: paths may contain real newlines).
+	target = strings.TrimRight(target, "\r\n")
 	if target == "" {
 		return "", worktreeIdentityMismatchf("%s %s names no gitdir", label, pointerPath)
 	}

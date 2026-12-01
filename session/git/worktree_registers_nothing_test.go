@@ -2,7 +2,9 @@ package git
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -579,4 +581,280 @@ func TestRemoveWorktreeDir_OccupantGateFailClosedArms(t *testing.T) {
 				"the checkout's contents must survive")
 		})
 	}
+}
+
+// =============================================================================
+// #8003 carried deletes (M1, M2, M3, M9): shapes where the occupant gate
+// deletes a worktree whose registration git can still see. Each needs the
+// recorded root gone or de-git'd with no HEAD, so the root admits and only the
+// occupant's own .git answers.
+// =============================================================================
+
+// TestRemoveWorktreeDir_CarriagePointerNamesLiveLeafRefuses pins M1: git's
+// read_gitfile_gently strips EVERY trailing CR and LF from the gitfile buffer,
+// so `gitdir: <leaf>\r\n` and `gitdir: <leaf>\n\n` name the live <leaf> to git.
+// A parser that strips a single LF resolves "<leaf>\r" or "<leaf>\n" instead —
+// a leaf that reads absent while the real one stays live.
+func TestRemoveWorktreeDir_CarriagePointerNamesLiveLeafRefuses(t *testing.T) {
+	for _, suffix := range []string{"\r\n", "\n\n"} {
+		suffix := suffix
+		t.Run(fmt.Sprintf("gitdir leaf+%q", suffix), func(t *testing.T) {
+			sandboxHome(t)
+			root, worktreePath, leaf := bareLinkedDeGittedRootRepo(t, func(t *testing.T, root string) {
+				require.NoError(t, os.Remove(filepath.Join(root, ".git")))
+			})
+			require.NoError(t, os.WriteFile(filepath.Join(worktreePath, ".git"),
+				[]byte("gitdir: "+leaf+suffix), 0o644))
+
+			// Sanity: git itself resolves the same bytes to the live leaf.
+			out, err := exec.Command("git", "-C", worktreePath, "rev-parse", "--git-dir").CombinedOutput()
+			require.NoError(t, err,
+				"sanity: git resolves the pointer to the live leaf: %s", out)
+			assert.Contains(t, string(out), filepath.Join("worktrees", "wt"))
+
+			removed, err := RemoveWorktreeDir(root, worktreePath)
+
+			assert.False(t, removed,
+				"a pointer git resolves to a LIVE leaf cannot prove the registration gone")
+			require.ErrorIs(t, err, ErrWorktreeStillRegistered,
+				"the refusal must stay classifiable so reset PRESERVES the session record")
+			assert.DirExists(t, worktreePath, "the live checkout must survive")
+			assert.FileExists(t, filepath.Join(worktreePath, "uncommitted-work.txt"),
+				"the checkout's contents must survive")
+			assert.DirExists(t, leaf, "the registration leaf must survive")
+		})
+	}
+}
+
+// TestRemoveWorktreeDir_LeafBehindDanglingAncestorRefuses pins M2: the leaf's
+// own ENOENT also reports a dangling ancestor — origin.git as a symlink to an
+// unmounted volume reads absent through the dead link while the registry on
+// that volume may hold live leaves. Absence counts only when every component
+// above the admin directory resolved.
+func TestRemoveWorktreeDir_LeafBehindDanglingAncestorRefuses(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation needs privileges on Windows")
+	}
+	sandboxHome(t)
+	root, worktreePath, leaf := bareLinkedDeGittedRootRepo(t, func(t *testing.T, root string) {
+		require.NoError(t, os.Remove(filepath.Join(root, ".git")))
+	})
+	// Park a dangling symlink where origin.git was: every leaf path under it
+	// now reads absent through the dead link while the real registry — moved
+	// aside — still holds the leaf and still names this worktree.
+	origin := filepath.Dir(filepath.Dir(leaf))
+	realOrigin := origin + "-real"
+	require.NoError(t, os.Rename(origin, realOrigin))
+	require.NoError(t, os.Symlink(filepath.Join(filepath.Dir(origin), "unmounted"), origin))
+	require.FileExists(t, filepath.Join(realOrigin, "worktrees", "wt", "gitdir"),
+		"sanity: the live leaf is still on disk behind the dangling ancestor")
+
+	removed, err := RemoveWorktreeDir(root, worktreePath)
+
+	assert.False(t, removed,
+		"an ENOENT reached through a dangling ancestor is not proven absence")
+	require.ErrorIs(t, err, ErrWorktreeStillRegistered,
+		"the refusal must stay classifiable so reset PRESERVES the session record")
+	assert.DirExists(t, worktreePath, "the live checkout must survive")
+	assert.FileExists(t, filepath.Join(worktreePath, "uncommitted-work.txt"),
+		"the checkout's contents must survive")
+}
+
+// TestRemoveWorktreeDir_NoPointerNeverProvesRegistrationGone pins M3: an
+// occupant carrying no .git pointer does not prove its registration gone — a
+// locked (or still-registered) worktree whose .git was removed reads
+// identically, and git still lists the worktree and refuses to remove it.
+// Only a pointer that names a leaf proven gone proves deregistration.
+func TestRemoveWorktreeDir_NoPointerNeverProvesRegistrationGone(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		lock bool
+	}{
+		{"locked registration", true},
+		{"unlocked registration", false},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			sandboxHome(t)
+			root, worktreePath, leaf := bareLinkedDeGittedRootRepo(t, func(t *testing.T, root string) {
+				require.NoError(t, os.Remove(filepath.Join(root, ".git")))
+			})
+			origin := filepath.Dir(filepath.Dir(leaf))
+			if tc.lock {
+				runGit(t, origin, "worktree", "lock", worktreePath)
+			}
+			require.NoError(t, os.Remove(filepath.Join(worktreePath, ".git")))
+
+			// Sanity: git still lists the worktree — the registration is live
+			// — and git's own worktree remove refuses it.
+			listing := gitOut(t, realGitPath(t), origin, "worktree", "list", "--porcelain")
+			assert.Contains(t, listing, worktreePath,
+				"sanity: git still lists the worktree whose .git was removed")
+			rm := exec.Command("git", "-C", origin, "worktree", "remove", worktreePath)
+			rmOut, rmErr := rm.CombinedOutput()
+			require.Error(t, rmErr,
+				"sanity: git itself refuses to remove this worktree: %s", rmOut)
+
+			removed, err := RemoveWorktreeDir(root, worktreePath)
+
+			assert.False(t, removed,
+				"no .git pointer never proves a registration gone — only a pointer to a leaf proven gone does")
+			require.ErrorIs(t, err, ErrWorktreeStillRegistered,
+				"the refusal must stay classifiable so reset PRESERVES the session record")
+			assert.DirExists(t, worktreePath, "the live checkout must survive")
+			assert.FileExists(t, filepath.Join(worktreePath, "uncommitted-work.txt"),
+				"the checkout's contents must survive")
+			assert.DirExists(t, leaf, "the registration leaf must survive")
+		})
+	}
+}
+
+// TestRemoveWorktreeDir_AbsentLeafUnderOtherRootRefuses pins M9: proving the
+// leaf the occupant's .git names is gone is not enough — the registry under
+// the same metadata root must be positively identified and hold no leaf whose
+// gitdir names this path. Every subtest points .git at a leaf that does NOT
+// exist, so the delete on master fires and only the registry check refuses —
+// pinning the scan's backpointer-match arm: removing it turns these red.
+func TestRemoveWorktreeDir_AbsentLeafUnderOtherRootRefuses(t *testing.T) {
+	// liveSibling writes a leaf under registry whose gitdir backpointer names
+	// this worktree — the live registration the scan must find.
+	liveSibling := func(t *testing.T, registry, worktreePath string) string {
+		leaf := filepath.Join(registry, "worktrees", "wt")
+		require.NoError(t, os.MkdirAll(leaf, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(leaf, "gitdir"),
+			[]byte(filepath.Join(worktreePath, ".git")+"\n"), 0o644))
+		return leaf
+	}
+	for _, tc := range []struct {
+		name string
+		// plant builds the occupant-pointed registry and its contents, then
+		// returns the NON-existent leaf the occupant's .git will name.
+		plant func(t *testing.T, base, worktreePath, originLeaf string) string
+		// clauses the refusal must carry — the evidence and a working remedy.
+		clauses func(base, worktreePath, originLeaf string) []string
+	}{
+		{
+			"pointer's root is no repository",
+			func(t *testing.T, base, _, _ string) string {
+				require.NoError(t, os.MkdirAll(
+					filepath.Join(base, "other.git", "worktrees"), 0o755))
+				return filepath.Join(base, "other.git", "worktrees", "wt-gone")
+			},
+			func(base, _, _ string) []string {
+				return []string{filepath.Join(base, "other.git"),
+					"not a positively identified repository root"}
+			},
+		},
+		{
+			"a live sibling leaf under the pointer's root names this worktree",
+			func(t *testing.T, base, worktreePath, _ string) string {
+				runGit(t, base, "init", "--bare", "-q", "other.git")
+				liveSibling(t, filepath.Join(base, "other.git"), worktreePath)
+				return filepath.Join(base, "other.git", "worktrees", "wt-gone")
+			},
+			func(base, _, _ string) []string {
+				return []string{filepath.Join(base, "other.git", "worktrees", "wt"),
+					"names this worktree", "worktree prune"}
+			},
+		},
+		{
+			"the origin's own sibling leaf names this worktree",
+			func(t *testing.T, _, _, originLeaf string) string {
+				return filepath.Join(filepath.Dir(filepath.Dir(originLeaf)),
+					"worktrees", "wt-gone")
+			},
+			func(_, _, originLeaf string) []string {
+				return []string{originLeaf, "names this worktree", "worktree prune"}
+			},
+		},
+		{
+			"a leaf with no gitdir backpointer stays unaccountable",
+			func(t *testing.T, base, _, _ string) string {
+				runGit(t, base, "init", "--bare", "-q", "other.git")
+				stale := filepath.Join(base, "other.git", "worktrees", "stale")
+				require.NoError(t, os.MkdirAll(stale, 0o755))
+				return filepath.Join(base, "other.git", "worktrees", "wt-gone")
+			},
+			func(base, _, _ string) []string {
+				return []string{filepath.Join(base, "other.git", "worktrees", "stale"),
+					"no gitdir backpointer", "worktree prune",
+					"git -C " + config.ShellQuotePath(filepath.Join(base, "other.git"))}
+			},
+		},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			sandboxHome(t)
+			root, worktreePath, leaf := bareLinkedDeGittedRootRepo(t, func(t *testing.T, root string) {
+				require.NoError(t, os.Remove(filepath.Join(root, ".git")))
+			})
+			base := filepath.Dir(root)
+			pointed := tc.plant(t, base, worktreePath, leaf)
+			require.NoError(t, os.WriteFile(filepath.Join(worktreePath, ".git"),
+				[]byte("gitdir: "+pointed+"\n"), 0o644))
+
+			removed, err := RemoveWorktreeDir(root, worktreePath)
+
+			assert.False(t, removed,
+				"the occupant's .git naming a gone leaf does not prove the registration gone")
+			require.ErrorIs(t, err, ErrWorktreeStillRegistered,
+				"the refusal must stay classifiable so reset PRESERVES the session record")
+			for _, clause := range tc.clauses(base, worktreePath, leaf) {
+				assert.Contains(t, err.Error(), clause,
+					"the refusal must name the evidence and a working remedy")
+			}
+			assert.DirExists(t, worktreePath, "the live checkout must survive")
+			assert.FileExists(t, filepath.Join(worktreePath, "uncommitted-work.txt"),
+				"the checkout's contents must survive")
+			assert.DirExists(t, leaf, "the origin's own registration leaf must survive")
+		})
+	}
+}
+
+// TestRemoveWorktreeDir_AbsentOccupantIsCleanNoOp pins the no-pointer arm's
+// carve-out: a worktree path that does not exist at all is a clean no-op, not
+// a refusal — a refusal would name a remedy with nothing to move aside or
+// drop, stranding the reset forever.
+func TestRemoveWorktreeDir_AbsentOccupantIsCleanNoOp(t *testing.T) {
+	sandboxHome(t)
+	root, worktreePath, _ := bareLinkedDeGittedRootRepo(t, func(t *testing.T, root string) {
+		require.NoError(t, os.Remove(filepath.Join(root, ".git")))
+	})
+	require.NoError(t, os.RemoveAll(worktreePath))
+
+	removed, err := RemoveWorktreeDir(root, worktreePath)
+
+	assert.False(t, removed, "nothing was there to remove")
+	assert.NoError(t, err,
+		"an absent occupant is a clean no-op — a refusal has nothing to move aside or drop")
+}
+
+// TestRemoveWorktreeDir_SpacelessGitdirPointerRefuses pins the M1 adjoint: a
+// `gitdir:<path>` line with no space after the colon is not a pointer git
+// accepts — read_gitfile_gently rejects it as "invalid gitfile format" — so
+// it is uninspectable and refuses, and the refusal must say WHAT is wrong
+// with the bytes rather than claim the file has no gitdir line.
+func TestRemoveWorktreeDir_SpacelessGitdirPointerRefuses(t *testing.T) {
+	sandboxHome(t)
+	root, worktreePath, leaf := bareLinkedDeGittedRootRepo(t, func(t *testing.T, root string) {
+		require.NoError(t, os.Remove(filepath.Join(root, ".git")))
+	})
+	require.NoError(t, os.WriteFile(filepath.Join(worktreePath, ".git"),
+		[]byte("gitdir:"+leaf+"\n"), 0o644))
+
+	// Sanity: git rejects the same bytes outright.
+	out, err := exec.Command("git", "-C", worktreePath, "rev-parse", "--git-dir").CombinedOutput()
+	require.Error(t, err,
+		"sanity: git rejects a 'gitdir:' line with no space after the colon: %s", out)
+
+	removed, err := RemoveWorktreeDir(root, worktreePath)
+
+	assert.False(t, removed,
+		"a pointer git rejects cannot resolve a leaf to prove gone")
+	require.ErrorIs(t, err, ErrWorktreeStillRegistered,
+		"the refusal must stay classifiable so reset PRESERVES the session record")
+	assert.Contains(t, err.Error(), "no space after the colon",
+		"the refusal must say what is wrong with the pointer's bytes")
+	assert.DirExists(t, worktreePath, "the live checkout must survive")
+	assert.DirExists(t, leaf, "the registration leaf must survive")
 }
