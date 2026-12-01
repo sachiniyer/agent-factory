@@ -56,14 +56,26 @@ func (b *ownershipWriterProbe) note(i *session.Instance) {
 
 func (b *ownershipWriterProbe) Recover(i *session.Instance) error {
 	b.note(i)
-	i.SetStatusForTest(session.Running)
+	_ = i.Transition(session.ConfirmLive())
 	return nil
 }
 
 func (b *ownershipWriterProbe) Respawn(i *session.Instance) error {
 	b.note(i)
-	i.SetStatusForTest(session.Running)
+	// ConfirmLive, mirroring LocalBackend.respawn's live boundary — the resume
+	// fence survives it through prompt delivery (#2997), which the repark below
+	// requires. SetStatusForTest(Running) would drop the op axis instead.
+	_ = i.Transition(session.ConfirmLive())
 	return nil
+}
+
+// SendPromptCommandWithStatus answers PromptDelivered, mirroring a real send:
+// the limit-resume success path continues past the repark only when the stored
+// prompt lands, and a bare FakeBackend falls back to CouldNotConfirm.
+func (b *ownershipWriterProbe) SendPromptCommandWithStatus(
+	*session.Instance, string,
+) (session.PromptDeliveryStatus, error) {
+	return session.PromptDelivered, nil
 }
 
 func (b *ownershipWriterProbe) sawArmed() bool {
