@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/pathutil"
 )
 
 // bareBackedWorktreeForSelection builds a bare-backed project for the local
@@ -16,9 +17,14 @@ import (
 // as the project. It returns the bare common dir and the registered record.
 // The marker is written into the bare dir (the bare dir IS the git common dir),
 // at <bare>/agent-factory/<marker name>.
+//
+// Every path is built on the temp dir's resolved spelling. RegisterProject
+// records the repo id of git's resolved common dir, and on macOS t.TempDir()
+// is under /var/folders, a symlink to /private/var/folders, so hashing the
+// unresolved bare spelling would expect an id no registration produces.
 func bareBackedWorktreeForSelection(t *testing.T) (bare, worktree string, rec config.Project) {
 	t.Helper()
-	base := t.TempDir()
+	base := pathutil.ResolveForCompare(t.TempDir())
 	t.Setenv("AGENT_FACTORY_HOME", filepath.Join(base, "af-home"))
 	seed := filepath.Join(base, "seed")
 	require.NoError(t, os.MkdirAll(seed, 0o755))
