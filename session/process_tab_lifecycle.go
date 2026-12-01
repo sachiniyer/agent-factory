@@ -251,7 +251,10 @@ func (i *Instance) probeShellExits() (changed bool) {
 // a LIVE instance nothing looks — so a tab whose process exits while the
 // agent-server runs would report an un-stamped Exit on /v1/agent/tabs forever. The roster handler runs this
 // first. The evidence differs by kind: a process tab's held dead pane answers
-// pane_dead/status (#4479); a shell's session is gone outright and only a
+// pane_dead/status (#4479), and since #7944 a process tab whose tmux SESSION
+// was killed while the server stayed alive — the pane probe answers the
+// all-empty reply as known:false — is stamped on a ProbeSessionStrict-proven
+// absence too; a shell's session is gone outright and only a
 // ProbeSessionStrict-proven absence counts (unproven absence would fabricate the
 // record this field exists to keep honest). Inert or tmux-less rows are
 // skipped rather than probed (restoreProcessTab's rule). The eligible rows
@@ -295,11 +298,43 @@ func (i *Instance) RecordTabExits() {
 			continue
 		}
 		dead, status, statusKnown, at, known := p.tmux.ProbePaneExit()
-		if !known {
+		// A pending pane-died stamp (dead=true, known=false) does not prove the
+		// root exited — it may have closed its terminal while still running — so
+		// only a KNOWN dead answer stamps (the master contract, #4479). The
+		// vanished-session reply is dead=false, so it falls through to the
+		// absence probe below, not this branch.
+		if dead && known {
+			recordTabExit(i, p.id, p.tmux, p.launch, &TabExit{Status: status, StatusKnown: statusKnown, At: at})
 			continue
 		}
-		if dead {
-			recordTabExit(i, p.id, p.tmux, p.launch, &TabExit{Status: status, StatusKnown: statusKnown, At: at})
+		if known {
+			continue // alive: tmux named a live pane whose root is running
+		}
+		// tmux could not name a live pane. A KILLED SESSION — the server
+		// alive, this session gone — answers this shape (exit 0, every pane
+		// field empty), which readPaneExit now surfaces as known:false. Before
+		// that it read as alive forever and the tab's Exit went unrecorded
+		// while the daemon stayed live (#7944's process-tab gap). Follow the
+		// shell-tab path: a ProbeSessionStrict-PROVEN absence stamps the exit,
+		// recording that the session — and with it the unobservable command —
+		// ended; anything short of proven absence (timeout, unproven) never
+		// stamps a record this field exists to keep honest. A process tab's
+		// recorded ending is terminal, so the stamp is not reversed the way a
+		// shell tab's is — there is nothing to respawn.
+		// The shared wall-clock budget bounds the fallback too: a wedged first
+		// probe already spent it (a stalled ProbePaneExit pays its full
+		// command-timeout wait), so a fresh ProbeSessionStrict here would stack
+		// a second full wait. A "can't find session" answer — the vanished-
+		// session case this branch exists for — is fast and free, so it lands
+		// well inside the budget and still stamps; only a pass the first probe
+		// already exhausted skips the fallback, and the next roster read
+		// retries it (the same truncation the per-tab break above applies).
+		if time.Since(start) > recordExitsBudget {
+			continue
+		}
+		exists, existsKnown := probeTabLiveness(p.tmux)
+		if existsKnown && !exists {
+			recordTabExit(i, p.id, p.tmux, p.launch, &TabExit{At: time.Now()})
 		}
 	}
 }
