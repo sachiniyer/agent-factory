@@ -6620,6 +6620,10 @@ function isWorking(s) {
 function hasInFlightOp(s) {
   return (s.in_flight_op ?? InFlightOp.None) !== InFlightOp.None;
 }
+function isRestoringLiveSession(s) {
+  const lv = livenessOf(s);
+  return (s.in_flight_op ?? InFlightOp.None) === InFlightOp.Restoring && (lv === Liveness.Lost || lv === Liveness.Dead);
+}
 function isCreating(s) {
   return (s.in_flight_op ?? InFlightOp.None) === InFlightOp.Creating;
 }
@@ -7068,7 +7072,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "4b9f4acf4d0c";
+var CLIENT_VERSION = "2ff42e9e0849";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -15830,9 +15834,10 @@ var SplitView = class {
   // than deliberately detached, since the disposed terminal's suppressed blur
   // never reaches onPaneFocus. The different-session branch consumes it: when
   // the SAME session is re-shown right after (its row flapped unopenable
-  // mid-op and came back — e.g. a lost session's restore fence projects no
-  // lifecycle_action until ConfirmLive, so isOpenableSession drops it for the
-  // op's duration), the rebuilt pane gets the keyboard back instead of leaving
+  // mid-op and came back — a fenced row can still deselect for an op's
+  // duration: the live-session restore #8053 kept bound is out, but an
+  // unreachable or swap-owned row's restore, a respawn, or a teardown gap
+  // still is), the rebuilt pane gets the keyboard back instead of leaving
   // it silently on document.body while store.focus still reads "terminal"
   // (#8053). Null when the deselected view had no terminal attached — a
   // detached (rail-mode) operator is never re-attached.
@@ -19463,7 +19468,13 @@ function isOpenableSession(s) {
   if (isActionableSession(s)) {
     return true;
   }
-  return s.is_root === true && typeof s.id === "string" && s.id !== "" && !hasInFlightOp(s) && s.user_killed !== true && s.startup_state_unknown !== true && s.pending_account_swap === void 0 && !s.unreachable;
+  if (typeof s.id !== "string" || s.id === "" || s.user_killed === true || s.startup_state_unknown === true || s.pending_account_swap !== void 0 || s.unreachable) {
+    return false;
+  }
+  if (isRestoringLiveSession(s)) {
+    return true;
+  }
+  return s.is_root === true && !hasInFlightOp(s);
 }
 function retryActionForSession(s) {
   if (isPendingAgentHandoffDeliveryUnconfirmed(s) && s.startup_state_unknown === true && hasLimitWallLiveness(s)) {
