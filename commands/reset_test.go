@@ -8,11 +8,15 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/task"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/spf13/cobra"
 )
@@ -1028,6 +1032,96 @@ func TestFactoryReset_LegacyNilProvenance_PreservesUserBranches(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(repo, "README.md")); err != nil {
 		t.Errorf("reset removed the external session's live repo tree: %v", err)
 	}
+}
+
+// TestFactoryReset_WorktreeWithFileAncestorIsCleanNoOp is the end-to-end
+// regression for the ENOTDIR bug: when a recorded worktree path has a plain
+// FILE for an ancestor AND the recorded repo root registers nothing (deleted or
+// de-git'd — the state af reset iterates over), RemoveWorktreeDir's stat gate
+// used to fall through to os.RemoveAll, which failed with ENOTDIR and was
+// returned as a plain, unclassified error. executeFactoryReset then collected
+// that plain error and printed "Some items could not be removed ... Their
+// session records were kept" — a false claim, because the plain (non-sentinel)
+// error meant the record was DELETED and the re-run the message promised would
+// plan nothing. The fix classifies ENOTDIR as absence (pathutil.IsAbsent), so
+// RemoveWorktreeDir returns (false, nil): a clean no-op that produces no error,
+// no blocked-worktree classification, and no false retention message.
+func TestFactoryReset_WorktreeWithFileAncestorIsCleanNoOp(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("AGENT_FACTORY_HOME", home)
+	t.Chdir(t.TempDir())
+	fakeDaemonSeams(t)
+
+	// A repo root that registers nothing: an empty directory git refuses under
+	// the pinned GIT_DIR, with no surviving registration metadata. af reset
+	// legitimately iterates records whose repo the user has since deleted,
+	// moved, or stripped of its .git.
+	repo := t.TempDir()
+	repoID := config.RepoIDFromRoot(repo)
+
+	// Plant a plain FILE as an ancestor of the recorded worktree path so
+	// os.Stat(worktreePath) fails with ENOTDIR — the shape os.IsNotExist does
+	// not recognize but pathutil.IsAbsent folds into absence.
+	fileAncestor := filepath.Join(home, "wtroot")
+	require.NoError(t, os.WriteFile(fileAncestor, []byte("not a directory\n"), 0644))
+	worktreePath := filepath.Join(fileAncestor, "wt")
+
+	// Sanity: the file ancestor yields ENOTDIR, the divergence the bug is about.
+	_, statErr := os.Stat(worktreePath)
+	require.Error(t, statErr)
+	require.True(t, errors.Is(statErr, syscall.ENOTDIR),
+		"sanity: a file ancestor yields ENOTDIR: %v", statErr)
+	require.False(t, os.IsNotExist(statErr),
+		"sanity: os.IsNotExist does NOT recognize ENOTDIR")
+
+	// Seed a session record whose worktree path sits beneath the file ancestor.
+	recs := []session.InstanceData{{
+		Title:    "file-ancestor",
+		Path:     repo,
+		Liveness: session.LiveReady,
+		Worktree: session.GitWorktreeData{
+			RepoPath: repo, WorktreePath: worktreePath,
+			BranchName: "af-sess", BranchCreatedByUs: boolPtr(true),
+		},
+	}}
+	raw, err := json.Marshal(recs)
+	require.NoError(t, err)
+	require.NoError(t, config.SaveRepoInstances(repoID, raw))
+
+	plan, err := planFactoryReset()
+	require.NoError(t, err)
+	require.Equal(t, 1, plan.worktrees, "the seeded record's worktree must be planned")
+	require.Equal(t, 1, plan.branchCount(), "the seeded record's branch must be planned")
+
+	summary, resetErr := executeFactoryReset(plan)
+
+	// The fix: a clean no-op — no error, no blocked worktree, no unverified branch.
+	assert.NoError(t, resetErr,
+		"a worktree path whose ancestor is a plain file (ENOTDIR) under a registers-nothing root is a clean no-op; "+
+			"the reset must NOT surface the plain ENOTDIR error or the false 'session records were kept' message")
+	assert.Equal(t, 0, summary.blocked,
+		"the absent worktree is not a blocked (still-registered) worktree")
+	assert.Equal(t, 0, summary.unverified,
+		"the branch probe over a registers-nothing root answers 'nothing to prune', not unverified")
+	assert.Equal(t, 0, summary.worktrees,
+		"nothing was actually removed — the path was absent")
+	// The session record was removed via the normal clean-success path (no
+	// non-sentinel error to retain on), so a re-run plans nothing.
+	_, err = os.Stat(filepath.Join(home, "instances", repoID, "instances.json"))
+	require.True(t, os.IsNotExist(err),
+		"the session record must be removed on the clean no-op, not retained")
+	// The file ancestor must survive — it is not AF's to delete.
+	assert.FileExists(t, fileAncestor, "the file ancestor must survive — it is not AF's to delete")
+
+	// --- The full runReset path prints no false 'session records were kept' message ---
+	out, runErr := runResetCapture(t)
+	// On the second run the instances tree is already gone, so the plan is empty
+	// and runReset succeeds cleanly. We assert the false message does not appear
+	// regardless of the run's outcome, because the bug was that the FIRST run
+	// printed it on a plain error the fix never produces.
+	require.NoError(t, runErr)
+	assert.NotContains(t, out, "session records were kept",
+		"the false retention message must not print when the worktree absence is a clean no-op")
 }
 
 func TestResetConfirmed(t *testing.T) {

@@ -2,12 +2,14 @@ package git
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -827,6 +829,62 @@ func TestRemoveWorktreeDir_AbsentOccupantIsCleanNoOp(t *testing.T) {
 	assert.False(t, removed, "nothing was there to remove")
 	assert.NoError(t, err,
 		"an absent occupant is a clean no-op — a refusal has nothing to move aside or drop")
+}
+
+// TestRemoveWorktreeDir_FileAncestorInWorktreePathIsCleanNoOp pins the ENOTDIR
+// arm of the registers-nothing shortcut's idempotence contract — the divergence
+// the ENOENT-only sibling above never reaches.
+//
+// When an ancestor component of the recorded worktree path is a plain FILE,
+// os.Stat(worktreePath) fails with ENOTDIR, which os.IsNotExist does NOT
+// recognize. The proof layer directly above the gate (proveOccupantRegistrationGone)
+// folds ENOTDIR into absence via pathutil.IsAbsent and answers "clean no-op",
+// so the removal gate must agree — otherwise the gate falls through to
+// os.RemoveAll (which fails with the same ENOTDIR) and returns a plain,
+// unclassified error that contradicts the contract ("a missing directory is not
+// an error") and that commands/reset.go cannot classify. The package's other
+// keep/delete decisions already pair os.IsNotExist and ENOTDIR (branch_prune.go,
+// hooks_resume_identity.go); the gate here was the outlier (#2117).
+func TestRemoveWorktreeDir_FileAncestorInWorktreePathIsCleanNoOp(t *testing.T) {
+	sandboxHome(t)
+	// An empty directory is the registers-nothing root af reset iterates over
+	// (deleted or de-git'd repo): git refuses under the pinned GIT_DIR and no
+	// registration metadata remains, so the shortcut runs.
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	require.NoError(t, os.MkdirAll(root, 0o755))
+	requireRevParseRefuses(t, root) // sanity: git says "not a git repository"
+
+	// Plant a plain FILE as an ancestor of the recorded worktree path so
+	// os.Stat(worktreePath) fails with ENOTDIR — an ancestor component is not a
+	// directory — the shape os.IsNotExist does not recognize but pathutil.IsAbsent
+	// folds into absence.
+	fileAncestor := filepath.Join(base, "wtroot")
+	require.NoError(t, os.WriteFile(fileAncestor, []byte("not a directory\n"), 0o644))
+	worktreePath := filepath.Join(fileAncestor, "wt")
+
+	// Sanity: the primitives the bug pivots on. os.IsNotExist and ENOTDIR
+	// disagree on this observation, which is the whole divergence.
+	_, statErr := os.Stat(worktreePath)
+	require.Error(t, statErr, "sanity: os.Stat must fail beneath a file ancestor")
+	require.True(t, errors.Is(statErr, syscall.ENOTDIR),
+		"sanity: a file ancestor yields ENOTDIR, the shape this bug is about: %v", statErr)
+	require.False(t, os.IsNotExist(statErr),
+		"sanity: os.IsNotExist does NOT recognize ENOTDIR — the proof layer and the gate used to disagree")
+	// Control: the proof layer ABOVE the gate already treats the identical
+	// observation as a clean no-op. The gate must not contradict it.
+	require.NoError(t, proveOccupantRegistrationGone(worktreePath),
+		"sanity: the proof layer folds ENOTDIR into absence and answers clean no-op")
+
+	removed, err := RemoveWorktreeDir(root, worktreePath)
+
+	assert.False(t, removed, "nothing was there to remove")
+	require.NoError(t, err,
+		"a worktree path whose ancestor is a plain file (ENOTDIR) is absent to the proof layer; "+
+			"the removal gate must agree it is a clean no-op, matching the idempotence contract")
+	// The file ancestor is not AF's to delete. The gate must NOT have routed into
+	// os.RemoveAll (which would leave the plain ENOTDIR error behind).
+	assert.FileExists(t, fileAncestor, "the file ancestor must survive — it is not AF's to delete")
 }
 
 // TestRemoveWorktreeDir_SpacelessGitdirPointerRefuses pins the M1 adjoint: a
