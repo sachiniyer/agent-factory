@@ -374,6 +374,20 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 		// its pending swap under this marker (#8022 review): the committed
 		// retry dies with the record, so this probe-backed heal is the
 		// recovery that remains — explicit, and never an automatic loop's.
+		//
+		// A row that also owes a committed stale-pane teardown must NOT take
+		// this door: a live answer can still come from a pane bound to the
+		// DELETED inode the rebuild replaced, so the session layer holds any
+		// positive observation as LiveLost (session/transition.go), and the
+		// heal would discard that silent coercion and report success on a row
+		// that is still Lost. Recover/resume owns the teardown discharge —
+		// not this probe — so refuse, naming the pending obligation the same
+		// way RuntimeActionHandoff does (#5371 review).
+		if view.RebuildTeardownPending {
+			return "", fmt.Errorf(
+				"cannot restore session %q: it still owes the teardown of the runtime its rebuilt worktree replaced; let its recovery finish first",
+				title)
+		}
 		if probe := probeLivenessForOperator(instance, instance.AgentServer()); probe != probeAlive {
 			return "", fmt.Errorf(
 				"cannot restore session %q: its startup state was never proven and its recorded binding did not answer alive — the runtime may still exist under a name af cannot address; inspect its workspace and runtime before explicitly removing it",
@@ -381,7 +395,19 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 		}
 		m.info().Printf("restore of %q: its startup state was unproven, but the recorded binding answers as alive — resolving the marker and clearing the recorded death", title)
 		instance.ResolveStartupState()
-		_ = instance.Transition(session.ObserveLiveness(session.LiveRunning))
+		if err := instance.Transition(session.ObserveLiveness(session.LiveRunning)); err != nil || instance.GetLiveness() != session.LiveRunning {
+			// The transition was refused or coerced back to LiveLost — the
+			// latter is what rebuildTeardownPending does silently, returning a
+			// nil error the discarded _ = previously swallowed. Keep the row
+			// Lost and its loss bookkeeping intact, and refuse rather than
+			// report a success the session layer did not land (#5371 review).
+			// The LiveDead -> LiveLost normalization below re-checks its
+			// post-transition liveness the same way; the heal must not be the
+			// one edge that trusts a discarded transition's nil error.
+			return "", fmt.Errorf(
+				"session %q answered alive but a pending worktree-rebuild teardown holds it Lost; inspect its workspace before removing it",
+				title)
+		}
 		instance.ClearLostRestoreFailure()
 		instance.ClearLostRestoreWait()
 		// The probe answered: transport evidence, so the outage flag retires too.
