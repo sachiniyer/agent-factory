@@ -75,6 +75,69 @@ func TestResolveRepoMetadataRoot_Layouts(t *testing.T) {
 	})
 }
 
+// TestResolveRepoMetadataRoot_RedirectTargetMustBeInspected pins the
+// fail-closed contract the redirect arm of resolveRepoMetadataRoot honors at
+// parity with the .git-directory, bare and .git-symlink arms: a separate-git-dir
+// redirect target is only a positively identified metadata root once it has been
+// inspected. Before #8015-the-fix the target was handed to
+// followRepoCommonDir uninspected, so a target that vanished between the listing
+// and the arbitration made the commondir read ENOENT and the vanished target
+// was returned as the positively identified root — flipping the absence proof
+// fail-open. Both the vanished-target and non-directory-target shapes must be
+// errMetadataRootUnidentified.
+func TestResolveRepoMetadataRoot_RedirectTargetMustBeInspected(t *testing.T) {
+	t.Run("vanished redirect target is unidentified", func(t *testing.T) {
+		root := t.TempDir()
+		repo := filepath.Join(root, "repo")
+		meta := filepath.Join(root, "meta")
+		require.NoError(t, exec.Command("git", "init", "-q", "-b", "main",
+			"--separate-git-dir", meta, repo).Run())
+		// Sanity: the redirect target positively identifies BEFORE the vanish.
+		got, err := resolveRepoMetadataRoot(repo)
+		require.NoError(t, err)
+		assert.Equal(t, pathutil.ResolveForCompare(meta), pathutil.ResolveForCompare(got))
+
+		// The separate-git-dir metadata "volume" vanishes: an unmount, a
+		// relocation in flight — the exact state the redirect arm never
+		// inspected, so followRepoCommonDir read <gone>/commondir as ENOENT
+		// and returned the nonexistent target as a positively identified root.
+		require.NoError(t, os.RemoveAll(meta))
+
+		got, err = resolveRepoMetadataRoot(repo)
+		require.ErrorIs(t, err, errMetadataRootUnidentified,
+			"a vanished redirect target must be unidentified — only a positively identified root can yield absence")
+		assert.Empty(t, got)
+		assert.Contains(t, err.Error(), "could not be inspected",
+			"the refusal must name the uninspectable target")
+	})
+
+	t.Run("non-directory redirect target is unidentified", func(t *testing.T) {
+		root := t.TempDir()
+		repo := filepath.Join(root, "repo")
+		require.NoError(t, os.MkdirAll(repo, 0o755))
+		// A .git gitdir-pointer whose target is a plain file, not a
+		// directory — the "present but not a directory" shape the stat/type
+		// check must refuse, never hand uninspected to followRepoCommonDir.
+		plainTarget := filepath.Join(root, "not-a-dir")
+		require.NoError(t, os.WriteFile(plainTarget, []byte("junk"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(repo, ".git"),
+			[]byte("gitdir: "+plainTarget+"\n"), 0o644))
+
+		got, err := resolveRepoMetadataRoot(repo)
+
+		require.ErrorIs(t, err, errMetadataRootUnidentified,
+			"a redirect target that is not a directory is not a positively identified metadata root")
+		assert.Empty(t, got)
+		// The fix refuses the non-directory target at the redirect-arm stat,
+		// before followRepoCommonDir can answer from it — the message names
+		// the uninspected redirect target, not a downstream commondir read.
+		assert.Contains(t, err.Error(), "redirect target",
+			"the refusal must come from the redirect-arm stat the fix added")
+		assert.Contains(t, err.Error(), "not a directory",
+			"the refusal must name the wrong type")
+	})
+}
+
 func TestVerifyRegisteredWorktreeOccupant_BareOrigin(t *testing.T) {
 	root := t.TempDir()
 	source := filepath.Join(root, "source")

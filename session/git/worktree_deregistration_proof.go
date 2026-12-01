@@ -249,6 +249,26 @@ func resolveRepoMetadataRoot(repoPath string) (string, error) {
 		return "", metadataRootUnidentified(
 			fmt.Sprintf("origin metadata redirect %s could not be read", resolved), err)
 	}
+	// Positively verify the redirect target before handing it to
+	// followRepoCommonDir, the way the directory arm does (os.Stat(resolved)
+	// above already answered and IsDir held). The target was previously passed
+	// uninspected: a target that vanished between the listing and this
+	// arbitration — an unmounted separate-git-dir volume, a metadata
+	// relocation in flight — makes followRepoCommonDir read <target>/commondir
+	// as ENOENT (the parent is gone) and answer "a main gitdir carries no
+	// commondir", returning the nonexistent target as a positively identified
+	// root. Only a positively identified root can yield absence, so a target
+	// that cannot be inspected, or is not a directory, is unknown (#8003).
+	targetInfo, statErr := os.Stat(target)
+	if statErr != nil {
+		return "", metadataRootUnidentified(
+			fmt.Sprintf("origin metadata redirect target %s could not be inspected", target), statErr)
+	}
+	if !targetInfo.IsDir() {
+		return "", metadataRootUnidentified(
+			fmt.Sprintf("origin metadata redirect target %s is not a directory", target),
+			errors.New("redirect target is not a directory"))
+	}
 	return followRepoCommonDir(target)
 }
 
