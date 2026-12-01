@@ -237,7 +237,7 @@ function render(episodes, now, incomplete = null) {
     'Degraded merges are reconstructed from pre-merge reviewer-unavailable notices and absence of a verdict covering the merged head — where coverage admits the content head the gate\'s update-branch proof verifies, the same head set the gate accepts (the #3932 method, #4238\'s equivalence).', ''];
   if (incomplete) {
     lines.push(`**This sweep was incomplete** — ${escapeCommentDelimiters(incomplete.reason)}. ` +
-      `${incomplete.quotaResetAt ? `The core quota resets at ${escapeCommentDelimiters(incomplete.quotaResetAt)}. ` : ''}` +
+      `${incomplete.quotaResetAt ? `The ${escapeCommentDelimiters(incomplete.quotaResetPool || 'core')} quota resets at ${escapeCommentDelimiters(incomplete.quotaResetAt)}. ` : ''}` +
       `The episode history below is the last complete record${incomplete.observedAt ? `, observed ${incomplete.observedAt}` : ''}; nothing in it reflects this run.`, '');
   }
   // An open episode's elapsed time stops at the last complete observation —
@@ -261,8 +261,10 @@ function render(episodes, now, incomplete = null) {
       at: incomplete.at, reason: incomplete.reason,
       // The reset instant travels in its own field: the reason above is the
       // error message sliced to fit, and gh's real shape already fills it
-      // (#7967 R2), so the reset can never be truncated away here.
-      ...(incomplete.quotaResetAt ? { quotaResetAt: incomplete.quotaResetAt } : {}),
+      // (#7967 R2), so the reset can never be truncated away here. The pool
+      // travels with it — the give-up text above names it (W3).
+      ...(incomplete.quotaResetAt ? { quotaResetAt: incomplete.quotaResetAt,
+        quotaResetPool: incomplete.quotaResetPool || 'core' } : {}),
     } } : {}),
   }).replace(/--/g, '-\\u002d');
   lines.push(`${MARKER}${json} -->`);
@@ -344,6 +346,49 @@ async function sweep(api, repo, now = new Date().toISOString()) {
   const since = lastFrozen?.end
     ? new Date(time(lastFrozen.end) + 1).toISOString()
     : SCAN_SINCE;
+  // #7967: a reset wait can outlive the invoking shell, so the api helper may
+  // wait only after this run's incomplete record is durable — stamped with
+  // this run's time and naming the reset — through a write the REFUSED pool
+  // cannot refuse: a graphql-pool refusal is made durable by a REST PATCH on
+  // the core pool, and a core-pool refusal by an updateIssueComment mutation
+  // on the graphql pool — the probe just showed which pool is exhausted, so
+  // the write deliberately spends from the other one (W2). The payload rides
+  // stdin (`gh api ... --input -`): the live record can exceed MAX_ARG_STRLEN,
+  // which no `-f body=` argument can carry. The write goes through rawGh —
+  // one bare `gh` call with no retry wrapper — and any failure vetoes the
+  // wait, so the call gives up exactly as today. With no existing record
+  // nothing stale can pose as current, so there is no create branch: the
+  // give-up write below stays the run's only create. A dry-run preview
+  // writes nothing: the veto leaves today's give-up, whose final write only
+  // prints.
+  if (api.rawGh && api.beforeResetWait !== undefined) {
+    api.beforeResetWait = async (reset) => {
+      if (process.argv.includes('--dry-run')) return false;
+      const record = records[0];
+      if (!record) return false;
+      const body = render(previous, now, {
+        at: now,
+        reason: `a rate-limit refusal outlived its retries; the sweep is waiting for the ${reset.pool} quota reset`,
+        quotaResetAt: reset.resetAt,
+        quotaResetPool: reset.pool,
+        observedAt: previousState?.observedAt,
+      });
+      if (reset.pool === 'graphql') {
+        // REST PATCH draws on core — not the exhausted graphql pool.
+        if (!Number.isFinite(record.id)) return false;
+        await api.rawGh(['api', `${root}/issues/comments/${record.id}`,
+          '--method', 'PATCH', '--input', '-'], { body });
+      } else {
+        // The mutation draws on graphql — not the exhausted core pool.
+        if (!record.node_id) return false;
+        await api.rawGh(['api', 'graphql', '--input', '-'], {
+          query: 'mutation ($id: ID!, $body: String!) { updateIssueComment(input: {id: $id, body: $body}) { clientMutationId } }',
+          variables: { id: record.node_id, body },
+        });
+      }
+      return true;
+    };
+  }
   const pulls = [];
   let scanError;
   try {
@@ -389,6 +434,7 @@ async function sweep(api, repo, now = new Date().toISOString()) {
     at: now,
     reason: String(scanError.message || scanError).slice(0, 300),
     quotaResetAt: scanError.quotaResetAt,
+    quotaResetPool: scanError.quotaResetPool,
     observedAt: previousState?.observedAt,
   });
   if (records.length) {
@@ -409,11 +455,28 @@ const GH_API_RETRY_DELAYS_MS = [2000, 8000, 30000];
 // extends the throttle.
 const GH_API_RATE_LIMIT_MIN_DELAY_MS = 60000;
 
-// #7967: a primary core exhaustion is the one rate-limit window with a known
-// recovery horizon — `gh api rate_limit` reports resources.core.reset (unix
-// seconds) and spends no core quota itself. When a rate-limited call has
-// outlived the bounded retries above, the give-up path reads that instant so
-// the incomplete record can name when the quota returns.
+// #7967: a primary exhaustion is the one rate-limit window with a known
+// recovery horizon — `gh api rate_limit` reports resources.<pool>.reset
+// (unix seconds) and spends no quota itself (GitHub documents the endpoint
+// as exempt from the REST API rate limit, so probing costs nothing). When a
+// rate-limited call has outlived the bounded retries above, the sweep waits
+// out that reset rather than degrading — inside bounds. The hard bound is a
+// TOTAL SLEEP BUDGET, not a wall-clock deadline: every sleep the run takes —
+// a reset wait, a fixed 2/8/30s back-off or 60s rate-limit floor, an honored
+// Retry-After — is charged to one sum, capped at 15 minutes. A healthy scan
+// keeps master's ordinary retry schedule at minute 20, 30 or 40 (observed
+// scans run that long), and the worst added wall time a run can take is the
+// budget — the same protection as a deadline, without removing retries from
+// a scan that simply runs long. A sleep that would exceed the remaining
+// budget does not start; the run gives up there, exactly as it does after
+// the bounded retries run out. RESET_MAX_WAIT_MS still caps any single wait
+// so one probe answer cannot eat the whole budget, and RESET_MARGIN_MS plus
+// a small jitter lands the retry just past the reset second rather than on
+// it.
+const GH_API_RATE_LIMIT_RESET_MAX_WAIT_MS = 10 * 60 * 1000;
+const GH_API_RATE_LIMIT_RESET_MARGIN_MS = 10 * 1000;
+const GH_API_RATE_LIMIT_RESET_JITTER_MS = 5 * 1000;
+const GH_API_SLEEP_BUDGET_MS = 15 * 60 * 1000;
 
 function ghFailureText(error) {
   return [error?.stderr, error?.message].filter(Boolean).join('\n');
@@ -449,20 +512,34 @@ function isGhGenerationTimeout(error) {
     /taking too long to generate/i.test(ghFailureText(error));
 }
 
-// The quota probe for the give-up path in createGhApi. Returns null — "name
-// nothing" — when the answer cannot be read (the probe failed or its JSON is
-// malformed) or when it is not a primary core exhaustion: remaining > 0 means
-// a secondary/abuse limit, whose duration GitHub does not publish. A readable
-// core exhaustion returns the reset instant as a UTC timestamp. Every failure
+// The quota probe for the give-up path in createGhApi. It consults the pool
+// the refused call draws from — core for REST routes, graphql for the
+// force-push timeline query — since each has its own budget and reset. It
+// returns null — "name nothing" — when the answer cannot be read (the probe
+// failed or its JSON is malformed) or when that pool is not exhausted:
+// remaining > 0 means a secondary/abuse limit, whose duration GitHub does not
+// publish. A readable primary exhaustion returns the reset instant as a UTC
+// timestamp and how long a wait reaches it, margin included. Every failure
 // inside the try — including a toISOString RangeError on an out-of-range
 // reset — leaves the original error untouched (#7967).
-function readCoreRateLimitReset(execFileSync) {
+function readRateLimitReset(execFileSync, now, pool) {
   try {
     const status = JSON.parse(execFileSync('gh', ['api', 'rate_limit'], { encoding: 'utf8' }));
-    const core = status?.resources?.core;
-    if (core?.remaining !== 0 || !Number.isFinite(core?.reset)) return null;
-    return { resetAt: new Date(core.reset * 1000).toISOString() };
+    const resource = status?.resources?.[pool];
+    if (resource?.remaining !== 0 || !Number.isFinite(resource?.reset)) return null;
+    return { pool, resetAt: new Date(resource.reset * 1000).toISOString(),
+      waitMs: resource.reset * 1000 + GH_API_RATE_LIMIT_RESET_MARGIN_MS - now() };
   } catch { return null; }
+}
+
+// gh does not print a Retry-After value on stderr, but if a refusal's text
+// ever names one ("retry after 90 seconds"), honor it — bounded by the same
+// single-wait ceiling as a reset wait so a stray number cannot eat the whole
+// sleep budget. The unit is required: "retry after" followed by a date or
+// any bare number names no duration and must not read as one.
+function ghRetryAfterMs(error) {
+  const match = /retry[-\s]?after[^\d]{0,20}(\d{1,6})\s*(?:seconds?|secs?|s)\b/i.exec(ghFailureText(error));
+  return match ? Math.min(Number(match[1]) * 1000, GH_API_RATE_LIMIT_RESET_MAX_WAIT_MS) : 0;
 }
 
 function isRetryableGhFailure(error, method) {
@@ -483,13 +560,18 @@ function isRetryableGhFailure(error, method) {
   return status >= 500 || status === 408 || isGhRateLimit(error) || isGhGenerationTimeout(error);
 }
 
-// The sweep's gh-backed route helper. execFileSync and sleep are injectable
-// so the retry policy is pinned by tests without a live gh. One transient
-// failure inside the multi-hundred-call scan must not kill the run; a failure
-// that outlives the bounded backoff rethrows for sweep() to degrade
-// on — a rate-limit refusal carries its core quota reset on the error's own
-// field first, so the incomplete record can name it (#7967).
-function createGhApi({ execFileSync, sleep = delay, delays = GH_API_RETRY_DELAYS_MS, log = console.error }) {
+// The sweep's gh-backed route helper. execFileSync, sleep and the clock are
+// injectable so the retry policy is pinned by tests without a live gh. One
+// transient failure inside the multi-hundred-call scan must not kill the run;
+// a failure that outlives the bounded backoff rethrows for sweep() to degrade
+// on — unless it is a rate-limit refusal whose pool reset fits inside the run
+// sleep budget, and only after this run's incomplete record has been made
+// durable (#7967).
+function createGhApi({ execFileSync, sleep = delay, delays = GH_API_RETRY_DELAYS_MS,
+  now = Date.now, rateLimitResetBoundMs = GH_API_RATE_LIMIT_RESET_MAX_WAIT_MS,
+  sleepBudgetMs = GH_API_SLEEP_BUDGET_MS,
+  jitter = () => Math.floor(Math.random() * (GH_API_RATE_LIMIT_RESET_JITTER_MS + 1)),
+  log = console.error }) {
   const run = (route, options) => {
     if (options.query) {
       const args = ['api', 'graphql', '-f', `query=${options.query}`];
@@ -520,7 +602,26 @@ function createGhApi({ execFileSync, sleep = delay, delays = GH_API_RETRY_DELAYS
     }
     return JSON.parse(output);
   };
-  return async (route, options = {}) => {
+  // One shared sleep budget for the run's ADDED sleeps — the ones master's
+  // own schedule would never take — capped at ~15 minutes (#7967 X1). A
+  // reset wait is added sleep and always charges; so is the part of an
+  // honored Retry-After above master's own floor. But the budget never
+  // vetoes a sleep master's schedule would take: until the run's FIRST
+  // reset wait the fixed back-offs (2/8/30/60s, the secondary-limit minute)
+  // follow master's schedule untouched — a pathological hour of
+  // recoverable refusals keeps master's retries rather than giving up
+  // where master would have slept and written "complete" (#7967 Y1). Once
+  // the run has waited a reset out, every later sleep — master's own
+  // included — charges to the budget, so the total stays at most master's
+  // own plus the budget. A sleep the budget cannot pay does not start; the
+  // call gives up exactly as it does when the bounded retries run out. Each
+  // distinct reset instant is also waited at most once — a re-refused
+  // retry after a wait gives up rather than waiting the same window out
+  // twice.
+  let sleepBudgetRemainingMs = sleepBudgetMs;
+  let tookResetWait = false;
+  const waitedResets = new Set();
+  const api = async (route, options = {}) => {
     if (options.method && process.argv.includes('--dry-run')) {
       console.log(options.body);
       return null;
@@ -529,25 +630,100 @@ function createGhApi({ execFileSync, sleep = delay, delays = GH_API_RETRY_DELAYS
       try {
         return run(route, options);
       } catch (error) {
-        // #7967: at the give-up point for a rate-limit refusal — the moment
-        // master rethrows — probe the quota once. A primary core exhaustion
-        // names its own recovery instant; it rides the error's own field so
-        // the record's sliced reason can never truncate it away. Every other
-        // probe outcome leaves the error untouched.
+        // Every rate-limit give-up probes the quota once — the pool this
+        // call draws from names its own recovery instant, and a readable
+        // reset lands on the error's own fields so the record can name the
+        // pool and instant whichever bound triggered the give-up (#7967
+        // X2). At the retries-spent give-up on a scan call, a reset whose
+        // wait fits inside the per-wait bound and the remaining sleep
+        // budget is waited out — but only after beforeResetWait has made
+        // this run's incomplete record durable: the wait may outlive the
+        // invoker (Master Health Watch's hourly task runs this script in an
+        // agent shell af reaps at end of turn), and a cut run must never
+        // leave the previous sweep's record posing as current. A missing or
+        // failed durability write vetoes the wait. The final record write
+        // never takes a reset wait — it keeps master's own retry schedule
+        // only (#7967 X3). A budget-exhausted give-up probes the same way
+        // below; a probe answer that cannot be read names nothing.
         if (isGhRateLimit(error) && attempt >= delays.length) {
-          const reset = readCoreRateLimitReset(execFileSync);
-          if (reset) error.quotaResetAt = reset.resetAt;
+          const reset = readRateLimitReset(execFileSync, now, options.query ? 'graphql' : 'core');
+          const waitMs = reset ? reset.waitMs + jitter() : 0;
+          if (!options.method && reset && waitMs > 0
+              && waitMs <= Math.min(rateLimitResetBoundMs, sleepBudgetRemainingMs)
+              && !waitedResets.has(reset.resetAt)) {
+            let durable = false;
+            try {
+              durable = api.beforeResetWait && await api.beforeResetWait(reset);
+            } catch { durable = false; }
+            if (durable) {
+              waitedResets.add(reset.resetAt);
+              tookResetWait = true;
+              const detail = String(error?.stderr || error?.message || error).trim().split('\n').pop().slice(0, 200);
+              log(`codex-outage: gh api ${options.query ? 'graphql' : route} rate-limited (${detail}); ` +
+                `the ${reset.pool} quota is exhausted until ${reset.resetAt} — the incomplete record is durable; ` +
+                `waiting ${waitMs}ms for the reset`);
+              await sleep(waitMs);
+              sleepBudgetRemainingMs -= waitMs;
+              // The waited retry behaves like a fresh call: a full transient
+              // schedule, while the reset it just waited out cannot be waited
+              // again (waitedResets above).
+              attempt = -1;
+              continue;
+            }
+          }
+          if (reset) {
+            error.quotaResetAt = reset.resetAt;
+            error.quotaResetPool = reset.pool;
+          }
         }
         if (!isRetryableGhFailure(error, options.method) || attempt >= delays.length) throw error;
         const waitMs = isGhRateLimit(error)
+          ? Math.max(delays[attempt], GH_API_RATE_LIMIT_MIN_DELAY_MS, ghRetryAfterMs(error))
+          : delays[attempt];
+        // The budget never vetoes a sleep master's own schedule would take:
+        // until the run's first reset wait, the fixed back-offs and the
+        // secondary-limit minute are master's own and charge nothing —
+        // only sleep beyond master's (a surfaced retry delay above its
+        // floor) counts here. Once the run has waited, every later sleep is
+        // charged whole. A sleep the remaining budget cannot pay gives up
+        // now — and when the refusal is a rate limit that IS a rate-limit
+        // give-up, so it probes once first: the record still names the
+        // reset exactly as the retries-spent give-up does.
+        const mastersWaitMs = isGhRateLimit(error)
           ? Math.max(delays[attempt], GH_API_RATE_LIMIT_MIN_DELAY_MS)
           : delays[attempt];
+        const chargeMs = tookResetWait ? waitMs : waitMs - mastersWaitMs;
+        if (chargeMs > sleepBudgetRemainingMs) {
+          if (isGhRateLimit(error)) {
+            const reset = readRateLimitReset(execFileSync, now, options.query ? 'graphql' : 'core');
+            if (reset) {
+              error.quotaResetAt = reset.resetAt;
+              error.quotaResetPool = reset.pool;
+            }
+          }
+          log(`codex-outage: gh api ${options.query ? 'graphql' : route} — ` +
+            `the ${chargeMs}ms added sleep would exceed the ${sleepBudgetMs / 60000}min sleep budget; giving up`);
+          throw error;
+        }
         const detail = String(error?.stderr || error?.message || error).trim().split('\n').pop().slice(0, 200);
         log(`codex-outage: gh api ${options.query ? 'graphql' : route} failed (${detail}); retrying in ${waitMs}ms`);
         await sleep(waitMs);
+        sleepBudgetRemainingMs -= chargeMs;
       }
     }
   };
+  // rawGh is the bare executor for the pre-wait durability write (#7967): one
+  // `gh` call outside the retry wrapper, so a failed write vetoes the wait
+  // instead of nesting it. A payload rides stdin (`gh api ... --input -`),
+  // which is how the write carries a record body past MAX_ARG_STRLEN.
+  // beforeResetWait stays null — no wait is ever taken — until sweep()
+  // installs it after reading the record.
+  api.rawGh = (args, payload) => JSON.parse(execFileSync('gh', args, {
+    encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
+    input: payload ? JSON.stringify(payload) : undefined,
+  }));
+  api.beforeResetWait = null;
+  return api;
 }
 
 if (require.main === module) {

@@ -715,7 +715,7 @@ function fakeGh(handler) {
   const execFileSync = (command, args, { input } = {}) => {
     calls.push(args);
     assert.equal(command, 'gh');
-    const answer = handler(args[1], args);
+    const answer = handler(args[1], args, input);
     if (typeof answer === 'string') return answer;
     if (args.includes('--method')) {
       writes.push(JSON.parse(input).body);
@@ -1002,31 +1002,140 @@ const realRateLimit403 = (route) => {
     { stderr, status: 1 });
 };
 
+// The wall clock is injectable so a wait for the quota reset runs without a
+// real sleep: `now` feeds the probe's wait computation, and each recorded
+// sleep advances it, so a second probe sees the post-wait instant.
+function fakeRateLimitClock(start) {
+  let nowMs = Date.parse(start);
+  return {
+    startMs: nowMs,
+    now: () => nowMs,
+    advance: (ms) => { nowMs += ms; },
+    // The reset the probe reports: a fixed instant `offsetMs` ahead of
+    // whenever the give-up path asks, as unix seconds.
+    resetEpochAhead: (offsetMs) => Math.floor((nowMs + offsetMs) / 1000),
+  };
+}
+
+// Wraps a scan fixture so the #3932 record read answers one existing record
+// with the node id the pre-wait updateIssueComment write needs.
+const withRecord = (fixture, body) => (route, args = []) =>
+  route.includes('/issues/3932/comments') && !args.includes('--method')
+    ? [{ id: 42, node_id: 'IC_42', user: { login: 'sachiniyer' },
+        body: body || render([], '2026-11-29T03:00:00.000Z') }]
+    : fixture(route, args);
+
 // `failing` maps route parts to a rejection count: each matching call throws
 // `throwing` (default the incident's rate-limit 403, or gh's real long
-// message shape under `realMessage`) that many times before answering.
-// `probeFor()` answers `gh api rate_limit` when the give-up path probes; it
-// may return the status object, a raw body string, or throw.
-async function runRateLimitedSweep({ probeFor, failing = {}, throwing, realMessage }) {
+// message shape under `realMessage`) that many times before answering. The
+// part 'graphql' matches the scan's GraphQL reads (readForcePushes); a
+// `write:` prefix narrows a part to method-carrying calls. `transient` maps
+// the same way but throws a 502 — the fresh-schedule check needs a retryable
+// failure that is not a rate limit. `probeFor(clock)` answers
+// `gh api rate_limit` when the give-up path probes; it may return the status
+// object, a raw body string, or throw. `graphql.writeThrows` fails the
+// pre-wait durability write (a --input graphql call) to veto the wait.
+// `advanceClock` false keeps the wall clock still across sleeps: the probe
+// then reports the same reset instant twice, which is how the once-per-reset
+// wait guard is exercised rather than the waitMs<=0 path. `jitter` and
+// `sleepBudgetMs` reach createGhApi's wait jitter and shared sleep budget;
+// the harness defaults jitter to zero so sleeps stay deterministic.
+// `allowThrow` returns the sweep's rejection under `threw` instead of
+// raising it — a final write that gives up propagates out of sweep().
+// The fake is honest about the graphql pool: when the probe last answered
+// `graphql.remaining: 0`, a graphql mutation is refused exactly as GitHub
+// would refuse it — a durability write on the exhausted pool cannot pass.
+async function runRateLimitedSweep({ probeFor, failing = {}, transient = {},
+  fixture = outageScanFixture, graphql = {}, throwing, realMessage, advanceClock = true,
+  jitter = () => 0, sleepBudgetMs, clockAdvanceOn, allowThrow }) {
+  const clock = fakeRateLimitClock('2026-11-29T04:26:00.000Z');
+  const budget = sleepBudgetMs ?? 900000;
   const sleeps = [];
   let probes = 0;
+  let lastProbe;
+  let bumped = !clockAdvanceOn;
   const left = new Map(Object.entries(failing));
-  const { calls, writes, execFileSync } = fakeGh((route, args) => {
-    if (route === 'rate_limit') { probes += 1; return probeFor(); }
-    const part = [...left.keys()].find(key => route.includes(key));
+  const tleft = new Map(Object.entries(transient));
+  const graphqlWrites = [];
+  // Every write call in order: the pre-wait durability write (graphql --input
+  // or REST --method PATCH) and the final record write.
+  const writeCalls = [];
+  const { calls, writes, execFileSync } = fakeGh((route, args, input) => {
+    // Simulates a scan that consumed real wall time — the one-time bump makes
+    // the first matching route cost clockAdvanceOn.ms of clock.
+    if (!bumped && route.includes(clockAdvanceOn.part)) {
+      bumped = true;
+      clock.advance(clockAdvanceOn.ms);
+    }
+    if (route === 'rate_limit') {
+      probes += 1;
+      const answer = probeFor(clock);
+      lastProbe = typeof answer === 'object' && answer !== null ? answer : undefined;
+      return answer;
+    }
+    if (route === 'graphql') {
+      // The pre-wait durability write rides stdin as {query, variables}; the
+      // scan's own graphql calls carry `-f query=` in argv instead.
+      if (args.includes('--input')) {
+        const payload = JSON.parse(input);
+        graphqlWrites.push(payload.variables?.body);
+        writeCalls.push({ index: calls.length - 1, kind: 'graphql', method: 'MUTATION',
+          id: payload.variables?.id, body: payload.variables?.body });
+        if (lastProbe?.resources?.graphql?.remaining === 0) {
+          throw ghFailure('gh: API rate limit exceeded for user ID 38194905 (HTTP 403)');
+        }
+        if (graphql.writeThrows) throw ghFailure(graphql.writeThrows);
+        assert.match(payload.query, /updateIssueComment/, 'the only graphql write is the durable record update');
+        assert.equal(payload.variables?.id, 'IC_42', 'the write targets the existing record by node id');
+        return { data: { updateIssueComment: { clientMutationId: null } } };
+      }
+      if (left.get('graphql') > 0) {
+        left.set('graphql', left.get('graphql') - 1);
+        throw throwing || (realMessage ? realRateLimit403(route) : ghFailure(RATE_LIMIT_403));
+      }
+      return { data: { repository: { pullRequest: { timelineItems: {
+        pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } } } };
+    }
+    if (args.includes('--method')) {
+      writeCalls.push({ index: calls.length - 1, kind: 'rest',
+        method: args[args.indexOf('--method') + 1], route, body: JSON.parse(input).body });
+    }
+    const part = [...left.keys()].find(key => {
+      const writeOnly = key.startsWith('write:');
+      return route.includes(writeOnly ? key.slice(6) : key) &&
+        (!writeOnly || args.includes('--method'));
+    });
     if (part && left.get(part) > 0) {
       left.set(part, left.get(part) - 1);
       throw throwing || (realMessage ? realRateLimit403(route) : ghFailure(RATE_LIMIT_403));
     }
-    return outageScanFixture(route, args);
+    const tpart = [...tleft.keys()].find(key => route.includes(key));
+    if (tpart && tleft.get(tpart) > 0) {
+      tleft.set(tpart, tleft.get(tpart) - 1);
+      throw ghFailure('gh: Server Error (HTTP 502)');
+    }
+    return fixture(route, args);
   });
   // No delays override: the recorded sleep sequence is master's own schedule —
   // rate-limit floors dominate the [2s, 8s, 30s] retries.
   const api = createGhApi({ execFileSync,
-    sleep: async ms => sleeps.push(ms), log: () => {} });
-  await sweep(api, 'owner/repo', t(10));
-  return { calls, writes, sleeps, probes };
+    sleep: async ms => { sleeps.push(ms); if (advanceClock) clock.advance(ms); },
+    now: clock.now, jitter, ...(sleepBudgetMs !== undefined ? { sleepBudgetMs } : {}), log: () => {} });
+  let threw = null;
+  try {
+    await sweep(api, 'owner/repo', t(10));
+  } catch (error) {
+    if (!allowThrow) throw error;
+    threw = error;
+  }
+  return { calls, writes, sleeps, probes, graphqlWrites, writeCalls, clock, budget, threw };
 }
+// Index of the pre-wait durability write in the recorded calls: the only
+// graphql call that carries its payload on stdin.
+const preWriteIndex = (calls) => calls.findIndex(args =>
+  args[1] === 'graphql' && args.includes('--input'));
+const lastCallIndex = (calls, part) => calls
+  .map((args, i) => String(args[1]).includes(part) ? i : -1).filter(i => i >= 0).at(-1);
 const incompleteRecordOf = (body) => readRecord({ body, user: { login: 'sachiniyer' } }).incomplete;
 
 test('#7967: a rate-limit give-up names the core quota reset — the incident\'s shape and message', async () => {
@@ -1046,6 +1155,8 @@ test('#7967: a rate-limit give-up names the core quota reset — the incident\'s
   const incomplete = incompleteRecordOf(writes[0]);
   assert.equal(incomplete.quotaResetAt, resetIso,
     'the reset travels its own field — the 300-char reason slice cannot truncate it away');
+  assert.equal(incomplete.quotaResetPool, 'core', 'the exhausted pool travels with it');
+  assert.match(writes[0], /The core quota resets at/, 'the human-readable record names the pool');
   assert.ok(writes[0].includes(resetIso), 'the human-readable record names the reset');
   assert.ok(incomplete.reason.length <= 300);
 });
@@ -1057,18 +1168,28 @@ test('#7967: an unreadable or unusable probe answer leaves the error exactly as 
     ['an out-of-range reset', () => ({ resources: { core: { remaining: 0, reset: 1e13 } } })],
     ['a null reset', () => ({ resources: { core: { remaining: 0, reset: null } } })],
   ]) {
-    const { calls, writes, sleeps, probes } = await runRateLimitedSweep({
-      failing: { '/pulls/2/reviews': 4 }, probeFor });
-    assert.equal(probes, 1, `${name}: the probe still runs at the give-up point`);
-    assert.deepEqual(sleeps, [60000, 60000, 60000],
-      `${name}: master's bounded retries run unchanged and stop`);
-    assert.equal(writeCount(calls), 1, `${name}: exactly one #3932 write`);
-    assert.match(writes[0], /incomplete/i, name);
-    assert.match(writes[0], /rate limit/i,
-      `${name}: the original rate-limit reason survives untouched`);
-    assert.doesNotMatch(writes[0], /Invalid time value/, name);
-    assert.equal(incompleteRecordOf(writes[0]).quotaResetAt, undefined,
-      `${name}: nothing is named that could not be read`);
+    // Run both without a record and with one: only the second exercises the
+    // wait arm itself — without an existing record the absent-record veto
+    // alone blocks any wait, so a mutant that waited after a failed probe
+    // could hide behind it.
+    for (const [label, fixture] of [
+      ['with no record', outageScanFixture],
+      ['with an existing record', withRecord(outageScanFixture)],
+    ]) {
+      const { calls, writes, sleeps, probes, writeCalls } = await runRateLimitedSweep({
+        failing: { '/pulls/2/reviews': 4 }, probeFor, fixture });
+      assert.equal(probes, 1, `${name} ${label}: the probe still runs at the give-up point`);
+      assert.deepEqual(sleeps, [60000, 60000, 60000],
+        `${name} ${label}: master's bounded retries run unchanged and stop`);
+      assert.equal(writeCalls.length, 1,
+        `${name} ${label}: only the give-up write — no durability write, so no wait was taken`);
+      assert.match(writes[0], /incomplete/i, `${name} ${label}`);
+      assert.match(writes[0], /rate limit/i,
+        `${name} ${label}: the original rate-limit reason survives untouched`);
+      assert.doesNotMatch(writes[0], /Invalid time value/, `${name} ${label}`);
+      assert.equal(incompleteRecordOf(writes[0]).quotaResetAt, undefined,
+        `${name} ${label}: nothing is named that could not be read`);
+    }
   }
 });
 
@@ -1101,4 +1222,526 @@ test('#7967: non-rate-limit failures never run the quota probe', async () => {
     assert.equal(writeCount(calls), 1, `${name}: exactly one #3932 write`);
     assert.match(writes[0], /incomplete/i, name);
   }
+});
+
+// #7967, the wait half: a primary exhaustion with a reset inside the bound is
+// waited out rather than degrading the run — but only after this run's
+// incomplete record is durable, because the invoker (Master Health Watch's
+// hourly af task running the helper in an agent shell) may not outlive the
+// wait. The injected clock runs every scenario with no real network or sleep.
+
+test('#7967: a core reset inside the bound is waited out — the incident\'s shape completes', async () => {
+  const { calls, writes, sleeps, probes, graphqlWrites } = await runRateLimitedSweep({
+    fixture: withRecord(outageScanFixture),
+    failing: { '/pulls/2/reviews': 4 },
+    probeFor: clock => ({ resources: { core: { remaining: 0, reset: clock.resetEpochAhead(6 * 60000) } } }),
+  });
+  assert.equal(callCount(calls, '/pulls/2/reviews'), 5,
+    'four rejections on today\'s schedule, then the waited retry answers');
+  assert.equal(probes, 1, 'the quota probe runs once, at the give-up point');
+  // Before the wait, this run's incomplete record is written — an
+  // updateIssueComment on the record's node id, carried on stdin.
+  const preWrite = preWriteIndex(calls);
+  assert.ok(preWrite >= 0 && preWrite < lastCallIndex(calls, '/pulls/2/reviews'),
+    'the incomplete record is durable before the waited retry');
+  assert.equal(graphqlWrites.length, 1);
+  assert.match(graphqlWrites[0], /sweep incomplete/);
+  assert.ok(graphqlWrites[0].includes('2026-11-29T04:35:00.000Z'),
+    'the pre-wait record names the reset it is about to wait out');
+  assert.deepEqual(sleeps, [60000, 60000, 60000, 370000],
+    'the three 60s retries, then a wait for the reset plus the 10s margin');
+  assert.equal(writes.length, 1, 'exactly one final #3932 write');
+  assert.doesNotMatch(writes[0], /incomplete/i);
+  assert.match(writes[0], /unavailable since 2026-09-05T02/);
+});
+
+test('#7967: a reset past the bound gives up exactly as today, naming the reset', async () => {
+  const resetIso = '2026-11-29T04:44:10.000Z';
+  const { calls, writes, sleeps, probes, graphqlWrites } = await runRateLimitedSweep({
+    fixture: withRecord(outageScanFixture),
+    failing: { '/pulls/2/reviews': 4 },
+    probeFor: () => ({ resources: { core: { remaining: 0, reset: Date.parse(resetIso) / 1000 } } }),
+  });
+  assert.equal(probes, 1);
+  assert.equal(callCount(calls, '/pulls/2/reviews'), 4, 'no waited retry happens');
+  assert.deepEqual(sleeps, [60000, 60000, 60000],
+    'the reset sits inside the shared budget but past the per-wait bound — no wait');
+  assert.equal(graphqlWrites.length, 0, 'no durability write is attempted for a wait that never happens');
+  assert.equal(writes.length, 1);
+  assert.match(writes[0], /incomplete/i);
+  assert.ok(writes[0].includes(resetIso), 'the record names the reset it declined to wait for');
+});
+
+test('#7967: with no existing record the wait is vetoed — the give-up POST stays the only create', async () => {
+  const { calls, writes, sleeps, probes, graphqlWrites } = await runRateLimitedSweep({
+    fixture: outageScanFixture,
+    failing: { '/pulls/2/reviews': 4 },
+    probeFor: clock => ({ resources: { core: { remaining: 0, reset: clock.resetEpochAhead(6 * 60000) } } }),
+  });
+  assert.equal(probes, 1);
+  assert.equal(graphqlWrites.length, 0,
+    'no record exists to make durable, and nothing stale can pose as current — no create branch');
+  assert.equal(callCount(calls, 'graphql'), 0,
+    'no addComment and no issue-id lookup: at most one create per run and never a blind second');
+  assert.equal(callCount(calls, '/pulls/2/reviews'), 4, 'no waited retry happens');
+  assert.deepEqual(sleeps, [60000, 60000, 60000], 'today\'s give-up schedule unchanged');
+  assert.equal(writes.length, 1);
+  assert.match(writes[0], /incomplete/i);
+  assert.match(writes[0], /The core quota resets at/);
+});
+
+test('#7967: a failed pre-wait write vetoes the wait — today\'s give-up, naming the reset', async () => {
+  const resetIso = '2026-11-29T04:35:00.000Z';
+  const { calls, writes, sleeps, probes, graphqlWrites } = await runRateLimitedSweep({
+    fixture: withRecord(outageScanFixture),
+    graphql: { writeThrows: 'gh: Something went wrong while executing your query. (HTTP 502)' },
+    failing: { '/pulls/2/reviews': 4 },
+    probeFor: () => ({ resources: { core: { remaining: 0, reset: Date.parse(resetIso) / 1000 } } }),
+  });
+  assert.equal(probes, 1);
+  assert.equal(graphqlWrites.length, 1, 'the durability write was attempted');
+  assert.equal(callCount(calls, '/pulls/2/reviews'), 4, 'no waited retry happens');
+  assert.deepEqual(sleeps, [60000, 60000, 60000],
+    'no reset wait is taken when the record could not be made durable first');
+  assert.equal(writes.length, 1);
+  assert.match(writes[0], /incomplete/i);
+  assert.ok(writes[0].includes(resetIso), 'the give-up still names the reset');
+});
+
+test('#7967: a re-refused retry after a wait gives up — each reset instant is waited at most once', async () => {
+  const { calls, writes, sleeps, probes, graphqlWrites } = await runRateLimitedSweep({
+    fixture: withRecord(outageScanFixture),
+    failing: { '/pulls/2/reviews': 8 },
+    advanceClock: false,
+    probeFor: clock => ({ resources: { core: { remaining: 0, reset: clock.resetEpochAhead(6 * 60000) } } }),
+  });
+  assert.equal(probes, 2, 'each give-up probes once; the second refusal probes again');
+  assert.equal(graphqlWrites.length, 1, 'one durability write for the one wait taken');
+  assert.equal(callCount(calls, '/pulls/2/reviews'), 8,
+    'the waited retry plus a fresh call\'s bounded retries — then the re-refusal gives up');
+  assert.deepEqual(sleeps, [60000, 60000, 60000, 370000, 60000, 60000, 60000],
+    'the waited call gets a fresh schedule, and the same reset is never waited twice');
+  assert.equal(writes.length, 1);
+  assert.match(writes[0], /incomplete/i);
+  assert.ok(writes[0].includes('2026-11-29T04:32:00.000Z'), 'the give-up still names the reset');
+});
+
+test('#7967: the waited retry gets a fresh call\'s transient-failure schedule', async () => {
+  const { calls, writes, sleeps, graphqlWrites } = await runRateLimitedSweep({
+    fixture: withRecord(outageScanFixture),
+    failing: { '/pulls/2/reviews': 4 },
+    transient: { '/pulls/2/reviews': 1 },
+    probeFor: clock => ({ resources: { core: { remaining: 0, reset: clock.resetEpochAhead(6 * 60000) } } }),
+  });
+  assert.equal(callCount(calls, '/pulls/2/reviews'), 6,
+    'four rate-limit rejections, the waited retry, one 502, then success');
+  assert.equal(graphqlWrites.length, 1);
+  assert.deepEqual(sleeps, [60000, 60000, 60000, 370000, 2000],
+    'the post-wait transient failure retries on delays[0], not the rate-limit floor or a spent budget');
+  assert.equal(writes.length, 1);
+  assert.doesNotMatch(writes[0], /incomplete/i);
+});
+
+test('#7967: the probe consults the pool the refused call draws from — graphql for a graphql read', async () => {
+  const { calls, writes, sleeps, graphqlWrites, writeCalls } = await runRateLimitedSweep({
+    fixture: withRecord(commitRowFixture),
+    failing: { graphql: 4 },
+    probeFor: clock => ({ resources: {
+      core: { remaining: 4999, reset: clock.resetEpochAhead(30 * 60000) },
+      graphql: { remaining: 0, reset: clock.resetEpochAhead(6 * 60000) },
+    } }),
+  });
+  const scanGraphql = calls
+    .map((args, i) => args[1] === 'graphql' && !args.includes('--input') ? i : -1)
+    .filter(i => i >= 0);
+  assert.equal(scanGraphql.length, 5,
+    'four refusals on the graphql pool, then the waited retry answers');
+  // W2: the durability write cannot draw on the pool the probe just showed
+  // exhausted — it is a REST PATCH spending core, and a graphql mutation on
+  // the at-0 pool would be refused (the fake models that refusal).
+  assert.equal(graphqlWrites.length, 0,
+    'no graphql mutation is attempted while the graphql pool is at 0');
+  const durable = writeCalls[0];
+  assert.equal(durable?.kind, 'rest', 'the pre-wait write is a REST PATCH on the core pool');
+  assert.ok(durable.index < scanGraphql.at(-1), 'the record is durable before the waited retry');
+  assert.match(durable.body, /sweep incomplete/);
+  assert.match(durable.body, /The graphql quota resets at 2026-11-29T04:35:00\.000Z/);
+  assert.deepEqual(sleeps, [60000, 60000, 60000, 370000],
+    'the wait spans the graphql pool\'s reset — not the core pool\'s, which has quota left');
+  assert.equal(writes.length, 2, 'the REST durability write plus the final complete write');
+  assert.doesNotMatch(writes[1], /incomplete/i, 'the waited retry lets the scan complete');
+});
+
+test('#7967: a graphql refusal with graphql quota remaining keeps today\'s schedule', async () => {
+  const { calls, sleeps, graphqlWrites } = await runRateLimitedSweep({
+    fixture: withRecord(commitRowFixture),
+    failing: { graphql: 4 },
+    probeFor: clock => ({ resources: {
+      core: { remaining: 4999, reset: clock.resetEpochAhead(30 * 60000) },
+      graphql: { remaining: 12, reset: clock.resetEpochAhead(6 * 60000) },
+    } }),
+  });
+  const scanGraphql = calls.filter(args => args[1] === 'graphql' && !args.includes('--input'));
+  assert.equal(scanGraphql.length, 4, 'no waited retry happens');
+  assert.equal(graphqlWrites.length, 0, 'no durability write: no wait was on the table');
+  assert.deepEqual(sleeps, [60000, 60000, 60000],
+    'quota remaining on the refused call\'s pool means a secondary limit — bounded retries and stop');
+});
+
+test('#7967: the pre-wait write carries the live record on stdin, past the argv limit', async () => {
+  // The live record is ~125 KB; `-f body=` cannot carry it past
+  // MAX_ARG_STRLEN (131,072), so the updateIssueComment payload rides stdin.
+  const episodes = [{ start: t(2), end: null, merged: [2], causes: ['usage-limit'],
+    latest: { time: t(2), url: 'https://example.com/2', body: `x${'y'.repeat(140 * 1024)}`, kind: 'usage-limit' } }];
+  const recordBody = render(episodes, '2026-11-29T03:00:00.000Z');
+  assert.ok(recordBody.length > 131072, 'the fixture record must exceed the argv limit for this test to mean anything');
+  const { calls, graphqlWrites, sleeps } = await runRateLimitedSweep({
+    fixture: withRecord(outageScanFixture, recordBody),
+    failing: { '/pulls/2/reviews': 4 },
+    probeFor: clock => ({ resources: { core: { remaining: 0, reset: clock.resetEpochAhead(6 * 60000) } } }),
+  });
+  const preWrite = preWriteIndex(calls);
+  assert.ok(preWrite >= 0, 'the durability write ran');
+  assert.ok(calls[preWrite].every(arg => String(arg).length < 1000),
+    'no argv argument carries the body — it rides stdin');
+  assert.equal(graphqlWrites.length, 1);
+  assert.ok(graphqlWrites[0].length > 131072, 'the stdin payload carries the whole body');
+  // N3: the pre-wait record is master's incomplete record verbatim except
+  // the reason text and the named reset — same episodes, same observedAt.
+  const expected = render(readRecord({ body: recordBody, user: { login: 'sachiniyer' } }).episodes, t(10), {
+    at: t(10),
+    reason: 'a rate-limit refusal outlived its retries; the sweep is waiting for the core quota reset',
+    quotaResetAt: '2026-11-29T04:35:00.000Z',
+    quotaResetPool: 'core',
+    observedAt: '2026-11-29T03:00:00.000Z',
+  });
+  assert.equal(graphqlWrites[0], expected);
+  assert.deepEqual(sleeps, [60000, 60000, 60000, 370000]);
+});
+
+test('#7967: later exhaustions share one sleep budget; the overrun gives up naming its reset', async () => {
+  // One exhaustion waited out — inside the per-wait bound and the budget,
+  // preceded by its durable write — then a second whose reset wait cannot
+  // fit what is left of the budget: the first wait charged 370s and the
+  // second round's retries another 180s (post-wait sleeps charge whole),
+  // so 350s is left and the second reset's 490s wait does not start. That
+  // give-up is still a rate-limit give-up: it probes once and names the
+  // reset.
+  const offsets = [6 * 60000, 8 * 60000];
+  let probeIndex = 0;
+  const { calls, writes, sleeps, probes, graphqlWrites, budget } = await runRateLimitedSweep({
+    fixture: withRecord(outageScanFixture),
+    failing: { '/pulls/2/comments': 4, '/issues/2/comments': 4 },
+    probeFor: clock => ({ resources: { core: { remaining: 0,
+      reset: clock.resetEpochAhead(offsets[Math.min(probeIndex++, offsets.length - 1)]) } } }),
+  });
+  assert.equal(callCount(calls, '/pulls/2/comments'), 5);
+  assert.equal(callCount(calls, '/issues/2/comments'), 4,
+    'the second exhaustion never retries past what is left of the budget');
+  assert.equal(probes, 2, 'each rate-limit give-up probes once, whichever bound triggered it');
+  assert.equal(graphqlWrites.length, 1, 'one waited reset, one durable write');
+  assert.match(graphqlWrites[0], /sweep incomplete/);
+  assert.ok(graphqlWrites[0].includes('resets at'));
+  assert.deepEqual(sleeps,
+    [60000, 60000, 60000, 370000, 60000, 60000, 60000],
+    'the first wait fits the budget; the second reset\'s 490s wait does not');
+  // The invariant: the CHARGED sleeps — the waited reset and everything
+  // after it — sum inside the budget; the pre-wait retries were master's
+  // own and charge nothing.
+  const charged = sleeps.slice(3).reduce((total, ms) => total + ms, 0);
+  assert.ok(charged <= budget, `${charged}ms of added sleep exceeded the ${budget}ms budget`);
+  assert.equal(writes.length, 1);
+  assert.match(writes[0], /incomplete/i);
+  assert.ok(writes[0].includes('The core quota resets at 2026-11-29T04:46:10.000Z'),
+    'the record names the reset it could not wait for');
+});
+
+test('#7967: a non-rate-limit 403 is never retried, never probed, never waited', async () => {
+  const { calls, writes, sleeps, probes, graphqlWrites } = await runRateLimitedSweep({
+    fixture: withRecord(outageScanFixture),
+    throwing: ghFailure('gh: Forbidden. This integration is not allowed to read that. (HTTP 403)'),
+    failing: { '/pulls/2/reviews': 10 },
+    probeFor: () => { throw new Error('the probe must not run'); },
+  });
+  assert.equal(callCount(calls, '/pulls/2/reviews'), 1,
+    'a permissions-style 403 is a verdict — it is never retried as a rate limit');
+  assert.equal(probes, 0, 'no quota probe runs for a non-rate-limit 403');
+  assert.equal(graphqlWrites.length, 0, 'no durability write is attempted');
+  assert.deepEqual(sleeps, [], 'no sleep at all');
+  assert.equal(writes.length, 1);
+  assert.match(writes[0], /incomplete/i);
+});
+
+test('#7967: a secondary limit that surfaces a retry delay is honored, bounded', async () => {
+  // gh does not print Retry-After today, but if a refusal's message ever
+  // names one ("retry after 90 seconds"), the sweep honors it — still inside
+  // the bounded retry schedule, and charged to the run deadline like every
+  // other sleep.
+  for (const [name, stderr, expected] of [
+    ['a delay in seconds is honored',
+      'gh: You have exceeded a secondary rate limit. Please retry after 90 seconds. (HTTP 403)',
+      [90000, 90000]],
+    ['a date is not a number of seconds — the 60s floor stands',
+      'gh: You have exceeded a secondary rate limit. Please retry after 2026-11-29T05:00:00Z. (HTTP 403)',
+      [60000, 60000]],
+    ['a bare number with no unit is not a delay either',
+      'gh: You have exceeded a secondary rate limit. Retry after 90. (HTTP 403)',
+      [60000, 60000]],
+  ]) {
+    const { calls, sleeps } = await runRateLimitedSweep({
+      throwing: ghFailure(stderr),
+      failing: { '/pulls/2/reviews': 2 },
+      probeFor: () => { throw new Error('the probe must not run'); },
+    });
+    assert.equal(callCount(calls, '/pulls/2/reviews'), 3, name);
+    assert.deepEqual(sleeps, expected, name);
+  }
+});
+
+test('#7967: a surfaced retry delay that exceeds the remaining budget is not slept', async () => {
+  // A 500s test budget: the first refusal lands ~04:26 and its surfaced 600s
+  // retry delay charges 540s beyond master's own 60s floor — more than is
+  // left — so the call gives up rather than sleeping. That give-up is still
+  // a rate-limit give-up — it probes once.
+  const { calls, writes, sleeps, probes } = await runRateLimitedSweep({
+    throwing: ghFailure('gh: You have exceeded a secondary rate limit. Please retry after 600 seconds. (HTTP 403)'),
+    failing: { '/pulls/2/reviews': 4 },
+    sleepBudgetMs: 500000,
+    probeFor: () => ({ resources: { core: { remaining: 4999, reset: 1764000000 } } }),
+  });
+  assert.equal(callCount(calls, '/pulls/2/reviews'), 1,
+    'the retry-after is charged to the shared budget — it does not start');
+  assert.equal(probes, 1, 'the budget give-up still probes once');
+  assert.deepEqual(sleeps, []);
+  assert.match(writes[0], /incomplete/i);
+});
+
+test('#7967: once the run has waited a reset, every later sleep — back-offs included — is budget-capped', async () => {
+  // Y1's second half: master's retries are free only until the first wait.
+  // First exhaustion: master's 3×60s retries (uncharged) + a 430s waited
+  // reset — 470s of the 900s budget left. Second: its charged retries leave
+  // 290s and a nearer reset is waited out (250s — a second durable write),
+  // leaving 40s. Third: the very first 60s back-off cannot fit — a
+  // post-wait veto — and that give-up still probes once and names the
+  // reset. (Under round 1 this assertion was `probes === 0` — the stop-rule
+  // scope change makes every rate-limit give-up probe.)
+  const offsets = [7 * 60000, 4 * 60000, 8 * 60000];
+  let probeIndex = 0;
+  const { calls, writes, sleeps, probes, graphqlWrites } = await runRateLimitedSweep({
+    fixture: withRecord(outageScanFixture),
+    failing: { '/pulls/2/comments': 4, '/issues/2/comments': 4, '/pulls/2/reviews': 4 },
+    probeFor: clock => ({ resources: { core: { remaining: 0,
+      reset: clock.resetEpochAhead(offsets[Math.min(probeIndex++, offsets.length - 1)]) } } }),
+  });
+  assert.equal(probes, 3, 'one probe per give-up — two waits taken, then the budget veto');
+  assert.equal(callCount(calls, '/pulls/2/reviews'), 1,
+    'the third exhaustion\'s first back-off cannot fit the 40s left — it never retries');
+  assert.equal(graphqlWrites.length, 2, 'two waited resets, two durable writes');
+  assert.deepEqual(sleeps,
+    [60000, 60000, 60000, 430000, 60000, 60000, 60000, 250000],
+    'free pre-wait retries, the first wait, charged retries, the second wait — then nothing fits');
+  assert.equal(writes.length, 1);
+  assert.match(writes[0], /incomplete/i);
+  assert.ok(writes[0].includes('The core quota resets at 2026-11-29T04:51:20.000Z'),
+    'the budget-veto give-up still names the reset the probe read');
+});
+
+test('#7967: a pathological hour keeps master\'s own retries — the budget vetoes none of them (Y1)', async () => {
+  // 16 calls each take one recoverable secondary-limit refusal (one shot
+  // per route). Master sleeps 16×60s and writes "complete"; a budget that
+  // capped master's own back-offs would give up at minute ~31 and write
+  // "unknown". The budget bounds only sleeps master's schedule would never
+  // take.
+  const fivePulls = (route, args = []) => {
+    if (args.includes('--method')) return { id: 42, html_url: 'https://example.com/record' };
+    if (route.includes('/issues/3932/comments')) return [];
+    if (route.includes('/pulls?')) return [2, 3, 4, 5, 6].map(number =>
+      ({ number, created_at: t(0), updated_at: t(9), merged_at: t(8), head: { sha: head } }));
+    if (route.includes('/issues/2/comments')) return [comment(2, limits[1])];
+    if (/\/(pulls|issues)\/\d+\/(comments|reviews)/.test(route)) return [];
+    throw new Error(`unstubbed route ${route}`);
+  };
+  const { writes, sleeps, probes } = await runRateLimitedSweep({
+    fixture: fivePulls,
+    throwing: ghFailure('gh: You have exceeded a secondary rate limit. (HTTP 403)'),
+    failing: Object.fromEntries(
+      ['issues/3932', 'pulls?', 'pulls/2/comments', 'issues/2/comments', 'pulls/2/reviews',
+        'pulls/3/comments', 'issues/3/comments', 'pulls/3/reviews',
+        'pulls/4/comments', 'issues/4/comments', 'pulls/4/reviews',
+        'pulls/5/comments', 'issues/5/comments', 'pulls/5/reviews',
+        'pulls/6/comments', 'issues/6/comments'].map(key => [key, 1])),
+    probeFor: () => { throw new Error('the probe must not run'); },
+  });
+  assert.deepEqual(sleeps, Array(16).fill(60000),
+    'every recoverable secondary refusal takes master\'s 60s retry — none is budget-vetoed');
+  assert.equal(probes, 0, 'no call outlives its retries — no give-up, no probe');
+  assert.equal(writes.length, 1);
+  assert.doesNotMatch(writes[0], /incomplete/i, 'the sweep writes "complete", not "unknown"');
+});
+
+test('#7967: a 502 at minute 30 of a healthy scan still retries — wall clock is no bound', async () => {
+  // The regression the sleep budget replaces: a wall-clock deadline let a
+  // scan past minute 15 keep no ordinary retry. A transient 502 arriving 30
+  // minutes in gets master's transport schedule, charged to the budget.
+  const { calls, writes, sleeps } = await runRateLimitedSweep({
+    fixture: withRecord(outageScanFixture),
+    transient: { '/pulls/2/reviews': 1 },
+    clockAdvanceOn: { part: '/pulls?', ms: 30 * 60000 },
+    probeFor: () => { throw new Error('the probe must not run'); },
+  });
+  assert.equal(callCount(calls, '/pulls/2/reviews'), 2,
+    'a 502 at minute 30 retries on master\'s schedule — a wall-clock bound would have vetoed it');
+  assert.deepEqual(sleeps, [2000]);
+  assert.equal(writes.length, 1);
+  assert.doesNotMatch(writes[0], /incomplete/i);
+});
+
+test('#7967: the final write keeps master\'s own retry schedule — no reset wait, charged to the same budget', async () => {
+  // A 35-minute scan leaves wall-clock bounds meaningless — under the sleep
+  // budget nothing about the clock matters: a transient 502 on the record
+  // PATCH still retries on master's schedule (X1).
+  const { writes, sleeps, writeCalls } = await runRateLimitedSweep({
+    fixture: withRecord(outageScanFixture),
+    transient: { '/issues/comments': 1 },
+    clockAdvanceOn: { part: '/pulls?', ms: 35 * 60000 },
+    probeFor: () => { throw new Error('the probe must not run'); },
+  });
+  assert.equal(writeCalls.filter(w => w.kind === 'rest').length, 2,
+    'the PATCH retries once and lands');
+  assert.equal(writes.length, 1, 'the retried write is the only body recorded');
+  assert.doesNotMatch(writes[0], /incomplete/i);
+  assert.deepEqual(sleeps, [2000], 'the retry took the transport schedule');
+});
+
+test('#7967: the final write takes no reset wait — a rate-limited PATCH keeps master\'s schedule only', async () => {
+  // X3: a rate-limit give-up on the record PATCH probes once and names the
+  // reset like any give-up, but never waits a reset out and never touches
+  // the durability write — the write's own bounded retries are all it gets,
+  // charged to the same budget.
+  const { sleeps, probes, graphqlWrites, writeCalls, threw } = await runRateLimitedSweep({
+    fixture: withRecord(outageScanFixture),
+    failing: { 'write:/issues/comments': 4 },
+    allowThrow: true,
+    probeFor: clock => ({ resources: { core: { remaining: 0, reset: clock.resetEpochAhead(2 * 60000) } } }),
+  });
+  assert.ok(threw, 'a rate-limited final write gives up to the sweep, which propagates the refusal');
+  assert.equal(probes, 1, 'the write\'s give-up probes once, like every rate-limit give-up');
+  assert.equal(graphqlWrites.length, 0,
+    'no durability write is attempted — the wait path is for scan calls only');
+  assert.equal(writeCalls.filter(w => w.kind === 'rest').length, 4,
+    'master\'s own retry count on the write — no waited retry joins it');
+  assert.deepEqual(sleeps, [60000, 60000, 60000],
+    'the 60s floors, and no reset wait even though the probe showed a near reset');
+});
+
+test('#7967: the final write\'s own retries charge to the same budget — and stop when it is spent', async () => {
+  // A waited reset has happened, so post-wait sleeps charge whole. Budget
+  // spent by the wait: 370s of a 400s test budget, 30s left. The record
+  // PATCH then 502s: the 2s and 8s retries fit what is left, the 30s retry
+  // does not — the write gives up exactly as a scan call does (X1) and the
+  // sweep surfaces the failure rather than sleeping past the bound.
+  const { sleeps, probes, writeCalls, budget, threw } = await runRateLimitedSweep({
+    fixture: withRecord(outageScanFixture),
+    failing: { '/pulls/2/comments': 4 },
+    transient: { '/issues/comments': 10 },
+    sleepBudgetMs: 400000,
+    allowThrow: true,
+    probeFor: clock => ({ resources: { core: { remaining: 0, reset: clock.resetEpochAhead(6 * 60000) } } }),
+  });
+  assert.ok(threw, 'the write\'s exhausted retries propagate the 502 out of the sweep');
+  assert.equal(probes, 1, 'one probe — for the scan\'s rate-limit give-up, none for the 502 write');
+  assert.equal(writeCalls.filter(w => w.kind === 'rest').length, 3,
+    'three PATCH attempts — the vetoed 30s retry never ran');
+  assert.ok(writeCalls.filter(w => w.kind === 'rest').every(w => w.method === 'PATCH'));
+  assert.deepEqual(sleeps, [60000, 60000, 60000, 370000, 2000, 8000]);
+  const charged = sleeps.slice(3).reduce((total, ms) => total + ms, 0);
+  assert.ok(charged <= budget,
+    'the waited reset plus the write\'s retries — the sleeps after the wait — stay inside the budget');
+});
+
+test('#7967: the pre-wait write only ever updates the existing record — a create is never how it waits (X4)', async () => {
+  // Whatever pool the refused call drew from, the durability write is a
+  // mutation of THIS run's record — updateIssueComment on its node id, or a
+  // REST PATCH on its comment id. A write that POSTs a second record would
+  // fail every later sweep on "Multiple outage records".
+  for (const [name, fixture, failing, probeFor] of [
+    ['a core refusal rides graphql by node id', withRecord(outageScanFixture),
+      { '/pulls/2/reviews': 4 },
+      clock => ({ resources: { core: { remaining: 0, reset: clock.resetEpochAhead(6 * 60000) } } })],
+    ['a graphql refusal rides REST by comment id', withRecord(commitRowFixture),
+      { graphql: 4 },
+      clock => ({ resources: {
+        core: { remaining: 4999, reset: clock.resetEpochAhead(30 * 60000) },
+        graphql: { remaining: 0, reset: clock.resetEpochAhead(6 * 60000) } } })],
+  ]) {
+    const { calls, writeCalls } = await runRateLimitedSweep({ fixture, failing, probeFor });
+    const posts = calls.filter(args => args.includes('--method') &&
+      args[args.indexOf('--method') + 1] === 'POST');
+    assert.equal(posts.length, 0,
+      `${name}: no call in the run creates a second record`);
+    const durable = writeCalls[0];
+    assert.ok(durable, `${name}: the wait was taken — a durability write exists`);
+    if (durable.kind === 'graphql') {
+      assert.equal(durable.id, 'IC_42',
+        `${name}: the mutation targets the existing record's node id`);
+    } else {
+      assert.equal(durable.method, 'PATCH', `${name}: PATCHes, never POSTs`);
+      assert.match(durable.route, /\/issues\/comments\/42$/,
+        `${name}: the PATCH targets the existing record's comment id`);
+    }
+  }
+});
+
+test('#7967: a dry-run preview never performs the pre-wait write — no wait, no mutation', async () => {
+  process.argv.push('--dry-run');
+  const log = console.log;
+  console.log = () => {};
+  try {
+    const { graphqlWrites, writes, sleeps } = await runRateLimitedSweep({
+      fixture: withRecord(outageScanFixture),
+      failing: { '/pulls/2/reviews': 4 },
+      probeFor: clock => ({ resources: { core: { remaining: 0, reset: clock.resetEpochAhead(6 * 60000) } } }),
+    });
+    assert.equal(graphqlWrites.length, 0,
+      'a documented preview cannot overwrite the live record before a wait');
+    assert.deepEqual(sleeps, [60000, 60000, 60000],
+      'dry-run gives up as today rather than waiting out the reset');
+    assert.equal(writes.length, 0, 'the final write prints instead of writing');
+  } finally {
+    console.log = log;
+    process.argv.splice(process.argv.indexOf('--dry-run'), 1);
+  }
+});
+
+test('#7967: a graphql give-up names the graphql pool, not core', async () => {
+  // W3: the give-up text must say which pool is exhausted — a graphql-pool
+  // refusal with a far reset gives up naming graphql.
+  const { writes, graphqlWrites } = await runRateLimitedSweep({
+    fixture: withRecord(commitRowFixture),
+    failing: { graphql: 4 },
+    probeFor: clock => ({ resources: {
+      core: { remaining: 4999, reset: clock.resetEpochAhead(30 * 60000) },
+      graphql: { remaining: 0, reset: clock.resetEpochAhead(40 * 60000) },
+    } }),
+  });
+  assert.equal(graphqlWrites.length, 0, 'the reset is too far to wait — no durability write');
+  assert.match(writes[0], /The graphql quota resets at 2026-11-29T05:09:00\.000Z/);
+  assert.doesNotMatch(writes[0], /The core quota resets at/);
+  const incomplete = incompleteRecordOf(writes[0]);
+  assert.equal(incomplete.quotaResetPool, 'graphql');
+  assert.equal(incomplete.quotaResetAt, '2026-11-29T05:09:00.000Z');
+});
+
+test('#7967: the reset wait lands past the reset second plus jitter', async () => {
+  // W7: the wait is reset + the 10s margin + a small jitter, so the retried
+  // call does not land on the reset second itself.
+  const { sleeps, graphqlWrites } = await runRateLimitedSweep({
+    fixture: withRecord(outageScanFixture),
+    failing: { '/pulls/2/reviews': 4 },
+    jitter: () => 5000,
+    probeFor: clock => ({ resources: { core: { remaining: 0, reset: clock.resetEpochAhead(6 * 60000) } } }),
+  });
+  assert.equal(graphqlWrites.length, 1, 'the wait still happens with jitter inside the bound');
+  assert.deepEqual(sleeps, [60000, 60000, 60000, 375000],
+    'the wait is reset + 10s margin + the injected 5s jitter');
 });
