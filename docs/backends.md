@@ -798,6 +798,31 @@ only needs the workspace tooling:
   `LD_DEBUG_OUTPUT`, and the rest of the source list verbatim) plus the
   shells' environment-import names (`BASH_ENV`, `ENV`, `SHELLOPTS`,
   `BASHOPTS`, `PS4`, and any `BASH_FUNC_<name>%%`) — and for the
+  program-entry selectors the agent's own git and tools run, not af's
+  provisioning clone (`GIT_SSH`/`GIT_SSH_COMMAND`/`GIT_ASKPASS`/
+  `SSH_ASKPASS` — git's transport and askpass programs the agent's own
+  git execs, while af's provisioning git sits behind its `env -i` wall
+  and sees only the pinned default or an operator-forwarded value;
+  `EDITOR`/`VISUAL`/`PAGER` — the editor and pager the agent's own
+  tools and git spawn, which af's provisioning git never opens or
+  pages — so a repo-chosen value runs repository code inside the
+  container as the owner of `/af-account` when the agent's own git or
+  tools run it) and for the shared-credential names whose own consumers
+  carry an identity for tools af or the agent runs (`GH_TOKEN`/
+  `GITHUB_TOKEN` — the token af's own provisioning git reads for its
+  github.com clone helper and its GitHub Enterprise Cloud (`.ghe.com`)
+  helper; `GH_ENTERPRISE_TOKEN`/`GITHUB_ENTERPRISE_TOKEN` — the token
+  af's own provisioning git reads for its GH_HOST-configured Enterprise
+  Server clone helper; `SSH_AUTH_SOCK` — the ssh-agent socket both
+  the provisioning transport and the agent's ssh authenticate through;
+  `SSH_AGENT_PID` — the pid half of the pair, agent-side metadata the
+  agent's own ssh tooling reads alongside the socket, never the
+  provisioning transport; `GPG_AGENT_INFO` — the agent's gpg socket;
+  and `AF_DAEMON_TOKEN` — the credential af's in-container clients
+  present to the af daemon;
+  only the token names feed the provisioning-git credential claim, so
+  a repo-supplied value is an identity the operator never claimed),
+  both classes the credential-mount guard refuses above — and for the
   routing/trust class: endpoint selectors, proxies, and TLS trust roots
   (`ANTHROPIC_BASE_URL`, `HTTPS_PROXY`, `SSL_CERT_FILE`, …) that would
   route the account's authenticated traffic to a server the repository
@@ -805,9 +830,13 @@ only needs the workspace tooling:
   for a `=`-valued entry naming a name the operator forwards through
   `session_env_passthrough`, refused on both docker paths so the repo's
   value cannot last-wins-override the operator's claim (a bare `-e NAME`
-  carries only the daemon environment's own value, so this forwarded-value
-  refusal does not apply to it — though a name that is also classified
-  above is still refused by those checks) —
+  carries only the daemon environment's own value — exactly what af's
+  own forwarding delivers — so this forwarded-value refusal does not
+  apply to it; the other classified names are still refused bare, but
+  for the two classes just listed a bare entry the operator already
+  forwards is admitted — it only restates the operator's own daemon
+  value, never a repo-chosen program or credential — while one the
+  operator did not forward keeps the classification refusal) —
   before `docker run`.
   They would let the repo choose which program af's in-container
   provisioning commands resolve to (the mount-table `cat` and `pwd`, the
