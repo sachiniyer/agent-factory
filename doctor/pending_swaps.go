@@ -32,11 +32,39 @@ const pendingSwapStaleThreshold = 10 * time.Minute
 // kill.
 func checkPendingAccountSwaps(ctx *scanContext, report *Report, health daemon.HealthStatus) {
 	// A pending swap's only clock lives in the daemon's global inventory — the
-	// durable record rides its session rows — so a daemon that is not answering
-	// leaves nothing to read: the daemon checks above already named that outage.
-	// Gating on the same health every daemon-facing check shares also keeps the
-	// hook-hosts property that a home with nothing to check never dials at all.
+	// durable record rides its session rows — but the record itself is durable:
+	// it survives a daemon restart and persists while the daemon is down. So a
+	// daemon that is not answering is BLINDNESS, not a clean bill: a sweep that
+	// stopped early prints a smaller problem count than one that finished, and
+	// without a row plus an incomplete mark the two are indistinguishable
+	// (#3466). The daemon-stopped case is the most common way for a daemon to be
+	// "not answering", and there checkDaemonHealth emits only a Pass ("not
+	// running; starts on demand") — not a named outage — so "the daemon checks
+	// already named it" does not hold. The fail-closed treatment (a WARN row
+	// naming the cause plus markIncomplete) applies only to a DEFINITE absence
+	// or refusal: a dial timeout is Undetermined — the daemon may be alive but
+	// busy with a saturated accept backlog (#2040) — and checkDaemonHealth
+	// already names that as an advisory WARN, so marking the swap check
+	// incomplete on a timeout would drive a spurious nonzero exit and tell the
+	// user to start a daemon that may already be running. The timeout case
+	// returns the same way a definite one does — before the inventory seam — so
+	// the hook-hosts property (a home with nothing to check never dials) stays
+	// intact either way.
 	if health.PingErr != nil {
+		timeout := false
+		daemon.ClassifyPingFailure(health.PingErr).Match(
+			func() {},                      // Yes: unreachable for a failed ping.
+			func() {},                      // No: a refusal — fail-closed.
+			func() {},                      // NotFound: absence — fail-closed.
+			func(error) { timeout = true }, // Undetermined: a timeout — advisory.
+		)
+		if timeout {
+			return
+		}
+		report.Warn(sectionDaemon, "pending account swap",
+			"pending account swaps were not checked: the daemon is not answering ("+oneLineErr(health.PingErr)+")",
+			"start the daemon (run `af`, or `af daemon install` to keep it supervised), then rerun `af doctor`", false)
+		report.markIncomplete("pending account swap")
 		return
 	}
 	instances, err := ctx.opts.sessionInventory()
