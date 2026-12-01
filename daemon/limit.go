@@ -677,6 +677,9 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 		})
 		// Rebuild-teardown obligation must be durable; nil notify refuses (#5371).
 		instance.SetRebuildTeardownNotify(m.rebuildTeardownNotify(repoID))
+		// Fresh-rebuild branch ownership arms durably before its `worktree add`
+		// via the same whole-row persist (#8066 crash window).
+		instance.SetBranchOwnershipNotify(m.rebuildTeardownNotify(repoID))
 		instance.SetRebuildTeardownRuntimesStop(func(i *session.Instance) error { return m.stopVSCodeForInstance(key, i.ID) })
 		if accountSwap != nil {
 			// The launch can demote a committed carry to a fresh start, so

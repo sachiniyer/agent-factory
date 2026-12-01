@@ -90,6 +90,28 @@ type GitWorktree struct {
 	// is unlinked. The daemon installs it only for an explicit kill transaction;
 	// it is process-local and never part of the persisted worktree shape.
 	repoGoneFinalizationCheckpoint func() error
+	// branchOwnershipNotify is the durable row-persist callback fired the moment
+	// af's own ref-creation command succeeds in a rebuild or create — BEFORE the
+	// unbounded `worktree add` runs. branchCreatedByUs is otherwise an in-memory
+	// fact whose first durable write carries the flipped value only after Recover
+	// returns, so a SIGKILL/OOM during the add leaves a durable ref beside a
+	// persisted `false`; the reloaded session then preserves that stale `false`
+	// through RebuildFromExistingBranch, and Cleanup() never deletes the branch af
+	// made — orphaning it through every later kill and same-title retry (#8066
+	// crash window). This is the branch-ownership twin of the rebuild's pre-rebuild
+	// teardown arming (SetRebuildTeardownPending(true) goes durable before the
+	// rebuild "so the rebuilt directory and the obligation can never be separated
+	// by a crash"): the ref is durable the instant git branch returns, so the
+	// ownership fact must go durable on that same success, before the window the
+	// add opens. The daemon installs it at each recover/respawn entry point that
+	// persists a session row (the lost-restore loop, the manual restore RPC,
+	// limit resume, archive restore); the headless agent-server carries an
+	// explicit nil waiver — it persists no row — and no create path installs one.
+	// nil means fire nothing, preserving the in-memory-only behaviour.
+	// Process-local and never part of the persisted worktree shape; guarded by
+	// relocationMu like repoGoneFinalizationCheckpoint. See
+	// SetBranchOwnershipNotify.
+	branchOwnershipNotify func() error
 	// adoptedWorktree is the directory identity AdoptLandedWorktreeMove proved
 	// at the path it adopted (#5102), kept so the archive can re-confirm that
 	// the same directory is still there after teardown. Process-local; it names

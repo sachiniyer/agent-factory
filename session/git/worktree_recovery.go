@@ -185,6 +185,44 @@ func (g *GitWorktree) SetRepoGoneFinalizationCheckpoint(checkpoint func() error)
 	}
 }
 
+// SetBranchOwnershipNotify installs the durable row-persist callback the fresh
+// rebuild/create fires the instant af's own `git branch` succeeds — before the
+// unbounded `worktree add` opens the crash window. It is the branch-ownership
+// twin of SetRebuildTeardownPending's pre-rebuild arm: branchCreatedByUs is the
+// one rebuild side effect with no durable arm before the add, so a SIGKILL/OOM
+// in that window leaves a durable ref beside a persisted `false` and strands the
+// branch through every later cleanup (#8066 crash window). The daemon installs
+// this at each recover/respawn entry point that persists a session row — the
+// lost-restore loop, the manual restore RPC, limit resume and archive restore —
+// alongside SetRebuildTeardownNotify. The headless agent-server carries an
+// explicit nil waiver (it owns no session row for a whole-row persist to
+// write), no create path installs one, and the git-package tests install their
+// own: nil means fire nothing, preserving the in-memory-only behaviour.
+// Process-local: a restart reloads the durable record directly.
+func (g *GitWorktree) SetBranchOwnershipNotify(notify func() error) {
+	g.relocationMu.Lock()
+	g.branchOwnershipNotify = notify
+	g.relocationMu.Unlock()
+}
+
+// branchOwnershipNotifySnapshot captures the durable row-persist callback before
+// the rebuild fires it, mirroring repoGoneFinalizationCheckpointSnapshot. The
+// callback runs without the relocation lock because persistence takes its own
+// snapshots; a nil return means no durable writer is installed and the rebuild
+// proceeds with the in-memory flag flip alone (the historical behaviour).
+func (g *GitWorktree) branchOwnershipNotifySnapshot() func() error {
+	g.relocationMu.Lock()
+	defer g.relocationMu.Unlock()
+	return g.branchOwnershipNotify
+}
+
+// HasBranchOwnershipNotify reports whether a durable branch-ownership writer is
+// installed, so a daemon recover test can prove an entry point armed it before
+// the rebuild that can strand a branch.
+func (g *GitWorktree) HasBranchOwnershipNotify() bool {
+	return g.branchOwnershipNotifySnapshot() != nil
+}
+
 // RestoreRelocationRecovery reinstates a persisted lifecycle record without
 // touching either candidate. Legacy records without State remain readable as an
 // ambiguous move.

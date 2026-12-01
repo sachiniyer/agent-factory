@@ -396,6 +396,11 @@ func (m *Manager) restoreLostSession(key, repoID string, inst *session.Instance)
 	// A rebuild teardown obligation must be durable when it is set and again
 	// when it is discharged — before any replacement launches (#5371 review).
 	inst.SetRebuildTeardownNotify(m.rebuildTeardownNotify(repoID))
+	// A fresh rebuild arms branch ownership durably before its unbounded
+	// `worktree add` — the same whole-row persist the teardown arming uses — so
+	// a SIGKILL/OOM in that window cannot strand an af-created branch beside a
+	// persisted `false` (#8066 crash window).
+	inst.SetBranchOwnershipNotify(m.rebuildTeardownNotify(repoID))
 	// The teardown also owes the runtimes tmux cannot see: the supervised VS
 	// Code editor holds a cwd in the checkout with no tab.tmux (#5371 review).
 	inst.SetRebuildTeardownRuntimesStop(func(i *session.Instance) error {

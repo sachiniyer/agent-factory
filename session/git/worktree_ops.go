@@ -412,6 +412,16 @@ func (g *GitWorktree) setupNewWorktree() error {
 	// af created the branch with the command above — Cleanup() may delete it,
 	// including when the add below fails after the ref exists.
 	g.branchCreatedByUs = true
+	// Arm the ownership fact durably BEFORE the unbounded `worktree add` opens
+	// its crash window — and roll the ref back if the arm cannot land
+	// (armCreatedBranchOwnership carries the full #8075 rationale). NO create
+	// path installs a durable writer: the daemon entry points that do are the
+	// recover/respawn ones, whose rebuilds share this helper — so the callback
+	// is nil on this path in production and fires nothing, preserving the
+	// in-memory-only behaviour the create has always had.
+	if err := g.armCreatedBranchOwnership(baseCommit); err != nil {
+		return err
+	}
 
 	// Create a new worktree on the branch just made.
 	// This starts the worktree with a clean slate without inheriting uncommitted changes.
