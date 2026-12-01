@@ -85,96 +85,8 @@ func (g *GitWorktree) Setup() error {
 	return nil
 }
 
-// RebuildFromExistingBranch recreates this session worktree at its persisted
-// path using its persisted branch. It is the Lost-recovery path for a vanished
-// worktree whose branch survived: unlike Setup, it must never create a fresh
-// branch when the recorded branch is gone.
-func (g *GitWorktree) RebuildFromExistingBranch() error {
-	if g.externalWorktree {
-		return fmt.Errorf("cannot rebuild external worktree %s", g.worktreePath)
-	}
-	if g.worktreeDir == "" {
-		return fmt.Errorf("failed to get worktree directory: empty worktree directory")
-	}
-	if strings.TrimSpace(g.branchName) == "" {
-		return fmt.Errorf("cannot rebuild worktree %s: branch name is empty", g.worktreePath)
-	}
-	if err := ensureWorktreeParent(g.worktreePath); err != nil {
-		return err
-	}
-	if _, err := g.runGitCommand(g.repoPath, "show-ref", "--verify", fmt.Sprintf("refs/heads/%s", g.branchName)); err != nil {
-		return fmt.Errorf("cannot rebuild worktree %s: branch %s is unavailable: %w", g.worktreePath, g.branchName, err)
-	}
-
-	// Before the checkout is touched, not after: see stopHooks.
-	if err := g.stopHooks(); err != nil {
-		return err
-	}
-
-	branchCreatedByUs := g.branchCreatedByUs
-	if err := g.setupFromExistingBranch(); err != nil {
-		g.branchCreatedByUs = branchCreatedByUs
-		return err
-	}
-	g.branchCreatedByUs = branchCreatedByUs
-	g.markWorktreePlaced()
-	g.applySetupOverlay()
-	g.startHooks()
-	return nil
-}
-
-// RebuildFreshFromRecordedBase recreates a vanished session worktree when both
-// the directory and branch are gone. It creates a new branch with the persisted
-// name from the recorded base commit when possible, falling back to origin's
-// default branch and then HEAD. The caller must only use this when it can resume
-// the agent's exact recorded conversation; otherwise this would be a fresh
-// redispatch into an empty worktree.
-func (g *GitWorktree) RebuildFreshFromRecordedBase() error {
-	if g.externalWorktree {
-		return fmt.Errorf("cannot rebuild external worktree %s", g.worktreePath)
-	}
-	if g.worktreeDir == "" {
-		return fmt.Errorf("failed to get worktree directory: empty worktree directory")
-	}
-	if strings.TrimSpace(g.branchName) == "" {
-		return fmt.Errorf("cannot rebuild worktree %s: branch name is empty", g.worktreePath)
-	}
-	if err := ensureWorktreeParent(g.worktreePath); err != nil {
-		return err
-	}
-	if _, err := g.runGitCommand(g.repoPath, "show-ref", "--verify", fmt.Sprintf("refs/heads/%s", g.branchName)); err == nil {
-		return fmt.Errorf("cannot fresh rebuild worktree %s: branch %s already exists", g.worktreePath, g.branchName)
-	}
-
-	// Before the remove/add, not after: see stopHooks.
-	if err := g.stopHooks(); err != nil {
-		return err
-	}
-
-	// Bounded, and it ABORTS the rebuild on a stall rather than continuing into
-	// the unbounded `worktree add` below (#3424). A rebuild reaches this with the
-	// directory already gone from git's point of view but possibly still on a
-	// filesystem that no longer answers, which is exactly the stall.
-	if err := g.clearStaleWorktreePath(); err != nil {
-		return err
-	}
-
-	baseCommit, err := g.rebuildBaseCommit()
-	if err != nil {
-		return err
-	}
-	if _, err := g.runGitCommand(g.repoPath, "worktree", "add", "-b", g.branchName, g.worktreePath, baseCommit); err != nil {
-		return g.annotateWorktreeAddError(
-			fmt.Errorf("failed to create fresh worktree from commit %s: %w", baseCommit, err))
-	}
-
-	g.baseCommitSHA = baseCommit
-	g.branchCreatedByUs = true
-	g.markWorktreePlaced()
-	g.applySetupOverlay()
-	g.startHooks()
-	return nil
-}
+// RebuildFromExistingBranch and RebuildFreshFromRecordedBase, the Lost-recovery
+// rebuild paths, live in worktree_rebuild.go.
 
 // hookStopTimeout bounds how long cleanup or rebuild waits for the previous hook
 // run to actually be gone after cancelling it. A timeout fails closed before
@@ -370,29 +282,6 @@ func (g *GitWorktree) runHooks() <-chan struct{} {
 	})
 }
 
-func (g *GitWorktree) rebuildBaseCommit() (string, error) {
-	if recorded := strings.TrimSpace(g.baseCommitSHA); recorded != "" {
-		if output, err := g.runGitCommand(g.repoPath, "rev-parse", "--verify", recorded+"^{commit}"); err == nil {
-			return strings.TrimSpace(output), nil
-		}
-		log.WarningLog.Printf("recorded base commit %s for worktree %s is unavailable; falling back to origin default/HEAD", recorded, g.worktreePath)
-	}
-	if baseCommit := g.resolveOriginHead(); baseCommit != "" {
-		return baseCommit, nil
-	}
-	output, err := g.runGitCommand(g.repoPath, "rev-parse", "HEAD")
-	if err != nil {
-		if strings.Contains(err.Error(), "fatal: ambiguous argument 'HEAD'") ||
-			strings.Contains(err.Error(), "fatal: not a valid object name") ||
-			strings.Contains(err.Error(), "fatal: HEAD: not a valid object name") {
-			return "", fmt.Errorf("this appears to be a brand new repository: please create an initial commit before restoring an instance")
-		}
-		return "", fmt.Errorf("failed to get HEAD commit hash: %w", err)
-	}
-	log.InfoLog.Printf("no recorded base/origin remote found, falling back to HEAD for recovered worktree")
-	return strings.TrimSpace(output), nil
-}
-
 // setupFromExistingBranch creates a worktree from an existing branch
 func (g *GitWorktree) setupFromExistingBranch() error {
 	// Directory already created in Setup(), skip duplicate creation
@@ -474,13 +363,13 @@ func (g *GitWorktree) setupNewWorktree() error {
 	// af's, and `git -C` treats names like @{-1} differently than the probe
 	// did (it resolves them through the HEAD reflog), so a stale-delete step
 	// can only destroy or misread a branch that was never verified absent.
-	// `worktree add -b` below refuses the materialized case itself with
-	// "already exists", which is git's answer for THIS root at THAT moment.
+	// `git branch` below refuses the materialized case itself with "already
+	// exists", which is git's answer for THIS root at THAT moment.
 	//
-	// branchCreatedByUs therefore flips only AFTER `worktree add -b` creates
-	// the ref (#8037 review, S2): set on entry it would stay true through any
-	// refusal below, and the following Cleanup() reads it as authority to
-	// `branch -D` a branch af never created.
+	// branchCreatedByUs flips only when af's own command creates the ref
+	// (#8037 review, S2): set on entry it would stay true through any refusal
+	// below, and the following Cleanup() reads it as authority to `branch -D`
+	// a branch af never created.
 
 	// Try to base the new branch off origin's default branch for a fresh starting point.
 	// Fall back to HEAD if no remote is available.
@@ -500,15 +389,36 @@ func (g *GitWorktree) setupNewWorktree() error {
 	}
 	g.baseCommitSHA = baseCommit
 
-	// Create a new worktree from the base commit.
-	// This starts the worktree with a clean slate without inheriting uncommitted changes.
-	if _, err := g.runGitCommand(g.repoPath, "worktree", "add", "-b", g.branchName, g.worktreePath, baseCommit); err != nil {
-		return g.annotateWorktreeAddError(
-			fmt.Errorf("failed to create worktree from commit %s: %w", baseCommit, err))
+	// Create the ref FIRST, as its own command. `git branch` either makes the
+	// ref or refuses — it performs no work after the ref exists that could
+	// fail — so its success is the exact proof that af created the ref, and
+	// the flag can flip on it. `worktree add -b` could not provide that
+	// proof: it creates the ref and can still fail afterwards — a
+	// post-checkout hook's non-zero exit (git 2.43 exits 3 AFTER creating
+	// both the branch and the worktree) or an already-occupied destination —
+	// which left a ref af itself made flagged not-ours: Cleanup() removed the
+	// worktree but kept the branch, and every same-title retry then reused
+	// it as "not ours", so neither kill nor `af reset` ever deleted it
+	// (#8064 T1; before #8060 moved the flag off entry, it was deleted).
+	//
+	// A `git branch` refusal never flips the flag: "already exists" names a
+	// branch that materialized after the probe — NOT af's to claim, the same
+	// refusal `worktree add -b` produced — and an invalid name means no ref
+	// was created at all (#8060 S2/S6).
+	if _, err := g.runGitCommand(g.repoPath, "branch", "--", g.branchName, baseCommit); err != nil {
+		return g.annotateGitWriteError(
+			fmt.Errorf("failed to create branch %s: %w", g.branchName, err))
 	}
-
-	// af created the branch with the add above — Cleanup() may delete it.
+	// af created the branch with the command above — Cleanup() may delete it,
+	// including when the add below fails after the ref exists.
 	g.branchCreatedByUs = true
+
+	// Create a new worktree on the branch just made.
+	// This starts the worktree with a clean slate without inheriting uncommitted changes.
+	if _, err := g.runGitCommand(g.repoPath, "worktree", "add", g.worktreePath, g.branchName); err != nil {
+		return g.annotateWorktreeAddError(
+			fmt.Errorf("failed to create worktree on branch %s: %w", g.branchName, err))
+	}
 
 	return nil
 }
