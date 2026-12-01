@@ -225,7 +225,11 @@ type rowIdentity struct {
 
 func (s *Sidebar) rowIdentityAt(item SidebarItem) rowIdentity {
 	id := rowIdentity{kind: item.Kind, header: item.IsHeader, isTab: item.IsTab, tab: item.TabIndex}
-	if item.Kind == SectionInstances && !item.IsHeader {
+	// Archived rows are instance rows too (isInstanceRow), so they resolve the
+	// same projection pointer identity — without it the cursor parked on an
+	// archived row has no re-pin and drifts onto a neighbor when the folder
+	// re-sorts (#7551's twin for the Archived folder).
+	if isInstanceRow(item) {
 		instances := s.proj.GetInstances()
 		if item.ItemIndex >= 0 && item.ItemIndex < len(instances) {
 			id.inst = instances[item.ItemIndex]
@@ -236,7 +240,9 @@ func (s *Sidebar) rowIdentityAt(item SidebarItem) rowIdentity {
 
 // rebuildPreservingCursor re-derives the row list and keeps the cursor on the
 // same logical row (by rowIdentity) when it still exists; otherwise the
-// rebuild's index clamp applies.
+// rebuild's index clamp applies. Archived rows carry the same pointer identity
+// as live rows, so they are matched by it too — matching by kind alone would
+// re-pin onto the folder's first archived row whenever the list shifted.
 func (s *Sidebar) rebuildPreservingCursor() {
 	id := s.rowIdentityAt(s.rawSelection())
 	s.rebuildVisibleItems()
@@ -249,7 +255,7 @@ func (s *Sidebar) rebuildPreservingCursor() {
 			s.selectedIdx = j
 			return
 		}
-		if item.Kind == SectionInstances {
+		if item.Kind == SectionInstances || item.Kind == SectionArchived {
 			if item.ItemIndex < 0 || item.ItemIndex >= len(instances) ||
 				instances[item.ItemIndex] != id.inst {
 				continue
