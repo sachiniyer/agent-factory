@@ -2,6 +2,8 @@ package doctor
 
 import (
 	"errors"
+	"net"
+	"os"
 	"testing"
 	"time"
 
@@ -50,12 +52,41 @@ func TestCheckPendingAccountSwapsFailsClosedWhenDaemonIsSilent(t *testing.T) {
 	require.Contains(t, rows[0].Detail, "daemon is not answering")
 	require.Contains(t, rows[0].Detail, "no daemon",
 		"the row must name the ping error so the cause is visible")
-	require.Contains(t, rows[0].Remediation, "af daemon start",
-		"the remedy must tell the operator how to make the check runnable")
+	require.Contains(t, rows[0].Remediation, "af daemon install",
+		"the remedy must name a registered command that makes the check runnable")
+	require.NotContains(t, rows[0].Remediation, "af daemon start",
+		"`af daemon start` is not a registered subcommand")
 	require.False(t, rows[0].Problem,
 		"incomplete is unknown, not an actionable unhealthy condition")
 	require.Contains(t, report.Incomplete, "pending account swap",
 		"the run must be marked incomplete so it is not read as a clean sweep")
+}
+
+// TestCheckPendingAccountSwapsTimeoutIsAdvisoryNotIncomplete pins the #2040
+// contract on this check: a dial timeout is Undetermined — the daemon may be
+// alive but busy with a saturated accept backlog — so checkDaemonHealth emits
+// only an advisory WARN (Problem false), and this check must NOT mark the run
+// incomplete over it. Marking incomplete would drive a spurious nonzero exit
+// (doctorExitCode keys on len(Incomplete) > 0) and tell the user to start a
+// daemon that may already be running. The inventory seam stays unread, so the
+// hook-hosts property holds; the timeout is already named by the daemon row.
+func TestCheckPendingAccountSwapsTimeoutIsAdvisoryNotIncomplete(t *testing.T) {
+	called := false
+	report := &Report{}
+	ctx := &scanContext{opts: Options{sessionInventory: func() ([]session.InstanceData, error) {
+		called = true
+		return nil, errors.New("must never be called")
+	}}}
+	timeoutErr := &net.OpError{Op: "dial", Net: "unix", Err: os.ErrDeadlineExceeded}
+	require.True(t, os.IsTimeout(timeoutErr) || errors.Is(timeoutErr, os.ErrDeadlineExceeded),
+		"precondition: the error shape net.DialTimeout returns on a deadline expiry")
+	checkPendingAccountSwaps(ctx, report, daemon.HealthStatus{PingErr: timeoutErr})
+
+	require.False(t, called, "a timing-out daemon must not dial the inventory seam")
+	require.Empty(t, findCheckRows(report, "pending account swap"),
+		"a dial timeout is already named by the daemon row; this check adds nothing")
+	require.NotContains(t, report.Incomplete, "pending account swap",
+		"a timeout is advisory (#2040) and must not drive the exit code")
 }
 
 // TestCheckPendingAccountSwapsStaleRowNamesTheEscapes is the #8022 SURFACED

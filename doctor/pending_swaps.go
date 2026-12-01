@@ -40,14 +40,30 @@ func checkPendingAccountSwaps(ctx *scanContext, report *Report, health daemon.He
 	// (#3466). The daemon-stopped case is the most common way for a daemon to be
 	// "not answering", and there checkDaemonHealth emits only a Pass ("not
 	// running; starts on demand") — not a named outage — so "the daemon checks
-	// already named it" does not hold. Mirror the fail-closed treatment
-	// checkListedHosts applies, which keeps the hook-hosts property intact too:
-	// this branch dials nothing (the inventory seam is never called) the same way
-	// a silent return did, so a home with nothing to check still never dials.
+	// already named it" does not hold. The fail-closed treatment (a WARN row
+	// naming the cause plus markIncomplete) applies only to a DEFINITE absence
+	// or refusal: a dial timeout is Undetermined — the daemon may be alive but
+	// busy with a saturated accept backlog (#2040) — and checkDaemonHealth
+	// already names that as an advisory WARN, so marking the swap check
+	// incomplete on a timeout would drive a spurious nonzero exit and tell the
+	// user to start a daemon that may already be running. The timeout case
+	// returns the same way a definite one does — before the inventory seam — so
+	// the hook-hosts property (a home with nothing to check never dials) stays
+	// intact either way.
 	if health.PingErr != nil {
+		timeout := false
+		daemon.ClassifyPingFailure(health.PingErr).Match(
+			func() {},                      // Yes: unreachable for a failed ping.
+			func() {},                      // No: a refusal — fail-closed.
+			func() {},                      // NotFound: absence — fail-closed.
+			func(error) { timeout = true }, // Undetermined: a timeout — advisory.
+		)
+		if timeout {
+			return
+		}
 		report.Warn(sectionDaemon, "pending account swap",
 			"pending account swaps were not checked: the daemon is not answering ("+oneLineErr(health.PingErr)+")",
-			"start the daemon with `af daemon start`, then rerun `af doctor`", false)
+			"start the daemon (run `af`, or `af daemon install` to keep it supervised), then rerun `af doctor`", false)
 		report.markIncomplete("pending account swap")
 		return
 	}
