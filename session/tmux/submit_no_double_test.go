@@ -178,6 +178,13 @@ func (p *slidingClaudePane) exec() cmd_test.MockCmdExec {
 				p.onEnter(p, p.enters)
 				return []byte(deliveryBoundarySentinel + "\n" + boundary), nil
 			}
+			if hasArg(c.Args, "display-message") && hasArg(c.Args, "capture-pane") {
+				// capturePaneAndCursorState (the #4200 grace read): display-
+				// message + capture-pane in one command list. Return a cursor-
+				// state line over the pane so the snapshot succeeds; the
+				// remedy's staged-reading check reads the pane rows below it.
+				return []byte("0 0 0\n" + p.frame()), nil
+			}
 			if hasArg(c.Args, "display-message") {
 				// Cursor reads for the #2225 clear diagnostic; irrelevant here.
 				return []byte("0 0 0"), nil

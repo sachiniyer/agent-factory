@@ -320,8 +320,20 @@ func TestSuccessfulPasteSuppliesProvenanceForTheNextClear(t *testing.T) {
 			}
 			return nil
 		},
-		OutputFunc: func(*exec.Cmd) ([]byte, error) {
+		OutputFunc: func(c *exec.Cmd) ([]byte, error) {
 			if pasted {
+				joined := strings.Join(c.Args, " ")
+				if isDeliveryBoundaryCommand(c) {
+					return []byte(deliveryBoundarySentinel + "\n" + loaded), nil
+				}
+				// capturePaneAndCursorState (the #4200 grace read) sends
+				// display-message + capture-pane in one command list. Model
+				// a cursor-state line over the pane so the snapshot succeeds:
+				// the pane has no composer glyph, so the draft reads as left
+				// the composer and the standing observation (landed) is kept.
+				if strings.Contains(joined, "display-message") && strings.Contains(joined, "capture-pane") {
+					return []byte("0 0 1\n" + loaded), nil
+				}
 				return []byte(loaded), nil
 			}
 			return []byte("❯\n────────────────"), nil

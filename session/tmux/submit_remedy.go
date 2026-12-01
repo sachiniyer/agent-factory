@@ -540,7 +540,24 @@ func stagedReading(pane string, probe deliveryProbe, bound stagedEvidence, bound
 			blockStart = head
 		}
 	}
-	lower := normalizeDelivery(strings.Join(rows[blockStart:], ""))
+	// The bound-draft search is bounded by the live composer's closing edge,
+	// not the pane's end: a footer or status line below the composer that
+	// happens to quote the prompt's tail (a prompt ending in footer text)
+	// must not read as the bound draft still staged when the composer
+	// itself is empty. composerRegion finds that edge — it stops at the
+	// first content row that follows a blank gap, which is the footer's
+	// position. When the boundary could not establish a block (blockStart
+	// is 0) the transcript above the composer stays in scope: a transcript
+	// echo of the bound text then reads staged, which is the safe
+	// (conservative) direction.
+	searchEnd := anchor + len(composerRegion(rows, anchor))
+	if searchEnd > len(rows) {
+		searchEnd = len(rows)
+	}
+	if blockStart > searchEnd {
+		blockStart = anchor
+	}
+	lower := normalizeDelivery(strings.Join(rows[blockStart:searchEnd], ""))
 	if bound.tail && strings.Contains(lower, probe.completion) {
 		return "this prompt's bound text is still in the live composer"
 	}
@@ -913,7 +930,13 @@ func (t *TmuxSession) remedyStrandedSubmit(probe deliveryProbe, observation deli
 	pasteDeliverySleep(strandedSubmitGrace)
 	pane, cursor, ok := t.capturePaneAndCursorState()
 	if !ok {
-		return observation
+		// The grace read is the one capture that decides whether the draft
+		// left the composer, so a capture that never produced a verdict
+		// cannot confirm it. Returning the stale pre-Enter observation would
+		// round a stranded, unsubmitted prompt up to delivered (the settle
+		// read below handles the same helper failure by degrading to
+		// unverified); never round up.
+		return deliveryObservation{outcome: deliveryObservedUnverified}
 	}
 	unverified := deliveryObservation{outcome: deliveryObservedUnverified, pane: pane}
 	reading := stagedReading(pane, probe, bound, boundary)
