@@ -7072,7 +7072,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "98a33f25073e";
+var CLIENT_VERSION = "c7c78ee7f77a";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -16002,9 +16002,13 @@ var SplitView = class {
     }
     const ratio = this.sessionId && this.proposalRatios.get(this.sessionId) || 0.5;
     const apply = awaited ? rebindTab : showTab;
+    const prev = this.focusedId;
     const next = apply(this.tree, this.focusedId, tab, this.tabKinds, this.narrow(), ratio);
     this.tree = next.tree;
     this.focusedId = next.focus;
+    if (this.focusedId !== prev) {
+      this.publishFocusedStatus();
+    }
     return true;
   }
   /** Gives the keyboard to the focused pane's terminal (attach), returning whether

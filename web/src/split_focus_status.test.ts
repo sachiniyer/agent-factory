@@ -16,6 +16,7 @@ import { register } from "node:module";
 
 import type { DragPayload } from "./layout.js";
 import type { SplitCallbacks, SplitView as SplitViewType } from "./split.js";
+import { TabKind } from "./types.js";
 
 register("./browser_stub_loader.mjs", import.meta.url);
 const { SplitView } = (await import("./split.js")) as { SplitView: typeof SplitViewType };
@@ -29,11 +30,13 @@ type SplitViewInternals = {
   panes: Map<string, unknown>;
   tree: unknown;
   focusedId: string | null;
+  tabKinds: number[];
   tabRealIds: string[];
   cb: SplitCallbacks;
   publishFocusedStatus: () => void;
   closePane: (id: string) => void;
   focusPane: (id: string) => void;
+  setFocusedTab: (tab: number) => void;
   applyTabDrop: (pane: unknown, drag: DragPayload, x: number, y: number) => boolean;
 };
 
@@ -259,3 +262,72 @@ test("focusPane: re-focusing the pane that already holds focus does not re-publi
   assert.equal(view.layoutGeneration(), before, "a no-op focus move must not bump the generation");
   assert.deepEqual(statuses, [], "re-focusing the already-focused pane publishes nothing");
 });
+
+// --- setFocusedTab: a tab click that re-points focus WITHOUT rebuilding the tree
+//
+// showTab re-points focusedId directly (it does not go through focusPane), and the
+// unchanged-tree branch — clicking an already-mounted Docs tab in a proposal view
+// keeps the tree but moves focus to the Docs leaf — leaves reconcile with nothing
+// to rebuild, so without an explicit publish the store keeps the PREVIOUS pane's
+// status (a stuck "reconnecting" + stale retryAt on a healthy Docs pane).
+
+/** Stages the proposal view [Agent(tab 0) | Docs(tab 1)] with the given pane statuses
+ *  and focus on `focused`. tabKinds marks tab 0 Agent and tab 1 Docs so docs_autosplit
+ *  recognizes the proposal view; the tabRealIds let setFocusedTab index them. No
+ *  sessionId, so commit()'s reconcile no-ops and the ONLY thing that can publish
+ *  status is publishFocusedStatus. */
+async function stageProposalView(
+  agentStatus: TerminalStatus,
+  docsStatus: TerminalStatus,
+  docsRetryAt: number | undefined,
+  focused: "agent" | "docs",
+): Promise<{
+  view: SplitViewType;
+  in_: SplitViewInternals;
+  agent: string;
+  docs: string;
+  statuses: Array<{ status: TerminalStatus; retryAt?: number }>;
+}> {
+  const { leaves, resetIds, singleLeaf, splitLeaf } = await import("./layout.js");
+  resetIds();
+  const agentLeaf = singleLeaf(0);
+  const tree = splitLeaf(agentLeaf, agentLeaf.id, "right", 1);
+  const [agent, docs] = leaves(tree).map((l) => l.id);
+  const { cb, statuses } = capturingCallbacks();
+  const view = new SplitView(null as unknown as HTMLElement, cb);
+  const in_ = view as unknown as SplitViewInternals;
+  in_.tree = tree;
+  in_.tabKinds = [TabKind.Agent, TabKind.Docs];
+  in_.tabRealIds = ["a", "b"];
+  in_.panes.set(agent, stagedPane(agentStatus, agentStatus === "reconnecting" ? 12_000 : undefined));
+  in_.panes.set(docs, stagedPane(docsStatus, docsRetryAt));
+  in_.focusedId = focused === "agent" ? agent : docs;
+  return { view, in_, agent, docs, statuses };
+}
+
+test("setFocusedTab: clicking an already-mounted Docs tab publishes the Docs pane's status", async () => {
+  // The proposal view is already Agent | Docs; focus is on the reconnecting Agent
+  // pane. Clicking the mounted Docs tab leaves the tree unchanged and re-points
+  // focus to the Docs leaf — so the store must publish the Docs "open" status, not
+  // keep the Agent pane's stale "reconnecting" + retryAt.
+  const { in_, agent, docs, statuses } = await stageProposalView("reconnecting", "open", undefined, "agent");
+  in_.setFocusedTab(1);
+  assert.equal(in_.focusedId, docs, "focus moved to the Docs leaf");
+  assert.deepEqual(
+    statuses,
+    [{ status: "open", retryAt: undefined }],
+    "the Docs leaf's 'open' status is published — the store must not keep the Agent pane's stale 'reconnecting'",
+  );
+  void agent;
+});
+
+test("setFocusedTab: clicking the tab the focused leaf already shows does not re-publish", async () => {
+  // Focus is already on the Docs leaf and the Docs tab is clicked: showTab returns
+  // the same focus, so publishFocusedStatus must not fire (a no-op tab click must
+  // not churn the header status).
+  const { in_, docs, statuses } = await stageProposalView("reconnecting", "open", undefined, "docs");
+  in_.setFocusedTab(1);
+  assert.equal(in_.focusedId, docs, "focus stays on the Docs leaf");
+  assert.deepEqual(statuses, [], "clicking the tab the focused pane already shows publishes nothing");
+});
+

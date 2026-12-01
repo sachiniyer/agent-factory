@@ -734,9 +734,20 @@ export class SplitView {
     const ratio = (this.sessionId && this.proposalRatios.get(this.sessionId)) || 0.5;
     // An awaited mutation's rebind is bookkeeping: it must not re-lay-out a view the tab already shows.
     const apply = awaited ? rebindTab : showTab;
+    const prev = this.focusedId;
     const next = apply(this.tree, this.focusedId, tab, this.tabKinds, this.narrow(), ratio);
     this.tree = next.tree;
     this.focusedId = next.focus;
+    // The focused pane's status becomes the header status. showTab re-points
+    // focusedId directly — e.g. clicking an already-mounted Docs tab in a
+    // proposal view keeps the tree but moves focus to the Docs leaf, and
+    // reconcile is a no-op when the tree is unchanged, so the store would
+    // otherwise keep the PREVIOUS pane's status (a stuck "reconnecting").
+    // Publish only on a real focus move; the unchanged-tree path returns the
+    // same focus and the awaited rebind's "already shows tab" branch does too.
+    if (this.focusedId !== prev) {
+      this.publishFocusedStatus();
+    }
     return true;
   }
 
