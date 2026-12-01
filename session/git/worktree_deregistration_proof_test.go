@@ -151,6 +151,112 @@ func TestDistinguishListingMiss_UnidentifiableMetadataRootIsUnknown(t *testing.T
 		"a metadata root that cannot be positively identified must be unknown, not a proven miss")
 }
 
+// separateGitDirMovedBackWorktreeRepo builds the redirect-layout twin of
+// bareOriginMovedBackWorktreeRepo: a `git init --separate-git-dir` origin whose
+// worktree was added at B, `git worktree move`d to C, and moved back to B out of
+// band — so git lists C (a listing miss for B) while the live checkout sits at B
+// with a .git pointer into <meta>/worktrees/B whose backpointer still names C.
+// The redirect arm of resolveRepoMetadataRoot is the only entry that can answer
+// absence for this layout: <repo>/.git is a "gitdir: <meta>" pointer, and the
+// registration leaf lives under <meta>/worktrees — both vanish together when the
+// separate-git-dir metadata "volume" is unmounted, the exact race the
+// arbitration exists to refuse.
+func separateGitDirMovedBackWorktreeRepo(t *testing.T) (repoRoot, metaRoot, worktreePath string) {
+	t.Helper()
+	base := t.TempDir()
+	repoRoot = filepath.Join(base, "repo")
+	metaRoot = filepath.Join(base, "meta")
+	runGit(t, base, "init", "-q", "-b", "master", "--separate-git-dir", metaRoot, "repo")
+	runGit(t, repoRoot, "commit", "-q", "--allow-empty", "-m", "init")
+
+	worktreePath = filepath.Join(base, "B")
+	moved := filepath.Join(base, "C")
+	runGit(t, repoRoot, "worktree", "add", "-q", "-b", "wt-sep", worktreePath)
+	runGit(t, repoRoot, "worktree", "move", worktreePath, moved)
+	require.NoError(t, os.Rename(moved, worktreePath))
+
+	// Sanity: the listing names C (prunable), and the occupant at B carries a
+	// .git pointer into <meta>/worktrees/B whose backpointer still names C.
+	listing := gitOut(t, realGitPath(t), repoRoot, "worktree", "list", "--porcelain", "-z")
+	require.Contains(t, listing, moved,
+		"sanity: the registration names the moved spelling C")
+	require.NotContains(t, listing, "worktree "+worktreePath,
+		"sanity: the recorded path B is a listing miss")
+	pointer, err := os.ReadFile(filepath.Join(worktreePath, ".git"))
+	require.NoError(t, err, "sanity: the occupant at B carries a .git pointer")
+	require.Contains(t, string(pointer), filepath.Join("worktrees", "B"))
+	return repoRoot, metaRoot, worktreePath
+}
+
+// TestDistinguishListingMiss_VanishedSeparateGitDirTargetIsUnknown is the
+// redirect-layout twin of TestDistinguishListingMiss_UnidentifiableMetadataRootIsUnknown:
+// with the origin's separate-git-dir metadata "volume" vanished between the
+// listing (which exited 0, naming C) and the arbitration's stat of the redirect
+// target, resolveRepoMetadataRoot used to return the nonexistent target as a
+// positively identified root — flipping the absence proof fail-open and
+// authorizing os.RemoveAll of the live checkout at B. The redirect arm must
+// positively inspect the target like the directory arm, so the miss is unknown,
+// not a proven deregistration.
+func TestDistinguishListingMiss_VanishedSeparateGitDirTargetIsUnknown(t *testing.T) {
+	sandboxHome(t)
+	repoRoot, metaRoot, worktreePath := separateGitDirMovedBackWorktreeRepo(t)
+
+	// Capture the listing BEFORE the metadata volume vanishes: it exits 0 and
+	// names C, producing the listing miss for B the arbitration must not read
+	// as proven deregistration once the target is gone.
+	porcelain := gitOut(t, realGitPath(t), repoRoot, "worktree", "list", "--porcelain", "-z")
+	require.NotContains(t, porcelain, "worktree "+worktreePath,
+		"sanity: the listing missed the recorded spelling B before the vanish")
+
+	// The separate-git-dir metadata "volume" vanishes — an unmount, a
+	// relocation in flight — between the listing and the arbitration's stat.
+	canary := filepath.Join(worktreePath, "uncommitted-work.txt")
+	require.NoError(t, os.WriteFile(canary, []byte("live checkout work that must survive"), 0o644))
+	require.NoError(t, os.Rename(metaRoot, metaRoot+".gone"))
+
+	missErr := distinguishListingMiss(porcelain, worktreePath, repoRoot, true)
+
+	require.Error(t, missErr,
+		"a vanished separate-git-dir redirect target must be unknown — only a positively identified root can yield absence, so the miss may not authorize a delete")
+	// The refusal must come from the redirect-arm stat the fix added — a
+	// target that could not be inspected — not a vacuously-complete listing
+	// read against the unverified root (the pre-fix nil verdict).
+	assert.Contains(t, missErr.Error(), "could not be positively identified",
+		"the failure must classify as an unidentified metadata root so the record is retained")
+	assert.Contains(t, missErr.Error(), "redirect target",
+		"the refusal must name the uninspected redirect target that failed the identification")
+	// THE assertion: the live checkout at B survived — the miss did not
+	// authorize os.RemoveAll over the unverified redirect target.
+	assert.DirExists(t, worktreePath,
+		"the live checkout at B must survive — a miss over a vanished redirect target proved nothing")
+	assert.FileExists(t, canary,
+		"the uncommitted work at B must survive the unproven miss")
+}
+
+// TestDistinguishListingMiss_SeparateGitDirIntactMetadataRefusesViaIdentityMismatch
+// is the control for the vanish pin above: with the redirect target intact the
+// moved-back fixture's occupant at B is the live checkout of a registration that
+// still names C, so the arbitration refuses through the existing identity-mismatch
+// rule (not nil). It proves the new stat check does not over-refuse the healthy
+// separate-git-dir layout or change the moved-back verdict the kill path relies on.
+func TestDistinguishListingMiss_SeparateGitDirIntactMetadataRefusesViaIdentityMismatch(t *testing.T) {
+	sandboxHome(t)
+	repoRoot, _, worktreePath := separateGitDirMovedBackWorktreeRepo(t)
+
+	porcelain := gitOut(t, realGitPath(t), repoRoot, "worktree", "list", "--porcelain", "-z")
+
+	missErr := distinguishListingMiss(porcelain, worktreePath, repoRoot, true)
+
+	require.Error(t, missErr,
+		"the moved-back occupant at B is the live checkout of a registration that names C — the miss is not a proven deregistration")
+	// distinguishListingMiss wraps the occupant error in a %v message, so the
+	// sentinel is read out of the message text rather than errors.Is.
+	assert.Contains(t, missErr.Error(), "vouches for this worktree's linkage",
+		"with metadata intact the redirect target positively identifies, so the refusal is the backpointer mismatch — the occupant vouches for the worktree")
+	assert.NotContains(t, missErr.Error(), "could not be positively identified",
+		"the redirect target is positively identified with metadata intact — the refusal is not an unidentified root")
+}
+
 // TestCleanup_UnreadableAdminLeafDoesNotDelete is the property-2 end-to-end
 // regression (N7): git silently omits a registration whose admin gitdir it
 // cannot read. With the ancestor retargeted onto an unrelated .git-less
