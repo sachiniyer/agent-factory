@@ -2,13 +2,13 @@
 // teardown interrupted a keyboard-attached terminal and the SAME session is
 // re-shown, the rebuilt pane gets the keyboard back rather than leaving DOM
 // focus parked on document.body while store.focus still reads "terminal".
-// The trigger is the transient unopenable flap — a lost session's restore
-// fence (OpRestoring) projects no lifecycle_action until ConfirmLive, so
-// isOpenableSession drops a non-root row for the op's duration: syncSplit
-// deselects, the next roster event re-shows, and the different-session branch
-// rebuilt an xterm nothing ever focused. The disposed terminal's blur is
-// suppressed, so without the interruptedTermFocus record nothing knew the
-// keyboard had been interrupted.
+// The trigger is the transient unopenable flap — a fenced row can still
+// deselect for an op's duration (a restore on an unreachable or swap-owned
+// row, a respawn, a teardown): syncSplit deselects, the next roster event
+// re-shows, and the different-session branch rebuilt an xterm nothing ever
+// focused. (The live-session restore #8053 originally hit this stays bound
+// now.) The disposed terminal's blur is suppressed, so without the
+// interruptedTermFocus record nothing knew the keyboard had been interrupted.
 //
 // These stage SplitView's private state directly, the same way
 // split_focus.test.ts and split_reconcile_focus.test.ts do — the real

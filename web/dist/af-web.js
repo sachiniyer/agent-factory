@@ -7072,7 +7072,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "9a2eb0c9d50b";
+var CLIENT_VERSION = "2ff42e9e0849";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -15834,9 +15834,10 @@ var SplitView = class {
   // than deliberately detached, since the disposed terminal's suppressed blur
   // never reaches onPaneFocus. The different-session branch consumes it: when
   // the SAME session is re-shown right after (its row flapped unopenable
-  // mid-op and came back — e.g. a lost session's restore fence projects no
-  // lifecycle_action until ConfirmLive, so isOpenableSession drops it for the
-  // op's duration), the rebuilt pane gets the keyboard back instead of leaving
+  // mid-op and came back — a fenced row can still deselect for an op's
+  // duration: the live-session restore #8053 kept bound is out, but an
+  // unreachable or swap-owned row's restore, a respawn, or a teardown gap
+  // still is), the rebuilt pane gets the keyboard back instead of leaving
   // it silently on document.body while store.focus still reads "terminal"
   // (#8053). Null when the deselected view had no terminal attached — a
   // detached (rail-mode) operator is never re-attached.
