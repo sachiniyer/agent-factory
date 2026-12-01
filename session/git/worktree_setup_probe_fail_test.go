@@ -9,6 +9,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/sachiniyer/agent-factory/internal/testguard"
 )
 
 // #8037: Setup() used to classify branch existence solely by `err == nil` on a
@@ -99,6 +101,10 @@ func requireSetupProbeFailure(t *testing.T, gw *GitWorktree, realGit, repoRoot, 
 			"the branch-destroying fresh-worktree path on an indeterminate probe")
 	assert.Contains(t, setupErr.Error(), branch,
 		"the failure must name the branch whose existence could not be established")
+	assert.ErrorIs(t, setupErr, ErrSetupRemovalOwnershipUnproven,
+		"a pre-mutation refusal must carry the ownership marker the failed-create caller gates "+
+			"on: without it the deferred CleanupFailedCreate runs ordinary Cleanup, whose "+
+			"unconditional `worktree remove -f` would delete an occupant Setup never proved ours")
 
 	// The ownership marker must NOT flip: a failed probe must not authorize a
 	// later Cleanup() to delete the user's branch as if af had created it.
@@ -273,6 +279,46 @@ func TestSetupNewWorktree_RefusedLeftoverDeleteFailsTheCreate(t *testing.T) {
 		"a branch git refused to delete must survive intact — it may hold commits af did not create")
 	assert.False(t, worktreeRegistered(t, realGit, repoRoot, worktreePath),
 		"no worktree may be registered when the create failed before `worktree add`")
+}
+
+// TestSetup_RelativeRepoPathResolvesAgainstDaemonLaunchCwd pins the
+// restored-handle edge a filesystem-carrying probe has that the old
+// `git show-ref` call site did not: a session persisted with a RELATIVE repo
+// path is handed to NewGitWorktreeFromStorage after the daemon chdirs to the
+// AF home. The git runners resolve a relative `-C` against daemonLaunchCwd,
+// but the probe's bounded filesystem observations used to stat the path as
+// spelled — under the post-chdir cwd. A miss there reads as determinate
+// absence for a branch that verifiably exists, while the follow-on
+// `branch -D`, which DOES resolve the path, still reaches the real repo:
+// the #8037 destruction arriving through a different observation. The stats
+// and the git commands inside the probe must agree on the directory they
+// observe, which is the same daemonLaunchCwd resolution every runner in this
+// package applies.
+func TestSetup_RelativeRepoPathResolvesAgainstDaemonLaunchCwd(t *testing.T) {
+	const branch = "probe/relative-repo"
+	repoRoot, unique, realGit := repoWithBranchHoldingAUniqueCommit(t, branch)
+	worktreePath := filepath.Join(t.TempDir(), "wt")
+
+	launchCwd := testguard.CanonicalTempDir(t)
+	relRepo := relPathFrom(t, launchCwd, repoRoot)
+	prev := daemonLaunchCwd
+	daemonLaunchCwd = launchCwd
+	t.Cleanup(func() { daemonLaunchCwd = prev })
+
+	gw, err := NewGitWorktreeFromStorage(relRepo, worktreePath, "probe-relative", branch, "", false, false)
+	require.NoError(t, err)
+
+	require.NoError(t, runBounded(t, 60*time.Second, "Setup", gw.Setup),
+		"the probe's filesystem observations must resolve a relative repo path against the "+
+			"daemon launch cwd exactly as the git commands it drives do")
+	assert.False(t, gw.BranchCreatedByUs(),
+		"the existing branch must route to reuse, not be misread as absent and recreated")
+	assert.Equal(t, unique, gitOut(t, realGit, repoRoot, "rev-parse", branch),
+		"the existing branch must still point at its own commit — a cwd-relative stat miss "+
+			"would have fabricated absence and let `branch -D` delete it")
+	assert.True(t, worktreeRegistered(t, realGit, repoRoot, worktreePath))
+	assert.Equal(t, unique, gitOut(t, realGit, worktreePath, "rev-parse", "HEAD"),
+		"the worktree must be checked out ON the reused branch")
 }
 
 // TestSetupNewWorktree_MissingBranchDeleteFailureIsBenign pins the other half

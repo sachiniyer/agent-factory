@@ -53,8 +53,18 @@ func (g *GitWorktree) Setup() error {
 	// localBranchExists adds only filesystem stats around the same show-ref.
 	exists, probeErr := g.setupBranchExists()
 	if probeErr != nil {
-		return fmt.Errorf("cannot determine whether branch %s exists in %s: %w",
-			g.branchName, g.repoPath, probeErr)
+		// A refusal BEFORE any mutation, with the selected path unproven —
+		// the same class as the occupant-ownership refusal inside
+		// clearStaleWorktreePath, and it must carry the same marker. Without
+		// it the failed-create caller's deferred CleanupFailedCreate runs
+		// ordinary Kill→Cleanup, whose unconditional `worktree remove -f`
+		// would delete an occupant Setup never proved ours (#4342/#4352 —
+		// the widening the marker exists to prevent; a probe failure routed
+		// through setupNewWorktree on master reached the ownership gate
+		// before anything destructive, so this early return must preserve
+		// its contract).
+		return fmt.Errorf("%w: cannot determine whether branch %s exists in %s: %w",
+			ErrSetupRemovalOwnershipUnproven, g.branchName, g.repoPath, probeErr)
 	}
 
 	var setupErr error

@@ -10,6 +10,13 @@ import (
 // proven safe to reclaim. A failed-create caller must not follow this error
 // with ordinary Cleanup: that broader operation is for an explicitly selected
 // session and could destroy the occupant Setup just refused to touch.
+//
+// Two refusals carry it: the occupant-ownership gate below, when a registered
+// worktree at the selected path is not on the expected branch (or its
+// registration cannot be read), and Setup's branch-existence probe, when it
+// cannot produce a determinate verdict — a refusal before ANY fact about the
+// selected path is proven leaves the same contract the marker states (#8037
+// review).
 var ErrSetupRemovalOwnershipUnproven = errors.New("setup could not prove ownership of the selected worktree path")
 
 // requireSetupRemovalOwnership proves that a registered occupant of setup's

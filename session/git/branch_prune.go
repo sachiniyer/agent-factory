@@ -98,6 +98,20 @@ func localBranchExists(repoRoot, branch string, environ []string) (exists, bare 
 	if repoRoot == "" || branch == "" {
 		return false, false, nil
 	}
+	// Resolve a relative repoRoot against the daemon's launch cwd BEFORE the
+	// filesystem probes below — the same resolution every git runner in this
+	// package applies to its `-C` argument (runGitCommandContextWithEnvironment,
+	// runBoundedWorktreeGit, runBoundedBranchGit). Without it the bounded stats
+	// observe the path relative to the process's current cwd — the post-chdir
+	// AF home for a daemon — while the git commands below target the
+	// launch-cwd spelling, so a stat ENOENT fabricates determinate absence for
+	// a repo, and a branch, that verifiably exists while a caller's
+	// destructive follow-through still reaches the real repository (#8037
+	// review). Empty daemonLaunchCwd (tests, non-daemon callers) leaves the
+	// pre-chdir behavior untouched.
+	if !filepath.IsAbs(repoRoot) && daemonLaunchCwd != "" {
+		repoRoot = filepath.Join(daemonLaunchCwd, repoRoot)
+	}
 	if _, err := BoundedStat(repoRoot); err != nil {
 		if os.IsNotExist(err) {
 			return false, false, nil
