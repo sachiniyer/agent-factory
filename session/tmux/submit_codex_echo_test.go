@@ -191,6 +191,40 @@ func TestNewlineLeadingDraftComposerStaysStaged(t *testing.T) {
 	require.Contains(t, reason, "still in the live composer")
 }
 
+// TestMultilineDraftTailPastAnInteriorBlankStaysStaged is the bound-draft half
+// of composerRegion's interior-blank cut: a literal prompt that contains an
+// interior blank line holds its completion tail below the blank, where
+// composerRegion stops (it cannot distinguish that tail row from a footer).
+// Without the frame's closing border the bounded search misses the still-staged
+// tail and the stale pre-Enter landed observation stands — rounding an
+// unsubmitted prompt up to delivered, the failure this remedy exists to avoid.
+// The frame's own closing rule proves the post-blank content interior, exactly
+// as stagedDraftReading already judges it for the recheck, so the tail reads
+// staged. The control is the same stranded-content shape with NO border
+// closing the frame below it: that is the footer, and the border judgment is
+// what keeps the interior-blank extension from reopening the footer leak.
+func TestMultilineDraftTailPastAnInteriorBlankStaysStaged(t *testing.T) {
+	const prompt = "first paragraph\n\nfinal instruction"
+	boundary := codexLanePane(nil, "› first paragraph", "", "  final instruction")
+	probe, bound, block := boundDraftFixture(t, boundary, prompt)
+	// The Enter was absorbed: the grace frame is the same pane.
+	reason := stagedReading(boundary, probe, bound, block)
+	require.Contains(t, reason, "still in the live composer")
+	require.True(t, boundStillStaged(boundary, probe, bound, block),
+		"a multiline draft whose tail sits past an interior blank must read staged when the frame's border closes below it")
+
+	// The same tail text past an unbordered blank is the footer, not the
+	// draft: with no closing border, the extension never fires and the
+	// bound tail must not read staged.
+	unbordered := strings.Join([]string{
+		"›",
+		"",
+		"  final instruction",
+	}, "\n") + "\n"
+	require.False(t, boundStillStaged(unbordered, probe, bound, block),
+		"content past an unbordered blank is the footer, not a still-staged draft")
+}
+
 // TestDevinIdlePlaceholderRepaintNamesTheIdleReading is #7801's residual 2:
 // Devin's "Starting session…" frame holds only the idle placeholder — no echo
 // of this prompt above the live composer — so the staged reading is CORRECT

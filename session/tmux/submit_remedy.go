@@ -540,7 +540,29 @@ func stagedReading(pane string, probe deliveryProbe, bound stagedEvidence, bound
 			blockStart = head
 		}
 	}
-	lower := normalizeDelivery(strings.Join(rows[blockStart:], ""))
+	// The bound-draft search is bounded by the composer's closing edge, not the pane's end:
+	// a footer quoting the prompt's tail must not read staged when the composer is empty.
+	// composerRegion stops at the first content row after a blank gap (the footer's
+	// position); an unsettable block keeps the transcript in scope, where an echo reads staged.
+	searchEnd := anchor + len(composerRegion(rows, anchor))
+	if searchEnd > len(rows) {
+		searchEnd = len(rows)
+	}
+	// composerRegion's cut also drops a multiline draft's tail past an interior blank (same
+	// shape as a footer); when draftClosedByFrame proves it interior, extend the search to
+	// the closing hard border, as stagedDraftReading does (no border keeps the leak closed).
+	if draftClosedByFrame(rows, anchor) {
+		for k := searchEnd; k < len(rows); k++ {
+			if composerHardBorder(rows[k]) {
+				break
+			}
+			searchEnd = k + 1
+		}
+	}
+	if blockStart > searchEnd {
+		blockStart = anchor
+	}
+	lower := normalizeDelivery(strings.Join(rows[blockStart:searchEnd], ""))
 	if bound.tail && strings.Contains(lower, probe.completion) {
 		return "this prompt's bound text is still in the live composer"
 	}
@@ -913,7 +935,13 @@ func (t *TmuxSession) remedyStrandedSubmit(probe deliveryProbe, observation deli
 	pasteDeliverySleep(strandedSubmitGrace)
 	pane, cursor, ok := t.capturePaneAndCursorState()
 	if !ok {
-		return observation
+		// The grace read is the one capture that decides whether the draft
+		// left the composer, so a capture that never produced a verdict
+		// cannot confirm it. Returning the stale pre-Enter observation would
+		// round a stranded, unsubmitted prompt up to delivered (the settle
+		// read below handles the same helper failure by degrading to
+		// unverified); never round up.
+		return deliveryObservation{outcome: deliveryObservedUnverified}
 	}
 	unverified := deliveryObservation{outcome: deliveryObservedUnverified, pane: pane}
 	reading := stagedReading(pane, probe, bound, boundary)

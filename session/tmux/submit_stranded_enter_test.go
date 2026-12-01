@@ -57,8 +57,15 @@ type stagedDraftPane struct {
 	// afterSnapshot runs after the n-th atomic cursor+grid snapshot is
 	// answered — the hook that models input arriving between two reads.
 	afterSnapshot func(m *stagedDraftPane, n int)
-	// failSnapshotsAfter fails atomic snapshots beyond this count.
+	// failSnapshotsAfter fails atomic snapshots beyond this count. The grace
+	// read inside remedyStrandedSubmit is snapshot #1, and the predicate is a
+	// strict >, so no value fails only snapshot #1: 0 disables the gate, 1
+	// lets snapshot #1 through and fails the settle read (#2). failFirstSnapshot
+	// is the only way to reach the grace-read failure branch.
 	failSnapshotsAfter int
+	// failFirstSnapshot, when set, fails snapshot #1 — the grace read inside
+	// remedyStrandedSubmit. failSnapshotsAfter cannot target it (see above).
+	failFirstSnapshot bool
 	// paneWidth, when >0, wraps every logical row into paneWidth-wide physical
 	// rows in grid captures. The boundary's -J capture still emits logical
 	// rows, so a wrapped transcript line shifts every row index below it —
@@ -275,6 +282,9 @@ func (m *stagedDraftPane) exec() cmd_test.MockCmdExec {
 			}
 			if strings.Contains(joined, "display-message") && strings.Contains(joined, "capture-pane") {
 				m.snapshots++
+				if m.failFirstSnapshot && m.snapshots == 1 {
+					return nil, exec.ErrNotFound
+				}
 				if m.failSnapshotsAfter > 0 && m.snapshots > m.failSnapshotsAfter {
 					return nil, exec.ErrNotFound
 				}
@@ -659,6 +669,32 @@ func TestRemedyWithUnobservableOutcomeReportsUnverified(t *testing.T) {
 	require.Equal(t, PromptSentUnverified, status)
 	require.Equal(t, 1, pastes)
 	require.Equal(t, 2, enters)
+}
+
+// TestRemedyGraceCaptureFailureReportsUnverified is the sibling of
+// TestRemedyWithUnobservableOutcomeReportsUnverified for the grace read: the
+// paste's completion tail visibly landed pre-Enter, so the pre-Enter
+// observation is deliveryObservedLanded, and the tail binds at the Enter
+// boundary (bound.tail is true), reaching remedyStrandedSubmit. The grace read
+// — the one capture that decides whether the draft left the composer — then
+// fails. A failed capture cannot confirm delivery, so the report must be
+// sent-unverified, never delivered. The grace read is snapshot #1, which
+// failSnapshotsAfter (strict >) cannot target, so the harness fails it via
+// failFirstSnapshot. (Before the fix the stale landed observation was returned
+// unchanged, rounding an unsubmitted prompt up to delivered.)
+//
+// The control is TestLiteralStrandStandsDown: the same landed observation and
+// bound tail, but the grace capture succeeds — the literal strand is still
+// staged, so the remedy stands down and reports sent-unverified. The only
+// difference between the two is whether the grace read errored, isolating the
+// asymmetry the fix closes.
+func TestRemedyGraceCaptureFailureReportsUnverified(t *testing.T) {
+	m := &stagedDraftPane{swallowedEnters: 1, render: literalRender, failFirstSnapshot: true}
+	status, pastes, enters := sendStaged(t, m, redeliverPrompt)
+	require.Equal(t, PromptSentUnverified, status,
+		"a failed grace capture cannot confirm the draft left the composer, so the stale landed observation must not round up to delivered")
+	require.Equal(t, 1, pastes, "the remedy must never re-paste")
+	require.Equal(t, 1, enters, "no remedy Enter may fire when the grace capture failed before the remedy could run")
 }
 
 // TestWrappedTranscriptStillRemedies is the capture-mode P1: a transcript line
