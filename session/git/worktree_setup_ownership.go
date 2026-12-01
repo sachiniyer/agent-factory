@@ -3,6 +3,8 @@ package git
 import (
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 )
 
 // ErrSetupRemovalOwnershipUnproven means Setup refused before making any
@@ -24,11 +26,23 @@ var ErrSetupRemovalOwnershipUnproven = errors.New("setup could not prove ownersh
 // resolver is only a point-in-time free-path observation: restore can register
 // another session there before Setup reaches its destructive cleanup.
 //
-// An unlisted path is the ordinary create case. `git worktree remove -f` then
-// answers harmlessly that there is nothing to remove, and the following add is
-// still the authority on whether the filesystem path is usable. A listed path,
-// however, carries an ownership token: only the expected branch authorizes the
-// forced removal. Detached and differently branched occupants refuse.
+// A listed path carries an ownership token: only the expected branch authorizes
+// the forced removal, and it must be the branch of EVERY registration the path
+// resolves onto (#8082), so the verdict does not rest on which of them the
+// listing names first. Detached and differently branched occupants refuse.
+//
+// An unlisted path is the ordinary create case, but a listing miss is evidence
+// only about what the scan could compare. The scan matches on the path's
+// resolved spelling (listingResolvedLeaf); `git worktree remove -f` resolves the
+// path through a final symlink onto whatever registration the link's target
+// names. So the selected path itself must not be a symlink (#8082): af never
+// places a worktree at one, the free-path selector never picks one, and a
+// dangling link cannot be matched against the listing at all. With that ruled
+// out, an unlisted path that is absent or a plain occupant is the case the
+// remove answers harmlessly, and the following add is still the authority on
+// whether the filesystem path is usable. One spelling the scan still cannot see:
+// a registration whose OWN frozen leaf was later replaced by a link onto this
+// path — worktreeListed shares that limit.
 func (g *GitWorktree) requireSetupRemovalOwnership() error {
 	output, err := g.runGitLocalCommand(g.repoPath, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
@@ -43,21 +57,49 @@ func (g *GitWorktree) requireSetupRemovalOwnership() error {
 			ErrSetupRemovalOwnershipUnproven, g.worktreePath, err,
 		)
 	}
-	branch, listed, err := worktreeListedBranchBounded(output, g.worktreePath)
+	branches, err := worktreeListedBranchesBounded(output, g.worktreePath)
 	if err != nil {
 		return fmt.Errorf(
 			"%w: cannot read the worktree registration for %s: %w",
 			ErrSetupRemovalOwnershipUnproven, g.worktreePath, err,
 		)
 	}
-	if !listed {
+	expected := "refs/heads/" + g.branchName
+	for _, branch := range branches {
+		if branch != expected {
+			return fmt.Errorf(
+				"%w: refusing to remove worktree %s: git registers branch %q there, not the create's expected branch %q",
+				ErrSetupRemovalOwnershipUnproven, g.worktreePath, branch, expected,
+			)
+		}
+	}
+	// Checked last, nearest the removal it guards, so a link planted after the
+	// listing was read is still caught.
+	return requireSetupPathNotSymlink(g.worktreePath)
+}
+
+// requireSetupPathNotSymlink refuses a selected worktree path whose final
+// component is a symbolic link, dangling or not (#8082). The check is bounded:
+// a stalled mount surfaces as a deadline wrapped in the ownership marker — an
+// environmental non-answer — rather than an unbounded lstat wedging the create.
+func requireSetupPathNotSymlink(worktreePath string) error {
+	info, err := BoundedLstat(worktreePath)
+	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
-	expected := "refs/heads/" + g.branchName
-	if branch != expected {
+	if err != nil {
 		return fmt.Errorf(
-			"%w: refusing to remove worktree %s: git registers branch %q there, not the create's expected branch %q",
-			ErrSetupRemovalOwnershipUnproven, g.worktreePath, branch, expected,
+			"%w: cannot check what occupies the selected worktree path %s: %w",
+			ErrSetupRemovalOwnershipUnproven, worktreePath, err,
+		)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf(
+			"%w: refusing to prepare worktree path %s: it is a symbolic link, and `git worktree remove -f` "+
+				"would resolve through it onto whatever worktree its target names, which af cannot prove is "+
+				"this session's. af never places a worktree at a symlink, so the link is left in place; "+
+				"remove it if it is stale, then retry",
+			ErrSetupRemovalOwnershipUnproven, worktreePath,
 		)
 	}
 	return nil
