@@ -298,7 +298,7 @@ func TestHookProgressJournalResolutionIsBounded(t *testing.T) {
 	}()
 	select {
 	case <-entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(relocationTimeoutObservationBudget):
 		t.Fatal("journal path resolution did not start")
 	}
 	select {

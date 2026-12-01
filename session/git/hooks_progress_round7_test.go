@@ -53,6 +53,9 @@ func TestHookProgressTransientReadRetries(t *testing.T) {
 		}
 		hookProgressReadFile = original
 	})
+	// The blocked retry below is unwound by the batch's shared read deadline,
+	// which is the assertion here, so it keeps a short bound.
+	useRelocationIdentityTimeoutForTest(t, 50*time.Millisecond)
 	AdoptRunningHooks([]*GitWorktree{g})
 	if g.HooksDone() == nil {
 		t.Fatal("transient journal read fell back to no hooks")

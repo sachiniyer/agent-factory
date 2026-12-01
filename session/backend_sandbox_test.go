@@ -666,7 +666,7 @@ func TestSandboxRunReapsStragglerOnNormalCompletion(t *testing.T) {
 	// straggler lives without the reap. A zombie counts as killed: under a
 	// container PID 1 that never collects orphans, kill(pid, 0) keeps succeeding
 	// on a sleep the reap did kill (see processGone).
-	assert.True(t, waitProcessGone(pid, 3*time.Second),
+	assert.True(t, waitProcessGone(pid, sandboxReapObservationBudget),
 		"the straggler must be reaped (SIGKILLed) on normal completion — a survivor is a leaked transport helper")
 }
 

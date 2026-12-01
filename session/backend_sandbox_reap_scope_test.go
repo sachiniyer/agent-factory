@@ -109,6 +109,14 @@ func processGone(pid int) bool {
 		errors.Is(err, syscall.ESRCH)
 }
 
+// sandboxReapObservationBudget is the ceiling for "the killed member is gone"
+// assertions. A SIGKILLed sleep exits within milliseconds, so the bound is
+// only the ceiling for reporting a leak — sized generously so a loaded CI
+// runner never fails it while real reap work is still draining (#8065), and
+// still far shorter than the 30 s the planted sleep lives if nothing kills
+// it.
+const sandboxReapObservationBudget = 15 * time.Second
+
 // waitProcessGone polls processGone until it holds or timeout passes. A
 // SIGKILLed sleep exits within milliseconds, so a few seconds is ample, and it
 // is far shorter than the 30 s the sleep lives if nothing kills it.
@@ -192,7 +200,7 @@ func TestSandboxRunStillKillsADetachedGroupMemberOnTimeout(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, context.DeadlineExceeded),
 		"a deadline kill surfaces as context.DeadlineExceeded: %v", err)
-	assert.True(t, waitProcessGone(pid, 3*time.Second),
+	assert.True(t, waitProcessGone(pid, sandboxReapObservationBudget),
 		"the deadline must kill every member of the step's group, including one that holds none of its pipes")
 }
 
@@ -289,7 +297,7 @@ func TestSandboxRunReapsOnlyTheMemberHoldingThePipe(t *testing.T) {
 
 	require.NoError(t, err, "a step that exits 0 succeeds, whatever held its pipe")
 	assert.Contains(t, string(out), "AF-SANDBOX-ANSWER")
-	assert.True(t, waitProcessGone(holder, 3*time.Second),
+	assert.True(t, waitProcessGone(holder, sandboxReapObservationBudget),
 		"the member holding the capture pipe past WaitDelay must be reaped (#7108)")
 	requireStillRunning(t, detached,
 		"the member holding none of the step's pipes was killed alongside the straggler; a group reap does that, and it kills a ControlPersist master's transport")
@@ -313,7 +321,7 @@ func TestSandboxRunReapsAHolderAfterANonZeroExit(t *testing.T) {
 	var exitErr *exec.ExitError
 	require.True(t, errors.As(err, &exitErr), "the step's own failure is reported: %v", err)
 	assert.Equal(t, 3, exitErr.ExitCode())
-	assert.True(t, waitProcessGone(pids[0], 3*time.Second),
+	assert.True(t, waitProcessGone(pids[0], sandboxReapObservationBudget),
 		"a member holding the capture pipe past WaitDelay must be reaped after a non-zero exit too")
 }
 
@@ -363,7 +371,7 @@ func TestRunLimitedReapsOnlyTheMemberHoldingThePipe(t *testing.T) {
 
 	require.NoError(t, err, "a step that exits 0 succeeds, whatever held its pipe")
 	assert.Contains(t, string(out), "AF-SANDBOX-ANSWER")
-	assert.True(t, waitProcessGone(holder, 3*time.Second),
+	assert.True(t, waitProcessGone(holder, sandboxReapObservationBudget),
 		"the member holding RunLimited's pipe past WaitDelay must be reaped (#7108)")
 	requireStillRunning(t, detached,
 		"RunLimited killed a member holding none of its pipes; under ControlPersist that is the master's transport")

@@ -585,6 +585,8 @@ func TestListAFRelocationResidue_StalledPathComponentIsBounded(t *testing.T) {
 	parent := t.TempDir()
 	absent := filepath.Join(parent, "absent-scan-root")
 
+	// The stall is the assertion, so it keeps a short bound.
+	useRelocationIdentityTimeoutForTest(t, 50*time.Millisecond)
 	original := boundedLstatPath
 	release := make(chan struct{})
 	boundedLstatPath = func(p string) (os.FileInfo, error) {
