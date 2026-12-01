@@ -1050,6 +1050,16 @@ func TestParsePaneRowStampedPid(t *testing.T) {
 		{"|1|71726000000|", 0, true, true, "af sessions kill"},
 		{"|0||", 0, false, false, "invalid pane pid"},
 		{"abc|1|71726000000|", 0, true, true, "invalid pane pid"},
+		// A LIVE row (pane_dead=0) with an empty pane_pid must fail closed for
+		// every stamp verdict: the stamp is a fallback authority for held DEAD
+		// panes only (tmux ≥3.8 empties pane_pid once the root exits), never for
+		// a live one. Before this gate, a fresh stamp adopted its pid as the
+		// session's live pane root, bypassing every dead-pane ownership proof.
+		{"|0|71726000000|5:0:/dev/pts/0|1|/dev/pts/0|1", 0, false, false, "invalid pane pid"},              // fresh stamp — the harmful shape
+		{"|0|71726000000|5:0:/dev/pts/0|1|/dev/pts/0|1|42|$1|3.8|g7", 0, false, false, "invalid pane pid"}, // the full harmful row with server/generation
+		{"|0|71726000000|5:0:/dev/pts/0|0|/dev/pts/0|1", 0, false, false, "invalid pane pid"},              // pending stamp
+		{"|0|71726000000|5:0:/dev/pts/0|2|/dev/pts/0|1", 0, false, false, "invalid pane pid"},              // stale stamp
+		{"|1|71726000000|5:0:/dev/pts/0|1|/dev/pts/0|1|42|$1|3.8|g7", 5, true, true, ""},                   // the dead counterpart with full fields still parses
 	} {
 		row, err := parsePaneRow(tc.field)
 		if tc.wantErr != "" {

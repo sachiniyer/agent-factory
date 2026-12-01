@@ -150,7 +150,7 @@ func parsePaneRow(field string) (paneRow, error) {
 	switch {
 	case err == nil:
 		// pane_pid answered; the stamp is never consulted.
-	case panePIDRaw == "" && verdict == stampFresh:
+	case panePIDRaw == "" && row.dead && verdict == stampFresh:
 		pid = stampPID
 	case panePIDRaw == "" && row.dead && verdict == stampPending:
 		return paneRow{}, fmt.Errorf("dead pane carries a %s stamp for root %d whose incarnation proof is one counter short — tmux reports pane_dead before its queued pane-died hook increments the deaths counter, so the hook has not counted the death yet and the process tree cannot be proven — the workspace is left intact; the recorded kill is retried automatically once the session is gone from tmux, and `af sessions kill` re-run drives the same teardown to completion: %w", PanePidMarker, stampPID, errPaneStampPending)
