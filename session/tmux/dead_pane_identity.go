@@ -18,10 +18,13 @@ import (
 //
 //   - server: the pid's snapshot parent is row.server.PID — the #{pid} the
 //     ANSWERING server evaluated for this row. An unreaped pane root stays
-//     a direct child of its own server until tmux reaps it, so a pid the
-//     answering server does not parent is a child of ANOTHER server (or of
-//     no server), never this pane's held root. A row that cannot name its
-//     server cannot prove the link at all.
+//     a direct child of its own server until tmux reaps it — while that
+//     server still runs. A parent mismatch is a foreign verdict only once
+//     the named server is corroborated as the same live instance: a server
+//     that dies without reaping orphans its still-running pane root to
+//     init, which reads identically (#8032), so the mismatch alone proves
+//     nothing until the server is proven (deadPaneServerStillSameInstance).
+//     A row that cannot name its server cannot prove the link at all.
 //   - generation: the AF_SESSION_GEN in the pid's initial environment
 //     equals row.generation — the session environment's own answer on the
 //     same row. af mints the generation once per new-session and never
@@ -45,21 +48,30 @@ import (
 //     gap. Any failure to re-prove the instance is undecidable, never a
 //     match.
 //
-// A positive contradiction — the answering server does not parent the pid,
-// the pid was stamped by another launch, or its home proves another
-// install — is a determinate reuse: the same empty capture the reaped arm
-// returns, so teardown proceeds and never signals the occupant. Anything
-// the evidence cannot decide is ambiguous on the
+// A positive contradiction — the CORROBORATED answering server does not
+// parent the pid, the pid was stamped by another launch, or its home proves
+// another install — is a determinate reuse: the same empty capture the
+// reaped arm returns, so teardown proceeds and never signals the occupant.
+// Anything the evidence cannot decide is ambiguous on the
 // errDeadPaneOwnershipAmbiguous rule: never a match, and the refusal every
 // kill-session path refuses on, so the row and the session outlive the
 // attempt for the retry to re-decide.
-func deadPaneOwnRootProof(snap map[int]proctree.Process, row paneRow) (bool, error) {
+func deadPaneOwnRootProof(snap map[int]proctree.Process, sanitizedName string, row paneRow, prove deadPaneServerProof) (bool, error) {
 	captured := snap[row.pid]
 	if row.server.PID <= 0 {
 		return false, fmt.Errorf("dead pane pid %d's row names no answering server, so the pid cannot be proven a child of the server this session lives on: %w",
 			row.pid, errDeadPaneOwnershipAmbiguous)
 	}
 	if captured.PPID != row.server.PID {
+		if !deadPaneServerStillSameInstance(prove, row) {
+			// The parent mismatch could equally be this pane's own
+			// root: a server that dies without reaping orphans its
+			// still-running pane root to init, which reads identically
+			// (#8032). Without a corroborated live server the verdict is
+			// ambiguous — the row and session stay for the retry.
+			return false, fmt.Errorf("tmux session %s: dead pane pid %d carries this session's %s marker but its parent %d is not the tmux server %d its row names, which cannot be proven still alive as the same instance — a server that dies without reaping orphans its still-running pane root to init, which reads identically — so af cannot tell whether the pid belongs to this session; the workspace is left intact and the session was not killed, so the ownership decision survives for the retry; if pid %d does belong to this session, stop it, then re-run `af sessions kill`: %w",
+				sanitizedName, row.pid, EnvMarkerSession, captured.PPID, row.server.PID, row.pid, errDeadPaneOwnershipAmbiguous)
+		}
 		log.InfoLog.Printf("tmux: dead pane pid %d's parent %d is not the answering tmux server %d; not capturing it",
 			row.pid, captured.PPID, row.server.PID)
 		return false, nil

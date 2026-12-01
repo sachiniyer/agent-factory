@@ -100,8 +100,9 @@ func CaptureSessionProcessTreesOnSocket(cmdExec cmd.Executor, sanitizedName, soc
 // SAME snapshot the process list came from (#7435 item 3). wantServer says
 // the caller STORES the captured Server record — only the pre-marker sweep
 // does, for the vanished-session verdict; every other capture path discards
-// it, so only then does the capture pay the #{pid} #{socket_path} round
-// trip and the namespace proof it enables (#7581 item 4).
+// it. The corroborated server-identity probe is lazy either way (#8032):
+// paid once when a dead-pane row's verdict needs the proof or the record is
+// stored, never on every teardown (#7581 item 4).
 func captureSessionProcessTrees(cmdExec cmd.Executor, sanitizedName, socket string, wantServer bool) (paneCapture, error) {
 	ctx, cancel := tmuxTimeoutContext()
 	defer cancel()
@@ -137,40 +138,28 @@ func captureSessionProcessTrees(cmdExec cmd.Executor, sanitizedName, socket stri
 		}
 		return paneCapture{}, fmt.Errorf("cannot list panes before teardown: %w", err)
 	}
-	captured, perr := paneRowsToProcesses(string(out), sanitizedName)
-	// The rows carry only the numeric server fields — the socket path is
-	// free-form text and is never a listing field (#7469 R5) — so the
-	// capture completes the identity from the server's own single-value
-	// answer on the SAME pinned socket, corroborated by its pid, but ONLY
-	// when the caller stores the record (#7581 item 4). The read spends
-	// what is left of the capture's own deadline — one bounded read, never
-	// a fresh one stacked after it — and a read that fails leaves the
-	// record incomplete: undecidable, never wrong.
+	// The server identity a dead-pane verdict or a stored Server record
+	// relies on is corroborated lazily: one bounded probe read per capture,
+	// paid only when a row's verdict needs the proof or the caller stores
+	// the record — never on every teardown (#8032 item 5). The rows carry
+	// only the numeric server fields — the socket path is free-form text
+	// and is never a listing field (#7469 R5) — so the read answers the
+	// server's own report of its identity (pid, session id, generation,
+	// socket path) on the SAME pinned socket, and merges only onto a
+	// matching identity. The read spends what is left of the capture's own
+	// deadline — never a fresh one stacked after it — and a read that
+	// fails leaves the identity unproven: undecidable, never wrong.
 	deadline, _ := ctx.Deadline()
+	prove := deadPaneServerProver(
+		func(budget time.Duration) (int, string, string, string, error) {
+			return deadPaneServerProbeForWithin(cmdExec, socket, sanitizedName, budget)
+		},
+		func() time.Duration { return time.Until(deadline) })
+	captured, perr := paneRowsToProcesses(string(out), sanitizedName, prove)
 	if wantServer && captured.Server.PID > 0 {
-		captured.Server = resolveServerIdentity(corroboratedServerSocket(captured.Server,
-			func() (int, string, error) {
-				return serverSocketPIDForWithin(cmdExec, socket, sanitizedName, time.Until(deadline))
-			}), time.Until(deadline))
+		captured.Server = prove(paneRow{server: captured.Server})
 	}
 	return captured, perr
-}
-
-// serverSocketPIDForWithin is the capture path's corroborated
-// (pid, socket_path) read — the free-function counterpart of
-// TmuxSession.serverSocketPIDWithin, pinned to the same socket the listing
-// came from and bounded by what the listing's deadline had left
-// (#7469 R5, #7581 item 4). A var seam so a test observes the remainder
-// actually passed, not only the answer.
-var serverSocketPIDForWithin = func(cmdExec cmd.Executor, socket, sanitizedName string, budget time.Duration) (int, string, error) {
-	ctx, cancel := tmuxTimeoutContextWithin(budget)
-	defer cancel()
-	out, err := outputTmuxBoundedWith(ctx, cmdExec, socketTmuxArgs(socket,
-		"display-message", "-p", "-t", ExactTarget(sanitizedName), "#{pid} #{socket_path}")...)
-	if err != nil {
-		return 0, "", err
-	}
-	return parseServerSocketReply(string(out))
 }
 
 // paneCapture is the verified pre-kill process evidence for one tmux session:
@@ -199,8 +188,10 @@ type paneCapture struct {
 // paneRowsToProcesses turns list-panes rows (paneRowFormat, one per line)
 // into the captured process trees of those panes. Split out of
 // CaptureSessionProcessTrees so a caller that verified the incarnation the rows
-// came from (the pinned reap, #6258) shares the exact same parsing.
-func paneRowsToProcesses(rows, sanitizedName string) (paneCapture, error) {
+// came from (the pinned reap, #6258) shares the exact same parsing. prove is
+// the capture's lazy server-identity corroboration the dead-pane verdicts
+// consult (#8032) — the caller builds it over its own bounded probe read.
+func paneRowsToProcesses(rows, sanitizedName string, prove deadPaneServerProof) (paneCapture, error) {
 	snap, err := proctree.Snapshot()
 	if err != nil {
 		return paneCapture{}, fmt.Errorf("cannot snapshot pane process trees before teardown: %w", err)
@@ -241,7 +232,7 @@ func paneRowsToProcesses(rows, sanitizedName string) (paneCapture, error) {
 		if row.dead {
 			// A held dead pane (#4506 review): its pid may already be reaped, or
 			// reused by another process. See deadPaneProcesses.
-			survivors, asLive, err := deadPaneProcesses(snap, sanitizedName, row)
+			survivors, asLive, err := deadPaneProcesses(snap, sanitizedName, row, prove)
 			if err != nil {
 				captureErrs = append(captureErrs, err)
 				continue

@@ -836,11 +836,12 @@ func TestSameRecordedSocket_SharedFlightPublishesOneAnswer(t *testing.T) {
 		"a finished flight drops its key — the next compare starts fresh")
 }
 
-// #7581 item 4: the #{pid} #{socket_path} round trip exists to COMPLETE a
-// record a caller stores — and the pre-marker sweep is the only consumer of
-// captured.Server (preMarkerServers). A capture that does not store the
-// record must never issue the read; one that does issues exactly one, and it
-// spends only what the listing's own deadline had left.
+// #7581 item 4: the corroborated server probe exists to COMPLETE a record a
+// caller stores or to settle a dead-pane row's verdict (#8032) — and the
+// pre-marker sweep is the only consumer of captured.Server
+// (preMarkerServers). A capture that stores nothing and decides no
+// dead-pane verdict must never issue the read; one that does issues
+// exactly one, and it spends only what the listing's own deadline had left.
 func TestCaptureSessionProcessTrees_SocketReadOnlyWhenTheRecordIsStored(t *testing.T) {
 	// The namespace proof rides the same stamp (#7581 item 1) — staged so
 	// the storing capture's record resolves complete and hermetically.
@@ -850,12 +851,12 @@ func TestCaptureSessionProcessTrees_SocketReadOnlyWhenTheRecordIsStored(t *testi
 	}
 	t.Cleanup(func() { tmuxServerSocketBinding = oldBinding })
 	var reads []time.Duration
-	oldRead := serverSocketPIDForWithin
-	serverSocketPIDForWithin = func(_ cmd.Executor, _, _ string, budget time.Duration) (int, string, error) {
+	oldRead := deadPaneServerProbeForWithin
+	deadPaneServerProbeForWithin = func(_ cmd.Executor, _, _ string, budget time.Duration) (int, string, string, string, error) {
 		reads = append(reads, budget)
-		return 4242, "/tmp/af-capture.sock", nil
+		return 4242, "$7", "", "/tmp/af-capture.sock", nil
 	}
-	t.Cleanup(func() { serverSocketPIDForWithin = oldRead })
+	t.Cleanup(func() { deadPaneServerProbeForWithin = oldRead })
 
 	ex := cmd_test.MockCmdExec{
 		OutputFunc: func(c *exec.Cmd) ([]byte, error) {
