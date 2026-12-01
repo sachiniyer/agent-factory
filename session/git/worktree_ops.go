@@ -458,24 +458,29 @@ func (g *GitWorktree) resolveOriginHead() string {
 
 // setupNewWorktree creates a new worktree from origin's default branch (or HEAD as fallback)
 func (g *GitWorktree) setupNewWorktree() error {
-	// We are creating the branch ourselves — Cleanup() may delete it.
-	g.branchCreatedByUs = true
-
 	// Clear the path: remove any worktree still registered there, then prune
-	// stale registrations BEFORE the branch delete below. Both commands are
-	// bounded and an ordinary failure is still ignored (the worktree usually
-	// doesn't exist) — see clearStaleWorktreePath for why a STALL must abort
-	// instead (#3424), for the prune-before-`branch -D` ordering, and for the
-	// #802 rule that keeps this path from deleting the directory.
+	// stale registrations BEFORE the add below. Both commands are bounded and
+	// an ordinary failure is still ignored (the worktree usually doesn't
+	// exist) — see clearStaleWorktreePath for why a STALL must abort instead
+	// (#3424), for the prune-before-add ordering, and for the #802 rule that
+	// keeps this path from deleting the directory.
 	if err := g.clearStaleWorktreePath(); err != nil {
 		return err
 	}
 
-	// Clean up any existing branch using git CLI (much faster than go-git
-	// PlainOpen). A missing branch is still ignored; only a stall aborts.
-	if err := g.deleteStaleSetupBranch(); err != nil {
-		return err
-	}
+	// NO ref deletion runs on this path. Setup reaches it only after a
+	// determinate-absent verdict for this branch (#8037), so there is nothing
+	// af should delete — a branch that materialized after the probe is NOT
+	// af's, and `git -C` treats names like @{-1} differently than the probe
+	// did (it resolves them through the HEAD reflog), so a stale-delete step
+	// can only destroy or misread a branch that was never verified absent.
+	// `worktree add -b` below refuses the materialized case itself with
+	// "already exists", which is git's answer for THIS root at THAT moment.
+	//
+	// branchCreatedByUs therefore flips only AFTER `worktree add -b` creates
+	// the ref (#8037 review, S2): set on entry it would stay true through any
+	// refusal below, and the following Cleanup() reads it as authority to
+	// `branch -D` a branch af never created.
 
 	// Try to base the new branch off origin's default branch for a fresh starting point.
 	// Fall back to HEAD if no remote is available.
@@ -501,6 +506,9 @@ func (g *GitWorktree) setupNewWorktree() error {
 		return g.annotateWorktreeAddError(
 			fmt.Errorf("failed to create worktree from commit %s: %w", baseCommit, err))
 	}
+
+	// af created the branch with the add above — Cleanup() may delete it.
+	g.branchCreatedByUs = true
 
 	return nil
 }

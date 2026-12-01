@@ -216,12 +216,12 @@ func TestSetup_StalledPruneAlsoAbortsSetup(t *testing.T) {
 // TestSetupNewWorktree_StalledCleanupDoesNotDeleteTheLeftoverBranch is the
 // #1917-round-8 hazard on the setup path.
 //
-// setupNewWorktree deletes a leftover branch of its own name before recreating
-// it. When the cleanup that precedes that delete cannot establish what is at the
-// path, the branch may still be the only ref to a checkout that is being
-// retained — and `branch -D` succeeds precisely BECAUSE a timed-out remove
-// deregisters before it stalls. Destroying the only pointer to files nothing
-// else can find is worse than either failure alone, so the delete must not run.
+// setupNewWorktree used to delete a leftover branch of its own name before
+// recreating it — `branch -D` succeeding precisely BECAUSE a timed-out remove
+// deregisters before it stalls, destroying the only ref to a checkout being
+// retained. Since #8037's review no ref deletion runs on this path at all, so
+// the hazard is unreachable; the pin that remains is that a stalled cleanup
+// still aborts setup before `worktree add`, leaving the branch intact.
 func TestSetupNewWorktree_StalledCleanupDoesNotDeleteTheLeftoverBranch(t *testing.T) {
 	gw, repoRoot, worktreePath, realGit := newStallFixture(t, "af-3424-leftover")
 	// A leftover branch carrying work nothing else references.
@@ -276,30 +276,6 @@ func TestRebuildFreshFromRecordedBase_StalledRemoveFailsBounded(t *testing.T) {
 	assert.False(t, worktreeRegistered(t, realGit, repoRoot, worktreePath))
 	assert.False(t, branchExists(t, realGit, repoRoot, "af-3424-rebuild"),
 		"a rebuild that could not clear the path must not create the branch either")
-}
-
-// TestSetup_StalledBranchDeleteAlsoAbortsSetup covers the third bounded command.
-// The leftover-branch delete is destructive metadata that teardown has bounded
-// and gated since #1917 while setup ran it unbounded, so it is the same class as
-// the remove and the prune — and leaving it out would have put the hang back one
-// line below the two the report named.
-func TestSetup_StalledBranchDeleteAlsoAbortsSetup(t *testing.T) {
-	gw, repoRoot, worktreePath, realGit := newStallFixture(t, "af-3424-branchdel")
-	// Both cleanup commands answer here (there is no worktree at the path); only
-	// the branch delete stalls.
-	stallGitSubcommand(t, "branch", "-D")
-	shortenLocalTimeout(t, 200*time.Millisecond)
-
-	err := runBounded(t, 30*time.Second, "Setup", gw.Setup)
-	requireBoundedStallError(t, err, worktreePath, "branch -D")
-	assert.False(t, worktreeRegistered(t, realGit, repoRoot, worktreePath),
-		"a stalled branch delete must stop setup before `worktree add -b`, which would "+
-			"fail on the branch af could not delete anyway")
-	assert.NotContains(t, err.Error(), "no branch was deleted",
-		"a SIGKILLed `branch -D` cannot prove what it did or did not delete; the message "+
-			"must not claim an outcome nobody established (#3233-#3237)")
-	assert.Contains(t, err.Error(), "unknown",
-		"the message must say the killed step's own outcome is unknown")
 }
 
 // TestSetup_StalledCleanupKillsTheGitChild is the cancellation half: the

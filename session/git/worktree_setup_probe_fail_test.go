@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/testguard"
 )
 
@@ -244,22 +245,24 @@ func TestSetup_ExistingBranchIsStillReused(t *testing.T) {
 		"the worktree must be checked out ON the reused branch")
 }
 
-// TestSetupNewWorktree_RefusedLeftoverDeleteFailsTheCreate pins the destructive
-// step's remaining contract (#8037 property 3). A leftover branch git refuses
-// to delete — here because it is checked out in a linked worktree — is a
-// non-deadline `branch -D` failure that used to be silently discarded; the
-// create would then walk into `worktree add -b` and report a bare "already
-// exists". The delete's failure is now classified by the same determinate
-// probe that gated it: the branch exists, it may hold commits af did not
-// create, and the create fails while the branch survives intact.
-func TestSetupNewWorktree_RefusedLeftoverDeleteFailsTheCreate(t *testing.T) {
+// TestSetupNewWorktree_LeftoverBranchIsRefusedAndPreserved pins the
+// create's refusal of a branch af cannot adopt: a leftover branch checked
+// out in a linked worktree elsewhere is reached by setupNewWorktree only
+// when nothing verified it — and after a determinate-absent verdict this
+// path performs NO ref deletion at all (#8037 review S3). The refusal is
+// git's own `worktree add -b` declining to clobber the existing ref, so
+// the branch survives at its own commit AND is never marked af-created:
+// branchCreatedByUs may flip only after af's own `worktree add -b` made
+// the ref (S2), never on entry where a later refusal could hand a
+// subsequent Cleanup() deletion authority over a user's branch.
+func TestSetupNewWorktree_LeftoverBranchIsRefusedAndPreserved(t *testing.T) {
 	sandboxHome(t)
 	realGit := realGitPath(t)
 	repoRoot := createGitRepo(t)
 	runGit(t, repoRoot, "commit", "--allow-empty", "-m", "initial")
 	const branch = "af-leftover/checked-out"
-	// A leftover branch git REFUSES to delete: it is checked out in a linked
-	// worktree elsewhere, so `git branch -D` fails non-deadline.
+	// A leftover branch af cannot adopt: it is checked out in a linked
+	// worktree elsewhere.
 	other := filepath.Join(t.TempDir(), "other-wt")
 	runGit(t, repoRoot, "worktree", "add", "-b", branch, other)
 	head := gitOut(t, realGit, repoRoot, "rev-parse", branch)
@@ -270,15 +273,43 @@ func TestSetupNewWorktree_RefusedLeftoverDeleteFailsTheCreate(t *testing.T) {
 
 	setupErr := runBounded(t, 60*time.Second, "setupNewWorktree", gw.setupNewWorktree)
 	require.Error(t, setupErr,
-		"a leftover branch that could not be deleted must fail the create, not vanish "+
-			"into the discarded-error path and resurface as 'already exists' at worktree add")
+		"a leftover branch af cannot adopt must refuse the create")
 	assert.Contains(t, setupErr.Error(), branch,
-		"the failure must name the branch whose delete was refused")
+		"the refusal must name the branch af cannot adopt")
 
+	assert.False(t, gw.BranchCreatedByUs(),
+		"a branch af did not create must never be marked af-created — the flag authorizes "+
+			"a later Cleanup() to `branch -D` it")
 	assert.Equal(t, head, gitOut(t, realGit, repoRoot, "rev-parse", branch),
-		"a branch git refused to delete must survive intact — it may hold commits af did not create")
+		"the leftover branch must survive untouched at its own commit")
 	assert.False(t, worktreeRegistered(t, realGit, repoRoot, worktreePath),
-		"no worktree may be registered when the create failed before `worktree add`")
+		"no worktree may be registered when the create was refused")
+}
+
+// TestSetupNewWorktree_RefusalThenCleanupLeavesTheBranchIntact is the S2 pin
+// end to end: branchCreatedByUs flips only after af's own `worktree add -b`
+// makes the ref, so a refused create leaves it false — and the Cleanup()
+// that follows the failure must NOT `branch -D` the user's branch. The
+// leftover is deliberately NOT checked out anywhere: that is the case where
+// `branch -D` actually succeeds, so on the old flag-on-entry ordering this
+// Cleanup() really did delete it.
+func TestSetupNewWorktree_RefusalThenCleanupLeavesTheBranchIntact(t *testing.T) {
+	const branch = "af-leftover/cleanup"
+	repoRoot, unique, realGit := repoWithBranchHoldingAUniqueCommit(t, branch)
+
+	worktreePath := filepath.Join(t.TempDir(), "wt")
+	gw, err := NewGitWorktreeFromStorage(repoRoot, worktreePath, "probe-cleanleftover", branch, "", false, false)
+	require.NoError(t, err)
+
+	require.Error(t, runBounded(t, 60*time.Second, "setupNewWorktree", gw.setupNewWorktree),
+		"the leftover branch must refuse the create")
+	_, cleanupErr := gw.Cleanup()
+	assert.NoError(t, cleanupErr,
+		"Cleanup() on a refused create removes nothing it did not place")
+	assert.False(t, gw.BranchCreatedByUs())
+	assert.Equal(t, unique, gitOut(t, realGit, repoRoot, "rev-parse", branch),
+		"Cleanup() after a refused create must not `branch -D` a branch af never "+
+			"created — that authority comes only from a successful `worktree add -b`")
 }
 
 // TestSetup_RelativeRepoPathResolvesAgainstDaemonLaunchCwd pins the
@@ -321,27 +352,163 @@ func TestSetup_RelativeRepoPathResolvesAgainstDaemonLaunchCwd(t *testing.T) {
 		"the worktree must be checked out ON the reused branch")
 }
 
-// TestSetupNewWorktree_MissingBranchDeleteFailureIsBenign pins the other half
-// of the delete's classification: a `branch -D` against a branch the
-// determinate probe confirms absent is the expected no-op — a missing branch
-// is the common case and must NOT fail the create. Setup's end-to-end missing
-// -branch test exercises the same route through the public entry point; this
-// pins it at the unit it lives in so a regression cannot silently turn the
-// classification back into a blanket discard or a blanket refusal.
-func TestSetupNewWorktree_MissingBranchDeleteFailureIsBenign(t *testing.T) {
+// recordBranchDeleteShim puts a `git` earlier on PATH that appends one line
+// to logPath for every `branch -D` invocation it sees, then delegates to
+// realGit. It pins that the determinate-absent create performs NO ref
+// deletion at all (#8037 review S3): after the probe's verified-absent
+// verdict there is nothing to delete, and a branch that materialized since
+// is refused by `worktree add -b` itself rather than destroyed.
+func recordBranchDeleteShim(t *testing.T, logPath, realGit string) {
+	t.Helper()
+	dir := t.TempDir()
+	script := fmt.Sprintf(`#!/bin/sh
+seenbranch=0
+seendelete=0
+for a in "$@"; do
+  if [ "$a" = "branch" ]; then seenbranch=1; fi
+  if [ "$a" = "-D" ]; then seendelete=1; fi
+done
+if [ "$seenbranch" = 1 ] && [ "$seendelete" = 1 ]; then
+  printf '%%s\n' "$*" >> %q
+fi
+exec %q "$@"
+`, logPath, realGit)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0o755))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// TestSetup_AbsentVerdictIssuesNoRefDeletion pins S3's property end to end:
+// after a determinate-absent verdict, the create performs no ref deletion —
+// the only branch it could still touch is one that materialized after the
+// probe, which is NOT af's to destroy. A `branch -D` shim records every
+// attempt; a successful missing-branch create must leave the log empty.
+func TestSetup_AbsentVerdictIssuesNoRefDeletion(t *testing.T) {
 	sandboxHome(t)
 	realGit := realGitPath(t)
 	repoRoot := createGitRepo(t)
 	runGit(t, repoRoot, "commit", "--allow-empty", "-m", "initial")
 	worktreePath := filepath.Join(t.TempDir(), "wt")
-	const branch = "af-probe/no-leftover"
+	const branch = "af-probe/no-delete"
+	logPath := filepath.Join(t.TempDir(), "branch-delete.log")
 
-	gw, err := NewGitWorktreeFromStorage(repoRoot, worktreePath, "probe-no-leftover", branch, "", false, false)
+	recordBranchDeleteShim(t, logPath, realGit)
+	gw, err := NewGitWorktreeFromStorage(repoRoot, worktreePath, "probe-nodelete", branch, "", false, false)
 	require.NoError(t, err)
 
-	require.NoError(t, runBounded(t, 60*time.Second, "setupNewWorktree", gw.setupNewWorktree),
-		"the `branch -D` no-op against a verifiably missing branch must not fail the create")
-	assert.True(t, gw.BranchCreatedByUs())
-	assert.True(t, branchExists(t, realGit, repoRoot, branch))
+	require.NoError(t, runBounded(t, 60*time.Second, "Setup", gw.Setup),
+		"a determinate-absent create must succeed without touching any ref deletion")
 	assert.True(t, worktreeRegistered(t, realGit, repoRoot, worktreePath))
+	assert.True(t, branchExists(t, realGit, repoRoot, branch))
+	content, readErr := os.ReadFile(logPath)
+	if readErr != nil {
+		require.True(t, os.IsNotExist(readErr),
+			"the `branch -D` shim log must not exist — no deletion may run on this path")
+		return
+	}
+	assert.Empty(t, string(content),
+		"no `branch -D` may run on the determinate-absent path — the probe proved "+
+			"nothing exists to delete; logged: %s", content)
+}
+
+// TestSetup_NoRepositoryAtPathRefusesAndPreservesEnclosingBranch is the S1
+// pin: a recorded repoPath that exists but holds no .git child and is no bare
+// layout is a stat-only "absent" the old probe produced — yet `git -C` on
+// that path resolves UPWARD into the enclosing repository, so an absent
+// verdict there authorized a `branch -D` (and a `worktree add -b`) against a
+// repository af never addressed. The no-repository arm must refuse the create
+// with the ownership marker, and the enclosing repo's branch — holding a
+// unique commit — must survive untouched.
+func TestSetup_NoRepositoryAtPathRefusesAndPreservesEnclosingBranch(t *testing.T) {
+	const branch = "af-probe/enclosing"
+	repoRoot, unique, realGit := repoWithBranchHoldingAUniqueCommit(t, branch)
+	sub := filepath.Join(repoRoot, "sub")
+	require.NoError(t, os.MkdirAll(sub, 0o755),
+		"the recorded path must exist as a plain directory inside the enclosing repo")
+	worktreePath := filepath.Join(t.TempDir(), "wt")
+
+	gw, err := NewGitWorktreeFromStorage(sub, worktreePath, "probe-subdir", branch, "", false, false)
+	require.NoError(t, err)
+
+	setupErr := runBounded(t, 60*time.Second, "Setup", gw.Setup)
+	require.Error(t, setupErr,
+		"a recorded path git cannot call a repository must refuse the create — `git -C` "+
+			"on it discovers the enclosing repository, whose branch is not af's to touch")
+	assert.ErrorIs(t, setupErr, ErrSetupRemovalOwnershipUnproven,
+		"a pre-mutation refusal must carry the ownership marker")
+	assert.Equal(t, unique, gitOut(t, realGit, repoRoot, "rev-parse", branch),
+		"the enclosing repository's branch must survive — a stat-only absent verdict "+
+			"must never authorize `git -C` operations that resolve to the enclosing repo")
+	assert.False(t, worktreeRegistered(t, realGit, repoRoot, worktreePath))
+}
+
+// TestSetup_SeparateGitDirResolvedRootRefusesAndPreservesEnclosingBranch pins
+// the S1 reach the reviewer verified: ResolveMainRepoRoot on a linked
+// worktree of a --separate-git-dir repository returns the directory holding
+// the gitdir — a root with no .git child and no bare layout whose `git -C`
+// commands discover whatever repository encloses it. The create must refuse,
+// not delete the enclosing repository's same-named branch.
+func TestSetup_SeparateGitDirResolvedRootRefusesAndPreservesEnclosingBranch(t *testing.T) {
+	const branch = "af-probe/sgd-enclosing"
+	repoRoot, unique, realGit := repoWithBranchHoldingAUniqueCommit(t, branch)
+
+	// A --separate-git-dir project nested inside the enclosing repository:
+	// the linked worktree's ResolveMainRepoRoot lands on the gitdir's parent,
+	// which carries no .git of its own.
+	sgd := filepath.Join(repoRoot, "sgd")
+	gitdir := filepath.Join(sgd, "gitdir")
+	wt := filepath.Join(sgd, "wt")
+	require.NoError(t, os.MkdirAll(sgd, 0o755))
+	runGit(t, sgd, "init", "--separate-git-dir", gitdir, wt)
+	runGit(t, wt, "commit", "--allow-empty", "-m", "sgd-init")
+	linked := filepath.Join(sgd, "linked")
+	runGit(t, wt, "worktree", "add", "-b", "sgd-side", linked)
+
+	resolved, err := config.ResolveMainRepoRoot(linked)
+	require.NoError(t, err)
+	require.Equal(t, sgd, resolved,
+		"the fixture must produce the no-.git root ResolveMainRepoRoot returns for a "+
+			"--separate-git-dir linked worktree")
+	worktreePath := filepath.Join(t.TempDir(), "wt")
+	gw, err := NewGitWorktreeFromStorage(resolved, worktreePath, "probe-sgd", branch, "", false, false)
+	require.NoError(t, err)
+
+	setupErr := runBounded(t, 60*time.Second, "Setup", gw.Setup)
+	require.Error(t, setupErr,
+		"a resolved root that is not a repository must refuse the create rather than "+
+			"let `git -C` discover the enclosing repository")
+	assert.ErrorIs(t, setupErr, ErrSetupRemovalOwnershipUnproven)
+	assert.Equal(t, unique, gitOut(t, realGit, repoRoot, "rev-parse", branch),
+		"the enclosing repository's branch must survive — `git -C` on the resolved root "+
+			"would discover the enclosing repo and `branch -D` would delete it")
+	assert.False(t, worktreeRegistered(t, realGit, repoRoot, worktreePath))
+}
+
+// TestSetup_CheckoutRefSyntaxBranchNameCannotDeleteTheResolvedBranch pins the
+// @{-N} mismatch S3's removal closes: `show-ref --verify refs/heads/@{-1}`
+// reads absent (silent exit 1) while `git branch -D @{-1}` resolves the name
+// through the HEAD reflog and deletes the branch it names — a DIFFERENT ref
+// than the probe answered about, carrying a unique commit. With no ref
+// deletion on the absent path, `worktree add -b` resolves the same name to
+// an existing branch and refuses it, so the resolved branch survives intact.
+func TestSetup_CheckoutRefSyntaxBranchNameCannotDeleteTheResolvedBranch(t *testing.T) {
+	const branch = "user-work"
+	repoRoot, unique, realGit := repoWithBranchHoldingAUniqueCommit(t, branch)
+	// The fixture leaves the default branch checked out after user-work, so
+	// `@{-1}` resolves to user-work through the HEAD reflog.
+	worktreePath := filepath.Join(t.TempDir(), "wt")
+
+	gw, err := NewGitWorktreeFromStorage(repoRoot, worktreePath, "probe-atdash", "@{-1}", "", false, false)
+	require.NoError(t, err)
+
+	setupErr := runBounded(t, 60*time.Second, "Setup", gw.Setup)
+	require.Error(t, setupErr,
+		"a create whose branch name is reflog syntax must be refused — `worktree add -b` "+
+			"resolves @{-1} to an existing branch it cannot clobber")
+	assert.False(t, gw.BranchCreatedByUs(),
+		"a resolved branch af did not create must not be marked af-created")
+	assert.Equal(t, unique, gitOut(t, realGit, repoRoot, "rev-parse", branch),
+		"the branch @{-1} resolves to must survive — `branch -D @{-1}` deleted it while "+
+			"`show-ref` answered absent, the mismatch the no-deletion path closes")
+	assert.False(t, worktreeRegistered(t, realGit, repoRoot, worktreePath),
+		"the refused create must not leave a registered worktree")
 }

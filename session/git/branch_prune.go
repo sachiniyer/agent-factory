@@ -20,10 +20,13 @@ import (
 // record that is its only durable pointer to the branch, so callers must treat
 // the error as "leave the branch and its record alone".
 //
-// Determinate absence covers three observations:
+// Determinate absence covers three observations, the last two of which reach
+// this wrapper through errNoRepository and are collapsed back to absent
+// because a caller that only gates a deletion has nothing to delete where
+// git sees no repository:
 //
-//   - empty arguments name no branch to act on;
-//   - the repo root does not exist — no repo, no local branch;
+//   - an empty BRANCH names no branch to act on;
+//   - the repo root is empty or does not exist — no repo, no local branch;
 //   - the root exists but has no .git AND is not a bare metadata layout — the
 //     repo was deleted out from under the record, taking its refs with it. A
 //     BARE repository legitimately carries no .git child (its metadata — HEAD,
@@ -37,10 +40,13 @@ import (
 //
 // Both filesystem observations are DIRECT, the same rule repoRegistersNothing
 // applies for worktrees (#2110): "git errored, so there must be no repo" is
-// exactly the inference this function exists to remove. Settling the de-git'd
-// case here also keeps `git -C` from discovering an ENCLOSING repo upward of the
-// recorded root and answering — or worse, letting the caller's `git branch
-// -D` act — on a same-named branch AF never created.
+// exactly the inference this function exists to remove. And because they are
+// filesystem answers rather than git's, they report through errNoRepository:
+// delete-gating callers collapse them to the absent verdict above, while a
+// caller that next runs `git -C repoRoot` must refuse — `git -C` on a
+// non-repository path discovers an ENCLOSING repo upward of the recorded
+// root, answering — or worse, letting `git branch -D` act — on a same-named
+// branch AF never addressed (#8037 review, S1).
 //
 // Everything else is probed with `git show-ref --verify --quiet`, whose exit
 // surface git keeps MOSTLY distinct: exit 0 is "exists", a silent exit 1 is
@@ -64,6 +70,13 @@ import (
 // reuses to keep its `git branch -D` pinned to the same repo the probe verified.
 func LocalBranchExists(repoRoot, branch string) (bool, error) {
 	exists, _, err := localBranchExists(repoRoot, branch, os.Environ())
+	if errors.Is(err, errNoRepository) {
+		// This caller's only follow-through on "absent" is to skip a
+		// deletion — a root git cannot see has nothing to delete, so the
+		// stat-verdict collapses to the documented determinate absence. The
+		// setup path instead refuses it: see errNoRepository.
+		return false, nil
+	}
 	return exists, err
 }
 
@@ -93,10 +106,30 @@ func LocalBranchExists(repoRoot, branch string) (bool, error) {
 // os.Stat does: a root may be a symlink, as macOS /tmp is, and .git may be a
 // symlink or a gitfile) and the loose-ref check through BoundedLstat. A stat
 // that hits its deadline is UNKNOWN and returns ErrBranchDeletionTimedOut, the
-// same class a stalled git gets; only ENOENT is determinate absence.
+// same class a stalled git gets; ENOENT arms return errNoRepository — the
+// stat-verified "no repository here" verdict described there, never git's
+// own answer.
+//
+// errNoRepository marks the verdicts where git itself answered NOTHING about
+// the root: it does not exist, or it exists with no .git child and no bare
+// layout. Both are reported by filesystem observation, not by git — and that
+// distinction decides what a caller may do with them. A caller that only
+// gates a deletion it then never runs on the absent answer (the reset/prune
+// paths) may collapse it to absent: a root git cannot see has nothing to
+// delete. A caller whose follow-through runs `git -C repoRoot` (the worktree
+// setup path) must read it as a refusal, never an absence: `git -C` on a
+// non-repository path resolves UPWARD into an enclosing repository, so an
+// absent verdict there would authorize git commands against a repository af
+// never addressed — including `git branch -D` of a same-named branch it
+// holds (#8037 review, S1).
+var errNoRepository = errors.New("no repository exists at that root")
+
 func localBranchExists(repoRoot, branch string, environ []string) (exists, bare bool, err error) {
-	if repoRoot == "" || branch == "" {
+	if branch == "" {
 		return false, false, nil
+	}
+	if repoRoot == "" {
+		return false, false, fmt.Errorf("%w: the recorded repository root is empty", errNoRepository)
 	}
 	// Resolve a relative repoRoot against the daemon's launch cwd BEFORE the
 	// filesystem probes below — the same resolution every git runner in this
@@ -114,7 +147,7 @@ func localBranchExists(repoRoot, branch string, environ []string) (exists, bare 
 	}
 	if _, err := BoundedStat(repoRoot); err != nil {
 		if os.IsNotExist(err) {
-			return false, false, nil
+			return false, false, fmt.Errorf("%w: %s does not exist", errNoRepository, repoRoot)
 		}
 		return false, false, branchProbeStall(fmt.Errorf("stat repo %s: %w", repoRoot, err))
 	}
@@ -146,7 +179,8 @@ func localBranchExists(repoRoot, branch string, environ []string) (exists, bare 
 			return false, false, branchProbeStall(fmt.Errorf("inspect bare layout of %s: %w", repoRoot, err))
 		}
 		if !isBare {
-			return false, false, nil
+			return false, false, fmt.Errorf("%w: %s has no .git child and is not a bare repository layout",
+				errNoRepository, repoRoot)
 		}
 		// Bare origin: refs live at the root; fall through to show-ref.
 		bare = true
@@ -266,6 +300,12 @@ func DeleteLocalBranch(repoRoot, branch string) (bool, error) {
 	// ref survives. The probe already established the repo's layout; preserve
 	// that identity for the deletion.
 	exists, bare, err := localBranchExists(repoRoot, branch, os.Environ())
+	if errors.Is(err, errNoRepository) {
+		// Same collapse as LocalBranchExists: the deletion this gates only
+		// runs on a verified exists, so a root git cannot see is the
+		// documented "nothing left to prune", not an error.
+		exists, bare, err = false, false, nil
+	}
 	if err != nil {
 		return false, fmt.Errorf("cannot establish whether branch %s exists in %s: %w", branch, repoRoot, err)
 	}

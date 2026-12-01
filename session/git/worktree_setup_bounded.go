@@ -4,10 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/sachiniyer/agent-factory/internal/shellsuggest"
-	"github.com/sachiniyer/agent-factory/log"
 )
 
 // Bounding the SETUP path's speculative worktree cleanup (#3424).
@@ -68,16 +66,16 @@ var ErrWorktreeSetupStalled = errors.New("worktree setup cleanup timed out")
 // and a path that stays blocked surfaces loudly via the `worktree add` that
 // follows (#802 audit).
 //
-// The prune has to happen BEFORE the add, and before any `branch -D`, for two
-// separate reasons:
-//   - If the worktree directory was deleted externally (rm -rf, disk cleanup),
-//     git still tracks it internally and `worktree add <same-path>` fails with
-//     "missing but already registered worktree". Recent git clears that
-//     registration on the `worktree remove -f` above, but older git errors ("is
-//     not a working tree") and leaves it behind; pruning recovers either way.
-//   - If that remove failed for another reason (corrupted .git pointer), git
-//     still tracks the worktree, so `branch -D` fails with "branch is checked
-//     out" and leaves an orphaned branch blocking `worktree add -b`.
+// The prune has to happen BEFORE the add: if the worktree directory was
+// deleted externally (rm -rf, disk cleanup), git still tracks it internally
+// and `worktree add <same-path>` fails with "missing but already registered
+// worktree". Recent git clears that registration on the `worktree remove -f`
+// above, but older git errors ("is not a working tree") and leaves it
+// behind; pruning recovers either way. A registration that survives both —
+// corrupted .git pointer, a worktree checked out on a stale branch — then
+// blocks `worktree add -b` itself, which is the correct refusal: nothing on
+// this path deletes a ref anymore, so a branch git still holds is git's
+// problem to report, not af's to remove.
 //
 // Returns a non-nil error when ownership cannot be established or a command
 // trips its deadline; the caller must abort rather than continue into `worktree
@@ -123,8 +121,8 @@ func (g *GitWorktree) setupCleanupGit(what string, args ...string) error {
 // setupCleanupStalled turns a tripped deadline on a bounded setup-path cleanup
 // command into the abort: it latches the stall on the workspace first, then
 // returns the actionable ErrWorktreeSetupStalled error. Factored out of
-// setupCleanupGit so deleteStaleSetupBranch — which classifies its non-deadline
-// failures itself (#8037) — reaches the identical deadline path.
+// setupCleanupGit so every bounded cleanup command shares one latch-and-abort
+// path (#8037).
 func (g *GitWorktree) setupCleanupStalled(what string, err error) error {
 	// LATCH THE STALL ON THE WORKSPACE, and do it before anything can return.
 	// Bounding this command without latching leaves the create path strictly
@@ -152,17 +150,17 @@ func (g *GitWorktree) setupCleanupStalled(what string, err error) error {
 	// restart, which is recoverable, where a wedged os.RemoveAll is not.
 	//
 	// Latching on ANY of these commands' deadlines, not just the remove's, is the
-	// same rule teardown's chokepoint applies (cleanupRun.git): a stalled prune or
-	// branch delete equally means this workspace's filesystem is not answering,
-	// and an unbounded recursive delete against it is equally unkillable.
+	// same rule teardown's chokepoint applies (cleanupRun.git): a stalled prune
+	// equally means this workspace's filesystem is not answering, and an
+	// unbounded recursive delete against it is equally unkillable.
 	g.markCleanupStalled()
 	// The message states only what is KNOWN. "Setup added no worktree" is always
 	// true — `worktree add` comes after every one of these steps and the abort is
 	// what stops it. What the killed step itself finished is NOT knowable: a
-	// SIGKILLed `worktree remove` deregisters before it stalls, and a SIGKILLed
-	// `branch -D` may have taken the ref with it. Claiming otherwise would make
-	// this a bounded failure that lies about what it committed, which is worse
-	// than the hang it replaces (the #3233-#3237 outcome-contract rule).
+	// SIGKILLed `worktree remove` deregisters before it stalls. Claiming
+	// otherwise would make this a bounded failure that lies about what it
+	// committed, which is worse than the hang it replaces (the #3233-#3237
+	// outcome-contract rule).
 	// The suggested command is quoted with shellsuggest, which is the quoter for
 	// commands af PRINTS for a human to paste. Interpolating the path raw made the
 	// suggestion silently WRONG for any repository whose path contains a space:
@@ -185,60 +183,24 @@ func (g *GitWorktree) setupCleanupStalled(what string, err error) error {
 // scoped environment the rest of the setup path's git commands use —
 // gitCommandEnvironment, which pins af's own GIT_CONFIG_GLOBAL and drops an
 // image's unclaimed config routes. Setup routes on it — reuse only on a
-// verified exists, create only on a verified absent — and
-// deleteStaleSetupBranch re-runs it to classify a failed delete, so an
-// image's own global or system git config can neither change the answer nor
-// make the probe fail where the rest of setup succeeds (#8037; routing the
-// probe through the os.Environ() base instead was the #8045 regression).
+// verified exists, create only on a verified absent — so an image's own
+// global or system git config can neither change the answer nor make the
+// probe fail where the rest of setup succeeds (#8037; routing the probe
+// through the os.Environ() base instead was the #8045 regression).
+//
+// The probe's STAT-verdict arms are refused outright (errNoRepository): a
+// root with no repository git can see is not an absence git reported — and
+// `git -C` on it would resolve UPWARD into an enclosing repository, letting
+// the create's own git commands act on a repo af never addressed (#8037
+// review, S1). Setup may create only on an absence git itself confirmed for
+// this root: silent exit 1 plus the loose-ref check, below.
 func (g *GitWorktree) setupBranchExists() (bool, error) {
 	exists, _, err := localBranchExists(g.repoPath, g.branchName, g.gitCommandEnvironment())
+	if errors.Is(err, errNoRepository) {
+		return false, fmt.Errorf("cannot create against %s — there is verifiably no repository "+
+			"at that root, and `git -C` there would resolve upward into an enclosing "+
+			"repository af never addressed; refusing to operate on a root git cannot see: %w",
+			g.repoPath, err)
+	}
 	return exists, err
-}
-
-// deleteStaleSetupBranch removes a leftover branch of our own name before
-// `worktree add -b` recreates it, bounded by localGitTimeout for the same reason
-// as the worktree remove above (#3424) — and it is the same class of call
-// teardown already bounds and gates as destructive (#1917 round 8).
-//
-// Setup reaches it only after a DETERMINATE-absent verdict for this branch
-// (#8037), so a missing branch is not just the common case but the expected
-// one: the delete is a no-op for it. Its remaining outcomes are therefore no
-// longer silently discarded:
-//
-//   - a SUCCESSFUL delete means a same-named branch materialized after the
-//     probe — the only way this step can still touch a real ref — so the
-//     deleted ref and the tip git reports are logged rather than allowed to
-//     vanish unremarked;
-//   - a NON-DEADLINE failure is classified by re-running the determinate
-//     probe rather than discarded: still-verified-absent is the expected
-//     "nothing to delete" (logged, not fatal); a branch that exists could not
-//     be deleted and may hold commits — the create fails rather than
-//     discovering it as a bare "already exists" at `worktree add -b`; an
-//     indeterminate re-probe fails closed the same way;
-//   - a tripped deadline keeps the #3424 contract: latch the stall on the
-//     workspace and abort the create.
-func (g *GitWorktree) deleteStaleSetupBranch() error {
-	output, err := g.runGitLocalCommand(g.repoPath, "branch", "-D", g.branchName)
-	if err == nil {
-		if deleted := strings.TrimSpace(output); deleted != "" {
-			log.WarningLog.Printf("setup: %s in %s — the branch appeared after its absence was verified; "+
-				"any commits only it held are now unreachable", deleted, g.repoPath)
-		}
-		return nil
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return g.setupCleanupStalled("delete a leftover branch named "+g.branchName, err)
-	}
-	exists, probeErr := g.setupBranchExists()
-	if probeErr != nil {
-		return fmt.Errorf("cannot determine whether branch %s exists in %s after its cleanup delete failed: %w",
-			g.branchName, g.repoPath, probeErr)
-	}
-	if exists {
-		return fmt.Errorf("cannot delete leftover branch %s in %s — it exists and may hold commits af did not "+
-			"create; refusing to destroy it: %w", g.branchName, g.repoPath, err)
-	}
-	log.InfoLog.Printf("setup: no leftover branch named %s to delete in %s (expected after a verified "+
-		"absence; the delete reported: %v)", g.branchName, g.repoPath, err)
-	return nil
 }
