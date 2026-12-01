@@ -1045,12 +1045,13 @@ const withRecord = (fixture, body) => (route, args = []) =>
 // would refuse it — a durability write on the exhausted pool cannot pass.
 async function runRateLimitedSweep({ probeFor, failing = {}, transient = {},
   fixture = outageScanFixture, graphql = {}, throwing, realMessage, advanceClock = true,
-  jitter = () => 0, finishMarginMs, cadenceMs }) {
+  jitter = () => 0, finishMarginMs, cadenceMs, clockAdvanceOn }) {
   const clock = fakeRateLimitClock('2026-11-29T04:26:00.000Z');
   const deadline = Date.parse('2026-11-29T04:26:00.000Z') + (cadenceMs ?? 3600000) - (finishMarginMs ?? 2700000);
   const sleeps = [];
   let probes = 0;
   let lastProbe;
+  let bumped = !clockAdvanceOn;
   const left = new Map(Object.entries(failing));
   const tleft = new Map(Object.entries(transient));
   const graphqlWrites = [];
@@ -1058,6 +1059,12 @@ async function runRateLimitedSweep({ probeFor, failing = {}, transient = {},
   // or REST --method PATCH) and the final record write.
   const writeCalls = [];
   const { calls, writes, execFileSync } = fakeGh((route, args, input) => {
+    // Simulates a scan that consumed real wall time — the one-time bump makes
+    // the first matching route cost clockAdvanceOn.ms of clock.
+    if (!bumped && route.includes(clockAdvanceOn.part)) {
+      bumped = true;
+      clock.advance(clockAdvanceOn.ms);
+    }
     if (route === 'rate_limit') {
       probes += 1;
       const answer = probeFor(clock);
@@ -1514,6 +1521,25 @@ test('#7967: the fixed retries themselves stop at the deadline', async () => {
   assert.equal(probes, 0, 'the give-up never reached the rate-limit probe arm');
   assert.deepEqual(sleeps, [60000, 60000]);
   assert.match(writes[0], /incomplete/i);
+});
+
+test('#7967: the final write keeps a retry window inside the finish margin', async () => {
+  // The scan cost 35 minutes of clock — past the 04:41 scan deadline but
+  // inside the finish margin. A transient 502 on the record PATCH must
+  // still retry (master's behaviour): the write's bound is the next fire,
+  // not the scan deadline.
+  const { calls, writes, sleeps, writeCalls } = await runRateLimitedSweep({
+    fixture: withRecord(outageScanFixture),
+    transient: { '/issues/comments': 1 },
+    clockAdvanceOn: { part: '/pulls?', ms: 35 * 60000 },
+    probeFor: () => { throw new Error('the probe must not run'); },
+  });
+  assert.equal(writeCalls.length, 2,
+    'the PATCH retries once inside the margin and lands');
+  assert.equal(writeCalls.filter(w => w.kind === 'rest').length, 2);
+  assert.equal(writes.length, 1, 'the retried write is the only body recorded');
+  assert.doesNotMatch(writes[0], /incomplete/i);
+  assert.deepEqual(sleeps, [2000], 'the retry took the transport schedule, inside the margin');
 });
 
 test('#7967: a dry-run preview never performs the pre-wait write — no wait, no mutation', async () => {

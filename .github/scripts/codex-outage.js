@@ -605,13 +605,18 @@ function createGhApi({ execFileSync, sleep = delay, delays = GH_API_RETRY_DELAYS
     return JSON.parse(output);
   };
   // The run deadline, fixed at sweep start (main constructs this helper as
-  // the run begins): start + cadence − finish margin. Every sleep this run
-  // takes — a reset wait, a bounded retry, an honored Retry-After — must end
-  // before it, so waiting can never carry the run's tail into the next
-  // hourly fire's own scan-and-write (#7967 W1). Each distinct reset
-  // instant is also waited at most once — a re-refused retry after a wait
-  // gives up rather than waiting the same window out twice.
-  const deadlineMs = now() + cadenceMs - finishMarginMs;
+  // the run begins): start + cadence − finish margin. Every scan-phase
+  // sleep — a reset wait, a bounded retry, an honored Retry-After — must
+  // end before it, so waiting can never carry the run's tail into the next
+  // hourly fire's own scan-and-write (#7967 W1). The final record write is
+  // the one exception: its retries are what the finish margin was reserved
+  // for, so they may spend it — bounded by the next fire itself rather than
+  // by the scan deadline a typical 30–40-minute scan has already passed.
+  // Each distinct reset instant is also waited at most once — a re-refused
+  // retry after a wait gives up rather than waiting the same window out
+  // twice.
+  const scanDeadlineMs = now() + cadenceMs - finishMarginMs;
+  const writeDeadlineMs = now() + cadenceMs;
   const waitedResets = new Set();
   const api = async (route, options = {}) => {
     if (options.method && process.argv.includes('--dry-run')) {
@@ -638,7 +643,8 @@ function createGhApi({ execFileSync, sleep = delay, delays = GH_API_RETRY_DELAYS
         if (isGhRateLimit(error) && attempt >= delays.length) {
           const reset = readRateLimitReset(execFileSync, now, options.query ? 'graphql' : 'core');
           const waitMs = reset ? reset.waitMs + jitter() : 0;
-          if (waitMs > 0 && waitMs <= Math.min(rateLimitResetBoundMs, deadlineMs - now())
+          const headroomMs = (options.method ? writeDeadlineMs : scanDeadlineMs) - now();
+          if (waitMs > 0 && waitMs <= Math.min(rateLimitResetBoundMs, headroomMs)
               && !waitedResets.has(reset.resetAt)) {
             let durable = false;
             try {
@@ -667,11 +673,12 @@ function createGhApi({ execFileSync, sleep = delay, delays = GH_API_RETRY_DELAYS
         const waitMs = isGhRateLimit(error)
           ? Math.max(delays[attempt], GH_API_RATE_LIMIT_MIN_DELAY_MS, ghRetryAfterMs(error))
           : delays[attempt];
-        // Every sleep counts against the run deadline: a retry that would
-        // cross it gives up now so the run's tail stays inside the cadence.
-        if (waitMs > deadlineMs - now()) {
+        // Every sleep counts against the run deadline — the scan deadline
+        // for reads, the next fire for the final write's own retries.
+        const retryDeadlineMs = options.method ? writeDeadlineMs : scanDeadlineMs;
+        if (waitMs > retryDeadlineMs - now()) {
           log(`codex-outage: gh api ${options.query ? 'graphql' : route} — ` +
-            `the ${waitMs}ms retry would cross the run deadline ${new Date(deadlineMs).toISOString()}; giving up`);
+            `the ${waitMs}ms retry would cross the run deadline ${new Date(retryDeadlineMs).toISOString()}; giving up`);
           throw error;
         }
         const detail = String(error?.stderr || error?.message || error).trim().split('\n').pop().slice(0, 200);

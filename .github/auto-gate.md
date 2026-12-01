@@ -958,10 +958,14 @@ than degrading the run. The hard bound is a deadline fixed at sweep
 start: start + the hourly cadence − a 45-minute finish margin chosen
 because observed scans run 30–40 minutes and a wait admitted early could
 still have nearly the whole scan ahead of it, leaving the tail for the
-rest of the scan and the final write. Every sleep counts against the
-deadline — reset waits, the fixed retries, and any honored retry delay —
-and a sleep that would cross it does not start: the sweep gives up
-there, exactly as it does after the bounded retries run out. One wait
+rest of the scan and the final write. Every scan-phase sleep counts against
+the deadline — reset waits, the fixed retries, and any honored retry
+delay — and a sleep that would cross it does not start: the sweep gives
+up there, exactly as it does after the bounded retries run out. The one
+exception is the final record write itself: its retries are what the
+finish margin was reserved for, so they may spend it, bounded by the
+next fire — a typical 30–40-minute scan has already passed the scan
+deadline when the write runs. One wait
 may also run at most 10 minutes, each reset instant is waited at most
 once, and the retried call lands a 10-second margin plus a small jitter
 past the reset second with a fresh call's retry schedule — bounds that
