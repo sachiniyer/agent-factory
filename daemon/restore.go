@@ -395,7 +395,7 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 		}
 		m.info().Printf("restore of %q: its startup state was unproven, but the recorded binding answers as alive — resolving the marker and clearing the recorded death", title)
 		instance.ResolveStartupState()
-		if err := instance.Transition(session.ObserveLiveness(session.LiveRunning)); err != nil || instance.GetLiveness() != session.LiveRunning {
+		if err := instance.Transition(session.ObserveLiveness(session.LiveRunning)); err != nil || instance.GetLiveness() == session.LiveLost {
 			// The transition was refused or coerced back to LiveLost — the
 			// latter is what rebuildTeardownPending does silently, returning a
 			// nil error the discarded _ = previously swallowed. Keep the row
@@ -404,6 +404,16 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 			// The LiveDead -> LiveLost normalization below re-checks its
 			// post-transition liveness the same way; the heal must not be the
 			// one edge that trusts a discarded transition's nil error.
+			//
+			// Gate on the UNSAFE outcome — liveness held at LiveLost by the
+			// rebuild-teardown coercion — rather than requiring the transient
+			// LiveRunning value: a status poll that runs after this transition
+			// can legitimately advance the now-pollable session to LiveReady
+			// or LiveLimitReached before the GetLiveness re-check, and the heal
+			// path raises no instance operation fence, so that poll is admitted.
+			// Requiring LiveRunning would false-refuse a healthy row with no
+			// teardown pending; LiveLost is the one outcome the coercion
+			// produces and the one a false success hides behind.
 			return "", fmt.Errorf(
 				"session %q answered alive but a pending worktree-rebuild teardown holds it Lost; inspect its workspace before removing it",
 				title)
