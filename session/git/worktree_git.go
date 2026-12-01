@@ -225,7 +225,16 @@ func (g *GitWorktree) runGitCommandContextWithEnvironment(
 	// hand-edited or externally-authored relative path in storage — which now
 	// resolves against the launch cwd rather than the post-chdir AF home.
 	if filepath.IsAbs(path) {
-		if info, err := os.Stat(path); err == nil && info.IsDir() {
+		// BoundedStat, not os.Stat: this runner exists to bound filesystem
+		// access, and a plain Stat on a stalled FUSE/NFS root would wedge the
+		// call before the context-controlled git process ever starts. BoundedStat
+		// (rather than BoundedLstat) follows a final symlink as os.Stat did, so a
+		// repo root that is itself a symlink (macOS /tmp -> /private/tmp) still
+		// reads as a directory and gets cmd.Dir — matching worktreeGitEnvironment's
+		// BoundedStat on <repoRoot>/.git for the same symlink reason. A timed-out
+		// stat fails closed: cmd.Dir stays unset, exactly as a gone path already
+		// does, so the repo-gone classifier still sees git's *exec.ExitError.
+		if info, err := BoundedStat(path); err == nil && info.IsDir() {
 			cmd.Dir = path
 		}
 	}
