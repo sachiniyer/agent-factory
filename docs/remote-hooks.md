@@ -332,7 +332,29 @@ WORKDIR="$HOME/.af-hook/$NAME"          # or provision a pod / VM / sandbox here
 rm -rf "$WORKDIR"; mkdir -p "$WORKDIR"
 git clone -q "$REPO" "$WORKDIR/workspace"
 if [ -n "$BRANCH" ]; then               # restore: bring the archived branch back
-  git -C "$WORKDIR/workspace" fetch -q origin "$BRANCH:$BRANCH"
+  # Mirror the built-in ssh/docker/provision_cmd fetchRestoreBranch. The fresh
+  # clone has the origin's default branch checked out, and git refuses to fetch
+  # into a branch that is checked out, so when HEAD is born we detach it first.
+  # Without this, restoring a branch whose name equals the default (e.g. an
+  # operator who set branch_prefix="" on a session titled "main") fails with
+  # exit 128. An empty origin whose HEAD is unborn (no commits yet) can't be
+  # detached — `checkout --detach` exits 128 with "You are on a branch yet to
+  # be born" — so that arm uses --update-head-ok to admit the fetch into the
+  # unborn branch, and only detaches + resets if the fetch "borns" HEAD (the
+  # restore branch is the one HEAD was unborn on); a fetch onto a different
+  # branch leaves HEAD unborn and needs no cleanup, keeping the restored
+  # branch free for the agent-server's later `git worktree add`.
+  WS="$WORKDIR/workspace"
+  if git -C "$WS" rev-parse -q --verify HEAD >/dev/null; then
+    git -C "$WS" checkout -q --detach
+    git -C "$WS" fetch -q origin "$BRANCH:$BRANCH"
+  else
+    git -C "$WS" fetch -q --update-head-ok origin "$BRANCH:$BRANCH"
+    if git -C "$WS" rev-parse -q --verify HEAD >/dev/null; then
+      git -C "$WS" checkout -q --detach
+      git -C "$WS" reset -q --hard
+    fi
+  fi
 fi
 
 # Start the agent-server; capture its startup banner (one JSON line on stdout).
