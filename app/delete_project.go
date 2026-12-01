@@ -276,14 +276,18 @@ func (m *home) handleProjectDeleted(msg projectDeletedMsg) (tea.Model, tea.Cmd) 
 		sp.ResetTasks(nil)
 		// ResetTasks clears the backing list but leaves a held create/edit
 		// form's `creating` and `hasFocus` set; the form captured its editPath
-		// at EnterCreateMode time (from m.repoRoot), so a draft submitted
-		// AFTER the rescope clears m.repoID would persist a task pinned to
-		// the deleted project's path and its scheduler entry could recreate
-		// sessions for it. SetFocus(false) cancels the form (clears creating/
-		// editing/pendingCreate/pendingTrigger), matching the intent the
-		// comment above already claims. The hooks overlay's save target is
+		// at EnterCreateMode time — the active project's repo root in remote
+		// mode (seeded via SetCreateDefaultPath from m.repoRoot, itself sourced
+		// from the daemon's registry), this machine's cwd locally — so a draft
+		// submitted AFTER the rescope clears m.repoID would persist a task
+		// pinned to the deleted project's path and its scheduler entry could
+		// recreate sessions for it. Drop the seed too (it named the deleted
+		// project's root), then SetFocus(false) cancels the form (clears
+		// creating/editing/pendingCreate/pendingTrigger), matching the intent
+		// the comment above already claims. The hooks overlay's save target is
 		// m.repoRoot — already empty here — so a held hook add/edit would
 		// either error or land in the wrong place; close it the same way.
+		sp.SetCreateDefaultPath(m.repoRoot) // "" here, as above
 		sp.SetFocus(false)
 		m.hooksPane.SetFocus(false)
 		// State overlays scoped to the deleted project (stateTasks/stateHooks)

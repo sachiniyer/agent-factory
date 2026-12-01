@@ -13,6 +13,25 @@ import (
 // app layer drives. Split out of task_pane.go to keep that file under the
 // file-length limit (#1145); the rendering and key-handling code stays there.
 
+// SetCreateDefaultPath seeds the create form's default project path with the
+// active project's repo root. In remote mode that root is a daemon-host path
+// (sourced from the daemon's registry via m.repoRoot), which prefills a
+// usually-valid checkout instead of the local cwd — the wrong host's path,
+// which the daemon would reject or, worse, silently rebind (#924's local-cwd
+// fallback was never revisited when remote mode landed). Locally the seed is
+// stored for symmetry but unused: EnterCreateMode falls back to os.Getwd()
+// there, as it always has.
+//
+// The remembered create path (s.createPath) is dropped, so a project switch
+// re-derives the default from the INCOMING project rather than carrying the
+// outgoing project's path forward — including a stale prefill a cancelled
+// create left behind. A held create form's own editPath is NOT touched: the
+// rescope's SetFocus(false) is the cancel that closes it.
+func (s *TaskPane) SetCreateDefaultPath(path string) {
+	s.createDefaultPath = path
+	s.createPath = ""
+}
+
 // SetTasks reconciles the pane with a freshly loaded task list, so a reload can
 // run at any time without costing the user their work (#4487). A row the user
 // has not touched takes the loaded record. What the user is holding survives:

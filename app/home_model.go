@@ -734,6 +734,13 @@ func newHome(ctx context.Context, program, configuredDefault string, repo *confi
 		return inst != nil && inst == proj.Naming() && h.namingTitleRejected.Load()
 	})
 	h.wireZoneRegistry()
+	// Seed the create form's default project path from the active project's
+	// repo root. In remote mode (W9.7) m.repoRoot is a daemon-host path from
+	// the daemon's registry, which is the prefill the create form needs — the
+	// local cwd would be the wrong machine's path (ui/task_path_target.go).
+	// Registry mode (no active project, repoRoot == "") leaves the seed empty,
+	// so a remote create form opens empty rather than with a wrong-host path.
+	h.automations.TaskPane().SetCreateDefaultPath(repoRoot)
 	// No panes are open at startup: the focus ring is tree → automations →
 	// projects until the first pane opens (relayout rebuilds the ring's pane
 	// entries thereafter; the first instance selection auto-opens its pane).

@@ -118,11 +118,17 @@ type TaskPane struct {
 	formScroll int
 
 	// Create mode
-	creating         bool
-	createPath       string
-	pendingCreate    bool
-	pendingTrigger   bool
-	pendingTriggerID string
+	creating   bool
+	createPath string
+	// createDefaultPath is the daemon-host project root the app layer seeds so a
+	// remote create form is prefilled with a path on the DAEMON'S host rather
+	// than the local cwd (ui/task_path_target.go). Set from m.repoRoot — which
+	// in remote mode comes from the daemon's registry, never from a local git
+	// probe — on startup and project switch, and cleared on a rescope.
+	createDefaultPath string
+	pendingCreate     bool
+	pendingTrigger    bool
+	pendingTriggerID  string
 
 	width, height int
 	dirty         bool
@@ -290,13 +296,26 @@ func (s *TaskPane) initForm(tsk *task.Task, defaultPath string) {
 }
 
 // EnterCreateMode initializes empty edit fields for creating a new task. An
-// empty defaultPath (e.g. the in-pane "n" handler before any explicit create
-// entry set s.createPath) falls back to the current working directory so the
-// path field is prefilled with a sensible, usually-valid value rather than an
-// empty string the #924 path validation would immediately reject.
+// empty defaultPath (e.g. the in-pane "n" handler on a fresh pane, or after a
+// project switch dropped the remembered path) is seeded so the prefill never
+// names a checkout on the wrong host.
+//
+// Remotely (--daemon-url / W9.7) every project path names a checkout on the
+// DAEMON'S host, so this machine's cwd is the wrong machine's path and must
+// not be the prefill: the default comes from s.createDefaultPath (the active
+// project's repo root, set by the app from m.repoRoot, itself sourced from
+// the daemon's registry). An empty seed leaves the field empty for the user
+// to type a daemon-side checkout explicitly rather than silently binding the
+// task to a directory that does not exist on the daemon, or — when the same
+// path exists on both hosts — to a different directory there.
+//
+// Locally the #924 rationale stands: the cwd is a usually-valid prefill the
+// save-time path validation would otherwise reject as empty.
 func (s *TaskPane) EnterCreateMode(defaultPath string) {
 	if defaultPath == "" {
-		if cwd, err := os.Getwd(); err == nil {
+		if isRemoteTaskTarget() {
+			defaultPath = s.createDefaultPath
+		} else if cwd, err := os.Getwd(); err == nil {
 			defaultPath = cwd
 		}
 	}

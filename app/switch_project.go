@@ -984,6 +984,10 @@ func (m *home) commitProjectSwitch(repo *config.RepoContext, data []session.Inst
 		// list must not follow the user into this one.
 		m.automations.TaskPane().ResetTasks(tasks)
 	}
+	// Re-seed the create form's default path from the incoming project's repo
+	// root (a daemon-host path remotely); SetCreateDefaultPath also drops the
+	// remembered createPath so the outgoing project's prefill cannot follow.
+	m.automations.TaskPane().SetCreateDefaultPath(m.repoRoot)
 
 	m.restoreTUIViewStateOnLaunch()
 	// Re-derive the Projects section for the new scope so its active marker and
