@@ -326,7 +326,7 @@ func RunAgentServer(opts AgentServerOptions, stdout io.Writer) error {
 	if sdErr != nil {
 		return fmt.Errorf("agent-server: %w", sdErr)
 	}
-	if err := instance.InstallDurableRebuildTeardown(sessionDir, session.RebuildTeardownKey(opts.RepoPath, opts.Title)); err != nil {
+	if err := installAgentServerRebuildCallbacks(instance, sessionDir, opts.RepoPath, opts.Title); err != nil {
 		return fmt.Errorf("agent-server: %w", err)
 	}
 	// The swap recorder's terminal record + discard tombstone survive an
@@ -433,6 +433,27 @@ func RunAgentServer(opts AgentServerOptions, stdout io.Writer) error {
 	if err := hs.shutdownWorkspace(); err != nil {
 		log.WarningLog.Printf("agent-server: workspace teardown on shutdown: %v", err)
 	}
+	return nil
+}
+
+// installAgentServerRebuildCallbacks arms the durable callbacks a rebuilding
+// respawn requires on the in-sandbox agent-server — and states the one it
+// deliberately does NOT arm.
+//
+// The teardown obligation gets a marker file in the session dir (#5824):
+// durable state THIS process can write. The sibling durable callback — the
+// branch-ownership arm — gets an explicit nil waiver instead of an install:
+// it is a whole-row persist, and this process owns no session row — the row
+// lives in the driving daemon's store, which installs its own writer on the
+// respawn whose rebuilds reach this host. Nil keeps the pre-add arm
+// in-memory only — the same posture every create path carries, since no
+// create path installs a writer either — and it must keep firing nothing
+// rather than refusing: a refusal would break agent-server relaunch.
+func installAgentServerRebuildCallbacks(instance *session.Instance, sessionDir, repoPath, title string) error {
+	if err := instance.InstallDurableRebuildTeardown(sessionDir, session.RebuildTeardownKey(repoPath, title)); err != nil {
+		return err
+	}
+	instance.SetBranchOwnershipNotify(nil)
 	return nil
 }
 

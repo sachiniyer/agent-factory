@@ -326,6 +326,11 @@ type Instance struct {
 	// In-memory only; each daemon generation re-installs it at its
 	// recover/respawn entry points.
 	relocationSettleNotify func(*Instance) error
+	// branchOwnershipNotifyWaived records the explicit nil waiver of the
+	// durable branch-ownership writer — the headless agent-server, which owns
+	// no session row to persist. Process-local; a non-nil install clears it.
+	// See SetBranchOwnershipNotify.
+	branchOwnershipNotifyWaived bool
 	// limitResetAt is the parsed usage-limit reset time (#1146), display-only in
 	// PR2: set alongside liveness == LiveLimitReached when the pane shows a limit
 	// banner carrying a parseable reset time (zero when it carried none). Read
