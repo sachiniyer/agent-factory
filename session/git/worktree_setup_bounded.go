@@ -73,7 +73,7 @@ var ErrWorktreeSetupStalled = errors.New("worktree setup cleanup timed out")
 // above, but older git errors ("is not a working tree") and leaves it
 // behind; pruning recovers either way. A registration that survives both —
 // corrupted .git pointer, a worktree checked out on a stale branch — then
-// blocks `worktree add -b` itself, which is the correct refusal: nothing on
+// blocks the `worktree add` itself, which is the correct refusal: nothing on
 // this path deletes a ref anymore, so a branch git still holds is git's
 // problem to report, not af's to remove.
 //

@@ -128,6 +128,10 @@ func requireBoundedStallError(t *testing.T, err error, worktreePath, command str
 		"the error must name the git command that stalled")
 	assert.Contains(t, err.Error(), "stalled filesystem",
 		"the error must say WHY it stalled and what to do, not just that a context expired")
+	assert.Contains(t, err.Error(), "completed before it was killed is unknown",
+		"the error must state that the killed step's own outcome is unknown — a bounded "+
+			"failure that claims the step finished or finished nothing would lie about "+
+			"what it committed (#3233-#3237)")
 	assert.NotEqual(t, context.DeadlineExceeded.Error(), err.Error(),
 		"a bare context error is not an actionable message")
 }
