@@ -332,6 +332,12 @@ WORKDIR="$HOME/.af-hook/$NAME"          # or provision a pod / VM / sandbox here
 rm -rf "$WORKDIR"; mkdir -p "$WORKDIR"
 git clone -q "$REPO" "$WORKDIR/workspace"
 if [ -n "$BRANCH" ]; then               # restore: bring the archived branch back
+  # The fresh clone has the origin's default branch checked out, and git
+  # refuses to fetch into a branch that is checked out, so detach HEAD first.
+  # Without this, restoring a branch whose name equals the default (e.g. an
+  # operator who set branch_prefix="" on a session titled "main") fails with
+  # exit 128. The built-in ssh/docker/provision_cmd restore does the same.
+  git -C "$WORKDIR/workspace" checkout -q --detach
   git -C "$WORKDIR/workspace" fetch -q origin "$BRANCH:$BRANCH"
 fi
 
