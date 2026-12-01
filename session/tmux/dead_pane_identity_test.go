@@ -81,19 +81,47 @@ func TestDeadPaneProcesses_MarkedForeignPidBehindUnreapedRowIsAReuse(t *testing.
 	t.Run("a pid parented by another tmux server", func(t *testing.T) {
 		// The pid's markers all name this launch, but the answering server —
 		// the row's #{pid} — is not the process's parent. An unreaped pane
-		// root stays a direct child of its server until tmux reaps it, so a
-		// pid the answering server does not parent is a determinate reuse:
-		// the same-titled session's root on ANOTHER tmux server. The
-		// stranger's real parent is this test binary, never pid 1.
+		// root stays a direct child of its server until tmux reaps it —
+		// while that server still runs — so a pid a CORROBORATED live server
+		// does not parent is a determinate reuse: the same-titled session's
+		// root on ANOTHER tmux server. The stranger's real parent is this
+		// test binary, never the isolated server.
+		testguard.IsolateTmux(t)
+		prove, serverPID, sessionID, _ := isolatedDeadPaneServer(t, "af_own_identity", "gen-shared")
 		stranger := startStranger(t, markedLaunchEnv(session, "gen-shared", ownHome))
 		require.True(t, inSnapshot(t, stranger.PID), "the pid must be present in the snapshot for the not-reaped arm to fire")
 		snap, err := proctree.Snapshot()
 		require.NoError(t, err)
 		procs, asLive, perr := deadPaneProcesses(snap, session,
-			deadPaneRowFor(t, stranger.PID, 1, "$0", "3.2", "gen-shared"))
+			deadPaneRowFor(t, stranger.PID, serverPID, sessionID, "3.2", "gen-shared"), prove)
 		require.NoError(t, perr,
-			"a pid the answering server does not parent is a determinate reuse, not an ambiguity")
+			"a pid the corroborated answering server does not parent is a determinate reuse, not an ambiguity")
 		require.False(t, asLive, "a reused pid is never captured as the pane's live root")
+		require.Empty(t, procs)
+	})
+
+	t.Run("a pid parented by a server the resolve cannot prove", func(t *testing.T) {
+		// The fake-server pin (#8032, Codex on #8040): the same parent
+		// mismatch against a named server the resolve cannot prove — pid 1
+		// is init, never a tmux server — is NOT a determinate foreign
+		// verdict. A dead server orphans its still-running pane root to
+		// init, which reads identically, so the verdict fails closed.
+		stranger := startStranger(t, markedLaunchEnv(session, "gen-shared", ownHome))
+		require.True(t, inSnapshot(t, stranger.PID), "the pid must be present in the snapshot for the not-reaped arm to fire")
+		snap, err := proctree.Snapshot()
+		require.NoError(t, err)
+		procs, asLive, perr := deadPaneProcesses(snap, session,
+			deadPaneRowFor(t, stranger.PID, 1, "$0", "3.2", "gen-shared"),
+			deadPaneStubProver(0, "", "", "", errDeadPaneServerSilent))
+		require.ErrorIs(t, perr, errDeadPaneOwnershipAmbiguous,
+			"an unproven named server makes the parent-mismatch read ambiguous, never a foreign verdict")
+		require.Contains(t, perr.Error(), "tmux session "+session,
+			"the refusal must name the session it refuses on")
+		require.Contains(t, perr.Error(), strconv.Itoa(stranger.PID),
+			"the refusal must name the suspect pid")
+		require.Contains(t, perr.Error(), "stop it, then re-run `af sessions kill`",
+			"the refusal must name the operator's way out")
+		require.False(t, asLive)
 		require.Empty(t, procs)
 	})
 
@@ -106,7 +134,7 @@ func TestDeadPaneProcesses_MarkedForeignPidBehindUnreapedRowIsAReuse(t *testing.
 		snap, err := proctree.Snapshot()
 		require.NoError(t, err)
 		procs, asLive, perr := deadPaneProcesses(snap, session,
-			deadPaneRowFor(t, stranger.PID, os.Getpid(), "$0", "3.2", "gen-own"))
+			deadPaneRowFor(t, stranger.PID, os.Getpid(), "$0", "3.2", "gen-own"), nil)
 		require.NoError(t, perr,
 			"a pid minted by another launch is a determinate reuse, not an ambiguity")
 		require.False(t, asLive)
@@ -121,7 +149,7 @@ func TestDeadPaneProcesses_MarkedForeignPidBehindUnreapedRowIsAReuse(t *testing.
 		snap, err := proctree.Snapshot()
 		require.NoError(t, err)
 		procs, asLive, perr := deadPaneProcesses(snap, session,
-			deadPaneRowFor(t, stranger.PID, os.Getpid(), "$0", "3.2", "gen-shared"))
+			deadPaneRowFor(t, stranger.PID, os.Getpid(), "$0", "3.2", "gen-shared"), nil)
 		require.NoError(t, perr,
 			"a pid whose AF home proves a different install is a determinate reuse, not an ambiguity")
 		require.False(t, asLive)
@@ -137,7 +165,7 @@ func TestDeadPaneProcesses_MarkedForeignPidBehindUnreapedRowIsAReuse(t *testing.
 		snap, err := proctree.Snapshot()
 		require.NoError(t, err)
 		procs, asLive, perr := deadPaneProcesses(snap, session,
-			deadPaneRowFor(t, stranger.PID, os.Getpid(), "$0", "3.2", ""))
+			deadPaneRowFor(t, stranger.PID, os.Getpid(), "$0", "3.2", ""), nil)
 		require.ErrorIs(t, perr, errDeadPaneOwnershipAmbiguous,
 			"a launch identity the row cannot name leaves the pid undecidable — never a match")
 		require.False(t, asLive)
@@ -158,7 +186,7 @@ func TestDeadPaneProcesses_MarkedForeignPidBehindUnreapedRowIsAReuse(t *testing.
 		snap, err := proctree.Snapshot()
 		require.NoError(t, err)
 		procs, asLive, perr := deadPaneProcesses(snap, session,
-			deadPaneRowFor(t, stranger.PID, os.Getpid(), "$0", "3.2", "gen-own"))
+			deadPaneRowFor(t, stranger.PID, os.Getpid(), "$0", "3.2", "gen-own"), nil)
 		require.ErrorIs(t, perr, errDeadPaneOwnershipAmbiguous,
 			"a marker-matched pid whose generation cannot be read is undecidable — never a match")
 		require.False(t, asLive)
@@ -177,7 +205,7 @@ func TestDeadPaneProcesses_MarkedForeignPidBehindUnreapedRowIsAReuse(t *testing.
 		snap, err := proctree.Snapshot()
 		require.NoError(t, err)
 		procs, asLive, perr := deadPaneProcesses(snap, session,
-			deadPaneRowFor(t, stranger.PID, os.Getpid(), "$0", "3.4", "gen-own"))
+			deadPaneRowFor(t, stranger.PID, os.Getpid(), "$0", "3.4", "gen-own"), nil)
 		require.NoError(t, perr)
 		require.True(t, asLive,
 			"a row that proves tmux still holds the pid needs no launch identity — the pid IS the pane's root")
@@ -192,7 +220,7 @@ func TestDeadPaneProcesses_MarkedForeignPidBehindUnreapedRowIsAReuse(t *testing.
 		snap, err := proctree.Snapshot()
 		require.NoError(t, err)
 		procs, asLive, perr := deadPaneProcesses(snap, session,
-			deadPaneRowFor(t, stranger.PID, os.Getpid(), "$0", "3.2", "gen-shared"))
+			deadPaneRowFor(t, stranger.PID, os.Getpid(), "$0", "3.2", "gen-shared"), nil)
 		require.ErrorIs(t, perr, errDeadPaneOwnershipAmbiguous,
 			"an unprovable AF home leaves the pid undecidable — never a match")
 		require.False(t, asLive)
@@ -208,7 +236,7 @@ func TestDeadPaneProcesses_MarkedForeignPidBehindUnreapedRowIsAReuse(t *testing.
 		snap, err := proctree.Snapshot()
 		require.NoError(t, err)
 		procs, asLive, perr := deadPaneProcesses(snap, session,
-			deadPaneRowFor(t, stranger.PID, 0, "$0", "3.2", "gen-shared"))
+			deadPaneRowFor(t, stranger.PID, 0, "$0", "3.2", "gen-shared"), nil)
 		require.ErrorIs(t, perr, errDeadPaneOwnershipAmbiguous,
 			"a row that cannot name its server leaves the parent link undecidable — never a match")
 		require.False(t, asLive)
@@ -224,7 +252,7 @@ func TestDeadPaneProcesses_MarkedForeignPidBehindUnreapedRowIsAReuse(t *testing.
 		snap, err := proctree.Snapshot()
 		require.NoError(t, err)
 		procs, asLive, perr := deadPaneProcesses(snap, session,
-			deadPaneRowFor(t, stranger.PID, os.Getpid(), "$0", "3.2", "gen-shared"))
+			deadPaneRowFor(t, stranger.PID, os.Getpid(), "$0", "3.2", "gen-shared"), nil)
 		require.NoError(t, perr)
 		require.True(t, asLive,
 			"an own pane root marked for this exact launch must still be accepted")
@@ -260,7 +288,7 @@ func TestDeadPaneProcesses_MarkerMatchRevalidatesPidIdentityAfterEnvRead(t *test
 		os.Getpid(): {PID: os.Getpid(), Comm: "tmux"},
 	}
 	procs, asLive, perr := deadPaneProcesses(snap, session,
-		deadPaneRowFor(t, stranger.PID, os.Getpid(), "$0", "3.2", "gen-shared"))
+		deadPaneRowFor(t, stranger.PID, os.Getpid(), "$0", "3.2", "gen-shared"), nil)
 	require.ErrorIs(t, perr, errDeadPaneOwnershipAmbiguous,
 		"a live pid that no longer matches the snapshot's instance is undecidable — never a match")
 	require.False(t, asLive)

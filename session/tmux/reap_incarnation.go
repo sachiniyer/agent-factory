@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/sachiniyer/agent-factory/cmd"
 	"github.com/sachiniyer/agent-factory/log"
@@ -410,18 +411,36 @@ func (t *TmuxSession) captureVerifiedTrees(r *closeRun, gen *tmuxGeneration) (pa
 		}
 		rows = append(rows, row)
 	}
-	captured, err := incarnationPaneProcesses(strings.Join(rows, "\n"), t.sanitizedName)
+	// A dead-pane verdict that reads a live pid as a reuse is sound only
+	// under a corroborated same live server instance (#8032). The proof is
+	// LAZY: the probe read and the namespace resolve are paid only when a
+	// row's verdict cannot be decided without them, never on every reap —
+	// and the read goes through the close run's own output helper so a
+	// stalled probe marks the run unknown exactly like the listing would.
+	// It is aimed at the verified session id, not the reusable name: once
+	// the record that owned the name may be gone, a name has no
+	// same-incarnation meaning.
+	prove := deadPaneServerProver(
+		func(time.Duration) (int, string, string, string, error) {
+			probeOut, probeErr := r.output("display-message", "-p", "-t", gen.sessionID, deadPaneServerProbeFormat)
+			if probeErr != nil {
+				return 0, "", "", "", probeErr
+			}
+			return parseDeadPaneServerProbeReply(string(probeOut))
+		},
+		func() time.Duration { return tmuxCommandTimeout })
+	captured, err := incarnationPaneProcesses(strings.Join(rows, "\n"), t.sanitizedName, prove)
 	if errors.Is(err, errDeadPaneOwnershipAmbiguous) {
 		return captured, "", err
 	}
 	if err != nil {
 		return captured, fmt.Sprintf("the pane process capture was incomplete (%v)", err), nil
 	}
-	// No server-identity read here: nothing on the incarnation path
+	// No EAGER server-identity read here: nothing on the incarnation path
 	// consumes captured.Server — the guarded kill judges the verified
-	// (id, pid, created) triple, never the socket record — so the
-	// #{pid} #{socket_path} round trip and the namespace proof are never
-	// paid on this path (#7581 item 4).
+	// (id, pid, created) triple, never the socket record — so the probe
+	// round trip and the namespace proof are paid only when a dead-pane
+	// row's verdict cannot be decided without them (#7581 item 4, #8032).
 	return captured, "", nil
 }
 

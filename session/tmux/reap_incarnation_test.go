@@ -325,7 +325,7 @@ func stubIncarnationProcesses(t *testing.T, srv *fakeTmuxServer) *reapRecord {
 	t.Helper()
 	rec := &reapRecord{}
 	prevParse, prevReap := incarnationPaneProcesses, incarnationReapProcesses
-	incarnationPaneProcesses = func(rows, name string) (paneCapture, error) {
+	incarnationPaneProcesses = func(rows, name string, _ deadPaneServerProof) (paneCapture, error) {
 		return paneCapture{Procs: []proctree.Process{{PID: 777001}}}, nil
 	}
 	incarnationReapProcesses = func(_ reapReason, _ string, procs []proctree.Process, _, _ time.Duration, _ protectedSet, _ *proctree.ExeAttestations) []proctree.Process {
@@ -364,14 +364,16 @@ func TestReapProvenIncarnationKillsTheProbedIdOnAMatch(t *testing.T) {
 
 // #7581 item 4 on the incarnation path: nothing there reads captured.Server
 // — the guarded kill judges the verified (id, pid, created) triple — so the
-// #{pid} #{socket_path} round trip is never issued, even when the pane
-// capture returns carrying a row-derived server identity. On master this
-// exact shape is what made captureVerifiedTrees reach for the dead read.
+// corroborated probe round trip is never issued when no dead-pane row's
+// verdict needs it, even when the pane capture returns carrying a
+// row-derived server identity. On master this exact shape is what made
+// captureVerifiedTrees reach for the dead read; since #8032 the read is
+// lazy for the dead-pane verdict too.
 func TestReapProvenIncarnationNeverIssuesTheSocketRead(t *testing.T) {
 	srv := newFakeTmuxServer(t, provenEnv())
 	rec := stubIncarnationProcesses(t, srv)
 	prevParse := incarnationPaneProcesses
-	incarnationPaneProcesses = func(rows, name string) (paneCapture, error) {
+	incarnationPaneProcesses = func(rows, name string, _ deadPaneServerProof) (paneCapture, error) {
 		return paneCapture{
 			Procs:  []proctree.Process{{PID: 777001}},
 			Server: ServerIdentity{PID: 4242, SessionID: "$7"},
@@ -593,7 +595,7 @@ func TestReapProvenIncarnationReportsAKillThatDidNotTake(t *testing.T) {
 func TestReapProvenIncarnationDeclinesTheKillOnAnAmbiguousDeadPane(t *testing.T) {
 	srv := newFakeTmuxServer(t, provenEnv())
 	prev := incarnationPaneProcesses
-	incarnationPaneProcesses = func(_, _ string) (paneCapture, error) {
+	incarnationPaneProcesses = func(_, _ string, _ deadPaneServerProof) (paneCapture, error) {
 		return paneCapture{}, fmt.Errorf("tmux session %s: dead pane pid 123 carries no %s marker, so af cannot tell whether it belongs to this session: %w",
 			reapName, EnvMarkerSession, errDeadPaneOwnershipAmbiguous)
 	}
