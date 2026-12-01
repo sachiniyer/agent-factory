@@ -1760,7 +1760,7 @@
       "title": "Edit a repo's post-worktree hooks",
       "tui": {
         "status": "yes",
-        "pointer": "keys/keys.go:313 (e) -> app/handle_overlay.go:504"
+        "pointer": "keys/keys.go:318 (e) -> app/handle_actions.go:86 -> app/handle_overlay.go:504 showHooksOverlay"
       },
       "web": {
         "status": "no",
@@ -1771,7 +1771,7 @@
         "pointer": ""
       },
       "verdict": "unclear",
-      "notes": "TUI-only editor over in-repo config. Same question as config.write: is editing repo config a UI concern at all?"
+      "notes": "TUI-only: `e` opens a post-worktree hooks editor over the ACTIVE PROJECT's in-repo config — the checked-in repo layer config/inrepo.go resolves — read-only in registry mode (no active project) and remote mode (the in-repo file lives on the daemon's host, out of a local TUI's reach). The undecided calls are per missing surface: whether the web gains a hooks editor — which needs a daemon read/write route, since the in-repo file is not on the browser's host — and whether the CLI gains a verb; both are contract-shape decisions for the maintainer, not filed. The original note deferred to 'is editing repo config a UI concern' via config.write — that question is ANSWERED (global config editing is parity since #1960), so it cannot stand in as this row's blocker. The live analogue is config.write-project, the per-repo config write that is itself still an owner call (#5157)."
     },
     {
       "id": "proposal.agent-workflow",
