@@ -284,8 +284,17 @@ func followRepoCommonDir(gitdir string) (string, error) {
 			fmt.Sprintf("commondir %s is empty", commondirPath),
 			errors.New("empty commondir redirect"))
 	}
+	// A relative commondir resolves the way git resolves it on access — against
+	// the kernel's spelling of the directory holding it, never lexically
+	// (#8003 F2). A gitdir whose ancestors the kernel cannot spell is
+	// uninspectable, not a join.
 	if !filepath.IsAbs(target) {
-		target = filepath.Join(gitdir, target)
+		resolved, rerr := pathutil.ResolveRelativeTarget(gitdir, target, filepath.EvalSymlinks)
+		if rerr != nil {
+			return "", metadataRootUnidentified(
+				fmt.Sprintf("commondir target %q cannot be joined: the gitdir %s cannot be resolved to its kernel spelling", target, gitdir), rerr)
+		}
+		target = resolved
 	}
 	target = filepath.Clean(target)
 	info, err := os.Stat(target)

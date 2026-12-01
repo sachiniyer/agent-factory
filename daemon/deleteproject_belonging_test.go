@@ -1359,3 +1359,41 @@ func TestAbsentRootDeleteRefusesWhileASymlinkedBareCloneHoldsTheRowsMarker(t *te
 	}
 	assertAbsentRowSurvives(t, manager, project.ID, []string{derived, parentID}, [][2]string{{parentID, "legacy-symlinked"}})
 }
+
+// TestIdentityRootCommonDir_RelativeGitfileResolvesThroughKernel pins #8003 F2
+// at the belonging scan's own .git parser: a relative gitdir pointer resolves
+// against the kernel's spelling of the .git file's directory, never the
+// lexical spelling — the `..` climbs the resolved ancestry. A root reached
+// through a symlinked parent whose `..` consumes the link itself lands, under
+// a lexical join, on a sibling that reads absent; under git's rule it lands
+// on the common dir the pointer names. Reading absent there reports the
+// repository undescribable — fail-closed, but the wrong answer — and git
+// 2.48+ writes these pointers under worktree.useRelativePaths.
+func TestIdentityRootCommonDir_RelativeGitfileResolvesThroughKernel(t *testing.T) {
+	parent := testguard.CanonicalTempDir(t)
+
+	// The common dir sits beside the symlink's TARGET: `..` consumes the
+	// link's name in the spelled path and the target's components in the
+	// resolved one, so only the kernel's rule reaches it.
+	dir := filepath.Join(parent, "deep", "dir")
+	root := filepath.Join(dir, "root")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatalf("mkdir identity root: %v", err)
+	}
+	common := filepath.Join(parent, "deep", "meta")
+	fakeCommonDir(t, common, "")
+	if err := os.WriteFile(filepath.Join(root, ".git"),
+		[]byte("gitdir: ../../meta\n"), 0o644); err != nil {
+		t.Fatalf("write .git: %v", err)
+	}
+	alias := filepath.Join(parent, "alias")
+	if err := os.Symlink(dir, alias); err != nil {
+		t.Fatalf("symlink alias: %v", err)
+	}
+
+	got, shape, reason := identityRootCommonDir(filepath.Join(alias, "root"))
+	if shape != shapeCommonDir || got != common {
+		t.Fatalf("a relative gitdir pointer resolves through the kernel's spelling: common=%q shape=%v reason=%q",
+			got, shape, reason)
+	}
+}

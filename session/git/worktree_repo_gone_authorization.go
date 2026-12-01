@@ -775,8 +775,23 @@ func parseGitdirPointerLine(label, pointerPath, baseDir, line string) (string, e
 	if target == "" {
 		return "", worktreeIdentityMismatchf("%s %s names no gitdir", label, pointerPath)
 	}
+	// A relative target resolves the way git resolves it on access — against
+	// the KERNEL's spelling of the .git file's directory (every ancestor
+	// symlink resolved), then joined — never lexically: a `..` climbs the
+	// resolved ancestry, not the spelled one (#8003 F2). A lexical join over a
+	// symlinked parent lands on a sibling path that reads absent while the
+	// live leaf holds, and "absent" authorizes a delete of a live
+	// registration's checkout. A base the kernel cannot spell — the .git file
+	// was read through it, so it must have resolved moments ago — is
+	// uninspectable and refuses, never a lexical guess.
 	if !filepath.IsAbs(target) {
-		target = filepath.Join(baseDir, target)
+		resolved, err := pathutil.ResolveRelativeTarget(baseDir, target, filepath.EvalSymlinks)
+		if err != nil {
+			return "", fmt.Errorf("%s %s: relative gitdir target %q cannot be joined: "+
+				"the .git file's directory %s cannot be resolved to its kernel spelling: %w",
+				label, pointerPath, target, baseDir, err)
+		}
+		target = resolved
 	}
 	return filepath.Clean(target), nil
 }
@@ -796,8 +811,18 @@ func readWorktreeBackpointer(registrationLeaf string) (string, error) {
 	if target == "" {
 		return "", worktreeIdentityMismatchf("worktree registration backpointer %s is empty", backpointerPath)
 	}
+	// The same relative rule git applies: the leaf's `gitdir` backpointer
+	// resolves against the kernel spelling of the leaf directory itself
+	// (#8003 F2) — a leaf reached through a symlinked ancestor resolves the
+	// `..` over its real ancestry, never the spelled one.
 	if !filepath.IsAbs(target) {
-		target = filepath.Join(registrationLeaf, target)
+		resolved, err := pathutil.ResolveRelativeTarget(registrationLeaf, target, filepath.EvalSymlinks)
+		if err != nil {
+			return "", fmt.Errorf("worktree registration backpointer %s: relative target %q cannot be joined: "+
+				"the leaf directory cannot be resolved to its kernel spelling: %w",
+				backpointerPath, target, err)
+		}
+		target = resolved
 	}
 	return filepath.Clean(target), nil
 }
@@ -927,6 +952,16 @@ func verifyArchivedWorktreePointer(worktreePath string) error {
 			"archived worktree pointer %s: could not establish the state of gitdir %s: %w",
 			pointerPath, target, err,
 		)
+	}
+	// The leaf's ENOENT is proven absence only when every component above the
+	// admin directory resolved — the same ENOENT reports a dangling ancestor:
+	// an origin.git link to an unmounted volume reads absent through the dead
+	// link while the registry it names may hold the live leaf on that volume.
+	// The proof therefore goes through the shared proveAdminLeafGone — the
+	// archived-pointer twin of the listing-miss and occupant-gate proofs the
+	// M2 guard already covers (#8003).
+	if err := proveAdminLeafGone(target); err != nil {
+		return fmt.Errorf("archived worktree pointer %s: %w", pointerPath, err)
 	}
 	return nil
 }

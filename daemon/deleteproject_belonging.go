@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/pathutil"
 	"github.com/sachiniyer/agent-factory/internal/shellsuggest"
 	"github.com/sachiniyer/agent-factory/session"
 )
@@ -672,7 +673,15 @@ func gitfileCommonDir(dotgit string) (string, bool) {
 		if filepath.IsAbs(cd) {
 			common = filepath.Clean(cd)
 		} else {
-			common = filepath.Join(gitdir, cd)
+			// The same relative rule as the .git pointer: the commondir
+			// resolves against the kernel spelling of the gitdir holding it
+			// (#8003 F2); an unresolvable gitdir means no verifiable common
+			// dir — undescribable, never a lexical guess.
+			resolved, rerr := pathutil.ResolveRelativeTarget(gitdir, cd, filepath.EvalSymlinks)
+			if rerr != nil {
+				return "", false
+			}
+			common = resolved
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		// commondir exists-or-not is part of the answer; a read that failed
@@ -717,8 +726,17 @@ func readGitdirPointer(dotgit string) (string, bool) {
 	if gitdir == "" {
 		return "", false
 	}
+	// A relative target resolves the way git resolves it on access — against
+	// the kernel's spelling of the .git file's directory, never lexically
+	// (#8003 F2): a `..` climbs the resolved ancestry, so a repository reached
+	// through a symlinked parent resolves the gitdir git names. A directory
+	// the kernel cannot spell is uninspectable — no resolution, no verdict.
 	if !filepath.IsAbs(gitdir) {
-		gitdir = filepath.Join(filepath.Dir(dotgit), gitdir)
+		resolved, rerr := pathutil.ResolveRelativeTarget(filepath.Dir(dotgit), gitdir, filepath.EvalSymlinks)
+		if rerr != nil {
+			return "", false
+		}
+		gitdir = resolved
 	}
 	return filepath.Clean(gitdir), true
 }
