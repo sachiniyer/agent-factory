@@ -948,47 +948,45 @@ and the hand gate's jq are unchanged.
 A `gh api` read that fails retries on a bounded backoff — a rate-limit
 refusal floors each retry at a minute, and honors a retry delay if one's
 text ever surfaces ("retry after 90 seconds"; only a number of seconds
-counts, never a date or a bare number). When even that is spent, the
-sweep reads `gh api rate_limit` (a free probe that spends no quota
-itself, so waiting polls nothing that is limited) before giving up: a
-primary exhaustion of the pool the refused call draws from — `core` for
-REST routes, `graphql` for the force-push timeline query — publishes its
-own recovery instant, and a reset inside the bounds is waited out rather
-than degrading the run. The hard bound is a deadline fixed at sweep
-start: start + the hourly cadence − a 45-minute finish margin chosen
-because observed scans run 30–40 minutes and a wait admitted early could
-still have nearly the whole scan ahead of it, leaving the tail for the
-rest of the scan and the final write. Every scan-phase sleep counts against
-the deadline — reset waits, the fixed retries, and any honored retry
-delay — and a sleep that would cross it does not start: the sweep gives
-up there, exactly as it does after the bounded retries run out. The one
-exception is the final record write itself: its retries are what the
-finish margin was reserved for, so they may spend it, bounded by the
-next fire — a typical 30–40-minute scan has already passed the scan
-deadline when the write runs. One wait
-may also run at most 10 minutes, each reset instant is waited at most
-once, and the retried call lands a 10-second margin plus a small jitter
-past the reset second with a fresh call's retry schedule — bounds that
-keep the sweep from overlapping Master Health Watch's next hourly fire,
-which its prompt forbids. Before any wait, this run's incomplete record
-is first written through a call on the pool the probe did *not* find
-exhausted: a graphql-pool refusal is made durable by a REST `PATCH
-/issues/comments/{id}` on the core pool, and a core-pool refusal by
-`gh api graphql updateIssueComment` on the record's node id — the body
-riding stdin either way, since the live record can exceed the argv
-limit; a failed pre-wait write vetoes the wait and the run gives up as
-before, as does `--dry-run`, whose preview can never mutate or wait on
-the live record, and as does the absence of an existing record, which
+counts, never a date or a bare number). Every rate-limit give-up —
+whether the bounded retries ran out or the sleep budget did — first
+reads `gh api rate_limit` once (a free probe that spends no quota
+itself, so waiting polls nothing that is limited): a primary exhaustion
+of the pool the refused call draws from — `core` for REST routes,
+`graphql` for the force-push timeline query — publishes its own recovery
+instant, and on a scan call a reset inside the bounds is waited out
+rather than degrading the run. The hard bound is a total sleep budget of
+15 minutes, not a wall-clock deadline: every sleep the run takes — a
+reset wait, the fixed retries, any honored retry delay, and the final
+record write's own retries — is charged to one sum, and a sleep that
+would exceed what is left does not start; the run gives up there exactly
+as it does after the bounded retries run out. A healthy scan keeps
+master's ordinary retry schedule at minute 20, 30 or 40 — observed scans
+run that long — and the budget only bounds the added wall time waits and
+retries can spend, so it does not promise the whole run fits inside the
+hourly cadence (the scan itself does not). One wait may also run at most
+10 minutes, each reset instant is waited at most once, and the retried
+call lands a 10-second margin plus a small jitter past the reset second
+with a fresh call's retry schedule. Before any wait, this run's
+incomplete record is first written through a call on the pool the probe
+did *not* find exhausted: a graphql-pool refusal is made durable by a
+REST `PATCH /issues/comments/{id}` on the core pool, and a core-pool
+refusal by `gh api graphql updateIssueComment` on the record's node id —
+the body riding stdin either way, since the live record can exceed the
+argv limit; a failed pre-wait write vetoes the wait and the run gives up
+as before, as does `--dry-run`, whose preview can never mutate or wait
+on the live record, and as does the absence of an existing record, which
 nothing stale can pose as. So a run cut short mid-wait — the task's
 shell may not outlive the wait — leaves the record honestly marked
 incomplete, stamped with the cut run's time and naming the reset it was
-waiting for, never the previous sweep's record posing as current. Resets
-that do not fit, an already-waited reset, an unreadable probe, quota
-remaining (a secondary limit), and every non-rate-limit failure keep the
-original give-up: the incomplete record then names the reset in a
-`quotaResetAt` field and its pool in `quotaResetPool` whenever the probe
-could read them, and as "The <pool> quota resets at <ISO>." in the
-human text.
+waiting for, never the previous sweep's record posing as current. The
+final record write never takes a reset wait — it keeps master's own
+retry schedule only, charged to the same budget — and resets that do not
+fit, an already-waited reset, an unreadable probe, quota remaining (a
+secondary limit), and every non-rate-limit failure keep the original
+give-up: the incomplete record then names the reset in a `quotaResetAt`
+field and its pool in `quotaResetPool` whenever the probe could read
+them, and as "The <pool> quota resets at <ISO>." in the human text.
 
 On a degraded evaluation, Auto Gate reads this record once and writes the
 outage duration to the job summary. It labels the watch's observation time;
