@@ -118,17 +118,21 @@ func (g *GitWorktree) runGitCommand(path string, args ...string) (string, error)
 // the daemon's KillSession while it holds a per-session kills-in-flight guard —
 // and the session becomes permanently undeletable for the daemon's lifetime.
 //
-// Bounding is a real improvement but not a total one, and the limit is worth
-// naming: the deadline works by SIGKILLing git, so it only rescues stalls where
-// git is actually killable. A process wedged in an uninterruptible (D-state)
-// syscall against a dead mount ignores SIGKILL, and no in-process deadline can
-// fix that.
+// The deadline works by SIGKILLing git, which rescues every stall where git is
+// actually killable. A git wedged in an uninterruptible (D-state) syscall against
+// a dead mount keeps the SIGKILL pending and cannot be reaped, so no deadline
+// can end the process. For a git stalled after exec, the runner can still end
+// its own wait: past the deadline plus waitAbandonGrace it stops waiting, leaves
+// that git running, and reports the timeout as unknown (#8072). Whether the
+// process died is the part nobody can promise. A stall before exec, in the
+// fork child's chdir into the path on Linux, is not rescued (#8108).
 func (g *GitWorktree) runGitLocalCommand(path string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), localGitTimeout)
 	defer cancel()
 	output, err := g.runGitCommandContext(ctx, path, args...)
 	// A timeout is the deadline ending git while it ran: errEndedByContext,
-	// which the runner sets only when os/exec called Cancel. Not ctx.Err(),
+	// which the runner sets when os/exec called Cancel, or when it gave up
+	// waiting on a git it could not reap past the deadline. Not ctx.Err(),
 	// which is also true when git failed on its own just before the deadline and
 	// WaitDelay or the straggler reap ran past it, and which would hide git's
 	// own failure behind a timeout (#7243). A command that succeeded is never a
@@ -210,12 +214,12 @@ func (g *GitWorktree) runGitCommandContextWithEnvironment(
 	// non-dir path>` to classify a missing origin from git's *exec.ExitError. If
 	// cmd.Dir were set to a gone path, exec would fail to start git at all
 	// (fork/exec ENOENT/ENOTDIR) and the classifier would see an os.PathError
-	// instead of the ExitError it keys on. The existing-directory case — every
-	// ordinary worktree/repo operation, and the only case the inherited-cwd
-	// false positive can bite — still gets cmd.Dir; the gone-path probe keeps
-	// its pre-fix behaviour (a brief inherited-cwd window against a command
-	// git fails immediately, whose worst case is a SIGTERM'd probe that
-	// classifies as the fail-closed "unknown", not a deletion authorization).
+	// instead of the ExitError it keys on. So a path the gate cannot prove is a
+	// directory — gone, not a directory, or a stat that hit its deadline on a
+	// stalled mount — starts git from neutralGitDir instead (#8072). git still
+	// starts, `-C path` still fails with git's own exit for the classifier, and
+	// no git child starts on the inherited cwd, where a concurrent reap of that
+	// worktree would SIGTERM it.
 	//
 	// A relative path is resolved against the daemon's launch cwd above, so by
 	// here it is absolute; the existing-directory gate then sets cmd.Dir too,
@@ -223,9 +227,23 @@ func (g *GitWorktree) runGitCommandContextWithEnvironment(
 	// worktree/repo paths are always absolute (every constructor normalizes via
 	// filepath.Abs or git rev-parse --show-toplevel), so this only matters for a
 	// hand-edited or externally-authored relative path in storage — which now
-	// resolves against the launch cwd rather than the post-chdir AF home.
+	// resolves against the launch cwd rather than the post-chdir AF home. The one
+	// path still left on the inherited cwd is a relative one with no launch cwd
+	// recorded (tests, the CLI/TUI): `-C path` resolves against the cwd there, so
+	// the cwd is the path's meaning and moving it would aim git at another repo.
 	if filepath.IsAbs(path) {
-		if info, err := os.Stat(path); err == nil && info.IsDir() {
+		cmd.Dir = neutralGitDir
+		// BoundedStat, not os.Stat: this runner exists to bound filesystem
+		// access, and a plain Stat on a stalled FUSE/NFS root would wedge the
+		// call before the context-controlled git process ever starts. BoundedStat
+		// (rather than BoundedLstat) follows a final symlink as os.Stat did, so a
+		// repo root that is itself a symlink (macOS /tmp -> /private/tmp) still
+		// reads as a directory and gets cmd.Dir — matching worktreeGitEnvironment's
+		// BoundedStat on <repoRoot>/.git for the same symlink reason. A timed-out
+		// stat proves nothing, so it keeps neutralGitDir exactly as a gone path
+		// does; if the mount really is stalled, git's own `-C path` blocks next,
+		// and the deadline and the supervised wait below bound that.
+		if info, err := BoundedStat(path); err == nil && info.IsDir() {
 			cmd.Dir = path
 		}
 	}
@@ -262,7 +280,22 @@ func (g *GitWorktree) runGitCommandContextWithEnvironment(
 	// so every later fetch re-authenticated (#7121). A deadline still kills the
 	// whole group: KillOnCancel's sweep, then a second once git has been waited,
 	// keyed on the Cancel having run, which is what Reap gave it before (#7241).
-	output, err := execgroup.Output(cmd)
+	//
+	// Supervised when ctx carries a deadline: a git the kernel will not let go of
+	// after exec never returns from execgroup.Output, so past the deadline plus
+	// waitAbandonGrace the runner stops waiting and reports the timeout instead
+	// (#8072). Not gated on canceled(): giving up means the deadline ended the
+	// call, whether or not os/exec got as far as calling Cancel. The process is
+	// left running; the error carries errEndedByContext and the deadline, so
+	// every caller reads it as the unknown a timeout already is. A stall before
+	// exec, in the fork child's chdir(cmd.Dir) on Linux, is NOT rescued: the
+	// vfork'd child keeps the parent's scheduler slot, the next stop-the-world
+	// never completes, and the supervisor's timer stops with everything else.
+	// That case is tracked in #8108.
+	output, err, reaped := superviseGitOutput(ctx, cmd)
+	if !reaped {
+		return "", fmt.Errorf("git command failed: %w", endedByContext{gitNotReapedError(ctx, args)})
+	}
 	if errors.Is(err, exec.ErrWaitDelay) {
 		// git itself exited (successfully — a non-zero exit would surface as an
 		// ExitError, not ErrWaitDelay); only a transport child held the capture
@@ -284,9 +317,11 @@ func (g *GitWorktree) runGitCommandContextWithEnvironment(
 }
 
 // errEndedByContext marks a git failure its context caused: os/exec called
-// Cancel, so the context ended git while it still ran (execgroup.WatchCancel).
-// It is what "timed out" means, where ctx.Err() alone is also true for a git
-// that failed on its own while cleanup ran past the deadline.
+// Cancel, so the context ended git while it still ran (execgroup.WatchCancel),
+// or the runner stopped waiting on a git it could not reap past the deadline
+// (superviseGitOutput). It is what "timed out" means, where ctx.Err() alone is
+// also true for a git that failed on its own while cleanup ran past the
+// deadline.
 var errEndedByContext = errors.New("git was ended by its context")
 
 // endedByContext carries errEndedByContext beside git's own error without
