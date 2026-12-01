@@ -540,28 +540,17 @@ func stagedReading(pane string, probe deliveryProbe, bound stagedEvidence, bound
 			blockStart = head
 		}
 	}
-	// The bound-draft search is bounded by the live composer's closing edge,
-	// not the pane's end: a footer or status line below the composer that
-	// happens to quote the prompt's tail (a prompt ending in footer text)
-	// must not read as the bound draft still staged when the composer
-	// itself is empty. composerRegion finds that edge — it stops at the
-	// first content row that follows a blank gap, which is the footer's
-	// position. When the boundary could not establish a block (blockStart
-	// is 0) the transcript above the composer stays in scope: a transcript
-	// echo of the bound text then reads staged, which is the safe
-	// (conservative) direction.
+	// The bound-draft search is bounded by the composer's closing edge, not the pane's end:
+	// a footer quoting the prompt's tail must not read staged when the composer is empty.
+	// composerRegion stops at the first content row after a blank gap (the footer's
+	// position); an unsettable block keeps the transcript in scope, where an echo reads staged.
 	searchEnd := anchor + len(composerRegion(rows, anchor))
 	if searchEnd > len(rows) {
 		searchEnd = len(rows)
 	}
-	// composerRegion stops at the first content row after an interior blank
-	// — textually the same shape as a footer — so a multiline literal draft
-	// whose completion tail sits past that blank is omitted, the bound tail
-	// reads Gone while it is still staged, and the stale pre-Enter landed
-	// observation stands (rounding an unsubmitted prompt up to delivered).
-	// The frame's own closing border separates the two, exactly as it does
-	// for stagedDraftReading: when draftClosedByFrame proves the post-blank
-	// content is interior draft, retain those rows up to the border.
+	// composerRegion's cut also drops a multiline draft's tail past an interior blank (same
+	// shape as a footer); when draftClosedByFrame proves it interior, extend the search to
+	// the closing hard border, as stagedDraftReading does (no border keeps the leak closed).
 	if draftClosedByFrame(rows, anchor) {
 		for k := searchEnd; k < len(rows); k++ {
 			if composerHardBorder(rows[k]) {
