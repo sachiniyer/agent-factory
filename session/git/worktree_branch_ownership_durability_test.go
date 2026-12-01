@@ -2,6 +2,7 @@ package git
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -11,23 +12,28 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// These tests pin the #8066 crash-window fix: af's `git branch` makes the ref
-// durable, and branchCreatedByUs — which authorizes Cleanup() to `branch -D`
-// that ref — must be made durable on that same success, BEFORE the unbounded
-// `worktree add` opens the window in which a SIGKILL/OOM can strand a durable
-// ref beside a persisted `false`. The reload (RebuildFromExistingBranch) has no
-// self-healing by design ("DESTRUCTION REQUIRES POSITIVE EVIDENCE"), so a lost
-// known-true fact is uncorrectable: a same-title retry adopts the branch as
-// foreign, and neither kill, `af reset`, nor any later Cleanup() ever deletes
-// it — the orphan/leak the project already fixed for every Go-visible failure
-// shape, now reachable through process death alone.
+// These tests pin the #8066/#8075 crash-window contract: af's `git branch`
+// makes the ref durable, and branchCreatedByUs — which authorizes Cleanup() to
+// `branch -D` that ref — must be made durable on that same success, BEFORE the
+// unbounded `worktree add` opens the window in which a SIGKILL/OOM can strand
+// a durable ref beside a persisted `false`. And if that arm itself fails, the
+// ref af just created is rolled back — one atomic compare-and-delete — so no
+// state persists where an af-created ref sits beside a durable "not ours"
+// (#8075). The reload (RebuildFromExistingBranch) has no self-healing by
+// design ("DESTRUCTION REQUIRES POSITIVE EVIDENCE"), so a lost known-true fact
+// is uncorrectable: a same-title retry adopts the branch as foreign, and
+// neither kill, `af reset`, nor any later Cleanup() ever deletes it — the
+// orphan/leak the project already fixed for every Go-visible failure shape,
+// now reachable through process death alone.
 //
 // The crash itself is simulated through the durable seam the daemon uses: the
-// notify callback is the whole-row persist af fires after `git branch` success.
-// A failing `worktree add` (an occupied destination, exactly the create-then-fail
-// shape #8064 T1 already pins) plays the role of "the add never completed" — the
-// ref is durable, the worktree is not — and the reloaded handle is reconstructed
-// from whatever the durable record says, the way instance_data.go reloads it.
+// notify callback is the whole-row persist af fires after `git branch` success
+// — and again before every unbounded `worktree add` on a ref the flag already
+// owns, including the RebuildFromExistingBranch retry. A failing `worktree
+// add` (an occupied destination, exactly the create-then-fail shape #8064 T1
+// already pins) plays the role of "the add never completed" — the ref is
+// durable, the worktree is not — and the reloaded handle is reconstructed from
+// whatever the durable record says, the way instance_data.go reloads it.
 
 // freshRebuildFixture is the common shard of the crash-window repro: a real repo
 // with an initial commit, plus a GitWorktree handle for a vanished worktree whose
@@ -153,14 +159,16 @@ func TestRebuildFreshFromRecordedBase_DurableArmPreventsCrashWindowOrphan(t *tes
 		"Cleanup() must `branch -D` the ref af created — the durable true arms it across the crash")
 }
 
-// TestRebuildFreshFromRecordedBase_FailedOwnershipPersistFailsRebuildClosed pins
-// the fail-closed contract: a durable arm that cannot land must not proceed into
-// the unbounded `worktree add` with the ownership fact still unstated on disk.
-// The rebuild returns an error after `git branch` already succeeded (the ref is
-// durable), the worktree is NOT created, and the in-memory flag stays true so an
-// in-process Cleanup() still deletes the ref af just made — the retry's
-// discharge checkpoint then re-arms the durable true on the next attempt.
-func TestRebuildFreshFromRecordedBase_FailedOwnershipPersistFailsRebuildClosed(t *testing.T) {
+// TestRebuildFreshFromRecordedBase_FailedOwnershipPersistRollsBackTheRef pins
+// the #8075 fail-closed contract: a durable arm that cannot land must not
+// proceed into the unbounded `worktree add`, and it must not leave the ref af
+// just created beside the durable `false` the row still carries — that pair is
+// the orphan a crash would otherwise reload. The ref is therefore rolled back
+// as one atomic compare-and-delete: removed only while it still names the
+// commit af created it at. The rebuild fails, the worktree is never added, the
+// in-memory flag follows the rollback to false — and a retry rebuilds from the
+// pre-attempt state rather than beside a stranded ref.
+func TestRebuildFreshFromRecordedBase_FailedOwnershipPersistRollsBackTheRef(t *testing.T) {
 	gw, worktreePath, branch, realGit := freshRebuildFixture(t, "af/crash-window/failclosed")
 	repoRoot := gw.repoPath
 
@@ -170,31 +178,230 @@ func TestRebuildFreshFromRecordedBase_FailedOwnershipPersistFailsRebuildClosed(t
 	rebuildErr := runBounded(t, 60*time.Second, "RebuildFreshFromRecordedBase", gw.RebuildFreshFromRecordedBase)
 	require.ErrorIs(t, rebuildErr, persistFailed,
 		"a failed durable arm must fail the rebuild closed before the unbounded add opens")
+	assert.Contains(t, rebuildErr.Error(), "rolled back",
+		"the error must say the ref af created was rolled back, so a retry's outcome is predictable")
 
-	// `git branch` succeeded before the arm fired, so the ref is durable; the
-	// worktree add never ran (the rebuild returned before it).
+	// `git branch` succeeded before the arm fired — and the rollback removed
+	// exactly that ref: the durable `false` now faces no af-created ref to
+	// orphan. The worktree add never ran.
+	require.False(t, branchExists(t, realGit, repoRoot, branch),
+		"the failed arm must roll back the ref af created — the row still says not-ours")
+	_, statErr := os.Stat(worktreePath)
+	assert.True(t, os.IsNotExist(statErr),
+		"the unbounded worktree add must not run after the durable arm failed: %v", statErr)
+	assert.False(t, gw.BranchCreatedByUs(),
+		"the in-memory flag follows the rollback: nothing af owns survives")
+
+	// The rollback restores the pre-attempt state: a retry through the same
+	// fresh path — with the durable writer now healthy — recreates the branch
+	// and arms it cleanly.
+	gw.SetBranchOwnershipNotify(func() error { return nil })
+	require.NoError(t, runBounded(t, 60*time.Second, "RebuildFreshFromRecordedBase", gw.RebuildFreshFromRecordedBase),
+		"the retry after a rolled-back arm rebuilds from the pre-attempt state")
+	assert.True(t, gw.BranchCreatedByUs(), "the retry owns the branch it creates")
+	_, statErr = os.Stat(worktreePath)
+	require.NoError(t, statErr, "the retry's worktree add must place the worktree")
+	_, _ = runBoundedCleanup(t, gw)
+}
+
+// TestRebuildFreshFromRecordedBase_FailedArmKeepsAMovedRef pins the "only
+// while it still names the commit af created it at" half of the rollback: the
+// compare-and-delete must REFUSE to remove a ref that moved off the recorded
+// base — it may now carry work that is no longer af's to destroy. The rebuild
+// still fails closed, the ref is kept, the flag drops (nothing may `branch -D`
+// a ref af no longer provably owns), and the error names it for repair.
+func TestRebuildFreshFromRecordedBase_FailedArmKeepsAMovedRef(t *testing.T) {
+	gw, worktreePath, branch, realGit := freshRebuildFixture(t, "af/crash-window/moved")
+	repoRoot := gw.repoPath
+
+	persistFailed := errors.New("disk full: cannot make branch ownership durable")
+	var movedSHA string
+	gw.SetBranchOwnershipNotify(func() error {
+		// A third party moves the ref off the commit af created it at — the
+		// window the compare-and-delete exists to protect: between `git branch`
+		// and the failed arm's rollback the ref stopped naming af's commit.
+		runGit(t, repoRoot, "commit", "--allow-empty", "-m", "foreign work")
+		runGit(t, repoRoot, "update-ref", "refs/heads/"+branch, "HEAD")
+		movedSHA = gitOut(t, realGit, repoRoot, "rev-parse", "HEAD")
+		return persistFailed
+	})
+
+	rebuildErr := runBounded(t, 60*time.Second, "RebuildFreshFromRecordedBase", gw.RebuildFreshFromRecordedBase)
+	require.ErrorIs(t, rebuildErr, persistFailed)
+	assert.Contains(t, rebuildErr.Error(), branch,
+		"a kept ref must be named in the failure so an operator can repair it")
+	assert.Contains(t, rebuildErr.Error(), "moved",
+		"the failure must say WHY the ref was kept: it no longer names af's commit")
+
 	require.True(t, branchExists(t, realGit, repoRoot, branch),
-		"the ref af created with its own command must survive the failed durable arm")
+		"a ref that moved off the commit af created is kept, never force-deleted")
+	assert.Equal(t, movedSHA, gitOut(t, realGit, repoRoot, "rev-parse", branch),
+		"the kept ref still names the commit it moved to — af destroys nothing it cannot prove")
+	_, statErr := os.Stat(worktreePath)
+	assert.True(t, os.IsNotExist(statErr), "the add must not run after the durable arm failed")
+	assert.False(t, gw.BranchCreatedByUs(),
+		"a ref af cannot prove is still its own loses deletion authority entirely")
+}
+
+// TestRebuildFreshFromRecordedBase_FailedArmKeepsRefWhenDeleteFails covers the
+// residual the compare-and-delete cannot close: the ref still names the commit
+// af created it at, but the delete itself failed. The ref is kept — it is
+// provably still af's — so the in-memory flag stays true and an in-process
+// Cleanup() retains deletion authority over it; the durable record is
+// re-armed by the next attempt's own pre-add checkpoint.
+func TestRebuildFreshFromRecordedBase_FailedArmKeepsRefWhenDeleteFails(t *testing.T) {
+	gw, _, branch, realGit := freshRebuildFixture(t, "af/crash-window/kept")
+	repoRoot := gw.repoPath
+
+	// update-ref fails (the compare-and-delete's only command) while every
+	// other git command delegates to the real binary — a ref lock or an fs
+	// error class that leaves the ref provably at the base af created it at.
+	failUpdateRefOnPath(t)
+
+	persistFailed := errors.New("disk full: cannot make branch ownership durable")
+	gw.SetBranchOwnershipNotify(func() error { return persistFailed })
+
+	rebuildErr := runBounded(t, 60*time.Second, "RebuildFreshFromRecordedBase", gw.RebuildFreshFromRecordedBase)
+	require.ErrorIs(t, rebuildErr, persistFailed)
+	assert.Contains(t, rebuildErr.Error(), branch,
+		"a kept ref must be named in the failure so an operator can repair it")
+
+	require.True(t, branchExists(t, realGit, repoRoot, branch),
+		"a delete that failed while the ref still names af's commit keeps the ref — it is provably af's")
+	assert.True(t, gw.BranchCreatedByUs(),
+		"the ref is still exactly the one af made, so the in-memory flag keeps deletion authority")
+
+	// The retained flag is the safety net: an in-process Cleanup() still
+	// `branch -D`s the ref the failed arm could not record.
+	_, cleanupErr := runBoundedCleanup(t, gw)
+	require.NoError(t, cleanupErr)
+	assert.False(t, branchExists(t, realGit, repoRoot, branch),
+		"the in-process Cleanup removes the still-af-owned ref the rollback could not")
+}
+
+// failUpdateRefOnPath puts a `git` earlier on PATH that fails only
+// `update-ref` — the compare-and-delete the failed arm's rollback runs — and
+// delegates everything else, so the rollback sees a ref it still owns but
+// cannot remove. Mirrors stallGitSubcommand's delegation pattern.
+func failUpdateRefOnPath(t *testing.T) {
+	t.Helper()
+	realGit := realGitPath(t)
+	dir := t.TempDir()
+	script := fmt.Sprintf(`#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "update-ref" ]; then
+    echo "forced update-ref failure" >&2
+    exit 1
+  fi
+done
+exec %q "$@"
+`, realGit)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0o755))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// TestRebuildFromExistingBranch_ReArmsOwnershipBeforeWorktreeAdd pins the
+// second half of the property: ownership must be durable before EVERY
+// unbounded `worktree add` on a ref af owns, including the retry through
+// RebuildFromExistingBranch. The retry shape is an in-memory true beside a
+// durable `false` — what a failed fresh-rebuild arm leaves behind when its
+// ref was kept — so the same checkpoint must re-fire here before the add.
+func TestRebuildFromExistingBranch_ReArmsOwnershipBeforeWorktreeAdd(t *testing.T) {
+	sandboxHome(t)
+	repoRoot := createGitRepo(t)
+	runGit(t, repoRoot, "commit", "--allow-empty", "-m", "initial")
+	worktreePath := filepath.Join(t.TempDir(), "wt")
+	const branch = "af/crash-window/rearm"
+	// The ref af's earlier `git branch` made: it exists, and the in-memory
+	// flag reads true — the durable record behind it may still say false,
+	// which is exactly what this arm re-asserts.
+	runGit(t, repoRoot, "branch", "--", branch, "HEAD")
+	gw, err := NewGitWorktreeFromStorage(repoRoot, worktreePath, "crash-window", branch, "", false, true)
+	require.NoError(t, err)
+
+	var fired, captured bool
+	gw.SetBranchOwnershipNotify(func() error {
+		fired = true
+		_, statErr := os.Stat(worktreePath)
+		assert.True(t, os.IsNotExist(statErr),
+			"the re-arm must fire BEFORE the existing-branch path's worktree add: %v", statErr)
+		captured = gw.BranchCreatedByUs()
+		return nil
+	})
+
+	require.NoError(t, runBounded(t, 60*time.Second, "RebuildFromExistingBranch", gw.RebuildFromExistingBranch))
+	require.True(t, fired,
+		"the durable arm must fire on the existing-branch path for an af-owned ref")
+	assert.True(t, captured,
+		"the arm must observe the in-memory true, re-arming the durable record")
+	assert.True(t, gw.BranchCreatedByUs(), "the rebuild preserves the af-owned flag")
+	_, _ = runBoundedCleanup(t, gw)
+}
+
+// TestRebuildFromExistingBranch_FailedArmFailsClosedKeepsRef pins the asymmetry
+// with the fresh path: a failed arm here fails the rebuild closed but NEVER
+// rolls the ref back — this ref predates the attempt and may carry the agent's
+// own commits, so keeping it is the only honest outcome. The flag stays true:
+// it is still af's ref.
+func TestRebuildFromExistingBranch_FailedArmFailsClosedKeepsRef(t *testing.T) {
+	sandboxHome(t)
+	realGit := realGitPath(t)
+	repoRoot := createGitRepo(t)
+	runGit(t, repoRoot, "commit", "--allow-empty", "-m", "initial")
+	worktreePath := filepath.Join(t.TempDir(), "wt")
+	const branch = "af/crash-window/keep-existing"
+	runGit(t, repoRoot, "branch", "--", branch, "HEAD")
+	gw, err := NewGitWorktreeFromStorage(repoRoot, worktreePath, "crash-window", branch, "", false, true)
+	require.NoError(t, err)
+
+	persistFailed := errors.New("disk full: cannot make branch ownership durable")
+	gw.SetBranchOwnershipNotify(func() error { return persistFailed })
+
+	rebuildErr := runBounded(t, 60*time.Second, "RebuildFromExistingBranch", gw.RebuildFromExistingBranch)
+	require.ErrorIs(t, rebuildErr, persistFailed,
+		"a failed durable arm must fail the rebuild closed before the unbounded add opens")
+	require.True(t, branchExists(t, realGit, repoRoot, branch),
+		"the pre-existing ref is kept — rollback only ever removes a ref af created moments earlier")
 	_, statErr := os.Stat(worktreePath)
 	assert.True(t, os.IsNotExist(statErr),
 		"the unbounded worktree add must not run after the durable arm failed: %v", statErr)
 	assert.True(t, gw.BranchCreatedByUs(),
-		"the in-memory flag stays true (af's command succeeded) so an in-process Cleanup deletes the ref")
+		"the flag stays true — the ref is still af's, so in-process authority and the retry both keep it")
+}
 
-	// In-process Cleanup() reads the in-memory true and removes the af-created
-	// ref — the retry's safety net while the durable arm is being retried.
-	_, cleanupErr := runBoundedCleanup(t, gw)
-	require.NoError(t, cleanupErr)
-	assert.False(t, branchExists(t, realGit, repoRoot, branch),
-		"the in-memory true arms an in-process Cleanup to delete the ref the failed arm could not record")
+// TestRebuildFromExistingBranch_ForeignRefSkipsTheArm pins the negative half:
+// a ref the durable record says af does NOT own gets no arm at all — there is
+// no ownership fact to re-assert — and the rebuild proceeds on the record's
+// authority alone, exactly as before.
+func TestRebuildFromExistingBranch_ForeignRefSkipsTheArm(t *testing.T) {
+	sandboxHome(t)
+	repoRoot := createGitRepo(t)
+	runGit(t, repoRoot, "commit", "--allow-empty", "-m", "initial")
+	worktreePath := filepath.Join(t.TempDir(), "wt")
+	const branch = "af/crash-window/foreign"
+	runGit(t, repoRoot, "branch", "--", branch, "HEAD")
+	gw, err := NewGitWorktreeFromStorage(repoRoot, worktreePath, "crash-window", branch, "", false, false)
+	require.NoError(t, err)
+
+	fired := false
+	gw.SetBranchOwnershipNotify(func() error {
+		fired = true
+		return nil
+	})
+
+	require.NoError(t, runBounded(t, 60*time.Second, "RebuildFromExistingBranch", gw.RebuildFromExistingBranch))
+	assert.False(t, fired, "a ref the record says is not af's gets no ownership arm")
+	_, statErr := os.Stat(worktreePath)
+	require.NoError(t, statErr, "the rebuild must still place the worktree")
+	_, _ = runBoundedCleanup(t, gw)
 }
 
 // TestSetup_FreshCreateArmsBranchOwnershipBeforeWorktreeAdd pins the sibling
 // call site (#8066 applied the identical git branch + flag-flip split to
-// setupNewWorktree): the durable arm fires inside the crash window on the create
-// path too, so a daemon that has installed a writer (every recover/respawn entry
-// point does) cannot strand an af-created branch through a SIGKILL during the
-// create's `worktree add`.
+// setupNewWorktree): the arm fires inside the crash window on the create path
+// too when a writer is installed. No production create path installs one — the
+// entry points that do are the recover/respawn ones — so this test installs
+// its own to keep the ordering contract pinned where it is enforced.
 func TestSetup_FreshCreateArmsBranchOwnershipBeforeWorktreeAdd(t *testing.T) {
 	sandboxHome(t)
 	realGit := realGitPath(t)

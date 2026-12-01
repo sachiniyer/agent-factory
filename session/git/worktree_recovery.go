@@ -192,9 +192,12 @@ func (g *GitWorktree) SetRepoGoneFinalizationCheckpoint(checkpoint func() error)
 // one rebuild side effect with no durable arm before the add, so a SIGKILL/OOM
 // in that window leaves a durable ref beside a persisted `false` and strands the
 // branch through every later cleanup (#8066 crash window). The daemon installs
-// this at every recover/respawn entry point alongside SetRebuildTeardownNotify;
-// a nil callback (the git-package test default, and the create path before its
-// first persist) means fire nothing, preserving the in-memory-only behaviour.
+// this at each recover/respawn entry point that persists a session row — the
+// lost-restore loop, the manual restore RPC, limit resume and archive restore —
+// alongside SetRebuildTeardownNotify. The headless agent-server carries an
+// explicit nil waiver (it owns no session row for a whole-row persist to
+// write), no create path installs one, and the git-package tests install their
+// own: nil means fire nothing, preserving the in-memory-only behaviour.
 // Process-local: a restart reloads the durable record directly.
 func (g *GitWorktree) SetBranchOwnershipNotify(notify func() error) {
 	g.relocationMu.Lock()
