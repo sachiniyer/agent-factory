@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -14,42 +15,48 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The gate in runGitCommandContextWithEnvironment that decides whether to set
-// cmd.Dir must be a BOUNDED stat, never os.Stat. The runner exists to bound
-// filesystem access on paths a stalled FUSE/NFS mount can wedge; os.Stat runs
-// synchronously BEFORE the context-controlled git child starts, so the deadline
-// (set moments earlier by runGitLocalCommand or runGitNetworkCommand) can never
-// reach it. A stalled mount then blocks the call forever, and the daemon's kill
-// path — which funnels every cleanup, archive-relocation, and network git call
-// through this shared runner — wedges while holding the kills-in-flight guard,
-// leaving the session permanently undeletable. The sibling runners
-// (runBoundedWorktreeGit, runBoundedBranchGit) already gate on BoundedLstat for
-// this exact reason; this is the same fix for the shared funnel.
+// The shared git runner on a stalled origin mount (#8072).
 //
-// These tests stall the gate stat's seam (boundedStatPath, which BoundedStat
-// wraps), not a real mount: the only observable that distinguishes a bounded stat
-// from an unbounded os.Stat is whether the deadline was honored, and the seam is
-// how the package makes that observable in a hermetic test
-// (branch_prune_stat_wedge_test.go's stallStatAt precedent). A fake `git` that
-// prints pwd then makes the fail-closed outcome — cmd.Dir left unset on a timed-
-// out stat — directly observable, the same way worktree_git_cwd_test.go observes
-// cmd.Dir is SET on the happy path. Deterministic in both directions: revert the
-// gate to os.Stat and the seam no longer applies, os.Stat succeeds on the healthy
-// real path, cmd.Dir is set, and the cwd assertion fails.
+// runGitCommandContextWithEnvironment is the funnel every teardown,
+// archive-relocation and network git call goes through, and the daemon's
+// KillSession runs those calls while it holds its kills-in-flight guard. A
+// stalled FUSE/NFS mount can wedge the funnel in two places:
+//
+//  1. The cmd.Dir gate's stat, which ran as a plain os.Stat before git started,
+//     where no deadline can reach it. It is a BoundedStat now (#8086's commit).
+//  2. The wait for git itself. Past the bounded stat, `git -C <stalled path>`
+//     blocks in the kernel; the deadline SIGKILLs it, but a git wedged in an
+//     uninterruptible syscall keeps the SIGKILL pending, and execgroup.Output
+//     waits in waitpid forever. The runner now stops waiting at the deadline
+//     plus waitAbandonGrace (superviseGitOutput).
+//
+// So the regression below stalls both: the gate stat's seam (stallStatAt) and
+// the wait (stallGitOutput, which never returns, as Start or Wait never return
+// for a git the kernel holds). What it pins is what a kill needs: the call
+// returns within the deadline plus the grace, its answer is the timeout every
+// caller already reads as unknown, and nothing in it can read as "the origin
+// is gone". It does not pin that git ran or succeeded; on a really stalled
+// mount git does neither.
+//
+// It also pins where git would have started: never the inherited cwd. A path
+// the gate could not prove is a directory gets neutralGitDir; the seam records
+// cmd.Dir, so that is observable without git running.
 
-// TestRunGitCommand_StalledGateStatIsBoundedAndFailsClosed is the regression: the
-// shared funnel's existing-directory gate must be bounded. A stat that never
-// returns must surface as a timed-out, fail-closed "cmd.Dir unset" outcome within
-// a bounded time, never as a hang — and it must route through BoundedStat, which
-// an unbounded os.Stat would not (the seam stall leaves it succeeding on the real
-// path and setting cmd.Dir, caught by the cwd assertion).
-func TestRunGitCommand_StalledGateStatIsBoundedAndFailsClosed(t *testing.T) {
-	for _, tc := range []struct {
+func TestRunGitCommand_StalledOriginReturnsBoundedAsUnknownNotGone(t *testing.T) {
+	const (
+		deadline = 700 * time.Millisecond
+		grace    = 300 * time.Millisecond
+	)
+	for _, runner := range []struct {
 		name string
 		run  func(g *GitWorktree, path string, args ...string) (string, error)
 	}{
 		{"runGitCommandContext", func(g *GitWorktree, path string, args ...string) (string, error) {
-			return g.runGitCommandContext(context.Background(), path, args...)
+			// A deadline-carrying context: only those are supervised. The
+			// context.Background() caller, runGitCommand, is unbounded on purpose.
+			ctx, cancel := context.WithTimeout(context.Background(), deadline)
+			defer cancel()
+			return g.runGitCommandContext(ctx, path, args...)
 		}},
 		{"runGitLocalCommand", func(g *GitWorktree, path string, args ...string) (string, error) {
 			return g.runGitLocalCommand(path, args...)
@@ -58,68 +65,144 @@ func TestRunGitCommand_StalledGateStatIsBoundedAndFailsClosed(t *testing.T) {
 			return g.runGitNetworkCommand(path, args...)
 		}},
 	} {
+		for _, gate := range []struct {
+			name    string
+			stalled bool
+		}{
+			// The stat stalls too: the gate cannot prove a directory, and git
+			// starts in neutralGitDir.
+			{"gate stat stalled", true},
+			// The stat answered before the mount stalled: the gate proved a
+			// directory, then git (or its chdir into the path before exec) blocked.
+			{"gate stat answered", false},
+		} {
+			t.Run(runner.name+"/"+gate.name, func(t *testing.T) {
+				sandboxHome(t)
+				shortenLocalTimeout(t, deadline)
+				shortenNetworkTimeout(t, deadline)
+				shortenWaitAbandonGrace(t, grace)
+				// 25ms scales to a 500ms stat bound, inside the deadline, so the
+				// stalled gate gives up before git's deadline does.
+				useRelocationIdentityTimeoutForTest(t, 25*time.Millisecond)
+				target := testguard.CanonicalTempDir(t)
+				if gate.stalled {
+					stallStatAt(t, target)
+				}
+				dirs := stallGitOutput(t)
+
+				type result struct {
+					out string
+					err error
+				}
+				done := make(chan result, 1)
+				start := time.Now()
+				go func() {
+					out, err := runner.run(&GitWorktree{}, target, "rev-parse", "--show-toplevel")
+					done <- result{out, err}
+				}()
+
+				var r result
+				select {
+				case r = <-done:
+				case <-time.After(60 * time.Second):
+					t.Fatal("the git runner HUNG on a git that cannot be reaped: the daemon's kill path " +
+						"wedges while holding killsInFlight, and the session cannot be deleted until restart")
+				}
+				elapsed := time.Since(start)
+
+				require.Error(t, r.err, "a git that never returned has no answer to give")
+				assert.Less(t, elapsed, deadline+grace+10*time.Second,
+					"the call must return within its deadline plus waitAbandonGrace")
+				assert.GreaterOrEqual(t, elapsed, deadline+grace,
+					"the runner must give an ordinary kill-and-reap the whole grace before giving up on it")
+				assert.ErrorIs(t, r.err, context.DeadlineExceeded,
+					"every teardown and relocation classifier keys on DeadlineExceeded to read unknown")
+				assert.ErrorIs(t, r.err, errEndedByContext,
+					"the local and network runners report their timeout only for an error the context ended")
+				assert.Contains(t, r.err.Error(), "af stopped waiting",
+					"the message must say the process is still running, not imply a clean failure")
+				assert.NotErrorIs(t, r.err, ErrRepoGone, "a stall is unknown, never a gone origin")
+				assert.False(t, definitiveMissingRepository(r.err),
+					"a stall must not read as git's own \"cannot change to\" answer")
+				assert.False(t, definitiveNonGitRepository(r.err, nil),
+					"a stall must not read as git's own \"not a git repository\" answer")
+
+				want := target
+				if gate.stalled {
+					want = neutralGitDir
+				}
+				select {
+				case dir := <-dirs:
+					assert.Equal(t, want, dir,
+						"git must start in the proven path, or in neutralGitDir when the gate could not prove "+
+							"one; an empty cmd.Dir would inherit the daemon's cwd")
+				default:
+					t.Fatal("the runner returned without ever handing git to its output")
+				}
+			})
+		}
+	}
+}
+
+// TestRunGitCommandContext_UnprovenDirectoryStartsInNeutralDir: a path the gate
+// cannot prove is a directory starts git in neutralGitDir, never on the
+// inherited cwd. Before #8072 it left cmd.Dir unset, so the child kept the
+// daemon's cwd, which can be a managed worktree, and a concurrent reap of that
+// worktree would SIGTERM it. The fake git prints its kernel cwd (see
+// fakeGitPrintsCwdOnPath), which is the only observable that distinguishes the
+// two: git's own output is the same either way.
+func TestRunGitCommandContext_UnprovenDirectoryStartsInNeutralDir(t *testing.T) {
+	file := filepath.Join(testguard.CanonicalTempDir(t), "not-a-directory")
+	require.NoError(t, os.WriteFile(file, nil, 0o644))
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"gone path", filepath.Join(testguard.CanonicalTempDir(t), "gone")},
+		{"regular file", file},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sandboxHome(t)
-			// A real, absolute directory: without the fix os.Stat succeeds here
-			// (so cmd.Dir = path and the cwd assertion below fails); with the fix
-			// BoundedStat consults the stalled seam and times out instead.
-			target := testguard.CanonicalTempDir(t)
 			fakeGitPrintsCwdOnPath(t)
-			stallStatAt(t, target)
-			useRelocationIdentityTimeoutForTest(t, 50*time.Millisecond)
 
-			type result struct {
-				out string
-				err error
-			}
-			done := make(chan result, 1)
-			start := time.Now()
-			go func() {
-				out, err := tc.run(&GitWorktree{}, target, "version")
-				done <- result{out, err}
-			}()
+			out, err := (&GitWorktree{}).runGitCommandContext(context.Background(), tc.path, "version")
+			require.NoError(t, err)
 
-			select {
-			case r := <-done:
-				require.NoError(t, r.err,
-					"a stalled gate stat must not surface a git failure: cmd.Dir is left unset but "+
-						"git still runs via -C path, so a healthy command still succeeds")
-				assert.Less(t, time.Since(start), 30*time.Second,
-					"the stalled gate stat must be abandoned at its deadline, not waited on — "+
-						"the daemon's kill path holds kills-in-flight across this call")
-				got := strings.TrimSpace(r.out)
-				testCwd, _ := os.Getwd()
-				assert.Equal(t, testCwd, got,
-					"a timed-out gate stat must leave cmd.Dir unset (fail-closed): the fake git then "+
-						"reports the inherited daemon cwd, not target. A plain os.Stat would succeed on "+
-						"the healthy real path and set cmd.Dir = target, which is the regression")
-			case <-time.After(60 * time.Second):
-				t.Fatal("the git runner HUNG on a stalled gate stat before git started: " +
-					"without a bounded stat the daemon's kill path wedges while holding killsInFlight, " +
-					"and the session becomes undeletable for the daemon's lifetime")
-			}
+			got := strings.TrimSpace(out)
+			testCwd, _ := os.Getwd()
+			assert.NotEqual(t, testCwd, got, "git must not start on the inherited (test-process) cwd")
+			assert.Equal(t, neutralGitDir, got, "git must start in neutralGitDir")
 		})
 	}
 }
 
-// TestRunGitCommand_GonePathLeavesCmdDirUnsetForClassifier guards the
-// repo-gone-classification contract the gate was designed to preserve: a path
-// that is not an existing directory must leave cmd.Dir unset so `git -C <gone>`
-// runs and fails with an *exec.ExitError (git's own non-zero exit), NOT a
-// fork/exec *os.PathError that setting cmd.Dir to a gone path would produce. The
-// repo-gone origin probe keys on that ExitError; a bounded stat returns the same
-// ENOENT an os.Stat did on a gone path, so classification is unchanged.
-func TestRunGitCommand_GonePathLeavesCmdDirUnsetForClassifier(t *testing.T) {
+// TestRunGitCommand_UnprovenDirectoryStillGivesTheClassifierGitsExit guards the
+// contract the gate exists for. The repo-gone origin probe classifies a missing
+// origin from git's own exit: `git -C <path>` fails with "cannot change to …"
+// and an *exec.ExitError. Setting cmd.Dir to that path would fail the fork/exec
+// with an *os.PathError instead. Starting in neutralGitDir must keep git's
+// answer, and definitiveMissingRepository must still recognise it, for a gone
+// path and for one that is not a directory.
+func TestRunGitCommand_UnprovenDirectoryStillGivesTheClassifierGitsExit(t *testing.T) {
 	sandboxHome(t)
-	gone := "/nonexistent-repo-gone-path-for-classifier"
+	file := filepath.Join(testguard.CanonicalTempDir(t), "not-a-directory")
+	require.NoError(t, os.WriteFile(file, nil, 0o644))
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"gone path", filepath.Join(testguard.CanonicalTempDir(t), "gone")},
+		{"regular file", file},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := (&GitWorktree{}).runGitCommandContext(
+				context.Background(), tc.path, "rev-parse", "--show-toplevel")
 
-	out, err := (&GitWorktree{}).runGitCommandContext(
-		context.Background(), gone, "rev-parse", "--show-toplevel")
-
-	var exitErr *exec.ExitError
-	require.Error(t, err, "a gone path must fail git, not silently succeed")
-	assert.True(t, errors.As(err, &exitErr),
-		"a gone path must surface an *exec.ExitError (git ran and exited non-zero), not a "+
-			"fork/exec PathError — cmd.Dir must be unset so the repo-gone classifier sees the exit code "+
-			"it keys on; got %T (%v) out=%q", err, err, out)
+			require.Error(t, err, "an unusable path must fail git, not silently succeed")
+			var exitErr *exec.ExitError
+			require.True(t, errors.As(err, &exitErr),
+				"git must run and exit non-zero, not fail to start: got %T (%v) out=%q", err, err, out)
+			assert.True(t, definitiveMissingRepository(err),
+				"the repo-gone classifier must still recognise git's answer, stderr=%q", exitErr.Stderr)
+		})
+	}
 }
