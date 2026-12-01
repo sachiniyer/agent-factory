@@ -131,14 +131,9 @@ func TestRunGitCommand_StalledOriginReturnsBoundedAsUnknownNotGone(t *testing.T)
 				if gate.stalled {
 					want = neutralGitDir
 				}
-				select {
-				case dir := <-dirs:
-					assert.Equal(t, want, dir,
-						"git must start in the proven path, or in neutralGitDir when the gate could not prove "+
-							"one; an empty cmd.Dir would inherit the daemon's cwd")
-				default:
-					t.Fatal("the runner returned without ever handing git to its output")
-				}
+				assert.Equal(t, want, enteredStalledGit(t, dirs),
+					"git must start in the proven path, or in neutralGitDir when the gate could not prove "+
+						"one; an empty cmd.Dir would inherit the daemon's cwd")
 			})
 		}
 	}
