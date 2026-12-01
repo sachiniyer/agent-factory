@@ -83,7 +83,14 @@ func RemoveWorktreeDir(repoRoot, worktreePath string) (bool, error) {
 		if err := proveOccupantRegistrationGone(worktreePath); err != nil {
 			return false, err
 		}
-		if _, err := os.Stat(worktreePath); os.IsNotExist(err) {
+		// Classify absence the way the proof layer directly above does
+		// (pathutil.IsAbsent): an ancestor component that is a plain file makes
+		// os.Stat fail with ENOTDIR, which os.IsNotExist does NOT recognize, so
+		// the gate used to fall through to os.RemoveAll — which also fails with
+		// ENOTDIR — and returned a plain, unclassified error that contradicts
+		// the idempotence contract ("a missing directory is not an error") and
+		// the proof layer's verdict on the identical observation (#2117).
+		if _, err := os.Stat(worktreePath); pathutil.IsAbsent(err) {
 			return false, nil
 		}
 		if rmErr := os.RemoveAll(worktreePath); rmErr != nil {
