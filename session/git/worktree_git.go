@@ -121,10 +121,11 @@ func (g *GitWorktree) runGitCommand(path string, args ...string) (string, error)
 // The deadline works by SIGKILLing git, which rescues every stall where git is
 // actually killable. A git wedged in an uninterruptible (D-state) syscall against
 // a dead mount keeps the SIGKILL pending and cannot be reaped, so no deadline
-// can end the process. What the runner can still end is its own wait: past the
-// deadline plus waitAbandonGrace it stops waiting, leaves that git running, and
-// reports the timeout as unknown (#8072). The caller returns either way; whether
-// the process died is the part nobody can promise.
+// can end the process. For a git stalled after exec, the runner can still end
+// its own wait: past the deadline plus waitAbandonGrace it stops waiting, leaves
+// that git running, and reports the timeout as unknown (#8072). Whether the
+// process died is the part nobody can promise. A stall before exec, in the
+// fork child's chdir into the path on Linux, is not rescued (#8108).
 func (g *GitWorktree) runGitLocalCommand(path string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), localGitTimeout)
 	defer cancel()
@@ -281,13 +282,16 @@ func (g *GitWorktree) runGitCommandContextWithEnvironment(
 	// keyed on the Cancel having run, which is what Reap gave it before (#7241).
 	//
 	// Supervised when ctx carries a deadline: a git the kernel will not let go of
-	// never returns from execgroup.Output, so past the deadline plus
+	// after exec never returns from execgroup.Output, so past the deadline plus
 	// waitAbandonGrace the runner stops waiting and reports the timeout instead
-	// (#8072). Not gated on canceled(): a child stuck in chdir on a dead mount
-	// never execs, so Start never returns and os/exec never calls Cancel, yet the
-	// deadline is still what ended the call. The process is left running; the
-	// error carries errEndedByContext and the deadline, so every caller reads it
-	// as the unknown a timeout already is.
+	// (#8072). Not gated on canceled(): giving up means the deadline ended the
+	// call, whether or not os/exec got as far as calling Cancel. The process is
+	// left running; the error carries errEndedByContext and the deadline, so
+	// every caller reads it as the unknown a timeout already is. A stall before
+	// exec, in the fork child's chdir(cmd.Dir) on Linux, is NOT rescued: the
+	// vfork'd child keeps the parent's scheduler slot, the next stop-the-world
+	// never completes, and the supervisor's timer stops with everything else.
+	// That case is tracked in #8108.
 	output, err, reaped := superviseGitOutput(ctx, cmd)
 	if !reaped {
 		return "", fmt.Errorf("git command failed: %w", endedByContext{gitNotReapedError(ctx, args)})

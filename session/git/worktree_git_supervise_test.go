@@ -14,11 +14,13 @@ import (
 )
 
 // stallGitOutput replaces gitOutputFn with a call that does not return until
-// the test ends, the way Start or Wait never returns for a git the kernel holds:
-// a SIGKILL pending in an uninterruptible syscall, or a child stuck in chdir on
-// a dead mount before it ever execs. A killable child always takes the ordinary
-// deadline path, so a real process cannot stand in for this. It returns the
-// cmd.Dir each call was handed, so a test can see where git would have started.
+// the test ends, the way Wait never returns for a git the kernel holds after
+// exec, with a SIGKILL pending in an uninterruptible syscall. A killable child
+// always takes the ordinary deadline path, so a real process cannot stand in
+// for this. It does not model a stall in the fork child's pre-exec chdir on
+// Linux, which stops the whole runtime and is not rescued (#8108). It returns
+// the cmd.Dir each call was handed, so a test can see where git would have
+// started.
 //
 // A test must take each call's dir (enteredStalledGit) before it ends. That
 // receive is what orders the call's entry, its read of gitOutputFn and its
@@ -139,10 +141,11 @@ func TestRepoGoneOriginProbe_UnreapableGitIsUnknownAndStaysFenced(t *testing.T) 
 	require.Error(t, err)
 	assert.ErrorIs(t, err, context.DeadlineExceeded, "a stalled probe is unknown")
 	assert.NotErrorIs(t, err, ErrRepoGone, "a stalled probe never authorizes deletion")
-	// The probe's git is what stalled, not something before it. The receive
-	// also orders the flight's call before this test's cleanup.
-	assert.Equal(t, target, enteredStalledGit(t, dirs),
-		"the probe's git must have started, in the proven origin directory")
+	// The probe's git is what stalled, not something before it; the receive
+	// fails the test if git was never reached. It also orders the flight's call
+	// before this test's cleanup. Which directory git started in is not
+	// asserted here: #8108 owns the healthy-path cmd.Dir.
+	enteredStalledGit(t, dirs)
 
 	// Well past the grace a supervised wait would have given the cancelled git.
 	time.Sleep(5 * grace)

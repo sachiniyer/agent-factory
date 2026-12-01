@@ -18,21 +18,30 @@ import (
 // network git call funnels through runGitCommandContextWithEnvironment while
 // the kill holds its per-session kills-in-flight guard.
 //
-// A deadline cannot rescue a git the kernel will not let go of, which is the
-// case the sibling runners' "A CONTEXT DEADLINE IS NOT ENOUGH" note in
-// worktree_remove_bounded.go measured. Wait blocks in waitpid before it reads
-// the context or WaitDelay, so a git wedged in an uninterruptible syscall on a
-// dead mount, with SIGKILL pending, never returns from execgroup.Output. Start
-// can block the same way: a child stuck in chdir to cmd.Dir on that mount never
-// execs, and os/exec waits for the exec. The kill then wedges under its guard
-// until the daemon restarts.
+// A deadline cannot rescue a git the kernel will not let go of after exec,
+// which is the case the sibling runners' "A CONTEXT DEADLINE IS NOT ENOUGH"
+// note in worktree_remove_bounded.go measured. Wait blocks in waitpid before
+// it reads the context or WaitDelay, so a git wedged in an uninterruptible
+// syscall on a dead mount, with SIGKILL pending, never returns from
+// execgroup.Output. The kill then wedges under its guard until the daemon
+// restarts.
 //
 // So the wait is supervised exactly as the siblings' is: past the deadline plus
 // waitAbandonGrace the runner stops waiting and returns a timeout. That leaks
 // one goroutine and one unreaped git, unavoidable while the kernel holds the
-// process, and the call returns, which is what the kill path needs. What is
-// guaranteed is that the caller gets an answer, and that the answer is the
-// unknown a timeout already is. Nothing promises that git died.
+// process, and the call returns, which is what the kill path needs. For a stall
+// after exec, the caller gets an answer, and that answer is the unknown a
+// timeout already is. Nothing promises that git died.
+//
+// The supervision does NOT rescue a stall before exec, in the fork child's
+// chdir(cmd.Dir) on Linux. When the gate's stat answered (from cache, say), the
+// runner sets cmd.Dir to the path. Go starts the child with
+// CLONE_VFORK|CLONE_VM through a raw syscall, so the parent thread keeps its
+// scheduler slot while the child runs. If the child's chdir then blocks on the
+// stalled mount, the next stop-the-world never completes. Every goroutine
+// stops, this supervisor's timer included, so the deadline never fires. That
+// gap comes from master (#5216 set cmd.Dir). hooks.go and the sibling bounded
+// runners share it, and it is tracked in #8108.
 
 // neutralGitDir is the working directory a git child starts in when the
 // runner cannot prove its target path is a directory: gone, not a directory,
@@ -45,8 +54,8 @@ import (
 const neutralGitDir = "/"
 
 // gitOutputFn runs the shared runner's command to completion: execgroup.Output.
-// A test replaces it with a call that never returns, the way Start or Wait
-// never returns for a git the kernel holds. A killable child always takes the
+// A test replaces it with a call that never returns, the way Wait never
+// returns for a git the kernel holds after exec. A killable child always takes the
 // ordinary deadline path, so a real process cannot reach the give-up branch,
 // and a test that exercised awaitOutput alone would stay green with nothing
 // calling it — the gap awaitCommandFn's tests closed for the siblings.

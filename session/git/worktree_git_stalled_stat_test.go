@@ -31,16 +31,20 @@ import (
 //     plus waitAbandonGrace (superviseGitOutput).
 //
 // So the regression below stalls both: the gate stat's seam (stallStatAt) and
-// the wait (stallGitOutput, which never returns, as Start or Wait never return
-// for a git the kernel holds). What it pins is what a kill needs: the call
+// the wait (stallGitOutput, which never returns, as Wait never returns for a
+// git the kernel holds after exec). What it pins is what a kill needs: the call
 // returns within the deadline plus the grace, its answer is the timeout every
 // caller already reads as unknown, and nothing in it can read as "the origin
 // is gone". It does not pin that git ran or succeeded; on a really stalled
 // mount git does neither.
 //
-// It also pins where git would have started: never the inherited cwd. A path
-// the gate could not prove is a directory gets neutralGitDir; the seam records
-// cmd.Dir, so that is observable without git running.
+// It does not cover a stall before exec, in the fork child's chdir(cmd.Dir) on
+// Linux. That stall stops the whole runtime, the supervisor's timer included,
+// and the runner does not rescue it (#8108).
+//
+// For the stalled-gate row it also pins where git would have started:
+// neutralGitDir, never the inherited cwd. The seam records cmd.Dir, so that is
+// observable without git running.
 
 func TestRunGitCommand_StalledOriginReturnsBoundedAsUnknownNotGone(t *testing.T) {
 	const (
@@ -72,8 +76,10 @@ func TestRunGitCommand_StalledOriginReturnsBoundedAsUnknownNotGone(t *testing.T)
 			// The stat stalls too: the gate cannot prove a directory, and git
 			// starts in neutralGitDir.
 			{"gate stat stalled", true},
-			// The stat answered before the mount stalled: the gate proved a
-			// directory, then git (or its chdir into the path before exec) blocked.
+			// The stat answered and git then blocked after exec. This row asserts
+			// only the bounded return and the unknown-class error. A stall in the
+			// fork child's pre-exec chdir(cmd.Dir) on Linux is not modelled here,
+			// and the runner does not rescue it (#8108).
 			{"gate stat answered", false},
 		} {
 			t.Run(runner.name+"/"+gate.name, func(t *testing.T) {
@@ -127,13 +133,14 @@ func TestRunGitCommand_StalledOriginReturnsBoundedAsUnknownNotGone(t *testing.T)
 				assert.False(t, definitiveNonGitRepository(r.err, nil),
 					"a stall must not read as git's own \"not a git repository\" answer")
 
-				want := target
+				// Taken on every row: the receive orders the stub's call before the
+				// cleanup (see stallGitOutput). Only the stalled-gate row asserts on it.
+				dir := enteredStalledGit(t, dirs)
 				if gate.stalled {
-					want = neutralGitDir
+					assert.Equal(t, neutralGitDir, dir,
+						"a gate that could not prove a directory must start git in neutralGitDir; an "+
+							"empty cmd.Dir would inherit the daemon's cwd")
 				}
-				assert.Equal(t, want, enteredStalledGit(t, dirs),
-					"git must start in the proven path, or in neutralGitDir when the gate could not prove "+
-						"one; an empty cmd.Dir would inherit the daemon's cwd")
 			})
 		}
 	}
