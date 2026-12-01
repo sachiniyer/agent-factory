@@ -48,6 +48,13 @@ type limitResumeBackend struct {
 	// the #6767 fixture for a notice whose submission returned without proof
 	// it landed.
 	sendStatus session.PromptDeliveryStatus
+
+	// onRecover runs inside Recover before its outcome, where a real local
+	// recover discharges a pending worktree-rebuild teardown (#8073); a fixture
+	// that owes one must discharge it here or ConfirmLive is held Lost.
+	onRecover func(*session.Instance)
+	// recoverErr, when non-nil, makes Recover fail with it after onRecover.
+	recoverErr error
 }
 
 func (b *limitResumeBackend) IsAlive(*session.Instance) (bool, error) {
@@ -59,12 +66,20 @@ func (b *limitResumeBackend) IsAlive(*session.Instance) (bool, error) {
 func (b *limitResumeBackend) Recover(i *session.Instance) error {
 	b.mu.Lock()
 	b.recoverCalls++
+	hook := b.onRecover
+	err := b.recoverErr
 	b.mu.Unlock()
 	// Mirror LocalBackend.Recover's guard: only a Lost session is recoverable.
 	// A LimitReached session composes to Ready, so this rejects it — which is the
 	// whole point of the P1 regression the fix removes.
 	if s := i.GetStatus(); s != session.Lost {
 		return fmt.Errorf("recover: session %q is %v, not Lost", i.Title, s)
+	}
+	if hook != nil {
+		hook(i)
+	}
+	if err != nil {
+		return err
 	}
 	_ = i.Transition(session.ConfirmLive())
 	return nil
