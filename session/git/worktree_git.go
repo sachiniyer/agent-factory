@@ -233,24 +233,12 @@ func (g *GitWorktree) runGitCommandContextWithEnvironment(
 	// remote needs auth and no terminal is attached. Force stable diagnostics so
 	// repository classification is fail-closed and locale-independent.
 	//
-	// repositoryPathEnvironment strips Git's repository-local selectors —
-	// including GIT_CONFIG_COUNT / GIT_CONFIG_PARAMETERS / GIT_CONFIG_KEY_* /
-	// GIT_CONFIG_VALUE_* — to block AMBIENT repo-local selection (#4202).
-	// afGitScopedEnvironment preserves those same count entries when the
-	// operator forwarded them WITH a host value through AF_GIT_FORWARDED
-	// (#7903), so the unconditional strip leaves the operator's forwarded
-	// config route (http.sslCAInfo and friends) silently inert for af's
-	// credentialed git. reinsertForwardedGitConfigCount re-applies the count
-	// entries the operator claimed after the strip: a count entry present in
-	// environment AND claimed in the forwarded set is a complete operator
-	// forward — afGitScopedEnvironment already dropped unforwarded count
-	// entries and NeutralizeIncompleteGitConfigCount pinned incomplete sets —
-	// so it must deliver, while an ambient count (AF_GIT_FORWARDED unset, e.g.
-	// the host daemon) has no matching claim and stays stripped, preserving
-	// #4202's protection. Non-count forwarded routes (GIT_CONFIG_GLOBAL,
-	// GIT_CONFIG_SYSTEM, XDG_CONFIG_HOME, the TLS env names) are not in
-	// repositoryPathEnvironment's strip list and need no re-insertion.
-	cmd.Env = reinsertForwardedGitConfigCount(environment, repositoryPathEnvironment(environment))
+	// repoLocalGitEnvironment strips Git's repository-local selectors —
+	// including the GIT_CONFIG_COUNT family — to block AMBIENT repo-local
+	// selection (#4202), then re-applies the count entries the operator
+	// forwarded WITH a host value through AF_GIT_FORWARDED so the claimed
+	// config route stays live for af's credentialed git (#7903).
+	cmd.Env = repoLocalGitEnvironment(environment)
 	// Own process group so the deadline kills git AND its transport child
 	// together. exec.CommandContext's default Cancel SIGKILLs only the git
 	// process, leaving ssh / git-remote-https orphaned and still holding the

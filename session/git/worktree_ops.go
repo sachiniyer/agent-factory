@@ -33,12 +33,42 @@ func (g *GitWorktree) Setup() error {
 		return err
 	}
 
-	// Check if branch exists using git CLI (much faster than go-git PlainOpen)
-	_, err := g.runGitCommand(g.repoPath, "show-ref", "--verify", fmt.Sprintf("refs/heads/%s", g.branchName))
-	branchExists := err == nil
+	// Route on a DETERMINATE branch-existence answer, and only on a determinate
+	// answer. The raw `git show-ref --verify` probe this replaces classified
+	// existence solely by `err == nil`, which conflated a genuine missing ref
+	// (silent exit 1) with indeterminate operational failures — a loud non-zero
+	// exit, an unreadable loose ref, a transient fork/exec or IO failure, an
+	// OOM-killed probe: any of them read as "branch does not exist" and routed
+	// into setupNewWorktree(), where the `git branch -D` on the stale-branch
+	// path silently deleted an existing branch holding unique unmerged commits
+	// and flipped branchCreatedByUs so a later Cleanup() treats it as
+	// disposable (#8037). The probe is therefore the hardened determinate one
+	// the reset/prune/recovery paths already gate on — exists only on a
+	// verified exists, create only on a verified absent, anything else fails
+	// the create before the branch-deleting path is reachable — run under the
+	// same scoped environment as every other setup git command, so an image's
+	// own global or system git config can neither change the answer nor fail
+	// the probe where the rest of setup succeeds (the #8045 regression). The
+	// CLI probe also stays the cheap fork 19d20d1's perf change bought:
+	// localBranchExists adds only filesystem stats around the same show-ref.
+	exists, probeErr := g.setupBranchExists()
+	if probeErr != nil {
+		// A refusal BEFORE any mutation, with the selected path unproven —
+		// the same class as the occupant-ownership refusal inside
+		// clearStaleWorktreePath, and it must carry the same marker. Without
+		// it the failed-create caller's deferred CleanupFailedCreate runs
+		// ordinary Kill→Cleanup, whose unconditional `worktree remove -f`
+		// would delete an occupant Setup never proved ours (#4342/#4352 —
+		// the widening the marker exists to prevent; a probe failure routed
+		// through setupNewWorktree on master reached the ownership gate
+		// before anything destructive, so this early return must preserve
+		// its contract).
+		return fmt.Errorf("%w: cannot determine whether branch %s exists in %s: %w",
+			ErrSetupRemovalOwnershipUnproven, g.branchName, g.repoPath, probeErr)
+	}
 
 	var setupErr error
-	if branchExists {
+	if exists {
 		setupErr = g.setupFromExistingBranch()
 	} else {
 		setupErr = g.setupNewWorktree()
@@ -428,24 +458,29 @@ func (g *GitWorktree) resolveOriginHead() string {
 
 // setupNewWorktree creates a new worktree from origin's default branch (or HEAD as fallback)
 func (g *GitWorktree) setupNewWorktree() error {
-	// We are creating the branch ourselves — Cleanup() may delete it.
-	g.branchCreatedByUs = true
-
 	// Clear the path: remove any worktree still registered there, then prune
-	// stale registrations BEFORE the branch delete below. Both commands are
-	// bounded and an ordinary failure is still ignored (the worktree usually
-	// doesn't exist) — see clearStaleWorktreePath for why a STALL must abort
-	// instead (#3424), for the prune-before-`branch -D` ordering, and for the
-	// #802 rule that keeps this path from deleting the directory.
+	// stale registrations BEFORE the add below. Both commands are bounded and
+	// an ordinary failure is still ignored (the worktree usually doesn't
+	// exist) — see clearStaleWorktreePath for why a STALL must abort instead
+	// (#3424), for the prune-before-add ordering, and for the #802 rule that
+	// keeps this path from deleting the directory.
 	if err := g.clearStaleWorktreePath(); err != nil {
 		return err
 	}
 
-	// Clean up any existing branch using git CLI (much faster than go-git
-	// PlainOpen). A missing branch is still ignored; only a stall aborts.
-	if err := g.deleteStaleSetupBranch(); err != nil {
-		return err
-	}
+	// NO ref deletion runs on this path. Setup reaches it only after a
+	// determinate-absent verdict for this branch (#8037), so there is nothing
+	// af should delete — a branch that materialized after the probe is NOT
+	// af's, and `git -C` treats names like @{-1} differently than the probe
+	// did (it resolves them through the HEAD reflog), so a stale-delete step
+	// can only destroy or misread a branch that was never verified absent.
+	// `worktree add -b` below refuses the materialized case itself with
+	// "already exists", which is git's answer for THIS root at THAT moment.
+	//
+	// branchCreatedByUs therefore flips only AFTER `worktree add -b` creates
+	// the ref (#8037 review, S2): set on entry it would stay true through any
+	// refusal below, and the following Cleanup() reads it as authority to
+	// `branch -D` a branch af never created.
 
 	// Try to base the new branch off origin's default branch for a fresh starting point.
 	// Fall back to HEAD if no remote is available.
@@ -471,6 +506,9 @@ func (g *GitWorktree) setupNewWorktree() error {
 		return g.annotateWorktreeAddError(
 			fmt.Errorf("failed to create worktree from commit %s: %w", baseCommit, err))
 	}
+
+	// af created the branch with the add above — Cleanup() may delete it.
+	g.branchCreatedByUs = true
 
 	return nil
 }
