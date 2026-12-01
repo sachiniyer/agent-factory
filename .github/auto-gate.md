@@ -945,16 +945,35 @@ verdict parsing, and the update-branch content-head proof, so the record and the
 gate cannot drift apart on what a covering verdict may name. Finding predicates
 and the hand gate's jq are unchanged.
 
-A `gh api` read that fails retries on a bounded backoff — and a rate-limit
-refusal floors each retry at a minute. When even that is spent, the sweep
-gives up exactly as it always has — but first it reads `gh api rate_limit`
-(a free probe that spends no core quota): a primary core exhaustion publishes
-its own recovery instant, and the incomplete record names it — in a
-`quotaResetAt` field of the marker JSON and as "The core quota resets at
-<ISO>." in the human text, so the instant survives whatever the length of
-the error message. An unreadable probe, quota remaining (a secondary
-limit), and every non-rate-limit failure name nothing and change nothing:
-the give-up and the record are the same as before.
+A `gh api` read that fails retries on a bounded backoff — a rate-limit
+refusal floors each retry at a minute, and honors a retry delay if one's
+text ever surfaces. When even that is spent, the sweep reads
+`gh api rate_limit` (a free probe that spends no quota itself, so waiting
+polls nothing that is limited) before giving up: a primary exhaustion of
+the pool the refused call draws from — `core` for REST routes, `graphql`
+for the force-push timeline query — publishes its own recovery instant,
+and a reset inside the bounds is waited out rather than degrading the run.
+One wait may run at most 10 minutes, all reset waits in a run share a
+20-minute budget, each reset instant is waited at most once, and the
+retried call lands a 10-second margin past the reset second with a fresh
+call's retry schedule — bounds that keep the sweep well inside Master
+Health Watch's hourly cadence, whose prompt forbids overlapping sweeps.
+Before any wait, this run's incomplete record is first written through
+`gh api graphql updateIssueComment` on the record's node id — the body
+riding stdin, since the live record can exceed the argv limit — a write
+on the GraphQL pool the exhausted core pool cannot refuse; a failed
+pre-wait write vetoes the wait and the run gives up as before, as does
+`--dry-run`, whose preview can never mutate or wait on the live record,
+and as does the absence of an existing record, which nothing stale can
+pose as. So a run cut short mid-wait — the task's shell may not outlive
+the wait — leaves the record honestly marked incomplete, stamped with
+the cut run's time and naming the reset it was waiting for, never the
+previous sweep's record posing as current. Resets beyond the bound, an
+already-waited reset, an unreadable probe, quota remaining (a secondary
+limit), and every non-rate-limit failure keep the original give-up: the
+incomplete record then names the reset in a `quotaResetAt` field
+whenever the probe could read it, and as "The core quota resets at
+<ISO>." in the human text.
 
 On a degraded evaluation, Auto Gate reads this record once and writes the
 outage duration to the job summary. It labels the watch's observation time;
