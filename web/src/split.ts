@@ -945,6 +945,13 @@ export class SplitView {
     if (heldFocus) {
       const fallback = leaves(this.tree)[0]?.id ?? null;
       this.focusedId = (siblingSubtree ? leaves(siblingSubtree)[0]?.id : null) ?? fallback;
+      // The focused pane's status becomes the header status. publishFocusedStatus
+      // before commit(): the successor already has a live terminal that never
+      // re-emits a status event, and the trailing refocus() cannot re-publish it
+      // (focusPane early-returns because focusedId was just re-pointed), so
+      // without this the store keeps the CLOSED pane's status (e.g. a stuck
+      // "reconnecting" + stale retryAt).
+      this.publishFocusedStatus();
     }
     this.commit();
     this.refocus();
@@ -1152,6 +1159,12 @@ export class SplitView {
           ? focusSuccessorAfterDrop(this.builtTree, this.focusedId, wanted)
           : null;
       this.focusedId = successor ?? desired[0]?.id ?? null;
+      // The focused pane's status becomes the header status. The successor already
+      // has a live terminal that never re-emits a status event on a no-rebuild pass,
+      // so without this the store keeps the DROPPED pane's status (e.g. a stale
+      // "reconnecting" + retryAt). A newly-built successor self-publishes too, so a
+      // redundant publish here is harmless; only the no-rebuild case needs it.
+      this.publishFocusedStatus();
     }
 
     // Fit the layout to the host (#6429): leaves the floors cannot hold drop
@@ -2236,6 +2249,14 @@ export class SplitView {
     if (landed) {
       this.focusedId = landed.id;
     }
+    // The focused pane's status becomes the header status. publishFocusedStatus
+    // before commit(): the no-rebuild center-drop successor already has a live
+    // terminal that never re-emits a status event, and the trailing refocus()
+    // cannot re-publish it (focusPane early-returns because focusedId was just
+    // re-pointed), so without this the store keeps the PREVIOUS pane's status
+    // (#4500 review). A no-op when the pane does not yet exist (the edge-split
+    // path: the new half's AttachTerminal self-publishes "connecting"→"open").
+    this.publishFocusedStatus();
     this.commit();
     this.refocus();
     return true;
@@ -2340,6 +2361,30 @@ export class SplitView {
     this.refocus();
   }
 
+  /** Publishes the FOCUSED pane's connection status as the header status — the
+   *  invariant "The focused pane's status becomes the header status." `focusPane`
+   *  calls this on an explicit focus move, and every OUT-OF-BAND `focusedId`
+   *  re-point that bypasses `focusPane` (a tab drop, a pane close, a reconcile
+   *  successor pick) must call it too. Those paths' trailing `refocus()` cannot
+   *  rely on a focus echo to re-publish: `focusPane` early-returns once
+   *  `focusedId` has been re-pointed to the leaf, and `onPaneFocus` only diverts
+   *  to `focusPane` when focus DIFFERS — so the compensating publish never fires,
+   *  and store.termStatus/termRetryAt would keep describing the PREVIOUS pane
+   *  (e.g. a stuck "reconnecting" + stale retryAt) until some unrelated event
+   *  churned it. The edge-split path self-corrects (a brand-new pane's
+   *  AttachTerminal emits "connecting"→"open" with focus already re-pointed), so
+   *  this is a no-op when the pane does not yet exist there. */
+  private publishFocusedStatus(): void {
+    const leafId = this.focusedId;
+    if (!leafId) {
+      return;
+    }
+    const pane = this.panes.get(leafId);
+    if (pane) {
+      this.cb.onStatus(pane.status, pane.status === "reconnecting" ? pane.retryAt : undefined);
+    }
+  }
+
   private focusPane(leafId: string): void {
     if (this.focusedId === leafId) {
       return;
@@ -2364,10 +2409,7 @@ export class SplitView {
       this.scheduleRefit();
     }
     // The focused pane's status becomes the header status.
-    const pane = this.panes.get(leafId);
-    if (pane) {
-      this.cb.onStatus(pane.status, pane.status === "reconnecting" ? pane.retryAt : undefined);
-    }
+    this.publishFocusedStatus();
     this.report();
   }
 
