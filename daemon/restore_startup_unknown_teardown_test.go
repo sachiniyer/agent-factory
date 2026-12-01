@@ -149,6 +149,41 @@ func TestRestoreSession_StartupUnknownTeardownPendingRecoveryFailureKeepsAPath(t
 	require.False(t, inst.RebuildTeardownPending())
 }
 
+// TestRestoreSession_StartupUnknownTeardownPendingGaveUpHistorySurvives pins
+// #8073 property 4 on the live-answer branch, and the impact the report
+// names: master's heal erased a committed give-up on a row that was still
+// Lost. The give-up record must survive a restore whose recovery fails, and
+// with automatic recovery stopped the error must say the explicit restore is
+// the retry.
+func TestRestoreSession_StartupUnknownTeardownPendingGaveUpHistorySurvives(t *testing.T) {
+	manager, repoID, inst, backend := stackedTeardownFixture(t)
+	require.True(t, inst.SetLostRestoreFailure(3, errors.New("agent exited at startup")))
+	setLimitBackendAlive(backend, true)
+	backend.mu.Lock()
+	backend.recoverErr = errors.New("recover: could not stop the pane surviving in the deleted worktree")
+	backend.mu.Unlock()
+
+	_, _, err := manager.RestoreSession(RestoreSessionRequest{
+		Title: inst.Title, RepoID: repoID, ID: inst.ID,
+	})
+	// The record first: it is what master's heal erased. Its attempt count is
+	// not pinned, because the failed recovery rewrites the record.
+	require.NotNil(t, inst.LostRestoreFailureSnapshot(),
+		"a restore that did not land erases no recorded give-up")
+	require.Error(t, err)
+	restore := shellsuggest.PositionalCommand("af", []string{"sessions", "restore"}, inst.Title)
+	require.Contains(t, err.Error(), "given up")
+	require.Contains(t, err.Error(), restore, "with automatic recovery stopped, the restore is the named retry")
+
+	require.Equal(t, session.LiveLost, inst.GetLiveness())
+	require.True(t, inst.RebuildTeardownPending())
+	view := inst.LifecycleView()
+	require.False(t, lostSessionWantsRestore(view), "the give-up keeps the automatic loop off the row")
+	require.True(t, view.AdmitsRuntimeAction(session.RuntimeActionRestoreLostOrDead),
+		"an explicit restore is still admitted")
+	require.NotNil(t, persistedInstanceByTitle(t, repoID, inst.Title).LostRestoreFailure)
+}
+
 // TestRestoreSession_StartupUnknownTeardownPendingSilentRefuses pins #8073
 // properties 3 and 4 on the no-answer branch. Nothing respawns on a name the
 // marker still doubts. The refusal names both exits as commands, and it

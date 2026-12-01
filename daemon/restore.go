@@ -457,25 +457,30 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 		if err := view.ValidateRuntimeAction(session.RuntimeActionRestoreLostOrDead); err != nil {
 			return "", fmt.Errorf("cannot restore: %w", err)
 		}
-		// The live answer confirms the marker's question, and only that one.
-		// StartupStateUnknown asks whether the runtime af recorded is
-		// ADDRESSABLE under the name it recorded (#2207): a probe under that
-		// spelling cannot prove absence. A live answer under that very name
-		// proves the binding. RebuildTeardownPending asks something else —
-		// whether the pane that answers is the FRESH one or a survivor bound
-		// to the deleted inode a worktree rebuild replaced — and the session
-		// layer refuses to let any live answer settle that, holding the row
-		// Lost (session/transition.go, #5371). So the answer resolves the
-		// marker but cannot heal a teardown-pending row in place.
+		// The live answer settles the marker's question, and only that one.
+		// The marker holds until a probe proves the recorded binding: a probe
+		// under the recorded spelling cannot prove the runtime absent (#2207),
+		// and the blind-teardown marker this row usually carries waits for
+		// "a recovery's own probe" to prove it (session/account_swap_confirm.go).
+		// This is that probe, and a live answer under the recorded name is
+		// that proof. RebuildTeardownPending asks something else: whether the
+		// pane that answered is the FRESH one or a survivor bound to the
+		// deleted inode a worktree rebuild replaced. The session layer lets
+		// no live answer settle that and holds the row Lost
+		// (session/transition.go, #5371). So the answer resolves the marker
+		// but cannot heal a teardown-pending row in place.
 		//
 		// Such a row goes to the fenced Recover below instead, which owns
 		// the teardown: LocalBackend.respawn closes every bound name and
-		// waits for its pane to exit, gates a blind close on the worktree's
-		// occupancy, checkpoints the discharge, and only then spawns — so the
-		// respawn lands on a name this probe confirmed and the teardown
-		// vacated. A failure there leaves the row Lost with the marker
-		// resolved, which keeps it in the automatic loop's reach and a
-		// repeat restore's (#8073 property 2).
+		// waits for its pane to exit, checks the worktree's occupancy after a
+		// blind close, checkpoints the discharge, and only then spawns. The
+		// respawn therefore lands on a name this probe confirmed and the
+		// teardown vacated. The occupancy check runs only after a blind
+		// close, so a detached writer outside tmux is not looked for when the
+		// answering pane closes observably — the same reach master's
+		// heal-then-automatic-recovery had. A failure leaves the row Lost
+		// with the marker resolved, in reach of the automatic loop and of a
+		// repeat restore (#8073 property 2).
 		heldLost := view.RebuildTeardownPending
 		if !heldLost {
 			if err := instance.Transition(session.ObserveLiveness(session.LiveRunning)); err != nil {
