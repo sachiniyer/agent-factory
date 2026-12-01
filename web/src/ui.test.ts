@@ -180,6 +180,85 @@ test("root is not openable while any op is in flight; idle root and non-root row
     "a non-root row is unchanged by this fence (its verbs are cleared by the projection)");
 });
 
+test("a live session stays openable through its agent tab's restore (#8053)", () => {
+  // OpRestoring withholds lifecycle_action because the op fence refuses a
+  // competing mutation — not because the row stopped being a live session.
+  // The restore respawns only the agent tab while sibling tabs keep their
+  // live panes and streams; unbinding the row here is what tore a shell pane
+  // down mid-keystroke and swallowed the input typed into it.
+  for (const lv of ["Lost", "Dead"] as const) {
+    assert.equal(
+      isOpenableSession(sess({ liveness: Liveness[lv], in_flight_op: InFlightOp.Restoring })),
+      true,
+      `a ${lv} row stays openable through its own restore`,
+    );
+  }
+  // Root gets the same exception — its agent tab restores the same way.
+  assert.equal(
+    isOpenableSession(
+      sess({ is_root: true, liveness: Liveness.Lost, in_flight_op: InFlightOp.Restoring }),
+    ),
+    true,
+    "a lost root under its own restore stays openable",
+  );
+  // An archived row's restore is the shelved-record case — nothing under it is
+  // live — so it stays inert.
+  assert.equal(
+    isOpenableSession(sess({ liveness: Liveness.Archived, in_flight_op: InFlightOp.Restoring })),
+    false,
+    "an archived row's restore stays inert",
+  );
+  // A restore projected on a row that never went lost stays fenced (the daemon
+  // only raises OpRestoring on Lost/Archived rows — fail closed on a shape it
+  // does not emit).
+  assert.equal(
+    isOpenableSession(sess({ liveness: Liveness.Ready, in_flight_op: InFlightOp.Restoring })),
+    false,
+    "a Ready row carrying OpRestoring stays fenced",
+  );
+  // Every OTHER op still fences a lost row.
+  for (const [name, op] of Object.entries(InFlightOp)) {
+    if (op === InFlightOp.None || op === InFlightOp.Restoring) continue;
+    assert.equal(
+      isOpenableSession(sess({ liveness: Liveness.Lost, in_flight_op: op })),
+      false,
+      `a Lost row with ${name} in flight stays fenced`,
+    );
+  }
+  // The same durable causes that fence root still fence a restoring row.
+  for (const [name, over] of Object.entries({
+    "id-less": { id: undefined },
+    "kill pending": { user_killed: true },
+    "startup unknown": { startup_state_unknown: true },
+    "account swap": { pending_account_swap: {} },
+    unreachable: { unreachable: { since: "2026-10-28T00:00:00Z", error: "x" } },
+  }) as Array<[string, Partial<SessionData>]>) {
+    assert.equal(
+      isOpenableSession(
+        sess({ liveness: Liveness.Lost, in_flight_op: InFlightOp.Restoring, ...over }),
+      ),
+      false,
+      `a restoring row fails closed: ${name}`,
+    );
+  }
+  // Openable does not grow a verb — the op fence still withholds the lifecycle
+  // action until the restore completes.
+  assert.equal(
+    isActionableSession(sess({ liveness: Liveness.Lost, in_flight_op: InFlightOp.Restoring })),
+    false,
+    "the restore fence still withholds the lifecycle verbs",
+  );
+});
+
+test("a restoring row stays clickable and reads working, not inert (#8053)", () => {
+  const { el, open } = row({ liveness: Liveness.Lost, in_flight_op: InFlightOp.Restoring });
+  assert.equal(el.dataset.state, "working", "the op still reads as working");
+  assert.notEqual(el.getAttribute("aria-disabled"), "true", "the row must not read as disabled");
+  assert.ok(!el.className.includes("af-row-inert"), "the row must not be styled inert");
+  el.click();
+  assert.equal(open.calls, 1, "a click still opens the row mid-restore");
+});
+
 test("a healthy root row is clickable and carries no lifecycle controls (#5406)", () => {
   const { el, open } = row({ is_root: true, can_kill: true });
   assert.notEqual(el.getAttribute("aria-disabled"), "true", "root must not read as disabled");

@@ -54,6 +54,7 @@ import {
   isArchived,
   hasInFlightOp,
   isCreating,
+  isRestoringLiveSession,
   idleReasonDetail,
   unreachableDetail,
   isLimitReached,
@@ -174,27 +175,45 @@ export function isActionableSession(s: SessionData): s is ActionableSession {
 /** Whether a row may be opened (selected into a pane, attached, walked by j/k).
  *  Every lifecycle-actionable row can. The reserved root agent can too, though the
  *  daemon withholds archive/restore from it by design (#5406), so lifecycle_action
- *  alone would leave a healthy root unclickable. Root still fails closed on the same
- *  durable causes that make any other row inert (#4394). Opening is deliberately
+ *  alone would leave a healthy root unclickable. Opening is deliberately
  *  separate from the lifecycle verbs: those stay keyed to isActionableSession, so
- *  root never grows an Archive or Restore control. The root exception is "openable
- *  unless an op is in flight or it is gone" (#6104): the optimistic kill/archive
- *  projection sets in_flight_op but not user_killed, and it clears the verbs that
- *  keep ordinary rows inert, so root must read the op itself. */
+ *  root never grows an Archive or Restore control.
+ *
+ *  Two kinds of rows open despite carrying no verb, and both still fail closed
+ *  on the same durable causes that make any other row inert (#4394):
+ *
+ *   - a live session under its own RESTORE (#8053): OpRestoring withholds
+ *     lifecycle_action because the op fence exists to refuse a competing
+ *     archive/restore — not because the row stopped being a live session. The
+ *     restore respawns only the agent tab while sibling tabs keep their live
+ *     panes (isRestoringLiveSession), and syncSplit + the keyboard gate read
+ *     this predicate, so dropping the row here is what tore a live shell pane
+ *     down mid-keystroke and swallowed the input typed into it. Every OTHER op
+ *     either has no live pane yet or is ending the one it has (#6104), so it
+ *     still fences the row.
+ *
+ *   - the reserved root agent (#5406): "openable unless an op is in flight or
+ *     it is gone" (#6104): the optimistic kill/archive projection sets
+ *     in_flight_op but not user_killed, and it clears the verbs that keep
+ *     ordinary rows inert, so root must read the op itself. */
 export function isOpenableSession(s: SessionData): s is SessionData & { id: string } {
   if (isActionableSession(s)) {
     return true;
   }
-  return (
-    s.is_root === true &&
-    typeof s.id === "string" &&
-    s.id !== "" &&
-    !hasInFlightOp(s) &&
-    s.user_killed !== true &&
-    s.startup_state_unknown !== true &&
-    s.pending_account_swap === undefined &&
-    !s.unreachable
-  );
+  if (
+    typeof s.id !== "string" ||
+    s.id === "" ||
+    s.user_killed === true ||
+    s.startup_state_unknown === true ||
+    s.pending_account_swap !== undefined ||
+    s.unreachable
+  ) {
+    return false;
+  }
+  if (isRestoringLiveSession(s)) {
+    return true;
+  }
+  return s.is_root === true && !hasInFlightOp(s);
 }
 
 export type RetryActionPresentation = {

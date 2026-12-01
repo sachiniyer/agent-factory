@@ -174,10 +174,31 @@ export function isWorking(s: SessionData): boolean {
 
 /** True while ANY client-visible op is in flight (create, kill, archive, restore,
  * replace, respawn). Every one of them either has no live pane yet or is about to
- * end the current one, so a row carrying one is not a place to open or stay bound
- * to. One predicate rather than a list, so a new op is fenced by default (#6104). */
+ * end the current one — with one exception, isRestoringLiveSession, where the
+ * op respawns only the agent tab while sibling tabs stay live — so a row
+ * carrying one is not a place to open or stay bound to. One predicate rather
+ * than a list, so a new op is fenced by default (#6104). */
 export function hasInFlightOp(s: SessionData): boolean {
   return (s.in_flight_op ?? InFlightOp.None) !== InFlightOp.None;
+}
+
+/** True while a restore runs on a session that was LIVE — liveness Lost or
+ * Dead, so an Archived row's restore (the shelved-record case, nothing under
+ * it live) does not qualify. The restore respawns only the agent tab while
+ * its sibling tabs keep their own live tmux sessions, and the daemon keeps
+ * every tab's PTY broker — and each stream already attached to it — across
+ * the respawn (resetBrokerCaptures, #1682). Treating such a row as
+ * unopenable is what tore a live shell pane down mid-keystroke and swallowed
+ * the input typed into it (#8053), so the web keeps the row openable: the
+ * bound panes — and the keyboard routed to them — survive the op. The
+ * lifecycle verbs still stay withheld; the op fence keeps refusing the
+ * competing archive/restore mutation lifecycleActionFor exists to block. */
+export function isRestoringLiveSession(s: SessionData): boolean {
+  const lv = livenessOf(s);
+  return (
+    (s.in_flight_op ?? InFlightOp.None) === InFlightOp.Restoring &&
+    (lv === Liveness.Lost || lv === Liveness.Dead)
+  );
 }
 
 /** True only for the daemon-owned create operation. Unlike isWorking (which also

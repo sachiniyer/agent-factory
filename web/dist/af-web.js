@@ -6620,6 +6620,10 @@ function isWorking(s) {
 function hasInFlightOp(s) {
   return (s.in_flight_op ?? InFlightOp.None) !== InFlightOp.None;
 }
+function isRestoringLiveSession(s) {
+  const lv = livenessOf(s);
+  return (s.in_flight_op ?? InFlightOp.None) === InFlightOp.Restoring && (lv === Liveness.Lost || lv === Liveness.Dead);
+}
 function isCreating(s) {
   return (s.in_flight_op ?? InFlightOp.None) === InFlightOp.Creating;
 }
@@ -7068,7 +7072,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "4b9f4acf4d0c";
+var CLIENT_VERSION = "9a2eb0c9d50b";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -19463,7 +19467,13 @@ function isOpenableSession(s) {
   if (isActionableSession(s)) {
     return true;
   }
-  return s.is_root === true && typeof s.id === "string" && s.id !== "" && !hasInFlightOp(s) && s.user_killed !== true && s.startup_state_unknown !== true && s.pending_account_swap === void 0 && !s.unreachable;
+  if (typeof s.id !== "string" || s.id === "" || s.user_killed === true || s.startup_state_unknown === true || s.pending_account_swap !== void 0 || s.unreachable) {
+    return false;
+  }
+  if (isRestoringLiveSession(s)) {
+    return true;
+  }
+  return s.is_root === true && !hasInFlightOp(s);
 }
 function retryActionForSession(s) {
   if (isPendingAgentHandoffDeliveryUnconfirmed(s) && s.startup_state_unknown === true && hasLimitWallLiveness(s)) {
