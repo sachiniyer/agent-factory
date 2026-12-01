@@ -63,7 +63,7 @@ import (
 // wrapper drops the bare-layout flag the destructive path (DeleteLocalBranch)
 // reuses to keep its `git branch -D` pinned to the same repo the probe verified.
 func LocalBranchExists(repoRoot, branch string) (bool, error) {
-	exists, _, err := localBranchExists(repoRoot, branch)
+	exists, _, err := localBranchExists(repoRoot, branch, os.Environ())
 	return exists, err
 }
 
@@ -76,6 +76,16 @@ func LocalBranchExists(repoRoot, branch string) (bool, error) {
 // is fail-open (a bare root that loses HEAD/objects/refs between probe and
 // delete would read as non-bare and let `git -C` discover an enclosing repo).
 //
+// `environ` is the pre-sanitization environment the probe's git commands
+// inherit: repoLocalGitEnvironment strips the repository-local selectors out
+// of it and re-applies operator-forwarded config routes, the same env pipeline
+// every other af git command runs. The reset/prune callers pass os.Environ();
+// the worktree SETUP path passes the worktree's scoped command environment
+// (gitCommandEnvironment) so an image's own global or system git config cannot
+// change the answer or make the probe fail where the rest of setup succeeds
+// (#8037, and the #8045 regression that routing the probe through this
+// function's old os.Environ() base introduced).
+//
 // Every filesystem observation here is bounded, not just the git calls: on the
 // stalled mount the git bound exists for, a raw stat of the root, of .git or of
 // the bare layout blocks just as hard, and the reset would never reach the
@@ -84,7 +94,7 @@ func LocalBranchExists(repoRoot, branch string) (bool, error) {
 // symlink or a gitfile) and the loose-ref check through BoundedLstat. A stat
 // that hits its deadline is UNKNOWN and returns ErrBranchDeletionTimedOut, the
 // same class a stalled git gets; only ENOENT is determinate absence.
-func localBranchExists(repoRoot, branch string) (exists, bare bool, err error) {
+func localBranchExists(repoRoot, branch string, environ []string) (exists, bare bool, err error) {
 	if repoRoot == "" || branch == "" {
 		return false, false, nil
 	}
@@ -132,7 +142,7 @@ func localBranchExists(repoRoot, branch string) (exists, bare bool, err error) {
 	// repository — the same reason the bounded runner sanitizes its env
 	// (worktree_remove_bounded.go). A foreign repo coincidentally holding the
 	// branch would fabricate a recovery handle that does not exist here.
-	repoEnv := append(repositoryPathEnvironment(os.Environ()), "GIT_TERMINAL_PROMPT=0")
+	repoEnv := append(repoLocalGitEnvironment(environ), "GIT_TERMINAL_PROMPT=0")
 	if bare {
 		// repositoryPathEnvironment stripped any inherited GIT_DIR; pin Git to
 		// repoRoot so the bare fall-through probes exactly this directory and
@@ -241,7 +251,7 @@ func DeleteLocalBranch(repoRoot, branch string) (bool, error) {
 	// repo and force-delete a same-named parent branch while the intended bare
 	// ref survives. The probe already established the repo's layout; preserve
 	// that identity for the deletion.
-	exists, bare, err := localBranchExists(repoRoot, branch)
+	exists, bare, err := localBranchExists(repoRoot, branch, os.Environ())
 	if err != nil {
 		return false, fmt.Errorf("cannot establish whether branch %s exists in %s: %w", branch, repoRoot, err)
 	}
@@ -249,14 +259,14 @@ func DeleteLocalBranch(repoRoot, branch string) (bool, error) {
 		return false, nil
 	}
 	// The deletion must run with the same sanitized environment as the
-	// existence probe above: repositoryPathEnvironment strips an inherited
+	// existence probe above: repoLocalGitEnvironment strips an inherited
 	// GIT_DIR (a hook-launched daemon could otherwise redirect `git branch -D`
 	// at a foreign repo and delete a same-named branch there while the intended
 	// branch sits untouched), and a bare root pins GIT_DIR (absolute, matching
 	// the probe) so the deletion acts on the bare root and not an enclosing
 	// repo. A bare root has no .git child, so `git -C repoRoot branch -D`
 	// without the pin would discover an enclosing repo and delete there.
-	delEnv := append(repositoryPathEnvironment(os.Environ()), "GIT_TERMINAL_PROMPT=0")
+	delEnv := append(repoLocalGitEnvironment(os.Environ()), "GIT_TERMINAL_PROMPT=0")
 	if bare {
 		absRepoRoot, err := filepath.Abs(repoRoot)
 		if err != nil {

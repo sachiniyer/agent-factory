@@ -33,12 +33,32 @@ func (g *GitWorktree) Setup() error {
 		return err
 	}
 
-	// Check if branch exists using git CLI (much faster than go-git PlainOpen)
-	_, err := g.runGitCommand(g.repoPath, "show-ref", "--verify", fmt.Sprintf("refs/heads/%s", g.branchName))
-	branchExists := err == nil
+	// Route on a DETERMINATE branch-existence answer, and only on a determinate
+	// answer. The raw `git show-ref --verify` probe this replaces classified
+	// existence solely by `err == nil`, which conflated a genuine missing ref
+	// (silent exit 1) with indeterminate operational failures — a loud non-zero
+	// exit, an unreadable loose ref, a transient fork/exec or IO failure, an
+	// OOM-killed probe: any of them read as "branch does not exist" and routed
+	// into setupNewWorktree(), where the `git branch -D` on the stale-branch
+	// path silently deleted an existing branch holding unique unmerged commits
+	// and flipped branchCreatedByUs so a later Cleanup() treats it as
+	// disposable (#8037). The probe is therefore the hardened determinate one
+	// the reset/prune/recovery paths already gate on — exists only on a
+	// verified exists, create only on a verified absent, anything else fails
+	// the create before the branch-deleting path is reachable — run under the
+	// same scoped environment as every other setup git command, so an image's
+	// own global or system git config can neither change the answer nor fail
+	// the probe where the rest of setup succeeds (the #8045 regression). The
+	// CLI probe also stays the cheap fork 19d20d1's perf change bought:
+	// localBranchExists adds only filesystem stats around the same show-ref.
+	exists, probeErr := g.setupBranchExists()
+	if probeErr != nil {
+		return fmt.Errorf("cannot determine whether branch %s exists in %s: %w",
+			g.branchName, g.repoPath, probeErr)
+	}
 
 	var setupErr error
-	if branchExists {
+	if exists {
 		setupErr = g.setupFromExistingBranch()
 	} else {
 		setupErr = g.setupNewWorktree()
