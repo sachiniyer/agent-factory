@@ -107,6 +107,29 @@ func (g *GitWorktree) RebuildFreshFromRecordedBase() error {
 	// af created the branch with the command above — Cleanup() may delete it,
 	// including when the add below fails after the ref exists.
 	g.branchCreatedByUs = true
+	// Arm the ownership fact durably BEFORE the unbounded `worktree add` opens
+	// its crash window. branchCreatedByUs is otherwise in-memory only, and its
+	// first durable write carrying the flipped value sits only after Recover
+	// returns (the persist-on-failure and settlement writes) — so a SIGKILL/OOM
+	// during the add leaves a durable ref beside a persisted `false`. The
+	// reloaded session then carries that stale `false` through
+	// RebuildFromExistingBranch (the ref exists, so the fresh path refuses), and
+	// Cleanup() never deletes the branch af itself made — orphaning it through
+	// every later kill and same-title retry (#8066 crash window). This mirrors
+	// the rebuild's own teardown arming, SetRebuildTeardownPending(true), which
+	// goes durable before the rebuild precisely "so the rebuilt directory and
+	// the obligation can never be separated by a crash": the ref is durable the
+	// instant `git branch` returns, so the ownership fact must go durable on
+	// that same success. A failed persist fails the rebuild closed (the row stays
+	// Lost/retryable; the in-memory flag stays true so an in-process Cleanup
+	// still deletes the ref); a nil callback (tests, the create path before its
+	// first persist) fires nothing and preserves the historical behaviour.
+	if notify := g.branchOwnershipNotifySnapshot(); notify != nil {
+		if err := notify(); err != nil {
+			return g.annotateGitWriteError(
+				fmt.Errorf("could not make branch ownership durable before recreating worktree %s: %w", g.worktreePath, err))
+		}
+	}
 	if _, err := g.runGitCommand(g.repoPath, "worktree", "add", g.worktreePath, g.branchName); err != nil {
 		return g.annotateWorktreeAddError(
 			fmt.Errorf("failed to create fresh worktree from commit %s: %w", baseCommit, err))

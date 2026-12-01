@@ -382,6 +382,11 @@ func (m *Manager) restoreArchivedInstance(instance *session.Instance, repoID, ti
 	// both its transitions (#5371 review). Install the checkpoint the setter
 	// requires.
 	instance.SetRebuildTeardownNotify(m.rebuildTeardownNotify(repoID))
+	// A fresh rebuild arms branch ownership durably before its `worktree add` —
+	// the same whole-row persist the teardown arming uses — so a SIGKILL/OOM in
+	// that window cannot strand an af-created branch beside a persisted `false`
+	// (#8066 crash window).
+	instance.SetBranchOwnershipNotify(m.rebuildTeardownNotify(repoID))
 	instance.SetRebuildTeardownRuntimesStop(func(i *session.Instance) error {
 		return m.stopVSCodeForInstance(key, i.ID)
 	})

@@ -412,6 +412,19 @@ func (g *GitWorktree) setupNewWorktree() error {
 	// af created the branch with the command above — Cleanup() may delete it,
 	// including when the add below fails after the ref exists.
 	g.branchCreatedByUs = true
+	// Arm the ownership fact durably BEFORE the unbounded `worktree add` opens
+	// its crash window, mirroring RebuildFreshFromRecordedBase's pre-add arm. A
+	// nil callback (the create path before the instance's first persist, and the
+	// git-package tests) fires nothing and preserves the historical in-memory
+	// behaviour; a daemon that has installed a durable writer makes the fact
+	// survive a SIGKILL/OOM during the add. See RebuildFreshFromRecordedBase for
+	// the full rationale (#8066 crash window).
+	if notify := g.branchOwnershipNotifySnapshot(); notify != nil {
+		if err := notify(); err != nil {
+			return g.annotateGitWriteError(
+				fmt.Errorf("could not make branch ownership durable before creating worktree %s: %w", g.worktreePath, err))
+		}
+	}
 
 	// Create a new worktree on the branch just made.
 	// This starts the worktree with a clean slate without inheriting uncommitted changes.
