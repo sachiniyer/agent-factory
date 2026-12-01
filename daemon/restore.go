@@ -642,6 +642,11 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 	// A rebuild teardown obligation must be durable when it is set and again
 	// when it is discharged — before any replacement launches (#5371 review).
 	instance.SetRebuildTeardownNotify(m.rebuildTeardownNotify(repoID))
+	// A fresh rebuild arms branch ownership durably before its unbounded
+	// `worktree add` — the same whole-row persist the teardown arming uses — so
+	// a SIGKILL/OOM in that window cannot strand an af-created branch beside a
+	// persisted `false` (#8066 crash window).
+	instance.SetBranchOwnershipNotify(m.rebuildTeardownNotify(repoID))
 	instance.SetRebuildTeardownRuntimesStop(func(i *session.Instance) error {
 		return m.stopVSCodeForInstance(key, i.ID)
 	})

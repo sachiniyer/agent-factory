@@ -80,6 +80,39 @@ func (i *Instance) SetRepoGoneFinalizationCheckpoint(checkpoint func() error) fu
 	return gw.SetRepoGoneFinalizationCheckpoint(checkpoint)
 }
 
+// SetBranchOwnershipNotify installs the daemon's durable row-persist callback the
+// fresh rebuild/create fires the instant its `git branch` succeeds — before the
+// unbounded `worktree add` opens the crash window that can otherwise strand an
+// af-created branch beside a persisted `false` (#8066 crash window). It takes the
+// same func(*Instance) error shape as SetRebuildTeardownNotify: the row write is
+// identical, and the git-layer callback closes over this instance so the persist
+// reads the freshly-flipped branchCreatedByUs at fire time. Installed at every
+// recover/respawn entry point alongside SetRebuildTeardownNotify; the create path
+// before its first persist and the git-package tests leave it unset (nil → the
+// git layer fires nothing, preserving the historical in-memory behaviour).
+func (i *Instance) SetBranchOwnershipNotify(notify func(*Instance) error) {
+	i.mu.RLock()
+	gw := i.gitWorktree
+	i.mu.RUnlock()
+	if gw == nil {
+		return
+	}
+	gw.SetBranchOwnershipNotify(func() error { return notify(i) })
+}
+
+// BranchOwnershipNotifyInstalledForTest reports whether a durable branch-ownership
+// writer is installed on this instance's worktree, so a daemon test can prove a
+// recover entry point armed it before the rebuild that can strand a branch.
+func (i *Instance) BranchOwnershipNotifyInstalledForTest() bool {
+	i.mu.RLock()
+	gw := i.gitWorktree
+	i.mu.RUnlock()
+	if gw == nil {
+		return false
+	}
+	return gw.HasBranchOwnershipNotify()
+}
+
 // WorktreeRelocationRecovery snapshots the durable relocation lifecycle — a
 // recovery record or an active consumed claim, projected to record form — for
 // this instance's worktree. Deliberately not gated on started: destruction
