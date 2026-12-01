@@ -767,6 +767,18 @@ only needs the workspace tooling:
   `SSH_ASKPASS`, `EDITOR`, `VISUAL`). Both `false` and `cat` degrade
   gracefully if absent: git reports the program missing rather than
   silently running anything else.
+- **`env`** — on a credential-mount or account-scoped session, the
+  provisioning scripts that run through `execSh`/`execSessionSh`
+  re-exec under `env -i` (`trustPathUnpinnedScript`) so af's
+  provisioning git runs under an af-owned environment (above); an image
+  without `env` fails those steps (workspace setup, the root-run `chmod`
+  prep, git clone/fetch/checkout) before git runs. The other
+  provisioning `docker exec`s — the `id` probe, mkdir/chown prep,
+  mount-table reads, write checks, banner poll — bypass the wall and run
+  without `env`. A plain session (no `--account`, no credential mount)
+  bypasses the wall too (`trustPathUnpinnedScript` returns the script
+  unchanged when both `credentialMounts` and `spec.Account.Dir` are
+  empty), so `env` is not required there.
 - **`stat`**, **`mkdir`**, **`chown`**, **`find`** and **`id`** — af probes the container's
   default user and prepares a writable HOME and `/workspace` for that uid, so a
   BYO image that sets a non-root `USER` directive (a common hardening practice)
