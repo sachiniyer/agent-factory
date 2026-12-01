@@ -554,6 +554,22 @@ func stagedReading(pane string, probe deliveryProbe, bound stagedEvidence, bound
 	if searchEnd > len(rows) {
 		searchEnd = len(rows)
 	}
+	// composerRegion stops at the first content row after an interior blank
+	// — textually the same shape as a footer — so a multiline literal draft
+	// whose completion tail sits past that blank is omitted, the bound tail
+	// reads Gone while it is still staged, and the stale pre-Enter landed
+	// observation stands (rounding an unsubmitted prompt up to delivered).
+	// The frame's own closing border separates the two, exactly as it does
+	// for stagedDraftReading: when draftClosedByFrame proves the post-blank
+	// content is interior draft, retain those rows up to the border.
+	if draftClosedByFrame(rows, anchor) {
+		for k := searchEnd; k < len(rows); k++ {
+			if composerHardBorder(rows[k]) {
+				break
+			}
+			searchEnd = k + 1
+		}
+	}
 	if blockStart > searchEnd {
 		blockStart = anchor
 	}
