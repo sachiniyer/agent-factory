@@ -7072,7 +7072,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "2ff42e9e0849";
+var CLIENT_VERSION = "c7c78ee7f77a";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -16002,9 +16002,13 @@ var SplitView = class {
     }
     const ratio = this.sessionId && this.proposalRatios.get(this.sessionId) || 0.5;
     const apply = awaited ? rebindTab : showTab;
+    const prev = this.focusedId;
     const next = apply(this.tree, this.focusedId, tab, this.tabKinds, this.narrow(), ratio);
     this.tree = next.tree;
     this.focusedId = next.focus;
+    if (this.focusedId !== prev) {
+      this.publishFocusedStatus();
+    }
     return true;
   }
   /** Gives the keyboard to the focused pane's terminal (attach), returning whether
@@ -16166,6 +16170,7 @@ var SplitView = class {
     if (heldFocus) {
       const fallback = leaves(this.tree)[0]?.id ?? null;
       this.focusedId = (siblingSubtree ? leaves(siblingSubtree)[0]?.id : null) ?? fallback;
+      this.publishFocusedStatus();
     }
     this.commit();
     this.refocus();
@@ -16323,6 +16328,7 @@ var SplitView = class {
     if (!this.focusedId || !wanted.has(this.focusedId)) {
       const successor = this.focusedId && this.builtTree ? focusSuccessorAfterDrop(this.builtTree, this.focusedId, wanted) : null;
       this.focusedId = successor ?? desired[0]?.id ?? null;
+      this.publishFocusedStatus();
     }
     const hostW = this.host ? this.host.clientWidth : 0;
     const hostH = this.host ? this.host.clientHeight : 0;
@@ -16953,6 +16959,7 @@ var SplitView = class {
     if (landed) {
       this.focusedId = landed.id;
     }
+    this.publishFocusedStatus();
     this.commit();
     this.refocus();
     return true;
@@ -17047,6 +17054,29 @@ var SplitView = class {
     this.focusPane(leafId);
     this.refocus();
   }
+  /** Publishes the FOCUSED pane's connection status as the header status — the
+   *  invariant "The focused pane's status becomes the header status." `focusPane`
+   *  calls this on an explicit focus move, and every OUT-OF-BAND `focusedId`
+   *  re-point that bypasses `focusPane` (a tab drop, a pane close, a reconcile
+   *  successor pick) must call it too. Those paths' trailing `refocus()` cannot
+   *  rely on a focus echo to re-publish: `focusPane` early-returns once
+   *  `focusedId` has been re-pointed to the leaf, and `onPaneFocus` only diverts
+   *  to `focusPane` when focus DIFFERS — so the compensating publish never fires,
+   *  and store.termStatus/termRetryAt would keep describing the PREVIOUS pane
+   *  (e.g. a stuck "reconnecting" + stale retryAt) until some unrelated event
+   *  churned it. The edge-split path self-corrects (a brand-new pane's
+   *  AttachTerminal emits "connecting"→"open" with focus already re-pointed), so
+   *  this is a no-op when the pane does not yet exist there. */
+  publishFocusedStatus() {
+    const leafId = this.focusedId;
+    if (!leafId) {
+      return;
+    }
+    const pane = this.panes.get(leafId);
+    if (pane) {
+      this.cb.onStatus(pane.status, pane.status === "reconnecting" ? pane.retryAt : void 0);
+    }
+  }
   focusPane(leafId) {
     if (this.focusedId === leafId) {
       return;
@@ -17058,10 +17088,7 @@ var SplitView = class {
       this.pendingRefocus = true;
       this.scheduleRefit();
     }
-    const pane = this.panes.get(leafId);
-    if (pane) {
-      this.cb.onStatus(pane.status, pane.status === "reconnecting" ? pane.retryAt : void 0);
-    }
+    this.publishFocusedStatus();
     this.report();
   }
   applyFocusClass() {
