@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/sachiniyer/agent-factory/internal/pathutil"
 )
 
 // Deletion-side guards for `af sessions prune --apply` (#5189). They run inside
@@ -699,8 +701,16 @@ func gitfileTarget(path string) (string, error) {
 		return "", fmt.Errorf("%s is a .git file but not a gitdir pointer", path)
 	}
 	target := strings.TrimSpace(rest)
+	// A relative target resolves the way git resolves it on access — against
+	// the kernel's spelling of the gitfile's own directory, never lexically
+	// (#8003 F2). The bounded eval keeps the resolution inside this scan's own
+	// deadline discipline rather than an unbounded walk.
 	if !filepath.IsAbs(target) {
-		target = filepath.Join(filepath.Dir(path), target)
+		resolved, rerr := pathutil.ResolveRelativeTarget(filepath.Dir(path), target, boundedEvalSymlinks)
+		if rerr != nil {
+			return "", fmt.Errorf("%s names a relative gitdir %q but its directory cannot be resolved to its kernel spelling: %w", path, target, rerr)
+		}
+		target = resolved
 	}
 	target = filepath.Clean(target)
 	if real, err := boundedEvalSymlinks(target); err == nil {

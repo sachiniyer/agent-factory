@@ -1103,3 +1103,44 @@ func TestKillSession_FailedSettleRestoreKeepsAlternateArbitrable(t *testing.T) {
 	assert.Nil(t, recordFor(t, repoID, title),
 		"the settled kill must delete the session row")
 }
+
+// TestKillSession_DirectRepoGoneDanglingAncestorRefused pins the #8003
+// archived-pointer hole at the kill boundary: the archived worktree's .git
+// names a leaf behind a DANGLING ancestor — the recorded origin spelling left
+// as a dead link after the repository moved aside — so the leaf reads absent
+// while the real registry, still holding the live leaf, sits under its new
+// name. Before the fix the verification read the Lstat ENOENT as gone with no
+// proveAdminLeafGone: the kill authorized, consumed the archive and deleted
+// the row while the live registration still stood. The refusal keeps the
+// archive, the row and the real leaf.
+func TestKillSession_DirectRepoGoneDanglingAncestorRefused(t *testing.T) {
+	manager, repoID, repoPath, inst, archivedPath :=
+		archivedRecordFreeInstance(t, "direct-dangling-ancestor")
+
+	// The archived .git names <repoPath>/.git/worktrees/<leaf>. Move the
+	// repository aside and leave the recorded spelling a dangling link: the
+	// leaf reads absent through the dead ancestor while the real leaf —
+	// still naming the archived directory — lives on under the moved repo.
+	movedRepo := repoPath + "-real"
+	require.NoError(t, os.Rename(repoPath, movedRepo))
+	require.NoError(t, os.Symlink(
+		filepath.Join(filepath.Dir(repoPath), "unmounted"), repoPath))
+	registry := filepath.Join(movedRepo, ".git", "worktrees")
+	entries, err := os.ReadDir(registry)
+	require.NoError(t, err)
+	require.NotEmpty(t, entries, "the moved repository still holds the session's registration leaf")
+
+	inst.SetBackend(&session.LocalBackend{})
+	_, err = manager.KillSession(KillSessionRequest{Title: "direct-dangling-ancestor", RepoID: repoID})
+	require.Error(t, err,
+		"a leaf that reads absent through a dangling ancestor is not proven gone — the kill must refuse")
+	assert.ErrorContains(t, err, "refusing to authorize repo-gone cleanup")
+	assert.False(t, inst.UserKilled(), "the refusal must land before the kill tombstone")
+	assert.True(t, exists(archivedPath), "the refused kill must leave the archive intact")
+	require.NotNil(t, recordFor(t, repoID, "direct-dangling-ancestor"),
+		"the refused kill must keep the row as the archive's handle")
+	for _, entry := range entries {
+		assert.DirExists(t, filepath.Join(registry, entry.Name()),
+			"the live registration must survive the refused kill")
+	}
+}
