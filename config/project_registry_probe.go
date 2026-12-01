@@ -269,15 +269,16 @@ func projectRootHasCheckoutIDContext(ctx context.Context, root, checkoutID strin
 		// marker directly rather than treating the absence of a .git entry as
 		// the absence of the marker.
 		//
-		// An UNANSWERED bare probe authorizes nothing: bareErr != nil falls
-		// through to the Lstat shortcut, the same independent-evidence fallback
-		// the killed binding probe above already relies on, so a caller can
-		// never read "we could not ask git" as "the marker is not there"
-		// (#3599). The bare dir is the one repository shape without a .git
-		// entry, so the shortcut still fires for a plain non-repo directory and
-		// a killed bare probe degrades to "no checkout" rather than fabricating
-		// a match.
-		if isBare, bareErr := gitDirIsBareContext(ctx, root); bareErr == nil && isBare {
+		// An UNANSWERED bare classification probe must not fall through to the
+		// .git-Lstat shortcut below: a bare dir has no .git entry, so the
+		// shortcut would read an UNOBSERVED marker as a definitive "no
+		// checkout", fabricating a verdict the API's contract reserves for an
+		// answered probe (#3599). Propagate bareErr when the classification
+		// went unanswered, and fall through only when the bare probe answered —
+		// a real exit that proves root is not a git dir, the genuine non-repo
+		// directory the shortcut was written for.
+		isBare, bareErr := gitDirIsBareContext(ctx, root)
+		if bareErr == nil && isBare {
 			markerName, markerErr := checkoutMarkerName()
 			if markerErr != nil {
 				return false, markerErr
@@ -288,16 +289,22 @@ func projectRootHasCheckoutIDContext(ctx context.Context, root, checkoutID strin
 			}
 			return exists && id == checkoutID, nil
 		}
+		if bareErr != nil && RepoProbeUnanswered(bareErr) {
+			return false, fmt.Errorf("inspect bare repository at last-known project root %s: %w", root, bareErr)
+		}
 		// A caller-owned directory may legitimately reuse a moved checkout's
 		// old path. With no .git entry it cannot carry this checkout marker.
 		//
-		// This shortcut survives an UNANSWERED probe (#3599) because it does not
-		// rest on one: the Lstat is independent evidence, and a registered
-		// project's root always has a .git entry — resolveProjectBinding refuses
-		// a bare repository, whose marker the bare branch above reads — every
-		// other repository shape has one. Every other failure, a killed probe
-		// included, propagates as an error, so a caller cannot read "we could
-		// not ask git" as "the marker is not there".
+		// This shortcut is reached only after the bare probe above ANSWERED —
+		// git ran and reported that root is not a git dir — so root is a genuine
+		// non-repo directory rather than a bare one whose unanswered probe the
+		// branch above already propagated. The Lstat is independent evidence,
+		// and a registered project's root always has a .git entry —
+		// resolveProjectBinding refuses a bare repository, whose marker the
+		// bare branch above reads — every other repository shape has one. A
+		// killed probe can reach this point only when the bare probe answered,
+		// so a caller cannot read "we could not ask git" as "the marker is not
+		// there" (#3599).
 		if _, statErr := os.Lstat(filepath.Join(root, ".git")); errors.Is(statErr, os.ErrNotExist) {
 			return false, nil
 		}

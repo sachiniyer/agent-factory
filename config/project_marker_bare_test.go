@@ -1,9 +1,13 @@
 package config
 
 import (
+	"context"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -174,4 +178,79 @@ func TestProjectCheckoutMatchesPlainDirectoryStillAbsent(t *testing.T) {
 	matches, err = ProjectCheckoutMatches(bare, rec.CheckoutID)
 	require.NoError(t, err)
 	assert.True(t, matches, "the bare root with its intact marker still matches")
+}
+
+// TestProjectCheckoutMatchesBareRootUnansweredClassificationErrors pins the half
+// of the #3599 contract the bare branch's own classification probe owes a bare
+// root: a caller that promised a deadline reaches the bare branch through
+// resolveProjectBinding's answered refusal (its --show-toplevel probe fails fast
+// with exit 128 on a bare dir), and then asks git "is this bare?" before it may
+// read the marker at the bare location. That probe can wedge like any other,
+// and the bare dir carries no .git entry, so falling through to the Lstat
+// shortcut there would read an UNOBSERVED marker as a definitive "no checkout" —
+// fabricating a verdict the API's contract reserves for an answered probe. The
+// bare classification's unanswered probe must surface as an error instead, the
+// same way the killed binding probe above it does, never as a clean mismatch.
+func TestProjectCheckoutMatchesBareRootUnansweredClassificationErrors(t *testing.T) {
+	bare, worktree, rec := bareBackedWorktreeFixture(t)
+	require.NoError(t, os.RemoveAll(worktree))
+
+	// Resolve the real git BEFORE the shim goes on PATH, so the shim can
+	// delegate the probes it does not wedge (same pattern as
+	// installGitWithLingeringHelper).
+	realGit, err := exec.LookPath("git")
+	require.NoError(t, err)
+
+	// Wedge only the --is-bare-repository probe (gitDirIsBareContext). The
+	// resolveProjectBinding probe above it (--show-toplevel --git-common-dir)
+	// fails fast with exit 128 on a bare root, so it reaches the bare branch
+	// without consuming the deadline, and only the classification probe hangs.
+	// The sleep runs in the BACKGROUND with its pid recorded: CommandContext
+	// kills the shim shell, never its foreground child (#3594 review).
+	pidFile := filepath.Join(t.TempDir(), "wedged.pids")
+	reapShimChildren(t, pidFile)
+	installFakeGit(t, fmt.Sprintf(`#!/bin/sh
+has_is_bare=0
+for a in "$@"; do
+  [ "$a" = "--is-bare-repository" ] && has_is_bare=1
+done
+if [ "$has_is_bare" = 1 ]; then
+  sleep 30 &
+  echo $! >> '%s'
+  wait
+fi
+exec '%s' "$@"
+`, pidFile, realGit))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+
+	type outcome struct {
+		matches bool
+		err     error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		matches, err := ProjectCheckoutMatchesContext(ctx, bare, rec.CheckoutID)
+		done <- outcome{matches: matches, err: err}
+	}()
+
+	select {
+	case got := <-done:
+		require.Error(t, got.err,
+			"a bare root whose classification probe the deadline killed established "+
+				"NOTHING about the marker; a clean 'does not match' there is a verdict "+
+				"the read never earned (#3599)")
+		assert.False(t, got.matches)
+		assert.ErrorIs(t, got.err, ErrRepoProbeUnanswered,
+			"the bare dir has no .git entry, so falling through to the Lstat shortcut "+
+				"would read an unobserved marker as 'no checkout'; the unanswered bare "+
+				"probe must surface as an error instead")
+		assert.ErrorIs(t, got.err, context.DeadlineExceeded,
+			"and the chain must name what ended it, so a stalled mount is not read as "+
+				"broken repository metadata (#3517)")
+	case <-time.After(15 * time.Second):
+		t.Fatal("the bare classification must be bounded by the caller's deadline: " +
+			"without it a wedged probe hangs the whole read indefinitely (#3599)")
+	}
 }
