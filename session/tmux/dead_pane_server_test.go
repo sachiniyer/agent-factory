@@ -315,11 +315,12 @@ func TestCaptureSessionProcessTrees_DeadPaneVerdictPaysTheProbeOnce(t *testing.T
 	}
 	t.Cleanup(func() { deadPaneServerProbeForWithin = oldRead })
 
-	// A dead-pane row naming a server the stranger's real parent is not:
-	// the not-a-child verdict needs the proof, so the capture pays the one
-	// probe — and the unanswered probe leaves the server unproven, so the
-	// verdict fails closed to the ambiguous refusal.
-	row := fmt.Sprintf("%d|1||%d:0:/dev/pts/0|1|/dev/pts/0|1|4242|$7|3.2|gen-x",
+	// A dead-pane row naming a server the stranger's real parent is not —
+	// pid 1 is present in the snapshot (init) so the instance check reaches
+	// the proof — the not-a-child verdict needs it, so the capture pays
+	// the one probe. The unanswered probe leaves the server unproven, so
+	// the verdict fails closed to the ambiguous refusal.
+	row := fmt.Sprintf("%d|1||%d:0:/dev/pts/0|1|/dev/pts/0|1|1|$7|3.2|gen-x",
 		stranger.PID, stranger.PID)
 	ex := cmd_test.MockCmdExec{
 		OutputFunc: func(c *exec.Cmd) ([]byte, error) {
@@ -399,4 +400,112 @@ func TestCloseAndWaitForPaneExit_NonServerChildIsAmbiguousUnderAnUnprovenServer(
 		"kill-session must not run while the dead pane's ownership is undecided — the row is the retry's evidence")
 	require.True(t, proctree.AliveSame(stranger),
 		"the ambiguous occupant must not be signalled")
+}
+
+// TestDeadPaneProcesses_NamedServerMustBeTheInstanceTheSnapshotRecorded pins
+// the instance tie Codex's first P1 on #8040 needs — a live, tmux-commed
+// process AT the pid the row names is not corroboration unless it is the
+// same instance the snapshot recorded when the row was produced: pid,
+// session id and generation corroborate the server's ANSWER, while
+// snap[row.server.PID].StartID == the resolve's StartID corroborates the
+// INSTANCE — the field a pid reissued to a new server cannot reproduce.
+// Every case below fails closed here and reads a determinate reuse under
+// #8040's rejected "present and tmux-commed" check.
+func TestDeadPaneProcesses_NamedServerMustBeTheInstanceTheSnapshotRecorded(t *testing.T) {
+	const session = "af_dead_pane_instance"
+	testguard.IsolateTmux(t)
+
+	t.Run("a StartID the snapshot did not record", func(t *testing.T) {
+		// The generation-less hole a reissued server pid attacks: a row
+		// naming pid + $N alone corroborates only while the process at
+		// that pid is the instance the snapshot recorded — the resolve's
+		// StartID must equal the snapshot's own record. Here the live
+		// server is otherwise corroborated end to end (probe merge,
+		// socket binding, liveness) and ONLY the snapshot's record
+		// disagrees — a newer instance holding the pid than the one the
+		// row's capture saw.
+		prove, serverPID, sessionID, _ := isolatedDeadPaneServer(t, "af_own_startid", "gen-x")
+		stranger := startStranger(t, nil)
+		snap := orphanSnapshot(t, stranger.PID)
+		entry, ok := snap[serverPID]
+		require.True(t, ok, "the isolated server must be in the snapshot")
+		require.NotZero(t, entry.StartID)
+		entry.StartID++
+		snap[serverPID] = entry
+		row := deadPaneRowFor(t, stranger.PID, serverPID, sessionID, "3.2", "")
+		procs, asLive, perr := deadPaneProcesses(snap, session, row, prove)
+		require.ErrorIs(t, perr, errDeadPaneOwnershipAmbiguous,
+			"a generation-less row corroborated on pid + $N still requires the snapshot's instance — the resolve's StartID must match what the capture recorded at that pid")
+		require.Contains(t, perr.Error(), "tmux session "+session,
+			"the refusal must name the session it refuses on")
+		require.Contains(t, perr.Error(), strconv.Itoa(stranger.PID),
+			"the refusal must name the suspect pid")
+		require.Contains(t, perr.Error(), "stop it, then re-run `af sessions kill`",
+			"the refusal must name the operator's way out")
+		require.False(t, asLive)
+		require.Empty(t, procs)
+	})
+
+	t.Run("a live tmux process that is not the proven instance", func(t *testing.T) {
+		// A second, unrelated tmux server holds the pid the row names: it
+		// is present in the snapshot and tmux-commed — everything #8040's
+		// rejected check asked — but the probe's own answer cannot produce
+		// the session id the row claims, so the claimed server is never
+		// the proven instance.
+		prove, serverPID, _, _ := isolatedDeadPaneServer(t, "af_other_live", "gen-x")
+		stranger := startStranger(t, nil)
+		snap := orphanSnapshot(t, stranger.PID)
+		row := deadPaneRowFor(t, stranger.PID, serverPID, "$other-sid", "3.2", "gen-x")
+		procs, asLive, perr := deadPaneProcesses(snap, session, row, prove)
+		require.ErrorIs(t, perr, errDeadPaneOwnershipAmbiguous,
+			"a live tmux process at the named pid is not corroboration when the probe cannot pair it with the row's claims — 'present and tmux-commed' would read a reuse here")
+		require.False(t, asLive)
+		require.Empty(t, procs)
+	})
+
+	t.Run("a StartID flip through the resolve's own lookup", func(t *testing.T) {
+		// The recycled-pid shape staged through the resolve's own lookup
+		// seam: everything about the named server is real and provable,
+		// but the StartID the proof stamps is not the instance the
+		// snapshot recorded at that pid.
+		prove, serverPID, sessionID, _ := isolatedDeadPaneServer(t, "af_own_flip", "gen-x")
+		stranger := startStranger(t, nil)
+		snap := orphanSnapshot(t, stranger.PID)
+		recorded, ok := snap[serverPID]
+		require.True(t, ok, "the isolated server must be in the snapshot")
+		require.NotZero(t, recorded.StartID)
+		oldLookup := serverProcLookup
+		serverProcLookup = func(pid int) (proctree.Process, error) {
+			p, err := oldLookup(pid)
+			if err == nil && pid == serverPID {
+				p.StartID = recorded.StartID + 1
+			}
+			return p, err
+		}
+		t.Cleanup(func() { serverProcLookup = oldLookup })
+		row := deadPaneRowFor(t, stranger.PID, serverPID, sessionID, "3.2", "gen-x")
+		procs, asLive, perr := deadPaneProcesses(snap, session, row, prove)
+		require.ErrorIs(t, perr, errDeadPaneOwnershipAmbiguous,
+			"a resolve that stamps a StartID the snapshot did not record at that pid is not the instance that produced the row")
+		require.False(t, asLive)
+		require.Empty(t, procs)
+	})
+
+	t.Run("a server pid absent from the snapshot pays no probe", func(t *testing.T) {
+		// The laziness the instance tie buys back: a row naming a pid the
+		// snapshot does not even show cannot be corroborated, so the
+		// verdict refuses WITHOUT paying the probe read at all.
+		calls := 0
+		prove := func(paneRow) ServerIdentity { calls++; return ServerIdentity{} }
+		stranger := startStranger(t, nil)
+		snap := orphanSnapshot(t, stranger.PID)
+		row := deadPaneRowFor(t, stranger.PID, 424242, "$0", "3.2", "gen-x")
+		procs, asLive, perr := deadPaneProcesses(snap, session, row, prove)
+		require.ErrorIs(t, perr, errDeadPaneOwnershipAmbiguous,
+			"a pid the snapshot does not show cannot be the live instance — the verdict refuses")
+		require.Zero(t, calls,
+			"a snapshot that cannot show the instance pays no probe read")
+		require.False(t, asLive)
+		require.Empty(t, procs)
+	})
 }

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/sachiniyer/agent-factory/cmd"
+	"github.com/sachiniyer/agent-factory/internal/proctree"
 )
 
 // deadPaneServerProof answers, for one dead-pane row, the server identity the
@@ -60,16 +61,27 @@ func deadPaneServerProver(read func(budget time.Duration) (pid int, sessionID, g
 }
 
 // deadPaneServerStillSameInstance reports whether the server a dead-pane row
-// names is corroborated as the same live instance: its socket bound to the
-// claimed pid, and the pid's StartID matching the resolve — the proofs a
-// reissued or orphaned lookup cannot fake (#8032). Anything less is not a
-// verdict the capture may act on.
-func deadPaneServerStillSameInstance(prove deadPaneServerProof, row paneRow) bool {
+// names is corroborated as the same live instance — the instance the
+// snapshot's process table recorded at the named pid when the row was
+// produced, not merely some tmux process holding that pid now: the snapshot
+// must still show the pid, its StartID must equal the one the resolve then
+// proves, and that instance must still be alive. pid, session id and
+// generation corroborate the server's ANSWER; the StartID tie corroborates
+// the INSTANCE — a pid the kernel reissued to a new server reproduces the
+// answer's fields but cannot reproduce the snapshot's record of the process
+// that produced the row (#8032). Anything less is not a verdict the capture
+// may act on, and a snapshot that cannot show the instance pays no probe at
+// all.
+func deadPaneServerStillSameInstance(snap map[int]proctree.Process, prove deadPaneServerProof, row paneRow) bool {
 	if prove == nil || row.server.PID <= 0 {
 		return false
 	}
+	recorded, ok := snap[row.server.PID]
+	if !ok || recorded.StartID == 0 {
+		return false
+	}
 	id := prove(row)
-	if id.PID != row.server.PID || id.StartID == 0 {
+	if id.PID != row.server.PID || id.StartID == 0 || id.StartID != recorded.StartID {
 		return false
 	}
 	// The resolve answered at its own instant; a server that died since is a

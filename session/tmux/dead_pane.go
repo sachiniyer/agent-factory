@@ -60,8 +60,11 @@ var errDeadPaneOwnershipAmbiguous = errors.New("a dead pane's live pid cannot be
 // prove is the capture's lazy server-identity corroboration (#8032): every
 // verdict that reads "the pid is not the named server's child" as a
 // determinate reuse or foreign process requires the named server proven the
-// same live instance first, because a server that died without reaping
-// orphans its still-running pane root to init — which reads identically.
+// same live instance first — tied to the snapshot's own record of that pid
+// by StartID, so a pid reissued to a new server cannot stand in for the
+// instance that produced the row — because a server that died without
+// reaping orphans its still-running pane root to init, which reads
+// identically.
 func deadPaneProcesses(snap map[int]proctree.Process, sanitizedName string, row paneRow, prove deadPaneServerProof) (procs []proctree.Process, asLive bool, err error) {
 	_, present := snap[row.pid]
 	switch {
@@ -102,8 +105,9 @@ func deadPaneProcesses(snap map[int]proctree.Process, sanitizedName string, row 
 		// — the same empty capture the reaped arm returns, never the
 		// ambiguity sentinel (#8010) — only when the server the row names
 		// is corroborated as the same live instance: its socket bound to
-		// the pid, and the pid's StartID matching the resolve, which a
-		// reissued or re-purposed tmux process cannot fake (#8040).
+		// the pid, and the resolve's StartID matching the snapshot's own
+		// record of that pid — the instance fields a pid reissued to a
+		// new server cannot fake (#8040).
 		// Anything less — no server named, a server gone, an instance the
 		// resolve cannot prove — is the ambiguous refusal, never the
 		// empty capture. An ABSENT or unreadable marker
@@ -148,7 +152,7 @@ func deadPaneProcesses(snap map[int]proctree.Process, sanitizedName string, row 
 			// tmux still holds the pid: it is this pane's root, no reuse
 			// possible, so no marker is needed to accept it.
 			return nil, true, nil
-		case !paneRootStillServerChild(snap, row) && deadPaneServerStillSameInstance(prove, row):
+		case !paneRootStillServerChild(snap, row) && deadPaneServerStillSameInstance(snap, prove, row):
 			// An unreaped pane root stays a direct child of its tmux
 			// server until tmux reaps it — while that server still runs.
 			// Under a corroborated live server a live pid that is not
@@ -227,12 +231,17 @@ func paneRootStillServerChild(snap map[int]proctree.Process, row paneRow) bool {
 // as the same live instance: an unreaped pane root that outlived its server
 // orphans to init and reads identically to a kernel reissue (#8032). Every
 // refusal names the session, the suspect pid, and the operator's way out.
+// It does NOT promise the retry re-decides: once the server is gone the row
+// is gone, and the vanished-session sweep seeds candidates only from the
+// marker scan, so an UNMARKED pid — this arm's shape — is invisible to a
+// later attempt (#8032 stays open on that shape). Stopping the pid is the
+// way out that holds either way.
 func deadPaneUnprovenServerRefusal(sanitizedName string, row paneRow) error {
 	link := fmt.Sprintf("the tmux server %d its row names cannot be proven still alive as the same instance", row.server.PID)
 	if row.server.PID <= 0 {
 		link = "its row names no answering tmux server to corroborate"
 	}
-	return fmt.Errorf("tmux session %s: dead pane pid %d carries no %s marker and is not a tmux server's child, but %s — a server that dies without reaping orphans its still-running pane root to init, which reads identically — so af cannot tell whether the pid belongs to this session; the workspace is left intact and the session was not killed, so the ownership decision survives for the retry; if pid %d does belong to this session, stop it, then re-run `af sessions kill`: %w",
+	return fmt.Errorf("tmux session %s: dead pane pid %d carries no %s marker and is not a tmux server's child, but %s — a server that dies without reaping orphans its still-running pane root to init, which reads identically — so af cannot tell whether the pid belongs to this session; the workspace is left intact and the session was not killed. If pid %d does belong to this session, stop it, then re-run `af sessions kill` — an unmarked pid cannot be re-decided by a later attempt once its server is gone: %w",
 		sanitizedName, row.pid, EnvMarkerSession, link, row.pid, errDeadPaneOwnershipAmbiguous)
 }
 

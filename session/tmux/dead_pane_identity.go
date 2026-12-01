@@ -20,9 +20,11 @@ import (
 //     ANSWERING server evaluated for this row. An unreaped pane root stays
 //     a direct child of its own server until tmux reaps it — while that
 //     server still runs. A parent mismatch is a foreign verdict only once
-//     the named server is corroborated as the same live instance: a server
-//     that dies without reaping orphans its still-running pane root to
-//     init, which reads identically (#8032), so the mismatch alone proves
+//     the named server is corroborated as the same live instance — the
+//     instance the snapshot's own record of the pid ties to the resolve by
+//     StartID, so a pid reissued to a new server cannot stand in for it. A
+//     server that dies without reaping orphans its still-running pane root
+//     to init, which reads identically (#8032), so the mismatch alone proves
 //     nothing until the server is proven (deadPaneServerStillSameInstance).
 //     A row that cannot name its server cannot prove the link at all.
 //   - generation: the AF_SESSION_GEN in the pid's initial environment
@@ -63,7 +65,7 @@ func deadPaneOwnRootProof(snap map[int]proctree.Process, sanitizedName string, r
 			row.pid, errDeadPaneOwnershipAmbiguous)
 	}
 	if captured.PPID != row.server.PID {
-		if !deadPaneServerStillSameInstance(prove, row) {
+		if !deadPaneServerStillSameInstance(snap, prove, row) {
 			// The parent mismatch could equally be this pane's own
 			// root: a server that dies without reaping orphans its
 			// still-running pane root to init, which reads identically
