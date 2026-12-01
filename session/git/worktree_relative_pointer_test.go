@@ -5,12 +5,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/sachiniyer/agent-factory/internal/pathutil"
+	"github.com/sachiniyer/agent-factory/internal/testguard"
 )
 
 // =============================================================================
@@ -32,7 +34,10 @@ import (
 // root's .git (or the whole root) so only the occupant's pointer answers.
 func symlinkedParentRelativePointerRepo(t *testing.T, degit func(t *testing.T, root string)) (root, aliasWorktree, realWorktree, leaf string) {
 	t.Helper()
-	base := t.TempDir()
+	// Kernel-spelled from the start: production resolves to the physical
+	// path, so every expectation below must be written in that spelling —
+	// t.TempDir() spells through the TMPDIR symlink on darwin (#8059 G3).
+	base := testguard.CanonicalTempDir(t)
 	src := filepath.Join(base, "src")
 	runGit(t, base, "init", "-q", "-b", "master", "src")
 	runGit(t, src, "commit", "-q", "--allow-empty", "-m", "init")
@@ -115,6 +120,75 @@ func TestRemoveWorktreeDir_RelativePointerThroughSymlinkedParentRefuses(t *testi
 			assert.DirExists(t, leaf, "the registration leaf must survive")
 		})
 	}
+}
+
+// TestRemoveWorktreeDir_RelativePointerMidTargetDotDotRefuses pins the rule
+// INSIDE the relative target (#8059 G1): a `..` climbs the kernel-resolved
+// path before it, so `hop/..` resolves hop first — and a hop that is a symlink
+// relocates the climb onto a different subtree. git's relative-path writer
+// only ever emits a leading run of `..`, so a `..` after a named component is
+// a shape git never writes: uninspectable, refused — never cleaned textually
+// into a path af then proves gone. The leaf git resolves from the same bytes
+// is LIVE here, and it must survive.
+func TestRemoveWorktreeDir_RelativePointerMidTargetDotDotRefuses(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation needs privileges on Windows")
+	}
+	sandboxHome(t)
+	base := testguard.CanonicalTempDir(t)
+	src := filepath.Join(base, "src")
+	runGit(t, base, "init", "-q", "-b", "master", "src")
+	runGit(t, src, "commit", "-q", "--allow-empty", "-m", "init")
+	// The bare lives one level ABOVE the worktree's parent: hop resolves the
+	// climb onto deep/, while a textual hop/.. cancellation stays inside dir/.
+	deep := filepath.Join(base, "deep")
+	bareRoot := filepath.Join(deep, "origin.git")
+	runGit(t, base, "clone", "-q", "--bare", "src", bareRoot)
+
+	root := filepath.Join(base, "main")
+	runGit(t, bareRoot, "worktree", "add", "-q", root, "master")
+
+	dir := filepath.Join(deep, "dir")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	realWorktree := filepath.Join(dir, "wt")
+	runGit(t, root, "worktree", "add", "-q", "-b", "af-sess", realWorktree)
+	leaf := filepath.Join(bareRoot, "worktrees", "wt")
+	require.DirExists(t, leaf, "sanity: the session registration leaf is live")
+
+	// af reaches the worktree through a symlinked parent, and the pointer's
+	// `..` follows the named hop: hop -> deep/dir, so the kernel climbs
+	// dir/wt -> dir -> (hop resolves to dir) -> deep — landing the leaf under
+	// deep/origin.git — while a lexical hop/.. cancellation lands under
+	// alias/origin.git -> deep/dir/origin.git, which holds nothing.
+	alias := filepath.Join(base, "alias")
+	require.NoError(t, os.Symlink(dir, alias))
+	require.NoError(t, os.Symlink(dir, filepath.Join(dir, "hop")))
+	require.NoError(t, os.WriteFile(filepath.Join(realWorktree, ".git"),
+		[]byte("gitdir: ../hop/../origin.git/worktrees/wt\n"), 0o644))
+	aliasWorktree := filepath.Join(alias, "wt")
+
+	// Sanity: git resolves the same bytes to the live leaf — hop is resolved
+	// before the `..` climbs past it.
+	out, err := exec.Command("git", "-C", aliasWorktree, "rev-parse", "--git-dir").CombinedOutput()
+	require.NoError(t, err,
+		"sanity: git resolves hop/.. through the kernel: %s", out)
+	assert.Equal(t, leaf, strings.TrimSpace(string(out)),
+		"sanity: the pointer names the live leaf to git")
+	require.NoError(t, os.WriteFile(filepath.Join(realWorktree, "uncommitted-work.txt"),
+		[]byte("live checkout work"), 0o644))
+
+	require.NoError(t, os.Remove(filepath.Join(root, ".git")))
+
+	removed, err := RemoveWorktreeDir(root, aliasWorktree)
+
+	assert.False(t, removed,
+		"a `..` after a named component is uninspectable — never lexically cleaned into a leaf af proves gone")
+	require.ErrorIs(t, err, ErrWorktreeStillRegistered,
+		"the refusal must stay sentinel-classified so reset PRESERVES the session record")
+	assert.DirExists(t, realWorktree, "the live checkout must survive")
+	assert.FileExists(t, filepath.Join(realWorktree, "uncommitted-work.txt"),
+		"the checkout's contents must survive")
+	assert.DirExists(t, leaf, "the registration leaf must survive")
 }
 
 // TestRemoveWorktreeDir_RelativePointerLeafGoneStillAdmits is the keep-admitted
@@ -255,7 +329,7 @@ func TestParseGitdirPointerLine_RelativeResolvesThroughKernel(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink creation needs privileges on Windows")
 	}
-	base := t.TempDir()
+	base := testguard.CanonicalTempDir(t)
 	deep := filepath.Join(base, "deep", "dir", "wt")
 	require.NoError(t, os.MkdirAll(deep, 0o755))
 	alias := filepath.Join(base, "alias")
@@ -279,7 +353,7 @@ func TestReadWorktreeBackpointer_RelativeResolvesThroughKernel(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink creation needs privileges on Windows")
 	}
-	base := t.TempDir()
+	base := testguard.CanonicalTempDir(t)
 	realLeaf := filepath.Join(base, "deep", "repo.git", "worktrees", "wt")
 	require.NoError(t, os.MkdirAll(realLeaf, 0o755))
 	link := filepath.Join(base, "link")
@@ -317,4 +391,85 @@ func TestResolveRelativeTarget_DarwinTempDirStaysAdmissible(t *testing.T) {
 	expected := filepath.Join(pathutil.ResolveForCompare(base), "leaf")
 	assert.Equal(t, expected, got,
 		"the join lands on the kernel spelling — identical file, canonical form")
+}
+
+// TestParseGitdirPointerLine_MidTargetDotDotRefuses pins the inside-the-target
+// arm at the shared parser (#8059 G1): `hop/..` can only be resolved by
+// resolving hop first, so the shape is uninspectable — never textually
+// cancelled into a path af then inspects.
+func TestParseGitdirPointerLine_MidTargetDotDotRefuses(t *testing.T) {
+	base := testguard.CanonicalTempDir(t)
+	dir := filepath.Join(base, "wt")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+
+	got, err := parseGitdirPointerLine("test pointer", filepath.Join(dir, ".git"),
+		dir, "gitdir: ../hop/../origin.git/worktrees/wt\n")
+
+	assert.Empty(t, got)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "named component",
+		"the refusal says the shape is one git never writes, not that any path is absent")
+}
+
+// TestReadWorktreeBackpointer_MidTargetDotDotRefuses pins the same arm on the
+// leaf side: the leaf's `gitdir` backpointer with a `..` after a named
+// component is uninspectable, never textually cleaned.
+func TestReadWorktreeBackpointer_MidTargetDotDotRefuses(t *testing.T) {
+	base := testguard.CanonicalTempDir(t)
+	leaf := filepath.Join(base, "repo.git", "worktrees", "wt")
+	require.NoError(t, os.MkdirAll(leaf, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(leaf, "gitdir"),
+		[]byte("../../../sub/../wt/.git\n"), 0o644))
+
+	got, err := readWorktreeBackpointer(leaf)
+
+	assert.Empty(t, got)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "named component")
+}
+
+// TestReadWorktreeBackpointer_LeadingDotDotStillResolves is the keep-admitted
+// twin: the relative backpointer git actually writes — a leading run of `..`
+// then only named components — still resolves to the worktree's .git.
+func TestReadWorktreeBackpointer_LeadingDotDotStillResolves(t *testing.T) {
+	base := testguard.CanonicalTempDir(t)
+	leaf := filepath.Join(base, "repo.git", "worktrees", "wt")
+	require.NoError(t, os.MkdirAll(leaf, 0o755))
+	target := filepath.Join(base, "wt")
+	require.NoError(t, os.MkdirAll(target, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(leaf, "gitdir"),
+		[]byte("../../../wt/.git\n"), 0o644))
+
+	got, err := readWorktreeBackpointer(leaf)
+
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(target, ".git"), got)
+}
+
+// TestGitfileTarget_RelativeResolvesThroughKernel pins the prune-apply scan's
+// own parser (#8059 G5): a relative gitdir resolves against the kernel
+// spelling of the gitfile's directory, so a `..` that climbs past a symlinked
+// ancestor lands on the dir git names — not the lexical sibling a spelled
+// join computes, whose misresolved target then escapes the scan's ownership
+// check or pins the wrong path.
+func TestGitfileTarget_RelativeResolvesThroughKernel(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation needs privileges on Windows")
+	}
+	base := testguard.CanonicalTempDir(t)
+	dir := filepath.Join(base, "deep", "dir")
+	root := filepath.Join(dir, "root")
+	require.NoError(t, os.MkdirAll(root, 0o755))
+	meta := filepath.Join(base, "deep", "meta")
+	require.NoError(t, os.MkdirAll(meta, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, ".git"),
+		[]byte("gitdir: ../../meta\n"), 0o644))
+	alias := filepath.Join(base, "alias")
+	require.NoError(t, os.Symlink(dir, alias))
+
+	got, err := gitfileTarget(filepath.Join(alias, "root", ".git"))
+
+	require.NoError(t, err)
+	assert.Equal(t, meta, got,
+		"the target is the kernel-resolved path — deep/meta, not the spelled alias/meta's lexical climb")
 }

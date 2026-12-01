@@ -1397,3 +1397,52 @@ func TestIdentityRootCommonDir_RelativeGitfileResolvesThroughKernel(t *testing.T
 			got, shape, reason)
 	}
 }
+
+// TestIdentityRootCommonDir_RelativeCommondirResolvesThroughKernel pins #8059
+// G5's daemon commondir arm: the `commondir` redirect inside a resolved
+// gitdir resolves against the kernel's spelling of the gitdir, never
+// lexically — the `..` climbs the resolved ancestry. The .git pointer below
+// spells its gitdir through a symlinked ancestor, and the commondir's `..`
+// crosses it: the lexical join lands on a sibling that reads absent — the
+// root reports undescribable — while the kernel lands on the git-shaped
+// common dir the redirect names. Only the spelled argument differs between
+// the two resolutions; the commondir bytes are the ones under test.
+func TestIdentityRootCommonDir_RelativeCommondirResolvesThroughKernel(t *testing.T) {
+	parent := testguard.CanonicalTempDir(t)
+
+	// The common dir sits beside the symlink's TARGET: `..` consumes the
+	// link's name in the spelled gitdir and the target's components in the
+	// resolved one, so only the kernel's rule reaches it.
+	dir := filepath.Join(parent, "deep", "dir")
+	gitdir := filepath.Join(dir, "repo.git")
+	if err := os.MkdirAll(gitdir, 0o755); err != nil {
+		t.Fatalf("mkdir gitdir: %v", err)
+	}
+	common := filepath.Join(parent, "deep", "meta")
+	fakeCommonDir(t, common, "")
+	if err := os.WriteFile(filepath.Join(gitdir, "commondir"),
+		[]byte("../../meta\n"), 0o644); err != nil {
+		t.Fatalf("write commondir: %v", err)
+	}
+	alias := filepath.Join(parent, "alias")
+	if err := os.Symlink(dir, alias); err != nil {
+		t.Fatalf("symlink alias: %v", err)
+	}
+	root := filepath.Join(alias, "root")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatalf("mkdir identity root: %v", err)
+	}
+	// The .git pointer is absolute — the gitdir arm does not fire here; the
+	// alias spelling of the gitdir is what the commondir arm must climb
+	// through the kernel, not over.
+	if err := os.WriteFile(filepath.Join(root, ".git"),
+		[]byte("gitdir: "+filepath.Join(alias, "repo.git")+"\n"), 0o644); err != nil {
+		t.Fatalf("write .git: %v", err)
+	}
+
+	got, shape, reason := identityRootCommonDir(root)
+	if shape != shapeCommonDir || got != common {
+		t.Fatalf("a relative commondir resolves through the kernel's spelling of the gitdir: common=%q shape=%v reason=%q",
+			got, shape, reason)
+	}
+}

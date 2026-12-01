@@ -787,9 +787,8 @@ func parseGitdirPointerLine(label, pointerPath, baseDir, line string) (string, e
 	if !filepath.IsAbs(target) {
 		resolved, err := pathutil.ResolveRelativeTarget(baseDir, target, filepath.EvalSymlinks)
 		if err != nil {
-			return "", fmt.Errorf("%s %s: relative gitdir target %q cannot be joined: "+
-				"the .git file's directory %s cannot be resolved to its kernel spelling: %w",
-				label, pointerPath, target, baseDir, err)
+			return "", fmt.Errorf("%s %s: relative gitdir target %q is uninspectable: %w",
+				label, pointerPath, target, err)
 		}
 		target = resolved
 	}
@@ -818,8 +817,7 @@ func readWorktreeBackpointer(registrationLeaf string) (string, error) {
 	if !filepath.IsAbs(target) {
 		resolved, err := pathutil.ResolveRelativeTarget(registrationLeaf, target, filepath.EvalSymlinks)
 		if err != nil {
-			return "", fmt.Errorf("worktree registration backpointer %s: relative target %q cannot be joined: "+
-				"the leaf directory cannot be resolved to its kernel spelling: %w",
+			return "", fmt.Errorf("worktree registration backpointer %s: relative target %q is uninspectable: %w",
 				backpointerPath, target, err)
 		}
 		target = resolved

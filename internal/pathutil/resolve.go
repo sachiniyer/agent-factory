@@ -2,9 +2,11 @@ package pathutil
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 )
 
@@ -119,10 +121,35 @@ func IsAbsent(err error) bool {
 // could not carry through would get. eval is the resolution seam
 // (filepath.EvalSymlinks, or a bounded variant where the caller bounds every
 // filesystem walk itself), as in ResolveForCompareWith.
+//
+// Inside the target the same rule binds: a `..` climbs the kernel-resolved
+// path before it, not the spelled text — `hop/..` resolves hop first, so a
+// hop that is a symlink relocates the climb onto a different subtree while
+// filepath.Join would cancel `hop/..` textually (#8059 G1). git's own
+// relative-path writer only ever produces a leading run of `..`, so a `..`
+// that follows a named component is a shape git never writes: resolving it
+// component by component through whatever each intermediate resolves to is
+// overkill, and the target is uninspectable instead — refused, never guessed.
 func ResolveRelativeTarget(baseDir, target string, eval func(string) (string, error)) (string, error) {
+	seenNamed := false
+	for _, comp := range strings.Split(target, "/") {
+		if comp == ".." {
+			if seenNamed {
+				return "", fmt.Errorf(
+					"relative target %q carries a '..' after a named component — a shape git never writes, uninspectable",
+					target)
+			}
+			continue
+		}
+		if comp != "" && comp != "." {
+			seenNamed = true
+		}
+	}
 	resolved, err := eval(baseDir)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf(
+			"the containing directory %s cannot be resolved to its kernel spelling: %w",
+			baseDir, err)
 	}
 	return filepath.Join(resolved, target), nil
 }
