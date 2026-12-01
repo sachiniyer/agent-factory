@@ -136,7 +136,13 @@ func TestRestoreSession_StartupUnknownTeardownPendingRecoveryFailureKeepsAPath(t
 	saved := persistedInstanceByTitle(t, repoID, inst.Title)
 	require.Equal(t, session.LiveLost, saved.Liveness)
 	require.True(t, saved.RebuildTeardownPending)
-	require.False(t, saved.StartupStateUnknown)
+	// On disk a pending teardown projects the marker for a rollback binary
+	// (session/rebuild_teardown_storage.go) and saves the real verdict beside
+	// it. A previous release stays fenced off the row, and a current reader
+	// sees the resolution.
+	require.True(t, saved.StartupStateUnknown, "a rollback binary stays fenced while the teardown is owed")
+	require.False(t, saved.ForClientRead().StartupStateUnknown,
+		"a current reader loads the row with the marker resolved")
 
 	var seen recoverObservation
 	dischargeTeardownOnRecover(backend, &seen)
