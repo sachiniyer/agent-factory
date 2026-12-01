@@ -602,17 +602,24 @@ function createGhApi({ execFileSync, sleep = delay, delays = GH_API_RETRY_DELAYS
     }
     return JSON.parse(output);
   };
-  // One shared sleep budget for the whole run: every sleep — a reset wait,
-  // a bounded retry, an honored Retry-After — is charged to it, so waiting
-  // and retrying together can add at most ~15 minutes of wall time to a run
-  // (#7967 X1). A sleep that would exceed what is left does not start; the
-  // call gives up exactly as it does when the bounded retries run out.
-  // Unlike a wall-clock deadline this removes nothing from a healthy scan:
-  // a 502 at minute 30 still gets master's ordinary retries. The final
-  // record write's own retries charge to the same sum. Each distinct reset
-  // instant is also waited at most once — a re-refused retry after a wait
-  // gives up rather than waiting the same window out twice.
+  // One shared sleep budget for the run's ADDED sleeps — the ones master's
+  // own schedule would never take — capped at ~15 minutes (#7967 X1). A
+  // reset wait is added sleep and always charges; so is the part of an
+  // honored Retry-After above master's own floor. But the budget never
+  // vetoes a sleep master's schedule would take: until the run's FIRST
+  // reset wait the fixed back-offs (2/8/30/60s, the secondary-limit minute)
+  // follow master's schedule untouched — a pathological hour of
+  // recoverable refusals keeps master's retries rather than giving up
+  // where master would have slept and written "complete" (#7967 Y1). Once
+  // the run has waited a reset out, every later sleep — master's own
+  // included — charges to the budget, so the total stays at most master's
+  // own plus the budget. A sleep the budget cannot pay does not start; the
+  // call gives up exactly as it does when the bounded retries run out. Each
+  // distinct reset instant is also waited at most once — a re-refused
+  // retry after a wait gives up rather than waiting the same window out
+  // twice.
   let sleepBudgetRemainingMs = sleepBudgetMs;
+  let tookResetWait = false;
   const waitedResets = new Set();
   const api = async (route, options = {}) => {
     if (options.method && process.argv.includes('--dry-run')) {
@@ -650,6 +657,7 @@ function createGhApi({ execFileSync, sleep = delay, delays = GH_API_RETRY_DELAYS
             } catch { durable = false; }
             if (durable) {
               waitedResets.add(reset.resetAt);
+              tookResetWait = true;
               const detail = String(error?.stderr || error?.message || error).trim().split('\n').pop().slice(0, 200);
               log(`codex-outage: gh api ${options.query ? 'graphql' : route} rate-limited (${detail}); ` +
                 `the ${reset.pool} quota is exhausted until ${reset.resetAt} — the incomplete record is durable; ` +
@@ -672,11 +680,20 @@ function createGhApi({ execFileSync, sleep = delay, delays = GH_API_RETRY_DELAYS
         const waitMs = isGhRateLimit(error)
           ? Math.max(delays[attempt], GH_API_RATE_LIMIT_MIN_DELAY_MS, ghRetryAfterMs(error))
           : delays[attempt];
-        // Every sleep is charged to the shared budget: a retry that would
-        // exceed what is left gives up now. That IS a rate-limit give-up
-        // when the refusal is one, so it probes once first — the record
-        // still names the reset exactly as the retries-spent give-up does.
-        if (waitMs > sleepBudgetRemainingMs) {
+        // The budget never vetoes a sleep master's own schedule would take:
+        // until the run's first reset wait, the fixed back-offs and the
+        // secondary-limit minute are master's own and charge nothing —
+        // only sleep beyond master's (a surfaced retry delay above its
+        // floor) counts here. Once the run has waited, every later sleep is
+        // charged whole. A sleep the remaining budget cannot pay gives up
+        // now — and when the refusal is a rate limit that IS a rate-limit
+        // give-up, so it probes once first: the record still names the
+        // reset exactly as the retries-spent give-up does.
+        const mastersWaitMs = isGhRateLimit(error)
+          ? Math.max(delays[attempt], GH_API_RATE_LIMIT_MIN_DELAY_MS)
+          : delays[attempt];
+        const chargeMs = tookResetWait ? waitMs : waitMs - mastersWaitMs;
+        if (chargeMs > sleepBudgetRemainingMs) {
           if (isGhRateLimit(error)) {
             const reset = readRateLimitReset(execFileSync, now, options.query ? 'graphql' : 'core');
             if (reset) {
@@ -685,13 +702,13 @@ function createGhApi({ execFileSync, sleep = delay, delays = GH_API_RETRY_DELAYS
             }
           }
           log(`codex-outage: gh api ${options.query ? 'graphql' : route} — ` +
-            `the ${waitMs}ms retry would exceed the ${sleepBudgetMs / 60000}min sleep budget; giving up`);
+            `the ${chargeMs}ms added sleep would exceed the ${sleepBudgetMs / 60000}min sleep budget; giving up`);
           throw error;
         }
         const detail = String(error?.stderr || error?.message || error).trim().split('\n').pop().slice(0, 200);
         log(`codex-outage: gh api ${options.query ? 'graphql' : route} failed (${detail}); retrying in ${waitMs}ms`);
         await sleep(waitMs);
-        sleepBudgetRemainingMs -= waitMs;
+        sleepBudgetRemainingMs -= chargeMs;
       }
     }
   };

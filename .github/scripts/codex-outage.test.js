@@ -1422,9 +1422,11 @@ test('#7967: the pre-wait write carries the live record on stdin, past the argv 
 test('#7967: later exhaustions share one sleep budget; the overrun gives up naming its reset', async () => {
   // One exhaustion waited out — inside the per-wait bound and the budget,
   // preceded by its durable write — then a second whose reset wait cannot
-  // fit what is left of the budget: 550s spent after the first wait, 170s
-  // left, and the second reset's 490s wait does not start. That give-up is
-  // still a rate-limit give-up: it probes once and names the reset.
+  // fit what is left of the budget: the first wait charged 370s and the
+  // second round's retries another 180s (post-wait sleeps charge whole),
+  // so 350s is left and the second reset's 490s wait does not start. That
+  // give-up is still a rate-limit give-up: it probes once and names the
+  // reset.
   const offsets = [6 * 60000, 8 * 60000];
   let probeIndex = 0;
   const { calls, writes, sleeps, probes, graphqlWrites, budget } = await runRateLimitedSweep({
@@ -1443,10 +1445,11 @@ test('#7967: later exhaustions share one sleep budget; the overrun gives up nami
   assert.deepEqual(sleeps,
     [60000, 60000, 60000, 370000, 60000, 60000, 60000],
     'the first wait fits the budget; the second reset\'s 490s wait does not');
-  // The invariant: every sleep this run took — retries and the waited reset
-  // — sums inside the shared budget.
-  const slept = sleeps.reduce((total, ms) => total + ms, 0);
-  assert.ok(slept <= budget, `${slept}ms slept exceeded the ${budget}ms budget`);
+  // The invariant: the CHARGED sleeps — the waited reset and everything
+  // after it — sum inside the budget; the pre-wait retries were master's
+  // own and charge nothing.
+  const charged = sleeps.slice(3).reduce((total, ms) => total + ms, 0);
+  assert.ok(charged <= budget, `${charged}ms of added sleep exceeded the ${budget}ms budget`);
   assert.equal(writes.length, 1);
   assert.match(writes[0], /incomplete/i);
   assert.ok(writes[0].includes('The core quota resets at 2026-11-29T04:46:10.000Z'),
@@ -1497,8 +1500,9 @@ test('#7967: a secondary limit that surfaces a retry delay is honored, bounded',
 
 test('#7967: a surfaced retry delay that exceeds the remaining budget is not slept', async () => {
   // A 500s test budget: the first refusal lands ~04:26 and its surfaced 600s
-  // retry delay cannot fit, so the call gives up rather than sleeping. That
-  // give-up is still a rate-limit give-up — it probes once.
+  // retry delay charges 540s beyond master's own 60s floor — more than is
+  // left — so the call gives up rather than sleeping. That give-up is still
+  // a rate-limit give-up — it probes once.
   const { calls, writes, sleeps, probes } = await runRateLimitedSweep({
     throwing: ghFailure('gh: You have exceeded a secondary rate limit. Please retry after 600 seconds. (HTTP 403)'),
     failing: { '/pulls/2/reviews': 4 },
@@ -1512,24 +1516,67 @@ test('#7967: a surfaced retry delay that exceeds the remaining budget is not sle
   assert.match(writes[0], /incomplete/i);
 });
 
-test('#7967: the fixed retries stop when the sleep budget is spent — and the give-up still probes', async () => {
-  // A 150s test budget: the first two 60s retries fit (90s then 30s left),
-  // the third does not, so the call gives up. Under the round-1 deadline the
-  // probe arm ran only at retries-spent, so this assertion was `probes ===
-  // 0`; the stop-rule scope change makes every rate-limit give-up probe
-  // once and name a readable reset — this one names the probe's answer.
-  const { calls, writes, sleeps, probes } = await runRateLimitedSweep({
-    failing: { '/pulls/2/reviews': 4 },
-    sleepBudgetMs: 150000,
-    probeFor: clock => ({ resources: { core: { remaining: 0, reset: clock.resetEpochAhead(30 * 60000) } } }),
+test('#7967: once the run has waited a reset, every later sleep — back-offs included — is budget-capped', async () => {
+  // Y1's second half: master's retries are free only until the first wait.
+  // First exhaustion: master's 3×60s retries (uncharged) + a 430s waited
+  // reset — 470s of the 900s budget left. Second: its charged retries leave
+  // 290s and a nearer reset is waited out (250s — a second durable write),
+  // leaving 40s. Third: the very first 60s back-off cannot fit — a
+  // post-wait veto — and that give-up still probes once and names the
+  // reset. (Under round 1 this assertion was `probes === 0` — the stop-rule
+  // scope change makes every rate-limit give-up probe.)
+  const offsets = [7 * 60000, 4 * 60000, 8 * 60000];
+  let probeIndex = 0;
+  const { calls, writes, sleeps, probes, graphqlWrites } = await runRateLimitedSweep({
+    fixture: withRecord(outageScanFixture),
+    failing: { '/pulls/2/comments': 4, '/issues/2/comments': 4, '/pulls/2/reviews': 4 },
+    probeFor: clock => ({ resources: { core: { remaining: 0,
+      reset: clock.resetEpochAhead(offsets[Math.min(probeIndex++, offsets.length - 1)]) } } }),
   });
-  assert.equal(callCount(calls, '/pulls/2/reviews'), 3,
-    'two retries inside the budget, then the third refusal gives up');
-  assert.equal(probes, 1, 'a budget-exhausted give-up probes once and names the reset');
-  assert.deepEqual(sleeps, [60000, 60000]);
+  assert.equal(probes, 3, 'one probe per give-up — two waits taken, then the budget veto');
+  assert.equal(callCount(calls, '/pulls/2/reviews'), 1,
+    'the third exhaustion\'s first back-off cannot fit the 40s left — it never retries');
+  assert.equal(graphqlWrites.length, 2, 'two waited resets, two durable writes');
+  assert.deepEqual(sleeps,
+    [60000, 60000, 60000, 430000, 60000, 60000, 60000, 250000],
+    'free pre-wait retries, the first wait, charged retries, the second wait — then nothing fits');
+  assert.equal(writes.length, 1);
   assert.match(writes[0], /incomplete/i);
-  assert.ok(writes[0].includes('The core quota resets at 2026-11-29T04:58:00.000Z'),
-    'the record still names the reset the probe read');
+  assert.ok(writes[0].includes('The core quota resets at 2026-11-29T04:51:20.000Z'),
+    'the budget-veto give-up still names the reset the probe read');
+});
+
+test('#7967: a pathological hour keeps master\'s own retries — the budget vetoes none of them (Y1)', async () => {
+  // 16 calls each take one recoverable secondary-limit refusal (one shot
+  // per route). Master sleeps 16×60s and writes "complete"; a budget that
+  // capped master's own back-offs would give up at minute ~31 and write
+  // "unknown". The budget bounds only sleeps master's schedule would never
+  // take.
+  const fivePulls = (route, args = []) => {
+    if (args.includes('--method')) return { id: 42, html_url: 'https://example.com/record' };
+    if (route.includes('/issues/3932/comments')) return [];
+    if (route.includes('/pulls?')) return [2, 3, 4, 5, 6].map(number =>
+      ({ number, created_at: t(0), updated_at: t(9), merged_at: t(8), head: { sha: head } }));
+    if (route.includes('/issues/2/comments')) return [comment(2, limits[1])];
+    if (/\/(pulls|issues)\/\d+\/(comments|reviews)/.test(route)) return [];
+    throw new Error(`unstubbed route ${route}`);
+  };
+  const { writes, sleeps, probes } = await runRateLimitedSweep({
+    fixture: fivePulls,
+    throwing: ghFailure('gh: You have exceeded a secondary rate limit. (HTTP 403)'),
+    failing: Object.fromEntries(
+      ['issues/3932', 'pulls?', 'pulls/2/comments', 'issues/2/comments', 'pulls/2/reviews',
+        'pulls/3/comments', 'issues/3/comments', 'pulls/3/reviews',
+        'pulls/4/comments', 'issues/4/comments', 'pulls/4/reviews',
+        'pulls/5/comments', 'issues/5/comments', 'pulls/5/reviews',
+        'pulls/6/comments', 'issues/6/comments'].map(key => [key, 1])),
+    probeFor: () => { throw new Error('the probe must not run'); },
+  });
+  assert.deepEqual(sleeps, Array(16).fill(60000),
+    'every recoverable secondary refusal takes master\'s 60s retry — none is budget-vetoed');
+  assert.equal(probes, 0, 'no call outlives its retries — no give-up, no probe');
+  assert.equal(writes.length, 1);
+  assert.doesNotMatch(writes[0], /incomplete/i, 'the sweep writes "complete", not "unknown"');
 });
 
 test('#7967: a 502 at minute 30 of a healthy scan still retries — wall clock is no bound', async () => {
@@ -1588,7 +1635,8 @@ test('#7967: the final write takes no reset wait — a rate-limited PATCH keeps 
 });
 
 test('#7967: the final write\'s own retries charge to the same budget — and stop when it is spent', async () => {
-  // Budget spent by a scan wait: 550s of a 560s test budget. The record
+  // A waited reset has happened, so post-wait sleeps charge whole. Budget
+  // spent by the wait: 370s of a 400s test budget, 30s left. The record
   // PATCH then 502s: the 2s and 8s retries fit what is left, the 30s retry
   // does not — the write gives up exactly as a scan call does (X1) and the
   // sweep surfaces the failure rather than sleeping past the bound.
@@ -1596,7 +1644,7 @@ test('#7967: the final write\'s own retries charge to the same budget — and st
     fixture: withRecord(outageScanFixture),
     failing: { '/pulls/2/comments': 4 },
     transient: { '/issues/comments': 10 },
-    sleepBudgetMs: 560000,
+    sleepBudgetMs: 400000,
     allowThrow: true,
     probeFor: clock => ({ resources: { core: { remaining: 0, reset: clock.resetEpochAhead(6 * 60000) } } }),
   });
@@ -1606,8 +1654,9 @@ test('#7967: the final write\'s own retries charge to the same budget — and st
     'three PATCH attempts — the vetoed 30s retry never ran');
   assert.ok(writeCalls.filter(w => w.kind === 'rest').every(w => w.method === 'PATCH'));
   assert.deepEqual(sleeps, [60000, 60000, 60000, 370000, 2000, 8000]);
-  assert.equal(sleeps.reduce((total, ms) => total + ms, 0), budget,
-    'every sleep this run took — scan retries, the waited reset, and the write\'s own retries — sums to the budget and no more');
+  const charged = sleeps.slice(3).reduce((total, ms) => total + ms, 0);
+  assert.ok(charged <= budget,
+    'the waited reset plus the write\'s retries — the sleeps after the wait — stay inside the budget');
 });
 
 test('#7967: the pre-wait write only ever updates the existing record — a create is never how it waits (X4)', async () => {
