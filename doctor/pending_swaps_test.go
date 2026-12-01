@@ -23,17 +23,39 @@ func runPendingSwapCheck(inventory func() ([]session.InstanceData, error)) *Repo
 	return report
 }
 
-// TestCheckPendingAccountSwapsSkipsWhenDaemonIsSilent pins the gate every
-// daemon-facing check shares: with no daemon answering there is no inventory
-// to read, and the outage is already reported by the daemon checks — this one
-// must neither dial nor warn.
-func TestCheckPendingAccountSwapsSkipsWhenDaemonIsSilent(t *testing.T) {
+// TestCheckPendingAccountSwapsFailsClosedWhenDaemonIsSilent pins the fail-closed
+// contract a durable record demands (#8022, #3466). A pending swap's only clock
+// lives in the daemon's global inventory, but the swap record itself is durable
+// — it survives a stopped daemon — so a daemon that is not answering is
+// BLINDNESS, not a clean bill: the sweep must name the cause, mark the run
+// incomplete so the summary and exit code distinguish it from a finished sweep,
+// and never dial the inventory seam (so a home with nothing to check still
+// never dials). The daemon-stopped posture is specifically the one where
+// checkDaemonHealth emits only a Pass ("not running; starts on demand"), so
+// "the daemon checks named the outage" does not hold here.
+func TestCheckPendingAccountSwapsFailsClosedWhenDaemonIsSilent(t *testing.T) {
+	called := false
 	report := &Report{}
 	ctx := &scanContext{opts: Options{sessionInventory: func() ([]session.InstanceData, error) {
+		called = true
 		return nil, errors.New("must never be called")
 	}}}
 	checkPendingAccountSwaps(ctx, report, daemon.HealthStatus{PingErr: errors.New("no daemon")})
-	require.Empty(t, report.Checks, "a silent daemon leaves nothing for this check to read")
+
+	require.False(t, called, "a silent daemon must not dial the inventory seam")
+
+	rows := findCheckRows(report, "pending account swap")
+	require.Len(t, rows, 1)
+	require.Equal(t, StatusWarn, rows[0].Status, "a silent daemon is blindness, never a pass")
+	require.Contains(t, rows[0].Detail, "daemon is not answering")
+	require.Contains(t, rows[0].Detail, "no daemon",
+		"the row must name the ping error so the cause is visible")
+	require.Contains(t, rows[0].Remediation, "af daemon start",
+		"the remedy must tell the operator how to make the check runnable")
+	require.False(t, rows[0].Problem,
+		"incomplete is unknown, not an actionable unhealthy condition")
+	require.Contains(t, report.Incomplete, "pending account swap",
+		"the run must be marked incomplete so it is not read as a clean sweep")
 }
 
 // TestCheckPendingAccountSwapsStaleRowNamesTheEscapes is the #8022 SURFACED

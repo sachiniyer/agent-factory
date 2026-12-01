@@ -32,11 +32,23 @@ const pendingSwapStaleThreshold = 10 * time.Minute
 // kill.
 func checkPendingAccountSwaps(ctx *scanContext, report *Report, health daemon.HealthStatus) {
 	// A pending swap's only clock lives in the daemon's global inventory — the
-	// durable record rides its session rows — so a daemon that is not answering
-	// leaves nothing to read: the daemon checks above already named that outage.
-	// Gating on the same health every daemon-facing check shares also keeps the
-	// hook-hosts property that a home with nothing to check never dials at all.
+	// durable record rides its session rows — but the record itself is durable:
+	// it survives a daemon restart and persists while the daemon is down. So a
+	// daemon that is not answering is BLINDNESS, not a clean bill: a sweep that
+	// stopped early prints a smaller problem count than one that finished, and
+	// without a row plus an incomplete mark the two are indistinguishable
+	// (#3466). The daemon-stopped case is the most common way for a daemon to be
+	// "not answering", and there checkDaemonHealth emits only a Pass ("not
+	// running; starts on demand") — not a named outage — so "the daemon checks
+	// already named it" does not hold. Mirror the fail-closed treatment
+	// checkListedHosts applies, which keeps the hook-hosts property intact too:
+	// this branch dials nothing (the inventory seam is never called) the same way
+	// a silent return did, so a home with nothing to check still never dials.
 	if health.PingErr != nil {
+		report.Warn(sectionDaemon, "pending account swap",
+			"pending account swaps were not checked: the daemon is not answering ("+oneLineErr(health.PingErr)+")",
+			"start the daemon with `af daemon start`, then rerun `af doctor`", false)
+		report.markIncomplete("pending account swap")
 		return
 	}
 	instances, err := ctx.opts.sessionInventory()
