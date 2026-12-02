@@ -407,13 +407,15 @@ async function gateNotice({ github, context, since, kind = "usage-limit", now = 
 // over 90% of the hour even in the worst run; the steady state, ~25 PRs a day
 // at three to six calls each, uses a few dozen.
 const SWEEP_SCAN_CALL_BUDGET = 500;
-// The pool is a cache of reads, not evidence of record: every event at or
-// before the checkpoint is already folded into it, so a pool that outgrows
-// this is cut back to its merge stubs and the next run re-reads the PRs it
-// covered — a cache miss, never a moved boundary and never lost progress. It
-// keeps the cursor small beside the episode history the record already
-// carries (#3932's was 124,311 characters on 2026-12-02).
+// The pool holds the recompute window's events beside the episode history
+// the record already carries (#3932's was 124,311 characters on 2026-12-02);
+// an ordinary day's window is ~8k. A pool past this narrows the window rather
+// than shedding entries: a dropped stamp means a re-read, and a window too big
+// for one run's budget would then re-read the same PRs forever. The window
+// halves down to its floor, an hour, which stays below `now` so a read racing
+// a just-created artifact cannot settle past an event it never saw.
 const POOL_MAX_CHARS = 30000;
+const RECOMPUTE_WINDOWS_MS = [24, 12, 6, 3, 1].map(hours => hours * 60 * 60 * 1000);
 // Bump when codexEvidence's classification changes: the pool stores folded
 // events, not raw artifacts, so a new classifier cannot re-derive them — a
 // version mismatch drops the pool and re-reads the window after the
@@ -586,7 +588,7 @@ async function sweep(api, repo, now = new Date().toISOString(), { scanBudget = S
   const scanState = ({ k: kNext, at, finals, complete }, view) => {
     const kc = complete ? kNext : checkpoint.kc;
     const delta = finals.filter(episode => time(episode.end) > time(kc));
-    let events = {};
+    const events = {};
     for (const [pr, entry] of Object.entries(view)) {
       if (entry.u && time(entry.u) > time(kNext)) {
         events[pr] = storeEntry({ ...entry,
@@ -594,12 +596,6 @@ async function sweep(api, repo, now = new Date().toISOString(), { scanBudget = S
       } else if (entry.merge && !complete) {
         events[pr] = storeEntry({ merge: entry.merge });
       }
-    }
-    if (JSON.stringify(events).length > POOL_MAX_CHARS) {
-      console.error(`codex-outage: the scan pool outgrew ${POOL_MAX_CHARS} characters; ` +
-        'keeping its merge stubs only — the next run re-reads the PRs it covered');
-      events = Object.fromEntries(Object.entries(events).filter(([, entry]) => entry.m)
-        .map(([pr, entry]) => [pr, { m: entry.m, n: entry.n }]));
     }
     return { v: SCAN_POOL_VERSION, k: kNext, ...(kc !== kNext ? { kc } : {}),
       ...(delta.length ? { finals: delta } : {}), at: at || null, events };
@@ -714,7 +710,8 @@ async function sweep(api, repo, now = new Date().toISOString(), { scanBudget = S
   // oldest PR it left unread — a never-read PR and an old PR whose stamp moved
   // alike — and only when its listing was whole and every such PR has a
   // creation time. Otherwise the checkpoint stays put and the run persists
-  // only its completed reads.
+  // only its completed reads. If the pool left behind outgrows its cap, the
+  // window narrows until it fits (or reaches its floor, kept regardless).
   const complete = !scanError;
   const read = new Set(pulls.map(pull => pull.number));
   const unread = (work || []).filter(pull => !read.has(pull.number));
@@ -722,10 +719,18 @@ async function sweep(api, repo, now = new Date().toISOString(), { scanBudget = S
     : work && unread.every(pull => Number.isFinite(time(pull.created_at)))
       ? Math.min(...unread.map(pull => time(pull.created_at))) - 1
       : -Infinity;
-  const kNext = new Date(Math.max(time(k),
-    Math.min(time(now) - RECOMPUTE_WINDOW_MS, settledTo))).toISOString();
   const view = poolView();
-  const folded = fold(view, kNext);
+  let folded;
+  let scan;
+  for (const window of RECOMPUTE_WINDOWS_MS) {
+    const kNext = new Date(Math.max(time(k), Math.min(time(now) - window, settledTo))).toISOString();
+    folded = fold(view, kNext);
+    scan = scanState({ k: kNext, at: folded.at, finals: folded.finals, complete }, view);
+    const size = JSON.stringify(scan.events).length;
+    if (size <= POOL_MAX_CHARS) break;
+    console.error(`codex-outage: the scan pool is ${size} characters past a ${window / 3600000}h window; ` +
+      (window === RECOMPUTE_WINDOWS_MS.at(-1) ? 'keeping it at the floor window' : 'narrowing the window'));
+  }
   const episodes = complete ? folded.episodes : previous;
   const incomplete = scanError && {
     at: now,
@@ -734,8 +739,7 @@ async function sweep(api, repo, now = new Date().toISOString(), { scanBudget = S
     quotaResetPool: scanError.quotaResetPool,
     observedAt: previousState?.observedAt,
   };
-  const body = render(episodes, now, incomplete,
-    scanState({ k: kNext, at: folded.at, finals: folded.finals, complete }, view));
+  const body = render(episodes, now, incomplete, scan);
   if (complete && !episodes.length && !records.length) return null;
   if (records.length) {
     return api(`${root}/issues/comments/${records[0].id}`, { method: 'PATCH', body });

@@ -935,9 +935,13 @@ without re-reading it. Events are pooled even when they land after the run's
 own clock, so an artifact that arrives mid-run reaches the next fold. The fold
 resumes from the checkpoint over the pooled and fresh events, so it sees exactly
 the stream a from-scratch fold would; a test pins that equality across random
-histories, call budgets and run timings. The pool is a cache, not evidence: if
-it outgrows 30,000 characters it is cut back to merge stubs and the next run
-re-reads the window, a cache miss that moves no boundary.
+histories, call budgets and run timings. An ordinary day's pool is about 8,000
+characters. If it outgrows 30,000, the window narrows instead of shedding
+entries — 12, 6, 3, then 1 hour, the first that fits — because a dropped stamp
+means a re-read, and a window too large for one run's budget would then re-read
+the same PRs forever. The one-hour floor keeps `k` below the clock, so a read
+racing a just-created artifact cannot settle past an event it never saw; a pool
+still over the cap there is kept whole.
 
 One run's API cost is bounded at 500 `gh api` calls inside the scan — an hour's
 shared core quota is 5000 and the repo's other automation draws from it. The
