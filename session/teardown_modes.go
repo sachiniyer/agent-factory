@@ -288,7 +288,10 @@ func (m teardownKill) handleWorktree(gw *git.GitWorktree, title string) (teardow
 	// cleanup can be retried, instead of orphaning a registered worktree whose
 	// session row we just deleted.
 	if cleanupState != git.CleanupSettled {
-		return stateUnknown, fmt.Errorf("kill %q: git worktree cleanup: %w", title, err)
+		return stateUnknown, fmt.Errorf(
+			"%w: kill %q git worktree cleanup did not settle, so the session state is kept for retry: %w",
+			ErrWorkspaceStateUnknown, title, err,
+		)
 	}
 	if err != nil {
 		log.WarningLog.Printf("kill %q: git worktree cleanup failed: %v", title, err)
