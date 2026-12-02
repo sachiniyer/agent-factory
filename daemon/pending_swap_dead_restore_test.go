@@ -59,7 +59,7 @@ func TestResumeFromLimit_CommittedSwapOnDeadRowRetriesSwap(t *testing.T) {
 	opLock := manager.opLockFor(key)
 	opLock.Lock()
 	defer opLock.Unlock()
-	outcome, _, err := manager.resumeFromLimitLockedOutcome(repoID, key, inst, inst.Title, swap, false)
+	outcome, _, err := manager.resumeFromLimitLockedOutcome(repoID, key, inst, inst.Title, swap, false, false)
 	require.NoError(t, err)
 	require.Equal(t, resumePerformed, outcome,
 		"a committed swap on a recorded-dead row must reach its own retry, not the !LimitReached refusal")
@@ -93,7 +93,7 @@ func TestResumeFromLimit_CommittedSwapDeadRowRespawnFailureRestoresLost(t *testi
 	opLock := manager.opLockFor(key)
 	opLock.Lock()
 	defer opLock.Unlock()
-	outcome, _, err := manager.resumeFromLimitLockedOutcome(repoID, key, inst, inst.Title, swap, false)
+	outcome, _, err := manager.resumeFromLimitLockedOutcome(repoID, key, inst, inst.Title, swap, false, false)
 	require.Error(t, err, "a failed committed respawn must surface, not settle")
 	require.Equal(t, resumeNotPerformed, outcome)
 
@@ -211,7 +211,7 @@ func TestResumeFromLimit_DeadOriginSwapNoticeFailurePersistsLost(t *testing.T) {
 	opLock := manager.opLockFor(key)
 	opLock.Lock()
 	defer opLock.Unlock()
-	outcome, _, err := manager.resumeFromLimitLockedOutcome(repoID, key, inst, inst.Title, swap, false)
+	outcome, _, err := manager.resumeFromLimitLockedOutcome(repoID, key, inst, inst.Title, swap, false, false)
 	require.Error(t, err, "a failed notice delivery must surface")
 	require.Equal(t, resumeNotPerformed, outcome)
 
@@ -251,7 +251,7 @@ func TestResumeFromLimit_DeadOriginSwapProbeAliveSettlesRunning(t *testing.T) {
 	opLock := manager.opLockFor(key)
 	opLock.Lock()
 	defer opLock.Unlock()
-	outcome, _, err := manager.resumeFromLimitLockedOutcome(repoID, key, inst, inst.Title, swap, false)
+	outcome, _, err := manager.resumeFromLimitLockedOutcome(repoID, key, inst, inst.Title, swap, false, false)
 	require.NoError(t, err)
 	require.Equal(t, resumePerformed, outcome)
 

@@ -214,7 +214,7 @@ func (m *Manager) restorePendingSwapLostSession(repoID, title string, instance *
 		}
 		return "", pendingSwapRestoreRefusal(title, instance, from, to)
 	}
-	outcome, _, err := m.resumeFromLimitLockedOutcome(repoID, key, instance, title, swap, true)
+	outcome, _, err := m.resumeFromLimitLockedOutcome(repoID, key, instance, title, swap, true, true)
 	if outcome == resumePerformed {
 		// Performed is not landed: the restore answers for the row, not for
 		// the retry, and a row still recorded gone is a restore that did not

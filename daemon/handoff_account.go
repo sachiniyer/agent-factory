@@ -152,7 +152,7 @@ func (m *Manager) handoffAccount(req HandoffSessionRequest, instance *session.In
 			instance:    instance,
 		}
 	}
-	outcome, conversation, err := m.resumeFromLimitLockedOutcome(repoID, key, instance, instance.Title, swap, true)
+	outcome, conversation, err := m.resumeFromLimitLockedOutcome(repoID, key, instance, instance.Title, swap, true, false)
 	response := HandoffSessionResponse{OK: true, From: swap.fromAgent, To: target, FromAccount: swap.from, ToAccount: swap.to, HeadSHA: swap.headSHA, Conversation: conversation}
 	if !conversation.Carried && conversation.CarryFailure == "" && swap.crossAgent {
 		// A cross-agent account handoff records no carry — there was never one
