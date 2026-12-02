@@ -108,6 +108,25 @@ func TestHandleArchive_ConfirmationUsesEffectiveRestoreKey(t *testing.T) {
 	}
 }
 
+// TestHandleArchive_ConfirmationNamesDroppedTabs: archive drops a session's
+// shell and process tabs for good — restore re-creates only the agent tab
+// (web and VS Code tabs ride back on the record, #1028/#1809). The
+// confirmation must say so before the user consents (#7091).
+func TestHandleArchive_ConfirmationNamesDroppedTabs(t *testing.T) {
+	h := newTestHome(t)
+	inst := archiveActionInstance(t, "worker", session.Ready)
+	h.store.AddInstance(inst)
+	h.sidebar.SetSelectedInstance(0)
+
+	model, _ := h.handleArchive()
+	h = model.(*home)
+
+	require.Equal(t, stateConfirm, h.state)
+	require.NotNil(t, h.confirmationOverlay)
+	rendered := strings.Join(strings.Fields(h.confirmationOverlay.Render()), " ")
+	require.Contains(t, rendered, "Shell and process tabs are not restored")
+}
+
 // TestHandleRestore_LostRowRestoresWithoutConfirmation: `r` on a Lost row
 // restores it directly (no confirmation) via the dedicated restore verb (#1605).
 func TestHandleRestore_LostRowRestoresWithoutConfirmation(t *testing.T) {

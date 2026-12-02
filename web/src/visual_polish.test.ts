@@ -27,6 +27,9 @@ test("lifecycle confirmation copy fits a 160-character reading budget", () => {
   assert.match(archive, /publish/);
   assert.match(restore, /push.*replacement.*refuses/);
   assert.match(archive, /restor/i);
+  // #7091: the archive confirm must say which tabs do not come back — naming
+  // shell and process tabs specifically, since web and VS Code tabs do return.
+  assert.match(archive, /Shell and process tabs are not restored/);
 });
 
 test("zero live sessions does not imply an empty project", () => {

@@ -90,7 +90,8 @@ and move its owned git worktree to the global archive directory
 (<AGENT_FACTORY_HOME>/archived/<repoID>/<title>/), preserving the branch and any
 uncommitted changes. The session is not deleted — it becomes a quiescent
 "archived" row that survives restarts and can be brought back later with
-'af sessions restore <title>'.
+'af sessions restore <title>'. Shell and process tabs are not restored —
+restore brings back the agent tab and any web or VS Code tabs.
 
 Archive is refused while any enabled task targets the session. The error names
 every blocking task; disable or retarget them, then archive again. Agent Factory

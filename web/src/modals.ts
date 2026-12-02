@@ -768,7 +768,7 @@ export function confirmModal(
       title: `Archive ${opts.sessionTitle}?`,
       confirmLabel: "Archive",
       confirmClass: "af-primary",
-      body: "Local: move the worktree to the archive. Sandboxes: publish work, then remove the sandbox. Restore anytime.",
+      body: "Local: move the worktree to the archive. Sandboxes: publish work, then remove the sandbox. Shell and process tabs are not restored. Restore anytime.",
     },
     restore: {
       title: `Restore ${opts.sessionTitle}?`,
