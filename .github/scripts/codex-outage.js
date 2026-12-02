@@ -381,10 +381,21 @@ const SWEEP_SCAN_CALL_BUDGET = 500;
 // pool, dropping the oldest events first — they are the ones the verbatim
 // frozen episodes already account for.
 const SWEEP_STORED_EVENTS_MAX = 3000;
+// GitHub caps issue comments at 65,536 characters; the rendered record must
+// stay below that or the write itself fails and the run loses everything.
+// Leave margin for the prose around the JSON.
+const RECORD_BODY_MAX_CHARS = 60000;
+// Bump when codexEvidence's classification changes: the pool stores folded
+// events, not raw artifacts, so a new classifier cannot re-derive them — a
+// version mismatch re-collects the backlog once under the call budget.
+const SCAN_POOL_VERSION = 1;
 
 // The pool's compact wire shape — one entry per folded event on a covered PR:
 // t = event time, u = artifact url, p = PR number, v = verdict flag,
 // k = unavailable kind, b = folded body (needed to re-render `latest`).
+// The entry also carries r=1 when the PR was read by a run that never folded
+// it (a stopped scan keeps episodes verbatim), so the next run re-reads it
+// rather than losing its merge attribution.
 const storeEvent = (event) => ({
   t: event.time, u: event.url, p: event.p,
   ...(event.verdict ? { v: 1 } : {}),
@@ -419,10 +430,14 @@ async function sweep(api, repo, now = new Date().toISOString(), { scanBudget = S
   // re-collected from live reads — nothing was pooled — so coverage starts at
   // `now` (nothing claimed) and the backlog drains under the call budget.
   // An incomplete record's `observedAt` is still its last complete fold, so
-  // the all-frozen claim holds on incomplete records too.
+  // the all-frozen claim holds on incomplete records too. A pool written by a
+  // different classifier version stores events it can no longer re-derive:
+  // ignore it and re-collect (the all-frozen claim still stands — those
+  // episodes are verbatim and need no events).
   const prevScan = previousState?.scan;
+  const usableScan = prevScan?.v === SCAN_POOL_VERSION ? prevScan : null;
   const allFrozen = previous.every(isFrozen);
-  const claimed = prevScan?.reached ||
+  const claimed = usableScan?.reached ||
     (previousState && allFrozen ? since : now);
   const reached = time(claimed) ? claimed : now;
   // While backlog remains (reached > since) every in-range PR is a first read,
@@ -432,10 +447,10 @@ async function sweep(api, repo, now = new Date().toISOString(), { scanBudget = S
     ? new Date(time(previousState?.observedAt || now) - RECOMPUTE_WINDOW_MS).toISOString()
     : since;
   const pool = {};
-  for (const [pr, entry] of Object.entries(prevScan?.events || {})) {
+  for (const [pr, entry] of Object.entries(usableScan?.events || {})) {
     const number = Number(pr);
     if (Number.isInteger(number)) {
-      pool[number] = { u: entry.u, events: (entry.e || []).map(loadEvent) };
+      pool[number] = { u: entry.u, revisit: !!entry.r, events: (entry.e || []).map(loadEvent) };
     }
   }
   // Degraded-merge counts on PRs the scan skips must survive the rebuild:
@@ -460,24 +475,40 @@ async function sweep(api, repo, now = new Date().toISOString(), { scanBudget = S
   };
   const pulls = [];
   const scanned = new Set();
-  let topStart = prevScan?.topStart || null;
+  let topStart = usableScan?.topStart || null;
   // The pool view at any instant: pre-run coverage with this run's completed
-  // reads folded in, capped the same way the record stores it so the fold and
-  // the persisted pool always agree. Used by the mid-scan durability write
-  // and the final record alike.
+  // reads folded in. Callers cap it with dropOldestEvents so the fold and the
+  // persisted pool always agree.
   const poolView = () => {
     const view = { ...pool };
     for (const number of scanned) delete view[number];
     for (const pull of pulls) {
-      view[pull.number] = { u: pull.updated_at, events: pullEvents(pull, now, since) };
+      view[pull.number] = { u: pull.updated_at, revisit: false, events: pullEvents(pull, now, since) };
     }
-    return dropOldestEvents(view);
+    return view;
   };
-  const scanSnapshot = (reachedNow, mergedNow, view = poolView()) => ({
-    since, reached: reachedNow, topStart, merged: mergedNow,
+  // Merged PRs read by a run that never folded them (a stopped scan keeps
+  // `previous` verbatim) must be re-read next run or their degraded-merge
+  // attribution is silently lost — the r flag marks them.
+  const unattributedMerges = () =>
+    new Set(pulls.filter(pull => Number.isFinite(time(pull.merged_at))).map(pull => pull.number));
+  const scanSnapshot = (reachedNow, mergedNow, view, revisit = new Set()) => ({
+    v: SCAN_POOL_VERSION, since, reached: reachedNow, topStart, merged: mergedNow,
     events: Object.fromEntries(Object.entries(view).map(([pr, entry]) =>
-      [pr, { u: entry.u, e: entry.events.map(storeEvent) }])),
+      [pr, { u: entry.u, e: entry.events.map(storeEvent),
+        ...(revisit.has(Number(pr)) || entry.revisit ? { r: 1 } : {}) }])),
   });
+  // Render with the pool shrinking until the body fits the comment ceiling —
+  // an oversized record's write would fail and the run would lose the cursor
+  // it just earned. The same bounding guards the mid-scan durability write.
+  const boundedBody = (episodesNow, incompleteNow, reachedNow, mergedNow, revisitNow) => {
+    for (let cap = SWEEP_STORED_EVENTS_MAX; ; cap = Math.floor(cap / 2)) {
+      const view = dropOldestEvents(poolView(), cap);
+      const scan = scanSnapshot(reachedNow, mergedNow, view, revisitNow);
+      const body = render(episodesNow, now, incompleteNow, scan);
+      if (body.length <= RECORD_BODY_MAX_CHARS || cap === 0) return { body, view, scan };
+    }
+  };
   // #7967: a reset wait can outlive the invoking shell, so the api helper may
   // wait only after this run's incomplete record is durable — stamped with
   // this run's time and naming the reset — through a write the REFUSED pool
@@ -498,13 +529,13 @@ async function sweep(api, repo, now = new Date().toISOString(), { scanBudget = S
       if (process.argv.includes('--dry-run')) return false;
       const record = records[0];
       if (!record) return false;
-      const body = render(previous, now, {
+      const body = boundedBody(previous, {
         at: now,
         reason: `a rate-limit refusal outlived its retries; the sweep is waiting for the ${reset.pool} quota reset`,
         quotaResetAt: reset.resetAt,
         quotaResetPool: reset.pool,
         observedAt: previousState?.observedAt,
-      }, scanSnapshot(reached, storedMerged));
+      }, reached, storedMerged, unattributedMerges()).body;
       if (reset.pool === 'graphql') {
         // REST PATCH draws on core — not the exhausted graphql pool.
         if (!Number.isFinite(record.id)) return false;
@@ -534,8 +565,9 @@ async function sweep(api, repo, now = new Date().toISOString(), { scanBudget = S
         const updated = time(pull.updated_at);
         if (updated < time(since)) { exhausted = true; break; }
         const cached = pool[pull.number];
-        const settled = (cached && cached.u === pull.updated_at) ||
-          (updated < time(scanBound) && updated >= time(reached));
+        const settled = !cached?.revisit &&
+          ((cached && cached.u === pull.updated_at) ||
+            (updated < time(scanBound) && updated >= time(reached)));
         if (settled) continue;
         // Peek the budget before the PR's read burst: a PR costs at least the
         // three artifact reads; stopping cleanly here keeps the watermark
@@ -580,25 +612,33 @@ async function sweep(api, repo, now = new Date().toISOString(), { scanBudget = S
     ? (Number.isFinite(time(stopAt)) ? minTime(reached, new Date(time(stopAt) + 1).toISOString()) : reached)
     : minTime(reached, since);
   // Fold pooled coverage into the stream: re-scanned PRs replace their earlier
-  // snapshot; skipped ones contribute what the covering run folded.
-  const view = poolView();
-  const pooledEvents = Object.values(view).flatMap(entry => entry.events);
-  const episodes = scanError ? previous : aggregate(pulls, now, since, frozen, pooledEvents, storedMerged);
-  if (!scanError && !episodes.length && !records.length) return null;
-  // Persist the cursor on complete and incomplete records alike — a stopped
-  // run's progress is exactly what the next run resumes from.
-  const scanMerged = {};
-  for (const episode of episodes) {
-    for (const pr of episode.merged || []) scanMerged[pr] = episode.start;
-  }
-  const scan = scanSnapshot(reachedOut, scanMerged, view);
-  const body = render(episodes, now, scanError && {
+  // snapshot; skipped ones contribute what the covering run folded. The fold
+  // consumes the same capped view the record stores, so shrink the cap until
+  // the body fits — the two never disagree (#8138 review: an oversized write
+  // fails and loses the run's progress).
+  const incompleteFields = scanError && {
     at: now,
     reason: String(scanError.message || scanError).slice(0, 300),
     quotaResetAt: scanError.quotaResetAt,
     quotaResetPool: scanError.quotaResetPool,
     observedAt: previousState?.observedAt,
-  }, scan);
+  };
+  const revisit = scanError ? unattributedMerges() : new Set();
+  let episodes;
+  let body;
+  for (let cap = SWEEP_STORED_EVENTS_MAX; ; cap = Math.floor(cap / 2)) {
+    const view = dropOldestEvents(poolView(), cap);
+    episodes = scanError ? previous : aggregate(pulls, now, since, frozen,
+      Object.values(view).flatMap(entry => entry.events), storedMerged);
+    const scanMerged = {};
+    for (const episode of episodes) {
+      for (const pr of episode.merged || []) scanMerged[pr] = episode.start;
+    }
+    body = render(episodes, now, incompleteFields,
+      scanSnapshot(reachedOut, scanMerged, view, revisit));
+    if (body.length <= RECORD_BODY_MAX_CHARS || cap === 0) break;
+  }
+  if (!scanError && !episodes.length && !records.length) return null;
   if (records.length) {
     return api(`${root}/issues/comments/${records[0].id}`, { method: 'PATCH', body });
   }
@@ -624,7 +664,7 @@ function dropOldestEvents(pool, max = SWEEP_STORED_EVENTS_MAX) {
   const trimmed = {};
   for (const [pr, entry] of entries) {
     trimmed[pr] = {
-      u: entry.u,
+      ...entry,
       events: entry.events.filter((_, i) => !drop.has(`${pr}:${i}`)),
     };
   }

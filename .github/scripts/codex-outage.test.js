@@ -425,6 +425,104 @@ test('#8138: a complete sweep still detects episodes as before', async () => {
   assert.ok(state.scan, 'the complete record carries the cursor');
   assert.equal(state.scan.reached, '2026-09-05T00:00:00.000Z');
 });
+
+test('#8138: a merged PR read by a stopped run is revisited so its merge attribution survives', async () => {
+  // Run 1 reads PR 1 (merged) then exhausts its budget on PR 2, so PR 1's
+  // merge attribution was never folded; without the revisit flag run 2 would
+  // skip it as settled and the merge count would be silently lost.
+  const pulls = [
+    { number: 1, updated_at: t(9), merged_at: t(4), head: { sha: head } },
+    { number: 2, updated_at: t(8), merged_at: null, head: { sha: head } },
+  ];
+  const artifacts = { 1: [comment(2, limits[0])], 2: [] };
+  let calls = [];
+  let record;
+  const api = async (route, options = {}) => {
+    calls.push(route);
+    if (options.method) {
+      record = { ...record, id: 42, user: { login: 'sachiniyer' }, body: options.body };
+      return record;
+    }
+    if (route.includes('/issues/3932/comments')) return record ? [record] : [];
+    if (route.includes('/pulls?')) return pulls;
+    const match = /issues\/(\d+)\/comments/.exec(route);
+    if (match) return artifacts[match[1]] || [];
+    return [];
+  };
+  await sweep(api, 'owner/repo', t(10), { scanBudget: 4 });
+  const stopped = readRecord(record);
+  assert.ok(stopped.incomplete);
+  assert.equal(stopped.scan.events['1'].r, 1,
+    'a merged PR whose fold never ran is marked for revisiting');
+  calls = [];
+  await sweep(api, 'owner/repo', t(11), { scanBudget: 20 });
+  assert.ok(calls.some(r => r.includes('/issues/1/comments')),
+    'the flagged PR is read again rather than skipped');
+  const state = readRecord(record);
+  assert.ok(!state.incomplete);
+  assert.deepEqual(state.episodes[0].merged, [1],
+    'the revisited PR lands its degraded-merge attribution');
+  assert.equal(state.scan.events['1'].r, undefined, 'the flag clears once folded');
+});
+
+test('#8138: the rendered record stays under the comment ceiling by shrinking the pool', async () => {
+  // 40 PRs each yielding a 2,000-char folded body would exceed GitHub's
+  // 65,536-character comment limit; the write would fail and lose the cursor.
+  const pulls = Array.from({ length: 40 }, (_, i) => ({
+    number: i + 1, updated_at: t(9), merged_at: null, head: { sha: head } }));
+  let record;
+  const api = async (route, options = {}) => {
+    if (options.method) {
+      record = { id: 42, user: { login: 'sachiniyer' }, body: options.body };
+      return record;
+    }
+    if (route.includes('/issues/3932/comments')) return [];
+    if (route.includes('/pulls?')) return pulls;
+    if (/issues\/\d+\/comments/.test(route)) {
+      return [comment(2, limits[0] + '\n' + 'x'.repeat(4000))];
+    }
+    return [];
+  };
+  await sweep(api, 'owner/repo', t(10));
+  assert.ok(record.body.length <= 60000, `record must fit the comment ceiling: ${record.body.length}`);
+  const state = readRecord(record);
+  assert.ok(state.scan, 'a bounded record still parses and carries the cursor');
+  const stored = Object.values(state.scan.events).reduce((n, e) => n + e.e.length, 0);
+  assert.ok(stored < 40, `the pool shrank to fit: ${stored} events stored`);
+  assert.equal(Object.keys(state.scan.events).length, 40,
+    'coverage stamps survive even when their events are dropped');
+});
+
+test('#8138: a pool written by another classifier version is re-collected', async () => {
+  const pull = { number: 1, updated_at: t(9), merged_at: null, head: { sha: head } };
+  const seed = { id: 42, user: { login: 'sachiniyer' }, body: null };
+  let record = seed;
+  const api = async (route, options = {}) => {
+    if (options.method) {
+      record = { ...record, body: options.body };
+      return record;
+    }
+    if (route.includes('/issues/3932/comments')) return record.body ? [record] : [];
+    if (route.includes('/pulls?')) return [pull];
+    if (route.includes('/issues/1/comments')) return [comment(2, limits[0]), verdict(5)];
+    return [];
+  };
+  await sweep(api, 'owner/repo', t(10));
+  // Rewrite the stored pool under a foreign classifier version.
+  const stale = readRecord(record);
+  stale.scan.v = 999;
+  const marker = '<!-- codex-reviewer-outage:v1 ';
+  const cut = record.body.indexOf(' -->');
+  record.body = record.body.slice(0, record.body.indexOf(marker) + marker.length) +
+    JSON.stringify(stale) + record.body.slice(cut);
+  let reads = 0;
+  const counting = async (route, options = {}) => {
+    if (/issues\/1\/comments/.test(route)) reads += 1;
+    return api(route, options);
+  };
+  await sweep(counting, 'owner/repo', t(11));
+  assert.ok(reads > 0, 'a foreign-version pool is not trusted — the PR is re-read');
+});
 test('transient failure starts an outage through the shared artifact predicate', () => {
   const failure = comment(2, 'Codex Review: Something went wrong. Try again later by commenting "@codex review". Unknown error');
   const pulls = [{ number: 3951, head: { sha: head }, merged_at: t(3), artifacts: [failure, verdict(4)] }];
@@ -1533,7 +1631,7 @@ test('#7967: the pre-wait write carries the live record on stdin, past the argv 
     quotaResetAt: '2026-11-29T04:35:00.000Z',
     quotaResetPool: 'core',
     observedAt: '2026-11-29T03:00:00.000Z',
-  }, { since: '2026-09-05T00:00:00.000Z', reached: t(10), topStart: t(9),
+  }, { v: 1, since: '2026-09-05T00:00:00.000Z', reached: t(10), topStart: t(9),
     merged: { 2: t(2) }, events: {} });
   assert.equal(graphqlWrites[0], expected);
   assert.deepEqual(sleeps, [60000, 60000, 60000, 370000]);
