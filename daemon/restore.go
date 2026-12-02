@@ -155,10 +155,19 @@ func (m *Manager) RestoreSession(req RestoreSessionRequest) (string, session.Ins
 // resumeFromLimitLockedOutcome re-proves the runtime and repairs or re-spawns
 // the replacement under the COMMITTED account — never the swapped-away one the
 // pending record's From names. That is also why this forks BEFORE
-// restoreLostOrDeadSession's claim and fence: an ordinary Lost restore would
-// respawn under whatever account the row last had without the transaction's
-// panes, verdict, or durable obligation, and the committed retry's own
-// machinery already owns every lock the recovery needs.
+// restoreLostOrDeadSession's recover fence and worktree admission: an ordinary
+// Lost restore would respawn under whatever account the row last had without
+// the transaction's panes, verdict, or durable obligation, and the committed
+// retry's own machinery already owns every lock the recovery needs.
+//
+// The fork is around the RECOVER fence, not the delete fence: like its sibling
+// arms this samples the delete generation before the op-lock wait and calls
+// claimRestoreOperation once it holds that lock, so a DeleteProject that
+// installs its fence while this restore is queued (the row sits at
+// {LiveLost, OpNone} with restoresInFlight empty, so the delete's fail-closed
+// gate cannot see it) refuses the restore before any state/worktree mutation,
+// and holds killsInFlight across the resume so a concurrent delete cannot
+// archive the row out from under the recovery (#3600).
 //
 // A record the committed-swap test does not recognize splits two ways. An
 // UNCOMMITTED one (its To never became the session's Account) cannot say
@@ -172,8 +181,17 @@ func (m *Manager) restorePendingSwapLostSession(repoID, title string, instance *
 	key := daemonInstanceKey(repoID, title)
 	unlock := m.lockTarget(repoID, title)
 	defer unlock()
+	// Op-lock BEFORE the claim, the #3600 order shared with restoreLostOrDeadSession
+	// (see its decision comment): claiming first held killsInFlight across the
+	// wait while the row sat at {LiveLost, OpNone}, advertising a Kill the
+	// admission gate would only refuse with "an operation is already in
+	// progress". The delete generation is sampled here, in front of the wait,
+	// because the claim's projectDeletes read can only see a delete that is still
+	// running — see claimRestoreOperation for why the instance re-read below does
+	// not cover a delete that completed during the wait.
+	deleteSeq := m.projectDeleteSeqNow()
 	beforeRestoreOperationLock()
-	opLock, _, err := m.lockSessionOperationWithin(key, "restore", title)
+	opLock, waited, err := m.lockSessionOperationWithin(key, "restore", title)
 	if err != nil {
 		return "", err
 	}
@@ -184,6 +202,10 @@ func (m *Manager) restorePendingSwapLostSession(repoID, title string, instance *
 	if current != instance {
 		return "", fmt.Errorf("session %q changed state before restore could start", title)
 	}
+	if err := m.claimRestoreOperation(repoID, key, title, waited, deleteSeq); err != nil {
+		return "", err
+	}
+	defer m.releaseRestoreOperation(key)
 	swap := committedAccountSwap(instance)
 	if swap == nil {
 		from, to, stillPending := instance.PendingAccountSwap()

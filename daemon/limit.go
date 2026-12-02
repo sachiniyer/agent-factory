@@ -302,7 +302,15 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 	current := m.instances[key]
 	_, killing := m.killsInFlight[key]
 	m.mu.Unlock()
-	if killing || current != instance || instance.IsTearingDown() {
+	// Every caller holds the per-session op lock by the time it reaches this
+	// body (the contract above), so killsInFlight[key] — if set — is the
+	// caller's OWN exclusive-op claim, never a conflicting operation's: no other
+	// path can claim a key whose op lock someone else holds. An operator-
+	// initiated resume that holds such a claim (the committed-swap restore,
+	// which claims like its sibling restore arms) still drives its own resume;
+	// the automatic scheduler keeps the check, since its callers do not claim
+	// and it is the gate that keeps a kill/archive from interleaving with them.
+	if (!operatorInitiated && killing) || current != instance || instance.IsTearingDown() {
 		return resumeNotPerformed, conversation, nil
 	}
 	if instance.UserKilled() || session.IsReservedTitle(instance.Title) {
