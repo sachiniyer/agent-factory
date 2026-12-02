@@ -362,6 +362,17 @@ func (g *GitWorktree) SettleAbsentCandidateRecord() bool {
 		(r.State != RelocationRecoveryMoveUnknown && r.State != RelocationRecoveryClaimStale) {
 		return false
 	}
+	// The worktree-missing rollback fence carries the zero identity no real
+	// directory has — an unresolvable marker projected for binaries that
+	// predate the worktree-missing flag, not the captured identity of a
+	// relocated directory (#5102). Discharging it on absence would let an
+	// older reader that only knows the record proceed against a path it fences
+	// forever, so this discharge — a sibling of the claim resolver's
+	// no-alternate discharge — must exempt it, exactly as
+	// resolveCandidateRecordLocked does.
+	if r.identity() == (pathIdentity{}) {
+		return false
+	}
 	if _, err := boundedRelocationPathIdentity(g.worktreePath); !errors.Is(err, os.ErrNotExist) {
 		return false
 	}
@@ -372,6 +383,14 @@ func (g *GitWorktree) SettleAbsentCandidateRecord() bool {
 	}
 	g.relocationRecovery = nil
 	g.relocationRecoveryOrigin = nil
+	// Arm the process-local absence proof settleAbsentIdentityUnknownStallLocked
+	// records on the same discharge, so the kill teardown's deletion-boundary
+	// recheck stays armed: with the record cleared, worktreeMissing and the
+	// entry-time ENOENT may both read false, and without this proof ordinary
+	// cleanup could RemoveAll an unverified replacement directory a later
+	// process placed at the recorded primary path (#5102). markWorktreePlaced
+	// drops it again once af itself reclaims the path.
+	g.absentStallSettled = true
 	return true
 }
 

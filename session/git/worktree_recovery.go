@@ -569,7 +569,11 @@ func (g *GitWorktree) resolveCandidateRecordLocked(primary string, recovery Relo
 		// claim wraps this same ENOENT in ErrRelocateStateUnknown (#6333
 		// twin). A primary that exists but answers a different identity is a
 		// replacement, not conclusive absence, so it stays fenced below.
-		if primaryErr != nil {
+		// The worktree-missing rollback fence is exempt: its zero identity no
+		// real directory has is the unresolvable marker projected for binaries
+		// that predate the worktree-missing flag, so it must fence forever,
+		// not discharge on absence (#5102), and falls through below.
+		if primaryErr != nil && expected != (pathIdentity{}) {
 			g.relocationRecovery = nil
 			g.relocationRecoveryOrigin = nil
 			return RelocationClaim{}, fmt.Errorf(

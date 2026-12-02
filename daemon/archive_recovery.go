@@ -84,15 +84,18 @@ func (m *Manager) persistUnresolvedRestoreFailure(
 func (m *Manager) claimRestoreRelocation(
 	repoID, title string, instance *session.Instance,
 ) (sessiongit.RelocationClaim, error) {
-	// Snapshot whether a durable recovery record was held before the claim. The
-	// claim may DISCHARGE an identity-qualified move_unknown/claim_stale record
+	// Snapshot the durable recovery record held before the claim. The claim
+	// may DISCHARGE an identity-qualified move_unknown/claim_stale record
 	// whose candidates are both conclusively absent, returning a bare ENOENT
 	// (not joined with ErrRelocateStateUnknown): nothing is left to protect and
 	// retaining the record would leave the row permanently undeletable (#6333
 	// twin). That discharge lives only in memory until this caller persists the
 	// record-free state, so a restart does not reload the stale fence and
-	// re-wedge the row before the rebuild arm can commit.
-	_, hadRecovery := instance.WorktreeRelocationRecovery()
+	// re-wedge the row before the rebuild arm can commit. Holding the snapshot
+	// also lets this caller reinstate the discharged fence when that persist
+	// fails, so a same-process retry cannot bypass the durable row's record —
+	// mirroring rollbackDischargedAdmission's kill tombstone failure path.
+	recovery, hadRecovery := instance.WorktreeRelocationRecovery()
 	claim, err := instance.ClaimWorktreeRelocationForRetry()
 	if err == nil {
 		return claim, nil
@@ -111,6 +114,20 @@ func (m *Manager) claimRestoreRelocation(
 		// the stale fence, then surface the bare ENOENT so restore's rebuild
 		// arm rebuilds the worktree from its kept branch.
 		if persistErr := m.persistUnderAdmission(repoID, instance); persistErr != nil {
+			// The discharge never reached disk: the durable row still
+			// carries the recovery fence while the live instance is
+			// record-free, so a same-process retry could bypass the fence —
+			// if the original worktree later reappears at the alternate
+			// path, restore would treat the absent primary as an ordinary
+			// deletion and rebuild instead of recovering it. Reinstating the
+			// pre-claim recovery value realigns memory with disk, mirroring
+			// the kill tombstone failure path (rollbackDischargedAdmission).
+			if restoreErr := instance.RestoreWorktreeRelocation(recovery); restoreErr != nil {
+				return sessiongit.RelocationClaim{}, fmt.Errorf(
+					"cannot resolve restore source for session %q, could not persist its discharged recovery record (%v), and could not reinstate the discharged fence (%v): %w",
+					title, persistErr, restoreErr, err,
+				)
+			}
 			return sessiongit.RelocationClaim{}, fmt.Errorf(
 				"cannot resolve restore source for session %q and could not persist its discharged recovery record (%v): %w",
 				title, persistErr, err,
