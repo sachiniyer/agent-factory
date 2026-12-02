@@ -12,6 +12,7 @@ package session
 // package, so nothing here is a new boundary.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -288,10 +289,29 @@ func (m teardownKill) handleWorktree(gw *git.GitWorktree, title string) (teardow
 	// cleanup can be retried, instead of orphaning a registered worktree whose
 	// session row we just deleted.
 	if cleanupState != git.CleanupSettled {
-		return stateUnknown, fmt.Errorf(
-			"%w: kill %q git worktree cleanup did not settle, so the session state is kept for retry: %w",
-			ErrWorkspaceStateUnknown, title, err,
-		)
+		if errors.Is(err, context.DeadlineExceeded) {
+			// A genuine deadline cut: git was SIGKILLed mid-delete, so the
+			// sentinel's deadline prose is true and the caller keeps the record.
+			return stateUnknown, fmt.Errorf(
+				"%w: kill %q git worktree cleanup did not settle, so the session state is kept for retry: %w",
+				ErrWorkspaceStateUnknown, title, err,
+			)
+		}
+		// A deliberate refusal — an answered-but-unprovable observation (EACCES,
+		// EIO, ESTALE, ELOOP, an unregistered-but-unreadable listing, a wedged
+		// destructive gate …) — is not a deadline cut and af removed nothing,
+		// so the sentinel's "cut off by its deadline; the workspace may be
+		// partially removed" prose must not prepend. Render a refusal that still
+		// Is() ErrWorkspaceStateUnknown (so TeardownStateUnknown, record
+		// retention and the kill retry classify it exactly as before) and that
+		// teardownTabs' worktreeRetentionError recognizes as a refusal, so it
+		// does not append the sentinel a second time. Mirrors the
+		// workspaceStateUnknownRefusal the deletion-boundary probe already uses
+		// in teardown_kill_boundary.go.
+		return stateUnknown, &workspaceStateUnknownRefusal{msg: fmt.Sprintf(
+			"kill %q git worktree cleanup could not establish the workspace state, so the session state is kept for retry: %v",
+			title, err,
+		)}
 	}
 	if err != nil {
 		log.WarningLog.Printf("kill %q: git worktree cleanup failed: %v", title, err)
