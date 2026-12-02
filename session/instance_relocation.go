@@ -246,6 +246,14 @@ func (i *Instance) ValidateWorktreeDestructionAdmission() error {
 	// An identity-unknown stall over a conclusively absent path guards nothing
 	// and must not make the kill inadmissible forever (#5102).
 	gw.SettleAbsentIdentityUnknownStall()
+	// An identity-qualified move_unknown/claim_stale record whose primary and
+	// alternate candidates are BOTH conclusively absent guards nothing either:
+	// the captured device/inode identity can never be re-established and no
+	// candidate remains to arbitrate, so retaining it would leave the row
+	// permanently undeletable (#6333 twin). Discharge so the kill tombstone
+	// persists the record-free state and the record-free absent-worktree
+	// teardown settles the missing path.
+	gw.SettleAbsentCandidateRecord()
 	path, recovery, unresolved := gw.RelocationSnapshot()
 	if !unresolved || recovery.State == git.RelocationRecoveryCleanupStalled {
 		return nil

@@ -560,6 +560,23 @@ func (g *GitWorktree) resolveCandidateRecordLocked(primary string, recovery Relo
 				primary, primaryErr,
 			), ErrRelocateStateUnknown)
 		}
+		// A record with no alternate whose only candidate is conclusively
+		// absent guards nothing: the device/inode identity can never be
+		// re-established and no candidate remains to arbitrate. Discharge so
+		// the caller's bare-ENOENT routes (restore's rebuild arm, kill's
+		// record-free absent-worktree cleanup) can proceed — retaining the
+		// record would leave the row permanently undeletable, since every
+		// claim wraps this same ENOENT in ErrRelocateStateUnknown (#6333
+		// twin). A primary that exists but answers a different identity is a
+		// replacement, not conclusive absence, so it stays fenced below.
+		if primaryErr != nil {
+			g.relocationRecovery = nil
+			g.relocationRecoveryOrigin = nil
+			return RelocationClaim{}, fmt.Errorf(
+				"cannot resolve stale relocation claim: %s is conclusively absent and no alternate candidate remains: %w",
+				primary, primaryErr,
+			)
+		}
 		return RelocationClaim{}, errors.Join(fmt.Errorf(
 			"cannot resolve stale relocation claim: %s no longer identifies the original worktree", primary,
 		), ErrRelocateStateUnknown)
@@ -582,6 +599,24 @@ func (g *GitWorktree) resolveCandidateRecordLocked(primary string, recovery Relo
 				"cannot resolve interrupted relocation: neither candidate was established (%s: %w; %s: %w)",
 				primary, primaryErr, recovery.AlternatePath, alternateFailure,
 			), ErrRelocateStateUnknown)
+		}
+		// Both candidates conclusively absent (ENOENT) guard nothing: neither
+		// recorded path can ever re-establish the captured identity, and the
+		// fence has no candidate left to arbitrate. Discharge so the caller's
+		// bare-ENOENT routes proceed, mirroring the no-alternate discharge
+		// above and the #6333 cleanup_ready twin. A non-ENOENT probe failure
+		// on either candidate (a timeout or unreadable mount) is unknown
+		// rather than absent, so it stays retryable; an identity mismatch on
+		// either candidate is a replacement directory, not conclusive
+		// absence, so the ordinary claim resolution must still arbitrate it.
+		if primaryErr != nil && alternateErr != nil &&
+			errors.Is(primaryErr, os.ErrNotExist) && errors.Is(alternateErr, os.ErrNotExist) {
+			g.relocationRecovery = nil
+			g.relocationRecoveryOrigin = nil
+			return RelocationClaim{}, fmt.Errorf(
+				"cannot resolve interrupted relocation: both candidates are conclusively absent (%s: %w; %s: %w)",
+				primary, primaryErr, recovery.AlternatePath, alternateErr,
+			)
 		}
 		return RelocationClaim{}, errors.Join(fmt.Errorf(
 			"cannot resolve interrupted relocation: neither candidate was established (%s: %w; %s: %w)",

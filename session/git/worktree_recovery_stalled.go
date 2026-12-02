@@ -337,6 +337,44 @@ func (g *GitWorktree) settleAbsentIdentityUnknownStallLocked() bool {
 	return true
 }
 
+// SettleAbsentCandidateRecord discharges an identity-qualified
+// move_unknown/claim_stale relocation record whose primary — and alternate,
+// when one is recorded — are BOTH conclusively absent (os.ErrNotExist). With
+// neither candidate able to re-establish the captured device/inode identity,
+// the fence protects nothing, and retaining it leaves the row permanently
+// undeletable: every claim wraps the same ENOENT in ErrRelocateStateUnknown
+// and every kill admission refuses (#6333 twin). A non-ENOENT probe failure
+// (a timeout or unreadable mount on either candidate) is unknown rather than
+// absent, so the record stays retryable; an identity mismatch (a replacement
+// directory at a recorded path) is not conclusive absence either, so the
+// ordinary claim resolution must still arbitrate it. Reports whether it
+// discharged. Kill admission runs it before refusing, so the discharged
+// record-free state reaches disk through the kill tombstone the same way
+// ValidateRelocationCleanupAdmission's discharge does for cleanup_ready.
+func (g *GitWorktree) SettleAbsentCandidateRecord() bool {
+	g.relocationMu.Lock()
+	defer g.relocationMu.Unlock()
+	if g.activeRelocationClaim != nil {
+		return false
+	}
+	r := g.relocationRecovery
+	if r == nil ||
+		(r.State != RelocationRecoveryMoveUnknown && r.State != RelocationRecoveryClaimStale) {
+		return false
+	}
+	if _, err := boundedRelocationPathIdentity(g.worktreePath); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	if r.AlternatePath != "" {
+		if _, err := boundedRelocationPathIdentity(r.AlternatePath); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+	}
+	g.relocationRecovery = nil
+	g.relocationRecoveryOrigin = nil
+	return true
+}
+
 // AbsentStallSettled reports whether this process discharged an
 // identity-unknown stall over the recorded path on proven absence, and af has
 // not placed a worktree there since (#5102). Kill admission and kill teardown

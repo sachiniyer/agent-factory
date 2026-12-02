@@ -84,6 +84,15 @@ func (m *Manager) persistUnresolvedRestoreFailure(
 func (m *Manager) claimRestoreRelocation(
 	repoID, title string, instance *session.Instance,
 ) (sessiongit.RelocationClaim, error) {
+	// Snapshot whether a durable recovery record was held before the claim. The
+	// claim may DISCHARGE an identity-qualified move_unknown/claim_stale record
+	// whose candidates are both conclusively absent, returning a bare ENOENT
+	// (not joined with ErrRelocateStateUnknown): nothing is left to protect and
+	// retaining the record would leave the row permanently undeletable (#6333
+	// twin). That discharge lives only in memory until this caller persists the
+	// record-free state, so a restart does not reload the stale fence and
+	// re-wedge the row before the rebuild arm can commit.
+	_, hadRecovery := instance.WorktreeRelocationRecovery()
 	claim, err := instance.ClaimWorktreeRelocationForRetry()
 	if err == nil {
 		return claim, nil
@@ -92,6 +101,18 @@ func (m *Manager) claimRestoreRelocation(
 		if persistErr := m.persistUnderAdmission(repoID, instance); persistErr != nil {
 			return sessiongit.RelocationClaim{}, fmt.Errorf(
 				"cannot resolve restore source for session %q and could not persist its recovery record (%v): %w",
+				title, persistErr, err,
+			)
+		}
+	}
+	if hadRecovery && errors.Is(err, os.ErrNotExist) && !errors.Is(err, sessiongit.ErrRelocateStateUnknown) {
+		// The claim discharged a record whose candidates are conclusively
+		// absent. Persist the record-free state so a restart does not reload
+		// the stale fence, then surface the bare ENOENT so restore's rebuild
+		// arm rebuilds the worktree from its kept branch.
+		if persistErr := m.persistUnderAdmission(repoID, instance); persistErr != nil {
+			return sessiongit.RelocationClaim{}, fmt.Errorf(
+				"cannot resolve restore source for session %q and could not persist its discharged recovery record (%v): %w",
 				title, persistErr, err,
 			)
 		}
