@@ -6,6 +6,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/sachiniyer/agent-factory/internal/testguard"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -82,9 +83,9 @@ func TestRemoveWorktreeDirPruneRunsNoPruneWhenSiblingStatUnprovable(t *testing.T
 	repoRoot := createGitRepo(t)
 	runGit(t, repoRoot, "commit", "--allow-empty", "-m", "initial")
 
-	unreadable := filepath.Join(t.TempDir(), "unreadable-wt")
+	unreadable := filepath.Join(testguard.CanonicalTempDir(t), "unreadable-wt")
 	runGit(t, repoRoot, "worktree", "add", "-b", "af-unreadable", unreadable)
-	sibling := filepath.Join(t.TempDir(), "sibling-wt")
+	sibling := filepath.Join(testguard.CanonicalTempDir(t), "sibling-wt")
 	runGit(t, repoRoot, "worktree", "add", "-b", "af-sibling", sibling)
 
 	// The unreadable worktree's gitdir target — the exact probe the prune
