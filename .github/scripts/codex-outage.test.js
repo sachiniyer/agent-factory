@@ -622,6 +622,92 @@ test('#8138: an artifact stamped after the run reads its clock still reaches a l
     'the pooled event opens the episode a full fold opens');
 });
 
+test('#8138: a backlog drains in creation order on a constant budget — each stopped run advances the checkpoint', async () => {
+  // Codex review repro: 400 unmerged PRs with distinct timestamps and four
+  // short events each, on the default budget. A pool of every event since
+  // the checkpoint outgrows its cap long before the backlog ends, so without
+  // an advance every run re-reads the same prefix and never finishes. Reading
+  // in creation order lets each stopped run settle what it finished.
+  const iso = ms => new Date(ms).toISOString();
+  const base = Date.parse('2026-09-06T00:00:00.000Z');
+  const pulls = Array.from({ length: 400 }, (_, i) => {
+    const created = base + i * 3600e3;
+    const at = minutes => iso(created + minutes * 60e3);
+    const artifacts = [5, 10, 20, 30].map(m => verdict(0)).map((a, j) => ({ ...a,
+      created_at: at([5, 10, 20, 30][j]), html_url: `https://example.com/${i}/${j}` }));
+    if (i % 50 === 7) artifacts.splice(1, 0, comment(0, limits[0], { created_at: at(7), html_url: `https://example.com/${i}/n` }));
+    return { number: i + 1, created_at: at(0), updated_at: at(30), merged_at: null, head: { sha: head }, artifacts };
+  });
+  const byUpdated = [...pulls].sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
+  let record = { id: 42, user: { login: 'sachiniyer' }, body: render([], '2026-09-04T00:00:00.000Z') };
+  const reads = new Map();
+  const api = async (route, options = {}) => {
+    if (options.method) { record = { ...record, body: options.body }; return record; }
+    if (route.includes('/issues/3932/comments')) return [record];
+    if (route.includes('/pulls?')) {
+      const page = Number(/[?&]page=(\d+)/.exec(route)[1]);
+      return byUpdated.slice((page - 1) * 100, page * 100).map(({ artifacts, ...pull }) => pull);
+    }
+    const match = /\/issues\/(\d+)\/comments/.exec(route);
+    if (!match) return [];
+    reads.set(match[1], (reads.get(match[1]) || 0) + 1);
+    return pulls[Number(match[1]) - 1].artifacts;
+  };
+  let clock = base + 402 * 3600e3 + 24 * 3600e3;
+  let state;
+  const ks = [];
+  for (let run = 1; run <= 4; run++) {
+    await sweep(api, 'owner/repo', iso(clock));
+    state = readRecord(record);
+    ks.push(state.scan.k);
+    assert.ok(Object.keys(state.scan.events).length <= 2, `run ${run}: the pool holds only PRs straddling the checkpoint`);
+    if (!state.incomplete) break;
+    clock += 3600e3;
+  }
+  assert.ok(!state.incomplete, `the backlog finishes on a constant budget: ${ks.join(' → ')}`);
+  assert.ok(ks.every((k, i) => i === 0 || Date.parse(k) > Date.parse(ks[i - 1])), 'every stopped run moved the checkpoint');
+  assert.ok([...reads.values()].every(n => n === 1), 'no PR is read twice');
+  assert.equal(reads.size, 400);
+  assert.deepEqual(state.episodes, aggregate(pulls, iso(clock)));
+});
+
+test('#8138: a stopped run that settles a merged PR keeps its count on older history', async () => {
+  // PR 1's notice sits in an episode a complete run has already settled; PR 1
+  // merges a day later. A stopped run reads it and, reading in creation
+  // order, advances the checkpoint past it — but that run renders the last
+  // complete episodes, not its own fold. Only the pool's merge stub can carry
+  // the count to the next complete run.
+  const pulls = [
+    { number: 1, created_at: t(1), updated_at: t(2), merged_at: null, head: { sha: head } },
+    { number: 2, created_at: t(1), updated_at: t(3), merged_at: null, head: { sha: head } },
+  ];
+  const artifacts = { 1: [comment(2, limits[0])], 2: [verdict(3)], 3: [verdict(0)] };
+  let record;
+  const api = async (route, options = {}) => {
+    if (options.method) { record = { ...record, id: 42, user: { login: 'sachiniyer' }, body: options.body }; return record; }
+    if (route.includes('/issues/3932/comments')) return record ? [record] : [];
+    if (route.includes('/pulls?')) return [...pulls].sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
+    const match = /\/issues\/(\d+)\/comments/.exec(route);
+    return match ? artifacts[match[1]] || [] : [];
+  };
+  await sweep(api, 'owner/repo', tomorrow(4));
+  assert.deepEqual(readRecord(record).episodes.map(e => [e.start, e.end, e.merged]), [[t(2), t(3), []]]);
+  pulls[0].merged_at = tomorrow(5);
+  pulls[0].updated_at = tomorrow(5);
+  pulls.push({ number: 3, created_at: '2026-09-07T00:00:00.000Z', updated_at: '2026-09-07T00:00:00.000Z',
+    merged_at: null, head: { sha: head } });
+  await sweep(api, 'owner/repo', '2026-09-07T06:00:00.000Z', { scanBudget: 4 });
+  const stopped = readRecord(record);
+  assert.ok(stopped.incomplete, 'the budget stops the run before PR 3');
+  assert.ok(Date.parse(stopped.scan.k) > Date.parse(tomorrow(5)), 'the checkpoint passed PR 1');
+  assert.deepEqual(stopped.scan.events['1'], { m: tomorrow(5), n: [t(2)] }, 'PR 1 leaves only its merge stub');
+  await sweep(api, 'owner/repo', '2026-09-07T07:00:00.000Z');
+  const state = readRecord(record);
+  assert.ok(!state.incomplete);
+  assert.deepEqual(state.episodes.map(e => [e.start, e.end, e.merged]), [[t(2), t(3), [1]]],
+    'the count lands on the settled episode, as a full fold attributes it');
+});
+
 // A seeded PRNG keeps the differential test below reproducible.
 function mulberry32(seed) {
   return () => {
@@ -637,7 +723,10 @@ test('#8138: across random histories, budgets and run timings, the record equals
   // a run completes, the record's episodes deep-equal one aggregate() over
   // every PR. Histories grow as GitHub's do — each artifact lands at the
   // current instant on a new or an existing open PR and bumps its updated_at;
-  // some runs read their clock just before the newest artifacts landed.
+  // some runs read their clock just before the newest artifacts landed. Runs
+  // also go through starved stretches — budgets too small to read a PR, for
+  // longer than the recompute window — and listings that fail outright, which
+  // is where a stopped run's checkpoint advance can go wrong.
   const iso = ms => new Date(ms).toISOString();
   const failure = 'Codex Review: Something went wrong. Try again later by commenting "@codex review". Unknown error';
   for (let seed = 1; seed <= 40; seed++) {
@@ -645,6 +734,7 @@ test('#8138: across random histories, budgets and run timings, the record equals
     const pick = n => Math.floor(rand() * n);
     const pulls = [];
     let record = null;
+    let listingFails = false;
     const api = async (route, options = {}) => {
       if (options.method) {
         record = { id: 42, user: { login: 'sachiniyer' }, body: options.body };
@@ -652,6 +742,7 @@ test('#8138: across random histories, budgets and run timings, the record equals
       }
       if (route.includes('/issues/3932/comments')) return record ? [record] : [];
       if (route.includes('/pulls?')) {
+        if (listingFails) throw new Error('gh: Server Error (HTTP 502)');
         const page = Number(/[?&]page=(\d+)/.exec(route)[1]);
         return [...pulls].sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at) || b.number - a.number)
           .slice((page - 1) * 100, page * 100).map(({ artifacts, ...pull }) => ({ ...pull }));
@@ -661,7 +752,8 @@ test('#8138: across random histories, budgets and run timings, the record equals
     };
     let clock = Date.parse('2026-09-05T01:00:00.000Z');
     let artifactId = 0;
-    for (let step = 0; step < 40; step++) {
+    let starved = 0;
+    for (let step = 0; step < 60; step++) {
       clock += (5 + pick(240)) * 60e3;
       for (let n = pick(4); n > 0; n--) {
         let pull = pulls.length && rand() < 0.7 ? pulls[pick(pulls.length)] : null;
@@ -678,10 +770,14 @@ test('#8138: across random histories, budgets and run timings, the record equals
         pull.updated_at = iso(clock);
         if (rand() < 0.15) pull.merged_at = iso(clock);
       }
-      if (rand() < 0.6) {
+      if (!starved && rand() < 0.08) starved = 8 + pick(20);
+      if (rand() < 0.7) {
         const at = iso(clock + (rand() < 0.2 ? -30e3 : 60e3));
-        await sweep(api, 'owner/repo', at, { scanBudget: 4 + pick(40) });
+        listingFails = rand() < 0.1;
+        await sweep(api, 'owner/repo', at, { scanBudget: starved ? 1 + pick(4) : 4 + pick(40) });
+        listingFails = false;
       }
+      if (starved) starved -= 1;
     }
     clock += 60e3;
     await sweep(api, 'owner/repo', iso(clock), { scanBudget: 100000 });

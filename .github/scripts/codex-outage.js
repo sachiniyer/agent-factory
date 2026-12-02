@@ -643,6 +643,9 @@ async function sweep(api, repo, now = new Date().toISOString(), { scanBudget = S
     };
   }
   let scanError;
+  // The PRs this run had to read, oldest first — null until the listing is
+  // whole, since only a whole listing names every PR still unread.
+  let work = null;
   try {
     // Updated ordering includes old PRs receiving late reviews. The listing
     // stops at the checkpoint, never at GitHub's 1000-item search cap; a PR
@@ -659,7 +662,14 @@ async function sweep(api, repo, now = new Date().toISOString(), { scanBudget = S
       if (exhausted || batch.length < 100) break;
     }
     // A PR whose pooled stamp still matches has nothing new since its read.
-    const work = [...candidates.values()].filter(pull => pool[pull.number]?.u !== pull.updated_at);
+    // The rest are read in creation order: every event on a PR is later than
+    // the PR itself, so once every PR created by some instant is read, every
+    // event up to that instant is known — and a stopped run can still advance
+    // the checkpoint over what it finished. A PR with no creation time sorts
+    // first; it blocks that advance until read.
+    const created = pull => (Number.isFinite(time(pull.created_at)) ? time(pull.created_at) : -Infinity);
+    work = [...candidates.values()].filter(pull => pool[pull.number]?.u !== pull.updated_at)
+      .sort((a, b) => created(a) - created(b) || a.number - b.number);
     for (const pull of work) {
       // Peek the budget before the PR's read burst: a PR costs at least the
       // three artifact reads, and stopping here leaves no half-read PR.
@@ -694,12 +704,20 @@ async function sweep(api, repo, now = new Date().toISOString(), { scanBudget = S
   }
   // A complete run has read or pooled every event after the checkpoint, so
   // everything older than the recompute window is settled and the checkpoint
-  // advances to it. An incomplete run keeps the checkpoint where it was and
-  // persists only its completed reads.
+  // advances to it. A stopped run settles history only up to just before the
+  // oldest PR it left unread — a never-read PR and an old PR whose stamp moved
+  // alike — and only when its listing was whole and every such PR has a
+  // creation time. Otherwise the checkpoint stays put and the run persists
+  // only its completed reads.
   const complete = !scanError;
-  const kNext = complete
-    ? new Date(Math.max(time(k), time(now) - RECOMPUTE_WINDOW_MS)).toISOString()
-    : k;
+  const read = new Set(pulls.map(pull => pull.number));
+  const unread = (work || []).filter(pull => !read.has(pull.number));
+  const settledTo = complete ? Infinity
+    : work && unread.every(pull => Number.isFinite(time(pull.created_at)))
+      ? Math.min(...unread.map(pull => time(pull.created_at))) - 1
+      : -Infinity;
+  const kNext = new Date(Math.max(time(k),
+    Math.min(time(now) - RECOMPUTE_WINDOW_MS, settledTo))).toISOString();
   const view = poolView();
   const folded = fold(view, kNext);
   const episodes = complete ? folded.episodes : previous;

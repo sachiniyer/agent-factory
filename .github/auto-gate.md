@@ -945,7 +945,16 @@ steady state, about 25 PRs updated a day, costs a few dozen calls an hour. A run
 that exhausts its budget writes the record marked incomplete, the same
 honest-incomplete shape #8063 gives a dead window, with the last complete
 episodes verbatim and its completed reads added to the pool, so the next hourly
-run resumes rather than restarting. Records written before the checkpoint
+run resumes rather than restarting. Unread PRs are read oldest-created first.
+Every event on a PR is later than the PR itself, so once every PR created by
+some instant has been read, every event up to that instant is known — which
+lets a stopped run advance `k` to just below the oldest PR it left unread
+(capped at `now - 24h`, and only when its listing finished). A long backlog
+therefore drains in bounded runs with a pool that never holds more than the PRs
+straddling the checkpoint. A stopped run that settles finals its record does not
+render carries them in `scan.finals`, against `scan.kc`, the checkpoint its
+rendered episodes were folded to, and keeps each settled merged PR's inputs as a
+stub until a complete run renders the count. Records written before the checkpoint
 existed are still read: the checkpoint starts 24 hours below their last complete
 observation, lowered to just before any episode still open there, which is then
 rebuilt from live reads.
