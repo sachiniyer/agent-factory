@@ -112,22 +112,6 @@ func (m *Manager) SetAttention(req SetAttentionRequest) (string, string, error) 
 // replace it to run the clear at a chosen moment.
 var runAttentionClear = func(clear func()) { go clear() }
 
-// clearAttentionOnInput clears the attention request when the user types into
-// the agent pane. It is on the keystroke path, so it never waits: the common
-// case is one read lock and a return, and the clear itself runs elsewhere,
-// because it takes the repo start lock that a sibling's create holds for its
-// whole run.
-func (m *Manager) clearAttentionOnInput(instance *session.Instance) {
-	if instance == nil {
-		return
-	}
-	seen := instance.Attention()
-	if seen == nil {
-		return
-	}
-	m.queueAttentionClear(instance, seen.SetAt)
-}
-
 // answerAttentionByWork clears the open attention request when the agent shows
 // its own in-turn indicator after the idle spell the request waited out. epoch
 // is the one the observing poll decided at; a request raised later is not
