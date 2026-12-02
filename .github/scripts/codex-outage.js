@@ -525,12 +525,18 @@ async function sweep(api, repo, now = new Date().toISOString(), { scanBudget = S
   // proof. Running out throws into the same incomplete-record path a dead
   // window takes (#8063), so the run degrades honestly instead of claiming a
   // clean read.
+  // An api that counts its own requests (createGhApi) is charged those —
+  // retries and extra pages included, so one call can overshoot the budget by
+  // its own retries, never by another call. Any other api is charged per call.
   let scanCalls = 0;
+  const requestsAtStart = api.requests;
+  const spent = () => (Number.isFinite(requestsAtStart)
+    ? Math.max(scanCalls, api.requests - requestsAtStart) : scanCalls);
   const budgetError = () => Object.assign(
     new Error(`scan stopped at the ${scanBudget}-call budget; progress recorded for the next run to resume`),
     { budgetStop: true });
   const scanApi = async (route, options) => {
-    if (scanCalls >= scanBudget) throw budgetError();
+    if (spent() >= scanBudget) throw budgetError();
     scanCalls += 1;
     return api(route, options);
   };
@@ -673,7 +679,7 @@ async function sweep(api, repo, now = new Date().toISOString(), { scanBudget = S
     for (const pull of work) {
       // Peek the budget before the PR's read burst: a PR costs at least the
       // three artifact reads, and stopping here leaves no half-read PR.
-      if (scanCalls + 3 > scanBudget) throw budgetError();
+      if (spent() + 3 > scanBudget) throw budgetError();
       const artifacts = [];
       for (const endpoint of [`pulls/${pull.number}/comments`, `issues/${pull.number}/comments`, `pulls/${pull.number}/reviews`]) {
         artifacts.push(...await scanApi(`${root}/${endpoint}?per_page=100`));
@@ -866,7 +872,13 @@ function createGhApi({ execFileSync, sleep = delay, delays = GH_API_RETRY_DELAYS
   sleepBudgetMs = GH_API_SLEEP_BUDGET_MS,
   jitter = () => Math.floor(Math.random() * (GH_API_RATE_LIMIT_RESET_JITTER_MS + 1)),
   log = console.error }) {
+  // Every request gh makes for this api, counted where it is made: each
+  // attempt a retry repeats, and each page `--paginate` fetches — so the
+  // sweep's scan budget charges what the quota actually spends (#8138
+  // review). The rate_limit probe is exempt from the quota and stays out.
+  let requests = 0;
   const run = (route, options) => {
+    requests += 1;
     if (options.query) {
       const args = ['api', 'graphql', '-f', `query=${options.query}`];
       for (const [key, value] of Object.entries(options.variables)) args.push('-F', `${key}=${value}`);
@@ -889,6 +901,7 @@ function createGhApi({ execFileSync, sleep = delay, delays = GH_API_RETRY_DELAYS
       const text = output.trim();
       if (!text) throw new SyntaxError(`gh api --paginate produced no output for ${route}`);
       const pages = text.split('\n').map(line => JSON.parse(line));
+      requests += pages.length - 1;
       if (pages.some(page => !Array.isArray(page))) {
         throw new Error(`gh api --paginate returned a non-collection page for ${route}`);
       }
@@ -1017,6 +1030,7 @@ function createGhApi({ execFileSync, sleep = delay, delays = GH_API_RETRY_DELAYS
     input: payload ? JSON.stringify(payload) : undefined,
   }));
   api.beforeResetWait = null;
+  Object.defineProperty(api, 'requests', { get: () => requests });
   return api;
 }
 

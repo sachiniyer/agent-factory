@@ -1360,6 +1360,29 @@ test('#7605: GitHub\'s lazy-generation 422 retries on the transport schedule; ot
   }
 });
 
+test('#8138: the scan budget charges every request gh makes — retries and pages, not just calls', async () => {
+  // Codex review repro: through the real createGhApi wrapper, a transient
+  // failure's retry and a second --paginate page each spend quota, so they
+  // must spend budget too. Counted per call this run fits a 5-call budget
+  // (list + three reads) and claims completion; counted per request it has
+  // spent all five before the reviews read, so it stops honestly instead.
+  let failed = false;
+  const { calls, writes, execFileSync } = fakeGh((route, args) => {
+    if (route.includes('/pulls/2/comments')) return `${JSON.stringify([])}\n${JSON.stringify([])}`;
+    if (route.includes('/issues/2/comments') && !failed) {
+      failed = true;
+      throw ghFailure('gh: Server Error (HTTP 502)');
+    }
+    return withRecord(outageScanFixture)(route, args);
+  });
+  const api = createGhApi({ execFileSync, sleep: async () => {}, log: () => {} });
+  await sweep(api, 'owner/repo', t(10), { scanBudget: 5 });
+  assert.equal(callCount(calls, '/issues/2/comments'), 2, 'the retried read ran twice');
+  assert.equal(callCount(calls, '/pulls/2/reviews'), 0, 'no read starts once the budget is spent');
+  const state = readRecord({ body: writes.at(-1), user: { login: 'sachiniyer' } });
+  assert.match(state.incomplete?.reason || '', /budget/, 'the run says it stopped at the budget');
+});
+
 test('#4629: a record-create POST replays only a rate-limit refusal, never an ambiguous failure', async () => {
   for (const [name, failPost, attempts, matches] of [
     ['a 5xx answer', () => { throw ghFailure('gh: Server Error (HTTP 502)'); }, 1, /502/],
