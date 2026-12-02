@@ -54,6 +54,10 @@ func TestSetBranchOwnershipNotify_DaemonPathPersistsFlippedFlagThroughInstanceDa
 	persistCalls := 0
 	inst.SetBranchOwnershipNotify(func(i *Instance) error {
 		persistCalls++
+		// Planted here, after `git branch`, because Setup's gate now refuses an occupant that exists beforehand (#8082).
+		require.NoError(t, os.MkdirAll(worktreePath, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(worktreePath, "occupant.txt"),
+			[]byte("pre-existing"), 0o644))
 		data := i.ToInstanceData()
 		persistedBranchCreatedByUs = data.Worktree.BranchCreatedByUs
 		return nil
@@ -61,13 +65,10 @@ func TestSetBranchOwnershipNotify_DaemonPathPersistsFlippedFlagThroughInstanceDa
 	require.True(t, inst.BranchOwnershipNotifyInstalledForTest(),
 		"SetBranchOwnershipNotify must arm the durable writer on the worktree")
 
-	// Occupy the destination so `worktree add` fails AFTER `git branch` has made
-	// the ref durable and the durable arm has fired — the create-then-fail shape
-	// that surfaces the crash window without an actual SIGKILL.
-	require.NoError(t, os.MkdirAll(worktreePath, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(worktreePath, "occupant.txt"),
-		[]byte("pre-existing"), 0o644))
-
+	// The notify above occupies the destination, so `worktree add` fails AFTER
+	// `git branch` has made the ref durable and the durable arm has fired — the
+	// create-then-fail shape that surfaces the crash window without an actual
+	// SIGKILL.
 	rebuildErr := boundedRebuild(t, gw)
 	require.Error(t, rebuildErr, "the occupied destination must fail the add after the ref was created")
 
