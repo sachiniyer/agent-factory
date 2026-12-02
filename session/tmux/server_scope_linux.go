@@ -405,6 +405,16 @@ func dedicatedServerScopeCommand(logPath, unit string) *exec.Cmd {
 	}
 	// OOMPolicy=continue unless this daemon already learned that systemd
 	// refuses it on a scope (#8111): then the server launches without it.
+	//
+	// Known residual (Refs #8113): pane processes can still share this scope's
+	// cgroup. tmux 3.4+ moves only a pane's root pid into its own tmux-spawn
+	// scope, after the fork, and systemd attaches that pid later than it
+	// answers. af's exec shim runs the agent through /bin/sh, and dash forks it,
+	// so an agent forked before the attach stays here. tmux before 3.4, or
+	// built without systemd, never moves panes at all. Such strays share the
+	// server's memory accounting. Under OOMPolicy=continue an OOM kill of one
+	// costs only that process, but on systemd before 253, which refuses the
+	// property, an OOM kill of a stray still stops this scope and the server.
 	if scopeOOMPolicyAccepted() {
 		args = append(args, dedicatedServerOOMPolicyProperty)
 	}
