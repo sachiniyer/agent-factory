@@ -80,7 +80,8 @@ func (p deliveryProbe) boundEvidence(boundaryText, boundaryGrid string) stagedEv
 	// below the boundary's last composer-glyph row, and a scrolled-off echo
 	// sits above it, so evidence inside that region is this delivery's.
 	rows := paneGridRows(xansi.Strip(boundaryGrid))
-	anchor := lastComposerGlyphRow(rows)
+	// Wide anchor so the Ultra "»" composer row wins, not a "› " echo above it; see stagedReading.
+	anchor := stagedLastComposerAnchor(rows)
 	if anchor < 0 {
 		return bound
 	}
