@@ -194,11 +194,13 @@ func (m *Manager) restorePendingSwapLostSession(repoID, title string, instance *
 	}
 	outcome, _, err := m.resumeFromLimitLockedOutcome(repoID, key, instance, title, swap, true)
 	if outcome == resumePerformed {
-		// Performed is not landed. On a live probe the retry delivers its
-		// notice without the respawn that discharges a teardown an earlier
-		// rebuild left owed, and that obligation holds the retry's own
-		// ObserveLiveness(LiveRunning) at LiveLost, silently (#5371). A row
-		// still recorded gone is a restore that did not land (#8073 R1).
+		// Performed is not landed: the restore answers for the row, not for
+		// the retry, and a row still recorded gone is a restore that did not
+		// land (#8073 R1). A teardown owed before the retry fails it earlier:
+		// the session layer refuses the notice while one is owed
+		// (refuseInputWhileRebuildTeardownPending). One armed after that
+		// fence lets the retry deliver and perform, then holds its own
+		// ObserveLiveness(LiveRunning) at LiveLost (#5371).
 		if lv := instance.GetLiveness(); lv == session.LiveLost || lv == session.LiveDead {
 			return "", swapRetryHeldLostFailure(title, instance, err)
 		}

@@ -106,25 +106,63 @@ func TestControlRestoreSession_PendingSwapRespawnFailureIsNotOK(t *testing.T) {
 	requireNoRestoredEvent(t, ch)
 }
 
-// TestControlRestoreSession_PendingSwapRetryHeldLostIsNotOK is #8073 R1's
-// remaining exit on the pending-swap arm. The committed swap's retry finds
-// its replacement alive, delivers the notice with no respawn, and retires the
-// swap. Its own ObserveLiveness(LiveRunning) is then held at LiveLost by a
-// teardown an earlier rebuild left owed (#5371). The retry reports performed;
-// on be08edfe9 the restore took that as success and answered ok:true over a
-// Lost row. The named retry then takes the ordinary recovery, which discharges
-// the teardown.
-func TestControlRestoreSession_PendingSwapRetryHeldLostIsNotOK(t *testing.T) {
+// TestControlRestoreSession_PendingSwapRetryWithTeardownOwedIsNotOK pins the
+// answer on the pending-swap arm when the row already owes a worktree-rebuild
+// teardown as the restore starts (#8073 R1). The committed swap's retry finds
+// its replacement alive and does not respawn, so it tries to deliver the swap
+// notice. The session layer refuses input while a teardown is owed
+// (refuseInputWhileRebuildTeardownPending), and the retry fails before it
+// performs. This test pins only that the restore answers not ok, with no
+// committed marker, nothing retired and no restored event. It does not pin
+// the refusal as the right outcome for this row.
+func TestControlRestoreSession_PendingSwapRetryWithTeardownOwedIsNotOK(t *testing.T) {
 	manager, repoID, inst, backend := deadCommittedSwapFixture(t)
 	inst.SetRebuildTeardownNotify(manager.rebuildTeardownNotify(repoID))
 	require.NoError(t, inst.SetRebuildTeardownPending(true))
 	setLimitBackendAlive(backend, true)
 	cs := &controlServer{manager: manager}
 	_, ch := manager.events.subscribe()
+
+	var resp RestoreSessionResponse
+	err := cs.RestoreSession(RestoreSessionRequest{Title: inst.Title, RepoID: repoID, ID: inst.ID}, &resp)
+	require.Error(t, err, "a retry whose notice was refused is not a restore")
+	require.False(t, resp.OK)
+	requireNotCommitted(t, err)
+	require.Contains(t, err.Error(), "still owes the teardown")
+	require.Contains(t, []session.Liveness{session.LiveLost, session.LiveDead}, inst.GetLiveness())
+	require.True(t, inst.RebuildTeardownPending())
+	_, _, pending := inst.PendingAccountSwap()
+	require.True(t, pending, "an undelivered notice retires nothing")
+	requireNoRestoredEvent(t, ch)
+}
+
+// TestControlRestoreSession_PendingSwapRetryHeldLostIsNotOK pins the
+// pending-swap arm's backstop, swapRetryHeldLostFailure (#8073 R1). The
+// restore answers for the row, not for the retry: a retry that performs but
+// leaves the row Lost is not a restore. Here the teardown is armed during the
+// notice's send, after the input fence has passed it. The retry delivers,
+// retires the swap and reports performed, and #5371 holds its own
+// ObserveLiveness(LiveRunning) at LiveLost. Without the backstop, the restore
+// returned restoredArchiveResult and the handler answered ok over a Lost row.
+// The hook stands in for any route that leaves the row gone after delivery.
+// The named retry then takes the ordinary recovery, which discharges the
+// teardown, as the failure says.
+func TestControlRestoreSession_PendingSwapRetryHeldLostIsNotOK(t *testing.T) {
+	manager, repoID, inst, backend := deadCommittedSwapFixture(t)
+	inst.SetRebuildTeardownNotify(manager.rebuildTeardownNotify(repoID))
+	require.False(t, inst.RebuildTeardownPending())
+	setLimitBackendAlive(backend, true)
+	var armErr error
+	backend.mu.Lock()
+	backend.onPrompt = func(i *session.Instance, _ string) { armErr = i.SetRebuildTeardownPending(true) }
+	backend.mu.Unlock()
+	cs := &controlServer{manager: manager}
+	_, ch := manager.events.subscribe()
 	req := RestoreSessionRequest{Title: inst.Title, RepoID: repoID, ID: inst.ID}
 
 	var resp RestoreSessionResponse
 	err := cs.RestoreSession(req, &resp)
+	require.NoError(t, armErr)
 	require.Error(t, err, "a retry the teardown held Lost is not a restore")
 	require.False(t, resp.OK)
 	requireNotCommitted(t, err)
@@ -136,12 +174,16 @@ func TestControlRestoreSession_PendingSwapRetryHeldLostIsNotOK(t *testing.T) {
 	require.False(t, pending, "the delivered retry retired the swap, as the failure says")
 	requireNoRestoredEvent(t, ch)
 
+	backend.mu.Lock()
+	backend.onPrompt = nil
+	backend.mu.Unlock()
 	var seen recoverObservation
 	dischargeTeardownOnRecover(backend, &seen)
 	var retry RestoreSessionResponse
 	require.NoError(t, cs.RestoreSession(req, &retry))
 	require.True(t, retry.OK)
 	require.True(t, seen.called, "the retry ran the recovery that owns the teardown")
+	require.True(t, seen.teardown)
 	require.Equal(t, session.LiveRunning, inst.GetLiveness())
 	require.False(t, inst.RebuildTeardownPending())
 }
