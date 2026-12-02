@@ -2,6 +2,7 @@ package git
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -425,4 +426,31 @@ func TestArchiveWorktree_DoesNotReapWhenTheSubmoduleProbeRefusesTheMove(t *testi
 		t.Fatal("the reap ran for a relocation that was then refused: nothing moved, so nothing was stranded")
 	default:
 	}
+}
+
+// TestArchiveWorktree_RefusesWhenTheReapRootCannotBeResolved pins #8126 on the
+// relocation path: an unresolved reap root is UNKNOWN, not "no writers". The
+// old lexical fallback spelled no process's kernel cwd on a symlinked-ancestor
+// path, so the reap selected nothing and the move then relocated the tree out
+// from under a writer it could not even locate — the #3391 hazard through the
+// other door. The relocation must refuse like any other deadline on the path:
+// nothing moves, and the refusal is classified unestablished so teardown keeps
+// the record for the retry.
+func TestArchiveWorktree_RefusesWhenTheReapRootCannotBeResolved(t *testing.T) {
+	gw, _, srcPath := archiveTestWorktree(t)
+	dest := filepath.Join(testguard.CanonicalTempDir(t), "archived", "repoid", "arch")
+
+	stallResolveAt(t, srcPath)
+	useRelocationIdentityTimeoutForTest(t, 50*time.Millisecond)
+
+	err := gw.ArchiveWorktree(dest)
+
+	require.Error(t, err,
+		"a reap that could not resolve its root must refuse the relocation")
+	assert.True(t, errors.Is(err, ErrRelocateStateUnknown),
+		"the refusal must classify as a deadline on the path — unknown state, "+
+			"so teardown keeps the record and nothing is finalized on it: %v", err)
+	assert.True(t, pathExists(srcPath),
+		"the refused relocation must leave the source where it was")
+	assert.False(t, pathExists(dest), "nothing may have moved")
 }

@@ -156,9 +156,10 @@ func TestRemoveWorktreeDirStalledStatShortcutRefusesDelete(t *testing.T) {
 // THE REAP. reapWorktreeWriters resolved the worktree root through
 // normalizeWorktreePath, whose EvalSymlinks walk is documented as unbounded on a
 // hung mount. The bounded resolver (boundedResolveForCompare) must be used
-// instead, and on a timeout the reap must degrade to the lexical path and return
-// — never hang — because the bounded git removal that follows owns the real
-// verdict and the reap is best-effort.
+// instead, and on a timeout the reap must REPORT that it could not resolve its
+// root and return — never hang — so each caller can refuse the way it refuses
+// any other deadline on the path (#8126). The report itself is pinned by
+// TestReapWorktreeWritersStalledResolveIsReported below.
 func TestReapWorktreeWritersStalledResolveDoesNotWedge(t *testing.T) {
 	worktreePath := filepath.Join(t.TempDir(), "wt")
 	require.NoError(t, os.MkdirAll(worktreePath, 0o755))
@@ -175,10 +176,8 @@ func TestReapWorktreeWritersStalledResolveDoesNotWedge(t *testing.T) {
 
 	select {
 	case <-done:
-		// The reap returned: the bounded resolver timed out, fell back to the
-		// lexical cleaned path, and the reap proceeded (finding no writers in a
-		// temp dir). The bounded git removal that calls this reap would now run
-		// against the real path, not a hung resolver.
+		// The reap returned: the bounded resolver timed out and the reap
+		// reported the unresolved root rather than hanging on it.
 		assert.Less(t, time.Since(start), 30*time.Second,
 			"the stalled resolve must be abandoned at its deadline, not waited on")
 	case <-time.After(60 * time.Second):
@@ -188,7 +187,7 @@ func TestReapWorktreeWritersStalledResolveDoesNotWedge(t *testing.T) {
 }
 
 // A stalled resolve that times out must surface as context.DeadlineExceeded, so
-// the caller (the reap) can fall back to the lexical path. This is the resolve
+// the caller (the reap) can report an unresolved root. This is the resolve
 // counterpart of the stat-latch assertion in branch_prune_stat_wedge_test.go.
 func TestBoundedResolveForCompareStalledDoesNotWedge(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "stalled-resolve")
@@ -219,5 +218,79 @@ func TestBoundedResolveForCompareStalledDoesNotWedge(t *testing.T) {
 			"the stalled resolve must be abandoned at its deadline, not waited on")
 	case <-time.After(60 * time.Second):
 		t.Fatal("boundedResolveForCompare HUNG on a stalled path: the unbounded walk never returns")
+	}
+}
+
+// =============================================================================
+// #8126 — an unresolved reap root is UNKNOWN, not empty (B1).
+// =============================================================================
+
+// THE REAP'S REPORT (B1). An unresolved reap root is UNKNOWN, not an empty
+// kill set: the old lexical fallback spelled no process's kernel cwd on a
+// symlinked-ancestor path, so the reap selected nothing and read as "nothing
+// to reap" — and the unbounded normalizeWorktreePath before it could never
+// report at all. The review's M4 (revert to the unbounded resolve) stayed
+// green precisely because nothing pinned the report; this does.
+func TestReapWorktreeWritersStalledResolveIsReported(t *testing.T) {
+	worktreePath := filepath.Join(t.TempDir(), "wt")
+	require.NoError(t, os.MkdirAll(worktreePath, 0o755))
+
+	stallResolveAt(t, worktreePath)
+	useRelocationIdentityTimeoutForTest(t, 50*time.Millisecond)
+
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() { done <- reapWorktreeWriters(worktreePath) }()
+
+	select {
+	case err := <-done:
+		require.Error(t, err,
+			"an unresolved reap root must be REPORTED — a silent answer reads as "+
+				"'nothing to reap' and the remove that follows races a live writer")
+		assert.True(t, errors.Is(err, context.DeadlineExceeded),
+			"the report must carry the deadline cause so callers refuse like any "+
+				"other deadline on the path, got %v", err)
+		assert.Contains(t, err.Error(), worktreePath,
+			"the report must name the path that could not be resolved")
+		assert.Less(t, time.Since(start), 30*time.Second,
+			"the stalled resolve must be abandoned at its deadline, not waited on")
+	case <-time.After(60 * time.Second):
+		t.Fatal("reapWorktreeWriters HUNG on a stalled resolve of the worktree path: the " +
+			"unbounded EvalSymlinks walk wedges before the bounded git removal below")
+	}
+}
+
+// THE REAP'S REPORT ON THE RESET PATH (B1). With the stat answered and the
+// resolve stalled, the old lexical fallback let `git worktree remove -f` race
+// a writer it could not see. The refusal keeps the directory, the
+// registration and the record — the same verdict the stalled stat above
+// produces, reached through a different probe.
+func TestRemoveWorktreeDirStalledReapResolveRefuses(t *testing.T) {
+	sandboxHome(t)
+	repoRoot, worktreePath, _ := resetRepoWithWorktree(t, "reap-stalled")
+
+	stallResolveAt(t, worktreePath)
+	useRelocationIdentityTimeoutForTest(t, 50*time.Millisecond)
+
+	done := make(chan error, 1)
+	go func() { _, err := RemoveWorktreeDir(repoRoot, worktreePath); done <- err }()
+
+	select {
+	case err := <-done:
+		require.Error(t, err,
+			"an unresolved reap root must refuse the removal, never remove around it")
+		assert.True(t, errors.Is(err, ErrWorktreeStillRegistered),
+			"the refusal must classify as still-registered so reset keeps the record, got %v", err)
+		assert.True(t, errors.Is(err, ErrWorktreeRemovalTimedOut),
+			"the refusal must carry the timed-out classification, got %v", err)
+		assert.DirExists(t, worktreePath,
+			"a refused removal must not delete the directory the reap could not clear")
+		registered, probeErr := worktreeRegisteredIn(repoRoot, worktreePath, false)
+		require.NoError(t, probeErr)
+		assert.True(t, registered,
+			"a refused removal must leave the registration it could not protect intact")
+	case <-time.After(60 * time.Second):
+		t.Fatal("RemoveWorktreeDir HUNG on a stalled reap resolve: the unbounded " +
+			"EvalSymlinks walk wedges `af reset` before the bounded git removal below")
 	}
 }

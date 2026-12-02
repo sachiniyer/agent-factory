@@ -102,7 +102,7 @@ func RemoveWorktreeDir(repoRoot, worktreePath string) (bool, error) {
 				return false, nil
 			}
 			if errors.Is(err, context.DeadlineExceeded) {
-				return false, worktreeStalledError(worktreePath, worktreeStatStall(err))
+				return false, worktreeStalledError(worktreePath, worktreeProbeStall(err))
 			}
 		}
 		if rmErr := os.RemoveAll(worktreePath); rmErr != nil {
@@ -131,8 +131,14 @@ func RemoveWorktreeDir(repoRoot, worktreePath string) (bool, error) {
 		// defeats both the git remove and the os.RemoveAll fallback. worktreePath here
 		// is always an AF-created session worktree (reset passes AF's own record paths
 		// and the main tree is refused above), so the cwd-scoped reap only ever hits
-		// this session's processes.
-		reapWorktreeWriters(worktreePath)
+		// this session's processes. An UNRESOLVED reap root is unknown, not "no
+		// writers" — the lexical fallback spelling matches no process's kernel
+		// cwd on a symlinked-ancestor path, so the reap's report is refused like
+		// any deadline on the path rather than let the remove race a live
+		// writer (#8126).
+		if err := reapWorktreeWriters(worktreePath); err != nil {
+			return false, worktreeStalledError(worktreePath, worktreeProbeStall(err))
+		}
 
 		// Remove the worktree FIRST (git refuses to delete a branch checked out in a
 		// worktree). Fall back to a manual directory removal if git can't (e.g. the
@@ -197,7 +203,7 @@ func RemoveWorktreeDir(repoRoot, worktreePath string) (bool, error) {
 		// (#3096). An absent path (ENOENT/ENOTDIR) still falls through to the
 		// prune-and-verify below, preserving the "a missing directory is not proof
 		// the registration is gone" rule.
-		return false, worktreeStalledError(worktreePath, worktreeStatStall(err))
+		return false, worktreeStalledError(worktreePath, worktreeProbeStall(err))
 	}
 
 	// Prune stale metadata so a subsequent `git branch -D` for this session's

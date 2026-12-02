@@ -6,6 +6,7 @@
 package git
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -57,9 +58,8 @@ var (
 // Best-effort, like every reaper on this path: an unreadable process table (no
 // /proc, an unsupported platform) degrades to a no-op — nothing is reaped, and
 // the existing WARNING plus doctor's stale-worktree path own whatever survives.
-// It never errors and never loops: a writer that ignores SIGKILL (a D-state,
-// uninterruptible I/O, a mount) is left for the removal to fail loudly on, not
-// spun on forever.
+// It never loops: a writer that ignores SIGKILL (a D-state, uninterruptible
+// I/O, a mount) is left for the removal to fail loudly on, not spun on forever.
 //
 // Linux and darwin both back proctree.WorkingDir (/proc/<pid>/cwd and
 // proc_info(PROC_PIDVNODEPATHINFO) respectively), so the reap is live on both
@@ -74,23 +74,31 @@ var (
 // read as "not tmux". The reaper signals only what it has fully classified,
 // and that holds when it signals, not only when it selects: the identity is
 // read again just before every signal tier (#7244, tierIdentity).
-func reapWorktreeWriters(worktreePath string) {
+func reapWorktreeWriters(worktreePath string) error {
 	// Resolve through the bounded resolver so a stalled mount surfaces as a
 	// timeout instead of wedging the reap before the bounded git removal below:
 	// normalizeWorktreePath's EvalSymlinks walk is documented as unbounded on a
-	// hung mount, the exact hazard bounding discipline targets (#3096). The reap
-	// is best-effort and swallows resolution errors the way normalizeWorktreePath
-	// did — on a timeout it falls back to the lexical cleaned path, so a stall
-	// degrades to a possibly-imprecise cwd match rather than a hang, and the
-	// bounded git removal that follows owns the real verdict.
-	root, resolveErr := boundedResolveForCompare(worktreePath)
-	if resolveErr != nil {
-		root = filepath.Clean(worktreePath)
+	// hung mount, the exact hazard bounding discipline targets (#3096).
+	//
+	// An UNRESOLVED root is REPORTED, never guessed at (#8126): the lexical
+	// filepath.Clean spelling a silent fallback would match against is a
+	// spelling no process's kernel cwd carries when the path has a symlinked
+	// ancestor (a repo under a symlinked directory, a symlinked AF home,
+	// macOS /tmp or /var). The reap would select nothing and read as "no
+	// writers" — the one answer that lets `git worktree remove -f` race a
+	// live writer, or an archive move the tree with the writer running. Every
+	// caller treats the report like any deadline on the path: reset and
+	// Cleanup retain the record, relocation refuses.
+	root, err := boundedResolveForCompare(worktreePath)
+	if err != nil {
+		return fmt.Errorf("could not resolve the worktree path %s for the writer reap: %w",
+			worktreePath, err)
 	}
 	reapWorktreeWritersMatching(worktreePath, func(pid int) bool {
 		cwd, ok := proctree.WorkingDir(pid)
 		return ok && pathutil.IsAtOrInside(filepath.Clean(cwd), root)
 	})
+	return nil
 }
 
 func reapWorktreeWritersMatching(worktreePath string, matches func(int) bool) {
