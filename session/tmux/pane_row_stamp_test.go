@@ -1,18 +1,27 @@
 package tmux
 
-// End-to-end coverage for the live-row stamp-adoption gate in parsePaneRow.
+// End-to-end coverage for the live-row stamp handling in parsePaneRow.
 //
-// The @af_pane_pid stamp is a fallback authority for held DEAD panes only:
-// tmux >=3.8 reports pane_pid empty once the root exits. The acceptance arm
-// `panePIDRaw == "" && verdict == stampFresh -> pid = stampPID` was ungated on
-// row.dead, so a LIVE row (pane_dead=0) whose pane_pid was empty adopted the
-// stamp's pid as the session's live pane root — bypassing every dead-pane
-// ownership proof and feeding the reissued pid straight into the live-root
-// capture, which only checks "pid in snapshot" and "parent comm starts with
-// tmux". On a real tmux the harmful shape arises from a commandless
-// respawn-pane whose fork fails (pane_dead=0, pane_pid empty, stamp still
-// fresh for an already-reaped root). If that pid was reused by another tmux-
-// owned process, teardown captured and signalled it.
+// The @af_pane_pid stamp is the fallback authority when tmux ≥3.8 reports
+// pane_pid empty: 3.8 gates pane_pid on a non-closed fd (e03a937c), so a pane
+// whose pty EOF'd reports it empty whether the root exited OR closed its tty
+// and kept running. Two live-row shapes (pane_dead=0, pane_pid empty) must be
+// told apart by the stamp's verdict:
+//
+//   - A FRESH stamp (deaths gap 1) names a root that already died while the
+//     pane is live — a respawn whose reaped pid the kernel may have reissued —
+//     and parsePaneRow refuses it: the original acceptance arm
+//     `verdict == stampFresh -> pid = stampPID` was ungated on row.dead, so a
+//     live row adopted the reaped pid and fed it straight into the live-root
+//     capture (which only checks "pid in snapshot" and "parent comm starts
+//     with tmux"). On a real tmux the harmful shape arises from a commandless
+//     respawn-pane whose fork fails (pane_dead=0, pane_pid empty, stamp still
+//     fresh for an already-reaped root). The row.dead gate (#8092) refuses it.
+//   - A PENDING stamp (deaths gap 0) names a root that has NOT died — the
+//     steady state of "closed its tty, keeps running" — so parsePaneRow
+//     resolves the still-running root and the capture path stops it. This is
+//     the supported shape tmux ≥3.8 reports for a pane whose root closed its
+//     terminal but kept running, and the fixture below proves it is captured.
 
 import (
 	"fmt"
@@ -32,10 +41,10 @@ import (
 
 // liveStampedRowExpand is the live counterpart of deadPaneExpand: it builds a
 // row expander that answers #{pane_dead} as "0" (a live pane) with an EMPTY
-// #{pane_pid} — the harmful shape a failed respawn-pane fork leaves on tmux
-// >=3.8 — and a fresh @af_pane_pid stamp naming a pid tmux has already reaped.
-// deadPaneExpand always answers pane_dead="1" (the covered shape); this is
-// the one shape the gate exists to refuse.
+// #{pane_pid} — the shape tmux >=3.8 reports for any pane whose pty fd closed
+// — and an @af_pane_pid stamp whose verdict the state selects: a fresh pane
+// (gap 1) is the harmful shape the gate must refuse; a pending pane (gap 0) is
+// the still-running root the acceptance arm resolves.
 func liveStampedRowExpand(stamp string, state paneState) *strings.Replacer {
 	return strings.NewReplacer(
 		"#{pane_pid}", "",
@@ -54,7 +63,8 @@ func liveStampedRowExpand(stamp string, state paneState) *strings.Replacer {
 }
 
 // liveStampedMock answers every pane query as a live row carrying an empty
-// pane_pid and a fresh stamp: the harmful shape the gate must refuse.
+// pane_pid: the shape the fresh-stamp gate must refuse, or the pending-stamp
+// acceptance arm must resolve, depending on the state's deaths counter.
 func liveStampedMock(expand *strings.Replacer, killed *bool) cmd_test.MockCmdExec {
 	return deadPaneMock(expand, killed)
 }
@@ -167,4 +177,86 @@ func TestPaneRowsToProcesses_LiveRowWithFreshStampFailsClosed(t *testing.T) {
 		"no process must be captured from a live row whose pane_pid is empty")
 	require.True(t, proctree.AliveSame(victimRoot),
 		"the stamped pid must not be captured or signalled")
+}
+
+// TestCloseAndWaitForPaneExit_LiveRowWithPendingStampCapturesTheRunningRoot is
+// the end-to-end proof that a LIVE row (pane_dead=0) with an empty pane_pid and
+// a PENDING stamp (deaths gap 0) resolves the still-running root the stamp
+// names — tmux ≥3.8's "root closed its tty, keeps running" shape — and the
+// teardown captures and stops it instead of refusing.
+//
+// The fresh-stamp test above refuses a fresh stamp (gap 1) on a live row
+// because the stamped root already died and its pid may have been reissued.
+// A pending stamp (gap 0) names a root that has NOT died: the deaths counter
+// has not moved because the root is still running, so the stamp's pid IS the
+// live pane root — exactly the process the capture path must find and stop.
+func TestCloseAndWaitForPaneExit_LiveRowWithPendingStampCapturesTheRunningRoot(t *testing.T) {
+	testguard.IsolateTmux(t)
+	shrinkReapWaits(t)
+
+	victimRoot := tmuxVictimRoot(t, fmt.Sprintf("af_test_live_stamp_pending_%d", time.Now().UnixNano()))
+
+	// Sanity: the victim IS the population the acceptance arm lands on — a
+	// live process whose parent is a tmux server, so both live-root checks
+	// ("pid in snapshot" and "parent comm starts with tmux") pass once the
+	// stamp resolves the pid.
+	snap, err := proctree.Snapshot()
+	require.NoError(t, err)
+	parent, ok := snap[victimRoot.PPID]
+	require.True(t, ok && strings.HasPrefix(parent.Comm, "tmux"),
+		"the victim pane root must be a direct child of a tmux server (got parent comm %q)", parent.Comm)
+
+	// The live row: pane_dead=0, empty pane_pid, pending stamp (deaths gap 0)
+	// naming the victim's pid — the shape a tmux ≥3.8 pane whose root closed
+	// its tty but keeps running reports. The acceptance arm resolves the
+	// victim's pid and the capture path finds and stops it.
+	stamp := strconv.Itoa(victimRoot.PID) + ":0:/dev/pts/0"
+	killed := false
+	s := newTmuxSession(toTmuxName("live-stamp-pending", ""), "sh", NewMockPtyFactory(t),
+		liveStampedMock(liveStampedRowExpand(stamp, pendingPane()), &killed))
+
+	state, err := s.CloseAndWaitForPaneExit()
+	require.NoError(t, err,
+		"a live row with an empty pane_pid and a pending stamp names the still-running root — the teardown must capture and stop it")
+	require.Equal(t, PaneStateKnown, state,
+		"a captured and reaped running root is a conclusive teardown")
+	require.True(t, killed,
+		"kill-session runs once the root is captured")
+	require.False(t, proctree.AliveSame(victimRoot),
+		"the running root named by a pending stamp on a live row must be captured and stopped")
+}
+
+// TestPaneRowsToProcesses_LiveRowWithPendingStampCapturesTheRoot is the
+// capture-level pin: the accepted row captures the stamped pid's tree,
+// because the pending verdict resolves a still-running root the snapshot
+// lists. This is the direct acceptance property — the fresh-stamp counterpart
+// refuses; the pending-stamp acceptance captures.
+func TestPaneRowsToProcesses_LiveRowWithPendingStampCapturesTheRoot(t *testing.T) {
+	testguard.IsolateTmux(t)
+
+	victimRoot := tmuxVictimRoot(t, fmt.Sprintf("af_test_rows_pending_%d", time.Now().UnixNano()))
+
+	snap, err := proctree.Snapshot()
+	require.NoError(t, err)
+	parent, ok := snap[victimRoot.PPID]
+	require.True(t, ok && strings.HasPrefix(parent.Comm, "tmux"),
+		"the victim pane root must be a direct child of a tmux server for the live-root capture to accept it")
+
+	// The live row: pane_dead=0, empty pane_pid, pending stamp (deaths gap 0)
+	// naming the victim's pid — the shape tmux ≥3.8 reports for a root that
+	// closed its tty but keeps running.
+	row := "|0||" + strconv.Itoa(victimRoot.PID) + ":0:/dev/pts/0|0|/dev/pts/0|1"
+	captured, perr := paneRowsToProcesses(row, "af_test_rows_pending", nil)
+	require.NoError(t, perr,
+		"a live row with an empty pane_pid and a pending stamp must resolve the running root, not fail closed")
+	var capturedPID int
+	for _, p := range captured.Procs {
+		if p.PID == victimRoot.PID {
+			capturedPID = p.PID
+		}
+	}
+	require.Equal(t, victimRoot.PID, capturedPID,
+		"the running root named by a pending stamp on a live row must be captured")
+	require.True(t, proctree.AliveSame(victimRoot),
+		"paneRowsToProcesses captures the root; it does not signal it")
 }

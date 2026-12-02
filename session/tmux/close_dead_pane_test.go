@@ -590,33 +590,36 @@ func TestCloseAndWaitForPaneExit_HeldDeadPaneReapsItsDetachedSurvivor(t *testing
 		"a detached child of a finished command survived the teardown")
 }
 
-// pane_dead is not proof the command exited. A root that closes its terminal
-// makes tmux mark the pane dead while the process keeps running, and tmux has
-// not reaped it, so no status, signal or death time is reported. The teardown
-// must still treat that root as a live pane process.
+// A root that closes its terminal keeps running, and tmux has not reaped it
+// (no status, signal or death time is reported). The teardown must still treat
+// that root as a live pane process it can capture and stop.
 //
-// Linux only: that state is how a Linux pty answers the root closing its last
-// terminal descriptor. On macOS (tmux 3.7c in CI) the pane is never marked dead
-// while the root runs, so there is no such pane to tear down there.
+// On tmux <3.7 the closed tty marks the pane dead (pane_dead=1) while the root
+// runs; on ≥3.7 tmux gates pane_dead on PANE_STATUSREADY (5865001e, set only on
+// reap), so the pane reads pane_dead=0 with the root running — and on ≥3.8
+// pane_pid is empty too (e03a937c gates it on a non-closed fd). The earlier
+// comment attributed the ≥3.7 reading to a macOS pty quirk; the upstream tmux
+// format change is the cause, so the fixture reads the root from the
+// @af_pane_pid stamp and waits on the root's final image rather than on
+// pane_dead. Linux only: that state is how a Linux pty answers the root
+// closing its last terminal descriptor.
 func TestCloseAndWaitForPaneExit_DeadPaneWithARunningRootStopsTheRoot(t *testing.T) {
 	if runtime.GOOS != "linux" {
-		t.Skipf("a pane is held dead with its root running only on Linux ptys, not on %s", runtime.GOOS)
+		t.Skipf("a pane is held with its root running only on Linux ptys, not on %s", runtime.GOOS)
 	}
 	testguard.IsolateTmux(t)
 	shrinkReapWaits(t)
 	name := fmt.Sprintf("af_test_dead_pane_eof_%d", time.Now().UnixNano())
 	// HUP is ignored before the terminal is closed: closing it is what makes tmux
 	// hang the pane up.
-	program := startHeldPane(t, name, `sh -c 'trap "" HUP; exec </dev/null >/dev/null 2>&1; exec sleep 300'`)
+	program := startHeldRunningRootPane(t, name, `sh -c 'trap "" HUP; exec </dev/null >/dev/null 2>&1; exec sleep 300'`)
 
+	rootPID := paneStampRootPID(t, name)
 	out, err := exec.Command("tmux", "display-message", "-p", "-t", ExactTarget(name),
-		"#{pane_pid}|#{pane_dead_status}#{pane_dead_signal}#{pane_dead_time}").Output()
+		"#{pane_dead}|#{pane_dead_status}#{pane_dead_signal}#{pane_dead_time}|#{pane_pid}").Output()
 	require.NoError(t, err)
-	fields := strings.Split(strings.TrimSpace(string(out)), "|")
-	require.Len(t, fields, 2)
-	require.Empty(t, fields[1], "the fixture must hold a dead pane whose root tmux has not reaped")
-	rootPID, err := strconv.Atoi(fields[0])
-	require.NoError(t, err)
+	parts := strings.Split(strings.TrimSpace(string(out)), "|")
+	require.Empty(t, parts[1], "the fixture must hold a pane whose root tmux has not reaped")
 	root := processIdentity(t, rootPID)
 	t.Cleanup(func() { _ = syscall.Kill(rootPID, syscall.SIGKILL) })
 
@@ -628,7 +631,7 @@ func TestCloseAndWaitForPaneExit_DeadPaneWithARunningRootStopsTheRoot(t *testing
 	state, err := s.CloseAndWaitForPaneExit()
 	require.NoError(t, err)
 	require.Equal(t, PaneStateKnown, state)
-	require.False(t, proctree.AliveSame(root), "the running root of a dead pane survived the teardown")
+	require.False(t, proctree.AliveSame(root), "the running root of the held pane survived the teardown")
 }
 
 // The markerless variant of the fixture above (#7988): a dead pane whose
@@ -1050,14 +1053,22 @@ func TestParsePaneRowStampedPid(t *testing.T) {
 		{"|1|71726000000|", 0, true, true, "af sessions kill"},
 		{"|0||", 0, false, false, "invalid pane pid"},
 		{"abc|1|71726000000|", 0, true, true, "invalid pane pid"},
-		// A LIVE row (pane_dead=0) with an empty pane_pid must fail closed for
-		// every stamp verdict: the stamp is a fallback authority for held DEAD
-		// panes only (tmux ≥3.8 empties pane_pid once the root exits), never for
-		// a live one. Before this gate, a fresh stamp adopted its pid as the
-		// session's live pane root, bypassing every dead-pane ownership proof.
+		// A LIVE row (pane_dead=0) with an empty pane_pid is tmux ≥3.8's
+		// "root closed its tty, keeps running" shape: 3.8 gates pane_pid on a
+		// non-closed fd, so the root closing its descriptors empties it while
+		// the process is still alive. The PENDING verdict (deaths gap 0) is
+		// the correct steady state there — the root has not died, so the
+		// pane-died hook has counted nothing — so a fresh-stamp-pinned row
+		// resolves the still-running root and the capture path stops it. A
+		// FRESH stamp (gap 1) on a live row still fails closed: it names a
+		// root that already died while the pane is live (a respawn whose
+		// reaped pid the kernel may have reissued), bypassing every dead-pane
+		// ownership proof (#8092); STALE and unstamped rows cannot name the
+		// running root either.
+		{"|0||5:0:/dev/pts/0|0|/dev/pts/0|1", 5, false, false, ""},                                         // pending stamp — the still-running root
+		{"|0||5:0:/dev/pts/0|0|/dev/pts/0|1|42|$1|3.8|g7", 5, false, false, ""},                            // the full pending row with server/generation
 		{"|0|71726000000|5:0:/dev/pts/0|1|/dev/pts/0|1", 0, false, false, "invalid pane pid"},              // fresh stamp — the harmful shape
 		{"|0|71726000000|5:0:/dev/pts/0|1|/dev/pts/0|1|42|$1|3.8|g7", 0, false, false, "invalid pane pid"}, // the full harmful row with server/generation
-		{"|0|71726000000|5:0:/dev/pts/0|0|/dev/pts/0|1", 0, false, false, "invalid pane pid"},              // pending stamp
 		{"|0|71726000000|5:0:/dev/pts/0|2|/dev/pts/0|1", 0, false, false, "invalid pane pid"},              // stale stamp
 		{"|1|71726000000|5:0:/dev/pts/0|1|/dev/pts/0|1|42|$1|3.8|g7", 5, true, true, ""},                   // the dead counterpart with full fields still parses
 	} {

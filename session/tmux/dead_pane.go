@@ -28,6 +28,14 @@ import (
 // when its terminal closes, and reports a status, a signal or a death time only
 // after it has reaped the root. Every reader below keys on that second fact.
 //
+// The "root closes its tty, keeps running" row was measured on tmux 3.4 and no
+// longer holds on ≥3.7: tmux 3.7 gated pane_dead on PANE_STATUSREADY (5865001e,
+// set only in the SIGCHLD reap), so a pane whose pty EOF'd but whose root has
+// not exited — and so was never reaped — reports pane_dead=0; tmux 3.8
+// additionally gates pane_pid on a non-closed fd (e03a937c), so it also reports
+// pane_pid empty. That live row is the "closed its tty, keeps running" shape
+// parsePaneRow's live-stamp arm exists to read (see paneRow.go).
+//
 // Once tmux has reaped the root, the kernel may hand its pid to an unrelated
 // process. That is why a reaped pane's pid is never waited on or signalled. Its
 // kernel session is still usable, though: a pid stays reserved while any process
@@ -730,12 +738,15 @@ func (t *TmuxSession) readPaneExit(budget time.Duration) (exit paneExit, uncolle
 		// classifies the identical reply as errPaneQueryFoundNoPane (#7469);
 		// folding it into known:true (alive) here made a vanished-session
 		// process tab read as a still-running command forever, so its Tab.Exit
-		// was never recorded while the daemon stayed live. pane_pid (field 4)
-		// is the discriminator: tmux always populates it for a real pane, so an
-		// empty one on this branch is the answered-but-pane-less reply — known:
-		// false, the same fail-safe direction a timeout takes ("tmux could not
-		// say the pane is alive"), leaving a caller to stamp a proven absence.
-		alive := field(4) != ""
+		// was never recorded while the daemon stayed live. pane_dead (field 0)
+		// is the discriminator: tmux always answers "0" or "1" for a real
+		// pane, and "" for an answered-but-pane-less reply. pane_pid can no
+		// longer discriminate on tmux ≥3.8, where a real live pane whose root
+		// closed its tty but keeps running reports pane_dead=0 with an EMPTY
+		// pane_pid (e03a937c gates it on a non-closed fd) — so keying "is there
+		// a live pane" on pane_pid would read that supported shape as the
+		// answered-but-pane-less reply and answer known:false forever.
+		alive := field(0) == "0"
 		return paneExit{known: alive}, false
 	}
 	// The reading comes from the session's ACTIVE pane — what `=name:`

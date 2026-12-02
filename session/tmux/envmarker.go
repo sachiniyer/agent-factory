@@ -51,19 +51,20 @@ const (
 
 // PanePidMarker is the pane-scoped user option that records a pane's identity
 // bundle — "<pane_pid>:<deaths>:<pane_tty>" — while it is alive. tmux ≥3.8
-// stops reporting pane_pid once a pane's root exits (#5319), but user options
-// live on the pane struct, which remain-on-exit preserves — so teardown can
-// keep naming the dead root by the pid it had while alive. The launch shim
-// stamps the bundle itself (sessionenv stamps — the shim IS the pane root),
-// which keeps the record current even across a user's commandless
-// respawn-pane, and ApplyRemainOnExit stamps still-alive pre-stamp panes as a
-// heal. The deaths, tty-name and @af_pane_cmd proofs are what let the reader
-// distrust a stamp a respawn carried into a new incarnation; what keeps a
-// respawn from running under the stale record at all is the shim's own
-// restamp-or-die (sessionenv).
-// Measured on tmux 3.8: a stamped pane answers `#{@af_pane_pid}` after
-// death while `#{pane_pid}` comes back empty. On tmux older than 3.8
-// pane_pid itself survives death, so a missing stamp loses nothing.
+// stops reporting pane_pid once a pane's pty fd has closed (e03a937c) —
+// whether the root exited OR closed its tty and kept running — so user options
+// (which live on the pane struct that remain-on-exit preserves) are how
+// teardown keeps naming that root. The launch shim stamps the bundle itself
+// (sessionenv stamps — the shim IS the pane root), which keeps the record
+// current even across a user's commandless respawn-pane, and
+// ApplyRemainOnExit stamps still-alive pre-stamp panes as a heal. The deaths,
+// tty-name and @af_pane_cmd proofs are what let the reader distrust a stamp a
+// respawn carried into a new incarnation; what keeps a respawn from running
+// under the stale record at all is the shim's own restamp-or-die
+// (sessionenv).
+// Measured on tmux 3.8: a stamped pane answers `#{@af_pane_pid}` after its
+// fd closes while `#{pane_pid}` comes back empty. On tmux older than 3.8
+// pane_pid itself survives a closed fd, so a missing stamp loses nothing.
 const PanePidMarker = sessionenv.PanePidUserOption
 
 // paneDeathsMarker is the pane-died counter the freshness check compares the

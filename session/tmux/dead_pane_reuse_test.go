@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -28,6 +29,7 @@ import (
 	"github.com/sachiniyer/agent-factory/cmd/cmd_test"
 	"github.com/sachiniyer/agent-factory/internal/proctree"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
+	"github.com/sachiniyer/agent-factory/internal/shellquote"
 	"github.com/sachiniyer/agent-factory/internal/testguard"
 )
 
@@ -438,11 +440,88 @@ func freshPane() paneState {
 	return paneState{deaths: "1", tty: "/dev/pts/0", stampCmd: shimStartCommand, startCmd: shimStartCommand}
 }
 
+// pendingPane is the state a LIVE pane whose root closed its tty but keeps
+// running reports on tmux ≥3.8: no death has been counted (the root has not
+// exited), so the stamp's deaths field is level with the counter — stampPending,
+// the verdict the live-row acceptance arm resolves the still-running root from.
+func pendingPane() paneState {
+	return paneState{deaths: "0", tty: "/dev/pts/0", stampCmd: shimStartCommand, startCmd: shimStartCommand}
+}
+
 func (s paneState) cmdMatch() string {
 	if s.stampCmd == s.startCmd {
 		return "1"
 	}
 	return "0"
+}
+
+// startHeldRunningRootPane is startHeldPane for the "root closed its tty,
+// keeps running" shape: the pane's root redirects its descriptors to
+// /dev/null and execs a long-lived command, so tmux holds it. On tmux <3.7 the
+// pty EOF marks the pane dead (pane_dead=1); on ≥3.7 (5865001e's
+// PANE_STATUSREADY gate) it stays live (pane_dead=0), and on ≥3.8 pane_pid is
+// empty too — so the fixture cannot wait on pane_dead or pane_pid. It waits
+// instead on the root process reaching its final image (read from the
+// @af_pane_pid stamp, the one identity that survives the fd close on ≥3.8):
+// once exec reaches its target the redirect that closed the tty has already
+// happened. The earlier commits measured "pane_dead flips to 1 while the root
+// runs" on tmux 3.4; on ≥3.7 that is an upstream tmux format change, not a
+// macOS-pty quirk, and the wait must not depend on it.
+func startHeldRunningRootPane(t *testing.T, name, command string) string {
+	t.Helper()
+	dir := t.TempDir()
+	release := filepath.Join(dir, "release")
+	script := filepath.Join(dir, "run.sh")
+	require.NoError(t, os.WriteFile(script, []byte(
+		"while [ ! -f "+release+" ]; do sleep 0.01; done\nexec "+command+"\n"), 0o700))
+	program := "exec sh " + shellquote.Quote(script)
+	args := []string{"new-session", "-d", "-s", name,
+		"-e", EnvMarkerSession + "=" + name,
+		"-e", EnvMarkerGeneration + "=af-test-gen",
+		"-e", EnvMarkerHome + "=" + fixtureAFHome(t),
+		afPaneLaunch(program),
+		";", "set-option", "-w", "-t", ExactTarget(name), "remain-on-exit", "on"}
+	require.NoError(t, exec.Command("tmux", args...).Run())
+	require.NoError(t, exec.Command("tmux", panePidStampArgs(ExactTarget(name))...).Run())
+	require.NoError(t, os.WriteFile(release, nil, 0o600))
+	t.Cleanup(func() { _ = exec.Command("tmux", "kill-session", "-t", ExactTarget(name)).Run() })
+	require.Eventually(t, func() bool {
+		out, err := exec.Command("tmux", "display-message", "-p", "-t", ExactTarget(name),
+			"#{pane_dead}|#{"+PanePidMarker+"}").Output()
+		if err != nil {
+			return false
+		}
+		paneDead, stamp, _ := strings.Cut(strings.TrimSpace(string(out)), "|")
+		if strings.TrimSpace(paneDead) == "1" {
+			return true // tmux <3.7: the pty EOF marked the pane dead.
+		}
+		// tmux ≥3.7 kept pane_dead=0; the root reaching its final image
+		// (sleep) means the fd redirect that closed the tty already ran.
+		pidField, _, _ := strings.Cut(stamp, ":")
+		pid, err := strconv.Atoi(pidField)
+		if err != nil || pid <= 0 {
+			return false
+		}
+		p, err := proctree.Lookup(pid)
+		return err == nil && p.Comm == "sleep"
+	}, 5*time.Second, 20*time.Millisecond, "the root never closed its tty and reached its final image")
+	return program
+}
+
+// paneStampRootPID reads the pane's @af_pane_pid stamp and returns the root pid
+// it records. The stamp is the one identity that survives a closed pty fd on
+// tmux ≥3.8 (#{pane_pid} comes back empty there), so it is how the fixture
+// names the running root on every version.
+func paneStampRootPID(t *testing.T, name string) int {
+	t.Helper()
+	out, err := exec.Command("tmux", "display-message", "-p", "-t", ExactTarget(name),
+		"#{"+PanePidMarker+"}").Output()
+	require.NoError(t, err)
+	stamp := strings.TrimSpace(string(out))
+	pidField, _, _ := strings.Cut(stamp, ":")
+	pid, err := strconv.Atoi(pidField)
+	require.NoError(t, err, "the stamp %q must record a root pid", stamp)
+	return pid
 }
 
 // heldPaneExec answers every pane query as tmux would for one held dead pane:

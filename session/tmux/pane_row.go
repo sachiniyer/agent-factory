@@ -16,8 +16,10 @@ const paneFieldSeparator = "|"
 // The third field concatenates every value tmux reports only after reaping the
 // root, so it is non-empty exactly when the root is known to be gone. The
 // fourth carries the pane's @af_pane_pid identity stamp: tmux ≥3.8 empties
-// pane_pid once the root exits (#5319), and the stamp is how a held dead pane
-// still names its root. The last three fields are the stamp's freshness proof
+// pane_pid for any pane whose pty fd has closed (e03a937c) — a held dead pane
+// whose root exited, AND a live pane whose root closed its tty but keeps
+// running — so the stamp is how either shape still names its root (#5319).
+// The last three fields are the stamp's freshness proof
 // — the deaths counter, the live pty name, and the command pin — because a
 // pane option outlives the pane incarnation that wrote it (see paneStampPID).
 //
@@ -122,15 +124,18 @@ func parsePaneRow(field string) (paneRow, error) {
 		row.reaped = row.dead && strings.TrimSpace(parts[2]) != ""
 	}
 	// The stamp is a fallback authority only, consulted when tmux itself can
-	// no longer answer: a held dead pane on tmux ≥3.8 reports the pane_pid
-	// FIELD EMPTY. A populated pane_pid is tmux's own maintained value and
-	// always wins — after a respawn-pane the new root has a different pid
-	// while the old stamp is simply stale — so the two are never compared
-	// against each other, only substituted. A malformed pane_pid stays
-	// malformed; only an empty one is the tmux ≥3.8 shape the stamp exists
-	// to cover. And the stamp counts only while it still names the pane's
-	// current incarnation — pane options outlive respawn-pane, so paneStampPID
-	// proves the stamp was written by the run that most recently died.
+	// no longer answer: a pane on tmux ≥3.8 whose pty fd has closed reports
+	// the pane_pid FIELD EMPTY — a held dead pane whose root exited, and a
+	// live pane whose root closed its tty but keeps running. A populated
+	// pane_pid is tmux's own maintained value and always wins — after a
+	// respawn-pane the new root has a different pid while the old stamp is
+	// simply stale — so the two are never compared against each other, only
+	// substituted. A malformed pane_pid stays malformed; only an empty one is
+	// the tmux ≥3.8 shape the stamp exists to cover. And the stamp counts
+	// only while it still names the pane's current incarnation — pane options
+	// outlive respawn-pane, so paneStampPID proves the stamp was written by
+	// the run that most recently died (or, for a live row, the run that is
+	// still running).
 	stampPID, verdict := 0, stampUnusable
 	if len(parts) > 3 {
 		var deaths, tty, cmdMatch string
@@ -160,7 +165,31 @@ func parsePaneRow(field string) (paneRow, error) {
 		return paneRow{}, fmt.Errorf("dead pane carries a %s stamp for root %d that predates the incarnation proof, so its process tree cannot be proven — the workspace is left intact; the recorded kill is retried automatically once the session is gone from tmux, and `af sessions kill` re-run drives the same teardown to completion", PanePidMarker, stampPID)
 	case panePIDRaw == "" && row.dead:
 		return paneRow{}, fmt.Errorf("dead pane reports no pane_pid and no %s stamp; it predates pid stamping or was not created by af, so its process tree cannot be proven — the workspace is left intact; the recorded kill is retried automatically once the session is gone from tmux, and `af sessions kill` re-run drives the same teardown to completion", PanePidMarker)
+	case panePIDRaw == "" && !row.dead && verdict == stampPending:
+		// A LIVE row (pane_dead=0) with an empty pane_pid is tmux ≥3.8's
+		// "root closed its tty, keeps running" shape: 3.8 gates pane_pid on
+		// a non-closed fd (e03a937c), so any pane whose pty EOF'd reports it
+		// empty — including a root that has NOT exited and was never reaped.
+		// The stamp's pending verdict (deaths gap 0) is the correct steady
+		// state here, not a hook racing pane_dead: the root has not died, so
+		// the pane-died hook has nothing to count, and the gap stays 0 for as
+		// long as the root lives. The stamp was written at launch with the
+		// root's pid, the pty is unchanged, and the start command still pins,
+		// so it names the still-running root — exactly the live process the
+		// capture path must find and stop. This is NOT the dead-pane pending
+		// window (#5335): there a death has happened and the queue is behind
+		// it; here no death has happened at all, so the row is accepted as-is
+		// and never re-read.
+		pid = stampPID
 	default:
+		// A live row (pane_dead=0) whose pane_pid is empty and whose stamp
+		// is not pending falls here: a fresh stamp (gap 1) names a root that
+		// already died while the pane is live — a respawn whose reaped pid
+		// the kernel may have reissued — and a stale, legacy, or absent stamp
+		// cannot name the running root at all. Refusing is fail-closed: the
+		// live-root capture checks only "pid in snapshot" and "parent is a
+		// tmux server", which a reissued pid passes, so adopting it would
+		// bypass every dead-pane ownership proof (#8092).
 		return paneRow{}, fmt.Errorf("invalid pane pid %q", field)
 	}
 	row.pid = pid
@@ -218,11 +247,15 @@ const (
 	// landed.
 	stampStale
 	// stampPending means every freshness input matches except the deaths
-	// counter, whose gap is exactly 0 — the pane-died hook has not counted
-	// this death yet, not a stale record. tmux reports pane_dead before the
-	// queued hook runs (#5335), so a reader that can wait re-reads the row
-	// until the hook lands; one that cannot must treat the stamp as still
-	// unproven, never as proven-false.
+	// counter, whose gap is exactly 0. For a DEAD row that is the pane-died
+	// hook racing pane_dead (#5335): the death has happened, the hook has
+	// not counted it yet, so a reader that can wait re-reads the row until
+	// the hook lands; one that cannot must treat the stamp as still unproven,
+	// never as proven-false. For a LIVE row (pane_dead=0) it is instead the
+	// correct steady state: the root has not died, so the hook has nothing to
+	// count, and the gap stays 0 for as long as the root lives — the stamp
+	// names the still-running root (tmux ≥3.8's "closed its tty, keeps
+	// running" shape).
 	stampPending
 	// stampFresh means the stamp names the run that most recently died:
 	// deaths gap exactly one, pty and command pins intact.
