@@ -193,24 +193,53 @@ func (m *Manager) restorePendingSwapLostSession(repoID, title string, instance *
 		return "", pendingSwapRestoreRefusal(title, instance, from, to)
 	}
 	outcome, _, err := m.resumeFromLimitLockedOutcome(repoID, key, instance, title, swap, true)
-	if err != nil {
-		if outcome == resumePerformed {
+	if outcome == resumePerformed {
+		// Performed is not landed. On a live probe the retry delivers its
+		// notice without the respawn that discharges a teardown an earlier
+		// rebuild left owed, and that obligation holds the retry's own
+		// ObserveLiveness(LiveRunning) at LiveLost, silently (#5371). A row
+		// still recorded gone is a restore that did not land (#8073 R1).
+		if lv := instance.GetLiveness(); lv == session.LiveLost || lv == session.LiveDead {
+			return "", swapRetryHeldLostFailure(title, instance, err)
+		}
+		if err != nil {
 			// The retry landed: its runtime is up, and what failed after it
 			// annotates a restore that happened.
 			return restoredArchiveResult(instance, instance.GetWorktreePath(), err)
 		}
+		return restoredArchiveResult(instance, instance.GetWorktreePath())
+	}
+	if err != nil {
 		if isMutationCommitted(err) {
 			// It did not land, though durable state changed on the way: a
 			// failure the commit annotates, never a committed success (#8073
 			// R1) — the same rule ResumeFromLimit's handler applies to resp.OK.
-			return "", unlandedRestoreFailure(title, err)
+			return "", unlandedRestoreFailure(fmt.Sprintf("restore of session %q did not complete, so it stays Lost", title), err)
 		}
 		return "", err
 	}
-	if outcome != resumePerformed {
-		return "", fmt.Errorf("cannot restore session %q: its committed account swap declined the retry", title)
+	return "", fmt.Errorf("cannot restore session %q: its committed account swap declined the retry", title)
+}
+
+// swapRetryHeldLostFailure is the pending-swap restore's failure when the
+// committed swap's retry reported performed but left the row recorded gone.
+// Performed means the notice was delivered and the swap record retired, so
+// the next restore takes the ordinary recovery, which owns any teardown still
+// owed (#8073 R1).
+func swapRetryHeldLostFailure(title string, instance *session.Instance, err error) error {
+	restore := shellsuggest.PositionalCommand("af", []string{"sessions", "restore"}, title)
+	held := "the session is still recorded as gone"
+	next := fmt.Sprintf("`%s` retries it", restore)
+	if instance.RebuildTeardownPending() {
+		held = "a pending worktree-rebuild teardown holds it Lost"
+		next = fmt.Sprintf("`%s` runs the recovery that discharges that teardown before re-spawning", restore)
 	}
-	return restoredArchiveResult(instance, instance.GetWorktreePath())
+	msg := fmt.Sprintf("restore of session %q did not complete, so it stays Lost: its committed account swap's retry delivered the notice and retired the swap, but %s; %s",
+		title, held, next)
+	if err != nil {
+		return unlandedRestoreFailure(msg, err)
+	}
+	return errors.New(msg)
 }
 
 // pendingSwapRestoreRefusal renders the dead-row pending-swap refusal: the
@@ -346,16 +375,15 @@ type unlandedRestoreError struct {
 func (e *unlandedRestoreError) Error() string { return e.msg }
 func (e *unlandedRestoreError) Unwrap() error { return e.cause }
 
-func unlandedRestoreFailure(title string, err error) error {
+// unlandedRestoreFailure prefixes err's text with msg and keeps the cause
+// beneath any committed marker in err.
+func unlandedRestoreFailure(msg string, err error) error {
 	cause := err
 	var committed *mutationCommittedError
 	if errors.As(err, &committed) {
 		cause = committed.err
 	}
-	return &unlandedRestoreError{
-		msg:   fmt.Sprintf("restore of session %q did not complete, so it stays Lost: %v", title, err),
-		cause: cause,
-	}
+	return &unlandedRestoreError{msg: fmt.Sprintf("%s: %v", msg, err), cause: cause}
 }
 
 func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *session.Instance, force bool) (string, error) {

@@ -106,6 +106,46 @@ func TestControlRestoreSession_PendingSwapRespawnFailureIsNotOK(t *testing.T) {
 	requireNoRestoredEvent(t, ch)
 }
 
+// TestControlRestoreSession_PendingSwapRetryHeldLostIsNotOK is #8073 R1's
+// remaining exit on the pending-swap arm. The committed swap's retry finds
+// its replacement alive, delivers the notice with no respawn, and retires the
+// swap. Its own ObserveLiveness(LiveRunning) is then held at LiveLost by a
+// teardown an earlier rebuild left owed (#5371). The retry reports performed;
+// on be08edfe9 the restore took that as success and answered ok:true over a
+// Lost row. The named retry then takes the ordinary recovery, which discharges
+// the teardown.
+func TestControlRestoreSession_PendingSwapRetryHeldLostIsNotOK(t *testing.T) {
+	manager, repoID, inst, backend := deadCommittedSwapFixture(t)
+	inst.SetRebuildTeardownNotify(manager.rebuildTeardownNotify(repoID))
+	require.NoError(t, inst.SetRebuildTeardownPending(true))
+	setLimitBackendAlive(backend, true)
+	cs := &controlServer{manager: manager}
+	_, ch := manager.events.subscribe()
+	req := RestoreSessionRequest{Title: inst.Title, RepoID: repoID, ID: inst.ID}
+
+	var resp RestoreSessionResponse
+	err := cs.RestoreSession(req, &resp)
+	require.Error(t, err, "a retry the teardown held Lost is not a restore")
+	require.False(t, resp.OK)
+	requireNotCommitted(t, err)
+	require.Contains(t, err.Error(), "worktree-rebuild teardown")
+	require.Contains(t, err.Error(), shellsuggest.PositionalCommand("af", []string{"sessions", "restore"}, inst.Title))
+	require.Equal(t, session.LiveLost, inst.GetLiveness())
+	require.True(t, inst.RebuildTeardownPending())
+	_, _, pending := inst.PendingAccountSwap()
+	require.False(t, pending, "the delivered retry retired the swap, as the failure says")
+	requireNoRestoredEvent(t, ch)
+
+	var seen recoverObservation
+	dischargeTeardownOnRecover(backend, &seen)
+	var retry RestoreSessionResponse
+	require.NoError(t, cs.RestoreSession(req, &retry))
+	require.True(t, retry.OK)
+	require.True(t, seen.called, "the retry ran the recovery that owns the teardown")
+	require.Equal(t, session.LiveRunning, inst.GetLiveness())
+	require.False(t, inst.RebuildTeardownPending())
+}
+
 // TestRestoreSession_StartupUnknownTeardownArmedBeforeHealTransitionRecovers
 // pins the LiveLost backstop in the in-place heal (#8073, #8087 review). The
 // arm reads RebuildTeardownPending from the resolved row, but an obligation
