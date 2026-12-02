@@ -75,9 +75,18 @@ var (
 // and that holds when it signals, not only when it selects: the identity is
 // read again just before every signal tier (#7244, tierIdentity).
 func reapWorktreeWriters(worktreePath string) {
-	// The path exists (callers reap only after an os.Stat succeeds), so resolving
-	// symlinks here matches /proc/<pid>/cwd, which the kernel already resolves.
-	root := normalizeWorktreePath(worktreePath)
+	// Resolve through the bounded resolver so a stalled mount surfaces as a
+	// timeout instead of wedging the reap before the bounded git removal below:
+	// normalizeWorktreePath's EvalSymlinks walk is documented as unbounded on a
+	// hung mount, the exact hazard bounding discipline targets (#3096). The reap
+	// is best-effort and swallows resolution errors the way normalizeWorktreePath
+	// did — on a timeout it falls back to the lexical cleaned path, so a stall
+	// degrades to a possibly-imprecise cwd match rather than a hang, and the
+	// bounded git removal that follows owns the real verdict.
+	root, resolveErr := boundedResolveForCompare(worktreePath)
+	if resolveErr != nil {
+		root = filepath.Clean(worktreePath)
+	}
 	reapWorktreeWritersMatching(worktreePath, func(pid int) bool {
 		cwd, ok := proctree.WorkingDir(pid)
 		return ok && pathutil.IsAtOrInside(filepath.Clean(cwd), root)

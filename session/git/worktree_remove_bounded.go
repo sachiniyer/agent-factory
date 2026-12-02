@@ -242,3 +242,20 @@ func worktreeStalledError(worktreePath string, cause error) error {
 		"a process stuck in an uninterruptible read) and re-run `af reset`",
 		ErrWorktreeStillRegistered, cause, worktreePath)
 }
+
+// worktreeStatStall classifies a failed bounded stat of the worktree path, the
+// decision-probe counterpart of branchProbeStall. A stat that hit its deadline
+// (or joined the latch an earlier deadline left) is UNKNOWN — the worktree's
+// registration may still be live — so it carries ErrWorktreeRemovalTimedOut
+// exactly as a stalled `git worktree remove` does, so worktreeStalledError
+// retains the record with the same "stalled" message rather than blaming a lock
+// it never observed (#3096). Any other error is returned as-is for the caller's
+// existing classification: the main path falls through to prune-and-verify, and
+// the registers-nothing shortcut falls through to os.RemoveAll, preserving the
+// behavior those paths had under os.Stat for non-stall errors.
+func worktreeStatStall(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrWorktreeRemovalTimedOut) {
+		return fmt.Errorf("%w: %w", ErrWorktreeRemovalTimedOut, err)
+	}
+	return err
+}

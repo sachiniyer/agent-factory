@@ -1,0 +1,223 @@
+package git
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// The filesystem-stat half of the bounded worktree-removal path.
+//
+// Bounding the git calls is not enough on its own — the same lesson
+// branch_prune_stat_wedge_test.go pins for DeleteLocalBranch. Before
+// RemoveWorktreeDir runs any bounded git, it stats the worktree path to decide
+// whether to reap, remove and verify. On the stalled NFS/FUSE mount the git
+// bound exists for, that stat blocks just as hard, and `af reset` never reaches
+// the bounded git at all. These tests stall the STAT seam (and the resolve seam
+// for the reap) rather than git, at each of the observations that precede the
+// bounded runner — mirroring branch_prune_stat_wedge_test.go's pattern for the
+// sibling branch-deletion stage of the same `af reset` command.
+
+// stallResolveAt makes every boundedResolveForCompare of path block until the
+// test ends, the way an EvalSymlinks on a dead mount does. Other paths take the
+// real resolver. It mirrors stallStatAt for the resolve flight table.
+func stallResolveAt(t *testing.T, path string) {
+	t.Helper()
+	original := boundedResolvePath
+	release := make(chan struct{})
+	boundedResolvePath = func(p string) string {
+		if p == path {
+			<-release
+		}
+		return original(p)
+	}
+	t.Cleanup(func() { boundedResolvePath = original })
+	t.Cleanup(func() {
+		close(release)
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			resolveFlights.Lock()
+			flight := resolveFlights.byPath[path]
+			resolveFlights.Unlock()
+			if flight == nil {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("the stalled resolve flight did not drain after release")
+			}
+			time.Sleep(time.Millisecond)
+		}
+	})
+}
+
+// THE CORE REGRESSION. RemoveWorktreeDir's main path stats the worktree path
+// BEFORE any bounded git runs. A plain os.Stat on a stalled mount never returns;
+// the bounded machinery below is never reached. The stat must go through
+// BoundedStat, and a deadline must surface as a fail-closed unknown so the reset
+// retains the record — never a hang, never a fabricated absence.
+func TestRemoveWorktreeDirStalledStatDoesNotWedgeOrFabricateAbsence(t *testing.T) {
+	sandboxHome(t)
+	repoRoot := createGitRepo(t)
+	runGit(t, repoRoot, "commit", "--allow-empty", "-m", "initial")
+
+	worktreePath := filepath.Join(t.TempDir(), "wt")
+	require.NoError(t, os.MkdirAll(worktreePath, 0o755))
+
+	stallStatAt(t, worktreePath)
+	useRelocationIdentityTimeoutForTest(t, 50*time.Millisecond)
+
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() { _, err := RemoveWorktreeDir(repoRoot, worktreePath); done <- err }()
+
+	select {
+	case err := <-done:
+		require.Error(t, err,
+			"a stalled stat must surface an error, never a silent removal or a silent no-op")
+		assert.Less(t, time.Since(start), 30*time.Second,
+			"the stalled stat must be abandoned at its deadline, not waited on")
+		// RETAIN, not drop. A timeout leaves the registration UNKNOWN, and
+		// dropping the session record on an answer nobody got would orphan a
+		// possibly-registered worktree and its branch with nothing left to plan a
+		// re-run from (#2531).
+		assert.True(t, errors.Is(err, ErrWorktreeStillRegistered),
+			"a stall must classify as still-registered so reset keeps the record, got %v", err)
+		assert.True(t, errors.Is(err, ErrWorktreeRemovalTimedOut),
+			"and must be distinguishable from a real lock, so the message does not blame one it never saw, got %v", err)
+		assert.Contains(t, err.Error(), worktreePath,
+			"the operator must be told WHICH worktree could not be removed")
+		// The directory survives. A stall is not permission to delete: git may
+		// still own the path, and the whole ownership rule exists to keep a
+		// locked or undetermined worktree's directory in place.
+		assert.DirExists(t, worktreePath,
+			"a timed-out stat must not delete the directory it could not inspect")
+	case <-time.After(60 * time.Second):
+		t.Fatal("RemoveWorktreeDir HUNG on a stalled stat of the worktree path before any " +
+			"bounded git ran: `af reset` wedges with no completion time and no message")
+	}
+}
+
+// THE REGISTERS-NOTHING SHORTCUT. The shortcut's stat is fenced above by
+// proveOccupantRegistrationGone's own BoundedFSOp, but it is still a plain
+// os.Stat on the worktree path — a decision probe the codebase's bounding
+// discipline classes as must-be-bounded. A bounded stat that does not answer
+// must refuse the delete (unknown, fail closed) rather than fall through to
+// os.RemoveAll, which would wedge on the same stalled mount.
+//
+// The setup reaches the shortcut's stat by making repoRegistersNothing true (the
+// repo root is gone) and proveOccupantRegistrationGone return nil (the worktree
+// path is absent, proven via the real os.Stat inside BoundedFSOp). The shortcut's
+// BoundedStat then hits the stalled seam, proving the stat is bounded
+// independently of the proof layer's own fence.
+func TestRemoveWorktreeDirStalledStatShortcutRefusesDelete(t *testing.T) {
+	sandboxHome(t)
+	// A repo root that does not exist: repoRegistersNothing returns (true, nil)
+	// via its BoundedStat, which uses a path the stall does not target.
+	repoRoot := filepath.Join(t.TempDir(), "deleted-repo")
+	// A worktree path that does not exist: proveOccupantRegistrationGone's real
+	// os.Stat (inside BoundedFSOp) reads it absent and returns nil, so the flow
+	// reaches the shortcut's BoundedStat — which the stall targets.
+	worktreePath := filepath.Join(t.TempDir(), "wt")
+
+	stallStatAt(t, worktreePath)
+	useRelocationIdentityTimeoutForTest(t, 50*time.Millisecond)
+
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() { _, err := RemoveWorktreeDir(repoRoot, worktreePath); done <- err }()
+
+	select {
+	case err := <-done:
+		require.Error(t, err,
+			"a stalled shortcut stat must surface an error, never a silent no-op that "+
+				"fabricates absence from a stat that never answered")
+		assert.Less(t, time.Since(start), 30*time.Second,
+			"the stalled stat must be abandoned at its deadline, not waited on")
+		assert.True(t, errors.Is(err, ErrWorktreeStillRegistered),
+			"a stall in the shortcut must refuse the delete and retain the record, got %v", err)
+		assert.True(t, errors.Is(err, ErrWorktreeRemovalTimedOut),
+			"and must be distinguishable from a real lock, got %v", err)
+		assert.Contains(t, err.Error(), worktreePath,
+			"the operator must be told WHICH worktree could not be inspected")
+		assert.NoDirExists(t, worktreePath,
+			"the shortcut must not have created anything; a stalled stat refuses, it does not remove")
+	case <-time.After(60 * time.Second):
+		t.Fatal("RemoveWorktreeDir HUNG on a stalled stat in the registers-nothing shortcut: " +
+			"the unbounded stat wedges before os.RemoveAll, the exact state the bounding work prevents")
+	}
+}
+
+// THE REAP. reapWorktreeWriters resolved the worktree root through
+// normalizeWorktreePath, whose EvalSymlinks walk is documented as unbounded on a
+// hung mount. The bounded resolver (boundedResolveForCompare) must be used
+// instead, and on a timeout the reap must degrade to the lexical path and return
+// — never hang — because the bounded git removal that follows owns the real
+// verdict and the reap is best-effort.
+func TestReapWorktreeWritersStalledResolveDoesNotWedge(t *testing.T) {
+	worktreePath := filepath.Join(t.TempDir(), "wt")
+	require.NoError(t, os.MkdirAll(worktreePath, 0o755))
+
+	stallResolveAt(t, worktreePath)
+	useRelocationIdentityTimeoutForTest(t, 50*time.Millisecond)
+
+	done := make(chan struct{})
+	start := time.Now()
+	go func() {
+		reapWorktreeWriters(worktreePath)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		// The reap returned: the bounded resolver timed out, fell back to the
+		// lexical cleaned path, and the reap proceeded (finding no writers in a
+		// temp dir). The bounded git removal that calls this reap would now run
+		// against the real path, not a hung resolver.
+		assert.Less(t, time.Since(start), 30*time.Second,
+			"the stalled resolve must be abandoned at its deadline, not waited on")
+	case <-time.After(60 * time.Second):
+		t.Fatal("reapWorktreeWriters HUNG on a stalled resolve of the worktree path: the " +
+			"unbounded EvalSymlinks walk wedges before the bounded git removal below")
+	}
+}
+
+// A stalled resolve that times out must surface as context.DeadlineExceeded, so
+// the caller (the reap) can fall back to the lexical path. This is the resolve
+// counterpart of the stat-latch assertion in branch_prune_stat_wedge_test.go.
+func TestBoundedResolveForCompareStalledDoesNotWedge(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "stalled-resolve")
+	require.NoError(t, os.MkdirAll(path, 0o755))
+
+	stallResolveAt(t, path)
+	useRelocationIdentityTimeoutForTest(t, 50*time.Millisecond)
+
+	done := make(chan struct {
+		resolved string
+		err      error
+	}, 1)
+	start := time.Now()
+	go func() {
+		r, err := boundedResolveForCompare(path)
+		done <- struct {
+			resolved string
+			err      error
+		}{r, err}
+	}()
+
+	select {
+	case r := <-done:
+		require.Error(t, r.err, "a stalled resolve must ERROR, never return a settled path")
+		assert.True(t, errors.Is(r.err, context.DeadlineExceeded),
+			"a stalled resolve must classify as a deadline, got %v", r.err)
+		assert.Less(t, time.Since(start), 30*time.Second,
+			"the stalled resolve must be abandoned at its deadline, not waited on")
+	case <-time.After(60 * time.Second):
+		t.Fatal("boundedResolveForCompare HUNG on a stalled path: the unbounded walk never returns")
+	}
+}
