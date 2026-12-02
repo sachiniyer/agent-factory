@@ -50,8 +50,11 @@ type limitResumeBackend struct {
 	sendStatus session.PromptDeliveryStatus
 
 	// onRecover runs inside Recover before its outcome, where a real local
-	// recover discharges a pending worktree-rebuild teardown (#8073); a fixture
-	// that owes one must discharge it here or ConfirmLive is held Lost.
+	// recover discharges a pending worktree-rebuild teardown (#8073). A
+	// fixture that owes one must discharge it here. transition.go holds only
+	// ObserveLiveness at Lost while a teardown is owed, not ConfirmLive, so
+	// without the discharge the fake's ConfirmLive lifts the row to Running
+	// with the teardown still owed.
 	onRecover func(*session.Instance)
 	// recoverErr, when non-nil, makes Recover fail with it after onRecover.
 	recoverErr error

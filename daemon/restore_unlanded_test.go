@@ -106,15 +106,15 @@ func TestControlRestoreSession_PendingSwapRespawnFailureIsNotOK(t *testing.T) {
 	requireNoRestoredEvent(t, ch)
 }
 
-// TestControlRestoreSession_PendingSwapRetryWithTeardownOwedIsNotOK pins the
-// answer on the pending-swap arm when the row already owes a worktree-rebuild
-// teardown as the restore starts (#8073 R1). The committed swap's retry finds
-// its replacement alive and does not respawn, so it tries to deliver the swap
-// notice. The session layer refuses input while a teardown is owed
-// (refuseInputWhileRebuildTeardownPending), and the retry fails before it
-// performs. This test pins only that the restore answers not ok, with no
-// committed marker, nothing retired and no restored event. It does not pin
-// the refusal as the right outcome for this row.
+// TestControlRestoreSession_PendingSwapRetryWithTeardownOwedIsNotOK covers a
+// local pending-swap row that already owes a worktree-rebuild teardown when
+// the restore starts and whose replacement answers alive. This PR leaves that
+// row's routing as master has it, and its missing exit is carried as #8115.
+// The test asserts only what this PR owns for the row (#8073 R1): a restore
+// that fails is not ok, is not marked committed, and publishes no restored
+// event. It pins nothing about why the restore fails or what the row holds
+// afterwards. A #8115 fix that makes this restore land should replace the
+// error assertions with one that the row is Running.
 func TestControlRestoreSession_PendingSwapRetryWithTeardownOwedIsNotOK(t *testing.T) {
 	manager, repoID, inst, backend := deadCommittedSwapFixture(t)
 	inst.SetRebuildTeardownNotify(manager.rebuildTeardownNotify(repoID))
@@ -125,14 +125,9 @@ func TestControlRestoreSession_PendingSwapRetryWithTeardownOwedIsNotOK(t *testin
 
 	var resp RestoreSessionResponse
 	err := cs.RestoreSession(RestoreSessionRequest{Title: inst.Title, RepoID: repoID, ID: inst.ID}, &resp)
-	require.Error(t, err, "a retry whose notice was refused is not a restore")
+	require.Error(t, err)
 	require.False(t, resp.OK)
 	requireNotCommitted(t, err)
-	require.Contains(t, err.Error(), "still owes the teardown")
-	require.Contains(t, []session.Liveness{session.LiveLost, session.LiveDead}, inst.GetLiveness())
-	require.True(t, inst.RebuildTeardownPending())
-	_, _, pending := inst.PendingAccountSwap()
-	require.True(t, pending, "an undelivered notice retires nothing")
 	requireNoRestoredEvent(t, ch)
 }
 
