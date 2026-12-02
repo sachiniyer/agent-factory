@@ -95,7 +95,7 @@ func (g *GitWorktree) clearStaleWorktreePath() error {
 	if err != nil {
 		return err
 	}
-	afterSetupOwnershipGate(g.worktreePath)
+	afterSetupOwnershipGate(g.resolvedWorktreePath())
 	for _, registered := range reclaim {
 		if err := g.setupCleanupGit(
 			"remove a worktree still registered at that path",
