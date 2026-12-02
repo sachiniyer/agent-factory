@@ -101,6 +101,22 @@ func (b *LocalBackend) respawnWithConversation(i *Instance, resume bool, prepare
 			// still refuses.
 			claim, claimErr := i.ClaimWorktreeRelocationForRetry()
 			if claimErr != nil {
+				// The claim may have discharged a conclusively-absent
+				// candidate record (cleared it in memory) without persisting
+				// that discharge — the durable file still carries the record.
+				// A same-process retry would then see unresolved == false,
+				// skip this checkpoint, and rebuild/spawn ahead of the durable
+				// clear; a restart would reload the stale fence, and a path
+				// reappearing between attempts would bypass its identity check.
+				// Re-arm the pre-claim record so memory matches disk, mirroring
+				// the settle-persist failure path below.
+				if _, _, stillUnresolved := gw.RelocationSnapshot(); !stillUnresolved {
+					if rerr := gw.RestoreRelocationRecovery(consumedRecovery); rerr != nil {
+						return fmt.Errorf(
+							"recover: session %q has unresolved worktree recovery state %s at %s: %w (and could not re-arm the discharged record: %v)",
+							i.Title, recovery.State, location, claimErr, rerr)
+					}
+				}
 				return fmt.Errorf(
 					"recover: session %q has unresolved worktree recovery state %s at %s: %w",
 					i.Title, recovery.State, location, claimErr,
