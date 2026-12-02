@@ -48,16 +48,53 @@ function pullEvents(pull, now, since) {
   return events;
 }
 
+// The merge-attribution inputs for one PR, persisted in its pool entry: the
+// qualifying notice times and whether a covering verdict beat the merge —
+// everything a later fold needs to re-place the count on rebuilt boundaries
+// (#8138 review). Computed once, at read time, against the raw artifacts.
+function mergeEvidence(pull) {
+  const merged = time(pull.merged_at);
+  if (!Number.isFinite(merged)) return null;
+  const evidence = require('./auto-gate.js').codexEvidence;
+  const artifacts = (pull.artifacts || []).filter(a => a.user?.login === evidence.CODEX_REVIEWER);
+  const notices = artifacts.filter(a => evidence.isCodexUsageLimitArtifact(a))
+    .map(a => a.created_at || a.submitted_at || a.updated_at)
+    .filter(at => Number.isFinite(time(at)) && time(at) <= merged);
+  const covering = evidence.evidenceHeadShasFor(pull.head.sha, pull.contentHead);
+  const covered = artifacts.some(a => covering.some(sha => {
+    const verdict = evidence.parseVerdictArtifact(a, sha, artifacts, summaryCommitSince(pull, sha, merged));
+    return verdict && verdict.time <= merged;
+  }));
+  return { merged_at: pull.merged_at, notices, covered };
+}
+
+// Attribute to the episode holding the latest qualifying notice. Recovery can
+// precede the merge; notices after the merge cannot move it.
+function attributeMerge(episodes, notices, merged, now) {
+  let attributed;
+  let latest = -Infinity;
+  for (const episode of episodes) {
+    const episodeEnd = time(episode.end || now);
+    for (const at of notices) {
+      const t = time(at);
+      if (t >= time(episode.start) && t <= episodeEnd && t <= merged && t >= latest) {
+        attributed = episode;
+        latest = t;
+      }
+    }
+  }
+  return attributed;
+}
+
 // extraEvents carries the events an earlier covering run already settled
 // (#8138): the record stores them pooled so the fold below sees the same
 // stream a full rescan would, without re-reading the covered PRs.
-// storedMerged carries degraded-merge attributions for PRs not rescanned this
-// run, keyed to the attributed episode's start; a rebuilt episode holding that
-// start inherits the count.
+// pooledMerges carries those PRs' persisted merge-attribution inputs so the
+// count re-lands on the rebuilt boundaries; storedMerged is the fallback for
+// covered PRs whose records predate the pool — keyed to the attributed
+// episode's start, a rebuilt episode holding that start inherits the count.
 function aggregate(pulls, now = new Date().toISOString(), since = SCAN_SINCE,
-  frozen = [], extraEvents = [], storedMerged = {}) {
-  // Lazy import lets the gate read/render the record without a module cycle.
-  const evidence = require('./auto-gate.js').codexEvidence;
+  frozen = [], extraEvents = [], storedMerged = {}, pooledMerges = {}) {
   const events = [];
   for (const event of extraEvents) {
     const at = time(event.time);
@@ -99,40 +136,38 @@ function aggregate(pulls, now = new Date().toISOString(), since = SCAN_SINCE,
     // Replace this scanned PR's prior attribution, including in frozen history.
     // Unscanned PRs retain their recorded counts.
     for (const episode of episodes) episode.merged = episode.merged.filter(n => n !== pull.number);
-    const artifacts = pull.artifacts.filter(a => a.user?.login === evidence.CODEX_REVIEWER);
-    // Attribute once, to the episode holding the latest qualifying notice.
-    // Recovery can precede the merge; notices after the merge cannot move it.
-    let attributed;
-    let latest = -Infinity;
-    for (const episode of episodes) {
-      const episodeEnd = time(episode.end || now);
-      for (const a of artifacts) {
-        const at = time(a.created_at || a.submitted_at || a.updated_at);
-        if (evidence.isCodexUsageLimitArtifact(a) && at >= time(episode.start) && at <= episodeEnd && at <= merged && at >= latest) {
-          attributed = episode;
-          latest = at;
-        }
-      }
-    }
     // #3932's reconstruction: an observed limit before merge and no verdict
     // covering the merged head at that time. Late reviews cannot erase a merge.
     // "Covering" admits the same head names the gate accepted at merge time
     // (#4238): the sweep stores updateBranchContentHead's proof on
     // pull.contentHead, and evidenceHeadShasFor keeps this check and the gate's
     // on one equivalence (#4241) — a second copy would drift again.
-    const covering = evidence.evidenceHeadShasFor(pull.head.sha, pull.contentHead);
-    if (attributed && !artifacts.some(a => covering.some(sha => {
-      const verdict = evidence.parseVerdictArtifact(a, sha, artifacts, summaryCommitSince(pull, sha, merged));
-      return verdict && verdict.time <= merged;
-    }))) attributed.merged.push(pull.number);
+    const inputs = mergeEvidence(pull);
+    const attributed = attributeMerge(episodes, inputs.notices, merged, now);
+    if (attributed && !inputs.covered) attributed.merged.push(pull.number);
   }
-  // A PR this run did not rescan keeps the attribution the last covering fold
-  // recorded (#8138): reattach it to the rebuilt episode with the same start,
-  // or to the rebuilt episode whose span absorbed that start.
   const scannedNumbers = new Set(pulls.map(pull => pull.number));
+  // A covered PR this run did not rescan reattributes itself: its pool entry
+  // carries the merge's inputs, so the count lands on the episode the rebuilt
+  // boundaries actually hold — including when fresh evidence split the
+  // episode it was first counted against.
+  for (const [pr, merge] of Object.entries(pooledMerges)) {
+    const number = Number(pr);
+    if (scannedNumbers.has(number) || !merge) continue;
+    const merged = time(merge.merged_at);
+    if (!Number.isFinite(merged) || merged > time(now)) continue;
+    const attributed = attributeMerge(episodes, merge.notices, merged, now);
+    if (attributed && !merge.covered && !attributed.merged.includes(number)) {
+      attributed.merged.push(number);
+    }
+  }
+  // A PR this run did not rescan and whose pool entry predates merge evidence
+  // keeps the attribution the last covering fold recorded (#8138): reattach it
+  // to the rebuilt episode with the same start, or to the rebuilt episode
+  // whose span absorbed that start.
   for (const [pr, start] of Object.entries(storedMerged)) {
     const number = Number(pr);
-    if (scannedNumbers.has(number)) continue;
+    if (scannedNumbers.has(number) || pooledMerges[pr]) continue;
     const target = episodes.find(episode => episode.start === start) ||
       [...episodes].reverse().find(episode =>
         time(episode.start) <= time(start) && time(start) <= time(episode.end || now));
@@ -281,7 +316,9 @@ function render(episodes, now, incomplete = null, scan = null) {
     lines.push(`### Unavailable since ${episode.start}`, `${hours(episode.start, episode.end || horizon)}h elapsed.`,
       `Observed causes: ${(episode.causes || []).map(causeLabel).join(', ') || 'not recorded'}.`,
       `Latest reviewer-unavailable notice: [${episode.latest.time}](${episode.latest.url})`,
-      `> ${escapeCommentDelimiters(episode.latest.body).replace(/\n/g, '\n> ')}`,
+      // A pooled event promoted to `latest` can arrive without its body — the
+      // size bound strips bodies the written record didn't render (#8138).
+      `> ${escapeCommentDelimiters(episode.latest.body || `(${causeLabel(episode.latest.kind)})`).replace(/\n/g, '\n> ')}`,
       `Degraded merges: ${episode.merged.length}${episode.merged.length ? ` (${episode.merged.map(n => `#${n}`).join(', ')})` : ''}.`,
       episode.end ? `Recovered: ${episode.end} — [first real verdict](${episode.recovery}). Final degraded-merge count: ${episode.merged.length}.`
         : incomplete ? `Status: unavailable as of ${horizon} (last complete observation).`
@@ -377,10 +414,10 @@ async function gateNotice({ github, context, since, kind = "usage-limit", now = 
 // updated since the last complete sweep plus the recompute window — is far
 // smaller and fits with headroom.
 const SWEEP_SCAN_CALL_BUDGET = 500;
-// The event pool rides the record comment, which has a size ceiling: cap the
-// pool, dropping the oldest events first — they are the ones the verbatim
-// frozen episodes already account for.
-const SWEEP_STORED_EVENTS_MAX = 3000;
+// A pooled body exists only to re-render an episode's `latest` quote — the
+// fold itself runs on times/kinds alone — so it stores a headline, not the
+// whole artifact. Verdict events never render: they carry no body at all.
+const POOLED_BODY_MAX_CHARS = 480;
 // GitHub caps issue comments at 65,536 characters; the rendered record must
 // stay below that or the write itself fails and the run loses everything.
 // Leave margin for the prose around the JSON.
@@ -388,19 +425,20 @@ const RECORD_BODY_MAX_CHARS = 60000;
 // Bump when codexEvidence's classification changes: the pool stores folded
 // events, not raw artifacts, so a new classifier cannot re-derive them — a
 // version mismatch re-collects the backlog once under the call budget.
-const SCAN_POOL_VERSION = 1;
+const SCAN_POOL_VERSION = 2;
 
 // The pool's compact wire shape — one entry per folded event on a covered PR:
 // t = event time, u = artifact url, p = PR number, v = verdict flag,
-// k = unavailable kind, b = folded body (needed to re-render `latest`).
-// The entry also carries r=1 when the PR was read by a run that never folded
-// it (a stopped scan keeps episodes verbatim), so the next run re-reads it
-// rather than losing its merge attribution.
+// k = unavailable kind, b = folded body headline. A covered merged PR
+// additionally carries the inputs its merge attribution needs — m = merged_at,
+// n = qualifying notice times, c = covering-verdict flag — so a later fold
+// re-places the count on rebuilt boundaries instead of re-reading the PR or
+// trusting the stale start it was first attributed to.
 const storeEvent = (event) => ({
   t: event.time, u: event.url, p: event.p,
   ...(event.verdict ? { v: 1 } : {}),
   ...(event.kind ? { k: event.kind } : {}),
-  ...(event.body ? { b: String(event.body).slice(0, 2000) } : {}),
+  ...(event.body && !event.verdict ? { b: String(event.body).slice(0, POOLED_BODY_MAX_CHARS) } : {}),
 });
 const loadEvent = ({ t, u, p, v, k, b }) =>
   ({ time: t, url: u, p, verdict: !!v, kind: k, body: b });
@@ -450,7 +488,13 @@ async function sweep(api, repo, now = new Date().toISOString(), { scanBudget = S
   for (const [pr, entry] of Object.entries(usableScan?.events || {})) {
     const number = Number(pr);
     if (Number.isInteger(number)) {
-      pool[number] = { u: entry.u, revisit: !!entry.r, events: (entry.e || []).map(loadEvent) };
+      pool[number] = {
+        u: entry.u,
+        merge: entry.m ? { merged_at: entry.m, notices: entry.n || [], covered: !!entry.c } : null,
+        // Events below `since` are already frozen into verbatim history and
+        // can never fold again — carrying them is dead weight.
+        events: (entry.e || []).map(loadEvent).filter(event => time(event.time) >= time(since)),
+      };
     }
   }
   // Degraded-merge counts on PRs the scan skips must survive the rebuild:
@@ -477,37 +521,56 @@ async function sweep(api, repo, now = new Date().toISOString(), { scanBudget = S
   const scanned = new Set();
   let topStart = usableScan?.topStart || null;
   // The pool view at any instant: pre-run coverage with this run's completed
-  // reads folded in. Callers cap it with dropOldestEvents so the fold and the
+  // reads folded in. Callers bound it with boundedBody so the fold and the
   // persisted pool always agree.
   const poolView = () => {
     const view = { ...pool };
     for (const number of scanned) delete view[number];
     for (const pull of pulls) {
-      view[pull.number] = { u: pull.updated_at, revisit: false, events: pullEvents(pull, now, since) };
+      view[pull.number] = { u: pull.updated_at, merge: mergeEvidence(pull), events: pullEvents(pull, now, since) };
     }
     return view;
   };
-  // Merged PRs read by a run that never folded them (a stopped scan keeps
-  // `previous` verbatim) must be re-read next run or their degraded-merge
-  // attribution is silently lost — the r flag marks them.
-  const unattributedMerges = () =>
-    new Set(pulls.filter(pull => Number.isFinite(time(pull.merged_at))).map(pull => pull.number));
-  const scanSnapshot = (reachedNow, mergedNow, view, revisit = new Set()) => ({
+  const scanSnapshot = (reachedNow, mergedNow, view) => ({
     v: SCAN_POOL_VERSION, since, reached: reachedNow, topStart, merged: mergedNow,
     events: Object.fromEntries(Object.entries(view).map(([pr, entry]) =>
       [pr, { u: entry.u, e: entry.events.map(storeEvent),
-        ...(revisit.has(Number(pr)) || entry.revisit ? { r: 1 } : {}) }])),
+        ...(entry.merge ? { m: entry.merge.merged_at,
+          n: entry.merge.notices, ...(entry.merge.covered ? { c: 1 } : {}) } : {}) }])),
   });
-  // Render with the pool shrinking until the body fits the comment ceiling —
-  // an oversized record's write would fail and the run would lose the cursor
-  // it just earned. The same bounding guards the mid-scan durability write.
-  const boundedBody = (episodesNow, incompleteNow, reachedNow, mergedNow, revisitNow) => {
-    for (let cap = SWEEP_STORED_EVENTS_MAX; ; cap = Math.floor(cap / 2)) {
-      const view = dropOldestEvents(poolView(), cap);
-      const scan = scanSnapshot(reachedNow, mergedNow, view, revisitNow);
-      const body = render(episodesNow, now, incompleteNow, scan);
-      if (body.length <= RECORD_BODY_MAX_CHARS || cap === 0) return { body, view, scan };
+  // Render with the record under the comment ceiling — an oversized write
+  // fails and the run loses the cursor it just earned. Shrinking order:
+  // pooled bodies no episode's `latest` needs, then whole coverage entries —
+  // never bare events, whose loss would move episode boundaries while their
+  // coverage stamps still claim the PRs settled. A dropped entry un-claims
+  // via the watermark: `reached` lifts above its updated_at so the next run
+  // re-collects it — coverage is `u` or the watermark, never an orphan.
+  const mergedMap = (eps) => {
+    const map = {};
+    for (const episode of eps) {
+      for (const pr of episode.merged || []) map[pr] = episode.start;
     }
+    return map;
+  };
+  const boundedBody = (episodesNow, incompleteNow, reachedNow, view = poolView()) => {
+    const snapshot = () => render(episodesNow, now, incompleteNow,
+      scanSnapshot(reachedNow, mergedMap(episodesNow), view));
+    let body = snapshot();
+    let dropped = 0;
+    if (body.length > RECORD_BODY_MAX_CHARS) {
+      view = stripPoolBodies(view, episodesNow);
+      for (;;) {
+        body = snapshot();
+        if (body.length <= RECORD_BODY_MAX_CHARS) break;
+        const droppedU = dropLargestEntry(view);
+        if (droppedU == null) break;
+        dropped += 1;
+        if (Number.isFinite(time(droppedU))) {
+          reachedNow = new Date(Math.max(time(reachedNow), time(droppedU) + 1)).toISOString();
+        }
+      }
+    }
+    return { body, view, reached: reachedNow, dropped };
   };
   // #7967: a reset wait can outlive the invoking shell, so the api helper may
   // wait only after this run's incomplete record is durable — stamped with
@@ -535,7 +598,7 @@ async function sweep(api, repo, now = new Date().toISOString(), { scanBudget = S
         quotaResetAt: reset.resetAt,
         quotaResetPool: reset.pool,
         observedAt: previousState?.observedAt,
-      }, reached, storedMerged, unattributedMerges()).body;
+      }, reached).body;
       if (reset.pool === 'graphql') {
         // REST PATCH draws on core — not the exhausted graphql pool.
         if (!Number.isFinite(record.id)) return false;
@@ -565,9 +628,8 @@ async function sweep(api, repo, now = new Date().toISOString(), { scanBudget = S
         const updated = time(pull.updated_at);
         if (updated < time(since)) { exhausted = true; break; }
         const cached = pool[pull.number];
-        const settled = !cached?.revisit &&
-          ((cached && cached.u === pull.updated_at) ||
-            (updated < time(scanBound) && updated >= time(reached)));
+        const settled = (cached && cached.u === pull.updated_at) ||
+          (updated < time(scanBound) && updated >= time(reached));
         if (settled) continue;
         // Peek the budget before the PR's read burst: a PR costs at least the
         // three artifact reads; stopping cleanly here keeps the watermark
@@ -612,32 +674,24 @@ async function sweep(api, repo, now = new Date().toISOString(), { scanBudget = S
     ? (Number.isFinite(time(stopAt)) ? minTime(reached, new Date(time(stopAt) + 1).toISOString()) : reached)
     : minTime(reached, since);
   // Fold pooled coverage into the stream: re-scanned PRs replace their earlier
-  // snapshot; skipped ones contribute what the covering run folded. The fold
-  // consumes the same capped view the record stores, so shrink the cap until
-  // the body fits — the two never disagree (#8138 review: an oversized write
-  // fails and loses the run's progress).
-  const incompleteFields = scanError && {
+  // snapshot; skipped ones contribute what the covering run folded — events
+  // and merge-attribution inputs alike. The fold consumes the same view the
+  // record persists so the two never disagree, and boundedBody then shrinks
+  // the pool — never bare events — until the body fits the comment ceiling.
+  const incomplete = scanError && {
     at: now,
     reason: String(scanError.message || scanError).slice(0, 300),
     quotaResetAt: scanError.quotaResetAt,
     quotaResetPool: scanError.quotaResetPool,
     observedAt: previousState?.observedAt,
   };
-  const revisit = scanError ? unattributedMerges() : new Set();
-  let episodes;
-  let body;
-  for (let cap = SWEEP_STORED_EVENTS_MAX; ; cap = Math.floor(cap / 2)) {
-    const view = dropOldestEvents(poolView(), cap);
-    episodes = scanError ? previous : aggregate(pulls, now, since, frozen,
-      Object.values(view).flatMap(entry => entry.events), storedMerged);
-    const scanMerged = {};
-    for (const episode of episodes) {
-      for (const pr of episode.merged || []) scanMerged[pr] = episode.start;
-    }
-    body = render(episodes, now, incompleteFields,
-      scanSnapshot(reachedOut, scanMerged, view, revisit));
-    if (body.length <= RECORD_BODY_MAX_CHARS || cap === 0) break;
-  }
+  const view = poolView();
+  const pooledEvents = () => Object.values(view).flatMap(entry => entry.events);
+  const pooledMerges = () => Object.fromEntries(Object.entries(view)
+    .filter(([, entry]) => entry.merge).map(([pr, entry]) => [pr, entry.merge]));
+  const episodes = scanError ? previous
+    : aggregate(pulls, now, since, frozen, pooledEvents(), storedMerged, pooledMerges());
+  const { body } = boundedBody(episodes, incomplete, reachedOut, view);
   if (!scanError && !episodes.length && !records.length) return null;
   if (records.length) {
     return api(`${root}/issues/comments/${records[0].id}`, { method: 'PATCH', body });
@@ -647,28 +701,43 @@ async function sweep(api, repo, now = new Date().toISOString(), { scanBudget = S
 
 const minTime = (a, b) => (time(a) <= time(b) ? a : b);
 
-// Cap the pooled evidence the record comment carries (#8138): drop the oldest
-// events first — they are the ones the verbatim frozen episodes already
-// account for — but keep each PR's entry so its coverage stamp survives.
-// Operates on the in-memory shape so the fold and the stored pool agree.
-function dropOldestEvents(pool, max = SWEEP_STORED_EVENTS_MAX) {
-  const entries = Object.entries(pool);
-  const total = entries.reduce((sum, [, entry]) => sum + entry.events.length, 0);
-  const drop = new Set();
-  if (total > max) {
-    const aged = entries.flatMap(([pr, entry]) =>
-      entry.events.map((event, i) => ({ pr, i, at: time(event.time) })));
-    aged.sort((a, b) => a.at - b.at);
-    for (const { pr, i } of aged.slice(0, total - max)) drop.add(`${pr}:${i}`);
+// Strip pooled bodies the record doesn't render (#8138 review): the fold runs
+// on times/kinds alone, and a pooled body is only read back when an event is
+// promoted into an episode's `latest` quote. Keep the bodies the written
+// episodes actually render; everything else falls back to its kind label.
+function stripPoolBodies(view, episodes) {
+  const keep = new Set();
+  for (const episode of episodes) {
+    if (episode.latest) keep.add(`${time(episode.latest.time)}|${episode.latest.url}`);
   }
   const trimmed = {};
-  for (const [pr, entry] of entries) {
-    trimmed[pr] = {
-      ...entry,
-      events: entry.events.filter((_, i) => !drop.has(`${pr}:${i}`)),
-    };
+  for (const [pr, entry] of Object.entries(view)) {
+    // Identical events share an artifact — one surviving body per entry is
+    // enough for the `latest` they could be promoted into.
+    let keepIndex = -1;
+    for (let i = entry.events.length - 1; i >= 0; i--) {
+      if (keep.has(`${time(entry.events[i].time)}|${entry.events[i].url}`)) { keepIndex = i; break; }
+    }
+    trimmed[pr] = { ...entry,
+      events: entry.events.map((event, i) =>
+        i === keepIndex ? event : { ...event, body: undefined }) };
   }
   return trimmed;
+}
+
+// Remove the largest-serialized coverage entry and return its updated_at —
+// the caller lifts the watermark above it so the next run re-collects the PR
+// rather than settling it on evidence the record no longer holds.
+function dropLargestEntry(view) {
+  let best = null;
+  for (const [pr, entry] of Object.entries(view)) {
+    const size = entry.events.length +
+      (entry.events || []).reduce((sum, event) => sum + String(event.body || '').length, 0);
+    if (!best || size > best.size) best = { pr, u: entry.u, size };
+  }
+  if (!best) return null;
+  delete view[best.pr];
+  return best.u;
 }
 
 const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));

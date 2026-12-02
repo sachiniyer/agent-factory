@@ -925,10 +925,13 @@ sweep stays well under its share even on the first run over a fresh record.
 To keep that bound without re-walking months of PRs, the record JSON carries a
 durable cursor in `scan`: `reached`, an `updated_at` watermark below which every
 PR has been read; `events`, each covered PR's folded evidence pooled with the
-`updated_at` it was read at; and `merged`, the degraded-merge attribution for
-PRs a later run does not rescan. A PR is re-read when it is unpooled or its
-`updated_at` moved — a new artifact bumps it — and skipped when its pooled stamp
-still matches, or when it sits in the already-covered band between `reached` and
+`updated_at` it was read at — and, for a merged PR, the inputs its merge
+attribution needs (`m` merged_at, `n` qualifying notice times, `c` covering
+verdict) so a later fold re-places the count on rebuilt boundaries rather than
+re-reading; and `merged`, the attribution map for covered PRs whose records
+predate the pool. A PR is re-read when it is unpooled or its `updated_at`
+moved — a new artifact bumps it — and skipped when its pooled stamp still
+matches, or when it sits in the already-covered band between `reached` and
 the freshness bound (the last complete `observedAt` minus the recompute window;
 while a backlog remains below `reached` the bound is the horizon itself, so the
 backlog drains first). The fold is unchanged — it sees the merged stream of
@@ -940,7 +943,11 @@ run resumes rather than restarting. Records written before the cursor existed
 are still read: one whose episodes are all frozen claims coverage down to the
 horizon (its last complete fold already accounted for that history), and one
 with an unfrozen episode claims none, so its backlog is re-collected once under
-the budget.
+the budget. The record also stays under the comment ceiling: pooled bodies hold
+a headline (verdicts carry none, and a body no `latest` renders is dropped),
+and if the pool still overflows the bound sheds whole coverage entries and
+lifts `reached` above their `updated_at` so the next run re-collects them —
+coverage is claimed only where its evidence survives.
 An episode starts at the first observed known limit or transient
 failure, not the preceding verdict. An unrecognised response extends an episode
 already open but does not open one by itself. The sweep reads **both**

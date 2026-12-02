@@ -426,10 +426,12 @@ test('#8138: a complete sweep still detects episodes as before', async () => {
   assert.equal(state.scan.reached, '2026-09-05T00:00:00.000Z');
 });
 
-test('#8138: a merged PR read by a stopped run is revisited so its merge attribution survives', async () => {
+test('#8138: a merged PR read by a stopped run re-attributes from its pool entry — no re-read', async () => {
   // Run 1 reads PR 1 (merged) then exhausts its budget on PR 2, so PR 1's
-  // merge attribution was never folded; without the revisit flag run 2 would
-  // skip it as settled and the merge count would be silently lost.
+  // merge attribution was never folded. Its pool entry persists the
+  // attribution inputs (merged_at, notice times, covering-verdict flag), so
+  // run 2 re-places the count without re-reading — re-reading every merged
+  // prefix would starve the backlog under a constant budget (Codex review).
   const pulls = [
     { number: 1, updated_at: t(9), merged_at: t(4), head: { sha: head } },
     { number: 2, updated_at: t(8), merged_at: null, head: { sha: head } },
@@ -452,22 +454,67 @@ test('#8138: a merged PR read by a stopped run is revisited so its merge attribu
   await sweep(api, 'owner/repo', t(10), { scanBudget: 4 });
   const stopped = readRecord(record);
   assert.ok(stopped.incomplete);
-  assert.equal(stopped.scan.events['1'].r, 1,
-    'a merged PR whose fold never ran is marked for revisiting');
+  assert.deepEqual(stopped.scan.events['1'], {
+    u: t(9), e: [{ t: t(2), u: 'https://example.com/2', p: 1, k: 'usage-limit',
+      b: limits[0] }], m: t(4), n: [t(2)] },
+    'the stopped run persists the merge-attribution inputs with its coverage');
   calls = [];
-  await sweep(api, 'owner/repo', t(11), { scanBudget: 20 });
-  assert.ok(calls.some(r => r.includes('/issues/1/comments')),
-    'the flagged PR is read again rather than skipped');
+  await sweep(api, 'owner/repo', t(11), { scanBudget: 4 });
+  assert.ok(!calls.some(r => r.includes('/issues/1/comments')),
+    'a constant budget must not re-read the settled merge — that starves the backlog');
   const state = readRecord(record);
-  assert.ok(!state.incomplete);
+  assert.ok(!state.incomplete, 'run 2 finishes the backlog on the same budget');
   assert.deepEqual(state.episodes[0].merged, [1],
-    'the revisited PR lands its degraded-merge attribution');
-  assert.equal(state.scan.events['1'].r, undefined, 'the flag clears once folded');
+    'the persisted inputs land the degraded-merge attribution');
 });
 
-test('#8138: the rendered record stays under the comment ceiling by shrinking the pool', async () => {
-  // 40 PRs each yielding a 2,000-char folded body would exceed GitHub's
-  // 65,536-character comment limit; the write would fail and lose the cursor.
+test('#8138: a settled PR\'s merge reattributes when new evidence splits its episode', async () => {
+  // Codex review repro: run 1 folds PR 2's merge into the 02:00–08:00
+  // episode; run 2 discovers a verdict at 04:00 that splits it. The merge's
+  // qualifying notice is at 05:00, so the count belongs to the 05:00–08:00
+  // episode — not the one that merely inherited the old start.
+  let pulls = [
+    { number: 1, updated_at: t(9), merged_at: null, head: { sha: head } },
+    { number: 2, updated_at: t(9), merged_at: t(6), head: { sha: head } },
+  ];
+  const artifacts = {
+    1: [comment(2, limits[0]), verdict(8)],
+    2: [comment(5, limits[0])],
+    3: [verdict(4)],
+  };
+  let record;
+  const api = async (route, options = {}) => {
+    if (options.method) {
+      record = { id: 42, user: { login: 'sachiniyer' }, body: options.body };
+      return record;
+    }
+    if (route.includes('/issues/3932/comments')) return record ? [record] : [];
+    if (route.includes('/pulls?')) return pulls;
+    const match = /issues\/(\d+)\/comments/.exec(route);
+    if (match) return artifacts[match[1]] || [];
+    return [];
+  };
+  await sweep(api, 'owner/repo', t(10));
+  let state = readRecord(record);
+  assert.deepEqual(state.episodes.map(e => [e.start, e.end]), [[t(2), t(8)]]);
+  assert.deepEqual(state.episodes[0].merged, [2]);
+  pulls = [{ number: 3, updated_at: t(9), merged_at: null, head: { sha: head } }, ...pulls];
+  await sweep(api, 'owner/repo', t(11));
+  state = readRecord(record);
+  assert.deepEqual(state.episodes.map(e => [e.start, e.end]), [[t(2), t(4)], [t(5), t(8)]],
+    'the newly seen verdict splits the episode');
+  assert.deepEqual(state.episodes[1].merged, [2],
+    'the count follows the episode holding the qualifying notice');
+  assert.deepEqual(state.episodes[0].merged, [],
+    'the earlier fragment does not inherit it');
+});
+
+test('#8138: the rendered record stays under the comment ceiling without losing settled evidence', async () => {
+  // Codex review repro: 40 unchanged PRs each carrying long usage-limit
+  // notices overflow the comment ceiling. Shrinking may strip pooled bodies
+  // but must not drop a settled PR's evidence behind its coverage stamp —
+  // the next sweep would rebuild the same episode differently (its start
+  // moved an hour in the report). Events are the fold's only inputs.
   const pulls = Array.from({ length: 40 }, (_, i) => ({
     number: i + 1, updated_at: t(9), merged_at: null, head: { sha: head } }));
   let record;
@@ -476,10 +523,11 @@ test('#8138: the rendered record stays under the comment ceiling by shrinking th
       record = { id: 42, user: { login: 'sachiniyer' }, body: options.body };
       return record;
     }
-    if (route.includes('/issues/3932/comments')) return [];
+    if (route.includes('/issues/3932/comments')) return record ? [record] : [];
     if (route.includes('/pulls?')) return pulls;
     if (/issues\/\d+\/comments/.test(route)) {
-      return [comment(2, limits[0] + '\n' + 'x'.repeat(4000))];
+      return Array.from({ length: 4 }, () =>
+        comment(2, limits[0] + '\n' + 'x'.repeat(4000)));
     }
     return [];
   };
@@ -487,10 +535,23 @@ test('#8138: the rendered record stays under the comment ceiling by shrinking th
   assert.ok(record.body.length <= 60000, `record must fit the comment ceiling: ${record.body.length}`);
   const state = readRecord(record);
   assert.ok(state.scan, 'a bounded record still parses and carries the cursor');
-  const stored = Object.values(state.scan.events).reduce((n, e) => n + e.e.length, 0);
-  assert.ok(stored < 40, `the pool shrank to fit: ${stored} events stored`);
   assert.equal(Object.keys(state.scan.events).length, 40,
-    'coverage stamps survive even when their events are dropped');
+    'every covered PR keeps its entry — coverage is never orphaned from its evidence');
+  const stored = Object.values(state.scan.events).reduce((n, e) => n + e.e.length, 0);
+  assert.equal(stored, 160, 'settled events survive the size bound — only their bodies shrink');
+  assert.equal(state.episodes[0].start, t(2));
+  // The second sweep reads nothing and must rebuild the identical episode —
+  // the repro that dropped evidence moved the start an hour.
+  let reads = 0;
+  const counting = async (route, options = {}) => {
+    if (/issues\/(?!3932)\d+\/comments/.test(route) || /pulls\/\d+\/comments/.test(route)
+      || /pulls\/\d+\/reviews/.test(route)) reads += 1;
+    return api(route, options);
+  };
+  await sweep(counting, 'owner/repo', t(11));
+  assert.equal(reads, 0, 'settled PRs are skipped — their stamps still match');
+  assert.equal(readRecord(record).episodes[0].start, t(2),
+    'the pooled evidence reproduces the same episode — no silent drift');
 });
 
 test('#8138: a pool written by another classifier version is re-collected', async () => {
@@ -1631,7 +1692,7 @@ test('#7967: the pre-wait write carries the live record on stdin, past the argv 
     quotaResetAt: '2026-11-29T04:35:00.000Z',
     quotaResetPool: 'core',
     observedAt: '2026-11-29T03:00:00.000Z',
-  }, { v: 1, since: '2026-09-05T00:00:00.000Z', reached: t(10), topStart: t(9),
+  }, { v: 2, since: '2026-09-05T00:00:00.000Z', reached: t(10), topStart: t(9),
     merged: { 2: t(2) }, events: {} });
   assert.equal(graphqlWrites[0], expected);
   assert.deepEqual(sleeps, [60000, 60000, 60000, 370000]);
