@@ -14,10 +14,10 @@ import (
 	sessiongit "github.com/sachiniyer/agent-factory/session/git"
 )
 
-// registerLostRecoverBackend builds the committed-but-unfinished restore fixture
+// registerLostRecoverBackend builds the rebuilt-but-unfinished restore fixture
 // at the handler layer: a Lost session whose Recover fails after a (test-seeded)
 // worktree rebuild — the exact path of #3236/#3353, and the same fixture
-// TestRestoreSession_RecoverFailsAfterRebuild_ReportsCommittedWithPath drives at
+// TestRestoreSession_RecoverFailsAfterRebuild_FailsNamingTheRebuild drives at
 // the manager layer. The backend's Recover controls whether the failure is
 // permanent (the spurious-event test) or fail-then-succeed (the duplicate test).
 func registerLostRecoverBackend(t *testing.T, title string, backend session.Backend) (*Manager, string) {
@@ -37,22 +37,24 @@ func registerLostRecoverBackend(t *testing.T, title string, backend session.Back
 
 // restoredRebuildErr is the failure shape the session layer marks a post-rebuild
 // recover with, reused across both handler tests so they exercise the exact
-// committed-but-unfinished arm of #3353.
+// rebuilt-but-unfinished arm of #3353.
 func restoredRebuildErr(title string) *session.RecoverRebuiltWorkspaceError {
 	return &session.RecoverRebuiltWorkspaceError{
 		Err: errors.New("recover: failed to re-spawn session " + title + ": tmux spawn failed after rebuild"),
 	}
 }
 
-// TestControlRestoreSession_CommittedRecoverFailure_PublishesSpuriousRestoredEvent
-// pins the handler half of the #3353 bug: a committed-but-unfinished restore that
-// the manager's own marker says is NOT restored must land in the RPC envelope
-// (ErrorCodeMutationCommitted) WITHOUT publishing session.restored on the events
-// plane — that event means the synchronous restore call completed, which it did
-// not. Mirrors the kill analog's events-plane assertion shape in
+// TestControlRestoreSession_RebuiltRecoverFailure_FailsWithoutRestoredEvent
+// pins the handler half of #3353 as #8073 R1 refines it. A restore whose
+// recovery rebuilt the worktree and then failed did NOT restore the session.
+// The handler must fail it rather than answer ok:true in the envelope, which
+// the CLI printed as ok with exit 0 for a row still Lost. It must also publish
+// no session.restored, which means the synchronous restore call completed.
+// What landed is in the error's text. Mirrors the kill analog's events-plane
+// assertion shape in
 // TestControlKillSession_CommittedTeardownFailure_FillsEnvelopeWithoutKilledEvent.
-func TestControlRestoreSession_CommittedRecoverFailure_PublishesSpuriousRestoredEvent(t *testing.T) {
-	const title = "committed-restore"
+func TestControlRestoreSession_RebuiltRecoverFailure_FailsWithoutRestoredEvent(t *testing.T) {
+	const title = "rebuilt-restore"
 	backend := &recoverFakeBackend{FakeBackend: session.NewFakeBackend()}
 	backend.failWith = restoredRebuildErr(title)
 	manager, repoID := registerLostRecoverBackend(t, title, backend)
@@ -60,17 +62,21 @@ func TestControlRestoreSession_CommittedRecoverFailure_PublishesSpuriousRestored
 
 	_, ch := manager.events.subscribe()
 	var resp RestoreSessionResponse
-	if err := cs.RestoreSession(RestoreSessionRequest{Title: title, RepoID: repoID}, &resp); err != nil {
-		t.Fatalf("a committed restore must land in the envelope, not be returned as an rpc error: %v", err)
+	err := cs.RestoreSession(RestoreSessionRequest{Title: title, RepoID: repoID}, &resp)
+	if err == nil {
+		t.Fatal("a restore whose recovery did not land must fail, not answer in the envelope")
 	}
-	if !resp.OK {
-		t.Fatal("resp.OK = false, want true: the mutation committed")
+	if resp.OK {
+		t.Fatal("resp.OK = true for a session that is still Lost")
 	}
-	if resp.MutationOutcome.Code != apiproto.ErrorCodeMutationCommitted {
-		t.Fatalf("resp code = %q, want %q", resp.MutationOutcome.Code, apiproto.ErrorCodeMutationCommitted)
+	if resp.MutationOutcome.Code != "" {
+		t.Fatalf("resp code = %q, want empty: a committed code reads as ok", resp.MutationOutcome.Code)
 	}
-	if !strings.Contains(resp.MutationOutcome.Warning, "retry the restore") {
-		t.Fatalf("the warning must tell the caller the session is NOT restored and to retry, got %q", resp.MutationOutcome.Warning)
+	if isMutationCommitted(err) {
+		t.Fatalf("the handler's error carries the committed marker, which a transport reads as ok: %v", err)
+	}
+	if !strings.Contains(err.Error(), "retry the restore") {
+		t.Fatalf("the error must tell the caller the session is NOT restored and to retry, got %q", err.Error())
 	}
 
 	// publish is synchronous, so anything the handler emitted is already queued.
@@ -78,7 +84,7 @@ func TestControlRestoreSession_CommittedRecoverFailure_PublishesSpuriousRestored
 		select {
 		case ev := <-ch:
 			if ev.Type == agentproto.EventSessionRestored {
-				t.Fatal("the handler published session.restored for a committed-but-unfinished restore: the manager's own marker says the session is NOT restored and the caller must retry, and a successful retry would publish a second restored event for one logical restore — the same duplicate the kill handler's gate exists to prevent")
+				t.Fatal("the handler published session.restored for a restore that did not land: the caller must retry, and a successful retry would publish a second restored event for one logical restore — the same duplicate the kill handler's gate exists to prevent")
 			}
 		default:
 			return
@@ -86,10 +92,10 @@ func TestControlRestoreSession_CommittedRecoverFailure_PublishesSpuriousRestored
 	}
 }
 
-// failOnceRecoverBackend models the committed-but-unfinished retry contract: its
-// first Recover returns the configured (rebuilt-workspace) failure that produces
-// the committed marker, and every subsequent Recover succeeds — the recovery the
-// marker directs the caller to retry into.
+// failOnceRecoverBackend models the rebuilt-but-unfinished retry contract: its
+// first Recover returns the configured (rebuilt-workspace) failure, and every
+// subsequent Recover succeeds — the recovery the failure directs the caller to
+// retry into.
 type failOnceRecoverBackend struct {
 	*recoverFakeBackend
 	failed atomic.Bool
@@ -111,14 +117,13 @@ func (b *failOnceRecoverBackend) Recover(inst *session.Instance) error {
 	return b.recoverFakeBackend.Recover(inst)
 }
 
-// TestControlRestoreSession_CommittedThenSucceed_PublishesDuplicateRestoredEvent
-// pins the duplicate half of the #3353 bug: when a caller follows the committed
-// marker's advice and retries through the handler, the retry succeeds and — with
-// the unconditional publish — emits a SECOND session.restored for one logical
-// restore. Under the fix the committed-but-unfinished first attempt must not
-// publish, and only the successful retry should — exactly one restored event.
-func TestControlRestoreSession_CommittedThenSucceed_PublishesDuplicateRestoredEvent(t *testing.T) {
-	const title = "committed-then-succeed"
+// TestControlRestoreSession_RebuiltThenSucceed_PublishesOneRestoredEvent pins
+// the duplicate half of #3353: when a caller follows the failure's advice and
+// retries through the handler, the retry succeeds and publishes the one
+// session.restored for one logical restore. The failed first attempt publishes
+// none, and reports failure rather than a committed success (#8073 R1).
+func TestControlRestoreSession_RebuiltThenSucceed_PublishesOneRestoredEvent(t *testing.T) {
+	const title = "rebuilt-then-succeed"
 	backend := &failOnceRecoverBackend{
 		recoverFakeBackend: &recoverFakeBackend{
 			FakeBackend: session.NewFakeBackend(),
@@ -130,19 +135,19 @@ func TestControlRestoreSession_CommittedThenSucceed_PublishesDuplicateRestoredEv
 
 	_, ch := manager.events.subscribe()
 
-	// First handler call: committed-but-unfinished (the marker says retry).
+	// First handler call: the recovery rebuilt and then failed (the error says retry).
 	var first RestoreSessionResponse
-	if err := cs.RestoreSession(RestoreSessionRequest{Title: title, RepoID: repoID}, &first); err != nil {
-		t.Fatalf("a committed restore must land in the envelope, not be returned as an rpc error: %v", err)
+	if err := cs.RestoreSession(RestoreSessionRequest{Title: title, RepoID: repoID}, &first); err == nil {
+		t.Fatal("a restore whose recovery did not land must fail, not answer in the envelope")
 	}
-	if first.MutationOutcome.Code != apiproto.ErrorCodeMutationCommitted {
-		t.Fatalf("first resp code = %q, want %q", first.MutationOutcome.Code, apiproto.ErrorCodeMutationCommitted)
+	if first.OK || first.MutationOutcome.Code != "" {
+		t.Fatalf("first resp = ok %v code %q, want a failure with no committed code", first.OK, first.MutationOutcome.Code)
 	}
 
-	// Retry through the handler, exactly as the marker directs: this one succeeds.
+	// Retry through the handler, exactly as the error directs: this one succeeds.
 	var retry RestoreSessionResponse
 	if err := cs.RestoreSession(RestoreSessionRequest{Title: title, RepoID: repoID}, &retry); err != nil {
-		t.Fatalf("the retry a committed marker directs must complete the restore, not return an rpc error: %v", err)
+		t.Fatalf("the retry the failure directs must complete the restore, not return an rpc error: %v", err)
 	}
 	if !retry.OK {
 		t.Fatal("retry resp.OK = false, want true: the restore completed")
@@ -151,8 +156,8 @@ func TestControlRestoreSession_CommittedThenSucceed_PublishesDuplicateRestoredEv
 		t.Fatalf("retry resp code = %q, want empty: the retry succeeded cleanly", retry.MutationOutcome.Code)
 	}
 
-	// Count restored events for the one logical restore: the spurious first-attempt
-	// publish must be gone, leaving exactly the successful retry's single event.
+	// Count restored events for the one logical restore: the failed first
+	// attempt must publish none, leaving exactly the successful retry's event.
 	restored := 0
 	for {
 		select {
@@ -162,7 +167,7 @@ func TestControlRestoreSession_CommittedThenSucceed_PublishesDuplicateRestoredEv
 			}
 		default:
 			if restored != 1 {
-				t.Fatalf("one logical user restore produced %d session.restored events, want 1: the committed-but-unfinished first attempt must not publish, only the successful retry should", restored)
+				t.Fatalf("one logical user restore produced %d session.restored events, want 1: the failed first attempt must not publish, only the successful retry should", restored)
 			}
 			return
 		}

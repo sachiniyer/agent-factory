@@ -258,9 +258,9 @@ func TestResumeFromLimit_PersistsRespawnMutationsWhenSendPromptFails(t *testing.
 // branch af itself recreated — an orphaned branch (#1532/#1841/#2883).
 //
 // The fix persists the instance on the respawn-failure return (a settlement, per
-// #2883) and classifies a post-rebuild failure as mutation-committed (the way
-// restore.go does with *session.RecoverRebuiltWorkspaceError), so a caller does
-// not treat an already-committed rebuild as an untouched, freely retryable one.
+// #2883) and classifies a post-rebuild failure (*session.RecoverRebuiltWorkspaceError)
+// as mutation-committed with resumeNotPerformed, so a caller does not treat an
+// already-committed rebuild as an untouched, freely retryable one.
 func TestResumeFromLimit_PersistsRespawnMutationsWhenRespawnFails(t *testing.T) {
 	manager, repoID, repoPath := newStatusTestManager(t)
 

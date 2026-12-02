@@ -746,19 +746,13 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 			// does for the manual restore path (#3236). The git side lives on
 			// disk regardless of the record write; a raw error reading as
 			// failed-nothing-committed about a mutation that landed would
-			// mislead a retry. Use failure-specific wording: when the persist
-			// itself failed the on-disk row is still stale until a retry, so the
-			// message must not claim the rebuilt state is recorded.
+			// mislead a retry. recoveryCommitDetail words it: no "recorded" for a
+			// failed persist, and no rebuild claimed for an attempt that stopped
+			// at a teardown an earlier rebuild left owed (#8073 R1).
 			var rebuilt *session.RecoverRebuiltWorkspaceError
 			if errors.As(rerr, &rebuilt) {
-				failure := fmt.Errorf(
-					"re-spawn for %q failed after recovery rebuilt its worktree at %s; the rebuilt state is recorded — retry the resume: %w",
-					requestedTitle, instance.GetWorktreePath(), rerr)
-				if persistErr != nil {
-					failure = fmt.Errorf(
-						"re-spawn for %q failed after recovery rebuilt its worktree at %s, and the rebuilt state could not be written to disk (%v) — retry the resume once the cause clears: %w",
-						requestedTitle, instance.GetWorktreePath(), persistErr, rerr)
-				}
+				failure := fmt.Errorf("re-spawn for %q failed: %s — retry the resume: %w",
+					requestedTitle, recoveryCommitDetail(instance, persistErr), rerr)
 				return resumeNotPerformed, conversation, &mutationCommittedError{err: failure}
 			}
 			return resumeNotPerformed, conversation, fmt.Errorf("failed to re-spawn agent for %q: %w", requestedTitle, rerr)
