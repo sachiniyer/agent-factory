@@ -55,11 +55,13 @@ func ConfigureDaemonServer(home string) func() {
 	daemonServerConfigMu.Lock()
 	previous := daemonServerHome
 	resetNoStartProbeCache()
+	resetScopeOOMPolicyVerdict()
 	daemonServerHome = home
 	daemonServerConfigMu.Unlock()
 	return func() {
 		daemonServerConfigMu.Lock()
 		resetNoStartProbeCache()
+		resetScopeOOMPolicyVerdict()
 		daemonServerHome = previous
 		daemonServerConfigMu.Unlock()
 	}
@@ -147,6 +149,25 @@ func ensureDedicatedServer(home string) error {
 	} else if err := writer.Close(); err != nil {
 		return fmt.Errorf("prepare bounded tmux server log: %w", err)
 	}
+	err := launchDedicatedServer(home, logPath)
+	var rejected *scopeOOMPolicyRejectedError
+	if errors.As(err, &rejected) {
+		// systemd refused the OOMPolicy property, not the launch (#8111). An
+		// older systemd must still get its dedicated server rather than fall
+		// back silently to per-session scopes, so warn once, latch the
+		// refusal, and launch again under a fresh unit without the property.
+		noteScopeOOMPolicyRejected(rejected.detail)
+		err = launchDedicatedServer(home, logPath)
+	}
+	return err
+}
+
+// launchDedicatedServer makes one launch attempt under a fresh unit and waits
+// for its readiness barrier. An attempt systemd refused over OOMPolicy= alone
+// returns *scopeOOMPolicyRejectedError, and only while the socket is
+// definitively absent: a launch over a socket that might still answer is
+// never repeated (#7557).
+func launchDedicatedServer(home, logPath string) error {
 	launchLog, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return fmt.Errorf("open tmux server launch log: %w", err)
@@ -154,6 +175,12 @@ func ensureDedicatedServer(home string) error {
 	if err := launchLog.Chmod(0o600); err != nil {
 		_ = launchLog.Close()
 		return fmt.Errorf("secure tmux server launch log: %w", err)
+	}
+	// Where this attempt's own output begins in the log, so a refusal can be
+	// read back without mistaking an earlier attempt's lines for this one's.
+	launchOffset := int64(-1)
+	if info, err := launchLog.Stat(); err == nil {
+		launchOffset = info.Size()
 	}
 	// A fresh unit name per launch, never the deterministic one (#6180). A scope
 	// stays loaded for as long as ANY process remains in its cgroup, so after the
@@ -199,7 +226,8 @@ func ensureDedicatedServer(home string) error {
 		case launchErr := <-done:
 			done = nil
 			launcherExited = true
-			if probeDedicatedServer() == dedicatedServerPresent {
+			verdict := probeDedicatedServer()
+			if verdict == dedicatedServerPresent {
 				// A concurrent AF home may have won the same socket after this
 				// launcher failed — and once `done` delivers, the answering
 				// server is provably not the tmux -D this scope ran. Prefer the
@@ -210,6 +238,11 @@ func ensureDedicatedServer(home string) error {
 				return nil
 			}
 			if launchErr != nil {
+				if verdict == dedicatedServerAbsent {
+					if detail, ok := launcherRejectedOOMPolicy(logPath, launchOffset); ok {
+						return &scopeOOMPolicyRejectedError{detail: detail, launchErr: launchErr}
+					}
+				}
 				return fmt.Errorf("dedicated tmux server scope exited before readiness: %w", launchErr)
 			}
 		case <-ticker.C:
@@ -369,8 +402,13 @@ func dedicatedServerScopeCommand(logPath, unit string) *exec.Cmd {
 		"--user", "--scope", "--quiet", "--collect",
 		"--unit=" + unit,
 		"--property=KillMode=control-group",
-		"--", executable, dedicatedServerExecMarker,
 	}
+	// OOMPolicy=continue unless this daemon already learned that systemd
+	// refuses it on a scope (#8111): then the server launches without it.
+	if scopeOOMPolicyAccepted() {
+		args = append(args, dedicatedServerOOMPolicyProperty)
+	}
+	args = append(args, "--", executable, dedicatedServerExecMarker)
 	cmd := exec.Command("systemd-run", args...)
 	// Match the old first-session launch's credential boundary: a new tmux
 	// server must not snapshot the daemon's ambient secrets into its global
@@ -486,7 +524,9 @@ func runDedicatedServer() error {
 	// this wrapper died, and a read that did not answer proves nothing either
 	// way — a non-definitive exit never writes the marker (#7557).
 	if probeDedicatedServer() == dedicatedServerAbsent {
-		recordServerDeath(filepath.Dir(logPath), unit, started, err)
+		if death := recordServerDeath(filepath.Dir(logPath), unit, started, err); death.OOMKills > 0 {
+			_, _ = fmt.Fprintf(writer, "%s af: %s\n", time.Now().Format(time.RFC3339), death.Describe())
+		}
 	}
 	if err != nil {
 		_, _ = fmt.Fprintf(writer, "%s af tmux server exited: %v\n", time.Now().Format(time.RFC3339), err)
@@ -497,10 +537,19 @@ func runDedicatedServer() error {
 }
 
 // recordServerDeath leaves the marker #5429 asked for: what this wrapper saw when
-// tmux ended. The cause of a signal's sender is not knowable here; the exit code
-// or signal, the uptime and the unit narrow it, and the server log carries the
-// rest.
-func recordServerDeath(home, unit string, started time.Time, runErr error) {
+// tmux ended. Who sent a signal is not knowable here, with one exception the
+// kernel does record: an OOM kill (#8111). The scope's memory.events counts
+// those, so a tmux that died of SIGKILL while its scope counted one is
+// recorded as ServerDeathCauseOOMKill. The count alone is not enough: under
+// OOMPolicy=continue a stray pane process in the scope can be OOM-killed while
+// the server lives on, and a later unrelated death must not inherit it. For
+// everything else the exit code or signal, the uptime and the unit narrow it,
+// and the server log carries the rest.
+//
+// This record needs the wrapper alive after tmux, which OOMPolicy=continue
+// provides. Where systemd refused the property, an OOM kill stops the whole
+// scope, wrapper included, and no record is written.
+func recordServerDeath(home, unit string, started time.Time, runErr error) ServerDeath {
 	death := ServerDeath{
 		At:            time.Now(),
 		Unit:          unit,
@@ -518,7 +567,14 @@ func recordServerDeath(home, unit string, started time.Time, runErr error) {
 			}
 		}
 	}
+	if kills, ok := scopeOOMKills(unit); ok {
+		death.OOMKills = kills
+		if kills > 0 && death.Signal == syscall.SIGKILL.String() {
+			death.Cause = ServerDeathCauseOOMKill
+		}
+	}
 	_ = writeJSONFile(filepath.Join(home, serverDeathFileName), death)
+	return death
 }
 
 func newTmuxServerCommandAfterEnsure(serverErr error, args ...string) (*exec.Cmd, bool) {

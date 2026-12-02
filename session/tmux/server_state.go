@@ -92,7 +92,21 @@ type ServerDeath struct {
 	Signal        string    `json:"signal,omitempty"`
 	Error         string    `json:"error,omitempty"`
 	UptimeSeconds float64   `json:"uptime_seconds"`
+	// OOMKills is how many processes the kernel OOM killer had killed inside
+	// the server's own systemd scope when tmux ended, read from the scope
+	// cgroup's memory.events (#8111). The scope is new for each launch, so the
+	// count covers this server's life. Zero when there were none or the count
+	// could not be read.
+	OOMKills int `json:"oom_kills,omitempty"`
+	// Cause names what ended the server when the wrapper could attribute it.
+	// Today that is only ServerDeathCauseOOMKill; empty means not attributed.
+	Cause string `json:"cause,omitempty"`
 }
+
+// ServerDeathCauseOOMKill is the cause recorded when tmux died of SIGKILL while
+// its scope counted an OOM kill (#8111). It is systemd's own name for the
+// result, so the record and the journal say the same thing.
+const ServerDeathCauseOOMKill = "oom-kill"
 
 // Describe is the one-line form used in logs and `af doctor`.
 func (d ServerDeath) Describe() string {
@@ -100,8 +114,22 @@ func (d ServerDeath) Describe() string {
 	if d.Signal != "" {
 		how = "signal " + d.Signal
 	}
-	return fmt.Sprintf("the dedicated tmux server ended at %s with %s after %s",
+	desc := fmt.Sprintf("the dedicated tmux server ended at %s with %s after %s",
 		d.At.Format(time.RFC3339), how, (time.Duration(d.UptimeSeconds) * time.Second).String())
+	switch {
+	case d.Cause == ServerDeathCauseOOMKill:
+		return desc + " — the kernel OOM killer ended it (" + oomKillCount(d.OOMKills) + " in its scope)"
+	case d.OOMKills > 0:
+		return desc + " — " + oomKillCount(d.OOMKills) + " in its scope while it ran"
+	}
+	return desc
+}
+
+func oomKillCount(n int) string {
+	if n == 1 {
+		return "1 OOM kill"
+	}
+	return fmt.Sprintf("%d OOM kills", n)
 }
 
 // DefaultSocketPath is the socket a bare `tmux` run by this process resolves
