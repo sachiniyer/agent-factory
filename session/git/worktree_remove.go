@@ -222,13 +222,13 @@ func RemoveWorktreeDir(repoRoot, worktreePath string) (bool, error) {
 	}
 
 	// Prune stale metadata so a subsequent `git branch -D` for this session's
-	// branch isn't blocked by a lingering worktree registration.
-	// Bounded like the remove above: prune walks the same admin files a stalled
-	// mount can block on. Best-effort either way — the VERIFY below is what decides
-	// the outcome, and it does not trust prune's exit code.
-	if _, err := runBoundedWorktreeGit(repoRoot, true, "worktree", "prune"); err != nil {
-		log.ErrorLog.Printf("failed to prune worktrees for %s: %v", repoRoot, err)
-	}
+	// branch isn't blocked by a lingering worktree registration. The prune is
+	// GUARDED (#8142 C1): it is repo-wide, so it must not run while any
+	// registration's state is unknown — git reads an uninspectable gitdir
+	// target as gone and drops a LIVE registration. Best-effort either way —
+	// the VERIFY below is what decides the outcome, and it does not trust
+	// prune's exit code.
+	pruneWorktreeRegistrations(repoRoot)
 
 	// VERIFY. prune's exit 0 means "I ran", not "the metadata is gone": it
 	// silently declines to prune a locked worktree. Ask git what it actually
@@ -246,6 +246,53 @@ func RemoveWorktreeDir(repoRoot, worktreePath string) (bool, error) {
 		return removed, worktreeStillRegisteredError(repoRoot, worktreePath, nil)
 	}
 	return removed, nil
+}
+
+// pruneWorktreeRegistrations runs the repo-wide `git worktree prune` for
+// RemoveWorktreeDir — but only when every registration's state is provably
+// settled.
+//
+// prune decides a worktree is gone by checking the gitdir target its admin
+// leaf names (<path>/.git). An answer that proves neither presence nor
+// absence — EACCES on an unreadable parent, EIO, or a stall past the
+// deadline — reads to git as GONE, so the repo-wide prune drops a LIVE
+// registration it cannot inspect (an unreadable worktree parent drops a live
+// one), and the reset's branch pass would then free its branch — the
+// half-applied state every refusal above exists to prevent (#8142 C1). A
+// registration whose target cannot be inspected is the same unknown the
+// refusal arms produce for the removal's own target, so it disarms the prune
+// the same way: skip the whole pass, and the verify below fails closed on
+// the surviving registration. That holds whichever order a reset visits
+// sibling worktrees in — every call re-proves the repo at prune time — and
+// it covers registrations no session record names, which the same prune
+// would drop identically.
+//
+// The prune is authorized only by a listing git could read AND in which every
+// entry's gitdir target answered — present, or genuinely absent
+// (ENOENT/ENOTDIR, the stale registrations the prune exists to drop). A
+// failed list or parse is "could not ask", not "everything settled", and
+// skips the same way.
+func pruneWorktreeRegistrations(repoRoot string) {
+	out, err := runBoundedWorktreeGit(repoRoot, false, "worktree", "list", "--porcelain", "-z")
+	if err != nil {
+		log.ErrorLog.Printf("skipping worktree prune for %s: could not list its worktrees: %v", repoRoot, err)
+		return
+	}
+	bindings, parseErr := parseWorktreeBranchBindings(string(out))
+	if parseErr != nil {
+		log.ErrorLog.Printf("skipping worktree prune for %s: could not read its worktree list: %v", repoRoot, parseErr)
+		return
+	}
+	for _, b := range bindings {
+		if _, statErr := BoundedStat(filepath.Join(b.Path, ".git")); statErr != nil && !pathutil.IsAbsent(statErr) {
+			log.ErrorLog.Printf("skipping worktree prune for %s: the gitdir target of registered worktree %s "+
+				"could not be inspected (%v), so no prune may drop its registration", repoRoot, b.Path, statErr)
+			return
+		}
+	}
+	if _, err := runBoundedWorktreeGit(repoRoot, true, "worktree", "prune"); err != nil {
+		log.ErrorLog.Printf("failed to prune worktrees for %s: %v", repoRoot, err)
+	}
 }
 
 // classifyRemoveAllFailure reports a failed os.RemoveAll of a worktree directory to
