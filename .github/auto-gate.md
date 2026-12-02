@@ -955,7 +955,14 @@ some instant has been read, every event up to that instant is known — which
 lets a stopped run advance `k` to just below the oldest PR it left unread
 (capped at `now - 24h`, and only when its listing finished). A long backlog
 therefore drains in bounded runs with a pool that never holds more than the PRs
-straddling the checkpoint. A stopped run that settles finals its record does not
+straddling the checkpoint. `k` moves only over a listing that is a consistent
+snapshot. The listing pages over `sort=updated` by offset, so a PR updated while
+it runs jumps from a page not yet served to page 1 and is never seen, and `k`
+would then settle over its history for good (#8068's W6, made permanent). That
+jump serves the PR at the edge of the last page served a second time, so a
+listing that serves no PR twice is a snapshot. A run whose listing repeats a PR
+lists again, and if every attempt repeats, it reads its work, settles nothing,
+and records itself incomplete. A stopped run that settles finals its record does not
 render carries them in `scan.finals`, against `scan.kc`, the checkpoint its
 rendered episodes were folded to, and keeps each settled merged PR's inputs as a
 stub until a complete run renders the count. A classifier change

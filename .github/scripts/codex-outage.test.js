@@ -794,6 +794,116 @@ test('#8138: a stopped run that settles a merged PR keeps its count on older his
   }
 });
 
+test('#8138: a PR updated between listing pages is read by this run or the next, never settled over', async () => {
+  // Captain Claude's S1: offset paging over sort=updated is not a snapshot.
+  // PR X sits on page 2, never read; it is updated after page 1 is served, so
+  // it jumps to page 1 and page 2 no longer holds it — the listing skips it
+  // and serves the PR at the page boundary twice instead. X's old notice opens
+  // an episode, so a checkpoint that settles over X's history without reading
+  // it loses that episode for good. In the busy case every listing the first
+  // run makes skips X: before each new listing, a hundred other PRs are
+  // updated, pushing X back to page 2, and X moves again before page 2 is
+  // served — so no listing of that run ever serves X.
+  const iso = ms => new Date(ms).toISOString();
+  const base = Date.parse('2026-09-06T00:00:00.000Z');
+  for (const busy of [false, true]) {
+    const pulls = Array.from({ length: 150 }, (_, i) => {
+      const created = base + i * 3600e3;
+      return { number: i + 1, created_at: iso(created), updated_at: iso(created + 30 * 60e3), merged_at: null,
+        head: { sha: head }, artifacts: [{ ...verdict(0), created_at: iso(created + 10 * 60e3),
+          html_url: `https://example.com/${i + 1}/verdict` }] };
+    });
+    const x = pulls[10];
+    const notice = iso(Date.parse(x.created_at) + 20 * 60e3);
+    x.artifacts.push(comment(0, limits[0], { created_at: notice, html_url: 'https://example.com/x/notice' }));
+    const others = pulls.filter(pull => pull !== x).slice(0, 100);
+    let clock = base + 175 * 3600e3;
+    let run = 0;
+    let moves = 0;
+    let listings = 0;
+    let stamp = 0;
+    let record = { id: 42, user: { login: 'sachiniyer' }, body: render([], '2026-09-04T00:00:00.000Z') };
+    const reads = new Map();
+    const api = async (route, options = {}) => {
+      if (options.method) { record = { ...record, body: options.body }; return record; }
+      if (route.includes('/issues/3932/comments')) return [record];
+      if (route.includes('/pulls?')) {
+        const page = Number(/[?&]page=(\d+)/.exec(route)[1]);
+        if (run === 1 && busy && page === 1 && listings++ > 0) {
+          stamp += 60e3;
+          for (const pull of others) pull.updated_at = iso(clock + stamp);
+        }
+        if (run === 1 && page === 2 && (busy || moves === 0)) {
+          // Between page fetches, someone comments on X.
+          moves += 1;
+          stamp += 60e3;
+          x.updated_at = iso(clock + stamp);
+          x.artifacts.push(comment(0, 'thanks', { created_at: x.updated_at, user: { login: 'someone' } }));
+        }
+        return [...pulls].sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))
+          .slice((page - 1) * 100, page * 100).map(({ artifacts, ...pull }) => ({ ...pull }));
+      }
+      const match = /\/issues\/(\d+)\/comments/.exec(route);
+      if (!match) return [];
+      reads.set(Number(match[1]), (reads.get(Number(match[1])) || 0) + 1);
+      return pulls[Number(match[1]) - 1].artifacts;
+    };
+    let state;
+    for (run = 1; run <= 2; run++) {
+      await sweep(api, 'owner/repo', iso(clock), { scanBudget: 100000 });
+      state = readRecord(record);
+      assert.ok(moves > 0, 'the fixture moved X mid-listing');
+      assert.ok(Date.parse(state.scan.k) < Date.parse(notice) || reads.has(x.number),
+        `${busy ? 'busy, ' : ''}run ${run}: the checkpoint (${state.scan.k}) passed X's notice without reading X`);
+      if (busy && run === 1) {
+        assert.ok(!reads.has(x.number), 'the busy fixture kept X out of every listing of run 1');
+        assert.ok(state.incomplete, 'a run whose listings all shifted does not claim complete');
+      }
+      clock += 3600e3;
+    }
+    assert.ok(!state.incomplete, `${busy ? 'busy: ' : ''}the next run lists a snapshot and completes`);
+    assert.ok(state.episodes.some(episode => episode.start === notice), "X's notice opens its episode");
+    assert.deepEqual(state.episodes, aggregate(pulls, iso(clock - 3600e3)));
+  }
+});
+
+test('#8138: a legacy record keeps the start of an episode still open across its recompute window', async () => {
+  // Captain Claude's S2: a record from before the checkpoint starts it 24h
+  // below observedAt — lowered to just before any episode still open there.
+  // Without that lowering, the notice that opened the episode sits below the
+  // checkpoint, its PR is never listed, and the rebuilt episode starts at the
+  // next notice instead.
+  const pulls = [
+    { number: 1, created_at: t(1), updated_at: t(2), merged_at: null, head: { sha: head },
+      artifacts: [comment(2, limits[0])] },
+    { number: 2, created_at: tomorrow(2), updated_at: tomorrow(3), merged_at: null, head: { sha: head },
+      artifacts: [comment(0, limits[1], { created_at: tomorrow(3), html_url: 'https://example.com/2/notice' })] },
+    { number: 3, created_at: tomorrow(9), updated_at: tomorrow(10), merged_at: null, head: { sha: head },
+      artifacts: [{ ...verdict(0), created_at: tomorrow(10), html_url: 'https://example.com/3/verdict' }] },
+  ];
+  const observedAt = tomorrow(12);
+  const legacy = aggregate(pulls, observedAt);
+  assert.deepEqual(legacy.map(e => [e.start, e.end]), [[t(2), tomorrow(10)]],
+    'the episode opens below observedAt - 24h and closes above it');
+  let record = { id: 42, user: { login: 'sachiniyer' }, body: render(legacy, observedAt) };
+  assert.equal(readRecord(record).scan, undefined, 'the record predates the checkpoint');
+  const api = async (route, options = {}) => {
+    if (options.method) { record = { ...record, body: options.body }; return record; }
+    if (route.includes('/issues/3932/comments')) return [record];
+    if (route.includes('/pulls?')) {
+      return [...pulls].sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))
+        .map(({ artifacts, ...pull }) => ({ ...pull }));
+    }
+    const match = /\/issues\/(\d+)\/comments/.exec(route);
+    return match ? pulls[Number(match[1]) - 1].artifacts : [];
+  };
+  await sweep(api, 'owner/repo', tomorrow(13));
+  const state = readRecord(record);
+  assert.ok(!state.incomplete);
+  assert.equal(state.episodes[0].start, t(2), 'the episode keeps its original start');
+  assert.deepEqual(state.episodes, aggregate(pulls, tomorrow(13)));
+});
+
 // A seeded PRNG keeps the differential test below reproducible.
 function mulberry32(seed) {
   return () => {

@@ -415,6 +415,16 @@ const SWEEP_SCAN_CALL_BUDGET = 500;
 // halves down to its floor, an hour, which stays below `now` so a read racing
 // a just-created artifact cannot settle past an event it never saw.
 const POOL_MAX_CHARS = 30000;
+// The listing pages over sort=updated by offset, so it is not a snapshot: a PR
+// updated while it runs jumps from a page not yet served to page 1, and the
+// listing never sees it — a skip the checkpoint would then settle over for
+// good (#8068's W6, made permanent). The jump pushes every PR between the two
+// positions down one place, so the PR at the edge of the last page served is
+// served again at the top of the next: a listing that serves no PR twice is a
+// consistent snapshot. One that does is listed again, the PRs from every
+// attempt kept, and a run whose listings all shifted reads its work but
+// settles nothing and records itself incomplete — the next run lists afresh.
+const LISTING_ATTEMPTS = 2;
 const RECOMPUTE_WINDOWS_MS = [24, 12, 6, 3, 1].map(hours => hours * 60 * 60 * 1000);
 // Bump when codexEvidence's classification changes: the pool stores folded
 // events, not raw artifacts, so a new classifier cannot re-derive them — a
@@ -655,20 +665,28 @@ async function sweep(api, repo, now = new Date().toISOString(), { scanBudget = S
   // The PRs this run had to read, oldest first — null until the listing is
   // whole, since only a whole listing names every PR still unread.
   let work = null;
+  // Whether a listing came out a consistent snapshot; nothing settles until one
+  // has (see LISTING_ATTEMPTS).
+  let consistent = false;
   try {
     // Updated ordering includes old PRs receiving late reviews. The listing
-    // stops at the checkpoint, never at GitHub's 1000-item search cap; a PR
-    // shifting pages mid-listing can appear twice, and the later read wins.
+    // stops at the checkpoint, never at GitHub's 1000-item search cap.
     const candidates = new Map();
-    for (let page = 1; ; page++) {
-      const batch = await scanApi(`${root}/pulls?state=all&sort=updated&direction=desc&per_page=100&page=${page}`, { singlePage: true });
-      let exhausted = false;
-      for (const pull of batch) {
-        if (time(pull.updated_at) <= time(k)) { exhausted = true; break; }
-        const seen = candidates.get(pull.number);
-        if (!seen || time(pull.updated_at) > time(seen.updated_at)) candidates.set(pull.number, pull);
+    for (let attempt = 1; attempt <= LISTING_ATTEMPTS && !consistent; attempt++) {
+      const served = new Set();
+      consistent = true;
+      for (let page = 1; ; page++) {
+        const batch = await scanApi(`${root}/pulls?state=all&sort=updated&direction=desc&per_page=100&page=${page}`, { singlePage: true });
+        let exhausted = false;
+        for (const pull of batch) {
+          if (time(pull.updated_at) <= time(k)) { exhausted = true; break; }
+          if (served.has(pull.number)) consistent = false;
+          served.add(pull.number);
+          const known = candidates.get(pull.number);
+          if (!known || time(pull.updated_at) > time(known.updated_at)) candidates.set(pull.number, pull);
+        }
+        if (exhausted || batch.length < 100) break;
       }
-      if (exhausted || batch.length < 100) break;
     }
     // A PR whose pooled stamp still matches has nothing new since its read.
     // The rest are read in creation order: every event on a PR is later than
@@ -708,6 +726,10 @@ async function sweep(api, repo, now = new Date().toISOString(), { scanBudget = S
         : null;
       pulls.push({ ...pull, artifacts, commitDates, headForcePushes, contentHead });
     }
+    if (!consistent) {
+      throw new Error(`the PR listing shifted under all ${LISTING_ATTEMPTS} attempts; ` +
+        'reads recorded, nothing settled until a listing holds still');
+    }
   } catch (error) {
     scanError = error;
   }
@@ -715,14 +737,16 @@ async function sweep(api, repo, now = new Date().toISOString(), { scanBudget = S
   // everything older than the recompute window is settled and the checkpoint
   // advances to it. A stopped run settles history only up to just before the
   // oldest PR it left unread — a never-read PR and an old PR whose stamp moved
-  // alike — and only when its listing was whole and every such PR has a
-  // creation time. Otherwise the checkpoint stays put and the run persists
-  // only its completed reads. If the pool left behind outgrows its cap, the
-  // window narrows until it fits (or reaches its floor, kept regardless).
+  // alike — and only when its listing was a whole, consistent snapshot and
+  // every such PR has a creation time. Otherwise the checkpoint stays put and
+  // the run persists only its completed reads. If the pool left behind
+  // outgrows its cap, the window narrows until it fits (or reaches its floor,
+  // kept regardless).
   const complete = !scanError;
   const read = new Set(pulls.map(pull => pull.number));
   const unread = (work || []).filter(pull => !read.has(pull.number));
-  const settledTo = complete ? Infinity
+  const settledTo = !consistent ? -Infinity
+    : complete ? Infinity
     : work && unread.every(pull => Number.isFinite(time(pull.created_at)))
       ? Math.min(...unread.map(pull => time(pull.created_at))) - 1
       : -Infinity;
