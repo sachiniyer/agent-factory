@@ -314,6 +314,53 @@ func TestDedicatedServerLatchesARefusalWhileTheSocketIsUnknown(t *testing.T) {
 	}
 }
 
+// TestDedicatedServerLatchesARefusalWhenARacerAnswers: systemd refuses
+// OOMPolicy, and by the time the launch reads the socket again a racer owns
+// it. The answering server is adopted, as it would be after any failed
+// launch, and nothing launches over it — but the refusal is still latched
+// and warned, because it is a fact about systemd whatever the socket says.
+func TestDedicatedServerLatchesARefusalWhenARacerAnswers(t *testing.T) {
+	testguard.IsolateTmux(t)
+	warnings := captureWarnings(t)
+	dir := t.TempDir()
+	refused := filepath.Join(dir, "refused")
+	// Definitively absent until the launcher has refused, and present after.
+	// The short delay is the cushion for the refusing launcher to be reaped
+	// before the answer is classified, so it is adopted rather than credited
+	// to the refused unit.
+	tmuxShimOnPath(t, "#!/bin/sh\n"+
+		"if [ \"$1\" = \"show-options\" ]; then\n"+
+		"  if [ ! -f \""+refused+"\" ]; then\n"+
+		"    printf '%s\\n' \"error connecting to /nonexistent (No such file or directory)\" >&2\n    exit 1\n  fi\n"+
+		"  sleep 0.1\n  echo on\n  exit 0\nfi\nexit 0\n")
+	argsLog := filepath.Join(dir, "systemd-run-argv")
+	shimDir := writeShim(t, "systemd-run", systemdRefusesOOMPolicyShim(argsLog, refused))
+	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	home := t.TempDir()
+	daemonServerTestEnv(t, home)
+
+	if err := EnsureDaemonServer(); err != nil {
+		t.Fatalf("a racer answering after a refused OOMPolicy was not adopted: %v", err)
+	}
+	if argvs := launchArgvs(t, argsLog); len(argvs) != 1 {
+		t.Fatalf("launch attempts = %q, want exactly one: nothing launches over an answering socket", argvs)
+	}
+	st, ok, err := ReadServerState(home)
+	if err != nil || !ok {
+		t.Fatalf("server state not recorded (ok=%v err=%v)", ok, err)
+	}
+	if st.Mode != ServerModeAdopted || st.Unit != "" {
+		t.Fatalf("server state = %+v, want the racer adopted with no owning unit", st)
+	}
+	if n := strings.Count(warnings.String(), oomPolicyWarningName); n != 1 {
+		t.Fatalf("warning %q logged %d times, want once even though a racer answered; log:\n%s",
+			oomPolicyWarningName, n, warnings.String())
+	}
+	if scopeOOMPolicyAccepted() {
+		t.Fatal("a refusal read back from the launcher was not latched because a racer answered")
+	}
+}
+
 // TestLauncherRejectedOOMPolicyReadsOnlyThisAttempt pins the offset: an
 // earlier attempt's refusal already in the log must not be read as this
 // attempt's.

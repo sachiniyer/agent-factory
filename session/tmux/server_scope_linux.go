@@ -213,9 +213,21 @@ func launchDedicatedServer(home, logPath string) error {
 	defer deadline.Stop()
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
-	// refused is this attempt's OOMPolicy refusal while the socket has not
-	// yet answered definitively; the relaunch waits for an absent read.
+	// refused is this attempt's OOMPolicy refusal, read back from the log as
+	// soon as the launcher exits, so it is latched and warned whatever the
+	// socket says next. The relaunch it asks for waits for an absent read.
 	var refused *scopeOOMPolicyRejectedError
+	launcherDone := func(launchErr error) {
+		done = nil
+		launcherExited = true
+		if launchErr == nil {
+			return
+		}
+		if detail, ok := launcherRejectedOOMPolicy(logPath, launchOffset); ok {
+			noteScopeOOMPolicyRejected(detail)
+			refused = &scopeOOMPolicyRejectedError{detail: detail, launchErr: launchErr}
+		}
+	}
 	for {
 		verdict := probeDedicatedServer()
 		if verdict == dedicatedServerPresent {
@@ -223,8 +235,8 @@ func launchDedicatedServer(home, logPath string) error {
 			// answered: `tmux -D` IS the server, and it is gone. Adopt the
 			// answerer rather than credit this scope's dead unit (#7557).
 			select {
-			case <-done:
-				launcherExited = true
+			case launchErr := <-done:
+				launcherDone(launchErr)
 			default:
 			}
 			if launcherExited {
@@ -239,8 +251,7 @@ func launchDedicatedServer(home, logPath string) error {
 		}
 		select {
 		case launchErr := <-done:
-			done = nil
-			launcherExited = true
+			launcherDone(launchErr)
 			exitVerdict := probeDedicatedServer()
 			if exitVerdict == dedicatedServerPresent {
 				// A concurrent AF home may have won the same socket after this
@@ -253,12 +264,9 @@ func launchDedicatedServer(home, logPath string) error {
 				return nil
 			}
 			if launchErr != nil {
-				detail, ok := launcherRejectedOOMPolicy(logPath, launchOffset)
-				if !ok {
+				if refused == nil {
 					return fmt.Errorf("dedicated tmux server scope exited before readiness: %w", launchErr)
 				}
-				noteScopeOOMPolicyRejected(detail)
-				refused = &scopeOOMPolicyRejectedError{detail: detail, launchErr: launchErr}
 				if exitVerdict == dedicatedServerAbsent {
 					return refused
 				}
