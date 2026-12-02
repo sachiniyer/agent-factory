@@ -231,7 +231,7 @@ type ResumeFromLimitResponse struct {
 // success worth logging. The manual-retry path exposes this same distinction
 // through ResumeFromLimitResponse.OK (outcome == resumePerformed).
 func (m *Manager) resumeFromLimitLockedWithAccount(repoID, key string, instance *session.Instance, requestedTitle string, swap *autoAccountSwap) (resumeFromLimitOutcome, session.HandoffConversation, error) {
-	return m.resumeFromLimitLockedOutcome(repoID, key, instance, requestedTitle, swap, false)
+	return m.resumeFromLimitLockedOutcome(repoID, key, instance, requestedTitle, swap, false, false)
 }
 
 // resumeFromLimitLockedOutcome performs the shared limit-resume action. The caller
@@ -250,7 +250,14 @@ func (m *Manager) resumeFromLimitLockedWithAccount(repoID, key string, instance 
 // admission's wait discipline: the explicit RPC uses probeLivenessForOperator and
 // a bounded wait; the poll-driven scheduler keeps the short poll budget and a
 // TryLock.
-func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *session.Instance, requestedTitle string, accountSwap *autoAccountSwap, operatorInitiated bool) (outcome resumeFromLimitOutcome, conversation session.HandoffConversation, resultErr error) {
+//
+// ownsClaim is set by the caller that took the per-session killsInFlight
+// admission itself via claimRestoreOperation (the pending-swap restore); every
+// other caller keeps the gate, since KillSession registers its claim under m.mu
+// before waiting for the op-lock this caller holds (manager_sessions.go:83-127),
+// so an accepted kill's intent reads set here even though the caller never
+// released the lock.
+func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *session.Instance, requestedTitle string, accountSwap *autoAccountSwap, operatorInitiated bool, ownsClaim bool) (outcome resumeFromLimitOutcome, conversation session.HandoffConversation, resultErr error) {
 	// Set by the respawn arm's settlement below and reported at the very end, so a
 	// failed durable write neither aborts the resume nor disappears from it.
 	var settleErr error
@@ -302,7 +309,11 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 	current := m.instances[key]
 	_, killing := m.killsInFlight[key]
 	m.mu.Unlock()
-	if killing || current != instance || instance.IsTearingDown() {
+	// An accepted KillSession registers killsInFlight under m.mu before waiting
+	// for this op-lock, so its intent reads set here even though the caller
+	// never released the lock. ownsClaim exempts only the pending-swap restore,
+	// whose caller took claimRestoreOperation before reaching this body.
+	if (!ownsClaim && killing) || current != instance || instance.IsTearingDown() {
 		return resumeNotPerformed, conversation, nil
 	}
 	if instance.UserKilled() || session.IsReservedTitle(instance.Title) {

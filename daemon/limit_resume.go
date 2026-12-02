@@ -169,5 +169,5 @@ func (m *Manager) resumeFromLimitOutcomeConversation(req ResumeFromLimitRequest)
 		return resumeNotPerformed, session.HandoffConversation{}, nil
 	}
 
-	return m.resumeFromLimitLockedOutcome(repoID, key, instance, title, committedAccountSwap(instance), true)
+	return m.resumeFromLimitLockedOutcome(repoID, key, instance, title, committedAccountSwap(instance), true, false)
 }
