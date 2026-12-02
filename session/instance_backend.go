@@ -90,6 +90,12 @@ func (i *Instance) CleanupFailedCreate(startErr error) error {
 	i.mu.RLock()
 	gw := i.gitWorktree
 	i.mu.RUnlock()
+	// Known residual (Refs #8110): Kill's Cleanup runs `git worktree remove -f`
+	// on the selected path with no branch match. Setup's gate removes only a
+	// registration it proved is this create's (#8082), but a foreign worktree
+	// moved onto the path after that gate, which fails Setup's `worktree add`,
+	// is force-removed here. A symlink planted there is refused by Cleanup's
+	// leaf-symlink probe.
 	killErr := i.Kill()
 	// Overwrite the verdict only when a worktree actually drove this kill.
 	// Both the local launch defer and the manager run this method for one

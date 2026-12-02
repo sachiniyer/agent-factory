@@ -128,7 +128,8 @@ func TestRebuildFreshFromRecordedBase_DurableArmPreventsCrashWindowOrphan(t *tes
 		return nil
 	})
 
-	occupyWorktreePath(t, worktreePath)
+	// After the rebuild's gate, which since #8082 refuses an occupant already there.
+	plantAfterSetupGateOnce(t, func() { occupyWorktreePath(t, worktreePath) })
 	rebuildErr := runBounded(t, 60*time.Second, "RebuildFreshFromRecordedBase", gw.RebuildFreshFromRecordedBase)
 	require.Error(t, rebuildErr, "the occupied destination must fail the add after the ref was created")
 	require.True(t, persistedBranchCreatedByUs,

@@ -233,7 +233,7 @@ func TestNewGitWorktree_StatErrorReturns(t *testing.T) {
 	require.NoError(t, config.SaveConfig(cfg))
 
 	// Plant a FILE where the "blocker" branch-prefix subdirectory would be, so
-	// os.Stat of the worktree path (worktrees/blocker/<title>) returns a non-ENOENT
+	// os.Lstat of the worktree path (worktrees/blocker/<title>) returns a non-ENOENT
 	// error (ENOTDIR). firstFreeWorktreePath must surface it as "cannot check
 	// worktree path", never hang or treat the path as free.
 	configDir, err := config.GetConfigDir()

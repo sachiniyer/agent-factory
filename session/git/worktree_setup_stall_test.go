@@ -111,6 +111,20 @@ func newStallFixture(t *testing.T, branch string) (gw *GitWorktree, repoRoot, wo
 	return gw, repoRoot, worktreePath, realGit
 }
 
+// registerOwnStaleWorktree registers a worktree on branch at path, so setup's
+// gate proves it this create's own and its `git worktree remove -f` runs. Since
+// #8082 that is the only setup state in which `remove -f` runs at all: a path
+// git registers nothing at gets no forced removal. With newBranch the branch
+// is created with it.
+func registerOwnStaleWorktree(t *testing.T, repoRoot, path, branch string, newBranch bool) {
+	t.Helper()
+	if newBranch {
+		runGit(t, repoRoot, "worktree", "add", "-b", branch, path)
+		return
+	}
+	runGit(t, repoRoot, "worktree", "add", path, branch)
+}
+
 // requireBoundedStallError asserts the error is the #3424 bounded failure and
 // that it is ACTIONABLE: a user staring at a spinner has to learn which path is
 // stuck and what stalled on it, not read back a bare context.DeadlineExceeded.
@@ -181,8 +195,14 @@ func branchExists(t *testing.T, realGit, repoRoot, branch string) bool {
 // stalled path and hung one line lower down. Asserting that nothing was
 // registered and no branch was created is what proves the abort, not just the
 // deadline.
+//
+// Since #8082 `remove -f` runs only on the create's own registration, so the
+// fixture registers one whose directory is already gone. The registration
+// and the branch it needs therefore survive the stalled removal.
 func TestSetup_StalledWorktreeRemoveFailsBoundedInsteadOfHanging(t *testing.T) {
 	gw, repoRoot, worktreePath, realGit := newStallFixture(t, "af-3424-new")
+	registerOwnStaleWorktree(t, repoRoot, worktreePath, "af-3424-new", true)
+	require.NoError(t, os.RemoveAll(worktreePath))
 	stallGitSubcommand(t, "remove", "-f")
 	shortenLocalTimeout(t, 200*time.Millisecond)
 
@@ -192,11 +212,11 @@ func TestSetup_StalledWorktreeRemoveFailsBoundedInsteadOfHanging(t *testing.T) {
 	assert.Less(t, time.Since(start), 20*time.Second,
 		"git must be killed at its deadline, not waited on until the fake git exits")
 
-	assert.False(t, worktreeRegistered(t, realGit, repoRoot, worktreePath),
-		"setup must abort before `worktree add`: a registration created over a path "+
-			"whose state af could not establish is exactly the half-made workspace #3233-#3237 forbid")
-	assert.False(t, branchExists(t, realGit, repoRoot, "af-3424-new"),
-		"no branch may be created for a session that never got a workspace")
+	assert.True(t, worktreeRegistered(t, realGit, repoRoot, worktreePath),
+		"the stalled removal was killed before it deregistered anything, and setup must abort "+
+			"there rather than walk on into `worktree add`")
+	assert.True(t, branchExists(t, realGit, repoRoot, "af-3424-new"),
+		"the create's branch must survive a stalled removal")
 	_, statErr := os.Stat(worktreePath)
 	assert.True(t, os.IsNotExist(statErr),
 		"setup must not leave a checkout behind at %s", worktreePath)
@@ -230,6 +250,7 @@ func TestSetupNewWorktree_StalledCleanupDoesNotDeleteTheLeftoverBranch(t *testin
 	gw, repoRoot, worktreePath, realGit := newStallFixture(t, "af-3424-leftover")
 	// A leftover branch carrying work nothing else references.
 	runGit(t, repoRoot, "branch", "af-3424-leftover")
+	registerOwnStaleWorktree(t, repoRoot, worktreePath, "af-3424-leftover", false)
 	unique := gitOut(t, realGit, repoRoot, "rev-parse", "af-3424-leftover")
 
 	stallGitSubcommand(t, "remove", "-f")
@@ -252,6 +273,7 @@ func TestSetupNewWorktree_StalledCleanupDoesNotDeleteTheLeftoverBranch(t *testin
 func TestSetup_StalledRemoveOnExistingBranchKeepsTheBranch(t *testing.T) {
 	gw, repoRoot, worktreePath, realGit := newStallFixture(t, "user/existing-work")
 	runGit(t, repoRoot, "branch", "user/existing-work")
+	registerOwnStaleWorktree(t, repoRoot, worktreePath, "user/existing-work", false)
 	head := gitOut(t, realGit, repoRoot, "rev-parse", "user/existing-work")
 
 	stallGitSubcommand(t, "remove", "-f")
@@ -263,7 +285,8 @@ func TestSetup_StalledRemoveOnExistingBranchKeepsTheBranch(t *testing.T) {
 	require.True(t, branchExists(t, realGit, repoRoot, "user/existing-work"),
 		"a reused branch is the user's work and must survive a failed create")
 	assert.Equal(t, head, gitOut(t, realGit, repoRoot, "rev-parse", "user/existing-work"))
-	assert.False(t, worktreeRegistered(t, realGit, repoRoot, worktreePath))
+	assert.True(t, worktreeRegistered(t, realGit, repoRoot, worktreePath),
+		"the stalled removal was killed before it deregistered anything")
 }
 
 // TestRebuildFreshFromRecordedBase_StalledRemoveFailsBounded covers the recovery
@@ -272,12 +295,18 @@ func TestSetup_StalledRemoveOnExistingBranchKeepsTheBranch(t *testing.T) {
 // behind it.
 func TestRebuildFreshFromRecordedBase_StalledRemoveFailsBounded(t *testing.T) {
 	gw, repoRoot, worktreePath, realGit := newStallFixture(t, "af-3424-rebuild")
+	// The fresh rebuild needs the branch absent, so the only registration it
+	// can reclaim is one whose ref was deleted after it was made: git still
+	// lists it on refs/heads/af-3424-rebuild, with a zero HEAD (#8082).
+	registerOwnStaleWorktree(t, repoRoot, worktreePath, "af-3424-rebuild", true)
+	runGit(t, repoRoot, "update-ref", "-d", "refs/heads/af-3424-rebuild")
 	stallGitSubcommand(t, "remove", "-f")
 	shortenLocalTimeout(t, 200*time.Millisecond)
 
 	err := runBounded(t, 30*time.Second, "RebuildFreshFromRecordedBase", gw.RebuildFreshFromRecordedBase)
 	requireBoundedStallError(t, err, worktreePath, "worktree remove -f")
-	assert.False(t, worktreeRegistered(t, realGit, repoRoot, worktreePath))
+	assert.True(t, worktreeRegistered(t, realGit, repoRoot, worktreePath),
+		"the stalled removal was killed before it deregistered anything")
 	assert.False(t, branchExists(t, realGit, repoRoot, "af-3424-rebuild"),
 		"a rebuild that could not clear the path must not create the branch either")
 }
@@ -288,7 +317,8 @@ func TestRebuildFreshFromRecordedBase_StalledRemoveFailsBounded(t *testing.T) {
 // process — the surviving child would keep holding the inherited capture pipe
 // (and, in production, keep hammering the stalled mount) for its full lifetime.
 func TestSetup_StalledCleanupKillsTheGitChild(t *testing.T) {
-	gw, _, worktreePath, _ := newStallFixture(t, "af-3424-orphan")
+	gw, repoRoot, worktreePath, _ := newStallFixture(t, "af-3424-orphan")
+	registerOwnStaleWorktree(t, repoRoot, worktreePath, "af-3424-orphan", true)
 	pidFile := stallGitSubcommand(t, "remove", "-f")
 	shortenLocalTimeout(t, 200*time.Millisecond)
 
@@ -378,26 +408,28 @@ func processState(pid int) string {
 // os.RemoveAll. That call takes no context: on the mount that just stalled git it
 // hangs forever and cannot be killed at all.
 //
-// The fixture models the post-stall state exactly — an existing, unregistered
+// The fixture models the post-stall state — an existing, unregistered
 // directory — and then runs the teardown with REAL git, because a still-stalled
-// git would mark the run unknown by itself and hide the defect. The canary is the
-// assertion that bites: without the latch, cleanup deletes it and reports settled.
+// git would mark the run unknown by itself and hide the defect.
+//
+// Since #8082 setup runs no `remove -f` on a path git registers nothing at,
+// and refuses a non-empty unregistered directory there, so the stall is the
+// prune's (every setup path still runs it) and the directory is empty. The
+// latch and the teardown's refusal are the same; the canary file inside the
+// directory is gone with the scenario that produced it.
 func TestSetup_StalledCleanupLatchesTheStallForTeardown(t *testing.T) {
 	gw, repoRoot, worktreePath, realGit := newStallFixture(t, "af-3424-latch")
 
-	// What step 1 above leaves behind: files present, registration gone.
 	require.NoError(t, os.MkdirAll(worktreePath, 0o755))
-	canary := filepath.Join(worktreePath, "uncommitted-work.txt")
-	require.NoError(t, os.WriteFile(canary, []byte("user work"), 0o644))
 	require.False(t, worktreeRegistered(t, realGit, repoRoot, worktreePath),
 		"fixture: the directory must be unregistered, as a timed-out remove leaves it")
 
 	pathBeforeStall := os.Getenv("PATH")
-	stallGitSubcommand(t, "remove", "-f")
+	stallGitSubcommand(t, "worktree", "prune")
 	shortenLocalTimeout(t, 200*time.Millisecond)
 
 	err := runBounded(t, 30*time.Second, "Setup", gw.Setup)
-	requireBoundedStallError(t, err, worktreePath, "worktree remove -f")
+	requireBoundedStallError(t, err, worktreePath, "worktree prune")
 
 	require.True(t, gw.HasUnresolvedRelocation(),
 		"the setup stall must be latched on the WORKSPACE, not just returned: a fresh "+
@@ -415,10 +447,6 @@ func TestSetup_StalledCleanupLatchesTheStallForTeardown(t *testing.T) {
 			"the session record on settled, orphaning the directory")
 	require.Error(t, cleanupErr, "the refusal must be reported, not swallowed")
 
-	assert.FileExists(t, canary,
-		"cleanup reached the unbounded os.RemoveAll fallback: in production that call has "+
-			"no context and hangs forever on the mount that just stalled git, so the latch "+
-			"must make this refuse instead")
 	assert.DirExists(t, worktreePath)
 }
 
@@ -476,6 +504,7 @@ func TestSetup_StallMessageQuotesTheRepositoryPath(t *testing.T) {
 	gw, err := NewGitWorktreeFromStorage(repoRoot, worktreePath, "stall-3424", "af-3424-quote", "", false, false)
 	require.NoError(t, err)
 
+	registerOwnStaleWorktree(t, repoRoot, worktreePath, "af-3424-quote", true)
 	stallGitSubcommand(t, "remove", "-f")
 	shortenLocalTimeout(t, 200*time.Millisecond)
 

@@ -541,10 +541,15 @@ func boundWorktreeComponent(repoBase, segment string) string {
 // (N>=2) suffix that does not yet exist on disk — the collision discipline both
 // worktree creation and archive restore use so a session never clobbers an
 // occupied path.
+//
+// Lstat, not Stat: any existing entry occupies the path, a dangling symlink
+// included (#8082). Stat follows a final link and reads a dangling one as
+// absent, which handed Setup a path that `git worktree remove -f` resolves
+// through the link onto whatever worktree its target names.
 func firstFreeWorktreePath(basePath string) (string, error) {
 	p := basePath
 	for i := 2; ; i++ {
-		_, err := os.Stat(p)
+		_, err := os.Lstat(p)
 		if os.IsNotExist(err) {
 			return p, nil
 		}
