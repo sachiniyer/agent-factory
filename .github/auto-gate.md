@@ -958,7 +958,10 @@ therefore drains in bounded runs with a pool that never holds more than the PRs
 straddling the checkpoint. A stopped run that settles finals its record does not
 render carries them in `scan.finals`, against `scan.kc`, the checkpoint its
 rendered episodes were folded to, and keeps each settled merged PR's inputs as a
-stub until a complete run renders the count. Records written before the checkpoint
+stub until a complete run renders the count. A classifier change
+(`SCAN_POOL_VERSION`) drops every pooled stamp and its events, so the window is
+read again, but keeps those stubs: their PRs can sit below `k`, where no listing
+returns them, and like the finals they are settled. Records written before the checkpoint
 existed are still read: the checkpoint starts 24 hours below their last complete
 observation, lowered to just before any episode still open there, which is then
 rebuilt from live reads.

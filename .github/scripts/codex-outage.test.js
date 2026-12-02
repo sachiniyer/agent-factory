@@ -753,36 +753,45 @@ test('#8138: a stopped run that settles a merged PR keeps its count on older his
   // merges a day later. A stopped run reads it and, reading in creation
   // order, advances the checkpoint past it — but that run renders the last
   // complete episodes, not its own fold. Only the pool's merge stub can carry
-  // the count to the next complete run.
-  const pulls = [
-    { number: 1, created_at: t(1), updated_at: t(2), merged_at: null, head: { sha: head } },
-    { number: 2, created_at: t(1), updated_at: t(3), merged_at: null, head: { sha: head } },
-  ];
-  const artifacts = { 1: [comment(2, limits[0])], 2: [verdict(3)], 3: [verdict(0)] };
-  let record;
-  const api = async (route, options = {}) => {
-    if (options.method) { record = { ...record, id: 42, user: { login: 'sachiniyer' }, body: options.body }; return record; }
-    if (route.includes('/issues/3932/comments')) return record ? [record] : [];
-    if (route.includes('/pulls?')) return [...pulls].sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
-    const match = /\/issues\/(\d+)\/comments/.exec(route);
-    return match ? artifacts[match[1]] || [] : [];
-  };
-  await sweep(api, 'owner/repo', tomorrow(4));
-  assert.deepEqual(readRecord(record).episodes.map(e => [e.start, e.end, e.merged]), [[t(2), t(3), []]]);
-  pulls[0].merged_at = tomorrow(5);
-  pulls[0].updated_at = tomorrow(5);
-  pulls.push({ number: 3, created_at: '2026-09-07T00:00:00.000Z', updated_at: '2026-09-07T00:00:00.000Z',
-    merged_at: null, head: { sha: head } });
-  await sweep(api, 'owner/repo', '2026-09-07T06:00:00.000Z', { scanBudget: 4 });
-  const stopped = readRecord(record);
-  assert.ok(stopped.incomplete, 'the budget stops the run before PR 3');
-  assert.ok(Date.parse(stopped.scan.k) > Date.parse(tomorrow(5)), 'the checkpoint passed PR 1');
-  assert.deepEqual(stopped.scan.events['1'], { m: tomorrow(5), n: [t(2)] }, 'PR 1 leaves only its merge stub');
-  await sweep(api, 'owner/repo', '2026-09-07T07:00:00.000Z');
-  const state = readRecord(record);
-  assert.ok(!state.incomplete);
-  assert.deepEqual(state.episodes.map(e => [e.start, e.end, e.merged]), [[t(2), t(3), [1]]],
-    'the count lands on the settled episode, as a full fold attributes it');
+  // the count to the next complete run — and the stub must outlive a pool
+  // version bump, since PR 1 now sits below the checkpoint and no listing
+  // returns it again (Codex review on #8140).
+  for (const bumped of [false, true]) {
+    const pulls = [
+      { number: 1, created_at: t(1), updated_at: t(2), merged_at: null, head: { sha: head } },
+      { number: 2, created_at: t(1), updated_at: t(3), merged_at: null, head: { sha: head } },
+    ];
+    const artifacts = { 1: [comment(2, limits[0])], 2: [verdict(3)], 3: [verdict(0)] };
+    let record;
+    const api = async (route, options = {}) => {
+      if (options.method) { record = { ...record, id: 42, user: { login: 'sachiniyer' }, body: options.body }; return record; }
+      if (route.includes('/issues/3932/comments')) return record ? [record] : [];
+      if (route.includes('/pulls?')) return [...pulls].sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
+      const match = /\/issues\/(\d+)\/comments/.exec(route);
+      return match ? artifacts[match[1]] || [] : [];
+    };
+    await sweep(api, 'owner/repo', tomorrow(4));
+    assert.deepEqual(readRecord(record).episodes.map(e => [e.start, e.end, e.merged]), [[t(2), t(3), []]]);
+    pulls[0].merged_at = tomorrow(5);
+    pulls[0].updated_at = tomorrow(5);
+    pulls.push({ number: 3, created_at: '2026-09-07T00:00:00.000Z', updated_at: '2026-09-07T00:00:00.000Z',
+      merged_at: null, head: { sha: head } });
+    await sweep(api, 'owner/repo', '2026-09-07T06:00:00.000Z', { scanBudget: 4 });
+    const stopped = readRecord(record);
+    assert.ok(stopped.incomplete, 'the budget stops the run before PR 3');
+    assert.ok(Date.parse(stopped.scan.k) > Date.parse(tomorrow(5)), 'the checkpoint passed PR 1');
+    assert.deepEqual(stopped.scan.events['1'], { m: tomorrow(5), n: [t(2)] }, 'PR 1 leaves only its merge stub');
+    if (bumped) {
+      const body = record.body.replace(/"v":3,/, '"v":2,');
+      assert.notEqual(body, record.body, 'the fixture rewrites the stored pool version');
+      record = { ...record, body };
+    }
+    await sweep(api, 'owner/repo', '2026-09-07T07:00:00.000Z');
+    const state = readRecord(record);
+    assert.ok(!state.incomplete);
+    assert.deepEqual(state.episodes.map(e => [e.start, e.end, e.merged]), [[t(2), t(3), [1]]],
+      `${bumped ? 'after a pool-version bump, ' : ''}the count lands on the settled episode, as a full fold attributes it`);
+  }
 });
 
 // A seeded PRNG keeps the differential test below reproducible.

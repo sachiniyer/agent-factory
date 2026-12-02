@@ -418,9 +418,13 @@ const POOL_MAX_CHARS = 30000;
 const RECOMPUTE_WINDOWS_MS = [24, 12, 6, 3, 1].map(hours => hours * 60 * 60 * 1000);
 // Bump when codexEvidence's classification changes: the pool stores folded
 // events, not raw artifacts, so a new classifier cannot re-derive them — a
-// version mismatch drops the pool and re-reads the window after the
-// checkpoint. The checkpoint itself stands: like a frozen episode, history at
-// or before it is settled. v3: the checkpoint replaced v2's watermark.
+// version mismatch drops every stamp and its events, and the window after the
+// checkpoint is read again. The checkpoint itself stands: like a frozen
+// episode, history at or before it is settled. So do merge stubs' attribution
+// inputs: a stub's PR can sit at or below the checkpoint, where no listing
+// returns it, and its count has reached no rendered episode yet. A bump that
+// changes the stub shape (m, n) itself must convert it here. v3: the
+// checkpoint replaced v2's watermark.
 const SCAN_POOL_VERSION = 3;
 
 // The pool's wire shape: one entry per PR updated after the checkpoint —
@@ -454,6 +458,9 @@ function loadPool(stored) {
   }
   return pool;
 }
+
+const mergeStubs = (events) => Object.fromEntries(Object.entries(events || {})
+  .filter(([, entry]) => entry?.m).map(([pr, entry]) => [pr, { m: entry.m, n: entry.n }]));
 
 // Only a merge that can be degraded needs its inputs carried: with no
 // qualifying notice, or with a covering verdict, it never counts.
@@ -493,7 +500,7 @@ function loadCheckpoint(state, now) {
       finals: [...episodes.filter(episode => episode.end && time(episode.end) <= time(kc)),
         ...(scan.finals || [])].map(cloneEpisode),
       at: scan.at ? cloneEpisode(scan.at) : null,
-      pool: scan.v === SCAN_POOL_VERSION ? loadPool(scan.events) : {},
+      pool: loadPool(scan.v === SCAN_POOL_VERSION ? scan.events : mergeStubs(scan.events)),
     };
   }
   const observed = Math.min(time(state?.observedAt), time(now));
