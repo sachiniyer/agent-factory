@@ -179,12 +179,14 @@ func TestSetupOwnershipAllowsOwnRegistrationThroughSymlinkedAncestor(t *testing.
 
 	gw, err := NewGitWorktreeFromStorage(repoRoot, filepath.Join(alias, "repo-own"), "own", "af/own", "", false, false)
 	require.NoError(t, err)
-	assert.NoError(t, gw.requireSetupRemovalOwnership(),
+	_, err = gw.requireSetupRemovalOwnership()
+	assert.NoError(t, err,
 		"a registration on this create's branch must authorize the reclaim through a symlinked ancestor")
 
 	foreign, err := NewGitWorktreeFromStorage(repoRoot, filepath.Join(alias, "repo-own"), "other", "af/other", "", false, false)
 	require.NoError(t, err)
-	assert.ErrorIs(t, foreign.requireSetupRemovalOwnership(), ErrSetupRemovalOwnershipUnproven,
+	_, err = foreign.requireSetupRemovalOwnership()
+	assert.ErrorIs(t, err, ErrSetupRemovalOwnershipUnproven,
 		"a registration on another branch must refuse through a symlinked ancestor")
 }
 
@@ -200,14 +202,14 @@ func realWorktreeListing(t *testing.T, repoRoot string) string {
 	return string(listing)
 }
 
-// TestWorktreeListedBranchesBoundedMatchesResolvedLeaf pins the parser half of
-// the gate: a leaf symlink named differently from its target is matched to the
-// registration git lists under the target's name (#7992's resolved-leaf rule),
-// with and without a symlinked ancestor. It also pins that the first-match view
-// the archive kill, prune guard, landed-move proof and hook resume use KEEPS the
-// lexical leaf: for them a miss is the refusal, and the issue's one-line fix
-// applied there would turn it into a pass through the link.
-func TestWorktreeListedBranchesBoundedMatchesResolvedLeaf(t *testing.T) {
+// TestSetupRemovalMatchesResolvedLeaf pins the matcher half of the gate: a leaf
+// symlink named differently from its target is matched to the registration git
+// lists under the target's name, with and without a symlinked ancestor — git's
+// realpath rule selects it. It also pins that the first-match view the archive
+// kill, prune guard, landed-move proof and hook resume use KEEPS the lexical
+// leaf: for them a miss is the refusal, and the issue's one-line fix applied
+// there would turn it into a pass through the link.
+func TestSetupRemovalMatchesResolvedLeaf(t *testing.T) {
 	root := testguard.CanonicalTempDir(t)
 	v := newSymlinkVictim(t, root)
 	alias := filepath.Join(testguard.CanonicalTempDir(t), "alias")
@@ -217,9 +219,9 @@ func TestWorktreeListedBranchesBoundedMatchesResolvedLeaf(t *testing.T) {
 
 	out := realWorktreeListing(t, v.repoRoot)
 	for _, selected := range []string{direct, filepath.Join(alias, "repo-attacker")} {
-		branches, err := worktreeListedBranchesBounded(out, selected)
+		matches, err := setupRemovalMatches(out, selected, false)
 		require.NoError(t, err)
-		assert.Equal(t, []string{"refs/heads/" + v.branch}, branches,
+		assert.Equal(t, []string{v.branch}, bindingBranches(matches),
 			"%s resolves onto a registered worktree; a lexical-leaf filter misses it", selected)
 
 		_, listed, err := worktreeListedBranchBounded(out, selected)
@@ -227,6 +229,15 @@ func TestWorktreeListedBranchesBoundedMatchesResolvedLeaf(t *testing.T) {
 		assert.False(t, listed,
 			"the first-match view must keep failing closed on a differently named leaf link at %s", selected)
 	}
+}
+
+// bindingBranches lists the branch of each registration, in listing order.
+func bindingBranches(bindings []WorktreeBranchBinding) []string {
+	branches := make([]string, 0, len(bindings))
+	for _, binding := range bindings {
+		branches = append(branches, binding.Branch)
+	}
+	return branches
 }
 
 // TestSetupOwnershipChecksEveryRegistrationOnThePath: two registrations can
@@ -248,14 +259,14 @@ func TestSetupOwnershipChecksEveryRegistrationOnThePath(t *testing.T) {
 	require.NoError(t, os.Symlink(a, b))
 
 	selected := filepath.Join(a, "x")
-	branches, err := worktreeListedBranchesBounded(realWorktreeListing(t, repoRoot), selected)
+	matches, err := setupRemovalMatches(realWorktreeListing(t, repoRoot), selected, false)
 	require.NoError(t, err)
-	require.ElementsMatch(t, []string{"refs/heads/af/own", "refs/heads/af/other"}, branches,
+	require.ElementsMatch(t, []string{"af/own", "af/other"}, bindingBranches(matches),
 		"fixture: both registrations must resolve onto %s", selected)
 
 	gw, err := NewGitWorktreeFromStorage(repoRoot, selected, "own", "af/own", "", false, false)
 	require.NoError(t, err)
-	err = gw.requireSetupRemovalOwnership()
+	_, err = gw.requireSetupRemovalOwnership()
 	require.ErrorIs(t, err, ErrSetupRemovalOwnershipUnproven,
 		"a second registration on another branch resolves onto the path; the reclaim is not provably this create's")
 	assert.Contains(t, err.Error(), "af/other")

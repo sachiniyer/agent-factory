@@ -143,69 +143,19 @@ func (r *cleanupRun) requireRegisteredBranchMatch() error {
 }
 
 // worktreeListedBranchBounded finds the listing entry for worktreePath and its
-// recorded branch without unbounded filesystem work (#3278 review). It is the
-// first-match, lexical-leaf view of scanListedBranchesBounded; see
-// listingLexicalLeaf for why its callers keep that rule.
+// recorded branch without unbounded filesystem work (#3278 review). Symlink
+// resolution of ancestors preserves a real directory's leaf name, so entries
+// whose basename differs from the target's are skipped with no filesystem
+// lookups at all — an unrelated entry on a stalled mount costs nothing. The
+// resolutions that do run go through boundedResolveForCompare's per-path
+// flight, so a stalled candidate times out once and latches instead of
+// stacking one blocked worker per retry.
 func worktreeListedBranchBounded(porcelain, worktreePath string) (string, bool, error) {
-	branches, err := scanListedBranchesBounded(porcelain, worktreePath, listingLexicalLeaf, true)
-	if err != nil || len(branches) == 0 {
-		return "", false, err
-	}
-	return branches[0], true, nil
-}
-
-// worktreeListedBranchesBounded returns the recorded branch of EVERY listing
-// entry that resolves onto worktreePath ("" for a detached one), matching on the
-// resolved leaf (listingResolvedLeaf). It is the view for a caller that reads a
-// miss as permission (#8082): such a caller must find every registration the path
-// resolves onto, and its verdict must hold whichever of them git acts on, rather
-// than resting on the one the listing happens to name first.
-func worktreeListedBranchesBounded(porcelain, worktreePath string) ([]string, error) {
-	return scanListedBranchesBounded(porcelain, worktreePath, listingResolvedLeaf, false)
-}
-
-// listingLeafRule picks the leaf name scanListedBranchesBounded's no-lookup
-// prefilter compares listing entries against.
-type listingLeafRule int
-
-const (
-	// listingLexicalLeaf compares against worktreePath's own last component.
-	// Its callers (archive kill, prune guard, landed-move proof, hook resume)
-	// treat a miss as a REFUSAL, so a leaf symlink named differently from its
-	// target missing here fails closed. Resolving the leaf for them would turn
-	// those refusals into passes for a registration reached through a link —
-	// for a branchless legacy archive, one the occupant binding alone would
-	// then vouch for — so they keep this rule.
-	listingLexicalLeaf listingLeafRule = iota
-	// listingResolvedLeaf compares against the leaf of worktreePath's resolved
-	// spelling, the rule worktreeListed adopted in #7992. git lists a
-	// registration under its frozen resolved-at-add-time spelling, so a leaf
-	// symlink named differently from its target is matched to the registration
-	// it resolves onto instead of being filtered out before resolution. A leaf
-	// that does not resolve at all (a dangling link) keeps its lexical name, so
-	// a caller that acts on a miss must still rule that case out itself, as
-	// requireSetupRemovalOwnership does.
-	listingResolvedLeaf
-)
-
-// scanListedBranchesBounded is the scan behind both views above: an entry
-// matches when its resolved spelling equals worktreePath's. Symlink resolution
-// of ANCESTORS preserves a real directory's leaf name, so entries whose basename
-// differs from the leaf the rule picks are skipped with no filesystem lookups at
-// all — an unrelated entry on a stalled mount costs nothing. The resolutions
-// that do run go through boundedResolveForCompare's per-path flight, so a
-// stalled candidate times out once and latches instead of stacking one blocked
-// worker per retry.
-func scanListedBranchesBounded(porcelain, worktreePath string, leaf listingLeafRule, firstOnly bool) ([]string, error) {
 	targetResolved, err := boundedResolveForCompare(worktreePath)
 	if err != nil {
-		return nil, err
+		return "", false, err
 	}
 	targetBase := filepath.Base(filepath.Clean(worktreePath))
-	if leaf == listingResolvedLeaf {
-		targetBase = filepath.Base(targetResolved)
-	}
-	var branches []string
 	matched := false
 	branch := ""
 	// NUL-delimited -z records: attributes are NUL-terminated, so paths may
@@ -214,20 +164,17 @@ func scanListedBranchesBounded(porcelain, worktreePath string, leaf listingLeafR
 		switch {
 		case strings.HasPrefix(field, "worktree "):
 			if matched {
-				branches = append(branches, branch)
-				if firstOnly {
-					return branches, nil
-				}
+				return branch, true, nil
 			}
-			matched = false
 			branch = ""
 			entry := strings.TrimPrefix(field, "worktree ")
 			if filepath.Base(filepath.Clean(entry)) != targetBase {
+				matched = false
 				continue
 			}
 			resolved, resolveErr := boundedResolveForCompare(entry)
 			if resolveErr != nil {
-				return nil, fmt.Errorf(
+				return "", false, fmt.Errorf(
 					"cannot normalize listed worktree %s: %w", entry, resolveErr,
 				)
 			}
@@ -236,8 +183,5 @@ func scanListedBranchesBounded(porcelain, worktreePath string, leaf listingLeafR
 			branch = strings.TrimPrefix(field, "branch ")
 		}
 	}
-	if matched {
-		branches = append(branches, branch)
-	}
-	return branches, nil
+	return branch, matched, nil
 }

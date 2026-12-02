@@ -58,13 +58,19 @@ import (
 var ErrWorktreeSetupStalled = errors.New("worktree setup cleanup timed out")
 
 // clearStaleWorktreePath runs the speculative cleanup every setup path performs
-// before `git worktree add`: drop any worktree still registered at our path,
-// then prune stale registrations. Both are bounded by localGitTimeout (#3424).
+// before `git worktree add`: drop this session's own worktree if one is still
+// registered at our path, then prune stale registrations. Both are bounded by
+// localGitTimeout (#3424).
 //
 // Unlike Cleanup(), a failure here does NOT fall back to deleting the directory:
 // at this point the path has not been established as a session-owned worktree,
 // and a path that stays blocked surfaces loudly via the `worktree add` that
 // follows (#802 audit).
+//
+// `-f` runs only on a registration requireSetupRemovalOwnership proved is this
+// create's, spelled as git registers it (#8082). A listing miss runs no
+// removal at all: the gate has then proven the path empty, and the prune is
+// the only cleanup left to do.
 //
 // The prune has to happen BEFORE the add: if the worktree directory was
 // deleted externally (rm -rf, disk cleanup), git still tracks it internally
@@ -83,17 +89,20 @@ var ErrWorktreeSetupStalled = errors.New("worktree setup cleanup timed out")
 func (g *GitWorktree) clearStaleWorktreePath() error {
 	// `-f` exists so setup can clear this session's own stale registration; it
 	// does not prove that whichever worktree currently occupies the path belongs
-	// to this session. Verify the registered branch at the destructive boundary.
-	// A same-branch stale worktree still reaches `-f`; a different or unreadable
-	// owner refuses, so force never turns an unproven path into deletion authority.
-	if err := g.requireSetupRemovalOwnership(); err != nil {
+	// to this session. The gate decides at the destructive boundary which
+	// registrations, if any, the removal may touch.
+	reclaim, err := g.requireSetupRemovalOwnership()
+	if err != nil {
 		return err
 	}
-	if err := g.setupCleanupGit(
-		"remove a worktree still registered at that path",
-		"worktree", "remove", "-f", g.worktreePath,
-	); err != nil {
-		return err
+	afterSetupOwnershipGate(g.worktreePath)
+	for _, registered := range reclaim {
+		if err := g.setupCleanupGit(
+			"remove a worktree still registered at that path",
+			"worktree", "remove", "-f", registered,
+		); err != nil {
+			return err
+		}
 	}
 	return g.setupCleanupGit(
 		"prune stale worktree registrations",
