@@ -837,26 +837,6 @@ func (t *TmuxSession) readPaneExit(budget time.Duration) (exit paneExit, uncolle
 // run the recorded command. startFields is the raw tail of the probe's reply
 // split on the field separator, joined so a command containing the separator
 // still reads whole.
-// unquotePaneStartCommand undoes the quoting tmux applies when it records
-// pane_start_command: a command containing spaces or quote characters is
-// stored as "…" with \, ", $ and ` escaped. The launch marker and the
-// program tail must be matched on the command as af wrote it, so the wrap
-// comes off first; a verbatim recording passes through unchanged.
-func unquotePaneStartCommand(s string) string {
-	if len(s) < 2 || s[0] != '"' || s[len(s)-1] != '"' {
-		return s
-	}
-	var b strings.Builder
-	b.Grow(len(s) - 2)
-	for i := 1; i < len(s)-1; i++ {
-		if s[i] == '\\' && i+1 < len(s)-1 {
-			i++
-		}
-		b.WriteByte(s[i])
-	}
-	return b.String()
-}
-
 func (t *TmuxSession) paneLaunchIsRecorded(startFields []string) bool {
 	start := unquotePaneStartCommand(strings.Join(startFields, paneFieldSeparator))
 	program := t.Program()
