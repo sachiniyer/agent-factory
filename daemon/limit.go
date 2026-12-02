@@ -251,20 +251,12 @@ func (m *Manager) resumeFromLimitLockedWithAccount(repoID, key string, instance 
 // a bounded wait; the poll-driven scheduler keeps the short poll budget and a
 // TryLock.
 //
-// ownsClaim selects whether this caller took the per-session killsInFlight
-// exclusive-op admission itself, via claimRestoreOperation (the same admission
-// the sibling restore arms take). Holding the per-session op lock when the body
-// runs does NOT rule out an accepted KillSession: it registers its claim under
-// m.mu and only then waits for the op-lock this caller holds
-// (manager_sessions.go:83-127), so a kill accepted after the caller's own
-// pre-body recheck has its killsInFlight entry already set here even though the
-// lock has never left the caller's hands. Commits past it interleave that kill's
-// teardown with this resume's respawn / identity commit / prompt delivery, so
-// ownsClaim=false keeps the gate for every caller that has not claimed itself:
-// the manual Retry RPC, the account handoff, and the auto-resume scheduler. The
-// pending-swap restore — whose caller takes claimRestoreOperation before reaching
-// this body — passes ownsClaim=true, since the killsInFlight entry it sees here
-// is its OWN claim, never an accepted kill queued behind the lock it holds.
+// ownsClaim is set by the caller that took the per-session killsInFlight
+// admission itself via claimRestoreOperation (the pending-swap restore); every
+// other caller keeps the gate, since KillSession registers its claim under m.mu
+// before waiting for the op-lock this caller holds (manager_sessions.go:83-127),
+// so an accepted kill's intent reads set here even though the caller never
+// released the lock.
 func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *session.Instance, requestedTitle string, accountSwap *autoAccountSwap, operatorInitiated bool, ownsClaim bool) (outcome resumeFromLimitOutcome, conversation session.HandoffConversation, resultErr error) {
 	// Set by the respawn arm's settlement below and reported at the very end, so a
 	// failed durable write neither aborts the resume nor disappears from it.
@@ -317,20 +309,10 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 	current := m.instances[key]
 	_, killing := m.killsInFlight[key]
 	m.mu.Unlock()
-	// killsInFlight[key] at this recheck is not automatically this caller's own
-	// claim. Every caller holds the per-session op lock when it reaches this body,
-	// but KillSession registers its intent under m.mu before it waits for the SAME
-	// op-lock this caller holds (manager_sessions.go:83-127), so a kill accepted
-	// after the caller's own pre-body recheck — the TryLock admission in
-	// handoffAccount, the killing check in resumeFromLimitOutcomeConversation,
-	// or the scheduler's own kill-guard — already has its killsInFlight intent
-	// set here even though this caller has not released the lock. Committing the
-	// resume past it interleaves the queued kill's teardown with this resume's
-	// respawn / identity commit / prompt delivery, the no-op #1263 pins. Only the
-	// pending-swap restore — whose caller took claimRestoreOperation before
-	// reaching this body (the same per-session admission its sibling restore arms
-	// take) — reads a killsInFlight entry here as its OWN, never an accepted
-	// kill queued behind the lock it holds, and ownsClaim=true is its exemption.
+	// An accepted KillSession registers killsInFlight under m.mu before waiting
+	// for this op-lock, so its intent reads set here even though the caller
+	// never released the lock. ownsClaim exempts only the pending-swap restore,
+	// whose caller took claimRestoreOperation before reaching this body.
 	if (!ownsClaim && killing) || current != instance || instance.IsTearingDown() {
 		return resumeNotPerformed, conversation, nil
 	}
