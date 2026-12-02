@@ -285,8 +285,9 @@ user's real home and mounts it only if it exists, so:
       and a workspace loader that fills only unset names find it already set
       to nothing. The path-valued trust names keep that defined-empty shape
       only inside the container environment — the one hop `docker run` can
-      dominate an image `ENV` at — `SSL_CERT_FILE` because its readers load
-      the empty value as a PATH and drop every platform root, and
+      dominate an image `ENV` at — `SSL_CERT_FILE` because rustls loads
+      the empty value as a PATH and drops every platform root on it alone
+      (OpenSSL only on the empty FILE+DIR pair), and
       `SSL_CERT_DIR` defended beside it for the older rustls that read
       `Some("")` the same way (current releases filter empty entries —
       the measurement and the version floor are below): af's own
