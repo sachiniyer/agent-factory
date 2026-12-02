@@ -188,11 +188,25 @@ var awaitCommandFn = awaitCommand
 // awaitCommand runs cmd and returns its output, or reports that it could not be
 // reaped within limit. reaped=false means the caller must not touch cmd's state:
 // the goroutine still owns it.
+func awaitCommand(cmd *exec.Cmd, combined bool, limit time.Duration) (out []byte, err error, reaped bool) {
+	return awaitOutput(func() ([]byte, error) {
+		if combined {
+			return cmd.CombinedOutput()
+		}
+		return cmd.Output()
+	}, limit)
+}
+
+// awaitOutput is the supervised wait itself, for any way of running a command
+// to completion: run goes on its own goroutine, and the caller stops waiting at
+// limit. awaitCommand runs the reset path's os/exec capture through it; the
+// shared git runner runs execgroup.Output through it (superviseGitOutput), which
+// must keep execgroup's capture rather than borrow os/exec's (#7121).
 //
 // The channel is BUFFERED so the abandoned goroutine can finish writing and exit
 // if the process ever does die, rather than blocking forever on a receiver that
 // has already gone.
-func awaitCommand(cmd *exec.Cmd, combined bool, limit time.Duration) (out []byte, err error, reaped bool) {
+func awaitOutput(run func() ([]byte, error), limit time.Duration) (out []byte, err error, reaped bool) {
 	type result struct {
 		out []byte
 		err error
@@ -200,17 +214,15 @@ func awaitCommand(cmd *exec.Cmd, combined bool, limit time.Duration) (out []byte
 	done := make(chan result, 1)
 	go func() {
 		var r result
-		if combined {
-			r.out, r.err = cmd.CombinedOutput()
-		} else {
-			r.out, r.err = cmd.Output()
-		}
+		r.out, r.err = run()
 		done <- r
 	}()
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
 	select {
 	case r := <-done:
 		return r.out, r.err, true
-	case <-time.After(limit):
+	case <-timer.C:
 		return nil, nil, false
 	}
 }

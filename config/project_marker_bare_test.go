@@ -24,9 +24,14 @@ import (
 // TestResolveProjectSelectorByLinkedWorktreeIdentity and
 // TestProjectForRepoBoundsUnrelatedRegistryIdentityProbe, kept here so this
 // file's failure shape is self-contained.
+//
+// Every path is built on the temp dir's resolved spelling. RegisterProject
+// records the repo id of git's resolved common dir, and on macOS t.TempDir()
+// is under /var/folders, a symlink to /private/var/folders, so hashing the
+// unresolved bare spelling would expect an id no registration produces.
 func bareBackedWorktreeFixture(t *testing.T) (bare, worktree string, rec Project) {
 	t.Helper()
-	base := t.TempDir()
+	base := canonicalExistingPath(t, t.TempDir())
 	t.Setenv("AGENT_FACTORY_HOME", filepath.Join(base, "af-home"))
 	seed := initProjectRegistryRepo(t, filepath.Join(base, "seed"))
 	runProjectRegistryGit(t, seed, "config", "user.email", "test@example.com")
