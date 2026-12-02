@@ -16,33 +16,54 @@ const causeLabel = kind => ({
 })[kind] || 'unknown cause';
 const hours = (start, end) => (Math.max(0, time(end) - time(start)) / 3600000).toFixed(1);
 
-function aggregate(pulls, now = new Date().toISOString(), since = SCAN_SINCE, frozen = []) {
+// Every foldable event one scanned PR yields: a Codex artifact classified as
+// a real verdict (recovery evidence) or a reviewer-unavailable notice. The
+// sweep tags each event with the PR number (`p`) so the durable event pool in
+// the record can replace one PR's earlier snapshot when it is rescanned rather
+// than duplicating it (#8138).
+function pullEvents(pull, now, since) {
+  const evidence = require('./auto-gate.js').codexEvidence;
+  const events = [];
+  for (const artifact of pull.artifacts) {
+    if (artifact.user?.login !== evidence.CODEX_REVIEWER) continue;
+    const body = artifact.body || '';
+    const verdict = evidence.parseReviewedCommit(body);
+    const unavailable = evidence.classifyCodexUnavailableArtifact(artifact);
+    // A completion claim needs a real artifact, including for superseded commits.
+    const responses = evidence.corroboratedCodexSummaryRows(artifact, pull.artifacts,
+      (commit, at) => summaryCommitSince(pull, commit, at)).map(row => ({
+      time: new Date(row.time).toISOString(), verdict: true,
+    }));
+    if (verdict || unavailable) responses.push({
+      time: (verdict && artifact.updated_at) || artifact.submitted_at || artifact.created_at,
+      verdict, kind: unavailable?.kind,
+    });
+    const eventBody = unavailable?.kind === 'unrecognised' ? unavailable.cause : body;
+    for (const response of responses) {
+      const at = time(response.time);
+      if (!Number.isFinite(at) || at > time(now) || at < time(since)) continue;
+      events.push({ ...response, url: artifact.html_url, body: eventBody, p: pull.number });
+    }
+  }
+  return events;
+}
+
+// extraEvents carries the events an earlier covering run already settled
+// (#8138): the record stores them pooled so the fold below sees the same
+// stream a full rescan would, without re-reading the covered PRs.
+// storedMerged carries degraded-merge attributions for PRs not rescanned this
+// run, keyed to the attributed episode's start; a rebuilt episode holding that
+// start inherits the count.
+function aggregate(pulls, now = new Date().toISOString(), since = SCAN_SINCE,
+  frozen = [], extraEvents = [], storedMerged = {}) {
   // Lazy import lets the gate read/render the record without a module cycle.
   const evidence = require('./auto-gate.js').codexEvidence;
   const events = [];
-  for (const pull of pulls) {
-    for (const artifact of pull.artifacts) {
-      if (artifact.user?.login !== evidence.CODEX_REVIEWER) continue;
-      const body = artifact.body || '';
-      const verdict = evidence.parseReviewedCommit(body);
-      const unavailable = evidence.classifyCodexUnavailableArtifact(artifact);
-      // A completion claim needs a real artifact, including for superseded commits.
-      const responses = evidence.corroboratedCodexSummaryRows(artifact, pull.artifacts,
-        (commit, at) => summaryCommitSince(pull, commit, at)).map(row => ({
-        time: new Date(row.time).toISOString(), verdict: true,
-      }));
-      if (verdict || unavailable) responses.push({
-        time: (verdict && artifact.updated_at) || artifact.submitted_at || artifact.created_at,
-        verdict, kind: unavailable?.kind,
-      });
-      const eventBody = unavailable?.kind === 'unrecognised' ? unavailable.cause : body;
-      for (const response of responses) {
-        const at = time(response.time);
-        if (!Number.isFinite(at) || at > time(now) || at < time(since)) continue;
-        events.push({ ...response, url: artifact.html_url, body: eventBody });
-      }
-    }
+  for (const event of extraEvents) {
+    const at = time(event.time);
+    if (Number.isFinite(at) && at <= time(now) && at >= time(since)) events.push(event);
   }
+  for (const pull of pulls) events.push(...pullEvents(pull, now, since));
   // Verdict wins a timestamp tie. A real verdict is recovery even if it reports
   // findings; recovery means review capacity returned, not that the code is clean.
   events.sort((a, b) =>
@@ -104,6 +125,18 @@ function aggregate(pulls, now = new Date().toISOString(), since = SCAN_SINCE, fr
       const verdict = evidence.parseVerdictArtifact(a, sha, artifacts, summaryCommitSince(pull, sha, merged));
       return verdict && verdict.time <= merged;
     }))) attributed.merged.push(pull.number);
+  }
+  // A PR this run did not rescan keeps the attribution the last covering fold
+  // recorded (#8138): reattach it to the rebuilt episode with the same start,
+  // or to the rebuilt episode whose span absorbed that start.
+  const scannedNumbers = new Set(pulls.map(pull => pull.number));
+  for (const [pr, start] of Object.entries(storedMerged)) {
+    const number = Number(pr);
+    if (scannedNumbers.has(number)) continue;
+    const target = episodes.find(episode => episode.start === start) ||
+      [...episodes].reverse().find(episode =>
+        time(episode.start) <= time(start) && time(start) <= time(episode.end || now));
+    if (target) target.merged.push(number);
   }
   for (const episode of episodes) {
     episode.merged = [...new Set(episode.merged)].sort((a, b) => a - b);
@@ -225,7 +258,7 @@ async function readUpdateBranchContentHead(api, root, pull, log = console.error)
 // `observedAt` stays at the previous complete scan so gateNotice's "as of"
 // keeps describing the data's real age, and the record marks itself partial
 // rather than posing as a clean read (#4629).
-function render(episodes, now, incomplete = null) {
+function render(episodes, now, incomplete = null, scan = null) {
   const active = episodes.at(-1);
   const heading = incomplete
     ? 'Codex reviewer availability — unknown (sweep incomplete)'
@@ -257,6 +290,10 @@ function render(episodes, now, incomplete = null) {
   const json = JSON.stringify({
     episodes,
     observedAt: incomplete?.observedAt || now,
+    // The durable cursor (#8138): how far the incremental scan has settled —
+    // present on complete and incomplete records alike, and absent in records
+    // written before it existed, which readRecord still parses fine.
+    ...(scan ? { scan } : {}),
     ...(incomplete ? { incomplete: {
       at: incomplete.at, reason: incomplete.reason,
       // The reset instant travels in its own field: the reason above is the
@@ -332,7 +369,32 @@ async function gateNotice({ github, context, since, kind = "usage-limit", now = 
 // the record written below marks itself incomplete. Only the two irreducible
 // calls stay fatal: the record read (an unreadable record cannot be PATCHed,
 // and a blind POST could duplicate it) and the write itself.
-async function sweep(api, repo, now = new Date().toISOString()) {
+// #8138: one run's scan cost is bounded. A fresh repo or a long coverage gap
+// makes "all PRs updated since the last frozen recovery" far too many reads
+// for the core quota hour the repo's other automation shares, so the scan
+// stops after this many real `gh` invocations and the durable cursor below
+// lets the next hourly run resume instead of restarting. Steady state — PRs
+// updated since the last complete sweep plus the recompute window — is far
+// smaller and fits with headroom.
+const SWEEP_SCAN_CALL_BUDGET = 500;
+// The event pool rides the record comment, which has a size ceiling: cap the
+// pool, dropping the oldest events first — they are the ones the verbatim
+// frozen episodes already account for.
+const SWEEP_STORED_EVENTS_MAX = 3000;
+
+// The pool's compact wire shape — one entry per folded event on a covered PR:
+// t = event time, u = artifact url, p = PR number, v = verdict flag,
+// k = unavailable kind, b = folded body (needed to re-render `latest`).
+const storeEvent = (event) => ({
+  t: event.time, u: event.url, p: event.p,
+  ...(event.verdict ? { v: 1 } : {}),
+  ...(event.kind ? { k: event.kind } : {}),
+  ...(event.body ? { b: String(event.body).slice(0, 2000) } : {}),
+});
+const loadEvent = ({ t, u, p, v, k, b }) =>
+  ({ time: t, url: u, p, verdict: !!v, kind: k, body: b });
+
+async function sweep(api, repo, now = new Date().toISOString(), { scanBudget = SWEEP_SCAN_CALL_BUDGET } = {}) {
   const root = `repos/${repo}`;
   const comments = await api(`${root}/issues/${POLICY_ISSUE}/comments?per_page=100`);
   const records = comments.filter(c => readRecord(c));
@@ -346,6 +408,76 @@ async function sweep(api, repo, now = new Date().toISOString()) {
   const since = lastFrozen?.end
     ? new Date(time(lastFrozen.end) + 1).toISOString()
     : SCAN_SINCE;
+  // #8138: the durable cursor. `scan.reached` is an updated_at watermark —
+  // every PR updated at or above it has been read and its folded events sit
+  // in `scan.events`, keyed by PR number with the updated_at they were read
+  // at so a bumped PR is re-read while a settled one is skipped. A record
+  // without `scan` predates the cursor: if every episode is frozen its last
+  // complete fold already accounted for the whole backlog, so coverage can be
+  // claimed down to `since` (verbatim episodes carry it; events on those PRs
+  // cannot change detection). A non-frozen episode must instead be
+  // re-collected from live reads — nothing was pooled — so coverage starts at
+  // `now` (nothing claimed) and the backlog drains under the call budget.
+  // An incomplete record's `observedAt` is still its last complete fold, so
+  // the all-frozen claim holds on incomplete records too.
+  const prevScan = previousState?.scan;
+  const allFrozen = previous.every(isFrozen);
+  const claimed = prevScan?.reached ||
+    (previousState && allFrozen ? since : now);
+  const reached = time(claimed) ? claimed : now;
+  // While backlog remains (reached > since) every in-range PR is a first read,
+  // so the freshness bound sits at the horizon; once covered, it relaxes to
+  // the recompute window below the last complete observation.
+  const scanBound = time(reached) <= time(since)
+    ? new Date(time(previousState?.observedAt || now) - RECOMPUTE_WINDOW_MS).toISOString()
+    : since;
+  const pool = {};
+  for (const [pr, entry] of Object.entries(prevScan?.events || {})) {
+    const number = Number(pr);
+    if (Number.isInteger(number)) {
+      pool[number] = { u: entry.u, events: (entry.e || []).map(loadEvent) };
+    }
+  }
+  // Degraded-merge counts on PRs the scan skips must survive the rebuild:
+  // persist last record's attribution so aggregate can reattach it.
+  const storedMerged = {};
+  for (const episode of previous) {
+    for (const pr of episode.merged || []) storedMerged[pr] = episode.start;
+  }
+  // The budget charges every `gh api` the scan makes — list pages, artifact
+  // reads, commit reads, the graphql force-push timeline, the content-head
+  // proof. Running out throws into the same incomplete-record path a dead
+  // window takes (#8063), so the run degrades honestly instead of claiming a
+  // clean read.
+  let scanCalls = 0;
+  const budgetError = () => Object.assign(
+    new Error(`scan stopped at the ${scanBudget}-call budget; progress recorded for the next run to resume`),
+    { budgetStop: true });
+  const scanApi = async (route, options) => {
+    if (scanCalls >= scanBudget) throw budgetError();
+    scanCalls += 1;
+    return api(route, options);
+  };
+  const pulls = [];
+  const scanned = new Set();
+  let topStart = prevScan?.topStart || null;
+  // The pool view at any instant: pre-run coverage with this run's completed
+  // reads folded in, capped the same way the record stores it so the fold and
+  // the persisted pool always agree. Used by the mid-scan durability write
+  // and the final record alike.
+  const poolView = () => {
+    const view = { ...pool };
+    for (const number of scanned) delete view[number];
+    for (const pull of pulls) {
+      view[pull.number] = { u: pull.updated_at, events: pullEvents(pull, now, since) };
+    }
+    return dropOldestEvents(view);
+  };
+  const scanSnapshot = (reachedNow, mergedNow, view = poolView()) => ({
+    since, reached: reachedNow, topStart, merged: mergedNow,
+    events: Object.fromEntries(Object.entries(view).map(([pr, entry]) =>
+      [pr, { u: entry.u, e: entry.events.map(storeEvent) }])),
+  });
   // #7967: a reset wait can outlive the invoking shell, so the api helper may
   // wait only after this run's incomplete record is durable — stamped with
   // this run's time and naming the reset — through a write the REFUSED pool
@@ -372,7 +504,7 @@ async function sweep(api, repo, now = new Date().toISOString()) {
         quotaResetAt: reset.resetAt,
         quotaResetPool: reset.pool,
         observedAt: previousState?.observedAt,
-      });
+      }, scanSnapshot(reached, storedMerged));
       if (reset.pool === 'graphql') {
         // REST PATCH draws on core — not the exhausted graphql pool.
         if (!Number.isFinite(record.id)) return false;
@@ -389,18 +521,29 @@ async function sweep(api, repo, now = new Date().toISOString()) {
       return true;
     };
   }
-  const pulls = [];
   let scanError;
+  let stopAt = null;
   try {
     // Updated ordering includes old PRs receiving late reviews. Stop only after
     // the active outage/last recovery; never cap a search at GitHub's 1000-item limit.
     for (let page = 1; ; page++) {
-      const batch = await api(`${root}/pulls?state=all&sort=updated&direction=desc&per_page=100&page=${page}`, { singlePage: true });
+      const batch = await scanApi(`${root}/pulls?state=all&sort=updated&direction=desc&per_page=100&page=${page}`, { singlePage: true });
+      if (page === 1 && batch.length) topStart = batch[0].updated_at;
+      let exhausted = false;
       for (const pull of batch) {
-        if (time(pull.updated_at) < time(since)) continue;
+        const updated = time(pull.updated_at);
+        if (updated < time(since)) { exhausted = true; break; }
+        const cached = pool[pull.number];
+        const settled = (cached && cached.u === pull.updated_at) ||
+          (updated < time(scanBound) && updated >= time(reached));
+        if (settled) continue;
+        // Peek the budget before the PR's read burst: a PR costs at least the
+        // three artifact reads; stopping cleanly here keeps the watermark
+        // contiguous rather than dying mid-PR on a fresh error.
+        if (scanCalls + 3 > scanBudget) throw Object.assign(budgetError(), { stopUpdatedAt: pull.updated_at });
         const artifacts = [];
         for (const endpoint of [`pulls/${pull.number}/comments`, `issues/${pull.number}/comments`, `pulls/${pull.number}/reviews`]) {
-          artifacts.push(...await api(`${root}/${endpoint}?per_page=100`));
+          artifacts.push(...await scanApi(`${root}/${endpoint}?per_page=100`));
         }
         const evidence = require('./auto-gate.js').codexEvidence;
         const rows = artifacts.flatMap(a => evidence.completedCodexSummaryRows(a));
@@ -410,37 +553,82 @@ async function sweep(api, repo, now = new Date().toISOString()) {
           .filter(sha => /^[0-9a-f]{7,40}$/i.test(sha || "") &&
             rows.some(row => sha.startsWith(row.commit) || row.commit.startsWith(sha))));
         for (const sha of commits) {
-          const commit = await api(`${root}/commits/${sha}`, { singlePage: true });
+          const commit = await scanApi(`${root}/commits/${sha}`, { singlePage: true });
           commitDates[commit.sha || sha] = commit.commit?.committer?.date;
           if (!Number.isFinite(time(commitDates[commit.sha || sha]))) throw new Error(`Unreadable commit date: ${sha}`);
         }
-        const headForcePushes = commits.size ? await readForcePushes(api, repo, pull.number) : [];
+        const headForcePushes = commits.size ? await readForcePushes(scanApi, repo, pull.number) : [];
         // Only a merged head can be counted, and only a proven update-branch
         // merge has a content head — the same proof the gate ran (#4238), so a
         // verdict bound to it covers the merge here exactly as it did there.
         const contentHead = Number.isFinite(time(pull.merged_at))
-          ? await readUpdateBranchContentHead(api, root, pull)
+          ? await readUpdateBranchContentHead(scanApi, root, pull)
           : null;
         pulls.push({ ...pull, artifacts, commitDates, headForcePushes, contentHead });
+        scanned.add(pull.number);
       }
-      if (batch.length < 100 || time(batch.at(-1).updated_at) < time(since)) break;
+      if (exhausted || batch.length < 100 || time(batch.at(-1).updated_at) < time(since)) break;
     }
   } catch (error) {
     scanError = error;
+    stopAt = error.stopUpdatedAt || null;
   }
-  const episodes = scanError ? previous : aggregate(pulls, now, since, frozen);
+  // The frontier only advances over contiguously covered history: a natural
+  // finish means everything down to `since` is covered; a budget stop at a
+  // pull means coverage above its updated_at, no further.
+  const reachedOut = scanError
+    ? (Number.isFinite(time(stopAt)) ? minTime(reached, new Date(time(stopAt) + 1).toISOString()) : reached)
+    : minTime(reached, since);
+  // Fold pooled coverage into the stream: re-scanned PRs replace their earlier
+  // snapshot; skipped ones contribute what the covering run folded.
+  const view = poolView();
+  const pooledEvents = Object.values(view).flatMap(entry => entry.events);
+  const episodes = scanError ? previous : aggregate(pulls, now, since, frozen, pooledEvents, storedMerged);
   if (!scanError && !episodes.length && !records.length) return null;
+  // Persist the cursor on complete and incomplete records alike — a stopped
+  // run's progress is exactly what the next run resumes from.
+  const scanMerged = {};
+  for (const episode of episodes) {
+    for (const pr of episode.merged || []) scanMerged[pr] = episode.start;
+  }
+  const scan = scanSnapshot(reachedOut, scanMerged, view);
   const body = render(episodes, now, scanError && {
     at: now,
     reason: String(scanError.message || scanError).slice(0, 300),
     quotaResetAt: scanError.quotaResetAt,
     quotaResetPool: scanError.quotaResetPool,
     observedAt: previousState?.observedAt,
-  });
+  }, scan);
   if (records.length) {
     return api(`${root}/issues/comments/${records[0].id}`, { method: 'PATCH', body });
   }
   return api(`${root}/issues/${POLICY_ISSUE}/comments`, { method: 'POST', body });
+}
+
+const minTime = (a, b) => (time(a) <= time(b) ? a : b);
+
+// Cap the pooled evidence the record comment carries (#8138): drop the oldest
+// events first — they are the ones the verbatim frozen episodes already
+// account for — but keep each PR's entry so its coverage stamp survives.
+// Operates on the in-memory shape so the fold and the stored pool agree.
+function dropOldestEvents(pool, max = SWEEP_STORED_EVENTS_MAX) {
+  const entries = Object.entries(pool);
+  const total = entries.reduce((sum, [, entry]) => sum + entry.events.length, 0);
+  const drop = new Set();
+  if (total > max) {
+    const aged = entries.flatMap(([pr, entry]) =>
+      entry.events.map((event, i) => ({ pr, i, at: time(event.time) })));
+    aged.sort((a, b) => a.at - b.at);
+    for (const { pr, i } of aged.slice(0, total - max)) drop.add(`${pr}:${i}`);
+  }
+  const trimmed = {};
+  for (const [pr, entry] of entries) {
+    trimmed[pr] = {
+      u: entry.u,
+      events: entry.events.filter((_, i) => !drop.has(`${pr}:${i}`)),
+    };
+  }
+  return trimmed;
 }
 
 const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));

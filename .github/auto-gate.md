@@ -912,14 +912,36 @@ The sweep paginates PRs in updated order back to the #3932 evidence window
 (2026-09-05 UTC) on bootstrap, including open and closed PRs. Later sweeps use a
 named 24-hour recompute window: a completed episode's boundaries and outage
 evidence are frozen only when
-its recovery is older than `now - 24h`. The sweep scans from 1 ms after the
-latest frozen recovery, or from the bootstrap boundary when none is frozen, and
-re-aggregates everything after that boundary with the current classifier. This
+its recovery is older than `now - 24h`. The scan horizon is 1 ms after the
+latest frozen recovery, or the bootstrap boundary when none is frozen, and the
+fold rebuilds everything after that boundary with the current classifier. This
 lets corrected classification discover earlier evidence and wholly missed
 recent episodes without re-aggregating frozen history. With no episode inside
 the window, the latest frozen recovery supplies the same scan start as before.
-Older history therefore cannot disappear and does not require rescanning all
-past PRs. An episode starts at the first observed known limit or transient
+
+One run's API cost is bounded at 500 `gh api` calls inside the scan — an hour's
+shared core quota is 5000 and the repo's other automation draws from it, so the
+sweep stays well under its share even on the first run over a fresh record.
+To keep that bound without re-walking months of PRs, the record JSON carries a
+durable cursor in `scan`: `reached`, an `updated_at` watermark below which every
+PR has been read; `events`, each covered PR's folded evidence pooled with the
+`updated_at` it was read at; and `merged`, the degraded-merge attribution for
+PRs a later run does not rescan. A PR is re-read when it is unpooled or its
+`updated_at` moved — a new artifact bumps it — and skipped when its pooled stamp
+still matches, or when it sits in the already-covered band between `reached` and
+the freshness bound (the last complete `observedAt` minus the recompute window;
+while a backlog remains below `reached` the bound is the horizon itself, so the
+backlog drains first). The fold is unchanged — it sees the merged stream of
+pooled and fresh events, so episode detection, freezing, and attribution behave
+exactly as a full rescan. A run that exhausts its budget mid-list writes the
+record marked incomplete with the cursor advanced to where it stopped — the
+same honest-incomplete shape #8063 gives a dead window — and the next hourly
+run resumes rather than restarting. Records written before the cursor existed
+are still read: one whose episodes are all frozen claims coverage down to the
+horizon (its last complete fold already accounted for that history), and one
+with an unfrozen episode claims none, so its backlog is re-collected once under
+the budget.
+An episode starts at the first observed known limit or transient
 failure, not the preceding verdict. An unrecognised response extends an episode
 already open but does not open one by itself. The sweep reads **both**
 `/pulls/N/comments` and

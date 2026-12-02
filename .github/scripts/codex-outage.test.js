@@ -257,6 +257,9 @@ test('a failed sweep preserves the previous record; a first sweep creates only o
   const writes = [];
   let record;
   let fail = false;
+  // The #8138 cursor skips a PR whose updated_at is unchanged since its last
+  // read, so the failing run bumps it to force the re-scan.
+  let pullUpdated = t(9);
   const api = async (route, options = {}) => {
     if (options.method) {
       writes.push(options.method);
@@ -264,7 +267,7 @@ test('a failed sweep preserves the previous record; a first sweep creates only o
       return record;
     }
     if (route.includes('/issues/3932/comments')) return record ? [record] : [];
-    if (route.includes('/pulls?')) return [{ number: 2, updated_at: t(9), merged_at: t(8), head: { sha: head } }];
+    if (route.includes('/pulls?')) return [{ number: 2, updated_at: pullUpdated, merged_at: t(8), head: { sha: head } }];
     if (route.includes('/issues/2/comments')) {
       if (fail) throw Error('API read failed');
       return [comment(2, limits[1])];
@@ -276,6 +279,7 @@ test('a failed sweep preserves the previous record; a first sweep creates only o
   assert.deepEqual(writes, ['POST', 'PATCH']);
   const previous = record.body;
   fail = true;
+  pullUpdated = t(11);
   // A failed scan still writes (#4629): the record marks itself incomplete and
   // carries the previous episodes verbatim rather than posing as a clean read.
   await sweep(api, 'owner/repo', t(12));
@@ -301,6 +305,8 @@ test('an expired completed episode is preserved after its artifacts leave scan h
   await sweep(api, 'owner/repo', t(5));
   assert.equal(readRecord(record).episodes[0].end, null);
   artifacts = [...artifacts, verdict(6), verdict(7)];
+  // New artifacts only reach the sweep when the PR's updated_at moves (#8138).
+  pulls = [{ number: 2, updated_at: t(7), merged_at: t(4), head: { sha: head } }];
   await sweep(api, 'owner/repo', t(8));
   const closed = readRecord(record).episodes;
   assert.equal(closed[0].end, t(6));
@@ -311,6 +317,114 @@ test('an expired completed episode is preserved after its artifacts leave scan h
   assert.deepEqual(methods, ['POST', 'PATCH', 'PATCH']);
 });
 
+test('#8138: a run stops at the call budget and records how far it got', async () => {
+  // Four PRs, three artifact reads each: the list page plus two bursts fit a
+  // 7-call budget; the third burst does not, so the run must stop with the
+  // boundary recorded rather than a half-read PR.
+  const pulls = [9, 8, 7, 6].map((hour, i) => ({
+    number: i + 1, updated_at: t(hour), merged_at: null, head: { sha: head } }));
+  const calls = [];
+  let record;
+  const api = async (route, options = {}) => {
+    calls.push(route);
+    if (options.method) {
+      record = { id: 42, user: { login: 'sachiniyer' }, body: options.body };
+      return record;
+    }
+    if (route.includes('/pulls?')) return pulls;
+    const match = /issues\/(\d+)\/comments/.exec(route);
+    if (match) return [comment(2, limits[1])];
+    return [];
+  };
+  await sweep(api, 'owner/repo', t(10), { scanBudget: 7 });
+  // comments + list + 2 bursts = 9 calls; PR 3's burst never starts.
+  assert.equal(calls.length, 9);
+  assert.equal(calls.filter(r => /\/(3|4)\//.test(r)).length, 0, 'no call past the budget');
+  assert.match(record.body, /incomplete/i, 'a budget-stopped run never claims complete');
+  const state = readRecord(record);
+  assert.ok(state.incomplete, 'the record marks the scan incomplete');
+  assert.match(state.incomplete.reason, /budget/);
+  // The durable cursor: coverage ends just above the PR the run declined.
+  assert.equal(state.scan.reached, '2026-09-05T07:00:00.001Z');
+  assert.deepEqual(Object.keys(state.scan.events).sort(), ['1', '2'],
+    'the two read PRs carry their folded events into the record');
+  assert.equal(state.scan.events['1'].u, t(9));
+  assert.equal(state.scan.events['1'].e[0].k, 'usage-limit');
+});
+
+test('#8138: the next run resumes from the cursor instead of restarting', async () => {
+  // PR1 carries the episode's opening notice; PR2 closes it. PRs 3/4 only
+  // become readable once the first run's cursor lets the second skip 1 and 2.
+  const pulls = [9, 8, 7, 6].map((hour, i) => ({
+    number: i + 1, updated_at: t(hour), merged_at: null, head: { sha: head } }));
+  const artifacts = {
+    1: [comment(2, limits[1])],
+    2: [verdict(5)],
+    3: [comment(3, limits[0])],
+    4: [verdict(8)],
+  };
+  let calls = [];
+  let record;
+  const api = async (route, options = {}) => {
+    calls.push(route);
+    if (options.method) {
+      record = { ...record, id: 42, user: { login: 'sachiniyer' }, body: options.body };
+      return record;
+    }
+    if (route.includes('/issues/3932/comments')) return record ? [record] : [];
+    if (route.includes('/pulls?')) return pulls;
+    const match = /issues\/(\d+)\/comments/.exec(route);
+    if (match) return artifacts[match[1]] || [];
+    return [];
+  };
+  await sweep(api, 'owner/repo', t(10), { scanBudget: 7 });
+  assert.ok(readRecord(record).incomplete);
+  calls = [];
+  // The second run needs only the list page plus the two unread bursts — the
+  // cursor makes the settled PRs free. Without it every burst is re-read.
+  await sweep(api, 'owner/repo', t(11), { scanBudget: 7 });
+  assert.equal(calls.filter(r => /\/(1|2)\//.test(r)).length, 0,
+    'settled PRs are not re-read');
+  const state = readRecord(record);
+  assert.ok(!state.incomplete, 'the resumed run completes');
+  // The pooled notice from run 1 still opens the episode at t(2): the fold
+  // sees the merged stream of pooled and fresh events.
+  assert.deepEqual(state.episodes.map(e => [e.start, e.end]), [[t(2), t(5)]]);
+  assert.equal(state.scan.reached, '2026-09-05T00:00:00.000Z',
+    'a finished scan settles coverage down to the scan horizon');
+  assert.deepEqual(Object.keys(state.scan.events).sort(), ['1', '2', '3', '4']);
+});
+
+test('#8138: a complete sweep still detects episodes as before', async () => {
+  const pulls = [
+    { number: 1, updated_at: t(9), merged_at: null, head: { sha: head } },
+    { number: 2, updated_at: t(8), merged_at: null, head: { sha: head } },
+  ];
+  const artifacts = {
+    1: [comment(2, limits[0]), verdict(5)],
+    2: [comment(3, limits[1]), verdict(6)],
+  };
+  let record;
+  const api = async (route, options = {}) => {
+    if (options.method) {
+      record = { id: 42, user: { login: 'sachiniyer' }, body: options.body };
+      return record;
+    }
+    if (route.includes('/issues/3932/comments')) return [];
+    if (route.includes('/pulls?')) return pulls;
+    const match = /issues\/(\d+)\/comments/.exec(route);
+    if (match) return artifacts[match[1]] || [];
+    return [];
+  };
+  await sweep(api, 'owner/repo', t(10));
+  const state = readRecord(record);
+  assert.ok(!state.incomplete);
+  assert.match(record.body, /Unavailable since 2026-09-05T02/);
+  assert.match(record.body, /Recovered: 2026-09-05T05/);
+  assert.deepEqual(state.episodes.map(e => [e.start, e.end]), [[t(2), t(5)]]);
+  assert.ok(state.scan, 'the complete record carries the cursor');
+  assert.equal(state.scan.reached, '2026-09-05T00:00:00.000Z');
+});
 test('transient failure starts an outage through the shared artifact predicate', () => {
   const failure = comment(2, 'Codex Review: Something went wrong. Try again later by commenting "@codex review". Unknown error');
   const pulls = [{ number: 3951, head: { sha: head }, merged_at: t(3), artifacts: [failure, verdict(4)] }];
@@ -1018,11 +1132,14 @@ function fakeRateLimitClock(start) {
 }
 
 // Wraps a scan fixture so the #3932 record read answers one existing record
-// with the node id the pre-wait updateIssueComment write needs.
+// with the node id the pre-wait updateIssueComment write needs. The default
+// body predates the scan window: an observedAt older than the fixture PRs'
+// updated_at keeps the #8138 cursor from settling them — these tests exercise
+// the retry/wait machinery, so every endpoint must actually be called.
 const withRecord = (fixture, body) => (route, args = []) =>
   route.includes('/issues/3932/comments') && !args.includes('--method')
     ? [{ id: 42, node_id: 'IC_42', user: { login: 'sachiniyer' },
-        body: body || render([], '2026-11-29T03:00:00.000Z') }]
+        body: body || render([], '2026-09-04T00:00:00.000Z') }]
     : fixture(route, args);
 
 // `failing` maps route parts to a rejection count: each matching call throws
@@ -1407,14 +1524,17 @@ test('#7967: the pre-wait write carries the live record on stdin, past the argv 
   assert.equal(graphqlWrites.length, 1);
   assert.ok(graphqlWrites[0].length > 131072, 'the stdin payload carries the whole body');
   // N3: the pre-wait record is master's incomplete record verbatim except
-  // the reason text and the named reset — same episodes, same observedAt.
+  // the reason text and the named reset — same episodes, same observedAt. It
+  // also carries the #8138 cursor: an unsettled (non-frozen) record claims no
+  // coverage (reached = now), so the backlog drains under the budget.
   const expected = render(readRecord({ body: recordBody, user: { login: 'sachiniyer' } }).episodes, t(10), {
     at: t(10),
     reason: 'a rate-limit refusal outlived its retries; the sweep is waiting for the core quota reset',
     quotaResetAt: '2026-11-29T04:35:00.000Z',
     quotaResetPool: 'core',
     observedAt: '2026-11-29T03:00:00.000Z',
-  });
+  }, { since: '2026-09-05T00:00:00.000Z', reached: t(10), topStart: t(9),
+    merged: { 2: t(2) }, events: {} });
   assert.equal(graphqlWrites[0], expected);
   assert.deepEqual(sleeps, [60000, 60000, 60000, 370000]);
 });
