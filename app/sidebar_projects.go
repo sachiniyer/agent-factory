@@ -10,7 +10,7 @@ import (
 // preserving merge draws on — the registry-backed half a degraded read cannot
 // prove absent, minus the rows this session itself just deleted or rebound
 // (#7522 review). The refresh/apply funnel that installs the merged set lives
-// in switch_project.go beside the picker whose list build it shares.
+// in project_list.go beside the list build it shares.
 
 // projectRows maps the discovered project list into Projects-section rows,
 // marking the active project so the section highlights where the rail is scoped.
