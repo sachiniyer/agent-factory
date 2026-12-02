@@ -248,15 +248,17 @@ func TestLauncherRejectedOOMPolicyReadsOnlyThisAttempt(t *testing.T) {
 }
 
 // fakeScopeCgroup points the cgroup seams at a fake hierarchy in which this
-// process sits in unit's scope with the given memory.events.
-func fakeScopeCgroup(t *testing.T, unit, events string) {
+// process sits in unit's scope with the given memory.events, and returns that
+// file's path so a test can move the counter.
+func fakeScopeCgroup(t *testing.T, unit, events string) string {
 	t.Helper()
 	root := t.TempDir()
 	cgroup := "/user.slice/user-1000.slice/user@1000.service/app.slice/" + unit + ".scope"
 	if err := os.MkdirAll(filepath.Join(root, cgroup), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, cgroup, "memory.events"), []byte(events), 0o600); err != nil {
+	eventsPath := filepath.Join(root, cgroup, "memory.events")
+	if err := os.WriteFile(eventsPath, []byte(events), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	self := filepath.Join(t.TempDir(), "cgroup")
@@ -266,46 +268,77 @@ func fakeScopeCgroup(t *testing.T, unit, events string) {
 	oldSelf, oldRoot := selfCgroupPath, cgroupFSRoot
 	selfCgroupPath, cgroupFSRoot = self, root
 	t.Cleanup(func() { selfCgroupPath, cgroupFSRoot = oldSelf, oldRoot })
+	return eventsPath
 }
 
 func memoryEvents(oomKills int) string {
 	return fmt.Sprintf("low 0\nhigh 0\nmax 0\noom 7\noom_kill %d\noom_group_kill 3\nsock_throttled 0\n", oomKills)
 }
 
-// TestServerDeathNamesAnOOMKill pins the classification: an OOM kill is the
-// cause only when tmux died of SIGKILL and its own scope counted one. The
-// count alone is context, never a cause, and a count from a cgroup that is not
-// the unit's scope is not read at all.
+// TestServerDeathNamesAnOOMKill pins the classification. An OOM kill is the
+// cause only when tmux died of SIGKILL within the attribution window of its
+// scope's count rising. An older kill — a stray pane process OOM-killed while
+// the server lived on under OOMPolicy=continue — is context, never a cause
+// (Codex on #8112). A count from a cgroup that is not the unit's scope is not
+// read at all, and a caller without a watch records no OOM evidence.
 func TestServerDeathNamesAnOOMKill(t *testing.T) {
 	run := func(script string) error { return exec.Command("sh", "-c", script).Run() }
 	for name, tc := range map[string]struct {
-		unit, scopeUnit string
-		oomKills        int
-		script          string
-		wantKills       int
-		wantCause       string
-		wantDescribe    string
+		scopeUnit     string
+		before, after int
+		// roseAgo, when set, is how long before the death a periodic sample
+		// saw the count rise; zero leaves the rise for the death's own sample.
+		roseAgo      time.Duration
+		noWatch      bool
+		script       string
+		wantKills    int
+		wantCause    string
+		wantDescribe string
 	}{
-		"sigkill with an OOM kill": {
-			unit: "unit-oom", scopeUnit: "unit-oom", oomKills: 1, script: "kill -KILL $$",
+		"sigkill as the count rises": {
+			scopeUnit: "unit-oom", after: 1, script: "kill -KILL $$",
 			wantKills: 1, wantCause: ServerDeathCauseOOMKill,
 			wantDescribe: " — the kernel OOM killer ended it (1 OOM kill in its scope)",
 		},
-		"another exit with an OOM kill": {
-			unit: "unit-oom", scopeUnit: "unit-oom", oomKills: 2, script: "exit 3",
+		"sigkill while a large victim finishes exiting": {
+			scopeUnit: "unit-oom", after: 1, roseAgo: 3 * time.Second, script: "kill -KILL $$",
+			wantKills: 1, wantCause: ServerDeathCauseOOMKill,
+			wantDescribe: " — the kernel OOM killer ended it (1 OOM kill in its scope)",
+		},
+		"sigkill an hour after a stray's OOM kill": {
+			scopeUnit: "unit-oom", after: 1, roseAgo: time.Hour, script: "kill -KILL $$",
+			wantKills: 1, wantDescribe: " — 1 OOM kill in its scope while it ran",
+		},
+		"another exit as the count rises": {
+			scopeUnit: "unit-oom", after: 2, script: "exit 3",
 			wantKills: 2, wantDescribe: " — 2 OOM kills in its scope while it ran",
 		},
 		"sigkill without an OOM kill": {
-			unit: "unit-oom", scopeUnit: "unit-oom", oomKills: 0, script: "kill -KILL $$",
+			scopeUnit: "unit-oom", script: "kill -KILL $$",
 		},
 		"a cgroup that is not the unit's scope": {
-			unit: "unit-oom", scopeUnit: "some-other-unit", oomKills: 4, script: "kill -KILL $$",
+			scopeUnit: "some-other-unit", after: 4, script: "kill -KILL $$",
+		},
+		"no watch": {
+			scopeUnit: "unit-oom", after: 1, noWatch: true, script: "kill -KILL $$",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			fakeScopeCgroup(t, tc.scopeUnit, memoryEvents(tc.oomKills))
+			events := fakeScopeCgroup(t, tc.scopeUnit, memoryEvents(tc.before))
+			watch := newScopeOOMWatch("unit-oom", time.Now().Add(-2*time.Hour))
+			if err := os.WriteFile(events, []byte(memoryEvents(tc.after)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.roseAgo > 0 {
+				watch.sample(time.Now().Add(-tc.roseAgo))
+			}
 			home := t.TempDir()
-			recordServerDeath(home, tc.unit, time.Now().Add(-time.Minute), run(tc.script))
+			started := time.Now().Add(-2 * time.Hour)
+			if tc.noWatch {
+				recordServerDeath(home, "unit-oom", started, run(tc.script))
+			} else {
+				recordServerDeath(home, "unit-oom", started, run(tc.script), watch)
+			}
 			d, ok, err := ReadServerDeath(home)
 			if err != nil || !ok {
 				t.Fatalf("death marker not written (ok=%v err=%v)", ok, err)
@@ -327,6 +360,42 @@ func TestServerDeathNamesAnOOMKill(t *testing.T) {
 	}
 }
 
+// TestScopeOOMWatchSamplesWhileTmuxRuns pins the sampler: it sees a rise on
+// its own between baseline and death, halts idempotently, and starts nothing
+// when the baseline could not be read.
+func TestScopeOOMWatchSamplesWhileTmuxRuns(t *testing.T) {
+	events := fakeScopeCgroup(t, "unit-oom", memoryEvents(0))
+	watch := newScopeOOMWatch("unit-oom", time.Now())
+	watch.start(10 * time.Millisecond)
+	defer watch.halt()
+	if err := os.WriteFile(events, []byte(memoryEvents(1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		watch.mu.Lock()
+		rose := !watch.roseAt.IsZero()
+		watch.mu.Unlock()
+		if rose {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the sampler never saw the oom_kill count rise")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	watch.halt()
+	watch.halt()
+
+	fakeScopeCgroup(t, "some-other-unit", memoryEvents(0))
+	blind := newScopeOOMWatch("unit-oom", time.Now())
+	blind.start(10 * time.Millisecond)
+	if blind.stop != nil {
+		blind.halt()
+		t.Fatal("a watch whose baseline could not be read started a sampler")
+	}
+}
+
 func TestMemoryEventsOOMKillsMatchesTheExactKey(t *testing.T) {
 	if n, ok := memoryEventsOOMKills("oom 5\noom_group_kill 2\n"); ok {
 		t.Fatalf("oom and oom_group_kill were read as oom_kill = %d", n)
@@ -340,18 +409,20 @@ func TestMemoryEventsOOMKillsMatchesTheExactKey(t *testing.T) {
 }
 
 // TestDedicatedServerWrapperNamesAnOOMKilledServer drives the wrapper end to
-// end: tmux -D dies of SIGKILL while the wrapper's own scope counts an OOM
+// end: tmux -D dies of SIGKILL just as the wrapper's own scope counts an OOM
 // kill, so the existing death marker (#5429) and the server log both say the
 // kernel OOM killer ended it.
 func TestDedicatedServerWrapperNamesAnOOMKilledServer(t *testing.T) {
+	const unit = "agent-factory-tmux-server-oom-under-test"
+	// The kernel counts the kill in the scope, then delivers SIGKILL: the
+	// fake tmux -D does both, after the wrapper's baseline read 0.
+	events := fakeScopeCgroup(t, unit, memoryEvents(0))
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, dedicatedServerLogName)
 	tmuxShimOnPath(t, "#!/bin/sh\n"+
 		"if [ \"$1\" = \"show-options\" ]; then\n"+
 		"  printf '%s\\n' \"error connecting to /nonexistent (No such file or directory)\" >&2\n  exit 1\nfi\n"+
-		"if [ \"$1\" = \"-D\" ]; then kill -KILL $$; fi\nexit 0\n")
-	const unit = "agent-factory-tmux-server-oom-under-test"
-	fakeScopeCgroup(t, unit, memoryEvents(1))
+		"if [ \"$1\" = \"-D\" ]; then printf 'oom_kill 1\\n' >\""+events+"\"; kill -KILL $$; fi\nexit 0\n")
 	t.Setenv(dedicatedServerLogEnv, logPath)
 	t.Setenv(dedicatedServerUnitEnv, unit)
 

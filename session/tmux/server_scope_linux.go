@@ -527,6 +527,11 @@ func runDedicatedServer() error {
 	cmd.Stdout = writer
 	cmd.Stderr = writer
 	started := time.Now()
+	// The baseline sample precedes tmux, so any OOM kill in the scope while
+	// the server runs reads as a rise from it (#8111).
+	oom := newScopeOOMWatch(unit, started)
+	oom.start(scopeOOMSampleInterval)
+	defer oom.halt()
 	err = cmd.Run()
 	// The death marker is evidence for doctor's post-mortem, so it is written
 	// only on a definitive no-server read: a socket that still answers means
@@ -534,7 +539,7 @@ func runDedicatedServer() error {
 	// this wrapper died, and a read that did not answer proves nothing either
 	// way — a non-definitive exit never writes the marker (#7557).
 	if probeDedicatedServer() == dedicatedServerAbsent {
-		if death := recordServerDeath(filepath.Dir(logPath), unit, started, err); death.OOMKills > 0 {
+		if death := recordServerDeath(filepath.Dir(logPath), unit, started, err, oom); death.OOMKills > 0 {
 			_, _ = fmt.Fprintf(writer, "%s af: %s\n", time.Now().Format(time.RFC3339), death.Describe())
 		}
 	}
@@ -549,17 +554,20 @@ func runDedicatedServer() error {
 // recordServerDeath leaves the marker #5429 asked for: what this wrapper saw when
 // tmux ended. Who sent a signal is not knowable here, with one exception the
 // kernel does record: an OOM kill (#8111). The scope's memory.events counts
-// those, so a tmux that died of SIGKILL while its scope counted one is
-// recorded as ServerDeathCauseOOMKill. The count alone is not enough: under
+// those, and oom is the wrapper's watch over that count. A tmux that died of
+// SIGKILL within oomAttributionWindow of the count rising is recorded as
+// ServerDeathCauseOOMKill. The count alone is not enough: under
 // OOMPolicy=continue a stray pane process in the scope can be OOM-killed while
 // the server lives on, and a later unrelated death must not inherit it. For
 // everything else the exit code or signal, the uptime and the unit narrow it,
 // and the server log carries the rest.
 //
+// oom is optional: a caller without a watch records no OOM evidence at all.
+//
 // This record needs the wrapper alive after tmux, which OOMPolicy=continue
 // provides. Where systemd refused the property, an OOM kill stops the whole
 // scope, wrapper included, and no record is written.
-func recordServerDeath(home, unit string, started time.Time, runErr error) ServerDeath {
+func recordServerDeath(home, unit string, started time.Time, runErr error, oom ...*scopeOOMWatch) ServerDeath {
 	death := ServerDeath{
 		At:            time.Now(),
 		Unit:          unit,
@@ -577,9 +585,13 @@ func recordServerDeath(home, unit string, started time.Time, runErr error) Serve
 			}
 		}
 	}
-	if kills, ok := scopeOOMKills(unit); ok {
+	var watch *scopeOOMWatch
+	if len(oom) > 0 {
+		watch = oom[0]
+	}
+	if kills, known, recent := watch.atDeath(death.At); known {
 		death.OOMKills = kills
-		if kills > 0 && death.Signal == syscall.SIGKILL.String() {
+		if recent && death.Signal == syscall.SIGKILL.String() {
 			death.Cause = ServerDeathCauseOOMKill
 		}
 	}

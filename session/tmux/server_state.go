@@ -103,9 +103,10 @@ type ServerDeath struct {
 	Cause string `json:"cause,omitempty"`
 }
 
-// ServerDeathCauseOOMKill is the cause recorded when tmux died of SIGKILL while
-// its scope counted an OOM kill (#8111). It is systemd's own name for the
-// result, so the record and the journal say the same thing.
+// ServerDeathCauseOOMKill is the cause recorded when tmux died of SIGKILL
+// within seconds of an OOM kill in its scope (#8111). An earlier kill of some
+// other process in the scope only shows in OOMKills. It is systemd's own name
+// for the result, so the record and the journal say the same thing.
 const ServerDeathCauseOOMKill = "oom-kill"
 
 // Describe is the one-line form used in logs and `af doctor`.

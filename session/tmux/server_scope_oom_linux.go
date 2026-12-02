@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/sachiniyer/agent-factory/log"
 )
@@ -161,6 +162,113 @@ func scopeOOMKills(unit string) (int, bool) {
 		return 0, false
 	}
 	return memoryEventsOOMKills(string(events))
+}
+
+const (
+	// scopeOOMSampleInterval is how often the wrapper samples its scope's
+	// oom_kill counter while tmux runs: one small cgroupfs read per tick.
+	scopeOOMSampleInterval = time.Second
+	// oomAttributionWindow is how recently before tmux's death an OOM kill must
+	// have landed in its scope for the death to be named an OOM kill. The
+	// kernel counts the kill before it delivers SIGKILL, and a large victim
+	// can take seconds to finish exiting, so a sample may see the count rise
+	// a little before the wrapper sees tmux die.
+	oomAttributionWindow = 10 * time.Second
+)
+
+// scopeOOMWatch samples the dedicated server scope's oom_kill counter while
+// tmux runs (#8111). Under OOMPolicy=continue the counter only ever grows: a
+// stray pane process OOM-killed hours earlier leaves it positive for the rest
+// of the server's life, so the count at death cannot say whether tmux itself
+// was the victim. The watch remembers when the counter last rose, and a
+// SIGKILL death is attributed to the OOM killer only when a kill landed within
+// oomAttributionWindow of it.
+type scopeOOMWatch struct {
+	unit string
+
+	mu     sync.Mutex
+	value  int
+	known  bool
+	roseAt time.Time
+
+	stop chan struct{}
+	done chan struct{}
+}
+
+// newScopeOOMWatch takes the baseline sample. Take it before tmux starts, so
+// a kill during the server's life is a rise from it rather than part of it.
+func newScopeOOMWatch(unit string, at time.Time) *scopeOOMWatch {
+	w := &scopeOOMWatch{unit: unit}
+	w.sample(at)
+	return w
+}
+
+func (w *scopeOOMWatch) sample(at time.Time) {
+	n, ok := scopeOOMKills(w.unit)
+	if !ok {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.known && n > w.value {
+		w.roseAt = at
+	}
+	w.value, w.known = n, true
+}
+
+// start samples every interval until halt. A baseline that could not be read
+// starts nothing: a cgroup that is not the unit's scope, or a hierarchy
+// without memory.events, will not become one while the wrapper runs.
+func (w *scopeOOMWatch) start(every time.Duration) {
+	w.mu.Lock()
+	known := w.known
+	w.mu.Unlock()
+	if !known {
+		return
+	}
+	w.stop, w.done = make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(w.done)
+		ticker := time.NewTicker(every)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-w.stop:
+				return
+			case at := <-ticker.C:
+				w.sample(at)
+			}
+		}
+	}()
+}
+
+// halt stops the sampler and waits for it. Safe to call more than once from
+// the goroutine that started it.
+func (w *scopeOOMWatch) halt() {
+	if w == nil || w.stop == nil {
+		return
+	}
+	close(w.stop)
+	<-w.done
+	w.stop = nil
+}
+
+// atDeath halts the sampler, takes a last sample at the moment of death, and
+// reports the scope's lifetime OOM-kill count and whether a kill landed within
+// oomAttributionWindow before it. A nil watch knows nothing.
+func (w *scopeOOMWatch) atDeath(at time.Time) (kills int, known, recent bool) {
+	if w == nil {
+		return 0, false, false
+	}
+	w.halt()
+	w.sample(at)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.known {
+		return 0, false, false
+	}
+	recent = !w.roseAt.IsZero() && at.Sub(w.roseAt) <= oomAttributionWindow
+	return w.value, true, recent
 }
 
 // memoryEventsOOMKills parses the oom_kill line of a memory.events file. The
