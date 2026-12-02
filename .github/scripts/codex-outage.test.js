@@ -344,8 +344,9 @@ test('#8138: a run stops at the call budget and records how far it got', async (
   const state = readRecord(record);
   assert.ok(state.incomplete, 'the record marks the scan incomplete');
   assert.match(state.incomplete.reason, /budget/);
-  // The durable cursor: coverage ends just above the PR the run declined.
-  assert.equal(state.scan.reached, '2026-09-05T07:00:00.001Z');
+  // The checkpoint does not move on a stopped run: only its pool grows, by
+  // the two PRs it finished reading.
+  assert.equal(state.scan.k, '2026-09-04T23:59:59.999Z');
   assert.deepEqual(Object.keys(state.scan.events).sort(), ['1', '2'],
     'the two read PRs carry their folded events into the record');
   assert.equal(state.scan.events['1'].u, t(9));
@@ -390,8 +391,8 @@ test('#8138: the next run resumes from the cursor instead of restarting', async 
   // The pooled notice from run 1 still opens the episode at t(2): the fold
   // sees the merged stream of pooled and fresh events.
   assert.deepEqual(state.episodes.map(e => [e.start, e.end]), [[t(2), t(5)]]);
-  assert.equal(state.scan.reached, '2026-09-05T00:00:00.000Z',
-    'a finished scan settles coverage down to the scan horizon');
+  assert.equal(state.scan.k, '2026-09-04T23:59:59.999Z',
+    'the recompute window still reaches below the scan floor, so the checkpoint stays at it');
   assert.deepEqual(Object.keys(state.scan.events).sort(), ['1', '2', '3', '4']);
 });
 
@@ -422,8 +423,8 @@ test('#8138: a complete sweep still detects episodes as before', async () => {
   assert.match(record.body, /Unavailable since 2026-09-05T02/);
   assert.match(record.body, /Recovered: 2026-09-05T05/);
   assert.deepEqual(state.episodes.map(e => [e.start, e.end]), [[t(2), t(5)]]);
-  assert.ok(state.scan, 'the complete record carries the cursor');
-  assert.equal(state.scan.reached, '2026-09-05T00:00:00.000Z');
+  assert.ok(state.scan, 'the complete record carries the checkpoint');
+  assert.equal(state.scan.k, '2026-09-04T23:59:59.999Z');
 });
 
 test('#8138: a merged PR read by a stopped run re-attributes from its pool entry — no re-read', async () => {
@@ -455,7 +456,7 @@ test('#8138: a merged PR read by a stopped run re-attributes from its pool entry
   const stopped = readRecord(record);
   assert.ok(stopped.incomplete);
   assert.deepEqual(stopped.scan.events['1'], {
-    u: t(9), e: [{ t: t(2), u: 'https://example.com/2', p: 1, k: 'usage-limit',
+    u: t(9), e: [{ t: t(2), u: 'https://example.com/2', k: 'usage-limit',
       b: limits[0] }], m: t(4), n: [t(2)] },
     'the stopped run persists the merge-attribution inputs with its coverage');
   calls = [];
@@ -509,15 +510,67 @@ test('#8138: a settled PR\'s merge reattributes when new evidence splits its epi
     'the earlier fragment does not inherit it');
 });
 
-test('#8138: the rendered record stays under the comment ceiling without losing settled evidence', async () => {
-  // Codex review repro: 40 unchanged PRs each carrying long usage-limit
-  // notices overflow the comment ceiling. Shrinking may strip pooled bodies
-  // but must not drop a settled PR's evidence behind its coverage stamp —
-  // the next sweep would rebuild the same episode differently (its start
-  // moved an hour in the report). Events are the fold's only inputs.
+test('#8138: a live-shaped record converges — one run settles it, and a quiet hour reads nothing', async () => {
+  // #3932 on 2026-12-02: a complete record with no checkpoint, every episode
+  // frozen, its history alone rendering past 65,536 characters. The v2 cursor
+  // evicted every pooled entry to fit a 60k bound on such a record, so from
+  // its second run every hour re-read the newest PRs to the budget and stayed
+  // incomplete. The checkpoint must settle in one run, then read only change.
+  const iso = ms => new Date(ms).toISOString();
+  const observedAt = '2026-12-02T17:00:00.000Z';
+  const frozen = Array.from({ length: 90 }, (_, i) => {
+    const start = Date.parse('2026-09-06T00:00:00.000Z') + i * 6 * 3600e3;
+    return { start: iso(start), end: iso(start + 600e3), merged: [],
+      latest: { time: iso(start), url: `https://example.com/frozen/${i}`,
+        body: `${limits[1]} ${'detail '.repeat(60)}` },
+      recovery: `https://example.com/frozen-recovery/${i}` };
+  });
+  const legacy = render(frozen, observedAt);
+  assert.ok(legacy.length > 65536, `history alone must pass the old bound: ${legacy.length}`);
+  // A month of PRs, one an hour, newest first, each holding one verdict.
+  const pulls = Array.from({ length: 24 * 30 }, (_, i) => {
+    const updated = iso(Date.parse(observedAt) + 3600e3 - i * 3600e3);
+    return { number: 9000 - i, created_at: updated, updated_at: updated, merged_at: null, head: { sha: head } };
+  });
+  let record = { id: 42, user: { login: 'sachiniyer' }, body: legacy };
+  let reads = 0;
+  const api = async (route, options = {}) => {
+    if (options.method) { record = { ...record, body: options.body }; return record; }
+    if (route.includes('/issues/3932/comments')) return [record];
+    if (route.includes('/pulls?')) {
+      const page = Number(/[?&]page=(\d+)/.exec(route)[1]);
+      return pulls.slice((page - 1) * 100, page * 100);
+    }
+    const match = /\/issues\/(\d+)\/comments/.exec(route);
+    if (!match) return [];
+    reads += 1;
+    const pull = pulls.find(p => p.number === Number(match[1]));
+    return [comment(0, `Codex Review\nReviewed commit: \`${head.slice(0, 10)}\``,
+      { created_at: pull.updated_at, html_url: `https://example.com/verdict/${pull.number}` })];
+  };
+  const run = async (at) => { reads = 0; await sweep(api, 'owner/repo', at); return readRecord(record); };
+  const window = pulls.filter(p => Date.parse(p.updated_at) > Date.parse(observedAt) - 24 * 3600e3).length;
+  const first = await run('2026-12-02T18:01:00.000Z');
+  assert.ok(!first.incomplete, 'the first run completes');
+  assert.equal(reads, window, 'it reads only the PRs inside the recompute window below observedAt');
+  assert.deepEqual(first.episodes, frozen, 'frozen history is untouched, field for field');
+  for (const hour of [19, 20, 21]) {
+    const state = await run(`2026-12-02T${hour}:01:00.000Z`);
+    assert.ok(!state.incomplete, `the ${hour}:01 run stays complete`);
+    assert.equal(reads, 0, `the quiet ${hour}:01 run reads nothing`);
+    assert.ok(Object.keys(state.scan.events).length < window, 'the pool holds the window, not the month');
+  }
+});
+
+test('#8138: a pool over its cap is a cache miss — the next run re-reads, and nothing moves', async () => {
+  // Codex review repro shape: 40 unchanged PRs each carrying four long
+  // usage-limit notices. Their pool outgrows its cap, so it is cut to merge
+  // stubs; the next run re-reads those PRs instead of trusting a partial pool,
+  // and rebuilds the identical episode — a cache miss, never a moved boundary.
   const pulls = Array.from({ length: 40 }, (_, i) => ({
     number: i + 1, updated_at: t(9), merged_at: null, head: { sha: head } }));
   let record;
+  let reads = 0;
   const api = async (route, options = {}) => {
     if (options.method) {
       record = { id: 42, user: { login: 'sachiniyer' }, body: options.body };
@@ -526,32 +579,116 @@ test('#8138: the rendered record stays under the comment ceiling without losing 
     if (route.includes('/issues/3932/comments')) return record ? [record] : [];
     if (route.includes('/pulls?')) return pulls;
     if (/issues\/\d+\/comments/.test(route)) {
-      return Array.from({ length: 4 }, () =>
-        comment(2, limits[0] + '\n' + 'x'.repeat(4000)));
+      reads += 1;
+      return Array.from({ length: 4 }, (_, j) => comment(2 + j, `${limits[0]}\n${'x'.repeat(4000)}`,
+        { html_url: `https://example.com/${route}/${j}` }));
     }
     return [];
   };
   await sweep(api, 'owner/repo', t(10));
-  assert.ok(record.body.length <= 60000, `record must fit the comment ceiling: ${record.body.length}`);
-  const state = readRecord(record);
-  assert.ok(state.scan, 'a bounded record still parses and carries the cursor');
-  assert.equal(Object.keys(state.scan.events).length, 40,
-    'every covered PR keeps its entry — coverage is never orphaned from its evidence');
-  const stored = Object.values(state.scan.events).reduce((n, e) => n + e.e.length, 0);
-  assert.equal(stored, 160, 'settled events survive the size bound — only their bodies shrink');
-  assert.equal(state.episodes[0].start, t(2));
-  // The second sweep reads nothing and must rebuild the identical episode —
-  // the repro that dropped evidence moved the start an hour.
+  const first = readRecord(record);
+  assert.equal(first.episodes[0].start, t(2));
+  assert.deepEqual(first.scan.events, {}, 'the oversized pool is cut back, never trimmed into partial evidence');
+  reads = 0;
+  await sweep(api, 'owner/repo', t(11));
+  assert.equal(reads, 40, 'a cut pool claims no read, so every PR is read again');
+  assert.deepEqual(readRecord(record).episodes, first.episodes, 'the rebuilt episode is identical');
+});
+
+test('#8138: an artifact stamped after the run reads its clock still reaches a later fold', async () => {
+  // Codex review repro: the notice lands one second past this run's horizon,
+  // so this run cannot fold it — and next hour the PR's stamp still matches,
+  // so the pool must have kept the event rather than dropped it.
+  const late = '2026-09-05T10:00:01.000Z';
+  const pulls = [{ number: 1, updated_at: late, merged_at: null, head: { sha: head } }];
+  let record = { id: 42, user: { login: 'sachiniyer' }, body: render([], t(9)) };
   let reads = 0;
-  const counting = async (route, options = {}) => {
-    if (/issues\/(?!3932)\d+\/comments/.test(route) || /pulls\/\d+\/comments/.test(route)
-      || /pulls\/\d+\/reviews/.test(route)) reads += 1;
-    return api(route, options);
+  const api = async (route, options = {}) => {
+    if (options.method) { record = { ...record, body: options.body }; return record; }
+    if (route.includes('/issues/3932/comments')) return [record];
+    if (route.includes('/pulls?')) return pulls;
+    if (route.includes('/issues/1/comments')) {
+      reads += 1;
+      return [comment(10, limits[0], { created_at: late })];
+    }
+    return [];
   };
-  await sweep(counting, 'owner/repo', t(11));
-  assert.equal(reads, 0, 'settled PRs are skipped — their stamps still match');
-  assert.equal(readRecord(record).episodes[0].start, t(2),
-    'the pooled evidence reproduces the same episode — no silent drift');
+  await sweep(api, 'owner/repo', t(10));
+  assert.deepEqual(readRecord(record).episodes, [], 'the run cannot see past its own clock');
+  reads = 0;
+  await sweep(api, 'owner/repo', t(11));
+  assert.equal(reads, 0, 'the stamp matches, so the PR is not read again');
+  assert.deepEqual(readRecord(record).episodes.map(e => [e.start, e.end]), [[late, null]],
+    'the pooled event opens the episode a full fold opens');
+});
+
+// A seeded PRNG keeps the differential test below reproducible.
+function mulberry32(seed) {
+  return () => {
+    seed = (seed + 0x6D2B79F5) | 0;
+    let r = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    r = (r + Math.imul(r ^ (r >>> 7), 61 | r)) ^ r;
+    return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+test('#8138: across random histories, budgets and run timings, the record equals a from-scratch fold', async () => {
+  // The invariant every Codex finding on #8140 was a counterexample to: once
+  // a run completes, the record's episodes deep-equal one aggregate() over
+  // every PR. Histories grow as GitHub's do — each artifact lands at the
+  // current instant on a new or an existing open PR and bumps its updated_at;
+  // some runs read their clock just before the newest artifacts landed.
+  const iso = ms => new Date(ms).toISOString();
+  const failure = 'Codex Review: Something went wrong. Try again later by commenting "@codex review". Unknown error';
+  for (let seed = 1; seed <= 40; seed++) {
+    const rand = mulberry32(seed);
+    const pick = n => Math.floor(rand() * n);
+    const pulls = [];
+    let record = null;
+    const api = async (route, options = {}) => {
+      if (options.method) {
+        record = { id: 42, user: { login: 'sachiniyer' }, body: options.body };
+        return record;
+      }
+      if (route.includes('/issues/3932/comments')) return record ? [record] : [];
+      if (route.includes('/pulls?')) {
+        const page = Number(/[?&]page=(\d+)/.exec(route)[1]);
+        return [...pulls].sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at) || b.number - a.number)
+          .slice((page - 1) * 100, page * 100).map(({ artifacts, ...pull }) => ({ ...pull }));
+      }
+      const match = /\/issues\/(\d+)\/comments/.exec(route);
+      return match ? pulls.find(p => p.number === Number(match[1])).artifacts.map(a => ({ ...a })) : [];
+    };
+    let clock = Date.parse('2026-09-05T01:00:00.000Z');
+    let artifactId = 0;
+    for (let step = 0; step < 40; step++) {
+      clock += (5 + pick(240)) * 60e3;
+      for (let n = pick(4); n > 0; n--) {
+        let pull = pulls.length && rand() < 0.7 ? pulls[pick(pulls.length)] : null;
+        if (!pull || pull.merged_at) {
+          pull = { number: pulls.length + 1, created_at: iso(clock), updated_at: iso(clock),
+            merged_at: null, head: { sha: head }, artifacts: [] };
+          pulls.push(pull);
+        }
+        const roll = rand();
+        const body = roll < 0.55 ? `Codex Review\nReviewed commit: \`${head.slice(0, 10)}\``
+          : roll < 0.8 ? limits[pick(limits.length)] : roll < 0.93 ? failure : environmentMissing;
+        pull.artifacts.push({ user: { login: 'chatgpt-codex-connector[bot]' }, created_at: iso(clock),
+          body, html_url: `https://example.com/a/${++artifactId}` });
+        pull.updated_at = iso(clock);
+        if (rand() < 0.15) pull.merged_at = iso(clock);
+      }
+      if (rand() < 0.6) {
+        const at = iso(clock + (rand() < 0.2 ? -30e3 : 60e3));
+        await sweep(api, 'owner/repo', at, { scanBudget: 4 + pick(40) });
+      }
+    }
+    clock += 60e3;
+    await sweep(api, 'owner/repo', iso(clock), { scanBudget: 100000 });
+    const state = record && readRecord(record);
+    assert.ok(!state?.incomplete, `seed ${seed}: an unbounded final run completes`);
+    assert.deepEqual(state ? state.episodes : [], aggregate(pulls, iso(clock)), `seed ${seed}`);
+  }
 });
 
 test('#8138: a pool written by another classifier version is re-collected', async () => {
@@ -1684,16 +1821,16 @@ test('#7967: the pre-wait write carries the live record on stdin, past the argv 
   assert.ok(graphqlWrites[0].length > 131072, 'the stdin payload carries the whole body');
   // N3: the pre-wait record is master's incomplete record verbatim except
   // the reason text and the named reset — same episodes, same observedAt. It
-  // also carries the #8138 cursor: an unsettled (non-frozen) record claims no
-  // coverage (reached = now), so the backlog drains under the budget.
+  // also carries the #8138 checkpoint, unmoved: this legacy record's open
+  // episode starts after the scan floor, so the checkpoint sits at the floor,
+  // and PR 2's read never finished, so the pool is empty.
   const expected = render(readRecord({ body: recordBody, user: { login: 'sachiniyer' } }).episodes, t(10), {
     at: t(10),
     reason: 'a rate-limit refusal outlived its retries; the sweep is waiting for the core quota reset',
     quotaResetAt: '2026-11-29T04:35:00.000Z',
     quotaResetPool: 'core',
     observedAt: '2026-11-29T03:00:00.000Z',
-  }, { v: 2, since: '2026-09-05T00:00:00.000Z', reached: t(10), topStart: t(9),
-    merged: { 2: t(2) }, events: {} });
+  }, { v: 3, k: '2026-09-04T23:59:59.999Z', at: null, events: {} });
   assert.equal(graphqlWrites[0], expected);
   assert.deepEqual(sleeps, [60000, 60000, 60000, 370000]);
 });

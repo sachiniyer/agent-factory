@@ -909,45 +909,46 @@ no new issue or per-PR outage comment is opened. Run with a final `--dry-run`
 argument to inspect the proposed body without writing it.
 
 The sweep paginates PRs in updated order back to the #3932 evidence window
-(2026-09-05 UTC) on bootstrap, including open and closed PRs. Later sweeps use a
-named 24-hour recompute window: a completed episode's boundaries and outage
-evidence are frozen only when
-its recovery is older than `now - 24h`. The scan horizon is 1 ms after the
-latest frozen recovery, or the bootstrap boundary when none is frozen, and the
-fold rebuilds everything after that boundary with the current classifier. This
-lets corrected classification discover earlier evidence and wholly missed
-recent episodes without re-aggregating frozen history. With no episode inside
-the window, the latest frozen recovery supplies the same scan start as before.
+(2026-09-05 UTC) on bootstrap, including open and closed PRs. After that it
+resumes from a checkpoint the record JSON carries in `scan` (#8138): `k`, an
+instant at or before which every event is already folded, and `at`, the episode
+still open at `k` as it stood then. The episodes that ended by `k` are final —
+their boundaries and outage evidence never change again, though they still take
+merge attribution. A complete sweep advances `k` to `now - 24h`, a named
+24-hour recompute window: everything above `k` is re-folded on every run with
+the current classifier, so corrected classification and late evidence still
+reach recent episodes, and wholly missed recent episodes are found, without
+re-aggregating settled history. History older than the window below a complete
+sweep is settled whether or not an outage ended there, so a quiet month costs
+nothing to re-scan. (Before #8138, everything after the latest frozen recovery
+was re-scanned and re-folded every run — months of PRs after a long quiet
+period — so a classifier fix reached that far back; now it reaches the
+recompute window.)
+
+Each run lists only PRs updated after `k` — a PR last updated at or before it
+holds no later event — and reads only those whose stamp in the pool no longer
+matches. The pool, `scan.events`, holds each PR updated after `k` with the
+`updated_at` it was read at and its events after `k`; a merged PR that could be
+degraded also carries its attribution inputs (`m` merged_at, `n` qualifying
+notice times), so a later fold re-places the count on its own boundaries
+without re-reading it. Events are pooled even when they land after the run's
+own clock, so an artifact that arrives mid-run reaches the next fold. The fold
+resumes from the checkpoint over the pooled and fresh events, so it sees exactly
+the stream a from-scratch fold would; a test pins that equality across random
+histories, call budgets and run timings. The pool is a cache, not evidence: if
+it outgrows 30,000 characters it is cut back to merge stubs and the next run
+re-reads the window, a cache miss that moves no boundary.
 
 One run's API cost is bounded at 500 `gh api` calls inside the scan — an hour's
-shared core quota is 5000 and the repo's other automation draws from it, so the
-sweep stays well under its share even on the first run over a fresh record.
-To keep that bound without re-walking months of PRs, the record JSON carries a
-durable cursor in `scan`: `reached`, an `updated_at` watermark below which every
-PR has been read; `events`, each covered PR's folded evidence pooled with the
-`updated_at` it was read at — and, for a merged PR, the inputs its merge
-attribution needs (`m` merged_at, `n` qualifying notice times, `c` covering
-verdict) so a later fold re-places the count on rebuilt boundaries rather than
-re-reading; and `merged`, the attribution map for covered PRs whose records
-predate the pool. A PR is re-read when it is unpooled or its `updated_at`
-moved — a new artifact bumps it — and skipped when its pooled stamp still
-matches, or when it sits in the already-covered band between `reached` and
-the freshness bound (the last complete `observedAt` minus the recompute window;
-while a backlog remains below `reached` the bound is the horizon itself, so the
-backlog drains first). The fold is unchanged — it sees the merged stream of
-pooled and fresh events, so episode detection, freezing, and attribution behave
-exactly as a full rescan. A run that exhausts its budget mid-list writes the
-record marked incomplete with the cursor advanced to where it stopped — the
-same honest-incomplete shape #8063 gives a dead window — and the next hourly
-run resumes rather than restarting. Records written before the cursor existed
-are still read: one whose episodes are all frozen claims coverage down to the
-horizon (its last complete fold already accounted for that history), and one
-with an unfrozen episode claims none, so its backlog is re-collected once under
-the budget. The record also stays under the comment ceiling: pooled bodies hold
-a headline (verdicts carry none, and a body no `latest` renders is dropped),
-and if the pool still overflows the bound sheds whole coverage entries and
-lifts `reached` above their `updated_at` so the next run re-collects them —
-coverage is claimed only where its evidence survives.
+shared core quota is 5000 and the repo's other automation draws from it. The
+steady state, about 25 PRs updated a day, costs a few dozen calls an hour. A run
+that exhausts its budget writes the record marked incomplete, the same
+honest-incomplete shape #8063 gives a dead window, with the last complete
+episodes verbatim and its completed reads added to the pool, so the next hourly
+run resumes rather than restarting. Records written before the checkpoint
+existed are still read: the checkpoint starts 24 hours below their last complete
+observation, lowered to just before any episode still open there, which is then
+rebuilt from live reads.
 An episode starts at the first observed known limit or transient
 failure, not the preceding verdict. An unrecognised response extends an episode
 already open but does not open one by itself. The sweep reads **both**

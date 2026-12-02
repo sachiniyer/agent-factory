@@ -2,10 +2,11 @@
 // reads it; availability here never substitutes for its per-head evidence.
 const POLICY_ISSUE = 3932;
 const MARKER = '<!-- codex-reviewer-outage:v1 ';
-// Bootstrap includes the evidence window on #3932. Later sweeps retain closed
-// episodes only after their recovery leaves the 24h recompute window. Episodes
-// after the last frozen recovery are rebuilt, so classifier fixes can discover
-// earlier evidence without letting the rolling scan duplicate older outages.
+// Bootstrap includes the evidence window on #3932. History settles once it is
+// older than the 24h recompute window below a complete sweep — the sweep's
+// checkpoint (#8138) — and the window above it is rebuilt every run, so
+// classifier fixes and late evidence still reach recent episodes without the
+// rolling scan duplicating older outages or re-reading settled history.
 const SCAN_SINCE = '2026-09-05T00:00:00.000Z';
 const RECOMPUTE_WINDOW_MS = 24 * 60 * 60 * 1000;
 const time = (value) => Date.parse(value || '');
@@ -17,11 +18,12 @@ const causeLabel = kind => ({
 const hours = (start, end) => (Math.max(0, time(end) - time(start)) / 3600000).toFixed(1);
 
 // Every foldable event one scanned PR yields: a Codex artifact classified as
-// a real verdict (recovery evidence) or a reviewer-unavailable notice. The
-// sweep tags each event with the PR number (`p`) so the durable event pool in
-// the record can replace one PR's earlier snapshot when it is rescanned rather
-// than duplicating it (#8138).
-function pullEvents(pull, now, since) {
+// a real verdict (recovery evidence) or a reviewer-unavailable notice. Events
+// before `since` are dropped; later ones are kept even past the run's clock —
+// an artifact that lands between the sweep reading `now` and reading its PR
+// must reach a later fold through the checkpoint pool rather than vanish
+// behind a matching stamp (#8138 review). Every fold filters on `now` itself.
+function pullEvents(pull, since) {
   const evidence = require('./auto-gate.js').codexEvidence;
   const events = [];
   for (const artifact of pull.artifacts) {
@@ -41,17 +43,66 @@ function pullEvents(pull, now, since) {
     const eventBody = unavailable?.kind === 'unrecognised' ? unavailable.cause : body;
     for (const response of responses) {
       const at = time(response.time);
-      if (!Number.isFinite(at) || at > time(now) || at < time(since)) continue;
-      events.push({ ...response, url: artifact.html_url, body: eventBody, p: pull.number });
+      if (!Number.isFinite(at) || at < time(since)) continue;
+      events.push({ ...response, url: artifact.html_url, body: eventBody });
     }
   }
   return events;
 }
 
-// The merge-attribution inputs for one PR, persisted in its pool entry: the
-// qualifying notice times and whether a covering verdict beat the merge —
-// everything a later fold needs to re-place the count on rebuilt boundaries
-// (#8138 review). Computed once, at read time, against the raw artifacts.
+// Verdict wins a timestamp tie. A real verdict is recovery even if it reports
+// findings; recovery means review capacity returned, not that the code is clean.
+// The url breaks any remaining tie, so the fold does not depend on the order
+// its events were collected in — a fresh scan and a checkpoint resume read the
+// same stream (#8138).
+const eventOrder = (a, b) =>
+  time(a.time) - time(b.time) ||
+  Number(!!a.verdict) - Number(!!b.verdict) ||
+  Number(a.kind === 'unrecognised') - Number(b.kind === 'unrecognised') ||
+  Number(String(a.url) > String(b.url)) - Number(String(a.url) < String(b.url));
+
+// The fold. `state` is { episodes, active }: the episodes so far and the one
+// still open, if any. That pair is all the fold carries from one event to the
+// next, which is what lets the sweep checkpoint it and resume later (#8138).
+function foldEvents(state, events) {
+  for (const event of events) {
+    if (event.verdict) {
+      if (state.active) {
+        state.active.end = event.time;
+        state.active.recovery = event.url;
+        state.active = null;
+      }
+      continue;
+    }
+    // An unrecognised Codex response strongly says that no review happened,
+    // but by itself is weak evidence of a repository-wide outage. It extends
+    // an episode opened by a known limit/failure and never opens one alone.
+    if (!state.active && event.kind === 'unrecognised') continue;
+    if (!state.active) {
+      state.active = { start: event.time, end: null, latest: null, merged: [], causes: [] };
+      state.episodes.push(state.active);
+    }
+    state.active.causes ||= [];
+    if (!state.active.causes.includes(event.kind)) state.active.causes.push(event.kind);
+    state.active.latest = { time: event.time, url: event.url, body: event.body, kind: event.kind };
+  }
+  return state;
+}
+
+// A deep-enough copy that a fold can mutate. Keys a stored episode lacks stay
+// absent: early #3932 episodes predate `causes`, and re-rendering them must
+// not grow fields they were never written with.
+function cloneEpisode(episode) {
+  const copy = { ...episode, merged: [...(episode.merged || [])] };
+  if (episode.causes) copy.causes = [...episode.causes];
+  if (episode.latest) copy.latest = { ...episode.latest };
+  return copy;
+}
+
+// The merge-attribution inputs for one PR: the qualifying notice times and
+// whether a covering verdict beat the merge. Computed once, at read time,
+// against the raw artifacts — the checkpoint pool persists them so a later
+// fold re-places the count on its own boundaries without re-reading (#8138).
 function mergeEvidence(pull) {
   const merged = time(pull.merged_at);
   if (!Number.isFinite(merged)) return null;
@@ -60,6 +111,12 @@ function mergeEvidence(pull) {
   const notices = artifacts.filter(a => evidence.isCodexUsageLimitArtifact(a))
     .map(a => a.created_at || a.submitted_at || a.updated_at)
     .filter(at => Number.isFinite(time(at)) && time(at) <= merged);
+  // #3932's reconstruction: an observed limit before merge and no verdict
+  // covering the merged head at that time. Late reviews cannot erase a merge.
+  // "Covering" admits the same head names the gate accepted at merge time
+  // (#4238): the sweep stores updateBranchContentHead's proof on
+  // pull.contentHead, and evidenceHeadShasFor keeps this check and the gate's
+  // on one equivalence (#4241) — a second copy would drift again.
   const covering = evidence.evidenceHeadShasFor(pull.head.sha, pull.contentHead);
   const covered = artifacts.some(a => covering.some(sha => {
     const verdict = evidence.parseVerdictArtifact(a, sha, artifacts, summaryCommitSince(pull, sha, merged));
@@ -86,97 +143,31 @@ function attributeMerge(episodes, notices, merged, now) {
   return attributed;
 }
 
-// extraEvents carries the events an earlier covering run already settled
-// (#8138): the record stores them pooled so the fold below sees the same
-// stream a full rescan would, without re-reading the covered PRs.
-// pooledMerges carries those PRs' persisted merge-attribution inputs so the
-// count re-lands on the rebuilt boundaries; storedMerged is the fallback for
-// covered PRs whose records predate the pool — keyed to the attributed
-// episode's start, a rebuilt episode holding that start inherits the count.
-function aggregate(pulls, now = new Date().toISOString(), since = SCAN_SINCE,
-  frozen = [], extraEvents = [], storedMerged = {}, pooledMerges = {}) {
-  const events = [];
-  for (const event of extraEvents) {
-    const at = time(event.time);
-    if (Number.isFinite(at) && at <= time(now) && at >= time(since)) events.push(event);
-  }
-  for (const pull of pulls) events.push(...pullEvents(pull, now, since));
-  // Verdict wins a timestamp tie. A real verdict is recovery even if it reports
-  // findings; recovery means review capacity returned, not that the code is clean.
-  events.sort((a, b) =>
-    time(a.time) - time(b.time) ||
-    Number(!!a.verdict) - Number(!!b.verdict) ||
-    Number(a.kind === 'unrecognised') - Number(b.kind === 'unrecognised'));
-  // Keep frozen episode boundaries, but include them in merge attribution.
-  const episodes = frozen.map(episode => ({ ...episode, merged: [...episode.merged] }));
-  let active;
-  for (const event of events) {
-    if (event.verdict) {
-      if (active) {
-        active.end = event.time;
-        active.recovery = event.url;
-        active = null;
-      }
-    } else {
-      // An unrecognised Codex response strongly says that no review happened,
-      // but by itself is weak evidence of a repository-wide outage. It extends
-      // an episode opened by a known limit/failure and never opens one alone.
-      if (!active && event.kind === 'unrecognised') continue;
-      if (!active) {
-        active = { start: event.time, end: null, latest: null, merged: [], causes: [] };
-        episodes.push(active);
-      }
-      if (!active.causes.includes(event.kind)) active.causes.push(event.kind);
-      active.latest = { time: event.time, url: event.url, body: event.body, kind: event.kind };
-    }
-  }
-  for (const pull of pulls) {
-    const merged = time(pull.merged_at);
-    if (!Number.isFinite(merged) || merged > time(now)) continue;
-    // Replace this scanned PR's prior attribution, including in frozen history.
-    // Unscanned PRs retain their recorded counts.
-    for (const episode of episodes) episode.merged = episode.merged.filter(n => n !== pull.number);
-    // #3932's reconstruction: an observed limit before merge and no verdict
-    // covering the merged head at that time. Late reviews cannot erase a merge.
-    // "Covering" admits the same head names the gate accepted at merge time
-    // (#4238): the sweep stores updateBranchContentHead's proof on
-    // pull.contentHead, and evidenceHeadShasFor keeps this check and the gate's
-    // on one equivalence (#4241) — a second copy would drift again.
-    const inputs = mergeEvidence(pull);
-    const attributed = attributeMerge(episodes, inputs.notices, merged, now);
-    if (attributed && !inputs.covered) attributed.merged.push(pull.number);
-  }
-  const scannedNumbers = new Set(pulls.map(pull => pull.number));
-  // A covered PR this run did not rescan reattributes itself: its pool entry
-  // carries the merge's inputs, so the count lands on the episode the rebuilt
-  // boundaries actually hold — including when fresh evidence split the
-  // episode it was first counted against.
-  for (const [pr, merge] of Object.entries(pooledMerges)) {
-    const number = Number(pr);
-    if (scannedNumbers.has(number) || !merge) continue;
-    const merged = time(merge.merged_at);
-    if (!Number.isFinite(merged) || merged > time(now)) continue;
+// Re-place the degraded-merge count of every PR in `merges` ([number, inputs]
+// pairs): its previous attribution is removed — including from frozen
+// history — and its inputs land it on the boundaries the fold just drew. PRs
+// not listed keep their recorded counts.
+function attributeMerges(episodes, merges, now) {
+  for (const [number, merge] of merges) {
+    for (const episode of episodes) episode.merged = episode.merged.filter(n => n !== number);
+    const merged = time(merge?.merged_at);
+    if (!merge || merge.covered || !Number.isFinite(merged) || merged > time(now)) continue;
     const attributed = attributeMerge(episodes, merge.notices, merged, now);
-    if (attributed && !merge.covered && !attributed.merged.includes(number)) {
-      attributed.merged.push(number);
-    }
-  }
-  // A PR this run did not rescan and whose pool entry predates merge evidence
-  // keeps the attribution the last covering fold recorded (#8138): reattach it
-  // to the rebuilt episode with the same start, or to the rebuilt episode
-  // whose span absorbed that start.
-  for (const [pr, start] of Object.entries(storedMerged)) {
-    const number = Number(pr);
-    if (scannedNumbers.has(number) || pooledMerges[pr]) continue;
-    const target = episodes.find(episode => episode.start === start) ||
-      [...episodes].reverse().find(episode =>
-        time(episode.start) <= time(start) && time(start) <= time(episode.end || now));
-    if (target) target.merged.push(number);
+    if (attributed) attributed.merged.push(number);
   }
   for (const episode of episodes) {
     episode.merged = [...new Set(episode.merged)].sort((a, b) => a - b);
   }
-  return episodes;
+}
+
+// A from-scratch fold of `pulls` over frozen history: frozen boundaries stay
+// put but still take merge attribution.
+function aggregate(pulls, now = new Date().toISOString(), since = SCAN_SINCE, frozen = []) {
+  const events = pulls.flatMap(pull => pullEvents(pull, since))
+    .filter(event => time(event.time) <= time(now)).sort(eventOrder);
+  const state = foldEvents({ episodes: frozen.map(cloneEpisode), active: null }, events);
+  attributeMerges(state.episodes, pulls.map(pull => [pull.number, mergeEvidence(pull)]), now);
+  return state.episodes;
 }
 
 // Reconstruct the anchor as of the row/merge, so a later rewind cannot erase
@@ -316,8 +307,8 @@ function render(episodes, now, incomplete = null, scan = null) {
     lines.push(`### Unavailable since ${episode.start}`, `${hours(episode.start, episode.end || horizon)}h elapsed.`,
       `Observed causes: ${(episode.causes || []).map(causeLabel).join(', ') || 'not recorded'}.`,
       `Latest reviewer-unavailable notice: [${episode.latest.time}](${episode.latest.url})`,
-      // A pooled event promoted to `latest` can arrive without its body — the
-      // size bound strips bodies the written record didn't render (#8138).
+      // A pooled notice whose artifact had an empty body is stored without
+      // one (#8138); its kind stands in for the quote.
       `> ${escapeCommentDelimiters(episode.latest.body || `(${causeLabel(episode.latest.kind)})`).replace(/\n/g, '\n> ')}`,
       `Degraded merges: ${episode.merged.length}${episode.merged.length ? ` (${episode.merged.map(n => `#${n}`).join(', ')})` : ''}.`,
       episode.end ? `Recovered: ${episode.end} — [first real verdict](${episode.recovery}). Final degraded-merge count: ${episode.merged.length}.`
@@ -327,9 +318,9 @@ function render(episodes, now, incomplete = null, scan = null) {
   const json = JSON.stringify({
     episodes,
     observedAt: incomplete?.observedAt || now,
-    // The durable cursor (#8138): how far the incremental scan has settled —
-    // present on complete and incomplete records alike, and absent in records
-    // written before it existed, which readRecord still parses fine.
+    // The checkpoint and its pool (#8138) — present on complete and
+    // incomplete records alike, and absent in records written before it
+    // existed, which readRecord still parses fine.
     ...(scan ? { scan } : {}),
     ...(incomplete ? { incomplete: {
       at: incomplete.at, reason: incomplete.reason,
@@ -406,42 +397,118 @@ async function gateNotice({ github, context, since, kind = "usage-limit", now = 
 // the record written below marks itself incomplete. Only the two irreducible
 // calls stay fatal: the record read (an unreadable record cannot be PATCHed,
 // and a blind POST could duplicate it) and the write itself.
-// #8138: one run's scan cost is bounded. A fresh repo or a long coverage gap
-// makes "all PRs updated since the last frozen recovery" far too many reads
-// for the core quota hour the repo's other automation shares, so the scan
-// stops after this many real `gh` invocations and the durable cursor below
-// lets the next hourly run resume instead of restarting. Steady state — PRs
-// updated since the last complete sweep plus the recompute window — is far
-// smaller and fits with headroom.
+// #8138: one run's scan cost is bounded. The checkpoint below means a run
+// reads only PRs updated since the previous run plus whatever an earlier run
+// left unread, but a fresh repo or a long outage of the sweep itself can still
+// leave more than one quota hour's reads, so the scan stops after this many
+// `gh` calls and the next hourly run resumes from the persisted checkpoint and
+// pool. Against the shared 5000-per-hour core quota — which the gate, the
+// merger and Master Health Watch draw on too — 500 leaves the other automation
+// over 90% of the hour even in the worst run; the steady state, ~25 PRs a day
+// at three to six calls each, uses a few dozen.
 const SWEEP_SCAN_CALL_BUDGET = 500;
-// A pooled body exists only to re-render an episode's `latest` quote — the
-// fold itself runs on times/kinds alone — so it stores a headline, not the
-// whole artifact. Verdict events never render: they carry no body at all.
-const POOLED_BODY_MAX_CHARS = 480;
-// GitHub caps issue comments at 65,536 characters; the rendered record must
-// stay below that or the write itself fails and the run loses everything.
-// Leave margin for the prose around the JSON.
-const RECORD_BODY_MAX_CHARS = 60000;
+// The pool is a cache of reads, not evidence of record: every event at or
+// before the checkpoint is already folded into it, so a pool that outgrows
+// this is cut back to its merge stubs and the next run re-reads the PRs it
+// covered — a cache miss, never a moved boundary and never lost progress. It
+// keeps the cursor small beside the episode history the record already
+// carries (#3932's was 124,311 characters on 2026-12-02).
+const POOL_MAX_CHARS = 30000;
 // Bump when codexEvidence's classification changes: the pool stores folded
 // events, not raw artifacts, so a new classifier cannot re-derive them — a
-// version mismatch re-collects the backlog once under the call budget.
-const SCAN_POOL_VERSION = 2;
+// version mismatch drops the pool and re-reads the window after the
+// checkpoint. The checkpoint itself stands: like a frozen episode, history at
+// or before it is settled. v3: the checkpoint replaced v2's watermark.
+const SCAN_POOL_VERSION = 3;
 
-// The pool's compact wire shape — one entry per folded event on a covered PR:
-// t = event time, u = artifact url, p = PR number, v = verdict flag,
-// k = unavailable kind, b = folded body headline. A covered merged PR
-// additionally carries the inputs its merge attribution needs — m = merged_at,
-// n = qualifying notice times, c = covering-verdict flag — so a later fold
-// re-places the count on rebuilt boundaries instead of re-reading the PR or
-// trusting the stale start it was first attributed to.
+// The pool's wire shape: one entry per PR updated after the checkpoint —
+// u = the updated_at it was read at, e = its events after the checkpoint
+// (t time, u artifact url, v verdict flag, k unavailable kind, b notice body).
+// A merged PR whose notices could degrade it also carries its attribution
+// inputs — m = merged_at, n = qualifying notice times — so a later fold
+// re-places the count without re-reading the PR. An entry without `u` is a
+// stub: attribution inputs only, no read claimed, so its PR is read again.
 const storeEvent = (event) => ({
-  t: event.time, u: event.url, p: event.p,
+  t: event.time, u: event.url,
   ...(event.verdict ? { v: 1 } : {}),
   ...(event.kind ? { k: event.kind } : {}),
-  ...(event.body && !event.verdict ? { b: String(event.body).slice(0, POOLED_BODY_MAX_CHARS) } : {}),
+  ...(event.body && !event.verdict ? { b: String(event.body) } : {}),
 });
-const loadEvent = ({ t, u, p, v, k, b }) =>
-  ({ time: t, url: u, p, verdict: !!v, kind: k, body: b });
+const loadEvent = ({ t, u, v, k, b }) => ({ time: t, url: u, verdict: !!v, kind: k, body: b });
+const storeEntry = (entry) => ({
+  ...(entry.u ? { u: entry.u, e: entry.events.map(storeEvent) } : {}),
+  ...(entry.merge ? { m: entry.merge.merged_at, n: entry.merge.notices } : {}),
+});
+function loadPool(stored) {
+  const pool = {};
+  for (const [pr, entry] of Object.entries(stored || {})) {
+    const number = Number(pr);
+    if (!Number.isInteger(number) || !entry) continue;
+    pool[number] = {
+      u: entry.u,
+      events: (entry.e || []).map(loadEvent),
+      merge: entry.m ? { merged_at: entry.m, notices: entry.n || [], covered: false } : null,
+    };
+  }
+  return pool;
+}
+
+// Only a merge that can be degraded needs its inputs carried: with no
+// qualifying notice, or with a covering verdict, it never counts.
+function poolMerge(pull) {
+  const merge = mergeEvidence(pull);
+  return merge && merge.notices.length && !merge.covered ? merge : null;
+}
+
+// #8138: the sweep's durable state. Every event at or before `k` is already
+// folded into the checkpoint: the episodes that ended by then (`finals`) and
+// the one still open at `k`, as it stood at `k` (`at`). A run lists only PRs
+// updated after `k` — a PR last updated at or before it holds no later event —
+// and reads only those whose pooled stamp no longer matches, so it never
+// re-scans settled history. The fold resumes from the checkpoint over the
+// pooled and fresh events after `k`, so it sees exactly the stream a
+// from-scratch fold would.
+//
+// A complete record's rendered episodes hold the finals (those ending at or
+// before `k`). An incomplete record renders the last complete episodes
+// verbatim (#4629), so when its checkpoint has moved past them it names the
+// checkpoint they were folded to (`kc`) and carries the finals since then.
+//
+// A record without a checkpoint predates it. Its last complete fold covered
+// every event up to `observedAt`, so the checkpoint sits the recompute window
+// below that — lowered to just before any episode still open there, which is
+// then rebuilt from live reads rather than trusted as of a cut it was never
+// folded at — and never below the scan floor.
+function loadCheckpoint(state, now) {
+  const floor = time(SCAN_SINCE) - 1;
+  const episodes = state?.episodes || [];
+  const scan = state?.scan;
+  if (scan && Number.isFinite(time(scan.k))) {
+    const kc = Number.isFinite(time(scan.kc)) ? scan.kc : scan.k;
+    return {
+      k: scan.k,
+      kc,
+      finals: [...episodes.filter(episode => episode.end && time(episode.end) <= time(kc)),
+        ...(scan.finals || [])].map(cloneEpisode),
+      at: scan.at ? cloneEpisode(scan.at) : null,
+      pool: scan.v === SCAN_POOL_VERSION ? loadPool(scan.events) : {},
+    };
+  }
+  const observed = Math.min(time(state?.observedAt), time(now));
+  let k = Number.isFinite(observed) ? observed - RECOMPUTE_WINDOW_MS : floor;
+  const open = episodes.find(episode =>
+    time(episode.start) <= k && (!episode.end || time(episode.end) > k));
+  if (open) k = time(open.start) - 1;
+  k = Math.max(k, floor);
+  const iso = new Date(k).toISOString();
+  return {
+    k: iso,
+    kc: iso,
+    finals: episodes.filter(episode => episode.end && time(episode.end) <= k).map(cloneEpisode),
+    at: null,
+    pool: {},
+  };
+}
 
 async function sweep(api, repo, now = new Date().toISOString(), { scanBudget = SWEEP_SCAN_CALL_BUDGET } = {}) {
   const root = `repos/${repo}`;
@@ -450,59 +517,9 @@ async function sweep(api, repo, now = new Date().toISOString(), { scanBudget = S
   if (records.length > 1) throw new Error('Multiple outage records; reconcile before updating');
   const previousState = records.length ? readRecord(records[0]) : null;
   const previous = previousState?.episodes || [];
-  const recomputeCutoff = time(now) - RECOMPUTE_WINDOW_MS;
-  const isFrozen = episode => episode.end && time(episode.end) < recomputeCutoff;
-  const frozen = previous.filter(isFrozen);
-  const lastFrozen = frozen.at(-1);
-  const since = lastFrozen?.end
-    ? new Date(time(lastFrozen.end) + 1).toISOString()
-    : SCAN_SINCE;
-  // #8138: the durable cursor. `scan.reached` is an updated_at watermark —
-  // every PR updated at or above it has been read and its folded events sit
-  // in `scan.events`, keyed by PR number with the updated_at they were read
-  // at so a bumped PR is re-read while a settled one is skipped. A record
-  // without `scan` predates the cursor: if every episode is frozen its last
-  // complete fold already accounted for the whole backlog, so coverage can be
-  // claimed down to `since` (verbatim episodes carry it; events on those PRs
-  // cannot change detection). A non-frozen episode must instead be
-  // re-collected from live reads — nothing was pooled — so coverage starts at
-  // `now` (nothing claimed) and the backlog drains under the call budget.
-  // An incomplete record's `observedAt` is still its last complete fold, so
-  // the all-frozen claim holds on incomplete records too. A pool written by a
-  // different classifier version stores events it can no longer re-derive:
-  // ignore it and re-collect (the all-frozen claim still stands — those
-  // episodes are verbatim and need no events).
-  const prevScan = previousState?.scan;
-  const usableScan = prevScan?.v === SCAN_POOL_VERSION ? prevScan : null;
-  const allFrozen = previous.every(isFrozen);
-  const claimed = usableScan?.reached ||
-    (previousState && allFrozen ? since : now);
-  const reached = time(claimed) ? claimed : now;
-  // While backlog remains (reached > since) every in-range PR is a first read,
-  // so the freshness bound sits at the horizon; once covered, it relaxes to
-  // the recompute window below the last complete observation.
-  const scanBound = time(reached) <= time(since)
-    ? new Date(time(previousState?.observedAt || now) - RECOMPUTE_WINDOW_MS).toISOString()
-    : since;
-  const pool = {};
-  for (const [pr, entry] of Object.entries(usableScan?.events || {})) {
-    const number = Number(pr);
-    if (Number.isInteger(number)) {
-      pool[number] = {
-        u: entry.u,
-        merge: entry.m ? { merged_at: entry.m, notices: entry.n || [], covered: !!entry.c } : null,
-        // Events below `since` are already frozen into verbatim history and
-        // can never fold again — carrying them is dead weight.
-        events: (entry.e || []).map(loadEvent).filter(event => time(event.time) >= time(since)),
-      };
-    }
-  }
-  // Degraded-merge counts on PRs the scan skips must survive the rebuild:
-  // persist last record's attribution so aggregate can reattach it.
-  const storedMerged = {};
-  for (const episode of previous) {
-    for (const pr of episode.merged || []) storedMerged[pr] = episode.start;
-  }
+  const checkpoint = loadCheckpoint(previousState, now);
+  const { k, pool } = checkpoint;
+  const since = new Date(time(k) + 1).toISOString();
   // The budget charges every `gh api` the scan makes — list pages, artifact
   // reads, commit reads, the graphql force-push timeline, the content-head
   // proof. Running out throws into the same incomplete-record path a dead
@@ -518,59 +535,68 @@ async function sweep(api, repo, now = new Date().toISOString(), { scanBudget = S
     return api(route, options);
   };
   const pulls = [];
-  const scanned = new Set();
-  let topStart = usableScan?.topStart || null;
-  // The pool view at any instant: pre-run coverage with this run's completed
-  // reads folded in. Callers bound it with boundedBody so the fold and the
-  // persisted pool always agree.
+  // The pool at any instant: the checkpoint's pool with this run's completed
+  // reads replacing their PRs' entries. The fold and the persisted pool are
+  // both built from it, so they never disagree.
   const poolView = () => {
     const view = { ...pool };
-    for (const number of scanned) delete view[number];
     for (const pull of pulls) {
-      view[pull.number] = { u: pull.updated_at, merge: mergeEvidence(pull), events: pullEvents(pull, now, since) };
+      view[pull.number] = { u: pull.updated_at, events: pullEvents(pull, since), merge: poolMerge(pull) };
     }
     return view;
   };
-  const scanSnapshot = (reachedNow, mergedNow, view) => ({
-    v: SCAN_POOL_VERSION, since, reached: reachedNow, topStart, merged: mergedNow,
-    events: Object.fromEntries(Object.entries(view).map(([pr, entry]) =>
-      [pr, { u: entry.u, e: entry.events.map(storeEvent),
-        ...(entry.merge ? { m: entry.merge.merged_at,
-          n: entry.merge.notices, ...(entry.merge.covered ? { c: 1 } : {}) } : {}) }])),
-  });
-  // Render with the record under the comment ceiling — an oversized write
-  // fails and the run loses the cursor it just earned. Shrinking order:
-  // pooled bodies no episode's `latest` needs, then whole coverage entries —
-  // never bare events, whose loss would move episode boundaries while their
-  // coverage stamps still claim the PRs settled. A dropped entry un-claims
-  // via the watermark: `reached` lifts above its updated_at so the next run
-  // re-collects it — coverage is `u` or the watermark, never an orphan.
-  const mergedMap = (eps) => {
-    const map = {};
-    for (const episode of eps) {
-      for (const pr of episode.merged || []) map[pr] = episode.start;
-    }
-    return map;
+  // Resume the fold from the checkpoint over every pooled and fresh event
+  // after it, taking a copy of the state as it stands at `kNext` — the next
+  // checkpoint. That copy's episodes are a prefix of the full fold's (a fold
+  // only appends, and mutates only the open episode), so the merge counts the
+  // full fold settles copy straight across.
+  const fold = (view, kNext) => {
+    const state = {
+      episodes: [...checkpoint.finals, ...(checkpoint.at ? [checkpoint.at] : [])].map(cloneEpisode),
+      active: null,
+    };
+    if (checkpoint.at) state.active = state.episodes.at(-1);
+    const events = Object.values(view).flatMap(entry => entry.events)
+      .filter(event => time(event.time) > time(k) && time(event.time) <= time(now))
+      .sort(eventOrder);
+    const cut = events.findIndex(event => time(event.time) > time(kNext));
+    foldEvents(state, cut < 0 ? events : events.slice(0, cut));
+    const settled = state.episodes.map(cloneEpisode);
+    const open = Boolean(state.active);
+    foldEvents(state, cut < 0 ? [] : events.slice(cut));
+    attributeMerges(state.episodes,
+      Object.entries(view).map(([pr, entry]) => [Number(pr), entry.merge]), now);
+    settled.forEach((episode, i) => { episode.merged = [...state.episodes[i].merged]; });
+    return {
+      episodes: state.episodes,
+      finals: open ? settled.slice(0, -1) : settled,
+      at: open ? settled.at(-1) : null,
+    };
   };
-  const boundedBody = (episodesNow, incompleteNow, reachedNow, view = poolView()) => {
-    const snapshot = () => render(episodesNow, now, incompleteNow,
-      scanSnapshot(reachedNow, mergedMap(episodesNow), view));
-    let body = snapshot();
-    let dropped = 0;
-    if (body.length > RECORD_BODY_MAX_CHARS) {
-      view = stripPoolBodies(view, episodesNow);
-      for (;;) {
-        body = snapshot();
-        if (body.length <= RECORD_BODY_MAX_CHARS) break;
-        const droppedU = dropLargestEntry(view);
-        if (droppedU == null) break;
-        dropped += 1;
-        if (Number.isFinite(time(droppedU))) {
-          reachedNow = new Date(Math.max(time(reachedNow), time(droppedU) + 1)).toISOString();
-        }
+  // The record's `scan`: the checkpoint at `kNext`, and the pool of entries
+  // still needed after it — a PR updated after it keeps its later events; an
+  // incomplete run also keeps every merge stub, since the finals it settles
+  // are not rendered and only the stub can re-land that count (#4629).
+  const scanState = ({ k: kNext, at, finals, complete }, view) => {
+    const kc = complete ? kNext : checkpoint.kc;
+    const delta = finals.filter(episode => time(episode.end) > time(kc));
+    let events = {};
+    for (const [pr, entry] of Object.entries(view)) {
+      if (entry.u && time(entry.u) > time(kNext)) {
+        events[pr] = storeEntry({ ...entry,
+          events: entry.events.filter(event => time(event.time) > time(kNext)) });
+      } else if (entry.merge && !complete) {
+        events[pr] = storeEntry({ merge: entry.merge });
       }
     }
-    return { body, view, reached: reachedNow, dropped };
+    if (JSON.stringify(events).length > POOL_MAX_CHARS) {
+      console.error(`codex-outage: the scan pool outgrew ${POOL_MAX_CHARS} characters; ` +
+        'keeping its merge stubs only — the next run re-reads the PRs it covered');
+      events = Object.fromEntries(Object.entries(events).filter(([, entry]) => entry.m)
+        .map(([pr, entry]) => [pr, { m: entry.m, n: entry.n }]));
+    }
+    return { v: SCAN_POOL_VERSION, k: kNext, ...(kc !== kNext ? { kc } : {}),
+      ...(delta.length ? { finals: delta } : {}), at: at || null, events };
   };
   // #7967: a reset wait can outlive the invoking shell, so the api helper may
   // wait only after this run's incomplete record is durable — stamped with
@@ -586,19 +612,20 @@ async function sweep(api, repo, now = new Date().toISOString(), { scanBudget = S
   // nothing stale can pose as current, so there is no create branch: the
   // give-up write below stays the run's only create. A dry-run preview
   // writes nothing: the veto leaves today's give-up, whose final write only
-  // prints.
+  // prints. The write carries the previous checkpoint unmoved plus the reads
+  // this run has completed, so a run cut off mid-wait keeps its progress.
   if (api.rawGh && api.beforeResetWait !== undefined) {
     api.beforeResetWait = async (reset) => {
       if (process.argv.includes('--dry-run')) return false;
       const record = records[0];
       if (!record) return false;
-      const body = boundedBody(previous, {
+      const body = render(previous, now, {
         at: now,
         reason: `a rate-limit refusal outlived its retries; the sweep is waiting for the ${reset.pool} quota reset`,
         quotaResetAt: reset.resetAt,
         quotaResetPool: reset.pool,
         observedAt: previousState?.observedAt,
-      }, reached).body;
+      }, scanState({ k, at: checkpoint.at, finals: checkpoint.finals, complete: false }, poolView()));
       if (reset.pool === 'graphql') {
         // REST PATCH draws on core — not the exhausted graphql pool.
         if (!Number.isFinite(record.id)) return false;
@@ -616,68 +643,66 @@ async function sweep(api, repo, now = new Date().toISOString(), { scanBudget = S
     };
   }
   let scanError;
-  let stopAt = null;
   try {
-    // Updated ordering includes old PRs receiving late reviews. Stop only after
-    // the active outage/last recovery; never cap a search at GitHub's 1000-item limit.
+    // Updated ordering includes old PRs receiving late reviews. The listing
+    // stops at the checkpoint, never at GitHub's 1000-item search cap; a PR
+    // shifting pages mid-listing can appear twice, and the later read wins.
+    const candidates = new Map();
     for (let page = 1; ; page++) {
       const batch = await scanApi(`${root}/pulls?state=all&sort=updated&direction=desc&per_page=100&page=${page}`, { singlePage: true });
-      if (page === 1 && batch.length) topStart = batch[0].updated_at;
       let exhausted = false;
       for (const pull of batch) {
-        const updated = time(pull.updated_at);
-        if (updated < time(since)) { exhausted = true; break; }
-        const cached = pool[pull.number];
-        const settled = (cached && cached.u === pull.updated_at) ||
-          (updated < time(scanBound) && updated >= time(reached));
-        if (settled) continue;
-        // Peek the budget before the PR's read burst: a PR costs at least the
-        // three artifact reads; stopping cleanly here keeps the watermark
-        // contiguous rather than dying mid-PR on a fresh error.
-        if (scanCalls + 3 > scanBudget) throw Object.assign(budgetError(), { stopUpdatedAt: pull.updated_at });
-        const artifacts = [];
-        for (const endpoint of [`pulls/${pull.number}/comments`, `issues/${pull.number}/comments`, `pulls/${pull.number}/reviews`]) {
-          artifacts.push(...await scanApi(`${root}/${endpoint}?per_page=100`));
-        }
-        const evidence = require('./auto-gate.js').codexEvidence;
-        const rows = artifacts.flatMap(a => evidence.completedCodexSummaryRows(a));
-        const commitDates = {};
-        const commits = new Set(artifacts.filter(a => a.user?.login === evidence.CODEX_REVIEWER)
-          .map(a => a.commit_id || evidence.parseReviewedCommit(a.body || ""))
-          .filter(sha => /^[0-9a-f]{7,40}$/i.test(sha || "") &&
-            rows.some(row => sha.startsWith(row.commit) || row.commit.startsWith(sha))));
-        for (const sha of commits) {
-          const commit = await scanApi(`${root}/commits/${sha}`, { singlePage: true });
-          commitDates[commit.sha || sha] = commit.commit?.committer?.date;
-          if (!Number.isFinite(time(commitDates[commit.sha || sha]))) throw new Error(`Unreadable commit date: ${sha}`);
-        }
-        const headForcePushes = commits.size ? await readForcePushes(scanApi, repo, pull.number) : [];
-        // Only a merged head can be counted, and only a proven update-branch
-        // merge has a content head — the same proof the gate ran (#4238), so a
-        // verdict bound to it covers the merge here exactly as it did there.
-        const contentHead = Number.isFinite(time(pull.merged_at))
-          ? await readUpdateBranchContentHead(scanApi, root, pull)
-          : null;
-        pulls.push({ ...pull, artifacts, commitDates, headForcePushes, contentHead });
-        scanned.add(pull.number);
+        if (time(pull.updated_at) <= time(k)) { exhausted = true; break; }
+        const seen = candidates.get(pull.number);
+        if (!seen || time(pull.updated_at) > time(seen.updated_at)) candidates.set(pull.number, pull);
       }
-      if (exhausted || batch.length < 100 || time(batch.at(-1).updated_at) < time(since)) break;
+      if (exhausted || batch.length < 100) break;
+    }
+    // A PR whose pooled stamp still matches has nothing new since its read.
+    const work = [...candidates.values()].filter(pull => pool[pull.number]?.u !== pull.updated_at);
+    for (const pull of work) {
+      // Peek the budget before the PR's read burst: a PR costs at least the
+      // three artifact reads, and stopping here leaves no half-read PR.
+      if (scanCalls + 3 > scanBudget) throw budgetError();
+      const artifacts = [];
+      for (const endpoint of [`pulls/${pull.number}/comments`, `issues/${pull.number}/comments`, `pulls/${pull.number}/reviews`]) {
+        artifacts.push(...await scanApi(`${root}/${endpoint}?per_page=100`));
+      }
+      const evidence = require('./auto-gate.js').codexEvidence;
+      const rows = artifacts.flatMap(a => evidence.completedCodexSummaryRows(a));
+      const commitDates = {};
+      const commits = new Set(artifacts.filter(a => a.user?.login === evidence.CODEX_REVIEWER)
+        .map(a => a.commit_id || evidence.parseReviewedCommit(a.body || ""))
+        .filter(sha => /^[0-9a-f]{7,40}$/i.test(sha || "") &&
+          rows.some(row => sha.startsWith(row.commit) || row.commit.startsWith(sha))));
+      for (const sha of commits) {
+        const commit = await scanApi(`${root}/commits/${sha}`, { singlePage: true });
+        commitDates[commit.sha || sha] = commit.commit?.committer?.date;
+        if (!Number.isFinite(time(commitDates[commit.sha || sha]))) throw new Error(`Unreadable commit date: ${sha}`);
+      }
+      const headForcePushes = commits.size ? await readForcePushes(scanApi, repo, pull.number) : [];
+      // Only a merged head can be counted, and only a proven update-branch
+      // merge has a content head — the same proof the gate ran (#4238), so a
+      // verdict bound to it covers the merge here exactly as it did there.
+      const contentHead = Number.isFinite(time(pull.merged_at))
+        ? await readUpdateBranchContentHead(scanApi, root, pull)
+        : null;
+      pulls.push({ ...pull, artifacts, commitDates, headForcePushes, contentHead });
     }
   } catch (error) {
     scanError = error;
-    stopAt = error.stopUpdatedAt || null;
   }
-  // The frontier only advances over contiguously covered history: a natural
-  // finish means everything down to `since` is covered; a budget stop at a
-  // pull means coverage above its updated_at, no further.
-  const reachedOut = scanError
-    ? (Number.isFinite(time(stopAt)) ? minTime(reached, new Date(time(stopAt) + 1).toISOString()) : reached)
-    : minTime(reached, since);
-  // Fold pooled coverage into the stream: re-scanned PRs replace their earlier
-  // snapshot; skipped ones contribute what the covering run folded — events
-  // and merge-attribution inputs alike. The fold consumes the same view the
-  // record persists so the two never disagree, and boundedBody then shrinks
-  // the pool — never bare events — until the body fits the comment ceiling.
+  // A complete run has read or pooled every event after the checkpoint, so
+  // everything older than the recompute window is settled and the checkpoint
+  // advances to it. An incomplete run keeps the checkpoint where it was and
+  // persists only its completed reads.
+  const complete = !scanError;
+  const kNext = complete
+    ? new Date(Math.max(time(k), time(now) - RECOMPUTE_WINDOW_MS)).toISOString()
+    : k;
+  const view = poolView();
+  const folded = fold(view, kNext);
+  const episodes = complete ? folded.episodes : previous;
   const incomplete = scanError && {
     at: now,
     reason: String(scanError.message || scanError).slice(0, 300),
@@ -685,59 +710,13 @@ async function sweep(api, repo, now = new Date().toISOString(), { scanBudget = S
     quotaResetPool: scanError.quotaResetPool,
     observedAt: previousState?.observedAt,
   };
-  const view = poolView();
-  const pooledEvents = () => Object.values(view).flatMap(entry => entry.events);
-  const pooledMerges = () => Object.fromEntries(Object.entries(view)
-    .filter(([, entry]) => entry.merge).map(([pr, entry]) => [pr, entry.merge]));
-  const episodes = scanError ? previous
-    : aggregate(pulls, now, since, frozen, pooledEvents(), storedMerged, pooledMerges());
-  const { body } = boundedBody(episodes, incomplete, reachedOut, view);
-  if (!scanError && !episodes.length && !records.length) return null;
+  const body = render(episodes, now, incomplete,
+    scanState({ k: kNext, at: folded.at, finals: folded.finals, complete }, view));
+  if (complete && !episodes.length && !records.length) return null;
   if (records.length) {
     return api(`${root}/issues/comments/${records[0].id}`, { method: 'PATCH', body });
   }
   return api(`${root}/issues/${POLICY_ISSUE}/comments`, { method: 'POST', body });
-}
-
-const minTime = (a, b) => (time(a) <= time(b) ? a : b);
-
-// Strip pooled bodies the record doesn't render (#8138 review): the fold runs
-// on times/kinds alone, and a pooled body is only read back when an event is
-// promoted into an episode's `latest` quote. Keep the bodies the written
-// episodes actually render; everything else falls back to its kind label.
-function stripPoolBodies(view, episodes) {
-  const keep = new Set();
-  for (const episode of episodes) {
-    if (episode.latest) keep.add(`${time(episode.latest.time)}|${episode.latest.url}`);
-  }
-  const trimmed = {};
-  for (const [pr, entry] of Object.entries(view)) {
-    // Identical events share an artifact — one surviving body per entry is
-    // enough for the `latest` they could be promoted into.
-    let keepIndex = -1;
-    for (let i = entry.events.length - 1; i >= 0; i--) {
-      if (keep.has(`${time(entry.events[i].time)}|${entry.events[i].url}`)) { keepIndex = i; break; }
-    }
-    trimmed[pr] = { ...entry,
-      events: entry.events.map((event, i) =>
-        i === keepIndex ? event : { ...event, body: undefined }) };
-  }
-  return trimmed;
-}
-
-// Remove the largest-serialized coverage entry and return its updated_at —
-// the caller lifts the watermark above it so the next run re-collects the PR
-// rather than settling it on evidence the record no longer holds.
-function dropLargestEntry(view) {
-  let best = null;
-  for (const [pr, entry] of Object.entries(view)) {
-    const size = entry.events.length +
-      (entry.events || []).reduce((sum, event) => sum + String(event.body || '').length, 0);
-    if (!best || size > best.size) best = { pr, u: entry.u, size };
-  }
-  if (!best) return null;
-  delete view[best.pr];
-  return best.u;
 }
 
 const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
