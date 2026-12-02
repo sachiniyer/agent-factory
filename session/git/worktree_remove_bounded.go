@@ -251,11 +251,28 @@ func worktreeStalledError(worktreePath string, cause error) error {
 // `git worktree remove` does, so worktreeStalledError retains the record with
 // the same "stalled" message rather than blaming a lock it never observed
 // (#3096). Any other error is returned as-is for the caller's own
-// classification (an absent path still falls through to prune-and-verify, its
-// answer's owner).
+// classification (#8126 made the unprovable-stat arm an explicit refusal; an
+// absent path still falls through to prune-and-verify, its answer's owner).
 func worktreeProbeStall(err error) error {
 	if errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrWorktreeRemovalTimedOut) {
 		return fmt.Errorf("%w: %w", ErrWorktreeRemovalTimedOut, err)
 	}
 	return err
+}
+
+// worktreeUnprovableStatError is the refusal a reset reports when the bounded
+// stat of the worktree path ANSWERED, but with something that proves neither
+// presence nor absence — EACCES, EIO, ELOOP and their kin. An answer like that
+// is not the absence that owns the prune-and-verify, and it is not the
+// deadline the stall arm owns; running the repo-wide `git worktree prune` on
+// it drops a registration the prune cannot stat either (an unreadable
+// worktree parent drops a live one), and the registers-nothing shortcut's
+// fall-through was an unbounded os.RemoveAll on a question never answered
+// (#8126). It wraps ErrWorktreeStillRegistered so the caller retains the
+// session record, and names the actionable recovery.
+func worktreeUnprovableStatError(worktreePath string, err error) error {
+	return fmt.Errorf("%w: could not determine whether worktree %s exists: %w — so nothing was "+
+		"pruned or deleted for it and its session record was kept; fix access to the path or the "+
+		"filesystem it lives on and re-run `af reset`",
+		ErrWorktreeStillRegistered, worktreePath, err)
 }

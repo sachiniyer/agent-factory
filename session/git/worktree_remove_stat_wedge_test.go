@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -222,8 +223,43 @@ func TestBoundedResolveForCompareStalledDoesNotWedge(t *testing.T) {
 }
 
 // =============================================================================
-// #8126 — an unresolved reap root is UNKNOWN, not empty (B1).
+// #8126 — an unresolved reap root is UNKNOWN, not empty (B1), and an answered
+// but unprovable stat on the reset path runs no prune and no RemoveAll (B3).
 // =============================================================================
+
+// statErrorAt makes every BoundedStat of path return err at once — a stat that
+// ANSWERED, but with something that proves neither presence nor absence
+// (EACCES, EIO, ELOOP and their kin). It mirrors stallStatAt for the
+// answerable side of the seam: the caller must not read it as either the
+// absent answer or the stall.
+func statErrorAt(t *testing.T, path string, err error) {
+	t.Helper()
+	original := boundedStatPath
+	boundedStatPath = func(p string) (os.FileInfo, error) {
+		if p == path {
+			return nil, err
+		}
+		return original(p)
+	}
+	t.Cleanup(func() { boundedStatPath = original })
+}
+
+// recordingGitOnPath puts a `git` earlier on PATH that appends each
+// invocation's argv to a log file before delegating to the real git — the way
+// to prove a step (the repo-wide `worktree prune`) never ran.
+func recordingGitOnPath(t *testing.T) string {
+	t.Helper()
+	real, err := findRealGit()
+	require.NoError(t, err)
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "git-argv.log")
+	script := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$*\" >> " + logFile + "\n" +
+		"exec " + real + " \"$@\"\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0o755))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return logFile
+}
 
 // THE REAP'S REPORT (B1). An unresolved reap root is UNKNOWN, not an empty
 // kill set: the old lexical fallback spelled no process's kernel cwd on a
@@ -293,4 +329,108 @@ func TestRemoveWorktreeDirStalledReapResolveRefuses(t *testing.T) {
 		t.Fatal("RemoveWorktreeDir HUNG on a stalled reap resolve: the unbounded " +
 			"EvalSymlinks walk wedges `af reset` before the bounded git removal below")
 	}
+}
+
+// THE UNPROVABLE STAT — MAIN PATH (B3). A stat error that proves neither
+// presence nor absence authorizes NOTHING: it is not the absent leaf that may
+// fall through to prune-and-verify, and it is not the deadline the stall arm
+// owns. On the old fall-through the repo-wide `git worktree prune` ran first
+// — and a prune that cannot stat the worktree drops its registration — which
+// is the half-applied state the verify exists to prevent. The refusal must
+// come first: no prune, no RemoveAll, record kept.
+func TestRemoveWorktreeDirUnprovableStatRunsNoPruneNoRemoveAll(t *testing.T) {
+	sandboxHome(t)
+	repoRoot, worktreePath, _ := resetRepoWithWorktree(t, "unprovable")
+
+	gitLog := recordingGitOnPath(t)
+	statErrorAt(t, worktreePath, &os.PathError{
+		Op: "stat", Path: worktreePath, Err: syscall.EACCES,
+	})
+
+	removed, err := RemoveWorktreeDir(repoRoot, worktreePath)
+
+	assert.False(t, removed, "an unprovable stat removes nothing")
+	require.ErrorIs(t, err, ErrWorktreeStillRegistered,
+		"the refusal must stay classifiable so reset PRESERVES the session record")
+	assert.NotErrorIs(t, err, ErrWorktreeRemovalTimedOut,
+		"an answered-but-unprovable stat is not a stall — the message must not blame one")
+	assert.Contains(t, err.Error(), worktreePath,
+		"the refusal names the path that could not be inspected")
+	assert.DirExists(t, worktreePath,
+		"the checkout must survive — no RemoveAll may run on a stat that proved nothing")
+
+	if out, readErr := os.ReadFile(gitLog); readErr == nil {
+		assert.NotContains(t, string(out), "worktree prune",
+			"an unprovable stat must run NO prune — on the real failure the repo-wide "+
+				"prune drops the registration it cannot inspect before the verify refuses")
+	}
+	registered, probeErr := worktreeRegisteredIn(repoRoot, worktreePath, false)
+	require.NoError(t, probeErr)
+	assert.True(t, registered,
+		"the registration must survive untouched — dropping it was the old code's damage")
+}
+
+// THE UNPROVABLE STAT, FOR REAL (B3). The end-to-end version: chmod 000 on the
+// worktree's parent makes the stat genuinely EACCES while the repo stays
+// readable — the shape the review measured, where the repo-wide prune under
+// the old fall-through dropped the live registration before the verify
+// refused. Guarded on a non-root uid: root ignores the mode bits.
+func TestRemoveWorktreeDirUnprovableStatKeepsRegistrationAndDirectory(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod-based EACCES is bypassed by root; this scenario needs a non-root uid")
+	}
+	sandboxHome(t)
+	repoRoot := createGitRepo(t)
+	runGit(t, repoRoot, "commit", "--allow-empty", "-m", "initial")
+
+	// The worktree's parent — and only it — goes unreadable, so the repo
+	// itself stays inspectable and the prune-damage mechanism is live.
+	wtParent := t.TempDir()
+	worktreePath := filepath.Join(wtParent, "wt")
+	runGit(t, repoRoot, "worktree", "add", "-b", "af-unprovable", worktreePath)
+	require.NoError(t, os.Chmod(wtParent, 0o000))
+	t.Cleanup(func() { _ = os.Chmod(wtParent, 0o755) })
+
+	removed, err := RemoveWorktreeDir(repoRoot, worktreePath)
+
+	assert.False(t, removed, "an unprovable stat removes nothing")
+	require.ErrorIs(t, err, ErrWorktreeStillRegistered,
+		"the refusal must stay classifiable so reset PRESERVES the session record")
+
+	require.NoError(t, os.Chmod(wtParent, 0o755))
+	assert.DirExists(t, worktreePath,
+		"the checkout the stat could not inspect must survive")
+	registered, probeErr := worktreeRegisteredIn(repoRoot, worktreePath, false)
+	require.NoError(t, probeErr)
+	assert.True(t, registered,
+		"the registration must survive — the old fall-through's repo-wide prune dropped it")
+}
+
+// THE UNPROVABLE STAT — REGISTERS-NOTHING SHORTCUT (B3). With the leaf the
+// occupant's .git names proven gone, the proof admits the delete — and the
+// shortcut's own stat is the last word before os.RemoveAll. An error there
+// that is neither absence nor a deadline used to fall through to that
+// unbounded RemoveAll; it must refuse and keep the record instead.
+func TestRemoveWorktreeDirUnprovableStatShortcutRunsNoRemoveAll(t *testing.T) {
+	sandboxHome(t)
+	root, worktreePath, leaf := bareLinkedDeGittedRootRepo(t, func(t *testing.T, root string) {
+		require.NoError(t, os.Remove(filepath.Join(root, ".git")))
+	})
+	require.NoError(t, os.RemoveAll(leaf))
+
+	statErrorAt(t, worktreePath, &os.PathError{
+		Op: "stat", Path: worktreePath, Err: syscall.EACCES,
+	})
+
+	removed, err := RemoveWorktreeDir(root, worktreePath)
+
+	assert.False(t, removed, "an unprovable stat removes nothing")
+	require.ErrorIs(t, err, ErrWorktreeStillRegistered,
+		"a stat that proves nothing must keep the record — the old fall-through ran os.RemoveAll")
+	assert.NotErrorIs(t, err, ErrWorktreeRemovalTimedOut,
+		"an answered-but-unprovable stat is not a stall")
+	assert.DirExists(t, worktreePath,
+		"the checkout the unprovable stat could not inspect must survive")
+	assert.FileExists(t, filepath.Join(worktreePath, "uncommitted-work.txt"),
+		"the checkout's contents must survive")
 }

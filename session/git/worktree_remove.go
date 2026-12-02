@@ -104,6 +104,11 @@ func RemoveWorktreeDir(repoRoot, worktreePath string) (bool, error) {
 			if errors.Is(err, context.DeadlineExceeded) {
 				return false, worktreeStalledError(worktreePath, worktreeProbeStall(err))
 			}
+			// Any other stat error — EACCES, EIO, ELOOP and their kin — proves
+			// neither presence nor absence, and falling through to os.RemoveAll
+			// turns a question never answered into a delete never asked
+			// (#8126). Refuse and keep the record instead.
+			return false, worktreeUnprovableStatError(worktreePath, err)
 		}
 		if rmErr := os.RemoveAll(worktreePath); rmErr != nil {
 			return false, fmt.Errorf("remove worktree dir %s: %w", worktreePath, rmErr)
@@ -204,6 +209,16 @@ func RemoveWorktreeDir(repoRoot, worktreePath string) (bool, error) {
 		// prune-and-verify below, preserving the "a missing directory is not proof
 		// the registration is gone" rule.
 		return false, worktreeStalledError(worktreePath, worktreeProbeStall(err))
+	} else if !pathutil.IsAbsent(err) {
+		// A stat error that proves neither presence nor absence — EACCES, EIO,
+		// ELOOP and their kin — authorizes NOTHING downstream: the repo-wide
+		// `git worktree prune` below drops a registration it cannot stat (an
+		// unreadable worktree parent drops a live one), which is precisely the
+		// half-applied state the verify exists to prevent, and no RemoveAll of
+		// this path may run on it either (#8126). Refuse and keep the record;
+		// only an ABSENT answer (ENOENT/ENOTDIR) falls through to the
+		// prune-and-verify, which is that answer's proper owner.
+		return false, worktreeUnprovableStatError(worktreePath, err)
 	}
 
 	// Prune stale metadata so a subsequent `git branch -D` for this session's
