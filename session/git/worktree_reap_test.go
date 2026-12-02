@@ -413,6 +413,66 @@ func TestCleanup_ReapsSurvivingWriterBeforeRemoval(t *testing.T) {
 		"the worktree must be fully removed once the surviving writer has been reaped (#2025)")
 }
 
+// TestCleanup_StalledReapResolveRefusesAndRetainsWorktree pins #8126 on the kill
+// path: when the writer reap cannot resolve the worktree root, Cleanup treats
+// the report like any deadline on the path — the run is latched unknown and
+// refused, because the lexical fallback spelling matches no process's kernel
+// cwd on a symlinked-ancestor path and would read as "nothing to reap" while a
+// live writer is still positioned in the tree. The directory, the
+// registration and the branch all survive for the retry that keeps the
+// session record.
+func TestCleanup_StalledReapResolveRefusesAndRetainsWorktree(t *testing.T) {
+	sandboxHome(t)
+	repoRoot := createGitRepo(t)
+	runGit(t, repoRoot, "commit", "--allow-empty", "-m", "initial")
+
+	worktreePath := filepath.Join(t.TempDir(), "wt")
+	runGit(t, repoRoot, "worktree", "add", "-b", "af-reap-stall", worktreePath)
+	require.DirExists(t, worktreePath)
+
+	stallResolveAt(t, worktreePath)
+	useRelocationIdentityTimeoutForTest(t, 50*time.Millisecond)
+	shortenLocalTimeout(t, 30*time.Second)
+
+	gw := &GitWorktree{
+		repoPath:          repoRoot,
+		worktreePath:      worktreePath,
+		branchName:        "af-reap-stall",
+		branchCreatedByUs: true,
+	}
+
+	done := make(chan struct {
+		state CleanupState
+		err   error
+	}, 1)
+	go func() {
+		s, e := gw.Cleanup()
+		done <- struct {
+			state CleanupState
+			err   error
+		}{s, e}
+	}()
+
+	select {
+	case got := <-done:
+		require.Error(t, got.err,
+			"an unresolved reap root must refuse the cleanup, never remove around it")
+		assert.Equal(t, CleanupStateUnknown, got.state,
+			"an unresolved reap root is UNKNOWN — the run must latch it so the record is kept")
+		assert.DirExists(t, worktreePath,
+			"a refused cleanup must not delete the directory the reap could not clear")
+		registered, probeErr := worktreeRegisteredIn(repoRoot, worktreePath, false)
+		require.NoError(t, probeErr)
+		assert.True(t, registered,
+			"a refused cleanup must leave the registration it could not protect intact")
+		assert.True(t, refExists(t, repoRoot, "af-reap-stall"),
+			"the branch must survive for the retry")
+	case <-time.After(60 * time.Second):
+		t.Fatal("Cleanup HUNG on a stalled reap resolve: the unbounded EvalSymlinks walk " +
+			"wedges the kill before the bounded git removal below")
+	}
+}
+
 // seedLargeUntrackedTree fills dir with enough small files that a recursive
 // delete has measurable work to do — the window a racing writer needs.
 func seedLargeUntrackedTree(t *testing.T, dir string) {

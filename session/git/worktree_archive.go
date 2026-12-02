@@ -567,7 +567,16 @@ func (g *GitWorktree) relocateWorktreeTo(dest, operation string, requiredClaim *
 	// move would otherwise strand at a vacated pathname (#3391).
 	vacated, reapErr := g.reapRelocationSourceWriters(src, dest, sourceClaim)
 	if reapErr != nil {
-		return reapErr
+		// The claim's own revalidation errors already classify themselves as
+		// state-unknown. The reap's unresolved root is the same verdict as any
+		// other deadline on this path — nothing has moved, but whether writers
+		// are positioned at the source could not be established — so it latches
+		// the stalled record and refuses as unestablished rather than reporting
+		// an ordinary answered failure (#8126).
+		if errors.Is(reapErr, ErrRelocateStateUnknown) {
+			return reapErr
+		}
+		return unknownIfCutOff(noteDeadline(reapErr))
 	}
 	if !useFallback {
 		// The record was consumed at resolution. Revalidate its ephemeral claim

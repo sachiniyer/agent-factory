@@ -761,7 +761,18 @@ func (g *GitWorktree) cleanup(allowUnregisteredRemoval bool) (state CleanupState
 		// re-creating files under the path faster than they can be unlinked; a
 		// session whose agent backgrounded a survivor (installer, dev server) leaks
 		// the worktree otherwise. Best-effort and bounded — see reapWorktreeWriters.
-		reapWorktreeWriters(g.worktreePath)
+		//
+		// An UNRESOLVED reap root is unknown, not "no writers": the lexical
+		// fallback spelling matches no process's kernel cwd on a
+		// symlinked-ancestor path, so the reap's report is the same verdict a
+		// deadline on the path produces — latch the run unknown and refuse,
+		// rather than let the remove race a live writer (#8126).
+		if err := reapWorktreeWriters(g.worktreePath); err != nil {
+			r.unknown = true
+			r.errs = append(r.errs, fmt.Errorf(
+				"refusing to remove worktree %s: %w", g.worktreePath, err))
+			return r.state(), errors.Join(r.errs...)
+		}
 
 		// ...and again after it, immediately before the destructive remove:
 		// the reap can take seconds, and the verification belongs as close to

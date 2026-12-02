@@ -1,6 +1,7 @@
 package git
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -84,14 +85,30 @@ func RemoveWorktreeDir(repoRoot, worktreePath string) (bool, error) {
 			return false, err
 		}
 		// Classify absence the way the proof layer directly above does
-		// (pathutil.IsAbsent): an ancestor component that is a plain file makes
-		// os.Stat fail with ENOTDIR, which os.IsNotExist does NOT recognize, so
-		// the gate used to fall through to os.RemoveAll — which also fails with
-		// ENOTDIR — and returned a plain, unclassified error that contradicts
-		// the idempotence contract ("a missing directory is not an error") and
-		// the proof layer's verdict on the identical observation (#2117).
-		if _, err := os.Stat(worktreePath); pathutil.IsAbsent(err) {
-			return false, nil
+		// (pathutil.IsAbsent), through a BOUNDED stat: an ancestor component that
+		// is a plain file makes os.Stat fail with ENOTDIR, which os.IsNotExist
+		// does NOT recognize, so the gate used to fall through to os.RemoveAll —
+		// which also fails with ENOTDIR — and returned a plain, unclassified
+		// error that contradicts the idempotence contract ("a missing directory
+		// is not an error") and the proof layer's verdict on the identical
+		// observation (#2117). Bounded, not os.Stat: this is a decision probe on
+		// the worktree path, and a plain Stat on a stalled FUSE/NFS mount would
+		// wedge the reset before it ever reaches the bounded machinery below —
+		// the same class the runner in worktree_remove_bounded.go was created to
+		// bound (#3096). A deadline is UNKNOWN, never absence: refuse the delete
+		// and retain the record the way a stalled git does.
+		if _, err := BoundedStat(worktreePath); err != nil {
+			if pathutil.IsAbsent(err) {
+				return false, nil
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				return false, worktreeStalledError(worktreePath, worktreeProbeStall(err))
+			}
+			// Any other stat error — EACCES, EIO, ELOOP and their kin — proves
+			// neither presence nor absence, and falling through to os.RemoveAll
+			// turns a question never answered into a delete never asked
+			// (#8126). Refuse and keep the record instead.
+			return false, worktreeUnprovableStatError(worktreePath, err)
 		}
 		if rmErr := os.RemoveAll(worktreePath); rmErr != nil {
 			return false, fmt.Errorf("remove worktree dir %s: %w", worktreePath, rmErr)
@@ -103,14 +120,30 @@ func RemoveWorktreeDir(repoRoot, worktreePath string) (bool, error) {
 	// A missing directory is not proof the registration is gone — git keeps the
 	// admin entry for a locked worktree whose directory was deleted out from under
 	// it. Skip the removal, but still run the prune-and-VERIFY below.
-	if _, err := os.Stat(worktreePath); err == nil {
+	//
+	// BoundedStat, not os.Stat: this is the first access to the worktree path in
+	// the whole removal flow (repoRegistersNothing above probes only repoRoot), so
+	// a plain Stat on a stalled FUSE/NFS mount wedges the reset before the bounded
+	// machinery below is ever reached — the exact hazard worktree_remove_bounded.go
+	// was created to bound (#3096), and the sibling GitWorktree.Cleanup rejects a
+	// known-stalled workspace before touching its path the same way. A stat that
+	// hits its deadline is UNKNOWN — the registration may still be live — and is
+	// surfaced as a stall so the reset retains the record and moves on, rather than
+	// letting the bounded git steps below time out on the same stalled mount.
+	if _, err := BoundedStat(worktreePath); err == nil {
 		// Reap any process still writing inside the tree before removing it (#2025) —
 		// the same race GitWorktree.Cleanup guards: a survivor re-creating files
 		// defeats both the git remove and the os.RemoveAll fallback. worktreePath here
 		// is always an AF-created session worktree (reset passes AF's own record paths
 		// and the main tree is refused above), so the cwd-scoped reap only ever hits
-		// this session's processes.
-		reapWorktreeWriters(worktreePath)
+		// this session's processes. An UNRESOLVED reap root is unknown, not "no
+		// writers" — the lexical fallback spelling matches no process's kernel
+		// cwd on a symlinked-ancestor path, so the reap's report is refused like
+		// any deadline on the path rather than let the remove race a live
+		// writer (#8126).
+		if err := reapWorktreeWriters(worktreePath); err != nil {
+			return false, worktreeStalledError(worktreePath, worktreeProbeStall(err))
+		}
 
 		// Remove the worktree FIRST (git refuses to delete a branch checked out in a
 		// worktree). Fall back to a manual directory removal if git can't (e.g. the
@@ -166,6 +199,26 @@ func RemoveWorktreeDir(repoRoot, worktreePath string) (bool, error) {
 			}
 		}
 		removed = true
+	} else if errors.Is(err, context.DeadlineExceeded) {
+		// A stat that hit its deadline is UNKNOWN — the registration may still be
+		// live, and every bounded git step below (the bounded `git worktree remove`,
+		// the verification `git worktree list`) faces the same stalled mount. af
+		// RETURNS and REPORTS, the same contract a stalled git gets: surface the
+		// stall and retain the record so the reset continues with the next worktree
+		// (#3096). An absent path (ENOENT/ENOTDIR) still falls through to the
+		// prune-and-verify below, preserving the "a missing directory is not proof
+		// the registration is gone" rule.
+		return false, worktreeStalledError(worktreePath, worktreeProbeStall(err))
+	} else if !pathutil.IsAbsent(err) {
+		// A stat error that proves neither presence nor absence — EACCES, EIO,
+		// ELOOP and their kin — authorizes NOTHING downstream: the repo-wide
+		// `git worktree prune` below drops a registration it cannot stat (an
+		// unreadable worktree parent drops a live one), which is precisely the
+		// half-applied state the verify exists to prevent, and no RemoveAll of
+		// this path may run on it either (#8126). Refuse and keep the record;
+		// only an ABSENT answer (ENOENT/ENOTDIR) falls through to the
+		// prune-and-verify, which is that answer's proper owner.
+		return false, worktreeUnprovableStatError(worktreePath, err)
 	}
 
 	// Prune stale metadata so a subsequent `git branch -D` for this session's
