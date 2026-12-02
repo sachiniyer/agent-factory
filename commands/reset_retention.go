@@ -103,6 +103,19 @@ func holdsAnyPath(dir string, paths []string) bool {
 	return false
 }
 
+// worktreePathBlocked reports whether path is one of the worktree paths the
+// reset left in place this run — the set the branch pass must not act on
+// (#8142). It compares on cleaned spellings, the same normalization
+// retainIncompleteInstances applies to the identical set.
+func worktreePathBlocked(blocked []string, path string) bool {
+	for _, p := range blocked {
+		if filepath.Clean(p) == filepath.Clean(path) {
+			return true
+		}
+	}
+	return false
+}
+
 // retainIncompleteInstances rewrites repoID's record set down to ONLY the
 // sessions whose cleanup did not finish — the worktree git refused to release
 // (#2110), or the branch that could not be confirmed gone because its existence
