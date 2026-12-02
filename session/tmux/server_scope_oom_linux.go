@@ -70,8 +70,9 @@ func noteScopeOOMPolicyRejected(detail string) {
 }
 
 // scopeOOMPolicyRejectedError is one launch attempt that systemd refused
-// because of OOMPolicy= alone. ensureDedicatedServer answers it with a single
-// retry without the property; it never reaches a caller.
+// because of OOMPolicy= alone, returned only once the socket read
+// definitively absent. ensureDedicatedServer answers it with a single retry
+// without the property; it never reaches a caller.
 type scopeOOMPolicyRejectedError struct {
 	detail    string
 	launchErr error
@@ -164,7 +165,9 @@ func scopeOOMKills(unit string) (int, bool) {
 	return memoryEventsOOMKills(string(events))
 }
 
-const (
+// Variables rather than constants only so a test can shrink them; nothing
+// else assigns them.
+var (
 	// scopeOOMSampleInterval is how often the wrapper samples its scope's
 	// oom_kill counter while tmux runs: one small cgroupfs read per tick.
 	scopeOOMSampleInterval = time.Second

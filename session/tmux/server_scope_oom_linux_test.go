@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -28,14 +29,16 @@ const oomPolicyWarningName = "tmux server OOMPolicy unsupported"
 // systemdRefusesOOMPolicyShim is systemd-run as systemd 252 behaves: the
 // client does not know OOMPolicy= for a scope, prints its refusal and exits
 // before anything launches. Any other invocation is run the way a scope would
-// run it. Each invocation's argv is appended to argsLog — baked into the text
+// run it. Each invocation's argv is appended to argsLog, and a refusal first
+// writes the time, in nanoseconds, to refusedMarker — both baked into the text
 // because the launch filters the environment.
-func systemdRefusesOOMPolicyShim(argsLog string) string {
+func systemdRefusesOOMPolicyShim(argsLog, refusedMarker string) string {
 	return `#!/bin/sh
 printf '%s\n' "$*" >>"` + argsLog + `"
 for arg in "$@"; do
     case "$arg" in
         --property=OOMPolicy=*)
+            date +%s%N >"` + refusedMarker + `.tmp" && mv -f "` + refusedMarker + `.tmp" "` + refusedMarker + `"
             printf '%s\n' "Unknown assignment: OOMPolicy=continue" >&2
             printf '%s\n' "Failed to create bus message: Invalid argument" >&2
             exit 1 ;;
@@ -107,8 +110,9 @@ func TestDedicatedServerScopeContinuesPastAnOOMKill(t *testing.T) {
 func TestDedicatedServerRetriesWithoutARefusedOOMPolicy(t *testing.T) {
 	testguard.IsolateTmux(t)
 	warnings := captureWarnings(t)
-	argsLog := filepath.Join(t.TempDir(), "systemd-run-argv")
-	shimDir := writeShim(t, "systemd-run", systemdRefusesOOMPolicyShim(argsLog))
+	dir := t.TempDir()
+	argsLog := filepath.Join(dir, "systemd-run-argv")
+	shimDir := writeShim(t, "systemd-run", systemdRefusesOOMPolicyShim(argsLog, filepath.Join(dir, "refused")))
 	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	home := t.TempDir()
 	daemonServerTestEnv(t, home)
@@ -171,55 +175,142 @@ func TestDedicatedServerRetriesWithoutARefusedOOMPolicy(t *testing.T) {
 }
 
 // TestDedicatedServerRetryNeedsAnOOMPolicyRefusal pins how narrow the retry
-// is. A launcher that failed for any other reason, or that named the
-// property while the socket's state is unknown, gets today's single attempt
-// and its loud fallback: no second launch, no warning, and nothing latched.
+// is: a launcher that failed for any other reason gets today's single attempt
+// and its loud fallback — no second launch, no warning, and nothing latched.
 func TestDedicatedServerRetryNeedsAnOOMPolicyRefusal(t *testing.T) {
-	stalledAfterGate := func(t *testing.T, dir string) {
-		// The gate's read sees a definitive ENOENT; every read after it stalls
-		// past the probe bound, so the post-exit verdict is unknown.
-		countPath := filepath.Join(dir, "probe-count")
-		tmuxShimOnPath(t, "#!/bin/sh\n"+
-			"if [ \"$1\" = \"show-options\" ]; then\n"+
-			"  if [ ! -f \""+countPath+"\" ]; then\n"+
-			"    touch \""+countPath+"\"\n"+
-			"    printf '%s\\n' \"error connecting to /nonexistent (No such file or directory)\" >&2\n    exit 1\n"+
-			"  fi\n  exec sleep 15\nfi\nexit 0\n")
-	}
-	for name, tc := range map[string]struct {
-		refusal string
-		tmux    func(t *testing.T, dir string)
-	}{
-		"another refusal": {refusal: "Failed to connect to bus: No medium found"},
-		"socket unknown":  {refusal: "Unknown assignment: OOMPolicy=continue", tmux: stalledAfterGate},
-	} {
-		t.Run(name, func(t *testing.T) {
-			testguard.IsolateTmux(t)
-			warnings := captureWarnings(t)
-			dir := t.TempDir()
-			if tc.tmux != nil {
-				tc.tmux(t, dir)
-			}
-			calls := filepath.Join(dir, "calls")
-			shimDir := writeShim(t, "systemd-run", "#!/bin/sh\nprintf '%s\\n' LAUNCH >>\""+calls+"\"\n"+
-				"printf '%s\\n' '"+tc.refusal+"' >&2\nexit 1\n")
-			t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-			daemonServerTestEnv(t, t.TempDir())
+	testguard.IsolateTmux(t)
+	warnings := captureWarnings(t)
+	calls := filepath.Join(t.TempDir(), "calls")
+	shimDir := writeShim(t, "systemd-run", "#!/bin/sh\nprintf '%s\\n' LAUNCH >>\""+calls+"\"\n"+
+		"printf '%s\\n' 'Failed to connect to bus: No medium found' >&2\nexit 1\n")
+	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	daemonServerTestEnv(t, t.TempDir())
 
-			err := EnsureDaemonServer()
-			if err == nil || !strings.Contains(err.Error(), "dedicated tmux server scope exited before readiness") {
-				t.Fatalf("EnsureDaemonServer error = %v, want the refusing launch to surface", err)
-			}
-			if n := launchesIn(t, calls); n != 1 {
-				t.Fatalf("launch attempts = %d, want exactly one", n)
-			}
-			if strings.Contains(warnings.String(), oomPolicyWarningName) {
-				t.Fatalf("a launch failure that is not a definitive OOMPolicy refusal logged %q", oomPolicyWarningName)
-			}
-			if !scopeOOMPolicyAccepted() {
-				t.Fatal("a launch failure that is not a definitive OOMPolicy refusal latched the property off")
-			}
-		})
+	err := EnsureDaemonServer()
+	if err == nil || !strings.Contains(err.Error(), "dedicated tmux server scope exited before readiness") {
+		t.Fatalf("EnsureDaemonServer error = %v, want the refusing launch to surface", err)
+	}
+	if n := launchesIn(t, calls); n != 1 {
+		t.Fatalf("launch attempts = %d, want exactly one", n)
+	}
+	if strings.Contains(warnings.String(), oomPolicyWarningName) {
+		t.Fatalf("a launch failure that is not an OOMPolicy refusal logged %q", oomPolicyWarningName)
+	}
+	if !scopeOOMPolicyAccepted() {
+		t.Fatal("a launch failure that is not an OOMPolicy refusal latched the property off")
+	}
+}
+
+// socketUnknownAfterRefusalTmux puts a tmux on PATH that answers presence
+// reads through the real tmux, except while the socket is unknown: from the
+// moment the systemd-run shim refuses OOMPolicy (it writes that time to
+// refusedMarker) until unknownFor has passed, or for good when unknownFor is
+// negative. The first unknown read stalls past the probe bound, and the rest
+// answer EAGAIN, which is what a server's full listen backlog says. Each
+// unknown read appends a line to served.
+//
+// The window is time rather than a count of reads on purpose: the launch loop
+// also reads at the top of each pass, and a count could be used up there
+// before the read that follows the launcher's exit.
+func socketUnknownAfterRefusalTmux(t *testing.T, callLog, refusedMarker, served string, unknownFor time.Duration) {
+	t.Helper()
+	stillUnknown := "[ $(( $(date +%s%N) - $(cat \"" + refusedMarker + "\") )) -lt " + strconv.FormatInt(unknownFor.Nanoseconds(), 10) + " ]"
+	if unknownFor < 0 {
+		stillUnknown = "true"
+	}
+	delegatingTmuxShim(t, callLog, "if [ \"$1\" = \"show-options\" ] && [ -f \""+refusedMarker+"\" ] && "+stillUnknown+"; then\n"+
+		"  first=0\n  if [ ! -f \""+served+"\" ]; then first=1; fi\n"+
+		"  printf 'unknown\\n' >>\""+served+"\"\n"+
+		"  if [ \"$first\" -eq 1 ]; then exec sleep 15; fi\n"+
+		"  printf '%s\\n' \"error connecting to /nonexistent (Resource temporarily unavailable)\" >&2\n  exit 1\nfi\n")
+}
+
+func unknownReadsServed(t *testing.T, served string) int {
+	t.Helper()
+	data, err := os.ReadFile(served)
+	if err != nil {
+		t.Fatalf("read the unknown socket reads served: %v", err)
+	}
+	return strings.Count(string(data), "unknown\n")
+}
+
+// TestDedicatedServerRetriesAfterATransientProbeStall is the #7557 rule
+// applied to the retry. systemd refuses OOMPolicy, and for 800ms the socket
+// reads do not answer — a stall, then EAGAINs — before they read definitively
+// absent. One unknown read is no licence to launch,
+// and no reason to give up either: the attempt keeps reading within its
+// readiness window, and the relaunch without the property must still end on
+// the dedicated server, as master's launch would have, never on the
+// per-session fallback.
+func TestDedicatedServerRetriesAfterATransientProbeStall(t *testing.T) {
+	testguard.IsolateTmux(t)
+	warnings := captureWarnings(t)
+	dir := t.TempDir()
+	refused := filepath.Join(dir, "refused")
+	served := filepath.Join(dir, "unknown-reads")
+	socketUnknownAfterRefusalTmux(t, filepath.Join(dir, "tmux-calls"), refused, served, 800*time.Millisecond)
+	argsLog := filepath.Join(dir, "systemd-run-argv")
+	shimDir := writeShim(t, "systemd-run", systemdRefusesOOMPolicyShim(argsLog, refused))
+	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	home := t.TempDir()
+	daemonServerTestEnv(t, home)
+
+	if err := EnsureDaemonServer(); err != nil {
+		t.Fatalf("a transient probe stall after a refused OOMPolicy ended on the fallback: %v", err)
+	}
+	if n := unknownReadsServed(t, served); n < 2 {
+		t.Fatalf("unknown socket reads = %d, want the stall and at least one more before the definitive read", n)
+	}
+	argvs := launchArgvs(t, argsLog)
+	if len(argvs) != 2 || !strings.Contains(argvs[0], "OOMPolicy=continue") || strings.Contains(argvs[1], "OOMPolicy") {
+		t.Fatalf("launch attempts = %q, want the refused one and one retry without the property", argvs)
+	}
+	st, ok, err := ReadServerState(home)
+	if err != nil || !ok {
+		t.Fatalf("server state not recorded (ok=%v err=%v)", ok, err)
+	}
+	if st.Mode != ServerModeDedicated || st.Unit != unitArg(t, argvs[1]) {
+		t.Fatalf("server state = %+v, want dedicated in the retry's unit", st)
+	}
+	if n := strings.Count(warnings.String(), oomPolicyWarningName); n != 1 {
+		t.Fatalf("warning %q logged %d times, want once", oomPolicyWarningName, n)
+	}
+}
+
+// TestDedicatedServerLatchesARefusalWhileTheSocketIsUnknown: when the socket
+// never answers definitively, the attempt must not launch over it (#7557) —
+// one launch, and the fallback. But the refusal is a fact about systemd, not
+// the socket, so it is still latched and warned: the next launch goes
+// straight to the one that works.
+func TestDedicatedServerLatchesARefusalWhileTheSocketIsUnknown(t *testing.T) {
+	testguard.IsolateTmux(t)
+	warnings := captureWarnings(t)
+	dir := t.TempDir()
+	refused := filepath.Join(dir, "refused")
+	served := filepath.Join(dir, "unknown-reads")
+	socketUnknownAfterRefusalTmux(t, filepath.Join(dir, "tmux-calls"), refused, served, -1)
+	argsLog := filepath.Join(dir, "systemd-run-argv")
+	shimDir := writeShim(t, "systemd-run", systemdRefusesOOMPolicyShim(argsLog, refused))
+	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	daemonServerTestEnv(t, t.TempDir())
+
+	err := EnsureDaemonServer()
+	if err == nil || !strings.Contains(err.Error(), "dedicated tmux server scope exited before readiness") ||
+		!strings.Contains(err.Error(), "no definitive answer") {
+		t.Fatalf("EnsureDaemonServer error = %v, want the refused launch to surface with the unknown socket", err)
+	}
+	if argvs := launchArgvs(t, argsLog); len(argvs) != 1 {
+		t.Fatalf("launch attempts = %q, want exactly one: an unknown read never licenses a relaunch", argvs)
+	}
+	if n := unknownReadsServed(t, served); n < 2 {
+		t.Fatalf("socket reads after the refusal = %d, want the attempt to keep reading through its window", n)
+	}
+	if n := strings.Count(warnings.String(), oomPolicyWarningName); n != 1 {
+		t.Fatalf("warning %q logged %d times, want once even though the socket stayed unknown; log:\n%s",
+			oomPolicyWarningName, n, warnings.String())
+	}
+	if scopeOOMPolicyAccepted() {
+		t.Fatal("a refusal read back from the launcher was not latched because the socket read was unknown")
 	}
 }
 
@@ -442,5 +533,45 @@ func TestDedicatedServerWrapperNamesAnOOMKilledServer(t *testing.T) {
 	}
 	if !strings.Contains(string(contents), "the kernel OOM killer ended it") {
 		t.Fatalf("tmux server log does not name the OOM kill:\n%s", contents)
+	}
+}
+
+// TestDedicatedServerWrapperLeavesAnEarlierOOMKillUncaused pins the sampler's
+// wiring in the wrapper. The scope counts an OOM kill well before tmux dies of
+// SIGKILL — a stray pane process killed while the server lived on — so the
+// death is not the OOM killer's: the record keeps the count and names no
+// cause. Without the periodic sampler, the rise would first be seen at death
+// and be misread as tmux's own OOM kill.
+func TestDedicatedServerWrapperLeavesAnEarlierOOMKillUncaused(t *testing.T) {
+	oldInterval, oldWindow := scopeOOMSampleInterval, oomAttributionWindow
+	scopeOOMSampleInterval, oomAttributionWindow = 10*time.Millisecond, 200*time.Millisecond
+	t.Cleanup(func() { scopeOOMSampleInterval, oomAttributionWindow = oldInterval, oldWindow })
+	const unit = "agent-factory-tmux-server-stray-oom-under-test"
+	events := fakeScopeCgroup(t, unit, memoryEvents(0))
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, dedicatedServerLogName)
+	tmuxShimOnPath(t, "#!/bin/sh\n"+
+		"if [ \"$1\" = \"show-options\" ]; then\n"+
+		"  printf '%s\\n' \"error connecting to /nonexistent (No such file or directory)\" >&2\n  exit 1\nfi\n"+
+		"if [ \"$1\" = \"-D\" ]; then printf 'oom_kill 1\\n' >\""+events+"\"; sleep 1.5; kill -KILL $$; fi\nexit 0\n")
+	t.Setenv(dedicatedServerLogEnv, logPath)
+	t.Setenv(dedicatedServerUnitEnv, unit)
+
+	if err := runDedicatedServer(); err == nil {
+		t.Fatal("a SIGKILLed tmux -D was reported as a clean exit")
+	}
+	death, ok, err := ReadServerDeath(dir)
+	if err != nil || !ok {
+		t.Fatalf("death marker not written (ok=%v err=%v)", ok, err)
+	}
+	if death.Cause != "" || death.OOMKills != 1 || death.Signal != "killed" {
+		t.Fatalf("death marker = %+v, want the earlier OOM kill counted and no cause", death)
+	}
+	contents, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read tmux server log: %v", err)
+	}
+	if strings.Contains(string(contents), "OOM killer ended it") || !strings.Contains(string(contents), "1 OOM kill in its scope while it ran") {
+		t.Fatalf("tmux server log misnames the earlier OOM kill:\n%s", contents)
 	}
 }

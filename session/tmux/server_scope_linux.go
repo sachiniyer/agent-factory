@@ -154,19 +154,27 @@ func ensureDedicatedServer(home string) error {
 	if errors.As(err, &rejected) {
 		// systemd refused the OOMPolicy property, not the launch (#8111). An
 		// older systemd must still get its dedicated server rather than fall
-		// back silently to per-session scopes, so warn once, latch the
-		// refusal, and launch again under a fresh unit without the property.
-		noteScopeOOMPolicyRejected(rejected.detail)
+		// back silently to per-session scopes. The attempt has already
+		// latched the refusal and warned, and has proved the socket
+		// definitively absent, so launch again under a fresh unit, without
+		// the property.
 		err = launchDedicatedServer(home, logPath)
 	}
 	return err
 }
 
 // launchDedicatedServer makes one launch attempt under a fresh unit and waits
-// for its readiness barrier. An attempt systemd refused over OOMPolicy= alone
-// returns *scopeOOMPolicyRejectedError, and only while the socket is
-// definitively absent: a launch over a socket that might still answer is
-// never repeated (#7557).
+// for its readiness barrier.
+//
+// An attempt whose launcher output shows systemd refusing OOMPolicy= latches
+// the refusal and logs its one warning at once, whatever the socket says: the
+// refusal is a fact about this systemd, not about the socket. It returns
+// *scopeOOMPolicyRejectedError, which asks for a relaunch, only once the
+// socket reads definitively absent. A read that does not answer is never
+// enough to launch over the socket (#7557), so the attempt keeps reading
+// within its readiness window. One transient stall therefore still ends on
+// the dedicated server rather than the per-session fallback, and a socket
+// that never answers definitively ends on the fallback without a relaunch.
 func launchDedicatedServer(home, logPath string) error {
 	launchLog, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
@@ -205,8 +213,12 @@ func launchDedicatedServer(home, logPath string) error {
 	defer deadline.Stop()
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
+	// refused is this attempt's OOMPolicy refusal while the socket has not
+	// yet answered definitively; the relaunch waits for an absent read.
+	var refused *scopeOOMPolicyRejectedError
 	for {
-		if probeDedicatedServer() == dedicatedServerPresent {
+		verdict := probeDedicatedServer()
+		if verdict == dedicatedServerPresent {
 			// A launcher that already exited cannot be the server that just
 			// answered: `tmux -D` IS the server, and it is gone. Adopt the
 			// answerer rather than credit this scope's dead unit (#7557).
@@ -222,12 +234,15 @@ func launchDedicatedServer(home, logPath string) error {
 			}
 			return nil
 		}
+		if refused != nil && verdict == dedicatedServerAbsent {
+			return refused
+		}
 		select {
 		case launchErr := <-done:
 			done = nil
 			launcherExited = true
-			verdict := probeDedicatedServer()
-			if verdict == dedicatedServerPresent {
+			exitVerdict := probeDedicatedServer()
+			if exitVerdict == dedicatedServerPresent {
 				// A concurrent AF home may have won the same socket after this
 				// launcher failed — and once `done` delivers, the answering
 				// server is provably not the tmux -D this scope ran. Prefer the
@@ -238,15 +253,26 @@ func launchDedicatedServer(home, logPath string) error {
 				return nil
 			}
 			if launchErr != nil {
-				if verdict == dedicatedServerAbsent {
-					if detail, ok := launcherRejectedOOMPolicy(logPath, launchOffset); ok {
-						return &scopeOOMPolicyRejectedError{detail: detail, launchErr: launchErr}
-					}
+				detail, ok := launcherRejectedOOMPolicy(logPath, launchOffset)
+				if !ok {
+					return fmt.Errorf("dedicated tmux server scope exited before readiness: %w", launchErr)
 				}
-				return fmt.Errorf("dedicated tmux server scope exited before readiness: %w", launchErr)
+				noteScopeOOMPolicyRejected(detail)
+				refused = &scopeOOMPolicyRejectedError{detail: detail, launchErr: launchErr}
+				if exitVerdict == dedicatedServerAbsent {
+					return refused
+				}
+				// The socket did not answer definitively, so it is not yet a
+				// licence to launch over it (#7557). Keep reading it until
+				// it does, or until the readiness window closes.
 			}
 		case <-ticker.C:
 		case <-deadline.C:
+			if refused != nil {
+				return fmt.Errorf("dedicated tmux server scope exited before readiness: %w; "+
+					"its socket gave no definitive answer within %s, so af did not launch over it again",
+					refused.launchErr, serverStartupTimeout)
+			}
 			timeoutErr := fmt.Errorf("dedicated tmux server did not become ready within %s", serverStartupTimeout)
 			if done != nil {
 				if stopErr := stopAndReapDedicatedScope(cmd, unit, done); stopErr != nil {
