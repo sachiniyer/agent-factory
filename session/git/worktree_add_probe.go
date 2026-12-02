@@ -156,16 +156,21 @@ func (g *GitWorktree) annotateGitWriteError(err error, dirs ...string) error {
 // is evidence too. ENOENT is the normal pre-creation answer and stays
 // silent; anything else joins the chain.
 func (g *GitWorktree) annotateWorktreeAddError(err error) error {
-	dirs := []string{filepath.Dir(g.worktreePath)}
+	// Resolve the worktree path against daemonLaunchCwd the same way the
+	// `worktree add` positional above does, so the space probe and the stat
+	// observe the directory git just failed to write into — not a decoy
+	// location a relative path resolves to beneath the post-chdir AF home.
+	resolved := g.resolvedWorktreePath()
+	dirs := []string{filepath.Dir(resolved)}
 	var statErr error
-	if st, sErr := statSpaceProbe(g.worktreePath); sErr == nil && st != nil && st.IsDir() {
-		dirs = append(dirs, g.worktreePath)
+	if st, sErr := statSpaceProbe(resolved); sErr == nil && st != nil && st.IsDir() {
+		dirs = append(dirs, resolved)
 	} else if sErr != nil && !os.IsNotExist(sErr) {
 		statErr = sErr
 	}
 	out := g.annotateGitWriteError(err, dirs...)
 	if statErr != nil {
-		out = errors.Join(out, fmt.Errorf("stat probe destination %s: %w", g.worktreePath, statErr))
+		out = errors.Join(out, fmt.Errorf("stat probe destination %s: %w", resolved, statErr))
 	}
 	return out
 }

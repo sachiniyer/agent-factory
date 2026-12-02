@@ -29,7 +29,7 @@ func (g *GitWorktree) Setup() error {
 		return fmt.Errorf("failed to get worktree directory: empty worktree directory")
 	}
 
-	if err := ensureWorktreeParent(g.worktreePath); err != nil {
+	if err := ensureWorktreeParent(g.resolvedWorktreePath()); err != nil {
 		return err
 	}
 
@@ -298,8 +298,11 @@ func (g *GitWorktree) setupFromExistingBranch() error {
 		return err
 	}
 
-	// Create a new worktree from the existing branch
-	if _, err := g.runGitCommand(g.repoPath, "worktree", "add", g.worktreePath, g.branchName); err != nil {
+	// Create a new worktree from the existing branch. The positional path is
+	// resolved against daemonLaunchCwd (resolvedWorktreePath) so it lands at the
+	// same location the gate just observed — not inside the repo dir git would
+	// otherwise resolve a relative positional against via cmd.Dir (a third frame).
+	if _, err := g.runGitCommand(g.repoPath, "worktree", "add", g.resolvedWorktreePath(), g.branchName); err != nil {
 		return g.annotateWorktreeAddError(
 			fmt.Errorf("failed to create worktree from branch %s: %w", g.branchName, err))
 	}
@@ -425,7 +428,10 @@ func (g *GitWorktree) setupNewWorktree() error {
 
 	// Create a new worktree on the branch just made.
 	// This starts the worktree with a clean slate without inheriting uncommitted changes.
-	if _, err := g.runGitCommand(g.repoPath, "worktree", "add", g.worktreePath, g.branchName); err != nil {
+	// The positional path is resolved against daemonLaunchCwd (resolvedWorktreePath)
+	// so it lands at the same location the gate just observed, not inside the repo
+	// dir git would otherwise resolve a relative positional against via cmd.Dir.
+	if _, err := g.runGitCommand(g.repoPath, "worktree", "add", g.resolvedWorktreePath(), g.branchName); err != nil {
 		return g.annotateWorktreeAddError(
 			fmt.Errorf("failed to create worktree on branch %s: %w", g.branchName, err))
 	}

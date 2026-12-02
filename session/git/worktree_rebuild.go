@@ -30,7 +30,7 @@ func (g *GitWorktree) RebuildFromExistingBranch() error {
 	if strings.TrimSpace(g.branchName) == "" {
 		return fmt.Errorf("cannot rebuild worktree %s: branch name is empty", g.worktreePath)
 	}
-	if err := ensureWorktreeParent(g.worktreePath); err != nil {
+	if err := ensureWorktreeParent(g.resolvedWorktreePath()); err != nil {
 		return err
 	}
 	if _, err := g.runGitCommand(g.repoPath, "show-ref", "--verify", fmt.Sprintf("refs/heads/%s", g.branchName)); err != nil {
@@ -92,7 +92,7 @@ func (g *GitWorktree) RebuildFreshFromRecordedBase() error {
 	if strings.TrimSpace(g.branchName) == "" {
 		return fmt.Errorf("cannot rebuild worktree %s: branch name is empty", g.worktreePath)
 	}
-	if err := ensureWorktreeParent(g.worktreePath); err != nil {
+	if err := ensureWorktreeParent(g.resolvedWorktreePath()); err != nil {
 		return err
 	}
 	if _, err := g.runGitCommand(g.repoPath, "show-ref", "--verify", fmt.Sprintf("refs/heads/%s", g.branchName)); err == nil {
@@ -136,7 +136,7 @@ func (g *GitWorktree) RebuildFreshFromRecordedBase() error {
 	if err := g.armCreatedBranchOwnership(baseCommit); err != nil {
 		return err
 	}
-	if _, err := g.runGitCommand(g.repoPath, "worktree", "add", g.worktreePath, g.branchName); err != nil {
+	if _, err := g.runGitCommand(g.repoPath, "worktree", "add", g.resolvedWorktreePath(), g.branchName); err != nil {
 		return g.annotateWorktreeAddError(
 			fmt.Errorf("failed to create fresh worktree from commit %s: %w", baseCommit, err))
 	}

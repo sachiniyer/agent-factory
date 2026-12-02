@@ -76,11 +76,22 @@ func (g *GitWorktree) requireSetupRemovalOwnership() ([]string, error) {
 			ErrSetupRemovalOwnershipUnproven, g.worktreePath, err,
 		)
 	}
-	occupant, occupantErr := BoundedLstat(g.worktreePath)
+	// Resolve a relative worktree path against the daemon's launch cwd BEFORE
+	// the filesystem observations below — the same resolution the git runners
+	// in this sequence apply to their `-C` argument and the branch-probe
+	// applies to its repoPath (ef0ce70d). Without it the bounded stats and the
+	// match resolver observe the path relative to the post-chdir process cwd
+	// (the AF home), while the git commands target the launch-cwd spelling, so
+	// the stats and the git commands disagree on the directory they observe —
+	// the ownership-proof contract the gate exists to provide (#8082). Empty
+	// daemonLaunchCwd (tests, non-daemon callers) leaves the path untouched so
+	// it resolves against the current cwd as before.
+	resolved := g.resolvedWorktreePath()
+	occupant, occupantErr := BoundedLstat(resolved)
 	if occupantErr != nil && !errors.Is(occupantErr, fs.ErrNotExist) {
 		return nil, fmt.Errorf(
 			"%w: cannot check what occupies the selected worktree path %s: %w",
-			ErrSetupRemovalOwnershipUnproven, g.worktreePath, occupantErr,
+			ErrSetupRemovalOwnershipUnproven, resolved, occupantErr,
 		)
 	}
 	occupied := occupantErr == nil
@@ -90,14 +101,14 @@ func (g *GitWorktree) requireSetupRemovalOwnership() ([]string, error) {
 		return nil, fmt.Errorf(
 			"%w: cannot read core.ignorecase in %s, which decides which registrations "+
 				"`git worktree remove -f %s` can select: %w",
-			ErrSetupRemovalOwnershipUnproven, g.repoPath, g.worktreePath, err,
+			ErrSetupRemovalOwnershipUnproven, g.repoPath, resolved, err,
 		)
 	}
-	matches, unresolved, err := setupRemovalMatches(output, g.worktreePath, ignoreCase)
+	matches, unresolved, err := setupRemovalMatches(output, resolved, ignoreCase)
 	if err != nil {
 		return nil, fmt.Errorf(
 			"%w: cannot read the worktree registrations for %s: %w",
-			ErrSetupRemovalOwnershipUnproven, g.worktreePath, err,
+			ErrSetupRemovalOwnershipUnproven, resolved, err,
 		)
 	}
 	for _, match := range matches {
@@ -105,13 +116,13 @@ func (g *GitWorktree) requireSetupRemovalOwnership() ([]string, error) {
 			return nil, fmt.Errorf(
 				"%w: refusing to remove worktree %s: git can select its registration at %s for that removal, "+
 					"and that registration carries %s, not the create's expected branch %q",
-				ErrSetupRemovalOwnershipUnproven, g.worktreePath, match.Path,
+				ErrSetupRemovalOwnershipUnproven, resolved, match.Path,
 				describeRegisteredCheckout(match), "refs/heads/"+g.branchName,
 			)
 		}
 	}
 	if isLink {
-		return nil, setupSymlinkRefusal(g.worktreePath)
+		return nil, setupSymlinkRefusal(resolved)
 	}
 	if len(matches) == 0 {
 		// A miss authorizes no removal, so a registration that could not be
@@ -119,7 +130,7 @@ func (g *GitWorktree) requireSetupRemovalOwnership() ([]string, error) {
 		// git's own check against every registration. Refusing on it would let
 		// one stale registration elsewhere in the repository block every create.
 		if occupied {
-			return nil, requireSetupOccupantEmptyDir(g.worktreePath, g.branchName, occupant)
+			return nil, requireSetupOccupantEmptyDir(resolved, g.branchName, occupant)
 		}
 		return nil, nil
 	}
@@ -127,7 +138,7 @@ func (g *GitWorktree) requireSetupRemovalOwnership() ([]string, error) {
 		return nil, fmt.Errorf(
 			"%w: refusing to remove worktree %s: git registers it on this create's branch, but another "+
 				"registration could not be resolved and may be the one git's removal lands on: %w",
-			ErrSetupRemovalOwnershipUnproven, g.worktreePath, unresolved,
+			ErrSetupRemovalOwnershipUnproven, resolved, unresolved,
 		)
 	}
 	reclaim := make([]string, 0, len(matches))
@@ -136,21 +147,21 @@ func (g *GitWorktree) requireSetupRemovalOwnership() ([]string, error) {
 		if err != nil {
 			return nil, fmt.Errorf(
 				"%w: cannot read the worktree registration for %s: %w",
-				ErrSetupRemovalOwnershipUnproven, g.worktreePath, err,
+				ErrSetupRemovalOwnershipUnproven, resolved, err,
 			)
 		}
 		if !only {
 			return nil, fmt.Errorf(
 				"%w: refusing to remove worktree %s: git's own spelling of its registration, %s, "+
 					"also matches another registration, so git cannot be pointed at exactly that one",
-				ErrSetupRemovalOwnershipUnproven, g.worktreePath, match.Path,
+				ErrSetupRemovalOwnershipUnproven, resolved, match.Path,
 			)
 		}
 		reclaim = append(reclaim, match.Path)
 	}
 	// Checked again last, nearest the removal it guards, so a link planted
 	// while the listing was read is still caught.
-	if err := requireSetupPathNotSymlink(g.worktreePath); err != nil {
+	if err := requireSetupPathNotSymlink(resolved); err != nil {
 		return nil, err
 	}
 	return reclaim, nil

@@ -38,8 +38,43 @@ func getWorktreeDirectoryForRepoWithConfig(cfg *config.Config, repoPath string) 
 	return filepath.Dir(repoRoot), nil
 }
 
+// resolveAgainstDaemonLaunchCwd resolves a relative path against the daemon's
+// launch cwd — the same rule the git runners apply to their `-C` argument
+// (runGitCommandContextWithEnvironment), the branch-probe applies to its repo
+// path (branch_prune.go's localBranchExists), and the common-dir probe applies
+// to its repo path (worktree_add_probe.go's gitCommonDir). chdirToNeutralHome
+// moves the daemon onto the AF home after recording the pre-chdir cwd, so a
+// filesystem observation that uses a relative persisted path verbatim resolves
+// it beneath the AF home instead of the launch cwd. Setup/rebuild's
+// worktree-side filesystem gates and the positional `worktree add` argument
+// use this helper so they observe the same directory the git commands in the
+// sequence do — the ownership-proof contract "the stats and the git commands
+// must agree on the directory they observe" (#8082). Empty daemonLaunchCwd
+// (tests, non-daemon callers) leaves a relative path untouched so it resolves
+// against the current cwd as before.
+func resolveAgainstDaemonLaunchCwd(p string) string {
+	if !filepath.IsAbs(p) && daemonLaunchCwd != "" {
+		return filepath.Join(daemonLaunchCwd, p)
+	}
+	return p
+}
+
+// resolvedWorktreePath returns g.worktreePath resolved against the daemon's
+// launch cwd, the spelling setup/rebuild's filesystem gates and the positional
+// `worktree add` argument use so they agree with the git commands in the same
+// sequence. It does NOT mutate g.worktreePath, which stays the persisted spelling
+// NewGitWorktreeFromStorage stored verbatim and GetWorktreePath returns.
+func (g *GitWorktree) resolvedWorktreePath() string {
+	return resolveAgainstDaemonLaunchCwd(g.worktreePath)
+}
+
 // ensureWorktreeParent creates the directory a session worktree is provisioned
 // into, for every path that provisions one.
+//
+// The caller passes the daemonLaunchCwd-resolved worktree path (see
+// resolvedWorktreePath), so a relative persisted path's parent is created under
+// the launch cwd rather than the post-chdir AF home — a stray MkdirAll that
+// left a directory the session's launch-cwd semantics never named.
 //
 // MkdirAllUnderAFHome, not os.MkdirAll: under worktree_root=subdirectory the
 // worktree root is <af-home>/worktrees (see worktree.go), so a bare MkdirAll
