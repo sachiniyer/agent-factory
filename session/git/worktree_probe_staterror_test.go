@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/sachiniyer/agent-factory/internal/testguard"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -189,7 +190,13 @@ func TestCleanup_RealEaccesOnWorktreePath_LatchesUnknownAndRetainsRegistrationAn
 
 	// A real, registered worktree on its own branch — the destructive steps
 	// cleanup() runs against proven absence all target real git state.
-	wtParent := filepath.Join(t.TempDir(), "wtparent")
+	// CanonicalTempDir, not t.TempDir: on the macOS test lane t.TempDir() is
+	// under /var/folders, while git resolves the symlink and reports the added
+	// worktree under /private/var/folders, so the raw "worktree <path>"
+	// assertions below would compare /var/… against /private/var/… and fail
+	// before the regression scenario runs. createGitRepo above uses the same
+	// canonicalization for identical reason (#1918).
+	wtParent := filepath.Join(testguard.CanonicalTempDir(t), "wtparent")
 	require.NoError(t, os.MkdirAll(wtParent, 0o755))
 	worktreePath := filepath.Join(wtParent, "wt")
 	branch := "af-eacces-branch"
