@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+
+	"github.com/sachiniyer/agent-factory/internal/fsprobe"
 )
 
 // ErrSetupRemovalOwnershipUnproven means Setup refused before making any
@@ -41,9 +43,10 @@ var afterSetupOwnershipGate = func(worktreePath string) {}
 //     (setupRemovalMatches), and requires each of them to be on this
 //     create's branch. Detached, bare and differently branched ones refuse.
 //   - on a miss, returns nothing to remove. Setup then runs no `remove -f`
-//     at all, and the selected path must hold nothing: any entry there, of any
-//     type, is refused and left in place. The `worktree add` that follows is
-//     the authority on whether the path can be used.
+//     at all, and the selected path must hold nothing but, at most, an empty
+//     real directory; any other entry is refused and left in place. The
+//     `worktree add` that follows is the authority on whether the path can be
+//     used.
 //   - refuses a selected path that is itself a symbolic link, dangling or not.
 //     af never places a worktree at one and the free-path selector never picks
 //     one, and a removal reached through it can land wherever it points.
@@ -54,9 +57,11 @@ var afterSetupOwnershipGate = func(worktreePath string) {}
 //     directory swapped in at the path after this check fails validation
 //     instead of being removed.
 //
-// Anything the gate cannot determine — the listing, core.ignorecase, a path
-// that does not resolve or lstat — refuses. A deadline stays in the chain, so
-// the restore loop reads a stalled filesystem as environmental.
+// Anything the gate cannot determine — the listing, core.ignorecase, the
+// selected path's lstat — refuses. A registration that does not resolve (S5)
+// refuses only a forced removal, the one decision it could change: on a miss
+// nothing is removed. A deadline stays in the chain, so the restore loop reads
+// a stalled filesystem as environmental.
 func (g *GitWorktree) requireSetupRemovalOwnership() ([]string, error) {
 	output, err := g.runGitLocalCommand(g.repoPath, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
@@ -88,15 +93,10 @@ func (g *GitWorktree) requireSetupRemovalOwnership() ([]string, error) {
 			ErrSetupRemovalOwnershipUnproven, g.repoPath, g.worktreePath, err,
 		)
 	}
-	matches, err := setupRemovalMatches(output, g.worktreePath, ignoreCase)
+	matches, unresolved, err := setupRemovalMatches(output, g.worktreePath, ignoreCase)
 	if err != nil {
-		if isLink {
-			// A link that does not resolve: say what it is, not only that
-			// resolution failed.
-			return nil, setupSymlinkRefusal(g.worktreePath)
-		}
 		return nil, fmt.Errorf(
-			"%w: cannot tell which registered worktree `git worktree remove -f %s` would select: %w",
+			"%w: cannot read the worktree registrations for %s: %w",
 			ErrSetupRemovalOwnershipUnproven, g.worktreePath, err,
 		)
 	}
@@ -114,16 +114,21 @@ func (g *GitWorktree) requireSetupRemovalOwnership() ([]string, error) {
 		return nil, setupSymlinkRefusal(g.worktreePath)
 	}
 	if len(matches) == 0 {
+		// A miss authorizes no removal, so a registration that could not be
+		// resolved changes nothing here: the `worktree add` that follows is
+		// git's own check against every registration. Refusing on it would let
+		// one stale registration elsewhere in the repository block every create.
 		if occupied {
-			return nil, fmt.Errorf(
-				"%w: refusing to prepare worktree path %s: a %s already exists there, and git registers "+
-					"no worktree of this create's branch %q at that path. Setup force-removes only a "+
-					"registration it has proven is this session's, so the entry is left in place; move or "+
-					"remove it, then retry",
-				ErrSetupRemovalOwnershipUnproven, g.worktreePath, describeOccupant(occupant), g.branchName,
-			)
+			return nil, requireSetupOccupantEmptyDir(g.worktreePath, g.branchName, occupant)
 		}
 		return nil, nil
+	}
+	if unresolved != nil {
+		return nil, fmt.Errorf(
+			"%w: refusing to remove worktree %s: git registers it on this create's branch, but another "+
+				"registration could not be resolved and may be the one git's removal lands on: %w",
+			ErrSetupRemovalOwnershipUnproven, g.worktreePath, unresolved,
+		)
 	}
 	reclaim := make([]string, 0, len(matches))
 	for _, match := range matches {
@@ -170,6 +175,37 @@ func requireSetupPathNotSymlink(worktreePath string) error {
 		return setupSymlinkRefusal(worktreePath)
 	}
 	return nil
+}
+
+// requireSetupOccupantEmptyDir decides a listing miss whose selected path
+// already holds an entry. An empty real directory passes untouched: it holds
+// no one's content and `git worktree add` accepts it, so a rebuild at a
+// recorded path that left one behind is not stranded. Setup never removes it.
+// Any other entry refuses and is left in place.
+func requireSetupOccupantEmptyDir(worktreePath, branchName string, occupant fs.FileInfo) error {
+	if occupant.IsDir() {
+		entries, err := fsprobe.ReadDir(worktreePath)
+		if err != nil {
+			return fmt.Errorf(
+				"%w: cannot list the directory already at the selected worktree path %s: %w",
+				ErrSetupRemovalOwnershipUnproven, worktreePath, err,
+			)
+		}
+		if len(entries) == 0 {
+			return nil
+		}
+	}
+	kind := describeOccupant(occupant)
+	if occupant.IsDir() {
+		kind = "non-empty directory"
+	}
+	return fmt.Errorf(
+		"%w: refusing to prepare worktree path %s: a %s already exists there, and git registers "+
+			"no worktree of this create's branch %q at that path. Setup force-removes only a "+
+			"registration it has proven is this session's, so the entry is left in place; move or "+
+			"remove it, then retry",
+		ErrSetupRemovalOwnershipUnproven, worktreePath, kind, branchName,
+	)
 }
 
 func setupSymlinkRefusal(worktreePath string) error {

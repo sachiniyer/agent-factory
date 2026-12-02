@@ -124,9 +124,12 @@ func TestSetup_OccupiedDestinationStillDeletesTheCreatedBranch(t *testing.T) {
 	repoRoot := createGitRepo(t)
 	runGit(t, repoRoot, "commit", "--allow-empty", "-m", "initial")
 	worktreePath := filepath.Join(t.TempDir(), "wt")
-	require.NoError(t, os.MkdirAll(worktreePath, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(worktreePath, "occupant.txt"),
-		[]byte("pre-existing"), 0o644))
+	// After Setup's gate, which since #8082 refuses an occupant already there.
+	plantAfterSetupGateOnce(t, func() {
+		require.NoError(t, os.MkdirAll(worktreePath, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(worktreePath, "occupant.txt"),
+			[]byte("pre-existing"), 0o644))
+	})
 	const branch = "af-8064/occupied"
 
 	gw, err := NewGitWorktreeFromStorage(repoRoot, worktreePath, "occupied", branch, "", false, false)

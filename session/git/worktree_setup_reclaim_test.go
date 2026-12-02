@@ -35,6 +35,21 @@ func setAfterSetupOwnershipGateForTest(t *testing.T, hook func(worktreePath stri
 	return ran
 }
 
+// plantAfterSetupGateOnce runs plant the first time Setup's gate passes, so an
+// occupant appears after the gate and before Setup's git commands. A test
+// that needs `worktree add` to fail after `git branch` uses it: since #8082 an
+// occupant already there when the gate runs is refused before the branch.
+func plantAfterSetupGateOnce(t *testing.T, plant func()) {
+	t.Helper()
+	planted := false
+	setAfterSetupOwnershipGateForTest(t, func(string) {
+		if !planted {
+			planted = true
+			plant()
+		}
+	})
+}
+
 // requireSetupRefusal asserts a definitive gate refusal: the marker, no
 // deadline, and a message naming the selected path and each of mentions.
 func requireSetupRefusal(t *testing.T, err error, selected string, mentions ...string) {
@@ -290,6 +305,64 @@ func TestSetupRefusesUnregisteredOccupant(t *testing.T) {
 		"the refusal comes before the create's branch is made")
 }
 
+// TestSetupAcceptsEmptyDirectory: an empty real directory at the selected
+// path holds no one's content and `git worktree add` accepts it, so a create,
+// or a rebuild at a recorded path that left one behind, goes ahead through
+// it. Setup never removes it: the add fills it.
+func TestSetupAcceptsEmptyDirectory(t *testing.T) {
+	for _, how := range []string{"Setup", "RebuildFromExistingBranch"} {
+		t.Run(how, func(t *testing.T) {
+			sandboxHome(t)
+			repoRoot := createGitRepo(t)
+			runGit(t, repoRoot, "commit", "--allow-empty", "-m", "initial")
+			selected := filepath.Join(testguard.CanonicalTempDir(t), "repo-empty")
+			require.NoError(t, os.Mkdir(selected, 0o755))
+			if how == "RebuildFromExistingBranch" {
+				runGit(t, repoRoot, "branch", "af/empty")
+			}
+
+			gw, err := NewGitWorktreeFromStorage(repoRoot, selected, "empty", "af/empty", "", false, false)
+			require.NoError(t, err)
+			run := map[string]func() error{"Setup": gw.Setup, "RebuildFromExistingBranch": gw.RebuildFromExistingBranch}[how]
+			require.NoError(t, run(), "an empty directory must not strand the %s", how)
+			assert.True(t, worktreeRegistered(t, realGitPath(t), repoRoot, selected))
+		})
+	}
+}
+
+// TestSetupRefusesOccupantOtherThanAnEmptyDirectory: only an empty real
+// directory passes. A file, or a symlink even onto an empty directory, is
+// refused and left in place. (A non-empty directory: the test above.)
+func TestSetupRefusesOccupantOtherThanAnEmptyDirectory(t *testing.T) {
+	for _, occupant := range []string{"file", "symlink to an empty directory"} {
+		t.Run(occupant, func(t *testing.T) {
+			sandboxHome(t)
+			repoRoot := createGitRepo(t)
+			runGit(t, repoRoot, "commit", "--allow-empty", "-m", "initial")
+			root := testguard.CanonicalTempDir(t)
+			selected := filepath.Join(root, "repo-occupied")
+			want := "file already exists"
+			if occupant == "file" {
+				require.NoError(t, os.WriteFile(selected, []byte("not af's"), 0o644))
+			} else {
+				empty := filepath.Join(root, "empty")
+				require.NoError(t, os.Mkdir(empty, 0o755))
+				require.NoError(t, os.Symlink(empty, selected))
+				want = "symbolic link"
+			}
+			before, err := os.Lstat(selected)
+			require.NoError(t, err)
+
+			gw, err := NewGitWorktreeFromStorage(repoRoot, selected, "occupied", "af/occupied", "", false, false)
+			require.NoError(t, err)
+			requireSetupRefusal(t, gw.Setup(), selected, want)
+			after, err := os.Lstat(selected)
+			require.NoError(t, err, "the refused entry must be left in place")
+			assert.Equal(t, before.Mode(), after.Mode())
+		})
+	}
+}
+
 // TestSetupRefusesUnreadableSelectedPath is S4 for EACCES and ELOOP on the
 // selected path: an answer the gate cannot read refuses with the marker.
 func TestSetupRefusesUnreadableSelectedPath(t *testing.T) {
@@ -322,57 +395,123 @@ func TestSetupRefusesUnreadableSelectedPath(t *testing.T) {
 	})
 }
 
-// TestSetupRefusesUnresolvableRegistration is S5: a registration the gate
-// cannot resolve might be the one git's realpath rule selects, so it refuses
-// rather than reading the failed resolution as "no match". The error-dropping
-// resolver the gate used to call returned a lexical guess here.
-func TestSetupRefusesUnresolvableRegistration(t *testing.T) {
-	t.Run("ELOOP", func(t *testing.T) {
-		root := testguard.CanonicalTempDir(t)
-		v := newSymlinkVictim(t, root)
-		require.NoError(t, os.Rename(v.path, v.path+"-moved"))
-		require.NoError(t, os.Symlink(filepath.Base(v.path), v.path))
-		selected := filepath.Join(root, "repo-attacker")
+// ownStaleReclaim is a repository holding a foreign victim (symlinkVictim)
+// and this create's own stale registration at selected, on af/own: the state
+// in which the gate authorizes `git worktree remove -f`.
+type ownStaleReclaim struct {
+	v        symlinkVictim
+	selected string
+}
 
-		gw, err := NewGitWorktreeFromStorage(v.repoRoot, selected, "attacker", "af/attacker", "", false, false)
-		require.NoError(t, err)
+func newOwnStaleReclaim(t *testing.T, root, victimRoot string) ownStaleReclaim {
+	t.Helper()
+	v := newSymlinkVictim(t, victimRoot)
+	selected := filepath.Join(root, "repo-own")
+	runGit(t, v.repoRoot, "worktree", "add", "-b", "af/own", selected)
+	return ownStaleReclaim{v: v, selected: selected}
+}
+
+func (r ownStaleReclaim) setup(t *testing.T) error {
+	t.Helper()
+	gw, err := NewGitWorktreeFromStorage(r.v.repoRoot, r.selected, "own", "af/own", "", false, false)
+	require.NoError(t, err)
+	return gw.Setup()
+}
+
+// requireNotReclaimed asserts the refused reclaim removed nothing.
+func (r ownStaleReclaim) requireNotReclaimed(t *testing.T) {
+	t.Helper()
+	assert.True(t, worktreeRegistered(t, realGitPath(t), r.v.repoRoot, r.selected),
+		"a refused reclaim must not have removed the registration")
+}
+
+// TestSetupRefusesReclaimPastUnresolvableRegistration is S5 at the one
+// decision it can change: about to force-remove this create's own stale
+// registration, the gate refuses while another registration, or the selected
+// path, cannot be resolved — git's realpath rule might select it instead. The
+// error-dropping resolver the gate used to call returned a lexical guess.
+func TestSetupRefusesReclaimPastUnresolvableRegistration(t *testing.T) {
+	t.Run("ELOOP registration", func(t *testing.T) {
+		root := testguard.CanonicalTempDir(t)
+		r := newOwnStaleReclaim(t, root, root)
+		require.NoError(t, os.Rename(r.v.path, r.v.path+"-moved"))
+		require.NoError(t, os.Symlink(filepath.Base(r.v.path), r.v.path))
+
 		// filepath.EvalSymlinks reports the loop with its own error rather
 		// than syscall.ELOOP, so the registration it names is the assertion.
-		requireSetupRefusal(t, gw.Setup(), selected, v.path)
+		requireSetupRefusal(t, r.setup(t), r.selected, r.v.path)
+		r.requireNotReclaimed(t)
 	})
-	t.Run("EACCES", func(t *testing.T) {
+	t.Run("EACCES registration", func(t *testing.T) {
 		requireNonRoot(t)
 		root := testguard.CanonicalTempDir(t)
 		locked := filepath.Join(root, "locked")
 		require.NoError(t, os.Mkdir(locked, 0o755))
-		v := newSymlinkVictim(t, locked)
-		selected := filepath.Join(root, "repo-attacker")
+		r := newOwnStaleReclaim(t, root, locked)
 		lockDirectory(t, locked)
 
-		gw, err := NewGitWorktreeFromStorage(v.repoRoot, selected, "attacker", "af/attacker", "", false, false)
-		require.NoError(t, err)
-		err = gw.Setup()
-		requireSetupRefusal(t, err, selected, v.path)
+		err := r.setup(t)
+		requireSetupRefusal(t, err, r.selected, r.v.path)
 		assert.ErrorIs(t, err, syscall.EACCES)
+		r.requireNotReclaimed(t)
 	})
 	t.Run("selected path", func(t *testing.T) {
-		sandboxHome(t)
-		repoRoot := createGitRepo(t)
-		runGit(t, repoRoot, "commit", "--allow-empty", "-m", "initial")
-		selected := filepath.Join(testguard.CanonicalTempDir(t), "repo-attacker")
+		root := testguard.CanonicalTempDir(t)
+		r := newOwnStaleReclaim(t, root, root)
 		t.Cleanup(fsprobe.SetEvalSymlinksForTest(func(path string) (string, error) {
-			if path == selected {
+			if path == r.selected {
 				return "", &os.PathError{Op: "lstat", Path: path, Err: syscall.EIO}
 			}
 			return filepath.EvalSymlinks(path)
 		}))
 
-		gw, err := NewGitWorktreeFromStorage(repoRoot, selected, "attacker", "af/attacker", "", false, false)
-		require.NoError(t, err)
-		err = gw.Setup()
-		requireSetupRefusal(t, err, selected)
+		err := r.setup(t)
+		requireSetupRefusal(t, err, r.selected)
 		assert.ErrorIs(t, err, syscall.EIO)
+		r.requireNotReclaimed(t)
 	})
+}
+
+// TestSetupCreateProceedsPastUnresolvableRegistration: on a listing miss no
+// forced removal runs, so a registration elsewhere in the repository that
+// cannot be resolved — a worktree deleted out of band behind a dangling or
+// looping link, a stalled mount — must not block a normal create. The `worktree
+// add` that follows is git's own check against every registration.
+func TestSetupCreateProceedsPastUnresolvableRegistration(t *testing.T) {
+	for _, shape := range []string{"ELOOP registration", "stalled registration", "unresolvable selected path"} {
+		t.Run(shape, func(t *testing.T) {
+			root := testguard.CanonicalTempDir(t)
+			v := newSymlinkVictim(t, root)
+			selected := filepath.Join(root, "repo-new")
+			switch shape {
+			case "ELOOP registration":
+				require.NoError(t, os.Rename(v.path, v.path+"-moved"))
+				require.NoError(t, os.Symlink(filepath.Base(v.path), v.path))
+			case "stalled registration":
+				release := make(chan struct{})
+				t.Cleanup(fsprobe.SetProbeTimeoutForTest(100 * time.Millisecond))
+				t.Cleanup(fsprobe.SetEvalSymlinksForTest(func(path string) (string, error) {
+					if path == v.path {
+						<-release
+					}
+					return filepath.EvalSymlinks(path)
+				}))
+				t.Cleanup(func() { close(release) })
+			case "unresolvable selected path":
+				t.Cleanup(fsprobe.SetEvalSymlinksForTest(func(path string) (string, error) {
+					if path == selected {
+						return "", &os.PathError{Op: "lstat", Path: path, Err: syscall.EIO}
+					}
+					return filepath.EvalSymlinks(path)
+				}))
+			}
+
+			gw, err := NewGitWorktreeFromStorage(v.repoRoot, selected, "new", "af/new", "", false, false)
+			require.NoError(t, err)
+			require.NoError(t, gw.Setup(), "a miss removes nothing, so an unresolvable registration must not block it")
+			assert.True(t, worktreeRegistered(t, realGitPath(t), v.repoRoot, selected))
+		})
+	}
 }
 
 // requireEnvironmentalRefusal asserts a stalled check refused with the marker
@@ -386,14 +525,14 @@ func requireEnvironmentalRefusal(t *testing.T, err error) {
 }
 
 // TestSetupStalledResolveKeepsDeadline is S4 for a resolution that never
-// answers, on the selected path and on a registration.
+// answers while a reclaim is pending, on the selected path and on another
+// registration.
 func TestSetupStalledResolveKeepsDeadline(t *testing.T) {
 	for _, stalled := range []string{"selected path", "registration"} {
 		t.Run(stalled, func(t *testing.T) {
 			root := testguard.CanonicalTempDir(t)
-			v := newSymlinkVictim(t, root)
-			selected := filepath.Join(root, "repo-attacker")
-			wedged := map[string]string{"selected path": selected, "registration": v.path}[stalled]
+			r := newOwnStaleReclaim(t, root, root)
+			wedged := map[string]string{"selected path": r.selected, "registration": r.v.path}[stalled]
 			release := make(chan struct{})
 			t.Cleanup(fsprobe.SetProbeTimeoutForTest(100 * time.Millisecond))
 			t.Cleanup(fsprobe.SetEvalSymlinksForTest(func(path string) (string, error) {
@@ -404,12 +543,11 @@ func TestSetupStalledResolveKeepsDeadline(t *testing.T) {
 			}))
 			t.Cleanup(func() { close(release) })
 
-			gw, err := NewGitWorktreeFromStorage(v.repoRoot, selected, "attacker", "af/attacker", "", false, false)
-			require.NoError(t, err)
-			err = gw.Setup()
+			err := r.setup(t)
 			requireEnvironmentalRefusal(t, err)
 			assert.ErrorIs(t, err, fsprobe.ErrProbeTimedOut)
-			v.requireIntact(t)
+			r.requireNotReclaimed(t)
+			r.v.requireIntact(t)
 		})
 	}
 }

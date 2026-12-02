@@ -219,8 +219,9 @@ func TestSetupRemovalMatchesResolvedLeaf(t *testing.T) {
 
 	out := realWorktreeListing(t, v.repoRoot)
 	for _, selected := range []string{direct, filepath.Join(alias, "repo-attacker")} {
-		matches, err := setupRemovalMatches(out, selected, false)
+		matches, unresolved, err := setupRemovalMatches(out, selected, false)
 		require.NoError(t, err)
+		require.NoError(t, unresolved)
 		assert.Equal(t, []string{v.branch}, bindingBranches(matches),
 			"%s resolves onto a registered worktree; a lexical-leaf filter misses it", selected)
 
@@ -259,8 +260,9 @@ func TestSetupOwnershipChecksEveryRegistrationOnThePath(t *testing.T) {
 	require.NoError(t, os.Symlink(a, b))
 
 	selected := filepath.Join(a, "x")
-	matches, err := setupRemovalMatches(realWorktreeListing(t, repoRoot), selected, false)
+	matches, unresolved, err := setupRemovalMatches(realWorktreeListing(t, repoRoot), selected, false)
 	require.NoError(t, err)
+	require.NoError(t, unresolved)
 	require.ElementsMatch(t, []string{"af/own", "af/other"}, bindingBranches(matches),
 		"fixture: both registrations must resolve onto %s", selected)
 

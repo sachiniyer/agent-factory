@@ -29,40 +29,49 @@ import (
 // setupRemovalMatches over-approximates that choice: it returns every
 // registration either rule could pick, whichever of them git would reach
 // first. A caller that requires all of them to be this create's own therefore
-// holds whatever git picks. Where the answer cannot be determined — a path
-// that does not resolve, an unreadable core.ignorecase — it returns an error,
-// and the caller refuses.
+// holds whatever git picks.
 
 // setupRemovalMatches returns every registration in porcelain that git could
-// select for `git worktree remove -f selected`. The resolutions are bounded
-// (fsprobe), and none of their errors is dropped: a resolution that did not
-// happen cannot rule a registration out (S5). A deadline stays in the chain.
-func setupRemovalMatches(porcelain, selected string, ignoreCase bool) ([]WorktreeBranchBinding, error) {
+// select for `git worktree remove -f selected`, plus unresolved: every path
+// the resolved-path rule needed and could not get. The resolutions are bounded
+// (fsprobe) and none of their errors is dropped (S5); a deadline stays in the
+// chain. A non-nil unresolved means the matches may be incomplete, so the
+// caller must not authorize a forced removal on them. It does not make a miss
+// unsafe: a miss authorizes no removal at all.
+func setupRemovalMatches(porcelain, selected string, ignoreCase bool) (matches []WorktreeBranchBinding, unresolved, err error) {
 	registrations, err := parseWorktreeBranchBindings(porcelain)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	target, err := fsprobe.ResolveForCompare(selected)
-	if err != nil {
-		return nil, fmt.Errorf("cannot resolve %s the way git will: %w", selected, err)
+	target, targetErr := fsprobe.ResolveForCompare(selected)
+	if targetErr != nil {
+		targetErr = fmt.Errorf("cannot resolve %s the way git will: %w", selected, targetErr)
 	}
-	var matches []WorktreeBranchBinding
+	var failures []error
 	for _, registration := range registrations {
 		if gitSuffixMatches(registration.Path, selected, ignoreCase) {
 			matches = append(matches, registration)
 			continue
 		}
-		resolved, err := fsprobe.ResolveForCompare(registration.Path)
-		if err != nil {
-			return nil, fmt.Errorf(
+		if targetErr != nil {
+			// Without the target there is nothing to compare against.
+			continue
+		}
+		resolved, resolveErr := fsprobe.ResolveForCompare(registration.Path)
+		if resolveErr != nil {
+			failures = append(failures, fmt.Errorf(
 				"cannot resolve registered worktree %s, so cannot rule out that git's removal of %s lands on it: %w",
-				registration.Path, selected, err)
+				registration.Path, selected, resolveErr))
+			continue
 		}
 		if gitPathsMayEqual(resolved, target, ignoreCase) {
 			matches = append(matches, registration)
 		}
 	}
-	return matches, nil
+	if targetErr != nil {
+		return matches, targetErr, nil
+	}
+	return matches, errors.Join(failures...), nil
 }
 
 // gitSelectsOnlyBySuffix reports whether `git worktree remove -f
