@@ -222,6 +222,26 @@ func (m *Manager) evaluateManualAccountSwap(instance *session.Instance, swap *au
 		return nil, fmt.Errorf("cannot hand %q off to %s with account %q: %w", instance.Title, swap.agent, swap.to, err)
 	}
 	swap.crossAgent = crossAgent
+	// Re-apply the no-op refusal to the FROZEN resolution, not only the
+	// request-time one in handoffAccount: program_overrides may change between
+	// that unlocked resolution and this fenced admission, flipping a
+	// same-account request whose alias resolved cross-agent at request time
+	// into one whose frozen launch command now resolves to the running
+	// identity. The request-time guard permitted it (it looked cross-agent),
+	// but stopping the healthy pane to relaunch the identical command under
+	// the identical account is the destructive no-op this PR refuses — so the
+	// no-op decision must follow the resolution admission actually freezes
+	// (#8164 review). accountOnly swaps named no target, so the request-time
+	// guard's empty-To branch already caught them; this catches the alias the
+	// request-time guard could not. A real cross-agent swap (crossAgent=true)
+	// and a same-account rotation whose resolved program differs from the
+	// running identity both fall through to admission. Runs on every pass —
+	// the unlocked advisory precheck and the authoritative admission — so the
+	// probe is skipped for an already-determinable no-op and the fenced pass
+	// catches the race.
+	if !crossAgent && swap.to == swap.from {
+		return nil, fmt.Errorf("session %q already uses %s account %q", instance.Title, swap.agent, swap.from)
+	}
 	if crossAgent {
 		if swap.accountAgent, err = session.HandoffEffectiveAgentForPath(instance.Path, program); err != nil {
 			return nil, fmt.Errorf("cannot hand %q off to %s with account %q: %w", instance.Title, swap.agent, swap.to, err)

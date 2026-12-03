@@ -3,6 +3,7 @@ package daemon
 import (
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -175,4 +176,105 @@ func TestHandoffAccountFreshAliasResolvingElsewhereStillSwaps(t *testing.T) {
 	require.Equal(t, 1, respawns, "a real cross-agent swap respawns the pane once")
 	require.Len(t, prompts, 1, "a real cross-agent swap delivers the takeover brief once")
 	require.Len(t, inst.Tabs[0].Handoffs, 1, "the cross-agent swap records exactly one ledger entry")
+}
+
+// TestHandoffAccountAliasNoOpRefusesUnderConfigRace pins the fenced-admission
+// no-op refusal for the race the request-time guard cannot cover. At request
+// time the alias resolves to a DIFFERENT agent, so the unlocked no-op check (and
+// the unlocked admission precheck) permit the swap and a liveness probe runs. If
+// program_overrides is then rewritten so the alias resolves to the RUNNING
+// identity before the fenced admission freezes it, the request is the same
+// destructive no-op the request-time guard refuses — the frozen launch command
+// would relaunch the identical pane under the identical account, stopping a
+// healthy agent and recording a handoff that never happened. The fenced
+// admission must re-apply the no-op decision to the frozen resolution, not only
+// the request-time one (#8164 review).
+func TestHandoffAccountAliasNoOpRefusesUnderConfigRace(t *testing.T) {
+	m, repo, inst, backend := newAutoResumeManager(t, "", true, "continue", time.Now().Add(time.Hour))
+	home, err := config.GetConfigDir()
+	require.NoError(t, err)
+	// "work" lives in BOTH namespaces: the codex account the pane already holds
+	// (so from == req.Account) and the gemini account the cross-agent resolution
+	// at request time admits against.
+	_, err = agentaccount.Register(home, tmux.ProgramCodex, "work")
+	require.NoError(t, err)
+	_, err = agentaccount.Register(home, tmux.ProgramGemini, "work")
+	require.NoError(t, err)
+	// claude initially resolves to gemini — a different agent than the running
+	// codex — so the request-time no-op check permits the swap and admission
+	// reaches its liveness probe. Flip it to codex mid-flight below.
+	project, err := config.RegisterProject(inst.Path)
+	require.NoError(t, err)
+	_, err = config.SetProjectConfigValue(project.ID, "program_overrides.claude", "gemini")
+	require.NoError(t, err)
+	inst.SetBackend(&handoffRealPlanBackend{backend})
+	inst.Program = tmux.ProgramCodex
+	inst.SetTmuxSession(tmux.NewTmuxSession(inst.Title, tmux.ProgramCodex))
+	inst.ReconcileAccountHandoffSnapshot("work", tmux.ProgramCodex, false, nil)
+	inst.ClearLimitReached()
+	gw, err := sessiongit.NewGitWorktreeFromStorage(inst.Path, inst.Path, inst.Title, "main", "", false, true)
+	require.NoError(t, err)
+	inst.SetGitWorktreeForTest(gw)
+	bin := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(bin, tmux.ProgramGemini), []byte("#!/bin/sh\nexit 0\n"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(bin, tmux.ProgramCodex), []byte("#!/bin/sh\nexit 0\n"), 0o700))
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+
+	// Precondition: at request time claude resolves to gemini (NOT the running
+	// codex), so the unlocked no-op guard permits and reaches admission.
+	effective, err := session.HandoffEffectiveAgentForPath(inst.Path, tmux.ProgramClaude)
+	require.NoError(t, err)
+	require.Equal(t, tmux.ProgramGemini, effective,
+		"precondition: program_overrides.claude initially resolves to gemini")
+	require.Equal(t, tmux.ProgramCodex, inst.CurrentAgentName(),
+		"precondition: the pane runs codex")
+
+	// Pause the swap after its unlocked precheck, inside the config-apply fence
+	// window but before the fenced admission. This is the race window the
+	// request-time resolution cannot cover: a rewrite of program_overrides here
+	// is invisible to the unlocked check that already passed.
+	precheckDone := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releasePrecheck := func() { releaseOnce.Do(func() { close(release) }) }
+	m.accountSwapAfterManualPrecheckForTest = func() {
+		close(precheckDone)
+		<-release
+	}
+	t.Cleanup(func() {
+		releasePrecheck()
+		m.accountSwapAfterManualPrecheckForTest = nil
+	})
+
+	handoffDone := make(chan error, 1)
+	go func() {
+		_, err := m.HandoffSession(HandoffSessionRequest{
+			Title: inst.Title, RepoID: repo, To: tmux.ProgramClaude, Account: "work",
+		})
+		handoffDone <- err
+	}()
+	select {
+	case <-precheckDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("manual handoff did not reach the precheck-to-admission window")
+	}
+	// Flip claude to resolve to the running codex WHILE the swap sits in the
+	// fenced window. The request-time check saw gemini; the frozen admission now
+	// sees codex — the running identity under the same account.
+	_, err = config.SetProjectConfigValue(project.ID, "program_overrides.claude", "codex")
+	require.NoError(t, err)
+	releasePrecheck()
+	select {
+	case err := <-handoffDone:
+		require.ErrorContains(t, err, "already uses",
+			"a same-account request whose alias resolves to the running identity at fenced admission is the destructive no-op this change refuses")
+		require.False(t, isMutationCommitted(err), "the no-op refusal runs before any identity is committed")
+	case <-time.After(10 * time.Second):
+		t.Fatal("manual handoff did not finish")
+	}
+	_, respawns, prompts := backend.snapshot()
+	require.Zero(t, respawns, "a refused no-op must not respawn the pane")
+	require.Empty(t, prompts, "a refused no-op must not re-deliver the prompt")
+	require.Nil(t, inst.ToInstanceData().PendingAccountSwap, "a refused no-op must not record a pending account swap")
+	require.Empty(t, inst.Tabs[0].Handoffs, "a refused no-op must not append a handoff to the ledger")
 }
