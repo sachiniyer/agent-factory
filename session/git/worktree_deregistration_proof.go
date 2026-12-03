@@ -372,6 +372,44 @@ func requireCompleteAbsenceProof(porcelain, repoPath, worktreePath string) error
 	return err
 }
 
+// requireListingCompleteBeforePrune re-proves that `git worktree list --porcelain
+// -z` is a COMPLETE set of the repo's registrations before the repo-wide `git
+// worktree prune` in pruneWorktreeRegistrations runs. It is the pre-prune twin
+// of requireCompleteAbsenceProof, applied to the guard whose job (#8142 C1) is to
+// skip the prune while ANY registration in the repo — including ones no session
+// record names — is in an unknown state.
+//
+// The prune guard otherwise authorizes the prune using only the entries git
+// PRINTED: it stats each listed entry's worktree-side <path>/.git and prunes when
+// every one answered. But `git worktree list` silently omits any registration
+// whose admin leaf's `gitdir` file it cannot read (measured, git 2.43: chmod 000,
+// empty and missing gitdir all drop the entry while the leaf stays behind), AND
+// `git worktree prune` deletes that omitted registration all the same. The
+// omitted-but-live registration is therefore invisible to the per-entry stat
+// loop, which would authorize the prune over it and the prune would destroy it.
+//
+// This resolves the repo's positively identified metadata root (resolveRepoMetadataRoot)
+// and enumerates <root>/worktrees/, requiring each leaf's gitdir backpointer to be
+// readable and to name a worktree the listing carries — requireAdminLeavesAccounted
+// with an empty target, since the repo-wide prune has no single worktree being
+// arbitrated. Any unreadable or unaccountable leaf makes the listing incomplete
+// and the prune must skip the whole pass ("could not prove the listing
+// complete"), exactly the way the miss arbitration fails closed on the
+// listing-miss path. It runs under one bounded op so a stalled metadata
+// filesystem surfaces as a deadline (unknown, fail closed), not an unbounded
+// syscall hanging the reset.
+func requireListingCompleteBeforePrune(porcelain, repoRoot string) error {
+	_, err := BoundedFSOp("proving every admin leaf under "+repoRoot+" is accounted for in the listing before pruning",
+		func() (struct{}, error) {
+			metadataRoot, err := resolveRepoMetadataRoot(repoRoot)
+			if err != nil {
+				return struct{}{}, err
+			}
+			return struct{}{}, requireAdminLeavesAccounted(porcelain, metadataRoot, "")
+		})
+	return err
+}
+
 // requireAdminLeavesAccounted fails the absence proof unless every admin leaf
 // under the identified root is accounted for in the listing: each leaf's
 // gitdir must be readable and must name a worktree the listing carries. git
@@ -383,6 +421,16 @@ func requireCompleteAbsenceProof(porcelain, repoPath, worktreePath string) error
 // survived under a spelling the listing did not match. Non-directory entries
 // git ignores are skipped; symlinked leaves are accounted like real ones
 // because git's scan follows them.
+//
+// An empty worktreePath disables the "still names this worktree" arm: the
+// repo-wide prune guard (pruneWorktreeRegistrations) authorizes a single
+// `git worktree prune` for EVERY registration in the repo — including ones no
+// session record names — so it has no single worktree whose survival under a
+// misspelled listing would be disqualifying on its own. It asks only whether
+// the listing is COMPLETE, and a leaf whose gitdir is unreadable, or whose
+// named path the listing omits, fails that proof closed exactly the same way
+// — the omitted-but-live registration is the case the prune guard exists to
+// protect (#8142 C1).
 func requireAdminLeavesAccounted(porcelain, metadataRoot, worktreePath string) error {
 	worktreesDir := filepath.Join(metadataRoot, "worktrees")
 	// Lstat before ReadDir (#8003, the completeness twin of item 5 in
@@ -411,7 +459,17 @@ func requireAdminLeavesAccounted(porcelain, metadataRoot, worktreePath string) e
 	if err != nil {
 		return fmt.Errorf("the admin worktree directory %s could not be read: %w", worktreesDir, err)
 	}
-	resolvedTarget := pathutil.ResolveForCompare(worktreePath)
+	// The prune guard passes an empty target (no single worktree being
+	// arbitrated), so the "still names this worktree" arm below is dormant —
+	// only the per-leaf completeness proof (gitdir readable + listing carries
+	// the named path) runs. resolvedTarget is left empty in that mode so the
+	// arm's guard cannot fire, and the unbounded resolve never runs for a
+	// caller that has no target to resolve.
+	noTarget := worktreePath == ""
+	resolvedTarget := ""
+	if !noTarget {
+		resolvedTarget = pathutil.ResolveForCompare(worktreePath)
+	}
 	for _, entry := range entries {
 		if t := entry.Type(); !t.IsDir() && t&os.ModeSymlink == 0 {
 			continue // a stray non-directory entry is invisible to git's scan too
@@ -422,7 +480,7 @@ func requireAdminLeavesAccounted(porcelain, metadataRoot, worktreePath string) e
 			return fmt.Errorf("admin leaf %s could not be accounted for in the listing: %w", leaf, err)
 		}
 		registered := filepath.Dir(backpointer)
-		if pathutil.ResolveForCompare(registered) == resolvedTarget {
+		if !noTarget && pathutil.ResolveForCompare(registered) == resolvedTarget {
 			return fmt.Errorf("admin leaf %s still names this worktree at %s although the listing missed it — "+
 				"the registration survived under a spelling the listing could not match", leaf, registered)
 		}
