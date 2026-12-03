@@ -1,6 +1,7 @@
 package git
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -352,4 +353,59 @@ func TestResolveHookConfig_ProbeResolvesAgainstDaemonLaunchCwd(t *testing.T) {
 	require.NoError(t, err, "resolveHookConfig must resolve the worktree path against "+
 		"daemonLaunchCwd so the probe locates the checkout")
 	require.NotNil(t, cfg)
+}
+
+// TestVerifyHookResumeWorktree_RelativeWorktreePathResolvesAgainstDaemonLaunchCwd
+// pins the resume-time verification the adoption loop runs on a daemon restart:
+// with daemonLaunchCwd set and a RELATIVE persisted worktreePath, the identity
+// marker was recorded at the resolved checkout location (newHookProgress probes
+// resolveAgainstDaemonLaunchCwd(run.worktreePath)), so verifyHookResumeWorktree
+// must receive that same resolved spelling — exactly what startHookProgressAdoption
+// now passes. Without the resolution, adoption forwards the raw relative
+// p.Worktree; readHookWorktreeIdentity probes beneath the post-chdir AF home
+// (where no checkout exists), so verification retries forever instead of
+// resuming the unstarted command suffix.
+func TestVerifyHookResumeWorktree_RelativeWorktreePathResolvesAgainstDaemonLaunchCwd(t *testing.T) {
+	sandboxHome(t)
+	repoRoot := createGitRepo(t)
+	runGit(t, repoRoot, "commit", "--allow-empty", "-m", "initial")
+	const branch = "af-probe/cfg-resume-verify"
+	runGit(t, repoRoot, "branch", branch)
+
+	launchCwd := testguard.CanonicalTempDir(t)
+	absWorktree := filepath.Join(launchCwd, "wt-resume-verify")
+	relWorktree := relPathFrom(t, launchCwd, absWorktree)
+
+	// Register the worktree at the resolved location — the same positional
+	// Setup/rebuild resolve against daemonLaunchCwd (#8127).
+	runGit(t, repoRoot, "worktree", "add", absWorktree, branch)
+	t.Cleanup(func() {
+		_ = os.RemoveAll(absWorktree)
+		_ = exec.Command("git", "-C", repoRoot, "worktree", "prune").Run()
+	})
+
+	postChdirHome := testguard.CanonicalTempDir(t)
+	t.Chdir(postChdirHome)
+	withDaemonLaunchCwd(t, launchCwd)
+
+	// Record the identity at the resolved checkout location, exactly as
+	// newHookProgress does: boundedRecordHookWorktreeIdentity(repoPath,
+	// resolveAgainstDaemonLaunchCwd(run.worktreePath)).
+	identity, err := recordHookWorktreeIdentity(repoRoot, resolveAgainstDaemonLaunchCwd(relWorktree))
+	require.NoError(t, err, "the identity marker must install at the resolved checkout location")
+	require.NotNil(t, identity, "a recorded identity must carry a token")
+
+	// The fix: adoption passes resolveAgainstDaemonLaunchCwd(p.Worktree), so
+	// the verification probe reaches the checkout and the recorded identity
+	// verifies, unblocking resume of the unstarted suffix.
+	require.NoError(t,
+		verifyHookResumeWorktree(context.Background(), repoRoot, resolveAgainstDaemonLaunchCwd(relWorktree), branch, identity),
+		"the recorded identity must verify when adoption resolves the relative persisted path against daemonLaunchCwd")
+
+	// The bug this closes: the raw relative spelling probes beneath the
+	// post-chdir AF home, where no checkout exists, so verification cannot read
+	// the identity and would retry indefinitely.
+	verifyErr := verifyHookResumeWorktree(context.Background(), repoRoot, relWorktree, branch, identity)
+	require.Error(t, verifyErr,
+		"the raw relative spelling probes beneath the post-chdir AF home — pinning the bug the fix closes")
 }
