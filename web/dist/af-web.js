@@ -7072,7 +7072,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "52bda2f5bd02";
+var CLIENT_VERSION = "18d2388346da";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -13915,7 +13915,7 @@ function newSessionModal(projects, defaultProject2, callbacks) {
     if (accountSelection.namedChoicePending && !programsPending && (accountsFailed || programCatalog === null)) {
       accountHint.textContent = "Cannot verify the selected account. Reopen this form to try again.";
     } else if (accountSelection.namedChoicePending && !programsPending && accounts !== null && !accountsFailed && programCatalog !== null && !accountAgentFor(programSelect.value, programCatalog)) {
-      accountHint.textContent = "The picked account cannot be verified while Repo default is selected: pick a specific Program, or re-pick the account.";
+      accountHint.textContent = "The picked account cannot be verified while Repo default is selected: pick a specific Program.";
     }
     const choiceLabel = (select) => (select.selectedOptions[0]?.textContent ?? "Loading\u2026").replace(/^Repo default \((.*)\)$/, "$1 (default)").replace(/^Use configured default \((.*)\)$/, "$1 (default)");
     const accountNeedsChoice = !!accountHint.textContent || accountSelection.picked || accountRows.length > 2 && !accountDefaultFor(accounts, accountAgentFor(programSelect.value, programCatalog));

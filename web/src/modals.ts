@@ -191,7 +191,7 @@ export function newSessionModal(
     } else if (accountSelection.namedChoicePending && !programsPending
       && accounts !== null && !accountsFailed && programCatalog !== null
       && !accountAgentFor(programSelect.value, programCatalog)) {
-      accountHint.textContent = "The picked account cannot be verified while Repo default is selected: pick a specific Program, or re-pick the account.";
+      accountHint.textContent = "The picked account cannot be verified while Repo default is selected: pick a specific Program.";
     }
     const choiceLabel = (select: HTMLSelectElement) => (select.selectedOptions[0]?.textContent ?? "Loading…")
       .replace(/^Repo default \((.*)\)$/, "$1 (default)")

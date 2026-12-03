@@ -65,7 +65,7 @@ function confirmBtn(root: FakeElement): FakeElement {
 }
 
 const REPO_DEFAULT_REMEDY =
-  "The picked account cannot be verified while Repo default is selected: pick a specific Program, or re-pick the account.";
+  "The picked account cannot be verified while Repo default is selected: pick a specific Program.";
 const REOPEN_REMEDY = "Cannot verify the selected account. Reopen this form to try again.";
 
 interface OpenOpts {
