@@ -49,8 +49,12 @@ var errDeadPaneServerSilent = errors.New("the server did not answer the probe")
 // testguard.IsolateTmux must already have run.
 func isolatedDeadPaneServer(t *testing.T, name, generation string) (prove deadPaneServerProof, serverPID int, sessionID, socketPath string) {
 	t.Helper()
-	require.NoError(t, exec.Command("tmux", "new-session", "-d", "-s", name,
-		"-e", EnvMarkerGeneration+"="+generation, "sleep", "300").Run())
+	// CombinedOutput, not Run: a bare `exit status 1` hid the cause of both
+	// #4217 sightings. tmux's own message names it.
+	if out, err := exec.Command("tmux", "new-session", "-d", "-s", name,
+		"-e", EnvMarkerGeneration+"="+generation, "sleep", "300").CombinedOutput(); err != nil {
+		t.Fatalf("tmux new-session %s on the isolated server: %v: %s", name, err, strings.TrimSpace(string(out)))
+	}
 	t.Cleanup(func() { _ = exec.Command("tmux", "kill-session", "-t", ExactTarget(name)).Run() })
 	var out []byte
 	var err error
@@ -414,6 +418,15 @@ func TestCloseAndWaitForPaneExit_NonServerChildIsAmbiguousUnderAnUnprovenServer(
 func TestDeadPaneProcesses_NamedServerMustBeTheInstanceTheSnapshotRecorded(t *testing.T) {
 	const session = "af_dead_pane_instance"
 	testguard.IsolateTmux(t)
+	// Hold the shared isolated server up for every subtest. Each subtest's
+	// cleanup kills its own session, and tmux exits when its last session
+	// goes, so the next subtest's new-session could reach a server that is
+	// shutting down and fail with a bare exit 1 (#4217, two sightings on
+	// different subtests).
+	if out, err := exec.Command("tmux", "new-session", "-d", "-s", "af_keepalive", "sleep", "3600").CombinedOutput(); err != nil {
+		t.Fatalf("tmux new-session af_keepalive on the isolated server: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	t.Cleanup(func() { _ = exec.Command("tmux", "kill-session", "-t", ExactTarget("af_keepalive")).Run() })
 
 	t.Run("a StartID the snapshot did not record", func(t *testing.T) {
 		// The generation-less hole a reissued server pid attacks: a row
