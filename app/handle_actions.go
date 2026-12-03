@@ -257,6 +257,14 @@ func (m *home) handleKill() (tea.Model, tea.Cmd) {
 	// of whichever current row happens to carry the display title (#2358).
 	selectedTitle := selected.Title
 	target := m.captureProjectActionTarget(selected)
+	// Capture liveness at press time. The kill dialog's loss description
+	// (including the W8.5 "archived without pushing" warning) is derived once,
+	// here, from the row's current state; the confirm-time closure re-checks it
+	// at the boundary, mirroring the sibling archive/restore verbs. A row that
+	// was ALREADY archived at press time already carried the W8.5 warning, so
+	// confirming it is informed consent; only a row that was LIVE at press time
+	// and has SINCE been archived by another client must be refused (see below).
+	wasArchivedAtPress := selected.IsArchived()
 
 	// Runs synchronously in the confirmation overlay's OnConfirm, on the
 	// event loop — keep it fast. Raising the optimistic OpKilling op here (not in
@@ -266,13 +274,36 @@ func (m *home) handleKill() (tea.Model, tea.Cmd) {
 	// composes to Deleting for rendering and survives non-terminal reconciles.
 	killAction := func() tea.Msg {
 		inst := m.resolveSessionActionTarget(target)
-		if inst != nil {
-			_ = inst.Transition(session.BeginKill())
-			return startKillMsg{target: target}
+		if inst == nil {
+			// The row was removed (e.g. by an external kill picked up by the
+			// background refresh) while the dialog was open; nothing to do.
+			return nil
 		}
-		// The row was removed (e.g. by an external kill picked up by the
-		// background refresh) while the dialog was open; nothing to do.
-		return nil
+		// Re-check state at the confirm boundary, mirroring the sibling archive
+		// and restore verbs: the 750ms snapshot poll reconciles rows in place and
+		// overlays deliberately outlive it, so a row that was LIVE at press time
+		// (press-time dialog ran the W8.2 off-box measurement and warned about
+		// the live workspace) can have settled to Archived while this dialog was
+		// open. The daemon supports killing an archived row and reaps its
+		// preserved workspace, and the press-time dialog never carried the W8.5
+		// "archived without pushing" framing the codebase promises before killing
+		// such a row — killing on that stale consent would destroy the preserved
+		// workspace with no warning. Refuse the confirm and let the user re-press:
+		// the in-place reconcile mirrors ArchivedWorkspace from the snapshot
+		// (app/sync_update.go), so a fresh press re-derives the dialog now
+		// carrying the W8.5 warning. A row that was archived at PRESS time
+		// (wasArchivedAtPress) already warned, so its confirm is informed.
+		if inst.IsArchived() && !wasArchivedAtPress {
+			return nil
+		}
+		// BeginKill is allowed-from-always, so this only fails under the illegal-
+		// transition test hook (production degrades a refusal to a soft error);
+		// mirror the sibling verbs and drop the emit rather than proceeding
+		// without the optimistic op.
+		if err := inst.Transition(session.BeginKill()); err != nil {
+			return nil
+		}
+		return startKillMsg{target: target}
 	}
 
 	// Kill force-removes the worktree and may force-delete the branch, so the
