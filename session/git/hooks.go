@@ -104,10 +104,12 @@ func resolveHookConfig(run hookRun) (*config.ResolvedConfig, int, error) {
 		// worktree has been provisioned, resolve through it to keep identity-keyed
 		// legacy config on the bare directory and checked-in config on the checkout.
 		// Retain the raw-path fallback for recovery and callers whose recorded repo is
-		// temporarily unavailable.
+		// temporarily unavailable. The probe resolves the worktree path against
+		// daemonLaunchCwd so it observes the same checkout the Setup/rebuild sequence
+		// created — the same frame runHooks already hands the runner for cmd.Dir.
 		var repoCfg *config.ResolvedConfig
 		var err error
-		if repo, repoErr := config.RepoFromPath(run.worktreePath); repoErr == nil {
+		if repo, repoErr := config.RepoFromPath(resolveAgainstDaemonLaunchCwd(run.worktreePath)); repoErr == nil {
 			repoCfg, err = config.ResolveConfigForRepo(repo)
 		} else {
 			repoCfg, err = config.ResolveConfig(run.repoPath)

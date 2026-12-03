@@ -269,11 +269,18 @@ func (g *GitWorktree) startHooks() {
 // runHooks is the single place the hook runner is handed this worktree's scope
 // identity. A worktree with no session id derives no scope name, so the runner
 // takes exactly the path it took before #3650.
+//
+// The worktreePath is the resolved spelling (resolvedWorktreePath) so the hook
+// child's cwd is the checkout's daemonLaunchCwd-resolved location — the same
+// directory the `worktree add` positional targeted and the ownership gate
+// observed. The raw persisted spelling would resolve a relative path against the
+// post-chdir AF home, where no checkout was created. GetWorktreePath stays on
+// the persisted spelling, as #8127's fix established for the record itself.
 func (g *GitWorktree) runHooks() <-chan struct{} {
 	g.hookConfigNote = ""
 	return runPostWorktreeHooks(g.hooksCtx, hookRun{
 		repoPath:            g.repoPath,
-		worktreePath:        g.worktreePath,
+		worktreePath:        g.resolvedWorktreePath(),
 		passthrough:         g.HookEnvironment(),
 		scopeSessionID:      g.hookScopeID(),
 		onScopeLaunched:     g.SetHookScopeUnitPrefix,
