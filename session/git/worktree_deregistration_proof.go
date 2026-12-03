@@ -471,10 +471,27 @@ func requireAdminLeavesAccounted(porcelain, metadataRoot, worktreePath string) e
 		resolvedTarget = pathutil.ResolveForCompare(worktreePath)
 	}
 	for _, entry := range entries {
-		if t := entry.Type(); !t.IsDir() && t&os.ModeSymlink == 0 {
+		leaf := filepath.Join(worktreesDir, entry.Name())
+		t := entry.Type()
+		// os.ReadDir surfaces the directory entry's d_type, which is
+		// DT_UNKNOWN (Type()==0) on some NFS and FUSE mounts even for real
+		// directories — and 0 is also what a regular file reports, so the
+		// two cannot be told apart from Type() alone. A DT_UNKNOWN
+		// registration leaf would otherwise be skipped here as a stray
+		// file, the proof could return complete, and the prune could
+		// destroy the live registration git omitted. Resolve the real type
+		// with Lstat — the same call this proof already trusts for the
+		// registry path — before allowing the skip to stand.
+		if t == 0 {
+			info, ierr := os.Lstat(leaf)
+			if ierr != nil {
+				return fmt.Errorf("admin leaf %s could not be inspected: %w", leaf, ierr)
+			}
+			t = info.Mode()
+		}
+		if !t.IsDir() && t&os.ModeSymlink == 0 {
 			continue // a stray non-directory entry is invisible to git's scan too
 		}
-		leaf := filepath.Join(worktreesDir, entry.Name())
 		backpointer, err := readWorktreeBackpointer(leaf)
 		if err != nil {
 			return fmt.Errorf("admin leaf %s could not be accounted for in the listing: %w", leaf, err)
