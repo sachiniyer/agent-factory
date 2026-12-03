@@ -308,6 +308,11 @@ is no global equivalent.`,
 			return jsonError(err)
 		}
 
+		// Same SIGHUP shield as kill/archive (#5182): restoring a session from
+		// inside one of its surviving panes closes that pane's pty under the
+		// caller — the rebuild teardown closes every bound name — and the
+		// kernel hangup would otherwise kill the caller before the reply.
+		defer ignoreTeardownHangup()()
 		worktreePath, err := restoreSessionViaDaemon(daemon.RestoreSessionRequest{Title: args[0], RepoID: scope.RepoID, ForceReap: forceReap})
 		warning := ""
 		if err != nil && apiclient.IsMutationCommitted(err) {
