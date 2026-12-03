@@ -120,10 +120,10 @@ func newestPasteChip(normalized string) (string, bool) {
 
 // chipMatchesPayload compares the size a collapsed-paste chip declares against
 // this payload's own measured size. Codex prints the pasted character count
-// ("[Pasted Content 3207 chars]"); Claude prints the pasted line count
-// ("[Pasted text #1 +12 lines]"). Either metric matching is provenance; a chip
-// declaring neither — or a different number — cannot be attributed to this
-// paste.
+// ("[Pasted Content 3207 chars]"); Claude prints the pasted newline count
+// ("[Pasted text #1 +12 lines]" means 12 newlines, i.e. 13 total lines).
+// Either metric matching is provenance; a chip declaring neither — or a
+// different number — cannot be attributed to this paste.
 //
 // If a Gemini chip format is ever bound here, the remedy's geometry must
 // first learn Gemini's half-block composer: its "▀" bottom edge is the

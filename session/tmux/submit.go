@@ -758,7 +758,7 @@ func newDeliveryProbe(text string) deliveryProbe {
 		completion: string(n[len(n)-completionLen:]),
 		payload:    string(n),
 		pasteRunes: len([]rune(stripped)),
-		pasteLines: strings.Count(stripped, "\n") + 1,
+		pasteLines: strings.Count(strings.TrimRight(stripped, "\n"), "\n"),
 	}
 	if availablePrefix >= minDistinctiveFragment {
 		if availablePrefix > witnessRunes {

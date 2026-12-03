@@ -337,6 +337,19 @@ func codexChipRender(payload string) []string {
 	return []string{fmt.Sprintf("[Pasted Content %d chars]", len([]rune(payload)))}
 }
 
+// claudeChipRender models a real Claude Code chip for a payload: "+N lines"
+// where N is the newline count (lines − 1) — the unit real Claude declares,
+// not the total line count the buggy comparison assumed (#4200 off-by-one).
+func claudeChipRender(payload string) []string {
+	n := strings.Count(strings.TrimRight(payload, "\n"), "\n")
+	return []string{fmt.Sprintf("[Pasted text #1 +%d lines]", n)}
+}
+
+// claudeMultilinePrompt is long enough (3 lines, 2 newlines) for
+// newDeliveryProbe to carve both a completion tail and a disjoint render
+// witness, and for real Claude to draw a count-bearing chip (+2 lines).
+const claudeMultilinePrompt = "WITNESS_ALPHA inspect the build logs\nand then report every finding\nbefore returning COMPLETION_OMEGA"
+
 func sendStaged(t *testing.T, m *stagedDraftPane, prompt string) (PromptDeliveryStatus, int, int) {
 	t.Helper()
 	defer withPasteDeliveryTiming(30*time.Millisecond, time.Millisecond)()
@@ -905,4 +918,149 @@ func TestExactFillWrappedChipTailWidthGateWithholds(t *testing.T) {
 			require.Equal(t, PromptSentUnverified, status)
 		})
 	}
+}
+
+// TestChipMatchesPayloadClaudeLinesCount verifies chipMatchesPayload for real
+// Claude chips, which declare the newline count ("+2 lines" for a 3-line
+// payload with 2 newlines), and confirms the off-by-one shape the buggy code
+// expected (the total line count) no longer matches.
+func TestChipMatchesPayloadClaudeLinesCount(t *testing.T) {
+	probe := newDeliveryProbe(claudeMultilinePrompt)
+
+	// A real-shape Claude chip: +2 lines for a 3-line payload (2 newlines).
+	realChip := normalizeDelivery("[Pasted text #1 +2 lines]")
+	if !probe.chipMatchesPayload(realChip) {
+		t.Fatalf("real-shape Claude chip %q must match a 3-line payload (newline count)", realChip)
+	}
+
+	// The off-by-one shape the old code expected: declares the total line
+	// count (3). A real Claude pane never draws this, and it must not match.
+	wrongChip := normalizeDelivery("[Pasted text #1 +3 lines]")
+	if probe.chipMatchesPayload(wrongChip) {
+		t.Fatalf("a chip declaring the total line count must not match the newline count")
+	}
+
+	// A trailing newline is trimmed before counting: "a\nb\n" has 1 newline
+	// (the phantom trailing break is not credited), matching "+1 lines".
+	trailingProbe := newDeliveryProbe("alpha bravo\ncharlie delta\n")
+	trailingChip := normalizeDelivery("[Pasted text #1 +1 lines]")
+	if !trailingProbe.chipMatchesPayload(trailingChip) {
+		t.Fatalf("trailing-newline payload's trimmed newline count must match the chip")
+	}
+
+	// A mismatched chip must not bind.
+	mismatch := normalizeDelivery("[Pasted text #1 +5 lines]")
+	if probe.chipMatchesPayload(mismatch) {
+		t.Fatalf("a chip declaring 5 lines must not match a 2-newline payload")
+	}
+
+	// Codex's chars metric is unaffected: char count must still match.
+	codexProbe := newDeliveryProbe("codex single line prompt long enough")
+	codexChip := normalizeDelivery(fmt.Sprintf("[Pasted Content %d chars]", len([]rune("codex single line prompt long enough"))))
+	if !codexProbe.chipMatchesPayload(codexChip) {
+		t.Fatalf("Codex chars chip must still match the rune count")
+	}
+
+	// A single-line Claude paste gets a count-less chip; chipDeclaredCount
+	// rejects it, so the lines branch is never reached and it does not bind.
+	singleProbe := newDeliveryProbe("short single line")
+	noCountChip := normalizeDelivery("[Pasted text #1]")
+	if singleProbe.chipMatchesPayload(noCountChip) {
+		t.Fatalf("a count-less chip must not bind (a single-line paste cannot be sized)")
+	}
+}
+
+// TestBoundEvidenceBindsRealClaudeChip verifies the full boundEvidence path: a
+// real-shape Claude chip that declares the payload's newline count binds
+// (bound.chip is set, bound.chipText records it), and a mismatched chip does
+// not. This exercises the growth-by-one chip-binding site in boundEvidence.
+func TestBoundEvidenceBindsRealClaudeChip(t *testing.T) {
+	probe := newDeliveryProbe(claudeMultilinePrompt).withBaseline("")
+	realChip := normalizeDelivery("[Pasted text #1 +2 lines]")
+
+	// The boundary text carries only the chip (no literal tail): the paste
+	// collapsed, so only the chip is visible at the Enter boundary.
+	bound := probe.boundEvidence(realChip, realChip)
+	if !bound.chip {
+		t.Fatalf("a real-shape Claude chip must bind through boundEvidence")
+	}
+	if bound.chipText != realChip {
+		t.Fatalf("bound chip text mismatch: got %q want %q", bound.chipText, realChip)
+	}
+
+	// A chip declaring the wrong count does not bind.
+	wrongChip := normalizeDelivery("[Pasted text #1 +3 lines]")
+	boundWrong := probe.boundEvidence(wrongChip, wrongChip)
+	if boundWrong.chip {
+		t.Fatalf("a chip declaring the total line count must not bind")
+	}
+}
+
+// TestClaudeChipStrandReportsUnverifiedNotDelivered is the canonical #4200
+// strand on a real Claude pane: the paste drained (delivery polls saw the
+// literal completion tail → landed), then collapsed into a chip, and Enter was
+// absorbed by the still-rendering composer. A real Claude chip declares the
+// newline count (+2 lines for a 3-line payload). Before the fix the chip could
+// never bind (off by one), bound.any() stayed false, and remedyStrandedSubmit
+// returned the stale landed observation — reporting the stranded, unsubmitted
+// prompt as delivered. After the fix the chip binds, the remedy runs, and
+// Claude's hidden cursor withholds the Enter — the verdict is sent-unverified.
+func TestClaudeChipStrandReportsUnverifiedNotDelivered(t *testing.T) {
+	// literalRender makes the delivery polls see the literal text (→ landed).
+	// The OutputFunc wrapper swaps the composer to a real-shape chip at the
+	// Enter boundary, modeling the paste collapsing after the polls — the
+	// canonical strand shape.
+	m := &stagedDraftPane{
+		swallowedEnters: 1,
+		glyph:           claudeComposerGlyph,
+		hiddenCursor:    true,
+		render:          literalRender,
+	}
+	mock := m.exec()
+	base := mock.OutputFunc
+	mock.OutputFunc = func(c *exec.Cmd) ([]byte, error) {
+		if isDeliveryBoundaryCommand(c) {
+			m.mu.Lock()
+			m.composer = claudeChipRender(m.lastLoaded)
+			m.mu.Unlock()
+		}
+		return base(c)
+	}
+	defer withPasteDeliveryTiming(30*time.Millisecond, time.Millisecond)()
+	session := newTmuxSession("af_proj", ProgramClaude, NewMockPtyFactory(t), mock)
+	status, err := session.SendKeysCommandObserved(claudeMultilinePrompt)
+	require.NoError(t, err)
+	pastes, enters := m.counts()
+	require.Equal(t, 1, pastes, "the remedy must never re-paste")
+	require.Equal(t, 1, enters, "Claude's hidden cursor withholds the remedy Enter")
+	require.Equal(t, PromptSentUnverified, status,
+		"a stranded Claude chip strand must be reported sent-unverified, never delivered")
+}
+
+// TestClaudeChipStashesStagedDraftEvidence verifies that a Claude chip send
+// stashes the bound chip for the daemon's #7545 staged-draft recheck: the chip
+// is recorded on the session's stagedDraftEvidence, and a later recheck reads
+// the still-staged chip as StagedDraftStaged. Before the fix the chip could
+// never bind, so ev.chip was always empty and the chip lane was dead for Claude.
+func TestClaudeChipStashesStagedDraftEvidence(t *testing.T) {
+	m := &stagedDraftPane{
+		swallowedEnters: 1,
+		glyph:           claudeComposerGlyph,
+		hiddenCursor:    true,
+		render:          claudeChipRender,
+	}
+	defer withPasteDeliveryTiming(30*time.Millisecond, time.Millisecond)()
+	session := newTmuxSession("af_proj", ProgramClaude, NewMockPtyFactory(t), m.exec())
+	status, err := session.SendKeysCommandObserved(claudeMultilinePrompt)
+	require.NoError(t, err)
+	require.Equal(t, PromptSentUnverified, status)
+
+	ev := session.stagedDraft.Load()
+	require.NotNil(t, ev)
+	require.NotEmpty(t, ev.chip,
+		"the bound Claude chip must be stashed for the #7545 staged-draft recheck")
+
+	read, why := session.BoundDraftStillStaged()
+	require.Equal(t, StagedDraftStaged, read,
+		"a still-staged Claude chip must read StagedDraftStaged: %s", why)
 }
