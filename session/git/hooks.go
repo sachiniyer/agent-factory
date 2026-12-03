@@ -106,7 +106,7 @@ func resolveHookConfig(run hookRun) (*config.ResolvedConfig, int, error) {
 		// Retain the raw-path fallback for recovery and callers whose recorded repo is
 		// temporarily unavailable. The probe resolves the worktree path against
 		// daemonLaunchCwd so it observes the same checkout the Setup/rebuild sequence
-		// created — the same frame runHooks already hands the runner for cmd.Dir.
+		// created — the same frame cmd.Dir and the identity probe resolve to.
 		var repoCfg *config.ResolvedConfig
 		var err error
 		if repo, repoErr := config.RepoFromPath(resolveAgainstDaemonLaunchCwd(run.worktreePath)); repoErr == nil {
@@ -267,7 +267,14 @@ func runPostWorktreeHooks(ctx context.Context, run hookRun) <-chan struct{} {
 				cmd = systemdunit.NewUnboundScopeCommand(scopeUnit, "sh", run.progress.command(index, cmdStr)...)
 			}
 			cmd.Env = sessionenv.Filter(os.Environ(), "", run.passthrough)
-			cmd.Dir = run.worktreePath
+			// Resolve against daemonLaunchCwd here, not in hookRun.worktreePath, so
+			// the journal name and its recorded Worktree field keep the persisted
+			// spelling restore/teardown read with while the hook child still starts
+			// at the checkout's daemonLaunchCwd-resolved location. A relative path
+			// resolves beneath the post-chdir AF home otherwise (chdir ENOENT or a
+			// decoy directory). No-op for an absolute path or an empty
+			// daemonLaunchCwd (non-daemon callers, tests, agent-server).
+			cmd.Dir = resolveAgainstDaemonLaunchCwd(run.worktreePath)
 			cmd.Stdout = outputFile
 			cmd.Stderr = outputFile
 			// Place sh in its own process group so we can signal the whole
