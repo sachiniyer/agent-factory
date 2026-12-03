@@ -294,7 +294,19 @@ func (m *home) handleKill() (tea.Model, tea.Cmd) {
 		// carrying the W8.5 warning. A row that was archived at PRESS time
 		// (wasArchivedAtPress) already warned, so its confirm is informed.
 		if inst.IsArchived() && !wasArchivedAtPress {
-			return nil
+			// Unlike the sibling archive verb — whose silent refusal leaves the
+			// row where the user asked it to go — the requested delete has NOT
+			// happened here, so a silent close would read as accepted and leave
+			// the preserved session behind (#5373 convention). Surface a notice:
+			// the overlay's OnConfirm has already flipped state to stateDefault,
+			// so tell the user the state changed and they must re-press. A fresh
+			// press re-derives the dialog against the row's current state (the
+			// in-place reconcile mirrors ArchivedWorkspace above); confirmAction
+			// stashes the returned cmd as pendingConfirmMsg and handleStateConfirm
+			// forwards it onto the event loop (auto-clear included).
+			return m.handleNotice(fmt.Errorf(
+				"session '%s' was archived by another client while the delete dialog was open; press %s again to re-open the confirmation against its current state",
+				selectedTitle, keys.GlobalKeyBindings[keys.KeyKill].Help().Key))
 		}
 		// BeginKill is allowed-from-always, so this only fails under the illegal-
 		// transition test hook (production degrades a refusal to a soft error);

@@ -41,10 +41,15 @@ af_new_instance worker
 bin="$(_af_resolve_bin)"
 
 # 1. Open the kill confirmation on the live row. The dialog opens at once with
-#    a pending note while the loss checks run; wait for the completed dialog.
+#    a pending note while the loss checks run; wait for the completed dialog,
+#    THEN wait for the pending note to clear — the confirm key is withheld until
+#    killLossCheckedMsg lands, so matching 'Delete session' alone can return
+#    while 'Checking for unsaved work…' still renders and the later `y` would
+#    be rejected without exercising the confirm-boundary guard.
 af_select worker
 af_send D
 af_wait_for 'Delete session' "$AF_DRIVER_TIMEOUT" 'kill confirmation opened on the live row'
+af_wait_gone 'Checking for unsaved work' "$AF_DRIVER_TIMEOUT" 'kill dialog loss check completed (confirm key enabled)'
 
 # 2. Inject the race: a SECOND archiving surface completes the archive of the
 #    SAME session out-of-band while this TUI's kill confirm dialog is still
@@ -86,6 +91,11 @@ sleep 1
 af_refute_screen 'Tearing down' 'no kill teardown started on the suppressed confirm'
 af_refute_screen 'Deleting' 'no Deleting status from a suppressed kill'
 af_assert_screen 'Archived \(1\)' 'row remains Archived after the suppressed kill confirm (no KillSession reaped it)'
+# The refused confirm must have CLOSED the dialog (the overlay's OnConfirm
+# resets state to stateDefault and surfaces a notice); refute that 'Delete
+# session' is still showing so step 7's re-press genuinely re-opens the
+# confirmation rather than matching the same still-open dialog.
+af_refute_screen 'Delete session' 'kill confirm overlay closed after the suppressed confirm'
 
 # 7. A fresh kill press against the now-archived row re-derives the dialog from
 #    the row's current state. The fix's second leg (app/sync_update.go mirrors

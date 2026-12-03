@@ -91,12 +91,19 @@ func TestHandleKill_ConfirmArchivedMidDialogSuppressesStartKill(t *testing.T) {
 	//    promises before killing an archived row that keeps a preserved
 	//    workspace. The daemon supports killing an archived row and reaps the
 	//    preserved workspace, so confirming on the stale dialog would destroy it
-	//    with no warning. The fix refuses: suppress startKillMsg and raise no
-	//    optimistic op — a fresh press re-derives the dialog (now carrying W8.5,
-	//    see TestHandleKill_ArchivedMidDialogMirrorsArchivedWorkspaceForRePress).
+	//    with no warning. The fix refuses: suppress startKillMsg, raise no
+	//    optimistic op, AND surface a notice (not a silent close — the requested
+	//    delete has not happened, so silence would read as accepted). A fresh
+	//    press re-derives the dialog (now carrying W8.5, see
+	//    TestHandleKill_ArchivedMidDialogMirrorsArchivedWorkspaceForRePress).
 	h.confirmationOverlay.OnConfirm()
-	require.Nil(t, h.pendingConfirmMsg,
+	// No destructive kill is emitted: the pending message is the notice-clear
+	// cmd (a tea.Cmd), never a startKillMsg.
+	_, isStartKill := h.pendingConfirmMsg.(startKillMsg)
+	require.False(t, isStartKill,
 		"a confirm on a row archived mid-dialog must not emit startKillMsg (no stale destructive kill)")
+	require.Contains(t, h.errBox.FullError(), "was archived by another client",
+		"the refused confirm must surface a notice telling the user the state changed and they must re-press")
 	require.Equal(t, session.OpNone, inst.GetInFlightOp(),
 		"the refused confirm must not raise the optimistic OpKilling fence")
 	require.True(t, inst.IsArchived(),
