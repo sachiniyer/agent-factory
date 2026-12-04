@@ -250,7 +250,17 @@ type InstanceData struct {
 	// creation is what carries that intent across a mid-run edit.
 	// omitempty + additive: an older record decodes to false, the pre-fix
 	// reading in which a create-per-run spawn is the only task-spawned shape —
-	// so a legacy row is treated as a reapable spawn, exactly as before.
+	// so a legacy row is treated as a reapable spawn, exactly as before. The
+	// reverse direction (a row written by this release, loaded by a binary
+	// that does not know the field) decodes to false too: that binary erases
+	// the key on its next durable write and, having no instance-level target
+	// check, reaps the protected target once the task is edited off it. The
+	// daemon's startup reconcile therefore re-derives the flag from task-side
+	// evidence (the task's canonical target_session naming this row's title)
+	// before any completion drain runs and persists the restored row, so a
+	// flag erased by a one-release rollback is restored while the task-side
+	// evidence still exists — the same load-time re-derivation the other
+	// rollback fences perform (RestoreRuntimeCleanupRollbackFence et al.).
 	TaskTargetSession bool `json:"task_target_session,omitempty"`
 	// PendingOnComplete records an on_complete teardown owed to this session's
 	// finished task run (#4162). The daemon files it BEFORE waiting on
