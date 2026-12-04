@@ -600,14 +600,25 @@ func (r *cleanupRun) prune() {
 // still owned.
 //
 // The listing's own verdict comes from verdictFromListing — the ONE
-// classification shared with the reset's worktreeRegisteredIn (#8183): every
-// error it returns is a probe that produced no verdict (an unreadable listing,
-// or a miss the arbitration could not prove), tagged probeUnanswered so
-// registrationProbeUnanswered — the predicate both callers share — names
-// exactly this latch's set: these errors plus the deadline run.git latches.
+// classification shared with the reset's worktreeRegisteredIn (#8183): the
+// ownership gate weighs only a `list` that ran to completion with exit 0 and
+// whose parse and arbitration settled, so EVERY failure here latches — a
+// non-zero exit, a signal kill, a spawn failure or a deadline from run.git,
+// an unreadable listing, or a miss the arbitration could not prove. Nothing
+// may reach the "validation failed" string gate on an answer nobody got.
 func (r *cleanupRun) registered() (yes bool, ok bool) {
 	output, err := r.git("worktree", "list", "--porcelain", "-z")
 	if err != nil {
+		// A list command that produced no verdict — non-zero exit, signal,
+		// spawn failure or deadline — is an UNKNOWN registration (#8183), not
+		// the #719/#726 error answer the old code weighed on the gate: after a
+		// "validation failed" removal, a list that cannot answer is a state
+		// change between the two commands, not a corrupted repo (a missing
+		// worktree .git lists exit 0). The latch is what retains the record so
+		// nothing is orphaned.
+		r.unknown = true
+		r.errs = append(r.errs, fmt.Errorf(
+			"cannot read the worktree listing for %s: %w", r.g.worktreePath, err))
 		return false, false
 	}
 	listed, verdictErr := verdictFromListing(output, r.g.worktreePath, r.g.repoPath, true)

@@ -456,7 +456,7 @@ func proveOccupantRegistrationGone(worktreePath string) error {
 				"verdict authorizes nothing: %w — check the filesystem the worktree lives on (a "+
 				"hung network mount, a stuck process) and re-run `af reset`; the directory, the "+
 				"registration and the session record are left in place",
-			ErrWorktreeStillRegistered, worktreePath, err)
+			ErrWorktreeStillRegistered, worktreePath, worktreeProbeStall(err))
 	}
 	return err
 }

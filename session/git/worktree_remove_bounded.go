@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/sachiniyer/agent-factory/internal/execgroup"
+	"github.com/sachiniyer/agent-factory/internal/pathutil"
 )
 
 // Bounding the factory reset's worktree removal (#3096).
@@ -164,22 +165,29 @@ func runBoundedWorktreeGit(repoRoot string, combined bool, args ...string) ([]by
 // answer for — or worse, delete — an enclosing repository's worktree (#8003;
 // the pin DeleteLocalBranch's bare layout needs, #5136). A bare origin then
 // answers for itself under the pin; a de-git'd root fails "not a git
-// repository" everywhere downstream. A failed stat that is not ENOENT pins
-// too: an uninspectable anchor is not a license to discover a different repo.
+// repository" everywhere downstream.
 //
-// The ONE failure the pin must not swallow is the stat's own DEADLINE
-// (#8183): a .git stat that hit its bound is unknown, not "no .git". Pinning
-// GIT_DIR to a repo the mount cannot answer for turns the next command's fast
-// "not a git repository" exit into what a registration probe reads as an
-// ANSWER — authorizing the ownership gate on a checkout the probe never saw.
-// The deadline is returned instead, carrying ErrWorktreeRemovalTimedOut so it
-// classifies exactly like a stalled command on every caller.
+// The pin is earned ONLY by a proven-absent `.git` — ENOENT or ENOTDIR, the
+// same proven-absence rule localBranchExists already requires. A stat that
+// could not answer is not "no .git": a DEADLINE is returned carrying
+// ErrWorktreeRemovalTimedOut so it classifies like a stalled command, and
+// every other failed stat (EIO, ESTALE, EACCES and kin) is "could not ask" —
+// returned as an error, never pinned. Pinning GIT_DIR to a repo the
+// filesystem cannot answer for turns the next command's fast "not a git
+// repository" exit into what a registration probe reads as an ANSWER —
+// authorizing the ownership gate on a checkout the probe never saw (#8183):
+// a probe never runs under a substitute GIT_DIR for a `.git` nobody could
+// inspect.
 func worktreeGitEnvironment(repoRoot string) ([]string, error) {
 	env := append(repositoryPathEnvironment(os.Environ()), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
-	if _, err := BoundedStat(filepath.Join(repoRoot, ".git")); err != nil {
+	dotGit := filepath.Join(repoRoot, ".git")
+	if _, err := BoundedStat(dotGit); err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return nil, fmt.Errorf("%w: could not inspect %s before running git: %w",
-				ErrWorktreeRemovalTimedOut, filepath.Join(repoRoot, ".git"), err)
+				ErrWorktreeRemovalTimedOut, dotGit, err)
+		}
+		if !pathutil.IsAbsent(err) {
+			return nil, fmt.Errorf("could not inspect %s before running git: %w", dotGit, err)
 		}
 		if abs, absErr := filepath.Abs(repoRoot); absErr == nil {
 			env = append(env, "GIT_DIR="+abs)

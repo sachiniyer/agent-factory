@@ -31,16 +31,15 @@ func (g *GitWorktree) CleanupRegisteredOnly() (CleanupState, error) {
 // directory itself after `git worktree remove -f` returned removeErr. It is the
 // #802/#726 decision tree documented at the call site.
 //
-// It refuses on an UNKNOWN registration rather than falling back to the string
-// gate, so a probe that could not be asked is never read as "not ours" (#1917
-// round 4). The unknown set is the ONE shared classification of #8183 —
-// registrationProbeUnanswered — expressed here through the run's latch: a
-// failed probe (ok=false) that left the run unknown is exactly that predicate's
-// set, because registered() latches r.unknown on verdictFromListing's errors
-// (the unreadable-listing and unarbitrable-miss classes it tags probeUnanswered)
-// and run.git latches the deadline — while the list command's own non-zero exit
-// stays on the gate, the #719/#726 case it exists to weigh
-// (TestCleanup_CorruptRepoWithUnreadableRegistration_StillDeletesTheDirectory).
+// It refuses on an UNKNOWN registration rather than falling back to the
+// string gate, so a probe that could not be asked is never read as "not ours"
+// (#1917 round 4). The unknown set is the ONE shared classification of #8183
+// (worktree_probe_verdict.go): the gate weighs only a `list` that ran to
+// completion with exit 0 and whose parse and arbitration settled — every other
+// probe outcome latches the run unknown in registered(), so a failed probe is
+// never an answered "not registered". After a "validation failed" removal a
+// `list` that cannot produce a verdict is a state change between the two
+// commands, never the corrupted repo #726 measures.
 //
 // It no longer needs its own timeout guard: the probe runs through r.git, so a
 // timed-out probe also marks the run unknown and r.removeDir refuses regardless
@@ -48,16 +47,15 @@ func (g *GitWorktree) CleanupRegisteredOnly() (CleanupState, error) {
 // depends on this function remembering anything.
 func (r *cleanupRun) shouldRemoveWorktreeDir(removeErr error) bool {
 	registered, ok := r.registered()
-	if !ok && r.unknown {
-		// The probe produced no verdict — the shared classification's unknown
-		// set (see above; the same refusal RemoveWorktreeDir now makes before
-		// this same gate). Never act on a verdict we could not obtain, and
-		// never re-enter the unbounded delete on a filesystem that just stalled.
-		// The run is already unknown, so the record is retained and a retry can
-		// finish.
+	if !ok {
+		// The probe produced no verdict — the shared property's unanswered set
+		// (every failed probe latches r.unknown in registered()). Never act on
+		// a verdict we could not obtain, and never re-enter the unbounded
+		// delete on a filesystem that just stalled. The run is already unknown,
+		// so the record is retained and a retry can finish.
 		return false
 	}
-	return mayDeleteWorktreeDir(registered, ok, removeErr)
+	return mayDeleteWorktreeDir(registered, true, removeErr)
 }
 
 // requireRegisteredBranchMatch proves the registered worktree at the recorded

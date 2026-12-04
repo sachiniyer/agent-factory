@@ -193,25 +193,23 @@ func RemoveWorktreeDir(repoRoot, worktreePath string) (bool, error) {
 			if probeErr != nil && (errors.Is(probeErr, ErrWorktreeRemovalTimedOut) || errors.Is(probeErr, context.DeadlineExceeded)) {
 				return false, worktreeStalledError(worktreePath, worktreeProbeStall(probeErr))
 			}
-			// A probe that produced no verdict is not "not registered" either:
-			// an unreadable listing, or a listing-miss arbitration that could
-			// not prove deregistration, is the same unknown the sibling Cleanup
-			// path latches r.unknown on (registered() in worktree_ops.go). The
-			// classification is the shared one — registrationProbeUnanswered —
-			// so the `validation failed` string fallback can never run on an
-			// answer nobody got on EITHER caller (#8183). The list command's
-			// own non-zero exit is deliberately NOT refused here: git answering
-			// with an error is an answer about the repository — the #719/#726
-			// case the string gate exists to weigh — and Cleanup handles that
-			// shape identically
-			// (TestCleanup_CorruptRepoWithUnreadableRegistration_StillDeletesTheDirectory).
-			if probeErr != nil && registrationProbeUnanswered(probeErr) {
+			// EVERY other probe failure is unanswered too and refuses before
+			// the gate — the shared property in worktree_probe_verdict.go:
+			// the `validation failed` string fallback weighs only a `list`
+			// that ran to completion with exit 0 and whose parse and
+			// arbitration settled. git's own non-zero exit or signal kill, a
+			// command that never started, an unreadable listing, and a miss
+			// the arbitration could not prove are all "could not ask" — the
+			// same unknown the sibling Cleanup path now latches on EVERY
+			// failed probe (registered() in worktree_ops.go). A `list` that
+			// cannot produce a verdict after a "validation failed" removal is
+			// a state change between the two commands, never the corrupted
+			// repo #726 measures — a missing worktree .git lists with exit 0
+			// and still deletes through the answered listing.
+			if probeErr != nil {
 				return false, worktreeOwnershipUnknownError(worktreePath, probeErr, err)
 			}
-			if !mayDeleteWorktreeDir(registered, probeErr == nil, err) {
-				if probeErr != nil {
-					return false, worktreeOwnershipUnknownError(worktreePath, probeErr, err)
-				}
+			if !mayDeleteWorktreeDir(registered, true, err) {
 				return false, worktreeStillRegisteredError(repoRoot, worktreePath, err)
 			}
 			if rmErr := os.RemoveAll(worktreePath); rmErr != nil {

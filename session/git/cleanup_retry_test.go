@@ -216,21 +216,19 @@ exit 0
 	}
 }
 
-// TestCleanup_CorruptRepoWithUnreadableRegistration_StillDeletesTheDirectory is a
-// regression I introduced and caught reviewing my own diff (the GitHub bot has not
-// looked at this PR since round 1).
-//
-// The #726 shape: `git worktree remove -f` fails FAST with "validation failed" (a
-// corrupted .git pointer) AND `git worktree list` also fails FAST — an ANSWERED
-// error, not a stall. Before this PR, Cleanup fell back to the conservative string
-// gate and deleted the directory ("Also the path taken when `worktree list` itself
-// failed"). Round 4's fix made the probe refuse on ANY unreadable registration,
-// which conflated "could not ask" with "asked and got an error" — so nothing was
-// deleted, yet no deadline tripped, so the run reported SETTLED and the caller
-// dropped the record. The workspace is left on disk with nothing pointing at it:
-// the exact orphaning this PR exists to prevent, caused by its own fix.
-func TestCleanup_CorruptRepoWithUnreadableRegistration_StillDeletesTheDirectory(t *testing.T) {
-	// Every git command ANSWERS with a failure, instantly. Nothing stalls.
+// TestCleanup_FailedRegistrationProbe_DoesNotDeleteTheDirectory pins the #8183
+// property on the Cleanup caller: after a "validation failed" removal, a
+// `git worktree list` that cannot produce a verdict — here a non-zero exit,
+// the same class as a signal kill or a command that never started — is a
+// state change between the two commands, i.e. UNKNOWN, never the corrupted
+// repo #726 measures (a missing worktree .git lists with exit 0 and still
+// deletes through the answered listing —
+// TestRemoveWorktreeDir_CorruptedPointerIsCleanedNotDeadEnded pins that). The
+// failed probe latches the run unknown: the "validation failed" string gate
+// never runs, the directory survives, and the run reports Unknown so the
+// record is retained and nothing is orphaned.
+func TestCleanup_FailedRegistrationProbe_DoesNotDeleteTheDirectory(t *testing.T) {
+	// Every git command fails, instantly. Nothing stalls.
 	bin := t.TempDir()
 	script := "#!/bin/sh\necho 'fatal: validation failed' >&2\nexit 128\n"
 	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o755); err != nil {
@@ -244,13 +242,71 @@ func TestCleanup_CorruptRepoWithUnreadableRegistration_StillDeletesTheDirectory(
 	gw, wt := worktreeForCleanup(t)
 	state, _ := gw.Cleanup()
 
-	if _, err := os.Stat(wt); err == nil {
-		t.Fatal("a corrupted worktree whose registration could not be READ (an answered error, " +
-			"not a stall) was left on disk while the run reported its outcome as settled — so the " +
-			"caller deletes the record and orphans it. 'Could not ask' and 'asked and got an error' " +
-			"are different: only the first is unknown (#726 regression).")
+	if _, err := os.Stat(wt); err != nil {
+		t.Fatal("the registration probe could not answer, so the directory is still the " +
+			"operator's evidence of an unknown state — Cleanup must retain it (#8183)")
 	}
-	if state != CleanupSettled {
-		t.Fatalf("nothing timed out, so the run's outcome is established: want CleanupSettled, got %v", state)
+	if state != CleanupStateUnknown {
+		t.Fatalf("a probe that could not answer is unknown, not settled — the record must be "+
+			"retained or the caller drops it and orphans the workspace: want CleanupStateUnknown, got %v", state)
+	}
+}
+
+// TestCleanup_SignalKilledList_DoesNotDeleteTheDirectory pins the #8183
+// property for a `git worktree list` that dies to a signal mid-run: it ran,
+// and produced no verdict, so it is unanswered. Before this change Cleanup
+// returned (false, false) WITHOUT latching r.unknown, the "validation failed"
+// string gate then ran and deleted the directory — and the run still
+// reported Settled, so the caller dropped the record over a checkout nobody
+// probed. Now every failed probe latches, so the gate never runs and the
+// record is retained.
+func TestCleanup_SignalKilledList_DoesNotDeleteTheDirectory(t *testing.T) {
+	stubGitAnswers(t, map[string]string{
+		"remove": `echo 'fatal: validation failed' >&2; exit 128`,
+		"list":   `kill -KILL $$`,
+	})
+	prev := localGitTimeout
+	localGitTimeout = 5 * time.Second // generous: nothing here should ever reach it
+	t.Cleanup(func() { localGitTimeout = prev })
+
+	gw, wt := worktreeForCleanup(t)
+	state, _ := gw.Cleanup()
+
+	if _, err := os.Stat(wt); err != nil {
+		t.Fatal("a signal-killed list produced no verdict — Cleanup must retain the directory " +
+			"as the operator's evidence of an unknown state (#8183)")
+	}
+	if state != CleanupStateUnknown {
+		t.Fatalf("a killed probe is unknown, not settled — the record must be retained or the "+
+			"caller drops it and orphans the workspace: want CleanupStateUnknown, got %v", state)
+	}
+}
+
+// TestCleanup_UnstartedList_DoesNotDeleteTheDirectory pins the #8183 property
+// for a `git worktree list` that never started — the fork-EAGAIN /
+// binary-EACCES class, faked here by the shell's exec of a binary that does
+// not exist: no listing process ever ran, so nothing about the registration
+// was asked. The old code let the "validation failed" gate delete the
+// directory and still reported Settled; now the failed probe latches the run
+// unknown, the gate never runs, and the record is retained.
+func TestCleanup_UnstartedList_DoesNotDeleteTheDirectory(t *testing.T) {
+	stubGitAnswers(t, map[string]string{
+		"remove": `echo 'fatal: validation failed' >&2; exit 128`,
+		"list":   `exec /nonexistent-af-git-8183`,
+	})
+	prev := localGitTimeout
+	localGitTimeout = 5 * time.Second // generous: nothing here should ever reach it
+	t.Cleanup(func() { localGitTimeout = prev })
+
+	gw, wt := worktreeForCleanup(t)
+	state, _ := gw.Cleanup()
+
+	if _, err := os.Stat(wt); err != nil {
+		t.Fatal("a list that never started produced no verdict — Cleanup must retain the " +
+			"directory as the operator's evidence of an unknown state (#8183)")
+	}
+	if state != CleanupStateUnknown {
+		t.Fatalf("an unstarted probe is unknown, not settled — the record must be retained or "+
+			"the caller drops it and orphans the workspace: want CleanupStateUnknown, got %v", state)
 	}
 }
