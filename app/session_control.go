@@ -351,27 +351,82 @@ var killSessionThroughDaemon = func(request daemon.KillSessionRequest) error {
 	return err
 }
 
+// archiveRPCTimeout bounds the archive round-trip so the TUI can never wedge on a
+// daemon that accepts the request and then never answers — the same failure that
+// stranded rows in `Deleting` forever with no error shown, fixed for kill by
+// killRPCTimeout (#1921). Archive holds exactly the kind of fence the kill comment
+// scopes that bound to: the optimistic OpArchiving raised by handleArchive is owned
+// by its completion handler (instanceArchivedMsg) and cleared by nothing else while
+// the RPC hangs, and a wedged snapshot poll never reconciles it either, so an
+// unbounded read strands the row in `archiving` indefinitely and leaves the TUI as
+// the only recovery path.
+//
+// Generous on purpose, like killRPCTimeout: an archive tears down tmux and moves a
+// worktree, so seconds are normal and only a genuinely stuck daemon reaches a
+// minute. A var, not a const, so the regression test can shorten it and assert the
+// bound actually fires rather than waiting a real minute.
+var archiveRPCTimeout = 60 * time.Second
+
+// restoreRPCTimeout bounds the restore round-trip for the same reason as
+// archiveRPCTimeout: handleRestore raises an optimistic OpRestoring whose
+// completion handler (instanceRestoredMsg) is the only clearer while the RPC hangs,
+// so a wedged daemon would strand the row in `restoring` forever. A var for the
+// same test reason as archiveRPCTimeout.
+var restoreRPCTimeout = 60 * time.Second
+
 // archiveSessionThroughDaemon / restoreSessionThroughDaemon route archive and
 // restore verbs through the daemon (the single writer). Package vars so the app
-// test suite can stub them without dialing a real daemon.
+// test suite can stub them without dialing a real daemon. Each bounds its
+// round-trip with archiveRPCTimeout / restoreRPCTimeout — the local socket carries
+// no read deadline of its own — mirroring killSessionThroughDaemon.
+//
+// A deadline here means the daemon took the request and went quiet, so the client
+// does not know whether the archive/restore happened: rewrap it as
+// errDaemonUnresponsive with the "may still finish in the background" hedge. The
+// underlying error is PRESERVED in the chain via a second %w on purpose: the
+// archive/restore handlers classify the outcome with mutationOutcomeUnknown (which
+// keys on context.DeadlineExceeded), unlike kill which matches errDaemonUnresponsive
+// directly (see handleInstanceKilled). A single-%w rewrap (kill's shape) would drop
+// context.DeadlineExceeded and route the timeout to the definitive "session is
+// retained" recovery instead of the honest "could not be confirmed — the daemon may
+// have done it". An ensure-phase admission deadline (daemon.ErrAdmissionDeadline) is
+// recognized FIRST: the request was never dispatched, so mutationMayHaveLanded
+// excludes it as definitive and the handler reports the row retained rather than
+// uncertain — the same honest "not reachable / not started" rewrap kill uses.
 var archiveSessionThroughDaemon = func(request daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, error) {
 	var path string
 	var workspace *session.ArchivedWorkspaceData
+	ctx, cancel := context.WithTimeout(context.Background(), archiveRPCTimeout)
+	defer cancel()
 	err := withDaemonHTTPMutation(func(c *apiclient.Client) error {
 		var e error
-		path, workspace, e = c.ArchiveSession(request)
+		path, workspace, e = c.ArchiveSessionCtx(ctx, request)
 		return e
 	})
+	if errors.Is(err, daemon.ErrAdmissionDeadline) {
+		return path, workspace, fmt.Errorf("the daemon was not reachable for the archive request — no archive was started: %w", err)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return path, workspace, fmt.Errorf("%w within %s — the archive may still finish in the background: %w", errDaemonUnresponsive, archiveRPCTimeout, err)
+	}
 	return path, workspace, err
 }
 
 var restoreSessionThroughDaemon = func(request daemon.RestoreSessionRequest) (string, error) {
 	var path string
+	ctx, cancel := context.WithTimeout(context.Background(), restoreRPCTimeout)
+	defer cancel()
 	err := withDaemonHTTPMutation(func(c *apiclient.Client) error {
 		var e error
-		path, e = c.RestoreSession(request)
+		path, e = c.RestoreSessionCtx(ctx, request)
 		return e
 	})
+	if errors.Is(err, daemon.ErrAdmissionDeadline) {
+		return path, fmt.Errorf("the daemon was not reachable for the restore request — no restore was started: %w", err)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return path, fmt.Errorf("%w within %s — the restore may still finish in the background: %w", errDaemonUnresponsive, restoreRPCTimeout, err)
+	}
 	return path, err
 }
 

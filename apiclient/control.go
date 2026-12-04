@@ -73,8 +73,20 @@ func (c *Client) WorkspaceFacts(ctx context.Context, req daemon.WorkspaceFactsRe
 // CLI threads it straight to its output instead of re-deriving it through a
 // snapshot read-back whose sandbox projection strips the field (#5804).
 func (c *Client) ArchiveSession(req daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, error) {
+	return c.ArchiveSessionCtx(context.Background(), req)
+}
+
+// ArchiveSessionCtx is ArchiveSession bounded by ctx. The local unix-socket
+// transport carries no overall read deadline of its own (apiclient.Client's
+// requestTimeout is 0 for the local socket by design — see callCtx), so a caller
+// that cannot afford to wait forever bounds the transport itself rather than
+// only the wait on it. KillSession takes a ctx for the same reason: the TUI's
+// archive verb raises an optimistic OpArchiving fence that only this call's reply
+// clears, so a daemon that accepts the request and then never answers would strand
+// the row in `archiving` indefinitely (#1921 fixed that hang class for kill).
+func (c *Client) ArchiveSessionCtx(ctx context.Context, req daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, error) {
 	var resp daemon.ArchiveSessionResponse
-	err := c.call("ArchiveSession", req, &resp)
+	err := c.callCtx(ctx, "ArchiveSession", req, &resp)
 	// call() classifies a committed outcome generically; this only keeps the
 	// payload, which a committed archive still needs to report where it landed.
 	if err != nil && !IsMutationCommitted(err) {
@@ -85,8 +97,17 @@ func (c *Client) ArchiveSession(req daemon.ArchiveSessionRequest) (string, *sess
 
 // RestoreSession asks the daemon to restore an archived, Lost, or Dead session.
 func (c *Client) RestoreSession(req daemon.RestoreSessionRequest) (string, error) {
+	return c.RestoreSessionCtx(context.Background(), req)
+}
+
+// RestoreSessionCtx is RestoreSession bounded by ctx, for the same reason as
+// ArchiveSessionCtx: the TUI's restore verb raises an optimistic OpRestoring
+// fence that only this call's reply clears, so an unbounded read against a wedged
+// daemon would strand the row in `restoring` forever. See ArchiveSessionCtx and
+// killRPCTimeout for the same hang class.
+func (c *Client) RestoreSessionCtx(ctx context.Context, req daemon.RestoreSessionRequest) (string, error) {
 	var resp daemon.RestoreSessionResponse
-	err := c.call("RestoreSession", req, &resp)
+	err := c.callCtx(ctx, "RestoreSession", req, &resp)
 	if err != nil && !IsMutationCommitted(err) {
 		return "", err
 	}
