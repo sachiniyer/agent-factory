@@ -178,6 +178,21 @@ func RemoveWorktreeDir(repoRoot, worktreePath string) (bool, error) {
 			// registration. Same rule, one shared function: only a deregistered
 			// worktree (or the #726 corrupted-pointer case) is ours to delete.
 			registered, probeErr := worktreeRegisteredIn(repoRoot, worktreePath, true)
+			// A stalled PROBE is not an answer either. The remove-command stall
+			// check above intercepts a timeout on `git worktree remove -f`; this
+			// one intercepts the same timeout on the bounded `git worktree list`
+			// probe that decides whether git still owns the path. Without it, the
+			// stall reaches mayDeleteWorktreeDir only as probeAnswered=false, and
+			// the `validation failed` string gate in the remove error authorizes
+			// os.RemoveAll on a registration nobody determined — destroying the
+			// checkout's uncommitted work. The sibling Cleanup path refuses this
+			// exact shape (shouldRemoveWorktreeDir latches r.unknown on a probe
+			// deadline; see TestCleanup_TimedOutRegistrationProbe_DoesNotDeleteTheDirectory),
+			// and the reset path must too. Refuse before the gate, the same way a
+			// stalled remove is refused above, so reset retains the record.
+			if probeErr != nil && (errors.Is(probeErr, ErrWorktreeRemovalTimedOut) || errors.Is(probeErr, context.DeadlineExceeded)) {
+				return false, worktreeStalledError(worktreePath, probeErr)
+			}
 			if !mayDeleteWorktreeDir(registered, probeErr == nil, err) {
 				if probeErr != nil {
 					// Do not name a lock we never confirmed: the probe is what failed.

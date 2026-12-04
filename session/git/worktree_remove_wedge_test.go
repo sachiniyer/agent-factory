@@ -243,3 +243,80 @@ func TestRunBoundedWorktreeGitReportsAnUnreapableChild(t *testing.T) {
 	assert.Contains(t, err.Error(), "could not be killed",
 		"the message must say the process is still running, not imply a clean failure")
 }
+
+// THE COMBINED SHAPE the bound created and left unguarded on the reset side.
+//
+// `git worktree remove` answers FAST with "validation failed" (the #726
+// corrupted-pointer shape the string gate exists for), and the bounded
+// `git worktree list` probe that decides whether git still owns the path then
+// TIMES OUT on the stalled mount. Before the probe-stall fix the probe's
+// timeout reached mayDeleteWorktreeDir only as probeAnswered=false, so the
+// gate's `validation failed` string fallback authorized os.RemoveAll on a
+// registration nobody determined — destroying the checkout's uncommitted work
+// while the unpushed commits survived on the retained branch. The exact shape
+// the sibling Cleanup path refused in
+// TestCleanup_TimedOutRegistrationProbe_DoesNotDeleteTheDirectory, never
+// pinned end-to-end through RemoveWorktreeDir until this test.
+//
+// PRE-FIX BEHAVIOR THIS REPRODUCES: removed=true, the directory is gone, and
+// the committed and uncommitted working-tree files are gone with it.
+func TestRemoveWorktreeDirStalledProbeWithValidationFailed(t *testing.T) {
+	sandboxHome(t)
+	repoRoot := createGitRepo(t)
+	runGit(t, repoRoot, "commit", "--allow-empty", "-m", "initial")
+
+	// A REAL registered worktree carrying committed and uncommitted work, set up
+	// BEFORE the fake git goes on PATH (the seam intercepts `worktree add` too,
+	// silently exiting 0 and registering nothing).
+	worktreePath := filepath.Join(t.TempDir(), "wt")
+	runGit(t, repoRoot, "worktree", "add", "-b", "af-stall-probe", worktreePath)
+	require.DirExists(t, worktreePath)
+	committedFile := filepath.Join(worktreePath, "committed.txt")
+	require.NoError(t, os.WriteFile(committedFile, []byte("committed work"), 0o644))
+	runGit(t, worktreePath, "add", "committed.txt")
+	runGit(t, worktreePath, "commit", "-m", "committed work")
+	uncommittedFile := filepath.Join(worktreePath, "uncommitted.txt")
+	require.NoError(t, os.WriteFile(uncommittedFile, []byte("uncommitted work"), 0o644))
+
+	// stallGitOn installs the same seam the Cleanup regression test uses: the
+	// fake git stalls `worktree list` (exec sleep 300) and fast-fails
+	// `worktree remove` with "fatal: validation failed" on stderr / exit 128,
+	// exiting 0 for everything else, and shrinks localGitTimeout to 300ms.
+	stallGitOn(t, `"list"`, `"remove"`)
+
+	type result struct {
+		removed bool
+		err     error
+	}
+	done := make(chan result, 1)
+	go func() {
+		removed, err := RemoveWorktreeDir(repoRoot, worktreePath)
+		done <- result{removed, err}
+	}()
+
+	var removed bool
+	var err error
+	select {
+	case r := <-done:
+		removed, err = r.removed, r.err
+	case <-time.After(60 * time.Second):
+		t.Fatal("RemoveWorktreeDir HUNG on a stalled `git worktree list` probe: the #3096 bound must " +
+			"return and report, never wedge `af reset` on the stalled mount")
+	}
+
+	require.False(t, removed, "a probe that never answered must not authorize os.RemoveAll")
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrWorktreeStillRegistered),
+		"a stalled probe leaves the registration UNKNOWN, so reset must retain the session record, got %v", err)
+	assert.True(t, errors.Is(err, ErrWorktreeRemovalTimedOut),
+		"the message must say the probe stalled, not blame a lock it never observed, got %v", err)
+	assert.Contains(t, err.Error(), worktreePath, "the operator must be told WHICH worktree could not be removed")
+
+	// The directory and BOTH working-tree files survive: a stall is not an
+	// ownership verdict, and deleting here is exactly the data loss the gate
+	// exists to prevent. The uncommitted file has no other copy.
+	assert.DirExists(t, worktreePath,
+		"a stalled probe is not permission to delete git's own worktree directory")
+	assert.FileExists(t, committedFile, "the committed working-tree file must survive with the directory")
+	assert.FileExists(t, uncommittedFile, "the uncommitted working-tree file has no other copy and must survive")
+}
