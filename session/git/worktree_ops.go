@@ -641,9 +641,15 @@ func (r *cleanupRun) registered() (yes bool, ok bool) {
 	// worktreeListed above does: distinguishListingMiss runs the occupant's
 	// backpointer proof at this path, and a relative spelling resolves the
 	// occupant probe (and the same-basename collision scan) against the
-	// post-chdir AF home rather than the launch cwd. The persisted spelling
-	// stays on the refusal messages for identity.
-	if missErr := distinguishListingMiss(output, r.g.resolvedWorktreePath(), r.g.repoPath, true); missErr != nil {
+	// post-chdir AF home rather than the launch cwd. The repository path is
+	// resolved for the same reason: probeMissedOccupantRegistration and
+	// requireCompleteAbsenceProof reach resolveRepoMetadataRoot(repoPath), which
+	// stats repoPath/.git against the current process cwd, so a relative repo
+	// path finds the origin beneath the AF home, returns
+	// errMetadataRootUnidentified, and makes every cleanup retry refuse the
+	// partially removed worktree. The persisted spelling stays on the refusal
+	// messages for identity.
+	if missErr := distinguishListingMiss(output, r.g.resolvedWorktreePath(), resolveAgainstDaemonLaunchCwd(r.g.repoPath), true); missErr != nil {
 		r.unknown = true
 		r.errs = append(r.errs, missErr)
 		return false, false
