@@ -594,8 +594,13 @@ stored task. Unlike `in_flight_op` it is durable: it survives a daemon restart
 because the obligation does. While it is present, competing lifecycle actions
 and tab spawns on the row are refused, and the refusal names the one admitted
 retry — `af sessions handoff --account <to> -- <title>`, which the pending-swap
-fence recognizes as the recorded transaction's retry rather than a new one. The
-object's `to` names the committed target account and `from` the outgoing one
+fence recognizes as the recorded transaction's retry rather than a new one. A
+row recorded Lost/Dead under the swap is the exception: `af sessions restore
+<title>` is admitted as the committed retry when the swap is committed, and `af
+sessions retry-limit <title> --delivered` retires the obligation on a
+recorded-dead row without a live-pane proof, so an uncommitted dead row's
+restore refusal names `--delivered` (when still confirmable) and `kill` instead.
+The object's `to` names the committed target account and `from` the outgoing one
 (omitted for the ambient identity); the rest is recovery bookkeeping —
 conversation carry and delivery evidence — that consumers should treat as
 opaque rather than a vocabulary.
