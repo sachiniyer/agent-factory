@@ -603,7 +603,18 @@ func (r *cleanupRun) registered() (yes bool, ok bool) {
 	if err != nil {
 		return false, false
 	}
-	listed, parseErr := worktreeListed(output, r.g.worktreePath)
+	// Resolve the persisted worktree spelling against daemonLaunchCwd before
+	// comparing it against git's frozen registration: worktreeListed /
+	// distinguishListingMiss normalize the path through pathutil.ResolveForCompare
+	// (EvalSymlinks + Lstat), which resolves a relative path against the CURRENT
+	// process cwd — the post-chdir AF home — not the launch cwd where `worktree
+	// add` registered the checkout. The raw spelling would therefore miss a
+	// worktree that is still listed, read as a fabricated "not registered", and
+	// authorize the removal fallback on a live registration. The resolved
+	// (absolute) spelling compares against git's frozen absolute registration
+	// honestly, mirroring Setup's ownership gate (#8082). Empty daemonLaunchCwd
+	// (tests, non-daemon callers) leaves the path untouched as before.
+	listed, parseErr := worktreeListed(output, r.g.resolvedWorktreePath())
 	if parseErr != nil {
 		// An unreadable listing is an UNKNOWN registration, not an absent one
 		// (#3423). Latching r.unknown is what makes shouldRemoveWorktreeDir refuse
@@ -626,7 +637,13 @@ func (r *cleanupRun) registered() (yes bool, ok bool) {
 	// backpointer proof and returns nil only for a genuine deregistration; any
 	// other outcome latches r.unknown so the directory, the prunable
 	// registration, the branch and the session record all survive.
-	if missErr := distinguishListingMiss(output, r.g.worktreePath, r.g.repoPath, true); missErr != nil {
+	// Resolve the recorded spelling against daemonLaunchCwd for the same reason
+	// worktreeListed above does: distinguishListingMiss runs the occupant's
+	// backpointer proof at this path, and a relative spelling resolves the
+	// occupant probe (and the same-basename collision scan) against the
+	// post-chdir AF home rather than the launch cwd. The persisted spelling
+	// stays on the refusal messages for identity.
+	if missErr := distinguishListingMiss(output, r.g.resolvedWorktreePath(), r.g.repoPath, true); missErr != nil {
 		r.unknown = true
 		r.errs = append(r.errs, missErr)
 		return false, false
@@ -785,7 +802,12 @@ func (g *GitWorktree) cleanup(allowUnregisteredRemoval bool) (state CleanupState
 		// symlinked-ancestor path, so the reap's report is the same verdict a
 		// deadline on the path produces — latch the run unknown and refuse,
 		// rather than let the remove race a live writer (#8126).
-		if err := reapWorktreeWriters(g.worktreePath); err != nil {
+		//
+		// The reap root is resolved against daemonLaunchCwd for the same reason
+		// every other filesystem observation in this sequence is: the worktree
+		// lives under the launch cwd, and the raw relative spelling would resolve
+		// against the post-chdir AF home and reap the wrong subtree (or none).
+		if err := reapWorktreeWriters(g.resolvedWorktreePath()); err != nil {
 			r.unknown = true
 			r.errs = append(r.errs, fmt.Errorf(
 				"refusing to remove worktree %s: %w", g.worktreePath, err))
@@ -809,9 +831,17 @@ func (g *GitWorktree) cleanup(allowUnregisteredRemoval bool) (state CleanupState
 		// (#1917): this recursive delete is the one local git command that
 		// genuinely stalls forever (hung mount, D-state process in the tree), and
 		// Cleanup runs inside the daemon's kills-in-flight guard.
+		//
+		// The positional resolves against daemonLaunchCwd (resolvedWorktreePath)
+		// so it targets the checkout Setup placed under the launch cwd — the same
+		// frame the probe and the reap above observed. The raw relative spelling
+		// would resolve against the runner's cmd.Dir (the repo root), a third
+		// frame that points at a non-worktree location (#8136 fixed `worktree add`
+		// for the same reason). The persisted spelling stays on the "what" label
+		// for the refusal/identity message.
 		if _, err := r.destructive(
 			"remove worktree directory "+g.worktreePath,
-			"worktree", "remove", "-f", g.worktreePath,
+			"worktree", "remove", "-f", g.resolvedWorktreePath(),
 		); err != nil && !errors.Is(err, errRefusedDestructive) {
 			log.ErrorLog.Printf("failed to remove worktree %s: %v", g.worktreePath, err)
 			// A failed `git worktree remove -f` may still have released the
@@ -841,7 +871,13 @@ func (g *GitWorktree) cleanup(allowUnregisteredRemoval bool) (state CleanupState
 			// unbounded os.RemoveAll.
 			if r.shouldRemoveWorktreeDir(err) {
 				if allowUnregisteredRemoval {
-					r.removeDir(g.worktreePath)
+					// Resolve against daemonLaunchCwd for the same reason the
+					// remove positional above does: os.RemoveAll honors a
+					// relative path against the process cwd (the post-chdir AF
+					// home), so the raw spelling would delete a wrong directory
+					// under the AF home in a collision, or nothing at all — never
+					// the launch-cwd checkout this run just proved deregistered.
+					r.removeDir(g.resolvedWorktreePath())
 				} else {
 					// The caller forbade the unregistered fallback: nothing can
 					// vouch that this directory is the one the record describes,
@@ -929,5 +965,12 @@ func (g *GitWorktree) isWorktreeRegistered() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return worktreeListed(output, g.worktreePath)
+	// Resolve against daemonLaunchCwd for the same reason the kill path's
+	// registered() does: worktreeListed normalizes the path against the current
+	// process cwd (the post-chdir AF home after chdirToNeutralHome), which
+	// disagrees with the launch cwd where `worktree add` froze the
+	// registration. A relative persisted spelling would read a still-registered
+	// worktree as absent (#8136/#8159 established the resolution for the
+	// setup-side siblings). Empty daemonLaunchCwd leaves the path untouched.
+	return worktreeListed(output, g.resolvedWorktreePath())
 }
