@@ -191,7 +191,7 @@ func RemoveWorktreeDir(repoRoot, worktreePath string) (bool, error) {
 			// and the reset path must too. Refuse before the gate, the same way a
 			// stalled remove is refused above, so reset retains the record.
 			if probeErr != nil && (errors.Is(probeErr, ErrWorktreeRemovalTimedOut) || errors.Is(probeErr, context.DeadlineExceeded)) {
-				return false, worktreeStalledError(worktreePath, probeErr)
+				return false, worktreeStalledError(worktreePath, worktreeProbeStall(probeErr))
 			}
 			if !mayDeleteWorktreeDir(registered, probeErr == nil, err) {
 				if probeErr != nil {
