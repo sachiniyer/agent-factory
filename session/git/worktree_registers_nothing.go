@@ -1,6 +1,7 @@
 package git
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -103,6 +104,11 @@ type registrationMetadataBlocker struct {
 	path          string
 	why           string
 	uninspectable bool
+	// cause is the inspection error behind an "could not be inspected"/"could
+	// not be read" blocker, so a deadline on it can carry
+	// ErrWorktreeRemovalTimedOut into the refusal's chain (#8183 S6) instead
+	// of being flattened into the `why` text.
+	cause error
 }
 
 // registrationMetadataBlockers enumerates the top-level entries under repoRoot
@@ -123,18 +129,18 @@ type registrationMetadataBlocker struct {
 // knows what to remove.
 func registrationMetadataBlockers(repoRoot, dotGit string) []registrationMetadataBlocker {
 	var blockers []registrationMetadataBlocker
-	block := func(path, why string, uninspectable bool) {
+	block := func(path, why string, uninspectable bool, cause error) {
 		blockers = append(blockers,
-			registrationMetadataBlocker{path: path, why: why, uninspectable: uninspectable})
+			registrationMetadataBlocker{path: path, why: why, uninspectable: uninspectable, cause: cause})
 	}
 
 	// A `.git` that Stat read as absent may still be a DANGLING symlink: the
 	// name is occupied and its target — an unmounted volume, a moved mount —
 	// may carry the registry. Only Lstat sees it.
 	if lst, err := BoundedLstat(dotGit); err == nil {
-		block(dotGit, describeMetadataEntry(lst)+" is still present — its target may hold the registry", false)
+		block(dotGit, describeMetadataEntry(lst)+" is still present — its target may hold the registry", false, nil)
 	} else if !os.IsNotExist(err) {
-		block(dotGit, "could not be inspected: "+err.Error(), true)
+		block(dotGit, "could not be inspected: "+err.Error(), true, err)
 	}
 
 	// HEAD blocks on presence alone: any readable file (round-3 stop rule —
@@ -153,13 +159,13 @@ func registrationMetadataBlockers(repoRoot, dotGit string) []registrationMetadat
 		lst, err := BoundedLstat(member)
 		switch {
 		case err == nil && lst.IsDir():
-			block(member, "a directory git's repository-layout check could still use", false)
+			block(member, "a directory git's repository-layout check could still use", false, nil)
 		case err == nil:
 			block(member, describeMetadataEntry(lst)+
-				" cannot be inspected as the directory git's repository layout expects", true)
+				" cannot be inspected as the directory git's repository layout expects", true, nil)
 		case os.IsNotExist(err):
 		default:
-			block(member, "could not be inspected: "+err.Error(), true)
+			block(member, "could not be inspected: "+err.Error(), true, err)
 		}
 	}
 
@@ -174,22 +180,22 @@ func registrationMetadataBlockers(repoRoot, dotGit string) []registrationMetadat
 	switch lst, err := BoundedLstat(worktreesDir); {
 	case err == nil && !lst.IsDir():
 		block(worktreesDir, describeMetadataEntry(lst)+
-			" occupies the registry path without being a directory git could enumerate", true)
+			" occupies the registry path without being a directory git could enumerate", true, nil)
 	case err == nil:
 		entries, readErr := BoundedReadDir(worktreesDir)
 		switch {
 		case readErr != nil:
-			block(worktreesDir, "could not be read: "+readErr.Error(), true)
+			block(worktreesDir, "could not be read: "+readErr.Error(), true, readErr)
 		case len(entries) > 0:
 			names := make([]string, 0, len(entries))
 			for _, e := range entries {
 				names = append(names, e.Name())
 			}
-			block(worktreesDir, "still holds registration leaf(s): "+strings.Join(names, ", "), false)
+			block(worktreesDir, "still holds registration leaf(s): "+strings.Join(names, ", "), false, nil)
 		}
 	case os.IsNotExist(err):
 	default:
-		block(worktreesDir, "could not be inspected: "+err.Error(), true)
+		block(worktreesDir, "could not be inspected: "+err.Error(), true, err)
 	}
 	return blockers
 }
@@ -219,7 +225,8 @@ func headRegistrationBlocker(headPath string) (registrationMetadataBlocker, bool
 	default:
 		return registrationMetadataBlocker{path: headPath,
 			why:           "could not be inspected: " + err.Error(),
-			uninspectable: true}, true
+			uninspectable: true,
+			cause:         err}, true
 	}
 }
 
@@ -311,6 +318,16 @@ func registrationMetadataRemainsError(repoRoot string, blockers []registrationMe
 	fmt.Fprintf(&msg,
 		" and re-run `af reset`. If the repository is still in use, restore its metadata first. "+
 			"The recorded worktree, its registration and the session record are left in place")
+	// A deadline on one of the inspections is a stall, not an answer — chain it
+	// through worktreeProbeStall so the refusal carries
+	// ErrWorktreeRemovalTimedOut exactly as every other deadline-caused reset
+	// error does (#8183 S6).
+	for _, b := range blockers {
+		if errors.Is(b.cause, context.DeadlineExceeded) {
+			return fmt.Errorf("%w: %s: %w", ErrWorktreeStillRegistered,
+				msg.String(), worktreeProbeStall(b.cause))
+		}
+	}
 	return fmt.Errorf("%w: %s", ErrWorktreeStillRegistered, msg.String())
 }
 

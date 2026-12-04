@@ -13,11 +13,15 @@ package git
 // read or arbitrated are all the same "could not ask" — the fallback whose
 // whole authority is a string match can never run on an answer nobody got.
 // On the reset path an unanswered probe refuses the delete with
-// ErrWorktreeStillRegistered; on Cleanup it refuses the gate too, but which
-// failures latch the run unknown stays exactly as on master — only verdict
-// errors and the run.git deadline — so a killed or failed probe leaves the
-// directory while the record still drops (the #478 best-effort kill
-// contract).
+// ErrWorktreeStillRegistered; on Cleanup it refuses the gate too, and a gate
+// withheld on it withholds prune and branch -D as well — nothing else in the
+// run may destroy state the unanswered question covers (#8183 S7). Which
+// failures latch the run unknown is master's set — verdict errors and the
+// run.git deadline — plus, in registered-only mode, the withheld gate
+// itself, which master's string-authorized refusal already latched. So a
+// killed or failed probe leaves the directory, its registration and its
+// branch, while a default-mode run still drops the record (the #478
+// best-effort kill contract).
 //
 // git's own error exit is NOT an answer about THIS worktree's registration:
 // after a "validation failed" removal, a `list` that fails to produce a

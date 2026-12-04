@@ -2,11 +2,16 @@ package git
 
 import (
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // A relocation timeout latches on the GitWorktree even when a preservation
@@ -271,7 +276,7 @@ func TestCleanup_SignalKilledList_DoesNotDeleteTheDirectory(t *testing.T) {
 	t.Cleanup(func() { localGitTimeout = prev })
 
 	gw, wt := worktreeForCleanup(t)
-	state, _ := gw.Cleanup()
+	state, cleanupErr := gw.Cleanup()
 
 	if _, err := os.Stat(wt); err != nil {
 		t.Fatal("a signal-killed list produced no verdict — Cleanup must retain the directory " +
@@ -281,6 +286,13 @@ func TestCleanup_SignalKilledList_DoesNotDeleteTheDirectory(t *testing.T) {
 		t.Fatalf("a killed probe is outside master's latch set — it must not change the "+
 			"reported state or the kill is blocked forever: want CleanupSettled, got %v", state)
 	}
+	// S9: the refusal names the command that could not answer and the path it
+	// left in place — a bare "signal: killed" says neither.
+	require.Error(t, cleanupErr)
+	assert.Contains(t, cleanupErr.Error(), "worktree list --porcelain -z",
+		"the refusal must name the failed command, got %v", cleanupErr)
+	assert.Contains(t, cleanupErr.Error(), wt,
+		"the refusal must name the path left in place, got %v", cleanupErr)
 }
 
 // TestCleanup_UnstartedList_DoesNotDeleteTheDirectory pins the #8183 property
@@ -300,7 +312,7 @@ func TestCleanup_UnstartedList_DoesNotDeleteTheDirectory(t *testing.T) {
 	t.Cleanup(func() { localGitTimeout = prev })
 
 	gw, wt := worktreeForCleanup(t)
-	state, _ := gw.Cleanup()
+	state, cleanupErr := gw.Cleanup()
 
 	if _, err := os.Stat(wt); err != nil {
 		t.Fatal("a list that never started produced no verdict — Cleanup must retain the " +
@@ -310,4 +322,165 @@ func TestCleanup_UnstartedList_DoesNotDeleteTheDirectory(t *testing.T) {
 		t.Fatalf("an unstarted probe is outside master's latch set — it must not change the "+
 			"reported state or the kill is blocked forever: want CleanupSettled, got %v", state)
 	}
+	// S9: the refusal names the command that could not answer and the path it
+	// left in place — a bare "fork/exec …" says neither.
+	require.Error(t, cleanupErr)
+	assert.Contains(t, cleanupErr.Error(), "worktree list --porcelain -z",
+		"the refusal must name the failed command, got %v", cleanupErr)
+	assert.Contains(t, cleanupErr.Error(), wt,
+		"the refusal must name the path left in place, got %v", cleanupErr)
+}
+
+// A REAL Go start failure, not a shell exit: the git binary itself does not
+// exist, so exec.Cmd.Start returns a fork/exec error and no git process ever
+// runs — the fork-EAGAIN / binary-EACCES class end to end. Every git call
+// fails the same way (the remove's error is therefore not the gate's
+// "validation failed" string), so this pins the classification rather than
+// the gate: the probe produces no verdict, the directory is kept, and the
+// run reports master's settled-with-error.
+//
+// This cannot be red on master or the pre-fix head: the gate is never
+// involved because the remove's error is a spawn failure, not the string it
+// weighs. It exists because a shell `exec`-of-missing exit 127 and an
+// os.Start error are different error shapes — the classification must hold
+// for both.
+func TestCleanup_UnstartedGitBinary_DoesNotDeleteTheDirectory(t *testing.T) {
+	prev := localGitBinary
+	localGitBinary = filepath.Join(t.TempDir(), "definitely-not-git-8183")
+	t.Cleanup(func() { localGitBinary = prev })
+
+	gw, wt := worktreeForCleanup(t)
+	state, cleanupErr := gw.Cleanup()
+
+	if _, err := os.Stat(wt); err != nil {
+		t.Fatal("a git binary that never started produced no verdict — Cleanup must retain " +
+			"the directory (#8183)")
+	}
+	if state != CleanupSettled {
+		t.Fatalf("a spawn failure is outside master's latch set — it must not change the "+
+			"reported state: want CleanupSettled, got %v", state)
+	}
+	require.Error(t, cleanupErr, "the failures must surface, not vanish")
+	assert.Contains(t, cleanupErr.Error(), "fork/exec",
+		"the reported error must name what actually failed — the start failure, not a stall")
+}
+
+// =============================================================================
+// S7 — a gate withheld on an unanswered probe must withhold EVERY destructive
+// act in the run, not just the directory delete.
+//
+// When `git worktree remove -f` fails with the gate's "validation failed"
+// string and the registration probe cannot answer, nothing in the run may
+// destroy the worktree's state: no prune of its registration leaf, no
+// `branch -D` of its ref — destroying those while keeping the directory
+// leaves the files with nothing pointing at them, the exact orphaning this
+// PR exists to prevent. The reported state is never more settled than
+// master's for the same run: Unknown in registered-only mode (master reached
+// the latch through the string gate's authorized refusal at the
+// registered-only arm), settled-with-error in default mode (master reported
+// that, and the record drops — but the leaf and branch stay, so the files
+// and commits remain findable).
+// =============================================================================
+
+// REGISTERED-ONLY MODE (the archived kill, #3278): the remove stub deletes
+// the worktree's own .git pointer and answers "validation failed"; the
+// flag-gated `list` answers normally until the remove has run — the two
+// requireRegisteredBranchMatch probes before it must pass — then dies to
+// SIGKILL, so the registration probe produces no verdict.
+//
+// On master the string gate authorized, the registered-only refusal latched
+// unknown, and everything — directory, leaf, branch, record — was retained.
+// The pre-fix head withheld the delete but left the latch unarmed: prune and
+// branch -D ran, state reported Settled, and the unique commit left no ref.
+func TestCleanupRegisteredOnly_UnansweredProbeRetainsDirectoryLeafAndBranch(t *testing.T) {
+	sandboxHome(t)
+	repoRoot, worktreePath, branch := resetRepoWithWorktree(t, "s7-registered-only")
+
+	// A commit that lives ONLY on this branch: if the run deletes the branch,
+	// the commit is on no ref.
+	require.NoError(t, os.WriteFile(filepath.Join(worktreePath, "unique.txt"), []byte("unique work"), 0o644))
+	runGit(t, worktreePath, "add", "unique.txt")
+	runGit(t, worktreePath, "commit", "-m", "unique work")
+	uniqueCommit := strings.TrimSpace(runGitOut(t, repoRoot, "rev-parse", "refs/heads/"+branch))
+
+	flag := filepath.Join(t.TempDir(), "remove-ran")
+	stubGitAnswers(t, map[string]string{
+		// The remove half-deletes: the occupant's own .git goes, then git's
+		// refusal. After it, `list` can no longer answer.
+		"remove": fmt.Sprintf(`rm -f %q; touch %q; echo 'fatal: validation failed' >&2; exit 128`,
+			filepath.Join(worktreePath, ".git"), flag),
+		"list": fmt.Sprintf(`if [ -f %q ]; then kill -KILL $$; fi`, flag),
+	})
+	prev := localGitTimeout
+	localGitTimeout = 5 * time.Second
+	t.Cleanup(func() { localGitTimeout = prev })
+
+	gw, err := NewGitWorktreeFromStorage(repoRoot, worktreePath, "s7-ro", branch, "", false, true)
+	require.NoError(t, err)
+	state, _ := gw.CleanupRegisteredOnly()
+
+	assert.DirExists(t, worktreePath, "the withheld gate means the directory survives")
+	assert.DirExists(t, worktreeMetadataDir(repoRoot, worktreePath),
+		"the registration leaf must survive — the withheld gate withholds the prune too (#8183 S7)")
+	if out, verr := exec.Command("git", "-C", repoRoot, "rev-parse", "--verify",
+		"refs/heads/"+branch).CombinedOutput(); verr != nil {
+		t.Fatalf("the branch must survive — a withheld gate withholds branch -D too, "+
+			"or the workspace's unique commits lose their only ref (#8183 S7): %v\n%s", verr, out)
+	} else {
+		assert.Equal(t, uniqueCommit, strings.TrimSpace(string(out)),
+			"the branch must still point at the commit the worktree holds")
+	}
+	assert.Equal(t, CleanupStateUnknown, state,
+		"registered-only mode reports Unknown for a withheld gate — never more settled than master")
+}
+
+// DEFAULT MODE twin: same withheld gate, but Cleanup reports what master
+// reports — settled-with-error — while the directory, the registration leaf
+// and the branch all stay. The record drops (the #478 best-effort kill
+// contract), but files and commits stay findable through the live leaf and
+// ref. On the pre-fix head the directory survived while the leaf was pruned
+// and the branch deleted — the commits' only ref gone.
+func TestCleanup_UnansweredProbeRetainsRegistrationAndBranch(t *testing.T) {
+	sandboxHome(t)
+	repoRoot, worktreePath, branch := resetRepoWithWorktree(t, "s7-default")
+
+	require.NoError(t, os.WriteFile(filepath.Join(worktreePath, "unique.txt"), []byte("unique work"), 0o644))
+	runGit(t, worktreePath, "add", "unique.txt")
+	runGit(t, worktreePath, "commit", "-m", "unique work")
+	uniqueCommit := strings.TrimSpace(runGitOut(t, repoRoot, "rev-parse", "refs/heads/"+branch))
+
+	stubGitAnswers(t, map[string]string{
+		// The same half-delete the measured case used: the occupant's own
+		// .git goes (so git's "used by worktree" check cannot keep the branch
+		// alive by accident), then git's refusal.
+		"remove": fmt.Sprintf(`rm -f %q; echo 'fatal: validation failed' >&2; exit 128`,
+			filepath.Join(worktreePath, ".git")),
+		"list": `kill -KILL $$`,
+	})
+	prev := localGitTimeout
+	localGitTimeout = 5 * time.Second
+	t.Cleanup(func() { localGitTimeout = prev })
+
+	gw, err := NewGitWorktreeFromStorage(repoRoot, worktreePath, "s7-def", branch, "", false, true)
+	require.NoError(t, err)
+	state, cleanupErr := gw.Cleanup()
+
+	assert.DirExists(t, worktreePath, "the withheld gate means the directory survives")
+	assert.DirExists(t, worktreeMetadataDir(repoRoot, worktreePath),
+		"the registration leaf must survive — the withheld gate withholds the prune too (#8183 S7)")
+	if out, verr := exec.Command("git", "-C", repoRoot, "rev-parse", "--verify",
+		"refs/heads/"+branch).CombinedOutput(); verr != nil {
+		t.Fatalf("the branch must survive — a withheld gate withholds branch -D too, "+
+			"or the workspace's unique commits lose their only ref (#8183 S7): %v\n%s", verr, out)
+	} else {
+		assert.Equal(t, uniqueCommit, strings.TrimSpace(string(out)),
+			"the branch must still point at the commit the worktree holds")
+	}
+	assert.Equal(t, CleanupSettled, state,
+		"default mode reports master's settled-with-error for the same run")
+	require.Error(t, cleanupErr)
+	assert.Contains(t, cleanupErr.Error(), "worktree list",
+		"the refusal must name the command that could not answer (#8183 S9)")
+	assert.Contains(t, cleanupErr.Error(), worktreePath,
+		"the refusal must name the path it left in place (#8183 S9)")
 }

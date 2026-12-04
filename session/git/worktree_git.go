@@ -44,6 +44,13 @@ const gitWaitDelay = 2 * time.Second
 // A var (not a const) only so tests can shorten it; production never reassigns.
 var localGitTimeout = 60 * time.Second
 
+// localGitBinary is the argv-0 the local git runners exec — both
+// runGitCommandContextWithEnvironment and runBoundedWorktreeGit. A var (not a
+// const) only so a test can point it at a path that does not exist — the one
+// way to make os/exec's Cmd.Start itself fail, which no PATH stub can produce.
+// Production never reassigns it.
+var localGitBinary = "git"
+
 // SetLocalGitTimeoutForTest shortens localGitTimeout and returns a restore func,
 // so a test OUTSIDE this package can drive a tripped teardown deadline in
 // milliseconds instead of the production 60s. Package-internal tests assign the
@@ -196,7 +203,7 @@ func (g *GitWorktree) runGitCommandContextWithEnvironment(
 		path = filepath.Join(daemonLaunchCwd, path)
 	}
 	baseArgs := []string{"-C", path}
-	cmd := exec.CommandContext(ctx, "git", append(baseArgs, args...)...)
+	cmd := exec.CommandContext(ctx, localGitBinary, append(baseArgs, args...)...)
 	// Start git already cwd'd at `path` rather than inheriting the daemon's cwd.
 	// The daemon can be auto-started from a managed worktree and never chdirs, so
 	// without cmd.Dir the git child shows that inherited worktree as

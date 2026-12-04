@@ -200,8 +200,9 @@ func RemoveWorktreeDir(repoRoot, worktreePath string) (bool, error) {
 			// arbitration settled. git's own non-zero exit or signal kill, a
 			// command that never started, an unreadable listing, and a miss
 			// the arbitration could not prove are all "could not ask" — the
-			// same unknown the sibling Cleanup path now latches on EVERY
-			// failed probe (registered() in worktree_ops.go). A `list` that
+			// sibling Cleanup path refuses the same gate and withholds prune +
+			// branch -D on it (probeUnanswered in worktree_ops.go), latching
+			// the run only where master's latch set already did. A `list` that
 			// cannot produce a verdict after a "validation failed" removal is
 			// a state change between the two commands, never the corrupted
 			// repo #726 measures — a missing worktree .git lists with exit 0

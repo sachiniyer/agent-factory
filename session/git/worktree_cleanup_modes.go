@@ -48,6 +48,14 @@ func (g *GitWorktree) CleanupRegisteredOnly() (CleanupState, error) {
 // master reports for it — settled-with-error — so the record drops the way
 // #478's best-effort kill contract requires, and only the files are left.
 //
+// Withholding the directory is not enough on its own: when the remove carried
+// the gate's "validation failed" string and the probe produced no verdict,
+// probeUnanswered arms so nothing else in the run destroys the workspace's
+// state either — no prune of its registration leaf, no `branch -D` of its
+// ref (#8183 S7). In registered-only mode the call site then latches the run
+// unknown, exactly as master's string-authorized refusal did for the same
+// probe.
+//
 // It no longer needs its own timeout guard: the probe runs through r.git, so a
 // timed-out probe also marks the run unknown and r.removeDir refuses regardless
 // of what this returns. That is the point of the run — the safety no longer
@@ -57,7 +65,12 @@ func (r *cleanupRun) shouldRemoveWorktreeDir(removeErr error) bool {
 	if !ok {
 		// The probe produced no verdict — never let the string gate run on an
 		// answer nobody got, and never re-enter the unbounded delete on a
-		// filesystem that just stalled.
+		// filesystem that just stalled. When the remove's error IS the gate's
+		// own string, arm the run-wide withhold: prune and branch -D are the
+		// same destruction on metadata the unanswered question covers.
+		if strings.Contains(removeErr.Error(), "validation failed") {
+			r.probeUnanswered = true
+		}
 		return false
 	}
 	return mayDeleteWorktreeDir(registered, true, removeErr)

@@ -79,7 +79,7 @@ func runBoundedWorktreeGit(repoRoot string, combined bool, args ...string) ([]by
 	if !filepath.IsAbs(repoRoot) && daemonLaunchCwd != "" {
 		repoRoot = filepath.Join(daemonLaunchCwd, repoRoot)
 	}
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", repoRoot}, args...)...)
+	cmd := exec.CommandContext(ctx, localGitBinary, append([]string{"-C", repoRoot}, args...)...)
 	// Start git already cwd'd at repoRoot instead of inheriting the caller's cwd
 	// (the reset path is the daemon, whose cwd can be a managed worktree). See
 	// runGitCommandContextWithEnvironment for the inherited-cwd hazard the worktree

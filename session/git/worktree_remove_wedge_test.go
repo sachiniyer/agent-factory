@@ -492,11 +492,14 @@ func TestRemoveWorktreeDirUnarbitrableMissProbeRefusesTheFallback(t *testing.T) 
 // failed" lists with exit 0, and every shape whose list exits non-zero fails
 // remove WITHOUT the string. A `list` that cannot produce a verdict after
 // that removal is a state change between the two commands — unknown — so the
-// shared classification refuses it on the reset path and latches it on
-// Cleanup (TestCleanup_FailedRegistrationProbe_DoesNotDeleteTheDirectory),
-// retaining the record so nothing is orphaned. The corrupted-pointer case
-// #726 measures still deletes through the ANSWERED listing —
-// TestRemoveWorktreeDir_CorruptedPointerIsCleanedNotDeadEnded pins that.
+// shared classification refuses the delete on BOTH callers: reset refuses
+// with ErrWorktreeStillRegistered, and Cleanup withholds the directory AND
+// every later destructive act on the unanswered question while reporting
+// master's settled-with-error
+// (TestCleanup_FailedRegistrationProbe_DoesNotDeleteTheDirectory). The
+// corrupted-pointer case #726 measures still deletes through the ANSWERED
+// listing — TestRemoveWorktreeDir_CorruptedPointerIsCleanedNotDeadEnded pins
+// that.
 //
 // PRE-FIX BEHAVIOR THIS REPRODUCES: removed=true, the directory and its
 // uncommitted file are gone.
@@ -729,6 +732,14 @@ func TestRemoveWorktreeDirEnvBuildStatErrorRefusesTheFallback(t *testing.T) {
 		"the uninspectable .git leaves the registration unknown, so reset retains the record, got %v", err)
 	assert.False(t, errors.Is(err, ErrWorktreeRemovalTimedOut),
 		"an EIO is not a stall — the refusal must not blame a timeout it never saw, got %v", err)
+	// The pin rule itself (S8): the error must name the inspection that
+	// failed — "could not inspect" — and must NEVER read "not a git
+	// repository", which is the verdict a substitute GIT_DIR pin would have
+	// produced by running `list` against <repo> as if it were the git dir.
+	assert.Contains(t, err.Error(), "could not inspect",
+		"the refusal must name the failed inspection, got %v", err)
+	assert.NotContains(t, err.Error(), "not a git repository",
+		"no git command may run under a GIT_DIR pinned for an uninspected .git, got %v", err)
 	assert.DirExists(t, worktreePath, "the directory must survive a probe that never answered")
 	assert.FileExists(t, uncommittedFile, "the uncommitted working-tree file has no other copy and must survive")
 }
