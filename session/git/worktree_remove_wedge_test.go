@@ -1,6 +1,7 @@
 package git
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -319,4 +320,54 @@ func TestRemoveWorktreeDirStalledProbeWithValidationFailed(t *testing.T) {
 		"a stalled probe is not permission to delete git's own worktree directory")
 	assert.FileExists(t, committedFile, "the committed working-tree file must survive with the directory")
 	assert.FileExists(t, uncommittedFile, "the uncommitted working-tree file has no other copy and must survive")
+}
+
+// THE LISTING-MISS + STALLED ABSENCE PROOF, one layer beneath the probe-command
+// stall the test above pins. `git worktree list` COMPLETES here with a miss (the
+// recorded path is not a registered worktree of this repo), and the miss
+// arbitration then calls requireCompleteAbsenceProof — which stalls on the
+// metadata filesystem. distinguishListingMiss used to format that deadline with
+// %v, stringifying it into the message while dropping it from the error chain:
+// probeErr reached RemoveWorktreeDir's pre-gate guard (errors.Is(probeErr,
+// context.DeadlineExceeded)) as a wrapper errors.Is could not walk past, the
+// guard missed it, and the `validation failed` string gate in the remove error
+// authorized os.RemoveAll on a registration the proof never settled — the exact
+// data-loss path the PR's guard exists to close. Wrapping with %w (so the chain
+// walks back to context.DeadlineExceeded) is what makes the guard catch it.
+//
+// Deterministic by construction, not by timing: SetOperationBudget installs a
+// SPENT operation budget so BoundedFSOp returns context.DeadlineExceeded without
+// running the op — no real filesystem stall, no race with a fast fs. Only
+// requireCompleteAbsenceProof consults that budget on this path (the git listing
+// uses localGitTimeout; the pointer-shape probe is a plain os.Lstat), so the
+// listing still answers and the miss is arbitrated before the proof refuses as a
+// stall.
+//
+// PRE-FIX BEHAVIOR THIS REPRODUCES: errors.Is(err, context.DeadlineExceeded) is
+// false — the deadline was stringified, not chained — so the pre-gate guard
+// cannot refuse and the delete path is open.
+func TestListingMissThenStalledAbsenceProofKeepsDeadlineReachable(t *testing.T) {
+	sandboxHome(t)
+	repoRoot := createGitRepo(t)
+	runGit(t, repoRoot, "commit", "--allow-empty", "-m", "initial")
+
+	// A directory that is NOT a registered worktree of repoRoot, so the real
+	// `git worktree list --porcelain -z` COMPLETES with a miss against it, and
+	// carries no .git pointer, taking the errOccupantPointerGone arm into
+	// requireCompleteAbsenceProof (the exact path the review finding names).
+	worktreePath := filepath.Join(t.TempDir(), "af-absenceproof-wt")
+	require.NoError(t, os.MkdirAll(worktreePath, 0o755))
+
+	// Spent operation budget: every BoundedFSOp short-circuits as
+	// context.DeadlineExceeded immediately, standing in for a stalled metadata
+	// filesystem without a real stall.
+	clear := SetOperationBudget(time.Now().Add(-time.Hour))
+	t.Cleanup(clear)
+
+	_, err := worktreeRegisteredIn(repoRoot, worktreePath, true)
+	require.Error(t, err, "a stalled absence-proof must ERROR, never answer")
+	assert.True(t, errors.Is(err, context.DeadlineExceeded),
+		"a stalled absence-proof's deadline must stay reachable in the error chain so "+
+			"RemoveWorktreeDir's pre-gate guard (errors.Is(probeErr, context.DeadlineExceeded)) "+
+			"refuses the delete before the `validation failed` string fallback can authorize it, got %v", err)
 }

@@ -510,7 +510,7 @@ func distinguishListingMiss(porcelain, worktreePath, repoPath string, missAuthor
 		if err := requireCompleteAbsenceProof(porcelain, repoPath, worktreePath); err != nil {
 			return fmt.Errorf(
 				"git's worktree listing did not match the recorded spelling for %s and the admin leaf the "+
-					"occupant's .git names is gone, but the listing cannot be proven complete: %v — an entry's "+
+					"occupant's .git names is gone, but the listing cannot be proven complete: %w — an entry's "+
 					"absence proves deregistration only when every admin leaf under the positively identified "+
 					"root is accounted for in the listing, so the directory, the registration and the record are "+
 					"left in place. Inspect the named leaf — `git -C %s worktree repair` re-links a moved "+
@@ -543,7 +543,7 @@ func distinguishListingMiss(porcelain, worktreePath, repoPath string, missAuthor
 		if err := requireCompleteAbsenceProof(porcelain, repoPath, worktreePath); err != nil {
 			return fmt.Errorf(
 				"git's worktree listing did not match the recorded spelling for %s and the occupant carries no "+
-					".git pointer, but the listing cannot be proven complete: %v — an entry's absence proves "+
+					".git pointer, but the listing cannot be proven complete: %w — an entry's absence proves "+
 					"deregistration only when every admin leaf under the positively identified root is accounted "+
 					"for in the listing, so the directory, the registration and the record are left in place. "+
 					"Inspect the named leaf — `git -C %s worktree repair` re-links a moved registration, "+
