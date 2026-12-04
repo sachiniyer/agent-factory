@@ -31,15 +31,22 @@ func (g *GitWorktree) CleanupRegisteredOnly() (CleanupState, error) {
 // directory itself after `git worktree remove -f` returned removeErr. It is the
 // #802/#726 decision tree documented at the call site.
 //
-// It refuses on an UNKNOWN registration rather than falling back to the
-// string gate, so a probe that could not be asked is never read as "not ours"
-// (#1917 round 4). The unknown set is the ONE shared classification of #8183
-// (worktree_probe_verdict.go): the gate weighs only a `list` that ran to
-// completion with exit 0 and whose parse and arbitration settled — every other
-// probe outcome latches the run unknown in registered(), so a failed probe is
-// never an answered "not registered". After a "validation failed" removal a
-// `list` that cannot produce a verdict is a state change between the two
-// commands, never the corrupted repo #726 measures.
+// It refuses on a probe that produced no verdict rather than falling back to
+// the string gate, so a probe that could not be asked is never read as "not
+// ours" (#1917 round 4, and the ONE shared property of #8183 in
+// worktree_probe_verdict.go): after a "validation failed" removal the gate
+// weighs only a `list` that ran to completion with exit 0 and whose parse and
+// arbitration settled — a non-zero exit, a signal kill, a spawn failure, an
+// unreadable listing or an unarbitrable miss all produced no verdict, which
+// is a state change between the two commands, never the corrupted repo #726
+// measures.
+//
+// The refusal is scoped to the GATE: which outcomes latch the run unknown
+// stays exactly as on master (verdict errors and the run.git deadline latch,
+// nothing else — registered() in worktree_ops.go). A failed probe that is not
+// in master's latch set refuses the delete while the run still reports what
+// master reports for it — settled-with-error — so the record drops the way
+// #478's best-effort kill contract requires, and only the files are left.
 //
 // It no longer needs its own timeout guard: the probe runs through r.git, so a
 // timed-out probe also marks the run unknown and r.removeDir refuses regardless
@@ -48,11 +55,9 @@ func (g *GitWorktree) CleanupRegisteredOnly() (CleanupState, error) {
 func (r *cleanupRun) shouldRemoveWorktreeDir(removeErr error) bool {
 	registered, ok := r.registered()
 	if !ok {
-		// The probe produced no verdict — the shared property's unanswered set
-		// (every failed probe latches r.unknown in registered()). Never act on
-		// a verdict we could not obtain, and never re-enter the unbounded
-		// delete on a filesystem that just stalled. The run is already unknown,
-		// so the record is retained and a retry can finish.
+		// The probe produced no verdict — never let the string gate run on an
+		// answer nobody got, and never re-enter the unbounded delete on a
+		// filesystem that just stalled.
 		return false
 	}
 	return mayDeleteWorktreeDir(registered, true, removeErr)

@@ -10,10 +10,14 @@ package git
 // settled — the (bool, nil) verdicts verdictFromListing returns. EVERY other
 // probe outcome is unanswered: a deadline, git's own non-zero exit or a
 // signal kill, a command that never started, and a listing that could not be
-// read or arbitrated are all the same "could not ask" — they refuse before
-// the string gate on the reset path and latch unknown on Cleanup, so a
-// fallback whose whole authority is a string match can never run on an
-// answer nobody got.
+// read or arbitrated are all the same "could not ask" — the fallback whose
+// whole authority is a string match can never run on an answer nobody got.
+// On the reset path an unanswered probe refuses the delete with
+// ErrWorktreeStillRegistered; on Cleanup it refuses the gate too, but which
+// failures latch the run unknown stays exactly as on master — only verdict
+// errors and the run.git deadline — so a killed or failed probe leaves the
+// directory while the record still drops (the #478 best-effort kill
+// contract).
 //
 // git's own error exit is NOT an answer about THIS worktree's registration:
 // after a "validation failed" removal, a `list` that fails to produce a

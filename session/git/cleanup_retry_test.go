@@ -216,17 +216,18 @@ exit 0
 	}
 }
 
-// TestCleanup_FailedRegistrationProbe_DoesNotDeleteTheDirectory pins the #8183
-// property on the Cleanup caller: after a "validation failed" removal, a
-// `git worktree list` that cannot produce a verdict — here a non-zero exit,
-// the same class as a signal kill or a command that never started — is a
-// state change between the two commands, i.e. UNKNOWN, never the corrupted
-// repo #726 measures (a missing worktree .git lists with exit 0 and still
-// deletes through the answered listing —
-// TestRemoveWorktreeDir_CorruptedPointerIsCleanedNotDeadEnded pins that). The
-// failed probe latches the run unknown: the "validation failed" string gate
-// never runs, the directory survives, and the run reports Unknown so the
-// record is retained and nothing is orphaned.
+// TestCleanup_FailedRegistrationProbe_DoesNotDeleteTheDirectory pins the
+// #8183 property on the Cleanup caller, scoped to the gate: after a
+// "validation failed" removal, a `git worktree list` that cannot produce a
+// verdict — here a non-zero exit, the same class as a signal kill or a
+// command that never started — is a state change between the two commands,
+// never the corrupted repo #726 measures (a missing worktree .git lists with
+// exit 0 and still deletes through the answered listing —
+// TestRemoveWorktreeDir_CorruptedPointerIsCleanedNotDeadEnded pins that).
+// The string gate may not authorize the delete — the directory survives —
+// but the failure is not in master's latch set, so the run still reports what
+// master reports for it: settled-with-error, which is what #478's
+// best-effort kill contract needs — the record drops, only the files stay.
 func TestCleanup_FailedRegistrationProbe_DoesNotDeleteTheDirectory(t *testing.T) {
 	// Every git command fails, instantly. Nothing stalls.
 	bin := t.TempDir()
@@ -243,23 +244,23 @@ func TestCleanup_FailedRegistrationProbe_DoesNotDeleteTheDirectory(t *testing.T)
 	state, _ := gw.Cleanup()
 
 	if _, err := os.Stat(wt); err != nil {
-		t.Fatal("the registration probe could not answer, so the directory is still the " +
-			"operator's evidence of an unknown state — Cleanup must retain it (#8183)")
+		t.Fatal("the registration probe could not answer, so the string gate may not run — " +
+			"Cleanup must retain the directory even while the record drops (#8183)")
 	}
-	if state != CleanupStateUnknown {
-		t.Fatalf("a probe that could not answer is unknown, not settled — the record must be "+
-			"retained or the caller drops it and orphans the workspace: want CleanupStateUnknown, got %v", state)
+	if state != CleanupSettled {
+		t.Fatalf("a probe failure outside master's latch set must not change the reported "+
+			"state — master's settled-with-error is the #478 best-effort contract: want "+
+			"CleanupSettled, got %v", state)
 	}
 }
 
 // TestCleanup_SignalKilledList_DoesNotDeleteTheDirectory pins the #8183
 // property for a `git worktree list` that dies to a signal mid-run: it ran,
-// and produced no verdict, so it is unanswered. Before this change Cleanup
-// returned (false, false) WITHOUT latching r.unknown, the "validation failed"
-// string gate then ran and deleted the directory — and the run still
-// reported Settled, so the caller dropped the record over a checkout nobody
-// probed. Now every failed probe latches, so the gate never runs and the
-// record is retained.
+// and produced no verdict, so it is unanswered and the "validation failed"
+// string gate may not authorize the delete — the directory survives. A
+// signal kill is not in master's latch set, so the run still reports
+// settled-with-error: the record drops the way #478's best-effort kill
+// contract requires, and only the files are left.
 func TestCleanup_SignalKilledList_DoesNotDeleteTheDirectory(t *testing.T) {
 	stubGitAnswers(t, map[string]string{
 		"remove": `echo 'fatal: validation failed' >&2; exit 128`,
@@ -274,11 +275,11 @@ func TestCleanup_SignalKilledList_DoesNotDeleteTheDirectory(t *testing.T) {
 
 	if _, err := os.Stat(wt); err != nil {
 		t.Fatal("a signal-killed list produced no verdict — Cleanup must retain the directory " +
-			"as the operator's evidence of an unknown state (#8183)")
+			"even while the record drops (#8183)")
 	}
-	if state != CleanupStateUnknown {
-		t.Fatalf("a killed probe is unknown, not settled — the record must be retained or the "+
-			"caller drops it and orphans the workspace: want CleanupStateUnknown, got %v", state)
+	if state != CleanupSettled {
+		t.Fatalf("a killed probe is outside master's latch set — it must not change the "+
+			"reported state or the kill is blocked forever: want CleanupSettled, got %v", state)
 	}
 }
 
@@ -286,9 +287,9 @@ func TestCleanup_SignalKilledList_DoesNotDeleteTheDirectory(t *testing.T) {
 // for a `git worktree list` that never started — the fork-EAGAIN /
 // binary-EACCES class, faked here by the shell's exec of a binary that does
 // not exist: no listing process ever ran, so nothing about the registration
-// was asked. The old code let the "validation failed" gate delete the
-// directory and still reported Settled; now the failed probe latches the run
-// unknown, the gate never runs, and the record is retained.
+// was asked and the "validation failed" gate may not authorize the delete —
+// the directory survives. A spawn failure is not in master's latch set, so
+// the run still reports settled-with-error and the record drops (#478).
 func TestCleanup_UnstartedList_DoesNotDeleteTheDirectory(t *testing.T) {
 	stubGitAnswers(t, map[string]string{
 		"remove": `echo 'fatal: validation failed' >&2; exit 128`,
@@ -303,10 +304,10 @@ func TestCleanup_UnstartedList_DoesNotDeleteTheDirectory(t *testing.T) {
 
 	if _, err := os.Stat(wt); err != nil {
 		t.Fatal("a list that never started produced no verdict — Cleanup must retain the " +
-			"directory as the operator's evidence of an unknown state (#8183)")
+			"directory even while the record drops (#8183)")
 	}
-	if state != CleanupStateUnknown {
-		t.Fatalf("an unstarted probe is unknown, not settled — the record must be retained or "+
-			"the caller drops it and orphans the workspace: want CleanupStateUnknown, got %v", state)
+	if state != CleanupSettled {
+		t.Fatalf("an unstarted probe is outside master's latch set — it must not change the "+
+			"reported state or the kill is blocked forever: want CleanupSettled, got %v", state)
 	}
 }
