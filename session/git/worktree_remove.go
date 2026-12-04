@@ -193,11 +193,24 @@ func RemoveWorktreeDir(repoRoot, worktreePath string) (bool, error) {
 			if probeErr != nil && (errors.Is(probeErr, ErrWorktreeRemovalTimedOut) || errors.Is(probeErr, context.DeadlineExceeded)) {
 				return false, worktreeStalledError(worktreePath, worktreeProbeStall(probeErr))
 			}
+			// A probe that produced no verdict is not "not registered" either:
+			// an unreadable listing, or a listing-miss arbitration that could
+			// not prove deregistration, is the same unknown the sibling Cleanup
+			// path latches r.unknown on (registered() in worktree_ops.go). The
+			// classification is the shared one — registrationProbeUnanswered —
+			// so the `validation failed` string fallback can never run on an
+			// answer nobody got on EITHER caller (#8183). The list command's
+			// own non-zero exit is deliberately NOT refused here: git answering
+			// with an error is an answer about the repository — the #719/#726
+			// case the string gate exists to weigh — and Cleanup handles that
+			// shape identically
+			// (TestCleanup_CorruptRepoWithUnreadableRegistration_StillDeletesTheDirectory).
+			if probeErr != nil && registrationProbeUnanswered(probeErr) {
+				return false, worktreeOwnershipUnknownError(worktreePath, probeErr, err)
+			}
 			if !mayDeleteWorktreeDir(registered, probeErr == nil, err) {
 				if probeErr != nil {
-					// Do not name a lock we never confirmed: the probe is what failed.
-					return false, fmt.Errorf("%w: could not determine whether git still owns worktree %s, so it was left in place: %w (git worktree remove: %v)",
-						ErrWorktreeStillRegistered, worktreePath, probeErr, err)
+					return false, worktreeOwnershipUnknownError(worktreePath, probeErr, err)
 				}
 				return false, worktreeStillRegisteredError(repoRoot, worktreePath, err)
 			}
@@ -254,8 +267,12 @@ func RemoveWorktreeDir(repoRoot, worktreePath string) (bool, error) {
 	// than let the caller drop the record on an answer we never got.
 	registered, probeErr := worktreeRegisteredIn(repoRoot, worktreePath, false)
 	if probeErr != nil {
+		// A deadline inside the verify — a stalled listing, or a bounded
+		// absence-proof that hit its bound — must carry
+		// ErrWorktreeRemovalTimedOut exactly like a stalled remove does, so
+		// every deadline-caused reset error classifies the same (#8183).
 		return removed, fmt.Errorf("%w: could not verify that worktree %s was deregistered: %w",
-			ErrWorktreeStillRegistered, worktreePath, probeErr)
+			ErrWorktreeStillRegistered, worktreePath, worktreeProbeStall(probeErr))
 	}
 	if registered {
 		return removed, worktreeStillRegisteredError(repoRoot, worktreePath, nil)
@@ -385,17 +402,7 @@ func worktreeRegisteredIn(repoRoot, worktreePath string, missAuthorizesDelete bo
 	if err != nil {
 		return false, err
 	}
-	listed, parseErr := worktreeListed(string(out), worktreePath)
-	if parseErr != nil {
-		return false, parseErr
-	}
-	if listed {
-		return true, nil
-	}
-	if missErr := distinguishListingMiss(string(out), worktreePath, repoRoot, missAuthorizesDelete); missErr != nil {
-		return false, missErr
-	}
-	return false, nil
+	return verdictFromListing(string(out), worktreePath, repoRoot, missAuthorizesDelete)
 }
 
 // distinguishListingMiss returns nil when a worktreeListed miss is a GENUINE
@@ -620,6 +627,17 @@ func worktreeStillRegisteredError(repoRoot, worktreePath string, cause error) er
 		return fmt.Errorf("%w: %s (git worktree remove: %w)", ErrWorktreeStillRegistered, msg, cause)
 	}
 	return fmt.Errorf("%w: %s", ErrWorktreeStillRegistered, msg)
+}
+
+// worktreeOwnershipUnknownError is the refusal the reset reports when the
+// registration probe produced no answer the ownership gate may weigh — the
+// listing could not be read, the miss could not be arbitrated, or the list
+// command's own error answer survived the gate. It names the probe's failure,
+// never a lock nobody confirmed, and wraps ErrWorktreeStillRegistered so
+// reset retains the session record.
+func worktreeOwnershipUnknownError(worktreePath string, probeErr, removeErr error) error {
+	return fmt.Errorf("%w: could not determine whether git still owns worktree %s, so it was left in place: %w (git worktree remove: %v)",
+		ErrWorktreeStillRegistered, worktreePath, probeErr, removeErr)
 }
 
 // mayDeleteWorktreeDir is the #802/#726 ownership rule: after a failed

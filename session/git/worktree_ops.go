@@ -598,40 +598,33 @@ func (r *cleanupRun) prune() {
 // listing entry (#802) authorizes the removal fallback as before. Without this,
 // a fabricated negative authorized unbounded os.RemoveAll of a live worktree git
 // still owned.
+//
+// The listing's own verdict comes from verdictFromListing — the ONE
+// classification shared with the reset's worktreeRegisteredIn (#8183): every
+// error it returns is a probe that produced no verdict (an unreadable listing,
+// or a miss the arbitration could not prove), tagged probeUnanswered so
+// registrationProbeUnanswered — the predicate both callers share — names
+// exactly this latch's set: these errors plus the deadline run.git latches.
 func (r *cleanupRun) registered() (yes bool, ok bool) {
 	output, err := r.git("worktree", "list", "--porcelain", "-z")
 	if err != nil {
 		return false, false
 	}
-	listed, parseErr := worktreeListed(output, r.g.worktreePath)
-	if parseErr != nil {
-		// An unreadable listing is an UNKNOWN registration, not an absent one
-		// (#3423). Latching r.unknown is what makes shouldRemoveWorktreeDir refuse
-		// outright instead of falling through to the "validation failed" string
-		// gate — the same move requireRegisteredBranchMatch already makes when its
-		// sibling parser cannot read an entry (#3278 review). A resolution error
-		// the old ResolveForCompare swallowed (#7286/#7295) surfaces here now too:
-		// worktreeListed returns it instead of a guessed lexical miss.
+	listed, verdictErr := verdictFromListing(output, r.g.worktreePath, r.g.repoPath, true)
+	if verdictErr != nil {
+		// A listing the parse or the miss-arbitration could not settle is an
+		// UNKNOWN registration, not an absent one (#3423). Latching r.unknown is
+		// what makes shouldRemoveWorktreeDir refuse outright instead of falling
+		// through to the "validation failed" string gate — the same move
+		// requireRegisteredBranchMatch already makes when its sibling parser
+		// cannot read an entry (#3278 review). A resolution error the old
+		// ResolveForCompare swallowed (#7286/#7295) surfaces here now too:
+		// verdictFromListing returns it instead of a guessed lexical miss.
 		r.unknown = true
-		r.errs = append(r.errs, fmt.Errorf(
-			"cannot read the worktree listing for %s: %w", r.g.worktreePath, parseErr))
+		r.errs = append(r.errs, verdictErr)
 		return false, false
 	}
-	if listed {
-		return true, true
-	}
-	// Listing miss: distinguish a genuine deregistration (#802) from a fabricated
-	// negative caused by a symlinked-ancestor retarget or an asymmetric
-	// resolution failure. distinguishListingMiss runs the occupant's frozen
-	// backpointer proof and returns nil only for a genuine deregistration; any
-	// other outcome latches r.unknown so the directory, the prunable
-	// registration, the branch and the session record all survive.
-	if missErr := distinguishListingMiss(output, r.g.worktreePath, r.g.repoPath, true); missErr != nil {
-		r.unknown = true
-		r.errs = append(r.errs, missErr)
-		return false, false
-	}
-	return false, true
+	return listed, true
 }
 
 // state derives the run's outcome. Settled ONLY if nothing tripped a deadline.

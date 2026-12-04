@@ -3,9 +3,11 @@ package git
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -370,4 +372,254 @@ func TestListingMissThenStalledAbsenceProofKeepsDeadlineReachable(t *testing.T) 
 		"a stalled absence-proof's deadline must stay reachable in the error chain so "+
 			"RemoveWorktreeDir's pre-gate guard (errors.Is(probeErr, context.DeadlineExceeded)) "+
 			"refuses the delete before the `validation failed` string fallback can authorize it, got %v", err)
+}
+
+// =============================================================================
+// #8183 — an UNANSWERED probe is not "not registered" on the reset path either.
+//
+// The pre-gate guard above catches only deadlines. The rest of the unknown set
+// the sibling Cleanup latches on — a listing that cannot be parsed, and a miss
+// the arbitration cannot prove — used to fall THROUGH to the `validation
+// failed` string gate and authorize os.RemoveAll on a registration nobody
+// determined. These tests put each unanswered shape through RemoveWorktreeDir
+// end to end, with `worktree remove` faked to emit the #726 "validation failed"
+// string, so the ONLY thing between the worktree and os.RemoveAll is the
+// classification this PR adds.
+// =============================================================================
+
+// stubGitAnswers puts a `git` earlier on PATH that answers the named ARGUMENT
+// (matched against every argv element, the way stallGitOn matches "list") with
+// the given shell snippet and delegates everything else to the real git.
+//
+// Unlike stallGitOn it composes answers per subcommand — the reset's probe
+// cases need `remove` to emit "validation failed" AND `list` to answer in a
+// chosen shape in the same run.
+func stubGitAnswers(t *testing.T, actions map[string]string) {
+	t.Helper()
+	real, err := findRealGit()
+	require.NoError(t, err)
+	dir := t.TempDir()
+	var sb strings.Builder
+	sb.WriteString("#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n")
+	for arg, action := range actions {
+		fmt.Fprintf(&sb, "    %q) %s ;;\n", arg, action)
+	}
+	sb.WriteString("  esac\ndone\nexec " + real + " \"$@\"\n")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "git"), []byte(sb.String()), 0o755))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// THE UNREADABLE LISTING. `worktree remove` answers "validation failed" and
+// the `worktree list` probe answers with output that is not a porcelain
+// listing at all — output a truncated or corrupted `worktree list` produces,
+// which requireCompleteWorktreeListing refuses to read as a set of records.
+// On master the parse error reaches the gate as probeAnswered=false and the
+// string fallback deletes the still-registered checkout.
+//
+// PRE-FIX BEHAVIOR THIS REPRODUCES: removed=true, the directory and its
+// uncommitted file are gone.
+func TestRemoveWorktreeDirUnreadableListingProbeRefusesTheFallback(t *testing.T) {
+	sandboxHome(t)
+	repoRoot, worktreePath, _ := resetRepoWithWorktree(t, "probe-garbage")
+	uncommittedFile := filepath.Join(worktreePath, "uncommitted.txt")
+	require.NoError(t, os.WriteFile(uncommittedFile, []byte("uncommitted work"), 0o644))
+
+	stubGitAnswers(t, map[string]string{
+		"remove": `echo 'fatal: validation failed' >&2; exit 128`,
+		// Not a porcelain listing: no `worktree ` anchor, no NUL terminator.
+		"list": `echo 'this is not a worktree listing'; exit 0`,
+	})
+
+	removed, err := RemoveWorktreeDir(repoRoot, worktreePath)
+
+	assert.False(t, removed, "a probe that could not be read must not authorize os.RemoveAll")
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrWorktreeStillRegistered),
+		"an unreadable listing leaves the registration UNKNOWN, so reset must retain the record, got %v", err)
+	assert.False(t, errors.Is(err, ErrWorktreeRemovalTimedOut),
+		"a parse failure is not a stall — the refusal must not blame a timeout it never saw, got %v", err)
+	assert.DirExists(t, worktreePath, "the directory must survive a probe that never answered")
+	assert.FileExists(t, uncommittedFile, "the uncommitted working-tree file has no other copy and must survive")
+}
+
+// THE UNPROVABLE MISS. The `worktree list` probe COMPLETES — it just does not
+// name the recorded path — while the occupant at that path still binds
+// bidirectionally to its live registration: the symlinked-ancestor retarget
+// shape distinguishListingMiss exists to refuse. On master the arbitration's
+// refusal reached the gate as probeAnswered=false and the string fallback
+// deleted the still-registered checkout anyway.
+//
+// The stub answers `list` with a well-formed listing that names only the repo's
+// main worktree — parseable, complete, and missing the registered path — so
+// the arbitration runs on the REAL occupant's .git and admin leaf (both
+// genuine, set up by resetRepoWithWorktree) and reports the retarget-refusal
+// unknown.
+//
+// PRE-FIX BEHAVIOR THIS REPRODUCES: removed=true, the registered worktree's
+// directory and uncommitted file are gone while git still owns the path.
+func TestRemoveWorktreeDirUnarbitrableMissProbeRefusesTheFallback(t *testing.T) {
+	sandboxHome(t)
+	repoRoot, worktreePath, _ := resetRepoWithWorktree(t, "probe-miss")
+	uncommittedFile := filepath.Join(worktreePath, "uncommitted.txt")
+	require.NoError(t, os.WriteFile(uncommittedFile, []byte("uncommitted work"), 0o644))
+
+	stubGitAnswers(t, map[string]string{
+		"remove": `echo 'fatal: validation failed' >&2; exit 128`,
+		// A COMPLETE porcelain listing that omits the worktree: entry anchor
+		// present, \x00\x00 terminator present, only the main worktree named.
+		"list": fmt.Sprintf(`printf 'worktree %s\0HEAD deadbeef\0\0' %q; exit 0`, repoRoot, repoRoot),
+	})
+
+	removed, err := RemoveWorktreeDir(repoRoot, worktreePath)
+
+	assert.False(t, removed, "a miss the arbitration cannot prove must not authorize os.RemoveAll")
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrWorktreeStillRegistered),
+		"an unarbitrable miss leaves the registration UNKNOWN, so reset must retain the record, got %v", err)
+	assert.False(t, errors.Is(err, ErrWorktreeRemovalTimedOut),
+		"an arbitration refusal is not a stall — the refusal must not blame a timeout it never saw, got %v", err)
+	assert.DirExists(t, worktreePath, "the directory must survive a probe that never answered")
+	assert.FileExists(t, uncommittedFile, "the uncommitted working-tree file has no other copy and must survive")
+	assert.DirExists(t, worktreeMetadataDir(repoRoot, worktreePath),
+		"the live registration leaf must survive too — nothing may be pruned on an answer nobody got")
+}
+
+// A PROBE THAT ERRORS IS DIFFERENT FROM A PROBE THAT CANNOT BE ASKED. The
+// `worktree list` command exits non-zero with git's own error — an ANSWER
+// about the repository, the #719/#726 corrupted-repo case the string gate
+// exists to weigh — so the shared classification does not refuse it, and the
+// "validation failed" fallback still deletes exactly as Cleanup's pinned
+// behavior (TestCleanup_CorruptRepoWithUnreadableRegistration_StillDeletesTheDirectory)
+// requires on the sibling path. The stub fails `list` once — the pre-remove
+// probe — then lets the post-remove verify reach the real git so the flow
+// ends settled.
+//
+// This pins the deliberate choice for BOTH callers: an erroring list command
+// stays on the gate, for the same reason a real corrupted-pointer removal
+// must still be recoverable when git's registry cannot be read at all.
+func TestRemoveWorktreeDirErrorAnsweredListStillReachesTheGate(t *testing.T) {
+	sandboxHome(t)
+	repoRoot, worktreePath, _ := resetRepoWithWorktree(t, "probe-err")
+
+	flag := filepath.Join(t.TempDir(), "listed-once")
+	stubGitAnswers(t, map[string]string{
+		"remove": `echo 'fatal: validation failed' >&2; exit 128`,
+		"list":   fmt.Sprintf(`if [ ! -f %q ]; then touch %q; echo 'fatal: boom' >&2; exit 128; fi`, flag, flag),
+	})
+
+	removed, err := RemoveWorktreeDir(repoRoot, worktreePath)
+
+	require.NoError(t, err,
+		"a list command git ANSWERED with an error stays on the ownership gate — the "+
+			"error answer is the #719/#726 case the `validation failed` fallback exists to weigh")
+	assert.True(t, removed)
+	assert.NoDirExists(t, worktreePath,
+		"the corrupted-pointer fallback still deletes the directory git's remove could not")
+}
+
+// THE STAT DEADLINE THAT USED TO READ AS AN ANSWER (#8183 defect 2). The
+// probe's environment build stats <repo>/.git through BoundedStat; on a
+// deadline worktreeGitEnvironment used to swallow it into a GIT_DIR=<repo>
+// pin, so `git worktree list` then failed FAST with "not a git repository" —
+// an answered error the gate weighed, and with "validation failed" in the
+// remove error it deleted a registered checkout. The fix returns the deadline
+// instead of pinning, so the probe ERRORS with a deadline and the pre-gate
+// stall arm refuses.
+//
+// On master the stat error is pinned only for the probe's env build by
+// construction — the stub `remove` answers "validation failed" no matter what
+// its environment says, while `list` delegates to the REAL git, which then
+// fails "not a git repository" under the pin — exactly the fast-failure-as-
+// answer the defect describes.
+//
+// PRE-FIX BEHAVIOR THIS REPRODUCES: removed=true, the directory is deleted.
+func TestRemoveWorktreeDirEnvBuildDeadlineRefusesTheFallback(t *testing.T) {
+	sandboxHome(t)
+	repoRoot, worktreePath, _ := resetRepoWithWorktree(t, "env-deadline")
+	uncommittedFile := filepath.Join(worktreePath, "uncommitted.txt")
+	require.NoError(t, os.WriteFile(uncommittedFile, []byte("uncommitted work"), 0o644))
+
+	statErrorAt(t, filepath.Join(repoRoot, ".git"), context.DeadlineExceeded)
+	stubGitAnswers(t, map[string]string{
+		"remove": `echo 'fatal: validation failed' >&2; exit 128`,
+	})
+
+	removed, err := RemoveWorktreeDir(repoRoot, worktreePath)
+
+	assert.False(t, removed, "a deadline the env build swallows must not authorize os.RemoveAll")
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrWorktreeStillRegistered),
+		"the deadline leaves the registration unknown, so reset retains the record, got %v", err)
+	assert.True(t, errors.Is(err, ErrWorktreeRemovalTimedOut),
+		"and it must surface as a deadline — never a pinned fast failure that reads as an answer, got %v", err)
+	assert.DirExists(t, worktreePath, "the directory must survive a probe that never answered")
+	assert.FileExists(t, uncommittedFile, "the uncommitted working-tree file has no other copy and must survive")
+}
+
+// THE LEAF-GONE ARM, PINNED END TO END. distinguishListingMiss's
+// errRegistrationLeafGone arm wraps its absence-proof deadline with %w, and
+// this test drives that arm through RemoveWorktreeDir itself — the directory
+// the occupant's .git names is deleted, so git lists the worktree no longer,
+// and the spent operation budget makes the completeness proof's BoundedFSOp
+// return context.DeadlineExceeded. The reset must refuse with
+// ErrWorktreeRemovalTimedOut in the chain, the directory in place.
+func TestRemoveWorktreeDirLeafGoneProofDeadlineKeepsTheSentinel(t *testing.T) {
+	sandboxHome(t)
+	repoRoot, worktreePath, _ := resetRepoWithWorktree(t, "leaf-gone")
+	uncommittedFile := filepath.Join(worktreePath, "uncommitted.txt")
+	require.NoError(t, os.WriteFile(uncommittedFile, []byte("uncommitted work"), 0o644))
+
+	// Delete the admin leaf the occupant's .git names: git then lists the
+	// worktree no longer (a genuine miss) while the occupant still names a
+	// leaf that is gone — the errRegistrationLeafGone arm.
+	require.NoError(t, os.RemoveAll(worktreeMetadataDir(repoRoot, worktreePath)))
+
+	// Spent operation budget: the completeness proof's BoundedFSOp returns
+	// context.DeadlineExceeded immediately — a stalled metadata filesystem
+	// with no real stall.
+	clear := SetOperationBudget(time.Now().Add(-time.Hour))
+	t.Cleanup(clear)
+
+	removed, err := RemoveWorktreeDir(repoRoot, worktreePath)
+
+	assert.False(t, removed, "a deadline inside the miss arbitration must not authorize os.RemoveAll")
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrWorktreeStillRegistered), "reset must retain the record, got %v", err)
+	assert.True(t, errors.Is(err, ErrWorktreeRemovalTimedOut),
+		"the leaf-gone arm's %w must keep the deadline reachable all the way out, got %v", err)
+	assert.True(t, errors.Is(err, context.DeadlineExceeded), "and the raw deadline too, got %v", err)
+	assert.DirExists(t, worktreePath, "the directory must survive a probe that never answered")
+	assert.FileExists(t, uncommittedFile, "the uncommitted working-tree file has no other copy and must survive")
+}
+
+// THE POST-REMOVE VERIFY'S OWN DEADLINE (#8183 defect 4). The real
+// `git worktree remove` succeeds — the directory and its registration leaf
+// are gone — and then the verification probe's absence proof hits its bound.
+// Before this fix that probe error returned unwrapped: DeadlineExceeded was in
+// the chain but ErrWorktreeRemovalTimedOut was not, so a verify-time stall
+// classified differently from an identical remove-time stall. Every
+// deadline-caused reset error must carry the one sentinel.
+//
+// PRE-FIX BEHAVIOR THIS REPRODUCES: errors.Is(err, ErrWorktreeRemovalTimedOut)
+// is false.
+func TestRemoveWorktreeDirVerifyDeadlineKeepsTheSentinel(t *testing.T) {
+	sandboxHome(t)
+	repoRoot, worktreePath, _ := resetRepoWithWorktree(t, "verify-stall")
+
+	// Spent operation budget: the verify probe's requireCompleteAbsenceProof
+	// short-circuits as context.DeadlineExceeded — the post-remove miss is
+	// real (the worktree is gone) but its deregistration proof cannot run.
+	clear := SetOperationBudget(time.Now().Add(-time.Hour))
+	t.Cleanup(clear)
+
+	removed, err := RemoveWorktreeDir(repoRoot, worktreePath)
+
+	assert.True(t, removed, "git's own remove succeeded — the directory is gone")
+	require.Error(t, err, "a verify that could not run must still be reported")
+	assert.True(t, errors.Is(err, ErrWorktreeStillRegistered),
+		"the verify could not prove deregistration, so reset retains the record, got %v", err)
+	assert.True(t, errors.Is(err, ErrWorktreeRemovalTimedOut),
+		"a verify-time deadline carries the same sentinel a remove-time deadline does, got %v", err)
+	assert.True(t, errors.Is(err, context.DeadlineExceeded), "and the raw deadline too, got %v", err)
+	assert.NoDirExists(t, worktreePath, "the remove itself is unaffected — only the verdict is unknown")
 }

@@ -110,7 +110,11 @@ func runBoundedWorktreeGit(repoRoot string, combined bool, args ...string) ([]by
 	// (e.g. German "Validierung fehlgeschlagen ..."), the gate's match silently
 	// fails, and the #726 corrupted-.git-pointer deletion allowance is disabled —
 	// stranding both the session record and the worktree directory (#2531).
-	cmd.Env = worktreeGitEnvironment(repoRoot)
+	env, envErr := worktreeGitEnvironment(repoRoot)
+	if envErr != nil {
+		return nil, envErr
+	}
+	cmd.Env = env
 	// Own process group, so the deadline tears down git AND anything it spawned.
 	// exec.CommandContext's default Cancel SIGKILLs only the direct child, which on
 	// a stalled unlink leaves the work still running against the dead mount.
@@ -162,14 +166,26 @@ func runBoundedWorktreeGit(repoRoot string, combined bool, args ...string) ([]by
 // answers for itself under the pin; a de-git'd root fails "not a git
 // repository" everywhere downstream. A failed stat that is not ENOENT pins
 // too: an uninspectable anchor is not a license to discover a different repo.
-func worktreeGitEnvironment(repoRoot string) []string {
+//
+// The ONE failure the pin must not swallow is the stat's own DEADLINE
+// (#8183): a .git stat that hit its bound is unknown, not "no .git". Pinning
+// GIT_DIR to a repo the mount cannot answer for turns the next command's fast
+// "not a git repository" exit into what a registration probe reads as an
+// ANSWER — authorizing the ownership gate on a checkout the probe never saw.
+// The deadline is returned instead, carrying ErrWorktreeRemovalTimedOut so it
+// classifies exactly like a stalled command on every caller.
+func worktreeGitEnvironment(repoRoot string) ([]string, error) {
 	env := append(repositoryPathEnvironment(os.Environ()), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
 	if _, err := BoundedStat(filepath.Join(repoRoot, ".git")); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("%w: could not inspect %s before running git: %w",
+				ErrWorktreeRemovalTimedOut, filepath.Join(repoRoot, ".git"), err)
+		}
 		if abs, absErr := filepath.Abs(repoRoot); absErr == nil {
 			env = append(env, "GIT_DIR="+abs)
 		}
 	}
-	return env
+	return env, nil
 }
 
 // waitAbandonGrace is how long past the command's own deadline af waits for the
