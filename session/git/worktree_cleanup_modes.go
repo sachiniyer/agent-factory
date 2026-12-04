@@ -44,9 +44,10 @@ func (g *GitWorktree) CleanupRegisteredOnly() (CleanupState, error) {
 // The refusal is scoped to the GATE: which outcomes latch the run unknown
 // stays exactly as on master (verdict errors and the run.git deadline latch,
 // nothing else — registered() in worktree_ops.go). A failed probe that is not
-// in master's latch set refuses the delete while the run still reports what
-// master reports for it — settled-with-error — so the record drops the way
-// #478's best-effort kill contract requires, and only the files are left.
+// in master's latch set refuses the delete while the run still reports the
+// state master reports — Settled (master's stub-row run even returned a nil
+// error: it deleted silently) — so the record drops the way #478's
+// best-effort kill contract requires, and only the files are left.
 //
 // Withholding the directory is not enough on its own: when the remove carried
 // the gate's "validation failed" string and the probe produced no verdict,
@@ -74,6 +75,70 @@ func (r *cleanupRun) shouldRemoveWorktreeDir(removeErr error) bool {
 		return false
 	}
 	return mayDeleteWorktreeDir(registered, true, removeErr)
+}
+
+// registered reports whether git still lists the worktree. The bool is only
+// meaningful when ok is true; a timed-out probe reports ok=false AND marks the run
+// unknown via run.git, so no caller can mistake "could not ask" for "not there".
+//
+// A listing miss is NOT a settled "not registered": the comparison resolves the
+// record's stored spelling through symlinks at cleanup time while git froze the
+// registration spelling at `worktree add` time, and a symlinked-ancestor retarget
+// can make the two spellings resolve differently even though `git worktree list`
+// still lists the worktree (now prunable). distinguishListingMiss arbitrates the
+// miss via the occupant's frozen backpointer: a binding or binding-to-this-origin
+// mismatch (the retarget case) latches r.unknown so prune, branch -D and
+// removeDir all refuse — preserving the directory, the registration, the branch
+// and the session record — while an absent admin leaf with no same-basename
+// listing entry (#802) authorizes the removal fallback as before. Without this,
+// a fabricated negative authorized unbounded os.RemoveAll of a live worktree git
+// still owned.
+//
+// The listing's own verdict comes from verdictFromListing — the ONE
+// classification shared with the reset's worktreeRegisteredIn (#8183): the
+// ownership gate weighs only a `list` that ran to completion with exit 0 and
+// whose parse and arbitration settled, so a failed probe may never reach the
+// "validation failed" string gate — shouldRemoveWorktreeDir refuses it on
+// !ok. The latch set in this function stays exactly as on master: only the
+// verdict errors below latch r.unknown. The command's own failure — a
+// non-zero exit, a signal kill, or a spawn failure — does NOT latch here:
+// it keeps the gate from authorizing while the run still reports the Settled
+// state master reports for the same failure, so the record drops (the
+// #478 best-effort kill contract) and only the files are left. The one
+// addition to master's set lives at the cleanup() call site, not here: in
+// registered-only mode a gate WITHHELD on an unanswered probe latches the
+// run unknown, exactly as master's string-authorized refusal did for the
+// same probe (#8183 S7).
+func (r *cleanupRun) registered() (yes bool, ok bool) {
+	output, err := r.git("worktree", "list", "--porcelain", "-z")
+	if err != nil {
+		// Record the failure so a withheld-gate refusal can name the command
+		// and the path it left in place (#8183 S9) — a bare "signal: killed"
+		// or "fork/exec …" says nothing about which act failed. The command's
+		// own failure stays OUTSIDE master's latch set on purpose.
+		r.probeErr = fmt.Errorf(
+			"the registration probe `git worktree list --porcelain -z` for %s could not answer: %w",
+			r.g.worktreePath, err)
+		return false, false
+	}
+	listed, verdictErr := verdictFromListing(output, r.g.worktreePath, r.g.repoPath, true)
+	if verdictErr != nil {
+		// A listing the parse or the miss-arbitration could not settle is an
+		// UNKNOWN registration, not an absent one (#3423). Latching r.unknown is
+		// what makes shouldRemoveWorktreeDir refuse outright instead of falling
+		// through to the "validation failed" string gate — the same move
+		// requireRegisteredBranchMatch already makes when its sibling parser
+		// cannot read an entry (#3278 review). A resolution error the old
+		// ResolveForCompare swallowed (#7286/#7295) surfaces here now too:
+		// verdictFromListing returns it instead of a guessed lexical miss.
+		r.probeErr = fmt.Errorf(
+			"the registration probe `git worktree list --porcelain -z` for %s could not answer: %w",
+			r.g.worktreePath, verdictErr)
+		r.unknown = true
+		r.errs = append(r.errs, verdictErr)
+		return false, false
+	}
+	return listed, true
 }
 
 // requireRegisteredBranchMatch proves the registered worktree at the recorded

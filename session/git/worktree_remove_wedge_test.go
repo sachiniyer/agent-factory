@@ -495,7 +495,7 @@ func TestRemoveWorktreeDirUnarbitrableMissProbeRefusesTheFallback(t *testing.T) 
 // shared classification refuses the delete on BOTH callers: reset refuses
 // with ErrWorktreeStillRegistered, and Cleanup withholds the directory AND
 // every later destructive act on the unanswered question while reporting
-// master's settled-with-error
+// master's Settled state
 // (TestCleanup_FailedRegistrationProbe_DoesNotDeleteTheDirectory). The
 // corrupted-pointer case #726 measures still deletes through the ANSWERED
 // listing — TestRemoveWorktreeDir_CorruptedPointerIsCleanedNotDeadEnded pins

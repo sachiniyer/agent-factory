@@ -230,8 +230,8 @@ exit 0
 // exit 0 and still deletes through the answered listing —
 // TestRemoveWorktreeDir_CorruptedPointerIsCleanedNotDeadEnded pins that).
 // The string gate may not authorize the delete — the directory survives —
-// but the failure is not in master's latch set, so the run still reports what
-// master reports for it: settled-with-error, which is what #478's
+// but the failure is not in master's latch set, so the run still reports the
+// state master reports: Settled, which is what #478's
 // best-effort kill contract needs — the record drops, only the files stay.
 func TestCleanup_FailedRegistrationProbe_DoesNotDeleteTheDirectory(t *testing.T) {
 	// Every git command fails, instantly. Nothing stalls.
@@ -254,7 +254,7 @@ func TestCleanup_FailedRegistrationProbe_DoesNotDeleteTheDirectory(t *testing.T)
 	}
 	if state != CleanupSettled {
 		t.Fatalf("a probe failure outside master's latch set must not change the reported "+
-			"state — master's settled-with-error is the #478 best-effort contract: want "+
+			"state — master's Settled state is the #478 best-effort contract: want "+
 			"CleanupSettled, got %v", state)
 	}
 }
@@ -264,7 +264,7 @@ func TestCleanup_FailedRegistrationProbe_DoesNotDeleteTheDirectory(t *testing.T)
 // and produced no verdict, so it is unanswered and the "validation failed"
 // string gate may not authorize the delete — the directory survives. A
 // signal kill is not in master's latch set, so the run still reports
-// settled-with-error: the record drops the way #478's best-effort kill
+// master's Settled state: the record drops the way #478's best-effort kill
 // contract requires, and only the files are left.
 func TestCleanup_SignalKilledList_DoesNotDeleteTheDirectory(t *testing.T) {
 	stubGitAnswers(t, map[string]string{
@@ -301,7 +301,7 @@ func TestCleanup_SignalKilledList_DoesNotDeleteTheDirectory(t *testing.T) {
 // not exist: no listing process ever ran, so nothing about the registration
 // was asked and the "validation failed" gate may not authorize the delete —
 // the directory survives. A spawn failure is not in master's latch set, so
-// the run still reports settled-with-error and the record drops (#478).
+// the run still reports master's Settled state and the record drops (#478).
 func TestCleanup_UnstartedList_DoesNotDeleteTheDirectory(t *testing.T) {
 	stubGitAnswers(t, map[string]string{
 		"remove": `echo 'fatal: validation failed' >&2; exit 128`,
@@ -337,7 +337,7 @@ func TestCleanup_UnstartedList_DoesNotDeleteTheDirectory(t *testing.T) {
 // fails the same way (the remove's error is therefore not the gate's
 // "validation failed" string), so this pins the classification rather than
 // the gate: the probe produces no verdict, the directory is kept, and the
-// run reports master's settled-with-error.
+// run reports master's Settled state.
 //
 // This cannot be red on master or the pre-fix head: the gate is never
 // involved because the remove's error is a spawn failure, not the string it
@@ -374,11 +374,11 @@ func TestCleanup_UnstartedGitBinary_DoesNotDeleteTheDirectory(t *testing.T) {
 // destroy the worktree's state: no prune of its registration leaf, no
 // `branch -D` of its ref — destroying those while keeping the directory
 // leaves the files with nothing pointing at them, the exact orphaning this
-// PR exists to prevent. The reported state is never more settled than
-// master's for the same run: Unknown in registered-only mode (master reached
-// the latch through the string gate's authorized refusal at the
-// registered-only arm), settled-with-error in default mode (master reported
-// that, and the record drops — but the leaf and branch stay, so the files
+// PR exists to prevent. The reported state keeps parity with master for the
+// same run: Unknown in registered-only mode (master reached the latch
+// through the string gate's authorized refusal at the
+// registered-only arm), Settled in default mode (master's state for the same
+// run, and the record drops — but the leaf and branch stay, so the files
 // and commits remain findable).
 // =============================================================================
 
@@ -431,11 +431,11 @@ func TestCleanupRegisteredOnly_UnansweredProbeRetainsDirectoryLeafAndBranch(t *t
 			"the branch must still point at the commit the worktree holds")
 	}
 	assert.Equal(t, CleanupStateUnknown, state,
-		"registered-only mode reports Unknown for a withheld gate — never more settled than master")
+		"registered-only mode reports Unknown for a withheld gate — state parity with master")
 }
 
-// DEFAULT MODE twin: same withheld gate, but Cleanup reports what master
-// reports — settled-with-error — while the directory, the registration leaf
+// DEFAULT MODE twin: same withheld gate, but Cleanup reports the state
+// master reports — Settled — while the directory, the registration leaf
 // and the branch all stay. The record drops (the #478 best-effort kill
 // contract), but files and commits stay findable through the live leaf and
 // ref. On the pre-fix head the directory survived while the leaf was pruned
@@ -477,10 +477,38 @@ func TestCleanup_UnansweredProbeRetainsRegistrationAndBranch(t *testing.T) {
 			"the branch must still point at the commit the worktree holds")
 	}
 	assert.Equal(t, CleanupSettled, state,
-		"default mode reports master's settled-with-error for the same run")
+		"default mode reports master's Settled state for the same run")
 	require.Error(t, cleanupErr)
 	assert.Contains(t, cleanupErr.Error(), "worktree list",
 		"the refusal must name the command that could not answer (#8183 S9)")
 	assert.Contains(t, cleanupErr.Error(), worktreePath,
 		"the refusal must name the path it left in place (#8183 S9)")
+}
+
+// S10: a withhold must never suppress a latch master's run would set. The
+// workspace stall latch lands DURING the registration probe — `list` sleeps,
+// and markCleanupStalled fires while it runs — so by the time the withheld
+// prune is reached, master's stall arm would have latched the run unknown.
+// The withheld step must still mark it: the withhold only ADDS refusals.
+// On the pre-fix head the withhold arm returned before the stall arm was
+// consulted, so the run reported Settled where master reports Unknown.
+func TestCleanup_StallDuringUnansweredProbe_StillReportsUnknown(t *testing.T) {
+	stubGitAnswers(t, map[string]string{
+		"remove": `echo 'fatal: validation failed' >&2; exit 128`,
+		// The probe takes a beat so the workspace stall lands mid-run, after
+		// the "validation failed" removal and before the withheld prune.
+		"list": `sleep 1; echo 'fatal: listing failed' >&2; exit 128`,
+	})
+	prev := localGitTimeout
+	localGitTimeout = 5 * time.Second
+	t.Cleanup(func() { localGitTimeout = prev })
+
+	gw, wt := worktreeForCleanup(t)
+	time.AfterFunc(300*time.Millisecond, func() { gw.markCleanupStalled() })
+	state, _ := gw.Cleanup()
+
+	assert.DirExists(t, wt, "the withheld gate means the directory survives")
+	assert.Equal(t, CleanupStateUnknown, state,
+		"a workspace stall marked mid-run still latches — master's stall arm reported "+
+			"Unknown for this exact run, so this run must too (#8183 S10)")
 }

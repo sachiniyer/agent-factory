@@ -399,7 +399,12 @@ func worktreeRegisteredIn(repoRoot, worktreePath string, missAuthorizesDelete bo
 	// every caller checks it before trusting the boolean.
 	out, err := runBoundedWorktreeGit(repoRoot, false, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
-		return false, err
+		// Name the command and the path in the failure itself: a bare
+		// "signal: killed" or "fork/exec …" carried into a refusal says
+		// nothing about which act failed (#8183 S12).
+		return false, fmt.Errorf(
+			"the probe `git worktree list --porcelain -z` for %s could not answer: %w",
+			worktreePath, err)
 	}
 	return verdictFromListing(string(out), worktreePath, repoRoot, missAuthorizesDelete)
 }

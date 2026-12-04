@@ -544,12 +544,18 @@ func (r *cleanupRun) destructive(what string, args ...string) (string, error) {
 	// not just the os.RemoveAll it gated: pruning the leaf or deleting the
 	// branch of a directory this run keeps orphans its files and unique
 	// commits — the same failure the deadline arm below describes (#8183 S7).
-	// Unlike the deadline arm this does NOT mark the run: in default mode a
-	// probe the command itself failed is outside master's latch set, and the
-	// run reports the same settled-with-error master reports.
+	// The withhold only ADDS refusals; it never suppresses a latch master's
+	// run would set — a workspace stall marked mid-run, or a deadline this
+	// run already recorded, still marks the outcome unknown (#8183 S10).
+	// Without that mark a default-mode run reports master's Settled state:
+	// the record drops per the #478 best-effort kill contract while the
+	// directory, registration and branch all stay.
 	if r.probeUnanswered {
-		err := fmt.Errorf("%w: refusing to %s — %w; the registration and the branch are left in place",
-			errRefusedDestructive, what, r.probeErr)
+		if r.unknown || r.g.cleanupHasStalled() {
+			r.unknown = true
+		}
+		err := fmt.Errorf("%w: refusing to %s — %w; the directory, the registration and the branch are left in place",
+			errRefusedUnansweredProbe, what, r.probeErr)
 		r.errs = append(r.errs, err)
 		return "", err
 	}
@@ -562,16 +568,29 @@ func (r *cleanupRun) destructive(what string, args ...string) (string, error) {
 	return r.git(args...)
 }
 
-// errRefusedDestructive marks an act this run DECLINED — because the
-// workspace's state is unknown, or because the "validation failed" gate was
-// withheld on an unanswered probe (#8183 S7) — as opposed to one that RAN and
-// failed.
+// errRefusedDestructive marks an act this run DECLINED because the
+// workspace's state is unknown — as opposed to one that RAN and failed.
 //
 // Callers must tell them apart. destructive() has already recorded a refusal, so
 // re-reporting it duplicates; but a command that ran and TIMED OUT sets r.unknown
 // itself, and suppressing that on an "is the run unknown?" test would swallow the
 // very deadline the caller needs to see. That mistake is easy and was made here.
 var errRefusedDestructive = errors.New("refused: the workspace's state is unknown")
+
+// errRefusedUnansweredProbe marks an act this run DECLINED because the
+// "validation failed" gate was withheld on a registration probe that produced
+// no verdict (#8183 S7). It is deliberately NOT errRefusedDestructive: a
+// default-mode run still reports master's Settled state, so its refusal must
+// not claim "the workspace's state is unknown" (#8183 S12).
+var errRefusedUnansweredProbe = errors.New("withheld: the registration probe produced no verdict")
+
+// refusedByRun reports whether err is a refusal this run already recorded —
+// the stall refusal or the withheld-gate refusal — so the caller must not
+// re-report it. The rule is the same for both sentinels: a command that RAN
+// and failed (or timed out, marking the run itself) is the caller's to see.
+func refusedByRun(err error) bool {
+	return errors.Is(err, errRefusedDestructive) || errors.Is(err, errRefusedUnansweredProbe)
+}
 
 // removeDir is the choke point for the one destructive act Cleanup performs
 // directly. It REFUSES while the run is unknown: whatever stalled git (a hung
@@ -586,10 +605,16 @@ func (r *cleanupRun) removeDir(path string) {
 	// back into the unbounded delete on the second attempt (#1917 round 6).
 	// Unreachable through shouldRemoveWorktreeDir — it is the arm that
 	// withholds this delete — but a future call must not slip the unbounded
-	// RemoveAll past the same unanswered question (#8183 S7). No latch: the
-	// unanswered probe alone is not an unknown outcome in default mode.
+	// RemoveAll past the same unanswered question (#8183 S7).
 	if r.probeUnanswered {
-		r.errs = append(r.errs, fmt.Errorf("refusing to delete worktree directory %s — %w", path, r.probeErr))
+		// The withhold only adds refusals; it never suppresses a latch
+		// master's run would set (#8183 S10).
+		if r.unknown || r.g.cleanupHasStalled() {
+			r.unknown = true
+		}
+		r.errs = append(r.errs, fmt.Errorf(
+			"%w: refusing to delete worktree directory %s — %w; the directory, the registration and the branch are left in place",
+			errRefusedUnansweredProbe, path, r.probeErr))
 		return
 	}
 	if r.unknown || r.g.cleanupHasStalled() {
@@ -613,74 +638,10 @@ func (r *cleanupRun) prune() {
 	if _, err := r.destructive("prune worktree metadata", "worktree", "prune"); err != nil {
 		// Same rule as branch -D: a refusal recorded itself, a real failure is the
 		// caller's to see.
-		if !errors.Is(err, errRefusedDestructive) {
+		if !refusedByRun(err) {
 			r.errs = append(r.errs, fmt.Errorf("failed to prune worktrees: %w", err))
 		}
 	}
-}
-
-// registered reports whether git still lists the worktree. The bool is only
-// meaningful when ok is true; a timed-out probe reports ok=false AND marks the run
-// unknown via run.git, so no caller can mistake "could not ask" for "not there".
-//
-// A listing miss is NOT a settled "not registered": the comparison resolves the
-// record's stored spelling through symlinks at cleanup time while git froze the
-// registration spelling at `worktree add` time, and a symlinked-ancestor retarget
-// can make the two spellings resolve differently even though `git worktree list`
-// still lists the worktree (now prunable). distinguishListingMiss arbitrates the
-// miss via the occupant's frozen backpointer: a binding or binding-to-this-origin
-// mismatch (the retarget case) latches r.unknown so prune, branch -D and
-// removeDir all refuse — preserving the directory, the registration, the branch
-// and the session record — while an absent admin leaf with no same-basename
-// listing entry (#802) authorizes the removal fallback as before. Without this,
-// a fabricated negative authorized unbounded os.RemoveAll of a live worktree git
-// still owned.
-//
-// The listing's own verdict comes from verdictFromListing — the ONE
-// classification shared with the reset's worktreeRegisteredIn (#8183): the
-// ownership gate weighs only a `list` that ran to completion with exit 0 and
-// whose parse and arbitration settled, so a failed probe may never reach the
-// "validation failed" string gate — shouldRemoveWorktreeDir refuses it on
-// !ok. The latch set in this function stays exactly as on master: only the
-// verdict errors below latch r.unknown. The command's own failure — a
-// non-zero exit, a signal kill, or a spawn failure — does NOT latch here:
-// it keeps the gate from authorizing while the run still reports what master
-// reports for the same failure, settled-with-error, so the record drops (the
-// #478 best-effort kill contract) and only the files are left. The one
-// addition to master's set lives at the cleanup() call site, not here: in
-// registered-only mode a gate WITHHELD on an unanswered probe latches the
-// run unknown, exactly as master's string-authorized refusal did for the
-// same probe (#8183 S7).
-func (r *cleanupRun) registered() (yes bool, ok bool) {
-	output, err := r.git("worktree", "list", "--porcelain", "-z")
-	if err != nil {
-		// Record the failure so a withheld-gate refusal can name the command
-		// and the path it left in place (#8183 S9) — a bare "signal: killed"
-		// or "fork/exec …" says nothing about which act failed. The command's
-		// own failure stays OUTSIDE master's latch set on purpose.
-		r.probeErr = fmt.Errorf(
-			"the registration probe `git worktree list --porcelain -z` for %s could not answer: %w",
-			r.g.worktreePath, err)
-		return false, false
-	}
-	listed, verdictErr := verdictFromListing(output, r.g.worktreePath, r.g.repoPath, true)
-	if verdictErr != nil {
-		// A listing the parse or the miss-arbitration could not settle is an
-		// UNKNOWN registration, not an absent one (#3423). Latching r.unknown is
-		// what makes shouldRemoveWorktreeDir refuse outright instead of falling
-		// through to the "validation failed" string gate — the same move
-		// requireRegisteredBranchMatch already makes when its sibling parser
-		// cannot read an entry (#3278 review). A resolution error the old
-		// ResolveForCompare swallowed (#7286/#7295) surfaces here now too:
-		// verdictFromListing returns it instead of a guessed lexical miss.
-		r.probeErr = fmt.Errorf(
-			"the registration probe `git worktree list --porcelain -z` for %s could not answer: %w",
-			r.g.worktreePath, verdictErr)
-		r.unknown = true
-		r.errs = append(r.errs, verdictErr)
-		return false, false
-	}
-	return listed, true
 }
 
 // state derives the run's outcome. Settled ONLY if nothing tripped a deadline.
@@ -861,7 +822,7 @@ func (g *GitWorktree) cleanup(allowUnregisteredRemoval bool) (state CleanupState
 		if _, err := r.destructive(
 			"remove worktree directory "+g.worktreePath,
 			"worktree", "remove", "-f", g.worktreePath,
-		); err != nil && !errors.Is(err, errRefusedDestructive) {
+		); err != nil && !refusedByRun(err) {
 			log.ErrorLog.Printf("failed to remove worktree %s: %v", g.worktreePath, err)
 			// A failed `git worktree remove -f` may still have released the
 			// registration. Decide whether the directory is ours to delete
@@ -908,8 +869,9 @@ func (g *GitWorktree) cleanup(allowUnregisteredRemoval bool) (state CleanupState
 				// withheld on an unanswered probe: on master the string gate
 				// authorized and the registered-only refusal above latched
 				// unknown, so the same run must report Unknown here too —
-				// never more settled than master (#8183 S7). The probe arm in
-				// destructive() has already withheld prune and branch -D.
+				// state parity with master for the same probe (#8183 S7).
+				// The probe arm in destructive() has already withheld prune
+				// and branch -D.
 				if r.probeUnanswered && !allowUnregisteredRemoval {
 					r.unknown = true
 					r.errs = append(r.errs, fmt.Errorf(
@@ -942,7 +904,7 @@ func (g *GitWorktree) cleanup(allowUnregisteredRemoval bool) (state CleanupState
 			// deadline, which the caller must still see — and "branch not found" is
 			// success (#478). Testing r.unknown here instead would swallow the branch
 			// delete's own timeout, since that timeout is what set it.
-			if !errors.Is(err, errRefusedDestructive) && !strings.Contains(err.Error(), "not found") {
+			if !refusedByRun(err) && !strings.Contains(err.Error(), "not found") {
 				r.errs = append(r.errs, fmt.Errorf("failed to remove branch %s: %w", g.branchName, err))
 			}
 		}
