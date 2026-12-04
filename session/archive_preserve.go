@@ -55,6 +55,31 @@ func (i *Instance) ArchivedWorkspace() *ArchivedWorkspaceData {
 	return cloneArchivedWorkspace(i.archivedWorkspace)
 }
 
+// ReconcileArchivedWorkspace mirrors the daemon's authoritative record of where
+// an archived off-box session's work lives onto an existing client projection.
+// FromInstanceData applies it on cold start / project switch; the in-place
+// snapshot reconcile (app/sync_update.go) calls this for a row that settles to
+// Archived while the client is already open — the path FromInstanceData never
+// runs — so the kill confirmation can re-derive the W8.5 "archived without
+// pushing" warning for a row archived by ANOTHER client mid-dialog (#5571 W8.5).
+// nil clears a stale record, matching the daemon's own clear on push/restore.
+func (i *Instance) ReconcileArchivedWorkspace(w *ArchivedWorkspaceData) bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if sameArchivedWorkspace(i.archivedWorkspace, w) {
+		return false
+	}
+	i.archivedWorkspace = cloneArchivedWorkspace(w)
+	return true
+}
+
+func sameArchivedWorkspace(a, b *ArchivedWorkspaceData) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
 // preservedSessionDir is the host session directory af recorded for this
 // session's runtime, or "" when the backend keeps no such directory (docker and
 // hook have nothing af can leave in place and reattach).

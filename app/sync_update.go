@@ -70,6 +70,21 @@ func (m *home) updateInstanceFromSnapshot(inst *session.Instance, d session.Inst
 		_ = inst.Transition(session.ObserveLiveness(lv))
 		changed = true
 	}
+	// Mirror the daemon's record of where an archived off-box session's
+	// preserved workspace lives — the axis the liveness write above does NOT
+	// carry. FromInstanceData applies it on cold start / project switch; this
+	// in-place path is the ONLY leg a row already open in the running client
+	// takes when ANOTHER client archives it (a live→Archived settle mid-dialog),
+	// so without this mirror the kill confirmation can never re-derive the W8.5
+	// "archived without pushing" warning even on a fresh press (#5571 W8.5).
+	// Applied only while the row is settled Archived: a non-archived row owns no
+	// preserved workspace, and the Archived→live restore rebuilds the row
+	// (reconcileSnapshot) so FromInstanceData re-applies the cleared field there.
+	if lv == session.LiveArchived {
+		if inst.ReconcileArchivedWorkspace(d.ArchivedWorkspace) {
+			changed = true
+		}
+	}
 	// The agent's attention request is the same class of projection-only axis
 	// (#5461): it appears on `attention --self` and clears on the daemon's own
 	// rules while liveness stays Ready/Running, so an already-open rail must
