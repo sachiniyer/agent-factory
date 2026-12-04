@@ -200,3 +200,78 @@ func TestRestoreSessionThroughDaemon_EnsurePhaseTimeout_NoFalseRestore(t *testin
 		t.Fatalf("ensure-phase timeout must not read as an uncertain mutation outcome: %q", err.Error())
 	}
 }
+
+// TestArchiveSessionThroughDaemon_NeverSentDeadline_NoFalseArchive is the never-sent
+// twin of the ensure-phase contract above. When the archive ctx expires BEFORE the
+// transport obtains a connection — a remote HTTPS endpoint that accepts TCP but
+// stalls during its unbounded TLS handshake — roundTrip returns a
+// TransportError{NotSent: true} wrapping context.DeadlineExceeded. No request byte
+// reached the daemon, so there is no in-flight archive to "still finish in the
+// background": this must route to the same definitive "no archive was started"
+// branch as the admission deadline, not the post-send errDaemonUnresponsive rewrap.
+// Without the apiclient.IsTransportErrorNotSent check the context.DeadlineExceeded
+// rewrap would label it unresponsive and say "may still finish" for a request that
+// provably never left the process, contradicting the handler, which classifies a
+// NotSent failure as definitive.
+func TestArchiveSessionThroughDaemon_NeverSentDeadline_NoFalseArchive(t *testing.T) {
+	origWith := withDaemonHTTPMutation
+	t.Cleanup(func() { withDaemonHTTPMutation = origWith })
+	// The shape roundTrip produces when the ctx expires before GotConn fires: a
+	// TransportError whose Err carries context.DeadlineExceeded, flagged NotSent.
+	withDaemonHTTPMutation = func(fn func(*apiclient.Client) error) error {
+		return &apiclient.TransportError{Err: context.DeadlineExceeded, NotSent: true}
+	}
+
+	_, _, err := archiveSessionThroughDaemon(daemon.ArchiveSessionRequest{ID: "x", Title: "x", RepoID: "r"})
+	if err == nil {
+		t.Fatal("want an error when the archive never reached the daemon, got nil")
+	}
+	// A never-sent request must not read as a post-send timeout.
+	if errors.Is(err, errDaemonUnresponsive) {
+		t.Fatalf("never-sent deadline must not wrap errDaemonUnresponsive (no request reached the daemon): %q", err.Error())
+	}
+	if strings.Contains(err.Error(), "may still finish") {
+		t.Fatalf("never-sent deadline must not claim the archive may still finish (no request was sent): %q", err.Error())
+	}
+	if !apiclient.IsTransportErrorNotSent(err) {
+		t.Fatalf("never-sent deadline must keep its NotSent classification in the chain: %q", err.Error())
+	}
+	if !strings.Contains(err.Error(), "no archive was started") {
+		t.Fatalf("error must say no archive was started for a never-sent request: %q", err.Error())
+	}
+	// A never-sent request is definitive, not an uncertain outcome — the daemon
+	// provably did not act.
+	if mutationOutcomeUnknown(err) {
+		t.Fatalf("never-sent deadline must not read as an uncertain mutation outcome (no request was sent): %q", err.Error())
+	}
+}
+
+// TestRestoreSessionThroughDaemon_NeverSentDeadline_NoFalseRestore is the restore
+// twin of the never-sent contract above.
+func TestRestoreSessionThroughDaemon_NeverSentDeadline_NoFalseRestore(t *testing.T) {
+	origWith := withDaemonHTTPMutation
+	t.Cleanup(func() { withDaemonHTTPMutation = origWith })
+	withDaemonHTTPMutation = func(fn func(*apiclient.Client) error) error {
+		return &apiclient.TransportError{Err: context.DeadlineExceeded, NotSent: true}
+	}
+
+	_, err := restoreSessionThroughDaemon(daemon.RestoreSessionRequest{ID: "x", Title: "x", RepoID: "r"})
+	if err == nil {
+		t.Fatal("want an error when the restore never reached the daemon, got nil")
+	}
+	if errors.Is(err, errDaemonUnresponsive) {
+		t.Fatalf("never-sent deadline must not wrap errDaemonUnresponsive (no request reached the daemon): %q", err.Error())
+	}
+	if strings.Contains(err.Error(), "may still finish") {
+		t.Fatalf("never-sent deadline must not claim the restore may still finish (no request was sent): %q", err.Error())
+	}
+	if !apiclient.IsTransportErrorNotSent(err) {
+		t.Fatalf("never-sent deadline must keep its NotSent classification in the chain: %q", err.Error())
+	}
+	if !strings.Contains(err.Error(), "no restore was started") {
+		t.Fatalf("error must say no restore was started for a never-sent request: %q", err.Error())
+	}
+	if mutationOutcomeUnknown(err) {
+		t.Fatalf("never-sent deadline must not read as an uncertain mutation outcome: %q", err.Error())
+	}
+}

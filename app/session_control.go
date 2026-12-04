@@ -361,18 +361,25 @@ var killSessionThroughDaemon = func(request daemon.KillSessionRequest) error {
 // unbounded read strands the row in `archiving` indefinitely and leaves the TUI as
 // the only recovery path.
 //
-// Generous on purpose, like killRPCTimeout: an archive tears down tmux and moves a
-// worktree, so seconds are normal and only a genuinely stuck daemon reaches a
-// minute. A var, not a const, so the regression test can shorten it and assert the
-// bound actually fires rather than waiting a real minute.
-var archiveRPCTimeout = 60 * time.Second
+// The bound must EXCEED the daemon-side archive's own push budget
+// (session.AgentArchiveCallTimeout, 3m) plus the operation-lock wait (opLockTimeout,
+// 30s) the archive takes in front of it. The in-sandbox push is context-free, so a
+// deadline that fires first reports a healthy large-tree/slow-link archive — still
+// progressing server-side — as a wedge, recreating the premature-caller-timeout
+// behavior AgentArchiveCallTimeout was raised to prevent (daemon/sandbox_preserve.go
+// makes the same argument for ordering sandboxPushTimeout above it). Sized at
+// AgentArchiveCallTimeout + 1m so the daemon's legitimate push + op-lock completes
+// before this fires, while a genuinely stuck daemon is still caught in minutes
+// rather than hanging forever. A var, not a const, so the regression test can
+// shorten it and assert the bound actually fires rather than waiting the real span.
+var archiveRPCTimeout = session.AgentArchiveCallTimeout + time.Minute
 
 // restoreRPCTimeout bounds the restore round-trip for the same reason as
 // archiveRPCTimeout: handleRestore raises an optimistic OpRestoring whose
 // completion handler (instanceRestoredMsg) is the only clearer while the RPC hangs,
 // so a wedged daemon would strand the row in `restoring` forever. A var for the
 // same test reason as archiveRPCTimeout.
-var restoreRPCTimeout = 60 * time.Second
+var restoreRPCTimeout = session.AgentArchiveCallTimeout + 90*time.Second
 
 // archiveSessionThroughDaemon / restoreSessionThroughDaemon route archive and
 // restore verbs through the daemon (the single writer). Package vars so the app
@@ -392,7 +399,16 @@ var restoreRPCTimeout = 60 * time.Second
 // have done it". An ensure-phase admission deadline (daemon.ErrAdmissionDeadline) is
 // recognized FIRST: the request was never dispatched, so mutationMayHaveLanded
 // excludes it as definitive and the handler reports the row retained rather than
-// uncertain — the same honest "not reachable / not started" rewrap kill uses.
+// uncertain — the same honest "not reachable / not started" rewrap kill uses. A
+// never-sent transport deadline (apiclient.IsTransportErrorNotSent — the ctx
+// expired BEFORE the transport obtained a connection, e.g. a remote HTTPS endpoint
+// accepting TCP then stalling mid-TLS-handshake, so roundTrip returns a
+// TransportError{NotSent: true} wrapping context.DeadlineExceeded) is recognized
+// alongside it for the same reason: no request byte reached the daemon, so there is
+// no in-flight operation to "still finish in the background", and the handler
+// already classifies a NotSent failure as definitive (mutationOutcomeUnknown keys
+// off NotSent), so routing it through the DeadlineExceeded rewrap would print
+// "may still finish" for a request that provably never left the process.
 var archiveSessionThroughDaemon = func(request daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, error) {
 	var path string
 	var workspace *session.ArchivedWorkspaceData
@@ -403,7 +419,7 @@ var archiveSessionThroughDaemon = func(request daemon.ArchiveSessionRequest) (st
 		path, workspace, e = c.ArchiveSessionCtx(ctx, request)
 		return e
 	})
-	if errors.Is(err, daemon.ErrAdmissionDeadline) {
+	if errors.Is(err, daemon.ErrAdmissionDeadline) || apiclient.IsTransportErrorNotSent(err) {
 		return path, workspace, fmt.Errorf("the daemon was not reachable for the archive request — no archive was started: %w", err)
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
@@ -421,7 +437,7 @@ var restoreSessionThroughDaemon = func(request daemon.RestoreSessionRequest) (st
 		path, e = c.RestoreSessionCtx(ctx, request)
 		return e
 	})
-	if errors.Is(err, daemon.ErrAdmissionDeadline) {
+	if errors.Is(err, daemon.ErrAdmissionDeadline) || apiclient.IsTransportErrorNotSent(err) {
 		return path, fmt.Errorf("the daemon was not reachable for the restore request — no restore was started: %w", err)
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
