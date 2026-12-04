@@ -272,6 +272,20 @@ func RemoveWorktreeDir(repoRoot, worktreePath string) (bool, error) {
 // (ENOENT/ENOTDIR, the stale registrations the prune exists to drop). A
 // failed list or parse is "could not ask", not "everything settled", and
 // skips the same way.
+//
+// The listing git PRINTS is also re-proven COMPLETE against the admin registry
+// before the prune runs. `git worktree list` silently omits any registration
+// whose admin leaf's `gitdir` file it cannot read (measured, git 2.43: chmod
+// 000, empty and missing gitdir all drop the entry while the leaf stays
+// behind), while `git worktree prune` deletes that omitted registration all
+// the same. The per-entry stat loop only covers what git printed, so an
+// omitted-but-live registration is invisible to it and the prune would drop
+// it. requireListingCompleteBeforePrune enumerates <root>/worktrees/ and
+// requires each leaf's gitdir backpointer to be readable and to name a
+// worktree the listing carries; any unreadable or unaccountable leaf makes the
+// listing incomplete and the prune skips the whole pass — the same
+// fail-closed completeness proof requireCompleteAbsenceProof runs on the
+// listing-miss path, wired into the pre-prune guard (#8142 C1).
 func pruneWorktreeRegistrations(repoRoot string) {
 	out, err := runBoundedWorktreeGit(repoRoot, false, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
@@ -289,6 +303,11 @@ func pruneWorktreeRegistrations(repoRoot string) {
 				"could not be inspected (%v), so no prune may drop its registration", repoRoot, b.Path, statErr)
 			return
 		}
+	}
+	if proofErr := requireListingCompleteBeforePrune(string(out), repoRoot); proofErr != nil {
+		log.ErrorLog.Printf("skipping worktree prune for %s: could not prove the listing complete "+
+			"(an admin leaf git could not account for may name a live registration the prune would drop): %v", repoRoot, proofErr)
+		return
 	}
 	if _, err := runBoundedWorktreeGit(repoRoot, true, "worktree", "prune"); err != nil {
 		log.ErrorLog.Printf("failed to prune worktrees for %s: %v", repoRoot, err)
