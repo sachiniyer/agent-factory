@@ -110,7 +110,14 @@ func (g *GitWorktree) startHookProgressAdoption(worktreePath, sessionID string, 
 				lastProbeError = ""
 			}
 			if probeErr == nil && len(live) == 0 {
-				err := verifyHookResumeWorktree(ctx, repoPath, p.Worktree, branchName, p.WorktreeIdentity)
+				// Resolve the persisted worktree spelling against daemonLaunchCwd at
+				// the verification target, the same way the publication-time identity
+				// probe (newHookProgress) and cmd.Dir do. A relative p.Worktree would
+				// otherwise make readHookWorktreeIdentity probe beneath the post-chdir
+				// AF home (where no checkout exists), so verification retries forever
+				// instead of resuming the unstarted suffix. p.Worktree stays the
+				// persisted spelling for the journal name and the resume run below.
+				err := verifyHookResumeWorktree(ctx, repoPath, resolveAgainstDaemonLaunchCwd(p.Worktree), branchName, p.WorktreeIdentity)
 				if err == nil {
 					if identityOutage {
 						log.InfoLog.Printf("hook worktree verification recovered for %s", p.Worktree)

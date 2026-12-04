@@ -71,8 +71,12 @@ func newHookProgress(run hookRun, commands []string, prefix, generation string) 
 	// Identity recording and owner discovery happen before the home-wide lock.
 	// Identity failure must not veto the operator-requested run. Persist its
 	// explicit downgrade so restore observes any survivor but never installs an
-	// identity retry that cannot succeed from this immutable journal.
-	checkoutIdentity, identityErr := boundedRecordHookWorktreeIdentity(run.repoPath, run.worktreePath)
+	// identity retry that cannot succeed from this immutable journal. Resolve
+	// against daemonLaunchCwd at the probe target so a relative persisted
+	// worktreePath still reaches the checkout the Setup/rebuild sequence created
+	// — run.worktreePath stays the persisted spelling so the journal name and
+	// Worktree field read back under the same spelling after a daemon restart.
+	checkoutIdentity, identityErr := boundedRecordHookWorktreeIdentity(run.repoPath, resolveAgainstDaemonLaunchCwd(run.worktreePath))
 	resumeDisabled := identityErr != nil || checkoutIdentity == nil
 	if resumeDisabled {
 		if identityErr == nil {

@@ -269,6 +269,18 @@ func (g *GitWorktree) startHooks() {
 // runHooks is the single place the hook runner is handed this worktree's scope
 // identity. A worktree with no session id derives no scope name, so the runner
 // takes exactly the path it took before #3650.
+//
+// The worktreePath handed to the runner is the persisted spelling, so the hook
+// journal's name and recorded Worktree field stay on the identity restore and
+// teardown read with — reconcileHookProgressBatch and ownedHookProgress spell
+// the path through g.worktreePath, so handing them a resolved spelling would
+// publish under a different journal name and have a daemon restart treat the
+// journal as absent. The runner resolves that spelling against daemonLaunchCwd
+// at its filesystem targets (cmd.Dir and the checkout-identity probe) so the
+// hook child's cwd is the checkout's daemonLaunchCwd-resolved location — the
+// same directory the `worktree add` positional targeted and the ownership gate
+// observed — without changing the journal's persisted identity. GetWorktreePath
+// stays on the persisted spelling too, as #8127's fix established for the record.
 func (g *GitWorktree) runHooks() <-chan struct{} {
 	g.hookConfigNote = ""
 	return runPostWorktreeHooks(g.hooksCtx, hookRun{
