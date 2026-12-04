@@ -598,8 +598,11 @@ fence recognizes as the recorded transaction's retry rather than a new one. A
 row recorded Lost/Dead under the swap is the exception: `af sessions restore
 <title>` is admitted as the committed retry when the swap is committed, and `af
 sessions retry-limit <title> --delivered` retires the obligation on a
-recorded-dead row without a live-pane proof, so an uncommitted dead row's
-restore refusal names `--delivered` (when still confirmable) and `kill` instead.
+recorded-dead row when its delivery verdict is still confirmable (e.g. not
+`PromptNotDelivered`, which belongs to automatic recovery) — with the
+replacement panes started, no kill tombstone, and an eligible operation state —
+without a live-pane proof, so an uncommitted dead row's restore refusal names
+`--delivered` (while still confirmable) and `kill` instead.
 The object's `to` names the committed target account and `from` the outgoing one
 (omitted for the ambient identity); the rest is recovery bookkeeping —
 conversation carry and delivery evidence — that consumers should treat as
