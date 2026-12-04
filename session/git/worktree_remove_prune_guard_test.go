@@ -189,7 +189,10 @@ func TestPruneWorktreeRegistrations_RunsWhenListingComplete(t *testing.T) {
 	// A stale-but-prunable registration: the checkout directory is removed out
 	// of band while the admin leaf (gitdir readable, naming the gone checkout)
 	// survives. git lists it as prunable; the prune exists to reap it.
-	stale := filepath.Join(t.TempDir(), "stale-wt")
+	// Canonical temp dir: the sanity check below compares this path against
+	// git's own listing, which reports the resolved spelling (/private/var/…
+	// on macOS, where t.TempDir() returns the /var/… symlink).
+	stale := filepath.Join(testguard.CanonicalTempDir(t), "stale-wt")
 	runGit(t, repoRoot, "worktree", "add", "-b", "af-stale", stale)
 	require.NoError(t, os.RemoveAll(stale))
 	staleLeaf := filepath.Join(repoRoot, ".git", "worktrees", "stale-wt")
