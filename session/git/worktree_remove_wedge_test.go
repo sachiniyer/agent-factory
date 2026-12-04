@@ -1,6 +1,7 @@
 package git
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -242,4 +243,131 @@ func TestRunBoundedWorktreeGitReportsAnUnreapableChild(t *testing.T) {
 		"and must classify as a stall, so RemoveWorktreeDir retains the record, got %v", err)
 	assert.Contains(t, err.Error(), "could not be killed",
 		"the message must say the process is still running, not imply a clean failure")
+}
+
+// THE COMBINED SHAPE the bound created and left unguarded on the reset side.
+//
+// `git worktree remove` answers FAST with "validation failed" (the #726
+// corrupted-pointer shape the string gate exists for), and the bounded
+// `git worktree list` probe that decides whether git still owns the path then
+// TIMES OUT on the stalled mount. Before the probe-stall fix the probe's
+// timeout reached mayDeleteWorktreeDir only as probeAnswered=false, so the
+// gate's `validation failed` string fallback authorized os.RemoveAll on a
+// registration nobody determined — destroying the checkout's uncommitted work
+// while the unpushed commits survived on the retained branch. The exact shape
+// the sibling Cleanup path refused in
+// TestCleanup_TimedOutRegistrationProbe_DoesNotDeleteTheDirectory, never
+// pinned end-to-end through RemoveWorktreeDir until this test.
+//
+// PRE-FIX BEHAVIOR THIS REPRODUCES: removed=true, the directory is gone, and
+// the committed and uncommitted working-tree files are gone with it.
+func TestRemoveWorktreeDirStalledProbeWithValidationFailed(t *testing.T) {
+	sandboxHome(t)
+	repoRoot := createGitRepo(t)
+	runGit(t, repoRoot, "commit", "--allow-empty", "-m", "initial")
+
+	// A REAL registered worktree carrying committed and uncommitted work, set up
+	// BEFORE the fake git goes on PATH (the seam intercepts `worktree add` too,
+	// silently exiting 0 and registering nothing).
+	worktreePath := filepath.Join(t.TempDir(), "wt")
+	runGit(t, repoRoot, "worktree", "add", "-b", "af-stall-probe", worktreePath)
+	require.DirExists(t, worktreePath)
+	committedFile := filepath.Join(worktreePath, "committed.txt")
+	require.NoError(t, os.WriteFile(committedFile, []byte("committed work"), 0o644))
+	runGit(t, worktreePath, "add", "committed.txt")
+	runGit(t, worktreePath, "commit", "-m", "committed work")
+	uncommittedFile := filepath.Join(worktreePath, "uncommitted.txt")
+	require.NoError(t, os.WriteFile(uncommittedFile, []byte("uncommitted work"), 0o644))
+
+	// stallGitOn installs the same seam the Cleanup regression test uses: the
+	// fake git stalls `worktree list` (exec sleep 300) and fast-fails
+	// `worktree remove` with "fatal: validation failed" on stderr / exit 128,
+	// exiting 0 for everything else, and shrinks localGitTimeout to 300ms.
+	stallGitOn(t, `"list"`, `"remove"`)
+
+	type result struct {
+		removed bool
+		err     error
+	}
+	done := make(chan result, 1)
+	go func() {
+		removed, err := RemoveWorktreeDir(repoRoot, worktreePath)
+		done <- result{removed, err}
+	}()
+
+	var removed bool
+	var err error
+	select {
+	case r := <-done:
+		removed, err = r.removed, r.err
+	case <-time.After(60 * time.Second):
+		t.Fatal("RemoveWorktreeDir HUNG on a stalled `git worktree list` probe: the #3096 bound must " +
+			"return and report, never wedge `af reset` on the stalled mount")
+	}
+
+	require.False(t, removed, "a probe that never answered must not authorize os.RemoveAll")
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrWorktreeStillRegistered),
+		"a stalled probe leaves the registration UNKNOWN, so reset must retain the session record, got %v", err)
+	assert.True(t, errors.Is(err, ErrWorktreeRemovalTimedOut),
+		"the message must say the probe stalled, not blame a lock it never observed, got %v", err)
+	assert.Contains(t, err.Error(), worktreePath, "the operator must be told WHICH worktree could not be removed")
+
+	// The directory and BOTH working-tree files survive: a stall is not an
+	// ownership verdict, and deleting here is exactly the data loss the gate
+	// exists to prevent. The uncommitted file has no other copy.
+	assert.DirExists(t, worktreePath,
+		"a stalled probe is not permission to delete git's own worktree directory")
+	assert.FileExists(t, committedFile, "the committed working-tree file must survive with the directory")
+	assert.FileExists(t, uncommittedFile, "the uncommitted working-tree file has no other copy and must survive")
+}
+
+// THE LISTING-MISS + STALLED ABSENCE PROOF, one layer beneath the probe-command
+// stall the test above pins. `git worktree list` COMPLETES here with a miss (the
+// recorded path is not a registered worktree of this repo), and the miss
+// arbitration then calls requireCompleteAbsenceProof — which stalls on the
+// metadata filesystem. distinguishListingMiss used to format that deadline with
+// %v, stringifying it into the message while dropping it from the error chain:
+// probeErr reached RemoveWorktreeDir's pre-gate guard (errors.Is(probeErr,
+// context.DeadlineExceeded)) as a wrapper errors.Is could not walk past, the
+// guard missed it, and the `validation failed` string gate in the remove error
+// authorized os.RemoveAll on a registration the proof never settled — the exact
+// data-loss path the PR's guard exists to close. Wrapping with %w (so the chain
+// walks back to context.DeadlineExceeded) is what makes the guard catch it.
+//
+// Deterministic by construction, not by timing: SetOperationBudget installs a
+// SPENT operation budget so BoundedFSOp returns context.DeadlineExceeded without
+// running the op — no real filesystem stall, no race with a fast fs. Only
+// requireCompleteAbsenceProof consults that budget on this path (the git listing
+// uses localGitTimeout; the pointer-shape probe is a plain os.Lstat), so the
+// listing still answers and the miss is arbitrated before the proof refuses as a
+// stall.
+//
+// PRE-FIX BEHAVIOR THIS REPRODUCES: errors.Is(err, context.DeadlineExceeded) is
+// false — the deadline was stringified, not chained — so the pre-gate guard
+// cannot refuse and the delete path is open.
+func TestListingMissThenStalledAbsenceProofKeepsDeadlineReachable(t *testing.T) {
+	sandboxHome(t)
+	repoRoot := createGitRepo(t)
+	runGit(t, repoRoot, "commit", "--allow-empty", "-m", "initial")
+
+	// A directory that is NOT a registered worktree of repoRoot, so the real
+	// `git worktree list --porcelain -z` COMPLETES with a miss against it, and
+	// carries no .git pointer, taking the errOccupantPointerGone arm into
+	// requireCompleteAbsenceProof (the exact path the review finding names).
+	worktreePath := filepath.Join(t.TempDir(), "af-absenceproof-wt")
+	require.NoError(t, os.MkdirAll(worktreePath, 0o755))
+
+	// Spent operation budget: every BoundedFSOp short-circuits as
+	// context.DeadlineExceeded immediately, standing in for a stalled metadata
+	// filesystem without a real stall.
+	clear := SetOperationBudget(time.Now().Add(-time.Hour))
+	t.Cleanup(clear)
+
+	_, err := worktreeRegisteredIn(repoRoot, worktreePath, true)
+	require.Error(t, err, "a stalled absence-proof must ERROR, never answer")
+	assert.True(t, errors.Is(err, context.DeadlineExceeded),
+		"a stalled absence-proof's deadline must stay reachable in the error chain so "+
+			"RemoveWorktreeDir's pre-gate guard (errors.Is(probeErr, context.DeadlineExceeded)) "+
+			"refuses the delete before the `validation failed` string fallback can authorize it, got %v", err)
 }
