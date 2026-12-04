@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/sachiniyer/agent-factory/internal/execgroup"
+	"github.com/sachiniyer/agent-factory/internal/pathutil"
 )
 
 // Bounding the factory reset's worktree removal (#3096).
@@ -78,7 +79,7 @@ func runBoundedWorktreeGit(repoRoot string, combined bool, args ...string) ([]by
 	if !filepath.IsAbs(repoRoot) && daemonLaunchCwd != "" {
 		repoRoot = filepath.Join(daemonLaunchCwd, repoRoot)
 	}
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", repoRoot}, args...)...)
+	cmd := exec.CommandContext(ctx, localGitBinary, append([]string{"-C", repoRoot}, args...)...)
 	// Start git already cwd'd at repoRoot instead of inheriting the caller's cwd
 	// (the reset path is the daemon, whose cwd can be a managed worktree). See
 	// runGitCommandContextWithEnvironment for the inherited-cwd hazard the worktree
@@ -110,7 +111,11 @@ func runBoundedWorktreeGit(repoRoot string, combined bool, args ...string) ([]by
 	// (e.g. German "Validierung fehlgeschlagen ..."), the gate's match silently
 	// fails, and the #726 corrupted-.git-pointer deletion allowance is disabled —
 	// stranding both the session record and the worktree directory (#2531).
-	cmd.Env = worktreeGitEnvironment(repoRoot)
+	env, envErr := worktreeGitEnvironment(repoRoot)
+	if envErr != nil {
+		return nil, envErr
+	}
+	cmd.Env = env
 	// Own process group, so the deadline tears down git AND anything it spawned.
 	// exec.CommandContext's default Cancel SIGKILLs only the direct child, which on
 	// a stalled unlink leaves the work still running against the dead mount.
@@ -160,16 +165,35 @@ func runBoundedWorktreeGit(repoRoot string, combined bool, args ...string) ([]by
 // answer for — or worse, delete — an enclosing repository's worktree (#8003;
 // the pin DeleteLocalBranch's bare layout needs, #5136). A bare origin then
 // answers for itself under the pin; a de-git'd root fails "not a git
-// repository" everywhere downstream. A failed stat that is not ENOENT pins
-// too: an uninspectable anchor is not a license to discover a different repo.
-func worktreeGitEnvironment(repoRoot string) []string {
+// repository" everywhere downstream.
+//
+// The pin is earned ONLY by a proven-absent `.git` — ENOENT or ENOTDIR, the
+// same proven-absence rule localBranchExists already requires. A stat that
+// could not answer is not "no .git": a DEADLINE is returned carrying
+// ErrWorktreeRemovalTimedOut so it classifies like a stalled command, and
+// every other failed stat (EIO, ESTALE, EACCES and kin) is "could not ask" —
+// returned as an error, never pinned. Pinning GIT_DIR to a repo the
+// filesystem cannot answer for turns the next command's fast "not a git
+// repository" exit into what a registration probe reads as an ANSWER —
+// authorizing the ownership gate on a checkout the probe never saw (#8183):
+// a probe never runs under a substitute GIT_DIR for a `.git` nobody could
+// inspect.
+func worktreeGitEnvironment(repoRoot string) ([]string, error) {
 	env := append(repositoryPathEnvironment(os.Environ()), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
-	if _, err := BoundedStat(filepath.Join(repoRoot, ".git")); err != nil {
+	dotGit := filepath.Join(repoRoot, ".git")
+	if _, err := BoundedStat(dotGit); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("%w: could not inspect %s before running git: %w",
+				ErrWorktreeRemovalTimedOut, dotGit, err)
+		}
+		if !pathutil.IsAbsent(err) {
+			return nil, fmt.Errorf("could not inspect %s before running git: %w", dotGit, err)
+		}
 		if abs, absErr := filepath.Abs(repoRoot); absErr == nil {
 			env = append(env, "GIT_DIR="+abs)
 		}
 	}
-	return env
+	return env, nil
 }
 
 // waitAbandonGrace is how long past the command's own deadline af waits for the

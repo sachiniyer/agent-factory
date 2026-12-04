@@ -402,6 +402,40 @@ func TestProveOccupantRegistrationGone_StalledCheckKeepsTheSentinel(t *testing.T
 		"the deadline cause must survive the wrap")
 }
 
+// A deadline INSIDE registrationMetadataBlockers — here the BoundedLstat of
+// <root>/objects — is the same stalled observation the probe sentinel rule
+// covers: it is "could not ask", never a settled blocker. Before the cause
+// was chained the refusal carried only ErrWorktreeStillRegistered and the
+// flattened error text, so a reset caller classifying on
+// ErrWorktreeRemovalTimedOut could not tell this deadline from a proven
+// registration (#8183 S6). Every reset error caused by a deadline must
+// carry the sentinel.
+func TestRemoveWorktreeDir_MetadataInspectionDeadlineKeepsTheSentinel(t *testing.T) {
+	sandboxHome(t)
+	root, worktreePath, canary := deGittedRootFixture(t, func(root string) {})
+	requireRevParseRefuses(t, root)
+
+	objectsPath := filepath.Join(root, "objects")
+	original := boundedLstatPath
+	boundedLstatPath = func(p string) (os.FileInfo, error) {
+		if p == objectsPath {
+			return nil, context.DeadlineExceeded // a stalled mount answering nothing
+		}
+		return original(p)
+	}
+	t.Cleanup(func() { boundedLstatPath = original })
+
+	removed, err := RemoveWorktreeDir(root, worktreePath)
+
+	assert.False(t, removed, "a deadline on the metadata inspection proves nothing")
+	require.ErrorIs(t, err, ErrWorktreeStillRegistered,
+		"the refusal must stay classifiable so reset PRESERVES the session record")
+	require.ErrorIs(t, err, ErrWorktreeRemovalTimedOut,
+		"a deadline INSIDE the inspection is a stall — it must carry the sentinel, got %v", err)
+	require.ErrorIs(t, err, context.DeadlineExceeded, "and the raw deadline too, got %v", err)
+	assert.FileExists(t, canary, "the occupant's files must survive")
+}
+
 // TestRemoveWorktreeDir_NonRefShapedHeadRefuses pins the round-3 stop rule
 // (#8003): the debris-HEAD admit is dropped — no input may newly admit at the
 // root level, so a readable HEAD of ANY content (a "project file", an empty
