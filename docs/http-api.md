@@ -588,15 +588,39 @@ sent, since the op may have been raised after the snapshot was taken. Read it
 to explain why a row is ignoring a gesture; never read its absence as proof
 that nothing is in flight.
 
-**`pending_account_swap`** (object, omitted when absent) — the committed
-account swap whose replacement runtime still owes the session its notice and
-stored task. Unlike `in_flight_op` it is durable: it survives a daemon restart
-because the obligation does. While it is present, competing lifecycle actions
-and tab spawns on the row are refused, and the refusal names the one admitted
-retry — `af sessions handoff --account <to> -- <title>`, which the pending-swap
-fence recognizes as the recorded transaction's retry rather than a new one. The
-object's `to` names the committed target account and `from` the outgoing one
-(omitted for the ambient identity); the rest is recovery bookkeeping —
+**`pending_account_swap`** (object, omitted when absent) — an account swap
+whose replacement runtime still owes the session its notice and stored task.
+The record is committed only once the incoming identity's checkpoint landed
+(`to` equals the session's `account`); an uncommitted record holds the intended
+target rather than a live identity, so the object's presence alone does not
+prove the active account changed. Unlike `in_flight_op` it is durable: it
+survives a daemon restart because the obligation does. While it is present,
+competing lifecycle actions and tab spawns on the row are refused, and the
+refusal names the one admitted retry — `af sessions handoff --account <to> -- <title>`,
+which the pending-swap fence recognizes as the recorded transaction's retry
+rather than a new one. `af sessions retry-limit <title> --delivered` is a
+second admitted exit on any row whose delivery verdict is still confirmable
+(ambiguous, or a recorded delivery whose settle a crash interrupted) — Running,
+Ready, LimitReached, and startup-unknown rows as well as a recorded Lost/Dead
+row — once the replacement panes have started, there is no kill tombstone, and
+the operation state is eligible: it retires the obligation on the attestation
+that the notice already landed, probing the pane for the runtime proof a live
+row still needs while a recorded-dead row needs none. A recorded Lost/Dead row
+is otherwise the exception to the one-retry claim: there `af sessions restore
+<title>` is admitted as the committed retry when the swap committed on a
+backend that supports account-swap recovery and the recorded transaction still
+matches the session's account selection. A committed dead row on an unsupported
+backend or with selection drift, like an uncommitted dead row whose `to` never
+landed, instead reaches the restore refusal, which names `--delivered` (while
+still confirmable) and `kill`, never `handoff --account`. `--delivered` excludes
+`PromptNotDelivered`, and on a recorded-dead row that verdict does not belong
+to automatic recovery — status refresh skips recorded-gone pending swaps and
+the limit scheduler never auto-resumes a recorded-dead row — so a committed
+dead row needs an explicit `restore` and an uncommitted one's refusal leaves
+only `kill`.
+The object's `to` names the intended target account and `from` the outgoing one
+(omitted for the ambient identity); `to` equal to the session's `account` is
+the proof the identity checkpoint landed. The rest is recovery bookkeeping —
 conversation carry and delivery evidence — that consumers should treat as
 opaque rather than a vocabulary.
 
