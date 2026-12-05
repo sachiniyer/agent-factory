@@ -365,6 +365,7 @@ func (h helpTypeGeneral) toContentWidth(contentWidth int) string {
 			{navKeys, "Select a session or tab"},
 			{helpKey(keys.KeyLeft), "Collapse tabs"},
 			{helpKey(keys.KeyRight), "Expand tabs"},
+			{helpKey(keys.KeyPrevSection) + "/" + helpKey(keys.KeyNextSection), "Jump to previous or next section"},
 		}},
 		{title: "Configuration:", rows: []helpRow{
 			{helpKey(keys.KeyConfigAgent), "Configure with assistant · " + tmux.DetachKeyDisplay + " leaves"},
