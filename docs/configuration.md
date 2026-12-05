@@ -628,7 +628,7 @@ delete_cmd = "./infra/delete.sh"
 | Field | Scope |
 |-------|-------|
 | `default_program`, `program_overrides` | Valid globally **and** in-repo (in-repo wins). |
-| `post_worktree_commands`, `remote_hooks` | **In-repo only.** The legacy `~/.agent-factory/repos/<repoID>/config.json` location keeps working for one more release (a deprecation warning in the log points at the new file) and is shadowed whenever the in-repo file sets the same key — including by an explicit empty value like `post_worktree_commands = []`. |
+| `post_worktree_commands`, `remote_hooks` | **In-repo only.** The legacy `~/.agent-factory/repos/<repoID>/config.json` location is still read (a deprecation warning in the log points at the new file and says it stops working in a future release) and is shadowed whenever the in-repo file sets the same key — including by an explicit empty value like `post_worktree_commands = []`. |
 | `backend`, `docker`, `ssh` | **In-repo only.** Select the runtime a repo's sessions run on. |
 | `setup_commands` | **In-repo only.** Generic setup hook run on the daemon's machine after a session's workspace is provisioned, before `post_worktree_commands` and the agent start. There is no legacy location for it. |
 
