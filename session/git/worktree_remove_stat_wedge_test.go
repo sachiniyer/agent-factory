@@ -507,18 +507,19 @@ func danglingAncestorWorktreePath(t *testing.T) string {
 	return filepath.Join(link, "wt")
 }
 
-// THE RESOLVER. The #8126 fix's whole foundation: boundedResolveForCompare must
-// REPORT an unresolved root rather than swallow the error and hand back the
-// lexical spelling as an answer. stallResolveAt could only ever produce
-// context.DeadlineExceeded, the one flavor the wrapper already surfaced; the
-// dangling-symlink-ancestor class used to read as a guessed path with err=<nil>,
-// so the reap matched zero writers against a spelling no kernel cwd carries.
-// This pins the real failure directly against the real resolver stack (no seam):
-// a symlinked ancestor whose target disappeared.
+// THE RESOLVER. The #8126 fix's whole foundation: the reap's resolver,
+// boundedResolveForCompareReported, must REPORT an unresolved root rather than
+// swallow the error and hand back the lexical spelling as an answer.
+// stallResolveAt could only ever produce context.DeadlineExceeded, the one
+// flavor the wrapper already surfaced; the dangling-symlink-ancestor class used
+// to read as a guessed path with err=<nil>, so the reap matched zero writers
+// against a spelling no kernel cwd carries. This pins the real failure directly
+// against the real resolver stack (no seam): a symlinked ancestor whose target
+// disappeared.
 func TestBoundedResolveForCompare_DanglingAncestorIsReportedNotGuessed(t *testing.T) {
 	worktreePath := danglingAncestorWorktreePath(t)
 
-	resolved, err := boundedResolveForCompare(worktreePath)
+	resolved, err := boundedResolveForCompareReported(worktreePath)
 
 	require.Error(t, err, "a dangling-symlink ancestor must be REPORTED, never guessed at")
 	assert.True(t, errors.Is(err, pathutil.ErrUnresolvedComponent),

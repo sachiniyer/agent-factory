@@ -13,15 +13,14 @@ import (
 )
 
 // Test seam for path resolution that stalls beneath the bounded worker. It is
-// error-aware: it delegates to pathutil.ResolveForCompareWith so an UNRESOLVED
-// root — a dangling symlink ancestor, or a transient EIO/ESTALE/EACCES during
-// the walk — is REPORTED rather than guessed at as a lexical spelling (#8126).
-// The swallowing pathutil.ResolveForCompare convenience is deliberately not
-// used: the reap's documented contract ("An UNRESOLVED root is REPORTED, never
-// guessed at") requires the error, and so do the sibling delete-adjacent
-// comparisons (worktreeListedBranchBounded, SameWorktreePath, hooks-progress
-// pins) whose existing error arms are refusal-shaped only while the resolver
-// actually surfaces the failure.
+// error-aware — it delegates to pathutil.ResolveForCompareWith rather than the
+// error-dropping ResolveForCompare convenience — so a walk that answered but
+// could not establish the spelling (a dangling symlink ancestor, or a
+// transient EIO/ESTALE/EACCES during the walk) is carried on the flight for
+// the one caller whose contract is "an UNRESOLVED root is REPORTED, never
+// guessed at" (the writer reap, #8126). Every other caller folds it back into
+// the lexical fallback spelling ResolveForCompare always returned, exactly as
+// before — see boundedResolveForCompare.
 var boundedResolvePath = func(path string) (string, error) {
 	return pathutil.ResolveForCompareWith(path, filepath.EvalSymlinks, os.Lstat)
 }
@@ -126,16 +125,48 @@ func waitForBoundedLstat(key boundedStatKey, flight *boundedLstatFlight) (os.Fil
 	}
 }
 
-// boundedResolveForCompare runs the error-aware pathutil.ResolveForCompareWith
-// through the shared identity-probe deadline with a per-path flight and
-// timed-out latch (#3278 review): symlink resolution stats real directories,
-// so a permanently stalled mount must neither wedge the caller nor accumulate
-// one blocked worker per retry. Joining by path is sound here — resolution
-// depends only on the path, not on any per-call snapshot. An answered-but-
-// unresolved walk (a dangling symlink ancestor, a transient EIO/ESTALE/EACCES)
-// returns its error alongside the lexical spelling rather than swallowing it:
-// every consumer's existing error arm is refusal-shaped (#8126).
+// boundedResolveForCompare runs the boundedResolvePath walk through the
+// shared identity-probe deadline with a per-path flight and timed-out latch
+// (#3278 review): symlink resolution stats real directories, so a permanently
+// stalled mount must neither wedge the caller nor accumulate one blocked
+// worker per retry. Joining by path is sound here — resolution depends only
+// on the path, not on any per-call snapshot.
+//
+// Its error is the DEADLINE alone. A walk that answered but could not
+// establish the spelling — a dangling symlink ancestor, a transient
+// EIO/ESTALE/EACCES — is folded back into the lexical fallback the
+// error-dropping pathutil.ResolveForCompare always returned, so every caller
+// keeps exactly the answer it had: a guessed spelling cannot equal another
+// path's resolved one, an unrelated unresolvable listing entry costs a
+// compare miss rather than a refusal, and a hooks-progress recorded parent
+// that no longer resolves still reads ENOENT at its next lstat.
+//
+// The ONE caller that may not take the guess is the worktree writer reap: a
+// lexical spelling is a root no process's kernel cwd carries once the path
+// has an unresolvable ancestor, so guessing reads as "no writers" — the
+// fail-open answer its contract ("an UNRESOLVED root is REPORTED, never
+// guessed at", #8126) exists to deny. It uses
+// boundedResolveForCompareReported.
 func boundedResolveForCompare(path string) (string, error) {
+	resolved, err := boundedResolveForCompareReported(path)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "", err
+	}
+	return resolved, nil
+}
+
+// boundedResolveForCompareReported is boundedResolveForCompare's flight with
+// the walk's own failure REPORTED rather than folded into the lexical
+// spelling (#8126). It shares the same per-path flight and the same deadline
+// — the latch and the deadline text are identical — but a completed walk
+// that could not establish the root's spelling reaches the caller as an
+// error alongside the fallback path: every resolution failure that is not
+// proven absence (EIO, ESTALE, ENOTCONN, EACCES, a symlink loop, a dangling
+// component). The writer reap is the sole caller, because every destructive
+// step behind it — `git worktree remove -f`, os.RemoveAll, the relocation
+// rename — must refuse when the reap could not establish what it was killing
+// under.
+func boundedResolveForCompareReported(path string) (string, error) {
 	resolveFlights.Lock()
 	if active := resolveFlights.byPath[path]; active != nil {
 		if active.timedOut {

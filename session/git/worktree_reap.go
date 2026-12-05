@@ -89,7 +89,7 @@ func reapWorktreeWriters(worktreePath string) error {
 	// live writer, or an archive move the tree with the writer running. Every
 	// caller treats the report like any deadline on the path: reset and
 	// Cleanup retain the record, relocation refuses.
-	root, err := boundedResolveForCompare(worktreePath)
+	root, err := boundedResolveForCompareReported(worktreePath)
 	if err != nil {
 		return fmt.Errorf("could not resolve the worktree path %s for the writer reap: %w",
 			worktreePath, err)
