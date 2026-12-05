@@ -773,6 +773,14 @@ func (m *Manager) restoreInstances() error {
 	// this into a manager round trip per tick, while a survivor by definition
 	// belongs to the generation this one replaced.
 	session.AdoptRunningHookRuns(daemonInstances(instances))
+	// #7880 rollback fence: re-derive TaskTargetSession from task-side evidence
+	// before the rows are published and before armOwedTaskLifecyclesLocked may
+	// drain anything. A binary rolled back to the release before the additive
+	// field existed decodes it as false and erases it on its next durable write;
+	// this restores the sticky fact so the on_complete lifecycle keeps the target
+	// in place — the same load-time re-derivation the other rollback fences
+	// perform.
+	m.restoreTaskTargetSessionFence(instances)
 	m.mu.Lock()
 	m.instances = instances
 	m.ghostTaskRuns = ghosts
