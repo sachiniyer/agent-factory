@@ -7,6 +7,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/cmd"
 	"github.com/sachiniyer/agent-factory/internal/proctree"
+	"github.com/sachiniyer/agent-factory/internal/testguard"
 )
 
 const markedEscapeeArg = "--tmux-test-marked-escapee"
@@ -263,4 +265,61 @@ func markedEnviron(t *testing.T, p proctree.Process) []string {
 	require.FailNow(t, "environment unreadable",
 		"fixture pid %d env never became readable in 5s while still alive (last read: %v)", p.PID, lastErr)
 	return nil
+}
+
+func spawnSessionWaitingToStartHelper(t *testing.T, name, home string) (trigger, pidFile string) {
+	t.Helper()
+	dir := t.TempDir()
+	trigger = filepath.Join(dir, "start-helper")
+	pidFile = filepath.Join(dir, "late-helper.pid")
+	script := fmt.Sprintf("%s; "+
+		"nohup sleep 300 >/dev/null 2>&1 & %s; exec sleep 300",
+		testguard.BoundedGateWait(trigger, 10*time.Millisecond, 5*time.Minute), recordPIDShell("$!", pidFile))
+	out, err := exec.Command("tmux", "new-session", "-d", "-s", name, "-c", dir,
+		"-e", EnvMarkerSession+"="+name, "-e", EnvMarkerHome+"="+home, script).CombinedOutput()
+	require.NoError(t, err, "tmux new-session: %s", out)
+	testguard.KeepTmuxServerOnEmpty(t)
+	// new-session returns once the server has spawned the pane — not once the
+	// pane has exec'd into the stamped session environment — and a process
+	// read between fork and exec answers an EMPTY environ (proctree_test.go
+	// documents that window). The pre-marker capture derives the generation
+	// cohort from exactly those reads: on a loaded runner it can land inside
+	// the window, skip the only candidates it has, and come back EMPTY — the
+	// blind sweep then refuses the late helper on a missing AF_SESSION_GEN
+	// where kernel membership should admit it (#4217, two sightings on the
+	// loaded Ubuntu 26.04 lane). The stamped env is immutable once exec
+	// lands, so one observed marked read settles every read after it.
+	require.Eventually(t, func() bool {
+		lout, lerr := exec.Command("tmux", "list-panes", "-s", "-t", ExactTarget(name), "-F", "#{pane_pid}").Output()
+		if lerr != nil {
+			return false
+		}
+		for _, field := range strings.Fields(string(lout)) {
+			panePID, convErr := strconv.Atoi(field)
+			if convErr != nil || panePID <= 1 {
+				continue
+			}
+			environ, envErr := proctree.Environ(panePID)
+			if envErr != nil {
+				continue
+			}
+			if session, ok := processEnvValue(environ, EnvMarkerSession); ok && session == name {
+				return true
+			}
+		}
+		return false
+	}, 5*time.Second, 20*time.Millisecond,
+		"no pane process of %s ever carried %s=%s", name, EnvMarkerSession, name)
+	t.Cleanup(func() {
+		if data, readErr := os.ReadFile(pidFile); readErr == nil {
+			if pid, parseErr := strconv.Atoi(strings.TrimSpace(string(data))); parseErr == nil {
+				if snap, snapErr := proctree.Snapshot(); snapErr == nil {
+					if process, ok := snap[pid]; ok {
+						_ = proctree.Signal(process, syscall.SIGKILL)
+					}
+				}
+			}
+		}
+	})
+	return trigger, pidFile
 }
