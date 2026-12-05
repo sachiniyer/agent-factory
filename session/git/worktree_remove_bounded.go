@@ -76,9 +76,7 @@ func runBoundedWorktreeGit(repoRoot string, combined bool, args ...string) ([]by
 	// runGitCommandContextWithEnvironment: the daemon chdirs to the AF home, so a
 	// relative `-C repoRoot` would otherwise resolve beneath the AF home instead
 	// of the launch cwd. See daemonLaunchCwd in worktree_git.go.
-	if !filepath.IsAbs(repoRoot) && daemonLaunchCwd != "" {
-		repoRoot = filepath.Join(daemonLaunchCwd, repoRoot)
-	}
+	repoRoot = resolveAgainstDaemonLaunchCwd(repoRoot)
 	cmd := exec.CommandContext(ctx, localGitBinary, append([]string{"-C", repoRoot}, args...)...)
 	// Start git already cwd'd at repoRoot instead of inheriting the caller's cwd
 	// (the reset path is the daemon, whose cwd can be a managed worktree). See
