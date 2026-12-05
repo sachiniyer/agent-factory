@@ -104,9 +104,7 @@ func runBoundedBranchGit(repoRoot string, env []string, combined bool, args ...s
 	// runBoundedWorktreeGit and runGitCommandContextWithEnvironment: the daemon
 	// chdirs to the AF home, so a relative `-C repoRoot` would otherwise resolve
 	// beneath the AF home instead of the launch cwd.
-	if !filepath.IsAbs(repoRoot) && daemonLaunchCwd != "" {
-		repoRoot = filepath.Join(daemonLaunchCwd, repoRoot)
-	}
+	repoRoot = resolveAgainstDaemonLaunchCwd(repoRoot)
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", repoRoot}, args...)...)
 	// Start git already cwd'd at repoRoot instead of inheriting the caller's
 	// cwd, for the same inherited-cwd hazard runBoundedWorktreeGit guards
