@@ -560,8 +560,23 @@ func TestCleanupSessionsReapsHelperStartedAfterPreMarkerCapture(t *testing.T) {
 			}
 			var ok bool
 			marked, ok = snap[pid]
-			return ok
-		}, 5*time.Second, 20*time.Millisecond, "late helper never appeared")
+			if !ok {
+				return false
+			}
+			// $! proves only the fork: until the helper has exec'd its
+			// /proc environ still reads empty, and the sweep's marker
+			// reads would then report it as undecidable rather than
+			// marked. The stamped env is fixed at exec, so hold the kill
+			// until the marker read itself succeeds — not merely until
+			// the pid exists in a snapshot.
+			environ, envErr := proctree.Environ(pid)
+			if envErr != nil {
+				return false
+			}
+			session, hasSession := processEnvValue(environ, EnvMarkerSession)
+			processHome, hasHome := processEnvValue(environ, EnvMarkerHome)
+			return hasSession && session == name && hasHome && processHome == home
+		}, 5*time.Second, 20*time.Millisecond, "late helper never appeared carrying its markers")
 	}
 
 	require.NoError(t, CleanupSessions(vanishOnMarkerExecutorWith(t, name, beforeKill)))
@@ -935,32 +950,6 @@ func awaitPIDFile(t *testing.T, file string) int {
 		return err == nil && pid > 1
 	}, 5*time.Second, 20*time.Millisecond, "pid file %s never appeared", file)
 	return pid
-}
-
-func spawnSessionWaitingToStartHelper(t *testing.T, name, home string) (trigger, pidFile string) {
-	t.Helper()
-	dir := t.TempDir()
-	trigger = filepath.Join(dir, "start-helper")
-	pidFile = filepath.Join(dir, "late-helper.pid")
-	script := fmt.Sprintf("%s; "+
-		"nohup sleep 300 >/dev/null 2>&1 & %s; exec sleep 300",
-		testguard.BoundedGateWait(trigger, 10*time.Millisecond, 5*time.Minute), recordPIDShell("$!", pidFile))
-	out, err := exec.Command("tmux", "new-session", "-d", "-s", name, "-c", dir,
-		"-e", EnvMarkerSession+"="+name, "-e", EnvMarkerHome+"="+home, script).CombinedOutput()
-	require.NoError(t, err, "tmux new-session: %s", out)
-	testguard.KeepTmuxServerOnEmpty(t)
-	t.Cleanup(func() {
-		if data, readErr := os.ReadFile(pidFile); readErr == nil {
-			if pid, parseErr := strconv.Atoi(strings.TrimSpace(string(data))); parseErr == nil {
-				if snap, snapErr := proctree.Snapshot(); snapErr == nil {
-					if process, ok := snap[pid]; ok {
-						_ = proctree.Signal(process, syscall.SIGKILL)
-					}
-				}
-			}
-		}
-	})
-	return trigger, pidFile
 }
 
 func vanishOnMarkerExecutor(t *testing.T, name string) cmd.Executor {
