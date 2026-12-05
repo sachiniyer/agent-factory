@@ -5,14 +5,26 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/internal/pathutil"
 )
 
-// Test seam for path resolution that stalls beneath the bounded worker.
-var boundedResolvePath = pathutil.ResolveForCompare
+// Test seam for path resolution that stalls beneath the bounded worker. It is
+// error-aware: it delegates to pathutil.ResolveForCompareWith so an UNRESOLVED
+// root — a dangling symlink ancestor, or a transient EIO/ESTALE/EACCES during
+// the walk — is REPORTED rather than guessed at as a lexical spelling (#8126).
+// The swallowing pathutil.ResolveForCompare convenience is deliberately not
+// used: the reap's documented contract ("An UNRESOLVED root is REPORTED, never
+// guessed at") requires the error, and so do the sibling delete-adjacent
+// comparisons (worktreeListedBranchBounded, SameWorktreePath, hooks-progress
+// pins) whose existing error arms are refusal-shaped only while the resolver
+// actually surfaces the failure.
+var boundedResolvePath = func(path string) (string, error) {
+	return pathutil.ResolveForCompareWith(path, filepath.EvalSymlinks, os.Lstat)
+}
 
 // Test seam for a metadata syscall that stalls beneath the bounded worker.
 var boundedLstatPath = os.Lstat
@@ -114,12 +126,15 @@ func waitForBoundedLstat(key boundedStatKey, flight *boundedLstatFlight) (os.Fil
 	}
 }
 
-// boundedResolveForCompare runs pathutil.ResolveForCompare through the shared
-// identity-probe deadline with a per-path flight and timed-out latch (#3278
-// review): symlink resolution stats real directories, so a permanently
-// stalled mount must neither wedge the caller nor accumulate one blocked
-// worker per retry. Joining by path is sound here — resolution depends only
-// on the path, not on any per-call snapshot.
+// boundedResolveForCompare runs the error-aware pathutil.ResolveForCompareWith
+// through the shared identity-probe deadline with a per-path flight and
+// timed-out latch (#3278 review): symlink resolution stats real directories,
+// so a permanently stalled mount must neither wedge the caller nor accumulate
+// one blocked worker per retry. Joining by path is sound here — resolution
+// depends only on the path, not on any per-call snapshot. An answered-but-
+// unresolved walk (a dangling symlink ancestor, a transient EIO/ESTALE/EACCES)
+// returns its error alongside the lexical spelling rather than swallowing it:
+// every consumer's existing error arm is refusal-shaped (#8126).
 func boundedResolveForCompare(path string) (string, error) {
 	resolveFlights.Lock()
 	if active := resolveFlights.byPath[path]; active != nil {
@@ -138,7 +153,7 @@ func boundedResolveForCompare(path string) (string, error) {
 	resolveFlights.Unlock()
 	resolve := boundedResolvePath
 	go func() {
-		flight.resolved = resolve(path)
+		flight.resolved, flight.err = resolve(path)
 		resolveFlights.Lock()
 		if resolveFlights.byPath[path] == flight {
 			delete(resolveFlights.byPath, path)
@@ -152,6 +167,7 @@ func boundedResolveForCompare(path string) (string, error) {
 type resolveFlight struct {
 	done     chan struct{}
 	resolved string
+	err      error
 	timedOut bool
 }
 
@@ -165,7 +181,7 @@ func waitForResolveFlight(path string, flight *resolveFlight) (string, error) {
 	defer timer.Stop()
 	select {
 	case <-flight.done:
-		return flight.resolved, nil
+		return flight.resolved, flight.err
 	case <-timer.C:
 		resolveFlights.Lock()
 		if resolveFlights.byPath[path] == flight {
@@ -178,7 +194,7 @@ func waitForResolveFlight(path string, flight *resolveFlight) (string, error) {
 		}
 		resolveFlights.Unlock()
 		<-flight.done
-		return flight.resolved, nil
+		return flight.resolved, flight.err
 	}
 }
 

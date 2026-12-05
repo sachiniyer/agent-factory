@@ -473,6 +473,51 @@ func TestCleanup_StalledReapResolveRefusesAndRetainsWorktree(t *testing.T) {
 	}
 }
 
+// TestCleanup_UnresolvedReapRootRefusesAndRetainsWorktree pins #8126 on the kill
+// path for the NON-DEADLINE class the stallResolveAt-only test above never
+// covered: a resolution that ANSWERED but could not establish the root's
+// spelling — a dangling symlink ancestor, a transient EIO/ESTALE/EACCES during
+// the walk — which the resolver used to swallow as a guessed lexical path with
+// err=<nil>. With the stat answered and the resolve answering unresolved, the
+// reap reports the root it could not resolve, and Cleanup latches the run
+// unknown and refuses — the same verdict the stalled resolve produces — so the
+// directory, the registration and the branch all survive for the retry. This
+// is NOT a stall, so the refusal stays distinct from a walk deadline.
+func TestCleanup_UnresolvedReapRootRefusesAndRetainsWorktree(t *testing.T) {
+	sandboxHome(t)
+	repoRoot := createGitRepo(t)
+	runGit(t, repoRoot, "commit", "--allow-empty", "-m", "initial")
+
+	worktreePath := filepath.Join(t.TempDir(), "wt")
+	runGit(t, repoRoot, "worktree", "add", "-b", "af-reap-unresolved", worktreePath)
+	require.DirExists(t, worktreePath)
+
+	failResolveAsUnresolved(t, worktreePath)
+	shortenLocalTimeout(t, 30*time.Second)
+
+	gw := &GitWorktree{
+		repoPath:          repoRoot,
+		worktreePath:      worktreePath,
+		branchName:        "af-reap-unresolved",
+		branchCreatedByUs: true,
+	}
+
+	state, err := gw.Cleanup()
+
+	require.Error(t, err,
+		"an unresolved reap root must refuse the cleanup, never remove around it")
+	assert.Equal(t, CleanupStateUnknown, state,
+		"an unresolved reap root is UNKNOWN — the run must latch it so the record is kept")
+	assert.DirExists(t, worktreePath,
+		"a refused cleanup must not delete the directory the reap could not clear")
+	registered, probeErr := worktreeRegisteredIn(repoRoot, worktreePath, false)
+	require.NoError(t, probeErr)
+	assert.True(t, registered,
+		"a refused cleanup must leave the registration it could not protect intact")
+	assert.True(t, refExists(t, repoRoot, "af-reap-unresolved"),
+		"the branch must survive for the retry")
+}
+
 // seedLargeUntrackedTree fills dir with enough small files that a recursive
 // delete has measurable work to do — the window a racing writer needs.
 func seedLargeUntrackedTree(t *testing.T, dir string) {
