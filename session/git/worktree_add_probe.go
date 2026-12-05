@@ -55,10 +55,7 @@ var ErrCommonDirProbeNoAnswer = errors.New("common-dir probe did not answer insi
 // onto the un-resolved relative repoPath would leave the probe path relative
 // to the daemon's post-chdir AF home and check an unrelated filesystem.
 var gitCommonDir = func(g *GitWorktree) (string, error) {
-	repoPath := g.repoPath
-	if !filepath.IsAbs(repoPath) && daemonLaunchCwd != "" {
-		repoPath = filepath.Join(daemonLaunchCwd, repoPath)
-	}
+	repoPath := resolveAgainstDaemonLaunchCwd(g.repoPath)
 	out, err := g.runGitLocalCommand(repoPath, "rev-parse", "--git-common-dir")
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {

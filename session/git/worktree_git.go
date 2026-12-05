@@ -199,9 +199,7 @@ func (g *GitWorktree) runGitCommandContextWithEnvironment(
 	// the inherited-cwd window for relative paths too. Empty daemonLaunchCwd
 	// (tests, any non-daemon caller) leaves a relative path untouched so it
 	// resolves against the current cwd as before.
-	if !filepath.IsAbs(path) && daemonLaunchCwd != "" {
-		path = filepath.Join(daemonLaunchCwd, path)
-	}
+	path = resolveAgainstDaemonLaunchCwd(path)
 	baseArgs := []string{"-C", path}
 	cmd := exec.CommandContext(ctx, localGitBinary, append(baseArgs, args...)...)
 	// Start git already cwd'd at `path` rather than inheriting the daemon's cwd.

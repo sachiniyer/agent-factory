@@ -142,9 +142,7 @@ func localBranchExists(repoRoot, branch string, environ []string) (exists, bare 
 	// destructive follow-through still reaches the real repository (#8037
 	// review). Empty daemonLaunchCwd (tests, non-daemon callers) leaves the
 	// pre-chdir behavior untouched.
-	if !filepath.IsAbs(repoRoot) && daemonLaunchCwd != "" {
-		repoRoot = filepath.Join(daemonLaunchCwd, repoRoot)
-	}
+	repoRoot = resolveAgainstDaemonLaunchCwd(repoRoot)
 	if _, err := BoundedStat(repoRoot); err != nil {
 		if os.IsNotExist(err) {
 			return false, false, fmt.Errorf("%w: %s does not exist", errNoRepository, repoRoot)
