@@ -57,13 +57,11 @@ func (m *Manager) restoreTaskTargetSessionFence(instances map[string]*session.In
 			m.publishEvent(agentproto.EventTaskUpdated, updated)
 		}
 		if err != nil {
-			// An unreadable task store cannot prove a target exists; leaving
-			// the flag false keeps legitimate per-fire spawns reapable, and
-			// the flag is restored on a later restart once the store reads.
-			// The task-side defenses still bind meanwhile: the write path's
-			// clearInapplicableOnComplete keeps the verb keep, and the archive
-			// target fence blocks archiving, both while the task holds the
-			// target.
+			// An unreadable task store yields no evidence, so the flag is
+			// left as the disk row carries it — the same outcome master
+			// produces. Known gap (#8200): a reusable target whose flag a
+			// rollback erased stays unprotected for this daemon generation,
+			// and a later task edit can still reap it.
 			continue
 		}
 		// Index every canonical target in the repo's task set, regardless of

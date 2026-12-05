@@ -161,12 +161,14 @@ func TestTaskTargetSessionFence_SkipsSessionWithoutTaskID(t *testing.T) {
 	assert.False(t, inst.TaskTargetSession)
 }
 
-// TestTaskTargetSessionFence_TaskStoreErrorLeavesFlagIntact confirms the
-// fence fails safe-but-quiet when the task store is unreadable: it leaves the
-// flag false (not over-protecting per-fire spawns) rather than conservatively
-// setting every task-bound session to true. The task-side defenses (keep verb
-// while the task holds the target, archive target fence) still bind.
-func TestTaskTargetSessionFence_TaskStoreErrorLeavesFlagIntact(t *testing.T) {
+// TestTaskTargetSessionFence_TaskStoreErrorKnownGap_UnchangedFromMaster pins
+// master's behaviour for a known gap: when the task store is unreadable, the
+// fence yields no evidence and leaves the flag false — exactly as master
+// leaves it. A reusable target whose flag a rollback erased stays unprotected
+// for this daemon generation, and a later task edit (drop target_session, set
+// on_complete=kill/archive) can still reap it. #8200 tracks the fix; this
+// test must be flipped to assert the protected outcome when #8200 lands.
+func TestTaskTargetSessionFence_TaskStoreErrorKnownGap_UnchangedFromMaster(t *testing.T) {
 	manager, repoID, repoPath := newStatusTestManager(t)
 	stubTargetTaskLifecycleError(t)
 
@@ -176,8 +178,8 @@ func TestTaskTargetSessionFence_TaskStoreErrorLeavesFlagIntact(t *testing.T) {
 	}
 
 	restored := manager.restoreTaskTargetSessionFence(instances)
-	assert.Equal(t, 0, restored, "an unreadable task store yields no evidence, so nothing is restored")
-	assert.False(t, inst.TaskTargetSession, "the flag stays false — not every task-bound row is a target")
+	assert.Equal(t, 0, restored, "unchanged from master; known gap, see #8200")
+	assert.False(t, inst.TaskTargetSession, "unchanged from master; known gap, see #8200")
 }
 
 // TestTaskTargetSessionFence_RolledBackReaderView models the exact wire
