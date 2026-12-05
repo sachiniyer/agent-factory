@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/internal/pathutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -32,7 +33,7 @@ func stallResolveAt(t *testing.T, path string) {
 	t.Helper()
 	original := boundedResolvePath
 	release := make(chan struct{})
-	boundedResolvePath = func(p string) string {
+	boundedResolvePath = func(p string) (string, error) {
 		if p == path {
 			<-release
 		}
@@ -433,4 +434,153 @@ func TestRemoveWorktreeDirUnprovableStatShortcutRunsNoRemoveAll(t *testing.T) {
 		"the checkout the unprovable stat could not inspect must survive")
 	assert.FileExists(t, filepath.Join(worktreePath, "uncommitted-work.txt"),
 		"the checkout's contents must survive")
+}
+
+// =============================================================================
+// #8126 — the NON-DEADLINE unresolved reap root. The tests above drive the
+// failure through stallResolveAt, which can only ever trip the flight timer
+// (context.DeadlineExceeded) — the one flavor the bounded wrapper already
+// reported. The resolver used to swallow every other lookup failure (a dangling
+// symlink ancestor, a transient EIO/ESTALE/EACCES) as a guessed lexical path
+// with err=<nil>, so the reap selected nothing and read "no writers" while the
+// guessed root spelled no process's kernel cwd. These tests produce the
+// non-deadline unresolved root directly and pin that the resolver REPORTS it,
+// the reap REPORTS it, and each of the three callers (reset, Cleanup,
+// relocation) refuses the destructive step.
+// =============================================================================
+
+// failResolveAt is the non-deadline counterpart of stallResolveAt: every
+// boundedResolveForCompare of path ANSWERS at once with err — a resolution
+// that completed but could not establish the root's spelling. stallResolveAt
+// can only produce context.DeadlineExceeded (the walk that never returns);
+// failResolveAt produces the answered-but-unresolved class the #8126 pin tests
+// never exercised and the resolver stack used to swallow as a guessed lexical
+// path. The stat of path is left untouched, so a caller that stats-then-reaps
+// (RemoveWorktreeDir, Cleanup, ArchiveWorktree) reaches the reap and finds its
+// root unresolved rather than reading the unresolvable stat as the refusal's
+// owner. The resolved string is the cleaned lexical spelling, matching what
+// pathutil.ResolveForCompareWith returns alongside its error: the walk always
+// returns a path, and the error says whether that path is an answer.
+func failResolveAt(t *testing.T, path string, err error) {
+	t.Helper()
+	original := boundedResolvePath
+	boundedResolvePath = func(p string) (string, error) {
+		if p == path {
+			return filepath.Clean(p), err
+		}
+		return original(p)
+	}
+	t.Cleanup(func() { boundedResolvePath = original })
+}
+
+// failResolveAsUnresolved is failResolveAt with the error a real dangling
+// symlink ancestor produces — pathutil.ErrUnresolvedComponent wrapped in an
+// os.PathError, the shape unprovenAbsence returns when lstat still sees a
+// component whose resolution said absent while the link's target is gone. It is
+// the faithful non-deadline reproduction of "the worktree path became
+// temporarily unresolvable" inside the stat-to-reap window, with the path
+// itself intact so the stat still succeeds and the flow reaches the reap.
+func failResolveAsUnresolved(t *testing.T, path string) {
+	t.Helper()
+	failResolveAt(t, path, &os.PathError{
+		Op: "resolve", Path: path, Err: pathutil.ErrUnresolvedComponent,
+	})
+}
+
+// danglingAncestorWorktreePath builds a path whose named ancestor is a dangling
+// symlink, matching the #8126 reproduction: a worktree spelled through a
+// symlinked directory whose target disappeared in the stat-to-reap window. The
+// "wt" leaf never existed, so the whole path is unresolvable — the walk falls
+// back past the dangling link and ErrUnresolvedComponent is the verdict the
+// resolver must REPORT rather than guess the lexical spelling at.
+func danglingAncestorWorktreePath(t *testing.T) string {
+	t.Helper()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err, "canonicalize the temp dir so a symlinked TMPDIR does not mask the test")
+	realDir := filepath.Join(base, "real")
+	require.NoError(t, os.Mkdir(realDir, 0o755))
+	link := filepath.Join(base, "link")
+	require.NoError(t, os.Symlink(realDir, link))
+	// Remove the target so `link` is a dangling symlink ancestor of the
+	// worktree path: lstat still sees the link, but its target is gone.
+	require.NoError(t, os.RemoveAll(realDir))
+	return filepath.Join(link, "wt")
+}
+
+// THE RESOLVER. The #8126 fix's whole foundation: boundedResolveForCompare must
+// REPORT an unresolved root rather than swallow the error and hand back the
+// lexical spelling as an answer. stallResolveAt could only ever produce
+// context.DeadlineExceeded, the one flavor the wrapper already surfaced; the
+// dangling-symlink-ancestor class used to read as a guessed path with err=<nil>,
+// so the reap matched zero writers against a spelling no kernel cwd carries.
+// This pins the real failure directly against the real resolver stack (no seam):
+// a symlinked ancestor whose target disappeared.
+func TestBoundedResolveForCompare_DanglingAncestorIsReportedNotGuessed(t *testing.T) {
+	worktreePath := danglingAncestorWorktreePath(t)
+
+	resolved, err := boundedResolveForCompare(worktreePath)
+
+	require.Error(t, err, "a dangling-symlink ancestor must be REPORTED, never guessed at")
+	assert.True(t, errors.Is(err, pathutil.ErrUnresolvedComponent),
+		"the report must carry the unresolved-component cause the kernel spelling went through, got %v", err)
+	assert.False(t, errors.Is(err, context.DeadlineExceeded),
+		"a dangling ancestor is an answered failure, not a walk deadline — the one flavor the old stall tests covered")
+	// The walk always returns a path; the error says it is not an answer. It must
+	// be the lexical spelling through the dangling link, never a resolution that
+	// pretends the link's target is still there.
+	assert.NotEmpty(t, resolved, "the lexical spelling is preserved alongside the error")
+	assert.Contains(t, resolved, "wt", "the missing leaf is preserved in the lexical spelling")
+}
+
+// THE REAP. reapWorktreeWriters resolves its root through boundedResolveForCompare;
+// before the #8126 fix the resolver swallowed non-deadline failures and the reap
+// returned nil — "no writers" — while the guessed lexical root spelled no live
+// process's kernel cwd. A dangling-symlink ancestor (the reproduction) must now
+// surface as a reported error so every caller refuses the destructive step, the
+// contract the stallResolveAt-only tests could not pin for the non-deadline class.
+func TestReapWorktreeWritersUnresolvedRootIsReportedNotGuessed(t *testing.T) {
+	worktreePath := danglingAncestorWorktreePath(t)
+
+	err := reapWorktreeWriters(worktreePath)
+
+	require.Error(t, err, "an unresolved reap root must be REPORTED, never guessed at as 'no writers'")
+	assert.True(t, errors.Is(err, pathutil.ErrUnresolvedComponent),
+		"the reap must surface the resolver's unresolved-component cause so callers refuse, got %v", err)
+	assert.False(t, errors.Is(err, context.DeadlineExceeded),
+		"a dangling ancestor is not a walk deadline — the one class the old stall tests covered")
+	assert.Contains(t, err.Error(), worktreePath,
+		"the report must name the path that could not be resolved")
+}
+
+// THE REAP'S REPORT ON THE RESET PATH — NON-DEADLINE. The stall test above pins
+// the deadline flavor; this pins the dangling-ancestor / transient-lookup flavor
+// the resolver used to swallow. With the stat answered and the resolve answering
+// unresolved, the old lexical fallback let `git worktree remove -f` race a writer
+// it could not see. The refusal keeps the directory, the registration and the
+// record — the same verdict the stalled resolve produces, reached through a
+// failure class the #8126 tests never covered, and NOT a stall so the message
+// must not blame one.
+func TestRemoveWorktreeDirUnresolvedReapRootRefuses(t *testing.T) {
+	sandboxHome(t)
+	repoRoot, worktreePath, _ := resetRepoWithWorktree(t, "reap-unresolved")
+
+	failResolveAsUnresolved(t, worktreePath)
+
+	removed, err := RemoveWorktreeDir(repoRoot, worktreePath)
+
+	assert.False(t, removed, "an unresolved reap root removes nothing")
+	require.Error(t, err,
+		"an unresolved reap root must refuse the removal, never remove around it")
+	require.ErrorIs(t, err, ErrWorktreeStillRegistered,
+		"the refusal must classify as still-registered so reset keeps the record, got %v", err)
+	assert.NotErrorIs(t, err, ErrWorktreeRemovalTimedOut,
+		"a non-deadline resolution failure is not a stall — the message must not blame one, got %v", err)
+	assert.Contains(t, err.Error(), worktreePath,
+		"the operator must be told WHICH worktree could not be removed")
+	assert.DirExists(t, worktreePath,
+		"a refused removal must not delete the directory the reap could not clear")
+	registered, probeErr := worktreeRegisteredIn(repoRoot, worktreePath, false)
+	require.NoError(t, probeErr)
+	assert.True(t, registered,
+		"a refused removal must leave the registration it could not protect intact")
 }

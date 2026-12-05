@@ -576,6 +576,21 @@ func (g *GitWorktree) relocateWorktreeTo(dest, operation string, requiredClaim *
 		if errors.Is(reapErr, ErrRelocateStateUnknown) {
 			return reapErr
 		}
+		// noteDeadline latches the stalled record only for a walk deadline
+		// (context.DeadlineExceeded). The resolver now ALSO reports the
+		// non-deadline unresolved root — a dangling symlink ancestor, or a
+		// transient EIO/ESTALE/EACCES during the walk — which is not a
+		// DeadlineExceeded and so would pass through noteDeadline unlatched,
+		// leaving unknownIfCutOff to return an ordinary answered failure the
+		// daemon would finalize (clearing the worktree pointer) on a path
+		// whose state was never established. That is the same verdict a
+		// timeout gives: the comment above promises an unresolved root latches
+		// the stalled record. Latch it here for every other reap failure too —
+		// the reap's ONLY error is an unresolved root — so unknownIfCutOff
+		// refuses as unestablished and the teardown skips finalize (#8126).
+		if !errors.Is(reapErr, context.DeadlineExceeded) {
+			g.markRelocationStalled(&sourceClaim)
+		}
 		return unknownIfCutOff(noteDeadline(reapErr))
 	}
 	if !useFallback {
