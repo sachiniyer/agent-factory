@@ -827,8 +827,9 @@ func logInRepoConfigLoaded(repoID, repoRoot string, inRepo *InRepoConfig, raw []
 
 // warnLegacyRepoConfig logs (once per repo per process) when fields from the
 // deprecated legacy location are still in effect — i.e. present there and not
-// shadowed by the in-repo file. The legacy location keeps working for one
-// release so existing setups don't break mid-upgrade (#800).
+// shadowed by the in-repo file. The legacy location still works so existing
+// setups don't break mid-upgrade (#800); the warning below deliberately names
+// no removal release.
 func warnLegacyRepoConfig(repoID, repoRoot string, legacy *RepoConfig, inRepo *InRepoConfig) {
 	var fields []string
 	if len(legacy.PostWorktreeCommands) > 0 && !inRepo.IsSet("post_worktree_commands") {
