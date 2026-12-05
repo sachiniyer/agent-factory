@@ -465,12 +465,21 @@ func afGitForwardedSet() map[string]bool {
 }
 
 // afGitTrustName reports whether name steers af's own git's trust,
-// verification, or config roots: git's TLS env family (the same
-// TrustStripNames set the provisioning preamble unsets), the shared SSL
-// pins, the config-file route names, the env-config injection family, and
-// af's own markers. Inside the lockdown such a name survives only when
-// the operator forwarded it WITH a host value (#7891 N2); names outside
-// the family carry either allowlisted or af-emitted values.
+// verification, config roots, or the programs its transport children
+// exec from: git's TLS env family (the same TrustStripNames set the
+// provisioning preamble unsets), the shared SSL pins, the config-file
+// route names, the env-config injection family, af's own markers, and
+// the exec-class program selectors GIT_EXEC_PATH (the directory git
+// resolves every helper — ssh, git-remote-https, git-upload-pack — from
+// first) and GIT_PROXY_COMMAND (exec'd verbatim as the connect proxy
+// for git:// origins). Inside the lockdown such a name survives only
+// when the operator forwarded it WITH a host value (#7891 N2); names
+// outside the family carry either allowlisted or af-emitted values.
+// The exec-class pair rides the same drop rule as GIT_SSH_VARIANT:
+// no safe default is correct across images, so an unclaimed member is
+// dropped outright (mirroring the provisioning preamble's
+// gitEnvDropped classification for both names — the agent-server's
+// scoped filter is the second wall for the same class).
 func afGitTrustName(name string) bool {
 	if sessionenv.TrustStripName(name) {
 		return true
@@ -479,6 +488,7 @@ func afGitTrustName(name string) bool {
 	case "SSL_CERT_FILE", "SSL_CERT_DIR",
 		"GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM",
 		"XDG_CONFIG_HOME", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS",
+		"GIT_EXEC_PATH", "GIT_PROXY_COMMAND",
 		afGitConfigEnvName, afGitForwardedEnvName:
 		return true
 	}

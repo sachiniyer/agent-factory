@@ -509,7 +509,17 @@ user's real home and mounts it only if it exists, so:
       dropped, and an unclaimed pair takes af's `ssh`/`/bin/false`
       defaults — so the agent-server's own pre-agent `fetch origin`
       never execs an image's `GIT_SSH_COMMAND` either (#8002 N1), and
-      `GIT_SSH_VARIANT` drops unclaimed beside them. The route-name exemptions are
+      `GIT_SSH_VARIANT` drops unclaimed beside them. The exec-class
+      program selectors `GIT_EXEC_PATH` (the directory git resolves
+      every helper — ssh, `git-remote-https`, `git-upload-pack` — from
+      first) and `GIT_PROXY_COMMAND` (exec'd verbatim as the connect
+      proxy for `git://` origins) ride the same claimed-but-hostless
+      drop: an image `ENV` value for either never reaches af's
+      credentialed git, and an operator who genuinely needs a custom
+      helper directory or connect proxy forwards the name with a host
+      value (the same `AF_GIT_FORWARDED` exemption the trust and
+      selector families use) — matching the preamble's treatment of
+      both names. The route-name exemptions are
       per-slot: forwarding `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM`/
       `GIT_CONFIG_NOSYSTEM`/`XDG_CONFIG_HOME` with a host value exempts
       only that slot — the other slots stay af's, and claiming every
