@@ -247,6 +247,81 @@ func boundedRelocationPathPin(path string) (int64, error) {
 	}
 }
 
+// boundedDestExists reports whether dest is occupied, fail-closed on an
+// inconclusive non-deadline stat exactly as pathExists does: a stat error that
+// proves neither presence nor absence (EACCES, EIO, ...) reads as "exists" so
+// an unreadable destination is never clobbered. It routes the probe through
+// BoundedStat — the same per-path flight, relocationIdentityTimeout deadline
+// and timed-out latch every other stat on this path uses — so a stalled
+// destination filesystem surfaces a deadline (latched by the caller via
+// noteDeadline and joined into ErrRelocateStateUnknown) instead of wedging
+// teardown forever in its optimistic OpArchiving/OpRestoring state (#1917).
+//
+// On a deadline it returns the deadline error rather than the fail-closed
+// "exists" answer, so noteDeadline can classify it and markRelocationStalled
+// can latch — a stall that reads as "destination exists" would be an ordinary
+// refusal the daemon finalizes over, not the state-unknown verdict the
+// teardown contract requires for a cut-off operation. Every other answered
+// error keeps pathExists's fail-closed refusal: the kernel proved nothing
+// usable, and treating an unreadable destination as free would clobber it.
+//
+// BoundedStat follows a final symlink as os.Stat did, so the probe keeps the
+// semantics pathExists had: a dest that resolves through a symlink is tested
+// at what the link points at, not at the link itself.
+func boundedDestExists(dest string) (bool, error) {
+	_, err := BoundedStat(dest)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return false, err
+	}
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	return true, nil
+}
+
+// ensureWorktreeParentForRelocation is a test seam for the destination parent
+// creation that stalls beneath the bounded worker. Production always uses
+// ensureWorktreeParent.
+var ensureWorktreeParentForRelocation = ensureWorktreeParent
+
+// boundedEnsureWorktreeParent runs ensureWorktreeParent behind the same hard
+// caller bound boundedRelocationPathIdentity applies. The destination parent
+// may live on a stalled NFS/FUSE/sshfs mount, and os.MkdirAll (plus the home
+// presence stat config.MkdirAllUnderAFHome performs) blocks just as hard as
+// os.Stat against it — so an unbounded call here wedges the session in its
+// optimistic Archiving/Restoring state before any of the bounded git steps
+// can run or report (#1917). A timeout surfaces as context.DeadlineExceeded
+// so the caller's noteDeadline latches markRelocationStalled and joins
+// ErrRelocateStateUnknown exactly as a tripped git deadline does.
+//
+// Filesystem syscalls cannot be cancelled in-process, so a truly
+// uninterruptible mount may retain one goroutine for this failed lifecycle
+// attempt; the buffered result still lets a late completion exit, while the
+// daemon and the only durable session record remain responsive.
+func boundedEnsureWorktreeParent(dest string) error {
+	type result struct{ err error }
+	resultC := make(chan result, 1)
+	ensure := ensureWorktreeParentForRelocation // seam read at spawn: the worker may be abandoned
+	go func() {
+		resultC <- result{err: ensure(dest)}
+	}()
+
+	timer := time.NewTimer(relocationIdentityTimeout.Load())
+	defer timer.Stop()
+	select {
+	case observed := <-resultC:
+		return observed.err
+	case <-timer.C:
+		return fmt.Errorf(
+			"timed out after %s while creating destination parent directory for %s: %w",
+			relocationIdentityTimeout.Load(), dest, context.DeadlineExceeded,
+		)
+	}
+}
+
 // worktreeContainsSubmodules identifies the worktree shape that `git worktree
 // move` explicitly does not support: a worktree with an INITIALIZED submodule.
 // Checking before the move keeps the manual move + repair path a deliberate
@@ -539,10 +614,13 @@ func (g *GitWorktree) relocateWorktreeTo(dest, operation string, requiredClaim *
 		reportRelocationResidue(sourceClaim.AlternatePath, dest)
 		return nil
 	}
-	if pathExists(dest) {
+	if destOccupied, destStatErr := boundedDestExists(dest); destStatErr != nil {
+		noteDeadline(destStatErr)
+		return unknownIfCutOff(fmt.Errorf("cannot relocate worktree: could not establish whether destination %s exists: %w", dest, destStatErr))
+	} else if destOccupied {
 		return unknownIfCutOff(fmt.Errorf("cannot relocate worktree: destination %s already exists", dest))
 	}
-	if err := ensureWorktreeParent(dest); err != nil {
+	if err := noteDeadline(boundedEnsureWorktreeParent(dest)); err != nil {
 		return unknownIfCutOff(fmt.Errorf("failed to create destination parent directory for %s: %w", dest, err))
 	}
 	useFallback, inspectErr := worktreeContainsSubmodules(g, src)

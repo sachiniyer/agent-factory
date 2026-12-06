@@ -377,6 +377,12 @@ func restoreSecuredSource(parent *os.File, securedName, sourceName string, sourc
 
 // pathExists reports whether p exists (best-effort: a stat error other than
 // not-exist is treated as "exists" so we never clobber an unreadable path).
+//
+// It is an UNBOUNDED os.Stat retained for test assertions; the relocate path
+// probes destination existence through boundedDestExists (BoundedStat) so a
+// stalled destination filesystem surfaces a deadline instead of wedging
+// teardown forever (#1917). New production callers must use the bounded
+// helpers rather than this unbounded probe.
 func pathExists(p string) bool {
 	_, err := os.Stat(p)
 	return err == nil || !os.IsNotExist(err)
