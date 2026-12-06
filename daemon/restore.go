@@ -801,11 +801,13 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 		// before anything replaces it, and refuse outright if that push does not
 		// land — the same order and the same refusal ArchiveSandbox uses.
 		//
-		// --force-reap still ATTEMPTS the push. The flag means "a failed push must
-		// not stop you", not "do not try": the push is also the only thing that
-		// learns this session's branch from the sandbox, and skipping it would make
-		// the replacement clone the default branch and strand work the operator had
-		// already pushed — which the flag never offered to discard.
+		// --force-reap skips that push entirely: it asks for the sandbox replaced
+		// WITHOUT publishing what it holds, and the push would upload exactly the
+		// unpushed material being discarded. The push is also the only thing that
+		// learns this session's branch from the sandbox, so the arm below requires
+		// the branch be durable already — a guess would clone the default branch
+		// and strand work the operator had already pushed, which the flag never
+		// offered to discard.
 		if force {
 			// Do NOT push. The flag's promise is that the sandbox is replaced without
 			// publishing what it holds, and archive does not merely push commits — it
