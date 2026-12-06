@@ -117,12 +117,35 @@ func TestRelocate_DestParentMkdirStallDoesNotWedge(t *testing.T) {
 	// blocks os.MkdirAll exactly this way.
 	previousEnsure := ensureWorktreeParentForRelocation
 	release := make(chan struct{})
+	workerReturned := make(chan struct{}, 1)
 	ensureWorktreeParentForRelocation = func(worktreePath string) error {
+		defer func() {
+			select {
+			case workerReturned <- struct{}{}:
+			default:
+			}
+		}()
 		<-release
 		return previousEnsure(worktreePath)
 	}
 	t.Cleanup(func() { ensureWorktreeParentForRelocation = previousEnsure })
-	t.Cleanup(func() { close(release) })
+	t.Cleanup(func() {
+		close(release)
+		// The released worker finishes with a real MkdirAll under the test's
+		// temp dir, whose RemoveAll cleanup was registered earlier and so
+		// runs next: no test may end, and no temp dir may be removed, while
+		// a worker it stalled can still write. Awaiting workerReturned is
+		// what stalls the flight-table drain gives the stat stalls — the
+		// signal lands only after the worker's real syscall returned, and a
+		// spawned-but-unscheduled worker still counts, so this wait is
+		// unconditional. The bound keeps a worker that never comes back a
+		// test failure rather than a hung cleanup.
+		select {
+		case <-workerReturned:
+		case <-time.After(30 * time.Second):
+			t.Error("the released ensureWorktreeParent worker did not return; it may still write under the test's temp dir")
+		}
+	})
 
 	useRelocationIdentityTimeoutForTest(t, 50*time.Millisecond)
 

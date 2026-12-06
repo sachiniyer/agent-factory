@@ -582,13 +582,18 @@ func boundWorktreeComponent(repoBase, segment string) string {
 // absent, which handed Setup a path that `git worktree remove -f` resolves
 // through the link onto whatever worktree its target names.
 //
-// BoundedLstat, not os.Lstat: this runs on the archive/restore/create
-// placement path under the daemon's per-session guards, and a bare os.Lstat
-// on a stalled NFS/FUSE/sshfs mount blocks forever before any bounded git
-// step can report, wedging the session in its optimistic Archiving/Restoring
-// state (#1917). BoundedLstat surfaces the stall as a deadline the caller
-// already classifies as a placement timeout, mirroring the bound every other
-// stat on the relocate path uses.
+// BoundedLstat, not os.Lstat: this collision loop runs on create and
+// restore placement, and a bare os.Lstat on a stalled NFS/FUSE/sshfs mount
+// blocks forever — for restore, wedging the row in its optimistic Restoring
+// state under the daemon's per-session guard; for create, hanging the
+// launch (#1917). BoundedLstat surfaces the stall as an ordinary error
+// wrapping context.DeadlineExceeded instead.
+//
+// Ordinary is all it is: the loop runs outside relocateWorktreeTo, so the
+// deadline never reaches noteDeadline — it does not latch
+// markRelocationStalled and does not join ErrRelocateStateUnknown. Create
+// fails with it before any branch, worktree directory or session row
+// exists; restore reports a plain path failure with nothing moved.
 func firstFreeWorktreePath(basePath string) (string, error) {
 	p := basePath
 	for i := 2; ; i++ {
