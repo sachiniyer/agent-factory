@@ -773,11 +773,11 @@ only needs the workspace tooling:
   account-scoped session, the container's own `/proc/1/mountinfo` when af
   verifies the account boundary (#3598). On a credential-mount session it
   is also the re-asserted `PAGER` (as `/bin/cat`).
-- **`false`** — on a credential-mount session, `/bin/false` is the
-  re-asserted value for the askpass and editor selectors (`GIT_ASKPASS`,
-  `SSH_ASKPASS`, `EDITOR`, `VISUAL`). Both `false` and `cat` degrade
-  gracefully if absent: git reports the program missing rather than
-  silently running anything else.
+- **`false`** — on a credential-mount or account-scoped session, `/bin/false`
+  is the value af uses for the askpass selectors (`GIT_ASKPASS`,
+  `SSH_ASKPASS`); on a credential-mount session it is also the `EDITOR`/
+  `VISUAL` re-assert. Both `false` and `cat` degrade gracefully if absent:
+  git reports the program missing rather than silently running anything else.
 - **`env`** — on a credential-mount or account-scoped session, the
   provisioning scripts that run through `execSh`/`execSessionSh`
   re-exec under `env -i` (`trustPathUnpinnedScript`) so af's
