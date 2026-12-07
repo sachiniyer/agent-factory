@@ -11,6 +11,7 @@ import (
 	"github.com/sachiniyer/agent-factory/ui"
 	"github.com/sachiniyer/agent-factory/ui/layout"
 	"github.com/sachiniyer/agent-factory/ui/overlay"
+	"github.com/sachiniyer/agent-factory/ui/tree"
 
 	"github.com/charmbracelet/bubbles/key"
 	tea "github.com/charmbracelet/bubbletea"
@@ -376,7 +377,10 @@ func (h helpTypeGeneral) toContentWidth(contentWidth int) string {
 			{helpKey(keys.KeyJumpTab), "Select tab 1–9 · " + helpKey(keys.KeyOpenPane) + " open · enter attach"},
 			// The unbounded jump-to-tab prompt comes from #3021; keep the issue
 			// reference in source rather than exposing it in the help overlay.
-			{helpKey(keys.KeyJumpTabPrompt), "Jump to any tab by number or name"},
+			// The prompt resolves one session's roster — the focused pane's when
+			// a pane is focused, else the selected session's — so "any tab" was
+			// an overclaim; "this session" is true in both cases (#8209).
+			{helpKey(keys.KeyJumpTabPrompt), "Jump to a tab in this session by number or name"},
 			{helpKey(keys.KeyNewTab), "Choose a terminal or VS Code tab"},
 			{helpKey(keys.KeyCloseTab), "Delete tab · asks first; agent stays"},
 			{helpKey(keys.KeyRenameTab), "Rename a web, process, VS Code or docs tab"},
@@ -387,10 +391,33 @@ func (h helpTypeGeneral) toContentWidth(contentWidth int) string {
 			{"Claude", claudeAttachedScrollControls},
 			{"Codex", codexAttachedScrollControls},
 		}},
+		// The sessions rail's status slot was the one piece of on-screen
+		// vocabulary the overlay never named (#8210). It sits ahead of "Other:"
+		// so the keymap still ends on Quit, and past the top viewport so the
+		// help stills are unchanged.
+		{title: "Rail glyphs:", rows: railGlyphRows()},
 		{title: "Other:", rows: []helpRow{
 			{helpKey(keys.KeyQuit), "Quit"},
 		}},
 	}, contentWidth)
+}
+
+// railGlyphRows is the "Rail glyphs:" legend section (#8210): the icons and
+// meanings come from ui/tree so the legend cannot drift from what the rail
+// draws — a status icon the legend misses fails ui/tree's coverage test. The
+// blank cell a working or in-flight row draws has no glyph to print, so its
+// key column says "(blank)".
+func railGlyphRows() []helpRow {
+	glyphs := tree.StatusGlyphs()
+	rows := make([]helpRow, 0, len(glyphs))
+	for _, g := range glyphs {
+		icon := g.Icon
+		if icon == "" {
+			icon = "(blank)"
+		}
+		rows = append(rows, helpRow{icon, g.Meaning})
+	}
+	return rows
 }
 
 func (h helpTypeInstanceStart) toContent() string {
@@ -405,9 +432,9 @@ func (h helpTypeInstanceStart) toContent() string {
 	// only "1-9" describes a limit the product does not have.
 	openPane, newTab, closeTab := helpKey(keys.KeyOpenPane), helpKey(keys.KeyNewTab), helpKey(keys.KeyCloseTab)
 	jumpAny := helpKey(keys.KeyJumpTabPrompt)
-	tabHelp := keyStyle.Render("1-9/"+jumpAny) + descStyle.Render(fmt.Sprintf(" - Select a tab: digits reach the first nine, %s reaches any by number or name (%s opens it; %s new tab, %s close; tabs live in the tree)", jumpAny, openPane, newTab, closeTab))
+	tabHelp := keyStyle.Render("1-9/"+jumpAny) + descStyle.Render(fmt.Sprintf(" - Select a tab: digits reach the first nine, %s reaches any of its tabs by number or name (%s opens it; %s new tab, %s close; tabs live in the tree)", jumpAny, openPane, newTab, closeTab))
 	if !h.instance.Capabilities().TabManagement {
-		tabHelp = keyStyle.Render("1-9/"+jumpAny) + descStyle.Render(fmt.Sprintf(" - Select a tab: digits reach the first nine, %s reaches any by number or name (%s opens it; tabs live in the tree)", jumpAny, openPane))
+		tabHelp = keyStyle.Render("1-9/"+jumpAny) + descStyle.Render(fmt.Sprintf(" - Select a tab: digits reach the first nine, %s reaches any of its tabs by number or name (%s opens it; tabs live in the tree)", jumpAny, openPane))
 	}
 	// An off-box session has no local worktree and no daemon-side tmux session, so
 	// the local wording ("isolated worktree", "background tmux session", in-pane
