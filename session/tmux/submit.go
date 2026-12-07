@@ -98,6 +98,11 @@ type deliveryObservation struct {
 // payload is the whole normalized text and baselineText the normalized baseline
 // frame; the positional newest-render check reads them (#4884), and the #4200
 // staged-draft remedy reads baselineText to bind its evidence to this paste.
+// baselineGrid carries the baseline's raw grid rows alongside baselineText so
+// boundEvidence's positional-binding branch can re-derive the baseline's own
+// live-composer region and refuse to bind a copy that already sat there — a
+// draft the pre-paste C-u could not clear, the tail analog of the chip branch's
+// growth guard.
 // Baselines
 // prefer the capture after the pre-submit clear (and conservatively
 // fall back to the pre-clear frame if that capture fails), so old prompt text
@@ -112,6 +117,7 @@ type deliveryProbe struct {
 	renderWitnessBaseline int
 	payload               string
 	baselineText          string
+	baselineGrid          string
 	// pasteRunes and pasteLines are this payload's own size in the units the
 	// collapsed-paste chips declare ("[Pasted Content N chars]", "[Pasted text
 	// #k +N lines]"). The #4200 remedy's chip binding uses them to exclude a
@@ -776,6 +782,7 @@ func (p deliveryProbe) withBaseline(content string) deliveryProbe {
 	normalized := normalizeDelivery(content)
 	p.baselineCaptured = true
 	p.baselineText = normalized
+	p.baselineGrid = content
 	if p.completion != "" {
 		p.completionBaseline = strings.Count(normalized, p.completion)
 	}

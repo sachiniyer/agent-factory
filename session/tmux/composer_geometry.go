@@ -84,6 +84,23 @@ func anchorGlyph(row string) string {
 	return ""
 }
 
+// composerGlyph reports the composer glyph leading a row over the recheck's
+// wider glyph set — anchorGlyph plus Codex's Ultra-tier "»". boundEvidence's
+// positional-binding exclusion compares the baseline and boundary composer
+// glyphs to tell a copy that sat in the baseline's own live composer apart from
+// the #8131 scrolled-off echo: an older "›" echo above a "»" composer is a
+// different composer whose copy this paste must have rendered, while a
+// baseline "»" composer holding an identical strand under a boundary "»"
+// composer is the same composer the C-u could not clear.
+func composerGlyph(row string) string {
+	r, _ := utf8.DecodeRuneInString(normalizeDelivery(row))
+	switch r {
+	case '❯', '›', '❭', '>', '»':
+		return string(r)
+	}
+	return ""
+}
+
 // bareComposerGlyphRow reports whether a row is an empty composer prompt: the
 // bare glyph a composer repaints after a submit, or that glyph with the
 // agent's own mid-turn hint (busyComposerHints), and nothing else. A user's

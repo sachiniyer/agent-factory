@@ -81,7 +81,30 @@ func (p deliveryProbe) boundEvidence(boundaryText, boundaryGrid string) stagedEv
 	}
 	region := normalizeDelivery(strings.Join(composerRegion(rows, anchor), ""))
 	if !bound.tail && strings.Contains(region, p.completion) {
-		bound.tail = true
+		// A positional bind must not alias a draft that already sat in the
+		// baseline's own live composer: a draft the pre-paste C-u could not
+		// clear (a busy pane or a vim-NORMAL composer) "is already counted
+		// there and cannot bind" by this function's own contract — the tail
+		// analog of the chip branch's growth guard. The same aliasing once
+		// vetoed the #3293 redelivery through the echo-above-composer route
+		// (#8131); the missing piece is the in-composer route, closed by
+		// re-deriving the baseline's live-composer region and refusing to
+		// bind when the copy was already there. The exclusion applies only
+		// when the baseline's last recognized composer-glyph row is the SAME
+		// composer the boundary hangs the paste in — a different glyph is
+		// the #8131 scrolled-off echo shape (an older "› " echo baseline
+		// under a "»"-led boundary composer), so the copy came from this
+		// paste's render and stays bindable. The raw baseline grid is what
+		// withBaseline stored; the captures it received are physical grid
+		// rows.
+		brows := paneGridRows(xansi.Strip(p.baselineGrid))
+		if banchor := stagedLastComposerAnchor(brows); banchor >= 0 &&
+			composerGlyph(brows[banchor]) == composerGlyph(rows[anchor]) {
+			region0 := normalizeDelivery(strings.Join(composerRegion(brows, banchor), ""))
+			bound.tail = !strings.Contains(region0, p.completion)
+		} else {
+			bound.tail = true
+		}
 	}
 	// A chip binds positionally only when ITS count also grew: a same-sized
 	// chip that predates the paste (an uncleared user draft) must not alias
