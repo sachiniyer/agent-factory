@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/sachiniyer/agent-factory/internal/pathutil"
+	"github.com/sachiniyer/agent-factory/internal/redactx"
 	sessiongit "github.com/sachiniyer/agent-factory/session/git"
 )
 
@@ -415,21 +416,13 @@ func uriStartForPath(s string, start int) (int, bool) {
 		return 0, false
 	}
 	schemeStart := schemeEnd
-	for schemeStart > 0 && isURISchemeByte(prefix[schemeStart-1]) {
+	for schemeStart > 0 && redactx.IsURISchemeByte(prefix[schemeStart-1]) {
 		schemeStart--
 	}
-	if schemeStart == schemeEnd || !isASCIIAlpha(prefix[schemeStart]) {
+	if schemeStart == schemeEnd || !redactx.IsASCIIAlpha(prefix[schemeStart]) {
 		return 0, false
 	}
 	return schemeStart, true
-}
-
-func isURISchemeByte(b byte) bool {
-	return isASCIIAlpha(b) || b >= '0' && b <= '9' || b == '+' || b == '-' || b == '.'
-}
-
-func isASCIIAlpha(b byte) bool {
-	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
 }
 
 // The URI-path boundary pair: inside a percent-decoded URI path view, a
