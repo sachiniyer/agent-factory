@@ -41,7 +41,10 @@ func (m *home) showJumpTabPrompt() (tea.Model, tea.Cmd) {
 	if m.store.GetSelectedInstance() == nil {
 		return m, m.handleNotice(m.tabRosterRefusal("jump to a tab"))
 	}
-	m.promptOverlay = overlay.NewPromptOverlay("Jump to tab (number or name)", "")
+	// The title names the scope the prompt resolves against — this session's
+	// roster (the focused pane's when a pane is focused) — since the bare
+	// "Jump to tab" left the fleet-wide reading open (#8209).
+	m.promptOverlay = overlay.NewPromptOverlay("Jump to tab in this session (number or name)", "")
 	// The widget is the naming form's initial-prompt field; handleStateJumpTab
 	// re-owns its keys (see below), so it must also own the copy that describes
 	// them. Inheriting the composer's told the operator "enter newline" while
