@@ -443,11 +443,16 @@ func NewGitWorktreeNamed(repoPath string, sessionName string, branchName string)
 // and RestoreWorktreePath (archive restore, #1540) share, so both honor
 // worktree_root identically. Subdirectory mode nests the branch name under
 // $AF_HOME/worktrees; sibling mode nests {repoName}-{safeSessionName} beside the
-// repo. The base path is validated to sit strictly inside worktreeDir (#461) and
-// a numeric suffix is appended when it is already occupied.
+// repo. The base path is validated to sit strictly inside worktreeDir (#461),
+// refused if an ancestor is itself a registered worktree (so no session's
+// worktree can ever nest inside another's under the shared subdirectory root),
+// and a numeric suffix is appended when it is already occupied.
 func resolveWorktreePlacement(cfg *config.Config, repoRoot, worktreeDir, sessionName, branchName string) (string, error) {
 	basePath, err := preferredWorktreePlacement(cfg, repoRoot, worktreeDir, sessionName, branchName)
 	if err != nil {
+		return "", err
+	}
+	if err := rejectNestedWorktreePlacement(basePath, worktreeDir); err != nil {
 		return "", err
 	}
 	return firstFreeWorktreePath(basePath)
@@ -465,11 +470,24 @@ func preferredWorktreePlacement(cfg *config.Config, repoRoot, worktreeDir, sessi
 		// block a restore the title-based path could still complete — so fall back
 		// to the sanitized session name as the leaf. A freshly created session
 		// always has a branch, so this fallback only ever engages on restore.
+		//
+		// The branch-derived leaf is collapsed into a SINGLE path component
+		// (subdirectoryLeafForBranch replaces "/" with "-"). Branch names keep
+		// "/" (the default branch_prefix ends in "/"), and a raw "/"-bearing leaf
+		// joined under the SHARED {AF_HOME}/worktrees root can place one repo's
+		// worktree inside another's directory, so the outer session's
+		// Cleanup()/ArchiveWorktree() recursively deletes or relocates the inner
+		// — silent, unrecoverable data loss. A single-component leaf can never be
+		// an ancestor or descendant of another, so no worktree can nest. The
+		// collision suffix (-N) still disambiguates distinct branches that
+		// compress to the same leaf.
 		leaf := branchName
-		if strings.TrimSpace(leaf) == "" {
-			// The fallback leaf is a standalone component (no repo-name prefix), so
-			// bound it against NAME_MAX on its own. Branch-derived leaves are already
-			// bounded per component by SanitizeBranchName.
+		if strings.TrimSpace(leaf) != "" {
+			leaf = subdirectoryLeafForBranch(leaf)
+		} else {
+			// The fallback leaf is a standalone component (no repo-name prefix),
+			// so bound it against NAME_MAX on its own. Branch-derived leaves are
+			// bounded by subdirectoryLeafForBranch.
 			leaf = DerivedWorktreeSubdirectoryTitleSegment(sessionName)
 			if leaf == "" {
 				leaf = "session"
@@ -501,6 +519,97 @@ func preferredWorktreePlacement(cfg *config.Config, repoRoot, worktreeDir, sessi
 		return "", fmt.Errorf("invalid session name %q: would place worktree outside %s", sessionName, worktreeDir)
 	}
 	return basePath, nil
+}
+
+// subdirectoryLeafForBranch compresses a branch name into a single filesystem
+// path component for use as the subdirectory-mode worktree leaf. Branch names
+// keep "/" (the default branch_prefix ends in "/", so refs look like
+// "<user>/<title>"), and a raw "/"-bearing leaf joined under the shared
+// {AF_HOME}/worktrees root can place one repo's worktree inside another's
+// directory — the outer session's Cleanup()/ArchiveWorktree() then recursively
+// deletes or relocates the inner, silent, unrecoverable data loss (the
+// 02d8598 regression, which removed the randomizing hex suffix that had made
+// such nesting practically unreachable).
+//
+// Replacing "/" with "-" collapses the branch into one component, mirroring
+// what the no-branch title-derived fallback leaf already does
+// (worktreePathTitleSegment strips "/") and what sibling mode's segment does,
+// so no worktree can be an ancestor or descendant of another under the shared
+// root. The collision suffix (-N) in firstFreeWorktreePath still disambiguates
+// distinct branches that compress to the same leaf (e.g. "user/release" and
+// "user-release" both -> "user-release", the second gets "-2").
+//
+// The leaf is bounded against NAME_MAX with the collision-suffix reserve so the
+// directory name and the .git/worktrees/<id> admin dir git derives from its
+// basename both fit (#2528).
+func subdirectoryLeafForBranch(branchName string) string {
+	leaf := strings.ReplaceAll(branchName, "/", "-")
+	leaf = strings.Trim(leaf, "-")
+	leaf = boundWorktreeComponent("", leaf)
+	if leaf == "" {
+		leaf = "session"
+	}
+	return leaf
+}
+
+// rejectNestedWorktreePlacement refuses a candidate worktree path whose ancestor
+// directory is itself a registered worktree. Under worktree_root=subdirectory
+// every repository shares one root, and a leaf that spans multiple path
+// components (a branch name with "/") can place one session's worktree inside
+// another repo's; the outer session's Cleanup()/ArchiveWorktree() then
+// recursively deletes or relocates the inner — silent data loss. subdirectory-
+// LeafForBranch already collapses a branch name into a single component so
+// nesting cannot arise on the placement it derives, but this walk is the
+// symmetric guard that also refuses any future reintroduction: it walks each
+// intermediate ancestor between worktreeDir and the candidate, and refuses if
+// one holds a worktree's `.git` pointer file. A single-component leaf has no
+// intermediate ancestors, so the common case walks nothing.
+//
+// BoundedLstat keeps the walk bounded like every other placement-time
+// filesystem probe (#1917): a stalled NFS/FUSE mount surfaces as a deadline
+// rather than wedging create/restore.
+func rejectNestedWorktreePlacement(basePath, worktreeDir string) error {
+	absBase, err := filepath.Abs(basePath)
+	if err != nil {
+		return fmt.Errorf("cannot resolve worktree placement %s: %w", basePath, err)
+	}
+	absDir, err := filepath.Abs(worktreeDir)
+	if err != nil {
+		return fmt.Errorf("cannot resolve worktree root %s: %w", worktreeDir, err)
+	}
+	rel, err := filepath.Rel(absDir, absBase)
+	if err != nil {
+		return nil // Unrelated paths cannot nest; the strict-inside guard covers containment.
+	}
+	rel = filepath.ToSlash(rel)
+	if rel == "." || rel == "" || rel == ".." || strings.HasPrefix(rel, ".."+"/") {
+		return nil // basePath is the root or escapes it; no ancestors to walk.
+	}
+	parts := strings.Split(rel, "/")
+	// Walk every intermediate directory between the root and the leaf, excluding
+	// the root itself and the candidate leaf. A single-component leaf has none.
+	ancestor := absDir
+	for i := 0; i < len(parts)-1; i++ {
+		ancestor = filepath.Join(ancestor, parts[i])
+		_, lerr := BoundedLstat(filepath.Join(ancestor, ".git"))
+		if lerr == nil {
+			// A `.git` entry at an ancestor means it is itself a registered
+			// worktree (or a repository root). Placing this session's worktree
+			// beneath it risks wholesale deletion/relocation on the ancestor's
+			// Cleanup/Archive — the exact silent data loss this guard exists to
+			// prevent.
+			return fmt.Errorf(
+				"refusing worktree placement %s: ancestor %s is a registered worktree, "+
+					"and nesting one session's worktree inside another's risks silent data loss "+
+					"on the outer session's cleanup or archive",
+				basePath, ancestor,
+			)
+		}
+		if !os.IsNotExist(lerr) {
+			return fmt.Errorf("cannot check ancestor %s for a nested worktree: %w", ancestor, lerr)
+		}
+	}
+	return nil
 }
 
 // DerivedWorktreePathTitleSegment returns the user-title-derived part of the
