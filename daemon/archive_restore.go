@@ -482,8 +482,9 @@ func (m *Manager) moveArchivedWorktreeBack(repoID, title string, instance *sessi
 	}
 	// Honor the configured worktree_root placement, exactly as session creation
 	// does (#1540): a subdirectory user's worktree is restored under
-	// $AF_HOME/worktrees/<branch>, not stranded beside the repo. The branch is
-	// needed only for subdirectory placement.
+	// $AF_HOME/worktrees/, in one directory named after the branch with each "/"
+	// replaced by "-", not stranded beside the repo. The branch is needed only
+	// for subdirectory placement.
 	beforeRestoreWorktreePath()
 	dest, err := sessiongit.RestoreWorktreePath(repoPath, title, instance.GetBranch())
 	if err != nil {
