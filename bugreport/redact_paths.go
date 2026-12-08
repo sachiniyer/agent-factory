@@ -205,7 +205,18 @@ func (r *redactor) rootReplacements() []pathRoot {
 	out := make([]pathRoot, 0, 2*len(r.roots)+2)
 	out = append(out, r.roots...)
 	if home := normalizeRoot(r.home); home != "" {
-		out = append(out, pathRoot{path: home, token: "~"})
+		// $HOME goes through rootSpellings — raw plus symlink-resolved — for the
+		// same reason every other root does: macOS hands /var where the kernel
+		// reports /private/var, and a Linux $HOME that is itself a symlink
+		// (NFS/autofs) gives os.Executable and filepath.EvalSymlinks the resolved
+		// spelling. Registering only the raw spelling left the alias un-collapsed,
+		// leaking the home-directory layout the ~ token exists to withhold and
+		// falling back to the whole-field marker for path fields spelled through
+		// the alias. The display (invalid-UTF-8) augmentation below walks out, so
+		// both home spellings get their display form as well.
+		for _, spelling := range rootSpellings(home) {
+			out = append(out, pathRoot{path: spelling, token: "~"})
+		}
 	}
 	for _, root := range out[:len(out):len(out)] {
 		if display := strings.ToValidUTF8(root.path, "\uFFFD"); display != root.path {
