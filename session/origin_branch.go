@@ -49,23 +49,3 @@ func lsRemoteBranch(originURL, branch string, timeout time.Duration) (out []byte
 	}
 	return nil, false, fmt.Errorf("git ls-remote: %w: %s", err, strings.TrimSpace(stderr.String()+string(out)))
 }
-
-// OriginBranchHead is the commit refs/heads/<branch> names on the origin of the
-// repository at repoRoot: "" with a nil error when origin has no such branch,
-// and an error when af could not ask. It asks within timeout. A var so tests
-// need no remote.
-var OriginBranchHead = func(repoRoot, branch string, timeout time.Duration) (string, error) {
-	out, found, err := lsRemoteBranch(originRemoteURL(repoRoot), branch, timeout)
-	if err != nil || !found {
-		return "", err
-	}
-	ref := "refs/heads/" + branch
-	for _, line := range strings.Split(string(out), "\n") {
-		if f := strings.Fields(line); len(f) == 2 && f[1] == ref {
-			return f[0], nil
-		}
-	}
-	// ls-remote matches a pattern by its tail, so a hit can be another ref
-	// ending in this one: origin has no branch by exactly this name.
-	return "", nil
-}
