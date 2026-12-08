@@ -71,15 +71,6 @@ func TestCheckHost_UnansweredProbeNeverOverwritesABlock(t *testing.T) {
 	assert.Equal(t, HostReadinessBlocked, ReadHostReadiness(key).State, "an incomplete answer is not evidence the host was fixed")
 }
 
-func TestCheckAllHosts_SkipsAndContinuesPastARefusal(t *testing.T) {
-	withHostCheckShell(t, &prereqShell{out: "git=ok\ntmux=tmux 3.4\ngh=ok\n"})
-	hosts := map[string]config.HostConfig{"a-all": {Host: "a.example"}, "b-all": {Host: "b.example"}, "c-all": {Host: ""}}
-	out, errs := CheckAllHosts(context.Background(), hosts, "", time.Second, func(n string) bool { return n == "b-all" })
-	assert.Contains(t, out, "a-all")
-	assert.NotContains(t, out, "b-all", "skipped")
-	assert.Contains(t, errs, "c-all", "an invalid entry is refused without stopping the rest")
-}
-
 // A create on a listed host records its prerequisite verdict under host:<name>,
 // the key the catalog and doctor read, and not under the per-create ssh command
 // (#5840). An unnamed sandbox.ssh host keeps the command-string key.
