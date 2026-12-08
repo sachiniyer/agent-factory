@@ -64,7 +64,7 @@ func writeRuntimeFile(t *testing.T, home string, pid int) string {
 
 // TestCleanupDaemonRuntimeFiles_ZeroDeadlineDoesNotHangOnWedgedSocket is the
 // regression for the unbounded FIRST control-socket probe in
-// cleanupDaemonRuntimeFiles. The public StopDaemon path (af daemon stop, af
+// cleanupDaemonRuntimeFiles. The public StopDaemon path (af daemon adopt, af
 // reset) passes time.Time{} here; pre-fix that zero deadline flowed straight
 // into pingDaemonUntil → callDaemonNoEnsureAttemptBefore, which skipped
 // conn.SetDeadline (the RPC deadline is gated on !deadline.IsZero()), so

@@ -266,7 +266,7 @@ func TestInstallAutostartRefusesASymlinkedPlistBeforeBootingOut(t *testing.T) {
 }
 
 // Uninstall is the other remove, and it SURFACES the refusal rather than logging
-// it: `af daemon autostart uninstall` reporting success while the link survives
+// it: `af daemon uninstall` reporting success while the link survives
 // would be the worst of both.
 func TestUninstallAutostartRefusesASymlinkedUnitFile(t *testing.T) {
 	dir := withAutostartTestEnv(t, "linux")

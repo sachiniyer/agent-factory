@@ -561,7 +561,7 @@ func DeleteAllTasks() error {
 		// Unlinks the PATH, including when it is a symlink — unchanged by #3672,
 		// which moved the write side to follow. The asymmetry is deliberate and
 		// mild here: a wipe that removed the target instead would leave the link
-		// dangling and the next `af task add` refusing it, and one that removed
+		// dangling and the next `af tasks add` refusing it, and one that removed
 		// both would delete a file in the user's dotfiles. Unlinking the link
 		// loses no data (the target keeps its content, and af stops reading it),
 		// so the conservative answer stands until #3672 says otherwise.

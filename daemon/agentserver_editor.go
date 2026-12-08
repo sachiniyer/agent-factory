@@ -53,7 +53,7 @@ type agentEditor struct {
 // editorNamespace names this workspace's own record directory. Sessions on one host
 // share an ssh user and an af home, and a host can also run an af daemon (the
 // daemon-on-a-sandbox topology): the daemon's shutdown sweep, its orphan sweep and
-// `af stop` list the daemon's directory only, and this workspace's editor records
+// `StopDaemon` list the daemon's directory only, and this workspace's editor records
 // live in a directory of their own, so neither can match the other's processes.
 // Keyed by the stable id, it also keeps one session's sweeps off another's.
 func (hs *headlessServer) editorNamespace() string {
