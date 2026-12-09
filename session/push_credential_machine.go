@@ -146,7 +146,7 @@ func (m RuntimeMachine) Identity() MachineIdentity {
 		hosts = append(hosts, dest)
 	}
 	for _, h := range hosts {
-		h = canonicalMachineName(h)
+		h = canonicalMachineName(machineHostOnly(h))
 		if h == "" {
 			continue
 		}
@@ -174,6 +174,18 @@ func (m RuntimeMachine) Identity() MachineIdentity {
 func canonicalMachineName(h string) string {
 	h = strings.ToLower(strings.Trim(strings.TrimSpace(h), "[]"))
 	return strings.TrimSuffix(h, ".")
+}
+
+// machineHostOnly is a configured ssh address's host alone. The runtime accepts
+// "host:port" (resolveSSHHostPort), and the port names no machine: "box:2222"
+// runs on "box". An address the runtime itself would refuse keeps its spelling
+// — it stays a name that does not resolve, which is the fail-closed answer.
+func machineHostOnly(address string) string {
+	host, _, err := resolveSSHHostPort(address, 0)
+	if err != nil {
+		return address
+	}
+	return host
 }
 
 // shortNameOf reports whether short, a name with no dot, is the first label of

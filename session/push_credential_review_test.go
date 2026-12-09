@@ -241,6 +241,40 @@ func TestRuntimeMachineSharesIsConservative(t *testing.T) {
 	}
 }
 
+// Codex P2 on #6433's merged head: the ssh runtime accepts an address with an
+// embedded port (resolveSSHHostPort's own grammar), so "box:2222" is the
+// machine "box". Resolving the whole string marked a named machine Unproven —
+// refusing its placement while any host is licensed, and writing an
+// unconfirmed taint that blocks licensing everywhere otherwise.
+func TestRuntimeMachineIdentityDropsAnEmbeddedPort(t *testing.T) {
+	t.Cleanup(SetMachineLookupForTest(map[string][]string{
+		"box1.example": {"198.51.100.7"},
+	}))
+	for name, tc := range map[string]struct {
+		host     string
+		names    []string
+		addrs    []string
+		unproven bool
+	}{
+		"name with a port":                       {"box1.example:2222", []string{"box1.example"}, []string{"198.51.100.7"}, false},
+		"literal with a port":                    {"198.51.100.7:2222", nil, []string{"198.51.100.7"}, false},
+		"bracketed IPv6 with a port":             {"[2001:db8::7]:2222", nil, []string{"2001:db8::7"}, false},
+		"a service-name port":                    {"box1.example:ssh", []string{"box1.example"}, []string{"198.51.100.7"}, false},
+		"a bare IPv6 literal":                    {"2001:db8::7", nil, []string{"2001:db8::7"}, false},
+		"no port":                                {"box1.example", []string{"box1.example"}, []string{"198.51.100.7"}, false},
+		"a port with no host stays unproven":     {":2222", []string{":2222"}, nil, true},
+		"an out-of-range port stays unproven":    {"box1.example:99999", []string{"box1.example:99999"}, nil, true},
+		"an unknown service port stays unproven": {"box1.example:definitelynotaservice", []string{"box1.example:definitelynotaservice"}, nil, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			id := RuntimeMachine{Host: tc.host}.Identity()
+			assert.Equal(t, tc.names, id.Names)
+			assert.Equal(t, tc.addrs, id.Addrs)
+			assert.Equal(t, tc.unproven, id.Unproven != "", "Unproven = %q", id.Unproven)
+		})
+	}
+}
+
 // Codex P1 on #6433 at 3abfd87: a sandbox.ssh's destination can be remapped by
 // ssh_config (-F, ~/.ssh/config, HostName), so the machine is what ssh itself
 // reports with -G, and anything af can't prove is Unknown.
