@@ -2413,7 +2413,13 @@
           }
         }
       },
-      "SetConfigValueRequest": {},
+      "SetConfigValueRequest": {
+        "tui": {
+          "hosts_edit.host.remote_env": {
+            "ok": "The `,` config overlay's host add-form edits connectivity fields only — the remote_env leaf (#8236) is operator-owned and set through `af config set hosts.<name>.remote_env` or the config file, both of which ride the same daemon hosts_edit write path."
+          }
+        }
+      },
       "RebindProjectRequest": {
         "cli": {
           "expected_root": {
@@ -2963,6 +2969,9 @@
         },
         "hosts_edit.host.use_ssh_config": {
           "ok": "The web DOES send this — inside the whole HostConfig object it passes under hosts_edit.host (the HostsEdit.host literal in web/src/index.ts doHostAdd, typed by web/src/types.ts HostEntry). The derivation reads one level of nesting, so the inner fields are declared rather than derived; every one the add form fills rides inside that object."
+        },
+        "hosts_edit.host.remote_env": {
+          "ok": "The web host add-form does not render a remote_env field — HostEntry in web/src/types.ts carries connectivity fields only. The leaf (#8236) is operator-owned and set through `af config set hosts.<name>.remote_env` or the config file, both riding the same hosts_edit write path."
         }
       },
       "ListAccounts": {

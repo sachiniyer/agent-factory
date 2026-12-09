@@ -55,6 +55,7 @@ var globalConfigReadOrder = []string{
 	"program_overrides",
 	"default_accounts",
 	"session_env_passthrough",
+	"remote_env",
 	"sandbox_agent_config",
 	"auto_update",
 	"network.listen_addr",

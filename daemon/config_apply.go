@@ -156,6 +156,12 @@ var keyDiff = map[string]func(a, b *config.Config) bool{
 	"session_env_passthrough": func(a, b *config.Config) bool {
 		return !reflect.DeepEqual(a.SessionEnvPassthrough, b.SessionEnvPassthrough)
 	},
+	// The injected-env table (#8236) resolves at each off-box provision from
+	// the live config, so a save is in force for the next session create —
+	// applied live (config/effect.go classifies it EffectAppliedLive).
+	"remote_env": func(a, b *config.Config) bool {
+		return !reflect.DeepEqual(a.RemoteEnv, b.RemoteEnv)
+	},
 	"on_archive_command":   func(a, b *config.Config) bool { return a.OnArchiveCommand != b.OnArchiveCommand },
 	"move_cmd":             func(a, b *config.Config) bool { return a.MoveCmd != b.MoveCmd },
 	"sandbox_agent_config": func(a, b *config.Config) bool { return !reflect.DeepEqual(a.SandboxAgentConfig, b.SandboxAgentConfig) },
