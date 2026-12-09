@@ -1829,6 +1829,25 @@
       "verdict": "deliberate",
       "issue": "#5848",
       "notes": "The web renders the docs tab kind (session.TabKindDocs) as the proposal editor. the TUI's proposal editor is a recorded non-goal (#5848; goals.md: 'The TUI does not get an editor. The Docs tab is web only.'); the TUI's handling of an existing docs tab IS docsTabPlaceholder, a pane that says so and hands the user `af proposal path <slug>` for a terminal view — the surface's designed analogue, not a missing editor."
+    },
+    {
+      "id": "mail.mailbox",
+      "title": "Send to and read the agent mailbox",
+      "tui": {
+        "status": "n/a",
+        "pointer": ""
+      },
+      "web": {
+        "status": "no",
+        "pointer": ""
+      },
+      "cli": {
+        "status": "yes",
+        "pointer": "api/mail.go mailSendCmd/mailCheckCmd/mailListCmd/mailShowCmd → POST /v1/{Send,Check,List,Get}Mail (daemon/mail.go); the gob control socket carries the same methods via daemon.CallMail"
+      },
+      "verdict": "deliberate",
+      "issue": "#8235",
+      "notes": "PR 2 of the agent-mailbox epic is local-only by contract: the store lives under <AF home>/mail/<repoID>/ on this machine's daemon, none of the routes is sandboxAllowed, and each verb refuses a remote --target in-verb (api/mail.go mailVerbGuard). The web cell is 'no' rather than a gap: the browser reaches these routes only after the epic's sandbox/web milestone wires the credential-bound caller identity, which is what a web caller would have to be. The tui cell is n/a — the mailbox's surfaces are the operator CLI and the in-pane agent verbs of the epic's later PRs; the design docs scope no TUI mail view. Sender identity is never request-supplied: the daemon stamps `from` from the resolved caller (a bound session's title, or human), so field_coverage records the CLI's `from` as a non-send by contract, not a missing option."
     }
   ],
   "ledger": {
@@ -1933,7 +1952,11 @@
       "af token rotate": "daemon.token",
       "af token show": "daemon.token",
       "af upgrade": "install.upgrade",
-      "af version": "meta.discovery"
+      "af version": "meta.discovery",
+      "af mail send": "mail.mailbox",
+      "af mail check": "mail.mailbox",
+      "af mail list": "mail.mailbox",
+      "af mail show": "mail.mailbox"
     },
     "routes": {
       "GET /v1/health": "-",
@@ -1996,7 +2019,11 @@
       "POST /v1/SuggestSessionName": "-",
       "POST /v1/TriggerTask": "task.trigger",
       "POST /v1/UnsetConfigValue": "config.unset-global-alias",
-      "POST /v1/UpdateTask": "task.edit"
+      "POST /v1/UpdateTask": "task.edit",
+      "POST /v1/SendMail": "mail.mailbox",
+      "POST /v1/CheckMail": "mail.mailbox",
+      "POST /v1/ListMail": "mail.mailbox",
+      "POST /v1/GetMail": "mail.mailbox"
     },
     "tui_bindings": {
       "archive": "session.archive",
@@ -2389,7 +2416,31 @@
       "af upgrade --help": "meta.discovery",
       "af upgrade --ignore-active-upgrade": "install.upgrade",
       "af upgrade --no-restart": "install.upgrade",
-      "af version --help": "meta.discovery"
+      "af version --help": "meta.discovery",
+      "af mail --help": "meta.discovery",
+      "af mail --json": "cli.json-envelope",
+      "af mail --repo": "project.switch",
+      "af mail check --from": "mail.mailbox",
+      "af mail check --help": "meta.discovery",
+      "af mail check --limit": "mail.mailbox",
+      "af mail check --peek": "mail.mailbox",
+      "af mail check --type": "mail.mailbox",
+      "af mail check --wait": "mail.mailbox",
+      "af mail list --from": "mail.mailbox",
+      "af mail list --help": "meta.discovery",
+      "af mail list --limit": "mail.mailbox",
+      "af mail list --since": "mail.mailbox",
+      "af mail list --to": "mail.mailbox",
+      "af mail list --unhandled": "mail.mailbox",
+      "af mail send --body": "mail.mailbox",
+      "af mail send --body-file": "mail.mailbox",
+      "af mail send --help": "meta.discovery",
+      "af mail send --payload": "mail.mailbox",
+      "af mail send --reply-to": "mail.mailbox",
+      "af mail send --subject": "mail.mailbox",
+      "af mail send --to": "mail.mailbox",
+      "af mail send --type": "mail.mailbox",
+      "af mail show --help": "meta.discovery"
     }
   },
   "field_coverage": {
@@ -2940,7 +2991,38 @@
           }
         }
       },
-      "PruneSessionsRequest": {}
+      "PruneSessionsRequest": {},
+      "SendMailRequest": {
+        "cli": {
+          "from": {
+            "ok": "From is never honored — the daemon stamps the sender from the resolved caller identity, a bound session's title or human (daemon/mail.go resolveMailCaller). The wire field exists so a sandbox-bound caller can be refused for naming a sender at all; the operator CLI never sends it."
+          },
+          "repo_path": {
+            "ok": "The CLI scopes by repo_id: mailCaller resolves --repo or the current directory's project client-side and sends the id. repo_path exists for a caller that holds only a daemon-host path (the sandbox callback, a later epic PR)."
+          }
+        }
+      },
+      "CheckMailRequest": {
+        "cli": {
+          "repo_path": {
+            "ok": "The CLI scopes by repo_id: mailCaller resolves --repo or the current directory's project client-side and sends the id. repo_path exists for a caller that holds only a daemon-host path (the sandbox callback, a later epic PR)."
+          }
+        }
+      },
+      "ListMailRequest": {
+        "cli": {
+          "repo_path": {
+            "ok": "The CLI scopes by repo_id: mailCaller resolves --repo or the current directory's project client-side and sends the id. repo_path exists for a caller that holds only a daemon-host path (the sandbox callback, a later epic PR)."
+          }
+        }
+      },
+      "GetMailRequest": {
+        "cli": {
+          "repo_path": {
+            "ok": "The CLI scopes by repo_id: mailCaller resolves --repo or the current directory's project client-side and sends the id. repo_path exists for a caller that holds only a daemon-host path (the sandbox callback, a later epic PR)."
+          }
+        }
+      }
     },
     "web_rpcs": {
       "SetAttention": {
