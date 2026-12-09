@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/sachiniyer/agent-factory/log"
+	"github.com/sachiniyer/agent-factory/task"
 )
 
 // sleepStopAware waits d, or returns false immediately when a stop arrives:
@@ -283,9 +284,28 @@ func (w *taskWatcher) drainLoop() {
 				if parkLog.allow("target-lost", time.Now()) {
 					log.InfoLog.Printf("watch task %s: target session is marked lost; holding %d queued event(s) until %s — repeats at most every %s while this holds (#8150)", w.taskID, w.queue.pendingCount(), backedOff.next.Format(time.RFC3339), watcherParkLogInterval)
 				}
-				if !w.sleepStopAware(time.Until(backedOff.next)) {
-					w.stopDraining()
-					return
+				// Hold in slices capped at the base cadence, re-checking the row
+				// between them: a retarget clears the refusal count on the store
+				// (TaskUpdate.apply) while watcherSignature excludes
+				// target_session, so no restart wakes this drainer — one unbroken
+				// wait would sit out the old target's whole window with its
+				// replacement starving behind the head.
+				for {
+					wait := time.Until(backedOff.next)
+					if wait <= 0 {
+						break
+					}
+					if !w.sleepStopAware(min(wait, w.sup.drainBaseBackoff)) {
+						w.stopDraining()
+						return
+					}
+					cur, gerr := task.GetTask(w.taskID)
+					if gerr != nil {
+						break
+					}
+					if _, gated := task.BackedOffToLostTarget(*cur, time.Now()); !gated {
+						break
+					}
 				}
 				continue
 			}
