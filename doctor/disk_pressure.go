@@ -20,17 +20,23 @@ import (
 // Every target is statfs'ed, but rows are emitted per FILESYSTEM (device):
 // the AF home and a subdirectory-mode worktree parent usually share one
 // mount, and reporting it twice would read as two findings about one disk.
-func checkDiskPressure(ctx *scanContext, report *Report, repoRoot string, repoErr error, mode string) {
+func checkDiskPressure(ctx *scanContext, report *Report, repo *config.RepoContext, repoErr error, mode string) {
 	targets := []string{ctx.opts.ConfigDir}
 	switch mode {
 	case config.WorktreeRootSubdirectory:
 		targets = append(targets, filepath.Join(ctx.opts.ConfigDir, "worktrees"))
 	case config.WorktreeRootSibling:
-		// The sibling worktree parent is the repo root's parent; a repo that
-		// could not be probed has no answer here, and the worktrees row above
-		// already says why. Probe the home alone rather than guess.
-		if repoErr == nil {
-			targets = append(targets, filepath.Dir(repoRoot))
+		// Sibling worktrees land beside the repository's IDENTITY root —
+		// getWorktreeDirectoryForRepoWithConfig resolves through
+		// config.ResolveMainRepoRoot, which for a bare repository's linked
+		// worktree is the bare directory, not RepoContext.Root (the linked
+		// checkout itself). Measuring Root's parent would stat the
+		// filesystem the checkout sits on, not the one new worktrees will
+		// fill. A repo that could not be probed has no answer here, and the
+		// worktrees row already says why — probe the home alone rather than
+		// guess.
+		if repoErr == nil && repo != nil && repo.IdentityRoot != "" {
+			targets = append(targets, filepath.Dir(repo.IdentityRoot))
 		}
 	}
 

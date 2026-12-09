@@ -3,6 +3,7 @@ package daemon
 import (
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
@@ -62,11 +63,33 @@ func (m *Manager) checkDiskPressure() {
 // against the latched state: a fresh crossing under the warn watermark logs
 // one WARNING, a recovery back above it one INFO.
 func (m *Manager) pollDiskPressure(targets []string) {
+	// Every probe carries its own bounded flight, but measured sequentially
+	// N stalled mounts would still stack N bounds on the poll goroutine —
+	// N×2s of suspended status refreshes and a delayed shutdown. The probes
+	// are independent, so they run concurrently: the pass costs the bound
+	// once regardless of target count, and a wedged mount stalls only its
+	// own flight.
+	type result struct {
+		dir  string
+		info fsprobe.SpaceInfo
+		err  error
+	}
+	results := make([]result, len(targets))
+	var wg sync.WaitGroup
+	for i, dir := range targets {
+		wg.Add(1)
+		go func(i int, dir string) {
+			defer wg.Done()
+			info, err := fsprobe.Space(dir)
+			results[i] = result{dir: dir, info: info, err: err}
+		}(i, dir)
+	}
+	wg.Wait()
+
 	var order []uint64
 	byDevice := map[uint64]*diskPressureReading{}
-	for _, dir := range targets {
-		info, err := fsprobe.Space(dir)
-		if err != nil {
+	for _, res := range results {
+		if res.err != nil {
 			// An unmeasurable filesystem is no crossing — a remote session's
 			// worktree path does not exist locally, and a stalled mount's
 			// bounded non-answer is an unknown, not a verdict. Doctor is the
@@ -74,13 +97,13 @@ func (m *Manager) pollDiskPressure(targets []string) {
 			// than crying low on no evidence.
 			continue
 		}
-		r, ok := byDevice[info.Device]
+		r, ok := byDevice[res.info.Device]
 		if !ok {
-			r = &diskPressureReading{info: info}
-			byDevice[info.Device] = r
-			order = append(order, info.Device)
+			r = &diskPressureReading{info: res.info}
+			byDevice[res.info.Device] = r
+			order = append(order, res.info.Device)
 		}
-		r.paths = append(r.paths, dir)
+		r.paths = append(r.paths, res.dir)
 	}
 	if m.diskPressure.low == nil {
 		m.diskPressure.low = map[uint64][]string{}
@@ -120,15 +143,19 @@ func (m *Manager) pollDiskPressure(targets []string) {
 
 // diskPressureTargets returns the directories whose filesystems the watch
 // measures: the AF home (every state write, log, and archive lands there —
-// the filesystem the sightings' ENOSPC hit) plus each distinct parent
-// directory of a session's worktree path, which is the worktree root in both
-// layouts — sibling-mode sessions sit beside their repo, subdirectory-mode
-// ones under the home's worktrees/. Sessions with no local worktree path
-// contribute nothing.
+// the filesystem the sightings' ENOSPC hit) plus, for each session with a
+// local worktree path, the worktree path itself and its parent. The
+// worktree covers where the session actually writes — an in-place session's
+// workspace can be its own mount point, whose parent is a different
+// filesystem — and the parent covers where NEW sibling worktrees land. The
+// device fold collapses the common same-mount case into one verdict.
+// Sessions with no local worktree path contribute nothing.
 func (m *Manager) diskPressureTargets() []string {
 	var dirs []string
+	seen := map[string]bool{}
 	if home, err := config.GetConfigDir(); err == nil {
 		dirs = append(dirs, home)
+		seen[home] = true
 	}
 	m.mu.Lock()
 	instances := make([]*session.Instance, 0, len(m.instances))
@@ -136,16 +163,16 @@ func (m *Manager) diskPressureTargets() []string {
 		instances = append(instances, inst)
 	}
 	m.mu.Unlock()
-	seen := map[string]bool{}
 	for _, inst := range instances {
 		if inst == nil {
 			continue
 		}
 		if path := inst.GetWorktreePath(); path != "" {
-			parent := filepath.Dir(path)
-			if !seen[parent] {
-				seen[parent] = true
-				dirs = append(dirs, parent)
+			for _, dir := range []string{path, filepath.Dir(path)} {
+				if !seen[dir] {
+					seen[dir] = true
+					dirs = append(dirs, dir)
+				}
 			}
 		}
 	}

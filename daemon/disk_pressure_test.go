@@ -3,6 +3,7 @@ package daemon
 import (
 	stdlog "log"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -11,6 +12,8 @@ import (
 
 	"github.com/sachiniyer/agent-factory/internal/fsprobe"
 	aflog "github.com/sachiniyer/agent-factory/log"
+	"github.com/sachiniyer/agent-factory/session"
+	"github.com/sachiniyer/agent-factory/session/git"
 )
 
 const diskTestGiB = 1 << 30
@@ -98,6 +101,67 @@ func TestPollDiskPressure_ProbeErrorIsNotACrossing(t *testing.T) {
 	m.pollDiskPressure([]string{"/wedged-mount"})
 	assert.Empty(t, warnings.String())
 	assert.Empty(t, infos.String())
+}
+
+// TestPollDiskPressure_ProbesInParallel pins the pass's whole-pass bound: the
+// per-path flight bounds each statfs, but N stalled mounts measured in
+// sequence would still stack N bounds on the poll goroutine. Three targets
+// whose probes block must all be in flight at once — with a flight bound
+// longer than the test's patience, sequential probing deadlocks this test.
+func TestPollDiskPressure_ProbesInParallel(t *testing.T) {
+	m, _, _ := newDiskPressureManager()
+	t.Cleanup(fsprobe.SetProbeTimeoutForTest(30 * time.Second))
+
+	release := make(chan struct{})
+	var inFlight atomic.Int32
+	t.Cleanup(fsprobe.SetSpaceProbeForTest(func(string) (fsprobe.SpaceInfo, error) {
+		inFlight.Add(1)
+		<-release
+		return fsprobe.SpaceInfo{Free: 900 * diskTestGiB, Total: 1 << 40, Device: 10}, nil
+	}))
+
+	done := make(chan struct{})
+	go func() {
+		m.pollDiskPressure([]string{"/a", "/b", "/c"})
+		close(done)
+	}()
+
+	deadline := time.After(10 * time.Second)
+	for inFlight.Load() < 3 {
+		select {
+		case <-deadline:
+			t.Fatalf("only %d of 3 probes in flight — the pass must not probe targets sequentially", inFlight.Load())
+		case <-time.After(time.Millisecond):
+		}
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-deadline:
+		t.Fatal("the pass did not return after its probes were released")
+	}
+}
+
+// TestDiskPressureTargets_InPlaceWorkspace pins the in-place shape: a session
+// whose worktree path is itself a mount point (NewGitWorktreeInPlace records
+// the repository's workspace root) must contribute the path itself — probing
+// only its parent would measure a different filesystem than the one the
+// session writes to.
+func TestDiskPressureTargets_InPlaceWorkspace(t *testing.T) {
+	m, _, _ := newDiskPressureManager()
+	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+
+	gw, err := git.NewGitWorktreeFromStorage("/mnt/project", "/mnt/project", "sess", "branch", "sha", false, true)
+	require.NoError(t, err)
+	inst := &session.Instance{Title: "in-place"}
+	inst.SetGitWorktreeForTest(gw)
+	m.instances = map[string]*session.Instance{"k": inst}
+
+	targets := m.diskPressureTargets()
+	assert.Contains(t, targets, "/mnt/project",
+		"the in-place workspace itself is a measured filesystem")
+	assert.Contains(t, targets, "/mnt",
+		"its parent still lands on the list for future sibling checkouts")
 }
 
 // TestCheckDiskPressure_CadenceGate pins "on the poll cadence, at most once a

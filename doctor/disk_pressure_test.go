@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -41,7 +42,7 @@ func TestCheckDiskPressure_SightingIsWarn(t *testing.T) {
 	}, nil)
 
 	report := &Report{}
-	checkDiskPressure(&scanContext{opts: Options{ConfigDir: home}}, report, "", nil, "unknown")
+	checkDiskPressure(&scanContext{opts: Options{ConfigDir: home}}, report, nil, nil, "unknown")
 
 	row := findCheck(t, report, "disk free")
 	require.Equal(t, StatusWarn, row.Status)
@@ -61,7 +62,7 @@ func TestCheckDiskPressure_NearlyFullIsFail(t *testing.T) {
 	}, nil)
 
 	report := &Report{}
-	checkDiskPressure(&scanContext{opts: Options{ConfigDir: home}}, report, "", nil, "unknown")
+	checkDiskPressure(&scanContext{opts: Options{ConfigDir: home}}, report, nil, nil, "unknown")
 
 	row := findCheck(t, report, "disk free")
 	require.Equal(t, StatusFail, row.Status)
@@ -78,7 +79,7 @@ func TestCheckDiskPressure_AmpleIsPass(t *testing.T) {
 	}, nil)
 
 	report := &Report{}
-	checkDiskPressure(&scanContext{opts: Options{ConfigDir: home}}, report, "", nil, "unknown")
+	checkDiskPressure(&scanContext{opts: Options{ConfigDir: home}}, report, nil, nil, "unknown")
 
 	row := findCheck(t, report, "disk free")
 	require.Equal(t, StatusPass, row.Status)
@@ -97,7 +98,7 @@ func TestCheckDiskPressure_OneFilesystemOneRow(t *testing.T) {
 	}, nil)
 
 	report := &Report{}
-	checkDiskPressure(&scanContext{opts: Options{ConfigDir: home}}, report, "", nil, config.WorktreeRootSubdirectory)
+	checkDiskPressure(&scanContext{opts: Options{ConfigDir: home}}, report, nil, nil, config.WorktreeRootSubdirectory)
 
 	rows := findCheckRows(report, "disk free")
 	require.Len(t, rows, 1, "two paths on one device are one filesystem, one row")
@@ -117,7 +118,8 @@ func TestCheckDiskPressure_TwoFilesystemsTwoRows(t *testing.T) {
 	}, nil)
 
 	report := &Report{}
-	checkDiskPressure(&scanContext{opts: Options{ConfigDir: home}}, report, repoRoot, nil, config.WorktreeRootSibling)
+	checkDiskPressure(&scanContext{opts: Options{ConfigDir: home}}, report,
+		&config.RepoContext{Root: repoRoot, IdentityRoot: repoRoot}, nil, config.WorktreeRootSibling)
 
 	rows := findCheckRows(report, "disk free")
 	require.Len(t, rows, 2)
@@ -139,12 +141,44 @@ func TestCheckDiskPressure_RepoUninspectable(t *testing.T) {
 	}, nil)
 
 	report := &Report{}
-	checkDiskPressure(&scanContext{opts: Options{ConfigDir: home}}, report, "", errors.New("git: not a repo"), config.WorktreeRootSibling)
+	checkDiskPressure(&scanContext{opts: Options{ConfigDir: home}}, report, nil, errors.New("git: not a repo"), config.WorktreeRootSibling)
 
 	rows := findCheckRows(report, "disk free")
 	require.Len(t, rows, 1)
 	require.Equal(t, StatusPass, rows[0].Status)
 	assert.Contains(t, rows[0].Detail, home)
+}
+
+// TestCheckDiskPressure_SiblingMeasuresIdentityRoot pins the bare-repo shape:
+// for a linked worktree of a bare repository RepoContext.Root is the linked
+// checkout while session creation places siblings beside the bare directory
+// (config.ResolveMainRepoRoot). The row must measure the filesystem new
+// worktrees will fill — the identity root's parent — not the checkout's.
+func TestCheckDiskPressure_SiblingMeasuresIdentityRoot(t *testing.T) {
+	home := t.TempDir()
+	linked := filepath.Join(t.TempDir(), "linked")
+	bare := filepath.Join(t.TempDir(), "repo.git")
+	bareParent := filepath.Dir(bare)
+	stageSpace(t, map[string]fsprobe.SpaceInfo{
+		home:       {Free: 900 * testGiB, Total: 1 << 40, Device: 10},
+		bareParent: {Free: 800 * testGiB, Total: 1 << 40, Device: 20},
+	}, nil)
+
+	report := &Report{}
+	checkDiskPressure(&scanContext{opts: Options{ConfigDir: home}}, report,
+		&config.RepoContext{Root: linked, IdentityRoot: bare}, nil, config.WorktreeRootSibling)
+
+	rows := findCheckRows(report, "disk free")
+	require.Len(t, rows, 2, "home plus the bare repo's parent filesystem")
+	var sawBare bool
+	for _, r := range rows {
+		if strings.Contains(r.Detail, bareParent) {
+			sawBare = true
+		}
+		assert.NotContains(t, r.Detail, filepath.Dir(linked),
+			"the linked checkout's parent filesystem is not where new worktrees land")
+	}
+	assert.True(t, sawBare, "a row must measure the identity root's parent %s", bareParent)
 }
 
 // TestCheckDiskPressure_StalledMountIsWarn: a probe that cannot answer — the
@@ -157,7 +191,7 @@ func TestCheckDiskPressure_StalledMountIsWarn(t *testing.T) {
 	})
 
 	report := &Report{}
-	checkDiskPressure(&scanContext{opts: Options{ConfigDir: home}}, report, "", nil, "unknown")
+	checkDiskPressure(&scanContext{opts: Options{ConfigDir: home}}, report, nil, nil, "unknown")
 
 	row := findCheck(t, report, "disk free")
 	require.Equal(t, StatusWarn, row.Status)
