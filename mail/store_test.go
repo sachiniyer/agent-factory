@@ -666,6 +666,34 @@ func TestAckRetryReconfirmsDurability(t *testing.T) {
 	assert.NoError(t, s.MarkHandled(got.ID, "worker"))
 }
 
+// A created mailbox directory is itself an entry in its parent: every
+// missing ancestor's parent must be synced, or a crash can lose the whole
+// fresh subtree no matter how well the file is synced.
+func TestSyncNewDirEntriesTargets(t *testing.T) {
+	base := t.TempDir()
+	var synced []string
+	record := func(p string) error {
+		synced = append(synced, p)
+		return nil
+	}
+
+	// Two missing levels below an existing base.
+	require.NoError(t, syncNewDirEntries(filepath.Join(base, "mail", "repo1"), record))
+	assert.Equal(t, []string{filepath.Join(base, "mail"), base}, synced,
+		"each new dir's parent plus the first existing ancestor")
+
+	// Parent already exists: only it needs syncing for the new leaf entry.
+	synced = nil
+	require.NoError(t, syncNewDirEntries(filepath.Join(base, "repo2"), record))
+	assert.Equal(t, []string{base}, synced)
+
+	// And the production path: Open on a fresh tree creates and syncs.
+	s, err := Open(filepath.Join(base, "mail", "repo1"))
+	require.NoError(t, err)
+	_, err = s.Append(testMessage())
+	require.NoError(t, err)
+}
+
 // A returned Message must be a detached copy: mutating it cannot race the
 // index or corrupt a later read.
 func TestReturnedMessagesAreDetached(t *testing.T) {

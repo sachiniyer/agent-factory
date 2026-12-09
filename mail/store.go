@@ -152,6 +152,13 @@ func Open(dir string) (*Store, error) {
 	if err := config.MkdirAllUnderAFHome(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create mail directory: %w", err)
 	}
+	// Creating the directory is not enough for the durability contract:
+	// each new directory is itself an entry in a parent, and that parent
+	// needs an fsync or a crash can lose the whole freshly-created subtree —
+	// mail.jsonl included — no matter how well appends fsync the file.
+	if err := syncNewDirEntries(dir, syncDir); err != nil {
+		return nil, err
+	}
 	s := newStore(dir)
 	// mail.jsonl is af-managed on both ends (#3672): a link here is refused
 	// on read exactly as the atomic writer refuses it on write.
@@ -566,6 +573,36 @@ func fsyncFile(path string) error {
 		return err
 	}
 	return errors.Join(f.Sync(), f.Close())
+}
+
+// syncNewDirEntries fsyncs every directory whose contents gained an entry
+// when dir was created: each ancestor of dir that did not exist before the
+// MkdirAll, plus the first pre-existing ancestor above them (it holds the
+// topmost new entry). Call it AFTER creating the directories — the fsync of
+// a parent only persists entries that exist at sync time. The sync func is
+// a test seam; production passes syncDir.
+func syncNewDirEntries(dir string, syncDirFn func(string) error) error {
+	var targets []string
+	for p := filepath.Dir(dir); ; p = filepath.Dir(p) {
+		if _, err := os.Stat(p); err == nil {
+			// First existing ancestor: holds the topmost new entry (or the
+			// long-standing one — the sync is harmless either way).
+			targets = append(targets, p)
+			break
+		} else if !os.IsNotExist(err) {
+			break // a different failure; MkdirAll already surfaced real ones
+		}
+		targets = append(targets, p)
+		if filepath.Dir(p) == p {
+			break // filesystem root
+		}
+	}
+	for _, p := range targets {
+		if err := syncDirFn(p); err != nil {
+			return fmt.Errorf("sync new mail directory entries: %w", err)
+		}
+	}
+	return nil
 }
 
 // validateMessage enforces the bounds before anything is stored. Every
