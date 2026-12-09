@@ -188,10 +188,13 @@ func TestHandoffAccountRetriesCommittedSwapToSameTarget(t *testing.T) {
 	require.Equal(t, "work", from)
 	require.Equal(t, "personal", to)
 
-	// Any OTHER handoff is still a different transaction the committed swap
-	// owns: a different account or a different agent stays fenced.
+	// A request naming a different agent is the #8145 redirect — the stranded
+	// swap ADMITS it as the honest abandon rather than fencing it, so the
+	// fence no longer produces the "committed account swap" refusal; the
+	// request fails on its own admission instead, honestly: no codex account
+	// named personal is registered here.
 	_, err = m.HandoffSession(HandoffSessionRequest{Title: inst.Title, RepoID: repo, To: "codex", Account: "personal"})
-	require.ErrorContains(t, err, "committed account swap")
+	require.ErrorContains(t, err, "not registered for codex")
 
 	// Naming the swap's own committed target IS the advertised retry. It
 	// re-delivers the recorded mission rather than admitting a fresh swap.
