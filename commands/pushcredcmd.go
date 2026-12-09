@@ -148,7 +148,11 @@ func hostnameOf(host string) string {
 
 // pathWithout returns a PATH list without the entries that name dir (as given
 // or symlink-resolved), so nothing the fallback runs can reach this session's gh
-// shim, which would hand the operator's token to whatever asked.
+// shim, which would hand the operator's token to whatever asked. A PATH entry
+// that only LINKS to the session dir — the colon-free indirection a
+// colon-bearing session dir puts first on the pane PATH
+// (session.ensurePanePathDir) — is resolved before the comparison, or the shim
+// would be reachable through it.
 func pathWithout(list, dir string) string {
 	if dir == "" {
 		return list
@@ -159,7 +163,14 @@ func pathWithout(list, dir string) string {
 	}
 	var kept []string
 	for _, entry := range filepath.SplitList(list) {
-		if entry != "" && skip[filepath.Clean(entry)] {
+		if entry == "" {
+			kept = append(kept, entry)
+			continue
+		}
+		if skip[filepath.Clean(entry)] {
+			continue
+		}
+		if resolved, err := filepath.EvalSymlinks(entry); err == nil && skip[filepath.Clean(resolved)] {
 			continue
 		}
 		kept = append(kept, entry)

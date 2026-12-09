@@ -171,6 +171,33 @@ func TestGHShimRunsGHUnchangedWhenNoCredentialIsAnswered(t *testing.T) {
 	assert.Contains(t, errw.String(), "running gh without af's push credential")
 }
 
+// Codex P2 on #6442 (f58608647): a colon-bearing session dir leads the pane
+// PATH through a colon-free SYMLINK to itself (session.ensurePanePathDir). The
+// shim must skip that linked entry as its own — through it the only gh found
+// is the shim itself, which would exec itself forever.
+func TestGHShimSkipsItsOwnDirectoryReachedThroughASymlink(t *testing.T) {
+	fake := &fakePushClient{resp: daemon.GitCredentialResponse{Username: "x-access-token", Password: shimTestToken}}
+	sessionDir, realGH, got := installShimFixture(t, fake)
+	link := filepath.Join(t.TempDir(), "af-pane-path")
+	require.NoError(t, os.Symlink(sessionDir, link))
+	t.Setenv("PATH", strings.Join([]string{link, filepath.Dir(realGH)}, string(os.PathListSeparator)))
+	var errw bytes.Buffer
+	require.NoError(t, runGHShim(&errw, sessionDir, []string{"pr", "create", "--fill"}))
+	assert.Equal(t, realGH, got.exe, "the shim's own directory, reached through the link, must be skipped")
+}
+
+// The same linked entry in the fallback's PATH scrub: a host helper's `gh`
+// reached through it is the session's shim, serving the operator's token.
+func TestPathWithoutDropsASymlinkToTheSessionDir(t *testing.T) {
+	sessionDir := t.TempDir()
+	link := filepath.Join(t.TempDir(), "af-pane-path")
+	require.NoError(t, os.Symlink(sessionDir, link))
+	keep := t.TempDir()
+	list := strings.Join([]string{link, keep, sessionDir}, string(os.PathListSeparator))
+	assert.Equal(t, keep, pathWithout(list, sessionDir),
+		"the session dir and the symlink that names it are both off the fallback's PATH")
+}
+
 func TestGHShimRefusesWhenOnlyItselfOrARelativeGHIsOnPath(t *testing.T) {
 	fake := &fakePushClient{resp: daemon.GitCredentialResponse{Username: "x-access-token", Password: shimTestToken}}
 	sessionDir, _, got := installShimFixture(t, fake)
