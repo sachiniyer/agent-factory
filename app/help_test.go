@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"unicode"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -750,6 +751,19 @@ func TestInstanceStartHelpScrollsRatherThanDismissingAt80x24(t *testing.T) {
 	require.Equal(t, stateDefault, h.state, "esc — the key the screen names — closes it")
 }
 
+// overlayGlyphs drops the frame and padding from an ANSI-stripped overlay
+// render so text can be compared across line wraps: a hint wrapped inside
+// the card reads contiguous again, but a "↓ more"/"↑ more" fold marker keeps
+// its own glyphs and still breaks anything that spilled past it.
+func overlayGlyphs(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) || strings.ContainsRune("╭╮╰╯─│", r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
 // TestFirstRunHelpDismissKeysStayOnTheFirstPage pins #8231: every first-run
 // card that carries an actions row must show its dismiss keys without
 // scrolling. At 80x24 the "Session created" card is taller than the overlay
@@ -777,7 +791,11 @@ func TestFirstRunHelpDismissKeysStayOnTheFirstPage(t *testing.T) {
 
 	// Every size the overlay draws at: the floor from the issue, the smallest
 	// sizes the layout still produces, and the wide/tall ends where the card
-	// fits whole. The hint is the overlay's own first-page render.
+	// fits whole. The hint is the overlay's own first-page render. At the
+	// narrow widths the hint row itself wraps inside the card, so compare
+	// text with padding and borders stripped — a wrap joins back up, while a
+	// "↓ more"/"↑ more" marker still sits between a hint that spilled past
+	// the fold and its tail.
 	for _, size := range [][2]int{{80, 24}, {80, 10}, {60, 15}, {40, 15}, {120, 36}, {200, 50}} {
 		for _, card := range cards {
 			t.Run(fmt.Sprintf("%s %dx%d", card.name, size[0], size[1]), func(t *testing.T) {
@@ -786,14 +804,14 @@ func TestFirstRunHelpDismissKeysStayOnTheFirstPage(t *testing.T) {
 				card.open(h)
 				require.Equal(t, stateHelp, h.state)
 				page := xansi.Strip(h.textOverlay.Render())
-				require.Containsf(t, page, card.hint,
+				require.Containsf(t, overlayGlyphs(page), overlayGlyphs(card.hint),
 					"the dismiss keys must be on the first page:\n%s", page)
 			})
 		}
 	}
 
-	// At the 40x10 hard floor the longer hints wrap past the "↓ more" marker
-	// themselves, but every dismiss key the row names is still on the page.
+	// At the 40x10 hard floor the hint row wraps to card width, and every
+	// dismiss key the row names is on the first page.
 	for _, card := range cards {
 		t.Run(card.name+" 40x10", func(t *testing.T) {
 			h := newTestHome(t)
@@ -827,7 +845,7 @@ func TestFirstRunHelpDismissKeysStayOnTheFirstPage(t *testing.T) {
 		require.Equal(t, stateHelp, h.state)
 
 		page := xansi.Strip(h.textOverlay.Render())
-		require.Containsf(t, page, "enter continue · esc close",
+		require.Containsf(t, overlayGlyphs(page), overlayGlyphs("enter continue · esc close"),
 			"a rebind must not push the dismiss row off the first page:\n%s", page)
 		content := xansi.Strip(helpStart(local).toContent())
 		for _, glyph := range []string{"ctrl+shift+up", "ctrl+shift+down", "alt+ctrl+shift+up"} {
