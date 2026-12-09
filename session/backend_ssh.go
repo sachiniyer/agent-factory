@@ -308,6 +308,29 @@ func sshProvisionHost(spec *ProvisionSpec, cfg *config.ResolvedConfig) (string, 
 			}
 		}
 	}
+	// A listed host's per-host remote_env set rides the RECORDED transport on
+	// an adoption, so it applies only while the entry still resolves to the
+	// machine that transport reaches (#8236): an accountless adoption skips
+	// every account check above, and a repointed [hosts.<name>] entry would
+	// otherwise send the values meant for the NEW machine to the OLD one.
+	// Same comparison the account path uses — the transport decides where a
+	// value lands, so host/port/user must match, not the entry's name. A row
+	// that cannot name its recorded machine proves nothing and the set is
+	// refused rather than delivered blind.
+	if listed != nil && spec.Adopt != nil && len(listed.RemoteEnv) > 0 {
+		var recorded accountSyncTarget
+		if t := spec.Adopt.Transport; t != nil && t.SSH != nil {
+			recorded = accountSyncTargetOf(t.SSH.Config)
+		}
+		resolved := accountSyncTargetOf(sshConfigForHost(*listed))
+		if recorded.isZero() {
+			return "", nil, fmt.Errorf("backend=ssh: host %q's remote_env set is not sent to this session's preserved workspace: the session's record cannot name which machine its transport reaches, so af cannot prove the entry still names it. Drop the entry's remote_env list and restore the session again. No injected values were sent, and the preserved workspace was left as it is", hostName)
+		}
+		if resolved != recorded {
+			return "", nil, fmt.Errorf("backend=ssh: host %q's remote_env set is not sent to this session's preserved workspace: the workspace's recorded transport reaches %s, but the entry now resolves to %s. Point [hosts.%s] back at %s or drop its remote_env list, and restore the session again. No injected values were sent, and the preserved workspace was left as it is",
+				hostName, recorded, resolved, hostName, recorded)
+		}
+	}
 	return hostName, listed, nil
 }
 

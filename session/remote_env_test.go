@@ -146,6 +146,98 @@ func TestRemoteEnvValuesNeverReachArgv(t *testing.T) {
 	}
 }
 
+// A docker account/credential-mount boundary decides which names "carry a
+// value" from the same source the container list uses — the injected pairs
+// overlaid on os.Environ — or a file-only injected name would travel into the
+// container while being dropped from the provisioning git env and the
+// AF_GIT_FORWARDED marker (#8236 P2).
+func TestDockerForwardedNamesIncludeInjected(t *testing.T) {
+	const name = "AF8236_FILE_ONLY_BOUNDARY"
+	p := &dockerProvisioner{spec: ProvisionSpec{
+		SessionEnvPassthrough: []string{name},
+		InjectedEnv: []remoteenv.Var{{
+			Entry: remoteenv.Entry{Name: name, Source: remoteenv.SourceFile},
+			Value: "file-supplied",
+		}},
+	}}
+	if !slices.Contains(p.forwardedEnvNames(), name) {
+		t.Fatalf("injected name %s missing from the boundary's forwarded set: %v", name, p.forwardedEnvNames())
+	}
+}
+
+// The per-host set rides the RECORDED transport on an adoption — the listed
+// entry's remote_env applies only while it still resolves to the machine the
+// workspace's transport reaches (#8236 P1). A repointed entry must refuse,
+// never send the new machine's values to the old one.
+func TestSSHAdoptedRemoteEnvBindsRecordedTransport(t *testing.T) {
+	adopt := &AdoptSpec{Transport: &RecordedTransport{
+		SSHCmd: "ssh -o BatchMode=yes old.example.com",
+		SSH: &SSHRuntimeCleanupData{
+			Config:   config.SSHConfig{Host: "old.example.com"},
+			HostName: "box",
+		},
+	}}
+
+	// Repointed: the entry now names a different machine — the per-host set
+	// must be refused by name.
+	spec := &ProvisionSpec{Host: "box", Adopt: adopt}
+	cfg := &config.ResolvedConfig{}
+	cfg.Hosts = map[string]config.HostConfig{
+		"box": {Host: "new.example.com", RemoteEnv: []string{"HOST_TOKEN"}},
+	}
+	_, _, err := sshProvisionHost(spec, cfg)
+	if err == nil {
+		t.Fatal("a repointed host entry's remote_env set proceeded on the recorded transport")
+	}
+	for _, want := range []string{"box", "old.example.com", "new.example.com", "remote_env"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("refusal %q does not name %q", err, want)
+		}
+	}
+
+	// Still resolving: the entry names the recorded machine — the set applies.
+	cfg.Hosts = map[string]config.HostConfig{
+		"box": {Host: "old.example.com", RemoteEnv: []string{"HOST_TOKEN"}},
+	}
+	_, listed, err := sshProvisionHost(spec, cfg)
+	if err != nil {
+		t.Fatalf("same-machine entry refused: %v", err)
+	}
+	if listed == nil {
+		t.Fatal("listed host dropped on a still-resolving adoption")
+	}
+
+	// Unprovable: a record with no SSH identity cannot name its machine, so
+	// the set is refused rather than delivered blind.
+	spec.Adopt = &AdoptSpec{Transport: &RecordedTransport{SSHCmd: "ssh old.example.com"}}
+	cfg.Hosts = map[string]config.HostConfig{
+		"box": {Host: "old.example.com", RemoteEnv: []string{"HOST_TOKEN"}},
+	}
+	if _, _, err := sshProvisionHost(spec, cfg); err == nil {
+		t.Fatal("remote_env set proceeded with an unverifiable recorded transport")
+	}
+
+	// No per-host set, no check: a repointed entry with no remote_env leaf
+	// still adopts through the recorded transport as before.
+	spec.Adopt = adopt
+	cfg.Hosts = map[string]config.HostConfig{
+		"box": {Host: "new.example.com"},
+	}
+	if _, _, err := sshProvisionHost(spec, cfg); err != nil {
+		t.Fatalf("empty per-host set blocked the adoption: %v", err)
+	}
+
+	// Fresh provision: no recorded transport, so the current entry's set
+	// applies unconditionally.
+	spec.Adopt = nil
+	cfg.Hosts = map[string]config.HostConfig{
+		"box": {Host: "new.example.com", RemoteEnv: []string{"HOST_TOKEN"}},
+	}
+	if _, listed, err := sshProvisionHost(spec, cfg); err != nil || listed == nil {
+		t.Fatalf("fresh provision refused or dropped the host: %v %+v", err, listed)
+	}
+}
+
 // The docker transport: a file-sourced name absent from the daemon's process
 // environment must still produce a bare `-e NAME` (resolved via the overlaid
 // client env) — and dockerEnvironment must carry the pair so docker's own

@@ -70,7 +70,11 @@ func (p *dockerProvisioner) dockerEnvironment() []string {
 	if len(p.credentialMounts) == 0 {
 		return env
 	}
-	_, synth := credentialMountGroupForwarding(p.spec.SessionEnvPassthrough, os.Environ())
+	// The twin synthesis must resolve the forwarded spelling from the SAME
+	// source the container name list uses — os.Environ plus the injected
+	// pairs — or a file-only injected proxy would ship HTTP_PROXY yet leave
+	// the image's own http_proxy ENV live beside it (#8236 P2).
+	_, synth := credentialMountGroupForwarding(p.spec.SessionEnvPassthrough, remoteenv.Overlay(os.Environ(), p.spec.InjectedEnv))
 	return append(env, synth...)
 }
 
@@ -96,7 +100,13 @@ func (p *dockerProvisioner) execSh(timeout time.Duration, script string) ([]byte
 // passthrough name the daemon env lacks emits nothing, and exempting the
 // claim would let the image's own ENV value through instead (#7891 R6).
 func (p *dockerProvisioner) forwardedEnvNames() []string {
-	source := os.Environ()
+	// The boundary's "carries a value" verdict must be computed from the same
+	// overlaid source containerEnvironmentNames uses — os.Environ plus the
+	// injected pairs. A file-sourced injected name IS delivered to the
+	// container (its bare -e resolves through the overlaid client env), so
+	// leaving it out here would drop it from the provisioning git env and
+	// the AF_GIT_FORWARDED marker while the value itself travels (#8236 P2).
+	source := remoteenv.Overlay(os.Environ(), p.spec.InjectedEnv)
 	names := sessionenv.DockerForwardNames(source, p.agentName(), p.spec.SessionEnvPassthrough)
 	if len(p.credentialMounts) > 0 {
 		twins, _ := credentialMountGroupForwarding(p.spec.SessionEnvPassthrough, source)
