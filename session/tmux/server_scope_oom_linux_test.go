@@ -35,6 +35,10 @@ const oomPolicyWarningName = "tmux server OOMPolicy unsupported"
 // because the launch filters the environment.
 func systemdRefusesOOMPolicyShim(argsLog, refusedMarker string) string {
 	return `#!/bin/sh
+if [ "${1:-}" = "--help" ]; then
+    printf '%s\n' '    --expand-environment=BOOL'
+    exit 0
+fi
 printf '%s\n' "$*" >>"` + argsLog + `"
 for arg in "$@"; do
     case "$arg" in
@@ -47,7 +51,7 @@ for arg in "$@"; do
 done
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --user|--scope|--quiet|--collect|--unit=*|--property=*) shift ;;
+        --user|--scope|--quiet|--collect|--expand-environment=*|--unit=*|--property=*) shift ;;
         --) shift; break ;;
         *) exit 64 ;;
     esac
@@ -774,6 +778,7 @@ func TestFallbackScopeProbeReadsOnlyOOMPolicyLines(t *testing.T) {
 	// systemd-run as systemd 252 behaves — its refusal names OOMPolicy, which
 	// is exactly what the probe must read back.
 	shimDir := writeShim(t, "systemd-run", "#!/bin/sh\n"+
+		"if [ \"${1:-}\" = \"--help\" ]; then printf '%s\\n' '    --expand-environment=BOOL'; exit 0; fi\n"+
 		"printf '%s\\n' \"$*\" >>\""+argsLog+"\"\n"+
 		"printf '%s\\n' 'Unknown assignment: OOMPolicy=continue' >&2\n"+
 		"printf '%s\\n' 'Failed to create bus message: Invalid argument' >&2\n"+
