@@ -2,6 +2,7 @@ package daemon
 
 import (
 	stdlog "log"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -162,6 +163,32 @@ func TestDiskPressureTargets_InPlaceWorkspace(t *testing.T) {
 		"the in-place workspace itself is a measured filesystem")
 	assert.Contains(t, targets, "/mnt",
 		"its parent still lands on the list for future sibling checkouts")
+}
+
+// TestDiskPressureTargets_RelativeWorktree pins the launch-cwd frame: a
+// restored session's RELATIVE persisted worktree path resolves against the
+// daemon's launch cwd, not the post-chdir AF home — otherwise the probe
+// stats paths beneath the home and a session on a separate nearly-full
+// volume never warns (#6979 review).
+func TestDiskPressureTargets_RelativeWorktree(t *testing.T) {
+	m, _, _ := newDiskPressureManager()
+	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	launch := t.TempDir()
+	t.Cleanup(git.SetDaemonLaunchCwdForTest(launch))
+
+	gw, err := git.NewGitWorktreeFromStorage("rel-repo", "rel-repo/wt", "sess", "branch", "sha", false, true)
+	require.NoError(t, err)
+	inst := &session.Instance{Title: "restored"}
+	inst.SetGitWorktreeForTest(gw)
+	m.instances = map[string]*session.Instance{"k": inst}
+
+	targets := m.diskPressureTargets()
+	resolved := filepath.Join(launch, "rel-repo/wt")
+	assert.Contains(t, targets, resolved,
+		"a relative persisted path resolves against the launch cwd")
+	assert.Contains(t, targets, filepath.Dir(resolved))
+	assert.NotContains(t, targets, "rel-repo/wt",
+		"the raw persisted spelling must not be probed — it would resolve under the AF home")
 }
 
 // TestCheckDiskPressure_CadenceGate pins "on the poll cadence, at most once a

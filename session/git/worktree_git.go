@@ -84,6 +84,14 @@ func SetDaemonLaunchCwd(dir string) {
 	}
 }
 
+// SetDaemonLaunchCwdForTest overrides and restores the launch cwd so a test
+// can stage the daemon's resolution frame without a real chdir. Test-only.
+func SetDaemonLaunchCwdForTest(dir string) func() {
+	prev := daemonLaunchCwd
+	daemonLaunchCwd = dir
+	return func() { daemonLaunchCwd = prev }
+}
+
 // runGitCommand executes a local git command and returns any error.
 // Only stdout is returned on success so callers parsing the output (e.g. SHAs
 // or porcelain status) are not corrupted by warnings git emits on stderr.

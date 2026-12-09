@@ -304,6 +304,22 @@ func (i *Instance) GetWorktreePath() string {
 	return gw.GetWorktreePath()
 }
 
+// GetResolvedWorktreePath returns the worktree path resolved against the
+// daemon's launch cwd — the spelling filesystem observers outside session/git
+// must use on a relative persisted path, since the daemon chdir'd onto the AF
+// home after launch (#8082's resolution frame, applied for the #6979
+// disk-pressure watch). Empty when the instance has no worktree.
+func (i *Instance) GetResolvedWorktreePath() string {
+	i.mu.RLock()
+	gw := i.gitWorktree
+	i.mu.RUnlock()
+
+	if gw == nil {
+		return ""
+	}
+	return gw.ResolvedWorktreePath()
+}
+
 // GetWorktreeRelocationCandidates returns both durable pathnames retained after
 // a bounded worktree move ended without an answer. Neither path is authoritative
 // while ok is true; lifecycle retry resolves their captured identity.

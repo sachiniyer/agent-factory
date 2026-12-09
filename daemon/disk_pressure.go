@@ -167,7 +167,13 @@ func (m *Manager) diskPressureTargets() []string {
 		if inst == nil {
 			continue
 		}
-		if path := inst.GetWorktreePath(); path != "" {
+		// The resolved spelling is mandatory here: a restored session can
+		// hold a RELATIVE persisted worktree path, and the daemon chdir'd
+		// onto the AF home after launch — probing the raw spelling would
+		// stat paths beneath the home instead of the session's filesystem
+		// (#6979 review). GetResolvedWorktreePath applies the same
+		// launch-cwd frame the worktree operations themselves use.
+		if path := inst.GetResolvedWorktreePath(); path != "" {
 			for _, dir := range []string{path, filepath.Dir(path)} {
 				if !seen[dir] {
 					seen[dir] = true
