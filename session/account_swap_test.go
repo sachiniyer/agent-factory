@@ -955,6 +955,48 @@ func TestPendingAccountSwapHandoffRedirectMarksSupersededSwapFailed(t *testing.T
 		"the pending record is the redirect's own transaction, not the abandoned one")
 }
 
+// TestPendingAccountSwapHandoffRedirectRollbackRestoresSupersededSwap pins the
+// unwind half of #8145: a redirect whose identity checkpoint fails to persist
+// rolls back through RevertHandoff + RestoreAccountSelectionUnderResumeFence —
+// and the stranded swap it superseded must come back WHOLE: its ledger entry
+// unmarked, because the handoff the mark named no longer exists, and its
+// pending record restored, because the abandoned transaction's delivery
+// obligation was never the redirect's to lose.
+func TestPendingAccountSwapHandoffRedirectRollbackRestoresSupersededSwap(t *testing.T) {
+	inst := accountSwapTestInstance("claude")
+	_, err := inst.SelectAccountForHandoff("ambient", "work", "claude", "claude", false, HandoffReasonManual, "", "continue the mission")
+	require.NoError(t, err)
+	inst.inFlightOp = OpNone
+	inst.pendingAccountSwap.ReplacementPanesStarted = true
+	inst.pendingAccountSwap.MissionDeliveryStatus = PromptCouldNotConfirm
+
+	// The redirect's commit, fenced the way handoffAccount's swap is.
+	inst.inFlightOp = OpRespawning
+	swap, err := inst.SelectAccountForHandoff("work", "personal", "codex", "codex", true, HandoffReasonManual, "", "continue the mission")
+	require.NoError(t, err)
+
+	// The checkpoint's persist then failed: the rollback pair the daemon's
+	// settle closure runs, in its order.
+	previousConversation := swap.From
+	require.NoError(t, inst.RevertHandoff(swap))
+	require.NoError(t, inst.RestoreAccountSelectionUnderResumeFence(
+		"work", "claude", false, previousConversation, swap.SupersededPending()))
+
+	h := inst.Tabs[0].Handoffs
+	require.Len(t, h, 1,
+		"the rolled-back redirect's own entry is gone with its transaction")
+	require.Empty(t, h[0].Failed,
+		"the stranded swap's entry is unmarked — the superseding handoff never committed")
+	_, to, pending := inst.PendingAccountSwap()
+	require.True(t, pending,
+		"the stranded swap's own obligation returns with the rollback")
+	require.Equal(t, "work", to)
+	require.True(t, inst.pendingAccountSwap.Manual)
+	require.Equal(t, PromptCouldNotConfirm, inst.pendingAccountSwap.MissionDeliveryStatus,
+		"the restored record keeps the verdict its delivery attempt reached")
+	require.True(t, inst.pendingAccountSwap.ReplacementPanesStarted)
+}
+
 // TestPendingAccountSwapRecoveryAdmitsTheCommittedRetryOnAGoneRuntime is the
 // #8022 convergence: a session recorded Lost/Dead under a committed pending
 // swap is no longer verb-less — the lifecycle projection offers Restore, and

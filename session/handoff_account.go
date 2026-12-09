@@ -170,8 +170,10 @@ func (i *Instance) SelectAccountForHandoff(from, name, target, effectiveAgent st
 	// already proven by the conclusive teardown the daemon's commit ran before
 	// this point (prepareRuntimeForAccountSwap); what this records is that the
 	// abandoned transaction never delivered, so it can never read as
-	// delivered after the pending record is gone.
-	i.supersedePendingAccountSwapLocked(target, name)
+	// delivered after the pending record is gone. The pre-mark entry and
+	// pending clone ride the token so a checkpoint rollback restores them.
+	entry.supersededIndex, entry.supersededEntry, entry.supersededPending =
+		i.supersedePendingAccountSwapLocked(target, name)
 	if _, err := i.selectAccountLocked(from, name, effectiveAgent, false); err != nil {
 		return HandoffSwap{}, err
 	}
@@ -216,17 +218,25 @@ func (i *Instance) SelectAccountForHandoff(from, name, target, effectiveAgent st
 // because its commit appended exactly that entry, and the pending fence has
 // refused every entry in between. The ToAccount guard confirms the pairing —
 // a swap that committed no ledger entry is not this manual transaction's.
-// The caller holds i.mu.
-func (i *Instance) supersedePendingAccountSwapLocked(agent, account string) {
+//
+// The returned index, pre-mark entry, and pending clone ride the HandoffSwap
+// token so a rolled-back checkpoint restores both: a failed redirect must not
+// leave the abandoned transaction marked as superseded by a handoff that no
+// longer exists, nor lose the delivery obligation its record still owned.
+// index is -1 and the other values empty when nothing was superseded. The
+// caller holds i.mu.
+func (i *Instance) supersedePendingAccountSwapLocked(agent, account string) (int, AgentHandoff, *AccountSwapData) {
 	pending := i.pendingAccountSwap
 	if pending == nil || !pending.Manual || len(i.Tabs) == 0 {
-		return
+		return -1, AgentHandoff{}, nil
 	}
 	h := i.Tabs[0].Handoffs
 	if len(h) < 2 || h[len(h)-2].ToAccount != pending.To {
-		return
+		return -1, AgentHandoff{}, nil
 	}
-	old := &h[len(h)-2]
+	index := len(h) - 2
+	original := h[index]
+	old := &h[index]
 	old.Conversation = HandoffConversation{
 		Carried:          pending.CarriedConversationID != "",
 		CarryFailure:     pending.CarryFallback,
@@ -236,6 +246,7 @@ func (i *Instance) supersedePendingAccountSwapLocked(agent, account string) {
 		"superseded by a handoff to %s account %q before its replacement delivered its mission",
 		agent, account)
 	i.touchLocked()
+	return index, original, cloneAccountSwapData(pending)
 }
 
 // PendingAccountSwapAgent reports the account namespace the committed manual
