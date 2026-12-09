@@ -48,6 +48,7 @@ func checkConfigAndStorage(ctx *scanContext, report *Report) *config.Config {
 	mode := worktreeMode(cfg, load.Missing, load.EmptyStub)
 	report.AddHeader("repo", repoHeader(repoRoot, repoErr, mode))
 	checkWorktreeMode(ctx, report, repoRoot, repoErr, mode)
+	checkDiskPressure(ctx, report, repoRoot, repoErr, mode)
 	return cfg
 }
 

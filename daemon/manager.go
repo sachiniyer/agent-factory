@@ -726,6 +726,12 @@ type Manager struct {
 	// that made it, which is the case that started #3787.
 	warnLog *stdlog.Logger
 
+	// diskPressure is the poll loop's disk-pressure watch state (#6979): which
+	// filesystems (by device) are currently under the warn watermark, so the
+	// WARNING logs once on the crossing and INFO once on recovery instead of
+	// once per poll tick. Touched only by the poll goroutine — no lock.
+	diskPressure diskPressureWatch
+
 	// infoLog and errorLog are the same seam at the other two levels (#3797).
 	// They are here because the contamination never had anything to do with the
 	// LEVEL: `contains(logs, "giving up")` reads a process-global sink whether

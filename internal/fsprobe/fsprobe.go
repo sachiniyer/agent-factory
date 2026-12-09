@@ -1,5 +1,8 @@
 // Package fsprobe answers one question with real write evidence: can this
-// filesystem still complete a write?
+// filesystem still complete a write? It has since grown the adjacent bounded
+// probes the same callers needed — Stat, ReadDir, the statfs fullness
+// verdicts, and Space's free-space reading — on the shared flight machinery
+// below.
 //
 // It exists because a failing subprocess loses errno identity — ENOSPC
 // arrives only as text on an *exec.ExitError's stderr, and the lost-restore
