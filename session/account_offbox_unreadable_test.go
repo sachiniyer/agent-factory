@@ -120,11 +120,11 @@ func TestAccountCarriedReturnsTrueForDockerRegardlessOfConfig(t *testing.T) {
 
 // An accountless ssh create under an UNREADABLE project config is not an
 // account question: nobody named an account, so nothing may fail on, or
-// mention, account resolution. Provisioning must reach the runtime, and the
-// runtime's own answer (the backend's config failure) is the error the operator
-// sees, exactly as before accountCarried learned to surface config-resolve
-// errors. Only a create that names an account takes the new path.
-func TestAccountlessCreateUnderUnreadableConfigReportsTheRuntimesError(t *testing.T) {
+// mention, account resolution. The create reports the config's own parse
+// failure — since the merge of #6433 the placement plan resolves it first, on
+// the same file the runtime would read — and nothing is provisioned. Only a
+// create that names an account takes the account path.
+func TestAccountlessCreateUnderUnreadableConfigReportsTheConfigError(t *testing.T) {
 	f := newListedFixture(t, oneListedHost)
 	writeInvalidInRepoConfig(t, f.repo, "{not json")
 	backendErr := errors.New("ssh backend: the project config is invalid")
@@ -132,7 +132,8 @@ func TestAccountlessCreateUnderUnreadableConfigReportsTheRuntimesError(t *testin
 
 	_, err := f.create(t, InstanceOptions{Host: "box1"})
 	require.Error(t, err)
-	assert.ErrorIs(t, err, backendErr,
-		"an accountless create must reach the runtime, and the runtime's own config failure is the answer")
+	assert.ErrorContains(t, err, "failed to parse in-repo config",
+		"the same parse failure the runtime would report, surfaced at the placement plan")
+	assert.NotErrorIs(t, err, backendErr, "the runtime was never reached")
 	assert.NotContains(t, err.Error(), "account", "no account was requested, so the error must not mention one")
 }
