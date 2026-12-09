@@ -196,7 +196,7 @@ type restartReadinessContext struct {
 const fakeSystemdRun = `
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --user|--scope|--quiet|--collect|--same-dir) shift ;;
+        --user|--scope|--quiet|--collect|--same-dir|--unit=*|--property=*|--expand-environment=*) shift ;;
         --) shift; break ;;
         *) break ;;
     esac
