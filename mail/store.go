@@ -18,14 +18,20 @@ package mail
 //   - a torn final line (crash mid-append) is ignored at Open AND truncated
 //     away — it was never fsync-acked, so its send never answered "stored",
 //     and removing it keeps every later append landing on a record boundary
-//     instead of gluing two records into one corrupt line;
+//     instead of gluing two records into one corrupt line. If the tail can
+//     be neither truncated nor re-aligned, the store keeps serving reads but
+//     refuses writes (writeBlocked) until a clean reload or a compaction:
+//     an append glued onto torn bytes would report "stored" for a record
+//     no reader can ever parse;
 //   - a corrupt line in the middle is skipped and counted, and never takes
 //     other messages with it;
 //   - compaction rewrites the log atomically (temp + rename through
 //     config.AtomicWriteFileRefusingLink) and drops only messages every
 //     recipient has handled that are older than the retention window;
 //   - mail.jsonl is an af-managed file: a symlink at its path is refused on
-//     both the read and write ends, per the #3672 link policy.
+//     both the read and write ends, per the #3672 link policy — and the
+//     refusal is re-checked on every append, because the file is reopened
+//     per write and a link could be swapped in after Open.
 
 import (
 	"bufio"
@@ -109,7 +115,30 @@ type Store struct {
 	unhandled int                 // messages with ≥1 recipient who has not handled
 	skipped   int                 // lines load could not use (corrupt, unknown version/kind, orphan)
 	size      int64               // bytes of mail.jsonl ending on a complete-record boundary
-	now       func() time.Time    // clock seam for tests; production reads the wall clock
+	// writeBlocked refuses every append once a torn record could neither be
+	// truncated nor re-aligned: the file does not end on a record boundary,
+	// so an O_APPEND write would glue a valid, acknowledged record onto the
+	// torn bytes into one unparseable line — a "stored" receipt nothing can
+	// read back. Reads keep working; a clean reload or a compaction (which
+	// rewrites the file whole) clears it. The fail-closed choice eventqueue
+	// makes the opposite way on purpose: there a glued line costs one queued
+	// event at most, here it costs an acknowledged message.
+	writeBlocked error
+	// unsynced records that a record fully landed but its fsync/close
+	// failed — the index counted it (the file holds a complete line) yet
+	// its durability was never confirmed. The next successful fsync
+	// confirms it too, so the flag clears on any successful append; an
+	// idempotent ack retry syncs explicitly before it may report success.
+	unsynced bool
+	// Write/recovery seams (the eventqueue pattern): production wires the
+	// real syscalls; tests inject short writes, truncate failures and
+	// fsync failures a local filesystem cannot force deterministically.
+	truncate  func(string, int64) error
+	appendRec func(string, []byte) (int, error)
+	appendRaw func(string, []byte) error
+	syncFile  func(string) error
+
+	now func() time.Time // clock seam for tests; production reads the wall clock
 }
 
 // Open resolves (creating 0700 if missing) a per-repository mail directory
@@ -123,12 +152,7 @@ func Open(dir string) (*Store, error) {
 	if err := config.MkdirAllUnderAFHome(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create mail directory: %w", err)
 	}
-	s := &Store{
-		dir:  dir,
-		path: filepath.Join(dir, logFileName),
-		byID: make(map[string]*Message),
-		now:  time.Now,
-	}
+	s := newStore(dir)
 	// mail.jsonl is af-managed on both ends (#3672): a link here is refused
 	// on read exactly as the atomic writer refuses it on write.
 	if err := config.RefuseManagedFileSymlink(s.path); err != nil {
@@ -138,6 +162,23 @@ func Open(dir string) (*Store, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// newStore wires a Store's fields and production write seams without
+// touching the log — Open calls it, then the link refusal, then load.
+// Tests build through it directly so they can swap the seams before a
+// load that must fail its recovery to exercise writeBlocked.
+func newStore(dir string) *Store {
+	return &Store{
+		dir:       dir,
+		path:      filepath.Join(dir, logFileName),
+		byID:      make(map[string]*Message),
+		truncate:  os.Truncate,
+		appendRec: appendRecordSynced,
+		appendRaw: appendBytes,
+		syncFile:  fsyncFile,
+		now:       time.Now,
+	}
 }
 
 // load scans the log into the index. It runs once at Open, before the
@@ -274,9 +315,18 @@ func (s *Store) applyLine(line []byte) {
 // queue uses (recoverTornRecordLocked).
 func (s *Store) recoverTornTail(torn []byte, boundary int64) int64 {
 	log.WarningLog.Printf("mail store %s: discarding %d bytes of torn trailing record", s.dir, len(torn))
-	if err := os.Truncate(s.path, boundary); err != nil {
-		if werr := appendBytes(s.path, []byte{'\n'}); werr != nil {
-			log.WarningLog.Printf("mail store %s: cannot truncate torn tail (%v) nor re-align it with a newline (%v); the merged line will be skipped on the next open", s.dir, err, werr)
+	// The link check comes first and by itself: os.Truncate follows a
+	// symlink, so a swapped-in link would make this "recovery" truncate a
+	// caller-owned target — exactly the write-through the managed-file
+	// policy exists to refuse.
+	terr := config.RefuseManagedFileSymlink(s.path)
+	if terr == nil {
+		terr = s.truncate(s.path, boundary)
+	}
+	if terr != nil {
+		if werr := s.appendRaw(s.path, []byte{'\n'}); werr != nil {
+			s.writeBlocked = fmt.Errorf("torn mail tail could not be truncated (%v) nor re-aligned with a newline (%v); refusing writes until a clean reload or a compaction", terr, werr)
+			log.WarningLog.Printf("mail store %s: %v", s.dir, s.writeBlocked)
 			return boundary
 		}
 		// The fragment is now a complete (unparseable) line in the file.
@@ -286,8 +336,13 @@ func (s *Store) recoverTornTail(torn []byte, boundary int64) int64 {
 }
 
 // appendBytes is the torn-tail recovery's raw append: no fsync needed for
-// one boundary byte, and callers only need to know it landed.
+// one boundary byte, and callers only need to know it landed. The link
+// refusal is rechecked here like everywhere the file is opened: recovery
+// after a swap-in must not write through the link either.
 func appendBytes(path string, rec []byte) error {
+	if err := config.RefuseManagedFileSymlink(path); err != nil {
+		return err
+	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
@@ -384,7 +439,18 @@ func (s *Store) markAck(id, recipient, kind string) error {
 	}
 	if *target != nil {
 		if _, done := (*target)[recipient]; done {
-			return nil // already recorded: idempotent
+			// Already recorded — but if that record's fsync failed earlier
+			// it is indexed without confirmed durability. Confirm it now
+			// before reporting success: returning nil on a never-synced
+			// record would let a crash lose an ack the caller believes
+			// durable.
+			if s.unsynced {
+				if err := s.syncFile(s.path); err != nil {
+					return fmt.Errorf("mail record written but durability unconfirmed: %w", err)
+				}
+				s.unsynced = false
+			}
+			return nil
 		}
 	}
 
@@ -419,22 +485,35 @@ func (s *Store) markAck(id, recipient, kind string) error {
 // the file is truncated back to the last record boundary first (or
 // re-aligned with a newline when even that fails).
 func (s *Store) appendLine(line []byte) (landed bool, err error) {
+	if s.writeBlocked != nil {
+		return false, s.writeBlocked
+	}
 	rec := append(line, '\n')
-	n, werr := appendRecordSynced(s.path, rec)
+	n, werr := s.appendRec(s.path, rec)
 	switch {
 	case werr == nil:
 		s.size += int64(n)
+		s.unsynced = false // this fsync confirmed every earlier byte too
 		return true, nil
 	case n >= len(rec):
 		s.size += int64(n)
+		s.unsynced = true
 		return true, fmt.Errorf("mail record written but durability unconfirmed: %w", werr)
 	default:
 		if n > 0 {
-			if terr := os.Truncate(s.path, s.size); terr != nil {
-				if aerr := appendBytes(s.path, []byte{'\n'}); aerr == nil {
+			// The link check goes ahead of os.Truncate, which follows a
+			// symlink: the recovery must not truncate a caller-owned target
+			// any more than the write may append through one.
+			terr := config.RefuseManagedFileSymlink(s.path)
+			if terr == nil {
+				terr = s.truncate(s.path, s.size)
+			}
+			if terr != nil {
+				if aerr := s.appendRaw(s.path, []byte{'\n'}); aerr == nil {
 					s.size += int64(n) + 1
 				} else {
-					log.WarningLog.Printf("mail store %s: torn write (%d bytes) could not be truncated (%v) nor re-aligned (%v)", s.dir, n, terr, aerr)
+					s.writeBlocked = fmt.Errorf("torn mail record could not be truncated (%v) nor re-aligned with a newline (%v); refusing writes until a clean reload or a compaction", terr, aerr)
+					log.WarningLog.Printf("mail store %s: %v", s.dir, s.writeBlocked)
 				}
 			}
 		}
@@ -445,7 +524,13 @@ func (s *Store) appendLine(line []byte) (landed bool, err error) {
 // appendRecordSynced is the production append: one O_APPEND write of the
 // whole record, fsync, close. It returns the byte count written so the
 // caller can tell a short write from a failed close on a complete record.
+// The managed-file link refusal is re-checked on every append — the file
+// is reopened per write, so a check only at Open would miss a link swapped
+// in afterwards and O_APPEND would write through it.
 func appendRecordSynced(path string, rec []byte) (int, error) {
+	if err := config.RefuseManagedFileSymlink(path); err != nil {
+		return 0, err
+	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return 0, err
@@ -471,6 +556,16 @@ func syncDir(dir string) error {
 		return err
 	}
 	return errors.Join(d.Sync(), d.Close())
+}
+
+// fsyncFile syncs an already-written file: the idempotent-ack retry's way
+// of confirming a record whose first fsync reported failure.
+func fsyncFile(path string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	return errors.Join(f.Sync(), f.Close())
 }
 
 // validateMessage enforces the bounds before anything is stored. Every
@@ -674,6 +769,10 @@ func (s *Store) Compact(retention time.Duration) (CompactResult, error) {
 	s.byID = make(map[string]*Message, len(kept))
 	s.unhandled = 0
 	s.skipped = 0 // the file now holds exactly the index: unusable lines are gone
+	// The rewrite produces a fresh boundary-clean, fsynced file: any torn
+	// tail or unconfirmed write behind it is repaired by construction.
+	s.writeBlocked = nil
+	s.unsynced = false
 	for _, m := range kept {
 		s.byID[m.ID] = m
 		if messageUnhandled(m) {

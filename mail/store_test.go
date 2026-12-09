@@ -2,6 +2,7 @@ package mail
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -540,6 +542,128 @@ func TestConcurrentAppends(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, s2.List(ListFilter{}), writers*each)
 	assert.Equal(t, writers*each, s2.UnhandledCount())
+}
+
+// If torn-tail recovery cannot repair the file — its truncate and its
+// re-align both fail — the store must refuse writes rather than glue an
+// acknowledged record onto the torn bytes into one unparseable line.
+func TestWriteRefusedWhenTornTailCannotBeRepaired(t *testing.T) {
+	dir := t.TempDir()
+	s := openAt(t, dir, time.Now())
+	got, err := s.Append(testMessage())
+	require.NoError(t, err)
+
+	path := filepath.Join(dir, logFileName)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+	require.NoError(t, err)
+	_, err = f.Write([]byte(`{"v":1,"kind":"mes`))
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	// Reopen with recovery seams that cannot fix the tail.
+	s2 := newStore(dir)
+	injected := errors.New("injected recovery failure")
+	s2.truncate = func(string, int64) error { return injected }
+	s2.appendRaw = func(string, []byte) error { return injected }
+	require.NoError(t, s2.load())
+	require.Error(t, s2.writeBlocked)
+
+	// Reads still work; every write refuses.
+	back, err := s2.Get(got.ID)
+	require.NoError(t, err)
+	assert.Equal(t, got.ID, back.ID)
+	_, err = s2.Append(testMessage())
+	assert.ErrorIs(t, err, s2.writeBlocked)
+	assert.ErrorIs(t, s2.MarkHandled(got.ID, "worker"), s2.writeBlocked)
+
+	// A compaction repairs by construction: it rewrites the file whole.
+	_, err = s2.Compact(DefaultRetention)
+	require.NoError(t, err)
+	assert.NoError(t, s2.writeBlocked)
+	_, err = s2.Append(testMessage())
+	require.NoError(t, err)
+}
+
+// The same refusal when the torn record happens at write time rather than
+// at load.
+func TestWriteRefusedWhenTornWriteCannotBeRepaired(t *testing.T) {
+	dir := t.TempDir()
+	s := openAt(t, dir, time.Now())
+	injected := errors.New("injected write failure")
+	s.appendRec = func(path string, rec []byte) (int, error) {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return 0, err
+		}
+		n, _ := f.Write(rec[:len(rec)/2]) // a real short write on disk
+		_ = f.Close()
+		return n, injected
+	}
+	s.truncate = func(string, int64) error { return injected }
+	s.appendRaw = func(string, []byte) error { return injected }
+
+	_, err := s.Append(testMessage())
+	assert.ErrorIs(t, err, injected)
+	require.Error(t, s.writeBlocked)
+	_, err = s.Append(testMessage())
+	assert.ErrorIs(t, err, s.writeBlocked, "further writes must be refused")
+}
+
+// A swapped-in symlink must refuse every append — the file is reopened per
+// write, so the link check cannot live only in Open.
+func TestAppendRefusesSwappedInSymlink(t *testing.T) {
+	dir := t.TempDir()
+	s := openAt(t, dir, time.Now())
+	_, err := s.Append(testMessage())
+	require.NoError(t, err)
+
+	path := filepath.Join(dir, logFileName)
+	target := filepath.Join(dir, "elsewhere.jsonl")
+	require.NoError(t, os.WriteFile(target, nil, 0o600))
+	require.NoError(t, os.Remove(path))
+	require.NoError(t, os.Symlink(target, path))
+
+	_, err = s.Append(testMessage())
+	assert.ErrorIs(t, err, config.ErrManagedFileSymlink)
+	data, err := os.ReadFile(target)
+	require.NoError(t, err)
+	assert.Empty(t, data, "no bytes may be written through the link")
+}
+
+// An ack whose record landed but never fsynced is indexed — but its retry
+// must re-confirm durability instead of returning success on the still
+// unconfirmed record.
+func TestAckRetryReconfirmsDurability(t *testing.T) {
+	dir := t.TempDir()
+	s := openAt(t, dir, time.Now())
+	got, err := s.Append(testMessage())
+	require.NoError(t, err)
+
+	injected := errors.New("injected sync failure")
+	s.appendRec = func(path string, rec []byte) (int, error) {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return 0, err
+		}
+		n, _ := f.Write(rec) // lands in full; fsync is what "fails"
+		_ = f.Close()
+		return n, injected
+	}
+
+	err = s.MarkHandled(got.ID, "worker")
+	assert.ErrorIs(t, err, injected)
+
+	// Retry while the file still cannot be synced: still an error, never a
+	// silent "already handled" success.
+	s.syncFile = func(string) error { return injected }
+	err = s.MarkHandled(got.ID, "worker")
+	assert.ErrorIs(t, err, injected)
+
+	// Once storage recovers, the same retry confirms the record and
+	// answers nil.
+	s.syncFile = fsyncFile
+	assert.NoError(t, s.MarkHandled(got.ID, "worker"))
+	assert.NoError(t, s.MarkHandled(got.ID, "worker"))
 }
 
 // A returned Message must be a detached copy: mutating it cannot race the
