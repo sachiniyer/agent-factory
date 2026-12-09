@@ -230,7 +230,7 @@ func TestRestoreRespawnsWhenSessionMissing(t *testing.T) {
 	// Re-spawn must include the resume-most-recent flag so the prior
 	// conversation isn't lost on lazy respawn after a reboot (#595).
 	require.Equal(t,
-		fmt.Sprintf("tmux new-session -d -s af_missing -c %s %s ; set-option -w -q -t =af_missing: window-size manual", workdir,
+		fmt.Sprintf("tmux new-session -d -s af_missing -c %s -x 120 -y 40 %s ; set-option -w -q -t =af_missing: window-size manual", workdir,
 			wrappedProgramForTest(t, "/test/af", "claude --continue")),
 		strings.Join(ptyFactory.cmds[0].Args, " "))
 }
@@ -295,7 +295,7 @@ func TestStartTmuxSession(t *testing.T) {
 	// Only the new-session PTY command now: the internal Restore("") opens no
 	// attach-session client (#1592 Phase 2 PR7).
 	require.Equal(t, 1, len(ptyFactory.cmds))
-	require.Equal(t, fmt.Sprintf("tmux new-session -d -s af_test-session -c %s %s ; set-option -w -q -t =af_test-session: window-size manual", workdir,
+	require.Equal(t, fmt.Sprintf("tmux new-session -d -s af_test-session -c %s -x 120 -y 40 %s ; set-option -w -q -t =af_test-session: window-size manual", workdir,
 		wrappedProgramForTest(t, "/test/af", "claude")),
 		strings.Join(ptyFactory.cmds[0].Args, " "))
 
