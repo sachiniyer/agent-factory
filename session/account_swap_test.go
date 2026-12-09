@@ -997,6 +997,50 @@ func TestPendingAccountSwapHandoffRedirectRollbackRestoresSupersededSwap(t *test
 	require.True(t, inst.pendingAccountSwap.ReplacementPanesStarted)
 }
 
+// TestValidateManualAccountSwapSameLabelRedirectUsesIncomingNamespace pins the
+// namespace discriminator of #8145 (Codex review): a redirect to a DIFFERENT
+// agent may reuse the superseded manual swap's account label
+// (pending.To == name). Before the fix, launch preflight forced the superseded
+// record's namespace over the incoming launch's whenever the labels matched,
+// and refuseAccountAgentDrift refused the new agent's launch — re-wedging the
+// exact escape the redirect arm admits. The committed retry, which revalidates
+// with manual=false, must keep consulting the recorded namespace
+// (TestValidateAccountSwapCommittedRetryUsesRecordedNamespace above).
+func TestValidateManualAccountSwapSameLabelRedirectUsesIncomingNamespace(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("AGENT_FACTORY_HOME", home)
+	cfg := config.DefaultConfig()
+	cfg.ProgramOverrides = map[string]string{tmux.ProgramCodex: "codex"}
+	require.NoError(t, config.SaveConfig(cfg))
+	_, err := agentaccount.Register(home, tmux.ProgramClaude, "work")
+	require.NoError(t, err)
+	_, err = agentaccount.Register(home, tmux.ProgramCodex, "work")
+	require.NoError(t, err)
+
+	inst := accountSwapTestInstance(tmux.ProgramClaude)
+	inst.Path = initTempGitRepo(t)
+	gw, err := sessiongit.NewGitWorktreeFromStorage(inst.Path, inst.Path, inst.Title, "main", "", false, true)
+	require.NoError(t, err)
+	inst.SetGitWorktreeForTest(gw)
+	// The stranded committed swap: claude -> account work, never delivered.
+	_, err = inst.SelectAccountForHandoff("", "work", tmux.ProgramClaude, tmux.ProgramClaude, false,
+		HandoffReasonManual, "head", "")
+	require.NoError(t, err)
+	require.Equal(t, tmux.ProgramClaude, inst.PendingAccountSwapAgent())
+
+	// codex binary shim for the launch preflight.
+	bin := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(bin, tmux.ProgramCodex), []byte("#!/bin/sh\nexit 0\n"), 0o700))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	// The redirect: --to codex --account work — same label, different agent.
+	require.NoError(t, inst.ValidateManualAccountSwap("work", tmux.ProgramCodex, true),
+		"a same-label cross-agent redirect must resolve in the incoming agent's registry")
+	require.NotNil(t, inst.accountSwapLaunch)
+	require.True(t, strings.HasPrefix(inst.accountSwapLaunch.program, tmux.ProgramCodex),
+		"the redirect launches the incoming agent, got %q", inst.accountSwapLaunch.program)
+}
+
 // TestPendingAccountSwapRecoveryAdmitsTheCommittedRetryOnAGoneRuntime is the
 // #8022 convergence: a session recorded Lost/Dead under a committed pending
 // swap is no longer verb-less — the lifecycle projection offers Restore, and

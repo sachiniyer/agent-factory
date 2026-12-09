@@ -150,6 +150,63 @@ func TestHandoffSession_CrossAgentRedirectAfterFailedReplacementStart(t *testing
 	require.False(t, pending)
 }
 
+// TestHandoffSession_SameLabelCrossAgentRedirect pins the namespace-discriminator
+// half of #8145 (Codex review): a redirect to a DIFFERENT agent may reuse the
+// superseded swap's account label. Before the fix, validateAccountSwapPlan
+// forced the pending record's namespace (claude) over the resolved launch's
+// (codex) whenever pending.To == name, and refuseAccountAgentDrift refused the
+// codex launch — re-wedging the very escape the redirect arm admits. The same
+// label under a different agent must resolve in the incoming agent's registry.
+func TestHandoffSession_SameLabelCrossAgentRedirect(t *testing.T) {
+	m, repo, inst, backend := newAutoResumeManager(t, "", true, "continue", time.Now().Add(time.Hour))
+	configureLimitAccountCandidate(t, m, "work")
+	home, err := config.GetConfigDir()
+	require.NoError(t, err)
+	_, err = agentaccount.Register(home, tmux.ProgramCodex, "work")
+	require.NoError(t, err)
+	inst.Account = "work"
+	inst.ClearLimitReached()
+	prepareHandoffTargetPreflight(t, inst)
+	pathEntries := filepath.SplitList(os.Getenv("PATH"))
+	require.NotEmpty(t, pathEntries)
+	require.NoError(t, os.WriteFile(filepath.Join(pathEntries[0], tmux.ProgramCodex), []byte("#!/bin/sh\nexit 0\n"), 0o700))
+	backend.onRespawn = func(i *session.Instance) {
+		i.SetTmuxSession(tmux.NewTmuxSession(i.Title, i.AgentProgram()))
+	}
+
+	// Strand a same-agent work->work... no — strand a claude->work swap first:
+	// commit work->personal? The stranded record must be claude-namespace with
+	// To == "work" to reproduce the same-label collision. Commit work->work is
+	// impossible (no-op), so strand a claude swap INTO work from ambient.
+	inst.Account = ""
+	backend.sendPromptErr = errors.New("delivery interrupted")
+	_, err = m.HandoffSession(HandoffSessionRequest{Title: inst.Title, RepoID: repo, Account: "work"})
+	require.ErrorContains(t, err, "delivery interrupted")
+	require.True(t, isMutationCommitted(err))
+	_, to, pending := inst.PendingAccountSwap()
+	require.True(t, pending)
+	require.Equal(t, "work", to, "stranded swap is claude->work")
+
+	// The abandon: --to codex --account work — same label, different agent.
+	backend.mu.Lock()
+	backend.sendPromptErr = nil
+	backend.mu.Unlock()
+	resp, err := m.HandoffSession(HandoffSessionRequest{
+		Title: inst.Title, RepoID: repo, To: tmux.ProgramCodex, Account: "work",
+	})
+	require.NoError(t, err,
+		"a same-label cross-agent redirect must launch codex, not refuse on the superseded claude namespace")
+	require.True(t, resp.OK)
+	require.Equal(t, tmux.ProgramCodex, inst.AgentProgram())
+	handoffs := inst.Tabs[0].Handoffs
+	require.Len(t, handoffs, 2)
+	require.NotEmpty(t, handoffs[0].Failed)
+	require.Equal(t, tmux.ProgramCodex, handoffs[1].To)
+	require.Equal(t, "work", handoffs[1].ToAccount)
+	_, _, pending = inst.PendingAccountSwap()
+	require.False(t, pending)
+}
+
 // TestHandoffSession_RedirectRefusedWhileReplacementDelivered pins the race
 // guard half of #8145: a committed swap whose mission DID reach a delivered
 // verdict belongs to the confirm path, never the abandon — a redirect naming
