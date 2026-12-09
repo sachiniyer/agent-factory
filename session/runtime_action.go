@@ -266,8 +266,9 @@ func (r runtimeActionRefusal) Error() string {
 		}
 		return fmt.Sprintf("session %q has an unknown startup state; inspect its workspace and runtime before explicitly removing it", v.Title)
 	case runtimeActionPendingAccountSwap:
-		return fmt.Sprintf("session %q has %s awaiting its replacement notice and task; retry it with %s before another lifecycle action",
-			v.Title, accountSwapSpan(v.PendingAccountSwapFrom, v.PendingAccountSwapTo), accountSwapRetryCommand(v.Title, v.PendingAccountSwapTo))
+		return fmt.Sprintf("session %q has %s awaiting its replacement notice and task; retry it with %s%s before another lifecycle action",
+			v.Title, accountSwapSpan(v.PendingAccountSwapFrom, v.PendingAccountSwapTo),
+			accountSwapRetryCommand(v.Title, v.PendingAccountSwapTo), accountSwapRedirectHint(v.PendingAccountSwapManual))
 	case runtimeActionNotArchived:
 		return fmt.Sprintf("session %q is not archived", v.Title)
 	case runtimeActionNotRestoreFenced:
@@ -340,4 +341,17 @@ func accountSwapSpan(from, to string) string {
 // pflag, and a spaced one still needs its quotes (#6773 review).
 func accountSwapRetryCommand(title, to string) string {
 	return "`" + shellsuggest.PositionalCommand("af", []string{"sessions", "handoff", "--account", to}, title) + "`"
+}
+
+// accountSwapRedirectHint names the second door a stranded committed MANUAL
+// swap admits (#8145): a handoff to a different agent or account is the
+// abandon the pending record still accepts. It is conditional on the swap's
+// kind because an automatic swap's record owns its own recovery — and has no
+// ledger entry to retire as failed — so the hint is printed only where the
+// redirect arm actually admits it.
+func accountSwapRedirectHint(manual bool) string {
+	if !manual {
+		return ""
+	}
+	return ", or hand off to a different agent or account to abandon it"
 }

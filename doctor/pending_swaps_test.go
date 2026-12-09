@@ -93,7 +93,8 @@ func TestCheckPendingAccountSwapsTimeoutIsAdvisoryNotIncomplete(t *testing.T) {
 // property: an orphaned swap — an unconfirmed verdict nothing retries — that
 // outlived the re-verification window is reported with the session, its age,
 // and every exit the operator can take: the committed swap's own retry, the
-// --delivered attestation, and kill.
+// --delivered attestation, the abandon a stranded MANUAL swap admits (#8145),
+// and kill.
 func TestCheckPendingAccountSwapsStaleRowNamesTheEscapes(t *testing.T) {
 	report := runPendingSwapCheck(pendingSwapInventory([]session.InstanceData{{
 		Title:    "stuck swap",
@@ -122,6 +123,8 @@ func TestCheckPendingAccountSwapsStaleRowNamesTheEscapes(t *testing.T) {
 		"the remove-the-row exit must be named")
 	require.Contains(t, rows[0].Remediation, "handoff --account personal",
 		"a committed target's own retry is the first remedy offered")
+	require.Contains(t, rows[0].Remediation, "abandon",
+		"a stranded manual swap names the handoff-to-elsewhere exit (#8145)")
 }
 
 // TestCheckPendingAccountSwapsGoneRuntimeAnnotatesTheRow is the #8022

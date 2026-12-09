@@ -63,6 +63,14 @@ type AgentHandoff struct {
 	// entry answers the handoff's conversation question after the pending record
 	// is gone (#6768).
 	Conversation HandoffConversation `json:"conversation,omitzero"`
+	// Failed records that this swap's delivery obligation retired WITHOUT
+	// completing: the committed replacement's mission never reached a delivered
+	// verdict and a later handoff superseded the transaction — the redirect a
+	// stranded swap admits (#8145). Its text names the handoff that replaced it.
+	// Empty on a completed or still-open swap: the field's presence, not its
+	// wording, is the failed verdict, and the retired transaction can never be
+	// reported delivered.
+	Failed string `json:"failed,omitempty"`
 }
 
 // HandoffSwap is the process-local transaction token returned when the ledger
