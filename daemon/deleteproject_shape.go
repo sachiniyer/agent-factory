@@ -3,10 +3,12 @@ package daemon
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/sachiniyer/agent-factory/internal/pathutil"
 )
@@ -194,15 +196,52 @@ func gitfileCommonDir(dotgit string) (string, bool) {
 	return common, true
 }
 
+// gitPointerMaxBytes caps a .git/commondir pointer read. A worktree redirect
+// or commondir file is one short line; anything larger — or a never-EOF
+// special file such as a commondir link to /dev/zero — is not a pointer the
+// daemon can trust, and the bounded read refuses it rather than exhausting
+// the heap (the hazard session/git's readBoundedPointerLine documents and
+// the same package's readManagedFileNoFollow guards for daemon.pid).
+const gitPointerMaxBytes = 1 << 16
+
 // readGitPointerLine reads the single line a git pointer file holds — a
 // worktree's .git redirect or a gitdir's commondir — preserving the path
 // bytes: only the trailing line ending is stripped, never whitespace inside
 // the path (session/git's parseGitdirPointerLine, #3278 review — TrimSpace
 // truncated real metadata directory names ending in a space).
+//
+// The read is bounded and non-following the way readManagedFileNoFollow
+// (same package) and session/git's readBoundedPointerLine are: the file is
+// opened O_NOFOLLOW|O_NONBLOCK and the descriptor fstat'd, so a symlink
+// planted at the pointer path fails the open atomically (an Lstat-then-
+// ReadFile pair could be swapped between the check and the open), a FIFO or
+// character device substituted in cannot hold the open or the read (a FIFO
+// named .git parks the absent-root belonging probe's worker forever, and a
+// commondir link to /dev/zero grows the daemon heap without bound), and an
+// oversized file reports as unreadable rather than allocating without limit.
+// A genuinely missing file propagates os.ErrNotExist so gitfileCommonDir can
+// distinguish "no commondir" (part of the answer) from "unreadable" (the real
+// common dir is undetermined); every other failure is a distinct error so
+// both callers fail closed — shapeUnproven, never a lexical guess.
 func readGitPointerLine(path string) (string, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return "", err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("read git pointer %s: not a regular file", path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, gitPointerMaxBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if int64(len(data)) > gitPointerMaxBytes {
+		return "", fmt.Errorf("read git pointer %s: too large to be a pointer file", path)
 	}
 	line, _, _ := strings.Cut(string(data), "\n")
 	return strings.TrimSuffix(line, "\r"), nil
