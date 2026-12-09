@@ -1,0 +1,725 @@
+package mail
+
+// The durable side of the mailbox: mail.jsonl and the index rebuilt from
+// it. Single-writer like the watch-task event queue (daemon/eventqueue.go)
+// — one daemon per AF home, mutex-serialized appends, no file lock.
+//
+// An event line is one JSON object carrying a format version and a kind:
+//
+//	{"v":1,"kind":"message","id":"01JC…","from":"coord","to":"@idle",
+//	 "recipients":["w1","w2"],"type":"message","subject":"…","body":"…",
+//	 "reply_to":"…","payload":{…},"created_at":"…"}
+//	{"v":1,"kind":"handled","id":"01JC…","recipient":"w1","at":"…"}
+//	{"v":1,"kind":"nudged","id":"01JC…","recipient":"w1","at":"…"}
+//
+// Durability rules:
+//   - an append is written and fsynced before Append/MarkHandled/MarkNudged
+//     returns; the send RPC's "stored" is the whole receipt (#8235);
+//   - a torn final line (crash mid-append) is ignored at Open AND truncated
+//     away — it was never fsync-acked, so its send never answered "stored",
+//     and removing it keeps every later append landing on a record boundary
+//     instead of gluing two records into one corrupt line;
+//   - a corrupt line in the middle is skipped and counted, and never takes
+//     other messages with it;
+//   - compaction rewrites the log atomically (temp + rename through
+//     config.AtomicWriteFileRefusingLink) and drops only messages every
+//     recipient has handled that are older than the retention window;
+//   - mail.jsonl is an af-managed file: a symlink at its path is refused on
+//     both the read and write ends, per the #3672 link policy.
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/log"
+)
+
+// logFileName is the only file the store owns inside its directory.
+const logFileName = "mail.jsonl"
+
+// logVersion is the format version stamped on every event line. Readers
+// skip lines carrying a version they do not know, so a v2 written by a
+// newer daemon is survivable for this daemon rather than a wedge.
+const logVersion = 1
+
+// Event kinds. "message" carries a whole message; the other two carry
+// (message id, recipient, time) and fold into the message's per-recipient
+// HandledAt/NudgedAt at load.
+const (
+	kindMessage = "message"
+	kindHandled = "handled"
+	kindNudged  = "nudged"
+)
+
+// eventEnvelope is the discriminator read before a line is decoded for
+// real: every event starts with a version and a kind.
+type eventEnvelope struct {
+	V    int    `json:"v"`
+	Kind string `json:"kind"`
+}
+
+// messageEvent is the on-disk shape of a message line — the Message fields
+// plus the envelope, flat so each line is one self-describing object.
+type messageEvent struct {
+	V          int             `json:"v"`
+	Kind       string          `json:"kind"`
+	ID         string          `json:"id"`
+	From       string          `json:"from"`
+	To         string          `json:"to"`
+	Recipients []string        `json:"recipients"`
+	Type       Type            `json:"type"`
+	Subject    string          `json:"subject,omitempty"`
+	Body       string          `json:"body,omitempty"`
+	ReplyTo    string          `json:"reply_to,omitempty"`
+	Payload    json.RawMessage `json:"payload,omitempty"`
+	CreatedAt  time.Time       `json:"created_at"`
+}
+
+// recipientEvent is the on-disk shape of handled and nudged lines.
+type recipientEvent struct {
+	V         int       `json:"v"`
+	Kind      string    `json:"kind"`
+	ID        string    `json:"id"`
+	Recipient string    `json:"recipient"`
+	At        time.Time `json:"at"`
+}
+
+// Store is one repository's mailbox: an index over mail.jsonl plus the
+// serialized writer. One Store per directory per process — the daemon's
+// own one-process-per-home rule covers the rest.
+type Store struct {
+	dir  string
+	path string
+
+	mu        sync.Mutex
+	order     []*Message          // creation order; ids sort the same way
+	byID      map[string]*Message // order's index
+	unhandled int                 // messages with ≥1 recipient who has not handled
+	skipped   int                 // lines load could not use (corrupt, unknown version/kind, orphan)
+	size      int64               // bytes of mail.jsonl ending on a complete-record boundary
+	now       func() time.Time    // clock seam for tests; production reads the wall clock
+}
+
+// Open resolves (creating 0700 if missing) a per-repository mail directory
+// and rebuilds the index from mail.jsonl inside it. A missing log is an
+// empty store; a torn tail is truncated; corrupt interior lines are
+// skipped and counted. An I/O failure mid-scan leaves the state UNKNOWN
+// rather than empty — Open refuses it, because an unreadable file may hold
+// mail the index would otherwise silently drop (the #3242 reasoning the
+// event queue follows).
+func Open(dir string) (*Store, error) {
+	if err := config.MkdirAllUnderAFHome(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("create mail directory: %w", err)
+	}
+	s := &Store{
+		dir:  dir,
+		path: filepath.Join(dir, logFileName),
+		byID: make(map[string]*Message),
+		now:  time.Now,
+	}
+	// mail.jsonl is af-managed on both ends (#3672): a link here is refused
+	// on read exactly as the atomic writer refuses it on write.
+	if err := config.RefuseManagedFileSymlink(s.path); err != nil {
+		return nil, err
+	}
+	if err := s.load(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// load scans the log into the index. It runs once at Open, before the
+// Store is shared, so no lock is taken.
+func (s *Store) load() error {
+	f, err := os.Open(s.path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("open mail log: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	// A bufio.Reader, not a Scanner: bodies can reach 64 KiB and JSON
+	// escaping inflates them further, and a Scanner's token cap would make
+	// the index silently stop mid-file — losing exactly the mail durability
+	// promised to keep.
+	br := bufio.NewReaderSize(f, 64*1024)
+	var scanned int64
+	for {
+		raw, err := br.ReadBytes('\n')
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				// Not a torn tail: bytes exist past this point but could not
+				// be enumerated. Refuse — same reasoning as the event queue's
+				// loadErr rather than pretending the store is empty.
+				return fmt.Errorf("scan mail log at offset %d: %w", scanned, err)
+			}
+			if len(raw) > 0 {
+				scanned = s.recoverTornTail(raw, scanned)
+			}
+			break
+		}
+		scanned += int64(len(raw))
+		line := bytes.TrimSpace(raw)
+		if len(line) == 0 {
+			// Blank padding is not corruption — the torn-tail realign can
+			// leave a bare '\n' behind — but it is not a record either.
+			continue
+		}
+		s.applyLine(line)
+	}
+	s.size = scanned
+	for _, m := range s.order {
+		if messageUnhandled(m) {
+			s.unhandled++
+		}
+	}
+	if s.skipped > 0 {
+		log.WarningLog.Printf("mail store %s: skipped %d unusable log line(s) while rebuilding the index", s.dir, s.skipped)
+	}
+	return nil
+}
+
+// applyLine folds one complete line into the index. Anything the line
+// cannot be — bad JSON, an unknown version or kind, a duplicate message
+// id, an event naming a message or recipient that is not there — is
+// skipped and counted; one bad line never takes its neighbours with it.
+func (s *Store) applyLine(line []byte) {
+	var env eventEnvelope
+	if err := json.Unmarshal(line, &env); err != nil || env.V != logVersion {
+		s.skipped++
+		return
+	}
+	switch env.Kind {
+	case kindMessage:
+		var ev messageEvent
+		if err := json.Unmarshal(line, &ev); err != nil || ev.ID == "" || len(ev.Recipients) == 0 {
+			s.skipped++
+			return
+		}
+		if _, dup := s.byID[ev.ID]; dup {
+			// A correct writer never repeats an id; keep the earliest claim
+			// rather than letting a later line edit stored mail.
+			s.skipped++
+			return
+		}
+		m := &Message{
+			ID:         ev.ID,
+			From:       ev.From,
+			To:         ev.To,
+			Recipients: ev.Recipients,
+			Type:       ev.Type,
+			Subject:    ev.Subject,
+			Body:       ev.Body,
+			ReplyTo:    ev.ReplyTo,
+			Payload:    ev.Payload,
+			CreatedAt:  ev.CreatedAt,
+		}
+		s.order = append(s.order, m)
+		s.byID[m.ID] = m
+	case kindHandled, kindNudged:
+		var ev recipientEvent
+		if err := json.Unmarshal(line, &ev); err != nil || ev.ID == "" || ev.Recipient == "" || ev.At.IsZero() {
+			s.skipped++
+			return
+		}
+		m, ok := s.byID[ev.ID]
+		if !ok || !slices.Contains(m.Recipients, ev.Recipient) {
+			// Orphaned ack: the message is gone (compacted away or never
+			// stored) or the recipient is not one of its expansion. Counted
+			// like any other unusable line.
+			s.skipped++
+			return
+		}
+		if ev.Kind == kindHandled {
+			if m.HandledAt == nil {
+				m.HandledAt = make(map[string]time.Time)
+			}
+			m.HandledAt[ev.Recipient] = ev.At
+		} else {
+			if m.NudgedAt == nil {
+				m.NudgedAt = make(map[string]time.Time)
+			}
+			m.NudgedAt[ev.Recipient] = ev.At
+		}
+	default:
+		// A kind this daemon does not know: a newer format's event.
+		// Skipped, never fatal — downgrading must not wedge the mailbox.
+		s.skipped++
+	}
+}
+
+// recoverTornTail discards a trailing record with no newline — the shape
+// of a crash mid-append — and returns the byte size the file now ends on.
+// The fragment was never fsync-acked (its send never answered "stored"),
+// so dropping it breaks no receipt promise; truncating it keeps the next
+// O_APPEND write on a record boundary, where leaving it would glue the
+// next append's record onto the torn bytes into one unparseable line — and
+// a valid, acknowledged append would be lost with it. If the truncate
+// fails, a bare '\n' is appended to force the boundary instead, turning
+// the fragment into its own skippable line. The same recovery the event
+// queue uses (recoverTornRecordLocked).
+func (s *Store) recoverTornTail(torn []byte, boundary int64) int64 {
+	log.WarningLog.Printf("mail store %s: discarding %d bytes of torn trailing record", s.dir, len(torn))
+	if err := os.Truncate(s.path, boundary); err != nil {
+		if werr := appendBytes(s.path, []byte{'\n'}); werr != nil {
+			log.WarningLog.Printf("mail store %s: cannot truncate torn tail (%v) nor re-align it with a newline (%v); the merged line will be skipped on the next open", s.dir, err, werr)
+			return boundary
+		}
+		// The fragment is now a complete (unparseable) line in the file.
+		return boundary + int64(len(torn)) + 1
+	}
+	return boundary
+}
+
+// appendBytes is the torn-tail recovery's raw append: no fsync needed for
+// one boundary byte, and callers only need to know it landed.
+func appendBytes(path string, rec []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	_, werr := f.Write(rec)
+	return errors.Join(werr, f.Close())
+}
+
+// Append validates, stamps, persists and indexes one message. The store
+// stamps id and created_at itself — a caller-supplied value is overwritten
+// rather than believed — and the line is fsynced before Append returns, so
+// a returned error means either nothing was stored or (on a sync/close
+// failure after a full write) a record whose durability could not be
+// confirmed. A fully written record is indexed even on that error path:
+// the file already holds a complete line a later Open would load, so the
+// index must not disagree with the file about what exists.
+func (s *Store) Append(m Message) (Message, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := validateMessage(&m); err != nil {
+		return Message{}, err
+	}
+	if s.unhandled >= MaxUnhandledMessages {
+		return Message{}, fmt.Errorf("%w: %d unhandled message(s) held; run af mail list --unhandled and handle some before sending", ErrUnhandledCap, s.unhandled)
+	}
+
+	now := s.now()
+	id, err := newID(now)
+	if err != nil {
+		return Message{}, fmt.Errorf("generate mail id: %w", err)
+	}
+	m.ID = id
+	m.CreatedAt = now.UTC()
+	m.HandledAt = nil
+	m.NudgedAt = nil
+	// The index holds these slices; detach them from the caller's copy so a
+	// caller mutating its Message afterwards cannot corrupt stored state.
+	m.Recipients = slices.Clone(m.Recipients)
+	m.Payload = bytes.Clone(m.Payload)
+
+	line, err := json.Marshal(messageEvent{
+		V: logVersion, Kind: kindMessage,
+		ID: m.ID, From: m.From, To: m.To, Recipients: m.Recipients,
+		Type: m.Type, Subject: m.Subject, Body: m.Body,
+		ReplyTo: m.ReplyTo, Payload: m.Payload, CreatedAt: m.CreatedAt,
+	})
+	if err != nil {
+		return Message{}, fmt.Errorf("marshal mail message: %w", err)
+	}
+	landed, werr := s.appendLine(line)
+	if werr != nil && !landed {
+		return Message{}, werr
+	}
+
+	stored := m // copy with nil ack maps; the index owns the authoritative maps
+	s.order = append(s.order, &stored)
+	s.byID[stored.ID] = &stored
+	s.unhandled++
+	return copyMessage(&stored), werr
+}
+
+// MarkHandled records that one recipient has handled one message — the
+// durable half of `af mail check`. It is idempotent: a second mark for the
+// same (id, recipient) is a no-op, because a doubled check must not grow
+// the log or error. Marking an address outside the message's expansion is
+// refused rather than recorded.
+func (s *Store) MarkHandled(id, recipient string) error {
+	return s.markAck(id, recipient, kindHandled)
+}
+
+// MarkNudged records that the daemon nudged one recipient about a message —
+// the mail pump's durable note (PR 5), so a daemon restart does not reset
+// nudge bookkeeping. Same idempotent shape as MarkHandled.
+func (s *Store) MarkNudged(id, recipient string) error {
+	return s.markAck(id, recipient, kindNudged)
+}
+
+// markAck appends a handled or nudged event and updates the index.
+func (s *Store) markAck(id, recipient, kind string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	m, ok := s.byID[id]
+	if !ok {
+		return fmt.Errorf("%w: %q", ErrNotFound, id)
+	}
+	if !slices.Contains(m.Recipients, recipient) {
+		return fmt.Errorf("%w: %q on message %s", ErrNotRecipient, recipient, id)
+	}
+	target := &m.HandledAt
+	if kind == kindNudged {
+		target = &m.NudgedAt
+	}
+	if *target != nil {
+		if _, done := (*target)[recipient]; done {
+			return nil // already recorded: idempotent
+		}
+	}
+
+	at := s.now().UTC()
+	line, err := json.Marshal(recipientEvent{
+		V: logVersion, Kind: kind, ID: id, Recipient: recipient, At: at,
+	})
+	if err != nil {
+		return fmt.Errorf("marshal %s event: %w", kind, err)
+	}
+	landed, werr := s.appendLine(line)
+	if werr != nil && !landed {
+		return werr
+	}
+	if *target == nil {
+		*target = make(map[string]time.Time)
+	}
+	(*target)[recipient] = at
+	if kind == kindHandled && !messageUnhandled(m) {
+		s.unhandled--
+	}
+	return werr
+}
+
+// appendLine writes one event line and fsyncs it before returning — the
+// durability contract: "stored" is the send receipt, so a line is never
+// reported before it survives a crash. The returned bool reports whether
+// the record landed in full; when it did and only sync/close failed, the
+// caller indexes it anyway, because erroring without counting would let a
+// later torn-tail truncate delete a stored message. A short write is NOT
+// landed: it would corrupt the next append by gluing onto its bytes, so
+// the file is truncated back to the last record boundary first (or
+// re-aligned with a newline when even that fails).
+func (s *Store) appendLine(line []byte) (landed bool, err error) {
+	rec := append(line, '\n')
+	n, werr := appendRecordSynced(s.path, rec)
+	switch {
+	case werr == nil:
+		s.size += int64(n)
+		return true, nil
+	case n >= len(rec):
+		s.size += int64(n)
+		return true, fmt.Errorf("mail record written but durability unconfirmed: %w", werr)
+	default:
+		if n > 0 {
+			if terr := os.Truncate(s.path, s.size); terr != nil {
+				if aerr := appendBytes(s.path, []byte{'\n'}); aerr == nil {
+					s.size += int64(n) + 1
+				} else {
+					log.WarningLog.Printf("mail store %s: torn write (%d bytes) could not be truncated (%v) nor re-aligned (%v)", s.dir, n, terr, aerr)
+				}
+			}
+		}
+		return false, fmt.Errorf("append mail record: %w", werr)
+	}
+}
+
+// appendRecordSynced is the production append: one O_APPEND write of the
+// whole record, fsync, close. It returns the byte count written so the
+// caller can tell a short write from a failed close on a complete record.
+func appendRecordSynced(path string, rec []byte) (int, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return 0, err
+	}
+	n, err := f.Write(rec)
+	if err == nil {
+		err = f.Sync()
+	}
+	// The directory entry needs one fsync for a new file's append to be
+	// durable; at mail volumes it is harmless and cheap on every append,
+	// so it runs unconditionally rather than tracking "was created".
+	syncErr := syncDir(filepath.Dir(path))
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return n, errors.Join(err, syncErr)
+}
+
+// syncDir fsyncs a directory so a new entry in it survives a crash.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(d.Sync(), d.Close())
+}
+
+// validateMessage enforces the bounds before anything is stored. Every
+// refusal carries a typed error the RPC layer can map (api.md's error
+// table), and its message names the fix.
+func validateMessage(m *Message) error {
+	if len(m.Body) > MaxBodyBytes {
+		return fmt.Errorf("%w: %d bytes; commit a file and send its path instead", ErrBodyTooLarge, len(m.Body))
+	}
+	if len(m.Payload) > MaxPayloadBytes {
+		return fmt.Errorf("%w: %d bytes; commit a file and send its path instead", ErrPayloadTooLarge, len(m.Payload))
+	}
+	if len(m.Payload) > 0 {
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(m.Payload, &obj); err != nil {
+			return fmt.Errorf("%w: %v", ErrPayloadNotObject, err)
+		}
+		if obj == nil {
+			return fmt.Errorf("%w: must be a JSON object", ErrPayloadNotObject)
+		}
+	}
+	if strings.ContainsAny(m.Subject, "\r\n") {
+		return fmt.Errorf("%w", ErrSubjectNotSingleLine)
+	}
+	if !m.Type.valid() {
+		return fmt.Errorf("%w: %q (want one of %v)", ErrUnknownType, m.Type, AllTypes)
+	}
+	if err := ValidateConcreteAddress(m.From); err != nil {
+		return fmt.Errorf("from: %w", err)
+	}
+	if err := ValidateAddress(m.To); err != nil {
+		return fmt.Errorf("to: %w", err)
+	}
+	if len(m.Recipients) == 0 {
+		return fmt.Errorf("%w: a message must have at least one concrete recipient; the daemon expands groups before storing", ErrInvalidAddress)
+	}
+	for _, r := range m.Recipients {
+		if err := ValidateRecipient(r); err != nil {
+			return fmt.Errorf("recipient %q: %w", r, err)
+		}
+	}
+	return nil
+}
+
+// UnhandledFilter narrows Unhandled. Empty fields match everything.
+type UnhandledFilter struct {
+	Types []Type // nil = all types
+	From  string // "" = all senders
+	Limit int    // 0 = no limit
+}
+
+// Unhandled returns one recipient's unhandled mail, oldest first — the
+// list `af mail check` marks handled item by item.
+func (s *Store) Unhandled(recipient string, f UnhandledFilter) []Message {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := []Message{}
+	for _, m := range s.order {
+		if !slices.Contains(m.Recipients, recipient) {
+			continue
+		}
+		if _, done := m.HandledAt[recipient]; done {
+			continue
+		}
+		if len(f.Types) > 0 && !slices.Contains(f.Types, m.Type) {
+			continue
+		}
+		if f.From != "" && m.From != f.From {
+			continue
+		}
+		out = append(out, copyMessage(m))
+		if f.Limit > 0 && len(out) >= f.Limit {
+			break
+		}
+	}
+	return out
+}
+
+// ListFilter narrows List. Empty fields match everything.
+type ListFilter struct {
+	To   string // concrete recipient the mail is addressed to; "" = any
+	From string // exact sender; "" = any
+	// UnhandledOnly keeps only messages with an outstanding recipient —
+	// for To when To is set, for any recipient when it is not.
+	UnhandledOnly bool
+	Since         time.Duration // only mail created within this window; 0 = no bound
+	Limit         int           // 0 = no limit
+}
+
+// List returns stored mail matching f, oldest first. It never marks
+// anything handled — the read-only side for coordinators, humans and
+// `af mail list`.
+func (s *Store) List(f ListFilter) []Message {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var cutoff time.Time
+	if f.Since > 0 {
+		cutoff = s.now().Add(-f.Since)
+	}
+	out := []Message{}
+	for _, m := range s.order {
+		if f.To != "" && !slices.Contains(m.Recipients, f.To) {
+			continue
+		}
+		if f.From != "" && m.From != f.From {
+			continue
+		}
+		if f.UnhandledOnly {
+			if f.To != "" {
+				if _, done := m.HandledAt[f.To]; done {
+					continue
+				}
+			} else if !messageUnhandled(m) {
+				continue
+			}
+		}
+		if !cutoff.IsZero() && m.CreatedAt.Before(cutoff) {
+			continue
+		}
+		out = append(out, copyMessage(m))
+		if f.Limit > 0 && len(out) >= f.Limit {
+			break
+		}
+	}
+	return out
+}
+
+// Get returns one stored message by id.
+func (s *Store) Get(id string) (Message, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.byID[id]
+	if !ok {
+		return Message{}, fmt.Errorf("%w: %q", ErrNotFound, id)
+	}
+	return copyMessage(m), nil
+}
+
+// CompactResult reports what one compaction did.
+type CompactResult struct {
+	MessagesKept    int
+	MessagesDropped int
+}
+
+// Compact rewrites the log atomically — temp file plus rename through
+// config.AtomicWriteFileRefusingLink, the same shape as the event queue's
+// compaction — keeping every message that is either unhandled for at least
+// one recipient (whatever its age: mail is never deleted unread) or
+// younger than retention. A message every recipient has handled that is
+// older than retention is dropped along with its ack events.
+//
+// Kept messages are rewritten with their handled/nudged events folded back
+// into the same event kinds, so the compacted file stays a valid log for a
+// fresh Open — not a different format. Corrupt lines the index skipped do
+// not survive compaction either.
+func (s *Store) Compact(retention time.Duration) (CompactResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cutoff := s.now().Add(-retention)
+	var buf bytes.Buffer
+	var kept []*Message
+	res := CompactResult{}
+	for _, m := range s.order {
+		if !messageUnhandled(m) && m.CreatedAt.Before(cutoff) {
+			res.MessagesDropped++
+			continue
+		}
+		kept = append(kept, m)
+		res.MessagesKept++
+		line, err := json.Marshal(messageEvent{
+			V: logVersion, Kind: kindMessage,
+			ID: m.ID, From: m.From, To: m.To, Recipients: m.Recipients,
+			Type: m.Type, Subject: m.Subject, Body: m.Body,
+			ReplyTo: m.ReplyTo, Payload: m.Payload, CreatedAt: m.CreatedAt,
+		})
+		if err != nil {
+			return res, fmt.Errorf("marshal mail message %s during compaction: %w", m.ID, err)
+		}
+		buf.Write(line)
+		buf.WriteByte('\n')
+		// Ack events go out in sorted-recipient order so the compacted file
+		// is deterministic for the same index contents.
+		for _, r := range slices.Sorted(maps.Keys(m.HandledAt)) {
+			ack, _ := json.Marshal(recipientEvent{V: logVersion, Kind: kindHandled, ID: m.ID, Recipient: r, At: m.HandledAt[r]})
+			buf.Write(ack)
+			buf.WriteByte('\n')
+		}
+		for _, r := range slices.Sorted(maps.Keys(m.NudgedAt)) {
+			ack, _ := json.Marshal(recipientEvent{V: logVersion, Kind: kindNudged, ID: m.ID, Recipient: r, At: m.NudgedAt[r]})
+			buf.Write(ack)
+			buf.WriteByte('\n')
+		}
+	}
+
+	if err := config.AtomicWriteFileRefusingLink(s.path, buf.Bytes(), 0o600); err != nil {
+		return res, err
+	}
+	s.size = int64(buf.Len())
+	s.order = kept
+	s.byID = make(map[string]*Message, len(kept))
+	s.unhandled = 0
+	s.skipped = 0 // the file now holds exactly the index: unusable lines are gone
+	for _, m := range kept {
+		s.byID[m.ID] = m
+		if messageUnhandled(m) {
+			s.unhandled++
+		}
+	}
+	return res, nil
+}
+
+// UnhandledCount reports how many stored messages still have at least one
+// recipient who has not handled them — the count the unhandled cap refuses
+// sends against.
+func (s *Store) UnhandledCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.unhandled
+}
+
+// SkippedLines reports how many log lines load could not use — corrupt
+// records, unknown versions or kinds, and ack events for messages or
+// recipients that are not there. It is observability, not a retry signal:
+// skipped lines stay skipped until a compaction drops them for good.
+func (s *Store) SkippedLines() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.skipped
+}
+
+// messageUnhandled reports whether any recipient of m has not handled it.
+func messageUnhandled(m *Message) bool {
+	for _, r := range m.Recipients {
+		if _, done := m.HandledAt[r]; !done {
+			return true
+		}
+	}
+	return false
+}
+
+// copyMessage returns a detached copy: the index's maps and slices stay
+// private, so a caller mutating a returned message can never race the
+// store or corrupt it.
+func copyMessage(m *Message) Message {
+	c := *m
+	c.Recipients = slices.Clone(m.Recipients)
+	c.Payload = bytes.Clone(m.Payload)
+	c.HandledAt = maps.Clone(m.HandledAt)
+	c.NudgedAt = maps.Clone(m.NudgedAt)
+	return c
+}
