@@ -195,7 +195,8 @@ Settable keys:
   sandbox.binary             daemon-local path to the af binary the sandbox/ssh backends stream to
                              remote hosts, or "" to use the daemon's own binary or a release
                              download (global-only)
-  hosts                      compact JSON object of host name to {host,user,port,identity_file,workspace_root,host_key_verification,use_ssh_config} (global-only)
+  sandbox.push_credentials   true | false  (let sessions on the sandbox.ssh target push and run gh as you; global-only)
+  hosts                      compact JSON object of host name to {host,user,port,identity_file,workspace_root,host_key_verification,use_ssh_config,push_credentials} (global-only)
   default_host               name of the listed host used when a session does not pick one (global-only)
 
 Legacy CLI aliases listen_addr, preview_listen_addr, editor_origin_ports,

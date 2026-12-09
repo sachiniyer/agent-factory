@@ -88,6 +88,7 @@ type Instance struct {
 	// (#6662) started this session for, 0 for any other session. Kept so records
 	// written by that feature still load and round-trip; nothing reads it now.
 	BacklogItem int
+	provenance  // who created the session (push_credential_placement.go)
 	// Title is the title of the instance.
 	Title string
 	// Path is the path to the workspace.

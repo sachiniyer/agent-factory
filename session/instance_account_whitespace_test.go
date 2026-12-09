@@ -118,6 +118,9 @@ func TestNewInstance_WhitespaceAccountNormalizedToAmbientOnSshBackend(t *testing
 		Path:    repo,
 		Program: "codex",
 		Account: " ",
+		// the daemon's: a repo-chosen target is recorded before it provisions
+		// (#5571 W7.8)
+		SandboxCredentials: &recorder{},
 	})
 	require.NoError(t, err,
 		"a whitespace-only account must be admitted as ambient on ssh, not refused "+
