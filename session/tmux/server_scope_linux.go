@@ -463,10 +463,13 @@ func dedicatedServerScopeCommand(logPath, unit string) *exec.Cmd {
 }
 
 // dedicatedServerScopeName is the stable per-socket prefix of every dedicated
-// server unit; newDedicatedServerUnit appends a per-launch suffix.
+// server unit; newDedicatedServerUnit appends a per-launch suffix. The name
+// sits under systemdunit.TmuxServerScopePrefix: that shared prefix is how the
+// pane exec shim recognises a pane root that is still inside an af tmux
+// server's cgroup (#8113).
 func dedicatedServerScopeName() string {
 	sum := sha256.Sum256([]byte(DefaultSocketPath()))
-	return fmt.Sprintf("agent-factory-tmux-server-%x", sum[:6])
+	return fmt.Sprintf("%sserver-%x", systemdunit.TmuxServerScopePrefix, sum[:6])
 }
 
 // newDedicatedServerUnit names one launch's scope. Unique per launch so a unit a
@@ -658,7 +661,33 @@ func newTmuxServerCommandAfterEnsure(serverErr error, args ...string) (*exec.Cmd
 		}
 	}
 
-	scopeArgs := []string{"--user", "--scope", "--quiet", "--collect", "--", "tmux"}
+	// The per-session fallback scope is named under TmuxServerScopePrefix like
+	// the dedicated server's, for two reasons. It keeps `systemctl --user
+	// list-units` reading one family for every af tmux server, and it is how
+	// the pane exec shim recognises that a pane root still sits inside an af
+	// server cgroup and must move into a scope of its own (#8113). A fresh
+	// name per launch, as with the dedicated scope (#6180): a leftover
+	// process keeps a scope loaded, and a taken name fails the launch.
+	//
+	// OOMPolicy=continue (systemd >=253) is the O5 half of the property: an
+	// OOM kill of a stray pane must not stop the fallback's server either.
+	// The verdict shares the dedicated launch's refusal latch, so a systemd
+	// that refused it once logs one named warning for the pair (#8111).
+	scopeArgs := append(systemdunit.ScopePreamble(),
+		"--unit="+newFallbackServerUnit(),
+		"--property=KillMode=control-group",
+	)
+	if fallbackScopeOOMPolicy() {
+		scopeArgs = append(scopeArgs, dedicatedServerOOMPolicyProperty)
+	}
+	scopeArgs = append(scopeArgs, "--", "tmux")
 	scopeArgs = append(scopeArgs, args...)
 	return exec.Command("systemd-run", scopeArgs...), true
+}
+
+// newFallbackServerUnit names one per-session fallback launch's scope. It
+// sits under TmuxServerScopePrefix so a pane the scoped server hosts still
+// reads as "inside an af tmux server's cgroup" to the exec shim's self-move.
+func newFallbackServerUnit() string {
+	return systemdunit.TmuxServerScopePrefix + "fallback-" + strconv.FormatInt(time.Now().UnixNano(), 36)
 }

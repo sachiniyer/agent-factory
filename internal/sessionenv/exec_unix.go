@@ -196,6 +196,7 @@ func claimedExecInvocation(args []string, environmentOnly bool) error {
 	if err := stampPaneRootPid(); err != nil {
 		return err
 	}
+	movePaneRootIntoOwnScope()
 	if len(args) != 3 {
 		// A window started by an af that predates the capability protocol carries
 		// the old argv (account, proof and counts inline). It is not a corrupt
@@ -245,6 +246,7 @@ func execInvocation(args []string) error {
 	if err := stampPaneRootPid(); err != nil {
 		return err
 	}
+	movePaneRootIntoOwnScope()
 	if len(args) < 3 {
 		return fmt.Errorf("malformed internal session environment invocation")
 	}
@@ -554,6 +556,7 @@ func execAgentServer(args []string, accountAgent string) error {
 	if err := stampPaneRootPid(); err != nil {
 		return err
 	}
+	movePaneRootIntoOwnScope()
 	if len(args) < 2 {
 		return fmt.Errorf("malformed internal agent-server environment invocation")
 	}

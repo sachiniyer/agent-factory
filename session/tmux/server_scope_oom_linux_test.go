@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/internal/systemdunit"
 	"github.com/sachiniyer/agent-factory/internal/testguard"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/log/logtest"
@@ -620,5 +621,185 @@ func TestDedicatedServerWrapperLeavesAnEarlierOOMKillUncaused(t *testing.T) {
 	}
 	if strings.Contains(string(contents), "OOM killer ended it") || !strings.Contains(string(contents), "1 OOM kill in its scope while it ran") {
 		t.Fatalf("tmux server log misnames the earlier OOM kill:\n%s", contents)
+	}
+}
+
+// stubScopeOOMPolicyProbe installs a verdict fixture over the fallback
+// scope's support probe and resets the shared verdict, so a test pins the
+// argv the fallback builds rather than whatever the host's manager would say.
+// The returned counter reports how many times the probe ran.
+func stubScopeOOMPolicyProbe(t *testing.T, detail string, refused bool) *int {
+	t.Helper()
+	resetScopeOOMPolicyVerdict()
+	probes := 0
+	old := probeScopeOOMPolicyRefusal
+	probeScopeOOMPolicyRefusal = func() (string, bool) {
+		probes++
+		return detail, refused
+	}
+	t.Cleanup(func() {
+		probeScopeOOMPolicyRefusal = old
+		resetScopeOOMPolicyVerdict()
+	})
+	return &probes
+}
+
+// assertFallbackScopeArgv checks the per-session fallback scope's argv: the
+// shared preamble, a fresh unit named under the af tmux-server family
+// (#8113's shim gate reads that prefix), KillMode=control-group, the
+// OOMPolicy property exactly when the verdict allows it (#8116 O5), then "--"
+// and the tmux client argv untouched.
+func assertFallbackScopeArgv(t *testing.T, cmd *exec.Cmd, wantOOMPolicy bool, tail ...string) {
+	t.Helper()
+	args := cmd.Args
+	if len(args) == 0 || args[0] != "systemd-run" {
+		t.Fatalf("fallback scope command %q does not invoke systemd-run", args)
+	}
+	sep := slices.Index(args, "--")
+	if sep < 0 {
+		t.Fatalf("fallback scope command %q has no -- before the tmux argv", args)
+	}
+	preamble := systemdunit.ScopePreamble()
+	if !slices.Equal(args[1:1+len(preamble)], preamble) {
+		t.Fatalf("fallback scope command %q does not begin with the shared scope preamble %q", args[1:], preamble)
+	}
+	var unit string
+	for _, field := range args[1+len(preamble) : sep] {
+		if u, ok := strings.CutPrefix(field, "--unit="); ok {
+			unit = u
+		}
+	}
+	if !strings.HasPrefix(unit, systemdunit.TmuxServerScopePrefix+"fallback-") || len(unit) == len(systemdunit.TmuxServerScopePrefix+"fallback-") {
+		t.Fatalf("fallback scope unit %q is not %sfallback-<unique>", unit, systemdunit.TmuxServerScopePrefix)
+	}
+	if !slices.Contains(args[1+len(preamble):sep], "--property=KillMode=control-group") {
+		t.Fatalf("fallback scope command %q dropped KillMode=control-group", args)
+	}
+	if got := slices.Contains(args[1+len(preamble):sep], dedicatedServerOOMPolicyProperty); got != wantOOMPolicy {
+		t.Fatalf("fallback scope command %q has OOMPolicy=continue: %v, want %v", args, got, wantOOMPolicy)
+	}
+	if !slices.Equal(args[sep+1:], append([]string{"tmux"}, tail...)) {
+		t.Fatalf("fallback scope command %q does not run tmux %v", args, tail)
+	}
+}
+
+// oldTmuxFallbackEnv puts the launch on the per-session fallback path: a
+// daemon process whose tmux reports too old for the -N no-autostart client.
+func oldTmuxFallbackEnv(t *testing.T, home string) {
+	t.Helper()
+	testguard.IsolateTmux(t)
+	tmuxShimOnPath(t, "#!/bin/sh\nif [ \"$1\" = -V ]; then echo 'tmux 3.2a'; exit 0; fi\nexit 64\n")
+	daemonServerTestEnv(t, home)
+}
+
+// TestFallbackScopeCarriesOOMPolicyWhereAccepted is O5's ask on the argv: the
+// per-session fallback scope must carry OOMPolicy=continue, under a name the
+// pane shim's self-move recognises as an af tmux server's cgroup, without
+// touching the tmux argv that follows.
+func TestFallbackScopeCarriesOOMPolicyWhereAccepted(t *testing.T) {
+	oldTmuxFallbackEnv(t, t.TempDir())
+	probes := stubScopeOOMPolicyProbe(t, "", false)
+
+	cmd, scoped := newTmuxServerCommandAfterEnsure(nil, "new-session", "-d", "-s", "af_fb")
+	if !scoped {
+		t.Fatal("an old-tmux session client bypassed the per-session fallback scope")
+	}
+	assertFallbackScopeArgv(t, cmd, true, "new-session", "-d", "-s", "af_fb")
+	if *probes != 1 {
+		t.Fatalf("support probe ran %d times for one fallback launch, want exactly once", *probes)
+	}
+}
+
+// TestFallbackScopeOmitsARefusedOOMPolicy is the O5 refusal handling: systemd
+// before 253 cannot set the property, so the fallback launches without it —
+// never refused, never absent — and the pair with the dedicated path logs the
+// one named warning exactly once.
+func TestFallbackScopeOmitsARefusedOOMPolicy(t *testing.T) {
+	warnings := captureWarnings(t)
+	oldTmuxFallbackEnv(t, t.TempDir())
+	probes := stubScopeOOMPolicyProbe(t, "Unknown assignment: OOMPolicy=continue", true)
+
+	cmd, scoped := newTmuxServerCommandAfterEnsure(nil, "new-session", "-d", "-s", "af_fb")
+	if !scoped {
+		t.Fatal("an old-tmux session client bypassed the per-session fallback scope")
+	}
+	assertFallbackScopeArgv(t, cmd, false, "new-session", "-d", "-s", "af_fb")
+	if n := strings.Count(warnings.String(), oomPolicyWarningName); n != 1 {
+		t.Fatalf("warning %q logged %d times, want once; log:\n%s", oomPolicyWarningName, n, warnings.String())
+	}
+	if !strings.Contains(warnings.String(), "Unknown assignment: OOMPolicy=continue") {
+		t.Fatalf("warning does not quote systemd's refusal; log:\n%s", warnings.String())
+	}
+
+	// A second fallback in the same daemon generation goes straight to the
+	// argv that works: no second probe, no second warning.
+	cmd, scoped = newTmuxServerCommandAfterEnsure(nil, "new-session", "-d", "-s", "af_fb2")
+	if !scoped {
+		t.Fatal("second old-tmux session client bypassed the per-session fallback scope")
+	}
+	assertFallbackScopeArgv(t, cmd, false, "new-session", "-d", "-s", "af_fb2")
+	if *probes != 1 {
+		t.Fatalf("support probe ran %d times across two fallback launches, want once", *probes)
+	}
+	if n := strings.Count(warnings.String(), oomPolicyWarningName); n != 1 {
+		t.Fatalf("warning %q logged %d times across two launches, want once", oomPolicyWarningName, n)
+	}
+}
+
+// TestFallbackScopeSharesTheDedicatedRefusalLatch: a refusal the dedicated
+// launch already proved is never re-probed — the fallback omits the property
+// on the latched answer alone.
+func TestFallbackScopeSharesTheDedicatedRefusalLatch(t *testing.T) {
+	oldTmuxFallbackEnv(t, t.TempDir())
+	probes := stubScopeOOMPolicyProbe(t, "", false)
+	noteScopeOOMPolicyRejected("probe detail: systemd would refuse")
+
+	cmd, scoped := newTmuxServerCommandAfterEnsure(nil, "new-session", "-d", "-s", "af_fb")
+	if !scoped {
+		t.Fatal("an old-tmux session client bypassed the per-session fallback scope")
+	}
+	assertFallbackScopeArgv(t, cmd, false, "new-session", "-d", "-s", "af_fb")
+	if *probes != 0 {
+		t.Fatalf("the fallback probed %d times despite a refusal already latched by the dedicated launch", *probes)
+	}
+}
+
+// TestFallbackScopeProbeReadsOnlyOOMPolicyLines verifies the probe seam
+// itself: a systemd-run whose failure names OOMPolicy is read as the refusal
+// (the line is what the latch and the warning quote), while any other failure
+// — and success — is not.
+func TestFallbackScopeProbeReadsOnlyOOMPolicyLines(t *testing.T) {
+	dir := t.TempDir()
+	argsLog := filepath.Join(dir, "args")
+	// systemd-run as systemd 252 behaves — its refusal names OOMPolicy, which
+	// is exactly what the probe must read back.
+	shimDir := writeShim(t, "systemd-run", "#!/bin/sh\n"+
+		"printf '%s\\n' \"$*\" >>\""+argsLog+"\"\n"+
+		"printf '%s\\n' 'Unknown assignment: OOMPolicy=continue' >&2\n"+
+		"printf '%s\\n' 'Failed to create bus message: Invalid argument' >&2\n"+
+		"exit 1\n")
+	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	detail, isRefusal := probeScopeOOMPolicyRefusal()
+	if !isRefusal || detail != "Unknown assignment: OOMPolicy=continue" {
+		t.Fatalf("probe = %q, %v; want the refusal line", detail, isRefusal)
+	}
+	argvs := launchArgvs(t, argsLog)
+	if len(argvs) != 1 || !strings.Contains(argvs[0], "OOMPolicy=continue") || !strings.Contains(argvs[0], "af-oomprobe-") || !strings.HasSuffix(argvs[0], "-- /bin/true") {
+		t.Fatalf("probe launch argv = %q, want one trivial scope launch carrying the property", argvs)
+	}
+
+	// A failure that is not about the property is not a refusal.
+	shimDir2 := writeShim(t, "systemd-run", "#!/bin/sh\nprintf '%s\\n' 'Failed to connect to bus: No medium found' >&2\nexit 1\n")
+	t.Setenv("PATH", shimDir2+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if detail, isRefusal := probeScopeOOMPolicyRefusal(); isRefusal || detail != "" {
+		t.Fatalf("a bus failure read as an OOMPolicy refusal: %q", detail)
+	}
+
+	// And a systemd-run that accepts the trivial scope is not a refusal.
+	shimDir3 := writeShim(t, "systemd-run", "#!/bin/sh\nexit 0\n")
+	t.Setenv("PATH", shimDir3+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if detail, isRefusal := probeScopeOOMPolicyRefusal(); isRefusal || detail != "" {
+		t.Fatalf("an accepted trivial scope read as a refusal: %q", detail)
 	}
 }

@@ -3,9 +3,11 @@
 package tmux
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"strconv"
@@ -13,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/internal/systemdunit"
 	"github.com/sachiniyer/agent-factory/log"
 )
 
@@ -45,6 +48,10 @@ func resetScopeOOMPolicyVerdict() {
 	scopeOOMPolicy.Lock()
 	scopeOOMPolicy.rejected = false
 	scopeOOMPolicy.Unlock()
+	fallbackOOMPolicyProbe.Lock()
+	fallbackOOMPolicyProbe.done = false
+	fallbackOOMPolicyProbe.accepted = false
+	fallbackOOMPolicyProbe.Unlock()
 }
 
 func scopeOOMPolicyAccepted() bool {
@@ -83,6 +90,73 @@ func (e *scopeOOMPolicyRejectedError) Error() string {
 }
 
 func (e *scopeOOMPolicyRejectedError) Unwrap() error { return e.launchErr }
+
+// oomPolicyProbeTimeout bounds the one trivial scope the fallback path asks
+// the manager for when no dedicated launch has answered the property
+// question. The probe is a systemd-run of /bin/true; on a healthy manager it
+// answers in tens of milliseconds, and this bound only caps a wedged one.
+const oomPolicyProbeTimeout = 10 * time.Second
+
+// fallbackOOMPolicyProbe caches the fallback path's verdict for the daemon
+// generation: the property's support is a fact about this systemd, so asking
+// once per generation is enough. resetScopeOOMPolicyVerdict clears it with
+// the dedicated latch.
+var fallbackOOMPolicyProbe struct {
+	sync.Mutex
+	done     bool
+	accepted bool
+}
+
+// probeScopeOOMPolicyRefusal is a seam for tests. Production asks the manager
+// for a trivial collected scope carrying the property and reports the refusal
+// line when systemd's answer names OOMPolicy — the same two spellings
+// launcherRejectedOOMPolicy reads back on the dedicated path. The fallback's
+// own systemd-run writes its stderr into the pane's PTY, so on this path
+// there is no launcher output to read a refusal back from; support has to be
+// answered up front. Any other failure — an unreachable manager, a transient
+// error — is not a refusal: the launch that follows hits the same wall
+// either way, with or without the property.
+var probeScopeOOMPolicyRefusal = func() (string, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), oomPolicyProbeTimeout)
+	defer cancel()
+	args := append(systemdunit.ScopePreamble(),
+		"--unit=af-oomprobe-"+strconv.FormatInt(time.Now().UnixNano(), 36),
+		dedicatedServerOOMPolicyProperty,
+		"--", "/bin/true")
+	out, err := exec.CommandContext(ctx, "systemd-run", args...).CombinedOutput()
+	if err == nil {
+		return "", false
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.Contains(line, "OOMPolicy") {
+			return strings.TrimSpace(line), true
+		}
+	}
+	return "", false
+}
+
+// fallbackScopeOOMPolicy reports whether the per-session fallback scope may
+// carry OOMPolicy=continue (#8116 item O5). It takes the dedicated launch's
+// latch first — a refusal already proved is never re-probed — and otherwise
+// answers once per daemon generation with the probe above. A refusal latches
+// the shared verdict and warns through noteScopeOOMPolicyRejected, so the
+// dedicated and fallback paths still log exactly one named warning per daemon.
+func fallbackScopeOOMPolicy() bool {
+	if !scopeOOMPolicyAccepted() {
+		return false
+	}
+	fallbackOOMPolicyProbe.Lock()
+	defer fallbackOOMPolicyProbe.Unlock()
+	if !fallbackOOMPolicyProbe.done {
+		fallbackOOMPolicyProbe.done = true
+		if detail, refused := probeScopeOOMPolicyRefusal(); refused {
+			noteScopeOOMPolicyRejected(detail)
+		} else {
+			fallbackOOMPolicyProbe.accepted = true
+		}
+	}
+	return fallbackOOMPolicyProbe.accepted && scopeOOMPolicyAccepted()
+}
 
 // launcherRejectedOOMPolicy reports whether the output one launch attempt
 // appended to the server log, from offset on, names the OOMPolicy property —

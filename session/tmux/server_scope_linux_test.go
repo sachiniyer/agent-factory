@@ -26,15 +26,13 @@ import (
 func TestNewTmuxServerCommandScopesDaemonUnitSpawn(t *testing.T) {
 	t.Setenv(systemdunit.DaemonMarkerEnv, systemdunit.DaemonUnitName)
 	t.Setenv("SYSTEMD_EXEC_PID", strconv.Itoa(os.Getpid()))
+	stubScopeOOMPolicyProbe(t, "", false)
 
 	cmd, scoped := newTmuxServerCommandAfterEnsure(EnsureDaemonServer(), "new-session", "-d", "-s", "af_worker")
 	if !scoped {
 		t.Fatal("daemon-owned tmux server command was not marked systemd-scoped")
 	}
-	want := "systemd-run --user --scope --quiet --collect -- tmux new-session -d -s af_worker"
-	if got := strings.Join(cmd.Args, " "); got != want {
-		t.Fatalf("daemon-owned server command = %q, want %q", got, want)
-	}
+	assertFallbackScopeArgv(t, cmd, true, "new-session", "-d", "-s", "af_worker")
 }
 
 func TestNewTmuxServerCommandDoesNotScopeClientWhenServerAlreadyExists(t *testing.T) {
@@ -105,6 +103,7 @@ func TestOldTmuxUsesSessionScopeCompatibilityFallback(t *testing.T) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv(systemdunit.DaemonMarkerEnv, systemdunit.DaemonUnitName)
 	t.Setenv("SYSTEMD_EXEC_PID", strconv.Itoa(os.Getpid()))
+	stubScopeOOMPolicyProbe(t, "", false)
 	restore := ConfigureDaemonServer(t.TempDir())
 	t.Cleanup(restore)
 
@@ -112,10 +111,7 @@ func TestOldTmuxUsesSessionScopeCompatibilityFallback(t *testing.T) {
 	if !scoped {
 		t.Fatalf("tmux 3.2a client command %q bypassed the compatibility scope", strings.Join(cmd.Args, " "))
 	}
-	want := "systemd-run --user --scope --quiet --collect -- tmux new-session -d -s af_old_tmux"
-	if got := strings.Join(cmd.Args, " "); got != want {
-		t.Fatalf("old-tmux compatibility command = %q, want %q", got, want)
-	}
+	assertFallbackScopeArgv(t, cmd, true, "new-session", "-d", "-s", "af_old_tmux")
 }
 
 func TestNoStartProbeFailureDoesNotDowngradeAndIsRetried(t *testing.T) {
@@ -384,6 +380,7 @@ func TestDedicatedServerFailureFallsBackToSessionScope(t *testing.T) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv(systemdunit.DaemonMarkerEnv, systemdunit.DaemonUnitName)
 	t.Setenv("SYSTEMD_EXEC_PID", strconv.Itoa(os.Getpid()))
+	stubScopeOOMPolicyProbe(t, "", false)
 	restore := ConfigureDaemonServer(t.TempDir())
 	t.Cleanup(restore)
 
@@ -391,10 +388,7 @@ func TestDedicatedServerFailureFallsBackToSessionScope(t *testing.T) {
 	if !scoped {
 		t.Fatal("dedicated-scope failure refused the historical per-session fallback")
 	}
-	want := "systemd-run --user --scope --quiet --collect -- tmux new-session -d -s af_worker"
-	if got := strings.Join(cmd.Args, " "); got != want {
-		t.Fatalf("fallback command = %q, want %q", got, want)
-	}
+	assertFallbackScopeArgv(t, cmd, true, "new-session", "-d", "-s", "af_worker")
 }
 
 func TestDedicatedServerTimeoutStopsAndReapsLauncher(t *testing.T) {
