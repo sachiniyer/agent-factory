@@ -610,6 +610,37 @@ var httpRoutes = []HTTPRoute{
 		requestType: reflect.TypeOf(CheckpointProposalRequest{}),
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.CheckpointProposal) },
 	},
+	// Agent mailbox (epic #8235 PR 2; design docs in the agent-mailbox
+	// proposal). Local only by contract: none of these is sandboxAllowed — the
+	// credential-bound identity and any off-box reach are a later milestone.
+	{
+		Method:      http.MethodPost,
+		Path:        "/v1/SendMail",
+		Description: "Store a mail message into the project's mailbox. The daemon stamps `from` from the caller's identity — a bound session's title, or human — never from the request. `to` is a session title, root, human, or a group (@idle, @program:<name>).",
+		requestType: reflect.TypeOf(SendMailRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.sendMailScoped) },
+	},
+	{
+		Method:      http.MethodPost,
+		Path:        "/v1/CheckMail",
+		Description: "Return the caller's own unhandled mail and mark it handled (peek leaves it unhandled). wait_ms long-polls, bounded, for the next matching message. Reads only the caller's own mailbox.",
+		requestType: reflect.TypeOf(CheckMailRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.checkMailScoped) },
+	},
+	{
+		Method:      http.MethodPost,
+		Path:        "/v1/ListMail",
+		Description: "List the caller's own mail, oldest first; filters: from, unhandled, since, limit. Reads only the caller's own mailbox.",
+		requestType: reflect.TypeOf(ListMailRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.listMailScoped) },
+	},
+	{
+		Method:      http.MethodPost,
+		Path:        "/v1/GetMail",
+		Description: "Return one message by id — only if the caller sent it or is among its recipients.",
+		requestType: reflect.TypeOf(GetMailRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.getMailScoped) },
+	},
 	// Tasks.
 	{
 		Method:      http.MethodPost,

@@ -1,0 +1,637 @@
+package daemon
+
+// The mailbox RPC handlers (#8235 PR 2): SendMail, CheckMail, ListMail,
+// GetMail. Design: docs/dev/proposals/.../agent-mailbox/{api,technical}.md.
+//
+// THE SECURITY PROPERTY this file enforces:
+//
+//   - `from` is never taken from the request. The daemon stamps it from the
+//     caller's identity: a session claim (session_id, resolved like every
+//     other acting RPC — the local socket trusts its peer per technical.md)
+//     gets its own title; a sessionless caller gets `human`.
+//   - A caller reads only mail addressed to it. CheckMail/ListMail answer the
+//     caller's own mailbox; GetMail returns a message only if the caller sent
+//     it or is in its recipients. Reading another address's mail is a named
+//     refusal, never an empty list.
+//   - Everything is project-scoped: the store is keyed by the resolved
+//     project's repo id and a session can never reach another project's.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/mail"
+	"github.com/sachiniyer/agent-factory/session"
+)
+
+// maxMailWaitMs bounds CheckMail's wait_ms long-poll. Generous on purpose —
+// waiting for work is the coordinator primitive the mailbox exists for — but
+// still bounded so a mistyped value cannot hold a handler forever.
+const maxMailWaitMs = 30 * 60 * 1000
+
+// Stable refusal leads. The gob control socket flattens every handler error
+// to its message string, so the CLI's exit-code mapping (api/mail.go) keys on
+// these leads — they are the wire contract, same role as
+// ScopedInstanceMissText. Changing one is a client-visible change.
+const (
+	MailUnknownRecipientLead = "unknown mail recipient"
+	MailEmptyGroupLead       = "mail group expanded to no sessions"
+	MailForeignMailboxLead   = "cannot read mail addressed to another address"
+	MailCrossProjectLead     = "a session cannot send or read mail outside its project"
+	MailBadRequestLead       = "invalid mail request"
+	MailDispatchedLead       = "@dispatched is not wired yet"
+)
+
+// mailError is a refusal that carries its own HTTP status: rpcHandlerCtx
+// honors the HTTPStatus() interface (daemon/httpserver.go), and on the gob
+// socket only the message survives, which is why the leads above stay fixed.
+type mailError struct {
+	status int
+	msg    string
+}
+
+func (e *mailError) Error() string   { return e.msg }
+func (e *mailError) HTTPStatus() int { return e.status }
+
+// mailStoreError maps the store's typed errors (mail/mail.go) onto the HTTP
+// statuses api.md's error table fixes: limits 413, malformed input 400, a
+// missing message or non-recipient read 404, the unhandled cap 507.
+func mailStoreError(err error) error {
+	switch {
+	case errors.Is(err, mail.ErrUnhandledCap):
+		return &mailError{http.StatusInsufficientStorage, err.Error()}
+	case errors.Is(err, mail.ErrBodyTooLarge), errors.Is(err, mail.ErrPayloadTooLarge):
+		return &mailError{http.StatusRequestEntityTooLarge, err.Error()}
+	case errors.Is(err, mail.ErrNotFound), errors.Is(err, mail.ErrNotRecipient):
+		return &mailError{http.StatusNotFound, err.Error()}
+	case errors.Is(err, mail.ErrPayloadNotObject), errors.Is(err, mail.ErrSubjectNotSingleLine),
+		errors.Is(err, mail.ErrUnknownType), errors.Is(err, mail.ErrInvalidAddress):
+		return &mailError{http.StatusBadRequest, err.Error()}
+	}
+	return err
+}
+
+// --- store registry ---------------------------------------------------------
+
+// mailRegistry owns one lazily-opened mail.Store per repo id plus the
+// generation channel CheckMail's bounded wait selects on. The store itself
+// serializes writers internally; this mutex only guards the map and the
+// channel swap.
+type mailRegistry struct {
+	mu    sync.Mutex
+	boxes map[string]*mailBox
+}
+
+// mailBox is one repo's store plus `changed`: a generation channel the append
+// path closes and replaces on every stored message, so a waiting CheckMail
+// wakes on the next append. Reading the channel BEFORE querying the store is
+// what makes the wait immune to a missed wake: an append landing between the
+// read and the select has already closed the waiter's generation.
+type mailBox struct {
+	store   *mail.Store
+	changed chan struct{}
+}
+
+// mailStoreFor returns the repo's mailbox, opening it under <AF
+// home>/mail/<repoID>/ on first use. repoID is validated here — it becomes a
+// filesystem path element, so a caller-supplied id can never escape the mail
+// directory (#515's traversal class).
+func (m *Manager) mailStoreFor(repoID string) (*mailBox, error) {
+	if err := config.ValidateRepoID(repoID); err != nil {
+		return nil, fmt.Errorf("rejected mail request: %w", err)
+	}
+	m.mailStores.mu.Lock()
+	defer m.mailStores.mu.Unlock()
+	if m.mailStores.boxes == nil {
+		m.mailStores.boxes = map[string]*mailBox{}
+	}
+	if box, ok := m.mailStores.boxes[repoID]; ok {
+		return box, nil
+	}
+	home, err := config.GetConfigDir()
+	if err != nil {
+		return nil, err
+	}
+	store, err := mail.Open(filepath.Join(home, "mail", repoID))
+	if err != nil {
+		return nil, fmt.Errorf("open mail store for this project: %w", err)
+	}
+	box := &mailBox{store: store, changed: make(chan struct{})}
+	m.mailStores.boxes[repoID] = box
+	return box, nil
+}
+
+// mailGeneration returns the repo's current changed channel, or nil when the
+// box does not exist yet — a wait against a store that was never opened has
+// nothing to wake on but its own deadline.
+func (m *Manager) mailGeneration(repoID string) <-chan struct{} {
+	m.mailStores.mu.Lock()
+	defer m.mailStores.mu.Unlock()
+	if box, ok := m.mailStores.boxes[repoID]; ok {
+		return box.changed
+	}
+	return nil
+}
+
+// mailSignal wakes every CheckMail waiting on the repo's current generation.
+// Called after a successful Append.
+func (m *Manager) mailSignal(repoID string) {
+	m.mailStores.mu.Lock()
+	defer m.mailStores.mu.Unlock()
+	if box, ok := m.mailStores.boxes[repoID]; ok {
+		close(box.changed)
+		box.changed = make(chan struct{})
+	}
+}
+
+// --- caller resolution -------------------------------------------------------
+
+// mailCaller is who a mail request acts as: addr is the concrete mail address
+// (the session's canonical title, or "human"), repoID its project.
+type mailCaller struct {
+	addr   string
+	repoID string
+}
+
+// resolveMailCaller turns the request's identity/scope fields into the
+// caller's stamped address and project. A session_id claim resolves against
+// the tracked sessions exactly like the other acting RPCs — the local socket
+// trusts its peer (technical.md); the sandbox path never gets this far
+// unscoped (its credential is bound to one session, applied in the scoped
+// variants below).
+//
+// A session claim with a conflicting repo_id/repo_path is refused: the
+// session's own project is the only store it can reach, so disagreeing scope
+// fields can only be a foreign-project reach.
+func (s *controlServer) resolveMailCaller(sessionID, repoID, repoPath string) (mailCaller, error) {
+	if sessionID != "" {
+		instance, sessRepoID, title, _, data, err := s.manager.resolveActionSession(sessionID, "", "")
+		if err != nil {
+			return mailCaller{}, &mailError{http.StatusNotFound, fmt.Sprintf(
+				"the calling session %q is not tracked by the daemon — it may have been killed or archived; run outside a session to act as human (%v)", sessionID, err)}
+		}
+		if instance == nil && data != nil {
+			title = data.Title
+		}
+		if repoID != "" || repoPath != "" {
+			want, err := mailRepoScope(repoID, repoPath)
+			if err != nil {
+				return mailCaller{}, err
+			}
+			if want != sessRepoID {
+				return mailCaller{}, &mailError{http.StatusForbidden, fmt.Sprintf(
+					"%s: session %q belongs to project %s, but the request scoped to %s",
+					MailCrossProjectLead, title, sessRepoID, want)}
+			}
+		}
+		return mailCaller{addr: title, repoID: sessRepoID}, nil
+	}
+
+	// Sessionless caller: the unbound local CLI or a terminal outside any af
+	// session acts as `human`, scoped by repo_id or repo_path.
+	want, err := mailRepoScope(repoID, repoPath)
+	if err != nil {
+		return mailCaller{}, err
+	}
+	if want == "" {
+		return mailCaller{}, &mailError{http.StatusBadRequest, fmt.Sprintf(
+			"%s: mail needs a project — pass repo_id or repo_path (`af mail` uses --repo or the current directory's project)", MailBadRequestLead)}
+	}
+	return mailCaller{addr: "human", repoID: want}, nil
+}
+
+// mailRepoScope resolves the project the request scoped to, from repo_id
+// and/or a repo_path on the daemon host. Both set and disagreeing is refused
+// rather than silently picking one.
+func mailRepoScope(repoID, repoPath string) (string, error) {
+	want := repoID
+	if repoPath != "" {
+		resolved, err := config.ResolveDaemonHostPath(repoPath)
+		if err != nil {
+			return "", err
+		}
+		repo, err := config.RepoFromPath(resolved)
+		if err != nil {
+			return "", &mailError{http.StatusBadRequest, fmt.Sprintf(
+				"%s: repo_path %q does not resolve to a project on the daemon host: %v", MailBadRequestLead, repoPath, err)}
+		}
+		if want != "" && want != repo.ID {
+			return "", &mailError{http.StatusBadRequest, fmt.Sprintf(
+				"%s: repo_id %s and repo_path %q (project %s) disagree", MailBadRequestLead, repoID, repoPath, repo.ID)}
+		}
+		want = repo.ID
+	}
+	if want != "" {
+		if err := config.ValidateRepoID(want); err != nil {
+			return "", &mailError{http.StatusBadRequest, fmt.Sprintf("%s: %v", MailBadRequestLead, err)}
+		}
+	}
+	return want, nil
+}
+
+// --- recipient expansion ------------------------------------------------------
+
+// repoSessionTitles lists this project's session titles for the
+// unknown-recipient refusal, so the error can name what IS addressable rather
+// than just what is not.
+func (s *controlServer) repoSessionTitles(repoID string) []string {
+	var titles []string
+	s.manager.mu.Lock()
+	for key, instance := range s.manager.instances {
+		if rid, _ := splitDaemonInstanceKey(key); rid == repoID {
+			titles = append(titles, instance.Title)
+		}
+	}
+	s.manager.mu.Unlock()
+	slices.Sort(titles)
+	return titles
+}
+
+func mailUnknownRecipient(addr string, titles []string) error {
+	known := "(none)"
+	if len(titles) > 0 {
+		known = strings.Join(titles, ", ")
+	}
+	return &mailError{http.StatusNotFound, fmt.Sprintf(
+		"%s %q — no session in this project answers to it. Sessions in this project: %s. Run `af sessions list` to see the fleet.",
+		MailUnknownRecipientLead, addr, known)}
+}
+
+// expandMailAddress resolves the `to` address to concrete recipients. Groups
+// expand over this project's live sessions at send time; a title must name an
+// actual session in the project (archived/lost counts — mail waits for a
+// restore); root and human are always deliverable.
+func (s *controlServer) expandMailAddress(addr, repoID string) ([]string, error) {
+	if err := mail.ValidateAddress(addr); err != nil {
+		return nil, &mailError{http.StatusBadRequest, fmt.Sprintf("to: %v", err)}
+	}
+	if !mail.IsGroup(addr) {
+		if addr == "human" {
+			// The operator always exists; its mail waits in the store until
+			// `af mail check` runs outside a session (or the web UI reads it).
+			return []string{addr}, nil
+		}
+		// "root" is a title like any other — the root agent a repo has under
+		// root_agents — so it takes the same live-or-persisted lookup; a repo
+		// with no root agent gets the unknown-recipient refusal.
+		// A tracked in-memory session first…
+		s.manager.mu.Lock()
+		instance := s.manager.instances[daemonInstanceKey(repoID, addr)]
+		s.manager.mu.Unlock()
+		if instance != nil {
+			return []string{instance.Title}, nil
+		}
+		// …then the persisted rows: an archived session is addressable (its
+		// mail waits for a restore) without materializing the row into an
+		// Instance. A clean miss is the unknown recipient; a read failure is
+		// not proof of absence — it surfaces rather than mislabeling.
+		_, _, err := findInstanceDataByTitle(addr, repoID)
+		switch {
+		case err == nil:
+			return []string{addr}, nil
+		case errors.Is(err, errSessionNotFound):
+			return nil, mailUnknownRecipient(addr, s.repoSessionTitles(repoID))
+		default:
+			return nil, err
+		}
+	}
+
+	var titles []string
+	var emptyReason string
+	switch {
+	case addr == "@idle":
+		for _, instance := range s.liveMailSessions(repoID) {
+			if instance.LifecycleView().Activity() == session.ActivityIdle {
+				titles = append(titles, instance.Title)
+			}
+		}
+		emptyReason = "no live sessions are idle right now"
+	case strings.HasPrefix(addr, "@program:"):
+		name := strings.TrimPrefix(addr, "@program:")
+		for _, instance := range s.liveMailSessions(repoID) {
+			if instance.AgentProgram() == name {
+				titles = append(titles, instance.Title)
+			}
+		}
+		emptyReason = fmt.Sprintf("no live sessions are running program %q", name)
+	case addr == "@dispatched":
+		// Dispatch tracking (report_to) is a later PR in the epic: until a
+		// session records what it dispatched, this group cannot expand to a
+		// truthful set. Refuse with the reason rather than expand to nobody.
+		return nil, &mailError{http.StatusConflict, fmt.Sprintf(
+			"%s: it expands from each session's report_to, which is a later milestone — send to explicit titles, @idle, or @program:<name>", MailDispatchedLead)}
+	default:
+		return nil, &mailError{http.StatusBadRequest, fmt.Sprintf("to: %q is not a known group", addr)}
+	}
+	if len(titles) == 0 {
+		return nil, &mailError{http.StatusConflict, fmt.Sprintf("%s: %s — %s", MailEmptyGroupLead, addr, emptyReason)}
+	}
+	slices.Sort(titles)
+	return titles, nil
+}
+
+// liveMailSessions returns the project's sessions a group may expand to:
+// live on the liveness axis (running, ready, or parked at a limit) — a
+// lost/dead/archived session gets mail by explicit title, not by group.
+func (s *controlServer) liveMailSessions(repoID string) []*session.Instance {
+	var out []*session.Instance
+	s.manager.mu.Lock()
+	for key, instance := range s.manager.instances {
+		if rid, _ := splitDaemonInstanceKey(key); rid != repoID {
+			continue
+		}
+		if instance.IsResting() {
+			continue
+		}
+		out = append(out, instance)
+	}
+	s.manager.mu.Unlock()
+	return out
+}
+
+// mailTypesFilter validates a request's type filter against the enum.
+func mailTypesFilter(raw []string) ([]mail.Type, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make([]mail.Type, 0, len(raw))
+	for _, t := range raw {
+		mt := mail.Type(t)
+		if !slices.Contains(mail.AllTypes, mt) {
+			return nil, &mailError{http.StatusBadRequest, fmt.Sprintf(
+				"%s: unknown type %q (want one of %v)", MailBadRequestLead, t, mail.AllTypes)}
+		}
+		out = append(out, mt)
+	}
+	return out, nil
+}
+
+// --- the RPCs -----------------------------------------------------------------
+
+// SendMail is the net/rpc entrypoint; the HTTP route uses sendMailScoped so
+// the request context reaches the sandbox-owner check and the wait path.
+func (s *controlServer) SendMail(req SendMailRequest, resp *SendMailResponse) error {
+	return s.sendMailScoped(context.Background(), req, resp)
+}
+
+func (s *controlServer) sendMailScoped(ctx context.Context, req SendMailRequest, resp *SendMailResponse) error {
+	if owner, ok := sandboxOwner(ctx); ok {
+		// The bound credential IS the identity: the caller's own session and
+		// project replace whatever the request claimed, and naming a sender is
+		// refused outright.
+		if req.From != "" {
+			return &mailError{http.StatusForbidden, "a sandbox caller cannot name a sender — from is always the bound session"}
+		}
+		req.SessionID, req.RepoID, req.RepoPath = owner, "", ""
+	}
+	return s.sendMail(req, resp)
+}
+
+func (s *controlServer) sendMail(req SendMailRequest, resp *SendMailResponse) error {
+	if err := s.requireStateMutationAdmission(); err != nil {
+		return err
+	}
+	caller, err := s.resolveMailCaller(req.SessionID, req.RepoID, req.RepoPath)
+	if err != nil {
+		return err
+	}
+	if req.To == "" {
+		return &mailError{http.StatusBadRequest, fmt.Sprintf("%s: to is required (a session title, root, human, or a group like @idle)", MailBadRequestLead)}
+	}
+	msgType := mail.TypeMessage
+	if req.Type != "" {
+		msgType = mail.Type(req.Type)
+		if !slices.Contains(mail.AllTypes, msgType) {
+			return &mailError{http.StatusBadRequest, fmt.Sprintf(
+				"unknown mail type %q (want one of %v)", req.Type, mail.AllTypes)}
+		}
+	}
+	// reply_to is a message id (the dispatch this closes, the question this
+	// answers), stored as sent — the send verb does not resolve it.
+	recipients, err := s.expandMailAddress(req.To, caller.repoID)
+	if err != nil {
+		return err
+	}
+	box, err := s.manager.mailStoreFor(caller.repoID)
+	if err != nil {
+		return err
+	}
+	stored, err := box.store.Append(mail.Message{
+		From:       caller.addr, // stamped, never req.From
+		To:         req.To,
+		Type:       msgType,
+		Recipients: recipients,
+		Subject:    req.Subject,
+		Body:       req.Body,
+		ReplyTo:    req.ReplyTo,
+		Payload:    req.Payload,
+	})
+	if err != nil {
+		return mailStoreError(err)
+	}
+	s.manager.mailSignal(caller.repoID)
+	resp.ID = stored.ID
+	resp.To = stored.To
+	resp.From = stored.From
+	resp.Recipients = stored.Recipients
+	resp.StoredAt = stored.CreatedAt
+	return nil
+}
+
+// CheckMail is the net/rpc entrypoint.
+func (s *controlServer) CheckMail(req CheckMailRequest, resp *CheckMailResponse) error {
+	return s.checkMailScoped(context.Background(), req, resp)
+}
+
+func (s *controlServer) checkMailScoped(ctx context.Context, req CheckMailRequest, resp *CheckMailResponse) error {
+	if owner, ok := sandboxOwner(ctx); ok {
+		req.SessionID, req.RepoID, req.RepoPath = owner, "", ""
+	}
+	return s.checkMail(ctx, req, resp)
+}
+
+func (s *controlServer) checkMail(ctx context.Context, req CheckMailRequest, resp *CheckMailResponse) error {
+	if err := s.requireManagerReady(); err != nil {
+		return err
+	}
+	// A non-peek check marks messages handled — a store mutation, so it takes
+	// the same upgrade-probation gate as sends.
+	if !req.Peek {
+		if err := s.requireMutationAdmission(); err != nil {
+			return err
+		}
+	}
+	if req.WaitMs < 0 || req.WaitMs > maxMailWaitMs {
+		return &mailError{http.StatusBadRequest, fmt.Sprintf(
+			"%s: wait_ms must be between 0 and %d", MailBadRequestLead, maxMailWaitMs)}
+	}
+	if req.Limit < 0 {
+		return &mailError{http.StatusBadRequest, fmt.Sprintf("%s: limit cannot be negative", MailBadRequestLead)}
+	}
+	types, err := mailTypesFilter(req.Types)
+	if err != nil {
+		return err
+	}
+	caller, err := s.resolveMailCaller(req.SessionID, req.RepoID, req.RepoPath)
+	if err != nil {
+		return err
+	}
+	box, err := s.manager.mailStoreFor(caller.repoID)
+	if err != nil {
+		return err
+	}
+	filter := mail.UnhandledFilter{Types: types, From: req.From, Limit: req.Limit}
+
+	deadline := time.Now().Add(time.Duration(req.WaitMs) * time.Millisecond)
+	msgs := box.store.Unhandled(caller.addr, filter)
+	for len(msgs) == 0 && req.WaitMs > 0 {
+		// Read the generation BEFORE re-querying: an append that lands between
+		// the query and the select has already closed this channel, so the
+		// select wakes immediately instead of sleeping through its own mail.
+		changed := s.manager.mailGeneration(caller.repoID)
+		msgs = box.store.Unhandled(caller.addr, filter)
+		if len(msgs) > 0 {
+			break
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+		if changed == nil {
+			// Defensive only: mailStoreFor above always registered the box.
+			select {
+			case <-time.After(remaining):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			break
+		}
+		select {
+		case <-changed:
+		case <-time.After(remaining):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if !req.Peek {
+		for i := range msgs {
+			if err := box.store.MarkHandled(msgs[i].ID, caller.addr); err != nil {
+				return mailStoreError(err)
+			}
+		}
+	}
+	resp.Messages = msgs
+	if resp.Messages == nil {
+		resp.Messages = []mail.Message{}
+	}
+	return nil
+}
+
+// ListMail is the net/rpc entrypoint.
+func (s *controlServer) ListMail(req ListMailRequest, resp *ListMailResponse) error {
+	return s.listMailScoped(context.Background(), req, resp)
+}
+
+func (s *controlServer) listMailScoped(ctx context.Context, req ListMailRequest, resp *ListMailResponse) error {
+	if owner, ok := sandboxOwner(ctx); ok {
+		req.SessionID, req.RepoID, req.RepoPath = owner, "", ""
+	}
+	return s.listMail(req, resp)
+}
+
+func (s *controlServer) listMail(req ListMailRequest, resp *ListMailResponse) error {
+	if err := s.requireManagerReady(); err != nil {
+		return err
+	}
+	if req.Limit < 0 {
+		return &mailError{http.StatusBadRequest, fmt.Sprintf("%s: limit cannot be negative", MailBadRequestLead)}
+	}
+	var since time.Duration
+	if req.Since != "" {
+		var err error
+		since, err = time.ParseDuration(req.Since)
+		if err != nil || since < 0 {
+			return &mailError{http.StatusBadRequest, fmt.Sprintf(
+				"%s: since %q is not a positive duration (for example 1h or 30m)", MailBadRequestLead, req.Since)}
+		}
+	}
+	caller, err := s.resolveMailCaller(req.SessionID, req.RepoID, req.RepoPath)
+	if err != nil {
+		return err
+	}
+	// A caller reads only its own mailbox: `to` widens to the caller's
+	// address, anything else is a named refusal (never a silent empty list).
+	to := caller.addr
+	if req.To != "" {
+		if err := mail.ValidateRecipient(req.To); err != nil {
+			return &mailError{http.StatusBadRequest, fmt.Sprintf("to: %v", err)}
+		}
+		if req.To != caller.addr {
+			return &mailError{http.StatusForbidden, fmt.Sprintf(
+				"%s: the caller is %q — pass --to %s or omit it", MailForeignMailboxLead, caller.addr, caller.addr)}
+		}
+	}
+	box, err := s.manager.mailStoreFor(caller.repoID)
+	if err != nil {
+		return err
+	}
+	resp.Messages = box.store.List(mail.ListFilter{
+		To: to, From: req.From, UnhandledOnly: req.Unhandled, Since: since, Limit: req.Limit,
+	})
+	if resp.Messages == nil {
+		resp.Messages = []mail.Message{}
+	}
+	return nil
+}
+
+// GetMail is the net/rpc entrypoint.
+func (s *controlServer) GetMail(req GetMailRequest, resp *GetMailResponse) error {
+	return s.getMailScoped(context.Background(), req, resp)
+}
+
+func (s *controlServer) getMailScoped(ctx context.Context, req GetMailRequest, resp *GetMailResponse) error {
+	if owner, ok := sandboxOwner(ctx); ok {
+		req.SessionID, req.RepoID, req.RepoPath = owner, "", ""
+	}
+	return s.getMail(req, resp)
+}
+
+func (s *controlServer) getMail(req GetMailRequest, resp *GetMailResponse) error {
+	if err := s.requireManagerReady(); err != nil {
+		return err
+	}
+	if req.ID == "" {
+		return &mailError{http.StatusBadRequest, fmt.Sprintf("%s: id is required (a send response's id, or a list item's)", MailBadRequestLead)}
+	}
+	caller, err := s.resolveMailCaller(req.SessionID, req.RepoID, req.RepoPath)
+	if err != nil {
+		return err
+	}
+	box, err := s.manager.mailStoreFor(caller.repoID)
+	if err != nil {
+		return err
+	}
+	msg, err := box.store.Get(req.ID)
+	if err != nil {
+		return mailStoreError(err)
+	}
+	// The caller must be the sender or a recipient — anything else is a named
+	// refusal, not a silent miss. The refusal does not echo the message's
+	// parties back: to this caller the message's only safe fact is that it
+	// exists (an id's existence is distinguishable either way).
+	if msg.From != caller.addr && !slices.Contains(msg.Recipients, caller.addr) {
+		return &mailError{http.StatusForbidden, fmt.Sprintf(
+			"%s: %q is not addressed to or from %q — the caller reads only its own mail",
+			MailForeignMailboxLead, msg.ID, caller.addr)}
+	}
+	*resp = msg
+	return nil
+}

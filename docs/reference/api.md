@@ -71,6 +71,10 @@ Request fields are the JSON keys of each route's request body; a `—` means the
 | `POST` | `/v1/WriteProposalDoc` | `session_id`, `repo_id`, `repo_path`, `slug`, `doc`, `text`, `author` | Replace a proposal doc and commit it as the given author, with no merge. |
 | `POST` | `/v1/PullProposalChanges` | `session_id` | Return the edits to the session's proposal that it has not seen, then move its cursor. |
 | `POST` | `/v1/CheckpointProposal` | `session_id` | Commit the session's edits to its proposal as its own and move its cursor past them. |
+| `POST` | `/v1/SendMail` | `session_id`, `repo_id`, `repo_path`, `to`, `type`, `subject`, `body`, `reply_to`, `payload`, `from` | Store a mail message into the project's mailbox. The daemon stamps `from` from the caller's identity — a bound session's title, or human — never from the request. `to` is a session title, root, human, or a group (@idle, @program:<name>). |
+| `POST` | `/v1/CheckMail` | `session_id`, `repo_id`, `repo_path`, `peek`, `wait_ms`, `types`, `from`, `limit` | Return the caller's own unhandled mail and mark it handled (peek leaves it unhandled). wait_ms long-polls, bounded, for the next matching message. Reads only the caller's own mailbox. |
+| `POST` | `/v1/ListMail` | `session_id`, `repo_id`, `repo_path`, `to`, `from`, `unhandled`, `since`, `limit` | List the caller's own mail, oldest first; filters: from, unhandled, since, limit. Reads only the caller's own mailbox. |
+| `POST` | `/v1/GetMail` | `session_id`, `repo_id`, `repo_path`, `id` | Return one message by id — only if the caller sent it or is among its recipients. |
 | `POST` | `/v1/ListOnComplete` | — | List task spawned-session lifecycle choices and consequences, least destructive first. |
 | `POST` | `/v1/ListTasks` | — | List every task across all repos. |
 | `POST` | `/v1/AddTask` | `task`, `actor`, `validate_path` | Append a new task and re-arm the scheduler; an enabled archived/archiving target_session is refused before commit. |

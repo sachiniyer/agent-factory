@@ -1,0 +1,461 @@
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/sachiniyer/agent-factory/apiclient"
+	"github.com/sachiniyer/agent-factory/daemon"
+	"github.com/sachiniyer/agent-factory/log"
+	"github.com/sachiniyer/agent-factory/mail"
+	"github.com/sachiniyer/agent-factory/session"
+	"github.com/sachiniyer/agent-factory/session/tmux"
+)
+
+// The `af mail` CLI (#8235 PR 2): send/check/list/show against the local
+// daemon's mailbox. The sender is NEVER a flag — the daemon stamps it from
+// the caller's identity (api.md "Sender identity"): a session sends as its
+// own title, a terminal outside any af session as `human`.
+//
+// Identity follows the proposal model: the client resolves its own pane to a
+// session and claims session_id; the local socket trusts the claim exactly as
+// it does for send-prompt and `archive --self` today. The daemon resolves the
+// claim and stamps the canonical title — the wire field can only ever narrow
+// the caller to a real session it could already act on.
+
+var MailCmd = &cobra.Command{
+	Use:   "mail",
+	Short: "Send and read durable per-project mail between agents",
+	Long: "The mailbox is how agents exchange messages without typing into each other's " +
+		"panes. Mail is stored durably per project; the daemon stamps the sender from the " +
+		"caller's identity — a session sends as its title, a terminal outside any af session " +
+		"as \"human\".\n\n" +
+		"Scope follows the shared project contract: --repo names a project, otherwise the " +
+		"current directory's project is used.",
+}
+
+// --- identity ----------------------------------------------------------------
+
+// mailIdentity is what the client puts on the wire: a claimed session id, or
+// nothing plus a project scope for the `human` caller.
+type mailIdentity struct {
+	sessionID string
+	repoID    string
+}
+
+// mailCaller resolves who the invocation acts as. Inside an af session pane
+// the caller IS that session — it claims its stable id and the daemon stamps
+// its canonical title. Outside one (a terminal, an ordinary tmux pane), the
+// caller is `human`, and the project comes from --repo or the cwd. An af
+// pane whose row fails to resolve is an error, never a silent demotion to
+// human — a mail stamped "human" when the caller was really a session
+// misattributes the sender.
+func mailCaller() (mailIdentity, error) {
+	data, err := mailSelfSession()
+	if err != nil {
+		return mailIdentity{}, err
+	}
+	if repoFlag != "" {
+		repo, err := repoFromFlag()
+		if err != nil {
+			return mailIdentity{}, err
+		}
+		// A session caller MAY pass --repo; the daemon verifies the claimed
+		// session belongs to that project and refuses a cross-project reach.
+		return mailIdentity{sessionID: mailSessionID(data), repoID: repo.ID}, nil
+	}
+	if data != nil {
+		return mailIdentity{sessionID: data.ID}, nil
+	}
+	repo, err := optionalCurrentRepo()
+	if err != nil {
+		return mailIdentity{}, err
+	}
+	if repo == nil {
+		return mailIdentity{}, mailUsage("--repo is required: the current directory is not a git repository — pass --repo <path> to target a project")
+	}
+	return mailIdentity{repoID: repo.ID}, nil
+}
+
+// mailSelfSession resolves the calling pane to a session row, or nil when the
+// caller is not inside an af session. Mirrors proposalSessionFromFlagOrSelf's
+// self path with one difference: a non-af tmux pane is an ordinary terminal —
+// it acts as human rather than failing.
+func mailSelfSession() (*session.InstanceData, error) {
+	if os.Getenv("TMUX") == "" {
+		return nil, nil
+	}
+	tmuxName, err := currentTmuxName()
+	if err != nil || !strings.HasPrefix(tmuxName, tmux.TmuxPrefix) {
+		return nil, nil
+	}
+	data, err := resolveSelfSession()
+	if err != nil {
+		return nil, mailUsage(fmt.Sprintf("cannot resolve the calling af session — run outside a session to act as human: %v", err))
+	}
+	if data.ID == "" {
+		// Same refusal as the proposal verbs: a session row with no stable id
+		// predates the field and cannot claim an identity.
+		return nil, mailUsage(fmt.Sprintf("session %q has no stable id; af mail needs a session created by a newer af", data.Title))
+	}
+	return data, nil
+}
+
+// mailSessionID is the stable id a session claims; an af pane without one was
+// created by an af too old to carry it and cannot act as itself.
+func mailSessionID(data *session.InstanceData) string {
+	if data == nil {
+		return ""
+	}
+	return data.ID
+}
+
+// --- routing & exit codes -------------------------------------------------------
+
+// callMailRoute reaches the local daemon's mailbox over the control socket,
+// starting the daemon when needed. Mail is local-only this PR: a remote
+// target is refused by mailVerbGuard before a call ever gets here.
+var callMailRoute = func(method string, req, resp any) error {
+	return daemon.CallMail(method, req, resp)
+}
+
+// mailVerbGuard refuses a remote target in-verb (classRefusedInVerb): the
+// mailbox lives on this machine's daemon until the sandbox callback wiring
+// lands, so --daemon-url must not read or write this machine's mail while
+// claiming to act elsewhere.
+func mailVerbGuard(verb string) error {
+	if !apiclient.IsRemoteTarget() {
+		return nil
+	}
+	url := apiclient.RemoteTargetURL()
+	if url == "" {
+		url = "the configured remote daemon"
+	} else {
+		url = "the remote daemon at " + url
+	}
+	return fmt.Errorf("%s is local-only: the mailbox lives on this machine's daemon and cannot act on %s; "+
+		"unset --daemon-url/AF_DAEMON_URL (and any saved target: af target clear) to act on this host, "+
+		"or run %s on the daemon host", verb, url, verb)
+}
+
+// mailUsage marks a refusal raised before the request ever left this process
+// — a bad flag value, an unresolvable project — which exits like the daemon's
+// own request refusals rather than like a transport failure.
+type mailUsageError struct{ msg string }
+
+func (e *mailUsageError) Error() string { return e.msg }
+
+func mailUsage(msg string) error { return &mailUsageError{msg} }
+
+// mailExitCode maps a failure to its documented exit code (api.md "Errors"):
+// 3 the 10,000-unhandled cap, 2 request refusals (unknown recipient, empty
+// group, over-limit or malformed input, foreign mailbox), 1 transport and
+// daemon-level failures (the daemon-unreachable guidance is a 1).
+//
+// The gob socket flattens every handler error to its message text, so the
+// daemon's stable refusal leads (daemon/mail.go) and the mail package's
+// sentinel texts are the wire contract this matches on.
+func mailExitCode(err error) int {
+	var usage *mailUsageError
+	if errors.As(err, &usage) {
+		return 2
+	}
+	msg := err.Error()
+	if strings.Contains(msg, mail.ErrUnhandledCap.Error()) {
+		return 3
+	}
+	for _, lead := range mailRefusalLeads {
+		if strings.Contains(msg, lead) {
+			return 2
+		}
+	}
+	return 1
+}
+
+// mailRefusalLeads is every exit-2 refusal text. The daemon's exported leads
+// cover the policy refusals; the mail package's sentinel texts cover the
+// store's own refusals, wrapped or not.
+var mailRefusalLeads = []string{
+	daemon.MailUnknownRecipientLead,
+	daemon.MailEmptyGroupLead,
+	daemon.MailBadRequestLead,
+	daemon.MailForeignMailboxLead,
+	daemon.MailCrossProjectLead,
+	daemon.MailDispatchedLead,
+	"the calling session",
+	"unknown mail type",
+	mail.ErrBodyTooLarge.Error(),
+	mail.ErrPayloadTooLarge.Error(),
+	mail.ErrPayloadNotObject.Error(),
+	mail.ErrSubjectNotSingleLine.Error(),
+	mail.ErrInvalidAddress.Error(),
+	mail.ErrNotFound.Error(),
+	mail.ErrNotRecipient.Error(),
+	mail.ErrUnknownType.Error(),
+}
+
+// runMail is the proposal-model wrapper: initialize logging, run the verb,
+// print JSON out or the JSON error. Non-1 exits follow the af doctor pattern:
+// silence cobra, close the log mode-aware, then os.Exit — an os.Exit skips
+// defers, and a skipped log.Close would drop the "wrote logs to" hint.
+func runMail(verb string, fn func() (any, error)) error {
+	log.Initialize(false)
+	defer log.Close()
+	if err := mailVerbGuard(verb); err != nil {
+		return jsonError(err)
+	}
+	out, err := fn()
+	if err != nil {
+		_ = jsonError(err)
+		if code := mailExitCode(err); code != 1 {
+			if envelopeOutput {
+				log.CloseQuiet()
+			} else {
+				log.Close()
+			}
+			os.Exit(code)
+		}
+		return err
+	}
+	return jsonOut(out)
+}
+
+// --- flag state -----------------------------------------------------------------
+
+var (
+	mailSendToFlag       string
+	mailSendTypeFlag     string
+	mailSendSubjectFlag  string
+	mailSendBodyFlag     string
+	mailSendBodyFileFlag string
+	mailSendPayloadFlag  string
+	mailSendReplyToFlag  string
+
+	mailCheckTypesFlag []string
+	mailCheckFromFlag  string
+	mailCheckPeekFlag  bool
+	mailCheckWaitFlag  time.Duration
+	mailCheckLimitFlag int
+
+	mailListToFlag        string
+	mailListFromFlag      string
+	mailListUnhandledFlag bool
+	mailListSinceFlag     time.Duration
+	mailListLimitFlag     int
+)
+
+// --- send ---------------------------------------------------------------------
+
+var mailSendCmd = &cobra.Command{
+	Use:   "send --to <addr> [--body <text> | --body-file <path>]",
+	Short: "Store a mail message to a session, root, human or a group",
+	Long: "Store a mail message into the project's mailbox; \"stored\" is the whole delivery " +
+		"receipt — there is no delivered or read state to wait on.\n\n" +
+		"--to is a session title, root, human, or a group: @idle, @program:<name>. A message " +
+		"body comes from --body, --body-file, or --body-file - for stdin. The daemon stamps " +
+		"the sender from the caller's identity; there is no --from.",
+	Args: cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		return runMail("af mail send", func() (any, error) {
+			msgType := mailSendTypeFlag
+			if msgType == "" {
+				msgType = string(mail.TypeMessage)
+			}
+			if msgType != string(mail.TypeMessage) && msgType != string(mail.TypeStatus) {
+				return nil, mailUsage(fmt.Sprintf(
+					"--type %q must be %q or %q — the completion and question types are sent by dedicated verbs in a later milestone",
+					msgType, mail.TypeMessage, mail.TypeStatus))
+			}
+			var body string
+			switch {
+			case mailSendBodyFlag != "":
+				body = mailSendBodyFlag
+			case mailSendBodyFileFlag != "":
+				var raw []byte
+				var err error
+				if mailSendBodyFileFlag == "-" {
+					raw, err = io.ReadAll(cmd.InOrStdin())
+				} else {
+					raw, err = os.ReadFile(mailSendBodyFileFlag)
+				}
+				if err != nil {
+					return nil, mailUsage(fmt.Sprintf("cannot read the message body from %s: %v", mailSendBodyFileFlag, err))
+				}
+				body = string(raw)
+			}
+			if body == "" && mailSendSubjectFlag == "" {
+				return nil, mailUsage("the message is empty — pass --body, --body-file, or at least --subject")
+			}
+			var payload json.RawMessage
+			if mailSendPayloadFlag != "" {
+				var obj map[string]any
+				if err := json.Unmarshal([]byte(mailSendPayloadFlag), &obj); err != nil {
+					return nil, mailUsage(fmt.Sprintf("--payload is not a JSON object: %v", err))
+				}
+				payload = json.RawMessage(mailSendPayloadFlag)
+			}
+			caller, err := mailCaller()
+			if err != nil {
+				return nil, err
+			}
+			var resp daemon.SendMailResponse
+			err = callMailRoute("SendMail", daemon.SendMailRequest{
+				SessionID: caller.sessionID,
+				RepoID:    caller.repoID,
+				To:        mailSendToFlag,
+				Type:      msgType,
+				Subject:   mailSendSubjectFlag,
+				Body:      body,
+				ReplyTo:   mailSendReplyToFlag,
+				Payload:   payload,
+			}, &resp)
+			return resp, err
+		})
+	},
+}
+
+// --- check --------------------------------------------------------------------
+
+var mailCheckCmd = &cobra.Command{
+	Use:   "check",
+	Short: "Read this address's unhandled mail and mark it handled",
+	Long: "Return the caller's unhandled mail, oldest first, and mark each message handled. " +
+		"Inside an af session the caller is that session; outside one it is \"human\". " +
+		"--peek reads without marking. --wait holds the request until mail arrives or the " +
+		"duration ends, and returns [] on timeout — coordinators use it in place of polling.",
+	Args: cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		return runMail("af mail check", func() (any, error) {
+			if mailCheckWaitFlag < 0 {
+				return nil, mailUsage("--wait cannot be negative — pass a duration like 30s or 5m")
+			}
+			if mailCheckLimitFlag < 0 {
+				return nil, mailUsage("--limit cannot be negative")
+			}
+			caller, err := mailCaller()
+			if err != nil {
+				return nil, err
+			}
+			var resp daemon.CheckMailResponse
+			if err := callMailRoute("CheckMail", daemon.CheckMailRequest{
+				SessionID: caller.sessionID,
+				RepoID:    caller.repoID,
+				Peek:      mailCheckPeekFlag,
+				WaitMs:    mailCheckWaitFlag.Milliseconds(),
+				Types:     mailCheckTypesFlag,
+				From:      mailCheckFromFlag,
+				Limit:     mailCheckLimitFlag,
+			}, &resp); err != nil {
+				return nil, err
+			}
+			return resp.Messages, nil
+		})
+	},
+}
+
+// --- list ---------------------------------------------------------------------
+
+var mailListCmd = &cobra.Command{
+	Use:   "list",
+	Short: "List this address's mail without marking it handled",
+	Long: "List the caller's own mail, oldest first, without marking anything handled — the " +
+		"read-only side for humans and debugging. Filters: --from, --unhandled, --since, " +
+		"--limit. --to names an address; it must be the caller's own — a caller reads only " +
+		"mail addressed to it.",
+	Args: cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		return runMail("af mail list", func() (any, error) {
+			if mailListLimitFlag < 0 {
+				return nil, mailUsage("--limit cannot be negative")
+			}
+			if mailListSinceFlag < 0 {
+				return nil, mailUsage("--since cannot be negative — pass a duration like 1h or 30m")
+			}
+			since := ""
+			if mailListSinceFlag > 0 {
+				since = mailListSinceFlag.String()
+			}
+			caller, err := mailCaller()
+			if err != nil {
+				return nil, err
+			}
+			var resp daemon.ListMailResponse
+			if err := callMailRoute("ListMail", daemon.ListMailRequest{
+				SessionID: caller.sessionID,
+				RepoID:    caller.repoID,
+				To:        mailListToFlag,
+				From:      mailListFromFlag,
+				Unhandled: mailListUnhandledFlag,
+				Since:     since,
+				Limit:     mailListLimitFlag,
+			}, &resp); err != nil {
+				return nil, err
+			}
+			return resp.Messages, nil
+		})
+	},
+}
+
+// --- show ---------------------------------------------------------------------
+
+var mailShowCmd = &cobra.Command{
+	Use:   "show <id>",
+	Short: "Print one mail message by id",
+	Long: "Print one stored message. The caller must have sent it or be among its " +
+		"recipients — anything else is a named refusal, not an empty answer.",
+	Args: cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		return runMail("af mail show", func() (any, error) {
+			caller, err := mailCaller()
+			if err != nil {
+				return nil, err
+			}
+			var resp daemon.GetMailResponse
+			if err := callMailRoute("GetMail", daemon.GetMailRequest{
+				SessionID: caller.sessionID,
+				RepoID:    caller.repoID,
+				ID:        args[0],
+			}, &resp); err != nil {
+				return nil, err
+			}
+			return resp, nil
+		})
+	},
+}
+
+func init() {
+	const repoFlagUsage = "Path to the project's git repository (default: the current directory's project)"
+	MailCmd.PersistentFlags().StringVar(&repoFlag, "repo", "", repoFlagUsage)
+	MailCmd.PersistentFlags().BoolVar(&envelopeOutput, "json", false, "Wrap output in the {data,error} JSON envelope (default: bare payload)")
+
+	mailSendCmd.Flags().StringVar(&mailSendToFlag, "to", "", "Recipient: a session title, root, human, or a group (@idle, @program:<name>) (required)")
+	_ = mailSendCmd.MarkFlagRequired("to")
+	mailSendCmd.Flags().StringVar(&mailSendTypeFlag, "type", "", `Message type: "message" (default) or "status"`)
+	mailSendCmd.Flags().StringVar(&mailSendSubjectFlag, "subject", "", "Subject line (single line)")
+	mailSendCmd.Flags().StringVar(&mailSendBodyFlag, "body", "", "Message body text")
+	mailSendCmd.Flags().StringVar(&mailSendBodyFileFlag, "body-file", "", "Read the message body from a file; - reads stdin")
+	mailSendCmd.Flags().StringVar(&mailSendPayloadFlag, "payload", "", "Machine-readable JSON object (max 8 KiB)")
+	mailSendCmd.Flags().StringVar(&mailSendReplyToFlag, "reply-to", "", "Message id this answers")
+	mailSendCmd.MarkFlagsMutuallyExclusive("body", "body-file")
+
+	mailCheckCmd.Flags().StringSliceVar(&mailCheckTypesFlag, "type", nil, "Only these message types, comma-separated")
+	mailCheckCmd.Flags().StringVar(&mailCheckFromFlag, "from", "", "Only mail sent by this address")
+	mailCheckCmd.Flags().BoolVar(&mailCheckPeekFlag, "peek", false, "Read without marking the messages handled")
+	mailCheckCmd.Flags().DurationVar(&mailCheckWaitFlag, "wait", 0, "Hold the request until mail arrives or this duration ends (returns [] on timeout)")
+	mailCheckCmd.Flags().IntVar(&mailCheckLimitFlag, "limit", 0, "Return at most this many messages (default: all matching)")
+
+	mailListCmd.Flags().StringVar(&mailListToFlag, "to", "", "Address whose mail to list; must be the caller's own")
+	mailListCmd.Flags().StringVar(&mailListFromFlag, "from", "", "Only mail sent by this address")
+	mailListCmd.Flags().BoolVar(&mailListUnhandledFlag, "unhandled", false, "Only mail the recipient has not handled")
+	mailListCmd.Flags().DurationVar(&mailListSinceFlag, "since", 0, "Only mail created within this window (for example 1h or 30m)")
+	mailListCmd.Flags().IntVar(&mailListLimitFlag, "limit", 0, "Return at most this many messages (default: all matching)")
+
+	MailCmd.AddCommand(mailSendCmd, mailCheckCmd, mailListCmd, mailShowCmd)
+}

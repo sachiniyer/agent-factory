@@ -1,0 +1,70 @@
+package api
+
+// The exit-code contract of `af mail` (api.md "Errors"), pinned against the
+// strings the daemon actually puts on the wire: the gob socket flattens every
+// handler error to its message text, so mailExitCode keys on the daemon's
+// exported refusal leads and the mail package's sentinel texts — drift in
+// either is a client-visible break these tests catch.
+
+import (
+	"errors"
+	"fmt"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/sachiniyer/agent-factory/daemon"
+	"github.com/sachiniyer/agent-factory/mail"
+)
+
+func TestMailExitCode_MapsRefusalsByClass(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		// Exit 3: the 10,000-unhandled cap is a resource condition, not a refusal.
+		{"unhandled cap", fmt.Errorf("rpc: %s: 10000 unhandled message(s) held; run af mail list --unhandled", mail.ErrUnhandledCap), 3},
+
+		// Exit 2: every request refusal.
+		{"unknown recipient", fmt.Errorf("%s \"ghost\" — no session in this project answers to it", daemon.MailUnknownRecipientLead), 2},
+		{"empty group", fmt.Errorf("%s: @idle — no live sessions are idle right now", daemon.MailEmptyGroupLead), 2},
+		{"foreign mailbox list", fmt.Errorf("%s: the caller is \"lurker\"", daemon.MailForeignMailboxLead), 2},
+		{"cross project", fmt.Errorf("%s: session \"me\" belongs to project abc", daemon.MailCrossProjectLead), 2},
+		{"dispatched not wired", fmt.Errorf("%s: it expands from each session's report_to", daemon.MailDispatchedLead), 2},
+		{"bad request", fmt.Errorf("%s: wait_ms must be between 0 and 1800000", daemon.MailBadRequestLead), 2},
+		{"stale session claim", errors.New("the calling session \"ghost\" is not tracked by the daemon"), 2},
+		{"body too large", fmt.Errorf("%s: 70000 bytes; commit a file and send its path instead", mail.ErrBodyTooLarge), 2},
+		{"payload too large", fmt.Errorf("%s: 9000 bytes; commit a file and send its path instead", mail.ErrPayloadTooLarge), 2},
+		{"payload not object", mail.ErrPayloadNotObject, 2},
+		{"subject multiline", mail.ErrSubjectNotSingleLine, 2},
+		{"message not found", fmt.Errorf("%s: \"01ABC\"", mail.ErrNotFound), 2},
+		{"not recipient", mail.ErrNotRecipient, 2},
+		{"invalid address", fmt.Errorf("%w: %q is a group address", mail.ErrInvalidAddress, "@x"), 2},
+		{"unknown type", errors.New("unknown mail type \"bogus\" (want one of [message status question answer done failed blocked])"), 2},
+
+		// Exit 1: transport and daemon-level failures are the default.
+		{"daemon unreachable", errors.New("dial unix /home/x/.agent-factory/daemon.sock: connect: no such file or directory"), 1},
+		{"generic server error", errors.New("open mail store for this project: permission denied"), 1},
+		{"nil-adjacent internal", errors.New("unexpected fault"), 1},
+	} {
+		assert.Equalf(t, tc.want, mailExitCode(tc.err), "%s: %v", tc.name, tc.err)
+	}
+}
+
+// A local refusal (bad flag value, unresolvable project) is a mailUsageError —
+// it exits like the daemon's own request refusals, not like a transport fault.
+func TestMailExitCode_UsageErrorsAreRefusals(t *testing.T) {
+	assert.Equal(t, 2, mailExitCode(mailUsage("--payload is not a JSON object: unexpected end")))
+	// Wrapped is still the same class.
+	assert.Equal(t, 2, mailExitCode(fmt.Errorf("check: %w", mailUsage("bad wait"))))
+}
+
+func TestMailVerbGuard_RefusesRemoteTarget(t *testing.T) {
+	t.Setenv("AF_DAEMON_URL", "http://box.example:8443")
+	err := mailVerbGuard("af mail check")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "local-only")
+	assert.Contains(t, err.Error(), "http://box.example:8443")
+}
