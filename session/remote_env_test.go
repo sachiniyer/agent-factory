@@ -1,6 +1,7 @@
 package session
 
 import (
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -264,5 +265,40 @@ func TestDockerInjectedNamesTravelBare(t *testing.T) {
 		if strings.Contains(n, "=") {
 			t.Fatalf("a NAME=value form reached the -e list: %v", names)
 		}
+	}
+}
+
+// A file-sourced injected selector claims its whole precedence group at the
+// credential-mount boundary: the re-assert sites must read the SAME overlaid
+// env the -e list uses, or the unforwarded sibling's af-default re-assert
+// (`GIT_SSH_COMMAND=ssh`) lands after the synthesized twin and clobbers the
+// injected value's reach (#8236 review — the dockerEnvironment re-assert and
+// the runContainer tail both took raw os.Environ, blind to file-sourced
+// claims).
+func TestDockerReassertSeesInjectedSelectorClaim(t *testing.T) {
+	const name = "GIT_SSH"
+	if old, had := os.LookupEnv(name); had {
+		// The claim must come from the FILE source alone — an ambient
+		// GIT_SSH would mask a missing overlay.
+		t.Cleanup(func() { os.Setenv(name, old) })
+	}
+	os.Unsetenv(name)
+	p := &dockerProvisioner{
+		program:          "claude",
+		credentialMounts: []string{"mount"},
+		spec: ProvisionSpec{
+			SessionEnvPassthrough: []string{name},
+			InjectedEnv: []remoteenv.Var{{
+				Entry: remoteenv.Entry{Name: name, Source: remoteenv.SourceFile},
+				Value: "/operator/ssh-wrapper",
+			}},
+		},
+	}
+	entries := p.containerEnvEmissions()
+	if slices.Contains(entries, "GIT_SSH_COMMAND=ssh") {
+		t.Fatalf("the injected %s claim must exempt the whole selector group — the sibling's default re-assert stands: %v", name, entries)
+	}
+	if !slices.Contains(entries, "GIT_SSH_COMMAND") {
+		t.Fatalf("the reseated twin GIT_SSH_COMMAND must still emit a bare -e for the injected claim: %v", entries)
 	}
 }

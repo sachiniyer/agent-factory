@@ -29,20 +29,25 @@ func checkRemoteEnv(report *Report, cfg *config.Config) {
 		return
 	}
 	re := cfg.RemoteEnv
-	var hostNames []string
+	var hostNames, hostNameList []string
 	for name, h := range cfg.Hosts {
 		if len(h.RemoteEnv) > 0 {
 			hostNames = append(hostNames, name)
+			hostNameList = append(hostNameList, h.RemoteEnv...)
 		}
 	}
 	sort.Strings(hostNames)
 	if !config.RemoteEnvConfigured(re) && len(hostNames) == 0 {
 		return
 	}
-	names, err := remoteenv.MergeNames(re.Names, nil)
+	// The per-host sets resolve through the same merge a create runs
+	// (#8236): a name configured only on a host still travels, so it must
+	// be counted and source-checked here too — otherwise a host-only
+	// configuration would read healthy while its names go unresolved.
+	names, err := remoteenv.MergeNames(re.Names, hostNameList)
 	if err != nil {
-		report.Fail(sectionRemote, "remote_env", "remote_env.names is invalid: "+err.Error(),
-			"fix the names list — `af config get remote_env` shows the stored value")
+		report.Fail(sectionRemote, "remote_env", "a remote_env names list is invalid: "+err.Error(),
+			"fix the names — `af config get remote_env` and `af config get hosts.<name>.remote_env` show the stored values")
 		return
 	}
 	// The env file's posture is checked whenever the table names one — and it
@@ -61,19 +66,10 @@ func checkRemoteEnv(report *Report, cfg *config.Config) {
 		}
 	}
 	if len(names) == 0 {
-		// Only per-host leaves are configured, or only a file: still say what
-		// carries the names.
-		switch {
-		case re.File != "" && len(hostNames) == 0:
-			report.Pass(sectionRemote, "remote_env",
-				fmt.Sprintf("env file %s configured (no global names; values are looked up by name per session)", config.ExpandTilde(re.File)))
-		case re.File != "":
-			report.Pass(sectionRemote, "remote_env",
-				fmt.Sprintf("env file %s configured; per-host name sets on: %s", config.ExpandTilde(re.File), strings.Join(hostNames, ", ")))
-		default:
-			report.Pass(sectionRemote, "remote_env",
-				"no global names; per-host name sets on: "+strings.Join(hostNames, ", "))
-		}
+		// Only a file is configured — no names anywhere: say what supplies
+		// the values and stop. Any name on a host leaf joined `names` above.
+		report.Pass(sectionRemote, "remote_env",
+			fmt.Sprintf("env file %s configured (values are looked up by name per session)", config.ExpandTilde(re.File)))
 		return
 	}
 	envSet := make(map[string]struct{})

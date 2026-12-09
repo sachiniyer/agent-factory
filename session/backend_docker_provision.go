@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/log"
 )
 
@@ -511,7 +512,11 @@ func (p *dockerProvisioner) runContainer() error {
 		// .env loader sees a defined name and a repo value is dominated by
 		// last-wins (#7531). Operator-forwarded names keep the operator's
 		// value.
-		for _, entry := range credentialMountReassertEntries(p.agentName(), p.spec.SessionEnvPassthrough, os.Environ()) {
+		// Same overlaid source as the -e list: an injected file-sourced
+		// selector claims its whole group, so its sibling's default
+		// re-assert must not overwrite the injected value's twin (#8236 P2).
+		for _, entry := range credentialMountReassertEntries(p.agentName(), p.spec.SessionEnvPassthrough,
+			remoteenv.Overlay(os.Environ(), p.spec.InjectedEnv)) {
 			args = append(args, "-e", entry)
 		}
 	}

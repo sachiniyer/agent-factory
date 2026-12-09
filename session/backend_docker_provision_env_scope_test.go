@@ -478,10 +478,10 @@ func TestProvisionPreambleUnsetsRepoChosenGitNames(t *testing.T) {
 	}
 	for shape, p := range provisioners {
 		got := p.trustPathUnpinnedScript("git clone https://example.invalid/r.git")
-		require.Containsf(t, got, "set -- env -i ",
-			"%s: the preamble must open the env -i allowlist: %q", shape, got)
-		require.Containsf(t, got, `exec "$@" `,
-			"%s: the script must re-exec under the filtered env: %q", shape, got)
+		require.Containsf(t, got, "exec env -i ",
+			"%s: the preamble must exec under the env -i allowlist: %q", shape, got)
+		require.Containsf(t, got, `exec "$@"`,
+			"%s: the loader must re-exec the real script inside the wall: %q", shape, got)
 		// A dropped name af itself emits -e for rides the wall with af's
 		// own value — af's `NAME=` literal or its ambient pass — which is
 		// the point of the emission leg; the carry test proves the value.
@@ -493,14 +493,14 @@ func TestProvisionPreambleUnsetsRepoChosenGitNames(t *testing.T) {
 			}
 			require.NotContainsf(t, got, " "+name+"=",
 				"%s: %s must not be pinned or passed for af's own provisioning git: %q", shape, name, got)
-			require.NotContainsf(t, got, fmt.Sprintf(`; set -- "$@" "%s=$%s"`, name, name),
-				"%s: %s must not get an unconditional pass unforwarded: %q", shape, name, got)
+			require.NotContainsf(t, got, "\n"+name+"=$"+name,
+				"%s: %s must not get an unconditional fd pass unforwarded: %q", shape, name, got)
 		}
 	}
 	// The operator's forwarded claim stays the boundary's escape hatch: a
 	// host-valued passthrough exempts the name from the drop on both
-	// paths — the forwarded pass `set -- "$@" "NAME=$NAME"` carries it
-	// through the env -i wall.
+	// paths — the forwarded `NAME=$NAME` fd line carries it through the
+	// env -i wall.
 	for _, name := range catalogClassNames(gitEnvDropped) {
 		t.Run("forwarded/"+name, func(t *testing.T) {
 			t.Setenv(name, "/operator/claim")
@@ -515,7 +515,7 @@ func TestProvisionPreambleUnsetsRepoChosenGitNames(t *testing.T) {
 				}},
 			} {
 				got := p.trustPathUnpinnedScript("true")
-				require.Containsf(t, got, fmt.Sprintf(`"%s=$%s"`, name, name),
+				require.Containsf(t, got, fmt.Sprintf(`%s=$%s`, name, name),
 					"%s: a host-valued %s forward is the operator's claim — it must pass the env -i wall: %q", shape, name, got)
 			}
 		})
@@ -564,7 +564,7 @@ func TestProvisionPreambleBackstopsTransportAndAskpass(t *testing.T) {
 		SessionEnvPassthrough: []string{"GIT_SSH"},
 	}}
 	got := p.trustPathUnpinnedScript("true")
-	require.Contains(t, got, `"GIT_SSH=$GIT_SSH"`,
+	require.Contains(t, got, `GIT_SSH=$GIT_SSH`,
 		"the forwarded GIT_SSH is the operator's claim — it must pass the env -i wall")
 	require.NotContains(t, got, " GIT_SSH=",
 		"the forwarded GIT_SSH is the operator's claim — af must not pin its own literal")
@@ -579,7 +579,7 @@ func TestProvisionPreambleBackstopsTransportAndAskpass(t *testing.T) {
 		SessionEnvPassthrough: []string{"GIT_SSH_COMMAND"},
 	}}
 	got = p.trustPathUnpinnedScript("true")
-	require.Contains(t, got, `"GIT_SSH_COMMAND=$GIT_SSH_COMMAND"`)
+	require.Contains(t, got, `GIT_SSH_COMMAND=$GIT_SSH_COMMAND`)
 	require.NotContains(t, got, " GIT_SSH_COMMAND=")
 	require.NotContains(t, got, " GIT_SSH=")
 
@@ -592,7 +592,7 @@ func TestProvisionPreambleBackstopsTransportAndAskpass(t *testing.T) {
 		SessionEnvPassthrough: []string{"SSH_ASKPASS"},
 	}}
 	got = p.trustPathUnpinnedScript("true")
-	require.Contains(t, got, `"SSH_ASKPASS=$SSH_ASKPASS"`,
+	require.Contains(t, got, `SSH_ASKPASS=$SSH_ASKPASS`,
 		"the forwarded SSH_ASKPASS is the operator's claim — it must pass the env -i wall")
 	require.NotContains(t, got, " SSH_ASKPASS=",
 		"the forwarded SSH_ASKPASS is the operator's claim — af must not pin its own literal")
@@ -605,7 +605,7 @@ func TestProvisionPreambleBackstopsTransportAndAskpass(t *testing.T) {
 		SessionEnvPassthrough: []string{"GIT_ASKPASS"},
 	}}
 	got = p.trustPathUnpinnedScript("true")
-	require.Contains(t, got, `"GIT_ASKPASS=$GIT_ASKPASS"`)
+	require.Contains(t, got, `GIT_ASKPASS=$GIT_ASKPASS`)
 	require.NotContains(t, got, " GIT_ASKPASS=")
 	require.NotContains(t, got, "SSH_ASKPASS")
 
@@ -619,7 +619,7 @@ func TestProvisionPreambleBackstopsTransportAndAskpass(t *testing.T) {
 	}
 	got = p.trustPathUnpinnedScript("true")
 	for _, name := range []string{"GIT_SSH", "GIT_SSH_COMMAND"} {
-		require.Containsf(t, got, fmt.Sprintf(`"%s=$%s"`, name, name),
+		require.Containsf(t, got, fmt.Sprintf(`%s=$%s`, name, name),
 			"credential-mount: the reseated twin claims %s too — it must pass", name)
 		require.NotContainsf(t, got, " "+name+"=",
 			"credential-mount: the operator's pair stands — no af literal", name)
@@ -743,27 +743,48 @@ func TestProvisionScopedNamesReachRealExecs(t *testing.T) {
 			strings.Contains(script, "; git ") || strings.Contains(script, "'git ")
 	}
 	assertPreamble := func(t *testing.T, script string, afNames map[string]bool) {
-		require.Contains(t, script, "set -- env -i ",
+		require.Contains(t, script, "exec env -i ",
 			"every git-running provisioning exec must re-exec under the env -i allowlist: %q", script)
-		require.Contains(t, script, `exec "$@" `,
-			"every git-running provisioning exec must exec the filtered env: %q", script)
-		// Every post-keep clause names a name af itself emitted -e for —
-		// af's literals and passes carry af's own emissions, so nothing a
-		// provisioner never emitted may ride the wall. Conditional
-		// trust-pin survivors keep their `case ${X+x}` guard and are not
-		// `set -- "$@"`-prefixed clauses.
-		var outside []string
-		for _, clause := range strings.Split(script, "; ") {
-			rest, ok := strings.CutPrefix(clause, `set -- "$@" `)
-			if !ok {
-				outside = append(outside, clause)
-				continue
-			}
-			name, _, _ := strings.Cut(strings.Trim(rest, `"`), "=")
-			require.Truef(t, afNames[name],
-				"clause %q names %s, which af never emitted -e for — nothing else may ride the wall: %q", clause, name, script)
+		require.Contains(t, script, "exec 3<<__AF_PROV_ENV__\n",
+			"ambient-valued legs must ride the fd stage, never argv: %q", script)
+		require.Contains(t, script, `exec "$@"`,
+			"the loader must exec the real script inside the wall: %q", script)
+		// Every name riding the wall — a staged fd line or an argv
+		// literal — is either an af -e emission or an af-authored
+		// literal, so nothing a provisioner never emitted may ride.
+		literals := map[string]bool{
+			"PATH": true, "HOME": true, "LC_ALL": true, "GIT_TERMINAL_PROMPT": true,
+			"GIT_SSH_COMMAND": true, "GIT_SSH": true, "GIT_ASKPASS": true, "SSH_ASKPASS": true,
+			"GIT_CONFIG_NOSYSTEM": true, "GIT_CONFIG_GLOBAL": true,
 		}
-		valued := strings.Join(outside, "; ")
+		for _, name := range sessionenv.TrustPathPinNames() {
+			literals[name] = true
+		}
+		allowed := func(name string) bool { return afNames[name] || literals[name] }
+		parts := strings.SplitN(script, "exec 3<<__AF_PROV_ENV__\n", 2)
+		require.Len(t, parts, 2, "the fd stage opens exactly once: %q", script)
+		body, tail, _ := strings.Cut(parts[1], "\n__AF_PROV_ENV__")
+		for _, line := range strings.Split(body, "\n") {
+			var name string
+			if strings.HasPrefix(line, "${") {
+				name, _, _ = strings.Cut(strings.TrimPrefix(line, "${"), "+")
+			} else {
+				name, _, _ = strings.Cut(line, "=")
+			}
+			require.Truef(t, allowed(name),
+				"fd line %q names %s, which af never emitted and is no af literal — nothing else may ride the wall: %q", line, name, script)
+		}
+		argv := tail
+		if i := strings.Index(argv, "exec env -i "); i >= 0 {
+			argv = argv[i+len("exec env -i "):]
+		}
+		argv, _, _ = strings.Cut(argv, " "+dockerContainerShell+" ")
+		for _, tok := range strings.Fields(argv) {
+			name, _, _ := strings.Cut(strings.Trim(tok, `"`), "=")
+			require.Truef(t, allowed(name),
+				"argv arg %q names %s, which af never emitted and is no af literal — nothing else may ride the wall: %q", tok, name, script)
+		}
+		valued := parts[0]
 		for _, name := range catalogClassNames(gitEnvDropped) {
 			require.NotContainsf(t, valued, " "+name+"=",
 				"every git-running provisioning exec must leave %s out of the allowlist keep args: %q", name, script)
