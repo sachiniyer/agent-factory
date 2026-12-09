@@ -207,6 +207,7 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 		AccountSource:                  req.AccountSource,
 		ResumeConversation:             req.resumeConversation,
 		RestoreTabs:                    req.restoreTabs,
+		CreatedBySandbox:               req.createdBySandbox,
 		PendingRecreateNotice:          req.pendingRecreateNotice,
 		ConfigSnapshot:                 req.configSnapshot,
 		BranchPrefix:                   &frozenBranchPrefix,

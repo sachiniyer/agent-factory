@@ -41,6 +41,9 @@ type InstanceOptions struct {
 	// Backlog feature (#6662). Nothing sets it; it exists only so records from
 	// that feature keep loading.
 	BacklogItem int
+	// CreatedBySandbox is the session whose sandbox credential asked for this
+	// create (#5571 W7.8): set by the daemon from that credential, never a field.
+	CreatedBySandbox string
 	// SandboxCredentials mints and revokes the per-session credential a provisioned
 	// sandbox uses to call back into the daemon (#2999, #3068). An INTERFACE rather
 	// than a pair of values so it runs only for off-box kinds — session cannot
@@ -790,7 +793,7 @@ func NewInstance(opts InstanceOptions) (*Instance, error) {
 	// itself after it (#6667) — is the same identity the row records. opts is
 	// a copy; this backfill reaches only the factory call below.
 	opts.ID = id
-	res, err := backendFactory(opts, absPath, kind)
+	res, err := provisionRecordingPlacement(opts, absPath, kind)
 	if err != nil {
 		return nil, err
 	}
@@ -882,6 +885,7 @@ func NewInstance(opts InstanceOptions) (*Instance, error) {
 		// is never counted against a cap.
 		taskRunActive:         opts.TaskID != "",
 		BacklogItem:           opts.BacklogItem,
+		provenance:            provenance{createdBySandbox: opts.CreatedBySandbox, createdByOperator: opts.CreatedBySandbox == ""},
 		liveness:              LiveReady,
 		Path:                  absPath,
 		repoIdentityPath:      opts.RepoIdentityPath,
