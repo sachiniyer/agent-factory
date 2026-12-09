@@ -1045,7 +1045,7 @@ func TestTaskPaneEditModeSelectorPresetsFromWatchTask(t *testing.T) {
 	tp.SetFocus(true)
 	tp.HandleKeyPress(tea.KeyMsg{Type: tea.KeyEnter})
 	assert.True(t, tp.IsEditing())
-	assert.True(t, tp.editTriggerIsWatch, "watch task must preset the watch trigger type")
+	assert.Equal(t, editTriggerWatch, tp.editTrigger, "watch task must preset the watch trigger type")
 
 	tabTo(tp, taskFocusCount-1)
 	tp.HandleKeyPress(tea.KeyMsg{Type: tea.KeyEnter})

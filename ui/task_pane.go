@@ -39,13 +39,13 @@ var taskFormMoreStyle = lipgloss.NewStyle().Foreground(activeTheme.InkMuted)
 // Edit-form focus stops, in tab order. The form is grouped: Essentials
 // (name, trigger, prompt) then Delivery (target session, on-complete, max
 // runs, path, program).
-// The trigger is a two-step stop: a cron|watch type selector followed by the
-// matching value input — only the selected trigger's field is shown, which
-// makes the exactly-one-trigger contract (#782) structural instead of a
+// The trigger is a two-step stop: a cron|watch|none type selector followed by
+// the matching value input — only the selected trigger's field is shown, which
+// makes the at-most-one-trigger contract (#782) structural instead of a
 // validation error.
 const (
 	taskFocusName         = iota
-	taskFocusTrigger      // trigger-type selector: cron | watch
+	taskFocusTrigger      // trigger-type selector: cron | watch | none (edit only)
 	taskFocusTriggerValue // cron expression or watch command, per the selector
 	taskFocusPrompt
 	taskFocusTarget
@@ -56,6 +56,17 @@ const (
 	taskFocusProgram
 	taskFocusSave
 	taskFocusCount
+)
+
+// editTriggerKind is the form's trigger-type selection. It is the trigger's
+// own state — not derivable from the two value buffers, whose contents persist
+// across selection changes and can describe a trigger the task does not have.
+type editTriggerKind int
+
+const (
+	editTriggerCron editTriggerKind = iota
+	editTriggerWatch
+	editTriggerNone
 )
 
 // TaskPane renders an inline task editor in the right pane.
@@ -69,11 +80,17 @@ type TaskPane struct {
 	editing    bool
 	editName   textinput.Model
 	editPrompt textarea.Model
-	// Trigger state: editTriggerIsWatch selects which of the two buffers is
-	// shown, edited, and saved. Both buffers stay alive so flipping the
-	// selector back and forth never loses typed input; save resolves to
-	// exactly one via triggerValues.
-	editTriggerIsWatch bool
+	// Trigger state: editTrigger selects which trigger kind — and so which of
+	// the two value buffers — is shown, edited, and saved. "none" exists
+	// because a task can genuinely have no trigger (a disabled draft,
+	// task.ValidateTrigger): without it the form could only display such a
+	// task as a cron task, and the picker's reset defaults (daily 9:00) were
+	// silently written back on save (#8128). It is offered only in edit mode —
+	// a new task is armed on create, which requires a trigger — and saving it
+	// requires the task be disabled, which validateForm enforces.
+	// Both buffers stay alive so flipping the selector back and forth never
+	// loses typed input; save resolves to at most one via triggerValues.
+	editTrigger editTriggerKind
 	// schedule is the friendly cron-free picker that replaces the raw-cron
 	// input for a time trigger (#2057). It owns the generated cron; editWatch
 	// stays the plain command input for a watch trigger.
@@ -263,19 +280,29 @@ func (s *TaskPane) initForm(tsk *task.Task, defaultPath string) {
 			// positive cap is shown as a value.
 			maxRuns.SetValue(strconv.Itoa(tsk.MaxConcurrentRuns))
 		}
-		s.editTriggerIsWatch = tsk.IsWatch()
+		switch {
+		case tsk.IsWatch():
+			s.editTrigger = editTriggerWatch
+		case strings.TrimSpace(tsk.CronExpr) != "":
+			s.editTrigger = editTriggerCron
+		default:
+			// A task with neither trigger is a draft. It must open as "none",
+			// not as the picker's reset defaults — showing it as a daily
+			// 9:00 cron is how a save silently WROTE that schedule (#8128).
+			s.editTrigger = editTriggerNone
+		}
 		s.setProgramFromValue(tsk.Program)
 		s.setOnCompleteFromValue(tsk.OnComplete)
 		// Re-open an existing time trigger on its matching preset when the cron
 		// maps cleanly; otherwise ParseCron falls back to Custom with the raw
 		// expression shown, so nothing is lost (#2057).
-		if !s.editTriggerIsWatch && strings.TrimSpace(tsk.CronExpr) != "" {
+		if s.editTrigger == editTriggerCron {
 			sc, _ := schedule.ParseCron(tsk.CronExpr)
 			picker.seed(sc)
 		}
 	} else {
 		path.SetValue(defaultPath)
-		s.editTriggerIsWatch = false
+		s.editTrigger = editTriggerCron
 		s.setProgramFromValue("")
 		s.setOnCompleteFromValue("")
 	}
@@ -403,7 +430,7 @@ func (s *TaskPane) onCompleteApplies() bool {
 // offer a cap the daemon then refuses, which is the two-answers defect the
 // predicate exists to remove.
 func (s *TaskPane) capApplies() bool {
-	return task.CapApplies(s.editTriggerIsWatch, s.editTarget.Value())
+	return task.CapApplies(s.editTrigger == editTriggerWatch, s.editTarget.Value())
 }
 
 // capValue returns the cap to save for the current input, in the STORED form:
@@ -444,14 +471,19 @@ func (s *TaskPane) onCompleteValue() string {
 	return verb
 }
 
-// triggerValues resolves the two trigger buffers to the exactly-one contract:
+// triggerValues resolves the two trigger buffers to the at-most-one contract:
 // only the selected trigger type's value is returned; the inactive buffer is
-// discarded regardless of content, so a save can never produce both.
+// discarded regardless of content, so a save can never produce both. "none"
+// produces neither — a triggerless task saves triggerless instead of gaining
+// the picker's reset schedule (#8128).
 func (s *TaskPane) triggerValues() (cron, watch string) {
-	if s.editTriggerIsWatch {
+	switch s.editTrigger {
+	case editTriggerWatch:
 		return "", strings.TrimSpace(s.editWatch.Value())
+	case editTriggerCron:
+		return s.schedule.Cron(), ""
 	}
-	return s.schedule.Cron(), ""
+	return "", ""
 }
 
 // HasPendingCreate returns true if a new task was submitted and needs saving.
