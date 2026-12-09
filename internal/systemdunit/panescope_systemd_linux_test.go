@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -63,13 +64,37 @@ func TestRealSystemdTransientScopeAttachesTheNamedPid(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	// The scope is a real loaded unit and the manager itself names the pid its
-	// main process.
+	// The scope is a real loaded unit, and the kernel's own roster — the
+	// scope's cgroup.procs — names the pid a member. A scope has no MainPID
+	// property for the manager to report; membership is proven from the
+	// cgroup, never from a unit property.
 	if state := unitActiveState(t, unit); state != "active" {
 		t.Fatalf("scope %s ActiveState = %q, want active", unit, state)
 	}
-	out, err := exec.Command("systemctl", "--user", "show", unit, "-p", "MainPID", "--value").Output()
-	if err != nil || strings.TrimSpace(string(out)) != strconv.Itoa(pid) {
-		t.Fatalf("scope %s MainPID = %q (err %v), want %d", unit, out, err, pid)
+	if members := scopeCgroupProcs(t, unit); !slices.Contains(members, pid) {
+		t.Fatalf("scope %s cgroup.procs = %v, want pid %d inside", unit, members, pid)
 	}
+}
+
+// scopeCgroupProcs returns the pids the kernel lists as members of a unit's
+// cgroup — /sys/fs/cgroup/<ControlGroup>/cgroup.procs.
+func scopeCgroupProcs(t *testing.T, unit string) []int {
+	t.Helper()
+	cg, err := exec.Command("systemctl", "--user", "show", unit, "-p", "ControlGroup", "--value").Output()
+	if err != nil || strings.TrimSpace(string(cg)) == "" {
+		t.Fatalf("read %s ControlGroup: %v %s", unit, err, cg)
+	}
+	data, err := os.ReadFile(filepath.Join("/sys/fs/cgroup", strings.TrimSpace(string(cg)), "cgroup.procs"))
+	if err != nil {
+		t.Fatalf("read %s cgroup.procs under %s: %v", unit, cg, err)
+	}
+	var pids []int
+	for _, field := range strings.Fields(string(data)) {
+		pid, convErr := strconv.Atoi(field)
+		if convErr != nil {
+			t.Fatalf("cgroup.procs of %s carried a non-pid %q", unit, field)
+		}
+		pids = append(pids, pid)
+	}
+	return pids
 }

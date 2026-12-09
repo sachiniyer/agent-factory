@@ -113,8 +113,8 @@ func startCgroupReportingPane(t *testing.T, name string) (*TmuxSession, string) 
 // requirePaneOutsideScope asserts the pane's reported cgroup leaf is a scope
 // of its own — af-pane-* or, where tmux 3.4+'s own attach won the race,
 // tmux-spawn-* — and specifically never the scope its server runs in. The
-// MainPID check proves the scope unit really is the pane's, not a stray
-// unit that happens to share a name.
+// #{pane_pid} /proc read proves the scope unit really is the pane's, not a
+// stray unit that happens to share a name.
 func requirePaneOutsideScope(t *testing.T, session *TmuxSession, reportPath, serverScope string) {
 	t.Helper()
 	leaf := cgroupLeafReport(t, waitForReport(t, "pane cgroup", reportPath))
@@ -126,10 +126,23 @@ func requirePaneOutsideScope(t *testing.T, session *TmuxSession, reportPath, ser
 	if !own && !spawned {
 		t.Fatalf("pane cgroup leaf %q is neither an af pane scope nor a tmux-spawn scope", leaf)
 	}
+	// A scope has no MainPID property for the manager to report — membership
+	// is proven from the cgroup. The pane's own pid, read through #{pane_pid}
+	// and /proc, must report the same scope the agent did.
 	panePID := tmuxServerFormat(t, session, "#{pane_pid}")
-	if mainPID := scopePropertyValue(t, leaf, "MainPID"); mainPID != panePID {
-		t.Fatalf("pane scope %s MainPID = %q, want the pane's pid %q", leaf, mainPID, panePID)
+	if leafNow := procCgroupLeaf(t, panePID); leafNow != leaf {
+		t.Fatalf("pane %s now reports cgroup leaf %q, want the scope it reported at launch %q", panePID, leafNow, leaf)
 	}
+}
+
+// procCgroupLeaf reads a live process's leaf cgroup off /proc.
+func procCgroupLeaf(t *testing.T, pid string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("/proc", pid, "cgroup"))
+	if err != nil {
+		t.Fatalf("read pid %s cgroup: %v", pid, err)
+	}
+	return cgroupLeafReport(t, string(data))
 }
 
 func tmuxServerFormat(t *testing.T, session *TmuxSession, format string) string {
