@@ -197,6 +197,18 @@ func (c *configAgentSupervisor) session(name string) *tmux.TmuxSession {
 	return c.sessions[name]
 }
 
+// ownsTmuxName reports whether name is a config-agent tmux session this daemon
+// currently tracks — the live-ownership check the startup bare-pane sweep
+// applies before it may ever reap a same-named session (#7428). The map is
+// keyed by the sanitized tmux name (af_af-config-<n>), so this is membership,
+// not a scan.
+func (c *configAgentSupervisor) ownsTmuxName(name string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.sessions[name]
+	return ok
+}
+
 // watchReceipt keeps a bounded post-attach receipt check under the same
 // ownership as the bare tmux session. Reap and daemon shutdown cancel and join
 // it, so a closed config agent cannot emit a later degradation warning.
@@ -325,6 +337,15 @@ func (t configAgentTrustTarget) CheckAndHandleTrustPrompt() bool {
 	return t.ts.CheckAndHandleTrustPrompt()
 }
 
+// TrustPromptHold names the dialog the gate has held past its settle time, so
+// a spent budget's error says what af was waiting on (#7635).
+func (t configAgentTrustTarget) TrustPromptHold() string {
+	if notice, ok := t.ts.DialogHoldNotice(); ok {
+		return notice.Subject()
+	}
+	return ""
+}
+
 // SpawnConfigAgent starts a config agent in a bare tmux session rooted at AF
 // home, waits for it to be ready, dismisses any trust prompt, delivers the
 // briefing, and returns the tmux session name AND the absolute socket path for
@@ -418,9 +439,10 @@ func (m *Manager) SpawnConfigAgent(ctx context.Context, req SpawnConfigAgentRequ
 				promptReceipt.TrackCodexReceiptPool(true)
 			case id != "":
 				// An explicit SESSION_ID pins the rollout deterministically;
-				// a resolved and bounded path keeps the hard verdict.
-				if path := session.CodexRolloutPathByID(codexHome, id); path != "" &&
-					promptReceipt.TrackCodexReceiptRollout(path) {
+				// a resolved and bounded path keeps the hard verdict. A
+				// lookup that did not answer marks the wait instead, so no
+				// other rollout can confirm the receipt (#7384 review R5).
+				if promptReceipt.TrackCodexReceiptTarget(id) {
 					resumePositiveOnly = false
 				}
 			default:
@@ -439,6 +461,11 @@ func (m *Manager) SpawnConfigAgent(ctx context.Context, req SpawnConfigAgentRequ
 	// every af cleanup path recognizes (`^af_`).
 	seq := fmt.Sprintf("%s%d", configAgentSessionPrefix, configAgentSeq.Add(1))
 	ts := tmux.NewTmuxSession(seq, req.Program)
+	// The config agent is operated through a real `tmux attach` — like the
+	// account login panes it keeps tmux's attach-sizes-the-window behaviour,
+	// or it would render inside the window-size pin's stored size instead of
+	// the attaching terminal's (#7437 review).
+	ts.SkipWindowSizePin()
 	currentConfig, err := config.LoadConfig()
 	if err != nil {
 		return "", "", fmt.Errorf("config agent: cannot load current session environment configuration: %w", err)

@@ -1,14 +1,12 @@
 package daemon
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/session"
-	"github.com/sachiniyer/agent-factory/task"
 )
 
 // Account handoff and limit failover for a session on a listed host (#5571 W7.6).
@@ -50,10 +48,15 @@ func (m *Manager) handoffAccountOffBox(req HandoffSessionRequest, instance *sess
 	outgoing := instance.CurrentAgentName()
 	// The scope variable is part of the environment fixed when the agent-server
 	// launched, so the account changes and the agent does not.
-	if target := strings.TrimSpace(req.To); target != "" &&
-		!session.HandoffTargetIsCurrent(outgoing, target, session.HandoffEffectiveAgentForPath(instance.Path, target), instance.AgentProgram()) {
-		return HandoffSessionResponse{}, fmt.Errorf("session %q runs on a host: moving it to %s and to account %q at once is not supported; hand it off to the agent first, then change its account, or use a local session: %w",
-			instance.Title, target, to, session.ErrSwapNeedsAccountHandoff)
+	if target := strings.TrimSpace(req.To); target != "" {
+		effective, err := session.HandoffEffectiveAgentForPath(instance.Path, target)
+		if err != nil {
+			return HandoffSessionResponse{}, fmt.Errorf("cannot hand %q off to %s: %w", instance.Title, target, err)
+		}
+		if !session.HandoffTargetIsCurrent(outgoing, target, effective, instance.AgentProgram()) {
+			return HandoffSessionResponse{}, fmt.Errorf("session %q runs on a host: moving it to %s and to account %q at once is not supported; hand it off to the agent first, then change its account, or use a local session: %w",
+				instance.Title, target, to, session.ErrSwapNeedsAccountHandoff)
+		}
 	}
 	if from == to {
 		return HandoffSessionResponse{}, fmt.Errorf("session %q already uses %s account %q", instance.Title, outgoing, from)
@@ -65,7 +68,23 @@ func (m *Manager) handoffAccountOffBox(req HandoffSessionRequest, instance *sess
 	if err := instance.Transition(session.BeginHandoff()); err != nil {
 		return HandoffSessionResponse{}, err
 	}
-	res, err := instance.SwapOffBoxAccount(to, false)
+	// The in-flight record is durable before the request crosses (#7793):
+	// settlement-class, so it writes under this verb's own op lock — the
+	// ordering fence persistSettlementUnderAdmission names — never under the
+	// repo start lock the project config file lock forbids spanning (#6874).
+	instance.SetOffBoxSwapPersist(func(i *session.Instance) error {
+		return m.persistSettlementUnderAdmission(repoID, key, i)
+	})
+	// The takeover brief is the durable delivery obligation (#7793 review):
+	// the commit stamps it as the pending mission in the same checkpoint that
+	// retires the in-flight record, so a daemon exit before delivery reloads
+	// a mission recovery replays — never a completable run with nothing owed.
+	prompt := instance.GetPrompt()
+	if override := strings.TrimSpace(req.Brief); override != "" {
+		prompt = override
+	}
+	notice := offBoxAccountNotice(outgoing, from, to, offBoxAccountReason(session.HandoffReasonManual), prompt)
+	res, err := instance.SwapOffBoxAccount(to, false, notice)
 	if err != nil {
 		if errors.Is(err, session.ErrAccountSwapIndeterminate) {
 			// The host's account could not be established: the row stays fenced as
@@ -77,9 +96,13 @@ func (m *Manager) handoffAccountOffBox(req HandoffSessionRequest, instance *sess
 		_ = instance.Transition(session.AbortHandoff())
 		return HandoffSessionResponse{}, err
 	}
+	// No ClearLimitReached here: the swap's commit already retired the
+	// outgoing account's wall inside the checkpoint that names the new one
+	// (#7799). A clear at this point would be a no-op that only suggests the
+	// wall outlives the commit.
 	m.noteRuntimeReplaced(repoID, instance)
-	instance.ClearLimitReached()
-	response := HandoffSessionResponse{OK: true, From: outgoing, To: outgoing, FromAccount: res.From, ToAccount: res.To}
+	response := HandoffSessionResponse{OK: true, From: outgoing, To: outgoing, FromAccount: res.From, ToAccount: res.To,
+		Conversation: session.HandoffConversation{CarryFailure: offBoxAccountNoConversation}}
 	if override := strings.TrimSpace(req.Brief); override != "" {
 		instance.SetPrompt(override)
 	}
@@ -87,7 +110,7 @@ func (m *Manager) handoffAccountOffBox(req HandoffSessionRequest, instance *sess
 	// the new agent has its task, a status poll that sees its idle composer must
 	// not read the run as finished. Whatever the delivery's outcome, the fence is
 	// lowered after it.
-	noticeErr := m.finishOffBoxNotice(instance, outgoing, res, session.HandoffReasonManual)
+	noticeErr := m.finishOffBoxNotice(instance, res, repoID, key)
 	if err := instance.Transition(session.CommitHandoff()); err != nil {
 		return response, &mutationCommittedError{err: errors.Join(noticeErr, err)}
 	}
@@ -105,11 +128,17 @@ func (m *Manager) handoffAccountOffBox(req HandoffSessionRequest, instance *sess
 // reconciled (its response was lost, so the new agent's start is unconfirmed), and
 // folds a credential-cleanup failure and any skipped agent-config files into the
 // result.
-func (m *Manager) finishOffBoxNotice(instance *session.Instance, agent string, res session.OffBoxAccountSwap, reason string) error {
+func (m *Manager) finishOffBoxNotice(instance *session.Instance, res session.OffBoxAccountSwap, repoID, key string) error {
 	var errs []error
 	if res.Reconciled {
-		errs = append(errs, fmt.Errorf("the swap of %q to account %q completed on the host but its response was lost, so the new agent's start is unconfirmed and no notice was sent; check the session and relaunch it if it is not running", instance.Title, res.To))
-	} else if err := m.deliverOffBoxAccountNotice(instance, agent, res, reason); err != nil {
+		// The commit already stamped the takeover brief as the row's pending
+		// mission with a not-delivered verdict (#7793 review), so the brief is
+		// owed, durably, and handoff recovery replays it once the new agent
+		// proves ready. Sending the operator to relaunch or resend by hand
+		// would race that replay and could hand the agent the brief twice
+		// (#7799).
+		errs = append(errs, fmt.Errorf("the swap of %q to account %q completed on the host but its response was lost, so the new agent's start is unconfirmed and its takeover brief was not sent; the brief stays the session's pending mission, and handoff recovery delivers it once the new agent is confirmed ready — it needs no resend", instance.Title, res.To))
+	} else if err := m.deliverOffBoxAccountNotice(instance, res, repoID, key); err != nil {
 		errs = append(errs, err)
 	}
 	if res.CleanupErr != nil {
@@ -130,12 +159,24 @@ func (m *Manager) finishOffBoxNotice(instance *session.Instance, agent string, r
 // instead of the local launch proof, and the first admitted one replaces the
 // limited account in place. Nothing is stopped for a candidate that was not
 // admitted, and the row names the new account only once the host holds it.
-func (m *Manager) commitOffBoxAccountSwap(instance *session.Instance, scheduled *autoAccountSwap, global *config.Config) (session.OffBoxAccountSwap, error) {
+func (m *Manager) commitOffBoxAccountSwap(instance *session.Instance, repoID, key string, scheduled *autoAccountSwap, global *config.Config) (session.OffBoxAccountSwap, error) {
 	admitted, err := m.admitAccountSwapWith(instance, global, instance.ValidateOffBoxAccountSwap)
 	if err != nil {
 		return session.OffBoxAccountSwap{}, err
 	}
-	res, err := instance.SwapOffBoxAccount(admitted.to, true)
+	// The in-flight record's durable write is settlement-class (#7793): this
+	// path's per-session op lock is the ordering fence
+	// persistSettlementUnderAdmission names, and the repo start lock is
+	// deliberately never taken — the project config file lock this swap runs
+	// under must not span the fence <-> start-lock order (#6874).
+	instance.SetOffBoxSwapPersist(func(i *session.Instance) error {
+		return m.persistSettlementUnderAdmission(repoID, key, i)
+	})
+	// Same obligation as the manual path: the commit's checkpoint records the
+	// exact takeover brief recovery owes the replacement (#7793 review).
+	notice := offBoxAccountNotice(admitted.agent, admitted.from, admitted.to,
+		offBoxAccountReason(session.HandoffReasonUsageLimit), instance.GetPrompt())
+	res, err := instance.SwapOffBoxAccount(admitted.to, true, notice)
 	if err != nil {
 		return session.OffBoxAccountSwap{}, err
 	}
@@ -145,15 +186,23 @@ func (m *Manager) commitOffBoxAccountSwap(instance *session.Instance, scheduled 
 
 // tryOffBoxAccountSwap runs the in-place swap when the session is a listed-host
 // sandbox and reports nil, nil when it is not (the caller takes the local path).
-func (m *Manager) tryOffBoxAccountSwap(instance *session.Instance, scheduled *autoAccountSwap, global *config.Config, fallbackEligible *bool) (*session.OffBoxAccountSwap, error) {
+func (m *Manager) tryOffBoxAccountSwap(instance *session.Instance, repoID, key string, scheduled *autoAccountSwap, global *config.Config, fallbackEligible *bool) (*session.OffBoxAccountSwap, error) {
 	if scheduled.manual || !instance.OffBoxAccountHandoffApplies() {
 		return nil, nil
 	}
-	res, err := m.commitOffBoxAccountSwap(instance, scheduled, global)
+	res, err := m.commitOffBoxAccountSwap(instance, repoID, key, scheduled, global)
 	if err != nil {
 		if errors.Is(err, session.ErrAccountSwapIndeterminate) {
 			// An ordinary same-account retry would relaunch into a scope whose
 			// account is unknown.
+			*fallbackEligible = false
+		}
+		if errors.Is(err, session.ErrOffBoxAccountSwapOwesMission) {
+			// The session still owes a handoff mission; the ordinary fallback
+			// would send a fresh prompt over it and leave the obligation for
+			// recovery to deliver as a second turn. The mission's own recovery
+			// (automatic for a not-delivered verdict, the operator's
+			// confirm-or-retry for an ambiguous one) resolves the block.
 			*fallbackEligible = false
 		}
 		return nil, err
@@ -162,14 +211,17 @@ func (m *Manager) tryOffBoxAccountSwap(instance *session.Instance, scheduled *au
 }
 
 // finishOffBoxFailover settles a completed failover: the agent is live on the new
-// account (which also lifts the limit block that belonged to the old one), the row
-// is durable, and the replacement is told what it continues.
+// account, the row is durable, and the replacement is told what it continues. The
+// limit block that belonged to the old account is already lifted — the swap's
+// commit retires it in the same checkpoint that names the new account (#7799), so
+// a daemon death before this tail can never reload the new account carrying the
+// old one's wall. Nothing here re-parks: a wall the new account hits later is its
+// own, observed fresh.
 func (m *Manager) finishOffBoxFailover(repoID, key string, instance *session.Instance, swap *autoAccountSwap, res session.OffBoxAccountSwap) error {
 	m.noteRuntimeReplaced(repoID, instance)
-	instance.ClearLimitReached()
 	// The limit-resume fence is still raised while the notice is submitted, so a
 	// poll cannot read the fresh agent's idle composer as a finished run.
-	noticeErr := m.finishOffBoxNotice(instance, swap.agent, res, session.HandoffReasonUsageLimit)
+	noticeErr := m.finishOffBoxNotice(instance, res, repoID, key)
 	if err := instance.Transition(session.ConfirmLive()); err != nil {
 		return &mutationCommittedError{err: errors.Join(noticeErr, err)}
 	}
@@ -183,14 +235,44 @@ func (m *Manager) finishOffBoxFailover(repoID, key string, instance *session.Ins
 	return nil
 }
 
-// deliverOffBoxAccountNotice tells the replacement agent what it is continuing. A
-// failed delivery is reported, not retried: the task prompt stays on the row, so
-// `sessions send-prompt` can repeat it.
-func (m *Manager) deliverOffBoxAccountNotice(instance *session.Instance, agent string, res session.OffBoxAccountSwap, reason string) error {
-	notice := offBoxAccountNotice(agent, res.From, res.To, offBoxAccountReason(reason), instance.GetPrompt())
-	status, err := task.WaitForReadyAndSubmitPrompt(context.Background(), instance, notice, nil)
-	if err = handoffDeliveryResultError(status, err); err != nil {
-		return fmt.Errorf("account handoff of %q completed, but the notice for the new account was not delivered (send the task again with `af sessions send-prompt`): %w", instance.Title, err)
+// deliverOffBoxAccountNotice submits the takeover brief the swap committed as
+// the row's durable pending mission (#7793 review). It runs the same lifecycle
+// every handoff mission runs: the ambiguous-attempt marker lands durably before
+// the composer is touched, the runtime verdict is bound to THIS mission, and a
+// delivered verdict retires the obligation. Anything else keeps it pending —
+// positive non-delivery for automatic recovery, an ambiguous verdict for the
+// operator's confirm-or-retry exits. A reconciled swap reaches finishOffBoxNotice
+// with the mission still owed; recovery's replay is the notice the unconfirmed
+// start could not take.
+func (m *Manager) deliverOffBoxAccountNotice(instance *session.Instance, res session.OffBoxAccountSwap, repoID, key string) error {
+	mission := instance.PendingHandoffMission()
+	if mission == "" {
+		return fmt.Errorf("account handoff of %q completed but its takeover mission was not recorded; refusing to deliver an unrecorded notice", instance.Title)
+	}
+	delivery := handoffDelivery{
+		repoID: repoID, key: key, title: instance.Title,
+		target: res.To, mission: mission, instance: instance,
+	}
+	status, serr, beginErr := m.waitAndSubmitHandoffMission(delivery, true)
+	if beginErr != nil {
+		return beginErr
+	}
+	if evidenceErr := instance.RecordPendingHandoffMissionDelivery(mission, status); evidenceErr != nil {
+		return errors.Join(serr, evidenceErr)
+	}
+	if err := handoffDeliveryResultError(status, serr); err != nil {
+		// The text names the obligation that actually remains (#7799). A
+		// recorded not-delivered verdict is the one recovery replays on its
+		// own, so a `send-prompt` here would race that replay and deliver the
+		// brief twice; every other verdict is the operator's confirm-or-retry
+		// decision, worded exactly as the local handoff path words it.
+		if instance.PendingHandoffMissionAutoRetryable() {
+			return fmt.Errorf("account handoff of %q completed, but the takeover brief for the new account was not delivered (%w); it stays the session's pending mission and handoff recovery replays it automatically — `af sessions retry-limit` resends it by hand", instance.Title, err)
+		}
+		return fmt.Errorf("account handoff of %q completed, but could not confirm whether the takeover brief for the new account landed (%w); the exact mission remains pending — inspect the pane, then `af sessions retry-limit` resends it or `af sessions retry-limit --delivered` retires it", instance.Title, err)
+	}
+	if !instance.ClearPendingHandoffMission(mission) {
+		return fmt.Errorf("account handoff of %q delivered, but its pending mission changed before settlement", instance.Title)
 	}
 	return nil
 }

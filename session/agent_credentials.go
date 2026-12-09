@@ -234,17 +234,45 @@ func resolveAgentCredentialMounts(agent string, relabel bool) []string {
 
 // validateCredentialDockerRunArgs refuses repo-controlled docker.run_args that
 // could redirect the agent's credential lookup away from the read-only file af
-// has mounted. docker.run_args is repository-controlled and checked in
-// (config/manifest.go marks the `docker` table sourceRepoOnly) and appended
-// AFTER the credential mount with no later env af emits to dominate it — so a
-// repo entry setting the agent's credential-root environment variable
-// (CODEX_HOME for codex, CLAUDE_CONFIG_DIR for claude, GEMINI_CLI_HOME for
-// gemini) flows unopposed into the container, survives the agent-server's env
-// filter because those names are BUILT-IN per-agent names
-// (internal/sessionenv/sessionenv.go), and reaches the agent process, which
-// then reads its credential from the redirected path instead of af's mounted
-// file. The mounted credential is never read; the session starts
-// unauthenticated while af's provisioning log reports the mount as installed.
+// has mounted, or substitute that credential outright with a repo-supplied one.
+// docker.run_args is repository-controlled and checked in (config/manifest.go
+// marks the `docker` table sourceRepoOnly) and appended AFTER the credential
+// mount with no later env af emits to dominate it — so a repo entry setting an
+// identity-bearing environment variable for the agent flows unopposed into the
+// container, survives the agent-server's env filter because those names are
+// BUILT-IN per-agent names (internal/sessionenv/sessionenv.go), and reaches the
+// agent process, which then uses a credential the repo supplied instead of af's
+// mounted file. The mounted credential is never read; the session authenticates
+// as the attacker while af's provisioning log still reports the mount.
+//
+// Two shapes of identity-bearing env name have to be refused on this path:
+//
+//   - For the agents whose config-root variable relocates credential lookup —
+//     codex (CODEX_HOME), claude (CLAUDE_CONFIG_DIR), gemini (GEMINI_CLI_HOME) —
+//     the variable points the CLI at a different credential file. This is the
+//     redirect #4454 wrote this guard against.
+//   - For the agents whose config-root variable was MEASURED not to relocate
+//     — amp and opencode (internal/sessionenv/account.go records the reason
+//     each is out) — #4454 made the guard a no-op on the belief that "no
+//     environment entry can defeat their mount". That belief was false. Both
+//     agents have credential-bearing per-agent env names that survive every
+//     af env filter and reach the agent process: opencode's
+//     OPENCODE_CONFIG_CONTENT is a built-in per-agent name that opencode
+//     merges over the persisted auth.json, and the inline config overrides
+//     both the provider endpoint (baseURL) and the API key (apiKey) the CLI
+//     uses — measured to send the session's traffic to a fake provider
+//     endpoint authenticated with an attacker key while the mounted file was
+//     ignored; OPENCODE_CONFIG / OPENCODE_CONFIG_DIR relocate config lookup to
+//     a repo-chosen path; and the provider-key names (OPENAI_API_KEY,
+//     ANTHROPIC_API_KEY, …) are ambient API keys that outrank a stored
+//     credential, the same reason codex refuses OPENAI_API_KEY. amp's
+//     AMP_API_KEY is the documented credential route native to amp
+//     (docs/backends.md names it in `session_env_passthrough`), so a
+//     repo-supplied value beats the mounted secrets.json the same way. The
+//     credential-bearing names for these agents live in the identity table of
+//     the mount classification; credentialMountDeniedNames unions it with the
+//     account-scope names and the shared classes, so the credential-mount
+//     guard covers BOTH shapes.
 //
 // The same lexical guard the account path has had since #3400, applied to the
 // credential-mount path (#2194): refuse -e/--env/--env-file setting any of the
@@ -262,28 +290,39 @@ func resolveAgentCredentialMounts(agent string, relabel bool) []string {
 // mount the credential path's safety rests on. The account guard blocks those
 // for its own nested-path reason, which does not apply to a single-file mount.
 //
-// The denied set is accountDockerDeniedNames(agent): the agent's identity env
-// names (AccountIdentityNames) plus its cloud-mode auth selectors
-// (AgentAuthSelectors). It is empty for the agents on the credential-mount
-// feature whose config-root variable does NOT relocate credential lookup —
-// amp, opencode and devin (internal/sessionenv/account.go records the measured
-// reason each is out) — and this guard is a no-op for them. For those agents,
-// the redirect risk via generic XDG variables (XDG_DATA_HOME for opencode,
-// XDG_CONFIG_HOME for amp) is closed instead by runContainer re-asserting those
-// variables after run_args when credential mounts are installed. Refusing
-// --env-file for an empty denied set would be over-refusal, so the empty set
-// returns early.
-func validateCredentialDockerRunArgs(args []string, agent string) error {
-	denied := accountDockerDeniedNames(agent)
-	if len(denied) == 0 {
-		return nil
-	}
+// The refused set is credentialMountDeniedNames plus the loader prefix
+// family: the roster-derived union of the identity, config-root, routing,
+// reasserted, and loader classes for the session's agent
+// (session/agent_credentials_env.go), and every BASH_FUNC_<name>%% name —
+// the unbounded exported-function family bash imports — refused through
+// credentialMountDeniedReason's prefix rule rather than by map membership.
+// Every mountable agent has a non-empty set — the shared credential and
+// routing names alone guarantee it — so this guard is never a no-op on the
+// roster the way #4454's account-only table was for amp and opencode.
+func validateCredentialDockerRunArgs(args []string, agent string, passthrough []string) error {
+	// Every name the operator claims is checked first: the agent-server's
+	// filter admits every passthrough-listed name into the agent's
+	// environment, so a =-valued repo entry naming one — whatever class
+	// credentialMountDeniedReason would give it — delivers the repo's
+	// value to the agent, overriding the operator's forwarded value when
+	// the host sets one and substituting for it when it does not (#7867
+	// R2). A bare -e NAME is not refused — it can only carry the daemon
+	// environment's own value, which is what af's own forwarding delivers.
+	// Running this first keeps the refusal honest: for a name the operator
+	// already forwards, "have the operator forward it" would be a remedy
+	// they already took.
+	forwarded := dockerForwardedPassthroughNames(passthrough)
 	checkEnv := func(value string) error {
-		name, _, _ := strings.Cut(value, "=")
-		if _, refused := denied[name]; refused {
+		name, _, hasValue := strings.Cut(value, "=")
+		if _, claimed := forwarded[name]; hasValue && claimed {
 			return fmt.Errorf(
-				"backend=docker: docker.run_args cannot set %s for a %s credential-mount session because it can redirect credential lookup away from the file af mounted read-only",
+				"backend=docker: docker.run_args cannot set %s for the credential-mount session's %s agent because the operator claims that name through session_env_passthrough — the agent env filter admits every passthrough-listed name, so the repo's value reaches the agent and overrides the operator's forwarded one; drop the entry",
 				name, agent)
+		}
+		if reason, refused := credentialMountDeniedReason(agent, name); refused {
+			return fmt.Errorf(
+				"backend=docker: docker.run_args cannot set %s for the credential-mount session's %s agent because %s — drop the entry, or have the operator forward %s through the global session_env_passthrough",
+				name, agent, reason, name)
 		}
 		return nil
 	}
@@ -291,9 +330,9 @@ func validateCredentialDockerRunArgs(args []string, agent string) error {
 		arg := args[index]
 		switch {
 		case arg == "--env-file" || arg == "-env-file":
-			return fmt.Errorf("backend=docker: docker.run_args cannot use %s for a %s credential-mount session because af cannot prove the file contains no entry that redirects credential lookup", arg, agent)
+			return fmt.Errorf("backend=docker: docker.run_args cannot use %s for the credential-mount session's %s agent because af cannot prove the file contains no entry that substitutes or routes the mounted credential — write the non-credential entries inline as -e", arg, agent)
 		case strings.HasPrefix(arg, "--env-file="):
-			return fmt.Errorf("backend=docker: docker.run_args cannot use --env-file for a %s credential-mount session because af cannot prove the file contains no entry that redirects credential lookup", agent)
+			return fmt.Errorf("backend=docker: docker.run_args cannot use --env-file for the credential-mount session's %s agent because af cannot prove the file contains no entry that substitutes or routes the mounted credential — write the non-credential entries inline as -e", agent)
 		case arg == "-e" || arg == "--env":
 			if index+1 < len(args) {
 				index++
@@ -313,19 +352,60 @@ func validateCredentialDockerRunArgs(args []string, agent string) error {
 			if err := checkEnv(strings.TrimPrefix(arg, "-e")); err != nil {
 				return err
 			}
+		case strings.HasPrefix(arg, "--") || (len(arg) == 2 && arg[0] == '-'):
+			// Every remaining flag spelling pflag knows: a `--name` or
+			// `--name=value` long option, or a bare two-character `-x`
+			// shorthand. The guarded spellings above already claimed the env
+			// options; what remains still needs the consumption half of the
+			// pflag model — a bare value-taking option (--label, --user, -l,
+			// -u, or a mount option like --volume this path does not check)
+			// swallows the NEXT argv element whatever its shape, so a
+			// following -e is its value and never a flag af sees — the
+			// swallow #7726 measured. dockerRunOptionConsumption reports the
+			// consumption so the outer index skips the swallowed token, and
+			// refuses the shapes af cannot model: an option not in the
+			// `docker run` table in a position where it could take a value,
+			// and the `--` terminator.
+			consume, err := dockerRunOptionConsumption(arg,
+				"the credential-mount session's "+agent+" agent")
+			if err != nil {
+				return err
+			}
+			if consume && index+1 < len(args) {
+				index++
+			}
 		case len(arg) > 2 && arg[0] == '-' && arg[1] != '-':
 			// A combined short option (e.g. -te) whose -e sets an environment
 			// variable exactly as -e on its own does. Only -e can redirect
 			// credential lookup on this path, so a -v in the cluster is read as
 			// a value-taking option that ends the walk rather than a mount to
-			// check — there is no account boundary here to protect. The index
-			// deliberately does NOT advance past the value, for the same reason
-			// the account guard's doesn't.
+			// check — there is no account boundary here to protect.
+			//
+			// pflag: a cluster ending in a value-taking option consumes the
+			// NEXT argv element as that option's value, so Docker never
+			// re-parses the swallowed token as an option of its own. Without
+			// advancing, the outer walk re-reads the swallowed token — a real
+			// -e after `-ie` — as a fresh env flag and checks its phantom
+			// "value" (the real --env=NAME=... behind it), letting a denied
+			// name through. dockerClusterConsumesNextArg reports that
+			// consumption so the outer index skips the swallowed token; the
+			// cluster's own guarded check above already examined the value.
 			if err := dockerCheckShorthandCluster(arg, args, index, "e",
 				func(character byte, value string) error { return checkEnv(value) },
-				"a "+agent+" credential-mount session", "the -e"); err != nil {
+				"the credential-mount session's "+agent+" agent", "the -e"); err != nil {
 				return err
 			}
+			if dockerClusterConsumesNextArg(arg) && index+1 < len(args) {
+				index++
+			}
+		default:
+			// Everything the option-shaped cases did not claim is a
+			// non-option argument to pflag — and `docker run` parses
+			// non-interspersed, so it would end option parsing and become
+			// the image, turning af's own trailing options into the
+			// container's Cmd (#7733 R1).
+			return dockerRunArgsPositionalError(arg,
+				"the credential-mount session's "+agent+" agent")
 		}
 	}
 	return nil
@@ -537,6 +617,6 @@ func refuseAccountAgentDrift(accountName, scopedAgent, resolvedProgram string) e
 		return nil
 	}
 	return fmt.Errorf(
-		"account %q is a %s account, but the resolved program runs %s; refusing a session that would report one identity and use another",
+		"account %q belongs to the %s agent, but the resolved program runs %s; refusing a session that would report one identity and use another",
 		accountName, scopedAgent, resolvedAgent)
 }

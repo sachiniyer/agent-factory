@@ -11,35 +11,13 @@ Run `af <command> --help` for the same information at the terminal. For a narrat
 - [`af`](#af) — Agent Factory - Manage multiple AI agents like Claude Code, Aider, Codex, Gemini, and Amp.
 - [`af accounts`](#af-accounts) — Manage per-session agent credential directories
 - [`af accounts add`](#af-accounts-add) — Register a credential directory for an agent account
+- [`af accounts handoff`](#af-accounts-handoff) — Inspect and reset the automatic account-handoff rails
+- [`af accounts handoff reset`](#af-accounts-handoff-reset) — Clear one named automatic handoff record
+- [`af accounts handoff status`](#af-accounts-handoff-status) — Show the automatic account-handoff rails state
 - [`af accounts list`](#af-accounts-list) — List registered agent accounts
 - [`af accounts login`](#af-accounts-login) — Log in to an agent account by running the agent's own login flow
 - [`af agent-server`](#af-agent-server) — Run a headless single-workspace backend (not the web UI — that is 'af daemon')
 - [`af api`](#af-api) — Show the daemon-hosted HTTP/JSON API catalog
-- [`af backlog`](#af-backlog) — Keep an ordered backlog of work items for a project
-- [`af backlog add`](#af-backlog-add) — Add a draft item, or add and update many items from JSON
-- [`af backlog answer`](#af-backlog-answer) — Answer an item's open question
-- [`af backlog archive`](#af-backlog-archive) — Hide a group and its items from the list
-- [`af backlog ask`](#af-backlog-ask) — From an item session, ask the user a question
-- [`af backlog budget`](#af-backlog-budget) — Show or change the global budget
-- [`af backlog delete`](#af-backlog-delete) — Delete a draft that has no runs and no thread
-- [`af backlog done`](#af-backlog-done) — Mark an item done after review, or, from an item session, send it to review
-- [`af backlog draft`](#af-backlog-draft) — Put a queued or in-review item back to draft
-- [`af backlog drop`](#af-backlog-drop) — Mark an item dropped
-- [`af backlog edit`](#af-backlog-edit) — Change an item's title, body, waits-on, program, or sequential flag
-- [`af backlog inbox`](#af-backlog-inbox) — Print the project's open questions, oldest first
-- [`af backlog list`](#af-backlog-list) — Print the backlog in order, as a tree, with each item's state
-- [`af backlog move`](#af-backlog-move) — Reorder an item; its children move with it
-- [`af backlog note`](#af-backlog-note) — Add a note to an item's thread
-- [`af backlog pause`](#af-backlog-pause) — Stop the runner from starting items in a parent
-- [`af backlog queue`](#af-backlog-queue) — Make an item eligible for the runner
-- [`af backlog reopen`](#af-backlog-reopen) — Reopen a done or dropped item as a draft
-- [`af backlog review`](#af-backlog-review) — Send a running item to review
-- [`af backlog run`](#af-backlog-run) — Run one runner pass now
-- [`af backlog runner`](#af-backlog-runner) — Show or change this project's runner
-- [`af backlog show`](#af-backlog-show) — Print one item: body, state and reason, links, runs, and thread
-- [`af backlog start`](#af-backlog-start) — Start an item now
-- [`af backlog unarchive`](#af-backlog-unarchive) — Show an archived group again, still paused
-- [`af backlog unpause`](#af-backlog-unpause) — Let the runner start items in a paused parent
 - [`af bug-report`](#af-bug-report) — Bundle logs, versions, tasks, and redacted state for a bug report
 - [`af completion`](#af-completion) — Generate the autocompletion script for the specified shell
 - [`af completion bash`](#af-completion-bash) — Generate the autocompletion script for bash
@@ -83,9 +61,7 @@ Run `af <command> --help` for the same information at the terminal. For a narrat
 - [`af proposal detach`](#af-proposal-detach) — Remove this session's proposal attachment and cursor
 - [`af proposal list`](#af-proposal-list) — List the project's proposals, newest edit first
 - [`af proposal path`](#af-proposal-path) — Print the absolute folder path of a proposal
-- [`af proposal push-mode`](#af-proposal-push-mode) — Set whether the Proposal tab sends the user's edits to this session by itself
 - [`af proposal remove-doc`](#af-proposal-remove-doc) — Remove a doc from a proposal; it stays in the proposal's history
-- [`af proposal send`](#af-proposal-send) — Send the user's unsent edits to this session now
 - [`af proposal start`](#af-proposal-start) — Create a proposal from templates, attach this session, and print the rules
 - [`af proposal write`](#af-proposal-write) — Replace a doc with stdin and commit it
 - [`af quota`](#af-quota) — Show usage-limit status for each agent CLI
@@ -105,12 +81,13 @@ Run `af <command> --help` for the same information at the terminal. For a narrat
 - [`af sessions restore`](#af-sessions-restore) — Restore an archived, lost, or dead session
 - [`af sessions retry-limit`](#af-sessions-retry-limit) — Retry a usage-limit resume or inspected handoff
 - [`af sessions send-prompt`](#af-sessions-send-prompt) — Send a prompt to a session (or broadcast to all with --all)
-- [`af sessions tab-create`](#af-sessions-tab-create) — Spawn a shell, process, web, or VS Code tab in a session
+- [`af sessions set-conversation`](#af-sessions-set-conversation) — Record a session's provider conversation id
+- [`af sessions tab-create`](#af-sessions-tab-create) — Spawn a shell, process, web, VS Code, or docs tab in a session
 - [`af sessions tab-delete`](#af-sessions-tab-delete) — Delete a single tab from a session
 - [`af sessions tab-rename`](#af-sessions-tab-rename) — Rename a tab of a session
 - [`af sessions tab-reorder`](#af-sessions-tab-reorder) — Move a tab within a session's tab order
 - [`af sessions tabs`](#af-sessions-tabs) — Manage a session's tabs (create/delete/rename/reorder)
-- [`af sessions tabs create`](#af-sessions-tabs-create) — Spawn a shell, process, web, or VS Code tab in a session
+- [`af sessions tabs create`](#af-sessions-tabs-create) — Spawn a shell, process, web, VS Code, or docs tab in a session
 - [`af sessions tabs delete`](#af-sessions-tabs-delete) — Delete a single tab from a session
 - [`af sessions tabs rename`](#af-sessions-tabs-rename) — Rename a tab of a session
 - [`af sessions tabs reorder`](#af-sessions-tabs-reorder) — Move a tab within a session's tab order
@@ -157,7 +134,6 @@ af [flags]
 - [`af accounts`](#af-accounts) — Manage per-session agent credential directories
 - [`af agent-server`](#af-agent-server) — Run a headless single-workspace backend (not the web UI — that is 'af daemon')
 - [`af api`](#af-api) — Show the daemon-hosted HTTP/JSON API catalog
-- [`af backlog`](#af-backlog) — Keep an ordered backlog of work items for a project
 - [`af bug-report`](#af-bug-report) — Bundle logs, versions, tasks, and redacted state for a bug report
 - [`af completion`](#af-completion) — Generate the autocompletion script for the specified shell
 - [`af config`](#af-config) — Read global or project-effective config and write global config
@@ -237,9 +213,10 @@ to while every visible signal reported the selected account.
 
 Account-scoped sessions need tmux 3.2 or newer and run on the local backend, the docker backend, or an ssh
 session placed on a host in the global host list (--host <name>). On a listed host
-af syncs the session's account — only its credential files — into that session's
-own directory on the host, never the remote user's global agent config, writes
-refreshes back, and removes it when the session is killed or archived. A default
+af syncs the session's account — its credential files, plus any files the
+operator lists in `sandbox_agent_config` — into that session's own directory on
+the host, never the remote user's global agent config, writes refreshes back,
+and removes it when the session is killed or archived. A default
 account (default_accounts) is applied the same way; on a target that is not a listed
 host it is not applied, and the session runs on the host's own credentials. An
 explicit --account on such a target is refused, naming the remedy. af refuses rather
@@ -251,7 +228,8 @@ sandbox and hook targets cannot be listed, so they refuse an explicit account. d
 bind-MOUNTS the directory, so account writes land in your real account. An account is a writable agent home, so the agent writes refreshed authentication back into it. For sandbox and hook, af cannot establish that those writes come back, so a rotated token can be lost. If your provider rotates refresh tokens, losing it also invalidates the copy on this machine — so a feature meant to NARROW where an identity is used could break it.
 
 By default af never switches accounts on its own. With limit_auto_resume enabled,
-an explicit limit_account_candidates list may opt an unpinned local session into
+an explicit limit_account_candidates list may opt an unpinned local or eligible
+listed-host SSH/sandbox session into
 switching after a usage limit. af skips registered candidates with a current
 limit observation, says which identity changed in the session, and waits normally
 when none is usable. Docker account-scoped creates remain supported, but
@@ -266,6 +244,7 @@ af accounts
 **Subcommands**
 
 - [`af accounts add`](#af-accounts-add) — Register a credential directory for an agent account
+- [`af accounts handoff`](#af-accounts-handoff) — Inspect and reset the automatic account-handoff rails
 - [`af accounts list`](#af-accounts-list) — List registered agent accounts
 - [`af accounts login`](#af-accounts-login) — Log in to an agent account by running the agent's own login flow
 
@@ -291,6 +270,101 @@ settings may be seeded; notices explaining them are printed to stderr.
 
 ```
 af accounts add <agent> <name> [flags]
+```
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--json` |  | Output the {data,error} JSON envelope |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af accounts handoff
+
+Inspect and reset the automatic account-handoff rails
+
+Inspect and reset the durable rails the automatic account handoff keeps.
+
+status shows the resolved mode, whether the daemon's engine is observing, the
+recorded halt, refusal backoffs, and the recent-move ledger the switch-loop
+rail and move credits count. reset clears the ONE record you name — halt,
+backoff, or moves — and nothing else, so clearing a halt can never silently
+take the loop history or a held report with it.
+
+The rails live in the daemon host's af home; both verbs go through the daemon
+API. With --daemon-url (or AF_DAEMON_URL) they act on the targeted daemon.
+
+```
+af accounts handoff
+```
+
+**Subcommands**
+
+- [`af accounts handoff reset`](#af-accounts-handoff-reset) — Clear one named automatic handoff record
+- [`af accounts handoff status`](#af-accounts-handoff-status) — Show the automatic account-handoff rails state
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af accounts handoff reset
+
+Clear one named automatic handoff record
+
+Clear one durable rail record, and only the one named:
+
+  af accounts handoff reset halt                    clear the recorded mover halt
+  af accounts handoff reset backoff [--session K]   clear refusal backoffs
+  af accounts handoff reset moves   [--session K]   clear recent-move entries
+
+--session scopes backoff and moves to one stable session key (see
+`af accounts handoff status`); halt is mover-level and takes none.
+A reset that matches nothing reports so — it is not an error. The change lands
+through the daemon, on the daemon the command targets.
+
+```
+af accounts handoff reset <halt|backoff|moves> [flags]
+```
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--json` |  | Output the {data,error} JSON envelope |
+| `--session` | `string` | Scope backoff/moves to one stable session key |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af accounts handoff status
+
+Show the automatic account-handoff rails state
+
+Show the durable rails the automatic account handoff keeps:
+
+the resolved account_handoff.mode (absent table ≡ off ≡ no machinery), whether
+the daemon's engine is observing, the recorded mover halt, refusal backoffs,
+and the recent-move ledger — the records the switch-loop rail (max_moves inside
+max_moves_window) and the anti-pile-on move credits count.
+
+The records are keyed by stable session identity, never by title; a live
+session's title is attached only as a label.
+
+```
+af accounts handoff status [flags]
 ```
 
 **Flags**
@@ -445,11 +519,13 @@ af agent-server [flags]
 | `--adopt-worktree` | `string` | Bind this existing linked worktree instead of creating one (set by the provisioning daemon when it reattaches an archived workspace) |
 | `--branch` | `string` | Exact git branch for the workspace's worktree (default: derived from branch_prefix and the title) |
 | `--listen` | `string` | HTTP TCP bind address (host:port); :0 lets the kernel pick a free port (default `127.0.0.1:0`) |
+| `--no-tmux-config` |  | Run every tmux invocation with -f /dev/null so the image's /etc/tmux.conf or a ~/.tmux.conf cannot pick programs or write session environment between af's env pins and the agent's exec |
 | `--policy-file` | `string` | Operator policy file written by the provisioning daemon; when set, this server reads no config from the host's af home |
 | `--program` | `string` | Agent program to run (default: the configured default_program) |
 | `--program-resolved` |  | Treat --program as an already-resolved runtime command |
 | `--repo` | `string` | Repository path the workspace runs against (default: current directory) |
 | `--session-env` | `stringSlice` | Additional exact environment variable name an agent may inherit (repeatable) |
+| `--session-env-empty` | `stringSlice` | Environment variable name the pane's exec shim re-asserts defined immediately before the agent execs — defined-and-empty, or a resolved platform trust path for SSL_CERT_FILE/SSL_CERT_DIR (#7889) (repeatable; set by the provisioning daemon's credential-mount env pins) |
 | `--title` | `string` | Session title for the workspace (required) |
 
 **Global flags**
@@ -489,605 +565,6 @@ af api [flags]
 | Flag | Type | Description |
 |------|------|-------------|
 | `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
-| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
-
-## af backlog
-
-Keep an ordered backlog of work items for a project
-
-The backlog is one project's work items in a strict order. Items can have children and can wait on other items. New items are drafts; queue an item to make it eligible for the runner, and mark it done after review.
-
-Item ids are accepted as 12 or B-12. Commands follow the shared project contract: --repo names a project, otherwise the current directory's project is used.
-
-```
-af backlog
-```
-
-**Subcommands**
-
-- [`af backlog add`](#af-backlog-add) — Add a draft item, or add and update many items from JSON
-- [`af backlog answer`](#af-backlog-answer) — Answer an item's open question
-- [`af backlog archive`](#af-backlog-archive) — Hide a group and its items from the list
-- [`af backlog ask`](#af-backlog-ask) — From an item session, ask the user a question
-- [`af backlog budget`](#af-backlog-budget) — Show or change the global budget
-- [`af backlog delete`](#af-backlog-delete) — Delete a draft that has no runs and no thread
-- [`af backlog done`](#af-backlog-done) — Mark an item done after review, or, from an item session, send it to review
-- [`af backlog draft`](#af-backlog-draft) — Put a queued or in-review item back to draft
-- [`af backlog drop`](#af-backlog-drop) — Mark an item dropped
-- [`af backlog edit`](#af-backlog-edit) — Change an item's title, body, waits-on, program, or sequential flag
-- [`af backlog inbox`](#af-backlog-inbox) — Print the project's open questions, oldest first
-- [`af backlog list`](#af-backlog-list) — Print the backlog in order, as a tree, with each item's state
-- [`af backlog move`](#af-backlog-move) — Reorder an item; its children move with it
-- [`af backlog note`](#af-backlog-note) — Add a note to an item's thread
-- [`af backlog pause`](#af-backlog-pause) — Stop the runner from starting items in a parent
-- [`af backlog queue`](#af-backlog-queue) — Make an item eligible for the runner
-- [`af backlog reopen`](#af-backlog-reopen) — Reopen a done or dropped item as a draft
-- [`af backlog review`](#af-backlog-review) — Send a running item to review
-- [`af backlog run`](#af-backlog-run) — Run one runner pass now
-- [`af backlog runner`](#af-backlog-runner) — Show or change this project's runner
-- [`af backlog show`](#af-backlog-show) — Print one item: body, state and reason, links, runs, and thread
-- [`af backlog start`](#af-backlog-start) — Start an item now
-- [`af backlog unarchive`](#af-backlog-unarchive) — Show an archived group again, still paused
-- [`af backlog unpause`](#af-backlog-unpause) — Let the runner start items in a paused parent
-
-**Flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload; a text tree for list) |
-| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
-
-**Global flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
-| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
-
-## af backlog add
-
-Add a draft item, or add and update many items from JSON
-
-Add one draft item, at the bottom of its parent by default. With --file, add or update many items at once from JSON: {"proposal": "<slug>", "items": [{"key", "title", "body", "parent", "waits_on", "program", "sequential"}]}. key is local to the file; parent and waits_on take a key or an item id. With proposal set, an item with the same proposal and key as an existing one is updated, not added again. The batch is all or nothing and prints each key's id.
-
-```
-af backlog add <title> | add --file <path or -> [flags]
-```
-
-**Flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--after` | `string` | Place the item below this sibling `id` |
-| `--before` | `string` | Place the item above this sibling `id` |
-| `--body` | `string` | Item body in markdown; - reads stdin |
-| `--file` | `string` | Add or update many items from this JSON `file`; - reads stdin |
-| `--parent` | `string` | Add the item as a child of this `id` |
-| `--program` | `string` | Program to run the item with (default: the project's default) |
-| `--waits-on` | `string` | Comma-separated item `ids` this item waits on |
-
-**Global flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
-| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload; a text tree for list) |
-| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
-| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
-
-## af backlog answer
-
-Answer an item's open question
-
-Answer the item's oldest open question, or the one --question names. af adds the answer to the thread and sends it to the item's session, restoring the session first if it is archived, and waiting while a client is attached to it. If the session is gone, the answer stays in the thread.
-
-```
-af backlog answer <id> [--question <n>] <text> [flags]
-```
-
-**Flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--question` | `int` | The `id` of the question to answer, from "af backlog show"; default the oldest open one (default `0`) |
-
-**Global flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
-| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload; a text tree for list) |
-| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
-| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
-
-## af backlog archive
-
-Hide a group and its items from the list
-
-Archive a top-level parent: it and its items are hidden from "af backlog list" unless --archived, and it is paused. Refused while an item in it is running, has an open question, or has an answer on its way.
-
-```
-af backlog archive <id>
-```
-
-**Global flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
-| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload; a text tree for list) |
-| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
-| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
-
-## af backlog ask
-
-From an item session, ask the user a question
-
-Run from inside an item session: add a question to the item's thread and set the session's attention to it. The item shows Needs you until the user answers; the answer arrives in this session. Stop working after you ask.
-
---handoff-file stores notes for a later run of the item (at most 8 KB) with the question, read from a file or from stdin with -. The user sees them in "af backlog inbox".
-
-```
-af backlog ask --self <text> [--handoff-file <path|->] [flags]
-```
-
-**Flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--handoff-file` | `string` | A `path` to notes for a later run of the item, or - for stdin (at most 8 KB) |
-| `--self` |  | Ask on the item of the session this runs in |
-
-**Global flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
-| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload; a text tree for list) |
-| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
-| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
-
-## af backlog budget
-
-Show or change the global budget
-
-The budget is the share of your Claude plan the backlog may use, in each plan window (5-hour and weekly), for all projects. With no flags, print it with each window's plan %, the backlog's part of it, the reset time and the age of the newest reading. --share sets the backlog's % of each window (default 50). --stop-at sets the plan % at which the runner stops (default 90). --max-per-run sets the % of the 5-hour window one run may use (default 10). --usd-limit sets a dollar limit at API prices for accounts with no plan readings; 0 turns it off.
-
-```
-af backlog budget [--share <pct>] [--stop-at <pct>] [--max-per-run <pct>] [--usd-limit <usd>] [flags]
-```
-
-**Flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--max-per-run` | `string` | Percent of the 5-hour window one run may use (0-100; default 10) |
-| `--share` | `string` | Percent of each plan window the backlog may use (0-100; default 50) |
-| `--stop-at` | `string` | Plan percent, from any use, at which the runner stops (0-100; default 90) |
-| `--usd-limit` | `string` | Dollar limit at API prices for accounts with no plan readings; 0 turns it off |
-
-**Global flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
-| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload; a text tree for list) |
-| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
-| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
-
-## af backlog delete
-
-Delete a draft that has no runs and no thread
-
-Delete a draft item that has no runs, no thread, and no children. To remove any other item, drop it.
-
-```
-af backlog delete <id>
-```
-
-**Global flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
-| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload; a text tree for list) |
-| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
-| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
-
-## af backlog done
-
-Mark an item done after review, or, from an item session, send it to review
-
-With an id, mark the item done. Items that wait on it can then start. Open questions on it close; its session stays.
-
-With --self, run from inside an item session: the agent's work is finished and the item goes to review for the user. --pr stores the pull request link.
-
-```
-af backlog done <id> | done --self [--pr <url>] [flags]
-```
-
-**Flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--pr` | `string` | With --self, the `url` of the pull request for the work |
-| `--self` |  | From inside an item session: the work is finished; send the item to review |
-
-**Global flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
-| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload; a text tree for list) |
-| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
-| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
-
-## af backlog draft
-
-Put a queued or in-review item back to draft
-
-Set the item's status to draft, so the runner does not start it. For a done or dropped item, use reopen.
-
-```
-af backlog draft <id>
-```
-
-**Global flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
-| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload; a text tree for list) |
-| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
-| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
-
-## af backlog drop
-
-Mark an item dropped
-
-Mark the item dropped. On a parent, drop its open children. Its session stays.
-
-```
-af backlog drop <id>
-```
-
-**Global flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
-| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload; a text tree for list) |
-| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
-| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
-
-## af backlog edit
-
-Change an item's title, body, waits-on, program, or sequential flag
-
-Change the fields you pass. --body - reads the body from stdin. --waits-on replaces the list; pass "" to clear it. --sequential=true makes a parent run its children in order.
-
-```
-af backlog edit <id> [flags]
-```
-
-**Flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--body` | `string` | New body in markdown; - reads stdin |
-| `--program` | `string` | Program to run the item with; "" uses the project's default |
-| `--sequential` |  | Run this parent's children in order |
-| `--title` | `string` | New title |
-| `--waits-on` | `string` | Comma-separated item `ids` this item waits on; "" clears |
-
-**Global flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
-| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload; a text tree for list) |
-| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
-| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
-
-## af backlog inbox
-
-Print the project's open questions, oldest first
-
-Print every open question on every item of the project, oldest first, with the agent's handoff notes when it left any. Items in archived groups are left out. Answer with "af backlog answer <id> <text>". With --json, print the questions as JSON in the {data,error} envelope.
-
-```
-af backlog inbox
-```
-
-**Global flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
-| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload; a text tree for list) |
-| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
-| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
-
-## af backlog list
-
-Print the backlog in order, as a tree, with each item's state
-
-Print the backlog in order, children under their parent, with each item's state and reason. Done and dropped items are hidden unless --all; archived groups and their items are hidden unless --archived. With --json, print the items as JSON in the {data,error} envelope.
-
-```
-af backlog list [flags]
-```
-
-**Flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--all` |  | Include done and dropped items |
-| `--archived` |  | Include archived groups and their items |
-| `--state` | `string` | Only items in this `state` (draft, queued, waiting, starting, working, stopped, in_review, needs_you, done, dropped) |
-
-**Global flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
-| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload; a text tree for list) |
-| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
-| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
-
-## af backlog move
-
-Reorder an item; its children move with it
-
-Move an item and its subtree with exactly one of --before, --after, --top, --bottom or --into. --top and --bottom keep it under its current parent; to take it out of a parent, use --after <parent>.
-
-```
-af backlog move <id> [flags]
-```
-
-**Flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--after` | `string` | Place the item below this `id` |
-| `--before` | `string` | Place the item above this `id` |
-| `--bottom` |  | Place the item last under its parent |
-| `--into` | `string` | Make the item the last child of this parent `id` |
-| `--top` |  | Place the item first under its parent |
-
-**Global flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
-| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload; a text tree for list) |
-| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
-| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
-
-## af backlog note
-
-Add a note to an item's thread
-
-Add a note to the item's thread. A note is not delivered to the item's session. With --self, the item is the one of the session this runs in.
-
-```
-af backlog note <id> <text> | note --self <text> [flags]
-```
-
-**Flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--self` |  | Note on the item of the session this runs in |
-
-**Global flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
-| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload; a text tree for list) |
-| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
-| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
-
-## af backlog pause
-
-Stop the runner from starting items in a parent
-
-Pause a parent: the runner and "af backlog run" skip its queued items, and the items under it. Running items go on. "af backlog start" still starts an item by hand.
-
-```
-af backlog pause <id>
-```
-
-**Global flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
-| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload; a text tree for list) |
-| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
-| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
-
-## af backlog queue
-
-Make an item eligible for the runner
-
-Set the item's status to queued. On a parent, queue its draft children.
-
-```
-af backlog queue <id>
-```
-
-**Global flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
-| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload; a text tree for list) |
-| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
-| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
-
-## af backlog reopen
-
-Reopen a done or dropped item as a draft
-
-Set a done or dropped item's status back to draft. On a parent, reopen its done and dropped children.
-
-```
-af backlog reopen <id>
-```
-
-**Global flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
-| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload; a text tree for list) |
-| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
-| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
-
-## af backlog review
-
-Send a running item to review
-
-Set a running item's status to review, for you to check and mark done.
-
-```
-af backlog review <id>
-```
-
-**Global flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
-| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload; a text tree for list) |
-| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
-| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
-
-## af backlog run
-
-Run one runner pass now
-
-Start up to N queued items now (default 1), top first, in the project's free slots. It ignores the runner switch and the budget, so an af cron task can drive the runner with it. Prints the ids it started, and why when it started none.
-
-```
-af backlog run [--count N] [flags]
-```
-
-**Flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--count` | `int` | How many items to start at most (default `1`) |
-
-**Global flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
-| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload; a text tree for list) |
-| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
-| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
-
-## af backlog runner
-
-Show or change this project's runner
-
-With no arguments, print the runner's state and reason, its slots, and the budget. on and off switch the runner for this project; it is off by default. --max-running sets how many items run at once (1-8). --on-done sets what happens to an item's session when it is done: keep it or archive it.
-
-```
-af backlog runner [on | off] [--max-running N] [--on-done keep|archive] [flags]
-```
-
-**Flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--max-running` | `int` | How many items may run at once (1-8) (default `1`) |
-| `--on-done` | `string` | What happens to an item's session when it is done: keep or archive (default `keep`) |
-
-**Global flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
-| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload; a text tree for list) |
-| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
-| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
-
-## af backlog show
-
-Print one item: body, state and reason, links, runs, and thread
-
-```
-af backlog show <id>
-```
-
-**Global flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
-| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload; a text tree for list) |
-| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
-| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
-
-## af backlog start
-
-Start an item now
-
-Start the item now, ignoring the runner switch and the budget. An item with a live session gets "continue" in that session; any other item gets a new session on a new branch from the default branch. The command returns at once; the run shows starting until the session exists.
-
-```
-af backlog start <id>
-```
-
-**Global flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
-| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload; a text tree for list) |
-| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
-| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
-
-## af backlog unarchive
-
-Show an archived group again, still paused
-
-Unarchive a group. It comes back paused; unpause it to let the runner start its items.
-
-```
-af backlog unarchive <id>
-```
-
-**Global flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
-| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload; a text tree for list) |
-| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
-| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
-
-## af backlog unpause
-
-Let the runner start items in a paused parent
-
-Unpause a parent, so the runner can start its queued items again. An archived group must be unarchived first.
-
-```
-af backlog unpause <id>
-```
-
-**Global flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
-| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload; a text tree for list) |
-| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af bug-report
@@ -1377,8 +854,21 @@ Print the effective value of one config key (e.g. default_program,
 auto_update, update_channel). By default the current repository's legacy,
 checked-in, and personal layers participate; outside git, the command falls back
 to global defaults. Run "af config list" to see every key. Scalar values print
-bare; composite values (program_overrides, root_agents, limit_patterns, keys)
-print as JSON.
+bare; comma-list leaves (network.cors_allowed_origins, network.allowed_hosts,
+limit_account_candidates, account_handoff.exclude_sessions) print comma-joined
+in the form "af config set" accepts back; other composite values
+(program_overrides, root_agents, limit_patterns, keys) print as JSON. A comma-list
+leaf whose value the comma form cannot represent without loss — an element
+containing a comma, surrounding whitespace, or a control character, or an element
+the per-key leaf validator rejects (e.g. account_handoff.exclude_sessions titles
+containing brackets or quotes) — prints JSON instead. The restore path depends
+on the key:
+account_handoff.exclude_sessions has a whole-table setter ('af config set
+account_handoff {"exclude_sessions":["..."]}'); the other comma-list leaves
+(network.cors_allowed_origins, network.allowed_hosts, limit_account_candidates)
+have no whole-table setter, so a value their leaf setter rejects must be
+corrected by editing config.toml directly — there is no 'af config set' form
+that restores it.
 
 Use --repo <repository-path> to inspect another project. The path is a selector
 only; this command does not register a project or write identity state.
@@ -1476,16 +966,23 @@ converted to config.toml on the way in, exactly as any af start would convert it
 
 Running it twice is safe: the second run finds nothing to migrate.
 
-Two things it will not do:
+root_agents is migrated entry by entry, not as one key. Every entry whose
+path is already a registered project moves into that project's personal
+[root_agent]: the leaves the effective profile needs (an empty entry means
+enabled, plus an optional program) are written when the project's own profile
+does not already produce the identical result, and the legacy entry is
+dropped. The resolved profile is compared before and after, so a project that
+was enabled stays enabled and one that was disabled stays disabled. Entries
+for paths that are not registered projects are reported and left exactly
+where they are — registering a project is durable state this file's migration
+does not get to invent — and so is any entry that cannot be proven safe to
+move, with the cause named beside it.
+
+One thing it will not do:
 
   A key written in BOTH spellings with different values is refused, naming the
   key. af has a documented winner at load time — the grouped value — but no
   migration should make that tie-break permanent on your behalf.
-
-  root_agents is reported and left exactly where it is. Its successor is a
-  registered project's personal [root_agent], so migrating it would mean
-  registering projects for you: durable state outside this file. The keys that
-  can move still move.
 
 Local-only: it rewrites the file on the machine it runs on, so
 --daemon-url/AF_DAEMON_URL is refused rather than ignored. Run it on the daemon
@@ -1521,8 +1018,11 @@ written, so set can never leave a config that fails to load.
 
 Settable keys:
   default_program            agent enum (claude, codex, aider, gemini, amp, opencode, devin)
+  appearance                 light | dark | system  (TUI appearance; applies on next TUI launch)
   program_overrides          compact JSON object of agent-to-command entries
   program_overrides.<agent>  full command string for an agent
+  default_accounts           compact JSON object of agent-to-account entries
+  default_accounts.<agent>   registered account name a new session for that agent runs as
   session_env_passthrough    compact JSON array of exact environment variable names
   sandbox_agent_config       compact JSON array of agent:file entries (claude:settings.json, claude:CLAUDE.md, claude:.claude.json, codex:config.toml, codex:AGENTS.md) placed in a sandbox session's account scope
   root_agents                compact JSON object keyed by repository path
@@ -1563,16 +1063,27 @@ Settable keys:
   log_max_backups            non-negative integer
   branch_prefix              string
   on_archive_command         shell command run before a local worktree moves into the archive, or "" to disable
+  move_cmd                   script run on the daemon host when moving a live session to a
+                             sandbox, or "" for none (global-only)
   worktree_root              subdirectory | sibling
   projects_root              absolute path on the daemon host where af projects add <git-url> clones (default <af home>/projects)
   detach_keys                string (e.g. ctrl-w)
   update_channel             stable | preview
+  upgrade_clear_unverifiable_artifacts  true | false  (let an upgrade set aside a staged binary
+                             whose owning agent-factory home af cannot read; default false)
   vscode_server_binary       path to the binary a VS Code tab runs, or "" to detect one on PATH
   limit_auto_resume          true | false
   limit_account_candidates   comma-separated registered account names, or "" to disable account switching
   limit_retry_interval       Go duration (e.g. 30m), or "" to never retry
   limit_patterns             compact JSON object of agent-to-regex entries
   limit_patterns.<agent>     usage-limit banner regex for an agent
+  account_handoff            compact JSON object of automatic account-handoff settings (shadow mode active; mode = "live" is rejected)
+  account_handoff.<leaf>     one leaf: mode, include_pinned, target_order, confirm_wall, wall_percent, move_idle_at_percent,
+                             prefer_below_percent, probe_ttl, default_login, require_carry, exclude_sessions, max_moves,
+                             max_moves_window, refused_backoff, on_failure, report_to
+  account_handoff.exclude_sessions  comma-separated session titles to exclude from automatic handoff, or "" to clear —
+                             the whole list is replaced; elements cannot contain commas, brackets, or quotes (use the
+                             whole-table JSON form for titles containing those characters)
   global_agent_skills        true | false
   docker.mount_agent_credentials  true | false  (let a docker session mount the operator's credential for that session's own agent, read-only)
   ssh.host_key_verification  strict | accept-new | insecure  (how the ssh backend verifies a remote host key; strict is the default)
@@ -1581,13 +1092,17 @@ Settable keys:
                              name tailscale serve forwards, or "" for none — the whole list is replaced. localhost,
                              loopback IPs and the listener's own address always work; any other Host is refused.
   sandbox.ssh                the ssh command the sandbox backend runs to reach the sandbox host (global-only: af runs it on the daemon host)
+  sandbox.binary             daemon-local path to the af binary the sandbox/ssh backends stream to
+                             remote hosts, or "" to use the daemon's own binary or a release
+                             download (global-only)
   sandbox.push_credentials   true | false  (let sessions on the sandbox.ssh target push and run gh as you; global-only)
   hosts                      compact JSON object of host name to {host,user,port,identity_file,workspace_root,host_key_verification,use_ssh_config,push_credentials} (global-only)
   default_host               name of the listed host used when a session does not pick one (global-only)
 
-Legacy CLI aliases listen_addr, preview_listen_addr, require_token,
-require_loopback_token, allow_unauthenticated_network, cors_allowed_origins,
-allowed_hosts, docker_mount_agent_credentials, ssh_host_key_verification, and sandbox_ssh
+Legacy CLI aliases listen_addr, preview_listen_addr, editor_origin_ports,
+require_token, require_loopback_token, allow_unauthenticated_network,
+cors_allowed_origins, allowed_hosts, docker_mount_agent_credentials,
+ssh_host_key_verification, sandbox_ssh, and sandbox_binary
 remain accepted and edit the same canonical grouped values.
 
 Structured values must be shell-quoted so the JSON remains one argument. A write
@@ -1599,7 +1114,7 @@ With --project <id-or-path> the value is written to a registered project's
 machine-local config instead of the global file, as a personal override that
 beats the checked-in in-repo value on this machine and is never committed. Only
 the preference keys the manifest admits per project are accepted there
-(default_program, program_overrides, program_overrides.<agent>, default_accounts, default_accounts.<agent>, root_agent, root_agent.enabled, root_agent.program, branch_prefix, on_archive_command, limit_account_candidates); a global-only key
+(default_program, program_overrides, program_overrides.<agent>, default_accounts, default_accounts.<agent>, root_agent, root_agent.enabled, root_agent.program, branch_prefix, on_archive_command, limit_account_candidates, account_handoff, account_handoff.<leaf>); a global-only key
 is rejected with the location it actually belongs to. One caveat: a
 per-project branch_prefix is accepted and stored but ignored for now — the
 global prefix applies to every project until #4539 lands the real feature.
@@ -1659,9 +1174,10 @@ still a present, winning override.
 With --project, unset targets a project's machine-local config (a prj_ id from
 'af projects list', or a path inside a registered repository). Without
 --project, it clears one migrated global setting — a network.* key
-(listen_addr, preview_listen_addr, require_token, require_loopback_token,
-cors_allowed_origins, allowed_hosts) or a backend key (docker.mount_agent_credentials,
-ssh.host_key_verification, sandbox.ssh). Their legacy flat CLI names are
+(listen_addr, preview_listen_addr, editor_origin_ports, require_token,
+require_loopback_token, allow_unauthenticated_network, cors_allowed_origins,
+allowed_hosts) or a backend key (docker.mount_agent_credentials,
+ssh.host_key_verification, sandbox.ssh, sandbox.binary). Their legacy flat CLI names are
 accepted aliases. Global unset removes both on-disk spellings together, so a
 conflicting legacy value cannot silently reappear. Every path edits only the
 target setting, preserves unknown keys and comments, and is a clean no-op when
@@ -2188,7 +1704,9 @@ Drop a host from the list
 
 Remove <name> from the saved hosts. Sessions already running on it keep
 running: each one carries its own connection settings, so a tunnel re-dial or a
-daemon restart does not need the entry; only new sessions can no longer pick it. A host that is the default is
+daemon restart does not need the entry; new sessions can no longer pick it, and
+a live session's account handoff or limit failover is refused until the entry
+is restored. A host that is the default is
 refused unless you pass --clear-default.
 
 ```
@@ -2495,9 +2013,7 @@ af proposal
 - [`af proposal detach`](#af-proposal-detach) — Remove this session's proposal attachment and cursor
 - [`af proposal list`](#af-proposal-list) — List the project's proposals, newest edit first
 - [`af proposal path`](#af-proposal-path) — Print the absolute folder path of a proposal
-- [`af proposal push-mode`](#af-proposal-push-mode) — Set whether the Proposal tab sends the user's edits to this session by itself
 - [`af proposal remove-doc`](#af-proposal-remove-doc) — Remove a doc from a proposal; it stays in the proposal's history
-- [`af proposal send`](#af-proposal-send) — Send the user's unsent edits to this session now
 - [`af proposal start`](#af-proposal-start) — Create a proposal from templates, attach this session, and print the rules
 - [`af proposal write`](#af-proposal-write) — Replace a doc with stdin and commit it
 
@@ -2691,62 +2207,12 @@ af proposal path <slug>
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
-## af proposal push-mode
-
-Set whether the Proposal tab sends the user's edits to this session by itself
-
-Set the push mode of this session's Proposal tab. In auto mode, af sends the user's edits to the agent as a prompt 10 s after the last save, when the agent is idle. In manual mode, af sends them only on "af proposal send" or the tab's Send now button. Prints the push status.
-
-```
-af proposal push-mode auto|manual [flags]
-```
-
-**Flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--session` | `string` | Act for the session with this `title` instead of the calling session |
-
-**Global flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
-| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
-| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
-| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
-
 ## af proposal remove-doc
 
 Remove a doc from a proposal; it stays in the proposal's history
 
 ```
 af proposal remove-doc <slug> <doc> [flags]
-```
-
-**Flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--session` | `string` | Act for the session with this `title` instead of the calling session |
-
-**Global flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
-| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
-| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
-| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
-
-## af proposal send
-
-Send the user's unsent edits to this session now
-
-Send this session the edits to its proposal that it has not seen, as one prompt, the same as the Proposal tab's Send now button. When the agent is busy, af sends them when it is next idle. Prints the push status.
-
-```
-af proposal send [flags]
 ```
 
 **Flags**
@@ -2830,6 +2296,12 @@ Two different things, kept apart on purpose:
   OBSERVED  what af has seen in its OWN sessions — a session parked at a usage
             wall, and the reset time recorded with it. Real signal even where the
             provider exposes nothing.
+
+With [account_handoff] mode enabled (or a state file its machinery left), a
+second section lists each registered account's recorded usage windows —
+evidence af read out of the account's own rollout files, still never a
+provider claim — and a mover: line reports the configured mode plus any halt
+the engine recorded.
 
 Read-only: it reads session records and starts nothing. With --daemon-url (or
 AF_DAEMON_URL) the report comes from the targeted daemon's host — the daemon
@@ -2916,7 +2388,8 @@ af sessions
 - [`af sessions restore`](#af-sessions-restore) — Restore an archived, lost, or dead session
 - [`af sessions retry-limit`](#af-sessions-retry-limit) — Retry a usage-limit resume or inspected handoff
 - [`af sessions send-prompt`](#af-sessions-send-prompt) — Send a prompt to a session (or broadcast to all with --all)
-- [`af sessions tab-create`](#af-sessions-tab-create) — Spawn a shell, process, web, or VS Code tab in a session
+- [`af sessions set-conversation`](#af-sessions-set-conversation) — Record a session's provider conversation id
+- [`af sessions tab-create`](#af-sessions-tab-create) — Spawn a shell, process, web, VS Code, or docs tab in a session
 - [`af sessions tab-delete`](#af-sessions-tab-delete) — Delete a single tab from a session
 - [`af sessions tab-rename`](#af-sessions-tab-rename) — Rename a tab of a session
 - [`af sessions tab-reorder`](#af-sessions-tab-reorder) — Move a tab within a session's tab order
@@ -2947,7 +2420,8 @@ and move its owned git worktree to the global archive directory
 (<AGENT_FACTORY_HOME>/archived/<repoID>/<title>/), preserving the branch and any
 uncommitted changes. The session is not deleted — it becomes a quiescent
 "archived" row that survives restarts and can be brought back later with
-'af sessions restore <title>'.
+'af sessions restore <title>'. Shell and process tabs are not restored —
+restore brings back the agent tab and any web or VS Code tabs.
 
 Archive is refused while any enabled task targets the session. The error names
 every blocking task; disable or retarget them, then archive again. Agent Factory
@@ -2965,7 +2439,9 @@ workspace stays on its host, owned by the archived row, and the output names whe
 hook sessions always push. Restoring a session archived without a push
 reattaches that workspace — the tree, index and ignored files come back exactly as
 archived and the agent resumes its conversation; nothing is cloned, pushed or
-re-hooked. If the host proves the workspace gone, restore re-provisions onto the
+re-hooked. A session run under a synced account starts a fresh conversation
+on that restore instead, since that account directory is removed on archive.
+If the host proves the workspace gone, restore re-provisions onto the
 recorded branch or fails. In-place (--here) sessions cannot be archived because af does not own
 their worktree. Local archives print the relocated worktree path on success.
 
@@ -3067,9 +2543,9 @@ preconditions against the project's config and answers one of three things:
 unchecked backend as available is a promise nobody verified.
 
 "default" is the backend a create with no --backend resolves to here. It is
-EMPTY when the project's 'backend' config key names something unrecognized —
-such a create fails rather than quietly running local, and "default_reason"
-names the offending value.
+EMPTY when the project's 'backend' config key names something unrecognized, or
+its effective configuration cannot be resolved — such a create fails rather
+than quietly running local, and "default_reason" names the cause.
 
 The reasons are the same text a create prints when it refuses, because both come
 from the same precondition checks.
@@ -3151,7 +2627,10 @@ name can exist in several repos. The title resolves inside the repo given by
 
 With no repo context, a title held by exactly one session still resolves; one
 held by sessions in several projects is ambiguous and reports an error naming
-those projects instead of guessing between them.
+those projects instead of guessing between them. A title no project holds
+reports that no project holds it, with the ways to scope the lookup. A miss
+inside a project names that project, and whether --repo or the current
+directory chose it.
 
 ```
 af sessions get <title>
@@ -3203,6 +2682,13 @@ the transcript into the new account's home and resumes it. If that copy cannot b
 made, the new account starts a fresh conversation, and its brief says why. An
 off-box (listed-host sandbox) account swap cannot reach the previous account's
 transcript and always starts a fresh conversation with a notice saying why.
+
+The output's conversation object reports the same outcome to the caller:
+carried=true when the transcript was copied and resumed, or carried=false
+with carry_failure naming why the replacement starts fresh — a copy that
+could not be made, a sandbox store af cannot reach, or a different program
+that cannot read its predecessor's transcript. A completed handoff's ledger
+entry keeps the same answer under 'af sessions get'.
 
 This is the answer to an agent that has stopped and cannot continue — most often
 one blocked at its provider's usage limit, where the alternative is waiting for
@@ -3291,7 +2777,7 @@ List sessions in the current project
 
 List sessions in the current project.
 
-Scope follows the shared project-context contract: --repo names a project, otherwise the current directory's project is used, and --all spans every project. Run from outside a git repository with no --repo, there is no project context and every project's sessions are listed. Lifecycle, age, and limit filters compose and are applied by the daemon before transfer. With no filter flags, the complete list and its existing order are unchanged.
+Scope follows the shared project-context contract: --repo names a project, otherwise the current directory's project is used, and --all spans every project. Run from outside a git repository with no --repo, there is no project context and every project's sessions are listed — one stderr line says so, so an empty list cannot be misread as an empty fleet. An empty list scoped by the current directory likewise prints one stderr line naming that project. Under --json neither line is printed. Lifecycle, age, and limit filters compose and are applied by the daemon before transfer. With no filter flags, the complete list and its existing order are unchanged.
 
 Every row names its own integers. liveness_name is the one --status matches, and it round-trips exactly; status_name only names the legacy status integer and is not a filter value. tabs[].kind_name uses the tab_kinds[].kind words.
 
@@ -3306,7 +2792,7 @@ af sessions list [flags]
 | `--all` |  | List sessions across every project instead of only the current one |
 | `--limit` | `int` | Return at most N sessions after filtering (must be greater than 0 when set; omitted is unbounded) (default `0`) |
 | `--live` |  | Exclude archived sessions |
-| `--max-age` | `duration` | Only list sessions created within this duration (for example 24h) (default `0s`) |
+| `--max-age` | `duration` | Only list sessions created within this duration (for example 24h or 7d) (default `0s`) |
 | `--status` | `stringArray` | Filter by lifecycle status; repeat for more than one (running, ready, lost, dead, archived, limit-reached). Matches each row's liveness_name; status_name names the legacy status integer and is not a filter value |
 
 **Global flags**
@@ -3418,7 +2904,7 @@ af sessions prune --older-than <duration> [--repo <path> | --all] [--apply [--ye
 |------|------|-------------|
 | `--all` |  | Span every project instead of only the current/--repo one |
 | `--apply` |  | Delete the archived worktrees the dry run lists (the branch is kept; the row stays as a pruned tombstone) |
-| `--older-than` | `string` | Report sessions archived longer than this duration ago (required, for example 720h for thirty days) |
+| `--older-than` | `string` | Report sessions archived longer than this duration ago (required, for example 30d or 720h for thirty days) |
 | `--yes` |  | With --apply: skip the confirmation prompt (required when stdin is not a terminal) |
 
 **Global flags**
@@ -3502,6 +2988,24 @@ mission a second time.
 The command fails when neither recovery obligation exists. Use 'af sessions
 list' to find sessions carrying the [limit] badge; the TUI and web expose
 Retry handoff and Mark delivered for an unconfirmed handoff.
+
+A startup-unknown agent handoff parked at its limit is not resent: the daemon
+queues the mission into the session's stored prompt for the next limit resume.
+That committed transfer exits 0 with a "note" field naming how the send
+happens — the scheduled retry when limit_auto_resume is on, or an explicit
+'c'/'retry-limit' when it is off (the default). The TUI offers the same verb
+as "Queue for limit resume" and the web as the Queue for limit resume button.
+
+The output's conversation object says whether the agent serving the session
+afterwards can read its previous conversation: carried=true when the retry
+resumed it (the committed account swap's carry, the recorded conversation id,
+or a worktree-scoped resume), or carried=false with carry_failure naming why
+it starts fresh — including a retry that had no recorded conversation id to
+resume and came up clean rather than guessing at the account's latest. For a
+sandbox session the answer is whatever the sandbox's own recovery reported:
+carried=true only when the in-place relaunch it performed resumed this
+session's own conversation, and carry_failure otherwise — a re-provision, a
+fresh start, or an older sandbox build that sent no report.
 
 Example:
   af sessions retry-limit fix-auth
@@ -3587,9 +3091,62 @@ af sessions send-prompt <title> <prompt> [flags]
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
+## af sessions set-conversation
+
+Record a session's provider conversation id
+
+Record a provider conversation id on a session's Agent tab — the repair for
+a conversation af never captured, or captured stale before the store had a
+capture arm on it (#6769).
+
+The daemon refuses unless the session's own conversation store proves the id
+belongs to it: today that means a Codex rollout-…-<uuid>.jsonl whose
+session_meta launches in the session's working directory and is not a
+sub-agent thread. A remote session, a non-Codex agent, a malformed or absent
+rollout, and a session mid-operation all refuse with the reason.
+
+The running pane is not touched: the recorded id only matters the next time af
+builds a resume command (respawn, restore, handoff). The recorded id stands
+while the pane stays on the thread it was on when you set it, and it outranks
+the other threads already in the session's worktree.
+
+Once the pane moves to another thread, the id no longer names the thread you
+were last in. af records the thread the pane moved to (#7120); if it could not
+see the move, the next restore or handoff starts a fresh conversation rather
+than resume the id (#7122). A move is a new thread (/new, or the first prompt
+of a fresh Codex, which is on no thread until then) or an older thread the
+pane resumes. A pane af starts after you set the id, or one af finds behind
+the session's name that it did not start, was on no thread when you set it,
+so any thread it opens or writes to is a move, even the one the old pane was
+on; what the old pane wrote before af replaced it is judged as before
+(#7129). If af could not read which thread the pane was on as you set
+the id, the thread it is on the first time af can read it stands in for
+that: af follows only a move off it, and any other thread written to since
+you set the id then counts as a move. A restore keeps the id over that
+thread only if the thread already existed when you set the id. Until af has
+read the pane, an older thread it resumes does not count as a move. So set
+the id after a fresh pane's first prompt, not before. Re-running with the
+same id renews the repair as of now.
+
+Example:
+  af sessions set-conversation fix-auth 0195f8e2-7c3a-7b1d-9e4f-2a6c8d0b1e2f
+
+```
+af sessions set-conversation <title> <id>
+```
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
 ## af sessions tab-create
 
-Spawn a shell, process, web, or VS Code tab in a session
+Spawn a shell, process, web, VS Code, or docs tab in a session
 
 Create a new tab in an existing session.
 
@@ -3621,7 +3178,7 @@ preview works even when the web UI is viewed remotely (Tailscale/SSH); an extern
 URL is iframed directly (best-effort — many sites block embedding). The web tab
 renders as an iframe in the web UI and as a placeholder in the TUI.
 
-Docs tab (--kind docs --proposal <slug>): the web UI's editor for a proposal of
+Proposal tab (--kind docs --proposal <slug>): the web UI's editor for a proposal of
 the session's project (see af proposal). It has no process. The TUI shows a
 placeholder, because the editor is web only. af proposal start and attach create
 this tab for you.
@@ -3630,7 +3187,7 @@ The tab persists and reconnects across a daemon/af restart like every other
 tab — for a process tab "reconnect" means reattach-only, never re-running the
 command (see above).
 
---name sets a process, web, VS Code, or docs tab's name — the handle every other tab
+--name sets a process, web, VS Code, or Proposal tab's name — the handle every other tab
 verb addresses it by. A shell tab does not accept --name: its canonical name is
 "shell" (auto-suffixed on collision), while the TUI renders the
 presentation-only label "Terminal". Other names are sanitized before use:
@@ -3723,11 +3280,11 @@ Rename a tab of a session
 Rename an existing tab — the fix for a name you have to live with all day,
 typically one an agent picked when it created the tab.
 
-Only web, process and VS Code tabs can be renamed: those are the tabs that
-display their name. The agent tab always shows "Agent" and shell tabs always show
-"Terminal" on every surface, so renaming one would change the handle you address
-it by without changing anything you can see — confusing rather than useful, so it
-is refused.
+Only web, process, VS Code and docs tabs can be renamed: those are the tabs
+that display their name. The agent tab always shows "Agent" and shell tabs always
+show "Terminal" on every surface, so renaming one would change the handle you
+address it by without changing anything you can see — confusing rather than
+useful, so it is refused.
 
 --new-name follows the same rules as tab-create's --name: characters outside
 [A-Za-z0-9_-] become "-", and the name is made unique within the session
@@ -3820,7 +3377,7 @@ af sessions tabs
 
 **Subcommands**
 
-- [`af sessions tabs create`](#af-sessions-tabs-create) — Spawn a shell, process, web, or VS Code tab in a session
+- [`af sessions tabs create`](#af-sessions-tabs-create) — Spawn a shell, process, web, VS Code, or docs tab in a session
 - [`af sessions tabs delete`](#af-sessions-tabs-delete) — Delete a single tab from a session
 - [`af sessions tabs rename`](#af-sessions-tabs-rename) — Rename a tab of a session
 - [`af sessions tabs reorder`](#af-sessions-tabs-reorder) — Move a tab within a session's tab order
@@ -3836,7 +3393,7 @@ af sessions tabs
 
 ## af sessions tabs create
 
-Spawn a shell, process, web, or VS Code tab in a session
+Spawn a shell, process, web, VS Code, or docs tab in a session
 
 Alias for "sessions tab-create". See "af sessions tab-create --help" for details.
 

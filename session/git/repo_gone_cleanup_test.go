@@ -327,8 +327,12 @@ func TestCleanupClaimedRepoGone_RemovesRetainedArchiveTreesBeforePrimary(t *test
 	if err != nil {
 		t.Fatalf("inspect retained archive tree: %v", err)
 	}
+	pin, err := inspectRelocationPathPin(retained)
+	if err != nil {
+		t.Fatalf("pin retained archive tree: %v", err)
+	}
 	gw.RestoreArchiveReport(ArchiveReport{RetainedTrees: []ArchiveRetainedTree{
-		newArchiveRetainedTree(retained, identity, []ArchiveSkippedEntry{
+		newArchiveRetainedTree(retained, identity, pin, []ArchiveSkippedEntry{
 			newArchiveSkippedEntry("private-work.txt", ArchiveSkipPermissionDenied),
 		}),
 	}})
@@ -963,5 +967,115 @@ func TestCleanupClaimedRepoGone_DoesNotReapThroughReplaceablePath(t *testing.T) 
 	_, _ = gw.CleanupClaimedRepoGone(claim)
 	if reapedReplacement {
 		t.Fatal("repo-gone cleanup reaped processes through a pathname after its claimed directory was replaced")
+	}
+}
+
+// TestCleanupClaimedRepoGone_FinalizingBranchHasDeadline pins the fix for the
+// finalizing branch of cleanupClaimedRepoGone: removeFinalizingRepoGoneRoot
+// issues raw unbounded syscalls (open/fstatat/fgetxattr/getdents/renameat2/
+// unlinkat) plus a synchronous durable checkpoint write, and a stalled
+// NFS/FUSE mount blocks each one indefinitely. The finalizing branch must run
+// inside the same deadline-bound worker contract as the descriptor walk below,
+// so the kill goroutine returns at the deadline and leaves a late-result channel
+// for ghost cleanup to reconcile — instead of holding killsInFlight and the
+// per-session op lock forever (#1917 wedge shape).
+func TestCleanupClaimedRepoGone_FinalizingBranchHasDeadline(t *testing.T) {
+	gw, claim, worktree := repoGoneCleanupClaim(t)
+	if err := os.Remove(filepath.Join(worktree, "work.txt")); err != nil {
+		t.Fatalf("empty root before finalization checkpoint: %v", err)
+	}
+	finalizing, err := NewGitWorktreeFromStorage(
+		gw.GetRepoPath(), worktree, "repo-gone", "af/repo-gone", "", false, true,
+	)
+	if err != nil {
+		t.Fatalf("restore finalizing worktree: %v", err)
+	}
+	if err := finalizing.RestoreRelocationRecovery(RelocationRecovery{
+		State: RelocationRecoveryCleanupFinalizing, IdentityKnown: true,
+		Device: claim.identity.device, Inode: claim.identity.inode, FileType: claim.identity.fileType,
+		CleanupGeneration: claim.cleanupGeneration,
+	}); err != nil {
+		t.Fatalf("restore finalizing recovery: %v", err)
+	}
+	if err := finalizing.ValidateRelocationCleanupAdmission(); err != nil {
+		t.Fatalf("durable finalization should admit: %v", err)
+	}
+	finalizingClaim, err := finalizing.ClaimRelocationSource()
+	if err != nil {
+		t.Fatalf("claim finalization retry: %v", err)
+	}
+
+	previousDeadline := repoGoneCleanupDeadline
+	previousBeforeClaim := removeTreeBeforeEntryClaim
+	// Buffered: an unbuffered send that nobody receives would hang the test to
+	// the package timeout instead of failing it (#7997 review).
+	fire := make(chan time.Time, 1)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	repoGoneCleanupDeadline = func() (<-chan time.Time, func()) { return fire, func() {} }
+	removeTreeBeforeEntryClaim = func(directory *os.File, path string) error {
+		if path == filepath.Dir(worktree) {
+			close(started)
+			<-release
+			return nil
+		}
+		return previousBeforeClaim(directory, path)
+	}
+	t.Cleanup(func() {
+		repoGoneCleanupDeadline = previousDeadline
+		removeTreeBeforeEntryClaim = previousBeforeClaim
+	})
+
+	type result struct {
+		state CleanupState
+		err   error
+		late  <-chan error
+	}
+	done := make(chan result, 1)
+	go func() {
+		state, err, late := finalizing.CleanupClaimedRepoGoneWithLateResult(finalizingClaim)
+		done <- result{state: state, err: err, late: late}
+	}()
+	awaitOrDump(t, started, "the finalizing worker to park inside the stalled seam")
+
+	fire <- time.Now()
+	var observed result
+	select {
+	case observed = <-done:
+	case <-time.After(deadlineObservationBudget):
+		close(release)
+		t.Fatalf("finalizing cleanup did not return at its deadline")
+	}
+	if observed.state != CleanupStateUnknown || !errors.Is(observed.err, context.DeadlineExceeded) {
+		close(release)
+		t.Fatalf("finalizing cleanup did not return at its deadline: state=%v err=%v", observed.state, observed.err)
+	}
+	if observed.late == nil {
+		close(release)
+		t.Fatal("finalizing cleanup deadline must hand back its late result for reconciliation")
+	}
+	recovery, retained := finalizing.GetRelocationRecovery()
+	// A deadline on a finalizing claim leaves cleanup_finalizing, never a
+	// demoted cleanup_stalled: the root's later absence must still settle.
+	if !retained || recovery.State != RelocationRecoveryCleanupFinalizing || !recovery.IdentityKnown {
+		close(release)
+		t.Fatalf("deadline must retain the identity-qualified finalizing claim; retained=%v recovery=%+v", retained, recovery)
+	}
+
+	close(release)
+	// The deadline released ownership before the worker reached the checkpoint,
+	// so the late result is the checkpoint refusal — the durable finalizing
+	// record remains the retry handle.
+	var lateErr error
+	select {
+	case lateErr = <-observed.late:
+	case <-time.After(deadlineObservationBudget):
+		t.Fatal("the abandoned finalizing worker never reported its late result")
+	}
+	if lateErr == nil {
+		t.Fatal("late finalizing cleanup should report the checkpoint refusal after the deadline released ownership")
+	}
+	if recovery, retained := finalizing.GetRelocationRecovery(); !retained || recovery.State != RelocationRecoveryCleanupFinalizing {
+		t.Fatalf("late finalizing failure dropped the durable finalizing record; retained=%v recovery=%+v", retained, recovery)
 	}
 }

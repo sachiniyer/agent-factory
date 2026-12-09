@@ -61,18 +61,6 @@ var goSurfaces = map[string][]string{
 // check, so this registry cannot silently fall behind the code.
 var auditedRequests = map[string]reflect.Type{
 	"StartProposalRequest":          reflect.TypeOf(daemon.StartProposalRequest{}),
-	"GetBacklogRequest":             reflect.TypeOf(daemon.GetBacklogRequest{}),
-	"AddBacklogItemsRequest":        reflect.TypeOf(daemon.AddBacklogItemsRequest{}),
-	"UpdateBacklogItemRequest":      reflect.TypeOf(daemon.UpdateBacklogItemRequest{}),
-	"MoveBacklogItemRequest":        reflect.TypeOf(daemon.MoveBacklogItemRequest{}),
-	"SetBacklogItemStatusRequest":   reflect.TypeOf(daemon.SetBacklogItemStatusRequest{}),
-	"DeleteBacklogItemRequest":      reflect.TypeOf(daemon.DeleteBacklogItemRequest{}),
-	"PostBacklogMessageRequest":     reflect.TypeOf(daemon.PostBacklogMessageRequest{}),
-	"SetBacklogSettingsRequest":     reflect.TypeOf(daemon.SetBacklogSettingsRequest{}),
-	"GetBudgetRequest":              reflect.TypeOf(daemon.GetBudgetRequest{}),
-	"SetBudgetRequest":              reflect.TypeOf(daemon.SetBudgetRequest{}),
-	"StartBacklogItemRequest":       reflect.TypeOf(daemon.StartBacklogItemRequest{}),
-	"RunBacklogRequest":             reflect.TypeOf(daemon.RunBacklogRequest{}),
 	"AttachProposalRequest":         reflect.TypeOf(daemon.AttachProposalRequest{}),
 	"DetachProposalRequest":         reflect.TypeOf(daemon.DetachProposalRequest{}),
 	"ListProposalsRequest":          reflect.TypeOf(daemon.ListProposalsRequest{}),
@@ -84,9 +72,6 @@ var auditedRequests = map[string]reflect.Type{
 	"ReadProposalDocRequest":        reflect.TypeOf(daemon.ReadProposalDocRequest{}),
 	"WriteProposalDocRequest":       reflect.TypeOf(daemon.WriteProposalDocRequest{}),
 	"SaveProposalDocRequest":        reflect.TypeOf(daemon.SaveProposalDocRequest{}),
-	"SetProposalPushModeRequest":    reflect.TypeOf(daemon.SetProposalPushModeRequest{}),
-	"HoldProposalPushRequest":       reflect.TypeOf(daemon.HoldProposalPushRequest{}),
-	"SendProposalChangesRequest":    reflect.TypeOf(daemon.SendProposalChangesRequest{}),
 	"AccountLoginRequest":           reflect.TypeOf(daemon.AccountLoginRequest{}),
 	"ListAccountsRequest":           reflect.TypeOf(daemon.ListAccountsRequest{}),
 	"RegisterAccountRequest":        reflect.TypeOf(daemon.RegisterAccountRequest{}),
@@ -102,7 +87,9 @@ var auditedRequests = map[string]reflect.Type{
 	"DeliverPromptRequest":          reflect.TypeOf(daemon.DeliverPromptRequest{}),
 	"ExplainConfigRequest":          reflect.TypeOf(daemon.ExplainConfigRequest{}),
 	"GetConfigRequest":              reflect.TypeOf(daemon.GetConfigRequest{}),
+	"HandoffResetRequest":           reflect.TypeOf(daemon.HandoffResetRequest{}),
 	"HandoffSessionRequest":         reflect.TypeOf(daemon.HandoffSessionRequest{}),
+	"HandoffStatusRequest":          reflect.TypeOf(daemon.HandoffStatusRequest{}),
 	"KillSessionRequest":            reflect.TypeOf(daemon.KillSessionRequest{}),
 	"ListBackendsRequest":           reflect.TypeOf(daemon.ListBackendsRequest{}),
 	"ListProgramsRequest":           reflect.TypeOf(daemon.ListProgramsRequest{}),
@@ -132,6 +119,7 @@ var auditedRequests = map[string]reflect.Type{
 	"RebindProjectRequest":          reflect.TypeOf(daemon.RebindProjectRequest{}),
 	"SetProjectColorRequest":        reflect.TypeOf(daemon.SetProjectColorRequest{}),
 	"SetAttentionRequest":           reflect.TypeOf(daemon.SetAttentionRequest{}),
+	"SetConversationRequest":        reflect.TypeOf(daemon.SetConversationRequest{}),
 }
 
 // minGoLiterals guards against a vacuous pass: if the surfaces are refactored to

@@ -26,9 +26,8 @@ import (
 // for the test's duration.
 func pinDaemonDraining(t *testing.T, draining bool) {
 	t.Helper()
-	orig := daemonDrainingFn
-	daemonDrainingFn = func() bool { return draining }
-	t.Cleanup(func() { daemonDrainingFn = orig })
+	orig := setDaemonDraining(func() bool { return draining })
+	t.Cleanup(func() { setDaemonDraining(orig) })
 }
 
 func seedCronTask(t *testing.T, id, repoPath string) {
@@ -94,6 +93,7 @@ func TestTaskFireMarkerRoundTrip(t *testing.T) {
 
 	noteTaskFireTitle("a1b2c3d4", "nightly-2")
 	noteTaskFireInstance("a1b2c3d4", "inst-xyz")
+	noteTaskFireWorktree("a1b2c3d4", "/home/u/.agent-factory/worktrees/repo/nightly-2")
 
 	fire, pending, err = ensureTaskFireMarker("a1b2c3d4")
 	if err != nil {
@@ -102,7 +102,7 @@ func TestTaskFireMarkerRoundTrip(t *testing.T) {
 	if !pending {
 		t.Fatal("second ensure must report the existing marker as pending")
 	}
-	if fire.Title != "nightly-2" || fire.InstanceID != "inst-xyz" {
+	if fire.Title != "nightly-2" || fire.InstanceID != "inst-xyz" || fire.WorktreePath != "/home/u/.agent-factory/worktrees/repo/nightly-2" {
 		t.Fatalf("binds did not persist: %+v", fire)
 	}
 
@@ -371,8 +371,10 @@ func TestRunTask_ReplayDoesNotAdoptAnInterruptedRow(t *testing.T) {
 		Status:             session.Ready,
 		Liveness:           session.LiveReady,
 		TaskRunInterrupted: true,
-		CreatedAt:          intendedAt.Add(2 * time.Second),
-		UpdatedAt:          intendedAt.Add(2 * time.Second),
+		// A respawn ended it: only that proves the prompted process gone (#7518).
+		TaskRunInterruptedByRespawn: true,
+		CreatedAt:                   intendedAt.Add(2 * time.Second),
+		UpdatedAt:                   intendedAt.Add(2 * time.Second),
 	}); err != nil {
 		t.Fatalf("seed session row: %v", err)
 	}

@@ -171,7 +171,6 @@ var keyDiff = map[string]func(a, b *config.Config) bool{
 	},
 	"limit_retry_interval":           func(a, b *config.Config) bool { return a.LimitRetryInterval != b.LimitRetryInterval },
 	"limit_patterns":                 func(a, b *config.Config) bool { return !reflect.DeepEqual(a.LimitPatterns, b.LimitPatterns) },
-	"backlog":                        func(a, b *config.Config) bool { return !reflect.DeepEqual(a.Backlog, b.Backlog) },
 	"global_agent_skills":            func(a, b *config.Config) bool { return a.GlobalAgentSkills != b.GlobalAgentSkills },
 	"docker.mount_agent_credentials": func(a, b *config.Config) bool { return a.DockerMountAgentCredentials != b.DockerMountAgentCredentials },
 	"ssh.host_key_verification":      func(a, b *config.Config) bool { return a.SSHHostKeyVerification != b.SSHHostKeyVerification },
@@ -201,6 +200,14 @@ var keyDiff = map[string]func(a, b *config.Config) bool{
 	// with nothing to restart (config/effect.go classifies it EffectAppliedLive).
 	"upgrade_clear_unverifiable_artifacts": func(a, b *config.Config) bool {
 		return a.UpgradeClearUnverifiableArtifacts != b.UpgradeClearUnverifiableArtifacts
+	},
+	// The account-handoff engine (#6776) reads the table live (#7044): the
+	// accountHandoffDiscovery call at the end of ApplyConfig recomputes the
+	// off↔shadow gate from the config this apply just swapped in, and every
+	// engine pass re-resolves each session's config against m.Config(), so a
+	// changed value is applied, not pending.
+	"account_handoff": func(a, b *config.Config) bool {
+		return !reflect.DeepEqual(a.AccountHandoff, b.AccountHandoff)
 	},
 	// EffectNextDaemonStart keys — read once at startup.
 	"root_agents":   func(a, b *config.Config) bool { return !reflect.DeepEqual(a.RootAgents, b.RootAgents) },
@@ -549,6 +556,11 @@ func (m *Manager) ApplyConfig() (ApplyConfigResult, error) {
 			result.Warnings = append(result.Warnings, notice)
 		}
 	}
+
+	// Account-handoff discovery (#6817): a project-level [account_handoff]
+	// opt-in is picked up HERE — on config apply — or at daemon start, never
+	// on a ticker. Runs after the swap so ResolveConfig… sees the new global.
+	accountHandoffDiscovery(m)
 
 	return result, nil
 }

@@ -371,17 +371,40 @@ func (m *home) interactivePollPauseCmd() tea.Cmd {
 
 // enforceInteractiveInvariant drops back to nav mode whenever interactive mode's
 // premise breaks: the mode means "keystrokes forward into the FOCUSED pane's live
-// attachment", so a closed/hidden pane, focus moved off the pane, or a missing
-// attachment each end it. Every keystroke and every sync tick funnels through
+// attachment", so a closed/hidden pane, focus moved off the pane, a missing
+// attachment, or a shell tab with a stamped exit each end it. A dead shell's
+// tmux session is gone outright — there is no held pane, so the missing-
+// attachment check alone never says so; the stamped Exit is the readable
+// signal, landing via the async probe pass or the roster reconcile a poll or
+// two after the death is provable (#7944). Every keystroke and every sync
+// tick funnels through
 // this, so the stale-mode window is at most one tick. Idempotent.
 func (m *home) enforceInteractiveInvariant() {
 	if !m.interactive {
 		return
 	}
 	p := m.focusedOpenPane()
-	if p == nil || m.liveTerms[p.ID()] == nil {
+	if p == nil || m.liveTerms[p.ID()] == nil || tabExited(p.Instance(), p.Tab()) {
 		m.setInteractive(false)
 	}
+}
+
+// tabExited reports whether the SHELL tab at idx already carries a recorded
+// exit — the stamp the async probe pass or the roster reconcile wrote —
+// without probing tmux. Callers running per-keystroke pay only a lock; a
+// provable death that has not been stamped yet is interactiveTabGuard's
+// read, not this one (#7944). Only the shell kind ends interactive mode: a
+// dead process tab's pane still exists, so interactive there stays exactly
+// as on master.
+func tabExited(inst *session.Instance, idx int) bool {
+	if inst == nil {
+		return false
+	}
+	tabs := inst.GetTabs()
+	if idx < 0 || idx >= len(tabs) {
+		return false
+	}
+	return tabs[idx].Kind == session.TabKindShell && tabs[idx].Exit != nil
 }
 
 // setInteractive flips interactive mode (#1089, RFC §2.3) and keeps every
@@ -444,17 +467,17 @@ func (m *home) liveBindCandidate(p *store.OpenPane) (key string, addr apiclient.
 
 // liveSessionName resolves an (instance, tab) to the name a live attachment would
 // stream, or "" when embedding is not possible: not-started/transitional/dead/
-// lost instances, tabs with no stream, and remote workspaces that have no daemon
-// stream (the remote hook backend, which attaches through its terminal_cmd). It
-// doubles as the eligibility predicate the Enter path uses to choose in-pane
-// interactive vs full-screen attach.
+// lost instances, in-flight ops, and tabs with no stream. It doubles as the
+// eligibility predicate the Enter path uses to choose in-pane interactive vs
+// full-screen attach.
 //
 // Two shapes qualify. A local-worktree tab streams under its tmux session name.
-// A sandbox tab (ssh/sandbox/docker, #5571 W4.8) has no local tmux session, so
-// its bind identity is the tab's stable id: the daemon already serves its PTY
+// An off-box tab (ssh/sandbox/docker/hook, #5571 W4.8) has no local tmux session,
+// so its bind identity is the tab's stable id: the daemon already serves its PTY
 // over the same WS by that id (W4.4), with the grid repaint, cursor and size
 // from W4.2, so the pane streams exactly like a local one instead of polling
-// Preview.
+// Preview. The hook backend ("remote") shares that agent-server WS stream plane
+// since #1592 Phase 4 PR7 deleted its standalone terminal_cmd attach machinery.
 func liveSessionName(inst *session.Instance, tab int) string {
 	if inst == nil || !inst.Started() {
 		return ""

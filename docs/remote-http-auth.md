@@ -38,7 +38,7 @@ pick the first one unless you have a specific reason not to.
 
 ---
 
-## Option 1 — SSH (recommended)
+## Option 1: SSH (recommended)
 
 SSH already solves "authenticated, encrypted access to a remote machine" with
 keys you already manage. Lean on it instead of minting a new credential.
@@ -74,14 +74,14 @@ ssh -N -L 8443:127.0.0.1:8443 you@workstation
 ```
 
 Now a client on your laptop can talk to `http://127.0.0.1:8443` (see
-[Option 2](#option-2-direct-tcp-token) for the flags). The token still applies,
+[Option 2](#option-2-direct-tcp-and-token) for the flags). The token still applies,
 and the encrypted SSH channel carries the traffic — so even though af itself
 speaks plain HTTP, nothing rides the wire in the clear, and the port is never
 reachable from the network.
 
 ---
 
-## Option 2 — Direct TCP + token
+## Option 2: Direct TCP and token
 
 Enable this when SSH isn't an option — most importantly, to serve the browser
 web client. It opens a **plain-HTTP** TCP listener on the daemon, gated by an
@@ -563,8 +563,8 @@ With `--daemon-url`, `AF_DAEMON_URL` or a saved target (`af target set`), every 
 
 | Verbs | With a remote target |
 |---|---|
-| `af` (the TUI), `sessions`, `tasks`, `projects`, `proposal`, `quota`, `daemon status`, global `config set` / `config unset` | **Follow the target.** They read and write that daemon over its API and never fall back to this machine. `af daemon status` reports the target's health route (version, phase, boot id), not this machine's sockets or autostart unit. |
-| `token show` / `token rotate`, `daemon restart` / `install` / `uninstall` / `adopt`, `doctor`, `reset`, `config get` / `list` / `validate` / `migrate`, `config set` / `unset --project`, `accounts`, `hosts` | **Refuse**, naming the daemon they declined to act on, because they read or change a file, process or unit that exists only on the machine they run on and no daemon API stands in for it. Run them on the daemon host (for example over ssh). |
+| `af` (the TUI), `sessions`, `tasks`, `projects`, `proposal`, `quota`, `accounts handoff`, `daemon status`, global `config set` / `config unset` | **Follow the target.** They read and write that daemon over its API and never fall back to this machine. `af daemon status` reports the target's health route (version, phase, boot id), not this machine's sockets or autostart unit. |
+| `token show` / `token rotate`, `daemon restart` / `install` / `uninstall` / `adopt`, `doctor`, `reset`, `config get` / `list` / `validate` / `migrate`, `config set` / `unset --project`, `accounts add` / `accounts list` / `accounts login`, `hosts` | **Refuse**, naming the daemon they declined to act on, because they read or change a file, process or unit that exists only on the machine they run on and no daemon API stands in for it. Run them on the daemon host (for example over ssh). |
 | `target`, `upgrade`, `bug-report`, `version`, `keys`, `debug`, `api`, `sessions whoami` | **Act on this client** by design: its binary, its saved target, its terminal or tmux pane, or this build's static catalogs. |
 
 A skew error against a remote daemon names that daemon and a remedy you can run from the client: `the daemon at http://box:8443 is out of date … ssh box 'af upgrade && af daemon restart'`. A new verb has to pick one of the three: `commands/targetclass_test.go` fails the build for a verb with no class.

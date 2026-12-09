@@ -461,9 +461,30 @@ func TestArchiveSessionRejectsStartupUnknown(t *testing.T) {
 	assert.NotEqual(t, session.Archived, inst.GetStatus())
 }
 
+// A row fenced by an off-box swap's in-flight record has known exits, and the
+// archive refusal names exactly those (#7799): a daemon restart reconciles the
+// recorded swap, or `af sessions kill` removes the row — no other verb exists
+// until #7797 is decided. The generic "explicitly remove it" wording is for
+// startup-unknown rows nothing can reconcile.
+func TestArchiveSessionNamesTheSwapFenceExits(t *testing.T) {
+	manager, repoID, repoPath := newStatusTestManager(t)
+	inst, srcPath := registerArchivable(t, manager, repoID, repoPath, "swapping")
+	inst.SetOffBoxSwapInFlightForTest(&session.InFlightOffBoxSwapData{SwapID: "swap-1", From: "work", To: "alt"})
+
+	_, _, err := manager.ArchiveSession(ArchiveSessionRequest{Title: "swapping", RepoID: repoID})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "daemon restart", "the automatic exit is named")
+	assert.Contains(t, err.Error(), "af sessions kill", "and the row removal that always works")
+	assert.Contains(t, err.Error(), "#7797")
+	assert.NotContains(t, err.Error(), "explicitly remove", "no refusal-shaped wording where kill is the exit")
+	assert.True(t, exists(srcPath), "archive moved a worktree whose swap verdict is unknown")
+	assert.NotEqual(t, session.Archived, inst.GetStatus())
+}
+
 // TestArchiveSession_MoveFailureMarksLost: when the worktree move fails, the
-// instance is marked Lost (not Archived) with started still true, so the
-// Lost-restore loop re-spawns the agent in place — and the worktree is left
+// instance is marked Lost (not Archived) with started still true, so it stays
+// restorable in place — fenced off the automatic loop since #7752, so an
+// explicit restore or archive retry moves it on — and the worktree is left
 // untouched at its original location.
 func TestArchiveSession_MoveFailureMarksLost(t *testing.T) {
 	manager, repoID, repoPath := newStatusTestManager(t)
@@ -482,7 +503,7 @@ func TestArchiveSession_MoveFailureMarksLost(t *testing.T) {
 	require.Error(t, err, "a failed move must surface an error")
 
 	assert.Equal(t, session.Lost, inst.GetStatus(), "a failed archive marks the session Lost for self-heal")
-	assert.True(t, inst.Started(), "started stays true so the Lost-restore loop re-spawns the agent")
+	assert.True(t, inst.Started(), "started stays true so the row stays restorable in place")
 	assert.True(t, exists(srcPath), "the worktree must remain at its original path on a failed archive")
 	assert.Equal(t, session.Lost, persistedStatus(t, repoID, "worker"))
 }

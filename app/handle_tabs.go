@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -59,6 +60,37 @@ func tabPickerRefusal(selected *session.Instance) error {
 	return nil
 }
 
+// tabRosterRefusal is the notice a tab-roster verb — w/R/g/</>/s/1-9 — owes
+// when it resolves no session to act on (#7700): the cursor's own row answers
+// for itself — an archived row's roster is frozen for restore, the same
+// refusal it gives when it IS the store's selection — and every other row (a
+// section header, the rail separator, an empty rail) names the bare absence,
+// matching handleKill's nil case (#5373). The verb names what the key does so
+// the refusal reads as an answer, not a dead key.
+func (m *home) tabRosterRefusal(verb string) error {
+	if sel := m.sidebar.RowVerbTarget(); sel != nil {
+		if sel.IsArchived() {
+			return fmt.Errorf("cannot %s on archived session %q; restore it first (af sessions restore)", verb, sel.Title)
+		}
+		return fmt.Errorf("cannot %s on session %q while it is not running; restore it first (af sessions restore)", verb, sel.Title)
+	}
+	return errors.New("No session under the cursor")
+}
+
+// fencedRowNotice is the answer a row verb owes when the row it resolved is
+// mid-operation (#7700): a teardown names itself, an adopted non-teardown op
+// names itself (inFlightOpNotice, #7551), and anything else says busy — the
+// same answers the lifecycle verbs already give for the same fences.
+func fencedRowNotice(inst *session.Instance) error {
+	if inst.IsTearingDown() {
+		return fmt.Errorf("session '%s' is being deleted", inst.Title)
+	}
+	if notice := inFlightOpNotice(inst); notice != nil {
+		return notice
+	}
+	return fmt.Errorf("session %q is busy; try again", inst.Title)
+}
+
 // showNewTabPicker opens the TUI's existing enum-selection overlay for `t`.
 // Terminal and VS Code both need no further input, so they fit this small picker;
 // process and web tabs still need a command or URL and remain on tab-create. The
@@ -77,8 +109,11 @@ func (m *home) showNewTabPicker() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	selected := m.sidebar.RowVerbTarget()
-	if selected == nil || selected.HasInFlightOp() {
-		return m, nil
+	if selected == nil {
+		return m, m.handleNotice(m.tabRosterRefusal("add a tab"))
+	}
+	if selected.HasInFlightOp() {
+		return m, m.handleNotice(fencedRowNotice(selected))
 	}
 	// Archived sessions keep a frozen roster for restore and a pending swap
 	// owns its own tab answer — refuse BEFORE the picker opens, since the
@@ -283,7 +318,7 @@ func (m *home) handleCloseTab() (tea.Model, tea.Cmd) {
 		m.cancelPanePreview(false)
 	}
 	if inst == nil {
-		return m, nil
+		return m, m.handleNotice(m.tabRosterRefusal("close tabs"))
 	}
 	if idx <= 0 {
 		return m, m.handleNotice(fmt.Errorf("the agent tab can't be closed; use D to kill the session"))
@@ -436,7 +471,7 @@ func (m *home) showRenameTabPrompt() (tea.Model, tea.Cmd) {
 		inst, idx = b.instance, b.tab
 	}
 	if inst == nil {
-		return m, nil
+		return m, m.handleNotice(m.tabRosterRefusal("rename tabs"))
 	}
 	if idx <= 0 {
 		return m, m.handleNotice(errRenameTabFixedLabel)
@@ -464,6 +499,11 @@ func (m *home) showRenameTabPrompt() (tea.Model, tea.Cmd) {
 	m.promptOverlay = overlay.NewPromptOverlay(fmt.Sprintf("Rename tab %q", m.tabRenameTarget.tabLabel), tab.Name)
 	m.promptOverlay.SetPlaceholder("New tab name…")
 	m.promptOverlay.SetHints("enter rename · esc cancel", "enter rename · esc cancel")
+	// One line of input deserves a one-line dialog (#7701), the same fix the
+	// jump prompt took in #5587: without compact the textarea fills the frame
+	// the layout fit gives it and the box renders as a screen of blank lines
+	// around a single field.
+	m.promptOverlay.SetCompact()
 	m.layoutPromptOverlay()
 	m.state = stateRenameTab
 	return m, nil
@@ -619,7 +659,7 @@ func (m *home) handleMoveTab(delta int) (tea.Model, tea.Cmd) {
 		m.cancelPanePreview(false)
 	}
 	if inst == nil {
-		return m, nil
+		return m, m.handleNotice(m.tabRosterRefusal("reorder tabs"))
 	}
 	if treeFocused {
 		// On an archived row the sidebar cursor resolves to the ARCHIVED
@@ -640,7 +680,9 @@ func (m *home) handleMoveTab(delta int) (tea.Model, tea.Cmd) {
 	}
 	tabs := inst.GetTabs()
 	if idx < 0 || idx >= len(tabs) {
-		return m, nil
+		// The stale-index case the rename prompt already names: the slot the
+		// store's active tab points at has since closed.
+		return m, m.handleNotice(fmt.Errorf("the selected tab no longer exists; select a tab and try again"))
 	}
 	to := idx + delta
 	if to <= 0 {
@@ -699,6 +741,26 @@ func (m *home) handleMoveTab(delta int) (tea.Model, tea.Cmd) {
 func (m *home) handleTabJump(oneBased int) (tea.Model, tea.Cmd) {
 	idx := oneBased - 1
 	if p := m.focusedOpenPane(); p != nil {
+		// Resolve the target the pane is ACTUALLY SHOWING before touching the
+		// preview, exactly as `w`/`R`/`</>` do (#1884): a previewing pane can be
+		// rendering a DIFFERENT session entirely while p.Instance()/p.Tab()
+		// report the committed binding underneath, so the raw binding names a
+		// tab the user cannot see. Reading it here made a digit jump retarget
+		// the hidden committed session — the wrong-target class every sibling
+		// verb already closes, and the one this PR exists to finish.
+		b := m.effectivePaneBinding(p)
+		// A digit jump onto a previewing pane is a COMMIT of that preview
+		// target, so gate it the way `w`/`R`/`</>` and split-pane do
+		// (commitPanePreviewReplace): an archived/dead/lost/in-flight target
+		// cannot be committed — rebinding or focusing onto it would land a
+		// pane pruneDeadPanes immediately closes (it would just vanish). Reject
+		// before cancelling the preview or touching either pane, preserving the
+		// preview and surfacing the same refusal the sibling verbs show.
+		if m.paneIsPreviewing(p) {
+			if err := previewCommitError(b.instance); err != nil {
+				return m, m.handleNotice(err)
+			}
+		}
 		w := m.paneWindows[p.ID()]
 		if m.panePreviewTxn != nil && m.panePreviewTxn.ownerPaneID == p.ID() {
 			m.cancelPanePreview(false)
@@ -711,7 +773,14 @@ func (m *home) handleTabJump(oneBased int) (tea.Model, tea.Cmd) {
 		// pane already showing the target, exactly like `s` on an open tab. A
 		// pane bound to idx also proves idx names a real tab, so no separate
 		// range check is owed on this branch.
-		if existing := m.store.FindOpenPane(p.Instance(), idx); existing != nil && existing != p {
+		//
+		// Resolve the roster against the on-screen instance, not the committed
+		// binding: a cross-session preview's committed roster is a DIFFERENT
+		// session's, so the original FindOpenPane(p.Instance(), idx) searched
+		// the hidden session, missed an already-open target, and silently
+		// rebound the focused pane — the open-or-focus contract misfired onto
+		// a session the user could not see.
+		if existing := m.store.FindOpenPane(b.instance, idx); existing != nil && existing != p {
 			m.cancelPanePreview(false)
 			// Pin jump intent on the pane being focused, mirroring the rebind
 			// branch below: the tree cursor still points at a DIVERGENT tab —
@@ -729,8 +798,29 @@ func (m *home) handleTabJump(oneBased int) (tea.Model, tea.Cmd) {
 			// this focus move (#1685).
 			return m, tea.Batch(selectionCmd, m.consumePaneAutoHideStatus())
 		}
-		if w == nil || !w.JumpToTab(idx) {
-			return m, nil
+		// Jump within the on-screen instance's roster. When a cross-session
+		// preview was live the committed binding names a different session
+		// entirely, and w.JumpToTab only retargets that committed binding — the
+		// hidden one — so rebind the pane to the on-screen instance's tab and
+		// retarget the render the way the preview-commit path does, rather than
+		// relying on the committed-binding window update. A same-instance
+		// preview (or no preview) keeps the in-place JumpToTab the committed
+		// path always used; either way the refusal names the on-screen session,
+		// the one the header shows, never the hidden committed one.
+		if b.instance != p.Instance() {
+			if b.instance == nil || idx < 0 || idx >= len(tree.TabLabels(b.instance)) {
+				return m, m.handleNotice(tabJumpRefusal(b.instance, oneBased))
+			}
+			if w != nil {
+				w.InvalidateContent(b.instance, idx, "Loading pane…")
+			}
+			if !m.store.RebindOpenPane(p, b.instance, idx) {
+				return m, m.handleNotice(tabJumpRefusal(b.instance, oneBased))
+			}
+			m.store.TouchOpenPane(p)
+			m.lastPaneCapture[p.ID()] = time.Time{}
+		} else if w == nil || !w.JumpToTab(idx) {
+			return m, m.handleNotice(tabJumpRefusal(b.instance, oneBased))
 		}
 		// An explicit number-key jump is a COMMIT, not a peek: pin the pane's
 		// intent for the current selection epoch so the trailing selectionChanged
@@ -746,14 +836,29 @@ func (m *home) handleTabJump(oneBased int) (tea.Model, tea.Cmd) {
 		// guard ever saw it, and letting the repaint back in.
 		m.bumpSelectionEpochIfMoved(m.sidebar.GetSelection())
 		m.pinPaneJumpIntent(p.ID())
-		// The pane's tab changed, so its live binding key changed — rebind it.
+		// The pane's binding changed (tab and, on a cross-session commit, the
+		// instance too), so its live binding key changed — rebind it.
 		m.syncLiveTermPane()
 		return m, m.selectionChanged()
 	}
-	if idx < 0 || idx >= len(tree.TabLabels(m.store.GetSelectedInstance())) {
-		return m, nil
+	inst := m.store.GetSelectedInstance()
+	if inst == nil {
+		return m, m.handleNotice(m.tabRosterRefusal("switch tabs"))
+	}
+	if idx < 0 || idx >= len(tree.TabLabels(inst)) {
+		return m, m.handleNotice(tabJumpRefusal(inst, oneBased))
 	}
 	m.store.SetActiveTab(idx)
 	m.sidebar.SyncCursorToActiveTab()
 	return m, m.selectionChanged()
+}
+
+// tabJumpRefusal names the miss a number-key jump hit (#7700): an out-of-range
+// tab answers with what the session actually has, and a jump with no session
+// says so — the press was real, so the answer must be too.
+func tabJumpRefusal(inst *session.Instance, oneBased int) error {
+	if inst == nil {
+		return errors.New("No session under the cursor")
+	}
+	return fmt.Errorf("session %q has no tab %d", inst.Title, oneBased)
 }

@@ -41,7 +41,7 @@ func TestHookProgressDeadStartedClaimResumesSuffix(t *testing.T) {
 		hookStopTimeout, hookAdoptionPollInterval = previousTimeout, previousPoll
 		runningHookPrefixesForResume = originalProbe
 	})
-	waitForClosed(t, done, 3*time.Second, "dead started receipt was never terminalized")
+	waitForClosed(t, done, relocationTimeoutObservationBudget, "dead started receipt was never terminalized")
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatalf("suffix did not resume after the dead claim: %v", err)
 	}
@@ -87,7 +87,7 @@ func TestHookProgressRetirementReleasesLockBeforeReceiptDeletion(t *testing.T) {
 	}()
 	select {
 	case <-entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(relocationTimeoutObservationBudget):
 		t.Fatal("receipt deletion did not start")
 	}
 	acquired, err := config.TryWithFileLock(filepath.Join(filepath.Dir(path), ".progress"), func() error { return nil })

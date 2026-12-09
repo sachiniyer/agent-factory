@@ -25,7 +25,7 @@ import (
 func restartedFrom(t *testing.T, f *swapFixture, hostName string) *Instance {
 	t.Helper()
 	data := &RuntimeCleanupData{SSH: &SSHRuntimeCleanupData{
-		Config: config.SSHConfig{Host: "box1.example"}, SessionDir: f.dir, HostName: hostName,
+		Config: config.SSHConfig{Host: "box1.example", User: "dev"}, SessionDir: f.dir, HostName: hostName,
 	}}
 	backend, _, err := restoreRuntimeCleanupWithAccount("swap", "ssh", data, restoredAccount{Name: "work", Agent: tmux.ProgramClaude, Program: tmux.ProgramClaude})
 	require.NoError(t, err)
@@ -39,6 +39,9 @@ func restartedFrom(t *testing.T, f *swapFixture, hostName string) *Instance {
 		backend: backend, started: true, Tabs: []*Tab{newRemoteAgentTab()},
 	}
 	inst.agentSrv = f.srv
+	// The in-flight swap record's durable write (#7793): the daemon installs
+	// the real settlement persist; the fixture stands in for it.
+	inst.SetOffBoxSwapPersist(func(*Instance) error { return nil })
 	return inst
 }
 
@@ -79,7 +82,7 @@ func TestAccountHandoffRunsOnAReattachedSession(t *testing.T) {
 	f := newSwapFixture(t)
 	inst := restartedFrom(t, f, "box1")
 
-	res, err := inst.SwapOffBoxAccount("alt", false)
+	res, err := inst.SwapOffBoxAccount("alt", false, "")
 	require.NoError(t, err)
 	assert.Zero(t, res.WrittenBack, "no baseline for A in this process")
 	assert.Equal(t, secretWork, readOrEmpty(f.workReg))
@@ -101,7 +104,7 @@ func TestAccountWorkspaceIsNotRestoredWithoutItsEvidence(t *testing.T) {
 	f := newSwapFixture(t)
 	restore := func(host string, acct restoredAccount) *sandboxProvisioner {
 		data := &RuntimeCleanupData{SSH: &SSHRuntimeCleanupData{
-			Config: config.SSHConfig{Host: "box1.example"}, SessionDir: f.dir, HostName: host,
+			Config: config.SSHConfig{Host: "box1.example", User: "dev"}, SessionDir: f.dir, HostName: host,
 		}}
 		backend, _, err := restoreRuntimeCleanupWithAccount("s", "ssh", data, acct)
 		require.NoError(t, err)
@@ -170,7 +173,7 @@ func TestAgentConfigSurvivesAnOffBoxAccountSwapOnAReattachedSession(t *testing.T
 	t.Setenv("CLAUDE_CONFIG_DIR", opHome)
 	inst.agentSrv = hostEnvServer{f.srv, t, hostScope}
 
-	_, err := inst.SwapOffBoxAccount("alt", false)
+	_, err := inst.SwapOffBoxAccount("alt", false, "")
 	require.NoError(t, err)
 
 	assert.Equal(t, secretAlt, f.hostCred(t, "account"), "the new account is live")
@@ -201,7 +204,7 @@ func TestNoAgentConfigIsStagedOnAReattachedSessionWhenNoneIsDeclared(t *testing.
 	t.Setenv("CLAUDE_CONFIG_DIR", opHome)
 	inst.agentSrv = hostEnvServer{f.srv, t, hostScope}
 
-	_, err := inst.SwapOffBoxAccount("alt", false)
+	_, err := inst.SwapOffBoxAccount("alt", false, "")
 	require.NoError(t, err)
 
 	assert.Equal(t, secretAlt, f.hostCred(t, "account"), "the new account is live")
@@ -232,7 +235,7 @@ func TestAgentConfigIsNotReDerivedForAReattachedSessionWithoutAnAccountLicence(t
 
 	// Without the licence the swap is refused before staging, so no operator config
 	// is read or sent — the re-derivation does not reach past the gate.
-	_, err := inst.SwapOffBoxAccount("alt", false)
+	_, err := inst.SwapOffBoxAccount("alt", false, "")
 	require.ErrorContains(t, err, "not synced")
 	assert.NoFileExists(t, filepath.Join(f.dir, "account", "settings.json"))
 }

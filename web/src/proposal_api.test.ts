@@ -3,19 +3,19 @@ import { afterEach, test } from "node:test";
 import { ApiError } from "./api.js";
 import {
   addDoc,
+  attachProposal,
   changeNamesDoc,
+  detachProposal,
   getDoc,
   getProposal,
-  holdPush,
+  listProposals,
   parseDocText,
-  parsePushStatus,
-  parseProposalPush,
   parseProposalChange,
   parseProposalInfo,
   parseSaveResponse,
   putDoc,
   resetFenceSupport,
-  sendChanges,
+  startProposal,
 } from "./proposal_api.js";
 
 const realFetch = globalThis.fetch;
@@ -49,7 +49,6 @@ test("parseProposalInfo reads the GetProposal detail", () => {
     docs: raw.docs,
     templates: ["ui", "future"],
     open_questions: 2,
-    push: null,
   });
   assert.deepEqual(parseProposalInfo({ slug: "s", docs: ["goals.md"] }).docs, [{ name: "goals", file: "goals.md" }]);
 });
@@ -110,38 +109,77 @@ test("parseProposalChange reads the event data, including a null commit", () => 
   assert.ok(!changeNamesDoc(want, { name: "ui", file: "ui.md" }));
 });
 
-test("parsePushStatus reads the push status and refuses other values", () => {
-  assert.deepEqual(parsePushStatus({
-    session_id: "s1", slug: "plan", mode: "auto", state: "countdown",
-    due_at: "2026-10-20T22:41:24.000Z", due_in_ms: 6000, unsent: 2,
-  }), { sessionId: "s1", slug: "plan", mode: "auto", state: "countdown", dueInMs: 6000, unsent: 2 });
-  assert.deepEqual(parsePushStatus({ state: "idle", mode: "manual", due_in_ms: null }), {
-    sessionId: "", slug: "", mode: "manual", state: "idle", dueInMs: null, unsent: 0,
+
+// The workflow verbs (#6753): the web's proposal.agent-workflow half. Every one
+// names the session and nothing else — the daemon resolves the repo from it,
+// which is why repo_id/repo_path stay unsent (field_coverage.web_rpcs says so).
+test("listProposals posts the session id and parses each summary row", async () => {
+  const calls = recordFetch(200, {
+    data: {
+      proposals: [
+        { slug: "auth-rework", docs: ["goals", "api"], attached_sessions: ["planner"], last_edit: "2026-10-20T10:00:00Z" },
+        { slug: "empty", docs: [], attached_sessions: null },
+      ],
+    },
+    error: null,
   });
-  assert.equal(parsePushStatus({ state: "later" }), null);
-  assert.equal(parsePushStatus(null), null);
-  assert.equal(parseProposalInfo({ slug: "p", docs: [] }).push, null);
-  assert.equal(parseProposalInfo({ slug: "p", docs: [], push: { state: "held", unsent: 1 } }).push?.state, "held");
-});
-
-test("parseProposalPush reads only proposal.push events that name a session and slug", () => {
-  const data = { session_id: "s1", slug: "plan", mode: "auto", state: "sent", due_at: null, due_in_ms: null, unsent: 0 };
-  assert.equal(parseProposalPush({ type: "proposal.push", data })?.state, "sent");
-  assert.equal(parseProposalPush({ type: "proposal.changed", data }), null);
-  assert.equal(parseProposalPush({ type: "proposal.push", data: { ...data, session_id: "" } }), null);
-});
-
-test("push routes post the session and parse the status", async () => {
-  const reply = { data: { session_id: "s1", slug: "plan", mode: "manual", state: "idle", unsent: 0 }, error: null };
-  const calls = recordFetch(200, reply);
-  assert.equal((await holdPush("s1", "tok")).mode, "manual");
-  await sendChanges("s1", "tok");
-  assert.deepEqual(calls.map((c) => [c.url, JSON.parse(String(c.init.body))]), [
-    ["/v1/HoldProposalPush", { session_id: "s1" }],
-    ["/v1/SendProposalChanges", { session_id: "s1" }],
+  const rows = await listProposals("s1", "tok");
+  assert.equal(calls[0]!.url, "/v1/ListProposals");
+  assert.deepEqual(JSON.parse(calls[0]!.init.body as string), { session_id: "s1" });
+  assert.equal((calls[0]!.init.headers as Record<string, string>).Authorization, "Bearer tok");
+  assert.deepEqual(rows, [
+    { slug: "auth-rework", docs: ["goals", "api"], attachedSessions: ["planner"], lastEdit: "2026-10-20T10:00:00Z", tab: "", tabError: "" },
+    { slug: "empty", docs: [], attachedSessions: [], lastEdit: "", tab: "", tabError: "" },
   ]);
-  recordFetch(200, { data: {}, error: null });
-  await assert.rejects(sendChanges("s1", ""), /push status/);
+});
+
+test("start and attach post slug + session id + deliver_rules, and carry the tab fields of the reply", async () => {
+  let calls = recordFetch(200, { data: { slug: "auth", docs: ["goals"], tab: "auth (proposal)", tab_error: "" }, error: null });
+  const started = await startProposal("s1", "auth", "tok");
+  assert.equal(calls[0]!.url, "/v1/StartProposal");
+  assert.deepEqual(JSON.parse(calls[0]!.init.body as string), { session_id: "s1", slug: "auth", deliver_rules: true },
+    "the web opts in to the daemon briefing the agent; no docs field — empty IS the built-in template default");
+  assert.equal(started.tab, "auth (proposal)");
+
+  calls = recordFetch(200, { data: { slug: "api-rework", docs: ["api"], attached_sessions: ["s1"], tab: "", tab_error: "tmux is gone" }, error: null });
+  const attached = await attachProposal("s1", "api-rework", "tok");
+  assert.equal(calls[0]!.url, "/v1/AttachProposal");
+  assert.deepEqual(JSON.parse(calls[0]!.init.body as string), { session_id: "s1", slug: "api-rework", deliver_rules: true });
+  assert.equal(attached.tabError, "tmux is gone", "a failed Docs tab is a partial outcome the modal must surface");
+
+  calls = recordFetch(200, { data: { slug: "api-rework", detached: true }, error: null });
+  assert.deepEqual(await detachProposal("s1", "tok"), { slug: "api-rework", detached: true });
+  assert.equal(calls[0]!.url, "/v1/DetachProposal");
+  assert.deepEqual(JSON.parse(calls[0]!.init.body as string), { session_id: "s1" });
+});
+
+// rules_delivery is the briefing outcome the daemon reports for a
+// deliver_rules request: "delivered" is a confirmed paste, "unconfirmed" may
+// have landed, "held" means the pane cannot take it yet and the daemon owes
+// the delivery. The UI must surface every non-delivered one instead of
+// implying the agent was briefed (#6755).
+test("the summary carries rules_delivery and rules_error so the caller can report them", async () => {
+  const calls = recordFetch(200, {
+    data: { slug: "auth", docs: ["goals"], rules_delivery: "held", rules_error: "the agent is busy" },
+    error: null,
+  });
+  const started = await startProposal("s1", "auth", "tok");
+  assert.equal(started.rulesDelivery, "held");
+  assert.equal(started.rulesError, "the agent is busy");
+  assert.equal(calls.length, 1);
+
+  recordFetch(200, { data: { slug: "auth", docs: ["goals"], rules_delivery: "unconfirmed" }, error: null });
+  const attached = await attachProposal("s1", "auth", "tok");
+  assert.equal(attached.rulesDelivery, "unconfirmed");
+  assert.equal(attached.rulesError, "");
+});
+
+test("a malformed workflow reply is an ApiError, not a silent default", async () => {
+  recordFetch(200, { data: "nope", error: null });
+  await assert.rejects(startProposal("s1", "p", "tok"), /proposal without fields/);
+  await assert.rejects(detachProposal("s1", "tok"), /detach reply without fields/);
+  recordFetch(200, { data: { proposals: "nope" }, error: null });
+  assert.deepEqual(await listProposals("s1", "tok"), [], "a non-array proposals field lists nothing");
 });
 
 test("putDoc sends keepalive only when the serialized body fits the browser's 64 KiB cap", async () => {

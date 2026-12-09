@@ -126,6 +126,40 @@ func (c *ConfigPane) editRowSplit(key string) (keyBudget, fieldWidth int) {
 	return keyBudget, fieldWidth
 }
 
+// accountRowSplit divides a register row's width between the LABEL and the
+// name FIELD, mirroring editRowSplit for the value editor. The field is served
+// first — it is the task while registering — and the label yields when the pane
+// is too narrow for both, the same way editRowSplit yields the key.
+//
+// The row's chrome is the selection marker (2), the label "+ register a {agent}
+// account", the gap before the field (2), the field's prompt, and the cursor
+// cell a focused textinput renders past its Width (editFieldCursorWidth). The
+// marker and the gap are entryRowChromeWidth; the prompt and cursor are
+// fieldChrome — the same terms editRowSplit uses.
+//
+// Called from sizeAccountField (which runs on every resize, so a resize
+// mid-registration reaches here) and from renderAccountRow, where the selected
+// agent is what the field is open for.
+func (c *ConfigPane) accountRowSplit(agent string) (labelBudget, fieldWidth int) {
+	labelWidth := lipgloss.Width("+ register a " + agent + " account")
+	fieldChrome := lipgloss.Width(c.accounts.input.Prompt) + editFieldCursorWidth
+	available := c.width - entryRowChromeWidth
+	labelBudget = available - minEditFieldWidth - fieldChrome
+	if labelBudget > labelWidth {
+		labelBudget = labelWidth
+	}
+	if labelBudget < 0 {
+		labelBudget = 0
+	}
+	fieldWidth = available - labelBudget - fieldChrome
+	// The floor keeps the field usable at a pane too narrow for any split to fit;
+	// fitPaneLine then clips the row, so the floor cannot reintroduce an overflow.
+	if fieldWidth < minEditFieldWidth {
+		fieldWidth = minEditFieldWidth
+	}
+	return labelBudget, fieldWidth
+}
+
 // entryRowChromeWidth is the fixed chrome every entry row carries: the
 // two-cell selection cursor plus the two-cell gap between key and value.
 const entryRowChromeWidth = 4
@@ -182,11 +216,6 @@ func flattenToOneLine(s string) string {
 	}, s)
 }
 
-// renderRowLines renders every row to lines, reporting the line span of the
-// selected row so the window can keep it on screen. A row is not one line: the
-// selected row also shows its purpose and its allowed values, so the span is
-// what must stay visible, not a single index.
-
 // displayValue renders a value for the LIST, which is a different job from
 // rendering it into an edit field.
 //
@@ -215,7 +244,10 @@ func (c *ConfigPane) displayValue(e config.ConfigEntry) string {
 	// 85-cell row, which the overlay frame then wraps — and a wrapped row makes the
 	// height window's line count a lie, so the pane overflows its box (the exact
 	// failure TestConfigPaneNeverRendersALineWiderThanThePane exists to prevent).
-	budget := c.width - lipgloss.Width(e.Key) - 8
+	// A scope marker follows the value on the same line, so the preview yields
+	// it the cells: clipping the marker instead would hide the one fragment that
+	// says the value is not the global one.
+	budget := c.width - lipgloss.Width(e.Key) - 8 - lipgloss.Width(scopeMarker(e))
 	if budget < 12 {
 		budget = 12
 	}
@@ -310,20 +342,6 @@ func compositorWidth(s string) int {
 	return muesliansi.PrintableRuneWidth(s)
 }
 
-// wrapIndented renders prose wrapped to the pane's width, indented under its key.
-//
-// Wrapping HERE rather than letting the overlay frame do it is load-bearing, not
-// cosmetic. The window's budget counts the lines renderRowLines produces, so a
-// line the frame later wraps into three physical rows makes that count a lie and
-// the pane overflows its box anyway — the selection scrolls off exactly as it did
-// before the window existed. A purpose line is genuinely long (worktree_root's is
-// 147 characters, over 2x a 72-column pane), so this is the common case, not an
-// edge one.
-//
-// Prose WRAPS rather than truncating, unlike a value (displayValue): a value's
-// tail is usually noise, but a sentence's is the half that says what the setting
-// does.
-
 // configHint is one fragment of a hint row, with the order it is shed in when
 // the row does not fit the pane. drop 0 means NEVER shed; 1 goes first.
 type configHint struct {
@@ -386,8 +404,3 @@ func joinHints(hints []configHint, shedThrough int) string {
 	}
 	return strings.Join(kept, " · ")
 }
-
-// SetEditValueForTest and EditValueForTest expose the value field's buffer to
-// the app package's tests, which drive the REAL handleStateConfigEditor (where
-// the #1961 quit-key bug class lives) and must assert what actually reached the
-// field. The pane's own tests reach c.input directly; app's cannot.

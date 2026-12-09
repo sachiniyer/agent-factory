@@ -9,6 +9,7 @@ import (
 	"runtime"
 
 	"github.com/sachiniyer/agent-factory/cmd"
+	"github.com/sachiniyer/agent-factory/internal/execgroup"
 	"github.com/sachiniyer/agent-factory/log"
 )
 
@@ -16,12 +17,6 @@ import (
 // every call site, never inferred, because the SAME tmux answer — ENOENT on the
 // socket — means different things to each (#4135, #5766):
 //
-//   - probeNewName: pre-spawn of a NEW session name (Start's gate). A new server
-//     binds a fresh socket file, so an old server holding an unlinked inode
-//     cannot collide: socket-ENOENT is plain absence. Answering unknown here
-//     fails session creation on a fresh host.
-//   - probeReadOnly: a read-only existence check that conflates every non-
-//     timeout failure with absence (ExistsOrUnknown). Unchanged legacy.
 //   - probeLiveness: is an EXISTING session's agent still alive? A socket a /tmp
 //     cleaner unlinked while its server runs is unknown, not gone.
 //   - probeRestore: respawn of an EXISTING session. It would REPLACE the session,
@@ -30,9 +25,7 @@ import (
 type probeKind int
 
 const (
-	probeNewName probeKind = iota
-	probeReadOnly
-	probeLiveness
+	probeLiveness probeKind = iota
 	probeRestore
 )
 
@@ -96,7 +89,7 @@ func probeSessionAs(ctx context.Context, cmdExec cmd.Executor, name string, kind
 		c.Stderr = &stderr
 	}
 	err := cmdExec.Run(c)
-	reapTmuxGroup(c)
+	execgroup.Reap(c)
 	err = normalizeWaitDelay(err)
 	if err == nil {
 		return probeAnswer{exists: true, known: true}

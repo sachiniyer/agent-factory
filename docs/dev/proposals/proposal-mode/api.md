@@ -17,8 +17,6 @@ All commands print JSON, the same as the other `af` commands.
 | `af proposal checkpoint` | yes | Commits this session's edits and moves its cursor. |
 | `af proposal cat <slug> <doc>` | no | Prints a doc. This is for agents that cannot read the host disk. |
 | `af proposal write <slug> <doc>` | no | Replaces a doc with stdin and commits as `agent` when there is a session, or as `external` when there is no session. |
-| `af proposal push-mode auto\|manual` | yes | Sets this session's push mode (see Push) and prints the push status. |
-| `af proposal send` | yes | Sends this session its unsent edits now and prints the push status. |
 
 Common flags: `--repo <path>`, and `--session <title>` for the commands that
 need a session.
@@ -40,9 +38,6 @@ path filled in:
 
 1. The docs are at `<path>`. Edit them with your normal file tools.
 2. Before you edit, run `af proposal changes` and read what the user changed.
-   The user's edits can also arrive as a prompt that starts with
-   `Proposal <slug>:` (see Push). That prompt holds the edits, so after it the
-   agent does not need to run `af proposal changes` first.
 3. After each round of edits, run `af proposal checkpoint`.
 4. Put questions for the user in `> [!question]` callouts, in the doc they
    belong to. Then stop and tell the user.
@@ -50,6 +45,9 @@ path filled in:
 6. Do not change a `> [!decision]` callout without asking the user.
 7. To add a doc, run `af proposal add-doc`.
 8. If you lose track of the proposal, run `af proposal attach`.
+9. A fenced code block whose info string is mermaid renders as a diagram in
+    the user's web proposal view (the terminal shows the source), so keep the
+    source valid mermaid.
 
 ### changes output
 
@@ -114,13 +112,13 @@ or `api.md`). Replies always use the file name (`api.md`).
 |---|---|---|
 | `POST /v1/ListProposals` | target | `{proposals: [proposal]}`, newest edit first |
 | `POST /v1/GetProposal` | target, `slug` | `proposal detail` |
-| `POST /v1/StartProposal` | `session_id`, `slug`, `docs` | `attached proposal` |
-| `POST /v1/AttachProposal` | `session_id`, `slug` (optional) | `attached proposal` |
+| `POST /v1/StartProposal` | `session_id`, `slug`, `docs`, `deliver_rules` (optional) | `attached proposal` |
+| `POST /v1/AttachProposal` | `session_id`, `slug` (optional), `deliver_rules` (optional) | `attached proposal` |
 | `POST /v1/DetachProposal` | `session_id` | `{slug, detached, tab}` |
 | `POST /v1/AddProposalDoc` | target, `slug`, `name`, `author` | `{slug, doc, path, commit}` |
 | `POST /v1/RemoveProposalDoc` | target, `slug`, `doc`, `author` | `{slug, doc, path, commit}`; the doc stays in history |
 | `POST /v1/ReadProposalDoc` | target, `slug`, `doc` | `{slug, doc, text, commit}` |
-| `POST /v1/SaveProposalDoc` | target, `slug`, `doc`, `text`, `base` | `{slug, doc, text, commit, merged}`, or 409 |
+| `POST /v1/SaveProposalDoc` | target, `slug`, `doc`, `text`, `base`, `writer`, `seq` | `{slug, doc, text, commit, merged}`, or 409 |
 | `POST /v1/WriteProposalDoc` | target, `slug`, `doc`, `text`, `author` | `{slug, doc, path, commit, author}` |
 | `POST /v1/PullProposalChanges` | `session_id` | the `changes` output above |
 | `POST /v1/CheckpointProposal` | `session_id` | `{slug, commit, cursor, unseen}` |
@@ -144,7 +142,8 @@ Shapes:
 // attached proposal (StartProposal, AttachProposal)
 {"slug": "auth-rework", "path": "…", "docs": ["goals.md"],
  "attached_sessions": ["auth-planner"], "rules": "You are working on …",
- "tab": "docs"}
+ "tab": "docs",
+ "rules_delivery": "delivered", "rules_error": ""}
 ```
 
 - `templates` lists the template names (built-in and user) that the proposal
@@ -162,6 +161,20 @@ Shapes:
   attachment does not change, so a retry closes them.
 - `docs` in `StartProposal` is a list of doc names. Empty means all
   built-in templates.
+- `deliver_rules` is optional on start and attach. Set it (the web does) when
+  the caller cannot show `rules` to the agent itself the way the CLI's printed
+  reply does: the daemon then owes the agent one delivery of the rules as a
+  prompt — server-generated from the daemon's own slug/path — sent only into a
+  pane that can take it (ready agent, no client holding the pane), and retried
+  on the poll tick until it lands
+  or settles. `rules_delivery` in the reply reports `delivered` (confirmed
+  paste), `unconfirmed` (may have landed; never resent), `held` (still owed —
+  the pane cannot take it yet, or the session has no live agent), or `failed`
+  (the send refused it; still owed, retried), and `rules_error` says why for
+  the last three. The debt is durable, so a repeated attach of the same slug
+  pastes nothing and a daemon restart still delivers; detach clears it, so
+  re-attach briefs again. Without `deliver_rules` nothing is delivered and the
+  fields are absent.
 - `author` is `human`, `agent` or `external`. `agent` needs `session_id`, and
   the commit records that session. The Docs tab sends `human`.
 - `ReadProposalDoc` first commits uncommitted edits of that doc as `external`,
@@ -172,6 +185,16 @@ Shapes:
 
 `SaveProposalDoc` is the Docs tab save. It always commits as `human`.
 
+- `writer` and `seq` are optional. `writer` names one editor (a Docs tab's
+  sync) and `seq` counts its saves upward. A save whose `seq` is not above
+  the highest the daemon has saved from that `writer` for the doc is refused
+  with 409 `proposal_stale_save` and commits nothing. Fencing requires a
+  nonempty `writer` and a positive `seq`; an empty `writer`, a zero `seq`,
+  or omitting both leaves the save unfenced. The fence is process-local and
+  bounded: the high-water mark lives only in the daemon's memory, is cleared
+  on every restart, and the oldest writer/doc key is forgotten past 4,096
+  entries — after either, a save at or below the old sequence is admitted
+  again rather than refused with `proposal_stale_save`.
 - `base` is the `commit` from the last read or save of this doc. It is
   required, and it must be a lowercase hex commit id (7 to 64 characters). Any
   other value, such as a ref name, fails with `unknown base commit`.
@@ -196,8 +219,10 @@ Shapes:
 
 - `commit` in a 200 reply is the new head. When nothing changed, no commit is
   made and `commit` is the current head. Send it as the next `base`.
-- After a 409, the tab resolves the conflict and saves again with `base` set
-  to `head` from the 409 reply.
+- After a 409 `proposal_conflict`, the tab resolves the conflict and saves
+  again with `base` set to `head` from the 409 reply. A 409
+  `proposal_stale_save` carries `data: null` (no `head`) and is a terminal
+  refusal, not a merge conflict: do not retry it with `base` set to `head`.
 
 ### Event
 
@@ -223,130 +248,6 @@ the existing events socket (`GET /v1/events`):
   snapshot gives it. The check does not commit; the next read, save,
   `changes` or `checkpoint` does.
 - A deleted doc publishes the event too. The tab reads the proposal again.
-
-## Push (step 3)
-
-The daemon sends the agent its unseen edits as a prompt, so the agent does not
-have to pull them. Push works for each session that is attached to a proposal
-and has a Docs tab for it.
-
-### Routes
-
-| Route | Request | Reply `data` |
-|---|---|---|
-| `POST /v1/SetProposalPushMode` | `session_id`, `mode` | `push status` |
-| `POST /v1/HoldProposalPush` | `session_id` | `push status` |
-| `POST /v1/SendProposalChanges` | `session_id` | `push status` |
-
-- `mode` is `"auto"` or `"manual"`. It is stored on the session's Docs tabs
-  for its proposal (`tabs[].push_mode`), so it stays after a daemon restart.
-  A tab with no `push_mode` is `auto`.
-- `HoldProposalPush` holds the pending push. The next human save releases the
-  hold and starts the 10 s wait again.
-- `SendProposalChanges` is **Send now**. It works in both modes. When the
-  agent is `Ready`, the daemon sends before it replies, and the reply has
-  `state: "sent"`. When the agent is busy, the send waits for the next poll
-  tick where the agent is `Ready`, and the reply has
-  `state: "waiting_agent"`. With nothing to send, the reply has `unsent: 0`
-  and nothing is sent. A failed delivery is an error.
-- Every route fails when the session is not attached to a proposal.
-
-### Push status
-
-```jsonc
-{"session_id": "8f0c…", "slug": "auth-rework",
- "mode": "auto",
- "state": "countdown",
- "due_at": "2026-10-20T22:41:24.000Z",
- "due_in_ms": 6000,
- "unsent": 2}
-```
-
-| `state` | Meaning |
-|---|---|
-| `idle` | Nothing is pending: no unsent edits, or edits that no human save started a push for, or manual mode. |
-| `countdown` | Auto mode. The push sends at `due_at`, 10 s after the last human save, if the agent is `Ready` then. |
-| `waiting_agent` | A push is due (or **Send now** was clicked), but the agent is not `Ready`, a TUI is attached full-screen, or the last delivery is not confirmed yet. |
-| `held` | The user clicked **Hold**. |
-| `sent` | The last push was delivered and nothing is unsent. |
-
-- `due_at` is an RFC 3339 UTC time in `countdown` and `waiting_agent` in auto
-  mode, else `null`. It is the daemon's clock.
-- `due_in_ms` is the number of milliseconds from the moment the daemon built
-  this status to `due_at`, and `0` when `due_at` has passed. It is `null` when
-  `due_at` is `null`. **Clients count down from `due_in_ms` at the time they
-  receive the status, not from `due_at`**, because the client clock can be
-  different from the daemon clock. `due_at` is for display and logs only.
-- `unsent` counts the commits that `changes` would show the session now. Edits
-  on disk that are not committed yet do not count.
-- `GetProposal` with `session_id` returns `"push": <push status>` for that
-  session when it is attached to the slug, else `"push": null`.
-
-### Event
-
-Each change of a session's push status publishes:
-
-```json
-{"type": "proposal.push",
- "data": {"session_id": "8f0c…", "slug": "auth-rework", "mode": "auto",
-          "state": "waiting_agent", "due_at": "2026-10-20T22:41:24.000Z",
-          "due_in_ms": 0, "unsent": 2}}
-```
-
-The countdown does not publish an event each second. The tab counts down
-from `due_in_ms` itself, starting when it receives the event.
-
-### When the daemon sends
-
-On each poll tick, for each session in auto mode, the daemon sends when all of
-these are true:
-
-1. A human save (`SaveProposalDoc`) of the proposal was 10 s ago or more.
-   Every session attached to the proposal with a Docs tab records that save.
-2. The session's liveness is `Ready`.
-3. `unsent` is more than 0.
-4. The push is not held.
-5. No TUI is attached full-screen to the session, so a push does not submit
-   what the user is typing in the pane.
-6. No earlier push to the session is unconfirmed. A delivery is unconfirmed
-   while it runs, and after it returns `sent-unverified` or
-   `could-not-confirm` until the daemon sees the agent busy, or for at most
-   60 s.
-
-Edits with no human save after them (for example, from another agent) do not
-start an auto push. They go with the next push, or the agent pulls them.
-
-A send runs the same code as `PullProposalChanges`, so the cursor moves as a
-pull moves it. Then the daemon delivers the prompt through the same path as
-`af sessions send-prompt`. When the delivery provably did not happen, the
-daemon puts the cursor back, and the push tries again after 10 s.
-
-### Prompt
-
-```
-Proposal auth-rework: the user edited api.md, goals.md.
-<the patches of each edit, oldest first>
-Apply these edits to your understanding, answer new [!question] replies, do the [!todo] callouts the user added, then run af proposal checkpoint.
-```
-
-The first line names who made the edits: the user, another agent, or an
-editor outside af. When the edits come from more than one of them, each patch
-starts with a line such as `[edit by another agent]`, so a peer agent's
-callout does not read as the user's.
-
-When the patches are more than 8 KB, the prompt has no patches. The middle
-line tells the agent to read the changed files at the proposal path, because
-`af proposal changes` will not show these edits again. When more than one
-kind of editor made the edits, the prompt then names the files each editor
-changed and tells the agent to ask the user before it does a `[!todo]` it
-cannot attribute.
-
-### CLI
-
-`af proposal push-mode auto|manual` calls `SetProposalPushMode`, and
-`af proposal send` calls `SendProposalChanges`. Both need a session. Hold has
-no CLI verb: it only means something to the Docs tab whose save started the
-countdown, and the next save releases it.
 
 ## Tab kind (step 2)
 

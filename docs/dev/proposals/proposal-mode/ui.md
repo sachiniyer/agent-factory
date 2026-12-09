@@ -7,7 +7,7 @@ The web UI only gets this tab, in step 2 and step 3.
 ```
 ┌───────────────────────────┬───────────────────────────────────────────┐
 │ Agent                     │ Docs · auth-rework                        │
-│                           │ goals  technical  api  +       ● Auto 2?  │
+│                           │ goals  technical  api  +            ● 2?  │
 │  (live terminal)          ├───────────────────────────────────────────┤
 │                           │ # API design                              │
 │                           │                                           │
@@ -15,7 +15,6 @@ The web UI only gets this tab, in step 2 and step 3.
 │                           │                                           │
 │                           │ ## Endpoints                              │
 │                           │ …                                         │
-│                           │                     Sending in 4s · Hold  │
 └───────────────────────────┴───────────────────────────────────────────┘
 ```
 
@@ -24,8 +23,8 @@ The web UI only gets this tab, in step 2 and step 3.
 - **Doc strip:** one sub-tab for each file, in template order and then
   alphabetical order. The **+** menu lists the templates that are not used
   yet, and **Blank…**.
-- **Header right:** the Auto / Manual switch, and a count of open
-  `[!question]` callouts. Click the count to go to the next question.
+- **Header right:** a count of open `[!question]` callouts. Click the count to
+  go to the next question.
 
 ## Editor
 
@@ -48,24 +47,6 @@ The web UI only gets this tab, in step 2 and step 3.
   reloads it. The cursor and scroll position stay where they were.
 - When a merge has a conflict, a banner shows "The agent changed this section
   too · Keep mine · Take theirs · Show both".
-
-## Push chip (step 3)
-
-The chip renders the `push` status from `GetProposal` and then each
-`proposal.push` event for the tab's session (`api.md`, Push).
-
-| `state` | Chip |
-|---|---|
-| `countdown` | "Sending to agent in 4s · Hold". The tab counts down from `due_in_ms`, starting when it receives the status, not to `due_at`: the browser clock can be different from the daemon clock. |
-| `waiting_agent` | "Waits for agent". It sends when the agent becomes idle and 10 s have passed since your last edit. |
-| `held` | "Held · Send now". The next edit starts the countdown again. |
-| `sent` | "Sent to agent". |
-| `idle` | Nothing in auto mode. |
-
-- **Hold** calls `HoldProposalPush`.
-- **Send now** calls `SendProposalChanges`. In Manual mode the chip is always
-  a **Send now** button, and it is active when `unsent` is more than 0.
-- The Auto / Manual switch calls `SetProposalPushMode`.
 
 ## Copy
 

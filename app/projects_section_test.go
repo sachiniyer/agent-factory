@@ -78,7 +78,7 @@ func TestProjectsSection_FocusedSelectSwitches(t *testing.T) {
 	t.Cleanup(SetInstanceBuilderForTest(func(d session.InstanceData) (*session.Instance, error) {
 		return newSnapshotTestInstance(t, d.Title), nil
 	}))
-	h.snapshotFetcher = func(string) (daemon.SnapshotResponse, error) {
+	h.snapshotFetcher = func(_ context.Context, _ string) (daemon.SnapshotResponse, error) {
 		return daemon.SnapshotResponse{}, nil
 	}
 	resizeHome(h, 100, 30)
@@ -105,6 +105,7 @@ func TestProjectsSection_FocusedSelectSwitches(t *testing.T) {
 
 	// Enter switches to it.
 	_, _, consumed = h.handleProjectsFocus(tea.KeyMsg{Type: tea.KeyEnter})
+	settleProjectSwitch(t, h)
 	require.True(t, consumed)
 	assert.Equal(t, config.RepoIDFromRoot(repoBRoot), h.repoID, "Enter switches to the cursor's project")
 	assert.Equal(t, repoBRoot, h.repoRoot)
@@ -119,7 +120,7 @@ func TestProjectsSection_CursorSurvivesRefreshReorder(t *testing.T) {
 	t.Cleanup(SetInstanceBuilderForTest(func(d session.InstanceData) (*session.Instance, error) {
 		return newSnapshotTestInstance(t, d.Title), nil
 	}))
-	h.snapshotFetcher = func(string) (daemon.SnapshotResponse, error) {
+	h.snapshotFetcher = func(_ context.Context, _ string) (daemon.SnapshotResponse, error) {
 		return daemon.SnapshotResponse{}, nil
 	}
 	resizeHome(h, 100, 30)
@@ -134,7 +135,8 @@ func TestProjectsSection_CursorSurvivesRefreshReorder(t *testing.T) {
 	})
 	h.relayout() // Project rows determine whether this section is visible.
 	h.focusRegion(layout.RegionProjects)
-	require.True(t, h.projects.SelectByRoot(repoBRoot))
+	_, found := h.projects.SelectProject(repoBRoot, "")
+	require.True(t, found)
 	sel, _ := h.projects.SelectedProject()
 	require.Equal(t, repoBRoot, sel.Root)
 
@@ -153,6 +155,7 @@ func TestProjectsSection_CursorSurvivesRefreshReorder(t *testing.T) {
 
 	// Enter switches to B — not the project that slid into B's former index.
 	_, _, consumed := h.handleProjectsFocus(tea.KeyMsg{Type: tea.KeyEnter})
+	settleProjectSwitch(t, h)
 	require.True(t, consumed)
 	assert.Equal(t, config.RepoIDFromRoot(repoBRoot), h.repoID, "Enter still switches to B after the reorder")
 	assert.Equal(t, repoBRoot, h.repoRoot)
@@ -222,7 +225,8 @@ func TestProjectsSection_SnapshotRefreshUpdatesRowsLive(t *testing.T) {
 // old root on screen for as long as the poll stays unhealthy — the sidebar
 // must merge fresh registry truth into its last-known rows (registry fields
 // replace registry fields; session rows and counts survive as last-known),
-// the same merge the picker's SetRebindConflictPreserving applies.
+// the same merge — MergePreservingSessionRows — the picker's rebind-conflict
+// refresh applies.
 func TestProjectsSection_FailedSnapshotMergesFreshRegistryRows(t *testing.T) {
 	h := newTestHome(t)
 	h.repoRoot = "/repos/active"
@@ -235,7 +239,7 @@ func TestProjectsSection_FailedSnapshotMergesFreshRegistryRows(t *testing.T) {
 	// the alpha record rebound to a different repo (RepoID changed).
 	changed := h.applySidebarProjects([]overlay.Project{
 		{Name: "alpha", Root: "/new/alpha", RepoID: "repo-new", RegistryID: "prj_aaa", RegistryRoot: "/new/alpha"},
-	}, false, errors.New("daemon snapshot unavailable"))
+	}, false, errors.New("daemon snapshot unavailable"), h.projectMutationSeq)
 	require.True(t, changed, "fresh registry truth still reaches the section")
 
 	rows := map[string]ui.SidebarProject{}
@@ -277,7 +281,7 @@ func TestProjectsSection_DegradedRegistryKeepsRegistryRows(t *testing.T) {
 	// counterpart.
 	changed := h.applySidebarProjects([]overlay.Project{
 		{Name: "alpha", Root: "/repos/alpha", RepoID: "repo-alpha", SessionCount: 5},
-	}, true, nil)
+	}, true, nil, h.projectMutationSeq)
 	require.True(t, changed, "fresh session truth still reaches the section")
 
 	rows := map[string]ui.SidebarProject{}

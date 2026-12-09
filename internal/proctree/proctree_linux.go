@@ -157,51 +157,79 @@ func procUptime() (time.Duration, error) {
 // StartedAt is deliberately left zero here: it needs boot time, which is a
 // per-snapshot fact rather than a per-process one. snapshot() fills it in.
 func readProc(pid int) (Process, error) {
+	p, _, err := readProcStat(pid)
+	return p, err
+}
+
+// readProcStat is readProc plus the process group id, stat field 5, taken
+// from the same read so the two describe one instance. groupMembers uses it.
+func readProcStat(pid int) (Process, int, error) {
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
-		return Process{}, err
+		return Process{}, 0, err
 	}
+	return parseStat(pid, data)
+}
+
+// pfKthread is PF_KTHREAD from include/linux/sched.h, the task flag the kernel
+// sets on every kernel thread. Its value has not changed since it was added.
+const pfKthread = 0x00200000
+
+// parseStat is readProcStat's parse of one /proc/<pid>/stat line, separate so
+// a test can pin it on lines no live process on the runner would produce.
+func parseStat(pid int, data []byte) (Process, int, error) {
 	open := bytes.IndexByte(data, '(')
 	close_ := bytes.LastIndexByte(data, ')')
 	if open < 0 || close_ < open || close_+2 > len(data) {
-		return Process{}, fmt.Errorf("malformed stat for pid %d", pid)
+		return Process{}, 0, fmt.Errorf("malformed stat for pid %d", pid)
 	}
 	comm := string(data[open+1 : close_])
 	fields := strings.Fields(string(data[close_+2:]))
 	// fields[0] is stat field 3 (state); stat field N lives at fields[N-3].
 	const (
 		idxPPID  = 4 - 3
+		idxPGRP  = 5 - 3
 		idxSID   = 6 - 3
+		idxFlags = 9 - 3
 		idxStart = 22 - 3
 	)
 	if len(fields) <= idxStart {
-		return Process{}, fmt.Errorf("truncated stat for pid %d", pid)
+		return Process{}, 0, fmt.Errorf("truncated stat for pid %d", pid)
 	}
 	// Z is the zombie state; X/x is EXIT_DEAD, the sliver between the two halves
 	// of teardown. Neither will ever run again or answer a signal.
 	switch fields[0] {
 	case "Z", "X", "x":
-		return Process{}, ErrProcessExited
+		return Process{}, 0, ErrProcessExited
 	}
 	ppid, err := strconv.Atoi(fields[idxPPID])
 	if err != nil {
-		return Process{}, fmt.Errorf("bad ppid for pid %d: %w", pid, err)
+		return Process{}, 0, fmt.Errorf("bad ppid for pid %d: %w", pid, err)
+	}
+	pgrp, err := strconv.Atoi(fields[idxPGRP])
+	if err != nil {
+		return Process{}, 0, fmt.Errorf("bad pgrp for pid %d: %w", pid, err)
 	}
 	sid, err := strconv.Atoi(fields[idxSID])
 	if err != nil {
-		return Process{}, fmt.Errorf("bad sid for pid %d: %w", pid, err)
+		return Process{}, 0, fmt.Errorf("bad sid for pid %d: %w", pid, err)
+	}
+	flags, err := strconv.ParseUint(fields[idxFlags], 10, 64)
+	if err != nil {
+		return Process{}, 0, fmt.Errorf("bad flags for pid %d: %w", pid, err)
 	}
 	start, err := strconv.ParseUint(fields[idxStart], 10, 64)
 	if err != nil {
-		return Process{}, fmt.Errorf("bad starttime for pid %d: %w", pid, err)
+		return Process{}, 0, fmt.Errorf("bad starttime for pid %d: %w", pid, err)
 	}
 	return Process{
-		PID:     pid,
-		PPID:    ppid,
-		SID:     sid,
-		StartID: start,
-		Comm:    comm,
-	}, nil
+		PID:          pid,
+		PPID:         ppid,
+		SID:          sid,
+		StartID:      start,
+		Comm:         comm,
+		KernelThread: flags&pfKthread != 0,
+	}, pgrp, nil
 }
 
 // readCPUTime returns pid's cumulative user+system CPU from /proc/<pid>/stat
@@ -274,11 +302,11 @@ func readArgv(pid int) ([]string, error) {
 	}
 	argv := splitNUL(data)
 	if len(argv) == 0 {
-		// Kernel threads and reaped-but-unwaited zombies have an empty
-		// cmdline. Nothing to classify; say so rather than returning a
-		// zero-length argv that reads as a successful parse. ErrNoArgv marks it
-		// as that POSITIVE finding, so a scan can skip it without confusing it
-		// with an argv it was refused (see ProcessesMatchingArgv).
+		// Kernel threads, zombies, and live processes mid-execve or mid-exit
+		// have an empty cmdline (see ErrNoArgv for each, and for how long).
+		// Nothing to classify yet; say so rather than returning a zero-length
+		// argv that reads as a successful parse. ErrNoArgv is never a
+		// classification. ErrNoArgv's doc says what each caller does with it.
 		return nil, fmt.Errorf("%w: pid %d", ErrNoArgv, pid)
 	}
 	return argv, nil
@@ -336,6 +364,32 @@ func sameMountNamespace(pid int) (same, known bool) {
 		return false, false
 	}
 	return os.SameFile(target, self), true
+}
+
+// SameFileView reports whether pid provably sees the same filesystem af
+// does: the same mount namespace (/proc/<pid>/ns/mnt's identity against
+// ours) and the same root (/proc/<pid>/root's dentry against ours) — a
+// mount namespace can hold a chroot, so both proofs are required (#7695).
+// Only on both is a socket path spelling the kernel recorded in that
+// process's view guaranteed to name the same file af's own filesystem walk
+// would reach. Any failed read is false, never same: a holder whose view
+// cannot be established is an unknown, and the row it holds stays a
+// possible owner. Identity is per dentry and namespace inode, both
+// view-independent kernel facts — procfs answers them for the target's
+// view without interpreting it.
+func SameFileView(pid int) bool {
+	if same, known := sameMountNamespace(pid); !known || !same {
+		return false
+	}
+	target, err := os.Stat(fmt.Sprintf("/proc/%d/root", pid))
+	if err != nil {
+		return false
+	}
+	self, err := os.Stat("/proc/self/root")
+	if err != nil {
+		return false
+	}
+	return os.SameFile(target, self)
 }
 
 // linuxWorkingDirPath removes procfs's annotation from an unlinked cwd. The

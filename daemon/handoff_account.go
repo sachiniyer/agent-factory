@@ -44,16 +44,20 @@ func (m *Manager) handoffAccount(req HandoffSessionRequest, instance *session.In
 		return m.handoffAccountOffBox(req, instance, repoID, key)
 	}
 	// A local account handoff can rebuild a vanished persisted worktree through
-	// the shared respawn path. Acquire repository admission before the handoff can
-	// commit an identity or stop a pane; a timeout therefore remains an untouched,
-	// retryable refusal rather than a half-applied replacement.
+	// the shared respawn path, whose caller now takes repository admission only
+	// around that rebuild — holding it across the whole request sat it LEFT of
+	// the start lock the body's own persists take, the inversion #6198 forbids
+	// (#6880). The bounded probe here keeps a different property of the old
+	// placement: for a swap that has not committed yet, contention at entry
+	// still produces an untouched, retryable refusal rather than a
+	// committed-but-incomplete replacement. It releases at once; the
+	// authoritative acquisition happens inside the shared body, right before
+	// the respawn.
 	worktreeAdmission, err := m.lockLocalWorktreeAdmissionWithin(repoID, instance.Title, "hand off", instance)
 	if err != nil {
 		return HandoffSessionResponse{}, err
 	}
-	if worktreeAdmission != nil {
-		defer worktreeAdmission.Unlock()
-	}
+	unlockWorktreeAdmission(worktreeAdmission)
 	// An account-only request follows the agent selected by the preceding
 	// operation, including a handoff that finished while we waited for the lock.
 	target := strings.TrimSpace(req.To)
@@ -75,25 +79,26 @@ func (m *Manager) handoffAccount(req HandoffSessionRequest, instance *session.In
 	outgoing := instance.CurrentAgentName()
 	from, _ := instance.AccountSelection()
 	var swap *autoAccountSwap
-	// The committed-transaction test compares the request's target to BOTH
-	// spellings of the committed target: the agent the pane now runs (outgoing)
-	// covers the --account-only retry whose target defaulted to it, and
-	// i.Program covers a redirected swap whose recorded enum differs — a retry
-	// of `--to aider --account work` still says aider while the pane runs codex
-	// (#4430 review round 3). The raw-enum spelling is a retry ONLY while its
-	// transaction is still pending: once an override edit resolves that enum
-	// to another agent, the same request is a new cross-agent handoff, and the
-	// enum match must not swallow it into a committed-replay or a no-op
-	// refusal (#4430 review round 4). A retry may also spell the committed
-	// target by the enum the transaction was requested under — a same-agent
-	// alias records To=aider while Program stays claude and the pane runs
-	// codex — so the committed ledger target is the third spelling (#4430
-	// review round 6).
-	if from == strings.TrimSpace(req.Account) && (target == outgoing || target == instance.AgentProgram() || target == instance.PendingAccountSwapTarget()) {
-		// The request names the identity a committed swap already recorded —
-		// the retry the pending-swap refusal advertises (#4393), not a no-op.
-		// Finish the recorded transaction, whose stored mission and durable
-		// (from, to) pair a fresh admission would overwrite.
+	// The committed-transaction retry recognizes a request that names the
+	// identity a committed swap already recorded — the retry the pending-swap
+	// refusal advertises (#4393), not a no-op. It compares the request's
+	// target to BOTH spellings of the committed target, plus the ledger's:
+	// the agent the pane now runs (outgoing) covers the --account-only retry
+	// whose target defaulted to it, and i.Program covers a redirected swap
+	// whose recorded enum differs — a retry of `--to aider --account work`
+	// still says aider while the pane runs codex (#4430 review round 3). The
+	// raw-enum spelling is a retry ONLY while its transaction is still
+	// pending: once an override edit resolves that enum to another agent, the
+	// same request is a new cross-agent handoff, and the enum match must not
+	// swallow it into a committed-replay (#4430 review round 4). A retry may
+	// also spell the committed target by the enum the transaction was
+	// requested under — a same-agent alias records To=aider while Program
+	// stays claude and the pane runs codex — so the committed ledger target
+	// is the third spelling (#4430 review round 6). Finish the recorded
+	// transaction, whose stored mission and durable (from, to) pair a fresh
+	// admission would overwrite.
+	if from == strings.TrimSpace(req.Account) &&
+		(target == outgoing || target == instance.AgentProgram() || target == instance.PendingAccountSwapTarget()) {
 		if swap = committedAccountSwap(instance); swap != nil {
 			if strings.TrimSpace(req.Brief) != "" {
 				// The committed transaction already owns the mission it delivers; a
@@ -101,14 +106,34 @@ func (m *Manager) handoffAccount(req HandoffSessionRequest, instance *session.In
 				// operator typed is worse than refusing.
 				return HandoffSessionResponse{}, fmt.Errorf("session %q has a committed account swap to %s whose recorded mission is what the retry delivers; retry without --brief", instance.Title, accountSwapIdentity(target, swap.to))
 			}
-		} else if strings.TrimSpace(req.To) == "" ||
-			session.HandoffTargetIsCurrent(outgoing, target, session.HandoffEffectiveAgentForPath(instance.Path, target), instance.AgentProgram()) {
-			// No committed transaction: a no-op when the request named no
-			// target (an account-only re-request of the account already in
-			// use), or when the request's RESOLVED target is the running
-			// identity. An enum that still matches i.Program but resolves
-			// elsewhere after an override edit is a real cross-agent request
-			// and falls through to admission.
+		}
+	}
+	// No committed transaction matched: a no-op when the account is unchanged
+	// and the request named no target (an account-only re-request of the
+	// account already in use), OR when the request's RESOLVED target is the
+	// running identity — REGARDLESS of how that target is spelled. A fresh
+	// alias whose program_overrides resolution is the running agent (e.g.
+	// `--to claude` when claude launches codex on a codex pane, with the same
+	// account) is the same no-op the raw-spelled `--to codex` refuses: the
+	// resolved command would relaunch the identical pane under the identical
+	// account, and stopping a healthy agent to do that loses in-flight state
+	// and records a handoff that never happened. The sibling off-box path
+	// classifies by resolution regardless of spelling for the same reason.
+	// An enum that still matches a raw spelling but resolves elsewhere after
+	// an override edit is a real cross-agent request and falls through to
+	// admission. A target whose resolution is unknown — the project's config
+	// could not be read (#7077) — is refused with that error rather than
+	// classified either way.
+	if from == strings.TrimSpace(req.Account) && swap == nil {
+		sameTarget := strings.TrimSpace(req.To) == ""
+		if !sameTarget {
+			effective, err := session.HandoffEffectiveAgentForPath(instance.Path, target)
+			if err != nil {
+				return HandoffSessionResponse{}, fmt.Errorf("cannot hand %q off to %s: %w", instance.Title, target, err)
+			}
+			sameTarget = session.HandoffTargetIsCurrent(outgoing, target, effective, instance.AgentProgram())
+		}
+		if sameTarget {
 			return HandoffSessionResponse{}, fmt.Errorf("session %q already uses %s account %q", instance.Title, target, from)
 		}
 	}
@@ -134,10 +159,16 @@ func (m *Manager) handoffAccount(req HandoffSessionRequest, instance *session.In
 			manual: true, promptOverride: req.Brief, from: from, to: strings.TrimSpace(req.Account),
 			fromAgent: outgoing, agent: target, reason: reason,
 			accountOnly: strings.TrimSpace(req.To) == "",
+			instance:    instance,
 		}
 	}
-	outcome, err := m.resumeFromLimitLockedOutcome(repoID, key, instance, instance.Title, swap, true)
-	response := HandoffSessionResponse{OK: true, From: swap.fromAgent, To: target, FromAccount: swap.from, ToAccount: swap.to, HeadSHA: swap.headSHA}
+	outcome, conversation, err := m.resumeFromLimitLockedOutcome(repoID, key, instance, instance.Title, swap, true, false)
+	response := HandoffSessionResponse{OK: true, From: swap.fromAgent, To: target, FromAccount: swap.from, ToAccount: swap.to, HeadSHA: swap.headSHA, Conversation: conversation}
+	if !conversation.Carried && conversation.CarryFailure == "" && swap.crossAgent {
+		// A cross-agent account handoff records no carry — there was never one
+		// to attempt — but the caller still gets the stated reason (#6768).
+		response.Conversation.CarryFailure = crossAgentConversationReason
+	}
 	if err != nil {
 		if outcome == resumePerformed || isMutationCommitted(err) {
 			return response, err
@@ -186,10 +217,35 @@ func (m *Manager) evaluateManualAccountSwap(instance *session.Instance, swap *au
 	// account-only one — so the namespace consulted here is the one the frozen
 	// launch plan proves, even when overrides point at each other (aider→codex
 	// beside codex→aider). ManualAccountSwapProgram documents the rule.
-	program, crossAgent := instance.ManualAccountSwapProgram(swap.agent, swap.accountOnly)
+	program, crossAgent, err := instance.ManualAccountSwapProgram(swap.agent, swap.accountOnly)
+	if err != nil {
+		return nil, fmt.Errorf("cannot hand %q off to %s with account %q: %w", instance.Title, swap.agent, swap.to, err)
+	}
 	swap.crossAgent = crossAgent
+	// Re-apply the no-op refusal to the FROZEN resolution, not only the
+	// request-time one in handoffAccount: program_overrides may change between
+	// that unlocked resolution and this fenced admission, flipping a
+	// same-account request whose alias resolved cross-agent at request time
+	// into one whose frozen launch command now resolves to the running
+	// identity. The request-time guard permitted it (it looked cross-agent),
+	// but stopping the healthy pane to relaunch the identical command under
+	// the identical account is the destructive no-op this PR refuses — so the
+	// no-op decision must follow the resolution admission actually freezes
+	// (#8164 review). accountOnly swaps named no target, so the request-time
+	// guard's empty-To branch already caught them; this catches the alias the
+	// request-time guard could not. A real cross-agent swap (crossAgent=true)
+	// and a same-account rotation whose resolved program differs from the
+	// running identity both fall through to admission. Runs on every pass —
+	// the unlocked advisory precheck and the authoritative admission — so the
+	// probe is skipped for an already-determinable no-op and the fenced pass
+	// catches the race.
+	if !crossAgent && swap.to == swap.from {
+		return nil, fmt.Errorf("session %q already uses %s account %q", instance.Title, swap.agent, swap.from)
+	}
 	if crossAgent {
-		swap.accountAgent = session.HandoffEffectiveAgentForPath(instance.Path, program)
+		if swap.accountAgent, err = session.HandoffEffectiveAgentForPath(instance.Path, program); err != nil {
+			return nil, fmt.Errorf("cannot hand %q off to %s with account %q: %w", instance.Title, swap.agent, swap.to, err)
+		}
 	} else {
 		// Same-agent and account-only swaps keep the RUNNING identity, so the
 		// namespace is the established runtime command's agent — a fresh enum
@@ -202,7 +258,9 @@ func (m *Manager) evaluateManualAccountSwap(instance *session.Instance, swap *au
 			swap.accountAgent = sessionenv.AgentForCommand(instance.ResolvedPaneProgram())
 		}
 		if swap.accountAgent == "" {
-			swap.accountAgent = session.HandoffEffectiveAgentForPath(instance.Path, program)
+			if swap.accountAgent, err = session.HandoffEffectiveAgentForPath(instance.Path, program); err != nil {
+				return nil, fmt.Errorf("cannot hand %q off to %s with account %q: %w", instance.Title, swap.agent, swap.to, err)
+			}
 		}
 	}
 	if swap.accountAgent == "" {
@@ -222,7 +280,7 @@ func (m *Manager) evaluateManualAccountSwap(instance *session.Instance, swap *au
 		}
 	}
 	if instanceHasVSCodeTab(instance) {
-		return nil, fmt.Errorf("cannot switch accounts for %q while it has a VS Code tab", instance.Title)
+		return nil, fmt.Errorf("cannot switch accounts for %q while it has a VS Code tab: %s; close the VS Code tab and retry the handoff", instance.Title, vscodeAccountSwapRefusalReason)
 	}
 	validate := instance.CheckManualAccountSwap
 	if recordLaunch {
@@ -256,7 +314,17 @@ func accountSwapResumeEligible(instance *session.Instance) bool {
 // recovery. An explicit retry remains the operator's override after inspecting
 // the pane, but the scheduler may retry only when delivery was not attempted or
 // was positively observed absent; could-not-confirm may already have submitted.
+// The verdict check covers the automatic swap's own durable notice verdict too
+// (#6767): the same ambiguity that holds a manual mission off the scheduler
+// holds an automatic notice off it.
+//
+// A still-owed handoff mission is deliberately NOT a condition here (#7871):
+// it withholds only the account-swap opportunity — resumeLimitedSession drops
+// the hint before any swap work — while the same-account limit resume runs
+// exactly as it did before the mission existed. Holding the whole row off the
+// scheduler would starve that resume behind a mission only the operator or
+// handoff recovery can move.
 func accountSwapScheduledResumeEligible(instance *session.Instance) bool {
 	return accountSwapResumeEligible(instance) &&
-		!instance.PendingManualAccountSwapDeliveryUnconfirmed()
+		!instance.PendingAccountSwapDeliveryUnconfirmed()
 }

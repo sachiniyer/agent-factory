@@ -119,6 +119,15 @@ type SnapshotResponse struct {
 	// projection withholds. Empty for an operator credential, so every existing
 	// client and the local path are unchanged.
 	Caller string `json:"caller,omitempty"`
+	// CallerGone reports that the session Caller names is not tracked by this
+	// daemon — neither a materialized row nor a still-registering pending
+	// create — so its row will never appear in a later snapshot: it was killed
+	// or removed, or the create that minted the credential never committed.
+	// It lets an in-sandbox --self fail fast with the accurate answer instead
+	// of polling out a registration-race window that cannot close (#6690).
+	// Sent only alongside Caller for a sandbox credential; omitted for older
+	// peers, which keep the ambiguous wait-and-see.
+	CallerGone bool `json:"caller_gone,omitempty"`
 	// BootID is the same per-process daemon identity reported by Ping. A changed
 	// value proves requests admitted by the previous process can no longer run.
 	BootID string `json:"boot_id,omitempty"`
@@ -240,29 +249,6 @@ func skippedRepoReasonForReadError(err error) string {
 	return SkippedRepoReasonUnreadableInstancesJSON
 }
 
-// SkippedRepos returns the repos dropped at daemon startup due to a
-// corrupted/unreadable instances.json, or a file that parsed but whose rows
-// failed to load (#603), scoped to repoID (all repos when empty). It is the
-// wire surface the Snapshot RPC carries so a CLI list/get/whoami can refuse or
-// caveat rather than silently serving a partial list as complete (#730's
-// principle extended to the wire surface #1029 PR 2 introduced) — except a
-// fresh startup rows-failure, which is withheld (see startupRowsFailedRepos).
-//
-// Seeded from the most recent startup refresh and trimmed by the polling path
-// to drop repaired repos, but never gains a mid-life-corrupted one: a repo
-// that becomes corrupted mid-life keeps its prior in-memory rows via
-// re-hydration, so its sessions remain in the snapshot and it is correctly
-// NOT reported as skipped until the daemon restarts and re-runs startup. A
-// previously-skipped repo whose instances.json now parses falls out of the
-// set so list/get/whoami stop refusing the now-complete snapshot. See
-// daemon.go::refreshDaemonInstances and retainStillSkipped below for the skip
-// lifecycle.
-func (m *Manager) SkippedRepos(repoID string) []SkippedRepo {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.skippedReposScopedLocked(repoID)
-}
-
 // seedStartupRowsFailedRepos records the repos whose instances.json PARSED at
 // daemon startup but whose rows failed to load (rows-failed-to-load). The
 // startup orphan sweep still arms from skippedRepos, but the Snapshot RPC
@@ -286,8 +272,7 @@ func (m *Manager) seedStartupRowsFailedRepos(skipped []SkippedRepo) {
 // skippedReposScopedLocked returns a defensive copy of m.skippedRepos scoped to
 // repoID (all repos when empty), with a fresh startup rows-failure withheld from
 // the wire (startupRowsFailedRepos). The caller MUST hold m.mu: it is the read
-// side shared by SkippedRepos (the public wrapper that locks for the standalone
-// read) and SnapshotWithSkipped (which calls it inside its own single lock
+// side used by SnapshotWithSkipped (which calls it inside its own single lock
 // acquisition so the instance pointers and the skip set are sampled from the
 // same manager generation).
 func (m *Manager) skippedReposScopedLocked(repoID string) []SkippedRepo {
@@ -344,8 +329,8 @@ func (m *Manager) skippedReposScopedLocked(repoID string) []SkippedRepo {
 // under the lock, exactly what Manager.Snapshot already did for the instance
 // half, extended here to read the skip set under the same acquisition.
 //
-// The single-lock read closes the race separate Snapshot and SkippedRepos
-// calls leave open: between Snapshot releasing m.mu and SkippedRepos
+// The single-lock read closes the race separate Snapshot and skip-set
+// reads leave open: between Snapshot releasing m.mu and a skip-set read
 // re-acquiring it, a polling refresh can repair a startup-skipped repo —
 // loading its now-parseable rows into m.instances and trimming the now-stale
 // skip set — so the response would carry the OLD, INCOMPLETE instance list
@@ -384,13 +369,14 @@ func (m *Manager) SnapshotWithSkipped(repoID string) ([]session.InstanceData, []
 	}
 	sort.Strings(keys)
 	type snapshotEntry struct {
+		key      string
 		instance *session.Instance
 		pending  session.InstanceData
 	}
 	entries := make([]snapshotEntry, 0, len(keys))
 	for _, key := range keys {
 		if inst := m.instances[key]; inst != nil {
-			entries = append(entries, snapshotEntry{instance: inst})
+			entries = append(entries, snapshotEntry{key: key, instance: inst})
 			continue
 		}
 		if pending, ok := m.pendingCreates[key]; ok {
@@ -404,7 +390,26 @@ func (m *Manager) SnapshotWithSkipped(repoID string) ([]session.InstanceData, []
 	for _, entry := range entries {
 		projected := entry.pending
 		if entry.instance != nil {
-			projected = entry.instance.ToInstanceData()
+			// Kick the shell-exit refresh — never wait on it. Snapshot latency
+			// must not depend on tmux responsiveness (#7944): exit evidence is
+			// only discovered when something looks, and on a live instance only
+			// a restore or a reader looks, so the probe pass runs in the
+			// background and its stamp lands on the NEXT read. A shell whose
+			// session vanished since the last pass reports exit: null until
+			// then — the truthful "not provably ended" answer, not a guess. A
+			// pass that lands an edge publishes it through the ordered roster
+			// channel, so a live web client sees the stamp within one event
+			// rather than on the next manual poll.
+			inst := entry.instance
+			key := entry.key
+			inst.KickShellExitProbe(func() {
+				m.publishShellExitEdge(key, inst)
+			})
+			// The client payload is a PROJECTION: InstanceData doubles as the
+			// instances.json record, so it carries the daemon-side limit-wall
+			// machinery (raw pane anchors, runtime pins, the retired shadow)
+			// no client reads (#6972).
+			projected = entry.instance.ToInstanceData().ForClients()
 		}
 		data = append(data, projected)
 	}
@@ -547,27 +552,59 @@ func (s *controlServer) snapshot(ctx context.Context, req SnapshotRequest, resp 
 	// An owner that is no longer tracked reads nothing rather than everything.
 	sandboxOwnerID, isSandbox := sandboxOwner(ctx)
 	sandboxProjectID, sandboxProjectErr := "", error(nil)
+	var pendingCallerRow session.InstanceData
 	if isSandbox {
+		// Committed and pending ownership are judged under ONE lock, so a
+		// commit landing between them can never read as gone (#6708 review).
 		var proj sandboxProject
-		if proj, sandboxProjectErr = s.manager.sandboxProjectOf(sandboxOwnerID); sandboxProjectErr == nil {
+		proj, pendingCallerRow = s.manager.sandboxCallerView(sandboxOwnerID)
+		if proj.repoID != "" {
 			sandboxProjectID = proj.repoID
 			req.RepoID = proj.repoID
+		} else {
+			sandboxProjectErr = sandboxRefusal("the credential's session is no longer tracked")
 		}
 	}
 	// Sample before the rows so reconciliation delay is measured against the
 	// projection returned with this response.
 	operationClockMS := operationClockMilliseconds()
 	// Read instances AND the skip set in ONE acquisition of m.mu, not as
-	// separate Snapshot+SkippedRepos calls, so a polling refresh that repairs a
+	// separate Snapshot and skip-set reads, so a polling refresh that repairs a
 	// startup-skipped repo between the two cannot leave the response carrying
 	// the old, incomplete instance list with the new, cleared skip set — a
 	// 'sessions list' would then report the repaired repo as silently empty
 	// instead of refusing the not-yet-complete snapshot (#603 over the wire).
-	instances, skipped := s.manager.SnapshotWithSkipped(req.RepoID)
+	var instances []session.InstanceData
+	var skipped []SkippedRepo
+	if isSandbox && sandboxProjectErr != nil {
+		// The owner is not a committed session: its identity answers from
+		// the pending row already captured under the lock above, and the
+		// all-repos snapshot an unscoped request would build here is
+		// discarded by the projection anyway — skip it (#6708 review).
+	} else {
+		instances, skipped = s.manager.SnapshotWithSkipped(req.RepoID)
+	}
 	alarms := s.deliveryAlarms(req.RepoID)
 	if isSandbox {
 		instances = projectRowsForSandbox(instances, sandboxProjectID, sandboxProjectErr == nil)
 		resp.Caller = sandboxOwnerID
+		if sandboxProjectErr != nil {
+			// The owner is not a committed session. If a still-provisioning
+			// create carries its id the credential is mid-registration:
+			// answer IDENTITY only — the caller's own provisional row, never
+			// the project, because the create may never commit and authority
+			// must not start before it does (#6708 review). Otherwise the
+			// caller is gone — killed, removed, or lost with a create that
+			// never committed — and the wire says so instead of leaving the
+			// caller to poll out a window that cannot close (#6690). The
+			// pending row was captured under the same lock that judged the
+			// committed set, so gone is decided from one consistent view.
+			if pendingCallerRow.ID != "" {
+				instances = []session.InstanceData{sandboxSafeInstanceData(pendingCallerRow)}
+			} else {
+				resp.CallerGone = true
+			}
+		}
 		// Project only what the sandbox scope HONORS, not the operator's full
 		// triple: every bit here is a promise that the daemon honors that wire
 		// field for this credential, and the client's preflight refuses a pick

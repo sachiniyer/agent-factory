@@ -19,7 +19,12 @@ import (
 // production.
 var testHookCreateLimitObservedBeforePublication = func() {}
 
-func (m *Manager) CreateSession(ctx context.Context, req CreateSessionRequest) (_ session.InstanceData, retErr error) {
+// createSession is one session-create attempt. CreateSession, the exported
+// entry point, wraps it in the task-fire worktree-setup retry (#7969): a fire
+// whose start died inside `git worktree add` — and whose failed-create teardown
+// proved it left nothing behind — is re-attempted a small bounded number of
+// times, because the observed transient clears in well under a second.
+func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (_ session.InstanceData, retErr error) {
 	// CreateSession owns the portion of the pre-reservation boundary before it
 	// delegates to reserveCreate. That function takes ownership from its entry to
 	// the exact reservedTitles commit. The two defers make the whole interval
@@ -61,7 +66,14 @@ func (m *Manager) CreateSession(ctx context.Context, req CreateSessionRequest) (
 		// ListPrograms (#1970) answers by calling the same function rather than
 		// restating the precedence — so the program a picker labels "repo default"
 		// cannot disagree with the one a real create picks.
-		req.Program = defaultProgramFor(cfg.DefaultProgram, req.RepoPath)
+		//
+		// A project config that cannot be read refuses the create rather than
+		// start it on the global default (#7077 review).
+		program, err := defaultProgramFor(cfg.DefaultProgram, req.RepoPath)
+		if err != nil {
+			return session.InstanceData{}, fmt.Errorf("cannot pick the default program for this session: %w", err)
+		}
+		req.Program = program
 	}
 	// The project's default credential account (#3386), from the same op-entry
 	// snapshot. It runs after the program is settled — an account belongs to ONE
@@ -110,20 +122,20 @@ func (m *Manager) CreateSession(ctx context.Context, req CreateSessionRequest) (
 	// one identity with another.
 	createdAt := time.Now()
 	pending := session.InstanceData{
-		ID:            session.NewInstanceID(),
-		TaskID:        req.TaskID,
-		Title:         title,
-		Path:          workspace,
-		Status:        session.Loading,
-		Liveness:      session.LiveReady,
-		InFlightOp:    session.OpCreating,
-		TaskRunActive: req.TaskID != "",
-		BacklogItem:   req.BacklogItem,
-		CreatedAt:     createdAt,
-		UpdatedAt:     createdAt,
-		Prompt:        req.Prompt,
-		Program:       req.Program,
-		Worktree:      session.GitWorktreeData{RepoPath: repo.IdentityPath()},
+		ID:                session.NewInstanceID(),
+		TaskID:            req.TaskID,
+		TaskTargetSession: req.TaskTargetSession,
+		Title:             title,
+		Path:              workspace,
+		Status:            session.Loading,
+		Liveness:          session.LiveReady,
+		InFlightOp:        session.OpCreating,
+		TaskRunActive:     req.TaskID != "",
+		CreatedAt:         createdAt,
+		UpdatedAt:         createdAt,
+		Prompt:            req.Prompt,
+		Program:           req.Program,
+		Worktree:          session.GitWorktreeData{RepoPath: repo.IdentityPath()},
 	}
 	key := daemonInstanceKey(repo.ID, title)
 	// Bind the minted instance id onto the task's durable fire marker (#5503):
@@ -187,7 +199,7 @@ func (m *Manager) CreateSession(ctx context.Context, req CreateSessionRequest) (
 		CreatedAt:                      pending.CreatedAt,
 		Title:                          title,
 		TaskID:                         req.TaskID,
-		BacklogItem:                    req.BacklogItem,
+		TaskTargetSession:              req.TaskTargetSession,
 		Path:                           workspace,
 		RepoIdentityPath:               repo.IdentityPath(),
 		Program:                        req.Program,
@@ -197,6 +209,7 @@ func (m *Manager) CreateSession(ctx context.Context, req CreateSessionRequest) (
 		RestoreTabs:                    req.restoreTabs,
 		CreatedBySandbox:               req.createdBySandbox,
 		PendingRecreateNotice:          req.pendingRecreateNotice,
+		ConfigSnapshot:                 req.configSnapshot,
 		BranchPrefix:                   &frozenBranchPrefix,
 		ProvisionSessionEnvPassthrough: append([]string(nil), cfg.SessionEnvPassthrough...),
 		// Mints and revokes this session's credential, driven by the RUNTIME's
@@ -209,9 +222,44 @@ func (m *Manager) CreateSession(ctx context.Context, req CreateSessionRequest) (
 		// and replacement paths cannot differ on it.
 		SandboxCredentials: newSandboxCredentials(m, pending.ID),
 	}
+	// Bind the exact worktree path the create is about to place onto the task's
+	// durable fire marker (#6259): the local backend invokes this the instant
+	// before `git worktree add` runs, so a daemon killed between the worktree
+	// add and the record commit leaves a leftover whose path the marker already
+	// proves. No-op when the create carries no fire marker.
+	if fireTask != "" {
+		launchOpts.BeforeWorktreeCreate = func(wtPath string) {
+			noteTaskFireWorktree(fireTask, wtPath)
+		}
+	}
 	// The backend/target selection comes from the one resolver validation used.
 	req.applyBackendSelection(&launchOpts)
+	// Journal the attempt BEFORE session.NewInstance can spawn anything (#6301):
+	// the fire-marker binds above exist only on the fire path, so this entry is
+	// the only durable record of a plain create's minted id — and therefore the
+	// only proof a later startup sweep can use on a session that new-session
+	// stamped AF_INSTANCE_ID with it but a crash left unrecorded. A failed write
+	// degrades the sweep, never the create: the residue stays for af doctor
+	// either way. The clears below follow the rule that a marker survives only
+	// while a possibly-live, unrecorded session may carry its id — every
+	// settled outcome (a committed row, a conclusively-answered teardown, or
+	// nothing ever spawned) drops it.
+	if err := notePendingCreate(pendingCreateMarker{
+		InstanceID:  pending.ID,
+		RepoID:      repo.ID,
+		Title:       title,
+		SessionName: tmux.SanitizedNameForRepo(title, repo.IdentityPath()),
+		Program:     req.Program,
+		MintedAt:    createdAt.UTC().Format(time.RFC3339Nano),
+	}); err != nil {
+		m.warn().Printf("create of session %q: could not journal the pending create (a crash-leftover would stay unprovable): %v", title, err)
+	}
 	instance, err := session.NewInstance(launchOpts)
+	if instance != nil && req.configSnapshot != nil {
+		// The create's reads answer from the snapshot primed before it (#7084);
+		// once the create returns, the session reads its config afresh.
+		defer instance.ReleaseConfigSnapshot()
+	}
 	// A create that does not finish must not leave a live credential behind
 	// (#3012 review). The mint happens INSIDE NewInstance, so a provisioning
 	// failure after it — or any later abandonment on this path — would otherwise
@@ -253,6 +301,8 @@ func (m *Manager) CreateSession(ctx context.Context, req CreateSessionRequest) (
 			// clients delete the only visible handle to a tombstone that IS durable on
 			// disk, which is the opposite of what retaining it was for.
 			settleRetainedCreate(orphan.OrphanRecord())
+			// The committed row now owns this id; the journal entry is stale.
+			clearPendingCreate(pending.ID)
 			// COMMITTED on the wire (#3233): the row is durable and holds the title,
 			// so a plain error with an empty InstanceData would read as
 			// failed-nothing-committed and invite an immediate retry against a name
@@ -260,6 +310,11 @@ func (m *Manager) CreateSession(ctx context.Context, req CreateSessionRequest) (
 			return orphan.OrphanRecord().ToInstanceData(), &mutationCommittedError{err: fmt.Errorf("failed to create instance %q, and the sandbox provisioned for it could not be confirmed torn down; it is recorded and the daemon will keep retrying that cleanup — the record clears once it succeeds: %w",
 				title, err)}
 		}
+		// NewInstance failed before anything spawned — no session can carry the
+		// journaled id. A failed keepFailedCreate above reaches no clear on
+		// purpose: its row could not be made durable, so the journal stays as
+		// the next startup's only proof of whatever the attempt left behind.
+		clearPendingCreate(pending.ID)
 		return session.InstanceData{}, err
 	}
 	settleHookCreate := instance.HoldHookProgressUntilCreateSettled()
@@ -317,6 +372,8 @@ func (m *Manager) CreateSession(ctx context.Context, req CreateSessionRequest) (
 			// durable record is one no operator surface could ever revoke.
 			createCommitted = true
 			settleRetainedCreate(instance)
+			// Committed row owns the id; the journal entry is stale.
+			clearPendingCreate(pending.ID)
 			// COMMITTED on the wire too (#3233): the row and workspace are durable,
 			// so the retained projection rides back with the marker — a plain error
 			// with an empty InstanceData reads as failed-nothing-committed and
@@ -355,12 +412,30 @@ func (m *Manager) CreateSession(ctx context.Context, req CreateSessionRequest) (
 					title, instance.GetWorktreePath(), errors.Join(serr, killErr, keepErr))
 			}
 			settleRetainedCreate(instance)
+			// Committed row owns the id; the journal entry is stale.
+			clearPendingCreate(pending.ID)
 			// Same committed contract as the unknown-start branch above (#3233):
 			// the tombstoned row is durable and the daemon owns its cleanup retry.
 			return instance.ToInstanceData(), &mutationCommittedError{err: fmt.Errorf("failed to start instance %q, and its cleanup could not complete safely, so its workspace was left in place; the session is recorded and the daemon will keep retrying the cleanup — it will clear once that succeeds: %w",
 				title, errors.Join(serr, killErr))}
 		}
-		return session.InstanceData{}, fmt.Errorf("failed to start instance: %w", serr)
+		// Teardown answered (dead or never spawned), so nothing live can carry
+		// the journaled id. The failed keepFailedCreate above deliberately
+		// reaches no clear: an unrecorded leftover may still be out there.
+		clearPendingCreate(pending.ID)
+		finalErr := fmt.Errorf("failed to start instance: %w", serr)
+		if req.TaskOrigin && killErr == nil && session.IsWorktreeSetupError(serr) && instance.FailedCreateCleanupProvedClear() {
+			// The ONE failure a task fire may re-attempt (#7969): the start
+			// died inside git worktree setup, and the failed attempt's own
+			// teardown PROVED it left nothing behind — its bounded cleanup
+			// answered every step with no error, so no worktree dir, no
+			// registration, no branch and no record survives. A settled-but-
+			// errored cleanup, an unknown one, a pane the teardown could not
+			// confirm dead (killErr != nil), or any other start failure keeps
+			// today's single shot.
+			finalErr = &worktreeSetupRetriable{err: finalErr}
+		}
+		return session.InstanceData{}, finalErr
 	}
 	if instance.LimitReached() {
 		testHookCreateLimitObservedBeforePublication()
@@ -372,7 +447,10 @@ func (m *Manager) CreateSession(ctx context.Context, req CreateSessionRequest) (
 	// own persist and EventSessionCreated rather than in a second write behind
 	// them. Never for an ordinary create: starting fresh is what those ARE.
 	if req.replacesReapedRecord {
-		instance.NoteRecreateContext()
+		outcome := instance.NoteRecreateContext()
+		if req.recreateOutcome != nil {
+			*req.recreateOutcome = outcome
+		}
 	}
 	data := instance.ToInstanceData()
 	conversationToken := instance.AgentRuntimeToken()
@@ -409,14 +487,20 @@ func (m *Manager) CreateSession(ctx context.Context, req CreateSessionRequest) (
 		// Same rule as the start-failure path above, minus the remedy: the record
 		// write is what just failed, so keeping a record is not available. Report the
 		// leftovers loudly instead of silently releasing the title over them (#1917).
+		// Kill could not answer, so a possibly-live session now has no committed
+		// row — the journal entry stays as the next startup's only proof of it.
 		if killErr := instance.Kill(); session.TeardownStateUnknown(killErr) {
 			return session.InstanceData{}, fmt.Errorf("failed to record session %q, and its cleanup could not complete safely — its workspace may still be on disk at %s and must be cleaned up by hand: %w",
 				title, instance.GetWorktreePath(), errors.Join(persistErr, killErr))
 		}
+		// Kill answered; nothing live can carry the journaled id.
+		clearPendingCreate(pending.ID)
 		return session.InstanceData{}, persistErr
 	}
 	settleHookCreate()
 	creatingProjectionSettled = true
+	// The committed row owns this id now; the journal entry is stale.
+	clearPendingCreate(pending.ID)
 	// The session is on the roster and persisted, so its credential is now owned
 	// by the ordinary lifecycle — KillSession and archive revoke it from here.
 	createCommitted = true
@@ -435,54 +519,6 @@ func (m *Manager) CreateSession(ctx context.Context, req CreateSessionRequest) (
 // Production never reassigns it.
 var backendKindForCreate = session.BackendKindFor
 
-// stampProjectDeleteLocked records that this repo's delete fence just changed
-// state. The caller MUST already hold m.mu — the stamp has to be atomic with the
-// fence mutation it describes, or a create could observe one without the other.
-func (m *Manager) stampProjectDeleteLocked(repoID string) {
-	if m.projectDeleteLastSeq == nil {
-		m.projectDeleteLastSeq = make(map[string]uint64)
-	}
-	m.projectDeleteSeq++
-	m.projectDeleteLastSeq[repoID] = m.projectDeleteSeq
-}
-
-// projectDeleteSeqNow samples the fence-transition counter for a caller that
-// does not hold m.mu.
-//
-// It takes NO repo id, which is the entire point: reserveCreate must sample
-// before config.RepoFromPath, and that call is what produces the id (#2947).
-func (m *Manager) projectDeleteSeqNow() uint64 {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.projectDeleteSeq
-}
-
-// projectDeleteMovedLocked reports whether this repo's fence has changed state
-// since the given sample. The caller MUST already hold m.mu.
-//
-// Strictly greater, deliberately. A delete whose last transition is EQUAL to the
-// sample completed before the sample was taken, which is ordinary history rather
-// than a race — treating it as one would strand every project that is ever
-// deleted and re-created.
-func (m *Manager) projectDeleteMovedLocked(repoID string, since uint64) bool {
-	return m.projectDeleteLastSeq[repoID] > since
-}
-
-// projectDeleteRefusal builds the refusal every delete-fence arm returns, so the
-// three of them cannot drift in wording or in what they promise the caller.
-//
-// inProgress distinguishes a delete still running from one that finished while
-// this create was outside m.mu; the guidance differs, and a create told to
-// "retry after deletion finishes" about a delete that already finished would be
-// telling the user to wait for nothing.
-func projectDeleteRefusal(repoID string, inProgress bool) error {
-	err := fmt.Errorf("project %s is being deleted; retry the session create after deletion finishes", repoID)
-	if !inProgress {
-		err = fmt.Errorf("project %s was being deleted while this session create resolved its backend; nothing was created — retry if the project still exists", repoID)
-	}
-	return err
-}
-
 // admitTaskRunFast is the pre-resolver half of the task-run cap, for a caller
 // that does not hold m.mu. It returns the SAME errAtConcurrencyLimit sentinel as
 // the authoritative check, so the watch-delivery path cannot tell the two apart
@@ -491,17 +527,6 @@ func (m *Manager) admitTaskRunFast(repoID, taskID string, limit int) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.admitTaskRunLocked(repoID, taskID, limit)
-}
-
-// projectDeleteStateFor answers, in ONE acquisition, whether this repo has a
-// delete running now or has had one transition since the given sample. Both
-// readings must come from the same acquisition: taken separately they could
-// describe different instants and a delete could slip between them.
-func (m *Manager) projectDeleteStateFor(repoID string, since uint64) (active, moved bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	_, active = m.projectDeletes[repoID]
-	return active, m.projectDeleteMovedLocked(repoID, since)
 }
 
 // repoFromPathForCreate resolves the request's path to a repo identity. A
@@ -618,17 +643,19 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 		runtimeKind = session.BackendHook
 	}
 	backendOpts := req.backendSelection()
-	if kind, kerr := createBackendKind(req, workspace); kerr == nil {
+	// A kerr means either an unusable `backend` value or, since #5807, an in-repo
+	// project config that exists but cannot be resolved (broken TOML, invalid
+	// value). The canonical refusal used to live at NewInstance, but since #5801
+	// that lands AFTER renameArchivedForReuseLocked has relocated and re-keyed the
+	// archived session for a create that can never succeed, with no rollback
+	// (#2127, #2415). Capture here and refuse below, ahead of the rename, mirroring
+	// the unlisted --host hoist (#5744/#6988). The in-place/off-box contradiction
+	// is resolved here too but REPORTED below, ahead of the archived rename and
+	// behind the project-delete fence, exactly where it was (#2778/#2415).
+	kind, backendResolveErr := createBackendKind(req, workspace)
+	if backendResolveErr == nil {
 		runtimeKind = kind
 	}
-	// A kerr means an invalid backend value. Leave the conservative default above
-	// and let NewInstance surface the canonical error rather than duplicating it.
-	//
-	// The in-place/off-box contradiction is resolved here too but REPORTED below,
-	// inside the lock, at the point it was refused before. Hoisting the resolution
-	// must not hoist the refusal: reserveCreate's admission order is load-bearing
-	// (#2778/#2415), and this check has to stay ahead of the archived-name-reuse
-	// rename and behind the project-delete fence, exactly where it was.
 	inPlaceConflict := session.InPlaceBackendConflict(backendOpts, workspace)
 	nameNamespace := runtimeNamespaceForKind(runtimeKind)
 
@@ -667,6 +694,14 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 	if deleting || m.projectDeleteMovedLocked(repo.ID, deleteSeq) {
 		return nil, "", nil, nil, projectDeleteRefusal(repo.ID, deleting)
 	}
+	// A root-agent create's own commit check, in this same section: the title
+	// reserved below is what DeleteProject's fence installation is serialized
+	// against (rootCommitRefusalLocked, #7182).
+	if req.rootCommitGuard != nil {
+		if err := req.rootCommitGuard(); err != nil {
+			return nil, "", nil, nil, err
+		}
+	}
 	if err := m.refreshLocked(); err != nil {
 		return nil, "", nil, nil, err
 	}
@@ -690,6 +725,12 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 		return nil, "", nil, nil, err
 	}
 
+	// Refuse the captured backend-resolution error before the archived rename
+	// (see the capture above); InPlaceBackendConflict's nil-on-error clause
+	// would otherwise carry it straight into the rename.
+	if backendResolveErr != nil {
+		return nil, "", nil, nil, backendResolveErr
+	}
 	// An in-place session and an off-box runtime are contradictory, and
 	// NewInstance is where that is enforced — but it runs long after this
 	// function, and this function MUTATES (#2778). For an explicit title held
@@ -704,9 +745,9 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 	// after provisioning work has begun.
 	//
 	// Through session.InPlaceBackendConflict rather than a local comparison
-	// against runtimeKind, so the daemon's answer and NewInstance's cannot drift
-	// — including on the deliberate non-firing for a backend value that will not
-	// resolve, which belongs to the factory's canonical error.
+	// against runtimeKind, so the daemon's answer and NewInstance's cannot drift.
+	// A kind that will not resolve yields nil here; the backendResolveErr check
+	// above carries the canonical factory error instead.
 	if inPlaceConflict != nil {
 		return nil, "", nil, nil, inPlaceConflict
 	}
@@ -898,12 +939,14 @@ func (m *Manager) keepUncertainCreate(repoID, title string, instance *session.In
 func (m *Manager) persistFailedCreate(repoID, title string, instance *session.Instance) error {
 	key := daemonInstanceKey(repoID, title)
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.instances[key] = instance
-	if err := appendInstanceData(repoID, instance.ToInstanceData()); err != nil {
+	err := appendInstanceData(repoID, instance.ToInstanceData())
+	if err != nil {
 		delete(m.instances, key)
+		m.mu.Unlock()
 		return err
 	}
 	instance.PinStorageRepoID(repoID)
+	m.mu.Unlock()
 	return nil
 }

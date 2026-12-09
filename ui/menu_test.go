@@ -731,13 +731,13 @@ func TestMenuNormalWidthSurfacesTabAndPaneManagement(t *testing.T) {
 			t.Fatalf("normal-width footer missing %q:\n%s", want, out)
 		}
 	}
-	if strings.Contains(out, "S split pane") {
-		t.Fatalf("normal-width footer must not advertise split without a preview:\n%s", out)
+	if strings.Contains(out, "S keep preview") {
+		t.Fatalf("normal-width footer must not advertise keep preview without a preview:\n%s", out)
 	}
 
 	m.SetSplitPaneAvailable(true)
-	if out = m.String(); !strings.Contains(out, "S split pane") {
-		t.Fatalf("normal-width footer missing split hint while preview is active:\n%s", out)
+	if out = m.String(); !strings.Contains(out, "S keep preview") {
+		t.Fatalf("normal-width footer missing keep-preview hint while preview is active:\n%s", out)
 	}
 }
 
@@ -795,7 +795,7 @@ func TestMenuPaneHintsFollowFocus(t *testing.T) {
 	}
 	m.SetSplitPaneAvailable(true)
 	if !has(keys.KeySplitPane) {
-		t.Errorf("tree focus must advertise split pane while a preview can be committed; options=%v", m.options)
+		t.Errorf("tree focus must advertise keep preview while a preview can be committed; options=%v", m.options)
 	}
 	m.SetSplitPaneAvailable(false)
 
@@ -812,7 +812,7 @@ func TestMenuPaneHintsFollowFocus(t *testing.T) {
 	}
 	m.SetSplitPaneAvailable(true)
 	if !has(keys.KeySplitPane) {
-		t.Errorf("a focused pane must advertise split pane while a preview can be committed; options=%v", m.options)
+		t.Errorf("a focused pane must advertise keep preview while a preview can be committed; options=%v", m.options)
 	}
 }
 
@@ -875,8 +875,8 @@ func TestMenuNarrowPaneFocusDoesNotShowHideWithoutOpen(t *testing.T) {
 }
 
 // TestMenuCollapsesTheScrollPairIntoOneHint is #2580 item 1. Both scroll
-// bindings carry the identical desc "preview scroll", so the row spent 44 cells
-// saying one thing twice — `ctrl+u preview scroll · ctrl+d preview scroll` — in
+// bindings carry the identical desc "scroll pane", so the row spent 44 cells
+// saying one thing twice — `ctrl+u scroll pane · ctrl+d scroll pane` — in
 // a row that sheds hints by width. The pair renders as one chip, the form the
 // help overlay already uses for it.
 func TestMenuCollapsesTheScrollPairIntoOneHint(t *testing.T) {
@@ -886,10 +886,10 @@ func TestMenuCollapsesTheScrollPairIntoOneHint(t *testing.T) {
 	m.SetSize(200, 1)
 
 	out := xansi.Strip(m.String())
-	if got := strings.Count(out, "preview scroll"); got != 1 {
+	if got := strings.Count(out, "scroll pane"); got != 1 {
 		t.Fatalf("the scroll description renders %d times, want 1:\n%s", got, out)
 	}
-	if !strings.Contains(out, "ctrl+u/ctrl+d preview scroll") {
+	if !strings.Contains(out, "ctrl+u/ctrl+d scroll pane") {
 		t.Fatalf("the pair must render as one chip:\n%s", out)
 	}
 }
@@ -916,7 +916,7 @@ func TestMenuScrollChipFollowsRebinds(t *testing.T) {
 	m.SetSize(200, 1)
 
 	out := xansi.Strip(m.String())
-	if !strings.Contains(out, "ctrl+b/ctrl+f preview scroll") {
+	if !strings.Contains(out, "ctrl+b/ctrl+f scroll pane") {
 		t.Fatalf("the chip must name the effective bindings:\n%s", out)
 	}
 }
@@ -1086,7 +1086,7 @@ func TestMoveTabChipAbsentsWhenBothHalvesSuppress(t *testing.T) {
 
 // TestScrollChipNoDanglingSlashOnPartnerSuppress: archive = "ctrl+d" takes
 // scroll_down's only default, suppressing the partner. The chip must degrade to
-// "ctrl+u preview scroll", not "ctrl+u/ preview scroll".
+// "ctrl+u scroll pane", not "ctrl+u/ scroll pane".
 func TestScrollChipNoDanglingSlashOnPartnerSuppress(t *testing.T) {
 	t.Cleanup(func() {
 		if err := keys.ApplyOverrides(nil); err != nil {
@@ -1102,20 +1102,20 @@ func TestScrollChipNoDanglingSlashOnPartnerSuppress(t *testing.T) {
 	m.SetSize(200, 1)
 
 	out := xansi.Strip(m.String())
-	if strings.Contains(out, "/ preview scroll") {
+	if strings.Contains(out, "/ scroll pane") {
 		t.Fatalf("scroll chip malforms with a dangling slash over the empty partner:\n%s", out)
 	}
-	if !strings.Contains(out, "ctrl+u preview scroll") {
+	if !strings.Contains(out, "ctrl+u scroll pane") {
 		t.Fatalf("the surviving direction must render as a single-key chip:\n%s", out)
 	}
-	if got := strings.Count(out, "preview scroll"); got != 1 {
+	if got := strings.Count(out, "scroll pane"); got != 1 {
 		t.Fatalf("the scroll chip must render once, got %d:\n%s", got, out)
 	}
 }
 
 // TestScrollChipNoDanglingSlashOnLeadingSuppress: up = "ctrl+u" takes
 // scroll_up's only default, suppressing the leading half. The chip must degrade
-// to "ctrl+d preview scroll", not "/ctrl+d preview scroll".
+// to "ctrl+d scroll pane", not "/ctrl+d scroll pane".
 func TestScrollChipNoDanglingSlashOnLeadingSuppress(t *testing.T) {
 	t.Cleanup(func() {
 		if err := keys.ApplyOverrides(nil); err != nil {
@@ -1131,19 +1131,19 @@ func TestScrollChipNoDanglingSlashOnLeadingSuppress(t *testing.T) {
 	m.SetSize(200, 1)
 
 	out := xansi.Strip(m.String())
-	if strings.Contains(out, "/ctrl+d preview scroll") {
+	if strings.Contains(out, "/ctrl+d scroll pane") {
 		t.Fatalf("scroll chip malforms with a dangling slash over the empty leading half:\n%s", out)
 	}
-	if !strings.Contains(out, "ctrl+d preview scroll") {
+	if !strings.Contains(out, "ctrl+d scroll pane") {
 		t.Fatalf("the surviving direction must render as a single-key chip:\n%s", out)
 	}
-	if got := strings.Count(out, "preview scroll"); got != 1 {
+	if got := strings.Count(out, "scroll pane"); got != 1 {
 		t.Fatalf("the scroll chip must render once, got %d:\n%s", got, out)
 	}
 }
 
 // The footer must not offer a key that cannot fire from the state it is shown
-// in. menu.go already gates several — `S split pane` on a live preview (#1419),
+// in. menu.go already gates several — `S keep preview` on a live preview (#1419),
 // the scroll pair on a truthful history owner, tab verbs on TabManagement,
 // retry/handoff on a limit wall — and the whole tree row on StateEmpty. These
 // two were the ungated ones, and each is a documented no-op in the state it was

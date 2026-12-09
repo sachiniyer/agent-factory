@@ -2,15 +2,15 @@ package session
 
 import (
 	"fmt"
-	"os"
+	"iter"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/handoff"
 	"github.com/sachiniyer/agent-factory/internal/agentaccount"
-	"github.com/sachiniyer/agent-factory/internal/pathutil"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
@@ -41,20 +41,44 @@ type conversationCarry struct {
 	// aux is Claude's per-session directory (tool results, subagent
 	// transcripts), relative to both homes. Empty for codex.
 	aux string
+	// claudeProjects is every project directory, relative to a Claude config
+	// dir, that locateClaude searched for the transcript: the staleness check
+	// reads the same set (#7177).
+	claudeProjects []string
+	// claudeLaunchDir is the directory locateClaude resolved the conversation
+	// was launched in; the staleness check counts only conversations whose
+	// transcripts record it (#7208).
+	claudeLaunchDir string
 	// committed marks a carry re-planned from a pending record: the identity
 	// checkpoint only records a carry whose pre-commit copy landed.
 	committed bool
+	// srcFiles is the source store's plain rollouts as locateCodex enumerated
+	// them, reused by the staleness check of the same plan rather than walked
+	// again under the swap's fences (#7152). The plan clears it before it
+	// returns, so a recorded plan never holds the listing.
+	srcFiles map[string]struct{}
+	// srcStore, when set, is the source store snapshot require_carry's
+	// check-ahead shares between sessions (carryAheadStores): the Codex
+	// source checks read it instead of walking the store. The live swap never
+	// sets it, and the plan clears it before it returns.
+	srcStore *codexStoreSnapshot
+	// dstStore is srcStore for the target's store, set when require_carry
+	// asks against a target (AccountSwapCarryRefusalTo).
+	dstStore *codexStoreSnapshot
+	// newerIsEvidence is the session's newerConversationCountsAgainstCarry:
+	// whether a newer conversation in a launch directory shows the session
+	// moved on from the carried one, counting a directory af could not resolve
+	// (#7272). Nil counts every newer conversation.
+	newerIsEvidence func(launchDir string) bool
 }
 
-// HandoffConversation reports what a same-agent replacement can read of its
-// predecessor's conversation. The zero value is today's cross-agent-style
-// fresh start, where no carry applied at all.
-type HandoffConversation struct {
-	// Carried means the replacement resumes the outgoing conversation.
-	Carried bool
-	// CarryFailure is the clause explaining why a carry that applied fell back
-	// to a fresh conversation.
-	CarryFailure string
+// newerCounts reports whether a newer conversation in launchDir is evidence
+// against the carry. Only where af owns the directory the agent runs in
+// exclusively, the rule the restore path applies (#7227): in the user's own
+// checkout their own claude or codex files conversations too, so a newer one
+// there says nothing about this session.
+func (c *conversationCarry) newerCounts(launchDir string) bool {
+	return c.newerIsEvidence == nil || c.newerIsEvidence(launchDir)
 }
 
 var providerConversationIDRE = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
@@ -64,6 +88,29 @@ var providerConversationIDRE = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-
 // account (#4367). Gemini records no conversation id af can address.
 func carrySupportedAgent(agent string) bool {
 	return agent == tmux.ProgramClaude || agent == tmux.ProgramCodex
+}
+
+// AccountSwapCarryRecorded is the in-memory precondition of a carry: a
+// carry-supporting provider with a recorded conversation that belongs to it.
+// The provider is what the launch command resolves to (resolvedAgentLocked,
+// the #6811 resolver), not the configured enum, so a program-override
+// session is judged by the runtime it actually runs. A local claude/codex
+// session with no recorded conversation — or one recorded under a different
+// provider — reads false, matching admission's "no recorded conversation id"
+// refusal (#6817 review). It reads no file, so it is safe under a manager
+// lock; whether the carry would actually happen is AccountSwapCarryPossible.
+func (i *Instance) AccountSwapCarryRecorded() bool {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	agent := i.resolvedAgentLocked()
+	if !carrySupportedAgent(agent) {
+		return false
+	}
+	conv := i.reportedConversation
+	if len(i.Tabs) > 0 {
+		conv = i.Tabs[0].Conversation
+	}
+	return conv.HasID() && conv.Agent == agent
 }
 
 // AccountSwapCarryIntended reports whether a same-agent account swap would
@@ -110,12 +157,28 @@ type accountSwapCarryRequest struct {
 	workDir string
 	// fallback is a carry failure this attempt already hit.
 	fallback string
+	// sourceOnly plans without a target account: every check that needs only
+	// the outgoing side runs, and target is ignored. AccountSwapCarryPossible
+	// asks it before any target is chosen (#7152).
+	sourceOnly bool
+	// stores, when set, answers the Codex source checks from a shared
+	// snapshot of the source store instead of walking it (#7156 review
+	// P2-1). Only the check-ahead sets it; the live swap walks the store.
+	stores *codexStoreCache
+	// newerIsEvidence is the session's newerConversationCountsAgainstCarry.
+	// Both the live swap and the check-ahead pass it, so they judge a newer
+	// conversation alike (#7227).
+	newerIsEvidence func(launchDir string) bool
 }
 
 // planAccountSwapCarry decides whether a swap carries its conversation. It
 // returns the carry to perform, or the reason a carry that applies cannot
 // happen; (nil, "") means no carry applies (a cross-agent handoff, or an agent
 // without verified carry support), which keeps today's fresh start unchanged.
+//
+// It is also require_carry's answer before a target exists
+// (AccountSwapCarryPossible, sourceOnly): a refusal that needs only the
+// outgoing side belongs outside the target block, so both callers see it.
 func planAccountSwapCarry(req accountSwapCarryRequest) (*conversationCarry, string) {
 	if req.crossAgent || !carrySupportedAgent(req.agent) {
 		return nil, ""
@@ -123,7 +186,8 @@ func planAccountSwapCarry(req accountSwapCarryRequest) (*conversationCarry, stri
 	if req.fallback != "" {
 		return nil, req.fallback
 	}
-	carry := &conversationCarry{agent: req.agent, id: strings.TrimSpace(req.outgoing.ID), sourceAccount: req.current}
+	carry := &conversationCarry{agent: req.agent, id: strings.TrimSpace(req.outgoing.ID), sourceAccount: req.current,
+		newerIsEvidence: req.newerIsEvidence}
 	if pending := req.pending; pending != nil && pending.To == req.target {
 		// A committed transaction already chose its conversation. Never start a
 		// new carry after the checkpoint: the live slot no longer describes the
@@ -134,23 +198,25 @@ func planAccountSwapCarry(req accountSwapCarryRequest) (*conversationCarry, stri
 		carry.id, carry.sourceAccount, carry.committed =
 			pending.CarriedConversationID, pending.CarrySourceAccount, true
 	} else if !req.outgoing.HasID() || req.outgoing.Agent != req.agent {
-		return nil, fmt.Sprintf("af had no recorded %s conversation id for the previous session", req.agent)
+		return nil, fmt.Sprintf(carryUnrecordedFormat, req.agent)
 	}
 	if !providerConversationIDRE.MatchString(carry.id) {
-		return nil, fmt.Sprintf("the recorded conversation id is not a %s session id", req.agent)
+		return nil, fmt.Sprintf(carryForeignIDFormat, req.agent)
 	}
 	home, err := config.GetConfigDir()
 	if err != nil {
-		return nil, "af could not locate its account registry"
+		return nil, carryNoRegistryReason
 	}
-	target, err := agentaccount.Selected(home, req.agent, req.target)
-	if err != nil || target.Dir == "" {
-		// resolveAccountForProvision reports the real refusal for this.
-		return nil, "the new account's home could not be resolved"
-	}
-	carry.dstHome = target.Dir
-	if carry.dstRoot, err = accountCarryRoot(home, req.agent, req.target, target.Dir); err != nil {
-		return nil, "the new account's home is not where af registers accounts"
+	if !req.sourceOnly {
+		target, err := agentaccount.Selected(home, req.agent, req.target)
+		if err != nil || target.Dir == "" {
+			// resolveAccountForProvision reports the real refusal for this.
+			return nil, carryTargetUnresolvedReason
+		}
+		carry.dstHome = target.Dir
+		if carry.dstRoot, err = accountCarryRoot(home, req.agent, req.target, target.Dir); err != nil {
+			return nil, carryTargetMisplacedReason
+		}
 	}
 	srcRoot, sourceReason := carrySourceHome(home, req.agent, carry.sourceAccount, req.program, req.workDir)
 	if sourceReason != "" && !carry.committed {
@@ -161,17 +227,35 @@ func planAccountSwapCarry(req accountSwapCarryRequest) (*conversationCarry, stri
 	// nothing newer to bring; the zero root reads as a missing source.
 	carry.srcHome = srcRoot.dir()
 	carry.srcRoot = srcRoot
+	if req.stores != nil && carry.agent == tmux.ProgramCodex {
+		carry.srcStore = req.stores.snapshot(carry.srcHome, req.outgoing.CapturedAt)
+		if !req.sourceOnly {
+			carry.dstStore = req.stores.snapshot(carry.dstHome, req.outgoing.CapturedAt)
+		}
+	}
 	if reason := carry.locate(req.program, req.workDir); reason != "" {
 		if sourceReason != "" {
 			return nil, sourceReason
 		}
 		return nil, reason
 	}
+	// An operator's standing repair is judged by the restore guard's rule
+	// (staleRecordedCodexDecline): its provenance is re-checked, and only the
+	// threads it overrode are disregarded (#7122).
 	if !carry.committed {
-		if reason := carry.staleReason(req.program, req.workDir); reason != "" {
+		if reason := carry.staleReason(req.program, req.workDir, req.outgoing); reason != "" {
 			return nil, reason
 		}
 	}
+	// Checks on the target come after every check on the source, so the live
+	// swap and the source-only check-ahead give the same answer for the same
+	// source state (#7220 review R4).
+	if !req.sourceOnly && !carry.committed {
+		if reason := carry.targetReason(); reason != "" {
+			return nil, reason
+		}
+	}
+	carry.srcFiles, carry.srcStore, carry.dstStore = nil, nil, nil
 	return carry, ""
 }
 
@@ -182,11 +266,11 @@ func carrySourceHome(home, agent, account, program, workDir string) (carryRoot, 
 	if strings.TrimSpace(account) != "" {
 		source, err := agentaccount.Selected(home, agent, account)
 		if err != nil || source.Dir == "" {
-			return carryRoot{}, fmt.Sprintf("the previous account %q is no longer registered for %s", account, agent)
+			return carryRoot{}, fmt.Sprintf(carrySourceUnregisteredFormat, account, agent)
 		}
 		root, err := accountCarryRoot(home, agent, account, source.Dir)
 		if err != nil {
-			return carryRoot{}, "the previous account's home is not where af registers accounts"
+			return carryRoot{}, carrySourceMisplacedReason
 		}
 		return root, ""
 	}
@@ -194,17 +278,17 @@ func carrySourceHome(home, agent, account, program, workDir string) (carryRoot, 
 	case tmux.ProgramClaude:
 		dir, _, err := claudeTranscriptLaunchContext(program, workDir)
 		if err != nil {
-			return carryRoot{}, "af could not resolve the ambient Claude config directory"
+			return carryRoot{}, carryNoAmbientClaudeReason
 		}
 		return ambientCarryRoot(dir), ""
 	case tmux.ProgramCodex:
 		dir, err := tmux.CodexHomeFromCommand(program, workDir)
 		if err != nil {
-			return carryRoot{}, "af could not resolve the ambient Codex home"
+			return carryRoot{}, carryNoAmbientCodexReason
 		}
 		return ambientCarryRoot(dir), ""
 	}
-	return carryRoot{}, fmt.Sprintf("%s conversations cannot be carried", agent)
+	return carryRoot{}, fmt.Sprintf(carryUnsupportedFormat, agent)
 }
 
 // locate finds the conversation artifact and checks it exists before any
@@ -218,45 +302,15 @@ func (c *conversationCarry) locate(program, workDir string) string {
 	case tmux.ProgramCodex:
 		return c.locateCodex()
 	}
-	return fmt.Sprintf("%s conversations cannot be carried", c.agent)
-}
-
-func (c *conversationCarry) locateClaude(program, workDir string) string {
-	launch, err := tmux.CommandEnvironmentFromCommand(program, workDir)
-	if err != nil || !launch.WorkingDirKnown() {
-		return "af could not resolve the directory Claude files this conversation under"
-	}
-	var refused string
-	for _, project := range claudeProjectCandidates(launch.WorkingDir) {
-		transcript := filepath.Join(project, c.id+".jsonl")
-		roots := []carryRoot{c.srcRoot}
-		if c.committed {
-			roots = append(roots, c.dstRoot)
-		}
-		for _, root := range roots {
-			present, err := probeCarryArtifact(root, transcript)
-			if present {
-				c.transcript = transcript
-				c.aux = filepath.Join(project, c.id)
-				return ""
-			}
-			if path := carrySymlinkPath(err); path != "" && refused == "" {
-				refused = symlinkCarryReason(path)
-			}
-		}
-	}
-	if refused != "" {
-		return refused
-	}
-	return "its transcript is missing from the previous account's home"
+	return fmt.Sprintf(carryUnsupportedFormat, c.agent)
 }
 
 func (c *conversationCarry) locateCodex() string {
-	source, reason := codexRolloutRelPath(c.srcHome, c.id)
+	source, reason := c.codexSourceRelPath()
 	if reason != "" {
 		return reason
 	}
-	existing, reason := codexRolloutRelPath(c.dstHome, c.id)
+	existing, reason := c.codexTargetRelPath()
 	if reason != "" {
 		return reason
 	}
@@ -264,97 +318,120 @@ func (c *conversationCarry) locateCodex() string {
 	case source == "" && (existing == "" || !c.committed):
 		// The sessions tree is walked without following links, so a symlinked
 		// store reads as empty: name the link rather than a missing rollout.
+		// A probe that did not answer, or failed, is no "missing" (#7383).
 		for _, root := range []carryRoot{c.srcRoot, c.dstRoot} {
-			if path := carrySymlinkPath(probeCarryDir(root, "sessions")); path != "" {
+			err := boundedProbeCarryDir(root, "sessions")
+			if path := carrySymlinkPath(err); path != "" {
 				return symlinkCarryReason(path)
 			}
+			if carryLookupUnlooked(err) {
+				return carryUnlookedReason
+			}
 		}
-		return "its rollout is missing from the previous account's home"
+		if reason := c.codexOtherFormsReason(); reason != "" {
+			return reason
+		}
+		return carryRolloutMissingReason
 	case source == "":
 		c.transcript = existing
 	case existing != "" && existing != source:
 		// Codex resolves a thread id by scanning its sessions tree; two rollouts
 		// for one id would leave the resume ambiguous.
-		return "the new account already files this conversation under a different rollout"
+		return carryTargetHoldsOtherRolloutReason
 	default:
 		c.transcript = source
 	}
-	return ""
+	// A plain rollout is not the thread's current one after a backtrack (#7141).
+	if reason := c.codexRevertReason(); reason != "" {
+		return reason
+	}
+	// A paginated fork's rollout holds only the turns after the fork (#7153).
+	return c.codexForkReason(source != "")
 }
 
 // staleCarryReason is what a replacement is told when the recorded
 // conversation is not the one the user was last in.
 const staleCarryReason = "the conversation af recorded is no longer the newest one in this worktree " +
-	"(a new one was started, for example with /clear or /new)"
+	"(a new one was started, for example with /clear or /new, or an older one was resumed)"
 
 // staleReason refuses a carry whose recorded conversation is no longer the
-// newest in this worktree. The recorded id is written at launch and at
-// delivery capture only, so a /clear in Claude or /new in Codex leaves it
-// naming a conversation the user abandoned; resuming that and saying
-// "continue" is worse than a stated fresh start. Newer is by modification
-// time, strictly: the live runtime appends to the conversation it is in.
-func (c *conversationCarry) staleReason(program, workDir string) string {
+// newest in a worktree af owns, or in a directory whose ownership af could not
+// resolve in time (newerConversationCountsAgainstCarry). The recorded id is
+// written at launch and at delivery capture, and a Codex pane that moves to a
+// new thread is re-recorded by its follow loop (#7120); so a /clear in
+// Claude, or a Codex move the follow did not observe (a frozen loop, or one
+// the daemon never saw), leaves it naming a conversation the user abandoned,
+// and resuming that and saying "continue" is worse than a stated fresh start.
+// Newer is by modification time, strictly: the live runtime appends to the
+// conversation it is in. A Claude worktree's conversations are every one
+// filed under any spelling of its path locateClaude searched
+// (claudeCarryStaleness).
+// outgoing is the record being carried; only a Codex operator repair is
+// judged differently, and the kind buys a Claude record nothing — no repair
+// ever writes one.
+func (c *conversationCarry) staleReason(program, workDir string, outgoing AgentConversationData) string {
 	switch c.agent {
 	case tmux.ProgramClaude:
-		transcripts, err := claudeProjectTranscripts(filepath.Join(c.srcHome, filepath.Dir(c.transcript)))
-		if err != nil {
-			return "af could not list the conversations in this worktree to confirm the recorded one is current"
-		}
-		var recorded *claudeTranscript
-		for idx := range transcripts {
-			if strings.EqualFold(transcripts[idx].id, c.id) {
-				recorded = &transcripts[idx]
-			}
-		}
-		if recorded == nil {
-			return "its transcript is missing from the previous account's home"
-		}
-		for _, transcript := range transcripts {
-			if transcript.id != recorded.id && transcript.modTime.After(recorded.modTime) {
-				return staleCarryReason
-			}
-		}
+		return claudeCarryStaleness(c.srcHome, c.claudeProjects, c.claudeLaunchDir, c.transcript, c.id,
+			func() bool { return c.newerCounts(c.claudeLaunchDir) })
 	case tmux.ProgramCodex:
-		return c.staleCodexReason(program, workDir)
+		return c.staleCodexReason(program, workDir, outgoing)
 	}
 	return ""
 }
 
-func (c *conversationCarry) staleCodexReason(program, workDir string) string {
-	recordedPath := filepath.Join(c.srcHome, c.transcript)
-	recorded, err := os.Lstat(recordedPath)
-	if err != nil {
-		return "its rollout is missing from the previous account's home"
-	}
+func (c *conversationCarry) staleCodexReason(program, workDir string, outgoing AgentConversationData) string {
 	// Only rollouts written after the recorded one can be a newer thread, so
 	// only those have their session metadata read: a shared home can hold
 	// thousands of rollouts for other worktrees.
-	files, err := codexRolloutFiles(c.srcHome)
-	if err != nil {
-		return "af could not enumerate the previous account's rollout store"
-	}
-	var newer []string
-	for path := range files {
-		if path == recordedPath {
-			continue
+	var rollouts iter.Seq2[string, rolloutModTime]
+	switch {
+	case c.srcStore != nil:
+		rollouts = c.srcStore.rollouts()
+	case c.srcFiles != nil:
+		rollouts = lstatRolloutModTimes(c.srcFiles)
+	default:
+		files, err := codexRolloutFiles(c.srcHome)
+		if err != nil {
+			return carrySourceStoreUnlistedReason
 		}
-		if info, err := os.Lstat(path); err == nil && info.ModTime().After(recorded.ModTime()) {
-			newer = append(newer, path)
-		}
-	}
-	if len(newer) == 0 {
-		return ""
+		rollouts = lstatRolloutModTimes(files)
 	}
 	launchDir := workDir
 	if launch, err := tmux.CommandEnvironmentFromCommand(program, workDir); err == nil && launch.WorkingDirKnown() {
 		launchDir = launch.WorkingDir
 	}
-	matches, uncorrelated := codexRolloutFilesForWorkingDir(newer, pathutil.ResolveForCompare(launchDir))
-	switch {
-	case len(matches) > 0:
-		return staleCarryReason
-	case uncorrelated > 0:
-		return "af could not confirm the recorded conversation is still the newest one in this worktree"
+	recordedPath := filepath.Join(c.srcHome, c.transcript)
+	var repair operatorRepairWindow
+	if outgoing.CaptureKind == ConversationCaptureOperator {
+		if decline := operatorRepairProvenance(recordedPath, launchDir); decline.reason != "" {
+			return decline.reason
+		}
+		repair = operatorRepairWindowOf(outgoing, time.Now())
+	}
+	// The launch dir is resolved only once a newer rollout exists (#7287
+	// review R3): a carry with nothing newer has nothing to correlate.
+	switch judgeCodexRecordedStaleness(recordedPath, rollouts, boundedLaunchDir(launchDir), repair) {
+	case codexRolloutRecordedGone:
+		return carryRolloutMissingReason
+	case codexRolloutRecordedUnresolved:
+		// Its answered form, gone, refuses whatever a newer thread would
+		// mean, so its non-answer refuses too. The copy reads that file next,
+		// unbounded, after the outgoing agent stops: refusing here keeps a
+		// swap on a dead mount failing before teardown (#7384 review R1).
+		return carryRolloutUnlookedReason
+	case codexRolloutStale:
+		if c.newerCounts(launchDir) {
+			return staleCarryReason
+		}
+	case codexRolloutUncorrelated, codexRolloutUnresolved:
+		// A newer rollout af cannot classify, or one whose correlation needed
+		// a lookup that did not answer within its bound, is a look that failed
+		// only where a newer thread would count; there it refuses, and never
+		// carries a rollout that may be stale (#7279).
+		if c.newerCounts(launchDir) {
+			return carryUncorrelatedReason
+		}
 	}
 	return ""
 }
@@ -362,30 +439,42 @@ func (c *conversationCarry) staleCodexReason(program, workDir string) string {
 // codexRolloutRelPath returns the one rollout for id beneath home, relative to
 // home, or "" when there is none.
 func codexRolloutRelPath(home, id string) (string, string) {
-	var matches []string
 	// A store that cannot be enumerated is not "no match": the walk stops at
 	// the first failure, so the map it leaves behind is partial and the one
 	// match it may hold proves nothing about uniqueness (#5471 review).
 	files, err := codexRolloutFiles(home)
 	if err != nil {
-		return "", "af could not enumerate the Codex rollout store"
+		return "", carryStoreUnlistedReason
 	}
+	return codexRolloutRelPathIn(home, files, id)
+}
+
+// codexRolloutRelPathIn is codexRolloutRelPath over a store already
+// enumerated in full.
+func codexRolloutRelPathIn(home string, files map[string]struct{}, id string) (string, string) {
+	var matches []string
 	for path := range files {
 		if strings.EqualFold(codexConversationIDFromPath(path), id) {
 			matches = append(matches, path)
 		}
 	}
+	return codexRolloutRelPathOf(home, matches)
+}
+
+// codexRolloutRelPathOf is codexRolloutRelPath's answer for the thread's
+// plain rollouts, matches.
+func codexRolloutRelPathOf(home string, matches []string) (string, string) {
 	switch len(matches) {
 	case 0:
 		return "", ""
 	case 1:
 		rel, err := filepath.Rel(home, matches[0])
 		if err != nil || !filepath.IsLocal(rel) {
-			return "", "af could not place the Codex rollout inside its home"
+			return "", carryRolloutMisplacedReason
 		}
 		return rel, ""
 	default:
-		return "", fmt.Sprintf("%d Codex rollouts record this conversation", len(matches))
+		return "", fmt.Sprintf(carryDuplicatedFormat, len(matches))
 	}
 }
 
@@ -405,11 +494,44 @@ func (c *conversationCarry) launch(resolvedProgram string) (string, AgentConvers
 	}, true
 }
 
-// copy performs the carry. Only the transcript decides success.
+// copy performs the carry. Only the transcript decides success. For a codex
+// carry the commit has a second half: the durable carried-prefix watermark
+// telling the usage reader that the copied bytes hold the SOURCE account's
+// claims (#6802 review). A watermark that cannot be recorded does NOT fail
+// the carry (#6776 review): the copied span is quarantined in the rails
+// file instead, which makes every claim in it untrusted for proof and
+// retraction until a real watermark lands. But a carry COMMITS copied
+// bytes only when a durable record making them untrustworthy has landed —
+// watermark OR quarantine marker (#6852 round-2 review). When neither can
+// be written the install is unwound and the carry fails: the caller
+// starts a fresh conversation whose brief says why, which is exactly the
+// pre-quarantine behavior for a bookkeeping failure.
 func (c *conversationCarry) copy() error {
-	if err := carryConversationFile(c.srcRoot, c.dstRoot, c.transcript, !c.committed); err != nil {
-		return err
+	// The plan ran while the outgoing runtime could still backtrack (#7141).
+	if reason := c.codexRevertReason(); reason != "" {
+		return carryFailure(reason, nil)
 	}
+	outcome, err := carryConversationFileOutcome(c.srcRoot, c.dstRoot, c.transcript, !c.committed)
+	if err != nil {
+		return c.inAgentTerms(err)
+	}
+	if outcome.unverified {
+		outcome.covered = c.recordedBoundary(outcome.covered)
+	}
+	if err := c.commitCarriedPrefix(outcome); err != nil {
+		if qerr := c.quarantineUnrecorded(err, outcome.covered); qerr != nil && outcome.installed {
+			// No durable record exists to keep this copy's claims out of
+			// the target's usage evidence — committing it would be the
+			// silent-poison failure the quarantine exists to prevent.
+			// Unwind the bytes this run installed; a verify-only outcome
+			// wrote nothing it could uncommit, so it proceeds.
+			restoreCarryDisplacement(c.dstRoot, c.transcript, outcome)
+			return carryFailure("neither its usage watermark nor a quarantine record could be recorded",
+				fmt.Errorf("watermark: %w; quarantine: %w", err, qerr))
+		}
+	}
+	// The commit landed: the displaced original is gone for good now.
+	discardCarryDisplacement(c.dstRoot, c.transcript, outcome)
 	if c.aux == "" {
 		return nil
 	}
@@ -417,6 +539,114 @@ func (c *conversationCarry) copy() error {
 		log.WarningLog.Printf("account swap carried %s conversation %s without all of its per-session files: %v",
 			c.agent, c.id, err)
 	}
+	return nil
+}
+
+// commitCarriedPrefix records the carry's watermark durably: the first
+// covered bytes of the carried rollout are the source account's records, and
+// the usage indexer must skip claims whose line begins below that mark
+// (internal/rateindex reads handoff.State.CarriedPrefixes). Codex writes
+// rate_limits usage claims into its rollout files, and Claude writes
+// usage_limit_reached refusal records into its transcripts — both agents
+// carry files a usage reader can mistake for the target account's records
+// (#6944 review), so both leave the watermark. Other carries copy nothing
+// the reader would quarantine.
+//
+// A failure here does not unwind the copy (#6776 review): the caller
+// quarantines the rollout through the rails file's unrecorded-carries
+// marker instead, so the file's claims stay untrusted for usage proof
+// while the conversation still carries.
+//
+// A carry that covered zero bytes records 0 as well: that is how a later
+// re-run that cannot verify the file tells "af carried nothing here" from
+// "af never recorded a carry here" (#7270). The zero record is bookkeeping,
+// not a guard — no source byte needs keeping out of the target's evidence —
+// so one that cannot land never fails the carry; a later re-run then just
+// covers the whole file, the over-quarantine direction.
+func (c *conversationCarry) commitCarriedPrefix(outcome carryFileOutcome) error {
+	if !carriesUsageClaims(c.agent) {
+		return nil
+	}
+	path := c.carriedTranscriptPath()
+	if c.dstRoot.base == "" || path == "" {
+		if outcome.covered == 0 {
+			return nil
+		}
+		return carryFailure("the carried-prefix watermark has no AF home to land in", nil)
+	}
+	// The store lives under the AF home the carry itself resolved, not a
+	// fresh GetConfigDir lookup — the watermark must land beside the
+	// accounts/ tree the copy targeted.
+	instances := filepath.Join(c.dstRoot.base, "instances")
+	store := handoff.NewStore(filepath.Join(instances, handoff.StateFileName))
+	if err := store.RecordCarriedPrefix(path, outcome.covered); err != nil {
+		if outcome.covered == 0 {
+			log.WarningLog.Printf("account swap carried %s conversation %s without recording that it copied no bytes of %s (%v) — a re-run that cannot verify the file will count all of it as the previous account's",
+				c.agent, c.id, path, err)
+			return nil
+		}
+		return carryFailure("the carried-prefix watermark could not be recorded", err)
+	}
+	// A real watermark retires the unrecorded-carry quarantine for this
+	// file — but only when it COVERS the span the failed carry installed:
+	// a shorter re-carry must not lift distrust its boundary cannot
+	// account for (#6776 review). The comparison runs on the recorded
+	// watermark, which may exceed this carry's covered — the record only
+	// ever grows.
+	watermark := outcome.covered
+	if state, err := store.Load(); err == nil {
+		if recorded := state.CarriedPrefixes[path]; recorded > watermark {
+			watermark = recorded
+		}
+	}
+	rails := handoff.NewRailsStore(filepath.Join(instances, handoff.RailsFileName),
+		filepath.Join(instances, handoff.StateFileName))
+	retired, err := rails.ClearUnrecordedCarry(path, watermark)
+	if err != nil {
+		log.WarningLog.Printf("account swap carried %s conversation %s but its quarantine record could not be retired: %v",
+			c.agent, c.id, err)
+	} else if !retired {
+		log.WarningLog.Printf("account swap carried %s conversation %s with a watermark too short to retire an earlier unrecorded carry — rollout %s stays quarantined from usage accounting",
+			c.agent, c.id, path)
+	}
+	return nil
+}
+
+// quarantineUnrecorded records in the rails file that this carry copied
+// covered source-account bytes but could not record its watermark
+// (cause). Claims in that span then count as carried poison — so the
+// target's readings cannot free a wall on records that still belong to
+// the source account (#6776 review). Returns nil once a durable record
+// exists — a marker, or the account-level flag a full quarantine writes.
+// When the write itself cannot land the error is the caller's signal
+// that NOTHING stands between the copied span and the target's usage
+// evidence: an installed copy must then be unwound rather than
+// committed (#6852 round-2 review).
+func (c *conversationCarry) quarantineUnrecorded(cause error, covered int64) error {
+	path := c.carriedTranscriptPath()
+	if c.dstRoot.base == "" || path == "" {
+		err := fmt.Errorf("the rollout cannot be named for quarantine")
+		log.WarningLog.Printf("account swap carried %s conversation %s without its watermark (%v), and %s — its usage claims are unquarantined",
+			c.agent, c.id, cause, err)
+		return err
+	}
+	instances := filepath.Join(c.dstRoot.base, "instances")
+	store := handoff.NewRailsStore(
+		filepath.Join(instances, handoff.RailsFileName),
+		filepath.Join(instances, handoff.StateFileName))
+	quarantined, err := store.NoteUnrecordedCarry(path, c.dstHome, covered, time.Now())
+	if err != nil {
+		log.WarningLog.Printf("account swap carried %s conversation %s without its watermark (%v) or a quarantine record — rollout %s cannot be excluded from usage accounting: %v",
+			c.agent, c.id, cause, path, err)
+		return err
+	}
+	if quarantined {
+		log.WarningLog.Printf("account swap quarantine is at its cap — account home %s is untrusted for wall retraction until a watermark covering rollout %s records, or the rails are repaired",
+			c.dstHome, path)
+		return nil
+	}
+	log.WarningLog.Printf("account swap carried %s conversation %s but its watermark could not be recorded (%v) — rollout %s is quarantined from usage accounting for the copied span",
+		c.agent, c.id, cause, path)
 	return nil
 }
 
@@ -464,7 +694,7 @@ func (i *Instance) carryOrReplan(plan *accountSwapLaunchPlan) (string, error) {
 	reason := carryFailureReason(copyErr)
 	log.WarningLog.Printf("account swap for %q could not carry %s conversation %s into account %q, so the replacement starts a fresh conversation: %v",
 		i.Title, plan.carry.agent, plan.carry.id, plan.account, copyErr)
-	if err := i.validateAccountSwapPlan(plan.account, plan.agent, plan.crossAgent, plan.manual, true, reason); err != nil {
+	if err := i.validateAccountSwapPlan(plan.account, plan.agent, plan.crossAgent, plan.manual, true, reason, false); err != nil {
 		return reason, fmt.Errorf("account swap for %q could not carry its conversation (%s), and a fresh conversation could not be prepared either: %w",
 			i.Title, reason, err)
 	}
@@ -505,84 +735,27 @@ func (i *Instance) pendingAccountSwapClaimsCarry(account string) bool {
 	return pending != nil && pending.To == account && pending.CarriedConversationID != ""
 }
 
-// demotePendingAccountSwapCarry rewrites a committed carry as the fresh
-// conversation the rebuilt plan will actually launch, so the durable record
-// never claims a carried id that did not start.
-func (i *Instance) demotePendingAccountSwapCarry(account, reason string) error {
-	i.mu.Lock()
-	pending := i.pendingAccountSwap
-	plan := i.accountSwapLaunch
-	if pending == nil || pending.To != account || plan == nil || plan.account != account || plan.carry != nil {
-		i.mu.Unlock()
-		return fmt.Errorf("account swap for %q changed while its conversation carry fell back", i.Title)
-	}
-	pending.CarriedConversationID = ""
-	pending.CarrySourceAccount = ""
-	pending.CarriedLaunchStarted = false
-	pending.CarryFallback = reason
-	pending.ConversationID = ""
-	if plan.conversation.HasID() {
-		pending.ConversationID = plan.conversation.ID
-	}
-	manual, from := pending.Manual, pending.From
-	i.touchLocked()
-	i.mu.Unlock()
-	if manual {
-		i.refreshPendingManualAccountSwapMission(from, account)
-	}
-	return nil
-}
-
-// refreshPendingManualAccountSwapMission re-renders a committed manual
-// mission after its conversation outcome changed. The stored mission was
-// rendered for a carried conversation; delivering it now would tell a fresh
-// agent that its history is intact.
-func (i *Instance) refreshPendingManualAccountSwapMission(from, to string) {
-	var reason string
-	if handoff, ok := i.LastHandoff(); ok {
-		reason = handoff.Reason
-	}
-	brief := i.BuildMissionBrief(i.CurrentAgentName(), "", reason)
-	brief.Conversation = i.PendingAccountSwapConversation()
-	mission := brief.Render()
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	pending := i.pendingAccountSwap
-	if pending == nil || !pending.Manual || pending.From != from || pending.To != to || pending.Mission == mission {
-		return
-	}
-	pending.Mission = mission
-	i.touchLocked()
-}
-
-// PreparedAccountSwapConversation reports the conversation outcome of the
-// launch plan admission froze, for rendering a notice before the checkpoint.
-func (i *Instance) PreparedAccountSwapConversation() HandoffConversation {
-	i.mu.RLock()
-	defer i.mu.RUnlock()
-	plan := i.accountSwapLaunch
-	if plan == nil {
-		return HandoffConversation{}
-	}
-	return HandoffConversation{Carried: plan.carry != nil, CarryFailure: plan.carryFallback}
-}
-
-// PendingAccountSwapConversation reports the committed swap's conversation
-// outcome, for the notice delivered to its replacement.
-func (i *Instance) PendingAccountSwapConversation() HandoffConversation {
-	i.mu.RLock()
-	defer i.mu.RUnlock()
-	pending := i.pendingAccountSwap
-	if pending == nil {
-		return HandoffConversation{}
-	}
-	return HandoffConversation{Carried: pending.CarriedConversationID != "", CarryFailure: pending.CarryFallback}
-}
-
 // carriedCodexRolloutPath is where the capture snapshot must expect the
 // carried rollout, so capture never mistakes it for a newly minted thread.
 func (c *conversationCarry) carriedCodexRolloutPath() string {
 	if c == nil || c.agent != tmux.ProgramCodex {
+		return ""
+	}
+	return filepath.Join(c.dstHome, c.transcript)
+}
+
+// carriesUsageClaims reports whether the carried file can hold provider
+// usage records a reader would attribute to the target account: codex
+// rollouts carry rate_limits claims and Claude transcripts carry
+// usage_limit_reached records. Both need the carried-prefix watermark.
+func carriesUsageClaims(agent string) bool {
+	return agent == tmux.ProgramCodex || agent == tmux.ProgramClaude
+}
+
+// carriedTranscriptPath is the carried file's absolute path under the new
+// account's home — the key the carried-prefix watermark records against.
+func (c *conversationCarry) carriedTranscriptPath() string {
+	if c == nil || !carriesUsageClaims(c.agent) {
 		return ""
 	}
 	return filepath.Join(c.dstHome, c.transcript)
@@ -604,6 +777,12 @@ func (c *conversationCarry) sameCarryHome(dir string) bool {
 // resume — the pending record follows it, so restart recovery resumes the
 // thread the replacement is actually writing, not the stale pre-fork one. The
 // tab and the record change under one lock and reach disk in the same row.
+//
+// A carried-kind conv (ConversationCaptureCarried) is the carried id itself:
+// captureCarriedCodexConversation fail-closes to it rather than adopt a
+// sibling, so it must never rewrite a different CarriedConversationID. Only a
+// conv captured as a new rollout — one whose provenance is independent of the
+// carried thread — may follow a fork.
 func (i *Instance) RecordAccountSwapConversationForRuntime(token AgentRuntimeToken, conv AgentConversationData) bool {
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -614,7 +793,8 @@ func (i *Instance) RecordAccountSwapConversationForRuntime(token AgentRuntimeTok
 	pending := i.pendingAccountSwap
 	if pending != nil && pending.To == i.Account && pending.CarriedConversationID != "" &&
 		conv.Agent == tmux.ProgramCodex && providerConversationIDRE.MatchString(conv.ID) &&
-		pending.CarriedConversationID != conv.ID {
+		pending.CarriedConversationID != conv.ID &&
+		conv.CaptureKind != ConversationCaptureCarried {
 		pending.CarriedConversationID = conv.ID
 		i.touchLocked()
 	}
@@ -678,7 +858,7 @@ func (i *Instance) AbandonCarriedConversationAfterFailedLaunch(account string) e
 	}
 	log.WarningLog.Printf("account swap for %q launched carried conversation %s under account %q and must launch again; starting a fresh conversation instead",
 		i.Title, id, account)
-	if err := i.validateAccountSwapPlan(account, "", false, false, true, abandonedCarryReason); err != nil {
+	if err := i.validateAccountSwapPlan(account, "", false, false, true, abandonedCarryReason, false); err != nil {
 		return fmt.Errorf("account swap for %q could not prepare a fresh conversation after its carried launch failed: %w", i.Title, err)
 	}
 	return i.demotePendingAccountSwapCarry(account, abandonedCarryReason)

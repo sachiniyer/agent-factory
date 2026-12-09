@@ -127,6 +127,43 @@ func literalAgentCommand(command string, envMatch func(string) bool) (agentComma
 	}, agent != ""
 }
 
+// LiteralInvocationArgv reduces command to the argv it will exec — the
+// executable word and its arguments — only when it is exactly one literal
+// invocation: a single simple call of literal words, optionally behind shell
+// assignment prefixes, a leading exec, and at most one trusted env wrapper.
+// Assignments are environment, not argv, so they never appear in the result.
+// Anything else — a compound command, a pipeline, a redirection, an expansion,
+// or an env wrapper the closed model cannot prove — is not a single
+// statically known invocation and reports ok=false, the same fail-closed
+// answer literalAgentCommand gives for the same shapes. Callers that answer
+// "what flags reach the agent" (account-handoff drift, #6902) must not guess
+// past that refusal.
+func LiteralInvocationArgv(command string) ([]string, bool) {
+	if strings.TrimSpace(command) == "" {
+		return nil, false
+	}
+	call, ok := singleSimpleCall(command)
+	if !ok || !callIsLiteral(call) {
+		return nil, false
+	}
+	words, _ := stripExecPrefix(call.Args)
+	args, ok := literalCommandArgs(words)
+	if !ok || len(args) == 0 {
+		return nil, false
+	}
+	if isTrustedEnvExecutable(args[0]) {
+		invocation, err := envcommand.Parse(args[1:], envcommand.Policy{AllowAssignments: true})
+		if err != nil || invocation.CommandIndex < 0 {
+			return nil, false
+		}
+		args = args[1+invocation.CommandIndex:]
+		if len(args) == 0 {
+			return nil, false
+		}
+	}
+	return args, true
+}
+
 // credentialAgentForCommand is the fail-closed classifier for an untrusted
 // resolved program. Unlike AgentForCommand it preserves the executable token as
 // identity-bearing data and admits only a bare supported-agent name whose
@@ -644,6 +681,20 @@ func agentServerProgram(args []string) (string, bool) {
 		// (#5571 W2.5): an absolute path, never executed.
 		if args[idx] == "--policy-file" && idx+1 < len(args) && strings.HasPrefix(args[idx+1], "/") {
 			idx += 2
+			continue
+		}
+		// --session-env-empty names a credential-mount pin the pane's exec shim
+		// re-asserts defined-and-empty at the last boundary before the agent
+		// execs, and --no-tmux-config carries -f /dev/null into every tmux call
+		// so the image's config files cannot pick programs or write session
+		// environment (#7529 R1). Both are generated only for the
+		// credential-mount path and are still names/booleans, never commands.
+		if args[idx] == "--session-env-empty" && idx+1 < len(args) && validName(args[idx+1]) {
+			idx += 2
+			continue
+		}
+		if args[idx] == "--no-tmux-config" {
+			idx++
 			continue
 		}
 		if args[idx] != "--session-env" || idx+1 >= len(args) || !validName(args[idx+1]) {

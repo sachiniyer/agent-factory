@@ -159,7 +159,7 @@ func TestAccountRuntimeVerify_RefusesEveryAliasedOption(t *testing.T) {
 			// The premise: this row is invisible to the lexical guard. If a
 			// future change makes it visible there, this row stops testing what
 			// it claims to and must be rewritten rather than quietly passing.
-			require.NoErrorf(t, validateAccountDockerRunArgs(tt.runArgs, "codex"),
+			require.NoErrorf(t, validateAccountDockerRunArgs(tt.runArgs, "codex", nil),
 				"premise: the lexical guard cannot see this alias, so the runtime check is what closes it")
 
 			inspected, err := parseDockerInspectContainer([]byte(tt.inspect))
@@ -1004,8 +1004,30 @@ func fakeAccountBoundaryDockerResponse(args []string, accountDir string) ([]byte
 	if args[0] == "inspect" {
 		return []byte(cleanInspect(accountDir)), nil
 	}
-	if args[0] == "exec" && strings.HasSuffix(strings.Join(args, " "), "/proc/self/mountinfo") {
-		return []byte(cleanMountinfoFor(accountDir)), nil
+	if args[0] == "exec" {
+		joined := strings.Join(args, " ")
+		// prepareAccountUser reads the container mount table before
+		// chowning /af-home and /workspace, mirroring prepareNonAccountUser's
+		// #5424 guard. Its script is the two-argument readMountTable form
+		// (cd -- "$1" && pwd -P && cd -- "$2" && pwd -P), whose joined args
+		// end with the shell's positional home/workspace, not with
+		// /proc/self/mountinfo — so the cat-mountinfo suffix check below
+		// cannot match it. The unique `cd -- "$2" && pwd -P` clause
+		// (readMountTableFor never has a "$2") identifies the call, and the
+		// answer is readMountTable's expected form:
+		// <resolved HOME>\n<resolved workspace>\n<mountinfo>.
+		if strings.Contains(joined, `cd -- "$2" && pwd -P`) {
+			// verifyWriteTargets shares the `cd -- "$2" && pwd -P` clause;
+			// leafSymlinkMarker in the script marks it, and its answer is
+			// NUL-framed: <dir>\n\0<dir>\n\0<mountinfo>.
+			if strings.Contains(joined, leafSymlinkMarker) {
+				return writeGuardAnswerRaw("/usr/local/bin", "/etc", cleanMountinfoFor(accountDir)), nil
+			}
+			return []byte(dockerAccountRuntimeHome + "\n" + dockerWorkspaceDir + "\n" + cleanMountinfoFor(accountDir)), nil
+		}
+		if strings.HasSuffix(joined, "/proc/self/mountinfo") {
+			return []byte(cleanMountinfoFor(accountDir)), nil
+		}
 	}
 	return nil, nil
 }

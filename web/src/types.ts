@@ -79,10 +79,16 @@ export interface AgentModelChange {
   after: string;
 }
 
-/** Durable terminal result of the daemon's automatic Lost-session restore loop. */
+/** Durable terminal result of the daemon's automatic Lost-session restore loop.
+ * `kind` discriminates WHY the row is fenced: absent is the restore loop's own
+ * give-up; "archive-did-not-finish" is a requested archive that refused or
+ * rolled back (#7754, #7755).
+ * Any value still means the row is fenced — an older daemon writes neither kind
+ * nor this field and an older client treats the row the same way. */
 export interface LostRestoreFailure {
   attempts: number;
   error: string;
+  kind?: string;
 }
 
 /** Durable non-terminal state while the restore loop waits on the environment
@@ -210,6 +216,16 @@ export interface SessionData {
    *  Surfaces render the joined entries under the "af agent config skipped:"
    *  prefix; absent means every declared file landed (or none applied). */
   agent_config_skipped?: string[];
+  /** Why a session's non-blocking daemon-side setup did not fully run: a
+   *  setup_commands hook failure (#6667), or post_worktree_commands that did
+   *  not run because the project config could not be resolved (a read that
+   *  timed out (#7079) or a config the repo answered as invalid (#7084)), or
+   *  because the durable run list for the post-worktree hooks could not be
+   *  persisted before starting. Carries the entry, its exit status or timeout,
+   *  and the retained output log. Surfaces render it under the "af setup hook
+   *  failed:" prefix; absent means the hook ran clean (or the session has
+   *  none). */
+  setup_hook_failed?: string;
   /** Daemon-derived explanation for a non-working row. Every value is established
    *  from lifecycle/delivery/churn facts; absence means af cannot say why. */
   idle_reason?: IdleReason;
@@ -300,8 +316,24 @@ export interface TabData {
   /** The proposal slug of a docs tab (TabKind.Docs); absent for other kinds.
    *  Mirrors session.TabData.Proposal (session/storage.go). */
   proposal?: string;
+  /** How the tab's runtime ended (TabKind.Shell / TabKind.Process), when the
+   *  daemon has proven it — a process tab's held-pane status, a shell tab's
+   *  proven-gone tmux session, or af's own stop reason. Absent means the tab
+   *  is live (or never provably ended), NOT that the field is unimplemented.
+   *  Mirrors session.TabExitData; the tab strip reads only its presence
+   *  (#7944). */
+  exit?: TabExitData | null;
   /** Daemon proxy decision; absent only on older daemon records. */
   web_proxied?: boolean;
+}
+
+/** The subset of session.TabExitData (session/storage_tab_data.go) the web
+ *  reads: presence alone marks a tab dead, so every field is optional. */
+export interface TabExitData {
+  status?: number;
+  status_known?: boolean;
+  at?: string;
+  stopped_by?: string;
 }
 
 /** The subset of session.GitWorktreeData (session/storage.go) the web reads: the
@@ -547,11 +579,7 @@ export type EventType =
   | "task.created"
   | "task.updated"
   | "task.removed"
-  | "backlog.changed"
-  | "backlog.spend"
-  | "backlog.runner"
-  | "proposal.changed"
-  | "proposal.push";
+  | "proposal.changed";
 
 /**
  * agentproto.Event (agentproto/message.go): one message on the /v1/events plane.
@@ -598,6 +626,14 @@ export interface ConfigEntry {
   /** True for every key today: a successful save carries the writer's exact
    *  per-key effect notice (live now, next daemon start, or next af launch). */
   requires_restart: boolean;
+  /** Set on a project read (#7009) when a non-global layer supplied `value`:
+   *  "project", "personal", "project+personal", or "personal-ignored". An OPEN
+   *  set — any other non-empty value still means "not the global value", and
+   *  must render as such rather than be dropped. */
+  scope?: string;
+  /** The global file's value when `scope` is set (absent means unset). It is
+   *  what a save writes, so it is the control's baseline — see editBaseline. */
+  global_value?: string;
 }
 
 /** GetConfigResponse (daemon/control_types.go). */
@@ -606,6 +642,11 @@ export interface ConfigResponse {
   /** The config.toml the values were read from, so the UI can name the file it
    *  is editing rather than leaving an AF_HOME user guessing. */
   path: string;
+  /** The project root a `repo_path` read resolved (#7009); "" otherwise. */
+  project_root?: string;
+  /** Why a `repo_path` read fell back to global values; "" otherwise. Names
+   *  only the path that was sent. */
+  project_error?: string;
 }
 
 /** config.SetResult (config/configset.go), as returned by SetConfigValue. */
@@ -640,6 +681,74 @@ export interface ConfigSetResponse {
    *  without it the operator is told where they are NOT and left to guess where
    *  they are. Optional: an older daemon does not send it. */
   listener_addr?: string;
+}
+
+/** config.HostConfig (config/hosts.go) — one entry of the operator's global
+ *  `hosts` table: the ssh destination a session runs on when it picks this
+ *  host. `host` is required and never carries a user or port; those are the
+ *  sibling fields. Carried to and from the daemon in the `hosts` config value
+ *  and in a hosts_edit add. */
+export interface HostEntry {
+  host: string;
+  user?: string;
+  port?: number;
+  identity_file?: string;
+  workspace_root?: string;
+  host_key_verification?: string;
+  use_ssh_config?: boolean;
+}
+
+/** config.HostsEdit (config/hosts_edit.go) — one per-entry edit of the host
+ *  table, applied by the writer as a single read-modify-write under the config
+ *  file lock (#5855). Sent inside SetConfigValue's `hosts_edit`; only a daemon
+ *  advertising config_hosts_edit (GET /v1/health) may be sent it — an older one
+ *  tolerates the unknown field and would write an EMPTY hosts value in its
+ *  place. */
+export interface HostsEdit {
+  /** "add" or "remove". */
+  op: string;
+  /** The host's list name — what `--host <name>` takes. */
+  name: string;
+  /** The entry to add (op "add"). */
+  host?: HostEntry;
+  /** For a remove, also clears default_host when it names `name`, in the same
+   *  lock hold. Without it removing the default is refused. */
+  clear_default?: boolean;
+}
+
+/** daemon.HostCheckResult (daemon/checkhost.go) — one host's probe outcome from
+ *  CheckHost. `complete` true means git, tmux and gh each gave a recognised
+ *  answer; a reachable host with it false answered something af could not read,
+ *  so it is unknown, never ready (#5841). */
+export interface HostCheckResult {
+  name: string;
+  /** False when this host was skipped because another probe of it was already
+   *  running; `readiness` then carries the cached verdict. */
+  probed: boolean;
+  /** False when the probe could not run; `error` says why. */
+  reachable: boolean;
+  error?: string;
+  problems?: string[];
+  warnings?: string[];
+  complete: boolean;
+  /** The cached verdict after the probe: ready | blocked | stale | unprobed. */
+  readiness: string;
+}
+
+/** CheckHostResponse (daemon/checkhost.go). */
+export interface CheckHostResponse {
+  hosts: HostCheckResult[];
+}
+
+/** PingResponse's capability flags the web reads (daemon/control_types.go) via
+ *  GET /v1/health — af() is POST-only, so the health alias is fetched directly,
+ *  the same shape config-assistant's DELETE hand-rolls. */
+export interface DaemonHealth {
+  version?: string;
+  /** The daemon honors SetConfigValueRequest.hosts_edit. Absent (or unreadable)
+   *  means the hosts-edit send must be refused client-side: it would silently
+   *  write an empty `hosts` (daemon/control_types.go). */
+  config_hosts_edit?: boolean;
 }
 
 /** config.SourceRef (config/provenance.go) — the exact configuration location
@@ -683,9 +792,10 @@ export interface ResolvedValue {
 
 /** daemon.ExplainConfigResponse (daemon/control_types.go, #4803) — the shared
  *  provenance explanation the CLI renders from `af config get --explain`,
- *  served to clients that cannot resolve in-process. Global scope only; the
- *  daemon deliberately does not consult its running config snapshot
- *  (`running_value_checked`), so the trace describes on-disk sources. */
+ *  served to clients that cannot resolve in-process. `scope` is "global", or
+ *  "project" for a `repo_path` explain (#7009); the daemon deliberately does
+ *  not consult its running config snapshot (`running_value_checked`), so the
+ *  trace describes on-disk sources. */
 export interface ExplainConfigResponse {
   explanation: ResolvedValue;
   scope: string;
@@ -759,6 +869,27 @@ export interface QuotaAgentRow {
   detail: string;
 }
 
+/** One per-account evidence row of the QuotaReport (quota/accounts.go:
+ *  RenderedAccount) — the wire shape the daemon's QuotaReport serves, so the
+ *  TUI, the web, and a remote `af quota` all show the daemon's own words
+ *  rather than re-deriving the vocabulary. Field names match the Go struct's
+ *  JSON tags exactly so this decodes the daemon projection as-is. */
+export interface RenderedAccount {
+  /** The agent the account belongs to ("codex" today; codex-only until
+   *  another agent's equivalent rollout record is proven). */
+  agent: string;
+  /** The account name as registered under the af home. */
+  name: string;
+  /** The observed-evidence verdict ("observed", "unknown", "no evidence"). */
+  observed: string;
+  /** The rendered window list ("primary 42%, secondary 4%"), or "—" when
+   *  there is nothing to show. Never blank. */
+  windows: string;
+  /** The row's sentence — when the newest claim was recorded, or why the
+   *  verdict is not "observed". */
+  detail: string;
+}
+
 /** QuotaReportResponse (daemon/control_types_quota.go). */
 export interface QuotaReportResponse {
   agents: QuotaAgentRow[];
@@ -766,6 +897,17 @@ export interface QuotaReportResponse {
    *  Shown when present — an incomplete report that hides them reads as
    *  authoritative. */
   warnings?: string[];
+  /** The per-account evidence section — what af recorded in each registered
+   *  account's own rollout files (#6776). Absent (omitempty) under the
+   *  absent-[account_handoff] condition, when no handoff machinery ever ran
+   *  here: that shape is no section at all. The web mirrors it (optional, like
+   *  the Go `omitempty`) and renders the section whenever the daemon serves
+   *  it, matching `af quota`'s ACCOUNTS block. */
+  accounts?: RenderedAccount[];
+  /** The rendered mover line — the configured auto-handoff mode plus any
+   *  recorded halt (R16: a halted mover is never silent). Absent under the
+   *  absent-table condition, when no handoff machinery ever ran here. */
+  mover?: string;
 }
 
 /** AccountLoginResponse (daemon/control_types_accounts.go). */

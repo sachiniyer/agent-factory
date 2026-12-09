@@ -7,11 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -20,7 +18,6 @@ import (
 	"github.com/sachiniyer/agent-factory/agentproto"
 	"github.com/sachiniyer/agent-factory/apiproto"
 	"github.com/sachiniyer/agent-factory/session/tmux"
-	"github.com/sachiniyer/agent-factory/terminal"
 )
 
 // remoteAgentServer is the daemon-side AgentServer for a runtime whose agent runs
@@ -104,21 +101,6 @@ type remoteAgentServer struct {
 
 var _ AgentServer = (*remoteAgentServer)(nil)
 
-// AgentServerEndpoint is the runtime handle that points an Instance at a remote
-// agent-server (#1592 Phase 4 PR2): the authed URL of the `af agent-server` in the
-// sandbox plus the auth material to reach it. A nil endpoint ⇒ the local
-// in-process runtime (the default, unchanged). Phase 4 PR3 generalizes this into a
-// Runtime that PROVISIONS the sandbox and fills these in; PR2 only consumes them.
-type AgentServerEndpoint struct {
-	// URL is the agent-server's plain-HTTP base URL — `http://host:port` or
-	// `ws://host:port` (equivalent; both select the same plaintext transport,
-	// only the authority is used). A wss://host:port is rejected — the
-	// agent-server is HTTP-only.
-	URL string
-	// Token is the bearer credential presented on every REST call and WS handshake.
-	Token string
-}
-
 // NewRemoteAgentServer builds a remoteAgentServer that drives the `af agent-server`
 // reachable at ep.URL for a single workspace titled `title`. It validates the URL
 // up front (no dial) so a bad endpoint fails at construction rather than on first
@@ -173,9 +155,12 @@ func (s *remoteAgentServer) Launch(firstTimeSetup bool) error {
 		req.Tabs = s.inst.restoreRosterForRestart(s.featureVerdict(tabRestoreFeature))
 	}
 	// Send the recorded conversation so a launch resumes exactly it (#5571 W7.2).
-	// The server resumes it only where its own store still holds it.
+	// The server resumes it only where its own store still holds it. An
+	// operator repair's stamp stays behind: it describes a runtime on this
+	// host, not the sandbox's, and an agent-server built before the field
+	// decodes this request strictly and would refuse it (#7122).
 	if s.inst != nil {
-		if conv := s.inst.AgentConversation(); conv.HasID() {
+		if conv := s.inst.AgentConversation().withoutRepairStamp(); conv.HasID() {
 			req.Conversation = &conv
 		}
 	}
@@ -185,6 +170,9 @@ func (s *remoteAgentServer) Launch(firstTimeSetup bool) error {
 		s.idNative() // warm the feature advertisement (#5571 W4.5)
 		if s.inst != nil && resp.Conversation != nil {
 			s.inst.recordReportedConversationFrom(s.rc, *resp.Conversation)
+		}
+		if s.inst != nil && resp.SetupHookFailed != "" {
+			s.inst.noteSetupHookFailure(resp.SetupHookFailed)
 		}
 		if s.inst != nil && len(req.Tabs) > 0 {
 			s.inst.applyRestoreOutcome(req.Tabs, resp.TabsRestored, resp.TabsGone)
@@ -233,6 +221,14 @@ func (s *remoteAgentServer) Snapshot() (Observation, error) {
 		Content:     resp.Content,
 		ModelChange: cloneAgentModelChange(resp.ModelChange),
 		Captured:    captured,
+		// A sandbox that predates the field reports no resize attribution —
+		// absent resolves to false, the legacy churn-is-work behavior (#7434).
+		Reflow: resp.Reflow,
+		// A sandbox that predates the field reports no hold, and nothing is
+		// raised for it (#7635).
+		// What it does send is normalized here, at the wire: a zero since or
+		// a malformed key is no hold, and no text of the sandbox's is kept.
+		DialogHold: decodeWireDialogHold(resp.DialogHold),
 	}, nil
 }
 
@@ -302,6 +298,43 @@ func (s *remoteAgentServer) SendPromptWithStatus(prompt string) (PromptDeliveryS
 		return PromptCouldNotConfirm, nil
 	}
 	return resp.Status, nil
+}
+
+// BoundDraftStillStaged is the staged-draft recheck for every off-box runtime
+// (#7546): the bound evidence and the capture-pane read both live inside the
+// sandbox's own agent-server, so this call only ferries the closed enum over
+// the authenticated control plane — never a reason string, so nothing on the
+// wire can carry text the flag or logs might repeat. The daemon-side phrases
+// below are the watch's fixed wording per verdict; the wire's {read} alone
+// cannot widen them.
+//
+// Version skew: an agent-server that predates the route 404s — the same
+// honest "cannot read" as a backend without the capability, so NoEvidence.
+// A transport failure, timeout, or a verdict this daemon does not know is a
+// blind read: Unreadable, and the watch's blind budget bounds the retries.
+func (s *remoteAgentServer) BoundDraftStillStaged() (StagedDraftRead, string) {
+	var resp agentBoundDraftStillStagedResp
+	if err := s.rc.call("/v1/agent/bound-draft-still-staged", struct{}{}, &resp); err != nil {
+		if errors.Is(err, errAgentRouteMissing) {
+			return StagedDraftNoEvidence, "the agent-server predates the staged-draft recheck"
+		}
+		return StagedDraftUnreadable, "the agent-server's staged-draft read could not be fetched"
+	}
+	switch resp.Read {
+	case StagedDraftNoEvidence:
+		return resp.Read, "the agent-server bound no composer evidence for the last send"
+	case StagedDraftUnreadable:
+		return resp.Read, "the agent-server could not judge the pane this tick"
+	case StagedDraftGone:
+		return resp.Read, "the agent-server no longer sees the bound evidence"
+	case StagedDraftSubmitted:
+		return resp.Read, "the agent-server sees the bound evidence in the transcript"
+	case StagedDraftStaged:
+		return resp.Read, "the agent-server still sees the bound evidence in the composer"
+	}
+	// A NEWER agent-server may answer with a verdict this daemon has no
+	// phrase for — an unknown enum is a blind read, never trusted.
+	return StagedDraftUnreadable, "the agent-server answered with an unrecognized staged-draft verdict"
 }
 
 // trustLiveGeneration is unused: no tmux, no generation cohort (#3413).
@@ -466,46 +499,6 @@ var remoteAgentDialTimeout = 10 * time.Second
 // severed. A var (not const) so a test can shrink it to prove the bound fires.
 var remoteAgentWSHandshakeTimeout = 10 * time.Second
 
-// remoteAgentClient is the transport to ONE `af agent-server`: a token-bearing
-// plain-HTTP client for the /v1/agent/* control REST and a matching WS dialer for
-// the /v1/sessions/{title}/stream data plane. It is the session-package analogue
-// of apiclient.Client (which session cannot import — the cycle), sharing the
-// pieces that define the contract through the agentproto/apiproto leaves.
-type remoteAgentClient struct {
-	httpClient *http.Client
-	transport  *http.Transport
-	httpBase   string // http://host:port
-	wsBase     string // ws://host:port
-	token      string
-	title      string // the sandbox's single-workspace session title (the stream path id)
-}
-
-// newRemoteAgentClient builds the transport for ep, validating the URL up front
-// (no dial). It mirrors apiclient.NewRemote: the transport is plain HTTP/WS (no
-// TLS — the sandbox is reached over a private hop) and the token rides every
-// request.
-func newRemoteAgentClient(ep AgentServerEndpoint, title string) (*remoteAgentClient, error) {
-	if title == "" {
-		return nil, fmt.Errorf("remote agent-server requires a workspace title")
-	}
-	httpBase, wsBase, err := splitHTTPBaseURL(ep.URL)
-	if err != nil {
-		return nil, err
-	}
-	dialer := &net.Dialer{Timeout: remoteAgentDialTimeout}
-	transport := &http.Transport{DialContext: dialer.DialContext}
-	return &remoteAgentClient{
-		httpClient: &http.Client{
-			Transport: transport,
-		},
-		transport: transport,
-		httpBase:  httpBase,
-		wsBase:    wsBase,
-		token:     ep.Token,
-		title:     title,
-	}, nil
-}
-
 // call POSTs req as JSON to the agent-server control route at `path`, decodes the
 // shared {data,error} envelope, and unmarshals the data member into resp (nil resp
 // ⇒ success/failure only). It is the client-side twin of the agent-server's
@@ -556,6 +549,24 @@ type agentAnswered struct{ err error }
 func (e *agentAnswered) Error() string { return e.err.Error() }
 func (e *agentAnswered) Unwrap() error { return e.err }
 
+// errAgentRouteMissing marks a 404 that names no application class — the mux's
+// own "unknown route" answer (envelope, uncoded) or a bare non-envelope 404
+// from a server that predates the path entirely (#7546). It stays distinct
+// from the coded 404s real handlers emit (tab_gone): an unknown ROUTE is a
+// version-skew fact about the server, not a refusal of the call.
+var errAgentRouteMissing = errors.New("the agent-server does not know this route")
+
+// remoteAgentClientVersion is the value this client stamps into
+// agentproto.ClientVersionHeader — the daemon's own build version, or the same
+// "unknown" sentinel apiclient falls back to when none was recorded. The
+// header's presence is what matters; the value is diagnostics only.
+func remoteAgentClientVersion() string {
+	if v := DaemonVersion(); v != "" {
+		return v
+	}
+	return "unknown"
+}
+
 func (c *remoteAgentClient) doJSON(method, path string, req, resp any, timeout time.Duration) error {
 	var body io.Reader
 	if req != nil {
@@ -575,10 +586,17 @@ func (c *remoteAgentClient) doJSON(method, path string, req, resp any, timeout t
 		httpReq.Header.Set("Content-Type", "application/json")
 	}
 	httpReq.Header.Set(agentproto.AuthHeader, agentproto.BearerScheme+c.token)
+	// The remote client is an af-internal client too: the version header marks
+	// the request machine-generated, which puts the far decoder in its
+	// forward-compatible mode (agentproto.ClientVersionHeader) — an agent-server
+	// older than a field ignores it rather than refusing the call outright.
+	// That is what keeps a pre-identity agent-server's swap route usable when
+	// the request carries swap_id it has never heard of (#7773).
+	httpReq.Header.Set(agentproto.ClientVersionHeader, remoteAgentClientVersion())
 
 	httpResp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		return fmt.Errorf("remote agent-server: %s %s: %w", method, path, err)
+		return fmt.Errorf("remote agent-server: %s %s: %w", method, path, c.scrubEndpointURL(err))
 	}
 	defer func() { _ = httpResp.Body.Close() }()
 
@@ -594,10 +612,22 @@ func (c *remoteAgentClient) doJSON(method, path string, req, resp any, timeout t
 		Error *apiproto.EnvelopeError `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &env); err != nil {
+		if httpResp.StatusCode == http.StatusNotFound {
+			// A 404 without an envelope is the mux answering for a path
+			// it does not have — a server older than the route (#7546).
+			return fmt.Errorf("remote agent-server: %s %s: %w", method, path, errAgentRouteMissing)
+		}
 		return fmt.Errorf("remote agent-server: malformed %s response envelope: %w", path, err)
 	}
 	if env.Error != nil {
 		err := fmt.Errorf("%s", env.Error.Message)
+		if httpResp.StatusCode == http.StatusNotFound && env.Error.Code == "" {
+			// The catch-all's uncoded 404 envelope: the path does not
+			// exist on this server — an older agent-server, not a
+			// refused call (#7546). Coded 404s (tab_gone) keep their
+			// reconstruction below.
+			err = fmt.Errorf("%s: %w", env.Error.Message, errAgentRouteMissing)
+		}
 		if env.Error.Code == apiproto.ErrorCodeResourceExhausted {
 			// The server verified a kernel resource limit behind this
 			// failure; the errno cannot cross the wire, so the code
@@ -690,7 +720,9 @@ func (c *remoteAgentClient) previewGridReq(req agentPreviewReq) (PaneSnapshot, e
 		Screen:    []byte(resp.Grid),
 		CursorRow: resp.CursorRow, CursorCol: resp.CursorCol, HasCursor: resp.HasCursor,
 		Modes: resp.Modes, HasModes: resp.HasModes,
-		Rows: resp.Rows, Cols: resp.Cols, HasSize: resp.HasSize,
+		CursorVisible: resp.CursorVisible,
+		HasVisibility: resp.HasVisibility,
+		Rows:          resp.Rows, Cols: resp.Cols, HasSize: resp.HasSize,
 	}, nil
 }
 
@@ -787,7 +819,7 @@ func (c *remoteAgentClient) dialStream(ctx context.Context, tab int, tabID strin
 			return nil, fmt.Errorf("remote agent-server: tab id %q: %w", tabID, ErrTabGone)
 		}
 		return nil, fmt.Errorf("remote agent-server: dial pty stream: %w",
-			agentproto.RedactAccessTokenError(err, c.token))
+			c.scrubEndpointURL(agentproto.RedactAccessTokenError(err, c.token)))
 	}
 	conn.SetReadLimit(4 << 20)
 	return conn, nil
@@ -802,174 +834,4 @@ func (c *remoteAgentClient) dialStream(ctx context.Context, tab int, tabID strin
 // decode to refuse on, so the features check is the only guard.
 func (c *remoteAgentClient) dialStreamByID(ctx context.Context, tabID string) (*websocket.Conn, error) {
 	return c.dialStream(ctx, 0, tabID, 0)
-}
-
-// splitHTTPBaseURL validates an agent-server base URL and derives its REST
-// (http://host:port) and WS (ws://host:port) authorities. It accepts the
-// plaintext schemes http/ws interchangeably (the agent-server serves REST and WS
-// on one HTTP listener) and rejects the TLS schemes wss/https — the agent-server
-// is HTTP-only (af terminates no TLS; the sandbox is reached over a private hop).
-// Only scheme+authority are used. It mirrors apiclient's parseDaemonURL but with
-// agent-server-appropriate error text — including its u.Hostname() host check,
-// which (unlike u.Host) rejects the hostless `http://:8443` form instead of
-// deferring it to an opaque dial error (#1784).
-func splitHTTPBaseURL(raw string) (httpBase, wsBase string, err error) {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil {
-		return "", "", fmt.Errorf("invalid agent-server URL %q: %w", raw, err)
-	}
-	switch strings.ToLower(u.Scheme) {
-	case "http", "ws":
-	case "https", "wss":
-		return "", "", fmt.Errorf("agent-server URL %q uses a TLS scheme, but the agent-server is HTTP-only; use http:// or ws://", raw)
-	default:
-		return "", "", fmt.Errorf("agent-server URL %q must be an http:// or ws:// URL", raw)
-	}
-	if u.Hostname() == "" {
-		return "", "", fmt.Errorf("invalid agent-server URL %q: missing host; use http://HOST:PORT", raw)
-	}
-	return "http://" + u.Host, "ws://" + u.Host, nil
-}
-
-// --- wire structs: the /v1/agent/* request/response shapes (mirror PR1) ---
-//
-// These match daemon/agentserver_headless.go's agent* types field-for-field (the
-// server side). They are duplicated as unexported session types rather than
-// imported because daemon imports session (a cycle the other way); the shared
-// contract is the JSON tags, which the round-trip test pins.
-
-type agentLifecycleReq struct {
-	FirstTimeSetup bool `json:"first_time_setup"`
-	// Conversation is the daemon's recorded conversation for a launch to resume
-	// (#5571 W7.2). Absent for a first launch and for a pre-field server.
-	Conversation *AgentConversationData `json:"conversation,omitempty"`
-	// RestartAdoption marks the launch that adopts a RESTARTED agent-server's
-	// surviving workspace (W1.4). Only that launch is refused a lazy respawn onto
-	// a guessed conversation; every other restore (an archive restore, a Lost
-	// recovery) keeps resuming the way it always has.
-	RestartAdoption bool `json:"restart_adoption,omitempty"`
-	// SiblingTabs is how many non-agent tabs the daemon's row records, sent with a
-	// restart adoption's Provision so the host can refuse to rebuild under them.
-	SiblingTabs int `json:"sibling_tabs,omitempty"`
-	// Tabs is the roster of off-box shell/process tabs a restarted server should
-	// rebind to their surviving tmux sessions (feature tab-restore, #6162). Sent
-	// only to a server that advertises the feature; the commands in it are never run.
-	Tabs []TabData `json:"tabs,omitempty"`
-}
-
-// agentLaunchResp carries back the conversation the server launched or resumed.
-type agentLaunchResp struct {
-	Conversation *AgentConversationData `json:"conversation,omitempty"`
-	// TabsRestored and TabsGone answer a restart adoption's Tabs: the ids rebound
-	// to a live session, and the ids whose session tmux confirmed absent.
-	TabsRestored []string `json:"tabs_restored,omitempty"`
-	TabsGone     []string `json:"tabs_gone,omitempty"`
-}
-
-type agentSnapshotResp struct {
-	Updated     bool              `json:"updated"`
-	Baseline    bool              `json:"baseline"`
-	HasPrompt   bool              `json:"has_prompt"`
-	Content     string            `json:"content"`
-	ModelChange *AgentModelChange `json:"model_change,omitempty"`
-	// Captured is a pointer so "server predates the field" stays
-	// distinguishable from "server reports its capture failed" (#5221
-	// review): nil resolves to the legacy contract — an all-false frame is
-	// unconfirmed, positive evidence marks the capture real.
-	Captured *bool `json:"captured,omitempty"`
-	// Conversation is the conversation identity the server has for the agent, once
-	// it has one (#5571 W7.2).
-	Conversation *AgentConversationData `json:"conversation,omitempty"`
-}
-
-type agentPreviewReq struct {
-	// TabID addresses by stable id and wins over Tab, mirroring the daemon's
-	// own PreviewRequest precedence — a stale id is a tab_gone 404, never an
-	// ordinal fallback (#5571 W4.3).
-	TabID string `json:"tab_id,omitempty"`
-	Tab   int    `json:"tab"`
-	Full  bool   `json:"full"`
-	Grid  bool   `json:"grid,omitempty"`
-}
-
-type agentPreviewResp struct {
-	Content         string         `json:"content"`
-	Modes           terminal.Modes `json:"terminal_modes,omitempty"`
-	HasModes        bool           `json:"has_terminal_modes,omitempty"`
-	LinesAbove      int            `json:"lines_above,omitempty"`
-	LinesAboveKnown bool           `json:"lines_above_known,omitempty"`
-	HasGrid         bool           `json:"has_grid,omitempty"`
-	Grid            string         `json:"grid,omitempty"`
-	HasCursor       bool           `json:"has_cursor,omitempty"`
-	CursorRow       int            `json:"cursor_row,omitempty"`
-	CursorCol       int            `json:"cursor_col,omitempty"`
-	HasSize         bool           `json:"has_size,omitempty"`
-	Rows            uint16         `json:"rows,omitempty"`
-	Cols            uint16         `json:"cols,omitempty"`
-}
-
-type agentAliveResp struct {
-	Alive bool `json:"alive"`
-}
-
-type agentSendPromptReq struct {
-	Prompt string `json:"prompt"`
-}
-
-type agentSendPromptResp struct {
-	OK     bool                 `json:"ok"`
-	Status PromptDeliveryStatus `json:"status"`
-}
-
-type agentArchiveResp struct {
-	Branch string `json:"branch"`
-}
-
-// --- wire structs: the W4.3 stable-id tab surface (#5571) ---
-//
-// These mirror daemon/agentserver_headless.go's agentTab*/agentHealth* types
-// field-for-field, the same duplication rule as the rest of this file: the JSON
-// tags are the contract, and the round-trip tests pin them.
-
-// agentTabCreateReq asks the sandbox to spawn a tab under the daemon's stable
-// id. Kind is the tabKindVocabulary wire name — only "shell" and "process" are
-// creatable here. ID is verbatim AND the idempotency key: a retry repeating
-// id+kind (and command, for a process tab) answers the tab the first create
-// made; a same-id request of a different shape refuses. Empty ID mints.
-type agentTabCreateReq struct {
-	ID      string `json:"id,omitempty"`
-	Kind    string `json:"kind"`
-	Command string `json:"command,omitempty"`
-	Name    string `json:"name,omitempty"`
-}
-
-// agentTabCreateResp carries the created tab as the sandbox's roster row — the
-// same TabData shape /v1/agent/tabs reports, so the create answer can never
-// drift from the roster.
-type agentTabCreateResp struct {
-	Tab TabData `json:"tab"`
-}
-
-// agentTabCloseReq names the tab to close by stable id only.
-type agentTabCloseReq struct {
-	ID string `json:"id"`
-	// Gen makes the close conditional on the tab's incarnation, checked
-	// atomically on the sandbox (#5996). Empty closes whatever holds the id.
-	Gen string `json:"gen,omitempty"`
-}
-
-// agentTabsResp is the sandbox's roster: every tab as TabData, exit evidence
-// included.
-type agentTabsResp struct {
-	Tabs []TabData `json:"tabs"`
-}
-
-// agentHealthResp is /v1/health's payload: liveness plus the version/features
-// advertisement. Features is nil against a server that predates the field —
-// the caller degrades on a missing TOKEN, and a missing field is just zero
-// tokens.
-type agentHealthResp struct {
-	OK       bool     `json:"ok"`
-	Version  string   `json:"version"`
-	Features []string `json:"features"`
 }

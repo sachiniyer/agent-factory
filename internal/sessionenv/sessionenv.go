@@ -171,6 +171,24 @@ var agentNames = map[string]map[string]struct{}{
 		// mode signal, not a credential. Google Cloud's credentials are behind
 		// them in conditionalAgentNames (#2462).
 		"GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA",
+		// The endpoint names are here for the SAME reason ANTHROPIC_BASE_URL
+		// is on claude's: they are the operator's documented override for
+		// where the CLI sends its credential, and the credential-mount
+		// boundary's pin or re-assert must be allowlisted to reach the
+		// agent's exec environment at all (#7531 — a name the filter strips
+		// is a name gemini's workspace .env loader can restore).
+		"CODE_ASSIST_ENDPOINT", "CODE_ASSIST_API_VERSION",
+		"GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL",
+		// GOOGLE_CLOUD_UNIVERSE_DOMAIN is read only by library code bundled
+		// into the CLI (@google-cloud/logging's LoggingServiceV2Client and
+		// googleapis-common's request builder), not gemini-cli's own source,
+		// but it changes where those transports send the session's
+		// credential — `logging.<universe_domain>` — so it joins the endpoint
+		// names for the same reason: the boundary's first-party re-assert
+		// (to `googleapis.com`) must be allowlisted to reach the agent's exec
+		// environment, or the agent-server filter strips it and gemini's .env
+		// loader restores a repo-chosen domain (#7544 / #7582 review).
+		"GOOGLE_CLOUD_UNIVERSE_DOMAIN",
 	),
 	"amp": nameSet("AMP_API_KEY", "AMP_HOME"),
 	"aider": nameSet(
@@ -232,8 +250,19 @@ var agentNames = map[string]map[string]struct{}{
 // application-default credential file and the project/location that scope it.
 // Shared by both selector entries below rather than written twice, so the two
 // modes can never drift into granting different things.
+//
+// The group is deliberately master's membership: the #7665 round-2 review
+// (R9) rejected widening it — the chain twins google-auth-library reads
+// (GCLOUD_PROJECT, the lowercase spellings, google_application_credentials,
+// GOOGLE_CLOUD_PROJECT_ID, GOOGLE_CLOUD_QUOTA_PROJECT) would have admitted
+// six ambient names master filtered on any plain session with the selector
+// forwarded, changing a Vertex user's project and quota header. Those names
+// are claimed by the loader/pin classes instead, where a forward still
+// reaches the agent through session_env_passthrough.
 var geminiCloudNames = nameSet(
-	"GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION",
+	"GOOGLE_APPLICATION_CREDENTIALS",
+	"GOOGLE_CLOUD_PROJECT",
+	"GOOGLE_CLOUD_LOCATION",
 )
 
 type conditionalNames struct {
@@ -417,6 +446,28 @@ func ImportNamesForCommand(source []string, agent, command string, extras []stri
 //
 // The set is derived from the name tables rather than listed, so a newly
 // rostered agent or cloud-mode group is covered without being remembered here.
+//
+// importedCredentialExemptNames below subtracts the names the round-2
+// #7665 review ruled out (R8): each is plausible operator-managed
+// deployment configuration — a project, credential-config root, proxy or
+// trust-root spelling, or a selector — so deleting it from the stored
+// option on every agent's launch would strip a hand-set value, the same
+// reasoning the common-admitted exemption inside the function applies.
+// The exempt set keeps this list equal to master's.
+var importedCredentialExemptNames = nameSet(
+	"grpc_proxy", "no_grpc_proxy",
+	"CLOUDSDK_CONFIG",
+	"GCLOUD_PROJECT", "gcloud_project", "google_cloud_project",
+	"google_application_credentials",
+	"GOOGLE_CLOUD_PROJECT_ID", "GOOGLE_CLOUD_QUOTA_PROJECT",
+	"GRPC_DEFAULT_SSL_ROOTS_FILE_PATH", "GRPC_SSL_CIPHER_SUITES",
+	"GOOGLE_API_CERTIFICATE_CONFIG",
+	"GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES",
+	"GEMINI_TELEMETRY_USE_CLI_AUTH",
+	"GEMINI_DEFAULT_AUTH_TYPE",
+	"OTLP_GOOGLE_CLOUD_PROJECT", "_GEMINI_USER_GCP_PROJECT",
+)
+
 func ImportedCredentialNames() []string {
 	set := make(map[string]struct{})
 	for _, names := range agentNames {
@@ -436,6 +487,27 @@ func ImportedCredentialNames() []string {
 			set[name] = struct{}{}
 		}
 	}
+	for _, names := range accountLateEnvironmentValues {
+		for name := range names {
+			set[name] = struct{}{}
+		}
+	}
+	for _, names := range accountLoaderFilledNames {
+		for name := range names {
+			// Names the COMMON ambient allowlist also admits (the generic
+			// proxy spellings, GITHUB_TOKEN) are plausible hand-set
+			// update-environment entries — routing config an operator
+			// legitimately leaves in the stored option, not credential
+			// residue the expansion could have planted. The strip's job is
+			// removing residue, so the common-admitted members keep their
+			// place in the operator's option; GITHUB_TOKEN is still dropped
+			// through the explicit credential list below (#7662).
+			if _, ambient := commonNames[name]; ambient {
+				continue
+			}
+			set[name] = struct{}{}
+		}
+	}
 	for name := range accountShellStartupNames {
 		set[name] = struct{}{}
 	}
@@ -447,6 +519,18 @@ func ImportedCredentialNames() []string {
 		"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
 	} {
 		set[name] = struct{}{}
+	}
+	// The #7665 round-2 review (R8): the strip set must equal master's — a
+	// name added here deletes it from every agent's tmux
+	// update-environment, and each of these is plausible operator-managed
+	// deployment configuration (a project name, a credential-config root,
+	// a proxy or trust-root spelling) an operator can legitimately keep in
+	// the stored option, exactly the reasoning the common-admitted
+	// exemption above already applies. They are still pinned into the
+	// gemini panes af launches; the strip just does not touch the
+	// operator's stored option for them.
+	for name := range importedCredentialExemptNames {
+		delete(set, name)
 	}
 	out := make([]string, 0, len(set))
 	for name := range set {
@@ -629,6 +713,66 @@ func GuardedSelectors() []string {
 	out := make([]string, 0, len(set))
 	for selector := range set {
 		out = append(out, selector)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// AgentAllowlistNames returns the built-in per-agent allowlisted environment
+// variable names for the agent — every name in agentNames[agent], sorted. These
+// are the names Filter passes through the env boundary for the agent without an
+// explicit entry in `session_env_passthrough`, regardless of whether the agent
+// supports accounts.
+//
+// Cross-package boundary tests use this to pin that every name a classification
+// denies (e.g. the credential-mount run_args guard's denied set on the empty
+// account-scope agents) is actually a name the agent reads through the boundary,
+// and that every credential-bearing name in the allowlist is classified one way
+// or the other. A classification that refuses a name the agent never reads would
+// mark the threat model as broader than it is and risk over-refusal against
+// legitimate operator use; a credential that the allowlist grows one day but the
+// classification does not would pass through unopposed, the same way
+// OPENCODE_CONFIG_CONTENT did before #4454's oversight was closed.
+func AgentAllowlistNames(agent string) []string {
+	set := agentNames[agent]
+	out := make([]string, 0, len(set))
+	for name := range set {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// CommonAllowlistNames returns every name in the common allowlist — the
+// shared boundary names admitted for every agent before per-agent or
+// passthrough names are considered, sorted. Surfaces that must classify the
+// whole reachable surface (the credential-mount completeness pin) enumerate
+// it rather than keep a copy: the copy is what rots (#7531).
+func CommonAllowlistNames() []string {
+	out := make([]string, 0, len(commonNames))
+	for name := range commonNames {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// AgentConditionalNames returns every name in the agent's conditional
+// cloud-credential groups — the names a selector unlocks, not the selectors
+// themselves. Container provisioners neutralizing an image environment need
+// the members, not just the keys: a selector pinned empty keeps the group out
+// of the filter's allowlist, but a repo-controlled source naming a member
+// directly is refused on its own merit (#7526).
+func AgentConditionalNames(agent string) []string {
+	set := make(map[string]struct{})
+	for _, group := range conditionalAgentNames[agent] {
+		for name := range group.names {
+			set[name] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(set))
+	for name := range set {
+		out = append(out, name)
 	}
 	sort.Strings(out)
 	return out

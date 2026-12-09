@@ -16,6 +16,7 @@ import (
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/configagent"
 	"github.com/sachiniyer/agent-factory/daemon"
+	"github.com/sachiniyer/agent-factory/internal/afcli"
 	"github.com/sachiniyer/agent-factory/keys"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session"
@@ -28,6 +29,14 @@ import (
 var (
 	runLaunchApp               = app.Run
 	launchEnsureDaemonForTasks = ensureDaemonForTasks
+	// runDaemon / runDaemonForUpgrade are the daemon entrypoints the `--daemon`
+	// branch of root's RunE reaches, behind a package-level seam for the same
+	// reason runLaunchApp is: a test exercising that branch must not bind the
+	// real control/HTTP sockets and start a daemon on the host. The two are
+	// the daemon package's exported entrypoints, so production calls through
+	// the vars harmlessly.
+	runDaemon           = daemon.RunDaemon
+	runDaemonForUpgrade = daemon.RunDaemonForUpgrade
 	// version is supplied by root main.go so release -ldflags keep stamping
 	// main.version. The fallback only covers direct package tests.
 	version     = "dev"
@@ -73,6 +82,22 @@ https://sachiniyer.github.io/agent-factory/remote-http-auth/`,
 			defer log.Close()
 
 			if daemonFlag {
+				// `af --daemon` starts the daemon process on THIS machine —
+				// no daemon API stands in for it — so it is the one local-only
+				// form of this otherwise-routed verb (W9.4). The refusal covers
+				// only a target named EXPLICITLY on this invocation
+				// (--daemon-url / AF_DAEMON_URL): a SAVED target never refuses,
+				// because the daemon is always local and a saved target is a
+				// client preference — it is logged and ignored instead. That is
+				// what lets the supervisor launches — the autostart unit's
+				// ExecStart, rollback's startPreviousDaemon, the committed
+				// handoff's startArmedDaemonUnderOwner, and the probation
+				// candidate's --upgrade-transaction spawn — run under a home
+				// that happens to hold one: their argv carries no --daemon-url
+				// and their environment no AF_DAEMON_URL.
+				if err := requireLocalDaemonStart(); err != nil {
+					return err
+				}
 				cfg, err := config.LoadConfig()
 				if err != nil {
 					return err
@@ -90,9 +115,9 @@ https://sachiniyer.github.io/agent-factory/remote-http-auth/`,
 					return configagent.BuildSpawnRequest(configagent.Options{Mode: configagent.ModeChange})
 				})
 				if upgradeTransactionFlag != "" {
-					err = daemon.RunDaemonForUpgrade(cfg, upgradeTransactionFlag)
+					err = runDaemonForUpgrade(cfg, upgradeTransactionFlag)
 				} else {
-					err = daemon.RunDaemon(cfg)
+					err = runDaemon(cfg)
 				}
 				if err != nil {
 					log.ErrorLog.Printf("failed to start daemon %v", err)
@@ -385,45 +410,21 @@ func NewRootCommand(opts Options) *cobra.Command {
 
 func init() {
 	rootCmd.SetFlagErrorFunc(removedAutoYesFlagError)
+	// af's root flags come from the ONE definition commands and the
+	// daemon-claim recognizer share (#7496): a process claiming to be an
+	// af daemon is judged by the same parse af itself would run. Help and
+	// Version bind nil here — cobra auto-registers them on the real root.
 	// The --program flag is validated as an enum (bare agent name) via
 	// tmux.SupportedPrograms, so advertise exactly those accepted values.
-	rootCmd.Flags().StringVarP(&programFlag, "program", "p", "",
-		fmt.Sprintf("Program to run in new sessions (one of: %s)",
-			tmux.SupportedProgramsString()))
-	rootCmd.Flags().BoolVar(&daemonFlag, "daemon", false, "Run the background daemon that schedules"+
-		" tasks and monitors session status.")
-
-	// Hide the daemonFlag as it's only for internal use
-	err := rootCmd.Flags().MarkHidden("daemon")
-	if err != nil {
-		panic(err)
-	}
-
-	// Internal only (#2212 R2): the recovery actor's StartCandidate passes this to
-	// launch a candidate in upgrade probation. Hidden so it never appears in help.
-	rootCmd.Flags().StringVar(&upgradeTransactionFlag, "upgrade-transaction", "",
-		"Internal: run the daemon in upgrade probation for this transaction id")
-	if err := rootCmd.Flags().MarkHidden("upgrade-transaction"); err != nil {
-		panic(err)
-	}
-
-	// Remote-daemon target (#1592 Phase 3 PR4; HTTP-only since 2026-07-14).
-	// Persistent so they apply to the bare TUI and every `af sessions ...`/`af
-	// tasks ...` subcommand. Unset ⇒ the local unix socket (unchanged); each has
-	// an AF_DAEMON_* env fallback resolved in apiclient. The remote listener is
-	// plain HTTP; a client reaches it over http:///ws:// directly, or over
-	// https:///wss:// through a TLS front (tailscale serve, a proxy), verified
-	// against the system CAs (W9.5).
-	rootCmd.PersistentFlags().StringVar(&apiclient.FlagDaemonURL, "daemon-url", "",
-		"Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket "+
-			"(env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve.")
-	// NOTE: no backticks in these usage strings. pflag's UnquoteUsage treats the
-	// first backticked span as the flag's arg-name placeholder, so `af token
-	// show` would render "--token af token show" instead of "--token string" on
-	// every help screen (#1749). Use plain quotes for inline example commands.
-	rootCmd.PersistentFlags().StringVar(&apiclient.FlagDaemonToken, "token", "",
-		"Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). "+
-			"Get it with 'af token show' on the daemon host.")
+	afcli.DefineRootFlags(rootCmd.Flags(), rootCmd.PersistentFlags(), afcli.RootFlagBinds{
+		Program: &programFlag,
+		ProgramUsage: fmt.Sprintf("Program to run in new sessions (one of: %s)",
+			tmux.SupportedProgramsString()),
+		Daemon:             &daemonFlag,
+		UpgradeTransaction: &upgradeTransactionFlag,
+		DaemonURL:          &apiclient.FlagDaemonURL,
+		Token:              &apiclient.FlagDaemonToken,
+	})
 
 	rootCmd.AddCommand(debugCmd)
 	keysCmd.Flags().Bool("json", false, "Wrap output in the {data,error} JSON envelope")
@@ -443,7 +444,6 @@ func init() {
 	rootCmd.AddCommand(api.TasksCmd)
 	rootCmd.AddCommand(api.ProjectsCmd)
 	rootCmd.AddCommand(api.ProposalCmd)
-	rootCmd.AddCommand(api.BacklogCmd)
 	rootCmd.AddCommand(api.APICmd)
 }
 

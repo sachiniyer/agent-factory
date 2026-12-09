@@ -11,7 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/sachiniyer/agent-factory/cmd"
+	"github.com/sachiniyer/agent-factory/internal/proctree"
 )
 
 // #2028: the cleanup kill-session on Start's pty-start-failure path used a bare,
@@ -37,7 +40,7 @@ func (failingPtyFactory) Start(*exec.Cmd) (*os.File, error) {
 
 // shrinkAfterListPanes is a cmd.Executor that leaves every tmux call at the
 // package's normal bound and tightens tmuxCommandTimeout only once the
-// pty-start-failure cleanup's list-panes (SessionProcessTrees, the last call
+// pty-start-failure cleanup's list-panes (captureSessionProcessTrees, the last call
 // before the cleanup kill-session) has answered. The old test shrank the bound for
 // the whole of Start, so on a slow macOS runner the up-front has-session probe or
 // the post-failure existence probe could overrun 200ms and Start failed on THAT
@@ -67,7 +70,7 @@ func (e *shrinkAfterListPanes) Output(c *exec.Cmd) ([]byte, error) {
 //     existence gate passes and the create proceeds to ptyFactory.Start;
 //   - answers every LATER has-session "exists" (exit 0), so the post-failure
 //     ExistsOrUnknown reports the session present and the cleanup kill-session runs;
-//   - answers list-panes (SessionProcessTrees) cleanly with no panes;
+//   - answers list-panes (captureSessionProcessTrees) cleanly with no panes;
 //   - WEDGES kill-session by sleeping in a child, standing in for a wedged server —
 //     the command whose unbounded Run this test pins.
 func wedgeKillSessionAfterCreateOnPath(t *testing.T) {
@@ -152,4 +155,76 @@ func TestStartPtyFailureCleanupKillSessionIsBounded(t *testing.T) {
 			"server (#2028): the cleanup kill-session was an unbounded t.cmdExec.Run, and Start runs " +
 			"on the daemon's create/launch path, so the whole handler wedges")
 	}
+}
+
+// deadPaneRowKillSessionOnPath installs a fake `tmux` on PATH that:
+//   - answers the FIRST has-session "no such session" (exit 1), so Start's
+//     up-front existence gate passes and the create proceeds to
+//     ptyFactory.Start;
+//   - answers every LATER has-session "exists" (exit 0), so the post-failure
+//     ExistsOrUnknown reports the session present and the cleanup path runs;
+//   - answers list-panes (captureSessionProcessTrees) with paneRow — the held
+//     dead-pane row under test;
+//   - RECORDS kill-session by touching killMarker — the pin that proves the
+//     sentinel gate kept the cleanup kill from running.
+func deadPaneRowKillSessionOnPath(t *testing.T, paneRow, killMarker string) {
+	t.Helper()
+	dir := t.TempDir()
+	state := filepath.Join(dir, "has_session_calls")
+	script := "#!/bin/sh\n" +
+		"case \"$1\" in\n" +
+		"has-session)\n" +
+		"  n=$(cat " + state + " 2>/dev/null || echo 0)\n" +
+		"  n=$((n + 1))\n" +
+		"  echo \"$n\" > " + state + "\n" +
+		"  if [ \"$n\" -eq 1 ]; then exit 1; fi\n" +
+		"  exit 0\n" +
+		"  ;;\n" +
+		"list-panes)\n" +
+		"  printf '%s\\n' '" + paneRow + "'\n" +
+		"  exit 0\n" +
+		"  ;;\n" +
+		"kill-session)\n" +
+		"  : > " + killMarker + "\n" +
+		"  exit 0\n" +
+		"  ;;\n" +
+		"*)\n" +
+		"  exit 0\n" +
+		"  ;;\n" +
+		"esac\n"
+	if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake tmux: %v", err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// TestStartPtyFailureCleanupSkipsKillSessionOnAnAmbiguousDeadPane pins the
+// sentinel gate on Start's failed-start cleanup (#8010): when ptyFactory.Start
+// fails but a dead pane's live pid cannot be proven the session's own root,
+// the cleanup kill-session must not run — the dead-pane row is the evidence
+// every retry re-decides. Deleting the errors.Is(captureErr,
+// errDeadPaneOwnershipAmbiguous) branch lets the kill through, which is what
+// the marker-file assertion fails on. The row answers #{pid} with this test
+// binary's own pid, so the stranger is the answering server's child and the
+// only missing proof is the marker — the ambiguous shape.
+func TestStartPtyFailureCleanupSkipsKillSessionOnAnAmbiguousDeadPane(t *testing.T) {
+	stranger := startStranger(t, nil)
+	killMarker := filepath.Join(t.TempDir(), "kill-session-ran")
+	row := fmt.Sprintf("%d|1||%d:0:/dev/pts/0|1|/dev/pts/0|1|%d|$0|",
+		stranger.PID, stranger.PID, os.Getpid())
+	deadPaneRowKillSessionOnPath(t, row, killMarker)
+	// Pin the `-e` support probe so sessionEnvFlags never runs an unbounded
+	// `tmux -V` against the fake (envmarker.go), the same as the wedge test.
+	forceNewSessionEnvMarkers(t, false)
+	ts := NewTmuxSessionWithDeps("dead-pane-8010-start", "sh", failingPtyFactory{}, cmd.MakeExecutor())
+
+	err := ts.Start(t.TempDir())
+	require.Error(t, err)
+	require.ErrorIs(t, err, ErrSessionNotStarted,
+		"a PtyFactory.Start failure happens before the new-session process begins")
+	require.ErrorIs(t, err, errDeadPaneOwnershipAmbiguous,
+		"the refusal must ride inside the start error so the caller knows the session was left")
+	require.NoFileExists(t, killMarker,
+		"the cleanup kill-session must not run while the dead pane's ownership is undecided — the row is the retry's evidence")
+	require.True(t, proctree.AliveSame(stranger), "the ambiguous process must not be signalled")
 }

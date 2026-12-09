@@ -6,6 +6,7 @@ import (
 	"github.com/sachiniyer/agent-factory/apiclient"
 	"github.com/sachiniyer/agent-factory/daemon"
 	"github.com/sachiniyer/agent-factory/log"
+	"github.com/sachiniyer/agent-factory/session"
 )
 
 // resumeFromLimitViaDaemon is the same daemon action the TUI's `c` key and the
@@ -43,6 +44,24 @@ The command fails when neither recovery obligation exists. Use 'af sessions
 list' to find sessions carrying the [limit] badge; the TUI and web expose
 Retry handoff and Mark delivered for an unconfirmed handoff.
 
+A startup-unknown agent handoff parked at its limit is not resent: the daemon
+queues the mission into the session's stored prompt for the next limit resume.
+That committed transfer exits 0 with a "note" field naming how the send
+happens — the scheduled retry when limit_auto_resume is on, or an explicit
+'c'/'retry-limit' when it is off (the default). The TUI offers the same verb
+as "Queue for limit resume" and the web as the Queue for limit resume button.
+
+The output's conversation object says whether the agent serving the session
+afterwards can read its previous conversation: carried=true when the retry
+resumed it (the committed account swap's carry, the recorded conversation id,
+or a worktree-scoped resume), or carried=false with carry_failure naming why
+it starts fresh — including a retry that had no recorded conversation id to
+resume and came up clean rather than guessing at the account's latest. For a
+sandbox session the answer is whatever the sandbox's own recovery reported:
+carried=true only when the in-place relaunch it performed resumed this
+session's own conversation, and carry_failure otherwise — a re-provision, a
+fresh start, or an older sandbox build that sent no report.
+
 Example:
   af sessions retry-limit fix-auth
   af sessions retry-limit fix-auth --delivered`,
@@ -51,27 +70,42 @@ Example:
 		log.Initialize(false)
 		defer log.Close()
 
-		repoID, err := resolveRepoIDForLookup()
+		scope, err := resolveLookupScope()
 		if err != nil {
 			return jsonError(err)
 		}
+		repoID := scope.RepoID
 
 		title := args[0]
+		var conversation session.HandoffConversation
+		var note string
 		if sessionsRetryLimitDelivered {
-			err = confirmHandoffDeliveryViaDaemon(daemon.ConfirmHandoffDeliveryRequest{Title: title, RepoID: repoID})
+			var resp daemon.ConfirmHandoffDeliveryResponse
+			resp, err = confirmHandoffDeliveryViaDaemon(daemon.ConfirmHandoffDeliveryRequest{Title: title, RepoID: repoID})
+			conversation = resp.Conversation
 		} else {
-			err = resumeFromLimitViaDaemon(daemon.ResumeFromLimitRequest{Title: title, RepoID: repoID})
+			var resp daemon.ResumeFromLimitResponse
+			resp, err = resumeFromLimitViaDaemon(daemon.ResumeFromLimitRequest{Title: title, RepoID: repoID})
+			conversation = resp.Conversation
+			note = resp.Reason
 		}
 		warning := ""
 		if err != nil && apiclient.IsMutationCommitted(err) {
 			warning = err.Error()
 		} else if err != nil {
-			return jsonError(err)
+			return jsonError(scope.nameMiss(title, err))
 		}
 
-		output := map[string]any{"ok": true, "title": title}
+		output := map[string]any{"ok": true, "title": title, "conversation": conversation}
 		if sessionsRetryLimitDelivered {
 			output["delivered"] = true
+		}
+		if note != "" {
+			// A committed-but-not-a-resume outcome — the daemon queued the
+			// pending mission for the scheduled limit retry and answered OK
+			// with the queue note. Surface it so the CLI does not print a bare
+			// "ok" for a verb that restarted nothing (#6928 review MED).
+			output["note"] = note
 		}
 		if warning != "" {
 			output["warning"] = warning

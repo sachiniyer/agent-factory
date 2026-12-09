@@ -191,7 +191,7 @@ type Config struct {
 	SchemaVersion int `json:"schema_version" toml:"schema_version"`
 	// DefaultProgram is the default agent program name. Must be one of
 	// tmux.SupportedPrograms (e.g. "claude", "codex", "aider", "gemini", "amp",
-	// "opencode").
+	// "opencode", "devin").
 	DefaultProgram string `json:"default_program" toml:"default_program"`
 	// ProgramOverrides maps an agent name (key) to the full command string
 	// (value) used when invoking that agent under tmux. Keys must be in
@@ -397,9 +397,8 @@ type Config struct {
 	// without a release. Empty keeps every built-in default. See
 	// sanitizeLimitPatterns in limit_patterns.go for validation and semantics.
 	LimitPatterns map[string]string `json:"limit_patterns,omitempty" toml:"limit_patterns,omitempty"`
-	// Backlog holds backlog metering settings: [backlog.prices."<model>"]
-	// adds or replaces a Claude model's API price.
-	Backlog BacklogConfig `json:"backlog,omitempty" toml:"backlog,omitempty"`
+	// The removed Backlog feature's [backlog] table (#6662) is not a field: it
+	// is a removed key, ignored on load with the one-time notice in removed.go.
 	// LimitAutoResume opts a machine into the daemon's usage-limit auto-resume
 	// scheduler (#1146 PR3): when true, the daemon re-prompts a session parked at
 	// a usage-limit wall on its own once the limit window has elapsed (its parsed
@@ -449,6 +448,16 @@ type Config struct {
 	// reset time WAS parsed (that schedules against the reset time + grace).
 	// Global-only, like limit_auto_resume. See LimitRetryIntervalDuration.
 	LimitRetryInterval string `json:"limit_retry_interval" toml:"limit_retry_interval"`
+	// AccountHandoff is the [account_handoff] table for the automatic
+	// account-handoff engine (#6776): mode, thresholds, and safety rails. The
+	// shadow engine consumes it — mode = "shadow" opts in, and its ~45-second
+	// passes read every leaf except probe_ttl (still staged: no live usage
+	// probe exists yet). An absent table resolves to the compiled defaults
+	// (mode "off"), which is exactly the pre-engine behaviour. Global +
+	// personal-project only, TOML-only (the frozen config.json reader predates
+	// it), like the TOML-only [keys] table: a repo can never opt a clone's
+	// machine into spending different accounts.
+	AccountHandoff AccountHandoffConfig `json:"-" toml:"account_handoff,omitempty"`
 	// VSCodeServerBinary overrides the binary a VS Code tab (--kind vscode) is
 	// served by. Empty (the default) DETECTS one on PATH: code-server first, then
 	// openvscode-server. af never bundles or installs either — when neither is
@@ -760,6 +769,21 @@ func DefaultConfig() *Config {
 	return cfg
 }
 
+// builtInAutoDetectedProgramAgents is the stable set of agent names the
+// built-in provenance layer of ProgramOverrides can ever contribute via
+// DefaultConfig, independent of whether the live claude probe succeeds in
+// the current process. The whole-map program_overrides writer seeds
+// tombstones for these agents so a removal performed while the probe is
+// transiently unavailable (claude unresolvable by the probe and absent from
+// the invoking process's PATH) stays pinned — DefaultConfig().ProgramOverrides
+// is only populated when GetClaudeCommand() succeeds, so iterating it alone
+// would seed nothing and let the loader resurrect the auto-detected command
+// on a later load where detection succeeds. Today the built-in layer
+// contributes exactly one agent, tmux.ProgramClaude.
+func builtInAutoDetectedProgramAgents() []string {
+	return []string{tmux.ProgramClaude}
+}
+
 // staticDefaultConfig returns the compiled-in default configuration without the
 // machine-dependent claude probe. DefaultConfig layers that probe's
 // auto-detected ProgramOverrides on top of this baseline. Callers that only
@@ -800,5 +824,6 @@ func staticDefaultConfig() *Config {
 			TerminalFontSizePhone:   defaultWebTerminalFontSizePhone,
 			TerminalFontSizeDesktop: defaultWebTerminalFontSizeDesktop,
 		},
+		AccountHandoff: defaultAccountHandoffConfig(),
 	}
 }

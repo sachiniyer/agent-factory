@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -214,8 +215,12 @@ func TestLayoutCutover_EnterOpensTaskInEditMode(t *testing.T) {
 		"the overlay opens the cursor's task straight into its edit form")
 	assert.NotContains(t, view, "Edit Task 2")
 	assert.Contains(t, view, "beta-task", "the form is prefilled with the selected task")
-	assert.Contains(t, view, "run now",
-		"the first edit screen must keep the documented run-now path visible (#1288)")
+	// The form opens on Name, a text field, where r types into the name. The
+	// first screen used to advertise "tab → r run now" for #1288, and users
+	// pressed r and renamed the task (#6400). It now names the way to the list
+	// instead, and the verbs show at the stops where they fire.
+	assert.NotContains(t, view, "run now",
+		"the first edit screen lands on Name, where r types: no run verb belongs there (#6400)")
 	assert.Contains(t, view, "esc list",
 		"the edit footer must document how to reach the full list actions")
 
@@ -339,7 +344,7 @@ func TestE2E_LayoutCutover_FocusRingAndHooksOverlay(t *testing.T) {
 	// snapshots; sustained poll failures correctly show daemon recovery.
 	// Return a frozen snapshot, never read the live model from the fetch goroutine.
 	snapshot := daemon.SnapshotResponse{Instances: []session.InstanceData{alpha.ToInstanceData()}}
-	eh.home.snapshotFetcher = func(string) (daemon.SnapshotResponse, error) { return snapshot, nil }
+	eh.home.snapshotFetcher = func(_ context.Context, _ string) (daemon.SnapshotResponse, error) { return snapshot, nil }
 	// The same poll reloads tasks from disk. Persist the rail fixture so it cannot
 	// disappear mid-focus-cycle, and let the poll populate the task editor too.
 	// Match production's resolved RepoContext.ID, not a hash of the raw path:

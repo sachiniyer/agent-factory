@@ -3,13 +3,10 @@ package commands
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
-	"text/tabwriter"
 
 	"github.com/sachiniyer/agent-factory/apiproto"
 	"github.com/sachiniyer/agent-factory/config"
@@ -57,12 +54,6 @@ var configJSONFlag bool
 var configValidateLoadReadOnly = config.LoadConfigReadOnly
 
 var (
-	configGetExplainFlag   bool
-	configGetRepoFlag      string
-	configGetProjectFlag   string
-	configListExplainFlag  bool
-	configListRepoFlag     string
-	configListProjectFlag  string
 	configSetProjectFlag   string
 	configUnsetProjectFlag string
 )
@@ -94,166 +85,6 @@ func (r configSaveJSONResult) MarshalJSON() ([]byte, error) {
 	return session.AppendJSONMember(object, "apply_outcome", encoded)
 }
 
-// configEntry is one config key and its effective value. Value is
-// heterogeneous — scalars for simple keys, maps for structural values.
-type configEntry struct {
-	Key   string `json:"key"`
-	Value any    `json:"value"`
-
-	// configured is presentation-only provenance. JSON callers keep receiving
-	// the effective typed value above; human `config list` uses this bit to tell
-	// a missing value (the compiled default applies) from an explicitly
-	// configured empty value.
-	configured bool
-
-	// note is presentation-only and stays out of the JSON payload: an inline
-	// qualifier appended to the rendered value, currently the "stored but not
-	// applied" marker for a personal-project branch_prefix (#4539).
-	note string
-}
-
-// globalConfigReadOrder preserves the historical `af config list` order. It is
-// presentation metadata only: values come from ResolveGlobalConfig, never from
-// a parallel key-to-field switch. The reflective coverage test makes adding a
-// Config field without placing it here a loud failure.
-var globalConfigReadOrder = []string{
-	"default_program",
-	"program_overrides",
-	"default_accounts",
-	"session_env_passthrough",
-	"sandbox_agent_config",
-	"auto_update",
-	"network.listen_addr",
-	"network.require_token",
-	"network.require_loopback_token",
-	"network.allow_unauthenticated_network",
-	"network.preview_listen_addr",
-	"network.editor_origin_ports",
-	"network.cors_allowed_origins",
-	"network.allowed_hosts",
-	"daemon_poll_interval",
-	"watcher_events_per_minute",
-	"debug_pprof",
-	"log_max_size_mb",
-	"log_max_backups",
-	"branch_prefix",
-	"on_archive_command",
-	"move_cmd",
-	"worktree_root",
-	"projects_root",
-	"detach_keys",
-	"update_channel",
-	"upgrade_clear_unverifiable_artifacts",
-	"vscode_server_binary",
-	"appearance",
-	"root_agents",
-	"root_agent",
-	"limit_auto_resume",
-	"limit_account_candidates",
-	"global_agent_skills",
-	"docker.mount_agent_credentials",
-	"ssh.host_key_verification",
-	"sandbox.ssh",
-	"sandbox.binary",
-	"sandbox.push_credentials",
-	"hosts",
-	"default_host",
-	"limit_retry_interval",
-	"limit_patterns",
-	"backlog",
-	"keys",
-	"web",
-}
-
-// loadGlobalConfigEntries loads the global config and returns its keys. It
-// reads the same file the daemon and TUI read (config.toml, defaults applied);
-// it never resolves in-repo overrides, matching the get/set contract of
-// operating on the global file.
-func loadGlobalConfigEntries() ([]configEntry, error) {
-	resolved, err := config.ResolveGlobalConfig()
-	if err != nil {
-		return nil, err
-	}
-	entries := make([]configEntry, 0, len(globalConfigReadOrder))
-	for _, key := range globalConfigReadOrder {
-		value, ok := resolved.ResolvedValue(key)
-		if !ok {
-			return nil, fmt.Errorf("global config read order contains unknown manifest key %q", key)
-		}
-		entries = append(entries, configEntryFromResolvedValue(value))
-	}
-	return entries, nil
-}
-
-// formatConfigValue renders a value for human output, delegating to
-// config.FormatValue — the one renderer the CLI's get/list output, --explain's
-// values, and the TUI explain view share.
-func formatConfigValue(v any) string {
-	return config.FormatValue(v)
-}
-
-// formatConfigListValue makes absence visible without hiding an explicit
-// empty value. Empty built-in values are not configured anywhere, so the human
-// list labels them consistently. An explicit empty string/list/table/null is
-// rendered literally, preserving the distinction between "use the default"
-// and "I configured the empty/off value". `config get` and JSON output keep
-// their existing script-facing representations.
-func formatConfigListValue(entry configEntry) string {
-	rendered := ""
-	if !isEmptyConfigValue(entry.Value) {
-		rendered = formatConfigValue(entry.Value)
-	} else if !entry.configured {
-		rendered = "(unset)"
-	} else {
-		rendered = config.FormatExplainValue(entry.Value)
-	}
-	if entry.note != "" {
-		rendered += " " + entry.note
-	}
-	return rendered
-}
-
-func isEmptyConfigValue(value any) bool {
-	if value == nil {
-		return true
-	}
-	if text, ok := value.(string); ok {
-		return text == ""
-	}
-	reflected := reflect.ValueOf(value)
-	switch reflected.Kind() {
-	case reflect.Map, reflect.Slice:
-		return reflected.Len() == 0
-	case reflect.Pointer:
-		return reflected.IsNil()
-	default:
-		return false
-	}
-}
-
-func configEntryFromResolvedValue(value config.ResolvedValue) configEntry {
-	entry := configEntry{Key: value.Key, Value: value.Value}
-	if config.PersonalBranchPrefixIgnored(value) {
-		entry.note = "(project override ignored: not supported yet)"
-	}
-	if value.Winner != nil && value.Winner.Layer != config.SourceBuiltIn.String() {
-		entry.configured = true
-		return entry
-	}
-
-	// Empty composites have no leaf origin or winner. Their candidate result
-	// still distinguishes an intentionally empty/replacing value from a
-	// nonempty value that validation discarded as "ignored".
-	for _, candidate := range value.Candidates {
-		if candidate.Layer != config.SourceBuiltIn.String() && candidate.Allowed && candidate.Present &&
-			(candidate.Result == "empty" || candidate.Result == "replaced") {
-			entry.configured = true
-			break
-		}
-	}
-	return entry
-}
-
 var configCmd = &cobra.Command{
 	Use:   "config",
 	Short: "Read global or project-effective config and write global config",
@@ -275,222 +106,6 @@ it (#2480), so most take effect without a restart; a raw hand-edit of config.tom
 still applies on the next start.`,
 }
 
-var configGetCmd = &cobra.Command{
-	Use:   "get <key>",
-	Short: "Print one global or project-effective config value",
-	Long: `Print the effective value of one config key (e.g. default_program,
-auto_update, update_channel). By default the current repository's legacy,
-checked-in, and personal layers participate; outside git, the command falls back
-to global defaults. Run "af config list" to see every key. Scalar values print
-bare; composite values (program_overrides, root_agents, limit_patterns, keys)
-print as JSON.
-
-Use --repo <repository-path> to inspect another project. The path is a selector
-only; this command does not register a project or write identity state.
---project remains accepted as a deprecated alias. --explain prints the same
-resolved value with the complete source trace.
-
-Local-only: it answers about the machine it runs on, so --daemon-url/AF_DAEMON_URL
-is refused rather than ignored. Run it on the daemon host to ask about that host.`,
-	Args: cobra.ExactArgs(1),
-	RunE: func(cmd *cobra.Command, args []string) error {
-		if err := config.RetiredThemeKeyError(args[0]); err != nil {
-			return jsonWrapError(cmd, configJSONFlag, err)
-		}
-
-		log.Initialize(false)
-		defer log.Close()
-		if err := requireLocalTarget("af config get", "resolves the value from this machine's config"); err != nil {
-			return jsonWrapError(cmd, configJSONFlag, err)
-		}
-		warnDeprecatedConfigProjectAlias(cmd)
-
-		projectSelector, explicitProject, err := configReadProjectSelector(configGetRepoFlag, configGetProjectFlag)
-		if err != nil {
-			return jsonWrapError(cmd, configJSONFlag, err)
-		}
-		canonicalKey := config.CanonicalConfigKey(args[0])
-		globalAliasKey := config.LegacyConfigKey(canonicalKey) != canonicalKey
-		if configGetExplainFlag || !globalAliasKey && (projectSelector != "" || strings.Contains(args[0], ".")) {
-			resolved, err := loadResolvedConfig(projectSelector)
-			if err != nil {
-				// The layered load fails on exactly the states the specialized
-				// root_agent resolution absorbs into a fail-closed explanation
-				// (#3264): an unloadable personal config, an unlistable project
-				// registry. For root_agent keys, degrade the surrounding
-				// explanation context to global scope and let the specialized
-				// value below answer; every other key keeps the loud error.
-				if !config.IsRootAgentExplainKey(args[0]) {
-					return jsonWrapError(cmd, configJSONFlag, err)
-				}
-				resolved, err = loadResolvedConfig("")
-				if err != nil {
-					return jsonWrapError(cmd, configJSONFlag, err)
-				}
-				// Keep the explanation header honest: the value shown below is
-				// resolved for the SELECTED repository even though the layered
-				// load degraded to global scope — a "global defaults" header
-				// would contradict the project-specific fail-closed candidates
-				// (#3264 review). projectSelector is non-empty here: a global
-				// load cannot fail on a project layer, so the degraded branch is
-				// only reachable with a repository in scope.
-				if abs, pathErr := config.ResolveUserPath(projectSelector); pathErr == nil {
-					if repo, repoErr := config.RepoFromPath(abs); repoErr == nil {
-						// selectedProjectDisplayRoot keeps the user-selected
-						// spelling, exactly as the normal load path does.
-						resolved.ProjectRoot = selectedProjectDisplayRoot(abs, repo.Root)
-					} else {
-						resolved.ProjectRoot = abs
-					}
-				}
-			}
-			value, ok := resolved.ResolvedValuePath(args[0])
-			// root_agent resolves through FOUR layers in the daemon
-			// (built-in/global/legacy/personal), but the generic resolver only
-			// knows its two singleton layers. Use the daemon's real four-layer
-			// resolution for both the concise value and --explain, or the two
-			// read modes can contradict each other (#2607). The specialized path
-			// also OWNS unknown-key detection for these keys: gating on the
-			// generic resolution first would reject valid fail-closed leaves —
-			// root_agent.program has no generic origin when no global program is
-			// configured, so the generic lookup reports it unknown before the
-			// fail-closed projector can answer (#3264 review).
-			if config.IsRootAgentExplainKey(args[0]) {
-				specialized, err := config.RootAgentExplainValue(projectSelector, args[0], explicitProject)
-				if err != nil {
-					return jsonWrapError(cmd, configJSONFlag, err)
-				}
-				value = specialized
-			} else if !ok {
-				return jsonWrapError(cmd, configJSONFlag, config.UnknownConfigKeyError(args[0]))
-			}
-			if configGetExplainFlag {
-				if configJSONFlag {
-					output := configGetExplanation{
-						Context:       configExplanationContext(resolved),
-						ResolvedValue: value,
-					}
-					return apiproto.WriteEnvelope(cmd.OutOrStdout(), apiproto.Success(output))
-				}
-				return writeConfigExplanations(cmd.OutOrStdout(), resolved, []config.ResolvedValue{value})
-			}
-			entry := configEntryFromResolvedValue(value)
-			if configJSONFlag {
-				return apiproto.WriteEnvelope(cmd.OutOrStdout(), apiproto.Success(entry))
-			}
-			// Scalar get stays script-friendly: the raw value owns stdout and the
-			// advisory lands on stderr, where the user still sees the mark.
-			if entry.note != "" {
-				fmt.Fprintln(cmd.ErrOrStderr(), entry.Key+" "+entry.note)
-			}
-			fmt.Fprintln(cmd.OutOrStdout(), formatConfigValue(entry.Value))
-			return nil
-		}
-
-		entries, err := loadGlobalConfigEntries()
-		if err != nil {
-			return jsonWrapError(cmd, configJSONFlag, err)
-		}
-		requestedKey := config.CanonicalConfigKey(args[0])
-		for _, e := range entries {
-			if e.Key == requestedKey {
-				if configJSONFlag {
-					return apiproto.WriteEnvelope(cmd.OutOrStdout(), apiproto.Success(e))
-				}
-				fmt.Fprintln(cmd.OutOrStdout(), formatConfigValue(e.Value))
-				return nil
-			}
-		}
-		return jsonWrapError(cmd, configJSONFlag, config.UnknownConfigKeyError(args[0]))
-	},
-}
-
-var configListCmd = &cobra.Command{
-	Use:   "list",
-	Short: "Print global or project-effective config values",
-	Long: `Print every effective config key. By default the current repository's
-legacy, checked-in, and personal layers participate; outside git, the command
-falls back to global defaults. Pass --repo <repository-path> to inspect another
-project. --project remains accepted as a deprecated alias. --explain prints
-every source candidate and the reason it won, was shadowed, was absent, or is
-disallowed for that key. Human output renders an empty built-in value as
-"(unset)"; an explicitly configured empty value remains visible as "", [], {},
-or null. JSON output preserves the typed effective values.
-
-Local-only: it answers about the machine it runs on, so --daemon-url/AF_DAEMON_URL
-is refused rather than ignored. Run it on the daemon host to ask about that host.`,
-	Args: cobra.NoArgs,
-	RunE: func(cmd *cobra.Command, args []string) error {
-		log.Initialize(false)
-		defer log.Close()
-		if err := requireLocalTarget("af config list", "resolves values from this machine's config"); err != nil {
-			return jsonWrapError(cmd, configJSONFlag, err)
-		}
-		warnDeprecatedConfigProjectAlias(cmd)
-
-		projectSelector, explicitProject, err := configReadProjectSelector(configListRepoFlag, configListProjectFlag)
-		if err != nil {
-			return jsonWrapError(cmd, configJSONFlag, err)
-		}
-		if configListExplainFlag || projectSelector != "" {
-			resolved, err := loadResolvedConfig(projectSelector)
-			if err != nil {
-				return jsonWrapError(cmd, configJSONFlag, err)
-			}
-			values, err := config.RootAgentAwareResolution(resolved, projectSelector, explicitProject)
-			if err != nil {
-				return jsonWrapError(cmd, configJSONFlag, err)
-			}
-			if configListExplainFlag {
-				if configJSONFlag {
-					output := configListExplanation{
-						Context: configExplanationContext(resolved),
-						Values:  values,
-					}
-					return apiproto.WriteEnvelope(cmd.OutOrStdout(), apiproto.Success(output))
-				}
-				if err := writeConfigExplanations(cmd.OutOrStdout(), resolved, values); err != nil {
-					return err
-				}
-				return writeRootAgentShapeLegend(cmd.OutOrStdout())
-			}
-			entries := configEntriesFromResolution(values)
-			if configJSONFlag {
-				return apiproto.WriteEnvelope(cmd.OutOrStdout(), apiproto.Success(entries))
-			}
-			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
-			for _, entry := range entries {
-				fmt.Fprintf(tw, "%s\t%s\n", entry.Key, formatConfigListValue(entry))
-			}
-			if err := tw.Flush(); err != nil {
-				return err
-			}
-			return writeRootAgentShapeLegend(cmd.OutOrStdout())
-		}
-
-		entries, err := loadGlobalConfigEntries()
-		if err != nil {
-			return jsonWrapError(cmd, configJSONFlag, err)
-		}
-		if configJSONFlag {
-			return apiproto.WriteEnvelope(cmd.OutOrStdout(), apiproto.Success(entries))
-		}
-		tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
-		for _, e := range entries {
-			fmt.Fprintf(tw, "%s\t%s\n", e.Key, formatConfigListValue(e))
-		}
-		if err := tw.Flush(); err != nil {
-			return err
-		}
-		return writeRootAgentShapeLegend(cmd.OutOrStdout())
-	},
-}
-
-func writeRootAgentShapeLegend(w io.Writer) error {
-	_, err := fmt.Fprintln(w, "# root_agents: legacy path map; root_agent: current project profile")
-	return err
-}
-
 var configSetCmd = &cobra.Command{
 	Use:   "set <key> <value>",
 	Short: "Set one global config key",
@@ -503,8 +118,11 @@ written, so set can never leave a config that fails to load.
 
 Settable keys:
   default_program            agent enum (%s)
+  appearance                 light | dark | system  (TUI appearance; applies on next TUI launch)
   program_overrides          compact JSON object of agent-to-command entries
   program_overrides.<agent>  full command string for an agent
+  default_accounts           compact JSON object of agent-to-account entries
+  default_accounts.<agent>   registered account name a new session for that agent runs as
   session_env_passthrough    compact JSON array of exact environment variable names
   sandbox_agent_config       compact JSON array of agent:file entries (claude:settings.json, claude:CLAUDE.md, claude:.claude.json, codex:config.toml, codex:AGENTS.md) placed in a sandbox session's account scope
   root_agents                compact JSON object keyed by repository path
@@ -545,16 +163,27 @@ Settable keys:
   log_max_backups            non-negative integer
   branch_prefix              string
   on_archive_command         shell command run before a local worktree moves into the archive, or "" to disable
+  move_cmd                   script run on the daemon host when moving a live session to a
+                             sandbox, or "" for none (global-only)
   worktree_root              subdirectory | sibling
   projects_root              absolute path on the daemon host where af projects add <git-url> clones (default <af home>/projects)
   detach_keys                string (e.g. ctrl-w)
   update_channel             stable | preview
+  upgrade_clear_unverifiable_artifacts  true | false  (let an upgrade set aside a staged binary
+                             whose owning agent-factory home af cannot read; default false)
   vscode_server_binary       path to the binary a VS Code tab runs, or "" to detect one on PATH
   limit_auto_resume          true | false
   limit_account_candidates   comma-separated registered account names, or "" to disable account switching
   limit_retry_interval       Go duration (e.g. 30m), or "" to never retry
   limit_patterns             compact JSON object of agent-to-regex entries
   limit_patterns.<agent>     usage-limit banner regex for an agent
+  account_handoff            compact JSON object of automatic account-handoff settings (shadow mode active; mode = "live" is rejected)
+  account_handoff.<leaf>     one leaf: mode, include_pinned, target_order, confirm_wall, wall_percent, move_idle_at_percent,
+                             prefer_below_percent, probe_ttl, default_login, require_carry, exclude_sessions, max_moves,
+                             max_moves_window, refused_backoff, on_failure, report_to
+  account_handoff.exclude_sessions  comma-separated session titles to exclude from automatic handoff, or "" to clear —
+                             the whole list is replaced; elements cannot contain commas, brackets, or quotes (use the
+                             whole-table JSON form for titles containing those characters)
   global_agent_skills        true | false
   docker.mount_agent_credentials  true | false  (let a docker session mount the operator's credential for that session's own agent, read-only)
   ssh.host_key_verification  strict | accept-new | insecure  (how the ssh backend verifies a remote host key; strict is the default)
@@ -563,13 +192,17 @@ Settable keys:
                              name tailscale serve forwards, or "" for none — the whole list is replaced. localhost,
                              loopback IPs and the listener's own address always work; any other Host is refused.
   sandbox.ssh                the ssh command the sandbox backend runs to reach the sandbox host (global-only: af runs it on the daemon host)
+  sandbox.binary             daemon-local path to the af binary the sandbox/ssh backends stream to
+                             remote hosts, or "" to use the daemon's own binary or a release
+                             download (global-only)
   sandbox.push_credentials   true | false  (let sessions on the sandbox.ssh target push and run gh as you; global-only)
   hosts                      compact JSON object of host name to {host,user,port,identity_file,workspace_root,host_key_verification,use_ssh_config,push_credentials} (global-only)
   default_host               name of the listed host used when a session does not pick one (global-only)
 
-Legacy CLI aliases listen_addr, preview_listen_addr, require_token,
-require_loopback_token, allow_unauthenticated_network, cors_allowed_origins,
-allowed_hosts, docker_mount_agent_credentials, ssh_host_key_verification, and sandbox_ssh
+Legacy CLI aliases listen_addr, preview_listen_addr, editor_origin_ports,
+require_token, require_loopback_token, allow_unauthenticated_network,
+cors_allowed_origins, allowed_hosts, docker_mount_agent_credentials,
+ssh_host_key_verification, sandbox_ssh, and sandbox_binary
 remain accepted and edit the same canonical grouped values.
 
 Structured values must be shell-quoted so the JSON remains one argument. A write
@@ -581,7 +214,7 @@ With --project <id-or-path> the value is written to a registered project's
 machine-local config instead of the global file, as a personal override that
 beats the checked-in in-repo value on this machine and is never committed. Only
 the preference keys the manifest admits per project are accepted there
-(default_program, program_overrides, program_overrides.<agent>, default_accounts, default_accounts.<agent>, root_agent, root_agent.enabled, root_agent.program, branch_prefix, on_archive_command, limit_account_candidates); a global-only key
+(default_program, program_overrides, program_overrides.<agent>, default_accounts, default_accounts.<agent>, root_agent, root_agent.enabled, root_agent.program, branch_prefix, on_archive_command, limit_account_candidates, account_handoff, account_handoff.<leaf>); a global-only key
 is rejected with the location it actually belongs to. One caveat: a
 per-project branch_prefix is accepted and stored but ignored for now — the
 global prefix applies to every project until #4539 lands the real feature.
@@ -645,15 +278,7 @@ owns.`, tmux.SupportedProgramsString()),
 				fmt.Fprintln(cmd.ErrOrStderr(), w)
 			}
 			if res.RequiresRestart {
-				if config.KeyEffectClass(res.Key) == config.EffectNextDaemonStart {
-					fmt.Fprintln(cmd.OutOrStdout(), projectConfigRestartNotice(res.Key))
-				} else if res.Key == "on_archive_command" {
-					fmt.Fprintln(cmd.OutOrStdout(),
-						"saved. It applies to archive operations in this project from now on.")
-				} else {
-					fmt.Fprintln(cmd.OutOrStdout(),
-						"saved. It applies to sessions created in this project from now on.")
-				}
+				fmt.Fprintln(cmd.OutOrStdout(), projectConfigEffectNotice(res.Key))
 			}
 			return nil
 		}
@@ -793,9 +418,10 @@ still a present, winning override.
 With --project, unset targets a project's machine-local config (a prj_ id from
 'af projects list', or a path inside a registered repository). Without
 --project, it clears one migrated global setting — a network.* key
-(listen_addr, preview_listen_addr, require_token, require_loopback_token,
-cors_allowed_origins, allowed_hosts) or a backend key (docker.mount_agent_credentials,
-ssh.host_key_verification, sandbox.ssh). Their legacy flat CLI names are
+(listen_addr, preview_listen_addr, editor_origin_ports, require_token,
+require_loopback_token, allow_unauthenticated_network, cors_allowed_origins,
+allowed_hosts) or a backend key (docker.mount_agent_credentials,
+ssh.host_key_verification, sandbox.ssh, sandbox.binary). Their legacy flat CLI names are
 accepted aliases. Global unset removes both on-disk spellings together, so a
 conflicting legacy value cannot silently reappear. Every path edits only the
 target setting, preserves unknown keys and comments, and is a clean no-op when
@@ -859,18 +485,40 @@ override file it clears is this machine's.`,
 		fmt.Fprintf(cmd.OutOrStdout(), "cleared %s override for project %s in %s\n",
 			res.Key, configUnsetProjectFlag, prettyPath(res.Path))
 		if res.RequiresRestart {
-			if config.KeyEffectClass(res.Key) == config.EffectNextDaemonStart {
-				fmt.Fprintln(cmd.OutOrStdout(), projectConfigRestartNotice(res.Key))
-			} else if res.Key == "on_archive_command" {
-				fmt.Fprintln(cmd.OutOrStdout(),
-					"saved. It applies to archive operations in this project from now on.")
-			} else {
-				fmt.Fprintln(cmd.OutOrStdout(),
-					"saved. It applies to sessions created in this project from now on.")
-			}
+			fmt.Fprintln(cmd.OutOrStdout(), projectConfigEffectNotice(res.Key))
 		}
 		return nil
 	},
+}
+
+// projectAccountHandoffNotice is what a --project write of an [account_handoff]
+// key prints (#7044). The key's effect class describes the GLOBAL save, which
+// the daemon applies; a --project write never reaches the daemon, so neither
+// generic project sentence is true of it. Once the engine is observing, each
+// pass re-resolves every session's config with the personal file read from
+// disk, so the edit lands on the next pass (daemon/account_handoff.go). While it
+// is not, only discovery can switch it on, and discovery runs at daemon start
+// and on a global config apply, walking the projects that have a session.
+const projectAccountHandoffNotice = "saved. If the daemon's account-handoff engine is already observing, " +
+	"this applies on its next pass, within about 45 seconds. If it is not, the daemon looks for a " +
+	`mode = "shadow" opt-in only at startup and on a global config save ` +
+	"(af config set without --project, or the TUI or web config editor), and only in projects that " +
+	"have a session · af accounts handoff status shows whether the engine is observing."
+
+// projectConfigEffectNotice is the one effect sentence `af config set --project`
+// and `af config unset --project` print for key, so the two verbs cannot drift
+// apart (#4381, #7044).
+func projectConfigEffectNotice(key string) string {
+	switch {
+	case config.IsAccountHandoffKey(config.CanonicalConfigKey(key)):
+		return projectAccountHandoffNotice
+	case config.KeyEffectClass(key) == config.EffectNextDaemonStart:
+		return projectConfigRestartNotice(key)
+	case key == "on_archive_command":
+		return "saved. It applies to archive operations in this project from now on."
+	default:
+		return "saved. It applies to sessions created in this project from now on."
+	}
 }
 
 func projectConfigRestartNotice(key string) string {

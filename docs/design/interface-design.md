@@ -3,9 +3,10 @@
 This is P0 of [the polish program](https://github.com/sachiniyer/agent-factory/issues/3906),
 implemented by [#3907](https://github.com/sachiniyer/agent-factory/issues/3907).
 Web is the primary surface. The TUI is a smaller operator surface, not a parity target.
-The web remains vanilla TypeScript with no new runtime dependencies. One exception:
-CodeMirror is allowed in the lazy Docs bundle (`web/dist/lazy/docs-editor.js`),
-which loads only when a proposal Docs tab opens. The shell stays dependency-free.
+The web remains vanilla TypeScript with no new runtime dependencies in the
+shell. Lazy chunks under `web/dist/lazy/` (for example CodeMirror in the Docs
+tab's `docs-editor.js`) may carry their own runtime dependencies, loaded
+only when their feature opens. The shell stays dependency-free.
 The only user-facing theme choice will be **Light / Dark / System**: two fixed
 product palettes, with System selecting between them. No per-token overrides,
 custom palettes or colour configuration keys. This document
@@ -120,7 +121,7 @@ these contracts rather than receiving separate palettes.
 | Family | Web boundary and variants | TUI boundary and variants | Required behaviour |
 | --- | --- | --- | --- |
 | Rail | `ui.ts`, `filter.ts`, `project.ts`: session row, selected row, archived group, filter, project switcher, phone drawer | `sidebar_render.go`, `tree/`: section, session, child tab, selected and archived rows | Stable identity; name before detail; one state treatment; full name available. |
-| Header | AppShell view navigation, project context, connection, install/theme/disconnect tools | Rail header, project context, workspace title | Active view and project always recoverable; secondary tools disclosed on narrow screens. |
+| Header | AppShell view navigation, project context, connection, install | Rail header, project context, workspace title | Active view and project always recoverable; secondary tools disclosed on narrow screens. |
 | Terminal chrome | `split.ts`, `ui.ts`, `terminal.ts`: ordinary, selected, keyboard-owned pane, split divider | `tabbed_window.go`, `workspace.go`: ordinary, focused, interactive and preview | One title line and one focus contract; preserve PTY colours, geometry and input ownership. |
 | Tabs and review | Agent, shell, editor/web tab, active tab, close, add, rename and split | Child tab tree, tab jump and pane header | Selected tab visible without colour; keyboard route to every tab; preserve tab-specific capabilities. |
 | Dialogs and overlays | `modals.ts`, Tasks forms, directory picker, config assistant and account login | `ui/overlay/`, `app/handle_overlay.go`: create, prompt, search, pickers, confirmation, help | Title, fields, inline error, one primary action; busy copy static; preserve input and return focus. Destructive confirmation names the target and consequence. |
@@ -153,7 +154,7 @@ glyphs a space-1 gap. Selection uses surface-raised, a leading accent marker and
 a bold name; retain the same liveness glyph/colour inside that row. TUI selection
 uses a cursor and raised row with no extra frame. Do not colour a whole session
 name by state. Keep one state label, and disclose mechanical churn detail when
-selected. The state glyph never animates or changes the name's starting column.
+selected. The state glyph never animates as decoration or changes the name's starting column.
 
 ### Header and view navigation
 

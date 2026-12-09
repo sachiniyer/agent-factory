@@ -27,7 +27,7 @@ machinery than the issue assumes, and far more of a *policy* problem than a
 *mechanism* problem:
 
 - Most of the **executor already exists**. `LocalBackend.Respawn`
-  (`session/backend_local.go:427`) is guard-free by design — it was made so for
+  (`session/backend_local.go:575`) is guard-free by design — it was made so for
   the #1146 limit-retry path — and recomputes the whole program from the
   persisted `Instance.Program` on every attempt.
 
@@ -35,7 +35,7 @@ machinery than the issue assumes, and far more of a *policy* problem than a
   > `Respawn` alone would swap the agent "for free". It will not, and the way it
   > fails is silent. `Respawn` ends in `TmuxSession.Restore`, and `Restore`
   > against a session tmux still reports as live is a **pure logical rebind**
-  > (`session/tmux/start.go:329-341`) that never re-execs the program — it only
+  > (`session/tmux/start.go:689`) that never re-execs the program — it only
   > re-arms a status monitor. A usage-limit-blocked agent *is* live, which is
   > precisely the case handoff exists for. So the naive implementation rewrites
   > `Instance.Program`, reports success, and leaves the old agent running.
@@ -45,9 +45,9 @@ machinery than the issue assumes, and far more of a *policy* problem than a
   > **first-launch** path. Not the resume path either — that appends the
   > provider's "continue the most recent conversation here" flag, and the
   > incoming agent has no conversation in this worktree to continue.
-- The **detector already exists** (`task/limit.go:71`), the **park state**
+- The **detector already exists** (`task/limit.go:150`), the **park state**
   already exists (`LiveLimitReached`, `session/liveness.go:54`), and the
-  **scheduler that acts on it** already exists (`daemon/limitresume.go:67`).
+  **scheduler that acts on it** already exists (`daemon/limitresume.go:84`).
 - What does *not* exist, and what this design is mostly about: a per-agent
   notion of "is this agent limited right now" (§8), a durable record of who
   wrote what (§6), and a defensible answer to "when is it safe to fire" (§2).
@@ -72,23 +72,25 @@ inventory:
 
 | Capability | Where | Reusable for handoff? |
 |---|---|---|
-| Usage-limit detection | `task/limit.go:71` `builtinLimitMatchers` | Yes — but see §2.1 |
-| Reset-time parsing | `task/limit.go:140` `Check() (hit, resetAt, hasResetTime)` | Yes, three-valued already |
+| Usage-limit detection | `task/limit.go:150` `builtinLimitMatchers` | Yes — but see §2.1 |
+| Reset-time parsing | `task/limit.go:261` `Check() (hit, resetAt, hasResetTime, evidence)` | Yes, three-valued already |
 | Park state | `LiveLimitReached` = 6, `session/liveness.go:54` | Yes |
-| Park→act scheduler | `daemon/limitresume.go:67` `ResumeLimitedSessions` | Yes — handoff is a sibling action |
+| Park→act scheduler | `daemon/limitresume.go:84` `ResumeLimitedSessions` | Yes — handoff is a sibling action |
 | Resume executor | `daemon/limit.go` `resumeFromLimitLockedOutcome` | Yes — same shape, different program |
-| **Program swap** | `session/backend_local.go:427` `Respawn` + `tmux.SetProgram` | **Yes — this is the executor** |
-| Prompt (re)delivery | `task/start.go:112` `StartAndSendPromptWithConversationCapture` | Yes |
-| Stored mission | `Instance.Prompt`, persisted `session/storage.go:77` | Yes — this is the anchor (§3) |
-| Agent resolution | `Instance.ResolvedAgent()` `session/instance_accessors.go:201` | Yes — **mandatory**, see §5.3 |
+| **Program swap** | `session/backend_local.go:575` `Respawn` + `tmux.SetProgram` | **Yes — this is the executor** |
+| Prompt (re)delivery | `task/start.go:178` `StartAndSendPromptWithConversationCapture` | Yes |
+| Stored mission | `Instance.Prompt`, persisted `session/storage_instance_data.go:369` | Yes — this is the anchor (§3) |
+| Agent resolution | `Instance.ResolvedAgent()` `session/instance_accessors.go:464` | Yes — **mandatory**, see §5.3 |
 | Per-agent limit state | — | **Missing** (§8) |
 | Durable per-session history | — | **Missing** (§6) |
 
-`Instance.Program` holds the bare enum name (`"claude"`), resolved at spawn by
-`resolveProgramForInstance` (`session/backend_local.go:28`). It is written in
-exactly two places, both pre-start (`session/instance_factory.go:222`,
-`app/handle_input.go:92`), and **no RPC, CLI verb, or API route mutates it**.
-That missing write path is the whole of the new mechanism.
+`Instance.Program` holds the bare enum name (`"claude"`), resolved at launch by
+`config.ResolveProgram` (`config/config_types.go:727`). When this design was
+written it was mutated in exactly two places, both pre-start
+(`session/instance_factory.go:888`, `app/handle_input.go:202`), and **no RPC,
+CLI verb, or API route touched it**. That missing write path was the whole of
+the new mechanism — as built, the `HandoffSession` RPC is the post-start writer
+(`session/handoff.go:516`, rolled back at :589 on a failed swap).
 
 ---
 
@@ -102,25 +104,23 @@ behind its own config key with a tightened detection predicate.**
 
 ### 2.1 Why automatic-on-today's-detector is not safe
 
-Detection is an unanchored regex over captured tmux pane text:
+Detection is a per-agent regex over the ANSI-stripped pane capture
+(`builtinLimitMatchers`, `task/limit.go:150`):
 
 ```go
-// task/limit.go:56,65
-claudeLimitDetect = regexp.MustCompile(`Claude usage limit reached\.`)
-codexLimitDetect  = regexp.MustCompile(`You've hit your usage limit`)
+// task/limit.go:93,106 — the patterns tolerate the banner wrapping across rows
+claudeLimitDetect = regexp.MustCompile(`Claude[ \t\r]*\n?[ \t]*usage[ \t\r]*\n?[ \t]*limit[ \t\r]*\n?[ \t]*reached\.|You['’]ve[ \t\r]*\n?[ \t]*hit[ \t\r]*\n?[ \t]*your[ \t\r]*\n?[ \t]*[\w-]+[ \t\r]*\n?[ \t]*limit\b|Usage[ \t\r]*\n?[ \t]*limit[ \t\r]*\n?[ \t]*reached\b`)
+codexLimitDetect  = regexp.MustCompile(`You['’]ve hit your usage limit`)
 ```
 
-Any pane *containing* that text matches — including a pane that is merely
-**displaying** it. This is not hypothetical. Measured against the current tree:
-
-```
-docs/usage-limits.md:  codex-detect=true
-docs/configuration.md: codex-detect=true
-```
-
-Both files document the patterns, so both contain the literal codex banner
-string. A codex session with either file on screen — `cat`, a pager, a diff, an
-editor — satisfies the detector.
+Since #4721 the built-ins are `lineAnchored` — the banner must *open* its line
+(`task/limit.go:44`) — which retired the measured false positive this section
+originally cited: the config examples in docs/usage-limits.md and
+docs/configuration.md place the banner mid-line, so they no longer satisfy the
+detector. What still satisfies it is a pane where the banner opens a line — a
+transcript, a log, `git show` of an old run — including a pane that is merely
+**displaying** such a file. And a `limit_patterns` override stays unanchored
+(`task/limit.go:197`), because the user's own regex decides where it may match.
 
 Under #1146 this false positive is nearly free: the session shows `[limit]` and
 a resume is attempted. Under handoff the *same* false positive **switches which
@@ -135,7 +135,7 @@ answer authorizes an action on the user's branch.
 Mitigations, in ascending order of cost:
 
 1. **Idle-gated (already true).** Detection runs only in `resolveIdleLiveness`
-   (`daemon/limit.go:77`), so a working agent is never sampled. Necessary, not
+   (`daemon/limit.go:46`), so a working agent is never sampled. Necessary, not
    sufficient — an agent that just printed the doc and returned to prompt is idle.
 2. **Tail-anchored.** Require the banner in the last N lines of the capture: a
    stalled agent's banner *is* the last output. Cheap, and kills the
@@ -174,16 +174,16 @@ attempt the transcript.**
 
 af has two tiers of conversation resume, and both are agent-private:
 
-- **Tier 1, resume-latest** — all six agents, keyed to **cwd**
-  (`session/tmux/resume.go:48`): `claude --continue`, `codex resume --last`,
+- **Tier 1, resume-latest** — all seven agents, keyed to **cwd**
+  (`session/tmux/resume.go:55`): `claude --continue`, `codex resume --last`,
   `aider --restore-chat-history`, `gemini --resume latest`,
-  `amp threads continue --last`, `opencode --continue`.
+  `amp threads continue --last`, `opencode --continue`, `devin --continue`.
 - **Tier 2, resume-this-exact-conversation** — claude/codex/amp only
-  (`session/tmux/resume.go:201`), which **explicitly refuses a cross-agent
+  (`session/tmux/resume.go:237`), which **explicitly refuses a cross-agent
   request**:
 
 ```go
-// session/tmux/resume.go:208
+// session/tmux/resume.go:244
 if agentIdx < 0 || agent == "" || recordedAgent != agent {
     return program, false
 }
@@ -200,9 +200,9 @@ Three things, and they cover more than "replay" would:
 1. **The worktree** — every file the previous agent wrote, *including uncommitted
    work*. This is the substantive state, and under D3-swap it transfers by not
    moving at all.
-2. **The mission** — `Instance.Prompt` (`session/instance.go:163`, persisted
-   `session/storage.go:77`). For task-driven sessions this is the stored task
-   prompt; #1146 already re-sends exactly this on resume.
+2. **The mission** — `Instance.Prompt` (`session/instance.go:679`, persisted
+   `session/storage_instance_data.go:369`). For task-driven sessions this is
+   the stored task prompt; #1146 already re-sends exactly this on resume.
 3. **The visible history** — `git log` and `git diff` on the branch. The new
    agent reads these itself; af should point at them rather than summarize them.
 
@@ -234,8 +234,8 @@ and the new agent can read it.
 ### 3.3 The honest limitation, and where it bites
 
 #1146 already concedes that even a *same-agent* resume loses context when there
-is no stored prompt — it sends a bare `"continue"` (`daemon/limit.go:393-398`,
-`docs/usage-limits.md:53-57`).
+is no stored prompt — it sends a bare `"continue"` (`daemon/limit.go:903-906`,
+`docs/usage-limits.md:761`).
 
 Handoff makes this decisive rather than merely lossy. A *fresh* agent sent
 `"continue"` on a strange worktree has nothing at all — no transcript, no
@@ -282,7 +282,8 @@ version when one is a prefix of the other, and refuses when neither is.
 If the copy cannot be made, the replacement starts fresh, and the brief says
 that af tried to carry the conversation and why it could not. The same fallback
 applies when the recorded id is no longer the newest conversation in the
-worktree (after `/clear` or `/new`), and when a replacement already launched on
+worktree (after a Claude `/clear`, or a Codex `/new` that af's follow loop did
+not record), and when a replacement already launched on
 the carried id had to be launched again. The copy stays in the new account's
 home, where the provider replays it under that account. A cross-agent
 handoff never copies anything, and gemini, which records no conversation id,
@@ -318,7 +319,7 @@ fatal: 'feature' is already used by worktree at '.../wt1'
 
 And **archiving does not release it.** af's archive moves the worktree rather
 than removing it (`teardownArchive` → `MoveWorktree`,
-`session/git/worktree_archive.go:99`), so the branch stays checked out at the
+`session/git/worktree_archive.go:412`), so the branch stays checked out at the
 archive location:
 
 ```
@@ -328,12 +329,12 @@ fatal: 'feature' is already used by worktree at '.../archived-wt'
 ```
 
 Only `kill` frees the branch, and kill deletes the worktree and prunes the branch
-(`session/git/worktree_ops.go:521-536`). So option (C) requires **destroying the
+(`session/git/worktree_ops.go:660`). So option (C) requires **destroying the
 original to hand off from it** — which forfeits both restorability and the
 attribution the issue asks for. Rejected on evidence.
 
 There is a further blocker: branch names are *derived from the session title*
-(`git.NewGitWorktree`, `session/git/worktree.go:155`) and cannot be supplied. A
+(`git.NewGitWorktree`, `session/git/worktree.go:393`) and cannot be supplied. A
 successor with a different title gets a different branch by construction.
 
 ### 4.3 Option (B) — successor on a forked branch — is viable but worse
@@ -354,7 +355,7 @@ and the original agent's conversation is stranded in the archived worktree
 1. **It is the only option that keeps uncommitted work in place** without a
    commit-and-fork dance.
 2. **Most of the mechanism already exists** — `SetProgram` is documented as
-   mutable-after-creation (`session/tmux/program.go:5-10`), and the launch path
+   mutable-after-creation (`session/tmux/program.go:10-14`), and the launch path
    recomputes everything from `Instance.Program`. What had to be added is the
    teardown-then-first-launch step in §4.5, not a new lifecycle.
 3. **Handoff becomes reversible.** Because every agent's resume is keyed to the
@@ -515,7 +516,7 @@ Two properties worth setting expectations on rather than blocking:
   resolved command and configuration; it does not carry approval settings from
   the outgoing agent.
 - **`--here` sessions** attach to the repo's own working tree
-  (`session/instance_factory.go:38`). Swap-in-place works fine for them; nothing
+  (`session/instance_factory.go:131`). Swap-in-place works fine for them; nothing
   special is needed. (Archive is what `--here` cannot do — another cost of D3-B.)
 
 ### 5.3 Mandatory: resolve through `ResolvedAgent()`
@@ -525,7 +526,7 @@ an instance was created with and the program that actually runs diverge. The
 codebase states the rule outright:
 
 ```go
-// session/tmux/resume.go:285-290
+// session/tmux/resume.go:580-584
 // Every agent-specific spawn/restore behavior (flag injection, readiness
 // heuristics, trust-prompt handling) must key off THIS — what will actually
 // run — never off the config-name enum an instance was created with
@@ -557,8 +558,8 @@ fallback that isn't what runs.
 > sources. `ResolvedAgent()` keeps its original meaning for the behavioral
 > decisions above, unchanged.
 
-Also: `SupportedPrograms` (`session/tmux/session.go:27`) is **positionally
-load-bearing** — `app/handle_overlay.go:24` indexes it by overlay row. Any
+Also: `SupportedPrograms` (`session/tmux/session.go:33`) is **positionally
+load-bearing** — `app/handle_overlay.go:32` indexes it by overlay row. Any
 agent-picker reuse must not reorder it.
 
 ---
@@ -579,8 +580,8 @@ of the swap. Then "codex wrote everything up to `abc1234`, claude wrote
 everything after" is not a claim — it is a `git log` range a reviewer can verify.
 
 Proposed shape, following the additive/rollforward precedent of `TaskID`
-(`session/storage.go:19-28`) and `AgentConversationData`
-(`session/conversation.go:15-18`):
+(`session/storage_instance_data.go:41`) and `AgentConversationData`
+(`session/conversation.go:35`):
 
 ```go
 // Append-only. One entry per handoff.
@@ -602,20 +603,20 @@ This one structure discharges three requirements at once:
   distinction so a reviewer knows whether a human chose this.
 - **Hand-back** — it preserves the outgoing `AgentConversationData`, which a
   swap would otherwise destroy. `Tab.Conversation` is a **single slot**
-  (`session/conversation.go:71`): the incoming agent's capture overwrites the
+  (`session/tab.go:288`): the incoming agent's capture overwrites the
   outgoing agent's id. Without this list, handing back to codex could only reach
   its Tier-1 latest-in-cwd behavior instead of its exact thread.
 - **Loop detection** — the history makes "this session has bounced between two
   limited agents three times" directly answerable (§8).
 
 Surfaces as built: the full ledger in `af sessions get --json` (each tab
-serializes its `Handoffs` list through `InstanceData`, `session/tab.go:285`), and
+serializes its `Handoffs` list through `InstanceData`, `session/tab.go:299`), and
 the ordinary `session.updated` event for live clients — a swap republishes the
 session rather than minting a dedicated `session.handoff` type; the event enum
 (`agentproto/message.go`) still carries only created/updated/killed/archived/
 restored, and `daemon/handoff_event_test.go` asserts `EventSessionUpdated`. No
 `[handoff]`-style sidebar or web badge was added; the `[limit]` marker
-(`ui/tree/render.go:97`) remains the precedent if one is ever needed. The event
+(`ui/tree/render.go:127`) remains the precedent if one is ever needed. The event
 plane is **not** storage — it is drained, not retained — so the persisted ledger
 is the record of truth.
 
@@ -636,16 +637,16 @@ Recommended:
   `api/sessions.go` the wrong move). Registration mirrors
   `api/sessions_sendprompt.go`.
 - **Daemon — one RPC.** `HandoffSession` next to `SendPrompt`
-  (`daemon/httproutes.go:103`, `daemon/control_server.go:464`), resolving the
-  target via `Manager.resolveActionSession` (`daemon/manager_sessions.go:380`)
+  (`daemon/httproutes.go:252`, `daemon/control_server_session_ops.go:44`), resolving the
+  target via `Manager.resolveActionSession` (`daemon/manager_sessions_resolve.go`)
   and taking the existing per-session op-lock. The daemon stays sole writer
   (#960).
 - **TUI — a key plus the existing picker.** The agent picker at session-create
-  (`overlay.NewSelectionOverlay`, `app/handle_input.go:119-134`) is reusable
+  (`overlay.NewSelectionOverlay`, `app/handle_input.go:360`) is reusable
   verbatim; add `stateSelectHandoffAgent` beside `stateSelectProgram`. Confirm
   via `confirmAction` (the `handleArchive` template,
-  `app/handle_actions.go:324`). New `KeyName` entries **append** — the block is
-  iota-based (`keys/keys.go:118-122`).
+  `app/handle_actions.go:471`). New `KeyName` entries **append** — the block is
+  iota-based (`keys/keys.go:123-125`).
 - **Web — required, not optional.** The agent `<select>` in `newSessionModal`
   (`web/src/modals.ts:183`) is directly reusable. Note this is exactly the gap
   [#1934](https://github.com/sachiniyer/agent-factory/issues/1934) already
@@ -665,7 +666,7 @@ Delivering that needs something af does not have.
 
 **Limit state today is strictly per-session.** There is no agent-keyed limit
 state anywhere — `limitResumeStates` is keyed by daemon instance key
-(`daemon/manager.go:116`), and the detector's agent identity is discarded
+(`daemon/manager.go:512`), and the detector's agent identity is discarded
 immediately after `Check`, leaving only a bool and a timestamp on the instance.
 
 But **a plan limit is a property of the account, not the session**. Two codex

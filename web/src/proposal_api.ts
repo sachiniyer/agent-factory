@@ -20,26 +20,7 @@ export interface ProposalInfo {
   templates: string[];
   /** The `> [!question]` callouts in all docs of the proposal. */
   open_questions: number;
-  /** The push status of the tab's session; null when it is not attached to this proposal. */
-  push: PushStatus | null;
 }
-
-export type PushMode = "auto" | "manual";
-export type PushState = "idle" | "countdown" | "waiting_agent" | "held" | "sent";
-
-/** A session's push status: the `push` of GetProposal, a push route reply, or a
- *  `proposal.push` event. */
-export interface PushStatus {
-  sessionId: string;
-  slug: string;
-  mode: PushMode;
-  state: PushState;
-  /** Milliseconds to the push when the daemon built this status; null when none is due.
-   *  Count from the moment the status arrives: the daemon clock is not the browser's. */
-  dueInMs: number | null;
-  unsent: number;
-}
-
 export interface DocText {
   text: string;
   commit: string;
@@ -59,6 +40,93 @@ export interface ProposalChange {
   /** "" for an edit on disk that is not committed yet. */
   commit: string;
   author: string;
+}
+
+/** What a `deliver_rules` request did with the agent's working contract:
+ *  "delivered" is a confirmed paste, "unconfirmed" may have landed, "held" is
+ *  still owed to the agent, "failed" could not be queued. */
+export type RulesDelivery = "delivered" | "unconfirmed" | "held" | "failed";
+
+/** One proposal row from ListProposals, and the reply of Start/Attach
+ *  (proposal.Summary). `rules` is the agent's working contract — the CLI prints
+ *  it inside the agent's session; the web instead asks the daemon to deliver
+ *  it (`deliver_rules`) and reports `rules_delivery`. */
+export interface ProposalSummary {
+  slug: string;
+  docs: string[];
+  /** Titles of the sessions attached to the proposal. */
+  attachedSessions: string[];
+  lastEdit: string;
+  /** The session's Docs tab name after start/attach; "" when none was made. */
+  tab: string;
+  /** Why no Docs tab opened despite the attach succeeding; "" on success. */
+  tabError: string;
+  /** The briefing outcome; undefined when the daemon did not report one (it
+   *  predates deliver_rules, so the agent was not briefed). */
+  rulesDelivery?: RulesDelivery;
+  /** Why the contract did not reach the agent yet. */
+  rulesError?: string;
+}
+
+const RULES_DELIVERIES: readonly string[] = ["delivered", "unconfirmed", "held", "failed"];
+
+function parseProposalSummary(d: unknown): ProposalSummary {
+  if (!isRecord(d)) {
+    throw new ApiError(500, "the daemon sent a proposal without fields");
+  }
+  const names = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+  const out: ProposalSummary = {
+    slug: str(d.slug),
+    docs: names(d.docs),
+    attachedSessions: names(d.attached_sessions),
+    lastEdit: str(d.last_edit),
+    tab: str(d.tab),
+    tabError: str(d.tab_error),
+  };
+  // An unknown or missing rules_delivery — a daemon that predates
+  // deliver_rules, or one that cannot say what the send did — stays undefined,
+  // so the caller reports "the agent was not briefed" instead of a guess.
+  if (typeof d.rules_delivery === "string" && RULES_DELIVERIES.includes(d.rules_delivery)) {
+    out.rulesDelivery = d.rules_delivery as RulesDelivery;
+    out.rulesError = str(d.rules_error);
+  }
+  return out;
+}
+
+/** Every proposal of the session's project, newest edit first — the attach
+ *  picker's catalog. session_id doubles as the project target: the daemon
+ *  resolves the repo from the session, so the web never sends repo_id/repo_path. */
+export async function listProposals(sessionId: string, token: string): Promise<ProposalSummary[]> {
+  const d = await af<unknown>("ListProposals", { session_id: sessionId }, token);
+  const rows = isRecord(d) && Array.isArray(d.proposals) ? d.proposals : [];
+  return rows.map(parseProposalSummary);
+}
+
+/** `af proposal start <slug>`: create the proposal from the built-in templates,
+ *  attach the session, and open its Docs tab beside the agent. The daemon's
+ *  empty `docs` IS the CLI's default --docs set, so the web form asks only for
+ *  the slug. `deliver_rules` opts in to the daemon briefing the agent itself —
+ *  the web's start never runs `af proposal start` inside the pane — and the
+ *  reply's `rules_delivery` says what the briefing did (#6755). */
+export async function startProposal(sessionId: string, slug: string, token: string): Promise<ProposalSummary> {
+  return parseProposalSummary(await af<unknown>("StartProposal", { session_id: sessionId, slug, deliver_rules: true }, token));
+}
+
+/** `af proposal attach <slug>`: attach the session to an existing proposal.
+ *  `deliver_rules` is startProposal's flag — the daemon owes the agent the
+ *  rules it never saw the CLI print. */
+export async function attachProposal(sessionId: string, slug: string, token: string): Promise<ProposalSummary> {
+  return parseProposalSummary(await af<unknown>("AttachProposal", { session_id: sessionId, slug, deliver_rules: true }, token));
+}
+
+/** `af proposal detach`: drop the session's attachment and cursor and close its
+ *  Docs tabs for the slug. */
+export async function detachProposal(sessionId: string, token: string): Promise<{ slug: string; detached: boolean }> {
+  const d = await af<unknown>("DetachProposal", { session_id: sessionId }, token);
+  if (!isRecord(d)) {
+    throw new ApiError(500, "the daemon sent a detach reply without fields");
+  }
+  return { slug: str(d.slug), detached: d.detached === true };
 }
 
 export const DOC_NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -91,52 +159,7 @@ export function parseProposalInfo(d: unknown): ProposalInfo {
     }),
     templates: Array.isArray(d.templates) ? d.templates.filter((t): t is string => typeof t === "string") : [],
     open_questions: typeof d.open_questions === "number" ? d.open_questions : 0,
-    push: parsePushStatus(d.push),
   };
-}
-
-const PUSH_STATES: readonly string[] = ["idle", "countdown", "waiting_agent", "held", "sent"];
-
-/** Reads a push status. Returns null for a value that is not one. */
-export function parsePushStatus(d: unknown): PushStatus | null {
-  if (!isRecord(d) || typeof d.state !== "string" || !PUSH_STATES.includes(d.state)) {
-    return null;
-  }
-  const due = typeof d.due_in_ms === "number" && Number.isFinite(d.due_in_ms) ? Math.max(0, d.due_in_ms) : null;
-  return {
-    sessionId: str(d.session_id),
-    slug: str(d.slug),
-    mode: d.mode === "manual" ? "manual" : "auto",
-    state: d.state as PushState,
-    dueInMs: due,
-    unsent: typeof d.unsent === "number" && d.unsent > 0 ? d.unsent : 0,
-  };
-}
-
-function pushReply(d: unknown): PushStatus {
-  const status = parsePushStatus(d);
-  if (!status) {
-    throw new ApiError(500, "the daemon sent a push status without a state");
-  }
-  return status;
-}
-
-/** Reads a `proposal.push` event. Returns null for any other event. */
-export function parseProposalPush(ev: unknown): PushStatus | null {
-  if (!isRecord(ev) || ev.type !== "proposal.push") {
-    return null;
-  }
-  const status = parsePushStatus(ev.data);
-  return status && status.sessionId !== "" && status.slug !== "" ? status : null;
-}
-
-export async function holdPush(sessionId: string, token: string): Promise<PushStatus> {
-  return pushReply(await af<unknown>("HoldProposalPush", { session_id: sessionId }, token));
-}
-
-/** Send now: sends at once when the agent is Ready, else on its next Ready tick. */
-export async function sendChanges(sessionId: string, token: string): Promise<PushStatus> {
-  return pushReply(await af<unknown>("SendProposalChanges", { session_id: sessionId }, token));
 }
 
 export function parseDocText(d: unknown): DocText {

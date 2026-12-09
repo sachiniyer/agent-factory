@@ -146,7 +146,7 @@ var (
 
 // writeDaemonPIDFile atomically writes the current process's PID to the daemon
 // PID file with mode 0600. Used by RunDaemon so callers (StopDaemon, the
-// SIGTERM fallback in RequestShutdown) can locate and signal this daemon.
+// SIGTERM fallback in RequestRestartShutdown) can locate and signal this daemon.
 //
 // It REFUSES a symlinked path (#3672). The PID file is af's own liveness
 // bookkeeping at a path af chose, written on start and deleted on teardown, so
@@ -301,13 +301,20 @@ func removeStaleDaemonPIDFile(pidFile string, pid int) {
 }
 
 // stopDaemonGrace bounds how long StopDaemon waits for a SIGTERM'd daemon to
-// exit before escalating to SIGKILL. stopDaemonPoll is the polling cadence.
-// Package vars rather than constants so tests can shorten them. Production
-// defaults mirror sigtermFallbackGrace / sigtermFallbackPoll — the same
-// timings already used by signalAndWait on the upgrade fallback path.
+// exit before escalating to SIGKILL. stopDaemonKillGrace bounds how long it
+// then waits for the SIGKILL'd process to ACTUALLY exit: SIGKILL does not
+// complete for a process pinned in an uninterruptible syscall (hung NFS/FUSE
+// I/O), so — unlike the pre-#589 fall-through that equated signal delivery
+// with termination — the SIGKILL branch re-observes real exit via
+// proctree.AliveSame within this bound rather than assuming it, the way the
+// SIGTERM grace poll already does. stopDaemonPoll is the cadence both polls
+// share. Package vars rather than constants so tests can shorten them.
+// Production defaults mirror sigtermFallbackGrace / sigtermFallbackPoll — the
+// same timings already used by signalAndWait on the upgrade fallback path.
 var (
-	stopDaemonGrace = sigtermFallbackGrace
-	stopDaemonPoll  = sigtermFallbackPoll
+	stopDaemonGrace     = sigtermFallbackGrace
+	stopDaemonKillGrace = sigtermFallbackGrace
+	stopDaemonPoll      = sigtermFallbackPoll
 )
 
 // stopDaemonPIDLockBudget bounds how long the foreign/unverifiable PID-file
@@ -838,6 +845,58 @@ func stopDaemonUntil(deadline time.Time) (bool, error) {
 				if !errIsProcessGone(err) {
 					return false, fmt.Errorf("failed to stop daemon process: %w", err)
 				}
+				// Already gone (ESRCH surfaced through a non-proctree path): the
+				// process exited before or during the SIGKILL, so there is nothing
+				// left to re-observe — fall through to the shared cleanup below.
+			} else {
+				// SIGKILL was sent to a process that was alive at signal time.
+				// Re-observe the actual exit the way the SIGTERM grace poll does:
+				// SIGKILL does not complete for a process pinned in an
+				// uninterruptible syscall (hung NFS/FUSE I/O), and such a process
+				// stops answering its control socket during its own graceful
+				// teardown while it still holds the per-home flock. Falling
+				// straight through to "stopped successfully" here — proving the
+				// stop only by cleanupDaemonRuntimeFiles' socket probe — would let
+				// a wedged daemon read as stopped, and the recovery actor's
+				// WaitForShutdownCompletion(ShutdownTarget{}) (PID==0) would
+				// confirm it by socket-quiet, fabricating StopConfirmed while the
+				// lock is still held. Poll AliveSame (it classifies a zombie as
+				// exited and a still-running D-state process as alive) within a
+				// short bound; a process still alive at the bound has not released
+				// the home lock, so surface a failure rather than claiming success
+				// and unlinking a live daemon's socket. The recovery actor then
+				// fails closed (StopUnknown) instead of spawning a candidate that
+				// fails acquireHomeLock and trips a spurious rollback.
+				killDeadline := admissionBoundedDeadline(deadline, stopDaemonKillGrace)
+				killed := false
+				for time.Now().Before(killDeadline) {
+					if !proctree.AliveSame(daemonProc) {
+						killed = true
+						break
+					}
+					if !waitUntilAdmissionDeadline(killDeadline, stopDaemonPoll) {
+						break
+					}
+				}
+				// The process may have exited between the last in-loop check and
+				// the deadline; do not report a still-alive process that is
+				// already gone (the same boundary WaitForShutdownCompletion guards).
+				if !killed && !proctree.AliveSame(daemonProc) {
+					killed = true
+				}
+				if killed {
+					log.InfoLog.Printf("daemon process (PID: %d) exited after SIGKILL", pid)
+				} else if admissionDeadlineExpired(deadline) {
+					// The caller's admission budget lapsed mid-kill-poll (a
+					// deadline-bounded EnsureDaemon reclaim). The SIGKILL was sent
+					// but exit could not be re-observed within the remaining
+					// budget; mirror the SIGTERM grace's admission contract so the
+					// caller knows not to start a replacement while the old process
+					// may still be releasing its lock.
+					return true, daemonAdmissionDeadlineError()
+				} else {
+					return false, fmt.Errorf("daemon process (PID: %d) did not exit within %s of SIGKILL", pid, stopDaemonKillGrace)
+				}
 			}
 		}
 
@@ -877,66 +936,20 @@ func isAgentFactoryDaemon(pid int) bool {
 	if len(args) == 0 {
 		return false
 	}
-	return argsHaveDaemonFlag(args) && argsAreDaemonBinary(args)
+	return proctree.ArgvIsAFDaemon(args)
 }
 
-// argsHaveDaemonFlag reports whether argv contains "--daemon" as a discrete argument (either bare
-// or in the "--daemon=value" form). It deliberately rejects substring matches like "--daemonize"
-// or "--daemon-mode". Because it scans real argv elements, spaces inside another argument (such as
-// a spaced binary path in argv[0]) can never fabricate or hide a "--daemon" token (#1214).
+// argsHaveDaemonFlag is proctree.ArgvHasDaemonFlag under this package's
+// historical name: the flag half of the shared agent-factory daemon classifier
+// every PID-validation and kill path must agree on (#1004/#7435).
 func argsHaveDaemonFlag(args []string) bool {
-	for _, a := range args {
-		if a == "--daemon" {
-			return true
-		}
-		value, ok := strings.CutPrefix(a, "--daemon=")
-		if !ok {
-			continue
-		}
-		// `--daemon=false` is a client saying, explicitly, that it is NOT a
-		// daemon. Matching the prefix and calling it one made every such client
-		// a daemon to every caller here: doctor counted it as a duplicate, the
-		// host scan offered it for a kill, and the #1004 pid guard would have
-		// accepted it as ours. The flag's VALUE is the answer; its name is only
-		// where the answer lives.
-		//
-		// Only an explicitly FALSE value flips the answer. An unparseable one
-		// ("--daemon=foo") keeps the long-standing "the form is present, so treat
-		// it as a daemon flag" reading that TestArgsHaveDaemonFlag has pinned
-		// since #342: that case is about recognizing the `--daemon=` FORM (as
-		// against `--daemonize`), and its value is a placeholder, not a boolean.
-		// It is also unobservable in practice — cobra rejects a non-boolean here,
-		// so no such process is ever live to classify — and narrowing a seam that
-		// gates signals on a hypothetical is not worth the blast radius.
-		enabled, err := strconv.ParseBool(value)
-		if err != nil {
-			return true
-		}
-		return enabled
-	}
-	return false
+	return proctree.ArgvHasDaemonFlag(args)
 }
 
-// argsAreDaemonBinary reports whether argv[0] is an agent-factory daemon binary: installed as "af"
-// or built from source (`go build .`) as "agent-factory". The host-wide pgrep scan in
-// sigterm_fallback.go matches any process carrying a "--daemon" token, so this restores the
-// binary-name specificity that the old "af --daemon" substring pattern provided — while still
-// catching source-built `agent-factory --daemon` daemons that the old pattern missed (#937).
-//
-// argv[0] is a single argv element, so filepath.Base sees the whole executable path even when it
-// contains spaces (e.g. "/home/John Smith/.local/bin/af" → base "af"). The previous
-// implementation space-joined the argv and re-split on whitespace, which turned that same path
-// into base "John" and made every spaced-install daemon undetectable (#1214).
+// argsAreDaemonBinary is proctree.ArgvIsAFBinary under this package's
+// historical name: the binary-name half of the shared classifier.
 func argsAreDaemonBinary(args []string) bool {
-	if len(args) == 0 {
-		return false
-	}
-	switch filepath.Base(args[0]) {
-	case "af", "agent-factory":
-		return true
-	default:
-		return false
-	}
+	return proctree.ArgvIsAFBinary(args)
 }
 
 // daemonArgs returns the argv of pid with argument BOUNDARIES preserved, or nil when no argv is

@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -135,7 +137,7 @@ func findSidebarInstance(h *home, title string) *session.Instance {
 // CLI→daemon→TUI integration checks.
 func reconcileFromDaemon(t *testing.T, h *home) bool {
 	t.Helper()
-	resp, err := snapshotThroughDaemon(h.repoID)
+	resp, err := snapshotThroughDaemon(context.Background(), h.repoID)
 	require.NoError(t, err)
 	changed := h.reconcileSnapshot(resp.Instances)
 	if h.applyDeliveryAlarms(resp.DeliveryAlarms) {
@@ -144,18 +146,76 @@ func reconcileFromDaemon(t *testing.T, h *home) bool {
 	return changed
 }
 
+// buildCleanupMargin is the headroom buildDeadlineContext reserves below the
+// test binary's own deadline, so a cancelled `go build` still leaves room to
+// report its failure and run package cleanup before the -timeout panic lands.
+const buildCleanupMargin = 30 * time.Second
+
+// buildDeadlineContext bounds an in-test `go build` ONLY by the test binary's
+// own deadline — t.Deadline() minus buildCleanupMargin — never by a fixed
+// wall-clock bound, the shape that twice killed a still-progressing build at
+// 90s on a loaded macOS runner (#8051). With no deadline in effect the build
+// is unbounded.
+func buildDeadlineContext(t *testing.T) (context.Context, context.CancelFunc) {
+	if deadline, ok := t.Deadline(); ok {
+		return context.WithDeadline(context.Background(), deadline.Add(-buildCleanupMargin))
+	}
+	return context.Background(), func() {}
+}
+
+// integrationBinOnce builds the af binary the CLI↔daemon integration tests
+// exec ONCE per package run (#8051): every caller shares the one path, so a
+// loaded runner pays the build cost a single time instead of once per test.
+var (
+	integrationBinOnce sync.Once
+	integrationBinDir  string
+	integrationBinPath string
+	integrationBinErr  error
+)
+
+// removeIntegrationBinary deletes the once-per-package build directory.
+// TestMain calls it, NOT t.Cleanup: integrationBinOnce caches the build across
+// every test in the package, so a per-test cleanup would delete the binary the
+// next test still resolves to (same shape as session's removeAFRelayBinary).
+func removeIntegrationBinary() {
+	if integrationBinDir != "" {
+		_ = os.RemoveAll(integrationBinDir)
+	}
+}
+
 func buildIntegrationBinary(t *testing.T) string {
 	t.Helper()
-	_, file, _, ok := runtime.Caller(0)
-	require.True(t, ok, "runtime.Caller failed")
-	repoRoot := filepath.Dir(filepath.Dir(file))
-	bin := filepath.Join(t.TempDir(), "af")
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "go", "build", "-o", bin, repoRoot)
-	out, err := cmd.CombinedOutput()
-	require.NoError(t, err, "go build failed:\n%s", out)
-	return bin
+	integrationBinOnce.Do(func() {
+		_, file, _, ok := runtime.Caller(0)
+		if !ok {
+			integrationBinErr = errors.New("runtime.Caller failed")
+			return
+		}
+		repoRoot := filepath.Dir(filepath.Dir(file))
+		// os.MkdirTemp, not t.TempDir: the binary outlives the first caller's
+		// per-test cleanup, and a path under /tmp/Test* would hide the daemons
+		// it spawns from the reclaim scans isTestBinaryArgs filters for — the
+		// same reason integration's buildBinary builds under af-integration-bin.
+		dir, err := os.MkdirTemp("", "af-app-itest-bin")
+		if err != nil {
+			integrationBinErr = err
+			return
+		}
+		integrationBinDir = dir
+		bin := filepath.Join(dir, "af")
+		ctx, cancel := buildDeadlineContext(t)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "go", "build", "-o", bin, repoRoot)
+		cmd.Dir = repoRoot
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			integrationBinErr = fmt.Errorf("go build failed: %w\n%s", err, out)
+			return
+		}
+		integrationBinPath = bin
+	})
+	require.NoError(t, integrationBinErr)
+	return integrationBinPath
 }
 
 // runIntegrationAFOK runs af and fails the test if it errors — but RETRIES for as
@@ -370,7 +430,7 @@ func TestTUIRefreshDoesNotSwapLoadingPlaceholder(t *testing.T) {
 	started, err := session.FromInstanceData(*rec)
 	require.NoError(t, err)
 
-	_, _ = h.Update(instanceStartedMsg{instance: placeholder, started: started})
+	_, _ = h.Update(instanceStartedMsg{repoID: h.repoID, instance: placeholder, started: started})
 
 	var matches []*session.Instance
 	for _, inst := range h.store.GetInstances() {

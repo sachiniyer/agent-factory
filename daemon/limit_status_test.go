@@ -67,6 +67,28 @@ func persistedLimitReset(t *testing.T, repoID, title string) time.Time {
 	return time.Time{}
 }
 
+// persistedLimitEvidence reads a session's persisted reset phrase from the
+// on-disk store (#6765) — the value whose survival the post-merge persist-gap
+// fix makes durable.
+func persistedLimitEvidence(t *testing.T, repoID, title string) string {
+	t.Helper()
+	raw, err := config.LoadRepoInstances(repoID)
+	if err != nil {
+		t.Fatalf("LoadRepoInstances: %v", err)
+	}
+	var data []session.InstanceData
+	if err := json.Unmarshal(raw, &data); err != nil {
+		t.Fatalf("unmarshal instances: %v", err)
+	}
+	for _, d := range data {
+		if d.Title == title {
+			return d.LimitResetEvidence
+		}
+	}
+	t.Fatalf("instance %q not found in persisted store", title)
+	return ""
+}
+
 const claudeLimitBanner = "Claude usage limit reached. Your limit will reset at 2pm (America/New_York)"
 
 // TestPersistPollChange_LaterResetTime_PersistsIndependentOfLiveness is the
@@ -88,7 +110,7 @@ func TestPersistPollChange_LaterResetTime_PersistsIndependentOfLiveness(t *testi
 	before1 := inst.GetLiveness()
 	beforeReset1, _ := inst.LimitResetAt()
 	inst.SetLimitReached(time.Time{})
-	manager.persistPollChange(repoID, inst, before1, beforeReset1, false)
+	manager.persistPollChange(repoID, inst, before1, beforeReset1, "", false)
 
 	if got := persistedLiveness(t, repoID, "limited"); got != session.LiveLimitReached {
 		t.Fatalf("after tick 1 persisted liveness = %v, want LiveLimitReached", got)
@@ -104,7 +126,7 @@ func TestPersistPollChange_LaterResetTime_PersistsIndependentOfLiveness(t *testi
 	before2 := inst.GetLiveness()
 	beforeReset2, _ := inst.LimitResetAt()
 	inst.SetLimitReached(resetAt)
-	manager.persistPollChange(repoID, inst, before2, beforeReset2, false)
+	manager.persistPollChange(repoID, inst, before2, beforeReset2, "", false)
 
 	got := persistedLimitReset(t, repoID, "limited")
 	if !got.Equal(resetAt) {
@@ -133,6 +155,125 @@ func TestRefreshStatuses_LimitBannerBecomesLimitReached(t *testing.T) {
 	}
 	if got := persistedLiveness(t, repoID, "limited"); got != session.LiveLimitReached {
 		t.Fatalf("persisted liveness = %v, want LiveLimitReached (the transition must persist)", got)
+	}
+}
+
+// codexRelativeLimitBanner is the relative-countdown form Codex renders
+// (openai/codex#3031). It is the sharpest repeated-read case: every re-parse
+// resolves "in N" against a later now, so an unchanged banner moves its reset
+// on every poll when the poll rewrites the stored value (#6765).
+const codexRelativeLimitBanner = "■ You've hit your usage limit, try again in 4 days 2 hours 46 minutes."
+
+// codexTimeOnlyLimitBanner is Codex's 5h-window form: a clock time with no
+// date. Re-reading it after the stated time mints the NEXT day's occurrence —
+// a stale banner on screen postpones auto-resume by a day, not by a tick.
+const codexTimeOnlyLimitBanner = "■ You've hit your usage limit. Please try again at 6:34 AM."
+
+// TestRefreshStatuses_UnchangedBannerKeepsReset is the #6765 regression:
+// several polls over an unchanged banner must not move its stored reset. The
+// relative form drifts every poll; the time-only form jumps a full day once
+// the stated clock time passes. Re-reading evidence already recorded is not a
+// new observation — the first parse of a phrase is the one nearest the wall
+// the provider printed.
+func TestRefreshStatuses_UnchangedBannerKeepsReset(t *testing.T) {
+	base := time.Date(2026, 11, 3, 9, 0, 0, 0, time.UTC)
+	now := base
+	prevNow := nowFunc
+	nowFunc = func() time.Time { return now }
+	t.Cleanup(func() { nowFunc = prevNow })
+
+	t.Run("relative countdown does not drift across polls", func(t *testing.T) {
+		manager, repoID, repoPath := newStatusTestManager(t)
+		backend := limitBannerBackend{FakeBackend: session.NewFakeBackend(), content: codexRelativeLimitBanner}
+		inst := registerStarted(t, manager, repoID, repoPath, "limited", backend, true, session.Running)
+		inst.Program = "codex"
+
+		manager.RefreshStatuses()
+		first, ok := inst.LimitResetAt()
+		if !ok {
+			t.Fatal("a relative countdown banner must park with a parsed reset")
+		}
+		for step := 1; step <= 3; step++ {
+			now = base.Add(time.Duration(step) * time.Minute)
+			// Defends the red run too: without the fix the poll reads the
+			// real clock, and a slept gap still moves the reset.
+			time.Sleep(5 * time.Millisecond)
+			manager.RefreshStatuses()
+			got, ok := inst.LimitResetAt()
+			if !ok {
+				t.Fatalf("poll %d dropped the stored reset", step+1)
+			}
+			if !got.Equal(first) {
+				t.Fatalf("poll %d moved the reset from %v to %v: re-reading an unchanged banner is not a new observation", step+1, first, got)
+			}
+		}
+	})
+
+	t.Run("time-only reset does not jump to tomorrow past the stated time", func(t *testing.T) {
+		manager, repoID, repoPath := newStatusTestManager(t)
+		backend := limitBannerBackend{FakeBackend: session.NewFakeBackend(), content: codexTimeOnlyLimitBanner}
+		inst := registerStarted(t, manager, repoID, repoPath, "limited", backend, true, session.Running)
+		inst.Program = "codex"
+
+		now = time.Date(2026, 11, 4, 6, 0, 0, 0, time.Local)
+		manager.RefreshStatuses()
+		first, ok := inst.LimitResetAt()
+		want := time.Date(2026, 11, 4, 6, 34, 0, 0, time.Local).UTC()
+		if !ok || !first.Equal(want) {
+			t.Fatalf("the 6:34 AM banner at 6:00 must park for today 6:34 (%v), got %v ok=%v", want, first, ok)
+		}
+
+		// The stated time passes while the banner is still on screen: the pane
+		// is unchanged, so the stored reset must not become tomorrow's.
+		now = time.Date(2026, 11, 4, 6, 40, 0, 0, time.Local)
+		manager.RefreshStatuses()
+		got, ok := inst.LimitResetAt()
+		if !ok {
+			t.Fatal("a still-visible banner must not drop its stored reset")
+		}
+		if !got.Equal(first) {
+			t.Fatalf("polling past 6:34 moved the reset from %v to %v: the unchanged banner is the same evidence", first, got)
+		}
+	})
+}
+
+// TestRefreshStatuses_SendPathParkedRowAdoptsPhraseDurably is the post-merge
+// Codex finding on #6765's fix (PR #6788): a send-path park stores a reset with
+// NO phrase, so the first poll that re-reads the banner adopts the phrase while
+// changing neither liveness nor reset time. A persist gate watching only those
+// two drops the adoption — and after a restart the blank evidence slot lets the
+// same banner re-parse against a later clock, moving the reset to tomorrow.
+func TestRefreshStatuses_SendPathParkedRowAdoptsPhraseDurably(t *testing.T) {
+	now := time.Date(2026, 11, 4, 6, 0, 0, 0, time.Local)
+	prevNow := nowFunc
+	nowFunc = func() time.Time { return now }
+	t.Cleanup(func() { nowFunc = prevNow })
+
+	manager, repoID, repoPath := newStatusTestManager(t)
+	backend := limitBannerBackend{FakeBackend: session.NewFakeBackend(), content: codexTimeOnlyLimitBanner}
+	inst := registerStarted(t, manager, repoID, repoPath, "limited", backend, true, session.Running)
+	inst.Program = "codex"
+
+	// The send-path park shape: a resolved reset with no producing phrase,
+	// already durable on disk.
+	inst.SetLimitReached(time.Date(2026, 11, 4, 6, 34, 0, 0, time.Local).UTC())
+	manager.persistInstance(repoID, inst)
+	if got := persistedLimitEvidence(t, repoID, "limited"); got != "" {
+		t.Fatalf("seed row must carry no evidence, got %q", got)
+	}
+
+	// The poll re-reads the same banner: the reset parses to the SAME instant
+	// (6:00 is before 6:34, so the next occurrence is still today's), so
+	// liveness and LimitResetAt are both unchanged — only the phrase is new.
+	manager.RefreshStatuses()
+	if !inst.LimitReached() {
+		t.Fatal("a still-visible banner must keep the session parked")
+	}
+	if got := inst.LimitResetEvidence(); got != "try again at 6:34 AM" {
+		t.Fatalf("in-memory evidence = %q, want the banner's phrase adopted", got)
+	}
+	if got := persistedLimitEvidence(t, repoID, "limited"); got != "try again at 6:34 AM" {
+		t.Fatalf("persisted evidence = %q, want the adopted phrase durable — a restart must not re-parse the same banner against a later clock", got)
 	}
 }
 

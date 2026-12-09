@@ -276,7 +276,7 @@ func TestHookProgressJournalResolutionIsBounded(t *testing.T) {
 	useRelocationIdentityTimeoutForTest(t, 50*time.Millisecond)
 	entered, release, workerDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	var enteredOnce, releaseOnce sync.Once
-	boundedResolvePath = func(path string) string {
+	boundedResolvePath = func(path string) (string, error) {
 		enteredOnce.Do(func() { close(entered) })
 		<-release
 		close(workerDone)
@@ -298,7 +298,7 @@ func TestHookProgressJournalResolutionIsBounded(t *testing.T) {
 	}()
 	select {
 	case <-entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(relocationTimeoutObservationBudget):
 		t.Fatal("journal path resolution did not start")
 	}
 	select {

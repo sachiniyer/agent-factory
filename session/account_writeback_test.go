@@ -193,7 +193,7 @@ func TestWriteBackRefusesAnOversizedOrTruncatedArchive(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := &sandboxWorkspace{shell: fixedOutputShell{out: tc.out}, SessionDir: "/s",
-				spec:          ProvisionSpec{Account: acct, AccountSyncHost: "box1"},
+				spec:          ProvisionSpec{Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target},
 				syncedVersion: map[string]string{}}
 			for _, rel := range rels {
 				b, _ := os.ReadFile(filepath.Join(acct.Dir, filepath.FromSlash(rel)))
@@ -258,6 +258,126 @@ func TestRunLimitedKillsAnEndlessStreamAtTheBound(t *testing.T) {
 	assert.Equal(t, "hello", string(ok))
 }
 
+// RunLimited captures the command's stderr into a bounded buffer, but cmd.Stderr
+// is set, which disables execgroup's own attachment of that capture to an
+// *exec.ExitError. A failed read-back must therefore attach the bounded stderr
+// itself, the same way execgroup.Output and tmux's probe_liveness do; otherwise
+// the ssh/remote diagnostics ("Permission denied", "Connection refused", a tar
+// error) are captured and then dropped on every return path, leaving only a bare
+// "exit status N".
+func TestRunLimitedAttachesCapturedStderrToExitError(t *testing.T) {
+	p := &sandboxProvisioner{sshCmd: "sh -c"} // runs the script locally, same composition as ssh
+	out, err := p.RunLimited(30*time.Second, "echo AF-RUNLIMITED-MARKER-9f3c >&2; exit 3", 1<<20)
+	require.Error(t, err)
+	assert.Empty(t, out, "the marker is on stderr; nothing reaches stdout")
+
+	var ee *exec.ExitError
+	require.True(t, errors.As(err, &ee), "RunLimited returns the *exec.ExitError: %v", err)
+	assert.Equal(t, 3, ee.ExitCode())
+	require.NotNil(t, ee.Stderr, "the bounded stderr must be attached, not captured and dropped")
+	assert.Contains(t, string(ee.Stderr), "AF-RUNLIMITED-MARKER-9f3c",
+		"the ssh/remote diagnostics must travel with the *exec.ExitError")
+
+	// A failure with nothing on stderr leaves Stderr unset: no spurious attachment.
+	_, err = p.RunLimited(30*time.Second, "exit 3", 1<<20)
+	require.Error(t, err)
+	require.True(t, errors.As(err, &ee))
+	assert.Equal(t, 3, ee.ExitCode())
+	assert.Empty(t, ee.Stderr, "a failure with no stderr attaches nothing")
+}
+
+// The operator's only signal for a failed read-back is a warning log that renders
+// the error with %v, and %v on an *exec.ExitError renders only "exit status N". So
+// the captured stderr must also reach the error's own message — the same way
+// syncAccountIn and reap embed captured output — not only the Stderr field.
+func TestWriteBackSurfacesStderrFromAFailedReadBack(t *testing.T) {
+	acct := writeAccount(t, "claude", "v0")
+	// sshCmd fails the read-back with a marker on stderr, the way a real ssh
+	// failure ("Permission denied", "Connection refused") or a remote tar error
+	// would. buildRunCommand runs it through the real composition, so the marker
+	// genuinely flows into RunLimited's boundedBuffer.
+	p := &sandboxProvisioner{sshCmd: "sh -c 'echo AF-READBACK-MARKER-9f3c >&2; exit 3'"}
+	w := &sandboxWorkspace{shell: p, SessionDir: "/s",
+		spec:          ProvisionSpec{Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target},
+		syncedVersion: map[string]string{".credentials.json": accountVersion([]byte("v0"))}}
+	_, err := w.writeBackAccount(time.Second)
+	require.Error(t, err)
+
+	// The marker is the operator's diagnosis; it must be in the logged message.
+	assert.Contains(t, err.Error(), "AF-READBACK-MARKER-9f3c")
+	assert.Contains(t, err.Error(), "reading account", "the read-back framing is preserved")
+
+	// And on the *exec.ExitError for errors.As consumers.
+	var ee *exec.ExitError
+	require.True(t, errors.As(err, &ee))
+	assert.Contains(t, string(ee.Stderr), "AF-READBACK-MARKER-9f3c")
+
+	// A failed read-back never reaches the archive parser, so the registry is untouched.
+	got, _ := os.ReadFile(filepath.Join(acct.Dir, ".credentials.json"))
+	assert.Equal(t, "v0", string(got))
+}
+
+// A read-back that fails with no stderr keeps the bare message form — no empty
+// ": :" artifact is introduced by the detail embedding.
+func TestWriteBackKeepsTheBareMessageWhenStderrIsEmpty(t *testing.T) {
+	acct := writeAccount(t, "claude", "v0")
+	p := &sandboxProvisioner{sshCmd: "sh -c 'exit 3'"}
+	w := &sandboxWorkspace{shell: p, SessionDir: "/s",
+		spec:          ProvisionSpec{Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target},
+		syncedVersion: map[string]string{".credentials.json": accountVersion([]byte("v0"))}}
+	_, err := w.writeBackAccount(time.Second)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `reading account "work-claude" back from the host failed: exit status 3`)
+	assert.NotContains(t, err.Error(), "failed: :",
+		"no empty-detail artifact when the failure carried no stderr")
+}
+
+// A timed-out read-back is the case where the diagnostic matters most: a stalled
+// remote tar, or an ssh auth prompt, writes its reason to stderr and then stays
+// alive until the deadline. The timeout branch used to replace the error with one
+// that wrapped only ctx.Err(), so the stderr RunLimited had captured was dropped
+// and the operator saw a bare timeout (#7323). The error must carry the stderr
+// AND stay classifiable as a timeout.
+func TestRunLimitedKeepsCapturedStderrOnTimeout(t *testing.T) {
+	p := &sandboxProvisioner{sshCmd: "sh -c"} // runs the script locally, same composition as ssh
+	start := time.Now()
+	out, err := p.RunLimited(time.Second, "echo AF-RUNLIMITED-TIMEOUT-MARKER-7323 >&2; sleep 60", 1<<20)
+	require.Error(t, err)
+	assert.Less(t, time.Since(start), 30*time.Second, "the deadline ended the command, not the sleep")
+	assert.Empty(t, out, "the marker is on stderr; nothing reaches stdout")
+	require.ErrorIs(t, err, context.DeadlineExceeded, "a timeout stays classifiable as a timeout")
+	assert.Contains(t, err.Error(), "timed out after", "the timeout framing is preserved")
+	assert.Equal(t, "AF-RUNLIMITED-TIMEOUT-MARKER-7323", accountReadBackStderr(err),
+		"the bounded stderr must travel with the timeout, not be captured and dropped")
+
+	// A timeout with nothing on stderr carries none: no spurious attachment.
+	_, err = p.RunLimited(time.Second, "sleep 60", 1<<20)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Empty(t, accountReadBackStderr(err), "a timeout with no stderr attaches nothing")
+}
+
+// And it reaches the message the operator's warning log renders, with the same
+// framing a failed read-back gets.
+func TestWriteBackSurfacesStderrFromATimedOutReadBack(t *testing.T) {
+	acct := writeAccount(t, "claude", "v0")
+	// The marker is assembled by the command, so it exists only in what the
+	// command WROTE. The timeout message quotes sshCmd; a marker spelled out in
+	// sshCmd would be in the error whether or not the stderr was kept.
+	p := &sandboxProvisioner{sshCmd: "sh -c 'printf AF-READBACK-%s-7323 TIMEOUT-MARKER >&2; sleep 60'"}
+	w := &sandboxWorkspace{shell: p, SessionDir: "/s",
+		spec:          ProvisionSpec{Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target},
+		syncedVersion: map[string]string{".credentials.json": accountVersion([]byte("v0"))}}
+	_, err := w.writeBackAccount(time.Second)
+	require.Error(t, err)
+	require.ErrorIs(t, err, context.DeadlineExceeded, "the read-back timed out, and still says so")
+	assert.Contains(t, err.Error(), "AF-READBACK-TIMEOUT-MARKER-7323")
+	assert.Contains(t, err.Error(), "reading account", "the read-back framing is preserved")
+
+	// A timed-out read-back never reaches the archive parser, so the registry is untouched.
+	got, _ := os.ReadFile(filepath.Join(acct.Dir, ".credentials.json"))
+	assert.Equal(t, "v0", string(got))
+}
+
 // Reaching the bound through the shell interface is the same refusal.
 type overLimitShell struct{}
 
@@ -270,7 +390,7 @@ func (overLimitShell) RunLimited(time.Duration, string, int64) ([]byte, error) {
 
 func TestWriteBackUsesTheBoundedStreamWhenTheShellOffersIt(t *testing.T) {
 	acct := writeAccount(t, "claude", "v0")
-	w := &sandboxWorkspace{shell: overLimitShell{}, SessionDir: "/s", spec: ProvisionSpec{Account: acct, AccountSyncHost: "box1"}}
+	w := &sandboxWorkspace{shell: overLimitShell{}, SessionDir: "/s", spec: ProvisionSpec{Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target}}
 	_, err := w.writeBackAccount(time.Second)
 	require.ErrorIs(t, err, ErrOutputOverLimit)
 	_ = context.Background()
@@ -328,7 +448,7 @@ func TestReadAccountArchiveRefusesEveryHostileNameWhole(t *testing.T) {
 func TestHostileArchiveWritesNothingAnywhere(t *testing.T) {
 	outside := t.TempDir()
 	acct := writeAccount(t, "claude", "v0")
-	w := &sandboxWorkspace{SessionDir: "/s", spec: ProvisionSpec{Account: acct, AccountSyncHost: "box1"},
+	w := &sandboxWorkspace{SessionDir: "/s", spec: ProvisionSpec{Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target},
 		syncedVersion: map[string]string{".credentials.json": accountVersion([]byte("v0"))}}
 	for _, name := range []string{"../" + filepath.Base(outside) + "/pwned", outside + "/pwned"} {
 		w.shell = fixedOutputShell{out: hostileArchive(t,
@@ -376,7 +496,7 @@ func TestWriteBackRefusesCorruptedContentWhateverTheTransportSaid(t *testing.T) 
 	} {
 		t.Run(name, func(t *testing.T) {
 			acct := writeAccount(t, "claude", "v0")
-			w := &sandboxWorkspace{SessionDir: "/s", spec: ProvisionSpec{Account: acct, AccountSyncHost: "box1"},
+			w := &sandboxWorkspace{SessionDir: "/s", spec: ProvisionSpec{Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target},
 				syncedVersion: map[string]string{".credentials.json": accountVersion([]byte("v0"))},
 				shell:         fixedOutputShell{out: archiveOf(t, map[string][]byte{".credentials.json": content}, []string{".credentials.json"})}}
 			_, err := w.writeBackAccount(time.Second)
@@ -390,7 +510,7 @@ func TestWriteBackRefusesCorruptedContentWhateverTheTransportSaid(t *testing.T) 
 func TestWriteBackRefusesDuplicateAndUnterminatedArchives(t *testing.T) {
 	acct := writeAccount(t, "claude", "v0")
 	mk := func(out []byte) *sandboxWorkspace {
-		return &sandboxWorkspace{SessionDir: "/s", spec: ProvisionSpec{Account: acct, AccountSyncHost: "box1"},
+		return &sandboxWorkspace{SessionDir: "/s", spec: ProvisionSpec{Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target},
 			syncedVersion: map[string]string{".credentials.json": accountVersion([]byte("v0"))}, shell: fixedOutputShell{out: out}}
 	}
 	one := map[string][]byte{".credentials.json": []byte("fresh")}

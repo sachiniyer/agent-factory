@@ -41,10 +41,27 @@ func (r *cleanupRun) probeCleanupWorktreePath() (bool, error) {
 		return false, errors.Join(r.errs...)
 	}
 	if !errors.Is(statErr, os.ErrNotExist) {
-		// Preserve Cleanup's answered-error behavior: callers decide whether a
-		// later bounded Git answer or the archived-path postcondition settles
-		// the operation. Only a probe deadline is unknown at this boundary.
-		r.errs = append(r.errs, fmt.Errorf("failed to check worktree path: %w", statErr))
+		// An answered-but-unprovable stat error (EACCES, EIO, ESTALE, ELOOP, …)
+		// is not absence. Production uses a no-follow bounded lstat, so these
+		// surface instantaneously (a worktree ancestor made unsearchable by
+		// permission churn, a uid remap after restore, NFS root-squash or a FUSE
+		// flap) — the very "instant answered error" shape the deadline arm
+		// distinguishes from a stall. Treating it as confirmed absence authorizes
+		// `git worktree prune` (git's own prunability check is errno-blind, so
+		// EACCES reads like "gone") and then `git branch -D` against a state the
+		// probe never established, orphaning a still-present checkout. Latch
+		// unknown exactly like the deadline arm so the existing destructive gates
+		// refuse and the caller retains the record for retry. Mirrors the
+		// worktree_presence.go doctrine ("a stat error other than ENOENT …
+		// Unknown, never Absent") and the #3423 handling of an unreadable
+		// `worktree list` as an unknown registration, not an absent one.
+		r.unknown = true
+		refusal := fmt.Errorf(
+			"cannot establish whether worktree path %s exists: %w",
+			r.g.worktreePath, statErr,
+		)
+		r.errs = append(r.errs, refusal)
+		return false, errors.Join(r.errs...)
 	}
 	return false, nil
 }

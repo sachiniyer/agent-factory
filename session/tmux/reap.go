@@ -4,14 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/cmd"
 	"github.com/sachiniyer/agent-factory/internal/proctree"
-	"github.com/sachiniyer/agent-factory/internal/shellsuggest"
 	"github.com/sachiniyer/agent-factory/internal/teardownreq"
 	"github.com/sachiniyer/agent-factory/log"
 )
@@ -54,31 +53,10 @@ var (
 	reapTermWait = 2 * time.Second
 )
 
-// SessionProcessTrees enumerates every live process belonging to the named
-// tmux session's panes: each pane root (verified to be a live child of a tmux
-// server), its ppid-descendants, and its kernel-session members. The
-// teardown paths call it BEFORE kill-session; `af doctor` uses it to map a
-// live session's legitimate processes. This public diagnostic form is strictly
-// best-effort: a command/snapshot failure returns nil, while malformed individual
-// pane rows are omitted and any independently verified panes are still returned.
-// Report-bearing callers that must not render a failed read as an empty result
-// (or as a concrete finding) use CaptureSessionProcessTrees below so they also
-// receive the completeness error and can refuse to classify on a nil that only
-// means "could not be read".
-//
-// The list-panes probe is bounded by tmuxCommandTimeout (#1917): it runs first
-// on the kill teardown, so an unbounded stall here wedges the kill before
-// kill-session is even attempted. A tripped deadline degrades to the existing
-// nil (best-effort) result — nothing is reaped, which is the safe direction: a
-// wedged server has told us nothing about which processes are actually leaked.
-func SessionProcessTrees(cmdExec cmd.Executor, sanitizedName string) []proctree.Process {
-	procs, _ := CaptureSessionProcessTrees(cmdExec, sanitizedName)
-	return procs
-}
-
-// CaptureSessionProcessTrees is the evidence-bearing half of
-// SessionProcessTrees. Ordinary user-driven teardown remains best-effort and uses
-// any partial result via SessionProcessTrees above, but a caller about to delete
+// CaptureSessionProcessTrees is the evidence-bearing form of the pane capture:
+// it returns the process list alongside a completeness error. Ordinary
+// user-driven teardown uses the unexported captureSessionProcessTrees directly
+// (it needs the full paneCapture for protection), but a caller about to delete
 // or move the worktree — or to report on pane membership — also needs to know
 // whether the capture itself was complete. Returning that answer separately
 // prevents "no descendants" from being confused with "the process table/list-panes
@@ -102,7 +80,8 @@ func SessionProcessTrees(cmdExec cmd.Executor, sanitizedName string) []proctree.
 // for a session that is live on the recorded one and arm a kill off the
 // fall-through.
 func CaptureSessionProcessTrees(cmdExec cmd.Executor, sanitizedName string) ([]proctree.Process, error) {
-	return captureSessionProcessTrees(cmdExec, sanitizedName, "")
+	captured, err := captureSessionProcessTrees(cmdExec, sanitizedName, "", false)
+	return captured.Procs, err
 }
 
 // CaptureSessionProcessTreesOnSocket is CaptureSessionProcessTrees pinned to a
@@ -112,17 +91,26 @@ func CaptureSessionProcessTrees(cmdExec cmd.Executor, sanitizedName string) ([]p
 // pane capture that follows must read the SAME server or a live session reads
 // as vanished. An empty socket is the ambient form.
 func CaptureSessionProcessTreesOnSocket(cmdExec cmd.Executor, sanitizedName, socket string) ([]proctree.Process, error) {
-	return captureSessionProcessTrees(cmdExec, sanitizedName, socket)
+	captured, err := captureSessionProcessTrees(cmdExec, sanitizedName, socket, false)
+	return captured.Procs, err
 }
 
-func captureSessionProcessTrees(cmdExec cmd.Executor, sanitizedName, socket string) ([]proctree.Process, error) {
+// captureSessionProcessTrees is the capture-internal form: it returns the
+// whole paneCapture so a caller about to kill can compute protection from the
+// SAME snapshot the process list came from (#7435 item 3). wantServer says
+// the caller STORES the captured Server record — only the pre-marker sweep
+// does, for the vanished-session verdict; every other capture path discards
+// it. The corroborated server-identity probe is lazy either way (#8032):
+// paid once when a dead-pane row's verdict needs the proof or the record is
+// stored, never on every teardown (#7581 item 4).
+func captureSessionProcessTrees(cmdExec cmd.Executor, sanitizedName, socket string, wantServer bool) (paneCapture, error) {
 	ctx, cancel := tmuxTimeoutContext()
 	defer cancel()
 	out, err := outputTmuxBoundedWith(ctx, cmdExec,
 		socketTmuxArgs(socket, "list-panes", "-s", "-t", ExactTarget(sanitizedName), "-F", paneRowFormat)...)
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, fmt.Errorf("%w: list-panes for %s after %s", ErrTmuxTimeout, sanitizedName, tmuxCommandTimeout)
+			return paneCapture{}, fmt.Errorf("%w: list-panes for %s after %s", ErrTmuxTimeout, sanitizedName, tmuxCommandTimeout)
 		}
 		// tmux ANSWERED that the session is not there. Marked with a sentinel
 		// rather than returned as a plain failure, because whether it is a
@@ -146,32 +134,81 @@ func captureSessionProcessTrees(cmdExec cmd.Executor, sanitizedName, socket stri
 		// caller that pinned its own list-panes corroborates against that server
 		// rather than re-resolving one from its ambient environment.
 		if tmuxProvedSessionAbsent(cmdExec, err, sanitizedName, socket) {
-			return nil, fmt.Errorf("%w: %v", ErrSessionVanishedBeforeCapture, err)
+			return paneCapture{}, fmt.Errorf("%w: %v", ErrSessionVanishedBeforeCapture, err)
 		}
-		return nil, fmt.Errorf("cannot list panes before teardown: %w", err)
+		return paneCapture{}, fmt.Errorf("cannot list panes before teardown: %w", err)
 	}
-	return paneRowsToProcesses(string(out), sanitizedName)
+	// The server identity a dead-pane verdict or a stored Server record
+	// relies on is corroborated lazily: one bounded probe read per capture,
+	// paid only when a row's verdict needs the proof or the caller stores
+	// the record — never on every teardown (#8032 item 5). The rows carry
+	// only the numeric server fields — the socket path is free-form text
+	// and is never a listing field (#7469 R5) — so the read answers the
+	// server's own report of its identity (pid, session id, generation,
+	// socket path) on the SAME pinned socket, and merges only onto a
+	// matching identity. The read spends what is left of the capture's own
+	// deadline — never a fresh one stacked after it — and a read that
+	// fails leaves the identity unproven: undecidable, never wrong.
+	deadline, _ := ctx.Deadline()
+	prove := deadPaneServerProver(
+		func(budget time.Duration) (int, string, string, string, error) {
+			return deadPaneServerProbeForWithin(cmdExec, socket, sanitizedName, budget)
+		},
+		func() time.Duration { return time.Until(deadline) })
+	captured, perr := paneRowsToProcesses(string(out), sanitizedName, prove)
+	if wantServer && captured.Server.PID > 0 {
+		captured.Server = prove(paneRow{server: captured.Server})
+	}
+	return captured, perr
 }
 
-// paneRowsToProcesses turns list-panes rows (paneRowFormat, one per whitespace-
-// separated field) into the captured process trees of those panes. Split out of
+// paneCapture is the verified pre-kill process evidence for one tmux session:
+// the process list itself, the single process-table snapshot it was captured
+// from, and the proven pane roots' kernel session ids. Killing callers compute
+// protection from Snapshot so the kill cannot move a reaper out from under a
+// stale tree (#7435 item 3), and a vanished-session cohort proves membership
+// against PaneSIDs rather than trusting a marker alone (#7435 item 5).
+// RecordedPrograms is the tier-2 identity evidence the same window affords:
+// each verified pane root's RECORDED launch program resolved to its agent
+// executable, read from the root's argv while tmux can still answer for it
+// (#7435 R16 — the root's Comm is af's `sh` wrapper, never the program).
+type paneCapture struct {
+	Procs            []proctree.Process
+	Snapshot         map[int]proctree.Process
+	PaneSIDs         map[int]bool
+	RecordedPrograms map[int]string
+	// Server is the tmux-server identity the pane rows carried, kernel-
+	// resolved (#7469): the vanished-session sweep judges a detached marked
+	// carrier against it — provably another server means foreign, refused
+	// and named, never signalled. Zero when the rows could not answer the
+	// server fields, which keeps every verdict undecidable.
+	Server ServerIdentity
+}
+
+// paneRowsToProcesses turns list-panes rows (paneRowFormat, one per line)
+// into the captured process trees of those panes. Split out of
 // CaptureSessionProcessTrees so a caller that verified the incarnation the rows
-// came from (the pinned reap, #6258) shares the exact same parsing.
-func paneRowsToProcesses(rows, sanitizedName string) ([]proctree.Process, error) {
+// came from (the pinned reap, #6258) shares the exact same parsing. prove is
+// the capture's lazy server-identity corroboration the dead-pane verdicts
+// consult (#8032) — the caller builds it over its own bounded probe read.
+func paneRowsToProcesses(rows, sanitizedName string, prove deadPaneServerProof) (paneCapture, error) {
 	snap, err := proctree.Snapshot()
 	if err != nil {
-		return nil, fmt.Errorf("cannot snapshot pane process trees before teardown: %w", err)
+		return paneCapture{}, fmt.Errorf("cannot snapshot pane process trees before teardown: %w", err)
 	}
 	seen := make(map[int]bool)
-	var procs []proctree.Process
+	captured := paneCapture{
+		Snapshot: snap,
+		PaneSIDs: make(map[int]bool),
+	}
 	var captureErrs []error
 	add := func(p proctree.Process) {
 		if !seen[p.PID] {
 			seen[p.PID] = true
-			procs = append(procs, p)
+			captured.Procs = append(captured.Procs, p)
 		}
 	}
-	for _, field := range strings.Fields(rows) {
+	for _, field := range splitPaneRows(rows) {
 		row, err := parsePaneRow(field)
 		panePID := row.pid
 		if err != nil {
@@ -185,10 +222,17 @@ func paneRowsToProcesses(rows, sanitizedName string) ([]proctree.Process, error)
 			captureErrs = append(captureErrs, fmt.Errorf("invalid pane pid %q in list-panes output", field))
 			continue
 		}
+		if captured.Server.PID == 0 && row.server.PID > 0 {
+			// The server identity is identical on every row of a session —
+			// the first answered row records its numeric fields; the
+			// caller merges the corroborated socket read and resolves the
+			// kernel fields (#7469 R5).
+			captured.Server = row.server
+		}
 		if row.dead {
 			// A held dead pane (#4506 review): its pid may already be reaped, or
 			// reused by another process. See deadPaneProcesses.
-			survivors, asLive, err := deadPaneProcesses(snap, sanitizedName, row)
+			survivors, asLive, err := deadPaneProcesses(snap, sanitizedName, row, prove)
 			if err != nil {
 				captureErrs = append(captureErrs, err)
 				continue
@@ -214,6 +258,18 @@ func paneRowsToProcesses(rows, sanitizedName string) ([]proctree.Process, error)
 			captureErrs = append(captureErrs, fmt.Errorf("pane process %d is not a verified child of a tmux server", panePID))
 			continue
 		}
+		captured.PaneSIDs[root.SID] = true
+		// The pane root's argv is the last read of its RECORDED launch
+		// program while tmux can still name the pane — a vanished session
+		// loses both, so the tier-2 identity must be taken now or never
+		// (#7435 R16). A non-agent or unresolvable program records no entry:
+		// shell and process tabs leave tier 2 shut (#7435 R15).
+		if exe := recordedPaneProgramExe(proctree.Argv(panePID)); exe != "" {
+			if captured.RecordedPrograms == nil {
+				captured.RecordedPrograms = make(map[int]string)
+			}
+			captured.RecordedPrograms[panePID] = exe
+		}
 		for _, p := range proctree.TreeOf(snap, panePID) {
 			add(p)
 		}
@@ -224,281 +280,7 @@ func paneRowsToProcesses(rows, sanitizedName string) ([]proctree.Process, error)
 			add(p)
 		}
 	}
-	return procs, errors.Join(captureErrs...)
-}
-
-// markedOrphanProcesses filters a previously captured pane process tree down to
-// processes whose immutable launch environment proves they belong to this exact
-// tmux generation and AF home. The capture happens while the listed session
-// still exists; if ownership lookup then loses the session, AF_SESSION,
-// AF_SESSION_GEN, and AF_HOME provide the authority that the vanished tmux
-// environment no longer can.
-//
-// The candidate set is load-bearing. Scanning every same-user process would
-// turn an unrelated unreadable /proc environment into a possible helper and
-// make successful absence impossible on hardened hosts. Within the captured
-// tree, unreadable or mismatched provenance is genuinely UNKNOWN and blocks
-// worktree deletion rather than being collapsed into "not ours".
-//
-// An EMPTY cohort — the blind vanished-session sweep, which captured no
-// predecessor to place anyone against — still refuses, but as ONE message rather
-// than a line per pid: there the pid/generation pairing is the operator's whole
-// decision procedure, and blindGenerationRefusal is what carries it (#3706).
-func markedOrphanProcesses(candidates []proctree.Process, sanitizedName, ownHome string, generations orphanGenerationSet) ([]proctree.Process, error) {
-	if len(candidates) == 0 {
-		return nil, nil
-	}
-	snap, err := proctree.Snapshot()
-	if err != nil {
-		return nil, fmt.Errorf("cannot inspect captured processes after tmux session vanished: %w", err)
-	}
-	selfUID, selfUIDKnown := proctree.UID(os.Getpid())
-	if !selfUIDKnown {
-		return nil, fmt.Errorf("cannot determine reset process ownership while checking vanished tmux session %s", sanitizedName)
-	}
-	selfChain := selfAndAncestorProcesses(snap)
-	cleanHome := filepath.Clean(ownHome)
-	var owned []proctree.Process
-	var inspectErrs []error
-	var unplaceable []markedGeneration
-	for _, process := range candidates {
-		same, identityErr := proctree.SameIdentity(process)
-		if identityErr != nil {
-			inspectErrs = append(inspectErrs, fmt.Errorf("cannot determine whether captured pid %d is still the same process: %w",
-				process.PID, identityErr))
-			continue
-		}
-		if !same {
-			continue
-		}
-		uid, uidKnown := proctree.UID(process.PID)
-		if !uidKnown {
-			sameAfter, recheckErr := proctree.SameIdentity(process)
-			switch {
-			case recheckErr != nil:
-				inspectErrs = append(inspectErrs, fmt.Errorf("cannot recheck captured pid %d after owner lookup failed: %w",
-					process.PID, recheckErr))
-			case sameAfter:
-				inspectErrs = append(inspectErrs, fmt.Errorf("cannot determine owner of captured live pid %d", process.PID))
-			}
-			continue
-		}
-		if uid != selfUID {
-			inspectErrs = append(inspectErrs, fmt.Errorf("captured live pid %d belongs to uid %d, not reset uid %d",
-				process.PID, uid, selfUID))
-			continue
-		}
-
-		environ, envErr := proctree.Environ(process.PID)
-		if envErr != nil {
-			sameAfter, recheckErr := proctree.SameIdentity(process)
-			switch {
-			case recheckErr != nil:
-				inspectErrs = append(inspectErrs, fmt.Errorf("cannot recheck captured pid %d after environment lookup failed: %w",
-					process.PID, errors.Join(envErr, recheckErr)))
-			case sameAfter:
-				inspectErrs = append(inspectErrs, fmt.Errorf("cannot determine whether captured live pid %d belongs to session %s: %w",
-					process.PID, sanitizedName, envErr))
-			}
-			continue
-		}
-		processSession, hasSession := processEnvValue(environ, EnvMarkerSession)
-		if !hasSession {
-			inspectErrs = append(inspectErrs, fmt.Errorf("captured live pid %d has no %s marker for vanished session %s",
-				process.PID, EnvMarkerSession, sanitizedName))
-			continue
-		}
-		if processSession != sanitizedName {
-			inspectErrs = append(inspectErrs, fmt.Errorf("captured live pid %d marks session %s instead of vanished session %s",
-				process.PID, processSession, sanitizedName))
-			continue
-		}
-		processHome, hasHome := processEnvValue(environ, EnvMarkerHome)
-		if !hasHome {
-			inspectErrs = append(inspectErrs, fmt.Errorf("captured live pid %d marks session %s but has no %s ownership marker",
-				process.PID, sanitizedName, EnvMarkerHome))
-			continue
-		}
-		if filepath.Clean(processHome) != cleanHome {
-			continue
-		}
-		processGeneration, hasGeneration := processEnvValue(environ, EnvMarkerGeneration)
-		switch {
-		case hasGeneration && generations.empty() && !selfChain[process.PID]:
-			// An EMPTY cohort is the blind vanished-session sweep (cleanup.go): it
-			// captured no predecessor, so it has nothing to place this generation
-			// against — a different statement from "outside a cohort I know", which
-			// is what the case below reports. Collected instead of refused one pid
-			// at a time so the refusal can be ONE message naming every unplaceable
-			// pid and the generation it carries: on this path that comparison is
-			// the operator's entire decision procedure, and it does not fit in a
-			// per-pid line (#3706). See blindGenerationRefusal.
-			//
-			// selfChain is excluded HERE rather than relied on below, because the
-			// check below runs AFTER this switch and would never be reached. A
-			// blind scan really can reach our own process: refreshOrphanCandidates
-			// walks the whole table for AF_SESSION matches with no self-exclusion,
-			// so an af invoked inside a pane of the session that then vanished
-			// carries that session's markers. Collecting it would print "safe to
-			// kill" at the running af — the exact footgun this message exists to
-			// avoid. It falls through to the case below instead, which refuses it
-			// with no advice attached, as it did before this message existed.
-			unplaceable = append(unplaceable, markedGeneration{pid: process.PID, generation: processGeneration})
-			continue
-		case hasGeneration && !generations.values[processGeneration]:
-			// Marker scans are filtered before they enter this bounded set. A
-			// different generation already present here may be a descendant that
-			// changed its environment after capture, so absence is not proved. It
-			// must remain a refusal rather than being silently reclassified as a
-			// replacement (#3309 review).
-			inspectErrs = append(inspectErrs, fmt.Errorf("captured live pid %d marks generation %s outside the vanished session %s generation cohort",
-				process.PID, processGeneration, sanitizedName))
-			continue
-		case !hasGeneration && !generations.legacy:
-			inspectErrs = append(inspectErrs, fmt.Errorf("captured live pid %d marks session %s but has no %s generation marker",
-				process.PID, sanitizedName, EnvMarkerGeneration))
-			continue
-		}
-		if selfChain[process.PID] {
-			inspectErrs = append(inspectErrs, fmt.Errorf("refusing to reap reset process or ancestor pid %d for vanished session %s",
-				process.PID, sanitizedName))
-			continue
-		}
-		owned = append(owned, process)
-	}
-	if len(unplaceable) > 0 {
-		inspectErrs = append(inspectErrs, blindGenerationRefusal(sanitizedName, unplaceable))
-	}
-	return owned, errors.Join(inspectErrs...)
-}
-
-// markedGeneration is one live process carrying the vanished session's
-// AF_SESSION marker and this home's AF_HOME marker, plus a generation the sweep
-// has no captured predecessor to place it against.
-type markedGeneration struct {
-	pid        int
-	generation string
-}
-
-// blindGenerationRefusal is the message a blind vanished-session sweep leaves
-// behind, and on that path it is the whole explanation an operator gets (#3706).
-//
-// It deliberately does NOT say "kill these pids". The callers that still reach
-// the blind branch after #3700 — the background CleanupSessions sweep and
-// unlocked internal cleanup — hold no claim on this session's lifecycle, so they
-// cannot rule out that a marked process is a legitimate same-name REPLACEMENT
-// created while the sweep was running (#3309). A kill hint here would be a
-// footgun aimed at a healthy session, printed by a sweep that runs on its own.
-//
-// What it can do is hand over the comparison it is not allowed to make itself.
-// The generation each pid carries is already in hand; the other half — what the
-// LIVE session of that name carries — is one `show-environment` away, and the
-// two verdicts that follow from it are unambiguous. So the message names the
-// pids and their generations, gives that read, and states both outcomes.
-//
-// The suggested target is ExactTarget's `=name:` form rather than a bare name on
-// purpose: tmux resolves a bare -t as a prefix match, so a pasted suggestion
-// could report a DIFFERENT session's generation — in the one message whose
-// answer decides what an operator kills.
-func blindGenerationRefusal(sanitizedName string, marked []markedGeneration) error {
-	named := make([]string, 0, len(marked))
-	for _, process := range marked {
-		named = append(named, fmt.Sprintf("pid %d (%s=%s)", process.pid, EnvMarkerGeneration, process.generation))
-	}
-	// sanitizedName preserves `%` by design, so it rides as an ARGUMENT and never
-	// gets spliced into the format string (#1211) — including inside the
-	// suggestions, which are built from pieces by shellsuggest.
-	return fmt.Errorf("marked processes outlived vanished tmux session %s carrying a generation this sweep"+
-		" has no captured predecessor to place: %s. Nothing was signalled and nothing was removed — this sweep holds"+
-		" no claim on that session name, so a marked process may be a live same-name replacement rather than a"+
-		" leftover of the vanished session, and it will not signal what it cannot attribute; it retries on every"+
-		" pass. To tell the two apart, compare each generation above against the one the live session of that name"+
-		" carries: %s. %s names the af session behind that tmux name, and each pid's own copy stays readable at"+
-		" /proc/<pid>/environ. A generation that matches the live session belongs to it — leave that pid alone."+
-		" A generation no live session claims is a leftover of the vanished session — that pid is safe to kill,"+
-		" and the next sweep then proceeds.",
-		sanitizedName, strings.Join(named, ", "),
-		shellsuggest.Command("tmux", "show-environment", "-t", ExactTarget(sanitizedName), EnvMarkerGeneration),
-		shellsuggest.Command("af", "sessions", "list", "--json"))
-}
-
-// orphanGenerationSet is the immutable cohort present when a vanished-session
-// sweep begins. A pre-generation process is represented by legacy; every newer
-// tmux launch carries a random value. Later marker refreshes may add helpers from
-// this cohort, but never processes from a same-named replacement (#3309).
-type orphanGenerationSet struct {
-	legacy bool
-	values map[string]bool
-}
-
-func orphanGenerations(candidates []proctree.Process, sanitizedName string) orphanGenerationSet {
-	generations := orphanGenerationSet{values: make(map[string]bool)}
-	for _, process := range candidates {
-		same, err := proctree.SameIdentity(process)
-		if err != nil || !same {
-			continue
-		}
-		environ, err := proctree.Environ(process.PID)
-		if err != nil {
-			continue
-		}
-		if session, ok := processEnvValue(environ, EnvMarkerSession); !ok || session != sanitizedName {
-			continue
-		}
-		generation, ok := processEnvValue(environ, EnvMarkerGeneration)
-		if !ok {
-			generations.legacy = true
-			continue
-		}
-		generations.values[generation] = true
-	}
-	return generations
-}
-
-func (g orphanGenerationSet) contains(environ []string) bool {
-	generation, ok := processEnvValue(environ, EnvMarkerGeneration)
-	if !ok {
-		return g.legacy
-	}
-	return g.values[generation]
-}
-
-func (g orphanGenerationSet) empty() bool {
-	return !g.legacy && len(g.values) == 0
-}
-
-// refreshOrphanCandidates closes the capture-to-marker TOCTOU window. A pane
-// can launch another helper after the pre-marker snapshot but before the marker
-// lookup observes that tmux removed the session. Once absence is authoritative,
-// no pane remains to launch more work, so a fresh process-table snapshot can add
-// every process still tied to the captured kernel sessions/trees plus any
-// readable process carrying the exact AF_SESSION marker from the generation
-// cohort fixed at sweep entry.
-//
-// Environment failures on unrelated processes are deliberately ignored: they
-// are not evidence of membership. Failures on captured/SID/descendant
-// candidates remain visible when markedOrphanProcesses validates the bounded
-// set, preserving unknown without making hardened hosts globally unreadable.
-func refreshOrphanCandidates(captured []proctree.Process, sanitizedName string, generations *orphanGenerationSet) ([]proctree.Process, error) {
-	refreshed, snap, err := refreshCapturedAncestry(captured, sanitizedName)
-	if err != nil {
-		return captured, err
-	}
-	byPID := make(map[int]int, len(refreshed))
-	for index, process := range refreshed {
-		byPID[process.PID] = index
-	}
-	for _, process := range snap {
-		environ, envErr := proctree.Environ(process.PID)
-		if envErr != nil {
-			continue
-		}
-		if session, ok := processEnvValue(environ, EnvMarkerSession); ok && session == sanitizedName &&
-			(generations == nil || generations.contains(environ)) {
-			refreshed = addOrReplaceOrphanCandidate(refreshed, byPID, process)
-		}
-	}
-	return refreshed, nil
+	return captured, errors.Join(captureErrs...)
 }
 
 // graceObservationBarrier is called at the top of every observation pass of a
@@ -579,7 +361,7 @@ func refreshCapturedAncestry(captured []proctree.Process, sanitizedName string) 
 	byPID := make(map[int]int, len(captured))
 	refreshed := make([]proctree.Process, 0, len(captured))
 	add := func(process proctree.Process) {
-		refreshed = addOrReplaceOrphanCandidate(refreshed, byPID, process)
+		refreshed = addOrReplaceOrphanCandidate(refreshed, byPID, process, sanitizedName)
 	}
 	for _, process := range captured {
 		add(process)
@@ -605,8 +387,8 @@ func refreshCapturedAncestry(captured []proctree.Process, sanitizedName string) 
 // it is blocked on this teardown's reply, not a leak, and it cannot exit until
 // the reply is sent — admitting it would only stall every grace pass and then
 // report the caller it was built to spare.
-func addOrReplaceOrphanCandidate(candidates []proctree.Process, byPID map[int]int, process proctree.Process) []proctree.Process {
-	if isTeardownRequester(process) {
+func addOrReplaceOrphanCandidate(candidates []proctree.Process, byPID map[int]int, process proctree.Process, sanitizedName string) []proctree.Process {
+	if isTeardownRequester(process, teardownreq.TmuxTarget(sanitizedName)) {
 		return candidates
 	}
 	if index, exists := byPID[process.PID]; exists {
@@ -683,33 +465,101 @@ var (
 	reapEscaped = reapReason{clause: "leaked past its pane tree", expected: false}
 )
 
+// reapEntrySnapshot is the process-table read the nil-protected reap entry
+// makes to compute its protected set — a var seam so a test can fail the read
+// and prove a missing snapshot never widens what may be signalled (#7827).
+var reapEntrySnapshot = proctree.Snapshot
+
 // reapSessionProcesses waits for the captured processes to exit after
 // kill-session, then escalates SIGTERM → SIGKILL on survivors (identity
 // verified — see proctree.KillEscalating). Runs synchronously; teardown
 // paths that must stay snappy call it in a goroutine. Every signal is logged
 // per-process, at the severity the reason and the outcome agree on.
-func reapSessionProcesses(reason reapReason, sanitizedName string, procs []proctree.Process, grace, termWait time.Duration) []proctree.Process {
-	// A tracked teardown requester stays IN the candidate set — the reaper's
-	// per-signal recheck spares it only while the registry still reports it
-	// tracked, so a reprieve that ends mid-reap lets the next tier reap it
-	// instead of escaping this teardown permanently (Codex on #5186). It is
-	// never waited on (blocked on this teardown's reply, it cannot exit inside
-	// the window) and never signalled while registered; the orphan-sweep
-	// ingestion also refuses it (addOrReplaceOrphanCandidate).
+//
+// protected is the reap's never-signal set — see reapProtectedSet. A caller
+// that kills before reaping must compute it BEFORE the kill, from the same
+// snapshot the pane-tree capture used: a pane shell or CLI dying on the kill
+// reparents the reaper out of the tree, and protection decided from a later
+// table is decided from the wrong one (Codex on #7433, #7435 item 3). nil
+// computes it at reap entry from a fresh snapshot — correct only for a
+// caller with no preceding kill. A failed entry snapshot never widens the
+// kill set: reapProtectedSet then protects EVERY captured process on
+// blocking terms rather than narrowing to the reaper's own pid (#7827).
+// att is the caller's sweep attestation memo: a recompute that runs inside
+// a sweep must classify claimants in that sweep's scope, not open a fresh
+// memo per pass (#7509); callers with no sweep scope pass nil.
+func reapSessionProcesses(reason reapReason, sanitizedName string, procs []proctree.Process, grace, termWait time.Duration, protected protectedSet, att *proctree.ExeAttestations) []proctree.Process {
+	// A requester tracked FOR THIS teardown stays IN the candidate set — the
+	// reaper's per-signal recheck spares it only while the registry still
+	// reports it tracked, so a reprieve that ends mid-reap lets the next tier
+	// reap it instead of escaping this teardown permanently (Codex on #5186).
+	// It is never waited on (blocked on this teardown's reply, it cannot exit
+	// inside the window) and never signalled while registered; the orphan-sweep
+	// ingestion also refuses it (addOrReplaceOrphanCandidate). A requester
+	// registered for a DIFFERENT teardown earns nothing here (#7754).
+	requesterTarget := teardownreq.TmuxTarget(sanitizedName)
 	exemptedMidReap := make(map[int]bool)
 	for _, p := range procs {
-		if isTeardownRequester(p) {
+		if isTeardownRequester(p, requesterTarget) {
 			exemptedMidReap[p.PID] = true
 			log.InfoLog.Printf("teardown requester pid %d (%s) is blocked on this teardown's reply; "+
 				"excluding it from signalling (#5182)", p.PID, p.Comm)
 		}
 	}
+	// #7433 R2 / #7435: the reaper's own chain and any positively-identified
+	// agent-factory daemon subtree are exempt for EVERY caller. Descent is
+	// not ownership: a daemon EnsureDaemon forked out of the pane being
+	// reaped lands in that pane's captured tree, along with the CLI above it
+	// and its children. proctree.Signal spares only os.Getpid; without this
+	// set the reap waited seconds on the caller, then signalled its CLI, its
+	// children, and the foreign daemon they belonged to. The tmux-server
+	// boundary keeps it narrow: a pane process under a positively-identified
+	// server reparented beneath the reaper still meets the server first and
+	// is reaped — while a tmux-named link the live read cannot classify only
+	// marks the boundary and cannot lift this exclusion (#7848).
+	if protected == nil {
+		// An empty capture has nothing to protect — the table is not even
+		// read, so a failure here cannot fire a kill-path-sounding warning
+		// with no kill set behind it (#7827). With a NON-empty capture a
+		// failed read must never widen what is signalled: reapProtectedSet
+		// answers a missing snapshot by excluding every captured process,
+		// not just the reaper's own pid.
+		var snap map[int]proctree.Process
+		if len(procs) > 0 {
+			var err error
+			snap, err = reapEntrySnapshot()
+			if err != nil {
+				log.WarningLog.Printf("cannot snapshot the process table to compute the reaper's protected set at reap entry: %v", err)
+			}
+		}
+		protected = reapProtectedSet(snap, procs, att)
+	}
+	exemptedProtected := make(map[int]bool)
 	// And it can be registered AFTER the capture — a teardown still in its
 	// grace wait when this process's own destructive RPC finally reaches its
 	// handler (Codex on #5186). The exempt predicate is re-run before every
 	// signal tier so a late-tracked requester is still spared.
-	return proctree.KillEscalatingExcept(procs, func(p proctree.Process) bool {
-		if !isTeardownRequester(p) {
+	remaining := proctree.KillEscalatingExcept(procs, func(p proctree.Process) bool {
+		if exclusion, excluded := protected[p.PID]; excluded {
+			if !exemptedProtected[p.PID] {
+				exemptedProtected[p.PID] = true
+				if exclusion.positive {
+					// WARNING, not INFO: a positively-placed carrier is
+					// LEFT ALIVE under a Known close, and that close may
+					// remove the worktree out from under it — the line
+					// names the pid, its placement, and that it keeps
+					// running (#7491 item 2).
+					log.WarningLog.Printf("process pid %d (%s) is %s; "+
+						"excluding it from signalling — LEFT ALIVE, and not blocking cleanup (#7435, #7491)",
+						p.PID, p.Comm, exclusion.reason)
+				} else {
+					log.InfoLog.Printf("process pid %d (%s) is %s; "+
+						"excluding it from signalling (#7435)", p.PID, p.Comm, exclusion.reason)
+				}
+			}
+			return true
+		}
+		if !isTeardownRequester(p, requesterTarget) {
 			return false
 		}
 		if !exemptedMidReap[p.PID] {
@@ -718,9 +568,43 @@ func reapSessionProcesses(reason reapReason, sanitizedName string, procs []proct
 				"excluding it from signalling (#5182)", p.PID, p.Comm)
 		}
 		return true
-	}, teardownreq.SignalUnlessTracked, grace, termWait, func(outcome proctree.ReapOutcome, format string, args ...any) {
+	}, func(p proctree.Process, sig syscall.Signal) (bool, error) {
+		return teardownreq.SignalUnlessTracked(p, requesterTarget, sig)
+	}, grace, termWait, func(outcome proctree.ReapOutcome, format string, args ...any) {
 		logReapOutcome(reason, sanitizedName, outcome, format, args...)
 	})
+	// An UNPROVEN-ancestry exclusion is exempt from signals but not from the
+	// survivor report: KillEscalatingExcept drops every still-exempt process
+	// from its return, and "nothing left" on this path authorizes cleanup —
+	// so a process whose daemon ancestry could not be proven must be reported
+	// exactly like a SIGKILL survivor rather than silently dropped (#7435 R3,
+	// Codex 4593788804). A POSITIVELY identified exclusion (a proven daemon
+	// subtree, the reaper's own chain) is legitimately spared and stays out.
+	//
+	// A tracked teardown requester is the one non-positive exclusion that is
+	// NOT a survivor (#7752). `af sessions archive --self` run inside the pane
+	// is an af argv this build's parse cannot decide — undecidable, blocking
+	// — and it cannot exit inside this window: it is blocked on this
+	// teardown's own reply. Re-adding it here refused every self-archive
+	// whose requester outlived the reap, and the refusal was its own request.
+	// Registration is a (pid, startID) identity kernel-verified at accept, so
+	// this is the same exemption waitForPaneExitOrRequester already grants
+	// the pane root — never a comm or argv excuse. Any OTHER unverified
+	// claimant still re-adds below and still blocks cleanup.
+	for _, p := range procs {
+		if verdict, ok := protected[p.PID]; !ok || verdict.positive {
+			continue
+		}
+		if isTeardownRequester(p, requesterTarget) {
+			log.InfoLog.Printf("teardown requester pid %d (%s) is blocked on this teardown's reply; "+
+				"not counting it as a survivor (#5182, #7752)", p.PID, p.Comm)
+			continue
+		}
+		if same, err := proctree.SameIdentity(p); err != nil || same {
+			remaining = append(remaining, p)
+		}
+	}
+	return remaining
 }
 
 // processPIDs renders a process set as its PIDs, in order.

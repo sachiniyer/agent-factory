@@ -38,7 +38,14 @@ func (m *Manager) reattachRestoredRuntimes() {
 		}
 	}
 	m.mu.Unlock()
+	// Tracked so a stop joins it by its deadline, or enters it in its ledger
+	// and exits holding the home (#7440): it persists to instances.json.
+	reattachDone, admitted := m.reattachRuns.begin()
+	if !admitted {
+		return
+	}
 	go func() {
+		defer reattachDone()
 		sem := make(chan struct{}, reattachConcurrency)
 		var wg sync.WaitGroup
 		for _, r := range rows {
@@ -68,6 +75,13 @@ func (m *Manager) reattachRestoredRuntimes() {
 				repoID, _ := splitDaemonInstanceKey(key)
 				inst.SetRuntimeIdentityPersist(func(i *session.Instance) error {
 					return m.persistInstanceErr(repoID, i)
+				})
+				// An in-flight swap record is reconciled inside the reattach —
+				// before anything is admitted — and its settle is
+				// settlement-class: written under this op lock, the ordering
+				// fence persistSettlementUnderAdmission names (#7793).
+				inst.SetOffBoxSwapPersist(func(i *session.Instance) error {
+					return m.persistSettlementUnderAdmission(repoID, key, i)
 				})
 				err := inst.ReattachSandbox()
 				inst.SettleAttentionAfterReattach()

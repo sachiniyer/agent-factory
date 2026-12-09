@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"fmt"
 	"testing"
 	"time"
@@ -147,7 +148,7 @@ func TestRefreshTasksReconcilesPaneAroundRetainedEdit(t *testing.T) {
 // user held against the previous project may follow them into the next.
 func TestSwitchProjectDiscardsTaskPaneDrafts(t *testing.T) {
 	h := newTestHome(t)
-	h.snapshotFetcher = func(string) (daemon.SnapshotResponse, error) {
+	h.snapshotFetcher = func(_ context.Context, _ string) (daemon.SnapshotResponse, error) {
 		return daemon.SnapshotResponse{}, nil
 	}
 	sp := h.automations.TaskPane()
@@ -162,7 +163,7 @@ func TestSwitchProjectDiscardsTaskPaneDrafts(t *testing.T) {
 	require.True(t, sp.IsDirty(), "precondition: an edit and a deletion are held")
 
 	projectBRoot := initTestGitRepo(t)
-	h.switchProject(&config.RepoContext{Root: projectBRoot, ID: config.RepoIDFromRoot(projectBRoot)})
+	switchProjectNow(t, h, &config.RepoContext{Root: projectBRoot, ID: config.RepoIDFromRoot(projectBRoot)})
 	require.Equal(t, projectBRoot, h.repoRoot, "precondition: the switch happened")
 
 	assert.Empty(t, taskIDs(sp.GetTasks()), "a row from the previous project must not appear in this one")

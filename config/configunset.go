@@ -25,8 +25,8 @@ func UnsetProjectConfigValue(selector, key string) (*UnsetResult, error) {
 	if err := RetiredThemeKeyError(key); err != nil {
 		return nil, err
 	}
-	if key == "auto_yes" {
-		return nil, RemovedAutoYesError()
+	if err := removedKeyError(key); err != nil {
+		return nil, err
 	}
 	project, err := ResolveProjectSelector(selector)
 	if err != nil {
@@ -107,6 +107,15 @@ func applyProjectUnset(path, prettyPath, section, leaf, key string, structured b
 	if drift := projectRewriteDrift(before, resulting, key); drift != "" {
 		return nil, fmt.Errorf("internal error: unsetting %s in %s would change %s (no changes written)", key, prettyPath, drift)
 	}
+	// Same gate as the set path: removing a personal account_handoff leaf can
+	// also flip the merged ordering (the revealed global value may conflict
+	// with a sibling personal leaf), so the effective table is re-checked
+	// before the write commits.
+	if IsAccountHandoffKey(key) {
+		if err := validatePersonalAccountHandoffMerge(resulting); err != nil {
+			return nil, err
+		}
+	}
 	if err := AtomicWriteFile(path, []byte(updated), 0o644); err != nil {
 		return nil, err
 	}
@@ -141,8 +150,8 @@ func UnsetGlobalConfigValueWithDigest(key string) (*UnsetResult, ConfigDigest, e
 	if err := RetiredThemeKeyError(key); err != nil {
 		return nil, ConfigDigest{}, err
 	}
-	if key == "auto_yes" {
-		return nil, ConfigDigest{}, RemovedAutoYesError()
+	if err := removedKeyError(key); err != nil {
+		return nil, ConfigDigest{}, err
 	}
 	canonicalKey := canonicalConfigKey(key)
 	alias, ok := configAliasForCanonical(canonicalKey)

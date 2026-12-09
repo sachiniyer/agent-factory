@@ -3,6 +3,7 @@ package session
 import (
 	"errors"
 	"fmt"
+	"path"
 	"strings"
 	"time"
 
@@ -35,6 +36,15 @@ type AdoptSpec struct {
 	// rides it, never the current host list or repo config.
 	Transport *RecordedTransport
 
+	// PanePathDir is the pane-PATH indirection the archived provision recorded
+	// for a ':'-bearing SessionDir (#7770): an unpredictable path nothing can
+	// re-derive, so the adopting provision re-creates the link AT it rather
+	// than minting a second root the old record still names — unless the
+	// recorded root itself can no longer be verified, when the ensure mints a
+	// fresh one the adopt record then carries (#7787). Empty on
+	// pre-#7770 rows and colon-free session dirs.
+	PanePathDir string
+
 	// leaked is set by a failed provision that started a server it could not confirm
 	// stopped; see abandonAdoption.
 	leaked bool
@@ -57,6 +67,17 @@ type RecordedTransport struct {
 func (i *Instance) recordedTransport() (*RecordedTransport, error) {
 	p := i.sandboxProvisioner()
 	if p == nil || strings.TrimSpace(p.sshCmd) == "" {
+		// Reached only with the unknown-cleanup flag clear — the fail-closed
+		// shape is refused earlier, in confirmStoppedBeforeAdopt — so this row
+		// owes nothing af can still reap and `af sessions kill` removes only
+		// the row: with no transport af cannot reach the host, so the
+		// directory is the user's to remove. Warn about the preserved
+		// directory BEFORE naming its removal: it is the session's unpushed
+		// work, and the kill drops the record, which is the last pointer af
+		// has to it (#6791/#6940).
+		if w := i.preservedWorkspaceOwed(); w != nil {
+			return nil, fmt.Errorf("session %q recorded no transport to its host, so its preserved workspace cannot be checked; its workspace at %s holds the session's unpushed work — copy it or push its branch on the host first if you want to keep it — then `af sessions kill %q` removes the row only; the workspace stays on its host for you to remove", i.Title, w.Dir, i.Title)
+		}
 		return nil, fmt.Errorf("session %q recorded no transport to its host, so its preserved workspace cannot be checked; kill the session to remove it", i.Title)
 	}
 	t := &RecordedTransport{SSHCmd: p.sshCmd}
@@ -163,7 +184,17 @@ func (p *sandboxProvisioner) provisionFailure(err error) error {
 // agent-server it launched and the account it synced — without removing anything
 // the archive preserved.
 func (p *sandboxProvisioner) abandonAdoption(cause error) error {
+	// stopTunnel is lock-free: its safety contract is that every caller holds
+	// reapMu (documented on stoppedChanLocked and honored by StopAllSandboxTunnels,
+	// reap and stopRemoteTransport). The supervisor goroutine and a daemon-exit
+	// StopAllSandboxTunnels race this path — the tunnel came up before the
+	// adoption's readiness gate failed, so the supervisor is live — so the same
+	// lock is taken here. It is released before the remote-pid kill and the
+	// account teardown below, which run their own bounded ssh steps and must not
+	// park the supervisor or a daemon-exit stop behind them.
+	p.reapMu.Lock()
 	p.stopTunnel()
+	p.reapMu.Unlock()
 	var cleanup []error
 	if p.remotePID != "" && positivePID(p.remotePID) {
 		kill := remotePIDIdentityKillScript(p.remotePID, p.sessionDir+"/"+sshAfBinaryName, p.tokenRef)
@@ -182,9 +213,25 @@ func (p *sandboxProvisioner) abandonAdoption(cause error) error {
 	}
 	if len(cleanup) > 0 {
 		// af started a server it could not confirm stopped: its identity must reach
-		// the row, not be dropped with this provisioner (leakedBackend).
+		// the row, not be dropped with this provisioner (leakedBackend). The
+		// pane-PATH link stays too — it may still serve that running server —
+		// and the row's own teardown removes it once the server is proved gone.
 		p.spec.Adopt.leaked = true
 		return fmt.Errorf("%w (the preserved workspace at %s was not touched, but %w)", cause, p.sessionDir, errors.Join(cleanup...))
+	}
+	// And the pane-PATH indirection this attempt staged for a ':'-bearing
+	// preserved dir (#7770): the workspace itself is preserved, the link af
+	// placed outside the session dir does not survive the abandoned attempt.
+	// Only a link THIS attempt created is removed — panePathDir is set only
+	// then, and an adoption refused before ensurePanePathDir (the previous
+	// agent-server still running, the worktree gone) must not delete the link
+	// that running server owns — and the removal still proves the leaf is a
+	// symlink pointing at this session dir first, so a repointed or planted
+	// leaf is left, never deleted (#7787). The empty parent goes with it.
+	if p.panePathDir != "" {
+		_, _ = p.Run(sshShortStepTimeout, "l="+shellQuote(p.panePathDir)+
+			"; if [ -L \"$l\" ] && [ \"$(readlink \"$l\")\" = "+shellQuote(p.sessionDir)+" ]; then rm -f -- \"$l\"; fi"+
+			"; rmdir -- "+shellQuote(path.Dir(p.panePathDir))+" 2>/dev/null", nil, true)
 	}
 	return fmt.Errorf("%w (the preserved workspace at %s was not touched)", cause, p.sessionDir)
 }
@@ -220,6 +267,7 @@ func (p *sandboxProvisioner) leakedBackend() Backend {
 		c.RemoteAddr, c.AgentServerVersion, c.TokenRef = p.remoteAddr, p.agentServerVersion, p.tokenRef
 		c.CallbackRef, c.CallbackReverse = p.callbackRef, p.callbackReverse()
 		c.LaunchUnconfirmed = p.launchAttempted && !positivePID(p.remotePID)
+		c.PanePathDir = p.panePathDir
 		return &sshBackend{provisioner: p, cleanup: &c}
 	}
 	return &sandboxBackend{provisioner: p, cleanup: &SandboxRuntimeCleanupData{
@@ -227,6 +275,7 @@ func (p *sandboxProvisioner) leakedBackend() Backend {
 		RemoteAddr: p.remoteAddr, AgentServerVersion: p.agentServerVersion, TokenRef: p.tokenRef,
 		CallbackRef: p.callbackRef, CallbackReverse: p.callbackReverse(),
 		LaunchUnconfirmed: p.launchAttempted && !positivePID(p.remotePID),
+		PanePathDir:       p.panePathDir,
 	}}
 }
 
@@ -265,6 +314,26 @@ func (i *Instance) preservedRemotePID() string {
 	return ""
 }
 
+// preservedPanePathDir is the previous provision's recorded pane-PATH link from
+// the retained cleanup identity, or "" — the path an adopting provision
+// re-creates rather than re-derives (#7770).
+func (i *Instance) preservedPanePathDir() string {
+	provider, ok := i.currentBackend().(runtimeCleanupProvider)
+	if !ok {
+		return ""
+	}
+	data := provider.runtimeCleanupData()
+	switch {
+	case data == nil:
+		return ""
+	case data.SSH != nil:
+		return data.SSH.PanePathDir
+	case data.Sandbox != nil:
+		return data.Sandbox.PanePathDir
+	}
+	return ""
+}
+
 // restorePreservedWorkspace provisions the replacement runtime for a row whose
 // archive kept its workspace: adopt it, or — only when the host proved it gone —
 // replace it on the recorded branch.
@@ -282,7 +351,7 @@ func (i *Instance) restorePreservedWorkspaceWith(w *ArchivedWorkspaceData, repro
 	if err != nil {
 		return nil, err
 	}
-	err = reprovision(&AdoptSpec{SessionDir: w.Dir, Branch: i.Branch, OldPID: i.preservedRemotePID(), Transport: transport})
+	err = reprovision(&AdoptSpec{SessionDir: w.Dir, Branch: i.Branch, OldPID: i.preservedRemotePID(), Transport: transport, PanePathDir: i.preservedPanePathDir()})
 	if err == nil {
 		return w, nil
 	}
@@ -385,7 +454,30 @@ func (i *Instance) confirmStoppedBeforeAdopt() error {
 		return nil
 	}
 	if err := i.confirmServerStopped(); err != nil {
-		return fmt.Errorf("session %q: an agent-server af started in its preserved workspace is not confirmed stopped (%v); not starting another beside it — retry once the host is reachable, or kill the session", i.Title, err)
+		if i.sandboxProvisioner() == nil {
+			// The fail-closed-reload shape (#6791): the row's recorded cleanup
+			// handle could not be rebuilt at load, so no transport was ever
+			// recorded — "retry once the host is reachable" cannot happen, and
+			// "kill the session" refuses on the same unreadable handle. Name
+			// the manual way out instead of the dead end.
+			i.mu.RLock()
+			id, title := i.ID, i.Title
+			ws, handle := i.archivedWorkspace, i.failedRuntimeCleanup
+			i.mu.RUnlock()
+			return fmt.Errorf("session %q: its recorded cleanup handle could not be rebuilt, so af cannot prove its preserved workspace's state (%v); not starting a new agent-server beside an unproven one. %s",
+				title, err, cleanupRecordManualWayOut(id, title, ws, handle, false))
+		}
+		// Kill on this shape runs the real teardown, which reaps the preserved
+		// workspace — the session's unpushed work — so the warning precedes the
+		// verb, and the verb says it reaps that workspace rather than reading
+		// as the row-only removal it is on the no-transport shape (#6791/#6940).
+		i.mu.RLock()
+		wsDir := ""
+		if i.archivedWorkspace != nil {
+			wsDir = i.archivedWorkspace.Dir
+		}
+		i.mu.RUnlock()
+		return fmt.Errorf("session %q: an agent-server af started in its preserved workspace is not confirmed stopped (%v); not starting another beside it — retry once the host is reachable, or — since its workspace at %s holds the session's unpushed work (copy it or push its branch on the host first if you want to keep it) — `af sessions kill %q` removes the row and reaps that workspace", i.Title, err, wsDir, i.Title)
 	}
 	i.mu.Lock()
 	i.runtimeCleanupStateUnknown = false
@@ -432,12 +524,8 @@ func (i *Instance) LaunchAdopted(conv *AgentConversationData) error {
 // ("instance not started") even with its agent running. A launch that came up
 // marks it started, exactly as a first-time launch does.
 func (i *Instance) launchAdoptedWith(conv *AgentConversationData, respawn func() error) error {
-	if conv != nil && conv.HasID() {
-		if ConversationResumableHere(i.Program, i.GetWorktreePath(), *conv) {
-			i.SetResumeConversation(*conv)
-		} else {
-			log.InfoLog.Printf("adopted launch: conversation %s is not in this host's %s store; starting a fresh conversation rather than resuming the latest one", conv.ID, conv.Agent)
-		}
+	if conv != nil && conv.HasID() && !i.PinRecordedConversationForLaunch(i.Program, i.GetWorktreePath(), *conv) {
+		log.InfoLog.Printf("adopted launch: conversation %s is not in this host's %s store; starting a fresh conversation rather than resuming the latest one", conv.ID, conv.Agent)
 	}
 	if err := respawn(); err != nil {
 		return err
@@ -476,7 +564,7 @@ func (p *sandboxProvisioner) beginAdoption(w *sandboxWorkspace) error {
 
 // clearStaleAdoptedCallbackSocket removes the previous run's callback socket from
 // the preserved dir. A -R onto an existing socket fails the whole tunnel
-// (ExitOnForwardFailure): the local port would answer the readiness probe and
+// (ExitOnForwardFailure): the local socket would answer the readiness probe and
 // then vanish. The reattach after a daemon restart clears it for the same reason.
 func (p *sandboxProvisioner) clearStaleAdoptedCallbackSocket() {
 	if p.spec.Adopt != nil {
@@ -485,12 +573,14 @@ func (p *sandboxProvisioner) clearStaleAdoptedCallbackSocket() {
 }
 
 // awaitAdoptedServer gates an adopting launch on the agent-server answering
-// through the forward. A listening local port only proves ssh bound it.
-func (p *sandboxProvisioner) awaitAdoptedServer(localAddr, token string) error {
+// through the forward. A listening local socket only proves ssh bound it —
+// the readiness poll that follows is the first credential-bearing request,
+// and the endpoint's peer proof is what stands it up (#7495).
+func (p *sandboxProvisioner) awaitAdoptedServer(endpoint *AgentServerEndpoint) error {
 	if p.spec.Adopt == nil {
 		return nil
 	}
-	if err := waitAdoptedServerReady(localAddr, token, p.spec.Title); err != nil {
+	if err := waitAdoptedServerReady(endpoint, p.spec.Title); err != nil {
 		return p.sandboxErr(err)
 	}
 	return nil
@@ -503,8 +593,8 @@ var adoptReadyTimeout = 20 * time.Second
 // waitAdoptedServerReady polls the agent-server's health through the forward
 // until it answers with the session's token. It is the readiness gate between
 // "the tunnel is up" and the first agent RPC.
-func waitAdoptedServerReady(localAddr, token, title string) error {
-	rc, err := newRemoteAgentClient(AgentServerEndpoint{URL: "http://" + localAddr, Token: token}, title)
+func waitAdoptedServerReady(ep *AgentServerEndpoint, title string) error {
+	rc, err := newRemoteAgentClient(*ep, title)
 	if err != nil {
 		return err
 	}

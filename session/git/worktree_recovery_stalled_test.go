@@ -2,6 +2,7 @@ package git
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -376,4 +377,95 @@ func TestRestoreStalledFenceAfterFailedSettle_DoesNotEraseEvidenceOnPersistShape
 	assert.True(t, snapshot.identity().same(identity))
 	assert.Equal(t, alternate, snapshot.AlternatePath,
 		"the persistence snapshot must carry the alternate so a restart can still arbitrate")
+}
+
+// =============================================================================
+// #8188 — the shared bounded resolver's NON-REAP callers keep master's
+// guess-and-compare semantics: the same answers, the same errors and the same
+// refusals the error-dropping pathutil.ResolveForCompare produced for every
+// input. Only the writer reap reports the unresolved root (#8126, via
+// boundedResolveForCompareReported); folding the walked fallback back into a
+// nil error everywhere else is deliberate — a guessed lexical spelling can
+// never equal another path's resolved one, and every one of those callers
+// already refuses on the answer it actually gets. These tests pin the two
+// measured kills a report-the-error-to-everyone resolver breaks:
+//   - a listed worktree that is NOT the kill's target and whose path cannot
+//     resolve must not block the target's registration lookup;
+//   - a hook journal whose recorded receipt parent resolves only through a
+//     dangling symlink must keep master's conclusive ENOENT, not flip pending.
+// =============================================================================
+
+// An unrelated registered worktree whose path can no longer be resolved — its
+// parent directory replaced by a dangling symlink — sits earlier in git's
+// listing than the kill's target. On master the scan's guessed spelling for
+// that entry matched nothing, the scan went on, and it settled on the target
+// found later in the list. Reporting the resolution error INTO the scan made
+// every archived-session kill return Unknown on every af retry: nothing heals
+// it but fixing the unrelated entry or pruning elsewhere. The guess is the
+// safe answer here because it can only miss, never hit — and a miss is
+// already refusal-shaped for every caller.
+func TestCleanupRegisteredOnly_UnresolvableUnrelatedListingEntryDoesNotBlock(t *testing.T) {
+	sandboxHome(t)
+	repoRoot := createGitRepo(t)
+	runGit(t, repoRoot, "commit", "--allow-empty", "-m", "initial")
+
+	base := testguard.CanonicalTempDir(t)
+	target := filepath.Join(base, "a", "wt")
+	runGit(t, repoRoot, "worktree", "add", "-b", "af-archived", target)
+	stranger := filepath.Join(base, "0", "wt")
+	runGit(t, repoRoot, "worktree", "add", "-b", "af-stranger", stranger)
+
+	// The UNRELATED entry's parent goes dangling AFTER registration: git's
+	// listing keeps naming <b>/0/wt (prunable, and sorted before <b>/a/wt),
+	// but the path no longer resolves — the walk can only fall back past a
+	// component lstat still sees. On the resolver that surfaces this failure
+	// to the scan, CleanupRegisteredOnly refuses here on every retry.
+	require.NoError(t, os.RemoveAll(filepath.Join(base, "0")))
+	require.NoError(t, os.Symlink(filepath.Join(base, "gone"), filepath.Join(base, "0")))
+
+	gw := &GitWorktree{
+		repoPath:          repoRoot,
+		worktreePath:      target,
+		branchName:        "af-archived",
+		branchCreatedByUs: true,
+	}
+
+	state, err := gw.CleanupRegisteredOnly()
+
+	require.NoError(t, err,
+		"an unrelated listing entry that cannot resolve must not block the target's kill")
+	assert.Equal(t, CleanupSettled, state,
+		"the archived-session kill settles exactly as it did when the entry's spelling was a guess")
+	assert.NoDirExists(t, target, "the target's directory is removed")
+	assert.False(t, refExists(t, repoRoot, "af-archived"),
+		"the target's branch is deleted with it")
+}
+
+// The journal's recorded receipt parent is the realpath pinned at publish;
+// when a component of it later becomes a dangling symlink the kernel's own
+// lookup of that recorded spelling answers ENOENT — conclusive, the journal
+// is gone — and master's guessed resolution kept that verdict by lstat-ing
+// the lexical spelling. Reporting the resolution error instead flips the
+// journal to pending: retireHookProgress fails, the prune collect aborts,
+// and every kill returns Unknown through cancelAndWaitHooks.
+func TestHookReceiptDirectory_DanglingRecordedParentStaysConclusive(t *testing.T) {
+	base := testguard.CanonicalTempDir(t)
+	currentParent := filepath.Join(base, "cur", "logs", "hooks")
+	require.NoError(t, os.MkdirAll(currentParent, 0o755))
+	journalPath := filepath.Join(currentParent, "progress-test.json")
+
+	// The recorded parent resolves only through a dangling symlink: <b>/old
+	// is a link to a vanished AF home, so <b>/old/logs/hooks/entries-abc
+	// cannot be resolved — and cannot exist under any spelling.
+	require.NoError(t, os.Symlink(filepath.Join(base, "gone"), filepath.Join(base, "old")))
+	recorded := filepath.Join(base, "old", "logs", "hooks", "entries-abc")
+
+	dir, err := hookReceiptDirectory(journalPath, recorded)
+
+	assert.Empty(t, dir)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, os.ErrNotExist),
+		"the kernel's ENOENT on the recorded spelling stays conclusive, got %v", err)
+	assert.True(t, noResumableHookProgress(err),
+		"the conclusive ENOENT classifies as no-resumable, got %v", err)
 }

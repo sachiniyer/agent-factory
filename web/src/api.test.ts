@@ -315,6 +315,31 @@ test("resumeFromLimit posts the stable id, so a duplicate title cannot misroute 
   assert.equal(cap.body.repo_id, "", "an all-repos web client scopes by id, not repo");
 });
 
+test("resumeFromLimit resolves the queue note for a committed handoff transfer", async () => {
+  // A startup-unknown handoff at its limit: the daemon transfers the mission
+  // into the stored prompt (the scheduled limit retry owns it), restarts
+  // nothing, and answers ok:true with a queue reason. The click must surface
+  // that note, not read the committed transfer as a failure (#6928 review MED).
+  (globalThis as { fetch: unknown }).fetch = async (): Promise<Response> =>
+    ({
+      ok: true,
+      status: 200,
+      statusText: "OK",
+      json: async () => ({
+        data: {
+          ok: true,
+          reason: "the pending mission was queued — resume the session (the c key, or 'af sessions retry-limit') to send it; automatic retry is off",
+        },
+        error: null,
+      }),
+    }) as unknown as Response;
+
+  assert.equal(
+    await resumeFromLimit("id-repoB", "feature", "tok"),
+    "the pending mission was queued — resume the session (the c key, or 'af sessions retry-limit') to send it; automatic retry is off",
+  );
+});
+
 test("resumeFromLimit rejects the daemon's no-op outcome", async () => {
   (globalThis as { fetch: unknown }).fetch = async (): Promise<Response> =>
     ({
@@ -372,7 +397,7 @@ test("resumeFromLimit surfaces a not-performed resume's committed rebuild warnin
         ok: false,
         reason: "the session changed or another operation owns its retry",
         code: "mutation_committed",
-        warning: "re-spawn for \"feature\" failed after recovery rebuilt its worktree",
+        warning: "re-spawn for \"feature\" failed: the worktree at /repo/feature was rebuilt before the failure; the rebuilt state is recorded — retry the resume",
       },
       error: null,
     }),
@@ -385,7 +410,7 @@ test("resumeFromLimit surfaces a not-performed resume's committed rebuild warnin
   assert.ok(err instanceof ApiError, "a committed mutation must surface as ApiError, not a plain Error");
   assert.equal(err.status, 200);
   assert.equal(err.code, "mutation_committed");
-  assert.match(err.message, /rebuilt its worktree/);
+  assert.match(err.message, /was rebuilt before the failure/);
   assert.doesNotMatch(err.message, /another operation owns/);
   assert.equal(isMutationCommittedError(err), true);
 });

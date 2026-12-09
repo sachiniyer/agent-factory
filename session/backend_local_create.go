@@ -14,12 +14,22 @@ func (b *LocalBackend) prepareCreateLaunch(i *Instance) (CreateLaunchPlan, error
 		return CreateLaunchPlan{}, fmt.Errorf("cannot prepare session %q: local provisioning produced no launch directory", i.Title)
 	}
 
-	resolution := resolveLaunchProgramForInstance(i)
+	resolution, err := resolveLaunchProgramForInstance(i)
+	if err != nil {
+		return CreateLaunchPlan{}, fmt.Errorf("cannot create session %q: %w", i.Title, err)
+	}
+	env, err := launchEnvFor(i, i.GetWorktreePath())
+	if err != nil {
+		return CreateLaunchPlan{}, fmt.Errorf("cannot create session %q: %w", i.Title, err)
+	}
 	resolved := resolution.command
-	program, conversation := planCreateConversation(i, resolved)
-	program = injectSystemPromptWithEnv(program, resolveSkillTarget(i, program), i.guidanceCaps(), launchEnvFor(i, i.GetWorktreePath()))
+	program, conversation, startedOnCarried := planCreateConversation(i, resolved, i.ID)
+	program = injectSystemPromptWithEnv(program, resolveSkillTarget(i, program), i.guidanceCaps(), env)
 	proof := accountLaunchProof(resolved, program, resolution.trustBase, nil, "")
-	if account := strings.TrimSpace(i.Account); account != "" {
+	i.mu.RLock()
+	account := strings.TrimSpace(i.Account)
+	i.mu.RUnlock()
+	if account != "" {
 		accountAgent := sessionenv.AgentForCommand(i.AgentProgram())
 		if err := refuseAccountAgentDrift(account, accountAgent, program); err != nil {
 			return CreateLaunchPlan{}, fmt.Errorf("cannot create account-scoped session: %w", err)
@@ -35,11 +45,12 @@ func (b *LocalBackend) prepareCreateLaunch(i *Instance) (CreateLaunchPlan, error
 		}
 	}
 	plan := CreateLaunchPlan{
-		program:      program,
-		baseProgram:  resolved,
-		accountProof: proof,
-		workDir:      workDir,
-		conversation: conversation,
+		program:          program,
+		baseProgram:      resolved,
+		accountProof:     proof,
+		workDir:          workDir,
+		conversation:     conversation,
+		startedOnCarried: startedOnCarried,
 	}
 
 	// Key capture off the executable the pane will actually run, never the
@@ -63,7 +74,11 @@ func (b *LocalBackend) prepareCreateLaunch(i *Instance) (CreateLaunchPlan, error
 	if actualAgent != tmux.ProgramCodex && launch.Agent != tmux.ProgramCodex {
 		return plan, nil
 	}
-	codexHome, err := tmux.CodexHomeFromCommand(program, workDir)
+	// The pane's CODEX_HOME arrives through the session environment for an
+	// account-scoped launch — the command text never names it — so the store
+	// this capture must watch is resolved the way the session sees it, not
+	// the way the bare command models it (#6769).
+	codexHome, err := i.codexHomeForLaunch(program, workDir)
 	if err != nil {
 		return CreateLaunchPlan{}, fmt.Errorf(
 			"cannot prepare Codex conversation capture for session %q: %w; use literal CODEX_HOME/HOME values and supported env options",

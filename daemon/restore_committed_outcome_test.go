@@ -10,23 +10,24 @@ import (
 	sessiongit "github.com/sachiniyer/agent-factory/session/git"
 )
 
-// TestRestoreSession_RecoverFailsAfterRebuild_ReportsCommittedWithPath is
-// #3236: a manual Lost/Dead restore whose Recover rebuilt the missing worktree
-// (and possibly recreated its branch) before failing has already mutated — and
-// persisted — durable workspace state. The failure arm persists that state on
-// purpose, so returning a raw error and an empty worktree_path tells the caller
-// failed-nothing-committed about a mutation that landed. The session layer
-// marks post-rebuild failures with RecoverRebuiltWorkspaceError; the daemon
-// must classify that as a committed mutation and preserve the real path.
-func TestRestoreSession_RecoverFailsAfterRebuild_ReportsCommittedWithPath(t *testing.T) {
+// TestRestoreSession_RecoverFailsAfterRebuild_FailsNamingTheRebuild is #3236
+// as #8073 R1 refines it. A manual Lost/Dead restore whose Recover rebuilt the
+// missing worktree (and possibly recreated its branch) before failing has
+// already mutated, and persisted, durable workspace state. The failure must
+// say so: a bare error would read as failed-nothing-committed about a mutation
+// that landed. But the session is NOT restored, so the commit annotates a
+// FAILURE. A committed marker is what both transports turn into ok:true and
+// the CLI into exit 0, so the error carries none, and it reports no restored
+// path. The rebuilt path, the retry and the cause are in its text.
+func TestRestoreSession_RecoverFailsAfterRebuild_FailsNamingTheRebuild(t *testing.T) {
 	manager, repoID, repoPath := newStatusTestManager(t)
 	backend := &recoverFakeBackend{FakeBackend: session.NewFakeBackend()}
 	backend.failWith = &session.RecoverRebuiltWorkspaceError{
 		Err: errors.New("recover: failed to re-spawn session \"manual\": tmux spawn failed after rebuild"),
 	}
 	inst := registerStarted(t, manager, repoID, repoPath, "manual", backend, true, session.Lost)
-	// registerStarted seeds no worktree; the committed arm's contract is that the
-	// REBUILT path is preserved, so the fixture must have one to preserve.
+	// registerStarted seeds no worktree; the failure must name the REBUILT
+	// path, so the fixture must have one.
 	gw, gwErr := sessiongit.NewGitWorktreeFromStorage(
 		repoPath, filepath.Join(filepath.Dir(repoPath), "wt-manual"), "manual", "af/manual", "", false, true)
 	if gwErr != nil {
@@ -38,17 +39,26 @@ func TestRestoreSession_RecoverFailsAfterRebuild_ReportsCommittedWithPath(t *tes
 	if err == nil {
 		t.Fatal("RestoreSession must surface the failed recovery")
 	}
-	if !isMutationCommitted(err) {
-		t.Fatalf("RestoreSession error = %T %v, want a committed-mutation marker: the rebuilt worktree state is already persisted", err, err)
+	if isMutationCommitted(err) {
+		t.Fatalf("RestoreSession error = %T %v, want a failure: the session is still Lost, and a committed marker reports ok:true", err, err)
 	}
-	if want := inst.GetWorktreePath(); worktreePath != want || want == "" {
-		t.Fatalf("RestoreSession worktree path = %q, want the rebuilt path %q preserved on the committed arm", worktreePath, want)
+	if worktreePath != "" {
+		t.Fatalf("RestoreSession worktree path = %q, want empty: nothing was restored", worktreePath)
+	}
+	if want := inst.GetWorktreePath(); want == "" || !strings.Contains(err.Error(), want) {
+		t.Fatalf("the failure must name the rebuilt worktree %q that landed: %v", want, err)
+	}
+	if !strings.Contains(err.Error(), "was rebuilt") {
+		t.Fatalf("the failure must say the worktree was rebuilt: %v", err)
 	}
 	if !strings.Contains(err.Error(), "retry the restore") {
 		t.Fatalf("the error must tell the caller the restore itself still needs a retry: %v", err)
 	}
 	if !strings.Contains(err.Error(), "tmux spawn failed after rebuild") {
 		t.Fatalf("the underlying recover failure must be preserved: %v", err)
+	}
+	if got := inst.GetLiveness(); got != session.LiveLost {
+		t.Fatalf("liveness = %v, want LiveLost: the recovery did not land", got)
 	}
 }
 

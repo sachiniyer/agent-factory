@@ -65,52 +65,6 @@ test("docs tab: af proposal start opens a Docs pane whose edits save to disk", a
   await expect(panes.nth(1).locator(".af-docs")).toBeVisible();
 });
 
-// Proposal mode, step 3: the tab has no Auto / Manual switch, but a session set to
-// manual from the CLI holds edits until Send now delivers them to the agent.
-test("docs tab: Manual mode holds edits until Send now delivers them to the agent", async ({ page, request }) => {
-  const afBin = process.env.AF_BIN;
-  const mockRepo = process.env.AF_MOCK_REPO;
-  test.skip(!afBin || !mockRepo, "AF_BIN/AF_MOCK_REPO are set only by web-selftest-entry.sh");
-  const af = (...args: string[]): string =>
-    execFileSync(afBin as string, args, { stdio: ["ignore", "pipe", "pipe"], encoding: "utf8" });
-
-  const title = "docs-push-probe";
-  const slug = "docs-push-plan";
-  af("sessions", "create", "--repo", mockRepo as string, "--name", title, "--program", "claude");
-  const started = JSON.parse(af("proposal", "start", slug, "--repo", mockRepo as string, "--session", title,
-    "--docs", "goals")) as { tab?: string; tab_error?: string };
-  expect(started.tab_error ?? "", "start must create the Docs tab").toBe("");
-  af("proposal", "push-mode", "manual", "--repo", mockRepo as string, "--session", title);
-
-  const envelope = await (await request.post("/v1/Snapshot", { data: { repo_id: "" } })).json();
-  const session = envelope.data.instances.find((s: { title: string }) => s.title === title);
-  expect(session).toBeTruthy();
-
-  await page.goto(`/#/session/${session.id}`);
-  await expect(page.locator(".af-pane"), "a session opened with a Docs tab shows it split").toHaveCount(2);
-  const pane = page.locator(`.af-docs[data-proposal="${slug}"]`);
-  await expect(pane.locator(".cm-content")).toBeVisible();
-  await expect(pane.locator(".af-docs-status")).toBeHidden();
-
-  const push = pane.locator(".af-docs-push");
-  await expect(push.getByRole("button", { name: "Auto", exact: true })).toHaveCount(0);
-  await expect(push.getByRole("button", { name: "Manual", exact: true })).toHaveCount(0);
-  const sendNow = push.locator(".af-docs-chip-action");
-  await expect(sendNow).toHaveText("Send now");
-  await expect(sendNow).toBeDisabled();
-
-  const marker = `Pushed from the browser ${Date.now()}`;
-  await pane.locator(".cm-content").click();
-  await page.keyboard.press("Control+End");
-  await page.keyboard.type(`\n\n${marker}\n`);
-  await expect(pane.locator(".af-docs-status")).toBeHidden({ timeout: 15_000 });
-  await expect(sendNow, "a manual-mode save must not send by itself").toBeEnabled({ timeout: 15_000 });
-
-  await sendNow.click();
-  await expect.poll(() => af("sessions", "preview", title, "--repo", mockRepo as string, "--full", "--plain"),
-    { timeout: 30_000 }).toContain(`Proposal ${slug}: the user edited goals.md.`);
-  await expect(sendNow).toBeDisabled({ timeout: 15_000 });
-});
 
 // Right-click on a doc tab deletes the doc at once; the file leaves the
 // proposal and the strip moves to the next doc.
@@ -214,6 +168,9 @@ test("docs tab: switching docs mid-edit keeps what was typed", async ({ page, re
   await page.goto(`/#/session/${session.id}`);
   const pane = page.locator(`.af-docs[data-proposal="${slug}"]`);
   await expect(pane.locator(".cm-content")).toBeVisible();
+  await expect(pane.locator(".af-docs-tab")).toHaveText(["goals", "api"]);
+  // The editor shows before its doc has loaded, and takes no keystrokes until then (#7256).
+  await expect(pane.locator(".cm-content"), "goals has loaded").not.toHaveAttribute("aria-readonly", "true");
 
   const marker = `typed just before switching ${Date.now()}`;
   await pane.locator(".cm-content").click();
@@ -225,6 +182,70 @@ test("docs tab: switching docs mid-edit keeps what was typed", async ({ page, re
   await pane.locator(".af-docs-tab", { hasText: "goals" }).click();
   await expect(pane.locator(".cm-content")).toContainText(marker);
   await expect.poll(() => readFileSync(join(started.path, "goals.md"), "utf8")).toContain(marker);
+});
+
+// A click into the editor while its doc is still loading keeps the keyboard in the editor (#7256).
+// The keys must not reach the app's rail shortcuts: t opens a terminal tab, w closes one, 1-9 switch
+// tabs (1 leaves the proposal view), j/k switch sessions, and Enter attaches the agent terminal.
+// The loading editor takes no keystrokes, and once the doc arrives it takes the typing.
+test("docs tab: keys typed while a doc loads stay in its editor", async ({ page, request }) => {
+  const afBin = process.env.AF_BIN;
+  const mockRepo = process.env.AF_MOCK_REPO;
+  test.skip(!afBin || !mockRepo, "AF_BIN/AF_MOCK_REPO are set only by web-selftest-entry.sh");
+  const af = (...args: string[]): string =>
+    execFileSync(afBin as string, args, { stdio: ["ignore", "pipe", "pipe"], encoding: "utf8" });
+
+  const title = "docs-loading-keys-probe";
+  const slug = "docs-loading-keys-plan";
+  af("sessions", "create", "--repo", mockRepo as string, "--name", title, "--program", "claude");
+  const started = JSON.parse(af("proposal", "start", slug, "--repo", mockRepo as string, "--session", title,
+    "--docs", "goals,api")) as { path: string; tab_error?: string };
+  expect(started.tab_error ?? "", "start must create the Docs tab").toBe("");
+  const envelope = await (await request.post("/v1/Snapshot", { data: { repo_id: "" } })).json();
+  const session = envelope.data.instances.find((s: { title: string }) => s.title === title);
+  expect(session).toBeTruthy();
+
+  // The goals read is held, so the editor is on screen and the doc is still loading.
+  let release: () => void = () => {};
+  const held = new Promise<void>((resolve) => (release = resolve));
+  await page.route("**/v1/ReadProposalDoc", async (route) => {
+    if ((route.request().postDataJSON() as { doc?: string }).doc === "goals") await held;
+    await route.continue();
+  });
+  const tabCalls: string[] = [];
+  page.on("request", (r) => {
+    if (/\/v1\/(CreateTab|CloseTab)$/.test(new URL(r.url()).pathname)) tabCalls.push(r.url());
+  });
+
+  await page.goto(`/#/session/${session.id}`);
+  const pane = page.locator(`.af-docs[data-proposal="${slug}"]`);
+  const editor = pane.locator(".cm-content");
+  await expect(editor).toBeVisible();
+  await expect(pane.locator(".af-docs-tab")).toHaveText(["goals", "api"]);
+  await expect(editor, "the doc is still loading").toHaveAttribute("aria-readonly", "true");
+
+  const early = `typed just before the doc loaded 1${Date.now()}`;
+  await editor.click();
+  await page.keyboard.type(`\n\n${early}\n`);
+  await expect(editor, "the loading editor keeps the keyboard").toBeFocused();
+  await expect(page.locator(".af-pane"), "the proposal view stays split").toHaveCount(2);
+  await expect(pane.locator(".af-docs-tab"), "every doc stays listed").toHaveText(["goals", "api"]);
+  expect(new URL(page.url()).hash, "no key switched the session").toBe(`#/session/${session.id}`);
+
+  release();
+  await expect(editor, "the doc has loaded").not.toHaveAttribute("aria-readonly", "true");
+  await expect(editor, "the clicked editor still has the keyboard").toBeFocused();
+  await expect(editor, "a loading editor takes no keystrokes").not.toContainText(early);
+  const marker = `typed once the doc loaded ${Date.now()}`;
+  await page.keyboard.press("Control+End");
+  await page.keyboard.type(`\n\n${marker}\n`);
+  await pane.locator(".af-docs-tab", { hasText: "api" }).click();
+  await expect(pane.locator('.af-docs-tab[aria-selected="true"]')).toHaveText("api");
+  await pane.locator(".af-docs-tab", { hasText: "goals" }).click();
+  await expect(editor).toContainText(marker);
+  await expect.poll(() => readFileSync(join(started.path, "goals.md"), "utf8")).toContain(marker);
+  expect(readFileSync(join(started.path, "goals.md"), "utf8")).not.toContain(early);
+  expect(tabCalls, "no key opened or closed a session tab").toEqual([]);
 });
 
 // A Proposal tab that arrives while the user is typing in the Agent terminal adds the split, which
@@ -297,4 +318,151 @@ test("docs tab: several Proposal shortcuts keep the app menu on screen at phone 
   // Every shortcut stays reachable: the strip scrolls, it does not clip them.
   await shortcuts.last().scrollIntoViewIfNeeded();
   await expect(shortcuts.last()).toBeVisible();
+});
+
+// iOS Safari fires no `contextmenu` on a touch long-press, so the doc-strip tab
+// opens its Delete menu from the pointerdown's own 500 ms timer; on lift WebKit
+// synthesizes a compatibility `mousedown` + `click` targeting the pressed tab
+// (implicit pointer capture), which — without the one-shot suppression in
+// `web/src/docs_pane.ts` — close the just-opened menu (the document-capture
+// mousedown closer) and open the doc (the tab's unconditional click handler),
+// so on a touch Apple device Delete is unreachable.
+//
+// This is the touch path the bug report traces on iOS Safari. Because
+// Playwright's Chromium long-press consumes the gesture with `contextmenu` +
+// `pointercancel` (the Android Chrome path), this test starts the production
+// timer with a JS-dispatched `pointerdown` (so it does not go through
+// Chromium's gesture recognizer and fires no `contextmenu`), then synthesizes
+// the lift's compat mouse events + `click` itself — exactly the recorded WebKit
+// sequence at the finger lift. It asserts the menu stays open and the
+// long-pressed doc does NOT switch, then taps Delete and checks the doc leaves.
+test("docs tab: a touch long-press keeps the Delete menu open through the lift's synthesized click", async ({ page, request }) => {
+  const afBin = process.env.AF_BIN;
+  const mockRepo = process.env.AF_MOCK_REPO;
+  test.skip(!afBin || !mockRepo, "AF_BIN/AF_MOCK_REPO are set only by web-selftest-entry.sh");
+  const af = (...args: string[]): string =>
+    execFileSync(afBin as string, args, { stdio: ["ignore", "pipe", "pipe"], encoding: "utf8" });
+
+  const title = "docs-touch-long-press-probe";
+  const slug = "docs-touch-long-press-plan";
+  af("sessions", "create", "--repo", mockRepo as string, "--name", title, "--program", "claude");
+  const started = JSON.parse(af("proposal", "start", slug, "--repo", mockRepo as string, "--session", title,
+    "--docs", "goals,api")) as { path: string; tab_error?: string };
+  expect(started.tab_error ?? "", "start must create the Docs tab").toBe("");
+
+  const envelope = await (await request.post("/v1/Snapshot", { data: { repo_id: "" } })).json();
+  const session = envelope.data.instances.find((s: { title: string }) => s.title === title);
+  expect(session).toBeTruthy();
+  await page.goto(`/#/session/${session.id}`);
+  const pane = page.locator(`.af-docs[data-proposal="${slug}"]`);
+  await expect(pane.locator(".cm-content")).toBeVisible();
+  await expect(pane.locator(".af-docs-tab")).toHaveText(["goals", "api"]);
+  const goalsTab = pane.locator(".af-docs-tab", { hasText: "goals" });
+  const apiTab = pane.locator(".af-docs-tab", { hasText: "api" });
+  await expect(goalsTab).toHaveAttribute("aria-selected", "true");
+  const menu = pane.locator(".af-docs-docmenu");
+  await expect(menu).toBeHidden();
+
+  // (1) Touch `pointerdown` on the api tab — the doc NOT already open — starts
+  // the production 500 ms timer (TAB_PRESS_LIMITS.holdMs in web/src/tabtouch.ts).
+  // JS-dispatched so Chromium's long-press gesture recognizer never sees it,
+  // mirroring iOS Safari, which fires no `contextmenu` to mask the bug.
+  const point = await apiTab.evaluate((el: HTMLElement) => {
+    const r = el.getBoundingClientRect();
+    return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+  });
+  await apiTab.evaluate((el: HTMLElement, p) => {
+    el.dispatchEvent(new PointerEvent("pointerdown", {
+      bubbles: true, cancelable: true,
+      pointerId: 7, pointerType: "touch", isPrimary: true,
+      clientX: p.x, clientY: p.y,
+    }));
+  }, point);
+
+  // (2) The production timer fires and opens the doc menu WITHOUT switching
+  // the doc (`openDocMenu` does not call `openDoc`).
+  await expect(menu, "the long-press timer must open the doc menu").toBeVisible({ timeout: 2_000 });
+  await expect(menu.getByRole("menuitem", { name: "Delete" })).toBeVisible();
+  await expect(apiTab, "long-pressing must not open the doc").not.toHaveAttribute("aria-selected", "true");
+  await expect(goalsTab).toHaveAttribute("aria-selected", "true");
+
+  // (3) The lift. iOS Safari synthesizes compat `mousedown`/`mouseup`/`click`
+  // targeting the pressed tab; without the one-shot suppression the
+  // document-capture mousedown closer (`onDocMouseDown`) closes the menu and
+  // the tab's `click` handler runs `openDoc(api)`.
+  await apiTab.evaluate((el: HTMLElement, p) => {
+    const base = { bubbles: true, cancelable: true, clientX: p.x, clientY: p.y, button: 0 };
+    el.dispatchEvent(new PointerEvent("pointerup", {
+      ...base, pointerId: 7, pointerType: "touch", isPrimary: true,
+    }));
+    el.dispatchEvent(new MouseEvent("mousedown", base));
+    el.dispatchEvent(new MouseEvent("mouseup", base));
+    el.dispatchEvent(new MouseEvent("click", base));
+  }, point);
+
+  // (4) THE bug assertion: the menu stays open through both synthesized events
+  // and the long-pressed doc does not switch/open.
+  await expect(menu, "the synthesized mousedown must not close the doc menu").toBeVisible();
+  await expect(goalsTab, "the synthesized click must not open the long-pressed doc").toHaveAttribute("aria-selected", "true");
+  await expect(apiTab).not.toHaveAttribute("aria-selected", "true");
+
+  // (5) With the menu still open, Delete is reachable: a real click on the
+  // menuitem removes the doc and the file leaves the proposal.
+  await menu.getByRole("menuitem", { name: "Delete" }).click();
+  await expect(menu).toBeHidden();
+  await expect(pane.locator(".af-docs-tab")).toHaveText(["goals"]);
+  await expect(pane.locator('.af-docs-tab[aria-selected="true"]')).toHaveText("goals");
+  await expect.poll(() => existsSync(join(started.path, "api.md"))).toBe(false);
+  expect(existsSync(join(started.path, "goals.md"))).toBe(true);
+});
+
+// Regression guard: after the touch long-press fix, a real click on a tab (no
+// long-press in the picture) still opens the doc — the one-shot flag must not
+// linger and swallow the next ordinary click.
+test("docs tab: an ordinary click still opens a doc after the long-press fix", async ({ page, request }) => {
+  const afBin = process.env.AF_BIN;
+  const mockRepo = process.env.AF_MOCK_REPO;
+  test.skip(!afBin || !mockRepo, "AF_BIN/AF_MOCK_REPO are set only by web-selftest-entry.sh");
+  const af = (...args: string[]): string =>
+    execFileSync(afBin as string, args, { stdio: ["ignore", "pipe", "pipe"], encoding: "utf8" });
+
+  const title = "docs-touch-after-long-press-probe";
+  const slug = "docs-touch-after-long-press-plan";
+  af("sessions", "create", "--repo", mockRepo as string, "--name", title, "--program", "claude");
+  af("proposal", "start", slug, "--repo", mockRepo as string, "--session", title, "--docs", "goals,api");
+
+  const envelope = await (await request.post("/v1/Snapshot", { data: { repo_id: "" } })).json();
+  const session = envelope.data.instances.find((s: { title: string }) => s.title === title);
+  expect(session).toBeTruthy();
+  await page.goto(`/#/session/${session.id}`);
+  const pane = page.locator(`.af-docs[data-proposal="${slug}"]`);
+  await expect(pane.locator(".cm-content")).toBeVisible();
+  await expect(pane.locator(".af-docs-tab")).toHaveText(["goals", "api"]);
+  const goalsTab = pane.locator(".af-docs-tab", { hasText: "goals" });
+  const apiTab = pane.locator(".af-docs-tab", { hasText: "api" });
+  await expect(goalsTab).toHaveAttribute("aria-selected", "true");
+  const menu = pane.locator(".af-docs-docmenu");
+
+  // Open the menu via the touch long-press timer, then Escape to close it: the
+  // one-shot flag would be armed and consumed by the next click only if it
+  // lingered past the menu's dismissal.
+  const point = await apiTab.evaluate((el: HTMLElement) => {
+    const r = el.getBoundingClientRect();
+    return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+  });
+  await apiTab.evaluate((el: HTMLElement, p) => {
+    el.dispatchEvent(new PointerEvent("pointerdown", {
+      bubbles: true, cancelable: true,
+      pointerId: 7, pointerType: "touch", isPrimary: true,
+      clientX: p.x, clientY: p.y,
+    }));
+  }, point);
+  await expect(menu).toBeVisible({ timeout: 2_000 });
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeHidden();
+  // The one-shot must be cleared (closeDocMenu clears it), so a real click now
+  // opens the doc — no suppressed-by-stale-flag regression.
+  await apiTab.click();
+  await expect(apiTab, "an ordinary click after a long-press menu dismissal must open the doc").toHaveAttribute("aria-selected", "true");
+  await expect(goalsTab).not.toHaveAttribute("aria-selected", "true");
 });

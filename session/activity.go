@@ -76,6 +76,7 @@ func ClassifyActivity(data InstanceData) (Activity, string) {
 	data = data.RestoreRebuildTeardownRollbackFence()
 	data = data.RestoreHandoffRollbackFence()
 	data = data.RestoreAccountSwapRollbackFence()
+	data = data.RestoreOffBoxSwapInFlightRollbackFence()
 	data = data.restoreMissingHandoffMissionEvidence()
 	data = data.restoreMissingAccountSwapMissionEvidence()
 	// A committed kill is terminal even while its teardown or an older operation
@@ -91,6 +92,14 @@ func ClassifyActivity(data InstanceData) (Activity, string) {
 	// to fence an older binary; RestoreAccountSwapRollbackFence above removes that
 	// compatibility value before this current-reader decision.
 	if data.PendingAccountSwap != nil {
+		return ActivityPending, ""
+	}
+	// An in-flight off-box swap holds the slot too (#7793): its request may
+	// still commit on the host, so the row is settling — never idle — until a
+	// definite verdict clears the record. The record is checked on its own,
+	// ahead of the startup-unknown arm it also forces: a settling row reports
+	// pending, not the terminal verdict an unrelated startup-unknown row gets.
+	if data.OffBoxSwapInFlight != nil {
 		return ActivityPending, ""
 	}
 	// A failed create whose runtime identity could not be confirmed is a settled
@@ -197,6 +206,13 @@ type LifecycleView struct {
 	// and task still have to land. Only the limit-resume action may consume it;
 	// competing archive/handoff/restore actions must leave that obligation intact.
 	PendingAccountSwap bool
+	// PendingAccountSwapFrom and PendingAccountSwapTo are the committed swap's
+	// endpoints, so a refusal can name the retry that discharges it —
+	// `af sessions handoff <title> --account <to>` — rather than pointing at an
+	// unnamed transaction (#6773). Both are empty when no swap is pending; From
+	// is also empty for the ambient identity.
+	PendingAccountSwapFrom string
+	PendingAccountSwapTo   string
 	// PendingHandoffMission is an agent handoff whose takeover brief has not been
 	// confirmed delivered. The swap itself is complete — its fence settles on the
 	// incoming runtime's liveness (#4429) — so this obligation, not the op axis,
@@ -210,6 +226,14 @@ type LifecycleView struct {
 	// runtime together with the genuinely stale names (#5371 review). The retry
 	// owners (recover/restore/limit-resume) are exempt by construction.
 	RebuildTeardownPending bool
+	// OffBoxSwapInFlight is whether the row carries a durable in-flight
+	// off-box account-swap record (#7793): the request may still commit on
+	// the host, so the view must answer pending — never a slot-releasing
+	// verdict — until the record's own definite verdict clears it. Carried
+	// explicitly rather than read off StartupStateUnknown, which the record
+	// also forces up: a settling swap row and a terminal startup-unknown row
+	// share that flag and decide differently.
+	OffBoxSwapInFlight bool
 	// HandoffDeliveryStatus is the verdict on PendingHandoffMission's delivery, so
 	// Activity() can mirror LoadedActivity's verdict-aware gate. A known ambiguous
 	// verdict (PromptCouldNotConfirm/PromptSentUnverified) deliberately loads WITHOUT
@@ -226,10 +250,9 @@ type LifecycleView struct {
 	// TaskRunActive is whether this session's task run is still in flight — the one
 	// fact the concurrency cap counts. See Instance.taskRunActive.
 	TaskRunActive bool
-	// BacklogItem and BacklogRunActive describe an item session; see
-	// Instance.backlogRunActive.
-	BacklogItem      int
-	BacklogRunActive bool
+	// BacklogItem is the removed Backlog feature's item id on a session record
+	// (#6662); kept so old records still project. Nothing reads it.
+	BacklogItem int
 	// Recoverable is the backend's Recover capability: whether a lost session can
 	// be revived in place at all.
 	Recoverable bool
@@ -258,7 +281,7 @@ func (i *Instance) LifecycleView() LifecycleView {
 // state mutation under the same critical section, so validation and mutation
 // cannot observe different lifecycle states.
 func (i *Instance) lifecycleViewLocked() LifecycleView {
-	return LifecycleView{
+	view := LifecycleView{
 		Title:                  i.Title,
 		TaskID:                 i.TaskID,
 		Liveness:               i.liveness,
@@ -272,6 +295,7 @@ func (i *Instance) lifecycleViewLocked() LifecycleView {
 		RebuildTeardownPending: i.rebuildTeardownPending,
 		HandoffDeliveryStatus:  i.handoffDeliveryStatus,
 		StartupStateUnknown:    i.startupStateUnknown,
+		OffBoxSwapInFlight:     i.offBoxSwapInFlight != nil,
 		// The already-locked variant, NOT Capabilities(): the backend is mutable
 		// (a restore rebinds it in bindProvisionResult), so Capabilities() now
 		// takes i.mu.RLock itself — and calling it while this snapshot holds the
@@ -283,8 +307,12 @@ func (i *Instance) lifecycleViewLocked() LifecycleView {
 		RestoreWaitingOnEnvironment: i.lostRestoreWait.valid(),
 		TaskRunActive:               i.taskRunActive,
 		BacklogItem:                 i.BacklogItem,
-		BacklogRunActive:            i.backlogRunActive,
 	}
+	if i.pendingAccountSwap != nil {
+		view.PendingAccountSwapFrom = i.pendingAccountSwap.From
+		view.PendingAccountSwapTo = i.pendingAccountSwap.To
+	}
+	return view
 }
 
 // Activity classifies a snapshot through the same state machine ClassifyActivity
@@ -300,6 +328,9 @@ func (v LifecycleView) Activity() Activity {
 		InFlightOp:          v.InFlightOp,
 		UserKilled:          v.UserKilled,
 		StartupStateUnknown: v.StartupStateUnknown,
+	}
+	if v.OffBoxSwapInFlight {
+		data.OffBoxSwapInFlight = &InFlightOffBoxSwapData{}
 	}
 	if v.PendingAccountSwap {
 		data.PendingAccountSwap = &AccountSwapData{}
@@ -438,6 +469,7 @@ func LoadedActivity(data InstanceData) (Activity, string) {
 	data = data.RestoreRebuildTeardownRollbackFence()
 	data = data.RestoreHandoffRollbackFence()
 	data = data.RestoreAccountSwapRollbackFence()
+	data = data.RestoreOffBoxSwapInFlightRollbackFence()
 	data = data.restoreMissingHandoffMissionEvidence()
 	data = data.restoreMissingAccountSwapMissionEvidence()
 	op := inFlightOpFromData(data)
@@ -453,6 +485,11 @@ func LoadedActivity(data InstanceData) (Activity, string) {
 		UserKilled:          data.UserKilled,
 		StartupStateUnknown: data.StartupStateUnknown,
 	}
+	// The in-flight swap record must reach the classifier (#7793): without it
+	// the projected startup fence below reads as an ordinary startup-unknown
+	// row and the inert sandbox rewrite turns the row terminal — releasing a
+	// task slot while the swap may still commit on the host.
+	effective.OffBoxSwapInFlight = data.OffBoxSwapInFlight
 	if data.PendingAccountSwap != nil {
 		effective.PendingAccountSwap = &AccountSwapData{}
 	}
@@ -477,6 +514,7 @@ func LoadedActivity(data InstanceData) (Activity, string) {
 	}
 	if isSandboxBackendType(data.BackendType) &&
 		!data.StartupStateUnknown && data.PendingAccountSwap == nil &&
+		data.OffBoxSwapInFlight == nil &&
 		effective.Liveness != LiveArchived && livenessIsKnown(effective.Liveness) {
 		effective.Liveness = LiveLost
 	}

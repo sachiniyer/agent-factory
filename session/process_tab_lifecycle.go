@@ -66,32 +66,50 @@ func restoreProcessTab(i *Instance, tab *Tab, worktreePath string) {
 	// tmux holds the pane when the command exits and pane_dead records it.
 	tab.tmux.ApplyRemainOnExit()
 	if tab.Exit == nil {
-		stampProcessTabExit(i, tab.ID, tab.tmux)
+		stampTabExit(i, tab.ID, tab.tmux)
 	}
 	if err := tab.tmux.ReattachOnly(worktreePath, true); err != nil {
 		log.WarningLog.Printf("reattach process tab %q for %q failed: %v", tab.Name, i.Title, err)
 	}
 }
 
-// stampProcessTabExit records a process tab's exit when its command is observed
-// finished, and reports whether it did. A stamp is durable evidence discovered
+// stampTabExit records a process tab's exit when its held pane's command is
+// observed finished, and reports whether it did. (A shell tab's evidence is
+// different — its session is gone outright — and is gathered by probeShellTab,
+// #7944.) A stamp is durable evidence discovered
 // while restoring, so it also enrolls the row for the daemon's load checkpoint:
 // nothing else writes a row whose runtime was not replaced, and a reboot before
 // any later mutation would lose the pane and the only record of how its command
 // ended (#4506 review).
-func stampProcessTabExit(i *Instance, tabID string, tabTmux *tmux.TmuxSession) bool {
+func stampTabExit(i *Instance, tabID string, tabTmux *tmux.TmuxSession) bool {
 	dead, status, statusKnown, at, known := tabTmux.ProbePaneExit()
 	if !known || !dead {
 		return false
 	}
-	exit := &TabExit{Status: status, StatusKnown: statusKnown, At: at}
-	// Fenced on the probed incarnation (#5960): the probe ran against tabTmux
-	// outside the lock, and the id can since have been closed and re-created for
-	// a different command. The id alone cannot tell the two apart; the tmux
-	// handle can. A row that already records an ending keeps it.
+	// Probe and stamp are one synchronous call here — the tmux-handle fence
+	// covers this caller; the launch fence is the async probe paths' job.
+	return recordTabExit(i, tabID, tabTmux, -1, &TabExit{Status: status, StatusKnown: statusKnown, At: at})
+}
+
+// recordTabExit lands a probed exit on the tab's current copy — the update half
+// of stampTabExit, separated so RecordTabExits can share one probe's answer
+// across the bail check and the stamp without probing twice.
+//
+// The write is fenced on the probed incarnation twice over (#5960, #7944 N2):
+// the tmux HANDLE captured under the lock must still be the row's, AND — when
+// expectLaunch >= 0 — no relaunch of the tab may have begun since capture.
+// The launch count is what the handle alone cannot see: the #386 restore
+// respawn REUSES the tab's tmux handle, so a probe that ran before it and a
+// stamp that lands after it would otherwise agree on the pointer and mark the
+// live replacement dead. recordSiblingLaunch bumps the counter at record time,
+// before the new runtime binds. A row that already records an ending keeps it.
+func recordTabExit(i *Instance, tabID string, tabTmux *tmux.TmuxSession, expectLaunch int, exit *TabExit) bool {
 	stamped := false
 	updateTabByID(i, tabID, func(copy *Tab) {
 		if copy.tmux != tabTmux || copy.Exit != nil {
+			return
+		}
+		if expectLaunch >= 0 && copy.launches != expectLaunch {
 			return
 		}
 		copy.Exit = exit
@@ -104,40 +122,228 @@ func stampProcessTabExit(i *Instance, tabID string, tabTmux *tmux.TmuxSession) b
 	return stamped
 }
 
-// RecordProcessTabExits probes every process tab with no recorded exit and
-// stamps the ones whose command tmux reports finished (#5571 W4.3). It is the
-// roster-read counterpart of stampProcessTabExit's restore path: exit evidence
-// is only discovered when something looks, and on a LIVE instance nothing looks
-// — so a process tab that exits while the agent-server runs would report an
-// un-stamped Exit on /v1/agent/tabs forever. The roster handler runs this
-// first; the probe is the same bounded has-session/pane_dead pair the restore
-// path spends. Inert or tmux-less rows are skipped rather than probed: absence
-// is not evidence of how the command ended (restoreProcessTab's rule), and
-// inventing one would fabricate the record this field exists to keep honest.
-// The eligible rows AND their tmux handles are captured under i.mu: the kill
-// path nils tab.tmux under the same lock (clearClosedTmuxRefs), so reading the
-// handle unlocked races it and could hand ProbePaneExit a nil receiver; the
-// captured handle stays valid past a concurrent kill — its probe just reports
-// the now-gone session as such — and the ID-based update lands on the row's
-// current copy or skips it when the row already records an ending.
-func (i *Instance) RecordProcessTabExits() {
-	type probe struct {
-		id   string
-		tmux *tmux.TmuxSession
+// clearTabExit drops a recorded exit when a fresh runtime replaces the one it
+// describes (#7944): the stamp belonged to the OLD incarnation's end — a shell
+// killed by tmux-server loss whose replacement just launched — and keeping it
+// would read the live shell as dead on every surface forever.
+func clearTabExit(i *Instance, tabID string) {
+	updateTabByID(i, tabID, func(copy *Tab) {
+		if copy.Exit == nil {
+			return
+		}
+		copy.Exit = nil
+		i.touchLocked()
+	})
+}
+
+// clearShellTabExit drops a stamp when the tab's session is now PROVABLY alive
+// (#7944): positive evidence reverses the stamp the same way positive evidence
+// wrote it — a stale or superseded absence answer must not leave a live shell
+// reading dead. The same double incarnation fence applies: the probe ran on
+// the captured handle+launch, so a tab that moved on (rebound, respawned) is
+// left exactly as the relaunch's own clearTabExit left it.
+func clearShellTabExit(i *Instance, p exitProbe) bool {
+	cleared := false
+	updateTabByID(i, p.id, func(copy *Tab) {
+		if copy.tmux != p.tmux || copy.launches != p.launch || copy.Exit == nil {
+			return
+		}
+		copy.Exit = nil
+		cleared = true
+		i.touchLocked()
+	})
+	return cleared
+}
+
+// exitProbe is one tab worth probing for exit evidence: its stable id (the
+// updateTabByID key), the tmux handle, and the launch generation captured
+// under i.mu, so the probe outside the lock races neither a tab close nor a
+// rebinding — and a stamp/clear that lands after a relaunch is rejected by the
+// launch fence rather than marked onto the live replacement (#7944 N2).
+type exitProbe struct {
+	id     string
+	kind   TabKind
+	tmux   *tmux.TmuxSession
+	launch int
+}
+
+// probeTabLiveness is the exit-evidence probe for a shell tab: tmux's STRICT
+// absence read (ProbeSessionStrict). Only the answers tmux PROVED count as
+// gone — the exact "can't find session" diagnostic, a definitive no-server on
+// the session's own socket (ECONNREFUSED, or an ENOENT the ownership sweep
+// finds unclaimed), or an unrecognized exit 1 the server's own session
+// listing corroborates. Everything else is UNKNOWN, never dead: EACCES (the
+// corroborating listing fails on the same socket), a fork EAGAIN, a missing
+// tmux binary, "lost server", a protocol version mismatch, an unlinked socket
+// whose owner may still be live, and every timeout — the stamp steers a user
+// toward closing the tab, so absence must be PROVEN, never assumed (#7944).
+// A package var so tests can block or count the probe.
+var probeTabLiveness = func(session *tmux.TmuxSession) (exists bool, known bool) {
+	exists, known, _ = session.ProbeSessionStrict()
+	return exists, known
+}
+
+// probeShellTab gathers exit evidence for one shell tab with the strict probe:
+// proven absence stamps the row ("the shell ended", status unknown — a gone
+// session has none to report, and the stamp records probe time), proven
+// EXISTENCE clears a stale stamp, and every non-answer leaves the row
+// untouched. Reports whether the row changed, so KickShellExitProbe's
+// daemon-side callback can publish the new projection only on an edge.
+func probeShellTab(i *Instance, p exitProbe) bool {
+	exists, known := probeTabLiveness(p.tmux)
+	if !known {
+		return false
 	}
+	if exists {
+		return clearShellTabExit(i, p)
+	}
+	return recordTabExit(i, p.id, p.tmux, p.launch, &TabExit{At: time.Now()})
+}
+
+// KickShellExitProbe starts the local shell-exit refresh on its own goroutine
+// and returns at once — the snapshot projection path and the daemon's status
+// poll call it freely, so it must never wait on tmux (#7944): projection
+// latency cannot depend on tmux responsiveness. Once in flight per instance:
+// a death found this pass is stamped for the NEXT read. onChanged, when
+// non-nil, runs after a pass that stamped or un-stamped at least one row —
+// the daemon passes it so a live web client gets the stamp within one event.
+func (i *Instance) KickShellExitProbe(onChanged func()) {
+	if !i.shellExitProbeRunning.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer i.shellExitProbeRunning.Store(false)
+		if i.probeShellExits() && onChanged != nil {
+			onChanged()
+		}
+	}()
+}
+
+// probeShellExits is KickShellExitProbe's synchronous body — the same
+// proven-absence evidence RecordTabExits gathers for a shell tab, probed on
+// the background pass. Stamped rows are probed too: the stamp is only as good
+// as the answer that wrote it, and a session that exists AGAIN must un-write
+// it — a shell is respawnable, so a stamp that outlives its evidence reads a
+// live shell dead forever (#7944 N1). Tests call it directly rather than
+// racing the goroutine.
+func (i *Instance) probeShellExits() (changed bool) {
 	i.mu.RLock()
-	var probes []probe
+	var probes []exitProbe
 	for _, tab := range i.Tabs {
-		if tab.Kind != TabKindProcess || tab.Exit != nil || tab.inert || tab.tmux == nil {
+		if tab.Kind != TabKindShell || tab.tmux == nil {
 			continue
 		}
-		probes = append(probes, probe{id: tab.ID, tmux: tab.tmux})
+		probes = append(probes, exitProbe{id: tab.ID, kind: tab.Kind, tmux: tab.tmux, launch: tab.launches})
 	}
 	i.mu.RUnlock()
 	for _, p := range probes {
-		stampProcessTabExit(i, p.id, p.tmux)
+		if probeShellTab(i, p) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+// RecordTabExits probes every PTY-bearing tab (process, and since #7944 shell)
+// with no recorded exit and stamps the ones whose end tmux can prove
+// (#5571 W4.3). It is the roster-read counterpart of stampTabExit's
+// restore path: exit evidence is only discovered when something looks, and on
+// a LIVE instance nothing looks — so a tab whose process exits while the
+// agent-server runs would report an un-stamped Exit on /v1/agent/tabs forever. The roster handler runs this
+// first. The evidence differs by kind: a process tab's held dead pane answers
+// pane_dead/status (#4479), and since #7944 a process tab whose tmux SESSION
+// was killed while the server stayed alive — the pane probe answers the
+// all-empty reply as known:false — is stamped on a ProbeSessionStrict-proven
+// absence too; a shell's session is gone outright and only a
+// ProbeSessionStrict-proven absence counts (unproven absence would fabricate the
+// record this field exists to keep honest). Inert or tmux-less rows are
+// skipped rather than probed (restoreProcessTab's rule). The eligible rows
+// AND their tmux handles are captured under i.mu: the kill path nils tab.tmux
+// under the same lock (clearClosedTmuxRefs), so reading the handle unlocked
+// races it and could hand a probe a nil receiver; the captured handle stays
+// valid past a concurrent kill — its probe just reports the now-gone session
+// as such — and the ID-based update lands on the row's current copy or skips
+// it when the row already records an ending.
+func (i *Instance) RecordTabExits() {
+	i.mu.RLock()
+	var probes []exitProbe
+	for _, tab := range i.Tabs {
+		if tab.inert || tab.tmux == nil {
+			continue
+		}
+		// Shell rows are probed stamped or not — a stamped shell later proven
+		// live must be un-stamped, never skipped (#7944 N1). Process rows keep
+		// master's contract: a recorded ending is terminal.
+		if tab.Kind == TabKindProcess && tab.Exit != nil {
+			continue
+		}
+		if tab.Kind != TabKindProcess && tab.Kind != TabKindShell {
+			continue
+		}
+		probes = append(probes, exitProbe{id: tab.ID, kind: tab.Kind, tmux: tab.tmux, launch: tab.launches})
+	}
+	i.mu.RUnlock()
+	// A shared wall-clock budget bounds the pass: a wedged tmux makes each
+	// probe pay its full bounded wait (~10s). The check is time spent, not
+	// answer kind — a "can't find session" answer is fast and free — so one
+	// stalled probe spends the budget and the pass ends after it instead of
+	// multiplying the stall by tab count.
+	start := time.Now()
+	for _, p := range probes {
+		if time.Since(start) > recordExitsBudget {
+			break
+		}
+		if p.kind == TabKindShell {
+			probeShellTab(i, p)
+			continue
+		}
+		dead, status, statusKnown, at, known := p.tmux.ProbePaneExit()
+		// A pending pane-died stamp (dead=true, known=false) does not prove the
+		// root exited — it may have closed its terminal while still running — so
+		// only a KNOWN dead answer stamps (the master contract, #4479). The
+		// vanished-session reply is dead=false, so it falls through to the
+		// absence probe below, not this branch.
+		if dead && known {
+			recordTabExit(i, p.id, p.tmux, p.launch, &TabExit{Status: status, StatusKnown: statusKnown, At: at})
+			continue
+		}
+		if known {
+			continue // alive: tmux named a live pane whose root is running
+		}
+		// tmux could not name a live pane. A KILLED SESSION — the server
+		// alive, this session gone — answers this shape (exit 0, every pane
+		// field empty), which readPaneExit now surfaces as known:false. Before
+		// that it read as alive forever and the tab's Exit went unrecorded
+		// while the daemon stayed live (#7944's process-tab gap). Follow the
+		// shell-tab path: a ProbeSessionStrict-PROVEN absence stamps the exit,
+		// recording that the session — and with it the unobservable command —
+		// ended; anything short of proven absence (timeout, unproven) never
+		// stamps a record this field exists to keep honest. A process tab's
+		// recorded ending is terminal, so the stamp is not reversed the way a
+		// shell tab's is — there is nothing to respawn.
+		// The shared wall-clock budget bounds the fallback too: a wedged first
+		// probe already spent it (a stalled ProbePaneExit pays its full
+		// command-timeout wait), so a fresh ProbeSessionStrict here would stack
+		// a second full wait. A "can't find session" answer — the vanished-
+		// session case this branch exists for — is fast and free, so it lands
+		// well inside the budget and still stamps; only a pass the first probe
+		// already exhausted skips the fallback, and the next roster read
+		// retries it (the same truncation the per-tab break above applies).
+		if time.Since(start) > recordExitsBudget {
+			continue
+		}
+		exists, existsKnown := probeTabLiveness(p.tmux)
+		if existsKnown && !exists {
+			recordTabExit(i, p.id, p.tmux, p.launch, &TabExit{At: time.Now()})
+		}
 	}
 }
+
+// recordExitsBudget is the shared wall-clock limit for one RecordTabExits
+// pass — generous for a healthy server (a probe answers in milliseconds even
+// over many tabs), and it only ever truncates the pass when tmux is answering
+// so slowly that the remaining probes would pay the same wait.
+const recordExitsBudget = 4 * time.Second
 
 // stampProcessTabStopped records that af stopped a process tab's running
 // command, and why, unless the row already records how the command ended. The
@@ -164,7 +370,7 @@ func stampProcessTabStopped(i *Instance, tab *Tab, reason string) {
 // would destroy that output and the exit status for nothing (#4506 review).
 func keepFinishedProcessPane(i *Instance, tab *Tab) bool {
 	if tab.Exit == nil {
-		stampProcessTabExit(i, tab.ID, tab.tmux)
+		stampTabExit(i, tab.ID, tab.tmux)
 	}
 	return tab.tmux.FinishedAndQuiet()
 }
@@ -186,10 +392,14 @@ func stopPreScopeProcessTab(i *Instance, tab *Tab) error {
 
 // recordSiblingLaunch records that af just launched the pane of the sibling
 // with this id under the account ts carries, which also settles any
-// unknown-scope flag.
+// unknown-scope flag. Every (re)launch bumps the tab's launch count — the
+// incarnation generation recordTabExit fences on — so a probe captured before
+// this respawn can never stamp or clear evidence onto the replacement (#7944
+// N2), even when the respawn REUSES the tmux handle (#386).
 func recordSiblingLaunch(i *Instance, id string, ts *tmux.TmuxSession) {
 	scope := ts.Account()
 	updateTabByID(i, id, func(copy *Tab) {
+		copy.launches++
 		if copy.accountScope != scope {
 			copy.accountScope = scope
 			i.touchLocked()

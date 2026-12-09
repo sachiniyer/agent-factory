@@ -33,7 +33,7 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			log.ErrorLog.Printf("failed to clean up instance on cancel: %v", err)
 		}
 		m.state = stateDefault
-		m.namingInstance = nil
+		m.setNamingInstance(nil)
 		m.clearNamingPlaceholder()
 		m.pendingPrompt = ""
 		m.pendingBackend, m.pendingHost = "", ""
@@ -62,8 +62,11 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 	// The line-clear key empties the title, as it does in every other TUI text
-	// field (#4846).
+	// field (#4846). It is also an editing key, so it ends any replace-on-type
+	// arming a refusal set: typing after it appends to the cleared field as
+	// usual (#8026).
 	if ui.IsClearLineKey(msg) {
+		m.namingTitleRejected.Store(false)
 		if err := instance.SetTitle(""); err != nil {
 			return m, m.handleError(err)
 		}
@@ -94,14 +97,14 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			title = m.namingPlaceholder
 		}
 		if strings.TrimSpace(title) == "" {
-			return m, m.handleNotice(fmt.Errorf("title cannot be empty"))
+			return m.refuseNamingTitle(fmt.Errorf("title cannot be empty"))
 		}
 		// The input paths all clamp to the cap, so an overlong title here means
 		// the field was seeded some other way (a restored failed-create draft).
 		// Refusing keeps the field editable and creates nothing — the same
 		// contract the naming-row input keeps (#5481).
 		if runewidth.StringWidth(title) > 32 {
-			return m, m.handleNotice(fmt.Errorf("title cannot be longer than 32 characters"))
+			return m.refuseNamingTitle(fmt.Errorf("title cannot be longer than 32 characters"))
 		}
 		// "root" is reserved for the daemon-managed root agent (#1106). The
 		// daemon's reserveCreate is the authoritative gate; rejecting here
@@ -114,7 +117,7 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// here too — and a hand-copied message is exactly what let this check
 		// and the daemon drift into refusing different sets in the first place.
 		if err := session.ReservedTitleRefusalFor(title, instance.Path); err != nil {
-			return m, m.handleNotice(err)
+			return m.refuseNamingTitle(err)
 		}
 		for _, other := range m.store.GetInstances() {
 			if other == instance {
@@ -126,7 +129,15 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			// only catching exact duplicates and deferring case/branch variants
 			// to a post-Start error (#936).
 			if git.TitlesCollide(other.Title, title, m.appConfig.BranchPrefix) {
-				return m, m.handleNotice(fmt.Errorf("a session titled %q conflicts with existing session %q", title, other.Title))
+				// An exact duplicate is a name already taken, so say that, in
+				// the daemon's and `af sessions create`'s words for it. Naming
+				// the same title twice read as a collision between two
+				// different sessions (#7136). A case or branch variant names
+				// both titles, because there they differ.
+				if other.Title == title {
+					return m.refuseNamingTitle(fmt.Errorf("session with title %q already exists", title))
+				}
+				return m.refuseNamingTitle(fmt.Errorf("a session titled %q conflicts with existing session %q", title, other.Title))
 			}
 		}
 		// Which runtime this create lands on, resolved from the PENDING selection
@@ -146,7 +157,7 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}, instance.Path)
 		if backendKindErr == nil && backendKind == session.BackendHook {
 			if !session.RemoteHookTitleHasSpecificSlug(title) {
-				return m, m.handleNotice(fmt.Errorf(
+				return m.refuseNamingTitle(fmt.Errorf(
 					"remote hook session title %q must retain at least one ASCII letter or digit after hook-name sanitization",
 					title,
 				))
@@ -162,7 +173,7 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				existing = append(existing, other)
 			}
 			if dup := session.FindSlugCollision(title, existing); dup != "" {
-				return m, m.handleNotice(fmt.Errorf(
+				return m.refuseNamingTitle(fmt.Errorf(
 					"a remote session titled %q already maps to hook name %q",
 					dup, session.Slugify(title),
 				))
@@ -205,6 +216,11 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// in flight: the daemon would resolve a default the field has not yet
 		// shown (#4889 review).
 		if m.remoteDefaultPending {
+			// A local project whose config could not be read asks the daemon
+			// too (#7079); naming a remote daemon there would be wrong (#7084).
+			if !isRemoteTarget() {
+				return m, m.handleNotice(errors.New("still asking the daemon for this project's default program — try again in a moment"))
+			}
 			return m, m.handleNotice(errors.New("still resolving the remote daemon's default program — try again in a moment"))
 		}
 		sendProgram := m.sendProgramForCreate()
@@ -218,8 +234,14 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// sendProgramForCreate already pins that program explicit; an unchosen
 		// preselect stays implicit alongside the program and lets the daemon
 		// resolve both.
+		//
+		// The preselect DISPLAYS the configured default in the field, but a
+		// displayed default is not a choice: only a user pick may travel as an
+		// explicit account — on off-box backends the daemon otherwise reads the
+		// default as a user request and refuses the create instead of dropping
+		// it (#6695).
 		sendAccount := m.pendingAccount
-		if sendProgram == "" {
+		if sendProgram == "" || !m.pendingAccountChosen {
 			sendAccount = ""
 		}
 		// The failed-create draft needs the user's CHOICES beside the wire
@@ -254,7 +276,11 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.pendingProgramChosen = false
 		m.remoteDefaultPending = false
 		m.remoteProgramCatalog = nil
-		m.namingInstance = nil
+		// The accepted submit retracts the refusal the form pinned — left up,
+		// it is still painted when the create lands under the corrected name
+		// (#7844).
+		m.retractNamingNotice()
+		m.setNamingInstance(nil)
 		m.clearNamingPlaceholder()
 		m.state = stateDefault
 		m.menu.SetState(ui.StateDefault)
@@ -264,6 +290,8 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// would race a sibling parallel test's swap (the #960 PR 4 snapshot-race
 		// class). Reading it here pins the value for this cmd.
 		start := startSessionThroughDaemon
+		// The project this create belongs to, read here for the same reason.
+		repoID, repoRoot := m.repoID, m.repoRoot
 		startCmd := func() tea.Msg {
 			req := sessionStartRequest{
 				Title:    instance.Title,
@@ -293,6 +321,7 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			started, err := start(instance, req)
 			return instanceStartedMsg{
+				repoID: repoID, repoRoot: repoRoot,
 				draft: &req, rawPrompt: rawPrompt,
 				instance: instance,
 				started:  started,
@@ -364,6 +393,10 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m.appendToNamingTitle(string(cleanRunes))
 	case tea.KeyBackspace:
+		// An editing key keeps the rejected text for amendment, so it also
+		// ends the replace-on-type arming a refusal set (#8026): the next
+		// typed character appends to what is left, as usual.
+		m.namingTitleRejected.Store(false)
 		runes := []rune(instance.Title)
 		if len(runes) == 0 {
 			return m, nil
@@ -379,7 +412,7 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if err := m.store.KillInstance(m.namingInstance); err != nil {
 			log.ErrorLog.Printf("failed to clean up instance on cancel: %v", err)
 		}
-		m.namingInstance = nil
+		m.setNamingInstance(nil)
 		m.clearNamingPlaceholder()
 		m.pendingPrompt = ""
 		m.pendingBackend, m.pendingHost = "", ""
@@ -401,6 +434,15 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// refuseNamingTitle reports the naming field's refusal of the title it still
+// holds: the rejected text stays, armed for replace-on-type (#8026), so the
+// next printable keystroke retypes it wholesale rather than appending to it.
+// An editing key disarms first, so the text can also be amended in place.
+func (m *home) refuseNamingTitle(err error) (tea.Model, tea.Cmd) {
+	m.namingTitleRejected.Store(true)
+	return m, m.handleNotice(err)
+}
+
 // appendToNamingTitle appends suffix to the naming field's title, clamping the
 // result to the 32-cell cap. Overflow input is TRUNCATED with a notice saying
 // so rather than refused (#5481): a paste can arrive split across several
@@ -411,11 +453,20 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 // reports that the rest was dropped. Typed input at the cap behaves the same —
 // the extra keystroke is dropped and the notice explains why.
 //
+// While a refused title is armed (#8026), the first printable input REPLACES
+// it instead of appending — the safe retype after a rejection. An input that
+// lands no printable runes (a control-only paste payload) is not a keystroke,
+// so it neither replaces nor disarms.
+//
 // The length cap and its notice are user feedback; the SetTitle error is not
 // (see the commit site in handleStateNew) — it keeps ERROR severity here too.
 func (m *home) appendToNamingTitle(suffix string) (tea.Model, tea.Cmd) {
 	instance := m.namingInstance
 	newTitle := instance.Title + suffix
+	if suffix != "" && m.namingTitleRejected.Load() {
+		newTitle = suffix
+		m.namingTitleRejected.Store(false)
+	}
 	truncated := runewidth.StringWidth(newTitle) > 32
 	if truncated {
 		newTitle = runewidth.Truncate(newTitle, 32, "")
@@ -466,7 +517,9 @@ func (m *home) startNewInstance() (tea.Model, tea.Cmd) {
 	m.remoteDefaultPending = false
 	m.remoteProgramCatalog = nil
 	m.clearPendingAccount()
-	if m.pendingProgram == "" && m.appConfig != nil {
+	// An unknown project default stays unknown here (#7079): the global
+	// default is not this project's, and the daemon is asked below.
+	if m.pendingProgram == "" && m.appConfig != nil && !m.programUnknown {
 		m.pendingProgram = m.appConfig.DefaultProgram
 	}
 	// Target the ACTIVE project's repo root, not the process cwd: after an
@@ -505,8 +558,10 @@ func (m *home) startNewInstance() (tea.Model, tea.Cmd) {
 	}
 	_ = instance.Transition(session.BeginCreate())
 	m.store.AddInstance(instance)
+	// Mark the row as the one being named BEFORE selecting it, so the select's
+	// own rebuild already reads its title as a draft (#7060).
+	m.setNamingInstance(instance)
 	m.sidebar.SelectInstance(instance)
-	m.namingInstance = instance
 	// #2470: generate the autocreate-name suggestion and show it as shadow text on
 	// the naming row. Pressing enter on the untouched field adopts it.
 	m.namingPlaceholder = m.suggestSessionName(instance)
@@ -522,9 +577,13 @@ func (m *home) startNewInstance() (tea.Model, tea.Cmd) {
 	// the same default either way. What the preselection buys is that the user SEES
 	// it and can change it.
 	accountFetch := m.fetchAccountDefault(instance, sessionenv.AgentForCommand(m.pendingProgram))
-	if !isRemoteTarget() {
+	if !isRemoteTarget() && !m.programUnknown {
 		return m, accountFetch
 	}
+	// A local project whose default could not be read asks the daemon the same
+	// way a remote one always does (#7079): ListPrograms answers the project's
+	// own default once the daemon can read it, and no default while it cannot,
+	// so the field never shows the global agent as this project's.
 	// The remote daemon resolves its OWN default_program (#4889 review): the
 	// launch-time local seed displayed above is only a guess at remote state,
 	// and the account preselect just fired against that guess's agent. Asking
@@ -633,6 +692,20 @@ func (m *home) suggestSessionName(naming *session.Instance) string {
 		}
 		return false
 	})
+}
+
+// setNamingInstance is the one writer of the row the create form is naming. The
+// store holds the same pointer: the row's title is a draft that can spell an
+// existing session's title, and every selection rule asks the store whether two
+// rows are the same (store.SameRow), so it has to know which row is the draft
+// (#7060). Set it before selecting a newly named row.
+func (m *home) setNamingInstance(inst *session.Instance) {
+	m.namingInstance = inst
+	// The replace-on-type arming (#8026) belongs to the naming session being
+	// entered or left, so it resets with the row: a fresh form starts unarmed,
+	// and a closed or submitted one cannot leak its arming into the next.
+	m.namingTitleRejected.Store(false)
+	m.store.SetNaming(inst)
 }
 
 // clearNamingPlaceholder drops the autocreate-name shadow text (#2470) from both

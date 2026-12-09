@@ -25,6 +25,10 @@ func TestHookProgressPublicationLockTimesOut(t *testing.T) {
 		t.Fatal(err)
 	}
 	useRelocationIdentityTimeoutForTest(t, 80*time.Millisecond)
+	// The lock wait is the assertion and keeps the compressed bound; the
+	// publish's owner scan is incidental real work, so inject its answer
+	// instead of letting it run under the compressed bound on a loaded runner.
+	stubHookProgressOwnerScan(t)
 	locked, release := make(chan struct{}), make(chan struct{})
 	lockDone := make(chan error, 1)
 	go func() {
@@ -44,7 +48,7 @@ func TestHookProgressPublicationLockTimesOut(t *testing.T) {
 	t.Cleanup(func() { close(release); <-lockDone; <-done })
 	select {
 	case <-done:
-	case <-time.After(3 * relocationIdentityTimeout.Load()):
+	case <-time.After(relocationTimeoutObservationBudget):
 		t.Fatal("publication waited indefinitely for the held progress lock")
 	}
 	if !errors.Is(publishErr, config.ErrLockTimeout) {
@@ -74,10 +78,15 @@ func TestHookProgressRetiredActiveOwnerReclaimed(t *testing.T) {
 	for _, kind := range []string{"retired", "live", "scope", "lease", "young", "missing-exit"} {
 		t.Run(kind, func(t *testing.T) {
 			t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
-			installScopeShim(t)
-			if err := config.SaveRepoInstances("test", json.RawMessage(`[{"id":"owner"}]`)); err != nil {
-				t.Fatal(err)
-			}
+			// Protection claims belong to the probe's ANSWER, not to whether the
+			// launcher/manager oracle happened to reach systemctl: a transient
+			// argv refusal on a loaded runner used to keep "scope live" from
+			// being seen, flipping protected kinds to reclaimed (#4217). The
+			// owner scan is a bounded real read too, so it is injected as well
+			// (#7911).
+			owners := stubHookProgressOwnerScan(t)
+			oracle := stubHookProgressPruneOracle(t)
+			owners.set(map[string]json.RawMessage{"test": json.RawMessage(`[{"id":"owner"}]`)})
 			p, err := newHookProgress(hookRun{worktreePath: t.TempDir(), scopeSessionID: "owner", leaseProgress: kind == "lease"}, []string{"true"}, "af-hook-owner", "test")
 			if err != nil {
 				t.Fatal(err)
@@ -105,15 +114,24 @@ func TestHookProgressRetiredActiveOwnerReclaimed(t *testing.T) {
 				}
 				path = retired
 			}
-			if kind == "scope" {
-				installSurvivorSystemctl(t, "echo 'af-hook-owner-test-0.scope loaded active running Hook'\nexit 0\n")
-			}
 			now := time.Now().Add(time.Minute)
 			if kind == "live" {
 				now = time.Now().Add(15 * 24 * time.Hour)
 			} // Ownership, not the history quota, protects this journal.
 			if kind == "young" {
 				now = time.Now()
+			}
+			// An UNKNOWN liveness answer keeps every journal — inject it rather
+			// than trusting a real probe's timing (#7911).
+			oracle.set(pruneOracleUnknown)
+			pruneHookProgress(dir, now)
+			if _, err := os.Stat(path); err != nil {
+				t.Fatalf("unknown liveness pruned the journal: %v", err)
+			}
+			if kind == "scope" {
+				oracle.set(pruneOracleLive, "af-hook-owner")
+			} else {
+				oracle.set(pruneOracleDead)
 			}
 			pruneHookProgress(dir, now)
 			remove := kind == "retired" || kind == "missing-exit"
@@ -133,7 +151,7 @@ func TestHookProgressRetiredActiveOwnerReclaimed(t *testing.T) {
 					}
 				}
 				if kind == "scope" {
-					installSurvivorSystemctl(t, "exit 0\n")
+					oracle.set(pruneOracleDead)
 				}
 				pruneHookProgress(dir, time.Now().Add(time.Minute))
 				if _, err := os.Stat(path); !os.IsNotExist(err) {

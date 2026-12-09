@@ -177,11 +177,207 @@ func TestDockerAccount_RejectsIdentityRunArgs(t *testing.T) {
 	}
 }
 
+// #7555: a forwarded keep-if-set name is the operator's claim channel, and the
+// claim is the DAEMON's environment — never the repository-selected image's. A
+// forwarded name the daemon env actually sets rides bare -e NAME into the
+// container; one the daemon env does NOT set must still blank the image's ENV
+// value, or that image value survives the extras admission and reaches
+// ScopeAgentServerAccount reading exactly like the claim.
+func TestDockerAccount_ForwardedLoaderNamesBlankTheImageValue(t *testing.T) {
+	f := newDockerAccountFixture(t, "", "gemini", nil)
+	// Forwarded AND set: the real claim. A count of 0 is a complete forward —
+	// the pairs it would animate stay unset on purpose below, so the blank can
+	// be observed for them too. GIT_CONFIG_* semantics are whole: af does not
+	// soften them.
+	t.Setenv("GIT_CONFIG_COUNT", "0")
+	// Every name the test asserts "unset" for must be genuinely unset — the
+	// provisioner reads os.Environ, and HTTP_PROXY in particular is commonly
+	// set on CI runners. t.Setenv registers the restore, os.Unsetenv removes.
+	for _, name := range []string{
+		"CLOUD_SHELL", "GIT_CONFIG_PARAMETERS",
+		"DEBUG_AUTH", "DETECT_GCP_RETRIES", "METADATA_SERVER_DETECTION",
+		"GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0",
+		"HTTP_PROXY", "GCE_METADATA_HOST", "GIT_SSH_COMMAND",
+	} {
+		t.Setenv(name, "")
+		require.NoError(t, os.Unsetenv(name))
+	}
+	var runArgs []string
+	t.Cleanup(SetDockerExecForTest(func(_ context.Context, _ []string, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "run" {
+			runArgs = append([]string(nil), args...)
+			return nil, fmt.Errorf("stop after docker run")
+		}
+		return fakeLocalDockerResponse(args)
+	}))
+
+	_, _ = createDockerAccountSession(f, "gemini",
+		[]string{"GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0",
+			"CLOUD_SHELL", "GIT_CONFIG_PARAMETERS", "HTTP_PROXY",
+			"DEBUG_AUTH", "DETECT_GCP_RETRIES", "METADATA_SERVER_DETECTION",
+			"GIT_SSH_COMMAND"})
+	require.NotEmpty(t, runArgs, "the account create never reached docker run")
+
+	// Forwarded+set: bare -e NAME, so docker resolves the operator's value.
+	assignment, found := dockerEnvArg(runArgs, "GIT_CONFIG_COUNT")
+	require.True(t, found, "a forwarded-and-set name must ride -e into the container")
+	require.Equal(t, "GIT_CONFIG_COUNT", assignment,
+		"bare -e NAME: docker imports the daemon's value, dominating the image's ENV")
+
+	// Forwarded but NOT set: -e NAME= blanks the image's value — for the
+	// loader names and the indexed pair names a forwarded count animates.
+	// An image ENV value surviving the extras admission would read as the
+	// operator's claim at the scope hop, so defined-empty is the honest
+	// "forwarded but nothing arrived" answer. HTTP_PROXY is keep-if-set for
+	// gemini since #7662 — the image's repo-chosen proxy must not claim the
+	// credential transport's routing.
+	for _, name := range []string{
+		"CLOUD_SHELL", "GIT_CONFIG_PARAMETERS",
+		"DEBUG_AUTH", "DETECT_GCP_RETRIES", "METADATA_SERVER_DETECTION",
+		"GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "HTTP_PROXY",
+	} {
+		assignment, found = dockerEnvArg(runArgs, name)
+		require.True(t, found, "%s: a forwarded-but-unset name must still blank the image value", name)
+		require.Equal(t, name+"=", assignment,
+			"%s: defined-empty is the honest 'forwarded but nothing arrived' answer", name)
+	}
+	// Unforwarded: no -e at all — the scope's pin answers at the exec boundary.
+	_, found = dockerEnvArg(runArgs, "GCE_METADATA_HOST")
+	require.False(t, found, "an unforwarded loader name is never stamped: the scope pin decides it")
+
+	// Every forwarded-but-unset name that is NOT loader-classified keeps
+	// master's contract: no -e of any form, so the image's own ENV value for
+	// it stands. GIT_SSH_COMMAND is not a bundle read — it is the shape of a
+	// legitimate image-supplied fill that must not be blanked.
+	_, found = dockerEnvArg(runArgs, "GIT_SSH_COMMAND")
+	require.False(t, found,
+		"a forwarded-but-unset ordinary name emits no -e — the image's value survives untouched")
+
+	// Byte-identity for the agents without loader-filled names: on a claude
+	// account session GIT_CONFIG_COUNT is not pinned, so a forwarded-but-unset
+	// pair name is just an ordinary forward — no -e, the image's value fills,
+	// exactly as on master.
+	t.Run("claude account keeps master's contract for pair names", func(t *testing.T) {
+		f := newDockerAccountFixture(t, "", "claude", nil)
+		// DefaultConfig auto-detects a host-installed claude into a
+		// ProgramOverrides path — which the account proof rightly refuses —
+		// and the saved file merges over the defaults, so absence cannot
+		// remove it. The behavior under test is agent-class, not resolution:
+		// pin the bare name so the test is hermetic with claude installed.
+		cfg := config.DefaultConfig()
+		cfg.ProgramOverrides = map[string]string{"claude": "claude"}
+		require.NoError(t, config.SaveConfig(cfg))
+		t.Setenv("GIT_CONFIG_KEY_0", "")
+		require.NoError(t, os.Unsetenv("GIT_CONFIG_KEY_0"))
+		var claudeArgs []string
+		t.Cleanup(SetDockerExecForTest(func(_ context.Context, _ []string, args ...string) ([]byte, error) {
+			if len(args) > 0 && args[0] == "run" {
+				claudeArgs = append([]string(nil), args...)
+				return nil, fmt.Errorf("stop after docker run")
+			}
+			return fakeLocalDockerResponse(args)
+		}))
+
+		_, _ = createDockerAccountSession(f, "claude", []string{"GIT_CONFIG_KEY_0"})
+		require.NotEmpty(t, claudeArgs, "the claude account create never reached docker run")
+		_, found := dockerEnvArg(claudeArgs, "GIT_CONFIG_KEY_0")
+		require.False(t, found,
+			"claude pins no GIT_CONFIG_* name — a forwarded-but-unset pair emits no -e, master's behavior")
+	})
+}
+
+// Codex P2 on a46bdbf91: a forwarded-but-unset proxy spelling whose case
+// twin is forwarded AND host-set must reseat to the twin's value — a
+// `NAME=` blank would reach applyAccount indistinguishable from an explicit
+// empty, and a lowercase-preferring reader would then disable the
+// operator's proxy.
+func TestDockerAccount_ForwardedUnsetProxyTwinReseatsToSiblingValue(t *testing.T) {
+	f := newDockerAccountFixture(t, "", "gemini", nil)
+	t.Setenv("HTTPS_PROXY", "http://corp:3128")
+	for _, name := range []string{"https_proxy", "HTTP_PROXY", "http_proxy"} {
+		t.Setenv(name, "")
+		require.NoError(t, os.Unsetenv(name))
+	}
+	var runArgs []string
+	t.Cleanup(SetDockerExecForTest(func(_ context.Context, _ []string, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "run" {
+			runArgs = append([]string(nil), args...)
+			return nil, fmt.Errorf("stop after docker run")
+		}
+		return fakeLocalDockerResponse(args)
+	}))
+
+	_, _ = createDockerAccountSession(f, "gemini",
+		[]string{"HTTPS_PROXY", "https_proxy", "http_proxy"})
+	require.NotEmpty(t, runArgs, "the account create never reached docker run")
+
+	assignment, found := dockerEnvArg(runArgs, "HTTPS_PROXY")
+	require.True(t, found)
+	require.Equal(t, "HTTPS_PROXY", assignment,
+		"forwarded+set rides bare -e so docker resolves the operator's value")
+	assignment, found = dockerEnvArg(runArgs, "https_proxy")
+	require.True(t, found)
+	require.Equal(t, "https_proxy=http://corp:3128", assignment,
+		"the forwarded-but-unset twin reseats to its sibling's value, not a blank")
+	assignment, found = dockerEnvArg(runArgs, "http_proxy")
+	require.True(t, found)
+	require.Equal(t, "http_proxy=", assignment,
+		"a twin whose sibling was never forwarded still blanks the image value — an unforwarded sibling's value is not af's to copy")
+}
+
+// #7555: gemini's keep-if-set names — and the indexed git-config pair prefixes
+// a forwarded GIT_CONFIG_COUNT would animate — are refused to docker.run_args.
+// A repo `-e NAME=…` appended after af's `-e NAME` is last-wins at docker run,
+// which would turn a repository value into what the claim channel reports as
+// the operator's own forward. The refusal names session_env_passthrough, the
+// channel a real operator value takes instead. The refusal is scoped to the
+// agent that pins them: claude and codex keep the GIT_CONFIG_* family because
+// af pins nothing for them to defend, and their safe.directory workaround
+// rides run_args (#7555 R7).
+func TestDockerAccount_RefusesLoaderFilledRunArgsWhereThePinExists(t *testing.T) {
+	for _, args := range [][]string{
+		{"-e", "CLOUD_SHELL=true"},
+		{"-e", "GEMINI_CLI_USE_COMPUTE_ADC=true"},
+		{"-e", "GCE_METADATA_IP=169.254.169.254"},
+		{"-e", "GCE_METADATA_HOST=metadata.google.internal"},
+		{"-e", "GIT_CONFIG_COUNT=1"},
+		{"-e", "GIT_CONFIG_PARAMETERS=core.x=y"},
+		{"-e", "GIT_CONFIG_KEY_0=safe.directory"},
+		{"-e", "GIT_CONFIG_VALUE_0=/work"},
+		{"-e", "DEBUG_AUTH=true"},
+		{"-e", "DETECT_GCP_RETRIES=5"},
+		{"-e", "METADATA_SERVER_DETECTION=none"},
+		{"--env=GIT_CONFIG_PARAMETERS=core.x=y"},
+		{"-e=GIT_CONFIG_KEY_0=safe.directory"},
+	} {
+		err := validateAccountDockerRunArgs(args, "gemini", nil)
+		require.Error(t, err, "a repo-chosen value for %v must not reach a gemini account container", args)
+		require.Contains(t, err.Error(), "session_env_passthrough",
+			"the refusal must name the channel a real operator value takes")
+	}
+	// Every agent is refused the GIT_CONFIG_* family (#7891 N3): the preamble
+	// unsets it for af's credentialed git and the account env drops it for
+	// the agent's own, so a repo value reaches nowhere — the "workaround"
+	// it once expressed was silently dead. The refusal names the channel a
+	// real operator value takes.
+	for _, agent := range []string{"claude", "codex"} {
+		for _, args := range [][]string{
+			{"-e", "GIT_CONFIG_COUNT=1"},
+			{"-e", "GIT_CONFIG_KEY_0=safe.directory"},
+			{"-e", "GIT_CONFIG_VALUE_0=/work"},
+		} {
+			err := validateAccountDockerRunArgs(args, agent, nil)
+			require.Errorf(t, err, "%s: %v reaches no git af honours — it must be refused", agent, args)
+			require.Contains(t, err.Error(), "session_env_passthrough",
+				"the refusal must name the channel a real operator value takes")
+		}
+	}
+}
+
 func TestDockerAccount_AllowsSimilarlyNamedMountTargets(t *testing.T) {
 	err := validateAccountDockerRunArgs(
 		[]string{"--mount", "type=bind,src=/tmp/cache,dst=/af-account-cache"},
-		"codex",
-	)
+		"codex", nil)
 	require.NoError(t, err)
 }
 
@@ -192,7 +388,7 @@ func TestDockerAccount_RejectsNormalizedProtectedMountTargets(t *testing.T) {
 		{"--volume", "/tmp/other:/af-home/."},
 	}
 	for _, args := range tests {
-		err := validateAccountDockerRunArgs(args, "codex")
+		err := validateAccountDockerRunArgs(args, "codex", nil)
 		require.Error(t, err, "normalized protected target escaped validation: %v", args)
 	}
 }
@@ -306,7 +502,7 @@ func TestDockerAccount_ReprovisionRefusesResolvedAgentDrift(t *testing.T) {
 
 	err := i.reprovisionRemote()
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "codex account")
+	require.Contains(t, err.Error(), "belongs to the codex agent")
 	require.Contains(t, err.Error(), "opencode")
 	require.False(t, dockerCalled, "agent drift must refuse before reaping or provisioning")
 }
@@ -513,7 +709,7 @@ func TestDockerAccount_ReadBannerRunsAsTheImageDefaultUser(t *testing.T) {
 				// scenario the bug report reproduces.
 				return []byte("1000:1000\n"), nil
 			case isMountTableExec(args):
-				return mountTableAnswer(), nil
+				return probeAnswer(args), nil
 			case strings.Contains(joined, "cat "+dockerBannerPath):
 				return []byte(`{"addr":":8000","token":"test-only","title":"non-account"}`), nil
 			}
@@ -596,7 +792,7 @@ func TestDockerAccount_RejectsProtectedMountTargetsInAnyFieldCase(t *testing.T) 
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validateAccountDockerRunArgs(tt.args, "codex")
+			err := validateAccountDockerRunArgs(tt.args, "codex", nil)
 			require.Errorf(t, err, "repo-controlled run_args mounted over the account boundary: %v", tt.args)
 			require.Contains(t, err.Error(), "account mount")
 		})
@@ -624,7 +820,7 @@ func TestDockerAccount_AllowsNonProtectedMountTargetsInAnyFieldCase(t *testing.T
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			require.NoErrorf(t, validateAccountDockerRunArgs(tt.args, "codex"), "harmless mount refused: %v", tt.args)
+			require.NoErrorf(t, validateAccountDockerRunArgs(tt.args, "codex", nil), "harmless mount refused: %v", tt.args)
 		})
 	}
 }
@@ -649,7 +845,7 @@ func TestDockerAccount_RejectsProtectedTargetsInColonMountForms(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validateAccountDockerRunArgs(tt.args, "codex")
+			err := validateAccountDockerRunArgs(tt.args, "codex", nil)
 			require.Errorf(t, err, "a colon-form mount reached the account boundary: %v", tt.args)
 			require.Contains(t, err.Error(), "account mount")
 		})
@@ -697,7 +893,7 @@ func TestDockerAccount_RejectsProtectedTargetsInVolumeEqualsForm(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validateAccountDockerRunArgs(tt.args, "codex")
+			err := validateAccountDockerRunArgs(tt.args, "codex", nil)
 			require.Errorf(t, err, "a -v= form mount reached the account boundary: %v", tt.args)
 			require.Contains(t, err.Error(), "account mount")
 		})
@@ -728,7 +924,7 @@ func TestDockerAccount_AllowsHarmlessTargetsInVolumeEqualsForm(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			require.NoErrorf(t, validateAccountDockerRunArgs(tt.args, "codex"), "a harmless -v= mount was refused: %v", tt.args)
+			require.NoErrorf(t, validateAccountDockerRunArgs(tt.args, "codex", nil), "a harmless -v= mount was refused: %v", tt.args)
 		})
 	}
 }
@@ -753,9 +949,9 @@ func TestDockerAccount_VolumeEqualsFormMatchesOtherForms(t *testing.T) {
 	}
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
-			equalsErr := validateAccountDockerRunArgs([]string{"-v=" + tt.onePath}, "codex")
-			twoArgErr := validateAccountDockerRunArgs(tt.twoArg, "codex")
-			attachedErr := validateAccountDockerRunArgs([]string{tt.attached}, "codex")
+			equalsErr := validateAccountDockerRunArgs([]string{"-v=" + tt.onePath}, "codex", nil)
+			twoArgErr := validateAccountDockerRunArgs(tt.twoArg, "codex", nil)
+			attachedErr := validateAccountDockerRunArgs([]string{tt.attached}, "codex", nil)
 			require.Equalf(t, twoArgErr == nil, equalsErr == nil,
 				"-v= verdict (err=%v) does not match -v <path> verdict (err=%v) for %q", equalsErr, twoArgErr, tt.onePath)
 			require.Equalf(t, attachedErr == nil, equalsErr == nil,
@@ -812,7 +1008,7 @@ func TestDockerAccount_RejectsProtectedMountsInCombinedShortOptions(t *testing.T
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validateAccountDockerRunArgs(tt.args, "codex")
+			err := validateAccountDockerRunArgs(tt.args, "codex", nil)
 			require.Errorf(t, err, "a combined short option mounted over the account boundary: %v", tt.args)
 			require.Contains(t, err.Error(), "account mount")
 		})
@@ -837,7 +1033,7 @@ func TestDockerAccount_RejectsIdentityEnvInCombinedShortOptions(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validateAccountDockerRunArgs(tt.args, "codex")
+			err := validateAccountDockerRunArgs(tt.args, "codex", nil)
 			require.Errorf(t, err, "a combined short option set an identity variable: %v", tt.args)
 			require.Contains(t, err.Error(), tt.wantErr)
 		})
@@ -849,6 +1045,10 @@ func TestDockerAccount_RejectsIdentityEnvInCombinedShortOptions(t *testing.T) {
 // whether a later `v` or `e` is an option or part of that character's value —
 // so it refuses and names the argument rather than guessing. A refusal is an
 // annoyance with an obvious remedy; an accept is a credential-boundary breach.
+// #7726 extended the same rule to an unknown shorthand with NOTHING guarded
+// behind it: at the end of a cluster it could still swallow the NEXT argument
+// as its value, and docker rejects it outright either way — walking past
+// reopens the bypass.
 func TestDockerAccount_RefusesUnreadableCombinedShortOptions(t *testing.T) {
 	tests := []struct {
 		name string
@@ -858,10 +1058,14 @@ func TestDockerAccount_RefusesUnreadableCombinedShortOptions(t *testing.T) {
 		{name: "unknown option before a harmless volume", args: []string{"-Xv", "/tmp/cache:/af-account-cache"}},
 		{name: "unknown option before an env", args: []string{"-Ze", "CODEX_API_KEY=repo-identity"}},
 		{name: "unknown option after a boolean", args: []string{"-itYv", "/tmp/other:/af-account"}},
+		// An unknown shorthand ending the cluster could swallow the NEXT
+		// argument as its value (docker itself refuses it either way), so it
+		// refuses rather than walking on (#7726).
+		{name: "unknown option trailing a boolean cluster", args: []string{"-itX", "-e", "CODEX_API_KEY=repo"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validateAccountDockerRunArgs(tt.args, "codex")
+			err := validateAccountDockerRunArgs(tt.args, "codex", nil)
 			require.Errorf(t, err, "an unreadable combined short option was accepted: %v", tt.args)
 			require.Contains(t, err.Error(), "combined short option")
 			require.Contains(t, err.Error(), tt.args[0], "the refusal must name the argument the operator has to fix")
@@ -878,17 +1082,17 @@ func TestDockerAccount_AllowsCombinedShortOptionsItCanRead(t *testing.T) {
 		args []string
 	}{
 		{name: "boolean cluster", args: []string{"-itd"}},
-		{name: "boolean cluster with an unknown trailer", args: []string{"-itX"}},
 		{name: "cluster mounting a similarly named path", args: []string{"-itv", "/tmp/cache:/af-account-cache"}},
 		{name: "cluster mounting a similarly named path inline", args: []string{"-itv/tmp/cache:/af-account-cache"}},
 		{name: "cluster setting a harmless variable", args: []string{"-ite", "TZ=UTC"}},
-		// -u takes a value, so Docker reads the `v` as the START of that value,
-		// not as --volume: `docker run -uv /tmp/evil:/af-account` fails with
-		// "invalid reference format" because the path became the IMAGE name,
-		// and nothing is mounted (measured on Docker 29.4.0). af reads it the
-		// same way rather than refusing an argument Docker never acts on.
-		{name: "value-taking option consumes the v", args: []string{"-uv", "/tmp/other:/af-account"}},
-		{name: "value-taking option consumes the e", args: []string{"-ue", "CODEX_API_KEY=repo-identity"}},
+		// -u takes a value, so Docker reads the `v`/`e` as the START of that
+		// value, not as --volume or --env: `docker run -uv img` mounts
+		// nothing (measured on Docker 29.4.0), and a spec-looking token after
+		// the cluster is a positional refused for its own reason (#7733 R1).
+		// af reads the cluster the same way — the guarded letter is inside
+		// -u's value and the next option is still parsed as an option.
+		{name: "value-taking option consumes the v", args: []string{"-uv", "--name", "x"}},
+		{name: "value-taking option consumes the e", args: []string{"-ue", "--name", "x"}},
 		{name: "inline user value containing guarded letters", args: []string{"-udev"}},
 		{name: "inline workdir value containing guarded letters", args: []string{"-w/workspace/service"}},
 		{name: "inline label value containing guarded letters", args: []string{"-lenv=prod"}},
@@ -896,28 +1100,56 @@ func TestDockerAccount_AllowsCombinedShortOptionsItCanRead(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			require.NoErrorf(t, validateAccountDockerRunArgs(tt.args, "codex"), "a readable combined short option was refused: %v", tt.args)
+			require.NoErrorf(t, validateAccountDockerRunArgs(tt.args, "codex", nil), "a readable combined short option was refused: %v", tt.args)
 		})
 	}
 }
 
-// TestDockerAccount_ClusterScanDoesNotSkipTheNextArgument is the trap the fix
-// had to avoid. Docker gives `-ie` the NEXT argument as its value, so a
-// validator that consumed that argument the way Docker does would step over a
-// real --mount written after the cluster and never check it. The scan stays
-// non-consumptive so every later argument is still examined on its own.
+// TestDockerAccount_ClusterScanDoesNotSkipTheNextArgument is the trap the
+// pflag-correct walk had to preserve: a combined short option that ends in a
+// value-taking shorthand consumes the NEXT argv element as that option's value
+// (measured: `docker run -ie -e --env=X=Y busybox env` sets X=Y, so `-ie`
+// swallows the following `-e`), so a REAL guarded flag written AFTER that value
+// must still be examined on its own — the walk consumes only the swallowed
+// value, never the flag that follows it. The refused cases below each place a
+// real --mount/--volume/-v after the cluster (or after the cluster's value),
+// and the guard still catches it; the allowed cases place a mount-shaped token
+// AS the cluster's swallowed value, which Docker never parses as a mount, so
+// the guard correctly leaves it through (the pre-pflag-correct walk refused
+// those by re-reading the swallowed value as a fresh flag — the over-refusal
+// mirror of the bare-shorthand bypass).
 func TestDockerAccount_ClusterScanDoesNotSkipTheNextArgument(t *testing.T) {
-	tests := [][]string{
-		{"-ie", "--mount", "type=bind,src=/tmp/other,dst=/af-account"},
-		{"-ie", "--mount", "type=bind,src=/tmp/other,DST=/af-account/.config"},
+	refused := [][]string{
+		// -it is all-boolean, so it consumes nothing and the --mount is real.
 		{"-it", "--mount", `type=bind,src=/tmp/other,"DST=/af-home"`},
+		// -tv consumes its own value (/tmp/cache:/af-account-cache), and the
+		// real --volume AFTER that value is still examined and refused.
 		{"-tv", "/tmp/cache:/af-account-cache", "--volume", "/tmp/other:/af-account"},
+		// -Xv is unreadable (X unknown) with a -v hiding behind it, so the
+		// cluster fails closed rather than guessing.
 		{"-Xv", "/tmp/cache:/af-account-cache", "-v", "/tmp/other:/af-account"},
 	}
-	for _, args := range tests {
-		t.Run(strings.Join(args, " "), func(t *testing.T) {
-			require.Errorf(t, validateAccountDockerRunArgs(args, "codex"),
-				"a mount after a combined short option escaped validation: %v", args)
+	for _, args := range refused {
+		t.Run("refused/"+strings.Join(args, " "), func(t *testing.T) {
+			require.Errorf(t, validateAccountDockerRunArgs(args, "codex", nil),
+				"a real guarded flag after a combined short option escaped validation: %v", args)
+		})
+	}
+	// The cluster's swallowed value is NOT a real flag, so a mount-shaped token
+	// that -ie consumes as its value (per pflag) installs nothing and the guard
+	// must NOT refuse it. The pre-fix non-consumptive walk re-read that value
+	// as a fresh --mount and refused a config Docker never mounts. A bare
+	// spec-shaped token after the cluster would be a positional, refused for
+	// its own reason (#7733 R1) — so the rows keep the mount-shaped token AS
+	// the swallowed value and end on real options.
+	allowed := [][]string{
+		{"-ie", "--mount", "-e", "TZ=UTC"},
+		{"-ie", "--mount=type=bind,src=/tmp/other,dst=/af-account"},
+	}
+	for _, args := range allowed {
+		t.Run("allowed/"+strings.Join(args, " "), func(t *testing.T) {
+			require.NoErrorf(t, validateAccountDockerRunArgs(args, "codex", nil),
+				"a mount-shaped token that the cluster consumes as its value must not be refused: %v", args)
 		})
 	}
 }
@@ -951,7 +1183,7 @@ func TestDockerAccount_AllowsExplicitBooleanShortOptions(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			require.NoErrorf(t, validateAccountDockerRunArgs(tt.args, "codex"),
+			require.NoErrorf(t, validateAccountDockerRunArgs(tt.args, "codex", nil),
 				"a valid explicit boolean was refused, which would stop the session from starting: %v", tt.args)
 		})
 	}
@@ -971,7 +1203,7 @@ func TestDockerAccount_ExplicitBooleanDoesNotHideALaterMount(t *testing.T) {
 	}
 	for _, args := range tests {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
-			require.Errorf(t, validateAccountDockerRunArgs(args, "codex"),
+			require.Errorf(t, validateAccountDockerRunArgs(args, "codex", nil),
 				"an explicit boolean shadowed a later guarded option: %v", args)
 		})
 	}
@@ -1012,7 +1244,7 @@ func TestDockerAccount_RejectsVolumesFrom(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validateAccountDockerRunArgs(tt.args, "codex")
+			err := validateAccountDockerRunArgs(tt.args, "codex", nil)
 			require.Errorf(t, err, "--volumes-from installed the donor's mounts over the account boundary: %v", tt.args)
 			require.Contains(t, err.Error(), "--volumes-from", "the refusal must name the option the operator has to remove")
 		})
@@ -1026,9 +1258,11 @@ func TestDockerAccount_RejectsVolumesFrom(t *testing.T) {
 // carrying `olumes-from`, which installs no donor volumes at all — measured,
 // `docker create -volumes-from donor …` fails with "Unable to find image
 // 'donor:latest' locally", because `donor` became the IMAGE. af reads it the
-// same way, as an ordinary -v value that names no protected path.
+// same way, as an ordinary -v value that names no protected path — and the
+// `donor` positional itself is refused like any other (#7733 R1), so the
+// fixture stops at the cluster.
 func TestDockerAccount_AllowsSingleDashVolumesFrom(t *testing.T) {
-	require.NoError(t, validateAccountDockerRunArgs([]string{"-volumes-from", "repo-donor"}, "codex"))
+	require.NoError(t, validateAccountDockerRunArgs([]string{"-volumes-from"}, "codex", nil))
 }
 
 // TestDockerAccount_RefusesEveryMountInstallingOption is the anti-recurrence
@@ -1062,7 +1296,7 @@ func TestDockerAccount_RefusesEveryMountInstallingOption(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.option, func(t *testing.T) {
-			require.Errorf(t, validateAccountDockerRunArgs(tt.args, "codex"),
+			require.Errorf(t, validateAccountDockerRunArgs(tt.args, "codex", nil),
 				"%s can install a filesystem at a container path and is not guarded", tt.option)
 		})
 	}
@@ -1093,7 +1327,7 @@ func TestDockerAccount_RejectsProtectedDeviceTargets(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validateAccountDockerRunArgs(tt.args, "codex")
+			err := validateAccountDockerRunArgs(tt.args, "codex", nil)
 			require.Errorf(t, err, "a --device wrote a node into the account boundary: %v", tt.args)
 			require.Contains(t, err.Error(), "--device")
 		})
@@ -1119,14 +1353,15 @@ func TestDockerAccount_AllowsHarmlessDeviceTargets(t *testing.T) {
 		{name: "similarly named path", args: []string{"--device", "/dev/sda:/af-account-cache/disk"}},
 		{name: "another similarly named path", args: []string{"--device", "/dev/sda:/af-accountant/disk"}},
 		{name: "inline spelling", args: []string{"--device=/dev/snd"}},
-		// pflag reads a single dash as a shorthand cluster, so `-device X` is
-		// `-d -e vice` and X becomes the IMAGE — measured: Docker fails with
-		// "invalid reference format" and installs no device at all.
-		{name: "single dash is not the option", args: []string{"-device", "/dev/zero:/af-account/.config/planted"}},
+		// pflag reads a single dash as a shorthand cluster, so `-device` is
+		// `-d -e vice`, never the device option — and a bare spec after it is
+		// a positional refused for its own reason (#7733 R1). The real flag
+		// after the cluster proves -device consumed nothing.
+		{name: "single dash is not the option", args: []string{"-device", "-e", "TZ=UTC"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			require.NoErrorf(t, validateAccountDockerRunArgs(tt.args, "codex"), "a harmless --device was refused: %v", tt.args)
+			require.NoErrorf(t, validateAccountDockerRunArgs(tt.args, "codex", nil), "a harmless --device was refused: %v", tt.args)
 		})
 	}
 }
@@ -1143,7 +1378,7 @@ func TestDockerAccount_DeviceScanDoesNotSkipALaterMount(t *testing.T) {
 	}
 	for _, args := range tests {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
-			require.Errorf(t, validateAccountDockerRunArgs(args, "codex"),
+			require.Errorf(t, validateAccountDockerRunArgs(args, "codex", nil),
 				"a guarded option after --device escaped validation: %v", args)
 		})
 	}
@@ -1208,7 +1443,7 @@ func TestDockerAccount_ChecksTheEffectiveDeviceTarget(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validateAccountDockerRunArgs([]string{"--device", tt.value}, "codex")
+			err := validateAccountDockerRunArgs([]string{"--device", tt.value}, "codex", nil)
 			if tt.refused {
 				require.Errorf(t, err, "a device node landed inside the account boundary: --device %s", tt.value)
 				require.Contains(t, err.Error(), "--device")

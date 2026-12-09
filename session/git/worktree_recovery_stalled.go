@@ -5,17 +5,32 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/internal/pathutil"
 )
 
-// Test seam for path resolution that stalls beneath the bounded worker.
-var boundedResolvePath = pathutil.ResolveForCompare
+// Test seam for path resolution that stalls beneath the bounded worker. It is
+// error-aware — it delegates to pathutil.ResolveForCompareWith rather than the
+// error-dropping ResolveForCompare convenience — so a walk that answered but
+// could not establish the spelling (a dangling symlink ancestor, or a
+// transient EIO/ESTALE/EACCES during the walk) is carried on the flight for
+// the one caller whose contract is "an UNRESOLVED root is REPORTED, never
+// guessed at" (the writer reap, #8126). Every other caller folds it back into
+// the lexical fallback spelling ResolveForCompare always returned, exactly as
+// before — see boundedResolveForCompare.
+var boundedResolvePath = func(path string) (string, error) {
+	return pathutil.ResolveForCompareWith(path, filepath.EvalSymlinks, os.Lstat)
+}
 
 // Test seam for a metadata syscall that stalls beneath the bounded worker.
 var boundedLstatPath = os.Lstat
+
+// Test seam for a symlink-following metadata syscall that stalls beneath the
+// bounded worker.
+var boundedStatPath = os.Stat
 
 // BoundedLstat runs os.Lstat through the shared identity-probe deadline (#3278
 // review). The destruction path's absence checks run while the caller holds
@@ -27,32 +42,53 @@ var boundedLstatPath = os.Lstat
 // blocked OS threads against the same stalled path until the stuck worker
 // finally returns and unpublishes itself.
 func BoundedLstat(path string) (os.FileInfo, error) {
+	return boundedPathInfo(boundedStatKey{path: path}, boundedLstatPath)
+}
+
+// BoundedStat is BoundedLstat for callers that must FOLLOW a final symlink, as
+// os.Stat does: a repository root may itself be a symlink (macOS /tmp is
+// /private/tmp), `.git` may be a symlink or a gitfile, and a bare layout's
+// HEAD/objects/refs are recognized by what they resolve to. It shares
+// BoundedLstat's deadline, flight table and timed-out latch, keyed apart by
+// whether the final component is followed — a Stat and an Lstat of one path
+// answer different questions, so neither may hand its result to the other.
+func BoundedStat(path string) (os.FileInfo, error) {
+	return boundedPathInfo(boundedStatKey{path: path, follow: true}, boundedStatPath)
+}
+
+// boundedStatKey names one flight: the path, and whether the probe follows a
+// final symlink.
+type boundedStatKey struct {
+	path   string
+	follow bool
+}
+
+func boundedPathInfo(key boundedStatKey, probe func(string) (os.FileInfo, error)) (os.FileInfo, error) {
 	boundedLstatFlights.Lock()
-	if active := boundedLstatFlights.byPath[path]; active != nil {
+	if active := boundedLstatFlights.byPath[key]; active != nil {
 		if active.timedOut {
 			boundedLstatFlights.Unlock()
 			return nil, fmt.Errorf(
 				"path check for %s is still running after an earlier deadline: %w",
-				path, context.DeadlineExceeded,
+				key.path, context.DeadlineExceeded,
 			)
 		}
 		boundedLstatFlights.Unlock()
-		return waitForBoundedLstat(path, active)
+		return waitForBoundedLstat(key, active)
 	}
 	flight := &boundedLstatFlight{done: make(chan struct{})}
-	boundedLstatFlights.byPath[path] = flight
+	boundedLstatFlights.byPath[key] = flight
 	boundedLstatFlights.Unlock()
-	lstat := boundedLstatPath
 	go func() {
-		flight.info, flight.err = lstat(path)
+		flight.info, flight.err = probe(key.path)
 		boundedLstatFlights.Lock()
-		if boundedLstatFlights.byPath[path] == flight {
-			delete(boundedLstatFlights.byPath, path)
+		if boundedLstatFlights.byPath[key] == flight {
+			delete(boundedLstatFlights.byPath, key)
 		}
 		close(flight.done)
 		boundedLstatFlights.Unlock()
 	}()
-	return waitForBoundedLstat(path, flight)
+	return waitForBoundedLstat(key, flight)
 }
 
 type boundedLstatFlight struct {
@@ -64,10 +100,10 @@ type boundedLstatFlight struct {
 
 var boundedLstatFlights = struct {
 	sync.Mutex
-	byPath map[string]*boundedLstatFlight
-}{byPath: map[string]*boundedLstatFlight{}}
+	byPath map[boundedStatKey]*boundedLstatFlight
+}{byPath: map[boundedStatKey]*boundedLstatFlight{}}
 
-func waitForBoundedLstat(path string, flight *boundedLstatFlight) (os.FileInfo, error) {
+func waitForBoundedLstat(key boundedStatKey, flight *boundedLstatFlight) (os.FileInfo, error) {
 	timer := time.NewTimer(relocationIdentityTimeout.Load())
 	defer timer.Stop()
 	select {
@@ -75,12 +111,12 @@ func waitForBoundedLstat(path string, flight *boundedLstatFlight) (os.FileInfo, 
 		return flight.info, flight.err
 	case <-timer.C:
 		boundedLstatFlights.Lock()
-		if boundedLstatFlights.byPath[path] == flight {
+		if boundedLstatFlights.byPath[key] == flight {
 			flight.timedOut = true
 			boundedLstatFlights.Unlock()
 			return nil, fmt.Errorf(
 				"timed out after %s while checking path %s: %w",
-				relocationIdentityTimeout.Load(), path, context.DeadlineExceeded,
+				relocationIdentityTimeout.Load(), key.path, context.DeadlineExceeded,
 			)
 		}
 		boundedLstatFlights.Unlock()
@@ -89,13 +125,48 @@ func waitForBoundedLstat(path string, flight *boundedLstatFlight) (os.FileInfo, 
 	}
 }
 
-// boundedResolveForCompare runs pathutil.ResolveForCompare through the shared
-// identity-probe deadline with a per-path flight and timed-out latch (#3278
-// review): symlink resolution stats real directories, so a permanently
+// boundedResolveForCompare runs the boundedResolvePath walk through the
+// shared identity-probe deadline with a per-path flight and timed-out latch
+// (#3278 review): symlink resolution stats real directories, so a permanently
 // stalled mount must neither wedge the caller nor accumulate one blocked
 // worker per retry. Joining by path is sound here — resolution depends only
 // on the path, not on any per-call snapshot.
+//
+// Its error is the DEADLINE alone. A walk that answered but could not
+// establish the spelling — a dangling symlink ancestor, a transient
+// EIO/ESTALE/EACCES — is folded back into the lexical fallback the
+// error-dropping pathutil.ResolveForCompare always returned, so every caller
+// keeps exactly the answer it had: a guessed spelling cannot equal another
+// path's resolved one, an unrelated unresolvable listing entry costs a
+// compare miss rather than a refusal, and a hooks-progress recorded parent
+// that no longer resolves still reads ENOENT at its next lstat.
+//
+// The ONE caller that may not take the guess is the worktree writer reap: a
+// lexical spelling is a root no process's kernel cwd carries once the path
+// has an unresolvable ancestor, so guessing reads as "no writers" — the
+// fail-open answer its contract ("an UNRESOLVED root is REPORTED, never
+// guessed at", #8126) exists to deny. It uses
+// boundedResolveForCompareReported.
 func boundedResolveForCompare(path string) (string, error) {
+	resolved, err := boundedResolveForCompareReported(path)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "", err
+	}
+	return resolved, nil
+}
+
+// boundedResolveForCompareReported is boundedResolveForCompare's flight with
+// the walk's own failure REPORTED rather than folded into the lexical
+// spelling (#8126). It shares the same per-path flight and the same deadline
+// — the latch and the deadline text are identical — but a completed walk
+// that could not establish the root's spelling reaches the caller as an
+// error alongside the fallback path: every resolution failure that is not
+// proven absence (EIO, ESTALE, ENOTCONN, EACCES, a symlink loop, a dangling
+// component). The writer reap is the sole caller, because every destructive
+// step behind it — `git worktree remove -f`, os.RemoveAll, the relocation
+// rename — must refuse when the reap could not establish what it was killing
+// under.
+func boundedResolveForCompareReported(path string) (string, error) {
 	resolveFlights.Lock()
 	if active := resolveFlights.byPath[path]; active != nil {
 		if active.timedOut {
@@ -113,7 +184,7 @@ func boundedResolveForCompare(path string) (string, error) {
 	resolveFlights.Unlock()
 	resolve := boundedResolvePath
 	go func() {
-		flight.resolved = resolve(path)
+		flight.resolved, flight.err = resolve(path)
 		resolveFlights.Lock()
 		if resolveFlights.byPath[path] == flight {
 			delete(resolveFlights.byPath, path)
@@ -127,6 +198,7 @@ func boundedResolveForCompare(path string) (string, error) {
 type resolveFlight struct {
 	done     chan struct{}
 	resolved string
+	err      error
 	timedOut bool
 }
 
@@ -140,7 +212,7 @@ func waitForResolveFlight(path string, flight *resolveFlight) (string, error) {
 	defer timer.Stop()
 	select {
 	case <-flight.done:
-		return flight.resolved, nil
+		return flight.resolved, flight.err
 	case <-timer.C:
 		resolveFlights.Lock()
 		if resolveFlights.byPath[path] == flight {
@@ -153,7 +225,7 @@ func waitForResolveFlight(path string, flight *resolveFlight) (string, error) {
 		}
 		resolveFlights.Unlock()
 		<-flight.done
-		return flight.resolved, nil
+		return flight.resolved, flight.err
 	}
 }
 

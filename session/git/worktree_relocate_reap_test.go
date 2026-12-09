@@ -2,6 +2,7 @@ package git
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -425,4 +426,63 @@ func TestArchiveWorktree_DoesNotReapWhenTheSubmoduleProbeRefusesTheMove(t *testi
 		t.Fatal("the reap ran for a relocation that was then refused: nothing moved, so nothing was stranded")
 	default:
 	}
+}
+
+// TestArchiveWorktree_RefusesWhenTheReapRootCannotBeResolved pins #8126 on the
+// relocation path: an unresolved reap root is UNKNOWN, not "no writers". The
+// old lexical fallback spelled no process's kernel cwd on a symlinked-ancestor
+// path, so the reap selected nothing and the move then relocated the tree out
+// from under a writer it could not even locate — the #3391 hazard through the
+// other door. The relocation must refuse like any other deadline on the path:
+// nothing moves, and the refusal is classified unestablished so teardown keeps
+// the record for the retry.
+func TestArchiveWorktree_RefusesWhenTheReapRootCannotBeResolved(t *testing.T) {
+	gw, _, srcPath := archiveTestWorktree(t)
+	dest := filepath.Join(testguard.CanonicalTempDir(t), "archived", "repoid", "arch")
+
+	stallResolveAt(t, srcPath)
+	useRelocationIdentityTimeoutForTest(t, 50*time.Millisecond)
+
+	err := gw.ArchiveWorktree(dest)
+
+	require.Error(t, err,
+		"a reap that could not resolve its root must refuse the relocation")
+	assert.True(t, errors.Is(err, ErrRelocateStateUnknown),
+		"the refusal must classify as a deadline on the path — unknown state, "+
+			"so teardown keeps the record and nothing is finalized on it: %v", err)
+	assert.True(t, pathExists(srcPath),
+		"the refused relocation must leave the source where it was")
+	assert.False(t, pathExists(dest), "nothing may have moved")
+}
+
+// TestArchiveWorktree_RefusesWhenTheReapRootCannotBeResolved_NonDeadline pins
+// #8126 on the relocation path for the NON-DEADLINE class the stallResolveAt-only
+// test above never covered: a resolution that ANSWERED but could not establish
+// the root's spelling — a dangling symlink ancestor, a transient EIO/ESTALE/
+// EACCES during the walk — which the resolver used to swallow as a guessed
+// lexical path with err=<nil>. With the stat answered and the resolve answering
+// unresolved, the reap reports the root it could not resolve, and the
+// relocation refuses as unestablished — latching the stalled record and
+// classifying as ErrRelocateStateUnknown so teardown keeps the record and does
+// not finalize (clearing the worktree pointer) on a path whose state was never
+// established. This is the same verdict a walk deadline gives, reached through
+// a failure class the #8126 tests never exercised, and NOT a deadline.
+func TestArchiveWorktree_RefusesWhenTheReapRootCannotBeResolved_NonDeadline(t *testing.T) {
+	gw, _, srcPath := archiveTestWorktree(t)
+	dest := filepath.Join(testguard.CanonicalTempDir(t), "archived", "repoid", "arch")
+
+	failResolveAsUnresolved(t, srcPath)
+
+	err := gw.ArchiveWorktree(dest)
+
+	require.Error(t, err,
+		"a reap that could not resolve its root must refuse the relocation")
+	assert.True(t, errors.Is(err, ErrRelocateStateUnknown),
+		"the refusal must classify as state-unknown — the same verdict a deadline on "+
+			"the path gives, so teardown keeps the record and nothing is finalized on it: %v", err)
+	assert.False(t, errors.Is(err, context.DeadlineExceeded),
+		"a non-deadline resolution failure is not a walk deadline — the one class the old stall tests covered")
+	assert.True(t, pathExists(srcPath),
+		"the refused relocation must leave the source where it was")
+	assert.False(t, pathExists(dest), "nothing may have moved")
 }

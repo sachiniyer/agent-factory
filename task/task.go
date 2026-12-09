@@ -116,18 +116,28 @@ type Task struct {
 	// they are next written anyway.
 	RepoID string `json:"repo_id,omitempty"`
 	// SandboxOwner is the id of the sandbox session whose credential created this
-	// task (#5571 W3.5). It is durable provenance the DAEMON writes — a sandbox's
-	// own value is overwritten — and every delivery re-checks against it: the
-	// target must still be an existing off-box session in the owner's project, and
-	// the delivery never auto-creates. Empty for every operator-created task.
-	// UpdateTask is refused to a sandbox credential, so it cannot be edited away
-	// by the agent it constrains.
+	// task (#5571 W3.5). It is durable provenance the DAEMON writes: AddTaskChecked
+	// clears any client-supplied value and stamps its sandboxOwner parameter, which
+	// the daemon fills from the authenticated credential (#7048). Every delivery
+	// re-checks against it: the target must still be an existing off-box session
+	// in the owner's project, and the delivery never auto-creates. Empty for every
+	// operator-created task. UpdateTask is refused to a sandbox credential, so it
+	// cannot be edited away by the agent it constrains.
 	SandboxOwner  string     `json:"sandbox_owner,omitempty"`
 	Program       string     `json:"program"`
 	Enabled       bool       `json:"enabled"`
 	CreatedAt     time.Time  `json:"created_at"`
 	LastRunAt     *time.Time `json:"last_run_at,omitempty"`
 	LastRunStatus string     `json:"last_run_status,omitempty"`
+	// LastRunTarget is the session title the last-run delivery targeted (#6590):
+	// the identity a restarted daemon re-arms an unproven send's
+	// re-verification — sent-unverified or sent-unconfirmed (#6819) — against.
+	// The task's own TargetSession is config and may have been retargeted since
+	// the verdict was stamped — only the delivery's recorded target can name
+	// the session the send actually went to.
+	// Daemon-owned, never patchable, stamped with a verdict timestamp; a create
+	// clears any client-supplied value (resetStoreOwnedFields, #7059).
+	LastRunTarget string `json:"last_run_target,omitempty"`
 	// LastRunID / LastRunStartedAt identify the run LastRunStatus describes
 	// (see RunKey, RecordRunStatus): daemon-owned, never patchable, and absent on
 	// rows written before they existed — a row without a key accepts any writer.
@@ -348,7 +358,7 @@ func RenderWatchPrompt(prompt, line string) string {
 // calls AddTaskChecked with the surface the request came from; this wrapper
 // exists for callers that genuinely have no surface to name.
 func AddTask(t Task) error {
-	_, err := AddTaskChecked(t, ActorUnknown, nil)
+	_, err := AddTaskChecked(t, ActorUnknown, nil, "")
 	return err
 }
 
@@ -368,13 +378,24 @@ var ErrTaskIDExists = errors.New("a task with this id already exists")
 //
 // actor names the surface the create came from; it is recorded as this task's
 // first audit entry (#3623).
-func AddTaskChecked(t Task, actor Actor, validate func(Task) error) (Task, error) {
+//
+// sandboxOwner is the id of the sandbox session whose credential created this
+// task (#5571 W3.5), or empty for an operator-created task. resetStoreOwnedFields
+// clears any client-supplied value on the embedded Task; this parameter re-stamps
+// the daemon's own value from the credential after the reset, so a client cannot
+// forge which credential a task's deliveries are held to. The daemon's addTask
+// passes the owner from the authenticated context; direct callers pass empty.
+func AddTaskChecked(t Task, actor Actor, validate func(Task) error, sandboxOwner string) (Task, error) {
 	if err := ValidateTaskID(t.ID); err != nil {
 		return Task{}, err
 	}
 	// Everything the STORE owns is reset here, as a class rather than one field
 	// at a time — see resetStoreOwnedFields.
 	t.resetStoreOwnedFields(nowFn())
+	// Re-stamp sandbox provenance after the reset cleared any client-supplied
+	// value. The daemon stamps the owner from the credential; an empty value is
+	// an operator-created task.
+	t.SandboxOwner = sandboxOwner
 	// Canonicalize before validating so validation judges exactly what will be
 	// stored — a whitespace-only target session must not validate as "no target
 	// session" and then behave as one at delivery time (#1892).
@@ -540,7 +561,7 @@ func DeleteAllTasks() error {
 		// Unlinks the PATH, including when it is a symlink — unchanged by #3672,
 		// which moved the write side to follow. The asymmetry is deliberate and
 		// mild here: a wipe that removed the target instead would leave the link
-		// dangling and the next `af task add` refusing it, and one that removed
+		// dangling and the next `af tasks add` refusing it, and one that removed
 		// both would delete a file in the user's dotfiles. Unlinking the link
 		// loses no data (the target keeps its content, and af stops reading it),
 		// so the conservative answer stands until #3672 says otherwise.
@@ -566,7 +587,7 @@ func GetTask(id string) (*Task, error) {
 		}
 	}
 
-	return nil, fmt.Errorf("task with id %q not found", id)
+	return nil, &NotFoundError{ID: id}
 }
 
 // randReader is the entropy source for GenerateID. It is a package variable so
@@ -648,6 +669,23 @@ func UpdateTaskStatus(taskID string, lastRunAt *time.Time, lastRunStatus string)
 	return updated, err
 }
 
+// UpdateTaskStatusForTarget is UpdateTaskStatus that also stamps the session
+// title the delivery targeted as LastRunTarget (#6590). The verdict's
+// re-verification must be re-armed against the session the send actually went
+// to, and the task's own TargetSession is config that a retarget may have moved
+// since — so the delivery records its target with the verdict. The stamp
+// applies only with a verdict timestamp: a nil lastRunAt status-only write
+// preserves whatever target the verdict write recorded, matching the
+// LastRunAt preservation rule.
+func UpdateTaskStatusForTarget(taskID string, lastRunAt *time.Time, lastRunStatus, target string) (Task, error) {
+	updated, _, err := updateTaskStatusLocked(taskID, lastRunAt, lastRunStatus, nil, func(t *Task) {
+		if lastRunAt != nil {
+			t.LastRunTarget = target
+		}
+	})
+	return updated, err
+}
+
 // UpdateTaskStatusIf is UpdateTaskStatus with a compare-and-set: guard sees the
 // task row as committed on disk, under the same file lock the write takes, and
 // the write happens only when it returns true (nil guard = always write). It is
@@ -708,7 +746,7 @@ func updateTaskStatusLocked(taskID string, lastRunAt *time.Time, lastRunStatus s
 		}
 
 		if !found {
-			return fmt.Errorf("task with id %q not found", taskID)
+			return &NotFoundError{ID: taskID}
 		}
 		if !applied {
 			return nil

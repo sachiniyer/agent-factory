@@ -16,6 +16,34 @@ var sweepOrphanContainers = session.SweepOrphanContainers
 // generation for this home leaked (#5564). Package-level for the same reason.
 var sweepOrphanSandboxTunnels = session.SweepOrphanSandboxTunnels
 
+// sweepStaleTunnelSocketDirs removes tunnel socket dirs a previous daemon
+// generation left under <home>/tunnels — only once the per-generation flock
+// proves its owner exited, so a live predecessor (an upgrade hand-off) keeps
+// its endpoints (#7495). Package-level for the same reason.
+var sweepStaleTunnelSocketDirs = session.SweepStaleTunnelSocketDirs
+
+// sweepStaleSetupPayloads removes af-setup/<id> staging dirs whose session id
+// has no remaining handle — payloads a ghost kill, a post-hook create
+// failure, or a dead daemon generation dropped without reclaiming (#6674
+// review). It runs through the same deferred path as the container sweep:
+// the skipped-repos defer applies identically, since an incomplete session
+// view cannot distinguish a stale payload from one a live rebuild still
+// consumes. Package-level so tests can stub the filesystem work.
+var sweepStaleSetupPayloads = session.SweepStaleSetupPayloads
+
+// sweepOrphanedStagingDirs removes docker-staging/<slug>-<hex> dirs no live
+// session record claims, once no container on this engine can still bind them
+// (#7590). It runs in the same deferred pass and under the same
+// skipped-repos gate — its keep sets are built in the same breath as the
+// container sweep's protected slugs — but deliberately AFTER the
+// createSweepMu admission barrier is released: a dir a mid-pass provision
+// minted (a restore's reprovision, a lazily registered row — paths the
+// barrier never covered) is kept by its recorded generation's held lock, not
+// by the snapshot, so the pass's filesystem reads and removals never hold
+// create admission with no deadline (#7616 R1/R3). Package-level so tests
+// can stub the docker and filesystem work.
+var sweepOrphanedStagingDirs = session.SweepOrphanedStagingDirs
+
 // stopSandboxTunnels stops every live sandbox tunnel this daemon spawned.
 // Registered as a RunDaemon defer at manager construction so every exit path —
 // SIGTERM, the Shutdown RPC, an early warm-up return — runs it. A session's own
@@ -92,6 +120,10 @@ func sweepStartupOrphanSandboxTunnels() {
 		return
 	}
 	sweepOrphanSandboxTunnels(canonical)
+	// The socket-dir half: remove dead generations' endpoint paths once their
+	// flock proves the owning daemon exited. Same "proof, never a guess" rule
+	// as the process sweep — a live predecessor's dir is never touched.
+	sweepStaleTunnelSocketDirs()
 }
 
 // runDeferredOrphanSweepIfReady runs the startup orphan sweep that was deferred
@@ -118,28 +150,51 @@ func sweepStartupOrphanSandboxTunnels() {
 // admission, not Snapshot/RefreshInstances and the other manager operations
 // that take m.mu alone — holding m.mu through external Docker work would stall
 // the whole daemon on an unavailable engine. The slug collection is inlined
-// because dockerReapProtectedSlugs acquires m.mu itself.
+// because a factored helper would acquire m.mu itself.
+//
+// The staging-dir sweep does NOT ride the barrier: its candidacy is proven
+// by each candidate's recorded generation lock — which covers every mint
+// path, not only the creates the barrier admits (#7616 R1) — so it runs
+// after createSweepMu is released, keeping its reads and removals off the
+// admission path entirely (#7616 R3). The container sweep cannot move out
+// the same way: its protected set is only as fresh as the snapshot, which
+// is exactly what the barrier exists to keep coherent.
 func runDeferredOrphanSweepIfReady(manager *Manager) {
 	homeID, err := configDirForReap()
 	if err != nil {
 		return
 	}
 	manager.createSweepMu.Lock()
-	defer manager.createSweepMu.Unlock()
 	manager.mu.Lock()
 	if !manager.deferredOrphanSweepArmed || len(manager.skippedRepos) > 0 {
 		manager.mu.Unlock()
+		manager.createSweepMu.Unlock()
 		return
 	}
 	manager.deferredOrphanSweepArmed = false
-	// Collect the protected slugs inline under the already-held m.mu (instead of
-	// calling dockerReapProtectedSlugs, which acquires m.mu itself) so the
-	// snapshot and the sweep stay in lockstep under createSweepMu.
+	// Collect the protected slugs inline under the already-held m.mu (a factored
+	// helper would acquire m.mu itself) so the snapshot and the sweep stay in
+	// lockstep under createSweepMu. The setup-payload keep set is built in the
+	// same breath — it is complete exactly when the slug set is, and incomplete
+	// exactly when it is not.
 	titles := make([]string, 0, len(manager.instances)+len(manager.pendingCreates))
+	keepIDs := make(map[string]bool, len(manager.instances)+len(manager.pendingCreates))
+	keepStaging := make(map[string]bool)
 	for _, inst := range manager.instances {
 		titles = append(titles, inst.Title)
+		keepIDs[inst.ID] = true
+		// The docker-staging keep set is per NAME, not per slug: a tombstoned
+		// row still owns its <slug>-<hex> dir through the teardown handle,
+		// while a slug alone cannot name which of two same-title provisions
+		// staged it. Rows whose cleanup carries no staging claim contribute
+		// nothing — a dir they never recorded is the orphan this pass exists
+		// to reclaim.
+		if name := inst.DockerStagingDirClaim(); name != "" {
+			keepStaging[name] = true
+		}
 	}
 	for key, pending := range manager.pendingCreates {
+		keepIDs[pending.ID] = true
 		if _, settled := manager.instances[key]; settled {
 			continue
 		}
@@ -152,6 +207,19 @@ func runDeferredOrphanSweepIfReady(manager *Manager) {
 	log.InfoLog.Printf("orphan sweep: running the deferred destructive pass; every skipped repo's instances.json now parses AND its rows re-materialize, so the protected set is complete.")
 	manager.mu.Unlock()
 	sweepOrphanContainers(homeID, slugs)
+	sweepStaleSetupPayloads(keepIDs)
+	manager.createSweepMu.Unlock()
+	// The staging sweep runs AFTER the admission barrier is released: a dir
+	// minted mid-pass — by a restore's reprovision, a lazily registered row,
+	// handoff or move, none of which take createSweepMu — is kept by its
+	// recorded generation's held lock, proven at decision time rather than
+	// assumed by the earlier snapshot (#7616 R1). So the pass needs nothing
+	// the barrier gives it, and its filesystem reads, Docker calls and
+	// removals must never hold create admission with no deadline (#7616 R3).
+	// It still runs after the container sweep, so a same-slug orphan
+	// container is already gone when it lists — a dir whose binder was just
+	// reaped is reclaimed in the same pass (#7590).
+	sweepOrphanedStagingDirs(homeID, keepStaging, slugs)
 }
 
 // launchDeferredOrphanSweepIfReady starts the deferred orphan sweep on a
@@ -206,31 +274,4 @@ func launchDeferredOrphanSweepIfReady(manager *Manager, stopCh <-chan struct{}, 
 		}
 		runDeferredOrphanSweepIfReady(manager)
 	}()
-}
-
-// dockerReapProtectedSlugs returns the af.session label slugs of every session
-// the manager knows about — live instances AND still-provisioning pending creates
-// (the #2549 window where a container exists but no Instance does yet) — so the
-// orphan-container sweep (#2194) never reaps a container whose session is alive or
-// mid-create. Titles are collected under the lock; slugging happens after so the
-// lock stays short.
-func (m *Manager) dockerReapProtectedSlugs() map[string]bool {
-	m.mu.Lock()
-	titles := make([]string, 0, len(m.instances)+len(m.pendingCreates))
-	for _, inst := range m.instances {
-		titles = append(titles, inst.Title)
-	}
-	for key, pending := range m.pendingCreates {
-		if _, settled := m.instances[key]; settled {
-			continue
-		}
-		titles = append(titles, pending.Title)
-	}
-	m.mu.Unlock()
-
-	slugs := make(map[string]bool, len(titles))
-	for _, t := range titles {
-		slugs[session.Slugify(t)] = true
-	}
-	return slugs
 }

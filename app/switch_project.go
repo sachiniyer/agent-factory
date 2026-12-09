@@ -1,17 +1,14 @@
 package app
 
 import (
-	"context"
 	"fmt"
 	"path/filepath"
-	"sort"
 	"strings"
-	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/sachiniyer/agent-factory/config"
-	"github.com/sachiniyer/agent-factory/internal/pathutil"
+	"github.com/sachiniyer/agent-factory/daemon"
 	"github.com/sachiniyer/agent-factory/internal/projectclone"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session"
@@ -26,7 +23,7 @@ import (
 // registering a new repo on the fly. The picker navigates like the instances
 // rail (up/k, down/j over the full list); there is no search.
 func (m *home) showProjectPickerOverlay() (tea.Model, tea.Cmd) {
-	projects, registryDegraded, snapshotDegraded := m.buildProjectListWithSnapshotStatus()
+	projects, registryDegraded, snapshotErr := m.buildProjectListWithSnapshotStatus()
 	m.projectPickerOverlay = overlay.NewProjectPickerOverlay(projects, m.repoRoot)
 	m.projectPickerOverlay.SetDegraded(registryDegraded)
 	// Surface the snapshot-fetch failure as a first-class degraded state so
@@ -34,7 +31,7 @@ func (m *home) showProjectPickerOverlay() (tea.Model, tea.Cmd) {
 	// project's live count, and the consent copy reads those counts, so the
 	// dialog could otherwise claim "no live sessions" for a project whose
 	// live sessions the daemon will still archive and tear down (#1973/#1985).
-	m.projectPickerOverlay.SetSnapshotDegraded(snapshotDegraded)
+	m.projectPickerOverlay.SetSnapshotDegraded(snapshotErr != nil)
 	if isRemoteTarget() {
 		// The picker's registry rows come from the LOCAL config.ListProjects
 		// and its path input resolves on THIS filesystem, but a rebind would
@@ -51,468 +48,17 @@ func (m *home) showProjectPickerOverlay() (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// buildProjectList derives the picker's project list with zero config: it fetches
-// the daemon's cross-repo session snapshot and groups it by repo root for the
-// session counts, then unions in the root_agents opt-ins and the active project.
-// Used by the on-demand ctrl+p picker, which fetches synchronously; the always-
-// visible Projects section rebuilds from buildProjectListFrom on the background
-// poll instead (no second on-loop RPC). The returned degraded flag covers only
-// the registry read; the picker's own snapshot-fetch failure is reported by
-// buildProjectListWithSnapshotStatus.
-func (m *home) buildProjectList() ([]overlay.Project, bool) {
-	projects, registryDegraded, _ := m.buildProjectListWithSnapshotStatus()
-	return projects, registryDegraded
-}
-
-// projectSnapshotFetchTimeout bounds the cross-repo snapshot read the project
-// picker and the Projects section make synchronously on the event loop. It is
-// deliberately short — the loop is parked for up to this long — where
-// rebindConflictRefreshTimeout bounds the same fetch off-loop and can afford
-// ten seconds. A var so tests can shrink it.
-var projectSnapshotFetchTimeout = 3 * time.Second
-
-// buildProjectListWithSnapshotStatus is buildProjectList, also reporting whether
-// the picker's cross-repo session snapshot fetch FAILED. The failure is a
-// first-class degraded state, distinct from the registry read's: the union
-// still renders (registry, active root, root_agents), but every project's
-// SessionCount/InPlaceCount in it is silently zeroed, so a confirm dialog built
-// from those counts can claim "It has no live sessions" for a project whose
-// live sessions the daemon will still archive and tear down (#1973/#1985). The
-// picker's destructive D path gates on this third return; callers that are not
-// destructive consumers of the counts (refreshSidebarProjects) drop it via
-// buildProjectList.
-func (m *home) buildProjectListWithSnapshotStatus() ([]overlay.Project, bool, bool) {
-	// This runs on the bubbletea event loop (Ctrl+P, launch, project switch,
-	// add/delete/rebind completion), and the local daemon transport bounds only
-	// the dial, so a daemon that accepts the connection and never answers would
-	// park Update — key input, repaint and the Ctrl+C hard exit with it — until
-	// the process is killed (#6045). The deadline rides the transport read, and
-	// its expiry lands in the same snapshotDegraded path as any failed fetch.
-	ctx, cancel := context.WithTimeout(context.Background(), projectSnapshotFetchTimeout)
-	defer cancel()
-	data, err := allReposSnapshotFetcher(ctx)
-	snapshotDegraded := false
-	if err != nil {
-		if ctx.Err() != nil {
-			err = fmt.Errorf("no answer from the daemon within %s: %w", projectSnapshotFetchTimeout, err)
-		}
-		log.WarningLog.Printf("project picker: failed to list cross-repo sessions: %v", err)
-		snapshotDegraded = true
-		data = nil
-	}
-	projects, registryDegraded := m.buildProjectListFrom(data)
-	return projects, registryDegraded, snapshotDegraded
-}
-
-// buildProjectListFrom derives the project list from an already-fetched cross-repo
-// session snapshot: it groups the sessions by repo root for the counts, then
-// unions in the root_agents opt-ins and the active project so repos with no live
-// session still appear. Names are the repo basename; ties break by root. Split
-// out from buildProjectList so the background poll can reuse the all-repos data
-// it already fetched off-loop rather than issuing a second daemon RPC.
-// The second return reports a DEGRADED registry read (#3298): the union can
-// still render from the other sources, but presenting it as complete would be
-// a failed read shown as an empty result — every registered sessionless
-// project silently vanishes from the picker. Callers surface the degradation.
-func (m *home) buildProjectListFrom(data []session.InstanceData) ([]overlay.Project, bool) {
-	projects, registryDegraded, _ := m.buildProjectListFromCounted(data)
-	return projects, registryDegraded
-}
-
-// buildProjectListFromCounted is buildProjectListFrom, also reporting the
-// resolution budgets the poll opened — one per uncached path, in the order they
-// were opened (#3710).
-//
-// The ledger is here rather than at resolveProjectPaths because the budgets are
-// a property of the POLL: this is what reads the durable registry before it
-// resolves anything, so that every candidate the registry names is uncached and
-// budgeted in the same round as the snapshot's own paths. A test asserting that
-// one stalled path did not spend a healthy one's opportunity has to see the
-// round the poll actually opened, not one it assembled for itself.
-func (m *home) buildProjectListFromCounted(data []session.InstanceData) ([]overlay.Project, bool, []projectPathProbeBudget) {
-	type projectAggregate struct {
-		root         string
-		rootPriority int
-		count        int
-		inPlace      int
-	}
-	projectsByID := map[string]*projectAggregate{}
-
-	// Read the durable registry before resolving any paths so every uncached
-	// candidate can start its bounded Git probe together. A single stalled path
-	// must not consume the entire opportunity of an inactive worktree that comes
-	// later in the snapshot or registry.
-	if isRemoteTarget() {
-		projects, degraded := m.buildRemoteProjectList(data)
-		return projects, degraded, nil
-	}
-	registryDegraded := false
-	registeredProjects, err := config.ListProjects()
-	if err != nil {
-		registryDegraded = true
-		log.WarningLog.Printf("failed to read the project registry for the switcher: %v", err)
-		registeredProjects = nil
-	}
-	paths := make([]string, 0, len(data)+len(registeredProjects)+1)
-	for _, d := range data {
-		if !session.IsArchivedData(d) && d.Worktree.RepoPath != "" {
-			paths = append(paths, d.Path)
-		}
-	}
-	for _, project := range registeredProjects {
-		if !project.PathExists {
-			// Absence is stronger than the short cache TTL: discard the cached
-			// spelling immediately so it cannot override a surviving worktree.
-			delete(m.projectPathResolutions, project.Root)
-		}
-		paths = append(paths, project.Root)
-	}
-	if m.appConfig != nil {
-		for path := range m.appConfig.RootAgents {
-			paths = append(paths, config.ExpandTilde(path))
-		}
-	}
-	paths = append(paths, m.repoRoot)
-	resolvedPaths, probeBudgets := m.resolveProjectPaths(paths)
-	resolvePath := func(path string) projectPathResolution { return resolvedPaths[path] }
-	ensure := func(resolved projectPathResolution, priority int) *projectAggregate {
-		if resolved.id == "" || resolved.root == "" {
-			return nil
-		}
-		aggregate := projectsByID[resolved.id]
-		if aggregate == nil {
-			aggregate = &projectAggregate{}
-			projectsByID[resolved.id] = aggregate
-		}
-		if aggregate.root == "" || priority > aggregate.rootPriority {
-			aggregate.root = resolved.root
-			aggregate.rootPriority = priority
-		}
-		return aggregate
-	}
-
-	// inPlace counts the subset of each repo's live sessions that delete-project
-	// tears down instead of archiving (#1973). Keyed off the SAME predicate the
-	// daemon applies in deleteProject — Instance.IsExternalWorktree(), which is
-	// exactly Worktree.ExternalWorktree on the wire (ToInstanceData sets it from
-	// gitWorktree.IsExternalWorktree(), and both read false when no worktree is
-	// attached). Deriving it here, from the snapshot that already yields the
-	// total, keeps the dialog's split as faithful as the count beside it.
-	for _, d := range data {
-		// Only LIVE sessions define an "active project" (#1735): a repo whose
-		// sessions are all archived is not an active project — its archived rows
-		// live in the sidebar's Archived group and are restorable, which brings
-		// the project back. This is what makes delete-project (archive every live
-		// session) drop the repo from the list, and restore re-add it.
-		if session.IsArchivedData(d) {
-			continue
-		}
-		identityPath := d.Worktree.RepoPath
-		if identityPath == "" {
-			continue
-		}
-		// RepoPath is the durable recorded identity. Hash it without walking
-		// through Git so a deliberately retained pre-#3358 row cannot be adopted
-		// by an enclosing, unrelated repository merely because its old parent
-		// path now resolves there.
-		identity := projectPathResolution{
-			id: config.RepoIDFromRoot(filepath.Clean(identityPath)), root: filepath.Clean(identityPath),
-		}
-		// Path is the requested operational workspace. Prefer it only when Git
-		// proves it belongs to the session's recorded identity; this collapses a
-		// bare.git identity and bare-wt workspace into one selectable project
-		// without letting an unrelated stale path relabel the row (#3358).
-		workspace := resolvePath(d.Path)
-		if workspace.id != identity.id {
-			workspace = identity
-		}
-		aggregate := ensure(workspace, 1)
-		if aggregate == nil {
-			continue
-		}
-		aggregate.count++
-		if d.Worktree.ExternalWorktree {
-			aggregate.inPlace++
-		}
-	}
-
-	// The #2456 union: derived (live sessions above) ∪ registry ∪ root_agents. The
-	// registry (config.ListProjects, the #2355 durable project store the daemon writes
-	// via RegisterProject) is what NEW adds land in; the root_agents opt-in is kept in
-	// the union for repos registered before the add-verb rewire, so an existing opt-in
-	// keeps its switcher entry. Both are on-disk config read in-process here, exactly
-	// as the counts above come from the daemon's session snapshot passed in.
-	// A registration is a durable claim about a PATH, so it may only lend a
-	// repository's identity to the union once Git vouches for that exact
-	// workspace and its checkout marker (#3358 review). Without the proof a
-	// registered nested checkout that lost its .git metadata, or a path taken
-	// over by another checkout, resolves upward into an unrelated enclosing
-	// repository and merges its row here — where switching opens that foreign
-	// checkout and delete-project aims at its sessions and root-agent state.
-	//
-	// An unproven entry is not dropped: it falls back to the identity hashed
-	// from its own recorded root, exactly as a retained session row does above,
-	// so a registered project on a stalled or missing checkout keeps its own
-	// row instead of vanishing or borrowing an ancestor's.
-	provenRegistryIDs := m.resolveRegisteredProjectIdentities(registeredProjects)
-	// registryRecordByRow maps each registry record to the row id the union
-	// below assigns it — the resolved repo id when Git proves the recorded
-	// root, else the reconciled recorded identity (the same split the union
-	// makes). It is what lets a row carry the record's prj_… id — what `b`
-	// rebinds — and its path_exists flag, so the picker can offer rebind only
-	// where there is a registration to move and flag a checkout that is gone.
-	registryRecordByRow := make(map[string]config.Project, len(registeredProjects))
-	// recordedIdentities remembers which identity each registry row lent to a
-	// path, so the root_agents union below can ask rather than re-hash.
-	recordedIdentities := make(map[string]string, len(registeredProjects))
-	for _, project := range registeredProjects {
-		if project.Root == "" {
-			continue
-		}
-		resolved := resolvePath(project.Root)
-		provenID, proven := provenRegistryIDs[project.Root]
-		rootPriority := 2
-		switch {
-		case proven:
-			resolved.id = provenID
-		default:
-			// IDENTITY and ROOT SPELLING are separate decisions here, and an
-			// unproven row answers them differently.
-			//
-			// Its identity is the one it RECORDED, never a hash of its path
-			// (#3530 review id 3914971730): hashing splits the row from
-			// sessions stored under the real id — most visibly once a bare
-			// repository's linked worktree disappears — and for a legacy row
-			// with nothing recorded it recreates the real/invented collision
-			// this change removes.
-			//
-			// Its path, though, is exactly what could not be verified, so it
-			// must not outrank a live workspace for the spelling the user is
-			// shown: a vanished or replaced registry root would otherwise
-			// relabel a project with a directory that is no longer there.
-			// Below session priority, but still above nothing — a registered
-			// project with no sessions is still named by its recorded root.
-			resolved = projectPathResolution{
-				id: config.ReconciledRepoIDForProject(project), root: filepath.Clean(project.Root),
-			}
-			rootPriority = 0
-		}
-		// Keyed by the CANONICAL spelling: a root_agents key is written by a
-		// human, through whatever symlink they had, while a record stores the
-		// path registration resolved (#2110's rule — macOS `/var` ->
-		// `/private/var` makes the two unequal every time).
-		recordedIdentities[pathutil.ResolveForCompare(filepath.Clean(project.Root))] = resolved.id
-		registryRecordByRow[resolved.id] = project
-		ensure(resolved, rootPriority)
-	}
-	if m.appConfig != nil {
-		for path := range m.appConfig.RootAgents {
-			expanded := config.ExpandTilde(path)
-			resolved := resolvePath(expanded)
-			// A root_agents key is a PATH, and an unresolvable one falls back
-			// to its own hash — which is no longer any project's identity now
-			// that a registered project is addressed by the identity it
-			// RECORDED (#3530 review id 3916912933). Unioned under that hash it
-			// becomes a second row for one project: zero sessions, nothing to
-			// open, and a delete that is refused because delete-project
-			// normalizes the same path back to the recorded identity.
-			//
-			// Only the FALLBACK defers to the record. A key whose path Git
-			// still resolves belongs to the repository actually there, exactly
-			// as rootAgentKeyMatchesRepo reads it — availability is not
-			// identity, and a stale row must not claim a live checkout.
-			//
-			// The active workspace is excluded explicitly: its resolution is
-			// pre-seeded from the identity opening the home already
-			// established, so it carries no probe timestamp and would
-			// otherwise look like a fallback.
-			priority := 2
-			// Only a probe that ANSWERED "not a repository" may hand this key
-			// to a registry row (#3530 review id 3918120760). A timed-out probe
-			// leaves resolvedAt zero exactly as a genuinely absent path does,
-			// and the daemon will apply this key to whatever repository is
-			// actually there — so deferring on an unanswered probe hides a live
-			// occupant behind a stale row and sends delete-project an
-			// inconsistent id/path pair.
-			if resolved.answeredNotARepo && expanded != m.repoRoot {
-				if recorded, ok := recordedIdentities[pathutil.ResolveForCompare(filepath.Clean(expanded))]; ok && recorded != "" {
-					resolved.id = recorded
-					// Identity and root SPELLING are separate decisions, the
-					// same split an unproven registry row makes above (#3530
-					// review id 3917445677). This key's path is the one that
-					// could not be resolved, so it must not outrank a live
-					// session's workspace for what the user is shown and
-					// switched to — the row would collapse correctly and then
-					// name a directory that is not there.
-					priority = 0
-				}
-			}
-			ensure(resolved, priority)
-		}
-	}
-	// The active workspace is the best selectable spelling and wins over a
-	// registry or session snapshot that names another linked worktree.
-	ensure(resolvePath(m.repoRoot), 3)
-
-	projects := make([]overlay.Project, 0, len(projectsByID))
-	for repoID, aggregate := range projectsByID {
-		projects = append(projects, overlay.Project{
-			RepoID:       repoID,
-			Name:         filepath.Base(aggregate.root),
-			Root:         aggregate.root,
-			SessionCount: aggregate.count,
-			InPlaceCount: aggregate.inPlace,
-		})
-	}
-	sort.Slice(projects, func(i, j int) bool {
-		if projects[i].Name != projects[j].Name {
-			return projects[i].Name < projects[j].Name
-		}
-		return projects[i].Root < projects[j].Root
-	})
-	for i := range projects {
-		if rec, ok := registryRecordByRow[projects[i].RepoID]; ok {
-			projects[i].RegistryID = rec.ID
-			projects[i].RegistryRoot = rec.Root
-			projects[i].RegistryCheckoutID = rec.CheckoutID
-			projects[i].MissingPath = !rec.PathExists
-		}
-	}
-	return projects, registryDegraded, probeBudgets
-}
-
-// projectRows maps the discovered project list into Projects-section rows,
-// marking the active project so the section highlights where the rail is scoped.
-func (m *home) projectRows(projects []overlay.Project) []ui.SidebarProject {
-	rows := make([]ui.SidebarProject, 0, len(projects))
-	for _, p := range projects {
-		rows = append(rows, ui.SidebarProject{
-			RepoID:       p.RepoID,
-			Name:         p.Name,
-			Root:         p.Root,
-			SessionCount: p.SessionCount,
-			InPlaceCount: p.InPlaceCount,
-			Active:       p.Root == m.repoRoot,
-		})
-	}
-	return rows
-}
-
-// sidebarProjectRows is projectRows' inverse for the merge fallback in
-// applySidebarProjects: a pane row has no registry fields, so the converted row
-// is session-derived — the merge preserves it unconditionally, and the coalesce
-// grafts a fresh registration's identity back onto it when the RepoID matches.
-func sidebarProjectRows(rows []ui.SidebarProject) []overlay.Project {
-	projects := make([]overlay.Project, 0, len(rows))
-	for _, r := range rows {
-		projects = append(projects, overlay.Project{
-			RepoID:       r.RepoID,
-			Name:         r.Name,
-			Root:         r.Root,
-			SessionCount: r.SessionCount,
-			InPlaceCount: r.InPlaceCount,
-		})
-	}
-	return projects
-}
-
-// registryBackedRows filters a row set to the registry-backed half — the rows
-// a degraded registry read cannot prove absent, for a merge where the session
-// snapshot is live truth and the old session rows would only shadow it.
-func registryBackedRows(rows []overlay.Project) []overlay.Project {
-	registry := make([]overlay.Project, 0, len(rows))
-	for _, r := range rows {
-		if r.RegistryID != "" {
-			// Both callers run this only when the session snapshot landed and
-			// the REGISTRY read degraded, so the snapshot is the authority on
-			// counts: a repo it does not count has none. A preserved row that
-			// a fresh session row later claims gets the live counts grafted on
-			// (#4888 review); carrying the stale tallies instead would keep
-			// dead sessions on screen for as long as the registry stays
-			// degraded.
-			r.SessionCount = 0
-			r.InPlaceCount = 0
-			registry = append(registry, r)
-		}
-	}
-	return registry
-}
-
-// refreshSidebarProjects rebuilds the bottom Projects section from the same
-// cross-repo discovery the ctrl+p picker uses (buildProjectList). Pushed at
-// launch and on project switch (paths that fetch synchronously).
-func (m *home) refreshSidebarProjects() {
-	projects, registryDegraded := m.buildProjectList()
-	m.setSidebarProjects(projects, registryDegraded)
-}
-
-// setSidebarProjects is the funnel every Projects-section update flows
-// through: it records the applied row set in sidebarProjects (the merge
-// source a session-snapshot failure reads) before rendering it.
-func (m *home) setSidebarProjects(projects []overlay.Project, registryDegraded bool) {
-	m.sidebarProjects = projects
-	m.projects.SetProjects(m.projectRows(projects))
-	m.projects.SetDegraded(registryDegraded)
-	m.syncProjectsHint()
-}
-
-// refreshSidebarProjectsFromSnapshot rebuilds the Projects rows from the all-repos
-// session snapshot the background poll already fetched off-loop, so the always-
-// visible counts stay live when sessions change in ANOTHER repo — without a
-// second on-loop daemon RPC. A fetch error leaves the last-known rows intact
-// (like handleSnapshot/refreshTasks). Returns whether the visible rows changed.
-func (m *home) refreshSidebarProjectsFromSnapshot(data []session.InstanceData, fetchErr error) bool {
-	projects, registryDegraded := m.buildProjectListFrom(data)
-	return m.applySidebarProjects(projects, registryDegraded, fetchErr)
-}
-
-// applySidebarProjects pushes an already-built project list into the Projects
-// section, for callers that built the list for another consumer too — the
-// section and that consumer must describe the SAME registry read (#4888
-// review). A fetch error means the SESSION half never answered; the registry
-// half may still have read fine, so the section merges the fresh registry
-// rows into its last-known set rather than discarding them — a rebind that
-// moved a record between polls would otherwise leave the old root on screen
-// indefinitely while the poll stays unhealthy (#4888 review). Returns whether
-// the visible rows changed.
-func (m *home) applySidebarProjects(projects []overlay.Project, registryDegraded bool, fetchErr error) bool {
-	if fetchErr != nil || registryDegraded {
-		if fetchErr != nil {
-			log.WarningLog.Printf("failed to refresh projects section: %v", fetchErr)
-		}
-		old := m.sidebarProjects
-		if len(old) == 0 {
-			// The pane can already hold rows the shadow never recorded —
-			// installed before the field existed, or by a direct SetProjects.
-			// An unseeded shadow would merge from nil and empty the visible
-			// list behind a warning it cannot confirm (#4888 review); the
-			// pane's current rows are the last-known set either way.
-			old = sidebarProjectRows(m.projects.Projects())
-		}
-		if fetchErr == nil {
-			// The session snapshot landed — only the registry read degraded.
-			// Old session rows are stale duplicates of the fresh live ones;
-			// only registry-backed rows have absence left unproven.
-			old = registryBackedRows(old)
-		}
-		projects = overlay.MergePreservingSessionRows(old, projects, registryDegraded)
-	}
-	changed := m.projects.SetProjects(m.projectRows(projects))
-	m.sidebarProjects = projects
-	if m.projects.SetDegraded(registryDegraded) {
-		changed = true
-	}
-	m.syncProjectsHint()
-	return changed
-}
-
 // switchToProjectRoot resolves a Projects-section row's repo root and switches
-// the rail to it, reusing the #1461 switchProject path. A root that no longer
-// resolves (repo moved/removed) surfaces an error rather than silently doing
-// nothing. Switching to the already-active project is a no-op inside
-// switchProject.
-func (m *home) switchToProjectRoot(root string) (tea.Model, tea.Cmd) {
-	repo, err := m.repoContextForSelection(root, "")
+// the rail to it, reusing the #1461 switchProject path. repoID and checkoutID
+// are the row's recorded identity; in local mode repoContextForSelection
+// refuses to switch when the checkout at root is not the one the row recorded
+// (a stale row whose checkout was replaced, re-initialized in place, or absorbed
+// by an enclosing repo), so the rail cannot be silently re-scoped onto a foreign
+// checkout. A root that no longer resolves (repo moved/removed) surfaces an
+// error rather than silently doing nothing. Switching to the already-active
+// project is a no-op inside switchProject.
+func (m *home) switchToProjectRoot(root, repoID, checkoutID string) (tea.Model, tea.Cmd) {
+	repo, err := m.repoContextForSelection(root, repoID, checkoutID)
 	if err != nil {
 		return m, m.handleError(fmt.Errorf("cannot open project %q: %w", filepath.Base(root), err))
 	}
@@ -533,10 +79,11 @@ func (m *home) handleStateSwitchProject(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if msg.String() == "D" {
 		if proj, ok := m.projectPickerOverlay.HighlightedProject(); ok {
 			// The picker's session counts come from the cross-repo snapshot
-			// buildProjectList fetches on Ctrl+P; a fetch failure zeros every
-			// project's count, and deleteProjectConfirmMessage's "total == 0"
-			// consent branch is "It has no live sessions — it just leaves the
-			// projects list" — a destructive action consented to on copy the
+			// buildProjectListWithSnapshotStatus fetches on Ctrl+P; a fetch
+			// failure zeros every project's count, and
+			// deleteProjectConfirmMessage's "total == 0" consent branch is "It
+			// has no live sessions — it just leaves the projects list" — a
+			// destructive action consented to on copy the
 			// data behind it never confirmed while the daemon still archives
 			// and tears down whatever live sessions actually exist (#1973/#1985).
 			// Fail closed like switchProject does on its own snapshot fetch:
@@ -544,14 +91,30 @@ func (m *home) handleStateSwitchProject(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			// re-opens it (a fresh Ctrl+P triggers a fresh fetch) to retry once
 			// the daemon is healthy.
 			if m.projectPickerOverlay.SnapshotDegraded() {
-				return m, m.handleNotice(fmt.Errorf(
-					"cannot delete project %q: live-session counts are unavailable (the cross-repo snapshot fetch failed); "+
-						"close the picker (Esc) and reopen it (Ctrl+P) to retry",
-					proj.Name))
+				return m, m.handleNotice(deleteProjectUncheckedError(proj.Name,
+					"close the picker (Esc) and reopen it (Ctrl+P) to retry"))
 			}
-			model, cmd := m.handleDeleteProject(ui.SidebarProject{RepoID: proj.RepoID, Name: proj.Name, Root: proj.Root, SessionCount: proj.SessionCount, InPlaceCount: proj.InPlaceCount})
+			model, cmd := m.handleDeleteProject(ui.SidebarProject{RepoID: proj.RepoID, Name: proj.Name, Root: proj.Root, SessionCount: proj.SessionCount, InPlaceCount: proj.InPlaceCount}, m.projectPickerOverlay.SnapshotDegraded())
 			if m.state == stateConfirm && m.confirmationOverlay != nil {
-				m.confirmationOverlay.OnCancel = func() { m.state = stateSwitchProject }
+				// Cancel returns to the picker underneath — while it IS still
+				// the picker this dialog opened over. A delete completing
+				// while the confirmation is open invalidates the retained
+				// overlay (invalidateProjectPicker): its rows were captured
+				// before that delete and cannot be shown again. The pointer
+				// check is how cancel tells its own picker from one the
+				// completion tore down; an invalidated one is replaced by a
+				// fresh build — the same fetch Ctrl+P performs — so Esc still
+				// returns to a picker, just one whose rows postdate the delete,
+				// never the captured set that could re-enter the deleted
+				// project.
+				picker := m.projectPickerOverlay
+				m.confirmationOverlay.OnCancel = func() {
+					if m.projectPickerOverlay == picker {
+						m.state = stateSwitchProject
+					} else {
+						m.showProjectPickerOverlay()
+					}
+				}
 			}
 			return model, cmd
 		}
@@ -578,7 +141,7 @@ func (m *home) handleStateSwitchProject(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	var target *config.RepoContext
 	if proj, ok := m.projectPickerOverlay.SelectedProject(); ok {
-		repo, err := m.repoContextForSelection(proj.Root, proj.RepoID)
+		repo, err := m.repoContextForSelection(proj.Root, proj.RepoID, proj.RegistryCheckoutID)
 		if err != nil {
 			m.closeProjectPicker()
 			return m, m.handleError(fmt.Errorf("cannot open project %q: %w", proj.Name, err))
@@ -691,29 +254,59 @@ func (m *home) closeProjectPicker() {
 	m.state = stateDefault
 }
 
-// switchProject re-scopes the running TUI to repo in place (#1461): it flushes
-// the outgoing project's view state, tears down its panes (and their live
-// termpane PTYs), resets the projection, then re-primes everything — sidebar,
-// tasks, hooks, view state — from the new project's daemon snapshot, which the
-// daemon already filters by repoID (so the sidebar shows ONLY the new project).
-// New sessions/tabs then target the new repoRoot. A no-op when already viewing
-// repo.
-func (m *home) switchProject(repo *config.RepoContext) (tea.Model, tea.Cmd) {
-	if repo.ID == m.repoID {
-		return m, nil
+// invalidateProjectPicker drops the retained project-picker overlay when an
+// async delete completes. The overlay builds its row list once at open time
+// (pre-selecting the active project), and nothing on the add/delete/rebind
+// completion paths rebuilds it, so a project a mutation just removed would
+// remain a selectable row; Enter would then re-commit a switch into the deleted
+// project, reviving the zombie active scope the #4741 rescope had just cleared.
+//
+// "Retained" is broader than "open": a picker launched `D` stays live
+// underneath its own delete confirmation (stateConfirm) so cancel can return
+// to it — a state-scoped close would skip it there, and the confirmation's
+// OnCancel would restore stateSwitchProject over the stale rows (#7525
+// review). The overlay is therefore dropped whatever the model's state; the
+// state reset fires only when the picker was the visible overlay, leaving a
+// confirmation or any other view sitting over it alone. What replaces it — if
+// anything — is not decided here: an open picker's user re-opens with Ctrl+P,
+// and a cancelled picker-confirmation rebuilds through its OnCancel, both
+// landing on rows built after the delete — exactly as the rebind flow's "the
+// refreshed list is where the user sees what happened" convention prescribes.
+//
+// Used by handleProjectDeleted to mirror the rebind flow, which closes the
+// picker on every owned async outcome. The delete flow carries no ownership
+// token (the rebind flow does), so a delete dispatched from one picker
+// invalidates one reopened mid-flight; the race rebuilds from the
+// still-current registry and dismisses rather than re-enters, so it is a
+// transient dismissal rather than the correctness hazard the invalidation
+// prevents.
+func (m *home) invalidateProjectPicker() {
+	if m.projectPickerOverlay == nil {
+		return
 	}
+	m.projectPickerOverlay = nil
+	if m.state == stateSwitchProject {
+		m.state = stateDefault
+	}
+}
 
-	// Fetch the INCOMING project's snapshot FIRST, while the outgoing project is
-	// still fully intact. Everything below this point is unconditional mutation
-	// with no way back — the panes are torn down and the projection reset — so a
-	// fetch failure (a wedged or unreachable daemon, common against a remote
-	// target) must abort here, leaving the current project exactly as it was,
-	// rather than stranding the TUI on the new repoID with an empty sidebar
-	// (#1788).
-	data, err := m.fetchColdStartSnapshot(repo.ID)
-	if err != nil {
-		return m, m.handleError(fmt.Errorf("failed to load sessions for %s: %w", filepath.Base(repo.Root), err))
-	}
+// resolveSwitchProjectConfig is the incoming project's config read, a seam so
+// tests can stand in a config that cannot be read in time.
+var resolveSwitchProjectConfig = config.ResolveConfigForRepo
+
+// commitProjectSwitch re-scopes the running TUI to repo in place (#1461) from
+// the snapshot switchProject fetched for it: it flushes the outgoing project's
+// view state, tears down its panes (and their live termpane PTYs), resets the
+// projection, then re-primes everything — sidebar, tasks, hooks, view state —
+// from the new project's snapshot, which the daemon already filters by repoID
+// (so the sidebar shows ONLY the new project). New sessions/tabs then target the
+// new repoRoot. Everything here is unconditional mutation with no way back, which
+// is why it runs only once the fetch has succeeded (#1788).
+func (m *home) commitProjectSwitch(repo *config.RepoContext, data []session.InstanceData, skipped []daemon.SkippedRepo) (tea.Model, tea.Cmd) {
+	// Fold the incoming project's skipped set into the retained set before the
+	// scope flips (#6986): rows and skip state came from the one response, and
+	// a skipped project just entered must never look like a clean empty one.
+	m.mergeSkippedReposFor(repo.ID, skipped)
 
 	// Persist the OUTGOING project's pane/selection state under its still-current
 	// repoID before anything changes.
@@ -727,10 +320,31 @@ func (m *home) switchProject(repo *config.RepoContext) (tea.Model, tea.Cmd) {
 	m.store.ResetInstances()
 	m.initialPaneOpened = false
 	m.hasLastTUIViewState = false
+	// Drop the outgoing project's visibility state so the incoming restore
+	// consumes a fresh auto-hide baseline (#1535). closePaneWindow removes each
+	// pane from the store but leaves m.visiblePanes pointing at the (now
+	// closed) outgoing panes; on the switch path the restore-time relayout
+	// runs at REAL terminal dimensions — not the (0,0)→fallback→nil the
+	// cold-launch contract assumes — so a non-empty previousVisible keeps the
+	// len(previousVisible)==0 gate in relayout() from firing. The baseline is
+	// never consumed, restored panes that do not fit are silently auto-hidden,
+	// and the lingering baseline can later raise a misattributed notice on an
+	// unrelated fallback→recovery resize. Clearing both fields here makes the
+	// switch-path restore behave exactly like cold launch: the first sized
+	// relayout sees an empty previousVisible, consumes the baseline the
+	// incoming restore seeds, and surfaces the "X hidden — too narrow" notice
+	// for any restored pane the terminal cannot fit.
+	m.visiblePanes = nil
+	m.restoredPaneBaseline = nil
 
 	m.repoID = repo.ID
 	m.repoRoot = repo.Root
+	m.repoIdentityRoot = repo.IdentityRoot
 	m.sidebar.SetProjectName(filepath.Base(repo.Root))
+	// The skipped-repo standing line was composed under the outgoing scope —
+	// its labels resolve through m.repoID, which only now points at the
+	// incoming project. Recompose so an incoming skipped repo names its root.
+	m.applyStandingNotice()
 
 	// Re-resolve the new project's default program for future sessions.
 	// BranchPrefix and other machine preferences are global-only, so they do not
@@ -757,10 +371,17 @@ func (m *home) switchProject(repo *config.RepoContext) (tea.Model, tea.Cmd) {
 		if m.appConfig != nil {
 			m.program = m.appConfig.DefaultProgram
 		}
+		m.programUnknown = false
 		m.store.SetHookCount(0)
 		m.hooksPane.SetCommands(nil)
 		m.hooksPane.SetReadOnly(remoteHooksReadOnlyReason())
-	} else if resolved, err := config.ResolveConfigForRepo(repo); err == nil {
+	} else if resolved, err := resolveSwitchProjectConfig(repo); err == nil {
+		// A local project has an on-this-machine checkout, so the hooks pane is
+		// editable again — clear any read-only reason registry mode (or, via the
+		// remote branch above, a prior remote target) left on it. SetReadOnly("")
+		// is a no-op when the pane is already editable, and does not discard.
+		m.hooksPane.SetReadOnly("")
+		m.programUnknown = false
 		// A project that sets no default_program already arrives here as the
 		// global default: ResolveConfig seeds DefaultProgram from the global
 		// config and only overwrites it with a non-empty in-repo value, and a
@@ -777,6 +398,10 @@ func (m *home) switchProject(repo *config.RepoContext) (tea.Model, tea.Cmd) {
 		m.store.SetHookCount(len(resolved.PostWorktreeCommands))
 		m.hooksPane.SetCommands(resolved.PostWorktreeCommands)
 	} else {
+		// Same: the incoming local project's checkout is on this machine even
+		// though its config could not be read, so the pane is editable (an add
+		// would save to the new m.repoRoot). Clear the registry/remote reason.
+		m.hooksPane.SetReadOnly("")
 		log.WarningLog.Printf("switch project: failed to resolve config for %s: %v", repo.Root, err)
 		// Clear the hooks pane so the OUTGOING project's hooks cannot leak into
 		// the new project. m.repoRoot already points at the new project, so a save
@@ -790,8 +415,19 @@ func (m *home) switchProject(repo *config.RepoContext) (tea.Model, tea.Cmd) {
 		// default — the value a project that expresses no preference gets. This
 		// branch is where the leak actually shipped, because it was the one path
 		// that left m.program untouched.
-		if m.appConfig != nil {
+		//
+		// A config that could not be READ in time is different: the project may
+		// well express a preference, and the global default is not it. Hold no
+		// default at all, and mark it, so the form asks the daemon rather than
+		// show — and, with an account chosen, pin — the global agent as this
+		// project's (#7079).
+		switch {
+		case config.ResolveWentUnanswered(err):
+			m.program = ""
+			m.programUnknown = true
+		case m.appConfig != nil:
 			m.program = m.appConfig.DefaultProgram
+			m.programUnknown = false
 		}
 	}
 
@@ -811,6 +447,10 @@ func (m *home) switchProject(repo *config.RepoContext) (tea.Model, tea.Cmd) {
 		// list must not follow the user into this one.
 		m.automations.TaskPane().ResetTasks(tasks)
 	}
+	// Re-seed the create form's default path from the incoming project's repo
+	// root (a daemon-host path remotely); SetCreateDefaultPath also drops the
+	// remembered createPath so the outgoing project's prefill cannot follow.
+	m.automations.TaskPane().SetCreateDefaultPath(m.repoRoot)
 
 	m.restoreTUIViewStateOnLaunch()
 	// Re-derive the Projects section for the new scope so its active marker and
@@ -819,19 +459,4 @@ func (m *home) switchProject(repo *config.RepoContext) (tea.Model, tea.Cmd) {
 	m.focusTreeForNav()
 	m.relayout()
 	return m, tea.Sequence(tea.WindowSize(), m.selectionChanged())
-}
-
-// handleRemoteAddProject registers a project on the target daemon. The path is a
-// path ON THE DAEMON'S HOST, so nothing here probes it with this machine's git
-// or filesystem: it is validated only for shape (absolute, or ~/…, never
-// relative) and sent as typed — the daemon expands ~ against its own home and
-// owns every other check. Unlike the local add there is no optimistic switch, so
-// handleProjectAdded reports a refusal instead of logging it.
-func (m *home) handleRemoteAddProject(path string) (tea.Model, tea.Cmd) {
-	if _, err := config.ResolveDaemonHostPath(path); err != nil {
-		m.projectPickerOverlay.SetAddError(err.Error())
-		return m, nil
-	}
-	m.closeProjectPicker()
-	return m, m.addProjectCmd(path)
 }

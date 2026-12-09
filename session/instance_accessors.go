@@ -336,6 +336,23 @@ func (i *Instance) GetRepoPath() string {
 	return gw.GetRepoPath()
 }
 
+// GetRepoIdentityPath returns the session's repository identity root — the
+// bare common directory for a session of a bare repo, the main root
+// otherwise — whichever backend the session runs on. It prefers the live
+// worktree's answer (which tracks relocation) and falls back to the identity
+// recorded at create, the same pair of sources ToInstanceData's
+// Worktree.RepoPath projects.
+func (i *Instance) GetRepoIdentityPath() string {
+	i.mu.RLock()
+	gw := i.gitWorktree
+	fallback := i.repoIdentityPath
+	i.mu.RUnlock()
+	if gw != nil {
+		return gw.GetRepoPath()
+	}
+	return fallback
+}
+
 // PostWorktreeHooksDone returns a channel that is closed once the instance's
 // post-worktree hooks (post_worktree_commands) have finished running, or nil
 // when no hook run is in flight — no worktree yet, an external worktree that
@@ -513,155 +530,6 @@ func (i *Instance) ResolvedPaneTrustedExecutable() string {
 		return ""
 	}
 	return ts.TrustedExecutable()
-}
-
-// RuntimeProgram returns durable evidence of the override-resolved base command
-// used by the last positively established agent runtime. It is intentionally
-// empty for legacy or uncertain records; Program is intent, not runtime proof.
-func (i *Instance) RuntimeProgram() string {
-	i.mu.RLock()
-	defer i.mu.RUnlock()
-	return i.runtimeProgram
-}
-
-// RuntimeProgramEvidence binds one runtime command to the lifecycle generation
-// in which it was observed. Its generation is deliberately opaque outside the
-// session package; callers can only validate it through Instance.
-type RuntimeProgramEvidence struct {
-	program    string
-	generation uint64
-}
-
-// Program returns the resolved command captured by this evidence.
-func (e RuntimeProgramEvidence) Program() string { return e.program }
-
-// ObserveRuntimeProgram captures the command and its invalidation generation
-// under the same instance lock.
-func (i *Instance) ObserveRuntimeProgram() RuntimeProgramEvidence {
-	i.mu.RLock()
-	defer i.mu.RUnlock()
-	return RuntimeProgramEvidence{
-		program:    i.runtimeProgram,
-		generation: i.runtimeEvidenceGeneration.Load(),
-	}
-}
-
-// RuntimeProgramEvidenceCurrent reports whether no runtime-command or
-// lifecycle transition has superseded evidence since it was observed. It is
-// lock-free so daemon callers can validate inside Manager.mu without reversing
-// the manager/instance lock order.
-func (i *Instance) RuntimeProgramEvidenceCurrent(evidence RuntimeProgramEvidence) bool {
-	return evidence.generation == i.runtimeEvidenceGeneration.Load()
-}
-
-// CommitRuntimeProgramEvidence runs commit only while evidence still describes
-// this instance's current runtime generation. The read lock is the commit
-// boundary: every lifecycle or runtime replacement that invalidates evidence
-// owns i.mu for writing, so either that invalidation lands first and commit is
-// refused, or it waits until commit returns.
-//
-// commit must not call methods that acquire i.mu. It is intended for a small
-// external side effect whose truth depends on this evidence, such as emitting a
-// diagnostic about the runtime command.
-func (i *Instance) CommitRuntimeProgramEvidence(evidence RuntimeProgramEvidence, commit func()) bool {
-	i.mu.RLock()
-	defer i.mu.RUnlock()
-	if evidence.generation != i.runtimeEvidenceGeneration.Load() {
-		return false
-	}
-	commit()
-	return true
-}
-
-// setRuntimeProgram records a command only after a launch boundary positively
-// established the replacement runtime. The surrounding lifecycle transition
-// owns UpdatedAt and the durable checkpoint; touching here would count one
-// runtime replacement twice.
-func (i *Instance) setRuntimeProgram(program string) {
-	i.setRuntimeLaunch(program, nil)
-}
-
-// setRuntimeLaunch records a positively established launch: the resolved base
-// command plus, when the pane answers, the pane root's (pid, kernel start-time)
-// identity — the pair that lets a later reattach prove the process standing
-// behind the reused tmux name is still the launch af made (#5066). A pane query
-// that cannot answer records the command alone; the record then verifies
-// nothing on reattach and ages out exactly like a pre-evidence launch.
-func (i *Instance) setRuntimeLaunch(program string, ts *tmux.TmuxSession) {
-	if strings.TrimSpace(program) == "" {
-		return
-	}
-	pid := 0
-	var startID uint64
-	if ts != nil {
-		if pane, err := ts.PaneRootProcess(); err == nil {
-			pid, startID = pane.PID, pane.StartID
-		}
-	}
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	i.setRuntimeEvidenceLocked(program, pid, startID)
-}
-
-func (i *Instance) setRuntimeProgramLocked(program string) {
-	i.setRuntimeEvidenceLocked(program, 0, 0)
-}
-
-func (i *Instance) setRuntimeEvidenceLocked(program string, pid int, startID uint64) {
-	if i.runtimeProgram == program && i.runtimePID == pid && i.runtimeStartID == startID {
-		return
-	}
-	// Invalidate lock-free consumers before publishing the replacement value.
-	// A consumer may validate while holding a different owner lock and therefore
-	// cannot take i.mu to close this ordering edge.
-	i.runtimeEvidenceGeneration.Add(1)
-	i.runtimeProgram = program
-	i.runtimePID = pid
-	i.runtimeStartID = startID
-}
-
-// settleReattachVerification probes the pane behind the reused tmux name ONCE
-// and settles the recorded runtime claim to match the answer: a positive
-// (pid, start-time) match keeps the claim and reports verified; anything else
-// — a different process, an unanswerable probe, a record carrying no identity
-// — is unverified, and the persisted claim is retired if there was one. Both
-// answers come from the SAME probe so the task-run verdict and the evidence
-// clear can never disagree about which pane answered (#4222 review: two
-// separate probes let a pane respawned between them read verified to the
-// interruption classifier while the clear saw the mismatch).
-//
-// verified answers the task-run question on the Lost-restore path — a pane
-// that appears while the session was believed dead and cannot prove it is the
-// prompted agent is treated as a replacement. claimRetired is the load path's
-// deliberately narrower predicate: a tmux name surviving a routine daemon
-// restart is the EXPECTED same-runtime case, so only a recorded claim that
-// failed verification marks a replacement there — a row carrying none (a
-// legacy record) has nothing to distrust and stays a pure reattach.
-func (i *Instance) settleReattachVerification(ts *tmux.TmuxSession) (verified, claimRetired bool) {
-	i.mu.RLock()
-	oldProgram, pid, startID := i.runtimeProgram, i.runtimePID, i.runtimeStartID
-	i.mu.RUnlock()
-	if pid > 0 && ts != nil {
-		if same, err := ts.PaneRootProcessMatches(pid, startID); err == nil && same {
-			// Provably the same launch: keep the claim.
-			return true, false
-		}
-	}
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	// Re-check under the write lock: a launch boundary that committed fresh
-	// evidence while the pane query ran must not lose it to this verdict.
-	if i.runtimeProgram != oldProgram || i.runtimePID != pid || i.runtimeStartID != startID {
-		return false, false
-	}
-	if i.runtimeProgram == "" && i.runtimePID == 0 {
-		return false, false
-	}
-	i.runtimeEvidenceGeneration.Add(1)
-	i.runtimeProgram = ""
-	i.runtimePID = 0
-	i.runtimeStartID = 0
-	return false, true
 }
 
 // SetTmuxSession sets the agent tab's tmux session for testing purposes,
@@ -888,4 +756,31 @@ func (i *Instance) AddWebTabForTest(name, url string) {
 	defer i.mu.Unlock()
 	i.Tabs = append(i.Tabs, &Tab{ID: newTabID(), Name: name, Kind: TabKindWeb, URL: url})
 	i.touchLocked()
+}
+
+// DockerStagingDirClaim returns the docker-staging dir base name this
+// session's cleanup record still owns — the <slug>-<hex> leaf under
+// <AF home>/docker-staging that teardown removes on reap (#7577 item 2, the
+// #7590 keep set). "" on a non-docker backend, a backend carrying no cleanup
+// handle, or a restored handle whose recorded name failed the ownership shape
+// — in each case no teardown will reach the dir, so the staging sweep treats
+// the name as unclaimed.
+func (i *Instance) DockerStagingDirClaim() string {
+	// i.mu must span the backend read AND runtimeCleanupData's cleanup-pointer
+	// copy: resetRemoteRuntime and clearDischargedRuntimeCleanup nil
+	// b.cleanup under the same write lock, so currentBackend's snapshot alone
+	// leaves the copy racing the clear (ToInstanceData does the same pair
+	// under i.mu). A "" read after the clear is also the right answer — the
+	// discharge follows a confirmed reap, so the dir is already unowned.
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	provider, ok := i.backend.(runtimeCleanupProvider)
+	if !ok {
+		return ""
+	}
+	data := provider.runtimeCleanupData()
+	if data == nil || data.Docker == nil {
+		return ""
+	}
+	return data.Docker.StagingDir
 }

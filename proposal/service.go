@@ -20,6 +20,14 @@ type Session struct {
 	// OffBox is true when the session's workspace is not on the daemon host
 	// (docker, ssh, sandbox), so its agent cannot open the store's files.
 	OffBox bool
+	// Ready means the agent is idle and its pane takes input.
+	Ready bool
+	// Paused means a client holds the pane's delivery hold (an attached TUI
+	// or a mid-line draft), so a paste could splice into the user's input.
+	Paused bool
+	// NoAgent means the session has no live pane to deliver into (dead, lost,
+	// archived, or not loaded): a delivery is owed until the agent is back.
+	NoAgent bool
 }
 
 // Host is the daemon side of the service: session lookup, the session's Docs
@@ -37,11 +45,9 @@ type Host interface {
 	CloseDocsTabs(sessionID, slug string) (string, error)
 	// Publish sends a proposal.changed event.
 	Publish(Change)
-	// SendPrompt delivers a push prompt to the session through the same path
+	// SendPrompt delivers a prompt to the session through the same path
 	// as af sessions send-prompt.
 	SendPrompt(sessionID, prompt string) (Delivery, error)
-	// PublishPush sends a proposal.push event.
-	PublishPush(PushStatus)
 }
 
 // Change is the payload of a proposal.changed event. Commit is nil for an
@@ -74,6 +80,14 @@ type Summary struct {
 	Rules            string   `json:"rules,omitempty"`
 	Tab              string   `json:"tab,omitempty"`
 	TabError         string   `json:"tab_error,omitempty"`
+	// RulesDelivery reports what a request that asked for the contract to be
+	// delivered to the agent did with it: "delivered", "unconfirmed", "held"
+	// (still owed to the agent), or "failed". It is empty when the request did
+	// not ask for delivery.
+	RulesDelivery string `json:"rules_delivery,omitempty"`
+	// RulesError is why the contract did not reach the agent for the
+	// "held"/"unconfirmed"/"failed" states above.
+	RulesError string `json:"rules_error,omitempty"`
 }
 
 // DetachResult is the result of Service.Detach.
@@ -114,10 +128,11 @@ type Service struct {
 	mu      sync.Mutex
 	watch   watchState
 	lastSet map[string]map[string][]string
-	// push maps session id → push state.
-	push  map[string]*pushEntry
-	now   func() time.Time
-	spawn func(func())
+	// briefs maps session id → briefing send state (the durable debt lives on
+	// the session's briefing marker; this is only the in-flight send's guard).
+	briefs map[string]*briefEntry
+	now    func() time.Time
+	spawn  func(func())
 	// fence refuses a save that arrives after a later save of the same writer.
 	fence fenceTable
 }
@@ -125,7 +140,7 @@ type Service struct {
 // NewService returns a service that uses host.
 func NewService(host Host) *Service {
 	return &Service{
-		host: host, watch: newWatchState(), push: map[string]*pushEntry{},
+		host: host, watch: newWatchState(), briefs: map[string]*briefEntry{},
 		now: time.Now, spawn: func(f func()) { go f() },
 	}
 }
@@ -291,8 +306,10 @@ func (s *Service) Get(t Target, slug string) (*Detail, error) {
 }
 
 // Start creates proposal slug for the session, attaches the session, and opens
-// its Docs tab.
-func (s *Service) Start(sessionID, slug string, docs []string) (*Summary, error) {
+// its Docs tab. deliverRules asks the service to deliver the rules to the
+// agent as a prompt (the web's start); a plain false only returns them for
+// the caller to show (the CLI's start).
+func (s *Service) Start(sessionID, slug string, docs []string, deliverRules bool) (*Summary, error) {
 	if err := ValidateSlug(slug); err != nil {
 		return nil, err
 	}
@@ -316,12 +333,13 @@ func (s *Service) Start(sessionID, slug string, docs []string) (*Summary, error)
 	if own, err := r.store.Head(); err == nil {
 		s.publishSnapshot(r, before, own)
 	}
-	return s.attach(r, slug)
+	return s.attach(r, slug, deliverRules)
 }
 
 // Attach attaches the session to proposal slug and opens its Docs tab. With
-// an empty slug it reports the current proposal again.
-func (s *Service) Attach(sessionID, slug string) (*Summary, error) {
+// an empty slug it reports the current proposal again. deliverRules delivers
+// the rules to the agent as a prompt like Start's flag.
+func (s *Service) Attach(sessionID, slug string, deliverRules bool) (*Summary, error) {
 	r, err := s.sessionTarget(sessionID)
 	if err != nil {
 		return nil, err
@@ -336,7 +354,7 @@ func (s *Service) Attach(sessionID, slug string) (*Summary, error) {
 		}
 		slug = current
 	}
-	return s.attach(r, slug)
+	return s.attach(r, slug, deliverRules)
 }
 
 func refuseOffBox(r *resolved) error {
@@ -346,7 +364,7 @@ func refuseOffBox(r *resolved) error {
 	return fmt.Errorf("session %q runs off-box (docker/ssh/sandbox), so its agent cannot open the proposal docs on the daemon host: start or attach the proposal from a session with a local worktree", r.session.Title)
 }
 
-func (s *Service) attach(r *resolved, slug string) (*Summary, error) {
+func (s *Service) attach(r *resolved, slug string, deliverRules bool) (*Summary, error) {
 	if err := refuseOffBox(r); err != nil {
 		return nil, err
 	}
@@ -369,9 +387,17 @@ func (s *Service) attach(r *resolved, slug string) (*Summary, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := r.store.Attach(slug, r.session.ID); err != nil {
+	if deliverRules {
+		// The attachment and the briefing debt commit together, so the
+		// briefing machinery can never see an attach whose contract is not yet owed.
+		err = r.store.AttachOwing(slug, r.session.ID)
+	} else {
+		err = r.store.Attach(slug, r.session.ID)
+	}
+	if err != nil {
 		return nil, err
 	}
+	s.invalidateBrief(r.session.ID)
 	s.publishSnapshot(r, before, "")
 	info, err := s.summary(r, slug)
 	if err != nil {
@@ -383,6 +409,9 @@ func (s *Service) attach(r *resolved, slug string) (*Summary, error) {
 		info.TabError = err.Error()
 	} else {
 		info.Tab = tab
+	}
+	if deliverRules {
+		s.brief(r, slug, info)
 	}
 	return info, nil
 }
@@ -406,6 +435,7 @@ func (s *Service) Detach(sessionID string) (*DetachResult, error) {
 		if _, err := r.store.Detach(r.session.ID); err != nil {
 			return nil, err
 		}
+		s.invalidateBrief(r.session.ID)
 		return &DetachResult{Detached: true}, nil
 	}
 	if err != nil {
@@ -421,6 +451,7 @@ func (s *Service) Detach(sessionID string) (*DetachResult, error) {
 	if _, err := r.store.Detach(r.session.ID); err != nil {
 		return nil, err
 	}
+	s.invalidateBrief(r.session.ID)
 	return res, nil
 }
 
@@ -430,7 +461,6 @@ func (s *Service) Changes(sessionID string) (*Changes, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer s.markUnsentStale("", "", r.session.ID)
 	before, err := r.store.Head()
 	if err != nil {
 		return nil, err
@@ -469,7 +499,6 @@ func (s *Service) Checkpoint(sessionID string) (*Checkpoint, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer s.markUnsentStale("", "", r.session.ID)
 	before, err := r.store.Head()
 	if err != nil {
 		return nil, err
@@ -653,7 +682,6 @@ func (s *Service) SaveFenced(t Target, slug, doc, text, base, writer string, seq
 	switch {
 	case res.saved:
 		s.committed(r, slug, file, res.Commit, AuthorHuman)
-		s.noteHumanSave(r, slug)
 	case res.snapshotted:
 		s.committed(r, slug, file, res.Commit, AuthorExternal)
 	default:

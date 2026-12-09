@@ -93,9 +93,9 @@ func sessionExistsReportingAnswer(cmdExec cmd.Executor, name string) (existsOrUn
 // affirmative evidence got fooled anyway. Callers that treat "alive" as EVIDENCE
 // must take this form; callers that merely need a bool keep the lie, knowingly.
 //
-// Its caller kind is probeNewName (Start's pre-spawn gate) — socket-ENOENT is
-// plain absence. Existing-session callers use ProbeSessionLiveness or Restore's
-// probeRestore instead (see probeKind).
+// It is Start's pre-spawn gate — socket-ENOENT is plain absence. Existing-
+// session callers use ProbeSessionLiveness or Restore's probeRestore instead
+// (see probeKind).
 func (t *TmuxSession) ProbeSession() (exists bool, known bool) {
 	return probeSession(t.cmdExec, t.sanitizedName)
 }
@@ -208,13 +208,13 @@ func probeSessionStrict(cmdExec cmd.Executor, name string) (exists bool, known b
 		return exists, known, err
 	}
 	// The one re-probe that can change an "unknown" answer: classification
-	// already asked every live same-uid server to reclaim an unlinked socket
-	// (tmuxSocketClaimed, via NoServerRunning). If the socket path reappeared,
-	// a server owns it and is reachable now — ask it directly rather than
-	// reporting unknown for a server that just proved it is alive. A socket
-	// that stayed absent is either proved unclaimed (handled inside) or still
-	// ambiguous because some server could not be signaled; re-asking changes
-	// nothing in the second case.
+	// already asked the live same-uid server bound to an unlinked socket to
+	// reclaim it (tmuxSocketClaimed, via NoServerRunning). If the socket path
+	// reappeared, a server owns it and is reachable now — ask it directly
+	// rather than reporting unknown for a server that just proved it is alive.
+	// A socket that stayed absent is either proved unclaimed (handled inside)
+	// or still ambiguous because some server could not be signaled or
+	// resolved; re-asking changes nothing in the second case.
 	diagnostic, exitOne := tmuxExitOneDiagnostic(err)
 	if !exitOne || classifyNoServerDiagnostic(diagnostic) != socketAbsent {
 		return exists, known, err
@@ -350,11 +350,25 @@ func CleanupSessions(cmdExec cmd.Executor) error {
 		// reason is not guessable from the diagnostic (#2875).
 		if diagnostic, exitOne := tmuxExitOneDiagnostic(err); exitOne &&
 			classifyNoServerDiagnostic(diagnostic) == socketAbsent {
+			// Name only who could still own the socket: a server bound to some
+			// other socket was ruled out, and signalling it recovers nothing.
+			// Only identified servers are offered a signal (#7541).
+			socketPath := absentTmuxSocketPath(diagnostic)
+			servers, boundUnidentified, unidentified, unattributed := possibleSocketOwners(socketPath)
+			advice := recreateSocketAdvice(servers, boundUnidentified, unidentified, unattributed)
+			if dir := missingSocketDir(socketPath); dir != "" {
+				// The uncertainty a signal cannot clear: a deleted directory
+				// is what leaves the comparison undecidable (#7647). Naming
+				// the discharge is not enough — the deleted component may
+				// have been a link to a live server's dir (#7562), so the
+				// clause names the check that makes recreating it safe.
+				advice += ". " + deletedSocketDirAdvice(dir, servers, boundUnidentified, unidentified, unattributed)
+			}
 			return fmt.Errorf("could not list tmux sessions%s, but %s. A server whose socket is removed "+
 				"(a /tmp cleaner will do it) keeps running with its sessions alive, so the missing socket "+
 				"does not prove there are none. Refusing to sweep: no tmux session was killed. %s: %w",
-				tmuxDiagnosticSuffix(err), describeLiveTmuxServers(tmuxServerProcessPIDs()),
-				recreateSocketAdvice(tmuxServerProcessPIDs()), err)
+				tmuxDiagnosticSuffix(err), describeSocketOwners(servers, boundUnidentified, unidentified, unattributed),
+				advice, err)
 		}
 		return fmt.Errorf("could not list tmux sessions%s; refusing to sweep with the session set "+
 			"unknown — no tmux session was killed: %w", tmuxDiagnosticSuffix(err), err)
@@ -376,9 +390,22 @@ func CleanupSessions(cmdExec cmd.Executor) error {
 	// home's sweep.
 	preMarkerProcesses := make(map[string][]proctree.Process, len(prefixed))
 	preMarkerCaptureErrs := make(map[string]error, len(prefixed))
+	preMarkerPaneSIDs := make(map[string]map[int]bool, len(prefixed))
+	preMarkerPrograms := make(map[string]map[int]string, len(prefixed))
+	// The server identity each capture carried (#7469): the sweep judges a
+	// detached marked carrier against it — provably another server is
+	// foreign, refused and named, never signalled.
+	preMarkerServers := make(map[string]ServerIdentity, len(prefixed))
 	preMarkerGenerations := make(map[string]orphanGenerationSet, len(prefixed))
 	for _, match := range prefixed {
-		preMarkerProcesses[match], preMarkerCaptureErrs[match] = CaptureSessionProcessTrees(cmdExec, match)
+		// The pre-marker capture is the sole consumer of the server record
+		// — wantServer=true (#7581 item 4): it alone pays the corroborated
+		// socket read and the namespace proof.
+		preMarkerCapture, captureErr := captureSessionProcessTrees(cmdExec, match, "", true)
+		preMarkerProcesses[match], preMarkerCaptureErrs[match] = preMarkerCapture.Procs, captureErr
+		preMarkerPaneSIDs[match] = preMarkerCapture.PaneSIDs
+		preMarkerPrograms[match] = preMarkerCapture.RecordedPrograms
+		preMarkerServers[match] = preMarkerCapture.Server
 		// Retain the generation while the captured pane tree is still alive.
 		// Waiting until a vanished-session recovery begins may be too late to
 		// read its immutable environment, especially when a helper starts after
@@ -401,6 +428,8 @@ func CleanupSessions(cmdExec cmd.Executor) error {
 		return fmt.Errorf("cannot resolve this agent-factory home; refusing to sweep tmux sessions: %w", err)
 	}
 	matches := make([]string, 0, len(prefixed))
+	var unprovenErrs error
+	ownHomeUnprovableReported := false
 	for _, match := range prefixed {
 		home, ok, markerErr := sessionHomeMarker(cmdExec, match)
 		if markerErr != nil {
@@ -419,7 +448,12 @@ func CleanupSessions(cmdExec cmd.Executor) error {
 			exists, known, probeErr := probeSessionStrict(cmdExec, match)
 			if known && !exists {
 				if reapErr := reapVanishedSessionProcessCohort(match, ownHome, preMarkerProcesses[match],
-					preMarkerCaptureErrs[match], preMarkerGenerations[match], false); reapErr != nil {
+					preMarkerCaptureErrs[match], preMarkerGenerations[match],
+					cohortMembership{
+						PaneSIDs:         preMarkerPaneSIDs[match],
+						RecordedPrograms: preMarkerPrograms[match],
+						OwnServer:        preMarkerServers[match],
+					}, false); reapErr != nil {
 					return fmt.Errorf("tmux session %s vanished during ownership lookup, but its process cleanup is incomplete: %w",
 						match, reapErr)
 				}
@@ -436,8 +470,33 @@ func CleanupSessions(cmdExec cmd.Executor) error {
 		case !ok:
 			log.InfoLog.Printf("leaving tmux session %s: no AF_HOME ownership marker (pre-marker build or tmux <3.2); kill manually with: %s", match,
 				shellsuggest.Command("tmux", "kill-session", "-t", ExactSessionTarget(match)))
-		case filepath.Clean(home) != filepath.Clean(ownHome):
+		case classifyHomeDir(home, ownHome) == homeForeign:
 			log.InfoLog.Printf("leaving tmux session %s: owned by another agent-factory home (%s)", match, home)
+		case classifyHomeDir(home, ownHome) != homeSame:
+			// Unproven is not "foreign": a relative or unstat-able marker
+			// could name THIS home just as easily as another's, so the
+			// session is left alone — and it is an ERROR, never "leave it"
+			// and return nil. `af reset` takes a nil return as permission
+			// to delete worktrees, and a live pane it cannot attribute may
+			// still be writing to one (Codex on #7435).
+			switch {
+			case !filepath.IsAbs(ownHome):
+				// The unprovable side is THIS install's own home: af was
+				// launched with a relative (or empty) home, so no session's
+				// marker can be proven against it. Name that root cause and
+				// its fix ONCE — repeating it per session reads as N
+				// distinct failures (#7435 R10).
+				log.InfoLog.Printf("leaving tmux session %s: this install's own home (%s) is not an absolute path, so its home marker (%s) cannot be proven to name it", match, ownHome, home)
+				if !ownHomeUnprovableReported {
+					ownHomeUnprovableReported = true
+					unprovenErrs = errors.Join(unprovenErrs, fmt.Errorf(
+						"this install's own home (%s) is not an absolute path, so no tmux session's ownership can be proven; set AGENT_FACTORY_HOME to an absolute path and retry; refusing cleanup", ownHome))
+				}
+			default:
+				log.InfoLog.Printf("leaving tmux session %s: home marker (%s) ownership cannot be proven", match, home)
+				unprovenErrs = errors.Join(unprovenErrs, fmt.Errorf(
+					"tmux session %s home marker (%s) ownership cannot be proven; refusing cleanup", match, home))
+			}
 		default:
 			matches = append(matches, match)
 		}
@@ -450,12 +509,20 @@ func CleanupSessions(cmdExec cmd.Executor) error {
 	// run only after every complete session has been killed, so a still-live pane
 	// cannot launch new work during another session's bounded orphan sweep.
 	leakedBySession := make(map[string][]proctree.Process, len(matches))
+	protectedBySession := make(map[string]protectedSet, len(matches))
 	killed := make([]string, 0, len(matches))
 	recoveries := make([]vanishedSessionRecovery, 0, len(matches))
 	var incompleteCaptures error
 	var killErr error
 	for _, match := range matches {
-		leaked, captureErr := CaptureSessionProcessTrees(cmdExec, match)
+		captured, captureErr := captureSessionProcessTrees(cmdExec, match, "", false)
+		leaked := captured.Procs
+		// Each match's protection comes from ITS OWN capture's snapshot, taken
+		// before that match's kill: a pane process dying on a kill reparents a
+		// reaper the pane spawned, and protection decided from a later table —
+		// or from an earlier match's — is decided from the wrong tree
+		// (Codex on #7433, #7435 item 3).
+		protected := reapProtectedSet(captured.Snapshot, leaked, nil)
 		if captureErr != nil {
 			vanished := errors.Is(captureErr, ErrSessionVanishedBeforeCapture)
 			var probeErr error
@@ -474,6 +541,9 @@ func CleanupSessions(cmdExec cmd.Executor) error {
 				match:              match,
 				verifiedProcesses:  leaked,
 				markerCandidates:   preMarkerProcesses[match],
+				markerPaneSIDs:     preMarkerPaneSIDs[match],
+				recordedPrograms:   preMarkerPrograms[match],
+				ownServer:          preMarkerServers[match],
 				markerCaptureError: preMarkerCaptureErrs[match],
 				captureError:       captureErr,
 				generations:        preMarkerGenerations[match],
@@ -519,6 +589,7 @@ func CleanupSessions(cmdExec cmd.Executor) error {
 			}
 		}
 		leakedBySession[match] = leaked
+		protectedBySession[match] = protected
 		killed = append(killed, match)
 	}
 
@@ -533,7 +604,7 @@ func CleanupSessions(cmdExec cmd.Executor) error {
 			continue
 		}
 		wg.Add(1)
-		go func(match string, leaked []proctree.Process) {
+		go func(match string, leaked []proctree.Process, protected protectedSet) {
 			defer wg.Done()
 			// These sessions were just killed BY this sweep, on request: their
 			// processes are being destroyed with them, not caught escaping (#2765).
@@ -546,10 +617,10 @@ func CleanupSessions(cmdExec cmd.Executor) error {
 			// had its directory removed underneath it, silently. Same rule as
 			// CloseAndWaitForPaneExit, which already refuses on this exact signal.
 			if remaining := reapOnRequestProcesses(reapOnRequest, match, leaked,
-				reapGraceWait, reapTermWait); len(remaining) > 0 {
-				processSweepErrs <- survivingProcessesError(match, remaining)
+				reapGraceWait, reapTermWait, protected, nil); len(remaining) > 0 {
+				processSweepErrs <- survivingProcessesError(match, remaining, protected)
 			}
-		}(match, leaked)
+		}(match, leaked, protectedBySession[match])
 	}
 	for _, recovery := range recoveries {
 		wg.Add(1)
@@ -573,7 +644,7 @@ func CleanupSessions(cmdExec cmd.Executor) error {
 	if incompleteCaptures != nil {
 		captureRefusal = fmt.Errorf("refusing to kill incompletely captured tmux sessions: %w", incompleteCaptures)
 	}
-	return errors.Join(killErr, captureRefusal, processSweepErr)
+	return errors.Join(killErr, captureRefusal, processSweepErr, unprovenErrs)
 }
 
 // survivingProcessesError reports processes that outlived the bounded on-request
@@ -583,11 +654,12 @@ func CleanupSessions(cmdExec cmd.Executor) error {
 // actionable if the user is told what to go look at: the caller (`af reset`)
 // stops before deleting anything and prints "Nothing was removed", so this
 // message is the entire explanation of why.
-func survivingProcessesError(match string, remaining []proctree.Process) error {
+func survivingProcessesError(match string, remaining []proctree.Process, protected protectedSet) error {
 	return fmt.Errorf("tmux session %s was killed but its processes %s are still alive after bounded teardown"+
-		" — they may still be writing to its worktree, which `af reset` deletes next."+
+		" — they may still be writing to its worktree, which `af reset` deletes next.%s"+
 		" Stop them and re-run; inspect them with: %s",
 		match, processPIDList(remaining),
+		unverifiedDaemonSurvivorClause(remaining, protected),
 		shellsuggest.Command("ps", "-o", "pid,ppid,args", "-p", strings.Join(processPIDs(remaining), ",")))
 }
 
@@ -601,9 +673,15 @@ func survivingProcessesError(match string, remaining []proctree.Process) error {
 var reapOnRequestProcesses = reapSessionProcesses
 
 type vanishedSessionRecovery struct {
-	match              string
-	verifiedProcesses  []proctree.Process
-	markerCandidates   []proctree.Process
+	match             string
+	verifiedProcesses []proctree.Process
+	markerCandidates  []proctree.Process
+	markerPaneSIDs    map[int]bool
+	recordedPrograms  map[int]string
+	// ownServer is the tmux-server identity the marker capture read from
+	// the session's pane rows (#7469) — the record the sweep attributes a
+	// detached carrier against.
+	ownServer          ServerIdentity
 	markerCaptureError error
 	captureError       error
 	generations        orphanGenerationSet
@@ -621,7 +699,12 @@ func recoverVanishedSessionProcesses(recovery vanishedSessionRecovery, ownHome s
 	// false: this is the background CleanupSessions sweep, which holds no
 	// exclusive claim on any one session's lifecycle — see reapVanishedSessionProcesses.
 	return reapVanishedSessionProcessCohort(recovery.match, ownHome, candidates,
-		recovery.markerCaptureError, recovery.generations, false)
+		recovery.markerCaptureError, recovery.generations,
+		cohortMembership{
+			PaneSIDs:         recovery.markerPaneSIDs,
+			RecordedPrograms: recovery.recordedPrograms,
+			OwnServer:        recovery.ownServer,
+		}, false)
 }
 
 // reapVanishedSessionProcesses answers "did anything this session spawned
@@ -635,14 +718,66 @@ func recoverVanishedSessionProcesses(recovery vanishedSessionRecovery, ownHome s
 // scan finds, instead of failing closed on an empty one. Every other caller
 // (this package's own background CleanupSessions sweep included) passes
 // false and keeps the strict #3309 refusal: see reapVanishedSessionProcessCohort.
-func reapVanishedSessionProcesses(match, ownHome string, candidates []proctree.Process, captureErr error, trustLiveGeneration bool) error {
+//
+// membership is the kernel evidence the sweep may admit a survivor on: a SID
+// a proven pane root led, or a (pid, StartID) pair recorded at spawn — the
+// trusting close's caller wires the instance's recorded PaneRootProcess here.
+// With NO evidence the gate refuses rather than opening: nothing the marker
+// scan finds is signalled or silently cleared (#7435 item 5, R2).
+func reapVanishedSessionProcesses(match, ownHome string, candidates []proctree.Process, captureErr error,
+	membership cohortMembership, trustLiveGeneration bool) error {
 	return reapVanishedSessionProcessCohort(match, ownHome, candidates, captureErr,
-		orphanGenerations(candidates, match), trustLiveGeneration)
+		orphanGenerations(candidates, match), membership, trustLiveGeneration)
 }
 
 func reapVanishedSessionProcessCohort(match, ownHome string, candidates []proctree.Process, captureErr error,
-	generations orphanGenerationSet, trustLiveGeneration bool,
+	generations orphanGenerationSet, membership cohortMembership, trustLiveGeneration bool,
 ) error {
+	// Every candidate the caller hands in was captured inside the PROVEN live
+	// tree — a pane-descent or pane-session capture while the session still
+	// existed — so the capture itself is its membership proof (item 1 kept
+	// descent for exactly this). Candidates added later by the marker scan in
+	// refreshOrphanCandidates carry no such proof: they must earn admission
+	// through a pane-root SID or a recorded (pid, StartID) pair — or through
+	// descent from one of these proven members — so an inherited-marker child
+	// of a foreign daemon stays excluded (#7435 item 5).
+	proven := make(map[int]uint64, len(candidates))
+	for _, p := range candidates {
+		proven[p.PID] = p.StartID
+	}
+	membership.Proven = proven
+	// The pty-index → server map is built once per SWEEP (#7469): every
+	// attribution pass below shares it, so the kernel's fd/fdinfo reads
+	// happen at most once per positively-identified tmux server.
+	if membership.owners == nil {
+		membership.owners = &serverPtyOwners{}
+	}
+	if membership.Root.PID == 0 {
+		// Anchor tier 2 on a recorded pane root when the caller did not carry
+		// one in: a SID the pane evidence names whose leader pair the recorded
+		// or captured sets also hold (#7435 R6). The background CleanupSessions
+		// sweep reaches the same anchor through the pane roots it observed.
+		// With several pane SIDs the anchor is the EARLIEST recorded root —
+		// the conservative floor, and deterministic: ranging a map would pick
+		// one at random (#7435 R13).
+		membership.Root = earliestRecordedRoot(membership.PaneSIDs, membership.Recorded, proven)
+	}
+	if membership.AgentExe == "" && membership.Root.PID > 0 {
+		// The identity is the pane root's RECORDED program, never the root's
+		// own Comm: the pane root is af's `sh` wrapper, so Comm answers "sh"
+		// for every agent launch and the allowlist would match on the
+		// general-purpose runtime, not the agent (#7435 R16). The capture
+		// read the program out of the root's live argv while tmux could
+		// still answer — and already filtered it to a supported agent
+		// identity, so a shell or process tab's entry is absent and tier 2
+		// stays shut (#7435 R15). A caller that knows the program (the close
+		// path's own TmuxSession) sets AgentExe itself and wins.
+		membership.AgentExe = membership.RecordedPrograms[membership.Root.PID]
+	}
+	// One dedupe set across every markedOrphanProcesses pass below keeps a
+	// refused survivor from being reported once per pass it reappears in
+	// (#7435 R8).
+	reported := make(map[int]bool)
 	var sweepErr error
 	if captureErr != nil {
 		sweepErr = fmt.Errorf("could not establish the complete pane process tree before ownership lookup: %w", captureErr)
@@ -673,9 +808,16 @@ func reapVanishedSessionProcessCohort(match, ownHome string, candidates []proctr
 	// without signalling anything (#3309 review). markedOrphanProcesses renders
 	// that refusal through blindGenerationRefusal, which names the unplaceable
 	// pids and the read that tells a leftover from a replacement (#3706).
+	// One attestation scope for the whole sweep: the claimant pids these
+	// passes meet are stable across refreshes, so blind, per-pass and final
+	// inspection share the memo (#7494 item 2). The reap-entry recomputes
+	// and the survivor report below take this same att rather than opening
+	// a fresh scope per call — four scopes for one sweep priced a wedged
+	// claim's full budget once per site (#7509).
+	att := newExeAttestations()
 	if generations.empty() {
 		blindCandidates, refreshErr := refreshOrphanCandidates(candidates, match, nil)
-		_, inspectErr := markedOrphanProcesses(blindCandidates, match, ownHome, generations)
+		_, _, inspectErr := markedOrphanProcesses(blindCandidates, match, ownHome, generations, membership, reported, att)
 		return errors.Join(sweepErr, refreshErr, inspectErr)
 	}
 	initialCandidates, initialErr := refreshOrphanCandidates(candidates, match, &generations)
@@ -693,12 +835,16 @@ func reapVanishedSessionProcessCohort(match, ownHome string, candidates []proctr
 		observed, observeErr := observeOrphanAncestryObserved(refreshed, match, reapGraceWait)
 		refreshed, afterErr := refreshOrphanCandidates(observed, match, &generations)
 		sweepErr = errors.Join(sweepErr, beforeErr, observeErr, afterErr)
-		marked, inspectErr := markedOrphanProcesses(refreshed, match, ownHome, generations)
+		marked, _, inspectErr := markedOrphanProcesses(refreshed, match, ownHome, generations, membership, reported, att)
 		sweepErr = errors.Join(sweepErr, inspectErr)
 		// The tmux session is GONE and these processes are still alive carrying its
 		// ownership markers: they outlived the pane tree that was supposed to
 		// contain them. This is the real leak, and the one worth a WARNING (#2765).
-		remaining := reapSessionProcesses(reapEscaped, match, marked, 0, reapTermWait)
+		// nil protected: no capture-and-kill preceded this reap — the session is
+		// already gone — so the protected set is computed at reap entry, where it
+		// still positively excludes the reaper's chain and any af-daemon subtree
+		// in the signalled set (#7435).
+		remaining := reapSessionProcesses(reapEscaped, match, marked, 0, reapTermWait, nil, att)
 		if len(remaining) > 0 {
 			sweepErr = errors.Join(sweepErr, fmt.Errorf("marked processes %s are still alive after bounded teardown",
 				processPIDList(remaining)))
@@ -706,11 +852,43 @@ func reapVanishedSessionProcessCohort(match, ownHome string, candidates []proctr
 		candidates = refreshed
 	}
 	finalCandidates, refreshErr := refreshOrphanCandidates(candidates, match, &generations)
-	left, inspectErr := markedOrphanProcesses(finalCandidates, match, ownHome, generations)
+	left, leftSnap, inspectErr := markedOrphanProcesses(finalCandidates, match, ownHome, generations, membership, reported, att)
 	sweepErr = errors.Join(sweepErr, refreshErr, inspectErr)
+	// The survivor check applies the SAME exclusion set signalling did
+	// (#7435 R3, Codex 4593411284): a POSITIVELY protected process — the
+	// reaper's own chain or a proven af-daemon subtree — is spared by proof
+	// and must not read as a leak "remained" forever; an unproven-ancestry
+	// process is never reported as nothing-found either, so it stays in the
+	// set. Both verdicts come out of the same snapshot the filter used.
+	left = reportableSurvivors(leftSnap, left, att)
 	if len(left) > 0 {
 		sweepErr = errors.Join(sweepErr, fmt.Errorf("marked processes %s appeared or remained after the orphan sweep",
 			processPIDList(left)))
 	}
 	return sweepErr
+}
+
+// earliestRecordedRoot picks the tier-2 anchor when several pane SIDs carry
+// recorded or proven leader pairs (#7435 R13): the EARLIEST StartID wins —
+// the conservative floor, admitting the largest span the evidence can
+// honestly cover — and the pid breaks ties, so the answer is deterministic
+// no matter what order the SID map hands its members out in. A zero StartID
+// is no anchor at all (tier 2's bound would be vacuous), so it is skipped
+// rather than "earliest".
+func earliestRecordedRoot(paneSIDs map[int]bool, recorded, proven map[int]uint64) proctree.Process {
+	var root proctree.Process
+	for sid := range paneSIDs {
+		startID, ok := recorded[sid]
+		if !ok {
+			startID, ok = proven[sid]
+		}
+		if !ok || startID == 0 {
+			continue
+		}
+		if root.PID == 0 || startID < root.StartID ||
+			(startID == root.StartID && sid < root.PID) {
+			root = proctree.Process{PID: sid, StartID: startID}
+		}
+	}
+	return root
 }

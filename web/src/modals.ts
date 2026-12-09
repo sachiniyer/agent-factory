@@ -1,4 +1,4 @@
-import { handoffAccountChoices } from "./handoff_accounts.js";
+import { handoffAccountChoices, handoffLoadError } from "./handoff_accounts.js";
 // The web client's modal overlays (#1592 Phase 5 PR5): the new-session form, the
 // send-prompt box, and the kill/archive confirms — the write surface that
 // completes the v1 loop (list → attach → type → create/kill). They mirror the
@@ -21,6 +21,7 @@ import { AccountSelection } from "./account_selection.js";
 import type { CreateSessionInput, DirectoryListing } from "./api.js";
 import {
   type AccountChoice,
+  AMBIENT_ACCOUNT,
   accountAgentFor,
   accountAgentSupported,
   accountChoices,
@@ -32,6 +33,7 @@ import { type BackendCatalog, type BackendChoice, REPO_DEFAULT, backendChoices, 
 import { type DirectoryPickerHandle, directoryPicker } from "./dirpicker.js";
 import { h } from "./dom.js";
 import { PROGRAM_REPO_DEFAULT, type ProgramCatalog, type ProgramChoice, handoffAgentChoices, programChoices } from "./programs.js";
+import type { DeleteProjectStatement } from "./project.js";
 import type { AccountsResponse } from "./types.js";
 
 import { modalChrome, field, defaultsDisclosure, type ModalHandle } from "./components.js";
@@ -186,6 +188,10 @@ export function newSessionModal(
     accountHint.textContent = accountNotice(accountRows, accountSelect.value);
     if (accountSelection.namedChoicePending && !programsPending && (accountsFailed || programCatalog === null)) {
       accountHint.textContent = "Cannot verify the selected account. Reopen this form to try again.";
+    } else if (accountSelection.namedChoicePending && !programsPending
+      && accounts !== null && !accountsFailed && programCatalog !== null
+      && !accountAgentFor(programSelect.value, programCatalog)) {
+      accountHint.textContent = "The picked account cannot be verified while Repo default is selected: pick a specific Program.";
     }
     const choiceLabel = (select: HTMLSelectElement) => (select.selectedOptions[0]?.textContent ?? "Loading…")
       .replace(/^Repo default \((.*)\)$/, "$1 (default)")
@@ -421,7 +427,11 @@ export function newSessionModal(
       backend: backendSelect.value,
       // AMBIENT_ACCOUNT ("") when the user did not choose — createSession then omits
       // `account` entirely and the daemon applies its default, if any (#3844).
-      account: accountSelect.value,
+      // The select DISPLAYS that default once the registry lands, but a
+      // preselect is not a choice: only a deliberate pick may travel as an
+      // explicit account, or off-box backends see the default as a user
+      // request and refuse the create outright (#6695).
+      account: accountSelection.picked ? accountSelect.value : AMBIENT_ACCOUNT,
     });
   });
 
@@ -529,6 +539,10 @@ export function handoffModal(
   confirmBtn.disabled = true;
 
   let catalogChoices: ProgramChoice[] | null = null;
+  let catalogFailed = false;
+  // Offerable targets once both loads have settled (refreshAgentChoices).
+  let targetCount: number | null = null;
+  let loadError: string | null = null;
   const renderChoices = (choices: ProgramChoice[]): void => {
     agentSelect.replaceChildren();
     for (const choice of choices) {
@@ -569,9 +583,18 @@ export function handoffModal(
     renderChoices(choices);
     if (choices.some(choice => choice.value === previous)) agentSelect.value = previous;
     refreshAccounts();
-    if (accountsLoaded) handle.setError(choices.length === 0
-      ? (callbacks.currentAccount ? "No registered target account is available to hand off to." : "No other agent is available to hand off to.")
-      : null);
+    targetCount = choices.length;
+  };
+  // Every load reply ends here. The error line is derived from all the load
+  // facts at once, never written by whichever reply happens to land last: an
+  // agent list arriving after a registry failure used to clear it (#7102).
+  const settle = (): void => {
+    refreshAgentChoices();
+    const next = handoffLoadError({ catalogFailed, accountsFailed, scoped: !!callbacks.currentAccount, targets: targetCount });
+    // An unchanged message is not rewritten, so its role="alert" line is not
+    // announced again for every reply.
+    if (next !== loadError) handle.setError(next);
+    loadError = next;
   };
 
   body.append(
@@ -593,28 +616,26 @@ export function handoffModal(
       // whose name equals currentAgent can still resolve to a different
       // agent and must stay offerable (#4430 review).
       catalogChoices = handoffAgentChoices(catalog, "");
-      refreshAgentChoices();
+      settle();
     })
     .catch(() => {
       // A handoff needs a concrete target and the web cannot read the enum itself —
       // that is the whole reason ListPrograms is served — so an unreachable catalog
       // means the picker can't be offered. Say so rather than submit an empty `to`.
+      catalogFailed = true;
       renderChoices([]);
-      handle.setError("Could not load the agent list. Try again.");
+      settle();
     });
 
   agentSelect.addEventListener("change", refreshAccounts);
   accountSelect.addEventListener("change", syncAccountSelection);
   if (callbacks.loadAccounts) {
     void callbacks.loadAccounts().then((result) => {
-      accounts = result; accountsLoaded = true; refreshAgentChoices();
+      accounts = result; accountsLoaded = true; settle();
     }).catch(() => {
       accountsLoaded = true;
       accountsFailed = true;
-      refreshAgentChoices();
-      handle.setError(callbacks.currentAccount
-        ? "Could not load accounts. Try again to choose a registered target account."
-        : "Could not load accounts. You can still hand off to another agent using its ambient identity.");
+      settle();
     });
   }
   const card = handle.el.firstElementChild as HTMLElement;
@@ -751,7 +772,7 @@ export function confirmModal(
       title: `Archive ${opts.sessionTitle}?`,
       confirmLabel: "Archive",
       confirmClass: "af-primary",
-      body: "Local: move the worktree to the archive. Sandboxes: publish work, then remove the sandbox. Restore anytime.",
+      body: "Local: move the worktree to the archive. Sandboxes: publish work, then remove the sandbox. Shell and process tabs are not restored. Restore anytime.",
     },
     restore: {
       title: `Restore ${opts.sessionTitle}?`,
@@ -832,36 +853,49 @@ export function confirmModal(
   return handle;
 }
 
+/** The delete-project confirmation's message. Counts appear only in a checked
+ *  statement; an unchecked one says why the live sessions could not be checked
+ *  and states no count at all — least of all "No live sessions" (#7201). */
+export function deleteProjectMessage(statement: DeleteProjectStatement): string {
+  if (!statement.checked) {
+    return `Could not check live sessions — ${statement.reason}. You can delete once the session counts are current.`;
+  }
+  const { sessionCount, inPlaceCount } = statement;
+  const word = sessionCount === 1 ? "session" : "sessions";
+  let message = sessionCount === 0
+    ? "No live sessions to archive. Remove the project; the repo stays and you can add it again."
+    : `Archive ${sessionCount} ${word} and remove the project. Keep the repo; restore sessions anytime.`;
+  if (inPlaceCount > 0) {
+    const inPlaceWord = inPlaceCount === 1 ? "session is" : "sessions are";
+    message = `${inPlaceCount} in-place ${inPlaceWord} ended permanently and cannot be restored. Their checkouts and branches are kept.`;
+    if (sessionCount > 0) message += ` Archive ${sessionCount} regular ${word}; restore those sessions anytime.`;
+    message += " Remove the project; the repo stays.";
+  }
+  if (sessionCount === 0 && inPlaceCount === 0) {
+    message += " Archived sessions and tasks stay. Tasks keep the project in the switcher; otherwise, add it again to see archives.";
+  }
+  return message;
+}
+
 /** Delete-project confirmation (#1735): archived sessions remain restorable and
  *  the real git repo is untouched, while the durable project registration is
- *  removed. */
+ *  removed. An unchecked statement (#7201) disables Delete project, and the form
+ *  never submits it. */
 export function confirmDeleteProjectModal(
-  opts: { projectLabel: string; sessionCount: number; inPlaceCount: number; onConfirm: () => void; onCancel: () => void },
+  opts: { projectLabel: string; statement: DeleteProjectStatement; onConfirm: () => void; onCancel: () => void },
 ): ModalHandle {
-  const word = opts.sessionCount === 1 ? "session" : "sessions";
-  const { handle, body } = modalChrome({
+  const { handle, body, confirmBtn } = modalChrome({
     title: `Delete project ${opts.projectLabel}?`,
     confirmLabel: "Delete project",
     confirmClass: "af-primary",
     onCancel: opts.onCancel,
   });
-
-  let message = opts.sessionCount === 0
-    ? "No live sessions to archive. Remove the project; the repo stays and you can add it again."
-    : `Archive ${opts.sessionCount} ${word} and remove the project. Keep the repo; restore sessions anytime.`;
-  if (opts.inPlaceCount > 0) {
-    const inPlaceWord = opts.inPlaceCount === 1 ? "session is" : "sessions are";
-    message = `${opts.inPlaceCount} in-place ${inPlaceWord} ended permanently and cannot be restored. Their checkouts and branches are kept.`;
-    if (opts.sessionCount > 0) message += ` Archive ${opts.sessionCount} regular ${word}; restore those sessions anytime.`;
-    message += " Remove the project; the repo stays.";
-  }
-  if (opts.sessionCount === 0 && opts.inPlaceCount === 0) {
-    message += " Archived sessions and tasks stay. Tasks keep the project in the switcher; otherwise, add it again to see archives.";
-  }
-  body.append(h("p", { class: "af-modal-text" }, message));
+  body.append(h("p", { class: "af-modal-text" }, deleteProjectMessage(opts.statement)));
+  confirmBtn.disabled = !opts.statement.checked;
 
   const card = handle.el.firstElementChild as HTMLElement;
   asForm(card, () => {
+    if (!opts.statement.checked) return;
     handle.setError(null);
     opts.onConfirm();
   });
@@ -1061,43 +1095,6 @@ export function removeTaskModal(name: string, onConfirm: () => void, onCancel: (
   const { handle, body } = modalChrome({ title: `Remove ${name}?`, confirmLabel: "Remove", confirmClass: "af-primary", onCancel });
   body.append(h("p", { class: "af-modal-text af-modal-danger" }, "Delete the task and stop future runs. Keep existing sessions."));
   asForm(handle.el.firstElementChild as HTMLElement, onConfirm);
-  return handle;
-}
-
-/** Opens a textConfirmModal and resolves once: true on confirm, false on
- *  cancel or on any close of the handle — Escape, a replacing overlay, or a
- *  teardown all close it without calling onCancel. */
-export function askConfirm(
-  opts: { title: string; body: string; confirmLabel: string },
-  mount: (m: ModalHandle) => void,
-  dismiss: (m: ModalHandle) => void,
-): Promise<boolean> {
-  return new Promise((resolve) => {
-    let settled = false;
-    const settle = (ok: boolean): void => {
-      if (settled) return;
-      settled = true;
-      resolve(ok);
-    };
-    const m: ModalHandle = textConfirmModal({
-      ...opts,
-      onConfirm: () => { settle(true); dismiss(m); },
-      onCancel: () => { settle(false); dismiss(m); },
-    });
-    const close = m.close.bind(m);
-    m.close = () => {
-      settle(false);
-      close();
-    };
-    mount(m);
-  });
-}
-
-/** A plain yes-or-no confirm: a title, one paragraph, and the action. */
-export function textConfirmModal(opts: { title: string; body: string; confirmLabel: string; onConfirm: () => void; onCancel: () => void }): ModalHandle {
-  const { handle, body } = modalChrome({ title: opts.title, confirmLabel: opts.confirmLabel, confirmClass: "af-primary", onCancel: opts.onCancel });
-  body.append(h("p", { class: "af-modal-text" }, opts.body));
-  asForm(handle.el.firstElementChild as HTMLElement, opts.onConfirm);
   return handle;
 }
 

@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
+	"github.com/sachiniyer/agent-factory/log"
 )
 
 // dockerNonAccountProvisionFixture wires the hermetic preconditions a non-account
@@ -69,7 +71,7 @@ func fakeNonRootImageDockerAnswers(t *testing.T, calls *[][]string, imageUser st
 				// prepareNonAccountUser's probe of the image's default USER.
 				return []byte(imageUser + "\n"), nil
 			case strings.Contains(joined, "/proc/self/mountinfo"):
-				return mountTableAnswer(), nil
+				return probeAnswer(args), nil
 			case strings.Contains(joined, "cat "+dockerBannerPath):
 				return []byte(`{"addr":":8000","token":"test-only","title":"non-root-image"}`), nil
 			}
@@ -87,15 +89,42 @@ func mountinfoLine(id int, mountPoint, fstype string) string {
 	return fmt.Sprintf("%d 1 0:%d / %s rw,relatime - %s src rw", id, id, esc, fstype)
 }
 
+// mountinfoFor renders a mount table with a root mount plus mountPoints.
+func mountinfoFor(mountPoints ...string) string {
+	lines := []string{mountinfoLine(1, "/", "overlay")}
+	for i, mp := range mountPoints {
+		lines = append(lines, mountinfoLine(10+i, mp, "ext4"))
+	}
+	return strings.Join(lines, "\n") + "\n"
+}
+
 // mountTableAnswer is the fake container's answer to readMountTable's exec: the
 // resolved home and workspace, then a mountinfo with a root mount plus
 // mountPoints.
 func mountTableAnswer(mountPoints ...string) []byte {
-	lines := []string{dockerContainerHome, dockerWorkspaceDir, mountinfoLine(1, "/", "overlay")}
-	for i, mp := range mountPoints {
-		lines = append(lines, mountinfoLine(10+i, mp, "ext4"))
+	return []byte(dockerContainerHome + "\n" + dockerWorkspaceDir + "\n" + mountinfoFor(mountPoints...))
+}
+
+// writeGuardAnswerRaw is the fake container's answer to verifyWriteTargets'
+// read — the same exec is distinguishable by the leafSymlinkMarker in its
+// script. Each resolved dir is NUL-framed exactly as the shell's printf emits
+// it, then the mount table.
+func writeGuardAnswerRaw(dirA, dirB, mountinfo string) []byte {
+	return []byte(dirA + "\n\x00" + dirB + "\n\x00" + mountinfo)
+}
+
+func writeGuardAnswer(dirA, dirB string, mountPoints ...string) []byte {
+	return writeGuardAnswerRaw(dirA, dirB, mountinfoFor(mountPoints...))
+}
+
+// probeAnswer answers whichever in-container read a provision-path fake saw:
+// the write-target guard's NUL-framed parents (its script carries
+// leafSymlinkMarker) or the chown guard's newline-framed readMountTable.
+func probeAnswer(args []string, mountPoints ...string) []byte {
+	if strings.Contains(strings.Join(args, " "), leafSymlinkMarker) {
+		return writeGuardAnswer("/usr/local/bin", "/etc", mountPoints...)
 	}
-	return []byte(strings.Join(lines, "\n") + "\n")
+	return mountTableAnswer(mountPoints...)
 }
 
 func isMountTableExec(args []string) bool {
@@ -111,7 +140,7 @@ func nonRootDockerStub(calls *[][]string, mountPoints ...string) func(context.Co
 			return []byte(dockerNonRootImageUser + "\n"), nil
 		}
 		if isMountTableExec(args) {
-			return mountTableAnswer(mountPoints...), nil
+			return probeAnswer(args, mountPoints...), nil
 		}
 		return nil, nil
 	}
@@ -184,8 +213,8 @@ func TestDockerProvision_NonAccount_NonRootImage_Provisions(t *testing.T) {
 		"prepareNonAccountUser must create /workspace for the clone; call=%v", chown)
 	require.Contains(t, chownJoined, shellQuote(dockerWorkspaceDir),
 		"prepareNonAccountUser must create /workspace for the clone; call=%v", chown)
-	require.Contains(t, chownJoined, "chown "+dockerNonRootImageUser,
-		"prepareNonAccountUser must chown to the probed uid:gid; call=%v", chown)
+	require.Contains(t, chownJoined, "chown -h "+dockerNonRootImageUser,
+		"prepareNonAccountUser must chown to the probed uid:gid, acting on links never their targets; call=%v", chown)
 	require.Contains(t, chownJoined, shellQuote(dockerContainerHome),
 		"prepareNonAccountUser must chown HOME (dockerContainerHome) so the non-root user can write it; call=%v", chown)
 	require.Contains(t, chownJoined, shellQuote(dockerWorkspaceDir),
@@ -194,9 +223,9 @@ func TestDockerProvision_NonAccount_NonRootImage_Provisions(t *testing.T) {
 	// descendants under /root (e.g. /root/.codex or /root/.config with mode
 	// 0700) does not leave them unreadable by the selected uid (#5424 review).
 	// /workspace is freshly created by mkdir -p, so its chown stays shallow.
-	require.Contains(t, chownJoined, "chown -R "+dockerNonRootImageUser+" "+shellQuote(dockerContainerHome),
+	require.Contains(t, chownJoined, "chown -R -h "+dockerNonRootImageUser+" "+shellQuote(dockerContainerHome),
 		"prepareNonAccountUser must recursively chown HOME so root-owned descendants become accessible; call=%v", chown)
-	require.NotContains(t, chownJoined, "chown -R "+dockerNonRootImageUser+" "+shellQuote(dockerWorkspaceDir),
+	require.NotContains(t, chownJoined, "chown -R -h "+dockerNonRootImageUser+" "+shellQuote(dockerWorkspaceDir),
 		"/workspace is freshly created by mkdir -p; its chown must stay shallow; call=%v", chown)
 
 	// git config (configureGit) runs as the probed non-root user with HOME=/root
@@ -386,9 +415,9 @@ func TestPrepareNonAccountUser_ChownsHomeRecursively(t *testing.T) {
 	chown := findExecCall(calls, "--user 0:0", "chown", dockerNonRootImageUser)
 	require.NotNil(t, chown, "prepareNonAccountUser must chown HOME and /workspace as root; calls=%v", calls)
 	joined := strings.Join(chown, " ")
-	require.Contains(t, joined, "chown -R "+dockerNonRootImageUser+" "+shellQuote(dockerContainerHome),
+	require.Contains(t, joined, "chown -R -h "+dockerNonRootImageUser+" "+shellQuote(dockerContainerHome),
 		"HOME must be chowned recursively so root-owned descendants become accessible; call=%v", chown)
-	require.NotContains(t, joined, "chown -R "+dockerNonRootImageUser+" "+shellQuote(dockerWorkspaceDir),
+	require.NotContains(t, joined, "chown -R -h "+dockerNonRootImageUser+" "+shellQuote(dockerWorkspaceDir),
 		"/workspace is freshly created by mkdir -p; its chown must stay shallow; call=%v", chown)
 	require.Equal(t, dockerNonRootImageUser, p.containerUser,
 		"containerUser must record the probed uid:gid so later execs run as it; calls=%v", calls)
@@ -459,7 +488,7 @@ func TestPrepareNonAccountUser_OwnerReadCarriesDaemonWriteClass(t *testing.T) {
 // ships under /root is re-owned itself, not its target outside HOME.
 func TestChownRecursiveScript(t *testing.T) {
 	// No prune targets: the plain recursive chown is simpler and stays.
-	assert.Equal(t, "chown -R 1000:1000 "+shellQuote(dockerContainerHome),
+	assert.Equal(t, "chown -R -h 1000:1000 "+shellQuote(dockerContainerHome),
 		chownRecursiveScript(dockerContainerHome, "1000:1000", nil))
 
 	// With credential targets, find prunes them and chowns everything else.
@@ -546,7 +575,7 @@ func TestPrepareNonAccountUser_PrunesEveryMountUnderHome(t *testing.T) {
 	assert.NotContains(t, joined, "/opt/elsewhere", "a mount outside HOME is irrelevant to the HOME chown")
 	assert.NotContains(t, joined, "chown -R", "a recursive chown would cross into the mounts")
 	assert.Contains(t, joined, "-exec chown -h "+dockerNonRootImageUser)
-	assert.Contains(t, joined, "chown "+dockerNonRootImageUser+" "+shellQuote(dockerWorkspaceDir))
+	assert.Contains(t, joined, "chown -h "+dockerNonRootImageUser+" "+shellQuote(dockerWorkspaceDir))
 }
 
 func TestPrepareNonAccountUser_NoMountUnderHome_RecursesPlainly(t *testing.T) {
@@ -555,7 +584,7 @@ func TestPrepareNonAccountUser_NoMountUnderHome_RecursesPlainly(t *testing.T) {
 	p := &dockerProvisioner{containerID: "cid"}
 	require.NoError(t, p.prepareNonAccountUser())
 	joined := strings.Join(findExecCall(calls, "--user 0:0", "chown"), " ")
-	assert.Contains(t, joined, "chown -R "+dockerNonRootImageUser+" "+shellQuote(dockerContainerHome))
+	assert.Contains(t, joined, "chown -R -h "+dockerNonRootImageUser+" "+shellQuote(dockerContainerHome))
 	assert.NotContains(t, joined, "find")
 }
 
@@ -649,7 +678,7 @@ func TestPrepareNonAccountUser_HomeInsideAnEnclosingMountIsNeverChowned(t *testi
 		assert.NotContains(t, joined, "chown -R", "HOME is inside a host bind: no recursive chown")
 		assert.NotContains(t, joined, "find ", "HOME is inside a host bind: no chown of any kind")
 		assert.NotContains(t, joined, "/data/home")
-		assert.Contains(t, joined, "chown "+dockerNonRootImageUser+" "+shellQuote(dockerWorkspaceDir),
+		assert.Contains(t, joined, "chown -h "+dockerNonRootImageUser+" "+shellQuote(dockerWorkspaceDir),
 			"the workspace is on the container's root filesystem and is still chowned")
 	})
 	t.Run("home and workspace are themselves mounts", func(t *testing.T) {
@@ -666,8 +695,8 @@ func TestPrepareNonAccountUser_HomeInsideAnEnclosingMountIsNeverChowned(t *testi
 		p := &dockerProvisioner{containerID: "cid"}
 		require.NoError(t, p.prepareNonAccountUser())
 		joined := strings.Join(findExecCall(calls, "--user 0:0", "mkdir -p "+shellQuote(dockerContainerHome)), " ")
-		assert.Contains(t, joined, "chown -R "+dockerNonRootImageUser+" "+shellQuote(dockerContainerHome))
-		assert.NotContains(t, joined, " chown "+dockerNonRootImageUser+" "+shellQuote(dockerWorkspaceDir))
+		assert.Contains(t, joined, "chown -R -h "+dockerNonRootImageUser+" "+shellQuote(dockerContainerHome))
+		assert.NotContains(t, joined, " chown -h "+dockerNonRootImageUser+" "+shellQuote(dockerWorkspaceDir))
 	})
 }
 
@@ -761,4 +790,166 @@ func TestPrepareNonAccountUser_PrunesReadOnlyAndNamedVolumesUnderHome(t *testing
 		assert.Contains(t, joined, "-path "+shellQuote(dockerContainerHome+m), "mount %s must be pruned", m)
 	}
 	assert.NotContains(t, joined, "chown -R")
+}
+
+// nonRootChownScenarioStub drives prepareNonAccountUser: the container mount
+// table lists sc.mountPoints. The `test -w` answer is retained so a
+// regression that runs the account path's writability probe on the
+// non-account path is visible in the recorded calls — master never issued
+// that exec, and the tests below assert none is made. There is no
+// mount-type answer — the guard never asks one; mountinfo cannot say what
+// backs a mount and af never chowns through one.
+func nonRootChownScenarioStub(calls *[][]string, sc accountChownScenario) func(context.Context, []string, ...string) ([]byte, error) {
+	return func(_ context.Context, _ []string, args ...string) ([]byte, error) {
+		*calls = append(*calls, append([]string(nil), args...))
+		if len(args) == 0 {
+			return nil, nil
+		}
+		joined := strings.Join(args, " ")
+		switch {
+		case args[0] != "exec":
+			return nil, nil
+		case strings.Contains(joined, "id -u"):
+			return []byte(dockerNonRootImageUser + "\n"), nil
+		case isMountTableExec(args):
+			return probeAnswer(args, sc.mountPoints...), nil
+		case strings.Contains(joined, "test -w"):
+			// Mirror accountChownScenarioStub so the stubs stay honest
+			// about the probe's contract: the shell prints the verdict
+			// sentinel on stdout and exits 0 either way, so probeErr/
+			// probeOut model only the non-verdict shapes.
+			if sc.probeErr != nil || sc.probeOut != nil {
+				return sc.probeOut, sc.probeErr
+			}
+			if sc.writable {
+				return []byte("af-probe:ok\n"), nil
+			}
+			return []byte("af-probe:denied\n"), nil
+		default:
+			return nil, nil
+		}
+	}
+}
+
+// #7563 R6 on the non-account path: a mount at /workspace is skipped no
+// matter what backs it — bind, named volume, image VOLUME or tmpfs are
+// indistinguishable in mountinfo (and a "volume" can be bind-backed via
+// local-driver options), exactly the guard the non-account path had on
+// master. A mount the image's USER can already write still warns and
+// proceeds.
+func TestPrepareNonAccountUser_AnyWorkspaceMountIsSkipped(t *testing.T) {
+	var calls [][]string
+	t.Cleanup(SetDockerExecForTest(nonRootChownScenarioStub(&calls, accountChownScenario{
+		mountPoints: []string{dockerWorkspaceDir},
+		writable:    true,
+	})))
+	p := &dockerProvisioner{containerID: "cid"}
+	require.NoError(t, p.prepareNonAccountUser())
+	for _, call := range calls {
+		assert.NotEqual(t, "inspect", call[0],
+			"the chown guard must not consult `docker inspect` — there is no mount-type carve-out; call=%v", call)
+	}
+	requireNoRootChownOn(t, calls, dockerWorkspaceDir)
+}
+
+// #7571 review R8: the non-account path makes exactly master's docker calls
+// and returns master's result for every mount table — a mount at /workspace
+// the image's USER cannot write still warns and proceeds (master's only
+// signal is the warning; the writability probe and the refusal are the
+// account path's alone). A refusal here is the regression: master logged
+// and returned nil, so a probe-backed refusal is a NEW create-time failure.
+func TestPrepareNonAccountUser_UnwritableMountWarnsAndProceeds(t *testing.T) {
+	var warnings bytes.Buffer
+	log.CaptureOutput(t, log.WarningLog, "", &warnings)
+	var calls [][]string
+	t.Cleanup(SetDockerExecForTest(nonRootChownScenarioStub(&calls, accountChownScenario{
+		mountPoints: []string{dockerWorkspaceDir},
+		writable:    false, // must not matter: the non-account path never probes
+	})))
+	p := &dockerProvisioner{containerID: "cid"}
+	require.NoError(t, p.prepareNonAccountUser(),
+		"an unwritable mount at /workspace must still proceed on the non-account path, exactly as on master")
+	for _, call := range calls {
+		assert.NotContains(t, strings.Join(call, " "), "test -w",
+			"the non-account path must not run the writability probe — master never did; call=%v", call)
+	}
+	requireNoRootChownOn(t, calls, dockerWorkspaceDir)
+	assert.Contains(t, warnings.String(), "not chowning it",
+		"the master's warning still reports the skipped chown; warnings=%q", warnings.String())
+	require.Equal(t, dockerNonRootImageUser, p.containerUser)
+}
+
+// The master-parity property stated in #7571 review R8, pinned as a call
+// count: prepareNonAccountUser issues master's three docker calls — the
+// `id -u` user probe exec, the mount-table read exec, and the mkdir+chown
+// exec — and no fourth call of any kind, whatever the mount table holds.
+// Any extra docker call (the writability probe, a `docker inspect`) is one
+// master did not make.
+func TestPrepareNonAccountUser_MakesExactlyMastersDockerCalls(t *testing.T) {
+	for name, sc := range map[string]accountChownScenario{
+		"no mounts":            {},
+		"writable mount":       {mountPoints: []string{dockerWorkspaceDir}, writable: true},
+		"unwritable mount":     {mountPoints: []string{dockerWorkspaceDir}, writable: false},
+		"mount under home":     {mountPoints: []string{dockerContainerHome + "/cache"}},
+		"mounts at both":       {mountPoints: []string{dockerContainerHome, dockerWorkspaceDir}},
+		"unparseable-adjacent": {mountPoints: []string{"/var/lib/data"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var calls [][]string
+			t.Cleanup(SetDockerExecForTest(nonRootChownScenarioStub(&calls, sc)))
+			p := &dockerProvisioner{containerID: "cid"}
+			require.NoError(t, p.prepareNonAccountUser())
+			require.Len(t, calls, 3,
+				"prepareNonAccountUser must make exactly master's three docker calls (id probe, mount table, mkdir+chown); calls=%v", calls)
+			for _, call := range calls {
+				require.Equal(t, "exec", call[0],
+					"master makes only exec calls — no inspect, no probe; call=%v", call)
+			}
+		})
+	}
+}
+
+// #7571 review P2's ordering scenario as the non-account path still resolves
+// it on master: /workspace is a symlink to /root/workspace, which is a
+// mount; /root is rootfs, so the recursive HOME chown prunes the mount point
+// and re-owns /root itself — after which a user-writable bind mounted there
+// is traversable by the image's USER. The mounted workspace chown is skipped
+// with master's warning and NO writability probe or refusal runs.
+func TestPrepareNonAccountUser_MountedDescendantWarnsAndProceeds(t *testing.T) {
+	var warnings bytes.Buffer
+	log.CaptureOutput(t, log.WarningLog, "", &warnings)
+	var calls [][]string
+	t.Cleanup(SetDockerExecForTest(func(_ context.Context, _ []string, args ...string) ([]byte, error) {
+		calls = append(calls, append([]string(nil), args...))
+		if len(args) == 0 {
+			return nil, nil
+		}
+		joined := strings.Join(args, " ")
+		switch {
+		case args[0] != "exec":
+			return nil, nil
+		case strings.Contains(joined, "id -u"):
+			return []byte(dockerNonRootImageUser + "\n"), nil
+		case isMountTableExec(args):
+			return []byte(dockerContainerHome + "\n" + dockerContainerHome + "/workspace\n" +
+				mountinfoLine(1, "/", "overlay") + "\n" +
+				mountinfoLine(2, dockerContainerHome+"/workspace", "ext4") + "\n"), nil
+		default:
+			return nil, nil
+		}
+	}))
+	p := &dockerProvisioner{containerID: "cid"}
+	require.NoError(t, p.prepareNonAccountUser(),
+		"a user-writable mount beneath a HOME af just re-owned keeps working, exactly as on master")
+	for _, call := range calls {
+		assert.NotContains(t, strings.Join(call, " "), "test -w",
+			"the non-account path must not run the writability probe — master never did; call=%v", call)
+	}
+	requireNoRootChownOn(t, calls, dockerContainerHome+"/workspace")
+	// The recursive HOME chown still ran as a single root exec, with the
+	// mount under HOME named as a find -path prune entry.
+	joined := strings.Join(findExecCall(calls, "--user 0:0", "-prune"), " ")
+	assert.Contains(t, joined, "-path "+shellQuote(dockerContainerHome+"/workspace"),
+		"the mounted descendant must be a prune entry of the HOME chown; script=%v", joined)
+	assert.Contains(t, warnings.String(), "not chowning it")
 }

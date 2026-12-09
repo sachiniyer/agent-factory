@@ -10,7 +10,9 @@ import (
 	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/handoff"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
+	"github.com/sachiniyer/agent-factory/internal/testguard"
 	"github.com/sachiniyer/agent-factory/log"
 	sessiongit "github.com/sachiniyer/agent-factory/session/git"
 	"github.com/sachiniyer/agent-factory/session/tmux"
@@ -43,7 +45,10 @@ func carrySwapInstance(t *testing.T, agent string) (*Instance, string) {
 	target := registerAccount(t, agent, "work")
 	inst := accountSwapTestInstance(agent)
 	inst.Path = initTempGitRepo(t)
-	gw, err := sessiongit.NewGitWorktreeFromStorage(inst.Path, inst.Path, inst.Title, "main", "", false, true)
+	// A worktree af created for this session, apart from the repository's own
+	// checkout: only there is a newer conversation evidence against the carry
+	// (newerConversationIsEvidence, #7227).
+	gw, err := sessiongit.NewGitWorktreeFromStorage(inst.Path, testguard.CanonicalTempDir(t), inst.Title, "main", "", false, true)
 	require.NoError(t, err)
 	inst.SetGitWorktreeForTest(gw)
 	return inst, target
@@ -61,11 +66,27 @@ func claudeTranscriptRel(worktree, id string) string {
 }
 
 func codexRolloutRel(id string) string {
-	return filepath.Join("sessions", "2026", "09", "16", "rollout-2026-09-16T01-02-03-"+id+".jsonl")
+	return codexRolloutRelDay(id, time.Date(2026, 9, 16, 0, 0, 0, 0, time.Local))
+}
+
+// codexRolloutRelDay is codexRolloutRel under the day dir Codex would use for
+// a rollout minted on day. A rollout a live capture must observe must sit in
+// the dir the recorder would mint it in now — the bounded scan prunes
+// directories provably older than the snapshot window (#6845).
+func codexRolloutRelDay(id string, day time.Time) string {
+	return filepath.Join("sessions", day.Format("2006"), day.Format("01"), day.Format("02"),
+		"rollout-"+day.Format("2006-01-02")+"T01-02-03-"+id+".jsonl")
 }
 
 func codexRollout(cwd string) string {
 	return fmt.Sprintf(`{"type":"session_meta","payload":{"cwd":%q}}`+"\n"+`{"type":"event_msg","payload":{"type":"user_message"}}`+"\n", cwd)
+}
+
+// codexRolloutWithSource is codexRollout with a session_meta source: a bare
+// string like "exec" for a top-level launch, or an object like
+// {"subagent":"review"} for a data-bearing variant (#6766).
+func codexRolloutWithSource(cwd, sourceJSON string) string {
+	return fmt.Sprintf(`{"type":"session_meta","payload":{"cwd":%q,"source":%s}}`+"\n"+`{"type":"event_msg","payload":{"type":"user_message"}}`+"\n", cwd, sourceJSON)
 }
 
 func TestPlanAccountSwapCarryAppliesOnlyToSameAgentClaudeAndCodex(t *testing.T) {
@@ -213,13 +234,20 @@ func TestValidateAccountSwapCarriesCodexConversationFromRegisteredAccount(t *tes
 	require.NotEqual(t, plan.conversation.CapturedAt, conv.CapturedAt,
 		"an unchanged id must still commit as a new observation, or the caller reads it as a lost runtime")
 
-	// A provider that forked on resume would mint one new rollout for this
-	// directory; capture follows it rather than pinning a stale thread.
-	const forkID = "0a0b0c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d"
-	writeCarryFile(t, target, codexRolloutRel(forkID), codexRollout(inst.GetWorktreePath()))
+	// A sibling rollout that appears during the capture window cannot be
+	// distinguished from a real fork by appearance alone, so carried capture
+	// fails closed: the carried id stands rather than adopt the sibling's.
+	// The sibling must sit in the day dir a real recorder would mint it in —
+	// the bounded scan never descends into provably-older directories, so a
+	// stale-dated sibling would exercise nothing (#6845).
+	const siblingID = "0a0b0c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d"
+	writeCarryFile(t, target, codexRolloutRelDay(siblingID, time.Now()), codexRollout(inst.GetWorktreePath()))
 	conv, err = CaptureAgentConversation(tmux.ProgramCodex, plan.conversationCapture, 5*time.Second)
 	require.NoError(t, err)
-	require.Equal(t, forkID, conv.ID)
+	require.Equal(t, carryTestID, conv.ID,
+		"a sibling rollout appearing during carried capture must not steal the carried conversation id")
+	require.Equal(t, ConversationCaptureCarried, conv.CaptureKind,
+		"the carried id is re-stamped as a carried observation, not a rollout capture")
 }
 
 func TestValidateAccountSwapStatesWhyItCannotCarry(t *testing.T) {
@@ -600,4 +628,538 @@ func TestRespawnForAccountSwapDemotesACarryRestartFoundImpossible(t *testing.T) 
 	require.NoError(t, restored.SynchronizeAccountSwapRuntimeMetadata(),
 		"restart metadata sync must accept the fresh id that actually launched")
 	require.Equal(t, HandoffConversation{CarryFailure: pending.CarryFallback}, restored.PendingAccountSwapConversation())
+}
+
+// The usage reader quarantines claims below a carried-prefix watermark — the
+// records a carry copied hold the SOURCE account's numbers, and without the
+// record they would count for the target. The commit half of the copy writes
+// it: a codex rollout is proof-safe only once the durable map says which
+// bytes are not the target's (#6802 review).
+func TestConversationCarryRecordsTheCarriedPrefix(t *testing.T) {
+	afHome := t.TempDir()
+	srcHome := t.TempDir()
+	dstDir := filepath.Join(afHome, "accounts", "codex", "work")
+	require.NoError(t, os.MkdirAll(dstDir, 0o700))
+	dstRoot, err := accountCarryRoot(afHome, tmux.ProgramCodex, "work", dstDir)
+	require.NoError(t, err)
+	rel := "sessions/2026/11/10/rollout-x.jsonl"
+	content := "claim one\nclaim two\n"
+	writeCarryFile(t, srcHome, rel, content)
+
+	carry := &conversationCarry{
+		agent: tmux.ProgramCodex, id: "x",
+		srcHome: srcHome, dstHome: dstDir,
+		srcRoot: ambientCarryRoot(srcHome), dstRoot: dstRoot,
+		transcript: rel,
+	}
+	require.NoError(t, carry.copy())
+
+	prefixes, err := handoff.NewStore(filepath.Join(afHome, "instances", handoff.StateFileName)).CarriedPrefixes()
+	require.NoError(t, err)
+	require.Equal(t, int64(len(content)), prefixes[filepath.Join(dstDir, rel)],
+		"every copied byte is the source account's claim — the watermark covers the whole file")
+}
+
+// A destination the carry only verifies keeps its own tail past the copied
+// prefix: the watermark covers exactly the source-matched bytes, never the
+// target's appended records.
+func TestConversationCarryWatermarksOnlyTheSourcePrefix(t *testing.T) {
+	afHome := t.TempDir()
+	srcHome := t.TempDir()
+	dstDir := filepath.Join(afHome, "accounts", "codex", "work")
+	require.NoError(t, os.MkdirAll(dstDir, 0o700))
+	dstRoot, err := accountCarryRoot(afHome, tmux.ProgramCodex, "work", dstDir)
+	require.NoError(t, err)
+	rel := "sessions/2026/11/10/rollout-x.jsonl"
+	writeCarryFile(t, srcHome, rel, "claim one\n")
+	dstPath := writeCarryFile(t, dstDir, rel, "claim one\ntarget tail\n")
+
+	carry := &conversationCarry{
+		agent: tmux.ProgramCodex, id: "x",
+		srcHome: srcHome, dstHome: dstDir,
+		srcRoot: ambientCarryRoot(srcHome), dstRoot: dstRoot,
+		transcript: rel,
+	}
+	require.NoError(t, carry.copy())
+
+	prefixes, err := handoff.NewStore(filepath.Join(afHome, "instances", handoff.StateFileName)).CarriedPrefixes()
+	require.NoError(t, err)
+	require.Equal(t, int64(len("claim one\n")), prefixes[dstPath],
+		"the verified prefix is the source's; the destination's tail is its own")
+}
+
+// A present-but-empty source transcript verifies nothing about a non-empty
+// stale destination: the prefix comparison it buys covers zero bytes and
+// trivially "matches", so without the carryFileAt guard the stale copy would
+// be resumed as the whole conversation with covered == 0 and the carried-
+// prefix quarantine (#6802) silently suppressed. The guard mirrors the
+// missing-source branch — a new carry refuses, and a committed re-run keeps
+// the landed copy but covers every byte as the source account's unverifiable
+// provenance so the watermark (not a quarantine marker) holds.
+func TestConversationCarryEmptySourceVerifiesNothing(t *testing.T) {
+	rel := "sessions/2026/11/10/rollout-x.jsonl"
+	stale := "claim one\nclaim two\nrecorded while the previous account was live\n"
+
+	t.Run("a new carry refuses the stale destination", func(t *testing.T) {
+		afHome := t.TempDir()
+		srcHome := t.TempDir()
+		dstDir := filepath.Join(afHome, "accounts", "codex", "work")
+		require.NoError(t, os.MkdirAll(dstDir, 0o700))
+		dstRoot, err := accountCarryRoot(afHome, tmux.ProgramCodex, "work", dstDir)
+		require.NoError(t, err)
+		writeCarryFile(t, srcHome, rel, "")
+		dstPath := writeCarryFile(t, dstDir, rel, stale)
+
+		carry := &conversationCarry{
+			agent: tmux.ProgramCodex, id: "x",
+			srcHome: srcHome, dstHome: dstDir,
+			srcRoot: ambientCarryRoot(srcHome), dstRoot: dstRoot,
+			transcript: rel,
+		}
+		err = carry.copy()
+		require.Error(t, err)
+		require.Equal(t, carryRolloutEmptyReason, carryFailureReason(err), "a Codex refusal names the rollout")
+		require.Equal(t, stale, readCarryFile(t, dstPath),
+			"the refused carry must not destroy the destination's existing copy")
+		prefixes, perr := handoff.NewStore(filepath.Join(afHome, "instances", handoff.StateFileName)).CarriedPrefixes()
+		require.NoError(t, perr)
+		require.Empty(t, prefixes, "no carried-prefix watermark is recorded for a refused carry")
+		rails, rerr := handoff.NewRailsStore(
+			filepath.Join(afHome, "instances", handoff.RailsFileName),
+			filepath.Join(afHome, "instances", handoff.StateFileName)).Load()
+		require.NoError(t, rerr)
+		require.Empty(t, rails.UnrecordedCarries, "a refused carry commits nothing, so nothing is quarantined")
+	})
+
+	t.Run("a committed re-run keeps the stale copy and covers every byte", func(t *testing.T) {
+		afHome := t.TempDir()
+		srcHome := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(afHome, "instances"), 0o700))
+		dstDir := filepath.Join(afHome, "accounts", "codex", "work")
+		require.NoError(t, os.MkdirAll(dstDir, 0o700))
+		dstRoot, err := accountCarryRoot(afHome, tmux.ProgramCodex, "work", dstDir)
+		require.NoError(t, err)
+		dstPath := writeCarryFile(t, dstDir, rel, stale)
+		writeCarryFile(t, srcHome, rel, "")
+
+		carry := &conversationCarry{
+			agent: tmux.ProgramCodex, id: "x",
+			srcHome: srcHome, dstHome: dstDir,
+			srcRoot: ambientCarryRoot(srcHome), dstRoot: dstRoot,
+			transcript: rel, committed: true,
+		}
+		require.NoError(t, carry.copy(),
+			"a committed re-run keeps the landed copy rather than refuse the empty source")
+		require.Equal(t, stale, readCarryFile(t, dstPath),
+			"the stale copy is kept as the conversation to resume")
+		prefixes, perr := handoff.NewStore(filepath.Join(afHome, "instances", handoff.StateFileName)).CarriedPrefixes()
+		require.NoError(t, perr)
+		require.Equal(t, int64(len(stale)), prefixes[dstPath],
+			"every unverifiable byte is the source account's provenance — the watermark covers the whole file")
+		rails, rerr := handoff.NewRailsStore(
+			filepath.Join(afHome, "instances", handoff.RailsFileName),
+			filepath.Join(afHome, "instances", handoff.StateFileName)).Load()
+		require.NoError(t, rerr)
+		require.NotContains(t, rails.UnrecordedCarries, dstPath,
+			"a real watermark covering the whole span needs no quarantine marker")
+	})
+}
+
+// When the quarantine list is already at its cap, the failed carry cannot
+// get a marker — and the cap NEVER evicts one to make room (#6852 review):
+// a dropped marker would re-trust a file whose poison span is still on
+// disk. The carry instead flags the ACCOUNT home the poison landed in as
+// untrusted for retraction: no claim from that account may free a wall
+// until a covering watermark retires the flag.
+func TestConversationCarryFlagsTheAccountWhenTheQuarantineIsFull(t *testing.T) {
+	afHome := t.TempDir()
+	srcHome := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(afHome, "instances"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(afHome, "instances", "auto-handoff-state.json"),
+		[]byte("{not json"), 0o600))
+	dstDir := filepath.Join(afHome, "accounts", "codex", "work")
+	require.NoError(t, os.MkdirAll(dstDir, 0o700))
+	dstRoot, err := accountCarryRoot(afHome, tmux.ProgramCodex, "work", dstDir)
+	require.NoError(t, err)
+	rel := "sessions/2026/11/10/rollout-x.jsonl"
+	writeCarryFile(t, srcHome, rel, "claim\n")
+
+	// Seed the rails file at the marker cap — every entry is someone
+	// else's poison and must survive.
+	full := map[string]any{"schema_version": 1, "unrecorded_carries": map[string]any{}}
+	for i := 0; i < 256; i++ {
+		full["unrecorded_carries"].(map[string]any)[fmt.Sprintf("/poisoned/%03d", i)] =
+			map[string]any{"at": "2026-11-05T18:00:00Z", "covered": 1}
+	}
+	raw, err := json.Marshal(full)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(
+		filepath.Join(afHome, "instances", handoff.RailsFileName), raw, 0o600))
+
+	carry := &conversationCarry{
+		agent: tmux.ProgramCodex, id: "x",
+		srcHome: srcHome, dstHome: dstDir,
+		srcRoot: ambientCarryRoot(srcHome), dstRoot: dstRoot,
+		transcript: rel,
+	}
+	require.NoError(t, carry.copy(),
+		"the copy succeeded — a record-keeping failure must not strand the user's context")
+	require.FileExists(t, filepath.Join(dstDir, rel))
+
+	rails, err := handoff.NewRailsStore(
+		filepath.Join(afHome, "instances", handoff.RailsFileName),
+		filepath.Join(afHome, "instances", handoff.StateFileName)).Load()
+	require.NoError(t, err)
+	require.Len(t, rails.UnrecordedCarries, 256,
+		"the cap never evicts — every standing marker survives the overflow")
+	require.NotContains(t, rails.UnrecordedCarries, filepath.Join(dstDir, rel),
+		"the overflowed carry got no marker of its own")
+	flag, ok := rails.QuarantinedAccounts[dstDir]
+	require.True(t, ok, "the overflow must flag the account that took the poison")
+	require.Equal(t, filepath.Join(dstDir, rel), flag.Path,
+		"the flag names the unrecorded rollout so a covering watermark can retire it")
+}
+
+// A corrupt watermark file must never cost the conversation (#6776 review):
+// the copy already landed, so the carry COMMITS and the rollout goes into
+// the rails file's unrecorded-carry quarantine — every claim in it distrusted
+// until a real watermark lands — instead of a fresh start losing the user's
+// context.
+func TestConversationCarryQuarantinesTheRolloutWhenTheWatermarkCannotBeRecorded(t *testing.T) {
+	afHome := t.TempDir()
+	srcHome := t.TempDir()
+	// A corrupt state file fails every watermark write AND every state read
+	// — but the rails file still takes the quarantine marker.
+	require.NoError(t, os.MkdirAll(filepath.Join(afHome, "instances"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(afHome, "instances", "auto-handoff-state.json"),
+		[]byte("{not json"), 0o600))
+	dstDir := filepath.Join(afHome, "accounts", "codex", "work")
+	require.NoError(t, os.MkdirAll(dstDir, 0o700))
+	dstRoot, err := accountCarryRoot(afHome, tmux.ProgramCodex, "work", dstDir)
+	require.NoError(t, err)
+	rel := "sessions/2026/11/10/rollout-x.jsonl"
+	writeCarryFile(t, srcHome, rel, "claim\n")
+
+	carry := &conversationCarry{
+		agent: tmux.ProgramCodex, id: "x",
+		srcHome: srcHome, dstHome: dstDir,
+		srcRoot: ambientCarryRoot(srcHome), dstRoot: dstRoot,
+		transcript: rel,
+	}
+	require.NoError(t, carry.copy(),
+		"the copy succeeded — a record-keeping failure must not strand the user's context")
+	require.FileExists(t, filepath.Join(dstDir, rel),
+		"the carried rollout stays behind — it IS the conversation")
+
+	quarantined, err := handoff.NewRailsStore(filepath.Join(afHome, "instances", handoff.RailsFileName), filepath.Join(afHome, "instances", handoff.StateFileName)).Load()
+	require.NoError(t, err)
+	require.Contains(t, quarantined.UnrecordedCarries, filepath.Join(dstDir, rel),
+		"the unrecorded rollout is quarantined end-to-end — no claim in it can free a wall")
+}
+
+// When NO durable record can land — the watermark fails AND the
+// quarantine write fails — the carry must not commit the copied bytes:
+// without a record they would count as the target's own usage claims,
+// the silent-poison failure the quarantine exists to prevent (#6852
+// round-2 review). The install unwinds and the carry fails, so the swap
+// starts a fresh conversation whose brief names why — the same
+// fresh-conversation fallback the pre-quarantine behavior had.
+func TestConversationCarryUnwindsWhenNoRecordCanBeWritten(t *testing.T) {
+	afHome := t.TempDir()
+	srcHome := t.TempDir()
+	// instances exists as a FILE, so neither durable write can land
+	// beneath it.
+	require.NoError(t, os.WriteFile(filepath.Join(afHome, "instances"), []byte("x"), 0o600))
+	dstDir := filepath.Join(afHome, "accounts", "codex", "work")
+	require.NoError(t, os.MkdirAll(dstDir, 0o700))
+	dstRoot, err := accountCarryRoot(afHome, tmux.ProgramCodex, "work", dstDir)
+	require.NoError(t, err)
+	rel := "sessions/2026/11/10/rollout-x.jsonl"
+	writeCarryFile(t, srcHome, rel, "claim\n")
+
+	carry := &conversationCarry{
+		agent: tmux.ProgramCodex, id: "x",
+		srcHome: srcHome, dstHome: dstDir,
+		srcRoot: ambientCarryRoot(srcHome), dstRoot: dstRoot,
+		transcript: rel,
+	}
+	err = carry.copy()
+	require.Error(t, err,
+		"with no durable record the copy's claims would count as the target's own — the carry must not commit")
+	require.Contains(t, carryFailureReason(err), "watermark")
+	require.NoFileExists(t, filepath.Join(dstDir, rel),
+		"the unwound install leaves no unrecorded carry bytes behind")
+}
+
+// A committed carry that displaces a pre-existing destination restores it
+// when the durable record cannot land: the destination goes back to
+// exactly what it held before the carry ran.
+func TestConversationCarryRestoresTheDisplacedOriginalWhenNoRecordLands(t *testing.T) {
+	afHome := t.TempDir()
+	srcHome := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(afHome, "instances"), []byte("x"), 0o600))
+	dstDir := filepath.Join(afHome, "accounts", "codex", "work")
+	require.NoError(t, os.MkdirAll(dstDir, 0o700))
+	dstRoot, err := accountCarryRoot(afHome, tmux.ProgramCodex, "work", dstDir)
+	require.NoError(t, err)
+	rel := "sessions/2026/11/10/rollout-x.jsonl"
+	writeCarryFile(t, srcHome, rel, "claim one\nclaim two\n")
+	dstPath := writeCarryFile(t, dstDir, rel, "claim one\n")
+
+	carry := &conversationCarry{
+		agent: tmux.ProgramCodex, id: "x",
+		srcHome: srcHome, dstHome: dstDir,
+		srcRoot: ambientCarryRoot(srcHome), dstRoot: dstRoot,
+		transcript: rel,
+	}
+	require.Error(t, carry.copy())
+	got, err := os.ReadFile(dstPath)
+	require.NoError(t, err)
+	require.Equal(t, "claim one\n", string(got),
+		"the displaced original is restored — the destination is exactly as it was")
+}
+
+// When the watermark write fails and a shorter matching destination was
+// displaced, the carried copy still wins: the carry committed, so the kept
+// transcript is the source's full content, and the quarantine covers every
+// byte in it.
+func TestConversationCarryKeepsTheNewCopyWhenTheWatermarkCannotBeRecorded(t *testing.T) {
+	afHome := t.TempDir()
+	srcHome := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(afHome, "instances"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(afHome, "instances", "auto-handoff-state.json"),
+		[]byte("{not json"), 0o600))
+	dstDir := filepath.Join(afHome, "accounts", "codex", "work")
+	require.NoError(t, os.MkdirAll(dstDir, 0o700))
+	dstRoot, err := accountCarryRoot(afHome, tmux.ProgramCodex, "work", dstDir)
+	require.NoError(t, err)
+	rel := "sessions/2026/11/10/rollout-x.jsonl"
+	writeCarryFile(t, srcHome, rel, "claim one\nclaim two\n")
+	dstPath := writeCarryFile(t, dstDir, rel, "claim one\n")
+
+	carry := &conversationCarry{
+		agent: tmux.ProgramCodex, id: "x",
+		srcHome: srcHome, dstHome: dstDir,
+		srcRoot: ambientCarryRoot(srcHome), dstRoot: dstRoot,
+		transcript: rel,
+	}
+	require.NoError(t, carry.copy())
+
+	got, err := os.ReadFile(dstPath)
+	require.NoError(t, err)
+	require.Equal(t, "claim one\nclaim two\n", string(got),
+		"the committed carry's full copy stays — the displaced original does not come back over it")
+	quarantined, err := handoff.NewRailsStore(filepath.Join(afHome, "instances", handoff.RailsFileName), filepath.Join(afHome, "instances", handoff.StateFileName)).Load()
+	require.NoError(t, err)
+	require.Contains(t, quarantined.UnrecordedCarries, dstPath)
+}
+
+// A re-carry that verifies a SHORTER matching prefix must not retire the
+// quarantine the longer failed carry left: its watermark covers only the
+// span it copied, and the bytes past it are still the first account's
+// unaccounted claims (Codex review on #6852). Only a watermark reaching
+// the quarantined span lifts the marker.
+func TestConversationCarryKeepsTheQuarantineWhenTheReCarryIsShorter(t *testing.T) {
+	afHome := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(afHome, "instances"), 0o700))
+	statePath := filepath.Join(afHome, "instances", handoff.StateFileName)
+	require.NoError(t, os.WriteFile(statePath, []byte("{not json"), 0o600))
+	dstDir := filepath.Join(afHome, "accounts", "codex", "work")
+	require.NoError(t, os.MkdirAll(dstDir, 0o700))
+	dstRoot, err := accountCarryRoot(afHome, tmux.ProgramCodex, "work", dstDir)
+	require.NoError(t, err)
+	rel := "sessions/2026/11/10/rollout-x.jsonl"
+	railsStore := func() *handoff.RailsStore {
+		return handoff.NewRailsStore(
+			filepath.Join(afHome, "instances", handoff.RailsFileName), statePath)
+	}
+	loadRails := func() handoff.Rails {
+		r, err := railsStore().Load()
+		require.NoError(t, err)
+		return r
+	}
+
+	// Carry A installs a long rollout but its watermark cannot land.
+	srcA := t.TempDir()
+	writeCarryFile(t, srcA, rel, strings.Repeat("a", 1000))
+	carryA := &conversationCarry{
+		agent: tmux.ProgramCodex, id: "x",
+		srcHome: srcA, dstHome: dstDir,
+		srcRoot: ambientCarryRoot(srcA), dstRoot: dstRoot,
+		transcript: rel,
+	}
+	require.NoError(t, carryA.copy())
+	marker := loadRails().UnrecordedCarries[filepath.Join(dstDir, rel)]
+	require.Equal(t, int64(1000), marker.Covered)
+
+	// The state file recovers; carry B holds only a shorter matching copy.
+	require.NoError(t, os.WriteFile(statePath, []byte(`{"schema_version":1}`), 0o600))
+	srcB := t.TempDir()
+	writeCarryFile(t, srcB, rel, strings.Repeat("a", 500))
+	carryB := &conversationCarry{
+		agent: tmux.ProgramCodex, id: "x",
+		srcHome: srcB, dstHome: dstDir,
+		srcRoot: ambientCarryRoot(srcB), dstRoot: dstRoot,
+		transcript: rel,
+	}
+	require.NoError(t, carryB.copy())
+
+	got, err := os.ReadFile(filepath.Join(dstDir, rel))
+	require.NoError(t, err)
+	require.Len(t, got, 1000, "the longer destination is kept — carry B verified only its own prefix")
+	marker, ok := loadRails().UnrecordedCarries[filepath.Join(dstDir, rel)]
+	require.True(t, ok, "a watermark shorter than the quarantined span must not retire the marker")
+	require.Equal(t, int64(1000), marker.Covered)
+	snap, stateErr, railsErr := handoff.LoadSnapshot(
+		handoff.NewStore(statePath), railsStore())
+	require.NoError(t, stateErr)
+	require.NoError(t, railsErr)
+	require.Equal(t, int64(1000), snap.EffectiveCarriedPrefixes()[filepath.Join(dstDir, rel)],
+		"the span 500-1000 is still carry A's unaccounted claims")
+
+	// A carry whose watermark reaches the span DOES retire the marker.
+	srcC := t.TempDir()
+	writeCarryFile(t, srcC, rel, strings.Repeat("a", 1500))
+	carryC := &conversationCarry{
+		agent: tmux.ProgramCodex, id: "x",
+		srcHome: srcC, dstHome: dstDir,
+		srcRoot: ambientCarryRoot(srcC), dstRoot: dstRoot,
+		transcript: rel,
+	}
+	require.NoError(t, carryC.copy())
+	require.NotContains(t, loadRails().UnrecordedCarries,
+		filepath.Join(dstDir, rel), "a covering watermark retires the marker")
+}
+
+// The happy path drops its backup too: a committed replace leaves only the
+// carried file, not the displaced original.
+func TestConversationCarryDiscardsTheDisplacementBackupOnCommit(t *testing.T) {
+	afHome := t.TempDir()
+	srcHome := t.TempDir()
+	dstDir := filepath.Join(afHome, "accounts", "codex", "work")
+	require.NoError(t, os.MkdirAll(dstDir, 0o700))
+	dstRoot, err := accountCarryRoot(afHome, tmux.ProgramCodex, "work", dstDir)
+	require.NoError(t, err)
+	rel := "sessions/2026/11/10/rollout-x.jsonl"
+	writeCarryFile(t, srcHome, rel, "claim one\nclaim two\n")
+	dstPath := writeCarryFile(t, dstDir, rel, "claim one\n")
+
+	carry := &conversationCarry{
+		agent: tmux.ProgramCodex, id: "x",
+		srcHome: srcHome, dstHome: dstDir,
+		srcRoot: ambientCarryRoot(srcHome), dstRoot: dstRoot,
+		transcript: rel,
+	}
+	require.NoError(t, carry.copy())
+	got, err := os.ReadFile(dstPath)
+	require.NoError(t, err)
+	require.Equal(t, "claim one\nclaim two\n", string(got), "the committed carry holds the source's content")
+	entries, err := os.ReadDir(filepath.Dir(dstPath))
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "a committed carry removes the displaced backup")
+}
+
+// Claude transcripts carry usage_limit_reached records a limit reader can
+// mistake for the target account's own — a claude carry leaves the same
+// carried-prefix watermark a codex carry does, so the copied bytes stay the
+// SOURCE account's evidence (#6944 review).
+func TestConversationCarryRecordsTheCarriedPrefixForClaude(t *testing.T) {
+	afHome := t.TempDir()
+	srcHome := t.TempDir()
+	dstDir := filepath.Join(afHome, "accounts", "claude", "work")
+	require.NoError(t, os.MkdirAll(dstDir, 0o700))
+	dstRoot, err := accountCarryRoot(afHome, tmux.ProgramClaude, "work", dstDir)
+	require.NoError(t, err)
+	writeCarryFile(t, srcHome, carryTestRel, "turn one\n")
+
+	carry := &conversationCarry{
+		agent: tmux.ProgramClaude, id: carryTestID,
+		srcHome: srcHome, dstHome: dstDir,
+		srcRoot: ambientCarryRoot(srcHome), dstRoot: dstRoot,
+		transcript: carryTestRel,
+	}
+	require.NoError(t, carry.copy())
+	require.FileExists(t, filepath.Join(dstDir, carryTestRel))
+	prefixes, err := handoff.NewStore(filepath.Join(afHome, "instances", handoff.StateFileName)).CarriedPrefixes()
+	require.NoError(t, err)
+	require.Equal(t, int64(len("turn one\n")), prefixes[filepath.Join(dstDir, carryTestRel)],
+		"the copied transcript bytes are the source account's records")
+}
+
+// #6817 review: require_carry's in-memory precondition is admission's own —
+// a session with no recorded conversation can never carry, and the provider
+// is the launch command's resolution, not the enum.
+func TestAccountSwapCarryRecorded(t *testing.T) {
+	uuid := "12345678-1234-1234-1234-1234567890ab"
+	conv := func(agent, id string) AgentConversationData {
+		return AgentConversationData{Agent: agent, ID: id}
+	}
+	tabs := func(c AgentConversationData) []*Tab {
+		return []*Tab{{Name: agentTabName, Kind: TabKindAgent, Conversation: c}}
+	}
+	cases := []struct {
+		name string
+		inst *Instance
+		want bool
+	}{
+		{"codex session, recorded codex conversation", &Instance{
+			Program: tmux.ProgramCodex, runtimeProgram: "codex",
+			Tabs: tabs(conv(tmux.ProgramCodex, uuid)),
+		}, true},
+		{"codex session, no recorded conversation", &Instance{
+			Program: tmux.ProgramCodex, runtimeProgram: "codex",
+			Tabs: tabs(AgentConversationData{}),
+		}, false},
+		{"conversation belongs to another provider", &Instance{
+			Program: tmux.ProgramCodex, runtimeProgram: "codex",
+			Tabs: tabs(conv(tmux.ProgramClaude, uuid)),
+		}, false},
+		{"override launching codex under the claude enum", &Instance{
+			Program: tmux.ProgramClaude, runtimeProgram: "/opt/bin/codex --full-auto",
+			Tabs: tabs(conv(tmux.ProgramCodex, uuid)),
+		}, true},
+		{"override launching a plain shell is not carry-capable", &Instance{
+			Program: tmux.ProgramCodex, runtimeProgram: "./bin/sidekick",
+			Tabs: tabs(conv(tmux.ProgramCodex, uuid)),
+		}, false},
+		{"gemini records no addressable conversation", &Instance{
+			Program: tmux.ProgramGemini, runtimeProgram: "gemini",
+			Tabs: tabs(conv(tmux.ProgramGemini, uuid)),
+		}, false},
+	}
+	for _, tc := range cases {
+		if got := tc.inst.AccountSwapCarryRecorded(); got != tc.want {
+			t.Fatalf("%s: AccountSwapCarryRecorded() = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// #6817 review: the codex-home judgment follows the launch command, not the
+// enum — a program_overrides session running codex under another name still
+// writes a codex home worth reading.
+func TestSessionCodexHomeDirIdentifiesCodexFromTheLaunchCommand(t *testing.T) {
+	home := t.TempDir()
+	repo := initTempGitRepo(t)
+	gw, err := sessiongit.NewGitWorktreeFromStorage(repo, repo, "t", "main", "", false, true)
+	require.NoError(t, err)
+	inst := &Instance{
+		Program:        tmux.ProgramClaude, // enum lies: the launch runs codex
+		Path:           repo,
+		runtimeProgram: "env CODEX_HOME=" + home + " codex",
+	}
+	inst.SetGitWorktreeForTest(gw)
+	if got := inst.SessionCodexHomeDir(); got != home {
+		t.Fatalf("SessionCodexHomeDir() = %q, want %q", got, home)
+	}
+	// And the mirror: enum codex whose launch command is a plain shell has
+	// no codex home to read.
+	shell := &Instance{
+		Program:        tmux.ProgramCodex,
+		Path:           repo,
+		runtimeProgram: "./bin/sidekick",
+	}
+	shell.SetGitWorktreeForTest(gw)
+	if got := shell.SessionCodexHomeDir(); got != "" {
+		t.Fatalf("shell-launched session resolved a codex home: %q", got)
+	}
 }

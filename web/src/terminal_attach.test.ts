@@ -20,7 +20,10 @@ function stage() {
   const terminal = Object.assign(Object.create(AttachTerminal.prototype), {
     container: host, term, fit, stopped: false, initialConnectStarted: false,
     pendingViewport: null, lastRows: 0, lastCols: 0, parked: false,
+    contestedEchoes: new Map<string, number>(), admittedEcho: true,
+    owedForceResize: false,
     visibleFitFrame: null, visibleFitTimer: null, visibleFitAttempts: 0, resizeTimer: null,
+    fitEpoch: 0,
     // The real sendResize runs so its dedupe and hidden-page write guard are
     // exercised; only the socket write is stubbed.
     send: () => (calls.push("resize"), true),
@@ -63,6 +66,14 @@ function stubWindow() {
     timers,
     /** Delivers the pending rAF callback, if one is armed — or drops it (starved). */
     runFrame: () => { const cb = frames.values().next().value; frames.clear(); cb?.(); },
+    /** Delivers EVERY armed rAF in arming order — one live paint honouring all
+     *  queued callbacks, where runFrame models a single frame that starves the
+     *  rest. */
+    runAllFrames: () => {
+      const cbs = [...frames.values()];
+      frames.clear();
+      for (const cb of cbs) cb();
+    },
     runTimer: () => { const cb = timers.values().next().value; cb?.(); },
     restore: () => { (globalThis as { window?: unknown }).window = prior; },
   };
@@ -517,6 +528,532 @@ test("a resize event during a pending retry is not swallowed: the retry reads th
     assert.equal(term.rows, 60);
     assert.deepEqual(calls.slice(0, 2), ["fit", "resize"]);
     fit.proposeDimensions = propose;
+  } finally {
+    win.restore();
+  }
+});
+
+// #6215: an authoritative echo carrying a grid no live client asked for — a
+// hidden sibling's reconnect force-send, the broker re-adopting the pane's
+// tmux-measured size, a stale belief replayed to a fresh subscriber — reverts
+// the emulator and, left alone, strands the active pane on the wrong grid
+// until an unrelated signal refits it. A staged terminal with a real buffer
+// face exercises the whole echo→reclaim→send path.
+function stageEchoed() {
+  const staged = stage();
+  const { terminal, term } = staged;
+  Object.assign(term, {
+    resize: (cols: number, rows: number) => Object.assign(term, { rows, cols }),
+    buffer: { active: { viewportY: 0, baseY: 0 } },
+    registerMarker: () => ({ dispose() {} }),
+    scrollToLine: () => {},
+    viewportY: 0,
+    baseY: 0,
+  });
+  // Settled on this host's grid and already connected: the last-known size is
+  // ours, not a peer's.
+  Object.assign(terminal, { initialConnectStarted: true });
+  terminal.lastRows = 40;
+  terminal.lastCols = 120;
+  Object.assign(term, { rows: 40, cols: 120 });
+  return {
+    ...staged,
+    echo: (rows: number, cols: number) =>
+      (terminal as unknown as { applyEchoedSize(r: number, c: number): void })
+        .applyEchoedSize(rows, cols),
+  };
+}
+
+// #6215 (the 2026-11 reopening): a taller mobile viewport's grown poll read
+// the emulator at a FOREIGN grid — the subscribe admission had replayed the
+// broker's stale belief (the previous attach's grown size) and the deferred
+// reclaim left the pane displaying it for a frame or more. The grown host
+// happened to fit the same grid, so `rows > beforeResizeRows` could never
+// pass even though the pane was correctly fit. A foreign grid must therefore
+// never REST on a measurable host's emulator: the echo is applied per the
+// wire contract and the host's own fit is re-asserted in the same task.
+//
+// But the wire reclaim is a separate matter (Codex P2): an echo is a network
+// event and can land on an OCCLUDED page whose stale `parked === false` still
+// reads live. Writing on it would resize the shared PTY out from under the
+// active peer — so the reclaim's wire half defers to a fresh classification
+// even while the local refit stays synchronous.
+test("a foreign echo re-asserts the host's grid in the same task — and writes only after classification", async () => {
+  const win = stubWindow();
+  try {
+    const { echo, term, calls, terminal } = stageEchoed();
+    // A stale 104x68 belief — the grown-grid replay from the #6215 trace —
+    // moves the emulator off this host's 40x120 fit. On master the pane kept
+    // displaying 104 rows until the scheduled-fit pair delivered a frame or
+    // the 250ms twin fired; any DOM row count in that window sampled the
+    // foreign grid as this pane's own. The local reclaim lands synchronously.
+    echo(104, 68);
+    assert.deepEqual([term.rows, term.cols], [40, 120],
+      "the emulator is back on the host's fit before echo() returns");
+    // The wire write did NOT leave yet: the stale 'live' was downgraded to
+    // unclassified, and the classification pair — not a live-page assumption —
+    // is what flushes it.
+    assert.deepEqual(calls, [],
+      "the emulator never left its own grid — the contested echo is never applied");
+    assert.notEqual(terminal.visibleFitFrame, null);
+    assert.notEqual(terminal.visibleFitTimer, null);
+    // The starved twin's delivery classifies this page parked — the write
+    // stays withheld, and the wake probe alone owns the flush (no timer poll).
+    win.runFrame(); // drains the viewport-restore frame; eats the pair's rAF
+    win.runTimer();
+    assert.equal(terminal.parked, true);
+    assert.deepEqual(calls, [], "an occluded page never resizes the shared PTY");
+    assert.notEqual(terminal.visibleFitFrame, null);
+    assert.equal(terminal.visibleFitTimer, null);
+    // The probe's delivery — the un-occlusion — flushes the owed reclaim.
+    win.runFrame();
+    assert.equal(terminal.parked, false);
+    assert.deepEqual(calls, ["resize"]);
+    assert.deepEqual([terminal.lastRows, terminal.lastCols], [40, 120]);
+  } finally {
+    win.restore();
+  }
+});
+
+// The live-page half of the same contract: when the classification pair's
+// frame actually delivers, the reclaim's write flushes one delivery later —
+// the local refit never waited for it.
+test("a live page's echo reclaim writes as soon as classification delivers", async () => {
+  const win = stubWindow();
+  try {
+    const { echo, term, calls, terminal } = stageEchoed();
+    echo(104, 68);
+    assert.deepEqual([term.rows, term.cols], [40, 120]);
+    assert.deepEqual(calls, []);
+    win.runAllFrames(); // one live paint: restore frame + the pair's rAF
+    await Promise.resolve();
+    assert.equal(terminal.parked, false);
+    assert.deepEqual(calls, ["resize"],
+      "the classified write is the only deferred part");
+  } finally {
+    win.restore();
+  }
+});
+
+// A page already classified parked keeps every other guarantee: the local
+// refit still lands synchronously, and the withheld write arms the frame
+// probe alone — never a timer that would poll a dormant page.
+test("a known-parked page's echo refits locally and arms only the wake probe", () => {
+  const win = stubWindow();
+  try {
+    const { echo, term, calls, terminal } = stageEchoed();
+    terminal.parked = true;
+    echo(104, 68);
+    assert.deepEqual([term.rows, term.cols], [40, 120],
+      "the local reclaim is still synchronous");
+    assert.deepEqual(calls, [], "nothing may leave the wire while parked");
+    assert.notEqual(terminal.visibleFitFrame, null);
+    assert.equal(terminal.visibleFitTimer, null);
+    assert.equal(win.timers.size, 0);
+  } finally {
+    win.restore();
+  }
+});
+
+// #6808/#6812 — the observation that reverted the classification gate: the
+// re-parked tab's DOM resting on the peer's grid (the old spec's "expected
+// 263" assertion). It was the leak's artifact, not a property of parking.
+// With the wire write gated on a fresh classification, a stale-'live' parked
+// page answers a foreign echo with its local refit alone, so it never
+// triggers the peer's re-claim and no second echo of that grid exists to
+// re-apply it. Resting on the foreign grid is reachable only through
+// applyEchoedSize itself: a repeat echo inside the yield window is an
+// insistent writer the contested guard lets stand. On the un-gated path the
+// first echo's leaked OpResize was what manufactured that repeat.
+test("a re-parked page rests on the peer's grid only via a second echo — the strand the leak manufactured", () => {
+  const win = stubWindow();
+  try {
+    const { echo, term, calls, terminal } = stageEchoed();
+    echo(104, 68);
+    assert.deepEqual([term.rows, term.cols], [40, 120]);
+    assert.deepEqual(calls, [], "the echo-path reclaim wrote nothing");
+    // The withheld write owes the classification pair; the starved twin's
+    // delivery parks the page, and the emulator is STILL on the host's grid —
+    // no strand exists.
+    win.runTimer();
+    assert.equal(terminal.parked, true);
+    assert.deepEqual([term.rows, term.cols], [40, 120]);
+    // The counterfactual the old assertion encoded: the leaked OpResize made
+    // the live peer re-claim its grid, and that re-claim's echo landed inside
+    // the yield window — an insistent writer that stands unreclaimed. The DOM
+    // resting on the foreign grid is the second echo's signature; nothing
+    // parked-side produces it.
+    echo(104, 68);
+    assert.deepEqual([term.rows, term.cols], [104, 68],
+      "a repeat of the same foreign grid inside the yield window stands — the 263 the old spec asserted");
+    assert.deepEqual(calls, [], "the yielded strand writes nothing either");
+  } finally {
+    win.restore();
+  }
+});
+
+// The synchronous reclaim can only run when the host already measures: a
+// foreign echo that arrives while xterm's metrics are mid-invalidation falls
+// back to the scheduled-fit pair, whose retry budget carries the reclaim to
+// the first measurable frame.
+test("a foreign echo the host cannot yet measure is reclaimed through the scheduled pair", async () => {
+  const win = stubWindow();
+  try {
+    const { echo, term, fit, calls, terminal } = stageEchoed();
+    const propose = fit.proposeDimensions;
+    fit.proposeDimensions = () => undefined;
+    echo(24, 80);
+    // The echo still applies verbatim; the pair owns the deferred retry.
+    assert.deepEqual([term.rows, term.cols], [24, 80]);
+    assert.deepEqual(calls, []);
+    assert.notEqual(terminal.visibleFitFrame, null);
+    assert.notEqual(terminal.visibleFitTimer, null);
+    fit.proposeDimensions = propose;
+    win.runFrame();
+    await Promise.resolve();
+    assert.deepEqual(calls, ["fit", "resize"]);
+    assert.deepEqual([term.rows, term.cols], [40, 120]);
+  } finally {
+    win.restore();
+  }
+});
+
+test("the same foreign grid repeated inside the yield window is an insistent writer — it wins", async () => {
+  const win = stubWindow();
+  try {
+    const { echo, term, calls, terminal } = stageEchoed();
+    echo(24, 80);
+    // The reclaim's write waits on a fresh classification — one live paint
+    // delivers the pair's rAF and flushes it.
+    win.runAllFrames();
+    await Promise.resolve();
+    assert.deepEqual(calls, ["resize"]);
+    // The foreign writer immediately re-asserts the same grid: the reclaim
+    // loses to last-resize-wins rather than ping-ponging between clients.
+    echo(24, 80);
+    assert.deepEqual([term.rows, term.cols], [24, 80], "the emulator still follows the authoritative echo");
+    assert.deepEqual(calls, ["resize"], "no second reclaim leaves the wire");
+    assert.equal(terminal.visibleFitFrame, null);
+    assert.equal(terminal.visibleFitTimer, null);
+  } finally {
+    win.restore();
+  }
+});
+
+test("a foreign echo on a hidden pane follows the grid but schedules no reclaim", () => {
+  const win = stubWindow();
+  try {
+    const { echo, term, host, terminal } = stageEchoed();
+    host.clientWidth = 0; // a session-first sibling hidden under CSS
+    echo(24, 80);
+    assert.deepEqual([term.rows, term.cols], [24, 80]);
+    assert.equal(terminal.visibleFitFrame, null);
+    assert.equal(terminal.visibleFitTimer, null);
+    assert.equal(win.frames.size, 0);
+    assert.equal(win.timers.size, 0);
+  } finally {
+    win.restore();
+  }
+});
+
+test("the same foreign grid after the yield window is a fresh contest — one stale write cannot strand the pane for good", async () => {
+  const win = stubWindow();
+  const priorNow = Date.now;
+  let now = 10_000;
+  Date.now = () => now;
+  try {
+    const { echo, term, calls } = stageEchoed();
+    echo(24, 80);
+    win.runAllFrames();
+    await Promise.resolve();
+    echo(24, 80); // insistent: yielded, the pane stays on the foreign grid
+    now += 1600;
+    Object.assign(term, { rows: 40, cols: 120 }); // our own fit converged meanwhile
+    echo(24, 80);
+    win.runAllFrames();
+    await Promise.resolve();
+    assert.deepEqual(calls, ["resize", "resize"]);
+    assert.deepEqual([term.rows, term.cols], [40, 120]);
+  } finally {
+    Date.now = priorNow;
+    win.restore();
+  }
+});
+
+// #6635 (the #2347 recurrence): a freshly attached pane's FIRST foreign echo is
+// the broker's subscribe replay — the grid the world already had, not a live
+// peer answering a claim the pane has not yet made. Recording it as a contest
+// primed the yield window, so the peer's first real answer to the pane's claim
+// read as a repeat and won unchallenged: the activation stood down to the grid
+// it was meant to take. The admission echo must earn the refit without seeding
+// the contest record.
+test("the subscribe admission echo is not a contested sighting — the activation answers the peer's first real write", async () => {
+  const win = stubWindow();
+  try {
+    const { echo, term, calls, terminal } = stageEchoed();
+    // A pane whose socket just opened: nothing has been admitted yet.
+    Object.assign(terminal, { admittedEcho: false });
+    // The broker's replayed authority lands: the emulator takes it and the
+    // activation refit is owed — but no contest is recorded.
+    echo(24, 80);
+    win.runAllFrames();
+    await Promise.resolve();
+    assert.deepEqual(calls, ["resize"], "the admission echo still earns the host's claim");
+    assert.deepEqual([term.rows, term.cols], [40, 120]);
+    // The peer's FIRST real answer to that claim is a brand-new contest, not a
+    // repeat: the activation re-asserts instead of yielding to the replayed
+    // grid (on master this echo was consumed by the primed window and nothing
+    // left the wire — the stranded-34 failure).
+    echo(24, 80);
+    win.runAllFrames();
+    await Promise.resolve();
+    assert.deepEqual(calls, ["resize", "resize"]);
+    // Only NOW is a same-grid repeat insistence: it wins unchallenged.
+    echo(24, 80);
+    assert.deepEqual([term.rows, term.cols], [24, 80], "the emulator still follows the authoritative echo");
+    assert.deepEqual(calls, ["resize", "resize"], "an insistent peer still wins");
+  } finally {
+    win.restore();
+  }
+});
+
+// #6635 (the 2026-11-06 #2347 recurrence, run 42219554428): the admission flag
+// was spent only on a TERM-DIVERGENT echo — so a client that already owned the
+// authority (the whole reason the replay matched its emulator) left the flag
+// standing for its first FOREIGN echo: a live peer write, not the replay. That
+// write took the admission's free pass without seeding the contest record, so
+// the peer's counter to our claim read as a fresh sighting — the pane re-claimed
+// where it must yield — and the reclaim it landed on the peer was the repeat
+// the peer then yielded to: the stranded-34 signature. The admission is the
+// first DELIVERED echo, divergent or not.
+test("a replay that already matches the emulator still spends the admission — the peer's counter is a yield, not a fresh contest", async () => {
+  const win = stubWindow();
+  try {
+    const { echo, term, calls, terminal } = stageEchoed();
+    // A pane whose socket just opened while it already owned the authority:
+    // the broker replays its own 40x120 grid — a no-op for the emulator.
+    Object.assign(terminal, { admittedEcho: false });
+    echo(40, 120);
+    assert.deepEqual(calls, [], "the replay changes nothing on the emulator");
+    // The peer's first real write is a contested sighting, not the replay: it
+    // seeds the record and earns the reclaim. On master this echo instead
+    // consumed the leftover admission — nothing was seeded, and its counter
+    // below read fresh rather than insistent.
+    echo(24, 80);
+    win.runAllFrames();
+    await Promise.resolve();
+    assert.deepEqual(calls, ["resize"]);
+    // The peer's counter inside the yield window is the insistent writer: the
+    // pane yields, emulator AND wire. On master the un-seeded record made it a
+    // fresh contest — a second reclaim left the wire, which the peer read as
+    // the repeat and yielded to.
+    echo(24, 80);
+    assert.deepEqual([term.rows, term.cols], [24, 80],
+      "the emulator follows the authoritative repeat");
+    assert.deepEqual(calls, ["resize"],
+      "no second reclaim leaves the wire");
+  } finally {
+    win.restore();
+  }
+});
+
+// The same yield must also disarm whatever the forfeited claim left armed: the
+// deferred wire half of a contested reclaim, or a parked page's wake probe.
+// Delivered after the yield, that work would refit the emulator off the
+// authoritative grid and write the conceded size back out — the pane re-claiming
+// by accident the grid it just stood down from.
+test("a yield disarms the forfeited reclaim — no queued delivery may write the conceded grid", async () => {
+  const win = stubWindow();
+  try {
+    const { echo, term, calls, terminal } = stageEchoed();
+    echo(24, 80);
+    // The contested echo left the emulator untouched — only its wire half is
+    // armed — and has not delivered yet when the peer's repeat lands.
+    assert.deepEqual(calls, []);
+    assert.notEqual(terminal.visibleFitFrame, null);
+    echo(24, 80);
+    assert.deepEqual([term.rows, term.cols], [24, 80], "the pane yields to the repeat");
+    // The armed delivery died with the claim it carried: a frame now would
+    // refit the emulator off the yielded grid AND flush the conceded write —
+    // a stale claim landed by the forfeiting side.
+    win.runAllFrames();
+    await Promise.resolve();
+    assert.deepEqual(calls, [], "nothing delivers after the yield");
+    assert.deepEqual([term.rows, term.cols], [24, 80],
+      "the emulator rests on the yielded authority");
+    assert.equal(terminal.visibleFitFrame, null);
+    assert.equal(terminal.visibleFitTimer, null);
+  } finally {
+    win.restore();
+  }
+});
+
+// #6964: the instrumented reproduction of the #2347 scrollback flake showed
+// every OpResize mapping to a legitimate client send — the concession protocol
+// held end to end and no stray writer existed. Scrollback still came back
+// empty because the emulator had been resized onto the foreign grid for EVERY
+// contested echo and refit back in the same task: an invisible grow↔shrink
+// churn nobody ever paints. A grow pulls scrollback into the screen where a
+// cursor-positioning byte can leave it below the cursor, and xterm's shrink
+// then pops those lines as "blank below the cursor" — gone for good. A
+// contested echo must therefore never move the emulator: the same-task
+// reassert already refits the local grid, so only a grid the pane CONCEDES to
+// may touch the buffer.
+test("a contested echo never churns the emulator — a foreign grid applies only on concession", () => {
+  const win = stubWindow();
+  try {
+    const { echo, term, calls } = stageEchoed();
+    const resizable = term as unknown as { resize(c: number, r: number): void };
+    const resizes: Array<[number, number]> = [];
+    const track = resizable.resize;
+    resizable.resize = (cols: number, rows: number) => {
+      resizes.push([cols, rows]);
+      track(cols, rows);
+    };
+    // The first sighting of the peer's grid is contested: the reassert refits
+    // the emulator to the host's own fit in the same task, so the foreign
+    // resize the echo carried would be pure churn — on master it ran anyway.
+    echo(104, 68);
+    assert.deepEqual(resizes, [],
+      "a contested echo must not reflow the buffer — the same-task reassert owns the emulator");
+    assert.deepEqual([term.rows, term.cols], [40, 120]);
+    // The insistent repeat is a concession: the foreign grid is authoritative
+    // and the emulator takes it — the only place a peer grid reaches xterm on
+    // a measurable host.
+    echo(104, 68);
+    assert.deepEqual(resizes, [[68, 104]]);
+    assert.deepEqual([term.rows, term.cols], [104, 68]);
+    assert.deepEqual(calls, [], "the concession writes nothing");
+  } finally {
+    win.restore();
+  }
+});
+
+// The real #6964 stale-write channel: the ResizeObserver debounce does not
+// ride the delivery pair. cancelVisibleFitFrame clears the pair's handles but
+// never touches resizeTimer, so a debounce armed before the yield is a live
+// timer the concession cannot recall — its delivery lands ~one frame later,
+// refits the emulator off the authoritative grid, and writes the conceded
+// size back out. The pair/wake-probe epoch stamps are belt-and-suspenders
+// (cancelAnimationFrame already stops an undelivered callback); the debounce
+// stamp is the one a browser actually needs. Arming stamps the fit epoch; the
+// concession advances it; a stale delivery does nothing at all.
+test("an RO debounce armed before the yield cannot refit after it", () => {
+  const win = stubWindow();
+  try {
+    const { echo, term, calls, terminal } = stageEchoed();
+    // The observer's debounce arms its own timer — the handle cancelVisibleFitFrame
+    // never clears. On master this delivery refit [104,68]→[40,120] and wrote.
+    terminal.scheduleFit();
+    const debounced = [...win.timers.values()].at(-1)!;
+    // The peer insists: two sightings of its grid inside the yield window and
+    // the pane concedes. The concession clears the armed pair — the debounce
+    // timer survives in `timers`, exactly as it would in a live page.
+    echo(104, 68);
+    echo(104, 68);
+    assert.deepEqual([term.rows, term.cols], [104, 68], "the pane yielded to the repeat");
+    calls.length = 0;
+    debounced();
+    assert.deepEqual(calls, [],
+      "a debounce armed before the yield writes nothing and refits nothing");
+    assert.deepEqual([term.rows, term.cols], [104, 68],
+      "the emulator rests on the conceded grid");
+    assert.equal(terminal.resizeTimer, null, "the delivery consumed itself");
+  } finally {
+    win.restore();
+  }
+});
+
+test("alternating foreign grids cannot bypass the yield window — contest history is per-grid", async () => {
+  const win = stubWindow();
+  try {
+    const { echo, term, calls } = stageEchoed();
+    // Three visible clients fitting the same PTY to different hosts: a
+    // last-only contest record is overwritten by each intervening grid, so
+    // every echoed grid looks new and every echo earns a reclaim — an
+    // indefinite resize ping-pong (Codex P2 on #6628).
+    echo(24, 80);
+    win.runAllFrames();
+    await Promise.resolve();
+    echo(30, 90);
+    win.runAllFrames();
+    await Promise.resolve();
+    assert.deepEqual(calls, ["resize", "resize"], "each new foreign grid gets one reclaim");
+    // A repeat of EITHER grid inside its own window is the same insistent
+    // writer — it wins unchallenged, whichever order the echoes arrive in.
+    echo(24, 80);
+    echo(30, 90);
+    assert.deepEqual([term.rows, term.cols], [30, 90], "the emulator still follows the authoritative echo");
+    assert.deepEqual(calls, ["resize", "resize"], "no further reclaims leave the wire");
+  } finally {
+    win.restore();
+  }
+});
+
+// #6635 (run 42370084465 — "pointer activation must refit … rows 109"): the
+// contested record is wall-clock only, so a foreign grid sighted again inside
+// FOREIGN_ECHO_YIELD_MS counts as insistent no matter when it was first seen —
+// including sightings from BEFORE the user's activation, which are not answers
+// to the claim the activation is about to produce but the previous contest's
+// echoes arriving late. In the run the pane had yielded to the peer's repeat,
+// the user's pointer activation re-claimed, and the peer's counter ~16ms later
+// read as the same contest's next repeat (~820ms from the pre-claim sighting),
+// stranding the now-active pane on the peer's rows. A user-coupled activation
+// starts a new contest epoch: the next foreign write is that epoch's FIRST
+// sighting, contested like any fresh claim — while the concession itself still
+// holds: a SECOND answer inside the new window is insistence and still wins.
+test("a trusted activation starts a new contest epoch — the pre-activation yield record cannot stand the new claim down", async () => {
+  const win = stubWindow();
+  try {
+    const { echo, term, calls, terminal } = stageEchoed();
+    const noteActivation = (terminal as unknown as {
+      noteActivation(): void;
+    }).noteActivation.bind(terminal);
+    const resizes = () => calls.filter((c) => c === "resize").length;
+
+    // The peer's claim: the pane's first contested sighting of 34x100, answered
+    // by one reclaim write once classification delivers.
+    echo(34, 100);
+    win.runAllFrames();
+    await Promise.resolve();
+    assert.deepEqual(calls, ["resize"]);
+    // The peer's repeat inside the window: the pane yields and its emulator
+    // rests on the peer's grid — the record stays stamped at the FIRST
+    // sighting.
+    echo(34, 100);
+    assert.deepEqual([term.rows, term.cols], [34, 100]);
+    assert.equal(resizes(), 1);
+
+    // The user activates: a trusted gesture — noteActivation + fitVisibleHost
+    // is exactly what onPointerEnter does for a trusted event. On any version
+    // the yielded emulator no longer fits, so the refit's claim is on the
+    // wire; only the fix also clears the stale sighting history.
+    noteActivation();
+    terminal.fitVisibleHost();
+    assert.equal(terminal.parked, false);
+    assert.equal(resizes(), 2, "the activation's own claim went out");
+    assert.deepEqual([term.rows, term.cols], [40, 120]);
+
+    // The peer's answer inside the OLD window: on master the pre-activation
+    // sighting still counts, so this is a repeat and the pane yields to the
+    // very write it was activated to take — the strand (34 rows, 2 writes).
+    // With the epoch restarted at the gesture it is the first sighting of a
+    // fresh contest: the pane re-asserts and the deferred write flushes on
+    // the next classified frame.
+    echo(34, 100);
+    win.runAllFrames();
+    await Promise.resolve();
+    assert.deepEqual([term.rows, term.cols], [40, 120],
+      "the activated pane reclaims instead of yielding to a stale repeat");
+    assert.equal(resizes(), 3,
+      "fresh contest → the reclaim write actually leaves (master: strand, 2 writes)");
+
+    // The concession still holds inside the NEW epoch: a second answer to the
+    // same grid within the window is insistence and wins unchallenged.
+    echo(34, 100);
+    assert.deepEqual([term.rows, term.cols], [34, 100],
+      "an insistent peer still wins the new epoch");
+    assert.equal(resizes(), 3, "the yield writes nothing");
   } finally {
     win.restore();
   }

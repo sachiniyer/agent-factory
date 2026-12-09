@@ -38,8 +38,43 @@ func getWorktreeDirectoryForRepoWithConfig(cfg *config.Config, repoPath string) 
 	return filepath.Dir(repoRoot), nil
 }
 
+// resolveAgainstDaemonLaunchCwd resolves a relative path against the daemon's
+// launch cwd — the same rule the git runners apply to their `-C` argument
+// (runGitCommandContextWithEnvironment), the branch-probe applies to its repo
+// path (branch_prune.go's localBranchExists), and the common-dir probe applies
+// to its repo path (worktree_add_probe.go's gitCommonDir). chdirToNeutralHome
+// moves the daemon onto the AF home after recording the pre-chdir cwd, so a
+// filesystem observation that uses a relative persisted path verbatim resolves
+// it beneath the AF home instead of the launch cwd. Setup/rebuild's
+// worktree-side filesystem gates and the positional `worktree add` argument
+// use this helper so they observe the same directory the git commands in the
+// sequence do — the ownership-proof contract "the stats and the git commands
+// must agree on the directory they observe" (#8082). Empty daemonLaunchCwd
+// (tests, non-daemon callers) leaves a relative path untouched so it resolves
+// against the current cwd as before.
+func resolveAgainstDaemonLaunchCwd(p string) string {
+	if !filepath.IsAbs(p) && daemonLaunchCwd != "" {
+		return filepath.Join(daemonLaunchCwd, p)
+	}
+	return p
+}
+
+// resolvedWorktreePath returns g.worktreePath resolved against the daemon's
+// launch cwd, the spelling setup/rebuild's filesystem gates and the positional
+// `worktree add` argument use so they agree with the git commands in the same
+// sequence. It does NOT mutate g.worktreePath, which stays the persisted spelling
+// NewGitWorktreeFromStorage stored verbatim and GetWorktreePath returns.
+func (g *GitWorktree) resolvedWorktreePath() string {
+	return resolveAgainstDaemonLaunchCwd(g.worktreePath)
+}
+
 // ensureWorktreeParent creates the directory a session worktree is provisioned
 // into, for every path that provisions one.
+//
+// The caller passes the daemonLaunchCwd-resolved worktree path (see
+// resolvedWorktreePath), so a relative persisted path's parent is created under
+// the launch cwd rather than the post-chdir AF home — a stray MkdirAll that
+// left a directory the session's launch-cwd semantics never named.
 //
 // MkdirAllUnderAFHome, not os.MkdirAll: under worktree_root=subdirectory the
 // worktree root is <af-home>/worktrees (see worktree.go), so a bare MkdirAll
@@ -90,6 +125,28 @@ type GitWorktree struct {
 	// is unlinked. The daemon installs it only for an explicit kill transaction;
 	// it is process-local and never part of the persisted worktree shape.
 	repoGoneFinalizationCheckpoint func() error
+	// branchOwnershipNotify is the durable row-persist callback fired the moment
+	// af's own ref-creation command succeeds in a rebuild or create — BEFORE the
+	// unbounded `worktree add` runs. branchCreatedByUs is otherwise an in-memory
+	// fact whose first durable write carries the flipped value only after Recover
+	// returns, so a SIGKILL/OOM during the add leaves a durable ref beside a
+	// persisted `false`; the reloaded session then preserves that stale `false`
+	// through RebuildFromExistingBranch, and Cleanup() never deletes the branch af
+	// made — orphaning it through every later kill and same-title retry (#8066
+	// crash window). This is the branch-ownership twin of the rebuild's pre-rebuild
+	// teardown arming (SetRebuildTeardownPending(true) goes durable before the
+	// rebuild "so the rebuilt directory and the obligation can never be separated
+	// by a crash"): the ref is durable the instant git branch returns, so the
+	// ownership fact must go durable on that same success, before the window the
+	// add opens. The daemon installs it at each recover/respawn entry point that
+	// persists a session row (the lost-restore loop, the manual restore RPC,
+	// limit resume, archive restore); the headless agent-server carries an
+	// explicit nil waiver — it persists no row — and no create path installs one.
+	// nil means fire nothing, preserving the in-memory-only behaviour.
+	// Process-local and never part of the persisted worktree shape; guarded by
+	// relocationMu like repoGoneFinalizationCheckpoint. See
+	// SetBranchOwnershipNotify.
+	branchOwnershipNotify func() error
 	// adoptedWorktree is the directory identity AdoptLandedWorktreeMove proved
 	// at the path it adopted (#5102), kept so the archive can re-confirm that
 	// the same directory is still there after teardown. Process-local; it names
@@ -132,6 +189,10 @@ type GitWorktree struct {
 	// Git/runtime subset plus these exact names, but never agent-provider keys
 	// merely because the session selected that agent.
 	hookEnvPassthrough []string
+	// hookEnvMu guards hookEnvPassthrough and hookScopeSessionID: a tab spawn
+	// can refresh both on a live session (#7080, #7083) while its git commands
+	// and hook readers read them.
+	hookEnvMu sync.RWMutex
 	// Base commit hash for the worktree
 	baseCommitSHA string
 	// externalWorktree is true if the worktree was not created by agent-factory.
@@ -180,6 +241,28 @@ type GitWorktree struct {
 	// Lifecycle-owned join handle for bounded deferred journal terminalization
 	// or reclamation.
 	hooksRetirementDone <-chan struct{}
+	// setupOverlayDir is the payload directory the daemon-side setup hook
+	// staged for this worktree (#6667). applySetupOverlay copies its contents
+	// in right after the worktree is placed and before hooks run. Empty means
+	// no overlay — the common case.
+	setupOverlayDir string
+	// setupOverlayErr records a payload copy failure. It is surfaced on the
+	// session row rather than propagated: an overlay failure, like the hook
+	// failure that produced the payload, must not block the worktree create.
+	setupOverlayErr string
+	// hookConfigNote says why the last hook run's post_worktree_commands did
+	// not run because the project config could not be read (#7079); "" when
+	// they ran or the project has none. Surfaced with setupOverlayErr.
+	hookConfigNote string
+	// lastCleanupProvedClear records the verdict of the most recent bounded
+	// cleanup (Cleanup or CleanupRegisteredOnly): true only when the run
+	// reported CleanupSettled with no error — every command answered and
+	// nothing recorded a failure or a deliberate leave. Kill's best-effort
+	// contract flattens an answered-but-failed cleanup into a log line, so a
+	// caller that must prove the teardown it ordered actually left the
+	// worktree, its registration and its branch gone asks this instead
+	// (#7969). False until a cleanup has run — the conservative default.
+	lastCleanupProvedClear atomic.Bool
 }
 
 // RelocationRecovery is the durable, non-authoritative second handle retained
@@ -208,15 +291,27 @@ func (g *GitWorktree) SetHookEnvironment(names []string) error {
 	if err != nil {
 		return err
 	}
+	g.hookEnvMu.Lock()
 	g.hookEnvPassthrough = normalized
+	g.hookEnvMu.Unlock()
 	return nil
+}
+
+// HookEnvironment is the exact pass-through list the worktree's git commands
+// and post-worktree hooks run with, read under its lock.
+func (g *GitWorktree) HookEnvironment() []string {
+	g.hookEnvMu.RLock()
+	defer g.hookEnvMu.RUnlock()
+	return append([]string(nil), g.hookEnvPassthrough...)
 }
 
 // SetHookScopeSessionID records the session identity that daemon-spawned hook
 // scopes are named after. Call it before Setup or a rebuild; an empty id (the
 // default) means hooks are spawned exactly as they were before #3650.
 func (g *GitWorktree) SetHookScopeSessionID(id string) {
+	g.hookEnvMu.Lock()
 	g.hookScopeSessionID = id
+	g.hookEnvMu.Unlock()
 }
 
 // HookScopeUnitPrefix returns the recorded scope handle, or "" when this
@@ -348,11 +443,16 @@ func NewGitWorktreeNamed(repoPath string, sessionName string, branchName string)
 // and RestoreWorktreePath (archive restore, #1540) share, so both honor
 // worktree_root identically. Subdirectory mode nests the branch name under
 // $AF_HOME/worktrees; sibling mode nests {repoName}-{safeSessionName} beside the
-// repo. The base path is validated to sit strictly inside worktreeDir (#461) and
-// a numeric suffix is appended when it is already occupied.
+// repo. The base path is validated to sit strictly inside worktreeDir (#461),
+// refused if an ancestor is itself a registered worktree (so no session's
+// worktree can ever nest inside another's under the shared subdirectory root),
+// and a numeric suffix is appended when it is already occupied.
 func resolveWorktreePlacement(cfg *config.Config, repoRoot, worktreeDir, sessionName, branchName string) (string, error) {
 	basePath, err := preferredWorktreePlacement(cfg, repoRoot, worktreeDir, sessionName, branchName)
 	if err != nil {
+		return "", err
+	}
+	if err := rejectNestedWorktreePlacement(basePath, worktreeDir); err != nil {
 		return "", err
 	}
 	return firstFreeWorktreePath(basePath)
@@ -370,11 +470,24 @@ func preferredWorktreePlacement(cfg *config.Config, repoRoot, worktreeDir, sessi
 		// block a restore the title-based path could still complete — so fall back
 		// to the sanitized session name as the leaf. A freshly created session
 		// always has a branch, so this fallback only ever engages on restore.
+		//
+		// The branch-derived leaf is collapsed into a SINGLE path component
+		// (subdirectoryLeafForBranch replaces "/" with "-"). Branch names keep
+		// "/" (the default branch_prefix ends in "/"), and a raw "/"-bearing leaf
+		// joined under the SHARED {AF_HOME}/worktrees root can place one repo's
+		// worktree inside another's directory, so the outer session's
+		// Cleanup()/ArchiveWorktree() recursively deletes or relocates the inner
+		// — silent, unrecoverable data loss. A single-component leaf can never be
+		// an ancestor or descendant of another, so no worktree can nest. The
+		// collision suffix (-N) still disambiguates distinct branches that
+		// compress to the same leaf.
 		leaf := branchName
-		if strings.TrimSpace(leaf) == "" {
-			// The fallback leaf is a standalone component (no repo-name prefix), so
-			// bound it against NAME_MAX on its own. Branch-derived leaves are already
-			// bounded per component by SanitizeBranchName.
+		if strings.TrimSpace(leaf) != "" {
+			leaf = subdirectoryLeafForBranch(leaf)
+		} else {
+			// The fallback leaf is a standalone component (no repo-name prefix),
+			// so bound it against NAME_MAX on its own. Branch-derived leaves are
+			// bounded by subdirectoryLeafForBranch.
 			leaf = DerivedWorktreeSubdirectoryTitleSegment(sessionName)
 			if leaf == "" {
 				leaf = "session"
@@ -406,6 +519,97 @@ func preferredWorktreePlacement(cfg *config.Config, repoRoot, worktreeDir, sessi
 		return "", fmt.Errorf("invalid session name %q: would place worktree outside %s", sessionName, worktreeDir)
 	}
 	return basePath, nil
+}
+
+// subdirectoryLeafForBranch compresses a branch name into a single filesystem
+// path component for use as the subdirectory-mode worktree leaf. Branch names
+// keep "/" (the default branch_prefix ends in "/", so refs look like
+// "<user>/<title>"), and a raw "/"-bearing leaf joined under the shared
+// {AF_HOME}/worktrees root can place one repo's worktree inside another's
+// directory — the outer session's Cleanup()/ArchiveWorktree() then recursively
+// deletes or relocates the inner, silent, unrecoverable data loss (the
+// 02d8598 regression, which removed the randomizing hex suffix that had made
+// such nesting practically unreachable).
+//
+// Replacing "/" with "-" collapses the branch into one component, mirroring
+// what the no-branch title-derived fallback leaf already does
+// (worktreePathTitleSegment strips "/") and what sibling mode's segment does,
+// so no worktree can be an ancestor or descendant of another under the shared
+// root. The collision suffix (-N) in firstFreeWorktreePath still disambiguates
+// distinct branches that compress to the same leaf (e.g. "user/release" and
+// "user-release" both -> "user-release", the second gets "-2").
+//
+// The leaf is bounded against NAME_MAX with the collision-suffix reserve so the
+// directory name and the .git/worktrees/<id> admin dir git derives from its
+// basename both fit (#2528).
+func subdirectoryLeafForBranch(branchName string) string {
+	leaf := strings.ReplaceAll(branchName, "/", "-")
+	leaf = strings.Trim(leaf, "-")
+	leaf = boundWorktreeComponent("", leaf)
+	if leaf == "" {
+		leaf = "session"
+	}
+	return leaf
+}
+
+// rejectNestedWorktreePlacement refuses a candidate worktree path whose ancestor
+// directory is itself a registered worktree. Under worktree_root=subdirectory
+// every repository shares one root, and a leaf that spans multiple path
+// components (a branch name with "/") can place one session's worktree inside
+// another repo's; the outer session's Cleanup()/ArchiveWorktree() then
+// recursively deletes or relocates the inner — silent data loss. subdirectory-
+// LeafForBranch already collapses a branch name into a single component so
+// nesting cannot arise on the placement it derives, but this walk is the
+// symmetric guard that also refuses any future reintroduction: it walks each
+// intermediate ancestor between worktreeDir and the candidate, and refuses if
+// one holds a worktree's `.git` pointer file. A single-component leaf has no
+// intermediate ancestors, so the common case walks nothing.
+//
+// BoundedLstat keeps the walk bounded like every other placement-time
+// filesystem probe (#1917): a stalled NFS/FUSE mount surfaces as a deadline
+// rather than wedging create/restore.
+func rejectNestedWorktreePlacement(basePath, worktreeDir string) error {
+	absBase, err := filepath.Abs(basePath)
+	if err != nil {
+		return fmt.Errorf("cannot resolve worktree placement %s: %w", basePath, err)
+	}
+	absDir, err := filepath.Abs(worktreeDir)
+	if err != nil {
+		return fmt.Errorf("cannot resolve worktree root %s: %w", worktreeDir, err)
+	}
+	rel, err := filepath.Rel(absDir, absBase)
+	if err != nil {
+		return nil // Unrelated paths cannot nest; the strict-inside guard covers containment.
+	}
+	rel = filepath.ToSlash(rel)
+	if rel == "." || rel == "" || rel == ".." || strings.HasPrefix(rel, ".."+"/") {
+		return nil // basePath is the root or escapes it; no ancestors to walk.
+	}
+	parts := strings.Split(rel, "/")
+	// Walk every intermediate directory between the root and the leaf, excluding
+	// the root itself and the candidate leaf. A single-component leaf has none.
+	ancestor := absDir
+	for i := 0; i < len(parts)-1; i++ {
+		ancestor = filepath.Join(ancestor, parts[i])
+		_, lerr := BoundedLstat(filepath.Join(ancestor, ".git"))
+		if lerr == nil {
+			// A `.git` entry at an ancestor means it is itself a registered
+			// worktree (or a repository root). Placing this session's worktree
+			// beneath it risks wholesale deletion/relocation on the ancestor's
+			// Cleanup/Archive — the exact silent data loss this guard exists to
+			// prevent.
+			return fmt.Errorf(
+				"refusing worktree placement %s: ancestor %s is a registered worktree, "+
+					"and nesting one session's worktree inside another's risks silent data loss "+
+					"on the outer session's cleanup or archive",
+				basePath, ancestor,
+			)
+		}
+		if !os.IsNotExist(lerr) {
+			return fmt.Errorf("cannot check ancestor %s for a nested worktree: %w", ancestor, lerr)
+		}
+	}
+	return nil
 }
 
 // DerivedWorktreePathTitleSegment returns the user-title-derived part of the
@@ -481,10 +685,28 @@ func boundWorktreeComponent(repoBase, segment string) string {
 // (N>=2) suffix that does not yet exist on disk — the collision discipline both
 // worktree creation and archive restore use so a session never clobbers an
 // occupied path.
+//
+// Lstat, not Stat: any existing entry occupies the path, a dangling symlink
+// included (#8082). Stat follows a final link and reads a dangling one as
+// absent, which handed Setup a path that `git worktree remove -f` resolves
+// through the link onto whatever worktree its target names.
+//
+// BoundedLstat, not os.Lstat: this collision loop runs on create and
+// restore placement, and a bare os.Lstat on a stalled NFS/FUSE/sshfs mount
+// blocks forever — for restore, wedging the row in its optimistic Restoring
+// state under the daemon's per-session guard; for create, hanging the
+// launch (#1917). BoundedLstat surfaces the stall as an ordinary error
+// wrapping context.DeadlineExceeded instead.
+//
+// Ordinary is all it is: the loop runs outside relocateWorktreeTo, so the
+// deadline never reaches noteDeadline — it does not latch
+// markRelocationStalled and does not join ErrRelocateStateUnknown. Create
+// fails with it before any branch, worktree directory or session row
+// exists; restore reports a plain path failure with nothing moved.
 func firstFreeWorktreePath(basePath string) (string, error) {
 	p := basePath
 	for i := 2; ; i++ {
-		_, err := os.Stat(p)
+		_, err := BoundedLstat(p)
 		if os.IsNotExist(err) {
 			return p, nil
 		}
@@ -588,4 +810,11 @@ func (g *GitWorktree) GetRepoName() string {
 // GetBaseCommitSHA returns the base commit SHA for the worktree
 func (g *GitWorktree) GetBaseCommitSHA() string {
 	return g.baseCommitSHA
+}
+
+// hookScopeID is hookScopeSessionID, read under its lock.
+func (g *GitWorktree) hookScopeID() string {
+	g.hookEnvMu.RLock()
+	defer g.hookEnvMu.RUnlock()
+	return g.hookScopeSessionID
 }

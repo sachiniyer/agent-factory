@@ -181,7 +181,36 @@ func registeredProjectRootForRepoID(repoID string) (string, error) {
 		// missing path retains its recorded-root fallback instead of being
 		// guessed into a different project.
 		candidateID := ""
-		if resolvedID, ok := config.ResolveRegisteredProjectRepoID(context.Background(), project); ok {
+		if config.IsDerivedRepoID(repoID) {
+			// An invented id names exactly one thing: the identity-less row
+			// whose recorded root it was derived from (#7829 R5) — and only
+			// while that root is DETERMINATELY free (PR #7853 review): absent,
+			// or provably not inside a repository. Any other outcome leaves the
+			// question open — a resolving checkout means the row's real
+			// identity is knowable and the stale derived id names nothing it
+			// still is (honoring it deregisters the row while the opt-in sweep
+			// skips the path id a resolving checkout does not own under its
+			// path hash, so root_agents survives to recreate the project after
+			// restart), and an inconclusive probe cannot show the derived id
+			// still names this row rather than a live occupant. The former
+			// falls through unselected — the idempotent no-op this request was
+			// before the derived match existed — while the latter REFUSES, the
+			// same verdict the path form requires of normalizeDeleteProjectPath
+			// (PR #7853 review R14): an operational git failure is not "nothing
+			// is there", and a zero-count success over it would hide a live
+			// checkout's own opt-in surviving the deregister. A row that
+			// recorded a real identity belongs to that id, never to this one.
+			if project.RepoID == "" && config.DerivedRepoIDForUnresolvedRoot(filepath.Clean(project.Root)) == repoID {
+				root := filepath.Clean(project.Root)
+				if _, err := config.RepoFromPath(root); err != nil {
+					if config.PathIsDeterminatelyFree(root, err) {
+						candidateID = repoID
+					} else {
+						return "", fmt.Errorf("delete project %s: git could not give a verdict about its recorded root %s, so whether that path is still a checkout is unknown; nothing was changed — repair the checkout's access or metadata and retry: %w", repoID, root, err)
+					}
+				}
+			}
+		} else if resolvedID, ok := config.ResolveRegisteredProjectRepoID(context.Background(), project); ok {
 			candidateID = resolvedID
 		} else if !project.PathExists {
 			// Only a determinately absent path falls back. It falls back to the
@@ -248,6 +277,31 @@ func claimantForRecord(p config.Project) string {
 		return p.ID
 	}
 	return ""
+}
+
+// recordedRootIdentityDisproven reports that the identity a row is filed
+// under was already DISPROVEN for the checkout at its recorded root: a heal
+// probe's marker read succeeded and differed, which is the one established
+// fact that answers the question a present-but-not-git root otherwise leaves
+// open — the root provably belonged to a different project, so the row's
+// recorded identity stands and its delete proceeds exactly as it did on
+// master (#3530's proven-mismatch shape). A verdict the snapshot already
+// consumed (record.identityMismatch) and a settled probe still in the map say
+// the same thing at different ages, and both count; anything short of a
+// successful differing read — an in-flight or inconclusive probe, an
+// unreadable marker, no probe at all — leaves the identity unproven.
+func (m *Manager) recordedRootIdentityDisproven(repoID string) bool {
+	if record, ok := m.rootAgentLayers.Load().unresolvedRoots[repoID]; ok && record.identityMismatch {
+		return true
+	}
+	m.mu.Lock()
+	probe := m.rootHealProbes[repoID]
+	m.mu.Unlock()
+	if probe == nil {
+		return false
+	}
+	_, disproven := probeProvedItsCheckout(probe)
+	return disproven
 }
 
 // resolveDeleteProjectTarget performs every filesystem/Git selector probe
@@ -337,6 +391,10 @@ func (m *Manager) resolveDeleteProjectTarget(req DeleteProjectRequest) (deletePr
 		}
 	}
 	claimantProjectID := ""
+	// The matched row's recorded checkout id, when the claimant scan can
+	// supply one — the clone identity the absent-branch ownership scan
+	// discriminates bare session roots on (#7854).
+	recordedCheckoutID := ""
 	// Whether a registry scan actually SELECTED a row, which is the condition
 	// the transition gate is documented to want — path presence is not it
 	// (#3530 review id 3919195012). A two-selector delete can name another
@@ -356,26 +414,55 @@ func (m *Manager) resolveDeleteProjectTarget(req DeleteProjectRequest) (deletePr
 				}
 				rowFound = true
 				claimantProjectID = claimantForRecord(p)
+				recordedCheckoutID = p.CheckoutID
 				if claimantProjectID == "" {
-					// The row matches this path by NAME, but nothing proves the
-					// checkout being deleted is that row's project — an
-					// unrelated clone at an unresolved project's old path,
-					// deleted before attribution has a verdict. Deregistering
-					// on a pathname match alone would destroy the original
-					// project's registry directory and its personal config on
-					// behalf of a delete that never targeted it (#3299 review
-					// id 3910519845). Drop the path: the delete still tears
-					// down and suppresses the occupant, and the stale record
-					// stays for its own owner to resolve or remove.
+					// A present path whose checkout marker cannot be proven is
+					// not, by itself, proof the checkout being deleted is this
+					// row's project. For an unproven REAL checkout (the else
+					// branch below) the row is abandoned and the path is dropped,
+					// because a non-derived id names a DIFFERENT project the
+					// delete must not reach on a pathname match alone.
 					//
-					// And with the path goes the CLAIM that a row was selected
-					// (#3530 review id 3919604370): this row is abandoned, so
-					// leaving the flag set would tell the transition gate a
-					// project had been selected and skip the reverse check —
-					// letting the delete act on the candidate identity while
-					// the unresolved row survives to reappear.
-					repoPath = ""
-					rowFound = false
+					// A DERIVED repo id is the other shape: the row recorded no
+					// identity of its own (#3530's legacy shape: RepoID "") and
+					// the path did not resolve, so the d-<hex> id this delete
+					// targets IS this row's own provisional identity — a value
+					// no session is keyed under and no root_agents entry answers
+					// to. Dropping repoPath here would disarm the three downstream
+					// safeguards that ARE this project's own identity (the
+					// historical stranded-session refusal, the opt-in path-hash
+					// sweep, and the path-form deregister, all gated on
+					// repoPath), and the delete would return a zero-count SUCCESS
+					// while the project's live sessions (keyed under the recorded
+					// path's historical hex hash), its durable opt-in and its
+					// registry row all survive untouched — undeletable by path
+					// behind a success message. Keep the matched row's recorded
+					// root so the existing phase-1 stranded gate and both-identity
+					// sweep carry the case exactly as the absent-path shape
+					// already does: fail closed when sessions remain under the
+					// historical identity, and actually remove the row and opt-in
+					// when none do.
+					if !config.IsDerivedRepoID(repoID) {
+						// The row matches this path by NAME, but nothing proves
+						// the checkout being deleted is that row's project — an
+						// unrelated clone at an unresolved project's old path,
+						// deleted before attribution has a verdict. Deregistering
+						// on a pathname match alone would destroy the original
+						// project's registry directory and its personal config on
+						// behalf of a delete that never targeted it (#3299 review
+						// id 3910519845). Drop the path: the delete still tears
+						// down and suppresses the occupant, and the stale record
+						// stays for its own owner to resolve or remove.
+						//
+						// And with the path goes the CLAIM that a row was
+						// selected (#3530 review id 3919604370): this row is
+						// abandoned, so leaving the flag set would tell the
+						// transition gate a project had been selected and skip the
+						// reverse check — letting the delete act on the candidate
+						// identity while the unresolved row survives to reappear.
+						repoPath = ""
+						rowFound = false
+					}
 				}
 				break
 			}
@@ -423,12 +510,163 @@ func (m *Manager) resolveDeleteProjectTarget(req DeleteProjectRequest) (deletePr
 	if err := m.refuseIfIdentityInTransition(repoID, rowFound); err != nil {
 		return deleteProjectTarget{repoID: repoID}, err
 	}
+	// A legacy row whose recorded root is present but no longer a git checkout
+	// is the #7829 shape, and it is undeletable rather than deletable (PR #7853
+	// review, third round): git's own worktree ledger is lossy — a routine
+	// `git worktree prune` on every archive removes the records that were the
+	// only evidence of which identity owned the root — so no scan af can run
+	// establishes that no live session, task, carry or opt-in still belongs to
+	// it. Deleting through that uncertainty deregisters the row while a live
+	// project survives behind a reported success, which is the orphan class
+	// #2549 exists to close. Refuse instead, with the root named and both
+	// remedies: restore the checkout's git metadata and delete by its path —
+	// "delete again" is not a remedy here because a request by the row's
+	// derived id re-selects nothing once the root resolves again (the row
+	// matched only through its absence) and returns a zero-count success
+	// that leaves the row listed — or remove the directory and delete it as
+	// absent, the one verdict about the root that is provable. The sweep and
+	// tombstone machinery above never ran, so nothing was changed.
+	//
+	// The refusal stands only while the row's identity is UNPROVEN. A marker
+	// read that succeeded and differed has already answered the question this
+	// branch cannot otherwise answer — the checkout at the recorded root was
+	// provably a different project's — so the recorded identity stands and the
+	// delete proceeds exactly as it did on master; catching that case would
+	// regress a delete master completes.
+	if rowFound && config.IsDerivedRepoID(repoID) && repoPath != "" {
+		if _, err := config.RepoFromPath(filepath.Clean(repoPath)); errors.Is(err, config.ErrNotGitRepository) && !m.recordedRootIdentityDisproven(repoID) {
+			return deleteProjectTarget{repoID: repoID}, fmt.Errorf("delete project %s: its recorded root %s is present but no longer a git checkout, so af cannot establish which identity its sessions and opt-ins were filed under — nothing was changed; restore the checkout's git metadata and delete the project by its path %s, or remove the directory and delete it as absent", repoID, repoPath, repoPath)
+		}
+	}
+	// The ABSENT half of the same row (#7854): when the recorded root is gone
+	// the delete decided belonging from the row's path-hash identity and the
+	// sessions' own paths, and both missed the same shape — a session of a
+	// bare repository created from a sibling worktree, keyed under the bare
+	// identity with no path that touches the root. The row could still be
+	// deregistered while it stayed live. The scan below asks, for every live
+	// repository identity the delete would leave live, whether evidence af
+	// itself wrote — never git's worktree ledger, which its own archive path
+	// erases — clears it of owning that root. Identities it cannot clear refuse the
+	// delete with the sessions named; the ones it does clear are carried into
+	// the post-deregister re-scan so a session materializing mid-delete under
+	// an unvetted identity fails closed too. Nothing has been mutated yet, so
+	// a refusal here is literally "nothing was changed".
+	var absentBelonging *absentRootBelonging
+	// The scan guards exactly the deletes that DEREGISTER the absent-rooted
+	// row: the path and derived-id forms, which selected a record the durable
+	// removal below will take. A delete by the row's own path-hash identity
+	// reaches the same row only as unattributed — DeregisterProject matches
+	// nothing for it (a legacy row recorded no RepoID), so the only thing a
+	// scan there could add is a refusal that protects nothing, and master's
+	// unattributed refusal already names the record and its sessions.
+	//
+	// A row that DID record a real RepoID needs the scan for the same
+	// reason (#7926): a session created before #3358 from a sibling
+	// worktree of the row's bare clone is keyed under that clone's
+	// PARENT-directory identity, and no gate reads that today, so the row
+	// deregisters while it stays live. But the widening reaches only the
+	// case that needs it — a recorded root DETERMINATELY absent — because
+	// every other answer is an ordinary delete that must stay exactly as
+	// on master: present, a stat error, or a probe that could not answer
+	// in time all leave this delete with no probe, no refusal and none of
+	// the scan's latency, so a slow or spun-down mount never costs a
+	// present-root real-id delete anything (#7926 review R1/R4).
+	belongingRoot, belongingCheckoutID := "", ""
+	if rowFound && repoPath != "" {
+		if config.IsDerivedRepoID(repoID) {
+			belongingRoot, belongingCheckoutID = repoPath, recordedCheckoutID
+		} else if absent, timedOut, err := boundedRecordRootAbsentVerdict(repoPath); err == nil && !timedOut && absent {
+			belongingRoot, belongingCheckoutID = repoPath, recordedCheckoutID
+		}
+	}
+	if belongingRoot != "" {
+		absent, timedOut, err := boundedRecordRootAbsentVerdict(belongingRoot)
+		switch {
+		case err != nil:
+			return deleteProjectTarget{repoID: repoID}, fmt.Errorf("delete project %s: could not determine whether its recorded root %s is absent, so af cannot establish which live sessions it owned — nothing was changed; repair access to the path and retry: %w", repoID, belongingRoot, err)
+		case timedOut:
+			// "Unanswered" is NOT "present": treating the lapse as presence
+			// selects the unscanned path, which deregisters the row exactly
+			// like master's delete does — the orphan this scan exists to
+			// prevent. The honest answer to a probe that did not answer is a
+			// refusal to proceed, and the remedy is the retry that gets a
+			// responsive filesystem.
+			return deleteProjectTarget{repoID: repoID}, fmt.Errorf("delete project %s: could not observe whether its recorded root %s is absent within %s, so af cannot establish which live sessions it owned — nothing was changed; retry the delete", repoID, belongingRoot, boundedRecordRootAbsentTimeout)
+		case absent:
+			belonging := m.absentRootBelongingScan(belongingCheckoutID, repoID)
+			if len(belonging.suspects) > 0 {
+				return deleteProjectTarget{repoID: repoID}, absentRootBelongingRefusal(repoID, belongingRoot, belonging.suspects)
+			}
+			absentBelonging = belonging
+		default:
+			// A PRESENT answer is a reappearance: the row was selected on
+			// the root's absence, and between that selection and this probe
+			// something materialized at the recorded path. Falling through
+			// here is the #7925 fail-open — the delete proceeds on a row
+			// whose root is occupied again, and the durable removal takes it
+			// over whatever sessions the reappearance belongs to. The only
+			// honest outcomes are a refusal or a proof, and the proof is the
+			// #7829 predicate re-run against the fresh observation (#7925
+			// review R2/R3):
+			//
+			//   - resolves as a git checkout: the absent-root scan above
+			//     never ran on the occupant's repository, so refusing is the
+			//     only answer that stays fail-closed. When the checkout is
+			//     rooted at the recorded root the retry is the path form —
+			//     for a derived-id request "delete again" alone is no
+			//     remedy at all, since once the root resolves the derived
+			//     selector matches nothing and returns a zero-count
+			//     success over the surviving row (review R7). A path that
+			//     resolves to a root ELSEWHERE names what resolved and gets
+			//     a remedy that settles instead, since "delete by path"
+			//     there would aim at the enclosing repository's project
+			//     (#7948 review R4).
+			//   - provably non-git AND the recorded identity is disproven:
+			//     the release — of the #7829 refusal, NOT of the belonging
+			//     scan (#7948 review R1). A settled mismatch says which
+			//     identity the row's own sessions were filed under; it says
+			//     nothing about whether another live identity's sessions
+			//     could belong to the root, so the scan runs exactly as it
+			//     does on a proven-absent answer and its post-deregister
+			//     vetting comes with it. #7934 released on RepoFromPath
+			//     == nil alone, which the Codex P1 caught — a plain dir
+			//     does not answer who owns it.
+			//   - anything else — a plain dir without disproof, a dangling
+			//     .git, a safe.directory rejection, EACCES, or an
+			//     ErrRepoProbeUnanswered non-answer — is a git failure or a
+			//     non-answer, and every non-answer refuses.
+			resolved, gitErr := config.RepoFromPath(filepath.Clean(belongingRoot))
+			switch {
+			case errors.Is(gitErr, config.ErrNotGitRepository) && m.recordedRootIdentityDisproven(repoID):
+				belonging := m.absentRootBelongingScan(belongingCheckoutID, repoID)
+				if len(belonging.suspects) > 0 {
+					return deleteProjectTarget{repoID: repoID}, absentRootBelongingRefusal(repoID, belongingRoot, belonging.suspects)
+				}
+				absentBelonging = belonging
+			case gitErr == nil:
+				if pathutil.ResolveForCompare(resolved.Root) == pathutil.ResolveForCompare(filepath.Clean(belongingRoot)) {
+					return deleteProjectTarget{repoID: repoID}, fmt.Errorf("delete project %s: its recorded root %s resolved as a git checkout again before af could establish which live sessions it owned — nothing was changed; delete the project by its path %s, then delete again", repoID, belongingRoot, belongingRoot)
+				}
+				return deleteProjectTarget{repoID: repoID}, fmt.Errorf("delete project %s: its recorded root %s resolved again before af could establish which live sessions it owned — the checkout af can name at that path is rooted at %s — nothing was changed; move it away, then delete the project as absent", repoID, belongingRoot, resolved.Root)
+			case errors.Is(gitErr, config.ErrNotGitRepository):
+				return deleteProjectTarget{repoID: repoID}, fmt.Errorf("delete project %s: its recorded root %s is present but no longer a git checkout, so af cannot establish which live sessions it owned — nothing was changed; restore the checkout's git metadata and delete the project by its path %s, or remove the directory and delete it as absent", repoID, belongingRoot, belongingRoot)
+			default:
+				return deleteProjectTarget{repoID: repoID}, fmt.Errorf("delete project %s: its recorded root %s came back between selection and the ownership scan but git cannot read it, so af cannot establish which live sessions it owned — nothing was changed; repair the checkout's access or metadata and delete the project by its path %s, or remove the directory and delete it as absent: %w", repoID, belongingRoot, belongingRoot, gitErr)
+			}
+		}
+	}
+	carryWorkspace := ""
+	if repoPath != "" {
+		carryWorkspace = pathutil.ResolveForCompare(filepath.Clean(repoPath))
+	}
 	return deleteProjectTarget{
 		repoID:                    repoID,
 		repoPath:                  repoPath,
 		claimantProjectID:         claimantProjectID,
 		unattributedRecordRoot:    unattributed.Root,
 		unattributedRecordProject: unattributed.ID,
+		carryWorkspace:            carryWorkspace,
+		absentBelonging:           absentBelonging,
 	}, nil
 }
 
@@ -436,6 +674,21 @@ func (m *Manager) resolveDeleteProjectTarget(req DeleteProjectRequest) (deletePr
 // reports NOT absent, which declines whatever the caller would have done on
 // absence — the conservative direction every reader of this signal takes.
 func boundedRecordRootAbsent(root string) (bool, error) {
+	absent, timedOut, err := boundedRecordRootAbsentVerdict(root)
+	if timedOut {
+		log.WarningLog.Printf("delete project: could not observe recorded root %s within %s; treating it as present, which declines the identity-matched deregistration this pass", root, boundedRecordRootAbsentTimeout)
+		return false, nil
+	}
+	return absent, err
+}
+
+// boundedRecordRootAbsentVerdict is the three-answer form for the caller
+// whose safe direction on "unanswered" is NOT "present" but "refuse": the
+// absent-root ownership scan (#7854) runs only when absence is PROVEN, and a
+// lapsed bound must refuse the delete rather than select the unscanned path.
+// It shares the recordRootAbsentProbe seam so a test can hold the observation
+// open the way an unresponsive mount does.
+func boundedRecordRootAbsentVerdict(root string) (absent, timedOut bool, err error) {
 	type answer struct {
 		absent bool
 		err    error
@@ -451,10 +704,9 @@ func boundedRecordRootAbsent(root string) (bool, error) {
 	}()
 	select {
 	case a := <-done:
-		return a.absent, a.err
+		return a.absent, false, a.err
 	case <-time.After(boundedRecordRootAbsentTimeout):
-		log.WarningLog.Printf("delete project: could not observe recorded root %s within %s; treating it as present, which declines the identity-matched deregistration this pass", root, boundedRecordRootAbsentTimeout)
-		return false, nil
+		return false, true, nil
 	}
 }
 

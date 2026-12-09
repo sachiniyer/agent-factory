@@ -1,7 +1,6 @@
 package daemon
 
 import (
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -94,7 +93,7 @@ func TestRunDaemon_SymlinkedPIDFileFailsClosed(t *testing.T) {
 	require.NoError(t, os.WriteFile(target, []byte("1"), 0600))
 	require.NoError(t, os.Symlink(target, pidPath))
 
-	cfg := config.DefaultConfig()
+	cfg := tcpDisabledConfig()
 	cfg.DaemonPollInterval = 50
 	runDone := make(chan error, 1)
 	go func() {
@@ -180,7 +179,7 @@ func TestHealth_PIDVerifiedRequiresOwnHome(t *testing.T) {
 
 	// A live `af --daemon` argv whose AGENT_FACTORY_HOME names a DIFFERENT
 	// home — the recycled-PID shape the file would point at.
-	cmd := fakeDaemonCmd(t, "af", "sleep 60; :", "--daemon", "af-test")
+	cmd := fakeDaemonCmd(t, "af", "sleep 60; :", "--daemon")
 	env := make([]string, 0, len(os.Environ()))
 	for _, e := range os.Environ() {
 		if !strings.HasPrefix(e, "AGENT_FACTORY_HOME=") {
@@ -194,9 +193,10 @@ func TestHealth_PIDVerifiedRequiresOwnHome(t *testing.T) {
 		_, _ = cmd.Process.Wait()
 	})
 	pid := cmd.Process.Pid
-	waitForReady(t, fmt.Sprintf("fake daemon pid=%d cmdline exposes --daemon", pid), func() bool {
-		return isAgentFactoryDaemon(pid)
-	})
+	// waitForFakeDaemon, not an argv-only wait: Health's PIDUnverifiable /
+	// PIDVerified verdicts go through classifyDaemonHome, which needs the
+	// child's settled environ — not just a visible --daemon argv (#6705).
+	waitForFakeDaemon(t, cmd, "af")
 
 	pidPath := filepath.Join(home, "daemon.pid")
 	require.NoError(t, os.WriteFile(pidPath, []byte(strconv.Itoa(pid)), 0600))
@@ -224,7 +224,7 @@ func TestHealth_PIDUnverifiableIsNotAbsent(t *testing.T) {
 	// form: classifyDaemonHome cannot resolve it (config.ConfigDirFor
 	// rejects "~user"), so the binding is daemonUnverifiable rather than
 	// foreign — the process is a real af daemon, its home merely unproven.
-	cmd := fakeDaemonCmd(t, "af", "sleep 60; :", "--daemon", "af-test")
+	cmd := fakeDaemonCmd(t, "af", "sleep 60; :", "--daemon")
 	env := make([]string, 0, len(os.Environ()))
 	for _, e := range os.Environ() {
 		if !strings.HasPrefix(e, "AGENT_FACTORY_HOME=") {
@@ -238,9 +238,10 @@ func TestHealth_PIDUnverifiableIsNotAbsent(t *testing.T) {
 		_, _ = cmd.Process.Wait()
 	})
 	pid := cmd.Process.Pid
-	waitForReady(t, fmt.Sprintf("fake daemon pid=%d cmdline exposes --daemon", pid), func() bool {
-		return isAgentFactoryDaemon(pid)
-	})
+	// waitForFakeDaemon, not an argv-only wait: Health's PIDUnverifiable
+	// verdict goes through classifyDaemonHome, which needs the child's
+	// settled environ — not just a visible --daemon argv (#6705).
+	waitForFakeDaemon(t, cmd, "af")
 
 	pidPath := filepath.Join(home, "daemon.pid")
 	require.NoError(t, os.WriteFile(pidPath, []byte(strconv.Itoa(pid)), 0600))
@@ -457,7 +458,7 @@ func TestRunDaemon_PIDFileSurvivesUntilHomeLockRelease(t *testing.T) {
 		afterPID, afterOK = readPIDFilePID(t, pidPath)
 	}
 
-	cfg := config.DefaultConfig()
+	cfg := tcpDisabledConfig()
 	cfg.DaemonPollInterval = 50
 	runDone := make(chan error, 1)
 	go func() {
@@ -543,7 +544,7 @@ func TestRunDaemon_TeardownPreservesSuccessorPIDFile(t *testing.T) {
 		_ = os.WriteFile(pidPath, []byte(strconv.Itoa(successorPID)), 0600)
 	}
 
-	cfg := config.DefaultConfig()
+	cfg := tcpDisabledConfig()
 	cfg.DaemonPollInterval = 50
 	runDone := make(chan error, 1)
 	go func() {

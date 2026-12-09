@@ -3,7 +3,6 @@ package session
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strings"
 	"time"
 
@@ -98,29 +97,4 @@ func CheckHost(ctx context.Context, name string, hosts map[string]config.HostCon
 		Warnings:  report.Warnings,
 		Complete:  report.Complete,
 	}, nil
-}
-
-// CheckAllHosts probes every listed host in name order, skipping the names in
-// skip. It returns each host's result; a refusal for one host does not stop the
-// others.
-func CheckAllHosts(ctx context.Context, hosts map[string]config.HostConfig, globalPosture string, timeout time.Duration, skip func(name string) bool) (map[string]HostCheck, map[string]error) {
-	out := map[string]HostCheck{}
-	errs := map[string]error{}
-	names := make([]string, 0, len(hosts))
-	for name := range hosts {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		if skip != nil && skip(name) {
-			continue
-		}
-		c, err := CheckHost(ctx, name, hosts, globalPosture, timeout)
-		if err != nil {
-			errs[name] = err
-			continue
-		}
-		out[name] = c
-	}
-	return out, errs
 }

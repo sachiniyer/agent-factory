@@ -90,16 +90,22 @@ function threadsQuery(numbers) {
 }
 
 const WORKFLOW_SKIP_REASON =
-  "workflow files — needs AUTO_MERGE_TOKEN or a maintainer merge";
+  "workflow or .github/scripts files — needs AUTO_MERGE_TOKEN or a maintainer merge";
+const RENAME_SKIP_REASON =
+  "renames a file, and the file list names only its new path, so a move out of " +
+  ".github/scripts cannot be ruled out — needs AUTO_MERGE_TOKEN or a maintainer merge";
 
 // One aliased query, only for the PRs that survived phase 1 (and only when
-// merging with GITHUB_TOKEN, which cannot touch .github/workflows/).
+// merging with GITHUB_TOKEN, which cannot touch .github/workflows/). It reads
+// the head beside the files, in the same request, so the files can be tied to
+// the head the merge pins (#7200).
 function filesQuery(numbers) {
   const fields = numbers
     .map(
       (n) => `
     p${n}: pullRequest(number: ${Number(n)}) {
-      files(first: 100) { pageInfo { hasNextPage } nodes { path } }
+      headRefOid
+      files(first: 100) { pageInfo { hasNextPage } nodes { path changeType } }
     }`,
     )
     .join("");
@@ -110,10 +116,39 @@ function filesQuery(numbers) {
 }`;
 }
 
+// The paths a PR changes only through a hand merge (#7194): the workflows,
+// which GITHUB_TOKEN cannot merge anyway, and the scripts their jobs load. This
+// file runs in `land` with the write token, and the gate and the release
+// scripts run with write tokens too, so a PR that landed an edit to one would
+// run its code with that token from the next run on. auto-gate.js keeps the
+// same list, and auto-merge-hand-merge.test.js derives from the workflow files
+// what it has to cover.
+const HAND_MERGE_PREFIXES = [".github/workflows/", ".github/scripts/"];
+
 // A truncated or missing file list fails closed (treated as touching workflows).
 function touchesWorkflows(files) {
   if (!files || (files.pageInfo && files.pageInfo.hasNextPage)) return true;
-  return (files.nodes || []).some((f) => f.path.startsWith(".github/workflows/"));
+  return (files.nodes || []).some((f) => HAND_MERGE_PREFIXES.some((prefix) => f.path.startsWith(prefix)));
+}
+
+// Why a PR needs a hand merge, from its filesQuery node, or null. Each doubt
+// fails closed:
+// - a missing or truncated file list;
+// - files read at a head other than the one the merge pins. The PR list and
+//   the file list are two reads, and a force-push away and back between them
+//   (A, B, A) would merge A on B's files (#7200; the harness reproduced it);
+// - a rename. GraphQL names only the new path, so moving a script out of
+//   .github/scripts/ read as touching nothing there. It landed, and every
+//   later `land` failed to load the file (#7200). Renames are rare: one
+//   commit in 663 over two weeks.
+function handMergeSkipReason(node, pr) {
+  if (!node || touchesWorkflows(node.files)) return WORKFLOW_SKIP_REASON;
+  if (node.headRefOid !== pr.headRefOid) {
+    return `head moved: its files were read at ${node.headRefOid}, and the merge would pin ` +
+      `${pr.headRefOid}; the next run re-checks`;
+  }
+  if (node.files.nodes.some((f) => f.changeType === "RENAMED")) return RENAME_SKIP_REASON;
+  return null;
 }
 
 // BATCH-THEN-VERIFY. Under continuous merging every master Build is cancelled by
@@ -288,6 +323,7 @@ const UNKNOWN_RETRY_ATTEMPTS = 3;
 const UNKNOWN_RETRY_DELAY_MS = 12000;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const usingPat = () => process.env.USING_PAT === "true";
 
 function mergeableQuery(numbers) {
   const fields = numbers
@@ -353,6 +389,7 @@ const hasUnansweredP1 = (pr) => hasUnansweredFinding(pr, ["P1"]);
 // other PR keeps the throughput-mode rule: only P1 blocks.
 const DETAIL_BRANCH_PREFIX = "detail/";
 const isDetailPr = (pr) => typeof pr.headRefName === "string" && pr.headRefName.startsWith(DETAIL_BRANCH_PREFIX);
+const isFixMaster = (pr) => ((pr.labels && pr.labels.nodes) || []).some((l) => l.name === FIX_LABEL);
 const UNANSWERED_P1_REASON = "unanswered P1 Codex finding";
 const UNANSWERED_DETAIL_P2_REASON = "unanswered Codex P2 on a Detail PR";
 
@@ -456,17 +493,35 @@ async function findBrokenIssue(github, owner, repo) {
 // new as the event:
 //   - another merger run STARTED AFTER the triggering run completed
 //     (`workflow_run.updated_at`), or
-//   - a newer merger run is already queued (it has not read anything yet).
+//   - a newer merger run is already queued (it has not read anything yet) and
+//     is still fresh enough to count on it starting.
 // Anything else proceeds. `runs` is the newest-first listWorkflowRuns result.
 const PENDING_STATUSES = new Set(["queued", "waiting", "pending", "requested"]);
 
-function shouldDebounce({ eventName, triggerUpdatedAt, runs, runId }) {
+// A pending run has read nothing, so when it starts it reads state at least as
+// new as the trigger — but only while it can still start. GitHub sometimes
+// strands a queued run: 43919350620 sat `queued` for over an hour with no jobs
+// and could not be cancelled (HTTP 409), and every workflow_run trigger
+// debounced on it until a manual dispatch intervened (#7427). Ten minutes is
+// well beyond normal queue latency (a healthy run is picked up in seconds);
+// past it, proceeding beside the pending run costs at most one redundant
+// merger pass, which the debounce already accepts (#5786). Measured from the
+// pending run's created_at against `now` (epoch ms; the caller's wall clock by
+// default, injected by tests). An unreadable created_at cannot vouch for the
+// bound either, so it suppresses nothing.
+const PENDING_RUN_MAX_AGE_MS = 10 * 60 * 1000;
+
+function shouldDebounce({ eventName, triggerUpdatedAt, runs, runId, now = Date.now() }) {
   if (eventName !== "workflow_run") return { skip: false, reason: "not a workflow_run trigger" };
   const triggered = Date.parse(triggerUpdatedAt);
   for (const r of runs) {
     if (r.id === runId || r.conclusion === "cancelled") continue;
     if (PENDING_STATUSES.has(r.status)) {
-      return { skip: true, reason: `run ${r.id} is already queued and will read newer state` };
+      const pendingAge = now - Date.parse(r.created_at);
+      if (Number.isFinite(pendingAge) && pendingAge <= PENDING_RUN_MAX_AGE_MS) {
+        return { skip: true, reason: `run ${r.id} is already queued and will read newer state` };
+      }
+      continue;
     }
     // A run that was itself debounced (or halted) completed "success" having
     // read nothing, so it cannot vouch for this trigger (#5786).
@@ -497,7 +552,7 @@ async function runReadState(github, owner, repo, run) {
   }
 }
 
-async function checkDebounce({ github, core, context }) {
+async function checkDebounce({ github, core, context, now }) {
   if (context.eventName !== "workflow_run") return core.setOutput("skip", "false");
   const { owner, repo } = context.repo;
   const res = await github.rest.actions.listWorkflowRuns({
@@ -518,6 +573,7 @@ async function checkDebounce({ github, core, context }) {
     triggerUpdatedAt,
     runs,
     runId: context.runId,
+    now,
   });
   core.notice(`${verdict.skip ? "Debounced" : "Proceeding"}: ${verdict.reason}.`);
   core.setOutput("skip", verdict.skip ? "true" : "false");
@@ -591,6 +647,17 @@ async function mergeAll({ github, core, context }) {
     // required on its head) may land, since nothing else could turn master green.
     core.warning(`Master ${verdict.head} failed verification; only ${FIX_LABEL} PRs may merge.`);
   }
+  const selected = await selectPrs({ github, core, owner, repo, onlyFix: red ? "master is red" : null });
+  const batchSize = Number(process.env.AUTO_MERGE_BATCH_SIZE) > 0
+    ? Math.floor(Number(process.env.AUTO_MERGE_BATCH_SIZE))
+    : DEFAULT_BATCH_SIZE;
+  await landSelected({ github, core, owner, repo, selected, batchSize });
+}
+
+// Every open master PR as a {pr, reason} entry in PR-number order (reason null:
+// mergeable): phase 1, then review threads, then `onlyFix` as the reason of each
+// remaining PR not labelled fix-master, then the workflow-files skip.
+async function selectPrs({ github, core, owner, repo, onlyFix }) {
   const prs = await fetchOpenPrs(github, core, owner, repo);
   await resolveUnknownMergeable({
     github, core, owner, repo, prs,
@@ -603,41 +670,44 @@ async function mergeAll({ github, core, context }) {
     const reason = e.reason === null ? reviewBlockReason(e.pr) : null;
     return reason ? { pr: e.pr, reason } : e;
   });
-  if (red) {
+  if (onlyFix) {
     selected = selected.map((e) =>
-      e.reason === null && !e.pr.labels.nodes.some((l) => l.name === FIX_LABEL)
-        ? { pr: e.pr, reason: "master is red" }
-        : e,
+      e.reason === null && !isFixMaster(e.pr) ? { pr: e.pr, reason: onlyFix } : e,
     );
   }
   // AUTO_MERGE_TOKEN (a PAT with the workflows permission) can merge workflow
-  // PRs; GITHUB_TOKEN cannot, and GitHub refuses the merge. Detect them up front.
-  const usingPat = process.env.USING_PAT === "true";
+  // PRs; GITHUB_TOKEN cannot, and GitHub refuses the merge. Detect them up front,
+  // with the scripts their jobs load. USING_PAT is set only in `land`: `gate`
+  // names no secret, so its halt pick always applies this rule.
   const workflowSkipped = [];
-  if (!usingPat) {
+  if (!usingPat()) {
     const cands = selected.filter((e) => !e.reason).map((e) => e.pr);
     if (cands.length) {
       const data = await github.graphql(filesQuery(cands.map((c) => c.number)), { owner, repo });
       noteRateLimit(core, "files", data.rateLimit);
       selected = selected.map((e) => {
         if (e.reason) return e;
-        const node = data.repository[`p${e.pr.number}`];
-        if (!touchesWorkflows(node && node.files)) return e;
+        const reason = handMergeSkipReason(data.repository[`p${e.pr.number}`], e.pr);
+        if (!reason) return e;
         workflowSkipped.push(e.pr.number);
-        return { pr: e.pr, reason: WORKFLOW_SKIP_REASON };
+        return { pr: e.pr, reason };
       });
     }
   }
   if (workflowSkipped.length) {
     await core.summary
-      .addHeading("Skipped: workflow-touching PRs", 3)
-      .addRaw(`${WORKFLOW_SKIP_REASON}\n\n`)
+      .addHeading("Skipped: PRs that touch workflows or .github/scripts", 3)
+      .addRaw("Each needs AUTO_MERGE_TOKEN or a maintainer merge, unless its head moved while it " +
+        "was read; the run log gives each one's reason.\n\n")
       .addList(workflowSkipped.map((n) => `#${n}`))
       .write();
   }
-  const batchSize = Number(process.env.AUTO_MERGE_BATCH_SIZE) > 0
-    ? Math.floor(Number(process.env.AUTO_MERGE_BATCH_SIZE))
-    : DEFAULT_BATCH_SIZE;
+  return selected;
+}
+
+// Squash-merge the selected entries (head SHA pinned), at most batchSize, then
+// re-raise master verification once for the new head.
+async function landSelected({ github, core, owner, repo, selected, batchSize }) {
   const merged = [];
   let lastSha = "";
   for (const { pr, reason } of selected) {
@@ -671,7 +741,7 @@ async function mergeAll({ github, core, context }) {
 
   // GITHUB_TOKEN merges fire no push workflows: dispatch once for the new head.
   // A PAT merge fires them itself, so dispatching would duplicate every run.
-  if (usingPat) return;
+  if (usingPat()) return;
   for (const workflow_id of MASTER_WORKFLOWS) {
     try {
       await github.rest.actions.createWorkflowDispatch({
@@ -685,17 +755,88 @@ async function mergeAll({ github, core, context }) {
   }
 }
 
+// A composition halt (an open broken-master issue whose re-check still fails)
+// skips mergeAll entirely, and its red-master exception with it, so before
+// #7151 only a hand merge could clear one. While it is open, one fix-master PR
+// per run may land, and only once its would-be merge result passes the same
+// composition check, so a "fix" is never landed unchecked. The check is the
+// workflow's shell step between these two:
+//   pickHaltFixes  the selectable fix-master PRs, as `candidates`
+//   (fixcheck)     squash-merges each onto master in a scratch worktree and
+//                  runs the check with master's lint script; the ones that
+//                  pass -> `fixes` ("number:head ..."), and the `base` checked
+//   mergeHaltFix   lands the first of those that is still selectable at its
+//                  checked head, onto that base; a refused merge falls through
+// The next run's re-check then finds master passing and closes the issue, and
+// the post-merge check backs the pre-check (the merge API cannot pin master).
+const HALT_REASON = "master fails the composition check";
+
+async function pickHaltFixes({ github, core, context }) {
+  const { owner, repo } = context.repo;
+  const selected = await selectPrs({ github, core, owner, repo, onlyFix: HALT_REASON });
+  for (const { pr, reason } of selected) if (reason) core.info(`#${pr.number}: skip (${reason})`);
+  const fixes = selected.filter((e) => !e.reason).map((e) => e.pr);
+  core.notice(fixes.length
+    ? `Composition halt: checking ${FIX_LABEL} candidate(s) ${fixes.map((pr) => `#${pr.number}`).join(", ")}.`
+    : `Composition halt: no mergeable ${FIX_LABEL} PR; merging stays halted.`);
+  core.setOutput("candidates", fixes.map((pr) => `${pr.number}:${pr.headRefOid}`).join(" "));
+}
+
+async function mergeHaltFix({ github, core, context, passed, fixes, base }) {
+  const { owner, repo } = context.repo;
+  const refuse = (why) => {
+    core.warning(`Composition halt: nothing merged (${why}); merging stays halted.`);
+    core.setOutput("merged", "false");
+    core.setOutput("merged_prs", "");
+  };
+  const checked = (passed ? String(fixes || "") : "").split(/\s+/).filter(Boolean).map((fix) => {
+    const [number, head] = fix.split(":");
+    return { number: Number(number), head };
+  });
+  if (!checked.length) return refuse("no merge result passed the composition check");
+  // Re-select: a hold, a new head or a lost label since the pick all count.
+  const selected = await selectPrs({ github, core, owner, repo, onlyFix: HALT_REASON });
+  const ready = [];
+  for (const { number, head } of checked) {
+    const entry = selected.find((e) => e.pr.number === number);
+    const why = !entry ? "no longer an open master PR"
+      : entry.reason ? entry.reason
+      : entry.pr.headRefOid !== head ? `head moved to ${entry.pr.headRefOid} after the check on ${head}`
+      : null;
+    if (why) core.warning(`Composition halt: #${number} not merged (${why}).`);
+    else ready.push(entry);
+  }
+  if (!ready.length) return refuse("no checked fix is still mergeable");
+  // Last read before the merge, which pins only the PR head: the base must still
+  // be the master the check ran on (the re-select above can take ~36 s).
+  const master = (await github.rest.repos.getBranch({ owner, repo, branch: BASE })).data.commit.sha;
+  if (master !== base) return refuse(`master moved to ${master} after the check on ${base}`);
+  // One fix per run; a merge GitHub refuses falls through to the next checked fix.
+  await landSelected({ github, core, owner, repo, selected: ready, batchSize: 1 });
+}
+
+// The post-merge check runs merged code, which can forge its own job's outputs
+// (a runner gives it sudo), so its sha is used only if it is one. Anything else
+// falls back to master's head, and is never echoed (#7172 review, F3).
+const SHA_RE = /^[0-9a-f]{40}$/;
+
 // Step 4: composition check failed after a batch — open/update ONE issue.
 async function reportBroken({ github, core, context, merged }) {
   const { owner, repo } = context.repo;
-  const sha = (process.env.MASTER_SHA || "").slice(0, 10);
+  let full = process.env.MASTER_SHA || "";
+  if (!SHA_RE.test(full)) {
+    full = (await github.rest.repos.getBranch({ owner, repo, branch: BASE })).data.commit.sha;
+    core.warning(`The post-merge check reported no valid sha; naming master's head ${full} instead.`);
+  }
+  const sha = full.slice(0, 10);
   const title = `${BROKEN_TITLE_PREFIX} ${sha}`;
   const body =
     `The post-merge composition check (\`go build ./...\`, \`go vet ./...\`, ` +
     `\`scripts/lint-file-length.sh\`) failed on master ${sha} after auto-merging ` +
     `${merged ? "#" + merged.split(",").join(", #") : "a batch"}.\n\n` +
-    `Auto-merge is halted until master passes again; fix forward on master. The next ` +
-    `scheduled run re-checks and closes this issue automatically.\n\n` +
+    `Auto-merge is halted until master passes again. Fix forward on master with a PR ` +
+    `labelled \`${FIX_LABEL}\`: the merger lands it once its merge onto master passes ` +
+    `this check. The next scheduled run re-checks and closes this issue automatically.\n\n` +
     `Run: ${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}\n\n— Captain Claude (throughput-infra)`;
   const existing = await findBrokenIssue(github, owner, repo);
   if (existing) {
@@ -707,8 +848,8 @@ async function reportBroken({ github, core, context, merged }) {
 
 module.exports = {
   runReadState,
-  checkHalt, checkDebounce, shouldDebounce, settleBroken, mergeAll, reportBroken,
+  checkHalt, checkDebounce, shouldDebounce, settleBroken, mergeAll, pickHaltFixes, mergeHaltFix, reportBroken,
   workflowState, combineVerification, touchesWorkflows, filesQuery, WORKFLOW_SKIP_REASON, selectCandidates, selectMergeable, hasUnansweredP1, hasUnansweredFinding, isDetailPr, reviewBlockReason, checksGreen, evaluate,
-  MASTER_WORKFLOWS, BROKEN_TITLE_PREFIX,
+  MASTER_WORKFLOWS, BROKEN_TITLE_PREFIX, PENDING_RUN_MAX_AGE_MS,
   resolveUnknownMergeable, isTruncated, ACK_RE, branchDeletionDecision,
 };

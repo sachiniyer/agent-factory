@@ -182,6 +182,10 @@ func (i *Instance) AddShellTabWithID(id string) (resultTab *Tab, resultErr error
 		return nil, fmt.Errorf("cannot add a tab without a worktree")
 	}
 
+	if err := i.ensureSpawnEnvironment(agentTmux, gw); err != nil {
+		return nil, err
+	}
+
 	// Spawn outside the lock: Start shells out to `tmux new-session` and polls
 	// for the session to appear, which must not block other readers of i.mu. The
 	// tmux name was resolved above against the live sibling sessions, so it is
@@ -354,6 +358,10 @@ func (i *Instance) AddProcessTabWithID(id, command, requestedName string) (resul
 	worktreePath := gw.GetWorktreePath()
 	if worktreePath == "" {
 		return nil, fmt.Errorf("cannot add a tab without a worktree")
+	}
+
+	if err := i.ensureSpawnEnvironment(agentTmux, gw); err != nil {
+		return nil, err
 	}
 
 	// Spawn outside the lock (see AddShellTab): the tmux name was resolved above
@@ -687,12 +695,6 @@ func (i *Instance) AddDocsTab(slug, requestedName string) (*Tab, error) {
 	}
 	tab := newDocsTab(slug)
 	tab.Name = uniqueTabName(i.Tabs, base)
-	for _, t := range i.Tabs {
-		if t != nil && t.Kind == TabKindDocs && t.Proposal == slug {
-			tab.PushMode = t.PushMode
-			break
-		}
-	}
 	i.Tabs = append(i.Tabs, tab)
 	i.touchLocked()
 	return tab, nil
@@ -748,23 +750,4 @@ func failedProcessTabError(ts *tmux.TmuxSession, command string, status int) err
 		msg += fmt.Sprintf("\n(its finished tmux session %s could not be removed: %v)", ts.SanitizedName(), err)
 	}
 	return fmt.Errorf("failed to start process tab: %s", msg)
-}
-
-// SetDocsTabsPushMode sets the push mode of every docs tab for proposal slug
-// and returns how many tabs it changed or already had that mode.
-func (i *Instance) SetDocsTabsPushMode(slug, mode string) int {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	n := 0
-	for idx, tab := range i.Tabs {
-		if tab == nil || tab.Kind != TabKindDocs || tab.Proposal != slug {
-			continue
-		}
-		n++
-		if tab.PushMode != mode {
-			i.replaceTabFieldLocked(idx, func(c *Tab) { c.PushMode = mode })
-			i.touchLocked()
-		}
-	}
-	return n
 }

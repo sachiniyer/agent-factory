@@ -1,19 +1,17 @@
 package daemon
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/signal"
-	"path/filepath"
+	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/log"
-	"github.com/sachiniyer/agent-factory/session"
-	sessiongit "github.com/sachiniyer/agent-factory/session/git"
 	sessiontmux "github.com/sachiniyer/agent-factory/session/tmux"
 )
 
@@ -23,6 +21,18 @@ import (
 // RunDaemon opens the manager's readiness barrier itself, after the startup
 // orphan sweep, so a concurrent create cannot manufacture a sweep candidate.
 var restoreManagerForStartup = func(m *Manager) error { return m.restoreInstances() }
+
+// notifyStopSignals supplies the channel the stop-signal relay reads in
+// runDaemon: a buffered channel signal.Notify fills with SIGINT and SIGTERM.
+// Package level so an in-process test daemon can be stopped by a channel send
+// instead of a process-directed signal — a real SIGTERM that lands while no
+// Notify registration is in effect takes the default action and kills the
+// whole `go test` binary (#4217).
+var notifyStopSignals = func() chan os.Signal {
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
+	return ch
+}
 
 // testHookDaemonBeforeHomeLockRelease and testHookDaemonAfterHomeLockRelease
 // bracket the home-lock release inside runDaemon's outermost defer (#5188).
@@ -34,6 +44,10 @@ var restoreManagerForStartup = func(m *Manager) error { return m.restoreInstance
 var (
 	testHookDaemonBeforeHomeLockRelease = func() {}
 	testHookDaemonAfterHomeLockRelease  = func() {}
+	// testHookDaemonBeforeHomeLatchRelease fires just before the home latch is
+	// released, so a test can prove a stop that abandoned something exited
+	// before it (#7439). A no-op in production.
+	testHookDaemonBeforeHomeLatchRelease = func() {}
 )
 
 // RunDaemon runs the daemon process: it serves the local control plane,
@@ -65,80 +79,14 @@ func RunDaemonForUpgrade(cfg *config.Config, transactionID string) error {
 	return runDaemon(cfg, transactionID)
 }
 
-// chdirToNeutralHome moves the daemon off whatever cwd the spawning process
-// handed it and onto the AF home, so no daemon-spawned process can inherit a
-// managed worktree as its cwd. See runDaemon for the full rationale; this is
-// the single helper that holds the property "no daemon-spawned process can
-// have a worktree as its cwd unless that worktree is the one it's working on"
-// for every exec.Command site the daemon forks without setting cmd.Dir.
-// Best-effort and non-fatal: a resolution failure leaves the inherited cwd,
-// which under systemd is / and under an ad-hoc start is the user's.
-func chdirToNeutralHome() {
-	dir, ok := configHomeDir()
-	if !ok {
-		return
-	}
-	// Record the daemon's launch cwd before chdir'ing so the git runners can
-	// resolve a relative persisted path (NewGitWorktreeFromStorage stores paths
-	// verbatim) against it rather than the AF home we are about to move into.
-	// Without this the chdir would make a relative `-C path` resolve beneath the
-	// AF home and break the restored session (see daemonLaunchCwd in
-	// session/git/worktree_git.go).
-	if cwd, err := os.Getwd(); err == nil {
-		sessiongit.SetDaemonLaunchCwd(cwd)
-	}
-	// A relative AGENT_FACTORY_HOME (ConfigDirFor preserves a non-empty value
-	// verbatim, e.g. "af-home") must NOT chdir. Two externally-visible consumers
-	// hold the RELATIVE value and resolve it against the daemon's cwd, so
-	// moving that cwd breaks them:
-	//
-	//   - classifyDaemonHome reads the daemon's home out of /proc/<pid>/environ,
-	//     which is FIXED AT EXEC and keeps the relative spelling for the life of
-	//     the process (os.Setenv does not rewrite it), and resolves it against
-	//     /proc/<pid>/cwd. Chdir'ing to the absolutized home moves that cwd to
-	//     <launch-cwd>/af-home, so the classifier resolves <launch-cwd>/af-home
-	//     + "af-home" = <launch-cwd>/af-home/af-home, compares unequal to the
-	//     caller's home, and marks the LIVE daemon foreign — the normal
-	//     PID-based StopDaemon then removes its PID file and leaves it running.
-	//   - log.Initialize runs before RunDaemon (commands/root.go), so the
-	//     rotating writer caches the relative log path "af-home/agent-factory.log"
-	//     against the launch cwd. A later size-triggered rotation after a chdir
-	//     reopens it against the NEW cwd → <home>/af-home/agent-factory.log, a
-	//     nonexistent nested path, and silently falls back to stderr.
-	//
-	// Keeping the launch cwd leaves the original resolution frame externally
-	// verifiable via /proc/<pid>/cwd, so both the classifier and the log writer
-	// keep resolving the relative value the way the spawner did, and
-	// config.GetConfigDir() (which resolves a relative value against the cwd)
-	// keeps naming the same home — no nesting, no foreign classification. The
-	// reaper fix this function exists for still applies to the normal
-	// absolute-home case, which is the only placement the reaper hazard
-	// (#5206) actually arises in. A relative home whose launch cwd is a managed
-	// worktree resolves the home INSIDE that worktree — an unsupported placement
-	// where chdir-to-home is not neutral either (the reaper matches cwd "at or
-	// under" the worktree), already accepted as out of scope; the git runners
-	// keep their own cmd.Dir as defence in depth so their children are never
-	// false positives regardless.
-	if !filepath.IsAbs(dir) {
-		return
-	}
-	_ = os.Chdir(dir)
-}
-
-// chdirToNeutralHomeFn is the injection point runDaemon calls. Tests that run
-// RunDaemon in-process stub it to a no-op so the process-wide os.Chdir does
-// not leak into later tests' cwd assumptions (a temp AF home a test set via
-// t.Setenv is removed on cleanup, leaving the process cwd pointing at a
-// deleted directory — the "getwd: no such file or directory" failure). The
-// daemon_cwd_test.go tests call chdirToNeutralHome directly to exercise the
-// real behaviour.
-var chdirToNeutralHomeFn = chdirToNeutralHome
-
 // runDaemon carries the transaction identity used by the probation machinery.
 // The public daemon entrypoint deliberately supplies no transaction: only the
 // durable transaction layer may eventually select the unexported non-empty
 // path, so this stage cannot put an ordinary daemon into probation.
-func runDaemon(cfg *config.Config, upgradeTransactionID string) error {
+//
+// retErr is named so a stop that abandoned something can exit with the status
+// this return would have given the process (holdHomeIfAbandoned, #7439).
+func runDaemon(cfg *config.Config, upgradeTransactionID string) (retErr error) {
 	log.InfoLog.Printf("starting daemon")
 
 	// #2212 R1: on an ordinary daemon start (not the transaction's own probation
@@ -253,7 +201,68 @@ func runDaemon(cfg *config.Config, upgradeTransactionID string) error {
 	// after the restore below. Released on the way out so an in-process daemon
 	// (the tests in this package) leaves no refusal behind for the next one.
 	releaseHomeLatch := latchDaemonHomePresent()
-	defer releaseHomeLatch()
+	defer func() {
+		testHookDaemonBeforeHomeLatchRelease()
+		releaseHomeLatch()
+	}()
+
+	// A home the scaffold marked as a throwaway sandbox (#6844) carries its
+	// own lifetime contract: this daemon enforces the deadline and the
+	// declared-owner check itself (armThrowawayWatchdog), lists the home in
+	// the sandbox registry so the next marked start can reap it, and arms a
+	// teardown on unwind that takes the whole sandbox — driver, agents, and
+	// the private tmux server — down with it. Registered after the latch and
+	// lock defers, it runs before them on unwind, so the teardown still
+	// holds the home lock: no successor can win the home and spawn into it
+	// mid-teardown.
+	//
+	// endThrowaway runs that teardown once. A stop that abandoned something
+	// exits holding the home before this defer is reached, so it calls
+	// endThrowaway itself first (#7439): only this daemon and a later MARKED
+	// start reap an expired sandbox's processes and private tmux servers, and a
+	// throwaway home's daemon may never start again. The teardown reads the
+	// marker and the recorded pids and signals processes; it writes nothing in
+	// the home, so a concurrent abandoned writer there cannot disturb it.
+	//
+	// Every expiry gate decides from the channel's state at the moment it
+	// runs, never a copy taken earlier (#7620): the watchdog CLOSES
+	// throwawayExpireCh, so a non-blocking read is exact and repeatable, and
+	// each gate first calls settleThrowaway — which stops the watchdog and
+	// waits out its last decision — so the read is also FINAL: fired, or
+	// never will. A fire that lost a co-ready select or landed mid-drain is
+	// still observed by the gates below.
+	throwawayExpireCh := make(chan struct{})
+	throwawayFired := func() bool {
+		select {
+		case <-throwawayExpireCh:
+			return true
+		default:
+			return false
+		}
+	}
+	var throwawayHome string
+	settleThrowaway := func() {}
+	endThrowaway := func() {}
+	if homeDir, homeErr := config.GetConfigDir(); homeErr == nil {
+		throwawayHome = homeDir
+		if marker, marked := loadThrowawayMarker(homeDir); marked {
+			registerThrowawaySandbox(homeDir)
+			recordThrowawayDaemon(homeDir)
+			stopWatch := armThrowawayWatchdog(marker, throwawayExpireCh)
+			var settleOnce sync.Once
+			settleThrowaway = func() { settleOnce.Do(stopWatch) }
+			var endOnce sync.Once
+			endThrowaway = func() {
+				endOnce.Do(func() {
+					settleThrowaway()
+					if throwawayFired() {
+						throwawayTeardownFn(homeDir, marker)
+					}
+				})
+			}
+			defer endThrowaway()
+		}
+	}
 
 	// Notify on SIGINT (Ctrl+C) and SIGTERM, and watch for a Shutdown RPC.
 	// The RPC path is used by `af upgrade` / autoUpdate after writing a new
@@ -266,8 +275,18 @@ func runDaemon(cfg *config.Config, upgradeTransactionID string) error {
 	// teardown. Go's default SIGTERM termination would skip every defer —
 	// leaving the published PID file behind and abandoning whatever the
 	// manager and listeners already created.
+	//
+	// The stop's deadline starts when its signal arrives (#7416), not when the
+	// main flow next reads sigChan: a stop that lands during a startup step
+	// sits buffered until the restore select while the stopper's clock runs.
+	// So the signals arrive on rawSigs, and a relay stamps the stop clock
+	// before handing each one on.
+	stop := &stopClock{}
+	rawSigs := notifyStopSignals()
 	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+	relayDone := make(chan struct{})
+	defer close(relayDone)
+	go relayStopSignals(rawSigs, sigChan, stop, relayDone)
 	// Notify has already disabled the default disposition for these
 	// signals, but nothing RECEIVES on sigChan until the restore select far
 	// below — the manager storage load, the unbounded daemon.spawn lock
@@ -347,67 +366,156 @@ func runDaemon(cfg *config.Config, upgradeTransactionID string) error {
 	if err != nil {
 		return err
 	}
+	// The Shutdown RPC stamps the same clock the signal relay does.
+	manager.lifecycle.useStopClock(stop)
 
-	// The task-delivery shutdown classifier (#5503) needs this daemon's drain
-	// state; install it as soon as the lifecycle exists so a run already in
-	// flight when drainDaemon marks quiescing classifies its transport error
-	// as aborted rather than errored. Restored on return so a later in-process
-	// caller (tests) sees the inert default again.
-	daemonDrainingFn = func() bool { return manager.lifecycle.isQuiescing() }
-	defer func() { daemonDrainingFn = func() bool { return false } }()
+	// What in-process code without a handle on this daemon reads
+	// (stopped_daemon_state.go), published as soon as the lifecycle exists:
+	//   - the drain predicate, for the task-delivery shutdown classifier
+	//     (#5503), so a run already in flight when drainDaemon marks quiescing
+	//     classifies its transport error as aborted rather than errored;
+	//   - the cron delivery tracker (#7440): each delivery, scheduled,
+	//     replayed or triggered, holds a slot while it runs, and the teardown
+	//     step below closes it and joins them;
+	//   - the lifecycle, which the control client asks before it would ensure
+	//     a daemon (#7474).
+	// Installed before the teardown is deferred, so what its return runs
+	// comes after the teardown (defers unwind LIFO): a run arriving during the
+	// teardown meets the closed tracker. And they stay closed once the daemon
+	// returns (#7474): a goroutine starved through the whole teardown is
+	// refused, never admitted untracked (latchStoppedDaemon).
+	deliveries := &joinedRuns{}
+	defer installInProcessDaemon(manager.lifecycle, deliveries)()
 
-	// Stop every daemon-spawned VS Code editor on the way out. Without this a
-	// shutdown would strand a code-server per session, still holding its loopback
-	// port and now reachable by nothing — the leak class this feature must not
-	// introduce. (A SIGKILLed daemon still orphans them; ensureServer's
-	// worktree-checked reuse means a restarted daemon starts fresh editors rather
-	// than adopting the strays.)
+	// The teardown: every supervisor that stops what this daemon started, run
+	// in parallel and bounded by the stop's deadline (daemon_teardown.go,
+	// #7416). It is deferred HERE — the instant the supervisors exist, before
+	// the control socket and HTTP server bind — rather than after the instance
+	// restore, so the warm-up exits cannot skip it: both early returns from the
+	// restore select below (SIGTERM and the Shutdown RPC) leave RunDaemon
+	// without ever reaching the post-restore section, and each step below can
+	// already have something to stop by then.
 	//
-	// Registered HERE — the instant the supervisor exists, before the control
-	// socket and HTTP server bind — rather than after the instance restore, so the
-	// warm-up exit paths cannot skip it. Both early returns from the restore select
-	// below (SIGTERM and the Shutdown RPC) leave RunDaemon without ever reaching
-	// the post-restore section, and an editor CAN exist by then: the webtab proxy
-	// route is serving from the moment the HTTP server binds, and it resolves its
-	// session through refreshLocked, which loads instances from disk on its own. So
-	// a stale iframe refresh during a slow restore can drive its own restore, spawn
-	// an editor, and a SIGTERM moments later would orphan it. Deferring at the
-	// point of construction makes the stop unconditional on how far startup got.
-	defer manager.vscode.Stop()
-	// Same reasoning, same place: a config agent is a bare tmux session with no
-	// Instance, so NOTHING else knows it exists — not instances.json, not the
-	// roster, not the restore loop. If this daemon exits without reaping them
-	// they are orphans no future daemon can find, which is the #1093/#1104 class
-	// this repo has already been bitten by. Registered at construction so the
-	// warm-up exit paths (SIGTERM, the Shutdown RPC) cannot skip it.
-	defer manager.configAgents.Stop()
-	// And the login panes, for exactly the same reason (#3384). An account login
-	// is a bare tmux session with no Instance, so this is the only thing that
+	// After the teardown, a stop that abandoned anything — a teardown step
+	// here, a drain step, the background join or the final save before it, or
+	// a restore a warm-up exit left running — ends the process while it still
+	// holds the home's flock and latch (#7439). The defers registered before
+	// this one (the throwaway teardown, the latch and the flock releases, the
+	// daemon.pid removal) are exactly what that exit skips, so nothing
+	// abandoned can touch the home after its release.
+	teardown := &daemonTeardown{}
+	var restoreRunning atomic.Bool
+	// homeGone is set in the main blocking select (below) when the home-deleted
+	// self-check fires. Declared here so the holdHomeIfAbandoned defer can read
+	// it: a deleted-home shutdown is an intentional clean exit that must not be
+	// upgraded to a fatal-accept restart.
+	var homeGone bool
+	defer func() {
+		for _, what := range teardown.run(stop.began().Add(stopTeardownBy)) {
+			stop.abandon("teardown: " + what)
+		}
+		if restoreRunning.Load() {
+			stop.abandon("the instance restore")
+		}
+		if len(stop.abandonments()) == 0 {
+			// Nothing abandoned: the unwind goes on, and so does a panic, which
+			// then exits 2 with Go's own trace, as it always has.
+			return
+		}
+		// The process ends in holdHomeIfAbandoned, so a panic must be stopped
+		// and reported here: os.Exit would end it silently, exit 0, and keep
+		// systemd's Restart=on-failure from firing (#7447). recover is called
+		// directly by this deferred function, as it must be, and only now that
+		// the exit is certain. The stack still holds the panicking frames.
+		panicked := recover()
+		var stack []byte
+		if panicked != nil {
+			stack = debug.Stack()
+		}
+		holdHomeIfAbandoned(stop, endThrowaway, retErr, panicked, stack, homeGone || throwawayFired())
+	}()
+	// Every daemon-spawned VS Code editor. Without this a shutdown would strand
+	// a code-server per session, still holding its loopback port and now
+	// reachable by nothing — the leak class this feature must not introduce. (A
+	// SIGKILLed daemon still orphans them; ensureServer's worktree-checked reuse
+	// means a restarted daemon starts fresh editors rather than adopting the
+	// strays.) An editor CAN exist during warm-up: the webtab proxy route is
+	// serving from the moment the HTTP server binds, and it resolves its session
+	// through refreshLocked, which loads instances from disk on its own, so a
+	// stale iframe refresh during a slow restore can spawn one.
+	teardown.add("VS Code editors", manager.vscode.Stop)
+	// A config agent is a bare tmux session with no Instance, so NOTHING else
+	// knows it exists — not instances.json, not the roster, not the restore
+	// loop. If this daemon exits without reaping them they are orphans no
+	// future daemon can find, which is the #1093/#1104 class this repo has
+	// already been bitten by. The web config-assistant stream is torn down
+	// first, in the same step, so the clientless capture goroutine ends cleanly
+	// before the pane it reads is reaped: stop() closes the streamer only, and
+	// configAgents.Stop() owns killing the tmux (#2467).
+	teardown.add("config assistant streams, then config-agent sessions", func() {
+		manager.configAssistants.stop()
+		manager.configAgents.Stop()
+	})
+	// The login panes, for exactly the same reason (#3384). An account login is
+	// a bare tmux session with no Instance, so this is the only thing that
 	// knows it exists; a half-finished OAuth flow must die with the daemon that
 	// spawned it rather than sit on the tmux server forever.
-	defer manager.accountLogins.Stop()
-	// Tear the web config-assistant stream down before its tmux session is reaped
-	// above, so the clientless capture goroutine ends cleanly. stop() closes the
-	// streamer only; configAgents.Stop() owns killing the tmux (#2467). Deferred
-	// after configAgents.Stop() so it runs BEFORE it (LIFO): the capture stops, then
-	// the pane it was reading is torn down.
-	defer manager.configAssistants.stop()
-
-	// And the ssh -L tunnels behind ssh/sandbox sessions (#5564). They are
-	// children of THIS daemon, not of any session teardown — a session must
-	// survive the daemon that hosts it, so nothing else ever stops them on
-	// exit, and a clean exit would orphan them exactly like a SIGKILL does.
-	// Registered here, before the control socket binds and restore runs, for
-	// the same reason as the supervisors above: a signal during warm-up must
-	// not slip past it, and the session-side registry covers tunnels no
-	// instance points at yet (a provision still in flight).
-	defer stopSandboxTunnels()
+	teardown.add("account login panes", manager.accountLogins.Stop)
+	// The ssh -L tunnels behind ssh/sandbox sessions (#5564). They are children
+	// of THIS daemon, not of any session teardown — a session must survive the
+	// daemon that hosts it, so nothing else ever stops them on exit, and a
+	// clean exit would orphan them exactly like a SIGKILL does. The
+	// session-side registry covers tunnels no instance points at yet (a
+	// provision still in flight). The seam is read here, on the main flow.
+	teardown.add("sandbox tunnels", stopSandboxTunnels)
+	// An expired throwaway's session containers (#7447). A teardown step, so
+	// the stop's deadline bounds it like every other: on a slow or hung Docker
+	// engine it is abandoned at the deadline, named, and the stop exits holding
+	// the home (Codex on #7448). Its own daemon never deregisters the home, so
+	// a later marked start retries whatever this could not remove. A no-op
+	// unless this daemon's sandbox expired. The seam is read here, on the main
+	// flow.
+	reapExpiredThrowawayContainers := throwawayHomeContainerReapFn
+	teardown.add("expired throwaway sandbox containers", func() {
+		settleThrowaway()
+		if throwawayFired() {
+			reapExpiredThrowawayContainers(throwawayHome)
+		}
+	})
+	// Work this daemon starts that writes in the home and was never joined
+	// (#7440): its cron deliveries (scheduled fires, the boot replay and its
+	// scan, `af tasks trigger`) and the startup sandbox reattach. Each closes
+	// to new runs, then waits for the running ones, within the stop's deadline;
+	// a run still going then is abandoned, named, and makes the exit hold the
+	// home (#7443). A parked delivery has already stopped parking: it watches
+	// the drain flag.
+	teardown.add("sandbox reattach", manager.reattachRuns.closeAndWait)
+	// The systemd job read a SIGTERM started to learn the stop's intent
+	// (#7474), cancelled and joined, so it never outlives the daemon (#7480).
+	teardown.add("the stop's systemd job read", stop.endIntentRead)
 
 	scheduler := newTaskScheduler()
+	// The cron's own deliveries join first: every job the cron launched before
+	// scheduler.Stop is admitted before the tracker closes (#7468 review).
+	teardown.add("cron deliveries", func() { joinCronDeliveries(scheduler, deliveries) })
 	watchers := newWatcherSupervisorWithEventsPerMinute(cfg.WatcherEventsPerMinute)
 	watchers.observeTargetLimit = manager.observeTaskTargetLimit
+	// The watch-task supervisor's Stop: SIGTERM to each watch group, group
+	// SIGKILL after the grace. It is registered before the upgrade-probation
+	// select below, not after it: a released upgrade candidate transitions to
+	// DaemonPhaseHandoffPending while still parked in that select, and in that
+	// window it admits task-mutating RPCs (AddTask/UpdateTask/ReloadTasks) that
+	// arm real watcher subprocesses via watchers.reconcile -> go w.run() ->
+	// cmd.Start() ($SHELL -c watch_cmd, Setpgid). The select exits via `return
+	// nil` on signal or shutdown, and the reliable SIGTERM/SIGKILL group teardown
+	// lives only in watchers.Stop; no startup sweep can discover orphaned
+	// watch_cmd processes. A no-op if reconcile() was never called. A watcher
+	// still stopping at the stop deadline (a script that ignores SIGTERM) is
+	// abandoned there, and its lifeline and bound scope kill it after the exit.
+	teardown.add("watch tasks", watchers.Stop)
 
 	shutdownCh := make(chan struct{})
+	resetFatalAcceptErr() // clear any fatal error from a prior daemon in this process (tests)
 	closeControl, alreadyRunning, err := bindControlServerExclusive(manager, scheduler, watchers, shutdownCh)
 	if err != nil {
 		return fmt.Errorf("failed to start daemon control server: %w", err)
@@ -420,30 +528,50 @@ func runDaemon(cfg *config.Config, upgradeTransactionID string) error {
 		log.InfoLog.Printf("another agent-factory daemon bound the control socket first; exiting")
 		return nil
 	}
+	// Every exit from here on drains both control planes under the stop's one
+	// deadline (#7416). On the graceful path drainDaemon does it and sets
+	// controlClosed. This covers every other exit — a signal or Shutdown during
+	// the restore or upgrade probation, a failed restore — which used to call
+	// closeHTTP and closeControl directly, with no bound, so a handler stuck in
+	// either plane held the stop until the SIGKILL and skipped every later
+	// defer. drainPlanes latches the watchers before anything in it can block:
+	// a released upgrade candidate may already be running watchers armed by RPC
+	// (#7392). It runs before the teardown (LIFO).
+	var closeHTTP func() error
 	controlClosed := false
 	defer func() {
 		if controlClosed {
 			return
 		}
-		if err := closeControl(); err != nil {
-			log.WarningLog.Printf("failed to close daemon control socket: %v", err)
+		drainPlanes(manager, watchers, closeHTTP, closeControl, &controlClosed, drainDeadline(manager))
+		// drainPlanes joined the accept goroutine via closeControl, so any
+		// fatal accept error it recorded after the warm-up arm's pre-drain
+		// fatalAcceptShutdownErr() lookup is now visible. Reconcile the named
+		// return so the signal/shutdown arms no longer exit 0 under that race
+		// (the main path returns fatalAcceptShutdownErr() after its own drain).
+		// A throwaway expiry is an intentional clean terminal exit — the
+		// sandbox's lifetime has ended and relaunching it would loop against
+		// its still-expired marker (#7620) — so it must keep the clean nil
+		// return the main path's throwawayFired() gate also takes. Settle the
+		// watchdog BEFORE the check: a fire that lands during the drain must
+		// be observed here. When the throwaway fired, clear a fatal accept
+		// error the signal/shutdown arm assigned (compared by value, since
+		// those arms return fatalAcceptShutdownErr() directly) to restore
+		// that clean exit; a genuine non-fatal error (e.g. a restore failure)
+		// is left in place. When it did not fire, only reconcile a still-nil
+		// return, so a fatal error recorded just after the arm's pre-drain
+		// lookup is no longer lost.
+		settleThrowaway()
+		if throwawayFired() {
+			if fatalErr := fatalAcceptShutdownErr(); fatalErr != nil && retErr == fatalErr {
+				retErr = nil
+			}
+		} else if retErr == nil {
+			if fatalErr := fatalAcceptShutdownErr(); fatalErr != nil {
+				retErr = fatalErr
+			}
 		}
 	}()
-
-	// Hoist the watch-task supervisor's Stop above the upgrade-probation
-	// select below: a released upgrade candidate transitions to
-	// DaemonPhaseHandoffPending while still parked in that select, and in that
-	// window it admits task-mutating RPCs (AddTask/UpdateTask/ReloadTasks) that
-	// arm real watcher subprocesses via watchers.reconcile -> go w.run() ->
-	// cmd.Start() ($SHELL -c watch_cmd, Setpgid). The select exits via
-	// `return nil` on signal or shutdown, which would skip a defer placed after
-	// it and leak those subprocesses: the reliable SIGTERM/SIGKILL group
-	// teardown lives only in watchers.Stop, and no startup sweep can discover
-	// orphaned watch_cmd processes. Registered after the closeControl defer so
-	// it runs BEFORE closeControl on LIFO, leaving the control socket live for
-	// any in-flight watch-event deliveries during teardown. No-op if reconcile()
-	// was never called — it iterates an empty map and Stop is idempotent.
-	defer watchers.Stop()
 
 	// Stand the startup watcher down BEFORE the HTTP listener starts serving:
 	// once the webtab proxy is reachable it can spawn editors, and a signal
@@ -460,20 +588,11 @@ func runDaemon(cfg *config.Config, upgradeTransactionID string) error {
 	// point, so no extra spawn race applies. A bind failure is logged but never
 	// fatal: HTTP is auxiliary — the gob control plane every existing client
 	// depends on must not regress if the HTTP socket cannot bind.
-	var closeHTTP func() error
-	httpClosed := false
+	// The deferred plane drain above picks closeHTTP up from here.
 	if closeCandidate, err := startHTTPServer(manager, scheduler, watchers); err != nil {
 		log.WarningLog.Printf("failed to start daemon HTTP server: %v", err)
 	} else {
 		closeHTTP = closeCandidate
-		defer func() {
-			if httpClosed {
-				return
-			}
-			if err := closeHTTP(); err != nil {
-				log.WarningLog.Printf("failed to close daemon HTTP server: %v", err)
-			}
-		}()
 	}
 
 	// Run the restore concurrently so a shutdown or signal during warm-up exits
@@ -503,9 +622,14 @@ func runDaemon(cfg *config.Config, upgradeTransactionID string) error {
 	// Capture the seam on the main flow: reading the package var inside the
 	// goroutine would race with tests restoring it after RunDaemon returns.
 	restore := restoreManagerForStartup
+	// restoreRunning lets the stop see a restore a warm-up exit leaves behind:
+	// it is never joined, so it is abandoned, and the stop exits holding the
+	// home rather than let it write there after the release (#7439).
+	restoreRunning.Store(true)
 	go func() {
 		var restoreErr error
 		startupStep("restore instances", func() { restoreErr = restore(manager) })
+		restoreRunning.Store(false)
 		restoreDone <- restoreErr
 	}()
 	// The startup watcher was retired once the control-socket cleanup was
@@ -520,9 +644,16 @@ func runDaemon(cfg *config.Config, upgradeTransactionID string) error {
 		}
 	case sig := <-sigChan:
 		log.InfoLog.Printf("received signal %s during instance restore; exiting", sig.String())
-		return nil
+		return fatalAcceptShutdownErr()
 	case <-shutdownCh:
 		log.InfoLog.Printf("received shutdown request via control socket during instance restore; exiting")
+		return fatalAcceptShutdownErr()
+	case <-throwawayExpireCh:
+		// A throwaway sandbox's lifetime has ended: this is the clean
+		// terminal exit the main path also takes (throwawayFired() returns
+		// nil after teardown), so exit 0 and let the sandbox rest. Returning
+		// a fatal accept error here would relaunch an expired sandbox under
+		// Restart=on-failure and loop against its still-expired marker (#7620).
 		return nil
 	}
 	// Upgrade candidates deliberately park before the orphan sweep. Preserve the
@@ -540,9 +671,13 @@ func runDaemon(cfg *config.Config, upgradeTransactionID string) error {
 		select {
 		case sig := <-sigChan:
 			log.InfoLog.Printf("received signal %s during upgrade probation; exiting", sig.String())
-			return nil
+			return fatalAcceptShutdownErr()
 		case <-shutdownCh:
 			log.InfoLog.Printf("received shutdown request during upgrade probation; exiting")
+			return fatalAcceptShutdownErr()
+		case <-throwawayExpireCh:
+			// Same clean terminal exit as the restore-select throwaway arm: an
+			// expired sandbox must not be relaunched against its marker (#7620).
 			return nil
 		}
 	}
@@ -560,8 +695,27 @@ func runDaemon(cfg *config.Config, upgradeTransactionID string) error {
 	// daemon in "starting" (#5815).
 	startupStep("arm orphan container sweep", func() { sweepStartupOrphanContainers(manager) })
 	startupStep("tab cleanup sweep", func() { sweepStartupTabCleanup(manager) })
+	// Reaps never-recorded sessions a lost create left behind (#6301). Here,
+	// before readiness admits any create and before the fire replay below, so
+	// every stamped live session it could act on belongs to a previous
+	// generation — and a journaled leftover is gone before its fire reconciles.
+	startupStep("unrecorded create sweep", sweepUnrecordedCreateSessions)
+	// Reaps bare config-agent and account-login panes a previous generation
+	// abandoned (#7428). After the restore so instance rows can claim their
+	// sessions' names, and before finishInstanceRestore opens readiness: every
+	// path that can create a bare pane sits behind requireStateMutationAdmission,
+	// so a candidate here can only belong to a previous daemon — or to nobody.
+	startupStep("bare pane sweep", manager.sweepOrphanBarePanes)
 	// Background and read-only until it proves an orphan; see sandbox_dir_sweep.go.
 	startupStep("sandbox orphan dir sweep", manager.sweepStartupOrphanSandboxDirs)
+	// Reaps marked sibling sandboxes that are expired or proven orphaned —
+	// the "next start of the tooling that creates them" net (#6844). The
+	// sweep itself is gated on this daemon's own marker: a real install
+	// never reaps, and teardown refuses the default home outright.
+	// Their containers are reaped after readiness, on a tracked worker: that is
+	// Docker work, which must not hold readiness (#5815, #7447).
+	var throwawayContainerReaps []throwawayContainerReap
+	startupStep("throwaway sandbox reap", func() { throwawayContainerReaps = sweepThrowawaySandboxes(throwawayHome) })
 	manager.finishInstanceRestore()
 
 	// Start task automation only after the control server is up and restore has
@@ -582,8 +736,11 @@ func runDaemon(cfg *config.Config, upgradeTransactionID string) error {
 	// completed (#5503). Async rather than synchronous: a targeted task's
 	// deferred delivery can park until its target detaches (#1586), and boot
 	// must not wait on that. RunTask's per-task flock serializes each replay
-	// against a due-now cron entry of the same task — the loser coalesces, which
-	// is the existing same-task overlap semantics.
+	// against a due-now cron entry of the same task. A cron entry that loses
+	// coalesces, the existing same-task overlap semantics; a replay that loses
+	// looks again (replayTaskFire). A held fire's reconcile asks this manager
+	// whether anything still settles its Lost row (#7518).
+	defer setTaskFireRowSettles(setTaskFireRowSettles(manager.lostRowSettles))
 	go replayPendingTaskFires()
 	scheduler.Start()
 	defer scheduler.Stop()
@@ -592,6 +749,19 @@ func runDaemon(cfg *config.Config, upgradeTransactionID string) error {
 	stopCh := make(chan struct{})
 	startInstancePollLoop(manager, time.Duration(cfg.DaemonPollInterval)*time.Millisecond, stopCh, wg)
 	startHostReadinessRefresh(manager, stopCh)
+	// The account-limit proof reconcile owns a durable scan far too heavy for
+	// the 1 Hz poll goroutine; it runs on its own ticker (#6776 1d).
+	startAccountLimitReconcileLoop(manager, stopCh, wg)
+	// The shadow decision engine runs on its own ~45s ticker for the same
+	// reason; it only reads the status snapshot the poll already produced.
+	startAccountHandoffEngineLoop(manager, stopCh, wg)
+	// The report_to worker owns prompt delivery so sends never block the
+	// decision ticker (R15).
+	startHandoffReportLoop(manager, stopCh, wg)
+	// The memory-split line answers "anon heap or file cache?" the next time
+	// the unit's cgroup memory.peak spikes (#7698): one compact line per
+	// ticker plus a final sample at shutdown, all off the poll goroutine.
+	startMemorySplitLoop(manager, stopCh, wg)
 
 	// Watch our own AF home directory (the dir holding tasks.json, the
 	// control socket, and state). If it is deleted out from under us — an
@@ -630,6 +800,8 @@ func runDaemon(cfg *config.Config, upgradeTransactionID string) error {
 	launchDeferredOrphanSweepIfReady(manager, stopCh, wg)
 	// Finish a prune the previous daemon began (#5189): bounded, logged, off readiness.
 	launchPruneIntentResume(manager, stopCh, wg)
+	// The containers of the throwaway siblings the startup sweep tore down.
+	launchThrowawayContainerReaps(throwawayContainerReaps, stopCh, wg)
 
 	// Start the daemon-owned release check only now, past the readiness barrier:
 	// a box that never opens the TUI never reaches the launch-path updater, so
@@ -648,9 +820,7 @@ func runDaemon(cfg *config.Config, upgradeTransactionID string) error {
 	startUpdateDriver(manager, func() { upgradeExitOnce.Do(func() { close(upgradeExitCh) }) }, stopCh, wg)
 
 	// Block until a signal, a Shutdown RPC, or the home-deleted self-check
-	// ends the daemon (sigChan and shutdownCh were armed before the restore
-	// above).
-	homeGone := false
+	// ends the daemon (channels armed before the restore above).
 	select {
 	case sig := <-sigChan:
 		log.InfoLog.Printf("received signal %s", sig.String())
@@ -660,9 +830,16 @@ func runDaemon(cfg *config.Config, upgradeTransactionID string) error {
 		homeGone = true
 	case <-upgradeExitCh:
 		log.InfoLog.Printf("quiescing for a daemon-owned upgrade hand-off")
+	case <-throwawayExpireCh:
 	}
 
-	joined := drainDaemon(manager, closeHTTP, closeControl, &httpClosed, &controlClosed, stopCh, wg)
+	joined := drainDaemon(manager, watchers, closeHTTP, closeControl, &controlClosed, stopCh, wg)
+
+	// Settle the expiry decision before any gate reads it (#7620): the fire
+	// a stop won against in the select, or one that closed mid-drain, is
+	// observable below; a deadline still short of the watchdog's arm when it
+	// settles is "never will" here and the next marked start's sweep owns it.
+	settleThrowaway()
 
 	if homeGone {
 		// Skip the final save: the home directory was deleted out from under
@@ -671,330 +848,17 @@ func runDaemon(cfg *config.Config, upgradeTransactionID string) error {
 		// state the deletion was meant to remove.
 		return nil
 	}
-
-	if !joined {
-		// A joined goroutine is wedged. Whatever it holds, the final save would
-		// queue behind it past the SIGKILL grace, and a write taken while
-		// admitted writers can still commit is unsound (see drainDaemon), so
-		// nothing is written; drainDaemon logged what was left behind (#5846).
+	if throwawayFired() {
+		// Same skip, for the same reason: the unwind-time teardown is about
+		// to empty this sandbox, so persisting live-session state into it
+		// would only be restored by a daemon that expires on the same marker.
 		return nil
 	}
-	if err := manager.SaveInstancesForShutdown(); err != nil {
-		log.ErrorLog.Printf("failed to save instances when terminating daemon: %v", err)
-	}
-	return nil
-}
 
-// refreshDaemonInstances materializes the daemon's in-memory instance map from
-// disk. It ALSO returns the ghost task runs: persisted rows whose task run is
-// still in flight but which could not be turned into an Instance (#1892).
-//
-// The second return exists because m.instances is NOT the universe. A row that
-// fails to materialize is skipped here and is invisible to anything that walks the
-// map — but the agent it describes may well still be running, and the run it
-// belongs to is still in flight by the only definition that matters (the
-// persisted marker says so). The watch-task concurrency cap counts by walking
-// m.instances, so without this a task whose sessions failed to load would admit
-// replacements past max_concurrent_runs on every daemon restart, which is exactly
-// the restart-survival guarantee the cap is built on.
-//
-// Keyed by taskRunReservationKey(repoID, taskID) → count, so the cap can add them
-// to its projection without re-reading disk. Recomputed on every refresh, so a
-// row that starts loading again stops being a ghost — the same self-healing
-// projection discipline as the rest of the count.
-//
-// The fifth return, reread, names every repo whose instances.json this call
-// read AND parsed INTO a fully loadable row set. It is the only evidence that
-// clears a repo from the skip set (retainStillSkipped): a repo the loader
-// could not read, that is absent from disk, or that parses-but-yields-any-
-// unloadable-row (retracted below) is not in it, so neither an omission, a
-// zero-rows file, nor a partial loss is a repair (#4783, #4812, #4876).
-func refreshDaemonInstances(existing map[string]*session.Instance) (map[string]*session.Instance, map[string]int, []SkippedRepo, map[string]bool, error) {
-	load, err := loadAllRepoInstancesForRefresh()
-	if err != nil {
-		return existing, nil, nil, nil, err
-	}
-	allInstances, unreadable, missing, sigs := load.Instances, load.Skipped, load.Missing, load.Signatures
-
-	next := make(map[string]*session.Instance)
-	ghostTaskRuns := make(map[string]int)
-	// skipped collects repos whose instances.json failed to read, parse, or
-	// whose rows failed to load, so the startup orphan sweep can defer its
-	// destructive pass until the protected-slug set is complete and the
-	// Snapshot RPC can carry the corrupted/unreadable drop to clients instead
-	// of silently serving a partial list (#603 closed over the wire). Collected
-	// on every refresh, but only the startup call (existing==nil) genuinely
-	// drops rows — the polling path re-hydrates a corrupted repo's prior
-	// in-memory rows, so its sessions stay in the snapshot and the caller
-	// (restoreInstances vs refreshLocked) decides whether the set is
-	// authoritative for the snapshot: seed at startup, then trim repaired repos
-	// on poll without ever adding a mid-life-corrupted one (see
-	// retainStillSkipped). A fresh startup rows-failure is withheld from the
-	// wire by startupRowsFailedRepos (master never seeded it); the polling
-	// rewrite of a previously-skipped repo's stale reason still surfaces.
-	var skipped []SkippedRepo
-	// An unreadable repo is skipped exactly like a corrupt one, with its own
-	// reason so the refusal can say "could not be read" rather than "corrupted"
-	// (#4783). Its rows, like a corrupt repo's, are re-hydrated from existing on
-	// the poll by the absent-repo pass below, since the loader left it out of
-	// allInstances.
-	unreadableRepos := make(map[string]bool, len(unreadable))
-	for _, skip := range unreadable {
-		log.WarningLog.Printf("daemon skipping repo %s: unreadable instances.json: %s", skip.RepoID, skip)
-		skipped = append(skipped, SkippedRepo{RepoID: skip.RepoID, Reason: skippedRepoReasonForReadError(skip.Err)})
-		unreadableRepos[skip.RepoID] = true
-	}
-	reread := make(map[string]bool, len(allInstances))
-	for repoID, raw := range allInstances {
-		sig := sigs[repoID]
-		var data []session.InstanceData
-		var keys []string
-		if outcome, ok := refreshRowOutcomes.get(repoID, sig); ok {
-			// The file's signature is unchanged, so its parse verdict and row
-			// set are the ones recorded when it was read — replay them and let
-			// the row loop below re-run its per-tick materialization against
-			// `existing` exactly as it would on freshly decoded rows (#5169).
-			switch {
-			case outcome.corruptErr != nil:
-				skipped = recordCorruptedRepo(repoID, outcome.corruptErr, existing, next, skipped)
-				continue
-			case outcome.empty:
-				reread[repoID] = !missing[repoID]
-				continue
-			default:
-				data, keys = outcome.rows, outcome.keys
-				reread[repoID] = true
-			}
-		} else {
-			if raw == nil || string(raw) == "[]" || string(raw) == "null" {
-				// A missing file loads as "[]" too, but nothing was read, so it
-				// clears nothing (#4783).
-				reread[repoID] = !missing[repoID]
-				refreshRowOutcomes.store(repoID, repoRowsOutcome{sig: sig, empty: true})
-				continue
-			}
-
-			if err := json.Unmarshal(raw, &data); err != nil {
-				// Skip corrupted per-repo JSON instead of failing the whole
-				// refresh (#603). At startup (existing==nil) a single corrupt
-				// file used to abort NewManager and orphan every live session
-				// across every repo. On the polling path we also
-				// re-hydrate this repo's prior in-memory instances so a
-				// transient/persistent corruption doesn't silently drop
-				// already-running sessions — matching the pre-fix semantics
-				// of returning `existing` on parse failure.
-				//
-				// A corrupt file yields NO rows, so its task runs cannot be counted as
-				// ghosts either — there is nothing to read a task_id out of. On the poll
-				// path the re-hydrated instances above keep counting; at startup
-				// (existing==nil) this repo's runs are genuinely unknowable until the file
-				// is repaired, and a capped task there may over-admit. That is the one hole
-				// the ghost count cannot close, and it is bounded by the same corruption
-				// that already costs the repo its whole session list.
-				refreshRowOutcomes.store(repoID, repoRowsOutcome{sig: sig, corruptErr: err})
-				skipped = recordCorruptedRepo(repoID, err, existing, next, skipped)
-				continue
-			}
-			reread[repoID] = true
-			keys = make([]string, len(data))
-			for i := range data {
-				keys[i] = daemonInstanceKey(repoID, data[i].Title)
-			}
-			refreshRowOutcomes.store(repoID, repoRowsOutcome{sig: sig, rows: data, keys: keys})
-		}
-		// Retractable below: a parses-but-any-row-unloadable file is not a
-		// repair, or list/get/whoami silently serve a partial list as the
-		// complete answer the skip set exists to prevent — a partial loss is
-		// the same lie as a total one (#4812, #4876, the "read AND parsed" trim
-		// left open here).
-		materialized, failedRows := 0, 0
-		for i, item := range data {
-			key := keys[i]
-			if item.ID == "" && !isLegacyTransientGhost(item) {
-				item.ID = session.NewInstanceID()
-				if existing != nil {
-					if prior := existing[key]; prior != nil && prior.ID != "" {
-						item.ID = prior.ID
-					}
-				}
-				if err := persistLegacyInstanceID(repoID, item); err != nil {
-					log.WarningLog.Printf("daemon skipping legacy instance %q: could not durably assign a stable identity: %v", item.Title, err)
-					if existing != nil {
-						if prior := existing[key]; prior != nil {
-							next[key] = prior
-							materialized++
-							continue
-						}
-					}
-					// A legacy row whose stable ID could not be durably persisted
-					// and has no prior to re-hydrate is dropped — count it as a
-					// failed row so the startup skip set is seeded and the
-					// destructive orphan sweep defers, exactly like a row that
-					// fails fromInstanceDataForRefresh (#4998). Without this, a
-					// read-only state file or a full disk at startup leaves the
-					// row's slug absent from the protected set and the sweep can
-					// reap its still-running container.
-					failedRows++
-					if rawTaskRunHoldsSlot(item) {
-						ghostTaskRuns[taskRunReservationKey(repoID, item.TaskID)]++
-					}
-					continue
-				}
-			}
-			if existing != nil {
-				if instance := existing[key]; instance != nil {
-					next[key] = instance
-					if stableIDMatchesForDaemon(instance.ID, item.ID) {
-						materialized++
-					}
-					continue
-				}
-			}
-
-			instance, err := fromInstanceDataForRefresh(item)
-			if err != nil {
-				failedRows++
-				log.WarningLog.Printf("daemon skipping instance %q: %v", item.Title, err)
-				// A marked row that cannot materialize still owes its teardown
-				// (#4162) — the obligation is durable but nothing in memory can
-				// drain it. Name the session so the leak is a visible diagnosis,
-				// not the silent disappearance the marker exists to fix.
-				if item.PendingOnComplete != nil {
-					log.WarningLog.Printf("daemon: session %q is owed an on_complete teardown for task %s (filed %s) but its record failed to load; it stays on disk for repair or manual cleanup: %v",
-						item.Title, item.PendingOnComplete.TaskID, item.PendingOnComplete.FiledAt.Format(time.RFC3339), err)
-				}
-				// The row is invisible to everything that walks m.instances from here on
-				// — but its agent may still be running, and its task run is still in
-				// flight if the persisted marker says so. Keep it counted against the
-				// task's cap (#1892), or a session we merely failed to LOAD would let the
-				// task admit a replacement beyond its limit.
-				// StartupStateUnknown is terminal by definition. New writers clear
-				// TaskRunActive on that transition, but keep this raw-row projection
-				// defensive for a record written by an intermediate/older build: a
-				// contradictory stale bit must not wedge max_concurrent_runs forever.
-				// UserKilled is terminal in the same way and matters more here, because
-				// the ghost path is the one place its slot can never be released
-				// otherwise: holdsTaskRunSlot already frees a tombstoned INSTANCE (via
-				// canAutoRestoreLostSession — "finish-this-kill, never restore-this"),
-				// but the bit is only cleared by finishing the kill, and finishUserKill
-				// runs against m.instances, which is exactly where a ghost is absent. A
-				// tombstoned row that stops loading would therefore hold its slot for
-				// good and park every later event for that task (#2418).
-				// LostRestoreFailure is likewise terminal: the retry loop deliberately
-				// released the slot after giving up, so an unloadable copy cannot reclaim
-				// it as a ghost on the next daemon start (#3310).
-				if rawTaskRunHoldsSlot(item) {
-					ghostTaskRuns[taskRunReservationKey(repoID, item.TaskID)]++
-					log.WarningLog.Printf("watch task %s: session %q failed to load but its run is still counted against max_concurrent_runs (#1892); kill or repair the session to release its slot", item.TaskID, item.Title)
-				}
-				continue
-			}
-			next[key] = instance
-			materialized++
-		}
-		// Parsed but not fully loadable is NOT a repair: retract the "repaired"
-		// signal so the repo stays skipped, and record a rows-failed skip entry
-		// whose reason rewrites the stale one on poll and arms the startup
-		// orphan-sweep deferral (#4812, #4876, #4998 follow-up). A fresh startup
-		// rows-failure is withheld from the wire by startupRowsFailedRepos
-		// (master never seeded it); only the polling rewrite of a previously-
-		// skipped repo surfaces on the wire. The partial-loss and self-healing
-		// rationale lives in the helper.
-		skipped = retractRereadOnUnloadableRows(reread, repoID, len(data), materialized, failedRows, skipped)
-	}
-	refreshRowOutcomes.prune(allInstances)
-
-	// Preserve in-memory instances whose repo storage vanished from disk (#736):
-	// either the repo's instances directory was deleted entirely OR the repo's
-	// instances.json file was deleted while its directory remains. A deleted
-	// directory makes the repo simply absent from allInstances, while a deleted
-	// FILE is still reported by the loader as present-but-empty ("[]") with
-	// Missing[repoID]=true — so the empty branch above calls continue without
-	// touching `existing` either way, and `next` would otherwise drop the repo's
-	// live in-memory sessions. The mid-life write path opens up a second arm: when
-	// a preserved session next performs any targeted write, UpdateRepoInstances
-	// reads the still-missing file as "[]" and unconditionally saves that result
-	// back, so the file reappears on disk as a real empty "[]" even though
-	// persistence returned "not found". On the following poll Missing[repoID] is
-	// false and the repo is present in allInstances, so without provenance the
-	// guard would skip preservation and drop every formerly preserved live session
-	// again — preserving only until the next write. To keep the protection alive
-	// after the file is recreated WITHOUT also preserving a repo that was
-	// LEGITIMATELY emptied (another process killed the last session, or an
-	// administrator replaced the roster with "[]"), a present-but-empty file is
-	// preserved only when the daemon previously OBSERVED it as missing
-	// (preservedMissingFileRepos). A genuinely empty file the daemon never saw
-	// vanish is the authoritative state, so its stale in-memory sessions are
-	// dropped rather than held forever. A present repo that carries REAL rows is
-	// left to the normal load path (an external rewrite that replaces the rows is
-	// observed, not papered over) and clears any stale provenance so a later
-	// legitimate emptying is not over-preserved. Both the missing-directory and
-	// missing-file cases are recoverable disk inconsistencies — SaveInstances
-	// recreates missing repo directories and files — so we re-hydrate the prior
-	// instances and log loudly rather than silently abandoning running sessions.
-	// This parallels the corrupted-JSON handling above, which also re-hydrates
-	// from `existing`, and keeps the repo's in-flight task runs counted against
-	// max_concurrent_runs via the preserved instance itself (#1892). On startup
-	// (existing == nil) there is nothing to preserve.
-	if existing != nil {
-		warnedRepos := make(map[string]bool)
-		preservedMissingFileRepos.mu.Lock()
-		// Record which repos we OBSERVED as missing this poll, so a file that is
-		// later recreated as an empty "[]" by a preserved session's targeted
-		// write stays protected on the next tick via provenance rather than by
-		// treating every present empty file as data loss.
-		for key := range existing {
-			repoID, _ := splitDaemonInstanceKey(key)
-			if missing[repoID] {
-				preservedMissingFileRepos.oweLocked(repoID, key)
-			}
-		}
-		// Drop provenance for repos whose records are all back on disk, so a later
-		// legitimate emptying is not over-preserved. Real rows alone are not
-		// enough: the restore checkpoint omits in-flight rows (a Deleting or
-		// pre-push archive), which stay protected until their record lands.
-		for repoID := range preservedMissingFileRepos.repos {
-			if raw, ok := allInstances[repoID]; ok && !missing[repoID] && !(raw == nil || string(raw) == "[]" || string(raw) == "null") && preservedMissingFileRepos.landedLocked(repoID, existing, next) {
-				preservedMissingFileRepos.forgetLocked(repoID)
-			}
-		}
-		// Snapshot the owed identities under the lock so the preserve loop reads
-		// a stable view.
-		owedKeys := preservedMissingFileRepos.owedSnapshotLocked()
-		preservedMissingFileRepos.mu.Unlock()
-		for key, inst := range existing {
-			repoID, _ := splitDaemonInstanceKey(key)
-			raw, ok := allInstances[repoID]
-			// Skip preservation only when the repo is present, NOT missing, AND
-			// either carries real rows on disk or was never observed missing
-			// while empty. Absent (deleted directory) and flagged missing
-			// (deleted file) are recoverable disk inconsistencies we re-hydrate
-			// from `existing`. A present-but-empty file is preserved only with
-			// provenance (it was observed missing then recreated empty by a
-			// preserved session's targeted write); a present-but-empty file the
-			// daemon never saw vanish is the authoritative state and its stale
-			// in-memory sessions are dropped.
-			if ok && !missing[repoID] {
-				if raw == nil || string(raw) == "[]" || string(raw) == "null" {
-					if !owedKeys[key] {
-						continue
-					}
-					// Present-but-empty AND previously observed missing: keep
-					// protecting the recreated-empty file.
-				} else if !owedKeys[key] || next[key] != nil {
-					// Real rows: normal load path. Under provenance, an
-					// existing session whose record never landed (omitted by
-					// the restore checkpoint) is still preserved.
-					continue
-				}
-			}
-			if !warnedRepos[repoID] && !unreadableRepos[repoID] {
-				log.WarningLog.Printf("daemon preserving in-memory instances for missing repo directory or missing/empty instances.json: %s", repoID)
-				warnedRepos[repoID] = true
-			}
-			next[key] = inst
-		}
-	}
-
-	return next, ghostTaskRuns, skipped, reread, nil
+	// A drain that left a handler or a joined goroutine running writes
+	// nothing: whatever it holds, the final save would queue behind it past the
+	// SIGKILL grace, and a write taken while admitted writers can still commit
+	// is unsound. drainDaemon logged what was left behind (#5846, #7393).
+	checkpointAfterDrain(manager, joined)
+	return fatalAcceptShutdownErr()
 }

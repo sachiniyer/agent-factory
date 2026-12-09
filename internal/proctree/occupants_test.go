@@ -165,7 +165,7 @@ func TestOccupantsOfDir_ReportsEachProcessOnce(t *testing.T) {
 }
 
 // Neither tmux predicate may claim a process that is not tmux: IsTmuxServer
-// chooses what receives SIGUSR1, and IsTmuxProcess chooses what the occupancy
+// chooses what receives SIGUSR1, and TmuxIdentityOf chooses what the occupancy
 // gate and the worktree reaper leave alone, so a false positive in either blinds
 // a gate or signals a stranger. The tmux-shaped cases live in
 // tmuxidentity_test.go.
@@ -175,19 +175,26 @@ func TestOccupantsOfDir_ReportsEachProcessOnce(t *testing.T) {
 func TestTmuxPredicates_RefuseNonTmuxProcesses(t *testing.T) {
 	require.False(t, IsTmuxServer(os.Getpid()),
 		"the test binary is not a tmux server and must not be excluded")
-	require.False(t, IsTmuxProcess(os.Getpid()))
+	require.Equal(t, NotTmux, TmuxIdentityOf(os.Getpid()))
 
-	cmd := exec.Command("sleep", "300")
-	require.NoError(t, cmd.Start())
-	t.Cleanup(func() {
-		_ = cmd.Process.Kill()
-		_, _ = cmd.Process.Wait()
-	})
-	require.False(t, IsTmuxServer(cmd.Process.Pid),
+	pid := startedWithReadableArgv(t, exec.Command("sleep", "300"))
+	require.False(t, IsTmuxServer(pid),
 		"an ordinary process must stay a candidate: excluding on anything but a positive match would blind the gate")
-	require.False(t, IsTmuxProcess(cmd.Process.Pid))
+	require.Equal(t, NotTmux, TmuxIdentityOf(pid))
 
-	// An unreadable/absent pid reports false rather than excluding silently.
+	// An unreadable/absent pid is never a server, and its tmux identity is
+	// unknown rather than "not tmux" (#7238).
 	require.False(t, IsTmuxServer(-1))
-	require.False(t, IsTmuxProcess(-1))
+	require.Equal(t, TmuxUnknown, TmuxIdentityOf(-1))
+}
+
+// A refusal that cites no unclassified occupant gives no advice about one, and
+// one that does names the first such pid (#7242 review R8).
+func TestUnclassifiedOccupantAdvice_OnlyWhenOneIsCited(t *testing.T) {
+	plain := Occupant{Process: Process{PID: 10}, WorkingDir: "/w"}
+	unknown := Occupant{Process: Process{PID: 20}, WorkingDir: "/w", TmuxUnknown: true}
+	require.Empty(t, UnclassifiedOccupantAdvice([]Occupant{plain}))
+	advice := UnclassifiedOccupantAdvice([]Occupant{plain, unknown})
+	require.Contains(t, advice, "retry")
+	require.Contains(t, advice, "ps -o pid,stat,lstart,args -p 20")
 }

@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/charmbracelet/lipgloss"
+	"github.com/muesli/termenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -140,4 +142,28 @@ func TestInstanceRendererAttentionTrailsOutageDetail(t *testing.T) {
 	r.SetWidth(160)
 	out := ansiEscape.ReplaceAllString(r.Render(inst, 1, true, false, false), "")
 	assert.Contains(t, out, "unreachable <1m ago · ssh: connection reset · needs attention: which file? · af-feature")
+}
+
+// TestNeedsYouMarksShareOneRendering pins the attention mark's rendering
+// (#6510): a live attention request draws "!" through needsYouMark, carrying
+// the attention role's foreground escape.
+func TestNeedsYouMarksShareOneRendering(t *testing.T) {
+	prevProfile := lipgloss.ColorProfile()
+	prevDark := lipgloss.HasDarkBackground()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	lipgloss.SetHasDarkBackground(true)
+	t.Cleanup(func() {
+		lipgloss.SetColorProfile(prevProfile)
+		lipgloss.SetHasDarkBackground(prevDark)
+	})
+
+	live := attentionInstance(t, session.Ready, "which file?")
+
+	r := NewInstanceRenderer()
+	r.SetWidth(120)
+	liveRow := r.Render(live, 2, false, false, false)
+	assert.Contains(t, liveRow, needsYouMark(AttentionIcon), "the attention row draws ! through needsYouMark")
+
+	fg := termenv.RGBColor(theme.Colors()["attention"].Dark).Sequence(false)
+	require.Contains(t, needsYouMark(AttentionIcon), fg, "the mark carries the attention role's foreground")
 }

@@ -6,6 +6,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/daemon"
+	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/log"
 
 	"github.com/spf13/cobra"
@@ -32,6 +33,8 @@ var (
 	agentServerProgram         string
 	agentServerProgramResolved bool
 	agentServerSessionEnv      []string
+	agentServerSessionEnvEmpty []string
+	agentServerNoTmuxConfig    bool
 )
 
 var agentServerCmd = &cobra.Command{
@@ -66,6 +69,20 @@ branch before shutdown), not this server's.`,
 		log.Initialize(false)
 		defer log.Close()
 
+		// The container env carries the credential-mount trust pins
+		// defined-and-empty (-e SSL_CERT_FILE=) because `docker run` cannot
+		// unset an image ENV — but this process is the parent of every
+		// non-pane child af starts inside (post-worktree hooks, helpers),
+		// and an OpenSSL/rustls reader among them would load the empty
+		// value as a path and drop every root. Neutralize before anything
+		// spawns: re-point to a real bundle, drop when the image has none,
+		// or keep the pin where a forwarded sibling claims the other slot
+		// (#7889 R1). Only the names this invocation actually received as
+		// --session-env-empty are touched — a session with no credential
+		// pins emits none, and every other env name stays byte-identical
+		// to master (#7895).
+		sessionenv.NeutralizeTrustPathPins(agentServerSessionEnvEmpty)
+
 		repo, err := resolveAgentServerRepo(agentServerRepo)
 		if err != nil {
 			return err
@@ -81,6 +98,8 @@ branch before shutdown), not this server's.`,
 			Program:               agentServerProgram,
 			ProgramResolved:       agentServerProgramResolved,
 			SessionEnvPassthrough: agentServerSessionEnv,
+			SessionEnvEmpty:       agentServerSessionEnvEmpty,
+			NoTmuxConfig:          agentServerNoTmuxConfig,
 			// Self-reported so the banner carries it — the provisioning daemon
 			// persists it as the session's agent-server generation (#5571 W1.1).
 			Version: version,
@@ -126,5 +145,9 @@ func init() {
 		"Treat --program as an already-resolved runtime command")
 	agentServerCmd.Flags().StringSliceVar(&agentServerSessionEnv, "session-env", nil,
 		"Additional exact environment variable name an agent may inherit (repeatable)")
+	agentServerCmd.Flags().StringSliceVar(&agentServerSessionEnvEmpty, "session-env-empty", nil,
+		"Environment variable name the pane's exec shim re-asserts defined immediately before the agent execs — defined-and-empty, or a resolved platform trust path for SSL_CERT_FILE/SSL_CERT_DIR (#7889) (repeatable; set by the provisioning daemon's credential-mount env pins)")
+	agentServerCmd.Flags().BoolVar(&agentServerNoTmuxConfig, "no-tmux-config", false,
+		"Run every tmux invocation with -f /dev/null so the image's /etc/tmux.conf or a ~/.tmux.conf cannot pick programs or write session environment between af's env pins and the agent's exec")
 	_ = agentServerCmd.MarkFlagRequired("title")
 }

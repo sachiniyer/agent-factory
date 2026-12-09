@@ -10,6 +10,7 @@ import (
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/agentaccount"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
+	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/quota"
 	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/session/tmux"
@@ -50,7 +51,14 @@ type autoAccountSwap struct {
 	// crossAgent is manual admission's one decision about whether the swap
 	// launches agent's command or keeps the recorded program. The launch
 	// preflight and the identity commit both read it.
-	crossAgent  bool
+	crossAgent bool
+	// instance is the session row this swap belongs to. The pre-spawn
+	// re-admission (committedSwapAccountWall) reads it to exclude the row's
+	// own live wall from evidence: a row parked at the incoming identity by
+	// an earlier refusal carries only that refusal's projection there, and
+	// counting it would wedge every retry behind a wall no retraction can
+	// retire (#6915 review).
+	instance    *session.Instance
 	alreadySet  bool
 	fallbackDue bool
 	fellBack    bool
@@ -68,7 +76,7 @@ func (s *autoAccountSwap) accountNamespace() string {
 	return s.agent
 }
 
-var loadAccountLimitEvidenceForSwap = func() ([]session.AccountLimitObservationData, error) {
+var loadAccountLimitEvidenceForSwap = func() (accountLimitEvidence, error) {
 	return loadAccountLimitEvidenceSnapshot(
 		loadPersistedAccountLimitObservations,
 		loadAccountLimitLedger,
@@ -90,22 +98,35 @@ var testHookAccountSwapBeforeFinalFence = func() {}
 // setLimitReached records a live limit through the manager-owned publication
 // boundary, so a final account-swap admission observes either the whole limit
 // publication or the whole durable identity commit.
-func (m *Manager) setLimitReached(instance *session.Instance, resetAt time.Time) {
+func (m *Manager) setLimitReached(instance *session.Instance, resetAt time.Time, evidence string, banner session.LimitBanner) {
 	m.accountLimitMu.Lock()
 	defer m.accountLimitMu.Unlock()
-	instance.SetLimitReached(resetAt)
+	// Its only caller is the recovery retry's send-path re-detection on the
+	// established replacement pane — not a just-launched runtime — so the
+	// sighting is judged against the row's recorded claims normally (#6972).
+	instance.SetLimitReachedAtEvidence(resetAt, evidence, banner, false)
 }
 
-func (m *Manager) setLimitReachedAtEpoch(instance *session.Instance, resetAt time.Time, epoch uint64) bool {
+func (m *Manager) setLimitReachedAtEpoch(instance *session.Instance, resetAt time.Time, evidence string, banner session.LimitBanner, epoch uint64, authoritative bool) bool {
 	m.accountLimitMu.Lock()
 	defer m.accountLimitMu.Unlock()
-	return instance.SetLimitReachedAtEpoch(resetAt, epoch)
+	if authoritative {
+		return instance.SetLimitReachedAtEpochAuthoritative(resetAt, evidence, banner, epoch)
+	}
+	return instance.SetLimitReachedAtEpoch(resetAt, evidence, banner, epoch)
 }
 
-func (m *Manager) parkHandoffAtLimit(instance *session.Instance, resetAt time.Time) error {
+// freshRuntime marks a sighting read off the just-spawned incoming pane — the
+// first delivery's wall — as opposed to a retry's re-read of the pane the row
+// already parked on or a re-park of the stored claim itself (#6959).
+func (m *Manager) parkHandoffAtLimit(instance *session.Instance, resetAt time.Time, evidence string, banner session.LimitBanner, freshRuntime bool) error {
 	m.accountLimitMu.Lock()
 	defer m.accountLimitMu.Unlock()
-	return instance.Transition(session.ParkHandoff(resetAt))
+	ev := session.ParkHandoff(resetAt, evidence, banner)
+	if freshRuntime {
+		ev = ev.OnFreshRuntime()
+	}
+	return instance.Transition(ev)
 }
 
 func (m *Manager) reparkLimitUnderResumeFence(instance *session.Instance, resetAt time.Time) error {
@@ -119,17 +140,17 @@ func (m *Manager) reparkLimitUnderResumeFence(instance *session.Instance, resetA
 // accountSwapOpportunityFromFacts again under the operation fence so a swap can
 // never commit from evidence that predates the destructive boundary.
 type accountLimitEvidencePass struct {
-	loaded       bool
-	observations []session.AccountLimitObservationData
-	err          error
+	loaded   bool
+	evidence accountLimitEvidence
+	err      error
 }
 
-func (p *accountLimitEvidencePass) load() ([]session.AccountLimitObservationData, error) {
+func (p *accountLimitEvidencePass) load() (accountLimitEvidence, error) {
 	if !p.loaded {
-		p.observations, p.err = loadAccountLimitEvidenceForSwap()
+		p.evidence, p.err = loadAccountLimitEvidenceForSwap()
 		p.loaded = true
 	}
-	return p.observations, p.err
+	return p.evidence, p.err
 }
 
 // committedAccountSwap recognizes a replacement whose identity checkpoint
@@ -162,7 +183,13 @@ func committedAccountSwap(instance *session.Instance) *autoAccountSwap {
 			accountAgent = sessionenv.AgentForCommand(instance.ResolvedPaneProgram())
 		}
 		if accountAgent == "" {
-			accountAgent = session.HandoffEffectiveAgentForPath(instance.Path, agent)
+			// An unreadable project config (#7077) leaves it unresolved rather
+			// than classified against the global config: accountNamespace then
+			// names the recorded enum, as for an unclassifiable command.
+			var err error
+			if accountAgent, err = session.HandoffEffectiveAgentForPath(instance.Path, agent); err != nil {
+				log.WarningLog.Printf("committed account swap for %q: namespace falls back to the recorded %s enum: %v", instance.Title, agent, err)
+			}
 		}
 	} else if pinned := instance.AccountAgent(); pinned != "" {
 		// An automatic transaction's registry is the same durable pin: the
@@ -198,6 +225,7 @@ func committedAccountSwap(instance *session.Instance) *autoAccountSwap {
 		fromAgent:    fromAgent,
 		agent:        agent,
 		accountAgent: accountAgent,
+		instance:     instance,
 		alreadySet:   true,
 	}
 }
@@ -272,11 +300,6 @@ func (m *Manager) accountSwapOpportunityFromFactsWithEvidence(
 	if instance == nil || !accountSwapResumeEligible(instance) || !instance.SupportsAutomaticAccountSwap() {
 		return nil, nil
 	}
-	// Item sessions park at a limit instead: their spend is metered against
-	// the backlog budget for the account they started on.
-	if instance.BacklogItem != 0 {
-		return nil, nil
-	}
 	if committed := committedAccountSwap(instance); committed != nil {
 		return committed, nil
 	}
@@ -331,6 +354,7 @@ func (m *Manager) accountSwapOpportunityFromFactsWithEvidence(
 		to:                   candidates[0],
 		candidates:           candidates,
 		agent:                agent,
+		instance:             instance,
 	}, nil
 }
 
@@ -385,7 +409,7 @@ func (m *Manager) admitAccountSwapWith(instance *session.Instance, global *confi
 		return nil, errors.New("identity selection is already committed; new-swap admission cannot authorize recovery")
 	}
 	if instanceHasVSCodeTab(instance) {
-		return nil, fmt.Errorf("cannot switch accounts for %q while it has a VS Code tab: integrated login shells can override the selected account from shell startup files, so af cannot prove their identity boundary", instance.Title)
+		return nil, fmt.Errorf("cannot switch accounts for %q while it has a VS Code tab: %s; close the VS Code tab so the swap can proceed", instance.Title, vscodeAccountSwapRefusalReason)
 	}
 	admitted, err := preflightAccountSwapCandidates(swap, validate)
 	if err == nil {
@@ -394,12 +418,27 @@ func (m *Manager) admitAccountSwapWith(instance *session.Instance, global *confi
 	return admitted, err
 }
 
-// commitNewAccountSwapIdentity performs the destructive, durable half of a new
-// automatic replacement. The caller holds the config-apply, account-limit, and
-// personal-project policy fences. fallbackEligible is true only while no
-// identity has been selected, so an already-due ordinary resume may retain the
-// old identity after an admission or teardown refusal, but never after a failed
-// identity checkpoint.
+// commitNewAccountSwapIdentity performs the destructive half of a new automatic
+// replacement: admission, runtime teardown, conversation carry, and identity
+// selection. The caller holds the config-apply, account-limit, and
+// personal-project policy fences across this work. fallbackEligible is true
+// only while no identity has been selected, so an already-due ordinary resume
+// may retain the old identity after an admission or teardown refusal, but
+// never after a failed identity checkpoint.
+//
+// The durable half — the settlement persist that writes the new identity to
+// disk — is NOT performed here. It is returned as the settle closure for the
+// caller to invoke AFTER releasing the fences. persistSettlement takes the
+// per-repo start lock, and CreateSession holds that same start lock and then
+// blocks on accountLimitMu when a new session's startup hits a usage-limit
+// wall. Performing the persist under the fences would invert the lock order
+// (fences -> start lock vs CreateSession's start lock -> accountLimitMu) and
+// deadlock the daemon — the fence <-> start-lock ABBA (#6197 inversion class).
+// The "durable before launch" property is preserved because the caller runs
+// settle between fence release and the replacement runtime's spawn — and the
+// limit evidence this admission committed under is re-checked immediately
+// before that spawn (committedSwapAccountWall), closing the window the
+// released fences leave open (#6880).
 //
 // probe is the liveness probe the caller computed BEFORE acquiring the global
 // fences (see resumeFromLimitLockedOutcome and prepareRuntimeForAccountSwap):
@@ -425,7 +464,7 @@ func (m *Manager) commitNewAccountSwapIdentity(
 	operatorInitiated bool,
 	probe livenessProbe,
 	probeComputed bool,
-) (fallbackEligible bool, err error) {
+) (fallbackEligible bool, settle func() error, err error) {
 	fallbackDue := scheduled.fallbackDue
 	var admitted *autoAccountSwap
 	if scheduled.manual {
@@ -434,7 +473,7 @@ func (m *Manager) commitNewAccountSwapIdentity(
 		admitted, err = m.admitAccountSwap(instance, global)
 	}
 	if err != nil {
-		return true, fmt.Errorf("no configured account can replace the limited identity for %q: %w", requestedTitle, err)
+		return true, nil, fmt.Errorf("no configured account can replace the limited identity for %q: %w", requestedTitle, err)
 	}
 	admitted.fallbackDue = fallbackDue
 	// Update the scheduler-owned opportunity too: the first candidate can be
@@ -473,7 +512,7 @@ func (m *Manager) commitNewAccountSwapIdentity(
 			instance.MarkStartupStateUnknown()
 			refusal := fmt.Errorf("account handoff for %q refused; automatic recovery disabled: inspect worktree %q and vanished agent pane %q for a detached child still writing before explicitly removing or replacing the session: %w",
 				requestedTitle, instance.GetWorktreePath(), instance.TabTmuxName(0), err)
-			return false, errors.Join(refusal, m.persistSettlement(repoID, key, instance))
+			return false, func() error { return m.persistSettlement(repoID, key, instance) }, refusal
 		}
 		if scheduled.manual && !instance.LimitReached() {
 			// Operator one-shot RPC: use the operator probe budget, not the
@@ -483,10 +522,10 @@ func (m *Manager) commitNewAccountSwapIdentity(
 				// The agent may have stopped before a sibling refused teardown.
 				// No identity was selected: persist ordinary recovery on the old one.
 				_ = instance.Transition(session.ObserveLiveness(session.LiveLost))
-				err = errors.Join(err, m.persistSettlement(repoID, key, instance))
+				return true, func() error { return m.persistSettlement(repoID, key, instance) }, err
 			}
 		}
-		return true, err
+		return true, nil, err
 	}
 	var previousConversation session.AgentConversationData
 	var handoff session.HandoffSwap
@@ -511,7 +550,7 @@ func (m *Manager) commitNewAccountSwapIdentity(
 		previousConversation, err = instance.SelectAccountAutomatically(scheduled.from, scheduled.to)
 	}
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	scheduled.previousConversation = previousConversation
 	if scheduled.manual && strings.TrimSpace(scheduled.promptOverride) != "" {
@@ -519,25 +558,30 @@ func (m *Manager) commitNewAccountSwapIdentity(
 	}
 	// The old runtime is conclusively stopped. Make the new identity durable
 	// BEFORE starting it, so a crash can never relaunch on the old account while
-	// the session reports the replacement.
-	if err := m.persistSettlement(repoID, key, instance); err != nil {
-		if scheduled.manual {
-			_ = instance.RevertHandoff(handoff)
-			instance.SetPrompt(previousPrompt)
+	// the session reports the replacement. The settle closure runs the persist
+	// after the caller releases the fences, so it takes the per-repo start lock
+	// without spanning the fence <-> start-lock hierarchy (#6197 inversion).
+	settle = func() error {
+		if perr := m.persistSettlement(repoID, key, instance); perr != nil {
+			if scheduled.manual {
+				_ = instance.RevertHandoff(handoff)
+				instance.SetPrompt(previousPrompt)
+			}
+			_ = instance.RestoreAccountSelectionUnderResumeFence(
+				scheduled.previousAccount, scheduled.previousAccountAgent,
+				scheduled.previousAuto, scheduled.previousConversation)
+			if scheduled.manual && !instance.LimitReached() {
+				// Teardown already succeeded, and the prepared launch belongs to the
+				// rejected target identity. Hand the restored old identity to ordinary
+				// Lost recovery, with a settlement obligation if disk is still down.
+				_ = instance.Transition(session.ObserveLiveness(session.LiveLost))
+				perr = errors.Join(perr, m.persistSettlement(repoID, key, instance))
+			}
+			return perr
 		}
-		_ = instance.RestoreAccountSelectionUnderResumeFence(
-			scheduled.previousAccount, scheduled.previousAccountAgent,
-			scheduled.previousAuto, scheduled.previousConversation)
-		if scheduled.manual && !instance.LimitReached() {
-			// Teardown already succeeded, and the prepared launch belongs to the
-			// rejected target identity. Hand the restored old identity to ordinary
-			// Lost recovery, with a settlement obligation if disk is still down.
-			_ = instance.Transition(session.ObserveLiveness(session.LiveLost))
-			err = errors.Join(err, m.persistSettlement(repoID, key, instance))
-		}
-		return false, err
+		return nil
 	}
-	return false, nil
+	return false, settle, nil
 }
 
 // revalidateGoneAccountSwap re-plans a committed replacement whose runtime is
@@ -575,12 +619,21 @@ func accountSwapPrompt(swap *autoAccountSwap, prompt string, conversation sessio
 			"The replacement was explicitly allowed by limit_account_candidates and had no current limit observation. "+
 			"Continue the same task under the new identity.",
 		accountSwapIdentity(swap.agent, swap.from), accountSwapIdentity(swap.accountNamespace(), swap.to))
+	unverified := strings.TrimSpace(conversation.ResumeUnverified)
 	switch failure := strings.TrimSpace(conversation.CarryFailure); {
 	case conversation.Carried:
 		notice += " Your conversation was carried over to the new identity, so everything above is still yours to use."
-	case failure != "":
+	case failure != "" && unverified == "":
 		notice += fmt.Sprintf(" af tried to carry the previous conversation over, but %s, so this is a fresh conversation: "+
 			"the earlier messages are not available to you — only the working tree and its git history are.", failure)
+	case failure != "":
+		// The carry genuinely failed, but the replacement is resuming the
+		// conversation it committed — not a fresh one (#7602 review).
+		notice += fmt.Sprintf(" af tried to carry the previous conversation over, but %s.", failure)
+	}
+	if unverified != "" {
+		notice += fmt.Sprintf(" af resumed the conversation it had committed for this session, "+
+			"but could not verify that first, because %s.", unverified)
 	}
 	if strings.TrimSpace(prompt) == "" {
 		return notice + "\n\ncontinue"
@@ -590,10 +643,34 @@ func accountSwapPrompt(swap *autoAccountSwap, prompt string, conversation sessio
 
 // accountSwapTrustDismissInterval paces the guarded trust-dialog dismissal a
 // replacement Codex's conversation capture runs while it waits. The interval
-// must stay a fraction of conversationCaptureTimeout: the dialog has to be
-// answered early enough that Codex can still finish its session file inside
-// the capture window.
+// must stay a fraction of conversationCaptureTimeout and accountSwapTrustWindow:
+// the dialog has to be answered early enough that Codex can still finish its
+// session file inside the capture window.
 var accountSwapTrustDismissInterval = 200 * time.Millisecond
+
+// accountSwapTrustWindow is how long after readiness a launched Codex
+// replacement's pane is pumped for a late-painting trust dialog before the swap
+// goes on to its notice (#4393, #7140). It is the pump's own bounded
+// obligation, separate from the capture's work: a capture that cannot answer
+// still returns at once and does no store walk or attribution wait for it.
+// Zero means conversationCaptureTimeout — the window the ordinary fresh swap's
+// capture always spent pumping, since no rollout exists before its first
+// prompt.
+//
+// The window is held where the swap runs: under the session's op-lock and,
+// for automatic swaps, inline on the daemon's poll loop, which resumes limited
+// sessions one after another (ResumeLimitedSessions). N swaps in one pass
+// therefore suspend the status poll, Lost restore and handoff resume for about
+// N windows — the same class as the readiness wait each of them already
+// spends, which can run to waitForReadyTimeout (#7155).
+var accountSwapTrustWindow time.Duration
+
+func swapTrustWindow() time.Duration {
+	if accountSwapTrustWindow > 0 {
+		return accountSwapTrustWindow
+	}
+	return conversationCaptureTimeout
+}
 
 // beginLiveAccountSwapConversationCapture establishes the missing before-image
 // when recovery inherited an already-running replacement pane. Its original
@@ -641,67 +718,6 @@ func (m *Manager) prepareLiveAccountSwapConversationCapture(instance *session.In
 	return session.ConversationCaptureSnapshot{}, false
 }
 
-// captureAccountSwapConversation binds Codex discovery to the replacement
-// runtime while the limit-resume operation still owns its fence. When Codex has
-// already minted a rollout, account swaps cannot use the ordinary asynchronous
-// capture: that goroutine serializes its write through the same per-session
-// operation lock held by the caller, so the pending recovery marker could
-// otherwise be cleared and checkpointed before the conversation id became
-// durable.
-//
-// The capture window also owns the trap fixed in #4393: a fresh account home may
-// still paint its directory-trust dialog after the readiness check (#4392), the
-// status poll skips a pending-swap row, and delivery's own dismissal runs only
-// after this returns. Pump the existing guarded recognizer so the replacement
-// can reach its composer. Reaching it does not itself mint a rollout; the
-// no-rollout branch below handles that separate #4712 ordering constraint. The
-// boolean result asks the caller to capture again after delivery creates the
-// rollout and retires the pending recovery marker.
-func captureAccountSwapConversation(instance *session.Instance, snap session.ConversationCaptureSnapshot) (bool, error) {
-	token := instance.AgentRuntimeToken()
-	if token.Agent() != tmux.ProgramCodex {
-		return false, nil
-	}
-	type captureResult struct {
-		conversation session.AgentConversationData
-		err          error
-	}
-	resultCh := make(chan captureResult, 1)
-	captureTimeout := conversationCaptureTimeout // read at spawn: the loop below may abandon the worker
-	go func() {
-		conversation, err := session.CaptureAgentConversation(token.Agent(), snap, captureTimeout)
-		resultCh <- captureResult{conversation, err}
-	}()
-	var res captureResult
-	ticker := time.NewTicker(accountSwapTrustDismissInterval)
-	for done := false; !done; {
-		select {
-		case res = <-resultCh:
-			done = true
-		case <-ticker.C:
-			instance.CheckAndHandleTrustPrompt()
-		}
-	}
-	ticker.Stop()
-	if res.err != nil {
-		return false, fmt.Errorf("capture replacement Codex conversation: %w", res.err)
-	}
-	if !res.conversation.HasID() {
-		// A fresh Codex runtime does not create a rollout merely by reaching its
-		// composer. The first submitted message creates it, and this capture runs
-		// before mission delivery so a capture failure can never turn a delivered
-		// mission into an ambiguous retry. No rollout is therefore the expected
-		// fresh-conversation fallback, not a failed replacement (#4712). Tell the
-		// caller to capture again only after the first mission has landed and the
-		// pending recovery marker has been retired.
-		return true, nil
-	}
-	if !instance.RecordAccountSwapConversationForRuntime(token, res.conversation) {
-		return false, errors.New("replacement Codex runtime changed before its conversation id could be recorded")
-	}
-	return false, nil
-}
-
 // settleReplacementRuntime brings an account replacement's fresh provider
 // runtime to a usable state before its mission is sent: the shared
 // readiness/trust contract first, then — only when this attempt launched the
@@ -731,21 +747,31 @@ func (m *Manager) settleReplacementRuntime(
 	launched bool,
 	snap session.ConversationCaptureSnapshot,
 ) (bool, error) {
-	_, err := task.WaitForReadyAndSendPromptWithStatus(context.Background(), instance, "")
+	// launched is the same signal the caller passes to ParkAutomatic*AtLimit:
+	// a replacement pane that actually spawned cannot prove residue — its
+	// lookalike banner is a new wall (#6972) — while a refused respawn still
+	// reads the established pane.
+	_, err := task.WaitForReadyAndSendPromptWithStatus(context.Background(), instance, "", launched)
 	var limitErr *task.LimitReachedError
 	switch {
 	case err == nil:
 	case errors.As(err, &limitErr):
 		// The incoming identity is itself at a wall — the same classification
 		// deliverManualAccountMission applies when its send-path wait sees one.
+		// The banner anchor travels with the sighting so a parked row re-reading
+		// the unchanged banner off an unchanged pane stays the parked re-sight
+		// no-op rather than re-stamping the wall's instant (#6880); launched is
+		// the fresh-runtime bit — a wall out of a pane this attempt spawned is
+		// always a new sighting.
+		banner := session.LimitBanner{Prefix: limitErr.BannerPrefix, Count: limitErr.BannerCount}
 		var parkErr error
 		if swap.manual {
 			m.accountLimitMu.Lock()
-			parkErr = instance.ParkManualAccountSwapAtLimit(limitErr.ResetAt)
+			parkErr = instance.ParkManualAccountSwapAtLimit(limitErr.ResetAt, limitErr.Evidence, banner, launched)
 			m.accountLimitMu.Unlock()
 		} else {
 			m.accountLimitMu.Lock()
-			parkErr = instance.ParkAutomaticAccountSwapAtLimit(limitErr.ResetAt)
+			parkErr = instance.ParkAutomaticAccountSwapAtLimit(limitErr.ResetAt, limitErr.Evidence, banner, launched)
 			m.accountLimitMu.Unlock()
 		}
 		return false, errors.Join(
@@ -761,11 +787,21 @@ func (m *Manager) settleReplacementRuntime(
 	}
 	if launched {
 		captureAfterDelivery, err := captureAccountSwapConversation(instance, snap)
-		if err != nil {
+		switch {
+		case errors.Is(err, errCarriedConversationUnconfirmed):
+			// What happened and what comes next: the next attempt finds the
+			// replacement live and complete, takes the non-respawn arm, and
+			// delivers the notice without re-confirming. A durable refusal
+			// would turn a store af cannot read into a swap stuck for as long as
+			// it stays unreadable, while the runtime's follow still attributes
+			// from its open files (#7155).
+			return false, fmt.Errorf("account replacement for %q: %w; the swap retries after its backoff and then delivers the notice without re-confirming", requestedTitle, err)
+		case err != nil:
 			return false, fmt.Errorf("failed to preserve the replacement conversation for %q: %w", requestedTitle, err)
 		}
 		return captureAfterDelivery, nil
 	}
+	pumpReplacementTrustWindow(instance)
 	return false, nil
 }
 
@@ -871,18 +907,14 @@ func (m *Manager) limitedAccountsForSwap(agent string, loadEvidence accountLimit
 	m.mu.Unlock()
 	limitedSet := make(map[string]struct{})
 	now := nowFunc()
-	retained, err := loadEvidence()
+	evidence, err := loadEvidence()
 	if err != nil {
 		return nil, fmt.Errorf("load durable account-limit evidence: %w", err)
 	}
-	for _, observation := range retained {
-		if observation.Agent != agent || strings.TrimSpace(observation.Account) == "" {
-			continue
+	for _, observation := range evidence.Observations {
+		if accountLimitObservationExcludes(observation, agent, evidence.Retractions, now) {
+			limitedSet[observation.Account] = struct{}{}
 		}
-		if !observation.ResetAt.IsZero() && !now.Before(observation.ResetAt.Add(limitResumeGrace)) {
-			continue
-		}
-		limitedSet[observation.Account] = struct{}{}
 	}
 	for _, other := range instances {
 		if other == nil {
@@ -909,13 +941,9 @@ func (m *Manager) limitedAccountsForSwap(agent string, loadEvidence accountLimit
 			}
 		}
 		for _, observation := range other.AccountLimitObservations() {
-			if observation.Agent != agent || strings.TrimSpace(observation.Account) == "" {
-				continue
+			if accountLimitObservationExcludes(observation, agent, evidence.Retractions, now) {
+				limitedSet[observation.Account] = struct{}{}
 			}
-			if !observation.ResetAt.IsZero() && !now.Before(observation.ResetAt.Add(limitResumeGrace)) {
-				continue
-			}
-			limitedSet[observation.Account] = struct{}{}
 		}
 	}
 	limited := make([]string, 0, len(limitedSet))
@@ -923,4 +951,26 @@ func (m *Manager) limitedAccountsForSwap(agent string, loadEvidence accountLimit
 		limited = append(limited, account)
 	}
 	return limited, nil
+}
+
+// accountLimitObservationExcludes is the one rule every stored wall answers
+// to: it excludes account for agent when it carries a usable (non-expired)
+// wall that no retraction defeats. Retractions fold here — never into the
+// live-wall loop above, because a session parked at its wall IS current
+// evidence and a proof about another runtime cannot retire it; that session
+// keeps its own parked state while its stored observation is what a newer
+// proof may outdate (#6776 1d).
+func accountLimitObservationExcludes(observation session.AccountLimitObservationData, agent string, retractions []session.AccountLimitRetractionData, now time.Time) bool {
+	if observation.Agent != agent || strings.TrimSpace(observation.Account) == "" {
+		return false
+	}
+	if !observation.ResetAt.IsZero() && !now.Before(observation.ResetAt.Add(limitResumeGrace)) {
+		return false
+	}
+	for _, retraction := range retractions {
+		if session.AccountLimitObservationRetracted(observation, retraction) {
+			return false
+		}
+	}
+	return true
 }

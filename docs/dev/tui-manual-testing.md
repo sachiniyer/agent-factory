@@ -79,12 +79,15 @@ On a cold boot the cursor sits on the **section header** (no instance selected
 `j` moves the cursor down onto the first instance. `af_select` is robust to
 any starting position: it anchors at the top (`k` is idempotent there), then
 steps down with `j` until the target row shows `▾` **and** the tree cursor is
-actually on it.
+actually on it. It judges no key by a fixed poll (#7197). It presses `k` in
+bursts of 30 until `▾` is on the first session, then waits for each `j` to
+show. A TUI running behind its keys could otherwise skip the target, or let
+`af_select` return on a stale frame with a `j` still on its way.
 
 > **Display-selected ≠ cursor-on-row (#1174 / #1199).** The sticky `▾` is only
 > a *display* signal. A **single** auto-selected instance renders `▾` while the
 > cursor still sits on the section header — there `GetSelectedInstance()` is
-> `nil`, so `o`/`D`/attach silently no-op even though the row *looks* selected
+> `nil`, so `o`/`D`/attach no-op even though the row *looks* selected
 > (a false pass waiting to happen). `af_select` therefore also requires the
 > menu to advertise a **row-scoped verb (`D delete session`, or the legacy
 > `D kill` the driver still accepts)** — present only when a real instance is
@@ -107,7 +110,7 @@ actually on it.
 | `a` | archive | | `r` | restore |
 | `q` | quit |
 | `e` | hooks editor |
-| `Ctrl-P` | switch project | | `Ctrl-U`/`Ctrl-D` | preview scroll |
+| `Ctrl-P` | switch project | | `Ctrl-U`/`Ctrl-D` | scroll pane |
 | `Ctrl-W` | detach (full-screen) |
 
 While naming a new instance the form owns the keyboard and its keys are fixed:
@@ -179,7 +182,7 @@ compose across `docker exec` invocations.
 |----------|------|-------------------|
 | `af_reset_sandbox` | — | wipes instances/branches for a deterministic rerun (sandbox-scoped, fails closed) |
 | `af_boot` | launch `af` | `Agent Factory` frame + the session rail painted — `Sessions (` **or** the scrolled `▲ N more` the rail shows in its place (#2148) |
-| `af_new_instance <name>` | `n`,text,`Enter` | the row shows `<name> … ●` (ready) |
+| `af_new_instance <name>` | `n`,text,`Enter` | the row shows the rendered title (the name itself, or its truncated prefix + `…` when it overflows the rail's title cell, #7485) then ` ●` (ready) |
 | `af_select <name>` | `k`×,`j`× | `<name>`'s row shows `▾` |
 | `af_open_pane` | `s` | pane-focus menu (`x hide pane`) |
 | `af_hide_pane` | `x` | visible-pane set changes (pane header row) |
@@ -191,7 +194,7 @@ compose across `docker exec` invocations.
 | `af_detach [raw_seq]` | `Ctrl-W` (once) | TUI chrome back **and** the attach client is reaped (guards #1157) |
 | `af_new_tab` | `t` | tab-child count rises |
 | `af_close_tab` | `w` → wait for “Delete tab” → `y` | dialog must appear before consent; then tab-child count falls |
-| `af_open_tasks` / `af_close_tasks` | `m` / `Esc` | rounded dialog frame containing the task manager's pinned footer (or the edit form's `Edit task <id>` title) appears / gone |
+| `af_open_tasks` / `af_close_tasks` | `m` / `Esc` | rounded dialog frame containing the task manager's pinned footer (or the edit form's `Edit task <id>` title, or the `│ Tasks │` list title) appears / gone |
 | `af_click <x> <y>` / `af_click_instance <name>` | SGR mouse | injects a left click at a cell / on an instance row |
 | `af_scroll <up\|down> [x] [y]` | SGR wheel | injects a wheel event |
 | `af_set_config <toml>` + `af_relaunch` | — | rewrites `config.toml` (canonical since #1030) and reboots the TUI |
@@ -215,6 +218,8 @@ compose across `docker exec` invocations.
 `AGENT_FACTORY_AUTO_UPDATE` (driver sets to `false` to prevent mid-test
 self-updates that would timeout instance creation),
 `AF_DRIVER_TIMEOUT` (`25`s), `AF_DRIVER_POLL` (`0.25`s),
+`AF_DRIVER_KEY_SETTLE_POLLS` (`8` polls a navigation key gets to show before
+it counts as a key that changed nothing),
 `AF_DRIVER_DETACH_KEY` (`C-w`), `AF_DRIVER_BIN` (auto-resolved),
 `AF_DRIVER_HELP_SEEN` (`15`).
 
@@ -469,8 +474,10 @@ file it is set in.
 
 `scripts/tui-3386-scenario.sh` automates all of the above, with the same stand-in
 caveat as #3844's: the create is refused by the account boundary, and the refusal
-naming the account is the evidence that a value nobody typed was resolved from the
-project's config and carried across the wire.
+naming the account — plus the provenance clause the daemon appends only to a
+default it resolved itself (`this session's account was not requested — it comes
+from default_accounts…`) — is the evidence that a value nobody typed was resolved
+from the project's config by the daemon, not sent explicitly by the TUI (#6695).
 
 `enter newline` is the overlay's own hint row, used as the marker rather than
 its `Initial prompt` title: the status-bar hint underneath says `initial

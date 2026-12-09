@@ -107,7 +107,7 @@ func TestRemoveWorktreeDir_LockedWorktreeWithNewlineInPathIsNotDeleted(t *testin
 func TestWorktreeRegisteredIn_FindsNewlineBearingPath(t *testing.T) {
 	repoRoot, worktreePath := newlineWorktreeRepo(t)
 
-	registered, err := worktreeRegisteredIn(repoRoot, worktreePath)
+	registered, err := worktreeRegisteredIn(repoRoot, worktreePath, true)
 	require.NoError(t, err, "the listing is readable; the probe must not error")
 	assert.True(t, registered,
 		"git registers this worktree, so the probe must say so — answering \"not registered\" is "+
@@ -116,7 +116,7 @@ func TestWorktreeRegisteredIn_FindsNewlineBearingPath(t *testing.T) {
 	// The negative case must still work: an unregistered sibling is absent even
 	// though a newline-bearing entry is present in the same listing.
 	absent := filepath.Join(filepath.Dir(worktreePath), "never\nadded")
-	registered, err = worktreeRegisteredIn(repoRoot, absent)
+	registered, err = worktreeRegisteredIn(repoRoot, absent, true)
 	require.NoError(t, err)
 	assert.False(t, registered, "a path git does not register must not be reported as registered")
 }

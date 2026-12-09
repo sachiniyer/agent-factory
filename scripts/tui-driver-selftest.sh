@@ -98,6 +98,103 @@ _expect_tab_delete_consent() {
     )
 }
 
+# --- #6750 regression: a close helper may report "closed" only on positive ---
+# evidence the surface is gone — never on a footer fragment's absence and never
+# on a frame captured before its key took effect. The old af_close_config sent
+# one Escape and returned on the first capture lacking `esc close`; the field
+# editor's footer is `↵ save · esc cancel`, so the PRE-Escape frame already
+# satisfied the check and the helper returned while a live field still held the
+# screen. The caller's next global key then typed into it (the issue's
+# `> emacs,,,,`).
+#
+# This stub needs no TUI: the "screen" is a state machine whose frames are the
+# editor's rounded dialog at each level, and it exercises BOTH orderings that
+# defeat a negative-evidence check — late_escape, the send lands only after
+# the first capture has been read, and eaten_escape, the first Escape never
+# lands at all (how the field stayed in edit mode through four "closes").
+# shellcheck disable=SC2317
+_expect_close_config_really_closes() {
+    local AF_DRIVER_POLL=0.02
+    (
+        local variant probe actual state field swallowed globals
+        # Stub state lives in files: af_capture/af_send run inside command
+        # substitutions, where shell-variable mutations do not survive (the
+        # _expect_empty_tasks_over_empty_workspace pattern).
+        probe="$(mktemp -d)"
+        trap 'rm -rf "$probe"' EXIT
+        af_capture() {
+            case "$(cat "$probe/displayed")" in
+                field_edit) printf '%s\n' \
+'╭──────────────────────────────────────────────╮' \
+'│  Config  /sandbox/home/config.toml           │' \
+'│  › default_program   > emacs                 │' \
+'│                                              │' \
+'│  ↵ save · esc cancel                         │' \
+'╰──────────────────────────────────────────────╯' ;;
+                list) printf '%s\n' \
+'╭─────────────────────────────────────────────────╮' \
+'│  Config  /sandbox/home/config.toml              │' \
+'│  › default_program   emacs                      │' \
+'│                                                 │' \
+'│  ↑/↓ move · ↵ edit · C assistant · esc close    │' \
+'╰─────────────────────────────────────────────────╯' ;;
+                closed) printf '%s\n' \
+' Agent Factory' \
+' n new · ? help · q quit' ;;
+            esac
+            # A send's effect is only visible from the NEXT capture — this
+            # capture showed the pre-send frame, exactly the #6750 ordering.
+            cat "$probe/actual" > "$probe/displayed"
+        }
+        af_send() {
+            actual="$(cat "$probe/actual")"
+            if [ "${1:-}" = Escape ]; then
+                printf 'x\n' >> "$probe/escapes"
+                case "$actual" in
+                    field_edit)
+                        # late: every send lands; eaten: the FIRST send is
+                        # swallowed whole, later ones land — either way the
+                        # transition is visible only from the next capture.
+                        if [ "$variant" = late_escape ] || [ "$(wc -l < "$probe/escapes")" -gt 1 ]; then
+                            printf 'list' > "$probe/actual"
+                        fi ;;
+                    list) printf 'closed' > "$probe/actual" ;;
+                esac
+                return 0
+            fi
+            case "$actual" in
+                field_edit) printf '%s' "$1" >> "$probe/field" ;;
+                list) printf '%s' "$1" >> "$probe/swallowed" ;;
+                closed) printf '%s' "$1" >> "$probe/globals" ;;
+            esac
+            return 0
+        }
+        for variant in late_escape eaten_escape; do
+            printf 'field_edit' > "$probe/actual"
+            printf 'field_edit' > "$probe/displayed"
+            printf '> emacs' > "$probe/field"
+            : > "$probe/swallowed"
+            : > "$probe/globals"
+            : > "$probe/escapes"
+            af_close_config || return 1
+            # The next key a caller sends is a GLOBAL key — the `,` that
+            # reopened this editor in the issue. After a REAL close it reaches
+            # the host; under the false close it lands inside the still-live
+            # dialog — typed into the field (eaten) or swallowed by the list
+            # (late).
+            af_send ','
+            state="$(cat "$probe/actual")"; field="$(cat "$probe/field")"
+            globals="$(cat "$probe/globals")"; swallowed="$(cat "$probe/swallowed")"
+            if [ "$field" != '> emacs' ] || [ -n "$swallowed" ] || \
+               [ "$globals" != ',' ] || [ "$state" != closed ]; then
+                _af_fail "#6750(${variant}): af_close_config reported 'closed' leaving the screen at '${state}' — the next global key reached '${globals:-nothing}' (field='${field}' swallowed='${swallowed}')"
+                return 1
+            fi
+        done
+        return 0
+    )
+}
+
 # Every ERE metacharacter must stay literal in session/title assertions (#4037).
 # shellcheck disable=SC2317
 _expect_regex_escape_literal() {
@@ -223,6 +320,208 @@ _expect_resize_rejected() {
     fi
     return 0
 }
+
+# --- #7669 regression: the geometry model must always describe the LIVE ---
+# tmux window while the driver session exists. A multi-phase scenario runs
+# each phase in a fresh `docker exec` shell; before the fix every fresh
+# shell fell back to the 100x30 launch defaults even when the real `drive`
+# session sat at 80x24, so _af_rail_title_avail sized a rail the TUI was
+# not drawing and every _af_row_re helper false-timed-out on a healthy
+# screen.
+#
+# Each case runs its whole driver contact inside an inner `bash` — the
+# `docker exec` shape itself — so AF_DRIVER_*/TMUX_TMPDIR mutations stay
+# out of this file's subshells (a subshell assignment would make every
+# later read here look stale to shellcheck). A private tmux server under
+# TMUX_TMPDIR is the case's OWN, never the sandbox's.
+#
+# A fresh `docker exec` shell carries none of the driver's env knobs, so
+# each inner script must start from the driver's OWN DEFAULTS for all of
+# them — unset every env-overridable `:=` tui-driver.sh reads (the
+# AF_DRIVER_*/AGENT_FACTORY_* config block and the internal _AF_* regex
+# knobs) plus the caller's TMUX attach pointer. A partial unset was the
+# #7693 bug: a host-exported AF_DRIVER_SESSION=perf-drive survived into
+# the inner shells, so the live-window sync and af_resize queried a
+# session that does not exist on the probe server and the cases failed on
+# a fixture the host steered. Every invocation below therefore also
+# exports a bogus AF_DRIVER_SESSION=perf-drive — the pin proving a host
+# export cannot steer the fixture.
+
+# A fresh shell sourcing the driver against a live 80x24 session must model
+# 80x24 — the same display-message read af_resize verifies its resize with.
+# shellcheck disable=SC2317  # dispatched indirectly via step(); not dead code.
+_expect_geometry_syncs_from_live_window() (
+    probe="$(mktemp -d)"
+    trap 'rm -rf "$probe"' EXIT
+    cat > "$probe/inner.sh" <<'INNER'
+        export TMUX_TMPDIR="$PROBE"
+        # Start from the driver's OWN defaults for every env-overridable `:=`
+        # it reads — no host export may steer the fixture (#7693).
+        unset TMUX \
+            AF_DRIVER_SESSION AF_DRIVER_COLS AF_DRIVER_ROWS AF_DRIVER_REPO \
+            AGENT_FACTORY_HOME AGENT_FACTORY_AUTO_UPDATE \
+            AF_DRIVER_BIN AF_DRIVER_BIN_WAIT AF_DRIVER_LAUNCH_ENV \
+            AF_DRIVER_TIMEOUT AF_DRIVER_POLL AF_DRIVER_KEY_SETTLE_POLLS \
+            AF_DRIVER_DETACH_KEY AF_DRIVER_STATE_DIR \
+            AF_DRIVER_SEND_LINE_ATTEMPTS AF_DRIVER_HELP_SEEN \
+            _AF_PANE_BORDER_FS _AF_RAIL_MARKER _AF_CONFIG_HINT \
+            _AF_TASKS_RUN_HINT _AF_TASKS_TEXT_STOP_HINT _AF_TASKS_LIST_TITLE \
+            _AF_TASKS_EDIT_TITLE _AF_TASKS_FOOTER \
+            _AF_TASKS_FRAME_TOP _AF_TASKS_FRAME_BOTTOM
+        tmux new-session -d -s drive -x 80 -y 24 'sleep 300' || exit 1
+        trap 'tmux kill-server 2>/dev/null || :' EXIT
+        [ "$(tmux display-message -p -t drive '#{window_width}x#{window_height}')" = "80x24" ] || {
+            printf 'premise: the private session is not live at 80x24\n' >&2; exit 1; }
+        source "$DRIVER"
+        [ "$AF_DRIVER_COLS" = 80 ] && [ "$AF_DRIVER_ROWS" = 24 ] || {
+            printf 'a fresh shell modeled %sx%s; the live window is 80x24\n' \
+                "$AF_DRIVER_COLS" "$AF_DRIVER_ROWS" >&2; exit 1; }
+INNER
+    PROBE="$probe" DRIVER="$SELF_DIR/tui-driver.sh" \
+        AF_DRIVER_SESSION=perf-drive bash "$probe/inner.sh"
+)
+
+# With no driver session the launch defaults stand — the sync must not
+# invent a geometry from a tmux error.
+# shellcheck disable=SC2317  # dispatched indirectly via step(); not dead code.
+_expect_geometry_defaults_without_session() (
+    probe="$(mktemp -d)"
+    trap 'rm -rf "$probe"' EXIT
+    cat > "$probe/inner.sh" <<'INNER'
+        export TMUX_TMPDIR="$PROBE"   # no server on it → no driver session
+        # Start from the driver's OWN defaults for every env-overridable `:=`
+        # it reads — no host export may steer the fixture (#7693).
+        unset TMUX \
+            AF_DRIVER_SESSION AF_DRIVER_COLS AF_DRIVER_ROWS AF_DRIVER_REPO \
+            AGENT_FACTORY_HOME AGENT_FACTORY_AUTO_UPDATE \
+            AF_DRIVER_BIN AF_DRIVER_BIN_WAIT AF_DRIVER_LAUNCH_ENV \
+            AF_DRIVER_TIMEOUT AF_DRIVER_POLL AF_DRIVER_KEY_SETTLE_POLLS \
+            AF_DRIVER_DETACH_KEY AF_DRIVER_STATE_DIR \
+            AF_DRIVER_SEND_LINE_ATTEMPTS AF_DRIVER_HELP_SEEN \
+            _AF_PANE_BORDER_FS _AF_RAIL_MARKER _AF_CONFIG_HINT \
+            _AF_TASKS_RUN_HINT _AF_TASKS_TEXT_STOP_HINT _AF_TASKS_LIST_TITLE \
+            _AF_TASKS_EDIT_TITLE _AF_TASKS_FOOTER \
+            _AF_TASKS_FRAME_TOP _AF_TASKS_FRAME_BOTTOM
+        source "$DRIVER"
+        [ "$AF_DRIVER_COLS" = 100 ] && [ "$AF_DRIVER_ROWS" = 30 ] || {
+            printf 'no live session must keep the 100x30 defaults, modeled %sx%s\n' \
+                "$AF_DRIVER_COLS" "$AF_DRIVER_ROWS" >&2; exit 1; }
+INNER
+    PROBE="$probe" DRIVER="$SELF_DIR/tui-driver.sh" \
+        AF_DRIVER_SESSION=perf-drive bash "$probe/inner.sh"
+)
+
+# A size an earlier shell's af_resize left behind is the live size the next
+# `docker exec` must model — the exact failure from #7669. The nested
+# `bash -c` inherits no unexported AF_DRIVER_* — it IS the later shell.
+# shellcheck disable=SC2317  # dispatched indirectly via step(); not dead code.
+_expect_geometry_follows_resize_across_shells() (
+    probe="$(mktemp -d)"
+    trap 'rm -rf "$probe"' EXIT
+    cat > "$probe/inner.sh" <<'INNER'
+        export TMUX_TMPDIR="$PROBE"
+        # Start from the driver's OWN defaults for every env-overridable `:=`
+        # it reads — no host export may steer the fixture (#7693).
+        unset TMUX \
+            AF_DRIVER_SESSION AF_DRIVER_COLS AF_DRIVER_ROWS AF_DRIVER_REPO \
+            AGENT_FACTORY_HOME AGENT_FACTORY_AUTO_UPDATE \
+            AF_DRIVER_BIN AF_DRIVER_BIN_WAIT AF_DRIVER_LAUNCH_ENV \
+            AF_DRIVER_TIMEOUT AF_DRIVER_POLL AF_DRIVER_KEY_SETTLE_POLLS \
+            AF_DRIVER_DETACH_KEY AF_DRIVER_STATE_DIR \
+            AF_DRIVER_SEND_LINE_ATTEMPTS AF_DRIVER_HELP_SEEN \
+            _AF_PANE_BORDER_FS _AF_RAIL_MARKER _AF_CONFIG_HINT \
+            _AF_TASKS_RUN_HINT _AF_TASKS_TEXT_STOP_HINT _AF_TASKS_LIST_TITLE \
+            _AF_TASKS_EDIT_TITLE _AF_TASKS_FOOTER \
+            _AF_TASKS_FRAME_TOP _AF_TASKS_FRAME_BOTTOM
+        tmux new-session -d -s drive -x 80 -y 24 'sleep 300' || exit 1
+        trap 'tmux kill-server 2>/dev/null || :' EXIT
+        source "$DRIVER" || exit 1
+        af_resize 60 15 || exit 1
+        bash -c 'source "$1"; [ "$AF_DRIVER_COLS" = 60 ] && [ "$AF_DRIVER_ROWS" = 15 ]' _ "$DRIVER" || {
+            printf 'a later shell did not model the resized 60x15 window\n' >&2; exit 1; }
+INNER
+    PROBE="$probe" DRIVER="$SELF_DIR/tui-driver.sh" \
+        AF_DRIVER_SESSION=perf-drive bash "$probe/inner.sh"
+)
+
+# An export-time pin is the caller's geometry choice — it survives the
+# live-window sync as BOTH the model and the launch size (record-demo.sh's
+# export → source → af_boot shape). The stub tmux inside logs every call,
+# display-message reports whatever size new-session/resize-window last
+# recorded, and capture-pane prints af_boot's three gate markers.
+# shellcheck disable=SC2317  # dispatched indirectly via step(); not dead code.
+_expect_geometry_launch_pin_wins_boot() (
+    probe="$(mktemp -d)"
+    trap 'rm -rf "$probe"' EXIT
+    printf '80x24\n' > "$probe/size"          # the live window a fresh shell sees
+    # The stub af binary stands in for AF_DRIVER_BIN — af_boot's -x check is
+    # all it must satisfy (the stub tmux swallows the launch line). A file the
+    # case owns is host-agnostic: /bin/true is Linux-only (absent on macOS,
+    # the #7671 break), and a missing path also burned af_boot's whole build
+    # grace — AF_DRIVER_BIN_WAIT bounds that to seconds.
+    printf '#!/bin/sh\nexit 0\n' > "$probe/af-stub"
+    chmod 755 "$probe/af-stub"
+    cat > "$probe/inner.sh" <<'INNER'
+        # Start from the driver's OWN defaults for every env-overridable `:=`
+        # it reads — no host export may steer the fixture (#7693).
+        unset TMUX \
+            AF_DRIVER_SESSION AF_DRIVER_COLS AF_DRIVER_ROWS AF_DRIVER_REPO \
+            AGENT_FACTORY_HOME AGENT_FACTORY_AUTO_UPDATE \
+            AF_DRIVER_BIN AF_DRIVER_BIN_WAIT AF_DRIVER_LAUNCH_ENV \
+            AF_DRIVER_TIMEOUT AF_DRIVER_POLL AF_DRIVER_KEY_SETTLE_POLLS \
+            AF_DRIVER_DETACH_KEY AF_DRIVER_STATE_DIR \
+            AF_DRIVER_SEND_LINE_ATTEMPTS AF_DRIVER_HELP_SEEN \
+            _AF_PANE_BORDER_FS _AF_RAIL_MARKER _AF_CONFIG_HINT \
+            _AF_TASKS_RUN_HINT _AF_TASKS_TEXT_STOP_HINT _AF_TASKS_LIST_TITLE \
+            _AF_TASKS_EDIT_TITLE _AF_TASKS_FOOTER \
+            _AF_TASKS_FRAME_TOP _AF_TASKS_FRAME_BOTTOM
+        # This case's declared inputs, set inside the shell that sources the
+        # driver — the COLS/ROWS pin exactly the way record-demo.sh exports
+        # it, the rest keeping af_boot's state and stub inside $PROBE.
+        export AF_DRIVER_COLS=120 AF_DRIVER_ROWS=40
+        AGENT_FACTORY_HOME="$PROBE/home"
+        AF_DRIVER_STATE_DIR="$PROBE/state"
+        AF_DRIVER_BIN="$PROBE/af-stub"
+        AF_DRIVER_BIN_WAIT=5
+        tmux() {
+            printf '%s\n' "$*" >> "$PROBE/tmux.log"
+            local c="" r=""
+            case " $* " in
+                *" new-session "*|*" resize-window "*)
+                    while [ $# -gt 0 ]; do
+                        case "$1" in
+                            -x) c="$2"; shift 2 ;;
+                            -y) r="$2"; shift 2 ;;
+                            *) shift ;;
+                        esac
+                    done
+                    [ -n "$c" ] && [ -n "$r" ] && printf '%sx%s\n' "$c" "$r" > "$PROBE/size" ;;
+                *" display-message "*) cat "$PROBE/size" ;;
+                *" capture-pane "*) printf ' Agent Factory\n Sessions (0)\n n new · ? help · q quit\n' ;;
+                *" load-buffer "*) cat >/dev/null ;;
+            esac
+            return 0
+        }
+        source "$DRIVER"
+        # The pin is the caller's explicit size — the sync must not touch it.
+        [ "$AF_DRIVER_COLS" = 120 ] && [ "$AF_DRIVER_ROWS" = 40 ] || {
+            printf 'live sync rewrote the pin: model %sx%s, want 120x40\n' \
+                "$AF_DRIVER_COLS" "$AF_DRIVER_ROWS" >&2; exit 1; }
+        af_boot || exit 1
+        [ "$AF_DRIVER_COLS" = 120 ] && [ "$AF_DRIVER_ROWS" = 40 ] || {
+            printf 'post-boot model %sx%s, want 120x40\n' \
+                "$AF_DRIVER_COLS" "$AF_DRIVER_ROWS" >&2; exit 1; }
+INNER
+    if ! PROBE="$probe" DRIVER="$SELF_DIR/tui-driver.sh" \
+        AF_DRIVER_SESSION=perf-drive bash "$probe/inner.sh"; then
+        cat "$probe/tmux.log" >&2 2>/dev/null || true
+        return 1
+    fi
+    grep -q 'new-session -d -s drive -x 120 -y 40' "$probe/tmux.log" || {
+        _af_fail 'af_boot did not launch at the exported 120x40 pin'; return 1; }
+    grep -q 'resize-window -t drive -x 120 -y 40' "$probe/tmux.log" || {
+        _af_fail 'af_boot did not pin the live window to 120x40'; return 1; }
+)
 
 # _expect_wrapped_send_no_timeout — regression proof for #1287. At a narrow
 # width the echoed command wraps inside the framed pane; af_send_to_pane must
@@ -374,8 +673,12 @@ _expect_multipane_hide() {
     fi
 
     # Single-pane case: the last pane leaves, focus returns to the tree.
+    # af_hide_pane returns on the first frame whose pane header row changed,
+    # and the status bar is the last row a repaint reaches, so wait for the
+    # menu rather than judging that one frame (#7197). If focus never comes
+    # back to the tree this still fails, at the timeout.
     af_hide_pane || return 1
-    af_assert_screen 'n new' 'focus back on the tree after the last pane is hidden' || return 1
+    af_wait_for 'n new' 10 'focus back on the tree after the last pane is hidden' || return 1
 }
 
 # _expect_hide_pane_rejects_tree_focus — the NEGATIVE check for af_hide_pane
@@ -445,7 +748,10 @@ _expect_af_select_ignores_pane_verb() (
     af_send() { :; }
     sleep() { :; }
     af_capture() {
-        printf ' ▾ target      │ D %s                                  │\n' "$verb"
+        # The rail row draws the real geometry — ' ▾  ', the 16-cell title
+        # cell, the ' ● ' affix — then a pane box beside it whose own text
+        # impersonates the status-bar menu.
+        printf ' ▾  target           ● │ D %s                                │\n' "$verb"
         printf '               │ n new · D %s · ? help · q quit         │\n' "$verb"
         printf '%s\n' '               │ x hide pane                            │' \
             '               └────────────────────────────────────────┘' \
@@ -482,6 +788,196 @@ _expect_af_select_already_selected() (
         return 1
     fi
 )
+
+# _af_select_behind_tui <model> <start> <target> [count] [window] [busy] —
+# drive af_select against a stubbed TUI that falls behind its keys, then let
+# the TUI catch up and report where the cursor finally rests. The rail holds
+# <count> single-tab sessions (default 3: alpha, beta and alphax, as in the
+# live run; otherwise s1..s<count>). The cursor starts on session index
+# <start>, or on the Sessions header: folded when <start> is -1, open with no
+# session expanded when it is -2. -3 puts it on the first session's own row
+# with that session folded (h on its tab): k cannot climb, and j moves on to
+# the next session. <window> > 0 shows only that many rail rows,
+# scrolled around the cursor the way ui/sidebar_render.go's scrollToSelection
+# does, with its `▲ N more` and `▼ N more` rows. <busy> 1 puts an in-flight row
+# above the first session: no arrow, and not a stop for the cursor.
+# File-backed state, because af_capture runs in a command substitution. The
+# ways of falling behind, all from #7197:
+#   late  every frame shows the keys sent before the PREVIOUS capture, so the
+#         frame one poll after a key predates that key;
+#   later the same, two captures behind;
+#   batch the TUI acts on nothing for two captures, then on every queued key
+#         at once before the third.
+# Prints the session the cursor rests on once every key has landed, and fails
+# when af_select itself fails.
+# shellcheck disable=SC2317  # af_capture/af_send/sleep are called by af_select.
+_af_select_behind_tui() (
+    local model="$1" target="$3" count="${4:-3}" window="${5:-0}" busy="${6:-0}" dir i
+    local -a sessions=(alpha beta alphax)
+    if [ "$count" -ne 3 ]; then
+        sessions=()
+        for ((i = 1; i <= count; i++)); do sessions+=("s$i"); done
+    fi
+    dir="$(mktemp -d "${TMPDIR:-/tmp}/af-7197.XXXXXX")" || exit 1
+    trap 'rm -rf "$dir"' EXIT
+    : > "$dir/keys"
+    printf '%s\n' "$2" > "$dir/cursor"
+    printf '0\n' > "$dir/acted"
+    printf '0\n' > "$dir/mark"
+    printf '0\n' > "$dir/mark2"
+    printf '0\n' > "$dir/captures"
+    printf '0\n' > "$dir/offset"
+    # _act <through> — the TUI acts on every queued key up to <through>. From
+    # either header k does nothing and j opens the first session; from the
+    # folded first session (-3) k does nothing and j moves to the second.
+    _act() {
+        local cursor acted key
+        read -r cursor < "$dir/cursor"
+        read -r acted < "$dir/acted"
+        if [ "$1" -gt "$acted" ]; then
+            while read -r key; do
+                case "$key" in
+                    k) [ "$cursor" -gt 0 ] && cursor=$((cursor - 1)) ;;
+                    j)
+                        if [ "$cursor" -eq -3 ]; then
+                            cursor=1
+                        elif [ "$cursor" -lt 0 ]; then
+                            cursor=0
+                        elif [ "$cursor" -lt $((${#sessions[@]} - 1)) ]; then
+                            cursor=$((cursor + 1))
+                        fi
+                        ;;
+                esac
+            done < <(sed -n "$((acted + 1)),$1p" "$dir/keys")
+            printf '%s\n' "$cursor" > "$dir/cursor"
+            printf '%s\n' "$1" > "$dir/acted"
+        fi
+    }
+    af_ensure_nav() { :; }
+    af_focus_tree() { return 0; }
+    sleep() { :; }
+    af_send() { printf '%s\n' "$1" >> "$dir/keys"; }
+    af_capture() {
+        local sent mark mark2 captures cursor offset anchor last idx
+        local -a rail=()
+        sent="$(wc -l < "$dir/keys")"
+        read -r mark < "$dir/mark"
+        read -r mark2 < "$dir/mark2"
+        read -r captures < "$dir/captures"
+        captures=$((captures + 1))
+        printf '%s\n' "$captures" > "$dir/captures"
+        case "$model" in
+            late) _act "$mark"; printf '%s\n' "$sent" > "$dir/mark" ;;
+            later)
+                _act "$mark2"
+                printf '%s\n' "$mark" > "$dir/mark2"
+                printf '%s\n' "$sent" > "$dir/mark"
+                ;;
+            batch) [ $((captures % 3)) -eq 0 ] && _act "$sent" ;;
+        esac
+        read -r cursor < "$dir/cursor"
+        printf '%s\n' ' Agent Factory           │'
+        if [ "$cursor" -eq -1 ]; then
+            printf ' ▶ Sessions (%d)          │\n' "${#sessions[@]}"
+            printf '%s\n' ' n new · ? help · q quit'
+            return
+        fi
+        rail+=("$(printf ' ▼ Sessions (%d)          │' "${#sessions[@]}")")
+        [ "$busy" -eq 1 ] && rail+=('     busy-session    ⟳  │')
+        anchor=0
+        for i in "${!sessions[@]}"; do
+            if [ "$i" -eq "$cursor" ]; then
+                anchor=${#rail[@]}
+                # Session rows draw the rail's real geometry — the ' <arrow>  '
+                # prefix, the 16-cell title cell, then the ' ● ' status
+                # affix — so the driver's complete-cell row match sees the
+                # same bytes the live rail emits.
+                rail+=("$(printf '  ▾  %-16s ●  │' "${sessions[$i]}")" '    └ 1 Agent            │')
+            else
+                rail+=("$(printf '  ▸  %-16s ●  │' "${sessions[$i]}")")
+            fi
+        done
+        read -r offset < "$dir/offset"
+        last=$((${#rail[@]} - 1))
+        if [ "$window" -gt 0 ]; then
+            # Scroll up to the cursor's session row, down until its tab row
+            # shows, then back up over any slack at the bottom.
+            [ "$anchor" -lt "$offset" ] && offset=$anchor
+            [ "$cursor" -ge 0 ] && while [ $((anchor + 1)) -ge $((offset + window)) ]; do offset=$((offset + 1)); done
+            while [ "$offset" -gt 0 ] && [ $((${#rail[@]} - offset + 1)) -le "$window" ]; do offset=$((offset - 1)); done
+            last=$((offset + window - 1))
+            [ "$last" -ge "${#rail[@]}" ] && last=$((${#rail[@]} - 1))
+        fi
+        printf '%s\n' "$offset" > "$dir/offset"
+        [ "$offset" -gt 0 ] && printf ' ▲ %d more              │\n' "$offset"
+        for ((idx = offset; idx <= last; idx++)); do printf '%s\n' "${rail[$idx]}"; done
+        [ "$last" -lt $((${#rail[@]} - 1)) ] && printf ' ▼ %d more              │\n' $((${#rail[@]} - 1 - last))
+        if [ "$cursor" -ge 0 ] || [ "$cursor" -eq -3 ]; then
+            printf '%s\n' ' n new · D delete session · t new tab · ? help · q quit'
+        else
+            printf '%s\n' ' n new · ? help · q quit'
+        fi
+    }
+    af_select "$target" >/dev/null 2>&1 || exit 1
+    _act "$(wc -l < "$dir/keys")"
+    local cursor
+    read -r cursor < "$dir/cursor"
+    if [ "$cursor" -lt 0 ]; then
+        printf '%s\n' '(the Sessions header)'
+    else
+        printf '%s\n' "${sessions[$cursor]}"
+    fi
+)
+
+# _expect_af_select_survives_a_lagging_tui — regression proof for #7197.
+# af_select used to judge every key one fixed poll after sending it. Against a
+# TUI that falls behind, that either skips the target or accepts a frame from
+# before a `j` that then moves the cursor on. The first case is the "could not
+# select" failure of the first two sightings. The second fits the third: its
+# last frame shows a pane on alphax still open after the #1822 step hid the two
+# it opened, holding the output of the steps that typed into "beta's" pane. The
+# only af_select before that pane opened was the reselect of beta after the
+# #7060 create.
+#
+# The other cases pin the anchor's review findings (#7198): the first VISIBLE
+# row of a rail scrolled past its top is not the first session; k cannot climb
+# off a section header, folded or not, or off a folded first session; one
+# burst of 30 k presses cannot climb more than 30 stops; and an in-flight row
+# hidden above the first session leaves `▲ 2 more` at the real top.
+# shellcheck disable=SC2317  # dispatched indirectly via step(); not dead code.
+_expect_af_select_survives_a_lagging_tui() {
+    local model start target got case
+    local -a cases=()
+    for start in 0 1 2; do
+        for target in alpha beta alphax; do cases+=("late later batch|$start $target 3 0 0"); done
+    done
+    # A rail windowed to the expanded session's two rows; the cursor on the
+    # folded and the open Sessions header, and on a folded first session; a
+    # windowed scan that scrolls; rails
+    # longer than one burst of 30 k presses can climb; and a windowed rail with
+    # an in-flight row above the first session. The long and in-flight rails
+    # are slow enough to stub that fewer lag models cover them.
+    cases+=("late later batch|2 alpha 3 2 0" "late later batch|2 beta 3 2 0"
+        "late later batch|0 alphax 3 2 0" "late later batch|-1 alpha 3 0 0"
+        "late later batch|-1 beta 3 0 0" "late later batch|-2 alpha 3 0 0"
+        "late later batch|-2 beta 3 0 0" "late later batch|-3 beta 3 0 0"
+        "late later batch|-3 alphax 3 0 0" "late|0 s8 10 4 0" "late|31 s1 32 0 0"
+        "late|33 s3 34 8 0" "late later|5 s1 8 4 1" "late|5 s3 8 4 1")
+    for case in "${cases[@]}"; do
+        for model in ${case%%|*}; do
+            # shellcheck disable=SC2086  # each case is five words by design
+            set -- ${case#*|}
+            if ! got="$(_af_select_behind_tui "$model" "$1" "$2" "$3" "$4" "$5")"; then
+                _af_fail "af_select '$2' from session $1 of $3 (window $4, busy row $5) against a '$model' TUI reported failure"
+                return 1
+            fi
+            if [ "$got" != "$2" ]; then
+                _af_fail "af_select '$2' from session $1 of $3 (window $4, busy row $5) against a '$model' TUI returned while keys were still queued; the cursor settled on '$got'"
+                return 1
+            fi
+        done
+    done
+}
 
 # _expect_af_select_boundary — regression proof for #1759. af_select must
 # evaluate its ready condition AFTER the final downward `j`, not only before it.
@@ -525,7 +1021,8 @@ _expect_af_select_boundary() {
 # a `j` counter flips the target to display-selected-with-pane-menu at the loop
 # midpoint, and af_focus_tree restores the tree footer. The old af_select never
 # saw 'D delete session' and failed; the fixed one detects the pane menu, re-focuses the
-# tree, and finalizes.
+# tree, and finalizes. Until then the cursor rests on the session above the
+# target, which is where af_select's k anchor leaves it in a real rail (#7197).
 # shellcheck disable=SC2317  # dispatched indirectly via step(); not dead code.
 _expect_af_select_open_pane() {
     (
@@ -544,11 +1041,11 @@ _expect_af_select_open_pane() {
         }
         af_capture() {
             if [ "$_AF_OPENPANE_JCOUNT" -lt 5 ]; then
-                printf '%s\n' ' ▸ target' 'n new · ? help · q quit'
+                printf '%s\n' ' ▾ above' ' ▸ target' 'n new · D delete session · ? help · q quit'
             elif [ "$_AF_OPENPANE_FOCUS" = pane ]; then
-                printf '%s\n' ' ▾ target' '← prev pane · → next pane · s open pane · x hide pane · ? help · q quit'
+                printf '%s\n' ' ▸ above' ' ▾ target' '← prev pane · → next pane · s open pane · x hide pane · ? help · q quit'
             else
-                printf '%s\n' ' ▾ target' 'n new · D delete session · ? help · q quit'
+                printf '%s\n' ' ▸ above' ' ▾ target' 'n new · D delete session · ? help · q quit'
             fi
         }
         af_select target
@@ -942,6 +1439,424 @@ SCREEN
     )
 }
 
+# _af_cli_tab_slot <session> <tab-name> — print the 1-9 jump number of the
+# session's tab named <tab-name>, read from the daemon rather than from the rail.
+# `af sessions get` lists `.tabs` in tab-bar order (slot 0 is the agent tab; see
+# `af sessions tab-reorder --index`), and the tree's jump numbers are that same
+# order counted from 1 (ui/tree/labels.go TabLabels feeds both).
+#
+# The rail cannot be the source. At a short height it folds the selected
+# session's later tabs into "▼ N more", and how many it folds depends on how many
+# session rows earlier steps left behind. #7064 left one more session, so the
+# #7061 step's tab row was never drawn and its wait for the row timed out on
+# master. A step that reads its number here does not depend on any of that.
+#
+# It polls for up to 15s, in case `sessions get` lists the new tab later than
+# `tab-create` returns. It stops early only on exactly one match.
+# shellcheck disable=SC2317  # called from the #7037 and #7061 steps.
+_af_cli_tab_slot() {
+    local session="$1" tab="$2" bin slots count deadline
+    bin="$(_af_resolve_bin)"
+    deadline=$(( $(_af_now) + 15 ))
+    while :; do
+        slots="$(AGENT_FACTORY_HOME="$AGENT_FACTORY_HOME" "$bin" sessions get "$session" --repo "$AF_DRIVER_REPO" 2>/dev/null \
+            | jq -r --arg t "$tab" '[.tabs[].name] | to_entries[] | select(.value == $t) | .key + 1')" || true
+        count="$(printf '%s' "$slots" | grep -c . || true)"
+        [ "$count" -eq 1 ] && break
+        if [ "$(_af_now)" -ge "$deadline" ]; then
+            _af_fail "expected exactly one tab named '$tab' in '$session' from af sessions get, found $count"
+            return 1
+        fi
+        sleep "$AF_DRIVER_POLL"
+    done
+    if [ "$slots" -gt 9 ]; then
+        _af_fail "tab '$tab' is slot $slots in '$session'; the 1-9 number keys cannot reach it"
+        return 1
+    fi
+    printf '%s\n' "$slots"
+}
+
+# _af_jump_preview <slot> <tab-name> — with the tree focused, press <slot>'s
+# number key until the screen shows <tab-name>'s transient preview header
+# (`<session> · <tab> · preview`).
+#
+# The tab was created through the CLI, so the first press can reach the TUI
+# before the TUI has the tab: the jump is checked against the TUI's own tab list
+# (app/handle_tabs.go handleTabJump) and does nothing until the tab is in it. So
+# the key is pressed again every 2s. A repeat is harmless: it names the same
+# target, which only refreshes the preview, as the 100ms preview tick does. The
+# header names the tab, so a slot that pointed at any other tab fails here
+# instead of passing. The 25s budget covers both waits it replaces: 15s for the
+# tab row and 10s for the preview.
+# shellcheck disable=SC2317  # called from the #7037 and #7061 steps.
+_af_jump_preview() {
+    local slot="$1" header_re deadline next=0
+    header_re="$(_af_regex_escape "$2").*· preview"
+    deadline=$(( $(_af_now) + 25 ))
+    while :; do
+        if [ "$(_af_now)" -ge "$next" ]; then
+            af_send "$slot"
+            next=$(( $(_af_now) + 2 ))
+        fi
+        sleep "$AF_DRIVER_POLL"
+        if af_capture | grep -qE -- "$header_re"; then
+            return 0
+        fi
+        if [ "$(_af_now)" -ge "$deadline" ]; then
+            _af_fail "number key $slot did not preview the '$2' tab within 25s"
+            af_capture >&2
+            return 1
+        fi
+    done
+}
+
+# _expect_altscreen_commit_renders — the LIVE half of #7037. A committed pane is a
+# viewer: it keeps the tab's real size and crops it into its box (#4480). On the
+# alternate screen a full-screen program parks its cursor wherever it likes —
+# `watch` leaves it in the bottom-right corner, below three rows of content — and a
+# crop anchored on that cursor showed only blank rows, so the pane stayed empty
+# until something resized the tab.
+#
+# The program here enters the alternate screen, draws one marker row at the top,
+# parks the cursor in the bottom-right corner and then idles. It never draws
+# again, so the pane can show the marker only if binding the pane does — there is
+# no later repaint to wait for. The tab is created through the CLI, which spawns it
+# at tmux's default 80x24, and the TUI is shrunk first so the pane box is shorter
+# than that: the crop is in play, as it was in the play-test that found this.
+#
+# The flow is the reported one: tree-focused number key → transient preview,
+# then `S` commits it as a pane alongside. The preview is capture-backed and
+# rendered the marker before the fix too, so it is asserted as the control. The
+# commit's assertion settles past the live attachment's bind before it looks,
+# because the new pane can show a capture for a moment before the live grid
+# replaces it; the marker must then hold, not merely flash.
+# shellcheck disable=SC2317  # dispatched indirectly via step(); not dead code.
+_expect_altscreen_commit_renders() {
+    local saved_cols="$AF_DRIVER_COLS" saved_rows="$AF_DRIVER_ROWS"
+    local marker='AF_ALT_7037_TOP' bin script n header deadline rc=0
+    bin="$(_af_resolve_bin)"
+    mkdir -p "$AF_DRIVER_STATE_DIR" || return 1
+    script="$AF_DRIVER_STATE_DIR/altscreen-idle.sh"
+    # The marker lives only in the script, never in the tab's command line, so
+    # nothing but the program's own screen can put it on the TUI.
+    cat >"$script" <<'EOF' || return 1
+#!/bin/sh
+printf '\033[?1049h\033[2J\033[1;1HAF_ALT_7037_TOP idle alternate screen\033[999;999H'
+exec sleep 100000
+EOF
+    if ! AGENT_FACTORY_HOME="$AGENT_FACTORY_HOME" "$bin" sessions tab-create cycle \
+        --repo "$AF_DRIVER_REPO" --command "sh '$script'" --name altscreen >/dev/null; then
+        _af_fail "af sessions tab-create could not add the alternate-screen tab"
+        return 1
+    fi
+
+    af_resize "$saved_cols" 20 || return 1
+    af_select cycle || rc=1
+    if [ "$rc" -eq 0 ]; then
+        # From the daemon, not the rail: the rail may fold this row (see above).
+        n="$(_af_cli_tab_slot cycle altscreen)" || rc=1
+    fi
+    if [ "$rc" -eq 0 ]; then
+        af_focus_tree || rc=1
+    fi
+    if [ "$rc" -eq 0 ]; then
+        _af_jump_preview "$n" altscreen || rc=1
+    fi
+    if [ "$rc" -eq 0 ]; then
+        af_wait_for "$marker" 10 'control: the capture-backed preview renders the program' || rc=1
+    fi
+    if [ "$rc" -eq 0 ]; then
+        af_send S
+        deadline=$(( $(_af_now) + AF_DRIVER_TIMEOUT ))
+        while :; do
+            header="$(_af_pane_header_row)"
+            if printf '%s\n' "$header" | grep -qE -- 'altscreen' \
+                && ! printf '%s\n' "$header" | grep -qE -- 'preview'; then
+                break
+            fi
+            if [ "$(_af_now)" -ge "$deadline" ]; then
+                _af_fail "S did not commit the preview (pane headers: '$header')"
+                rc=1
+                break
+            fi
+            sleep "$AF_DRIVER_POLL"
+        done
+    fi
+    if [ "$rc" -eq 0 ]; then
+        sleep 3   # past the live attachment's bind: see the comment above
+        af_wait_for "$marker" 10 'the committed pane renders the alternate screen (#7037)' || rc=1
+    fi
+    if [ "$rc" -eq 0 ]; then
+        deadline=$(( $(_af_now) + 2 ))
+        while [ "$(_af_now)" -lt "$deadline" ]; do
+            if ! af_capture | grep -qE -- "$marker"; then
+                _af_fail 'the committed pane showed the alternate screen, then went blank (#7037)'
+                af_capture >&2
+                rc=1
+                break
+            fi
+            sleep "$AF_DRIVER_POLL"
+        done
+    fi
+    if [ "$rc" -eq 0 ]; then
+        printf '\n=== committed alternate-screen pane: %sx20 ===\n' "$saved_cols"
+        af_capture
+    fi
+
+    af_resize "$saved_cols" "$saved_rows" || return 1
+    return "$rc"
+}
+
+# _af_expect_dead_pane_holds <rows> — at a TUI height of <rows>, the open pane on
+# the finished one-shot tab must show the program's output AND tmux's "Pane is
+# dead" marker, and keep showing both: binding the pane is the only repaint a
+# dead tab will ever get, so nothing later can fill in a blank (#7061).
+# shellcheck disable=SC2317  # called from _expect_dead_tab_pane_renders.
+_af_expect_dead_pane_holds() {
+    local rows="$1" out_marker='AF_DEAD_7061_OUT' dead_marker='Pane is dead' deadline
+    af_wait_for "$out_marker" 10 "the dead tab's pane shows its output at ${AF_DRIVER_COLS}x${rows} (#7061)" || return 1
+    af_wait_for "$dead_marker" 10 "the dead tab's pane shows the 'Pane is dead' marker at ${AF_DRIVER_COLS}x${rows} (#7061)" || return 1
+    deadline=$(( $(_af_now) + 2 ))
+    while [ "$(_af_now)" -lt "$deadline" ]; do
+        if ! af_capture | grep -qE -- "$out_marker" || ! af_capture | grep -qE -- "$dead_marker"; then
+            _af_fail "the dead tab's pane showed its output and marker at ${AF_DRIVER_COLS}x${rows}, then lost them (#7061)"
+            af_capture >&2
+            return 1
+        fi
+        sleep "$AF_DRIVER_POLL"
+    done
+    printf '\n=== pane on a finished one-shot tab: %sx%s ===\n' "$AF_DRIVER_COLS" "$rows"
+    af_capture
+}
+
+# _expect_dead_tab_pane_renders — #7061. A one-shot process tab whose command
+# already exited when its pane is FIRST opened must show the command's last
+# output and tmux's "Pane is dead" marker at once, with no scrolling or
+# interaction. #5592 covered a tab that dies while it is being watched; the
+# play-test found the pane blank when the tab died before anyone watched it.
+#
+# The command prints one line and exits, far under a screenful: tmux then pushes
+# that line into history when it draws the marker (scroll up one row, draw on the
+# last), so the output and the marker are a full pane height apart. The tab is
+# created through the CLI, which spawns it at tmux's default 80x24, and the step
+# waits until the daemon records the exit before the TUI looks at it. The flow
+# is the reported one: tree-focused number key → transient preview, then `s`
+# opens the tab as a pane. It is checked with the pane box shorter than the tab
+# (the crop is in play), taller than it, and at the play-test's 80x24.
+# shellcheck disable=SC2317  # dispatched indirectly via step(); not dead code.
+_expect_dead_tab_pane_renders() {
+    local saved_cols="$AF_DRIVER_COLS" saved_rows="$AF_DRIVER_ROWS"
+    local bin script n header deadline rc=0
+    bin="$(_af_resolve_bin)"
+    mkdir -p "$AF_DRIVER_STATE_DIR" || return 1
+    script="$AF_DRIVER_STATE_DIR/oneshot.sh"
+    # The output marker lives only in the script, never in the tab's command
+    # line, so nothing but the program's own output can put it on the TUI.
+    cat >"$script" <<'EOF' || return 1
+#!/bin/sh
+printf 'AF_DEAD_7061_OUT one-shot finished\n'
+EOF
+    if ! AGENT_FACTORY_HOME="$AGENT_FACTORY_HOME" "$bin" sessions tab-create cycle \
+        --repo "$AF_DRIVER_REPO" --command "sh '$script'" --name oneshot >/dev/null; then
+        _af_fail "af sessions tab-create could not add the one-shot tab"
+        return 1
+    fi
+    # Dead before the TUI ever binds a pane to it: the daemon has seen the exit.
+    deadline=$(( $(_af_now) + 15 ))
+    until AGENT_FACTORY_HOME="$AGENT_FACTORY_HOME" "$bin" sessions get cycle --repo "$AF_DRIVER_REPO" 2>/dev/null \
+        | jq -e '.tabs[] | select(.name == "oneshot") | .exit.status_known == true' >/dev/null 2>&1; do
+        if [ "$(_af_now)" -ge "$deadline" ]; then
+            _af_fail 'the one-shot tab never reported a known exit status'
+            return 1
+        fi
+        sleep "$AF_DRIVER_POLL"
+    done
+
+    af_resize "$saved_cols" 20 || return 1
+    af_select cycle || rc=1
+    if [ "$rc" -eq 0 ]; then
+        # From the daemon, not the rail: this is the row #7064's extra session
+        # folded into "▼ 2 more" at this height (see _af_cli_tab_slot).
+        n="$(_af_cli_tab_slot cycle oneshot)" || rc=1
+    fi
+    if [ "$rc" -eq 0 ]; then
+        af_focus_tree || rc=1
+    fi
+    if [ "$rc" -eq 0 ]; then
+        _af_jump_preview "$n" oneshot || rc=1
+    fi
+    if [ "$rc" -eq 0 ]; then
+        af_send s
+        deadline=$(( $(_af_now) + AF_DRIVER_TIMEOUT ))
+        while :; do
+            header="$(_af_pane_header_row)"
+            if printf '%s\n' "$header" | grep -qE -- 'oneshot' \
+                && ! printf '%s\n' "$header" | grep -qE -- 'preview'; then
+                break
+            fi
+            if [ "$(_af_now)" -ge "$deadline" ]; then
+                _af_fail "s did not open the one-shot tab as a pane (pane headers: '$header')"
+                rc=1
+                break
+            fi
+            sleep "$AF_DRIVER_POLL"
+        done
+    fi
+    if [ "$rc" -eq 0 ]; then
+        sleep 3   # past the live attachment's bind, as in the #7037 step
+        _af_expect_dead_pane_holds 20 || rc=1
+    fi
+    if [ "$rc" -eq 0 ]; then
+        # A pane box taller than the tab's 24 rows: no crop at all.
+        af_resize "$saved_cols" 40 || rc=1
+    fi
+    if [ "$rc" -eq 0 ]; then
+        _af_expect_dead_pane_holds 40 || rc=1
+    fi
+    if [ "$rc" -eq 0 ]; then
+        # The play-test's own geometry: an 80x24 TUI.
+        af_resize 80 24 || rc=1
+    fi
+    if [ "$rc" -eq 0 ]; then
+        _af_expect_dead_pane_holds 24 || rc=1
+    fi
+
+    af_resize "$saved_cols" "$saved_rows" || return 1
+    return "$rc"
+}
+
+# _expect_dead_shell_tab_renders — #7944. A shell tab is the #7061 case with the
+# respawn half cut away: its session ends for good when the shell exits, and
+# before this fix nothing anywhere said so — the tree row kept " · open", the
+# pane header had no marker, `sessions get` reported exit: null, and Enter put
+# the pane in interactive mode where keystrokes silently vanished into the dead
+# PTY. The flow is the reported one: open the tab as a pane, enter interactive
+# mode, and type `exit` at the bash prompt — then every surface must read dead
+# and Enter must refuse with the hint naming the w/t affordance.
+# shellcheck disable=SC2317  # dispatched indirectly via step(); not dead code.
+_expect_dead_shell_tab_renders() {
+    local saved_cols="$AF_DRIVER_COLS" saved_rows="$AF_DRIVER_ROWS"
+    local bin n header deadline rc=0
+    bin="$(_af_resolve_bin)"
+    if ! AGENT_FACTORY_HOME="$AGENT_FACTORY_HOME" "$bin" sessions tab-create cycle \
+        --repo "$AF_DRIVER_REPO" --kind shell >/dev/null; then
+        _af_fail "af sessions tab-create could not add the shell tab"
+        return 1
+    fi
+
+    af_resize "$saved_cols" 20 || return 1
+    af_select cycle || rc=1
+    if [ "$rc" -eq 0 ]; then
+        n="$(_af_cli_tab_slot cycle shell)" || rc=1
+    fi
+    if [ "$rc" -eq 0 ]; then
+        af_focus_tree || rc=1
+    fi
+    if [ "$rc" -eq 0 ]; then
+        # The pane header shows the tab's DISPLAY label — "Terminal" for the
+        # canonical "shell" name the CLI roster reports.
+        _af_jump_preview "$n" Terminal || rc=1
+    fi
+    if [ "$rc" -eq 0 ]; then
+        af_send s
+        deadline=$(( $(_af_now) + AF_DRIVER_TIMEOUT ))
+        while :; do
+            header="$(_af_pane_header_row)"
+            if printf '%s\n' "$header" | grep -qE -- 'shell|Terminal' \
+                && ! printf '%s\n' "$header" | grep -qE -- 'preview'; then
+                break
+            fi
+            if [ "$(_af_now)" -ge "$deadline" ]; then
+                _af_fail "s did not open the shell tab as a pane (pane headers: '$header')"
+                rc=1
+                break
+            fi
+            sleep "$AF_DRIVER_POLL"
+        done
+    fi
+    if [ "$rc" -eq 0 ]; then
+        af_enter_interactive || rc=1
+    fi
+    if [ "$rc" -eq 0 ]; then
+        # The reported repro is Ctrl-D; `exit` is the same death one keystroke
+        # earlier and needs no eof-binding assumption.
+        af_send_to_pane exit || rc=1
+    fi
+    if [ "$rc" -eq 0 ]; then
+        # The daemon stamps the exit on its next probe pass (async — a
+        # shell's session is gone outright, so the evidence is a
+        # strict-probe-proven absence, and `exit` carries no status). Select the
+        # dead tab by name — the step created exactly the "shell" tab, and a
+        # positional select would silently pass on the wrong row.
+        deadline=$(( $(_af_now) + 15 ))
+        until AGENT_FACTORY_HOME="$AGENT_FACTORY_HOME" "$bin" sessions get cycle --repo "$AF_DRIVER_REPO" 2>/dev/null \
+            | jq -e '.tabs[] | select(.name == "shell") | .exit != null' >/dev/null 2>&1; do
+            if [ "$(_af_now)" -ge "$deadline" ]; then
+                _af_fail 'the dead shell tab never reported a stamped exit'
+                rc=1
+                break
+            fi
+            sleep "$AF_DRIVER_POLL"
+        done
+    fi
+    if [ "$rc" -eq 0 ]; then
+        # Nav mode must come back on its own: a pane whose PTY is gone cannot
+        # stay interactive. Grow the TUI so the dead tab's row is unfolded —
+        # at 20 rows cycle's tabs collapse into "▼ N more" — then the tree
+        # row and the header both read dead.
+        af_resize "$saved_cols" 40 || rc=1
+        deadline=$(( $(_af_now) + AF_DRIVER_TIMEOUT ))
+        while [ "$rc" -eq 0 ]; do
+            # The tree ROW is what must read dead — anchor on the ├/└
+            # connector so the pane header's own "Terminal · dead" can't
+            # satisfy the first half. The label may render truncated
+            # ("Termin… · dead"), so match the name loosely.
+            if af_capture | grep -qE -- '[├└].*Termin.*· dead' \
+                && _af_pane_header_row | grep -qE -- '· dead'; then
+                break
+            fi
+            if [ "$(_af_now)" -ge "$deadline" ]; then
+                _af_fail "the dead shell tab never read dead in the tree row and pane header"
+                af_capture >&2
+                rc=1
+                break
+            fi
+            sleep "$AF_DRIVER_POLL"
+        done
+    fi
+    if [ "$rc" -eq 0 ]; then
+        # Enter must refuse with the hint that names the existing respawn
+        # affordance — no interactive mode swallowing keystrokes into a dead
+        # PTY. The invariant drops interactive mode a poll or two after the
+        # stamp lands, so Enter is retried: while the mode still holds the
+        # key forwards harmlessly into the dead pane; once nav is back the
+        # guard fires the hint.
+        deadline=$(( $(_af_now) + AF_DRIVER_TIMEOUT ))
+        local next_enter=0
+        while :; do
+            if [ "$(_af_now)" -ge "$next_enter" ]; then
+                af_send Enter
+                next_enter=$(( $(_af_now) + 3 ))
+            fi
+            # The guard's own hint, verbatim — "is dead" alone would match
+            # tmux's "Pane is dead" banner wherever it renders.
+            if af_capture | grep -qE -- 'press w to close it, then t for a new one'; then
+                break
+            fi
+            if [ "$(_af_now)" -ge "$deadline" ]; then
+                _af_fail "Enter on the dead shell tab never refused with the respawn hint"
+                af_capture >&2
+                rc=1
+                break
+            fi
+            sleep "$AF_DRIVER_POLL"
+        done
+    fi
+
+    af_resize "$saved_cols" "$saved_rows" || return 1
+    return "$rc"
+}
+
 # _expect_scrolled_rail_relaunch — the LIVE half of #2148. At 80x24, seed
 # enough sessions for the current row density and select the last: the rail scrolls,
 # the header is gone, and the boot gate has to read the frame as booted anyway.
@@ -1020,6 +1935,7 @@ SELFTEST_BASE_ROWS="$AF_DRIVER_ROWS"
 # Start from a clean slate so the run is deterministic even in a reused
 # container (scoped to the sandbox; fails closed on a non-sandbox home).
 step "tab deletion requires confirmation (#4017/#4054)" _expect_tab_delete_consent
+step "config close returns only on proof the editor is gone (#6750)" _expect_close_config_really_closes
 step "literal plus (#4037)" _expect_regex_escape_literal 'a+b' 'ab'
 step "literal dot (#4037)" _expect_regex_escape_literal 'x.y' 'xay'
 step "literal brackets (#4037)" _expect_regex_escape_literal '[tag]' 't'
@@ -1037,8 +1953,14 @@ step "task frame accepts earlier rail corners on both edges" _expect_tasks_frame
 step "task frame beside a foreign same-row box retains its own geometry" _expect_tasks_frame_beside_foreign_box
 
 step "af_select leaves an already actionable selection in place (#4056)" _expect_af_select_already_selected
+step "af_select settles on its target when the TUI lags its keys (#7197)" _expect_af_select_survives_a_lagging_tui
 step "af_select rejects delete-session text in a pane (#4055 review)" _expect_af_select_ignores_pane_verb "delete session"
 step "af_select rejects legacy kill text in a pane (#4055 review)" _expect_af_select_ignores_pane_verb "kill"
+
+step "a fresh shell models the live window, not the launch defaults (#7669)" _expect_geometry_syncs_from_live_window
+step "no live session keeps the 100x30 launch defaults (#7669)" _expect_geometry_defaults_without_session
+step "a later shell models the size af_resize left (#7669)"  _expect_geometry_follows_resize_across_shells
+step "an export-time pin still chooses the launch size (#7669)" _expect_geometry_launch_pin_wins_boot
 
 step "reset sandbox to a clean state"                       af_reset_sandbox
 step "seed a non-codex default before daemon boot"           _seed_config_editor_start_value
@@ -1080,6 +2002,92 @@ step "select alpha"                                         af_select alpha
 step "assert alpha is selected"                             af_expect_selected alpha
 step "select beta"                                          af_select beta
 step "assert beta is selected"                              af_expect_selected beta
+
+# --- #7060 regression: the naming row keeps the selection through a taken title ---
+# Type a prefix of an existing session's title, the exact title, then a free
+# suffix, and submit. The exact match used to auto-expand the EXISTING alpha as
+# if it were the selection; its tab row shifted the rail under the cursor, which
+# committed the row above the naming row (▾ beta) and never came back, so the
+# finished create landed unselected. While the form is open no session row may
+# carry ▾; once the create is ready, the new session must.
+#
+# _af_wait_draft <title> <min-lines> waits for the frame that renders the draft:
+# the naming row prints the bare title, so an exact match of an existing title
+# shows on two rail lines. A drift commits in that same frame (the rail
+# re-derives its rows when it paints), so the refute below reads it.
+# shellcheck disable=SC2317  # dispatched indirectly via step(); not dead code.
+_af_wait_draft() {
+    local re n deadline screen
+    re="(^|[[:space:]])$(_af_regex_escape "$1")([[:space:]]|\$)"
+    n="$2"
+    deadline=$(( $(_af_now) + AF_DRIVER_TIMEOUT ))
+    while :; do
+        screen="$(af_capture)"
+        if [ "$(printf '%s\n' "$screen" | grep -cE -- "$re")" -ge "$n" ]; then
+            return 0
+        fi
+        if [ "$(_af_now)" -ge "$deadline" ]; then
+            _af_log "TIMEOUT waiting for the naming draft '$1' on $n line(s)"
+            printf '%s\n' "$screen" >&2
+            return 1
+        fi
+        sleep "$AF_DRIVER_POLL"
+    done
+}
+# shellcheck disable=SC2317  # dispatched indirectly via step(); not dead code.
+_expect_naming_row_keeps_selection() {
+    local drifted='▾[[:space:]]+(alpha|beta)([[:space:]]|$)'
+    af_ensure_nav
+    af_focus_tree || return 1
+    af_send n
+    af_wait_for 'submit name' "$AF_DRIVER_TIMEOUT" 'name prompt' || return 1
+    af_send_literal alph
+    _af_wait_draft alph 1 || return 1
+    af_refute_screen "$drifted" 'prefix draft: no session row took the selection' || return 1
+    af_send_literal a
+    _af_wait_draft alpha 2 || return 1
+    af_refute_screen "$drifted" 'exact-title draft: no session row took the selection' || return 1
+    af_send_literal x
+    _af_wait_draft alphax 1 || return 1
+    af_refute_screen "$drifted" 'suffix draft: the selection came back to the form' || return 1
+    af_send Enter
+    af_wait_for 'alphax.*●' "$AF_DRIVER_TIMEOUT" "instance 'alphax' ready" || return 1
+    af_expect_selected alphax || return 1
+    af_refute_screen "$drifted" 'the create landed on the new session, not a neighbour'
+}
+step "naming row keeps the selection through a taken title (#7060)" _expect_naming_row_keeps_selection
+# Later steps act on beta's tab; put the selection back where they expect it.
+step "reselect beta after the #7060 create"                 af_select beta
+step "assert beta is selected again"                        af_expect_selected beta
+
+# --- #7551 regression: a verb sent with no settle after selection lands ---
+# af_select returns once the screen shows the landed selection — but the
+# TUI's own queue can still be settling behind it, and a snapshot reconcile
+# landing in that window used to drop the verb or point it at a neighbour.
+# The gesture is the assertion: send the verb the moment af_select returns,
+# then read the confirmation — it must name the row the scan landed on, never
+# nothing and never another session. All three dialogs are cancelled with `n`
+# so no session is torn down.
+# shellcheck disable=SC2317  # dispatched indirectly via step(); not dead code.
+_expect_verb_after_select_names_row() {
+    local verb="$1" target="$2" confirm_re="$3"
+    af_select "$target" || return 1
+    af_send "$verb"
+    af_wait_for "$confirm_re" 10 "'$verb' confirmation on $target" || return 1
+    af_send n
+    af_wait_gone "$confirm_re" 10 "'$verb' confirmation on $target cancelled" || return 1
+}
+step "create instance 'hello-task'"                         af_new_instance hello-task
+# The repro is a SCAN onto hello-task: anchor on alpha first so af_select
+# walks several rows, then fire D the instant it returns.
+step "anchor on alpha before the hello-task scan"           af_select alpha
+step "verb D right after a j/k scan names the landed row (#7551)" \
+    _expect_verb_after_select_names_row D hello-task 'Delete session "hello-task"'
+step "verb a right after selecting alpha names it (#7551)" \
+    _expect_verb_after_select_names_row a alpha 'Archive session "alpha"'
+step "verb a right after selecting beta names it (#7551)" \
+    _expect_verb_after_select_names_row a beta 'Archive session "beta"'
+step "reselect beta after the #7551 rows"                   af_select beta
 
 # --- #1759 regression: af_select must check AFTER the final scan step ---
 # A row that only becomes actionable on the loop's boundary `j` used to be
@@ -1194,7 +2202,7 @@ _expect_task_overlay_marker_context() {
 
     # No title row here on purpose: the edit title is a marker of its own, and
     # this fixture must prove the OUTER footer survives the nested box.
-    nested_edit=$'╭────────────────────────────────────────────╮\n│  Prompt: ╭────────╮                        │\n│          │ inner  │                        │\n│          ╰────────╯                        │\n│  tab×2 → r/x/D · esc list                  │\n╰────────────────────────────────────────────╯'
+    nested_edit=$'╭────────────────────────────────────────────╮\n│  Prompt: ╭────────╮                        │\n│          │ inner  │                        │\n│          ╰────────╯                        │\n│  tab next · esc list                       │\n╰────────────────────────────────────────────╯'
     if ! printf '%s\n' "$nested_edit" | _af_tasks_overlay_visible; then
         _af_fail 'a task prompt containing a rounded box displaced the outer frame marker'
         return 1
@@ -1224,7 +2232,7 @@ _expect_task_overlay_marker_context() {
         return 1
     fi
 
-    scrolled_edit=$'╭────────────────────────────────────────────────────╮\n│  ↑ more                                            │\n│  Name: focused                                     │\n│  tab → r run now · x toggle · D delete · esc list  │\n╰────────────────────────────────────────────────────╯'
+    scrolled_edit=$'╭────────────────────────────────────────────────────╮\n│  ↑ more                                            │\n│  Name: focused                                     │\n│  type to edit · tab next · esc list                │\n╰────────────────────────────────────────────────────╯'
     if ! printf '%s\n' "$scrolled_edit" | _af_tasks_overlay_visible; then
         _af_fail 'a windowed edit dialog without its title did not satisfy the pinned-footer marker'
         return 1
@@ -1232,13 +2240,13 @@ _expect_task_overlay_marker_context() {
 }
 
 # --- #5538 (landed by #5549): the editor's action row is contextual and tiered ---
-# A focused text field names the verbs only as the destination of the tab steps,
-# and the row compacts as the overlay narrows: "tab → r run now · x toggle · …"
-# at 80x10 but "tab → r/x/D · esc list" at the 40x10 floor. Neither compact tier
-# says "x toggle", the fragment the recognizer used to key on, so the live 40x10
-# step timed out on master (CI run 40566933350) while every stub fixture above
-# still passed: they all carried footers the renderer no longer prints. The
-# fixtures below pin every rung of the ladder in ui/task_pane_edit.go, no TUI.
+# The row compacts as the overlay narrows, and a compact tier need not say
+# "x toggle", the fragment the recognizer used to key on: the live 40x10 step
+# once timed out on master (CI run 40566933350) while every stub fixture above
+# still passed, because they all carried footers the renderer no longer printed.
+# Since #6400 a focused text field lists no verb at all, only
+# "type to edit · tab next · esc list" and its shorter rungs. The fixtures below
+# pin every rung of the ladder in ui/task_pane_edit.go, no TUI.
 
 # _task_dialog_frame <inner-width> <row>... — a rounded dialog the way the tasks
 # overlay paints one: a blank padding row above and below, two-cell gutters, and
@@ -1271,11 +2279,12 @@ _task_dialog_frame() {
 
 # shellcheck disable=SC2317  # dispatched indirectly via step(); not dead code.
 _expect_task_editor_footer_ladder() {
-    local frame prefix rung footer
+    local frame footer
 
-    # The 40x10 floor exactly as CI captured it from the failing run: the editor
-    # opens on the Name text field, so the pinned row is the compact tab path.
-    frame=$'╭──────────────────────────────────────╮\n│                                      │\n│  Edit task 3a6e4e3b                  │\n│                                      │\n│  Essentials                          │\n│  Name:    > selftest-task         …  │\n│    ↓ more                            │\n│  tab → r/x/D · esc list              │\n│                                      │\n╰──────────────────────────────────────╯'
+    # The 40x10 floor as CI captured it in that run, with the pinned row in its
+    # #6400 wording: the editor opens on the Name text field, so the row names
+    # only typing, tab and esc's destination.
+    frame=$'╭──────────────────────────────────────╮\n│                                      │\n│  Edit task 3a6e4e3b                  │\n│                                      │\n│  Essentials                          │\n│  Name:    > selftest-task         …  │\n│    ↓ more                            │\n│  type to edit · tab next · esc list  │\n│                                      │\n╰──────────────────────────────────────╯'
     if ! printf '%s\n' "$frame" | _af_tasks_overlay_visible; then
         _af_fail 'the compact task editor at the 40x10 floor was not recognized (#5549)'
         return 1
@@ -1283,33 +2292,26 @@ _expect_task_editor_footer_ladder() {
 
     # Footer path alone: no title row, as when the form scrolls it away at 80x10,
     # so only the pinned action row identifies the dialog. Every rung of
-    # renderEditMode's ladder — the tab-path rungs under each tab count the
-    # renderer can print, then the rungs a selector or button stop shows.
-    for prefix in 'tab → ' 'tab×2 → ' 'tab×3 → '; do
-        for rung in \
-            'r run now · x toggle · D delete · esc list' \
-            'r run · x toggle · D del · esc list' \
-            'r/x/D · esc list' \
-            'x toggle · D delete · esc list' \
-            'x toggle · D del · esc list' \
-            'x/D · esc list'; do
-            footer="${prefix}${rung}"
-            frame="$(_task_dialog_frame 56 'Name:    > selftest-task' "$footer")"
-            if ! printf '%s\n' "$frame" | _af_tasks_overlay_visible; then
-                _af_fail "the task editor footer '${footer}' was not recognized"
-                printf '%s\n' "$frame" >&2
-                return 1
-            fi
-        done
+    # renderEditMode's ladder: the rungs a text stop shows, then the rungs a
+    # selector or button stop shows.
+    for footer in \
+        'type to edit · tab next · esc list' \
+        'tab next · esc list' \
+        'esc list'; do
+        frame="$(_task_dialog_frame 56 'Name:    > selftest-task' "$footer")"
+        if ! printf '%s\n' "$frame" | _af_tasks_overlay_visible; then
+            _af_fail "the task editor footer '${footer}' was not recognized"
+            printf '%s\n' "$frame" >&2
+            return 1
+        fi
     done
     for footer in \
-        'esc list' \
-        'r run now · x toggle · D delete · esc list' \
-        'r run · x toggle · D del · esc list' \
-        'r run · x toggle · D del · esc' \
-        'x toggle · D delete · esc list' \
-        'x toggle · D del · esc list' \
-        'x toggle · D del · esc'; do
+        'r run now · [✓] x toggle · D delete · esc list' \
+        'r run · [✓] x toggle · D del · esc list' \
+        'r run · [✗] x toggle · D del · esc' \
+        '[✓] x toggle · D delete · esc list' \
+        '[✓] x toggle · D del · esc list' \
+        '[✗] x toggle · D del · esc'; do
         frame="$(_task_dialog_frame 56 'Trigger: ▸ cron' "$footer")"
         if ! printf '%s\n' "$frame" | _af_tasks_overlay_visible; then
             _af_fail "the task editor footer '${footer}' was not recognized"
@@ -1329,12 +2331,12 @@ _expect_task_editor_footer_ladder() {
     # The anchors must not leak. `esc list` is evidence only on a complete
     # rounded dialog's own row, at a word boundary...
     local square_pane outside_frame decoy
-    square_pane=$'┌──────────────────────────────┐\n│ tab → r/x/D · esc list       │\n└──────────────────────────────┘'
+    square_pane=$'┌──────────────────────────────┐\n│ tab next · esc list          │\n└──────────────────────────────┘'
     if printf '%s\n' "$square_pane" | _af_tasks_overlay_visible; then
         _af_fail 'esc list inside a square-cornered pane satisfied the task-overlay marker'
         return 1
     fi
-    outside_frame=$'╭───────╮\n│ agent │ tab → r/x/D · esc list │\n╰───────╯'
+    outside_frame=$'╭───────╮\n│ agent │ tab next · esc list │\n╰───────╯'
     if printf '%s\n' "$outside_frame" | _af_tasks_overlay_visible; then
         _af_fail 'esc list outside the candidate frame satisfied the task-overlay marker'
         return 1
@@ -1400,9 +2402,24 @@ _expect_task_run_action() {
     screen="$(af_capture)"
     if _af_tasks_list_visible <<<"$screen"; then
         af_send '?'
+    elif ! grep -qE -- "$_AF_TASKS_RUN_HINT" <<<"$screen"; then
+        # The editor opens on Name, a text field, whose footer lists no verb
+        # (#6400). The run action shows from the Trigger selector, one Tab on.
+        af_send Tab
     fi
     af_wait_for "$_AF_TASKS_RUN_HINT" "$AF_DRIVER_TIMEOUT" 'task-overlay run action' || return 1
     af_assert_screen "$_AF_TASKS_RUN_HINT" 'task-overlay run action'
+}
+
+# #6400: the editor opens on Name, and a text field's footer lists no verb key,
+# because r, x and D type into it there. The play-test pressed the "r run now"
+# that the Name footer used to show and renamed the task. Wait for the
+# text-stop footer first, so the refute reads the painted editor rather than a
+# frame from before it opened.
+# shellcheck disable=SC2317  # dispatched indirectly via step(); not dead code.
+_expect_task_editor_name_footer_has_no_verb() {
+    af_wait_for "$_AF_TASKS_TEXT_STOP_HINT" "$AF_DRIVER_TIMEOUT" 'task editor text-stop footer' || return 1
+    af_refute_screen "$_AF_TASKS_RUN_HINT" 'a run verb on the Name field footer (#6400)'
 }
 
 # shellcheck disable=SC2317  # dispatched indirectly via step(); not dead code.
@@ -1554,8 +2571,17 @@ _expect_config_editor_rejects() {
         printf 'a REJECTED value reached config.toml\n'
         return 1
     }
+    # #6750: this close must be REAL, not merely "esc close absent" — the
+    # rejected field edit is still in edit mode, so the close needs the
+    # abandon-then-dismiss sequence. Prove the surface is actually gone — no
+    # modal frame — then prove the next GLOBAL key reaches the host: `,`
+    # reopens the editor instead of typing into a still-open field (the
+    # issue's `> emacs,,,,`).
     af_close_config || return 1
-    af_close_config 2>/dev/null || true
+    af_assert_no_overlay 'after af_close_config on the rejected edit (#6750)' || return 1
+    af_open_config || return 1
+    af_close_config || return 1
+    af_assert_no_overlay 'after the final config close (#6750)' || return 1
     return 0
 }
 
@@ -1674,6 +2700,8 @@ step "reveal and assert the task run action"                _expect_task_run_act
 step "close the tasks overlay"                              af_close_tasks
 step "reopen tasks list"                                    _open_tasks_list_for_selftest
 step "open the selected task editor"                        af_send Enter
+step "Name footer offers no verb that would type into it (#6400)" _expect_task_editor_name_footer_has_no_verb
+step "tab to the Trigger selector, where the verbs fire"    af_send Tab
 step "task editor run action recognized (#1757)"             af_wait_for "$_AF_TASKS_RUN_HINT" 10
 step "assert the task editor shows the run action"          af_assert_screen "$_AF_TASKS_RUN_HINT" 'task-overlay run action'
 step "close the explicitly opened task editor"              af_close_tasks
@@ -1776,9 +2804,167 @@ step "cycle: open the active tab as a pane"                 af_open_pane
 step "cycle: pane number-jumps land and STAY (#1885)"       _expect_cycle_jumps_land
 step "cycle: confirmed w deletes the VIEWED tab, not the tree's (#1884)" _expect_cycle_w_closes_viewed
 
+# --- #7037: a committed pane on an alternate-screen tab renders the tab's screen ---
+# Runs on the 'cycle' instance the steps above leave with a pane open: the
+# transient preview it commits needs an owner pane.
+step "a committed pane on an idle alternate-screen tab renders it (#7037)" _expect_altscreen_commit_renders
+
+# --- #7061: a pane first opened on an already-finished one-shot tab shows its end ---
+# Same 'cycle' instance; the previewing pane it opens from is the one above.
+step "a pane opened on a finished one-shot tab shows its output and the dead marker (#7061)" _expect_dead_tab_pane_renders
+step "a dead shell tab reads dead everywhere and Enter refuses with the respawn hint (#7944)" _expect_dead_shell_tab_renders
+
+# --- #7485 regression: the rail ellipsizes a title past its cell ---
+# The rail gives a title avail = clamp(⌊cols·25%⌋,22,36) − 9 cells and draws
+# `prefix…` past it, so a literal-name match times out on any descriptive
+# name. At the default 100x30 the title cell is 16 cells, so
+# 'a-very-long-session-name' (24 cells) draws 'a-very-long-ses…' — the same
+# `a-very-long-…` row the issue hit. Create must see its ●, select must land
+# on its row, and expect-selected must see its ▾. (The title cap is 32 cells
+# — handle_input.go — so the name has to stay under it or the form clips.)
+# shellcheck disable=SC2317  # dispatched indirectly via step(); not dead code.
+_expect_truncated_title_roundtrip() {
+    local name='a-very-long-session-name'
+    af_new_instance "$name" || return 1
+    # The premise, pinned — vacuous if the row ever renders in full.
+    af_assert_screen 'a-very-long-ses…[[:space:]]*●' \
+        'the rail truncated the 24-cell title' || return 1
+    af_select "$name" || return 1
+    af_expect_selected "$name" || return 1
+}
+
+# 'collision-alpha-x' and 'collision-alpha-y' both draw 'collision-alpha…':
+# the helpers must refuse loudly and name the collision, never pick one. The
+# second collider goes in through the raw TUI path — af_new_instance's own
+# refusal to create into an ambiguous fixture is asserted separately.
+# shellcheck disable=SC2317  # dispatched indirectly via step(); not dead code.
+_expect_ambiguous_truncated_titles() {
+    local a='collision-alpha-x' b='collision-alpha-y' out deadline
+    af_new_instance "$a" || return 1
+    af_ensure_nav
+    af_focus_tree || return 1
+    af_send n
+    af_wait_for 'submit name' "$AF_DRIVER_TIMEOUT" 'name prompt' || return 1
+    af_wait_gone '[Ss]ession [Nn]ame:' 1 'old name prompt label' || return 1
+    af_send_literal "$b"
+    af_send Enter
+    # Wait until BOTH colliding rows are drawn: a bare 'collision-alpha…'
+    # wait matches a's row and cannot tell when b's has materialized.
+    deadline=$(( $(_af_now) + AF_DRIVER_TIMEOUT ))
+    while [ "$(af_capture | grep -cE '[▾▸][[:space:]]+collision-alpha…')" -lt 2 ]; do
+        [ "$(_af_now)" -lt "$deadline" ] || {
+            _af_fail "collider '${b}' never drew a second 'collision-alpha…' row"
+            return 1
+        }
+        sleep "$AF_DRIVER_POLL"
+    done
+
+    if out="$(af_new_instance 'collision-alpha-z' 2>&1)"; then
+        _af_fail 'af_new_instance created into a rendered-title collision'
+        return 1
+    fi
+    printf '%s\n' "$out" | grep -qF "$a" || {
+        _af_fail "af_new_instance's refusal must name collider '$a': $out"
+        return 1
+    }
+    printf '%s\n' "$out" | grep -qF "$b" || {
+        _af_fail "af_new_instance's refusal must name collider '$b': $out"
+        return 1
+    }
+    if out="$(af_select "$a" 2>&1)"; then
+        _af_fail 'af_select silently picked one of two identical rendered rows'
+        return 1
+    fi
+    printf '%s\n' "$out" | grep -qF "$b" || {
+        _af_fail "af_select's refusal must name collider '$b': $out"
+        return 1
+    }
+    if af_expect_selected "$a" >/dev/null 2>&1; then
+        _af_fail 'af_expect_selected silently accepted one of two identical rendered rows'
+        return 1
+    fi
+    return 0
+}
+
+# --- #7506 regression: the complete title cell, not a whitespace prefix ---
+# 'foo' beside 'foo bar': the old boundary `title([[:space:]]|$)` counted the
+# 'foo bar' row as a rendering of 'foo', so creating/selecting 'foo' refused
+# as ambiguous. The cell is complete only when the title's bytes are followed
+# by its OWN padding and the status affix — the cells ' bar' occupies are
+# neither. Both names must create, select, and assert-selected cleanly.
+# shellcheck disable=SC2317  # dispatched indirectly via step(); not dead code.
+_expect_space_prefixed_names() {
+    af_new_instance 'foo bar' || return 1
+    af_new_instance 'foo' || return 1
+    af_select 'foo' || return 1
+    af_expect_selected 'foo' || return 1
+    af_select 'foo bar' || return 1
+    af_expect_selected 'foo bar' || return 1
+}
+
+# 'ééééééééx' beside 'ééééééééy': 17 UTF-8 bytes but only 9 display cells —
+# both fit the 16-cell budget and render whole and DISTINCTLY. The byte-wise
+# measure refused them as unmeasurable, then the prefix fallback called them
+# a collision. Measured in cells they are neither. A wide-char name past the
+# budget exercises the same cell math through the ellipsis path.
+# shellcheck disable=SC2317  # dispatched indirectly via step(); not dead code.
+_expect_display_cell_names() {
+    af_new_instance 'ééééééééx' || return 1
+    af_new_instance 'ééééééééy' || return 1
+    af_select 'ééééééééx' || return 1
+    af_expect_selected 'ééééééééx' || return 1
+    af_select 'ééééééééy' || return 1
+    af_expect_selected 'ééééééééy' || return 1
+    af_new_instance 'のテストですのテストです' || return 1
+    af_select 'のテストですのテストです' || return 1
+    af_expect_selected 'のテストですのテストです' || return 1
+    # A name whose cells the sandbox measure cannot score must be refused,
+    # naming the name — never guessed at.
+    local out
+    if out="$(af_new_instance 'x👨‍👩‍👧y' 2>&1)"; then
+        _af_fail 'af_new_instance created a session it cannot measure'
+        return 1
+    fi
+    printf '%s\n' "$out" | grep -qF 'x👨‍👩‍👧y' || {
+        _af_fail "the unmeasurable-name refusal must name the name: $out"
+        return 1
+    }
+}
+
+# _expect_relaunch_expands_restored_session — #7552 real-TUI repro: the
+# session the cursor is restored to on relaunch must come back expanded —
+# the same expansion a live selection produces — with its tab rows visible,
+# while every other row stays collapsed (persisting every row's fold is out
+# of scope under the feature freeze). Runs late: it relaunches the TUI.
+# shellcheck disable=SC2317  # dispatched indirectly via step(); not dead code.
+_expect_relaunch_expands_restored_session() {
+    af_new_instance relaunch-me || return 1
+    af_new_tab || return 1
+    af_select 'relaunch-me' || return 1
+    af_wait_for '▾  relaunch-me' "$AF_DRIVER_TIMEOUT" \
+        'premise: the live selection is expanded before the quit' || return 1
+    # The tab row carries the `· open` pane badge, which pushes the label past
+    # the rail width (renders `└ 2 › Termin… · open`); the connector `└ 2 ›`
+    # is the truncation-proof part of the row.
+    af_wait_for '└ 2 ›' "$AF_DRIVER_TIMEOUT" \
+        'premise: its tab rows render before the quit' || return 1
+    af_relaunch || return 1
+    af_wait_for '▾  relaunch-me' "$AF_DRIVER_TIMEOUT" \
+        'the restored session comes back expanded (#7552)' || return 1
+    af_wait_for '└ 2 ›' "$AF_DRIVER_TIMEOUT" \
+        'the restored session keeps its tab rows visible (#7552)' || return 1
+    af_wait_for '▸  alpha' "$AF_DRIVER_TIMEOUT" \
+        'every other session stays collapsed — no fold state persists (#7552)' || return 1
+}
+
 # --- #2148 live: relaunch at 80x24 with enough sessions to scroll the rail.
 # Runs last because it adds sessions and relaunches the TUI.
 step "literal a+b creates, reaches ready, and is selectable" _expect_literal_instance_title
+step "a rail-truncated name drives create, select and assert (#7485)" _expect_truncated_title_roundtrip
+step "a shared truncated prefix fails loudly, never picks (#7485)" _expect_ambiguous_truncated_titles
+step "a whitespace prefix is not the title cell; foo beside foo bar (#7506)" _expect_space_prefixed_names
+step "names measured in display cells, unmeasurable refused loudly (#7506)" _expect_display_cell_names
+step "the relaunched session under the cursor comes back expanded (#7552)" _expect_relaunch_expands_restored_session
 step "relaunch boots with the rail scrolled past the header (#2148)" _expect_scrolled_rail_relaunch
 
 printf '\n=== SELF-TEST PASSED — %d/%d steps green ===\n' "$PASS" "$PASS"

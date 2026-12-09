@@ -6,8 +6,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -152,10 +154,9 @@ func TestTmuxProvedSessionAbsentCorroboratesWithTheSessionListing(t *testing.T) 
 // removed answers ENOENT to every client, but SIGUSR1 — tmux's documented
 // recreate-socket signal — is the recovery, so the strict probe signals the
 // live server, watches the socket reappear, and gets the REAL answer rather
-// than reporting unknown forever. The pin restricts the signal to the test's
-// own private server: without it the probe would SIGUSR1 every same-uid tmux
-// server on the host, which is the correct behaviour in production but not
-// something a test should do to a developer's sessions.
+// than reporting unknown forever. The server is bound to the unlinked path, so
+// it is the one candidate signalled (#7533). The pin keeps the probe's reads to
+// the test's own private server rather than every same-uid server on the host.
 func TestProbeSessionStrictRevivesAnOrphanedSocket(t *testing.T) {
 	testguard.IsolateTmux(t)
 
@@ -181,8 +182,10 @@ func TestProbeSessionStrictRevivesAnOrphanedSocket(t *testing.T) {
 // The other half of the same mechanism: a socket NO live server claims is a
 // determinate empty, even while unrelated tmux servers run for this uid — the
 // `tmux -L`-user case that used to report unknown forever. The neighbour
-// server is real (it must be signalable, or the probe honestly stays unknown);
-// it lives on its own named socket inside the same private dir.
+// server is real: its listening socket is read and found bound to its own named
+// socket inside the same private dir, so it is ruled out without a signal
+// (#7533). A neighbour whose sockets could not be read would honestly leave the
+// probe unknown.
 func TestProbeSessionStrictConfirmsAbsenceWhenNoServerClaimsTheSocket(t *testing.T) {
 	testguard.IsolateTmux(t)
 
@@ -283,6 +286,114 @@ func TestProbeSessionStrictNamesTheDiagnosticItCouldNotClassify(t *testing.T) {
 	require.False(t, known, "a listing that did not answer either leaves the session unknown")
 	require.ErrorContains(t, err, "Permission denied",
 		"the refusal must name what tmux said, not only its exit status")
+}
+
+// TestProbeStrictRefusesWhenARenamedLiveServerOwnsTheUnlinkedSocket is the
+// end-to-end regression for renamed-server ownership (#2875/#7242/#7695).
+//
+// Linux tmux builds its kernel task name from getprogname(), which is argv[0],
+// so a server started as `exec -a foo tmux` — or a copy/symlink named
+// otherwise — is titled `<name>: server` (measured on tmux 3.4, documented in
+// internal/proctree/tmuxidentity.go, #7242). Every title rule has missed such
+// a spelling: the exact-match prefilter dropped the owner at the entry point
+// (#7681), and #7689's `: server` suffix still assumed a title tmux's 15-byte
+// task-name truncation and last-space cut could not produce. Under either,
+// the socket-absent probe answered a determinate "unclaimed"
+// (NoServerRunning == true) while the server and its panes were alive, and
+// `af reset`'s destructive cleanup proceeded against a still-running server —
+// the exact destruction class the socket-absent probe exists to prevent
+// (#2875).
+//
+// #7695 removes the title from the question: the kernel's socket tables tie
+// the renamed server to the path by what it is BOUND to, so the renamed
+// server is found as the bound holder. It then fails proctree.IsTmuxServer
+// (its argv[0] basename is not "tmux") and is remembered as a possible owner
+// — never signalled — so the verdict answers "claimed" (unknown) and
+// NoServerRunning returns false: reset refuses.
+//
+// Linux-only: tmux cannot retitle on darwin, so a server started under a
+// renamed binary there is titled after the exec'd file name, a separate
+// shape the kernel-table sweep does not run on.
+func TestProbeStrictRefusesWhenARenamedLiveServerOwnsTheUnlinkedSocket(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		// The `<name>: server` task name is a Linux prctl measurement; tmux
+		// cannot retitle on darwin, where this test's premise does not hold.
+		t.Skip("renamed-server task name is a Linux prctl shape")
+	}
+	testguard.IsolateTmux(t)
+
+	// A copy of the tmux binary named otherwise. The server it forks retitles
+	// to `bx: server`; `exec -a foo tmux` would title it the same way, but a
+	// copy is what a user actually has on disk.
+	tmuxPath, err := exec.LookPath("tmux")
+	require.NoError(t, err)
+	src, err := os.ReadFile(tmuxPath)
+	require.NoError(t, err)
+	renamed := filepath.Join(t.TempDir(), "bx")
+	require.NoError(t, os.WriteFile(renamed, src, 0o755))
+
+	// Start a server on a private -S socket with a long-lived pane. The server
+	// daemonises and retitles to `bx: server`.
+	socket := testguard.SocketPath(t, "repro.sock")
+	out, err := exec.Command(renamed, "-S", socket, "new-session", "-d",
+		"-s", "af_renamed_owner", "sleep 300").CombinedOutput()
+	require.NoError(t, err, "renamed tmux new-session: %s", out)
+	// Registered before anything that can fail below, so a failing assertion
+	// cannot leak the server or its `sleep 300` pane. The socket still exists
+	// here, so a -S kill-server reaches it; once the test unlinks the socket,
+	// the pid-based cleanup below is the fallback that still lands.
+	t.Cleanup(func() {
+		_ = exec.Command(renamed, "-S", socket, "kill-server").Run()
+	})
+
+	// The server pid, from a plain `tmux` client on the same socket: a client
+	// reaches whichever server owns the socket, regardless of the client
+	// binary's name.
+	out, err = exec.Command("tmux", "-S", socket, "display-message",
+		"-p", "#{pid}").CombinedOutput()
+	require.NoError(t, err, "tmux display-message against the renamed server: %s", out)
+	serverPID, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	require.NoError(t, err, "renamed server pid must parse: %q", out)
+	t.Cleanup(func() {
+		// The socket is unlinked below; kill by pid, not `tmux -S kill-server`.
+		_ = syscall.Kill(serverPID, syscall.SIGTERM)
+	})
+
+	// The measured renamed-server task name (#7242). Retitling happens inside
+	// proc_start a moment after the daemonising fork, so wait for it.
+	require.Eventually(t, func() bool {
+		p, lookupErr := proctree.Lookup(serverPID)
+		return lookupErr == nil && p.Comm == "bx: server"
+	}, 5*time.Second, 10*time.Millisecond,
+		"the renamed server must retitle to `bx: server`")
+
+	// The socket-absent precondition the probe exists for (#2875): the server
+	// keeps running, every client gets ENOENT.
+	require.NoError(t, os.Remove(socket), "unlink the server's socket while it lives")
+
+	// Direct regression for the mechanism #7695 stands on: the bound row
+	// survives the unlink, so the sweep ties the renamed server to the path
+	// by evidence alone — its task title is never read. The real sweep is
+	// what the production verdict runs, so it is not pinned.
+	sweep := probeSocketOwners(socket)
+	_, tied := sweep.bound[serverPID]
+	require.True(t, tied,
+		"the kernel's socket tables must tie the renamed server (`bx: server`) to its unlinked socket")
+
+	_, err = exec.Command("tmux", "-S", socket, "ls").Output()
+	require.Error(t, err, "tmux ls on the unlinked socket must fail")
+	diag, ok := tmuxExitOneDiagnostic(err)
+	require.True(t, ok, "tmux ls on the unlinked socket must exit 1 with a diagnostic")
+	require.Equal(t, socketAbsent, classifyNoServerDiagnostic(diag),
+		"the diagnostic must be the ENOENT/socket-absent one the probe disambiguates")
+
+	// The whole point: a live renamed server forbids a determinate-empty
+	// answer. NoServerRunning MUST be false so CleanupSessions (`af reset`)
+	// refuses rather than proceeding to destroy worktrees, prune branches,
+	// and erase session records out from under a live server.
+	require.False(t, NoServerRunning(err),
+		"a live tmux server whose socket was unlinked must NOT be reported as no-server "+
+			"(a determinate empty would license reset's destructive cleanup against it)")
 }
 
 // tmuxExitOneError builds a genuine *exec.ExitError carrying diagnostic on

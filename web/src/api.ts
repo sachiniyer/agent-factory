@@ -31,9 +31,12 @@ import type {
   OnCompleteOption,
   AccountLoginResponse,
   AccountsResponse,
+  CheckHostResponse,
   ConfigResponse,
   ConfigSetResponse,
+  DaemonHealth,
   ExplainConfigResponse,
+  HostsEdit,
   QuotaReportResponse,
   RegisterAccountResponse,
   ProjectExpectation,
@@ -685,7 +688,7 @@ export interface ResumeFromLimitResult {
   code?: string;
 }
 
-export async function resumeFromLimit(id: string, title: string, token: string): Promise<void> {
+export async function resumeFromLimit(id: string, title: string, token: string): Promise<string | null> {
   const result = await af<ResumeFromLimitResult>("ResumeFromLimit", { id, title, repo_id: "" }, token);
   // A committed-but-not-performed resume (daemon/limit.go's respawn-fail-after-
   // rebuild path) returns ok:false alongside the committed warning: the rebuild
@@ -700,6 +703,11 @@ export async function resumeFromLimit(id: string, title: string, token: string):
   if (!result.ok) {
     throw new Error(result.reason || "resume was not performed");
   }
+  // A committed-but-not-a-resume outcome — the daemon queued a pending
+  // handoff mission into the scheduled limit retry — answers ok:true with a
+  // reason naming it; pass it up so the caller can surface the note instead
+  // of implying the agent restarted (#6928 review MED).
+  return result.reason ?? null;
 }
 
 export interface ConfirmHandoffDeliveryResult {
@@ -1471,11 +1479,23 @@ export async function removeTask(task: TaskMutationRef, token: string): Promise<
  *  empty list rather than null for a daemon that somehow reports none; throws
  *  ApiError on transport/auth failure so callers share one error path.
  *
+ *  `repoPath` names the selected project (#7009): the rows then carry its
+ *  effective values and scope markers, and `project_root`/`project_error` say
+ *  whether the daemon honored it. Both default to "" so a daemon that predates
+ *  the fields reads as "not honored" rather than undefined.
+ *
  *  The manifest is the ONLY description of config the web UI has — there is no
  *  local key list to fall behind config_types.go. */
-export async function getConfig(token: string): Promise<ConfigResponse> {
-  const resp = await af<ConfigResponse>("GetConfig", {}, token);
-  return { entries: resp?.entries ?? [], path: resp?.path ?? "" };
+export async function getConfig(token: string, repoPath = ""): Promise<ConfigResponse> {
+  const body: { repo_path?: string } = {};
+  if (repoPath) body.repo_path = repoPath;
+  const resp = await af<ConfigResponse>("GetConfig", body, token);
+  return {
+    entries: resp?.entries ?? [],
+    path: resp?.path ?? "",
+    project_root: resp?.project_root ?? "",
+    project_error: resp?.project_error ?? "",
+  };
 }
 
 /** Sets one global config key, exactly as `af config set key value` does: the
@@ -1489,17 +1509,66 @@ export async function setConfigValue(key: string, value: string, token: string):
   return af<ConfigSetResponse>("SetConfigValue", { key, value }, token);
 }
 
+/** The atomic per-entry host-table write `af hosts add|remove` rides on —
+ *  SetConfigValue's `hosts_edit` arm (config.HostsEdit), one read-modify-write
+ *  under the daemon's config file lock (#5855). The caller must have gated on
+ *  daemonHealth().config_hosts_edit first: a daemon that does not advertise it
+ *  tolerates the unknown field and writes an EMPTY `hosts` value in its place
+ *  (daemon/control_types.go). Throws ApiError carrying the writer's message on
+ *  a rejected edit — the form shows it verbatim rather than validating a copy
+ *  of the name/destination rules itself. */
+export async function editHosts(edit: HostsEdit, token: string): Promise<ConfigSetResponse> {
+  return af<ConfigSetResponse>(
+    "SetConfigValue",
+    { key: "hosts", hosts_edit: edit },
+    token,
+  );
+}
+
+/** POST /v1/CheckHost — `af hosts check`. `name` "" probes every configured
+ *  host, the same as the flagless CLI form. The probe itself is daemon-side;
+ *  each row's probed/reachable/error fields carry the outcome rather than an
+ *  envelope error. */
+export async function checkHost(name: string, token: string): Promise<CheckHostResponse> {
+  return af<CheckHostResponse>("CheckHost", { host: name }, token);
+}
+
+/** GET /v1/health — the capability gate for hosts_edit. af() is POST-only, so
+ *  the Ping alias is fetched directly, the way config-assistant's DELETE is
+ *  hand-rolled above. A refusal or an unreadable body resolves to `null`, which
+ *  the hosts section treats exactly like an absent flag: the edit send is
+ *  refused rather than risk the empty-`hosts` write. */
+export async function daemonHealth(token: string): Promise<DaemonHealth | null> {
+  const headers: Record<string, string> = {
+    [CLIENT_VERSION_HEADER]: CLIENT_VERSION,
+  };
+  if (token !== "") {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  try {
+    const resp = await fetch("/v1/health", { headers });
+    if (!resp.ok) return null;
+    const env = (await resp.json()) as Envelope<DaemonHealth>;
+    return env?.data ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /** ExplainConfig (#4803): the same `config.ResolvedValue` `af config get
  *  --explain` renders — which on-disk layer supplied the effective value, and
  *  which were shadowed, absent, or disallowed — served to clients that cannot
- *  resolve in-process. Global scope; the daemon reports on-disk sources and
- *  deliberately does not consult its running config snapshot.
+ *  resolve in-process. Global scope unless `repoPath` names a project (#7009);
+ *  the daemon reports on-disk sources and deliberately does not consult its
+ *  running config snapshot.
  *
  *  Throws ApiError carrying the daemon's message on an unknown key or on a
  *  daemon too old to know the route — the view shows it verbatim rather than
  *  fabricating a trace. */
-export async function explainConfig(key: string, token: string): Promise<ExplainConfigResponse> {
-  return af<ExplainConfigResponse>("ExplainConfig", { key }, token);
+export async function explainConfig(key: string, token: string, repoPath?: string): Promise<ExplainConfigResponse> {
+  const body: { key: string; repo_path?: string } = { key };
+  if (repoPath) body.repo_path = repoPath;
+  return af<ExplainConfigResponse>("ExplainConfig", body, token);
 }
 
 // --- config assistant (#2467) ----------------------------------------------
@@ -1598,7 +1667,7 @@ export async function listAccounts(token: string, repoPath = ""): Promise<Accoun
  *  re-deriving vocabulary from fields. */
 export async function quotaReport(token: string): Promise<QuotaReportResponse> {
   const resp = await af<QuotaReportResponse>("QuotaReport", {}, token);
-  return { agents: resp?.agents ?? [], warnings: resp?.warnings ?? [] };
+  return { agents: resp?.agents ?? [], warnings: resp?.warnings ?? [], accounts: resp?.accounts ?? [], mover: resp?.mover ?? "" };
 }
 
 /** Creates an account's credential directory without logging in. Idempotent.

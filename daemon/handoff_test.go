@@ -69,6 +69,11 @@ func (b *handoffBackend) SwapAgent(i *session.Instance, plan session.AgentSwapPl
 	if err := plan.CaptureAfterStop(); err != nil {
 		return err
 	}
+	// LocalBackend's next step: the incoming record is made durable immediately
+	// before the incoming runtime starts (#7215).
+	if err := plan.RunBeforeStart(); err != nil {
+		return err
+	}
 	// Mirror the local backend's SetProgram: readiness and conversation capture
 	// must identify the incoming agent from the pane command, not stale tmux state.
 	i.SetTmuxSession(tmux.NewTmuxSession(i.Title, i.AgentProgram()))
@@ -227,8 +232,9 @@ func (b *rolloutHandoffBackend) SwapAgent(i *session.Instance, plan session.Agen
 	if err := b.handoffBackend.SwapAgent(i, plan); err != nil {
 		return err
 	}
-	path := filepath.Join(b.codexHome, "sessions", "2026", "07", "21",
-		"rollout-2026-07-21T10-17-35-019f386f-7206-7fc2-803b-f7045e07a242.jsonl")
+	now := time.Now()
+	path := filepath.Join(configAgentCodexDayDir(b.codexHome, now),
+		"rollout-"+now.Format("2006-01-02")+"T10-17-35-019f386f-7206-7fc2-803b-f7045e07a242.jsonl")
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
@@ -858,6 +864,9 @@ func TestHandoffSession_CapturesIncomingCodexConversation(t *testing.T) {
 	base := &handoffBackend{FakeBackend: session.NewFakeBackend()}
 	backend := &rolloutHandoffBackend{handoffBackend: base, codexHome: codexHome}
 	inst := registerHandoffSubject(t, manager, repoID, repoPath, "capture-codex", backend)
+	// The fixture's pane is a name-only handle; hand attribution the store
+	// the backend writes into so the incoming rollout resolves (#6847).
+	inst.SetCodexRuntimeHeldOverrideForTest(heldAllCodexRollouts(codexHome))
 
 	if _, err := manager.HandoffSession(HandoffSessionRequest{
 		Title: "capture-codex", RepoID: repoID, To: tmux.ProgramCodex,
@@ -899,6 +908,9 @@ func TestConversationCapture_DropsResultAfterLaterHandoffs(t *testing.T) {
 		t.Fatalf("second later handoff: %v", err)
 	}
 	inst.SetTmuxSession(tmux.NewTmuxSession(inst.Title, tmux.ProgramCodex))
+	// The capture must still RESOLVE the rollout so the stale-token gate is
+	// what drops it — a name-only pane cannot hold it (#6847).
+	inst.SetCodexRuntimeHeldOverrideForTest(heldAllCodexRollouts(codexHome))
 
 	writeDaemonCodexRolloutFile(t, codexHome, "rollout-2026-07-21T10-17-35-019f386f-7206-7fc2-803b-f7045e07a242.jsonl")
 	manager.captureAgentConversation(

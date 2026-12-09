@@ -140,6 +140,121 @@ func TestRestoreWithResult_LiveSessionClearsClosedConclusively(t *testing.T) {
 		"reattaching to a live session must clear the stale ClosedConclusively latch")
 }
 
+// TestReattachOnlyUnansweredPreservesClosedConclusivelyAndClearsProvenNoPane pins
+// the unanswered half of the reattach latch contract: a process tab whose
+// session af conclusively stopped during a previous account swap (ClosedConclusively
+// latched) must keep that proof through restoreProcessTab's unanswered rebind —
+// ReattachOnly(worktreePath, false) — while ProvenNoPane must still clear.
+//
+// The unanswered rebind claims no liveness (a wedged has-session answered
+// nothing), so reattaching through this path cannot invalidate the earlier
+// CONCLUSIVE-CLOSE proof. Clearing ClosedConclusively here leaves the next
+// account swap's stop pass reading the already-dead process tab as "vanished
+// unobserved" and refusing the whole swap with ErrAccountSwapAgentTeardownBlind
+// — the exact regression #703b4a70's latch and restoreProcessTab's inert flag
+// were built to prevent. ClosedConclusively's sole consumer (stopForAccountSwap)
+// re-proves absence through ClosedConclusivelyAndStillAbsent, so keeping that
+// latch on an unanswered rebind is safe: a stale latch fails closed and runs the
+// real close.
+//
+// ProvenNoPane is the OTHER latch and must NOT survive an unanswered rebind.
+// Unlike ClosedConclusively, its bare getter is consumed WITHOUT a fresh absence
+// probe in closeTabForDestructiveTeardown (teardown.go) and stopForAccountSwap
+// (account_swap.go). A stale bit carried through an unanswered rebind — a handle
+// whose name was recreated after the pre-spawn failure that latched it — would
+// skip stopping a live pane and let destructive teardown delete the worktree
+// under it. The unanswered rebind is no evidence the pre-spawn absence still
+// holds, so the bit must clear on every rebind.
+func TestReattachOnlyUnansweredPreservesClosedConclusivelyAndClearsProvenNoPane(t *testing.T) {
+	// Build a conclusive non-blind close so ClosedConclusively latches.
+	pid := exitedProcess(t).PID
+	cmdExec := cmd_test.MockCmdExec{
+		RunFunc: func(*exec.Cmd) error { return nil },
+		OutputFunc: func(cmd *exec.Cmd) ([]byte, error) {
+			if strings.Contains(cmd.String(), "display-message") {
+				return []byte(fmt.Sprintf("%d\n", pid)), nil
+			}
+			// list-panes: empty set → no descendants, blind=false.
+			return []byte(""), nil
+		},
+	}
+	s := newTmuxSession(toTmuxName("reattach-unanswered-keeps-latch", ""), "claude", NewMockPtyFactory(t), cmdExec)
+	require.False(t, s.ClosedConclusively(), "fresh session has no closed-conclusively proof")
+	require.False(t, s.ProvenNoPane(), "fresh session has no proven-no-pane proof")
+
+	// Phase 1: conclusive non-blind close latches ClosedConclusively. Latch
+	// ProvenNoPane in parallel as the Start-failure absence proof the same
+	// stop-pass skip also accepts.
+	state, blind, err := s.CloseAndWaitForPaneExitReportingBlindness()
+	require.NoError(t, err)
+	require.Equal(t, PaneStateKnown, state)
+	require.False(t, blind)
+	require.True(t, s.ClosedConclusively(), "conclusive non-blind close latches ClosedConclusively")
+	s.setProvenNoPane(true)
+	require.True(t, s.ProvenNoPane(), "proven-no-pane proof latched for the test")
+
+	// Phase 2: the unanswered rebind (restoreProcessTab's wedge path) claims no
+	// liveness, so it must not discard the conclusive-close proof the rebind
+	// never invalidated. ReattachOnly(worktreePath, false) runs no tmux commands
+	// on this path — every gated step (generation probe, account refresh,
+	// window-size pin) is skipped on !answered — so the close cmdExec is inert.
+	require.NoError(t, s.ReattachOnly("/some/work/dir", false))
+	require.True(t, s.ClosedConclusively(),
+		"an unanswered rebind must preserve the latched ClosedConclusively proof — clearing it fences the next swap off")
+	require.False(t, s.ProvenNoPane(),
+		"an unanswered rebind must clear ProvenNoPane — its bare getter has no fresh absence probe, so a stale bit would let destructive teardown delete a worktree under a recreated live pane")
+}
+
+// TestReattachOnlyAnsweredClearsClosedConclusivelyAndProvenNoPane pins the
+// answered half the latch contract keeps: when the probe answered "exists" and
+// ReattachOnly(dir, true) rebinds in front of a pane that genuinely lives, the
+// earlier absence proof is invalidated and must clear — otherwise
+// stopForAccountSwap skips probing a pane that is genuinely alive. This is the
+// LIVE-session half the original clear was written for (#703b4a70, #4260), and
+// the regression test the #4506 merge omitted for the answered branch of
+// ReattachOnly specifically.
+func TestReattachOnlyAnsweredClearsClosedConclusivelyAndProvenNoPane(t *testing.T) {
+	// Phase 1: latch both absence proofs exactly as above.
+	pid := exitedProcess(t).PID
+	cmdExec := cmd_test.MockCmdExec{
+		RunFunc: func(*exec.Cmd) error { return nil },
+		OutputFunc: func(cmd *exec.Cmd) ([]byte, error) {
+			if strings.Contains(cmd.String(), "display-message") {
+				return []byte(fmt.Sprintf("%d\n", pid)), nil
+			}
+			return []byte(""), nil
+		},
+	}
+	s := newTmuxSession(toTmuxName("reattach-answered-clears-latch", ""), "claude", NewMockPtyFactory(t), cmdExec)
+	require.False(t, s.ClosedConclusively(), "fresh session has no closed-conclusively proof")
+
+	state, blind, err := s.CloseAndWaitForPaneExitReportingBlindness()
+	require.NoError(t, err)
+	require.Equal(t, PaneStateKnown, state)
+	require.False(t, blind)
+	require.True(t, s.ClosedConclusively(), "conclusive non-blind close latches ClosedConclusively")
+	s.setProvenNoPane(true)
+	require.True(t, s.ProvenNoPane(), "proven-no-pane proof latched for the test")
+
+	// Phase 2: the live rebind (answered=true) rebinds in front of a pane that
+	// genuinely exists, so the absence proof is stale and must clear. The
+	// reattach's generation probe, account refresh, and window-size pin all run
+	// here; the live mock answers them like the existing
+	// TestRestoreWithResult_LiveSessionClearsClosedConclusively fixture.
+	liveExec := cmd_test.MockCmdExec{
+		RunFunc: func(*exec.Cmd) error { return nil },
+		OutputFunc: func(cmd *exec.Cmd) ([]byte, error) {
+			return []byte("output"), nil
+		},
+	}
+	s.cmdExec = liveExec
+	require.NoError(t, s.ReattachOnly("/some/work/dir", true))
+	require.False(t, s.ClosedConclusively(),
+		"reattaching to a live session must clear the stale ClosedConclusively latch")
+	require.False(t, s.ProvenNoPane(),
+		"reattaching to a live session must clear the stale ProvenNoPane proof")
+}
+
 // TestCloseAndWaitForPaneExit_InconclusiveDoesNotLatchClosedConclusively pins the
 // other half of the scope: an inconclusive teardown (PaneStateUnknown) latches
 // nothing, so the backstop close in stopForAccountSwap still runs on the

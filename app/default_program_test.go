@@ -142,11 +142,13 @@ func TestSwitchProjectMakesTheDefaultProgramFollowConfig(t *testing.T) {
 	clearDaemonTarget(t)
 
 	h := newTestHome(t)
-	h.snapshotFetcher = func(string) (daemon.SnapshotResponse, error) { return daemon.SnapshotResponse{}, nil }
+	h.snapshotFetcher = func(_ context.Context, _ string) (daemon.SnapshotResponse, error) {
+		return daemon.SnapshotResponse{}, nil
+	}
 	h.programChoice = newProgramChoice(tmux.ProgramGemini, "", h.appConfig)
 
 	root := initTestGitRepo(t)
-	h.switchProject(&config.RepoContext{Root: root, ID: config.RepoIDFromRoot(root)})
+	switchProjectNow(t, h, &config.RepoContext{Root: root, ID: config.RepoIDFromRoot(root)})
 	require.True(t, h.programFollowsConfig)
 
 	writeInRepoConfig(t, root, "default_program = \"codex\"\n")
@@ -518,6 +520,38 @@ func TestImplicitProgramDropsAnUnchosenAccountPreselect(t *testing.T) {
 		"an account preselected FOR the displayed program must not become an explicit account for the resolved one")
 }
 
+// TestPickedProgramDropsAnUnchosenAccountPreselect is the #6695 shape: a
+// program the user picked pins a concrete wire program, and that alone must
+// not carry the preselect out as explicit — on off-box backends the daemon
+// reads a configured default arriving as an explicit account as a user request
+// and refuses the create instead of dropping it. Only a user pick may travel.
+func TestPickedProgramDropsAnUnchosenAccountPreselect(t *testing.T) {
+	h := configFollowingHome(t)
+	defaults := twoAgentsWithAccounts()
+	defaults.Defaults = map[string]string{"claude": "work"}
+	stubAccounts(t, defaults, nil)
+	got := recordStartRequest(t)
+
+	_, cmd := h.startNewInstance()
+	naming := h.namingInstance
+	require.NoError(t, naming.SetTitle("demo"))
+	for _, msg := range drainCmd(t, cmd, time.Second) {
+		if am, ok := msg.(accountDefaultMsg); ok {
+			_, _ = h.Update(am)
+		}
+	}
+	require.Equal(t, "work", h.pendingAccount, "the preselect landed on the field")
+	require.False(t, h.pendingAccountChosen, "a preselect is not a user choice")
+
+	// Re-picking the shown program is still a choice of the PROGRAM — it pins
+	// the wire value concrete — but it never touched the account field.
+	selectProgram(t, h, tmux.ProgramClaude)
+	pressFormKey(t, h, tea.KeyMsg{Type: tea.KeyEnter})
+	assert.Equal(t, tmux.ProgramClaude, got.Program, "the picked program pins concrete")
+	assert.Empty(t, got.Account,
+		"the displayed default is not a choice — the daemon resolves it itself (#6695)")
+}
+
 // TestChosenAccountPinsTheDisplayedProgram is the other half of the pairing
 // (#4889 review): an account the USER picked is a commitment to the program on
 // screen — an identity in that agent's registry — so the program it was chosen
@@ -561,7 +595,7 @@ func TestFailedCreateRestoreKeepsAnImplicitProgramImplicit(t *testing.T) {
 	// resolve — which is the only thing the restore can faithfully re-arm. With
 	// the user still watching, the refusal re-arms the form inline.
 	req := sessionStartRequest{Title: "demo", RepoPath: h.repoRoot, Program: ""}
-	_, _ = h.Update(instanceStartedMsg{instance: inst, draft: &req, err: errors.New("The daemon refused this create.")})
+	_, _ = h.Update(instanceStartedMsg{repoID: h.repoID, instance: inst, draft: &req, err: errors.New("The daemon refused this create.")})
 	require.Equal(t, stateNew, h.state, "the draft re-armed the form")
 	require.False(t, h.pendingProgramChosen,
 		"a draft that went out implicit must restore implicit")
@@ -735,7 +769,7 @@ func TestFailedCreateRestoreRefetchesTheDefaultAccount(t *testing.T) {
 	// The failed submit went out implicit on BOTH fields: the account the form
 	// displayed was the daemon's preselect, never a user choice.
 	req := sessionStartRequest{Title: "demo", RepoPath: h.repoRoot, Program: "", Account: ""}
-	_, cmd := h.Update(instanceStartedMsg{instance: inst, draft: &req, err: errors.New("The daemon refused this create.")})
+	_, cmd := h.Update(instanceStartedMsg{repoID: h.repoID, instance: inst, draft: &req, err: errors.New("The daemon refused this create.")})
 	require.Equal(t, stateNew, h.state, "the draft re-armed the form")
 	require.False(t, h.pendingAccountChosen)
 	require.Empty(t, h.pendingAccount,
@@ -779,7 +813,7 @@ func TestFailedCreateRestoreFreshensAChosenAmbientAccount(t *testing.T) {
 	// The failed submit carried an explicit ambient choice: Account="" on the
 	// wire, AccountChosen=true beside it.
 	req := sessionStartRequest{Title: "demo", RepoPath: h.repoRoot, Program: "", Account: "", AccountChosen: true}
-	_, cmd := h.Update(instanceStartedMsg{instance: inst, draft: &req, err: errors.New("The daemon refused this create.")})
+	_, cmd := h.Update(instanceStartedMsg{repoID: h.repoID, instance: inst, draft: &req, err: errors.New("The daemon refused this create.")})
 	require.Equal(t, stateNew, h.state, "the draft re-armed the form")
 	require.False(t, h.pendingAccountChosen,
 		"an empty account pins nothing — the wire sends \"\" either way, so restore treats it as implicit")
@@ -824,7 +858,7 @@ func TestFailedCreateRestoreUnpinsAnAccountPinnedProgram(t *testing.T) {
 	// The failed submit: account "work" chosen, the program on the wire only
 	// because the pairing pinned it — ProgramChosen stays false.
 	req := sessionStartRequest{Title: "demo", RepoPath: h.repoRoot, Program: "claude", Account: "work", AccountChosen: true}
-	_, _ = h.Update(instanceStartedMsg{instance: inst, draft: &req, err: errors.New("The daemon refused this create.")})
+	_, _ = h.Update(instanceStartedMsg{repoID: h.repoID, instance: inst, draft: &req, err: errors.New("The daemon refused this create.")})
 	require.Equal(t, stateNew, h.state)
 	require.True(t, h.pendingAccountChosen)
 	require.False(t, h.pendingProgramChosen,

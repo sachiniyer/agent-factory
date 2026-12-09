@@ -431,21 +431,6 @@ button:disabled,
   text-overflow: ellipsis;
 }
 
-/* A project's name with its needs-you badge: the name gives way, the badge never does. */
-.af-project-item-title {
-  display: flex;
-  align-items: baseline;
-  min-width: 0;
-}
-
-.af-project-item-title .af-project-item-name {
-  min-width: 0;
-}
-
-.af-project-item-badge {
-  flex: none;
-}
-
 .af-project-item-path {
   font-size: var(--af-type-caption);
   color: var(--af-ink-muted);
@@ -1636,6 +1621,37 @@ body[data-project-color] [data-af-theme="dark"] {
   position: relative;
 }
 
+/* The overflow cue (#6408): which strip edges still hide tabs, told by a fade —
+ * a clipped tab then reads as "there is more" instead of a word cut mid-glyph.
+ * The classes follow scrollLeft/scrollWidth/clientWidth (ui.ts syncTabOverflow);
+ * the "+N more" count is the later P18 redesign (#6436), deliberately not here. */
+.af-tabbar.af-tabbar-more-left {
+  -webkit-mask-image: linear-gradient(to right, transparent, var(--af-ink) calc(var(--af-space-3) * 1.5));
+  mask-image: linear-gradient(to right, transparent, var(--af-ink) calc(var(--af-space-3) * 1.5));
+}
+
+.af-tabbar.af-tabbar-more-right {
+  -webkit-mask-image: linear-gradient(to left, transparent, var(--af-ink) calc(var(--af-space-3) * 1.5));
+  mask-image: linear-gradient(to left, transparent, var(--af-ink) calc(var(--af-space-3) * 1.5));
+}
+
+.af-tabbar.af-tabbar-more-left.af-tabbar-more-right {
+  -webkit-mask-image: linear-gradient(
+    to right,
+    transparent,
+    var(--af-ink) calc(var(--af-space-3) * 1.5),
+    var(--af-ink) calc(100% - var(--af-space-3) * 1.5),
+    transparent
+  );
+  mask-image: linear-gradient(
+    to right,
+    transparent,
+    var(--af-ink) calc(var(--af-space-3) * 1.5),
+    var(--af-ink) calc(100% - var(--af-space-3) * 1.5),
+    transparent
+  );
+}
+
 .af-tab {
   display: inline-flex;
   align-items: center;
@@ -1672,6 +1688,13 @@ body[data-project-color] [data-af-theme="dark"] {
 .af-tab-shown {
   color: var(--af-ink);
   border-bottom-color: transparent;
+}
+
+/* A shell tab whose exit is stamped (#7944) — its tmux session is proven gone:
+ * muted ink, matching the TUI tree row's " · dead" marker. The active-tab
+ * underline survives — it still answers "which pane" — only the name dims. */
+.af-tab-dead {
+  color: var(--af-ink-muted);
 }
 
 /* The tab is a drag source (feat: split tabs): a grab cursor cues that it can be
@@ -1842,6 +1865,9 @@ body[data-project-color] [data-af-theme="dark"] {
   flex: 1;
   min-height: 0;
   display: flex;
+  /* Column so the .af-split-narrow notice stacks above the split root when a
+   * degraded layout has to say panes are hidden (#6429). */
+  flex-direction: column;
   background: var(--af-surface);
   overflow: hidden;
 }
@@ -1874,6 +1900,31 @@ body[data-project-color] [data-af-theme="dark"] {
 
 .af-split-column {
   flex-direction: column;
+}
+
+/* The visible half of the pane-minimum degradation (#6429): when the host cannot
+ * give every pane its floor, split.ts hides the leaves that do not fit and says
+ * so here — the TUI's "too narrow" status line ported to the strip — rather than
+ * rendering slivers. A plain notice: no animation, no interactivity. */
+.af-split-narrow {
+  flex: 0 0 auto;
+  padding: var(--af-space-1) var(--af-space-3);
+  font-size: var(--af-type-caption);
+  color: var(--af-ink-muted);
+  background: var(--af-surface-raised);
+  border-bottom: calc(var(--af-space-1) * 0.25) solid var(--af-border);
+  text-align: center;
+}
+
+/* The in-place half of the pane-minimum degradation (#6555): a leaf the fit
+ * dropped — or a split whose every leaf it dropped — stays mounted (detaching
+ * an <iframe> would destroy its browsing context and lose Web/VS Code state)
+ * but leaves flex layout entirely, so the visible siblings fill the space.
+ * !important so a pane's own display:flex cannot win. */
+.af-pane-hidden,
+.af-split-hidden,
+.af-divider-hidden {
+  display: none !important;
 }
 
 /* The drag handle between two split children. A thin hit target with a hover accent;
@@ -2131,6 +2182,13 @@ body[data-project-color] [data-af-theme="dark"] {
   align-items: center;
   gap: var(--af-space-1);
   color: var(--af-accent);
+}
+
+/* Same [hidden] hazard as the open/reload guard above: `display: inline-flex`
+ * outranks the UA rule, so the withdrawn link still rendered on the no-URL and
+ * archived fallbacks (#6584). */
+.af-webpane-fallback-link[hidden] {
+  display: none;
 }
 
 /* The dead-dev-server state (#1813): the pane a developer sees most often, because a
@@ -2674,6 +2732,103 @@ body[data-project-color] [data-af-theme="dark"] {
 
 .af-modal-hint:empty {
   display: none;
+}
+
+/* The proposal modal's attach picker (proposal.agent-workflow): the same
+ * row/list grammar as .af-dirpicker-list, named for itself so a dirpicker
+ * restyle cannot move it. Rows name the proposal and carry doc count +
+ * attached sessions as meta. */
+.af-prop-list {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(var(--af-space-1) * 40);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--af-surface-raised);
+  border: calc(var(--af-space-1) * 0.25) solid var(--af-border);
+  border-radius: var(--af-radius-control);
+}
+
+.af-prop-list:empty {
+  display: none;
+}
+
+.af-prop-row {
+  display: flex;
+  align-items: center;
+}
+
+.af-prop-row + .af-prop-row {
+  border-top: calc(var(--af-space-1) * 0.25) solid var(--af-border);
+}
+
+.af-prop-item {
+  display: flex;
+  align-items: center;
+  gap: var(--af-space-2);
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: var(--af-space-2);
+  background: transparent;
+  border: none;
+  color: var(--af-ink);
+  font: inherit;
+  font-size: var(--af-type-body);
+  text-align: left;
+  cursor: pointer;
+}
+
+.af-prop-item:hover:not(:disabled) {
+  background: var(--af-surface);
+}
+
+.af-prop-item:disabled {
+  opacity: 1;
+  cursor: default;
+}
+
+.af-prop-item:focus-visible {
+  outline: calc(var(--af-space-1) * 0.5) solid var(--af-accent);
+  outline-offset: calc(var(--af-space-1) * -0.5);
+}
+
+.af-prop-name {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.af-prop-text {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.af-prop-meta {
+  flex: 0 0 auto;
+  color: var(--af-ink);
+  font-size: var(--af-type-caption);
+}
+
+.af-prop-item[aria-selected="true"] .af-prop-meta {
+  color: var(--af-accent);
+}
+
+.af-prop-note {
+  margin: 0;
+  color: var(--af-ink);
+  font-size: var(--af-type-caption);
+  line-height: 1.5;
+}
+
+.af-prop-note:empty {
+  display: none;
+}
+
+.af-prop-detach {
+  flex: 0 0 auto;
+  padding: var(--af-space-1) var(--af-space-2);
+  font-size: var(--af-type-caption);
 }
 
 .af-modal-foot {
@@ -3511,6 +3666,23 @@ body[data-project-color] [data-af-theme="dark"] {
   margin-top: var(--af-space-1);
 }
 
+/* A project read's marker line (#7009): under the control, because the control
+ * edits the GLOBAL value and the line is what says the project uses another. */
+.af-config-scope {
+  grid-column: 1 / -1;
+  font-size: var(--af-type-caption);
+  color: var(--af-ink-muted);
+  overflow-wrap: anywhere;
+}
+
+/* Which scope the rows were read in — and, when the daemon fell back, why. */
+.af-config-banner {
+  padding: var(--af-space-2) var(--af-space-3);
+  font-size: var(--af-type-caption);
+  color: var(--af-ink-muted);
+  overflow-wrap: anywhere;
+}
+
 /* The Accounts section of the config view (#3385).
  *
  * It sits INSIDE the config view and must not read as part of it: an account is a
@@ -3694,6 +3866,15 @@ body[data-project-color] [data-af-theme="dark"] {
   color: var(--af-ink);
 }
 
+/* Account evidence rows can carry an agent/name identifier near the 64-char
+ * limit; break the unbroken token so it wraps within its grid track instead of
+ * overflowing into the observed/windows columns on a phone-width viewport. */
+.af-quota-account-agent {
+  overflow-wrap: anywhere;
+  word-break: break-all;
+  min-width: 0;
+}
+
 .af-quota-cell {
   font-size: var(--af-type-caption);
   color: var(--af-ink);
@@ -3718,6 +3899,191 @@ body[data-project-color] [data-af-theme="dark"] {
   font-size: var(--af-type-caption);
   color: var(--af-dead);
   line-height: 1.5;
+}
+
+/* The per-account evidence block (#6776): the ACCOUNTS table the daemon
+ * pre-renders, mirroring `af quota`'s RenderAccountSection. Sits after the
+ * agent table inside the Usage section. */
+.af-quota-accounts {
+  display: flex;
+  flex-direction: column;
+  gap: var(--af-space-1);
+  margin-top: var(--af-space-2);
+  padding-top: var(--af-space-2);
+  border-top: calc(var(--af-space-1) * 0.25) solid var(--af-border);
+}
+
+.af-quota-accounts-head {
+  font-size: var(--af-type-body);
+  font-weight: 600;
+  color: var(--af-ink);
+}
+
+.af-quota-accounts-header {
+  font-family: var(--af-font-mono);
+  font-size: var(--af-type-caption);
+  color: var(--af-ink-muted);
+}
+
+.af-quota-accounts-empty {
+  margin: 0;
+  font-size: var(--af-type-caption);
+  color: var(--af-ink-muted);
+  line-height: 1.5;
+}
+
+.af-quota-accounts-note {
+  margin: 0;
+  font-size: var(--af-type-caption);
+  color: var(--af-ink-muted);
+  line-height: 1.5;
+}
+
+/* The Hosts section (#5571 W10.5): the `af hosts` workflow beside the config
+ * list. Its rows describe saved ssh destinations rather than controls, so it
+ * takes the accounts section's shape — own heading, name + detail, ghost
+ * verbs — with the probe verdict lines a row unfolds under itself. */
+.af-hosts {
+  display: flex;
+  flex-direction: column;
+  gap: var(--af-space-2);
+  padding: var(--af-space-2) var(--af-space-3) var(--af-space-4);
+  border-top: calc(var(--af-space-1) * 0.25) solid var(--af-border);
+}
+
+.af-hosts-head {
+  display: flex;
+  align-items: center;
+  gap: var(--af-space-2);
+}
+
+.af-hosts-title {
+  font-size: var(--af-type-body);
+  font-weight: 600;
+  color: var(--af-ink);
+}
+
+.af-hosts-check-all {
+  margin-left: auto;
+}
+
+.af-hosts-note,
+.af-hosts-empty {
+  margin: 0;
+  font-size: var(--af-type-caption);
+  color: var(--af-ink-muted);
+  line-height: 1.5;
+}
+
+.af-hosts-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--af-space-2);
+}
+
+.af-hosts-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--af-space-2);
+  padding: var(--af-space-2) 0;
+}
+
+.af-hosts-label {
+  display: flex;
+  flex-direction: column;
+  gap: var(--af-space-1);
+  min-width: 0;
+}
+
+.af-hosts-name {
+  font-family: var(--af-font-mono);
+  font-size: var(--af-type-body);
+  color: var(--af-ink);
+}
+
+/* The destination, wrap-able like the account dir: a half-shown
+ * user@host:port is not one you can act on. */
+.af-hosts-desc {
+  font-family: var(--af-font-mono);
+  font-size: var(--af-type-caption);
+  color: var(--af-ink-muted);
+  overflow-wrap: anywhere;
+}
+
+.af-hosts-default {
+  font-size: var(--af-type-caption);
+  font-weight: 600;
+  color: var(--af-ready);
+}
+
+.af-hosts-verbs {
+  display: flex;
+  gap: var(--af-space-2);
+  align-items: center;
+}
+
+/* The probe verdict lines a row unfolds under itself — the web spelling of
+ * renderHostCheck's output, indented under the row like the CLI's. */
+.af-hosts-check-lines {
+  grid-column: 1 / -1;
+  font-size: var(--af-type-caption);
+  color: var(--af-ink-muted);
+  line-height: 1.5;
+  padding-left: var(--af-space-3);
+}
+
+.af-hosts-echo,
+.af-hosts-error,
+.af-hosts-notice {
+  grid-column: 1 / -1;
+  font-size: var(--af-type-caption);
+  padding: var(--af-space-1) 0;
+  line-height: 1.5;
+}
+
+.af-hosts-echo {
+  color: var(--af-ink);
+}
+
+.af-hosts-error {
+  color: var(--af-dead);
+}
+
+/* Not an error: the capability gate's "edits are refused here" notice — the
+ * same treatment the accounts registration-only notice gets. */
+.af-hosts-notice {
+  color: var(--af-ink);
+  background: var(--af-surface-raised);
+  border-radius: var(--af-radius-control);
+  padding: var(--af-space-1) var(--af-space-2);
+}
+
+/* The add form is a grid of labelled fields inside the disclosure. */
+.af-hosts-addform {
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--af-space-2);
+}
+
+.af-hosts-addrow {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.af-host-disclosure {
+  border: calc(var(--af-space-1) / 4) solid var(--af-border);
+  border-radius: var(--af-radius-dialog);
+}
+
+.af-host-disclosure[open] {
+  display: flex;
+  flex-direction: column;
+  gap: var(--af-space-2);
+  padding: var(--af-space-2);
+}
+
+.af-host-disclosure [hidden] {
+  display: none;
 }
 
 /* The login overlay's explanation of what af is running, above the pane. */
@@ -3778,32 +4144,33 @@ summary:focus-visible { outline: calc(var(--af-space-1) / 2) solid var(--af-acce
 .af-row-actions .af-rail-action { width: 100%; justify-content: flex-start; padding: var(--af-space-2); }
 .af-row-actions .af-term-more { min-width: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1)); }
 .af-view-count { padding: 0; border: 0; border-radius: 0; background: transparent; }
-.af-tasks-head, .af-config-head, .af-config-tier, .af-accounts-head, .af-quota-head { border: 0; }
-.af-config-body, .af-accounts, .af-quota { padding: var(--af-space-3); }
-.af-accounts, .af-quota { margin-top: var(--af-space-4); border: 0; }
-.af-config-title, .af-accounts-title, .af-tasks-title, .af-quota-title { font-size: var(--af-type-heading); }
-.af-config-desc, .af-config-key, .af-config-value, .af-accounts-note, .af-accounts-name, .af-quota-note, .af-quota-agent { color: var(--af-ink); font-size: var(--af-type-body); }
-.af-config-path, .af-accounts-dir { color: var(--af-ink-muted); font-size: var(--af-type-caption); white-space: normal; overflow-wrap: anywhere; }
+.af-tasks-head, .af-config-head, .af-config-tier, .af-accounts-head, .af-quota-head, .af-hosts-head { border: 0; }
+.af-config-body, .af-accounts, .af-quota, .af-hosts { padding: var(--af-space-3); }
+.af-accounts, .af-quota, .af-hosts { margin-top: var(--af-space-4); border: 0; }
+.af-config-title, .af-accounts-title, .af-tasks-title, .af-quota-title, .af-hosts-title { font-size: var(--af-type-heading); }
+.af-config-desc, .af-config-key, .af-config-value, .af-accounts-note, .af-accounts-name, .af-quota-note, .af-quota-agent, .af-hosts-note, .af-hosts-name { color: var(--af-ink); font-size: var(--af-type-body); }
+.af-config-path, .af-accounts-dir, .af-hosts-desc { color: var(--af-ink-muted); font-size: var(--af-type-caption); white-space: normal; overflow-wrap: anywhere; }
 .af-empty-title { font-size: var(--af-type-display); }
 .af-empty-hint { color: var(--af-ink); margin-bottom: var(--af-space-4); }
 
 .af-modal-backdrop { background: transparent; isolation: isolate; }
 .af-modal-backdrop::before { content: ""; position: fixed; inset: 0; background: var(--af-surface); opacity: 0.66; z-index: -1; }
 
-.af-config-purpose, .af-config-notice, .af-config-echo, .af-accounts-error, .af-login-note { font-size: var(--af-type-body); }
+.af-config-purpose, .af-config-notice, .af-config-echo, .af-accounts-error, .af-hosts-error, .af-login-note { font-size: var(--af-type-body); }
 .af-config-purpose { color: var(--af-ink); }
 .af-config-list { padding: var(--af-space-3); }
-.af-accounts-row { border: 0; }
+.af-accounts-row, .af-hosts-row { border: 0; }
 
 .af-defaults-account { display: flex; flex-direction: column; gap: var(--af-space-2); }
 
 button[class], input[class], select[class], textarea[class] { font-size: var(--af-type-body); }
 .af-field-label, .af-copy-hint, .af-dirpicker-error, .af-dirpicker-empty, .af-dirpicker-note,
 .af-assistant-status, .af-accounts-empty, .af-accounts-agent, .af-accounts-state-on,
-.af-accounts-state-off, .af-accounts-echo, .af-accounts-error, .af-accounts-notice, .af-assistant-note {
+.af-accounts-state-off, .af-accounts-echo, .af-accounts-error, .af-accounts-notice, .af-assistant-note,
+.af-hosts-empty, .af-hosts-echo, .af-hosts-error, .af-hosts-notice, .af-hosts-check-lines {
  font-size: var(--af-type-body); color: var(--af-ink);
 }
-.af-dirpicker-error, .af-accounts-error { color: var(--af-dead); }
+.af-dirpicker-error, .af-accounts-error, .af-hosts-error { color: var(--af-dead); }
 .af-config-tier-name { font-size: var(--af-type-heading); color: var(--af-ink); }
 
 .af-task-failure { color: var(--af-dead); font-size: var(--af-type-body); overflow-wrap: anywhere; }
@@ -4066,577 +4433,6 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
   .af-task-actions > .af-term-more-wrap { display: block; }
 }
 
-/* Backlog view (backlog proposal, ui.md): runner bar, ordered item tree, and the
- * item panel, which covers the view on phones. */
-.af-backlog {
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  overflow: hidden;
-  background: var(--af-surface);
-  color: var(--af-ink);
-}
-
-.af-backlog-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--af-space-2);
-  padding: var(--af-space-2) var(--af-space-3);
-}
-
-.af-backlog-heading {
-  font-size: var(--af-type-heading);
-  font-weight: 600;
-  margin-right: var(--af-space-2);
-}
-
-.af-backlog-runner {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--af-space-1) var(--af-space-2);
-  flex: 1 1 calc(var(--af-space-4) * 20);
-  min-width: 0;
-  font-size: var(--af-type-caption);
-}
-
-.af-backlog-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--af-space-1);
-  padding: var(--af-space-1) var(--af-space-2);
-  background: transparent;
-  color: var(--af-ink);
-  border: calc(var(--af-space-1) * 0.25) solid var(--af-border);
-  border-radius: var(--af-radius-control);
-  font: inherit;
-  cursor: pointer;
-}
-
-.af-backlog-toggle-knob {
-  display: inline-block;
-  width: var(--af-space-2);
-  height: var(--af-space-2);
-  border-radius: 50%;
-  border: calc(var(--af-space-1) * 0.25) solid var(--af-ink-muted);
-}
-
-.af-backlog-toggle-on .af-backlog-toggle-knob {
-  background: var(--af-accent);
-  border-color: var(--af-accent);
-}
-
-.af-backlog-slots {
-  padding: var(--af-space-1);
-  background: var(--af-surface-raised);
-  color: var(--af-ink);
-  border: calc(var(--af-space-1) * 0.25) solid var(--af-border);
-  border-radius: var(--af-radius-control);
-  font: inherit;
-}
-
-.af-backlog-plan {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--af-space-1);
-  max-width: 100%;
-  min-width: 0;
-  padding: 0;
-  background: transparent;
-  color: var(--af-ink);
-  border: none;
-  font: inherit;
-  text-align: left;
-  font-variant-numeric: tabular-nums;
-  cursor: pointer;
-}
-
-.af-backlog-plan-detail {
-  flex-basis: 100%;
-  font-size: var(--af-type-caption);
-  color: var(--af-ink-muted);
-  font-variant-numeric: tabular-nums;
-}
-
-.af-backlog-plan-detail[hidden] { display: none; }
-
-.af-backlog-plan[hidden] { display: none; }
-
-.af-backlog-runner-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--af-space-2);
-  margin-left: auto;
-  font-size: var(--af-type-caption);
-}
-
-.af-backlog-settings { position: relative; }
-.af-backlog-settings > summary { list-style: none; cursor: pointer; }
-.af-backlog-more {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  line-height: 1;
-}
-.af-backlog-settings > summary::-webkit-details-marker { display: none; }
-
-.af-backlog-settings-panel {
-  position: absolute;
-  right: 0;
-  top: 100%;
-  z-index: var(--af-z-popover);
-  display: flex;
-  flex-direction: column;
-  gap: var(--af-space-2);
-  width: calc(var(--af-space-4) * 17);
-  max-width: calc(100vw - var(--af-space-4) * 2);
-  margin-top: var(--af-space-1);
-  padding: var(--af-space-3);
-  background: var(--af-surface-raised);
-  border: calc(var(--af-space-1) * 0.25) solid var(--af-border);
-  border-radius: var(--af-radius-control);
-}
-
-.af-backlog-settings-panel p { margin: 0; }
-
-.af-backlog-setting {
-  display: grid;
-  grid-template-columns: 1fr auto;
-  align-items: center;
-  gap: 0 var(--af-space-2);
-}
-
-.af-backlog-setting > .af-backlog-reason { grid-column: 1 / -1; }
-
-.af-backlog-number {
-  width: calc(var(--af-space-4) * 5);
-  padding: var(--af-space-1);
-  background: var(--af-surface);
-  color: var(--af-ink);
-  border: calc(var(--af-space-1) * 0.25) solid var(--af-border);
-  border-radius: var(--af-radius-control);
-  font: inherit;
-  text-align: right;
-}
-
-.af-backlog-run-use { font-variant-numeric: tabular-nums; }
-
-.af-backlog-runner-state { font-weight: 600; }
-.af-backlog-warn { color: var(--af-lost); }
-
-.af-backlog-meter {
-  display: inline-block;
-  width: calc(var(--af-space-4) * 3);
-  height: var(--af-space-2);
-  border: calc(var(--af-space-1) * 0.25) solid var(--af-border);
-  border-radius: var(--af-radius-control);
-  overflow: hidden;
-}
-
-.af-backlog-meter-fill {
-  display: block;
-  height: 100%;
-  background: var(--af-accent);
-}
-
-.af-backlog-main {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-}
-
-.af-backlog-listwrap {
-  flex: 1;
-  min-width: 0;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  padding: 0 var(--af-space-3) var(--af-space-4);
-}
-
-.af-backlog-filters {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--af-space-1);
-  padding: var(--af-space-2) 0;
-}
-
-.af-backlog-filter {
-  padding: var(--af-space-1) var(--af-space-2);
-  background: var(--af-surface);
-  color: var(--af-ink);
-  border: calc(var(--af-space-1) * 0.25) solid var(--af-border);
-  border-radius: var(--af-radius-control);
-  font: inherit;
-  font-size: var(--af-type-caption);
-  cursor: pointer;
-}
-
-.af-backlog-filter-on {
-  background: var(--af-surface-raised);
-  border-color: var(--af-accent);
-  font-weight: 600;
-}
-
-.af-backlog-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-}
-
-.af-backlog-row {
-  display: flex;
-  align-items: center;
-  gap: var(--af-space-2);
-  padding: var(--af-space-2);
-  border-bottom: calc(var(--af-space-1) * 0.25) solid var(--af-border);
-  font-size: var(--af-type-body);
-  cursor: pointer;
-}
-
-.af-backlog-row:focus-visible { outline: calc(var(--af-space-1) * 0.5) solid var(--af-accent); }
-
-.af-backlog-row-selected {
-  background: var(--af-surface-raised);
-  box-shadow: inset calc(var(--af-space-1) * 0.75) 0 0 var(--af-accent);
-}
-
-.af-backlog-row-title {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.af-backlog-drop-before { box-shadow: inset 0 calc(var(--af-space-1) * 0.5) 0 var(--af-accent); }
-.af-backlog-drop-after { box-shadow: inset 0 calc(var(--af-space-1) * -0.5) 0 var(--af-accent); }
-.af-backlog-drop-into { outline: calc(var(--af-space-1) * 0.5) dashed var(--af-accent); }
-
-.af-backlog-handle {
-  color: var(--af-ink-muted);
-  cursor: grab;
-}
-
-.af-backlog-fold {
-  width: var(--af-space-3);
-  padding: 0;
-  background: transparent;
-  color: var(--af-ink);
-  border: none;
-  font: inherit;
-  cursor: pointer;
-}
-
-.af-backlog-fold[hidden] { display: inline-block; visibility: hidden; }
-
-.af-backlog-id {
-  color: var(--af-ink-muted);
-  font-size: var(--af-type-caption);
-  font-variant-numeric: tabular-nums;
-}
-
-.af-backlog-state {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--af-space-1);
-}
-
-.af-backlog-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--af-space-1);
-  font-size: var(--af-type-caption);
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.af-backlog-reason {
-  color: var(--af-ink-muted);
-  font-size: var(--af-type-caption);
-}
-
-.af-backlog-state-done { color: var(--af-ready); }
-.af-backlog-state-needs_you { color: var(--af-attention); }
-.af-backlog-state-in_review { color: var(--af-accent); }
-.af-backlog-state-working, .af-backlog-state-starting { color: var(--af-running); }
-.af-backlog-state-stopped { color: var(--af-lost); }
-.af-backlog-state-waiting, .af-backlog-state-queued { color: var(--af-ink); }
-.af-backlog-state-draft, .af-backlog-state-dropped { color: var(--af-archived); }
-
-.af-backlog-empty {
-  padding: var(--af-space-3) 0;
-  color: var(--af-ink);
-  font-size: var(--af-type-body);
-}
-
-.af-backlog-new {
-  display: flex;
-  align-items: center;
-  gap: var(--af-space-2);
-  padding: var(--af-space-2);
-  color: var(--af-ink-muted);
-}
-
-.af-backlog-entry, .af-backlog-title-input, .af-backlog-note, .af-backlog-move-select {
-  flex: 1;
-  min-width: 0;
-  padding: var(--af-space-1) var(--af-space-2);
-  background: var(--af-surface-raised);
-  color: var(--af-ink);
-  border: calc(var(--af-space-1) * 0.25) solid var(--af-border);
-  border-radius: var(--af-radius-control);
-  font: inherit;
-  font-size: var(--af-type-body);
-}
-
-.af-backlog-panel {
-  flex: 0 0 auto;
-  width: min(calc(var(--af-space-4) * 20), 45%);
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  padding: var(--af-space-3);
-  border-left: calc(var(--af-space-1) * 0.25) solid var(--af-border);
-  background: var(--af-surface);
-}
-
-.af-backlog-panel-top {
-  display: flex;
-  align-items: center;
-  gap: var(--af-space-2);
-}
-
-.af-backlog-title-input {
-  font-size: var(--af-type-heading);
-  font-weight: 600;
-}
-
-.af-backlog-panel-state { padding: var(--af-space-2) 0; }
-
-.af-backlog-question {
-  display: flex;
-  flex-direction: column;
-  margin-bottom: var(--af-space-2);
-  padding: var(--af-space-2);
-  border: calc(var(--af-space-1) * 0.25) solid var(--af-attention);
-  border-radius: var(--af-radius-control);
-  color: var(--af-ink);
-}
-
-.af-backlog-question[hidden] { display: none; }
-.af-backlog-question-text { display: flex; gap: var(--af-space-2); }
-.af-backlog-question svg { color: var(--af-attention); flex: 0 0 auto; }
-
-.af-backlog-actions {
-  display: flex;
-  flex-wrap: wrap;
-  /* Buttons on one row share its height, so a primary and a ghost button line up
-     when the row wraps at phone width. */
-  align-items: stretch;
-  gap: var(--af-space-2);
-  padding: var(--af-space-2) 0;
-}
-/* Move… opens a panel under its summary, so it takes its own row rather than
-   stretching the action buttons beside it. */
-.af-backlog-actions > .af-backlog-move { flex: 1 1 100%; }
-/* .af-primary carries a top margin for stacked forms; in this row it sat the primary
-   action a few pixels below its ghost neighbours. */
-.af-backlog-actions > .af-primary { margin-top: 0; }
-
-.af-backlog-move > summary { list-style: none; cursor: pointer; }
-.af-backlog-move > summary::-webkit-details-marker { display: none; }
-
-.af-backlog-move-panel {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--af-space-2);
-  padding-top: var(--af-space-2);
-}
-
-.af-backlog-section { padding-top: var(--af-space-3); }
-
-.af-backlog-section-title {
-  margin: 0 0 var(--af-space-2);
-  font-size: var(--af-type-body);
-  font-weight: 600;
-}
-
-.af-backlog-body {
-  min-height: calc(var(--af-space-4) * 4);
-  border: calc(var(--af-space-1) * 0.25) solid var(--af-border);
-  border-radius: var(--af-radius-control);
-  padding: var(--af-space-2);
-}
-
-.af-backlog-body-input {
-  width: 100%;
-  box-sizing: border-box;
-  min-height: calc(var(--af-space-4) * 6);
-  padding: var(--af-space-2);
-  background: var(--af-surface);
-  color: var(--af-ink);
-  border: calc(var(--af-space-1) / 4) solid var(--af-border);
-  border-radius: var(--af-space-1);
-  font: inherit;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: var(--af-type-body);
-  resize: vertical;
-}
-.af-backlog-body-text {
-  margin: 0;
-  white-space: pre-wrap;
-  font: inherit;
-}
-
-.af-backlog-chips, .af-backlog-needed, .af-backlog-children {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--af-space-2);
-  list-style: none;
-  margin: 0;
-  padding: 0;
-}
-
-.af-backlog-children { flex-direction: column; align-items: flex-start; }
-.af-backlog-children > li { display: flex; gap: var(--af-space-2); align-items: center; }
-.af-backlog-needed { padding-top: var(--af-space-2); }
-.af-backlog-label { font-size: var(--af-type-caption); }
-
-.af-backlog-link {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--af-space-1);
-  padding: var(--af-space-1) var(--af-space-2);
-  border: calc(var(--af-space-1) * 0.25) solid var(--af-border);
-  border-radius: var(--af-radius-control);
-  font-size: var(--af-type-caption);
-}
-
-.af-backlog-chip-x, .af-backlog-item-link, .af-backlog-session-chip {
-  padding: 0;
-  background: transparent;
-  color: var(--af-ink);
-  border: none;
-  font: inherit;
-  cursor: pointer;
-}
-
-.af-backlog-item-link { text-decoration: underline; font-size: var(--af-type-caption); }
-
-.af-backlog-picker {
-  display: flex;
-  flex-direction: column;
-  gap: var(--af-space-1);
-  padding-top: var(--af-space-2);
-}
-
-.af-backlog-picker-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  max-height: calc(var(--af-space-4) * 8);
-  overflow-y: auto;
-}
-
-.af-backlog-option {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  width: 100%;
-  padding: var(--af-space-1) var(--af-space-2);
-  background: var(--af-surface);
-  color: var(--af-ink);
-  border: none;
-  font: inherit;
-  font-size: var(--af-type-body);
-  text-align: left;
-  cursor: pointer;
-}
-
-.af-backlog-option:hover:not(:disabled) { background: var(--af-surface-raised); }
-.af-backlog-option:disabled { cursor: not-allowed; color: var(--af-ink-muted); }
-
-.af-backlog-switch {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--af-space-2);
-  padding: var(--af-space-2) 0;
-  font-size: var(--af-type-body);
-}
-
-.af-backlog-runs, .af-backlog-thread {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-}
-
-.af-backlog-run, .af-backlog-msg {
-  display: flex;
-  gap: var(--af-space-2);
-  align-items: center;
-  padding: var(--af-space-2) 0;
-  border-bottom: calc(var(--af-space-1) * 0.25) solid var(--af-border);
-}
-
-.af-backlog-msg { flex-direction: column; align-items: stretch; }
-.af-backlog-run-main { flex: 1; min-width: 0; }
-.af-backlog-run-title { font-size: var(--af-type-body); overflow: hidden; text-overflow: ellipsis; }
-.af-backlog-run-actions { display: flex; gap: var(--af-space-1); }
-.af-backlog-msg-meta { color: var(--af-ink-muted); font-size: var(--af-type-caption); }
-.af-backlog-msg-text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--af-type-body); }
-.af-backlog-msg-question .af-backlog-msg-meta { color: var(--af-attention); }
-
-.af-backlog-note-row {
-  display: flex;
-  gap: var(--af-space-2);
-  align-items: flex-end;
-  padding-top: var(--af-space-2);
-}
-
-.af-backlog-pr, .af-backlog-source {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--af-space-1);
-  color: var(--af-ink);
-  font-size: var(--af-type-body);
-}
-
-.af-backlog-session-chip {
-  margin-right: var(--af-space-1);
-  padding: 0 var(--af-space-1);
-  border: calc(var(--af-space-1) * 0.25) solid var(--af-border);
-  border-radius: var(--af-radius-control);
-  font-size: var(--af-type-caption);
-  font-variant-numeric: tabular-nums;
-}
-
-.af-viewtab-badge {
-  margin-left: var(--af-space-1);
-  padding: 0 var(--af-space-1);
-  background: var(--af-attention);
-  color: var(--af-surface);
-  border-radius: var(--af-radius-control);
-  font-size: var(--af-type-caption);
-  font-weight: 600;
-}
-
-.af-viewtab-badge[hidden] { display: none; }
-
-@media (max-width: 768px) {
-  .af-backlog-head, .af-backlog-listwrap { padding-left: var(--af-space-3); padding-right: var(--af-space-3); }
-  .af-backlog-panel {
-    position: fixed;
-    inset: 0;
-    z-index: var(--af-z-popover);
-    width: auto;
-    border-left: none;
-    padding: var(--af-space-3);
-  }
-}
-
 /* Docs tab (proposal mode): a doc strip and status header over a markdown editor.
  * The strip reuses the tab recipe (body ink, bold active tab with an accent
  * underline). Callout colours are the three callout tokens, used only for the
@@ -4652,7 +4448,7 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
 }
 
 /* One row at split width. The strip shrinks first (it scrolls), then the save
- * status, then the push text; both texts ellipsize. Only a very narrow pane moves
+ * status; both texts ellipsize. Only a very narrow pane moves
  * the tools to their own row. */
 .af-docs {
   container-type: inline-size;
@@ -4811,56 +4607,14 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
   margin-left: auto;
 }
 
-.af-docs-slot:empty {
-  display: none;
-}
-
-/* The push switch and chip (proposal mode, step 3). The countdown has no
- * animation: only its number changes, once a second. */
-.af-docs-push {
-  display: flex;
-  align-items: center;
-  flex: 0 1 auto;
-  gap: var(--af-space-1) var(--af-space-2);
-  min-width: 0;
-}
-
-.af-docs-push[hidden],
-.af-docs-chip-text[hidden],
-.af-docs-chip-action[hidden],
-.af-docs-push .af-docs-sep[hidden] {
-  display: none;
-}
-
-.af-docs-chip {
-  display: inline-flex;
-  align-items: center;
-  flex: 0 1 auto;
-  gap: var(--af-space-1);
-  min-width: 0;
-  white-space: nowrap;
-}
-
-.af-docs-chip-text,
 .af-docs-status {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.af-docs-chip-text {
-  font-variant-numeric: tabular-nums;
-}
-
-.af-docs-chip-action,
-.af-docs-push .af-docs-sep,
 .af-docs-questions {
   flex: none;
-}
-
-.af-docs-chip-action:disabled {
-  opacity: 0.5;
-  cursor: default;
 }
 
 .af-docs-status {
@@ -4965,6 +4719,13 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
 
 .af-docs-editor .cm-content {
   max-width: 80ch;
+  /* The scroller is a flex container, so this is a flex item: min-width:auto
+     floors it at the document's min-content, and an unbreakable line — a
+     fenced block's white-space:pre source, a long URL, a wide rendered
+     table — then widens the WHOLE document inside the scroller (max-width
+     only clamps it to 80ch, still wider than a narrow pane). Zero the floor:
+     the content sizes to the pane and the block scrolls inside itself. */
+  min-width: 0;
   padding: var(--af-space-3);
   caret-color: var(--af-ink);
 }
@@ -5111,6 +4872,163 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
 .af-docs-editor .cm-md-table th {
   background: var(--af-surface-raised);
   font-weight: 600;
+}
+
+/* A ```mermaid fence off the cursor (#6642): the rendered diagram, and under it
+   the same source shown while the library loads or when a render fails. */
+.af-docs-editor .cm-md-mermaid {
+  padding: var(--af-space-1) 0;
+  cursor: text;
+}
+
+.af-docs-editor .cm-md-mermaid svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+}
+
+/* Mermaid ships edge-animation keyframes in every diagram's <style>; the spec
+   is no animation, so whatever survives the sanitizer still cannot move. */
+.af-docs-editor .cm-md-mermaid svg * {
+  animation: none !important;
+  transition: none !important;
+}
+
+.af-docs-editor .cm-md-mermaid-src {
+  margin: 0;
+  padding: var(--af-space-2);
+  background: var(--af-surface-raised);
+  font-family: var(--af-font-mono);
+  font-size: var(--af-type-caption);
+  white-space: pre-wrap;
+}
+
+.af-docs-editor .cm-md-mermaid-bad .cm-md-mermaid-src {
+  border-top: calc(var(--af-space-1) / 2) solid var(--af-dead);
+}
+
+.af-docs-editor .cm-md-mermaid-errtext {
+  margin: 0;
+  padding: var(--af-space-1) 0;
+  color: var(--af-dead);
+  font-size: var(--af-type-caption);
+}
+
+/* A fenced code block off the cursor (#6731): the source paints as a finished
+   block — highlighted when the lazy codeblocks chunk knows its language —
+   and the fence markers are gone. A long line scrolls inside the block and
+   never widens the page. */
+.af-docs-editor .cm-md-fence {
+  padding: var(--af-space-1) 0;
+  cursor: text;
+}
+
+.af-docs-editor .cm-md-fence-lang {
+  padding: var(--af-space-1) var(--af-space-2) 0;
+  background: var(--af-surface-raised);
+  color: var(--af-ink-muted);
+  font-size: var(--af-type-caption);
+  text-align: right;
+}
+
+.af-docs-editor .cm-md-fence-code {
+  margin: 0;
+  padding: var(--af-space-2);
+  background: var(--af-surface-raised);
+  font-family: var(--af-font-mono);
+  font-size: var(--af-type-caption);
+  white-space: pre;
+  overflow-x: auto;
+}
+
+/* Syntax token colors: theme tokens only, every one already held to 4.5:1 on
+   the raised surface by the design-token validator, in both themes. */
+.af-docs-editor .cm-md-fence-code .tok-keyword,
+.af-docs-editor .cm-md-fence-code .tok-labelName {
+  color: var(--af-callout-todo);
+}
+
+.af-docs-editor .cm-md-fence-code .tok-atom,
+.af-docs-editor .cm-md-fence-code .tok-bool,
+.af-docs-editor .cm-md-fence-code .tok-constant,
+.af-docs-editor .cm-md-fence-code .tok-literal,
+.af-docs-editor .cm-md-fence-code .tok-number {
+  color: var(--af-callout-question);
+}
+
+.af-docs-editor .cm-md-fence-code .tok-string {
+  color: var(--af-callout-decision);
+}
+
+.af-docs-editor .cm-md-fence-code .tok-string2 {
+  color: var(--af-attention);
+}
+
+.af-docs-editor .cm-md-fence-code .tok-builtin,
+.af-docs-editor .cm-md-fence-code .tok-className,
+.af-docs-editor .cm-md-fence-code .tok-macroName,
+.af-docs-editor .cm-md-fence-code .tok-namespace,
+.af-docs-editor .cm-md-fence-code .tok-typeName {
+  color: var(--af-limit-reached);
+}
+
+.af-docs-editor .cm-md-fence-code .tok-function,
+.af-docs-editor .cm-md-fence-code .tok-propertyName {
+  color: var(--af-accent);
+}
+
+.af-docs-editor .cm-md-fence-code .tok-comment {
+  color: var(--af-ink-muted);
+  font-style: italic;
+}
+
+.af-docs-editor .cm-md-fence-code .tok-meta {
+  color: var(--af-lost);
+}
+
+.af-docs-editor .cm-md-fence-code .tok-invalid {
+  color: var(--af-dead);
+}
+
+.af-docs-editor .cm-md-fence-code .tok-inserted {
+  color: var(--af-callout-decision);
+}
+
+.af-docs-editor .cm-md-fence-code .tok-deleted {
+  color: var(--af-dead);
+}
+
+.af-docs-editor .cm-md-fence-code .tok-changed,
+.af-docs-editor .cm-md-fence-code .tok-variableName2 {
+  color: var(--af-attention);
+}
+
+.af-docs-editor .cm-md-fence-code .tok-quote {
+  color: var(--af-ink-muted);
+}
+
+.af-docs-editor .cm-md-fence-code .tok-heading {
+  color: var(--af-accent);
+  font-weight: 600;
+}
+
+.af-docs-editor .cm-md-fence-code .tok-link,
+.af-docs-editor .cm-md-fence-code .tok-url {
+  color: var(--af-accent);
+  text-decoration: underline;
+}
+
+.af-docs-editor .cm-md-fence-code .tok-emphasis {
+  font-style: italic;
+}
+
+.af-docs-editor .cm-md-fence-code .tok-strong {
+  font-weight: 600;
+}
+
+.af-docs-editor .cm-md-fence-code .tok-strikethrough {
+  text-decoration: line-through;
 }
 
 @media (max-width: 768px) {

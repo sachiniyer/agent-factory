@@ -18,11 +18,12 @@ func (i *Instance) ToInstanceData() InstanceData {
 // CreatedAt and UpdatedAt are copied unchanged; reading does not mutate a session.
 func (i *Instance) toInstanceDataLocked() InstanceData {
 	data := InstanceData{
-		ID:     i.ID,
-		TaskID: i.TaskID,
-		Title:  i.Title,
-		Path:   i.Path,
-		Branch: i.Branch,
+		ID:                i.ID,
+		TaskID:            i.TaskID,
+		TaskTargetSession: i.TaskTargetSession,
+		Title:             i.Title,
+		Path:              i.Path,
+		Branch:            i.Branch,
 		// Serialize the two-axis state plus the legacy composed Status. Liveness is
 		// the daemon truth; InFlightOp rides daemon snapshots so secondary TUIs can
 		// cold-start into archive/restore operations without lossy Status
@@ -30,7 +31,7 @@ func (i *Instance) toInstanceDataLocked() InstanceData {
 		Status:                   i.statusLocked(),
 		Liveness:                 i.liveness,
 		InFlightOp:               i.inFlightOp,
-		LifecycleAction:          lifecycleActionFor(i.ID, i.Title, i.liveness, i.inFlightOp, i.startupStateUnknown, i.userKilled, i.pendingAccountSwap != nil, i.unreachableDataLocked() != nil, !i.prune.prunedAt.IsZero()),
+		LifecycleAction:          lifecycleActionFor(i.ID, i.Title, i.liveness, i.inFlightOp, i.startupStateUnknown, i.userKilled, i.pendingAccountSwap != nil, i.pendingAccountSwapCommittedLocked(), i.unreachableDataLocked() != nil, !i.prune.prunedAt.IsZero()),
 		CanKill:                  canKillFor(i.ID, i.inFlightOp),
 		CanHandoff:               i.canHandoffLocked(),
 		CurrentAgent:             i.currentAgentNameLocked(),
@@ -39,8 +40,10 @@ func (i *Instance) toInstanceDataLocked() InstanceData {
 		ArchiveWarning:           i.archiveWarning,
 		CallbackUnavailable:      i.callbackUnavailable,
 		AgentConfigSkipped:       append([]string(nil), i.agentConfigSkipped...),
+		SetupHookFailed:          i.setupHookFailed,
 		LostRestoreFailure:       cloneLostRestoreFailure(i.lostRestoreFailure),
 		LostRestoreWait:          cloneLostRestoreWait(i.lostRestoreWait),
+		LostAgentGone:            i.liveness == LiveLost && i.lostAgentGone,
 		RebuildTeardownPending:   i.rebuildTeardownPending,
 		Unreachable:              i.unreachableDataLocked(),
 		LastPromptAttemptAt:      i.lastPromptAttemptAt,
@@ -58,6 +61,14 @@ func (i *Instance) toInstanceDataLocked() InstanceData {
 		RuntimeProgram:           i.runtimeProgram,
 		RuntimePID:               i.runtimePID,
 		RuntimeStartID:           i.runtimeStartID,
+		RuntimeServerSocket:      i.runtimeServerSocket,
+		RuntimeServerPID:         i.runtimeServerPID,
+		RuntimeServerStartID:     i.runtimeServerStartID,
+		RuntimeServerSessionID:   i.runtimeServerSessionID,
+		RuntimeServerPIDNS:       i.runtimeServerPIDNS,
+		CaptureRuntimePID:        i.captureEvidence.pid,
+		CaptureRuntimeStartID:    i.captureEvidence.startID,
+		AgentRuntimeGeneration:   i.agentRuntimeGeneration,
 		Account:                  i.Account,
 		Host:                     i.Host,
 		BranchUnpushed:           i.branchUnpushed,
@@ -66,6 +77,7 @@ func (i *Instance) toInstanceDataLocked() InstanceData {
 		AccountAutoSelected:      i.accountAutoSelected,
 		AccountLimitObservations: append([]AccountLimitObservationData(nil), i.accountLimitObservations...),
 		PendingAccountSwap:       cloneAccountSwapData(i.pendingAccountSwap),
+		OffBoxSwapInFlight:       cloneInFlightOffBoxSwap(i.offBoxSwapInFlight),
 		Prompt:                   i.Prompt,
 		PendingHandoffMission:    i.pendingHandoffMission,
 		HandoffDeliveryStatus:    i.handoffDeliveryStatus,
@@ -73,10 +85,29 @@ func (i *Instance) toInstanceDataLocked() InstanceData {
 		StartupStateUnknown:      i.startupStateUnknown,
 		RootRecreateContext:      i.rootRecreateContext,
 		Attention:                cloneAttention(i.attention),
+		DialogHoldFlagged:        i.dialogHoldFlagged,
 	}
 	data.IdleReason = IdleReasonFor(data)
 	data.RuntimeCleanupStateUnknown = i.runtimeCleanupStateUnknown
 	data.archivePushCompleted = i.archivePushCompleted
+
+	// #7469 R1a: the persisted server record retires keyed to "a new
+	// incarnation can exist" — the new-session issue inside start() — never
+	// to Start's success. A respawn that issued new-session and then failed
+	// readiness or exited leaves the bound session's retirement raised: the
+	// row must persist ABSENT here rather than the previous incarnation's
+	// (socket, server pid), which would read the replacement's own
+	// survivors foreign — left alive while teardown deletes the worktree
+	// under them. A bound session that never retired keeps the standing
+	// fields; an unbound row (archived, killed, remote) keeps whatever the
+	// last write left for a restart's re-seed.
+	if ts := i.tmuxLocked(); ts != nil && ts.ServerEvidenceRetired() {
+		data.RuntimeServerSocket = ""
+		data.RuntimeServerPID = 0
+		data.RuntimeServerStartID = 0
+		data.RuntimeServerSessionID = ""
+		data.RuntimeServerPIDNS = ""
+	}
 
 	if i.backend != nil {
 		data.BackendType = i.backend.Type()
@@ -100,6 +131,26 @@ func (i *Instance) toInstanceDataLocked() InstanceData {
 			// handle and a later kill reaps for real) — including the
 			// persistKillTombstone copy that flips the kill flag after this read.
 			data.runtimeCleanup = provider.runtimeCleanupData()
+		}
+		// A fail-closed reload retains the rejected handle on the instance
+		// (failedRuntimeCleanup) because the inert backend's
+		// runtimeCleanupData() is nil. Stage it here so the next ForStorage
+		// can republish it and a later restart retries the rebuild instead of
+		// laundering the handle into the orphan the marker exists to prevent
+		// (#5867). The gate covers every fail-closed row: a preserved archive
+		// (keepsPreservedWorkspaceHandle) AND a non-archived row — a UserKilled
+		// tombstone or unknown-cleanup retention row. The non-archived half is
+		// required by #6791: the refusal a later restart's rebuild produces
+		// names the off-box resource through the handle, so the first whole-row
+		// write must not erase runtime_cleanup — otherwise the refusal degrades
+		// to a generic, unactionable fallback while the field is now empty.
+		// The unknown flag alone keeps the row fail-closed but does not name
+		// the resource; the handle does. A non-preserved archive owes nothing
+		// to reap and never carries failedRuntimeCleanup, so it is not admitted.
+		if data.runtimeCleanup == nil && i.failedRuntimeCleanup != nil &&
+			(data.Liveness == LiveArchived && data.keepsPreservedWorkspaceHandle() ||
+				data.Liveness != LiveArchived) {
+			data.runtimeCleanup = i.failedRuntimeCleanup.clone()
 		}
 		// Stage the inert-at-kill marker privately on every snapshot of a sandbox
 		// session whose off-box runtime POSITIVELY owes no teardown. The two
@@ -158,11 +209,7 @@ func (i *Instance) toInstanceDataLocked() InstanceData {
 	// limit-blocked (#1146). Gating on the liveness keeps a recovered session
 	// from carrying a stale reset time to disk or into the snapshot — the
 	// in-memory field lingers after ClearLimitReached but is never serialized.
-	if i.liveness == LiveLimitReached {
-		data.LimitResetAt = i.limitResetAt
-		data.LimitAgent = i.limitAgent
-		data.LimitAccount = i.limitAccount
-	}
+	i.limitClaimsIntoData(&data)
 
 	// Unlike the reset time above, this is NOT gated on a liveness: whether the run
 	// is still in flight is meaningful in every state (#1892), and gating it would
@@ -173,13 +220,12 @@ func (i *Instance) toInstanceDataLocked() InstanceData {
 	// run has already spent its active marker, and the interruption is exactly
 	// the fact startup reconcile needs after a restart (#4222 review).
 	data.TaskRunInterrupted = i.taskRunInterrupted
+	data.TaskRunInterruptedByRespawn = i.taskRunInterrupted && i.taskRunInterruptedByRespawn
 	data.TaskRunInterruptedAt = i.taskRunInterruptedAt
 	data.TaskRunFailurePending = i.taskRunFailurePending
 	data.BacklogItem = i.BacklogItem
 	data.CreatedBySandbox = i.createdBySandbox
 	data.CreatedByOperator = i.createdByOperator
-	data.BacklogRunActive = i.backlogRunActive
-	data.BacklogRunEndedAt = i.backlogRunEndedAt
 	gate := i.runGateActiveLocked()
 	data.TaskRunIdleEdgeHeld = gate && i.taskRunIdleEdgeHeld
 	data.TaskRunTurnGateHeld = gate && i.taskRunTurnGateHeld
@@ -253,6 +299,12 @@ func (i *Instance) toInstanceDataLocked() InstanceData {
 	}
 	if len(i.Tabs) > 0 {
 		data.AgentConversation = conversationDataPtr(i.Tabs[0].Conversation)
+		// A reattach seeds an empty agent tab before the recorded handle is
+		// applied; fall back to the reported handle so a checkpoint cannot
+		// launder the resume handle out of instances.json (#5826).
+		if data.AgentConversation == nil && i.reportedConversation.HasID() {
+			data.AgentConversation = conversationDataPtr(i.reportedConversation)
+		}
 	} else if i.reportedConversation.HasID() {
 		// A reloaded off-box row has no agent tab until Launch seeds one, but it
 		// still holds the conversation its agent-server reported (#5826): writing
@@ -338,68 +390,6 @@ func (i *Instance) toInstanceDataLocked() InstanceData {
 	return noteHostLayout(data)
 }
 
-// RestoreRelocationRecoveryOriginals reverses the rollback-safe ownership and
-// lifecycle projection made by ForStorage before a current reader interprets a
-// recovery record. Normal instance loading and daemon ghost cleanup share this
-// boundary so neither can read compatibility fields as deletion authority.
-func (data InstanceData) RestoreRelocationRecoveryOriginals() (InstanceData, error) {
-	recovery := data.Worktree.RelocationRecovery
-	if recovery == nil {
-		return data, nil
-	}
-	recoveryClone := *recovery
-	data.Worktree.RelocationRecovery = &recoveryClone
-	recovery = &recoveryClone
-	// First, so the shape check below never mistakes a real stall projected
-	// through the worktree-missing fence for the bare fence itself.
-	if err := restoreMissingFencedState(recovery); err != nil {
-		return InstanceData{}, err
-	}
-	state, err := runtimeRelocationRecoveryState(recovery)
-	if err != nil {
-		return InstanceData{}, err
-	}
-	originalExternal := recovery.OriginalExternalWorktree
-	originalBranch := recovery.OriginalBranchCreatedByUs
-	originalStartup := recovery.OriginalStartupStateUnknown
-	if recovery.CleanupLifecycle != "" {
-		originalExternal = recovery.CleanupOriginalExternalWorktree
-		originalBranch = recovery.CleanupOriginalBranchCreatedByUs
-		originalStartup = recovery.CleanupOriginalStartupStateUnknown
-	}
-	if originalExternal == nil || originalBranch == nil || originalStartup == nil {
-		return InstanceData{}, fmt.Errorf("rollback safety metadata is missing")
-	}
-	data.Worktree.ExternalWorktree = *originalExternal
-	branchCreatedByUs := *originalBranch
-	data.Worktree.BranchCreatedByUs = &branchCreatedByUs
-	data.StartupStateUnknown = *originalStartup
-
-	// Return a canonical current-reader record. Ghost checkpoint writers persist
-	// this row directly, so leaving the previous release's safe ownership values
-	// in Original* would make the next ForStorage projection forget the real owner.
-	recovery.State = state
-	recovery.CleanupLifecycle = ""
-	recovery.OriginalExternalWorktree = cloneBoolPointer(originalExternal)
-	recovery.OriginalBranchCreatedByUs = cloneBoolPointer(originalBranch)
-	recovery.OriginalStartupStateUnknown = cloneBoolPointer(originalStartup)
-	recovery.CleanupOriginalExternalWorktree = nil
-	recovery.CleanupOriginalBranchCreatedByUs = nil
-	recovery.CleanupOriginalStartupStateUnknown = nil
-	// The worktree-missing rollback projection is not a relocation record; with
-	// the ownership values restored above, it reads back as the flag it stands
-	// for (#5102). An older binary that rewrote the row dropped the flag and its
-	// reason but kept this record, which is why the shape, not Missing, decides.
-	if isWorktreeMissingRollbackFence(recovery) {
-		data.Worktree.RelocationRecovery = nil
-		data.Worktree.Missing = true
-		if data.Worktree.MissingReason == "" {
-			data.Worktree.MissingReason = WorktreeMissingDeletedReason(data.Worktree.WorktreePath)
-		}
-	}
-	return data, nil
-}
-
 // FromInstanceData creates a new Instance from serialized data
 func FromInstanceData(data InstanceData) (*Instance, error) {
 	return FromInstanceDataWithContext(data, nil)
@@ -429,6 +419,7 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 	data = data.RestoreRebuildTeardownRollbackFence()
 	data = data.RestoreHandoffRollbackFence()
 	data = data.RestoreAccountSwapRollbackFence()
+	data = data.RestoreOffBoxSwapInFlightRollbackFence()
 	data = data.restoreMissingHandoffMissionEvidence()
 	data = data.restoreMissingAccountSwapMissionEvidence()
 	id := data.ID
@@ -490,42 +481,40 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 	}
 	taskRunAttemptAt := taskRunPromptAttemptAtFromData(data)
 	instance := &Instance{
-		ID:         id,
-		TaskID:     data.TaskID,
-		Title:      data.Title,
-		Path:       data.Path,
-		Branch:     data.Branch,
-		liveness:   liveness,
-		inFlightOp: inFlightOp,
+		ID:                id,
+		TaskID:            data.TaskID,
+		TaskTargetSession: data.TaskTargetSession,
+		Title:             data.Title,
+		Path:              data.Path,
+		Branch:            data.Branch,
+		liveness:          liveness,
+		inFlightOp:        inFlightOp,
 		// Carried across the restart (#1892). An outage that loses sessions is the
 		// same event that restarts the daemon, so this fact has to come back from
 		// disk or the cap would re-decide it from a Lost state that cannot tell a
 		// finished run from an interrupted one.
-		taskRunActive:        data.TaskRunActive,
-		BacklogItem:          data.BacklogItem,
-		provenance:           provenance{createdBySandbox: data.CreatedBySandbox, createdByOperator: data.CreatedByOperator},
-		backlogRunActive:     data.BacklogRunActive && data.BacklogItem != 0,
-		backlogRunEndedAt:    data.BacklogRunEndedAt,
-		taskRunInterrupted:   data.TaskRunInterrupted && !data.TaskRunActive,
-		taskRunInterruptedAt: data.TaskRunInterruptedAt,
-		taskRunIdleEdgeHeld:  runGateActiveInData(data) && data.TaskRunIdleEdgeHeld,
-		taskRunTurnGateHeld:  runGateActiveInData(data) && data.TaskRunTurnGateHeld,
+		taskRunActive:               data.TaskRunActive,
+		BacklogItem:                 data.BacklogItem,
+		provenance:                  provenance{createdBySandbox: data.CreatedBySandbox, createdByOperator: data.CreatedByOperator},
+		taskRunInterrupted:          data.TaskRunInterrupted && !data.TaskRunActive,
+		taskRunInterruptedByRespawn: data.TaskRunInterrupted && !data.TaskRunActive && data.TaskRunInterruptedByRespawn,
+		taskRunInterruptedAt:        data.TaskRunInterruptedAt,
+		taskRunIdleEdgeHeld:         runGateActiveInData(data) && data.TaskRunIdleEdgeHeld,
+		taskRunTurnGateHeld:         runGateActiveInData(data) && data.TaskRunTurnGateHeld,
 		// Gate on the run still being in flight, mirroring the write side and
 		// the held flag: a finished run's stale observation cannot release the
 		// next run's delivery window.
 		taskRunTurnObservedAt:    taskRunTurnObservedAtFromData(data),
 		taskRunPromptAttemptAt:   taskRunAttemptAt,
 		taskRunPromptBound:       data.TaskRunActive && data.TaskRunPromptBound,
-		limitResetAt:             data.LimitResetAt,
-		limitAgent:               limitAgent,
-		limitAccount:             limitAccount,
-		accountLimitObservations: accountLimitObservations,
 		agentModelChange:         agentModelChangeForLiveness(data.ModelChange, liveness),
 		archiveWarning:           data.ArchiveWarning,
 		callbackUnavailable:      data.CallbackUnavailable,
 		agentConfigSkipped:       append([]string(nil), data.AgentConfigSkipped...),
+		setupHookFailed:          data.SetupHookFailed,
 		lostRestoreFailure:       lostRestoreFailureFromData(data.LostRestoreFailure),
 		lostRestoreWait:          lostRestoreWaitFromData(data.LostRestoreWait),
+		lostAgentGone:            liveness == LiveLost && data.LostAgentGone,
 		rebuildTeardownPending:   data.RebuildTeardownPending,
 		unreachableSince:         unreachableSinceFromData(data.Unreachable),
 		unreachableErr:           unreachableErrFromData(data.Unreachable),
@@ -542,6 +531,12 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 		runtimeProgram:           data.RuntimeProgram,
 		runtimePID:               data.RuntimePID,
 		runtimeStartID:           data.RuntimeStartID,
+		runtimeServerSocket:      data.RuntimeServerSocket,
+		runtimeServerPID:         data.RuntimeServerPID,
+		runtimeServerStartID:     data.RuntimeServerStartID,
+		runtimeServerSessionID:   data.RuntimeServerSessionID,
+		runtimeServerPIDNS:       data.RuntimeServerPIDNS,
+		captureEvidence:          keptCaptureEvidenceFromData(data),
 		Account:                  data.Account,
 		Host:                     data.Host,
 		branchUnpushed:           data.BranchUnpushed,
@@ -551,6 +546,7 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 		accountAgent:             data.AccountAgent,
 		accountAutoSelected:      data.AccountAutoSelected,
 		pendingAccountSwap:       cloneAccountSwapData(data.PendingAccountSwap),
+		offBoxSwapInFlight:       cloneInFlightOffBoxSwap(data.OffBoxSwapInFlight),
 		Prompt:                   data.Prompt,
 		pendingHandoffMission:    data.PendingHandoffMission,
 		handoffDeliveryStatus:    data.HandoffDeliveryStatus,
@@ -562,6 +558,7 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 		// renders nothing, which is the rollforward-safe direction.
 		rootRecreateContext: data.RootRecreateContext,
 		attention:           cloneAttention(data.Attention),
+		dialogHoldFlagged:   data.DialogHoldFlagged,
 	}
 	// The restart twin of the live edge (#5278): a run persisted mid-flight
 	// whose prompt boundary reloads unbound AND whose last send verdict is a
@@ -592,6 +589,8 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 	}
 	instance.dropAttentionIfStoppedLocked()
 	instance.runtimeCleanupStateUnknown = data.RuntimeCleanupStateUnknown
+	instance.restoreLimitClaims(data, limitAgent, limitAccount, accountLimitObservations)
+	instance.hydrateLimitWallShadowOnRestore()
 	// The pending on_complete obligation rides the restart so the daemon can
 	// re-drive the teardown it could not finish (#4162). An archived row cannot
 	// owe its own teardown — mirroring the serialize gate — so a marker that
@@ -654,7 +653,14 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 		hadPersistedCleanupHandle := isSandboxBackendType(data.BackendType) && data.RuntimeCleanup != nil
 		// A preserved unpushed archive keeps its handle on purpose (#5867): its
 		// workspace is still on the host, and a kill of the row must reap it.
-		preservedArchive := liveness == LiveArchived && hadPersistedCleanupHandle && data.keepsPreservedWorkspaceHandle()
+		// The unknown flag alone — e.g. a fail-closed reload whose handle was
+		// nil, or a legacy record that never carried one — is the same
+		// obligation without a handle to rebuild from, so the same gate admits
+		// it: the restoration call rejects the nil handle and installs the
+		// fail-closed sentinel instead of loading the row inert and letting a
+		// later kill run the no-op-success path that orphans the preserved
+		// workspace (#5867).
+		preservedArchive := liveness == LiveArchived && data.keepsPreservedWorkspaceHandle() && (hadPersistedCleanupHandle || data.RuntimeCleanupStateUnknown)
 		if preservedArchive || (liveness != LiveArchived && (data.UserKilled || data.RuntimeCleanupStateUnknown || hadPersistedCleanupHandle)) {
 			backend, teardown, cleanupErr := restoreRuntimeCleanupWithAccount(data.Title, data.BackendType, data.RuntimeCleanup,
 				restoredAccount{Name: data.Account, Agent: data.AccountAgent, Program: data.Program})
@@ -676,8 +682,10 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 					// Legacy/malformed retention records fail closed. Keeping the inert backend
 					// preserves classification while this closure makes Kill return the
 					// unknown-state sentinel, so finishUserKill retains the only record
-					// instead of laundering a missing handle into no-op success.
-					instance.runtimeTeardown = unavailableRuntimeCleanup(data.Title, data.BackendType, cleanupErr)
+					// instead of laundering a missing handle into no-op success. The
+					// refusal names the record's own way out — repair the persisted
+					// handle, or remove what it names and drop the row by hand (#6791).
+					instance.runtimeTeardown = unavailableRuntimeCleanup(instance, data, cleanupErr)
 					// The inert backend carries no cleanup identity, so the next
 					// checkpoint would otherwise publish no RuntimeCleanup AND clear the
 					// unknown flag (an ordinary row reloads with both gone). A subsequent
@@ -689,6 +697,17 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 					// this same fail-closed rebuild instead of laundering the rejected
 					// handle into the orphan the marker exists to prevent.
 					instance.runtimeCleanupStateUnknown = true
+					// Retain the raw rejected handle on the instance so the next
+					// checkpoint can republish it for a preserved archive. The inert
+					// backend's runtimeCleanupData() is nil, so without this retention
+					// toInstanceDataLocked stages nothing and ForStorage's archived
+					// branch erases both the handle and the unknown flag — the exact
+					// laundering write #5867 exists to prevent. A non-archived row's
+					// ForStorage default branch already preserves the unknown flag
+					// across generations, so the retention only matters for the
+					// preserved-archive carve-out; staging it is gated on the
+					// preserved-archive shape in toInstanceDataLocked (#5867).
+					instance.failedRuntimeCleanup = data.RuntimeCleanup.clone()
 				}
 			} else {
 				instance.backend = backend
@@ -780,6 +799,16 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 			// its journal. A later recovery pass may establish the owning path.
 			gw.SetHookResumeDisabled(data.UserKilled || liveness == LiveArchived)
 			gw.SetHookScopeUnitPrefix(data.Worktree.HookScopeUnitPrefix)
+			// Re-arm the setup payload dir the create path armed: a rebuild
+			// after a daemon restart must still overlay what setup_commands
+			// staged (#6667). External (in-place) trees never had a payload;
+			// the local convention is a no-op when nothing was staged. A
+			// hosted instance restored inside its sandbox takes this same
+			// path — its staging lives beside its workspace instead, so the
+			// AF-home dir simply does not exist there.
+			if !data.Worktree.ExternalWorktree {
+				gw.SetSetupOverlayDir(localSetupPayloadDir(id))
+			}
 			instance.gitWorktree = gw
 			instance.worktreeMissing = data.Worktree.Missing
 			instance.worktreeMissingReason = data.Worktree.MissingReason
@@ -913,10 +942,8 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 		return instance, nil
 	}
 
-	if rc != nil {
-		instance.restoreCtx.Store(rc)
-		defer instance.restoreCtx.Store(nil)
-	}
+	instance.restoreCtx.Store(loadContext(rc)) // one config answer per load (#7077)
+	defer instance.restoreCtx.Store(nil)
 	if err := instance.Start(false); err != nil {
 		if retainsInertInstance(err) {
 			// A sibling probe or the live agent's in-place scope upgrade did not
@@ -926,20 +953,7 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 			return inertReturn(), nil
 		}
 		if restoreDeferred(err) {
-			// The tmux session is gone and its persisted worktree is missing:
-			// the spawn-dir seam refused a respawn that tmux would have
-			// silently placed in the server's cwd (#5172). Load the row Lost
-			// (started, so SaveInstances keeps the record and
-			// lostSessionWantsRestore admits it) instead of dropping it — the
-			// daemon's lost-restore loop owns the rebuild-then-respawn path,
-			// and it can only reach a row that materialized.
-			instance.mu.Lock()
-			instance.assignLivenessLocked(LiveLost)
-			instance.started = true
-			instance.dropAttentionIfStoppedLocked()
-			instance.touchLocked()
-			instance.mu.Unlock()
-			return instance, nil
+			return instance.deferToLostRestore(err), nil
 		}
 		return nil, err
 	}

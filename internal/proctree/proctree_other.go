@@ -61,3 +61,31 @@ func readWorkingDir(int) (string, bool) {
 func openWorkingDir(int) (*os.File, string, bool) {
 	return nil, "", false
 }
+
+func openFilePaths(int) (map[string]struct{}, error) {
+	return nil, ErrUnsupportedPlatform
+}
+
+func holdsPipeEnd(int, []PipeEnd) (bool, error) {
+	return false, ErrUnsupportedPlatform
+}
+
+func checkPipePair(uint64, uint64) error {
+	return ErrUnsupportedPlatform
+}
+
+func groupMembers(int) ([]Process, error) {
+	return nil, ErrUnsupportedPlatform
+}
+
+func ptySlaveIndices(int) ([]PtyIndex, error) {
+	return nil, ErrUnsupportedPlatform
+}
+
+func ptyMasterFdIndices(int) ([]PtyFdIndex, error) {
+	return nil, ErrUnsupportedPlatform
+}
+
+func ptyMasterFdIndex(int, int) (PtyIndex, bool) {
+	return PtyIndex{}, false
+}

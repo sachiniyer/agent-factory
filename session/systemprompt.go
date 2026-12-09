@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
+	"github.com/sachiniyer/agent-factory/internal/shellquote"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
@@ -35,7 +36,7 @@ import (
 // generated plugin artifacts must never carry a verbatim copy of the "you are
 // running inside af" opening, which is false for the audience that installed
 // them.
-const afUsageReference = afUsageIntroInside + "\n\n" + afUsageDispatched + "\n\n" + afUsageBody + "\n\n" + afUsageProposalsInside + "\n\n" + afUsageBacklogInside + "\n\n" + afUsageAttentionInside + "\n\n" + afUsageOutroInside + "\n\n" + afUsageOutro
+const afUsageReference = afUsageIntroInside + "\n\n" + afUsageDispatched + "\n\n" + afUsageBody + "\n\n" + afUsageProposalsInside + "\n\n" + afUsageAttentionInside + "\n\n" + afUsageOutroInside + "\n\n" + afUsageOutro
 
 // afUsageReferenceCallbackless replaces afUsageReference for an instance that
 // has NO af callback — a sandbox session whose credential could not be minted
@@ -103,7 +104,7 @@ const AfInstallCommand = `curl -fsSL https://raw.githubusercontent.com/sachiniye
 // did.
 const (
 	afTabsLead         = `Tabs (extra processes and views in your instance's worktree; no limit on how many). `
-	afTabsRestrictions = `Shell and process tabs require a local session; web and VS Code tabs work on remote sessions too — an external HTTPS URL is framed directly, a loopback target (--port is loopback) shows whatever listens on that port inside the session's own workspace, and a VS Code tab opens the editor running on the session's host (code-server or openvscode-server must be installed there). `
+	afTabsRestrictions = `Shell and process tabs work on a remote session only when its agent-server advertises ` + "`tab-api`" + ` (a current build does; an older one keeps the refusal); web and VS Code tabs work on remote sessions too — an external HTTPS URL is framed directly, a loopback target (--port is loopback) shows whatever listens on that port inside the session's own workspace, and a VS Code tab opens the editor running on the session's host (code-server or openvscode-server must be installed there). `
 	afTabsTail         = `The <title> is the target session — for your own, get it from "af sessions whoami". Tabs are how you put something in front of the user; use them instead of an external browser, editor, or global tool.`
 	afTabLineShell     = `  af sessions tab-create <title> --kind shell                    Terminal tab running $SHELL in the worktree (the same Terminal the TUI/web opens)`
 	afTabLineProcess   = `  af sessions tab-create <title> --command <cmd> [--name <tab>]   Process tab running <cmd> in the worktree; prints the tab name; persists across restarts`
@@ -132,7 +133,7 @@ Sessions (one agent per isolated worktree):
   af sessions retry-limit <title>                      Retry a usage-limit resume or an inspected, unconfirmed handoff
   af sessions retry-limit <title> --delivered           Mark an inspected handoff mission delivered (no resend); only after confirming it landed
   af sessions restore <title>                          Restore an archived, lost, or dead session
-  af sessions prune --older-than <dur> [--all]            Dry-run: list reclaimable archived-session worktrees (af writes nothing)
+  af sessions prune --older-than <dur> [--all] [--apply [--yes]]  List reclaimable archived worktrees (dry run); --apply deletes them, keeping the branch
 
 Never rebind an af worktree to another lane's branch with "git checkout -B", "git switch -C", or a direct ref/HEAD write. Those commands bypass Git's ordinary worktree collision refusal and can turn the other lane's unchanged index into a staged revert when the branch moves. Use "af sessions handoff --to <agent> -- <title>" to continue in the existing worktree, or create a session on a different branch.
 
@@ -148,8 +149,6 @@ Tasks (deliver a prompt on a cron schedule, or whenever a long-running watch scr
   af tasks remove <id-or-name>
 Without --target-session each run creates a fresh session; {{line}} in a watch prompt is replaced by the emitted stdout line. On update, setting one trigger clears the other, --target-session "" reverts to session-per-run, and --project-path moves the task to another project (--repo still scopes its current project). A task is bound to one project at creation and "tasks add" echoes the binding as project_path — check it matches the project you meant, and never create a task from a scratch clone of a repo, which binds the automation to the clone instead of the real project. The background daemon runs all schedules; "af daemon install" / "af daemon uninstall" manage its login autostart.
 
-` + afBacklogSection + `
-
 Root-agent configuration (global unless --project <id-or-path> selects a personal project override):
   af config set root_agent <compact-json>             Merge the enabled/program profile as one table
   af config set root_agent.enabled <bool>             Enable or disable the singleton profile
@@ -158,32 +157,6 @@ Root-agent configuration is frozen at daemon start. An already-running root sess
 
 Creating or prompting a session: the prompt is the entire contract, because the receiving agent inherits no context from your conversation. State everything it needs, including the expected output shape, e.g. "Open a PR titled X, link it back, do not merge" or "Write a report to <file> and stop; no code changes".`
 
-// afBacklogSection is the backlog part of afUsageBody, a constant of its own so
-// guidance can drop it where the backlog is unreachable (guidanceCaps.HostStores).
-// It teaches reading and adding drafts only: queueing and starting items are the
-// user's, so an agent outside an item session does them only when asked.
-const afBacklogSection = `Backlog (one project's work items in a strict order; ids are B-12 or 12; items you add are always drafts; do not queue or start items unless the user asks):
-  af backlog list [--all] [--state <s>]                Items in order, as a tree, with each one's state (--all includes done and dropped)
-  af backlog show <id>                                 One item: body, state and reason, waits-on, children, runs, and thread
-  af backlog add <title> [--body <text or ->] [--parent <id>] [--waits-on <id>,…]  Add one draft item
-  af backlog add --file <path or ->                    Add or update many items at once from JSON: {"proposal": "<slug>", "items": [{"key", "title", "body", "parent", "waits_on", "program", "sequential"}]}; every item needs a title; parent and waits_on take a key (a string) or an item id (a number, such as 12), and "12" or "B-12" as a string is read as a key; with "proposal" set, an item with the same proposal and key is updated, not added again`
-
-// afUsageBacklogInside is inside-only: --self resolves the calling session, so
-// it works only in a session af started for a backlog item. The refused list is
-// the one api/backlog_self.go enforces; TestItemSessionGuidanceNamesEveryRefusal
-// (api) derives that list from the commands and pins this sentence to it.
-const afUsageBacklogInside = `Backlog items: when af started your session for a backlog item (your first prompt says "You are working on backlog item B-12"), report through that item, not only in your reply:
-  af backlog done --self [--pr <url>]                  The work is finished; the item goes to the user for review. Pass --pr when you opened a pull request
-  af backlog ask --self <text>                         Ask the user a question on the item, then stop and wait; the answer arrives in this session as a prompt
-  af backlog ask --self <text> --handoff-file <path or ->  The same, with notes (at most 8 KB) for a later run of the item; the user sees them in af backlog inbox
-  af backlog note --self <text>                        Add a note to the item's thread; nobody is notified
-` + AfBacklogItemSessionRefusals + ` If you need one of them, ask with "af backlog ask --self". Do not create other af sessions from an item session.`
-
-// AfBacklogItemSessionRefusals is the sentence of afUsageBacklogInside that names
-// what an item session cannot run. It is exported only so the api package, which
-// owns those refusals, can pin it to them.
-const AfBacklogItemSessionRefusals = `From an item session af refuses these, which are the user's: add, edit, move, queue, draft, review, reopen, start, done <id>, drop, delete, note <id>, answer, run, pause, unpause, archive, unarchive, and changing the runner or budget.`
-
 // afUsageProposalsInside names only the entry points; the working rules are
 // printed by af proposal start and attach, so they can change without a
 // skill update. Proposal commands need a session, so plugins do not get it.
@@ -191,7 +164,7 @@ const afUsageProposalsInside = `Proposals: when the user asks to make a proposal
 
 // afSkillDescriptionInside is AfSkillDescription for an agent inside an af
 // session, where proposal commands work.
-const afSkillDescriptionInside = "Manage Agent Factory (af) sessions, tabs, scheduled tasks, proposals, the backlog, and the daemon via the af CLI"
+const afSkillDescriptionInside = "Manage Agent Factory (af) sessions, tabs, scheduled tasks, proposals, and the daemon via the af CLI"
 
 // afProposalTrigger is the activation text for proposal requests. Agents load a
 // skill body only when the request matches its description, and "make a
@@ -213,7 +186,7 @@ const afUsageOutroInside = `Finishing up: when the user confirms your work is co
 const afUsageOutroPlugin = `Finishing up: the sessions you create keep running after this conversation ends — they are separate agents in their own worktrees, not part of this one. When work in a session is done and reviewed, archive it with "af sessions archive <title>": non-destructive, the worktree is moved out, nothing is deleted, and it comes back with "af sessions restore <title>". Prefer archiving over "af sessions kill <title>", which permanently removes af-owned workspaces; uncommitted changes and unpushed commits there can be lost. "af sessions whoami", "af sessions archive --self", and "af sessions attention --self" resolve the CALLING session, so they only work from inside a session af launched — from here, always name the session.`
 
 // afUsageOutro closes the reference for both audiences.
-const afUsageOutro = `Maintenance: af version, af debug (print resolved config), af upgrade (self-upgrade). Never run "af reset": it kills every session and deletes ALL linked worktrees and their branches across repos.`
+const afUsageOutro = `Maintenance: af version, af debug (print resolved config), af upgrade (self-upgrade). Never run "af reset": it kills every session and deletes every worktree and branch af created for its sessions across repos.`
 
 // shellQuote wraps a string in single quotes, escaping any embedded single
 // quote with the standard POSIX idiom:
@@ -228,10 +201,10 @@ const afUsageOutro = `Maintenance: af version, af debug (print resolved config),
 //
 // It quotes UNCONDITIONALLY, so the empty string renders as a quoted empty word
 // rather than vanishing — unlike config.ShellQuotePath, which returns ""
-// unchanged. See internal/shellquote for why the tree's quoters are not
-// interchangeable.
+// unchanged. The body delegates to internal/shellquote.QuoteAll; that package's
+// doc maps the quoters that remain genuinely different.
 func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
+	return shellquote.QuoteAll(s)
 }
 
 // injectSystemPrompt injects Agent Factory instructions into the session.
@@ -313,9 +286,15 @@ type launchEnv struct {
 	workDir     string
 }
 
-// launchEnvFor is the launch environment of session i starting in workDir.
-func launchEnvFor(i *Instance, workDir string) launchEnv {
-	return launchEnv{passthrough: SessionEnvPassthroughForInstance(i), workDir: workDir}
+// launchEnvFor is the launch environment of session i starting in workDir. It
+// fails, rather than answer the global config's pass-through list, when the
+// project's config cannot be read (#7077).
+func launchEnvFor(i *Instance, workDir string) (launchEnv, error) {
+	passthrough, err := SessionEnvPassthroughForInstance(i)
+	if err != nil {
+		return launchEnv{}, err
+	}
+	return launchEnv{passthrough: passthrough, workDir: workDir}, nil
 }
 
 // injectSystemPromptWithEnv is injectSystemPrompt for a launch whose
@@ -334,15 +313,6 @@ func injectSystemPromptWithEnv(resolved string, target skillTarget, caps guidanc
 		// and claude's --plugin-dir is repeatable, so one in a user's
 		// program_overrides is additive rather than a conflict.
 		out := resolved + " --plugin-dir " + shellQuote(pluginDir)
-		// Opt-in plan-usage tap ([backlog] plan_usage): nothing is added, and
-		// nothing logged, unless the user turned it on.
-		if planUsageEnabled() {
-			if hasSettingsFlag(resolved) {
-				log.WarningLog.Printf("plan usage: the claude command already passes --settings, so af does not add its status line tap")
-			} else if settings := planTapSettings(target.root); settings != "" {
-				out += " --settings " + shellQuote(settings)
-			}
-		}
 		return out
 	case tmux.ProgramCodex:
 		if _, err := ensureCodexSkillDir(target); err != nil {

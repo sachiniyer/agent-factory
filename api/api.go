@@ -160,9 +160,12 @@ func findInstanceByTitle(title string) (*session.InstanceData, string, error) {
 	if len(gaps) > 0 {
 		return nil, "", fmt.Errorf("session %q not found; %s", title, strings.Join(gaps, "; "))
 	}
-	// Wrap the sentinel so a clean miss stays distinguishable from an
-	// under-read one (#861); the user-facing text is unchanged.
-	return nil, "", fmt.Errorf("session %q %w", title, errTitleNotFound)
+	// The none-held half of the contract (#6882): this scan already spanned
+	// every project, so the miss says no project holds the title and how to
+	// scope the next lookup rather than a bare "not found" that reads as data
+	// loss. Its Unwrap keeps the clean-miss sentinel distinguishable from an
+	// under-read one (#861).
+	return nil, "", unscopedTitleMiss(title)
 }
 
 // repoPathsOf lists the repo paths of matched sessions, for the ambiguous-title
@@ -320,6 +323,28 @@ func corruptedReposError(corrupted []string) error {
 		len(corrupted), corruptedRepoPaths(corrupted), corruptedRepoRepairHint)
 }
 
+// unconfirmedLiveProjection coerces a disk-only row's live-state claim into
+// the verdict a LIVE daemon gives a record it could not materialize (#6882
+// review): the persisted liveness is the last-saved value, not an observation,
+// and the snapshot's silence on this row is exactly the daemon failing to
+// confirm it. Reporting a live liveness as Lost keeps `sessions watch` from
+// completing on a stale "ready" and `sessions get` from displaying confirmed
+// idle — both consumers fail toward "cannot be proven", which is the truth.
+// Terminal and unset liveness pass through: an archived or already-lost row is
+// an honest record, and a liveness-less legacy row has no claim to retract.
+//
+// Deliberately applied only where a RUNNING daemon's snapshot missed the row —
+// the daemon-down fallback still reports last-known state, since with nothing
+// to contradict it the persisted value is the best answer there is.
+func unconfirmedLiveProjection(d session.InstanceData) session.InstanceData {
+	switch session.RecordedLiveness(d) {
+	case session.LiveRunning, session.LiveReady, session.LiveLimitReached:
+		d.Liveness = session.LiveLost
+		d.IdleReason = session.IdleReasonFor(d)
+	}
+	return d
+}
+
 // diskListSessions is the disk-read fallback for `sessions list` when no daemon
 // is reachable (#1029 PR 2). It reproduces the pre-daemon read behavior exactly
 // — repo-scoped or all-repos, keeping the loud corrupt-file error on the
@@ -430,9 +455,9 @@ func diskWhoami(tmuxName string) (*session.InstanceData, error) {
 		gaps = append(gaps, corruptedReposSuffix(corrupted))
 	}
 	if len(gaps) > 0 {
-		return nil, fmt.Errorf("no Agent Factory session found for tmux session %q; %s", tmuxName, strings.Join(gaps, "; "))
+		return nil, fmt.Errorf("%w for tmux session %q; %s", errSelfNotFound, tmuxName, strings.Join(gaps, "; "))
 	}
-	return nil, fmt.Errorf("no Agent Factory session found for tmux session %q", tmuxName)
+	return nil, fmt.Errorf("%w for tmux session %q", errSelfNotFound, tmuxName)
 }
 
 func repoHasInstanceTitle(repoID, title string) (bool, error) {
@@ -716,8 +741,6 @@ func silenceCobraOutput() {
 	ProjectsCmd.SilenceErrors = true
 	ProposalCmd.SilenceUsage = true
 	ProposalCmd.SilenceErrors = true
-	BacklogCmd.SilenceUsage = true
-	BacklogCmd.SilenceErrors = true
 	if root := SessionsCmd.Root(); root != nil {
 		root.SilenceUsage = true
 		root.SilenceErrors = true
@@ -833,7 +856,7 @@ func init() {
 	sessionsListCmd.Flags().StringArrayVar(&sessionsListStatusesFlag, "status", nil,
 		fmt.Sprintf("Filter by lifecycle status; repeat for more than one (%s). Matches each row's liveness_name; status_name names the legacy status integer and is not a filter value",
 			strings.Join(session.LivenessNameList(), ", ")))
-	sessionsListCmd.Flags().DurationVar(&sessionsListMaxAgeFlag, "max-age", 0, "Only list sessions created within this duration (for example 24h)")
+	sessionsListCmd.Flags().Var(ageDurationFlag{&sessionsListMaxAgeFlag}, "max-age", "Only list sessions created within this duration (for example 24h or 7d)")
 	sessionsListCmd.Flags().IntVar(&sessionsListLimitFlag, "limit", 0, "Return at most N sessions after filtering (must be greater than 0 when set; omitted is unbounded)")
 
 	SessionsCmd.AddCommand(sessionsListCmd)
@@ -853,6 +876,7 @@ func init() {
 	SessionsCmd.AddCommand(newSessionsAttentionCmd())
 	SessionsCmd.AddCommand(sessionsHandoffCmd)
 	SessionsCmd.AddCommand(sessionsRetryLimitCmd)
+	SessionsCmd.AddCommand(sessionsSetConversationCmd)
 	// The escape hatch for recovery's refusal to reap a reachable sandbox without
 	// pushing it first (#2923). Per-command and per-session on purpose — the
 	// refusal names this exact invocation, and no config key restores the
@@ -862,7 +886,7 @@ func init() {
 	SessionsCmd.AddCommand(sessionsRestoreCmd)
 
 	sessionsPruneCmd.Flags().StringVar(&sessionsPruneOlderThanStr, "older-than", "",
-		"Report sessions archived longer than this duration ago (required, for example 720h for thirty days)")
+		"Report sessions archived longer than this duration ago (required, for example 30d or 720h for thirty days)")
 	sessionsPruneCmd.Flags().BoolVar(&sessionsPruneApplyFlag, "apply", false,
 		"Delete the archived worktrees the dry run lists (the branch is kept; the row stays as a pruned tombstone)")
 	sessionsPruneCmd.Flags().BoolVar(&sessionsPruneYesFlag, "yes", false,

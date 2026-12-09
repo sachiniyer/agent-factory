@@ -110,6 +110,9 @@ var sandboxStringClasses = map[reflect.Type]map[string]fieldSpec{
 	reflect.TypeFor[RenameTabResponse]():             {"name": callerText},
 	reflect.TypeFor[ReorderTabResponse]():            {"name": callerText},
 	reflect.TypeFor[SendPromptResponse]():            {"status": closedVocab("delivery status enum")},
+	// The refusal clause is daemon-composed text, not a closed vocabulary — it
+	// could embed a detail a sandbox must not read. Withheld like warning above.
+	reflect.TypeFor[SetConversationResponse](): {"reason": withheld},
 	// SetAttention answers with the one session the owner id resolved to: its id and
 	// its title, which the sandbox itself supplied. The reason a caller sets is never
 	// echoed, and the projected row drops attention entirely.
@@ -128,6 +131,11 @@ var sandboxStringClasses = map[reflect.Type]map[string]fieldSpec{
 var sandboxRunStatusHeads = map[string]bool{
 	"started": true, "sent": true, "sent-unverified": true, "sent-unconfirmed": true, "errored": true, "deferred": true, "parked": true,
 	"dropped": true, "stopped": true, "skipped": true, "ok": true,
+	// aborted is the head of the interrupted-run family the daemon persists on
+	// shutdown draining (taskStatusAbortedShutdown) and runtime replacement
+	// (taskStatusAbortedRuntimeReplaced). It is its own head (no ':'), so a
+	// closed-vocabulary consumer needs it listed — same rule as the sent-* heads.
+	"aborted": true,
 }
 
 // sandboxRunStatusHead projects a run status to its closed head, or "" when the head

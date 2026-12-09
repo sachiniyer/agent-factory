@@ -138,12 +138,12 @@ func TestPreSpawnProbeTreatsSocketMissingAsAbsentRegardlessOfServerCheck(t *test
 // answering unknown makes its retrying caller loop (TestDeleteTabConsentEvidence
 // hung on every OS). It reaches its answer from tmux's reply alone.
 func TestPreSpawnProbeNeverConsultsTheServerCheck(t *testing.T) {
-	prev := tmuxServerProcessPIDs
-	tmuxServerProcessPIDs = func() []int {
+	prev := socketOwnerSweep
+	socketOwnerSweep = func(string) socketSweep {
 		t.Error("the pre-spawn probe consulted the live-server check; it must answer from tmux's reply alone")
-		return []int{0}
+		return socketSweep{unprobed: true}
 	}
-	t.Cleanup(func() { tmuxServerProcessPIDs = prev })
+	t.Cleanup(func() { socketOwnerSweep = prev })
 
 	_, known := probeSession(socketMissingExecutor(t), "af_new_agent")
 	require.True(t, known)
@@ -212,18 +212,6 @@ func TestRestoreStillRespawnsWhenNoServerHoldsTheSocket(t *testing.T) {
 	require.True(t, a.known)
 	require.False(t, a.exists)
 	require.False(t, a.socketGone)
-}
-
-// (c) pre-spawn of a NEW name, and the read-only legacy kind, never hold socket-
-// ENOENT unknown whatever the server check says.
-func TestNewNameAndReadOnlyKindsTreatSocketGoneAsAbsent(t *testing.T) {
-	pinSocketClaimProof(t, true)
-	t.Cleanup(PinServerProbeForTest(os.Getpid()))
-	for _, kind := range []probeKind{probeNewName, probeReadOnly} {
-		a := probeSessionAs(context.Background(), socketMissingExecutor(t), "af_new", kind)
-		require.True(t, a.known)
-		require.False(t, a.exists)
-	}
 }
 
 // A refused restore changes nothing about the session object: once the socket

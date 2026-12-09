@@ -123,7 +123,23 @@ func (i *Instance) agentServerLocked() AgentServer {
 			// state so auto-recovery is never stranded.
 			i.agentSrv = &deadRemoteAgentServer{title: i.Title, teardown: i.runtimeTeardown}
 		default:
-			i.agentSrv = &localAgentServer{inst: i}
+			las := &localAgentServer{inst: i}
+			// Rehydrate the recorder from the durable store the agent-server
+			// process installed at startup (#7793): a restarted agent-server
+			// inherits the terminal verdict + tombstone the prior process
+			// reached, so the durable in-flight record's restart reconcile
+			// gets THIS swap's own verdict back rather than the anonymous
+			// "none" a fresh recorder answers. nil for the daemon's in-process
+			// local sessions, which keep the recorder process-memory — the
+			// agent-server's install wires the store whatever the dir's
+			// writability (#7907): an unwritable dir is surfaced loudly at
+			// startup, and the recorder still rehydrates what it can read and
+			// checkpoints exactly as on master.
+			if i.durableAccountSwapStore != nil {
+				las.acctSwap.store = i.durableAccountSwapStore
+				las.acctSwap.restore(i.durableAccountSwapRecord)
+			}
+			i.agentSrv = las
 		}
 	}
 	return i.agentSrv
@@ -164,9 +180,10 @@ type baselineUpdateBackend interface {
 // captureAwareUpdateBackend additionally reports whether its probe actually
 // captured the pane. Only the tmux implementation can distinguish "unchanged
 // or empty" from "capture-pane failed"; every other backend's narrower
-// contract already asserts the observation ran (#5221 review).
+// contract already asserts the observation ran (#5221 review). It also marks
+// a changed capture that is only a viewer resize's reflow (#7434).
 type captureAwareUpdateBackend interface {
-	HasUpdatedObserved(*Instance) (updated bool, hasPrompt bool, content string, baseline bool, captured bool)
+	HasUpdatedObserved(*Instance) (updated bool, hasPrompt bool, content string, baseline bool, captured bool, reflow bool)
 }
 
 func (s *localAgentServer) Provision(firstTimeSetup bool) error {
@@ -199,13 +216,19 @@ func (s *localAgentServer) Snapshot() (Observation, error) {
 	// reports the narrower contract, which already asserts its observation
 	// ran. Only the tmux path can prove a probe returned nothing.
 	captured := true
+	var reflow bool
 	switch aware := b.(type) {
 	case captureAwareUpdateBackend:
-		updated, hasPrompt, content, baseline, captured = aware.HasUpdatedObserved(s.inst)
+		updated, hasPrompt, content, baseline, captured, reflow = aware.HasUpdatedObserved(s.inst)
 	case baselineUpdateBackend:
 		updated, hasPrompt, content, baseline = aware.HasUpdatedWithBaseline(s.inst)
 	default:
 		updated, hasPrompt, content = b.HasUpdated(s.inst)
+	}
+	// The gate ran above, so its hold notice is this snapshot's (#7635).
+	var dialogHold *DialogHold
+	if holder, ok := b.(dialogHoldBackend); ok {
+		dialogHold = holder.DialogHold(s.inst)
 	}
 	return Observation{
 		Updated:     updated,
@@ -214,6 +237,8 @@ func (s *localAgentServer) Snapshot() (Observation, error) {
 		Content:     content,
 		ModelChange: b.AgentModelChange(s.inst),
 		Captured:    captured,
+		Reflow:      reflow,
+		DialogHold:  dialogHold,
 	}, nil
 }
 
@@ -235,7 +260,7 @@ func (s *localAgentServer) Preview(tab int, full bool) (PreviewSnapshot, error) 
 		started := s.inst.started
 		s.inst.mu.RUnlock()
 		if ts != nil && started {
-			if content, above, known, cerr := captureVisibleWithCount(ts); cerr == nil {
+			if content, above, known, cerr := captureVisibleWithCount(ts, false); cerr == nil {
 				snap := previewSnapshotWithModes(content, ts)
 				snap.LinesAbove, snap.LinesAboveKnown = above, known
 				return snap, nil
@@ -308,6 +333,11 @@ func (s *localAgentServer) PreviewByID(tabID string, full bool) (PreviewSnapshot
 	return s.inst.PreviewTabSnapshotByID(tabID, full)
 }
 
+// PreviewRowsByID implements RowsPreviewer.
+func (s *localAgentServer) PreviewRowsByID(tabID string, full bool) (PreviewSnapshot, error) {
+	return s.inst.PreviewTabRowsSnapshotByID(tabID, full)
+}
+
 // ctxPreviewBackend is the optional backend capability for a pane capture bound to
 // a context (the local tmux runtime). When the backend supports it, PreviewContext
 // threads ctx down to the capture so a cancelled readiness wait kills the in-flight
@@ -345,6 +375,17 @@ func (s *localAgentServer) Alive() (bool, error) {
 func (s *localAgentServer) SendPrompt(prompt string) error {
 	_, err := s.SendPromptWithStatus(prompt)
 	return err
+}
+
+// BoundDraftStillStaged forwards the staged-draft recheck (#7545) to the
+// backend when it can read bound composer evidence — the local tmux backend
+// can; anything else reports StagedDraftNoEvidence so the daemon's watch
+// never arms on an answer it cannot make.
+func (s *localAgentServer) BoundDraftStillStaged() (StagedDraftRead, string) {
+	if checker, ok := s.inst.currentBackend().(stagedDraftBackend); ok {
+		return checker.BoundDraftStillStaged(s.inst)
+	}
+	return StagedDraftNoEvidence, "the backend cannot read bound composer evidence"
 }
 
 func (s *localAgentServer) SendPromptWithStatus(prompt string) (PromptDeliveryStatus, error) {
@@ -619,5 +660,15 @@ func (s *localAgentServer) Kill(trustLiveGeneration bool) error {
 	for _, br := range brokers {
 		br.close()
 	}
+	// Kill never retires the durable swap record (#7897): retirement happens
+	// only at the explicit Kill RPC, whose handler calls
+	// Instance.RetireDurableAccountSwapRecord itself after this kill succeeds
+	// (row-removal kills AND archive teardown both call it — archive keeping
+	// its row is safe because archive refuses a session with an in-flight
+	// swap). Every signal-driven path that lands here — a host reboot's
+	// SIGTERM through shutdownWorkspace, a restart's pre-launch
+	// stopUnadoptedServer on a never-launched server — keeps the record for
+	// the reattach's restart to rehydrate in this same session dir; the
+	// mktemp reap's own rm -rf covers the SIGTERM-then-reap case.
 	return s.inst.currentBackend().Kill(s.inst, trustLiveGeneration)
 }

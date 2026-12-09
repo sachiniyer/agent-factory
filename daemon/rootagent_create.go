@@ -7,7 +7,6 @@ import (
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/session"
-	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
 // THE ROOT CREATE, OFF THE POLL GOROUTINE (#3721).
@@ -60,6 +59,12 @@ type rootCreateJob struct {
 	resolution config.RootAgentResolution
 	identity   *resolvedProjectRoot
 	inst       *session.Instance
+	// ticket is this create's claim to commit, minted by launchRootCreate as
+	// its in-flight mark and withdrawn by a delete (rootagent_carry.go).
+	ticket *rootCreateTicket
+	// layers is the snapshot the sweep admitted this create against, so the
+	// launch re-asks the tombstone question exactly as the admission did.
+	layers *rootAgentSnapshot
 }
 
 // launchRootCreate starts one create for this repo, or does nothing because one
@@ -104,7 +109,21 @@ func (m *Manager) launchRootCreate(job rootCreateJob) {
 	if _, inFlight := m.rootCreatesInFlight[job.repo.ID]; inFlight {
 		return
 	}
-	m.rootCreatesInFlight[job.repo.ID] = job.repo.WorkspacePath()
+	// The admission's tombstone check, again, in the section that mints the
+	// ticket (PR #7190 review R1). The sweep checked in an earlier m.mu
+	// section, and a delete that suppressed in between found no ticket to
+	// withdraw. Now suppression either precedes this check or finds the ticket.
+	// Same layers as the admission, so an occupant admitted on a released
+	// tombstone is admitted here too; the next tick takes the suppressed path.
+	layers := job.layers
+	if layers == nil {
+		layers = m.rootAgentLayers.Load()
+	}
+	if m.rootDeletionTombstoneApplies(layers, job.repo.ID) {
+		return
+	}
+	job.ticket = &rootCreateTicket{repoID: job.repo.ID, workspace: job.repo.WorkspacePath()}
+	m.rootCreatesInFlight[job.repo.ID] = job.ticket
 	m.rootCreateWG.Add(1)
 
 	// Both defers are registered before any work, so every exit path of
@@ -166,8 +185,8 @@ func (m *Manager) waitRootAgentCreates() {
 func (m *Manager) waitRootAgentCreatesForShutdown() {
 	m.mu.Lock()
 	pending := make([]string, 0, len(m.rootCreatesInFlight))
-	for _, workspace := range m.rootCreatesInFlight {
-		pending = append(pending, workspace)
+	for _, ticket := range m.rootCreatesInFlight {
+		pending = append(pending, ticket.workspace)
 	}
 	m.mu.Unlock()
 	if len(pending) > 0 {
@@ -178,6 +197,15 @@ func (m *Manager) waitRootAgentCreatesForShutdown() {
 	m.waitRootAgentCreates()
 }
 
+// primeRootCreateConfig reads the root's project config once, with a launch's
+// patience, into the snapshot its heal and create share (#7084). A seam so
+// tests can stand in a config that stops answering after the reap.
+var primeRootCreateConfig = session.PrimeRestoreContext
+
+// testHookRootAfterReap runs once a heal has reaped the dead root's record —
+// the point past which a refusal would cost the carried state.
+var testHookRootAfterReap = func() {}
+
 // runRootCreate is everything past the create boundary for one candidate: prove
 // the checkout, reap a dead record, resolve the program, settle the conversation
 // to resume, create the session, and record the outcome in the same ensure state
@@ -187,6 +215,29 @@ func (m *Manager) runRootCreate(job rootCreateJob) {
 	stateKey, st, repo := job.stateKey, job.st, job.repo
 	resolution, identity, inst := job.resolution, job.identity, job.inst
 	workspace := repo.WorkspacePath()
+	// The workspace resolved for comparison with a delete's path, taken here
+	// because resolving touches the filesystem and m.mu must not wait on it.
+	compareWorkspace := m.resolveRootCreateWorkspace(job.ticket, workspace)
+
+	// The project config first, and ALL of it, before the reap below can destroy
+	// the record that holds the conversation (#2616) and tab roster (#2628) the
+	// heal carries. One snapshot, read here with a launch's patience, answers the
+	// program, the transcript program and every config read the create makes
+	// (CreateSessionRequest.configSnapshot): a config that cannot be read
+	// refuses this pass with nothing changed and the next one retries (#7079),
+	// and a load spike after the reap can no longer make the create refuse and
+	// bring root back blank (#7084).
+	primed, err := primeRootCreateConfig(workspace)
+	if session.IsProjectConfigUnknown(err) {
+		m.rootEnsureFailed(stateKey, st, rootConfigUnknownError(resolution.RootAgent, err))
+		return
+	}
+	projectConfig, projectErr := primed.ResolvedConfigFor(workspace)
+	program, err := rootAgentProgramFromResolution(workspace, resolution.RootAgent, projectConfig, projectErr)
+	if err != nil {
+		m.rootEnsureFailed(stateKey, st, err)
+		return
+	}
 
 	// What the vanished root was, snapshotted before the reap deletes the record
 	// that holds it: the conversation it was in (#2616) and the tabs it had open
@@ -197,6 +248,13 @@ func (m *Manager) runRootCreate(job rootCreateJob) {
 		carried    reapedRootState
 		reapedRoot bool
 	)
+	// What an earlier heal carried, if its create failed after its reap
+	// (rootagent_carry.go). It is the last working root's, so it outranks a
+	// record reaped since: no replacement has launched, and any record reaped
+	// meanwhile is a failed one. carryRef is the carry this create resumes,
+	// held on st until its commit and compared there (rootCommitRefusalLocked).
+	carryRef, held := m.heldRootCarryRef(st, repo, identity)
+	haveHeld := carryRef != nil
 
 	if inst != nil {
 		// PROVE THE CHECKOUT BEFORE DESTROYING THE RECORD (#3366). Below
@@ -236,7 +294,14 @@ func (m *Manager) runRootCreate(job rootCreateJob) {
 		// tab, an editor — would vanish with the record that listed it.
 		m.warn().Printf("root agent for %s is gone (tmux vanished); attempting to reap and re-create it in place", workspace)
 		var err error
-		carried, reapedRoot, err = m.reapDeadRoot(repo.ID, inst)
+		carried, reapedRoot, err = m.reapDeadRoot(repo.ID, inst, func(reaped reapedRootState) {
+			// A held carry outranks the record reaped since, and a withdrawn
+			// ticket means a delete suppressed while the reap tore down: what it
+			// reaped is the deleted project's, so nothing is held (F1).
+			if !haveHeld && (job.ticket == nil || !job.ticket.withdrawn) {
+				carryRef = m.installRootCarryLocked(st, repo, identity, compareWorkspace, reaped)
+			}
+		})
 		if err != nil {
 			m.rootEnsureFailed(stateKey, st, fmt.Errorf("failed to remove dead root record: %w", err))
 			return
@@ -244,30 +309,24 @@ func (m *Manager) runRootCreate(job rootCreateJob) {
 		if !reapedRoot {
 			return
 		}
+		testHookRootAfterReap()
+	}
+	if haveHeld {
+		m.warn().Printf("root agent for %s: re-creating it with the conversation and tabs its last heal carried; that heal's create failed after the reap", workspace)
+		carried, reapedRoot = held, true
 	}
 
-	program := rootAgentProgramForProfile(workspace, resolution.RootAgent)
-	skipRecordedResume := false
-	if carried.conversation.Agent == tmux.ProgramClaude && carried.conversation.HasID() {
-		transcriptProgram, resolveErr := rootAgentTranscriptProgram(workspace, resolution.RootAgent)
-		state, inspectErr := session.ClaudeProjectConversationState{}, resolveErr
-		if inspectErr == nil {
-			state, inspectErr = session.InspectClaudeProjectConversations(transcriptProgram, workspace, carried.conversation)
-		}
-		switch {
-		case inspectErr != nil:
-			m.warn().Printf("root agent for %s could not verify its recorded claude conversation %s against the project transcript store: %v; attempting the recorded conversation",
-				workspace, carried.conversation.ID, inspectErr)
-		case !state.RecordedExists && state.Resume.HasID():
-			m.warn().Printf("root agent for %s recorded claude conversation %s has no transcript; substituting newest on-disk project conversation %s",
-				workspace, carried.conversation.ID, state.Resume.ID)
-			carried.conversation = state.Resume
-		case !state.RecordedExists:
-			m.warn().Printf("root agent for %s recorded claude conversation %s has no transcript and the project has no replacement transcript; starting fresh",
-				workspace, carried.conversation.ID)
-			skipRecordedResume = true
-		}
-	}
+	// The carried conversation is the root's own record, and the create
+	// judges it by the rule every recorded Claude id launches under
+	// (judgeRecordedClaude): resumed while a store holds it, started on while
+	// none does. It is never swapped for the newest conversation in the
+	// checkout. That is the user's checkout, where their own claude files
+	// beside the root's, and a resume continues a conversation under its own
+	// id (Claude Code 1.0.119 on; every session launch, the root's included,
+	// passes --plugin-dir, which Claude Code first accepts in 2.0.25), so
+	// nothing there is a continuation of the root's record that af can tell
+	// from the user's own (#7222).
+	var recreateOutcome session.RootRecreateContext
 	req := CreateSessionRequest{
 		Title:    session.RootSessionTitle,
 		RepoPath: workspace,
@@ -301,44 +360,41 @@ func (m *Manager) runRootCreate(job rootCreateJob) {
 		// carry — that is the heal whose replacement most needs the marker.
 		replacesReapedRecord:  reapedRoot,
 		pendingRecreateNotice: carried.notice,
-	}
-	if skipRecordedResume {
-		req.resumeConversation = session.AgentConversationData{}
+		configSnapshot:        primed,
+		// The create commits only while its ticket stands and the carry it
+		// resumes is still held — checked under the same m.mu section where
+		// reserveCreate checks the delete fence and reserves the title (#7182).
+		rootCommitGuard: func() error { return m.rootCommitRefusalLocked(st, job.ticket, carryRef) },
+		// The fallback create below reuses this request, so the outcome is
+		// whichever create committed.
+		recreateOutcome: &recreateOutcome,
 	}
 	data, err := m.createVerifiedRoot(repo.ID, identity, req)
-	if err != nil && !isRootCheckoutRefusal(err) && req.resumeConversation.HasID() {
+	if err != nil && !isRootCheckoutRefusal(err) && !rootCreateWithdrawn(err) && req.resumeConversation.HasID() {
 		// The always-on guarantee outranks continuity. A conversation the provider
 		// can no longer resume (cleared history, a transcript store the agent no
 		// longer has) makes the resumed command exit at startup — and since the
 		// reaped record is already gone, retrying it here rather than next tick is
 		// what keeps an unresumable id from costing the root a backoff interval of
 		// downtime. Losing the history is the bug this carry fixes; losing the ROOT
-		// would be worse than the bug.
-		if req.resumeConversation.Agent == tmux.ProgramClaude {
-			transcriptProgram, resolveErr := rootAgentTranscriptProgram(workspace, resolution.RootAgent)
-			state, inspectErr := session.ClaudeProjectConversationState{}, resolveErr
-			if inspectErr == nil {
-				state, inspectErr = session.InspectClaudeProjectConversations(transcriptProgram, workspace, req.resumeConversation)
-			}
-			if inspectErr != nil {
-				m.warn().Printf("root agent for %s could not re-check failed claude conversation %s against the project transcript store: %v",
-					workspace, req.resumeConversation.ID, inspectErr)
-			} else if !state.RecordedExists && state.Resume.HasID() && !strings.EqualFold(state.Resume.ID, req.resumeConversation.ID) {
-				m.warn().Printf("root agent for %s could not be re-created on claude conversation %s because its transcript disappeared (%v); substituting newest on-disk project conversation %s",
-					workspace, req.resumeConversation.ID, err, state.Resume.ID)
-				req.resumeConversation = state.Resume
-				carried.conversation = state.Resume
-				data, err = m.createVerifiedRoot(repo.ID, identity, req)
-			}
-		}
-	}
-	if err != nil && !isRootCheckoutRefusal(err) && req.resumeConversation.HasID() {
+		// would be worse than the bug. The retry is a fresh agent, never another
+		// conversation found in the checkout (#7222).
 		m.warn().Printf("root agent for %s could not be re-created on its prior %s conversation %s (%v); retrying with a fresh agent",
 			workspace, req.resumeConversation.Agent, req.resumeConversation.ID, err)
 		req.resumeConversation = session.AgentConversationData{}
 		data, err = m.createVerifiedRoot(repo.ID, identity, req)
 	}
 	if err != nil {
+		// The carry is still held on st unless something retired it, so the
+		// next pass's create carries it, unchanged: nothing the create tried
+		// replaces the root's record (#7222). Never put back: a retired carry
+		// stays retired (#7182).
+		if rootCreateWithdrawn(err) {
+			// Not a failure to back off from: the next pass decides afresh
+			// whether this candidate wants a root, and with what.
+			m.info().Printf("root agent for %s: %v", workspace, err)
+			return
+		}
 		if isRootCheckoutRefusal(err) {
 			// Report the refusal as itself. createVerifiedRoot returns before
 			// CreateSession, so no create was attempted and none may be reported
@@ -353,8 +409,14 @@ func (m *Manager) runRootCreate(job rootCreateJob) {
 	}
 	m.info().Printf("ensured root agent for %s (in-place, program %q)", workspace, program)
 	if reapedRoot {
-		reportRootConversationCarry(workspace, carried.conversation, data.AgentConversation, data.CurrentAgent)
+		reportRootConversationCarry(workspace, recreateOutcome, carried.conversation, data.AgentConversation, data.CurrentAgent)
 		reportRootTabCarry(workspace, carried.tabs, data.Tabs)
 	}
+	m.retireRootCarries(repo.ID)
 	m.rootEnsureSucceeded(st)
 }
+
+// testHookRootAdmitted runs on the sweep right after a candidate passes its
+// deletion-tombstone check, before anything launches its create (PR #7190
+// review R1).
+var testHookRootAdmitted = func() {}

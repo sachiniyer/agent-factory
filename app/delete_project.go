@@ -43,7 +43,7 @@ func sessionWord(n int) string {
 // saying "restorable" is the bug.
 func deleteProjectConfirmMessage(name string, total, inPlace int, restoreKey string) (critical, detail string) {
 	archived := total - inPlace
-	title := fmt.Sprintf("[!] Delete project '%s'?", name)
+	title := fmt.Sprintf("[!] Delete project %q?", name)
 
 	killedLine := fmt.Sprintf("%d in-place %s torn down — not restorable.", inPlace, sessionWord(inPlace))
 	archivedLine := fmt.Sprintf("%d %s archived — restorable.", archived, sessionWord(archived))
@@ -91,12 +91,41 @@ func deleteProjectResultMessage(name string, archived, killed int) string {
 	}
 }
 
+// deleteProjectUncheckedError is the refusal every delete-project entry point
+// gives when the snapshot behind its counts failed (#1973/#1985, #7180). The
+// confirmation states those counts as the terms of a destructive action, so it
+// never opens on one nobody observed — least of all the total == 0 copy, "It
+// has no live sessions", while the daemon archives and tears down whatever is
+// actually running. retry is the entry point's own way to a fresh snapshot.
+func deleteProjectUncheckedError(name, retry string) error {
+	return fmt.Errorf("cannot delete project %q: could not check live sessions (the session snapshot fetch failed); %s", name, retry)
+}
+
 // handleDeleteProject opens the delete-project confirmation for the cursor's
 // project in the Projects section (#1735). The copy states the real split — what
 // is archived and restorable, and what is torn down and is not (#1973) — because
 // this message is the entire basis on which the user consents to a destructive
 // action. On confirm it dispatches the async daemon archive-then-remove.
-func (m *home) handleDeleteProject(proj ui.SidebarProject) (tea.Model, tea.Cmd) {
+//
+// countsUnobserved reports that the latest snapshot behind proj's counts
+// FAILED: they are zeros nobody counted, or last-known tallies an outage has
+// since made stale. Every caller states it — the parameter exists so an entry
+// point cannot skip the gate the way the Projects section once did (#7180) —
+// and the dialog fails closed on it rather than offering consent on them.
+func (m *home) handleDeleteProject(proj ui.SidebarProject, countsUnobserved bool) (tea.Model, tea.Cmd) {
+	if countsUnobserved {
+		return m, m.handleNotice(deleteProjectUncheckedError(proj.Name,
+			"try again once the daemon answers"))
+	}
+	// The one view-completeness guard (#6986): the confirmation's counts come
+	// from the latest snapshot, and while that snapshot reports a skipped repo
+	// any count on screen may be hiding sessions the daemon will still archive
+	// or tear down. The refusal names the skipped set — not a fetch failure —
+	// and re-checks at dispatch in startDeleteProjectMsg for a skip that lands
+	// after this confirm opens.
+	if err := m.skippedReposGuardRefusal(); err != nil {
+		return m, m.handleNotice(fmt.Errorf("cannot delete project %q: %w", proj.Name, err))
+	}
 	if proj.RepoID == "" {
 		return m, m.handleError(fmt.Errorf("cannot delete project %q: repository identity is unavailable", proj.Name))
 	}
@@ -147,6 +176,19 @@ func (m *home) deleteProjectCmd(msg startDeleteProjectMsg) tea.Cmd {
 // outside a repo would see; switchProject is the only other writer to those
 // fields, so a re-scope here is the symmetric recovery for an in-session
 // action that removed the active identity from under the TUI.
+//
+// On every completion that may have landed (success, committed warning, or an
+// outcome the daemon may have applied with only the reply lost #4824) it ALSO
+// invalidates the retained project picker. The overlay builds its row list
+// once at open time and nothing here rebuilds it, so the just-deleted project
+// would remain a selectable row; Enter would re-commit a switch into the
+// deleted project and revive the zombie active scope the rescope cleared.
+// Retained includes a picker hidden behind its own D-launched delete
+// confirmation (stateConfirm): the invalidation fires whatever the model's
+// state so the confirmation's cancel cannot restore the stale rows. A
+// definitive refusal leaves the picker open: nothing reached the daemon, so
+// the project is still registered and its rows are accurate. This mirrors the
+// rebind flow, which closes the picker on every owned async outcome.
 func (m *home) handleProjectDeleted(msg projectDeletedMsg) (tea.Model, tea.Cmd) {
 	committedWarning := msg.err != nil && apiclient.IsMutationCommitted(msg.err)
 	if msg.err != nil && !committedWarning {
@@ -156,6 +198,16 @@ func (m *home) handleProjectDeleted(msg projectDeletedMsg) (tea.Model, tea.Cmd) 
 		// checks it before deleting again.
 		if mutationOutcomeUnknown(msg.err) {
 			m.refreshSidebarProjects()
+			// The delete may have landed with only the reply lost, so an open
+			// picker's rows are stale in exactly the way the success path's
+			// are: the deleted project would remain a selectable row, and
+			// Enter would re-commit a switch into a project the daemon may
+			// have removed. Tear it down so the user re-opens (Ctrl+P) to see
+			// the refreshed list, mirroring the rebind flow's "outcome
+			// unknown" handling. A definitive refusal (the fall-through return
+			// below) leaves the picker open: nothing reached the daemon, so
+			// the project is still there and its rows are not stale.
+			m.invalidateProjectPicker()
 			return m, m.handleError(mutationOutcomeError(
 				fmt.Sprintf("deleting project '%s'", msg.name), "the projects list", msg.err))
 		}
@@ -224,14 +276,18 @@ func (m *home) handleProjectDeleted(msg projectDeletedMsg) (tea.Model, tea.Cmd) 
 		sp.ResetTasks(nil)
 		// ResetTasks clears the backing list but leaves a held create/edit
 		// form's `creating` and `hasFocus` set; the form captured its editPath
-		// at EnterCreateMode time (from m.repoRoot), so a draft submitted
-		// AFTER the rescope clears m.repoID would persist a task pinned to
-		// the deleted project's path and its scheduler entry could recreate
-		// sessions for it. SetFocus(false) cancels the form (clears creating/
-		// editing/pendingCreate/pendingTrigger), matching the intent the
-		// comment above already claims. The hooks overlay's save target is
+		// at EnterCreateMode time — the active project's repo root in remote
+		// mode (seeded via SetCreateDefaultPath from m.repoRoot, itself sourced
+		// from the daemon's registry), this machine's cwd locally — so a draft
+		// submitted AFTER the rescope clears m.repoID would persist a task
+		// pinned to the deleted project's path and its scheduler entry could
+		// recreate sessions for it. Drop the seed too (it named the deleted
+		// project's root), then SetFocus(false) cancels the form (clears
+		// creating/editing/pendingCreate/pendingTrigger), matching the intent
+		// the comment above already claims. The hooks overlay's save target is
 		// m.repoRoot — already empty here — so a held hook add/edit would
 		// either error or land in the wrong place; close it the same way.
+		sp.SetCreateDefaultPath(m.repoRoot) // "" here, as above
 		sp.SetFocus(false)
 		m.hooksPane.SetFocus(false)
 		// State overlays scoped to the deleted project (stateTasks/stateHooks)
@@ -242,6 +298,15 @@ func (m *home) handleProjectDeleted(msg projectDeletedMsg) (tea.Model, tea.Cmd) 
 			m.state = stateDefault
 		}
 	}
+	// The completion CONFIRMED the deletion: the row's registry identity is
+	// dead even where the refresh's read lands degraded and cannot prove the
+	// record's absence. Tombstone it before the refresh, so a preserving merge
+	// cannot resurrect the row from the last-known set (#7522 review). In
+	// remote mode the cache the degraded polls re-emit from drops the record
+	// too — the same confirmed-mutation bookkeeping noteTaskRemoved applies
+	// to the task channel (#7522 review).
+	m.noteProjectDeleted(msg.repoID)
+	m.remote.noteProjectRemoved(msg.repoID)
 	m.refreshSidebarProjects()
 	if rescoped {
 		// Re-home focus on the tree (the rail is now empty — a focused pane
@@ -263,6 +328,25 @@ func (m *home) handleProjectDeleted(msg projectDeletedMsg) (tea.Model, tea.Cmd) 
 			m.syncFocus()
 		}
 	}
+	// Invalidate the retained project picker now that the delete has
+	// completed. The overlay builds its row list once at open time
+	// (pre-selecting the active project) and nothing here rebuilds it, so the
+	// deleted project would remain a selectable row; Enter would then run the
+	// normal switch flow (repoContextForSelection still resolves — delete
+	// leaves the git repo on disk in local mode, and remote mode fabricates a
+	// context from the row without a registry re-check) and re-commit a
+	// switch into the project just deleted, reviving the zombie active scope
+	// the rescope above cleared. "Retained" covers a picker hidden behind its
+	// own D-launched delete confirmation (stateConfirm) too: the
+	// confirmation's OnCancel restores stateSwitchProject, and without the
+	// invalidation it would re-show the stale rows (#7525 review).
+	// Mirroring the rebind flow, which closes the picker on every owned async
+	// outcome, the delete tears the stale picker down; a subsequent Ctrl+P —
+	// or that confirmation's cancel — rebuilds rows from the refreshed list
+	// at open time. Runs after the rescope/refresh/focus block so those run
+	// against a fully-loaded model, then the close re-homes state/focus to
+	// default.
+	m.invalidateProjectPicker()
 	success := m.showTransientMessage(deleteProjectResultMessage(msg.name, msg.archived, msg.killed))
 	if committedWarning {
 		return m, tea.Batch(success, m.handleError(msg.err))

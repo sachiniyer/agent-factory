@@ -219,7 +219,7 @@ func vscodeSocketDirIn(ns string) (string, error) {
 // vscodeNamespaceDirName is the directory name of an owner namespace. The empty
 // namespace is the daemon's own (vscodeSocketDirName); an agent-server runs in one
 // of its own (W5.4), so the records and sockets of the editors it starts live in a
-// directory the daemon's shutdown sweep, orphan sweep and `af stop` never open, and
+// directory the daemon's shutdown sweep, orphan sweep and `StopDaemon` never open, and
 // the daemon's live in one the agent-server never opens. The two are disjoint by
 // construction: no pattern, pid or name match can cross them, because neither
 // ever lists the other's directory.

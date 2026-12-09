@@ -48,8 +48,8 @@ import (
 //	stream af     — copy the daemon's own `af` binary into <dir>/af over ssh stdin
 //	af agent-server — start it headless bound to 127.0.0.1:0 on the remote; read
 //	                its startup banner (addr/token) from a file
-//	local-forward — an `ssh -L` child from a daemon-local loopback port to the
-//	                remote agent-server's loopback addr → http://127.0.0.1:<localport>
+//	local-forward — an `ssh -L` child from a daemon-local unix socket to the
+//	                remote agent-server's loopback addr (#7495)
 //
 // The result is an AgentServerEndpoint the daemon dials over the tunnel, plus a
 // teardown that kills the remote agent-server, removes the session dir, and closes
@@ -114,6 +114,203 @@ func SetSSHSelfBinaryForTest(path string) func() {
 	return func() { sshSelfBinary = prev }
 }
 
+// sshAccountHostError refuses an account-bearing provision whose resolved host
+// is not the host the account was licensed for (ProvisionSpec.AccountHost). It
+// takes chooseListedHost's own answer — the name, the entry, the error — so it
+// judges the host this provision is about to use, not a third reading of it.
+//
+// The licence is read once, by the caller, and names a host. This runtime reads
+// the config again to get that host's connection settings, and the config can
+// have changed in between: default_host can point at another listed host, the
+// licensed host can have been removed, or the repository can have gained an
+// [ssh] section. "Is the target listed?" cannot see the first of those — both
+// hosts are listed — so the question asked here is "is it the SAME host?".
+// Anything else is refused with both names and nothing done, rather than
+// syncing an account to a machine the durable row does not record.
+//
+// The refusal says what this runtime knows: which hosts, and that nothing was
+// sent or made. It does not know whether it was called for a create or a
+// restore, so it names no remedy; the caller, which does know, adds one
+// (withAccountHostContext).
+//
+// An adoption is judged by sshAdoptedAccountHostError instead: the host it
+// reaches is the one its recorded transport names, not the one this runtime
+// resolves, so that is the host its licence has to be compared with.
+func sshAccountHostError(spec ProvisionSpec, hostName string, listed *config.HostConfig, chooseErr error) error {
+	if spec.Account.Dir == "" || spec.Adopt != nil {
+		return nil
+	}
+	licensed := spec.AccountHost
+	const untouched = "No credentials were sent and no workspace was created"
+	const inferred = "The config appears to have changed between the licence check and provisioning"
+	if licensed == "" {
+		return &accountHostError{bug: true, msg: fmt.Sprintf(
+			"backend=ssh: account %q reached provisioning without the host it was licensed for. %s. %s",
+			spec.Account.Name, accountInvariantBug, untouched)}
+	}
+	if chooseErr != nil {
+		// chooseListedHost's errors carry this backend's prefix already.
+		why := strings.TrimPrefix(chooseErr.Error(), "backend=ssh: ")
+		return &accountHostError{cause: chooseErr, msg: fmt.Sprintf(
+			"backend=ssh: account %q was licensed for host %q, but that host cannot be used any more: %s. %s. %s",
+			spec.Account.Name, licensed, why, inferred, untouched)}
+	}
+	if listed != nil && hostName == licensed {
+		return nil
+	}
+	resolved := "the repository's own [ssh] target, which is not in the global host list"
+	if listed != nil {
+		resolved = fmt.Sprintf("host %q", hostName)
+	}
+	return &accountHostError{msg: fmt.Sprintf(
+		"backend=ssh: account %q was licensed for host %q, but provisioning resolved %s. %s. %s",
+		spec.Account.Name, licensed, resolved, inferred, untouched)}
+}
+
+// sshAdoptedAccountHostError refuses an account-bearing ADOPTION unless the
+// machine its credentials would reach is the licensed host (#7336).
+//
+// An adoption does not connect to the host this runtime resolves. It rides the
+// transport the archived row recorded, whatever the host list says now — that is
+// what lets it reach a preserved workspace at all. So comparing the resolved
+// host with the licence, as a fresh provision does, compares two values the
+// caller set equal and says nothing about where the bytes go: a row with no host
+// of its own, preserved on box1, resolves through default_host to box2 once box1
+// is removed, is licensed for box2, and would sync its account over the recorded
+// command to box1 — a host the operator took out of the list.
+//
+// The licence therefore has to name the recorded transport's own host: the
+// listed name the session was placed under (SSHRuntimeCleanupData.HostName,
+// recorded since before accounts could be synced). The account is sent only when
+// that name is the licensed host and is still a usable entry in the host list.
+// Anything else is refused here, before a single command runs on the host, with
+// the reason and the two ways out. It is a restore by construction, so unlike
+// sshAccountHostError it names its own remedy; and it reaps nothing, so it is
+// deliberately not an accountHostError, which a re-provision reports as coming
+// after the previous sandbox was retired.
+//
+// An accountless adoption is not judged at all: a host list that changed must
+// not stop a reattach that sends no credentials.
+func sshAdoptedAccountHostError(spec ProvisionSpec, cfg *config.ResolvedConfig, hostName string, listed *config.HostConfig, chooseErr error) error {
+	if spec.Account.Dir == "" || spec.Adopt == nil {
+		return nil
+	}
+	recorded := ""
+	if t := spec.Adopt.Transport; t != nil && t.SSH != nil {
+		recorded = strings.TrimSpace(t.SSH.HostName)
+	}
+	licensed := spec.AccountHost
+	if chooseErr == nil && listed != nil && hostName == licensed && recorded == licensed {
+		return nil
+	}
+	const untouched = "No credentials were sent, and the preserved workspace was left as it is"
+	wayOut := adoptedAccountWayOut(spec, true)
+	refusal := fmt.Sprintf("backend=ssh: account %q is not sent to this session's preserved workspace", spec.Account.Name)
+	_, recordedListed := cfg.Hosts[recorded]
+	switch {
+	case licensed == "":
+		return fmt.Errorf("%s: the restore reached provisioning without the host the account was licensed for. %s. %s",
+			refusal, accountInvariantBug, untouched)
+	case recorded == "":
+		return fmt.Errorf("%s: the session did not record which listed host the workspace is on, so af cannot tell that it is host %q, the one the account is licensed for. %s%s",
+			refusal, licensed, untouched, adoptedAccountWayOut(spec, false))
+	case !recordedListed:
+		return fmt.Errorf("%s: the workspace is on host %q, which is no longer in the global host list, and credentials are only ever sent to a listed host. %s. Re-add the host under [hosts.%s] in the global config and restore the session again%s",
+			refusal, recorded, untouched, recorded, wayOut)
+	case recorded != licensed:
+		return fmt.Errorf("%s: the workspace is on host %q, but the account is now licensed for host %q. %s. Make host %q the one this session resolves to again (for a session that records no host of its own, that is default_host) and restore the session again%s",
+			refusal, recorded, licensed, untouched, recorded, wayOut)
+	}
+	why := fmt.Sprintf("provisioning resolved host %q instead", hostName)
+	if chooseErr != nil {
+		why = strings.TrimPrefix(chooseErr.Error(), "backend=ssh: ")
+	} else if listed == nil {
+		why = "provisioning resolved the repository's own [ssh] target instead"
+	}
+	return fmt.Errorf("%s: the workspace is on host %q, which cannot be used for it: %s. %s. Correct that and restore the session again%s",
+		refusal, recorded, why, untouched, wayOut)
+}
+
+// adoptedAccountWayOut is the tail of a refused adoption: the one thing left to
+// do when the host list cannot be put back. af has no action that restores a
+// session without its account, so the text does not offer one (#7342); it says
+// so, and names the action that does exist. Empty for a fresh provision, whose
+// caller adds its own remedy.
+//
+// afterRemedy says whether the refusal already named something the operator can
+// put right; without one, this is the only way out and is worded as such.
+func adoptedAccountWayOut(spec ProvisionSpec, afterRemedy bool) string {
+	if spec.Adopt == nil {
+		return ""
+	}
+	lead := "so the only way out is"
+	if afterRemedy {
+		lead = "so if that is not possible the only other way out is"
+	}
+	return fmt.Sprintf(". af cannot restore a session without its account, %s `af sessions kill %s`, which removes the session; copy or push any unpushed work off the host first",
+		lead, shellQuote(spec.Title))
+}
+
+// sshProvisionHost resolves the host this provision uses and decides whether it
+// may send an account there. It returns the listed host's name and entry (nil
+// for the repo's own [ssh] settings), and sets spec.AccountSyncHost and
+// spec.AgentConfigFiles when the sync is licensed. It contacts nothing.
+func sshProvisionHost(spec *ProvisionSpec, cfg *config.ResolvedConfig) (string, *config.HostConfig, error) {
+	// A listed host (W6.3) replaces the repo's [ssh] section as the source of the
+	// connection settings; resolved BEFORE any remote state exists.
+	hostName, listed, err := chooseListedHost(spec.Host, cfg)
+	// An account goes to the host it was licensed for, or nowhere (#7304) —
+	// checked here, before the host is contacted, so a refusal has synced no
+	// credential and made no workspace.
+	if aerr := sshAccountHostError(*spec, hostName, listed, err); aerr != nil {
+		return "", nil, aerr
+	}
+	// And an adoption's account goes to the machine its recorded transport
+	// reaches only if that machine is the licensed host (#7336).
+	if aerr := sshAdoptedAccountHostError(*spec, cfg, hostName, listed, err); aerr != nil {
+		return "", nil, aerr
+	}
+	if err != nil {
+		// An adoption reaches the host through the transport the row recorded, so a
+		// host list that has since changed does not decide where it goes. Only an
+		// accountless adoption gets here: one with an account was refused above.
+		if spec.Adopt == nil {
+			return "", nil, err
+		}
+		hostName, listed = "", nil
+	}
+	// The licence to send an account's credentials (W7.3): a host-list entry and
+	// nothing else. A repository-chosen [ssh] target never earns it — and, with an
+	// account, neither does a listed host other than the one the account was
+	// licensed for. Both checks above have already refused that case, for a fresh
+	// provision and for an adoption; the condition is repeated here so the grant
+	// itself never depends on a refusal elsewhere staying in place (#7327).
+	if listed != nil && (spec.Account.Dir == "" || hostName == spec.AccountHost) {
+		spec.AccountSyncHost = hostName
+		spec.AgentConfigFiles = append([]string(nil), cfg.SandboxAgentConfig...)
+		// Where the transport this provision sends over logs in, for the check
+		// every send makes (accountSendLicence, #7342). A fresh provision composes
+		// its command from this very entry. An adoption rides the recorded
+		// command, so its target is the recorded one — which is what makes a
+		// re-addressed entry visible: the name still matches, the machine does not.
+		spec.AccountSyncTarget = accountSyncTargetOf(sshConfigForHost(*listed))
+		if spec.Adopt != nil {
+			spec.AccountSyncTarget = accountSyncTarget{}
+			if t := spec.Adopt.Transport; t != nil && t.SSH != nil {
+				spec.AccountSyncTarget = accountSyncTargetOf(t.SSH.Config)
+			}
+		}
+		// Asked here as well as at each send, so a provision that cannot send
+		// its account stops before it runs anything on the host.
+		if spec.Account.Dir != "" {
+			if lerr := accountSendLicence(*spec); lerr != nil {
+				return "", nil, fmt.Errorf("backend=ssh: %w%s", lerr, adoptedAccountWayOut(*spec, true))
+			}
+		}
+	}
+	return hostName, listed, nil
+}
+
 // sshRuntime provisions a real remote-machine sandbox (#1592 Phase 4 PR5).
 // Declared in runtime.go's registry; its Provision is here (the runtime.go stub is
 // replaced by this).
@@ -124,23 +321,9 @@ func (sshRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 	if err != nil {
 		return ProvisionResult{}, fmt.Errorf("backend=ssh: cannot resolve repo config for %q: %w", spec.RepoRoot, err)
 	}
-	// A listed host (W6.3) replaces the repo's [ssh] section as the source of the
-	// connection settings; resolved BEFORE any remote state exists.
-	hostName, listed, err := chooseListedHost(spec.Host, cfg)
+	hostName, listed, err := sshProvisionHost(&spec, cfg)
 	if err != nil {
-		// An adoption reaches the host through the transport the row recorded, so a
-		// host list that has since changed does not decide where it goes (and
-		// without a listed entry no account is synced).
-		if spec.Adopt == nil {
-			return ProvisionResult{}, err
-		}
-		hostName, listed = "", nil
-	}
-	// The licence to send an account's credentials (W7.3): a host-list entry and
-	// nothing else. A repository-chosen [ssh] target never earns it.
-	if listed != nil {
-		spec.AccountSyncHost = hostName
-		spec.AgentConfigFiles = append([]string(nil), cfg.SandboxAgentConfig...)
+		return ProvisionResult{}, err
 	}
 	// BEFORE any remote state exists, and before the host is even contacted: the
 	// resolved agent command must be one af PROVES honours the account scope — the
@@ -311,6 +494,7 @@ func (sshRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 			LaunchScript:       p.launchScript,
 			CallbackRef:        p.callbackRef,
 			CallbackReverse:    p.callbackReverse(),
+			PanePathDir:        p.panePathDir,
 		},
 	}
 	// The pin fields are written together, because which of them is safe to write
@@ -326,6 +510,10 @@ func (sshRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 		// The script that started THIS server, not the archived one's: a crash
 		// recovery after the restore must relaunch what is actually running.
 		c.LaunchScript = sb.cleanup.LaunchScript
+		// Same for the pane-PATH indirection (#7770): usually the re-ensured
+		// recorded path, but this launch's choice either way — the archived
+		// record is empty on pre-#7770 rows.
+		c.PanePathDir = sb.cleanup.PanePathDir
 		sb.cleanup = &c
 		return res, nil
 	}

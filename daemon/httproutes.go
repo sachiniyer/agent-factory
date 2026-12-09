@@ -286,6 +286,25 @@ var httpRoutes = []HTTPRoute{
 		requestType: reflect.TypeOf(ConfirmHandoffDeliveryRequest{}),
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.ConfirmHandoffDelivery) },
 	},
+	// The operator repair for a conversation af never recorded or recorded
+	// stale (#6769): validates the id against the session's own rollout store
+	// before writing it to the Agent tab — strict correlation only, never a
+	// guess. The running pane is untouched; the recorded id matters the next
+	// time af builds a resume command. Not sandboxAllowed: the validator reads
+	// the rollout store from the daemon host's filesystem, and every off-box
+	// backend the sandbox scope admits (ssh/sandbox/docker/remote) keeps its
+	// rollout store on the remote host, where the daemon cannot inspect it —
+	// so the authorized target set and the validatable target set have an empty
+	// intersection. Admitting the route to the scope would publish a verb no
+	// sandbox-credentialed request can complete (#6805 dead-end). The operator
+	// path (unix socket, operator token) remains fully functional.
+	{
+		Method:      http.MethodPost,
+		Path:        "/v1/SetConversation",
+		Description: "Record a provider conversation id on a session's Agent tab after proving it against the session's own conversation store — the repair for an unrecorded or stale recorded conversation.",
+		requestType: reflect.TypeOf(SetConversationRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.SetConversation) },
+	},
 	{
 		Method:      http.MethodPost,
 		Path:        "/v1/HandoffSession",
@@ -387,7 +406,7 @@ var httpRoutes = []HTTPRoute{
 		Method:         http.MethodPost,
 		sandboxAllowed: true,
 		Path:           "/v1/RenameTab",
-		Description:    "Rename a tab of a session. Only web, process and VS Code tabs can be renamed — agent and shell tabs render fixed labels. The name is sanitized and made unique, so the resolved name is returned. Address the tab by tab_id (its stable id) when you have one: it wins over tab_name/tab_index, which name a tab that may since have been closed and had its name or slot reused. A tab_id that no longer resolves is refused rather than falling back.",
+		Description:    "Rename a tab of a session. Only web, process, VS Code and docs tabs can be renamed — agent and shell tabs render fixed labels. The name is sanitized and made unique, so the resolved name is returned. Address the tab by tab_id (its stable id) when you have one: it wins over tab_name/tab_index, which name a tab that may since have been closed and had its name or slot reused. A tab_id that no longer resolves is refused rather than falling back.",
 		requestType:    reflect.TypeOf(RenameTabRequest{}),
 		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.renameTabScoped) },
 	},
@@ -443,13 +462,35 @@ var httpRoutes = []HTTPRoute{
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.QuotaReport) },
 	},
 
+	// The auto-handoff rails surface (#6776 slice 5): status reads the durable
+	// halt/backoff/move records plus the daemon's engaged flag, and reset
+	// clears the ONE record the operator names. Not sandboxAllowed, like
+	// QuotaReport: status reports the operator's fleet state — stable session
+	// identities, account names, a mover's halt — with no session owner to
+	// narrow to, and reset is the operator's authority over the mover's rails
+	// themselves. A sandbox credential earns neither.
+	{
+		Method:      http.MethodPost,
+		Path:        "/v1/HandoffStatus",
+		Description: "Report the auto-handoff rails: the resolved mode, whether the engine is observing, the durable halt record, refusal backoffs, and the recent-move ledger the switch-loop rail and move credits count.",
+		requestType: reflect.TypeOf(HandoffStatusRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.HandoffStatus) },
+	},
+	{
+		Method:      http.MethodPost,
+		Path:        "/v1/HandoffReset",
+		Description: "Clear one named auto-handoff rail record — halt, backoff, or moves — optionally scoped to one stable session identity.",
+		requestType: reflect.TypeOf(HandoffResetRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.HandoffReset) },
+	},
+
 	// Config. The read/write pair behind the web config editor; both are thin
 	// wrappers over the same config package calls the TUI and `af config set`
 	// make in-process, so the three surfaces cannot validate or write differently.
 	{
 		Method:      http.MethodPost,
 		Path:        "/v1/GetConfig",
-		Description: "List every user-facing global config key with its purpose, type, default, and current value.",
+		Description: "List every user-facing global config key with its purpose, type, default, and current value. Pass repo_path to show a project's effective values instead, with a scope marker and the global value on each overridden key.",
 		requestType: reflect.TypeOf(GetConfigRequest{}),
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.GetConfig) },
 	},
@@ -462,7 +503,7 @@ var httpRoutes = []HTTPRoute{
 	{
 		Method:      http.MethodPost,
 		Path:        "/v1/ExplainConfig",
-		Description: "Explain one global config key's provenance: every source candidate with its value, location, and the reason it won, was shadowed, was absent, or is disallowed.",
+		Description: "Explain one config key's provenance: every source candidate with its value, location, and the reason it won, was shadowed, was absent, or is disallowed. Global by default; pass repo_path to explain it in a project.",
 		requestType: reflect.TypeOf(ExplainConfigRequest{}),
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.ExplainConfig) },
 	},
@@ -487,7 +528,7 @@ var httpRoutes = []HTTPRoute{
 	{
 		Method:      http.MethodPost,
 		Path:        "/v1/UnsetConfigValue",
-		Description: "Clear one migrated global setting — a `network.*` key (listen_addr, preview_listen_addr, require_token, require_loopback_token, cors_allowed_origins, allowed_hosts) or a backend key (docker.mount_agent_credentials, ssh.host_key_verification, sandbox.ssh) — exactly as `af config unset` does (both alias spellings, atomically).",
+		Description: "Clear one migrated global setting — a `network.*` key (listen_addr, preview_listen_addr, editor_origin_ports, require_token, require_loopback_token, allow_unauthenticated_network, cors_allowed_origins, allowed_hosts) or a backend key (docker.mount_agent_credentials, ssh.host_key_verification, sandbox.ssh, sandbox.binary) — exactly as `af config unset` does (both alias spellings, atomically).",
 		requestType: reflect.TypeOf(UnsetConfigValueRequest{}),
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.UnsetConfigValue) },
 	},
@@ -509,14 +550,14 @@ var httpRoutes = []HTTPRoute{
 	{
 		Method:      http.MethodPost,
 		Path:        "/v1/StartProposal",
-		Description: "Create a proposal from templates, attach the session to it, open its Proposal tab, and return the rules for the agent.",
+		Description: "Create a proposal from templates, attach the session to it, open its Proposal tab, and return the rules for the agent. deliver_rules additionally delivers the rules to the agent as a prompt (reported in rules_delivery).",
 		requestType: reflect.TypeOf(StartProposalRequest{}),
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.StartProposal) },
 	},
 	{
 		Method:      http.MethodPost,
 		Path:        "/v1/AttachProposal",
-		Description: "Attach the session to a proposal (or, with no slug, report its current one), open its Proposal tab, and return the rules.",
+		Description: "Attach the session to a proposal (or, with no slug, report its current one), open its Proposal tab, and return the rules. deliver_rules additionally delivers the rules to the agent as a prompt (reported in rules_delivery).",
 		requestType: reflect.TypeOf(AttachProposalRequest{}),
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.AttachProposal) },
 	},
@@ -575,112 +616,6 @@ var httpRoutes = []HTTPRoute{
 		Description: "Commit the session's edits to its proposal as its own and move its cursor past them.",
 		requestType: reflect.TypeOf(CheckpointProposalRequest{}),
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.CheckpointProposal) },
-	},
-	{
-		Method:      http.MethodPost,
-		Path:        "/v1/SetProposalPushMode",
-		Description: "Set the push mode (auto or manual) of the session's Proposal tabs for its proposal, and return its push status.",
-		requestType: reflect.TypeOf(SetProposalPushModeRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.SetProposalPushMode) },
-	},
-	{
-		Method:      http.MethodPost,
-		Path:        "/v1/HoldProposalPush",
-		Description: "Hold the session's pending proposal push until the next human save, and return its push status.",
-		requestType: reflect.TypeOf(HoldProposalPushRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.HoldProposalPush) },
-	},
-	{
-		Method:      http.MethodPost,
-		Path:        "/v1/SendProposalChanges",
-		Description: "Send the session its unseen proposal edits as a prompt now when the agent is Ready, or on the next tick where it is, and return its push status.",
-		requestType: reflect.TypeOf(SendProposalChangesRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.SendProposalChanges) },
-	},
-	// Backlog (backlog proposal, api.md).
-	{
-		Method:      http.MethodPost,
-		Path:        "/v1/GetBacklog",
-		Description: "Read a project's backlog in tree order, with each item's derived state and reason and the runner's state and slots.",
-		requestType: reflect.TypeOf(GetBacklogRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.GetBacklog) },
-	},
-	{
-		Method:      http.MethodPost,
-		Path:        "/v1/AddBacklogItems",
-		Description: "Add draft items to a project's backlog, or, with a proposal, update the items that have the same proposal and key; returns each key's id.",
-		requestType: reflect.TypeOf(AddBacklogItemsRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.AddBacklogItems) },
-	},
-	{
-		Method:      http.MethodPost,
-		Path:        "/v1/UpdateBacklogItem",
-		Description: "Change an item's title, body, waits-on, program or sequential flag, or pause, unpause, archive or unarchive a group.",
-		requestType: reflect.TypeOf(UpdateBacklogItemRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.UpdateBacklogItem) },
-	},
-	{
-		Method:      http.MethodPost,
-		Path:        "/v1/MoveBacklogItem",
-		Description: "Move an item and its subtree before or after an item, to the top or bottom of its parent, or into a parent.",
-		requestType: reflect.TypeOf(MoveBacklogItemRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.MoveBacklogItem) },
-	},
-	{
-		Method:      http.MethodPost,
-		Path:        "/v1/SetBacklogItemStatus",
-		Description: "Set an item's status (draft, queued, review, done, dropped); on a parent, queue queues its draft children and drop drops its open children.",
-		requestType: reflect.TypeOf(SetBacklogItemStatusRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.SetBacklogItemStatus) },
-	},
-	{
-		Method:      http.MethodPost,
-		Path:        "/v1/DeleteBacklogItem",
-		Description: "Delete a draft item that has no runs, thread or children.",
-		requestType: reflect.TypeOf(DeleteBacklogItemRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.DeleteBacklogItem) },
-	},
-	{
-		Method:      http.MethodPost,
-		Path:        "/v1/PostBacklogMessage",
-		Description: "Add a note, a question, or an answer to an item's thread; a note is not delivered to a session, but an answer is.",
-		requestType: reflect.TypeOf(PostBacklogMessageRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.PostBacklogMessage) },
-	},
-	{
-		Method:      http.MethodPost,
-		Path:        "/v1/StartBacklogItem",
-		Description: "Start an item now, ignoring the runner switch and budget: send \"continue\" to its live session, or create a session for it; returns the run, which is starting until the session exists.",
-		requestType: reflect.TypeOf(StartBacklogItemRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.StartBacklogItem) },
-	},
-	{
-		Method:      http.MethodPost,
-		Path:        "/v1/RunBacklog",
-		Description: "Run one runner pass now, ignoring the runner switch and budget: start up to count queued items (default 1) in the free slots; returns the ids started.",
-		requestType: reflect.TypeOf(RunBacklogRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.RunBacklog) },
-	},
-	{
-		Method:      http.MethodPost,
-		Path:        "/v1/SetBacklogSettings",
-		Description: "Change a project's runner switch, max running, or what happens to an item's session when the item is done.",
-		requestType: reflect.TypeOf(SetBacklogSettingsRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.SetBacklogSettings) },
-	},
-	{
-		Method:      http.MethodPost,
-		Path:        "/v1/GetBudget",
-		Description: "Read the global backlog budget: the share of each Claude plan window the backlog may use, the plan percent at which the runner stops, the cap per run, and the dollar limit for accounts with no plan readings, with each plan window's plan %, the backlog's part of it, the metered cost of everything in it (all_cost) and its reset time, per Claude account, and each item session's cost in total (runs) and within its account's current 5-hour window (run_window). Usage comes from the last metering pass; before the first one ends, metering is true.",
-		requestType: reflect.TypeOf(GetBudgetRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.GetBudget) },
-	},
-	{
-		Method:      http.MethodPost,
-		Path:        "/v1/SetBudget",
-		Description: "Change the global backlog budget: share, stop_at and max_per_run as percents from 0 to 100, and usd_limit in US dollars at API prices (0 turns it off). Returns the budget with the plan windows.",
-		requestType: reflect.TypeOf(SetBudgetRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.SetBudget) },
 	},
 	// Tasks.
 	{
@@ -759,6 +694,10 @@ var httpRoutes = []HTTPRoute{
 //     daemon refuses before its legacy mutation can run.
 //   - Preview is the daemon-sole-capturer render path, an implementation detail of
 //     how the TUI draws, not something a user scripts.
+//   - WorkspaceFacts is the kill-confirmation workspace read for both the
+//     off-box TUI (remote measurement of what a kill destroys) and the web
+//     client's local-worktree kept-branch lookup (web/src/api.ts:620-626),
+//     not something a user scripts.
 //   - Pause/ResumeStatusPoll are attach-coordination infra (best-effort poll
 //     leases, #1160) that no CLI user should call.
 //

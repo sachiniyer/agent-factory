@@ -35,3 +35,20 @@ func repositoryPathEnvironment(environment []string) []string {
 	}
 	return result
 }
+
+// repoLocalGitEnvironment is the environment an af-owned git command that
+// names a repository by path finally runs under: repositoryPathEnvironment's
+// strip of repository-local selectors (so an inherited GIT_DIR, GIT_WORK_TREE
+// or ambient GIT_CONFIG_COUNT family cannot redirect the command at a foreign
+// repository or inject unclaimed config, #4202), with the operator-forwarded
+// GIT_CONFIG_COUNT entries re-applied — reinsertForwardedGitConfigCount
+// restores exactly the entries the operator claimed WITH a host value through
+// AF_GIT_FORWARDED (#7903), which the claim-blind strip would otherwise drop.
+//
+// It is the env runGitCommandContextWithEnvironment computes for cmd.Env,
+// shared so the branch-prune path's probes and deletion run under the same
+// pipeline as every other af git instead of assembling a per-site env that
+// can drift from it.
+func repoLocalGitEnvironment(environ []string) []string {
+	return reinsertForwardedGitConfigCount(environ, repositoryPathEnvironment(environ))
+}

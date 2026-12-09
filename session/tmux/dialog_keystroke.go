@@ -29,17 +29,30 @@ import (
 const (
 	claudeFolderTrustDialogName = "Claude folder-trust"
 	// claudeLaunchGateDialogName covers the two Claude gates af answers by
-	// accepting whatever Claude Code preselected: the MCP-server trust prompt
-	// and the legacy folder-trust wording. af cannot say which of them it
-	// answered from the keystroke alone, so it does not claim to.
+	// accepting whatever Claude Code preselected: the older MCP-server trust
+	// prompt and the legacy folder-trust wording. af cannot say which of them
+	// it answered from the keystroke alone, so it does not claim to.
 	claudeLaunchGateDialogName = "Claude trust/MCP"
+	// claudeMCPServerDialogName is Claude Code 2.1.322's MCP-server dialog. af
+	// confirms only its decline row, verified by label, so the diagnostic can
+	// name exactly what af chose (#7163).
+	claudeMCPServerDialogName = "Claude MCP-server"
+	// claudeMCPServersDialogName is the multi-server MCP picker. af answers it
+	// with Esc, rejecting every server, and never with Space or Enter (#7166).
+	claudeMCPServersDialogName = "Claude MCP-server selection"
 	// Codex's directory-trust modal preselects its affirmative option and af
 	// accepts that preselection, so the option is named to keep the diagnostic
-	// honest about what af confirmed.
-	codexDirectoryTrustDialogName  = "Codex directory-trust"
-	codexDirectoryTrustAffirmative = "Yes, continue"
-	codexUpdateDialogName          = "Codex update"
-	docTrustDialogName             = "documentation-link trust"
+	// honest about what af confirmed — in the words of whichever wording
+	// upstream paints ("Yes, continue" through rust-v0.155.x,
+	// "Trust and continue" from rust-v0.156.0 on).
+	codexDirectoryTrustDialogName     = "Codex directory-trust"
+	codexDirectoryTrustAffirmative    = "Yes, continue"
+	codexDirectoryTrustNewAffirmative = "Trust and continue"
+	codexUpdateDialogName             = "Codex update"
+	docTrustDialogName                = "documentation-link trust"
+	// geminiFolderTrustDialogName is Gemini CLI's folder-trust dialog. af
+	// selects "Trust folder" on it by label, never "Trust parent folder" (#7162).
+	geminiFolderTrustDialogName = "Gemini folder-trust"
 )
 
 // dialogKeystroke is the last key af injected into a modal on this pane.
@@ -90,6 +103,16 @@ func (t *TmuxSession) noteDialogKeystroke(dialog, choice string, keys ...string)
 		t.dialogInput.keys = append([]string(nil), t.dialogInput.keys[extra:]...)
 	}
 	t.dialogInput.at = now
+	t.dialogKeysSentCount += uint64(len(keys))
+}
+
+// dialogKeysSent is how many keys af has recorded sending into a modal on this
+// TmuxSession. The hold recorder compares it across one gate decision: a
+// decision that sent a key is progress, not a hold (#7635).
+func (t *TmuxSession) dialogKeysSent() uint64 {
+	t.dialogInputMu.Lock()
+	defer t.dialogInputMu.Unlock()
+	return t.dialogKeysSentCount
 }
 
 // maxRecordedDialogKeys bounds the key list an error message may carry.
@@ -146,11 +169,12 @@ func (t *TmuxSession) sessionGoneError(op string, cause error) error {
 }
 
 // confirmed reports whether af actually sent the key that commits a choice.
-// Every dialog af answers is committed with Enter; the movement keys before it
-// select nothing on their own.
+// Most dialogs af answers are committed with Enter; the multi-server MCP picker
+// is committed with Escape, its "reject all" (#7166). The movement keys before
+// either select nothing on their own.
 func (k dialogKeystroke) confirmed() bool {
 	for _, key := range k.keys {
-		if key == "Enter" {
+		if key == "Enter" || key == "Escape" {
 			return true
 		}
 	}

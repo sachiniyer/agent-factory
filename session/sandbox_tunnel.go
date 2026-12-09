@@ -214,6 +214,14 @@ type tunnelChild struct {
 	done chan struct{} // closed by the reaper once cmd.Wait() returns
 	err  error         // the Wait result; valid once done is closed
 	born time.Time
+	// ready latches when this generation's readiness probe first passed — the
+	// socket was bound and peer-proven. The endpoint's gone-recycle consults
+	// it: a still-binding child's missing socket is the expected mid-bind
+	// state, never a vanished endpoint, and must not be killed for it —
+	// the supervisor's own readiness timeout reaps a child that never binds
+	// (#7511). Atomic: written by the probe outside reapMu, read by the
+	// recycle under it.
+	ready atomic.Bool
 }
 
 // newTunnelChild wraps an already-started child with its reaper.
@@ -234,9 +242,15 @@ func newTunnelChild(cmd *exec.Cmd, ll *tunnelLifeline) *tunnelChild {
 //
 // The spawn composes p.forward plus p.reverseFwds — W3.4's -R slot, empty when no
 // callback was granted — so every re-dial re-establishes the same endpoint contract.
+// The generation dir is ensured on every spawn, not just the first: the pinned
+// socketPath never moves, so a dir deleted mid-life must be re-established
+// under the verified root before ssh's bind lands in it (#7503).
 func (p *sandboxProvisioner) provisionTunnelChild() (*tunnelChild, error) {
 	p.reapMu.Lock()
 	defer p.reapMu.Unlock()
+	if _, err := tunnelGenerationDir(); err != nil {
+		return nil, err
+	}
 	cmd, ll, err := p.spawnTunnel(p.forward, p.reverseFwds...)
 	if err != nil {
 		return nil, err
@@ -246,7 +260,7 @@ func (p *sandboxProvisioner) provisionTunnelChild() (*tunnelChild, error) {
 		killTunnel(child)
 		return nil, errTunnelOwnerStopped
 	}
-	p.tunnel = child
+	p.setTunnel(child)
 	return child, nil
 }
 
@@ -294,18 +308,35 @@ func killTunnel(t *tunnelChild) {
 // when this process's own binary can serve as one and directly otherwise.
 //
 // The inner command text is identical on both paths —
-// `<sandbox_ssh> -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -N -L "$1"`
+// `<sandbox_ssh> -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ControlMaster=no -S none -N -L "$1" -o StreamLocalBindUnlink=yes -o StreamLocalBindMask=0177`
 // run by `sh -c` with $0=af-sandbox — because each flag is load-bearing rather
 // than hygiene:
 //
-//   - ExitOnForwardFailure: the local port is reserved by binding :0 and
-//     closing it, so another process can win it in the gap. OpenSSH defaults
-//     the option to NO (`ssh -G` confirms), which would leave this -N child
-//     alive after a FAILED bind — and the readiness probe would then connect
-//     to whatever DID win the port and report a healthy tunnel owned by an
-//     unrelated process. With it, ssh exits on the failed forward and the
-//     probe times out honestly. The same option covers the -R reverse binds
-//     W3.4 will add: a refused remote bind is fatal, never silently absent.
+//   - ExitOnForwardFailure: a forward that cannot bind must kill the child,
+//     not leave it up. OpenSSH defaults the option to NO (`ssh -G` confirms),
+//     which would keep this -N child alive after a FAILED bind — and the
+//     readiness probe would then connect to whatever already held the
+//     endpoint and report a healthy tunnel owned by an unrelated process.
+//     With it, ssh exits on the failed forward and the probe times out
+//     honestly. The same option covers the -R reverse binds W3.4 will add:
+//     a refused remote bind is fatal, never silently absent.
+//   - StreamLocalBindUnlink=yes: before binding the -L unix socket, ssh
+//     unlinks whatever file is already at the path — so a stale socket the
+//     last generation left (or anything a same-uid process placed) can never
+//     stand between af and its forward (#7495). It can only ever unlink a
+//     path inside THIS daemon's own generation dir: the socket path is
+//     generated there, and the per-daemon dir is the boundary.
+//   - StreamLocalBindMask=0177: af asks for the socket file bound 0600. On
+//     the command line the LAST -o wins, so this placement after p.sshCmd
+//     beats an operator's own -o mask — but the keyword carries no
+//     first-obtained-wins guard, and an ssh_config value is read after the
+//     command line, so a config file can still override it (backend=ssh runs
+//     -F none and is unaffected). The readiness probe therefore trusts the
+//     filesystem rather than the option: it lstat-proves the bound socket —
+//     a socket, this uid, no group or other bits — before reporting ready
+//     (verifyTunnelSocketFile). Inside the uid-verified 0700 dirs a stripped
+//     mode still could not be reached by another account; the proof exists
+//     so a quieter socket is a loud tunnel failure, never a relaxed one.
 //   - ServerAliveInterval/CountMax: the protocol-level keepalive (#5571 W1.2).
 //     Without it a dead peer — a host that vanished, a NAT mapping that
 //     expired — is indistinguishable from a quiet tunnel until TCP gives up
@@ -313,13 +344,35 @@ func killTunnel(t *tunnelChild) {
 //     and the transport supervisor re-dials. These land AFTER p.sshCmd, so the
 //     operator's own -o values keep precedence: OpenSSH takes the FIRST
 //     setting it reads.
+//   - -S none: the tunnel never shares a connection, so the forward is held by
+//     the very process supervision watches (#7121). Measured against OpenSSH
+//     9.6p1 under an operator's `ControlMaster auto`: with a master already
+//     running, the -N -L client hands the forward to the master and exits 0
+//     within half a second. The supervisor reads that as the transport going
+//     down and re-dials on its backoff ladder for as long as the session
+//     lives (5 generations in 12 s), each re-dial handing the master a
+//     forward it already holds, while the forward itself lives in the master:
+//     it outlives stopTunnel's group kill and keeps answering on the
+//     session's local socket. With no master and ControlPersist set, the tunnel
+//     becomes the master and detaches out of its group, with the same result.
+//     With no master and no ControlPersist, the tunnel is the master, and the
+//     operator's other ssh sessions to that host multiplex over a process
+//     stopTunnel kills. -S is not an -o setting: ssh assigns it while parsing
+//     the command line, the last one winning, and ssh_config only fills a
+//     ControlPath still unset. So this outranks an -S or `-o ControlPath` in
+//     sandbox_ssh and any ssh_config, and `ssh -G` reports no controlpath at
+//     all. `-o ControlMaster=no` says the same in ControlMaster's terms but
+//     loses to an earlier operator value, which is why -S carries the
+//     guarantee. Provision and cleanup steps keep multiplexing: they run to
+//     completion, and reusing a master is what makes them fast.
 //
 // `reverse` is W3.4's slot for -R forwards (the in-sandbox callback): each
 // element is composed as `-R "$N"` after the -L spec, so it gets the same
 // ExitOnForwardFailure fatality, the same process-group teardown, and the same
 // supervision on every re-dial.
 func (p *sandboxProvisioner) spawnTunnel(forward string, reverse ...string) (*exec.Cmd, *tunnelLifeline, error) {
-	script := p.sshCmd + ` -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -N -L "$1"`
+	script := p.sshCmd + ` -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ControlMaster=no -S none -N -L "$1"` +
+		` -o StreamLocalBindUnlink=yes -o StreamLocalBindMask=0177`
 	args := []string{forward}
 	for i := range reverse {
 		args = append(args, reverse[i])
@@ -343,6 +396,7 @@ func (p *sandboxProvisioner) spawnTunnel(forward string, reverse ...string) (*ex
 	// ignores its kill must not hold af's pipes open forever. This is the child
 	// TRAP 1 says it belongs on.
 	cmd.WaitDelay = sandboxTunnelWaitDelay
+	cmd.Stderr = &tunnelStderrTail{}
 	stampSandboxTunnel(cmd)
 	if err := cmd.Start(); err != nil {
 		return nil, nil, err
@@ -376,6 +430,9 @@ func spawnTunnelViaLifeline(exe, script string, args ...string) (cmd *exec.Cmd, 
 	// The lifeline must lead the group it kills; it refuses to run otherwise.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.WaitDelay = sandboxTunnelWaitDelay
+	// The lifeline hands its own stderr to the shell, so this collects the
+	// tunnel's ssh too, and the lifeline's own complaints.
+	cmd.Stderr = &tunnelStderrTail{}
 	stampSandboxTunnel(cmd)
 	// watchlifeline.LifelineFD and AckFD in the child. The write end of the
 	// lifeline pipe stays here and only here: os.Pipe sets O_CLOEXEC on both
@@ -708,16 +765,17 @@ func (p *sandboxProvisioner) superviseTunnel() {
 			// Probe readiness outside reapMu — same contract as the first
 			// provision. A re-dial that never answers is an event, and its
 			// stillborn generation is killed before the next round.
-			if err := waitForSandboxTunnelFn(p.label(), p.localAddr, sandboxTunnelReadyTimeout, sandboxTunnelReadyPoll); err != nil {
+			if err := waitForSandboxTunnelFn(p, sandboxTunnelReadyTimeout, sandboxTunnelReadyPoll); err != nil {
 				p.reapMu.Lock()
 				if p.tunnel == next {
 					killTunnel(next)
-					p.tunnel = nil
+					p.setTunnel(nil)
 				}
 				p.reapMu.Unlock()
-				m.noteEvent(err)
+				m.noteEvent(withTunnelStderr(err, next))
 				continue
 			}
+			next.ready.Store(true) // the gone-recycle may now see a vanished socket as gone
 			m.armHealthyTimer(next)
 			continue
 		}
@@ -737,7 +795,7 @@ func (p *sandboxProvisioner) superviseTunnel() {
 			p.reapMu.Lock()
 			if p.tunnel == child {
 				killTunnel(child)
-				p.tunnel = nil
+				p.setTunnel(nil)
 			}
 			stopped := p.stopped
 			p.reapMu.Unlock()

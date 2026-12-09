@@ -119,7 +119,14 @@ func TestHookProgressTerminalOwnersPermitUnfinishedReclamation(t *testing.T) {
 	for _, owner := range []string{"absent", "archived", "tombstoned", "active"} {
 		t.Run(owner, func(t *testing.T) {
 			t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
-			installScopeShim(t)
+			// Reclamation must be decided by the owner row, not by whether the
+			// liveness oracle happened to answer. A transient refusal from the
+			// launcher scan — a same-user process mid-execve on a loaded runner
+			// — is the failure this test sighted keeping the journal (#4217),
+			// and the owner scan itself is a bounded real read, so BOTH answers
+			// are injected (#7911).
+			owners := stubHookProgressOwnerScan(t)
+			oracle := stubHookProgressPruneOracle(t)
 			rows := `[]`
 			switch owner {
 			case "archived":
@@ -129,15 +136,25 @@ func TestHookProgressTerminalOwnersPermitUnfinishedReclamation(t *testing.T) {
 			case "active":
 				rows = `[{"id":"owner"}]`
 			}
-			if err := config.SaveRepoInstances("round16-owner", json.RawMessage(rows)); err != nil {
-				t.Fatal(err)
-			}
+			owners.set(map[string]json.RawMessage{"round16-owner": json.RawMessage(rows)})
 			p, err := newHookProgress(hookRun{worktreePath: t.TempDir(), scopeSessionID: "owner"}, []string{"true"}, "af-hook-owner", "test")
 			if err != nil {
 				t.Fatal(err)
 			}
 			path, _ := hookProgressPath(p.Worktree)
-			pruneHookProgress(filepath.Dir(path), time.Now().Add(2*progressGraceAge))
+			later := time.Now().Add(2 * progressGraceAge)
+			// For every owner state, an UNKNOWN answer — from the liveness
+			// oracle or from the owner scan itself — keeps the journal.
+			oracle.set(pruneOracleUnknown)
+			pruneHookProgress(filepath.Dir(path), later)
+			owners.setUnknown()
+			pruneHookProgress(filepath.Dir(path), later)
+			if _, err := os.Stat(path); err != nil {
+				t.Fatalf("unknown liveness pruned the journal: %v", err)
+			}
+			owners.set(map[string]json.RawMessage{"round16-owner": json.RawMessage(rows)})
+			oracle.set(pruneOracleDead)
+			pruneHookProgress(filepath.Dir(path), later)
 			_, err = os.Stat(path)
 			if owner == "active" && err != nil {
 				t.Fatalf("active owner lost unfinished journal: %v", err)
@@ -204,7 +221,7 @@ func TestTerminalHookAbandonmentSharesRestoreBudget(t *testing.T) {
 		for range candidates {
 			select {
 			case <-batchReadFinished:
-			case <-time.After(5 * time.Second):
+			case <-time.After(relocationTimeoutObservationBudget):
 				t.Fatal("terminal restore journal reads did not drain")
 			}
 		}
@@ -251,6 +268,10 @@ func TestHookProgressPruneBoundsReceiptMetadata(t *testing.T) {
 		return originalLstat(path)
 	}
 	useRelocationIdentityTimeoutForTest(t, 60*time.Millisecond)
+	// The receipt-metadata bound is the assertion; the prune pass's owner
+	// scan is incidental real work, so inject its answer rather than let it
+	// run under the compressed bound on a loaded runner.
+	stubHookProgressOwnerScan(t)
 	// Registered BEFORE the draining cleanup below, so LIFO runs it AFTER.
 	// A t.Fatal in that drain calls runtime.Goexit and skips the rest of
 	// ITS OWN body, but cannot skip a separately registered cleanup (#4160).
@@ -259,10 +280,10 @@ func TestHookProgressPruneBoundsReceiptMetadata(t *testing.T) {
 	})
 	t.Cleanup(func() {
 		releaseOnce.Do(func() { close(release) })
-		deadline := time.Now().Add(5 * time.Second)
+		deadline := time.Now().Add(relocationTimeoutObservationBudget)
 		for {
 			boundedLstatFlights.Lock()
-			flight := boundedLstatFlights.byPath[blockedPath]
+			flight := boundedLstatFlights.byPath[boundedStatKey{path: blockedPath}]
 			boundedLstatFlights.Unlock()
 			if flight == nil {
 				break

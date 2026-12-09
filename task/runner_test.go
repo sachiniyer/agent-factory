@@ -377,7 +377,7 @@ func TestWaitForReadyNonAgentBecomesReadyOnAnyOutput(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- waitForReadyOn(context.Background(), instanceReadinessTarget{inst: inst}, clock.clock())
+		done <- waitForReadyOn(context.Background(), instanceReadinessTarget{inst: inst}, clock.clock(), false)
 	}()
 
 	timer := receiveReadinessEvent(t, clock.timers, "initial readiness timer")
@@ -498,7 +498,7 @@ func TestWaitForReadySlowHookDoesNotTimeOutHealthyAgent(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- waitForReadyOn(context.Background(), instanceReadinessTarget{inst: inst}, clock.clock())
+		done <- waitForReadyOn(context.Background(), instanceReadinessTarget{inst: inst}, clock.clock(), false)
 	}()
 
 	graceTimer := receiveReadinessEvent(t, clock.timers, "hook grace timer")
@@ -796,6 +796,127 @@ func TestWaitForReadyParksOnUsageLimit(t *testing.T) {
 	}
 }
 
+// limitResetStubTarget is a ReadinessTarget test double carrying the
+// transcript-reset capability instanceReadinessTarget forwards (#6944): the
+// session's own Claude transcript proves the wall's instant in epoch seconds.
+type limitResetStubTarget struct {
+	agent     string
+	content   string
+	resetAt   time.Time
+	hasReset  bool
+	consulted bool
+	banner    string
+}
+
+func (s *limitResetStubTarget) ResolvedAgent() string { return s.agent }
+
+func (s *limitResetStubTarget) PreviewContent(context.Context) (string, error) {
+	return s.content, nil
+}
+
+func (s *limitResetStubTarget) HooksDone() <-chan struct{} { return nil }
+
+func (s *limitResetStubTarget) ClaudeActiveLimitReset(_ time.Time, banner string) (time.Time, bool) {
+	s.consulted = true
+	s.banner = banner
+	return s.resetAt, s.hasReset
+}
+
+// TestWaitForReadyParksOnTranscriptReset pins #6944's structural fix: when a
+// claude session's transcript carries the refusal record, the parked
+// LimitReachedError takes its reset from the record's epoch instant — never
+// from the wrapped banner's pane parse, which is the bug's wrong-instant path.
+// The evidence phrase and banner anchor are unchanged either way: they are
+// the wall's identity on both sources, which is what keeps the park the same
+// wall across the switch (#6959/#6960/#6972).
+func TestWaitForReadyParksOnTranscriptReset(t *testing.T) {
+	fixed := time.Date(2026, 7, 4, 9, 0, 0, 0, time.UTC)
+	defer setWaitLimitForTest(NewLimitDetector(nil), func() time.Time { return fixed })()
+
+	// The pane's own parse of this banner resolves 2pm in the fixed clock's
+	// zone (UTC) — the bug's shape when the real zone was lost to a wrap.
+	banner := "Claude usage limit reached. Your limit will reset at 2pm"
+	paneReset := time.Date(2026, 7, 4, 14, 0, 0, 0, time.UTC)
+	transcriptReset := time.Date(2026, 7, 4, 21, 0, 0, 0, time.UTC)
+
+	t.Run("the transcript instant supersedes the pane parse", func(t *testing.T) {
+		target := &limitResetStubTarget{
+			agent:    "claude",
+			content:  banner,
+			resetAt:  transcriptReset,
+			hasReset: true,
+		}
+		err := WaitForReadyOn(context.Background(), target)
+		var limitErr *LimitReachedError
+		if !errors.As(err, &limitErr) {
+			t.Fatalf("expected *LimitReachedError, got %v", err)
+		}
+		if !target.consulted {
+			t.Fatal("a claude wall must consult the transcript source")
+		}
+		if target.banner != "Claude usage limit reached." {
+			t.Fatalf("the consult must carry the pane's matched banner, got %q", target.banner)
+		}
+		if !limitErr.ResetAt.Equal(transcriptReset) {
+			t.Fatalf("ResetAt = %v, want the transcript's %v", limitErr.ResetAt, transcriptReset)
+		}
+	})
+
+	t.Run("the pane parse stands when the transcript proves nothing", func(t *testing.T) {
+		target := &limitResetStubTarget{
+			agent:    "claude",
+			content:  banner,
+			hasReset: false,
+		}
+		err := WaitForReadyOn(context.Background(), target)
+		var limitErr *LimitReachedError
+		if !errors.As(err, &limitErr) {
+			t.Fatalf("expected *LimitReachedError, got %v", err)
+		}
+		if !limitErr.ResetAt.Equal(paneReset) {
+			t.Fatalf("ResetAt = %v, want the pane parse's %v", limitErr.ResetAt, paneReset)
+		}
+	})
+
+	t.Run("same wall across the source switch: evidence and anchor identical", func(t *testing.T) {
+		withTranscript := &limitResetStubTarget{
+			agent: "claude", content: banner, resetAt: transcriptReset, hasReset: true,
+		}
+		var err1 *LimitReachedError
+		if !errors.As(WaitForReadyOn(context.Background(), withTranscript), &err1) {
+			t.Fatal("expected *LimitReachedError")
+		}
+		without := &limitResetStubTarget{
+			agent: "claude", content: banner, hasReset: false,
+		}
+		var err2 *LimitReachedError
+		if !errors.As(WaitForReadyOn(context.Background(), without), &err2) {
+			t.Fatal("expected *LimitReachedError")
+		}
+		if err1.Evidence != err2.Evidence || err1.BannerPrefix != err2.BannerPrefix || err1.BannerCount != err2.BannerCount {
+			t.Fatalf("the wall's identity must not move with its reset source: (%q,%d) vs (%q,%d)",
+				err1.Evidence, err1.BannerCount, err2.Evidence, err2.BannerCount)
+		}
+	})
+
+	t.Run("a non-claude agent is never consulted", func(t *testing.T) {
+		target := &limitResetStubTarget{
+			agent:    "codex",
+			content:  "You've hit your usage limit. Try again at Jul 25th, 2026 5:55 PM.",
+			resetAt:  transcriptReset,
+			hasReset: true,
+		}
+		err := WaitForReadyOn(context.Background(), target)
+		var limitErr *LimitReachedError
+		if !errors.As(err, &limitErr) {
+			t.Fatalf("expected *LimitReachedError, got %v", err)
+		}
+		if target.consulted {
+			t.Fatal("the transcript source is claude-only — a codex wall must not consult it")
+		}
+	})
+}
+
 // TestWaitForReadyDoesNotParkNonLimitAgent guards the scope boundary (#1146): a
 // A non-limit-matched agent pane must not park on a limit-looking banner —
 // WaitForReady keeps polling and times out as before. gemini's readiness glyph
@@ -884,25 +1005,56 @@ func TestSubmittedTurnContent(t *testing.T) {
 		{
 			name:    "claude timed status row",
 			agent:   "claude",
-			content: "transcript\n✻ Whirring… (12s · esc to interrupt)\n╭──╮\n│ ❯ │\n╰──╯",
+			content: claudeWorkingPane("12s"),
 			want:    true,
 		},
 		{
 			name:    "claude hint without the running timer is prose",
 			agent:   "claude",
-			content: "the agent printed press esc to interrupt in prose\n❯ ",
+			content: claudeFrame("the agent printed press esc to interrupt in prose\n", "❯ \n", ""),
 			want:    false,
 		},
 		{
 			name:    "claude idle composer is not working",
 			agent:   "claude",
-			content: "transcript\n❯ ",
+			content: claudeIdlePane(),
 			want:    false,
 		},
 		{
-			name:    "devin timed thinking row",
-			agent:   "devin",
+			name:  "devin timed thinking row, legacy wording",
+			agent: "devin",
+			// The pre-3000.11.x phrasing — still matched, so an older devin
+			// keeps working (#6879).
 			content: "⠀⡆ Thinking · 3s (esc to interrupt) · (425c · ctrl+o for details)\n",
+			want:    true,
+		},
+		{
+			name:  "devin timed thinking row, current wording (#6879)",
+			agent: "devin",
+			// Captured from devin 3000.11.234 mid-turn.
+			content: "⡎⢱ Thinking · 3s (esc twice to interrupt) · (174c)\n",
+			want:    true,
+		},
+		{
+			name:  "devin running-tools row, #6879's captured shape",
+			agent: "devin",
+			// The row quoted in #6879 from a production task run.
+			content: "⣄⠀ Running tools · 5m 52s (esc twice to interrupt)\n",
+			want:    true,
+		},
+		{
+			name:  "codex working row above the composer (#6879)",
+			agent: "codex",
+			// Codex 0.163.0's in-turn row: the hint rides a timed Working row
+			// drawn ABOVE the composer, not a bare hint row below it.
+			content: "› earlier prompt\n\n• Working (2s • esc to interrupt)\n\n› Ask Codex to do anything\n",
+			want:    true,
+		},
+		{
+			name:  "codex working row, long status form (#6879)",
+			agent: "codex",
+			// The same row carrying codex's background-terminal segment.
+			content: "• Working (18s • esc to interrupt) · 1 background terminal running · /ps to view · /stop to close\n\n› Ask Codex to do anything\n",
 			want:    true,
 		},
 		{
@@ -969,9 +1121,9 @@ func TestSubmittedTurnVisible(t *testing.T) {
 		var calls atomic.Int32
 		inst := newPreviewInstanceWithProgram(t, "claude", func() (string, error) {
 			if n := calls.Add(1); n >= 3 {
-				return fmt.Sprintf("✻ Whirring… (%ds · esc to interrupt)\n❯ ", n), nil
+				return claudeWorkingPane(fmt.Sprintf("%ds", n)), nil
 			}
-			return "❯ ", nil
+			return claudeIdlePane(), nil
 		})
 		if !submittedTurnVisible(context.Background(), instanceReadinessTarget{inst: inst}) {
 			t.Fatal("in-turn chrome inside the budget must upgrade the verdict")
@@ -980,16 +1132,17 @@ func TestSubmittedTurnVisible(t *testing.T) {
 
 	t.Run("idle pane keeps the ambiguous verdict", func(t *testing.T) {
 		inst := newPreviewInstanceWithProgram(t, "claude", func() (string, error) {
-			return "❯ ", nil
+			return claudeIdlePane(), nil
 		})
 		if submittedTurnVisible(context.Background(), instanceReadinessTarget{inst: inst}) {
 			t.Fatal("a merely readable pane must never upgrade sent-unverified")
 		}
 	})
 
-	// #4528 (Codex): a timed row that never changes is text, not chrome. The
-	// claude/devin arm cannot scope its match to a live region — the row sits
-	// above the composer with the transcript above it — so prose holding both
+	// #4528 (Codex): a timed row that never changes is text, not chrome. Claude
+	// scopes its timed row to the live-composer status slot — a quote sitting
+	// in the transcript above it never even becomes a row — while devin's arm
+	// still cannot scope its match to a live region, so prose holding both
 	// fragments matches, and this repository's own source quotes the chrome
 	// verbatim. Upgrading on it would retire a mission that never landed.
 	t.Run("static timed row in the transcript never upgrades", func(t *testing.T) {
@@ -999,24 +1152,27 @@ func TestSubmittedTurnVisible(t *testing.T) {
 			content string
 		}{
 			{
-				name:    "prose quoting the chrome with a duration",
-				agent:   "claude",
-				content: "after 12s press esc to interrupt\n❯ ",
+				name:  "prose quoting the chrome with a duration",
+				agent: "claude",
+				content: claudeFrame("after 12s press esc to interrupt\n",
+					"❯ \n", ""),
 			},
 			{
-				name:    "a verbatim quote of the status row",
-				agent:   "claude",
-				content: "src: \"✻ Whirring… (12s · esc to interrupt)\"\n╭──╮\n│ ❯ │\n╰──╯",
+				name:  "a verbatim quote of the status row",
+				agent: "claude",
+				content: claudeFrame("src: \"* Bloviating… (12s · ↓ 108 tokens)\"\n✻ Cogitated for 26s · done 11:09 PM\n",
+					"❯ \n", ""),
 			},
 			{
-				name:    "two quoted rows in the opening capture",
-				agent:   "claude",
-				content: "✻ Whirring… (12s · esc to interrupt)\n✻ Whirring… (30s · esc to interrupt)\n❯ ",
+				name:  "two quoted rows in the opening capture",
+				agent: "claude",
+				content: claudeFrame("* Bloviating… (12s · ↓ 108 tokens)\n* Bloviating… (30s · ↓ 108 tokens)\n✻ Cogitated for 26s · done 11:09 PM\n",
+					"❯ \n", ""),
 			},
 			{
 				name:    "devin prose with a duration",
 				agent:   "devin",
-				content: "the doc says 3s (esc to interrupt)\n❭ ",
+				content: "the doc says 3s (esc twice to interrupt)\n❭ ",
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1034,7 +1190,7 @@ func TestSubmittedTurnVisible(t *testing.T) {
 	t.Run("a ticking timer upgrades", func(t *testing.T) {
 		var calls atomic.Int32
 		inst := newPreviewInstanceWithProgram(t, "claude", func() (string, error) {
-			return fmt.Sprintf("transcript\n✻ Whirring… (%ds · esc to interrupt)\n❯ ", calls.Add(1)), nil
+			return claudeWorkingPane(fmt.Sprintf("%ds", calls.Add(1))), nil
 		})
 		if !submittedTurnVisible(context.Background(), instanceReadinessTarget{inst: inst}) {
 			t.Fatal("an advancing timer is the agent's own proof that a turn is running")
@@ -1044,7 +1200,9 @@ func TestSubmittedTurnVisible(t *testing.T) {
 	// #4528 (Codex, second round): a row that is merely NEW is not a tick. A paste
 	// that fails to submit pushes the view up and can scroll an old status line
 	// into frame; it then stands still, and it has no earlier self in the window
-	// to have ticked from. Neither shape may retire a mission that never landed.
+	// to have ticked from. For claude the transcript is not even the slot its
+	// timed row lives in, so a quote there can never become a row. Neither shape
+	// may retire a mission that never landed.
 	t.Run("a static row scrolled into view never upgrades", func(t *testing.T) {
 		for _, tc := range []struct {
 			name   string
@@ -1055,24 +1213,29 @@ func TestSubmittedTurnVisible(t *testing.T) {
 				name:  "an old status line enters after the opening capture",
 				agent: "claude",
 				frames: []string{
-					"line a\nline b\n❯ ",
-					"✻ Whirring… (12s · esc to interrupt)\nline a\nline b\n❯ [Pasted text]",
+					claudeIdlePane(),
+					claudeFrame("* Bloviating… (12s · ↓ 108 tokens)\n✻ Cogitated for 26s · done 11:09 PM\n",
+						"❯ [Pasted text]\n", ""),
 				},
 			},
 			{
 				name:  "one quoted row scrolls out as a later one scrolls in",
 				agent: "claude",
 				frames: []string{
-					"✻ Whirring… (12s · esc to interrupt)\nline a\n❯ ",
-					"line a\n✻ Whirring… (30s · esc to interrupt)\n❯ [Pasted text]",
+					claudeFrame("* Bloviating… (12s · ↓ 108 tokens)\nline a\n✻ Cogitated for 26s · done 11:09 PM\n",
+						"❯ \n", ""),
+					claudeFrame("line a\n* Bloviating… (30s · ↓ 108 tokens)\n✻ Cogitated for 26s · done 11:09 PM\n",
+						"❯ [Pasted text]\n", ""),
 				},
 			},
 			{
 				name:  "two matching rows, one of them larger later",
 				agent: "claude",
 				frames: []string{
-					"✻ Whirring… (12s · esc to interrupt)\n✻ Whirring… (12s · esc to interrupt)\n❯ ",
-					"✻ Whirring… (12s · esc to interrupt)\n✻ Whirring… (13s · esc to interrupt)\n❯ ",
+					claudeFrame("* Bloviating… (12s · ↓ 108 tokens)\n* Bloviating… (12s · ↓ 108 tokens)\n✻ Cogitated for 26s · done 11:09 PM\n",
+						"❯ \n", ""),
+					claudeFrame("* Bloviating… (12s · ↓ 108 tokens)\n* Bloviating… (13s · ↓ 108 tokens)\n✻ Cogitated for 26s · done 11:09 PM\n",
+						"❯ \n", ""),
 				},
 			},
 			{
@@ -1080,7 +1243,7 @@ func TestSubmittedTurnVisible(t *testing.T) {
 				agent: "devin",
 				frames: []string{
 					"❭ ",
-					"⠀⡆ Thinking · 3s (esc to interrupt)\n❭ [Pasted text]",
+					"⠀⡆ Thinking · 3s (esc twice to interrupt)\n❭ [Pasted text]",
 				},
 			},
 		} {
@@ -1107,8 +1270,10 @@ func TestSubmittedTurnVisible(t *testing.T) {
 		spinner := []string{"✻", "✶", "✳", "✢"}
 		inst := newPreviewInstanceWithProgram(t, "claude", func() (string, error) {
 			n := int(calls.Add(1))
-			return fmt.Sprintf("transcript\n%s Whirring… (1m %ds · ↑ %d.%dk tokens · esc to interrupt)\n❯ ",
-				spinner[n%len(spinner)], 5+n, 1+n, n%10), nil
+			return claudeFrame(
+				fmt.Sprintf("%s Whirring… (1m %ds · ↑ %d.%dk tokens)\n",
+					spinner[n%len(spinner)], 5+n, 1+n, n%10),
+				"❯ \n", "  ⏸ manual mode on · esc to interrupt · ← 2 agents\n"), nil
 		})
 		if !submittedTurnVisible(context.Background(), instanceReadinessTarget{inst: inst}) {
 			t.Fatal("a row whose timer advances is the same row, whatever else repaints on it")
@@ -1122,12 +1287,38 @@ func TestSubmittedTurnVisible(t *testing.T) {
 		inst := newPreviewInstanceWithProgram(t, "devin", func() (string, error) {
 			n := calls.Add(1)
 			if n == 1 {
-				return "⠀⡆ Thinking · 3s (esc to interrupt)\n", nil
+				return "⠀⡆ Thinking · 3s (esc twice to interrupt)\n", nil
 			}
-			return "⠀⡆ Thinking · 4s (esc to interrupt)\n", nil
+			return "⠀⡆ Thinking · 4s (esc twice to interrupt)\n", nil
 		})
 		if !submittedTurnVisible(context.Background(), instanceReadinessTarget{inst: inst}) {
 			t.Fatal("a running turn repaints its timer inside the window")
+		}
+	})
+
+	// #6879: devin's current status row says "esc twice to interrupt"; the tick
+	// contract is unchanged.
+	t.Run("devin row ticking under the current wording upgrades", func(t *testing.T) {
+		var calls atomic.Int32
+		inst := newPreviewInstanceWithProgram(t, "devin", func() (string, error) {
+			n := calls.Add(1)
+			return fmt.Sprintf("⡎⢱ Thinking · %ds (esc twice to interrupt) · (17%dc)\n❭ \n", n+2, n), nil
+		})
+		if !submittedTurnVisible(context.Background(), instanceReadinessTarget{inst: inst}) {
+			t.Fatal("the current devin status row ticking is the agent's own in-turn proof")
+		}
+	})
+
+	// #6879: codex 0.163.0 draws "• Working (Ns • esc to interrupt)" ABOVE the
+	// composer — a timed row, so it upgrades on its tick like devin's.
+	t.Run("codex working row ticking upgrades", func(t *testing.T) {
+		var calls atomic.Int32
+		inst := newPreviewInstanceWithProgram(t, "codex", func() (string, error) {
+			n := calls.Add(1)
+			return fmt.Sprintf("• Working (%ds • esc to interrupt)\n\n› Ask Codex to do anything\n", n+1), nil
+		})
+		if !submittedTurnVisible(context.Background(), instanceReadinessTarget{inst: inst}) {
+			t.Fatal("codex's Working row ticking is its in-turn chrome")
 		}
 	})
 
@@ -1150,4 +1341,115 @@ func TestSubmittedTurnVisible(t *testing.T) {
 			t.Fatal("a runtime with no resolved agent has no working signature")
 		}
 	})
+}
+
+// TestWaitForReadySendsPastExpiredRecordedWall is the readiness arm of #6959:
+// a row parked at a usage-limit wall whose claimed reset has passed must send
+// PAST its own still-visible parked banner — that sighting is residue, not a
+// wall. Before the fix the wait returned the LimitReachedError at reset+grace,
+// readiness re-parked the row onto the expired claim, and the retry's prompt
+// replayed on every idle poll: the session never resumed.
+func TestWaitForReadySendsPastExpiredRecordedWall(t *testing.T) {
+	defer setWaitForReadyTimingForTest(2*time.Second, time.Millisecond)()
+	defer setWaitLimitForTest(NewLimitDetector(nil), time.Now)()
+
+	const banner = "Claude usage limit reached. Your limit will reset at 2pm (America/New_York)"
+	const ready = "transcript above\n❯ "
+
+	// Park the row on this banner's own anchor with an already-past reset —
+	// the state a retry finds at reset+grace.
+	sighting := NewLimitDetector(nil).Sight(banner, "claude", time.Now())
+	if !sighting.Hit {
+		t.Fatal("the fixture banner must hit the claude limit matcher")
+	}
+	anchor := session.LimitBanner{Prefix: sighting.BannerPrefix, Count: sighting.BannerCount}
+
+	calls := 0
+	inst := newPreviewInstanceWithProgram(t, "claude", func() (string, error) {
+		calls++
+		if calls == 1 {
+			return banner, nil
+		}
+		return ready, nil
+	})
+	inst.SetLimitReachedAtEvidence(time.Now().Add(-time.Hour), sighting.Evidence, anchor, false)
+
+	done := make(chan error, 1)
+	go func() { done <- WaitForReady(context.Background(), inst) }()
+	select {
+	case err := <-done:
+		var limitErr *LimitReachedError
+		if errors.As(err, &limitErr) {
+			t.Fatalf("the row's own expired parked banner is residue, not a wall: %v", err)
+		}
+		if err != nil {
+			t.Fatalf("the retry must proceed past the residue banner, got %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("WaitForReady never proceeded past the residue banner")
+	}
+
+	// A banner the row never recorded remains a live wall: same sighting,
+	// different parked anchor — the wait must park on it.
+	calls = 0
+	other := newPreviewInstanceWithProgram(t, "claude", func() (string, error) {
+		return banner, nil
+	})
+	other.SetLimitReachedAtEvidence(time.Now().Add(-time.Hour), sighting.Evidence,
+		session.LimitBanner{Prefix: "a different transcript entirely\n", Count: 1}, false)
+	done2 := make(chan error, 1)
+	go func() { done2 <- WaitForReady(context.Background(), other) }()
+	select {
+	case err := <-done2:
+		var limitErr *LimitReachedError
+		if !errors.As(err, &limitErr) {
+			t.Fatalf("an unrecorded banner is still a live wall, got %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("WaitForReady did not park on the unrecorded banner")
+	}
+}
+
+// TestWaitForReadyResiduePaneWithoutComposerTimesOut pins the #6972 item-2
+// verdict: a pane still showing the row's own expired wall — residue, so the
+// wait must not park on it — but with NO composer in view is not ready, and
+// the residue verdict does not manufacture readiness. The wait holds to its
+// deadline and reports a timeout: the prompt is never typed into a pane
+// whose composer is not visible, and the row never re-parks on the expired
+// claim either.
+func TestWaitForReadyResiduePaneWithoutComposerTimesOut(t *testing.T) {
+	defer setWaitForReadyTimingForTest(time.Second, time.Millisecond)()
+	defer setWaitLimitForTest(NewLimitDetector(nil), time.Now)()
+
+	const banner = "Claude usage limit reached. Your limit will reset at 2pm (America/New_York)"
+
+	sighting := NewLimitDetector(nil).Sight(banner, "claude", time.Now())
+	if !sighting.Hit {
+		t.Fatal("the fixture banner must hit the claude limit matcher")
+	}
+	anchor := session.LimitBanner{Prefix: sighting.BannerPrefix, Count: sighting.BannerCount}
+
+	// The pane shows ONLY the residue banner — no composer glyph, nothing a
+	// ready match could take: isReadyContent misses under a limit banner.
+	inst := newPreviewInstanceWithProgram(t, "claude", func() (string, error) {
+		return banner, nil
+	})
+	inst.SetLimitReachedAtEvidence(time.Now().Add(-time.Hour), sighting.Evidence, anchor, false)
+
+	done := make(chan error, 1)
+	go func() { done <- WaitForReady(context.Background(), inst) }()
+	select {
+	case err := <-done:
+		var limitErr *LimitReachedError
+		if errors.As(err, &limitErr) {
+			t.Fatalf("the row's own expired banner is residue, not a wall: %v", err)
+		}
+		if err == nil {
+			t.Fatal("a composer-less residue pane is not ready — the wait must not send past it")
+		}
+		// The readiness timeout is the honest answer: the wait declined the
+		// park and declined to call the pane ready.
+	case <-time.After(3 * time.Second):
+		t.Fatal("WaitForReady hung on a residue pane with no composer")
+	}
 }

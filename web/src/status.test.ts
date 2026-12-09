@@ -17,6 +17,7 @@ import {
   otherAttentionCount,
   callbackUnavailableText,
   canHandoff,
+  canProposal,
   type DotKind,
   idleReasonDetail,
   isArchived,
@@ -25,7 +26,7 @@ import {
   isPendingAgentHandoffDeliveryUnconfirmed,
   isPendingAgentHandoffDeliveryConfirmable,
   isPendingManualHandoffDeliveryUnconfirmed,
-  isPendingManualSwapDeliveryConfirmable,
+  isPendingSwapDeliveryConfirmable,
   isWorking,
   type OperatorKind,
   operatorKind,
@@ -34,6 +35,8 @@ import {
   rowTitle,
   unreachableDetail,
   sessionWarningText,
+  SETUP_HOOK_FAILED_PREFIX,
+  setupHookFailedText,
 } from "./status.js";
 import { InFlightOp, Liveness, Status, type SessionData } from "./types.js";
 
@@ -67,6 +70,24 @@ test("idle detail renders only mechanical reason values and observed churn age",
       now,
     ),
     "restore gave up after 6 attempts: agent exited at startup",
+  );
+  // A did-not-finish archive fence shows the durable sentence itself — "archive
+  // did not finish", not a restore give-up that never ran — the same projection
+  // session.LostRestoreFailure.Detail uses (#7755 R5).
+  assert.equal(
+    idleReasonDetail(
+      sess({
+        liveness: Liveness.Lost,
+        idle_reason: "restore-gave-up",
+        lost_restore_failure: {
+          attempts: 1,
+          error: "archive did not finish — retry the archive, or restore the session to resume it: pane processes 1234 are still alive after bounded teardown",
+          kind: "archive-did-not-finish",
+        },
+      }),
+      now,
+    ),
+    "archive did not finish — retry the archive, or restore the session to resume it: pane processes 1234 are still alive after bounded teardown",
   );
   assert.equal(
     idleReasonDetail(
@@ -369,6 +390,27 @@ test("the persistent banner joins every session warning kind (#6337)", () => {
   );
 });
 
+test("setup-hook failure renders under the shared prefix (#6667)", () => {
+  assert.equal(
+    setupHookFailedText(sess({ setup_hook_failed: "entry 1 failed: exit status 3" })),
+    `${SETUP_HOOK_FAILED_PREFIX}entry 1 failed: exit status 3`,
+  );
+  assert.equal(setupHookFailedText(sess({ setup_hook_failed: "   " })), "");
+  assert.equal(setupHookFailedText(sess({})), "");
+});
+
+test("the persistent banner includes a setup-hook failure with the other notices", () => {
+  assert.equal(
+    sessionWarningText(
+      sess({
+        callback_unavailable: "require_token is false",
+        setup_hook_failed: "entry 1 failed: exit status 3",
+      }),
+    ),
+    "af callback unavailable: require_token is false · af setup hook failed: entry 1 failed: exit status 3",
+  );
+});
+
 test("[fresh context] note mirrors session.RootRecreateContext.Note (#2629)", () => {
   // The whole complaint: a root that came back without its history rendered
   // identically to one that resumed. It must not any more.
@@ -483,8 +525,25 @@ test("pending manual handoff retry reads mission-scoped delivery evidence", () =
       startup_state_unknown: true,
       pending_account_swap: pending,
     })),
+    true,
+    "the committed-swap bypass resends past the startup gate — the explicit retry is the inspection the marker waits for",
+  );
+  assert.equal(
+    isPendingManualHandoffDeliveryUnconfirmed(sess({
+      liveness: Liveness.LimitReached,
+      pending_account_swap: pending,
+    })),
+    true,
+    "a manual swap parked at the wall is an honest resend — the resume re-pastes the mission",
+  );
+  assert.equal(
+    isPendingManualHandoffDeliveryUnconfirmed(sess({
+      liveness: Liveness.Dead,
+      startup_state_unknown: true,
+      pending_account_swap: pending,
+    })),
     false,
-    "an unknown replacement runtime must remain inert instead of offering Retry",
+    "startup-unknown must not lift the dead-row guard — the daemon will not act on a dead row",
   );
   assert.equal(
     isPendingManualHandoffDeliveryUnconfirmed(sess({
@@ -536,6 +595,16 @@ test("pending agent handoff retry admits startup-unknown rows but not dead ones"
   );
   assert.equal(
     isPendingAgentHandoffDeliveryUnconfirmed(sess({
+      liveness: Liveness.LimitReached,
+      startup_state_unknown: true,
+      pending_handoff_mission: "continue the inherited work",
+      pending_handoff_delivery_status: "sent-unverified",
+    })),
+    true,
+    "at the wall the daemon still ADMITS the retry — its limit arm transfers the mission to scheduled retry; the resend-vs-resume split is presentation",
+  );
+  assert.equal(
+    isPendingAgentHandoffDeliveryUnconfirmed(sess({
       liveness: Liveness.Running,
       pending_handoff_mission: "continue the inherited work",
       pending_handoff_delivery_status: "not-delivered",
@@ -583,7 +652,7 @@ test("confirmable pending deliveries mirror the session predicates", () => {
   );
   // The account-swap half: an orphaned OpRespawning fence does not block it.
   assert.equal(
-    isPendingManualSwapDeliveryConfirmable(sess({
+    isPendingSwapDeliveryConfirmable(sess({
       liveness: Liveness.Ready,
       in_flight_op: InFlightOp.Respawning,
       pending_account_swap: {
@@ -595,7 +664,7 @@ test("confirmable pending deliveries mirror the session predicates", () => {
     true,
   );
   assert.equal(
-    isPendingManualSwapDeliveryConfirmable(sess({
+    isPendingSwapDeliveryConfirmable(sess({
       liveness: Liveness.Ready,
       pending_account_swap: {
         manual: true,
@@ -606,8 +675,10 @@ test("confirmable pending deliveries mirror the session predicates", () => {
     false,
     "not-delivered belongs to the resend path",
   );
+  // Either swap kind is attestable (#6767): an automatic notice whose
+  // re-verification window closed unanswered still owns the operator exit.
   assert.equal(
-    isPendingManualSwapDeliveryConfirmable(sess({
+    isPendingSwapDeliveryConfirmable(sess({
       liveness: Liveness.Ready,
       pending_account_swap: {
         manual: false,
@@ -615,8 +686,8 @@ test("confirmable pending deliveries mirror the session predicates", () => {
         mission_delivery_status: "sent-unverified",
       },
     })),
-    false,
-    "an automatic swap is not the operator's to attest",
+    true,
+    "an ambiguous automatic notice stays confirmable",
   );
 });
 
@@ -639,6 +710,23 @@ test("canHandoff fails closed when the projection omits the field", () => {
     false,
     "the web must not INFER handoff-capability from liveness — that is the daemon's decision to project",
   );
+});
+
+// canProposal gates the web's Proposal action (#6753). It mirrors the daemon's
+// own refuseOffBox check (proposal/service.go): a session whose workspace is
+// off-box — docker/ssh/sandbox, projected as backend_type — is refused because
+// the agent inside it cannot open the proposal docs on the daemon host, while a
+// local-worktree session keeps its proposals on this daemon. Archived sessions
+// cannot resolve the session_id at all.
+test("canProposal refuses only the two shapes the daemon cannot service", () => {
+  assert.equal(canProposal(sess({ liveness: Liveness.Ready })), true);
+  assert.equal(canProposal(sess({ placement: { kind: "remote", host: "box" }, backend_type: "local" })), true,
+    "the gate reads the workspace (backend_type), not placement — refuseOffBox keys on workspace ownership");
+  for (const b of ["docker", "ssh", "sandbox", "remote"]) {
+    assert.equal(canProposal(sess({ backend_type: b })), false, `off-box backend ${b}`);
+  }
+  assert.equal(canProposal(sess({ liveness: Liveness.Archived })), false, "an archived session is not loaded");
+  assert.equal(canProposal(sess({ status: Status.Archived })), false);
 });
 
 /** Builds an RFC3339 timestamp for today at the given local hour/min so the

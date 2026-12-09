@@ -27,6 +27,10 @@ func TestMain(m *testing.M) {
 	// developer's real server.
 	restoreTmux := testguard.SandboxTmux()
 	code := m.Run()
+	// The daemon/backend tests share once-per-package af builds (buildBinary,
+	// buildStaticBinary), so their temp dirs are package-lifetime resources
+	// and this is the only place that can remove them (#3842, #8051).
+	removeIntegrationBinaries()
 	restoreTmux()
 	restoreHome()
 	if err := verifyRealConfig(); err != nil {

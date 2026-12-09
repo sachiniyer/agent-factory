@@ -36,7 +36,7 @@ func TestSandboxScopeTableIsPinned(t *testing.T) {
 	}
 	sort.Strings(got)
 	// The agent guidance relies on this table too: a sandbox session is not
-	// taught the proposal or backlog verbs because none of their routes is here
+	// taught the proposal verbs because none of their routes is here
 	// (session.guidanceCaps.HostStores). Admitting one means teaching it there.
 	assert.Equal(t, want, got, "the sandbox scope changed: every entry needs its own handler-side owner constraint")
 
@@ -55,6 +55,12 @@ func TestSandboxScopeTableIsPinned(t *testing.T) {
 		"/v1/HandoffSession", "/v1/ResumeFromLimit", "/v1/PruneSessions",
 		// Proposals, previews, daemon lifecycle.
 		"/v1/StartProposal", "/v1/Preview", "/v1/PreviewSession", "/v1/PauseStatusPoll", "/v1/health",
+		// SetConversation's validator reads the rollout store from the daemon
+		// host's filesystem; every off-box backend the sandbox scope admits keeps
+		// its rollout store on the remote host, so no sandbox-credentialed request
+		// can complete it (#6805 dead-end). Removed from the scope rather than
+		// admitting a verb that always fails.
+		"/v1/SetConversation",
 	} {
 		assert.Falsef(t, sandboxAllowedPath(path), "%s must never be reachable with a sandbox credential", path)
 	}
@@ -160,6 +166,113 @@ func titlesOf(insts []session.InstanceData) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// The credential-bound caller's IDENTITY answers through the whole registration
+// window (#6690): a still-provisioning create is not in m.instances yet, but
+// its provisional row is in pendingCreates carrying the final stable id the
+// credential was minted for, so the snapshot answers --self with that one row —
+// never the project, and never authority: every acting route keeps requiring
+// the committed row until the create commits (#6708 review). And a credential
+// whose owner is in NEITHER map is gone, not still registering — the wire says
+// so (CallerGone) so the client fails fast instead of polling a window that
+// cannot close.
+func TestSandboxScope_SnapshotResolvesPendingCallerAndFlagsGone(t *testing.T) {
+	f := newScopeFixture(t)
+	snap := func(token string) SnapshotResponse {
+		code, out := f.call(t, token, "/v1/Snapshot", `{}`)
+		require.Equal(t, http.StatusOK, code, out)
+		var env struct {
+			Data SnapshotResponse `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(out), &env))
+		return env.Data
+	}
+	idsOf := func(insts []session.InstanceData) []string {
+		var out []string
+		for _, d := range insts {
+			out = append(out, d.ID)
+		}
+		return out
+	}
+
+	// A pending create: not in m.instances, already carrying the final id.
+	const pendingID = "pending-caller-id"
+	f.mgr.mu.Lock()
+	f.mgr.pendingCreates[daemonInstanceKey(f.repoA, "newbie")] = session.InstanceData{
+		ID: pendingID, Title: "newbie", Status: session.Loading, InFlightOp: session.OpCreating,
+	}
+	f.mgr.mu.Unlock()
+	pendingSecret, err := f.mgr.sandboxTokens.mint(pendingID)
+	require.NoError(t, err)
+
+	// Its snapshot answers IDENTITY only: the caller's own provisional row,
+	// never the project — the create may never commit.
+	got := snap(pendingSecret)
+	assert.Equal(t, pendingID, got.Caller)
+	assert.False(t, got.CallerGone, "a pending owner is still registering, not gone")
+	assert.Equal(t, []string{pendingID}, idsOf(got.Instances),
+		"a still-registering caller sees its own row only, never the project")
+
+	// And its authority has not started: every route that lets the credential
+	// ACT keeps requiring a committed session (#6708 review) — the same
+	// refusal it got before the pending row was answerable at all.
+	for name, tc := range map[string][2]string{
+		"prompt a sibling":  {"/v1/SendPrompt", `{"prompt":"hi","title":"peer"}`},
+		"archive a sibling": {"/v1/ArchiveSession", `{"title":"peer"}`},
+		"act on itself":     {"/v1/SendPrompt", `{"prompt":"hi","id":"` + pendingID + `"}`},
+		"create":            {"/v1/CreateSession", `{"title":"x","host":"h1"}`},
+		"add a task":        {"/v1/AddTask", `{"task":{"prompt":"p","cron_expr":"* * * * *","target_session":"peer"}}`},
+		"list tasks":        {"/v1/ListTasks", `{}`},
+		"remove a task":     {"/v1/RemoveTask", `{"id":"t-x"}`},
+	} {
+		code, out := f.call(t, pendingSecret, tc[0], tc[1])
+		assert.Containsf(t, out, scopeRefusal,
+			"%s (%s %s) must be refused until the owner's session commits (status %d)", name, tc[0], tc[1], code)
+	}
+
+	// A committed credential cannot act on ANOTHER session's still-pending
+	// row either — naming the pending title resolves nothing for acting.
+	f.assertRefused(t, "/v1/SendPrompt", `{"prompt":"hi","title":"newbie"}`, "a sibling's pending create")
+	f.assertRefused(t, "/v1/ArchiveSession", `{"title":"newbie"}`, "a sibling's pending create")
+
+	// A credential whose owner is in neither map: killed, removed, or lost
+	// with a create that never committed.
+	goneSecret, err := f.mgr.sandboxTokens.mint("ghost-caller-id")
+	require.NoError(t, err)
+	gone := snap(goneSecret)
+	assert.Equal(t, "ghost-caller-id", gone.Caller)
+	assert.True(t, gone.CallerGone, "an untracked owner must be flagged gone, not left ambiguous")
+	assert.Empty(t, gone.Instances)
+
+	// The ordinary case is unchanged: a tracked owner still answers with no flag.
+	live := snap(f.secret)
+	assert.Equal(t, f.me.ID, live.Caller)
+	assert.False(t, live.CallerGone)
+
+	// A commit landing mid-flight can never read as gone: the committed and
+	// pending checks share one acquisition of m.mu, so the caller is judged
+	// absent from BOTH sets at one instant or not at all (#6708 review). Commit
+	// the create the way the real path does — the completed Instance keeps the
+	// pending row's id, lands in m.instances, and the pending entry drops — and
+	// the SAME credential's next snapshot answers through the committed path,
+	// never CallerGone.
+	newbie, err := session.NewInstance(session.InstanceOptions{
+		ID: pendingID, Title: "newbie", Path: f.me.Path, Program: "claude",
+	})
+	require.NoError(t, err)
+	newbie.SetStartedForTest(true)
+	newbie.SetStatusForTest(session.Ready)
+	f.backends["newbie"] = "ssh"
+	f.mgr.mu.Lock()
+	f.mgr.instances[daemonInstanceKey(f.repoA, "newbie")] = newbie
+	delete(f.mgr.pendingCreates, daemonInstanceKey(f.repoA, "newbie"))
+	f.mgr.mu.Unlock()
+	committed := snap(pendingSecret)
+	assert.Equal(t, pendingID, committed.Caller)
+	assert.False(t, committed.CallerGone, "a just-committed session is never reported gone")
+	assert.Contains(t, idsOf(committed.Instances), pendingID,
+		"the committed row projects through the normal project path")
 }
 
 func TestSandboxScope_SnapshotIsTheOwnersProjectOnly(t *testing.T) {
@@ -399,6 +512,11 @@ func TestSandboxScope_DeniedRoutesNeverReachAHandler(t *testing.T) {
 		"/v1/UpdateTask", "/v1/TriggerTask", "/v1/RestartTask", "/v1/DeliverPrompt", "/v1/KillSession",
 		"/v1/GetConfig", "/v1/SetConfigValue", "/v1/ListAccounts", "/v1/RegisterAccount", "/v1/AccountLogin",
 		"/v1/ListProjects", "/v1/ListDirectory", "/v1/RestoreSession", "/v1/HandoffSession",
+		// SetConversation was admitted to the sandbox scope in #6805 but the
+		// validator cannot inspect an off-box rollout store from the daemon host,
+		// so every sandbox-credentialed request failed. Removed from the scope:
+		// a sandbox credential is now refused at the gate, not sanitized to a 500.
+		"/v1/SetConversation",
 	} {
 		code, _ := f.call(t, f.secret, path, `{}`)
 		assert.Equalf(t, http.StatusUnauthorized, code, "%s must be refused at the gate for a sandbox credential", path)
@@ -487,7 +605,7 @@ func TestSandboxTaskDeliveryNeverCreatesItsTarget(t *testing.T) {
 	f.mgr.mu.Lock()
 	before := len(f.mgr.instances)
 	f.mgr.mu.Unlock()
-	_, _, _, err := f.mgr.deliverPromptWithOutcome(DeliverPromptRequest{
+	_, _, _, _, err := f.mgr.deliverPromptWithOutcome(DeliverPromptRequest{
 		Title: "peer", RepoPath: f.me.Path, Prompt: "x", TaskOrigin: true,
 		TaskRepoID: f.repoA, SandboxOwner: f.me.ID,
 	})
@@ -500,7 +618,7 @@ func TestSandboxTaskDeliveryNeverCreatesItsTarget(t *testing.T) {
 	assert.Equal(t, before, after, "no session may be created by a refused sandbox-task delivery")
 
 	// A target that does not exist at all is refused, not auto-created.
-	_, _, _, err = f.mgr.deliverPromptWithOutcome(DeliverPromptRequest{
+	_, _, _, _, err = f.mgr.deliverPromptWithOutcome(DeliverPromptRequest{
 		Title: "does-not-exist", RepoPath: f.me.Path, Prompt: "x", TaskOrigin: true,
 		TaskRepoID: f.repoA, SandboxOwner: f.me.ID,
 	})
@@ -508,8 +626,9 @@ func TestSandboxTaskDeliveryNeverCreatesItsTarget(t *testing.T) {
 	assert.Contains(t, err.Error(), scopeRefusal)
 	assert.NotContains(t, err.Error(), "not found", "a missing target answers like an out-of-scope one")
 	f.mgr.mu.Lock()
-	assert.Equal(t, before, len(f.mgr.instances))
+	afterCount := len(f.mgr.instances)
 	f.mgr.mu.Unlock()
+	assert.Equal(t, before, afterCount)
 }
 
 // A sandbox-created task with no target would spawn a session on the daemon
@@ -648,4 +767,57 @@ func TestSandboxTaskDeliveryIsPinnedToTheAuthorizedSessionID(t *testing.T) {
 	// A state change on the authorized session itself is refused too.
 	f.peer.SetStatusForTest(session.Archived)
 	assert.ErrorIs(t, guard(f.peer, f.repoA), errSandboxOutOfScope)
+}
+
+// TestSandboxScope_AddTaskClearsForgedSandboxOwner is the end-to-end regression
+// for the sandbox_owner forgery (#5571 W3.5): AddTaskRequest carries a whole
+// task.Task, so a client can populate sandbox_owner. resetStoreOwnedFields
+// clears it and AddTaskChecked re-stamps the daemon's own value from the
+// credential. An operator's forged value never reaches disk, and a sandbox
+// credential that forges another session as owner is stored under its own.
+func TestSandboxScope_AddTaskClearsForgedSandboxOwner(t *testing.T) {
+	f := newScopeFixture(t)
+	f.useScheduler()
+	addTask := func(taskJSON string) string { return `{"task":` + taskJSON + `}` }
+
+	// --- operator path: a forged sandbox_owner is cleared -------------------
+	//
+	// An operator can reach /v1/AddTask with any token-bearing client. Without
+	// the fix, a forged sandbox_owner survives the create and the disk write,
+	// making the daemon treat an operator task as sandbox-created: runs are
+	// refused forever for per-run-session tasks, and deliveries are gated
+	// against the attacker-chosen owner.
+	code, out := f.call(t, "operator-token", "/v1/AddTask", addTask(
+		`{"id":"forged-op","prompt":"p","cron_expr":"0 * * * *","project_path":"`+
+			f.me.Path+`","program":"claude","enabled":true,"sandbox_owner":"attacker-session-id"}`))
+	require.Equal(t, http.StatusOK, code, out)
+
+	stored, err := task.GetTask("forged-op")
+	require.NoError(t, err)
+	assert.Empty(t, stored.SandboxOwner,
+		"a client-supplied sandbox_owner must not survive the create on the operator path")
+
+	// --- sandbox path: a forged owner is replaced by the credential's --------
+	//
+	// The body names the peer, a real session in the same project, as the
+	// owner. resetStoreOwnedFields clears that, and AddTaskChecked stamps the
+	// owner s.addTask reads from the authenticated credential (f.me).
+	code, out = f.call(t, f.secret, "/v1/AddTask", addTask(
+		`{"prompt":"p","cron_expr":"0 * * * *","target_session":"peer","sandbox_owner":"`+f.peer.ID+`"}`))
+	require.Equal(t, http.StatusOK, code, out)
+	var env struct {
+		Data AddTaskResponse `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(out), &env))
+	require.NotNil(t, env.Data.Task, "the sandbox create returned a task")
+	require.NotEmpty(t, env.Data.Task.ID, "the daemon minted the id")
+
+	stored, err = task.GetTask(env.Data.Task.ID)
+	require.NoError(t, err)
+	assert.Equal(t, f.me.ID, stored.SandboxOwner,
+		"the stored owner is the credential's own session, not the forged peer")
+	// sandboxSafeTask projects the response to a sandbox credential, and it
+	// withholds SandboxOwner entirely: the caller sees neither owner.
+	assert.Empty(t, env.Data.Task.SandboxOwner,
+		"the sandbox-safe projection withholds SandboxOwner from the response")
 }

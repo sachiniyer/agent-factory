@@ -29,16 +29,46 @@ func (g *GitWorktree) Setup() error {
 		return fmt.Errorf("failed to get worktree directory: empty worktree directory")
 	}
 
-	if err := ensureWorktreeParent(g.worktreePath); err != nil {
+	if err := ensureWorktreeParent(g.resolvedWorktreePath()); err != nil {
 		return err
 	}
 
-	// Check if branch exists using git CLI (much faster than go-git PlainOpen)
-	_, err := g.runGitCommand(g.repoPath, "show-ref", "--verify", fmt.Sprintf("refs/heads/%s", g.branchName))
-	branchExists := err == nil
+	// Route on a DETERMINATE branch-existence answer, and only on a determinate
+	// answer. The raw `git show-ref --verify` probe this replaces classified
+	// existence solely by `err == nil`, which conflated a genuine missing ref
+	// (silent exit 1) with indeterminate operational failures — a loud non-zero
+	// exit, an unreadable loose ref, a transient fork/exec or IO failure, an
+	// OOM-killed probe: any of them read as "branch does not exist" and routed
+	// into setupNewWorktree(), where the `git branch -D` on the stale-branch
+	// path silently deleted an existing branch holding unique unmerged commits
+	// and flipped branchCreatedByUs so a later Cleanup() treats it as
+	// disposable (#8037). The probe is therefore the hardened determinate one
+	// the reset/prune/recovery paths already gate on — exists only on a
+	// verified exists, create only on a verified absent, anything else fails
+	// the create before the branch-deleting path is reachable — run under the
+	// same scoped environment as every other setup git command, so an image's
+	// own global or system git config can neither change the answer nor fail
+	// the probe where the rest of setup succeeds (the #8045 regression). The
+	// CLI probe also stays the cheap fork 19d20d1's perf change bought:
+	// localBranchExists adds only filesystem stats around the same show-ref.
+	exists, probeErr := g.setupBranchExists()
+	if probeErr != nil {
+		// A refusal BEFORE any mutation, with the selected path unproven —
+		// the same class as the occupant-ownership refusal inside
+		// clearStaleWorktreePath, and it must carry the same marker. Without
+		// it the failed-create caller's deferred CleanupFailedCreate runs
+		// ordinary Kill→Cleanup, whose unconditional `worktree remove -f`
+		// would delete an occupant Setup never proved ours (#4342/#4352 —
+		// the widening the marker exists to prevent; a probe failure routed
+		// through setupNewWorktree on master reached the ownership gate
+		// before anything destructive, so this early return must preserve
+		// its contract).
+		return fmt.Errorf("%w: cannot determine whether branch %s exists in %s: %w",
+			ErrSetupRemovalOwnershipUnproven, g.branchName, g.repoPath, probeErr)
+	}
 
 	var setupErr error
-	if branchExists {
+	if exists {
 		setupErr = g.setupFromExistingBranch()
 	} else {
 		setupErr = g.setupNewWorktree()
@@ -47,99 +77,16 @@ func (g *GitWorktree) Setup() error {
 		return setupErr
 	}
 	g.markWorktreePlaced()
+	// The setup hook's staged payload lands before post-worktree hooks so
+	// those commands see the files it prepared (#6667).
+	g.applySetupOverlay()
 	// Fire-and-forget post-worktree hooks (cancellable via hooksCtx)
 	g.hooksDone = g.runHooks()
 	return nil
 }
 
-// RebuildFromExistingBranch recreates this session worktree at its persisted
-// path using its persisted branch. It is the Lost-recovery path for a vanished
-// worktree whose branch survived: unlike Setup, it must never create a fresh
-// branch when the recorded branch is gone.
-func (g *GitWorktree) RebuildFromExistingBranch() error {
-	if g.externalWorktree {
-		return fmt.Errorf("cannot rebuild external worktree %s", g.worktreePath)
-	}
-	if g.worktreeDir == "" {
-		return fmt.Errorf("failed to get worktree directory: empty worktree directory")
-	}
-	if strings.TrimSpace(g.branchName) == "" {
-		return fmt.Errorf("cannot rebuild worktree %s: branch name is empty", g.worktreePath)
-	}
-	if err := ensureWorktreeParent(g.worktreePath); err != nil {
-		return err
-	}
-	if _, err := g.runGitCommand(g.repoPath, "show-ref", "--verify", fmt.Sprintf("refs/heads/%s", g.branchName)); err != nil {
-		return fmt.Errorf("cannot rebuild worktree %s: branch %s is unavailable: %w", g.worktreePath, g.branchName, err)
-	}
-
-	// Before the checkout is touched, not after: see stopHooks.
-	if err := g.stopHooks(); err != nil {
-		return err
-	}
-
-	branchCreatedByUs := g.branchCreatedByUs
-	if err := g.setupFromExistingBranch(); err != nil {
-		g.branchCreatedByUs = branchCreatedByUs
-		return err
-	}
-	g.branchCreatedByUs = branchCreatedByUs
-	g.markWorktreePlaced()
-	g.startHooks()
-	return nil
-}
-
-// RebuildFreshFromRecordedBase recreates a vanished session worktree when both
-// the directory and branch are gone. It creates a new branch with the persisted
-// name from the recorded base commit when possible, falling back to origin's
-// default branch and then HEAD. The caller must only use this when it can resume
-// the agent's exact recorded conversation; otherwise this would be a fresh
-// redispatch into an empty worktree.
-func (g *GitWorktree) RebuildFreshFromRecordedBase() error {
-	if g.externalWorktree {
-		return fmt.Errorf("cannot rebuild external worktree %s", g.worktreePath)
-	}
-	if g.worktreeDir == "" {
-		return fmt.Errorf("failed to get worktree directory: empty worktree directory")
-	}
-	if strings.TrimSpace(g.branchName) == "" {
-		return fmt.Errorf("cannot rebuild worktree %s: branch name is empty", g.worktreePath)
-	}
-	if err := ensureWorktreeParent(g.worktreePath); err != nil {
-		return err
-	}
-	if _, err := g.runGitCommand(g.repoPath, "show-ref", "--verify", fmt.Sprintf("refs/heads/%s", g.branchName)); err == nil {
-		return fmt.Errorf("cannot fresh rebuild worktree %s: branch %s already exists", g.worktreePath, g.branchName)
-	}
-
-	// Before the remove/add, not after: see stopHooks.
-	if err := g.stopHooks(); err != nil {
-		return err
-	}
-
-	// Bounded, and it ABORTS the rebuild on a stall rather than continuing into
-	// the unbounded `worktree add` below (#3424). A rebuild reaches this with the
-	// directory already gone from git's point of view but possibly still on a
-	// filesystem that no longer answers, which is exactly the stall.
-	if err := g.clearStaleWorktreePath(); err != nil {
-		return err
-	}
-
-	baseCommit, err := g.rebuildBaseCommit()
-	if err != nil {
-		return err
-	}
-	if _, err := g.runGitCommand(g.repoPath, "worktree", "add", "-b", g.branchName, g.worktreePath, baseCommit); err != nil {
-		return g.annotateWorktreeAddError(
-			fmt.Errorf("failed to create fresh worktree from commit %s: %w", baseCommit, err))
-	}
-
-	g.baseCommitSHA = baseCommit
-	g.branchCreatedByUs = true
-	g.markWorktreePlaced()
-	g.startHooks()
-	return nil
-}
+// RebuildFromExistingBranch and RebuildFreshFromRecordedBase, the Lost-recovery
+// rebuild paths, live in worktree_rebuild.go.
 
 // hookStopTimeout bounds how long cleanup or rebuild waits for the previous hook
 // run to actually be gone after cancelling it. A timeout fails closed before
@@ -216,7 +163,7 @@ func (g *GitWorktree) hookScopePrefixes() []string {
 	}
 	add(g.HookScopeUnitPrefix())
 	if systemdunit.RunningDaemonProcess() {
-		add(systemdunit.HookScopeUnitPrefix(g.hookScopeSessionID))
+		add(systemdunit.HookScopeUnitPrefix(g.hookScopeID()))
 		add(systemdunit.HookScopeUnitPrefix(worktreePathScopeIdentity(g.worktreePath)))
 	}
 	return prefixes
@@ -247,15 +194,21 @@ func (g *GitWorktree) hookScopePrefixes() []string {
 // process table beside the manager and waits such a launcher out (#3667); an
 // unreadable process table is UNKNOWN and refuses here exactly as a lost bus
 // does.
+// stopHookScopes is a test seam: the sweep's launcher scan is a real liveness
+// probe whose answer inside its settle budget a reclamation test must control
+// (#7911). Production always uses the real sweep.
+var stopHookScopes = systemdunit.StopHookScopes
+
 func (g *GitWorktree) stopSurvivingHookScopes() error {
 	prefixes := g.hookScopePrefixes()
 	if len(prefixes) == 0 {
 		return nil
 	}
-	if err := systemdunit.StopHookScopes(prefixes...); err != nil {
+	if err := stopHookScopes(prefixes...); err != nil {
 		return fmt.Errorf(
-			"post-worktree hook scopes (%s) for %s could not be stopped; refusing to modify the worktree while a hook may still be using it: %w",
-			strings.Join(prefixes, ", "), g.worktreePath, err)
+			"%s; refusing to modify the worktree while a hook may still be using it: %w",
+			systemdunit.DescribeHookSweepRefusal(err,
+				fmt.Sprintf("post-worktree hook scopes (%s) for %s", strings.Join(prefixes, ", "), g.worktreePath)), err)
 	}
 	return nil
 }
@@ -316,38 +269,29 @@ func (g *GitWorktree) startHooks() {
 // runHooks is the single place the hook runner is handed this worktree's scope
 // identity. A worktree with no session id derives no scope name, so the runner
 // takes exactly the path it took before #3650.
+//
+// The worktreePath handed to the runner is the persisted spelling, so the hook
+// journal's name and recorded Worktree field stay on the identity restore and
+// teardown read with — reconcileHookProgressBatch and ownedHookProgress spell
+// the path through g.worktreePath, so handing them a resolved spelling would
+// publish under a different journal name and have a daemon restart treat the
+// journal as absent. The runner resolves that spelling against daemonLaunchCwd
+// at its filesystem targets (cmd.Dir and the checkout-identity probe) so the
+// hook child's cwd is the checkout's daemonLaunchCwd-resolved location — the
+// same directory the `worktree add` positional targeted and the ownership gate
+// observed — without changing the journal's persisted identity. GetWorktreePath
+// stays on the persisted spelling too, as #8127's fix established for the record.
 func (g *GitWorktree) runHooks() <-chan struct{} {
+	g.hookConfigNote = ""
 	return runPostWorktreeHooks(g.hooksCtx, hookRun{
 		repoPath:            g.repoPath,
 		worktreePath:        g.worktreePath,
-		passthrough:         g.hookEnvPassthrough,
-		scopeSessionID:      g.hookScopeSessionID,
+		passthrough:         g.HookEnvironment(),
+		scopeSessionID:      g.hookScopeID(),
 		onScopeLaunched:     g.SetHookScopeUnitPrefix,
 		onProgressPublished: g.retainHookProgressForCreate,
+		onNotRun:            func(note string) { g.hookConfigNote = note },
 	})
-}
-
-func (g *GitWorktree) rebuildBaseCommit() (string, error) {
-	if recorded := strings.TrimSpace(g.baseCommitSHA); recorded != "" {
-		if output, err := g.runGitCommand(g.repoPath, "rev-parse", "--verify", recorded+"^{commit}"); err == nil {
-			return strings.TrimSpace(output), nil
-		}
-		log.WarningLog.Printf("recorded base commit %s for worktree %s is unavailable; falling back to origin default/HEAD", recorded, g.worktreePath)
-	}
-	if baseCommit := g.resolveOriginHead(); baseCommit != "" {
-		return baseCommit, nil
-	}
-	output, err := g.runGitCommand(g.repoPath, "rev-parse", "HEAD")
-	if err != nil {
-		if strings.Contains(err.Error(), "fatal: ambiguous argument 'HEAD'") ||
-			strings.Contains(err.Error(), "fatal: not a valid object name") ||
-			strings.Contains(err.Error(), "fatal: HEAD: not a valid object name") {
-			return "", fmt.Errorf("this appears to be a brand new repository: please create an initial commit before restoring an instance")
-		}
-		return "", fmt.Errorf("failed to get HEAD commit hash: %w", err)
-	}
-	log.InfoLog.Printf("no recorded base/origin remote found, falling back to HEAD for recovered worktree")
-	return strings.TrimSpace(output), nil
 }
 
 // setupFromExistingBranch creates a worktree from an existing branch
@@ -366,8 +310,11 @@ func (g *GitWorktree) setupFromExistingBranch() error {
 		return err
 	}
 
-	// Create a new worktree from the existing branch
-	if _, err := g.runGitCommand(g.repoPath, "worktree", "add", g.worktreePath, g.branchName); err != nil {
+	// Create a new worktree from the existing branch. The positional path is
+	// resolved against daemonLaunchCwd (resolvedWorktreePath) so it lands at the
+	// same location the gate just observed — not inside the repo dir git would
+	// otherwise resolve a relative positional against via cmd.Dir (a third frame).
+	if _, err := g.runGitCommand(g.repoPath, "worktree", "add", g.resolvedWorktreePath(), g.branchName); err != nil {
 		return g.annotateWorktreeAddError(
 			fmt.Errorf("failed to create worktree from branch %s: %w", g.branchName, err))
 	}
@@ -415,24 +362,29 @@ func (g *GitWorktree) resolveOriginHead() string {
 
 // setupNewWorktree creates a new worktree from origin's default branch (or HEAD as fallback)
 func (g *GitWorktree) setupNewWorktree() error {
-	// We are creating the branch ourselves — Cleanup() may delete it.
-	g.branchCreatedByUs = true
-
 	// Clear the path: remove any worktree still registered there, then prune
-	// stale registrations BEFORE the branch delete below. Both commands are
-	// bounded and an ordinary failure is still ignored (the worktree usually
-	// doesn't exist) — see clearStaleWorktreePath for why a STALL must abort
-	// instead (#3424), for the prune-before-`branch -D` ordering, and for the
-	// #802 rule that keeps this path from deleting the directory.
+	// stale registrations BEFORE the add below. Both commands are bounded and
+	// an ordinary failure is still ignored (the worktree usually doesn't
+	// exist) — see clearStaleWorktreePath for why a STALL must abort instead
+	// (#3424), for the prune-before-add ordering, and for the #802 rule that
+	// keeps this path from deleting the directory.
 	if err := g.clearStaleWorktreePath(); err != nil {
 		return err
 	}
 
-	// Clean up any existing branch using git CLI (much faster than go-git
-	// PlainOpen). A missing branch is still ignored; only a stall aborts.
-	if err := g.deleteStaleSetupBranch(); err != nil {
-		return err
-	}
+	// NO ref deletion runs on this path. Setup reaches it only after a
+	// determinate-absent verdict for this branch (#8037), so there is nothing
+	// af should delete — a branch that materialized after the probe is NOT
+	// af's, and `git -C` treats names like @{-1} differently than the probe
+	// did (it resolves them through the HEAD reflog), so a stale-delete step
+	// can only destroy or misread a branch that was never verified absent.
+	// `git branch` below refuses the materialized case itself with "already
+	// exists", which is git's answer for THIS root at THAT moment.
+	//
+	// branchCreatedByUs flips only when af's own command creates the ref
+	// (#8037 review, S2): set on entry it would stay true through any refusal
+	// below, and the following Cleanup() reads it as authority to `branch -D`
+	// a branch af never created.
 
 	// Try to base the new branch off origin's default branch for a fresh starting point.
 	// Fall back to HEAD if no remote is available.
@@ -452,11 +404,48 @@ func (g *GitWorktree) setupNewWorktree() error {
 	}
 	g.baseCommitSHA = baseCommit
 
-	// Create a new worktree from the base commit.
+	// Create the ref FIRST, as its own command. `git branch` either makes the
+	// ref or refuses — it performs no work after the ref exists that could
+	// fail — so its success is the exact proof that af created the ref, and
+	// the flag can flip on it. `worktree add -b` could not provide that
+	// proof: it creates the ref and can still fail afterwards — a
+	// post-checkout hook's non-zero exit (git 2.43 exits 3 AFTER creating
+	// both the branch and the worktree) or an already-occupied destination —
+	// which left a ref af itself made flagged not-ours: Cleanup() removed the
+	// worktree but kept the branch, and every same-title retry then reused
+	// it as "not ours", so neither kill nor `af reset` ever deleted it
+	// (#8064 T1; before #8060 moved the flag off entry, it was deleted).
+	//
+	// A `git branch` refusal never flips the flag: "already exists" names a
+	// branch that materialized after the probe — NOT af's to claim, the same
+	// refusal `worktree add -b` produced — and an invalid name means no ref
+	// was created at all (#8060 S2/S6).
+	if _, err := g.runGitCommand(g.repoPath, "branch", "--", g.branchName, baseCommit); err != nil {
+		return g.annotateGitWriteError(
+			fmt.Errorf("failed to create branch %s: %w", g.branchName, err))
+	}
+	// af created the branch with the command above — Cleanup() may delete it,
+	// including when the add below fails after the ref exists.
+	g.branchCreatedByUs = true
+	// Arm the ownership fact durably BEFORE the unbounded `worktree add` opens
+	// its crash window — and roll the ref back if the arm cannot land
+	// (armCreatedBranchOwnership carries the full #8075 rationale). NO create
+	// path installs a durable writer: the daemon entry points that do are the
+	// recover/respawn ones, whose rebuilds share this helper — so the callback
+	// is nil on this path in production and fires nothing, preserving the
+	// in-memory-only behaviour the create has always had.
+	if err := g.armCreatedBranchOwnership(baseCommit); err != nil {
+		return err
+	}
+
+	// Create a new worktree on the branch just made.
 	// This starts the worktree with a clean slate without inheriting uncommitted changes.
-	if _, err := g.runGitCommand(g.repoPath, "worktree", "add", "-b", g.branchName, g.worktreePath, baseCommit); err != nil {
+	// The positional path is resolved against daemonLaunchCwd (resolvedWorktreePath)
+	// so it lands at the same location the gate just observed, not inside the repo
+	// dir git would otherwise resolve a relative positional against via cmd.Dir.
+	if _, err := g.runGitCommand(g.repoPath, "worktree", "add", g.resolvedWorktreePath(), g.branchName); err != nil {
 		return g.annotateWorktreeAddError(
-			fmt.Errorf("failed to create worktree from commit %s: %w", baseCommit, err))
+			fmt.Errorf("failed to create worktree on branch %s: %w", g.branchName, err))
 	}
 
 	return nil
@@ -507,6 +496,20 @@ type cleanupRun struct {
 	g       *GitWorktree
 	errs    []error
 	unknown bool
+	// probeErr records the registration probe's failure — the command's own
+	// error or the verdict it could not settle — so a refusal names what
+	// actually failed: the command and the path left in place, not a bare
+	// "signal: killed" (#8183 S9). probeUnanswered arms when a remove whose
+	// error carried the "validation failed" string got no verdict back: the
+	// gate withholds os.RemoveAll on the unanswered question, and every
+	// later destructive act — prune, branch -D — is withheld on it too, so
+	// the run cannot keep the directory while destroying the registration
+	// and ref that point at it (#8183 S7). Arming alone does not latch the
+	// run: which outcomes mark it unknown stays master's set (verdict
+	// errors and the run.git deadline), plus the registered-only call site,
+	// which master's string-authorized refusal already latched.
+	probeErr        error
+	probeUnanswered bool
 }
 
 // git runs one bounded local git command and RECORDS a tripped deadline. This is
@@ -537,6 +540,25 @@ func (r *cleanupRun) git(args ...string) (string, error) {
 // So the rule is the run's, not each step's: once anything here is unknown, nothing
 // else may destroy.
 func (r *cleanupRun) destructive(what string, args ...string) (string, error) {
+	// A gate withheld on an unanswered probe withholds EVERY destructive act,
+	// not just the os.RemoveAll it gated: pruning the leaf or deleting the
+	// branch of a directory this run keeps orphans its files and unique
+	// commits — the same failure the deadline arm below describes (#8183 S7).
+	// The withhold only ADDS refusals; it never suppresses a latch master's
+	// run would set — a workspace stall marked mid-run, or a deadline this
+	// run already recorded, still marks the outcome unknown (#8183 S10).
+	// Without that mark a default-mode run reports master's Settled state:
+	// the record drops per the #478 best-effort kill contract while the
+	// directory, registration and branch all stay.
+	if r.probeUnanswered {
+		if r.unknown || r.g.cleanupHasStalled() {
+			r.unknown = true
+		}
+		err := fmt.Errorf("%w: refusing to %s — %w; the directory, the registration and the branch are left in place",
+			errRefusedUnansweredProbe, what, r.probeErr)
+		r.errs = append(r.errs, err)
+		return "", err
+	}
 	if r.unknown || r.g.cleanupHasStalled() {
 		err := fmt.Errorf("%w: refusing to %s: a cleanup command timed out against this workspace, so it is being retained — destroying its metadata would leave the files with nothing pointing at them", errRefusedDestructive, what)
 		r.errs = append(r.errs, err)
@@ -546,14 +568,29 @@ func (r *cleanupRun) destructive(what string, args ...string) (string, error) {
 	return r.git(args...)
 }
 
-// errRefusedDestructive marks an act this run DECLINED because the workspace's
-// state is unknown — as opposed to one that RAN and failed.
+// errRefusedDestructive marks an act this run DECLINED because the
+// workspace's state is unknown — as opposed to one that RAN and failed.
 //
 // Callers must tell them apart. destructive() has already recorded a refusal, so
 // re-reporting it duplicates; but a command that ran and TIMED OUT sets r.unknown
 // itself, and suppressing that on an "is the run unknown?" test would swallow the
 // very deadline the caller needs to see. That mistake is easy and was made here.
 var errRefusedDestructive = errors.New("refused: the workspace's state is unknown")
+
+// errRefusedUnansweredProbe marks an act this run DECLINED because the
+// "validation failed" gate was withheld on a registration probe that produced
+// no verdict (#8183 S7). It is deliberately NOT errRefusedDestructive: a
+// default-mode run still reports master's Settled state, so its refusal must
+// not claim "the workspace's state is unknown" (#8183 S12).
+var errRefusedUnansweredProbe = errors.New("withheld: the registration probe produced no verdict")
+
+// refusedByRun reports whether err is a refusal this run already recorded —
+// the stall refusal or the withheld-gate refusal — so the caller must not
+// re-report it. The rule is the same for both sentinels: a command that RAN
+// and failed (or timed out, marking the run itself) is the caller's to see.
+func refusedByRun(err error) bool {
+	return errors.Is(err, errRefusedDestructive) || errors.Is(err, errRefusedUnansweredProbe)
+}
 
 // removeDir is the choke point for the one destructive act Cleanup performs
 // directly. It REFUSES while the run is unknown: whatever stalled git (a hung
@@ -566,6 +603,20 @@ func (r *cleanupRun) removeDir(path string) {
 	// "not registered" — because the timed-out remove had already deregistered the
 	// checkout before it stalled. Trusting only r.unknown therefore walks straight
 	// back into the unbounded delete on the second attempt (#1917 round 6).
+	// Unreachable through shouldRemoveWorktreeDir — it is the arm that
+	// withholds this delete — but a future call must not slip the unbounded
+	// RemoveAll past the same unanswered question (#8183 S7).
+	if r.probeUnanswered {
+		// The withhold only adds refusals; it never suppresses a latch
+		// master's run would set (#8183 S10).
+		if r.unknown || r.g.cleanupHasStalled() {
+			r.unknown = true
+		}
+		r.errs = append(r.errs, fmt.Errorf(
+			"%w: refusing to delete worktree directory %s — %w; the directory, the registration and the branch are left in place",
+			errRefusedUnansweredProbe, path, r.probeErr))
+		return
+	}
 	if r.unknown || r.g.cleanupHasStalled() {
 		// Refusing IS an unknown outcome: the directory is still there, so the run
 		// must report it and the caller must keep the record. Marking the run here
@@ -587,33 +638,10 @@ func (r *cleanupRun) prune() {
 	if _, err := r.destructive("prune worktree metadata", "worktree", "prune"); err != nil {
 		// Same rule as branch -D: a refusal recorded itself, a real failure is the
 		// caller's to see.
-		if !errors.Is(err, errRefusedDestructive) {
+		if !refusedByRun(err) {
 			r.errs = append(r.errs, fmt.Errorf("failed to prune worktrees: %w", err))
 		}
 	}
-}
-
-// registered reports whether git still lists the worktree. The bool is only
-// meaningful when ok is true; a timed-out probe reports ok=false AND marks the run
-// unknown via run.git, so no caller can mistake "could not ask" for "not there".
-func (r *cleanupRun) registered() (yes bool, ok bool) {
-	output, err := r.git("worktree", "list", "--porcelain", "-z")
-	if err != nil {
-		return false, false
-	}
-	listed, parseErr := worktreeListed(output, r.g.worktreePath)
-	if parseErr != nil {
-		// An unreadable listing is an UNKNOWN registration, not an absent one
-		// (#3423). Latching r.unknown is what makes shouldRemoveWorktreeDir refuse
-		// outright instead of falling through to the "validation failed" string
-		// gate — the same move requireRegisteredBranchMatch already makes when its
-		// sibling parser cannot read an entry (#3278 review).
-		r.unknown = true
-		r.errs = append(r.errs, fmt.Errorf(
-			"cannot read the worktree listing for %s: %w", r.g.worktreePath, parseErr))
-		return false, false
-	}
-	return listed, true
 }
 
 // state derives the run's outcome. Settled ONLY if nothing tripped a deadline.
@@ -629,7 +657,13 @@ func (r *cleanupRun) state() CleanupState {
 // on to delete the session's record MUST gate on the state, not on the error.
 // If the worktree was not created by agent-factory (externalWorktree), only prune
 // is done. The exported entry points live in worktree_cleanup_modes.go.
-func (g *GitWorktree) cleanup(allowUnregisteredRemoval bool) (CleanupState, error) {
+func (g *GitWorktree) cleanup(allowUnregisteredRemoval bool) (state CleanupState, err error) {
+	// Record the run's verdict no matter which return wins it (#7969): the
+	// kill boundary flattens a settled-with-error cleanup into a log line, so
+	// this is the only place the "every step answered and nothing reported a
+	// failure or a deliberate leave" answer survives for the create path that
+	// must prove a failed attempt left no worktree, registration or branch.
+	defer func() { g.noteCleanupOutcome(state, err) }()
 	// The run owns the state from the first line, so even the early returns below
 	// derive it instead of asserting one (#1917). Nothing in this function names a
 	// CleanupState constant: that is the rule that makes the next command added here
@@ -653,9 +687,62 @@ func (g *GitWorktree) cleanup(allowUnregisteredRemoval bool) (CleanupState, erro
 	// the ordinary worktree and branch; on any refusal or failure, keep the session
 	// record so a retry still has the exact path + identity rather than orphaning a
 	// full duplicate after an explicit kill.
-	if err := g.cleanupRetainedArchiveTrees(); err != nil {
+	//
+	// The consumption performs raw, unbounded filesystem syscalls
+	// (open/statx/fstatat/unlinkat) against the retained tree's parent, which a
+	// cross-device archive can leave on a different, stallable filesystem than the
+	// agent-factory home (#3171). On a stalled mount this call used to block
+	// forever while the kill held killsInFlight and the per-session op lock —
+	// wedging the session permanently undeletable (#7928). Bound it the way the
+	// repo-gone twin of the same call already is
+	// (worktree_repo_gone_cleanup.go): a worker goroutine waited on under the
+	// shared cleanup deadline. A stall returns unknown + DeadlineExceeded, keeps
+	// the record as the retry handle, and releases the kill's guards; the
+	// abandoned worker may finish in the background, the same reasoning already
+	// written down for the repo-gone deadline arm.
+	//
+	// Decide BEFORE spawning that no abandoned worker is outstanding for a tree
+	// this run would touch (review R2): the fence is keyed on the durable
+	// retained-tree path, so a GitWorktree rebuilt from storage — the ghost
+	// path or a restored session — sees it too. Without it each paced retry or
+	// manual re-kill launches another worker that parks an OS thread in the
+	// same uninterruptible syscall.
+	if outstanding := retainedCleanupOutstanding(g.GetArchiveReport()); outstanding != "" {
 		r.unknown = true
-		r.errs = append(r.errs, err)
+		r.errs = append(r.errs, retainedCleanupOutstandingError(outstanding))
+		return r.state(), errors.Join(r.errs...)
+	}
+	// The worker runs unconditionally, as the unbound synchronous call did —
+	// an empty report is a no-op inside it, and the seam contract is that the
+	// retained-tree call happens. runRetainedCleanupClaimed is the atomic half
+	// of the fence: it claims the report's trees inside the worker's own run
+	// and releases them only when the worker returns.
+	cleanupRetained := repoGoneCleanupRetainedTrees // read at spawn: the deadline may abandon this worker
+	deleteDone := make(chan error, 1)
+	go func() { deleteDone <- runRetainedCleanupClaimed(g, cleanupRetained) }()
+	deadline, stopDeadline := repoGoneCleanupDeadline()
+	defer stopDeadline()
+	select {
+	case err := <-deleteDone:
+		if err != nil {
+			r.unknown = true
+			r.errs = append(r.errs, err)
+			return r.state(), errors.Join(r.errs...)
+		}
+	case <-deadline:
+		// Do NOT write a durable cleanup_stalled here. The fence the worker
+		// still holds IS the latch, and it belongs to that worker alone
+		// (review R1): it releases on the worker's own return — success lets
+		// the next retry settle, failure lets it start fresh — and a permanent
+		// stall holds it only until a restart. A durable latch would refuse
+		// every retry even after the worker deleted the tree, which is exactly
+		// what #7937 was closed for.
+		r.unknown = true
+		// This message too states only what the layer knows; whether the kill is
+		// retried is the caller's policy to state — a ghost kill never is.
+		r.errs = append(r.errs, fmt.Errorf(
+			"retained archive tree cleanup did not finish within %s; its worker keeps running on a stalled or slow filesystem: %w",
+			repoGoneCleanupTimeout, context.DeadlineExceeded))
 		return r.state(), errors.Join(r.errs...)
 	}
 
@@ -702,7 +789,18 @@ func (g *GitWorktree) cleanup(allowUnregisteredRemoval bool) (CleanupState, erro
 		// re-creating files under the path faster than they can be unlinked; a
 		// session whose agent backgrounded a survivor (installer, dev server) leaks
 		// the worktree otherwise. Best-effort and bounded — see reapWorktreeWriters.
-		reapWorktreeWriters(g.worktreePath)
+		//
+		// An UNRESOLVED reap root is unknown, not "no writers": the lexical
+		// fallback spelling matches no process's kernel cwd on a
+		// symlinked-ancestor path, so the reap's report is the same verdict a
+		// deadline on the path produces — latch the run unknown and refuse,
+		// rather than let the remove race a live writer (#8126).
+		if err := reapWorktreeWriters(g.worktreePath); err != nil {
+			r.unknown = true
+			r.errs = append(r.errs, fmt.Errorf(
+				"refusing to remove worktree %s: %w", g.worktreePath, err))
+			return r.state(), errors.Join(r.errs...)
+		}
 
 		// ...and again after it, immediately before the destructive remove:
 		// the reap can take seconds, and the verification belongs as close to
@@ -724,7 +822,7 @@ func (g *GitWorktree) cleanup(allowUnregisteredRemoval bool) (CleanupState, erro
 		if _, err := r.destructive(
 			"remove worktree directory "+g.worktreePath,
 			"worktree", "remove", "-f", g.worktreePath,
-		); err != nil && !errors.Is(err, errRefusedDestructive) {
+		); err != nil && !refusedByRun(err) {
 			log.ErrorLog.Printf("failed to remove worktree %s: %v", g.worktreePath, err)
 			// A failed `git worktree remove -f` may still have released the
 			// registration. Decide whether the directory is ours to delete
@@ -767,6 +865,20 @@ func (g *GitWorktree) cleanup(allowUnregisteredRemoval bool) (CleanupState, erro
 				}
 			} else {
 				r.errs = append(r.errs, err)
+				// Registered-only mode keeps master's outcome for the gate
+				// withheld on an unanswered probe: on master the string gate
+				// authorized and the registered-only refusal above latched
+				// unknown, so the same run must report Unknown here too —
+				// state parity with master for the same probe (#8183 S7).
+				// The probe arm in destructive() has already withheld prune
+				// and branch -D.
+				if r.probeUnanswered && !allowUnregisteredRemoval {
+					r.unknown = true
+					r.errs = append(r.errs, fmt.Errorf(
+						"refusing to delete %s — %w; leaving the directory, its registration and the record in place",
+						g.worktreePath, r.probeErr,
+					))
+				}
 			}
 		}
 	}
@@ -792,7 +904,7 @@ func (g *GitWorktree) cleanup(allowUnregisteredRemoval bool) (CleanupState, erro
 			// deadline, which the caller must still see — and "branch not found" is
 			// success (#478). Testing r.unknown here instead would swallow the branch
 			// delete's own timeout, since that timeout is what set it.
-			if !errors.Is(err, errRefusedDestructive) && !strings.Contains(err.Error(), "not found") {
+			if !refusedByRun(err) && !strings.Contains(err.Error(), "not found") {
 				r.errs = append(r.errs, fmt.Errorf("failed to remove branch %s: %w", g.branchName, err))
 			}
 		}
@@ -808,7 +920,9 @@ func (g *GitWorktree) cleanup(allowUnregisteredRemoval bool) (CleanupState, erro
 	return r.state(), nil
 }
 
-// Test seams for the repo-gone cleanup's final destructive boundary.
+// Test seams for the repo-gone cleanup's final destructive boundary. The first
+// two are shared with the plain kill's retained-tree cleanup (#7928): both
+// paths bound the same unbounded filesystem work under the same deadline.
 var (
 	repoGoneCleanupTimeout = localGitTimeout
 	// repoGoneCleanupDeadline starts the cleanup's deadline clock: the channel

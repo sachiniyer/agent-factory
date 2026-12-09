@@ -47,6 +47,13 @@ type fakeTmuxServer struct {
 	// sent directly or as the branch of a guarded if-shell. A guarded kill whose
 	// condition failed is not in here — that is the whole point of the guard.
 	executedKills []string
+	// globalEnv is the server's GLOBAL environment — the shared, inherited
+	// storage `show-environment -g` reads. tmux copies the first starter's
+	// environment into it, so a marker living here says nothing about which
+	// session was created with it. A production read that asks -g finds the
+	// markers and this fake answers them, so a test can prove no production
+	// read goes there.
+	globalEnv map[string]string
 }
 
 func exitOneWith(t *testing.T, stderr string) error {
@@ -138,6 +145,19 @@ func (s *fakeTmuxServer) answerLocked(args []string) ([]byte, error) {
 		}
 		return nil, fmt.Errorf("fake tmux: unexpected display-message format %q", format)
 	case "show-environment":
+		if len(args) > 1 && args[1] == "-g" {
+			// Global-environment queries answer from globalEnv alone — no
+			// session is involved or needed. Membership reads must be
+			// session-scoped (-t $N); a reader that asks -g is precisely the
+			// bug the bare-pane sweep tests exist to catch.
+			if len(args) < 3 {
+				return nil, nil
+			}
+			if v, ok := s.globalEnv[args[2]]; ok {
+				return []byte(args[2] + "=" + v + "\n"), nil
+			}
+			return nil, exitOneWith(s.t, "unknown variable: "+args[2])
+		}
 		if sess == nil {
 			return nil, missing
 		}
@@ -240,6 +260,14 @@ func (s *fakeTmuxServer) kills() []string {
 	return append([]string(nil), s.executedKills...)
 }
 
+// issued is every argv the fake recorded — for assertions about which
+// commands a read did or did not reach for.
+func (s *fakeTmuxServer) issued() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.commands...)
+}
+
 // guardedKills are the if-shell commands sent: every kill goes through one.
 func (s *fakeTmuxServer) guardedKills() []string {
 	s.mu.Lock()
@@ -297,10 +325,10 @@ func stubIncarnationProcesses(t *testing.T, srv *fakeTmuxServer) *reapRecord {
 	t.Helper()
 	rec := &reapRecord{}
 	prevParse, prevReap := incarnationPaneProcesses, incarnationReapProcesses
-	incarnationPaneProcesses = func(rows, name string) ([]proctree.Process, error) {
-		return []proctree.Process{{PID: 777001}}, nil
+	incarnationPaneProcesses = func(rows, name string, _ deadPaneServerProof) (paneCapture, error) {
+		return paneCapture{Procs: []proctree.Process{{PID: 777001}}}, nil
 	}
-	incarnationReapProcesses = func(_ reapReason, _ string, procs []proctree.Process, _, _ time.Duration) []proctree.Process {
+	incarnationReapProcesses = func(_ reapReason, _ string, procs []proctree.Process, _, _ time.Duration, _ protectedSet, _ *proctree.ExeAttestations) []proctree.Process {
 		rec.reapCallCount++
 		rec.killsAtReap = len(srv.kills())
 		for _, p := range procs {
@@ -332,6 +360,34 @@ func TestReapProvenIncarnationKillsTheProbedIdOnAMatch(t *testing.T) {
 	require.Equal(t, 1, rec.reapCallCount)
 	require.Equal(t, []int{777001}, rec.pids)
 	require.Equal(t, 1, rec.killsAtReap, "the captured processes are reaped only after the kill fired")
+}
+
+// #7581 item 4 on the incarnation path: nothing there reads captured.Server
+// — the guarded kill judges the verified (id, pid, created) triple — so the
+// corroborated probe round trip is never issued when no dead-pane row's
+// verdict needs it, even when the pane capture returns carrying a
+// row-derived server identity. On master this exact shape is what made
+// captureVerifiedTrees reach for the dead read; since #8032 the read is
+// lazy for the dead-pane verdict too.
+func TestReapProvenIncarnationNeverIssuesTheSocketRead(t *testing.T) {
+	srv := newFakeTmuxServer(t, provenEnv())
+	rec := stubIncarnationProcesses(t, srv)
+	prevParse := incarnationPaneProcesses
+	incarnationPaneProcesses = func(rows, name string, _ deadPaneServerProof) (paneCapture, error) {
+		return paneCapture{
+			Procs:  []proctree.Process{{PID: 777001}},
+			Server: ServerIdentity{PID: 4242, SessionID: "$7"},
+		}, nil
+	}
+	t.Cleanup(func() { incarnationPaneProcesses = prevParse })
+
+	got := ReapProvenIncarnation(srv.executor(), "claude", reapProof())
+	require.True(t, got.Stopped, "why: %s", got.Why)
+	require.Equal(t, 1, rec.reapCallCount)
+	for _, issued := range srv.issued() {
+		require.NotContains(t, issued, "socket_path",
+			"nothing on the incarnation path stores the server record, so the read is never issued")
+	}
 }
 
 // The property of #6260's review: the destructive operation runs only if, when the
@@ -526,4 +582,30 @@ func TestReapProvenIncarnationReportsAKillThatDidNotTake(t *testing.T) {
 
 	require.False(t, got.Stopped)
 	require.True(t, srv.has(reapName))
+}
+
+// TestReapProvenIncarnationDeclinesTheKillOnAnAmbiguousDeadPane pins the
+// sentinel gate in killVerifiedIncarnation (#8010): a dead pane's live pid
+// whose ownership cannot be decided is the one capture failure that must
+// stop the guarded kill itself — kill-session would destroy the row that is
+// the retry's evidence, so nothing is killed and nothing is reaped while
+// the ambiguity holds. Deleting the errors.Is(captureErr,
+// errDeadPaneOwnershipAmbiguous) gate lets the kill through, which is what
+// the executedKills assertion fails on.
+func TestReapProvenIncarnationDeclinesTheKillOnAnAmbiguousDeadPane(t *testing.T) {
+	srv := newFakeTmuxServer(t, provenEnv())
+	prev := incarnationPaneProcesses
+	incarnationPaneProcesses = func(_, _ string, _ deadPaneServerProof) (paneCapture, error) {
+		return paneCapture{}, fmt.Errorf("tmux session %s: dead pane pid 123 carries no %s marker, so af cannot tell whether it belongs to this session: %w",
+			reapName, EnvMarkerSession, errDeadPaneOwnershipAmbiguous)
+	}
+	t.Cleanup(func() { incarnationPaneProcesses = prev })
+
+	got := ReapProvenIncarnation(srv.executor(), "claude", reapProof())
+
+	require.False(t, got.Stopped, "an ambiguous dead pane must leave the session alone")
+	require.NotEmpty(t, got.Why, "the refusal must name the condition that kept the session alone")
+	require.Empty(t, srv.kills(),
+		"the guarded kill-session must not run while the dead pane's ownership is undecided — the row is the retry's evidence")
+	require.True(t, srv.has(reapName), "the session must be left standing for the retry")
 }

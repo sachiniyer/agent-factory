@@ -397,6 +397,13 @@ func (s *Supervisor) Start(ctx context.Context, req Request) (Session, error) {
 	// operator who named one of those variables themselves keeps their value.
 	pane.SetAccountLoginForAgent(req.Agent, req.Name)
 
+	// A login pane is operated through a real `tmux attach` — its window must
+	// keep sizing to the attaching client's terminal, or the flow renders
+	// inside the pin's stored size instead (#7437 review). The window-size
+	// manual pin protects agent/session panes whose churn answers attention
+	// requests; this pane has none.
+	pane.SkipWindowSizePin()
+
 	// The account directory is the working directory: it is a real, durable,
 	// 0700 directory af created, outside any temp dir (codex refuses to create
 	// helper binaries under /tmp), and it is the directory the flow is about.
@@ -474,6 +481,22 @@ func (s *Supervisor) Start(ctx context.Context, req Request) (Session, error) {
 // so a tracked entry is a claim about the past, not the present.
 func (s *Supervisor) Live(agent, name string) bool {
 	return s.live(agent, name) != nil
+}
+
+// OwnsTmuxName reports whether sanitizedName is the tmux name of a login pane
+// this supervisor currently tracks — the live-ownership check the daemon's
+// startup bare-pane sweep applies before it may ever reap a same-named
+// session (#7428). The pane map is keyed by account identity (agent/name), not
+// by the tmux name, so the lookup scans it.
+func (s *Supervisor) OwnsTmuxName(sanitizedName string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, pane := range s.sessions {
+		if pane.SanitizedName() == sanitizedName {
+			return true
+		}
+	}
+	return false
 }
 
 // live returns the tracked session only when tmux confirms it is still there,

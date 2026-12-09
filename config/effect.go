@@ -80,7 +80,6 @@ var keyEffectClasses = map[string]EffectClass{
 	"limit_account_candidates":       EffectAppliedLive,
 	"limit_retry_interval":           EffectAppliedLive,
 	"limit_patterns":                 EffectAppliedLive,
-	"backlog":                        EffectAppliedLive,
 	"global_agent_skills":            EffectAppliedLive,
 	"docker.mount_agent_credentials": EffectAppliedLive,
 	"ssh.host_key_verification":      EffectAppliedLive,
@@ -111,6 +110,15 @@ var keyEffectClasses = map[string]EffectClass{
 	// Read per request with the rest of the listener posture, like
 	// cors_allowed_origins, so it needs no rebind.
 	"network.allowed_hosts": EffectAppliedLive,
+	// The account-handoff engine (#6776) reads this table live on both of its
+	// paths (#7044). ApplyConfig reruns its opt-in discovery after the swap
+	// (daemon/config_apply.go), so a global off↔shadow takes effect on the save;
+	// and every engine pass re-resolves each session's config against the live
+	// global snapshot (daemon/account_handoff.go), so any other leaf applies on
+	// the next pass. This class describes the GLOBAL save surfaces only: a
+	// --project write never reaches the daemon, and its notice says what happens
+	// instead (projectConfigEffectNotice in commands/configcmd.go).
+	"account_handoff": EffectAppliedLive,
 	// Next daemon start — the daemon reads these once, at startup.
 	"root_agents":   EffectNextDaemonStart,
 	"root_agent":    EffectNextDaemonStart,

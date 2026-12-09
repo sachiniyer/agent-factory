@@ -44,7 +44,14 @@ const writeSpaceProbeSize = 1 << 20
 // 1 MiB write+sync in milliseconds; a flight still running at the bound is
 // the wedge the bound exists to catch. The value mirrors the relocation
 // identity probe's deadline — the same "the mount did not answer" class.
-var probeTimeout = 2 * time.Second
+var probeTimeout = newBound(2 * time.Second)
+
+// ProbeBound reports the bound every flight here answers or gives up inside:
+// the deadline a look beginning now carries. A caller that looks twice — a
+// first judgement and a retry of the same seam — may bound the retry by what
+// the first look left of that instant, so the pair costs no more than the one
+// bound a single look was already allowed (#7602 review).
+func ProbeBound() time.Duration { return probeTimeout.load() }
 
 // ErrProbeTimedOut identifies the bounded flight's non-answer: the probe's
 // syscall — the write probe's write/sync/close, or the stat probe's
@@ -67,7 +74,7 @@ var ErrProbeTimedOut = errors.New("filesystem probe did not answer inside its bo
 // blocks, so a write that only looked cheap could pass while git's real
 // write got the ENOSPC the classifier never saw. The file is removed before
 // returning either way.
-var writeSpaceProbe = func(dir string) error {
+var writeSpaceProbe = newSeam(func(dir string) error {
 	f, err := openProbeFile(dir)
 	if err != nil {
 		return err
@@ -112,7 +119,7 @@ var writeSpaceProbe = func(dir string) error {
 	// structural error and let it spend give-up budget during an
 	// environmental outage (#5295 review).
 	return errors.Join(werr, serr, cerr)
-}
+})
 
 // openProbeFile returns a write-capable probe file that can never be staged:
 // an O_TMPFILE anonymous inode where the platform offers one (Linux — tmpfs,
@@ -124,7 +131,7 @@ var writeSpaceProbe = func(dir string) error {
 // workspace content; the leftover's path is surfaced in the error so an
 // operator can remove it by hand (#5295 review).
 func openProbeFile(dir string) (*os.File, error) {
-	if f, err := openAnonymousProbeFile(dir); err == nil {
+	if f, err := openAnonymousProbeFile.load()(dir); err == nil {
 		return f, nil
 	}
 	f, err := os.CreateTemp(dir, ".af-add-probe-*")
@@ -157,7 +164,7 @@ func openProbeFile(dir string) (*os.File, error) {
 // statPath is the test seam under Stat's bounded flight — the metadata
 // syscall that decides whether an existing socket-root or destination dir
 // gets probed itself rather than the parent that hosts its name.
-var statPath = os.Stat
+var statPath = newSeam(os.Stat)
 
 // Write runs the space probe for dir inside a per-dir bounded flight: a
 // filesystem that stops completing writes (a degraded mount) must surface as
@@ -168,9 +175,10 @@ var statPath = os.Stat
 // the bound reports the filesystem's own verdict, which on a full or wedged
 // mount is the real errno.
 func Write(dir string) error {
+	probe := writeSpaceProbe.load() // in the caller, as Stat's
 	_, err := runBounded(dir, writeFlights, "space probe",
 		"the filesystem did not complete the write",
-		func() (any, error) { return nil, writeSpaceProbe(dir) })
+		func() (any, error) { return nil, probe(dir) })
 	return err
 }
 
@@ -186,9 +194,10 @@ func Write(dir string) error {
 // flight shape as Write: a mount that stops answering metadata calls would
 // otherwise wedge the synchronous error path it informs (#5295 review).
 func Full(dir string) (bool, error) {
+	statfs := statfsFn.load() // in the caller, as Stat's
 	res, err := runBounded(dir, fullnessFlights, "fullness probe",
 		"the filesystem did not answer the statfs",
-		func() (any, error) { return fsFull(dir, false) })
+		func() (any, error) { return fsFull(statfs, dir, false) })
 	full, _ := res.(bool)
 	return full, err
 }
@@ -201,9 +210,10 @@ func Full(dir string) (bool, error) {
 // unprivileged answers legitimately differ on the same filesystem (the
 // reserved-blocks window), so the two probe kinds must never share a result.
 func FullUnprivileged(dir string) (bool, error) {
+	statfs := statfsFn.load() // in the caller, as Stat's
 	res, err := runBounded(dir, unprivilegedFullnessFlights, "fullness probe",
 		"the filesystem did not answer the statfs",
-		func() (any, error) { return fsFull(dir, true) })
+		func() (any, error) { return fsFull(statfs, dir, true) })
 	full, _ := res.(bool)
 	return full, err
 }
@@ -219,9 +229,10 @@ func FullUnprivileged(dir string) (bool, error) {
 // bounded environmental class rather than charging the structural budget
 // (#5295 review).
 func Stat(dir string) (os.FileInfo, error) {
+	stat := statPath.load() // in the caller: a stuck flight never reads the seam
 	res, err := runBounded(dir, statFlights, "stat probe",
 		"the filesystem did not answer the stat",
-		func() (any, error) { return statPath(dir) })
+		func() (any, error) { return stat(dir) })
 	info, _ := res.(os.FileInfo)
 	return info, err
 }
@@ -231,6 +242,11 @@ type probeFlight struct {
 	res      any
 	err      error
 	timedOut bool
+	// clock is the time source the bound runs on, and started when the
+	// flight began on it — both fixed at flight creation, so the bound's
+	// deadline is a fixed instant whatever waiter arrives whenever (#7456).
+	clock   flightClock
+	started time.Time
 }
 
 type flightRegistry struct {
@@ -245,8 +261,17 @@ var unprivilegedFullnessFlights = &flightRegistry{byDir: map[string]*probeFlight
 
 func runBounded(dir string, flights *flightRegistry, what, detail string,
 	run func() (any, error)) (any, error) {
+	return runBoundedKeyed(dir, dir, flights, what, detail, run)
+}
+
+// runBoundedKeyed is runBounded with the flight keyed apart from the path its
+// messages name: a registry that holds more than one question about a path
+// keys each flight by its question too, so a caller joins only a flight
+// asking what it asks (#7370 review R5).
+func runBoundedKeyed(key, dir string, flights *flightRegistry, what, detail string,
+	run func() (any, error)) (any, error) {
 	flights.Lock()
-	if active := flights.byDir[dir]; active != nil {
+	if active := flights.byDir[key]; active != nil {
 		if active.timedOut {
 			flights.Unlock()
 			return nil, fmt.Errorf(
@@ -255,38 +280,40 @@ func runBounded(dir string, flights *flightRegistry, what, detail string,
 			)
 		}
 		flights.Unlock()
-		return waitForFlight(dir, flights, what, detail, active)
+		return waitForFlight(key, dir, flights, what, detail, active)
 	}
-	flight := &probeFlight{done: make(chan struct{})}
-	flights.byDir[dir] = flight
+	flight := &probeFlight{done: make(chan struct{}), clock: flightClocks.load()}
+	flight.started = flight.clock.Now()
+	flights.byDir[key] = flight
 	flights.Unlock()
 	go func() {
 		flight.res, flight.err = run()
 		flights.Lock()
-		if flights.byDir[dir] == flight {
-			delete(flights.byDir, dir)
+		if flights.byDir[key] == flight {
+			delete(flights.byDir, key)
 		}
 		close(flight.done)
 		flights.Unlock()
 	}()
-	return waitForFlight(dir, flights, what, detail, flight)
+	return waitForFlight(key, dir, flights, what, detail, flight)
 }
 
-func waitForFlight(dir string, flights *flightRegistry, what, detail string,
+func waitForFlight(key, dir string, flights *flightRegistry, what, detail string,
 	flight *probeFlight) (any, error) {
-	timer := time.NewTimer(probeTimeout)
+	timeout := probeTimeout.load()
+	timer := flight.clock.NewTimer(flight.started.Add(timeout))
 	defer timer.Stop()
 	select {
 	case <-flight.done:
 		return flight.res, flight.err
-	case <-timer.C:
+	case <-timer.C():
 		flights.Lock()
-		if flights.byDir[dir] == flight {
+		if flights.byDir[key] == flight {
 			flight.timedOut = true
 			flights.Unlock()
 			return nil, fmt.Errorf(
 				"%s of %s did not answer within %s — %s: %w: %w",
-				what, dir, probeTimeout, detail, ErrProbeTimedOut, context.DeadlineExceeded,
+				what, dir, timeout, detail, ErrProbeTimedOut, context.DeadlineExceeded,
 			)
 		}
 		flights.Unlock()

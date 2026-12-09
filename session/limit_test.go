@@ -67,17 +67,20 @@ func TestAccountLimitObservationSurvivesClearAndStorage(t *testing.T) {
 	i.SetLimitReached(reset)
 	i.ClearLimitReached()
 
-	want := []AccountLimitObservationData{{
-		Agent: tmux.ProgramClaude, Account: "work", ResetAt: reset,
-	}}
-	require.Equal(t, want, i.AccountLimitObservations(),
+	observations := i.AccountLimitObservations()
+	require.Len(t, observations, 1,
 		"clearing current liveness must not make an exhausted identity eligible")
+	require.Equal(t, tmux.ProgramClaude, observations[0].Agent)
+	require.Equal(t, "work", observations[0].Account)
+	require.True(t, observations[0].ResetAt.Equal(reset))
+	require.False(t, observations[0].ObservedAt.IsZero(),
+		"the wall's sighting instant is part of the evidence (#6776 1d)")
 
 	raw, err := json.Marshal(i.ToInstanceData().ForStorage())
 	require.NoError(t, err)
 	var stored InstanceData
 	require.NoError(t, json.Unmarshal(raw, &stored))
-	require.Equal(t, want, stored.AccountLimitObservations,
+	require.Equal(t, observations, stored.AccountLimitObservations,
 		"account limit evidence must survive the daemon restart boundary")
 }
 
@@ -95,15 +98,59 @@ func TestAccountLimitObservationPreservesSafestReset(t *testing.T) {
 			"a short-window wall must not erase a still-active longer quota wall")
 	})
 
-	t.Run("unknown reset dominates", func(t *testing.T) {
+	t.Run("distinct reset claims keep distinct rows", func(t *testing.T) {
 		i := &Instance{Program: tmux.ProgramClaude, Account: "work"}
 		i.SetLimitReached(time.Time{})
 		i.ClearLimitReached()
 		i.SetLimitReached(later)
 
-		require.True(t, i.AccountLimitObservations()[0].ResetAt.IsZero(),
+		observations := i.AccountLimitObservations()
+		require.Len(t, observations, 2,
+			"a known reset cannot merge into an unknown-reset wall without lowering what a proof must beat (#6802 review)")
+		require.True(t, observations[0].ResetAt.IsZero(),
 			"a later timestamp cannot make an indefinite limit observation safe to reuse")
+		require.True(t, observations[1].ResetAt.Equal(later),
+			"the known reset claim survives beside the unknown one — the strictest still excludes")
 	})
+}
+
+// TestSetLimitReachedAtEpoch_UnchangedEvidenceKeepsReset is the session-level
+// half of #6765: the poll re-parses an unchanged banner against a later clock
+// every tick, and the time-only and relative forms resolve to a LATER instant
+// each time. The same reset phrase is the same observation — the stored
+// instant is the first parse's, the one nearest the wall the provider printed.
+func TestSetLimitReachedAtEpoch_UnchangedEvidenceKeepsReset(t *testing.T) {
+	i := &Instance{Program: tmux.ProgramCodex}
+	first := time.Date(2026, 11, 3, 9, 0, 0, 0, time.UTC)
+	phrase := "try again in 4 days 2 hours 46 minutes."
+
+	require.True(t, i.SetLimitReachedAtEpoch(first, phrase, LimitBanner{}, i.stateEpoch))
+	require.True(t, i.LimitReached())
+	reset, ok := i.LimitResetAt()
+	require.True(t, ok)
+	require.True(t, reset.Equal(first))
+
+	// A re-read of the same banner re-parses to a later instant but must not
+	// move the stored reset — the phrase already produced this row's reset.
+	require.True(t, i.SetLimitReachedAtEpoch(first.Add(2*time.Minute), phrase, LimitBanner{}, i.stateEpoch))
+	reset, _ = i.LimitResetAt()
+	require.True(t, reset.Equal(first), "an unchanged banner's re-read must not move the stored reset")
+
+	// The phrase rides the durable row beside the reset it produced, so a
+	// daemon restart keeps the pairing (#6765).
+	require.Equal(t, phrase, i.ToInstanceData().LimitResetEvidence)
+
+	// A different phrase is NEW evidence and applies normally.
+	require.True(t, i.SetLimitReachedAtEpoch(first.Add(time.Hour), "try again at 9:00 AM", LimitBanner{}, i.stateEpoch))
+	reset, _ = i.LimitResetAt()
+	require.True(t, reset.Equal(first.Add(time.Hour)))
+
+	// A reset that arrives without a phrase always applies — and clears the
+	// slot so it cannot keep describing this reset.
+	require.True(t, i.SetLimitReachedAtEpoch(first.Add(2*time.Hour), "", LimitBanner{}, i.stateEpoch))
+	reset, _ = i.LimitResetAt()
+	require.True(t, reset.Equal(first.Add(2*time.Hour)))
+	require.Empty(t, i.ToInstanceData().LimitResetEvidence)
 }
 
 // TestSetLimitReached_NoResetTime: a banner with no parseable reset time still
@@ -114,6 +161,31 @@ func TestSetLimitReached_NoResetTime(t *testing.T) {
 	require.True(t, i.LimitReached())
 	_, ok := i.LimitResetAt()
 	require.False(t, ok, "a zero reset time must report as unknown")
+}
+
+// TestSetLimitReachedAtEvidence stores the reset phrase alongside its reset so
+// the daemon's first poll recognizes a re-read of an unchanged banner as the
+// same observation and keeps the first parse's reset (#6765). The send-path park
+// (limitParkError → LimitReachedError.Evidence → SetLimitReachedAtEvidence) uses
+// this to record the phrase that produced its reset; without it the evidence slot
+// is empty and the poll re-parses against a later clock, moving the stored reset.
+func TestSetLimitReachedAtEvidence(t *testing.T) {
+	i := &Instance{Program: tmux.ProgramCodex}
+	reset := time.Date(2026, 11, 4, 6, 34, 0, 0, time.UTC)
+	phrase := "try again at 6:34 AM"
+
+	i.SetLimitReachedAtEvidence(reset, phrase, LimitBanner{}, false)
+	require.True(t, i.LimitReached())
+	got, ok := i.LimitResetAt()
+	require.True(t, ok)
+	require.True(t, got.Equal(reset))
+	require.Equal(t, phrase, i.LimitResetEvidence(), "the evidence must be stored alongside its reset")
+	require.Equal(t, phrase, i.ToInstanceData().LimitResetEvidence, "the evidence must serialize onto the durable row")
+
+	// SetLimitReached (no evidence) clears the slot — callers that resolve a
+	// reset without a phrase must not leave a stale one describing it.
+	i.SetLimitReached(reset.Add(time.Hour))
+	require.Empty(t, i.LimitResetEvidence(), "SetLimitReached must clear the evidence slot")
 }
 
 // TestSetLimitReached_SkipsTransient: a row mid create/kill teardown must not be

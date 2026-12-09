@@ -8,8 +8,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
+
+	"github.com/sachiniyer/agent-factory/internal/execgroup"
+	"github.com/sachiniyer/agent-factory/internal/pathutil"
 )
 
 // Bounding the factory reset's worktree removal (#3096).
@@ -74,10 +76,8 @@ func runBoundedWorktreeGit(repoRoot string, combined bool, args ...string) ([]by
 	// runGitCommandContextWithEnvironment: the daemon chdirs to the AF home, so a
 	// relative `-C repoRoot` would otherwise resolve beneath the AF home instead
 	// of the launch cwd. See daemonLaunchCwd in worktree_git.go.
-	if !filepath.IsAbs(repoRoot) && daemonLaunchCwd != "" {
-		repoRoot = filepath.Join(daemonLaunchCwd, repoRoot)
-	}
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", repoRoot}, args...)...)
+	repoRoot = resolveAgainstDaemonLaunchCwd(repoRoot)
+	cmd := exec.CommandContext(ctx, localGitBinary, append([]string{"-C", repoRoot}, args...)...)
 	// Start git already cwd'd at repoRoot instead of inheriting the caller's cwd
 	// (the reset path is the daemon, whose cwd can be a managed worktree). See
 	// runGitCommandContextWithEnvironment for the inherited-cwd hazard the worktree
@@ -101,20 +101,23 @@ func runBoundedWorktreeGit(repoRoot string, combined bool, args ...string) ([]by
 	// Preserve ambient runtime/credential settings, but not repository selection:
 	// Git hooks export GIT_DIR, which otherwise overrides the explicit -C path
 	// and can turn a registered worktree into a false "ours to delete" answer.
-	cmd.Env = append(repositoryPathEnvironment(os.Environ()), "GIT_TERMINAL_PROMPT=0")
+	// Pin LC_ALL=C so git's die() messages are emitted in the C locale, keeping
+	// mayDeleteWorktreeDir's "validation failed" substring match locale-independent
+	// — the same invariant gitCommandEnvironment and the sibling free-function
+	// runners (branch_holds.go, worktree_repo_gone_authorization.go) already
+	// carry. Without this pin, a non-English shell locale localizes git's stderr
+	// (e.g. German "Validierung fehlgeschlagen ..."), the gate's match silently
+	// fails, and the #726 corrupted-.git-pointer deletion allowance is disabled —
+	// stranding both the session record and the worktree directory (#2531).
+	env, envErr := worktreeGitEnvironment(repoRoot)
+	if envErr != nil {
+		return nil, envErr
+	}
+	cmd.Env = env
 	// Own process group, so the deadline tears down git AND anything it spawned.
 	// exec.CommandContext's default Cancel SIGKILLs only the direct child, which on
 	// a stalled unlink leaves the work still running against the dead mount.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
-			if errors.Is(err, syscall.ESRCH) {
-				return os.ErrProcessDone
-			}
-			return err
-		}
-		return nil
-	}
+	execgroup.Lead(cmd)
 	// Bound the post-exit wait too: a child inheriting the capture pipes would
 	// otherwise block the read on pipe EOF even after the deadline killed git.
 	cmd.WaitDelay = gitWaitDelay
@@ -126,11 +129,8 @@ func runBoundedWorktreeGit(repoRoot string, combined bool, args ...string) ([]by
 			"cannot be reaped. af gave up waiting and left it running rather than hanging",
 			ErrWorktreeRemovalTimedOut, strings.Join(args, " "), localGitTimeout+waitAbandonGrace)
 	}
-	if cmd.Process != nil {
-		// Reap a straggler on EVERY path, not just the timeout: the group is led by
-		// git, which has already exited, so this is ESRCH (ignored) in the common case.
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
+	// Reap a straggler on EVERY path, not just the timeout.
+	execgroup.Reap(cmd)
 	if errors.Is(err, exec.ErrWaitDelay) {
 		// git itself exited cleanly — a non-zero exit surfaces as *exec.ExitError, not
 		// this — and only a straggler held the pipe past gitWaitDelay. The output is
@@ -155,6 +155,45 @@ func runBoundedWorktreeGit(repoRoot string, combined bool, args ...string) ([]by
 	return out, err
 }
 
+// worktreeGitEnvironment builds the environment for a path-scoped git call:
+// the sanitized ambient environment plus the prompt and C-locale pins. When
+// <repoRoot>/.git cannot be positively stat'd — a bare origin has no .git
+// child, and a de-git'd root is the same shape — GIT_DIR is pinned to the
+// absolute repoRoot so `-C`'s discovery cannot walk upward and let the command
+// answer for — or worse, delete — an enclosing repository's worktree (#8003;
+// the pin DeleteLocalBranch's bare layout needs, #5136). A bare origin then
+// answers for itself under the pin; a de-git'd root fails "not a git
+// repository" everywhere downstream.
+//
+// The pin is earned ONLY by a proven-absent `.git` — ENOENT or ENOTDIR, the
+// same proven-absence rule localBranchExists already requires. A stat that
+// could not answer is not "no .git": a DEADLINE is returned carrying
+// ErrWorktreeRemovalTimedOut so it classifies like a stalled command, and
+// every other failed stat (EIO, ESTALE, EACCES and kin) is "could not ask" —
+// returned as an error, never pinned. Pinning GIT_DIR to a repo the
+// filesystem cannot answer for turns the next command's fast "not a git
+// repository" exit into what a registration probe reads as an ANSWER —
+// authorizing the ownership gate on a checkout the probe never saw (#8183):
+// a probe never runs under a substitute GIT_DIR for a `.git` nobody could
+// inspect.
+func worktreeGitEnvironment(repoRoot string) ([]string, error) {
+	env := append(repositoryPathEnvironment(os.Environ()), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
+	dotGit := filepath.Join(repoRoot, ".git")
+	if _, err := BoundedStat(dotGit); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("%w: could not inspect %s before running git: %w",
+				ErrWorktreeRemovalTimedOut, dotGit, err)
+		}
+		if !pathutil.IsAbsent(err) {
+			return nil, fmt.Errorf("could not inspect %s before running git: %w", dotGit, err)
+		}
+		if abs, absErr := filepath.Abs(repoRoot); absErr == nil {
+			env = append(env, "GIT_DIR="+abs)
+		}
+	}
+	return env, nil
+}
+
 // waitAbandonGrace is how long past the command's own deadline af waits for the
 // process to actually die before abandoning it. It must EXCEED gitWaitDelay so
 // the ordinary timeout path — which reaps properly and produces the better
@@ -171,11 +210,25 @@ var awaitCommandFn = awaitCommand
 // awaitCommand runs cmd and returns its output, or reports that it could not be
 // reaped within limit. reaped=false means the caller must not touch cmd's state:
 // the goroutine still owns it.
+func awaitCommand(cmd *exec.Cmd, combined bool, limit time.Duration) (out []byte, err error, reaped bool) {
+	return awaitOutput(func() ([]byte, error) {
+		if combined {
+			return cmd.CombinedOutput()
+		}
+		return cmd.Output()
+	}, limit)
+}
+
+// awaitOutput is the supervised wait itself, for any way of running a command
+// to completion: run goes on its own goroutine, and the caller stops waiting at
+// limit. awaitCommand runs the reset path's os/exec capture through it; the
+// shared git runner runs execgroup.Output through it (superviseGitOutput), which
+// must keep execgroup's capture rather than borrow os/exec's (#7121).
 //
 // The channel is BUFFERED so the abandoned goroutine can finish writing and exit
 // if the process ever does die, rather than blocking forever on a receiver that
 // has already gone.
-func awaitCommand(cmd *exec.Cmd, combined bool, limit time.Duration) (out []byte, err error, reaped bool) {
+func awaitOutput(run func() ([]byte, error), limit time.Duration) (out []byte, err error, reaped bool) {
 	type result struct {
 		out []byte
 		err error
@@ -183,17 +236,15 @@ func awaitCommand(cmd *exec.Cmd, combined bool, limit time.Duration) (out []byte
 	done := make(chan result, 1)
 	go func() {
 		var r result
-		if combined {
-			r.out, r.err = cmd.CombinedOutput()
-		} else {
-			r.out, r.err = cmd.Output()
-		}
+		r.out, r.err = run()
 		done <- r
 	}()
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
 	select {
 	case r := <-done:
 		return r.out, r.err, true
-	case <-time.After(limit):
+	case <-timer.C:
 		return nil, nil, false
 	}
 }
@@ -212,4 +263,38 @@ func worktreeStalledError(worktreePath string, cause error) error {
 		"in place and its session record kept; check the filesystem it lives on (a hung network mount, or "+
 		"a process stuck in an uninterruptible read) and re-run `af reset`",
 		ErrWorktreeStillRegistered, cause, worktreePath)
+}
+
+// worktreeProbeStall classifies a failed bounded probe of the worktree path —
+// a stat, or the writer reap's root resolve — the decision-probe counterpart
+// of branchProbeStall. A probe that hit its deadline (or joined the latch an
+// earlier deadline left) is UNKNOWN — the worktree's registration may still be
+// live — so it carries ErrWorktreeRemovalTimedOut exactly as a stalled
+// `git worktree remove` does, so worktreeStalledError retains the record with
+// the same "stalled" message rather than blaming a lock it never observed
+// (#3096). Any other error is returned as-is for the caller's own
+// classification (#8126 made the unprovable-stat arm an explicit refusal; an
+// absent path still falls through to prune-and-verify, its answer's owner).
+func worktreeProbeStall(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrWorktreeRemovalTimedOut) {
+		return fmt.Errorf("%w: %w", ErrWorktreeRemovalTimedOut, err)
+	}
+	return err
+}
+
+// worktreeUnprovableStatError is the refusal a reset reports when the bounded
+// stat of the worktree path ANSWERED, but with something that proves neither
+// presence nor absence — EACCES, EIO, ELOOP and their kin. An answer like that
+// is not the absence that owns the prune-and-verify, and it is not the
+// deadline the stall arm owns; running the repo-wide `git worktree prune` on
+// it drops a registration the prune cannot stat either (an unreadable
+// worktree parent drops a live one), and the registers-nothing shortcut's
+// fall-through was an unbounded os.RemoveAll on a question never answered
+// (#8126). It wraps ErrWorktreeStillRegistered so the caller retains the
+// session record, and names the actionable recovery.
+func worktreeUnprovableStatError(worktreePath string, err error) error {
+	return fmt.Errorf("%w: could not determine whether worktree %s exists: %w — so nothing was "+
+		"pruned or deleted for it and its session record was kept; fix access to the path or the "+
+		"filesystem it lives on and re-run `af reset`",
+		ErrWorktreeStillRegistered, worktreePath, err)
 }

@@ -1,11 +1,14 @@
 package tmux
 
 import (
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/sachiniyer/agent-factory/cmd"
-	"github.com/sachiniyer/agent-factory/internal/proctree"
 	"github.com/sachiniyer/agent-factory/log"
 )
 
@@ -60,48 +63,214 @@ func ReapProvenIncarnation(cmdExec cmd.Executor, program string, proof Incarnati
 	if proof.SessionName == "" || proof.Home == "" || proof.InstanceID == "" {
 		return IncarnationReap{Why: "the fire recorded no instance id before its spawn, so no session can be proven to be its own"}
 	}
-	t := NewTmuxSessionFromSanitizedName(proof.SessionName, program)
+	return reapProvenSession(cmdExec, program, proof.SessionName, func(t *TmuxSession, gen *tmuxGeneration) string {
+		for _, want := range []struct{ marker, value string }{
+			{EnvMarkerInstance, proof.InstanceID},
+			{EnvMarkerHome, proof.Home},
+			{EnvMarkerSession, proof.SessionName},
+		} {
+			got, present, err := sessionEnvMarkerAt(cmdExec, gen.sessionID, proof.SessionName, want.marker, "")
+			switch {
+			case err != nil:
+				return markerReadRefusal(t, gen, proof.SessionName, want.marker, err)
+			case !present:
+				return fmt.Sprintf("session %q carries no %s, so it cannot be proven to be this fire's", proof.SessionName, want.marker)
+			case got != want.value:
+				return fmt.Sprintf("session %q carries a different %s, so it was not created by this fire", proof.SessionName, want.marker)
+			}
+		}
+		return ""
+	})
+}
+
+// reapProvenSession is the guarded-kill spine both proven-session reapers
+// share: resolve the exact incarnation answering at sanitizedName once (its
+// "$N" id, server pid and creation stamp), let check prove that incarnation's
+// heritage from ITS OWN session environment, re-confirm the same incarnation
+// is still answering, then kill it through the atomic server-side re-check
+// (killVerifiedIncarnation). check returns "" when the incarnation is proven
+// and the refusal to record otherwise.
+func reapProvenSession(cmdExec cmd.Executor, program, sanitizedName string, check func(t *TmuxSession, gen *tmuxGeneration) string) IncarnationReap {
+	t := NewTmuxSessionFromSanitizedName(sanitizedName, program)
 	t.cmdExec = cmdExec
 
 	gen, answered := t.confirmedGeneration()
 	if !answered {
-		return IncarnationReap{Why: fmt.Sprintf("tmux did not answer while resolving session %q", proof.SessionName)}
+		return IncarnationReap{Why: fmt.Sprintf("tmux did not answer while resolving session %q", sanitizedName)}
 	}
 	if gen == nil {
 		// Resolved to nothing provable: the session vanished after it was listed,
 		// or tmux answered with a failure that is not "absent". Either way there is
 		// no incarnation to prove, and nothing may be killed by name instead.
-		return IncarnationReap{Why: fmt.Sprintf("session %q did not resolve to a tmux session id", proof.SessionName)}
+		return IncarnationReap{Why: fmt.Sprintf("session %q did not resolve to a tmux session id", sanitizedName)}
 	}
 
-	for _, want := range []struct{ marker, value string }{
-		{EnvMarkerInstance, proof.InstanceID},
-		{EnvMarkerHome, proof.Home},
-		{EnvMarkerSession, proof.SessionName},
-	} {
-		got, present, err := sessionEnvMarkerAt(cmdExec, gen.sessionID, proof.SessionName, want.marker, "")
-		switch {
-		case err != nil:
-			if same, known, gerr := t.confirmIncarnation(gen); gerr == nil && known && !same {
-				return IncarnationReap{Why: fmt.Sprintf("session %q was replaced after it was probed", proof.SessionName)}
-			}
-			return IncarnationReap{Why: fmt.Sprintf("could not read %s of session %q: %v", want.marker, proof.SessionName, err)}
-		case !present:
-			return IncarnationReap{Why: fmt.Sprintf("session %q carries no %s, so it cannot be proven to be this fire's", proof.SessionName, want.marker)}
-		case got != want.value:
-			return IncarnationReap{Why: fmt.Sprintf("session %q carries a different %s, so it was not created by this fire", proof.SessionName, want.marker)}
-		}
+	if why := check(t, gen); why != "" {
+		return IncarnationReap{Why: why}
 	}
 
 	same, known, err := t.confirmIncarnation(gen)
 	if err != nil || !known {
-		return IncarnationReap{Why: fmt.Sprintf("could not re-confirm session %q before stopping it: %v", proof.SessionName, err)}
+		return IncarnationReap{Why: fmt.Sprintf("could not re-confirm session %q before stopping it: %v", sanitizedName, err)}
 	}
 	if !same {
-		return IncarnationReap{Why: fmt.Sprintf("session %q was replaced after it was probed", proof.SessionName)}
+		return IncarnationReap{Why: fmt.Sprintf("session %q was replaced after it was probed", sanitizedName)}
 	}
 
 	return t.killVerifiedIncarnation(gen)
+}
+
+// markerReadRefusal names the condition that left a marker read unanswered:
+// the incarnation's provable replacement, when the session the id resolved to
+// is already gone, or the bare read failure otherwise.
+func markerReadRefusal(t *TmuxSession, gen *tmuxGeneration, sanitizedName, marker string, err error) string {
+	if same, known, gerr := t.confirmIncarnation(gen); gerr == nil && known && !same {
+		return fmt.Sprintf("session %q was replaced after it was probed", sanitizedName)
+	}
+	return fmt.Sprintf("could not read %s of session %q: %v", marker, sanitizedName, err)
+}
+
+// BareSessionProof is the durable ownership evidence for a daemon-owned bare
+// tmux session — a config-agent or account-login pane, spawned with no
+// instance id and so carrying no instance row (#7428). Every field must be
+// set: an empty one proves nothing, so the session is left alone.
+type BareSessionProof struct {
+	// SessionName is the sanitized tmux session name (AF_SESSION).
+	SessionName string
+	// Home is the agent-factory home that owns the session (AF_HOME).
+	Home string
+}
+
+// ReapProvenBareSession stops the tmux session answering at proof.SessionName
+// ONLY if that exact incarnation proves to be a bare pane this home's daemon
+// spawned — and kills it by its tmux session id, through the same
+// reapProvenSession spine ReapProvenIncarnation uses.
+//
+// Where an incarnation's heritage is a journaled instance id, a bare pane's is
+// the marker set itself: a bare pane is an af session with no instance
+// identity BY CONSTRUCTION — sessionEnvFlags stamps AF_INSTANCE_ID only when
+// the launch carries a minted id, which only journaled creates do
+// (envmarker.go). The set a bare pane provably carries is therefore:
+//
+//   - AF_SESSION == the name (the same proof an incarnation's marker loop
+//     applies);
+//   - AF_HOME == this home — classifyHomeDir: exact literal equality, or both paths
+//     stat to the same file. A path that only Cleans to the home must NOT be
+//     accepted: filepath.Clean resolves ".." lexically, but the filesystem
+//     resolves it against a real directory, so a foreign home whose path
+//     merely cleans to this one was admitted when the compare was lexical
+//     (#7433 review). A marker that does not stat is unproven;
+//   - AF_SESSION_GEN present — heritage from a post-marker binary, so a
+//     same-named session from before the marker set existed is excluded;
+//   - AF_INSTANCE_ID ABSENT — the bare-pane discriminator: a same-shaped
+//     session carrying one is an instance spawn, the pending-creates sweep's
+//     class, not this one's.
+//
+// The reads come from the resolved incarnation's SESSION environment only —
+// `show-environment -t $N`, the same scope `new-session -e` stamped. Never the
+// global environment (`-g`): tmux copies the first starter's environment into
+// the server's global environment, so an unrelated session on a shared server
+// can APPEAR to carry this home's markers when the read is not session-scoped
+// (#6846 review). Never a pane process's inherited environ either — the same
+// untrusted channel.
+//
+// Every uncertainty leaves the session alone: no markers (a session from
+// before the marker set, or tmux < 3.2 which cannot stamp one), an unreadable
+// environment, a probe that did not answer, a mismatch, a carried
+// AF_INSTANCE_ID, a replaced incarnation. "Unknown" is never "ours".
+func ReapProvenBareSession(cmdExec cmd.Executor, program string, proof BareSessionProof) IncarnationReap {
+	if proof.SessionName == "" || proof.Home == "" {
+		return IncarnationReap{Why: "the proof carries no name or home, so no session can be proven to be a daemon-owned bare pane"}
+	}
+	return reapProvenSession(cmdExec, program, proof.SessionName, func(t *TmuxSession, gen *tmuxGeneration) string {
+		read := func(marker string) (got string, present bool, refusal string) {
+			got, present, err := sessionEnvMarkerAt(cmdExec, gen.sessionID, proof.SessionName, marker, "")
+			if err != nil {
+				return "", false, markerReadRefusal(t, gen, proof.SessionName, marker, err)
+			}
+			return got, present, ""
+		}
+		got, present, refusal := read(EnvMarkerSession)
+		switch {
+		case refusal != "":
+			return refusal
+		case !present:
+			return fmt.Sprintf("session %q carries no %s, so it cannot be proven to be this daemon's bare pane", proof.SessionName, EnvMarkerSession)
+		case got != proof.SessionName:
+			return fmt.Sprintf("session %q carries a different %s, so it was not spawned under this name", proof.SessionName, EnvMarkerSession)
+		}
+		got, present, refusal = read(EnvMarkerHome)
+		switch {
+		case refusal != "":
+			return refusal
+		case !present:
+			return fmt.Sprintf("session %q carries no %s, so its owning home cannot be proven (pre-marker build or tmux <3.2)", proof.SessionName, EnvMarkerHome)
+		case classifyHomeDir(got, proof.Home) == homeForeign:
+			return fmt.Sprintf("session %q belongs to a different agent-factory home (%s)", proof.SessionName, got)
+		case classifyHomeDir(got, proof.Home) != homeSame:
+			return fmt.Sprintf("session %q carries a home marker (%s) whose ownership cannot be proven", proof.SessionName, got)
+		}
+		if _, present, refusal := read(EnvMarkerGeneration); refusal != "" {
+			return refusal
+		} else if !present {
+			return fmt.Sprintf("session %q carries no %s, so it predates the marker set and cannot be proven a daemon-owned bare pane", proof.SessionName, EnvMarkerGeneration)
+		}
+		if _, present, refusal := read(EnvMarkerInstance); refusal != "" {
+			return refusal
+		} else if present {
+			return fmt.Sprintf("session %q carries an %s, so it is an instance create, not a bare pane", proof.SessionName, EnvMarkerInstance)
+		}
+		return ""
+	})
+}
+
+// homeMatch is what comparing a carried home marker against this daemon's
+// home could prove: the same directory, a different one, or — the third
+// answer — nothing at all. homeUnproven is deliberately the zero value so an
+// answer never filled in can never pass for same or foreign (#7435).
+type homeMatch int
+
+const (
+	homeUnproven homeMatch = iota
+	homeForeign
+	homeSame
+)
+
+// classifyHomeDir classifies the directory a names against the home b:
+// homeSame for an exact literal match or when both stat and os.SameFile finds
+// them the same file; homeForeign for two paths that both stat to different
+// files; homeUnproven for everything else — a relative marker, a path that
+// does not exist, a path that cannot be stat'd. Unproven is never "same" on a
+// kill path (#7433 review): filepath.Clean is NOT a substitute, because ".."
+// in a marker resolves lexically while the filesystem resolves it against a
+// real directory, so a path that only Cleans to the home can be a different
+// home.
+//
+// Both sides must be absolute BEFORE either comparison runs (#7433 Codex):
+// a relative path is anchored to the resolving process's working directory —
+// afHomeDir stamps AGENT_FACTORY_HOME unchanged, so two daemons launched from
+// different directories with AF_HOME=.af carry markers that match literally
+// while naming different installs, and the marker's own cwd is unrecoverable.
+// doctor/tmux_sessions.go classifies the same shape as unproven ownership.
+func classifyHomeDir(a, b string) homeMatch {
+	if !filepath.IsAbs(a) || !filepath.IsAbs(b) {
+		return homeUnproven
+	}
+	if a == b {
+		return homeSame
+	}
+	ai, err := os.Stat(a)
+	if err != nil {
+		return homeUnproven
+	}
+	bi, err := os.Stat(b)
+	if err != nil {
+		return homeUnproven
+	}
+	if os.SameFile(ai, bi) {
+		return homeSame
+	}
+	return homeForeign
 }
 
 // Seams for tests: the pane-row parse needs a real tmux server's process tree, and
@@ -173,7 +342,20 @@ func (t *TmuxSession) killVerifiedIncarnation(gen *tmuxGeneration) IncarnationRe
 
 	// Capture the pane process trees BEFORE the kill (afterwards survivors are
 	// reparented and the ancestry is gone), from the verified incarnation only.
-	leaked, captureNote := t.captureVerifiedTrees(r, gen)
+	// Protection is computed from the SAME snapshot the capture used, at the
+	// same pre-kill point: a pane shell or CLI dying on the kill reparents a
+	// daemon spawned inside this pane out from under the server, and protection
+	// decided from a later table is decided from the wrong one (Codex on #7433,
+	// #7435 item 3).
+	captured, captureNote, captureErr := t.captureVerifiedTrees(r, gen)
+	if errors.Is(captureErr, errDeadPaneOwnershipAmbiguous) {
+		// A dead pane's live pid is undecidable and the guarded kill is still
+		// a kill-session: the same rule close() follows (#7988) — kill nothing
+		// while ownership is undecided, so the row outlives the attempt and a
+		// retry re-decides the same evidence while that process lives.
+		return IncarnationReap{Why: fmt.Sprintf("session %q holds a dead pane whose live pid cannot be proven to be its own root; leaving it so the ownership decision outlives the attempt: %v", name, captureErr)}
+	}
+	protected := reapProtectedSet(captured.Snapshot, captured.Procs, nil)
 
 	out, err := r.output(guardedKillArgs(gen)...)
 	if err != nil {
@@ -198,10 +380,10 @@ func (t *TmuxSession) killVerifiedIncarnation(gen *tmuxGeneration) IncarnationRe
 	if captureNote != "" {
 		log.WarningLog.Printf("tmux session %s: stopped; %s", name, captureNote)
 	}
-	if len(leaked) > 0 {
+	if len(captured.Procs) > 0 {
 		// Synchronous: the boot reconcile that calls this is not latency-sensitive,
 		// and a caller told "stopped" should find the pane's processes stopped too.
-		incarnationReapProcesses(reapOnRequest, name, leaked, reapGraceWait, reapTermWait)
+		incarnationReapProcesses(reapOnRequest, name, captured.Procs, reapGraceWait, reapTermWait, protected, nil)
 	}
 	return IncarnationReap{Stopped: true}
 }
@@ -210,25 +392,56 @@ func (t *TmuxSession) killVerifiedIncarnation(gen *tmuxGeneration) IncarnationRe
 // only rows the server itself stamped with the verified pid and creation stamp.
 // A listing it cannot verify, or any failure, yields no processes and a note: the
 // kill that follows is independently guarded, and nothing unverified is reaped.
-func (t *TmuxSession) captureVerifiedTrees(r *closeRun, gen *tmuxGeneration) ([]proctree.Process, string) {
+// The one failure that is NOT a note is errDeadPaneOwnershipAmbiguous (#7988): a
+// dead pane's live pid whose ownership cannot be decided must stop the kill
+// itself, not just the reaping, so it is returned as the error instead. The
+// whole paneCapture is returned so the caller computes protection from the
+// same snapshot the process list came from (#7435 item 3).
+func (t *TmuxSession) captureVerifiedTrees(r *closeRun, gen *tmuxGeneration) (paneCapture, string, error) {
 	out, err := r.output("list-panes", "-s", "-t", gen.sessionID, "-F", guardedPaneListingFormat())
 	if err != nil {
-		return nil, fmt.Sprintf("its panes could not be listed (%v), so no processes will be reaped", err)
+		return paneCapture{}, fmt.Sprintf("its panes could not be listed (%v), so no processes will be reaped", err), nil
 	}
 	prefix := gen.sessionID + paneFieldSeparator + gen.serverPID + paneFieldSeparator + gen.created + paneFieldSeparator
 	var rows []string
-	for _, field := range strings.Fields(string(out)) {
+	for _, field := range splitPaneRows(string(out)) {
 		row, ok := strings.CutPrefix(field, prefix)
 		if !ok {
-			return nil, "a pane row was not stamped with the verified server pid and creation stamp, so no processes will be reaped"
+			return paneCapture{}, "a pane row was not stamped with the verified server pid and creation stamp, so no processes will be reaped", nil
 		}
 		rows = append(rows, row)
 	}
-	procs, err := incarnationPaneProcesses(strings.Join(rows, " "), t.sanitizedName)
-	if err != nil {
-		return procs, fmt.Sprintf("the pane process capture was incomplete (%v)", err)
+	// A dead-pane verdict that reads a live pid as a reuse is sound only
+	// under a corroborated same live server instance (#8032). The proof is
+	// LAZY: the probe read and the namespace resolve are paid only when a
+	// row's verdict cannot be decided without them, never on every reap —
+	// and the read goes through the close run's own output helper so a
+	// stalled probe marks the run unknown exactly like the listing would.
+	// It is aimed at the verified session id, not the reusable name: once
+	// the record that owned the name may be gone, a name has no
+	// same-incarnation meaning.
+	prove := deadPaneServerProver(
+		func(time.Duration) (int, string, string, string, error) {
+			probeOut, probeErr := r.output("display-message", "-p", "-t", gen.sessionID, deadPaneServerProbeFormat)
+			if probeErr != nil {
+				return 0, "", "", "", probeErr
+			}
+			return parseDeadPaneServerProbeReply(string(probeOut))
+		},
+		func() time.Duration { return tmuxCommandTimeout })
+	captured, err := incarnationPaneProcesses(strings.Join(rows, "\n"), t.sanitizedName, prove)
+	if errors.Is(err, errDeadPaneOwnershipAmbiguous) {
+		return captured, "", err
 	}
-	return procs, ""
+	if err != nil {
+		return captured, fmt.Sprintf("the pane process capture was incomplete (%v)", err), nil
+	}
+	// No EAGER server-identity read here: nothing on the incarnation path
+	// consumes captured.Server — the guarded kill judges the verified
+	// (id, pid, created) triple, never the socket record — so the probe
+	// round trip and the namespace proof are paid only when a dead-pane
+	// row's verdict cannot be decided without them (#7581 item 4, #8032).
+	return captured, "", nil
 }
 
 // confirmIncarnation re-reads the incarnation's identity by its id and demands the

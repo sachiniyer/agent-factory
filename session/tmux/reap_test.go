@@ -23,6 +23,15 @@ import (
 	"github.com/sachiniyer/agent-factory/log/logtest"
 )
 
+// selfProtectedSet is the explicit never-signal set a fixture passes when it
+// drives reapSessionProcesses directly: this process, named so the test does
+// not rely on an implicit at-entry snapshot that — under a tmux ancestor —
+// would exempt every child of the test binary and defeat the fixture (#7435
+// item 4).
+func selfProtectedSet() protectedSet {
+	return protectedSet{os.Getpid(): {reason: protectReasonSelf, positive: true}}
+}
+
 // shrinkReapWaits lowers the grace periods so reap tests finish in
 // milliseconds instead of seconds.
 func shrinkReapWaits(t *testing.T) {
@@ -111,7 +120,7 @@ func TestReapLogsSessionNameLiterally(t *testing.T) {
 	// reap_severity_test.go — including its own #1211 assertion, so neither
 	// severity can drift into splicing the name into the format string.
 	const name = "af_fmt%d%s%n_evil"
-	reapSessionProcesses(reapEscaped, name, []proctree.Process{proc}, time.Millisecond, 300*time.Millisecond)
+	reapSessionProcesses(reapEscaped, name, []proctree.Process{proc}, time.Millisecond, 300*time.Millisecond, selfProtectedSet(), nil)
 
 	out := buf.String()
 	require.Contains(t, out, "tmux "+name+":",
@@ -551,8 +560,23 @@ func TestCleanupSessionsReapsHelperStartedAfterPreMarkerCapture(t *testing.T) {
 			}
 			var ok bool
 			marked, ok = snap[pid]
-			return ok
-		}, 5*time.Second, 20*time.Millisecond, "late helper never appeared")
+			if !ok {
+				return false
+			}
+			// $! proves only the fork: until the helper has exec'd its
+			// /proc environ still reads empty, and the sweep's marker
+			// reads would then report it as undecidable rather than
+			// marked. The stamped env is fixed at exec, so hold the kill
+			// until the marker read itself succeeds — not merely until
+			// the pid exists in a snapshot.
+			environ, envErr := proctree.Environ(pid)
+			if envErr != nil {
+				return false
+			}
+			session, hasSession := processEnvValue(environ, EnvMarkerSession)
+			processHome, hasHome := processEnvValue(environ, EnvMarkerHome)
+			return hasSession && session == name && hasHome && processHome == home
+		}, 5*time.Second, 20*time.Millisecond, "late helper never appeared carrying its markers")
 	}
 
 	require.NoError(t, CleanupSessions(vanishOnMarkerExecutorWith(t, name, beforeKill)))
@@ -598,7 +622,7 @@ func TestAddOrReplaceOrphanCandidateReplacesRecycledPID(t *testing.T) {
 	candidates := []proctree.Process{stale}
 	byPID := map[int]int{stale.PID: 0}
 
-	candidates = addOrReplaceOrphanCandidate(candidates, byPID, current)
+	candidates = addOrReplaceOrphanCandidate(candidates, byPID, current, "af_orphan_recycled")
 
 	require.Equal(t, []proctree.Process{current}, candidates,
 		"a current marked process must replace a stale identity that reused its PID")
@@ -638,8 +662,7 @@ func spawnMarkedSessionWithEscapee(t *testing.T, name, home string, generation .
 	require.True(t, ok, "helper %d not in process snapshot", pid)
 	t.Cleanup(func() { _ = proctree.Signal(marked, syscall.SIGKILL) })
 	require.Equal(t, marked.PID, marked.SID, "marked helper must have detached before publishing its pid")
-	environ, err := proctree.Environ(marked.PID)
-	require.NoError(t, err)
+	environ := markedEnviron(t, marked)
 	require.Contains(t, environ, EnvMarkerSession+"="+name)
 	if home != "" {
 		require.Contains(t, environ, EnvMarkerHome+"="+home)
@@ -650,30 +673,283 @@ func spawnMarkedSessionWithEscapee(t *testing.T, name, home string, generation .
 	return marked
 }
 
-func spawnSessionWaitingToStartHelper(t *testing.T, name, home string) (trigger, pidFile string) {
+// namedBinary hands the fixture an arbitrary binary under a chosen
+// executable identity: a `name`-d symlink to target. A process exec'd
+// through it answers comm and argv[0] basename `name`; nothing else about
+// the binary matters.
+func namedBinary(t *testing.T, name, target string) string {
+	t.Helper()
+	link := filepath.Join(t.TempDir(), name)
+	require.NoError(t, os.Symlink(target, link))
+	return link
+}
+
+// agentNamedBinary hands the fixture an arbitrary binary under the session's
+// AGENT identity: a `claude`-named symlink to target. A process exec'd
+// through it answers argv[0] basename "claude" — the same identity the real
+// bg-pty-host carries, because the re-exec'd shim IS the agent binary
+// (#7435 R14). The tier-2 allowlist matches on that name; nothing else
+// about the binary matters.
+func agentNamedBinary(t *testing.T, target string) string {
+	t.Helper()
+	return namedBinary(t, "claude", target)
+}
+
+// namedSleeperSpec is the (prog, args) vector for a `name`-named carrier
+// that must simply STAY alive: /bin/sh under a `name`-spelled link holding
+// a `sleep` child. The exec'd path's basename is what comm and argv[0]
+// answer, so the carrier carries the chosen identity — while the image
+// itself is sh, which ignores argv[0]. That is the portability a
+// coreutils link lacks: on uutils-coreutils hosts (ubuntu-26.04) every
+// coreutils binary is one multicall image dispatching on argv[0], and an
+// applet name like "claude" or "bash" does not exist, so a name→/bin/sleep
+// link exits on spawn (#7435).
+func namedSleeperSpec(t *testing.T, name string) []string {
+	t.Helper()
+	return []string{namedBinary(t, name, "/bin/sh"), "-c", "sleep 300 & wait"}
+}
+
+// agentSleeperSpec is namedSleeperSpec for the fixture's agent identity.
+func agentSleeperSpec(t *testing.T) []string {
+	t.Helper()
+	return namedSleeperSpec(t, "claude")
+}
+
+// spawnSighupIgnoringPaneRoot creates a tmux session named name whose pane
+// root IGNORES SIGHUP, and returns the root's process identity. The pane
+// command installs the disposition in an inner `sh -c` and execs the final
+// image — ignored signals survive exec — so `tmux kill-session` destroys
+// the session while the root stays alive, still parented by the still-live
+// server: the exact shape Codex 4597265500 named for #7435, where the
+// recorded root's chain meets a tmux-server ancestor even though kernel
+// membership (its recorded pid, StartID and the pane SID it leads) proves
+// it is this session's own.
+func spawnSighupIgnoringPaneRoot(t *testing.T, name, home, gen string) proctree.Process {
+	t.Helper()
+	// The pane command is ONE string — tmux joins bare args with spaces, and
+	// the shell would then read the `;` as a separator and exec sleep without
+	// the trap.
+	out, err := exec.Command("tmux", "new-session", "-d", "-s", name,
+		"-e", EnvMarkerSession+"="+name,
+		"-e", EnvMarkerHome+"="+home,
+		"-e", EnvMarkerGeneration+"="+gen,
+		`sh -c 'trap "" HUP; exec sleep 300'`).CombinedOutput()
+	require.NoError(t, err, "spawn the SIGHUP-ignoring pane: %s", out)
+	var panePID int
+	require.Eventually(t, func() bool {
+		lout, lerr := exec.Command("tmux", "list-panes", "-t", ExactTarget(name),
+			"-F", "#{pane_pid}").Output()
+		if lerr != nil {
+			return false
+		}
+		panePID, lerr = strconv.Atoi(strings.TrimSpace(string(lout)))
+		if lerr != nil || panePID <= 0 {
+			return false
+		}
+		// pane_pid exists from spawn — before the inner sh installs the trap
+		// and execs. Only the exec'd "sleep" image proves the SIG_IGN
+		// disposition is in place; a kill before it lands a default HUP.
+		p, lerr := proctree.Lookup(panePID)
+		return lerr == nil && p.Comm == "sleep"
+	}, 5*time.Second, 20*time.Millisecond, "the ignoring pane never exec'd to its sleep image")
+	root := processIdentity(t, panePID)
+	t.Cleanup(func() { _ = proctree.Signal(root, syscall.SIGKILL) })
+	return root
+}
+
+// The two-level #3699 shape (#7435 R9/R14): a marked pty-host shim re-hosts
+// the session's OWN program — `claude daemon run` -> `bg-pty-host` ->
+// `claude`. The host is this test binary exec'd through a `claude`-named
+// symlink, so its OWN argv[0] answers the program's name the way the real
+// re-exec'd shim does — it is admitted by its own identity, never by its
+// child's (#7435 R14). childProg must likewise name a `claude`-spelled
+// carrier — agentSleeperSpec's argv-0-immune sh, not a coreutils link —
+// for the identity match to see it.
+func spawnMarkedSessionWithRehostedChild(t *testing.T, name, home, generation, childProg string, childArgs ...string) (host, child proctree.Process) {
 	t.Helper()
 	dir := t.TempDir()
-	trigger = filepath.Join(dir, "start-helper")
-	pidFile = filepath.Join(dir, "late-helper.pid")
-	script := fmt.Sprintf("%s; "+
-		"nohup sleep 300 >/dev/null 2>&1 & %s; exec sleep 300",
-		testguard.BoundedGateWait(trigger, 10*time.Millisecond, 5*time.Minute), recordPIDShell("$!", pidFile))
-	out, err := exec.Command("tmux", "new-session", "-d", "-s", name, "-c", dir,
-		"-e", EnvMarkerSession+"="+name, "-e", EnvMarkerHome+"="+home, script).CombinedOutput()
+	pidFile := filepath.Join(dir, "escapee.pid")
+	args := []string{"new-session", "-d", "-s", name, "-c", dir, "-e", EnvMarkerSession + "=" + name,
+		"-e", EnvMarkerHome + "=" + home, "-e", EnvMarkerGeneration + "=" + generation}
+	hostBin := agentNamedBinary(t, os.Args[0])
+	reexec := append([]string{hostBin, markedEscapeeArg, pidFile, childProg}, childArgs...)
+	args = append(args, shellsuggest.Command(reexec[0], reexec[1:]...)+
+		" </dev/null >/dev/null 2>&1 & exec sleep 300")
+	out, err := exec.Command("tmux", args...).CombinedOutput()
 	require.NoError(t, err, "tmux new-session: %s", out)
 	testguard.KeepTmuxServerOnEmpty(t)
-	t.Cleanup(func() {
-		if data, readErr := os.ReadFile(pidFile); readErr == nil {
-			if pid, parseErr := strconv.Atoi(strings.TrimSpace(string(data))); parseErr == nil {
-				if snap, snapErr := proctree.Snapshot(); snapErr == nil {
-					if process, ok := snap[pid]; ok {
-						_ = proctree.Signal(process, syscall.SIGKILL)
-					}
-				}
-			}
+
+	lookup := func(pid int) proctree.Process {
+		p, lookupErr := proctree.Lookup(pid)
+		require.NoError(t, lookupErr)
+		t.Cleanup(func() { _ = proctree.Signal(p, syscall.SIGKILL) })
+		return p
+	}
+	host = lookup(awaitPIDFile(t, pidFile))
+	child = lookup(awaitPIDFile(t, pidFile+".child"))
+	for _, p := range []proctree.Process{host, child} {
+		environ := markedEnviron(t, p)
+		require.Contains(t, environ, EnvMarkerSession+"="+name,
+			"the re-host pair must carry the session marker")
+	}
+	require.Equal(t, host.PID, child.PPID,
+		"the re-hosted child must descend from the host shim — the one-hop host shape")
+	return host, child
+}
+
+// A marked process that is NOT the session's program, detached and reparented
+// — the pty-host look-alike the tier-2 allowlist must refuse (#7435 R9): a
+// screen server, an escaped daemon helper, anything else that merely shaped
+// like the re-host. An intermediate setsid'd sh backgrounds it and exits, so
+// it reparents to init inside a session whose leader is already gone — clean
+// ancestry, exact markers, and nothing kernel membership can vouch with.
+func spawnMarkedProgram(t *testing.T, sessionName, afHome, generation, prog string, progArgs ...string) proctree.Process {
+	t.Helper()
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "marked.pid")
+	env := []string{"PATH=" + os.Getenv("PATH"),
+		EnvMarkerSession + "=" + sessionName,
+		EnvMarkerGeneration + "=" + generation,
+	}
+	if afHome != "" {
+		env = append(env, EnvMarkerHome+"="+afHome)
+	}
+	c := exec.Command("sh", "-c",
+		shellsuggest.Command(prog, progArgs...)+
+			" </dev/null >/dev/null 2>&1 & echo $! > '"+pidFile+"'")
+	c.Env = env
+	c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	require.NoError(t, c.Run(), "spawn marked %s", prog)
+
+	marked := processIdentity(t, awaitPIDFile(t, pidFile))
+	// The intermediate sh is dead, so the program reparents — wait for the
+	// kernel to hand it away, or the sweep sees a live test descendant and
+	// silently excludes it instead of exercising the refusal.
+	require.Eventually(t, func() bool {
+		current, lookupErr := proctree.Lookup(marked.PID)
+		return lookupErr == nil && current.PPID != c.Process.Pid
+	}, 5*time.Second, 20*time.Millisecond,
+		"the marked %s must be reparented above the test — a test child is silently excluded, not swept", prog)
+	environ := markedEnviron(t, marked)
+	require.Contains(t, environ, EnvMarkerSession+"="+sessionName)
+	t.Cleanup(func() { _ = proctree.Signal(marked, syscall.SIGKILL) })
+	return marked
+}
+
+// The screen-server shape (#7435 R9): a marked host that is NOT the session's
+// program, itself parenting a marked window program. Neither matches the
+// agent executable, so the pair is refused wholesale — a user multiplexer
+// survives exactly the way a foreign tmux server does.
+func spawnMarkedHostPair(t *testing.T, sessionName, afHome, generation, childProg string, childArgs ...string) (host, child proctree.Process) {
+	host, children := spawnMarkedHostWithWindows(t, sessionName, afHome, generation,
+		append([]string{childProg}, childArgs...))
+	return host, children[0]
+}
+
+// One marked host carrying N marked windows — the multiplexer shape a
+// screen or tmux-in-a-pane presents: every window descends from the same
+// refused-or-admitted host. Each window spec is {prog, args...}.
+func spawnMarkedHostWithWindows(t *testing.T, sessionName, afHome, generation string, windows ...[]string) (host proctree.Process, children []proctree.Process) {
+	t.Helper()
+	dir := t.TempDir()
+	hostFile := filepath.Join(dir, "host.pid")
+	env := []string{"PATH=" + os.Getenv("PATH"),
+		EnvMarkerSession + "=" + sessionName,
+		EnvMarkerGeneration + "=" + generation,
+	}
+	if afHome != "" {
+		env = append(env, EnvMarkerHome+"="+afHome)
+	}
+	// The host is a persistent sh so every window's parent link is
+	// observable; `wait` keeps it alive until the sweep's verdict. The
+	// intermediate sh backgrounds the host and exits so the host reparents
+	// to init.
+	inner := "echo $$ > '" + hostFile + "'; "
+	childFiles := make([]string, len(windows))
+	for i, w := range windows {
+		childFiles[i] = filepath.Join(dir, "child"+strconv.Itoa(i)+".pid")
+		inner += shellsuggest.Command(w[0], w[1:]...) +
+			" </dev/null >/dev/null 2>&1 & echo $! > '" + childFiles[i] + "'; "
+	}
+	inner += "wait"
+	c := exec.Command("sh", "-c", shellsuggest.Command("sh", "-c", inner)+" </dev/null >/dev/null 2>&1 &")
+	c.Env = env
+	c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	require.NoError(t, c.Run(), "spawn marked host with windows")
+
+	host = processIdentity(t, awaitPIDFile(t, hostFile))
+	for _, f := range childFiles {
+		children = append(children, processIdentity(t, awaitPIDFile(t, f)))
+	}
+	// The intermediate sh is dead, so the host reparents — wait for the
+	// kernel to hand it away, or the sweep sees a live test descendant and
+	// silently excludes it instead of exercising the refusal.
+	require.Eventually(t, func() bool {
+		current, lookupErr := proctree.Lookup(host.PID)
+		return lookupErr == nil && current.PPID != c.Process.Pid
+	}, 5*time.Second, 20*time.Millisecond,
+		"the marked host must be reparented above the test — a test child is silently excluded, not swept")
+	for _, child := range children {
+		require.Equal(t, host.PID, child.PPID, "the window must descend from the marked host")
+	}
+	for _, p := range append([]proctree.Process{host}, children...) {
+		environ := markedEnviron(t, p)
+		require.Contains(t, environ, EnvMarkerSession+"="+sessionName)
+		t.Cleanup(func() { _ = proctree.Signal(p, syscall.SIGKILL) })
+	}
+	return host, children
+}
+
+// The detached counterpart of spawnMarkedSessionWithRehostedChild for
+// sweep-level tests: the escapee helper — this test binary exec'd through a
+// `claude`-named symlink, so its own argv[0] answers the agent's name the
+// way the real re-host shim does (#7435 R14) — reparents to init leading
+// its own session, then re-hosts childProg as its own setsid'd marked child
+// (#7435 R9). The pair covers tier 2's identity match and its subtree
+// descent without a live tmux server.
+func spawnMarkedProcessWithChild(t *testing.T, sessionName, afHome, generation, childProg string, childArgs ...string) (host, child proctree.Process) {
+	t.Helper()
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "marked.pid")
+	env := []string{"PATH=" + os.Getenv("PATH"),
+		EnvMarkerSession + "=" + sessionName,
+		EnvMarkerGeneration + "=" + generation,
+	}
+	if afHome != "" {
+		env = append(env, EnvMarkerHome+"="+afHome)
+	}
+	reexec := append([]string{agentNamedBinary(t, os.Args[0]), markedEscapeeArg, pidFile, childProg}, childArgs...)
+	c := exec.Command("sh", "-c", shellsuggest.Command(reexec[0], reexec[1:]...)+" </dev/null >/dev/null 2>&1 &")
+	c.Env = env
+	require.NoError(t, c.Run(), "spawn marked process with child")
+
+	lookup := func(file string) proctree.Process {
+		p := processIdentity(t, awaitPIDFile(t, file))
+		t.Cleanup(func() { _ = proctree.Signal(p, syscall.SIGKILL) })
+		return p
+	}
+	host = lookup(pidFile)
+	child = lookup(pidFile + ".child")
+	require.Equal(t, host.PID, child.PPID, "the re-hosted child must descend from the host shim")
+	for _, p := range []proctree.Process{host, child} {
+		environ := markedEnviron(t, p)
+		require.Contains(t, environ, EnvMarkerSession+"="+sessionName)
+	}
+	return host, child
+}
+
+func awaitPIDFile(t *testing.T, file string) int {
+	t.Helper()
+	var pid int
+	require.Eventually(t, func() bool {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			return false
 		}
-	})
-	return trigger, pidFile
+		pid, err = strconv.Atoi(strings.TrimSpace(string(data)))
+		return err == nil && pid > 1
+	}, 5*time.Second, 20*time.Millisecond, "pid file %s never appeared", file)
+	return pid
 }
 
 func vanishOnMarkerExecutor(t *testing.T, name string) cmd.Executor {
@@ -1048,7 +1324,7 @@ func TestCaptureRejectsNonTmuxPaneRoots(t *testing.T) {
 			return []byte(fmt.Sprintf("%d\n", os.Getpid())), nil
 		},
 	}
-	procs := SessionProcessTrees(cmdExec, "af_bogus")
+	procs, _ := CaptureSessionProcessTrees(cmdExec, "af_bogus")
 	require.Empty(t, procs, "a pane root whose parent is not tmux must never be captured")
 }
 
@@ -1059,7 +1335,8 @@ func TestCaptureIgnoresGarbageOutput(t *testing.T) {
 		RunFunc:    func(cmd *exec.Cmd) error { return nil },
 		OutputFunc: func(cmd *exec.Cmd) ([]byte, error) { return []byte("output"), nil },
 	}
-	require.Empty(t, SessionProcessTrees(cmdExec, "af_bogus"))
+	garbage, _ := CaptureSessionProcessTrees(cmdExec, "af_bogus")
+	require.Empty(t, garbage)
 }
 
 // TestCloseDoesNotReapWhenSessionSurvives: if kill-session fails and the
@@ -1175,9 +1452,9 @@ func TestCleanupSessionsReportsProcessesThatSurvivedSIGKILL(t *testing.T) {
 	survivor := spawnLiveProcess(t)
 	realReap := reapOnRequestProcesses
 	reapOnRequestProcesses = func(reason reapReason, sanitizedName string, procs []proctree.Process,
-		grace, termWait time.Duration,
+		grace, termWait time.Duration, protected protectedSet, att *proctree.ExeAttestations,
 	) []proctree.Process {
-		realReap(reason, sanitizedName, procs, grace, termWait)
+		realReap(reason, sanitizedName, procs, grace, termWait, protected, att)
 		return []proctree.Process{survivor}
 	}
 	t.Cleanup(func() { reapOnRequestProcesses = realReap })

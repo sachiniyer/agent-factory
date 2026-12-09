@@ -3,10 +3,8 @@ package tmux
 import (
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -164,17 +162,20 @@ func NoServerRunning(err error) bool {
 		// Reproduced: a session and its `sleep 300` pane survived `rm -f` of
 		// the socket, and `tmux ls` answered exactly this diagnostic (#2875).
 		//
-		// SIGUSR1 is what makes the disambiguation possible: it is tmux's own
-		// recreate-socket signal, so every live same-uid server is asked to
-		// reclaim its socket and the path is watched. A path that reappears
-		// had a live owner and nothing is proved; one that stays absent is
-		// unclaimed — a server that cannot or does not recreate its socket is
-		// unreachable to every tmux client anyway, including the kill-session
-		// a refusal would have suggested. Before this, ANY live same-uid
-		// server — an unrelated `tmux -L` session — made every missing-socket
-		// read answer "unknown" forever, which a routine caller cannot retry
-		// past.
-		return !tmuxSocketClaimed(absentTmuxSocketPath(diagnostic), tmuxServerProcessPIDs())
+		// The kernel and SIGUSR1 make the disambiguation possible. Whoever is
+		// bound to this path is found by bound-socket evidence — on Linux the
+		// kernel's socket tables themselves, elsewhere the per-candidate
+		// binding read — and only an owner positively identified as a tmux
+		// server is sent SIGUSR1, tmux's own recreate-socket signal, while
+		// the path is watched (#7533, #7695). A path that reappears had a
+		// live owner and nothing is proved. One that stays absent, and that
+		// nothing bound to it remains unprobed, is unclaimed: a server that
+		// cannot or does not recreate its socket is unreachable to every
+		// tmux client anyway, including the kill-session a refusal would
+		// have suggested. Before this, ANY live same-uid server — an
+		// unrelated `tmux -L` session — made every missing-socket read
+		// answer "unknown" forever, which a routine caller cannot retry past.
+		return !socketClaimedByProbe(absentTmuxSocketPath(diagnostic))
 	default:
 		return false
 	}
@@ -194,12 +195,6 @@ const (
 	socketAbsent
 )
 
-// tmuxServerProcessAlive reports whether any tmux SERVER process is running for
-// this uid. A package var so tests can pin the answer: the real probe reads the
-// host's process table, so a developer box with tmux running would otherwise
-// give a different result from a container that has none.
-var tmuxServerProcessPIDs = liveTmuxServerPIDs
-
 // tmuxServerSignal delivers the SIGUSR1 recreate-socket probe to a positively
 // identified tmux server. It is a package var, not a bare syscall.Kill call, for
 // the same reason proctree.Kill is one: a non-ESRCH signal failure such as EPERM
@@ -213,54 +208,10 @@ var tmuxServerProcessPIDs = liveTmuxServerPIDs
 // so overriding this var cannot change how a teardown signals anything.
 var tmuxServerSignal = syscall.Kill
 
-// PinServerProbeForTest fixes the "is a tmux server alive for this uid?" answer
-// and returns the restore. It exists for internal/testguard.IsolateTmux, which
-// declares a private-socket world for a test; without it that isolation is
-// incomplete, because the probe reads the HOST process table and would see the
-// developer's own tmux servers inside a world that is supposed to have none.
-//
-// Test-only by contract, not by build tag: testguard lives in internal/ and is
-// the only caller.
-func PinServerProbeForTest(pids ...int) (restore func()) {
-	prev := tmuxServerProcessPIDs
-	tmuxServerProcessPIDs = func() []int { return pids }
-	return func() { tmuxServerProcessPIDs = prev }
-}
-
-// liveTmuxServerProcess looks for a tmux server owned by this uid.
-//
-// It answers a deliberately BROAD question — "could any live server own an
-// unlinked socket?" — rather than "is the server for THIS socket alive?", which
-// would need the server's own socket path and is not worth the machinery. The
-// asymmetry is chosen: a false "yes" costs a refused sweep the user can retry
-// after checking; a false "no" lets reset delete worktrees out from under a live
-// agent. Over-refusal is also rare in practice, because a server on the DEFAULT
-// socket has a socket file, so it answers ECONNREFUSED rather than ENOENT.
-//
-// A process table we cannot read reports TRUE, for the same reason: an
-// unreadable table is not evidence of absence.
-func liveTmuxServerPIDs() []int {
-	snap, err := proctree.Snapshot()
-	if err != nil {
-		// Not evidence of absence. A sentinel PID would be a lie, so report an
-		// unnamed one: callers only test emptiness, and the message degrades to
-		// "a server is running" without claiming to know which.
-		return []int{0}
-	}
-	uid := os.Getuid()
-	var pids []int
-	for pid, p := range snap {
-		if !isTmuxServerComm(p.Comm) {
-			continue
-		}
-		if owner, ok := proctree.UID(pid); ok && owner != uid {
-			continue
-		}
-		pids = append(pids, pid)
-	}
-	sort.Ints(pids)
-	return pids
-}
+// tmuxServerIdentified is proctree.IsTmuxServer, the positive identity check
+// every candidate passes before anything else is asked of it. A package var so
+// the decision table can stand fake pids in for servers; nothing else sets it.
+var tmuxServerIdentified = proctree.IsTmuxServer
 
 // ListSessionNames returns the name of every session on the tmux server, or an
 // error when tmux could not tell us — the same three-valued contract
@@ -297,6 +248,47 @@ func ListSessionNames(cmdExec cmd.Executor) ([]string, error) {
 // so callers without a recorded socket keep that behavior.
 func ListSessionNamesOnSocket(cmdExec cmd.Executor, socket string) ([]string, error) {
 	return listSessionField(cmdExec, "#{session_name}", socket)
+}
+
+// ServerPIDOnSocket returns the pid of the tmux server ANSWERING socket —
+// which process actually serves the path, as opposed to which process a record
+// or an environment stamp claims does. A socket path can outlive or be
+// rebound by a different server than the one that created it: a tmux server
+// orphaned from its socket file keeps running with its sessions alive, and a
+// later server can bind the freed path, so a listing's "absent" answer is
+// evidence only about the server that answered, never about the stamped one.
+// `af doctor` compares this pid against the server pid a process's TMUX env
+// stamps to learn whether the listing it got came from the server the process
+// actually lived on (#6339).
+//
+// `display-message -p '#{pid}'` is the query because it answers on a server
+// holding zero sessions (exit-empty off), where `ls` returns nothing at all.
+//
+// A socket with no server reports (0, nil): "nobody answered" is tmux's own
+// definitive answer through NoServerRunning — the same determinate-empty
+// classification the listing path relies on, including the SIGUSR1 probe that
+// gives an orphaned owner the chance to reclaim an unlinked socket before it
+// is called unclaimed. Any other failure is a read that did not happen, and
+// the error says so.
+func ServerPIDOnSocket(cmdExec cmd.Executor, socket string) (int, error) {
+	ctx, cancel := tmuxTimeoutContext()
+	out, err := outputTmuxBoundedWith(ctx, cmdExec, socketTmuxArgs(socket, "display-message", "-p", "#{pid}")...)
+	timedOut := ctx.Err() != nil
+	cancel()
+	if err != nil {
+		if timedOut {
+			return 0, fmt.Errorf("%w: tmux display-message after %s", ErrTmuxTimeout, tmuxCommandTimeout)
+		}
+		if NoServerRunning(err) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("could not query tmux server pid%s: %w", tmuxDiagnosticSuffix(err), err)
+	}
+	pid, convErr := strconv.Atoi(strings.TrimSpace(string(out)))
+	if convErr != nil || pid <= 0 {
+		return 0, fmt.Errorf("unparseable tmux server pid %q", strings.TrimSpace(string(out)))
+	}
+	return pid, nil
 }
 
 // listSessionIDs is the ListSessionNames contract for #{session_id}: the
@@ -399,7 +391,7 @@ func classifyNoServerDiagnostic(diagnostic string) noServerDiagnosticKind {
 	return notANoServerDiagnostic
 }
 
-// describeLiveTmuxServers and recreateSocketAdvice render the socket-absent
+// describeSocketOwners and recreateSocketAdvice render the socket-absent
 // refusal. They name the exact PIDs rather than a pattern because the obvious
 // pattern does not work: tmux renames the server task to "tmux: server", and
 // `pkill -x ... tmux` matches NOTHING against that — verified with pgrep, which
@@ -411,25 +403,163 @@ func classifyNoServerDiagnostic(diagnostic string) noServerDiagnosticKind {
 // Dropping -x is not the fix either. SIGUSR1's default disposition is TERMINATE,
 // so a loose name match would kill any unrelated process whose name merely
 // contains "tmux". Naming the PID is exact, portable, and cannot spray.
-func describeLiveTmuxServers(pids []int) string {
-	named := namedPIDs(pids)
-	if named == "" {
+//
+// For the same reason `kill -USR1` is offered only for servers, the pids
+// positively identified as tmux servers (#7541). A candidate that is not, such
+// as a darwin tmux client, whose task name the server prefilter cannot tell
+// from a server's, is named with a check to run first and no signal: SIGUSR1
+// kills a client. The 0 sentinel for an unreadable process table is never
+// named. Neither is the unattributed count (#7695): a socket the kernel shows
+// bound to the path whose holder no process could be named for — an other-uid,
+// non-dumpable, or raced-away holder — is real, but there is no pid to print.
+// The head is the strongest fact the evidence gives; the clauses name what
+// is less certain. A pid the binding evidence names is said to be bound to
+// the path — that is what the kernel recorded (#7695 R4): "could not be
+// identified" describes a read that failed, which a bound row is not. The
+// same is owed it in the advice: pointing the user at `tmux: server` asks
+// them to find a process af already names.
+func describeSocketOwners(servers, boundUnidentified, unidentified []int, unattributed int) string {
+	named, bound, unknown := pidArgsForSignal(servers), pidArgsForSignal(boundUnidentified),
+		pidArgsForSignal(unidentified)
+	var head string
+	switch {
+	case len(named) == 1:
+		head = "a tmux server is running for this user (pid " + named[0] + ")"
+	case len(named) > 1:
+		head = "tmux servers are running for this user (pids " + strings.Join(named, ", ") + ")"
+	case len(bound) == 0 && len(unknown) == 0 && unattributed == 0:
 		return "a tmux server is running for this user"
+	default:
+		head = "a tmux server may be running for this user"
 	}
-	if len(pids) == 1 {
-		return "a tmux server is running for this user (pid " + named + ")"
+	var clauses []string
+	switch len(bound) {
+	case 0:
+	case 1:
+		clauses = append(clauses, "pid "+bound[0]+" is bound to the path but is not positively a tmux server")
+	default:
+		clauses = append(clauses, "pids "+strings.Join(bound, ", ")+
+			" are bound to the path but are not positively tmux servers")
 	}
-	return "tmux server(s) are running for this user (pids " + named + ")"
+	switch len(unknown) {
+	case 0:
+	case 1:
+		clauses = append(clauses, "pid "+unknown[0]+" could not be identified as a tmux server or ruled out")
+	default:
+		clauses = append(clauses, "pids "+strings.Join(unknown, ", ")+" could not be identified as tmux servers or ruled out")
+	}
+	switch unattributed {
+	case 0:
+	case 1:
+		clauses = append(clauses, "a socket bound to the path is held by a process af cannot name")
+	default:
+		clauses = append(clauses, strconv.Itoa(unattributed)+
+			" sockets bound to the path are held by processes af cannot name")
+	}
+	if len(clauses) == 0 {
+		return head
+	}
+	return head + "; " + strings.Join(clauses, "; ")
 }
 
-func recreateSocketAdvice(pids []int) string {
-	named := pidArgsForSignal(pids)
-	if len(named) == 0 {
-		return "Find the server (`ps -o pid,comm,args -u \"$(id -u)\"`, look for `tmux: server`), then " +
+func recreateSocketAdvice(servers, boundUnidentified, unidentified []int, unattributed int) string {
+	named, bound, unknown := pidArgsForSignal(servers), pidArgsForSignal(boundUnidentified),
+		pidArgsForSignal(unidentified)
+	var advice string
+	switch {
+	case len(named) > 0:
+		advice = "Recreate its socket with " + shellsuggest.Command("kill", append([]string{"-USR1"}, named...)...) +
+			" — or stop that server — then re-run"
+	case len(bound) > 0:
+		// Binding evidence already names who is bound — the user checks
+		// THAT pid, not a `tmux: server` task name (#7695 R4). SIGUSR1 is
+		// still offered only on a server it proves to be.
+		advice = "Check " + shellsuggest.Command("ps", "-o", "pid,comm,args", "-p", strings.Join(bound, ",")) +
+			" before signalling " + pidNoun(bound) + ": the kernel names " + itOrThem(bound) +
+			" bound to the path, and SIGUSR1 terminates a process that is not a tmux server. " +
+			"If it proves to be one, `kill -USR1` recreates its socket — or stop it — and re-run"
+	default:
+		advice = "Find the server (`ps -o pid,comm,args -u \"$(id -u)\"`, look for `tmux: server`), then " +
 			"signal it with `kill -USR1 <pid>` to recreate its socket — or stop it — and re-run"
 	}
-	return "Recreate its socket with " + shellsuggest.Command("kill", append([]string{"-USR1"}, named...)...) +
-		" — or stop that server — then re-run"
+	if len(unknown) > 0 {
+		advice += ". Check " + shellsuggest.Command("ps", "-o", "pid,comm,args", "-p", strings.Join(unknown, ",")) +
+			" before signalling " + pidNoun(unknown) + ": SIGUSR1 terminates a process that is not a tmux server, a tmux client included"
+	}
+	if unattributed > 0 {
+		advice += ". A socket is bound to the path whose holder af cannot name — " +
+			shellsuggest.Command("lsof", "-U") + " or `ss -xlp` names it"
+	}
+	return advice
+}
+
+// itOrThem is "it" or "them" for a pid list's pronoun.
+func itOrThem(pids []string) string {
+	if len(pids) == 1 {
+		return "it"
+	}
+	return "them"
+}
+
+// deletedSocketDirAdvice renders the deleted-directory clause the
+// socket-absent refusal appends (#7647). The uncertainty is discharged by
+// recreating the missing chain — but only after a check that makes that
+// SAFE, because the deleted component may have been a link to where one of
+// those candidates is bound, #7562's own shape: recreated as a plain
+// directory, the spelling resolves to an absent basename, reads as
+// certain, and rules af's own server out while its sessions still run. So
+// each candidate is listed first, through the socket it is actually bound
+// to — the kernel spelling the bound-path read already names — and
+// compared with af's session names (they begin af_). A candidate holding
+// them IS af's server, reached through the deleted link: stop it, or
+// restore the link. Only when none does is `mkdir -p <dir>` safe, and it
+// makes the socket spelling comparable again. A bound holder af cannot
+// name gets the same check through the tools that name sockets.
+func deletedSocketDirAdvice(dir string, servers, boundUnidentified, unidentified []int, unattributed int) string {
+	var checks []string
+	unnamed := false
+	for _, pid := range append(append(append([]int{}, servers...), boundUnidentified...), unidentified...) {
+		if pid <= 0 {
+			continue // the unreadable-table sentinel names nothing to check
+		}
+		if paths, err := listenerPathsOf(pid); err == nil && len(paths) > 0 {
+			for _, p := range paths {
+				checks = append(checks, "pid "+strconv.Itoa(pid)+": "+
+					shellsuggest.Command("tmux", "-S", p, "list-sessions"))
+			}
+			continue
+		}
+		checks = append(checks, "pid "+strconv.Itoa(pid)+
+			": tmux -S <its bound socket> list-sessions")
+		unnamed = true
+	}
+	check := "tmux -S <its bound socket> list-sessions for each of them"
+	if len(checks) > 0 {
+		check = strings.Join(checks, "; ")
+		if unnamed {
+			check += " — where no socket is named, the -S or -L on its command line names it"
+		}
+	}
+	if unattributed > 0 {
+		check += "; and for the bound holder af cannot name, " +
+			shellsuggest.Command("lsof", "-U") + " or `ss -xlp` to name it"
+	}
+	return "The socket's directory was deleted too, and a deleted component may have been a link " +
+		"to where one of those candidates is bound — recreating it as a plain directory would make " +
+		"the spelling resolve and wrongly rule that server out. First check what each holds: " +
+		check + ", and compare with af's session names (they begin `af_`). A candidate holding af's " +
+		"sessions IS af's server, reached through the deleted link — stop that server, or restore " +
+		"the link it was reached through, then re-run. If none does, recreating the directory is " +
+		"safe: " + shellsuggest.Command("mkdir", "-p", dir) +
+		" makes the socket spelling comparable again"
+}
+
+// pidNoun is "pid N" or "pids N, M".
+func pidNoun(pids []string) string {
+	if len(pids) == 1 {
+		return "pid " + pids[0]
+	}
+	return "pids " + strings.Join(pids, ", ")
 }
 
 // isTmuxServerComm reports whether a kernel task name is a tmux SERVER.
@@ -441,6 +571,23 @@ func recreateSocketAdvice(pids []int) string {
 // "a server is running", refuses the reset, and points `kill -USR1` at a process
 // that cannot recreate a server socket (Codex on #2956).
 //
+// The `: server` suffix, not the exact "tmux: server" string, admits a server
+// tmux started under a RENAMED argv[0]. On Linux tmux builds its task title
+// from getprogname(), which is argv[0], so `exec -a foo tmux` and a copy or
+// symlink named otherwise are titled `foo: server` (measured on tmux 3.4,
+// #7242, and documented in internal/proctree/tmuxidentity.go). An exact
+// "tmux: server" test dropped such a server at the entry point: its owner
+// never became a candidate, every enumerated one was ruled out, and the
+// socket-absent probe answered a determinate "unclaimed" (NoServerRunning
+// returned true) while the server and its panes were alive — so `af reset`'s
+// destructive cleanup proceeded against a still-running server, the exact
+// destruction class the socket-absent probe exists to prevent (#2875). The
+// suffix never matches a client: clients are "<name>: client". A non-tmux
+// process that happens to title itself "x: server" costs one per-server read
+// and then, because proctree.IsTmuxServer fails it, is remembered as an
+// unprobed possible owner — degrading the answer to "claimed" (unknown) and
+// REFUSING destructive cleanup, the prefilter's own declared safe direction.
+//
 // The bare "tmux" fallback is for builds and platforms that do not retitle. It
 // is EXACT, never a prefix, for the reason above: a prefix is what swallowed
 // the client.
@@ -450,7 +597,7 @@ func recreateSocketAdvice(pids []int) string {
 // coarse prefilter for "could a server be alive"; proctree.IsTmuxServer decides
 // who is actually signalled.
 func isTmuxServerComm(comm string) bool {
-	return comm == "tmux: server" || comm == "tmux"
+	return comm == "tmux" || strings.HasSuffix(comm, ": server")
 }
 
 // absentTmuxSocketPath extracts the socket path from tmux's ENOENT diagnostic
@@ -468,101 +615,10 @@ func absentTmuxSocketPath(diagnostic string) string {
 	return strings.TrimSpace(socket)
 }
 
-// tmuxSocketClaimed reports whether a live tmux server claims the socket at
-// socketPath. It is the active half of the socket-absent check: ENOENT alone
-// cannot distinguish "no server ever created this socket" from "a server lost
-// its socket to a /tmp cleaner and keeps running orphaned" (#2875), so every
-// live same-uid tmux server is sent SIGUSR1 — tmux's documented
-// recreate-socket signal — and the path is watched. An orphaned owner
-// recreates the path; the socket staying absent afterward means no live
-// server was bound to it, so a failed read against it is a determinate empty.
-//
-// pids comes from tmuxServerProcessPIDs — deliberately uid-wide, because which
-// server owns an unlinked socket is exactly what cannot be read back. A pid is
-// re-verified as a tmux server at signal time, positively (proctree.IsTmuxServer:
-// the kernel task name tmux gives a server, or the daemon(3) shape a server is
-// left in). SIGUSR1's default disposition is TERMINATE, so anything that is not
-// positively a server must never receive it. That covers a pid reused since the
-// snapshot, and — the defect behind #4678 — a tmux CLIENT, which is killed by
-// SIGUSR1 if it arrives before the client has installed its handler. The
-// command line cannot make this distinction: a daemonised server carries its
-// launching client's argv.
-//
-// Ambiguity survives in one direction only: a table with live servers that
-// could not all be signaled answers "claimed" (unknown), because a live owner
-// was not disproved. An empty table answers "unclaimed" outright.
-func tmuxSocketClaimed(socketPath string, pids []int) bool {
-	signaled := false
-	unprobedOwnerPossible := false
-	for _, pid := range pids {
-		if pid <= 0 {
-			continue
-		}
-		if !proctree.IsTmuxServer(pid) {
-			// The pid passed the liveTmuxServerPIDs comm prefilter but
-			// could not be positively identified as a server (proctree.
-			// IsTmuxServer is strict: an unreadable command line, a
-			// darwin foreground `tmux -D`, or a same-uid client all fail).
-			// Skip signalling it — SIGUSR1's default disposition is
-			// TERMINATE — but remember it: it occupies a slot the prefilter
-			// admitted, and a skipped owner is never disproved, so a
-			// socket that stays absent is NOT evidence against it.
-			unprobedOwnerPossible = true
-			continue
-		}
-		kerr := tmuxServerSignal(pid, syscall.SIGUSR1)
-		switch {
-		case kerr == nil:
-			signaled = true
-		case errors.Is(kerr, syscall.ESRCH):
-			// The pid vanished between the positive identity check and the
-			// signal. Gone is gone: this candidate IS disproved, so it is
-			// neither counted as signalled nor remembered as a possible owner.
-		default:
-			// A positively-identified live server we could not signal — e.g.
-			// EPERM or EACCES from a sandbox/LSM signal policy, the denied-signal
-			// state cleanup.go and reap_test.go acknowledge as real. A live
-			// owner that kill() refuses is NOT disproved, and a socket that
-			// stays absent is NOT evidence against it: the safe direction is
-			// "claimed" (unknown), exactly the branch the IsTmuxServer skip
-			// above takes. The doc comment's contract — "a table with live
-			// servers that could not all be signaled answers claimed" — already
-			// says so; before this arm existed a mixed table (one kill
-			// succeeding, one failing) answered "unclaimed", manufacturing a
-			// determinate empty for a live owner that was never disproved and
-			// licensing CleanupSessions' destructive path against it.
-			unprobedOwnerPossible = true
-		}
-	}
-	if !signaled {
-		return len(pids) != 0
-	}
-	deadline := time.Now().Add(500 * time.Millisecond)
-	for {
-		if _, err := os.Stat(socketPath); err == nil {
-			return true
-		}
-		if !time.Now().Before(deadline) {
-			// A prefilter-passing pid was skipped as not positively a
-			// server. It could be the live owner of this unlinked socket
-			// (a darwin `tmux -D` foreground server, a sidUnknown daemon,
-			// or a client the comm prefilter admitted). Socket absence
-			// after signalling the *other* servers does not disprove it,
-			// so the safe direction — the one the doc comment and the
-			// module's "a failed read is not an empty result" invariant
-			// both demand — is "claimed" (unknown), refusing the
-			// destructive cleanup that a false "unclaimed" would license.
-			return unprobedOwnerPossible
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-}
-
-// namedPIDs renders the PIDs we can actually name; the 0 sentinel means the
-// process table could not be read, so there is no pid to print.
-func namedPIDs(pids []int) string {
-	return strings.Join(pidArgsForSignal(pids), ", ")
-}
+// socketReclaimWindow is how long socketClaimedBySweep watches for a signalled
+// owner to recreate its socket. A package var so a test can widen it and prove
+// that a probe with no owner to signal never waits on it.
+var socketReclaimWindow = 500 * time.Millisecond
 
 func pidArgsForSignal(pids []int) []string {
 	var out []string

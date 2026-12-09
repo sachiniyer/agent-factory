@@ -12,6 +12,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/envcommand"
+	"github.com/sachiniyer/agent-factory/internal/fsprobe"
 	"github.com/sachiniyer/agent-factory/internal/shellsuggest"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
@@ -29,12 +30,61 @@ var (
 	errProgramNotExecutable = errors.New("found but not executable")
 )
 
+// ExecutableCandidate is one runnable file a bare-name PATH search found, in
+// search order. ViaWorkingDir reports whether that dir entry resolved inside
+// the launch directory — the same property PathViaWorkingDir reports for the
+// selected match.
+type ExecutableCandidate struct {
+	Path          string
+	ViaWorkingDir bool
+}
+
 // ProgramCheck describes the executable a configured agent command resolves to.
 type ProgramCheck struct {
 	Agent      string
 	Command    string
 	Executable string
 	Path       string
+	// ShellExecutable is the token the shell itself launches — the wrapper in
+	// `tools/ionice -c 3 claude` — recorded only when it differs from
+	// Executable ("" when the shell's executable IS the detected agent, in
+	// which case Executable and Path already describe it).
+	ShellExecutable string
+	// ShellPath is ShellExecutable's resolved absolute path. It stays "" when
+	// there is no distinct wrapper or the wrapper could not be resolved — the
+	// returned error then describes that failure.
+	ShellPath string
+	// PathViaWorkingDir reports whether Path's resolution depended on the
+	// launch directory: a relative Executable token is joined to it, and a
+	// bare name found under a relative or empty PATH entry is resolved inside
+	// it — both answer differently from a session worktree's cwd than they do
+	// here. An absolute token, a ~ expansion, or a bare name found under an
+	// absolute PATH entry resolves the same file from any directory (false).
+	// An absolute env -C breaks the dependence the same way: the modeled
+	// working dir is then a fixed literal, so a relative token joined to it
+	// resolves the same file from any launch directory. On a failed
+	// resolution the flag still reports whether the ATTEMPTED lookup depended
+	// on the directory — a not-found under a relative PATH entry is true.
+	PathViaWorkingDir bool
+	// ShellViaWorkingDir is PathViaWorkingDir for ShellPath.
+	ShellViaWorkingDir bool
+	// PathCandidates lists every PATH location a bare-name search tried, in
+	// PATH order — including locations whose file is missing or non-executable
+	// in this checkout, which a clean session worktree can still resolve from
+	// the committed tree. Path is the first currently-runnable entry. It is
+	// empty for a path-form executable (a single-point lookup has no
+	// fallbacks) and on failure. A caller proving "would the launch resolve
+	// this name" needs the full order: the launch's lookup continues past a
+	// missing file exactly the same way.
+	PathCandidates []ExecutableCandidate
+	// ShellCandidates is PathCandidates for ShellPath's lookup.
+	ShellCandidates []ExecutableCandidate
+	// LaunchDirKnown reports whether the modeled working dir the agent's
+	// resolution anchored at is proven — an opaque prefix (a wrapper, cd)
+	// may change the real cwd before exec, leaving WorkingDir filled with
+	// the launch dir but unverified. The shell's own lookup is always
+	// anchored at the launch dir regardless of this flag.
+	LaunchDirKnown bool
 }
 
 // CheckTmux verifies that tmux is present and can report its version.
@@ -109,9 +159,14 @@ func checkCommand(command, workingDir string) (*ProgramCheck, error) {
 	if err != nil {
 		return check, err
 	}
-	info, statErr := os.Stat(launch.WorkingDir)
+	// Bounded (fsprobe, #7287 review R2): the launch dir is a session's
+	// worktree on the agent-swap and manual account-swap paths, which may sit
+	// on a mount that no longer answers. A stat that does not answer returns
+	// the ErrProbeTimedOut + context.DeadlineExceeded pair, which callers
+	// read as a look that did not happen.
+	info, statErr := fsprobe.Stat(launch.WorkingDir)
 	if statErr != nil {
-		return check, fmt.Errorf("launch directory %q cannot be used: %w", launch.WorkingDir, statErr)
+		return check, &launchDirError{dir: launch.WorkingDir, err: statErr}
 	}
 	if !info.IsDir() {
 		return check, fmt.Errorf("launch directory %q is not a directory", launch.WorkingDir)
@@ -122,9 +177,17 @@ func checkCommand(command, workingDir string) (*ProgramCheck, error) {
 	// obligations. For `ionice ... codex`, approving codex alone can still lose
 	// the handoff to a missing ionice; approving ionice alone repeats the shipped
 	// bug and discovers a missing codex only after teardown. Validate both, using
-	// the shell prefix for the wrapper and the shared env/cwd model for the target.
+	// the shell prefix for the wrapper and the shared env/cwd model for the
+	// target — and record the wrapper's own resolution on the check, because a
+	// caller verifying "would a clean worktree contain this program" needs the
+	// wrapper's path too, not only the detected agent's (#6792 item 2).
 	if shellExe != exe {
-		if _, shellErr := resolveShellExecutableAt(words, shellExe, launchDir); shellErr != nil {
+		check.ShellExecutable = shellExe
+		shellPath, shellVia, shellCandidates, shellErr := resolveShellExecutableAt(words, shellExe, launchDir)
+		check.ShellPath = shellPath
+		check.ShellViaWorkingDir = shellVia
+		check.ShellCandidates = shellCandidates
+		if shellErr != nil {
 			kind := "command wrapper"
 			if isEnvExecutable(shellExe) {
 				kind = "env wrapper"
@@ -136,19 +199,31 @@ func checkCommand(command, workingDir string) (*ProgramCheck, error) {
 	if override := launch.Override("PATH"); override.Present {
 		pathValue, pathSet = override.Value, override.Set
 	}
-	path, err := resolveExecutableAt(exe, launch.WorkingDir, pathValue, pathSet)
+	check.LaunchDirKnown = launch.LaunchDirKnown()
+	// The agent's resolution is anchored at the modeled WorkingDir, which
+	// derives from the launch dir unless an absolute env -C replaced it with
+	// a fixed literal dir. LaunchDirKnown tracks whether that anchor is
+	// proven at all — it does not relax the derivation: an opaque wrapper's
+	// unmodeled chdir makes the answer unverified, not launch-independent.
+	dirDerivesFromLaunch := launch.WorkingDirFromLaunch()
+	path, via, candidates, err := resolveExecutableAt(exe, launch.WorkingDir, pathValue, pathSet, dirDerivesFromLaunch)
+	check.Path = path
+	check.PathViaWorkingDir = via
+	check.PathCandidates = candidates
 	if err != nil {
 		return check, err
 	}
-	check.Path = path
 	return check, nil
 }
 
 // resolveShellExecutableAt models lookup of the command the shell itself starts.
 // Only leading shell assignments affect that lookup; an env-internal PATH= value
 // applies later to env's child, and an arbitrary wrapper's later operands cannot
-// retroactively change how the wrapper was found.
-func resolveShellExecutableAt(words []string, executable, workingDir string) (string, error) {
+// retroactively change how the wrapper was found. The shell always runs in the
+// session's launch directory — env -C and the wrapper's own operands apply to
+// the child, never to the shell's own lookup — so its anchor derives from the
+// launch dir unconditionally.
+func resolveShellExecutableAt(words []string, executable, workingDir string) (string, bool, []ExecutableCandidate, error) {
 	pathValue, pathSet := os.LookupEnv("PATH")
 	for _, word := range words {
 		name, value, assignment := strings.Cut(word, "=")
@@ -157,33 +232,64 @@ func resolveShellExecutableAt(words []string, executable, workingDir string) (st
 		}
 		if name == "PATH" {
 			if !envcommand.IsLiteral(value) {
-				return "", fmt.Errorf("PATH uses shell expansion; use a literal value for launch preflight")
+				return "", false, nil, fmt.Errorf("PATH uses shell expansion; use a literal value for launch preflight")
 			}
 			pathValue, pathSet = value, true
 		}
 	}
-	return resolveExecutableAt(executable, workingDir, pathValue, pathSet)
+	return resolveExecutableAt(executable, workingDir, pathValue, pathSet, true)
 }
 
-func resolveExecutableAt(exe, workingDir, pathValue string, pathSet bool) (string, error) {
+// resolveExecutableAt resolves exe against workingDir and pathValue exactly as
+// the launch will, and reports whether that answer depended on the session's
+// launch directory. dirDerivesFromLaunch says whether workingDir derives from
+// it: false when an absolute env -C made the modeled dir a fixed literal —
+// resolutions anchored there are then not worktree answers. A relative path
+// token is joined to workingDir, and a bare name found under a relative or
+// empty PATH entry is resolved inside it — both answer differently from a
+// session worktree's cwd than they do here, so their flag is
+// dirDerivesFromLaunch. An absolute token, a ~ expansion, or a bare name
+// under an absolute PATH entry resolves the same file from any directory
+// (false). On failure the flag still describes the ATTEMPTED lookup — a
+// not-found under a launch-dependent PATH entry is true — so a caller can
+// tell "could not resolve because of the directory" from "could not resolve
+// anywhere". For a bare name the returned candidates are EVERY PATH location
+// tried, in order — including files missing or non-executable in this
+// checkout — with resolved pointing at the first currently-runnable one.
+// The launch's lookup reaches the same locations in the same order, so a
+// caller must judge each location's launch-time answer, not only the
+// checkout's selection.
+func resolveExecutableAt(exe, workingDir, pathValue string, pathSet, dirDerivesFromLaunch bool) (string, bool, []ExecutableCandidate, error) {
 	if strings.ContainsRune(exe, filepath.Separator) || strings.HasPrefix(exe, "~") {
 		path := config.ExpandTilde(exe)
-		if !filepath.IsAbs(path) {
-			path = filepath.Join(workingDir, path)
+		if filepath.IsAbs(path) {
+			resolved, err := resolveExecutable(path)
+			return resolved, false, nil, err
 		}
-		return resolveExecutable(path)
+		resolved, err := resolveExecutable(filepath.Join(workingDir, path))
+		return resolved, dirDerivesFromLaunch, nil, err
 	}
 	if !pathSet {
-		return "", fmt.Errorf("%w: executable %q was not found because PATH is unset", errProgramNotFound, exe)
+		return "", false, nil, fmt.Errorf("%w: executable %q was not found because PATH is unset", errProgramNotFound, exe)
 	}
 	var notExecutable string
+	var notExecutableVia bool
+	var candidates []ExecutableCandidate
+	resolved := ""
+	resolvedVia := false
+	sawVia := false
 	for _, dir := range filepath.SplitList(pathValue) {
+		via := false
 		if dir == "" {
 			dir = workingDir
+			via = dirDerivesFromLaunch
 		} else if !filepath.IsAbs(dir) {
 			dir = filepath.Join(workingDir, dir)
+			via = dirDerivesFromLaunch
 		}
+		sawVia = sawVia || via
 		candidate := filepath.Join(dir, exe)
+		candidates = append(candidates, ExecutableCandidate{Path: candidate, ViaWorkingDir: via})
 		info, err := os.Stat(candidate)
 		if err != nil || info.IsDir() {
 			continue
@@ -191,16 +297,22 @@ func resolveExecutableAt(exe, workingDir, pathValue string, pathSet bool) (strin
 		if info.Mode().Perm()&0o111 == 0 {
 			if notExecutable == "" {
 				notExecutable = candidate
+				notExecutableVia = via
 			}
 			continue
 		}
-		return candidate, nil
+		if resolved == "" {
+			resolved, resolvedVia = candidate, via
+		}
+	}
+	if resolved != "" {
+		return resolved, resolvedVia, candidates, nil
 	}
 	if notExecutable != "" {
-		return "", fmt.Errorf("%w: executable %q is not executable; run: %s", errProgramNotExecutable, exe,
+		return "", notExecutableVia, candidates, fmt.Errorf("%w: executable %q is not executable; run: %s", errProgramNotExecutable, exe,
 			shellsuggest.Command("chmod", "+x", notExecutable))
 	}
-	return "", fmt.Errorf("%w: executable %q was not found on PATH", errProgramNotFound, exe)
+	return "", sawVia, candidates, fmt.Errorf("%w: executable %q was not found on PATH", errProgramNotFound, exe)
 }
 
 func resolveExecutable(exe string) (string, error) {
@@ -279,7 +391,13 @@ func ProgramError(agent, command string, cause error) error {
 		remediation = "fix the command in config"
 	}
 
+	var launchDir *launchDirError
 	switch {
+	case errors.As(cause, &launchDir) && errors.Is(cause, fsprobe.ErrProbeTimedOut):
+		// The launch directory did not answer: nothing is wrong with the
+		// program, and the fix is the mount (#7292).
+		return fmt.Errorf("the launch directory %s did not answer, so %s was not checked (resolved command: %q); check that its mount (NFS, FUSE, sshfs) is responding, then retry. Details: %v",
+			launchDir.dir, subject, command, cause)
 	case isNotExecutable(cause):
 		return fmt.Errorf("%s was found but is not executable (resolved command: %q). Make it executable (chmod +x), choose another agent, or %s. Details: %v",
 			subject, command, remediation, cause)
@@ -295,6 +413,19 @@ func ProgramError(agent, command string, cause error) error {
 			subject, command, remediation, cause)
 	}
 }
+
+// launchDirError is a launch directory the preflight could not use: its stat
+// failed, or did not answer within its bound.
+type launchDirError struct {
+	dir string
+	err error
+}
+
+func (e *launchDirError) Error() string {
+	return fmt.Sprintf("launch directory %q cannot be used: %v", e.dir, e.err)
+}
+
+func (e *launchDirError) Unwrap() error { return e.err }
 
 // isNotExecutable reports whether cause is a present-but-unrunnable binary — a
 // permission problem that chmod, not a reinstall, fixes.

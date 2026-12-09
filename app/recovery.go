@@ -1,6 +1,8 @@
 package app
 
 import (
+	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -13,6 +15,20 @@ import (
 type recoveryNotice struct{ condition, detail, action string }
 
 func (m *home) showRecovery(condition, detail, action string, err error) tea.Cmd {
+	return m.showSessionRecovery("", m.repoID, m.repoRoot, condition, detail, action, err)
+}
+
+// showSessionRecovery is showRecovery for a failed action on the session titled
+// title, which ran in the project repoID (rooted at repoRoot when it began). A
+// failure for a project the user is leaving (#7379) or has left (#7381) raises
+// no modal: it would hold the screen while keys are held for a switch, or sit
+// over a project it is not about. The bar says it instead, naming the session
+// and the project the action ran in — never the one on screen, which may be a
+// later project still loading or already committed.
+func (m *home) showSessionRecovery(title, repoID, repoRoot, condition, detail, action string, err error) tea.Cmd {
+	if m.actionElsewhere(repoID) {
+		return m.handleError(elsewhereFailure(condition, title, m.actionProject(repoID, repoRoot), detail))
+	}
 	m.recovery = &recoveryNotice{condition, detail, action}
 	// The recovery overlay is a stateless modal — it never changes m.state — so
 	// the state-keyed clearStaleClickTrackerAfter gate in Update cannot see this
@@ -26,6 +42,57 @@ func (m *home) showRecovery(condition, detail, action string, err error) tea.Cmd
 	return m.handleError(err)
 }
 
+// actionElsewhere reports whether an action that ran in project repoID is about
+// a project other than the one on screen: one the user is leaving (#7379) or has
+// left (#7381). Its reports then name that project, and none opens a modal.
+func (m *home) actionElsewhere(repoID string) bool {
+	return m.leavingProject() || repoID != m.repoID
+}
+
+// actionProject names the project an action ran in: the one on screen when it
+// is that project, else the root the action captured when it began.
+func (m *home) actionProject(repoID, repoRoot string) string {
+	root := repoRoot
+	if repoID == m.repoID {
+		root = m.repoRoot
+	}
+	if root == "" {
+		return "another project"
+	}
+	return filepath.Base(root)
+}
+
+// outcomeScope words an outcome-unknown report (mutationOutcomeError) about an
+// action that ran in project repoID: the action, and where to check before
+// trying again. For an action elsewhere that is the project's session list,
+// never "the sidebar" — the sidebar on screen is another project's (#7386).
+func (m *home) outcomeScope(action, repoID, repoRoot string) (string, string) {
+	if !m.actionElsewhere(repoID) {
+		return action, "the sidebar"
+	}
+	project := m.actionProject(repoID, repoRoot)
+	return action + " in " + project, project + "'s session list"
+}
+
+// elsewhereFailure is the bar's report of an action that failed in a project the
+// user is not looking at: the recovery screen's condition and detail, plus the
+// session and project the screen would have been showing over.
+func elsewhereFailure(condition, title, project, detail string) error {
+	if title == "" {
+		return fmt.Errorf("%s in %s — %s", condition, project, detail)
+	}
+	return fmt.Errorf("%s %q in %s — %s", condition, title, project, detail)
+}
+
+// keepFailedCreate keeps a failed create's draft for the next create in the
+// project it was made in, replacing only that project's earlier one (#7386).
+func (m *home) keepFailedCreate(msg *instanceStartedMsg) {
+	if m.failedCreates == nil {
+		m.failedCreates = map[string]*instanceStartedMsg{}
+	}
+	m.failedCreates[msg.repoID] = msg
+}
+
 // restoreFailedCreate reopens the captured draft, never a newer form. A user
 // who navigated away can recover it with the next create action in its project.
 // The returned cmd re-fetches the account the daemon would apply to an implicit
@@ -33,8 +100,10 @@ func (m *home) showRecovery(condition, detail, action string, err error) tea.Cmd
 // preselect (#4889 review) — so a restored form must not claim "no account" for
 // a retry that will run as the configured default.
 func (m *home) restoreFailedCreate() (bool, tea.Cmd) {
-	failed := m.failedCreate
-	if failed == nil || failed.draft == nil || failed.draft.RepoPath != m.repoRoot || m.namingInstance != nil {
+	failed := m.failedCreates[m.repoID]
+	// Never while a project switch is pending: the draft is for the project the
+	// user is leaving, and stays kept for its next create (#7379).
+	if failed == nil || failed.draft == nil || failed.draft.RepoPath != m.repoRoot || m.namingInstance != nil || m.leavingProject() {
 		return false, nil
 	}
 	req := failed.draft
@@ -42,8 +111,10 @@ func (m *home) restoreFailedCreate() (bool, tea.Cmd) {
 	_ = instance.Transition(session.ClearOp())
 	_ = instance.Transition(session.BeginCreate())
 	m.store.AddInstance(instance)
+	// Named before it is selected: the draft can carry the very title the
+	// daemon refused, and the select must not read it as that session (#7060).
+	m.setNamingInstance(instance)
 	m.sidebar.SelectInstance(instance)
-	m.namingInstance = instance
 	// The field re-seeds from the placeholder's Program — the value the user was
 	// shown — not req.Program, which is the WIRE value and is "" for a submit
 	// whose program was implicit (#4889 review). What a resubmit SENDS depends
@@ -83,7 +154,7 @@ func (m *home) restoreFailedCreate() (bool, tea.Cmd) {
 			m.menu.SetNamingAccount(m.pendingAccount != "")
 			m.state = stateNew
 			m.menu.SetState(ui.StateNewInstance)
-			m.failedCreate = nil
+			delete(m.failedCreates, m.repoID)
 			return true, tea.Batch(
 				m.fetchAccountDefault(instance, sessionenv.AgentForCommand(m.pendingProgram)),
 				m.fetchRemoteDefaultProgram(instance))
@@ -107,7 +178,7 @@ func (m *home) restoreFailedCreate() (bool, tea.Cmd) {
 	m.menu.SetNamingAccount(m.pendingAccount != "")
 	m.state = stateNew
 	m.menu.SetState(ui.StateNewInstance)
-	m.failedCreate = nil
+	delete(m.failedCreates, m.repoID)
 	if m.pendingAccountChosen {
 		return true, nil
 	}

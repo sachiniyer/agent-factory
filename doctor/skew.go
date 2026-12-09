@@ -10,11 +10,11 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/daemon"
+	"github.com/sachiniyer/agent-factory/internal/execgroup"
 	"github.com/sachiniyer/agent-factory/internal/proctree"
 )
 
@@ -211,11 +211,18 @@ func scanDaemons(ctx *scanContext) []daemonProc {
 var selfUID = os.Getuid
 
 // daemonProcs returns the run's daemon scan, computing it at most once. The
-// doctor run is sequential, so a plain memo is enough.
+// doctor run is sequential, so a plain memo is enough — but the memo may only
+// latch once the process table exists: checkEnvironment runs before Run fills
+// ctx.snap, and a scan taken then would freeze "no daemons" into the record-
+// currentness gate every check afterwards reads (#6339). Callers ahead of the
+// snapshot get a fresh scan each time instead — cheap, since nothing can be
+// attributed before the table lands anyway.
 func (c *scanContext) daemonProcs() []daemonProc {
 	if !c.daemonsScanned {
 		c.daemons = scanDaemons(c)
-		c.daemonsScanned = true
+		if c.snap != nil || c.snapErr != nil {
+			c.daemonsScanned = true
+		}
 	}
 	return c.daemons
 }
@@ -524,16 +531,16 @@ func checkHTTPSocket(ctx *scanContext, report *Report, h daemon.HealthStatus) {
 		},
 		func(cause error) {
 			report.Warn(sectionDaemon, "http socket",
-				fmt.Sprintf("could not probe the daemon's HTTP socket, so the web/API surface is unknown: %s", oneLine(cause)),
+				fmt.Sprintf("could not probe the daemon's HTTP socket, so the web/API surface is unknown: %s", oneLineErr(cause)),
 				"check the daemon log, then rerun `af doctor`", false)
 		},
 	)
 }
 
-// oneLine flattens a multi-line error (errors.Join separates with newlines) so a
+// oneLineErr flattens a multi-line error (errors.Join separates with newlines) so a
 // row stays one line — the report's columns are the whole point of its
 // scannability.
-func oneLine(err error) string {
+func oneLineErr(err error) string {
 	if err == nil {
 		return ""
 	}
@@ -630,22 +637,11 @@ func execBinaryVersion(path string) (string, error) {
 	cmd := exec.CommandContext(ctx, path, "version")
 	// Its own process group, so the deadline tears down the whole tree rather
 	// than orphaning a child that still holds the pipe (#610/#769/#856).
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
-			if errors.Is(err, syscall.ESRCH) {
-				return os.ErrProcessDone
-			}
-			return err
-		}
-		return nil
-	}
+	execgroup.Lead(cmd)
 	cmd.WaitDelay = binaryProbeWaitDelay
 
 	out, err := cmd.Output()
-	if cmd.Process != nil {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) // reap stragglers
-	}
+	execgroup.Reap(cmd) // reap stragglers
 	if err == nil || errors.Is(err, exec.ErrWaitDelay) {
 		// The binary exited zero and its answer is in out. ErrWaitDelay means
 		// only that inherited-pipe cleanup outlived the process; a context

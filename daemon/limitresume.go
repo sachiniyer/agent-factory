@@ -181,7 +181,6 @@ func (m *Manager) resumeLimitedSession(
 	if inst.UserKilled() || session.IsReservedTitle(inst.Title) {
 		return
 	}
-
 	// Two keys, deliberately, exactly as restoreLostSession carries them. `key`
 	// (repo/title) addresses the SLOT — killsInFlight, the per-session op lock, the
 	// m.instances re-read below. stateKey addresses this SESSION's stable identity,
@@ -191,6 +190,18 @@ func (m *Manager) resumeLimitedSession(
 	accountSwap, swapErr := m.accountSwapOpportunityFromFactsWithEvidence(inst, cfg, loadEvidence)
 	if swapErr != nil {
 		m.warn().Printf("account-swap check for limit-blocked session %q failed; retaining the existing wait: %v", inst.Title, swapErr)
+	}
+	// A still-owed handoff mission withholds a NEW swap opportunity (#7871):
+	// every swap admission refuses the row while it is owed
+	// (ErrOffBoxAccountSwapOwesMission), so the hint is dropped here — before
+	// the fence raise, the in-flight record, the host's swap routes, or the
+	// config lock — and only the mission's own recovery (settle, resubmit, or
+	// the at-the-wall transfer into the stored prompt) makes the row a swap
+	// candidate again. A committed replacement is recovery, not a new
+	// opportunity, and still runs; the same-account resume is unaffected —
+	// it never depended on a swap candidate existing.
+	if accountSwap != nil && !accountSwap.alreadySet && inst.PendingHandoffMission() != "" {
+		accountSwap = nil
 	}
 	m.mu.Lock()
 	if _, killing := m.killsInFlight[key]; killing {
@@ -220,7 +231,7 @@ func (m *Manager) resumeLimitedSession(
 		ordinaryDue = resetAt.Add(limitResumeGrace)
 	}
 	incomingManualReset := false
-	if accountSwap != nil && accountSwap.manual && hasReset {
+	if accountSwap != nil && hasReset {
 		limitedAgent, limitedAccount, limited := inst.LimitIdentity()
 		incomingManualReset = limited && limitedAgent == accountSwap.accountNamespace() && limitedAccount == accountSwap.to
 	}
@@ -228,9 +239,12 @@ func (m *Manager) resumeLimitedSession(
 	if accountSwap != nil && !incomingManualReset {
 		// Account labels are agent-scoped. The ordinary reset belongs to the
 		// outgoing agent/account, so it cannot delay candidate preflight for a
-		// different identity. A parked manual transaction is different: only when
-		// both its agent and label name the incoming identity is ordinaryDue exactly
-		// when that same identity may be contacted again.
+		// different identity. A parked committed transaction is different: only
+		// when both its agent and label name the incoming identity is ordinaryDue
+		// exactly when that same identity may be contacted again. This holds for
+		// both manual and automatic swaps — the incoming-wall park attributes the
+		// limit to the incoming identity either way — so the daemon never hammers a
+		// genuinely-exhausted plan.
 		due = now
 	}
 	// The per-attempt backoff/interval gate sits on top of the due time, so the
@@ -267,16 +281,19 @@ func (m *Manager) resumeLimitedSession(
 	}
 	defer opLock.Unlock()
 	// Limit/account recovery reaches the same LocalBackend respawn choke point as
-	// Lost recovery and can rebuild a missing worktree. The poll must never wait
-	// for create's potentially unbounded worktree operation: skip while admission
-	// is held, before recording an attempt, and retry on a later tick.
+	// Lost recovery and can rebuild a missing worktree. The shared resume body
+	// now takes this admission itself, held only around that rebuild — holding
+	// it across the whole pass would sit it LEFT of the start lock its own
+	// persists take, the inversion #6198 forbids (#6880). The TryLock here keeps
+	// the poll's documented shape instead: skip a contended repo BEFORE
+	// recording an attempt, so a create's admission never burns this session's
+	// backoff step. It releases at once; the bounded or TryLock'd acquisition
+	// that actually guards the respawn happens inside the body.
 	worktreeAdmission, acquired := m.tryLocalWorktreeAdmission(repoID, inst)
 	if !acquired {
 		return
 	}
-	if worktreeAdmission != nil {
-		defer worktreeAdmission.Unlock()
-	}
+	unlockWorktreeAdmission(worktreeAdmission)
 
 	// Re-verify under the lock: a kill may have torn the session down, a
 	// self-recovery or the manual retry may have cleared the limit, or the map
@@ -287,6 +304,29 @@ func (m *Manager) resumeLimitedSession(
 	_, killing := m.killsInFlight[key]
 	m.mu.Unlock()
 	if killing || current != inst || inst.UserKilled() || session.IsReservedTitle(inst.Title) || !accountSwapScheduledResumeEligible(inst) {
+		return
+	}
+	if inst.LimitWallPromptSent() {
+		// The parked wall's resume prompt already landed — an explicit retry
+		// sent past it before the reset, the unchanged banner re-parked the
+		// same claim, and a send here would be the replay (#6972 item 4). At
+		// due the wall's wait is over whether the banner scrolled off or not:
+		// settle the answered claim back to ordinary classification — the
+		// tombstoned shadow stays, so a lingering banner still reads as
+		// residue — rather than parking the row on a wall it already answered
+		// forever (#6972, Codex). The settle routes through the same
+		// persist-and-publish path every poll transition takes: an in-memory
+		// clear alone leaves the stored row parked and clients displaying a
+		// limit block that no longer exists (#6972, Codex).
+		before := inst.GetLiveness()
+		beforeReset, _ := inst.LimitResetAt()
+		beforeEvidence := inst.LimitResetEvidence()
+		inst.ClearLimitReached()
+		// The settle is a one-shot settlement checkpoint: a transient write
+		// failure must enroll the obligation so FlushOwedSettlements retires
+		// the durable limit block instead of leaving the row parked on disk
+		// forever (#6972, Codex).
+		m.persistPollChangeWithIdleEvidence(repoID, inst, before, beforeReset, beforeEvidence, false, true)
 		return
 	}
 	// A TUI attached to this session holds the attach pause lease, and the resume
@@ -318,7 +358,7 @@ func (m *Manager) resumeLimitedSession(
 	attempts, wait := m.limitResumeAttempted(
 		st, now, hadReset || accountSwap != nil, retryInterval, ordinaryDue, ordinaryAttempt)
 
-	outcome, resumeErr := m.resumeFromLimitLockedWithAccount(repoID, key, inst, inst.Title, accountSwap)
+	outcome, _, resumeErr := m.resumeFromLimitLockedWithAccount(repoID, key, inst, inst.Title, accountSwap)
 	if accountSwap != nil && accountSwap.fellBack && !hadReset && retryInterval > 0 {
 		wait = m.limitResumeFixedFallbackScheduled(st, now, retryInterval)
 	}

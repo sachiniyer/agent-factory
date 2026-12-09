@@ -42,7 +42,10 @@ func TestHandleArchive_LiveRowConfirms(t *testing.T) {
 
 	called := false
 	prev := archiveSessionThroughDaemon
-	archiveSessionThroughDaemon = func(daemon.ArchiveSessionRequest) (string, error) { called = true; return "", nil }
+	archiveSessionThroughDaemon = func(daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, error) {
+		called = true
+		return "", nil, nil
+	}
 	defer func() { archiveSessionThroughDaemon = prev }()
 
 	model, _ := h.handleArchive()
@@ -105,6 +108,25 @@ func TestHandleArchive_ConfirmationUsesEffectiveRestoreKey(t *testing.T) {
 	}
 }
 
+// TestHandleArchive_ConfirmationNamesDroppedTabs: archive drops a session's
+// shell and process tabs for good — restore re-creates only the agent tab
+// (web and VS Code tabs ride back on the record, #1028/#1809). The
+// confirmation must say so before the user consents (#7091).
+func TestHandleArchive_ConfirmationNamesDroppedTabs(t *testing.T) {
+	h := newTestHome(t)
+	inst := archiveActionInstance(t, "worker", session.Ready)
+	h.store.AddInstance(inst)
+	h.sidebar.SetSelectedInstance(0)
+
+	model, _ := h.handleArchive()
+	h = model.(*home)
+
+	require.Equal(t, stateConfirm, h.state)
+	require.NotNil(t, h.confirmationOverlay)
+	rendered := strings.Join(strings.Fields(h.confirmationOverlay.Render()), " ")
+	require.Contains(t, rendered, "Shell and process tabs are not restored")
+}
+
 // TestHandleRestore_LostRowRestoresWithoutConfirmation: `r` on a Lost row
 // restores it directly (no confirmation) via the dedicated restore verb (#1605).
 func TestHandleRestore_LostRowRestoresWithoutConfirmation(t *testing.T) {
@@ -136,10 +158,14 @@ func TestHandleRestore_LostRowRestoresWithoutConfirmation(t *testing.T) {
 	require.Equal(t, inst.ID, done.target.id)
 }
 
-// TestHandleArchive_RestingRowIsNoOp: after the #1605 clean break, `a` on an
-// archived/lost/dead row does nothing — restore moved to `r`. It must not open a
-// confirmation, mark a restore op, or dispatch anything.
-func TestHandleArchive_RestingRowIsNoOp(t *testing.T) {
+// TestHandleArchive_RestingRowAnswersWithNotice: after the #1605 clean break,
+// `a` on an archived/lost/dead row archives nothing — restore moved to `r`.
+// It must not open a confirmation or mark a restore op, and — rather than
+// no-op silently — it answers with the #5373-style transient notice pointing
+// at the restore key (`a` pressed on a resting row IS an answerable press,
+// whether the cursor landed there through navigation or through a rebuild
+// drifting it past the live tail, #7551).
+func TestHandleArchive_RestingRowAnswersWithNotice(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		status session.Status
@@ -160,7 +186,10 @@ func TestHandleArchive_RestingRowIsNoOp(t *testing.T) {
 
 			require.Equal(t, stateDefault, h.state, "`a` on a resting row must not open any overlay")
 			require.Equal(t, session.OpNone, inst.GetInFlightOp(), "`a` on a resting row must not start a restore")
-			require.Nil(t, cmd, "`a` on a resting row must dispatch nothing")
+			require.NotNil(t, cmd, "the notice schedules its auto-clear (#5373)")
+			text, _ := h.errBox.RetainedNotice()
+			require.Contains(t, text, "is not live",
+				"`a` on a resting row must say why nothing happened and name the way back")
 		})
 	}
 }
@@ -203,9 +232,9 @@ func TestArchiveInstanceCmd_CallsDaemon(t *testing.T) {
 
 	var gotRequest daemon.ArchiveSessionRequest
 	prev := archiveSessionThroughDaemon
-	archiveSessionThroughDaemon = func(request daemon.ArchiveSessionRequest) (string, error) {
+	archiveSessionThroughDaemon = func(request daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, error) {
 		gotRequest = request
-		return "/archive/path", nil
+		return "/archive/path", nil, nil
 	}
 	defer func() { archiveSessionThroughDaemon = prev }()
 
@@ -224,8 +253,8 @@ func TestArchiveInstanceCmd_CallsDaemon(t *testing.T) {
 func TestArchiveInstanceCmd_SurfacesError(t *testing.T) {
 	h := newTestHome(t)
 	prev := archiveSessionThroughDaemon
-	archiveSessionThroughDaemon = func(daemon.ArchiveSessionRequest) (string, error) {
-		return "", errors.New("cannot archive in-place session")
+	archiveSessionThroughDaemon = func(daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, error) {
+		return "", nil, errors.New("cannot archive in-place session")
 	}
 	defer func() { archiveSessionThroughDaemon = prev }()
 
@@ -242,8 +271,8 @@ func TestArchiveInstanceCmdCommitsRowAndSurfacesHookWarning(t *testing.T) {
 	target := captureSessionActionTarget(inst, h.repoID)
 
 	prev := archiveSessionThroughDaemon
-	archiveSessionThroughDaemon = func(daemon.ArchiveSessionRequest) (string, error) {
-		return "/archive/worker", committedArchiveWarningTestError{}
+	archiveSessionThroughDaemon = func(daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, error) {
+		return "/archive/worker", nil, committedArchiveWarningTestError{}
 	}
 	defer func() { archiveSessionThroughDaemon = prev }()
 

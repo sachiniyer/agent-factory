@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/internal/fsprobe"
+	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session/git"
 	"github.com/sachiniyer/agent-factory/session/tmux"
@@ -156,7 +158,16 @@ func (b *LocalBackend) respawnWithConversation(i *Instance, resume bool, prepare
 	if err := refreshWorktreeEnvironment(i, gw); err != nil {
 		return fmt.Errorf("recover: %w", err)
 	}
-	resolution := resolveLaunchProgramForInstance(i)
+	var resolution launchProgramResolution
+	if prepared == nil {
+		// Only a fresh respawn resolves: a prepared plan carries the base its
+		// admission already resolved and proved, and must not fail here on a
+		// config read it no longer needs.
+		var err error
+		if resolution, err = resolveLaunchProgramForInstance(i); err != nil {
+			return fmt.Errorf("recover: session %q: %w", i.Title, err)
+		}
+	}
 	resolvedProgram := resolution.command
 	if prepared != nil {
 		// The base admission resolved and proved against, not a fresh resolve: a
@@ -193,8 +204,16 @@ func (b *LocalBackend) respawnWithConversation(i *Instance, resume bool, prepare
 	worktreeMissing := i.worktreeMissing
 	i.mu.RUnlock()
 	provedPresent := false
+	// Both looks at workDir below are bounded (fsprobe, #7272): the worktree may
+	// sit on a mount that no longer answers (NFS, FUSE, a dead sshfs), and an
+	// unbounded stat would hold this respawn, and the restore poll or account
+	// swap behind it, forever. One that does not answer within the bound is a
+	// look that did not happen, never "absent": it is neither ENOENT nor a
+	// directory, so it refuses this attempt with the ErrProbeTimedOut +
+	// context.DeadlineExceeded pair the lost-restore loop retries as a bounded
+	// environmental wait, before any teardown or rebuild.
 	if worktreeMissing {
-		if _, err := os.Lstat(workDir); err == nil {
+		if _, err := fsprobe.Lstat(workDir); err == nil {
 			if gw == nil {
 				return &WorktreeUnavailableError{Title: i.Title, WorktreePath: workDir,
 					Err: fmt.Errorf("the session's worktree was recorded as deleted outside af, and the directory now at this path is unverified")}
@@ -212,7 +231,7 @@ func (b *LocalBackend) respawnWithConversation(i *Instance, resume bool, prepare
 			return &WorktreeUnavailableError{Title: i.Title, WorktreePath: workDir, Err: err}
 		}
 	}
-	if fi, err := os.Stat(workDir); err != nil || !fi.IsDir() {
+	if fi, err := fsprobe.Stat(workDir); err != nil || !fi.IsDir() {
 		if err == nil {
 			// A non-directory squats on the worktree path — a file, device,
 			// socket, anything af did not create. Rebuild cannot repair it
@@ -234,6 +253,15 @@ func (b *LocalBackend) respawnWithConversation(i *Instance, resume bool, prepare
 		// still-running agent for nothing — leaving the row with neither a pane
 		// nor a worktree, where refusing leaves it Lost with its panes intact.
 		if refusal := missingWorktreeRebuildRefusal(i, gw, resume, resolvedProgram); refusal != nil {
+			// A residue refusal's message is the compact record that lands in
+			// the 512-rune-capped LostRestoreFailure (#7847, #7855): it leads
+			// the pair so the cap clips only the stat tail — which repeats a
+			// path the record already names — never the remedy. Other refusals
+			// keep the stat-first order the worktree diagnostics pin.
+			if _, ok := refusal.(*residueRebuildRefusal); ok {
+				return &WorktreeUnavailableError{Title: i.Title, WorktreePath: workDir,
+					Err: fmt.Errorf("%w (%w)", refusal, err)}
+			}
 			return &WorktreeUnavailableError{Title: i.Title, WorktreePath: workDir,
 				Err: fmt.Errorf("%w (%w)", err, refusal)}
 		}
@@ -277,14 +305,18 @@ func (b *LocalBackend) respawnWithConversation(i *Instance, resume bool, prepare
 					Err:          fmt.Errorf("%w (rebuild from existing branch failed: %w)", err, rebuildErr),
 				}
 			}
-			exactProgram, ok := prepareExactResumeConversation(i, resolvedProgram)
+			exactProgram, ok, decline := prepareExactResumeConversation(i, resolvedProgram)
 			if !ok {
 				return &WorktreeUnavailableError{
 					Title:        i.Title,
 					WorktreePath: workDir,
-					Err: fmt.Errorf("%w (rebuild from existing branch failed: %w; fresh rebuild requires a recorded conversation id for the resolved agent)",
-						err, rebuildErr),
+					Err: fmt.Errorf("%w (rebuild from existing branch failed: %w; %s)",
+						err, rebuildErr, freshRebuildRefusal(decline)),
 				}
+			}
+			if decline.notice != "" {
+				log.WarningLog.Printf("session %q: resuming its recorded conversation %s without verifying it first, because %s",
+					i.Title, i.resumableConversation().ID, decline.notice)
 			}
 			if freshErr := gw.RebuildFreshFromRecordedBase(); freshErr != nil {
 				return &WorktreeUnavailableError{
@@ -305,6 +337,9 @@ func (b *LocalBackend) respawnWithConversation(i *Instance, resume bool, prepare
 			rebuilt = true
 			log.InfoLog.Printf("recover: rebuilt missing worktree for session %q at %s from branch %s", i.Title, workDir, gw.GetBranchName())
 		}
+		// Either rebuild may have hit a setup-payload collision — non-blocking,
+		// but the row must say so (#6667).
+		i.noteWorktreeSetup(gw)
 	}
 
 	// A rebuild gives the worktree a new identity, so any tmux session that
@@ -331,9 +366,20 @@ func (b *LocalBackend) respawnWithConversation(i *Instance, resume bool, prepare
 		}
 	}
 
-	program, proof := respawnLaunchProgram(
+	program, proof, refusal, perr := respawnLaunchProgram(
 		i, resolvedProgram, declarationBase, resolution.trustBase, resume, prepared)
+	if perr != nil {
+		return markRecoverRebuilt(rebuilt, fmt.Errorf("recover: session %q: %w", i.Title, perr))
+	}
+	refusedID := ""
+	if refusal.retire {
+		refusedID = refusal.ID
+	}
 	setLaunchProgram(ts, program, proof)
+	// A refused id must be reported as refused, with its reason, by the
+	// re-spawn that starts fresh because of it — not as "nothing recorded"
+	// (#7101). The zero value clears an earlier attempt's refusal.
+	ts.SetExactResumeRefusal(refusal.ExactResumeRefusal)
 	// A re-spawn resumes this session's own recorded conversation or starts fresh
 	// (#4797): never the latest one on a shared account home.
 	ts.SetExactResumeOnly(true)
@@ -353,6 +399,72 @@ func (b *LocalBackend) respawnWithConversation(i *Instance, resume bool, prepare
 			return &WorktreeUnavailableError{Title: i.Title, WorktreePath: workDir, Err: err}
 		}
 	}
+	// A refused resume launches fresh below, and Codex can mint the
+	// replacement's rollout before the daemon's next deferred-arm snapshot —
+	// which would then permanently exclude the very file it must record.
+	// Baseline the store now, before the spawn (#6769 review).
+	var preSpawnCapture ConversationCaptureSnapshot
+	if refusedID != "" {
+		preSpawnCapture = i.sessionCodexCaptureBaselineFor(resolvedProgram)
+	}
+	// A Claude replacement is the record before its pane can write (#7209
+	// review R6), and durable through the respawn's persist callback (the one
+	// the daemon installs for the relocation settle above): a daemon exit after
+	// the spawn would otherwise reload the refused id beside a pane running the
+	// replacement. Anything short of a committed re-spawn puts the record back.
+	committed := false
+	if refusedID != "" && refusal.replacement.HasID() {
+		if undo, staged := i.stageReplacementConversation(refusedID, refusal.replacement); staged {
+			notify := i.relocationSettleNotifyFn()
+			if notify == nil {
+				// Every daemon path that can re-spawn a staged replacement installs
+				// this hook: the Lost restore RPC, the lost-restore loop, the
+				// retry-limit respawn and the archived restore (#7209 review R2-1).
+				// The one launcher without it is the in-sandbox agent-server, which
+				// has no durable store of its own and hands the staged replacement
+				// to the host in its launch response and snapshots. Say so, so a
+				// new caller that forgot the hook is visible.
+				log.InfoLog.Printf("session %q: the replacement for its refused conversation %s is recorded in memory only: this re-spawn has no persist hook",
+					i.Title, refusedID)
+			}
+			if notify != nil {
+				if perr := notify(i); perr != nil {
+					undo()
+					return markRecoverRebuilt(rebuilt, fmt.Errorf(
+						"recover: session %q: the replacement for its refused conversation %s could not be recorded durably: %w",
+						i.Title, refusedID, perr))
+				}
+			}
+			defer func() {
+				if committed {
+					return
+				}
+				undo()
+				if notify != nil {
+					if perr := notify(i); perr != nil {
+						log.WarningLog.Printf("session %q: could not persist its restored conversation record after a re-spawn that did not commit: %v", i.Title, perr)
+					}
+				}
+			}()
+		}
+	}
+	// A committed swap's pending record rewritten in memory since it last
+	// reached disk (a re-minted or demoted conversation, by any re-plan) is
+	// written before the pane can write under its conversation, through the
+	// same hook (#7216 review R2, #7217 review R1). A write that fails starts
+	// nothing and keeps the mark, so the retry writes it again. The daemon's
+	// limit-resume path, the only one that re-plans a committed swap, installs
+	// the hook.
+	if prepared != nil && i.pendingAccountSwapUnwrittenFor(prepared.account) {
+		if notify := i.relocationSettleNotifyFn(); notify == nil {
+			log.InfoLog.Printf("session %q: its re-planned account swap record is in memory only: this re-spawn has no persist hook", i.Title)
+		} else if perr := notify(i); perr != nil {
+			return markRecoverRebuilt(rebuilt, fmt.Errorf(
+				"account swap: session %q: its re-planned conversation could not be recorded durably before the spawn: %w", i.Title, perr))
+		} else {
+			i.markPendingAccountSwapWritten(prepared.account)
+		}
+	}
 	if resume {
 		restoreResult, err = ts.RestoreWithResult(workDir)
 	} else {
@@ -364,7 +476,15 @@ func (b *LocalBackend) respawnWithConversation(i *Instance, resume bool, prepare
 		}
 		return markRecoverRebuilt(rebuilt, fmt.Errorf("recover: failed to re-spawn session %q: %w", i.Title, err))
 	}
+	reattachedVerified := false
 	if restoreResult == tmux.RestoreRespawned {
+		// A blind resume's notice names only a resume that happened: a reattach
+		// to a live pane keeps its own conversation, so the plan's notice is
+		// carried to this branch rather than logged at plan time (#7609 review).
+		if refusal.notice != "" {
+			log.WarningLog.Printf("session %q: resumed its recorded conversation %s without verifying it first, because %s",
+				i.Title, i.resumableConversation().ID, refusal.notice)
+		}
 		// RuntimeProgram holds the clean base command that was actually launched,
 		// not the pane-fallback base an account swap's proof may have been
 		// declared against (that base carries af's own injected flags, and
@@ -378,12 +498,21 @@ func (b *LocalBackend) respawnWithConversation(i *Instance, resume bool, prepare
 		if prepared != nil {
 			runtimeBase = prepared.runtimeBase
 		}
-		i.setRuntimeLaunch(runtimeBase, ts)
+		i.setRuntimeLaunch(runtimeBase, ts, ts.SpawnedAt())
 		// A respawn produced a replacement process: the run-end classifier at
 		// ConfirmLive reads this verdict to interrupt a still-in-flight task
 		// run rather than let the fresh agent's first idle edge complete it
-		// (#4222).
-		i.markAgentRuntimeReplaced(true)
+		// (#4222). A respawn proves the prompted process gone: Restore took this
+		// branch only after tmux confirmed the session absent, and an account
+		// swap's fresh start only after its pane was stopped.
+		i.markAgentRespawned()
+		// The fresh pane committed after a refused resume: retire the dead id
+		// and park the pre-spawn baseline so the next deferred arm can record
+		// this runtime's rollout instead of fencing on the stale record
+		// (#6769 review).
+		if refusedID != "" && !refusal.replacement.HasID() {
+			i.RetireConversationForFreshRuntime(refusedID, preSpawnCapture)
+		}
 		// af just recreated the missing worktree AND started a fresh agent pane
 		// in it, which is the one event that makes a worktree-missing row
 		// deliverable again (#5102). Both halves matter: a pathname reappearing
@@ -402,9 +531,12 @@ func (b *LocalBackend) respawnWithConversation(i *Instance, resume bool, prepare
 		// there was no claim left to retire (legacy record, or evidence an
 		// earlier unverified reattach cleared before its recovery failed), so
 		// the verdict must not be read off whether the clear had work to do.
-		// One probe settles both so they cannot disagree about the pane.
+		// One probe settles both so they cannot disagree about the pane. The
+		// verdict also decides the post hook below: a verified pane is not a
+		// replacement, so its captures and wall claims stay bound.
 		verified, _ := i.settleReattachVerification(ts)
 		i.markAgentRuntimeReplaced(!verified)
+		reattachedVerified = verified
 	}
 	if err := b.setupTabs(i); err != nil {
 		return finishRecoverTabFailure(i.Title, rebuilt, restoreResult, ts, err)
@@ -422,7 +554,8 @@ func (b *LocalBackend) respawnWithConversation(i *Instance, resume bool, prepare
 	// the live pane rather than a parked, silent readLoop (#1682). The memoized
 	// accessor keeps this a no-op for sessions nobody ever streamed (empty broker
 	// map) and skips a remote runtime's agent-server (not a localAgentServer).
-	resetAgentBrokerCaptures(i)
+	resetAgentBrokerCaptures(i, !reattachedVerified)
+	committed = restoreResult == tmux.RestoreRespawned
 	return nil
 }
 
@@ -614,11 +747,30 @@ func (i *Instance) teardownStalePanesForRebuild(workDir string, committed bool, 
 // either path in respawnWithConversation, or nil when one can be attempted. The
 // branch rebuild needs the recorded branch; the fresh rebuild needs it gone AND
 // an exact recorded conversation to resume, and refuses otherwise. It reads git
-// refs and the recorded conversation only — no tmux, no checkout write — so it
-// can run before the stale-pane teardown that a rebuild requires (#5371).
+// refs and the recorded conversation — and does one bounded, read-only scan of
+// the recorded source's parent for af relocation residue — no tmux, no checkout
+// write — so it can run before the stale-pane teardown that a rebuild requires
+// (#5371).
+//
+// The residue scan mirrors the archive endpoint's bare-ENOENT route
+// (archiveSessionSourceAbsent, #7804/#7807): a daemon death between the
+// quarantine rename and the publish rename of a cross-device archive move
+// strands the COMPLETE worktree — including any uncommitted changes — under an
+// unguessable `.af-source-<32hex>` sibling of the (now absent) recorded path
+// with no durable relocation record naming it. The automatic lost-restore
+// rebuild would otherwise re-check out the branch at the recorded path, prune
+// git's stale registration, and leave the stranded quarantine permanently
+// unreferenced — silently discarding the user's work the archive-side
+// arbitration exists to protect. Detecting the residue here keeps the row Lost
+// and the recorded path absent, so the same archive-side refusal (which scans
+// both parents) still runs on a later archive retry and the rescue window is
+// preserved.
 func missingWorktreeRebuildRefusal(i *Instance, gw *git.GitWorktree, resume bool, program string) error {
 	if gw.IsExternalWorktree() {
 		return fmt.Errorf("af never rebuilds an external worktree")
+	}
+	if refusal := crashWindowResidueRebuildRefusal(i, gw); refusal != nil {
+		return refusal
 	}
 	branch := gw.GetBranchName()
 	if strings.TrimSpace(branch) == "" {
@@ -634,8 +786,114 @@ func missingWorktreeRebuildRefusal(i *Instance, gw *git.GitWorktree, resume bool
 	if !resume {
 		return fmt.Errorf("branch %s is gone, and a fresh rebuild is only allowed when resuming the recorded conversation", branch)
 	}
-	if _, ok := prepareExactResumeConversation(i, program); !ok {
+	if _, ok, decline := prepareExactResumeConversation(i, program); !ok {
+		if decline.reason != "" {
+			return fmt.Errorf("branch %s is gone, and a fresh rebuild resumes only the recorded conversation, which af refused: %s", branch, decline.reason)
+		}
 		return fmt.Errorf("branch %s is gone and no recorded conversation id can resume into a fresh rebuild", branch)
 	}
 	return nil
+}
+
+// freshRebuildRefusal says why a fresh rebuild, which must resume the
+// recorded conversation, cannot: the guard's refusal of the recorded id when
+// there is one, rather than claiming no id was recorded (#7209 review R5).
+func freshRebuildRefusal(decline resumeDecline) string {
+	if decline.reason != "" {
+		return "a fresh rebuild resumes only the recorded conversation, which af refused: " + decline.reason
+	}
+	return "fresh rebuild requires a recorded conversation id for the resolved agent"
+}
+
+// respawnLaunchProgram is the respawn's launch command and proof: a prepared
+// account-swap plan's frozen answer, or the resolved program with the resume
+// rewrite and system-prompt injection a first-time launch gets. It fails when
+// the launch environment's project config cannot be read (#7077).
+func respawnLaunchProgram(i *Instance, resolvedProgram, declarationBase string,
+	trustBase, resume bool, prepared *accountSwapLaunchPlan,
+) (string, sessionenv.AccountLaunchProof, resumeRefusal, error) {
+	if prepared != nil {
+		if prepared.conversation.HasID() {
+			i.SetAgentConversation(prepared.conversation)
+		}
+		return prepared.program, prepared.proof, resumeRefusal{}, nil
+	}
+	program := resolvedProgram
+	var refusal resumeRefusal
+	if resume {
+		rewritten, ok, decline := prepareExactResumeConversation(i, program)
+		switch {
+		case ok:
+			program = rewritten
+			refusal.notice = decline.notice
+		case decline.startsOnRecorded:
+			// The recorded id holds no transcript: start Claude on it (#7215).
+			program = rewritten
+			log.InfoLog.Printf("session %q: recorded claude conversation %s: %s", i.Title, i.resumableConversation().ID, decline.reason)
+		default:
+			refusal = i.exactResumeRefusal(decline)
+			if refusal.retire {
+				program, refusal.replacement = planReplacementConversation(program)
+			}
+		}
+	} else {
+		// A re-spawn is never the instance's first launch, so a fresh start must
+		// not come up on the instance id (planCreateConversation, #7211).
+		program = prepareLaunchConversation(i, program, newSessionID())
+	}
+	env, err := launchEnvFor(i, i.GetWorktreePath())
+	if err != nil {
+		return "", sessionenv.AccountLaunchProof{}, resumeRefusal{}, err
+	}
+	program = injectSystemPromptWithEnv(program, resolveSkillTarget(i, program), i.guidanceCaps(), env)
+	return program, accountLaunchProof(declarationBase, program, trustBase, nil, ""), refusal, nil
+}
+
+// resumeRefusal is why a re-spawn did not resume the session's recorded
+// conversation, for the fresh-start log line (#7101), and whether the refused
+// id is retired once the fresh spawn commits.
+type resumeRefusal struct {
+	tmux.ExactResumeRefusal
+	// retire is set for a refusal that rests on evidence about the id itself
+	// (stale, or missing where af could look), which the caller retires once
+	// the fresh spawn commits (#6769 review). A refusal that says only that af
+	// could not look (an unresolvable home, an unreadable store, a header it
+	// could not classify) keeps the record for the next look, whoever wrote
+	// it (resumeDecline.retiresRecord, #7209 review R4); a recorded row's
+	// capture follows the runtime it launched (#7101), so a kept record does
+	// not fence capture. An id the launch command merely cannot express (a
+	// recorded conversation of another agent) is reported but kept too: it may
+	// be exactly what a later handoff back resumes.
+	retire bool
+	// replacement is the conversation the fresh spawn is launched on in the
+	// refused id's place, recorded before the spawn and restored away if the
+	// spawn does not commit (stageReplacementConversation); zero when the
+	// agent's launch names none (planReplacementConversation).
+	replacement AgentConversationData
+	// notice names a blind resume the plan still launches (resumeDecline's
+	// notice): the caller logs it only once a respawn actually resumes — a
+	// reattach to a live pane resumes nothing (#7609 review).
+	notice string
+}
+
+// exactResumeRefusal turns prepareExactResumeConversation's decline into the
+// record a re-spawn logs. Its reason is empty for the cases with nothing to
+// say — nothing recorded — and for an id the command cannot express, which
+// still gets a reason so the log never claims nothing was recorded (#7120
+// review F6).
+func (i *Instance) exactResumeRefusal(decline resumeDecline) resumeRefusal {
+	conv := i.resumableConversation()
+	if !conv.HasID() {
+		return resumeRefusal{}
+	}
+	refusal := resumeRefusal{
+		ExactResumeRefusal: tmux.ExactResumeRefusal{
+			Session: i.Title, ID: conv.ID, Reason: decline.reason, Judged: decline.reason != "",
+		},
+		retire: decline.retiresRecord(conv),
+	}
+	if decline.reason == "" {
+		refusal.Reason = fmt.Sprintf("its launch command cannot resume a recorded %s conversation", conv.Agent)
+	}
+	return refusal
 }

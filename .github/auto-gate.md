@@ -512,6 +512,21 @@ Gate manually by PR number from the base repository. The `pull_request_target`
 lifecycle trigger only executes the default-branch helper; it never checks out
 or executes pull-request code.
 
+## Workflow and script changes
+
+A pull request that changes a file under `.github/workflows/` or
+`.github/scripts/`, on either side of a rename, is maintainer-merged (#7194).
+Those files define the jobs that hold write tokens, and hold the code those jobs
+load: this gate's own script among them. A merge-queue batch that changes one is
+blocked rather than certified, so the queue never lands it. `auto-merge.js` skips
+the same paths, and `.github/scripts/auto-merge-hand-merge.test.js` checks both
+lists against every `.github/` file a write-token job loads.
+
+The evaluation lists the PR's files at its current head, and the merge pins the
+head it evaluated. So before merging, the gate reads the files again, from its
+compare of the base with that exact head. It refuses if they touch those paths,
+or if the list is missing or may be truncated (300 files or more) (#7200).
+
 ## Ruleset
 
 The `master` ruleset requires the fixed `Auto Gate decision` check from the
@@ -894,17 +909,70 @@ no new issue or per-PR outage comment is opened. Run with a final `--dry-run`
 argument to inspect the proposed body without writing it.
 
 The sweep paginates PRs in updated order back to the #3932 evidence window
-(2026-09-05 UTC) on bootstrap, including open and closed PRs. Later sweeps use a
-named 24-hour recompute window: a completed episode's boundaries and outage
-evidence are frozen only when
-its recovery is older than `now - 24h`. The sweep scans from 1 ms after the
-latest frozen recovery, or from the bootstrap boundary when none is frozen, and
-re-aggregates everything after that boundary with the current classifier. This
-lets corrected classification discover earlier evidence and wholly missed
-recent episodes without re-aggregating frozen history. With no episode inside
-the window, the latest frozen recovery supplies the same scan start as before.
-Older history therefore cannot disappear and does not require rescanning all
-past PRs. An episode starts at the first observed known limit or transient
+(2026-09-05 UTC) on bootstrap, including open and closed PRs. After that it
+resumes from a checkpoint the record JSON carries in `scan` (#8138): `k`, an
+instant at or before which every event is already folded, and `at`, the episode
+still open at `k` as it stood then. The episodes that ended by `k` are final —
+their boundaries and outage evidence never change again, though they still take
+merge attribution. A complete sweep advances `k` to `now - 24h`, a named
+24-hour recompute window: everything above `k` is re-folded on every run with
+the current classifier, so corrected classification and late evidence still
+reach recent episodes, and wholly missed recent episodes are found, without
+re-aggregating settled history. History older than the window below a complete
+sweep is settled whether or not an outage ended there, so a quiet month costs
+nothing to re-scan. (Before #8138, everything after the latest frozen recovery
+was re-scanned and re-folded every run — months of PRs after a long quiet
+period — so a classifier fix reached that far back; now it reaches the
+recompute window.)
+
+Each run lists only PRs updated after `k` — a PR last updated at or before it
+holds no later event — and reads only those whose stamp in the pool no longer
+matches. The pool, `scan.events`, holds each PR updated after `k` with the
+`updated_at` it was read at and its events after `k`; a merged PR that could be
+degraded also carries its attribution inputs (`m` merged_at, `n` qualifying
+notice times), so a later fold re-places the count on its own boundaries
+without re-reading it. Events are pooled even when they land after the run's
+own clock, so an artifact that arrives mid-run reaches the next fold. The fold
+resumes from the checkpoint over the pooled and fresh events, so it sees exactly
+the stream a from-scratch fold would; a test pins that equality across random
+histories, call budgets and run timings. An ordinary day's pool is about 8,000
+characters. If it outgrows 30,000, the window narrows instead of shedding
+entries — 12, 6, 3, then 1 hour, the first that fits — because a dropped stamp
+means a re-read, and a window too large for one run's budget would then re-read
+the same PRs forever. The one-hour floor keeps `k` below the clock, so a read
+racing a just-created artifact cannot settle past an event it never saw; a pool
+still over the cap there is kept whole.
+
+One run's API cost is bounded at 500 `gh api` calls inside the scan — an hour's
+shared core quota is 5000 and the repo's other automation draws from it. The
+steady state, about 25 PRs updated a day, costs a few dozen calls an hour. A run
+that exhausts its budget writes the record marked incomplete, the same
+honest-incomplete shape #8063 gives a dead window, with the last complete
+episodes verbatim and its completed reads added to the pool, so the next hourly
+run resumes rather than restarting. Unread PRs are read oldest-created first.
+Every event on a PR is later than the PR itself, so once every PR created by
+some instant has been read, every event up to that instant is known — which
+lets a stopped run advance `k` to just below the oldest PR it left unread
+(capped at `now - 24h`, and only when its listing finished). A long backlog
+therefore drains in bounded runs with a pool that never holds more than the PRs
+straddling the checkpoint. `k` moves only over a listing that is a consistent
+snapshot. The listing pages over `sort=updated` by offset, so a PR updated while
+it runs jumps from a page not yet served to page 1 and is never seen, and `k`
+would then settle over its history for good (#8068's W6, made permanent). That
+jump serves the PR at the edge of the last page served a second time, so a
+listing that serves no PR twice is a snapshot. A run whose listing repeats a PR
+lists again, and if every attempt repeats, it reads its work, settles nothing,
+and records itself incomplete. A stopped run that settles finals its record does not
+render carries them in `scan.finals`, against `scan.kc`, the checkpoint its
+rendered episodes were folded to, and keeps each settled merged PR's inputs as a
+stub until a complete run renders the count. A classifier change
+(`SCAN_POOL_VERSION`) drops every pooled stamp and its events, so the window is
+read again, but keeps those stubs: their PRs can sit below `k`, where no listing
+returns them, and like the finals they are settled. Records written before the checkpoint
+existed are still read: the checkpoint starts 24 hours below their last complete
+observation, lowered to just before any episode still open there, which is then
+rebuilt from live reads.
+An episode starts at the first observed known limit or transient
 failure, not the preceding verdict. An unrecognised response extends an episode
 already open but does not open one by itself. The sweep reads **both**
 `/pulls/N/comments` and
@@ -930,6 +998,55 @@ verdict parsing, and the update-branch content-head proof, so the record and the
 gate cannot drift apart on what a covering verdict may name. Finding predicates
 and the hand gate's jq are unchanged.
 
+A `gh api` read that fails retries on a bounded backoff — a rate-limit
+refusal floors each retry at a minute, and honors a retry delay if one's
+text ever surfaces ("retry after 90 seconds"; only a number of seconds
+counts, never a date or a bare number). Every rate-limit give-up —
+whether the bounded retries ran out or the sleep budget did — first
+reads `gh api rate_limit` once (a free probe that spends no quota
+itself, so waiting polls nothing that is limited): a primary exhaustion
+of the pool the refused call draws from — `core` for REST routes,
+`graphql` for the force-push timeline query — publishes its own recovery
+instant, and on a scan call a reset inside the bounds is waited out
+rather than degrading the run. The hard bound is a total sleep budget of
+15 minutes, not a wall-clock deadline — and it never vetoes a sleep
+master's own schedule would take. Until the run's first reset wait, the
+fixed back-offs (2/8/30s, the secondary-limit minute) are master's own
+and charge nothing; only sleep beyond master's — a reset wait, or a
+surfaced retry delay above its floor — counts against the sum. Once the
+run has waited a reset out, every later sleep — master's own back-offs
+and the final record write's retries included — is charged, so added
+wall time stays at most master's own plus the budget. A sleep the budget
+cannot pay does not start; the run gives up there exactly as it does
+after the bounded retries run out. A healthy scan keeps master's
+ordinary retry schedule at minute 20, 30 or 40 — observed scans run that
+long — and the budget only bounds added wall time, so it does not
+promise the whole run fits inside the hourly cadence (the scan itself
+does not). One wait may also run at most
+10 minutes, each reset instant is waited at most once, and the retried
+call lands a 10-second margin plus a small jitter past the reset second
+with a fresh call's retry schedule. Before any wait, this run's
+incomplete record is first written through a call on the pool the probe
+did *not* find exhausted: a graphql-pool refusal is made durable by a
+REST `PATCH /issues/comments/{id}` on the core pool, and a core-pool
+refusal by `gh api graphql updateIssueComment` on the record's node id —
+the body riding stdin either way, since the live record can exceed the
+argv limit; a failed pre-wait write vetoes the wait and the run gives up
+as before, as does `--dry-run`, whose preview can never mutate or wait
+on the live record, and as does the absence of an existing record, which
+nothing stale can pose as. So a run cut short mid-wait — the task's
+shell may not outlive the wait — leaves the record honestly marked
+incomplete, stamped with the cut run's time and naming the reset it was
+waiting for, never the previous sweep's record posing as current. The
+final record write never takes a reset wait — it keeps master's own
+retry schedule only, charged to the same budget once the run has waited
+— and resets that do not
+fit, an already-waited reset, an unreadable probe, quota remaining (a
+secondary limit), and every non-rate-limit failure keep the original
+give-up: the incomplete record then names the reset in a `quotaResetAt`
+field and its pool in `quotaResetPool` whenever the probe could read
+them, and as "The <pool> quota resets at <ISO>." in the human text.
+
 On a degraded evaluation, Auto Gate reads this record once and writes the
 outage duration to the job summary. It labels the watch's observation time;
 between sweeps, or if the record cannot be read, it falls back to the duration
@@ -940,8 +1057,16 @@ and maintainer approval are still required exactly as before.
 The live task prompt must run the helper before its no-findings early exit.
 Until this helper lands on master, it skips that command when the file is absent.
 The watch is the only writer; do not run overlapping write sweeps. Transient
-`gh api` failures — transport errors, empty or truncated bodies, 5xx, and
-rate-limit (including secondary) 403s — retry on a bounded backoff; real 4xx
-answers are not retried. A scan that still cannot finish writes a record
-marked incomplete, carrying the last complete episodes, rather than aborting
-or posing as a clean read (#4629).
+`gh api` failures on reads and the idempotent PATCH — transport errors,
+empty or truncated bodies, 5xx, rate-limit (including secondary) 403s and
+429s, status-less GraphQL rate-limit refusals (a 200 errors payload that
+`gh` surfaces with no `HTTP nnn` suffix), the lazy-generation 422 "taking
+too long to generate", and 408 request-timeout — retry on a bounded
+backoff; every other 4xx answer is a verdict and is not retried. The one
+non-idempotent call, the record-create POST, is narrower: only a
+definitive rate-limit refusal is retried, since a 5xx (or transport
+failure) can report a committed create and replaying it would duplicate
+the record; any other POST failure exits and the next hourly run PATCHes
+the committed record if it landed, or creates one if none exists. A scan that still cannot
+finish writes a record marked incomplete, carrying the last complete
+episodes, rather than aborting or posing as a clean read (#4629).

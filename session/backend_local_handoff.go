@@ -12,7 +12,11 @@ import (
 // SwapAgent consumes the returned plan and cannot drift to a different override
 // in the destructive close/start gap.
 func (b *LocalBackend) PrepareAgentSwap(i *Instance, target string) (AgentSwapPlan, error) {
-	return prepareAgentSwapFrom(i, target, resolveProgramForAgent(i, target))
+	resolved, err := resolveProgramForAgent(i, target)
+	if err != nil {
+		return AgentSwapPlan{}, fmt.Errorf("handoff target %s: %w", target, err)
+	}
+	return prepareAgentSwapFrom(i, target, resolved)
 }
 
 // prepareAgentSwapFrom is PrepareAgentSwap for an already-resolved command: an
@@ -27,14 +31,23 @@ func prepareAgentSwapFrom(i *Instance, target, resolved string) (AgentSwapPlan, 
 	// non-scopable target unresolved and drop the ambient af skill the
 	// replacement pane should read (#4430 review round 7).
 	workDir := i.GetWorktreePath()
-	program := injectSystemPromptWithEnv(resolved, resolveSkillTargetForAccount(resolved, "", "", workDir), i.guidanceCaps(), launchEnvFor(i, workDir))
-	program, conversation := planLaunchConversation(i.ID, program)
+	env, err := launchEnvFor(i, workDir)
+	if err != nil {
+		return AgentSwapPlan{}, fmt.Errorf("handoff target %s: %w", target, err)
+	}
+	program := injectSystemPromptWithEnv(resolved, resolveSkillTargetForAccount(resolved, "", "", workDir), i.guidanceCaps(), env)
+	// A swap is never the instance's first launch. The instance id may already
+	// name a transcript: a claude → codex → claude handoff's first Claude
+	// conversation was started on it, and Claude refuses to start a new
+	// conversation on an id already in use (#7211). Mint one, as the account
+	// swap's fresh start does; SwapAgent records it before the spawn.
+	program, conversation := planLaunchConversation(newSessionID(), program)
 	if workDir == "" {
 		return AgentSwapPlan{}, fmt.Errorf("handoff target %s has no worktree path for launch preflight", target)
 	}
 	if _, err := preflight.CheckCommandAt(program, workDir); err != nil {
 		return AgentSwapPlan{}, fmt.Errorf("handoff target %s failed launch preflight: %w", target,
-			preflight.ProgramError(target, resolved, err))
+			swapPreflightCause(i.Title, workDir, target, resolved, err))
 	}
 	var capture ConversationCaptureSnapshot
 	if tmux.DetectAgentFromCommand(program) == tmux.ProgramCodex {
@@ -51,8 +64,12 @@ func prepareAgentSwapFrom(i *Instance, target, resolved string) (AgentSwapPlan, 
 			captureWorkingDir = launch.WorkingDir
 		}
 		capture = beginConversationCaptureAtCodexHomeAndWorkingDir(codexHome, captureWorkingDir)
+		if err := capture.ScopeErr(); err != nil {
+			return AgentSwapPlan{}, worktreeLookupError(i.Title, workDir, err)
+		}
 	}
 	return AgentSwapPlan{
 		target: target, baseProgram: resolved, program: program, conversation: conversation, conversationCapture: capture,
+		passthrough: env.passthrough, passthroughFrozen: true,
 	}, nil
 }

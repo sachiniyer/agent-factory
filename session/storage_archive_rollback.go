@@ -180,6 +180,10 @@ func (d InstanceData) ForStorage() InstanceData {
 	}
 	d = d.restoreMissingHandoffMissionEvidence()
 	d = d.restoreMissingAccountSwapMissionEvidence()
+	// The in-flight projector runs FIRST of the startup-state projections so
+	// its captured original is the row's real value; its restore then runs
+	// last, after the other restores have overwritten their own (#7793).
+	d = d.projectOffBoxSwapInFlightForPreviousRelease()
 	d = d.projectPendingAccountSwapForPreviousRelease()
 	d = d.projectPendingHandoffForPreviousRelease()
 	d = d.projectRebuildTeardownForPreviousRelease()
@@ -225,7 +229,6 @@ func (d InstanceData) ForStorage() InstanceData {
 		// Archived rows have already reaped their runtime, so retaining a teardown
 		// identity here would only preserve unused credentials until row deletion,
 		// except a preserved unpushed workspace (below).
-		d.RuntimeCleanupStateUnknown = false
 		d.KilledWithoutLiveRuntime = false
 		if d.keepsPreservedWorkspaceHandle() {
 			// The exception: an archive that left its workspace on the host still owes
@@ -233,10 +236,31 @@ func (d InstanceData) ForStorage() InstanceData {
 			// af made (#5867). A fresh snapshot staged the private field; a reloaded
 			// row carries only the public one.
 			if d.runtimeCleanup != nil {
+				// Republish the staged handle — either from a fresh snapshot's
+				// backend or from the failedRuntimeCleanup a fail-closed reload
+				// retained on the instance (toInstanceDataLocked stages it here).
+				// The handle drives the next restart's rebuild retry, so the
+				// unknown flag is not needed alongside it.
 				d.RuntimeCleanup = d.runtimeCleanup.clone()
+				d.RuntimeCleanupStateUnknown = false
+			} else if d.RuntimeCleanupStateUnknown {
+				// The reload could not rebuild the teardown and no handle was
+				// staged to republish. Keep the durable unknown flag so the next
+				// restart retries the fail-closed rebuild instead of laundering
+				// the rejected handle into the orphan the marker exists to
+				// prevent (#5867). Without this, the unconditional clear below
+				// would erase the flag and a subsequent kill would run the
+				// no-op-success path and delete the only record naming the
+				// preserved still-un-reaped workspace.
+			} else {
+				// A reloaded row carries only the public RuntimeCleanup (the
+				// private field is lost on JSON unmarshal). Preserve it
+				// untouched and clear the flag.
+				d.RuntimeCleanupStateUnknown = false
 			}
 		} else {
 			d.RuntimeCleanup = nil
+			d.RuntimeCleanupStateUnknown = false
 		}
 	case !d.UserKilled && !d.RuntimeCleanupStateUnknown:
 		// Cleanup credentials/identities have no reason to live in ordinary LOCAL
@@ -320,5 +344,34 @@ func (d InstanceData) ForStorage() InstanceData {
 	d.killedWithoutLiveRuntime = nil
 	d.archiveReportSource = nil
 	d.archiveReportPending = false
+	return d
+}
+
+// ForClients returns data suitable for session API payloads — the snapshot
+// index every client reconciles, the event fan-out, and the RPC row returns.
+// InstanceData doubles as the instances.json record, so it also carries the
+// daemon-side usage-limit wall machinery (banner anchor, runtime pins, the
+// retired shadow, the send tombstone): raw pane text and process identity kept
+// solely for the daemon's own stale-read/residue matching (#6972 item 5), and
+// the identity conversation capture keeps to re-verify (#7123). No
+// client renders or decides anything from those fields, so the projection
+// withholds them; the visible badge facts — LimitResetAt, LimitResetEvidence,
+// LimitAgent, LimitAccount — stay.
+func (d InstanceData) ForClients() InstanceData {
+	d.LimitBannerPrefix = ""
+	d.LimitBannerCount = 0
+	d.LimitWallRuntimePID = 0
+	d.LimitWallRuntimeStartID = 0
+	d.LimitWallRuntimeGen = 0
+	d.CaptureRuntimePID = 0
+	d.CaptureRuntimeStartID = 0
+	d.RuntimeServerSocket = ""
+	d.RuntimeServerPID = 0
+	d.RuntimeServerStartID = 0
+	d.RuntimeServerSessionID = ""
+	d.RuntimeServerPIDNS = ""
+	d.LimitPromptSent = false
+	d.AgentRuntimeGeneration = 0
+	d.LastLimitWall = nil
 	return d
 }

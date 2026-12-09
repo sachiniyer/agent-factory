@@ -32,11 +32,24 @@
 # Configuration (override via environment before sourcing / calling af_boot).
 # ----------------------------------------------------------------------------
 : "${AF_DRIVER_SESSION:=drive}"                 # tmux session the TUI runs in
+# An AF_DRIVER_COLS/ROWS set BEFORE sourcing is an explicit geometry
+# choice — an af_boot launch pin AND the model value: the live-window sync
+# below fills only what the caller left unset, so the explicit value is
+# never rewritten (#7669). Recorded before the defaults land, since a bare
+# `+x` test cannot tell "unset" from "defaulted" later.
+_AF_DRIVER_PINNED_COLS="${AF_DRIVER_COLS+x}"
+_AF_DRIVER_PINNED_ROWS="${AF_DRIVER_ROWS+x}"
 : "${AF_DRIVER_COLS:=100}"                       # launch width
 : "${AF_DRIVER_ROWS:=30}"                        # launch height
 : "${AF_DRIVER_REPO:=$HOME/sandbox/mock-repo}"   # cwd the TUI launches in
 : "${AGENT_FACTORY_HOME:=$HOME/sandbox/home}"    # sandbox AF home
 : "${AF_DRIVER_BIN:=}"                            # af path ("" → auto-resolve)
+# Seconds af_boot waits for a missing/non-executable binary before failing —
+# the container's on-boot `go build` grace, so it must cover a cold build. A
+# scenario that pins a stub AF_DRIVER_BIN lowers it so a broken path fails in
+# seconds, not the whole grace (#7671 burned all 180s on the macOS job, where
+# /bin/true does not exist).
+: "${AF_DRIVER_BIN_WAIT:=180}"
 # Environment assignments prefixed to the af launch, e.g.
 # AF_DRIVER_LAUNCH_ENV="AF_DAEMON_URL=http://127.0.0.1:8899". Empty by default,
 # so every existing scenario launches exactly the command it did before. It is a
@@ -48,6 +61,7 @@
 : "${AF_DRIVER_LAUNCH_ENV:=}"                    # env prefix for the af launch line
 : "${AF_DRIVER_TIMEOUT:=25}"                      # default wait timeout (s)
 : "${AF_DRIVER_POLL:=0.25}"                       # capture-pane poll interval
+: "${AF_DRIVER_KEY_SETTLE_POLLS:=8}"              # polls a nav key gets to show its effect
 : "${AF_DRIVER_DETACH_KEY:=C-w}"                 # tmux key that detaches attach
 : "${AF_DRIVER_STATE_DIR:=${TMPDIR:-/tmp}/af-driver}"  # cross-call scratch
 : "${AF_DRIVER_SEND_LINE_ATTEMPTS:=4}"           # af_send_line paste retries
@@ -74,6 +88,29 @@
 
 export AGENT_FACTORY_HOME
 export AGENT_FACTORY_AUTO_UPDATE
+
+# ----------------------------------------------------------------------------
+# Geometry model — the LIVE window for every dimension left unset (#7669).
+# ----------------------------------------------------------------------------
+# Each `docker exec` of a multi-phase scenario is a FRESH shell: left at the
+# launch defaults, AF_DRIVER_COLS/ROWS model a rail the TUI is not drawing —
+# _af_rail_title_avail sizes the wrong title cell, every _af_row_re pattern
+# mismatches, and helpers like af_new_instance false-time-out on a healthy
+# screen. Sync each unset dimension from the live driver window at source
+# time with the same display-message read af_resize verifies its resize
+# with, so a later shell also tracks the size an earlier shell's af_resize
+# left behind. A dimension the caller set is never touched — an explicit
+# value chooses the model AND the launch size.
+_af_live_geometry="$(tmux display-message -p -t "$AF_DRIVER_SESSION" \
+    '#{window_width}x#{window_height}' 2>/dev/null || true)"
+case "$_af_live_geometry" in
+    ''|*x*x*|*[!0-9x]*) : ;;                    # not a <int>x<int> — keep the model
+    [0-9]*x[0-9]*)
+        [ -z "$_AF_DRIVER_PINNED_COLS" ] && AF_DRIVER_COLS="${_af_live_geometry%x*}"
+        [ -z "$_AF_DRIVER_PINNED_ROWS" ] && AF_DRIVER_ROWS="${_af_live_geometry#*x}"
+        ;;
+esac
+unset _af_live_geometry _AF_DRIVER_PINNED_COLS _AF_DRIVER_PINNED_ROWS
 
 # ----------------------------------------------------------------------------
 # Low-level plumbing.
@@ -388,17 +425,149 @@ _af_menu_row() {
         END { if (row != "") print row }'
 }
 
+# _af_rail_cursor — the rail's expanded session row, as "<screen row>:▾ <first
+# word of its title>", or nothing when no session row is expanded. Reads a
+# screen on stdin. Vertical tree navigation stops only on tab rows, and the
+# session that owns the cursor's tab is the one drawn ▾, so this changes
+# exactly when a key carries the cursor onto another session. Only the rail
+# cell (left of the first pane border) is read, so pane text cannot pose as a
+# row, and the title is cut at its first word, so a status glyph repainting
+# beside it does not read as the cursor moving.
+_af_rail_cursor() {
+    awk -F"$_AF_PANE_BORDER_FS" '
+        match($1, /▾[[:space:]]+[^[:space:]]+/) { print NR ":" substr($1, RSTART, RLENGTH); exit }'
+}
+
+# _af_rail_top_selected — succeeds when the rail's FIRST session row is the
+# expanded one. Reads a screen on stdin. Rows the cursor cannot stop on (an
+# in-flight create or delete) draw no arrow, so the first ▸/▾ row is the first
+# session the cursor can stop on.
+#
+# The rail windows its rows around the cursor and says how many it hides above
+# with a `▲ N more` row (ui/sidebar_render.go). Above the first session there
+# is only the Sessions header (rebuildVisibleItems), which the window scrolls
+# away when the cursor climbs to that session, so `▲ 1 more` still shows the
+# first session. A larger count can hide a session, and the first VISIBLE row
+# then proves nothing about the top (#7197 review).
+_af_rail_top_selected() {
+    awk -F"$_AF_PANE_BORDER_FS" '
+        match($1, /▲[[:space:]]+[0-9]+/) {
+            n = substr($1, RSTART, RLENGTH); gsub(/[^0-9]/, "", n); hidden = n + 0
+        }
+        $1 ~ /(▾|▸)[[:space:]]+[^[:space:]]/ { top = $1; exit }
+        END { exit (hidden <= 1 && top ~ /▾/) ? 0 : 1 }'
+}
+
+# The instance-scoped verb the status-bar menu offers only while a session is
+# under the tree cursor (`D delete session`, or legacy `D kill`).
+_AF_INSTANCE_VERB_RE='(^|[[:space:]])D (kill|delete session)([[:space:]]|$)'
+
+# _af_select_state — what one af_select scan key can visibly change: which
+# session the rail expands (_af_rail_cursor), and whether the menu offers the
+# instance verb. The second covers the first `j` off a section header, which
+# lands on the session the header already shows ▾ for.
+_af_select_state() {
+    local screen
+    screen="$(cat)"
+    printf '%s\n' "$screen" | _af_rail_cursor
+    if printf '%s\n' "$screen" | _af_menu_row | grep -qE -- "$_AF_INSTANCE_VERB_RE"; then
+        printf 'verb\n'
+    fi
+}
+
+# _af_anchor_at_first_session — af_select's anchor: press k until the tree
+# cursor can climb no further, waiting for that on the screen rather than for
+# one fixed poll (#7197), so that no k is still queued when the scan's first
+# `j` goes out. Sets _AF_ANCHOR_BURSTS to the bursts it sent, which af_select
+# uses to size its scan.
+#
+# k goes out in bursts of 30. The anchor is done when:
+#   * the first session is the expanded one (_af_rail_top_selected). k cannot
+#     move the cursor off it, so a k still queued then is harmless. This is
+#     the ordinary case.
+#   * a whole burst changed nothing the scan can see (_af_select_state) for
+#     four times AF_DRIVER_KEY_SETTLE_POLLS. The cursor is then where k cannot
+#     climb from: a section header, a folded session or section, or the first
+#     session with in-flight rows hidden above it (#7198 review). The scan's
+#     `j` presses take it from there, as the old fixed-poll scan's did. The
+#     long quiet keeps a TUI that has not yet started on the burst from being
+#     taken for one that finished it.
+# A burst that moved the cursor and then stopped short of the top started more
+# than 30 stops down, so another burst goes out, up to 10. Each burst gets
+# AF_DRIVER_TIMEOUT.
+_af_anchor_at_first_session() {
+    local burst k screen state before last still deadline
+    _AF_ANCHOR_BURSTS=0
+    for ((burst = 0; burst < 10; burst++)); do
+        _AF_ANCHOR_BURSTS=$((burst + 1))
+        before="$(af_capture | _af_select_state)"
+        for ((k = 0; k < 30; k++)); do af_send k; done
+        deadline=$(( $(_af_now) + AF_DRIVER_TIMEOUT ))
+        last="$before" still=0
+        while :; do
+            screen="$(af_capture)"
+            printf '%s\n' "$screen" | _af_rail_top_selected && return 0
+            state="$(printf '%s\n' "$screen" | _af_select_state)"
+            if [ "$state" = "$last" ]; then
+                still=$((still + 1))
+            else
+                still=0 last="$state"
+            fi
+            if [ "$state" = "$before" ]; then
+                [ "$still" -ge $((4 * AF_DRIVER_KEY_SETTLE_POLLS)) ] && return 0
+            elif [ "$still" -ge "$AF_DRIVER_KEY_SETTLE_POLLS" ]; then
+                break
+            fi
+            if [ "$(_af_now)" -ge "$deadline" ]; then
+                break 2
+            fi
+            sleep "$AF_DRIVER_POLL"
+        done
+    done
+    _af_log "the k anchor never settled"
+    printf '%s\n' "$screen" >&2
+    return 1
+}
+
+# _af_wait_key_effect <filter> <before> — after a navigation key, wait until
+# the key shows: poll until `af_capture | <filter>` differs from <before>, the
+# same filter's output on the frame the key was sent from. Returns 1 after
+# AF_DRIVER_KEY_SETTLE_POLLS polls with no change, which is what a key with no
+# visible effect looks like (a scan already at its last stop).
+#
+# A fixed poll here is what #7197 was. When the TUI falls behind the keys, a
+# frame captured one poll after a key can predate it. A scan that reads such a
+# frame accepts a target the cursor is about to leave, with that key still on
+# its way, or sends its next key before the last one has landed, so the TUI
+# can act on both between two captures and the scan never sees the row it was
+# looking for. Waiting for the key's own effect keeps at most one key in
+# flight. The bound is a poll COUNT rather than a deadline so a stubbed
+# `sleep` returns at once.
+_af_wait_key_effect() {
+    local filter="$1" before="$2" n
+    for ((n = 0; n < AF_DRIVER_KEY_SETTLE_POLLS; n++)); do
+        sleep "$AF_DRIVER_POLL"
+        [ "$(af_capture | "$filter")" != "$before" ] && return 0
+    done
+    return 1
+}
+
 # af_focus_tree — put ring focus on the instances tree (the state whose menu
 # advertises `n new`). Checks BEFORE pressing, so it never Tabs off the tree
-# when already there. Assumes nav mode (call af_ensure_nav first).
+# when already there. Assumes nav mode (call af_ensure_nav first). Each Tab
+# moves the focus ring one region and swaps the status-bar menu, so wait for
+# that swap before judging the next frame: a frame that still shows the old
+# menu would send a second Tab, and the two together can carry focus past the
+# tree (#7197).
 af_focus_tree() {
-    local _
+    local _ menu
     for _ in $(seq 1 8); do
-        if af_capture | _af_menu_row | grep -qE -- 'n new'; then
+        menu="$(af_capture | _af_menu_row)"
+        if printf '%s\n' "$menu" | grep -qE -- 'n new'; then
             return 0
         fi
         af_send Tab
-        sleep "$AF_DRIVER_POLL"
+        _af_wait_key_effect _af_menu_row "$menu" || true
     done
     _af_fail "could not focus the tree ('n new' hint never appeared)"
 }
@@ -545,7 +714,7 @@ af_boot() {
     local bin; bin="$(_af_resolve_bin)"
 
     # Wait for the container's on-boot `go build` to finish.
-    local deadline; deadline=$(( $(_af_now) + 180 ))
+    local deadline; deadline=$(( $(_af_now) + AF_DRIVER_BIN_WAIT ))
     while [ ! -x "$bin" ]; do
         if [ "$(_af_now)" -ge "$deadline" ]; then
             _af_fail "af binary not found/executable at '$bin'"; return 1
@@ -575,13 +744,601 @@ af_boot() {
     af_focus_tree
 }
 
+# ----------------------------------------------------------------------------
+# Session-name identity on the rail (#7485).
+#
+# The rail ellipsizes a title that outgrows its cell: a row draws
+# ` ▾  a-very-long-… ●`, never the full name — so a literal-name match times
+# out on any descriptive title. The helpers therefore key on the RENDERED
+# title: the name itself while it fits, else its kept prefix + '…', derived
+# from the rail's own width math — never a hard-coded length — so an
+# af_resize keeps them correct at a different geometry.
+#
+# Two sessions can legitimately draw the SAME truncated title
+# ('a-very-long-…' on two rows). A helper that cannot tell its target's row
+# from the sibling's must fail loudly and name the collision, never pick one
+# silently.
+# ----------------------------------------------------------------------------
+
+# _af_rail_title_avail — the title cell's width in display cells at the
+# current driver geometry. ui/layout/grid.go clamps the rail itself to
+# clamp(⌊cols·25%⌋, 22, 36); sidebar.contentWidth drops the row's 2-cell
+# padding; ui/tree/render.go's Render then subtracts the 3-cell right status
+# affix, the 3-cell ' ▾ ' prefix and its separator — so the title gets the
+# rail width minus 9 cells. A wider title renders its first avail-1 cells +
+# '…' (runewidth.Truncate's tail).
+_af_rail_title_avail() {
+    local w=$(( AF_DRIVER_COLS * 25 / 100 ))
+    (( w < 22 )) && w=22
+    (( w > 36 )) && w=36
+    printf '%s' "$(( w - 9 ))"
+}
+
+# _af_draw_title <name> — print "<cell-width>\n<title bytes>" for the title
+# cell the rail draws for <name>: the name itself while its display width
+# fits _af_rail_title_avail, else the kept grapheme prefix + '…'. The model
+# replicates render.go's draw under the sandbox's non-EastAsian locale —
+# runewidth's per-cluster truncation for the ellipsis, then the layout
+# contract's x/ansi clip to the cell — over a codepoint model generated
+# from the very libraries the TUI links (go-runewidth, uax29 graphemes,
+# displaywidth; see the table comment). Returns 1 when a codepoint cannot
+# be measured reliably — invalid UTF-8, a rune whose two measures disagree
+# (ZWJ, emoji modifiers, tag letters, VS16), or an Indic linker whose
+# conjunct clustering needs the full InCB tables — so callers refuse
+# loudly, naming the name, rather than guess a rendering.
+_af_draw_title() {
+    local name="$1" avail
+    avail="$(_af_rail_title_avail)"
+    printf '%s\n' "$name" | LC_ALL=C awk -v avail="$avail" '# _af_cell_draw — replicates the TUI rail title draw under the sandbox
+# non-EastAsian locale:
+#   1. runewidth.Truncate-style: while the total runewidth would exceed
+#      avail-1, drop trailing GRAPHEME CLUSTERS and append "…" (U+2026).
+#   2. the layout contracts x/ansi clip of " ▾  "+rt to avail+4 cells,
+#      as xansi.Truncate actually computes it — the StringWidth fast
+#      path, else a byte walk where printable ASCII is a one-cell unit
+#      and each non-ASCII byte opens a fresh FirstGraphemeCluster priced
+#      at its lead rune; padding then re-prices the drawn bytes by whole
+#      clusters, which is why a leading mark rides the separator cell
+#      and a mark clipped mid-cluster rejoins its base on screen.
+# Prints one line "<cells> <title>" — the cells the drawn title bytes
+# occupy in the title region and the bytes (empty when the name draws
+# only padding).
+# Exit 1 with the offending char on stderr when the input is not valid UTF-8
+# or contains a codepoint the two measures are known to score differently
+# (ZWJ, VS16, emoji modifiers, tag chars) or an InCB=Linker virama whose
+# conjunct segmentation we cannot model without the full InCB tables.
+BEGIN {
+	for (i = 0; i < 256; i++) ORD[sprintf("%c", i)] = i
+	# Codepoint range tables (decimal lo-hi[-class]), generated from the
+	# measure stack the rail itself links: mattn/go-runewidth v0.0.23 for
+	# the ellipsis truncation, clipperhouse/displaywidth v0.11.0 (via
+	# charmbracelet/x/ansi v0.11.7) for the contract cell width, and
+	# clipperhouse/uax29 v2.7.0 for grapheme clustering.
+	TW = 	"0-31-0 127-159-0 173-173-0 768-879-0 1155-1161-0 1425-1469-2 1471-1471-2 1473-1474-2 1476-1477-2 1479-1479-2 " \
+		"1536-1541-2 1552-1562-2 1564-1564-2 1611-1631-2 1648-1648-2 1750-1757-2 1759-1764-2 1767-1768-2 1770-1773-2 " \
+		"1807-1807-0 1809-1809-2 1840-1866-2 1958-1968-2 2027-2035-0 2045-2045-2 2070-2073-2 2075-2083-2 2085-2087-2 " \
+		"2089-2093-2 2137-2139-2 2192-2193-2 2200-2207-2 2250-2306-2 2362-2362-2 2364-2364-2 2369-2376-2 2381-2381-2 " \
+		"2385-2391-2 2402-2403-2 2433-2433-2 2492-2492-2 2497-2500-2 2509-2509-2 2530-2531-2 2558-2558-2 2561-2562-2 " \
+		"2620-2620-2 2625-2626-2 2631-2632-2 2635-2637-2 2641-2641-2 2672-2673-2 2677-2677-2 2689-2690-2 2748-2748-2 " \
+		"2753-2757-2 2759-2760-2 2765-2765-2 2786-2787-2 2810-2815-2 2817-2817-2 2876-2876-2 2879-2879-2 2881-2884-2 " \
+		"2893-2893-2 2901-2902-2 2914-2915-2 2946-2946-2 3008-3008-2 3021-3021-2 3072-3072-0 3076-3076-0 3132-3132-2 " \
+		"3134-3136-2 3142-3144-2 3146-3149-2 3157-3158-2 3170-3171-2 3201-3201-2 3260-3260-2 3263-3263-2 3270-3270-2 " \
+		"3276-3277-2 3298-3299-2 3315-3315-1 3328-3329-0 3387-3388-2 3393-3396-2 3405-3405-2 3426-3427-2 3457-3457-2 " \
+		"3530-3530-2 3538-3540-2 3542-3542-2 3633-3633-2 3636-3642-2 3655-3662-2 3761-3761-2 3764-3772-2 3784-3790-2 " \
+		"3864-3865-2 3893-3893-2 3895-3895-2 3897-3897-2 3953-3966-2 3968-3972-2 3974-3975-2 3981-3991-2 3993-4028-2 " \
+		"4038-4038-2 4141-4144-2 4146-4151-2 4153-4154-2 4157-4158-2 4184-4185-2 4190-4192-2 4209-4212-2 4226-4226-2 " \
+		"4229-4230-2 4237-4237-2 4253-4253-2 4352-4447-5 4957-4959-0 5906-5908-2 5938-5939-2 5970-5971-2 6002-6003-2 " \
+		"6068-6069-2 6071-6077-2 6086-6086-2 6089-6099-2 6109-6109-2 6155-6159-0 6277-6278-2 6313-6313-2 6432-6434-2 " \
+		"6439-6440-2 6450-6450-2 6457-6459-2 6679-6680-2 6683-6683-2 6742-6742-2 6744-6750-2 6752-6752-2 6754-6754-2 " \
+		"6757-6764-2 6771-6780-2 6783-6783-0 6832-6862-0 6863-6877-1 6880-6891-1 6912-6915-2 6964-6964-2 6966-6970-2 " \
+		"6972-6972-2 6978-6978-2 7019-7027-0 7040-7041-2 7074-7077-2 7080-7081-2 7083-7085-2 7142-7142-2 7144-7145-2 " \
+		"7149-7149-2 7151-7153-2 7212-7219-2 7222-7223-2 7376-7378-2 7380-7392-2 7394-7400-2 7405-7405-2 7412-7412-2 " \
+		"7416-7417-2 7616-7679-0 8203-8207-0 8232-8238-0 8288-8292-2 8294-8297-2 8298-8303-0 8400-8432-0 8986-8987-5 " \
+		"9001-9002-5 9193-9196-5 9200-9200-5 9203-9203-5 9725-9726-5 9748-9749-5 9776-9783-5 9800-9811-5 9855-9855-5 " \
+		"9866-9871-5 9875-9875-5 9889-9889-5 9898-9899-5 9917-9918-5 9924-9925-5 9934-9934-5 9940-9940-5 9962-9962-5 " \
+		"9970-9971-5 9973-9973-5 9978-9978-5 9981-9981-5 9989-9989-5 9994-9995-5 10024-10024-5 10060-10060-5 " \
+		"10062-10062-5 10067-10069-5 10071-10071-5 10133-10135-5 10160-10160-5 10175-10175-5 11035-11036-5 " \
+		"11088-11088-5 11093-11093-5 11503-11505-0 11647-11647-2 11744-11775-0 11904-11929-5 11931-12019-5 " \
+		"12032-12245-5 12272-12329-5 12330-12333-4 12334-12350-5 12353-12438-5 12441-12442-0 12443-12543-5 " \
+		"12549-12591-5 12593-12686-5 12688-12773-5 12783-12830-5 12832-12871-5 12880-42124-5 42128-42182-5 " \
+		"42607-42610-0 42612-42621-0 42654-42655-0 42736-42737-0 43010-43010-2 43014-43014-2 43019-43019-2 " \
+		"43045-43046-2 43052-43052-2 43204-43205-2 43232-43249-0 43263-43263-2 43302-43309-2 43335-43345-2 " \
+		"43360-43388-5 43392-43394-2 43443-43443-2 43446-43449-2 43452-43453-2 43493-43493-2 43561-43566-2 " \
+		"43569-43570-2 43573-43574-2 43587-43587-2 43596-43596-2 43644-43644-2 43696-43696-2 43698-43700-2 " \
+		"43703-43704-2 43710-43711-2 43713-43713-2 43756-43757-2 43766-43766-2 44005-44005-2 44008-44008-2 " \
+		"44013-44013-2 44032-55203-5 63744-64255-5 64286-64286-2 65024-65039-0 65040-65049-5 65056-65071-0 " \
+		"65072-65106-5 65108-65126-5 65128-65131-5 65279-65279-0 65281-65376-5 65504-65510-5 65529-65531-0 " \
+		"65534-65535-0 66045-66045-0 66272-66272-2 66422-66426-0 68097-68099-2 68101-68102-2 68108-68111-2 " \
+		"68152-68154-2 68159-68159-2 68325-68326-2 68900-68903-2 69291-69292-0 69373-69375-2 69446-69456-0 " \
+		"69506-69509-0 69633-69633-2 69688-69702-2 69744-69744-2 69747-69748-2 69759-69761-2 69811-69814-2 " \
+		"69817-69818-2 69821-69821-2 69826-69826-2 69837-69837-2 69888-69890-2 69927-69931-2 69933-69940-2 " \
+		"70003-70003-2 70016-70017-2 70070-70078-2 70089-70092-2 70095-70095-2 70191-70193-2 70196-70196-2 " \
+		"70198-70199-2 70206-70206-2 70209-70209-2 70367-70367-2 70371-70378-2 70400-70401-0 70459-70460-0 " \
+		"70464-70464-2 70502-70508-0 70512-70516-0 70712-70719-2 70722-70724-2 70726-70726-2 70750-70750-2 " \
+		"70835-70840-2 70842-70842-2 70847-70848-2 70850-70851-2 71090-71093-2 71100-71101-2 71103-71104-2 " \
+		"71132-71133-2 71219-71226-2 71229-71229-2 71231-71232-2 71339-71339-2 71341-71341-2 71344-71349-2 " \
+		"71351-71351-2 71453-71455-2 71458-71461-2 71463-71467-2 71727-71735-2 71737-71738-2 71995-71996-2 " \
+		"71998-71998-2 72003-72003-2 72148-72151-2 72154-72155-2 72160-72160-2 72193-72202-2 72243-72248-2 " \
+		"72251-72254-2 72263-72263-2 72273-72278-2 72281-72283-2 72330-72342-2 72344-72345-2 72752-72758-2 " \
+		"72760-72765-2 72767-72767-2 72850-72871-2 72874-72880-2 72882-72883-2 72885-72886-2 73009-73014-2 " \
+		"73018-73018-2 73020-73021-2 73023-73029-2 73031-73031-2 73104-73105-2 73109-73109-2 73111-73111-2 " \
+		"73459-73460-2 73472-73473-2 73526-73530-2 73536-73536-2 73538-73538-2 78896-78912-2 78919-78933-2 " \
+		"92912-92916-0 92976-92982-2 94031-94031-2 94095-94098-2 94176-94179-5 94180-94180-4 94192-94198-5 " \
+		"94208-101589-5 101631-101662-5 101760-101874-5 110576-110579-5 110581-110587-5 110589-110590-5 " \
+		"110592-110882-5 110898-110898-5 110928-110930-5 110933-110933-5 110948-110951-5 110960-111355-5 " \
+		"113821-113822-2 113824-113827-2 118528-118573-0 118576-118598-0 119141-119142-1 119143-119145-0 " \
+		"119149-119154-1 119155-119162-2 119163-119170-0 119173-119179-0 119210-119213-0 119362-119364-0 " \
+		"119552-119638-5 119648-119670-5 121344-121398-2 121403-121452-2 121461-121461-2 121476-121476-2 " \
+		"121499-121503-2 121505-121519-2 122880-122886-0 122888-122904-0 122907-122913-0 122915-122916-0 " \
+		"122918-122922-0 123023-123023-0 123184-123190-2 123566-123566-2 123628-123631-2 124140-124143-2 " \
+		"125136-125142-0 125252-125258-2 126980-126980-5 127183-127183-5 127374-127374-5 127377-127386-5 " \
+		"127462-127487-3 127488-127490-5 127504-127547-5 127552-127560-5 127568-127569-5 127584-127589-5 " \
+		"127744-127776-5 127789-127797-5 127799-127868-5 127870-127891-5 127904-127946-5 127951-127955-5 " \
+		"127968-127984-5 127988-127988-5 127992-128062-5 128064-128064-5 128066-128252-5 128255-128317-5 " \
+		"128331-128334-5 128336-128359-5 128378-128378-5 128405-128406-5 128420-128420-5 128507-128591-5 " \
+		"128640-128709-5 128716-128716-5 128720-128722-5 128725-128728-5 128732-128735-5 128747-128748-5 " \
+		"128756-128764-5 128992-129003-5 129008-129008-5 129292-129338-5 129340-129349-5 129351-129535-5 " \
+		"129648-129660-5 129664-129674-5 129678-129734-5 129736-129736-5 129741-129756-5 129759-129770-5 " \
+		"129775-129784-5 131072-196605-5 196608-262141-5 917505-917505-2 917536-917631-2 917760-917999-0 "
+	TJ = 	"768-879 1155-1161 1425-1469 1471-1471 1473-1474 1476-1477 1479-1479 1552-1562 1611-1631 1648-1648 1750-1756 " \
+		"1759-1764 1767-1768 1770-1773 1809-1809 1840-1866 1958-1968 2027-2035 2045-2045 2070-2073 2075-2083 2085-2087 " \
+		"2089-2093 2137-2139 2199-2207 2250-2273 2275-2307 2362-2364 2366-2383 2385-2391 2402-2403 2433-2435 2492-2492 " \
+		"2494-2500 2503-2504 2507-2509 2519-2519 2530-2531 2558-2558 2561-2563 2620-2620 2622-2626 2631-2632 2635-2637 " \
+		"2641-2641 2672-2673 2677-2677 2689-2691 2748-2748 2750-2757 2759-2761 2763-2765 2786-2787 2810-2815 2817-2819 " \
+		"2876-2876 2878-2884 2887-2888 2891-2893 2901-2903 2914-2915 2946-2946 3006-3010 3014-3016 3018-3021 3031-3031 " \
+		"3072-3076 3132-3132 3134-3140 3142-3144 3146-3149 3157-3158 3170-3171 3201-3203 3260-3260 3262-3268 3270-3272 " \
+		"3274-3277 3285-3286 3298-3299 3315-3315 3328-3331 3387-3388 3390-3396 3398-3400 3402-3405 3415-3415 3426-3427 " \
+		"3457-3459 3530-3530 3535-3540 3542-3542 3544-3551 3570-3571 3633-3633 3635-3642 3655-3662 3761-3761 3763-3772 " \
+		"3784-3790 3864-3865 3893-3893 3895-3895 3897-3897 3902-3903 3953-3972 3974-3975 3981-3991 3993-4028 4038-4038 " \
+		"4141-4151 4153-4158 4182-4185 4190-4192 4209-4212 4226-4226 4228-4230 4237-4237 4253-4253 4957-4959 5906-5909 " \
+		"5938-5940 5970-5971 6002-6003 6068-6099 6109-6109 6155-6157 6159-6159 6277-6278 6313-6313 6432-6443 6448-6459 " \
+		"6679-6683 6741-6750 6752-6752 6754-6754 6757-6780 6783-6783 6832-6877 6880-6891 6912-6916 6964-6980 7019-7027 " \
+		"7040-7042 7073-7085 7142-7155 7204-7223 7376-7378 7380-7400 7405-7405 7412-7412 7415-7417 7616-7679 8204-8205 " \
+		"8400-8432 11503-11505 11647-11647 11744-11775 12330-12335 12441-12442 42607-42610 42612-42621 42654-42655 " \
+		"42736-42737 43010-43010 43014-43014 43019-43019 43043-43047 43052-43052 43136-43137 43188-43205 43232-43249 " \
+		"43263-43263 43302-43309 43335-43347 43392-43395 43443-43456 43493-43493 43561-43574 43587-43587 43596-43597 " \
+		"43644-43644 43696-43696 43698-43700 43703-43704 43710-43711 43713-43713 43755-43759 43765-43766 44003-44010 " \
+		"44012-44013 64286-64286 65024-65039 65056-65071 65438-65439 66045-66045 66272-66272 66422-66426 68097-68099 " \
+		"68101-68102 68108-68111 68152-68154 68159-68159 68325-68326 68900-68903 68969-68973 69291-69292 69370-69375 " \
+		"69446-69456 69506-69509 69632-69634 69688-69702 69744-69744 69747-69748 69759-69762 69808-69818 69826-69826 " \
+		"69888-69890 69927-69940 69957-69958 70003-70003 70016-70018 70067-70080 70089-70092 70094-70095 70188-70199 " \
+		"70206-70206 70209-70209 70367-70378 70400-70403 70459-70460 70462-70468 70471-70472 70475-70477 70487-70487 " \
+		"70498-70499 70502-70508 70512-70516 70584-70592 70594-70594 70597-70597 70599-70602 70604-70608 70610-70610 " \
+		"70625-70626 70709-70726 70750-70750 70832-70851 71087-71093 71096-71104 71132-71133 71216-71232 71339-71351 " \
+		"71453-71455 71458-71467 71724-71738 71984-71989 71991-71992 71995-71998 72000-72000 72002-72003 72145-72151 " \
+		"72154-72160 72164-72164 72193-72202 72243-72249 72251-72254 72263-72263 72273-72283 72330-72345 72544-72551 " \
+		"72751-72758 72760-72767 72850-72871 72873-72886 73009-73014 73018-73018 73020-73021 73023-73029 73031-73031 " \
+		"73098-73102 73104-73105 73107-73111 73459-73462 73472-73473 73475-73475 73524-73530 73534-73538 73562-73562 " \
+		"78912-78912 78919-78933 90398-90415 92912-92916 92976-92982 94031-94031 94033-94087 94095-94098 94180-94180 " \
+		"94192-94193 113821-113822 118528-118573 118576-118598 119141-119145 119149-119154 119163-119170 119173-119179 " \
+		"119210-119213 119362-119364 121344-121398 121403-121452 121461-121461 121476-121476 121499-121503 " \
+		"121505-121519 122880-122886 122888-122904 122907-122913 122915-122916 122918-122922 123023-123023 " \
+		"123184-123190 123566-123566 123628-123631 124140-124143 124398-124399 124643-124643 124646-124646 " \
+		"124654-124655 124661-124661 125136-125142 125252-125258 127995-127999 917536-917631 917760-917999 "
+	TP = 	"1536-1541 1757-1757 1807-1807 2192-2193 2274-2274 3406-3406 69821-69821 69837-69837 70082-70083 70609-70609 " \
+		"71999-71999 72001-72001 72324-72329 73030-73030 73474-73474 "
+	TL = 	"2381-2381 2509-2509 2765-2765 2893-2893 3149-3149 3405-3405 4153-4153 6098-6098 6752-6752 6980-6980 7083-7083 " \
+		"43456-43456 43766-43766 68159-68159 69939-69939 70608-70608 71998-71998 72263-72263 72345-72345 73538-73538 "
+	TG = 	"0-31 127-159 173-173 1564-1564 6158-6158 8203-8203 8206-8207 8232-8238 8288-8303 65279-65279 65520-65531 " \
+		"78896-78911 113824-113827 119155-119162 917504-917535 917632-917759 918000-921599 "
+	TPL = 	"4352-4447 43360-43388 "
+	TPV = 	"4448-4519 55216-55238 93539-93539 93543-93546 "
+	TPT = 	"4520-4607 55243-55291 "
+	TCX = 	"4352-4447 43360-43388 "
+	TCV = 	"4448-4519 55216-55238 93539-93539 93543-93546 "
+	TCT = 	"4520-4607 55243-55291 "
+	nW = tabw(TW, WLO, WHI, WCL)
+	nJB = tab(TJ, JBLO, JBHI)
+	nPP = tab(TP, PLO, PHI)
+	nLK = tab(TL, LKLO, LKHI)
+	nGB = tab(TG, GBLO, GBHI)
+	nPL = tab(TPL, PLLO, PLHI)
+	nPV = tab(TPV, PVLO, PVHI)
+	nPT = tab(TPT, PTLO, PTHI)
+	nCX = tab(TCX, CXLO, CXHI)
+	nCV = tab(TCV, CVLO, CVHI)
+	nCT = tab(TCT, CTLO, CTHI)
+	# class -> (rww, xaw)
+	split("0 0 1 1 2 2", RWV, " ")
+	split("0 1 0 2 0 2", XAV, " ")
+}
+function tab(str, lo, hi,   n, i, j, a, b) {
+	n = split(str, a, " ")
+	j = 0
+	for (i = 1; i <= n; i++) {
+		if (a[i] == "") continue
+		split(a[i], b, "-")
+		j++
+		lo[j] = b[1] + 0
+		hi[j] = b[2] + 0
+	}
+	return j
+}
+function tabw(str, lo, hi, cl,   n, i, j, a, b) {
+	n = split(str, a, " ")
+	j = 0
+	for (i = 1; i <= n; i++) {
+		if (a[i] == "") continue
+		split(a[i], b, "-")
+		j++
+		lo[j] = b[1] + 0
+		hi[j] = b[2] + 0
+		cl[j] = b[3] + 0
+	}
+	return j
+}
+function inr(cp, lo, hi, n,   a, b, m) {
+	a = 1; b = n
+	while (a <= b) {
+		m = int((a + b) / 2)
+		if (cp < lo[m]) b = m - 1
+		else if (cp > hi[m]) a = m + 1
+		else return m
+	}
+	return 0
+}
+function widths(cp,   m) {
+	m = inr(cp, WLO, WHI, nW)
+	RWv = (m ? RWV[WCL[m] + 1] : 1)
+	XAv = (m ? XAV[WCL[m] + 1] : 1)
+}
+function jamocp(cp,   d) {
+	# AC00..D7A3 syllables join only after L, like L/LV/LVT jamo (GB6).
+	if (cp >= 44032 && cp <= 55203) return 1
+	if (inr(cp, CXLO, CXHI, nCX)) return 1
+	if (inr(cp, CVLO, CVHI, nCV)) return 2
+	if (inr(cp, CTLO, CTHI, nCT)) return 3
+	return 0
+}
+function jamoprev(cp,   d) {
+	if (cp >= 44032 && cp <= 55203) {
+		d = (cp - 44032) % 28
+		return (d == 0 ? 2 : 3)                     # LV : LVT
+	}
+	if (inr(cp, PLLO, PLHI, nPL)) return 1          # L
+	if (inr(cp, PVLO, PVHI, nPV)) return 2          # V|LV
+	if (inr(cp, PTLO, PTHI, nPT)) return 3          # T|LVT
+	return 0
+}
+function refuse(cp) {
+	# measure-disagreement chars (RW vs x/ansi score these differently) and
+	# InCB=Linker viramas (conjunct segmentation we cannot model).
+	if (cp == 8205 || cp == 65039 || (cp >= 127995 && cp <= 127999) || (cp >= 917536 && cp <= 917631)) return 1
+	return inr(cp, LKLO, LKHI, nLK)
+}
+{
+	n = split($0, ch, "")
+	nc = 0; i = 1
+	while (i <= n) {
+		b = ORD[ch[i]]
+		if (b < 128) { len = 1; cp = b }
+		else if (b >= 194 && b <= 223) {
+			len = 2
+			if (i + 1 > n) bad()
+			c1 = ORD[ch[i + 1]]
+			if (c1 < 128 || c1 > 191) bad()
+			cp = (b - 192) * 64 + c1 - 128
+		} else if (b >= 224 && b <= 239) {
+			len = 3
+			if (i + 2 > n) bad()
+			c1 = ORD[ch[i + 1]]; c2 = ORD[ch[i + 2]]
+			lo1 = (b == 224 ? 160 : 128)
+			hi1 = (b == 237 ? 159 : 191)
+			if (c1 < lo1 || c1 > hi1 || c2 < 128 || c2 > 191) bad()
+			cp = (b - 224) * 4096 + (c1 - 128) * 64 + c2 - 128
+		} else if (b >= 240 && b <= 244) {
+			len = 4
+			if (i + 3 > n) bad()
+			c1 = ORD[ch[i + 1]]; c2 = ORD[ch[i + 2]]; c3 = ORD[ch[i + 3]]
+			lo1 = (b == 240 ? 144 : 128)
+			hi1 = (b == 244 ? 143 : 191)
+			if (c1 < lo1 || c1 > hi1 || c2 < 128 || c2 > 191 || c3 < 128 || c3 > 191) bad()
+			cp = (b - 240) * 262144 + (c1 - 128) * 4096 + (c2 - 128) * 64 + c3 - 128
+		} else bad()
+		if (refuse(cp)) die(cp)
+		nc++
+		CP[nc] = cp
+		OFF[nc] = i
+		i += len
+	}
+	ENDOFF = i - 1
+
+	# Grapheme clustering + per-cluster (rww, xaw) widths.
+	ncl = 0; open = 0; force = 0; rirun = 0; pj = 0; pend = 0; headnz = 0
+	for (i = 1; i <= nc; i++) {
+		cp = CP[i]
+		widths(cp)
+		if (inr(cp, GBLO, GBHI, nGB)) {
+			if (open) { open = 0 }
+			ncl++
+			CS[ncl] = OFF[i]; CE[ncl] = OFF[i] - 1 + clen(i)
+			CSI[ncl] = i
+			CW[ncl] = RWv; CX[ncl] = XAv
+			force = 1; rirun = 0; pj = 0; pend = 0
+			continue
+		}
+		j = jamocp(cp)
+		join = 0
+		if (!force) {
+			if (pend) join = 1
+			else if (inr(cp, JBLO, JBHI, nJB)) join = 1
+			else if (cp >= 127462 && cp <= 127487 && prevri && rirun % 2 == 1) join = 1
+			else if (j == 1 && pj == 1) join = 1                        # X after L
+			else if (j == 2 && (pj == 1 || pj == 2)) join = 1           # V after L|VLV
+			else if (j == 3 && (pj == 2 || pj == 3)) join = 1           # T after VLV|TLVT
+		}
+		if (open && join) {
+			if (RWv > 0 && !headnz) { CW[ncl] += RWv; headnz = 1 }
+		} else {
+			ncl++; open = 1; headnz = 0
+			CS[ncl] = OFF[i]
+			CSI[ncl] = i
+			CW[ncl] = 0; CX[ncl] = XAv
+			if (RWv > 0) { CW[ncl] = RWv; headnz = 1 }
+		}
+		CE[ncl] = OFF[i] - 1 + clen(i)
+		force = 0
+		rirun = (cp >= 127462 && cp <= 127487) ? rirun + 1 : 0
+		prevri = (cp >= 127462 && cp <= 127487)
+		pj = jamoprev(cp)
+		pend = inr(cp, PLO, PHI, nPP)
+	}
+
+	# rt: runewidth truncation to avail with "…" tail.
+	rwtot = 0
+	for (i = 1; i <= ncl; i++) rwtot += CW[i]
+	nk = ncl; ell = 0
+	if (rwtot > avail) {
+		sum = 0; nk = 0
+		for (i = 1; i <= ncl; i++) {
+			if (sum + CW[i] > avail - 1) break
+			sum += CW[i]; nk = i
+		}
+		ell = 1
+	}
+	rtend = (nk == ncl ? nc : CSI[nk + 1] - 1)
+	# A trailing "…" after a Prepend glues into that cluster (GB9b) — free;
+	# otherwise it is a one-cell unit of its own.
+	ellw = (ell ? (rtend >= 1 && inr(CP[rtend], PLO, PHI, nPP) ? 0 : 1) : 0)
+
+	# tc = " ▾  " + rt, clipped to avail+4 cells by the layout contract.
+	# StringWidth prices each whole grapheme cluster at the lead rune
+	# property; when rt opens with a mark that joins the separator space
+	# (GB9/9a), the mark rides inside that cell and the title region sees
+	# one cluster fewer than rt carries.
+	csum = ellw
+	for (i = 1; i <= nk; i++) csum += CX[i]
+	swtc = 4 + csum - (rtend >= 1 && inr(CP[1], JBLO, JBHI, nJB) ? CX[1] : 0)
+
+	if (swtc <= avail + 4) {
+		# The StringWidth fast path — titleContent draws untouched.
+		lastkept = rtend; ellkept = ell
+	} else {
+		# xansi.Truncate walks bytes: printable ASCII is a one-cell
+		# unit; each non-ASCII byte opens a fresh FirstGraphemeCluster of
+		# the suffix priced at its lead rune — so a mark after an ASCII
+		# byte is its own unit even though it renders in the same cell.
+		# The first unit past the edge ends the draw; nothing is skipped.
+		cur = 4; lastkept = 0; ellkept = 0
+		for (c = 1; c <= nk; c++) {
+			s = CSI[c]; e = (c == nk ? rtend : CSI[c + 1] - 1)
+			if (CP[s] < 128) {
+				if (cur + (CP[s] < 32 || CP[s] == 127 ? 0 : 1) > avail + 4) break
+				cur += (CP[s] < 32 || CP[s] == 127 ? 0 : 1); lastkept = s
+				if (e > s) {
+					widths(CP[s + 1])
+					if (cur + XAv > avail + 4) break
+					cur += XAv; lastkept = e
+				}
+			} else {
+				if (cur + CX[c] > avail + 4) break
+				cur += CX[c]; lastkept = e
+			}
+		}
+		if (c > nk && cur + ellw <= avail + 4) { cur += ellw; ellkept = 1 }
+	}
+	# The padding the rail draws prices StringWidth of the drawn bytes —
+	# a trailing ASCII lead rejoins its cut marks on screen, so the kept
+	# prefix counts whole clusters by their lead rune property, the
+	# separator-joined first mark excepted as above.
+	ksum = (ellkept ? ellw : 0)
+	for (i = 1; i <= nk && CSI[i] <= lastkept; i++) ksum += CX[i]
+	xw = ksum - (lastkept >= 1 && inr(CP[1], JBLO, JBHI, nJB) ? CX[1] : 0)
+	out = (lastkept >= 1 ? substr($0, 1, OFF[lastkept] + clen(lastkept) - 1) : "")
+	if (ellkept) out = out "\342\200\246"
+	# One line, "<width> <title>": the space separator survives the
+	# trailing-newline strip of $( ) where a second line would not — a
+	# zero-cell title (a name that draws only padding) reads as "" not "0".
+	printf "%d %s\n", xw, out
+}
+function clen(i) { return (i == nc ? ENDOFF + 1 : OFF[i + 1]) - OFF[i] }
+function bad() { print "invalid utf-8" > "/dev/stderr"; exit 1 }
+function die(cp) { printf "cannot measure U+%04X\n", cp > "/dev/stderr"; exit 1 }'
+}
+
+# _af_render_title <name> — only the drawn title bytes (for messages and
+# collision checks). Returns 1 exactly when _af_draw_title does.
+_af_render_title() {
+    local out
+    out="$(_af_draw_title "$1")" || return 1
+    printf '%s\n' "${out#* }"
+}
+
+# _af_title_cell <name> — the complete title cell as bytes: the drawn title
+# plus its padding out to avail. 'foo ' and 'foo' print the same cell — the
+# trailing space is padding — and cell equality is what the eye sees.
+_af_title_cell() {
+    local out xw t
+    out="$(_af_draw_title "$1")" || return 1
+    xw="${out%% *}"
+    t="${out#* }"
+    printf '%s%*s\n' "$t" "$(( $(_af_rail_title_avail) - xw ))" ""
+}
+
+# _af_row_re <name> <arrow-ere> [icon-ere] — an ERE matching a rail row
+# whose COMPLETE title cell is what the rail draws for <name>: the row's
+# leading space, the ' <arrow> ' prefix and separator, the title's literal
+# bytes, exactly the padding cells the rail draws out to the cell
+# boundary, then the status affix — a space, the two-cell status glyph,
+# its trailing space. tmux capture strips trailing whitespace, so a row
+# whose tail is all padding and a blank status (or whose affix ends the
+# line) loses those cells entirely: the pattern therefore also accepts
+# the title's bytes ending the line, and folds the title's own trailing
+# spaces into the padding count — 'foo ' and 'foo' are the same cell. A
+# name that is only a whitespace-delimited PREFIX of a visible title —
+# 'foo' beside 'foo bar' — still cannot match: the cells ' bar'
+# occupies are neither padding, the affix, nor end-of-line. <icon-ere>
+# defaults to every status glyph the rail draws (● ○ ◌ ▧ ◆ ! or a blank
+# cell). Returns 1 when <name>'s rendering cannot be derived — refuse,
+# don't guess.
+_af_row_re() {
+    local name="$1" arrow="$2" icon="${3:-●|○|◌|▧|◆|!| }" out xw t tws pad
+    out="$(_af_draw_title "$name")" || return 1
+    xw="${out%% *}"
+    t="${out#* }"
+    # Only ' ' folds into padding — it is the only char the rail pads with
+    # and the only ws tmux capture strips; a locale-aware class could eat
+    # a trailing NBSP the draw actually emits.
+    tws="${t##*[^ ]}"
+    t="${t%"$tws"}"
+    pad=$(( $(_af_rail_title_avail) - xw + ${#tws} ))
+    # The bare-EOL alternative exists only when <icon-ere> admits the
+    # blank status a stripped tail implies — a row capture trims to just
+    # ' ▾  foo' iff its affix was all whitespace. af_new_instance's '●'
+    # wait must not be satisfied by that row: it is still loading.
+    if [[ "$icon" == *" "* ]]; then
+        printf '[[:space:]](%s)[[:space:]]+(%s)( {%d} (%s)([[:space:]]|$)|[[:space:]]*$)' \
+            "$arrow" "$(_af_regex_escape "$t")" "$pad" "$icon"
+    else
+        printf '[[:space:]](%s)[[:space:]]+(%s) {%d} (%s)([[:space:]]|$)' \
+            "$arrow" "$(_af_regex_escape "$t")" "$pad" "$icon"
+    fi
+}
+
+# _af_common_prefix_chars <a> <b> — the length in characters of the leading
+# run the two strings share.
+_af_common_prefix_chars() {
+    printf '%s\n%s\n' "$1" "$2" | LC_ALL=C awk '
+        function splitchars(s, out,   i, n, ch, k) {
+            n = split(s, ch, "")
+            for (i = 1; i <= n; i++) {
+                if (ch[i] ~ /[\200-\277]/) { out[k] = out[k] ch[i] }
+                else { k++; out[k] = ch[i] }
+            }
+            return k
+        }
+        NR == 1 { na = splitchars($0, A); next }
+        { nb = splitchars($0, B)
+          for (i = 1; i <= na && i <= nb; i++) { if (A[i] != B[i]) break }
+          print i - 1; exit }'
+}
+
+# _af_titles_collide <a> <b> — could the rail draw the SAME complete title
+# cell for <a> and <b>? Exact when both renderings derive: equal cells
+# collide, anything else does not. When one side cannot be measured
+# the answer stays conservative without guessing a rendering: a derived
+# non-truncated cell can only come from the identical name, so it never
+# collides with a different one; a derived 'P…' cell collides with any
+# name carrying the literal prefix P; two underivable names collide on
+# any shared leading character.
+_af_titles_collide() {
+    local a="$1" b="$2" ra rb ta tb ca cb
+    ra="$(_af_draw_title "$a" 2>/dev/null)" || ra=""
+    rb="$(_af_draw_title "$b" 2>/dev/null)" || rb=""
+    ta="${ra#* }"
+    tb="${rb#* }"
+    if [ -n "$ra" ] && [ -n "$rb" ]; then
+        ca="$(_af_title_cell "$a")"
+        cb="$(_af_title_cell "$b")"
+        [ "$ca" = "$cb" ]
+        return
+    fi
+    if [ -n "$ra" ]; then
+        case "$ta" in
+            *…) [ "$b" != "${ta%…}" ] && [ "${b#"${ta%…}"}" != "$b" ] ;;
+            *)  return 1 ;;
+        esac
+        return
+    fi
+    if [ -n "$rb" ]; then
+        case "$tb" in
+            *…) [ "$a" != "${tb%…}" ] && [ "${a#"${tb%…}"}" != "$a" ] ;;
+            *)  return 1 ;;
+        esac
+        return
+    fi
+    [ "$(_af_common_prefix_chars "$a" "$b")" -gt 0 ]
+}
+
+# _af_session_titles — every session title in the driver repo's project, one
+# per line. Non-zero when the store cannot be read (no af binary, repo, or jq)
+# so the caller can fall back to what the screen shows. Authoritative for
+# ambiguity when it answers: a collider scrolled off the rail is still a
+# collider.
+_af_session_titles() {
+    local bin out
+    command -v jq >/dev/null 2>&1 || return 1
+    bin="$(_af_resolve_bin)"
+    [ -n "$bin" ] && [ -d "$AF_DRIVER_REPO" ] || return 1
+    out="$(cd "$AF_DRIVER_REPO" 2>/dev/null \
+        && timeout 15 "$bin" sessions list --json 2>/dev/null)" || return 1
+    printf '%s' "$out" | jq -re \
+        'if type == "array" then .[] elif (.data | type) == "array" then .data[] else empty end | .title // empty'
+}
+
+# _af_unique_rendering <helper> <name> <max-rows> — the ambiguity guard: a
+# helper must never resolve <name> to one of several rows drawing the same
+# title cell. <max-rows> is how many rail rows may legitimately draw it —
+# 0 before a create (<name>'s own row is not up yet), 1 elsewhere (the
+# target's own row). The session list names the colliders when it answers;
+# the rows on screen decide when it cannot. A <name> whose title cell
+# cannot be derived is refused outright — the helpers could not tell its
+# row from any other anyway.
+_af_unique_rendering() {
+    local helper="$1" name="$2" maxrows="$3" rendered row_re titles t colliders="" n
+    # _af_draw_title's stderr — "cannot measure U+XXXX" — is left visible so
+    # the refusal names the offending codepoint, not just the name.
+    if ! rendered="$(_af_render_title "$name")"; then
+        _af_fail "$helper: '$name' contains a character the driver cannot measure in display cells; refusing to match its rail row rather than guess"
+        return 1
+    fi
+    row_re="$(_af_row_re "$name" '▾|▸')" || {
+        _af_fail "$helper: cannot derive the rail's title cell for '$name'"
+        return 1
+    }
+    if titles="$(_af_session_titles)"; then
+        while IFS= read -r t; do
+            [ -n "$t" ] && [ "$t" != "$name" ] || continue
+            _af_titles_collide "$name" "$t" && colliders="${colliders:+$colliders, }'$t'"
+        done <<< "$titles"
+        if [ -n "$colliders" ]; then
+            _af_fail "$helper: '$name' is ambiguous on the rail: it renders as '${rendered}' and so does session(s) $colliders; rename for a unique leading prefix"
+            return 1
+        fi
+    fi
+    n="$(af_capture | grep -cE -- "$row_re" || true)"
+    n="${n//[^0-9]/}"
+    if [ "${n:-0}" -gt "$maxrows" ]; then
+        _af_fail "$helper: '$name' is ambiguous on the rail: $n session rows draw '${rendered}'; rename for a unique leading prefix"
+        return 1
+    fi
+    return 0
+}
+
 # af_new_instance <name> — create an instance and wait until it is ready
 # (its row shows the ● ready dot). Cheap-instance config makes `bash` the
 # program, so ready arrives in seconds.
 af_new_instance() {
-    local name="$1" name_re
+    local name="$1" row_re
     [ -n "$name" ] || { _af_fail "af_new_instance: name required"; return 1; }
-    name_re="$(_af_regex_escape "$name")"
+    row_re="$(_af_row_re "$name" '▾|▸' '●')" || {
+        _af_fail "af_new_instance: cannot derive the rail's title cell for '$name'"
+        return 1
+    }
+    # Refuse to add a row the rail cannot tell apart from a sibling's, and
+    # re-check after the wait so a collider created meanwhile cannot slip the
+    # ready match onto the wrong row.
+    _af_unique_rendering af_new_instance "$name" 0 || return 1
     af_ensure_nav
     af_focus_tree || return 1
     af_send n
@@ -589,7 +1346,8 @@ af_new_instance() {
     af_wait_gone '[Ss]ession [Nn]ame:' 1 'old name prompt label' || return 1
     af_send_literal "$name"
     af_send Enter
-    af_wait_for "${name_re}.*●" "$AF_DRIVER_TIMEOUT" "instance '${name}' ready" || return 1
+    af_wait_for "$row_re" "$AF_DRIVER_TIMEOUT" "instance '${name}' ready" || return 1
+    _af_unique_rendering af_new_instance "$name" 1 || return 1
 }
 
 # af_select <name> — put the tree cursor on one of <name>'s TAB rows (so it is
@@ -610,9 +1368,15 @@ af_new_instance() {
 # GetSelectedInstance()), so requiring it forces `j` past the header/title rows
 # until the cursor truly lands on an actionable tab row.
 af_select() {
-    local name="$1" i screen menu name_re
+    local name="$1" i screen menu row_re
     [ -n "$name" ] || { _af_fail "af_select: name required"; return 1; }
-    name_re="$(_af_regex_escape "$name")"
+    row_re="$(_af_row_re "$name" '▾')" || {
+        _af_fail "af_select: cannot derive the rail's title cell for '$name'"
+        return 1
+    }
+    # A row the rail cannot tell apart from a sibling's must not be scanned
+    # to: an identical ▾ on either of two sessions is silently the wrong pick.
+    _af_unique_rendering af_select "$name" 1 || return 1
     af_ensure_nav
     af_focus_tree || return 1
     # Check the current actionable selection BEFORE sending navigation. Re-selecting
@@ -624,21 +1388,38 @@ af_select() {
     # never evaluated: a row that only became actionable on that last step was
     # missed and af_select reported a false selection failure (#1759). Check the
     # current position (i=-1), then the anchor (i=0, no `j`), then after each
-    # of the 40 downward steps, with a settle poll between the `j` and the
-    # capture so the post-`j` frame is the one we inspect.
-    for i in $(seq -1 40); do
+    # of the 40 downward steps.
+    #
+    # Neither the anchor nor a `j` is judged one fixed poll after it is sent
+    # (#7197). A TUI working through 30 queued k presses can still be drawing
+    # the old row when the first `j` goes out, and then act on the rest of the
+    # k presses and that `j` between two captures: the scan never sees the
+    # first session, which is the cursor's stop after the anchor, and reports a
+    # false selection failure. Or a stale frame shows the target with a `j`
+    # still on its way, af_select returns, and that `j` moves the cursor off
+    # the target. So wait for the anchor to land (_af_anchor_at_first_session),
+    # then for each `j` to show (_af_select_state; _af_wait_key_effect explains
+    # the bound).
+    #
+    # The scan used to cover 40 stops below an anchor 30 stops above the
+    # cursor, so it reached 10 stops past where the cursor started. The anchor
+    # now climbs all the way to the first session, in as many bursts of 30 as
+    # that takes, so the scan grows by 30 stops a burst to keep that reach.
+    local limit=40
+    for ((i = -1; i <= limit; i++)); do
         if [ "$i" -eq 0 ]; then
-            local anchor
-            for ((anchor = 0; anchor < 30; anchor++)); do af_send k; done
-            sleep "$AF_DRIVER_POLL"
+            _af_anchor_at_first_session || return 1
+            limit=$((10 + 30 * _AF_ANCHOR_BURSTS))
         elif [ "$i" -gt 0 ]; then
+            local before
+            before="$(printf '%s\n' "$screen" | _af_select_state)"
             af_send j
-            sleep "$AF_DRIVER_POLL"
+            _af_wait_key_effect _af_select_state "$before" || true
         fi
         screen="$(af_capture)"
-        printf '%s\n' "$screen" | grep -qE -- "▾[[:space:]]+${name_re}([[:space:]]|\$)" || continue
+        printf '%s\n' "$screen" | grep -qE -- "$row_re" || continue
         menu="$(printf '%s\n' "$screen" | _af_menu_row)"
-        if printf '%s\n' "$menu" | grep -qE -- '(^|[[:space:]])D (kill|delete session)([[:space:]]|$)'; then
+        if printf '%s\n' "$menu" | grep -qE -- "$_AF_INSTANCE_VERB_RE"; then
             return 0
         fi
         # The target is display-selected (▾) but the footer is the pane menu, not
@@ -652,7 +1433,7 @@ af_select() {
         # never the pane menu.
         if printf '%s\n' "$menu" | grep -qE -- 'hide pane'; then
             af_focus_tree || return 1
-            if af_capture | grep -qE -- "▾[[:space:]]+${name_re}([[:space:]]|\$)"; then
+            if af_capture | grep -qE -- "$row_re"; then
                 return 0
             fi
         fi
@@ -822,13 +1603,32 @@ af_send_line() {
 
 # af_attach — attach the selected instance full-screen (`o`). Precondition: an
 # instance is selected. Records the attach-client baseline so af_detach can
-# prove the client was reaped. Syncs on the TUI chrome vanishing.
+# prove the client was reaped. Syncs on the TUI chrome vanishing — AND on the
+# nav status bar vanishing with it (#6750 lesson: absence of one marker is not
+# a state). 'Agent Factory' is only the rail's title chip, clipped entirely at
+# a narrow rail, so its absence alone cannot vouch for the attach; only the
+# raw attach proxy owns the WHOLE terminal, status bar and all — a modal that
+# covered the chrome would still leave the status bar behind, and nothing else
+# erases it.
 af_attach() {
     af_ensure_nav
     af_focus_tree || return 1
     _af_client_count > "$AF_DRIVER_STATE_DIR/attach_baseline"
     af_send o
     af_wait_gone 'Agent Factory' "$AF_DRIVER_TIMEOUT" 'full-screen attach' || return 1
+    local deadline screen menu
+    deadline=$(( $(_af_now) + AF_DRIVER_TIMEOUT ))
+    while :; do
+        screen="$(af_capture)"
+        menu="$(printf '%s\n' "$screen" | _af_menu_row)"
+        [ -z "$menu" ] && break
+        if [ "$(_af_now)" -ge "$deadline" ]; then
+            _af_log 'attach: chrome is gone but the nav status bar never left — not a real attach'
+            printf '%s\n' "$screen" >&2
+            return 1
+        fi
+        sleep "$AF_DRIVER_POLL"
+    done
     # Attach intentionally discards terminal probe bytes for ~50ms; let that
     # window pass so an immediate scripted af_detach is not swallowed.
     sleep "$AF_DRIVER_POLL"
@@ -949,11 +1749,19 @@ _af_tab_count() {
 
 # _AF_TASKS_RUN_HINT remains the edit-mode assertion marker. It is deliberately
 # not the open/close anchor: the default list footer hides secondary actions
-# behind `?`, and an empty list has no run action at all (#3995). A focused text
-# field only names the verbs as the destination of the tab steps (#5538), so the
-# editor that opens on Name reads "tab → r run now · …", and below 41 cells that
-# path compacts to "tab → r/x/D ·" — still the run affordance, so both count.
-: "${_AF_TASKS_RUN_HINT:=(^|[^[:alnum:]])(r run( now)? ·|r/x/D ·)}"
+# behind `?`, and an empty list has no run action at all (#3995). The editor
+# opens on Name, a text field, and a text field's footer lists no verb at all
+# (#6400): r would type into it. The run action shows from the first selector
+# stop, the Trigger row one Tab on, as "r run now ·" or, below 42 cells,
+# "r run ·".
+: "${_AF_TASKS_RUN_HINT:=(^|[^[:alnum:]])r run( now)? ·}"
+
+# _AF_TASKS_TEXT_STOP_HINT is the editor's footer while a text field has focus:
+# "type to edit · tab next · esc list", which compacts to "tab next · esc list"
+# below 34 cells. Waiting on it proves the editor is up on a text stop before a
+# step refutes the run hint there, so the refute cannot pass on a frame that
+# has not painted yet.
+: "${_AF_TASKS_TEXT_STOP_HINT:=(^|[^[:alnum:]])tab next · esc list}"
 
 # _AF_TASKS_LIST_TITLE is only the list/edit discriminator used by the self-test
 # before revealing secondary list actions. It is NOT the open/close anchor: the
@@ -977,14 +1785,16 @@ _af_tab_count() {
 # task_pane_edit.go; unlike the title, the footer survives the 80x10 form scroll.
 #
 # The edit form's action row is contextual and width-tiered (#5538), so no verb
-# fragment anchors it any more: at a text stop the verbs compact to
-# "tab → r/x/D · esc list" below 41 cells and to "esc list" alone below 22, and
-# neither tier says "x toggle". What every tier at every focus stop keeps is
-# esc's destination, `esc list` — the label the product pins at all nine stops
+# fragment anchors it any more: a text stop lists no verb (#6400), only
+# "type to edit · tab next · esc list", compacting to "tab next · esc list" and
+# then to "esc list" alone, and no tier says "x toggle". What every tier at
+# every focus stop keeps is esc's destination, `esc list`, the label the
+# product pins at all nine stops
 # (TestTaskPaneEditActionFooterFollowsFocus) and one no other built-in dialog
 # prints (they say esc back, esc cancel or esc close), so it anchors the edit
 # form. The one row without it, a selector stop's narrowest
-# "r run · x toggle · D del · esc", still carries `x toggle`.
+# "r run · [✓] x toggle · D del · esc", still carries `x toggle` (the glyph is
+# the task's enabled state, #7135, and leads the verb so this fragment holds).
 : "${_AF_TASKS_FOOTER:=(n new ·|[?] actions ·|x toggle ·|tab(/shift[+]tab)? fields ·).*esc.*│|(^|[^[:alnum:]])esc list.*│}"
 
 # _AF_TASKS_FRAME_TOP/BOTTOM are the rounded borders shared by every task
@@ -1103,6 +1913,17 @@ _af_task_dialog_open() {
     _af_tasks_overlay_visible <<<"$screen" || _af_tasks_list_visible <<<"$screen"
 }
 
+# _af_dialog_frame_present — a COMPLETE rounded modal frame holds the screen:
+# one ╭─…─╮ top edge, its matching ╰─…─╯ bottom edge at the same column and
+# width, and text between them. Dialogs are the only rounded chrome
+# (radius-dialog=1; panes and controls stay square), so this is
+# content-independent "some modal is up" — the positive form of
+# af_assert_no_overlay's second clause and the only close evidence a footer
+# fragment can never fake (#6750).
+_af_dialog_frame_present() {
+    _af_tasks_dialog_has '[[:alnum:]]'
+}
+
 # af_assert_no_overlay [label] — fail, printing the screen, when ANY rounded
 # modal frame holds the view at the CURRENT size (#6017). Every step that is
 # about to send a global key (C, ",", m, n, …) calls this first, so an overlay
@@ -1113,7 +1934,7 @@ _af_task_dialog_open() {
 af_assert_no_overlay() {
     local label="${1:-before a global key}" screen
     screen="$(af_capture)"
-    if _af_task_dialog_open <<<"$screen" || _af_tasks_dialog_has '[[:alnum:]]' <<<"$screen"; then
+    if _af_task_dialog_open <<<"$screen" || _af_dialog_frame_present <<<"$screen"; then
         _af_log "an overlay holds focus ${label} (${AF_DRIVER_COLS:-?}x${AF_DRIVER_ROWS:-?}):"
         printf '%s\n' "$screen" >&2
         _af_fail "an overlay holds focus ${label} — a global key would be swallowed by it"
@@ -1121,20 +1942,71 @@ af_assert_no_overlay() {
     fi
 }
 
-# _af_wait_for_tasks_overlay_state <0|1> [timeout_s] [label] — wait for the
-# dialog-specific frame/footer pair to disappear or appear.
-_af_wait_for_tasks_overlay_state() {
-    local expected="$1" timeout="${2:-$AF_DRIVER_TIMEOUT}" label="${3:-tasks overlay}" screen visible
+# _af_wait_for_screen_state <predicate> <0|1> <timeout_s> <label> — poll the
+# capture until <predicate> (a function that reads a screen on stdin and
+# answers "the surface is up") reports <expected>.
+_af_wait_for_screen_state() {
+    local predicate="$1" expected="$2" timeout="$3" label="$4" screen visible
     local deadline; deadline=$(( $(_af_now) + timeout ))
     while :; do
         screen="$(af_capture)"
         visible=0
-        _af_task_dialog_open <<<"$screen" && visible=1
+        "$predicate" <<<"$screen" && visible=1
         if [ "$visible" -eq "$expected" ]; then
             return 0
         fi
         if [ "$(_af_now)" -ge "$deadline" ]; then
             _af_log "TIMEOUT ${timeout}s waiting for: $label"
+            printf '%s\n' "$screen" >&2
+            return 1
+        fi
+        sleep "$AF_DRIVER_POLL"
+    done
+}
+
+# _af_wait_for_tasks_overlay_state <0|1> [timeout_s] [label] — wait for the
+# dialog-specific frame/footer pair to disappear or appear.
+_af_wait_for_tasks_overlay_state() {
+    _af_wait_for_screen_state _af_task_dialog_open "$@" || return 1
+}
+
+# _af_dismiss_overlays <predicate> <label> [budget_s] [max_sends] — Escape away
+# a modal surface until <predicate> (reads a screen on stdin, answers "the
+# surface is still up") reports it gone — and require the gone state on TWO
+# consecutive captures so a torn mid-repaint frame cannot pass for closed.
+#
+# This is the #6750 close contract: "closed" is POSITIVE evidence that the
+# surface's frame is off the screen, never the absence of one footer fragment
+# and never a frame captured before its key took effect. The frame check is
+# symmetric for the same reason: a capture can predate the last send's
+# repaint, so a surface must persist on two CONSECUTIVE sightings before an
+# Escape is (re)sent — otherwise one send would fire on the stale frame and
+# land AFTER the close, on whatever surface replaced it. Each landing Escape
+# closes exactly one level — a sub-mode's Escape abandons to the dialog's
+# list, a list-level Escape closes it — so the loop sends while the surface
+# stays up, retrying a send that never landed. On budget or send-cap
+# exhaustion it dumps the screen and returns 1.
+_af_dismiss_overlays() {
+    local predicate="$1" label="$2" budget="${3:-12}" max_sends="${4:-6}"
+    local screen sends=0 clean=0 up=0 deadline
+    deadline=$(( $(_af_now) + budget ))
+    while :; do
+        screen="$(af_capture)"
+        if "$predicate" <<<"$screen"; then
+            clean=0
+            up=$((up + 1))
+            if [ "$up" -gt 1 ] && [ "$sends" -lt "$max_sends" ]; then
+                af_send Escape
+                sends=$((sends + 1))
+                up=0
+            fi
+        else
+            up=0
+            clean=$((clean + 1))
+            [ "$clean" -ge 2 ] && return 0
+        fi
+        if [ "$(_af_now)" -ge "$deadline" ]; then
+            _af_log "TIMEOUT ${budget}s dismissing ${label} (${sends} Escape(s) sent; the surface is still up)"
             printf '%s\n' "$screen" >&2
             return 1
         fi
@@ -1150,62 +2022,68 @@ af_open_tasks() {
     _af_wait_for_tasks_overlay_state 1 "$AF_DRIVER_TIMEOUT" 'tasks overlay' || return 1
 }
 
-# af_close_tasks — dismiss the tasks overlay (Escape). When the overlay opened
-# in edit mode the first Escape drops back to the titled list, so a second
-# Escape closes it; both cases sync on the framed footer going away.
+# _af_tasks_surface_up — the task surface still holds focus: the task dialog
+# itself OR any modal frame on top of it — `D` raises the shared deletion
+# confirmation, whose `n/esc cancel` footer none of the task markers
+# recognize. Without the frame clause an af_close_tasks during a pending
+# delete returned "closed" while a dialog one `y` away from deleting a task
+# still held the screen.
+_af_tasks_surface_up() {
+    local screen; screen="$(cat)"
+    _af_task_dialog_open <<<"$screen" || _af_dialog_frame_present <<<"$screen"
+}
+
+# af_close_tasks — dismiss the tasks overlay (Escape). The overlay is
+# two-level — in edit mode the first Escape drops back to the titled list, so
+# a second Escape closes it; a pending deletion confirmation takes a cancel
+# Escape back to the list first — and the dismiss loop syncs on the surface
+# being gone, retrying an Escape that never landed.
 af_close_tasks() {
-    local deadline screen
-    af_send Escape
-    deadline=$(( $(_af_now) + 4 ))
-    while :; do
-        screen="$(af_capture)"
-        if ! _af_task_dialog_open <<<"$screen"; then
-            return 0
-        fi
-        [ "$(_af_now)" -ge "$deadline" ] && break
-        sleep "$AF_DRIVER_POLL"
-    done
-    af_send Escape
-    _af_wait_for_tasks_overlay_state 0 8 'tasks overlay closed' || return 1
+    _af_dismiss_overlays _af_tasks_surface_up 'tasks overlay' 12 4 || return 1
 }
 
 # The config editor's own marker. Anchored on the hint row rather than a key
 # name so it cannot match arbitrary pane text (the #1757 lesson): "esc close" is
 # the editor's last footer fragment, and the leading separator keeps it from
-# matching a session whose output happens to contain the words.
+# matching a session whose output happens to contain the words. It identifies
+# the editor ONLY at its list level — a value field edit and the pane's other
+# sub-modes each print their own footer — and it is meaningless outside the
+# editor's rounded frame, so helpers never match it bare (#6750).
 : "${_AF_CONFIG_HINT:=(^|[^[:alnum:]])esc close}"
 
+# _af_config_list_visible — the config editor's `esc close` footer INSIDE its
+# complete rounded frame: "open at the dismissable list level" as positive
+# evidence rather than a bare fragment anywhere on screen (#6750 — a foreign
+# dialog's footer or copied pane text could carry the same words).
+_af_config_list_visible() {
+    _af_tasks_dialog_has "$_AF_CONFIG_HINT"
+}
+
 # af_open_config — open the global config editor overlay (","). Syncs on the
-# editor's footer hint rather than sleeping.
+# editor's list footer inside its frame rather than sleeping.
 af_open_config() {
     af_ensure_nav
     af_send ','
-    af_wait_for "$_AF_CONFIG_HINT" "$AF_DRIVER_TIMEOUT" 'config editor' || return 1
+    _af_wait_for_screen_state _af_config_list_visible 1 "$AF_DRIVER_TIMEOUT" 'config editor' || return 1
 }
 
-# af_close_config — dismiss the config editor (Escape). When a value field is
-# open the first Escape only abandons the edit (the editor stays up, still
-# showing its hints), so a second Escape closes it — the same two-level escape
-# af_close_tasks handles.
+# af_close_config — dismiss the config editor (Escape). "Closed" means the
+# editor's rounded FRAME is off the screen, verified on two consecutive
+# captures — never merely that `esc close` is absent (#6750). The footer is
+# the wrong marker for this: a value field's footer is `↵ save · esc cancel`,
+# so the capture taken right after the send — before the Escape took effect —
+# already lacked `esc close`, and the old helper returned "closed" while a live
+# field still held the screen. Every later "global" key then typed into it —
+# the issue's `> emacs,,,,`. The editor is two-level like the tasks overlay —
+# a sub-mode Escape abandons to the list, a list-level Escape closes — so the
+# shared dismiss loop drives it.
 af_close_config() {
-    local deadline screen
-    af_send Escape
-    deadline=$(( $(_af_now) + 4 ))
-    while :; do
-        screen="$(af_capture)"
-        if ! printf '%s\n' "$screen" | grep -qE -- "$_AF_CONFIG_HINT"; then
-            return 0
-        fi
-        [ "$(_af_now)" -ge "$deadline" ] && break
-        sleep "$AF_DRIVER_POLL"
-    done
-    af_send Escape
-    af_wait_gone "$_AF_CONFIG_HINT" 8 'config editor closed' || return 1
+    _af_dismiss_overlays _af_dialog_frame_present 'config editor' 12 6 || return 1
 }
 
 # af_add_task <name> — seed a minimal valid cron task through the overlay's
-# create form, so a later af_open_tasks lands on the EDIT-mode overlay whose
-# narrow footer shows `r run` (the #1757 flow). Opens the tasks overlay (list
+# create form, so a later af_open_tasks lands on the EDIT-mode overlay, whose
+# footer shows `r run` one Tab past Name (the #1757 flow). Opens the tasks overlay (list
 # mode when empty), fills name + cron expression + prompt (the path field
 # pre-fills with the launch repo, a valid git repo), submits, and waits for the
 # new task's row to appear. Leaves the overlay open in list mode.
@@ -1239,9 +2117,13 @@ af_click() {
 
 # af_click_instance <name> — find <name>'s row on screen and click it.
 af_click_instance() {
-    local name="$1" line name_re
-    name_re="$(_af_regex_escape "$name")"
-    line="$(af_capture | grep -nE "[▾▸][[:space:]]+${name_re}([[:space:]]|\$)" | head -1 | cut -d: -f1)"
+    local name="$1" line row_re
+    row_re="$(_af_row_re "$name" '▾|▸')" || {
+        _af_fail "af_click_instance: cannot derive the rail's title cell for '$name'"
+        return 1
+    }
+    _af_unique_rendering af_click_instance "$name" 1 || return 1
+    line="$(af_capture | grep -nE "$row_re" | head -1 | cut -d: -f1)"
     [ -n "$line" ] || { _af_fail "instance '$name' not visible to click"; return 1; }
     af_click 14 "$line"
 }
@@ -1267,11 +2149,15 @@ af_set_config() {
     printf '%s\n' "$1" > "$AGENT_FACTORY_HOME/config.toml"
 }
 
-# af_quit — quit the TUI back to a shell prompt. Dismisses any overlay and
-# interactive mode first, then syncs on the on-quit log line.
+# af_quit — quit the TUI back to a shell prompt. Dismisses interactive mode,
+# status-bar forms (the naming form draws no rounded frame — the first Escape
+# below cancels it) and any overlay FOR REAL first — one Escape may only
+# abandon an overlay's sub-mode, leaving `q` to type into a live field instead
+# of quitting (#6750) — then syncs on the on-quit log line.
 af_quit() {
     af_ensure_nav
     af_send Escape
+    _af_dismiss_overlays _af_dialog_frame_present 'pre-quit overlay' 4 4 || true
     af_send q
     af_wait_for 'wrote logs to|\$ *$' 10 'shell prompt after quit' || return 1
 }
@@ -1325,9 +2211,15 @@ af_refute_screen() {
 # (its row carries the ▾ arrow). This is the two-line answer to the #1156
 # failure: af_select + af_expect_selected.
 af_expect_selected() {
-    local name="$1" name_re
-    name_re="$(_af_regex_escape "$name")"
-    af_assert_screen "▾[[:space:]]+${name_re}([[:space:]]|\$)" \
+    local name="$1" row_re
+    row_re="$(_af_row_re "$name" '▾')" || {
+        _af_fail "af_expect_selected: cannot derive the rail's title cell for '$name'"
+        return 1
+    }
+    # A ▾ match the rail cannot attribute to <name> over a same-rendered
+    # sibling must not pass silently.
+    _af_unique_rendering af_expect_selected "$name" 1 || return 1
+    af_assert_screen "$row_re" \
         "instance '${name}' selected"
 }
 

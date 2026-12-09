@@ -56,6 +56,33 @@ type claudeFolderTrustPane struct {
 	// it, so the parser is exercised against bordered rows and not just the
 	// bare lines the issue's poller printed.
 	boxed bool
+	// styled renders the question and the SELECTED row with per-word SGR
+	// styling and leaves every other option plain. That is the shape the
+	// measured 2.1.322 dialog has (testdata/claude_2_1_322_mcp_server_dialog.ansi
+	// styles its header and its ❯ row word by word, and nothing else), so the
+	// style follows the cursor: the frame right after af's own Down moves the
+	// spans onto the row af is about to confirm. The spans break the
+	// byte-contiguity of multi-word phrases, so this exercises the gate and the
+	// parser against them. The model itself is synthetic.
+	styled bool
+	// width, when non-zero, renders the dialog in the synthetic 2.1.322-styled
+	// layout at that pane width instead (renderSyntheticClaudeFolderTrust),
+	// wrapping its rows the way Claude Code's renderer does in a narrow pane.
+	width int
+	// height, with width, fits that layout into a pane this many rows tall
+	// (syntheticPane): a dialog taller than the pane scrolls its top off.
+	height int
+	// link wraps one word of the question and one of the affirmative label in
+	// an OSC 8 hyperlink terminated by this sequence (ST or BEL), in the width
+	// layout only.
+	link string
+	// footerBelowFrame, with boxed, closes the box above the footer and paints
+	// the footer under it, indented three: the layout of the repo's legacy
+	// fixtures, whose dialog component sets marginLeft 3 on its footer.
+	footerBelowFrame bool
+	// footer replaces the footer row's text: Claude Code's footer element shows
+	// "Press Ctrl-C again to exit" for a moment after one Ctrl-C (#7275 review).
+	footer string
 	// staleFrames makes the N captures that FOLLOW a movement key return the
 	// pre-movement frame, modelling the terminal repaint race between
 	// `send-keys` returning and the redraw actually landing.
@@ -70,6 +97,12 @@ type claudeFolderTrustPane struct {
 	// them — Claude Code does exactly this in the instant after it paints the
 	// dialog, before it is reading input.
 	deaf int
+	// prefix is painted above the dialog, modelling earlier agent output a
+	// live modal can appear beneath — the composition the routing bug is about:
+	// a quoted "Yes, I trust this folder" above a live dialog. It is blank-row
+	// separated from the dialog so the trailing-region readers see only the
+	// dialog, the way a real pane that scrolled past its first output does.
+	prefix string
 }
 
 func (p *claudeFolderTrustPane) freeze(frozen bool) {
@@ -82,7 +115,20 @@ func (p *claudeFolderTrustPane) freeze(frozen bool) {
 }
 
 func (p *claudeFolderTrustPane) render() string {
+	if p.width > 0 {
+		frame := renderSyntheticClaudeFolderTrust(p.width, p.options, p.selected, p.link)
+		if p.height > 0 {
+			frame = syntheticPane(frame, p.height)
+		}
+		if p.prefix != "" {
+			return p.prefix + frame.text
+		}
+		return frame.text
+	}
 	var b strings.Builder
+	if p.prefix != "" {
+		b.WriteString(p.prefix)
+	}
 	write := func(line string) {
 		if p.boxed {
 			fmt.Fprintf(&b, "│ %-48s │\n", line)
@@ -94,24 +140,69 @@ func (p *claudeFolderTrustPane) render() string {
 		b.WriteString("╭" + strings.Repeat("─", 50) + "╮\n")
 	}
 	write("Quick safety check:")
-	write("Is this a project you created or one you trust?")
+	question := "Is this a project you created or one you trust?"
+	if p.styled {
+		question = styleWordsPerWord(question)
+	}
+	write(question)
 	write("")
 	for idx, option := range p.options {
-		row := "  "
-		if idx == p.selected {
-			row = "❯ "
-		}
+		cursor, ordinal := "  ", ""
 		if p.ordinals {
-			row += fmt.Sprintf("%d. ", idx+1)
+			ordinal = fmt.Sprintf("%d. ", idx+1)
 		}
-		write(row + option)
+		if idx != p.selected {
+			write(cursor + ordinal + option)
+			continue
+		}
+		cursor = "❯ "
+		if p.styled {
+			// The measured selected row: the glyph and every word in their
+			// own foreground span, as testdata/claude_2_1_322_mcp_server_dialog.ansi
+			// paints "❯ Continue without using this MCP server".
+			write(styleSelectedPerWord(strings.TrimSpace(cursor + ordinal + option)))
+			continue
+		}
+		write(cursor + ordinal + option)
 	}
 	write("")
-	write("Enter to confirm · Esc to cancel")
+	footer := "Enter to confirm · Esc to cancel"
+	if p.footer != "" {
+		footer = p.footer
+	}
+	if p.boxed && p.footerBelowFrame {
+		b.WriteString("╰" + strings.Repeat("─", 50) + "╯\n")
+		b.WriteString("   " + footer + "\n")
+		return b.String()
+	}
+	write(footer)
 	if p.boxed {
 		b.WriteString("╰" + strings.Repeat("─", 50) + "╯\n")
 	}
 	return b.String()
+}
+
+// styleWordsPerWord wraps each space-separated word of s in its own SGR span,
+// the per-word styling Claude Code applies to some dialog rows. The escapes
+// break the byte-contiguity of any multi-word phrase, so a raw
+// strings.Contains on the styled text never matches — exactly the input the
+// gate's two raw clauses failed on before the ANSI-stripping fix.
+func styleWordsPerWord(s string) string {
+	parts := strings.Split(s, " ")
+	for i, w := range parts {
+		parts[i] = "\x1b[1m\x1b[38;5;220m" + w + "\x1b[0m"
+	}
+	return strings.Join(parts, " ")
+}
+
+// styleSelectedPerWord wraps each word of s in the foreground span the
+// measured 2.1.322 dialog gives its selected row.
+func styleSelectedPerWord(s string) string {
+	parts := strings.Split(s, " ")
+	for i, w := range parts {
+		parts[i] = "\x1b[38;5;153m" + w + "\x1b[39m"
+	}
+	return strings.Join(parts, " ")
 }
 
 // capture answers a capture-pane, honoring any pending repaint lag.
@@ -343,7 +434,7 @@ func TestParseClaudeFolderTrustDialog(t *testing.T) {
 		options: []string{claudeTrustYesLabel, claudeTrustNoLabel}, selected: 1})
 
 	t.Run("No first: the affirmative row is below the cursor", func(t *testing.T) {
-		dialog, err := parseClaudeFolderTrustDialog(noFirst)
+		dialog, err := parseClaudeFolderTrustDialog(visibleTextOf(noFirst))
 		require.NoError(t, err)
 		require.Equal(t, claudeTrustNoLabel, dialog.selectedLabel())
 		require.False(t, dialog.onAffirmative())
@@ -351,14 +442,14 @@ func TestParseClaudeFolderTrustDialog(t *testing.T) {
 	})
 
 	t.Run("Yes first, preselected: nothing to move", func(t *testing.T) {
-		dialog, err := parseClaudeFolderTrustDialog(yesFirst)
+		dialog, err := parseClaudeFolderTrustDialog(visibleTextOf(yesFirst))
 		require.NoError(t, err)
 		require.Equal(t, claudeTrustYesLabel, dialog.selectedLabel())
 		require.True(t, dialog.onAffirmative())
 	})
 
 	t.Run("Yes first, cursor below it", func(t *testing.T) {
-		dialog, err := parseClaudeFolderTrustDialog(yesFirstOnNo)
+		dialog, err := parseClaudeFolderTrustDialog(visibleTextOf(yesFirstOnNo))
 		require.NoError(t, err)
 		require.False(t, dialog.onAffirmative())
 		require.Equal(t, "Up", dialog.keyTowardAffirmative())
@@ -370,7 +461,7 @@ func TestParseClaudeFolderTrustDialog(t *testing.T) {
 			{options: []string{claudeTrustNoLabel, claudeTrustYesLabel}, boxed: true},
 			{options: []string{claudeTrustNoLabel, claudeTrustYesLabel}, boxed: true, ordinals: true},
 		} {
-			dialog, err := parseClaudeFolderTrustDialog(dialogFixture(pane))
+			dialog, err := parseClaudeFolderTrustDialog(visibleTextOf(dialogFixture(pane)))
 			require.NoError(t, err)
 			require.Equal(t, claudeTrustNoLabel, dialog.selectedLabel())
 			require.Equal(t, "Down", dialog.keyTowardAffirmative())
@@ -380,8 +471,28 @@ func TestParseClaudeFolderTrustDialog(t *testing.T) {
 	t.Run("ANSI colour does not hide the rows", func(t *testing.T) {
 		coloured := strings.ReplaceAll(noFirst, "❯", "\x1b[1m❯\x1b[0m")
 		coloured = strings.ReplaceAll(coloured, claudeTrustYesLabel, "\x1b[32m"+claudeTrustYesLabel+"\x1b[0m")
-		dialog, err := parseClaudeFolderTrustDialog(coloured)
+		dialog, err := parseClaudeFolderTrustDialog(visibleTextOf(coloured))
 		require.NoError(t, err)
+		require.Equal(t, "Down", dialog.keyTowardAffirmative())
+	})
+
+	// A bare row that quotes the affirmative label ABOVE a live reworded dialog
+	// must not be counted as a second affirmative (affirmatives > 1). The parser
+	// reads the same trailing region claudeFolderTrustDialogOf reads — from the
+	// question to the bottom — so the quote above the question is outside it.
+	// This is the parse-level twin of the routing bug: the old whole-pane scan
+	// counted the quote, refused an otherwise answerable dialog, and the picker
+	// path never sent a key.
+	t.Run("a bare affirmative label quoted above the dialog is one affirmative, not two", func(t *testing.T) {
+		content := "Yes, I trust this folder\n" +
+			"Quick safety check:\nIs this a project you created or one you trust?\n\n" +
+			"❯ " + claudeTrustNoLabel + "\n  " + claudeTrustYesLabel + "\n\n" +
+			"Enter to confirm · Esc to cancel\n"
+		dialog, err := parseClaudeFolderTrustDialog(visibleTextOf(content))
+		require.NoError(t, err,
+			"a quoted label above the dialog must not make an answerable dialog read as ambiguous")
+		require.Equal(t, claudeTrustNoLabel, dialog.selectedLabel())
+		require.False(t, dialog.onAffirmative())
 		require.Equal(t, "Down", dialog.keyTowardAffirmative())
 	})
 
@@ -453,7 +564,7 @@ func TestParseClaudeFolderTrustDialog(t *testing.T) {
 	}
 	for _, tt := range refusals {
 		t.Run("refuses: "+tt.name, func(t *testing.T) {
-			_, err := parseClaudeFolderTrustDialog(tt.content)
+			_, err := parseClaudeFolderTrustDialog(visibleTextOf(tt.content))
 			require.Error(t, err, "af must refuse a dialog it cannot read, not guess at it")
 			require.Contains(t, err.Error(), tt.reason)
 		})
@@ -485,7 +596,7 @@ func TestCheckAndHandleTrustPrompt_UnreadableClaudeFolderTrustDialogIsRefused(t 
 func TestCheckAndHandleTrustPrompt_NonFolderClaudeGatesKeepTheEnterTap(t *testing.T) {
 	for _, tt := range []struct{ name, content string }{
 		{"MCP server trust", "New MCP server found. Do you trust this new MCP server?\n❯ 1. Yes\n  2. No\nEnter to confirm"},
-		{"legacy folder-trust wording", "Do you trust the files in this folder?\n❯ Yes  No"},
+		{"legacy folder-trust wording", "Do you trust the files in this folder?\n❯ Yes  No\n\n" + legacyTrustFooter},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			handled, cmds := runTrustPromptCheck(t, ProgramClaude, tt.content)
@@ -743,12 +854,25 @@ func pollStaticPane(t *testing.T, content string, polls int) (handled bool, cmds
 // cannot be taken back. Output that quotes the dialog — including this repo's
 // own source and issue text, which is how #1952 and #2638 happened — must
 // inject nothing, however long it stays on screen.
+//
+// #7271 changed what such a pane REPORTS, not what it sends. #3587 held it
+// (true): af refused to answer the quote on every poll, so a create, or a
+// root-agent heal resuming a transcript that shows this file, failed after its
+// 20 attempts. The dialog's text with the agent's composer painted below it is
+// an observed dialog-free pane, so it now reports false, and the create
+// delivers its prompt to the agent. Only the composer shows that (#7275 review,
+// R1): any other row below the dialog, such as prose, may be painted by the
+// live dialog itself, so that pane still holds. Neither sends a trust-handler
+// key.
 func TestCheckAndHandleTrustPrompt_QuotedClaudeFolderTrustDialogInjectsNothing(t *testing.T) {
 	dialog := "Quick safety check: Is this a project you created or one you trust?\n\n" +
 		"❯ " + claudeTrustNoLabel + "\n  " + claudeTrustYesLabel + "\n\n" +
 		"Enter to confirm · Esc to cancel\n"
 
-	for _, tt := range []struct{ name, content string }{
+	for _, tt := range []struct {
+		name, content string
+		inTheWay      bool
+	}{
 		{
 			// The agent is showing the dialog inside its own transcript, with
 			// its composer painted below — the shape every live pane has.
@@ -757,8 +881,13 @@ func TestCheckAndHandleTrustPrompt_QuotedClaudeFolderTrustDialogInjectsNothing(t
 				"│ > Type your message here           │\n╰────────────────────────────────────╯\n? for shortcuts\n",
 		},
 		{
-			name:    "quoted with trailing prose",
-			content: dialog + "\nThat is the dialog af answers at startup.\n",
+			// No composer below, so nothing shows a working agent: prose under
+			// the footer is a row the dialog does not paint, and a live dialog
+			// can show one too (the #7275 review's Ctrl-C footer swap). It
+			// holds, still without a key (#7275 review, R1).
+			name:     "quoted with trailing prose",
+			content:  dialog + "\nThat is the dialog af answers at startup.\n",
+			inTheWay: true,
 		},
 		{
 			name: "the label mentioned in a sentence next to the composer cursor",
@@ -768,7 +897,8 @@ func TestCheckAndHandleTrustPrompt_QuotedClaudeFolderTrustDialogInjectsNothing(t
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			handled, cmds := pollStaticPane(t, tt.content, 4)
-			require.True(t, handled, "af has not OBSERVED a dialog-free pane, so it may not report one (#3302)")
+			require.Equal(t, tt.inTheWay, handled,
+				"only the agent's composer below the dialog's text shows an observed dialog-free pane (#7271, #7275 review)")
 			require.Empty(t, sentKeystrokes(cmds),
 				"no key may be injected into a pane that only quotes the dialog; got %v", cmds)
 		})
@@ -784,6 +914,11 @@ func TestCheckAndHandleTrustPrompt_RealClaudeFolderTrustDialogIsStillDriven(t *t
 	require.Equal(t, []string{claudeTrustYesLabel}, pane.committedLabels())
 	require.Equal(t, []string{"Down", "Enter"}, injectedKeyNames(keys))
 }
+
+// Regression tests for the routing bug in answerClaudeTrustPrompt live in
+// claude_trust_quote_above_test.go (split out of this file in #1145's name to
+// keep this file under the 1500-line ceiling). The parse-level twin below
+// stays here, with the rest of TestParseClaudeFolderTrustDialog.
 
 // The legacy folder-trust wording ("Do you trust the files in this folder?")
 // is anchored on its unique question AND its picker row (the
@@ -905,12 +1040,14 @@ func TestCheckAndHandleTrustPrompt_QuotedLegacyFolderTrustDialogInjectsNothing(t
 }
 
 // The same guard from the other side: a pane showing the REAL legacy dialog —
-// the picker row last, nothing painted below it — still fires Enter, so the
-// guard does not stop af answering a genuine launch gate. The legacy dialog's
-// affirmative option's preselection is "Yes", so a bare Enter accepts it, the
-// same way the MCP branch taps Enter on Claude Code's MCP preselection.
+// the picker, then its footer last, nothing painted below it — still fires
+// Enter, so the guard does not stop af answering a genuine launch gate. The
+// legacy dialog's affirmative option's preselection is "Yes", so a bare Enter
+// accepts it, the same way the MCP branch taps Enter on Claude Code's MCP
+// preselection. Every build that paints the dialog paints that footer last
+// (#7584), and af answers only once it is whole.
 func TestCheckAndHandleTrustPrompt_RealLegacyFolderTrustDialogStillFiresEnter(t *testing.T) {
-	legacyModal := "Do you trust the files in this folder?\n❯ Yes  No"
+	legacyModal := "Do you trust the files in this folder?\n❯ Yes  No\n\n" + legacyTrustFooter
 
 	for _, tt := range []struct{ name, content string }{
 		{"legacy modal with Yes preselected, picker last", legacyModal},
@@ -919,7 +1056,7 @@ func TestCheckAndHandleTrustPrompt_RealLegacyFolderTrustDialogStillFiresEnter(t 
 			// option ("❯ 1. Yes  2. No"); claudeTrustRowOf strips the ordinal so
 			// the row reduces to "Yes  2. No" and the picker check still fires.
 			name:    "legacy modal with numeric ordinal on the selected row",
-			content: "Do you trust the files in this folder?\n❯ 1. Yes  2. No",
+			content: "Do you trust the files in this folder?\n❯ 1. Yes  2. No\n\n" + legacyTrustFooter,
 		},
 		{
 			// The legacy modal may render inside a box frame; the box-drawing
@@ -929,7 +1066,8 @@ func TestCheckAndHandleTrustPrompt_RealLegacyFolderTrustDialogStillFiresEnter(t 
 			content: "╭────────────────────────────────────╮\n" +
 				"│ Do you trust the files in this folder?│\n" +
 				"│ ❯ Yes  No                            │\n" +
-				"╰────────────────────────────────────╯\n",
+				"╰────────────────────────────────────╯\n" +
+				"   " + legacyTrustFooter + "\n",
 		},
 		{
 			// The legacy picker may stack its options on separate rows, with
@@ -938,11 +1076,11 @@ func TestCheckAndHandleTrustPrompt_RealLegacyFolderTrustDialogStillFiresEnter(t 
 			// Claude trust shape, so the dismissal must recognise it too —
 			// otherwise readiness succeeds but DismissTrustPrompt treats the
 			// pane as dialog-free and delivers the initial prompt into the
-			// live modal. The No row is the last non-blank content; the row
-			// immediately above it is the selected Yes row, so the picker
-			// check fires.
+			// live modal. The No row is the last option row, with the
+			// selected Yes row immediately above it, and the footer below
+			// them is the last content, so the picker check fires.
 			name:    "legacy modal with options stacked on separate rows",
-			content: "Do you trust the files in this folder?\n❯ 1. Yes\n  2. No",
+			content: "Do you trust the files in this folder?\n❯ 1. Yes\n  2. No\n\n" + legacyTrustFooter,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1017,11 +1155,6 @@ func TestCheckAndHandleTrustPrompt_QuotedMCPTrustDialogInjectsNothing(t *testing
 				"│ > Type your message here           │\n" +
 				"╰────────────────────────────────────╯\n" +
 				"? for shortcuts\n",
-		},
-		{
-			// The phrase in agent prose with trailing content below it.
-			name:    "quoted with trailing prose",
-			content: mcpModal + "\nThat is the MCP trust dialog af answers.\n",
 		},
 		{
 			// The phrase appears verbatim with no modal chrome at all — the shape
@@ -1297,17 +1430,25 @@ func TestCheckAndHandleTrustPrompt_PartiallyRenderedMCPDialogWithBlankAboveOptio
 	}
 }
 
-// An agent that prints the exact MCP question above an unrelated yes/no picker
-// — but WITHOUT the MCP preamble ("New MCP server found") — must not fire
-// Enter. The separator bridge in claudeMCPTrustFooterIsLast requires the
-// preamble to appear in the preceding block alongside the question; a question-
-// only preceding block does not satisfy it.
+// The exact MCP question printed above a yes/no picker — but WITHOUT the MCP
+// preamble ("New MCP server found") — with the "Enter to confirm" footer last
+// is the one shape af cannot disambiguate. It is pixel-identical to the old MCP
+// modal with its preamble scrolled off the top of a too-short pane (Claude can
+// render the preamble and question on separate rows, so the preamble can scroll
+// alone). A bare Enter accepts the preselected "1. Yes" of either reading, so
+// the two want opposite keys, and af cannot tell them apart. Failing closed —
+// reporting the pane not clear and injecting no key — costs the create's trust
+// budget, which fails loudly and is recoverable; failing open auto-trusts an MCP
+// server that can execute code, the exact #3579-class failure this gate exists
+// to prevent. This is the deliberate flip the folder-trust twin made for the same
+// trade (claudeFolderTrustFooterOnly, a32e070c), carried to the last launch-gate
+// branch that still failed open.
 //
-// This is the thread 2 finding (claude_trust.go:470): the separator bridge
-// extended the search to the preceding block but only required the question
-// there, leaving an attacker-controlled path via the exact question string above
-// any yes/no picker with a blank row between them.
-func TestCheckAndHandleTrustPrompt_QuestionOnlyAboveYesNoPickerInjectsNothing(t *testing.T) {
+// claudeMCPTrustFooterIsLast requires the preamble, so a question-only frame
+// still injects nothing; the hold comes from claudeMCPTrustTailOf, which fires
+// on the footer under one of the modal's own option rows with no composer
+// below.
+func TestCheckAndHandleTrustPrompt_QuestionOnlyAboveYesNoPickerHolds(t *testing.T) {
 	for _, tt := range []struct{ name, content string }{
 		{
 			// Question (without preamble) in preceding block, then blank, then
@@ -1330,11 +1471,12 @@ func TestCheckAndHandleTrustPrompt_QuestionOnlyAboveYesNoPickerInjectsNothing(t 
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			handled, cmds := pollStaticPane(t, tt.content, 4)
-			require.False(t, handled,
-				"a question without the MCP preamble above a yes/no picker is not a trust prompt; "+
-					"af must not report one in the way")
+			require.True(t, handled,
+				"a question without the MCP preamble above a yes/no picker with the footer last "+
+					"reads the same as the live modal with its preamble scrolled off; af must hold, "+
+					"not risk auto-trusting the preselected Yes")
 			require.Empty(t, sentKeystrokes(cmds),
-				"no key may be injected into an unrelated picker; got %v", cmds)
+				"no key may be injected into an ambiguous yes/no footer-last frame; got %v", cmds)
 		})
 	}
 }

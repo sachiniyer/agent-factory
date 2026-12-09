@@ -55,7 +55,7 @@ func TestRecoveryDriverScenes(t *testing.T) {
 					t.Setenv("AF_DAEMON_URL", "http://buildbox:8443")
 					h.state = stateConfigEditor
 					h.configPane.SetEntries([]config.ConfigEntry{{Key: "default_program", Value: "codex", Tier: 1}},
-						"http://buildbox:8443 · /srv/af/config.toml")
+						"http://buildbox:8443 · /srv/af/config.toml", nil)
 					t.Cleanup(SetAccountSeamsForTest(func(daemon.ListAccountsRequest) (daemon.ListAccountsResponse, error) {
 						return daemon.ListAccountsResponse{Entries: []daemon.AccountEntry{{Agent: "codex", Name: "remote-work"}}, Agents: []string{"codex"}}, nil
 					}, registerAccount, startAccountLogin))
@@ -63,7 +63,12 @@ func TestRecoveryDriverScenes(t *testing.T) {
 					h.configPane.SetFocus(true)
 					require.NotNil(t, load)
 					_, _ = h.Update(load())
-					_, _ = h.Update(tea.KeyMsg{Type: tea.KeyDown})
+					// The account row is no longer one Down from the config
+					// keys — the Hosts section sits between them. Land on it
+					// by its cursor mark rather than a fixed offset.
+					for i := 0; i < 30 && !strings.Contains(ansi.Strip(h.configPane.String()), "› codex · remote-work"); i++ {
+						_, _ = h.Update(tea.KeyMsg{Type: tea.KeyDown})
+					}
 					_, _ = h.Update(tea.KeyMsg{Type: tea.KeyEnter})
 					require.True(t, h.configPane.HasFocus(), "refused login keeps Accounts visible")
 					require.Contains(t, ansi.Strip(h.configPane.String()), "http://buildbox:8443")
@@ -90,7 +95,7 @@ func TestRecoveryDriverScenes(t *testing.T) {
 					h.store.AddInstance(inst)
 					h.sidebar.SelectInstance(inst)
 					req := sessionStartRequest{Title: inst.Title, RepoPath: h.repoRoot, Program: "claude", Prompt: "Keep my prompt", Backend: "local", Account: "work", ProgramChosen: true, AccountChosen: true}
-					_, _ = h.Update(instanceStartedMsg{instance: inst, draft: &req, rawPrompt: " Keep my prompt\n", err: errors.New("The daemon refused this create.")})
+					_, _ = h.Update(instanceStartedMsg{repoID: h.repoID, instance: inst, draft: &req, rawPrompt: " Keep my prompt\n", err: errors.New("The daemon refused this create.")})
 					require.Same(t, inst, h.namingInstance)
 					require.Equal(t, " Keep my prompt\n", h.pendingPrompt)
 					require.Equal(t, "work", h.pendingAccount)
@@ -194,10 +199,10 @@ func TestRecoveryRetainsFailedCreateWhileAnotherFormIsOpen(t *testing.T) {
 	h.state = stateNew
 	h.pendingPrompt = "new draft"
 	req := sessionStartRequest{Title: failed.Title, RepoPath: h.repoRoot, Program: "claude"}
-	_, _ = h.Update(instanceStartedMsg{instance: failed, draft: &req, rawPrompt: "old draft", err: errors.New("rejected")})
+	_, _ = h.Update(instanceStartedMsg{repoID: h.repoID, instance: failed, draft: &req, rawPrompt: "old draft", err: errors.New("rejected")})
 	require.Same(t, newer, h.namingInstance)
 	require.Equal(t, "new draft", h.pendingPrompt)
-	require.NotNil(t, h.failedCreate)
+	require.NotNil(t, h.failedCreates[h.repoID])
 }
 
 // The same unavailable condition must survive launch, not just a later poll.

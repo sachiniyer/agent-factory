@@ -24,24 +24,26 @@ func withFrozenClock(t *testing.T) func(d time.Duration) {
 
 // TestRefreshStatuses_PausedInstanceSkipsProbe is the #1160 scope guard: while
 // instance X's poll is paused (a TUI attached full-screen), a RefreshStatuses
-// pass must NOT probe or transition X, while an unpaused sibling Y in the same
-// manager IS refreshed as normal. Both carry a dead backend, so if the pause
-// were ignored X would flip to Lost; it must stay Running.
+// pass must NOT run the full snapshot probe or transition X, while an unpaused
+// sibling Y in the same manager IS refreshed as normal. X carries a LIVE
+// backend so the conclusive-absence observation the pause still permits
+// (#8024) answers alive and leaves it untouched.
 func TestRefreshStatuses_PausedInstanceSkipsProbe(t *testing.T) {
 	manager, repoID, repoPath := newStatusTestManager(t)
-	// Dead backends: an unpaused refresh marks these Lost. seedDiskInstance
-	// overwrites the per-repo file, so only the last seed persists — we assert
-	// in-memory status, which holds both instances independently.
-	registerStarted(t, manager, repoID, repoPath, "attached-x", deadTmuxBackend{session.NewFakeBackend()}, true, session.Running)
+	// attached-x answers the liveness probe alive; sibling-y's backend is dead,
+	// so an unpaused refresh marks it Lost. seedDiskInstance overwrites the
+	// per-repo file, so only the last seed persists — we assert in-memory
+	// status, which holds both instances independently.
+	registerStarted(t, manager, repoID, repoPath, "attached-x", session.NewFakeBackend(), true, session.Running)
 	registerStarted(t, manager, repoID, repoPath, "sibling-y", deadTmuxBackend{session.NewFakeBackend()}, true, session.Running)
 
-	manager.PauseStatusPoll(repoID, "attached-x", "")
+	manager.PauseStatusPollFor(repoID, "attached-x", "", "")
 
 	manager.RefreshStatuses()
 
 	x := manager.instances[daemonInstanceKey(repoID, "attached-x")]
 	if got := x.GetStatus(); got != session.Running {
-		t.Fatalf("paused instance status = %v, want Running untouched (its probe must be skipped)", got)
+		t.Fatalf("paused live instance status = %v, want Running untouched (its full probe must be skipped)", got)
 	}
 	y := manager.instances[daemonInstanceKey(repoID, "sibling-y")]
 	if got := y.GetStatus(); got != session.Lost {
@@ -49,24 +51,26 @@ func TestRefreshStatuses_PausedInstanceSkipsProbe(t *testing.T) {
 	}
 }
 
-// TestRefreshStatuses_PausedDeadInstanceNotMarkedLost guards the #1108
-// interaction: a paused instance whose tmux is actually DEAD must not be marked
-// Lost while paused — a paused instance is known-attached, not vanished. Real
-// death is only surfaced once the pause is cleared/expired (see the lease test).
-func TestRefreshStatuses_PausedDeadInstanceNotMarkedLost(t *testing.T) {
+// TestRefreshStatuses_PausedDeadInstanceMarkedLost is the #8024 contract: a
+// paused instance whose tmux is provably DEAD is marked Lost even while
+// attached — the pause suppresses capture-pane traffic, not the conclusive
+// absence observation. The record leaves the row's live projection and opens
+// the lost-restore door in the same tick (see the lease test for the
+// ambiguous-probe arm, which stays unchanged).
+func TestRefreshStatuses_PausedDeadInstanceMarkedLost(t *testing.T) {
 	manager, repoID, repoPath := newStatusTestManager(t)
 	registerStarted(t, manager, repoID, repoPath, "dead-but-paused", deadTmuxBackend{session.NewFakeBackend()}, true, session.Running)
 
-	manager.PauseStatusPoll(repoID, "dead-but-paused", "")
+	manager.PauseStatusPollFor(repoID, "dead-but-paused", "", "")
 
 	manager.RefreshStatuses()
 
 	inst := manager.instances[daemonInstanceKey(repoID, "dead-but-paused")]
-	if got := inst.GetStatus(); got == session.Lost {
-		t.Fatalf("paused instance was marked Lost (#1108 interaction) — a paused instance must never be marked Lost while paused")
+	if got := inst.GetStatus(); got != session.Lost {
+		t.Fatalf("paused dead instance status = %v, want Lost — a conclusive absence must be observed under the pause (#8024)", got)
 	}
-	if got := inst.GetStatus(); got != session.Running {
-		t.Fatalf("paused instance status = %v, want Running untouched", got)
+	if !lostSessionWantsRestore(inst.LifecycleView()) {
+		t.Fatal("the recorded Lost row must open the ordinary lost-restore door")
 	}
 }
 
@@ -78,7 +82,7 @@ func TestRefreshStatuses_PausedDeadInstanceNotMarkedLost(t *testing.T) {
 func TestRefreshStatuses_IDPauseDoesNotTransferToSameTitleReplacement(t *testing.T) {
 	manager, repoID, repoPath := newStatusTestManager(t)
 	original := registerStarted(t, manager, repoID, repoPath, "reused", deadTmuxBackend{session.NewFakeBackend()}, true, session.Running)
-	manager.PauseStatusPoll(repoID, original.Title, original.ID)
+	manager.PauseStatusPollFor(repoID, original.Title, original.ID, "")
 
 	replacement := registerStarted(t, manager, repoID, repoPath, "reused", deadTmuxBackend{session.NewFakeBackend()}, true, session.Running)
 	if original.ID == replacement.ID {
@@ -93,7 +97,7 @@ func TestRefreshStatuses_IDPauseDoesNotTransferToSameTitleReplacement(t *testing
 		t.Fatalf("replacement status = %v, want Lost — the old ID's lease must not suppress its probe", got)
 	}
 
-	manager.ResumeStatusPoll(repoID, original.Title, original.ID)
+	manager.ResumeStatusPollFor(repoID, original.Title, original.ID, "")
 	if manager.isPollPaused(repoID, original.Title, original.ID) {
 		t.Fatal("the original ID-keyed lease must remain independently resumable")
 	}
@@ -105,10 +109,10 @@ func TestRefreshStatuses_IDPauseDoesNotTransferToSameTitleReplacement(t *testing
 // stable key rather than the reusable title.
 func TestResumeStatusPoll_StaleIDKeepsReplacementLease(t *testing.T) {
 	manager, repoID, _ := newStatusTestManager(t)
-	manager.PauseStatusPoll(repoID, "reused", "old-id")
-	manager.PauseStatusPoll(repoID, "reused", "new-id")
+	manager.PauseStatusPollFor(repoID, "reused", "old-id", "")
+	manager.PauseStatusPollFor(repoID, "reused", "new-id", "")
 
-	manager.ResumeStatusPoll(repoID, "reused", "old-id")
+	manager.ResumeStatusPollFor(repoID, "reused", "old-id", "")
 	if !manager.isPollPaused(repoID, "reused", "new-id") {
 		t.Fatal("stale resume cleared the replacement session's independent lease")
 	}
@@ -121,7 +125,7 @@ func TestResumeStatusPoll_StaleIDKeepsReplacementLease(t *testing.T) {
 func TestRefreshStatuses_ReclaimsExpiredIDLeaseAfterSessionGone(t *testing.T) {
 	advance := withFrozenClock(t)
 	manager, repoID, _ := newStatusTestManager(t)
-	manager.PauseStatusPoll(repoID, "gone", "gone-id")
+	manager.PauseStatusPollFor(repoID, "gone", "gone-id", "")
 	advance(statusPollLease + time.Second)
 
 	manager.RefreshStatuses()
@@ -134,36 +138,40 @@ func TestRefreshStatuses_ReclaimsExpiredIDLeaseAfterSessionGone(t *testing.T) {
 }
 
 // TestRefreshStatuses_LeaseExpiryDetectsRealDeath is the crash-safety property:
-// a pause is lease-bounded, so once statusPollLease elapses a crashed TUI that
-// never sent Resume auto-resumes and REAL tmux death is detected — the dead
-// instance is marked Lost on the next pass. The clock is advanced past the
-// lease deterministically instead of sleeping.
+// a pause is lease-bounded, so a crashed TUI that never sent Resume auto-resumes
+// once statusPollLease elapses. Since #8024 a CONCLUSIVE tmux death is detected
+// even INSIDE the lease — the conclusive-absence observation is the one probe
+// the pause still runs — so the dead instance is marked Lost on the first pass;
+// the lease bound still guarantees the pause itself cannot outlive a crashed
+// client. The clock is advanced past the lease deterministically instead of
+// sleeping.
 func TestRefreshStatuses_LeaseExpiryDetectsRealDeath(t *testing.T) {
 	advance := withFrozenClock(t)
 	manager, repoID, repoPath := newStatusTestManager(t)
 	registerStarted(t, manager, repoID, repoPath, "crashed-tui", deadTmuxBackend{session.NewFakeBackend()}, true, session.Running)
 
-	manager.PauseStatusPoll(repoID, "crashed-tui", "")
+	manager.PauseStatusPollFor(repoID, "crashed-tui", "", "")
 
-	// Still within the lease: the dead instance is protected.
+	// Still within the lease: the pause holds, but the conclusive absence is
+	// observed anyway — death is no longer hidden until detach or expiry.
 	if !manager.isPollPaused(repoID, "crashed-tui", "") {
 		t.Fatal("instance should be paused immediately after PauseStatusPoll")
 	}
 	manager.RefreshStatuses()
 	inst := manager.instances[daemonInstanceKey(repoID, "crashed-tui")]
-	if got := inst.GetStatus(); got != session.Running {
-		t.Fatalf("within-lease status = %v, want Running untouched (still paused)", got)
+	if got := inst.GetStatus(); got != session.Lost {
+		t.Fatalf("within-lease status = %v, want Lost — a conclusive absence must be observed under the pause (#8024)", got)
 	}
 
 	// Advance past the lease: the crashed TUI never renewed, so the pause must
-	// have lapsed and real death must now be detected.
+	// have lapsed — the crash-safety bound itself is unchanged.
 	advance(statusPollLease + time.Second)
 	if manager.isPollPaused(repoID, "crashed-tui", "") {
 		t.Fatal("pause must auto-expire after statusPollLease — a crashed TUI can never permanently blind the daemon")
 	}
 	manager.RefreshStatuses()
 	if got := inst.GetStatus(); got != session.Lost {
-		t.Fatalf("post-lease status = %v, want Lost — real tmux death must be detected once the pause expires", got)
+		t.Fatalf("post-lease status = %v, want Lost", got)
 	}
 }
 
@@ -175,12 +183,12 @@ func TestResumeStatusPoll_ClearsPauseImmediately(t *testing.T) {
 	manager, repoID, repoPath := newStatusTestManager(t)
 	registerStarted(t, manager, repoID, repoPath, "detached", deadTmuxBackend{session.NewFakeBackend()}, true, session.Running)
 
-	manager.PauseStatusPoll(repoID, "detached", "")
+	manager.PauseStatusPollFor(repoID, "detached", "", "")
 	if !manager.isPollPaused(repoID, "detached", "") {
 		t.Fatal("instance should be paused after PauseStatusPoll")
 	}
 
-	manager.ResumeStatusPoll(repoID, "detached", "")
+	manager.ResumeStatusPollFor(repoID, "detached", "", "")
 	if manager.isPollPaused(repoID, "detached", "") {
 		t.Fatal("ResumeStatusPoll must clear the pause immediately, not wait out the lease")
 	}

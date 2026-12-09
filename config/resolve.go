@@ -54,6 +54,10 @@ type ResolvedConfig struct {
 	// in-repo value when its key is present (even empty), otherwise the
 	// legacy ~/.agent-factory/repos/<id>/config.json value.
 	PostWorktreeCommands []string `config:"post_worktree_commands"`
+	// SetupCommands are the effective daemon-side setup hook entries (#6667).
+	// In-repo only: a checked-in command never runs from the legacy per-repo
+	// config or the global file.
+	SetupCommands []string `config:"setup_commands"`
 	// RemoteHooks is the effective remote hook backend config, with the
 	// same in-repo-then-legacy resolution as PostWorktreeCommands. Command
 	// values that were relative filesystem paths have been rewritten to
@@ -249,10 +253,24 @@ func ResolveConfigForRepoInspection(repo *RepoContext) (*ResolvedConfig, error) 
 // resolve from re-entering LoadConfig while preserving the same repo/personal
 // precedence. An unreadable personal lookup is unknown, never an empty layer.
 func ResolveConfigForRepoInspectionWithGlobal(repo *RepoContext, global *Config) (*ResolvedConfig, error) {
-	return resolveConfigForRepoInspectionWithGlobalAndPersonal(repo, global, nil)
+	return resolveConfigForRepoInspectionWithGlobalAndPersonal(repo, global, nil, true)
 }
 
-func resolveConfigForRepoInspectionWithGlobalAndPersonal(repo *RepoContext, global *Config, personal *sourceDocument) (*ResolvedConfig, error) {
+// ResolveConfigForRepoInspectionWithGlobalNonStrict is the read-only,
+// already-loaded-global inspection path that matches the runtime resolve's
+// non-strict project-registry semantics (ResolveConfigForRepo): an unreadable
+// personal/project-registry record degrades to "no personal layer" with a
+// warning instead of failing the resolve, so one bad record does not break
+// resolution for every repo. Callers that diagnose the same command a session
+// will actually launch — `af doctor` — use this so the doctor does not report
+// an actionable config failure for a repo session creation can still launch
+// in. Callers that need the COMPLETE candidate policy (credential selection)
+// must stay on the strict ResolveConfigForRepoInspectionWithGlobal.
+func ResolveConfigForRepoInspectionWithGlobalNonStrict(repo *RepoContext, global *Config) (*ResolvedConfig, error) {
+	return resolveConfigForRepoInspectionWithGlobalAndPersonal(repo, global, nil, false)
+}
+
+func resolveConfigForRepoInspectionWithGlobalAndPersonal(repo *RepoContext, global *Config, personal *sourceDocument, strict bool) (*ResolvedConfig, error) {
 	if repo == nil {
 		return nil, fmt.Errorf("repo context is required")
 	}
@@ -265,7 +283,7 @@ func resolveConfigForRepoInspectionWithGlobalAndPersonal(repo *RepoContext, glob
 	}
 	resolved, err := resolveConfigRootsWithOptions(
 		repo.IdentityPath(), repo.WorkspacePath(), suppressInRepoLoadObservation,
-		resolveOptions{global: prepared, requirePersonalPolicy: true, personalDocument: personal},
+		resolveOptions{global: prepared, requirePersonalPolicy: strict, personalDocument: personal},
 	)
 	if err != nil {
 		return nil, err
@@ -299,7 +317,7 @@ func resolveConfigForRepoInspectionWithGlobalAndPersonalContext(ctx context.Cont
 	}
 	done := make(chan result, 1)
 	go func() {
-		resolved, err := resolveConfigForRepoInspectionWithGlobalAndPersonal(repo, global, personal)
+		resolved, err := resolveConfigForRepoInspectionWithGlobalAndPersonal(repo, global, personal, true)
 		done <- result{resolved: resolved, err: err}
 	}()
 	select {
@@ -563,15 +581,26 @@ func projectPersonalDocumentForRoots(identityRoot, workspaceRoot string, strict 
 // projectPersonalDocumentFromLookup turns a project-registry lookup into the
 // SourceProjectPersonal document.
 //
-// Unless strict, a registry that cannot be listed (a corrupt or newer-schema
-// record) degrades to "no personal layer" with a one-time warning rather than
-// failing config resolution for every repo — including repos that have no
-// personal config at all. Before this layer existed, ResolveConfig never
-// touched the registry, and one bad project record must not now break session
-// creation everywhere. The explicit `af config --project` / `af projects` paths
-// still surface the real error, because they call the registry directly.
+// A registry that cannot be LISTED (a corrupt or newer-schema record) degrades
+// to "no personal layer" with a one-time warning rather than failing config
+// resolution for every repo — including repos that have no personal config at
+// all. Before this layer existed, ResolveConfig never touched the registry,
+// and one bad project record must not now break session creation everywhere.
+// The explicit `af config --project` / `af projects` paths still surface the
+// real error, because they call the registry directly, and strict callers —
+// ResolveConfigForIdentityDecisionFromGlobal's credential selection — refuse
+// even that degrade.
+//
+// The degrade ends where "unreadable" ends. A checkout-identity probe that
+// could not answer — most often a deadline the box could not meet — is
+// UNKNOWN, never "no personal layer" (#6746): resolving the lower layers as
+// if the user had configured none silently rewrote per-project
+// default_program/program_overrides/root_agent for the rest of the process.
+// The caller's budget already bounded the asking; whatever outlives it is
+// propagated so the caller fails or narrates the resolve instead of launching
+// a session on fabricated absence.
 func projectPersonalDocumentFromLookup(project Project, found bool, err error, strict bool) (sourceDocument, error) {
-	if err != nil && strict {
+	if err != nil && (strict || !isProjectRegistryReadError(err)) {
 		return sourceDocument{}, err
 	}
 	if err != nil {
@@ -648,6 +677,15 @@ func materializeResolution(global *Config, projectRoot string, entries []Manifes
 		}
 		value.resolved.Value = clonedInterface(value.value)
 		res.Resolution = append(res.Resolution, value.resolved)
+	}
+	// Cross-field ordering binds the EFFECTIVE account_handoff table, not each
+	// source: two individually-valid layers can merge into an invalid chain
+	// (a global move_idle_at_percent below a personal prefer_below_percent),
+	// and this is the first place every source is known. Same loud posture as
+	// the leaf checks — a resolved table that violates the documented
+	// ordering must not pass silently.
+	if err := validateAccountHandoff(res.AccountHandoff); err != nil {
+		return nil, fmt.Errorf("resolved [account_handoff] is invalid across the merged layers: %w", err)
 	}
 	// A stored personal branch_prefix resolves as precedence-disallowed; relabel
 	// it as the accepted-but-unapplied state it actually is (#4539) so explain
@@ -789,8 +827,9 @@ func logInRepoConfigLoaded(repoID, repoRoot string, inRepo *InRepoConfig, raw []
 
 // warnLegacyRepoConfig logs (once per repo per process) when fields from the
 // deprecated legacy location are still in effect — i.e. present there and not
-// shadowed by the in-repo file. The legacy location keeps working for one
-// release so existing setups don't break mid-upgrade (#800).
+// shadowed by the in-repo file. The legacy location still works so existing
+// setups don't break mid-upgrade (#800); the warning below deliberately names
+// no removal release.
 func warnLegacyRepoConfig(repoID, repoRoot string, legacy *RepoConfig, inRepo *InRepoConfig) {
 	var fields []string
 	if len(legacy.PostWorktreeCommands) > 0 && !inRepo.IsSet("post_worktree_commands") {

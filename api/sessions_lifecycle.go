@@ -38,8 +38,8 @@ be lost. Archive instead to keep the session restorable.
 		// Honor --repo scoping (#761). An empty repoID preserves the prior
 		// all-repo search; a non-empty one confines the kill to that repo so a
 		// same-titled session in a different repo is never destroyed by
-		// mistake. Mirrors sessionsListCmd's resolveRepoID() usage.
-		repoID, err := resolveRepoIDForLookup()
+		// mistake. Mirrors sessionsListCmd's resolveLookupScope() usage.
+		scope, err := resolveLookupScope()
 		if err != nil {
 			return jsonError(err)
 		}
@@ -60,12 +60,12 @@ be lost. Archive instead to keep the session restorable.
 		// is running inside closes the pane's pty under it, and the kernel
 		// hangup would otherwise kill the caller before the reply (#5182).
 		defer ignoreTeardownHangup()()
-		kept, err := killSessionViaDaemon(daemon.KillSessionRequest{Title: args[0], RepoID: repoID})
+		kept, err := killSessionViaDaemon(daemon.KillSessionRequest{Title: args[0], RepoID: scope.RepoID})
 		warning := ""
 		if err != nil && apiclient.IsMutationCommitted(err) {
 			warning = err.Error()
 		} else if err != nil {
-			return jsonError(err)
+			return jsonError(scope.nameMiss(args[0], err))
 		}
 
 		result := map[string]any{"ok": true}
@@ -90,7 +90,8 @@ and move its owned git worktree to the global archive directory
 (<AGENT_FACTORY_HOME>/archived/<repoID>/<title>/), preserving the branch and any
 uncommitted changes. The session is not deleted — it becomes a quiescent
 "archived" row that survives restarts and can be brought back later with
-'af sessions restore <title>'.
+'af sessions restore <title>'. Shell and process tabs are not restored —
+restore brings back the agent tab and any web or VS Code tabs.
 
 Archive is refused while any enabled task targets the session. The error names
 every blocking task; disable or retarget them, then archive again. Agent Factory
@@ -108,7 +109,9 @@ workspace stays on its host, owned by the archived row, and the output names whe
 hook sessions always push. Restoring a session archived without a push
 reattaches that workspace — the tree, index and ignored files come back exactly as
 archived and the agent resumes its conversation; nothing is cloned, pushed or
-re-hooked. If the host proves the workspace gone, restore re-provisions onto the
+re-hooked. A session run under a synced account starts a fresh conversation
+on that restore instead, since that account directory is removed on archive.
+If the host proves the workspace gone, restore re-provisions onto the
 recorded branch or fails. In-place (--here) sessions cannot be archived because af does not own
 their worktree. Local archives print the relocated worktree path on success.`,
 	Args: cobra.MaximumNArgs(1),
@@ -128,6 +131,9 @@ their worktree. Local archives print the relocated worktree path on success.`,
 		// non-relocatable worktree.
 		var repoID string
 		var sessionID string
+		// scope stays zero for --self: the session's own record chose the repo,
+		// so a miss there is not a statement about a lookup scope.
+		var scope lookupScope
 		if sessionsArchiveSelf {
 			if title != "" {
 				return jsonError(fmt.Errorf("cannot combine --self with a <title> argument; --self archives the current session"))
@@ -181,20 +187,21 @@ their worktree. Local archives print the relocated worktree path on success.`,
 			// to that repo so a same-titled session in another repo is never
 			// touched.
 			var err error
-			repoID, err = resolveRepoIDForLookup()
+			scope, err = resolveLookupScope()
 			if err != nil {
 				return jsonError(err)
 			}
+			repoID = scope.RepoID
 		}
 
 		// --self's reason for existing: same SIGHUP shield as kill (#5182).
 		defer ignoreTeardownHangup()()
-		archivedPath, err := archiveSessionViaDaemon(daemon.ArchiveSessionRequest{ID: sessionID, Title: title, RepoID: repoID, Push: sessionsArchivePush})
+		archivedPath, workspace, err := archiveSessionViaDaemon(daemon.ArchiveSessionRequest{ID: sessionID, Title: title, RepoID: repoID, Push: sessionsArchivePush})
 		warning := ""
 		if err != nil && apiclient.IsMutationCommitted(err) {
 			warning = err.Error()
 		} else if err != nil {
-			return jsonError(err)
+			return jsonError(scope.nameMiss(title, err))
 		}
 
 		result := map[string]any{"ok": true, "title": title, "archived_path": archivedPath}
@@ -202,10 +209,38 @@ their worktree. Local archives print the relocated worktree path on success.`,
 			result["warning"] = warning
 		}
 		// Where an off-box session's work lives: the preserved directory on its
-		// host, or the pushed branch (#5571 W8.5). Best-effort, from the archived
-		// row; a local archive has none and the key is absent.
-		if loc := archivedWorkspaceOf(repoID, sessionID, title); loc != nil {
-			result["archived_workspace"] = loc
+		// host, or the pushed branch (#5571 W8.5). The daemon computes and
+		// returns this in the ArchiveSessionResponse, so thread it straight
+		// through — the snapshot read-back below cannot recover it for a
+		// sandbox caller: the daemon's sandbox projection
+		// (sandboxSafeInstanceData) strips ArchivedWorkspace from every row, so
+		// the only reachable route for an off-box --self archive can never see
+		// the field (#5804). Keep the read-back as a best-effort fallback for an
+		// older daemon whose response omits the additive field (gob/JSON
+		// additive safety); a local archive has none and the key is absent.
+		if workspace == nil {
+			workspace = archivedWorkspaceOf(repoID, sessionID, title)
+		}
+		if workspace != nil {
+			// A sandbox caller's ArchiveSession response passes through the
+			// sandbox response boundary (daemon/sandbox_scrub.go), which
+			// classifies ArchivedWorkspaceData.host and .dir as withheld and
+			// omits them (daemon/sandbox_classify.go): the sandbox must not
+			// learn the daemon host's layout. A non-push preserve then arrives
+			// as a non-nil workspace with only pushed:false, which looks
+			// complete but names no location. Say so instead of echoing the
+			// hollow object (#5804). A pushed branch is the sandbox's own repo
+			// data, so a push archive still names it. An operator's response
+			// carries host and/or dir verbatim and takes the plain path.
+			if !workspace.Pushed && workspace.Host == "" && workspace.Dir == "" {
+				result["archived_workspace"] = map[string]any{
+					"pushed":   false,
+					"withheld": true,
+					"note":     "the work was preserved on the session's host; its location is withheld from sandbox callers",
+				}
+			} else {
+				result["archived_workspace"] = workspace
+			}
 		}
 		return jsonOut(result)
 	},
@@ -263,7 +298,7 @@ is no global equivalent.`,
 		log.Initialize(false)
 		defer log.Close()
 
-		repoID, err := resolveRepoIDForLookup()
+		scope, err := resolveLookupScope()
 		if err != nil {
 			return jsonError(err)
 		}
@@ -273,12 +308,17 @@ is no global equivalent.`,
 			return jsonError(err)
 		}
 
-		worktreePath, err := restoreSessionViaDaemon(daemon.RestoreSessionRequest{Title: args[0], RepoID: repoID, ForceReap: forceReap})
+		// Same SIGHUP shield as kill/archive (#5182): restoring a session from
+		// inside one of its surviving panes closes that pane's pty under the
+		// caller — the rebuild teardown closes every bound name — and the
+		// kernel hangup would otherwise kill the caller before the reply.
+		defer ignoreTeardownHangup()()
+		worktreePath, err := restoreSessionViaDaemon(daemon.RestoreSessionRequest{Title: args[0], RepoID: scope.RepoID, ForceReap: forceReap})
 		warning := ""
 		if err != nil && apiclient.IsMutationCommitted(err) {
 			warning = err.Error()
 		} else if err != nil {
-			return jsonError(err)
+			return jsonError(scope.nameMiss(args[0], err))
 		}
 
 		result := map[string]any{"ok": true, "title": args[0], "worktree_path": worktreePath}

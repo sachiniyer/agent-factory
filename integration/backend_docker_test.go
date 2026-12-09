@@ -2,6 +2,7 @@ package integration_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -203,24 +204,55 @@ func requireDocker(t *testing.T) {
 	}
 }
 
+// integrationStaticBinOnce builds the static linux af the docker/ssh/sandbox
+// round-trips stream or exec ONCE per package run — the same #8051 contract as
+// buildBinary: shared by every caller, bounded only by the test binary's own
+// deadline, and removed by TestMain.
+var (
+	integrationStaticBinOnce sync.Once
+	integrationStaticBinDir  string
+	integrationStaticBinPath string
+	integrationStaticBinErr  error
+)
+
 // buildStaticBinary builds a fully static `af` (CGO_ENABLED=0) so it runs inside
 // the slim alpine (musl) test image the runtime copies it into.
 func buildStaticBinary(t *testing.T) string {
 	t.Helper()
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("runtime.Caller failed")
+	integrationStaticBinOnce.Do(func() {
+		_, file, _, ok := runtime.Caller(0)
+		if !ok {
+			integrationStaticBinErr = errors.New("runtime.Caller failed")
+			return
+		}
+		repoRoot := filepath.Dir(filepath.Dir(file))
+		// os.MkdirTemp, not t.TempDir: the binary outlives the first caller's
+		// per-test cleanup, and a /tmp/Test* path would hide the daemons the
+		// sandbox tests spawn from the by-path reaper and the isTestBinaryArgs-
+		// filtered host scans — the same reason buildBinary uses
+		// af-integration-bin.
+		dir, err := os.MkdirTemp("", "af-integration-static-bin")
+		if err != nil {
+			integrationStaticBinErr = err
+			return
+		}
+		integrationStaticBinDir = dir
+		bin := filepath.Join(dir, "af")
+		ctx, cancel := buildDeadlineContext(t)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "go", "build", "-o", bin, repoRoot)
+		cmd.Dir = repoRoot
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			integrationStaticBinErr = fmt.Errorf("static go build failed: %w\n%s", err, out)
+			return
+		}
+		integrationStaticBinPath = bin
+	})
+	if integrationStaticBinErr != nil {
+		t.Fatalf("%v", integrationStaticBinErr)
 	}
-	repoRoot := filepath.Dir(filepath.Dir(file))
-	bin := filepath.Join(t.TempDir(), "af")
-	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "go", "build", "-o", bin, repoRoot)
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("static go build failed: %v\n%s", err, out)
-	}
-	return bin
+	return integrationStaticBinPath
 }
 
 // buildDockerRoundTripImage builds a slim image carrying git + tmux + bash — the
@@ -230,9 +262,11 @@ func buildDockerRoundTripImage(t *testing.T) string {
 	t.Helper()
 	const tag = "af-docker-roundtrip:test"
 	dir := t.TempDir()
-	// FROM a local-only base, so this build resolves no remote reference at all
-	// (#2521). requireRoundTripBaseImage is the one step that may reach a
-	// registry, and it has already run by the time the Dockerfile is written.
+	// FROM a local-only base that already carries the packages, so this build
+	// resolves no remote reference AND fetches nothing over the network (#2521,
+	// #7896). requireRoundTripBaseImage is the one step that may reach a
+	// registry or a package mirror, and it has already run by the time the
+	// Dockerfile is written.
 	dockerfile := dockerRoundTripDockerfile(requireRoundTripBaseImage(t))
 	if err := os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte(dockerfile), 0644); err != nil {
 		t.Fatalf("write Dockerfile: %v", err)
@@ -241,7 +275,7 @@ func buildDockerRoundTripImage(t *testing.T) string {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "docker", "build", "-t", tag, dir)
 	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("building the round-trip image failed. Its base is already in the local image store and its FROM names no registry, so this is a real build error, not a registry outage: %v\n%s", err, out)
+		t.Fatalf("building the round-trip image failed. Its base (with the packages already installed) is in the local image store, its FROM names no registry, and the build fetches nothing over the network — so this is a real build error, not a registry or mirror outage: %v\n%s", err, out)
 	}
 	return tag
 }

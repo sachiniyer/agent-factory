@@ -176,7 +176,7 @@ func TestValidateAccountSwapCommittedRetryUsesRecordedNamespace(t *testing.T) {
 	require.NoError(t, err)
 	drifted.SetTmuxSession(tmux.NewTmuxSession(drifted.Title, tmux.ProgramGemini))
 	err = drifted.ValidateAccountSwap("work")
-	require.ErrorContains(t, err, "is a codex account",
+	require.ErrorContains(t, err, "belongs to the codex agent",
 		"the retry must consult the recorded codex registry, not the flipped resolution's gemini")
 	require.ErrorContains(t, err, "runs gemini",
 		"the drift refusal names the launch the pane evidence now produces")
@@ -816,16 +816,137 @@ func TestPendingAccountSwapHandoffAdmitsOnlySameTargetRetry(t *testing.T) {
 	stale.Account = "ambient"
 	require.ErrorContains(t, stale.ValidateHandoffRuntimeAction("", "work"), "account swap")
 
-	// The exemption clears only the pending-swap axis: a pending swap on a lost
-	// session still refuses on liveness, and an in-flight operation still
-	// refuses on the op fence.
+	// The exemption clears only the pending-swap axis, and it also owns the
+	// liveness axis for a committed retry: a swap whose runtime provably died
+	// under the pending record converges through this same retry (#8022) —
+	// the recorded death is normalized into the handoff admission shape so
+	// the committed transaction's own recovery can re-spawn under the
+	// committed account. A NON-committed pending marker on a lost row keeps
+	// the liveness refusal, and an in-flight operation still refuses on the
+	// op fence.
 	lost := newPending()
 	lost.liveness = LiveLost
-	require.ErrorContains(t, lost.ValidateHandoffRuntimeAction("", "work"), "restore it first")
+	require.NoError(t, lost.ValidateHandoffRuntimeAction("", "work"),
+		"the committed swap's retry is the recorded-death recovery path (#8022)")
+
+	lostUncommitted := newPending()
+	lostUncommitted.liveness = LiveLost
+	lostUncommitted.Account = "ambient"
+	require.ErrorContains(t, lostUncommitted.ValidateHandoffRuntimeAction("", "work"), "account swap",
+		"an uncommitted record still cannot decide which side owns the row")
 
 	busy := newPending()
 	busy.inFlightOp = OpReplacing
 	require.ErrorContains(t, busy.ValidateHandoffRuntimeAction("", "work"), "busy")
+}
+
+// TestPendingAccountSwapRecoveryAdmitsTheCommittedRetryOnAGoneRuntime is the
+// #8022 convergence: a session recorded Lost/Dead under a committed pending
+// swap is no longer verb-less — the lifecycle projection offers Restore, and
+// the transaction's own recovery enters through the same begins the healthy
+// wedge uses: the --account retry's handoff admission, BeginManualAccountSwap
+// (the manual committed retry), and BeginLimitResume (the resume-limit-axis
+// retry). Each normalizes the recorded death into the admission shape its
+// action requires rather than refusing on a liveness the recovery's own probe
+// is about to re-decide.
+func TestPendingAccountSwapRecoveryAdmitsTheCommittedRetryOnAGoneRuntime(t *testing.T) {
+	newPending := func() *Instance {
+		inst := accountSwapTestInstance("claude")
+		_, err := inst.SelectAccountForHandoff("ambient", "work", "claude", "claude", false, HandoffReasonManual, "", "continue the mission")
+		require.NoError(t, err)
+		inst.inFlightOp = OpNone
+		return inst
+	}
+
+	for _, dead := range []Liveness{LiveLost, LiveDead} {
+		lost := newPending()
+		lost.liveness = dead
+		// The verb a recorded-dead pending row projects is Restore — routing
+		// to the committed swap's recovery — on BOTH halves of the shared
+		// predicate (the domain read and the serialized projection).
+		require.Equal(t, LifecycleActionRestore, lost.LifecycleAction())
+		require.Equal(t, LifecycleActionRestore, lost.ToInstanceData().LifecycleAction)
+
+		require.NoError(t, lost.ValidateHandoffRuntimeAction("", "work"))
+		require.NoError(t, lost.BeginManualAccountSwap())
+		lost.inFlightOp = OpNone
+		require.NoError(t, lost.BeginLimitResume())
+		lost.inFlightOp = OpNone
+	}
+
+	// Live rows behave exactly as before the fix: the pending fence still
+	// hides every lifecycle verb while the committed retry alone is admitted.
+	live := newPending()
+	require.Equal(t, LifecycleActionNone, live.LifecycleAction())
+	require.Equal(t, LifecycleActionNone, live.ToInstanceData().LifecycleAction)
+
+	// An UNCOMMITTED pending marker on a dead row projects no restore verb at
+	// all — the restore fork always refuses on a record that cannot prove
+	// commitment, so projecting Restore would offer a door that cannot open —
+	// and the begins keep their ordinary refusals.
+	uncommitted := newPending()
+	uncommitted.liveness = LiveLost
+	uncommitted.Account = "ambient"
+	require.Equal(t, LifecycleActionNone, uncommitted.LifecycleAction(),
+		"restore always refuses an uncommitted record — the verb must not be projected")
+	require.Equal(t, LifecycleActionNone, uncommitted.ToInstanceData().LifecycleAction)
+	require.ErrorContains(t, uncommitted.ValidateHandoffRuntimeAction("", "work"), "account swap")
+	require.ErrorContains(t, uncommitted.BeginManualAccountSwap(), "account swap")
+	require.ErrorContains(t, uncommitted.BeginLimitResume(), "not blocked on a usage limit")
+}
+
+// TestPendingAccountSwapRefusalsNameAccountsAndRetry is the #6773 property for
+// the committed-swap fence: every refusal on the same condition must say why
+// AND what to do next. The next step is the one request the fence admits — a
+// handoff naming the swap's committed account
+// (TestPendingAccountSwapHandoffAdmitsOnlySameTargetRetry) — so each refusal
+// names that retry with the accounts it commits between, instead of "retry
+// that account swap" with neither spelled out.
+func TestPendingAccountSwapRefusalsNameAccountsAndRetry(t *testing.T) {
+	newPending := func() *Instance {
+		inst := accountSwapTestInstance("claude")
+		_, err := inst.SelectAccountForHandoff("work", "personal", "claude", "claude", false, HandoffReasonManual, "", "continue the mission")
+		require.NoError(t, err)
+		inst.inFlightOp = OpNone
+		return inst
+	}
+
+	for _, tc := range []struct {
+		name   string
+		refuse func(*Instance) error
+	}{
+		{"archive", func(i *Instance) error { return i.Transition(BeginArchive()) }},
+		{"lifecycle action", func(i *Instance) error { return i.ValidateRuntimeAction(RuntimeActionHandoff) }},
+		{"tab spawn", func(i *Instance) error { return i.TabSpawnBlocked() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.refuse(newPending())
+			require.Error(t, err)
+			require.Contains(t, err.Error(), `"work"`,
+				"the refusal must name the committed swap's outgoing account")
+			require.Contains(t, err.Error(), `"personal"`,
+				"the refusal must name the committed swap's target account")
+			require.Contains(t, err.Error(), "af sessions handoff --account personal -- swap",
+				"the refusal must name the one request that discharges the committed swap")
+		})
+	}
+}
+
+// TestPendingAccountSwapRefusalNamesAmbientSource covers the same refusal when
+// the committed swap leaves the ambient identity: From is empty there, and the
+// message must still say where the identity is coming FROM rather than quoting
+// an empty string.
+func TestPendingAccountSwapRefusalNamesAmbientSource(t *testing.T) {
+	inst := accountSwapTestInstance("claude")
+	_, err := inst.SelectAccountAutomatically("", "work")
+	require.NoError(t, err)
+	inst.inFlightOp = OpNone
+
+	err = inst.ValidateRuntimeAction(RuntimeActionHandoff)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "ambient",
+		"a swap out of the ambient identity must still name its source")
+	require.Contains(t, err.Error(), "af sessions handoff --account work -- swap")
 }
 
 type captureAccountSwapEnvironmentPty struct {
@@ -875,6 +996,44 @@ func TestSynchronizeAccountSwapRuntimeMetadataRestoresSessionEnvPassthrough(t *t
 	require.NotNil(t, pty.cmd, "the recovered pane never reached its launch environment")
 	require.Contains(t, pty.cmd.Env, passthrough+"=recovered-value",
 		"retiring the recovery marker must not make later tabs forget configured passthrough variables")
+}
+
+// #7087 review, P3: a row restored with a pending swap never runs Provision, so
+// the environment the swap's settle applies is the only resolution its agent
+// handle and worktree get. It is recorded as one: the first tab after the swap
+// settles builds from it and reads no config, rather than being refused while
+// the box is loaded.
+func TestSettledSwapMarksTheEnvironmentItRestoredAsResolved(t *testing.T) {
+	const passthrough = "AF_TEST_SETTLED_SWAP_RESOLVED"
+	inst := registeredAccountSwapTestInstance(t, tmux.ProgramClaude, "claude")
+	cfg, err := config.LoadConfig()
+	require.NoError(t, err)
+	cfg.SessionEnvPassthrough = []string{passthrough}
+	require.NoError(t, config.SaveConfig(cfg))
+	require.NoError(t, inst.ValidateAccountSwap("work"))
+	_, err = inst.SelectAccountAutomatically("", "work")
+	require.NoError(t, err)
+	inst.EndLimitResume()
+	stored := inst.ToInstanceData().ForStorage()
+	stored.Worktree = GitWorktreeData{
+		RepoPath: inst.Path, WorktreePath: inst.Path,
+		SessionName: inst.Title, BranchName: "main", ExternalWorktree: true,
+	}
+	restored, err := FromInstanceData(stored)
+	require.NoError(t, err)
+	agentTmux := tmux.NewTmuxSessionWithDeps("settled-account-swap", "claude", &captureAccountSwapEnvironmentPty{},
+		cmd_test.MockCmdExec{RunFunc: func(*exec.Cmd) error { return fmt.Errorf("session not found") }})
+	restored.mu.Lock()
+	restored.Tabs[0].tmux = agentTmux
+	gw := restored.gitWorktree
+	restored.mu.Unlock()
+	require.NotNil(t, gw, "precondition: the row carries its worktree")
+
+	require.NoError(t, restored.SynchronizeAccountSwapRuntimeMetadata())
+
+	require.Same(t, agentTmux, restored.envResolvedTmux.Load(), "the settled agent handle is resolved")
+	require.Same(t, gw, restored.envResolvedWorktree.Load(), "the worktree is resolved")
+	require.Contains(t, gw.HookEnvironment(), passthrough, "with the list the settle applied")
 }
 
 // flaggedPaneSwapInstance is a limit-blocked, automatic-swap session whose agent

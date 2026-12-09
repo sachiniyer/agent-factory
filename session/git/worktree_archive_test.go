@@ -523,8 +523,10 @@ func TestRestoreWorktreePath_SiblingCollisionAndSanitize(t *testing.T) {
 
 // TestRestoreWorktreePath_SubdirectoryHonorsWorktreeRoot is the #1540 regression:
 // for a user with worktree_root=subdirectory, the restore destination must live
-// under $AF_HOME/worktrees/<branch> — exactly where NewGitWorktree creates it —
-// not stranded beside the repo. A collision still suffixes.
+// under $AF_HOME/worktrees/<leaf> — exactly where NewGitWorktree creates it —
+// not stranded beside the repo. The branch name's "/" is collapsed to "-" in
+// the leaf (a single component) so it cannot nest under another repo's
+// worktree. A collision still suffixes.
 func TestRestoreWorktreePath_SubdirectoryHonorsWorktreeRoot(t *testing.T) {
 	sandboxHome(t)
 	cfg := config.DefaultConfig()
@@ -537,23 +539,25 @@ func TestRestoreWorktreePath_SubdirectoryHonorsWorktreeRoot(t *testing.T) {
 	require.NoError(t, err)
 	worktreesDir := filepath.Join(configDir, "worktrees")
 
-	// Restore must match NewGitWorktree's subdirectory layout: {worktrees}/{branch}.
+	// Restore must match NewGitWorktree's subdirectory layout:
+	// {worktrees}/{compressedBranchLeaf}.
 	created, _, err := NewGitWorktree(repoRoot, "feature-x", branchPrefixForTest(t))
 	require.NoError(t, err)
 	branch := created.GetBranchName()
-	assert.Equal(t, filepath.Join(worktreesDir, branch), created.GetWorktreePath(),
+	leaf := subdirectoryLeafForBranch(branch)
+	assert.Equal(t, filepath.Join(worktreesDir, leaf), created.GetWorktreePath(),
 		"sanity: creation places the worktree under the subdirectory root")
 
 	p, err := RestoreWorktreePath(repoRoot, "feature-x", branch)
 	require.NoError(t, err)
-	assert.Equal(t, filepath.Join(worktreesDir, branch), p,
+	assert.Equal(t, filepath.Join(worktreesDir, leaf), p,
 		"restore must land the worktree under the subdirectory root, honoring worktree_root")
 
 	// Collision under the subdirectory root suffixes, not falls back to sibling.
 	require.NoError(t, os.MkdirAll(p, 0755))
 	p2, err := RestoreWorktreePath(repoRoot, "feature-x", branch)
 	require.NoError(t, err)
-	assert.Equal(t, filepath.Join(worktreesDir, branch+"-2"), p2)
+	assert.Equal(t, filepath.Join(worktreesDir, leaf+"-2"), p2)
 }
 
 // TestRestoreWorktreePath_SubdirectoryEmptyBranchFallsBackToTitle is the
@@ -1169,6 +1173,7 @@ func TestMoveDirCrossDevice_InitialStagingOpenFailureCleansCreatedName(t *testin
 	syscall.Umask(originalUmask)
 
 	require.Error(t, err)
+	t.Logf("moveDirCrossDevice error: %v", err)
 	entries, readErr := os.ReadDir(destinationParent)
 	require.NoError(t, readErr)
 	assert.Empty(t, entries, "failed initial staging open must remove the created private name")

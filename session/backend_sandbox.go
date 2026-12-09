@@ -7,14 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
+	"path"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/internal/execgroup"
 	"github.com/sachiniyer/agent-factory/internal/runtimetoken"
 	"github.com/sachiniyer/agent-factory/log"
 )
@@ -51,8 +51,9 @@ import (
 
 const (
 	// sandboxTunnelReadyTimeout bounds the wait for the `ssh -L` child to make
-	// the local port answer. A forward that never comes up must fail the
-	// provision rather than hand back an endpoint nothing is listening on.
+	// the local socket answer AND prove af's own ssh child accepted it. A
+	// forward that never comes up must fail the provision rather than hand
+	// back an endpoint nothing is listening on (#7495).
 	sandboxTunnelReadyTimeout = 20 * time.Second
 	sandboxTunnelReadyPoll    = 100 * time.Millisecond
 	// sandboxTunnelWaitDelay bounds how long a killed tunnel child may take to
@@ -174,6 +175,24 @@ type sandboxProvisioner struct {
 	// session dir's env files and flags, never a secret.
 	launchScript string
 	adoptPending bool // a restarted server has not adopted its workspace yet (W1.4)
+	// panePathDir is the colon-free pane-PATH indirection THIS provision
+	// staged for a ':'-bearing session dir (#7770) — the link path itself,
+	// set only when ensurePanePathDir created one, and RE-set when a restart's
+	// re-ensure mints a fresh root because the recorded one could not be
+	// verified (#7787). It is the persisted
+	// cleanup handle for an object that lives outside the session dir (a
+	// mktemp-built root is unpredictable — nothing re-derives it), and
+	// abandonAdoption keys its removal on it being set: an attempt refused
+	// before that step never staged a link, and the link a still-running
+	// previous agent-server created is its session's own — deleting it would
+	// break that server's pane PATH while its workspace is left untouched.
+	panePathDir string
+	// panePathRemintFrom is the recorded link a restart abandoned when its
+	// root could not be verified, kept until the adoption that follows the
+	// restart surfaces the warning it owes: a remint fixes the NEW server's
+	// environment only — an agent pane that survived the crash still resolves
+	// in-pane af through the abandoned PATH entry (#7787).
+	panePathRemintFrom string
 	// persistIdentity is the daemon-installed durable write of the row a W1.4
 	// restart fires before it spawns, before it adopts and when adoption ends.
 	// In memory only; the daemon reinstalls it per reattach attempt.
@@ -183,9 +202,10 @@ type sandboxProvisioner struct {
 
 	// tunnel is the currently published generation of the supervised ssh
 	// transport (#5571 W1.2): nil between a death and its re-dial, and after
-	// stopTunnel. forward/localAddr pin the -L contract — localAddr is the
-	// endpoint every consumer dials, fixed at provision and re-bound verbatim
-	// on every re-dial so a consumer's cached URL is never stale — and forward
+	// stopTunnel. forward/socketPath pin the -L contract — socketPath is the
+	// unix socket every consumer dials, minted inside this daemon's own
+	// generation dir at provision (#7495) and re-bound verbatim on every
+	// re-dial so a consumer's cached endpoint is never stale — and forward
 	// embeds the remote agent-server's listen address it targets. reverseFwds
 	// is W3.4's -R slot (the in-sandbox callback), set at provision when a
 	// credential was granted; each element is composed into the spawn as
@@ -193,8 +213,14 @@ type sandboxProvisioner struct {
 	// fatality, group teardown, and supervision.
 	tunnel      *tunnelChild
 	forward     string
-	localAddr   string
+	socketPath  string
 	reverseFwds []string
+	// tunnelLeader is the lock-free snapshot of tunnel's spawn the peer proof
+	// reads on EVERY fresh unix dial (#7495): it moves atomically with tunnel
+	// under setTunnel, because a dial must never take reapMu — account swaps
+	// hold it across the very REST calls that dial through the proof, and a
+	// dial that needed it would stall until its deadline.
+	tunnelLeader atomic.Pointer[tunnelLeaderRef]
 	// callbackRef is the reference the granted callback credential derives from
 	// (W3.6). It persists with the runtime identity, together with the -R spec in
 	// reverseFwds, so a reattach after a daemon restart re-registers the credential
@@ -238,8 +264,11 @@ type sandboxProvisioner struct {
 	// without a real sshd. Production leaves it nil.
 	runCommandFn func(timeout time.Duration, script string, stdin io.Reader, combined bool) ([]byte, error)
 	// startTunnelFn is the same kind of seam for the -L child: a provision()
-	// test substitutes it rather than needing a real forward. nil ⇒ startTunnel.
-	startTunnelFn func(remoteAddr string) (localAddr string, err error)
+	// test substitutes it rather than needing a real forward, handing back a
+	// stand-in endpoint (usually a test server's TCP URL — TCP endpoints never
+	// get the tunnel's peer proof, which is exactly what keeps the seam honest).
+	// nil ⇒ startTunnel.
+	startTunnelFn func(remoteAddr string) (endpoint *AgentServerEndpoint, err error)
 }
 
 // hostReadinessKey is the readiness-cache key this provisioner's probe records
@@ -262,12 +291,37 @@ func (p *sandboxProvisioner) provision() (ProvisionResult, error) {
 		if err := p.beginAdoption(w); err != nil {
 			return ProvisionResult{}, err
 		}
+		// The spec carries the link path the preserved workspace's row
+		// recorded: re-ensure AT it — the new launch then names the same PATH
+		// entry — rather than mint a second root the old record still names
+		// (#7770). p.panePathDir stays untouched until the step below stages
+		// the link, so a failed adoption never deletes one it merely
+		// inherited the name of.
+		w.panePathDir = p.spec.Adopt.PanePathDir
 	} else {
 		if err := w.makeSessionDir(sshShortStepTimeout); err != nil {
 			return ProvisionResult{}, p.sandboxWriteErr(err)
 		}
 		w.resolveSessionDirSymlinks(sshShortStepTimeout)
 		p.sessionDir = w.SessionDir
+	}
+	// The session dir is final in both arms — before the workspace and binary
+	// are staged, make the pane-PATH dir colon-free: the session dir itself,
+	// or an af-owned indirection the link step chooses (#7770). A refusal here
+	// still reaps as a pre-launch attempt.
+	if err := w.ensurePanePathDir(sshShortStepTimeout); err != nil {
+		return ProvisionResult{}, p.sandboxWriteErr(err)
+	}
+	// The link a ':'-bearing session dir just gained is this attempt's to
+	// remove on failure — and ONLY this attempt's (#7770): an adoption refused
+	// before this point never staged it, and a still-running previous
+	// agent-server's own link must not be deleted under it. The path persists
+	// on the cleanup handle, because a mktemp-built root is unpredictable —
+	// nothing can re-derive it.
+	if w.panePathDir != "" && w.panePathDir != w.SessionDir {
+		p.panePathDir = w.panePathDir
+	}
+	if p.spec.Adopt == nil {
 		// The identity is repo-local (#5571 W2.7), so it is written after the clone
 		// that creates the repository.
 		if err := w.cloneWorkspace(sshProvisionStepTimeout, sshShortStepTimeout); err != nil {
@@ -379,22 +433,26 @@ func (p *sandboxProvisioner) provision() (ProvisionResult, error) {
 	if p.hostProgram == "" {
 		p.hostProgram = p.program
 	}
-	localAddr, err := p.startTunnel(banner.Addr)
+	endpoint, err := p.startTunnel(banner.Addr)
 	if err != nil {
 		return ProvisionResult{}, err
 	}
-
-	if err := p.awaitAdoptedServer(localAddr, token); err != nil {
-		return ProvisionResult{}, err
-	}
-
 	// The endpoint presents the token WE minted — identical to the banner's per
 	// the check above, but the provenance matters: the daemon must never adopt
 	// a credential the remote happened to report.
-	endpoint := &AgentServerEndpoint{URL: "http://" + localAddr, Token: token}
+	endpoint.Token = token
+
+	if err := p.awaitAdoptedServer(endpoint); err != nil {
+		return ProvisionResult{}, err
+	}
+
 	teardown := p.reap
+	localDesc := endpoint.SocketPath
+	if localDesc == "" {
+		localDesc = endpoint.URL // a non-tunnel endpoint (test seam, hook contract)
+	}
 	log.InfoLog.Printf("sandbox runtime: session %q running via %q (dir %s), agent-server tunneled at %s",
-		p.spec.Title, p.sshCmd, p.sessionDir, endpoint.URL)
+		p.spec.Title, p.sshCmd, p.sessionDir, localDesc)
 	return ProvisionResult{
 		// Only the branch this runtime actually handed the agent-server via
 		// --branch is the one it ran on (#5971). A runtime that does not take
@@ -418,6 +476,7 @@ func (p *sandboxProvisioner) provision() (ProvisionResult, error) {
 				CallbackRef:        p.callbackRef,
 				CallbackReverse:    p.callbackReverse(),
 				AccountSyncHost:    p.accountSyncHost(),
+				PanePathDir:        p.panePathDir,
 			},
 		},
 		Endpoint: endpoint,
@@ -473,16 +532,34 @@ func (p *sandboxProvisioner) runCommand(timeout time.Duration, script string, st
 
 	cmd := p.buildRunCommand(ctx, script, stdin)
 
+	// execgroup's Output, not os/exec's plus a group Reap. When the step exits
+	// with a member of its group still holding one of its pipes past
+	// WaitDelay, such as a wedged transport helper, that member would otherwise
+	// keep running after the step reported its result, so it is SIGKILLed
+	// (#7108). Only members proven to hold one of the step's pipes are.
+	//
+	// Do not go back to a group reap. Under ControlMaster/ControlPersist,
+	// OpenSSH detaches the master into its own session but leaves its
+	// ProxyCommand, or ProxyJump's `ssh -W`, in this group as the master's
+	// transport. Since OpenSSH 8.0 that proxy's stderr is /dev/null, so it holds
+	// none of the step's pipes. Killing it kills the master: every later step
+	// re-authenticates, a concurrent step multiplexed over it fails with exit 255
+	// (ssh's own failure code, see reap), and forwards attached to it die
+	// (#7115). A group kill reaches the proxy whenever any other member is a
+	// straggler, so the reap names its targets per process instead (#7121). A
+	// step still running at its deadline is different: KillOnCancel tears down
+	// the whole group, members like that included.
+	canceled := execgroup.WatchCancel(cmd)
 	var out []byte
 	var err error
 	if combined {
-		out, err = cmd.CombinedOutput()
+		out, err = execgroup.CombinedOutput(cmd)
 	} else {
-		out, err = cmd.Output()
+		out, err = execgroup.Output(cmd)
 	}
 	if errors.Is(err, exec.ErrWaitDelay) {
 		// The child exited cleanly (a non-zero exit surfaces as an *exec.ExitError,
-		// not ErrWaitDelay) and only a descendant held the capture pipe open past
+		// not ErrWaitDelay) and only a descendant held a pipe open past
 		// WaitDelay. The output is already complete, so this is not a failure —
 		// consistent with backend_docker.go and doctor/remote.go, which normalize
 		// a bare ErrWaitDelay to nil before any deadline check. (Previously this
@@ -492,7 +569,13 @@ func (p *sandboxProvisioner) runCommand(timeout time.Duration, script string, st
 		// sentinel-present case into ErrWorkspaceStateUnknown instead of latching.)
 		err = nil
 	}
-	if err != nil && ctx.Err() != nil {
+	// The timeout label describes the command, not its cleanup. "Timed out"
+	// means the deadline ended the child while it ran, which is the Cancel
+	// having run (execgroup.WatchCancel). ctx.Err() is not that: WaitDelay and
+	// the straggler reap both run after the child has exited, and a deadline
+	// that passes while they do must not relabel the child's own exit, a status
+	// or a signal it died of before the deadline, as a timeout (#7115, #7241).
+	if err != nil && canceled() {
 		return out, fmt.Errorf("%q timed out after %s: %w", p.sshCmd, timeout, ctx.Err())
 	}
 	return out, err
@@ -522,19 +605,7 @@ func (p *sandboxProvisioner) buildRunCommand(ctx context.Context, script string,
 	// clone or binary copy keeps running on the sandbox while provisioning starts
 	// cleanup, racing remote work against its own deletion and orphaning local
 	// transport processes. Same shape as boundedTmuxCommand and the hook runtime.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		// Negative pid targets the whole group. A group already gone (ESRCH) maps
-		// to os.ErrProcessDone, which Wait ignores rather than reporting as a
-		// command failure.
-		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
-			if errors.Is(err, syscall.ESRCH) {
-				return os.ErrProcessDone
-			}
-			return err
-		}
-		return nil
-	}
+	execgroup.Lead(cmd)
 	// TRAP 1, with a correction the handoff's rule did not anticipate.
 	//
 	// The recorded guidance was "WaitDelay on the tunnel child, NEVER on the
@@ -756,9 +827,25 @@ func (p *sandboxProvisioner) reapScript(nonce string) (script, expect string) {
 	// The remote shell must TRANSFORM the challenge, so the answer never appears
 	// in the text a logging wrapper would echo.
 	respond := "printf '%s' " + shellQuote(send) + " | tr 'a-z' 'A-Z'"
+	// A ':'-bearing session dir could not lead the pane PATH itself, so the
+	// provision staged a colon-free indirection outside the dir this rm reaps
+	// (#7770) — under $HOME/.af-path, $XDG_RUNTIME_DIR/.af-path, or a mktemp
+	// root. The path is the persisted panePathDir — or, for the orphan sweep
+	// (#7787), the link the dir's own marker recorded: no derivation could
+	// name a mktemp-built one. The removal still PROVES the object is af's
+	// before deleting — a symlink whose readlink equals this session dir —
+	// because a repointed or planted leaf is not af's to delete. Its status is
+	// deliberately discarded: the session dir's rm remains the group's answer,
+	// and a leftover link can only dangle into a dir that no longer exists.
+	// rmdir drops the link's parent only when af left it empty.
+	linkRm := ""
+	if p.panePathDir != "" {
+		linkRm = "; l=" + shellQuote(p.panePathDir) + "; if [ -L \"$l\" ] && [ \"$(readlink \"$l\")\" = " + shellQuote(p.sessionDir) + " ]; then rm -f -- \"$l\"; fi" +
+			"; rmdir -- " + shellQuote(path.Dir(p.panePathDir)) + " 2>/dev/null"
+	}
 	// A subshell so `exit "$rc"` reports rm's status as this group's status
 	// without terminating anything that might follow it.
-	removeAndConfirm := "( " + rm + "; rc=$?; " + respond + `; exit "$rc" )`
+	removeAndConfirm := "( " + rm + "; rc=$?" + linkRm + "; " + respond + `; exit "$rc" )`
 	afPath := p.sessionDir + "/" + sshAfBinaryName
 	// A restart records the PID it launched on the HOST before af learns it, so a
 	// daemon that exited in between leaves a row naming the dead server while the
@@ -816,7 +903,11 @@ func (p *sandboxProvisioner) stopTunnel() {
 		close(p.stoppedChanLocked())
 	}
 	killTunnel(p.tunnel)
-	p.tunnel = nil
+	p.setTunnel(nil)
+	// The dead generation's socket file is unlinked here — hygiene inside this
+	// daemon's own generation dir only (#7495): the dir itself is swept by the
+	// next daemon's startup pass once its lock proves the owner exited.
+	p.removeTunnelSocketLocked()
 }
 
 type sandboxBackend struct {

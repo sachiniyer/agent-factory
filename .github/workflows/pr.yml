@@ -259,6 +259,13 @@ jobs:
       - name: Test auto-gate helper
         run: node --test .github/scripts/auto-gate.test.js .github/scripts/codex-outage.test.js .github/scripts/go-inert.test.js
 
+      # The auto-merger's tests had the same gap: .github/auto-merge.md named
+      # them as its coverage, but nothing ran them. They include a run of
+      # auto-merge.yml's own steps against a fake GitHub and a scratch git
+      # origin (#7151), so they need only Node and git, both on the runner.
+      - name: Test auto-merge helper
+        run: node --test .github/scripts/auto-merge*.test.js
+
       # Same rationale again, one layer up: this helper decides whether the web
       # selftest RUNS, and its tests also assert the wiring that gives a red run
       # teeth — that every job in this file is in Build's `needs`, that Build still
@@ -281,6 +288,13 @@ jobs:
       # here in the required Lint job. Built-in node:test, no install step.
       - name: Test stale-external-pr helper
         run: node --test .github/scripts/stale-external-pr.test.js
+
+      # The arm64 macOS legs pin macos-15 while GitHub migrates its floating
+      # arm64 label to macOS 26 — a starved-capacity queue was cancelling legs
+      # that ran zero steps (#6631). The pin has teeth only in a required
+      # check, so it lives here with the other workflow-shape tests.
+      - name: Test the macOS image pin
+        run: node --test .github/scripts/macos-image-pin.test.js
 
       # The container harness's own disk hygiene (#2133): cleanup must run on a
       # FAILING run, and every prune must be scoped to artifacts the harness
@@ -336,15 +350,18 @@ jobs:
         timeout-minutes: 25
         run: scripts/ci-apt-install.sh zsh
 
-      # There is deliberately no "warm alpine:3.20" step here any more (#2521).
-      # It used to live in this job alone, which was the whole problem: FOUR
+      # There is deliberately no "warm alpine:3.20" step here any more (#2521),
+      # and no "build the integration base image" step either (#7896). A warm
+      # step used to live in this job alone, which was the whole problem: FOUR
       # lanes run the full suite — this one, build.yml, auto-release.yml and
-      # stable-release.yml — and the warm only ever reached this one. Both
-      # observed failures landed on lanes that never had it, and the test's own
-      # "base image is pre-pulled by CI" message then misattributed them to
-      # buildkit re-resolving a cached tag. The base is now obtained by the test
-      # binary itself (integration/base_image_test.go), once, with retry, so
-      # every lane and every developer machine gets the same guarantee and no
+      # stable-release.yml (plus sandbox-e2e.yml and the registry-free job) —
+      # and the warm only ever reached this one. Both observed failures landed
+      # on lanes that never had it, and the test's own "base image is
+      # pre-pulled by CI" message then misattributed them to buildkit
+      # re-resolving a cached tag. The base is now obtained AND built by the
+      # test binary itself (integration/base_image_test.go), once, with retry
+      # and the packages installed under its own labelled budget, so every
+      # lane and every developer machine gets the same guarantee and no
       # future workflow can forget it.
 
       # -timeout is explicit rather than Go's default 10m per package (#3580).
@@ -360,8 +377,15 @@ jobs:
       # 2026-09-17, so 30m is ~3x the slowest. This job carries no
       # timeout-minutes (GitHub's 360m default), so the Go-side panic and its
       # goroutine dump always land first here regardless.
+      #
+      # AF_EXECGROUP_SUDO_TEST opts this throwaway runner in to the one test that
+      # starts a root process through passwordless sudo (internal/execgroup,
+      # #7074). It runs only with that set and CI=true, so a developer's shell
+      # exporting CI never starts one. test-macos sets it too.
       - name: Run tests
         if: ${{ !inputs.probe }}
+        env:
+          AF_EXECGROUP_SUDO_TEST: "1"
         run: go test -v -race -count=1 -timeout 30m ./...
 
       # A probe's go test (#4563, docs/dev/probe-runs.md). It uses the same flags
@@ -488,15 +512,18 @@ jobs:
       - name: Run tests
         run: go test -v -race -count=1 -timeout 30m ./...
 
-  # The round-trip image builds must resolve NOTHING against a registry (#2521).
+  # The round-trip image builds must fetch NOTHING over the network — no
+  # registry (#2521), no package mirror (#7896).
   #
   # That property is an absence — no request went out — and the ordinary suite
   # cannot tell an absent request from a healthy network, which is exactly how
   # the first fix attempt shipped believing it had removed a dependency it had
-  # not. This job stands up a second docker daemon with its egress dropped and
-  # measures it directly: the block is proven real, the bug's own reproduction
-  # is re-run (the public base, absent locally, must still fail in `load
-  # metadata`), and only then are the real Dockerfiles built.
+  # not. This job stands up a second docker daemon with its egress AND its
+  # forwarding dropped and measures it directly: the block is proven real, the
+  # bug's own reproduction is re-run (the public base, absent locally, must
+  # still fail in `load metadata`), and only then are the real Dockerfiles
+  # built — with the packages already baked into the seeded base, so a build
+  # that could reach nothing at all still completes.
   #
   # It runs on every PR rather than behind an `integration/**` filter: the thing
   # it protects is a property of the whole test harness, and the change most
@@ -602,8 +629,11 @@ jobs:
           # sweep kills a TERM-ignoring hook inside its own bound, and the
           # launcher oracle releases a scope once systemd-run has exec'd (#3667 —
           # a stub cannot exec, so only a real launcher proves that handoff).
+          # And a stop's job read (#7474): a unit's process, handling its
+          # SIGTERM, reads a real `systemctl --user restart` as a restart and a
+          # `stop` as final, on each systemd generation.
           run_pinned ./internal/systemdunit \
-            '^(TestBoundScopeDiesWithItsOwnerWhileUnboundScopeSurvives|TestUnboundScopeIsASiblingOfTheDaemonUnit|TestStopHookScopesKillsATermIgnoringSurvivorWithinTheBound|TestTheLauncherOracleReleasesAScopeOnceItIsRegistered)$' 4
+            '^(TestBoundScopeDiesWithItsOwnerWhileUnboundScopeSurvives|TestUnboundScopeIsASiblingOfTheDaemonUnit|TestStopHookScopesKillsATermIgnoringSurvivorWithinTheBound|TestTheLauncherOracleReleasesAScopeOnceItIsRegistered|TestRestartJobReadsAsRestartAndStopAsFinal)$' 5
           # Then the RESTORE leg (#3682): a successor daemon adopts a hook run
           # still live in its real scope, and reports it finished only once that
           # scope actually exits. Every other adoption test scripts systemctl,
@@ -868,7 +898,10 @@ jobs:
     # an output, so a probe still skips this through the unmet need.
     needs: [web-selftest-scope]
     if: needs.web-selftest-scope.outputs.heavy == 'true'
-    runs-on: macos-latest
+    # Pinned to the explicit arm64 image while the floating arm64 label
+    # migrates to macOS 26 (#6631); the pin test in Lint holds it until the
+    # revisit.
+    runs-on: macos-15
     # macOS runner minutes bill at 10x Linux; a hung PTY/daemon test must not burn
     # a six-hour default. Sized from the go test budget below: see there.
     timeout-minutes: 45
@@ -935,9 +968,12 @@ jobs:
       # a report and asks the binary for a goroutine dump (SIGUSR2, handled in
       # internal/testguard). It never kills a binary or fails the step; the next
       # step turns each report into a warning annotation.
+      #
+      # AF_EXECGROUP_SUDO_TEST: see the Linux Test job's Run tests step (#7074).
       - name: Run tests
         env:
           AF_STALL_DIR: ${{ runner.temp }}/stall
+          AF_EXECGROUP_SUDO_TEST: "1"
         run: go test -v -race -count=1 -timeout 30m -exec "$PWD/scripts/ci-test-exec.sh" ./...
 
       - name: Report stalled test binaries

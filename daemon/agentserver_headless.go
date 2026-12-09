@@ -9,12 +9,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"strconv"
-	"sync"
 	"syscall"
-	"time"
 
-	"github.com/coder/websocket"
 	"github.com/sachiniyer/agent-factory/agentproto"
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/runtimetoken"
@@ -99,10 +95,11 @@ type tabKeeper interface {
 	// TabsData projects the roster (agent tab first) plus each tab's exit
 	// evidence — the /v1/agent/tabs payload.
 	TabsData() []session.TabData
-	// RecordProcessTabExits probes un-recorded process tabs before a roster
-	// read so a tab whose command already finished does not report a stale
-	// absence — the read side of stampProcessTabExit's restore path.
-	RecordProcessTabExits()
+	// RecordTabExits probes un-recorded PTY tabs (process, and shell since
+	// #7944) before a roster read so a tab whose command already finished does
+	// not report a stale absence — the read side of stampTabExit's restore
+	// path.
+	RecordTabExits()
 	// AddShellTabWithID spawns a shell tab, assigning the daemon-supplied id
 	// verbatim (idempotency key for the replayed create).
 	AddShellTabWithID(id string) (*session.Tab, error)
@@ -112,106 +109,6 @@ type tabKeeper interface {
 	// CloseTabByID closes the tab a stable id names — ErrTabGone when it names
 	// nothing, which the shared envelope maps to 404.
 	CloseTabByID(tabID string) error
-}
-
-// singleFlightArchive makes a second /v1/agent/archive request JOIN the archive
-// already running instead of starting another one (#2997 finding 2).
-//
-// THE PROBLEM IT SOLVES, which is a property of the wire and not of this server:
-// the mutating RPCs are registered through rpcHandler, which discards the request
-// context, so a client that gives up ends the REQUEST and not the server-side
-// mutation. The daemon gives up on its own schedule — AgentArchiveCallTimeout is
-// 3 minutes and the caller's outer bound sits 30s ABOVE it — and then
-// preserveSandboxBeforeReap refuses to reap and says, in its own error text, that
-// "the daemon keeps retrying". That retry is the second actor: it issues another
-// /v1/agent/archive while the first is still inside git add/commit/push on the
-// same worktree.
-//
-// Two concurrent archives on one worktree is the harm — contending on index.lock
-// at best, interleaving a snapshot commit with another's staging at worst.
-//
-// WHY JOIN RATHER THAN REFUSE. A refusal would also stop the overlap, and it was
-// the obvious answer, but it throws away the thing the retry actually needs. The
-// first archive pushes a branch and returns its name to a client that has already
-// hung up, so the daemon never learns it — and preserveSandboxBeforeReap treats an
-// unknown branch as a refusal to reap, so the session stays stuck exactly as it
-// was. Joining turns the retry into the mechanism that RECOVERS the answer: it
-// waits out the in-flight push and returns the same branch, so the loop converges
-// instead of restarting a three-minute operation it will abandon again.
-//
-// WHY NOT CANCELLATION. Threading the request context into the git commands is the
-// other option the issue names, and it requires deciding what cancelling between
-// `add` and `commit` means — a half-staged index is not a state this code can
-// safely leave behind. Joining needs no such decision, because nothing is
-// interrupted.
-//
-// SCOPE: archive only, deliberately. Kill mutates the same workspace and is not
-// fenced here, because blocking a teardown behind a three-minute push is a worse
-// failure than the one being fixed. It is also not reachable from the path above:
-// preserveSandboxBeforeReap refuses to reap when the archive result is unknown, so
-// the retry loop re-archives rather than killing.
-type singleFlightArchive struct {
-	mu     sync.Mutex
-	active *archiveAttempt
-}
-
-// archiveAttempt is one in-flight archive and its eventual result. done is closed
-// once branch/err are written, which is what orders a joiner's read after the
-// leader's write.
-type archiveAttempt struct {
-	done   chan struct{}
-	branch string
-	err    error
-}
-
-// archiveJoinTimeout bounds how long a joining request waits for the archive
-// already running.
-//
-// Set to the CLIENT's own budget for this call, deliberately: a joiner that
-// outwaited its caller would be holding a handler goroutine for an answer nobody
-// is listening for any more, and since every refused reap produces another retry,
-// those would accumulate one per retry for as long as a stalled push lasts —
-// runGitCommand has no timeout of its own, so "as long as" can be unbounded.
-//
-// Expiring is not a regression on today's behaviour: the caller has given up by
-// then either way. What it costs is the joiner's chance to recover the branch,
-// which is only lost in the case where there was no answer to recover.
-var archiveJoinTimeout = session.AgentArchiveCallTimeout
-
-// do runs archive, or joins the one already running and returns its result.
-func (s *singleFlightArchive) do(archive func() (string, error)) (string, error) {
-	s.mu.Lock()
-	if joined := s.active; joined != nil {
-		s.mu.Unlock()
-		timer := time.NewTimer(archiveJoinTimeout)
-		defer timer.Stop()
-		select {
-		case <-joined.done:
-			return joined.branch, joined.err
-		case <-timer.C:
-			// An error, not an empty branch. The caller must read this as "we do not
-			// know", which is what makes it refuse to reap rather than reap onto a
-			// branch that may not exist — the same rule archiveWithin states.
-			return "", fmt.Errorf("an archive of this workspace has been running for over %s and has not finished; "+
-				"not starting a second one against the same worktree", archiveJoinTimeout)
-		}
-	}
-	attempt := &archiveAttempt{done: make(chan struct{})}
-	s.active = attempt
-	s.mu.Unlock()
-
-	attempt.branch, attempt.err = archive()
-
-	// Closed BEFORE the slot is cleared, so a request that grabbed this attempt
-	// microseconds ago gets its result rather than blocking on a channel whose
-	// writer has moved on. Clearing after also means the next caller starts a fresh
-	// archive, which is correct: a completed archive is a snapshot of a moment, and
-	// a later caller wants the state as it is then, not a cached branch name.
-	close(attempt.done)
-	s.mu.Lock()
-	s.active = nil
-	s.mu.Unlock()
-	return attempt.branch, attempt.err
 }
 
 // AgentServerOptions configures a headless agent-server process.
@@ -232,6 +129,16 @@ type AgentServerOptions struct {
 	// SessionEnvPassthrough carries exact operator-approved variable names from
 	// the outer runtime. Values remain in this host's environment.
 	SessionEnvPassthrough []string
+	// SessionEnvEmpty carries the credential-mount pins: names the pane's exec
+	// shim re-asserts defined-and-empty at the last boundary before the agent
+	// execs, so nothing between the container's env and that exec can re-set
+	// them (#7529 R1).
+	SessionEnvEmpty []string
+	// NoTmuxConfig makes every tmux invocation this server runs skip the system
+	// and user config files (-f /dev/null): inside a container the image's
+	// /etc/tmux.conf or a ~/.tmux.conf could otherwise pick default-shell or
+	// write session environment before the agent's exec (#7529 R1).
+	NoTmuxConfig bool
 	// Branch is the exact branch the daemon named for this session (#5571 W2.4).
 	// Empty derives it from this host's own branch_prefix, as before.
 	Branch string
@@ -302,6 +209,12 @@ func RunAgentServer(opts AgentServerOptions, stdout io.Writer) error {
 		config.InstallAgentPolicy(policy)
 	}
 
+	// Set before any session work: from here on every tmux invocation this
+	// process runs skips the repo/image's config files (#7529 R1).
+	if opts.NoTmuxConfig {
+		tmux.SetNoConfigFiles(true)
+	}
+
 	// LoadConfig honors cors_allowed_origins/default_program for a configured
 	// host; a sandbox with no config file falls back to defaults.
 	cfg, err := config.LoadConfig()
@@ -321,8 +234,16 @@ func RunAgentServer(opts AgentServerOptions, stdout io.Writer) error {
 	// program_overrides must apply while the key is still the key —
 	// resolving "claude" to an absolute path first would make
 	// program_overrides.claude unreachable (#5578 review).
+	//
+	// A launch-class resolve: when the project's config cannot be read in time
+	// it fails the create with an actionable error instead of resolving the key
+	// through the global program_overrides (#7077).
 	if !opts.ProgramResolved {
-		program = session.ResolveProgramForPath(opts.RepoPath, program)
+		resolved, rerr := session.ResolveProgramForPath(opts.RepoPath, program)
+		if rerr != nil {
+			return fmt.Errorf("af agent-server: %w", rerr)
+		}
+		program = resolved
 	}
 	// The daemon sends the configured program name and flags, never its own
 	// auto-detected path — this host's filesystem is where the executable must
@@ -336,9 +257,17 @@ func RunAgentServer(opts AgentServerOptions, stdout io.Writer) error {
 		return fmt.Errorf("af agent-server: %w", rerr)
 	}
 	if loginPATH != "" {
-		// The session directory holding the staged af keeps PATH precedence
-		// over whatever the login profile put first (#5877).
-		loginPATH = session.PinPATHDir(loginPATH, session.SessionBinDir(os.Args[0]))
+		// The directory holding the staged af keeps PATH precedence over
+		// whatever the login profile put first (#5877). The launch exports it
+		// — the session dir's colon-free spelling, or the af-owned indirection
+		// when the session dir contains ':' (#7770) — so the pin lands on the
+		// entry the launch actually put on PATH; a hand-run server with no
+		// export keeps pinning the staged binary's own dir.
+		pinDir, perr := session.PanePathDir(os.Args[0], os.Getenv(session.SessionPathDirEnv))
+		if perr != nil {
+			return fmt.Errorf("af agent-server: %w", perr)
+		}
+		loginPATH = session.PinPATHDir(loginPATH, pinDir)
 		if err := os.Setenv("PATH", loginPATH); err != nil {
 			log.WarningLog.Printf("agent-server: could not adopt login-shell PATH for the agent pane: %v", err)
 		}
@@ -362,6 +291,7 @@ func RunAgentServer(opts AgentServerOptions, stdout io.Writer) error {
 		// pins it against the sandbox's own program_overrides.
 		ProgramResolved:       opts.ProgramResolved && resolvedProgram != "",
 		SessionEnvPassthrough: opts.SessionEnvPassthrough,
+		SessionEnvEmpty:       opts.SessionEnvEmpty,
 		// The outer daemon hands the callback pair to this process's environment
 		// through the provisioner's env file; a sandbox provisioned WITHOUT one
 		// (mint refused, or remote forwarding off) can never serve an af verb —
@@ -396,7 +326,20 @@ func RunAgentServer(opts AgentServerOptions, stdout io.Writer) error {
 	if sdErr != nil {
 		return fmt.Errorf("agent-server: %w", sdErr)
 	}
-	if err := instance.InstallDurableRebuildTeardown(sessionDir, session.RebuildTeardownKey(opts.RepoPath, opts.Title)); err != nil {
+	if err := installAgentServerRebuildCallbacks(instance, sessionDir, opts.RepoPath, opts.Title); err != nil {
+		return fmt.Errorf("agent-server: %w", err)
+	}
+	// The swap recorder's terminal record + discard tombstone survive an
+	// agent-server restart in the same session dir (#7793): without this, a
+	// restarted server answers anonymous "none" for a swap it already settled,
+	// a settled host probes scopeUnknown, and the durable in-flight record's
+	// restart reconcile fences the row forever. Rehydrate before AgentServer()
+	// builds the localAgentServer whose recorder it backs. The install probes
+	// the session dir first (#7907): a dir this server's uid cannot write is
+	// surfaced loudly at startup rather than discovered at the first swap —
+	// where master's checkpoint still unlinks the old record or refuses the
+	// rotation exactly as it always did.
+	if err := instance.InstallDurableAccountSwapRecord(sessionDir, session.RebuildTeardownKey(opts.RepoPath, opts.Title)); err != nil {
 		return fmt.Errorf("agent-server: %w", err)
 	}
 
@@ -493,6 +436,27 @@ func RunAgentServer(opts AgentServerOptions, stdout io.Writer) error {
 	return nil
 }
 
+// installAgentServerRebuildCallbacks arms the durable callbacks a rebuilding
+// respawn requires on the in-sandbox agent-server — and states the one it
+// deliberately does NOT arm.
+//
+// The teardown obligation gets a marker file in the session dir (#5824):
+// durable state THIS process can write. The sibling durable callback — the
+// branch-ownership arm — gets an explicit nil waiver instead of an install:
+// it is a whole-row persist, and this process owns no session row — the row
+// lives in the driving daemon's store, which installs its own writer on the
+// respawn whose rebuilds reach this host. Nil keeps the pre-add arm
+// in-memory only — the same posture every create path carries, since no
+// create path installs a writer either — and it must keep firing nothing
+// rather than refusing: a refusal would break agent-server relaunch.
+func installAgentServerRebuildCallbacks(instance *session.Instance, sessionDir, repoPath, title string) error {
+	if err := instance.InstallDurableRebuildTeardown(sessionDir, session.RebuildTeardownKey(repoPath, title)); err != nil {
+		return err
+	}
+	instance.SetBranchOwnershipNotify(nil)
+	return nil
+}
+
 // newMux builds the single-workspace route table. The control plane mirrors the
 // session.AgentServer interface 1:1 under /v1/agent/* (the contract PR2's
 // remoteAgentServer speaks), and the WS PTY + events planes are served at the
@@ -515,6 +479,10 @@ func (hs *headlessServer) newMux() *http.ServeMux {
 	mux.HandleFunc("/v1/agent/preview", rpcHandler(hs.Preview))
 	mux.HandleFunc("/v1/agent/alive", rpcHandler(hs.Alive))
 	mux.HandleFunc("/v1/agent/send-prompt", rpcHandler(hs.SendPrompt))
+	// The #7545 staged-draft recheck, ferried for the daemon's watch (#7546).
+	// Internal like the rest of /v1/agent/* — daemon-to-agent-server only,
+	// same token gate as send-prompt, never a public API surface.
+	mux.HandleFunc("/v1/agent/bound-draft-still-staged", rpcHandler(hs.BoundDraftStillStaged))
 	// Compatibility tripwire for older daemons. The behavior is gone, but an
 	// old caller gets migration guidance instead of a successful no-op.
 	mux.HandleFunc("/v1/agent/tap-enter", rpcHandler(hs.RemovedAutoYes))
@@ -534,6 +502,7 @@ func (hs *headlessServer) newMux() *http.ServeMux {
 	// "account-swap" feature.
 	mux.HandleFunc("/v1/agent/swap-account", rpcHandler(hs.SwapAccount))
 	mux.HandleFunc("/v1/agent/swap-account-status", rpcHandler(hs.SwapAccountStatus))
+	mux.HandleFunc("/v1/agent/swap-account-discard", rpcHandler(hs.DiscardAccountNext))
 	// The W4.3 tab surface (#5571): stable-id create/close and the roster with
 	// exit evidence, over the same envelope dispatch. These are the routes the
 	// "tab-api" feature token on /v1/health advertises.
@@ -589,6 +558,15 @@ var agentServerWireFeatures = []string{
 	// "account-swap": POST /v1/agent/swap-account — rotate the staged account
 	// scope in and relaunch the agent on it (#5571 W7.6).
 	session.AccountSwapFeature,
+	// "account-swap-discard": POST /v1/agent/swap-account-discard — drop the
+	// staged scope serialized with the swap, tombstoning the swap's id so a
+	// queued request can never commit it (#7773 R2).
+	session.AccountSwapDiscardFeature,
+	// "account-swap-scoped-stage": the swap-account staging protocol under
+	// which the daemon stages at account.next.<swap-id> and the request's
+	// scoped_stage marker says which spelling this server's rename consumes
+	// (#7793). A server without it still rotates the shared account.next.
+	session.AccountSwapScopedStageFeature,
 	// "tab-restore": a restart adoption's Launch carries the roster; survivors
 	// are rebound, never re-run (W1.4, #6162).
 	session.TabRestoreFeature,
@@ -635,75 +613,6 @@ type agentLifecycleRequest struct {
 	Conversation *session.AgentConversationData `json:"conversation,omitempty"`
 }
 
-// agentOKResponse is the acknowledgement for the no-return interface methods.
-type agentOKResponse struct {
-	OK bool `json:"ok"`
-	// Conversation is the conversation a launch came up on (#5571 W7.2); the
-	// daemon records it as it does for a local session.
-	Conversation *session.AgentConversationData `json:"conversation,omitempty"`
-	// TabsRestored / TabsGone answer a restart adoption's Tabs.
-	TabsRestored []string `json:"tabs_restored,omitempty"`
-	TabsGone     []string `json:"tabs_gone,omitempty"`
-}
-
-func (hs *headlessServer) Provision(req agentLifecycleRequest, resp *agentOKResponse) error {
-	if hs.inst != nil && req.SiblingTabs > 0 {
-		hs.inst.SetPersistedSiblingTabs(req.SiblingTabs)
-	}
-	if err := hs.as.Provision(req.FirstTimeSetup); err != nil {
-		return err
-	}
-	resp.OK = true
-	return nil
-}
-
-func (hs *headlessServer) launchWorkspace(req agentLifecycleRequest, resp *agentOKResponse) error {
-	// A restore-launch that carries the recorded conversation must not respawn a
-	// vanished agent onto a guessed one (#4797): see RefuseGuessedRespawn.
-	if req.RestartAdoption && !req.FirstTimeSetup && req.Conversation != nil && hs.inst != nil {
-		if err := hs.inst.RefuseGuessedRespawn(*req.Conversation); err != nil {
-			return err
-		}
-	}
-	if hs.adopted && !req.FirstTimeSetup && hs.inst != nil {
-		return hs.launchAdopted(req, resp)
-	}
-	var codexSnap session.ConversationCaptureSnapshot
-	codex := tmux.DetectAgentFromCommand(hs.program) == tmux.ProgramCodex
-	if hs.inst != nil && req.FirstTimeSetup && req.Conversation != nil && req.Conversation.HasID() {
-		// A resume flag for a transcript this host does not hold makes the agent
-		// exit on launch, so a fresh workspace starts a new conversation instead.
-		if session.ConversationResumableHere(hs.program, hs.inst.GetWorktreePath(), *req.Conversation) {
-			hs.inst.SetResumeConversation(*req.Conversation)
-		} else {
-			log.InfoLog.Printf("agent-server: conversation %s is not in this host's %s store; starting a new conversation",
-				req.Conversation.ID, req.Conversation.Agent)
-		}
-	}
-	if codex && hs.inst != nil {
-		// Before the spawn, so the capture can tell the new rollout from old ones.
-		// Correlated against the directory the launch command actually runs the
-		// agent in (an `env -C DIR codex` moves it off the worktree), not the
-		// worktree; unscoped when that is not provable (#5861).
-		codexSnap = session.BeginConversationCaptureAtCodexHomeAndWorkingDir(
-			codexHomeFor(hs.program, hs.inst.GetWorktreePath()),
-			session.LaunchCaptureWorkingDir(hs.program, hs.inst.GetWorktreePath()))
-	}
-	if err := hs.as.Launch(req.FirstTimeSetup); err != nil {
-		return err
-	}
-	resp.OK = true
-	if hs.inst == nil {
-		return nil
-	}
-	if conv := hs.inst.AgentConversation(); conv.HasID() {
-		resp.Conversation = &conv
-	} else if codex {
-		hs.captureCodexConversation(codexSnap)
-	}
-	return nil
-}
-
 // agentExposeResponse is StreamEndpoint over the wire — where this session's data
 // plane is reachable. For the local runtime it is Local=true with an empty URL;
 // the driver then dials the WS stream on this same listener.
@@ -736,6 +645,16 @@ type agentSnapshotResponse struct {
 	// client can distinguish a reported miss from a server that predates the
 	// field.
 	Captured bool `json:"captured"`
+	// Reflow marks an updated frame attributed to a viewer resize (#7434) —
+	// churn a no-indicator agent must not answer an attention request with.
+	// Always sent like Captured so a new client can tell a real "not reflow"
+	// from a server that predates the field; the client's absent→false
+	// resolution makes the two indistinguishable by design.
+	Reflow bool `json:"reflow"`
+	// DialogHold is this server's trust gate holding a launch dialog on an
+	// unchanged pane past the settle time (#7635); omitted when there is none.
+	// A daemon that predates the field ignores it.
+	DialogHold *session.DialogHold `json:"dialog_hold,omitempty"`
 	// Conversation is the conversation identity once the server has one
 	// (#5571 W7.2); omitted until then.
 	Conversation *session.AgentConversationData `json:"conversation,omitempty"`
@@ -752,6 +671,8 @@ func (hs *headlessServer) Snapshot(_ struct{}, resp *agentSnapshotResponse) erro
 	resp.Content = obs.Content
 	resp.ModelChange = obs.ModelChange
 	resp.Captured = obs.Captured
+	resp.Reflow = obs.Reflow
+	resp.DialogHold = obs.DialogHold
 	if hs.inst != nil {
 		if conv := hs.inst.AgentConversation(); conv.HasID() {
 			resp.Conversation = &conv
@@ -783,16 +704,17 @@ type agentPreviewResponse struct {
 	// it was measured (0 and "unmeasured" differ, #3169).
 	LinesAbove      int  `json:"lines_above,omitempty"`
 	LinesAboveKnown bool `json:"lines_above_known,omitempty"`
-	// The grid answer: Grid is one line per pane row, the cursor is 0-based,
-	// Rows/Cols are the pane's measured size when HasSize.
-	HasGrid   bool   `json:"has_grid,omitempty"`
-	Grid      string `json:"grid,omitempty"`
-	HasCursor bool   `json:"has_cursor,omitempty"`
-	CursorRow int    `json:"cursor_row,omitempty"`
-	CursorCol int    `json:"cursor_col,omitempty"`
-	HasSize   bool   `json:"has_size,omitempty"`
-	Rows      uint16 `json:"rows,omitempty"`
-	Cols      uint16 `json:"cols,omitempty"`
+	// The grid answer: Grid is one line per pane row, 0-based cursor, measured size.
+	HasGrid       bool   `json:"has_grid,omitempty"`
+	Grid          string `json:"grid,omitempty"`
+	HasCursor     bool   `json:"has_cursor,omitempty"`
+	CursorRow     int    `json:"cursor_row,omitempty"`
+	CursorCol     int    `json:"cursor_col,omitempty"`
+	HasVisibility bool   `json:"has_visibility,omitempty"`
+	CursorVisible bool   `json:"cursor_visible,omitempty"`
+	HasSize       bool   `json:"has_size,omitempty"`
+	Rows          uint16 `json:"rows,omitempty"`
+	Cols          uint16 `json:"cols,omitempty"`
 }
 
 func (hs *headlessServer) Preview(req agentPreviewRequest, resp *agentPreviewResponse) error {
@@ -829,9 +751,8 @@ func (hs *headlessServer) Preview(req agentPreviewRequest, resp *agentPreviewRes
 		// back to it when HasGrid is absent.
 		return nil
 	}
-	resp.HasGrid, resp.Grid = true, string(pane.Screen)
-	resp.HasCursor, resp.CursorRow, resp.CursorCol = pane.HasCursor, pane.CursorRow, pane.CursorCol
-	resp.HasSize, resp.Rows, resp.Cols = pane.HasSize, pane.Rows, pane.Cols
+	resp.HasGrid, resp.Grid, resp.HasCursor, resp.CursorRow, resp.CursorCol, resp.HasVisibility, resp.CursorVisible, resp.HasSize, resp.Rows, resp.Cols =
+		true, string(pane.Screen), pane.HasCursor, pane.CursorRow, pane.CursorCol, pane.HasVisibility, pane.CursorVisible, pane.HasSize, pane.Rows, pane.Cols
 	if pane.HasModes {
 		resp.Modes, resp.HasModes = pane.Modes, true
 	}
@@ -876,6 +797,24 @@ func (hs *headlessServer) SendPrompt(req agentSendPromptRequest, resp *agentSend
 	return nil
 }
 
+// agentBoundDraftStillStagedResponse carries only the closed enum: the
+// daemon phrases each verdict itself, so the wire can never carry text the
+// attention flag or logs might repeat (#7546 — no prompt-derived content
+// crosses this route; none crosses any route beyond the send that already
+// delivered it).
+type agentBoundDraftStillStagedResponse struct {
+	Read session.StagedDraftRead `json:"read"`
+}
+
+// BoundDraftStillStaged asks the in-sandbox session where the last send's
+// bound composer evidence sits — the same session.StagedDraftChecker read the
+// daemon's watch runs locally, answered on the side that owns the pane.
+func (hs *headlessServer) BoundDraftStillStaged(_ struct{}, resp *agentBoundDraftStillStagedResponse) error {
+	read, _ := session.BoundDraftStillStaged(hs.as)
+	resp.Read = read
+	return nil
+}
+
 func (hs *headlessServer) RemovedAutoYes(_ struct{}, _ *agentOKResponse) error {
 	return config.RemovedAutoYesError()
 }
@@ -906,95 +845,20 @@ func (hs *headlessServer) Kill(_ struct{}, resp *agentOKResponse) error {
 	if err := hs.as.Kill(false); err != nil {
 		return err
 	}
+	// This RPC retires the generation's durable swap record (#7897): af
+	// sessions kill and create-cleanup remove the session's row here, and
+	// archive teardown retires it on a row it keeps — safe because archive
+	// refuses a session with an in-flight swap (daemon/archive.go). Signal-
+	// driven kills of the same backend — a host reboot's SIGTERM through
+	// shutdownWorkspace, a restart's pre-launch stopUnadoptedServer — never
+	// reach this handler, so the record survives for the reattach's restart
+	// to rehydrate in this session dir. A record can also outlive its row —
+	// af reset, or a kill a dead server never answered — which is harmless:
+	// it sits in a mktemp session dir no later generation reuses, so nothing
+	// ever loads it into a new generation's recorder.
+	if hs.inst != nil {
+		hs.inst.RetireDurableAccountSwapRecord()
+	}
 	resp.OK = true
-	return nil
-}
-
-// --- WS data plane: single-workspace variants of the daemon handlers -------
-
-// streamHandler upgrades GET /v1/sessions/{id}/stream to a WebSocket and fans the
-// single workspace's PTY stream. It is the controlServer.streamHandler shape with
-// the Manager lookup replaced by the one AgentServer this server owns — the id is
-// vestigial (there is exactly one workspace) but the path matches the daemon so a
-// driver reuses the identical client. Subscribe happens BEFORE the upgrade so a
-// bad cursor or an un-launched workspace returns an HTTP error envelope.
-func (hs *headlessServer) streamHandler(w http.ResponseWriter, r *http.Request) {
-	since, err := parseSince(r.URL.Query().Get("since"))
-	if err != nil {
-		writeHTTPError(w, r, http.StatusBadRequest, err)
-		return
-	}
-	tab, err := parseTab(r.URL.Query().Get("tab"))
-	if err != nil {
-		writeHTTPError(w, r, http.StatusBadRequest, err)
-		return
-	}
-	// The same binding selection the daemon's streamHandler makes (#5571 W4.3):
-	// a ?tab_id= binds the id-native plane — which the in-sandbox server's local
-	// AgentServer always has — and a missing ?tab_id= stays an ordinal for
-	// legacy drivers that predate the parameter. This supersedes the "ordinal
-	// only" rule this handler used to carry: the sandbox's tab set is no longer
-	// fixed now that /v1/agent/tab-create can grow it, so an id-addressed
-	// connection must NEVER re-resolve through a shifting ordinal.
-	binding, err := bindTab(hs.as, hs.inst, r.URL.Query().Get("tab_id"), tab)
-	if err != nil {
-		writeHTTPError(w, r, httpStatusForTab(err), err)
-		return
-	}
-	sub, err := binding.subscribe(since)
-	if err != nil {
-		writeHTTPError(w, r, httpStatusForTab(err), err)
-		return
-	}
-	w.Header().Set(streamSeqHeader, strconv.FormatUint(uint64(sub.Seq()), 10))
-	// The token gate (withAuth) and CORS allow-list already authenticated the
-	// handshake; InsecureSkipVerify defers the Origin check to that gate, exactly
-	// as the daemon's streamHandler does.
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
-	if err != nil {
-		_ = sub.Close()
-		return
-	}
-	servePTYStream(binding, sub, conn)
-}
-
-// streamInfoHandler answers GET /v1/sessions/{id}/stream-info with where the
-// stream is reachable. For the local runtime that is the relative stream path on
-// this same listener.
-func (hs *headlessServer) streamInfoHandler(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	ep, err := hs.as.Expose()
-	if err != nil {
-		writeHTTPError(w, r, http.StatusInternalServerError, err)
-		return
-	}
-	resp := streamInfoResponse{Local: ep.Local}
-	if ep.URL != "" {
-		resp.URL = ep.URL
-	} else {
-		resp.URL = localStreamPath(authoritativeStreamTarget(id, ""))
-	}
-	writeHTTPSuccess(w, r, resp)
-}
-
-// eventsHandler upgrades GET /v1/events for surface parity with the daemon. The
-// hub is quiet on a single-workspace server (no orchestrator mutations), so this
-// proves the plane upgrades and stays alive under the token gate rather than
-// carrying session lifecycle events.
-func (hs *headlessServer) eventsHandler(w http.ResponseWriter, r *http.Request) {
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
-	if err != nil {
-		return
-	}
-	serveEvents(hs.events, conn)
-}
-
-// WorkspaceFacts measures this server's workspace for the daemon's kill
-// confirmation (#5571 W8.2). Read-only: git status/rev-list/for-each-ref/reflog.
-func (hs *headlessServer) WorkspaceFacts(_ struct{}, resp *session.WorkspaceFacts) error {
-	if hs.inst == nil {
-		return fmt.Errorf("this agent-server has no workspace")
-	}
-	*resp = session.MeasureWorkspaceAt(hs.inst.GetWorktreePath(), hs.inst.Path)
 	return nil
 }

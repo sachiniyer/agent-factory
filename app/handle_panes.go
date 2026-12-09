@@ -2,6 +2,7 @@ package app
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/sachiniyer/agent-factory/keys"
@@ -41,7 +42,18 @@ func (m *home) openPaneWindow(instance *session.Instance, tab int) *store.OpenPa
 	if p == nil {
 		return nil
 	}
-	w := ui.NewTabbedWindow(ui.NewTabPane(m.newTabPaneSource()), p)
+	tp := ui.NewTabPane(m.newTabPaneSource())
+	// The create form's row carries OpCreating while it is only being named;
+	// the store tells the off-loop capture which row that is (#7407).
+	naming := m.store
+	tp.SetNamingCheck(func(inst *session.Instance) bool {
+		return inst != nil && naming.Naming() == inst
+	})
+	// The web/vscode placeholder reads the freshest listener state the health
+	// poll landed, so its "where is the web UI" line tracks the real bound
+	// address instead of guessing the default (#7811).
+	tp.SetWebUIHint(m.currentWebUIHint)
+	w := ui.NewTabbedWindow(tp, p)
 	// Wire the pane's mouse identity (#1024 R4): its zone ids are keyed by
 	// the same region id the focus ring and layout use, stable for the
 	// window's life.
@@ -121,10 +133,17 @@ func (m *home) paneMatchesSelection(p *store.OpenPane) bool {
 func (m *home) handleOpenPane() (tea.Model, tea.Cmd) {
 	selected := m.store.GetSelectedInstance()
 	if selected == nil {
-		return m, nil
+		return m, m.handleNotice(m.tabRosterRefusal("open a pane"))
+	}
+	// An archived binding can never hold a pane — pruneDeadPanes reaps it on
+	// sight — so an unguarded `s` opened a pane that vanished in the same
+	// update with nothing said (#7700). Lost/dead rows are different: their
+	// fallback content DOES render, so `s` works there (#5260).
+	if selected.IsArchived() {
+		return m, m.handleNotice(fmt.Errorf("cannot open a pane on archived session %q; restore it first (af sessions restore)", selected.Title))
 	}
 	if selected.HasInFlightOp() {
-		return m, nil
+		return m, m.handleNotice(fencedRowNotice(selected))
 	}
 	return m.openOrFocusPane(selected, m.store.ActiveTab())
 }
@@ -193,12 +212,12 @@ func (m *home) splitPaneUnavailableNotice() error {
 // handleHidePane dispatches the `x` key: hide the FOCUSED pane back to the
 // background (§2.3). The pane leaves the workspace and the remaining panes
 // re-divide the width; the tab keeps running — nothing is killed (killing
-// tabs stays `w`, killing instances stays `D`). With focus on the tree or
-// the automations section `x` is a no-op.
+// tabs stays `w`, killing instances stays `D`). With no focused pane the
+// key answers rather than reading as a dead key (#7700).
 func (m *home) handleHidePane() (tea.Model, tea.Cmd) {
 	p := m.focusedOpenPane()
 	if p == nil {
-		return m, nil
+		return m, m.handleNotice(errors.New("x hides a focused pane — focus one first"))
 	}
 	m.hidePane(p)
 	return m, m.selectionChanged()
@@ -272,7 +291,7 @@ func (m *home) focusAdjacentPane(delta int) tea.Cmd {
 	if m.panePreviewTxn != nil {
 		m.suppressActivePanePreview()
 		m.cancelPanePreview(true)
-		refresh = m.panesRefresh(m.attached.Load())
+		refresh, _ = m.panesRefresh(m.attached.Load())
 	}
 	if delta == 0 || len(m.visiblePanes) < 2 {
 		return refresh
@@ -593,15 +612,18 @@ func (m *home) focusTreeForNav() {
 }
 
 // enterPane enters interactive mode on a SPECIFIC pane — the keyboard
-// focused-pane target and the mouse click-to-interact target (§2.5). Tree-focus
-// Enter still resolves through the sidebar selection; callers that already have
-// a pane binding enter that pane directly. Remote/non-embeddable panes fall
-// back to the full-screen attach of the pane's tab, mirroring handleEnter's
-// remote branch; guard errors surface the same way. A non-nil replayKey is the
-// keystroke that triggered the entry and is forwarded into the pane once
-// interactive mode is live (#1576) — the keyboard focused-pane Enter passes it
-// so the first Enter reaches the agent; the mouse click passes nil (no
-// keystroke to forward).
+// focused-pane Enter, the implicit unbound-letter switch, and the mouse
+// click-to-interact target (§2.5). Tree-focus Enter still resolves through the
+// sidebar selection; callers that already have a pane binding enter that pane
+// directly. Remote/non-embeddable panes fall back to the full-screen attach of
+// the pane's tab, mirroring handleEnter's remote branch — EXCEPT for a typing
+// trigger: a rune is pane input, not an attach verb, and a pane that cannot
+// embed has nothing to type into, so it is consumed in place (#4722). Guard
+// errors surface the same way. A non-nil replayKey is the keystroke that
+// triggered the entry; it reaches the pane only if it is a plain printable
+// character (isSwitchTypingKey) — the letter switch passes its rune so the
+// first keystroke types itself (#1576 kept under #4722 Option 3), while Enter
+// and the click pass nil (a mode switch and no keystroke at all).
 func (m *home) enterPane(p *store.OpenPane, replayKey *tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if p == nil {
 		return m, nil
@@ -636,8 +658,11 @@ func (m *home) enterPane(p *store.OpenPane, replayKey *tea.KeyMsg) (tea.Model, t
 	if instErr := interactiveGuard(p.Instance()); instErr != nil {
 		return m, tea.Batch(commitCmd, m.handleGuardResult(instErr))
 	}
-	if p.Instance() == nil || p.Instance().IsCreating() {
+	if p.Instance() == nil {
 		return m, commitCmd
+	}
+	if p.Instance().IsCreating() {
+		return m, tea.Batch(commitCmd, m.handleNotice(inFlightOpNotice(p.Instance())))
 	}
 	// A web tab has no PTY, so it can neither embed nor attach — it is only
 	// viewable in the web UI. The tree Enter path guards this before dispatching;
@@ -649,7 +674,15 @@ func (m *home) enterPane(p *store.OpenPane, replayKey *tea.KeyMsg) (tea.Model, t
 		return m, tea.Batch(commitCmd, m.handleNotice(webErr))
 	}
 	if liveSessionName(p.Instance(), p.Tab()) == "" {
-		// Not embeddable (remote): the full-screen attach of this pane's tab.
+		// Not embeddable (remote, or a tab with no PTY): Enter and the click
+		// fall back to this pane's full-screen attach — they are interact
+		// verbs. A typed rune is pane INPUT, not a verb: for a pane that
+		// cannot embed there is nothing to type into, so the switch consumes
+		// it in place rather than surprising the user with a full-screen
+		// attach on a stray keystroke (#4722).
+		if replayKey != nil && isSwitchTypingKey(*replayKey) {
+			return m, commitCmd
+		}
 		mod, attachCmd := m.handleEnterPane(p)
 		return mod, tea.Batch(commitCmd, attachCmd)
 	}
@@ -665,8 +698,11 @@ func (m *home) enterPane(p *store.OpenPane, replayKey *tea.KeyMsg) (tea.Model, t
 // routing — but reads the pane's binding instead of the tree selection.
 func (m *home) handleEnterPane(p *store.OpenPane) (tea.Model, tea.Cmd) {
 	instance := p.Instance()
-	if instance == nil || instance.IsCreating() {
+	if instance == nil {
 		return m, nil
+	}
+	if instance.IsCreating() {
+		return m, m.handleNotice(inFlightOpNotice(instance))
 	}
 	if err := interactiveGuard(instance); err != nil {
 		return m, m.handleGuardResult(err)

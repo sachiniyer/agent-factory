@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -310,37 +311,90 @@ func newHarness(t *testing.T) *harness {
 	return h
 }
 
+// buildCleanupMargin is the headroom buildDeadlineContext reserves below the
+// test binary's own deadline, so a cancelled `go build` still leaves room to
+// report its failure and run package cleanup before the -timeout panic lands.
+const buildCleanupMargin = 30 * time.Second
+
+// buildDeadlineContext bounds an in-test `go build` ONLY by the test binary's
+// own deadline — t.Deadline() minus buildCleanupMargin — never by a fixed
+// wall-clock bound, the shape that killed a still-progressing build at 90s on
+// a loaded macOS runner (#8051). With no deadline in effect the build is
+// unbounded.
+func buildDeadlineContext(t *testing.T) (context.Context, context.CancelFunc) {
+	if deadline, ok := t.Deadline(); ok {
+		return context.WithDeadline(context.Background(), deadline.Add(-buildCleanupMargin))
+	}
+	return context.Background(), func() {}
+}
+
+// integrationBinOnce builds the af binary every harness and daemon test in
+// this package execs ONCE per package run (#8051): all callers share the one
+// path, so a loaded runner pays the build cost a single time instead of once
+// per test — and the by-path daemon reaper (stopDaemons) still names exactly
+// this run's daemons.
+var (
+	integrationBinOnce sync.Once
+	integrationBinDir  string
+	integrationBinPath string
+	integrationBinErr  error
+)
+
+// removeIntegrationBinaries deletes the once-per-package build directories
+// (native and static). TestMain calls it, NOT t.Cleanup: both binaries are
+// cached across every test in the package, so a per-test cleanup would delete
+// a binary the next test still resolves to — the same shape as session's
+// removeAFRelayBinary (#3842).
+func removeIntegrationBinaries() {
+	if integrationBinDir != "" {
+		_ = os.RemoveAll(integrationBinDir)
+	}
+	if integrationStaticBinDir != "" {
+		_ = os.RemoveAll(integrationStaticBinDir)
+	}
+}
+
 func buildBinary(t *testing.T) string {
 	t.Helper()
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("runtime.Caller failed")
+	integrationBinOnce.Do(func() {
+		_, file, _, ok := runtime.Caller(0)
+		if !ok {
+			integrationBinErr = errors.New("runtime.Caller failed")
+			return
+		}
+		repoRoot := filepath.Dir(filepath.Dir(file))
+		// StopDaemon's PID-file reclaim path binds the candidate to THIS home via
+		// pidBelongsToThisHome, whose classifier (classifyDaemonHome) deliberately
+		// does NOT apply the isTestBinaryArgs heuristic to a recorded PID, so a
+		// binary under /tmp/Test* or /tmp/go-build* is reclaimable. The HOST-WIDE
+		// pgrep scan the SIGTERM fallback uses still applies that heuristic
+		// (pgrepDaemonCandidates), and t.TempDir() names paths under /tmp/Test*;
+		// a daemon built there would be invisible to that scan. Build the binary
+		// into a temp dir that does NOT trip the host-scan filter — the same trick
+		// daemon/stopall_test.go's fakeBinDir uses to keep its fake daemons out of
+		// /tmp/Test*.
+		dir, err := os.MkdirTemp("", "af-integration-bin")
+		if err != nil {
+			integrationBinErr = fmt.Errorf("make bin dir: %w", err)
+			return
+		}
+		integrationBinDir = dir
+		bin := filepath.Join(dir, "af")
+		ctx, cancel := buildDeadlineContext(t)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "go", "build", "-o", bin, repoRoot)
+		cmd.Dir = repoRoot
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			integrationBinErr = fmt.Errorf("go build failed: %w\n%s", err, out)
+			return
+		}
+		integrationBinPath = bin
+	})
+	if integrationBinErr != nil {
+		t.Fatalf("%v", integrationBinErr)
 	}
-	repoRoot := filepath.Dir(filepath.Dir(file))
-	// StopDaemon's PID-file reclaim path binds the candidate to THIS home via
-	// pidBelongsToThisHome, whose classifier (classifyDaemonHome) deliberately
-	// does NOT apply the isTestBinaryArgs heuristic to a recorded PID, so a
-	// binary under /tmp/Test* or /tmp/go-build* is reclaimable. The HOST-WIDE
-	// pgrep scan the SIGTERM fallback uses still applies that heuristic
-	// (pgrepDaemonCandidates), and t.TempDir() names paths under /tmp/Test*;
-	// a daemon built there would be invisible to that scan. Build the binary
-	// into a temp dir that does NOT trip the host-scan filter — the same trick
-	// daemon/stopall_test.go's fakeBinDir uses to keep its fake daemons out of
-	// /tmp/Test*.
-	binDir, err := os.MkdirTemp("", "af-integration-bin")
-	if err != nil {
-		t.Fatalf("make bin dir: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(binDir) })
-	bin := filepath.Join(binDir, "af")
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "go", "build", "-o", bin, repoRoot)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("go build failed: %v\n%s", err, out)
-	}
-	return bin
+	return integrationBinPath
 }
 
 func setupGitRepo(t *testing.T) string {
@@ -599,9 +653,10 @@ func readDaemonPID(t *testing.T, home string) int {
 // TestDaemonLifecycleRecoversFromStaleSocketAndDeadDaemon starts three, and each
 // new daemon overwrites the entry naming its predecessor. The predecessors are
 // precisely the daemons that were found still running eleven days later, so a
-// reaper that follows the PID file cannot see the ones that leak. h.bin is a
-// per-run t.TempDir() path, so "every live process running THIS binary" names
-// this test's daemons and nothing else on the machine.
+// reaper that follows the PID file cannot see the ones that leak. bin is a
+// once-per-package path (buildBinary/buildStaticBinary), so "every live
+// process running THIS binary" names this package run's daemons — the test's
+// own, plus any an earlier test leaked — and nothing else on the machine.
 //
 // daemon.StopOrphanDaemons is deliberately NOT used: it classifies any process
 // whose argv starts /tmp/Test… as a test binary and skips it (isTestBinaryArgs),

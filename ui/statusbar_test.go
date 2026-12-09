@@ -76,11 +76,11 @@ func TestMenuNarrowWidthKeepsHelpAndQuit(t *testing.T) {
 	}
 
 	// At a roomy width nothing is dropped: both scroll keys still render, and
-	// their copy scopes the binding to AF's preview rather than attached input.
+	// their copy names the pane they scroll rather than the attached input.
 	// The pair shares one chip (#2580) — the description said the same thing
 	// twice when each key printed its own.
 	m.SetSize(200, 1)
-	assert.Contains(t, m.String(), "ctrl+u/ctrl+d preview scroll", "no drops at full width")
+	assert.Contains(t, m.String(), "ctrl+u/ctrl+d scroll pane", "no drops at full width")
 	assert.Contains(t, m.String(), "q quit")
 }
 

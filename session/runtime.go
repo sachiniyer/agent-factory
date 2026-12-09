@@ -170,6 +170,27 @@ type ProvisionSpec struct {
 	// never from a repository's own config. Empty with a non-empty Account means
 	// the target is not licensed and the provision refuses rather than send.
 	AccountSyncHost string
+	// AccountSyncTarget is where the transport this provision sends over logs in
+	// (machine, port, remote user). It is recorded beside AccountSyncHost by
+	// whatever bound the transport — a fresh provision from the host entry it
+	// composed its command from, an adoption or a reattach from the recorded
+	// cleanup identity — so that every later send can check that the licensed
+	// entry still names this machine (accountSendLicence, #7342). Zero means
+	// unknown, which licenses no send.
+	AccountSyncTarget accountSyncTarget
+	// AccountHost is the listed host name Account was licensed for, by the ONE
+	// licence read its caller made (accountCarriedHost, #7304). The caller also
+	// puts it in Host, so the ssh runtime looks that host up by name instead of
+	// choosing one from default_host and the repo's [ssh] section a second time;
+	// and the runtime refuses, before anything is synced or created, unless the
+	// host it resolved is this one (sshAccountHostError). Without it the licence
+	// and the provision are two reads of a config that can change between them:
+	// both can say "listed" while naming different machines, and the credentials
+	// then go to one host while the durable row records another.
+	//
+	// Required with a non-empty Account on the ssh kind; empty otherwise (docker
+	// carries an account by mount and has no host).
+	AccountHost string
 	// AgentConfigFiles is the operator's sandbox_agent_config selection (#5571
 	// W7.7), as "<agent>:<file>" entries, copied from the global config by the ssh
 	// runtime. It is placed only where AccountSyncHost licenses a sync.
@@ -225,6 +246,14 @@ type ProvisionResult struct {
 	// surface rather than only in a daemon log the user never reads. Empty when
 	// every declared file landed (or none applied).
 	AgentConfigSkipped []string
+	// SetupHookFailed records why a session's daemon-side setup_commands hook
+	// failed (#6667): which entry, the exit status or timeout, and the retained
+	// full-output log. Like CallbackUnavailable the provisioning deliberately
+	// still succeeded — a session whose setup script failed may be partially
+	// prepared but is still usable, and the row must say so on every surface.
+	// The in-sandbox overlay half reports its own failures through the launch
+	// response and joins this note on the instance.
+	SetupHookFailed string
 }
 
 // Runtime is the provision-and-expose seam (#1592 Phase 4 PR3): given a session

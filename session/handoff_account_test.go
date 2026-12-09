@@ -46,19 +46,56 @@ func TestPendingManualAccountSwapDeliveryEvidenceIsMissionScoped(t *testing.T) {
 	require.Equal(t, PromptCouldNotConfirm, inst.ToInstanceData().PendingAccountSwap.MissionDeliveryStatus)
 }
 
-func TestStartupUnknownManualAccountSwapDoesNotExposeRetry(t *testing.T) {
-	inst := &Instance{
-		liveness:            LiveRunning,
-		startupStateUnknown: true,
-		pendingAccountSwap: &AccountSwapData{
-			Manual: true, From: "work", To: "personal", ReplacementPanesStarted: true,
-			MissionDeliveryStatus: PromptCouldNotConfirm,
-		},
+// The manual twin of the notice-delivery boundary test — #6798: the begin
+// boundary must retire the displaced verdict's ATTEMPT INSTANT together with
+// its status, the way the automatic notice's begin/restore pair already does.
+// A crash after the boundary reloads (could-not-confirm, STALE attempt
+// instant): the re-verification watch then arms against the positively-missed
+// attempt's timestamp, and a turn the pane shows beginning after it —
+// unrelated to the never-submitted retry — satisfies the evidence contract
+// and retires a mission that was never sent. Evidence may only ever be armed
+// against the attempt that is actually pending.
+func TestManualAccountSwapMissionDeliveryBoundaryRetiresTheAttemptInstant(t *testing.T) {
+	missed := time.Now().Add(-time.Minute)
+	inst := noticePendingSwap(true, PromptNotDelivered, missed)
+
+	prev, prevAttempt, err := inst.BeginPendingManualAccountSwapMissionDelivery("work", "personal")
+	require.NoError(t, err)
+	require.Equal(t, PromptNotDelivered, prev)
+	require.Equal(t, missed, prevAttempt,
+		"the displaced attempt instant returns with the verdict that produced it")
+	require.Equal(t, PromptCouldNotConfirm, inst.pendingAccountSwap.MissionDeliveryStatus)
+	require.True(t, inst.pendingAccountSwap.MissionDeliveryAttemptAt.IsZero(),
+		"a retry's begin boundary must drop the missed attempt's instant — evidence binds only the send actually pending")
+
+	require.NoError(t, inst.RestorePendingManualAccountSwapMissionDelivery("work", "personal", prev, prevAttempt))
+	require.Equal(t, PromptNotDelivered, inst.pendingAccountSwap.MissionDeliveryStatus)
+	require.Equal(t, missed, inst.pendingAccountSwap.MissionDeliveryAttemptAt,
+		"a failed checkpoint restores the displaced verdict AND its instant atomically")
+}
+
+// The committed-swap bypass in the daemon's ResumeFromLimit admission
+// (committedAccountSwap) and BeginManualAccountSwap's skipped startup check
+// mean the daemon resends the committed mission on a startup-unknown row:
+// the marker suppresses only automatic retries until the operator inspects,
+// and the explicit retry IS that inspection. The predicate must follow what
+// the daemon will do — refusing it would put the "pending mission is not
+// resent" label on a row whose resume re-pastes the mission (#6922 review).
+func TestStartupUnknownManualAccountSwapExposesHonestRetry(t *testing.T) {
+	for _, liveness := range []Liveness{LiveRunning, LiveLimitReached} {
+		inst := &Instance{
+			liveness:            liveness,
+			startupStateUnknown: true,
+			pendingAccountSwap: &AccountSwapData{
+				Manual: true, From: "work", To: "personal", ReplacementPanesStarted: true,
+				MissionDeliveryStatus: PromptCouldNotConfirm,
+			},
+		}
+		require.True(t, inst.PendingManualAccountSwapDeliveryUnconfirmed(),
+			"startup uncertainty must not erase the mission's ambiguous verdict")
+		require.True(t, inst.CanRetryPendingManualAccountSwapDelivery(),
+			"the daemon resends the committed manual mission past the startup gate — %v must expose the honest retry", liveness)
 	}
-	require.True(t, inst.PendingManualAccountSwapDeliveryUnconfirmed(),
-		"startup uncertainty must not erase the mission's ambiguous verdict")
-	require.False(t, inst.CanRetryPendingManualAccountSwapDelivery(),
-		"an unknown replacement runtime must stay inert instead of advertising a delivery retry")
 }
 
 func TestUnavailableManualAccountSwapDoesNotExposeRetry(t *testing.T) {
@@ -124,7 +161,7 @@ func TestParkManualAccountSwapRecordsMissionNonDelivery(t *testing.T) {
 			MissionDeliveryStatus: PromptCouldNotConfirm,
 		},
 	}
-	require.NoError(t, inst.ParkManualAccountSwapAtLimit(time.Now().Add(time.Hour)))
+	require.NoError(t, inst.ParkManualAccountSwapAtLimit(time.Now().Add(time.Hour), "", LimitBanner{}, false))
 	require.Equal(t, PromptNotDelivered, inst.ToInstanceData().PendingAccountSwap.MissionDeliveryStatus)
 	require.False(t, inst.PendingManualAccountSwapDeliveryUnconfirmed(),
 		"an incoming limit observed before submission must retain scheduled recovery")

@@ -22,9 +22,10 @@ import (
 //     writers; all take i.mu.Lock.
 //   - AgentServer / agentServerLocked / reprovisionRemote / toInstanceDataLocked —
 //     read inside an i.mu section they or their callers established.
-//   - PreviewTabSnapshotByID — snapshots the backend while its stable tab target
-//     is selected under i.mu, then performs the potentially blocking capture
-//     after releasing the lock.
+//   - previewTabSnapshotByID (behind PreviewTabSnapshotByID and
+//     PreviewTabRowsSnapshotByID) — snapshots the backend while its stable tab
+//     target is selected under i.mu, then performs the potentially blocking
+//     capture after releasing the lock.
 //   - FromInstanceData — a constructor. It populates a local *Instance that no
 //     other goroutine can observe yet, so there is nothing to synchronize with.
 //   - resetRemoteRuntime — reads i.backend under i.mu to clear its discharged
@@ -51,6 +52,11 @@ import (
 //     the host-sharing rule reads every live session's machine (#5571 W7.8).
 //   - recordReprovisionPlacement — reads the backend kind under one
 //     i.mu.RLock, then records the planned placement with no lock held.
+//   - DockerStagingDirClaim — reads i.backend under i.mu.RLock so the backend
+//     lookup AND runtimeCleanupData's cleanup-pointer copy share the lock the
+//     cleanup writers (resetRemoteRuntime, clearDischargedRuntimeCleanup)
+//     take; currentBackend's shorter span would leave the copy racing the
+//     clear (Codex on #7616). The #7590 sweep's keep set.
 //
 // owesNoRuntimeTeardownLocked is deliberately NOT in this allowlist: it takes the
 // backend pointer its caller already read under i.mu as an argument and never
@@ -75,7 +81,7 @@ var backendReadersUnderLock = map[string]bool{
 	"resetRemoteRuntime":            true,
 	"clearDischargedRuntimeCleanup": true,
 	"toInstanceDataLocked":          true,
-	"PreviewTabSnapshotByID":        true,
+	"previewTabSnapshotByID":        true,
 	"FromInstanceData":              true,
 	"FromInstanceDataWithContext":   true, // the same constructor body; FromInstanceData delegates to it (#6446)
 	"ReattachSandbox":               true,
@@ -83,6 +89,7 @@ var backendReadersUnderLock = map[string]bool{
 	"PushCredentialPlacement":       true,
 	"RuntimeMachine":                true,
 	"recordReprovisionPlacement":    true,
+	"DockerStagingDirClaim":         true,
 }
 
 // TestBackendFieldIsOnlyReadUnderLock is a source-level guard for #2096/#2165.

@@ -473,6 +473,159 @@ func TestAgentServerExecInvocationDoesNotCompareSymlinkSpelling(t *testing.T) {
 	}
 }
 
+// The credential-mount empty pins are re-applied after filtering, immediately
+// before exec — the applyAccountScope shape at the last boundary af controls.
+// tmux's default-shell (-c chain) or a tmux config file could have re-set a
+// pinned name between docker run's env and this process; the re-application
+// discards that value so the agent can only read the name defined-and-empty
+// (#7529 R1).
+func TestExecInvocationReappliesEmptyPinsAtExec(t *testing.T) {
+	t.Setenv("AF_PIN_TEST", "attacker-value")
+	pathDir := t.TempDir()
+	writeExecutableFixture(t, pathDir, "codex")
+	t.Setenv("PATH", pathDir)
+	wantErr := errors.New("stop before exec")
+	var gotEnvironment []string
+	previous := processExec
+	processExec = func(_ string, _ []string, environ []string) error {
+		gotEnvironment = append([]string(nil), environ...)
+		return wantErr
+	}
+	t.Cleanup(func() { processExec = previous })
+
+	// [agent, extrasCount, extras..., pinsCount, pins..., command]
+	err := execInvocation([]string{"codex", "1", "AF_PIN_TEST", "1", "AF_PIN_TEST", "codex"})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("execInvocation() error = %v, want test sentinel", err)
+	}
+	if !slices.Contains(gotEnvironment, "AF_PIN_TEST=") {
+		t.Fatalf("the pin must reach exec defined-and-empty: %v", gotEnvironment)
+	}
+	if slices.Contains(gotEnvironment, "AF_PIN_TEST=attacker-value") {
+		t.Fatal("a value re-set between docker run and the exec survived the pin")
+	}
+}
+
+// A pin that is not even in the process environment is still emitted
+// defined-and-empty: the re-apply ADDS the name, it does not merely blank an
+// existing one — otherwise a name an intervening program deleted would reach
+// the agent as unset, which fill-if-unset workspace loaders treat differently
+// from defined-empty (#7529 R1).
+func TestExecInvocationAddsAnAbsentPinDefinedEmpty(t *testing.T) {
+	pathDir := t.TempDir()
+	writeExecutableFixture(t, pathDir, "codex")
+	t.Setenv("PATH", pathDir)
+	wantErr := errors.New("stop before exec")
+	var gotEnvironment []string
+	previous := processExec
+	processExec = func(_ string, _ []string, environ []string) error {
+		gotEnvironment = append([]string(nil), environ...)
+		return wantErr
+	}
+	t.Cleanup(func() { processExec = previous })
+
+	err := execInvocation([]string{"codex", "0", "1", "AF_PIN_ABSENT_TEST", "codex"})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("execInvocation() error = %v, want test sentinel", err)
+	}
+	if !slices.Contains(gotEnvironment, "AF_PIN_ABSENT_TEST=") {
+		t.Fatalf("an absent pin must be added defined-and-empty: %v", gotEnvironment)
+	}
+}
+
+// execInvocation is the local/ssh shim the issue describes: a
+// session_env_passthrough list that forwards GIT_CONFIG_COUNT while the
+// count resolves to N>0 without its indexed pairs delivers a live count
+// with zero pairs — every git invocation in the session then fails fatally
+// ("missing config key GIT_CONFIG_KEY_0"). The shim is the last point af
+// controls, so it pins the count defined-empty (git reads it as 0, the same
+// shape an unforwarded count takes) rather than handing the agent a broken
+// environment. A complete forward — count plus every required pair — rides
+// through verbatim as the operator's claim.
+func TestExecInvocationNeutralizesForwardedCountWithoutPairs(t *testing.T) {
+	pathDir := t.TempDir()
+	writeExecutableFixture(t, pathDir, "codex")
+	t.Setenv("PATH", pathDir)
+	wantErr := errors.New("stop before exec")
+	var gotEnvironment []string
+	previous := processExec
+	processExec = func(_ string, _ []string, environ []string) error {
+		gotEnvironment = append([]string(nil), environ...)
+		return wantErr
+	}
+	t.Cleanup(func() { processExec = previous })
+
+	// The half-forward: GIT_CONFIG_COUNT in extras, live in the shim's
+	// environment, its required pairs nowhere.
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	if err := execInvocation([]string{"codex", "1", "GIT_CONFIG_COUNT", "codex"}); !errors.Is(err, wantErr) {
+		t.Fatalf("execInvocation() error = %v, want test sentinel", err)
+	}
+	if v, ok := envValue(gotEnvironment, "GIT_CONFIG_COUNT"); !ok || v != "" {
+		t.Fatalf("GIT_CONFIG_COUNT = %q (present %v): a count forwarded without its pairs must be pinned defined-empty so git does not fail fatally", v, ok)
+	}
+	if _, ok := envValue(gotEnvironment, "GIT_CONFIG_KEY_0"); ok {
+		t.Fatalf("GIT_CONFIG_KEY_0 was never forwarded and must stay absent: %v", gotEnvironment)
+	}
+
+	// The complete forward: the count and every required pair are the
+	// operator's claim and reach the agent verbatim.
+	t.Setenv("GIT_CONFIG_KEY_0", "safe.directory")
+	t.Setenv("GIT_CONFIG_VALUE_0", "/work")
+	if err := execInvocation([]string{"codex", "3", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "codex"}); !errors.Is(err, wantErr) {
+		t.Fatalf("execInvocation() error = %v, want test sentinel", err)
+	}
+	for _, entry := range []string{
+		"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=safe.directory", "GIT_CONFIG_VALUE_0=/work",
+	} {
+		if !slices.Contains(gotEnvironment, entry) {
+			t.Fatalf("the complete forward must reach the agent verbatim — missing %q in %v", entry, gotEnvironment)
+		}
+	}
+}
+
+// The pins section is length-checked exactly like the extras section: a tail
+// that does not describe exactly pinsCount names plus the command is refused
+// rather than interpreted (#7529 R1).
+func TestExecInvocationRejectsMalformedPinsSection(t *testing.T) {
+	for _, args := range [][]string{
+		{"codex", "0", "2", "ONLY_ONE", "cmd"},            // count overstates the tail
+		{"codex", "0", "0", "EXTRA", "cmd"},               // zero pins but an extra arg
+		{"codex", "0", "not-a-number", "cmd"},             // a non-numeric count
+		{"codex", "0", "1", "NOT A NAME!!", "cmd"},        // an unnormalizable pin name
+		{"codex", "1", "X", "2", "A", "cmd", "cmd2", "x"}, // trailing unaccounted arg
+	} {
+		if err := execInvocation(args); err == nil {
+			t.Fatalf("execInvocation(%v) = nil, want a refusal", args)
+		}
+	}
+}
+
+// The wrapped argv keeps the pins section out entirely when there are no pins,
+// so a pane command written by this af is still readable by an older shim — and
+// when pins exist the section is exactly count + names before the command.
+func TestWrapCommandPinsSectionLayout(t *testing.T) {
+	wrapped, err := WrapCommand("/opt/af", "codex", []string{"EXTRA_A"}, []string{"PIN_B"}, "run it")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"EXTRA_A", "PIN_B", "run it"} {
+		if !strings.Contains(wrapped, want) {
+			t.Fatalf("wrapped command missing %q: %s", want, wrapped)
+		}
+	}
+	if strings.Index(wrapped, "PIN_B") > strings.Index(wrapped, "run it") {
+		t.Fatalf("pins must precede the command: %s", wrapped)
+	}
+	plain, err := WrapCommand("/opt/af", "codex", []string{"EXTRA_A"}, nil, "run it")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(plain, "PIN_B") {
+		t.Fatalf("a nil pins list must not produce a pins section: %s", plain)
+	}
+}
+
 // #5328 review: pane options outlive the incarnation that wrote them, so a
 // respawned pane can carry the PREVIOUS run's @af_pane_pid stamp. The only
 // state teardown cannot survive is a LIVE pane hiding a replacement root

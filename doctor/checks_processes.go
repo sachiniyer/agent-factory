@@ -3,6 +3,7 @@ package doctor
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -24,7 +25,9 @@ import (
 // (ctx.snap). What it shares with the other checks — describeProc, killFix,
 // formatAge, the cpuFraction and withheldEnvCause test seams, and the
 // processLeakMinAge and runaway* thresholds — stays in checks.go, shared with
-// checkForeignDaemons and the other doctor files that use it.
+// checkForeignDaemons and the other doctor files that use it. The
+// ancestor-walk home proof the ownership classifier dispatches to lives in
+// orphan_ancestor_proof.go.
 
 // checkOrphanedProcesses finds processes carrying the AF_SESSION ancestry
 // marker. Marker + dead session = verified orphan (killable with --fix);
@@ -74,13 +77,9 @@ func checkOrphanedProcesses(ctx *scanContext, report *Report) {
 	// session would read as dead and every one of its processes as a verified
 	// orphan. Silent for the same reason as the branch above — checkTmuxInspection
 	// already reported the blindness as a FAIL (#2874).
-	names, listErr := ctx.tmuxSessions()
+	live, listErr := ctx.tmuxSessions()
 	if listErr != nil {
 		return
-	}
-	live := map[string]bool{}
-	for _, name := range names {
-		live[name] = true
 	}
 
 	marked := map[string][]proctree.Process{}
@@ -115,39 +114,59 @@ func checkOrphanedProcesses(ctx *scanContext, report *Report) {
 	for _, name := range sortedKeys(marked) {
 		procs := marked[name]
 		sort.Slice(procs, func(i, j int) bool { return procs[i].PID < procs[j].PID })
-		sessionLive := live[name]
+		liveSockets, sessionLive := live[name]
 		if sessionLive {
-			// The pane tree comes from the EVIDENCE-BEARING capture. The
-			// best-effort SessionProcessTrees returns nil on any list-panes
-			// failure, and reading that nil as a proven-empty tree is the
-			// defect this arm exists to avoid: with inSession empty, every
-			// marked process for this live session would render as an
+			// The pane tree comes from the EVIDENCE-BEARING capture — on EVERY
+			// socket the name lives on, because names derive from repo path
+			// and title, not AF home: a same-named session on another server
+			// is a different session, and a member of that other copy compared
+			// against only the first socket's tree would misclassify as
+			// escaped. The best-effort capture returns nil on any
+			// list-panes failure, and reading that nil as a proven-empty tree
+			// is the defect this arm exists to avoid: with inSession empty,
+			// every marked process for this live session would render as an
 			// escaped-process finding the check has no evidence for, because
 			// the read that would prove membership never returned. A read that
 			// cannot answer is reported once as blindness below (via
 			// observations.blindSessions) rather than classified either way.
-			tree, paneErr := captureSessionProcessTrees(ctx, name)
-			// Build the captured-PID set from whatever the partial tree
-			// returned (may be non-empty even when paneErr != nil, e.g. one
-			// pane vanished between list-panes and the process snapshot while
-			// other panes' descendants were captured successfully).
+			var tree []proctree.Process
+			var failedSockets int
+			liveOnAnySocket := false
+			for _, sock := range liveSockets {
+				sub, paneErr := captureSessionProcessTrees(ctx, name, sock)
+				tree = append(tree, sub...)
+				switch {
+				case paneErr == nil:
+					liveOnAnySocket = true
+				case errors.Is(paneErr, tmux.ErrSessionVanishedBeforeCapture):
+					// This copy conclusively exited. The name can still be
+					// live on another socket: not blindness, and by itself
+					// not proof of death.
+				default:
+					failedSockets++
+				}
+			}
+			// Build the captured-PID set from whatever the partial trees
+			// returned (may be non-empty even for a socket that errored, e.g.
+			// one pane vanished between list-panes and the process snapshot
+			// while other panes' descendants were captured successfully).
 			capturedPIDs := map[int]bool{}
 			for _, p := range tree {
 				capturedPIDs[p.PID] = true
 			}
-			if paneErr != nil {
-				// A session that vanished between the memoized listing and the
-				// pane capture is conclusively gone: route its surviving
-				// candidates through the dead-session (orphaned-process)
-				// classification below, just like a session that was never in
-				// the live list. The vanished sentinel is not a blindness event
-				// because the absence is authoritative, not a failed read.
-				if errors.Is(paneErr, tmux.ErrSessionVanishedBeforeCapture) {
-					sessionLive = false
-				} else {
+			if !liveOnAnySocket && failedSockets == 0 {
+				// The session vanished on EVERY socket it was listed on —
+				// conclusively gone: route its surviving candidates through
+				// the dead-session (orphaned-process) classification below,
+				// just like a session that was never in the live list. The
+				// vanished sentinel is not a blindness event because the
+				// absence is authoritative, not a failed read.
+				sessionLive = false
+			} else {
+				if failedSockets > 0 {
 					// Revalidate candidates before declaring blindness: if every
 					// marked process for this session already exited (normal churn),
-					// or is already verified by the partial tree, there is nothing
+					// or is already verified by the partial trees, there is nothing
 					// left to be blind about and no row is needed.
 					var anyBlind bool
 					for _, p := range procs {
@@ -167,76 +186,22 @@ func checkOrphanedProcesses(ctx *scanContext, report *Report) {
 					if capturedPIDs[p.PID] || !observations.stillPresent(p) {
 						continue
 					}
-					// The same foreign-home attribution that the dead-session
-					// arm applies below: on the shared default tmux server a
-					// session name is derived from repo path + title and does
-					// not encode AF_HOME, so a surviving process from another
-					// install can carry a name that now matches one of OUR live
-					// sessions (temporal reuse once that install's session died).
-					// Its AF_HOME proves it is not ours, so report it as such
-					// rather than attributing the escape to this install. The
-					// escaped arm remains report-only either way — no kill path
-					// is added here.
-					home, homeStatus := proctree.LookupEnv(p.PID, tmux.EnvMarkerHome)
-					if homeStatus == proctree.EnvFound {
-						// A relative AGENT_FACTORY_HOME is stamped unchanged by
-						// session/tmux.afHomeDir, so it is relative to the launching
-						// af process's frame, not the doctor's. normalizeHome resolves
-						// a path in THIS process's frame, which would resolve a
-						// relative marker against the directory doctor was invoked
-						// from — collapsing two distinct homes (each launched from a
-						// different working directory with AF_HOME=.af) onto the same
-						// doctor-relative path and letting a genuine foreign escapee
-						// compare equal to ours, falling through as an escapee of this
-						// install. The marker's originating frame is not recoverable
-						// from here, so treat a relative marker as unproven rather
-						// than normalizing it in the current frame: report it under the
-						// foreign-home key without attributing the escape to us.
-						if !filepath.IsAbs(home) {
-							// A relative marker is unproven ownership, not a
-							// confirmed foreign home: the marker's originating
-							// frame is not recoverable from here, so the
-							// collapsed row must not assert the definite "from
-							// another agent-factory home" claim the absolute
-							// arm makes. A distinct check key keeps this out of
-							// the foreign-home-process collapse, whose summary
-							// ("N processes from another agent-factory home")
-							// would otherwise state a conclusion the detector
-							// withheld for a relative marker in the default
-							// (non-verbose) CLI and JSON output.
-							report.addAdvisoryFinding(Finding{
-								Check: "foreign-home-unresolved",
-								Detail: fmt.Sprintf("%s carries live session %s's name but its AF_HOME (%s) "+
-									"is a relative path that cannot be resolved to a specific agent-factory "+
-									"home — not attributed to this install", describeProc(p), name, home),
-							})
-							continue
-						}
-						// Canonicalize both sides through normalizeHome (the same
-						// home-identity normalization checkForeignDaemons uses) rather
-						// than filepath.Clean: Clean is lexical and leaves a symlinked
-						// AGENT_FACTORY_HOME — or macOS /var vs /private/var — comparing
-						// unequal to the same home, which would report a genuine
-						// escapee as foreign. Compare by filesystem identity first
-						// (os.SameFile via sameHome): on a case-insensitive macOS
-						// volume EvalSymlinks preserves the spelling of non-symlink
-						// components, so ".Agent-Factory" and ".agent-factory" are the
-						// same directory but compare unequal as normalized strings;
-						// os.SameFile sees through the case difference and keeps a
-						// genuine same-home escapee off the foreign-home report.
-						if !sameHome(home, ctx.opts.ConfigDir) {
-							// A distinct check key keeps this out of the escaped-process
-							// collapse, whose row ("N processes escaped live session
-							// pane trees") would re-attribute a foreign process to this
-							// install in the default (non-verbose) CLI and JSON output.
-							report.addAdvisoryFinding(Finding{
-								Check: "foreign-home-process",
-								Detail: fmt.Sprintf("%s carries live session %s's name but belongs to another "+
-									"agent-factory home (%s) — not attributed to this install",
-									describeProc(p), name, home),
-							})
-							continue
-						}
+					// The same ownership classifier the dead-session arm below
+					// uses decides what this marked process is (#6704): on the
+					// shared default tmux server a session name is derived
+					// from repo path + title and does not encode AF_HOME, so a
+					// surviving process from another install can carry a name
+					// that now matches one of OUR live sessions, and a
+					// matching AF_HOME proves only that the SESSION was this
+					// home's — never that the process carrying it is. Only a
+					// verdict of ownershipThisInstall attributes the process
+					// as an escapee of ours; every other verdict lands on the
+					// row that says exactly what was proven. The escaped arm
+					// remains report-only either way — no kill path is added.
+					cls := ctx.markedProcessOwnership(p)
+					if cls.verdict != ownershipThisInstall {
+						report.addAdvisoryFinding(nonOwningFinding(p, name, cls, true))
+						continue
 					}
 					report.addAdvisoryFinding(Finding{
 						Check: "escaped-process",
@@ -282,77 +247,99 @@ func checkOrphanedProcesses(ctx *scanContext, report *Report) {
 			// another agent-factory home" and leave it unfixed.
 			//
 			// A kill ALSO requires a corroborated session listing: the dead
-			// session this arm infers must be dead on the server the daemon
-			// ACTUALLY hosts sessions on, not on the one doctor's own
-			// $TMUX/$TMUX_TMPDIR happens to resolve. Without the pin a live
-			// session on a different tmux server is absent from the ambient
-			// listing and reads as a dead one here, arming killFix for a
-			// process whose session is still alive. The listing is pinned to
-			// the daemon's recorded socket in listTmuxSessions; an UNCONFIRMED
-			// record (present but unreadable, or naming no socket) means the
-			// listing could not be pinned and stays ambient, so this arm
-			// refuses the kill and reports instead. The record-ABSENT state
-			// (no record AND no live daemon) is corroborated PER PROCESS: the
-			// marked process's own TMUX env names the socket its session lived
-			// on, so the ambient listing corroborates death only when that
-			// socket matches the ambient one — the same "a successful listing
-			// of the wrong server is not evidence of death" rule the
-			// failed-listing guard above enforces for one that did not answer.
-			home, homeStatus := proctree.LookupEnv(p.PID, tmux.EnvMarkerHome)
-			hasHome := homeStatus == proctree.EnvFound
-			switch {
-			case hasHome && filepath.IsAbs(home) && sameHome(home, ctx.opts.ConfigDir):
-				if !ctx.sessionDeathCorroborated(p) {
+			// session this arm infers must be dead on the server that ACTUALLY
+			// hosted it, and every socket generation the daemon has used must
+			// be accounted for — absence from the union listing is evidence of
+			// death only under both. sessionDeathProof asks the process's own
+			// TMUX env for the server its session lived on (a live answer there
+			// reroutes to the escaped classification), and falls back to the
+			// record only when the record can be proven current — the daemon
+			// generation that stamped it still serves this home, or a stamped
+			// record is the last word a dead daemon left (#6339). Anything else
+			// is reported, not killed: a live session on a socket the record
+			// does not account for looks exactly like a dead one here.
+			// One classifier produces the verdict, and this arm only maps it
+			// to a row (#6704): markedProcessOwnership decides ownership from
+			// the marker, the process's OWN environment resolved in its own
+			// frame, and a fully verified ancestor chain — the same evidence
+			// the live arm above acts on. A kill requires the proven
+			// same-install verdict: every other verdict — including any a
+			// future classifier adds — is refused by default here and lands
+			// on a non-attributing advisory row. There is no verdict switch
+			// to forget to extend; only ownershipThisInstall reaches the
+			// death proof.
+			cls := ctx.markedProcessOwnership(p)
+			if cls.verdict != ownershipThisInstall {
+				report.addAdvisoryFinding(nonOwningFinding(p, name, cls, false))
+				continue
+			}
+			verdict, proofSocket := deathProof(ctx, p, name)
+			switch verdict {
+			case deathLiveElsewhere:
+				// The session is absent from the union listing but live on
+				// the socket p's own TMUX env names — the stale-record or
+				// adopted-server shape #6339 pins. Classify it the way the
+				// live arm would: inside the pane tree, silent; outside it,
+				// escaped (report-only — never armed). A capture that
+				// cannot answer is neither — a read that cannot answer is
+				// not evidence.
+				tree, paneErr := captureSessionProcessTrees(ctx, name, proofSocket)
+				switch {
+				case errors.Is(paneErr, tmux.ErrSessionVanishedBeforeCapture):
+					// The session vanished between listing and capture —
+					// the proof's live answer is already stale. Leave the
+					// process for the next run rather than classify on a
+					// racing world.
+					continue
+				case paneErr != nil:
 					report.addAdvisoryFinding(Finding{
 						Check: "orphaned-process",
-						Detail: fmt.Sprintf("%s marks session %s (home %s) but the daemon's tmux "+
-							"server record is absent or could not be pinned to a socket, and the "+
-							"ambient listing cannot be tied to the socket the process's session "+
-							"lived on — so doctor cannot corroborate the session's death on the "+
-							"server that hosts it, and a live session on a different tmux server "+
-							"would look the same here; it is reported, not killed",
-							describeProc(p), name, home),
+						Detail: fmt.Sprintf("%s marks session %s (home %s), which is live on "+
+							"tmux socket %s, but its pane tree could not be read (%v) — "+
+							"it is reported, not killed", describeProc(p), name, cls.marker, proofSocket, paneErr),
+						Remediation: "inspect the session's pane tree on the tmux socket named above — " +
+							"the process is report-only",
 					})
 					continue
 				}
+				inTree := false
+				for _, tp := range tree {
+					if tp.PID == p.PID {
+						inTree = true
+						break
+					}
+				}
+				if inTree {
+					continue
+				}
+				report.addAdvisoryFinding(Finding{
+					Check: "escaped-process",
+					Detail: fmt.Sprintf("%s escaped the pane tree of live session %s "+
+						"(left alone while the session is alive)", describeProc(p), name),
+				})
+				continue
+			case deathProven:
 				report.addActionableFinding(Finding{
 					Check: "orphaned-process",
 					Detail: fmt.Sprintf("%s was spawned by dead session %s (home %s)",
-						describeProc(p), name, home),
+						describeProc(p), name, cls.marker),
 					FixAction: fmt.Sprintf("kill pid %d", p.PID),
 					fix:       killFix(ctx, p),
 				})
-			case hasHome && filepath.IsAbs(home):
-				report.addAdvisoryFinding(Finding{
-					Check: "orphaned-process",
-					Detail: fmt.Sprintf("%s marks dead session %s but belongs to another "+
-						"agent-factory home (%s) — its session may be live on that install's "+
-						"private tmux server, so it is not fixed from here; run `af doctor` "+
-						"with that home active", describeProc(p), name, home),
-				})
-			case hasHome:
-				// A relative marker is unproven ownership, not a confirmed
-				// foreign home: the marker's originating frame is not
-				// recoverable from here, so the collapsed row must not assert
-				// the definite "from another agent-factory home" claim the
-				// absolute arm makes. A distinct check key (mirroring the
-				// escaped arm) keeps this out of the orphaned-process collapse,
-				// whose summary would otherwise either count an unproven
-				// process as "safe to clean" (if it were actionable) or state a
-				// foreign-home conclusion the detector withheld.
-				report.addAdvisoryFinding(Finding{
-					Check: "foreign-home-unresolved",
-					Detail: fmt.Sprintf("%s marks dead session %s but its AF_HOME (%s) "+
-						"is a relative path that cannot be resolved to a specific agent-factory "+
-						"home — not attributed to this install", describeProc(p), name, home),
-				})
+				continue
 			default:
 				report.addAdvisoryFinding(Finding{
 					Check: "orphaned-process",
-					Detail: fmt.Sprintf("%s marks dead session %s but carries no readable "+
-						"home marker — cannot prove which install owns it, so it is "+
-						"reported, not killed", describeProc(p), name),
+					Detail: fmt.Sprintf("%s marks session %s (home %s) but doctor cannot "+
+						"corroborate the session's death on the server that hosts it — the "+
+						"daemon's tmux server record is absent, cannot be pinned to a socket, "+
+						"or cannot be proven current, and a live session on a socket the "+
+						"record does not account for would look the same here; it is "+
+						"reported, not killed",
+						describeProc(p), name, cls.marker),
+					Remediation: ctx.unconfirmedDeathRemedy(p),
 				})
+				continue
 			}
 		}
 	}
@@ -431,6 +418,281 @@ func checkOrphanedProcesses(ctx *scanContext, report *Report) {
 		})
 	}
 	observations.report(report)
+}
+
+// ownershipVerdict is what doctor can prove about which install a marked
+// process belongs to (#6578, #6704). ONE classifier produces it for both
+// process arms; the arms only map verdicts to report keys. The AF_HOME marker
+// proves the session was this home's; it never proves the process carrying it
+// is, because a session's environment is inherited by every process its
+// children spawn — including a second install launched from inside it.
+type ownershipVerdict int
+
+const (
+	// ownershipUnprovenUnknown is the zero value: a verdict nobody produced.
+	// It must never read as proven-ours — the kill arm's only way through is
+	// an explicitly produced ownershipThisInstall (#6716).
+	ownershipUnprovenUnknown ownershipVerdict = iota
+	// ownershipThisInstall is the only verdict that may arm a kill — and the
+	// only verdict that may attribute an escapee to this install: a matching
+	// marker AND the process's own environment resolving to this home AND no
+	// ancestor declaring a different one.
+	ownershipThisInstall
+	// ownershipForeignEnv means the process's own environment resolves to a
+	// different install's home — its matching AF_HOME marker was inherited.
+	ownershipForeignEnv
+	// ownershipForeignAncestor means the process's own home is this
+	// install's (or is unresolvable) but an ancestor declares a different
+	// install's home — it runs under another install's tmux server, daemon
+	// or helper, which an env scrub cannot erase.
+	ownershipForeignAncestor
+	// ownershipForeignMarker means the AF_HOME marker itself is an absolute
+	// path naming a different install.
+	ownershipForeignMarker
+	// ownershipUnprovenNoMarker means no readable AF_HOME marker names any
+	// install at all — nothing is proven about which home owns the process.
+	ownershipUnprovenNoMarker
+	// ownershipUnprovenRelativeMarker means the AF_HOME marker is a relative
+	// path — relative to its launching af process's frame, which doctor
+	// cannot recover — so it names no identifiable install.
+	ownershipUnprovenRelativeMarker
+	// ownershipUnprovenRelativeOwnHome means the marker matches this
+	// install but the process's own AGENT_FACTORY_HOME is a relative path —
+	// resolved against its working directory NOW, not the frame it was set
+	// in, which cannot be recovered. af never stamps an absolute marker
+	// beside a relative own home, so refusing it costs no kill (#6716).
+	ownershipUnprovenRelativeOwnHome
+	// ownershipUnprovenOwnEnv means the marker matches this install but the
+	// process's own environment establishes no home — it answered, and
+	// nothing it says resolves to an install.
+	ownershipUnprovenOwnEnv
+	// ownershipUnprovenOwnEnvUnreadable means the marker matches this
+	// install but the process's own environment could not be read at all.
+	ownershipUnprovenOwnEnvUnreadable
+	// ownershipUnprovenDerivedMissing means the marker matches this install
+	// and the process's own environment derives $HOME/.agent-factory — a
+	// directory that does not exist, which is inference, not evidence of an
+	// install (#6704).
+	ownershipUnprovenDerivedMissing
+	// ownershipUnprovenAncestor means the ancestor chain could not be fully
+	// verified — an ancestor was missing from the snapshot, no longer names
+	// the process it recorded, its environment could not be read, or the
+	// chain looped or outran the bound. An ancestor whose home cannot be
+	// ruled out is not proven non-foreign.
+	ownershipUnprovenAncestor
+)
+
+// processOwnership carries the verdict plus the evidence a report row may
+// cite: the marker as read, the proven foreign home, the ancestor a verdict
+// names, the derived default home that does not exist, and the specific way
+// an ancestor chain failed verification.
+type processOwnership struct {
+	verdict     ownershipVerdict
+	marker      string
+	foreignHome string
+	ancestorPID int
+	derivedHome string
+	ownHome     string // the process's own home spelling a verdict cites
+	cause       ancestorUnproven
+}
+
+// markedProcessOwnership resolves which install a marked process belongs to.
+// Layer one is the AF_HOME marker: absent or unreadable proves nothing;
+// relative names no identifiable install; an absolute marker naming a
+// different home is a positive foreign claim. Only a marker matching this
+// install proceeds — and a matching marker proves the SESSION, never the
+// process, so layer two resolves the process's own home in its own frame
+// (daemonProcessHome — the same rule the daemon checks act on) and layer
+// three consults its ancestor chain for the shapes its environment cannot
+// answer. A HOME-derived default home that does not exist is inference, not
+// evidence — unproven, never foreign and never ours (#6704).
+func (ctx *scanContext) markedProcessOwnership(p proctree.Process) processOwnership {
+	marker, markerStatus := proctree.LookupEnv(p.PID, tmux.EnvMarkerHome)
+	if markerStatus != proctree.EnvFound {
+		return processOwnership{verdict: ownershipUnprovenNoMarker}
+	}
+	if !filepath.IsAbs(marker) {
+		return processOwnership{verdict: ownershipUnprovenRelativeMarker, marker: marker}
+	}
+	if !sameHome(marker, ctx.opts.ConfigDir) {
+		return processOwnership{verdict: ownershipForeignMarker, marker: marker, foreignHome: marker}
+	}
+	// A process's own RELATIVE AGENT_FACTORY_HOME is resolved against its
+	// working directory — the directory it happens to be in NOW, not the
+	// frame it was set in, which cannot be recovered. af never stamps an
+	// absolute AF_HOME marker beside a relative own home, so refusing the
+	// claim costs no legitimate kill (#6716). Tilde spellings are not
+	// relative: resolveHomeIn anchors them at the process's own HOME.
+	if raw, found, err := daemonProcessEnvLookup(p.PID, "AGENT_FACTORY_HOME"); err == nil &&
+		found && raw != "" && !filepath.IsAbs(raw) && !strings.HasPrefix(raw, "~") {
+		return processOwnership{verdict: ownershipUnprovenRelativeOwnHome, marker: marker, ownHome: raw}
+	}
+	ownHome, known := daemonProcessHome(p.PID)
+	if known && !sameHome(ownHome, ctx.opts.ConfigDir) {
+		// A foreign-home claim must name a real install. An explicitly
+		// declared AGENT_FACTORY_HOME may outlive its directory — still a
+		// claim. The HOME-derived default is different: it is doctor's
+		// inference, not the process's claim, so a derived home that does
+		// not exist on disk proves nothing (#6704).
+		if !dirExists(ownHome) && derivedDefaultHome(p.PID) == ownHome {
+			return processOwnership{verdict: ownershipUnprovenDerivedMissing, marker: marker, derivedHome: ownHome}
+		}
+		return processOwnership{verdict: ownershipForeignEnv, marker: marker, foreignHome: ownHome}
+	}
+	switch res := ancestorWalk(ctx, p); res.verdict {
+	case ancestryForeign:
+		return processOwnership{verdict: ownershipForeignAncestor, marker: marker,
+			foreignHome: res.home, ancestorPID: res.pid}
+	case ancestryUnproven:
+		return processOwnership{verdict: ownershipUnprovenAncestor, marker: marker,
+			ancestorPID: res.pid, cause: res.cause}
+	case ancestryClean:
+		// The only verdict that may leave ownership to the environment layers.
+	default:
+		// ancestryUnknown or a future verdict nobody handled: anything other
+		// than clean is not a fully verified chain, so the process is not
+		// proven ours (#6716).
+		return processOwnership{verdict: ownershipUnprovenAncestor, marker: marker,
+			ancestorPID: res.pid, cause: res.cause}
+	}
+	if !known {
+		if _, _, err := daemonProcessEnvLookup(p.PID, "HOME"); err != nil {
+			return processOwnership{verdict: ownershipUnprovenOwnEnvUnreadable, marker: marker}
+		}
+		return processOwnership{verdict: ownershipUnprovenOwnEnv, marker: marker}
+	}
+	return processOwnership{verdict: ownershipThisInstall, marker: marker}
+}
+
+// derivedDefaultHome reports the home the process's own environment would
+// derive when it declares no AGENT_FACTORY_HOME — $HOME/.agent-factory
+// resolved in its own frame — or "" when the process makes an explicit
+// declaration or the derivation cannot be computed. It exists so the
+// classifier can tell the process's own claim apart from the default
+// daemonProcessHome applies on its behalf.
+func derivedDefaultHome(pid int) string {
+	raw, found, err := daemonProcessEnvLookup(pid, "AGENT_FACTORY_HOME")
+	if err != nil || (found && raw != "") {
+		return ""
+	}
+	home, _, err := daemonProcessEnvLookup(pid, "HOME")
+	if err != nil || home == "" {
+		return ""
+	}
+	cwd, _ := daemonProcessCwd(pid)
+	derived, _ := resolveHomeIn(filepath.Join(home, ".agent-factory"), home, cwd)
+	return derived
+}
+
+// dirExists reports whether dir names a directory that exists right now —
+// the difference between a claimed home and a derived one (a derived home
+// that does not exist is no evidence of an install, #6704).
+func dirExists(dir string) bool {
+	info, err := os.Stat(dir)
+	return err == nil && info.IsDir()
+}
+
+// nonOwningFinding renders a marked process the classifier did not prove is
+// this install's onto the row that claims exactly what was proven. Both arms
+// map the SAME verdicts to the SAME keys — the escaped arm only frames them
+// as "carries live session X's name" where the kill arm says "marks dead
+// session X". Every row is report-only: the escaped arm never kills, and the
+// kill arm refuses by default on every verdict short of ownershipThisInstall.
+func nonOwningFinding(p proctree.Process, session string, cls processOwnership, live bool) Finding {
+	what := fmt.Sprintf("marks dead session %s", session)
+	so := "it is reported, not killed"
+	if live {
+		what = fmt.Sprintf("carries live session %s's name", session)
+		so = "it is not attributed to this install"
+	}
+	d := describeProc(p)
+	const foreignRemedy = "run `af doctor` with the owning AGENT_FACTORY_HOME active, or inspect manually"
+	switch cls.verdict {
+	case ownershipForeignMarker:
+		foreignWhy := "its session may be live on that install's private tmux server, so it is reported, not killed"
+		if live {
+			foreignWhy = "it is not attributed to this install"
+		}
+		return Finding{Check: "foreign-home-process",
+			Detail: fmt.Sprintf("%s %s but belongs to another agent-factory home (%s) — %s",
+				d, what, cls.foreignHome, foreignWhy),
+			Remediation: foreignRemedy}
+	case ownershipForeignEnv:
+		return Finding{Check: "foreign-home-process",
+			Detail: fmt.Sprintf("%s %s but belongs to another agent-factory home (%s) — "+
+				"the matching AF_HOME marker was inherited from a session of this install, so %s",
+				d, what, cls.foreignHome, so),
+			Remediation: foreignRemedy}
+	case ownershipForeignAncestor:
+		return Finding{Check: "foreign-home-process",
+			Detail: fmt.Sprintf("%s %s but runs under pid %d, which declares another "+
+				"agent-factory home (%s) — the matching marker was inherited, so %s",
+				d, what, cls.ancestorPID, cls.foreignHome, so),
+			Remediation: foreignRemedy}
+	case ownershipUnprovenNoMarker:
+		return Finding{Check: "foreign-home-unresolved",
+			Detail: fmt.Sprintf("%s %s but carries no readable AF_HOME marker — ownership is "+
+				"unproven, so %s", d, what, so),
+			Remediation: "inspect the process manually — no readable AF_HOME marker names an install"}
+	case ownershipUnprovenRelativeMarker:
+		return Finding{Check: "foreign-home-unresolved",
+			Detail: fmt.Sprintf("%s %s but its AF_HOME marker (%s) is a relative path that "+
+				"cannot be resolved to a specific agent-factory home — ownership is "+
+				"unproven, so %s", d, what, cls.marker, so),
+			Remediation: "inspect the process's launching frame to identify which install its relative AF_HOME names"}
+	case ownershipUnprovenRelativeOwnHome:
+		return Finding{Check: "foreign-home-unresolved",
+			Detail: fmt.Sprintf("%s %s and its AF_HOME matches this install, but its own "+
+				"AGENT_FACTORY_HOME (%s) is a relative path — resolved against a working "+
+				"directory that may have changed since it was set, so ownership is "+
+				"unproven, so %s", d, what, cls.ownHome, so),
+			Remediation: "inspect the process's environment manually to identify its agent-factory home"}
+	case ownershipUnprovenOwnEnvUnreadable:
+		return Finding{Check: "foreign-home-unresolved",
+			Detail: fmt.Sprintf("%s %s and its AF_HOME matches this install, but its own "+
+				"environment could not be read — ownership is unproven, so %s", d, what, so),
+			Remediation: "inspect the process manually — its environment could not be read"}
+	case ownershipUnprovenDerivedMissing:
+		return Finding{Check: "foreign-home-unresolved",
+			Detail: fmt.Sprintf("%s %s and its AF_HOME matches this install, but the "+
+				"agent-factory home its environment would derive (%s) does not exist — "+
+				"ownership is unproven, so %s", d, what, cls.derivedHome, so),
+			Remediation: "inspect the process manually — the home its environment would derive does not exist"}
+	case ownershipUnprovenAncestor:
+		// Transient causes (missing / recycled / unreadable) may resolve on a
+		// rerun; structural ones (a cycle, the hop bound) truncate the proof
+		// every time, so the remedy and the framing differ (#6716). The
+		// cycle's loop-back point is described as such — it can be the
+		// process's own pid, which is not "the ancestor" in any useful sense.
+		basis := fmt.Sprintf("ancestor pid %d could not be verified — %s",
+			cls.ancestorPID, cls.cause.describe())
+		remedy := "rerun `af doctor` — the process table may have raced this scan; " +
+			"inspect the process manually if it persists"
+		switch cls.cause {
+		case ancestorGapCycle:
+			basis = fmt.Sprintf("its ancestor chain loops back onto pid %d", cls.ancestorPID)
+			remedy = "inspect the process's ancestor chain manually — it could not be fully verified"
+		case ancestorGapDepth:
+			basis = fmt.Sprintf("its ancestor chain exceeds the %d-hop verification bound at pid %d",
+				ancestorHopLimit, cls.ancestorPID)
+			remedy = "inspect the process's ancestor chain manually — it could not be fully verified"
+		}
+		return Finding{Check: "foreign-home-unresolved",
+			Detail: fmt.Sprintf("%s %s and its AF_HOME matches this install, but %s — "+
+				"ownership is unproven, so %s", d, what, basis, so),
+			Remediation: remedy}
+	case ownershipUnprovenOwnEnv:
+		return Finding{Check: "foreign-home-unresolved",
+			Detail: fmt.Sprintf("%s %s and its AF_HOME matches this install, but its own "+
+				"environment establishes no agent-factory home — ownership is unproven, "+
+				"so %s", d, what, so),
+			Remediation: "inspect the process's environment manually to identify its agent-factory home"}
+	default:
+		return Finding{Check: "foreign-home-unresolved",
+			Detail: fmt.Sprintf("%s %s but which install owns it could not be proven — %s",
+				d, what, so),
+			Remediation: "inspect the process manually to identify its owning install"}
+	}
 }
 
 // processLeakObservations keeps every unprovable state visible without mixing

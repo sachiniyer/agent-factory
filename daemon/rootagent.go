@@ -56,27 +56,7 @@ var (
 	// Checked-in and personal project configuration can change outside
 	// ApplyConfig. Re-resolve the command off the poll goroutine on this cadence.
 	rootProgramDriftConfigInspectionInterval = 30 * time.Second
-	// A transcript creation or removal can lag one poll without affecting the
-	// live root. Bound the directory scan instead of statting every historical
-	// transcript on the daemon's default one-second ensure cadence.
-	rootClaudeTranscriptInspectionInterval = 30 * time.Second
 )
-
-// rootClaudeTranscriptInspectBudget bounds how long the poll goroutine will
-// WAIT for one transcript inspection (#3782 item 3).
-//
-// Deliberately NOT rootRepoProbeBudget, even though the value matches and
-// the asymmetry is the same. That budget bounds a git CHILD PROCESS, which
-// a context can kill; this one bounds a wait on os.ReadDir and a stat per
-// entry, which no context can cancel — so it is a bound on the caller, and
-// the read outlives it. Two mechanisms, two names, and a reader who
-// conflates them will reach for a context that cannot help.
-//
-// 2s for the same reason the sibling is 2s: the inspection is advisory
-// while the root is live, so being late costs a resumable conversation id
-// staying stale for one more 30s interval, and #3503 is the standing
-// lesson about stingy budgets on a box whose load baseline is 60-95.
-const rootClaudeTranscriptInspectBudget = 2 * time.Second
 
 // rootEnsureBackoffFor is the shared ensure-cadence backoff curve: base
 // doubling per consecutive failure, capped at max. Used by the per-candidate
@@ -121,6 +101,10 @@ type rootEnsureState struct {
 	escalated           bool
 	escalatedPersistent bool
 	nextAttempt         time.Time
+	// carry is what a heal reaped that no replacement has received yet, bound
+	// to the repository, workspace and checkout it came from
+	// (rootagent_carry.go, #7088).
+	carry *rootCarry
 	// suppressLogged dedupes the "not re-creating a user-killed root" log
 	// line to once per suppression.
 	suppressLogged bool
@@ -157,18 +141,6 @@ type rootEnsureState struct {
 	// dedupe bits. Runtime evidence is committed separately under the instance
 	// lifecycle lock.
 	programDriftBeforeLatchForTest func()
-	// Claude transcript verification is advisory while the root is live. Keep
-	// its filesystem work and any persistent inspection warning off the hot
-	// one-second ensure path.
-	nextClaudeTranscriptInspection time.Time
-	claudeTranscriptWarning        string
-	// claudeTranscriptInspecting marks one inspection as still running for
-	// this root (#3782 item 3). It is what keeps a bound from turning a sick
-	// transcript store into an accumulating pile of blocked goroutines: the
-	// deadline releases the POLL goroutine, it cannot release the filesystem
-	// read, so without single-flighting, every throttle interval would start
-	// another one that also blocks. Guarded by m.mu.
-	claudeTranscriptInspecting bool
 }
 
 // resolvedRootAgentFor is the single resolution choke point for one repo: every
@@ -518,9 +490,10 @@ func (m *Manager) ensureResolvedRoot(stateKey string, st *rootEnsureState, repo 
 	deleted := m.rootDeletionTombstoneApplies(sweepLayers, repo.ID)
 	m.mu.Unlock()
 	if deleted {
-		m.rootEnsureSucceeded(st)
+		m.rootEnsureSuppressed(st) // the carry is suppressRootAgent's to retire
 		return
 	}
+	testHookRootAdmitted()
 
 	key := daemonInstanceKey(repo.ID, session.RootSessionTitle)
 	m.mu.Lock()
@@ -556,11 +529,12 @@ func (m *Manager) ensureResolvedRoot(stateKey string, st *rootEnsureState, repo 
 	if inst != nil {
 		if status := inst.GetStatus(); status != session.Dead && status != session.Lost && status != session.Archived {
 			// Adopt, never clobber: a live root — whatever program it runs
-			// and whoever created it — is the root agent. The one mutation is
-			// refreshing a recorded Claude conversation from durable transcript
-			// evidence, so a later outage does not carry a rotated-away id (#3306).
+			// and whoever created it — is the root agent, and its recorded
+			// conversation is left as it is. A resume continues a
+			// conversation under its own id (Claude Code 1.0.119 on), so no
+			// transcript in the checkout stands in for it; the newest one
+			// there may be the user's own (#7222).
 			m.checkAdoptedRootProgramDrift(repo, key, workspace, st, resolution.RootAgent, inst, identity)
-			m.refreshRootClaudeConversation(repo.ID, key, workspace, inst, st)
 			m.rootEnsureSucceeded(st)
 			return
 		}
@@ -581,6 +555,7 @@ func (m *Manager) ensureResolvedRoot(stateKey string, st *rootEnsureState, repo 
 		resolution: resolution,
 		identity:   identity,
 		inst:       inst,
+		layers:     sweepLayers,
 	})
 }
 
@@ -635,12 +610,14 @@ func countNonAgentTabs(tabs []session.TabData) int {
 // its own resume flag), and the record is the thing that will be resumed from
 // next time.
 //
-// The judgment itself is session.ClassifyRootRecreateContext — the SAME call
-// that decides the note on the row (#2629), not a second copy of the rule. The
-// log adds one distinction the note does not need (nothing recorded to carry vs
-// recorded and not resumed); it cannot add a different verdict.
-func reportRootConversationCarry(repoRoot string, carried session.AgentConversationData, created *session.AgentConversationData, launchedAgent string) {
-	switch session.ClassifyRootRecreateContext(carried, created, launchedAgent) {
+// The judgment itself is outcome: the replacement's own
+// session.ClassifyRootRecreateContext answer, returned by the SAME call that
+// decides the note on the row (#2629, NoteRecreateContext), not a second copy
+// of the rule. The log adds distinctions the note does not need (nothing
+// recorded to carry, a new conversation on the carried id, recorded and not
+// resumed); it cannot add a different verdict.
+func reportRootConversationCarry(repoRoot string, outcome session.RootRecreateContext, carried session.AgentConversationData, created *session.AgentConversationData, launchedAgent string) {
+	switch outcome {
 	case session.RootRecreateContextNone:
 		log.InfoLog.Printf("re-created root agent for %s resumed its prior %s conversation %s", repoRoot, carried.Agent, carried.ID)
 	case session.RootRecreateContextUnknown:
@@ -656,6 +633,12 @@ func reportRootConversationCarry(repoRoot string, carried session.AgentConversat
 			// agents is what makes a repointed root_agents program diagnosable.
 			log.WarningLog.Printf("re-created root agent for %s now runs %s, so its prior %s conversation %s cannot be resumed; it starts with a fresh context",
 				repoRoot, launchedAgent, carried.Agent, carried.ID)
+		case created.Agent == carried.Agent && created.ID == carried.ID:
+			// The launch started on the carried id: no store held its
+			// transcript any more (Claude's retention, or a hand), so the id
+			// came back and its history did not (#7226 review R1).
+			log.WarningLog.Printf("re-created root agent for %s could not resume its prior %s conversation %s, because no transcript store holds it any more; it started a new conversation on that id and starts with a fresh context",
+				repoRoot, carried.Agent, carried.ID)
 		default:
 			log.WarningLog.Printf("re-created root agent for %s did not come up on its prior %s conversation %s; it starts with a fresh context",
 				repoRoot, carried.Agent, carried.ID)
@@ -720,6 +703,7 @@ func (m *Manager) deliverToReemergingRoot(repo *config.RepoContext, req DeliverP
 	}
 	status, err := m.SendPromptWithStatus(SendPromptRequest{
 		Title: req.Title, RepoID: repo.ID, Prompt: req.Prompt, TaskOrigin: req.TaskOrigin,
+		TaskID: req.TaskID,
 	})
 	if err != nil {
 		if errors.Is(err, errTargetLimitReached) {
@@ -753,13 +737,19 @@ type reapedRootState struct {
 // healthy root in place (freshly created or adopted).
 func (m *Manager) rootEnsureSucceeded(st *rootEnsureState) {
 	m.mu.Lock()
+	resetRootEnsureLocked(st)
+	st.carry = nil
+	m.mu.Unlock()
+}
+
+// resetRootEnsureLocked clears a repo's retry state. m.mu held.
+func resetRootEnsureLocked(st *rootEnsureState) {
 	st.consecutiveFailures = 0
 	st.unansweredFailures = 0
 	st.escalated = false
 	st.escalatedPersistent = false
 	st.nextAttempt = time.Time{}
 	st.suppressLogged = false
-	m.mu.Unlock()
 }
 
 // rootEnsureFailed records a failed ensure attempt: exponential backoff up to
@@ -777,7 +767,7 @@ func (m *Manager) rootEnsureFailed(path string, st *rootEnsureState, err error) 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	st.consecutiveFailures++
-	if errors.Is(err, config.ErrRepoProbeUnanswered) {
+	if errors.Is(err, config.ErrRepoProbeUnanswered) || session.IsProjectConfigUnknown(err) {
 		st.unansweredFailures++
 	}
 	backoff := rootEnsureBackoffFor(st.consecutiveFailures)
@@ -861,26 +851,47 @@ func rootEnsureEscalationCause(st *rootEnsureState) string {
 	}
 }
 
-// rootAgentProgramForProfile resolves the command the root agent runs from a
-// resolved root-agent profile. An explicit program wins verbatim (a bare agent
-// name resolves through program_overrides downstream, exactly like any session
-// program). The default profile — an empty program — is the repo's resolved
-// claude command with --dangerously-skip-permissions ensured, the root agent's
-// whole purpose being autonomous operation (#1106).
-func rootAgentProgramForProfile(repoRoot string, ra config.RootAgent) string {
-	if strings.TrimSpace(ra.Program) != "" {
-		return ra.Program
+// rootConfigUnknownError is the root create's refusal on a project config it
+// could not read, worded by what the config was needed for: the default
+// profile's program comes from it, while an explicit program needs it only for
+// the rest of the launch, so that refusal names the root by its program and
+// leaves the config error to say what could not be read (#7088 review).
+func rootConfigUnknownError(ra config.RootAgent, err error) error {
+	if program := strings.TrimSpace(ra.Program); program != "" {
+		return fmt.Errorf("cannot start the root agent %q: %w", program, err)
 	}
-	repo, err := config.RepoFromPath(repoRoot)
+	return fmt.Errorf("cannot pick the root agent's program: %w", err)
+}
+
+// rootAgentProgramFromResolution resolves the command the root agent runs from
+// a resolved root-agent profile and the project config resolution the caller
+// holds — the root heal's snapshot, read before its reap (#7084) — so the
+// program and the create read one config. An explicit program wins verbatim (a
+// bare agent name resolves through program_overrides downstream, exactly like
+// any session program). The default profile — an empty program — is the
+// repo's resolved claude command with --dangerously-skip-permissions ensured,
+// the root agent's whole purpose being autonomous operation (#1106).
+//
+// A project config that cannot be read in time is an error, never the bare
+// claude below: that would run the root without the project's
+// program_overrides.claude, and nothing would show it (#7079). The ensure loop
+// retries it with its own backoff. A repo with no readable project config —
+// not a repo, or one the repo answered as invalid — still gets bare claude.
+func rootAgentProgramFromResolution(repoRoot string, ra config.RootAgent, resolved *config.ResolvedConfig, err error) (string, error) {
+	if strings.TrimSpace(ra.Program) != "" {
+		return ra.Program, nil
+	}
+	if session.IsProjectConfigUnknown(err) {
+		return "", rootConfigUnknownError(ra, err)
+	}
+	if resolved != nil {
+		return rootAgentCreateProgramFromResolvedConfig(&resolved.Config), nil
+	}
 	if err == nil {
-		var resolved *config.ResolvedConfig
-		resolved, err = config.ResolveConfigForRepo(repo)
-		if err == nil {
-			return rootAgentCreateProgramFromResolvedConfig(&resolved.Config)
-		}
+		err = errors.New("not a git repository")
 	}
 	log.WarningLog.Printf("root agent for %s: failed to resolve repo config, using bare claude: %v", repoRoot, err)
-	return finishRootAgentProgram("claude")
+	return finishRootAgentProgram("claude"), nil
 }
 
 // rootAgentCreateProgramFromResolvedConfig performs the root-specific first

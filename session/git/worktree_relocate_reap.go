@@ -90,7 +90,12 @@ func (g *GitWorktree) reapRelocationSourceWriters(src, dest string, claim Reloca
 	if err := g.RevalidateRelocationClaim(claim); err != nil {
 		return "", err
 	}
-	reapWorktreeWriters(src)
+	// An unresolved reap root is REPORTED, not emptied (#8126): refuse rather
+	// than relocate the tree out from under a writer the reap could not even
+	// locate — the same #3391 hazard through the other door.
+	if err := reapWorktreeWriters(src); err != nil {
+		return "", err
+	}
 	return src, nil
 }
 

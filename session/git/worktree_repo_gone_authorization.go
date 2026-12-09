@@ -313,29 +313,82 @@ func boundedFinalizingCleanupIdentity(path string) (cleanupPathInspection, error
 	return boundedRelocationCleanupInspection(path, inspectFinalizingCleanupIdentity)
 }
 
+// cleanupInspectionFlight dedupes concurrent cleanup-identity inspections of
+// one path and latches after a deadline so retries cannot accumulate workers
+// against a stalled mount — the same per-path fence boundedRepoGoneOriginProbe
+// and boundedPointerCheck carry (#6267). The worker's raw syscalls are not
+// context-aware, so the latch — refuse new callers until the stuck worker
+// finally returns and unpublishes itself — is the containment.
+//
+// The two inspection kinds share one map keyed by path alone: their results
+// differ only in the `empty` field, which a caller joining the other kind's
+// healthy flight may read as "not verified empty" — the fail-closed answer
+// for a removal check — while every other field names the same path's
+// identity.
+type cleanupInspectionFlight struct {
+	done       chan struct{}
+	inspection cleanupPathInspection
+	err        error
+	// timedOut distinguishes a healthy shared in-flight probe from a worker
+	// which already exceeded an outer deadline and remains fenced until exit.
+	timedOut bool
+}
+
+var cleanupInspectionFlights = struct {
+	sync.Mutex
+	byPath map[string]*cleanupInspectionFlight
+}{byPath: make(map[string]*cleanupInspectionFlight)}
+
 func boundedRelocationCleanupInspection(
 	path string,
 	inspect func(string) (cleanupPathInspection, error),
 ) (cleanupPathInspection, error) {
-	type result struct {
-		inspection cleanupPathInspection
-		err        error
+	cleanupInspectionFlights.Lock()
+	if active := cleanupInspectionFlights.byPath[path]; active != nil {
+		if active.timedOut {
+			cleanupInspectionFlights.Unlock()
+			return cleanupPathInspection{}, fmt.Errorf(
+				"cleanup identity check at %s is still running after an earlier deadline: %w",
+				path, context.DeadlineExceeded,
+			)
+		}
+		cleanupInspectionFlights.Unlock()
+		return waitForCleanupInspectionFlight(path, active)
 	}
-	resultC := make(chan result, 1)
+	flight := &cleanupInspectionFlight{done: make(chan struct{})}
+	cleanupInspectionFlights.byPath[path] = flight
+	cleanupInspectionFlights.Unlock()
 	go func() {
-		inspection, err := inspect(path)
-		resultC <- result{inspection: inspection, err: err}
+		flight.inspection, flight.err = inspect(path)
+		cleanupInspectionFlights.Lock()
+		if cleanupInspectionFlights.byPath[path] == flight {
+			delete(cleanupInspectionFlights.byPath, path)
+		}
+		close(flight.done)
+		cleanupInspectionFlights.Unlock()
 	}()
+	return waitForCleanupInspectionFlight(path, flight)
+}
+
+func waitForCleanupInspectionFlight(path string, flight *cleanupInspectionFlight) (cleanupPathInspection, error) {
 	timer := time.NewTimer(relocationIdentityTimeout.Load())
 	defer timer.Stop()
 	select {
-	case observed := <-resultC:
-		return observed.inspection, observed.err
+	case <-flight.done:
+		return flight.inspection, flight.err
 	case <-timer.C:
-		return cleanupPathInspection{}, fmt.Errorf(
-			"timed out after %s while checking cleanup identity at %s: %w",
-			relocationIdentityTimeout.Load(), path, context.DeadlineExceeded,
-		)
+		cleanupInspectionFlights.Lock()
+		if cleanupInspectionFlights.byPath[path] == flight {
+			flight.timedOut = true
+			cleanupInspectionFlights.Unlock()
+			return cleanupPathInspection{}, fmt.Errorf(
+				"timed out after %s while checking cleanup identity at %s: %w",
+				relocationIdentityTimeout.Load(), path, context.DeadlineExceeded,
+			)
+		}
+		cleanupInspectionFlights.Unlock()
+		<-flight.done
+		return flight.inspection, flight.err
 	}
 }
 
@@ -694,20 +747,50 @@ func readGitdirPointerFile(label, pointerPath, baseDir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	target, ok := strings.CutPrefix(line, "gitdir:")
+	return parseGitdirPointerLine(label, pointerPath, baseDir, line)
+}
+
+func parseGitdirPointerLine(label, pointerPath, baseDir, line string) (string, error) {
+	// The parse must resolve exactly the leaf git would resolve from the same
+	// bytes (#8003 M1): git's read_gitfile_gently requires the literal
+	// "gitdir: " prefix — separator space included — and strips EVERY
+	// trailing CR and LF from the buffer before using the path. Content git
+	// reads differently from af, or rejects outright (a "gitdir:" with no
+	// space is "invalid gitfile format" to git), is uninspectable and
+	// refuses: it must never be resolved into a leaf af then proves gone.
+	target, ok := strings.CutPrefix(line, "gitdir: ")
 	if !ok {
+		if strings.HasPrefix(line, "gitdir:") {
+			return "", worktreeIdentityMismatchf(
+				"%s %s carries a 'gitdir:' line with no space after the colon, which git rejects as an invalid gitfile",
+				label, pointerPath)
+		}
 		return "", worktreeIdentityMismatchf("%s %s does not begin with a gitdir line", label, pointerPath)
 	}
-	// Strip only the format's single separator space (#3278 review): git
-	// writes the path literally after "gitdir: ", and a path that genuinely
-	// ends (or continues) with whitespace must survive the parse — TrimSpace
-	// truncated real separate-git-dir names ending in a space.
-	target = strings.TrimPrefix(target, " ")
+	// git's trim: while (len && (buf[len-1]=='\n'||buf[len-1]=='\r')) len--.
+	// Trailing CR and LF are the format's line terminators; a newline INSIDE
+	// the path still survives literally, exactly as git resolves it (#3278
+	// review: paths may contain real newlines).
+	target = strings.TrimRight(target, "\r\n")
 	if target == "" {
 		return "", worktreeIdentityMismatchf("%s %s names no gitdir", label, pointerPath)
 	}
+	// A relative target resolves the way git resolves it on access — against
+	// the KERNEL's spelling of the .git file's directory (every ancestor
+	// symlink resolved), then joined — never lexically: a `..` climbs the
+	// resolved ancestry, not the spelled one (#8003 F2). A lexical join over a
+	// symlinked parent lands on a sibling path that reads absent while the
+	// live leaf holds, and "absent" authorizes a delete of a live
+	// registration's checkout. A base the kernel cannot spell — the .git file
+	// was read through it, so it must have resolved moments ago — is
+	// uninspectable and refuses, never a lexical guess.
 	if !filepath.IsAbs(target) {
-		target = filepath.Join(baseDir, target)
+		resolved, err := pathutil.ResolveRelativeTarget(baseDir, target, filepath.EvalSymlinks)
+		if err != nil {
+			return "", fmt.Errorf("%s %s: relative gitdir target %q is uninspectable: %w",
+				label, pointerPath, target, err)
+		}
+		target = resolved
 	}
 	return filepath.Clean(target), nil
 }
@@ -727,8 +810,17 @@ func readWorktreeBackpointer(registrationLeaf string) (string, error) {
 	if target == "" {
 		return "", worktreeIdentityMismatchf("worktree registration backpointer %s is empty", backpointerPath)
 	}
+	// The same relative rule git applies: the leaf's `gitdir` backpointer
+	// resolves against the kernel spelling of the leaf directory itself
+	// (#8003 F2) — a leaf reached through a symlinked ancestor resolves the
+	// `..` over its real ancestry, never the spelled one.
 	if !filepath.IsAbs(target) {
-		target = filepath.Join(registrationLeaf, target)
+		resolved, err := pathutil.ResolveRelativeTarget(registrationLeaf, target, filepath.EvalSymlinks)
+		if err != nil {
+			return "", fmt.Errorf("worktree registration backpointer %s: relative target %q is uninspectable: %w",
+				backpointerPath, target, err)
+		}
+		target = resolved
 	}
 	return filepath.Clean(target), nil
 }
@@ -739,19 +831,27 @@ func readBoundedPointerLine(label, pointerPath string) (string, error) {
 		return "", fmt.Errorf("%s %s could not be opened without following links: %w", label, pointerPath, err)
 	}
 	defer f.Close()
+	return readBoundedPointerLineFd(f, label, pointerPath)
+}
+
+// readBoundedPointerLineFd performs the checks and the bounded read against a
+// descriptor the caller already opened without following links — by path, or
+// by openat relative to a held directory descriptor — so both anchoring styles
+// share the same regular-file, size-cap and newline handling.
+func readBoundedPointerLineFd(f *os.File, label, displayPath string) (string, error) {
 	info, err := f.Stat()
 	if err != nil {
-		return "", fmt.Errorf("%s %s could not be inspected: %w", label, pointerPath, err)
+		return "", fmt.Errorf("%s %s could not be inspected: %w", label, displayPath, err)
 	}
 	if !info.Mode().IsRegular() {
-		return "", worktreeIdentityMismatchf("%s %s is not a regular file", label, pointerPath)
+		return "", worktreeIdentityMismatchf("%s %s is not a regular file", label, displayPath)
 	}
 	content, err := io.ReadAll(io.LimitReader(f, archivedWorktreePointerMaxSize+1))
 	if err != nil {
-		return "", fmt.Errorf("%s %s could not be read: %w", label, pointerPath, err)
+		return "", fmt.Errorf("%s %s could not be read: %w", label, displayPath, err)
 	}
 	if len(content) > archivedWorktreePointerMaxSize {
-		return "", worktreeIdentityMismatchf("%s %s is too large to be a pointer file", label, pointerPath)
+		return "", worktreeIdentityMismatchf("%s %s is too large to be a pointer file", label, displayPath)
 	}
 	// Strip only the single terminating newline (#3278 review): git writes
 	// filesystem paths literally, so a newline INSIDE the recorded path must
@@ -772,6 +872,10 @@ func verifyWorktreePointerShape(worktreePath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return requireWorktreesLeafGitdir(pointerPath, target)
+}
+
+func requireWorktreesLeafGitdir(pointerPath, target string) (string, error) {
 	name := filepath.Base(target)
 	if name == "" || name == "." || name == string(filepath.Separator) ||
 		filepath.Base(filepath.Dir(target)) != "worktrees" {
@@ -783,41 +887,19 @@ func verifyWorktreePointerShape(worktreePath string) (string, error) {
 	return target, nil
 }
 
-// resolveRepoMetadataRoot returns the origin's actual git metadata directory:
-// `<repoPath>/.git` when that is a directory, or the target of its gitdir
-// redirect for a `git init --separate-git-dir` layout (#3278 review) — the
-// repo is present in the callers' mode, so the redirect is readable.
-func resolveRepoMetadataRoot(repoPath string) (string, error) {
-	dotGit := filepath.Join(repoPath, ".git")
-	// A `.git` symlink — to the metadata directory OR to a gitdir redirect
-	// file — is a layout git accepts (#3278 review). Resolve it first: the
-	// bounded redirect reader deliberately refuses to follow links, so
-	// handing it the unresolved symlink would always fail with ELOOP and
-	// refuse every ordinary kill of such an origin's archives.
-	resolved := dotGit
-	if lst, err := os.Lstat(dotGit); err == nil && lst.Mode()&os.ModeSymlink != 0 {
-		if r, evalErr := filepath.EvalSymlinks(dotGit); evalErr == nil {
-			resolved = r
-		}
-	}
-	info, err := os.Stat(resolved)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) && bareMetadataDirectory(repoPath) {
-			return repoPath, nil
-		}
-		return "", fmt.Errorf("origin metadata %s could not be inspected: %w", resolved, err)
-	}
-	if info.IsDir() {
-		return resolved, nil
-	}
-	return readGitdirPointerFile("origin metadata redirect", resolved, repoPath)
-}
-
-// bareMetadataDirectory recognizes the direct metadata layout produced by a
-// bare clone. The caller has already established that repoPath is the live Git
-// origin; this structural check keeps resolveRepoMetadataRoot from accepting an
-// arbitrary directory merely because it lacks a .git child.
-func bareMetadataDirectory(repoPath string) bool {
+// bareMetadataLayout is the structural bare-layout check over a caller-chosen
+// stat. It follows symlinks, as os.Stat does. The answer is determinate for
+// every observation the probe makes:
+//   - a genuinely missing entry (ENOENT) or a structural mismatch (a file
+//     where a directory is expected, or vice versa) is determinate "not bare";
+//   - any OTHER failed observation (EIO, ESTALE, EACCES, ELOOP, a deadline, …)
+//     is a failed probe and is returned as an error, never "not bare": a
+//     caller that reads "not bare" as determinate absence (localBranchExists,
+//     the gate of DeleteLocalBranch) must not fabricate absence from an
+//     observation that proved nothing (#3243). resolveRepoMetadataRoot takes
+//     the error as a failed identification: "not bare" there is not absence —
+//     it is "the root could not be positively identified" (#8003).
+func bareMetadataLayout(repoPath string, stat func(string) (os.FileInfo, error)) (bool, error) {
 	for _, entry := range []struct {
 		name string
 		dir  bool
@@ -827,12 +909,19 @@ func bareMetadataDirectory(repoPath string) bool {
 		{name: "objects", dir: true},
 		{name: "refs", dir: true},
 	} {
-		info, err := os.Stat(filepath.Join(repoPath, entry.name))
-		if err != nil || info.IsDir() != entry.dir {
-			return false
+		path := filepath.Join(repoPath, entry.name)
+		info, err := stat(path)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return false, nil // a genuinely missing entry is determinate "not bare"
+			}
+			return false, fmt.Errorf("stat %s: %w", path, err)
+		}
+		if info.IsDir() != entry.dir {
+			return false, nil // structural mismatch remains determinate "not bare"
 		}
 	}
-	return true
+	return true, nil
 }
 
 func verifyArchivedWorktreePointer(worktreePath string) error {
@@ -861,6 +950,16 @@ func verifyArchivedWorktreePointer(worktreePath string) error {
 			"archived worktree pointer %s: could not establish the state of gitdir %s: %w",
 			pointerPath, target, err,
 		)
+	}
+	// The leaf's ENOENT is proven absence only when every component above the
+	// admin directory resolved — the same ENOENT reports a dangling ancestor:
+	// an origin.git link to an unmounted volume reads absent through the dead
+	// link while the registry it names may hold the live leaf on that volume.
+	// The proof therefore goes through the shared proveAdminLeafGone — the
+	// archived-pointer twin of the listing-miss and occupant-gate proofs the
+	// M2 guard already covers (#8003).
+	if err := proveAdminLeafGone(target); err != nil {
+		return fmt.Errorf("archived worktree pointer %s: %w", pointerPath, err)
 	}
 	return nil
 }

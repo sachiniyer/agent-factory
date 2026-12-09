@@ -17,8 +17,9 @@ import (
 
 var (
 	// sendConfirmBudget bounds the re-check and sendConfirmPoll is its interval.
-	// Claude and devin need two captures a tick apart to show a turn running, so
-	// the budget covers several polls. Package vars so tests can compress them.
+	// Claude, devin and codex need two captures a tick apart to show a turn
+	// running, so the budget covers several polls. Package vars so tests can
+	// compress them.
 	sendConfirmBudget = 6 * time.Second
 	sendConfirmPoll   = 500 * time.Millisecond
 )
@@ -40,21 +41,30 @@ var (
 // changed, and a pane that could not be read.
 type SendConfirmation struct {
 	target   ReadinessTarget
+	agent    string
 	sentAt   time.Time
 	watch    *TurnWatch
 	eligible bool
 	// preAt is when the pre-send frame was requested; clockless is set for
 	// agents whose chrome carries no elapsed clock to bound a turn's start.
+	// Codex keeps it because its older hint generation still needs the armed
+	// edge, even though its 0.163.0 Working row carries a clock (#6879).
 	preAt     time.Time
 	clockless bool
+	// seedStale is set when the pre-send frame is too old to arm a clockless
+	// watch — the same miss that drops eligibility. Its ARMED state must not
+	// leak into the asynchronous re-verification either: a turn beginning
+	// between the stale capture and the attempt would pass as this send's
+	// (#6592 review). ReverifyWatch rebuilds instead.
+	seedStale bool
 }
 
 // clocklessSeedSlack bounds how long before the send's attempt instant the
 // pre-send frame may have been requested for an agent whose chrome has no
-// clock (codex, amp, opencode). Their watch is armed by "chrome absent" in that
-// frame, so a turn starting between the frame and the attempt would otherwise
-// read as this prompt's; a longer gap (a delayed remote preview) makes the send
-// ineligible instead. Var so tests can pin it.
+// clock (codex's untimed hint, amp, opencode). Their watch is armed by "chrome
+// absent" in that frame, so a turn starting between the frame and the attempt
+// would otherwise read as this prompt's; a longer gap (a delayed remote
+// preview) makes the send ineligible instead. Var so tests can pin it.
 var clocklessSeedSlack = 2 * time.Second
 
 // BeginSendConfirmation captures the pre-send frame. An agent
@@ -64,6 +74,7 @@ func BeginSendConfirmation(ctx context.Context, target ReadinessTarget) *SendCon
 	sentAt := time.Now()
 	c := &SendConfirmation{target: target, sentAt: sentAt}
 	agent := target.ResolvedAgent()
+	c.agent = agent
 	if !turnSignaturedAgent(agent) {
 		return c
 	}
@@ -83,13 +94,20 @@ func BeginSendConfirmation(ctx context.Context, target ReadinessTarget) *SendCon
 // instant, the one the session records. The pre-send capture can lag it (a
 // remote preview), and a turn that began in that gap is not this prompt's.
 func (c *SendConfirmation) BindAttempt(attemptedAt time.Time) {
-	if c == nil || c.watch == nil || attemptedAt.IsZero() {
+	if c == nil || attemptedAt.IsZero() {
+		return
+	}
+	// sentAt tracks the attempt even when no watch was built — the busy-pane and
+	// unreadable-pane paths produce one lazily via ReverifyWatch, bound to this
+	// same instant (#6590).
+	c.sentAt = attemptedAt
+	if c.watch == nil {
 		return
 	}
 	if c.clockless && attemptedAt.Sub(c.preAt) > clocklessSeedSlack {
 		c.eligible = false
+		c.seedStale = true
 	}
-	c.sentAt = attemptedAt
 	c.watch.boundary = attemptedAt
 }
 
@@ -117,6 +135,33 @@ func (c *SendConfirmation) Confirm(ctx context.Context) bool {
 		case <-time.After(sendConfirmPoll):
 		}
 	}
+}
+
+// ReverifyWatch exposes the bound chrome watcher for the daemon's asynchronous
+// re-verification feed (#6590): a send that stays unproven past the bounded
+// Confirm window — sent-unverified because the pane was already mid-turn at
+// the send or the turn simply started after the budget, or could-not-confirm
+// because the pane was never observable at all (#6819) — keeps its evidence
+// contract alive.
+// The daemon feeds the status poll's pane captures into this watch; it fires
+// only on the same evidence Confirm applies: for the timed agents a status row
+// ticking with its own elapsed inside the send's age, for the others scoped
+// chrome seen absent before it is present. A turn that was already running at
+// the send can never satisfy either contract, so nothing weaker is promoted.
+// Nil for an agent with no in-turn signature — there is nothing to prove.
+func (c *SendConfirmation) ReverifyWatch() *TurnWatch {
+	if c == nil || !turnSignaturedAgent(c.agent) {
+		return nil
+	}
+	if c.watch != nil && !c.seedStale {
+		return c.watch
+	}
+	// No pre-send frame seeded a watch (the pane was busy or unreadable at the
+	// send), or its seed went stale inside the clockless slack: build one bound
+	// to the attempt instant anyway. Its empty baseline needs no seed — a
+	// pre-boundary turn fails the timed agents' own clock and the scoped
+	// agents' absent-before-present contract on its own.
+	return NewTurnWatch(c.agent, c.sentAt)
 }
 
 // BeginInstanceSendConfirmation is BeginSendConfirmation for a live session.

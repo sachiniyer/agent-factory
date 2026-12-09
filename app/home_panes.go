@@ -24,6 +24,23 @@ import (
 // reads it. Synchronous fields touched here (selection binding, menu state)
 // stay on the event loop.
 func (m *home) selectionChanged() tea.Cmd {
+	cmd, _ := m.selectionChangedCmds()
+	return cmd
+}
+
+// selectionChangedCmds is the body of selectionChanged, returning the batched
+// cmd (preview/notice + pane refresh) and whether panesRefresh actually
+// dispatched any capture work — false when called while attached, when every
+// visible pane is rendered through a live termpane attachment, or when the
+// per-pane throttle swallowed every pane. The bool is what the post-detach
+// repaint handler (repaintAfterDetachMsg) needs to honor the watchdog-disarm
+// contract its comment has always stated ("a cmd carrying only non-capture
+// work"): a non-nil batch whose only real work is a non-capture notice timer —
+// the all-live-panes case, where panesRefresh skipped every pane (#1089 live
+// termpane skip) and dispatched nothing — must STILL end the slow-detach
+// watchdog, because no panesRefreshedMsg will ever arrive to do it (#683,
+// #4020). selectionChanged drops the bool; no other caller needs it.
+func (m *home) selectionChangedCmds() (tea.Cmd, bool) {
 	defer m.syncScrollHint()
 	selectionStart := time.Now()
 	detachTraceMark("selectionChanged-entry")
@@ -51,12 +68,7 @@ func (m *home) selectionChanged() tea.Cmd {
 		m.clampSelectionTab()
 		m.menu.SetInstance(selected)
 		m.maybeAutoOpenInitialPane(selected)
-		previewTab := m.store.ActiveTab()
-		previewTabSpecific := previewTab != 0
-		if sel.IsTab {
-			previewTab = sel.TabIndex
-			previewTabSpecific = true
-		}
+		previewTab, previewTabSpecific := m.selectionPaneTab(sel)
 		previewCmd = m.updatePanePreview(selected, previewTab, previewTabSpecific, attachedNow)
 		detachTrace(selectionStart, "selectionChanged-instance-branch-built-cmds")
 	} else {
@@ -87,7 +99,22 @@ func (m *home) selectionChanged() tea.Cmd {
 		}
 	}
 
-	return tea.Batch(previewCmd, m.panesRefresh(attachedNow))
+	refresh, dispatchedCapture := m.panesRefresh(attachedNow)
+	return tea.Batch(previewCmd, refresh), dispatchedCapture
+}
+
+// selectionPaneTab is the tab of the cursor's instance that the workspace is
+// asked to show, and whether that tab is specific. A tab row names its own tab.
+// An instance row names the active tab, and counts as specific only when that
+// is not the first tab, so a pane already on any tab of the instance shows it.
+// selectionChanged and the launch restore (showRestoredCursorInWorkspace) both
+// read the target here, so the two cannot disagree about it (#7293).
+func (m *home) selectionPaneTab(sel ui.SidebarItem) (tab int, tabSpecific bool) {
+	if sel.IsTab {
+		return sel.TabIndex, true
+	}
+	tab = m.store.ActiveTab()
+	return tab, tab != 0
 }
 
 // clampSelectionTab bounds the selection's active tab index against the
@@ -108,11 +135,10 @@ func (m *home) clampSelectionTab() {
 // latch is set the workspace is entirely verb-driven: hiding every pane
 // leaves it empty until `s` opens one.
 //
-// A nil selected falls back to the first NON-reserved sidebar instance
-// (firstAutoOpenCandidate): launch never auto-selects a row (the cursor rests
-// on the Instances header — #1024 PR 2), so a cold start with restored sessions
-// has no selection to auto-open from. Preferring a non-reserved row keeps root
-// from being front-and-center after every relaunch (#1238). The fallback opens
+// A nil selected falls back to the root session, or the first sidebar instance
+// when there is no root (firstAutoOpenCandidate): launch never auto-selects a
+// row (the cursor rests on the Instances header — #1024 PR 2), so a cold start
+// with restored sessions has no selection to auto-open from. The fallback opens
 // the pane without touching the selection, and because selectionChanged
 // re-enters on every preview tick, it also re-fires once a restored instance
 // leaves a transient status (#1099 play-test).
@@ -144,9 +170,16 @@ func (m *home) maybeAutoOpenInitialPane(selected *session.Instance) {
 const paneCaptureMinInterval = 100 * time.Millisecond
 
 // panesRefresh keeps the open-pane list coherent and returns the visible
-// panes' throttled capture cmds (nil when there is nothing to do). Runs on
-// the event loop (#1088, generalizing the PR-5 paneBRefresh).
-func (m *home) panesRefresh(attachedNow bool) tea.Cmd {
+// panes' throttled capture cmds (nil when there is nothing to do) and whether
+// it actually dispatched any capture work — false when called while attached,
+// when every visible pane is rendered through a live termpane attachment
+// (#1089's HasLive skip), or when the per-pane throttle swallowed every
+// pane. A false return with visible, open panes means no panesRefreshedMsg
+// will ever arrive: the post-detach watchdog disarm relies on this, because
+// panesRefreshedMsg is the only other thing that ends the armed watchdog
+// (#683 class, #4020). Runs on the event loop (#1088, generalizing the PR-5
+// paneBRefresh).
+func (m *home) panesRefresh(attachedNow bool) (tea.Cmd, bool) {
 	// Prune panes whose instance left the projection (killed here, or
 	// removed by an external kill the snapshot reconcile mirrored) rather
 	// than keep rendering a dead session's last capture.
@@ -157,7 +190,7 @@ func (m *home) panesRefresh(attachedNow bool) tea.Cmd {
 	// behind the user's detach key. Auto-hidden panes don't capture either —
 	// they are invisible.
 	if attachedNow {
-		return nil
+		return nil, false
 	}
 	var cmds []tea.Cmd
 	for _, p := range m.visiblePanes {
@@ -204,7 +237,7 @@ func (m *home) panesRefresh(attachedNow bool) tea.Cmd {
 		binding, seq := m.renderBindingForPane(p)
 		cmds = append(cmds, refreshPaneBindingCmd(w, binding.instance, binding.tab, seq))
 	}
-	return tea.Batch(cmds...)
+	return tea.Batch(cmds...), len(cmds) > 0
 }
 
 // focusedContentPane resolves which content pane scroll/attach keys act on:

@@ -36,10 +36,10 @@ type PruneSessionsRequest struct {
 	RepoID string `json:"repo_id,omitempty"`
 	// All selects every project the daemon holds records for.
 	All bool `json:"all,omitempty"`
-	// OlderThan is a Go duration ("720h", "24h") measured from each session's
-	// archive time — never from arbitrary record mutation. Required; prune has
-	// no default retention because the owner chose an opt-in command, not a
-	// policy (#5136).
+	// OlderThan is a duration measured from each session's archive time —
+	// never from arbitrary record mutation. Day and week units work alongside
+	// Go's ("30d", "2w", "720h"). Required; prune has no default retention
+	// because the owner chose an opt-in command, not a policy (#5136).
 	OlderThan string `json:"older_than"`
 	// Apply deletes what the verdict lists (#5189). Without it the call is the
 	// strictly read-only dry run.
@@ -68,8 +68,9 @@ type PruneCandidate struct {
 	// the apply (#5189) reports its estimate as reclaimed_estimate_bytes.
 	ReclaimableBytes int64 `json:"reclaimable_bytes"`
 	// BranchPushed is information, not a gate: the row records whether af ever
-	// saw the branch pushed. The kept local branch is the preservation, and it
-	// holds every commit of the worktree (HEAD == branch tip is a gate).
+	// saw the branch pushed. The kept local branch is the preservation; the
+	// verdict's guards (HEAD == branch tip, plus the leaf reflog check) prove
+	// the worktree's commits are on it.
 	BranchPushed bool `json:"branch_pushed"`
 	// head is the object id the verdict proved equal to the branch tip; it goes
 	// into the durable intent.
@@ -139,9 +140,9 @@ func (m *Manager) PruneSessions(req PruneSessionsRequest) (PruneSessionsResponse
 	if olderThan == "" {
 		return resp, fmt.Errorf("older_than is required — prune is deliberately opt-in and never guesses a retention period")
 	}
-	duration, err := time.ParseDuration(olderThan)
+	duration, err := session.ParseAgeDuration(olderThan)
 	if err != nil || duration <= 0 {
-		return resp, fmt.Errorf("older_than %q is not a positive Go duration (for example \"720h\" for thirty days)", req.OlderThan)
+		return resp, fmt.Errorf("older_than %q is not a positive duration (for example \"30d\" or \"720h\" for thirty days)", req.OlderThan)
 	}
 	resp.OlderThan = olderThan
 	resp.ArchivedBefore = time.Now().Add(-duration)
@@ -470,10 +471,19 @@ func pruneFilesystemRefusal(data session.InstanceData) (head, reason string) {
 	if len(reasons) > 0 {
 		return "", fmt.Sprintf("worktree holds content the kept branch does not contain: %s", strings.Join(reasons, "; "))
 	}
-	// Every commit of the worktree must be on the kept branch: HEAD is the branch
-	// tip, so nothing detached or extra exists only here.
+	// The worktree's current HEAD is the branch tip. A detached-HEAD commit
+	// returned to the tip is not on the branch and exists only in the leaf's
+	// reflog — the reflog guard below catches it.
 	head, err = sessiongit.WorktreeHeadMatchesBranch(wtPath, repoPath, pruneBranchFor(data))
 	if err != nil {
+		return "", fmt.Sprintf("%s holds work the kept branch does not: %v", wtPath, err)
+	}
+	// The leaf's per-worktree HEAD reflog (logs/HEAD) may be the only
+	// reachability root for commits made on a detached HEAD and then abandoned
+	// by a checkout back to the branch tip. Prune deletes the leaf, so commits
+	// no surviving root reaches must be caught here, before the leaf is
+	// removed.
+	if err := sessiongit.VerifyWorktreeHeadReflogRecoverable(wtPath, repoPath, pruneBranchFor(data)); err != nil {
 		return "", fmt.Sprintf("%s holds work the kept branch does not: %v", wtPath, err)
 	}
 	return head, ""

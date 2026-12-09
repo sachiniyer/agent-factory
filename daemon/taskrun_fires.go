@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/cmd"
@@ -62,21 +63,55 @@ var errTaskFireReconcile = errors.New("task fire reconcile failed")
 
 // taskFireMarker is the durable record of one intended cron fire. TaskID and
 // IntendedAt are written by RunTask before delivery; Title and InstanceID are
-// bound by the create path as it commits them — a marker without them died
-// before the reservation, which is itself information the reconcile uses.
+// bound by the create path as it commits them, and WorktreePath is bound the
+// instant before the local backend runs `git worktree add` — a marker without
+// them died before the reservation, which is itself information the reconcile
+// uses. WorktreePath is what lets reconcile prove a leftover worktree is this
+// attempt's: the exact intended path is recorded while nothing can yet exist
+// at it, so a discovered worktree at that path can only be the create's (#6259).
 type taskFireMarker struct {
-	TaskID     string    `json:"task_id"`
-	IntendedAt time.Time `json:"intended_at"`
-	Title      string    `json:"title,omitempty"`
-	InstanceID string    `json:"instance_id,omitempty"`
+	TaskID       string    `json:"task_id"`
+	IntendedAt   time.Time `json:"intended_at"`
+	Title        string    `json:"title,omitempty"`
+	InstanceID   string    `json:"instance_id,omitempty"`
+	WorktreePath string    `json:"worktree_path,omitempty"`
+	// HeldInstanceID is the persisted row a reconcile held this fire on
+	// (#7518), bound the first time it holds. A held row that later disappears
+	// (its kill completed and deleted the record) consumes the fire instead of
+	// letting the next look deliver it again.
+	HeldInstanceID string `json:"held_instance_id,omitempty"`
 }
 
+// daemonDrainingPredicate is what daemonDrainingFn asks. runDaemon installs
+// the real check once its manager exists, and a returned daemon latches it
+// true (latchStoppedDaemon); unset, as in the CLI, it answers false. It is an
+// atomic.Pointer because a delivery starved through the whole teardown reads it
+// while the daemon's return writes it (#7480). Tests pin it without a daemon,
+// through setDaemonDraining.
+var daemonDrainingPredicate atomic.Pointer[func() bool]
+
 // daemonDrainingFn reports whether the owning daemon has closed mutation
-// admission and is draining toward exit. runDaemon installs the real check once
-// its manager exists; the zero value keeps CLI-side RunTask calls (which run in
-// a process that owns no daemon lifecycle) answering false. Indirected for the
-// same reason createSessionForTask is: tests pin it without a daemon.
-var daemonDrainingFn = func() bool { return false }
+// admission and is draining toward exit. In a process that owns no daemon
+// lifecycle (CLI-side RunTask calls) it answers false.
+func daemonDrainingFn() bool {
+	if draining := daemonDrainingPredicate.Load(); draining != nil {
+		return (*draining)()
+	}
+	return false
+}
+
+// setDaemonDraining installs the drain predicate atomically, and returns the
+// one it replaced. A nil draining unsets it.
+func setDaemonDraining(draining func() bool) (previous func() bool) {
+	var next *func() bool
+	if draining != nil {
+		next = &draining
+	}
+	if old := daemonDrainingPredicate.Swap(next); old != nil {
+		return *old
+	}
+	return nil
+}
 
 func taskFireDir() (string, error) {
 	configDir, err := config.GetConfigDir()
@@ -197,17 +232,27 @@ func ensureTaskFireMarker(taskID string) (marker *taskFireMarker, pending bool, 
 	return m, false, nil
 }
 
-// noteTaskFireTitle and noteTaskFireInstance bind create-path artifacts onto a
-// task's marker. They are deliberately no-op when no marker exists — only
-// RunTask writes one, so interactive/API creates that carry a TaskID for the
-// concurrency cap but not through the cron path leave nothing behind. A failed
-// bind degrades the later reconcile to title-less evidence, never the create.
+// noteTaskFireTitle, noteTaskFireInstance and noteTaskFireWorktree bind
+// create-path artifacts onto a task's marker. They are deliberately no-op when
+// no marker exists — only RunTask writes one, so interactive/API creates that
+// carry a TaskID for the concurrency cap but not through the cron path leave
+// nothing behind. A failed bind degrades the later reconcile to title-less
+// evidence, never the create.
 func noteTaskFireTitle(taskID, title string) {
 	mutateTaskFireMarker(taskID, func(m *taskFireMarker) { m.Title = title })
 }
 
 func noteTaskFireInstance(taskID, instanceID string) {
 	mutateTaskFireMarker(taskID, func(m *taskFireMarker) { m.InstanceID = instanceID })
+}
+
+// noteTaskFireWorktree records the exact worktree path the create is about to
+// place on disk. The local backend invokes it through
+// InstanceOptions.BeforeWorktreeCreate the instant before `git worktree add`
+// runs (#6259): binding must land while nothing can yet exist at the path, or
+// a leftover found there later has no proof it is this attempt's.
+func noteTaskFireWorktree(taskID, worktreePath string) {
+	mutateTaskFireMarker(taskID, func(m *taskFireMarker) { m.WorktreePath = worktreePath })
 }
 
 func mutateTaskFireMarker(taskID string, mutate func(*taskFireMarker)) {
@@ -231,6 +276,8 @@ func isShutdownAbortErr(err error) bool {
 		return false
 	}
 	return IsDaemonQuiescingErr(err) ||
+		IsDaemonStoppingErr(err) ||
+		IsDaemonRestartingErr(err) ||
 		isDaemonHandoffConnectionErr(err) ||
 		errors.Is(err, context.Canceled) ||
 		errors.Is(err, context.DeadlineExceeded)
@@ -240,9 +287,10 @@ func isShutdownAbortErr(err error) bool {
 // at-or-after the marker's intent — the proof that a surviving marker is stale,
 // which happens when a run completed but its marker removal was lost (or, on a
 // fresh fire, when an older aborted run's discharge never made it onto disk).
-// Two statuses are deliberately NOT residue: an "aborted:" status is the
-// marker's own interrupted signal, and a reconcile failure records that the
-// outcome could not be established — the intent is still owed in both cases.
+// Three statuses are deliberately NOT residue: an "aborted:" status is the
+// marker's own interrupted signal, a reconcile failure records that the
+// outcome could not be established, and a "held:" status records a fire
+// waiting on its session's restore (#7518) — the intent is still owed in each.
 func taskFireResidue(t *task.Task, fire *taskFireMarker) bool {
 	return t.LastRunAt != nil &&
 		!t.LastRunAt.Before(fire.IntendedAt) &&
@@ -254,29 +302,40 @@ func taskFireResidue(t *task.Task, fire *taskFireMarker) bool {
 		t.LastRunStatus != "" &&
 		!strings.HasPrefix(t.LastRunStatus, notArmedPrefix) &&
 		!strings.HasPrefix(t.LastRunStatus, taskStatusAbortedPrefix) &&
+		!strings.HasPrefix(t.LastRunStatus, taskStatusHeldPrefix) &&
 		!strings.Contains(t.LastRunStatus, errTaskFireReconcile.Error())
 }
 
 // reconcilePendingTaskFire decides what a surviving marker still owes.
 // Returned done=true means the occurrence is fully consumed and RunTask must
 // return without delivering; done=false means the fire is still owed and the
-// caller proceeds to a fresh delivery. The order matters:
+// caller proceeds to a fresh delivery. An error carrying
+// errTaskFireRuntimeUnknown holds the fire: neither, until a later reconcile can
+// tell. The order matters:
 //
 //  1. A persisted row the interrupted create already committed (matched by the
 //     bound instance id, then by task-association created at-or-after the
 //     recorded intent) IS the fire's product — adopt it, never duplicate it.
 //     The persisted row also implies the prompt was already sent: the create
-//     path submits it before appending the record.
+//     path submits it before appending the record. A row whose prompted runtime
+//     is proven gone is not its product, and the fire delivers fresh; a Lost row
+//     whose agent may still be running it holds the fire instead.
 //  2. A foreign row owning the title, its derived branch, or its worktree path
 //     means the leftover identity is not ours to touch — leave it and deliver
 //     fresh under a new suffix.
 //  3. A rowless live tmux session under the bound title is stopped only if its
 //     own environment proves this fire's spawn created it (the instance id the
 //     marker recorded before the spawn, stamped at new-session), and the kill is
-//     bound to the probed tmux session id. Anything unproven — no stamp, an
-//     unreadable environment, a probe that did not answer, a replaced session,
-//     any worktree or branch residue — is quarantined as a startup-state-unknown
-//     record for inspection rather than destroyed on a guess (#6258).
+//     bound to the probed tmux session id. A discovered worktree bound into
+//     the marker before creation is reported — the log names it as this
+//     fire's, with the path, the fire and task, what it holds, and the exact
+//     removal command — but is NEVER deleted automatically (#6259, narrowed
+//     on #6546: no enumeration of "clean" can prove removal safe). Anything
+//     unproven — no stamp, an unreadable environment, a probe that did not
+//     answer, a replaced session, any worktree, any bare branch residue — is
+//     quarantined as a startup-state-unknown record for inspection rather
+//     than destroyed on a guess (#6258).
+
 func reconcilePendingTaskFire(t *task.Task, fire *taskFireMarker) (bool, error) {
 	repo, err := repoFromPathForCreate(t.ProjectPath)
 	if err != nil {
@@ -297,6 +356,10 @@ func reconcilePendingTaskFire(t *task.Task, fire *taskFireMarker) (bool, error) 
 		return false, fmt.Errorf("%w: listing persisted sessions: %v", errTaskFireReconcile, err)
 	}
 
+	// held is the first matched Lost row whose agent nothing proves gone. It is
+	// reported only after every row was seen: another matched row that is this
+	// fire's settled product still wins.
+	var held *session.InstanceData
 	for i := range rows {
 		data := &rows[i]
 		matched := fire.InstanceID != "" && data.ID == fire.InstanceID
@@ -319,15 +382,55 @@ func reconcilePendingTaskFire(t *task.Task, fire *taskFireMarker) (bool, error) 
 		// that never landed. The row stays — its interrupted work is kept —
 		// while the fire falls through to a fresh delivery, and the leftover
 		// path below already declines to reap an identity this row still owns.
-		if data.TaskRunInterrupted {
+		//
+		// Only a respawn proves that (#7518): tmux confirmed the agent's
+		// session absent before af started the replacement. An interrupt
+		// stamped by a reattach whose identity could not be verified, an
+		// adopted restart, or an off-box relaunch says nothing about the
+		// prompted process, which may still be running. Such a row is read
+		// like any other below: adopted when live, held while Lost.
+		if data.TaskRunInterrupted && data.TaskRunInterruptedByRespawn {
 			continue
 		}
 		// An adopted tombstone or uncertain row is already owned by the retained-
 		// failure machinery — the fire is consumed, not restarted underneath it.
+		// That classification outranks any liveness the row also carries: an
+		// uncertain row is kept precisely because its runtime may be alive.
 		status := "started"
 		switch {
 		case data.UserKilled || data.StartupStateUnknown:
 			status = taskStatusAbortedShutdown
+		case data.Liveness == session.LiveLost && (data.TaskRunActive || data.TaskRunInterrupted):
+			// A Lost row whose run did not finish was prompted, and Lost alone
+			// cannot say whether that agent still runs (#7518). The loader parks
+			// a row Lost whether tmux confirmed its agent's session absent or
+			// could not verify the socket under a possibly-live server, and in
+			// the second case the agent may be working on this very prompt. So
+			// the occurrence delivers fresh only when the loader proved the agent
+			// gone (LostAgentGone), the respawn arm's policy one step earlier. That
+			// proof covers an interrupted run too: tmux confirmed the session
+			// absent, so every process it ran is gone, whatever an earlier
+			// unverified reattach could not prove.
+			if data.LostAgentGone {
+				continue
+			}
+			// Otherwise it is held while something is still settling the row:
+			// nothing delivers, the marker stays, and the restore decides it. A
+			// rebind leaves a live row to adopt, and a respawn proves the agent
+			// gone and delivers fresh. Only a local row's restore can prove that,
+			// so only a local row is held: the loader's own split, under which
+			// every non-sandbox row loads on the local backend. No sandbox path
+			// raises either proof, so a sandbox hold could only ever end in
+			// adoption, and a row nothing will settle (lost-restore gave up, or
+			// never retries it) would hold forever. Both are adopted now, as they
+			// always were: the occurrence is not run a second time.
+			if !session.IsSandboxBackendType(data.BackendType) && taskFireRowSettles(repo.ID, data) {
+				if held == nil {
+					held = data
+				}
+				continue
+			}
+			log.WarningLog.Printf("task %s: adopting Lost session %q as the interrupted fire's product: nothing that could prove its agent stopped is settling it, so the occurrence is not delivered again", t.ID, data.Title)
 		case data.Liveness == session.LiveLimitReached:
 			status = TaskStatusLimitParked
 		}
@@ -338,6 +441,23 @@ func reconcilePendingTaskFire(t *task.Task, fire *taskFireMarker) (bool, error) 
 		clearTaskFire(t.ID)
 		log.InfoLog.Printf("task %s: adopted session %q persisted by an interrupted cron fire", t.ID, data.Title)
 		return true, nil
+	}
+	if held == nil && heldRowRemoved(fire, rows) {
+		// This fire was held on a row that has since disappeared: its kill
+		// completed and deleted the record. The agent the occurrence went to was
+		// running when it was held, and the user removed it, so the occurrence
+		// is consumed here, never delivered again by the next look.
+		now := time.Now()
+		if _, uerr := task.UpdateTaskStatus(t.ID, &now, taskStatusAbortedHeldSessionRemoved); uerr != nil {
+			return false, fmt.Errorf("%w: recording the consumed held run: %v", errTaskFireReconcile, uerr)
+		}
+		clearTaskFire(t.ID)
+		log.WarningLog.Printf("task %s: the session this fire was held on (%s) was removed; the occurrence is consumed, not delivered again", t.ID, fire.HeldInstanceID)
+		return true, nil
+	}
+	if held != nil {
+		bindHeldRow(t.ID, fire, held.ID)
+		return false, &taskFireHeld{session: held.Title}
 	}
 
 	if fire.Title == "" {
@@ -434,20 +554,38 @@ func taskFireLeftoverRecord(t *task.Task, fire *taskFireMarker, repo *config.Rep
 		return nil, nil
 	}
 
-	// A discovered worktree is never proven this attempt's, so a fire that left
-	// one is quarantined, not torn down (#6258). The only evidence available for
-	// it was a registration timestamp compared to the intent — a clock, which any
-	// worktree registered after the intent satisfies. Binding the exact path into
-	// the marker before the worktree exists is #6259; until then the worktree and
-	// the work in it are kept for inspection.
-	//
-	// Likewise a bare derived branch, or several holders of it, carries no
-	// per-attempt evidence at all.
+	// A discovered worktree is never torn down (#6258). What the #6259 path
+	// binding adds is ATTRIBUTION: the marker recorded the exact intended path
+	// the instant before `git worktree add` ran, so a worktree found there can
+	// only be this attempt's — the report below names it as such instead of
+	// an anonymous leftover. The binding is compared as written AND
+	// canonicalized: the marker keeps the spelling placement derived (a
+	// symlinked AGENT_FACTORY_HOME survives verbatim), while git registers
+	// the resolved path — the same directory must still match through either
+	// spelling. The resolve is BOUNDED: a wedged mount cannot stall the
+	// reconcile behind a synchronous stat; an unanswerable canonicalization
+	// falls back to the written spelling.
+	boundPath := fire.WorktreePath
+	if canon, cerr := git.BoundedFSOp("canonicalizing "+boundPath,
+		func() (string, error) { return filepath.EvalSymlinks(boundPath) }); cerr == nil {
+		boundPath = canon
+	}
+	wtBound := wtPath != "" && fire.WorktreePath != "" &&
+		(fire.WorktreePath == wtPath || boundPath == wtPath)
 	proven := found && !unknown && wtPath == "" && !branchHeld && !(branchExists && !tmuxPresent)
 
 	program := t.Program
 	if program == "" {
-		program = defaultProgramFor(cfg.DefaultProgram, t.ProjectPath)
+		// This program only labels an inert startup-unknown record and names the
+		// tmux handle a proof-bound reap inspects; nothing here launches it. So a
+		// project config that cannot be read is asked once, read-only, and the
+		// global default stands in for the label — said aloud (#7077 review).
+		resolved, rerr := inspectRepoConfigForDefault(t.ProjectPath)
+		var perr error
+		if program, perr = defaultProgramFromResolution(cfg.DefaultProgram, resolved, rerr); perr != nil {
+			log.WarningLog.Printf("task %s: labelling the interrupted-fire record with the global default program %q: %v", t.ID, cfg.DefaultProgram, perr)
+			program = cfg.DefaultProgram
+		}
 	}
 
 	// A live tmux session is stopped only if THAT incarnation proves, from its own
@@ -479,6 +617,20 @@ func taskFireLeftoverRecord(t *task.Task, fire *taskFireMarker, repo *config.Rep
 		// materialize a teardown handle anyway. Its runtime was just stopped, so
 		// nothing remains of the attempt.
 		return nil, nil
+	}
+	// A leftover WORKTREE is reported, never deleted: af does not decide what
+	// of it is work and what is scratch, so the log names it — as this fire's
+	// when the binding proves it — with the path, the fire and task, what it
+	// holds, and the command that removes it once a user has looked (#6546).
+	if wtPath != "" {
+		attribution := fmt.Sprintf("a worktree the interrupted cron fire %q (instance %s, intended %s) was never bound to — it cannot be attributed to this attempt",
+			fire.Title, fire.InstanceID, fire.IntendedAt.Format(time.RFC3339))
+		if wtBound {
+			attribution = fmt.Sprintf("the worktree the interrupted cron fire %q (instance %s, intended %s) bound before creation — it is this attempt's",
+				fire.Title, fire.InstanceID, fire.IntendedAt.Format(time.RFC3339))
+		}
+		log.WarningLog.Printf("task %s: interrupted fire left %s at %s; it stays quarantined, holding: %s. Look at it, then remove it with `af sessions kill %s` (archive refuses a startup-unknown row, so removal is permanent).",
+			t.ID, attribution, wtPath, taskFireWorktreeResidue(wtPath, identityRoot), config.ShellQuotePath(fire.Title))
 	}
 	// Anything unproven is recorded startup-state-unknown: nothing may
 	// auto-teardown under an identity af could not confirm (#2207), and the
@@ -517,6 +669,29 @@ func taskFireLeftoverRecord(t *task.Task, fire *taskFireMarker, repo *config.Rep
 			BranchCreatedByUs: createdByUs,
 		},
 	}, nil
+}
+
+// taskFireWorktreeResidue describes what a leftover worktree holds for the
+// report — never for a delete decision, so every probe degrades to "unknown"
+// rather than blocking the record. `git status` with --ignored covers
+// modified, staged, untracked and ignored entries; the mainline comparison
+// counts commits the kept branch does not have.
+func taskFireWorktreeResidue(wtPath, repoRoot string) string {
+	var parts []string
+	if n, sample, err := git.WorktreeDirtyEntries(wtPath); err != nil {
+		parts = append(parts, "dirty state unknown: "+err.Error())
+	} else if n == 0 {
+		parts = append(parts, "no modified, staged, untracked or ignored entries")
+	} else {
+		parts = append(parts, fmt.Sprintf("%d modified/staged/untracked/ignored entries (e.g. %s)",
+			n, strings.Join(sample, ", ")))
+	}
+	if c, err := git.WorktreeCommitsBeyondRepo(repoRoot, wtPath); err != nil {
+		parts = append(parts, "unpushed commit count unknown: "+err.Error())
+	} else if c > 0 {
+		parts = append(parts, fmt.Sprintf("%d unpushed commits", c))
+	}
+	return strings.Join(parts, "; ")
 }
 
 // taskFireForeignRowReason names the identity through which a persisted row
@@ -571,6 +746,14 @@ func taskFireRowOwnsTmuxName(d *session.InstanceData, name string) bool {
 // if one does. Each marker re-enters the normal firing path, which reconciles
 // residue, adoption, and leftovers before deciding the fire is still owed.
 func replayPendingTaskFires() {
+	// The scan holds a delivery slot of its own (#7440), so a stop joins it as
+	// it joins each delivery it starts; a scan the stop has already closed out
+	// starts none, and every marker stays owed.
+	scanDone, admitted := beginTaskDelivery()
+	if !admitted {
+		return
+	}
+	defer scanDone()
 	var wg sync.WaitGroup
 	dir, err := taskFireDir()
 	if err != nil {
@@ -624,9 +807,7 @@ func replayPendingTaskFires() {
 		wg.Add(1)
 		go func(m *taskFireMarker) {
 			defer wg.Done()
-			if err := runTaskDelivery(m.TaskID, task.ProjectExpectation{}, m); err != nil {
-				log.WarningLog.Printf("replay of interrupted cron fire for task %s failed: %v", m.TaskID, err)
-			}
+			replayTaskFire(m)
 		}(marker)
 	}
 	wg.Wait()

@@ -8,6 +8,104 @@ Read [Release process](release-process.md) first for channels and versioning.
 Use the [release testing plan](release-testing-plan.md) for validation, then
 consult the relevant notes below when preparing the announcement.
 
+## `session_env_passthrough`: a `GIT_CONFIG_COUNT` forward without its pairs is neutralized, not delivered live
+
+- A pass-through list that forwards `GIT_CONFIG_COUNT` while it resolves to a
+  positive count in the environment, without also forwarding the matching
+  `GIT_CONFIG_KEY_0` / `GIT_CONFIG_VALUE_0` … pairs, used to deliver the live
+  count with zero pairs — a state in which every `git` invocation fails
+  fatally (`error: missing config key GIT_CONFIG_KEY_0`), including af's own
+  provisioning `git config --global --add safe.directory "*"`, which surfaced
+  on the docker backend as a provisioning teardown that blamed git rather
+  than the configuration. af now pins the count defined-empty wherever the
+  environment is handed to the session — the exec shim on local/ssh and
+  claimed account launches, the agent-server handoff, and every docker
+  session's `-e` assembly, account or not — with a warning naming the
+  missing indices, so git reads a count of 0 and does not fail.
+  The check runs at delivery because that is the only
+  place the count's value is known: it lives in the tmux server's environment
+  at pane spawn or the daemon's environment a bare `-e` resolves against,
+  which session creation cannot see. The remedy is to also forward the
+  indexed pair names through `session_env_passthrough`.
+- A pair that would arrive defined-but-empty counts as missing for the KEY —
+  git fails `GIT_CONFIG_KEY_n=` with `empty config key` exactly as it fails an
+  absent one — while a defined-empty `GIT_CONFIG_VALUE_n` is a legal empty
+  value and does not trip the check. A count value git itself rejects
+  (non-numeric, above INT_MAX) is left to git's own diagnostic rather than
+  iterated.
+- `docker.run_args` entries that name `GIT_CONFIG_COUNT` on an account-scoped
+  session are still refused — now with a message that names the indexed pairs
+  the count activates, so the count-only forward af itself used to suggest
+  does not route the operator into the broken configuration.
+
+## Account-swap carries record a zero-byte carry, and a re-run keeps that record (#7274)
+
+- **What changed.** When a same-agent account swap carries a conversation
+  and copies zero bytes, af now records that in
+  `instances/auto-handoff-state.json` as an explicit `0` under
+  `carried_prefix_len`. Before, it recorded nothing. A re-run of a committed
+  carry whose previous account has lost the conversation now keeps the
+  boundary af recorded for the file. It used to count the whole file,
+  including the new account's own records, as the previous account's.
+- **Older binaries read the new file unchanged.** The schema is the same,
+  and a binary from before this change reads a `0` exactly as a missing
+  entry: it keeps its whole-file reading, which errs toward distrusting
+  more. Nothing needs migrating.
+- **Downgrade limit.** A recorded boundary, zero or not, can be trusted only
+  while every binary that writes to that file records its carries. Two
+  versions are the floor:
+  - **Claude:** af releases before v1.0.349 (#6975) carry Claude
+    conversations without recording a boundary.
+  - **Codex:** releases before v1.0.345 (#6802) do the same for Codex.
+
+  If you downgrade past those versions and swap the same conversation in
+  again, the record no longer covers what that carry copied. Upgrading back
+  can then count the previous account's usage-limit records as the new
+  account's. Nonzero records already had this exposure. Avoid swapping
+  accounts while you run such an old binary.
+
+## `af doctor --json`: unproven and foreign marked processes moved row keys
+
+- Some `af doctor` process findings moved to more honest check names
+  (#6712). Dead-session rows for a proven-foreign home, a missing marker,
+  and every unproven-ownership shape moved off `orphaned-processes` onto
+  `foreign-home-processes` / `foreign-home-unresolved`, and live-session
+  rows for a missing marker moved off `escaped-processes` onto
+  `foreign-home-unresolved`. The documented `--json` contract is unchanged
+  — `checks[]` names, `summary`, `incomplete` and the exit status mean
+  what they meant — but a consumer grouping findings by row key will see
+  the move; the per-check `actionable` flag is the stable signal to group
+  on (the JSON carries no `fixable` field). Consumers matching the
+  collapsed `orphaned-processes` detail will also see its text change:
+  the fixable share now reads "N proven dead and safe to clean" and
+  report-only rows add "N reported, not killed".
+
+## Breaking: the Backlog feature is removed (v1.0.343)
+
+- **Backlog is gone entirely** (#6662): the `af backlog` command tree, the
+  web Backlog view and its app-bar tab, the daemon's `/v1/*Backlog*` HTTP
+  routes, the item orchestrator and runner, the per-item question/answer
+  flow, and the proposal rules that steered agents at it. Sessions that were
+  started from a backlog item keep working — they are ordinary sessions.
+- **Nothing on disk is deleted.** `backlog.json`, `budget.json`,
+  `meter.json`, and the `plan/` meter and readings files stay in place;
+  `af reset` does not touch them. Session records written by older versions
+  still load: `backlog_item` is kept, and the retired `backlog_run_active`,
+  `backlog_run_ended_at` and `backlog_archive` fields are ignored on read
+  and dropped on the next write.
+- **A `[backlog]` table in config is ignored, not an error.** If it carried
+  a setting that used to do something (anything besides `plan_usage =
+  false`), af warns once per config source and moves on. `af config set` and
+  `af config unset` refuse new `backlog.*` writes with an error that says
+  the feature was removed.
+- **The Claude Code status-line tap is removed with it.** `af internal
+  plan-tap` was the `[backlog] plan_usage` feature's only consumer, so new
+  Claude sessions no longer get af's status-line wrapper injected; a Claude
+  Code session configured earlier simply keeps whatever status line it had.
+- **Upgrade note:** an older daemon keeps its backlog routes until it is
+  restarted, so run `af daemon restart` after upgrading if a stale client
+  (an old `af` binary or a cached web app) still offers Backlog actions.
+
 ## Breaking: unknown `[docker]`/`[ssh]` keys in in-repo config fail the load (v1.0.331)
 
 - **A config that printed the unknown-key warning since v1.0.297 now stops

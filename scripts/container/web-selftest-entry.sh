@@ -151,6 +151,13 @@ SESSION_DEAD=probe-noserver
 # unambiguous to permute. Substring caveat as above, and it bites here: this may NOT
 # be "probe-arrange", which contains "probe-a" and would wedge that session's row().
 SESSION_ORDER=probe-order
+# The #2347 geometry-reclaim session: DEDICATED, like SESSION_VITE. Its assertion
+# samples the emulator ~50ms after activation, so a mid-window pane rebind can
+# re-assert the peer's grid inside the read window: on shared probe-a the peer's
+# pane sat on the agent stream until peer-fit-2347's roster row landed, then
+# re-bound on activation — a fresh attach force-sending the peer's grid
+# (run 42244518786, #6892). Only the one test may open tabs here.
+SESSION_GEOM=probe-geometry
 export AGENT_FACTORY_HOME="$HOME_DIR"
 # A container binary is built at the branch version (typically behind the latest
 # release); without this it would self-update on boot and restart the daemon
@@ -195,9 +202,32 @@ printf '❯ '
 # stray byte in the middle of the spec's blink sample loses the request before the spec
 # dismisses it. This agent turns tty echo off and then does nothing at all.
 case "\$PWD" in
+    *probe-quiet-view*)
+        stty -echo 2>/dev/null
+        # One line wider than any viewer grid (#7434): it rewraps on EVERY
+        # resize, so the spec can rely on a viewer refit producing real capture
+        # churn — at 390px this wraps into several rows, at 1280px it does not.
+        # \$(...) must reach the fake agent unexpanded: this heredoc is unquoted.
+        printf 'AF_VIEW_WRAP_%s\n' "\$(head -c 200 /dev/zero | tr '\0' 'x')"
+        exec sleep 86400
+        ;;
     *probe-quiet*)
         stty -echo 2>/dev/null
         exec sleep 86400
+        ;;
+esac
+# A session that echoes SUBMITTED LINES only (attention.spec.ts, #7432): like
+# probe-quiet it turns tty echo off, but instead of sleeping it loops \`read\`,
+# echoing back each newline-terminated line. The browser terminal's attach
+# replies are escape sequences with no newline, so \`read\` buffers them instead
+# of letting them surface as pane activity — where \`cat\` echoes every byte back
+# and a stray reply lands as a Running edge that can answer a live attention
+# request the spec did not mean to answer. The spec's own submitted line or
+# send-prompt still echoes, producing the Running edge an answer needs.
+case "\$PWD" in
+    *probe-echo*)
+        stty -echo 2>/dev/null
+        while IFS= read -r line; do printf '%s\n' "\$line"; done
         ;;
 esac
 exec cat
@@ -311,7 +341,7 @@ LOG="\$DIR/agent-server.log"
 ARGS="agent-server --listen 127.0.0.1:0 --repo \$DIR/workspace --title \$TITLE"
 [ -n "\$PROGRAM" ] && ARGS="\$ARGS --program \$PROGRAM"
 [ -n "\$PROGRAM_RESOLVED" ] && ARGS="\$ARGS \$PROGRAM_RESOLVED"
-AGENT_FACTORY_HOME="\$DIR/home" TERM=xterm nohup "\$AF_BIN" \$ARGS >"\$BANNER" 2>"\$LOG" &
+AGENT_FACTORY_HOME="\$DIR/home" AF_PTY_TRACE=1 TERM=xterm nohup "\$AF_BIN" \$ARGS >"\$BANNER" 2>"\$LOG" &
 echo \$! > "\$DIR/pid"
 i=0
 while [ \$i -lt 200 ]; do
@@ -363,7 +393,11 @@ chmod +x "/usr/local/bin/coder-delete.sh"
 # no API can mint (see the URL-less web tab below); the restart must reuse this exact
 # readiness poll rather than a second, drifting copy of it.
 start_daemon() {
-    "$BIN" --daemon >>/work/daemon.log 2>&1 &
+    # AF_PTY_TRACE arms the #6964 stray-writer logs at the daemon's WS boundary
+    # and inside each agent-server's PTY broker (the env reaches agent-servers
+    # through the launch hook). Throwaway harness only — the var is unset in
+    # production, where none of it logs.
+    AF_PTY_TRACE=1 "$BIN" --daemon >>/work/daemon.log 2>&1 &
     DAEMON_PID=$!
 }
 
@@ -418,6 +452,7 @@ cleanup() {
     "$BIN" sessions kill "$SESSION_MIS" >/dev/null 2>&1 || true
     "$BIN" sessions kill "$SESSION_DEAD" >/dev/null 2>&1 || true
     "$BIN" sessions kill "$SESSION_ORDER" >/dev/null 2>&1 || true
+    "$BIN" sessions kill "$SESSION_GEOM" >/dev/null 2>&1 || true
     # Sweep hook-provisioned sessions the named list cannot know: the serial
     # create test submits through the modal, so if an assertion fails the row
     # outlives its test and its detached agent-server contaminates every later
@@ -455,6 +490,12 @@ cleanup() {
         if [ -d "$WEB_RESULTS" ]; then
             cp /work/daemon.log "$WEB_RESULTS/daemon-stdout.log" 2>/dev/null || true
             cp "$HOME_DIR/agent-factory.log" "$WEB_RESULTS/agent-factory.log" 2>/dev/null || true
+            # The PTY broker runs INSIDE each agent-server, so the #6964 broker
+            # trace lives in their logs, not the daemon's — ship them too.
+            for f in "$HOOK_STATE"/*/agent-server.log; do
+                [ -f "$f" ] || continue
+                cp "$f" "$WEB_RESULTS/agent-server-$(basename "$(dirname "$f")").log" 2>/dev/null || true
+            done
         fi
     fi
     # Hand the rescued artifacts back to whoever owns the source mount. This
@@ -831,6 +872,21 @@ done
 "$BIN" sessions tab-create --repo "$MOCK" "$SESSION_ORDER" --command "sleep 300" --name beta >/dev/null
 "$BIN" sessions tab-create --repo "$MOCK" "$SESSION_ORDER" --command "sleep 300" --name gamma >/dev/null
 
+# --- the #2347 geometry-reclaim session --------------------------------------
+# Seeded, not created mid-test: a launch dependency inside the assertion window
+# would add a second flake class to the one being removed. Nothing but the #2347
+# spec may open tabs on it — any extra roster churn widens the window in which a
+# pane's rebind to a newly created tab re-strands the just-activated pane
+# (run 42244518786).
+echo ">>> creating geometry session $SESSION_GEOM (#2347) ..."
+"$BIN" sessions create --repo "$MOCK" --name "$SESSION_GEOM" --program claude >/dev/null
+for i in $(seq 1 30); do
+    if "$BIN" sessions get "$SESSION_GEOM" >/dev/null 2>&1; then
+        break
+    fi
+    sleep 1
+done
+
 # --- seed the URL-less web tab through the daemon's OWN store (#1818) -------
 # ORDER MATTERS: this block STOPS the daemon to write its store, so it must come
 # after every seeding step that drives the live daemon over the CLI (the #1809
@@ -936,6 +992,7 @@ export AF_WEB_SESSION_VITE="$SESSION_VITE"
 export AF_WEB_SESSION_MIS="$SESSION_MIS"
 export AF_WEB_SESSION_DEAD="$SESSION_DEAD"
 export AF_WEB_SESSION_ORDER="$SESSION_ORDER"
+export AF_WEB_SESSION_GEOM="$SESSION_GEOM"
 export AF_WEB_DEAD_PORT="$DEAD_PORT"
 export AF_VITE_MARKER="$VITE_MARKER"
 export AF_VITE_ABS_TITLE="$VITE_ABS_TITLE"

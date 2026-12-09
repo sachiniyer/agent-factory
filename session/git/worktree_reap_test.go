@@ -50,7 +50,7 @@ func TestReapWorktreeWriters_DoesNotKillTmuxServer(t *testing.T) {
 }
 
 // A tmux CLIENT parked in the worktree is protected too (#4678). The reaper uses
-// proctree.IsTmuxProcess, not IsTmuxServer: af's own short-lived clients inherit
+// proctree.TmuxIdentityOf, not IsTmuxServer: af's own short-lived clients inherit
 // the self-matching daemon's cwd, and a client writes nothing into a worktree, so
 // killing one would only break the daemon's in-flight tmux command for some
 // other session. A client's argv[0] is plain `tmux` — the shape IsTmuxServer now
@@ -142,16 +142,108 @@ func TestWorktreeWriterProcesses_PrunesSharedInfrastructureSubtrees(t *testing.T
 	}
 
 	t.Run("scanner", func(t *testing.T) {
-		got := worktreeWriterProcesses(root, snap, infrastructure, workingDir, func(int) bool { return false })
+		got := worktreeWriterProcesses(root, snap, infrastructure, workingDir, allNotTmux)
 		assert.ElementsMatch(t, []int{ancestorPID, matchingChild}, processPIDs(got),
 			"a matching ancestor must not carry the scanner and its unrelated subtree into the kill set")
 	})
 
 	t.Run("tmux server", func(t *testing.T) {
-		got := worktreeWriterProcesses(root, snap, 99, workingDir, func(pid int) bool { return pid == infrastructure })
+		got := worktreeWriterProcesses(root, snap, 99, workingDir, identities(map[int]proctree.TmuxIdentity{infrastructure: proctree.Tmux}))
 		assert.ElementsMatch(t, []int{ancestorPID, matchingChild}, processPIDs(got),
 			"a matching ancestor must not carry the shared tmux server and its unrelated subtree into the kill set")
 	})
+
+	// #7238: a process whose tmux identity cannot be read is protected exactly
+	// like a tmux server, wherever the walk meets it.
+	t.Run("unknown identity", func(t *testing.T) {
+		got := worktreeWriterProcesses(root, snap, 99, workingDir, identities(map[int]proctree.TmuxIdentity{infrastructure: proctree.TmuxUnknown}))
+		assert.ElementsMatch(t, []int{ancestorPID, matchingChild}, processPIDs(got),
+			"a process whose command line is unreadable might be the shared tmux server: "+
+				"neither it nor its unrelated subtree may be carried into the kill set")
+	})
+}
+
+// The #7238 failure, as a selection. A process with a matching cwd and an
+// unreadable command line is never a selected root, so the fixture that failed
+// on CI could not be reached at all. Only a positive NotTmux makes a process
+// eligible, so the zero value of TmuxIdentity, which is what an identity
+// nobody filled in reads as, must exclude it too.
+// A pass settles each process's identity once (#7245 review R3). A pid read as
+// unknown when it is evaluated as a root, and as not tmux when another root's
+// walk reaches it, used to end up both left out as unclassified and in the kill
+// set. The survivor warning could then call a process the reap had signalled
+// unsignalled. The first answer now holds for the whole pass, in the safe
+// direction, just as a tier's answer holds for every later tier.
+func TestWorktreeWriterProcesses_SettlesEachIdentityOncePerPass(t *testing.T) {
+	const (
+		parent = 10
+		flaky  = 20 // unknown at its first read, not tmux after
+	)
+	snap := map[int]proctree.Process{
+		parent: {PID: parent, PPID: 1},
+		flaky:  {PID: flaky, PPID: parent},
+	}
+	reads := make(map[int]int)
+	identity := func(pid int) proctree.TmuxIdentity {
+		reads[pid]++
+		if pid == flaky && reads[pid] == 1 {
+			return proctree.TmuxUnknown
+		}
+		return proctree.NotTmux
+	}
+
+	procs, unclassified := worktreeWriterProcessesMatching(snap, 99, func(int) bool { return true }, identity, teardownreq.WorktreeTarget("/managed/worktree"))
+
+	assert.ElementsMatch(t, []int{parent}, processPIDs(procs),
+		"a pid read as unknown must not be admitted by a later read in the same pass")
+	assert.ElementsMatch(t, []int{flaky}, processPIDs(unclassified),
+		"it is reported as unclassified exactly once, and never also put in the kill set")
+}
+
+func TestWorktreeWriterProcesses_NeverSelectsAnUnclassifiableRoot(t *testing.T) {
+	const (
+		unreadable = 10
+		ordinary   = 20
+	)
+	root := "/managed/worktree"
+	snap := map[int]proctree.Process{
+		unreadable: {PID: unreadable, PPID: 1},
+		ordinary:   {PID: ordinary, PPID: 1},
+	}
+	workingDir := func(int) (string, bool) { return root, true }
+
+	got := worktreeWriterProcesses(root, snap, 99, workingDir, identities(map[int]proctree.TmuxIdentity{unreadable: proctree.TmuxUnknown}))
+	assert.ElementsMatch(t, []int{ordinary}, processPIDs(got),
+		"a matching process whose command line is unreadable must not be selected; the control must be")
+
+	var zero proctree.TmuxIdentity
+	got = worktreeWriterProcesses(root, snap, 99, workingDir, func(int) proctree.TmuxIdentity { return zero })
+	assert.Empty(t, processPIDs(got),
+		"TmuxIdentity's zero value must mean unknown, never not-tmux")
+
+	// #7242 review R6: the process spared ONLY for its unknown identity is
+	// handed back, so the reap can report it if it is still alive afterwards.
+	// The control is not, because it was not spared at all.
+	matches := func(int) bool { return true }
+	procs, unclassified := worktreeWriterProcessesMatching(snap, 99, matches,
+		identities(map[int]proctree.TmuxIdentity{unreadable: proctree.TmuxUnknown}), teardownreq.WorktreeTarget(root))
+	assert.ElementsMatch(t, []int{ordinary}, processPIDs(procs))
+	assert.ElementsMatch(t, []int{unreadable}, processPIDs(unclassified),
+		"the process left out only for an unknown identity must be reported as such")
+}
+
+// allNotTmux classifies every process as positively not tmux: the injected
+// identity for tests whose subject is something else.
+func allNotTmux(int) proctree.TmuxIdentity { return proctree.NotTmux }
+
+// identities answers from known, and NotTmux for every other pid.
+func identities(known map[int]proctree.TmuxIdentity) func(int) proctree.TmuxIdentity {
+	return func(pid int) proctree.TmuxIdentity {
+		if id, ok := known[pid]; ok {
+			return id
+		}
+		return proctree.NotTmux
+	}
 }
 
 // A process cwd'd inside the worktree that is the teardown's own requester
@@ -176,9 +268,9 @@ func TestWorktreeWriterProcesses_RetainsTeardownRequester(t *testing.T) {
 	}
 	workingDirs := map[int]string{10: root, 20: root, 30: root, 40: outside}
 	workingDir := func(pid int) (string, bool) { d, ok := workingDirs[pid]; return d, ok }
-	noTmux := func(int) bool { return false }
+	noTmux := allNotTmux
 
-	untrack := teardownreq.Track(snap[20])
+	untrack := teardownreq.Track(snap[20], teardownreq.WorktreeTarget(root))
 	defer untrack()
 
 	got := worktreeWriterProcesses(root, snap, 99, workingDir, noTmux)
@@ -191,7 +283,7 @@ func TestWorktreeWriterProcesses_RetainsTeardownRequester(t *testing.T) {
 	assert.ElementsMatch(t, []int{10, 20, 30, 40}, processPIDs(got),
 		"once the handler returns, the same process is a writer again")
 
-	untrack = teardownreq.Track(snap[20])
+	untrack = teardownreq.Track(snap[20], teardownreq.WorktreeTarget(root))
 	defer untrack()
 	recycled := map[int]proctree.Process{
 		10: snap[10],
@@ -216,10 +308,10 @@ func TestWorktreeWriterProcesses_RequesterRootKeepsChildrenEligible(t *testing.T
 	workingDirs := map[int]string{50: root, 60: outside}
 	workingDir := func(pid int) (string, bool) { d, ok := workingDirs[pid]; return d, ok }
 
-	untrack := teardownreq.Track(snap[50])
+	untrack := teardownreq.Track(snap[50], teardownreq.WorktreeTarget(root))
 	defer untrack()
 
-	got := worktreeWriterProcesses(root, snap, 99, workingDir, func(int) bool { return false })
+	got := worktreeWriterProcesses(root, snap, 99, workingDir, allNotTmux)
 	assert.ElementsMatch(t, []int{50, 60}, processPIDs(got),
 		"the matching requester is retained for the per-signal recheck, and its chdir'd-out writer child is still selected")
 }
@@ -319,6 +411,111 @@ func TestCleanup_ReapsSurvivingWriterBeforeRemoval(t *testing.T) {
 	require.Equal(t, CleanupSettled, state, "a reaped-then-removed teardown establishes its outcome")
 	assert.NoDirExists(t, worktreePath,
 		"the worktree must be fully removed once the surviving writer has been reaped (#2025)")
+}
+
+// TestCleanup_StalledReapResolveRefusesAndRetainsWorktree pins #8126 on the kill
+// path: when the writer reap cannot resolve the worktree root, Cleanup treats
+// the report like any deadline on the path — the run is latched unknown and
+// refused, because the lexical fallback spelling matches no process's kernel
+// cwd on a symlinked-ancestor path and would read as "nothing to reap" while a
+// live writer is still positioned in the tree. The directory, the
+// registration and the branch all survive for the retry that keeps the
+// session record.
+func TestCleanup_StalledReapResolveRefusesAndRetainsWorktree(t *testing.T) {
+	sandboxHome(t)
+	repoRoot := createGitRepo(t)
+	runGit(t, repoRoot, "commit", "--allow-empty", "-m", "initial")
+
+	worktreePath := filepath.Join(t.TempDir(), "wt")
+	runGit(t, repoRoot, "worktree", "add", "-b", "af-reap-stall", worktreePath)
+	require.DirExists(t, worktreePath)
+
+	stallResolveAt(t, worktreePath)
+	useRelocationIdentityTimeoutForTest(t, 50*time.Millisecond)
+	shortenLocalTimeout(t, 30*time.Second)
+
+	gw := &GitWorktree{
+		repoPath:          repoRoot,
+		worktreePath:      worktreePath,
+		branchName:        "af-reap-stall",
+		branchCreatedByUs: true,
+	}
+
+	done := make(chan struct {
+		state CleanupState
+		err   error
+	}, 1)
+	go func() {
+		s, e := gw.Cleanup()
+		done <- struct {
+			state CleanupState
+			err   error
+		}{s, e}
+	}()
+
+	select {
+	case got := <-done:
+		require.Error(t, got.err,
+			"an unresolved reap root must refuse the cleanup, never remove around it")
+		assert.Equal(t, CleanupStateUnknown, got.state,
+			"an unresolved reap root is UNKNOWN — the run must latch it so the record is kept")
+		assert.DirExists(t, worktreePath,
+			"a refused cleanup must not delete the directory the reap could not clear")
+		registered, probeErr := worktreeRegisteredIn(repoRoot, worktreePath, false)
+		require.NoError(t, probeErr)
+		assert.True(t, registered,
+			"a refused cleanup must leave the registration it could not protect intact")
+		assert.True(t, refExists(t, repoRoot, "af-reap-stall"),
+			"the branch must survive for the retry")
+	case <-time.After(60 * time.Second):
+		t.Fatal("Cleanup HUNG on a stalled reap resolve: the unbounded EvalSymlinks walk " +
+			"wedges the kill before the bounded git removal below")
+	}
+}
+
+// TestCleanup_UnresolvedReapRootRefusesAndRetainsWorktree pins #8126 on the kill
+// path for the NON-DEADLINE class the stallResolveAt-only test above never
+// covered: a resolution that ANSWERED but could not establish the root's
+// spelling — a dangling symlink ancestor, a transient EIO/ESTALE/EACCES during
+// the walk — which the resolver used to swallow as a guessed lexical path with
+// err=<nil>. With the stat answered and the resolve answering unresolved, the
+// reap reports the root it could not resolve, and Cleanup latches the run
+// unknown and refuses — the same verdict the stalled resolve produces — so the
+// directory, the registration and the branch all survive for the retry. This
+// is NOT a stall, so the refusal stays distinct from a walk deadline.
+func TestCleanup_UnresolvedReapRootRefusesAndRetainsWorktree(t *testing.T) {
+	sandboxHome(t)
+	repoRoot := createGitRepo(t)
+	runGit(t, repoRoot, "commit", "--allow-empty", "-m", "initial")
+
+	worktreePath := filepath.Join(t.TempDir(), "wt")
+	runGit(t, repoRoot, "worktree", "add", "-b", "af-reap-unresolved", worktreePath)
+	require.DirExists(t, worktreePath)
+
+	failResolveAsUnresolved(t, worktreePath)
+	shortenLocalTimeout(t, 30*time.Second)
+
+	gw := &GitWorktree{
+		repoPath:          repoRoot,
+		worktreePath:      worktreePath,
+		branchName:        "af-reap-unresolved",
+		branchCreatedByUs: true,
+	}
+
+	state, err := gw.Cleanup()
+
+	require.Error(t, err,
+		"an unresolved reap root must refuse the cleanup, never remove around it")
+	assert.Equal(t, CleanupStateUnknown, state,
+		"an unresolved reap root is UNKNOWN — the run must latch it so the record is kept")
+	assert.DirExists(t, worktreePath,
+		"a refused cleanup must not delete the directory the reap could not clear")
+	registered, probeErr := worktreeRegisteredIn(repoRoot, worktreePath, false)
+	require.NoError(t, probeErr)
+	assert.True(t, registered,
+		"a refused cleanup must leave the registration it could not protect intact")
+	assert.True(t, refExists(t, repoRoot, "af-reap-unresolved"),
+		"the branch must survive for the retry")
 }
 
 // seedLargeUntrackedTree fills dir with enough small files that a recursive

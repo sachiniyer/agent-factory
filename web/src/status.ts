@@ -89,10 +89,17 @@ export function idleReasonDetail(s: SessionData, now: Date = new Date()): string
   }
   let detail = label;
   if (s.idle_reason === "restore-gave-up" && s.lost_restore_failure) {
-    const { attempts, error } = s.lost_restore_failure;
+    const { attempts, error, kind } = s.lost_restore_failure;
     if (Number.isInteger(attempts) && attempts > 0 && error.trim() !== "") {
-      const noun = attempts === 1 ? "attempt" : "attempts";
-      detail = `restore gave up after ${attempts} ${noun}: ${error}`;
+      // Mirror of session.LostRestoreFailure.Detail: a did-not-finish archive
+      // row carries the honest sentence as its error, not a restore give-up
+      // that never ran and not a refusal the rollback rows never saw (#7755).
+      if (kind === "archive-did-not-finish") {
+        detail = error;
+      } else {
+        const noun = attempts === 1 ? "attempt" : "attempts";
+        detail = `restore gave up after ${attempts} ${noun}: ${error}`;
+      }
     }
   }
   // Mirror of session.LostRestoreWait.Detail — the wait names the error that
@@ -167,10 +174,31 @@ export function isWorking(s: SessionData): boolean {
 
 /** True while ANY client-visible op is in flight (create, kill, archive, restore,
  * replace, respawn). Every one of them either has no live pane yet or is about to
- * end the current one, so a row carrying one is not a place to open or stay bound
- * to. One predicate rather than a list, so a new op is fenced by default (#6104). */
+ * end the current one — with one exception, isRestoringLiveSession, where the
+ * op respawns only the agent tab while sibling tabs stay live — so a row
+ * carrying one is not a place to open or stay bound to. One predicate rather
+ * than a list, so a new op is fenced by default (#6104). */
 export function hasInFlightOp(s: SessionData): boolean {
   return (s.in_flight_op ?? InFlightOp.None) !== InFlightOp.None;
+}
+
+/** True while a restore runs on a session that was LIVE — liveness Lost or
+ * Dead, so an Archived row's restore (the shelved-record case, nothing under
+ * it live) does not qualify. The restore respawns only the agent tab while
+ * its sibling tabs keep their own live tmux sessions, and the daemon keeps
+ * every tab's PTY broker — and each stream already attached to it — across
+ * the respawn (resetBrokerCaptures, #1682). Treating such a row as
+ * unopenable is what tore a live shell pane down mid-keystroke and swallowed
+ * the input typed into it (#8053), so the web keeps the row openable: the
+ * bound panes — and the keyboard routed to them — survive the op. The
+ * lifecycle verbs still stay withheld; the op fence keeps refusing the
+ * competing archive/restore mutation lifecycleActionFor exists to block. */
+export function isRestoringLiveSession(s: SessionData): boolean {
+  const lv = livenessOf(s);
+  return (
+    (s.in_flight_op ?? InFlightOp.None) === InFlightOp.Restoring &&
+    (lv === Liveness.Lost || lv === Liveness.Dead)
+  );
 }
 
 /** True only for the daemon-owned create operation. Unlike isWorking (which also
@@ -351,18 +379,33 @@ export function isLimitReached(s: SessionData): boolean {
   );
 }
 
+/** True when the row's liveness is the limit wall — INCLUDING under a parked
+ * handoff fence, which isLimitReached deliberately excludes. The queued-
+ * transfer label needs the wall itself, not the fence-free badge shape
+ * (#6928 review MED). */
+export function hasLimitWallLiveness(s: SessionData): boolean {
+  return livenessOf(s) === Liveness.LimitReached;
+}
+
 /** True when an operator must inspect the pane before explicitly retrying a
  * manual handoff mission whose first submission may already have landed. The
  * verdict is transaction-scoped; session-wide prompt evidence may describe a
- * later, unrelated delivery. */
+ * later, unrelated delivery.
+ *
+ * Mirrors session.Instance.CanRetryPendingManualAccountSwapDelivery: the
+ * limit wall admits because the daemon's manual-swap resume re-pastes the
+ * mission, and startup-unknown admits at the same live livenesses because the
+ * committed-swap bypass resends past the startup gate — the marker
+ * suppresses only automatic retries, and the explicit retry IS the
+ * inspection it waits for. Dead liveness states still refuse: the daemon
+ * will not act on them. */
 export function isPendingManualHandoffDeliveryUnconfirmed(s: SessionData): boolean {
   const pending = s.pending_account_swap;
   const liveness = livenessOf(s);
   return (
     (s.in_flight_op ?? InFlightOp.None) === InFlightOp.None &&
-    s.startup_state_unknown !== true &&
     s.user_killed !== true &&
-    (liveness === Liveness.Running || liveness === Liveness.Ready) &&
+    (liveness === Liveness.Running || liveness === Liveness.Ready || liveness === Liveness.LimitReached) &&
     pending?.manual === true &&
     pending.replacement_panes_started === true &&
     pending.mission_delivery_status !== undefined &&
@@ -392,7 +435,13 @@ function confirmableHandoffDelivery(status: PromptDeliveryStatus | undefined): b
  * probes the pane first and restores the runtime binding only if it answers,
  * then runs readiness and the send; a pane that does not answer refuses the
  * retry. Dead liveness states still refuse: restore owns a runtime that no
- * longer exists. Mirrors session.Instance.CanRetryPendingHandoffMissionDelivery. */
+ * longer exists. A startup-unknown row parked at its limit wall stays IN too
+ * — the admission is deliberately wide because the daemon routes on it —
+ * but its retry transfers the mission into the stored Prompt for the
+ * scheduled limit retry rather than submitting: nothing is sent and nothing
+ * is restarted, which is why the web labels that shape "Queue for limit
+ * resume" instead of "Retry handoff" (#6928 review MED).
+ * Mirrors session.Instance.CanRetryPendingHandoffMissionDelivery. */
 export function isPendingAgentHandoffDeliveryUnconfirmed(s: SessionData): boolean {
   const liveness = livenessOf(s);
   const status = s.pending_handoff_delivery_status;
@@ -405,7 +454,14 @@ export function isPendingAgentHandoffDeliveryUnconfirmed(s: SessionData): boolea
     ambiguousHandoffDelivery(status) &&
     s.user_killed !== true &&
     !dead &&
-    (liveness === Liveness.Running || liveness === Liveness.Ready || s.startup_state_unknown === true) &&
+    // Mirrors CanRetryPendingHandoffMissionDelivery: ADMISSION, not
+    // presentation — the daemon routes on this shape, and its limit arm
+    // transfers a startup-unknown-at-the-wall mission to scheduled retry
+    // rather than refusing it (#6928 review). The resend-vs-resume label
+    // split lives in the TUI picker; the web offers the retry the daemon
+    // admits.
+    (liveness === Liveness.Running || liveness === Liveness.Ready ||
+      s.startup_state_unknown === true) &&
     (op === InFlightOp.None || op === InFlightOp.Replacing)
   );
 }
@@ -437,13 +493,13 @@ export function isPendingAgentHandoffDeliveryConfirmable(s: SessionData): boolea
   );
 }
 
-/** True when a manual account swap's pending mission can be retired on the
+/** True when an account swap's pending mission can be retired on the
  * operator's attestation that it already landed — the account-swap half of
- * #4429's confirm verb. Unlike the retry gate this admits startup-unknown and
- * an orphaned respawn fence: the daemon probes the pane before honoring the
- * attestation. Mirrors
- * session.Instance.CanConfirmPendingManualAccountSwapDelivery. */
-export function isPendingManualSwapDeliveryConfirmable(s: SessionData): boolean {
+ * #4429's confirm verb, for a swap of either kind (#6767). Unlike the retry
+ * gate this admits startup-unknown and an orphaned respawn fence: the daemon
+ * probes the pane before honoring the attestation. Mirrors
+ * session.Instance.CanConfirmPendingAccountSwapDelivery. */
+export function isPendingSwapDeliveryConfirmable(s: SessionData): boolean {
   const pending = s.pending_account_swap;
   const liveness = livenessOf(s);
   const op = s.in_flight_op ?? InFlightOp.None;
@@ -451,7 +507,8 @@ export function isPendingManualSwapDeliveryConfirmable(s: SessionData): boolean 
     liveness === Liveness.Lost || liveness === Liveness.Dead || liveness === Liveness.Archived;
   const status = pending?.mission_delivery_status;
   return (
-    pending?.manual === true &&
+    pending !== undefined &&
+    pending !== null &&
     pending.replacement_panes_started === true &&
     confirmableHandoffDelivery(status) &&
     s.user_killed !== true &&
@@ -476,6 +533,21 @@ export function isPendingManualSwapDeliveryConfirmable(s: SessionData): boolean 
  *  Fails closed — `=== true`, so an older daemon that omits the field offers nothing. */
 export function canHandoff(s: SessionData): boolean {
   return s.can_handoff === true;
+}
+
+/** True when the session's Proposal action is reachable — the gate for the
+ *  start/attach/detach modal (#6753). The daemon owns the verb-level rules and
+ *  states them in one place: start/attach refuse a session whose workspace is
+ *  off-box (refuseOffBox, proposal/service.go — the agent inside a docker/ssh/
+ *  sandbox workspace cannot open the proposal docs, which live on the daemon
+ *  host). isOffBoxWorkspace is the web's projected equivalent of that check,
+ *  so the button hides exactly where the primary verbs would refuse rather
+ *  than re-deriving the rule. The other half the client can pre-answer is
+ *  archival: an archived session is not loaded, so the session_id lookup
+ *  cannot resolve. Everything else — a taken slug, a dead tmux, a tab that
+ *  fails to open — the daemon answers itself and the modal shows verbatim. */
+export function canProposal(s: SessionData): boolean {
+  return !isArchived(s) && !isOffBoxWorkspace(s);
 }
 
 
@@ -625,12 +697,30 @@ export function agentConfigSkippedText(s: SessionData): string {
   return entries.length === 0 ? "" : AGENT_CONFIG_SKIPPED_PREFIX + entries.join("; ");
 }
 
+/** The cross-surface phrase every surface renders before a session's
+ *  setup-hook failure note (#6667) — kept as one exported constant so the rail
+ *  banner and the row tooltip can never spell it two ways. Mirrors
+ *  session.SetupHookFailedPrefix. */
+export const SETUP_HOOK_FAILED_PREFIX = "af setup hook failed: ";
+
+/** The daemon-projected setup-hook failure note, rendered under the shared
+ *  prefix. "" means the hook ran clean (or the session has none). */
+export function setupHookFailedText(s: SessionData): string {
+  const note = s.setup_hook_failed?.trim() ?? "";
+  return note === "" ? "" : SETUP_HOOK_FAILED_PREFIX + note;
+}
+
 /** Every session-level notice the persistent pane banner carries — the
- *  incomplete-archive warning, the callback-absence advisory, and the skipped
- *  agent-config list — joined so a row carrying several cannot drop one. ""
- *  means there is nothing to show. */
+ *  incomplete-archive warning, the callback-absence advisory, the skipped
+ *  agent-config list, and the setup-hook failure note — joined so a row
+ *  carrying several cannot drop one. "" means there is nothing to show. */
 export function sessionWarningText(s: SessionData): string {
-  return [archiveWarningText(s), callbackUnavailableText(s), agentConfigSkippedText(s)]
+  return [
+    archiveWarningText(s),
+    callbackUnavailableText(s),
+    agentConfigSkippedText(s),
+    setupHookFailedText(s),
+  ]
     .filter((t) => t !== "")
     .join(" · ");
 }

@@ -1,6 +1,7 @@
 package git
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -65,9 +66,49 @@ func RemoveWorktreeDir(repoRoot, worktreePath string) (bool, error) {
 	// skip-and-proceed rule for deleted repo roots, and `af reset` legitimately
 	// iterates over records whose repo the user has since deleted, moved,
 	// unmounted, or stripped of its .git.
-	if repoRegistersNothing(repoRoot) {
-		if _, err := os.Stat(worktreePath); os.IsNotExist(err) {
-			return false, nil
+	registersNothing, registersErr := repoRegistersNothing(repoRoot)
+	if registersErr != nil {
+		// The root is definitively not a repository but registration metadata
+		// remains — or could not be inspected. The refusal names each blocking
+		// entry and the way out, so a re-run after the remedy can finish (#8003).
+		return false, registersErr
+	}
+	if registersNothing {
+		// The recorded root's verdict authorizes nothing about the OCCUPANT's
+		// own registration (#8003 N1): its .git names the admin leaf the
+		// registration lives under — under ANY metadata root — and a leaf
+		// that exists or cannot be inspected there means the checkout is
+		// still registered, so the root's "not a git repository" authorizes
+		// no delete. Only a leaf proven gone (or no pointer at all) may
+		// delete.
+		if err := proveOccupantRegistrationGone(worktreePath); err != nil {
+			return false, err
+		}
+		// Classify absence the way the proof layer directly above does
+		// (pathutil.IsAbsent), through a BOUNDED stat: an ancestor component that
+		// is a plain file makes os.Stat fail with ENOTDIR, which os.IsNotExist
+		// does NOT recognize, so the gate used to fall through to os.RemoveAll —
+		// which also fails with ENOTDIR — and returned a plain, unclassified
+		// error that contradicts the idempotence contract ("a missing directory
+		// is not an error") and the proof layer's verdict on the identical
+		// observation (#2117). Bounded, not os.Stat: this is a decision probe on
+		// the worktree path, and a plain Stat on a stalled FUSE/NFS mount would
+		// wedge the reset before it ever reaches the bounded machinery below —
+		// the same class the runner in worktree_remove_bounded.go was created to
+		// bound (#3096). A deadline is UNKNOWN, never absence: refuse the delete
+		// and retain the record the way a stalled git does.
+		if _, err := BoundedStat(worktreePath); err != nil {
+			if pathutil.IsAbsent(err) {
+				return false, nil
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				return false, worktreeStalledError(worktreePath, worktreeProbeStall(err))
+			}
+			// Any other stat error — EACCES, EIO, ELOOP and their kin — proves
+			// neither presence nor absence, and falling through to os.RemoveAll
+			// turns a question never answered into a delete never asked
+			// (#8126). Refuse and keep the record instead.
+			return false, worktreeUnprovableStatError(worktreePath, err)
 		}
 		if rmErr := os.RemoveAll(worktreePath); rmErr != nil {
 			return false, fmt.Errorf("remove worktree dir %s: %w", worktreePath, rmErr)
@@ -79,14 +120,30 @@ func RemoveWorktreeDir(repoRoot, worktreePath string) (bool, error) {
 	// A missing directory is not proof the registration is gone — git keeps the
 	// admin entry for a locked worktree whose directory was deleted out from under
 	// it. Skip the removal, but still run the prune-and-VERIFY below.
-	if _, err := os.Stat(worktreePath); err == nil {
+	//
+	// BoundedStat, not os.Stat: this is the first access to the worktree path in
+	// the whole removal flow (repoRegistersNothing above probes only repoRoot), so
+	// a plain Stat on a stalled FUSE/NFS mount wedges the reset before the bounded
+	// machinery below is ever reached — the exact hazard worktree_remove_bounded.go
+	// was created to bound (#3096), and the sibling GitWorktree.Cleanup rejects a
+	// known-stalled workspace before touching its path the same way. A stat that
+	// hits its deadline is UNKNOWN — the registration may still be live — and is
+	// surfaced as a stall so the reset retains the record and moves on, rather than
+	// letting the bounded git steps below time out on the same stalled mount.
+	if _, err := BoundedStat(worktreePath); err == nil {
 		// Reap any process still writing inside the tree before removing it (#2025) —
 		// the same race GitWorktree.Cleanup guards: a survivor re-creating files
 		// defeats both the git remove and the os.RemoveAll fallback. worktreePath here
 		// is always an AF-created session worktree (reset passes AF's own record paths
 		// and the main tree is refused above), so the cwd-scoped reap only ever hits
-		// this session's processes.
-		reapWorktreeWriters(worktreePath)
+		// this session's processes. An UNRESOLVED reap root is unknown, not "no
+		// writers" — the lexical fallback spelling matches no process's kernel
+		// cwd on a symlinked-ancestor path, so the reap's report is refused like
+		// any deadline on the path rather than let the remove race a live
+		// writer (#8126).
+		if err := reapWorktreeWriters(worktreePath); err != nil {
+			return false, worktreeStalledError(worktreePath, worktreeProbeStall(err))
+		}
 
 		// Remove the worktree FIRST (git refuses to delete a branch checked out in a
 		// worktree). Fall back to a manual directory removal if git can't (e.g. the
@@ -120,13 +177,40 @@ func RemoveWorktreeDir(repoRoot, worktreePath string) (bool, error) {
 			// path git still owns — lost its directory while keeping the
 			// registration. Same rule, one shared function: only a deregistered
 			// worktree (or the #726 corrupted-pointer case) is ours to delete.
-			registered, probeErr := worktreeRegisteredIn(repoRoot, worktreePath)
-			if !mayDeleteWorktreeDir(registered, probeErr == nil, err) {
-				if probeErr != nil {
-					// Do not name a lock we never confirmed: the probe is what failed.
-					return false, fmt.Errorf("%w: could not determine whether git still owns worktree %s, so it was left in place: %w (git worktree remove: %v)",
-						ErrWorktreeStillRegistered, worktreePath, probeErr, err)
-				}
+			registered, probeErr := worktreeRegisteredIn(repoRoot, worktreePath, true)
+			// A stalled PROBE is not an answer either. The remove-command stall
+			// check above intercepts a timeout on `git worktree remove -f`; this
+			// one intercepts the same timeout on the bounded `git worktree list`
+			// probe that decides whether git still owns the path. Without it, the
+			// stall reaches mayDeleteWorktreeDir only as probeAnswered=false, and
+			// the `validation failed` string gate in the remove error authorizes
+			// os.RemoveAll on a registration nobody determined — destroying the
+			// checkout's uncommitted work. The sibling Cleanup path refuses this
+			// exact shape (shouldRemoveWorktreeDir latches r.unknown on a probe
+			// deadline; see TestCleanup_TimedOutRegistrationProbe_DoesNotDeleteTheDirectory),
+			// and the reset path must too. Refuse before the gate, the same way a
+			// stalled remove is refused above, so reset retains the record.
+			if probeErr != nil && (errors.Is(probeErr, ErrWorktreeRemovalTimedOut) || errors.Is(probeErr, context.DeadlineExceeded)) {
+				return false, worktreeStalledError(worktreePath, worktreeProbeStall(probeErr))
+			}
+			// EVERY other probe failure is unanswered too and refuses before
+			// the gate — the shared property in worktree_probe_verdict.go:
+			// the `validation failed` string fallback weighs only a `list`
+			// that ran to completion with exit 0 and whose parse and
+			// arbitration settled. git's own non-zero exit or signal kill, a
+			// command that never started, an unreadable listing, and a miss
+			// the arbitration could not prove are all "could not ask" — the
+			// sibling Cleanup path refuses the same gate and withholds prune +
+			// branch -D on it (probeUnanswered in worktree_ops.go), latching
+			// the run only where master's latch set already did. A `list` that
+			// cannot produce a verdict after a "validation failed" removal is
+			// a state change between the two commands, never the corrupted
+			// repo #726 measures — a missing worktree .git lists with exit 0
+			// and still deletes through the answered listing.
+			if probeErr != nil {
+				return false, worktreeOwnershipUnknownError(worktreePath, probeErr, err)
+			}
+			if !mayDeleteWorktreeDir(registered, true, err) {
 				return false, worktreeStillRegisteredError(repoRoot, worktreePath, err)
 			}
 			if rmErr := os.RemoveAll(worktreePath); rmErr != nil {
@@ -142,16 +226,36 @@ func RemoveWorktreeDir(repoRoot, worktreePath string) (bool, error) {
 			}
 		}
 		removed = true
+	} else if errors.Is(err, context.DeadlineExceeded) {
+		// A stat that hit its deadline is UNKNOWN — the registration may still be
+		// live, and every bounded git step below (the bounded `git worktree remove`,
+		// the verification `git worktree list`) faces the same stalled mount. af
+		// RETURNS and REPORTS, the same contract a stalled git gets: surface the
+		// stall and retain the record so the reset continues with the next worktree
+		// (#3096). An absent path (ENOENT/ENOTDIR) still falls through to the
+		// prune-and-verify below, preserving the "a missing directory is not proof
+		// the registration is gone" rule.
+		return false, worktreeStalledError(worktreePath, worktreeProbeStall(err))
+	} else if !pathutil.IsAbsent(err) {
+		// A stat error that proves neither presence nor absence — EACCES, EIO,
+		// ELOOP and their kin — authorizes NOTHING downstream: the repo-wide
+		// `git worktree prune` below drops a registration it cannot stat (an
+		// unreadable worktree parent drops a live one), which is precisely the
+		// half-applied state the verify exists to prevent, and no RemoveAll of
+		// this path may run on it either (#8126). Refuse and keep the record;
+		// only an ABSENT answer (ENOENT/ENOTDIR) falls through to the
+		// prune-and-verify, which is that answer's proper owner.
+		return false, worktreeUnprovableStatError(worktreePath, err)
 	}
 
 	// Prune stale metadata so a subsequent `git branch -D` for this session's
-	// branch isn't blocked by a lingering worktree registration.
-	// Bounded like the remove above: prune walks the same admin files a stalled
-	// mount can block on. Best-effort either way — the VERIFY below is what decides
-	// the outcome, and it does not trust prune's exit code.
-	if _, err := runBoundedWorktreeGit(repoRoot, true, "worktree", "prune"); err != nil {
-		log.ErrorLog.Printf("failed to prune worktrees for %s: %v", repoRoot, err)
-	}
+	// branch isn't blocked by a lingering worktree registration. The prune is
+	// GUARDED (#8142 C1): it is repo-wide, so it must not run while any
+	// registration's state is unknown — git reads an uninspectable gitdir
+	// target as gone and drops a LIVE registration. Best-effort either way —
+	// the VERIFY below is what decides the outcome, and it does not trust
+	// prune's exit code.
+	pruneWorktreeRegistrations(repoRoot)
 
 	// VERIFY. prune's exit 0 means "I ran", not "the metadata is gone": it
 	// silently declines to prune a locked worktree. Ask git what it actually
@@ -160,15 +264,85 @@ func RemoveWorktreeDir(repoRoot, worktreePath string) (bool, error) {
 	//
 	// A probe that ERRORS is not evidence of success either; report it rather
 	// than let the caller drop the record on an answer we never got.
-	registered, probeErr := worktreeRegisteredIn(repoRoot, worktreePath)
+	registered, probeErr := worktreeRegisteredIn(repoRoot, worktreePath, false)
 	if probeErr != nil {
+		// A deadline inside the verify — a stalled listing, or a bounded
+		// absence-proof that hit its bound — must carry
+		// ErrWorktreeRemovalTimedOut exactly like a stalled remove does, so
+		// every deadline-caused reset error classifies the same (#8183).
 		return removed, fmt.Errorf("%w: could not verify that worktree %s was deregistered: %w",
-			ErrWorktreeStillRegistered, worktreePath, probeErr)
+			ErrWorktreeStillRegistered, worktreePath, worktreeProbeStall(probeErr))
 	}
 	if registered {
 		return removed, worktreeStillRegisteredError(repoRoot, worktreePath, nil)
 	}
 	return removed, nil
+}
+
+// pruneWorktreeRegistrations runs the repo-wide `git worktree prune` for
+// RemoveWorktreeDir — but only when every registration's state is provably
+// settled.
+//
+// prune decides a worktree is gone by checking the gitdir target its admin
+// leaf names (<path>/.git). An answer that proves neither presence nor
+// absence — EACCES on an unreadable parent, EIO, or a stall past the
+// deadline — reads to git as GONE, so the repo-wide prune drops a LIVE
+// registration it cannot inspect (an unreadable worktree parent drops a live
+// one), and the reset's branch pass would then free its branch — the
+// half-applied state every refusal above exists to prevent (#8142 C1). A
+// registration whose target cannot be inspected is the same unknown the
+// refusal arms produce for the removal's own target, so it disarms the prune
+// the same way: skip the whole pass, and the verify below fails closed on
+// the surviving registration. That holds whichever order a reset visits
+// sibling worktrees in — every call re-proves the repo at prune time — and
+// it covers registrations no session record names, which the same prune
+// would drop identically.
+//
+// The prune is authorized only by a listing git could read AND in which every
+// entry's gitdir target answered — present, or genuinely absent
+// (ENOENT/ENOTDIR, the stale registrations the prune exists to drop). A
+// failed list or parse is "could not ask", not "everything settled", and
+// skips the same way.
+//
+// The listing git PRINTS is also re-proven COMPLETE against the admin registry
+// before the prune runs. `git worktree list` silently omits any registration
+// whose admin leaf's `gitdir` file it cannot read (measured, git 2.43: chmod
+// 000, empty and missing gitdir all drop the entry while the leaf stays
+// behind), while `git worktree prune` deletes that omitted registration all
+// the same. The per-entry stat loop only covers what git printed, so an
+// omitted-but-live registration is invisible to it and the prune would drop
+// it. requireListingCompleteBeforePrune enumerates <root>/worktrees/ and
+// requires each leaf's gitdir backpointer to be readable and to name a
+// worktree the listing carries; any unreadable or unaccountable leaf makes the
+// listing incomplete and the prune skips the whole pass — the same
+// fail-closed completeness proof requireCompleteAbsenceProof runs on the
+// listing-miss path, wired into the pre-prune guard (#8142 C1).
+func pruneWorktreeRegistrations(repoRoot string) {
+	out, err := runBoundedWorktreeGit(repoRoot, false, "worktree", "list", "--porcelain", "-z")
+	if err != nil {
+		log.ErrorLog.Printf("skipping worktree prune for %s: could not list its worktrees: %v", repoRoot, err)
+		return
+	}
+	bindings, parseErr := parseWorktreeBranchBindings(string(out))
+	if parseErr != nil {
+		log.ErrorLog.Printf("skipping worktree prune for %s: could not read its worktree list: %v", repoRoot, parseErr)
+		return
+	}
+	for _, b := range bindings {
+		if _, statErr := BoundedStat(filepath.Join(b.Path, ".git")); statErr != nil && !pathutil.IsAbsent(statErr) {
+			log.ErrorLog.Printf("skipping worktree prune for %s: the gitdir target of registered worktree %s "+
+				"could not be inspected (%v), so no prune may drop its registration", repoRoot, b.Path, statErr)
+			return
+		}
+	}
+	if proofErr := requireListingCompleteBeforePrune(string(out), repoRoot); proofErr != nil {
+		log.ErrorLog.Printf("skipping worktree prune for %s: could not prove the listing complete "+
+			"(an admin leaf git could not account for may name a live registration the prune would drop): %v", repoRoot, proofErr)
+		return
+	}
+	if _, err := runBoundedWorktreeGit(repoRoot, true, "worktree", "prune"); err != nil {
+		log.ErrorLog.Printf("failed to prune worktrees for %s: %v", repoRoot, err)
+	}
 }
 
 // classifyRemoveAllFailure reports a failed os.RemoveAll of a worktree directory to
@@ -187,39 +361,35 @@ func classifyRemoveAllFailure(worktreePath string, registered bool, probeErr, rm
 	return fmt.Errorf("remove worktree dir %s: %w", worktreePath, rmErr)
 }
 
-// repoRegistersNothing reports whether repoRoot definitively cannot hold a
-// worktree registration: the directory is gone, or it is no longer a git repo
-// because its .git is gone.
-//
-// Both are DIRECT filesystem observations, deliberately — not inferences from a
-// failed git command. "git errored, so there must be no repo" is the reasoning
-// this whole change exists to remove, and it would turn a transient failure
-// (permissions, an unmounted parent) into a deletion. An error that is not
-// "does not exist" therefore leaves the conservative path below to handle it.
-//
-// The alternative — letting a de-git'd repo fall through to the probe — reads
-// worse than it sounds: the probe fails, the worktree is reported as possibly
-// still registered, and reset retains the session record. But no re-run could
-// ever clear it, so the user is left with a permanent record and advice to
-// unlock a worktree that no longer has a repo to be registered with. That is the
-// same unactionable dead end #2110 is about, so this case is settled here.
-func repoRegistersNothing(repoRoot string) bool {
-	if _, err := os.Stat(repoRoot); os.IsNotExist(err) {
-		return true
-	}
-	// .git is a directory in a main worktree and a file in a linked one; Stat
-	// accepts either.
-	if _, err := os.Stat(filepath.Join(repoRoot, ".git")); os.IsNotExist(err) {
-		return true
-	}
-	return false
-}
+// The "registers nothing" proof behind the shortcut above —
+// repoRegistersNothing, its blocker enumeration, the ref-shaped-HEAD
+// classifier and the named refusal — lives in worktree_registers_nothing.go
+// (#1145 file-length split).
 
 // worktreeRegisteredIn reports whether git still lists worktreePath as a linked
 // worktree of the repo at repoRoot. The free-function counterpart of
 // GitWorktree.isWorktreeRegistered, for callers (the factory reset) that hold
 // only two paths; both read the answer through worktreeListed.
-func worktreeRegisteredIn(repoRoot, worktreePath string) (bool, error) {
+//
+// A listing miss is NOT a settled "not registered": the comparison resolves the
+// record's stored spelling through symlinks at cleanup time while git froze the
+// registration spelling at `worktree add` time, and a symlinked-ancestor
+// retarget can make the two spellings resolve differently even though the
+// worktree is still listed (and flagged prunable). The miss is arbitrated by
+// distinguishListingMiss before it is returned: a binding or
+// binding-to-this-origin mismatch proves the worktree is still git-owned and
+// the miss was a comparison artifact (returned as an error so the caller
+// retains the record), while a registration leaf the occupant's .git names
+// being gone — or an absent .git pointer under a positively identified root
+// with a listing provably complete — proves genuine deregistration (#802,
+// #8003; returned as (false, nil) so the removal fallback may proceed).
+//
+// missAuthorizesDelete tells the arbitration whether the caller may delete on
+// the answer: the reset's post-remove verification authorizes NO delete, so an
+// unrelated same-basename entry is not ambiguous evidence there — `git branch
+// -D` is refused while any worktree holds the branch, which backstops a wrongly
+// settled record (#8003 item 4a).
+func worktreeRegisteredIn(repoRoot, worktreePath string, missAuthorizesDelete bool) (bool, error) {
 	// Bounded (#3096), and the SUBTLEST of the three. This is the verification read
 	// on the error path, so an unbounded stall here hangs a reset that has already
 	// decided something went wrong — and a bound that let a stalled probe answer
@@ -229,9 +399,216 @@ func worktreeRegisteredIn(repoRoot, worktreePath string) (bool, error) {
 	// every caller checks it before trusting the boolean.
 	out, err := runBoundedWorktreeGit(repoRoot, false, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
-		return false, err
+		// Name the command and the path in the failure itself: a bare
+		// "signal: killed" or "fork/exec …" carried into a refusal says
+		// nothing about which act failed (#8183 S12).
+		return false, fmt.Errorf(
+			"the probe `git worktree list --porcelain -z` for %s could not answer: %w",
+			worktreePath, err)
 	}
-	return worktreeListed(string(out), worktreePath)
+	return verdictFromListing(string(out), worktreePath, repoRoot, missAuthorizesDelete)
+}
+
+// distinguishListingMiss returns nil when a worktreeListed miss is a GENUINE
+// deregistration the removal fallback may act on, or a non-nil error when the
+// miss is unprovable and the caller must treat it as unknown. It is the shared
+// arbitration behind the kill path's registered() and the factory reset's
+// worktreeRegisteredIn — both answer the same "is this worktree registered?"
+// question, so both must close the same fabricated negative.
+//
+// The kill path's probe used to compare git's frozen (canonicalized at
+// `worktree add` time) registration spelling against the record's stored
+// spelling resolved at cleanup time, and return a miss as a settled (false,
+// nil) "not registered". When a symlinked ancestor is re-pointed between add
+// and cleanup (an operator re-point of a symlinked mount/home), the two
+// spellings resolve differently even though `git worktree list` still lists
+// the worktree (now flagged prunable): the miss is a comparison artifact, not
+// proven absence, and mayDeleteWorktreeDir read it as permission to os.RemoveAll
+// a still-registered worktree — destroying the live checkout and, after the
+// follow-up prune + branch -D, the registration and the branch's unique commits.
+// The same miss backed the factory reset's RemoveWorktreeDir.
+//
+// The proof that a miss is genuine (#8003) is layered — every layer is
+// fail-closed, and nil exits only on the proven cases:
+//
+//   - The occupant at the recorded path still binds bidirectionally to its
+//     live registration: still git-owned; the miss was a comparison artifact
+//     (retarget). Unknown.
+//   - The occupant's own .git names an admin leaf under a POSITIVELY
+//     IDENTIFIED metadata root and that leaf is gone, with the listing still
+//     proven complete (a second leaf could hide a surviving registration for
+//     this path while silently dropped): PROVEN deregistration — unless, on a
+//     delete-authorizing probe, a listing entry still shares the leaf name.
+//     A gone leaf cannot distinguish this worktree's deregistration from a
+//     same-repository ORPHAN's stale pointer (the orphan's .git names a gone
+//     leaf while the session's registration survives in the listing under
+//     that basename — N1), so the same-basename rule stays on this arm too.
+//     The reset's post-remove verification, which authorizes no delete,
+//     remains the one unblock for a same-basename sibling (#8003 item 4,
+//     option (a)).
+//   - The occupant carries no .git pointer: ambiguous (a #802 orphan or an
+//     unrelated retarget occupant). When missAuthorizesDelete is set, a
+//     listing entry sharing the leaf name stays disqualifying evidence —
+//     naming the colliding entry in the refusal. Then, on either mode, the
+//     miss is proven ONLY when the listing accounts for every admin leaf
+//     under the positively identified root: git silently omits a registration
+//     whose admin gitdir it cannot read, so an unaccountable leaf is
+//     disqualifying evidence, not a detail.
+//   - The metadata root could not be positively identified, the occupant
+//     vouches for the worktree (identity mismatch), or the linkage could not
+//     be examined at all: unknown.
+//
+// missAuthorizesDelete marks the one arbitration that differs by caller: the
+// kill path and the reset's pre-remove probe may delete on the answer, so the
+// same-basename rule keeps the retarget protection on both proven-candidate
+// arms — a .git-less retarget occupant, and a same-repository orphan whose
+// stale .git names a gone leaf (N1). The reset's post-remove verification
+// authorizes no delete, so it drops that rule — `git branch -D` is refused
+// while any worktree holds the branch, which backstops a wrongly settled
+// record.
+//
+// The registered-only sibling (requireRegisteredBranchMatch /
+// worktreeListedBranchBounded) already fail-closed on every miss with the
+// bounded, error-aware resolver; this brings the kill path and the factory
+// reset to the same fail-close for the cases the miss is unprovable, while
+// preserving the #802 deregistration path that the registered-only mode never
+// needed because a genuine archive is always registered.
+func distinguishListingMiss(porcelain, worktreePath, repoPath string, missAuthorizesDelete bool) error {
+	leaf, occupantErr := probeMissedOccupantRegistration(worktreePath, repoPath)
+	switch {
+	case occupantErr == nil:
+		return fmt.Errorf(
+			"git's worktree listing did not match the recorded spelling for %s, but the occupant still carries "+
+				"this worktree's linkage into registration %s — likely a symlinked-ancestor retarget; cannot "+
+				"determine whether git deregistered it, so the directory, the registration and the record are "+
+				"left in place. If the worktree moved, re-link its registration with `git -C %s worktree repair %s`",
+			worktreePath, leaf, config.ShellQuotePath(repoPath), config.ShellQuotePath(worktreePath))
+	case errors.Is(occupantErr, errMetadataRootUnidentified):
+		return fmt.Errorf(
+			"git's worktree listing did not match the recorded spelling for %s, but the origin's metadata root "+
+				"could not be positively identified: %v — only a positively identified root can yield absence, "+
+				"so the miss proves nothing; the directory, the registration and the record are left in place. "+
+				"Restore the origin's metadata (its .git directory, or the bare layout's HEAD/config/objects/refs), then retry",
+			worktreePath, occupantErr)
+	case errors.Is(occupantErr, errRegistrationLeafGone):
+		// The occupant's own leaf is gone under the identified root — but on a
+		// probe that can authorize a delete, a listing entry sharing the leaf
+		// name stays disqualifying evidence here too (N1): a same-repository
+		// orphan whose own leaf is gone produces exactly this state — a stale
+		// .git naming a gone leaf, while the SESSION's registration survives in
+		// the listing under that basename. A gone leaf cannot distinguish the
+		// two, so it no longer overrides a same-basename entry; the post-remove
+		// verification may still drop the rule (option (a): it authorizes no
+		// delete, and `git branch -D` is refused while any worktree holds the
+		// branch). Then, on either mode, the listing must still be proven
+		// complete — a second leaf could hide a surviving registration for
+		// this path while being silently dropped (an unreadable admin gitdir).
+		if missAuthorizesDelete {
+			if colliding := listingBasenameCollision(porcelain, worktreePath); colliding != "" {
+				return fmt.Errorf(
+					"git's worktree listing did not match the recorded spelling for %s and the admin leaf the "+
+						"occupant's .git names is gone, but the listing still names %s with the same leaf name — "+
+						"a gone leaf cannot distinguish this worktree's deregistration from a same-repository "+
+						"orphan's stale pointer, so a same-basename entry stays disqualifying evidence on a "+
+						"probe that can authorize a delete; cannot determine whether git deregistered it, so "+
+						"the directory, the registration and the record are left in place. If %s is a stale "+
+						"registration, drop it with `git -C %s worktree prune`; if the worktree moved, re-link "+
+						"it with `git -C %s worktree repair %s`",
+					worktreePath, colliding, colliding,
+					config.ShellQuotePath(repoPath), config.ShellQuotePath(repoPath), config.ShellQuotePath(colliding))
+			}
+		}
+		if err := requireCompleteAbsenceProof(porcelain, repoPath, worktreePath); err != nil {
+			return fmt.Errorf(
+				"git's worktree listing did not match the recorded spelling for %s and the admin leaf the "+
+					"occupant's .git names is gone, but the listing cannot be proven complete: %w — an entry's "+
+					"absence proves deregistration only when every admin leaf under the positively identified "+
+					"root is accounted for in the listing, so the directory, the registration and the record are "+
+					"left in place. Inspect the named leaf — `git -C %s worktree repair` re-links a moved "+
+					"registration, `git -C %s worktree prune` drops a stale one — then retry",
+				worktreePath, err, config.ShellQuotePath(repoPath), config.ShellQuotePath(repoPath))
+		}
+		return nil
+	case errors.Is(occupantErr, errOccupantPointerGone):
+		// Ambiguous: a #802 orphan or an unrelated retarget occupant. When the
+		// miss may authorize a delete, a listing entry sharing the leaf name
+		// stays disqualifying evidence — the refusal names the colliding
+		// entry. The post-remove verification authorizes no delete, so it may
+		// drop that rule: git refuses `branch -D` while any worktree holds the
+		// branch, which backstops a wrongly settled record.
+		if missAuthorizesDelete {
+			if colliding := listingBasenameCollision(porcelain, worktreePath); colliding != "" {
+				return fmt.Errorf(
+					"git's worktree listing did not match the recorded spelling for %s and the occupant carries "+
+						"no .git pointer — it is either an unrelated directory or a git worktree whose pointer was "+
+						"removed — while the listing still names %s with the same leaf name, so the pointer's "+
+						"absence cannot distinguish the two: a retargeted ancestor could be hiding this worktree's "+
+						"real location while the registration survived; cannot determine whether git deregistered "+
+						"it, so the directory, the registration and the record are left in place. If %s is a stale "+
+						"registration, drop it with `git -C %s worktree prune`; if the worktree moved, re-link it "+
+						"with `git -C %s worktree repair %s`",
+					worktreePath, colliding, colliding,
+					config.ShellQuotePath(repoPath), config.ShellQuotePath(repoPath), config.ShellQuotePath(colliding))
+			}
+		}
+		if err := requireCompleteAbsenceProof(porcelain, repoPath, worktreePath); err != nil {
+			return fmt.Errorf(
+				"git's worktree listing did not match the recorded spelling for %s and the occupant carries no "+
+					".git pointer, but the listing cannot be proven complete: %w — an entry's absence proves "+
+					"deregistration only when every admin leaf under the positively identified root is accounted "+
+					"for in the listing, so the directory, the registration and the record are left in place. "+
+					"Inspect the named leaf — `git -C %s worktree repair` re-links a moved registration, "+
+					"`git -C %s worktree prune` drops a stale one — then retry",
+				worktreePath, err, config.ShellQuotePath(repoPath), config.ShellQuotePath(repoPath))
+		}
+		return nil
+	case errors.Is(occupantErr, errWorktreeIdentityMismatch):
+		return fmt.Errorf(
+			"git's worktree listing did not match the recorded spelling for %s, but the occupant still vouches "+
+				"for this worktree's linkage: %v — likely a symlinked-ancestor retarget; cannot determine "+
+				"whether git deregistered it, so the directory, the registration and the record are left in "+
+				"place. If the worktree moved, re-link its registration with `git -C %s worktree repair %s`",
+			worktreePath, occupantErr, config.ShellQuotePath(repoPath), config.ShellQuotePath(worktreePath))
+	default:
+		return fmt.Errorf(
+			"git's worktree listing did not match the recorded spelling for %s and the occupant's linkage could "+
+				"not be examined: %w — cannot determine whether git still owns it, so the directory, the "+
+				"registration and the record are left in place",
+			worktreePath, occupantErr)
+	}
+}
+
+// listingBasenameCollision returns the listing entry whose leaf basename
+// matches the basename of worktreePath, or "" when none does. It is the
+// lexical signal distinguishListingMiss uses to refuse to treat a missing
+// occupant pointer as deregistration: a frozen registration that survived a
+// symlinked-ancestor retarget is still in the listing under a different
+// spelling, and its shared leaf name is the available evidence that the miss
+// was a comparison artifact rather than proven absence — evidence the refusal
+// now names so the operator knows which registration to inspect. The
+// comparison uses the resolved leaf basename, not the recorded path's lexical
+// leaf, for the same reason worktreeListed does: a leaf symlink whose name
+// differs from its target must not be filtered out before the frozen
+// registration it still lists under the target's basename is counted. A
+// resolution failure (a dangling leaf, an unreadable ancestor — #7286/#7295)
+// falls back to the recorded lexical leaf, the conservative refuse-leaning
+// direction: a same-basename entry under the recorded spelling still counts
+// as evidence the registration survived.
+func listingBasenameCollision(porcelain, worktreePath string) string {
+	targetBase := filepath.Base(filepath.Clean(worktreePath))
+	if resolved, err := pathutil.ResolveForCompareWith(worktreePath, filepath.EvalSymlinks, os.Lstat); err == nil {
+		targetBase = filepath.Base(resolved)
+	}
+	for _, field := range strings.Split(strings.TrimSuffix(porcelain, "\x00"), "\x00") {
+		if !strings.HasPrefix(field, "worktree ") {
+			continue
+		}
+		entry := strings.TrimPrefix(field, "worktree ")
+		if filepath.Base(filepath.Clean(entry)) == targetBase {
+			return entry
+		}
+	}
+	return ""
 }
 
 // worktreeStillRegisteredError builds the ACTIONABLE failure for a worktree git
@@ -254,6 +631,17 @@ func worktreeStillRegisteredError(repoRoot, worktreePath string, cause error) er
 		return fmt.Errorf("%w: %s (git worktree remove: %w)", ErrWorktreeStillRegistered, msg, cause)
 	}
 	return fmt.Errorf("%w: %s", ErrWorktreeStillRegistered, msg)
+}
+
+// worktreeOwnershipUnknownError is the refusal the reset reports when the
+// registration probe produced no answer the ownership gate may weigh — the
+// listing could not be read, the miss could not be arbitrated, or the list
+// command's own error answer survived the gate. It names the probe's failure,
+// never a lock nobody confirmed, and wraps ErrWorktreeStillRegistered so
+// reset retains the session record.
+func worktreeOwnershipUnknownError(worktreePath string, probeErr, removeErr error) error {
+	return fmt.Errorf("%w: could not determine whether git still owns worktree %s, so it was left in place: %w (git worktree remove: %v)",
+		ErrWorktreeStillRegistered, worktreePath, probeErr, removeErr)
 }
 
 // mayDeleteWorktreeDir is the #802/#726 ownership rule: after a failed
@@ -310,6 +698,18 @@ func mayDeleteWorktreeDir(registered, probeAnswered bool, removeErr error) bool 
 // git-owned paths. You cannot prove absence from data you failed to read, so the
 // two integrity conditions below are errors, and every caller already has a
 // "could not ask" path to route them into.
+//
+// The same principle now applies to the resolution itself. Both the target and
+// each listed entry go through the error-aware ResolveForCompareWith so a
+// component the walk can only fall back past — an EIO/ESTALE/EACCES on a mount
+// component, or a dangling symlink lstat still sees (#7286/#7295) — surfaces as
+// an error rather than a guessed lexical spelling. The guessed spelling used to
+// fabricate a settled (false, nil) "not registered" from a comparison that
+// never resolved both sides, which authorized os.RemoveAll of a still-registered
+// worktree — the same shape as the unreadable-listing class above, one layer
+// down. A miss this function returns as (false, nil) is therefore NOT a settled
+// negative for the deletion decision trees; the caller must run
+// distinguishListingMiss before treating it as permission.
 // requireCompleteWorktreeListing reports why a `git worktree list --porcelain -z`
 // listing cannot be trusted as a COMPLETE set of records, or nil when it can.
 //
@@ -361,18 +761,114 @@ func worktreeListed(porcelain, worktreePath string) (bool, error) {
 	if err := requireCompleteWorktreeListing(porcelain); err != nil {
 		return false, err
 	}
-	target := normalizeWorktreePath(worktreePath)
+	target, err := pathutil.ResolveForCompareWith(worktreePath, filepath.EvalSymlinks, os.Lstat)
+	if err != nil {
+		// A target-side resolution failure is not automatically unknown. When
+		// the recorded worktree path is itself a symlink, `git worktree remove -f`
+		// follows it, deletes the checkout and registration, and leaves the link
+		// dangling; the post-remove verification would otherwise hit
+		// ErrUnresolvedComponent here and report ErrWorktreeStillRegistered on
+		// every retry, permanently retaining a record for a worktree that no
+		// longer has a registration. When the leaf is the dangling symlink,
+		// compare git's frozen listing against the link target's resolved
+		// spelling instead: a listing that no longer names it settles as
+		// (false, nil), and a listing that still names a surviving (e.g. locked)
+		// registration's frozen path settles as (true, nil). An ancestor-side
+		// resolution failure (a dangling symlink ABOVE the leaf) is left as an
+		// error so the #7286/#7295 unknown is preserved.
+		if !pathutil.IsAbsent(err) {
+			if listed, ok := listTargetViaDanglingLeaf(porcelain, worktreePath); ok {
+				return listed, nil
+			}
+		}
+		return false, fmt.Errorf("cannot normalize worktree path %s: %w", worktreePath, err)
+	}
+	// The registered entry's leaf name is git's frozen (resolved-at-add-time)
+	// spelling, not the recorded path's lexical leaf: a leaf symlink whose name
+	// differs from its target would otherwise be filtered out before
+	// resolution, so a frozen registration that survived a leaf-symlink
+	// retarget — still listed under the target's basename while the recorded
+	// symlink now resolves to a differently-named occupant — would be missed
+	// and the miss read as genuine deregistration. target is already resolved
+	// through the error-aware resolver above, so its basename is the resolved
+	// leaf name. The dangling-leaf case never reaches here: it is settled by
+	// listTargetViaDanglingLeaf above, which compares against the link target's
+	// resolved spelling instead.
+	targetBase := filepath.Base(target)
 	// TrimSuffix first so the terminator does not yield a trailing empty record;
 	// the empty records that remain are the entry separators, skipped below.
 	for _, field := range strings.Split(strings.TrimSuffix(porcelain, "\x00"), "\x00") {
 		if !strings.HasPrefix(field, "worktree ") {
 			continue
 		}
-		if normalizeWorktreePath(strings.TrimPrefix(field, "worktree ")) == target {
+		entry := strings.TrimPrefix(field, "worktree ")
+		// An entry whose basename differs from the target's cannot denote the
+		// target (symlink resolution of ancestors preserves a real directory's
+		// leaf name), so skip it WITHOUT resolving. An unrelated registered
+		// worktree whose path cannot currently resolve — a locked, prunable
+		// entry under a dangling symlink — would otherwise surface its
+		// resolution error here before the target is proven absent, and
+		// RemoveWorktreeDir would then remove its target and fail the final
+		// verification with ErrWorktreeStillRegistered, retaining that session
+		// record indefinitely because `git worktree prune` preserves the
+		// unrelated locked entry. worktreeListedBranchBounded already filters
+		// this way using the basename; resolution failures of a candidate that
+		// CAN denote the target remain errors.
+		if filepath.Base(filepath.Clean(entry)) != targetBase {
+			continue
+		}
+		resolved, err := pathutil.ResolveForCompareWith(entry, filepath.EvalSymlinks, os.Lstat)
+		if err != nil {
+			return false, fmt.Errorf("cannot normalize listed worktree path %s: %w", entry, err)
+		}
+		if resolved == target {
 			return true, nil
 		}
 	}
 	return false, nil
+}
+
+// listTargetViaDanglingLeaf is worktreeListed's fallback for the case the
+// recorded worktree path is itself a dangling symlink — `git worktree remove
+// -f` followed it, deleted the checkout and registration, and left the link
+// pointing at the gone checkout. The target cannot resolve through
+// EvalSymlinks, so compare git's frozen listing against the link target's
+// resolved spelling instead. It returns (listed, true) when it could compute a
+// comparison key from the link target and scan the listing; (false, false)
+// when worktreePath is not a symlink or its link target also cannot be
+// resolved cleanly (an ancestor is dangling too), leaving the caller's
+// original error in place so the #7286/#7295 unknown for an unresolved
+// ancestor is preserved.
+func listTargetViaDanglingLeaf(porcelain, worktreePath string) (bool, bool) {
+	info, lerr := os.Lstat(worktreePath)
+	if lerr != nil || info.Mode()&os.ModeSymlink == 0 {
+		return false, false
+	}
+	linkTarget, rerr := os.Readlink(worktreePath)
+	if rerr != nil {
+		return false, false
+	}
+	if !filepath.IsAbs(linkTarget) {
+		linkTarget = filepath.Join(filepath.Dir(worktreePath), linkTarget)
+	}
+	target, terr := pathutil.ResolveForCompareWith(linkTarget, filepath.EvalSymlinks, os.Lstat)
+	if terr != nil {
+		return false, false
+	}
+	for _, field := range strings.Split(strings.TrimSuffix(porcelain, "\x00"), "\x00") {
+		if !strings.HasPrefix(field, "worktree ") {
+			continue
+		}
+		entry := strings.TrimPrefix(field, "worktree ")
+		resolved, eerr := pathutil.ResolveForCompareWith(entry, filepath.EvalSymlinks, os.Lstat)
+		if eerr != nil {
+			continue
+		}
+		if resolved == target {
+			return true, true
+		}
+	}
+	return false, true
 }
 
 // normalizeWorktreePath cleans the path and resolves symlinks so `worktree list`
@@ -388,6 +884,18 @@ func worktreeListed(porcelain, worktreePath string) (bool, error) {
 // still-registered worktree compared as absent. A probe that could not resolve
 // the path answered "not registered" with full confidence, which is the same
 // fabricated negative this file's verification exists to prevent, one layer down.
+//
+// This helper swallows resolution errors (it returns the guessed lexical
+// spelling) because its callers only want a stable comparison key, not a
+// verdict: the test-suite assertions and the writer-reap root derivation below
+// compare two spellings the same way, so an error both sides swallow the same
+// way still compares honestly for stable symlinks. The deletion-decision probes
+// (worktreeListed above, and through it registered() and worktreeRegisteredIn)
+// use the error-aware pathutil.ResolveForCompareWith directly so a component the
+// walk can only fall back past — EIO/ESTALE/EACCES, a dangling symlink
+// (#7286/#7295) — surfaces as a probe error the caller latches unknown on,
+// rather than a guessed spelling that fabricates a settled "not registered"
+// and authorizes os.RemoveAll of a still-registered worktree.
 func normalizeWorktreePath(p string) string {
 	return pathutil.ResolveForCompare(p)
 }

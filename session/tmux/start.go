@@ -82,6 +82,30 @@ func (t *TmuxSession) Start(workDir string) error {
 		t.revokePendingCapabilities()
 	} else {
 		t.commitCapabilities(true)
+		// Stamp the launch's pane-root identity for the vanished-session
+		// sweep's membership evidence (#7435 R6): this is the one point every
+		// spawn passes through — agent launch, shell/process tab, respawn —
+		// and a session whose pane later vanishes can still prove its cohort
+		// only if the root was recorded while tmux could answer for it.
+		// Best-effort like the evidence itself: an unanswerable pane query
+		// leaves the sweep fail-closed rather than failing a healthy launch.
+		// The stamp runs on EVERY successful spawn, not only when no evidence
+		// exists yet: a respawn of an existing TmuxSession (a restored shell
+		// tab) always replaced the pane — a surviving start() reaches here
+		// only through new-session — so evidence the previous launch left
+		// names a different pane incarnation and must be restamped (Codex
+		// 4597265491). The supersede clears the stale pair first, so even a
+		// re-stamp that cannot answer retires it: keeping an anchor whose
+		// StartID predates the actual root would lower tier 2's
+		// no-earlier-than bound onto the wrong incarnation. The server
+		// identity retired inside start() at the new-session issue (#7469
+		// R1a), keyed to "a new incarnation can exist" rather than to this
+		// success path: a spawn that fails after new-session leaves the
+		// record absent, never stale — so this path only re-stamps.
+		t.reconcilePaneRootEvidence(paneRootAnswer{supersede: true})
+		if _, rootErr := t.PaneRootProcess(); rootErr != nil {
+			log.InfoLog.Printf("tmux session %s: could not record pane-root identity at spawn: %v", t.sanitizedName, rootErr)
+		}
 	}
 	return err
 }
@@ -171,6 +195,8 @@ func (t *TmuxSession) start(workDir string) error {
 	// explain anything the new one does (#3579).
 	t.resetDialogKeystroke()
 	t.resetClaudeTrustState()
+	// And a hold timed against the previous pane process is not this one's.
+	t.dialogHold.clear()
 
 	// Create a new detached tmux session and start claude in it. The -e
 	// markers (when supported) let `af doctor` trace any process the pane
@@ -198,7 +224,23 @@ func (t *TmuxSession) start(workDir string) error {
 	remainOnExit := t.remainOnExit
 	account := t.account
 	accountAgent := t.accountAgent
+	skipWindowSizePin := t.skipWindowSizePin
 	t.programMu.RUnlock()
+	if !skipWindowSizePin {
+		// Pin window-size manual atomically with the spawn so a plain
+		// `tmux attach` — the one resize path the daemon cannot see — never
+		// resizes the pane to a client's terminal: the reflow would read as
+		// churn and answer a live attention request with no work behind it
+		// (#7434). Every af-driven resize still applies (resize-window works
+		// on a manual window, and flips the option to manual on its own
+		// anyway), so this only changes what an external client does to an
+		// unviewed session — the shape every pane already has the moment an
+		// af viewer attaches once. window-size is a WINDOW option, so -w and
+		// the window target (=name:) are what land it; a session-scoped -t
+		// =name silently sets nothing (#7437 review). -q covers only the
+		// option being unknown before tmux 2.9, which predates the option.
+		args = append(args, ";", "set-option", "-w", "-q", "-t", ExactTarget(t.sanitizedName), "window-size", "manual")
+	}
 	if remainOnExit {
 		// Atomic with new-session so even a command that exits instantly is
 		// held as a dead pane rather than racing the option (#4479). The pane's
@@ -272,6 +314,20 @@ func (t *TmuxSession) start(workDir string) error {
 	// for an already-running server whose global environment predates this fix.
 	cmd.Env = append([]string(nil), launchEnv...)
 
+	// The gate above proved no session behind the name; the pane process
+	// starts inside this call (#7147).
+	t.setSpawnedAt(time.Now())
+	// new-session ISSUING is the server record's retirement boundary —
+	// "a new incarnation can exist", never Start's success (#7469 R1a).
+	// From here on a replacement server may answer the same socket: if the
+	// spawn then fails readiness or exits, the previous incarnation's
+	// (socket, server pid) must already be absent from memory and from the
+	// row the next persistence writes, or a detached own helper carrying
+	// the REPLACEMENT's TMUX tuple reads foreign — named, left alive, while
+	// teardown deletes the worktree under it. Absent is undecidable, which
+	// keeps today's verdict either way; a stamp or seed clears the retired
+	// marker when fresh evidence lands.
+	t.RetireServerIdentity()
 	ptmx, commandDone, err := startPtyTracked(t.ptyFactory, cmd)
 	if err != nil {
 		if systemdScoped {
@@ -283,22 +339,44 @@ func (t *TmuxSession) start(workDir string) error {
 		// session. ExistsOrUnknown is safe here: the only action gated on true is a
 		// bounded best-effort kill-session, never a false liveness claim.
 		if t.ExistsOrUnknown() {
-			leaked := SessionProcessTrees(t.cmdExec, t.sanitizedName)
-			// Bound the cleanup kill-session (#2028): on bare exec.Command it could
-			// hang forever on a wedged tmux server, and Start is on the daemon's
-			// create/launch path, so an unbounded stall here wedges that handler. Route
-			// it through the same bounded runner as the rest of the package's tmux
-			// commands (#1917) — a tripped deadline degrades to a best-effort cleanup
-			// failure, the same as any other kill-session error below.
-			ctx, cancel := tmuxTimeoutContext()
-			cleanupErr := t.runTmuxBounded(ctx, "kill-session", "-t", ExactTarget(t.sanitizedName))
-			cancel()
-			if cleanupErr != nil {
-				err = fmt.Errorf("%w (cleanup error: %w)", err, cleanupErr)
-			} else if len(leaked) > 0 {
-				// Start failed and we are tearing the partial session down ourselves;
-				// its processes are going with it by design, not escaping (#2765).
-				go reapSessionProcesses(reapOnRequest, t.sanitizedName, leaked, reapGraceWait, reapTermWait)
+			captured, captureErr := captureSessionProcessTrees(t.cmdExec, t.sanitizedName, "", false)
+			leaked := captured.Procs
+			// Protection is decided from the SAME snapshot the capture used —
+			// even a partial one is better than a second, later table: a pane
+			// process dying on the cleanup kill reparents a reaper the pane
+			// spawned, and protection decided afterwards is decided from the
+			// wrong tree (Codex on #7433, #7435 item 3).
+			protected := reapProtectedSet(captured.Snapshot, leaked, nil)
+			if errors.Is(captureErr, errDeadPaneOwnershipAmbiguous) {
+				// A dead pane's live pid is undecidable (#7988): kill-session
+				// must not run while its ownership is undecided — the row it
+				// comes from is the evidence every retry re-decides. The tmux
+				// session is left standing; the create is not: the refusal
+				// rides inside the start error, which still wraps
+				// ErrSessionNotStarted, so the caller drops the create and
+				// removes the worktree (backend_local.go). That is correct
+				// only because a session found on this path cannot be THIS
+				// start's — a failed PtyFactory.Start means the new-session
+				// command never ran, so whatever answers the name is not
+				// this attempt's pane.
+				err = fmt.Errorf("%w (a dead pane's live pid is undecidable, so the session was left for the retry: %w)", err, captureErr)
+			} else {
+				// Bound the cleanup kill-session (#2028): on bare exec.Command it could
+				// hang forever on a wedged tmux server, and Start is on the daemon's
+				// create/launch path, so an unbounded stall here wedges that handler. Route
+				// it through the same bounded runner as the rest of the package's tmux
+				// commands (#1917) — a tripped deadline degrades to a best-effort cleanup
+				// failure, the same as any other kill-session error below.
+				ctx, cancel := tmuxTimeoutContext()
+				cleanupErr := t.runTmuxBounded(ctx, "kill-session", "-t", ExactTarget(t.sanitizedName))
+				cancel()
+				if cleanupErr != nil {
+					err = fmt.Errorf("%w (cleanup error: %w)", err, cleanupErr)
+				} else if len(leaked) > 0 {
+					// Start failed and we are tearing the partial session down ourselves;
+					// its processes are going with it by design, not escaping (#2765).
+					go reapSessionProcesses(reapOnRequest, t.sanitizedName, leaked, reapGraceWait, reapTermWait, protected, nil)
+				}
 			}
 		}
 		return fmt.Errorf("%w: error starting tmux session: %w", ErrSessionNotStarted, err)
@@ -342,40 +420,52 @@ func (t *TmuxSession) start(workDir string) error {
 			commandDone = nil
 			if commandErr != nil {
 				_ = ptmx.Close()
-				var launchErr error
-				if systemdScoped {
-					launchErr = fmt.Errorf("error starting tmux session: systemd-run --user --scope failed to create session %q: %w", t.sanitizedName, commandErr)
-				} else {
-					launchErr = fmt.Errorf("error starting tmux session: tmux new-session for %q failed: %w", t.sanitizedName, commandErr)
-				}
-
-				// tmux's own resource failure mode the exit status cannot
-				// carry: the server dying on its socket/state filesystem
-				// (ENOSPC creating the socket or the tmux-<uid> dir) reports
-				// only as "can't create socket"/"no space" text in the
-				// child's output — invisible to errors.Is by design, and the
-				// lost-restore classifier never reads message text. Probe
-				// that filesystem from THIS process so a real resource verdict
-				// rides the chain instead of the launch failure charging the
-				// structural retry budget (#5295 review).
-				socketDir, statErr := tmuxSocketFilesystemDir()
-				if probeErr := socketFSProbe(socketDir); probeErr != nil {
-					launchErr = errors.Join(launchErr,
-						fmt.Errorf("write probe of tmux socket filesystem %s also failed: %w", socketDir, probeErr))
-				}
-				if statErr != nil {
-					launchErr = errors.Join(launchErr,
-						fmt.Errorf("could not inspect tmux socket filesystem %s: %w", socketDir, statErr))
-				}
-
 				// The launch process began. Its exit status, even paired with later
 				// name absence, cannot prove a pane never ran and is not still flushing
 				// after tmux removed its session. Keep every answered post-spawn failure
 				// outside ErrSessionNotStarted so LocalBackend preserves the worktree.
-				return launchErr
+				return t.classifyLaunchError(commandErr, systemdScoped)
 			}
 		case <-timeout:
+			// Snapshot commandDone BEFORE closing the PTY. ptmx.Close()
+			// hangs up the launch client's controlling terminal, which can
+			// cause cmd.Wait() to publish a shutdown-induced nonzero exit;
+			// if that wait goroutine wins the race with a receive AFTER the
+			// close, the code would treat the shutdown-induced status as the
+			// original launch failure and return before
+			// CloseAndWaitForPaneExit — potentially leaving a late-created
+			// session or pane running while reporting a misleading launch
+			// error. Draining before the close means only an exit that was
+			// ALREADY pending at the deadline (a genuine launch failure)
+			// takes this early-return path; a close-induced exit falls
+			// through to the readiness-timeout path below, which
+			// CloseAndWaitForPaneExit reconciles.
+			//
+			// The deadline and the launch-exit channel can both be ready at
+			// the same select (Go chooses pseudo-randomly among ready cases),
+			// and the exit can also land after the deadline fires. A pending
+			// nonzero launch exit is the actionable cause — the same facts
+			// as the commandErr case above — so drain it non-blockingly and
+			// classify it the same way before falling back to the
+			// readiness-timeout path. Without this drain the exit is
+			// silently discarded (the deadline is already past, so no later
+			// iteration can read it), the operator is told a misleading
+			// "machine too busy / program exited instantly" readiness
+			// timeout, and LocalBackend deletes the fresh worktree on what
+			// is purely goroutine scheduling — the deletion flip the
+			// commandErr case's invariant exists to prevent. The drain also
+			// preserves the socketFSProbe errno evidence the timeout arm
+			// alone skips, so a real resource verdict still rides the chain
+			// for the lost-restore environmental classifier (#5295 review).
+			var lateCommandErr error
+			select {
+			case lateCommandErr = <-commandDone:
+			default:
+			}
 			ptmx.Close()
+			if lateCommandErr != nil {
+				return t.classifyLaunchError(lateCommandErr, systemdScoped)
+			}
 			// Two things look identical from here: tmux never showed us the
 			// session inside the deadline (a loaded machine delays the server
 			// fork, #4606), or the pane program exited instantly (bad path,
@@ -426,6 +516,16 @@ func (t *TmuxSession) start(workDir string) error {
 	}
 	ptmx.Close()
 
+	// The server this session was created on, read once while tmux still
+	// answers for it. If the attach below finds the session gone, comparing
+	// this pid with whichever server answers then is what tells a pane that
+	// died from a server that died or was replaced (#6581). Diagnostic only:
+	// an unanswered read leaves it empty and changes nothing else.
+	var createdOnServer string
+	if gen, _ := t.confirmedGeneration(); gen != nil {
+		createdOnServer = gen.serverPID
+	}
+
 	// Set history limit to enable scrollback (default is 2000, we'll use 10000 for
 	// more history). Bounded like every other tmux command in this package (#1917/
 	// #2028): these run on the daemon's create path, so a wedged server must not
@@ -465,6 +565,12 @@ func (t *TmuxSession) start(workDir string) error {
 		// claim against a merely-slow server. This only picks the error wording;
 		// no destructive action is gated on it (#1962).
 		vanished := !t.ExistsOrUnknown()
+		// Which server answers now, read BEFORE Close: the report names the
+		// server's state at the vanish, not after af's own teardown ran.
+		var fate serverFateReport
+		if vanished {
+			fate = t.serverFateSince(createdOnServer)
+		}
 		// Preserve the teardown's unknown classification for callers even though
 		// Launch now independently fails closed on every post-spawn Start error.
 		state, cleanupErr := t.Close()
@@ -475,7 +581,7 @@ func (t *TmuxSession) start(workDir string) error {
 			err = fmt.Errorf("%w: %w", err, ErrTmuxTimeout)
 		}
 		if vanished {
-			return fmt.Errorf("tmux session %s vanished before attach; the pane program likely exited immediately after launch — check that it runs and accepts its flags (program: %q): %w", t.sanitizedName, t.programCmd(), err)
+			return t.vanishedBeforeAttachError(fate, err)
 		}
 		return fmt.Errorf("error restoring tmux session: %w", err)
 	}
@@ -570,6 +676,11 @@ func (t *TmuxSession) restoreWithResult(workDir string, confirmedFresh bool) (Re
 		// Program AND declaration together: the resume flags are af-authored, so a
 		// stale declaration would refuse an account-scoped restore (#3083 review).
 		t.rewriteProgramCmdByAf(t.resumeRewrite())
+		if step := t.takeBeforeRespawn(); step != nil {
+			if err := step(); err != nil {
+				return RestoreReattached, err
+			}
+		}
 		if err := t.Start(workDir); err != nil {
 			return RestoreReattached, err
 		}
@@ -663,8 +774,34 @@ type reattachOptions struct {
 // ReattachOnly and ReattachInert.
 func (t *TmuxSession) reattach(opts reattachOptions) error {
 	answered, confirmedFresh := opts.answered, opts.confirmedFresh
+	// Clear ClosedConclusively only when this rebind has positive evidence the
+	// session is LIVE: reattaching in front of a pane that genuinely exists
+	// invalidates any earlier absence proof (the justification written into
+	// restoreWithResult's live-session branch). An UNANSWERED rebind —
+	// ReattachOnly(dir, false) from restoreProcessTab's wedge path, or
+	// ReattachInert under a wedged has-session — establishes no liveness, so a
+	// latched ClosedConclusively from a prior conclusive close is still the best
+	// evidence the next swap's stop pass has. Clearing it here would make a
+	// conclusively-dead process tab read as "vanished unobserved" and refuse the
+	// entire swap with ErrAccountSwapAgentTeardownBlind. The flag's sole consumer
+	// (stopForAccountSwap) already re-proves absence through
+	// ClosedConclusivelyAndStillAbsent, so keeping the latch on an unanswered
+	// rebind is safe: a stale latch fails closed and runs the real close. This
+	// mirrors the monitor's generation carry: a wedged probe is no evidence the
+	// request resolved, so the generation — like the proof — is preserved.
+	//
+	// ProvenNoPane is cleared UNCONDITIONALLY. Unlike ClosedConclusively, its bare
+	// getter is consumed without a fresh absence probe in
+	// closeTabForDestructiveTeardown (teardown.go) and stopForAccountSwap
+	// (account_swap.go); a stale bit carried through an unanswered rebind would
+	// skip stopping a live pane whose name was recreated after a pre-spawn
+	// failure and let destructive teardown delete the worktree under it. The
+	// unanswered rebind is no evidence the pre-spawn absence still holds, so the
+	// bit must go.
 	t.setProvenNoPane(false)
-	t.setClosedConclusively(false)
+	if answered || confirmedFresh {
+		t.setClosedConclusively(false)
+	}
 	monitor := newStatusMonitor()
 	if opts.baseline {
 		monitor = newReattachStatusMonitor()
@@ -708,6 +845,30 @@ func (t *TmuxSession) reattach(opts reattachOptions) error {
 			return fmt.Errorf("%w: %w", ErrAccountEnvironmentRefresh, err)
 		}
 	}
+	// A session created before the window-size pin existed still answers
+	// `latest`: a user's own `tmux attach` would resize its window — the one
+	// reflow path no af call can mark (#7434). Re-pin it here, once per live
+	// rebind, on the exact-name window target this monitor owns (never a
+	// session found by listing): window-size is a WINDOW option, so -w and
+	// =name: are what land it — a session-scoped -t =name sets nothing while
+	// -q swallows the miss (#7437 review). Best-effort and quiet: a wedged
+	// server is the only failure mode and the monitor still binds below, and
+	// -q makes the write a no-op on tmux < 2.9 where the option does not
+	// exist. Skipped for confirmedFresh — Start's new-session queue already
+	// wrote it in the same call — for an unanswered probe, where a second
+	// command would pay the same deadline for the same non-answer, and for
+	// panes that keep tmux's attach-sizes behaviour (SkipWindowSizePin:
+	// account login panes, the config agent).
+	t.programMu.RLock()
+	skipWindowSizePin := t.skipWindowSizePin
+	t.programMu.RUnlock()
+	if answered && !confirmedFresh && !skipWindowSizePin {
+		ctx, cancel := tmuxTimeoutContext()
+		if err := t.runTmuxBounded(ctx, "set-option", "-w", "-q", "-t", ExactTarget(t.sanitizedName), "window-size", "manual"); err != nil {
+			log.WarningLog.Printf("could not pin window-size manual on %s: %v", t.sanitizedName, err)
+		}
+		cancel()
+	}
 	// Teardown attribution follows the GENERATION, not the monitor slot: a
 	// resolved id matching the outgoing monitor's generation shares its mark
 	// (retiring a settled one — the session just answered live), a resolved
@@ -725,7 +886,62 @@ func (t *TmuxSession) reattach(opts reattachOptions) error {
 		answered:   answered || confirmedFresh,
 		startedAt:  resolvedAt,
 	})
+	// Anchor coverage (#7435 R6): a reattached session whose pane-root
+	// identity was never recorded — a restored shell/process tab carrying no
+	// persisted pair — stamps its resolved root here so a later vanish still
+	// has membership evidence to judge its escapees against. Once stamped the
+	// launch/verify paths own the refresh; a nil stamp is the only case that
+	// pays the bounded pane query on this path. The query runs only when tmux
+	// just answered — an unanswered rebind must not spend another probe on a
+	// server that already failed to reply (the rebinding-only contract).
+	if (answered || confirmedFresh) && t.paneRootEvidence.Load() == nil {
+		if _, rootErr := t.PaneRootProcess(); rootErr != nil {
+			log.InfoLog.Printf("tmux session %s: could not record pane-root identity on reattach: %v", t.sanitizedName, rootErr)
+		}
+	}
 	return nil
+}
+
+// classifyLaunchError is the single classification of an answered nonzero
+// launch exit shared by the readiness poll's commandDone and timeout arms. It
+// wraps the exit as the actionable launch cause, joins the
+// tmuxSocketFilesystemDir/socketFSProbe errno verdict so a real resource verdict
+// rides the chain for the lost-restore environmental classifier (#5295
+// review), and returns OUTSIDE ErrSessionNotStarted so LocalBackend preserves
+// the worktree — the invariant from #2207/#2211 that an answered post-spawn
+// failure, even paired with later name absence, cannot prove a pane never ran
+// and is not still flushing after tmux removed its session.
+//
+// Both select arms reach it so the strict both-ready race (the deadline and the
+// exit simultaneously ready, or the exit landing just after the deadline) is
+// resolved deterministically in favor of the actionable cause rather than
+// nondeterministically flipping between "worktree preserved" and "worktree
+// deleted" on goroutine scheduling.
+func (t *TmuxSession) classifyLaunchError(commandErr error, systemdScoped bool) error {
+	var launchErr error
+	if systemdScoped {
+		launchErr = fmt.Errorf("error starting tmux session: systemd-run --user --scope failed to create session %q: %w", t.sanitizedName, commandErr)
+	} else {
+		launchErr = fmt.Errorf("error starting tmux session: tmux new-session for %q failed: %w", t.sanitizedName, commandErr)
+	}
+	// tmux's own resource failure mode the exit status cannot carry: the
+	// server dying on its socket/state filesystem (ENOSPC creating the
+	// socket or the tmux-<uid> dir) reports only as "can't create
+	// socket"/"no space" text in the child's output — invisible to errors.Is
+	// by design, and the lost-restore classifier never reads message text.
+	// Probe that filesystem from THIS process so a real resource verdict
+	// rides the chain instead of the launch failure charging the structural
+	// retry budget (#5295 review).
+	socketDir, statErr := tmuxSocketFilesystemDir()
+	if probeErr := socketFSProbe(socketDir); probeErr != nil {
+		launchErr = errors.Join(launchErr,
+			fmt.Errorf("write probe of tmux socket filesystem %s also failed: %w", socketDir, probeErr))
+	}
+	if statErr != nil {
+		launchErr = errors.Join(launchErr,
+			fmt.Errorf("could not inspect tmux socket filesystem %s: %w", socketDir, statErr))
+	}
+	return launchErr
 }
 
 // sessionReadyDeadline bounds how long Start waits for tmux to report a freshly

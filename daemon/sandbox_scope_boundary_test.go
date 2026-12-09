@@ -56,7 +56,7 @@ func (f *scopeFixture) useScheduler() {
 // addStoreTask writes a task straight to the store and returns it as stored.
 func addStoreTask(t *testing.T, tk task.Task) task.Task {
 	t.Helper()
-	created, err := task.AddTaskChecked(tk, task.ActorCLI, nil)
+	created, err := task.AddTaskChecked(tk, task.ActorCLI, nil, "")
 	require.NoError(t, err)
 	return created
 }
@@ -171,7 +171,7 @@ func TestSandboxResponsesWithholdWhatAProjectionJustNoted(t *testing.T) {
 	require.NoError(t, err)
 	_ = inst.ToInstanceData() // the projection a create response is built from
 
-	handler := scrubbedSandboxResponses(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := ScrubbedSandboxResponses(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"data":{"tasks":[{"id":"t1","last_run_status":"errored: ` + fresh + `","prompt":"` + fresh + `"}]},"error":null}`))
 	}))
 	rec := httptest.NewRecorder()

@@ -118,11 +118,17 @@ type TaskPane struct {
 	formScroll int
 
 	// Create mode
-	creating         bool
-	createPath       string
-	pendingCreate    bool
-	pendingTrigger   bool
-	pendingTriggerID string
+	creating   bool
+	createPath string
+	// createDefaultPath is the daemon-host project root the app layer seeds so a
+	// remote create form is prefilled with a path on the DAEMON'S host rather
+	// than the local cwd (ui/task_path_target.go). Set from m.repoRoot — which
+	// in remote mode comes from the daemon's registry, never from a local git
+	// probe — on startup and project switch, and cleared on a rescope.
+	createDefaultPath string
+	pendingCreate     bool
+	pendingTrigger    bool
+	pendingTriggerID  string
 
 	width, height int
 	dirty         bool
@@ -290,13 +296,26 @@ func (s *TaskPane) initForm(tsk *task.Task, defaultPath string) {
 }
 
 // EnterCreateMode initializes empty edit fields for creating a new task. An
-// empty defaultPath (e.g. the in-pane "n" handler before any explicit create
-// entry set s.createPath) falls back to the current working directory so the
-// path field is prefilled with a sensible, usually-valid value rather than an
-// empty string the #924 path validation would immediately reject.
+// empty defaultPath (e.g. the in-pane "n" handler on a fresh pane, or after a
+// project switch dropped the remembered path) is seeded so the prefill never
+// names a checkout on the wrong host.
+//
+// Remotely (--daemon-url / W9.7) every project path names a checkout on the
+// DAEMON'S host, so this machine's cwd is the wrong machine's path and must
+// not be the prefill: the default comes from s.createDefaultPath (the active
+// project's repo root, set by the app from m.repoRoot, itself sourced from
+// the daemon's registry). An empty seed leaves the field empty for the user
+// to type a daemon-side checkout explicitly rather than silently binding the
+// task to a directory that does not exist on the daemon, or — when the same
+// path exists on both hosts — to a different directory there.
+//
+// Locally the #924 rationale stands: the cwd is a usually-valid prefill the
+// save-time path validation would otherwise reject as empty.
 func (s *TaskPane) EnterCreateMode(defaultPath string) {
 	if defaultPath == "" {
-		if cwd, err := os.Getwd(); err == nil {
+		if isRemoteTaskTarget() {
+			defaultPath = s.createDefaultPath
+		} else if cwd, err := os.Getwd(); err == nil {
 			defaultPath = cwd
 		}
 	}
@@ -752,6 +771,16 @@ func watchTaskStatus(tsk task.Task) string {
 	return "watching"
 }
 
+// taskEnabledGlyph is a task's enabled state as the list row shows it. The
+// edit form's x toggle hint carries the same glyph (#7135), so the two read
+// alike.
+func taskEnabledGlyph(enabled bool) string {
+	if enabled {
+		return "[✓]"
+	}
+	return "[✗]"
+}
+
 // taskTriggerSummary is the one-line trigger column for a list row: the cron
 // expression, or the watch command with its supervision status.
 func taskTriggerSummary(tsk task.Task) string {
@@ -773,11 +802,20 @@ func taskDeliverySummary(tsk task.Task) string {
 }
 
 func (s *TaskPane) renderListMode() string {
+	out, _ := s.renderListModeRows()
+	return out
+}
+
+// renderListModeRows draws the task list and reports, for each line it draws,
+// the index of the task shown there or -1 — header and detail lines alike, from
+// the one pass and the one window, so a click zone always names the task the
+// frame drew on that line (#7175).
+func (s *TaskPane) renderListModeRows() (string, []int) {
 	if s.unavailable != "" {
-		return s.renderListRecovery("Cannot load tasks", "The last loaded tasks are retained. "+s.unavailable, "Check the task file.", true)
+		return s.renderListRecovery("Cannot load tasks", "The last loaded tasks are retained. "+s.unavailable, "Check the task file.", true), nil
 	}
 	if len(s.tasks) == 0 {
-		return s.renderListRecovery("No tasks", "", "Press n to create one.", false)
+		return s.renderListRecovery("No tasks", "", "Press n to create one.", false), nil
 	}
 	t := CurrentTheme()
 	tStyle := DialogTitleStyle()
@@ -798,14 +836,15 @@ func (s *TaskPane) renderListMode() string {
 	}
 
 	selectedStart, selectedEnd := 2, 2
+	var sourceRows []int
 	for i, tsk := range s.tasks {
+		rowStart := strings.Count(b.String(), "\n")
 		if i == s.selectedIdx {
-			selectedStart = strings.Count(b.String(), "\n")
+			selectedStart = rowStart
 		}
-		status := "[✓]"
+		status := taskEnabledGlyph(tsk.Enabled)
 		style := enabledStyle
 		if !tsk.Enabled {
-			status = "[✗]"
 			style = disabledStyle
 		}
 
@@ -869,6 +908,10 @@ func (s *TaskPane) renderListMode() string {
 			b.WriteString(detailStyle.Render(fitLine(detail, s.width)))
 			b.WriteString("\n")
 		}
+		// The task's own lines — header and details, not the blank separator.
+		for line := rowStart; line < strings.Count(b.String(), "\n"); line++ {
+			sourceRows = tagLine(sourceRows, line, i)
+		}
 		b.WriteString("\n")
 		if isSelected {
 			selectedEnd = strings.Count(b.String(), "\n")
@@ -903,7 +946,9 @@ func (s *TaskPane) renderListMode() string {
 
 	b.WriteString(ActionHint(fitLine(s.listModeHint(), s.width)))
 
-	return fitTaskList(b.String(), s.width, s.height, pinnedFooter, selectedStart, selectedEnd)
+	text := b.String()
+	plan := fitTaskListPlan(text, s.height, pinnedFooter, selectedStart, selectedEnd)
+	return renderFitPlan(strings.Split(text, "\n"), plan, s.width), planRows(plan, sourceRows)
 }
 
 // promptSnippet collapses a prompt to a single line truncated to maxWidth,

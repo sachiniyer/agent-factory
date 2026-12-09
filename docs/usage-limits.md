@@ -204,6 +204,266 @@ their command; a terminal profile inside the editor is yours, and it lives in
 the editor's own settings, which the editor can rewrite. If you pin sessions to
 accounts, keep agent credential variables out of your shell startup files.
 
+For a process or shell sibling tab's command, `af` checks the **visible command
+line** for an override of the account's identity or shell-startup variables — a
+direct assignment, one nested behind a wrapper `af` models (`env`, `exec`,
+`nohup`, `nice`, `timeout`, `setsid`, `stdbuf`, `ionice`, `taskset`, `xargs`,
+`command`, `builtin`), or one nested behind a listed argv-passthrough wrapper
+(`strace`, `ltrace`, `perf`, `valgrind`, `gdb`, `chrt`, `numactl`, `unshare`,
+`prlimit`) that runs a child and forwards argv. A listed passthrough wrapper is
+refused whatever its tail contains, since a PATH-shadowed copy can replace the
+account environment in ways a static command-line scan cannot enumerate. The
+check covers the visible command line and the modeled wrappers; a user's own
+wrapper script (a `program_overrides` target `af` does not model) has internals
+the command line cannot see, so what it does with the account environment is
+outside what `af` can verify.
+
+Launcher grammars get a deliberately conservative lexical check rather
+than the passthrough rule, because they inject environment into their child
+and refusing them outright would block ordinary use — `sudo`, `docker`
+(including `docker compose` and the standalone `docker-compose` binary, plus
+the CLI-compatible `podman` and `nerdctl`), `systemd-run` (including its
+`run0` argv[0] alias), `bwrap`, `su` and `script`. The rule is keyed by the
+grammar, so every name it ships under gets the same check. For these launchers
+`af` over-refuses rather than under-refuses: every argument word of the
+launcher's command line is scanned, and the command is refused whenever any
+word could assign or name a protected variable — after stripping leading
+dashes and any `-e`/`-E`/`--env`/`--setenv` prefix or `=` joiner, a word that
+contains `<PROTECTED>=` or names a protected variable at an identifier
+boundary refuses the command. The boundary means `ENV` embedded after `_`
+does not match, so `docker run -e NODE_ENV=production app` and `sudo
+RAILS_ENV=production …` run — while `-eENV=`, `-ECODEX_HOME=` and
+`PassEnvironment=CODEX_HOME` still refuse. The rule covers every injection
+spelling the launchers accept (`sudo CODEX_HOME=/other codex`, `docker run -e
+CODEX_HOME=/other busybox codex`, `systemd-run --setenv CODEX_HOME=/other
+codex`, `podman run -e CODEX_HOME=/other img codex`, `bwrap --setenv
+CODEX_HOME /other codex`, `su -c 'CODEX_HOME=/other codex'`, `script -qc 'env
+CODEX_HOME=/other codex' /dev/null`, and the `Environment=`/`UnsetEnvironment=`/
+`PassEnvironment=` forms of `systemd-run -p`, getopt abbreviations like
+`--prop=` included) without modelling each launcher's option grammar. Commands
+whose arguments never mention a protected name run as before — `docker compose
+up`, `docker-compose up`, `docker build .`, `docker run --rm alpine echo hi`,
+`sudo apt-get install -y jq`, `systemd-run --user --scope make`, `run0 --user
+--scope make`. The trade-off is deliberate: a harmless mention in a
+non-assigning position, such as `docker run alpine echo CODEX_HOME=x`, is
+refused too, because no parse of the visible command line can prove the word
+will not reach the child's environment.
+
+- **Quoted and escaped spellings are judged on both readings** — each
+  operand mark (an assignment, `-e`/`--env`, `-u`/`--unset`, `--setenv`,
+  `-E`, an env-file/arg-file name, `--clearenv`, the reset reach's agent
+  name) is computed on the word's exact spelling AND on an escape- and
+  quote-normalized spelling — backslash runs, line continuations and
+  quote characters removed in one flat pass — never on the normalized
+  one alone. `env 'CODEX\_HOME=/o' prog`, `sudo 'co\dex'` and
+  `bwrap "--clea'renv" codex` refuse the way their unquoted twins
+  already did. The normalized reading only adds refusals: every positive
+  decision (dispatch identity, the command word, credential and grant
+  classification) stays on the exact spelling, and a word holding no
+  quote or backslash costs what it always cost. Because the mark lives
+  in the shared protected-name predicate, the union also reaches the
+  any-command `--opt=VALUE` check, the builtin writers (`export`,
+  `unset`, `read`, `printf -v`) and `xargs`'s `--process-slot-var`:
+  `git log --grep='"ENV"'`, `export 'CODEX\_HOME=/o'` and
+  `xargs --process-slot-var='CODEX\_HOME' codex` refuse too, each
+  exactly as its unquoted twin already did. One caution on what this is:
+  inside single quotes the shell does NOT decode backslashes — the
+  literal text stays, and the refusal on those rows is a stated
+  over-refusal. The spelling the runtime genuinely decodes is the
+  unquoted escape: `\-E` reaches `strace`'s getopt as `-E`, so the
+  option-word check there reads the exact OR normalized spelling and
+  never treats a word whose normalized text opens with `-` as the
+  traced command — `strace \-ECODEX_HOME=/o`, `strace \--env
+  CODEX_HOME=/o` and `strace -f \-ECODEX_HOME=/o` refuse while
+  `strace \-o /tmp/log prog` runs.
+
+- **Env files are unverifiable** — inside the launcher arms `af` models,
+  `--env-file`, `docker compose`'s `env_file` and `--env-from-file`
+  spellings, and `systemd-run`'s `EnvironmentFile=` all name a file whose
+  contents the command line cannot prove. They are refused even when the
+  file would be safe: `af` cannot read it to know whether it assigns a
+  protected name. An env-file flag under a command `af` does not model is
+  not refused on this basis — it is just another argument word there.
+- **Any dynamic word refuses** — a `$VAR`, `${VAR}`, `$(…)`, backtick,
+  arithmetic or glob expansion anywhere in the launcher's command line could
+  produce a protected assignment or an env spelling the visible command line
+  cannot show, so the command is unverifiable and refused wherever the word
+  sits (`sudo "$CMD" -i codex`, `docker run $IMG`, `docker run -e "$V"`).
+  Ordinary dynamic uses pay the same price: `docker run -v "$PWD:/app"` and
+  `sudo -u "$USER" id` are refused although their expansions would stay
+  benign. A word-leading `~` is the one exception: it expands only to a home
+  path, so `docker run -v ~/.npm:/root/.npm` reads as ordinary data.
+- **systemd-run words are judged as systemd decodes them** — systemd
+  unquotes and C-unescapes property values, so a `systemd-run`/`run0`
+  argument still carrying a `"`, `'` or `\` after the shell's own quote
+  removal is refused on sight: `-p 'Environment=CODEX""_HOME=/o'` and
+  `-p 'Environment=CODEX\x5fHOME=/o'` both land `CODEX_HOME` in the unit's
+  environment even though the raw text hides it.
+- **The launchers' own environment sources are gated too** — `systemctl`'s
+  `set-environment`/`import-environment`/`unset-environment` subcommands and
+  `dbus-update-activation-environment` write a name into the service
+  manager's (or dbus activation) environment, which a later `systemd-run
+  --user` unit or activated program inherits in another tab. The write is
+  the effect itself, so a protected name in one of these command lines
+  refuses with no command word needed — `systemctl --user set-environment
+  CODEX_HOME=/o` and `dbus-update-activation-environment CODEX_HOME=/o`
+  refuse, while `systemctl --user set-environment PORT=3000` and
+  `systemctl --user status sshd` run. The rule is deliberately lexical —
+  no option grammar: systemctl's option space is wide enough that every
+  grammar spelling was bypassed (operand before the writer, operand
+  after it, the writer itself swallowed as an operand, a writer after
+  `--`, a dynamic subcommand). So ANY non-literal word refuses, ANY
+  literal word naming a protected variable at an identifier boundary
+  refuses, and the LAST `set-environment`/`import-environment`/
+  `unset-environment` literal — the real subcommand — must be followed
+  by a non-empty run of plain env names: `systemctl --user
+  import-environment` and `systemctl --property set-environment
+  import-environment` (the operand spelled the first writer word; the
+  real import has no names) bulk-import the caller's whole environment
+  into the shared manager, so they refuse, while `systemctl --user
+  import-environment FOO` runs. `dbus-update-activation-environment` is
+  the writer itself, so every argv word must be a literal env name or a
+  known no-operand flag — `--all` bulk-imports everything and refuses,
+  while `dbus-update-activation-environment --systemd DISPLAY
+  WAYLAND_DISPLAY` (the standard session form) and
+  `dbus-update-activation-environment --verbose DISPLAY` run.
+- **Environment-resetting launchers refuse only when they deliver THIS
+  account's agent as the program** — a launcher that drops the pane's
+  environment would unpick the account's pins silently, so when the reset
+  environment's tail carries the account's own agent name in a word that
+  can be the PROGRAM, the command refuses. "Program" means the tail's
+  command word — the first literal that is not a provable option or
+  option operand — or the decoded command word of a `-c` payload:
+  `sudo codex`, `sudo /usr/bin/codex`, `sudo ./codex`, `sudo -u root
+  codex`, `systemd-run --user --pty codex`, `run0 codex`, `su -l -c
+  'codex'` and `bwrap --clearenv codex` all refuse (`codex` must be the
+  word's FINAL path component). `sudo codex` was admitted before this
+  change — the behavior change is intentional. A word that merely
+  mentions the agent's name outside program position is not reach:
+  `sudo npm i -g @openai/codex`, `sudo chown -R me ~/.codex`, `sudo cat
+  /etc/codex/config.toml`, `sudo systemctl restart codex-proxy`,
+  `systemd-run --user --pty --working-directory=/home/me/src/claude-squad
+  make` and `su - postgres -c 'psql codex'` all run — package names,
+  config paths, service names and tool operands are not the program, and
+  ANOTHER agent's name is not reach for this account (`sudo claude`
+  under a codex account runs). Non-agent uses stay admitted (`sudo -u
+  postgres psql`, `systemd-run --user --pty make`, `run0 -p
+  Description=x make`), as do the non-resetting forms (`sudo -E codex`,
+  `systemd-run --scope codex`, `su -c 'codex' work`, `bwrap codex`) and
+  containers, whose environment is image-defined rather than a reset of
+  the pane's (`docker run busybox codex`). When the option walk can't
+  prove which word is the command, every later literal is a candidate
+  program word — the same dark-region cut, applied at program positions
+  only — and a nested `su`/`runuser`/`script` payload inherits the reset
+  (`sudo su -c 'codex' root` refuses). A preservation flag counts only
+  as the launcher's own option —
+  before its command word, before `--`, and not consumed as another
+  option's operand — so `sudo -p -E codex` and `systemd-run codex
+  --scope` still reset and refuse, while `sudo -p PROMPT -E codex`
+  preserves and admits. `sudo make -E codex` runs: `make` is the
+  program, so `-E` and `codex` are its operands — a `-E` inside a make
+  recipe is a hidden-input channel, out of the gate's scope. Option parsing is trusted only
+  where it is provable: a clustered operand (`sudo -uroot`), a
+  getopt_long abbreviation (`--us` for `--user`, `--pro` for `--prompt`)
+  or any unknown option can consume a following flag as its operand, so
+  the first unrecognized option word ends the trusted region and the
+  launcher reads as resetting — `sudo -uroot -E codex` and `sudo --pro -E
+  codex` refuse even though real sudo parses `-E`/`--prompt`'s operand
+  differently. Known no-operand flags (`sudo -n -E codex`) and
+  `=`-joined operands (`sudo --user=root -E codex`, `systemd-run
+  --setenv=FOO=1 --scope codex`) are provable, so they still admit. And
+  su follows util-linux's actual precedence: its login form wins over
+  `-p`/`--preserve-environment`, so `su -lp -c 'codex' work` and `su -l
+  -p -c 'codex' work` refuse.
+- **Command-string runners decode their `-c` payloads** — the
+  `-c`/`--command`/`--session-command` operand of `su`, `runuser` and
+  `script` is a script the child shell decodes, so every spelling
+  getopt accepts — separate word, `=`-joined, clustered `-lc`, attached
+  `-cx`, unambiguous abbreviations like `--comm` — is re-judged as a
+  command line. `co""dex` lands as `codex`, so
+  `script -q -c 'export CODEX_""HOME=/other; codex' /dev/null` and
+  `su -l --session-command 'co""dex' root` refuse, while
+  `script -q /dev/null`, `script -c 'make' /tmp/build.log` and
+  `su -c 'co""dex' work` (no login flag — the caller's environment
+  survives) run. `--` does not bound the payload scan — it can be an
+  option's operand (`script -O --` names the logfile `--`), and a real
+  terminator's tail is handed to a shell that decodes `-c` itself — so
+  `script -q -O -- -c 'export CODEX_""HOME=/other; codex'` and `su --
+  work -c 'env CODEX_""HOME=/o x'` refuse while `script -- typescript`
+  and `su -- work` run. Nor does an operand slot: when it is uncertain
+  which `-c` word is the command string — a `-c` can itself be an
+  option's operand — EVERY candidate payload is judged, so
+  `su -c -c 'env CODEX_HOME=/o x' work` refuses. A runner nested
+  inside a resetting launcher's tail carries the reset into its
+  decoded payload — `sudo su -c 'co""dex' root` and
+  `sudo script -q -c 'co""dex' /dev/null` refuse because the child
+  lands `codex` under env_reset, while `sudo -E su -c 'co""dex' root`
+  (the pins are preserved) and `sudo su -c 'make' root` run.
+- **`sh -c`/`bash -c` payloads get the same treatment** — a shell's
+  command string is not hidden input: it is a command line the gate
+  can read, so `sh`, `dash`, `ash`, `bash`, `ksh` and `mksh` decode
+  every `-c` spelling (`-c x`, clustered `-exc`, `-euo pipefail -c`)
+  and re-judge it with every check the gate applies to a command line —
+  `bash -c 'make'`, `sh -c "npm test"` and `sh -c 'make' arg0 arg1` run,
+  `sh -c 'unset CODEX_HOME; codex'` refuses the way the bare line does,
+  `sh -c 'xargs -a secrets'` refuses for the same hidden input, `sh -c
+  '/bin/sh -i < ./script'` and `sh -c '/bin/sh -i' < ./script` refuse
+  for the same shell-fed-stdin, and the reset check reaches a decoded
+  agent there too (`sudo sh -c 'codex'` refuses, `sudo -E sh -c
+  'codex'` runs). EVERY word that can be the executed shell is decoded
+  this way — a `su`/`runuser`/`script`/`env` word in front does not
+  hide a later shell's `-c` behind that runner's own option grammar
+  (`env -u su sh -ce 'unset CODEX_HOME; codex'` refuses). Refusal stays for what the
+  gate cannot decode: a dynamic or unparseable payload (`sh -c "$x"`),
+  a missing operand (`sh -c`), a script-file form (`sh script.sh`),
+  an interactive/stdin spelling (`sh -i`, `sh -s`), an option letter it
+  cannot model or one that changes what an assignment word does (`-k`,
+  any `--long` option, `-O`), `-o` naming anything outside an
+  allowlist of `set -o` names known not to change where commands come
+  from or how assignments behave (`errexit`, `nounset`, `pipefail`,
+  `xtrace`, `noglob`, `noclobber` and similar are fine; `keyword`, the
+  `vi`/`emacs` input modes, `posix` and any other name refuse) — and
+  bash reads the `-o` name from the NEXT argv word, so `-o vi`, `-oe
+  keyword` and `-c -ox keyword` all refuse — and shells
+  whose `-c` still reads a startup file (`zsh`, `csh`, `tcsh`, `fish`
+  read zshenv/.cshrc/config.fish even for `-c`, and ksh's `-E` reads
+  ENV/kshrc the same way — bash's BASH_ENV and ksh's ENV name a file
+  only through the environment, which is the
+  gate's stated limit; `-l` stays admitted since a non-interactive `-c`
+  login shell has no extra input the gate cannot see). A bare `sh`,
+  `bash` or `zsh` invocation stays
+  refused as before — only the exact `/bin/sh -i` tab form is proven.
+- **Hidden inputs refuse** — a flag that loads arguments or
+  environment from a file or file descriptor puts the real command
+  outside the VISIBLE command line, so `bwrap --args 3`, bwrap's
+  file-style injectors (`--file`/`--bind-data`/`--ro-bind-data`/
+  `--symlink`/`--seccomp`/`--add-seccomp-fd`), `--env-file` spellings
+  and `xargs -a`/`--arg-file` all refuse; `docker build --file
+  Dockerfile` reads a build file, not child argv, and runs. The gate
+  judges the visible command line — content inside script files,
+  sourced files or programs it cannot read is out of scope; its job
+  is the obvious, accidental re-root, and a determined user can
+  always write a script file.
+
+A launcher buried inside another command's argv (`nohup sudo
+CODEX_HOME=/other codex`, `docker build env CODEX_HOME=/other codex`) is
+judged the same way the bare command is: the ordinary mutation scan runs over
+the launcher's whole tail, so a buried `env`, `nohup`, or modelled launcher
+still refuses (`prog sudo CODEX_HOME=/other codex`, `prog bwrap --setenv
+CODEX_HOME /o codex`, `prog systemctl --user set-environment CODEX_HOME=/o`).
+A command `af` does not model at all is judged exactly as it always has been —
+the walk that has always scanned its tail for nested `env` invocations,
+unprovable words, option-carried assignments and shell forms, and nothing
+more. A protected NAME, a `NAME=value` token or a builtin-spelled word in
+such a tail is inert data: `prog CODEX_HOME=/o codex`, `echo CODEX_HOME=/x
+a`, `make CODEX_HOME=1 install`, `prog --setenv CODEX_HOME /o codex`,
+`rg CODEX_HOME internal/ session/`, `grep -rn OPENAI_API_KEY src docs`,
+`git log -S CODEX_HOME -- internal`, `gh issue list --search CODEX_HOME`,
+`make ENV=prod test` and `grep PS1 .bashrc .zshrc` all run, exactly as on
+master. Closing that gap — protected-name words inside commands the gate
+does not model — is #7603's job, planned against a common-command corpus
+pinned to master's verdicts.
+
 ### Docker and backend boundaries
 
 Account selection supports local and Docker sessions, and ssh sessions on a host in
@@ -222,8 +482,139 @@ A `default_accounts` entry is applied the same way, and on a target that is not 
 listed host it is not applied (the session runs on the host's own credentials)
 rather than failing the create. An explicit `--account` on an unlisted ssh target,
 or on a sandbox or hook target, is refused with the remedy. Automatic account
-replacement also excludes Docker and every off-box session; see
+replacement is a separate decision from that refused explicit pin: it excludes
+Docker, and on a listed host it covers an ssh session or an af-provisioned
+sandbox workspace with the same in-place failover — see
 [Opt-in auto-resume](#opt-in-auto-resume).
+
+**Environment names the agent's own loader can fill.** Gemini's `.env` loader
+walks up from the workspace and fills only names that are unset — so on an
+account-scoped gemini session, every name a checked-in `.env` could use to
+substitute, relocate, or route the mounted account's credential is claimed by
+af at the agent boundary. The claimed surface is not a prose list — prose
+completeness was falsified twice by reads that live in the libraries gemini
+bundles rather than its own source (#7655, the #7659 review). It is the
+checked artifact in `internal/sessionenv/gemini_bundle_env.go`: every
+environment read measured in `@google/gemini-cli@0.42.0` — the CLI's own
+reads plus `@grpc/grpc-js`, `google-auth-library`, `gcp-metadata`,
+`googleapis-common`, and `@google-cloud/logging` — classified on both
+defended paths or waived with a one-line reason, and pinned by test so a
+read that appears or disappears with a CLI version is a reviewed edit.
+
+The largest class is **keep-if-set** — deployment configuration an operator
+may legitimately forward: the full proxy surface (`grpc_proxy`,
+`no_grpc_proxy`, `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`/`ALL_PROXY` and their
+lowercase twins — a present spelling claims its case twin with the same
+value rather than pinning it), the credential-transport trust roots
+(`GRPC_DEFAULT_SSL_ROOTS_FILE_PATH`, `GRPC_SSL_CIPHER_SUITES`,
+`GOOGLE_API_CERTIFICATE_CONFIG`), the project and quota chains
+(`GCLOUD_PROJECT`/`GOOGLE_CLOUD_PROJECT` and their lowercase twins,
+`GOOGLE_CLOUD_PROJECT_ID`, `GOOGLE_CLOUD_QUOTA_PROJECT`,
+`OTLP_GOOGLE_CLOUD_PROJECT`, `_GEMINI_USER_GCP_PROJECT`), the auth-source,
+credential-config and metadata-endpoint reads (`CLOUD_SHELL`,
+`GEMINI_CLI_USE_COMPUTE_ADC`, `CLOUDSDK_CONFIG`,
+`GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES`, `GCE_METADATA_IP`,
+`GCE_METADATA_HOST`, `GEMINI_TELEMETRY_USE_CLI_AUTH`), the
+bundled detection reads (`DEBUG_AUTH`, `DETECT_GCP_RETRIES`,
+`METADATA_SERVER_DETECTION`), and af's own git-config defense
+(`GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`). A name the operator forwards
+through the global `session_env_passthrough` carries the operator's own
+value — that is the claim af exists to deliver — while a name the operator
+did not forward is installed defined-and-empty, so neither a workspace
+`.env` nor a repo- or image-supplied value can claim it. A forward is a
+real choice, not decoration: forwarding `CLOUD_SHELL` or
+`GEMINI_CLI_USE_COMPUTE_ADC` set true moves Gemini's authentication off the
+selected account onto the host's Compute ADC entirely, and a `GIT_CONFIG_*`
+forward lets the operator — not the repository — supply git config into the
+session. `GOOGLE_CLOUD_LOCATION` is not in this list: it is admitted
+through the conditional cloud-credential group only when the operator
+forwards `GOOGLE_GENAI_USE_VERTEXAI`/`GOOGLE_GENAI_USE_GCA`, exactly as
+before.
+
+Two smaller classes are claimed **unconditionally**, because an ambient
+value on the account-bound path is repo-influenced (the chosen image's ENV,
+`docker.run_args`) and can only compete with the mounted account — never a
+legitimate operator claim:
+
+- **Defined-and-empty pins** — the credential and auth-selector names whose
+  reads fall back safely on empty: `GEMINI_API_KEY`, `GOOGLE_API_KEY`,
+  `GOOGLE_APPLICATION_CREDENTIALS` and its lowercase twin
+  `google_application_credentials` (google-auth-library's second link),
+  `GEMINI_DEFAULT_AUTH_TYPE`, the endpoint and API-version selectors
+  (`GOOGLE_GEMINI_BASE_URL`, `GOOGLE_VERTEX_BASE_URL`,
+  `CODE_ASSIST_API_VERSION`), and the cloud-mode selectors
+  (`GOOGLE_GENAI_USE_VERTEXAI`, `GOOGLE_GENAI_USE_GCA`).
+- **First-party re-asserts** — names read through a nullish `??` that treats
+  defined-empty as a real, broken value: `CODE_ASSIST_ENDPOINT` and
+  `GOOGLE_CLOUD_UNIVERSE_DOMAIN` are installed with their first-party
+  defaults (`https://cloudcode-pa.googleapis.com`, `googleapis.com`). No
+  other name is re-asserted: a re-assert may never replace an
+  operator-forwarded value with a weaker or version-specific one, so
+  `SEATBELT_PROFILE`, `GEMINI_SANDBOX_IMAGE`, and
+  `GRPC_EXPERIMENTAL_ENABLE_OUTLIER_DETECTION` are deliberately unclaimed —
+  they select a process wrapper or transport flag, not a proxy, trust
+  root, credential or project, so a forwarded or `.env` value reaches the
+  agent exactly as it does for any unclassified name.
+
+Where the keep-if-set test is evaluated is where the value lives, and that
+differs per backend:
+
+- **Local** — at the pane boundary, on the environment composed for the pane:
+  names the operator's tmux `update-environment` import delivered keep their
+  imported value, and names absent there are pinned empty.
+- **Docker** — in two places. At `docker run` a forwarded name the daemon
+  environment sets rides bare `-e NAME`, and a forwarded-but-unset loader or
+  indexed-pair name (`GIT_CONFIG_KEY_*`/`GIT_CONFIG_VALUE_*`, which a forwarded
+  count would activate) is emitted `-e NAME=` so an image `ENV` value cannot
+  reach the agent as if it were the claim; then at the agent's own exec filter
+  any loader name that still arrives unforwarded is dropped before scoping and
+  pinned empty — an image `ENV` value for one is repo-influenced, not a claim.
+  Any other forwarded-but-unset name
+  keeps the ordinary contract — no `-e`, so the image's own value stands.
+  `docker.run_args` entries naming a classified name — or the indexed
+  `GIT_CONFIG_KEY_*`/`GIT_CONFIG_VALUE_*` pairs — are refused: forward the
+  pairs through `session_env_passthrough` instead. A `=`-valued entry for
+  any forwarded name is refused too — the agent env filter admits every
+  forwarded name, so the repo's value would override the operator's claim
+  (a bare `-e NAME` is not refused by this check, since it carries only
+  the daemon environment's own value — though a name that is also
+  classified is still refused by the checks above); drop the entry.
+- **SSH and sandbox** — in the remote launch shell, evaluated against the
+  *remote* environment, because that is where a forwarded value lives. A name
+  set remotely — including defined-empty — keeps its remote value; a forwarded
+  name unset remotely is set empty there; an unforwarded name is pinned empty
+  unconditionally. Re-asserted names are installed with their first-party
+  value, not an empty pin — a remote `NAME=` on a `??` read would define the
+  broken value the re-assert exists to avoid.
+
+What an account-scoped gemini session now ignores, and how to get each
+back when you meant it: a `GOOGLE_CLOUD_PROJECT`, `GCLOUD_PROJECT`,
+`GOOGLE_CLOUD_PROJECT_ID`, `GOOGLE_CLOUD_QUOTA_PROJECT`,
+`OTLP_GOOGLE_CLOUD_PROJECT`, `_GEMINI_USER_GCP_PROJECT`, or their lowercase
+twins set in the workspace `.env` — **including the account's own
+`~/.gemini/.env`** — no longer retargets the project the mounted
+credential bills against; name it in `session_env_passthrough` when a
+Workspace-licensed login genuinely needs it. The same holds for a
+`.env`-supplied `grpc_proxy`/`no_grpc_proxy` or any proxy spelling the
+shell did not already carry, the trust-root paths
+(`GRPC_DEFAULT_SSL_ROOTS_FILE_PATH`, `GRPC_SSL_CIPHER_SUITES`,
+`GOOGLE_API_CERTIFICATE_CONFIG`), the credential-config root
+`CLOUDSDK_CONFIG`, the metadata endpoint pair `GCE_METADATA_IP` /
+`GCE_METADATA_HOST`, the executable-credential gate
+`GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES`, and
+`GEMINI_TELEMETRY_USE_CLI_AUTH`: forward through
+`session_env_passthrough`. On the credential-mount path the same names —
+plus the pinned credential and endpoint selectors — are refused when they
+appear in `docker.run_args`; the remedy is identical.
+
+`GIT_CONFIG` itself is deliberately not pinned: git reads a defined-empty
+value as a real config-file path and `git config` would break. The
+`GIT_CONFIG_*` `safe.directory` workaround `docker.run_args` once carried on
+claude and codex account sessions is now refused like every other agent's —
+the env-config pair it activates was silently dead under the agent-env pin,
+so the count, `GIT_CONFIG_PARAMETERS`, and the indexed
+`GIT_CONFIG_KEY_*`/`GIT_CONFIG_VALUE_*` pairs are all refused on the
+account path; forward the pairs through `session_env_passthrough` instead.
 
 ### Account-scoped handoff
 
@@ -312,10 +703,10 @@ Claude reset times honor a parenthesized timezone accepted by Go's
 `(Japan)` and slash names such as `(America/New_York)` or `(Etc/GMT+5)`.
 When several parenthesized groups appear, the first loadable zone wins. If the
 clock parses but no zone loads, one warning names the banner and all rejected
-candidates, and parsing falls back to the daemon's timezone. An unparseable
+candidates, and the wall records no reset rather than guessing the daemon's timezone. An unparseable
 clock does not warn or suppress a later warning. Repeated warnings are
 suppressed by a process-local cache of the last 64 distinct banner-and-candidate keys; an
-evicted banner can warn again. A banner without a zone also uses the
+evicted banner can warn again. A banner without a zone uses the
 daemon's timezone. The sidebar displays the resulting instant in your local
 timezone; auto-resume uses that same instant plus its grace buffer.
 
@@ -401,20 +792,85 @@ limit_retry_interval = "30m"   # fallback cadence when a banner states no reset 
   rather than hammering an exhausted plan. Killing the session is always the
   off-ramp.
 - **Optional account switch** → before waiting for the old identity's reset, an
-  unpinned local session may restart on the first registered account
-  in `limit_account_candidates` that has no current limit observation. The
-  ordered list is the opt-in; af never chooses from every registered account.
-  If every listed account is limited or absent, the existing wait remains.
-  Docker account-scoped creates remain supported, but automatic Docker
-  replacement stays disabled until its complete provision plan and container
-  cleanup identity can survive a daemon crash.
+  unpinned session may restart on the first registered account
+  in `limit_account_candidates` that has no current limit observation — locally
+  a respawn, and on a listed-host ssh or sandbox session the same in-place
+  account swap described below. The ordered list is the opt-in; af never
+  chooses from every registered account. If every listed account is limited or
+  absent, the existing wait remains. Docker account-scoped creates remain
+  supported, but automatic Docker replacement stays disabled until its
+  complete provision plan and container cleanup identity can survive a daemon
+  crash.
 - **An explicit `--account` is pinned.** It is a pin, so automatic switching
   never overrides it. Accounts selected by the scheduler may move again after
   they later hit their own limit.
 - **No invented quota claim.** Providers expose no quota API af can read. The
   scheduler uses the same honest evidence as `af quota`: a candidate is rejected
   when af currently observes one of its sessions at a limit; absence of that
-  observation is not presented as a provider guarantee.
+  observation is not presented as a provider guarantee. A recorded wall ends
+  exactly two ways: when its claimed reset passes (plus the short rolling-window
+  grace), or when the account's own usage record — the `rate_limits` snapshot
+  codex writes into its rollout store — reports every window below the
+  configured wall at a record time comfortably after the wall was last seen,
+  which is positive proof it is serving again. That proof is kept as a
+  retraction in the same ledger so one stale sighting cannot exclude a
+  recovered account for days, and it is ordered by the record's own timestamp,
+  never by when af happened to read it. The timestamp is the moment codex
+  *wrote* the line — a response completing after the wall can belong to a
+  request the wall already blocked — so af requires the record to clear a
+  thirty-minute margin past the last sighting before it counts; the record
+  format carries no request-start field to order more precisely. Only a
+  verified usage reading counts: today that is codex alone, so a claude,
+  devin, or other agent's wall still ends at its claimed reset — or never,
+  when none was claimed. A reading that reports no windows — or omits any
+  window the account is subject to, like `"secondary": null` — is silent
+  about that window's wall, not proof it is below; and the indexer only
+  scans each account's newest few rollouts —
+  content the cap leaves unexamined reads as unknown only while it
+  could still hold a newer record than the newest found claim. The
+  indexer bounds that with an assumed horizon, not a guarantee: a
+  record can postdate its file's mtime only within the day of clock-skew
+  overshoot the indexer allows, and a conversation resumed past the
+  thirty-day append horizon, or a record skewed past the overshoot,
+  falls outside the bound — so skipped content could then hide the
+  truly-newest claim and the reading lags one file. Exceeding the
+  rollout window no longer reads as unknown once the missed content is
+  irrelevant; the wall itself persists until it expires or a proof
+  retracts it, which a reading that is hot, incomplete, zero/future-dated,
+  or silent on a window the account is subject to never supplies, and
+  which must clear every wall's ordering margin. A proof
+  dated in the future is quarantined permanently — dropped from the ledger
+  rather than suspended — so an ordinary clock correction can never let one
+  count later. Records an account inherited from a copied transcript prefix
+  are the source account's numbers: a carry commits a durable byte watermark
+  at copy time naming exactly which leading bytes came from the previous
+  account, and the usage reader ignores claims below it — a carry that
+  cannot record its watermark commits only when the copied span is
+  quarantined in the rails file instead, so no claim inside it frees a
+  wall until a covering watermark lands. When neither durable record can
+  be written the carry does not commit at all: the install is unwound
+  and the replacement starts a fresh conversation whose brief says why —
+  committing bytes no record can mark untrustworthy would silently let
+  the source account's claims count as the target's. The
+  quarantine ledger is bounded, and its cap never evicts a marker — a
+  dropped marker would re-trust a file whose poison span is still on
+  disk. A failed carry that cannot get a marker flags its account
+  instead: that account's usage claims are then untrusted for retraction
+  wholesale until a watermark covering the named rollout lands, or the
+  rails file is repaired. Pane chrome, busy
+  indicators, a delivered prompt, and idle or attached pane state prove
+  nothing either — none of them shows the account accepted a request. And
+  because the proof must postdate a claimed reset too, retraction mainly
+  frees walls that named none — a wall that named one cannot be retracted
+  before that instant, and by then it expires on its own. Nothing else ends
+  a wall: not a timeout, and never the mere absence of a wall. A wall
+  sighted after the proof is the newer fact and excludes again, and a
+  session parked at its own `[limit]` stays parked — retraction clears the
+  stored record admission consults, never a live wall. A parked session that
+  re-reads the same unchanged wall records no new sighting at all — the
+  parked row keeps its original instant rather than churning a durable
+  write and an event for every poll, which is how a retraction's ordering
+  stays honest about when the wall was genuinely last seen.
 - **Visible in the session.** The first prompt after replacement names the old
   and new identities before repeating the stored task prompt.
 - **One credential boundary.** A local swap stops every agent, shell, and process
@@ -482,9 +938,43 @@ The new account starts a fresh conversation instead, and its brief says af
 tried to carry the conversation and why it could not, when:
 
 - the file is missing, or reached through a symbolic link;
-- the new account already holds a different version of it;
+- the conversation's file in the previous account's home exists but
+  is empty, so a non-empty copy already in the new account's home
+  cannot be vouched for, and the new account starts fresh rather than
+  resume it unverified;
+- the new account already holds a different version of it, including a
+  copy under the other spelling of a symlinked worktree's path that is newer
+  than the carried one or that the carried one does not extend (af's log names
+  the file; move it aside before the next swap);
 - the conversation af recorded is no longer the newest one in this worktree,
-  because a new one was started with `/clear` or `/new`;
+  because a new one was started with a Claude `/clear`, or the session moved
+  to a thread af didn't see, whether a new one from a Codex `/new` or an older
+  one it resumed (af follows a Codex session to a thread it starts with `/new`
+  or resumes with `/resume`, so the swap carries the thread it followed). This
+  applies only in a worktree af created for the session: in your own checkout
+  (`--here`, an adopted worktree, the root agent) your own agent files
+  conversations there too, so a newer one says nothing about the session and
+  af carries the recorded one, as a restore resumes it. For a worktree reached
+  through a symlink, Claude can file conversations under the path as given or
+  as resolved, so af checks both. When both hold a copy of the conversation,
+  af carries the one that holds every turn of the other, and refuses when the
+  two copies diverge (af's log names both files; move aside the one whose
+  turns you don't want to keep before the next swap);
+- the recorded Codex thread was backtracked in Codex (Esc-Esc) and now
+  continues in a thread/revert rollout af does not carry, so the new
+  account starts fresh rather than resume the turns the user backtracked
+  away from;
+- the new account already holds a thread/revert rollout of this
+  conversation, which its Codex would resume instead of the carried
+  copy, so the carry cannot put that copy in front of it;
+- the recorded Codex thread was forked in Codex (`/fork`) and its
+  rollout holds only the turns after the fork, while the history it
+  shares with its parent lives in the parent's rollout, which af does
+  not carry, so the new account starts fresh rather than resume a fork
+  whose lineage it cannot resolve;
+- af could not look at the conversation's file on either home within
+  the bound (an unavailable or slow mount), so the new account starts
+  fresh rather than carry the conversation af could not verify;
 - a replacement already launched on the carried conversation stopped before it
   was confirmed working.
 
@@ -493,16 +983,44 @@ Other agents always start fresh with a brief. Use `--brief` to replace the promp
 agent always starts a fresh conversation. The recorded handoff includes the
 outgoing and incoming accounts and branch tip.
 
+The `af sessions handoff` response answers the same question its output
+carries under `conversation`: `carried` when the transcript was copied and
+resumed, or `carry_failure` naming why the replacement starts fresh — a copy
+that could not be made, a sandbox store af cannot reach, or a different
+program. Retiring the swap's delivery obligation writes the same answer onto
+the recorded handoff entry, so `af sessions get` reports it afterwards.
+`af sessions retry-limit` reports the same object for its own resume — the
+swap's carry, a re-spawn that resumed the recorded conversation, an unverified
+resume of a committed swap whose transcript store could not be listed (the
+conversation is resumed, not started fresh; `resume_unverified` names why the
+store did not answer and takes precedence for the replacement's current resumed
+state, but `carry_failure` may remain alongside it to describe the earlier
+carry that failed — the daemon copies both when a fresh replacement is later
+resumed without a successful store listing), or a fresh start it names. For a
+session running in a sandbox the answer comes from the
+sandbox's own recovery: `carried` only when the in-place relaunch it actually
+performed reported resuming this session's own conversation — the relaunch
+returns the verdict with its result, so the answer always matches the branch
+that ran. Every other case answers `carry_failure` with the true reason: a
+re-provision (including `--force-reap`), a fresh start the relaunch reported,
+an older sandbox build that sent no report, or a report that did not bind to
+this session and its conversation.
+
 If an agent or account handoff starts its replacement but cannot confirm whether
 the mission was submitted, af suppresses automatic redelivery because the first
 submission may already have landed. Inspect the replacement pane, then choose
 the explicit override when it is needed: if the agent is already acting on the
 mission, mark it delivered (no resend) — **Mark delivered** in the TUI's
 **`c`** picker, **Mark delivered** in the web pane header, or
-`af sessions retry-limit <title> --delivered`; otherwise resend it — **Try
+`af sessions retry-limit <title> --delivered`; otherwise resend it — **Retry
 send** in the **`c`** picker, **Retry handoff** in the web pane header, or run
-`af sessions retry-limit <title>`. The retry verdict is attached to that pending
-handoff mission; sending another prompt does not make the daemon resend it.
+`af sessions retry-limit <title>`. When the unconfirmed handoff is also parked
+at its usage-limit wall with an unknown startup state, the override is neither
+a resend nor a restart — the daemon queues the mission into the session's
+stored prompt for the next limit resume, and the surfaces name it **Queue for
+limit resume** (TUI `c` picker and web pane header). The retry verdict is
+attached to that pending handoff mission; sending another prompt does not
+make the daemon resend it.
 If that explicit retry delivers the mission but cannot persist its final
 settlement, every client reports the retry as completed with a warning. The TUI
 shows the warning as a completion message, the web keeps it in the confirmed
@@ -521,6 +1039,178 @@ In the TUI, press **F** on the `[limit]` session and choose another account.
 The project default is preselected when it is another registered, logged-in
 account. In the web, use **Handoff** beside **Retry**, then choose the agent and account. Both
 pickers list accounts belonging to the selected agent.
+
+## Shadow-mode automatic handoff
+
+`[account_handoff] mode = "shadow"` turns on the automatic-handoff engine in
+**observe-only** mode ([epic #6776](https://github.com/sachiniyer/agent-factory/issues/6776)):
+every ~45 seconds the daemon assembles each session's facts — liveness, wall
+banner, working/idle, composer draft, account evidence — runs the same
+decision the live mover will run, and appends the verdict to an
+edge-triggered JSONL log at
+`~/.agent-factory/instances/auto-handoff-events-YYYYMMDD.jsonl`. It never
+moves a session. Shadow exists so the decision engine can be audited against
+reality — and against an external watcher you may already run — before it is
+allowed to touch anything.
+
+```toml
+[account_handoff]
+mode = "shadow"
+```
+
+- **Edge-triggered.** A session emits rows when its verdict *changes* — wall
+  seen, candidate chosen, draft blocking, pinned-ineligible — plus at most one
+  unchanged-verdict heartbeat every 30 minutes. Rows are JSON with
+  `ts`, `kind`, `session_key`, `agent`, `title`, `from`, `to`, `reason_code`,
+  `params`, `mode`; files rotate daily and prune after seven days.
+- **Same evidence as live.** Shadow reads the daemon's existing status
+  snapshot — no extra pane reads — the durable wall ledger, the bounded usage
+  indexer, and the registered-account drift check. A candidate whose
+  `config.toml` runtime settings (`model`, `model_reasoning_effort`,
+  `approval_policy`, `sandbox_mode`) differ from the session's home is
+  reported `config-drift` and skipped; one af cannot verify is skipped too.
+- **`require_carry = true` refuses a move that would start fresh.** Each
+  tick the engine asks whether the session's conversation would carry. It
+  asks in two steps, and the row tells you which step refused:
+  - **The session's own side refused.** Examples: no recorded conversation,
+    a transcript missing from the current account, a newer conversation in a
+    worktree af owns, or a newer conversation in a directory af could not
+    resolve within the bound (an unavailable or slow mount), which counts
+    the same way. The session is deferred with an `ignored` row whose
+    `reason_code` is `carry-refused`. `params.carry` holds the refusal
+    code, such as `missing`, `stale` or `forked`. `to` is empty, because no
+    target was at fault.
+  - **The chosen target account's home refused.** Examples: it already holds
+    a different copy of the conversation, or holds a thread/revert rollout
+    of it. That account is skipped, as a drifted one is: the row's
+    `skipped` param lists it as `<account>=carry:<code>`, and the next
+    candidate is asked on the same tick. If every candidate refuses, the
+    no-account (or idle no-target) row lists each one.
+  - **af cannot ask about the target at all.** The session is deferred with
+    a `carry-refused` row whose `to` names that target.
+
+  Rows carry only the code, never a path or the refusal's prose.
+- **A composer draft blocks every move**, and a pane whose composer cannot be
+  located counts as draft-present — a move must never eat half-typed input.
+- **Pinned sessions stay pinned** unless `include_pinned = true`; an automatic
+  move under that mode *consumes* the pin (the session lands auto-selected on
+  the target) rather than carrying it. `exclude_sessions` keeps named sessions
+  out regardless.
+- **`default_login = "move"`** extends governance to sessions running on the
+  agent's ambient login (no `--account`). A working ambient session needs a
+  qualifying usage reading to move; a provably idle one may leave on the
+  banner alone.
+- **`report_to` prompts another session** with the structured events:
+  `<project>/<title>` or a unique bare title resolves one live session —
+  ambiguous or absent matches are skipped and logged, never guessed. A
+  persisted session that failed to restore still claims its title, so a
+  stalled row counts toward ambiguity rather than redirecting the report
+  to a surviving same-titled session in another project. Reports
+  use a fixed template of reason codes and parameters (never pane text) and
+  batch into a digest at most once a minute — every row batches; shadow
+  mode has no immediate-delivery path. Delivery never delays a tick. By
+  design the digest drops rows that name a resolved recipient — a session
+  never reads reports about itself (that loop is how report ping-pong
+  starts), so its own wall events reach it only through the event log. A
+  recipient af cannot safely prompt — attached, or its composer won't
+  prove empty — holds its backlog instead of being pasted over; retries
+  back off exponentially, and a hold longer than ten minutes warns once
+  in the log and on `af quota`'s `mover:` line.
+- **Opt-in discovery is event-driven, not polled.** Whether the engine
+  observes at all is decided by discovery, which runs at daemon start and on
+  every global config save — `af config set` or `unset` without `--project`,
+  or a save in the TUI or web config editor. Nothing else triggers it: not a
+  timer, not a session create, not an `af config set --project` write, and
+  no file watcher — af watches neither config file. It checks the global
+  table and the resolved config of each project that has a session.
+  `[account_handoff]` is rejected in in-repo config, so those are the only
+  places an opt-in can come from.
+- **An observing engine reads edits on its next pass.** Each pass re-resolves
+  every session's config, reading the personal project file from disk and
+  the global layer from the config the daemon last applied. When an
+  `[account_handoff]` edit takes effect therefore depends on how it arrives
+  and on whether the engine is already observing:
+
+  | Edit arrives as | Engine not observing yet (a first `shadow` opt-in) | Engine already observing |
+  | --- | --- | --- |
+  | A global save (`af config set`/`unset`, TUI or web config editor) | At once — the save reruns discovery | At once — the next pass uses the new values |
+  | `af config set`/`unset --project` | At the next global save or daemon restart, once the project has a session | On the next pass |
+  | Hand edit of a personal project file | At the next global save or daemon restart, once the project has a session | On the next pass |
+  | Hand edit of `~/.agent-factory/config.toml` | At the next global save or daemon restart | At the next global save or daemon restart |
+
+  "On the next pass" covers every leaf: thresholds, `exclude_sessions`,
+  `report_to`, and switching a project back to `off`. With no daemon
+  running, every edit waits for the next daemon start. Each save prints the
+  matching sentence, and `af accounts handoff status` shows whether the
+  engine is observing.
+- **Turning the last opt-in off outside a global save leaves status saying
+  `engine: observing`.** After a `--project` write or a hand edit sets the
+  last opted-in project to `off`, the engine stops governing its sessions on
+  the next pass. But only discovery turns the engine itself off, so `af
+  accounts handoff status` keeps printing `engine: observing` until the next
+  global save or daemon restart. No session is governed in the meantime, and
+  no rows reach the event log.
+- **`probe_ttl` currently has no effect.** There is no live usage probe in
+  this version: wall confirmation uses the banner plus the account store's
+  own `rate_limits` records. The leaf is staged configuration for a later
+  slice — writing it is harmless, it just changes nothing yet.
+- **`mode = "live"` is rejected at load.** Live moves, verification, and
+  recovery land in later slices; until then `shadow` and `off` are the only
+  accepted spellings.
+
+### Inspecting and resetting the rails
+
+The engine keeps its durable record across two files under
+`~/.agent-factory/instances/`, both keyed by stable session identity, never
+by title:
+
+- `auto-handoff-state.json` — the file older af versions already read and
+  write: carried-prefix watermarks and the mover halt.
+- `auto-handoff-rails.json` — the records the mover keeps for itself:
+  refusal backoffs, the recent-move ledger the switch-loop rail
+  (`max_moves` inside `max_moves_window`) and the anti-pile-on move credits
+  count, held-report markers, the unrecorded-carry quarantine, and the
+  account-level flags a full quarantine records. Keeping
+  these out of the shared file means a downgrade's carry rewrite cannot
+  erase them.
+
+Both files preserve fields a later version adds, refuse symlinked paths,
+and fail closed on corruption: a corrupt file is an error on every surface,
+never an empty report. Two operator verbs read and repair the records:
+
+```
+af accounts handoff status
+af accounts handoff reset <halt|backoff|moves> [--session <key>]
+```
+
+- **status** prints the resolved `account_handoff.mode` (the absent table is
+  `off`, exactly the pre-feature behavior; a personal-project opt-in reports
+  the mode the engine actually resolved), whether the daemon's engine is
+  observing, the recorded halt with its reason and timestamp, live refusal
+  backoffs — expired ones stay in the file for the next prune but never
+  print — and the recent-move entries alongside the `max_moves`/`window`
+  they are counted against. Either file corrupt is an error, not an empty
+  report — the rails fail closed.
+- **reset clears only the record you name.** `halt` clears the mover halt;
+  `backoff` and `moves` clear refusal backoffs and recent-move entries,
+  all of them or one session's with `--session`. Clearing a halt never
+  silently takes the loop history or a held report with it — each rail
+  protects the others from an impatient reset, and a reset that matched
+  nothing says so rather than claiming a clearance it did not perform.
+- **A halt stops only automatic moves.** `on_failure = "halt"` (the default)
+  is for the live-mover slice; nothing moves today. The recorded halt is
+  still honored on the surfaces: it appears on `af accounts handoff status`,
+  on `af quota`'s `mover:` line, and on the TUI and web Usage sections, so a
+  stopped mover is never silent. Ordinary wait-for-reset resume —
+  including a `limit_account_candidates` auto-swap — is *not* gated by the
+  halt record: it is a different mechanism with its own rails.
+- **The verbs are daemon calls on every transport.** Local runs use the
+  control socket; `--daemon-url`/`AF_DAEMON_URL` targets route over the
+  authenticated HTTP API (`POST /v1/HandoffStatus`, `POST /v1/HandoffReset`)
+  to the daemon the flag names — never to the local daemon's home by
+  accident. Neither route is reachable with a sandbox credential: the rails
+  name the operator's sessions and accounts with no per-session owner to
+  narrow to, and reset is operator authority over the mover itself.
 
 ## Hand off to another agent
 
@@ -579,7 +1269,7 @@ blocked on:
 
 Handing off is **reversible**. Each agent's conversation history is stored per
 directory, so the outgoing agent's thread is still in the worktree — hand back
-to it once its limit resets and it picks up its own conversation. A scope drop
+to it once its limit resets, starting fresh with a brief. A scope drop
 is one-way, so name the dropped account again with `--account` on the way back —
 without it the returned agent runs ambient. Returning to the account re-pins
 its credentials, but the return is still a cross-agent handoff, so the

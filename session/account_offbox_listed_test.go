@@ -64,26 +64,33 @@ var oneListedHost = map[string]config.HostConfig{"box1": {Host: "box1.example", 
 func TestListedAccountHostIsTheRuntimesOwnResolution(t *testing.T) {
 	f := newListedFixture(t, oneListedHost)
 
-	name, ok := listedAccountHost(BackendSSH, f.repo, "box1")
+	name, ok, err := listedAccountHost(BackendSSH, f.repo, "box1")
+	require.NoError(t, err)
 	assert.True(t, ok)
 	assert.Equal(t, "box1", name)
 
-	_, ok = listedAccountHost(BackendSSH, f.repo, "nope")
+	_, ok, err = listedAccountHost(BackendSSH, f.repo, "nope")
+	require.NoError(t, err)
 	assert.False(t, ok, "a host that is not in the list is not licensed")
-	_, ok = listedAccountHost(BackendSandbox, f.repo, "box1")
+	_, ok, err = listedAccountHost(BackendSandbox, f.repo, "box1")
+	require.NoError(t, err)
 	assert.False(t, ok, "a free-form sandbox command cannot be listed")
-	_, ok = listedAccountHost(BackendHook, f.repo, "box1")
+	_, ok, err = listedAccountHost(BackendHook, f.repo, "box1")
+	require.NoError(t, err)
 	assert.False(t, ok)
-	_, ok = listedAccountHost(BackendLocal, f.repo, "box1")
+	_, ok, err = listedAccountHost(BackendLocal, f.repo, "box1")
+	require.NoError(t, err)
 	assert.False(t, ok)
 
 	// A target the REPOSITORY chose — its own [ssh] section — is not licensed, even
 	// with a perfectly good host list in the operator's config.
 	writeInRepoConfig(t, f.repo, map[string]any{"backend": "ssh", "ssh": map[string]any{"host": "repo-chosen.example"}})
-	_, ok = listedAccountHost(BackendSSH, f.repo, "")
+	_, ok, err = listedAccountHost(BackendSSH, f.repo, "")
+	require.NoError(t, err)
 	assert.False(t, ok, "nothing repo-chosen can pick the destination of credentials")
 	// ...while an explicit pick of a listed host still is.
-	_, ok = listedAccountHost(BackendSSH, f.repo, "box1")
+	_, ok, err = listedAccountHost(BackendSSH, f.repo, "box1")
+	require.NoError(t, err)
 	assert.True(t, ok)
 }
 
@@ -154,6 +161,7 @@ func TestReprovisionCarriesThePersistedAccountOnlyOnAListedHost(t *testing.T) {
 	require.NoError(t, build("box1").reprovisionRemote())
 	assert.Equal(t, f.accountDir, f.spec.Account.Dir, "the persisted account is resolved again on a listed host")
 	assert.Equal(t, "box1", f.spec.Host)
+	assert.Equal(t, "box1", f.spec.AccountHost, "and the runtime is held to the host the licence was read for")
 
 	*f.spec = ProvisionSpec{}
 	err := build("").reprovisionRemote()
@@ -247,7 +255,7 @@ func TestUnprovenAgentCommandIsRefusedBeforeAnySync(t *testing.T) {
 			require.NoError(t, config.SaveConfig(cfg))
 
 			spec := ProvisionSpec{
-				RepoRoot: f.repo, Title: "t", Program: tmux.ProgramClaude, Host: "box1",
+				RepoRoot: f.repo, Title: "t", Program: tmux.ProgramClaude, Host: "box1", AccountHost: "box1",
 				CloneURL: "https://example.invalid/fixture.git",
 				Account:  sessionenv.Account{Agent: tmux.ProgramClaude, Name: "work", Dir: f.accountDir},
 			}
@@ -256,6 +264,7 @@ func TestUnprovenAgentCommandIsRefusedBeforeAnySync(t *testing.T) {
 			assert.Contains(t, err.Error(), "backend=ssh")
 			assert.Contains(t, err.Error(), `"work"`, "the actionable message names the account, as the local path does")
 			assert.NotContains(t, err.Error(), "dial", "the host must not have been contacted")
+			assert.NotContains(t, err.Error(), "licensed for", "refused for the program, not by the licensed-host check that runs before it")
 		})
 	}
 

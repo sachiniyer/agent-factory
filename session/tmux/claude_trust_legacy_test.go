@@ -39,19 +39,107 @@ func TestClaudeLegacyTrustDialogOf(t *testing.T) {
 		content string
 		want    claudeLegacyTrustVerdict
 	}{
-		// Answerable: the whole grammar is present, cursor on Yes.
-		{"inline picker", q + "\n❯ Yes  No", claudeLegacyTrustAnswerable},
-		{"inline picker with ordinals", q + "\n❯ 1. Yes  2. No", claudeLegacyTrustAnswerable},
-		{"stacked picker", q + "\n❯ 1. Yes\n  2. No", claudeLegacyTrustAnswerable},
+		// Answerable: the whole grammar is present, its whole footer last,
+		// cursor on Yes.
+		{"inline picker", q + "\n❯ Yes  No\n\n" + legacyTrustFooter, claudeLegacyTrustAnswerable},
+		{"inline picker with ordinals", q + "\n❯ 1. Yes  2. No\n\n" + legacyTrustFooter, claudeLegacyTrustAnswerable},
+		{"stacked picker", q + "\n❯ 1. Yes\n  2. No\n\n" + legacyTrustFooter, claudeLegacyTrustAnswerable},
 		{"boxed layout with labelled options and footer last", legacyTrustBoxed, claudeLegacyTrustAnswerable},
+		// 2.0.63 through 2.1.19 paint the reworded dialog's footer under it.
+		{"stacked picker under the other footer", q + "\n❯ 1. Yes, proceed\n  2. No, exit\n\n" + rewordedTrustFooter, claudeLegacyTrustAnswerable},
 
 		// Partial: a proper prefix of the grammar — hold, send nothing.
+		// #7584: every build paints the footer last, so the whole option
+		// block with no footer yet, or its footer only begun, is still
+		// being painted.
+		{"inline picker, no footer yet", q + "\n❯ Yes  No", claudeLegacyTrustPartial},
+		{"inline picker with ordinals, no footer yet", q + "\n❯ 1. Yes  2. No", claudeLegacyTrustPartial},
+		{"stacked picker, no footer yet", q + "\n❯ 1. Yes\n  2. No", claudeLegacyTrustPartial},
+		{"stacked picker, the blank row above its footer", q + "\n❯ 1. Yes, proceed\n  2. No, exit\n\n", claudeLegacyTrustPartial},
+		{"stacked picker, its footer begun", q + "\n❯ 1. Yes, proceed\n  2. No, exit\n\nEnter to confirm", claudeLegacyTrustPartial},
+		{"stacked picker, its footer cut short", q + "\n❯ 1. Yes, proceed\n  2. No, exit\n\nEnter to confirm · Esc to e", claudeLegacyTrustPartial},
 		{"question only", q + "\n\n\n", claudeLegacyTrustPartial},
 		{"question and body, no options yet", q + "\n\n/home/user/project\n", claudeLegacyTrustPartial},
 		// Codex P1 (claude_trust.go:680): stacked Yes painted, No not yet.
 		{"stacked Yes painted, No not yet", q + "\n❯ 1. Yes\n", claudeLegacyTrustPartial},
 		{"labelled Yes painted, No not yet", q + "\n\n❯ 1. Yes, proceed\n", claudeLegacyTrustPartial},
 		{"complete dialog with the cursor on No", q + "\n  1. Yes\n❯ 2. No", claudeLegacyTrustPartial},
+
+		// A complete legacy dialog quoted inside a box that closes under the
+		// pane's last painted line is a boxed composer's draft whose prompt
+		// row has scrolled off, not a live modal: claudeTrustRowOf strips the
+		// box sides and reduces the closing edge to blank, so the grammar
+		// reads the quote as the dialog's own rows. No build paints its
+		// footer inside a box, so such a frame is held (Partial), never
+		// answered — Enter would submit the draft (#7648).
+		{"boxed quoted legacy dialog, footer inside the box", "" +
+			"│ " + q + " │\n" +
+			"│ ❯ 1. Yes, proceed │\n" +
+			"│ 2. No, exit │\n" +
+			"│ " + rewordedTrustFooter + " │\n" +
+			"╰────────────────╯\n", claudeLegacyTrustPartial},
+		{"boxed quoted legacy dialog with its top edge", "" +
+			"╭────────────────╮\n" +
+			"│ " + q + " │\n" +
+			"│ ❯ 1. Yes, proceed │\n" +
+			"│ 2. No, exit │\n" +
+			"│ " + rewordedTrustFooter + " │\n" +
+			"╰────────────────╯\n", claudeLegacyTrustPartial},
+		{"boxed quoted legacy dialog under the legacy footer", "" +
+			"│ " + q + " │\n" +
+			"│ ❯ 1. Yes, proceed │\n" +
+			"│ 2. No, exit │\n" +
+			"│ " + legacyTrustFooter + " │\n" +
+			"╰────────────────╯\n", claudeLegacyTrustPartial},
+		{"boxed quoted legacy dialog with a composer prompt above it, no top edge", "" +
+			"│ > Type your message here │\n" +
+			"│ " + q + " │\n" +
+			"│ ❯ 1. Yes, proceed │\n" +
+			"│ 2. No, exit │\n" +
+			"│ " + rewordedTrustFooter + " │\n" +
+			"╰────────────────╯\n", claudeLegacyTrustPartial},
+		{"boxed quoted inline picker, footer inside the box", "" +
+			"│ " + q + " │\n" +
+			"│ ❯ Yes  No │\n" +
+			"│ " + rewordedTrustFooter + " │\n" +
+			"╰────────────────╯\n", claudeLegacyTrustPartial},
+
+		// #7785: the footer row itself carrying a box's side is the quote,
+		// whatever closes the box below it — a bottom corner edge, a bare
+		// rule no corner opened, or nothing — and however much of the right
+		// border a resize clipped away. Each of these is Answerable on
+		// master; the footer-row side is what holds it.
+		{"boxed quoted legacy dialog, right border clipped by a resize", "" +
+			"│ " + q + "\n" +
+			"│\n" +
+			"│ /home/u/proj\n" +
+			"│\n" +
+			"│ ❯ 1. Yes, proceed\n" +
+			"│   2. No, exit\n" +
+			"│\n" +
+			"│ " + rewordedTrustFooter + "\n" +
+			"╰────────────────────────────────────────\n", claudeLegacyTrustPartial},
+		{"boxed quoted legacy dialog, no bottom edge painted", "" +
+			"│ " + q + " │\n" +
+			"│ ❯ 1. Yes, proceed │\n" +
+			"│ 2. No, exit │\n" +
+			"│ " + rewordedTrustFooter + " │\n", claudeLegacyTrustPartial},
+		{"heavy box quoted legacy dialog closed by a bare rule", "" +
+			"┃ " + q + " ┃\n" +
+			"┃ ❯ 1. Yes, proceed ┃\n" +
+			"┃ 2. No, exit ┃\n" +
+			"┃ " + rewordedTrustFooter + " ┃\n" +
+			"━━━━━━━━━━━━━━━━━━\n", claudeLegacyTrustPartial},
+
+		// Non-regression, not a box-guard pin: the cursor rule alone makes
+		// this row Partial on master, so it never exercises either box
+		// guard — it only proves a held row stays held.
+		{"boxed quoted legacy dialog with the cursor on No (non-regression)", "" +
+			"│ " + q + " │\n" +
+			"│ 1. Yes, proceed │\n" +
+			"│ ❯ 2. No, exit │\n" +
+			"│ " + rewordedTrustFooter + " │\n" +
+			"╰────────────────╯\n", claudeLegacyTrustPartial},
 
 		// None: the region holds a row the dialog never paints.
 		// Codex P2 (claude_trust.go:585): the composer's frame separates the
@@ -90,7 +178,7 @@ func TestClaudeLegacyTrustDialogOf(t *testing.T) {
 		{"two selected option rows", q + "\n❯ 1. Yes\n❯ 2. No", claudeLegacyTrustNone},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			require.Equal(t, tt.want, claudeLegacyTrustDialogOf(tt.content))
+			require.Equal(t, tt.want, claudeLegacyTrustDialogOf(visibleTextOf(tt.content)))
 		})
 	}
 }
@@ -150,4 +238,75 @@ func TestCheckAndHandleTrustPrompt_BoxedLegacyDialogWithFooterIsAnswered(t *test
 	handled, cmds := runTrustPromptCheck(t, ProgramClaude, legacyTrustBoxed)
 	require.True(t, handled, "the live boxed legacy dialog is in the way")
 	require.Equal(t, []string{"Enter"}, injectedKeyNames(sentKeystrokes(cmds)))
+}
+
+// A complete legacy dialog quoted inside a box that closes under the pane's
+// last painted line is a boxed composer's draft whose prompt row has scrolled
+// off, not a live modal. claudeTrustRowOf strips the box sides and reduces the
+// closing edge to blank, so the legacy grammar reads the quote as the dialog's
+// own rows and — without the closed-box guard — would answer it with Enter,
+// submitting the user's draft (#7648). The gate must hold it and send nothing.
+func TestCheckAndHandleTrustPrompt_BoxedQuotedLegacyDialogHolds(t *testing.T) {
+	q := "Do you trust the files in this folder?"
+	for _, tt := range []struct {
+		name    string
+		content string
+	}{
+		{"footer inside the box, cursor on Yes", "" +
+			"│ " + q + " │\n" +
+			"│ ❯ 1. Yes, proceed │\n" +
+			"│ 2. No, exit │\n" +
+			"│ " + rewordedTrustFooter + " │\n" +
+			"╰────────────────╯\n"},
+		{"with the box's top edge", "" +
+			"╭────────────────╮\n" +
+			"│ " + q + " │\n" +
+			"│ ❯ 1. Yes, proceed │\n" +
+			"│ 2. No, exit │\n" +
+			"│ " + rewordedTrustFooter + " │\n" +
+			"╰────────────────╯\n"},
+		{"with a composer prompt row above the quote, no top edge", "" +
+			"│ > Type your message here │\n" +
+			"│ " + q + " │\n" +
+			"│ ❯ 1. Yes, proceed │\n" +
+			"│ 2. No, exit │\n" +
+			"│ " + rewordedTrustFooter + " │\n" +
+			"╰────────────────╯\n"},
+		{"with the legacy footer, Esc to exit", "" +
+			"│ " + q + " │\n" +
+			"│ ❯ 1. Yes, proceed │\n" +
+			"│ 2. No, exit │\n" +
+			"│ " + legacyTrustFooter + " │\n" +
+			"╰────────────────╯\n"},
+		// #7785: the footer row itself carries a box's side, so the quote
+		// holds whatever closes the box below it — a clipped right border,
+		// no bottom edge at all, or a bare rule no corner edge opened.
+		{"right border clipped by a resize", "" +
+			"│ " + q + "\n" +
+			"│\n" +
+			"│ /home/u/proj\n" +
+			"│\n" +
+			"│ ❯ 1. Yes, proceed\n" +
+			"│   2. No, exit\n" +
+			"│\n" +
+			"│ " + rewordedTrustFooter + "\n" +
+			"╰────────────────────────────────────────\n"},
+		{"no bottom edge painted", "" +
+			"│ " + q + " │\n" +
+			"│ ❯ 1. Yes, proceed │\n" +
+			"│ 2. No, exit │\n" +
+			"│ " + rewordedTrustFooter + " │\n"},
+		{"heavy box closed by a bare rule", "" +
+			"┃ " + q + " ┃\n" +
+			"┃ ❯ 1. Yes, proceed ┃\n" +
+			"┃ 2. No, exit ┃\n" +
+			"┃ " + rewordedTrustFooter + " ┃\n" +
+			"━━━━━━━━━━━━━━━━━━\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			handled, cmds := runTrustPromptCheck(t, ProgramClaude, tt.content)
+			require.True(t, handled, "a quoted draft in a closed box must hold the prompt, not read clear:\n%s", tt.content)
+			require.Empty(t, sentKeystrokes(cmds), "no key may reach a working composer's draft; got %v", cmds)
+		})
+	}
 }

@@ -61,16 +61,24 @@ const archivedIcon = "▧ "
 // (Refines the provisional ◒ slot Phase 1e stubbed for #1204.)
 const limitIcon = "◆ "
 
-// AttentionIcon marks a session whose agent asked for the user (#5461): a bang,
-// distinct in shape from every dot/diamond/box glyph and deliberately STATIC —
-// the TUI has no animation (#1766), where the web's attention dot blinks. It
-// echoes the automations rail's "[!]" needs-attention marker, and is drawn in
-// the generated attention role the web's dot uses rather than the dead/lost
-// ambers, so the request never reads as breakage. Exported per-concept so the
-// unanswered-question marker (#6475) can share one rendering helper and the
-// attention role while keeping its own `?` glyph — `!` is the attention
-// request, `?` is the open question.
-const AttentionIcon = "! "
+// The rail's two needs-you marks keep the web's two concepts apart, and share one
+// rendering (needsYouMark): the same attention colour role, in the status glyph's
+// slot. Both are static: the TUI has no animation (#1766), where the web's
+// attention dot blinks. Each is exported per concept.
+//
+//   - AttentionIcon: the session's agent asked for the user (#5461), the web's
+//     bell and Attention chip. A bang, distinct in shape from every
+//     dot/diamond/box glyph, echoing the automations rail's "[!]" marker.
+const (
+	AttentionIcon = "! "
+)
+
+// needsYouMark draws a needs-you icon in the generated attention role the web's
+// dot uses, rather than the dead/lost ambers, so a request never reads as
+// breakage.
+func needsYouMark(icon string) string {
+	return attentionStyle.Render(icon)
+}
 
 // expandedArrow/collapsedArrow mark an instance row whose tab children are
 // shown/hidden; nonExpandableArrow keeps transient rows (never expandable, see
@@ -103,9 +111,9 @@ var archivedStyle = lipgloss.NewStyle()
 // archived gray so the blocked state is unmistakable at a glance.
 var limitStyle = lipgloss.NewStyle()
 
-// attentionStyle paints the status glyph of a session whose agent asked for the
-// user (#5461) in the generated attention role — the same token the web's
-// blinking dot draws — and attentionColor paints the request's detail line.
+// attentionStyle paints the needs-you marks (needsYouMark) in the generated
+// attention role — the same token the web's blinking dot draws — and
+// attentionColor paints an attention request's detail line.
 var attentionStyle = lipgloss.NewStyle()
 var attentionColor lipgloss.TerminalColor
 
@@ -252,6 +260,16 @@ type InstanceRenderer struct {
 	namingInstance  *session.Instance
 	namePlaceholder string
 
+	// namingTitleRejected asks whether the row being rendered is the create
+	// form's row with its refused title still armed for replace-on-type
+	// (#8026): while armed the title line renders in the theme's selection
+	// mark, so the retained text reads as "type to replace", not ordinary
+	// input. The caller wires it, so a render off the event loop reads the
+	// form's armed flag through whatever guard that flag lives behind — the
+	// same pull the tab pane's isNaming check makes. nil means "no form can
+	// be armed": every other render (and every pre-wiring test) is unchanged.
+	namingTitleRejected func(*session.Instance) bool
+
 	// now supplies wall time for limit-reset and idle-age labels. Production uses
 	// time.Now; deterministic app-model stills replace it through SetNowForTest.
 	now func() time.Time
@@ -279,6 +297,14 @@ func (r *InstanceRenderer) SetWidth(width int) {
 func (r *InstanceRenderer) SetNamePlaceholder(inst *session.Instance, text string) {
 	r.namingInstance = inst
 	r.namePlaceholder = text
+}
+
+// SetNamingTitleRejectedCheck wires the predicate that asks, per row at paint
+// time, whether it is the create form's row with its refused title still armed
+// for replace-on-type (#8026) — the mark that makes the retained text read as
+// "type to replace". nil clears it.
+func (r *InstanceRenderer) SetNamingTitleRejectedCheck(f func(*session.Instance) bool) {
+	r.namingTitleRejected = f
 }
 
 // branchIcon is the real terminal branch glyph ⎇ (U+2387), matching the web
@@ -337,6 +363,7 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	archiveWarning := i.ArchiveWarning()
 	callbackWarning := i.CallbackUnavailable()
 	agentConfigSkipped := i.AgentConfigSkipped()
+	setupHookFailed := i.SetupHookFailed()
 	arrow := nonExpandableArrow
 	if Expandable(i) {
 		if expanded {
@@ -354,6 +381,22 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	if !selected {
 		titleS = titleStyle
 		descS = listDescStyle
+	}
+	// A create-form row still holding its refused title marks it for
+	// replace-on-type (#8026): the naming row is always the rail's selected
+	// row, so bold on top of the selected treatment is what distinguishes
+	// "retype replaces this" from an ordinary selected title. The armed flag
+	// is pulled through the wired predicate so a render off the event loop
+	// reads it under the flag's own guard.
+	if r.namingTitleRejected != nil && r.namingTitleRejected(i) {
+		titleS = titleS.Bold(true)
+	}
+
+	// The detail block's bottom padding spaces the branch (or warning) line
+	// off the tab children below it; a collapsed row renders no children, so
+	// the pad would dangle as an orphaned blank row (#6612).
+	if !expanded {
+		descS = descS.PaddingBottom(0)
 	}
 
 	// Unexpanded, unselected sessions start with one row. The selected group
@@ -396,7 +439,7 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 		// The ask outranks every status glyph the way the web's attention dot
 		// replaces the status dot — a Ready row's green returns when the request
 		// clears, and the reason rides the detail line below.
-		join = attentionStyle.Render(AttentionIcon)
+		join = needsYouMark(AttentionIcon)
 	case op != session.OpNone:
 		// The op axis is checked FIRST and DELIBERATELY masks the liveness glyph:
 		// an in-flight create/restore is a loading state (nothing, not a spinner —
@@ -475,6 +518,8 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	// "[archived]..." (#1225). The state is already conveyed three other ways on
 	// the same row — the ▧ glyph, the dimming below, and the "▼ Archived (n)"
 	// section header — so the name stays full-width like a live row's.
+	// A row waiting on your answer keeps full contrast: it is put away, but it
+	// is yours to act on.
 	if liveness == session.LiveArchived && !selected {
 		titleS = titleS.Foreground(InstanceTitleColor)
 		descS = descS.Foreground(deletingTitleColor)
@@ -721,6 +766,11 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 		// names every declared config file af could not place, with the reason.
 		warningTexts = append(warningTexts, session.AgentConfigSkippedPrefix+strings.Join(agentConfigSkipped, "; "))
 	}
+	if setupHookFailed != "" {
+		// Same cross-surface contract again (#6667): the row names the failed
+		// setup_commands entry and the retained output log.
+		warningTexts = append(warningTexts, session.SetupHookFailedPrefix+setupHookFailed)
+	}
 	if len(warningTexts) == 0 {
 		if description != "" {
 			lines = append(lines, descS.Render(branchLine))
@@ -825,21 +875,33 @@ func formatPaneChurnAge(churnAt, now time.Time) string {
 // previews another tab. Reserve it before truncating the label.
 const activeTabMarker = " · open"
 
+// deadTabMarker names a SHELL tab whose exit is stamped (#7944) — proven
+// absence of its tmux session, stamped by the daemon's async probe pass. It
+// replaces activeTabMarker — a dead tab open in a pane still reads dead,
+// because its session is gone and " · open" on it would repeat exactly the
+// live-looking lie the bug reported. Reserve it before truncating the label,
+// same as the live marker.
+const deadTabMarker = " · dead"
+
 // RenderTab renders one tab child row of an expanded instance: an indented
 // ├/└ connector, the 1-based slot number (matching the 1-9 jump keys), the
 // tab's label, and the activeTabMarker on the tab the content pane is
-// showing. selected highlights the row under the tree cursor.
+// showing — or the deadTabMarker on a tab whose exit is recorded, whether or
+// not a pane shows it. selected highlights the row under the tree cursor.
 //
 // When the row overflows, the LABEL is what gets truncated: the marker is
 // reserved so an active tab always reads as active. See the truncation comment
 // below.
-func (r *InstanceRenderer) RenderTab(label string, oneBased int, isLast, selected, active bool) string {
+func (r *InstanceRenderer) RenderTab(label string, oneBased int, isLast, selected, active, dead bool) string {
 	connector := "├"
 	if isLast {
 		connector = "└"
 	}
 	marker := ""
-	if active {
+	switch {
+	case dead:
+		marker = deadTabMarker
+	case active:
 		marker = activeTabMarker
 	}
 	prefix := fmt.Sprintf("%s%s %d ",

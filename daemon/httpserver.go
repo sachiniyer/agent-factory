@@ -392,7 +392,9 @@ func rpcHandlerCtx[Req any, Resp any](call func(context.Context, Req, *Resp) err
 		if err := call(ctx, req, &resp); err != nil {
 			status := httpStatusForTab(err)
 			var shaped interface{ HTTPStatus() int }
-			if IsDaemonAdmissionRetryable(err) {
+			if IsDaemonAdmissionRetryable(err) || IsDaemonStoppingErr(err) {
+				// A stopping daemon is unavailable too, though not one to
+				// retry against (#7440).
 				status = http.StatusServiceUnavailable
 			} else if errors.As(err, &shaped) {
 				// A refusal that names its own status (projectReboundError's
@@ -531,6 +533,14 @@ func writeHTTPSuccess(w http.ResponseWriter, r *http.Request, data any) {
 // writeHTTPError encodes err in a failure envelope with the given status. The
 // envelope body is always returned on error, never a bare status.
 func writeHTTPError(w http.ResponseWriter, r *http.Request, status int, err error) {
+	// A lifecycle refusal carries its code in the envelope, and its message
+	// without the code the control socket's text leads with (#7474). Only an
+	// unwrapped one: a handler that wraps a refusal ran, so its outcome is not
+	// one a client may retry, exactly as on the control socket.
+	if refusal, ok := err.(*lifecycleRefusalError); ok {
+		writeHTTPEnvelope(w, r, status, apiproto.FailureWithCode(refusal.refusal.Message, refusal.refusal.Code))
+		return
+	}
 	type codedError interface {
 		APIErrorCode() string
 	}

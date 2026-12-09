@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/sachiniyer/agent-factory/internal/fsprobe"
+	"github.com/sachiniyer/agent-factory/preflight"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
@@ -100,12 +102,21 @@ func retainsInertInstance(err error) bool {
 	return errors.As(err, &unknownScope) || errors.Is(err, tmux.ErrAccountEnvironmentRefresh)
 }
 
+// ErrReplacementNotDurable is a re-spawn refused because the replacement for a
+// refused conversation could not be recorded durably before it started (#7209
+// review R2-1). Nothing was spawned.
+var ErrReplacementNotDurable = errors.New("the replacement for a refused conversation could not be recorded durably before its spawn")
+
 // restoreDeferred reports a restore that was refused so the row can be kept
-// exactly as it was and retried later: a spawn-dir refusal (#5172) or a
-// possibly-live server behind an unverified socket (#4135). Nothing was spawned
-// or torn down under either, so the persisted binding must survive intact.
+// exactly as it was and retried later: a spawn-dir refusal (#5172), a
+// possibly-live server behind an unverified socket (#4135), or a replacement
+// that could not be made durable before its spawn (ErrReplacementNotDurable).
+// Nothing was spawned or torn down under any of them, so the persisted binding
+// must survive intact, and the row loads Lost for Recover, which writes the
+// replacement through its own persist hook.
 func restoreDeferred(err error) bool {
-	return errors.Is(err, tmux.ErrSpawnDirMissing) || errors.Is(err, tmux.ErrSessionSocketUnverified)
+	return errors.Is(err, tmux.ErrSpawnDirMissing) || errors.Is(err, tmux.ErrSessionSocketUnverified) ||
+		errors.Is(err, ErrReplacementNotDurable)
 }
 
 func finishLaunchTabFailure(firstTime bool, tmuxSession *tmux.TmuxSession, err error) error {
@@ -122,7 +133,11 @@ func finishLaunchTabFailure(firstTime bool, tmuxSession *tmux.TmuxSession, err e
 	// just decided to keep — the contradiction retainsInertInstance's own
 	// comment calls out. Mirror the two preserveAgentHandle sites in launch by
 	// sparing the agent from this error too.
-	if firstTime || tmuxSession == nil || retainsInertInstance(err) || restoreDeferred(err) {
+	//
+	// An unreadable project config is never a reason to tear anything down
+	// (#7077 review): it says nothing about the agent this load reattached, and
+	// the row's next load reads the config again. Spare the agent for it too.
+	if firstTime || tmuxSession == nil || retainsInertInstance(err) || restoreDeferred(err) || isProjectConfigUnknown(err) {
 		return err
 	}
 	if _, cleanupErr := tmuxSession.CloseAndWaitForPaneExit(); cleanupErr != nil {
@@ -141,4 +156,41 @@ func cleanupRespawnedAccountTabs(setupErr error, sessions []*tmux.TmuxSession) e
 		}
 	}
 	return setupErr
+}
+
+// worktreeStalledError is the agent-swap and account-swap paths' answer to a
+// look at the worktree that did not answer within its bound (fsprobe, #7279):
+// a WorktreeUnavailableError that says what to do, raised before anything is
+// torn down. nil when err is not that non-answer.
+func worktreeStalledError(title, workDir string, err error) error {
+	if !errors.Is(err, fsprobe.ErrProbeTimedOut) {
+		return nil
+	}
+	return &WorktreeUnavailableError{Title: title, WorktreePath: workDir, Err: fmt.Errorf(
+		"the filesystem holding %s did not answer, so af left the running agent alone; "+
+			"check that its mount (NFS, FUSE, sshfs) is responding, then retry the swap: %w", workDir, err)}
+}
+
+// worktreeLookupError is the swap paths' answer to a lookup of the worktree
+// that did not answer or failed (#7292): the actionable
+// WorktreeUnavailableError, raised before anything is torn down. A timeout
+// reads as worktreeStalledError does.
+func worktreeLookupError(title, workDir string, err error) error {
+	if stalled := worktreeStalledError(title, workDir, err); stalled != nil {
+		return stalled
+	}
+	return &WorktreeUnavailableError{Title: title, WorktreePath: workDir, Err: fmt.Errorf(
+		"a lookup on the filesystem holding %s failed, so af left the running agent alone; "+
+			"check that it is readable and its mount (NFS, FUSE, sshfs) is healthy, then retry the swap: %w", workDir, err)}
+}
+
+// swapPreflightCause is why a swap's replacement failed its launch preflight in
+// workDir: the worktree that did not answer (worktreeStalledError), raised
+// before anything is torn down, or preflight's own explanation of the program
+// (preflight.ProgramError) for any other failure.
+func swapPreflightCause(title, workDir, agent, command string, err error) error {
+	if stalled := worktreeStalledError(title, workDir, err); stalled != nil {
+		return stalled
+	}
+	return preflight.ProgramError(agent, command, err)
 }

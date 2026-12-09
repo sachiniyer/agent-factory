@@ -244,6 +244,68 @@ func (m *Manager) CreateTab(req CreateTabRequest) (CreateTabResponse, error) {
 	}, nil
 }
 
+// publishShellExitEdge is KickShellExitProbe's onChanged for a local instance:
+// a probe pass that stamped (or un-stamped) a shell row publishes the refreshed
+// projection under the repo ordering lock the other roster publishers hold
+// (repoStartLock, CreateTab's ordering contract) and the row-write lock the
+// admission-class whole-row writers hold — the row-write protocol of #6210/#6211
+// — so the event announces in the same order the roster mutations persisted and
+// a late pass can never regress a fresher admission write
+// (restore/recover/limit-resume/settlement) with its older snapshot. The tracked
+// check, taken inside the same hold, keeps a pass that outlived its session from
+// re-adding a killed row: m.instances maps a key to THE instance object, so
+// identity decides "still tracked", never a surviving title (#7944 review).
+//
+// The row-write lock is held from the fence re-check through the write, mirroring
+// persistPollChangeWithIdleEvidence: the admission writers
+// (persistUnderAdmission, persistSettlementUnderAdmission, rebuildTeardownNotify)
+// deliberately bypass repoStartLock (#6197), so without the row lock a restore's
+// targeted write could land between this snapshot and the persist and this older
+// whole-row snapshot (persistInstanceData replaces the matched row wholesale)
+// would then overwrite it. The fence re-check cedes to an in-flight op the same
+// way the poll does — the op's executor owns the durable row, and ForStorage
+// strips the transient op axis, so persisting here would store a pre-/mid-op
+// snapshot and regress the op's checkpoints across a daemon exit. Ceding only
+// defers the roster announcement; the next poll or snapshot re-projects the
+// stamp.
+//
+// The callback runs on the probe goroutine, so a blocked repoStartLock stalls
+// a background pass, never the poll loop or a snapshot. Persist-then-publish
+// mirrors CreateTab's order so no client reads a stamp that isn't durable.
+func (m *Manager) publishShellExitEdge(key string, inst *session.Instance) {
+	repoID, _ := splitDaemonInstanceKey(key)
+	repoStartLock := m.startLockForRepo(repoID)
+	repoStartLock.Lock()
+	defer repoStartLock.Unlock()
+
+	m.mu.Lock()
+	tracked := m.instances[key] == inst
+	m.mu.Unlock()
+	if !tracked {
+		return
+	}
+
+	// Hold the row-write lock from the snapshot through the write, the same span
+	// as persistPollChangeWithIdleEvidence, so an admission writer that bypasses
+	// repoStartLock cannot land a fresher row between this snapshot and the
+	// persist (#6210).
+	rowLock := m.rowWriteLockForRepo(repoID)
+	rowLock.Lock()
+	data := inst.ToInstanceData()
+	// Cede to an in-flight op: the op's executor owns the durable row, and
+	// persisting a pre-/mid-op snapshot could regress the op's checkpoints.
+	if data.InFlightOp != session.OpNone {
+		rowLock.Unlock()
+		return
+	}
+	err := persistInstanceData(repoID, data)
+	rowLock.Unlock()
+	if err != nil {
+		m.warn().Printf("shell-exit edge for %q could not persist (%v); publishing the in-memory roster anyway", inst.Title, err)
+	}
+	m.publishEvent(agentproto.EventSessionUpdated, data)
+}
+
 // tabTmuxNameByID returns the persisted tmux session name of the tab with this
 // stable id, or "" when it has none (a web/vscode tab) or the id is absent.
 func tabTmuxNameByID(tabs []session.TabData, id string) string {

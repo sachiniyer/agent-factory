@@ -104,11 +104,51 @@ type daemonLifecycle struct {
 	// which used to fail the actor until its restart budget ran out and wedge
 	// the upgrade permanently (#5693).
 	releaseRequested bool
-	// quiescing is set when this daemon has authorized an upgrade activation and is
-	// handing off. It closes admission (the daemon is about to exit) and drives the
-	// reported DaemonPhaseQuiescing so a stuck hand-off is visible, not silent.
+	// quiescing is set when this daemon stops admitting new work for good: it has
+	// authorized an upgrade activation and is handing off, or it is stopping. It
+	// closes admission (the daemon is about to exit) and drives the reported
+	// DaemonPhaseQuiescing so a stuck stop or hand-off is visible, not silent.
 	quiescing bool
+	// handoff says the quiescence is an upgrade hand-off (markQuiescing), whose
+	// refusals a client retries against the candidate taking over; without it
+	// the daemon is only stopping (markStopping, #7440).
+	handoff   bool
 	listeners DaemonListenerStatus
+
+	// handlers records every dispatched HTTP and control-socket handler, so a
+	// stop that cannot join them can name the ones it abandoned (#7393). It
+	// has its own mutex; mu does not guard it.
+	handlers inflightCalls
+
+	// stop is the daemon's stop clock, installed by runDaemon (#7416). The
+	// Shutdown RPC stamps it on acceptance; nil on a manager no daemon runs.
+	stop *stopClock
+}
+
+// inFlight returns the daemon's in-flight handler registry; nil-safe, so a
+// synthetic server without a lifecycle records nothing.
+func (l *daemonLifecycle) inFlight() *inflightCalls {
+	if l == nil {
+		return nil
+	}
+	return &l.handlers
+}
+
+// useStopClock installs the clock this daemon's stop deadline is measured from.
+func (l *daemonLifecycle) useStopClock(c *stopClock) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.stop = c
+}
+
+// stopClock returns the installed stop clock, or nil; both nil-safe to use.
+func (l *daemonLifecycle) stopClock() *stopClock {
+	if l == nil {
+		return nil
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.stop
 }
 
 const daemonBootIDBytes = 16
@@ -176,12 +216,26 @@ func (l *daemonLifecycle) markReady() error {
 	return nil
 }
 
-// markQuiescing moves a daemon into terminal quiescence: it stops admitting new
-// mutations and reports DaemonPhaseQuiescing. Upgrade activation calls it after
-// authorization; ordinary shutdown calls it before draining the control planes.
-// A daemon stuck in either drain is therefore visible rather than reporting ready.
-// Idempotent.
+// markQuiescing moves a daemon into terminal quiescence for an upgrade hand-off:
+// it stops admitting new mutations, refuses them as a hand-off (which a client
+// retries against the candidate taking over), and reports DaemonPhaseQuiescing.
+// Upgrade activation calls it after authorization. A daemon stuck in its drain
+// is therefore visible rather than reporting ready. Idempotent.
 func (l *daemonLifecycle) markQuiescing() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.quiescing = true
+	l.handoff = true
+	l.phase = DaemonPhaseQuiescing
+}
+
+// markStopping is markQuiescing for an ordinary stop: the same terminal
+// quiescence, but a refusal says the daemon is restarting or shutting down
+// rather than handing off (#7440, #7474); the stop's intent says which. A
+// client refused by a final stop is not retried into a daemon it would have to
+// start behind the caller's own stop. A hand-off already marked stays one: the
+// hand-off's own drain calls this too. Idempotent.
+func (l *daemonLifecycle) markStopping() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.quiescing = true
@@ -271,14 +325,45 @@ func (l *daemonLifecycle) isQuiescing() bool {
 // Manager.Ready by requireStateMutationAdmission.
 func (l *daemonLifecycle) mutationAdmissionError() error {
 	l.mu.RLock()
-	defer l.mu.RUnlock()
-	if l.quiescing {
-		return errDaemonQuiescing()
-	}
+	quiescing := l.quiescing
+	var probationErr error
 	if l.inProbationLocked() {
-		return errDaemonUpgradeProbation(l.transactionID)
+		probationErr = errDaemonUpgradeProbation(l.transactionID)
 	}
-	return nil
+	l.mu.RUnlock()
+	if quiescing {
+		return l.closedAdmissionRefusal()
+	}
+	return probationErr
+}
+
+// closedAdmissionRefusal is what a daemon that has stopped admitting work
+// answers, the same on both transports (#7474): an upgrade hand-off's refusal,
+// a restart's, or a final stop's. A restart and a hand-off are retried into
+// the daemon that follows; a final stop is not. A stop's intent may still be
+// settling while the stop reads its unit's job from systemd, and the refusal
+// waits for that within its hard bound (stopClock.restartIntended).
+func (l *daemonLifecycle) closedAdmissionRefusal() error {
+	l.mu.RLock()
+	handoff, stop := l.handoff, l.stop
+	l.mu.RUnlock()
+	switch {
+	case handoff:
+		return errDaemonQuiescing()
+	case stop.restartIntended():
+		return errDaemonRestarting()
+	default:
+		return errDaemonStopping()
+	}
+}
+
+// stoppingWithoutHandoff reports whether the daemon is stopping, for good or
+// to restart, rather than handing off to an upgrade. A delivery in such a
+// daemon must never ensure a daemon (#7474).
+func (l *daemonLifecycle) stoppingWithoutHandoff() bool {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.quiescing && !l.handoff
 }
 
 func (l *daemonLifecycle) snapshot() daemonLifecycleSnapshot {

@@ -1,17 +1,14 @@
 package app
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"time"
 
-	"github.com/sachiniyer/agent-factory/agentproto"
 	"github.com/sachiniyer/agent-factory/apiclient"
 	"github.com/sachiniyer/agent-factory/keys"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session"
-	"github.com/sachiniyer/agent-factory/ui"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
@@ -95,19 +92,22 @@ func (m *home) handleDefaultKeyPress(msg tea.KeyMsg, name keys.KeyName) (tea.Mod
 	case keys.KeyConfigEditor:
 		return m.showConfigEditor()
 
-	// Scrolling (each pane scrolls its own view, #1088)
+	// Scrolling (each pane scrolls its own view, #1088). With nothing
+	// scrollable the key answers rather than reading as dead (#7700).
 	case keys.KeyShiftUp:
 		m.syncPaneScrollOwners()
 		if pane, _ := m.focusedContentPane(); pane != nil {
 			pane.ScrollHalfPageUp()
+			return m, m.selectionChanged()
 		}
-		return m, m.selectionChanged()
+		return m, m.handleNotice(m.nothingToScrollNotice())
 	case keys.KeyShiftDown:
 		m.syncPaneScrollOwners()
 		if pane, _ := m.focusedContentPane(); pane != nil {
 			pane.ScrollHalfPageDown()
+			return m, m.selectionChanged()
 		}
-		return m, m.selectionChanged()
+		return m, m.handleNotice(m.nothingToScrollNotice())
 
 	// Focus ring (#1088): Tab cycles tree → open panes (in order) →
 	// automations. Tabs themselves are reached via the tree and the 1-9
@@ -158,6 +158,71 @@ func (m *home) handleDefaultKeyPress(msg tea.KeyMsg, name keys.KeyName) (tea.Mod
 	}
 }
 
+// errNothingToScroll is the answer the scroll keys owe when no pane can take
+// them (#7700): neither a focused pane nor a visible pane bound to the
+// selection's active tab exists — the same dead case focusedContentPane's
+// (nil, nil) return used to swallow.
+var errNothingToScroll = errors.New("nothing to scroll — no pane is showing the selected tab")
+
+// nothingToScrollNotice splits the #7700 refusal by what is on screen. When
+// the selection's tab shows only as a transient #1321 preview — rendered
+// inside a visible owner pane but bound to nothing — "no pane is showing the
+// selected tab" reads as contradicting the screen, and the refusal teaches no
+// remedy (#7971). That case says the view is a preview and names the way to a
+// scrollable pane through the open-pane key the user's [keys] config binds
+// (openPaneBindingHint, the same resolution the "hidden — too narrow" hint
+// uses) — never a hard-coded letter. Every other dead case keeps
+// errNothingToScroll byte for byte.
+func (m *home) nothingToScrollNotice() error {
+	txn := m.panePreviewTxn
+	if txn != nil && m.visiblePaneByID(txn.ownerPaneID) != nil {
+		if hint := openPaneBindingHint(); hint != "" {
+			return fmt.Errorf("preview only — %s to scroll", hint)
+		}
+		return errors.New("preview only — open a pane to scroll it")
+	}
+	return errNothingToScroll
+}
+
+// inFlightOpNotice names the non-teardown operation fencing a row's lifecycle
+// verbs (#7551): the op can arrive between the last painted frame and the key
+// press — the 750ms snapshot reconcile adopts daemon-owned ops onto the row
+// (adoptSnapshotOp) — so the fence was not on screen when the verb read as
+// offered. Naming what the row is doing beats the silence an unguarded press
+// got before, and beats the daemon's own "busy; try again" refusal a
+// dispatched RPC would surface instead. Teardown ops report through
+// IsTearingDown's own notices before this is reached.
+func inFlightOpNotice(inst *session.Instance) error {
+	switch inst.GetInFlightOp() {
+	case session.OpCreating:
+		return fmt.Errorf("session '%s' is still being created", inst.Title)
+	case session.OpRestoring:
+		return fmt.Errorf("session '%s' is already being restored", inst.Title)
+	case session.OpReplacing:
+		return fmt.Errorf("session '%s' is mid-handoff", inst.Title)
+	case session.OpRespawning:
+		return fmt.Errorf("session '%s' is resuming", inst.Title)
+	}
+	return nil
+}
+
+// noRowTargetNotice is the answer a cursor-row verb — o, Enter, F, c — owes
+// when its own row resolves no session at all (#7700). The row-verb rules
+// still apply: while the cursor rests on a section header marked with a
+// resting row's ▾, that row answers for itself through interactiveGuard —
+// the same fence the verb would have hit on the row itself. Every other
+// unresolvable row (a foreign section, the rail separator, an empty rail, or
+// a live-bound header the row-verb rules refuse to adopt) names the bare
+// absence, matching handleKill's nil case (#5373).
+func (m *home) noRowTargetNotice() tea.Cmd {
+	if sel := m.sidebar.RowVerbTarget(); sel != nil {
+		if err := interactiveGuard(sel); err != nil {
+			return m.handleGuardResult(err)
+		}
+	}
+	return m.handleNotice(errors.New("No session under the cursor"))
+}
+
 // handleKill handles the kill/delete session action against the sidebar's
 // row-verb target — the cursor's row, or the ▾-marked resting row while the
 // cursor rests on its section header (#4755). The confirmation only
@@ -167,7 +232,7 @@ func (m *home) handleDefaultKeyPress(msg tea.KeyMsg, name keys.KeyName) (tea.Mod
 func (m *home) handleKill() (tea.Model, tea.Cmd) {
 	selected := m.sidebar.RowVerbTarget()
 	if selected == nil {
-		return m, nil
+		return m, m.handleNotice(errors.New("No session under the cursor"))
 	}
 	// IsTearingDown BEFORE CanKill: a teardown-in-progress row now reports
 	// CanKill()==false (#2500), so checking CanKill first would fold this
@@ -177,14 +242,29 @@ func (m *home) handleKill() (tea.Model, tea.Cmd) {
 		return m, m.handleNotice(fmt.Errorf("session '%s' is already being deleted", selected.Title))
 	}
 	if !selected.CanKill() {
-		return m, nil
+		// A non-teardown in-flight op (create/restore/handoff/respawn) is the
+		// transient fence #7551's rapid verb hit; an id-less row cannot
+		// address the destructive API at all. Either way the press must say
+		// so rather than no-op silently (#5373 convention).
+		if notice := inFlightOpNotice(selected); notice != nil {
+			return m, m.handleNotice(notice)
+		}
+		return m, m.handleNotice(fmt.Errorf("session '%s' can't be deleted", selected.Title))
 	}
 
 	// Capture stable identity at confirmation-open time. A title may be reused
 	// while the modal is open, so every later phase resolves this target instead
 	// of whichever current row happens to carry the display title (#2358).
 	selectedTitle := selected.Title
-	target := captureSessionActionTarget(selected, m.repoID)
+	target := m.captureProjectActionTarget(selected)
+	// Capture liveness at press time. The kill dialog's loss description
+	// (including the W8.5 "archived without pushing" warning) is derived once,
+	// here, from the row's current state; the confirm-time closure re-checks it
+	// at the boundary, mirroring the sibling archive/restore verbs. A row that
+	// was ALREADY archived at press time already carried the W8.5 warning, so
+	// confirming it is informed consent; only a row that was LIVE at press time
+	// and has SINCE been archived by another client must be refused (see below).
+	wasArchivedAtPress := selected.IsArchived()
 
 	// Runs synchronously in the confirmation overlay's OnConfirm, on the
 	// event loop — keep it fast. Raising the optimistic OpKilling op here (not in
@@ -194,13 +274,48 @@ func (m *home) handleKill() (tea.Model, tea.Cmd) {
 	// composes to Deleting for rendering and survives non-terminal reconciles.
 	killAction := func() tea.Msg {
 		inst := m.resolveSessionActionTarget(target)
-		if inst != nil {
-			_ = inst.Transition(session.BeginKill())
-			return startKillMsg{target: target}
+		if inst == nil {
+			// The row was removed (e.g. by an external kill picked up by the
+			// background refresh) while the dialog was open; nothing to do.
+			return nil
 		}
-		// The row was removed (e.g. by an external kill picked up by the
-		// background refresh) while the dialog was open; nothing to do.
-		return nil
+		// Re-check state at the confirm boundary, mirroring the sibling archive
+		// and restore verbs: the 750ms snapshot poll reconciles rows in place and
+		// overlays deliberately outlive it, so a row that was LIVE at press time
+		// (press-time dialog ran the W8.2 off-box measurement and warned about
+		// the live workspace) can have settled to Archived while this dialog was
+		// open. The daemon supports killing an archived row and reaps its
+		// preserved workspace, and the press-time dialog never carried the W8.5
+		// "archived without pushing" framing the codebase promises before killing
+		// such a row — killing on that stale consent would destroy the preserved
+		// workspace with no warning. Refuse the confirm and let the user re-press:
+		// the in-place reconcile mirrors ArchivedWorkspace from the snapshot
+		// (app/sync_update.go), so a fresh press re-derives the dialog now
+		// carrying the W8.5 warning. A row that was archived at PRESS time
+		// (wasArchivedAtPress) already warned, so its confirm is informed.
+		if inst.IsArchived() && !wasArchivedAtPress {
+			// Unlike the sibling archive verb — whose silent refusal leaves the
+			// row where the user asked it to go — the requested delete has NOT
+			// happened here, so a silent close would read as accepted and leave
+			// the preserved session behind (#5373 convention). Surface a notice:
+			// the overlay's OnConfirm has already flipped state to stateDefault,
+			// so tell the user the state changed and they must re-press. A fresh
+			// press re-derives the dialog against the row's current state (the
+			// in-place reconcile mirrors ArchivedWorkspace above); confirmAction
+			// stashes the returned cmd as pendingConfirmMsg and handleStateConfirm
+			// forwards it onto the event loop (auto-clear included).
+			return m.handleNotice(fmt.Errorf(
+				"session '%s' was archived by another client while the delete dialog was open; press %s again to re-open the confirmation against its current state",
+				selectedTitle, keys.GlobalKeyBindings[keys.KeyKill].Help().Key))
+		}
+		// BeginKill is allowed-from-always, so this only fails under the illegal-
+		// transition test hook (production degrades a refusal to a soft error);
+		// mirror the sibling verbs and drop the emit rather than proceeding
+		// without the optimistic op.
+		if err := inst.Transition(session.BeginKill()); err != nil {
+			return nil
+		}
+		return startKillMsg{target: target}
 	}
 
 	// Kill force-removes the worktree and may force-delete the branch, so the
@@ -317,11 +432,13 @@ func (m *home) handleInstanceKilled(msg instanceKilledMsg) (tea.Model, tea.Cmd) 
 		// so a remote timeout cannot be recognized as uncertain there and must
 		// be routed here (#4824).
 		if errors.Is(msg.err, errDaemonUnresponsive) {
-			if !isRemoteTarget() {
+			// The offer is a modal, so not while the user is leaving this
+			// project (#7379); the outcome-unknown notice below says it instead.
+			if !isRemoteTarget() && !m.actionElsewhere(msg.target.repoID) {
 				return m, m.offerDaemonRestart(msg.target.title)
 			}
-			return m, m.handleError(mutationOutcomeError(
-				fmt.Sprintf("killing session '%s'", msg.target.title), "the sidebar", msg.err))
+			action, where := m.outcomeScope(fmt.Sprintf("killing session '%s'", msg.target.title), msg.target.repoID, msg.target.repoRoot)
+			return m, m.handleError(mutationOutcomeError(action, where, msg.err))
 		}
 		// The daemon may have torn the session down with only the reply lost
 		// (#4824). The fence still reverts above — holding it would strand the
@@ -329,10 +446,10 @@ func (m *home) handleInstanceKilled(msg instanceKilledMsg) (tea.Model, tea.Cmd) 
 		// anyone knows: the next snapshot removes it if the kill landed. Say so,
 		// rather than invite a second kill of a session that may be gone.
 		if mutationOutcomeUnknown(msg.err) {
-			return m, m.handleError(mutationOutcomeError(
-				fmt.Sprintf("killing session '%s'", msg.target.title), "the sidebar", msg.err))
+			action, where := m.outcomeScope(fmt.Sprintf("killing session '%s'", msg.target.title), msg.target.repoID, msg.target.repoRoot)
+			return m, m.handleError(mutationOutcomeError(action, where, msg.err))
 		}
-		return m, m.showRecovery("Cannot kill session", "The session is retained. "+msg.err.Error(), "Press any key to return to the session.", fmt.Errorf("failed to kill session '%s': %w", msg.target.title, msg.err))
+		return m, m.showSessionRecovery(msg.target.title, msg.target.repoID, msg.target.repoRoot, "Cannot kill session", "The session is retained. "+msg.err.Error(), "Press any key to return to the session.", fmt.Errorf("failed to kill session '%s': %w", msg.target.title, msg.err))
 	}
 
 	// A refresh may already have removed the row, or replaced it with a new
@@ -354,7 +471,7 @@ func (m *home) handleInstanceKilled(msg instanceKilledMsg) (tea.Model, tea.Cmd) 
 func (m *home) handleArchive() (tea.Model, tea.Cmd) {
 	selected := m.sidebar.GetSelectedInstance()
 	if selected == nil {
-		return m, nil
+		return m, m.handleNotice(errors.New("No session under the cursor"))
 	}
 	// IsTearingDown BEFORE the LifecycleAction gate: a teardown-in-progress row now
 	// reports LifecycleAction()==None (#2500), so gating first would fold this
@@ -362,17 +479,25 @@ func (m *home) handleArchive() (tea.Model, tea.Cmd) {
 	if selected.IsTearingDown() {
 		return m, m.handleNotice(fmt.Errorf("session '%s' is being deleted", selected.Title))
 	}
+	// A non-teardown in-flight op (create/restore/handoff/respawn) is the
+	// transient fence #7551's rapid verb hit: adopted onto the row between the
+	// painted frame and the press, it reports LifecycleAction()==None. Answer
+	// the press by name rather than dropping it silently (#5373 convention).
+	if notice := inFlightOpNotice(selected); notice != nil {
+		return m, m.handleNotice(notice)
+	}
 	lifecycleAction := selected.LifecycleAction()
 	if lifecycleAction == session.LifecycleActionNone {
-		return m, nil
+		return m, m.handleNotice(fmt.Errorf("session '%s' can't be archived", selected.Title))
 	}
 	title := selected.Title
-	target := captureSessionActionTarget(selected, m.repoID)
+	target := m.captureProjectActionTarget(selected)
 
 	// A resting (Archived/Lost/Dead) row has no live worktree/tmux to tear down;
-	// `a` does nothing. Restore is on its own key now (`r`).
+	// `a` archives nothing there — say so rather than no-op silently, and point
+	// at the restore key that owns that row's transition (#5373 convention).
 	if lifecycleAction != session.LifecycleActionArchive {
-		return m, nil
+		return m, m.handleNotice(fmt.Errorf("session '%s' is not live — restore it with %s", title, restoreKeyHint()))
 	}
 
 	// Live row → archive. Fail fast on the unarchivable session kinds for a
@@ -384,7 +509,7 @@ func (m *home) handleArchive() (tea.Model, tea.Cmd) {
 		return m, m.handleNotice(fmt.Errorf("cannot archive in-place session '%s': archive relocates the worktree, which it doesn't own", title))
 	}
 
-	message := fmt.Sprintf("Archive session '%s'?\n\nLocal: stop terminals and move the worktree to the archive.\nSandboxes: publish work, then remove the sandbox.\nRestore with %s.", title, restoreKeyHint())
+	message := fmt.Sprintf("Archive session %q?\n\nLocal: stop terminals and move the worktree to the archive.\nSandboxes: publish work, then remove the sandbox.\nShell and process tabs are not restored — restore brings back the agent tab and any web or VS Code tabs.\nRestore with %s.", title, restoreKeyHint())
 	return m, m.confirmAction(message, func() tea.Msg {
 		// Raise the optimistic OpArchiving op so the row visibly shows archiving
 		// while the RPC runs (#1195). It composes to Deleting for rendering; the
@@ -456,7 +581,7 @@ func (m *home) handleRestore() (tea.Model, tea.Cmd) {
 		// rather than no-op silently).
 		return m, m.handleNotice(fmt.Errorf("Session '%s' can't be restored", selected.Title))
 	}
-	target := captureSessionActionTarget(selected, m.repoID)
+	target := m.captureProjectActionTarget(selected)
 
 	// Only a resting (Archived/Lost/Dead) row can be restored; on a live row `r`
 	// restores nothing (archive is on `a`) — and says so (#5373).
@@ -473,7 +598,7 @@ func (m *home) handleRestore() (tea.Model, tea.Cmd) {
 func (m *home) archiveInstanceCmd(target sessionActionTarget) tea.Cmd {
 	archive := archiveSessionThroughDaemon
 	return func() tea.Msg {
-		if _, err := archive(target.archiveRequest()); err != nil {
+		if _, _, err := archive(target.archiveRequest()); err != nil {
 			log.ErrorLog.Printf("could not archive instance %q: %v", target.title, err)
 			return instanceArchivedMsg{target: target, err: err}
 		}
@@ -514,10 +639,10 @@ func (m *home) handleInstanceArchived(msg instanceArchivedMsg) (tea.Model, tea.C
 		// An archive whose reply was lost is not "retained" (#4824): the
 		// snapshot decides, and the user checks before archiving again.
 		if mutationOutcomeUnknown(msg.err) {
-			return m, m.handleError(mutationOutcomeError(
-				fmt.Sprintf("archiving session '%s'", msg.target.title), "the sidebar", msg.err))
+			action, where := m.outcomeScope(fmt.Sprintf("archiving session '%s'", msg.target.title), msg.target.repoID, msg.target.repoRoot)
+			return m, m.handleError(mutationOutcomeError(action, where, msg.err))
 		}
-		return m, m.showRecovery("Cannot archive session", "The session is retained. "+msg.err.Error(), "Press any key to return to the session.", fmt.Errorf("failed to archive session '%s': %w", msg.target.title, msg.err))
+		return m, m.showSessionRecovery(msg.target.title, msg.target.repoID, msg.target.repoRoot, "Cannot archive session", "The session is retained. "+msg.err.Error(), "Press any key to return to the session.", fmt.Errorf("failed to archive session '%s': %w", msg.target.title, msg.err))
 	}
 	if inst != nil {
 		// SetArchived is an unconditional projection-mirror: it copies the
@@ -533,101 +658,6 @@ func (m *home) handleInstanceArchived(msg instanceArchivedMsg) (tea.Model, tea.C
 		return m, tea.Batch(m.selectionChanged(), m.handleError(msg.err))
 	}
 	return m, m.selectionChanged()
-}
-
-// limitRetriedMsg reports completion of an async usage-limit manual retry
-// (#1146, `c`). On success the daemon cleared the limit and re-delivered the
-// prompt; a non-nil err is surfaced in the error box.
-type limitRetriedMsg struct {
-	target sessionActionTarget
-	err    error
-}
-
-// handleLimitRetry is the explicit retry verb (#1146, `c`). It resumes a usage-
-// limited session or, after the operator inspects its pane, retries an account
-// or agent handoff whose first mission submission could not be confirmed. The
-// daemon RPC may re-spawn and delivers a prompt, so it runs off the event loop
-// like the kill/archive commands rather than freezing the TUI.
-func (m *home) handleLimitRetry() (tea.Model, tea.Cmd) {
-	selected := m.sidebar.RowVerbTarget()
-	if selected == nil {
-		return m, nil
-	}
-	if selected.IsTearingDown() {
-		return m, m.handleNotice(fmt.Errorf("session '%s' is being deleted", selected.Title))
-	}
-	canRetry := selected.CanRetryPendingManualAccountSwapDelivery() ||
-		selected.CanRetryPendingHandoffMissionDelivery()
-	canConfirm := selected.CanConfirmPendingHandoffDelivery() ||
-		selected.CanConfirmPendingManualAccountSwapDelivery()
-	if !selected.LimitReached() && !canRetry && !canConfirm {
-		return m, m.handleNotice(fmt.Errorf("session '%s' is not blocked on a usage limit", selected.Title))
-	}
-	target := captureSessionActionTarget(selected, m.repoID)
-	// A confirmable pending delivery gives `c` two real verbs — resend the
-	// mission, or attest it already landed and retire it (#4429). The picker
-	// makes that the operator's explicit choice; without it a confirmable row
-	// would have `c` silently mean resend and the no-resend exit would exist
-	// on the CLI and web but not here.
-	if canConfirm {
-		// The picker's first row is whichever resume `c` would run. On a row that
-		// is only usage-limited that is the plain limit resume, which un-stalls
-		// the agent and does not resend the pending mission, so it must not be
-		// labelled as a resend.
-		resend := handoffResolveNoResend
-		switch {
-		case canRetry:
-			resend = handoffResolveResendMission
-		case selected.LimitReached():
-			resend = handoffResolveResumeLimit
-		}
-		return m.openHandoffResolvePicker(selected, target, resend)
-	}
-	return m, m.resumeFromLimitCmd(target)
-}
-
-// resumeFromLimitCmd runs the daemon resume (re-spawn if needed + re-deliver the
-// prompt + clear the limit state) off the event loop (#1146), mirroring
-// restoreInstanceCmd.
-func (m *home) resumeFromLimitCmd(target sessionActionTarget) tea.Cmd {
-	resume := resumeFromLimitThroughDaemon
-	return func() tea.Msg {
-		if err := resume(target.resumeFromLimitRequest()); err != nil {
-			if !apiclient.IsMutationCommitted(err) {
-				log.ErrorLog.Printf("could not resume limited session %q: %v", target.title, err)
-			}
-			return limitRetriedMsg{target: target, err: err}
-		}
-		return limitRetriedMsg{target: target}
-	}
-}
-
-// handleLimitRetried finalizes an async usage-limit retry. On success the daemon
-// has already cleared the limit + set Running and persisted; clear the local row
-// optimistically for instant feedback (the badge disappears without waiting for
-// the next snapshot reconcile). A committed settlement warning clears the row
-// too and remains visible as a completion message; a clean failure lands in the
-// error box.
-func (m *home) handleLimitRetried(msg limitRetriedMsg) (tea.Model, tea.Cmd) {
-	committedWarning := msg.err != nil && apiclient.IsMutationCommitted(msg.err)
-	if msg.err != nil && !committedWarning {
-		// The resume re-delivers the pending prompt, so one that may have landed
-		// is not reported as a failure to retry (#4824): a second `c` could
-		// deliver the prompt twice. The limit badge stays until the snapshot
-		// clears it.
-		if mutationOutcomeUnknown(msg.err) {
-			return m, m.handleError(mutationOutcomeError(
-				fmt.Sprintf("resuming session '%s'", msg.target.title), "the session's pane", msg.err))
-		}
-		return m, m.handleError(fmt.Errorf("failed to resume session '%s': %w", msg.target.title, msg.err))
-	}
-	if inst := m.resolveSessionActionTarget(msg.target); inst != nil {
-		inst.ClearLimitReached()
-	}
-	if committedWarning {
-		return m, m.showTransientMessage(fmt.Sprintf("Retry for '%s' completed, with warning: %v", msg.target.title, msg.err))
-	}
-	return m, nil
 }
 
 // handleInstanceRestored finalizes an async restore. The row already re-homed
@@ -657,10 +687,11 @@ func (m *home) handleInstanceRestored(msg instanceRestoredMsg) (tea.Model, tea.C
 			_ = inst.Transition(session.ClearOp())
 		}
 		if mutationOutcomeUnknown(msg.err) {
-			return m, m.handleError(mutationOutcomeError(
-				fmt.Sprintf("restoring session '%s'", msg.target.title), "the sidebar", msg.err))
+			action, where := m.outcomeScope(fmt.Sprintf("restoring session '%s'", msg.target.title), msg.target.repoID, msg.target.repoRoot)
+			return m, m.handleError(mutationOutcomeError(action, where, msg.err))
 		}
-		return m, m.handleError(fmt.Errorf("failed to restore session '%s': %w", msg.target.title, msg.err))
+		action, _ := m.outcomeScope(fmt.Sprintf("restore session '%s'", msg.target.title), msg.target.repoID, msg.target.repoRoot)
+		return m, m.handleError(fmt.Errorf("failed to %s: %w", action, msg.err))
 	}
 	if inst != nil && (inst.GetLiveness() == session.LiveLost || inst.GetLiveness() == session.LiveDead) {
 		_ = inst.Transition(session.ConfirmLive())
@@ -670,322 +701,4 @@ func (m *home) handleInstanceRestored(msg instanceRestoredMsg) (tea.Model, tea.C
 		return m, tea.Batch(refresh, m.handleError(msg.err))
 	}
 	return m, refresh
-}
-
-// handleEnter is the Enter verb (#1089 PR 2, RFC §2.3): enter INTERACTIVE
-// mode on the pane — every keystroke forwards to the agent/shell in place,
-// no full-screen takeover, Ctrl-] returns to nav.
-//
-// Enter resolves its target from context: a focused workspace pane owns Enter,
-// otherwise the SIDEBAR SELECTION owns Enter. The tree/nav path keeps the
-// #1233/#1236 stale-target fix because tree navigation re-homes the focus ring
-// on the tree before Enter is pressed; in that context Enter opens (or focuses)
-// the selected instance's pane, exactly like `s`, then enters it. But when the
-// ring is already on a pane, re-reading GetSelectedInstance would silently jump
-// input to whichever row the sidebar currently highlights (#1253).
-//
-// Bindings that cannot embed — remote instances, whose only local terminal is
-// the full-screen hook PTY — fall back to the full-screen attach Enter used to
-// do; dead/transitional sessions keep their guard errors.
-func (m *home) handleEnter() (tea.Model, tea.Cmd) {
-	// Ignore Enter entirely while a full-screen attach is starting or live
-	// (#1530): the transition hands stdout/stdin to tmux, so any Enter that
-	// arrives in that window must not kick off a second attach flow (or any
-	// other pane action). beginAttachTransition guards the attach funnel too;
-	// this stops the re-entry one step earlier, at the key handler. Both flags
-	// clear on detach.
-	if m.attachTransitioning || m.attached.Load() {
-		return m, nil
-	}
-	if m.panePreviewTxn != nil {
-		// A resting (Lost/Dead) row's Enter must RESTORE it, even with a workspace
-		// pane open (#2489). selectionChanged builds a preview txn for the cursor's
-		// instance with no liveness gate, so this branch — not the row path below —
-		// is where Enter lands in the common pane-open steady state; without this the
-		// commit would only surface the guard error and the restore would never fire.
-		// Same restoreIfResting the tree-row and `o` paths use, so all three agree.
-		if cmd, handled := m.restoreIfResting(m.sidebar.GetSelectedInstance()); handled {
-			m.cancelPanePreview(false)
-			return m, cmd
-		}
-		// Committing a sidebar tab-row preview is a tree-navigation action (the
-		// preview only exists while the tree cursor sits on a tab row), so this
-		// Enter selects/commits — it must NOT type into the agent (nil replay),
-		// exactly like the tree select path below (#1576).
-		//
-		// enterPane routes the committed target correctly for either kind: an
-		// embeddable tab enters interactive mode in place, while a remote /
-		// non-embeddable tab (liveSessionName == "") falls back to
-		// handleEnterPane's full-screen attach. Don't short-circuit the remote
-		// case here — that skipped the attach and forced a second Enter/`o`
-		// (#1601); letting enterPane run makes the first Enter attach, matching
-		// the focused-pane and tree paths.
-		p, commitCmd := m.commitPanePreviewReplace()
-		if p == nil {
-			return m, commitCmd
-		}
-		mod, interactCmd := m.enterPane(p, nil)
-		return mod, tea.Batch(commitCmd, interactCmd)
-	}
-	if p := m.focusedOpenPane(); p != nil {
-		// Enter on an already-focused pane: from the pane's point of view this
-		// is the first in-pane keystroke, so forward it into the agent on entry
-		// rather than swallowing it (#1576). Only this branch replays — the
-		// preview-commit above and the tree select below are navigation Enters.
-		enterKey := tea.KeyMsg{Type: tea.KeyEnter}
-		return m.enterPane(p, &enterKey)
-	}
-
-	sel := m.sidebar.GetSelection()
-
-	// Toggle expandable section headers (Instances and the Archived folder). The
-	// bottom Projects section is a focus-ring peer, not a tree row, so its Enter
-	// is handled in handleProjectsFocus, not here (#1588 follow-up).
-	if sel.IsHeader && (sel.Kind == ui.SectionInstances || sel.Kind == ui.SectionArchived) {
-		m.sidebar.ToggleSection()
-		return m, m.selectionChanged()
-	}
-	// Only instance/tab rows enter a pane; anything else (e.g. an automations
-	// row) is a no-op, as before.
-	if sel.Kind != ui.SectionInstances && sel.Kind != ui.SectionArchived {
-		return m, nil
-	}
-	// Instance selected — in either the Instances tree or the Archived folder
-	// (#1028). A resting (Lost/Dead/archived) row is not embeddable: rather than
-	// surfacing the guard's "press <key> to restore" fence, Enter restores it — with a
-	// confirm first when that would re-provision a remote sandbox (#2489). Any other
-	// non-embeddable state still surfaces interactiveGuard's error. (This is the
-	// no-preview path — an archived row cancels its preview; the Lost/Dead pane-open
-	// case is handled by the preview branch above.)
-	selected := m.sidebar.GetSelectedInstance()
-	if selected == nil || selected.IsCreating() {
-		return m, nil
-	}
-	if cmd, handled := m.restoreIfResting(selected); handled {
-		return m, cmd
-	}
-	if err := interactiveGuard(selected); err != nil {
-		return m, m.handleGuardResult(err)
-	}
-	if err := webTabAttachGuard(selected, m.store.ActiveTab()); err != nil {
-		return m, m.handleNotice(err)
-	}
-	if liveSessionName(selected, m.store.ActiveTab()) == "" {
-		// Not embeddable (remote): the old full-screen attach flow.
-		return m.attachSelected(selected)
-	}
-	// Open (or focus) the selection's pane — the `s`/open semantics — then
-	// enter it. The pane pointer is captured here, at Enter-press time (#716),
-	// for the deferred activation.
-	_, cmd := m.openOrFocusPane(selected, m.store.ActiveTab())
-	p := m.store.FindOpenPane(selected, m.store.ActiveTab())
-	if p == nil {
-		return m, cmd
-	}
-	mod, interactCmd := m.requestInteractive(p, nil)
-	return mod, tea.Batch(cmd, interactCmd)
-}
-
-// restoreKeyHint is the configured restore key, named in copy so a
-// Lost/Dead/archived session's off-ramp points at the in-TUI action rather than
-// a shell command the user would have to leave the interface to run (#2479). It
-// reads the live binding, so a rebound restore key names itself.
-func restoreKeyHint() string {
-	return keys.GlobalKeyBindings[keys.KeyRestore].Help().Key
-}
-
-// interactiveGuard returns the user-facing error that fences Enter off a
-// session in a state it cannot be entered or attached in — shared by the
-// interactive and full-screen paths (the #935 dead-tmux error, the Deleting
-// fence, the #1108 Lost fence). A nil error does NOT mean embeddable (see
-// liveSessionName); nil instance and Loading are the caller's silent no-op
-// cases.
-func interactiveGuard(inst *session.Instance) error {
-	if inst == nil || inst.IsCreating() {
-		return nil
-	}
-	if inst.IsTearingDown() {
-		return fmt.Errorf("session '%s' is being deleted", inst.Title)
-	}
-	if inst.UserKilled() {
-		return fmt.Errorf("session '%s' was killed and is pending deletion", inst.Title)
-	}
-	if inst.GetInFlightOp() == session.OpRestoring {
-		// Restore in flight (#1210/#1300): archived rows are re-homed into
-		// Instances while the daemon moves/spawns, and Lost/Dead rows keep their
-		// unavailable liveness until recovery completes.
-		return fmt.Errorf("session '%s' is being restored", inst.Title)
-	}
-	if inst.GetLiveness() == session.LiveLost {
-		// Lost (#1108): the backing tmux session vanished with no kill on
-		// record. Entering or attaching is impossible right now; say what
-		// happened — same explicit-feedback contract as the Deleting path
-		// (#935). Checked before TmuxAlive so the specific message wins.
-		//
-		// Restore is a key IN this interface, so the off-ramp names the key, not
-		// a shell command the user would have to leave the TUI to run (#2479).
-		return fmt.Errorf("session '%s' was lost — press %s to restore", inst.Title, restoreKeyHint())
-	}
-	if inst.GetLiveness() == session.LiveDead {
-		return fmt.Errorf("session '%s' is no longer running — press %s to restore", inst.Title, restoreKeyHint())
-	}
-	if inst.GetLiveness() == session.LiveArchived {
-		// Archived (#1028): the user tore the session down and its worktree was
-		// moved to the global archive dir; there is no tmux to enter or attach.
-		// Point at the off-ramp (restore) rather than a bare "not running" —
-		// same explicit-feedback contract as Lost/Deleting. Checked before
-		// TmuxAlive so the specific message wins.
-		return fmt.Errorf("session '%s' is archived — press %s to restore", inst.Title, restoreKeyHint())
-	}
-	if !inst.TmuxAlive() {
-		// Not a designed refusal, unlike every fence above. Those all describe a
-		// state the projection already knows about and offer an off-ramp; this one
-		// fires when a row still projects as RUNNING and the fresh probe disagrees
-		// — the session vanished with no kill on record, or (TmuxAlive collapses
-		// IsAlive's tri-state) tmux could not be asked at all. This guard is the
-		// component that DISCOVERS that, so it must reach ERROR monitoring rather
-		// than be filed as ordinary user feedback.
-		return livenessDiscovery{cause: fmt.Errorf("session '%s' is no longer running", inst.Title)}
-	}
-	return nil
-}
-
-// errSessionLivenessUnexpected marks the one interactiveGuard result that is a
-// discovered failure rather than a designed fence, so callers can route it by
-// KIND instead of re-deriving the distinction at each site.
-var errSessionLivenessUnexpected = errors.New("session liveness contradicted the projection")
-
-// livenessDiscovery carries that mark WITHOUT putting it in front of the user.
-// A plain `fmt.Errorf("%w: …", sentinel, …)` would prepend the sentinel's text
-// to the transient status line and the log, so the operator would read an
-// internal classification phrase instead of the specific, actionable sentence
-// the guard composed. Error() delegates to the cause; only errors.Is sees the
-// marker, via the multi-error Unwrap.
-type livenessDiscovery struct{ cause error }
-
-func (e livenessDiscovery) Error() string   { return e.cause.Error() }
-func (e livenessDiscovery) Unwrap() []error { return []error{e.cause, errSessionLivenessUnexpected} }
-
-// handleGuardResult routes an interactiveGuard/webTabAttachGuard error to the
-// severity its KIND deserves: a fence the user ran into is a notice, a liveness
-// contradiction the guard just discovered is an error. Every guard call site
-// goes through here so the two can never drift apart per site (#2575).
-func (m *home) handleGuardResult(err error) tea.Cmd {
-	if errors.Is(err, errSessionLivenessUnexpected) {
-		return m.handleError(err)
-	}
-	return m.handleNotice(err)
-}
-
-// handleAttach is the full-screen attach verb (`o`; the pre-#1089-PR-2
-// Enter): attach the FOCUSED pane's (instance, tab) full-screen (#1088), or
-// the tree selection's. The attach path itself is untouched: the same
-// attachOverlayCallbackFn seam, `attached` gate, and SIGKILL-bounded detach.
-func (m *home) handleAttach() (tea.Model, tea.Cmd) {
-	if p := m.focusedOpenPane(); p != nil {
-		return m.handleEnterPane(p)
-	}
-	sel := m.sidebar.GetSelection()
-	// Accept both the Instances tree and the Archived folder (#1028): a resting
-	// (Lost/Dead/archived) row is non-attachable, so `o` restores it — with a
-	// confirm first when that would re-provision a remote sandbox (#2489) — rather
-	// than surfacing the guard's "press <key> to restore" fence; any other non-attachable
-	// state surfaces interactiveGuard's error rather than a silent no-op.
-	if sel.IsHeader || (sel.Kind != ui.SectionInstances && sel.Kind != ui.SectionArchived) {
-		return m, nil
-	}
-	selected := m.sidebar.GetSelectedInstance()
-	if selected == nil || selected.IsCreating() {
-		return m, nil
-	}
-	if cmd, handled := m.restoreIfResting(selected); handled {
-		return m, cmd
-	}
-	if err := interactiveGuard(selected); err != nil {
-		return m, m.handleGuardResult(err)
-	}
-	if err := webTabAttachGuard(selected, m.store.ActiveTab()); err != nil {
-		return m, m.handleNotice(err)
-	}
-	return m.attachSelected(selected)
-}
-
-// webTabAttachGuard fences attach/enter off a browser-only tab (web or vscode):
-// neither has a PTY to attach or embed, so instead of a doomed WS-PTY
-// subscription the TUI surfaces a message pointing the user at the web UI. A nil
-// error means the tab is attachable.
-func webTabAttachGuard(inst *session.Instance, tabIdx int) error {
-	if inst == nil {
-		return nil
-	}
-	tabs := inst.GetTabs()
-	if tabIdx < 0 || tabIdx >= len(tabs) {
-		return nil
-	}
-	switch tabs[tabIdx].Kind {
-	case session.TabKindWeb:
-		return fmt.Errorf("this is a web tab (%s) — view it in the web UI or open the URL in a browser",
-			agentproto.RedactAccessTokenURL(tabs[tabIdx].URL))
-	case session.TabKindVSCode:
-		return fmt.Errorf("this is a VS Code tab — view it in the web UI; a terminal can't render the editor")
-	case session.TabKindDocs:
-		return fmt.Errorf("this is a Proposal tab — the proposal editor is web only; view it in the web UI")
-	default:
-		return nil
-	}
-}
-
-// attachSelected runs the tree-selection full-screen attach flow for a
-// guarded (non-nil, non-Loading, non-Deleting, tmux-alive) instance.
-//
-// The instance is captured at keypress time — the synchronous moment the
-// selection is provably current. For first-time attachers the attach is
-// deferred until the help overlay is dismissed, and a background refresh can
-// drift the selection onto a different instance in the meantime; the
-// callbacks must attach to this captured instance, not re-read the live
-// selection (#716).
-func (m *home) attachSelected(selected *session.Instance) (tea.Model, tea.Cmd) {
-	return m.attachInstanceTab(selected, m.store.ActiveTab(), "handleEnter-sidebar", "handleEnter-terminal")
-}
-
-// attachInstanceTab runs the full-screen attach flow for a captured
-// instance+tab binding. Callers pass the tab index captured at keypress time
-// (#716), before help-overlay deferral can let selection or active tab drift.
-func (m *home) attachInstanceTab(instance *session.Instance, tabIdx int, agentLabel, terminalLabel string) (tea.Model, tea.Cmd) {
-	label := agentLabel
-	if tabIdx != 0 {
-		label = terminalLabel
-	}
-	// EVERY session — local or remote, agent tab 0 or a shell/process tab —
-	// attaches CLIENT-side as a WS PTY subscriber over the daemon socket
-	// (apiclient.AttachStream, #1592 Phase 2 PR7). The daemon resolves the byte
-	// source via instance.AgentServer(), which is a local broker for a local
-	// session and a remoteAgentServer proxy for a docker/ssh/hook one, so
-	// locality is the DAEMON's concern and the client needs no branch on it.
-	//
-	// Do not reintroduce a Capabilities().Workspace branch that routes remote
-	// sessions through the Backend: that branch is what broke remote attach
-	// outright (#1837), because #1592 Phase 4 PR7 had already turned every remote
-	// backend's attach into a routing-invariant error. #1852 then deleted the
-	// backend attach surface entirely, so there is no longer anything to branch
-	// to — reintroducing one would not compile, which is the point.
-	//
-	// instance + repoID are captured here at keypress so a deferred attach (help
-	// overlay open) targets the captured session, not a drifted selection (#716).
-	repoID := m.repoID
-	target := captureSessionActionTarget(instance, repoID)
-	attach := func() (chan struct{}, error) {
-		// Address the attach by the tab's stable id (#1738) so a reorder/close can't
-		// misroute the full-screen stream; empty falls back to the ordinal. The
-		// session axis is addressed the same way — by stable id when the record
-		// has one — so a same-title replacement between keypress and dial does
-		// not receive the user's keystrokes.
-		tabID, _ := instance.TabIDAt(tabIdx)
-		return attachStreamFn(context.Background(), streamAddress(instance, repoID), tabID, tabIdx)
-	}
-	return m.showHelpScreen(helpAttach(instance, tabIdx), func() tea.Cmd {
-		return m.beginAttachTransition(func() tea.Cmd {
-			return attachOverlayCallbackFn(m, target, label, "", attach)
-		})
-	})
 }

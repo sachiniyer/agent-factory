@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -11,7 +10,6 @@ import (
 	"github.com/sachiniyer/agent-factory/apiclient"
 	"github.com/sachiniyer/agent-factory/apiproto"
 	"github.com/sachiniyer/agent-factory/config"
-	"github.com/sachiniyer/agent-factory/internal/pathutil"
 	"github.com/sachiniyer/agent-factory/log"
 
 	"github.com/sachiniyer/agent-factory/ui/overlay"
@@ -124,7 +122,23 @@ func (m *home) handleProjectRebound(msg projectReboundMsg) (tea.Model, tea.Cmd) 
 		m.refreshSidebarProjects()
 		return m, m.handleError(fmt.Errorf("Rebind of %s · outcome unknown · check the project list", msg.name))
 	}
-	m.refreshSidebarProjects()
+	// The completion CONFIRMED the record moved — err is nil or the move
+	// committed — so the old binding is dead even where the refresh's registry
+	// read lands degraded and cannot prove the absence. Tombstone it before
+	// the refresh, so the preserving merge cannot resurrect the old root and
+	// checkout id from the last-known set (#7522 review). The row's repo id
+	// rides the tombstone so a later CLEAN read can re-attach the record's
+	// provenance to a row an earlier degraded apply already stripped.
+	m.noteProjectRebound(msg.projectID, msg.oldRepoID)
+	// The refresh resolves every root the follow compares in the same phase as
+	// its registry read, so the reply holds Update for one bound in total even
+	// when the root the rebind moved AWAY from — no longer in the registry — is
+	// the one on a dead mount (#7397 review R1). The binding the notice names
+	// and the follow targets is then read from the view that refresh installed:
+	// the registry state the Projects section now shows, so a newer rebind by
+	// another client is never displayed while an older one is followed.
+	m.refreshSidebarProjectsResolving(rebindFollowPaths(msg, m.repoRoot))
+	follow := m.renderedRebindFollow(msg)
 	if owned {
 		m.closeProjectPicker()
 	}
@@ -138,12 +152,12 @@ func (m *home) handleProjectRebound(msg projectReboundMsg) (tea.Model, tea.Cmd) 
 		// client may have rebound the project again since this request committed.
 		// A record that is gone (or unreadable) gets a root-free message.
 		text := fmt.Sprintf("Rebound project '%s'", msg.name)
-		if root, ok := registeredProjectRoot(msg.projectID); ok {
-			text = fmt.Sprintf("Rebound project '%s' to %s", msg.name, root)
+		if follow.bound {
+			text = fmt.Sprintf("Rebound project '%s' to %s", msg.name, follow.root)
 		}
 		notice = m.showTransientMessage(text)
 	}
-	model, followCmd := m.followActiveRebind(msg)
+	model, followCmd := m.followActiveRebind(msg, follow)
 	return model, tea.Batch(notice, followCmd)
 }
 
@@ -169,21 +183,29 @@ var rebindConflictRefreshTimeout = 10 * time.Second
 // treats as "session rows unknown, registry truth still applies".
 func (m *home) rebindConflictSnapshotCmd(msg projectReboundMsg) tea.Cmd {
 	fetch := allReposSnapshotFetcher
+	mutationSeq := m.projectMutationSeq // the mutation count this fetch starts from
+	// A conflict rebuild's fetch is an off-loop snapshot poll just like the
+	// background one: a delete that completes while it is in flight must keep
+	// its tombstone until this fetch lands, or this poll's pre-delete rows
+	// re-enter the deleted repo (#7522 review).
+	m.noteSnapshotFetchStarted(mutationSeq)
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), rebindConflictRefreshTimeout)
 		defer cancel()
-		data, err := fetch(ctx)
+		data, skipped, err := fetch(ctx)
 		if err != nil && ctx.Err() != nil {
 			err = fmt.Errorf(
 				"rebind conflict refresh timed out after %s — the form re-arms on the daemon's refusal alone",
 				rebindConflictRefreshTimeout)
 		}
 		return rebindConflictSnapshotMsg{
-			token:     msg.token,
-			projectID: msg.projectID,
-			refusal:   msg.err,
-			data:      data,
-			fetchErr:  err,
+			token:       msg.token,
+			projectID:   msg.projectID,
+			refusal:     msg.err,
+			data:        data,
+			skipped:     skipped,
+			fetchErr:    err,
+			mutationSeq: mutationSeq,
 		}
 	}
 }
@@ -195,8 +217,22 @@ func (m *home) rebindConflictSnapshotCmd(msg projectReboundMsg) tea.Cmd {
 // A picker closed or swapped in between keeps nothing of this reply; the form
 // it re-arms would name a root nobody is waiting on.
 func (m *home) handleRebindConflictSnapshot(msg rebindConflictSnapshotMsg) (tea.Model, tea.Cmd) {
+	// The conflict fetch is no longer in flight: retire it before the sidebar
+	// refresh, so the tombstone clear in applySidebarProjects below gates on
+	// the landing poll's own observedAtSeq and any OTHER in-flight fetch, not
+	// on this one (#7522 review).
+	m.noteSnapshotFetchLanded(msg.mutationSeq)
+	// The conflict-time reply's skipped set applies with its rows (#6986): a
+	// successful fetch rewrites the retained set, a failed one leaves it.
+	if msg.fetchErr == nil {
+		m.applySkippedRepos(msg.skipped)
+	}
 	fresh, degraded := m.buildProjectListFrom(msg.data)
-	m.applySidebarProjects(fresh, degraded, msg.fetchErr)
+	m.applySidebarProjects(fresh, degraded, msg.fetchErr, msg.mutationSeq)
+	// Tombstoned rows never land in the picker's rebuilt set either — the
+	// sidebar's own apply already ran the same filter on its copy (#7522
+	// review).
+	fresh = m.dropSessionGoneRows(fresh, degraded)
 	if m.projectPickerOverlay == nil || m.state != stateSwitchProject ||
 		!m.projectPickerOverlay.OwnsRebindReply(msg.token) {
 		return m, nil
@@ -229,8 +265,18 @@ func (m *home) handleRebindConflictSnapshot(msg rebindConflictSnapshotMsg) (tea.
 		// the registry-side union, so rebuilding wholesale would drop every
 		// session-derived row and zero the counts the daemon still runs. Keep
 		// the picker's session-derived rows and re-attach their counts; only
-		// registry truth replaces registry truth (#4888 review).
-		m.projectPickerOverlay.SetRebindConflictPreserving(text, fresh, degraded)
+		// registry truth replaces registry truth (#4888 review). Rows the
+		// session itself just deleted or rebound are proven absent by the
+		// mutations, though — the merge must not resurrect them (#7522 review).
+		// And a row an earlier degraded apply stripped needs its provenance
+		// re-attached under this healthy read, or the coalesce grafts the
+		// recovered registration onto the stale root (#7522 review).
+		old := m.dropSessionGoneRows(m.projectPickerOverlay.Projects(), degraded)
+		if !degraded {
+			old = m.reconcileGoneRebindRows(old, fresh)
+		}
+		m.projectPickerOverlay.SetRebindConflict(text,
+			overlay.MergePreservingSessionRows(old, fresh, degraded))
 		return m, nil
 	}
 	if degraded {
@@ -243,7 +289,7 @@ func (m *home) handleRebindConflictSnapshot(msg rebindConflictSnapshotMsg) (tea.
 		// flag preserves each record whose absence was never established, and
 		// the merge grafts a same-repo session row onto the stale identity.
 		m.projectPickerOverlay.SetRebindConflict(text,
-			overlay.MergePreservingSessionRows(registryBackedRows(m.projectPickerOverlay.Projects()), fresh, true))
+			overlay.MergePreservingSessionRows(m.dropSessionGoneRows(registryBackedRows(m.projectPickerOverlay.Projects()), true), fresh, true))
 		return m, nil
 	}
 	m.projectPickerOverlay.SetRebindConflict(text, fresh)
@@ -265,56 +311,93 @@ func rebindOutcomeUnknown(err error) bool {
 // followActiveRebind moves the TUI's scope after a CONFIRMED rebind of the
 // project it is scoped to. It follows the registry, never the reply's echo:
 // another client may have rebound or deleted the project since this request
-// committed, and the Projects section just re-read that newer state. A record
+// committed, and the Projects section just re-read that newer state — follow
+// is built from that very read. A record
 // that is gone, a registry that cannot be read, or a record still naming the
 // root it recorded (a no-op rebind, or one another client moved back) leaves
 // the scope where it is. Unknown outcomes never reach it.
-func (m *home) followActiveRebind(msg projectReboundMsg) (tea.Model, tea.Cmd) {
-	if !m.rebindMovedActiveProject(msg) {
+func (m *home) followActiveRebind(msg projectReboundMsg, follow rebindFollow) (tea.Model, tea.Cmd) {
+	if !follow.bound || !m.rebindMovedActiveProject(msg, follow.spellings) {
 		return m, nil
 	}
-	root, ok := registeredProjectRoot(msg.projectID)
+	root, repoID, checkoutID := follow.root, follow.repoID, follow.checkoutID
 	// "Did the record move" compares registry to registry: the recorded root
 	// when the rebind was sent against the one now. The row's display root can
 	// come from another source, and an unmoved record would then look moved.
-	recorded := msg.oldRegistryRoot
-	if recorded == "" {
-		recorded = msg.oldRoot
-	}
-	if !ok || samePath(root, recorded) || samePath(root, m.repoRoot) {
+	recorded := rebindRecordedRoot(msg)
+	if follow.spellings.same(root, recorded) || follow.spellings.same(root, m.repoRoot) {
 		return m, nil
 	}
-	return m.switchToProjectRoot(root)
+	// The follow-up probes the root the registry binds NOW, passing the SAME
+	// record's identity the other selection entry points (sidebar Enter, mouse
+	// click, picker Enter) carry. verifyBindingStillCurrent vouches for the
+	// identity only at the write instant — the registry comment says the record
+	// is last-known and drift is repaired by a later rebind, and another client
+	// may even have rebound this record since this request committed — so
+	// between the commit and this probe the checkout at the followed root may
+	// have drifted: de-gitted into an enclosing repo, or replaced by a different
+	// clone (#7109). The record's RepoID/CheckoutID (from the same binding read
+	// as the root, so root and identity stay consistent even if another client
+	// moved the record between the reply and the follow) arm the local branch's
+	// repo-id and checkout-marker guards, so a root that no longer holds the
+	// registered checkout is refused rather than silently re-scoping sessions,
+	// tasks and the program onto a foreign repo — the exact silent adoption
+	// #7109/#7116 closed on the three row-selection paths but left open on this
+	// one. A rebind writes a real identity (never empty, never invented) and a
+	// checkout marker, so the passed identity matches the probe only at a
+	// healthy root; it fails closed on exactly the drift it should refuse.
+	return m.switchToProjectRoot(root, repoID, checkoutID)
 }
 
-// samePath compares two roots under the #2110 spelling rule; an empty side
-// never matches.
-func samePath(a, b string) bool {
-	return a != "" && b != "" &&
-		pathutil.ResolveForCompare(filepath.Clean(a)) == pathutil.ResolveForCompare(filepath.Clean(b))
+// rebindFollow is where the registry the Projects section renders binds a
+// rebound project, and the spellings of every root the follow compares, all
+// from the one read the reply's refresh made.
+type rebindFollow struct {
+	root, repoID, checkoutID string
+	bound                    bool
+	spellings                pathSpellings
 }
 
-// registeredProjectRoot returns the root the registry binds project id to now,
-// or false when no readable record has that id.
-func registeredProjectRoot(id string) (string, bool) {
-	projects, err := config.ListProjects()
-	if err != nil {
-		return "", false
+// renderedRebindFollow builds the follow from the view the reply's refresh just
+// installed, so it targets exactly the binding on screen. In remote mode the
+// section renders the target's cached registry, which nothing re-reads between
+// the rebind and its reply — it would name the root the project just left — so
+// there is no binding to name or follow there, as there was none before: the
+// local registry holds no record of the target's projects. The next poll shows
+// where the project landed.
+func (m *home) renderedRebindFollow(msg projectReboundMsg) rebindFollow {
+	if isRemoteTarget() || m.registryView == nil {
+		return rebindFollow{}
 	}
-	for _, p := range projects {
-		if p.ID == id {
-			return p.Root, true
-		}
+	record, ok := m.registryView.binding(msg.projectID)
+	return rebindFollow{
+		root: record.Root, repoID: record.RepoID, checkoutID: record.CheckoutID,
+		bound: ok, spellings: m.registryView.spellings,
 	}
-	return "", false
+}
+
+// rebindFollowPaths is every root followActiveRebind compares that the
+// registry read does not already cover: the root the rebind was sent against,
+// the row's, and the active one. The root bound now is a registry root.
+func rebindFollowPaths(msg projectReboundMsg, activeRoot string) []string {
+	return []string{rebindRecordedRoot(msg), msg.oldRoot, activeRoot}
+}
+
+// rebindRecordedRoot is the registry root the rebind was sent against, or the
+// row's root when the row carried none.
+func rebindRecordedRoot(msg projectReboundMsg) string {
+	if msg.oldRegistryRoot != "" {
+		return msg.oldRegistryRoot
+	}
+	return msg.oldRoot
 }
 
 // rebindMovedActiveProject reports whether a rebind moved the project the TUI
 // is scoped to: the row's aggregation identity is the active repoID, or its
 // root is the active root.
-func (m *home) rebindMovedActiveProject(msg projectReboundMsg) bool {
+func (m *home) rebindMovedActiveProject(msg projectReboundMsg, spellings pathSpellings) bool {
 	if msg.oldRepoID != "" && msg.oldRepoID == m.repoID {
 		return true
 	}
-	return samePath(msg.oldRoot, m.repoRoot)
+	return spellings.same(msg.oldRoot, m.repoRoot)
 }

@@ -2,7 +2,6 @@ package session
 
 import (
 	"fmt"
-	"time"
 )
 
 // Two-axis session state (#1195 Phase 1b).
@@ -148,7 +147,7 @@ func opIsTeardown(op InFlightOp) bool {
 // a worktree the daemon cannot reach, and Restore's live recheck would refuse
 // — both verbs fail on press exactly like the #2500 fence above, so the flag
 // hides them for the outage's duration while Kill stays available.
-func lifecycleActionFor(id, title string, liveness Liveness, op InFlightOp, startupStateUnknown, userKilled, pendingAccountSwap, unreachable, pruned bool) LifecycleAction {
+func lifecycleActionFor(id, title string, liveness Liveness, op InFlightOp, startupStateUnknown, userKilled, pendingAccountSwap, pendingSwapCommitted, unreachable, pruned bool) LifecycleAction {
 	// A pruned row's worktree is gone by design: restore would refuse it by naming
 	// the kept branch, so projecting the verb offers a control that can never
 	// succeed (#5189).
@@ -156,7 +155,22 @@ func lifecycleActionFor(id, title string, liveness Liveness, op InFlightOp, star
 		return LifecycleActionNone
 	}
 	if id == "" || op == OpCreating || op == OpReplacing || op == OpRespawning || op == OpRestoring ||
-		opIsTeardown(op) || startupStateUnknown || userKilled || pendingAccountSwap || unreachable {
+		opIsTeardown(op) || startupStateUnknown || userKilled || unreachable {
+		return LifecycleActionNone
+	}
+	if pendingAccountSwap {
+		// A pending swap on a live row still refuses every verb: the committed
+		// transaction's own retry owns it (#6773). A row whose runtime is
+		// recorded gone under that swap is different — but only a COMMITTED
+		// record gets the restore door, which routes through the swap's own
+		// recovery under the committed incoming account (#8022). An
+		// undecidable record's restore always refuses, so the row offers no
+		// verb at all — its exits (--delivered, kill) live on other axes.
+		// Archive still refuses on the record, so it must not be the verb
+		// offered here either way.
+		if (liveness == LiveLost || liveness == LiveDead) && pendingSwapCommitted {
+			return LifecycleActionRestore
+		}
 		return LifecycleActionNone
 	}
 	// The daemon refuses archive and restore of the reserved root session
@@ -221,7 +235,7 @@ func canKillFor(id string, op InFlightOp) bool {
 func (i *Instance) LifecycleAction() LifecycleAction {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
-	return lifecycleActionFor(i.ID, i.Title, i.liveness, i.inFlightOp, i.startupStateUnknown, i.userKilled, i.pendingAccountSwap != nil, i.unreachableDataLocked() != nil, !i.prune.prunedAt.IsZero())
+	return lifecycleActionFor(i.ID, i.Title, i.liveness, i.inFlightOp, i.startupStateUnknown, i.userKilled, i.pendingAccountSwap != nil, i.pendingAccountSwapCommittedLocked(), i.unreachableDataLocked() != nil, !i.prune.prunedAt.IsZero())
 }
 
 // CanKill reports whether interactive clients may offer explicit teardown for
@@ -351,10 +365,16 @@ func (i *Instance) setStatusLocked(s Status) {
 // trivially; LiveArchived also passes through, because archive is the row
 // leaving service under its own stop-everything teardown, not an observation
 // that could be lying about the stale pane.
+// The loader's proof that the agent is gone (lostAgentGone) describes one Lost
+// episode, so it survives only a Lost-to-Lost write: leaving Lost ends it, and
+// a later Lost reached from anywhere else cannot inherit it.
 // Callers hold i.mu.
 func (i *Instance) assignLivenessLocked(l Liveness) {
 	if i.rebuildTeardownPending && l != LiveLost && l != LiveArchived {
 		l = LiveLost
+	}
+	if l != LiveLost || i.liveness != LiveLost {
+		i.lostAgentGone = false
 	}
 	i.liveness = l
 }
@@ -572,6 +592,10 @@ func (i *Instance) tabSpawnBlockedLocked() error {
 		return fmt.Errorf("cannot add a tab to a session that is being archived or removed; try again in a moment")
 	}
 	if i.accountSwapLaunch != nil || i.pendingAccountSwap != nil {
+		if pending := i.pendingAccountSwap; pending != nil {
+			return fmt.Errorf("cannot add a tab while session %q has %s in progress; retry it with %s or wait for it to settle",
+				i.Title, accountSwapSpan(pending.From, pending.To), accountSwapRetryCommand(i.Title, pending.To))
+		}
 		return fmt.Errorf("cannot add a tab while session %q has an account swap in progress", i.Title)
 	}
 	if i.rebuildTeardownPending {
@@ -590,264 +614,6 @@ func (i *Instance) TabSpawnBlocked() error {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 	return i.tabSpawnBlockedLocked()
-}
-
-// SetLimitReached marks the instance blocked on a usage-limit wall (#1146): it
-// sets the LiveLimitReached liveness and stores the parsed reset time (zero
-// when the banner carried none) for the sidebar badge and the auto-resume
-// scheduler (daemon/limitresume.go). There is no legacy Status value for
-// SetStatus to decompose onto, so
-// the daemon single-writer (#960) sets the liveness axis directly here. Skips a
-// row with any operation in flight so it never clobbers that operation's fence.
-func (i *Instance) SetLimitReached(resetAt time.Time) {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	i.setLimitReachedLocked(resetAt)
-}
-
-// SetLimitReachedAtEpoch is SetLimitReached for a decision derived from an
-// OBSERVATION — the daemon poll's usage-limit detection over captured pane
-// content (#2135). It applies the block only while the instance's state epoch is
-// still the one the observation was captured at; if a newer authoritative
-// transition has landed since (a resume's ClearLimitReached above all, but equally
-// a kill or an archive) the decision is known-stale and is dropped. Reports
-// whether it applied.
-//
-// The check and the write are one critical section under i.mu, which is the whole
-// point: an epoch read followed by a separate SetLimitReached would leave the same
-// window it closes.
-func (i *Instance) SetLimitReachedAtEpoch(resetAt time.Time, epoch uint64) bool {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	if i.stateEpoch != epoch {
-		return false
-	}
-	return i.setLimitReachedLocked(resetAt)
-}
-
-// setLimitReachedLocked is the shared body: mark the instance limit-blocked and
-// record its reset time, skipping a row with any operation in flight so it never
-// clobbers that operation's fence. Reports whether it applied. Caller holds i.mu.
-func (i *Instance) setLimitReachedLocked(resetAt time.Time) bool {
-	if i.inFlightOp != OpNone {
-		return false
-	}
-	lv, op, prevReset := i.lifecycleStateLocked()
-	i.assignLivenessLocked(LiveLimitReached)
-	i.limitResetAt = resetAt
-	i.attributeLimitIdentityLocked()
-	i.recordAccountLimitObservationLocked(i.currentAgentNameLocked(), i.Account, resetAt)
-	i.noteStateChangeLocked(lv, op, prevReset)
-	return true
-}
-
-// attributeLimitIdentityLocked publishes which runtime's identity produced the
-// recorded limit wall — its agent namespace and account label — so the wall is
-// never observable without its attribution (account-swap admission reads the
-// pair). Each field is written, and the row touched, only when it changes.
-// Caller holds i.mu.
-func (i *Instance) attributeLimitIdentityLocked() {
-	if agent := i.currentAgentNameLocked(); i.limitAgent != agent {
-		i.limitAgent = agent
-		i.touchLocked()
-	}
-	if i.limitAccount != i.Account {
-		i.limitAccount = i.Account
-		i.touchLocked()
-	}
-}
-
-func (i *Instance) recordAccountLimitObservationLocked(agent, account string, resetAt time.Time) {
-	if agent == "" || account == "" {
-		return
-	}
-	for idx := range i.accountLimitObservations {
-		observation := &i.accountLimitObservations[idx]
-		if observation.Agent == agent && observation.Account == account {
-			retained := RetainedAccountLimitReset(observation.ResetAt, resetAt)
-			if !observation.ResetAt.Equal(retained) {
-				observation.ResetAt = retained
-				i.touchLocked()
-			}
-			return
-		}
-	}
-	i.accountLimitObservations = append(i.accountLimitObservations, AccountLimitObservationData{
-		Agent: agent, Account: account, ResetAt: resetAt,
-	})
-	i.touchLocked()
-}
-
-// RetainedAccountLimitReset merges two negative quota observations without
-// making the account eligible sooner than either observation permits. An
-// unknown reset dominates because af has no expiry fact; otherwise the later
-// reset is the safer boundary.
-func RetainedAccountLimitReset(prior, observed time.Time) time.Time {
-	if prior.IsZero() || observed.IsZero() {
-		return time.Time{}
-	}
-	if observed.After(prior) {
-		return observed
-	}
-	return prior
-}
-
-// SetLimitResetAt records only the display-only reset time (#1146), leaving both
-// axes untouched. The read-only TUI reconcile uses it to mirror the daemon's
-// parsed reset time after it has already applied LiveLimitReached on the liveness
-// axis (Phase 1d applies liveness UNCONDITIONALLY via SetLiveness): the reset
-// time rides the liveness as pure display metadata, so it is set on its own
-// rather than through SetLimitReached, which would re-drive the liveness axis and
-// carry SetLimitReached's transient-op guard into a path that must be
-// unconditional.
-func (i *Instance) SetLimitResetAt(resetAt time.Time) {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	lv, op, prevReset := i.lifecycleStateLocked()
-	i.limitResetAt = resetAt
-	i.noteStateChangeLocked(lv, op, prevReset)
-}
-
-// ClearLimitReached moves a limit-blocked instance back to LiveRunning so the
-// daemon poll re-resolves its real state on the next tick and the [limit] badge
-// clears (#1146). A no-op when the instance is not limit-blocked, so the resume
-// action (and the auto-resume scheduler) can call it unconditionally.
-// ReparkLimitUnderResumeFence restores a limit window while the caller holds the
-// resume fence. It is the transaction-owned twin of SetLimitReached, in the same
-// shape as RecordHandoffSwap is to SwapAgentProgram: the plain setter refuses while
-// ANY op is in flight, which is right for every other writer and wrong for the one
-// that owns the operation.
-//
-// The resume needs it because it re-parks BEFORE delivering its prompt (#2997). With
-// the fence held across that stretch — which is what keeps the poll from settling the
-// fresh runtime Ready and ending the task run — the plain setter would no-op and this
-// episode's reset time would be lost, leaving the auto-resume scheduler nothing to
-// schedule off. Silently, too: it reports the refusal only through a bool that path
-// had no reason to read.
-//
-// Refuses unless OpRespawning is actually held, so it cannot become a back door
-// around the guard it deliberately steps past.
-func (i *Instance) ReparkLimitUnderResumeFence(resetAt time.Time) error {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	if i.inFlightOp != OpRespawning {
-		return fmt.Errorf("re-parking the limit for %q requires the resume fence (in-flight op is %s)",
-			i.Title, opLabel(i.inFlightOp))
-	}
-	lv, op, prevReset := i.lifecycleStateLocked()
-	// Direct write, not assignLivenessLocked: this is the transaction owner
-	// restoring its own parked disposition after a refused respawn, not a pane
-	// observation. While a rebuild teardown is owed, the coerce-to-Lost guard
-	// exists to keep LYING observations from reviving the row — but it must not
-	// strand the owner: a pending row coerced to LiveLost is refused by the
-	// ordinary lost-restore gate when a PendingAccountSwap rides it, and the
-	// limit scheduler admits only a row still parked at LiveLimitReached
-	// (#5371 review). The teardown obligation stays armed on its own flag and
-	// re-runs inside the retry's respawn regardless of what the row reads.
-	i.liveness = LiveLimitReached
-	i.limitResetAt = resetAt
-	i.noteStateChangeLocked(lv, op, prevReset)
-	return nil
-}
-
-// RestoreLivenessUnderResumeFence restores the liveness a committed respawn
-// attempt found on entry after that attempt fails — the transaction-owned
-// twin of Transition(ObserveLiveness) for the same reason
-// ReparkLimitUnderResumeFence is the twin of SetLimitReached: it is owner
-// bookkeeping about the attempt's own precondition, not a pane observation,
-// so the rebuild-teardown coerce-to-Lost guard in assignLivenessLocked must
-// not apply to it. Without it a committed manual account swap whose respawn
-// armed the teardown obligation is parked at LiveLost — refused by the
-// ordinary lost-restore gate on PendingAccountSwap, and ineligible for the
-// scheduled-swap retry that only admits LiveRunning/LiveReady — stranded with
-// no owning loop (#5371 review).
-//
-// Refuses unless OpRespawning is actually held, matching
-// ReparkLimitUnderResumeFence, so it cannot become a back door around the
-// observation guard it deliberately steps past.
-func (i *Instance) RestoreLivenessUnderResumeFence(l Liveness) error {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	if i.inFlightOp != OpRespawning {
-		return fmt.Errorf("restoring liveness for %q requires the resume fence (in-flight op is %s)",
-			i.Title, opLabel(i.inFlightOp))
-	}
-	lv, op, prevReset := i.lifecycleStateLocked()
-	i.liveness = l
-	i.noteStateChangeLocked(lv, op, prevReset)
-	return nil
-}
-
-func (i *Instance) ClearLimitReached() {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	if i.liveness != LiveLimitReached {
-		return
-	}
-	lv, op, prevReset := i.lifecycleStateLocked()
-	i.assignLivenessLocked(LiveRunning)
-	i.limitResetAt = time.Time{}
-	i.limitAgent = ""
-	i.limitAccount = ""
-	// The epoch bump here is what a racing poll checks: it is the resume's
-	// completion point, so any limit re-detection made from content captured before
-	// it is stale by definition and must not land (#2135).
-	i.noteStateChangeLocked(lv, op, prevReset)
-}
-
-// LimitReached reports whether the instance is blocked on a usage limit (#1146).
-// Every render/serialize site keys its [limit] badge off this rather than the
-// composed Status, which has no limit value (LiveLimitReached composes to Ready).
-func (i *Instance) LimitReached() bool {
-	i.mu.RLock()
-	defer i.mu.RUnlock()
-	return i.liveness == LiveLimitReached
-}
-
-// LimitResetAt returns the parsed usage-limit reset time and whether one is
-// known (#1146). It reports (zero, false) when the session is not limit-blocked
-// or the banner carried no parseable reset time, so a stale reset value can
-// never leak onto a recovered session.
-func (i *Instance) LimitResetAt() (time.Time, bool) {
-	i.mu.RLock()
-	defer i.mu.RUnlock()
-	if i.liveness != LiveLimitReached || i.limitResetAt.IsZero() {
-		return time.Time{}, false
-	}
-	return i.limitResetAt, true
-}
-
-// LimitAccount returns the account whose runtime produced the current limit
-// observation. Empty is the ambient identity; ok is false off the limit wall.
-func (i *Instance) LimitAccount() (account string, ok bool) {
-	i.mu.RLock()
-	defer i.mu.RUnlock()
-	if i.liveness != LiveLimitReached {
-		return "", false
-	}
-	return i.limitAccount, true
-}
-
-// LimitIdentity returns the agent namespace and account label whose runtime
-// produced the current wall. Account labels are meaningful only within their
-// agent namespace; account is empty for the ambient identity.
-func (i *Instance) LimitIdentity() (agent, account string, ok bool) {
-	i.mu.RLock()
-	defer i.mu.RUnlock()
-	if i.liveness != LiveLimitReached {
-		return "", "", false
-	}
-	return i.limitAgent, i.limitAccount, true
-}
-
-// AccountLimitObservations returns durable named-identity quota evidence. It is
-// independent of the session's current liveness: a successful replacement
-// clears the live wall but cannot make the exhausted account eligible again.
-// The daemon owns expiry policy because it also owns the reset grace window.
-func (i *Instance) AccountLimitObservations() []AccountLimitObservationData {
-	i.mu.RLock()
-	defer i.mu.RUnlock()
-	return append([]AccountLimitObservationData(nil), i.accountLimitObservations...)
 }
 
 // livenessFromData resolves the liveness a persisted or snapshot record should

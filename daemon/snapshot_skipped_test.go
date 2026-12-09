@@ -17,7 +17,7 @@ import (
 func stubFromInstanceForRefresh(t *testing.T) {
 	t.Helper()
 	prev := fromInstanceDataForRefresh
-	fromInstanceDataForRefresh = func(d session.InstanceData) (*session.Instance, error) {
+	fromInstanceDataForRefresh = func(d session.InstanceData, rc *session.RestoreContext) (*session.Instance, error) {
 		return &session.Instance{ID: d.ID, Title: d.Title}, nil
 	}
 	t.Cleanup(func() { fromInstanceDataForRefresh = prev })
@@ -82,10 +82,12 @@ func TestManager_SkippedReposSeededAtStartupAndScoped(t *testing.T) {
 	// All-repo read reports the dropped repo; a scoped read to the valid repo
 	// reports nothing (its sessions are present); a scoped read to the corrupted
 	// repo reports it.
-	all := m.SkippedRepos("")
+	_, all := m.SnapshotWithSkipped("")
 	require.Equal(t, []string{"corrupt-r"}, skippedRepoIDs(all), "all-repo read reports every dropped repo")
-	require.Empty(t, m.SkippedRepos("valid-r"), "valid repo is not skipped, so a scoped read reports nothing")
-	require.Equal(t, []string{"corrupt-r"}, skippedRepoIDs(m.SkippedRepos("corrupt-r")),
+	_, validSkipped := m.SnapshotWithSkipped("valid-r")
+	require.Empty(t, validSkipped, "valid repo is not skipped, so a scoped read reports nothing")
+	_, corruptSkipped := m.SnapshotWithSkipped("corrupt-r")
+	require.Equal(t, []string{"corrupt-r"}, skippedRepoIDs(corruptSkipped),
 		"scoped read to the corrupted repo reports it")
 }
 
@@ -244,10 +246,12 @@ func TestManager_RefreshLocked_DoesNotAddMidlifeCorruptionToSkipSet(t *testing.T
 	require.NoError(t, err)
 
 	m.mu.Lock()
-	require.Empty(t, m.skippedRepos, "a clean startup seeds no skipped repos")
-	require.NotNil(t, m.instances[daemonInstanceKey("repo-a", "a-sess")],
-		"the healthy repo's session loads at startup")
+	skipped := m.skippedRepos
+	aSess := m.instances[daemonInstanceKey("repo-a", "a-sess")]
 	m.mu.Unlock()
+	require.Empty(t, skipped, "a clean startup seeds no skipped repos")
+	require.NotNil(t, aSess,
+		"the healthy repo's session loads at startup")
 
 	// Corrupt repo-a's instances.json MID-LIFE, after the daemon is already up.
 	seedCorruptedRepo(t, "repo-a")

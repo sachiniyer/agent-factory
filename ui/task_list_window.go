@@ -2,20 +2,14 @@ package ui
 
 import "strings"
 
-// fitTaskList keeps the heading, selected task and action footer visible as
-// selected details expand. Small viewports surrender detail before identity.
-func fitTaskList(text string, width, height, footer, selectedStart, selectedEnd int) string {
-	lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
+// fitTaskListPlan windows the task list so the heading, selected task and
+// action footer stay visible as selected details expand; small viewports
+// surrender detail before identity. It returns the line plan rather than the
+// text: for each line drawn, the index into strings.Split(text, "\n") of the
+// line shown there, or moreLine for the overflow cue — the one window the text
+// and the task manager's click zones are both cut from (#7175).
+func fitTaskListPlan(text string, height, footer, selectedStart, selectedEnd int) []int {
 	const header = 2
-	budget := height - header - footer
-	if height <= 0 || len(lines) <= height || budget <= 0 {
-		return fitBlockToSize(text, width, height, footer)
-	}
-	start := max(header, selectedEnd-budget)
-	start = min(start, selectedStart)
-	end := min(start+budget, len(lines)-footer)
-	body := append([]string{}, lines[:header]...)
-	body = append(body, lines[start:end]...)
-	body = append(body, lines[len(lines)-footer:]...)
-	return fitBlockToSize(strings.Join(body, "\n"), width, height, footer)
+	n := len(strings.Split(strings.TrimSuffix(text, "\n"), "\n"))
+	return fitWindowedPlan(n, height, header, footer, selectedStart, selectedEnd)
 }

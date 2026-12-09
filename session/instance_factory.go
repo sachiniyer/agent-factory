@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
-	"github.com/sachiniyer/agent-factory/internal/agentaccount"
 	"github.com/sachiniyer/agent-factory/internal/hostlayout"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/log"
@@ -33,8 +32,14 @@ type InstanceOptions struct {
 	// a user-created session. It is what lets the daemon count a task's in-flight
 	// sessions for the watch-task concurrency limit without guessing from titles.
 	TaskID string
-	// BacklogItem marks the session as started for a backlog item, and opens its
-	// first backlog run.
+	// TaskTargetSession marks a session created as a task's reusable
+	// target_session (#7880), not a per-fire spawn the task may reap via
+	// on_complete. Set only by the targeted auto-create path; the create-per-run
+	// spawn leaves it false so its finished run is reaped as before.
+	TaskTargetSession bool
+	// BacklogItem marks the session as started for a backlog item of the removed
+	// Backlog feature (#6662). Nothing sets it; it exists only so records from
+	// that feature keep loading.
 	BacklogItem int
 	// CreatedBySandbox is the session whose sandbox credential asked for this
 	// create (#5571 W7.8): set by the daemon from that credential, never a field.
@@ -74,6 +79,38 @@ type InstanceOptions struct {
 	// refusal is the same refusal; only the remedy differs, so only the remedy is
 	// carried.
 	AccountSource string
+	// AccountCarried is the listed-host licence decision NewInstance's admission
+	// gate resolved ONCE for this create's account, threaded into the backend
+	// factory so it reuses the SAME answer instead of re-reading the licence from
+	// disk. A second independent read could disagree with the gate's after a
+	// concurrent config change, silently dropping the account from the provision
+	// (spec.Account zero) while the Instance row still recorded it — running the
+	// session on the target's ambient credentials under an account label, the
+	// silent wrong-identity outcome the account boundary exists to prevent.
+	//
+	// Set only by NewInstance: false (the zero value) for a create that names no
+	// account, an off-box kind whose target the licence did not carry (the gate
+	// refused or dropped it before the factory ran), or a local create (the
+	// account is resolved by the in-target shim, not placed by the factory); true
+	// for an off-box kind the licence carried (docker by mount, or ssh on a
+	// listed host). Test factories injected through SetBackendFactoryForTest /
+	// SetProvisionResultFactoryForTest receive it but may ignore it.
+	AccountCarried bool
+	// AccountHost is the listed host name that same ONE read resolved, threaded
+	// with AccountCarried so the provision lands on the host the licence was read
+	// for (#7304). The factory hands it to the runtime as both the host to
+	// provision on and the host to hold itself to (ProvisionSpec.AccountHost), and
+	// NewInstance records it — so the gate, the sync, the provision and the row
+	// name one host. Carrying only the boolean left the HOST to be chosen again by
+	// the ssh runtime: a default_host that moved from one listed host to another
+	// in between kept the licence true while the credentials and the workspace
+	// went to the second host and the row recorded the first.
+	//
+	// Set only by NewInstance. Non-empty exactly when the account is carried by a
+	// listed host (ssh); empty for docker (a mount, no host), for a local create
+	// and for a create that names no account, whose host pick reaches the runtime
+	// as made.
+	AccountHost string
 	// ProgramResolved marks Program as the final command selected by an outer
 	// runtime. It is internal to the sandbox agent-server handoff; ordinary
 	// callers pass an agent enum and leave this false.
@@ -113,9 +150,20 @@ type InstanceOptions struct {
 	// conversation a previous record held, rather than starting a new one
 	// (#2616). Set only by the daemon's root-agent heal, which replaces the
 	// vanished root's record instead of re-spawning it; every other Lost session
-	// keeps its record and resumes through Recover. Empty for every ordinary
-	// create, which is why the fresh-injection path is unchanged.
+	// keeps its record and resumes through Recover. It is the vanished root's
+	// own record, never a stand-in, and the first launch judges it as any
+	// recorded conversation is judged (planCreateConversation, #7222). Empty
+	// for every ordinary create, which is why the fresh-injection path is
+	// unchanged.
 	ResumeConversation AgentConversationData
+	// ConfigSnapshot, when set, is a RestoreContext primed before the create:
+	// every instance-scoped project-config read the create makes — its launch
+	// program, its environment pass-through, its repository identity — answers
+	// from it instead of reading again. A caller that must not have the create
+	// refuse on an unknown config AFTER an irreversible step (the root heal's
+	// reap, #7084) primes it first. The caller releases it once the create is
+	// done (Instance.ReleaseConfigSnapshot); later reads resolve afresh.
+	ConfigSnapshot *RestoreContext
 	// RestoreTabs asks the first launch to rebuild the tab roster a previous
 	// record held, rather than coming up with only its agent tab (#2628). Set by
 	// the same single caller as ResumeConversation — the daemon's root-agent
@@ -141,6 +189,11 @@ type InstanceOptions struct {
 	// outer agent-server. Ordinary daemon/local callers leave it empty and read
 	// the current global session_env_passthrough config on each launch.
 	SessionEnvPassthrough []string
+	// SessionEnvEmpty carries the credential-mount pins an outer runtime's
+	// agent-server flags delivered: names the pane's exec shim re-asserts
+	// defined-and-empty immediately before the agent execs, after tmux's
+	// default-shell or anything else that could re-set them (#7529 R1).
+	SessionEnvEmpty []string
 	// ProvisionSessionEnvPassthrough carries a current global-config snapshot to
 	// the runtime factory for this create only. It is deliberately not retained
 	// on the Instance: a removed global grant must disappear from later respawns,
@@ -159,6 +212,15 @@ type InstanceOptions struct {
 	// guidance reflects the remote runtime's tab admission rather than the local
 	// capabilities it happens to execute on (#5571 W3.3).
 	HostedRemotely bool
+	// BeforeWorktreeCreate, when set, runs with the exact worktree path this
+	// launch is about to create, invoked immediately before the local backend's
+	// `git worktree add`. The daemon uses it to durably bind a task fire's
+	// intended worktree into its fire marker before the worktree can exist
+	// (#6259), so a crash between creation and record commit leaves a provable
+	// leftover. It fires only for a worktree the create actually provisions —
+	// an in-place session's external tree is attached, never created, so the
+	// hook does not run for it. Nil for every ordinary create.
+	BeforeWorktreeCreate func(worktreePath string)
 	// AdvertisedFeatures is the /v1/health feature list the hosting
 	// agent-server advertises to the daemon. A hosted instance renders its
 	// guidance from what is advertised, not from a static per-backend floor
@@ -227,12 +289,54 @@ func defaultBackendFactoryForKind(opts InstanceOptions, absPath string, kind Bac
 	// path is a symlink out of the registry), and those must be checked on THIS
 	// machine, where the registry lives, before a path derived from them is handed
 	// to a runtime that will mount it.
-	if accountCarried(kind, absPath, opts.Host) && strings.TrimSpace(opts.Account) != "" {
-		account, aerr := resolveAccountForProvision(absPath, opts.Program, opts.Account)
-		if aerr != nil {
-			return ProvisionResult{}, aerr
+	//
+	// Only a create that NAMES an account asks the licence question at all. An
+	// accountless create under an unresolvable config must reach the runtime,
+	// whose own answer (the backend's config failure) is the one to report, not
+	// an account error about an account nobody asked for.
+	//
+	// The licence itself was resolved ONCE by NewInstance's admission gate
+	// (accountCarriedHost) and threaded in through opts.AccountCarried; the
+	// factory MUST NOT re-derive it here. A second independent read of the same
+	// licence could disagree with the gate's after a concurrent config change,
+	// and the factory's old branch left spec.Account zero in the "not carried"
+	// case with no error — so the gate admitted the account while the factory
+	// silently dropped it, provisioning on ambient credentials while the
+	// Instance row recorded the account. The gate now refuses or drops an
+	// uncarried account BEFORE the factory runs, so an account that reaches the
+	// factory is carried; reaching here for an off-box kind with an account the
+	// licence did not carry means the gate's threaded decision was not honoured,
+	// and failing closed (mirroring reprovisionRemote's "under account X or not
+	// at all") keeps the session off ambient credentials rather than silently
+	// mislabelling it. A local create leaves AccountCarried false: its shim
+	// resolves the account in the target process, so the factory places nothing.
+	if strings.TrimSpace(opts.Account) != "" {
+		if !opts.AccountCarried {
+			if kind.ProvisionsOffBox() {
+				return ProvisionResult{}, fmt.Errorf(
+					"account %q cannot be provisioned on the %s backend: it reached the backend factory without a listed-host licence. %s",
+					opts.Account, kind, accountInvariantBug)
+			}
+		} else {
+			account, aerr := resolveAccountForProvision(absPath, opts.Program, opts.Account)
+			if aerr != nil {
+				return ProvisionResult{}, aerr
+			}
+			spec.Account = account
+			// The HOST is part of the licence, not just the yes/no (#7304): hand
+			// the runtime the host the gate resolved, as an explicit pick, so it
+			// provisions there rather than choosing again from a config that may
+			// have changed since. An ssh account with no licensed host cannot
+			// have come from the gate; refuse it for the same reason as above.
+			if kind == BackendSSH {
+				if opts.AccountHost == "" {
+					return ProvisionResult{}, fmt.Errorf(
+						"account %q cannot be provisioned on the %s backend: its listed-host licence named no host to send it to. %s",
+						opts.Account, kind, accountInvariantBug)
+				}
+			}
+			pinAccountHost(&spec, kind, opts.AccountHost)
 		}
-		spec.Account = account
 	}
 	cred := mintForProvision(&spec, kind, opts.SandboxCredentials)
 	res, err := rt.Provision(spec)
@@ -243,7 +347,7 @@ func defaultBackendFactoryForKind(opts InstanceOptions, absPath string, kind Bac
 		if cred.Granted() && opts.SandboxCredentials != nil {
 			opts.SandboxCredentials.Revoke()
 		}
-		return res, err
+		return res, withAccountHostContext(err, createAccountHostContext)
 	}
 	// res.Branch is whatever the runtime reports it ran on: a hook launch_cmd is
 	// never handed the daemon's name, so recording it here would display (and
@@ -274,6 +378,22 @@ func defaultBackendFactoryForKind(opts InstanceOptions, absPath string, kind Bac
 			opts.SandboxCredentials.Revoke()
 		}
 		res.CallbackUnavailable = rerr.Error()
+	}
+
+	// The setup hook runs here — after provisioning has established the
+	// session's ssh route, agent-server and auth, before the caller launches
+	// the agent and before the worktree's post_worktree_commands (#6667). Its
+	// failure is non-blocking by design; the note rides the result onto the
+	// session row the same way CallbackUnavailable does.
+	//
+	// It runs ONLY for the daemon's real create. SandboxCredentials is the
+	// existing discriminator — "nil ⇒ every non-daemon caller" — so the TUI's
+	// throwaway naming placeholder, direct NewInstance callers in tests, and
+	// the in-sandbox agent-server (HostedRemotely, whose hook is the daemon's
+	// business and would otherwise run a second time inside the sandbox with
+	// the wrong environment) all skip it.
+	if opts.SandboxCredentials != nil && !opts.HostedRemotely {
+		res.SetupHookFailed = runSessionSetupHook(opts, absPath, kind, res.Backend, false)
 	}
 	return res, nil
 }
@@ -353,18 +473,26 @@ func resolveBackendKind(opts InstanceOptions, absPath string) (BackendKind, erro
 	if opts.ForceRemote {
 		return BackendHook, nil
 	}
-	// Not a git repo: there is no in-repo config to read, so local as ever.
-	repo, err := config.RepoFromPath(absPath)
+	// The create path's first launch-class resolve, so it shares the launch's
+	// absent/unknown split (resolveProjectConfig) and its retry budget:
+	//   - Not a git repo: there is no in-repo config to read, so local as ever.
+	//   - A repo whose config EXISTS but cannot be resolved (a TOML syntax error
+	//     anywhere in it, an invalid value) has an undeterminable backend.
+	//     Falling back to local would run an agent the repo isolated
+	//     (docker/ssh) on the daemon host with no error, so refuse with the
+	//     config error (#5801).
+	//   - A config that could not be READ — the probe went unanswered, most
+	//     often on a loaded machine — is the same refusal for the same reason,
+	//     but its remedy is to retry, not to fix a config that is fine (#7077).
+	cfg, err := resolveProjectConfig(absPath, runtimeProjectConfig())
 	if err != nil {
-		return BackendLocal, nil
-	}
-	// A repo whose config EXISTS but cannot be resolved (a TOML syntax error
-	// anywhere in it, an invalid value) has an undeterminable backend. Falling
-	// back to local would run an agent the repo isolated (docker/ssh) on the
-	// daemon host with no error, so refuse with the config error (#5801).
-	cfg, err := config.ResolveConfigForRepo(repo)
-	if err != nil {
+		if isProjectConfigUnknown(err) {
+			return "", fmt.Errorf("cannot determine the backend for %s, and creating the session on the local machine instead could bypass the isolation the repo asks for: %w", absPath, err)
+		}
 		return "", fmt.Errorf("cannot determine the backend for %s: its configuration could not be resolved, and creating the session on the local machine instead could bypass the isolation the repo asks for — fix the config and retry: %w", absPath, err)
+	}
+	if cfg == nil {
+		return BackendLocal, nil
 	}
 	return ParseBackendKind(cfg.Backend)
 }
@@ -542,6 +670,18 @@ func NewInstance(opts InstanceOptions) (*Instance, error) {
 		return nil, fmt.Errorf("failed to get absolute path: %w", err)
 	}
 
+	// Normalize the account name once, before any gate reads it. A
+	// whitespace-only value is trimmed to "" (ambient identity) and a non-empty
+	// value that cannot be a registered account name is refused — so the
+	// recorded Account is always a valid name or empty, never a raw whitespace
+	// string the gates treated as absent while the record treated as present.
+	// Mirrors the Program normalization (#5123).
+	normalizedAccount, accountNameErr := validateAccountName(opts.Account)
+	if accountNameErr != nil {
+		return nil, accountNameErr
+	}
+	opts.Account = normalizedAccount
+
 	// Resolve once, before any gate that depends on the effective backend. Keep a
 	// resolution error until the point where backendFactory used to report it so
 	// invalid config retains its established error precedence.
@@ -554,6 +694,11 @@ func NewInstance(opts InstanceOptions) (*Instance, error) {
 		return nil, fmt.Errorf("invalid session environment pass-through: %w", err)
 	}
 	opts.SessionEnvPassthrough = normalizedSessionEnv
+	normalizedSessionEnvEmpty, err := sessionenv.NormalizeExtraNames(opts.SessionEnvEmpty)
+	if err != nil {
+		return nil, fmt.Errorf("invalid session environment empty-pin names: %w", err)
+	}
+	opts.SessionEnvEmpty = normalizedSessionEnvEmpty
 	normalizedProvisionEnv, err := sessionenv.NormalizeExtraNames(opts.ProvisionSessionEnvPassthrough)
 	if err != nil {
 		return nil, fmt.Errorf("invalid provisioning session environment pass-through: %w", err)
@@ -564,23 +709,58 @@ func NewInstance(opts InstanceOptions) (*Instance, error) {
 	// "read the repo config", not local; checking the request field let the most
 	// common ssh/sandbox/hook path provision on ambient credentials while the
 	// instance recorded the requested account (#3082, #3103).
+	//
+	// Resolve the listed-host licence ONCE for a create that names an account,
+	// so the admission gate, the backend factory and recordedAccountHost share
+	// the same answer instead of each re-reading the global and in-repo config
+	// from disk. A concurrent config change landing between two independent
+	// reads made the gate admit an account the factory silently dropped
+	// (spec.Account left zero while the Instance row recorded the account),
+	// running the session on the target's ambient credentials under an account
+	// label — the silent wrong-identity outcome the account boundary exists to
+	// prevent. Threading the single answer closes that window at its root: the
+	// factory resolves the account only when the gate's read carried it, and
+	// recordedAccountHost pins the host the gate resolved.
+	accountLicenceHost := ""
+	accountLicenceCarried := false
+	accountLicenceErr := error(nil)
+	if resolveBackendErr == nil && strings.TrimSpace(opts.Account) != "" {
+		accountLicenceHost, accountLicenceCarried, accountLicenceErr = accountCarriedHost(kind, absPath, opts.Host)
+	}
+
 	accountBackendErr := error(nil)
 	if resolveBackendErr == nil {
 		accountBackendErr = refuseOffBoxAccountForKind(opts, kind)
-		if accountBackendErr != nil && accountCarried(kind, absPath, opts.Host) {
-			// An account on a LISTED host is carried by W7.3's synced scope (#5571
-			// W7.4); the refusal below stands for every other off-box target.
-			accountBackendErr = nil
-		} else if accountBackendErr != nil && opts.AccountSource != "" {
-			// A DEFAULT account (default_accounts) must never make a sandbox create
-			// impossible: nobody typed it, so there is no identity to defend and no
-			// flag to fix. The session runs without it — on the host's own
-			// credentials, as an unlisted target always did — and the operator is
-			// told. An explicit --account is still refused with its remedy.
-			log.WarningLog.Printf("not applying account %q to %q on a %s target that cannot carry it: %s; %s",
-				opts.Account, opts.Title, kind, opts.AccountSource, listedHostAccountRemedy())
-			opts.Account, opts.AccountSource = "", ""
-			accountBackendErr = nil
+		if accountBackendErr != nil {
+			if accountLicenceErr != nil {
+				// The project config could not be resolved, so the listed-host
+				// licence could not be determined. Surface the resolve error
+				// instead of the static unlisted-host remedy — the same treatment
+				// #7078 gave resolveBackendKind and refuseUnsupportedAccountAgent.
+				// A host that IS listed would otherwise be misdiagnosed as "not
+				// listed" (accountCarried returns false on an unreadable config),
+				// sending the operator to "fix" a host-list entry that is already
+				// correct and masking the real cause: the config could not be read.
+				accountBackendErr = accountRefusalWithSource(opts, fmt.Errorf(
+					"account %q cannot be used with the %s backend: the listed-host licence could not be checked because the project config could not be resolved: %w",
+					opts.Account, kind, accountLicenceErr))
+			} else if accountLicenceCarried {
+				// An account on a LISTED host is carried by W7.3's synced scope
+				// (#5571 W7.4); the refusal below stands for every other off-box
+				// target.
+				accountBackendErr = nil
+			} else if opts.AccountSource != "" {
+				// A DEFAULT account (default_accounts) must never make a sandbox
+				// create impossible: nobody typed it, so there is no identity to
+				// defend and no flag to fix. The session runs without it — on the
+				// host's own credentials, as an unlisted target always did — and
+				// the operator is told. An explicit --account is still refused
+				// with its remedy.
+				log.WarningLog.Printf("not applying account %q to %q on a %s target that cannot carry it: %s; %s",
+					opts.Account, opts.Title, kind, opts.AccountSource, listedHostAccountRemedy())
+				opts.Account, opts.AccountSource = "", ""
+				accountBackendErr = nil
+			}
 		}
 	} else {
 		// Preserve the direct guard's established answer for an explicitly invalid
@@ -597,10 +777,37 @@ func NewInstance(opts InstanceOptions) (*Instance, error) {
 		return nil, resolveBackendErr
 	}
 
+	// Thread the gate's single licence decision into the factory so it reuses the
+	// SAME answer instead of re-reading the licence from disk. Set only when the
+	// account survived the gate (an explicit account the gate dropped set
+	// opts.Account to "", so the factory's account block is skipped either way);
+	// for a local create AccountCarried stays false and the factory leaves
+	// spec.Account zero, the same as before.
+	opts.AccountCarried = accountLicenceCarried
+	// And the HOST that decision was made for, so the provision lands on it
+	// rather than on whatever the runtime would resolve from the config now.
+	opts.AccountHost = accountLicenceHost
+
+	// Give the factory the id the instance will carry so anything it derives
+	// per-session during provisioning — the setup hook's staging dir names
+	// itself after it (#6667) — is the same identity the row records. opts is
+	// a copy; this backfill reaches only the factory call below.
+	opts.ID = id
 	res, err := provisionRecordingPlacement(opts, absPath, kind)
 	if err != nil {
 		return nil, err
 	}
+	// The setup hook ran inside backendFactory. Every exit below that fails to
+	// return an Instance strands the staged payload with no record and no
+	// owner — reclaim it at the exit rather than leaving it (secrets,
+	// usually) for the next daemon-start sweep. Disarmed only on the return
+	// that hands out the Instance.
+	payloadOrphaned := true
+	defer func() {
+		if payloadOrphaned {
+			DiscardLocalSetupPayload(opts.Title, id)
+		}
+	}()
 	backend := res.Backend
 
 	// A sandboxed runtime (docker) provisions its workspace during backendFactory
@@ -662,11 +869,13 @@ func NewInstance(opts InstanceOptions) (*Instance, error) {
 		accountAgent = sessionenv.AgentForCommand(opts.Program)
 	}
 
-	return &Instance{
-		ID:           id,
-		sandboxCreds: opts.SandboxCredentials,
-		TaskID:       opts.TaskID,
-		Title:        opts.Title,
+	payloadOrphaned = false
+	instance := &Instance{
+		ID:                id,
+		sandboxCreds:      opts.SandboxCredentials,
+		TaskID:            opts.TaskID,
+		TaskTargetSession: opts.TaskTargetSession,
+		Title:             opts.Title,
 		// The daemon-named branch of an off-box session, known from the first
 		// frame rather than after the first push (#5571 W2.4). Empty for local.
 		Branch:         res.Branch,
@@ -677,13 +886,12 @@ func NewInstance(opts InstanceOptions) (*Instance, error) {
 		taskRunActive:         opts.TaskID != "",
 		BacklogItem:           opts.BacklogItem,
 		provenance:            provenance{createdBySandbox: opts.CreatedBySandbox, createdByOperator: opts.CreatedBySandbox == ""},
-		backlogRunActive:      opts.BacklogItem != 0,
 		liveness:              LiveReady,
 		Path:                  absPath,
 		repoIdentityPath:      opts.RepoIdentityPath,
 		Program:               opts.Program,
 		Account:               opts.Account,
-		Host:                  recordedAccountHost(opts, kind, absPath),
+		Host:                  recordedAccountHost(opts, accountLicenceHost),
 		accountAgent:          accountAgent,
 		Height:                0,
 		Width:                 0,
@@ -691,6 +899,7 @@ func NewInstance(opts InstanceOptions) (*Instance, error) {
 		UpdatedAt:             t,
 		preResolvedProgram:    resolvedProgramMarker(opts),
 		sessionEnvPassthrough: normalizedSessionEnv,
+		sessionEnvEmpty:       normalizedSessionEnvEmpty,
 		inPlace:               opts.InPlace,
 		branchPrefix:          branchPrefix,
 		branchPrefixResolved:  opts.BranchPrefix != nil,
@@ -703,9 +912,15 @@ func NewInstance(opts InstanceOptions) (*Instance, error) {
 		runtimeTeardown:       res.Teardown,
 		callbackUnavailable:   callbackUnavailableReasonFor(opts, res),
 		agentConfigSkipped:    append([]string(nil), res.AgentConfigSkipped...),
+		setupHookFailed:       res.SetupHookFailed,
 		hostedRemotely:        opts.HostedRemotely,
 		advertisedFeatures:    opts.AdvertisedFeatures,
-	}, nil
+		beforeWorktreeCreate:  opts.BeforeWorktreeCreate,
+	}
+	if opts.ConfigSnapshot != nil {
+		instance.restoreCtx.Store(opts.ConfigSnapshot)
+	}
+	return instance, nil
 }
 
 // callbackUnavailableReasonFor picks the callback-absence reason a new instance
@@ -728,258 +943,6 @@ func resolvedProgramMarker(opts InstanceOptions) string {
 		return opts.Program
 	}
 	return ""
-}
-
-// refuseOffBoxAccount rejects an account-scoped session on a backend that cannot
-// carry the account. For ssh, sandbox and hook this is a DECISION, not a gap
-// (#3103) — see offBoxAccountRefusal for each backend's reason.
-//
-// It still gates on the backend being NOT local rather than on a list of remote
-// kinds, and #3082 did not weaken that: a backend added later is off-box until
-// someone proves otherwise, so the default for anything new remains refusal
-// rather than silent ambient credentials. What changed is that docker can now
-// PROVE it, so it is exempted by name.
-func refuseOffBoxAccount(opts InstanceOptions) error {
-	if strings.TrimSpace(opts.Account) == "" {
-		return nil
-	}
-	kind := opts.Backend
-	if kind == "" {
-		kind = BackendLocal
-	}
-	return refuseOffBoxAccountForKind(opts, kind)
-}
-
-func refuseOffBoxAccountForKind(opts InstanceOptions, kind BackendKind) error {
-	if strings.TrimSpace(opts.Account) == "" {
-		return nil
-	}
-	if kind == BackendLocal || kind.CarriesAccount() {
-		return nil
-	}
-	return accountRefusalWithSource(opts,
-		fmt.Errorf("account %q cannot be used with the %s backend: %s", opts.Account, kind, offBoxAccountRefusal(kind)))
-}
-
-// offBoxAccountRefusal appends only backend-specific facts to the shared
-// AccountWriteBackRationale. The common reason must remain location- and
-// mechanism-neutral because hook may use shared storage or run on the daemon
-// host; see CarriesAccount.
-const offBoxRoundTripReason = AccountWriteBackRationale +
-	" af refuses this BY DESIGN and not as pending work: what is missing is the GUARANTEE that " +
-	"those writes come back, and af will not present an account as writable without one."
-
-func offBoxAccountRefusal(kind BackendKind) string {
-	switch kind {
-	case BackendSSH:
-		// Reached only for an ssh target that is NOT a listed host (#5571 W7.4): a
-		// listed host carries the account through W7.3's synced scope, so the old
-		// "refused by design" reasoning no longer applies to it. What remains is
-		// that af will not send an account to a target an operator did not list.
-		return listedHostAccountReason + "; " + listedHostAccountRemedy()
-
-	case BackendSandbox:
-		// The same round-trip reason as ssh, and NOT a "no provable location" one:
-		// sandbox runs through sandboxProvisioner, which creates the session directory
-		// itself, so af controls the location there too (#3103 review).
-		//
-		// And like hook, the workaround must NOT name an identity. sandbox.ssh is the
-		// operator's own command and this backend deliberately preserves their
-		// ssh_config — so a `SendEnv OPENAI_API_KEY` block copies the DAEMON's value
-		// to the sandbox verbatim (measured in #3092), and the session would run on
-		// the daemon host's identity while the operator believed otherwise. Only
-		// backend=ssh is immune, because af pins -F none there.
-		return offBoxRoundTripReason +
-			" Use the docker or local backend for account-scoped sessions, or omit --account — though which " +
-			"identity the session then runs as depends on your sandbox.ssh command and the ssh_config it " +
-			"reads, which af does not override"
-
-	case BackendHook:
-		// Same reason, but the WORKAROUND must not promise an identity here.
-		// runHookScriptWithResolvedEnvironment hands launch_cmd the DAEMON's filtered
-		// agent-authentication environment and the script decides what reaches the
-		// machine — so "omit --account to use that machine's own credentials" would be
-		// false, and false in the exact direction account scoping exists to prevent:
-		// the session could run as the daemon host's ambient identity while the
-		// operator believes it is the remote's (#3103 review).
-		return offBoxRoundTripReason +
-			" Use the docker or local backend for account-scoped sessions, or omit --account — though which " +
-			"identity the session then runs as is up to your hooks, since af passes the daemon's filtered " +
-			"agent credentials to them"
-	default:
-		// A backend added later, refused by default. Naming it as unproven rather
-		// than as impossible keeps this honest for something nobody has assessed.
-		return "af has not established that it can carry a credential account onto that machine, and " +
-			"running there would use its ambient credentials while reporting the account you asked for; " +
-			"use the docker or local backend for account-scoped sessions, or omit --account"
-	}
-}
-
-// refuseUnsupportedAccountAgent rejects a cross-agent override or an agent whose
-// launch/account contract af has not established. It deliberately does NOT judge
-// command shape here: program_overrides can be re-read before launch, and only
-// prepareCreateLaunch has the frozen resolved command plus af's generated-argument
-// declaration. That final admission names any undeclared arguments before the pane
-// starts (#3108).
-//
-// This remains an ALLOWLIST, not a denylist: an agent added later is unsupported
-// until someone proves the boundary accepts its launch, which fails in the safe
-// direction (#3051, #3083).
-func refuseUnsupportedAccountAgent(opts InstanceOptions, absPath string) error {
-	if strings.TrimSpace(opts.Account) == "" {
-		return nil
-	}
-	// RESOLVE FIRST, then decide (#3083 review, #3108).
-	//
-	// opts.Program is a LABEL, and program_overrides can point it at another agent
-	// entirely. The account name was validated in the namespace of the REQUESTED
-	// agent (api/sessions.go), but the launch derives the agent from the RESOLVED
-	// command — so `Program=claude` + `program_overrides.claude=codex` validates
-	// "work" as a claude account and then runs codex under CODEX's "work". Two
-	// namespaces, one name, and the session silently authenticates as someone the
-	// user never selected. That is the exact failure this feature exists to prevent,
-	// and a gate reading the label cannot see it.
-	//
-	// config.ResolveProgram is the resolver the launch itself uses
-	// (resolveProgramForAgent), so this gate and the launch cannot disagree about
-	// what the command is.
-	// The config is resolved HERE rather than threaded in, because the gate must read
-	// the same overrides the launch will: resolveRepoConfig is what the launch path
-	// uses too. A failure to resolve leaves cfg nil, and config.ResolveProgram on a
-	// nil config returns the label unchanged — which is the pre-override answer, so an
-	// unreadable config cannot silently admit a cross-agent override.
-	// Repo config, then GLOBAL — mirroring resolveConfigForInstance exactly, because
-	// that is what the launch uses. Trying only the repo would miss a global
-	// program_overrides entry that the launch then applies, which is the very
-	// gate-disagrees-with-launch divergence this check exists to close.
-	var cfg *config.Config
-	if resolved, rerr := resolveRepoConfig(absPath); rerr == nil {
-		cfg = &resolved.Config
-	} else if loaded, lerr := config.LoadConfig(); lerr == nil {
-		cfg = loaded
-	}
-	requested := sessionenv.AgentForCommand(opts.Program)
-	agent := sessionenv.AgentForCommand(config.ResolveProgram(cfg, opts.Program))
-	if agent != requested {
-		return accountRefusalWithSource(opts, fmt.Errorf(
-			"account %q was validated as a %s account, but this session's program_overrides resolves %s to "+
-				"a %s command — the account namespaces are separate, so a same-named %s account would be "+
-				"used instead of the %s one you selected. Remove the override, or create the session on the "+
-				"agent whose account you mean",
-			opts.Account, requested, requested, agent, agent, requested))
-	}
-	// Still an EXPLICIT list, and still deliberately NOT sessionenv.SupportsAccounts:
-	// that answers "does this agent have a credential-root variable", which is a
-	// different question from "can af prove its launch to the boundary". Keeping them
-	// separate is what makes an agent added to the roster unsupported HERE until
-	// someone checks the second question, which fails in the safe direction (#3051,
-	// #3083). claude is on the list because af's launch rewrite carries provenance the
-	// boundary verifies — the launcher declares `--session-id`/`--plugin-dir`, so the
-	// rewritten command is provable rather than refused; codex needs no declaration,
-	// because af leaves its command unmodified.
-	//
-	// What changed in #3609 is only WHERE the list lives. This function kept its own
-	// copy, so once gemini joined the roster `af accounts add gemini work` succeeded
-	// and `--account work` answered "supported: claude, codex" — a sentence the roster
-	// had just made false, and the user had no way to tell which surface was wrong.
-	// sessionenv owns the one list now, and every surface says the same thing about a
-	// rostered-but-unproven agent.
-	//
-	// gemini joined the list in #3639, by running the check rather than waiving it:
-	// af hands its pane the resolved command unchanged, so ValidateAccountCommand
-	// proves it without a declaration, and a scoped session was observed using the
-	// account directory while an unscoped control kept the ambient identity. The two
-	// lists agree again, which is the normal state — the registration-only surfaces
-	// exist for the gap between them, not as a permanent fixture.
-	if sessionenv.AccountLaunchProven(agent) {
-		return nil
-	}
-	// A ROSTERED agent gets the registration-only sentence, because "unsupported" is
-	// false for it: the account exists, the login works, and only the launch is
-	// unproven. Naming the follow-up is what makes that a state rather than a dead end.
-	if reason, ok := sessionenv.AccountRegistrationOnlyReason(agent); ok {
-		return accountRefusalWithSource(opts,
-			fmt.Errorf("account %q is registered for %s, but %s", opts.Account, agent, reason))
-	}
-	return accountRefusalWithSource(opts, fmt.Errorf(
-		"account %q cannot be used with %s yet: af has not established that the account boundary can "+
-			"verify how it launches that agent, so the session could start on the ambient identity or exit "+
-			"immediately; account scoping supports %s",
-		opts.Account, agent, sessionenv.AccountAgentsSummary()))
-}
-
-// accountRefusalWithSource appends where a non-requested account came from, so a
-// refusal whose remedy is "omit --account" is not handed to someone with no
-// --account to omit (#3386).
-//
-// The clause goes LAST, after the refusal's own reason, because that reason is
-// what the user has to understand first. The separator is " · " and not a bare
-// concatenation for a reason the registration-only arm makes concrete: that
-// sentence can END IN A URL, and only whitespace terminates one for a terminal's
-// link detector — a period or a letter fused to it becomes part of the address.
-// AccountSource is itself a complete sentence, so this only joins the two.
-func accountRefusalWithSource(opts InstanceOptions, err error) error {
-	source := strings.TrimSpace(opts.AccountSource)
-	if source == "" || err == nil {
-		return err
-	}
-	return fmt.Errorf("%w · %s", err, source)
-}
-
-// resolveAccountForProvision resolves a create's --account to the registered
-// account's directory on this host, in the REQUESTED program's namespace.
-//
-// A create names the account in the enum's registry — the API validated it
-// there — so a program_overrides redirect that moves the enum to another
-// agent's command must refuse rather than silently spend the resolved agent's
-// same-named account (#4430 review, D2). The swap path deliberately differs:
-// it selects under the command the session is RUNNING (the resolved one),
-// because the session's live identity, not its recorded enum, is what the
-// account will pin.
-func resolveAccountForProvision(repoRoot, program, accountName string) (sessionenv.Account, error) {
-	resolved, err := resolveRepoConfig(repoRoot)
-	if err != nil {
-		return sessionenv.Account{}, fmt.Errorf("cannot resolve account %q against the session program: %w", accountName, err)
-	}
-	resolvedProgram := config.ResolveProgram(&resolved.Config, program)
-	// A create requests an account in the requested enum's namespace; when
-	// program_overrides resolves the enum to another agent's command, silently
-	// spending the RESOLVED agent's same-named account is the name-collision
-	// hazard the local path refuses via refuseAccountAgentDrift — both backends
-	// must give the same answer to the same command (#4430 review).
-	requestedAgent := sessionenv.AgentForCommand(program)
-	resolvedAgent := sessionenv.AgentForCommand(resolvedProgram)
-	if resolvedAgent != requestedAgent {
-		return sessionenv.Account{}, fmt.Errorf(
-			"account %q is a %s account, but this session resolves %s to a %s command; account namespaces are separate, so the session would not use the identity you selected",
-			accountName, requestedAgent, requestedAgent, resolvedAgent)
-	}
-	return selectAccountInNamespace(requestedAgent, accountName)
-}
-
-// selectAccountInNamespace resolves accountName inside agent's account
-// registry. It is the shared tail of account selection: fresh provisions reach
-// it through resolveAccountForProvision's refused-or-matched requested
-// namespace, a swap reaches it with the resolved launch command's agent, and a
-// committed manual swap's retry reaches it with the namespace the transaction
-// recorded at commit — the one answer a later config flip cannot move (#4430
-// review).
-func selectAccountInNamespace(agent, accountName string) (sessionenv.Account, error) {
-	home, err := config.GetConfigDir()
-	if err != nil {
-		return sessionenv.Account{}, fmt.Errorf("cannot resolve account %q: %w", accountName, err)
-	}
-	account, err := agentaccount.Selected(home, agent, accountName)
-	if err != nil {
-		return sessionenv.Account{}, err
-	}
-	if account.Dir == "" {
-		// Selected returns a zero Account for an empty name, which the caller has
-		// already excluded. A zero Dir here would mean an unscoped provision that
-		// still reported an account, so refuse rather than proceed.
-		return sessionenv.Account{}, fmt.Errorf("account %q resolved to no directory", accountName)
-	}
-	return account, nil
 }
 
 // SetProvisionResultFactoryForTest replaces the backend factory with f and

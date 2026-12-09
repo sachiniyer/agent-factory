@@ -10,7 +10,7 @@ package session
 // caller that needs existence as EVIDENCE must use TmuxSession.ProbeSession
 // directly and handle !known.
 //
-// A streamed sandbox tab (ssh/sandbox/docker) has no local tmux binding by
+// A streamed off-box tab (ssh/sandbox/docker/hook) has no local tmux binding by
 // construction; its liveness is the agent-server's roster, which the snapshot
 // projects into Tabs: a PTY-bearing tab whose command has not recorded an exit
 // is alive (#5874).
@@ -37,4 +37,21 @@ func (i *Instance) TabAlive(idx int) bool {
 		return rosterTab.Exit == nil
 	}
 	return false
+}
+
+// TabDead reports whether the tab at idx is PROVABLY ended — its exit is
+// stamped — and nothing else (#7944). It is positive evidence only: every
+// probe failure, timeout, or unproven absence answers false, because the
+// consumers (the tree row, the pane header, the interactive-entry guard) must
+// never steer a user into closing a shell that might be live. It runs no tmux
+// call: the stamp is written by the async probe pass (KickShellExitProbe),
+// the restore paths, or the roster reconcile, so a read on the Bubble Tea
+// loop can never block on tmux. A remote tab whose death its agent-server has
+// not yet stamped answers false — the bind reaches the remote pane, which
+// shows its own dead screen — the same alive-or-unknown direction TabAlive
+// takes for a wedged server (#1962).
+func (i *Instance) TabDead(idx int) bool {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return idx >= 0 && idx < len(i.Tabs) && i.Tabs[idx].Exit != nil
 }

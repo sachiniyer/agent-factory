@@ -44,8 +44,12 @@ func reattachProvisioner(b Backend) *sandboxProvisioner {
 func (i *Instance) ReattachSandbox() error {
 	i.mu.Lock()
 	b := i.backend
+	// A startup-unknown row is inert and ineligible — except when it carries an
+	// in-flight swap record (#7793): the record is exactly what this path
+	// exists to reconcile, and a fenced row holding one is reattached so the
+	// host can answer for it before anything is admitted.
 	eligible := i.remoteClient == nil && i.runtimeTeardown != nil && !i.userKilled &&
-		!i.startupStateUnknown && !i.runtimeCleanupStateUnknown && i.liveness != LiveArchived
+		(!i.startupStateUnknown || i.offBoxSwapInFlight != nil) && !i.runtimeCleanupStateUnknown && i.liveness != LiveArchived
 	i.mu.Unlock()
 	p := reattachProvisioner(b)
 	if !eligible || p == nil {
@@ -71,9 +75,8 @@ func (i *Instance) ReattachSandbox() error {
 	// working transport" (restartable) from a transport that never opened.
 	callbackConfirmed := false
 	dial := func() (endpoint *AgentServerEndpoint, rc *remoteAgentClient, aliveErr, err error) {
-		var localAddr string
 		if p.startTunnelFn != nil {
-			localAddr, err = p.startTunnelFn(p.remoteAddr)
+			endpoint, err = p.startTunnelFn(p.remoteAddr)
 			// The test seam has no -R to confirm: it stands in for a confirmed one.
 			callbackConfirmed = true
 		} else {
@@ -84,24 +87,31 @@ func (i *Instance) ReattachSandbox() error {
 			}
 			var note string
 			var withCallback bool
-			localAddr, withCallback, note, err = p.openTunnelForReattach()
+			endpoint, withCallback, note, err = p.openTunnelForReattach()
 			if err == nil && note != "" && callbackLost == "" {
 				callbackLost = note
 			}
 			callbackConfirmed = withCallback
 		}
+		if err == nil && endpoint == nil {
+			err = errors.New("the tunnel transport returned no endpoint")
+		}
 		if err != nil {
 			p.abandonUnadoptedTunnel()
 			return nil, nil, nil, err
 		}
-		endpoint = &AgentServerEndpoint{URL: "http://" + localAddr, Token: token}
+		// The derived token is what proves identity — bound onto the endpoint
+		// HERE, by the daemon that derived it: it is never adopted from a value
+		// the remote reported (#5571 W1.1), and it is written only after the
+		// endpoint's acceptor proves to be af's own ssh child (#7495).
+		endpoint.Token = token
 		rc, err = newRemoteAgentClient(*endpoint, i.Title)
 		if err != nil {
 			p.abandonUnadoptedTunnel()
 			return nil, nil, nil, err
 		}
-		// The derived token is what proves identity: only the agent-server launched
-		// with this session's file-supplied token accepts it.
+		// The derived token is what proves identity: only the agent-server
+		// launched with this session's file-supplied token accepts it.
 		if _, aerr := (&remoteAgentServer{rc: rc}).Alive(); aerr != nil {
 			p.abandonUnadoptedTunnel()
 			return nil, nil, aerr, nil
@@ -111,6 +121,31 @@ func (i *Instance) ReattachSandbox() error {
 	endpoint, rc, aliveErr, err := dial()
 	if err != nil {
 		return fmt.Errorf("reattach %q: %w", i.Title, err)
+	}
+	// A row carrying an in-flight swap record is reconciled for THAT swap id
+	// before anything else on this transport (#7793): the request the previous
+	// daemon sent may still commit on the host, and until the host answers for
+	// it no agent-server may be restarted, provisioned, adopted, or bound —
+	// and no agent may launch — on a row whose account identity is unproven.
+	// A dead server can produce no verdict, so a record row whose server did
+	// not answer fails here with its fence intact rather than restarting one.
+	if i.InFlightOffBoxSwap() != nil {
+		if aliveErr != nil {
+			p.abandonUnadoptedTunnel()
+			return fmt.Errorf("reattach %q: the agent-server did not answer, so the recorded swap cannot be reconciled: %w — the row stays fenced until a daemon restart reaches a live agent-server or `af sessions kill` removes it; no other verb lifts this fence (#7797)", i.Title, aliveErr)
+		}
+		settled, rerr := i.reconcileInFlightOffBoxSwap(&remoteAgentServer{rc: rc, inst: i}, p)
+		switch {
+		case rerr == nil:
+		case settled:
+			// The verdict landed but its checkpoint did not: the settle
+			// stands in memory and the settlement retry owns the write, so
+			// the row binds normally.
+			log.WarningLog.Printf("reattach %q: the reconciled swap's checkpoint did not land (the settlement poll retries): %v", i.Title, rerr)
+		default:
+			p.abandonUnadoptedTunnel()
+			return fmt.Errorf("reattach %q: %w", i.Title, rerr)
+		}
 	}
 	// persistIdentity writes the provisioner's live identity (PID, address,
 	// adoption debt) onto the row's cleanup handle. Every exit past a spawn goes
@@ -167,27 +202,62 @@ func (i *Instance) ReattachSandbox() error {
 			log.WarningLog.Printf("sandbox runtime: session %q adopted its restarted agent-server but could not record that: %v", i.Title, perr)
 		}
 	}
+	// A reminted indirection cannot migrate a pane that outlived the crash: its
+	// environment still names the abandoned root as its first PATH entry, so
+	// in-pane af stays broken — or resolves through a directory another uid
+	// controls — until the agent is relaunched. The restarted server and any
+	// pane it spawns pin the fresh root, but the row must not report the
+	// restart clean when a surviving pane keeps the abandoned spelling (#7787).
+	var panePathNote string
+	if p.panePathRemintFrom != "" {
+		panePathNote = fmt.Sprintf("the recorded pane PATH root %s could not be re-verified during the agent-server restart, so a fresh root %s was minted; an agent pane that survived the crash still uses the abandoned PATH entry — restart or relaunch this session so in-pane af picks up the new root", p.panePathRemintFrom, p.panePathDir)
+		log.WarningLog.Printf("sandbox runtime: session %q: %s", i.Title, panePathNote)
+	}
 
 	// Re-verify under i.mu that the row is still the one this attempt probed: a
 	// restore or Lost recovery that ran while the probe was in flight has already
 	// installed its own runtime, and binding the old one over it would strand
 	// the replacement and point the row at a reaped runtime.
+	stillCurrentLocked := func() bool {
+		return i.remoteClient == nil && i.backend == b && !i.userKilled && i.liveness != LiveArchived
+	}
+	i.mu.RLock()
+	current := stillCurrentLocked()
+	i.mu.RUnlock()
+	if !current {
+		p.abandonUnadoptedTunnel()
+		return ErrReattachIneligible
+	}
+	// The row is still this attempt's and rc is the final client: the server
+	// that answered the first dial, or the one restarted and re-dialed above.
+	// It carries no unresolved record — that settled before anything else on
+	// this transport, or never existed — so no request this row ever sent can
+	// still be in flight, and a stage no record names is an orphan (#7799):
+	// left by a daemon that died between staging and its record, or by a skew
+	// path. Either server serializes the discard through agentOpMu, and a
+	// restarted one cannot hold a queued request at all — a process restart
+	// empties its queue — so both arms sweep here, at one point, before the
+	// row binds. The sweep crosses the host, so the binding check below runs
+	// again after it rather than trusting this one across that round trip.
+	i.sweepOrphanedAccountStages(&remoteAgentServer{rc: rc, inst: i}, p)
 	i.mu.Lock()
-	stillCurrent := i.remoteClient == nil && i.backend == b && !i.userKilled && i.liveness != LiveArchived
+	stillCurrent := stillCurrentLocked()
 	// Adopting the same runtime provisions nothing, so the recorded callback
 	// state travels with it (#5974): bindProvisionResult installs the result's
 	// reason verbatim, and an empty one would read as a healthy reprovision.
 	// The skipped agent-config list is the same class of provision evidence
 	// (#6337): nothing re-staged the account scope, so the recorded skips are
-	// still true of it.
+	// still true of it. The setup-hook failure note is the same class too
+	// (#6667): no new hook ran, so the prior note is still the truth.
 	priorCallbackReason := i.callbackUnavailable
 	priorAgentConfigSkipped := append([]string(nil), i.agentConfigSkipped...)
+	priorSetupHookFailed := i.setupHookFailed
 	i.mu.Unlock()
 	if !stillCurrent {
 		p.abandonUnadoptedTunnel()
 		return ErrReattachIneligible
 	}
-	if err := i.bindProvisionResult(ProvisionResult{Backend: b, Endpoint: endpoint, Teardown: p.reap, CallbackUnavailable: priorCallbackReason, AgentConfigSkipped: priorAgentConfigSkipped}); err != nil {
+	if err := i.bindProvisionResult(ProvisionResult{Backend: b, Endpoint: endpoint, Teardown: p.reap, CallbackUnavailable: priorCallbackReason, AgentConfigSkipped: priorAgentConfigSkipped, SetupHookFailed: priorSetupHookFailed}); err != nil {
 		p.abandonUnadoptedTunnel()
 		return fmt.Errorf("reattach %q: %w", i.Title, err)
 	}
@@ -200,6 +270,11 @@ func (i *Instance) ReattachSandbox() error {
 	}
 	if len(i.Tabs) == 0 {
 		i.Tabs = []*Tab{newRemoteAgentTab()}
+		// Carry the reload's recorded resume handle onto the seeded tab, as
+		// materializeRestorableTabs and remoteAgentBackend.Launch do (#5826).
+		if i.reportedConversation.HasID() && i.setAgentConversationLocked(i.reportedConversation) {
+			i.conversationUnpersisted = true
+		}
 	}
 	i.appendPendingMetadataTabsLocked()
 	// The loader rewrote a live row to Lost because nothing was bound. The
@@ -221,9 +296,21 @@ func (i *Instance) ReattachSandbox() error {
 	case callbackLost != "" && i.callbackUnavailable == "":
 		i.callbackUnavailable = callbackLost
 	}
+	if panePathNote != "" {
+		p.panePathRemintFrom = ""
+		if i.callbackUnavailable == "" {
+			i.callbackUnavailable = panePathNote
+		} else {
+			i.callbackUnavailable += "; " + panePathNote
+		}
+	}
 	i.touchLocked()
 	i.mu.Unlock()
-	log.InfoLog.Printf("sandbox runtime: session %q reattached to its agent-server at %s", i.Title, endpoint.URL)
+	localDesc := endpoint.SocketPath
+	if localDesc == "" {
+		localDesc = endpoint.URL
+	}
+	log.InfoLog.Printf("sandbox runtime: session %q reattached to its agent-server at %s", i.Title, localDesc)
 	return nil
 }
 
@@ -234,9 +321,12 @@ func (p *sandboxProvisioner) abandonUnadoptedTunnel() {
 	unregisterSandboxTunnel(p)
 	p.reapMu.Lock()
 	t := p.tunnel
-	p.tunnel = nil
+	p.setTunnel(nil)
 	p.reapMu.Unlock()
 	killTunnel(t)
+	p.reapMu.Lock()
+	p.removeTunnelSocketLocked()
+	p.reapMu.Unlock()
 }
 
 // callbackReverse is the persisted form of the provisioner's -R spec: the one
@@ -355,20 +445,21 @@ var confirmCallbackForward = func(p *sandboxProvisioner) error {
 // leaves the forward in place for the supervisor to re-establish on its next
 // re-dial. The original error is the one returned when the data plane cannot
 // open either way.
-func (p *sandboxProvisioner) openTunnelForReattach() (localAddr string, withCallback bool, note string, err error) {
-	localAddr, err = p.openTunnel(p.remoteAddr)
+func (p *sandboxProvisioner) openTunnelForReattach() (endpoint *AgentServerEndpoint, withCallback bool, note string, err error) {
+	_, err = p.openTunnel(p.remoteAddr)
 	if err == nil {
+		endpoint = p.tunnelEndpoint("")
 		if !p.callbackForwardPersisted() {
-			return localAddr, false, "", nil
+			return endpoint, false, "", nil
 		}
 		if cerr := confirmCallbackForward(p); cerr == nil {
-			return localAddr, true, "", nil
+			return endpoint, true, "", nil
 		} else {
 			err = cerr
 		}
 	}
 	if !p.callbackForwardPersisted() {
-		return "", false, "", err
+		return nil, false, "", err
 	}
 	note = "the callback forward could not be confirmed on reattach (" + err.Error() + "); it is retried each time the connection is re-dialed"
 	p.abandonUnadoptedTunnel()
@@ -376,12 +467,12 @@ func (p *sandboxProvisioner) openTunnelForReattach() (localAddr string, withCall
 	saved := p.reverseFwds
 	p.reverseFwds = nil
 	p.reapMu.Unlock()
-	localAddr, retryErr := p.openTunnel(p.remoteAddr)
+	_, retryErr := p.openTunnel(p.remoteAddr)
 	p.reapMu.Lock()
 	p.reverseFwds = saved
 	p.reapMu.Unlock()
 	if retryErr != nil {
-		return "", false, "", err
+		return nil, false, "", err
 	}
-	return localAddr, false, note, nil
+	return p.tunnelEndpoint(""), false, note, nil
 }

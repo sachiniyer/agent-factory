@@ -2,13 +2,12 @@ package session
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
@@ -33,9 +32,10 @@ import (
 // agent can never write into B's files and the new one can never start on A's.
 //
 // Every W7.4 guarantee is the same code, run with B's account: the licence is
-// accountSyncApplies (a listed host and nothing a repository wrote), the agent
-// command is validateRemoteAccountProgram (an attributed binary, no identity
-// variable of its own), and the environment is the one already fixed at launch —
+// accountSendApplies (a listed host that still names this machine, and nothing
+// a repository wrote), the agent command is validateRemoteAccountProgram (an
+// attributed binary, no identity variable of its own), and the environment is
+// the one already fixed at launch —
 // identity names and cloud selectors defined empty in the 0600 identity file. B
 // must be an account of the SAME agent: the scope variable is part of that fixed
 // environment, so another agent's account has no scope to land in. Nothing here
@@ -47,12 +47,39 @@ const (
 	accountNextSuffix = ".next"
 	accountPrevSuffix = ".prev"
 
+	// accountSwapMarkerRel names the file inside the staged scope that binds it
+	// to the swap it was staged for (#7773 R1): a request may rotate in only a
+	// scope whose marker names its own id, so a queued request can never steal
+	// a later swap's stage. The rotation strips it from the live scope.
+	accountSwapMarkerRel = ".af-swap-id"
+
 	// accountSwapFeature is the /v1/health token for POST /v1/agent/swap-account.
 	accountSwapFeature = "account-swap"
+
+	// accountSwapDiscardFeature is the /v1/health token for POST
+	// /v1/agent/swap-account-discard — the serialized staged-scope discard
+	// (#7773 R2).
+	accountSwapDiscardFeature = "account-swap-discard"
+
+	// accountSwapScopedStageFeature is the /v1/health token for the staging
+	// protocol this build negotiates (#7793): the daemon stages at
+	// account.next.<swap-id> only when the server advertises it, and the swap
+	// request says which spelling the stage used, so the server rotates and
+	// discards the path its caller actually wrote. An agent-server that
+	// predates the token still swaps through the shared account.next
+	// spelling — the request then arrives without the protocol marker and the
+	// server rotates .next exactly as before.
+	accountSwapScopedStageFeature = "account-swap-scoped-stage"
 )
 
 // AccountSwapFeature is exported for the agent-server's /v1/health advertisement.
 const AccountSwapFeature = accountSwapFeature
+
+// AccountSwapDiscardFeature is exported for the /v1/health advertisement.
+const AccountSwapDiscardFeature = accountSwapDiscardFeature
+
+// AccountSwapScopedStageFeature is exported for the /v1/health advertisement.
+const AccountSwapScopedStageFeature = accountSwapScopedStageFeature
 
 // accountScopeIndeterminate marks an error from the sandbox that could not say
 // which account its scope holds. It is carried in the message because the error
@@ -63,6 +90,14 @@ const accountScopeIndeterminate = "the account scope on the host is in an unknow
 // be established. The session records no account it cannot show the host runs, is
 // marked startup-unknown so nothing relaunches into it, and writes nothing back.
 var ErrAccountSwapIndeterminate = errors.New("the host's account could not be established after the swap")
+
+// ErrOffBoxAccountSwapOwesMission reports that an off-box account swap was
+// refused because the session still owes the takeover mission from a prior
+// handoff (#4429). The automatic failover routes on it so the ordinary
+// same-account fallback does not bypass the refusal and start a fresh prompt
+// over a mission that is still pending — which would leave the obligation for
+// recovery to deliver as a second turn.
+var ErrOffBoxAccountSwapOwesMission = errors.New("off-box account swap refused while a handoff mission is still owed")
 
 // scopeState is what the host's directories say about a swap.
 type scopeState int
@@ -79,86 +114,14 @@ const (
 	swapOutcomeNone       = "none"        // no swap has run on this server
 	swapOutcomeCommitted  = "committed"   // the new agent started on the new account
 	swapOutcomeRolledBack = "rolled_back" // the old scope was put back
-	swapOutcomeUnknown    = "unknown"     // the scope could not be put back
+	swapOutcomeUnknown    = "unknown"     // the scope could not be put back (terminal)
+	swapOutcomePending    = "pending"     // this swap's id was checkpointed before the rotation
 )
-
-// accountSwapRecorder serializes a swap with the question "how did it end?": the
-// swap holds mu from start to its terminal result, so a status request made while
-// it is mid-flight WAITS for it instead of observing an intermediate layout.
-type accountSwapRecorder struct {
-	mu      sync.Mutex
-	outcome string
-	program string
-}
-
-// run executes swap and records how it ended.
-func (r *accountSwapRecorder) run(swap func() (string, error)) (string, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.outcome, r.program = swapOutcomeUnknown, "" // until it is terminal
-	program, err := swap()
-	switch {
-	case err == nil:
-		r.outcome, r.program = swapOutcomeCommitted, program
-	case strings.Contains(err.Error(), accountScopeIndeterminate):
-		r.outcome = swapOutcomeUnknown
-	default:
-		r.outcome = swapOutcomeRolledBack
-	}
-	return program, err
-}
-
-// status blocks until any running swap is terminal, then reports its outcome.
-func (r *accountSwapRecorder) status() (outcome, program string) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.outcome == "" {
-		return swapOutcomeNone, ""
-	}
-	return r.outcome, r.program
-}
-
-// reconcileSwap learns how a swap whose response was lost actually ended, from the
-// agent-server's own terminal record. Rollback state (account.prev) is never
-// touched on anything less.
-func (w *sandboxWorkspace) reconcileSwap(sw AccountSwapper) (committed bool, program string, known bool) {
-	discarded := false
-	for attempt := 0; attempt < 2; attempt++ {
-		outcome, prog, err := sw.AccountSwapStatus()
-		if err != nil {
-			return false, "", false
-		}
-		switch outcome {
-		case swapOutcomeCommitted:
-			return true, prog, true
-		case swapOutcomeRolledBack:
-			return false, "", true
-		case swapOutcomeNone:
-			// The request never ran here (or this server restarted since). Only the
-			// host's own markers can vouch for that, and the staged scope is removed
-			// so a request still in flight cannot run afterwards; a second status
-			// catches one that ran in between.
-			if discarded {
-				return false, "", true // still none after the staged scope is gone
-			}
-			if w.probeScopeState(sshShortStepTimeout) != scopeOutgoing {
-				return false, "", false
-			}
-			if err := w.discardAccountNext(sshShortStepTimeout); err != nil {
-				return false, "", false
-			}
-			discarded = true
-		default:
-			return false, "", false
-		}
-	}
-	return false, "", true
-}
 
 // probeScopeState reads the host afresh (a new shell, not the lost call) and
 // reports which account its live scope holds, from the rotation's own markers.
-func (w *sandboxWorkspace) probeScopeState(timeout time.Duration) scopeState {
-	next, prev := shellQuote(w.NextAccountDir()), shellQuote(w.PrevAccountDir())
+func (w *sandboxWorkspace) probeScopeState(swapID string, scopedStage bool, timeout time.Duration) scopeState {
+	next, prev := shellQuote(w.nextAccountDirFor(swapID, scopedStage)), shellQuote(w.PrevAccountDir())
 	script := "if [ -d " + next + " ] && [ ! -d " + prev + " ]; then echo outgoing; " +
 		"elif [ ! -d " + next + " ] && [ -d " + prev + " ]; then echo incoming; else echo unknown; fi"
 	out, err := w.shell.Run(timeout, script, nil, false)
@@ -193,22 +156,63 @@ func swapOutcomeIndeterminate(err error) bool {
 // stopped or sent when it is returned.
 var ErrAccountSwapUnsupported = errors.New("the sandbox's agent-server cannot swap accounts in place")
 
+// errStageNotMine wraps every refusal made BEFORE the outgoing agent stops —
+// an admission check finds the staged scope missing, unreadable, unbound, or
+// bound to a different swap. The recorder uses it to keep such a straggler
+// from displacing a later swap's terminal record (#7773 R1). Refusals made
+// after the stop are errStageRebound, which deliberately takes the default
+// arm: they are this swap's own rolled_back, not a straggler's.
+var errStageNotMine = errors.New("the staged scope was not staged for this swap")
+
+// errStageRebound wraps the one refusal made AFTER the outgoing agent has
+// stopped: the binding re-check inside rotate() found the stage re-staged,
+// unbound, or gone at the rename (#7792 R5). The caller restarts the outgoing
+// agent on the scope the rotation put back, then reports this — so the record
+// lands rolled_back under this swap's own id, never the straggler arm, and the
+// pane is never left dead.
+var errStageRebound = errors.New("the staged scope was re-staged or unbound before the rename")
+
 // AccountSwapper is the optional capability of an AgentServer that can rotate its
 // account scope in place. Like AgentSwapper it is not a method on AgentServer, so
 // every existing implementation stays valid.
 type AccountSwapper interface {
 	// SwapAccountInPlace stops the agent, moves the live scope aside, moves the
 	// staged scope into its place and starts the agent again with a fresh
-	// conversation. It returns the command the host launched. On failure the scope
-	// is put back as it was.
-	SwapAccountInPlace() (program string, err error)
+	// conversation. swapID is the daemon-minted identity of THIS swap (#7773):
+	// the server's terminal record binds to it, which is what a lost-response
+	// reconcile reads back as proof the outcome it reports belongs to this
+	// swap rather than an earlier one. scopedStage says which staging
+	// protocol the caller used — true for the swap-unique
+	// account.next.<swap-id> path, false for the shared account.next
+	// spelling — so the rename consumes the directory the stage actually
+	// landed at. It returns the command the host launched. On failure the
+	// scope is put back as it was.
+	SwapAccountInPlace(swapID string, scopedStage bool) (program string, err error)
 	// CanSwapAccount reports whether SwapAccountInPlace is available, without side
 	// effects. An error means the answer could not be determined.
 	CanSwapAccount() (bool, error)
+	// ScopedStageAccountSwap reports whether the server speaks the scoped
+	// staging protocol — the "account-swap-scoped-stage" /v1/health token
+	// (#7793). A definite answer only: an error means the feature set could
+	// not be read, and the caller refuses rather than stage at a path the
+	// rename may never look at.
+	ScopedStageAccountSwap() (bool, error)
 	// AccountSwapStatus reports how the last swap ended, waiting for a running
-	// one to finish: one of the swapOutcome* values and, when committed, the
-	// command launched.
-	AccountSwapStatus() (outcome, program string, err error)
+	// one to finish: one of the swapOutcome* values, the command launched when
+	// committed, and the id of the swap the outcome belongs to — empty on a
+	// server that predates swap identity, which can therefore never prove a
+	// commit.
+	AccountSwapStatus() (outcome, program, swapID string, err error)
+	// DiscardAccountNext removes the staged scope under the same serialization
+	// the swap runs in, and tombstones swapID so a request that names it can
+	// never commit afterwards (#7773): a request already running finished
+	// first and left its own terminal record; one still queued is refused
+	// into rolled_back. A pre-identity agent-server has no such operation —
+	// a lost-response reconcile fences on it, and only a caller that knows no
+	// request can be in flight (a definite refusal, a stage never sent) falls
+	// back to an ordered remote rm there (#7788) — never an unordered one,
+	// which could empty a scope under a rotation in flight.
+	DiscardAccountNext(swapID string) error
 }
 
 var (
@@ -226,18 +230,51 @@ func (w *sandboxWorkspace) PrevAccountDir() string { return w.AccountDir() + acc
 // stageAccountNext copies the incoming account's credential files into the staging
 // directory, the way syncAccountIn fills the live scope, and returns their
 // versions — the baseline the account's own later write-backs are judged against.
+// The staged scope is what the rotation moves into place, so it must also carry
+// the af-managed guidance file the incoming agent will look for in the scope it
+// lands in (accountStageSeed, #7368).
 // An existing staging directory is replaced, so a failed earlier attempt leaves
 // nothing behind to be mistaken for this one.
-func (w *sandboxWorkspace) stageAccountNext(timeout time.Duration, acct sessionenv.Account) (map[string]string, []string, error) {
-	archive, versions, err := buildAccountArchive(acct.Dir, accountCredentialRel[acct.Agent], accountScopeSeed(acct.Agent))
+// scopedStage is the negotiated staging protocol: true stages at this swap's
+// own account.next.<swap-id> path, false at the shared account.next spelling
+// an agent-server without the "account-swap-scoped-stage" feature rotates.
+func (w *sandboxWorkspace) stageAccountNext(timeout time.Duration, acct sessionenv.Account, swapID string, scopedStage bool) (map[string]string, []string, error) {
+	// A send, so it is licensed here, at the send — not only at the admission
+	// that ran before the agent-server was asked whether it can swap (#7342).
+	check := *w
+	check.spec.Account = acct
+	if apply, err := check.accountSendApplies(); err != nil {
+		return nil, nil, err
+	} else if !apply {
+		return nil, nil, fmt.Errorf("account %q cannot be staged: this session carries no synced account", acct.Name)
+	}
+	// The consent answer that decides the staged scope's af skill is the one
+	// the in-sandbox relaunch will act on — the policy snapshot the
+	// agent-server was launched with, never the daemon's live config, which a
+	// swap does not refresh (#7644). Only a scope-discovered agent has a skill
+	// at stake; for the rest the answer is moot and never resolved.
+	consent, consentErr := globalSkillUnknown, error(nil)
+	if _, scoped := scopeDiscoveredSkillRel(acct.Agent); scoped {
+		consent, consentErr = w.swapSkillConsent(timeout)
+	}
+	archive, versions, err := buildAccountArchive(acct.Dir, accountCredentialRel[acct.Agent], accountStageSeed(acct.Agent, consent))
 	if err != nil {
 		return nil, nil, err
 	}
 	if len(versions) == 0 {
 		return nil, nil, fmt.Errorf("account %q has no credential file to sync under %s (has it been logged in?)", acct.Name, acct.Dir)
 	}
-	dir := shellQuote(w.NextAccountDir())
-	script := "umask 077 && rm -rf " + dir + " && mkdir -p " + dir + " && tar -xf - -C " + dir
+	dir := shellQuote(w.nextAccountDirFor(swapID, scopedStage))
+	script := "umask 077 && rm -rf " + dir + " && mkdir -p " + dir
+	if swapID != "" {
+		// The staged scope is bound to its swap BEFORE any file crosses: the
+		// agent-server rotates in only a stage whose marker names the
+		// request's own id (#7773 R1), and the binding must land first so a
+		// transfer cut off mid-archive still leaves a marked — removable —
+		// stage rather than an anonymous one holding credentials.
+		script += " && printf %s " + shellQuote(swapID) + " > " + shellQuote(w.nextAccountDirFor(swapID, scopedStage)+"/"+accountSwapMarkerRel)
+	}
+	script += " && tar -xf - -C " + dir
 	if out, err := w.shell.Run(timeout, script, bytes.NewReader(archive), true); err != nil {
 		return nil, nil, fmt.Errorf("staging account %q on the host failed: %s: %w", acct.Name, strings.TrimSpace(string(out)), err)
 	}
@@ -247,19 +284,22 @@ func (w *sandboxWorkspace) stageAccountNext(timeout time.Duration, acct sessione
 	// MiB (agentConfigMaxFileBytes is per file), so it gets the provision-scale
 	// budget the provision call site already passes — not the caller's 30-second
 	// control-step deadline, under which a valid config cannot cross a slow link.
-	skipped, err := w.syncAgentConfigInto(sshProvisionStepTimeout, w.NextAccountDir())
+	skipped, err := w.syncAgentConfigInto(sshProvisionStepTimeout, w.nextAccountDirFor(swapID, scopedStage))
 	if err != nil {
 		return nil, nil, err
 	}
-	return versions, skipped, nil
-}
-
-// discardAccountNext removes a staged scope that will not be used.
-func (w *sandboxWorkspace) discardAccountNext(timeout time.Duration) error {
-	if out, err := w.shell.Run(timeout, "rm -rf "+shellQuote(w.NextAccountDir()), nil, true); err != nil {
-		return fmt.Errorf("removing the staged account from the host failed: %s: %w", strings.TrimSpace(string(out)), err)
+	if consentErr != nil {
+		// The consent answer could not be established, so the staged scope
+		// holds no af-managed skill — the same kind of "the incoming scope is
+		// missing what af would have placed" a refused sandbox_agent_config
+		// file is, and it rides the same list to the row and the handoff
+		// warning rather than a log line alone (#7644, #6337).
+		rel, _ := scopeDiscoveredSkillRel(acct.Agent)
+		entry := fmt.Sprintf("%s:%s: %v", acct.Agent, rel, consentErr)
+		log.WarningLog.Printf("account swap: staging af's skill skipped: %s", entry)
+		skipped = append(skipped, entry)
 	}
-	return nil
+	return versions, skipped, nil
 }
 
 // removePrevAccount removes the outgoing scope after its write-back.
@@ -268,6 +308,49 @@ func (w *sandboxWorkspace) removePrevAccount(timeout time.Duration) error {
 		return fmt.Errorf("removing the previous account from the host failed: %s: %w", strings.TrimSpace(string(out)), err)
 	}
 	return nil
+}
+
+// removeNextAccountFor removes THIS swap's staged scope from the host — the
+// remote rm
+// that is sound ONLY where no swap request can be in flight (#7788): a
+// definite refusal the server answered, or a stage whose request was never
+// sent. It is never a reconcile path — a possibly-queued request could still
+// land after an unordered rm and rotate whatever stage it finds. scopedStage
+// is the staging protocol the swap negotiated — it names the path the stage
+// landed at.
+func (w *sandboxWorkspace) removeNextAccountFor(swapID string, scopedStage bool, timeout time.Duration) error {
+	if out, err := w.shell.Run(timeout, "rm -rf "+shellQuote(w.nextAccountDirFor(swapID, scopedStage)), nil, true); err != nil {
+		return fmt.Errorf("removing the staged account from the host failed: %s: %w", strings.TrimSpace(string(out)), err)
+	}
+	return nil
+}
+
+// discardStagedAccount drops the staged scope after an outcome that left no
+// request in flight on the agent-server. The server's serialized discard
+// carries the tombstone where it exists; a pre-identity server has no such
+// route, and exactly at these call sites a remote rm is ordered anyway — this
+// swap's request is answered or was never sent, and the admission fence keeps
+// any earlier indeterminate swap's request from still being queued (#7788).
+func (w *sandboxWorkspace) discardStagedAccount(sw AccountSwapper, swapID string, scopedStage bool) error {
+	err := sw.DiscardAccountNext(swapID)
+	if err == nil || !errors.Is(err, errAgentRouteMissing) {
+		return err
+	}
+	return w.removeNextAccountFor(swapID, scopedStage, sshShortStepTimeout)
+}
+
+// accountSwapID mints the identity the daemon sends with each swap request
+// (#7773). The agent-server binds its terminal record to it, so a lost response
+// reconciles only a record that names THIS swap. Random, never sequential or
+// derived: a stale record's id must be impossible to collide with. It is a var
+// for the same reason sandboxReapNonce is — crypto/rand cannot be made to fail
+// from a test on any platform af runs on.
+var accountSwapID = func() (string, error) {
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
 }
 
 // OffBoxAccountSwap is what a completed account handoff reports.
@@ -319,6 +402,38 @@ func (i *Instance) admitOffBoxAccountSwap(p *sandboxProvisioner, name string) (*
 	if w == nil || w.spec.Account.Dir == "" {
 		return nil, sessionenv.Account{}, nil, fmt.Errorf("session %q carries no synced account to hand off", i.Title)
 	}
+	// A fenced row admits no swap (#7788): an earlier operation could not
+	// prove what the host holds, and a request from an indeterminate swap may
+	// still be queued on the agent-server — a scope staged now could be
+	// rotated in under that request's id, or emptied under its rotation. A
+	// definite verdict never sets the fence, so a proven session is not
+	// stranded. The in-flight record (#7793) names WHICH swap the daemon's
+	// restart reconcile asks the host about; a row fenced without one
+	// carries a pre-record verdict nobody can attribute, so it is kill-only.
+	// Neither names any other exit: no operator unfence verb exists until the
+	// owner decides whether one should (#7797).
+	switch inFlight := i.InFlightOffBoxSwap(); {
+	case inFlight != nil:
+		return nil, sessionenv.Account{}, nil, fmt.Errorf("session %q is fenced: an account swap to %q (id %s) was sent before its verdict was reconciled — its request may still be queued on the agent-server and could still commit on the host — a daemon restart re-asks the host for THIS swap's terminal record and lifts the fence only on a definite answer; `af sessions kill %s` removes the row, and no other verb lifts this fence (#7797)", i.Title, inFlight.To, inFlight.SwapID, i.Title)
+	case i.StartupStateUnknown():
+		return nil, sessionenv.Account{}, nil, fmt.Errorf("session %q is fenced: its startup state is unknown and no in-flight swap id is recorded for a reconcile to answer — `af sessions kill %s` removes the row (#7797)", i.Title, i.Title)
+	}
+	// An unresolved mission from the last handoff (#4429) forbids the off-box
+	// swap's commit from overwriting it and its delivery verdict — the same
+	// invariant RuntimeActionHandoff carries for the manual path. The
+	// scheduled limit-failover reaches this admission through
+	// admitAccountSwapWith -> ValidateOffBoxAccountSwap, so the gate must
+	// live here rather than only on the manual RuntimeActionHandoff arm;
+	// without it the failover's commit silently calls SetPendingHandoffMission
+	// and discards an obligation nothing else records. The remedies come from
+	// the same predicates the daemon routes on, shared with
+	// runtimeActionPendingHandoffMission, so the two refusals cannot drift; the
+	// sentinel lets the daemon's automatic failover keep this refusal from
+	// being bypassed by the ordinary same-account fallback.
+	if v := i.LifecycleView(); v.PendingHandoffMission {
+		return nil, sessionenv.Account{}, nil, fmt.Errorf("session %q still owes the mission from its last handoff; resolve it first — %s: %w",
+			v.Title, pendingHandoffMissionRemedy(v), ErrOffBoxAccountSwapOwesMission)
+	}
 	if name = strings.TrimSpace(name); name == "" {
 		return nil, sessionenv.Account{}, nil, fmt.Errorf("session %q: an account handoff needs the account to move to", i.Title)
 	}
@@ -333,12 +448,12 @@ func (i *Instance) admitOffBoxAccountSwap(p *sandboxProvisioner, name string) (*
 		return nil, sessionenv.Account{}, nil, fmt.Errorf("cannot hand %q off to account %q: %w", i.Title, name, err)
 	}
 	if next.Agent != old.Agent {
-		return nil, sessionenv.Account{}, nil, fmt.Errorf("cannot hand %q off to account %q: it is a %s account, and the session runs %s; a sandbox session keeps its agent when it changes account",
+		return nil, sessionenv.Account{}, nil, fmt.Errorf("cannot hand %q off to account %q: it belongs to the %s agent, and the session runs %s; a sandbox session keeps its agent when it changes account",
 			i.Title, name, next.Agent, old.Agent)
 	}
 	check := *w
 	check.spec.Account = next
-	if _, err := check.accountSyncApplies(); err != nil {
+	if _, err := check.accountSendApplies(); err != nil {
 		return nil, sessionenv.Account{}, nil, fmt.Errorf("cannot hand %q off to account %q: %w", i.Title, name, err)
 	}
 	// The same command proof the provision ran, with the incoming account: an
@@ -382,13 +497,18 @@ func (i *Instance) offBoxAccountSwapAvailable() bool {
 }
 
 // SwapOffBoxAccount moves the session from its account to name. automatic marks a
-// scheduler choice (a limit failover) rather than an operator's pin.
+// scheduler choice (a limit failover) rather than an operator's pin. notice is
+// the takeover brief the caller owes the replacement agent: a commit writes it
+// as the durable pending-mission obligation in the same checkpoint that retires
+// the in-flight record, so a daemon exit in the delivery window reloads a row
+// that still owns the notice — never a completable run with nothing owed
+// (#7793 review).
 //
 // The session is on its old account until the agent-server confirms the new agent
 // started: every earlier failure leaves the old account in place and removes what
 // was staged, and a failure inside the agent-server puts the scope back (see
 // swapAccountInPlace). The row records the new account only after that.
-func (i *Instance) SwapOffBoxAccount(name string, automatic bool) (OffBoxAccountSwap, error) {
+func (i *Instance) SwapOffBoxAccount(name string, automatic bool, notice string) (OffBoxAccountSwap, error) {
 	p := i.sandboxProvisioner()
 	if p == nil {
 		return OffBoxAccountSwap{}, fmt.Errorf("session %q has no sandbox to hand an account to", i.Title)
@@ -413,6 +533,17 @@ func (i *Instance) SwapOffBoxAccount(name string, automatic bool) (OffBoxAccount
 	if !can {
 		return OffBoxAccountSwap{}, ErrAccountSwapUnsupported
 	}
+	// Which staging protocol does THIS agent-server speak? The scoped path —
+	// account.next.<swap-id>, where nothing but this swap's own staging can
+	// produce the rename's source — is used only when the server advertises
+	// "account-swap-scoped-stage" (#7793). A server that predates the token
+	// still swaps through the shared .next spelling, and a server whose
+	// feature set cannot be read is refused rather than staged at a path its
+	// rename may never look at.
+	scopedStage, err := sw.ScopedStageAccountSwap()
+	if err != nil {
+		return OffBoxAccountSwap{}, fmt.Errorf("handing %q off to account %q: the agent-server's account-swap staging protocol could not be established: %w — refusing to stage at a path its rename may not read; upgrade the agent-server and retry", i.Title, name, err)
+	}
 	// restoreAccountWorkspace rebuilds a reattached session's account workspace
 	// from the row alone (#5948), and the cleanup handle carries no repo config to
 	// re-derive the operator's sandbox_agent_config selection from — so
@@ -434,9 +565,20 @@ func (i *Instance) SwapOffBoxAccount(name string, automatic bool) (OffBoxAccount
 		w.spec.AgentConfigFiles = append([]string(nil), agentConfigFiles...)
 	}
 	res := OffBoxAccountSwap{From: w.spec.Account.Name, To: next.Name}
-	versions, skipped, err := w.stageAccountNext(sshShortStepTimeout, next)
+	// The swap's identity, minted before anything is staged or sent: a lost
+	// response is reconciled only on the terminal record that names THIS swap,
+	// never on an earlier one's stale outcome (#7773).
+	swapID, err := accountSwapID()
 	if err != nil {
-		_ = w.discardAccountNext(sshShortStepTimeout)
+		return res, fmt.Errorf("handing %q off to account %q: minting the swap's identity: %w", i.Title, next.Name, err)
+	}
+	versions, skipped, err := w.stageAccountNext(sshShortStepTimeout, next, swapID, scopedStage)
+	if err != nil {
+		// No request was sent, but the stage may be half-written: drop it
+		// through the server's serialized discard where one exists, and
+		// through an ordered remote rm where it does not — nothing can be in
+		// flight to race the removal either way (#7788).
+		_ = w.discardStagedAccount(sw, swapID, scopedStage)
 		return res, err
 	}
 	// Set before the host is asked to rotate: whichever way the remote call
@@ -444,11 +586,24 @@ func (i *Instance) SwapOffBoxAccount(name string, automatic bool) (OffBoxAccount
 	// skip list belongs to the result even when the response was lost (the
 	// reconciled arm below keeps res.AgentConfigSkipped populated).
 	res.AgentConfigSkipped = skipped
-	program, err := sw.SwapAccountInPlace()
+	// The in-flight record lands durable BEFORE the request crosses (#7793): a
+	// daemon that dies queued or in transit reloads a fenced row that names
+	// WHICH swap to ask the host about, instead of silently learning the old
+	// account while the host runs the new one. Written only now that the
+	// stage exists, so a record can never outlive an absent stage into a
+	// "was it even sent" reconcile that would fence an empty answer; refused
+	// outright when the session carries no durable write behind it. The
+	// notice rides the record so a commit only a later daemon reconciles
+	// still owes the replacement the same brief (#7799).
+	if err := i.beginOffBoxSwapInFlight(&InFlightOffBoxSwapData{SwapID: swapID, From: res.From, To: next.Name, Automatic: automatic, ScopedStage: scopedStage, AgentConfigSkipped: skipped, Notice: notice}); err != nil {
+		_ = w.discardStagedAccount(sw, swapID, scopedStage)
+		return res, fmt.Errorf("handing %q off to account %q: %w", i.Title, next.Name, err)
+	}
+	program, err := sw.SwapAccountInPlace(swapID, scopedStage)
 	if err != nil && swapOutcomeIndeterminate(err) {
 		// The call may have completed on the host with its response lost. What the
 		// session records must be what the host runs, so ask the host.
-		switch committed, prog, known := w.reconcileSwap(sw); {
+		switch committed, prog, known, cause := w.reconcileSwap(sw, swapID, scopedStage); {
 		case known && committed:
 			res.Reconciled, err, program = true, nil, prog
 		case known:
@@ -456,16 +611,36 @@ func (i *Instance) SwapOffBoxAccount(name string, automatic bool) (OffBoxAccount
 			// the old account is live. Fall through as a refusal.
 		default:
 			// Neither account can be asserted. Nothing is written back from a scope
-			// of unknown identity, and nothing relaunches into it.
+			// of unknown identity, and nothing relaunches into it. The in-flight
+			// record is KEPT — it is what the next daemon's restart reconcile
+			// asks the host about — and the fence persists with it.
 			w.syncedVersion = nil
-			i.MarkStartupStateUnknown()
-			return res, fmt.Errorf("handing %q off to account %q: %w: %w (the call failed: %v)", i.Title, next.Name, ErrAccountSwapIndeterminate, errors.New(accountScopeIndeterminate), err)
+			// Not a terminal run: the request may still commit on the
+			// host, so the task-run marker keeps its slot (#7793).
+			i.markSwapFenceIndeterminate()
+			if perr := i.persistOffBoxSwapRecord(); perr != nil {
+				log.WarningLog.Printf("account swap of %q: the still-fenced record could not be persisted (the next checkpoint carries it): %v", i.Title, perr)
+			}
+			ind := fmt.Errorf("%w: %w", ErrAccountSwapIndeterminate, errors.New(accountScopeIndeterminate))
+			if cause != nil {
+				// Keep the fence actionable: an old agent-server's missing
+				// route is named so the operator upgrades it (#7788).
+				ind = fmt.Errorf("%w: %w", ind, cause)
+			}
+			return res, fmt.Errorf("handing %q off to account %q: %w (the call failed: %v) — the row stays fenced until a daemon restart reconciles the swap or `af sessions kill %s` removes it; no other verb lifts this fence (#7797)", i.Title, next.Name, ind, err, i.Title)
 		}
 	}
 	if err != nil {
+		// The swap is settled — refused, rolled back, or never run — so its
+		// in-flight record retires before the stage is cleaned up.
+		i.clearOffBoxSwapInFlight(swapID)
 		// The host kept the old account, so the staged copy is dead weight
-		// holding credentials: remove it.
-		if rmErr := w.discardAccountNext(sshShortStepTimeout); rmErr != nil {
+		// holding credentials: remove it — on the agent-server, serialized
+		// with the swap, so it can never empty a scope under a rotation in
+		// flight the way an unordered remote rm could (#7773 R2). The server
+		// answered, so nothing is in flight: a server too old to offer the
+		// discard still loses the stage, through an ordered remote rm (#7788).
+		if rmErr := w.discardStagedAccount(sw, swapID, scopedStage); rmErr != nil {
 			log.WarningLog.Printf("account handoff of %q: %v", i.Title, rmErr)
 		}
 		return res, fmt.Errorf("handing %q off to account %q: %w", i.Title, next.Name, err)
@@ -485,6 +660,28 @@ func (i *Instance) SwapOffBoxAccount(name string, automatic bool) (OffBoxAccount
 	w.syncedVersion = versions
 	p.spec.Account = next
 	i.recordOffBoxAccount(next.Name, next.Agent, automatic, program, skipped)
+	// The notice the caller still owes the replacement rides the SAME
+	// checkpoint that retires the in-flight record (#7793 review): a daemon
+	// exit in the delivery window reloads this row on the new account with
+	// a pending-mission obligation recovery replays — not a bare taskRunActive
+	// the fresh agent's first idle could complete into on_complete for a task
+	// it never received. The admission above refuses to reach this commit with
+	// a mission still owed, so the guard is defense in depth for a mission
+	// that landed between admission and commit (#7871): the single-mission
+	// field cannot carry both, and the one still owed was owed to the runtime
+	// this commit just retired — the replacement gets a fresh conversation,
+	// so the old runtime's brief is the obligation that is no longer
+	// deliverable. The swap's own notice wins, and the displaced mission's
+	// verdict and size are recorded in the warning rather than the mission
+	// dropped silently.
+	if notice != "" {
+		if owed := i.PendingHandoffMission(); owed != "" && owed != notice {
+			log.WarningLog.Printf("account swap of %q: the committed swap's takeover notice replaces a handoff mission still owed to the retired runtime (verdict %s, %d bytes) — that runtime is gone and its mission undeliverable, so the swap's own notice is the obligation the replacement is owed",
+				i.Title, i.PendingHandoffDeliveryStatus(), len(owed))
+		}
+		i.SetPendingHandoffMission(notice)
+	}
+	i.clearOffBoxSwapInFlight(swapID)
 	return res, nil
 }
 
@@ -499,7 +696,25 @@ func (i *Instance) recordOffBoxAccount(name, agent string, automatic bool, progr
 	i.Account = name
 	i.accountAgent = agent
 	i.accountAutoSelected = automatic
-	i.agentRuntimeGeneration++
+	// A usage-limit wall belongs to the account that hit it, and this is the
+	// moment the row stops being that account (#7799): the record-clear
+	// checkpoint that follows writes the incoming account durably, so nothing
+	// at or after it may still carry the outgoing account's wall. Left to the
+	// daemon's later ClearLimitReached, a daemon death between the two
+	// reloaded a row naming the incoming account that still carried the
+	// outgoing one's wall — parked liveness, reset, evidence, attribution,
+	// and under the resume fence a standing shadow — a wall the new account
+	// never hit, behind which the owed brief could be parked.
+	// Before the runtime-replace mark, on purpose: the clear retires the
+	// parked shadow, and the mark then drops it outside OpRespawning and
+	// keeps it — already retired — under it, the same durable shapes the
+	// daemon's clear-after-swap order produced.
+	i.clearLimitReachedLocked(false)
+	// The relaunched agent is a new runtime generation and stamps the
+	// replacement verdict atomically with the record — remote runtimes
+	// resolve no PID pin, so the generation is what tells a later sighting
+	// this pane is not the recorded wall's emitter (#6972, Codex).
+	i.markAgentRuntimeReplacedLocked(true)
 	i.agentConfigSkipped = append([]string(nil), agentConfigSkipped...)
 	if len(i.Tabs) > 0 {
 		i.setAgentConversationLocked(AgentConversationData{})
@@ -508,196 +723,50 @@ func (i *Instance) recordOffBoxAccount(name, agent string, automatic bool, progr
 	i.setRuntimeEvidenceLocked(strings.TrimSpace(program), 0, 0)
 	i.touchLocked()
 	i.mu.Unlock()
-	i.markAgentRuntimeReplaced(true)
 }
 
 // --- sandbox side ---
 
 // SwapAccountInPlace runs the rotation in the in-sandbox instance, serialized with
-// any relaunch or agent swap (agentOpMu).
-func (s *localAgentServer) SwapAccountInPlace() (string, error) {
+// any relaunch or agent swap (agentOpMu), recorded under the swap's identity.
+func (s *localAgentServer) SwapAccountInPlace(swapID string, scopedStage bool) (string, error) {
 	s.agentOpMu.Lock()
 	defer s.agentOpMu.Unlock()
-	return s.acctSwap.run(s.inst.swapAccountInPlace)
+	return s.acctSwap.run(swapID, func() (string, error) { return s.inst.swapAccountInPlace(swapID, scopedStage) })
 }
 
-// AccountSwapStatus is the terminal record, served after any running swap ends.
-func (s *localAgentServer) AccountSwapStatus() (string, string, error) {
-	outcome, program := s.acctSwap.status()
-	return outcome, program, nil
+// ScopedStageAccountSwap is true in process: this build always speaks the
+// scoped staging protocol it is asked with.
+func (s *localAgentServer) ScopedStageAccountSwap() (bool, error) { return true, nil }
+
+// DiscardAccountNext removes the staged scope under the same serialization the
+// swap runs in (agentOpMu), and tombstones the swap's id in the recorder
+// (#7773): a request that already ran has its own terminal record; one still
+// queued finds its id cancelled and its stage gone, so it can never commit.
+func (s *localAgentServer) DiscardAccountNext(swapID string) error {
+	s.agentOpMu.Lock()
+	defer s.agentOpMu.Unlock()
+	s.acctSwap.discardStaged(swapID)
+	if err := s.inst.discardAccountNextInPlace(swapID); err != nil {
+		return err
+	}
+	// The verdict is published only after the stage is provably gone (#7793):
+	// a daemon whose record-clear checkpoint never landed asks the same
+	// question on replay and gets this swap's own rolled_back — not the
+	// anonymous "none" a bare tombstone would leave it reading forever.
+	s.acctSwap.noteStagedDiscarded(swapID)
+	return nil
+}
+
+// AccountSwapStatus is the terminal record, served after any running swap ends,
+// with the id of the swap it belongs to.
+func (s *localAgentServer) AccountSwapStatus() (string, string, string, error) {
+	outcome, program, id := s.acctSwap.status()
+	return outcome, program, id, nil
 }
 
 // CanSwapAccount is always true for the local runtime: it owns the tmux session.
 func (s *localAgentServer) CanSwapAccount() (bool, error) { return true, nil }
-
-// swapAccountInPlace is swapAgentInPlace to the SAME agent, with the scope
-// rotation between the confirmed stop and the start. The agent-server's own
-// environment names the scope (the launch guard guaranteed it), so nothing a
-// caller sends can redirect the rotation.
-func (i *Instance) swapAccountInPlace() (string, error) {
-	agent := i.CurrentAgentName()
-	rot, err := newScopeRotation(agent)
-	if err != nil {
-		return "", err
-	}
-	// The command that was proven and is running, byte for byte: never a
-	// re-resolution of the agent name, and never one af cannot attribute.
-	restart, err := i.provenRestartCommand(agent)
-	if err != nil {
-		return "", err
-	}
-	i.mu.Lock()
-	i.restartingSameAgent = true
-	i.mu.Unlock()
-	defer func() {
-		i.mu.Lock()
-		i.restartingSameAgent = false
-		i.mu.Unlock()
-	}()
-	program, err := i.swapAgentInPlaceFrom(agent, restart, rot.rotateAfter(i.stopSiblingsForAccountSwap))
-	if err != nil {
-		// The scope may have been rotated before the start failed; leave it as A so
-		// a retry or a relaunch finds the identity the row still records.
-		if rbErr := rot.restore(); rbErr != nil {
-			err = fmt.Errorf("%w (and the account scope could not be put back: %v; %s)", err, rbErr, accountScopeIndeterminate)
-		}
-		return "", err
-	}
-	return program, nil
-}
-
-// provenRestartCommand is the command the running agent was launched with — the
-// runtime evidence the launch recorded — re-proven attributed. The local swap
-// restarts the same evidence; an account-scoped agent-server proved it before the
-// first start (RequireAttributedAccountProgram) and this proves it again, so the
-// restart cannot launch anything else.
-func (i *Instance) provenRestartCommand(agent string) (string, error) {
-	command := i.RuntimeProgram()
-	if command == "" {
-		command = i.ResolvedPaneProgram()
-	}
-	if strings.TrimSpace(command) == "" {
-		return "", fmt.Errorf("session %q has no recorded launch command to restart; refusing to guess one for an account-scoped agent", i.Title)
-	}
-	if got := sessionenv.AgentForCommand(command); got != agent {
-		return "", fmt.Errorf("session %q's launch command %q runs %q, not %q; refusing to restart a different agent under the account", i.Title, command, got, agent)
-	}
-	if err := RequireAttributedAccountProgram(command, agent); err != nil {
-		return "", err
-	}
-	return command, nil
-}
-
-// prepareRestartSwap is PrepareAgentSwap for the account swap: the same runtime
-// gates, with the launch command fixed to restart.
-func (i *Instance) prepareRestartSwap(target, restart string) (AgentSwapPlan, error) {
-	if err := i.ValidateRuntimeAction(RuntimeActionHandoff); err != nil {
-		return AgentSwapPlan{}, err
-	}
-	if err := i.ValidateHandoffTarget(target); err != nil {
-		return AgentSwapPlan{}, err
-	}
-	if !i.Capabilities().Handoff {
-		return AgentSwapPlan{}, ErrHandoffUnsupported
-	}
-	return prepareAgentSwapFrom(i, target, restart)
-}
-
-// stopSiblingsForAccountSwap stops every other credential-bearing pane — shell and
-// process tabs inherited the scope — exactly as the local swap does, so none
-// survives the rotation holding the old account or a dangling scope. A pane that
-// cannot be confirmed stopped aborts the swap before anything rotates.
-func (i *Instance) stopSiblingsForAccountSwap() error {
-	b, ok := i.currentBackend().(*LocalBackend)
-	if !ok {
-		return fmt.Errorf("session %q has no local runtime whose panes can be stopped", i.Title)
-	}
-	return b.stopForAccountSwap(i, true)
-}
-
-// rotateAfter is the swap's post-stop step: siblings are stopped first, and only
-// when that is confirmed does the scope move.
-func (r *scopeRotation) rotateAfter(stopSiblings func() error) func() error {
-	return func() error {
-		if err := stopSiblings(); err != nil {
-			return err
-		}
-		return r.rotate()
-	}
-}
-
-// scopeRotation is the directory dance, derived from the environment only.
-type scopeRotation struct {
-	live, next, prev string
-	rotated          bool
-}
-
-// newScopeRotation resolves the live scope from the agent's own scope variable and
-// requires the staged one beside it.
-func newScopeRotation(agent string) (*scopeRotation, error) {
-	envName, ok := sessionenv.SupportsAccounts(agent)
-	if !ok {
-		return nil, fmt.Errorf("agent %q has no account scope to rotate", agent)
-	}
-	live := filepath.Clean(os.Getenv(envName))
-	if live == "." || filepath.Base(live) != sshAccountSubdir {
-		return nil, fmt.Errorf("this sandbox's %s is not a session account scope; refusing to rotate it", envName)
-	}
-	r := &scopeRotation{live: live, next: live + accountNextSuffix, prev: live + accountPrevSuffix}
-	st, err := os.Lstat(r.next)
-	if err != nil || !st.IsDir() {
-		return nil, fmt.Errorf("no staged account at %s; nothing to rotate in", r.next)
-	}
-	hasCred := false
-	for _, rel := range accountCredentialRel[agent] {
-		if f, err := os.Lstat(filepath.Join(r.next, rel)); err == nil && f.Mode().IsRegular() {
-			hasCred = true
-			break
-		}
-	}
-	if !hasCred {
-		return nil, fmt.Errorf("the staged account at %s holds no credential file; refusing to rotate it in", r.next)
-	}
-	return r, nil
-}
-
-// rotate moves the live scope aside and the staged one into place. It runs with
-// the old agent confirmed stopped.
-func (r *scopeRotation) rotate() error {
-	if err := os.RemoveAll(r.prev); err != nil {
-		return fmt.Errorf("clearing %s: %w", r.prev, err)
-	}
-	if err := os.Rename(r.live, r.prev); err != nil {
-		return fmt.Errorf("moving the outgoing account aside: %w", err)
-	}
-	if err := os.Rename(r.next, r.live); err != nil {
-		if rbErr := os.Rename(r.prev, r.live); rbErr != nil {
-			return fmt.Errorf("moving the incoming account into place: %w (and the outgoing one could not be restored: %v)", err, rbErr)
-		}
-		return fmt.Errorf("moving the incoming account into place: %w", err)
-	}
-	r.rotated = true
-	return nil
-}
-
-// restore undoes a completed rotation: the incoming scope goes back to staging,
-// the outgoing one back to live.
-func (r *scopeRotation) restore() error {
-	if !r.rotated {
-		return nil
-	}
-	if err := os.RemoveAll(r.next); err != nil {
-		return err
-	}
-	if err := os.Rename(r.live, r.next); err != nil {
-		return err
-	}
-	if err := os.Rename(r.prev, r.live); err != nil {
-		return err
-	}
-	r.rotated = false
-	return nil
-}
 
 // --- daemon side ---
 
@@ -715,12 +784,28 @@ type accountSwapResp struct {
 	Program string `json:"program"`
 }
 
-// SwapAccountInPlace asks the sandbox to rotate its scope and relaunch. It carries
-// no body: the incoming account is already staged on the host, and nothing in the
-// request can name a path.
-func (s *remoteAgentServer) SwapAccountInPlace() (string, error) {
+// accountSwapReq carries this swap's daemon-minted identity (#7773): the
+// agent-server binds its terminal record to it, which is what makes a lost
+// response reconcilable against THIS swap. A pre-identity agent-server decodes
+// the field away — the version-tolerant decode the remote client's version
+// header opts into — and its status answer then echoes no id, which reconciles
+// as indeterminate, never as a commit. ScopedStage says which staging path
+// the daemon used (#7793): the swap-unique account.next.<swap-id> spelling,
+// negotiated through the "account-swap-scoped-stage" feature. A server that
+// predates the token decodes the field away and rotates the shared .next it
+// has always read — the same spelling the daemon then staged at.
+type accountSwapReq struct {
+	SwapID      string `json:"swap_id"`
+	ScopedStage bool   `json:"scoped_stage,omitempty"`
+}
+
+// SwapAccountInPlace asks the sandbox to rotate its scope and relaunch under
+// swapID's identity. scopedStage names the staging protocol the stage was
+// written under, so the rename consumes the directory the stage actually
+// landed at; nothing else is named — no path crosses the wire.
+func (s *remoteAgentServer) SwapAccountInPlace(swapID string, scopedStage bool) (string, error) {
 	var resp accountSwapResp
-	if err := s.rc.callWithin("/v1/agent/swap-account", struct{}{}, &resp, AgentRelaunchCallTimeout); err != nil {
+	if err := s.rc.callWithin("/v1/agent/swap-account", accountSwapReq{SwapID: swapID, ScopedStage: scopedStage}, &resp, AgentRelaunchCallTimeout); err != nil {
 		var answered *agentAnswered
 		if errors.As(err, &answered) {
 			return "", &agentAnsweredError{err: err}
@@ -730,22 +815,55 @@ func (s *remoteAgentServer) SwapAccountInPlace() (string, error) {
 	return resp.Program, nil
 }
 
+// ScopedStageAccountSwap reports the sandbox's answer to the
+// "account-swap-scoped-stage" token on /v1/health (#7793): definite answers
+// only — a health read that could not complete is an error, never an old
+// server, so a transient failure is not mistaken for a missing feature.
+func (s *remoteAgentServer) ScopedStageAccountSwap() (bool, error) {
+	switch s.featureVerdict(accountSwapScopedStageFeature) {
+	case featurePresent:
+		return true, nil
+	case featureAbsent:
+		return false, nil
+	default:
+		return false, fmt.Errorf("the agent-server's /v1/health feature set could not be read")
+	}
+}
+
 type accountSwapStatusResp struct {
 	OK      bool   `json:"ok"`
 	Outcome string `json:"outcome"`
 	Program string `json:"program"`
+	// SwapID echoes the id of the swap the outcome belongs to. It is absent on
+	// a pre-identity agent-server, which therefore can never prove a commit.
+	SwapID string `json:"swap_id"`
 }
 
-// AccountSwapStatus asks the sandbox how its last swap ended. The request waits
-// for a swap still running there, which is what makes the answer terminal.
-func (s *remoteAgentServer) AccountSwapStatus() (string, string, error) {
+// AccountSwapStatus asks the sandbox how its last swap ended, and which swap it
+// was. The request waits for a swap still running there, which is what makes
+// the answer terminal.
+func (s *remoteAgentServer) AccountSwapStatus() (string, string, string, error) {
 	var resp accountSwapStatusResp
 	if err := s.rc.callWithin("/v1/agent/swap-account-status", struct{}{}, &resp, AgentRelaunchCallTimeout); err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
-	return resp.Outcome, resp.Program, nil
+	return resp.Outcome, resp.Program, resp.SwapID, nil
 }
 
-func (s *deadRemoteAgentServer) AccountSwapStatus() (string, string, error) { return "", "", s.err() }
-func (s *deadRemoteAgentServer) SwapAccountInPlace() (string, error)        { return "", s.err() }
-func (s *deadRemoteAgentServer) CanSwapAccount() (bool, error)              { return false, s.err() }
+// DiscardAccountNext asks the sandbox to drop the staged scope under the swap's
+// own serialization and tombstone swapID (#7773 R2). A pre-identity
+// agent-server does not know the route — the caller reconciles that failure
+// as indeterminate, never as licence for an unordered remote rm.
+func (s *remoteAgentServer) DiscardAccountNext(swapID string) error {
+	return s.rc.callWithin("/v1/agent/swap-account-discard", accountSwapReq{SwapID: swapID}, nil, AgentRelaunchCallTimeout)
+}
+
+func (s *deadRemoteAgentServer) AccountSwapStatus() (string, string, string, error) {
+	return "", "", "", s.err()
+}
+func (s *deadRemoteAgentServer) DiscardAccountNext(string) error { return s.err() }
+func (s *deadRemoteAgentServer) SwapAccountInPlace(string, bool) (string, error) {
+	return "", s.err()
+}
+func (s *deadRemoteAgentServer) CanSwapAccount() (bool, error)         { return false, s.err() }
+func (s *deadRemoteAgentServer) ScopedStageAccountSwap() (bool, error) { return false, s.err() }

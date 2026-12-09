@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 
+	tea "github.com/charmbracelet/bubbletea"
+
 	"github.com/sachiniyer/agent-factory/apiclient"
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/session"
@@ -89,19 +91,24 @@ type remoteCache struct {
 	seq uint64
 }
 
-// apply installs one poll's reads. The project registry always applies; the
-// task list applies only when no task mutation was acknowledged since the poll
-// began (readSeq is the seq captured at its start).
+// apply installs one poll's reads. Both the project registry and the task list
+// apply only when no mutation was acknowledged since the poll began (readSeq
+// is the seq captured at its start): a pre-mutation poll can still carry a
+// deleted project's registry record or a deleted task's row, and applying
+// either would resurrect what an acknowledged mutation removed. A project
+// delete that bumped c.seq therefore keeps a poll that began before it from
+// re-poisoning the registry channel noteProjectRemoved just cleaned
+// (#7522 review); the task channel has always had the same protection.
 func (c *remoteCache) apply(r *remoteReads, readSeq uint64) {
 	if r == nil {
 		return
 	}
+	if readSeq != c.seq {
+		return // older than an acknowledged mutation: keep the newer cache
+	}
 	c.projectsErr = r.projectsErr
 	if r.projectsErr == nil {
 		c.projects, c.projectsLoaded = r.projects, true
-	}
-	if readSeq != c.seq {
-		return // older than an acknowledged mutation: keep the newer cache
 	}
 	c.tasksErr = r.tasksErr
 	if r.tasksErr == nil {
@@ -163,6 +170,35 @@ func (c *remoteCache) noteTaskRemoved(k taskRowKey) {
 // poll will read.
 func (c *remoteCache) noteTaskMutationUncertain() { c.seq++ }
 
+// noteProjectRemoved records a project delete the daemon acknowledged: the
+// registry record's repo id. remoteCache.projects is the last-good list every
+// DEGRADED registry poll re-emits into the incoming rows — a record left there
+// after a confirmed delete would keep re-entering the Projects section for the
+// life of the outage (#7522 review). Filtering by the reconciled id matches
+// the identity buildRemoteProjectList rows carry.
+//
+// It also bumps c.seq, so a poll that began BEFORE the delete — whose reads
+// still list the deleted record — cannot re-poison the cache through apply:
+// the project channel is gated under readSeq != c.seq exactly like the task
+// channel, and bumping c.seq alone would change nothing without that gate
+// (#7522 review). apply runs before the repoID guard in the snapshot handler,
+// so the bump is what keeps even a poll for a repo switched away from
+// re-poisoning the registry this delete just cleaned.
+func (c *remoteCache) noteProjectRemoved(repoID string) {
+	if repoID == "" {
+		return
+	}
+	c.seq++
+	next := make([]config.Project, 0, len(c.projects))
+	for _, p := range c.projects {
+		if config.ReconciledRepoIDForProject(p) == repoID {
+			continue
+		}
+		next = append(next, p)
+	}
+	c.projects = next
+}
+
 // fetchRemoteReads reads the target's registry and tasks concurrently under one
 // deadline of remoteReadTimeout, derived from parent (the model's lifetime
 // context). It touches no model state: both reads write only their own locals
@@ -218,12 +254,14 @@ func (m *home) activeTasks(repoRoot, repoID string) ([]task.Task, error) {
 
 // repoContextForSelection resolves a chosen project row to a RepoContext — the
 // one place every selection entry point (picker, sidebar Enter, mouse, rebind
-// follow-up) goes through. Remotely the row's root is a path on the daemon's
-// host, so the context comes from the row's registry identity, never from a
-// local git probe.
-func (m *home) repoContextForSelection(root, repoID string) (*config.RepoContext, error) {
+// follow-up) goes through. repoID and checkoutID are the identity the row
+// recorded; either may be empty. Remotely the row's root is a path on the
+// daemon's host, so the context comes from the row's registry identity, never
+// from a local git probe — and the checkout marker, which lives in that host's
+// checkout, is not checked here.
+func (m *home) repoContextForSelection(root, repoID, checkoutID string) (*config.RepoContext, error) {
 	if !isRemoteTarget() {
-		return config.RepoFromPath(root)
+		return localRepoContextForSelection(root, repoID, checkoutID)
 	}
 	if repoID == "" {
 		for _, p := range m.sidebarProjects {
@@ -237,6 +275,49 @@ func (m *home) repoContextForSelection(root, repoID string) (*config.RepoContext
 		return nil, fmt.Errorf("%s is not in the daemon's project list yet; wait for the next refresh", root)
 	}
 	return remoteRepoContext(root, repoID), nil
+}
+
+// localRepoContextForSelection is repoContextForSelection on this machine. The
+// row's root IS probed (the checkout's working tree is here), but the probe's
+// answer is accepted only when it is the exact project the row stands for: a
+// registered root that no longer holds the registered checkout can resolve
+// upward into an unrelated enclosing repository, or to a different checkout
+// that took the path over (#7109). Switching onto either is refused rather than
+// silently re-scoping the TUI onto a foreign repo — the same mismatch the
+// daemon refuses for the row's delete verb.
+//
+// Two checks, because neither sees what the other does:
+//
+//   - the repo id. An enclosing repository resolves to its own id. Legacy
+//     invented ids (d-…) predate the recorded RepoID field and can never equal
+//     a probe result, so they are exempt from this comparison and switch on the
+//     probe as they always did.
+//   - the checkout marker (#7116 review). A repository re-initialized at the
+//     same root hashes to the same path-derived id, so only the registry's
+//     marker tells it from the registered checkout — the evidence
+//     config.ProjectCheckoutMatches gives the daemon's delete-project claimant
+//     check. A row with no recorded marker (no registration behind it, or a
+//     record that predates markers) has nothing to compare and keeps the repo
+//     id check alone.
+func localRepoContextForSelection(root, repoID, checkoutID string) (*config.RepoContext, error) {
+	repo, err := config.RepoFromPath(root)
+	if err != nil {
+		return nil, err
+	}
+	if repoID != "" && !config.IsDerivedRepoID(repoID) && repo.ID != repoID {
+		return nil, fmt.Errorf("%s is no longer the registered repository (git found a different one there); run `af projects rebind` if the replacement is intentional", root)
+	}
+	if checkoutID == "" {
+		return repo, nil
+	}
+	matches, err := config.ProjectCheckoutMatches(root, checkoutID)
+	if err != nil {
+		return nil, fmt.Errorf("cannot confirm %s is still the registered checkout: %w", root, err)
+	}
+	if !matches {
+		return nil, fmt.Errorf("%s is no longer the registered checkout (a different clone now occupies that path); run `af projects rebind` if the replacement is intentional", root)
+	}
+	return repo, nil
 }
 
 // filterTasksToProject keeps the tasks owned by one project. The recorded
@@ -458,4 +539,19 @@ func (m *home) takePendingPaneNotice() string {
 	n := m.pendingPaneNotice
 	m.pendingPaneNotice = ""
 	return n
+}
+
+// handleRemoteAddProject registers a project on the target daemon. The path is a
+// path ON THE DAEMON'S HOST, so nothing here probes it with this machine's git
+// or filesystem: it is validated only for shape (absolute, or ~/…, never
+// relative) and sent as typed — the daemon expands ~ against its own home and
+// owns every other check. Unlike the local add there is no optimistic switch, so
+// handleProjectAdded reports a refusal instead of logging it.
+func (m *home) handleRemoteAddProject(path string) (tea.Model, tea.Cmd) {
+	if _, err := config.ResolveDaemonHostPath(path); err != nil {
+		m.projectPickerOverlay.SetAddError(err.Error())
+		return m, nil
+	}
+	m.closeProjectPicker()
+	return m, m.addProjectCmd(path)
 }

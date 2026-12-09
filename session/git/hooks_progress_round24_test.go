@@ -179,7 +179,17 @@ func TestHookProgressLeaseOpenIsBoundedUnderProgressLock(t *testing.T) {
 		}
 		return originalOpen(path, flags, mode)
 	}
-	useRelocationIdentityTimeoutForTest(t, 50*time.Millisecond)
+	// The stalled lease open keeps a compressed bound, narrowed exactly to the
+	// flights armed inside the progress lock's callback; the real lock open
+	// and acquire before it keep the completion bound so reaching the stall
+	// never depends on the clock.
+	originalLockHook := hookProgressLockAcquired
+	var compressedOnce sync.Once
+	hookProgressLockAcquired = func() {
+		compressedOnce.Do(func() { useRelocationIdentityTimeoutForTest(t, 50*time.Millisecond) })
+		originalLockHook()
+	}
+	t.Cleanup(func() { hookProgressLockAcquired = originalLockHook })
 	t.Cleanup(func() {
 		releaseOnce.Do(func() { close(release) })
 		hookProgressOpenLeaseFile = originalOpen
@@ -193,7 +203,7 @@ func TestHookProgressLeaseOpenIsBoundedUnderProgressLock(t *testing.T) {
 	}()
 	select {
 	case <-entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(relocationTimeoutObservationBudget):
 		t.Fatal("lease open did not reach the stalled seam")
 	}
 	select {

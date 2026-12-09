@@ -46,6 +46,9 @@ import {
   isMutationOutcomeUncertain,
   looksLikeGitURL,
   isProjectReboundError,
+  checkHost,
+  daemonHealth,
+  editHosts,
   handoffSession,
   listBackends,
   listDirectory,
@@ -73,7 +76,7 @@ import {
   triggerTask,
   updateTask,
 } from "./api.js";
-import { createKeyedQueue, type ExplainOutcome, saveNotice } from "./config.js";
+import { createKeyedQueue, type ExplainOutcome, GLOBAL_CONFIG_SCOPE, saveNotice } from "./config.js";
 import {
   bindTerminalFontPersist,
   setTerminalFontSizes,
@@ -82,6 +85,7 @@ import {
   terminalFontSizesFromConfig,
 } from "./terminal-font.js";
 import { emptyAccountsState } from "./accounts.js";
+import { effectiveHostKeyPosture, emptyHostsState, hostRows, hostsEditRefusal, type HostAddDraft } from "./hosts.js";
 import { emptyQuotaState } from "./quota.js";
 import { accountSkewMessage } from "./account_scope.js";
 import { type AccountLoginController, loginWithoutPaneCopy, openAccountLogin } from "./account_login_overlay.js";
@@ -99,14 +103,13 @@ import {
   newSessionModal,
   rebindProjectModal,
   removeTaskModal,
-  askConfirm,
 } from "./modals.js";
 import { confirmDeleteTabModal } from "./delete_tab_modal.js";
 import { InstallAffordance } from "./install.js";
 import { decideKey, type KeyboardFocus, type View } from "./nav.js";
 import { shortcutRepeatGuard, tabCreateKey } from "./tab_create.js";
 import { defaultFilter, filterSessions, loadFilter, persistFilter, withKind } from "./filter.js";
-import { loadProjectChoice, persistProjectChoice, pickerProjects, projectDeletionBreakdown, projectSummaries, reconcileProject, scopeToProject } from "./project.js";
+import { deleteProjectStatement, loadProjectChoice, persistProjectChoice, pickerProjects, projectSummaries, reconcileProject, sameDeleteProjectStatement, scopeToProject } from "./project.js";
 import {
   clampActiveTab,
   pickSelection,
@@ -121,7 +124,7 @@ import { SplitView } from "./split.js";
 import { archiveKey, archiveFromSnapshot, archiveNeedsFirstPage, emptyArchive } from "./archive.js";
 import { settleLookup } from "./route_lookup.js";
 import { reconcileWindow } from "./archive_window.js";
-import { canHandoff, isArchived, operatorKind, type OperatorKind } from "./status.js";
+import { canHandoff, canProposal, isArchived, operatorKind, type OperatorKind } from "./status.js";
 import { isRenameableTab, tabDisplayLabel } from "./tablabel.js";
 import { PendingRestores, type RestoreEvidence } from "./pending_restores.js";
 import { CreateSelectionIntent, OptimisticSessions } from "./optimistic.js";
@@ -161,10 +164,10 @@ import {
 } from "./ui.js";
 import { createLatestWriter } from "./project_color_writes.js";
 import { captureTabDeleteTarget } from "./tab_delete_target.js";
-import { type AccountsResponse, type SessionData, type SkippedRepo, TabKind, type TaskData, type WireEvent } from "./types.js";
-import { publishProposalChange, publishProposalPush, publishProposalResync } from "./docs_tab.js";
-import { parseProposalChange, parseProposalPush } from "./proposal_api.js";
-import { BacklogLoader, EMPTY_BACKLOG_DATA, backlogEventAction, runSessionIds } from "./backlog_data.js";
+import { type AccountsResponse, type DaemonHealth, type HostEntry, type SessionData, type SkippedRepo, TabKind, type TaskData, type WireEvent } from "./types.js";
+import { publishProposalChange, publishProposalResync } from "./docs_tab.js";
+import { attachProposal, detachProposal, listProposals, parseProposalChange, startProposal, type ProposalSummary } from "./proposal_api.js";
+import { proposalModal } from "./proposal_modal.js";
 import { trackViewportInsets } from "./viewport-insets.js";
 
 // Boot stamp (redesign PR1): apply the saved theme choice to <html> BEFORE the app
@@ -183,8 +186,10 @@ const store = new Store<AppState>({
   view: "sessions",
   config: [],
   configPath: "",
+  configScope: GLOBAL_CONFIG_SCOPE,
   configStatus: null,
   accounts: emptyAccountsState(),
+  hosts: emptyHostsState(),
   quota: emptyQuotaState(),
   selectedProject: null,
   authRequired: true,
@@ -207,10 +212,10 @@ const store = new Store<AppState>({
   activeTab: 0,
   shownTabs: [0],
   openTabs: [],
+  paneCount: 1,
   tabError: null,
   tasks: [],
   registeredProjects: [],
-  backlog: EMPTY_BACKLOG_DATA,
   themeChoice: initialThemeChoice,
   // Resume the persisted filter (feat: hide archived by default) before first paint,
   // for the same reason the theme is boot-stamped: rendering the default set first
@@ -239,30 +244,6 @@ let durableFilter = loadFilter();
 // restore/retry/attach would be silently skipped because `!"" === true`.
 let token: string | null = null;
 
-const backlogLoader = new BacklogLoader({
-  token: () => token,
-  roots: () => {
-    const state = store.get();
-    const roots = projectSummaries(state.sessions, state.tasks, projectRoots(state.registeredProjects)).map((p) => p.root);
-    return state.selectedProject ? [state.selectedProject, ...roots] : roots;
-  },
-  current: () => store.get().backlog ?? EMPTY_BACKLOG_DATA,
-  commit: (backlog) => store.set({ backlog }),
-});
-
-// Connect and disconnect are watched here rather than edited, so the backlog
-// follows the session the way the rest of the app state does.
-let backlogPhase = store.get().phase;
-store.subscribe((state) => {
-  if (state.phase === backlogPhase) return;
-  backlogPhase = state.phase;
-  if (state.phase === "app") {
-    void backlogLoader.refresh();
-  } else {
-    backlogLoader.reset();
-    if (state.backlog !== EMPTY_BACKLOG_DATA) store.set({ backlog: EMPTY_BACKLOG_DATA });
-  }
-});
 let connectionGeneration = 0;
 let pendingRestoreResync = false;
 let stream: EventStream | null = null;
@@ -301,6 +282,13 @@ const loadCreateAccounts = (repoPath: string): Promise<AccountsResponse> =>
 // so a burst of events collapses into a single authoritative refetch.
 let resyncTimer: number | null = null;
 let resyncCompletions: Array<{ resolve: () => void; reject: (error: unknown) => void }> = [];
+// Whether the session projection has been re-read since the events stream last
+// opened (#7201). Events are not replayed, so between a drop and the resync that
+// the next open triggers, sessions started or ended meanwhile are missing from
+// the store; a count read then is one nobody observed. Cleared on every stream
+// status change, before it is published, and set when a resync's Snapshot
+// commits while the stream is open.
+let sessionsSettled = false;
 // Snapshot and events are two asynchronous projections of the same session state.
 // Fence them independently so a Snapshot requested before a session event cannot
 // resolve afterwards and rewind the event's newer roster (#2330).
@@ -366,7 +354,7 @@ const splitView = new SplitView(termHost, {
   // Mirror the layout into the store so the tab bar can highlight the focused pane's
   // tab (activeTab) and flag which tabs are shown across panes (shownTabs). Fired only
   // on a real change, so this write never loops back through rerender → syncSplit.
-  onLayout: ({ focusedTab, shownTabs, openTabs }) => store.set({ activeTab: focusedTab, shownTabs, openTabs }),
+  onLayout: ({ focusedTab, shownTabs, openTabs, paneCount }) => store.set({ activeTab: focusedTab, shownTabs, openTabs, paneCount }),
 });
 
 let root: HTMLElement | null = null;
@@ -569,6 +557,7 @@ async function connect(candidate: string): Promise<void> {
     activeTab: 0,
     shownTabs: [0],
     openTabs: [],
+    paneCount: 1,
     tabError: null,
     mutationError: undefined,
     tasks,
@@ -643,10 +632,20 @@ function disconnect(loginError: string | null = null, authRequired = store.get()
     activeTab: 0,
     shownTabs: [0],
     openTabs: [],
+    paneCount: 1,
     tabError: null,
     mutationError: undefined,
     tasks: [],
     registeredProjects: [],
+    // The hosts-edit capability bit belongs to the connection just torn down —
+    // the next daemon may not honour hosts_edit at all, and a stale `true`
+    // would arm the send that writes an empty hosts table on it. `busy` goes
+    // with it: an in-flight edit's finally is fenced off by the generation
+    // bump, so it would never lift the row's buttons itself. So do the earned
+    // results: a verdict was probed against THIS connection's host table, and
+    // the rows index checks by name alone — a stale "ready" would sit beside a
+    // different destination the next daemon saved under the same name.
+    hosts: { ...store.get().hosts, editable: null, checks: {}, status: null, busy: [] },
   });
 }
 
@@ -719,7 +718,14 @@ function resolveRoute(): void {
 /** Resolves a deep link to a session the live-only snapshot did not hold: reads it
  *  by id, adopts it when it is an archived row, and re-runs the route against the
  *  list that now has it. An id the daemon does not know is the same "no such
- *  session" the route reported before the archive became lazy. */
+ *  session" the route reported before the archive became lazy. A read that fails
+ *  for a NON-auth reason (transport / 5xx, neither a token problem) is "could not
+ *  check", not "gone" — the distinction adoptSessionsById documents ("Throws when
+ *  the read fails, so the caller can tell 'gone' from 'could not check'") and
+ *  loadArchivedPage's error+Retry path draws: the lookup is left unsettled and the
+ *  #/session/<id> hash is kept, so a refresh or full reconnect (which re-runs
+ *  resolveRoute against location.hash) can re-resolve the still-present fragment
+ *  instead of being false-reported as a deleted session and erased in place. */
 async function resolveArchivedRoute(id: string, ticket: number): Promise<void> {
   const tok = token;
   const generation = connectionGeneration;
@@ -732,6 +738,30 @@ async function resolveArchivedRoute(id: string, ticket: number): Promise<void> {
       disconnect(describeError(e), true);
       return;
     }
+    // The daemon never answered (transport failure `ApiError(0, …)` or a 5xx,
+    // neither of which shouldForgetToken covers): this is "could not check", not
+    // "gone". Falling through with `rows === []` would settle the lookup as
+    // missing() — false-reporting the session as deleted, resetting the pane,
+    // and replaceRoute(null)-erasing the #/session/<id> fragment so the shared
+    // deep link is lost on a momentary blip. Instead leave the lookup unsettled
+    // so the hash stays owned until a successful answer, and a refresh or full
+    // reconnect (which re-runs resolveRoute against location.hash) can re-resolve
+    // the still-present fragment. Surface a "could not check" notice so the user
+    // is not left with a silently empty pane — but only while THIS navigation is
+    // still the user's latest: a rail click / new hash / back-forward since the
+    // read was issued (settleLookup's staleness contract) means the user moved
+    // on, and toasting about a session they navigated away from would itself be
+    // a false report. A disconnect during the read already surfaced its own
+    // feedback, so the notice is gated on the connection being unchanged too.
+    if (
+      tok !== null && token === tok && connectionGeneration === generation &&
+      createSelectionIntent.isCurrent(ticket)
+    ) {
+      showTransientNotice(
+        `Could not look up that session: ${errorText(e)} The link is preserved — try again.`,
+      );
+    }
+    return;
   }
   if (token !== tok || connectionGeneration !== generation) return;
   // The one terminal state of an unknown id: the empty pane (the previous
@@ -773,18 +803,6 @@ async function adoptSessionsById(ids: string[]): Promise<void> {
   const rows = await fetchSessionsById(tok, want);
   if (token !== tok || connectionGeneration !== generation) return;
   if (optimisticSessions.adopt(rows, fence).length > 0) applySessions(optimisticSessions.project());
-}
-
-/** Shows an item's session in the Sessions view, as a deep link does. */
-function openBacklogSession(id: string): void {
-  const session = store.get().sessions.find((s) => s.id === id);
-  if (!session?.id) {
-    showTransientNotice("That session is gone");
-    return;
-  }
-  if (session.worktree?.repo_path) switchProject(session.worktree.repo_path);
-  setStatusFilter(operatorKind(session), true);
-  openFromRail(session.id);
 }
 
 /** Moves the rail selection to a session by its stable id and puts the keyboard in
@@ -880,9 +898,6 @@ function switchView(view: View): void {
   if (view === "tasks") {
     refreshTasks();
   }
-  if (view === "backlog") {
-    void backlogLoader.refresh();
-  }
   if (view === "config") {
     refreshConfig();
     // The accounts read rides with the config read for the same reason: the
@@ -892,6 +907,9 @@ function switchView(view: View): void {
     // And the usage report (#2983): a session parked at a limit since this tab
     // was opened is exactly the signal the section exists to show.
     refreshQuota();
+    // And the hosts-edit capability bit (#5571 W10.5): the Hosts section's
+    // mutating controls stay refused until it answers true.
+    refreshHostsCapability();
   }
 }
 
@@ -1199,7 +1217,11 @@ function newSession(): void {
             }
             m.setBusy(false);
             m.setError(errorText(e));
-            if (!modal && token === tok) {
+            // If another overlay has taken the slot or the credential moved on, the
+            // outcome notice is the path — openModal would reap a live assistant/login
+            // overlay (the create modal closes itself before awaiting the RPC, so the
+            // slot may be reoccupied by the time a definitive refusal arrives).
+            if (!modal && !configAssistant && !accountLogin && token === tok) {
               openModal(m, true, invoker);
               m.el.querySelector<HTMLElement>(".af-modal-card input, .af-modal-card select, .af-modal-card textarea")
                 ?.focus({ preventScroll: true });
@@ -1319,7 +1341,12 @@ function openConfirm(
         }
         m.setBusy(false);
         m.setError(errorText(e));
-        if (!modal) mountConfirmation(m);
+        // If another overlay has taken the slot, the outcome notice is the path —
+        // mountConfirmation → openModal → mountOverlay would reap a live
+        // assistant/login overlay (the confirm modal closes itself before awaiting
+        // the RPC, so the slot may be reoccupied by the time a definitive refusal
+        // arrives).
+        if (!modal && !configAssistant && !accountLogin) mountConfirmation(m);
         else surfaceMutationError(e);
         return;
       }
@@ -1338,7 +1365,11 @@ function openConfirm(
       const showRefusal = () => {
         m.setBusy(false);
         m.setError(errorText(e));
-        if (immediateRestore && modal !== m) surfaceMutationError(e);
+        // A dismissed confirm dialog (Escape or backdrop click while the restore
+        // RPC runs) detaches this handle — the refusal must reach a persistent
+        // surface instead of vanishing into the detached element. Parity with
+        // the rebind flow's `if (modal !== m) surfaceTabError(e)` guard.
+        if (modal !== m) surfaceMutationError(e);
       };
       // A definitive guarded refusal may come from a replacement daemon. Keep
       // every restore entry point fenced until an accepted Snapshot refreshes
@@ -1387,30 +1418,61 @@ function openConfirm(
   }
 }
 
-/** The backlog's one-time confirm before a start by hand while a budget gate
- *  is closed. */
-function confirmBacklog(title: string, body: string, confirmLabel: string): Promise<boolean> {
-  return askConfirm({ title, body, confirmLabel }, (m) => openModal(m, true), (m) => {
-    if (modal === m) closeModal();
-    else m.close();
-  });
-}
-
 /** Opens the delete-project confirm for a project row (#1735). On confirm it
  *  archives the repo's regular live sessions, tears down in-place ones, and
  *  removes any durable project registration via DeleteProject; the lifecycle
- *  events + projects.changed resync the rail and drop the project from the view. */
-function openDeleteProject(root: string, label: string): void {
+ *  events + projects.changed resync the rail and drop the project from the view.
+ *
+ *  The dialog's counts are the terms of that consent, so it states only counts
+ *  the projection observed (#7201): while the projection is stale or incomplete
+ *  it reads "Could not check live sessions" and Delete project is disabled. It
+ *  watches the projection while it waits for an answer and restates itself
+ *  whenever what it would say changes — counts that move, or a check that lands
+ *  or lapses — and the confirm re-reads the statement before acting, so a
+ *  delete never goes out on a statement the dialog no longer makes. The watch
+ *  pauses while a confirmed delete is in flight and resumes if it is refused;
+ *  `refusal` carries that refusal into a restated dialog, so the user still sees
+ *  why the last attempt failed. */
+function openDeleteProject(root: string, label: string, invoker?: ModalInvoker, refusal?: string): void {
+  const statementNow = () => deleteProjectStatement(store.get(), sessionsSettled, root);
+  const stated = statementNow();
+  if (invoker === undefined) {
+    invoker = captureModalInvoker();
+    // A user's open asks for the re-read an unsettled statement waits on: the
+    // one the stream's last open requested may have failed, and nothing else
+    // would ask again. Restatements below do not, or each would supersede the
+    // re-read it is waiting for.
+    if (!stated.checked && store.get().live === "open" && !sessionsSettled) requestResync();
+  }
+  const restate = (carry?: string) => openDeleteProject(root, label, invoker, carry);
+  const watchStatement = (carry?: string) => {
+    stopModalProjectionWatch?.();
+    const reconcile = () => {
+      if (!sameDeleteProjectStatement(statementNow(), stated)) restate(carry);
+    };
+    stopModalProjectionWatch = store.subscribe(reconcile);
+    reconcile();
+  };
   openModal(
     confirmDeleteProjectModal({
       projectLabel: label,
-      ...projectDeletionBreakdown(store.get().sessions, root),
+      statement: stated,
       onConfirm: () => {
         const tok = token;
         // `=== null` not `!tok`: "" is the authorized-tokenless credential (#1696).
         if (tok === null || !modal) {
           return;
         }
+        if (!sameDeleteProjectStatement(statementNow(), stated)) {
+          restate();
+          return;
+        }
+        if (!stated.checked) return;
+        // Answered: the counts this delete acts on are the ones just confirmed,
+        // so the dialog stops restating itself — its own archive events would
+        // otherwise redraw it mid-flight.
+        stopModalProjectionWatch?.();
+        stopModalProjectionWatch = null;
         const m = modal;
         m.setBusy(true);
         const connection = connectionGeneration;
@@ -1457,12 +1519,21 @@ function openDeleteProject(root: string, label: string): void {
               }
               m.setBusy(false);
               m.setError(errorText(e));
+              // Interactive again: the dialog goes back to stating the current
+              // projection, at once if it moved while the request was out.
+              if (modal === m) watchStatement(errorText(e));
             });
         });
       },
       onCancel: closeModal,
     }),
+    false,
+    invoker,
   );
+  if (refusal !== undefined) modal?.setError(refusal);
+  // openModal's close of the previous dialog dropped any earlier watch, so this
+  // is the only one live.
+  watchStatement(refusal);
 }
 
 /** Opens the add-project modal (#2456): the user names a path to a git checkout
@@ -2349,14 +2420,24 @@ let configReadCommits = 0;
  *  though it had not taken. */
 const configRefetcher = createFencedRefetcher({
   readToken: () => token,
-  fetch: getConfig,
+  // The selected project's effective values (#7009). The project is captured
+  // with the request so the committed scope names what THIS read asked for, not
+  // whatever is selected by the time it lands.
+  fetch: (tok: string) => {
+    const requested = store.get().selectedProject ?? "";
+    return getConfig(tok, requested).then((resp) => ({ ...resp, requested }));
+  },
   commit: (resp) => {
     configReadCommits++;
     // Every config read is also the font sizes' update path (#5500): a value
     // stepped from another client lands here on the next read, and our own
     // save's echo refetch is a no-op through the set() change guard.
     setTerminalFontSizes(terminalFontSizesFromConfig(resp.entries));
-    store.set({ config: resp.entries, configPath: resp.path });
+    store.set({
+      config: resp.entries,
+      configPath: resp.path,
+      configScope: { requested: resp.requested, root: resp.project_root ?? "", error: resp.project_error ?? "" },
+    });
   },
   // Surfaced, not swallowed: an empty config screen would read as "you have no
   // settings" rather than "the read failed". Under the fence like the commit — an
@@ -2370,6 +2451,21 @@ const configRefetcher = createFencedRefetcher({
 function refreshConfig(): Promise<void> {
   return configRefetcher.refresh();
 }
+
+// An open Config view follows the selected project (#7009): rows read for the
+// previous project would show its overrides under the new one's name. Watching
+// the store rather than switchProject also covers a reconcile that moves the
+// selection because the project disappeared.
+let configProjectSeen: string | null = null;
+store.subscribe((state) => {
+  if (state.selectedProject === configProjectSeen) {
+    return;
+  }
+  configProjectSeen = state.selectedProject;
+  if (state.view === "config") {
+    void refreshConfig();
+  }
+});
 
 /** Backoff for the background reconcile behind a failed connect-time config
  *  read: enough attempts to absorb a brief unavailability window without
@@ -2447,7 +2543,7 @@ const quotaRefetcher = createFencedRefetcher({
   fetch: quotaReport,
   commit: (resp) => {
     store.set({
-      quota: { agents: resp.agents, warnings: resp.warnings ?? [], error: "", loaded: true },
+      quota: { agents: resp.agents, warnings: resp.warnings ?? [], accounts: resp.accounts ?? [], mover: resp.mover ?? "", error: "", loaded: true },
     });
   },
   onError: (err: unknown) => {
@@ -2457,6 +2553,286 @@ const quotaRefetcher = createFencedRefetcher({
 
 function refreshQuota(): void {
   quotaRefetcher.refresh();
+}
+
+/** The daemon's hosts-edit capability bit (#5571 W10.5), fenced like the other
+ *  config-view reads. The Hosts section REFUSES the add/remove send when the
+ *  bit is absent or unreadable — a daemon that predates
+ *  SetConfigValueRequest.hosts_edit tolerates the unknown field and would
+ *  write an empty `hosts` table in its place — so this read must land before
+ *  the section's mutating controls arm. daemonHealth resolves null on any
+ *  failure rather than throwing: an unreadable answer IS the refusal case,
+ *  so there is nothing for onError to add. */
+const hostsCapabilityRefetcher = createFencedRefetcher({
+  readToken: () => token,
+  fetch: daemonHealth,
+  commit: (resp) => {
+    store.set({
+      hosts: {
+        ...store.get().hosts,
+        editable: resp === null ? null : resp.config_hosts_edit === true,
+      },
+    });
+  },
+});
+
+function refreshHostsCapability(): void {
+  hostsCapabilityRefetcher.refresh();
+}
+
+/** Records the outcome of a host action on the row that produced it; `name` ""
+ *  belongs to the add form, mirroring the accounts register convention. */
+function setHostStatus(name: string, message: string, error: boolean, check = false): void {
+  store.set({ hosts: { ...store.get().hosts, status: { name, message, error, check } } });
+}
+
+/** Marks one host mid-request so its row's buttons rest until it settles. */
+function setHostBusy(name: string, on: boolean): void {
+  const hosts = store.get().hosts;
+  const busy = on ? [...new Set([...hosts.busy, name])] : hosts.busy.filter((n) => n !== name);
+  store.set({ hosts: { ...hosts, busy } });
+}
+
+/** `af hosts check` — probes a host (or every saved one, `name` "") for git,
+ *  tmux and gh and lands each result on its row. The daemon's envelope error
+ *  (a refused or unreachable probe request, not a host verdict) lands on the
+ *  row as the status; a check-all with no saved hosts answers like the CLI's
+ *  empty list does. */
+function doHostCheck(name: string): void {
+  const tok = token;
+  if (tok === null) {
+    return;
+  }
+  const requestGeneration = connectionGeneration;
+  // The table and posture the probe is being asked under, captured now: a
+  // verdict belongs to the entry it measured and the effective host-key mode
+  // it ran with, not to the name it sits under, so the row shows it only
+  // while both still equal this snapshot. An edit between request and answer
+  // — or one the next refresh picks up — retires it rather than leaving an
+  // old verdict beside a new destination, and a saved global
+  // `ssh.host_key_verification` retires a verdict the old posture earned
+  // (#6632).
+  const config = store.get().config;
+  const probed: Record<string, { entry: HostEntry; posture: string }> = {};
+  for (const row of hostRows(config).rows) {
+    probed[row.name] = { entry: row.entry, posture: effectiveHostKeyPosture(row.entry, config) };
+  }
+  setHostBusy(name, true);
+  void checkHost(name, tok)
+    .then((resp) => {
+      if (requestGeneration !== connectionGeneration || token !== tok) {
+        return;
+      }
+      const hosts = store.get().hosts;
+      const checks = { ...hosts.checks };
+      for (const r of resp.hosts ?? []) {
+        checks[r.name] = { entry: probed[r.name]?.entry, posture: probed[r.name]?.posture ?? "", result: r };
+      }
+      if ((resp.hosts ?? []).length === 0) {
+        store.set({
+          hosts: {
+            ...hosts,
+            checks,
+            status: { name, message: "no hosts saved; add one below", error: false, check: true },
+          },
+        });
+        return;
+      }
+      store.set({
+        hosts: {
+          ...hosts,
+          checks,
+          // A retry that answered retires the error the failed try left — this
+          // host's, or any check error when every host was just reprobed. An
+          // add or remove refusal is not a check outcome; it stays.
+          status:
+            hosts.status?.check === true &&
+            hosts.status.error &&
+            (name === "" || hosts.status.name === name)
+              ? null
+              : hosts.status,
+        },
+      });
+    })
+    .catch((err: unknown) => {
+      if (requestGeneration !== connectionGeneration || token !== tok) {
+        return;
+      }
+      setHostStatus(name, errorText(err), true, true);
+    })
+    .finally(() => {
+      if (requestGeneration === connectionGeneration) {
+        setHostBusy(name, false);
+      }
+    });
+}
+
+/** The running daemon's health, read FRESH at send time — the same
+ *  Ping-before-send the daemon's own client does (daemon/config_save_client.go
+ *  EditGlobalHosts): an older daemon drops hosts_edit and writes an EMPTY
+ *  `hosts` value in its place, so the bit cached at view entry is only a UI
+ *  hint, never good enough to send on. A refusal also writes `editable: false`
+ *  back, so the section disarms itself rather than staying armed on a lie.
+ *  Returns the response for the refusal message's version substitution, null
+ *  when the read itself failed — refused either way. */
+async function hostsHealthNow(tok: string): Promise<DaemonHealth | null> {
+  const requestGeneration = connectionGeneration;
+  const resp = await daemonHealth(tok);
+  if (
+    requestGeneration === connectionGeneration &&
+    token === tok &&
+    resp?.config_hosts_edit !== true
+  ) {
+    store.set({ hosts: { ...store.get().hosts, editable: false } });
+  }
+  return resp;
+}
+
+/** `af hosts add` — one atomic hosts_edit through the daemon's config writer,
+ *  then the `default_host` write and the probe the CLI runs, in that order.
+ *
+ *  The send is refused unless a FRESH health read advertises config_hosts_edit
+ *  (hostsHealthNow — the cached bit only arms the form). The port is the one
+ *  field checked locally, and only because a non-number cannot cross the wire
+ *  as `port` at all — sending nothing for it would silently drop what was
+ *  typed. */
+function doHostAdd(draft: HostAddDraft): void {
+  const tok = token;
+  if (tok === null) {
+    return;
+  }
+  let port: number | undefined;
+  if (draft.port !== "") {
+    const n = Number(draft.port);
+    if (!Number.isInteger(n) || n < 1 || n > 65535) {
+      setHostStatus("", "the port must be a number from 1 to 65535", true);
+      return;
+    }
+    port = n;
+  }
+  const requestGeneration = connectionGeneration;
+  const live = () => requestGeneration === connectionGeneration && token === tok;
+  // No busy mark: there is no row to disarm yet, and the check the save tails
+  // owns its own mark — clearing one here would lift the row's buttons while
+  // that probe is still running.
+  void (async () => {
+    try {
+      const health = await hostsHealthNow(tok);
+      if (!live()) {
+        return;
+      }
+      if (health?.config_hosts_edit !== true) {
+        setHostStatus("", hostsEditRefusal(health?.version), true);
+        return;
+      }
+      await editHosts(
+        {
+          op: "add",
+          name: draft.name,
+          host: {
+            host: draft.host,
+            user: draft.user === "" ? undefined : draft.user,
+            port,
+            identity_file: draft.identityFile === "" ? undefined : draft.identityFile,
+            workspace_root: draft.workspaceRoot === "" ? undefined : draft.workspaceRoot,
+            host_key_verification: draft.hostKeyVerification === "" ? undefined : draft.hostKeyVerification,
+            use_ssh_config: draft.useSSHConfig ? true : undefined,
+          },
+        },
+        tok,
+      );
+      if (!live()) {
+        // Stale connection: the write committed, so reconcile the current
+        // session's view like applyConfigValueNow does.
+        await refreshConfig();
+        return;
+      }
+      let madeDefault = false;
+      let defaultErr = "";
+      if (draft.makeDefault) {
+        try {
+          await setConfigValue("default_host", draft.name, tok);
+          madeDefault = true;
+        } catch (err) {
+          defaultErr = errorText(err);
+        }
+        if (!live()) {
+          await refreshConfig();
+          return;
+        }
+      }
+      const desc = [draft.user === "" ? "" : `${draft.user}@`, draft.host, port ? `:${port}` : ""].join("");
+      if (defaultErr !== "") {
+        setHostStatus("", `saved host ${draft.name} (${desc}), but could not make it the default: ${defaultErr}`, true);
+      } else {
+        setHostStatus("", `saved host ${draft.name} (${desc})${madeDefault ? " as the default" : ""}`, false);
+      }
+      // The probe rides AFTER the save status, exactly like the CLI: the entry
+      // is kept whatever the check says, and its verdict lands on the new row.
+      // Refetch first — doHostCheck snapshots the table it probes against, and
+      // the just-written entry must be in it or the verdict can never show.
+      await refreshConfig();
+      if (!live()) {
+        // A disconnect parked here makes this the dead connection's add: its
+        // probe must not launch under the new connection's token.
+        return;
+      }
+      doHostCheck(draft.name);
+    } catch (err) {
+      if (live()) {
+        setHostStatus("", errorText(err), true);
+      }
+    }
+  })();
+}
+
+/** `af hosts remove` — one atomic hosts_edit under the same fresh Ping gate
+ *  `af hosts remove` itself uses (hostsHealthNow). `clearDefault` is only ever
+ *  sent for the host that IS the default (the remove button names that case),
+ *  the same decision the CLI's --clear-default flag encodes. */
+function doHostRemove(name: string, clearDefault: boolean): void {
+  const tok = token;
+  if (tok === null) {
+    return;
+  }
+  const requestGeneration = connectionGeneration;
+  setHostBusy(name, true);
+  void (async () => {
+    try {
+      const health = await hostsHealthNow(tok);
+      if (requestGeneration !== connectionGeneration || token !== tok) {
+        return;
+      }
+      if (health?.config_hosts_edit !== true) {
+        setHostStatus(name, hostsEditRefusal(health?.version), true);
+        return;
+      }
+      await editHosts({ op: "remove", name, clear_default: clearDefault }, tok);
+      if (requestGeneration !== connectionGeneration || token !== tok) {
+        await refreshConfig();
+        return;
+      }
+      const checks = { ...store.get().hosts.checks };
+      delete checks[name];
+      store.set({
+        hosts: {
+          ...store.get().hosts,
+          checks,
+          status: { name, message: `removed host ${name}${clearDefault ? " (the default was cleared)" : ""}`, error: false },
+        },
+      });
+      await refreshConfig();
+    } catch (err) {
+      if (requestGeneration !== connectionGeneration || token !== tok) {
+        return;
+      }
+      setHostStatus(name, errorText(err), true);
+    } finally {
+      if (requestGeneration === connectionGeneration) {
+        setHostBusy(name, false);
+      }
+    }
+  })();
 }
 
 /** Records the outcome of an account action on the row that produced it. */
@@ -2592,7 +2968,9 @@ function explainConfigValue(key: string): Promise<ExplainOutcome> {
   if (tok === null) {
     return Promise.resolve({ ok: false, error: "not connected to the daemon" });
   }
-  return explainConfig(key, tok).then(
+  // The HONORED root, not the selection: a read that fell back to global rows
+  // explains globally, so the trace always matches the rows beside it.
+  return explainConfig(key, tok, store.get().configScope.root || undefined).then(
     (resp) => ({ ok: true, resp }) as ExplainOutcome,
     (err: unknown) => ({ ok: false, error: errorText(err) }),
   );
@@ -3033,7 +3411,11 @@ function doRetryLimit(): void {
   if (!sel || tok === null) {
     return;
   }
-  void resumeFromLimit(sel.id, sel.title, tok).catch((e) => {
+  void resumeFromLimit(sel.id, sel.title, tok).then((note) => {
+    if (note) {
+      surfaceNotice(note);
+    }
+  }).catch((e) => {
     if (isMutationCommittedError(e)) {
       surfaceMutationError(e, "confirmed");
       return;
@@ -3145,6 +3527,116 @@ function doHandoff(): void {
   );
 }
 
+/**
+ * The web's entry to `af proposal start|attach|detach` (#6753, the
+ * proposal.agent-workflow parity gap): opens the proposal modal, which lists the
+ * session's attachments and the project's proposals and submits the three verbs
+ * over the same daemon routes the CLI calls (daemon/proposals.go). Start and
+ * attach make the daemon open a Docs tab for the session; the roster event that
+ * publishes it flows through the normal snapshot path and the auto-split places
+ * it beside the agent — nothing client-side manufactures a tab.
+ *
+ * Gated on canProposal — the button only appears for a live session whose
+ * workspace is on this daemon (start/attach refuse off-box workspaces, where
+ * the agent cannot open the daemon-host proposal docs) — and re-checked here
+ * so a stale click does nothing rather than acting. The session's Docs tabs
+ * seed the modal's attachment line optimistically; the loaded catalog's
+ * attached_sessions reconciles it against the store.
+ */
+function doProposal(): void {
+  const sel = selectedSessionData();
+  if (!sel || !sel.id || !canProposal(sel)) {
+    return;
+  }
+  const sessionId = sel.id;
+  // Optimistic seed only — a closed or never-opened Docs tab lies about the
+  // attachment, and an unattached session's Docs tab lies the other way. The
+  // modal reconciles against the store's attached_sessions once it loads.
+  const attached = sessionTabs(sel)
+    .filter((t) => t.kind === TabKind.Docs && typeof t.proposal === "string" && t.proposal !== "")
+    .map((t) => t.proposal as string);
+
+  // One submit path for the three verbs: busy the modal, run the RPC, and close
+  // on success — the roster event that repaints is the same one every tab
+  // mutation relies on. A committed-but-unacked reply takes the doHandoff path
+  // (close, resync, confirm notice) so a retry never double-submits; every other
+  // failure reopens the modal's error line with the daemon's words and the
+  // typed slug still there.
+  const run = (verb: (tok: string) => Promise<ProposalSummary | { slug: string; detached: boolean }>, describe: (r: ProposalSummary | { slug: string; detached: boolean }) => string | null): void => {
+    // `=== null` not `!tok`: "" is the authorized-tokenless credential (#1696).
+    const tok = token;
+    if (tok === null || !modal) {
+      return;
+    }
+    const m = modal;
+    m.setBusy(true);
+    void verb(tok).then((r) => {
+      if (modal === m) closeModal();
+      requestResync();
+      const note = describe(r);
+      if (note !== null) surfaceNotice(note);
+    }).catch((e) => {
+      if (isMutationCommittedError(e)) {
+        if (modal === m) closeModal();
+        requestResync();
+        surfaceMutationError(e, "confirmed");
+        return;
+      }
+      m.setBusy(false);
+      m.setError(errorText(e));
+    });
+  };
+
+  // The verb's reply carries tab_error when the attach succeeded but the Docs
+  // tab could not open — a partial outcome the user must see (the agent is
+  // attached and can see the docs; the human's editor just did not appear) —
+  // and rules_delivery for what the daemon's briefing of the agent did (#6755):
+  // anything short of "delivered" (including an older daemon's silent ignore of
+  // deliver_rules, which leaves it undefined) must surface rather than imply
+  // the agent was briefed.
+  const attachNote = (verbName: string) => (r: ProposalSummary | { slug: string; detached: boolean }): string | null => {
+    if (!("docs" in r)) {
+      return null; // The detach shape; the verbs that carry this note are start/attach.
+    }
+    const notes: string[] = [];
+    if (r.tabError !== "") {
+      notes.push(`the Docs tab did not open: ${r.tabError}`);
+    }
+    switch (r.rulesDelivery) {
+      case "delivered":
+        break;
+      case "unconfirmed":
+        notes.push("the working rules were sent to the agent but its pane did not confirm them — they may still have landed");
+        break;
+      case "held":
+        notes.push(`the working rules are still owed to the agent: ${r.rulesError || "its pane cannot take them yet"}`);
+        break;
+      case "failed":
+        notes.push(`the working rules could not reach the agent: ${r.rulesError || "delivery failed"}`);
+        break;
+      default:
+        notes.push(`the agent was not briefed — this daemon predates rules delivery; run "af proposal attach" inside the session to show it the rules`);
+    }
+    return notes.length ? `${verbName} — ${notes.join("; ")}` : null;
+  };
+
+  // Same null-token rule as loadPrograms/loadCreateAccounts above: null is
+  // logged out (reject), "" is the authorized-tokenless credential (#1696).
+  const loadProposalList = (): Promise<ProposalSummary[]> =>
+    token === null ? Promise.reject(new Error("not authorized")) : listProposals(sessionId, token);
+
+  openModal(proposalModal({
+    sessionTitle: sel.title,
+    sessionId,
+    attached,
+    loadProposals: loadProposalList,
+    onStart: (slug) => run((tok) => startProposal(sessionId, slug, tok), attachNote("Proposal started")),
+    onAttach: (slug) => run((tok) => attachProposal(sessionId, slug, tok), attachNote("Attached")),
+    onDetach: () => run((tok) => detachProposal(sessionId, tok), () => null),
+    onCancel: closeModal,
+  }));
+}
+
 /** Removes a task (RemoveTask), then refetches. Keys off the stable id. */
 function doRemoveTask(task: TaskData): void {
   const tok = token;
@@ -3229,6 +3721,7 @@ const actions = {
   clearAttention: doClearAttention,
   markDelivered: doMarkDelivered,
   handoff: doHandoff,
+  proposal: doProposal,
   switchTab,
   layoutChanged: () => splitView.refit(),
   closePane: () => splitView.closeFocusedPane(),
@@ -3243,25 +3736,6 @@ const actions = {
   },
   retryConnection: () => { void bootstrap(); },
   retryTasks: refreshTasks,
-  backlog: {
-    token: () => token,
-    refresh: (root?: string) => backlogLoader.refresh(root),
-    started: () => backlogLoader.started(),
-    applyBudget: (reply: Parameters<typeof backlogLoader.applyBudget>[0]) => backlogLoader.applyBudget(reply),
-    notify: (message: string) => showTransientNotice(message),
-    openSession: openBacklogSession,
-    archiveSession: (id: string) => {
-      const s = store.get().sessions.find((x) => x.id === id);
-      if (s && isActionableSession(s)) openConfirm("archive", s);
-    },
-    restoreSession: (id: string) => {
-      const s = store.get().sessions.find((x) => x.id === id);
-      if (s && isActionableSession(s)) openConfirm("restore", s);
-    },
-    loadSessions: adoptSessionsById,
-    addProject: () => openAddProject(),
-    confirm: confirmBacklog,
-  },
   notice: surfaceNotice,
   paneDropHintAt: (x: number, y: number) => splitView.showTabDropHintAt(x, y),
   clearPaneDropHint: () => splitView.clearTabDropHint(),
@@ -3273,6 +3747,9 @@ const actions = {
   explainConfig: explainConfigValue,
   registerAccount: doRegisterAccount,
   openAccountLogin: doOpenAccountLogin,
+  hostCheck: doHostCheck,
+  hostAdd: doHostAdd,
+  hostRemove: doHostRemove,
   switchProject,
   setStatusFilter,
   resetStatusFilter,
@@ -3364,15 +3841,19 @@ function startStream(tok: string): void {
   stream = new EventStream(tok, {
     onEvent,
     onResync: () => {
+      sessionsSettled = false;
       markArchiveDirty();
       requestResync();
-      // Events missed while the stream was down: re-read the backlogs too.
-      backlogLoader.request();
       // Missed events are not replayed, so open Docs tabs refresh themselves.
       publishProposalResync();
     },
     onStatus: (s: EventStreamStatus, retryAt?: number) => {
       if (s !== "open") markArchiveDirty();
+      // Cleared on EVERY status, "open" included, and before the store hears of
+      // it: an open is followed by onResync's re-read, and until that commits the
+      // rows are the pre-drop ones — so the watcher this store.set wakes must
+      // already read them as unsettled (#7201 review).
+      sessionsSettled = false;
       store.set({ live: s, liveRetryAt: retryAt ?? null });
     },
     // The WS upgrade keeps closing before open (see events.ts). Probe with an
@@ -3409,7 +3890,9 @@ function stopStream(): void {
   configRefetcher.invalidate();
   accountsRefetcher.invalidate();
   quotaRefetcher.invalidate();
+  hostsCapabilityRefetcher.invalidate();
   root?.removeAttribute("data-af-resync-settled");
+  sessionsSettled = false;
   if (resyncTimer !== null) {
     window.clearTimeout(resyncTimer);
     resyncTimer = null;
@@ -3442,26 +3925,11 @@ function onEvent(ev: WireEvent): void {
     if (change) publishProposalChange(change);
     return;
   }
-  if (ev.type === "proposal.push") {
-    const status = parseProposalPush(ev);
-    if (status) publishProposalPush(status);
-    return;
-  }
   // Task deltas (#1592 Phase 5 PR8) don't touch the session list; the daemon owns
   // tasks.json, so a task.created/updated/removed event just triggers a debounced
   // ListTasks refetch (the authoritative task projection). The session reducer
   // no-ops these, so run both: the reducer for session.* and the task refetch for
   // task.*.
-  const backlogAction = backlogEventAction(ev.type, ev.data?.id, runSessionIds(store.get().backlog ?? EMPTY_BACKLOG_DATA));
-  if (backlogAction === "spend") {
-    backlogLoader.applySpend(ev.data);
-    return;
-  }
-  if (backlogAction === "refresh") {
-    backlogLoader.request();
-    // A session event still belongs to the session reducer below.
-    if (ev.type.startsWith("backlog.")) return;
-  }
   if (ev.type === "task.created" || ev.type === "task.updated" || ev.type === "task.removed") {
     requestTaskResync();
     return;
@@ -3709,6 +4177,11 @@ function requestResync(): void {
           requestResync();
           return;
         }
+        // Set before the commit, so a watcher woken by it (the delete-project
+        // confirmation, #7201) already reads the projection as observed — and
+        // only while the stream is open: a re-read that lands during a drop is
+        // stale again by the time the stream reopens.
+        sessionsSettled = store.get().live === "open";
         applySessions(optimisticSessions.project(), {
           kind: "snapshot", generation: restoreSnapshot,
           operationLockTimeoutMs: snapshot.operationLockTimeoutMs,

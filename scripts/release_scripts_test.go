@@ -186,8 +186,9 @@ func TestValidateStableVersionScript(t *testing.T) {
 //
 // The script no longer tags (#5159): `gh release create --target` creates the
 // tag atomically with the published release, so the tests assert the bump is
-// pushed and HEAD — the sha the workflow tags — sits on origin's master tip,
-// with NO tag on the remote either way.
+// pushed, HEAD — the sha the workflow tags — is on origin's master, and NO tag
+// is on the remote either way. What HEAD holds when master moved (the built
+// tree, not the moved tip) is release_bump_test.go's subject (#7018).
 
 // isolatedGitEnv returns an environment that pins git to a throwaway HOME (no
 // user/system config — no signing, no hooks) and a deterministic identity, so
@@ -278,7 +279,7 @@ func TestReleaseBumpToleratesMidBuildMerge(t *testing.T) {
 	origin, work := seedReleaseRemote(t, base, env, "1.0.0")
 
 	// A PR squash-merges to master DURING the build window — after `work` was
-	// checked out. It touches a different file, so the one-line bump rebases
+	// checked out. It touches a different file, so the one-line bump merges
 	// cleanly (as any real merge would; only a rival release touches the
 	// version line).
 	other := filepath.Join(base, "other")
@@ -292,8 +293,15 @@ func TestReleaseBumpToleratesMidBuildMerge(t *testing.T) {
 	cmd := exec.Command(script, "1.0.1")
 	cmd.Dir = work
 	cmd.Env = env
-	if out, err := cmd.CombinedOutput(); err != nil {
+	out, err := cmd.CombinedOutput()
+	if err != nil {
 		t.Fatalf("release-bump.sh failed on a mid-build merge (#1927): %v\n%s", err, out)
+	}
+	// A real non-fast-forward is the one rejection that earns the "master
+	// advanced" line and the merge-retry (#6747): the log must name what
+	// actually failed.
+	if !strings.Contains(string(out), "master advanced during the build") {
+		t.Fatalf("a non-fast-forward push was not reported as master advancing:\n%s", out)
 	}
 
 	// The bump landed on the NEW tip: master carries both commits, main.go is
@@ -312,70 +320,11 @@ func TestReleaseBumpToleratesMidBuildMerge(t *testing.T) {
 		t.Fatalf("concurrent file content missing from master: %q", got)
 	}
 
-	// HEAD is exactly what landed on master — the sha the workflow passes to
-	// `gh release create --target` — and NO tag was pushed: the tag is created
-	// atomically with the release (#5159).
-	if head, tip := gitOutEnv(t, work, env, "rev-parse", "HEAD"),
-		gitOutEnv(t, origin, env, "rev-parse", "master"); head != tip {
-		t.Fatalf("HEAD (%s) does not match landed master tip (%s)", head, tip)
-	}
-	if tags := gitOutEnv(t, origin, env, "tag", "-l", "v*"); tags != "" {
-		t.Fatalf("a tag was pushed — tagging moved to the release itself (#5159): %q", tags)
-	}
-}
-
-// TestReleaseBumpIdempotentWhenBumpAlreadyLanded covers re-running the job after
-// a previous run landed the bump commit on master but died before the release
-// was published: the re-run must converge (drop its duplicate bump, report the
-// landed commit) rather than double-bump or abort.
-func TestReleaseBumpIdempotentWhenBumpAlreadyLanded(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("release-bump.sh is POSIX sh; not run on Windows")
-	}
-	script := filepath.Join(repoRoot(t), ".github", "scripts", "release-bump.sh")
-	base := t.TempDir()
-	home := filepath.Join(base, "home")
-	env := isolatedGitEnv(home)
-
-	origin, work := seedReleaseRemote(t, base, env, "1.0.0")
-
-	// A previous release run already landed the bump on master (no release
-	// published — e.g. the run died between push and publish).
-	// Give it a fixed EARLIER date so its commit hash differs from the re-run's
-	// bump — otherwise both bumps collide to one object and the rebase-drop
-	// path is never exercised.
-	other := filepath.Join(base, "other")
-	runGitEnv(t, base, env, "clone", origin, other)
-	writeFile(t, filepath.Join(other, "main.go"),
-		"package main\n\nconst (\n\tversion = \"1.0.1\"\n)\n")
-	prevEnv := isolatedGitEnv(home,
-		"GIT_AUTHOR_DATE=2020-01-01T00:00:00", "GIT_COMMITTER_DATE=2020-01-01T00:00:00")
-	runGitEnv(t, other, prevEnv, "add", "main.go")
-	runGitEnv(t, other, prevEnv, "commit", "-m", "chore: release v1.0.1")
-	runGitEnv(t, other, prevEnv, "push", "origin", "master")
-
-	// Re-run the job (later fixed date → distinct bump commit).
-	cmd := exec.Command(script, "1.0.1")
-	cmd.Dir = work
-	cmd.Env = isolatedGitEnv(home,
-		"GIT_AUTHOR_DATE=2020-12-31T00:00:00", "GIT_COMMITTER_DATE=2020-12-31T00:00:00")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("release-bump.sh failed on an idempotent re-run: %v\n%s", err, out)
-	}
-
-	// Exactly one bump commit on master (no double-bump), HEAD sits on that
-	// landed commit, and no tag was pushed — tagging happens at release
-	// publish (#5159).
-	masterLog := gitOutEnv(t, origin, env, "log", "--format=%s", "master")
-	if n := strings.Count(masterLog, "chore: release v1.0.1"); n != 1 {
-		t.Fatalf("expected exactly one bump commit on master, got %d:\n%s", n, masterLog)
-	}
-	if got := gitOutEnv(t, origin, env, "show", "master:main.go"); !strings.Contains(got, `version = "1.0.1"`) {
-		t.Fatalf("main.go on master is not 1.0.1:\n%s", got)
-	}
-	if head, tip := gitOutEnv(t, work, env, "rev-parse", "HEAD"),
-		gitOutEnv(t, origin, env, "rev-parse", "master"); head != tip {
-		t.Fatalf("HEAD (%s) does not match landed master tip (%s)", head, tip)
+	// HEAD — the sha the workflow passes to `gh release create --target` — is
+	// on master, so the release can target it, and NO tag was pushed: the tag
+	// is created atomically with the release (#5159).
+	if head := gitOutEnv(t, work, env, "rev-parse", "HEAD"); !isAncestor(t, origin, env, head, "master") {
+		t.Fatalf("HEAD (%s) is not on the landed master", head)
 	}
 	if tags := gitOutEnv(t, origin, env, "tag", "-l", "v*"); tags != "" {
 		t.Fatalf("a tag was pushed — tagging moved to the release itself (#5159): %q", tags)
@@ -399,11 +348,15 @@ func runReleaseScript(t *testing.T, dir string, env []string, version string) (o
 }
 
 // TestReleaseBumpBoundsRetriesOnPersistentReject locks the retry BOUND: with a
-// remote that rejects every push to master (a racer that never lets the push
-// through) and RELEASE_PUSH_MAX_ATTEMPTS=1, the script must give up non-zero —
-// not spin forever — and must leave the remote pristine (no bump on master, no
-// tag). This fails CI if a future edit drops the MAX_ATTEMPTS guard and
-// reintroduces an unbounded loop (the run would hang and hit the timeout).
+// remote that keeps out-racing every push (each attempt a genuine
+// non-fast-forward — the one rejection the loop retries, #6747), the script
+// must give up non-zero after MAX_ATTEMPTS, not spin forever, and must leave
+// the remote pristine (no bump on master, no tag). A fake `git` on PATH
+// answers every push with the non-fast-forward rejection while delegating
+// everything else to the real binary, so the fetch and merge inside the loop
+// still run for real. This fails CI if a future edit drops the MAX_ATTEMPTS
+// guard and reintroduces an unbounded loop (the run would hang and hit the
+// timeout).
 func TestReleaseBumpBoundsRetriesOnPersistentReject(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("release-bump.sh is POSIX sh; not run on Windows")
@@ -413,20 +366,38 @@ func TestReleaseBumpBoundsRetriesOnPersistentReject(t *testing.T) {
 	env := isolatedGitEnv(home)
 
 	origin, work := seedReleaseRemote(t, base, env, "1.0.0")
-
-	// A pre-receive hook that declines every push stands in for a racer that
-	// keeps the master push rejecting no matter how often we rebase and retry.
-	writeExecutable(t, filepath.Join(origin, "hooks", "pre-receive"),
-		"#!/bin/sh\necho 'push rejected by test (persistent racer)' >&2\nexit 1\n")
 	masterBefore := gitOutEnv(t, origin, env, "rev-parse", "master")
 
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("locate real git: %v", err)
+	}
+	fakeBin := filepath.Join(base, "fakebin")
+	writeExecutable(t, filepath.Join(fakeBin, "git"), `#!/bin/sh
+if [ "$1" = "push" ]; then
+	echo " ! [rejected]        HEAD -> master (non-fast-forward)" >&2
+	echo "error: failed to push some refs to 'origin'" >&2
+	exit 1
+fi
+exec "`+realGit+`" "$@"
+`)
+
 	out, timedOut, err := runReleaseScript(t, work,
-		isolatedGitEnv(home, "RELEASE_PUSH_MAX_ATTEMPTS=1"), "1.0.1")
+		isolatedGitEnv(home,
+			"RELEASE_PUSH_MAX_ATTEMPTS=3",
+			"PATH="+fakeBin+string(os.PathListSeparator)+os.Getenv("PATH")),
+		"1.0.1")
 	if timedOut {
 		t.Fatalf("script did not terminate — the retry loop is unbounded?\n%s", out)
 	}
 	if err == nil {
 		t.Fatalf("expected non-zero exit when the push keeps rejecting; got success\n%s", out)
+	}
+	if !strings.Contains(out, "master advanced") {
+		t.Fatalf("a genuine non-fast-forward must take the named retry path (#6747):\n%s", out)
+	}
+	if !strings.Contains(out, "after 3 attempts") {
+		t.Fatalf("the bound must report the attempt count it gave up at:\n%s", out)
 	}
 
 	// The remote stayed pristine: master unmoved, no bump commit, no tag.
@@ -439,11 +410,90 @@ func TestReleaseBumpBoundsRetriesOnPersistentReject(t *testing.T) {
 	if tags := gitOutEnv(t, origin, env, "tag", "-l", "v*"); tags != "" {
 		t.Fatalf("a tag was pushed despite the push never landing: %q", tags)
 	}
+	assertCheckoutOnBuild(t, work, env, masterBefore)
+}
+
+// TestReleaseBumpFailsOnAuthWithoutRebase is the #6747 regression: a push that
+// fails for anything OTHER than a non-fast-forward must fail on git's own
+// error — no "master advanced" misdiagnosis, no merge-retry loop. The
+// stand-in is the exact 2026-11-04 incident signature (#6744): the ssh
+// transport rejects the deploy key. A fake GIT_SSH_COMMAND emits
+// "Permission denied (publickey)", records every invocation so a retry fetch
+// or push is observable, and never touches a real network.
+func TestReleaseBumpFailsOnAuthWithoutRebase(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("release-bump.sh is POSIX sh; not run on Windows")
+	}
+	base := t.TempDir()
+	home := filepath.Join(base, "home")
+	env := isolatedGitEnv(home)
+
+	origin, work := seedReleaseRemote(t, base, env, "1.0.0")
+	masterBefore := gitOutEnv(t, origin, env, "rev-parse", "master")
+
+	// Re-point origin at an ssh: URL whose key is refused — the same
+	// "Permission denied (publickey) / Could not read from remote repository"
+	// pair #6744 logged.
+	sshCalls := filepath.Join(base, "ssh-calls")
+	writeFile(t, sshCalls, "")
+	fakeSSH := filepath.Join(base, "fake-ssh")
+	writeExecutable(t, fakeSSH, `#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_SSH_CALLS"
+echo "git@github.com: Permission denied (publickey)." >&2
+exit 255
+`)
+	runGitEnv(t, work, env, "remote", "set-url", "origin",
+		"git@github.com:sachiniyer/agent-factory.git")
+
+	out, timedOut, err := runReleaseScript(t, work,
+		isolatedGitEnv(home,
+			"GIT_SSH_COMMAND="+fakeSSH,
+			"FAKE_SSH_CALLS="+sshCalls),
+		"1.0.1")
+	if timedOut {
+		t.Fatalf("script hung on an auth failure instead of failing fast\n%s", out)
+	}
+	if err == nil {
+		t.Fatalf("expected non-zero exit on an auth failure; got success\n%s", out)
+	}
+
+	// The log must carry git's own verdict — not the #1927 diagnosis, which is
+	// only true of a non-fast-forward.
+	if !strings.Contains(out, "Permission denied (publickey)") {
+		t.Fatalf("git's auth error was not reported:\n%s", out)
+	}
+	if strings.Contains(out, "master advanced") {
+		t.Fatalf("an auth failure was misreported as master advancing (#6747):\n%s", out)
+	}
+
+	// Exactly one transport attempt — the failed push. Git also runs an
+	// `ssh -G` variant probe per connection, so count only real transports
+	// (the pack commands); a merge-retry would add the loop's
+	// `git fetch origin master` (upload-pack) and further pushes.
+	raw, err := os.ReadFile(sshCalls)
+	if err != nil {
+		t.Fatalf("read ssh calls: %v", err)
+	}
+	if calls := strings.Count(string(raw), "-pack"); calls != 1 {
+		t.Fatalf("expected exactly 1 ssh transport (the single failed push), got %d:\n%s\noutput:\n%s", calls, raw, out)
+	}
+
+	// The remote stayed pristine: master unmoved, no bump commit, no tag.
+	if tip := gitOutEnv(t, origin, env, "rev-parse", "master"); tip != masterBefore {
+		t.Fatalf("master moved (%s → %s) despite the push never authenticating", masterBefore, tip)
+	}
+	if log := gitOutEnv(t, origin, env, "log", "--format=%s", "master"); strings.Contains(log, "chore: release") {
+		t.Fatalf("a bump commit reached master despite the auth failure:\n%s", log)
+	}
+	if tags := gitOutEnv(t, origin, env, "tag", "-l", "v*"); tags != "" {
+		t.Fatalf("a tag was pushed despite the auth failure: %q", tags)
+	}
+	assertCheckoutOnBuild(t, work, env, masterBefore)
 }
 
 // TestReleaseBumpFailsLoudlyOnGenuineConflict locks the fail-loud behavior when
-// the rebase genuinely conflicts — a rival commit rewrote main.go's version
-// line, so the one-line bump cannot replay. The script must abort non-zero and
+// the merge genuinely conflicts — a rival commit rewrote main.go's version
+// line, so the one-line bump cannot be merged in. The script must abort non-zero and
 // must NOT clobber the rival's commit (no force-push) or push a tag. This fails
 // CI if someone "hardens" the loop into a silent `git push --force` over
 // another release.
@@ -458,7 +508,7 @@ func TestReleaseBumpFailsLoudlyOnGenuineConflict(t *testing.T) {
 	origin, work := seedReleaseRemote(t, base, env, "1.0.0")
 
 	// A rival release lands on master mid-build and rewrites the SAME version
-	// line to a different value, so our bump's rebase must conflict.
+	// line to a different value, so merging our bump must conflict.
 	rival := filepath.Join(base, "rival")
 	runGitEnv(t, base, env, "clone", origin, rival)
 	writeFile(t, filepath.Join(rival, "main.go"),
@@ -467,6 +517,7 @@ func TestReleaseBumpFailsLoudlyOnGenuineConflict(t *testing.T) {
 	runGitEnv(t, rival, env, "commit", "-m", "chore: release v2.0.0")
 	runGitEnv(t, rival, env, "push", "origin", "master")
 	rivalTip := gitOutEnv(t, origin, env, "rev-parse", "master")
+	built := gitOutEnv(t, work, env, "rev-parse", "HEAD")
 
 	out, timedOut, err := runReleaseScript(t, work, env, "1.0.1")
 	if timedOut {
@@ -490,6 +541,7 @@ func TestReleaseBumpFailsLoudlyOnGenuineConflict(t *testing.T) {
 	if tags := gitOutEnv(t, origin, env, "tag", "-l", "v*"); tags != "" {
 		t.Fatalf("a tag was pushed despite the conflict: %q", tags)
 	}
+	assertCheckoutOnBuild(t, work, env, built)
 }
 
 // --- latest-released-tag.sh: a stranded tag is not a baseline (#5159) -------

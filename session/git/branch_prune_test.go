@@ -551,7 +551,9 @@ func TestLocalBranchExists_DeGittedNonBareRootIsDeterminateAbsence(t *testing.T)
 	root := branchRepo(t, "af-degitted")
 	require.NoError(t, os.RemoveAll(filepath.Join(root, ".git")))
 	// Sanity: a de-git'd ordinary root is NOT a bare layout.
-	assert.True(t, bareMetadataDirectory(root) == false,
+	sanityBare, sanityBareErr := bareMetadataLayout(root, os.Stat)
+	require.NoError(t, sanityBareErr)
+	assert.False(t, sanityBare,
 		"sanity: a de-git'd ordinary root has no bare metadata layout")
 
 	exists, err := LocalBranchExists(root, "af-degitted")

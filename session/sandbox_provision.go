@@ -69,6 +69,17 @@ type sandboxWorkspace struct {
 	// SessionDir is the mktemp'd per-session dir on the target; the workspace,
 	// binary, and banner all live under it, so one `rm -rf` reaps the session.
 	SessionDir string
+	// panePathDir is the directory the launch puts first on the agent-server's
+	// PATH (and the agent-server re-pins first on the agent pane's adopted
+	// login PATH): SessionDir itself when it is a usable PATH entry, else the
+	// colon-free indirection ensurePanePathDir staged outside it — under a
+	// per-uid $HOME/.af-path or $XDG_RUNTIME_DIR/.af-path, else an
+	// unpredictable mktemp root (#7770, #7787). It is ALSO the workspace's
+	// recorded link path: a restart seeds it from the row so the link is
+	// re-created at the spelling the persisted launch still names — or, when
+	// that root cannot be verified, at a fresh root the ensure mints and the
+	// restart writes back into the launch and the record.
+	panePathDir string
 	// RemotePID is the backgrounded agent-server PID captured for teardown.
 	RemotePID string
 
@@ -217,7 +228,7 @@ func (w *sandboxWorkspace) configureGit(timeout time.Duration) error {
 // remote, persists value-free GitHub credentials, and — on a restore — fetches
 // the archived branch as a local ref.
 func (w *sandboxWorkspace) cloneWorkspace(cloneTimeout, shortTimeout time.Duration) error {
-	script := gitCloneCommand(w.spec.CloneURL, w.WorkspacePath())
+	script := gitCloneCommand(w.spec.CloneURL, w.WorkspacePath(), false)
 	out, err := w.shell.Run(cloneTimeout, script, nil, true)
 	if err != nil {
 		return fmt.Errorf("cloning %q on the remote failed (is git installed, and the URL reachable from the remote host?): %s: %w",
@@ -261,15 +272,34 @@ func (w *sandboxWorkspace) seedFromBundle(timeout time.Duration) error {
 	}
 	// git refuses to fetch into the branch a non-bare repo has checked out, and
 	// the clone has the origin's default branch checked out — the very branch a
-	// session working on it brings (#5685). Detach HEAD first: the clone was made
-	// a moment ago and is clean, so this moves nothing on disk, and the session's
-	// worktree is created later by the agent-server on its own branch. An unborn
-	// HEAD (empty origin) cannot be detached and has no checkout to protect, so
-	// --update-head-ok is the safe spelling there.
+	// session working on it brings (#5685). When the clone's HEAD is born, detach
+	// HEAD first: the clone was made a moment ago and is clean, so this moves
+	// nothing on disk, and the session's worktree is created later by the
+	// agent-server on its own branch.
+	//
+	// An unborn HEAD (empty origin) needs the --update-head-ok spelling: git
+	// treats an unborn branch as occupied, so a plain fetch into it is refused
+	// outright. But that is NOT the "no checkout to protect" case an earlier
+	// comment claimed — if the seed brings the very branch HEAD is unborn on
+	// (the #5685 case), the fetch "borns" it: HEAD comes to point at the seeded
+	// commit while the index and worktree still reflect the empty pre-seed
+	// state, and the branch is left checked out in the clone's own tree. The
+	// downstream `git worktree add <branch>` (session/git/worktree_ops.go) is
+	// then refused with "'<branch>' is already used by worktree at
+	// '.../workspace'", and the staged deletions the stale index shows mean a
+	// later commit in the clone silently empties the branch. So after that
+	// fetch, apply the same detach + reset cleanup the born arm gets — but ONLY
+	// once HEAD is actually born: seeding a non-matching branch leaves HEAD
+	// unborn, where `checkout --detach` fails ("You are on a branch yet to be
+	// born") and the pre-seed state is already correct. `reset --hard` resyncs
+	// the index/worktree to the seeded commit, clearing the phantom staged
+	// deletions, and detaching frees the branch for the agent-server's later
+	// `worktree add`.
 	ws := shellQuote(w.WorkspacePath())
 	script := fmt.Sprintf(
 		"if git -C %[1]s rev-parse -q --verify HEAD >/dev/null; then git -C %[1]s checkout -q --detach && git -C %[1]s fetch %[2]s %[3]s; "+
-			"else git -C %[1]s fetch --update-head-ok %[2]s %[3]s; fi && rm -f %[2]s",
+			"else git -C %[1]s fetch --update-head-ok %[2]s %[3]s && if git -C %[1]s rev-parse -q --verify HEAD >/dev/null; then git -C %[1]s checkout -q --detach && git -C %[1]s reset -q --hard; fi; "+
+			"fi && rm -f %[2]s",
 		ws, shellQuote(dst), strings.Join(args, " "))
 	if out, err := w.shell.Run(timeout, script, nil, true); err != nil {
 		return fmt.Errorf("seeding the remote workspace from the move bundle failed: %s: %w", strings.TrimSpace(string(out)), err)
@@ -280,9 +310,35 @@ func (w *sandboxWorkspace) seedFromBundle(timeout time.Duration) error {
 // SeedBundlePath is where the seed bundle is staged inside the session dir.
 func (w *sandboxWorkspace) SeedBundlePath() string { return w.SessionDir + "/seed.bundle" }
 
+// fetchRestoreBranch materializes the archived session branch (pushed to origin
+// at archive time) as a LOCAL ref in the fresh clone, WITHOUT checking it out
+// in the workspace's main tree (#1592 Phase 4 PR6). The `<branch>:<branch>`
+// refspec creates refs/heads/<branch> from origin/<branch>; the agent-server's
+// later `git worktree add <path> <branch>` then brings the pushed commits back.
+//
+// git refuses to fetch into the branch a non-bare repo has checked out, and the
+// fresh clone has the origin's default branch checked out — the very branch the
+// restore brings when the archived name coincides with the default branch name
+// (e.g. an operator who set branch_prefix="" on a session titled "main", or a
+// legacy row whose recorded branch is the default-branch name). Detach HEAD
+// before the refspec fetch, mirroring seedFromBundle's guard: the clone was
+// made a moment ago and is clean, so this moves nothing on disk, and the
+// session's worktree is created later by the agent-server on its own branch.
+//
+// The unborn-HEAD arm (an empty origin whose HEAD points at a branch with no
+// commits) is handled the same way as the seed path: --update-head-ok admits
+// the fetch into the occupied unborn branch, and a fetch that "borns" HEAD is
+// followed by detach + reset --hard to free the branch for the agent-server's
+// later `git worktree add`; a fetch that leaves HEAD unborn (the restore branch
+// is not the one HEAD is unborn on) needs no cleanup.
 func (w *sandboxWorkspace) fetchRestoreBranch(branch string, timeout time.Duration) error {
-	script := fmt.Sprintf("git -C %s fetch origin %s:%s",
-		shellQuote(w.WorkspacePath()), shellQuote(branch), shellQuote(branch))
+	ws := shellQuote(w.WorkspacePath())
+	refspec := shellQuote(branch + ":" + branch)
+	script := fmt.Sprintf(
+		"if git -C %[1]s rev-parse -q --verify HEAD >/dev/null; then git -C %[1]s checkout -q --detach && git -C %[1]s fetch origin %[2]s; "+
+			"else git -C %[1]s fetch --update-head-ok origin %[2]s && if git -C %[1]s rev-parse -q --verify HEAD >/dev/null; then git -C %[1]s checkout -q --detach && git -C %[1]s reset -q --hard; fi; "+
+			"fi",
+		ws, refspec)
 	out, err := w.shell.Run(timeout, script, nil, true)
 	if err != nil {
 		return fmt.Errorf("restoring archived branch %q on the remote failed (was it pushed to origin?): %s: %w",
@@ -471,6 +527,25 @@ func (w *sandboxWorkspace) startAgentServer(timeout time.Duration) error {
 	// filter (PATH rides the allowlist) and in-sandbox `af` commands work
 	// (#5571 W2.2, AR-02 PATH half). The VAR=val prefix sits inside the launch
 	// command, left of nohup, so the `& echo $!` tail is undisturbed.
+	//
+	// The entry is panePathDir — ensurePanePathDir's colon-free spelling, the
+	// session dir itself or the af-owned indirection outside it. A ':' inside
+	// it is a PATH SEPARATOR when the shell consumes the
+	// assignment (shellQuote protects metacharacters, never PATH grammar), so a
+	// colon-bearing dir would split in two: the staged `af` unreachable and
+	// the relative tail resolved against each pane's cwd, where a repo-planted
+	// binary could shadow it (#7770). The same dir rides AF_SESSION_PATH_DIR
+	// so the agent-server re-pins exactly this entry on the adopted login
+	// PATH — SessionBinDir(argv0) alone would hand it back the colon-bearing
+	// session dir the indirection exists to hide. A dir still unusable here —
+	// a caller that skipped ensurePanePathDir — is refused, not split.
+	pathDir := w.panePathDir
+	if pathDir == "" {
+		pathDir = w.SessionDir
+	}
+	if !strings.HasPrefix(pathDir, "/") || strings.Contains(pathDir, ":") {
+		return fmt.Errorf("the session's PATH dir %q is unusable: a PATH entry must be an absolute path without ':'", pathDir)
+	}
 	// setsid, when the host has it, moves the agent-server into its own session
 	// (#5571 W1.4): it then outlives the provisioning ssh session's teardown,
 	// whose SIGHUP/session-kill nohup alone does not survive under
@@ -479,8 +554,8 @@ func (w *sandboxWorkspace) startAgentServer(timeout time.Duration) error {
 	// place rather than forking, and `$!` below is still the agent-server's own
 	// PID, which the reap-side argv[0] identity check depends on. Hosts without
 	// setsid (macOS) keep the nohup-only launch.
-	launch := fmt.Sprintf("d=; if command -v setsid >/dev/null 2>&1; then d=setsid; fi; PATH=%s:\"$PATH\" nohup $d %s >%s 2>%s </dev/null & echo $!",
-		shellQuote(w.SessionDir), filteredInner, shellQuote(w.BannerPath()), shellQuote(w.LogPath()))
+	launch := fmt.Sprintf("d=; if command -v setsid >/dev/null 2>&1; then d=setsid; fi; PATH=%s:\"$PATH\" %s=%s nohup $d %s >%s 2>%s </dev/null & echo $!",
+		shellQuote(pathDir), SessionPathDirEnv, shellQuote(pathDir), filteredInner, shellQuote(w.BannerPath()), shellQuote(w.LogPath()))
 	// The runtime-identity env is unconditional — every W1.1 provision writes
 	// af-identity.env before this point. AF_TOKEN_REF must land in the
 	// agent-server's exec-time environment so the persisted identity's host-side
@@ -508,6 +583,11 @@ func (w *sandboxWorkspace) startAgentServer(timeout time.Duration) error {
 	}
 	w.launchScript = launch
 	out, err := w.shell.Run(timeout, launch, nil, false)
+	// The env file's detection block already ran inside that source — the
+	// report exists whether or not the launch itself succeeded, and a
+	// discarded name can be why it failed (#7668's same reasoning as the
+	// mount path's warn-before-dependent-steps).
+	w.warnDiscardedAccountEnvNames(timeout)
 	if err != nil {
 		return fmt.Errorf("starting af agent-server on the remote failed: %s: %w", strings.TrimSpace(string(out)), err)
 	}
@@ -543,7 +623,10 @@ func (w *sandboxWorkspace) agentServerCommand() (string, error) {
 	// that set would inherit the variable into every shell/process pane the
 	// agent-server spawns. The ref is a nonce, but the rule keeps the
 	// credential-class channel narrow on principle (#5571 W1.1 approval).
-	extras := append(append([]string{}, w.spec.SessionEnvPassthrough...), runtimetoken.RefEnvName)
+	// AF_SESSION_PATH_DIR rides the same channel for the same reason (#7770):
+	// the agent-server re-pins it on the adopted login PATH, but the panes it
+	// spawns have no use for the launch's PATH bookkeeping.
+	extras := append(append([]string{}, w.spec.SessionEnvPassthrough...), runtimetoken.RefEnvName, SessionPathDirEnv)
 	// W7.3: the account's own variable reaches the agent-server and, through
 	// --session-env, the agent — pointing it at the session-scoped account dir.
 	// The VALUE lives in the 0600 identity env file, never in argv.
@@ -557,6 +640,16 @@ func (w *sandboxWorkspace) agentServerCommand() (string, error) {
 		extras = append(extras, name)
 	}
 	if _, _, ok := w.accountEnv(); ok {
+		// The keep-if-set names are named to the pane's --session-env admission
+		// so the decided value — a forwarded one kept, or the pin — survives the
+		// inner filter to the agent. They deliberately do NOT join extras:
+		// extras is the wrap's admission channel, and admitting an unforwarded
+		// name there would carry remote-ambient state into
+		// ScopeAgentServerAccount looking like the operator's claim — presence
+		// in the filtered env must mean "forwarded" (#7555).
+		for _, name := range sessionenv.AccountLoaderFilledNames(w.spec.Account.Agent) {
+			args = append(args, "--session-env", name)
+		}
 		// To the agent-server's own environment only — not --session-env, so the
 		// pane never inherits it.
 		extras = append(extras, AccountScopeAgentEnv)
@@ -660,6 +753,43 @@ const sshPolicyName = "af-policy.json"
 // sources it unconditionally so the token reference lands in the agent-server's
 // exec-time environment (#5571 W1.1).
 func (w *sandboxWorkspace) IdentityEnvPath() string { return w.SessionDir + "/" + sshIdentityEnvName }
+
+// warnDiscardedAccountEnvNames reads the names-only report the identity
+// file's detection block wrote from the remote login environment and names
+// each remotely-set name the account boundary discarded, once, with the
+// same remedy the credential-mount path prints (#7668). The report lives
+// where the sandbox can write, so the read-back is bounded (4 KB cap) and
+// only a name in the set af computed for THIS launch may reach the log —
+// a planted file can echo nothing else; the env file's `rm -f` already
+// made the report reflect this launch alone.
+func (w *sandboxWorkspace) warnDiscardedAccountEnvNames(timeout time.Duration) {
+	agent := w.spec.Account.Agent
+	discarded := discardSetForWarning(agent, w.spec.SessionEnvPassthrough)
+	if _, _, ok := w.accountEnv(); !ok || len(discarded) == 0 {
+		return
+	}
+	out, err := w.shell.Run(timeout,
+		"head -c 4096 "+shellQuote(w.DiscardedEnvReportPath())+" 2>/dev/null", nil, false)
+	if err != nil {
+		return
+	}
+	var names []string
+	for _, name := range strings.Fields(string(out)) {
+		if _, member := discarded[name]; member {
+			names = append(names, name)
+		}
+	}
+	logDiscardedAccountEnvNames("sandbox", agent, "the remote login environment", names)
+}
+
+// DiscardedEnvReportPath is the names-only report accountScrubEnv's
+// detection block writes from the remote shell — the once-per-session
+// record of remotely-set names the account boundary discarded (#7668).
+func (w *sandboxWorkspace) DiscardedEnvReportPath() string {
+	return w.SessionDir + "/" + discardedEnvReportName
+}
+
+const discardedEnvReportName = "af-discarded-env.names"
 
 const sshIdentityEnvName = "af-identity.env"
 

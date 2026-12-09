@@ -2,11 +2,13 @@ package app
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/sachiniyer/agent-factory/keys"
+	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/ui"
 	"github.com/sachiniyer/agent-factory/ui/layout"
@@ -87,6 +89,12 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// write back — and writing its whole-list view back is exactly the clobber
 		// the single-writer model retires (#959/#960).
 		detachTraceMark("snapshotFetchedMsg-handler-entry")
+		// The poll whose fetch was started in fetchSnapshotCmd is no longer in
+		// flight the moment its message reaches the loop: retire it from the
+		// in-flight set BEFORE any sidebar refresh, so the landing poll's own
+		// observedAtSeq (not a stale "still in flight" entry) is what gates the
+		// tombstone clear in applySidebarProjects (#7522 review).
+		m.noteSnapshotFetchLanded(msg.mutationSeq)
 		// Drop a snapshot fetched for a repo we have since switched away from
 		// (#1461): applying its old-repo sessions/tasks would bleed the previous
 		// project into the new view. Still re-arm the pacing tick so polling of
@@ -119,7 +127,7 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// cross-repo snapshot fetched on the same poll (#1590), so a session
 		// created/removed in another repo updates the rows without a project
 		// switch. Its own error path leaves the last-known rows intact.
-		if m.refreshSidebarProjectsFromSnapshot(msg.allRepos, msg.allReposErr) {
+		if m.refreshSidebarProjectsFromPoll(msg.allRepos, msg.allReposSkipped, msg.allReposErr, msg.registry, msg.mutationSeq) {
 			changed = true
 		}
 		detachTrace(tickStart, "snapshotFetchedMsg-reconcile-returned")
@@ -149,6 +157,22 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.automations.TaskPane().TakeSettledDraftNotice(),
 				m.automations.TaskPane().TakeCrossRepoRetargetNotice(),
 				m.takePendingPaneNotice(),
+			}
+			// Announce a changed skipped set once: the standing line already
+			// carries the condition — this transient lands the FULL text in the
+			// retained notice `E details` reads (#6986). It goes INTO the same
+			// combined message, not a second SetNotice: SetNotice replaces the
+			// visible AND retained slots at once, so a separate notice on this
+			// poll would erase the pane notices the Takes just drained before
+			// either renders (Codex on #7011). Queued by any writer (poll,
+			// picker refresh, project switch) that saw the set change;
+			// identical polls do not re-fire it.
+			if m.skippedReposNoticeQueued {
+				m.skippedReposNoticeQueued = false
+				if text := m.skippedReposNoticeText(); text != "" {
+					log.InfoLog.Printf("%s", text)
+					notices = append(notices, text)
+				}
 			}
 			combined := strings.TrimSpace(strings.Join(notices, " "))
 			if combined != "" {
@@ -182,7 +206,14 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.handleError(fmt.Errorf("failed to trigger task %q: %w", msg.title, msg.err))
 		}
 		return m, m.showTransientMessage(fmt.Sprintf("triggered %s", msg.title))
+	case projectSwitchFetchedMsg:
+		return m.handleProjectSwitchFetched(msg)
 	case tea.MouseMsg:
+		if m.projectSwitch != nil {
+			// A switch is loading: a click must not act on the project the user
+			// is leaving (#7377).
+			return m, nil
+		}
 		dismissed, endInput := m.beginUserInput()
 		defer endInput()
 		if dismissed {
@@ -197,12 +228,16 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// fully sufficient.
 		return m.handleMouse(msg)
 	case tea.KeyMsg:
-		dismissed, endInput := m.beginUserInput()
-		defer endInput()
-		if dismissed {
-			return m, nil
+		if m.projectSwitch != nil {
+			// A switch is loading: Esc cancels it, and no other key may act on
+			// the project the user is leaving (#7377).
+			return m.handleKeyWhileSwitchingProject(msg)
 		}
-		return m.handleKeyPress(msg)
+		// A burst of keys from one terminal read is handled key by key (#7015).
+		if burst := m.splitNavKeyBurst(msg); burst != nil {
+			return m.handleKeyBurst(msg, burst)
+		}
+		return m.handleKeyInput(msg)
 	case tea.WindowSizeMsg:
 		return m, m.updateHandleWindowSizeEvent(msg)
 	case error:
@@ -217,20 +252,18 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Deferred by the first-time interactive help screen's dismiss cmd
 		// (#1089 PR 2); the pane pointer is re-validated inside.
 		cmd := m.activateInteractive(msg.pane)
-		// The replay exists to forward the transition keystroke INTO the pane
-		// rather than swallow it (#1576). The host-reserved exit key is the one
-		// key that is not pane input, so replaying it here would run the mode we
-		// just entered straight back out.
-		//
-		// That is #2413, and the first-run help is what walks users into it: any
-		// key dismisses that overlay, and its last line reads "Press ctrl+] to
-		// return to navigation" — so the key the screen names is the key most
-		// likely to be pressed while reading it, and pressing it made interactive
-		// mode look broken on the very first try. Guarding at this sink rather
-		// than at either producer means no future replay source can reintroduce
-		// it. The key keeps working as the exit once the user is actually in the
-		// mode; only the synthetic replay of it is dropped.
-		if msg.replay && m.interactive && !isInteractiveExitKey(msg.replayKey) {
+		// The replay forwards the transition keystroke INTO the pane when — and
+		// only when — that key is a plain printable character (#4722 Option 3).
+		// Typing a letter at a focused pane enters interactive mode AND types
+		// the letter, which is #1576's "start typing immediately" intent kept.
+		// Enter — the explicit switch key — is not printable, so it is consumed
+		// by the transition and can never again submit whatever sits on the
+		// input line. Guarding at this sink rather than at each producer means
+		// no future replay source can leak a non-printable key: the
+		// host-reserved exit key, control chords and pastes all fail the same
+		// check by construction, so the #2413 class (the overlay's own named
+		// key replayed into the mode it exits) cannot re-enter here either.
+		if msg.replay && m.interactive && isSwitchTypingKey(msg.replayKey) {
 			_, replayCmd := m.handleInteractiveKey(msg.replayKey)
 			cmd = tea.Batch(cmd, replayCmd)
 		}
@@ -284,7 +317,12 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleInstanceRestored(msg)
 	case startDeleteProjectMsg:
 		// Delete-project confirmed; run the daemon archive-then-remove off the
-		// event loop (#1735), mirroring the archive dispatch.
+		// event loop (#1735), mirroring the archive dispatch. Re-check the one
+		// view-completeness guard here too (#6986): a skip that landed between
+		// the confirm opening and its answer still refuses the run.
+		if err := m.skippedReposGuardRefusal(); err != nil {
+			return m, m.handleNotice(fmt.Errorf("delete of project %q refused: %w", msg.name, err))
+		}
 		return m, m.deleteProjectCmd(msg)
 	case projectDeletedMsg:
 		return m.handleProjectDeleted(msg)
@@ -309,6 +347,9 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case quotaLoadedMsg:
 		m.handleQuotaLoaded(msg)
 		return m, nil
+	case hostCheckDoneMsg:
+		m.handleHostCheckDone(msg)
+		return m, nil
 	case accountRegisteredMsg:
 		return m, m.handleAccountRegistered(msg)
 	case accountLoginStartedMsg:
@@ -328,19 +369,28 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// instead of waiting out paneCaptureMinInterval (#1088 — the
 		// single-pane path was unthrottled and repainted instantly).
 		m.lastPaneCapture = make(map[int]time.Time)
-		cmd := m.selectionChanged()
+		cmd, dispatchedCapture := m.selectionChangedCmds()
 		detachTraceMark("repaintAfterDetachMsg-handler-exit")
-		// The watchdog armed in attachOverlayCallback is ended when the
-		// post-detach paint completes (panesRefreshedMsg). That msg is only
-		// emitted by refreshPanesCmd, which selectionChanged dispatches only
-		// for visible open panes. With no pane to refresh — an empty
-		// workspace, or every pane pruned while the user was attached — no
-		// panesRefreshedMsg ever arrives, and the watchdog would fire a
-		// spurious goroutine dump after slowDetachThreshold even though there
-		// was nothing to paint. Cancel it here: a nil cmd, or a cmd carrying
-		// only non-capture work, means the detach already
-		// completed everything it was going to paint (#683 class).
-		if cmd == nil || len(m.visiblePanes) == 0 {
+		// The watchdog armed in attachOverlayCallback is normally ended when
+		// the post-detach paint completes (panesRefreshedMsg). That msg is
+		// only emitted by refreshPaneBindingCmd, which selectionChanged
+		// dispatches only for visible open panes NOT rendered through a live
+		// termpane attachment. With no pane to refresh — an empty workspace,
+		// every pane pruned while the user was attached (#683), or every
+		// visible pane live-skipped because the queued post-detach
+		// previewTickMsg's syncLiveTermPane re-bound a live attachment to
+		// each of them (#1089) — no panesRefreshedMsg ever arrives, and the
+		// watchdog would fire a spurious goroutine dump after
+		// slowDetachThreshold even though there was nothing to capture.
+		// Cancel it here: a nil cmd, no visible panes, OR a panesRefresh
+		// that dispatched no capture work means the detach already completed
+		// everything it was going to paint. The last clause covers the case
+		// the prior guard missed — a non-nil cmd whose only payload is a
+		// non-capture notice timer from updatePanePreview's already-open-tab
+		// branch (consumePaneAutoHideStatus); tea.Batch collapses that down
+		// to the timer itself so the old cmd==nil / len==0 checks did not
+		// fire and the watchdog stayed armed to dump at 2s (#4020).
+		if cmd == nil || len(m.visiblePanes) == 0 || !dispatchedCapture {
 			endDetachWatchdog()
 		}
 		return m, cmd
@@ -391,9 +441,16 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m.pinningNamingNotice(func() (tea.Model, tea.Cmd) { return m.handleRemoteDefault(msg) })
 	case instanceStartedMsg:
+		// A create that answers after the TUI switched away from its project is
+		// applied to that project, not this one (#7381).
+		if msg.repoID != m.repoID {
+			return m.handleCreateInOtherProject(msg)
+		}
 		// The user may have navigated elsewhere while the instance was
-		// starting. Don't yank their selection or pop a modal onto them.
-		userStillWatching := m.state == stateDefault && m.sidebar.GetSelectedInstance() == msg.instance
+		// starting. Don't yank their selection or pop a modal onto them. A
+		// pending project switch is the user leaving this project, whatever is
+		// still selected (#7379).
+		userStillWatching := !m.leavingProject() && m.state == stateDefault && m.sidebar.GetSelectedInstance() == msg.instance
 
 		if msg.err != nil {
 			// Remove the *specific* instance that failed, by title. The old
@@ -421,14 +478,14 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// session — and the removed placeholder is not a claim either way:
 			// the next snapshot poll adds the session back if the daemon made it.
 			if mutationMayHaveLanded(msg.err) {
-				return m, tea.Batch(m.handleError(mutationOutcomeError(
-					fmt.Sprintf("creating session %q", msg.instance.Title), "the sidebar", msg.err)),
+				action, where := m.outcomeScope(fmt.Sprintf("creating session %q", msg.instance.Title), msg.repoID, msg.repoRoot)
+				return m, tea.Batch(m.handleError(mutationOutcomeError(action, where, msg.err)),
 					m.selectionChanged())
 			}
 
 			var restoreCmd tea.Cmd
 			if msg.draft != nil {
-				m.failedCreate = &msg
+				m.keepFailedCreate(&msg)
 				if userStillWatching {
 					_, restoreCmd = m.restoreFailedCreate()
 				}
@@ -436,10 +493,16 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			detail := "Your input is retained. " + msg.err.Error()
 			action := "Press any key to return to the form."
 			if !userStillWatching {
-				detail += " The next create in this project reopens the failed draft."
+				where := "this project"
+				if m.leavingProject() {
+					// This lands on the bar beside "Loading <other>…", and can
+					// outlast the switch: name the project it belongs to.
+					where = filepath.Base(m.repoRoot)
+				}
+				detail += " The next create in " + where + " reopens the failed draft."
 				action = "Press any key to continue."
 			}
-			return m, tea.Batch(m.showRecovery("Cannot create session", detail, action, msg.err), m.selectionChanged(), restoreCmd)
+			return m, tea.Batch(m.showSessionRecovery(msg.instance.Title, msg.repoID, msg.repoRoot, "Cannot create session", detail, action, msg.err), m.selectionChanged(), restoreCmd)
 		}
 
 		started := msg.instance
@@ -729,14 +792,16 @@ func (m *home) dispatchKeyAction(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 			if m.panePreviewTxn != nil {
 				m.suppressActivePanePreview()
 				m.cancelPanePreview(true)
-				return m, m.panesRefresh(m.attached.Load())
+				refresh, _ := m.panesRefresh(m.attached.Load())
+				return m, refresh
 			}
 			return m, m.selectionChanged()
 		}
 		if m.panePreviewTxn != nil {
 			m.suppressActivePanePreview()
 			m.cancelPanePreview(true)
-			return m, m.panesRefresh(m.attached.Load())
+			refresh, _ := m.panesRefresh(m.attached.Load())
+			return m, refresh
 		}
 	}
 
@@ -759,6 +824,20 @@ func (m *home) dispatchKeyAction(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 
 	name, ok := keys.GlobalKeyStringsMap[msg.String()]
 	if !ok {
+		// An unbound key that is a plain printable character is an implicit
+		// switch into the focused pane's interactive mode — and it types itself
+		// on the way in (#4722 Option 3). This keeps #1576's "start typing
+		// immediately" for every unbound rune while the explicit switch key,
+		// Enter, is consumed. Every bound key already ran its nav action above
+		// (no shortcut is stolen), and an unbound non-printable stays inert —
+		// it is not a typing gesture, and on a pane that cannot embed there is
+		// nothing to type into (enterPane drops it before the attach fallback).
+		// A burst of runes from one read never gets here as one key: Update
+		// splits it first (handleKeyBurst, #7015). So a miss here is a key that
+		// really is unbound, never a burst of bound ones like "kk".
+		if p := m.focusedOpenPane(); p != nil && isSwitchTypingKey(msg) {
+			return m.enterPane(p, &msg)
+		}
 		return m, nil
 	}
 

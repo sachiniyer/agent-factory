@@ -2,9 +2,8 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"net"
-	"net/rpc"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,7 +12,6 @@ import (
 
 	"github.com/sachiniyer/agent-factory/agentproto"
 	"github.com/sachiniyer/agent-factory/config"
-	"github.com/sachiniyer/agent-factory/internal/peercred"
 	"github.com/sachiniyer/agent-factory/internal/proctree"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session"
@@ -236,7 +234,13 @@ func (s *controlServer) ReloadTasks(_ ReloadTasksRequest, resp *ReloadTasksRespo
 // would appear to revert.
 //
 // The gap between those two is exactly why every entry carries RequiresRestart.
-func (s *controlServer) GetConfig(_ GetConfigRequest, resp *GetConfigResponse) error {
+//
+// A RepoPath read (#7009) returns the project's effective values with scope
+// markers instead. A project that will not resolve degrades rather than fails:
+// the editor still opens on the global rows it can edit, and ProjectError says
+// why the markers are missing — a refused read would leave the user unable to
+// edit anything because one selected project went away.
+func (s *controlServer) GetConfig(req GetConfigRequest, resp *GetConfigResponse) error {
 	cfg, err := config.LoadConfig()
 	if err != nil {
 		return fmt.Errorf("cannot read config: %w", err)
@@ -245,9 +249,43 @@ func (s *controlServer) GetConfig(_ GetConfigRequest, resp *GetConfigResponse) e
 	if err != nil {
 		return err
 	}
-	resp.Entries = config.ManifestWithValues(cfg)
 	resp.Path = filepath.Join(configDir, config.TomlConfigFileName)
+	if req.RepoPath == "" {
+		resp.Entries = config.ManifestWithValues(cfg)
+		return nil
+	}
+	entries, root, err := projectEditorEntries(req.RepoPath, cfg)
+	if err != nil {
+		resp.Entries = config.ManifestWithValues(cfg)
+		resp.ProjectError = config.ProjectScopeError(req.RepoPath, err)
+		return nil
+	}
+	resp.Entries = entries
+	resp.ProjectRoot = root
 	return nil
+}
+
+// projectEditorEntries resolves a caller-supplied project path on this host and
+// reads its editor rows against the global snapshot GetConfig already loaded,
+// so the markers and global_value describe the same generation as Path.
+func projectEditorEntries(requested string, global *config.Config) ([]config.ConfigEntry, string, error) {
+	repo, err := configProjectFromRequest(requested)
+	if err != nil {
+		return nil, "", err
+	}
+	return config.EditorEntriesForRepo(repo, global)
+}
+
+// configProjectFromRequest turns a config read's repo_path into the repository
+// it names. The path is normalized the way every RPC-boundary path is — the
+// daemon has no caller cwd, so a relative path is refused rather than resolved
+// against the daemon's own (#4821).
+func configProjectFromRequest(requested string) (*config.RepoContext, error) {
+	path, err := config.ResolveDaemonHostPath(requested)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", config.ErrProjectPathUnusable, err)
+	}
+	return config.RepoFromPath(path)
 }
 
 // ExplainConfig returns one global config key's provenance — the same
@@ -262,13 +300,36 @@ func (s *controlServer) GetConfig(_ GetConfigRequest, resp *GetConfigResponse) e
 // answer stays available while the daemon warms up. That is also why
 // RunningValueChecked reports false: the explanation is about the FILE the user
 // edits, the same contract the CLI prints ("running daemon value not checked").
+//
+// A RepoPath explain that cannot resolve the project is refused, unlike
+// GetConfig's degrade: the rows can honestly fall back to global values under a
+// banner, but a global trace answering a project question would be a wrong
+// answer presented as the right one.
 func (s *controlServer) ExplainConfig(req ExplainConfigRequest, resp *ExplainConfigResponse) error {
-	value, err := config.ExplainGlobalValue(req.Key)
+	if req.RepoPath == "" {
+		value, err := config.ExplainGlobalValue(req.Key)
+		if err != nil {
+			return err
+		}
+		resp.Explanation = value
+		resp.Scope = "global"
+		return nil
+	}
+	repo, err := configProjectFromRequest(req.RepoPath)
 	if err != nil {
-		return err
+		return errors.New(config.ProjectScopeError(req.RepoPath, err))
+	}
+	value, err := config.ExplainRepoValue(repo, req.Key)
+	if err != nil {
+		// An unknown key is the caller's own input and safe to echo; anything
+		// else came out of the resolver and may name host paths.
+		if errors.Is(err, config.ErrUnknownConfigKey) {
+			return err
+		}
+		return errors.New(config.ProjectScopeError(req.RepoPath, err))
 	}
 	resp.Explanation = value
-	resp.Scope = "global"
+	resp.Scope = "project"
 	return nil
 }
 
@@ -282,7 +343,7 @@ func (s *controlServer) ExplainConfig(req ExplainConfigRequest, resp *ExplainCon
 // set` and the TUI editor call it over the control socket — so the mutation
 // admission gate above answers "is a config write admissible right now"
 // identically for all of them, and a refusal lands before anything reaches
-// disk. The daemon does not own config.toml (see the control_types.go note);
+// disk. The daemon does not own config.toml (see the control_types_config.go note);
 // the file lock inside SetGlobalConfigValue is what makes this safe against a
 // concurrent hand-edit or daemonless CLI write, so this method must not
 // pre-read, cache, or merge anything around it.
@@ -383,13 +444,21 @@ func (s *controlServer) ApplyConfig(_ ApplyConfigRequest, resp *ApplyConfigRespo
 // Shutdown acknowledges a request to terminate the daemon, then asynchronously
 // signals the main loop to tear down after a short grace period. The grace
 // lets the RPC response flush back to the caller before the listener closes.
-func (s *controlServer) Shutdown(_ ShutdownRequest, resp *ShutdownResponse) error {
+func (s *controlServer) Shutdown(req ShutdownRequest, resp *ShutdownResponse) error {
 	resp.OK = true
 	resp.PID = os.Getpid()
 	if s.shutdownCh == nil || s.shutdownOnce == nil {
 		return nil
 	}
 	s.shutdownOnce.Do(func() {
+		// The stop begins now, not when the main loop wakes after the ack
+		// grace: the stopper's clock started with this call (#7416).
+		// And the stopper says whether it starts the successor (#7474).
+		if s.manager != nil {
+			stop := s.manager.lifecycle.stopClock()
+			stop.begin()
+			stop.declareIntent(req.Restart)
+		}
 		go func() {
 			time.Sleep(shutdownAckGrace)
 			close(s.shutdownCh)
@@ -463,17 +532,47 @@ func (s *controlServer) createSession(ctx context.Context, req CreateSessionRequ
 	if err := validateCreateProgram(req.Program); err != nil {
 		return err
 	}
-	// A remote client sends the project path as typed; expand ~ against this
-	// daemon's home before anything resolves it.
-	// A still-relative path would resolve against the DAEMON's working directory
-	// and could silently pick a different checkout, so it is refused (#5743).
+	// A remote client sends the project path as typed; expand ~ against this daemon's
+	// home before anything resolves it. A still-relative path would resolve against
+	// the DAEMON's working directory and could silently pick a different checkout (#5743).
+	//
+	// A task fire (TaskOrigin) replays a stored ProjectPath whose retained RepoID
+	// was computed from the raw bytes via RepoFromPath (task.repoIDForPath, no
+	// trim). ResolveDaemonHostPath trims surrounding whitespace, which would
+	// change the repo a trailing-space path (e.g. "/p/repo ") resolves to and
+	// break the retained-RepoID check in reserveCreateWithWorktreeAdmission for
+	// a bound task — failing every fire of a task whose path names a real repo,
+	// or silently moving a legacy unbound task to the trimmed sibling repo
+	// (#6996 fixed this for the sibling DeliverPrompt boundary; CreateSession is
+	// the other arm the same task fire reaches through, and was left unpatched).
+	// TaskOrigin is daemon-internal provenance (json:"-", never set by a remote
+	// HTTP caller) and the path was validated at task create/update, so enforce
+	// absoluteness without trimming the bytes a task's retained RepoID depends on.
 	if strings.TrimSpace(req.RepoPath) != "" {
-		resolved, err := config.ResolveDaemonHostPath(req.RepoPath)
-		if err != nil {
-			return err
+		if req.TaskOrigin {
+			if !filepath.IsAbs(req.RepoPath) {
+				return fmt.Errorf("path %q must be absolute (or start with ~/): the daemon resolves it on its own filesystem and has no access to your working directory", req.RepoPath)
+			}
+		} else {
+			resolved, err := config.ResolveDaemonHostPath(req.RepoPath)
+			if err != nil {
+				return err
+			}
+			req.RepoPath = resolved
 		}
-		req.RepoPath = resolved
 	}
+	req.Account = strings.TrimSpace(req.Account) // mirror trimProgramEnumIfBare (#5123)
+	// A whitespace-only host pick is "no pick" — validateCreateFirst already
+	// reads it that way (its own TrimSpace gate skips the host-list check for
+	// one). Normalize once HERE so the rest of the create pipeline reads the
+	// same value the validator did, instead of the raw whitespace every
+	// downstream stage (backendSelection, resolveBackendKind, InPlaceBackendConflict,
+	// chooseListedHost, recordedAccountHost) treats as a real ssh pick — forcing
+	// BackendSSH and persisting " " verbatim — while sshRuntime.Provision trims
+	// it back to absent and can fail only AFTER reserveCreate has already renamed
+	// an archived session holding the requested title (#5744, #6988). The Account
+	// twin is trimmed the same way above; RepoPath is normalized just above that.
+	req.Host = strings.TrimSpace(req.Host)
 	if req.ValidateFirst {
 		if err := validateCreateFirst(req); err != nil {
 			return err
@@ -487,7 +586,7 @@ func (s *controlServer) createSession(ctx context.Context, req CreateSessionRequ
 	if !resp.record(err) {
 		return err
 	}
-	resp.Instance = data
+	resp.Instance = data.ForClients()
 	return nil
 }
 
@@ -595,9 +694,14 @@ func (s *controlServer) killSession(ctx context.Context, req *KillSessionRequest
 	}
 	// A caller tearing down its OWN session is still blocked on this reply
 	// inside the pane tree being reaped; register the kernel-verified
-	// requester so teardown spares it (#5182). Unregistered on return — the
-	// reply is in flight and the exemption is over.
-	defer s.trackTeardownRequester(ctx, req)()
+	// requester so teardown spares it (#5182) — scoped to THIS teardown's
+	// targets so the same client earns nothing in another session's reap
+	// (#7754). The entry snapshot is only the first registration: the kill
+	// re-derives the set under the session's op-lock, from the claim it
+	// actually takes, through track.register (#7760). Unregistered on return
+	// — the reply is in flight and the exemption is over.
+	track := s.trackTeardownRequester(ctx, req, s.manager.teardownTargetsForSession(req.ID, req.Title, req.RepoID))
+	defer track.release()
 	if err := validateRPCRepoID(req.RepoID); err != nil {
 		return err
 	}
@@ -608,7 +712,7 @@ func (s *controlServer) killSession(ctx context.Context, req *KillSessionRequest
 	// follow-up: the write-path analogue of the id-keyed read/stream paths).
 	// The HEAD is read before teardown removes the worktree (#6233).
 	kept := s.manager.keptBranchBeforeKill(*req)
-	killed, err := s.manager.killSessionRequestedBy(*req, rpcRequester(ctx), nil)
+	killed, err := s.manager.killSessionRequestedBy(*req, rpcRequester(ctx), nil, track.register)
 	resp.KeptBranch = kept
 	if !resp.record(err) {
 		return err
@@ -719,8 +823,42 @@ func (s *controlServer) DeliverPrompt(req DeliverPromptRequest, resp *DeliverPro
 	if err := s.requireStateMutationAdmission(); err != nil {
 		return err
 	}
+	// A remote client sends the project path as typed; expand ~ against this daemon's
+	// home before anything resolves it. A still-relative path would resolve against
+	// the DAEMON's working directory and could silently pick a different checkout
+	// (#5743). Every sibling RPC boundary (CreateSession, DeleteProject,
+	// RegisterProject) applies ResolveDaemonHostPath for this reason; DeliverPrompt
+	// resolves repo_path via `git -C <path>` and auto-creates a session bound to it,
+	// so the same guard belongs here (#4821). Unlike CreateSession, where an
+	// empty RepoPath means "no project", DeliverPrompt requires a RepoPath, so a
+	// whitespace-only value is still a (relative) path and must be refused here
+	// rather than slipped past the guard to `git -C` against the daemon's cwd.
+	//
+	// A task fire (TaskOrigin) replays a stored ProjectPath whose retained RepoID
+	// was computed from the raw bytes via RepoFromPath (task.repoIDForPath, no
+	// trim). ResolveDaemonHostPath trims surrounding whitespace, which would
+	// change the repo a trailing-space path (e.g. "/p/repo ") resolves to and
+	// break the retained-RepoID check for a bound task — failing every fire of a
+	// task whose path names a real repo, or silently moving a legacy unbound
+	// task to the trimmed sibling repo (#6996). TaskOrigin is daemon-internal
+	// provenance (json:"-", never set by a remote HTTP caller) and the path was
+	// validated at task create/update, so enforce absoluteness without trimming
+	// the bytes a task's retained RepoID depends on.
+	if req.RepoPath != "" {
+		if req.TaskOrigin {
+			if !filepath.IsAbs(req.RepoPath) {
+				return fmt.Errorf("path %q must be absolute (or start with ~/): the daemon resolves it on its own filesystem and has no access to your working directory", req.RepoPath)
+			}
+		} else {
+			resolved, err := config.ResolveDaemonHostPath(req.RepoPath)
+			if err != nil {
+				return err
+			}
+			req.RepoPath = resolved
+		}
+	}
 	managerDelegated = true
-	status, deliveryStatus, promptRetained, err := s.manager.deliverPromptWithOutcome(req)
+	status, deliveryStatus, promptRetained, created, err := s.manager.deliverPromptWithOutcome(req)
 	// A committed retained auto-create (#3357) — the absent-target branch
 	// routed through Manager.CreateSession, which provisioned a sandbox but
 	// could not confirm its teardown/startup — lands in the envelope so the
@@ -732,244 +870,13 @@ func (s *controlServer) DeliverPrompt(req DeliverPromptRequest, resp *DeliverPro
 	resp.Status = status
 	resp.DeliveryStatus = deliveryStatus
 	resp.PromptRetained = promptRetained
+	// Surface the auto-created session's identity so a targeted task delivery
+	// can key its run-status write to the run (#5661) and report a
+	// provably-undelivered initial prompt as a failure (#5278). Zero for a send
+	// into an existing target or any non-create outcome, which the caller reads
+	// as "no session was created".
+	resp.SessionID = created.ID
+	resp.SessionCreatedAt = created.CreatedAt
+	resp.LastPromptDeliveryStatus = created.LastPromptDeliveryStatus
 	return nil
-}
-
-// daemonSpawnLockTarget returns the lock target whose adjacent flock file
-// (daemon.spawn.lock, via config.WithFileLock) serializes the daemon spawn
-// window across processes.
-func daemonSpawnLockTarget() (string, error) {
-	dir, err := config.GetConfigDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(dir, "daemon.spawn"), nil
-}
-
-// testHookSpawnPingPassed runs between the under-lock ping re-check and the
-// socket bind in bindControlServerExclusive. Tests substitute it to hold a
-// spawner inside that window and prove a concurrent spawner cannot enter it
-// at the same time. No-op in production.
-var testHookSpawnPingPassed = func() {}
-
-// bindControlServerExclusive re-checks for a live daemon, publishes this
-// daemon's PID file, and binds the control socket — all while holding an
-// exclusive cross-process file lock, making the ping→publish→bind sequence
-// atomic across processes. RunDaemon's top-of-function ping guard rejects
-// the common duplicate-daemon cases, but two daemons starting
-// near-simultaneously can both pass that ping before either binds;
-// the second startControlServer would then unlink and rebind the socket path,
-// orphaning the first daemon — alive and looping, but unreachable (#718).
-//
-// The PID write belongs inside the lock, between the two ends of the
-// sequence: after the under-lock ping, the final existing-daemon check — a
-// pre-home-lock legacy daemon that slipped the top ping keeps its PID file,
-// which an earlier write-then-alreadyRunning-exit would have overwritten
-// and then deleted — and before the bind, so a Ping can never succeed for
-// a daemon whose daemon.pid does not yet exist (#5188).
-//
-// The lock is held only for the ping→publish→bind window, not the daemon
-// lifetime, and flock is released by the kernel if the holder dies, so a
-// crashed spawner cannot wedge future spawns.
-//
-// Returns alreadyRunning=true when a live daemon answered the under-lock
-// ping; the caller must exit cleanly (a non-zero exit would trip the
-// autostart unit's Restart=on-failure into a retry loop against the live
-// daemon).
-func bindControlServerExclusive(manager *Manager, scheduler *taskScheduler, watchers *watcherSupervisor, shutdownCh chan struct{}) (closeFn func() error, alreadyRunning bool, err error) {
-	lockTarget, lockTargetErr := daemonSpawnLockTarget()
-	if lockTargetErr != nil {
-		return nil, false, lockTargetErr
-	}
-	lockErr := config.WithFileLock(lockTarget, func() error {
-		if pingErr := pingDaemon(); pingErr == nil {
-			alreadyRunning = true
-			return nil
-		}
-		// daemon.pid is published at exactly this point — after the
-		// spawn-locked ping proves no daemon is answering (a pre-home-lock
-		// legacy daemon that slipped the top-of-runDaemon ping keeps its
-		// PID file: overwriting it here and then unlinking it on the
-		// alreadyRunning exit would strip a live daemon's management
-		// handle), and before the control socket below can accept its
-		// first Ping, so a successful readiness probe structurally implies
-		// the file exists (#5188). The write is FAIL-CLOSED: a daemon that
-		// cannot publish its identity would serve while invisible to
-		// StopDaemon, Health, `af daemon status`, and doctor, which is
-		// worse than not serving. The caller sees the returned error on a
-		// foreground start; a detached spawn's cause lands in the daemon
-		// log (persisting it for status/doctor is #5196).
-		if err := writeDaemonPIDFile(); err != nil {
-			return err
-		}
-		testHookSpawnPingPassed()
-		var serverErr error
-		closeFn, serverErr = startControlServer(manager, scheduler, watchers, shutdownCh)
-		if serverErr != nil {
-			// daemon.pid was published above, but runDaemon's removal
-			// defer only registers on the success path — without this
-			// cleanup the file keeps naming a process that is about to
-			// exit (#5188). Still under the spawn lock, so nothing else
-			// could have published; the unlink removes exactly the file
-			// this process wrote.
-			removeDaemonPIDFile()
-		}
-		return serverErr
-	})
-	if lockErr != nil {
-		return nil, false, lockErr
-	}
-	return closeFn, alreadyRunning, nil
-}
-
-// startControlServer registers the control RPC service on the Unix socket and
-// returns a cleanup function that closes the listener and accepted connections,
-// then joins methods already dispatched (the listener close also unlinks the
-// socket file). When shutdownCh is non-nil, the Shutdown RPC will close it on the
-// first invocation, allowing the daemon main loop to exit on RPC request.
-// scheduler may be nil for servers that do not host task schedules (tests);
-// the ReloadTasks RPC then returns an error. watchers may likewise be nil,
-// in which case ReloadTasks only refreshes cron entries.
-func startControlServer(manager *Manager, scheduler *taskScheduler, watchers *watcherSupervisor, shutdownCh chan struct{}) (func() error, error) {
-	socketPath, err := DaemonSocketPath()
-	if err != nil {
-		return nil, err
-	}
-	if err := requireDaemonHomePresent("daemon control socket", socketPath); err != nil {
-		return nil, err
-	}
-	_ = os.Remove(socketPath)
-
-	listener, err := net.Listen("unix", socketPath)
-	if err != nil {
-		return nil, err
-	}
-	if err := os.Chmod(socketPath, 0600); err != nil {
-		_ = listener.Close()
-		return nil, err
-	}
-
-	// Every accepted connection gets its own rpc.Server because its
-	// controlServer carries that connection's kernel-verified requester
-	// identity (#5182): SO_PEERCRED/LOCAL_PEERPID names the process that
-	// CONNECTED, resolved to its (pid, start-stamp) instance at accept, and
-	// teardown handlers register it so the reaper exempts the caller still
-	// blocked on their reply. shutdownOnce is shared by all of them — one
-	// Shutdown still fires once for the whole listener. Registration runs once
-	// eagerly so a service misconfiguration fails at bind time, not per
-	// connection.
-	shutdownOnce := &sync.Once{}
-	newConnServer := func(requester *proctree.Process, pending *pendingUntracks) (*rpc.Server, error) {
-		server := rpc.NewServer()
-		err := server.RegisterName(controlServiceName, &controlServer{
-			manager:        manager,
-			scheduler:      scheduler,
-			watchers:       watchers,
-			shutdownCh:     shutdownCh,
-			shutdownOnce:   shutdownOnce,
-			requester:      requester,
-			pendingReplies: pending,
-		})
-		return server, err
-	}
-	if _, err := newConnServer(nil, nil); err != nil {
-		_ = listener.Close()
-		return nil, err
-	}
-
-	var (
-		connectionsMu sync.Mutex
-		connections   = make(map[net.Conn]struct{})
-		closing       bool
-		serveWG       sync.WaitGroup
-		closeOnce     sync.Once
-		closeErr      error
-	)
-	serveWG.Add(1)
-	go func() {
-		defer serveWG.Done()
-		for {
-			conn, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			connectionsMu.Lock()
-			if closing {
-				connectionsMu.Unlock()
-				_ = conn.Close()
-				continue
-			}
-			connections[conn] = struct{}{}
-			serveWG.Add(1)
-			connectionsMu.Unlock()
-			// The kernel's record of who CONNECTED — the only requester
-			// identity a teardown handler may trust (#5182). The pid is
-			// resolved to its (pid, start-stamp) instance HERE, synchronously
-			// in the accept loop while the peer provably still owns the slot:
-			// a lookup deferred even to the freshly spawned goroutine could
-			// land after the peer exited and its pid was recycled by another
-			// pane-tree process, which would then inherit an exemption meant
-			// for the dead caller (Codex on #5186). A read failure degrades to
-			// no requester (the pre-#5182 posture): the connection still works,
-			// teardown proceeds, and the caller is reaped as it always was.
-			var requester *proctree.Process
-			if peerPID, credErr := peercred.ConnPID(conn); credErr != nil {
-				log.WarningLog.Printf("daemon control connection: cannot read peer credentials, teardown requester exemption disabled: %v", credErr)
-			} else if proc, lookupErr := proctree.Lookup(peerPID); lookupErr != nil {
-				log.WarningLog.Printf("daemon control connection: cannot resolve peer pid %d, teardown requester exemption disabled: %v", peerPID, lookupErr)
-			} else {
-				requester = &proc
-			}
-			go func() {
-				defer serveWG.Done()
-				pending := &pendingUntracks{}
-				connServer, err := newConnServer(requester, pending)
-				if err != nil {
-					log.WarningLog.Printf("daemon control connection: cannot register RPC service: %v", err)
-					return
-				}
-				// Our own codec, not ServeConn's built-in one: WriteResponse
-				// releases one parked unregister per reply written, so an
-				// exemption outlives only the response it is for — never the
-				// whole connection (Codex on #5186).
-				connServer.ServeCodec(newGobServerCodec(conn, pending))
-				// Backstop for a codec path that returned without Close: any
-				// unregister still parked is for a reply the client will never
-				// read.
-				pending.drain()
-				connectionsMu.Lock()
-				delete(connections, conn)
-				connectionsMu.Unlock()
-			}()
-		}
-	}()
-
-	return func() error {
-		closeOnce.Do(func() {
-			connectionsMu.Lock()
-			closing = true
-			accepted := make([]net.Conn, 0, len(connections))
-			for conn := range connections {
-				accepted = append(accepted, conn)
-			}
-			connectionsMu.Unlock()
-
-			// Closing the listener also unlinks the socket file (net's default
-			// unlink-on-close for unix listeners it created). Deliberately no
-			// explicit os.Remove here: between the close-unlink and an explicit
-			// Remove, a new daemon can pass its ping check and bind a fresh
-			// socket at the same path, and the Remove would delete the new
-			// daemon's socket, orphaning it — the same race class as #718/#767.
-			closeErr = listener.Close()
-			// Closing accepted connections stops them from admitting another RPC.
-			// net/rpc's ServeConn waits for methods already dispatched before it
-			// returns; joining our ServeConn goroutines therefore joins every call
-			// that passed mutation admission before shutdown quiesced the daemon.
-			for _, conn := range accepted {
-				_ = conn.Close()
-			}
-			serveWG.Wait()
-		})
-		return closeErr
-	}, nil
 }

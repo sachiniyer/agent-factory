@@ -11,9 +11,9 @@ With the daemon running, open **<http://127.0.0.1:8443>** on the same machine.
 The default listener needs no configuration or token. If nothing answers,
 `af daemon status` reports whether the daemon is running without starting it.
 Run `af` in a git repository to open the TUI and start the daemon. A port conflict
-can leave the daemon running without the web listener; check its logs if the
-browser still cannot connect. For automatic startup at login, use
-`af daemon install`.
+can leave the daemon running without the web listener; `af doctor` and
+`af daemon status` name the conflict and the fix if the browser still cannot
+connect. For automatic startup at login, use `af daemon install`.
 
 For another machine or a shared host, read [Beyond localhost](#beyond-localhost)
 after the tour. [Remote daemon access](remote-http-auth.md) is the full setup guide.
@@ -61,7 +61,7 @@ The rail shows state by glyph only. Hover a row to read its state in words.
 
 | Rail signal | Meaning |
 | --- | --- |
-| Blinking yellow circle | The agent asked for you with `af sessions attention`; hover the row for its reason |
+| Blinking yellow circle | The session needs you — the agent ran `af sessions attention`, or the daemon flagged a prompt whose delivery it couldn't confirm (`sent-unverified` or `could-not-confirm`) still staged in the composer, or the daemon found Claude Code stopped on a launch dialog af won't answer by itself (a folder-trust dialog in a pane too narrow to read, for example). Hover the row for its reason |
 | No glyph | The agent is idle |
 | Muted spinner | Work is in progress |
 | Hollow circle | The agent process is dead, or a prompt was not delivered |
@@ -82,8 +82,7 @@ after it went idle. Typing a draft or just viewing the tab does not clear it. On
 any session in the selected project needs attention, the browser tab's favicon also
 swaps its tile and mark colors every second, so you can see it from another tab.
 When your system asks for reduced motion, neither the circle nor the favicon blinks,
-the circle has a ring around it, the working spinner does not turn, and the chip's bell is still. The TUI rail does not show the
-request yet ([#5461](https://github.com/sachiniyer/agent-factory/issues/5461)).
+the circle has a ring around it, the working spinner does not turn, and the chip's bell is still.
 
 When the browser loses its connection to the daemon (the event stream or the focused terminal's socket) for more than about two seconds, the pane header shows **Reconnecting…** with the time of the next retry, and the rail says the same on desktop. It is a static glyph plus words, with no animation, and it clears when the connection returns. Keystrokes typed meanwhile are queued, in order, and delivered on reconnect; only past a 64 KiB backlog does the terminal say "typing was not delivered".
 
@@ -95,7 +94,7 @@ non-default filter. If it hides everything, the empty state reports hidden rows.
 On a phone, selecting a terminal gives it the screen: one compact row holds
 **Toggle sessions**, the truncating session title, the
 **Terminal** and **VS Code** icon buttons, and **…**. The menu contains project
-choices, Sessions · Backlog · Tasks · Config, session actions and tabs. Escape closes it and returns focus.
+choices, Sessions · Tasks · Config, session actions and tabs. Escape closes it and returns focus.
 **Toggle sessions** opens the rail drawer; selecting a session or tapping its
 backdrop closes it. Opening the drawer leaves the terminal in place at the same
 size. Tasks and Config keep their phone layouts.
@@ -184,7 +183,10 @@ for tab and view navigation.
 The pane header's **Retry limit** appears for a session waiting on a usage limit
 and requests another attempt. If an agent or account handoff could not confirm
 mission delivery, inspect the pane first; the same place shows **Retry handoff**
-as the explicit override while automatic redelivery stays suppressed, and
+as the explicit override while automatic redelivery stays suppressed,
+**Queue for limit resume** when the unconfirmed handoff is parked at its
+usage-limit wall with an unknown startup state — the daemon queues the
+mission for the next resume rather than resending or restarting — and
 **Mark delivered** to retire it without resending when the pane shows the mission
 already landed. If that retry delivers the mission while its final disk
 settlement remains pending, the web keeps a confirmed-mutation warning on screen
@@ -194,7 +196,13 @@ the current agent and continue with the replacement. A limit-blocked local
 session can offer both; see [usage limits](usage-limits.md).
 
 Open a rail row’s **…** menu for **Archive** and **Delete session**. Other actionable rows
-reveal the menu on hover or keyboard focus. Archive and Delete session each open a confirmation:
+reveal the menu on hover, or by keyboard: with navigation focused, `j`/`k`
+selects the row and Tab reaches its actions trigger, then `Enter` opens the
+menu. A kill-only recovery row that `j`/`k` skips — such as one in
+`startup_state_unknown` or awaiting an account swap — keeps its actions
+trigger in the Tab order directly, so Tab to it and `Enter` open the menu
+without selecting the row first. Archive and Delete session each open a
+confirmation:
 
 - **Archive** tears down a local session's terminal and moves its worktree into
   the archive. Docker and remote-hook sessions push the branch to `origin` and
@@ -208,7 +216,9 @@ reveal the menu on hover or keyboard focus. Archive and Delete session each open
   old sandbox's conversation does not return. Restoring an SSH or sandbox session
   archived without a push reattaches its preserved workspace — the tree, index and
   ignored files come back exactly as archived and the agent resumes its
-  conversation. Reveal **Archived** in the filter first.
+  conversation, unless it ran under a synced account (whose directory is removed
+  on archive, so restore starts a fresh conversation). Reveal **Archived** in
+  the filter first.
 - **Delete session** permanently tears down the session and removes its record. It removes
   Agent Factory-managed worktrees and deletes only branches created by Agent
   Factory. In-place or external worktrees and pre-existing branches are preserved.
@@ -238,7 +248,7 @@ see [VS Code tabs](#vs-code-tabs) for the required host editor. The **×** on a
 deletable tab opens a confirmation naming the tab and session; the Agent tab
 cannot be deleted independently. Confirm with **Delete tab** or choose Cancel.
 Hiding a pane leaves the tab available; deletion requests runtime cleanup. Double-click
-a process, web, or VS Code tab's label to rename it. Drag a tab onto a pane edge
+a process, web, VS Code, or docs tab's label to rename it. Drag a tab onto a pane edge
 to split that pane, or onto its center to replace the displayed tab.
 
 There is no nine-tab limit: the strip scrolls as it fills. In navigation mode,
@@ -294,38 +304,18 @@ Submit with **Add** or
 **Save**, or leave with **Cancel**. Invalid values show an inline error.
 See [Tasks and automation](tasks.md) for scheduling semantics.
 
-### Backlog view
-
-**Backlog** holds a project's ordered tree of work items, the same backlog `af backlog`
-edits. Each row shows its id (`B-12`), title and state: Draft, Queued, Waiting, Working,
-Needs you, In review, Done or Dropped. A parent's state is rolled up from its children.
-The tab shows how many of the selected project's items need you; the project switcher
-shows each other project's count next to its name. An item that has a session gets its
-`B-12` chip in the Sessions rail; click the chip to open the item.
-
-- **New item…** adds a draft at the bottom; **Add child…** in an item's panel adds one
-  under it. Drag a row, or press `Alt+↑` · `Alt+↓`, to reorder it. **Move…** in the
-  panel sends an item to the top or bottom, above another item, or into a parent.
-- The filter buttons narrow the list by state; **Show done** adds finished items.
-- An item's panel holds its actions (Queue, Back to draft, Mark done, Drop, Reopen, Delete),
-  its body, the items it waits on (a wait that would make a cycle is refused), its
-  children, its runs and its thread. Notes go on the thread.
-- **Start now** runs a queued or draft item immediately, ignoring the runner switch and
-  the budget: it continues the item's live session or creates a new one. When an item's
-  agent asks a question, the item reads **Needs you**; type the answer in the panel and
-  **Send answer**.
-- The bar at the top shows the runner (on or off, slots in use) and the budget. Its ⋯ menu
-  edits the budget share, the plan percent where the runner stops, the cap per run, the
-  dollar limit, and what happens to an item's session when the item is done.
-
-The view re-reads the backlog on every change the daemon announces, when the event
-stream reconnects, and each time you open it, so edits made with `af backlog` or in
-another browser appear without a reload.
-
 ### Config view
 
 Choose **Config** to edit global settings on the daemon's host. The header names
-the `config.toml` being written; switching projects does not change this scope.
+the `config.toml` being written, and every edit writes that global file.
+
+The values shown are the selected project's: what af uses for sessions there,
+the same values `af config get --repo <path>` prints. A banner under the header
+names the project. A row whose value comes from a project or personal override
+carries a line saying so, with the value the project uses, while the field
+above it holds — and edits — the global value. Switching projects re-reads the
+values. If the daemon cannot resolve the project, the banner says why and the
+rows show global values.
 
 <figure markdown>
 ![Config view with common settings, the advanced settings toggle, and Accounts registration and login controls](assets/web/config-accounts.png#only-light)
@@ -334,7 +324,8 @@ the `config.toml` being written; switching projects does not change this scope.
 </figure>
 
 Settings are grouped in the daemon's tier order. Each row explains the key's
-purpose and shows its current value. **Show N advanced settings** expands the
+purpose and shows its current value. Click a key to see which config layer
+supplied the value; for a selected project, the trace is that project's. **Show N advanced settings** expands the
 advanced tier; **Hide advanced settings** folds it again.
 
 Checkboxes and dropdowns save when changed. For text or structured values, edit
@@ -437,7 +428,7 @@ through to the agent unless a modal or menu handles them.
 | `1`–`9` | Select a tab in navigation mode |
 | `t` · `T` | Open a terminal tab · a VS Code tab, when the session supports that kind |
 | `w` | Ask to delete the active tab; confirm with Delete tab, or cancel; never the Agent tab |
-| `[` · `]` | Cycle Sessions · Backlog · Tasks · Config in navigation mode |
+| `[` · `]` | Cycle Sessions · Tasks · Config in navigation mode |
 | `Alt+j` · `Alt+k` | Cycle pane focus in Sessions, including while attached |
 | `Alt+w` | Close the focused pane in Sessions |
 
@@ -524,8 +515,8 @@ How the target is rendered depends on whether it is **local** or **external**:
   (slow / unreachable) the tab shows a clean fallback panel with an **"Open in a
   new tab"** link.
 
-In the **TUI** a web tab shows a placeholder (the target URL + "view in the web
-UI or open in a browser") — a terminal can't render a browser. Tab navigation
+In the **TUI** a web tab shows a placeholder (the target URL + a pointer to the
+web UI) — a terminal can't render a browser. Tab navigation
 (`1`–`9`, the sidebar tree) treats it like any other tab.
 
 A web tab is **pure metadata** — a URL, with no process behind it — so it
@@ -785,7 +776,7 @@ af sessions tab-create my-session --kind vscode --name editor
     agent-server running there — not on the daemon's machine — so the `PATH`
     search runs on the workspace host: install `code-server`/`openvscode-server`
     there, and the daemon only relays the editor's socket to the browser (see
-    [Remote hooks](remote-hooks.md#capabilities-the-agent-server)). The
+    [Remote hooks](remote-hooks.md#capabilities-and-the-agent-server)). The
     `vscode_server_binary` override is read from the host's
     `~/.agent-factory/config.toml` only by an agent-server launched **without**
     the install policy — a launch-style remote hook. The built-in `docker`,
@@ -884,8 +875,10 @@ tab survives a restart and simply starts a new editor when you next open it.
     The editor's WebSocket, which carries that terminal, is accepted
     only from the editor's own page: af refuses a handshake whose `Origin` names any
     other origin, on every address the editor is served on. It works behind the
-    same front doors the web UI's own streams do: a proxy that rewrites `Host` must
-    forward the browser's in `X-Forwarded-Host` (see [behind a reverse
+    same front doors the web UI's own streams do: the front-door name must be in
+    `network.allowed_hosts`, and a proxy that rewrites `Host` must forward the
+    browser's in `X-Forwarded-Host` (see [Host names the daemon answers
+    to](remote-http-auth.md#host-names-the-daemon-answers-to) and [behind a reverse
     proxy](remote-http-auth.md#behind-a-reverse-proxy)). An **off-box** session's
     editor is never served on the web UI's address at all (above). Do not expose the
     daemon's listener to a network you do not trust.
@@ -893,9 +886,9 @@ tab survives a restart and simply starts a new editor when you next open it.
 In the **TUI** a VS Code tab shows a placeholder — a terminal can't render an
 editor. Tab navigation (`1`–`9`, the sidebar tree) treats it like any other tab.
 
-### Docs tabs
+### Proposal tabs
 
-A **Docs tab** edits a proposal: a set of markdown docs that you and the agent
+A **Proposal tab** edits a proposal: a set of markdown docs that you and the agent
 write together. `af proposal start` and `af proposal attach` create it. From the
 CLI:
 
@@ -917,5 +910,5 @@ af sessions tab-create my-session --kind docs --proposal auth-rework
   close the tab or the page first, the doc saves with the markers in it, so no
   edit is lost and the agent sees both sides.
 
-The editor loads the first time a Docs tab opens. In the **TUI** a Docs tab
+The editor loads the first time a Proposal tab opens. In the **TUI** a Proposal tab
 shows a placeholder.

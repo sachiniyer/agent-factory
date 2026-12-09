@@ -230,12 +230,45 @@ func ValidateAccountEnvironmentCommand(command string, account Account) error {
 	if !supported {
 		return nil
 	}
+	// The gate protects every name whose value can select an identity —
+	// AccountIdentityNames covers the credential and config names plus the
+	// agent's late-environment pins (a repository `.env` or an inherited
+	// routing name could re-point the selected account through those, e.g.
+	// gemini's CODE_ASSIST_ENDPOINT / GOOGLE_*_BASE_URL).
 	overrideNames := accountScopedNames(account.Agent, configVar)
+	for _, name := range AccountIdentityNames(account.Agent) {
+		overrideNames[name] = struct{}{}
+	}
 	for _, selector := range AgentAuthSelectors(account.Agent) {
 		overrideNames[selector] = struct{}{}
 	}
 	for name := range accountShellStartupNames {
 		overrideNames[name] = struct{}{}
+	}
+	// The payload verdict runs before the mutation walk for the same
+	// reason it does inside the gate: it refuses `-c`-carried failures in
+	// linear time, before the walk can spend its shadowed-child budget on
+	// argv the payload check already judges.
+	switch decodedShellPayloadVerdict(command, overrideNames, accountEnvironmentMaxPayloadDepth) {
+	case shellPayloadMutates:
+		return accountCommandValidationErrorf(
+			"account %q cannot scope sibling environment for agent %q: its command decodes a `-c` command "+
+				"string that sets an identity or shell-startup variable itself, which can override the "+
+				"account directory",
+			account.Name, account.Agent)
+	case shellPayloadFeeds:
+		return accountCommandValidationErrorf(
+			"account %q cannot scope sibling environment for agent %q: its command decodes a `-c` command "+
+				"string that gives an interactive shell input other than the terminal (a pipe, input "+
+				"redirection, here-document, or coprocess), and that shell would run the supplied text "+
+				"as commands, which can override the account directory",
+			account.Name, account.Agent)
+	case shellPayloadUnproven:
+		return accountCommandValidationErrorf(
+			"account %q cannot scope sibling environment for agent %q: its command carries a `-c` command "+
+				"string af cannot prove — nested past the decode bound, or one the gate cannot read; run "+
+				"the payload's contents directly or without the option that hides them",
+			account.Name, account.Agent)
 	}
 	if commandMutatesAccountEnvironment(command, overrideNames) {
 		if option, ok := accountEnvironmentInvalidSetOptionName(command); ok {
@@ -259,7 +292,7 @@ func ValidateAccountEnvironmentCommand(command string, account Account) error {
 			"account %q cannot scope sibling environment for agent %q: its command sets an identity or shell-startup variable itself, which can override the account directory",
 			account.Name, account.Agent)
 	}
-	if commandFeedsProvenShell(command) {
+	if commandFeedsProvenShell(command, accountEnvironmentMaxPayloadDepth) {
 		return accountCommandValidationErrorf(
 			"account %q cannot scope sibling environment for agent %q: its command gives an interactive shell input "+
 				"other than the terminal (a pipe, input redirection, here-document, or coprocess), and that shell would "+

@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -17,7 +18,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/sachiniyer/agent-factory/cmd/cmd_test"
 	"github.com/sachiniyer/agent-factory/internal/proctree"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/internal/shellquote"
@@ -52,6 +52,14 @@ import (
 // command as the wrapper's last word — which is also what makes it runnable
 // here: tmux executes the string through the default shell, so the pane runs
 // `sh -c <command>` with the marker present in its environment.
+//
+// The session is created with `-e AF_SESSION=<name>` plus the AF_SESSION_GEN
+// and AF_HOME this af home's launch stamps — mirroring production's
+// sessionEnvFlags: an af-launched pane root carries that full marker set,
+// and deadPaneProcesses' not-reaped arm relies on it to prove a live pid
+// behind an unreaped dead row is still THIS launch's own pane root (#8007).
+// startHeldPaneWithoutMarker is the variant without it, for the rows that
+// arm cannot prove.
 func afPaneLaunch(command string) string {
 	return "env " + sessionenv.ExecMarker + "=1 sh -c " + shellquote.Quote(command)
 }
@@ -78,6 +86,19 @@ func startHeldPaneWithHookLag(t *testing.T, name, command string) string {
 // the pane's recorded program — the wrapped command afPaneLaunch leaves as
 // pane_start_command's last word — for the TmuxSession that probes it.
 func startHeldPaneWithHook(t *testing.T, name, command string, hookOverride []string) string {
+	return startHeldPaneMarked(t, name, command, hookOverride, true)
+}
+
+// startHeldPaneWithoutMarker is startHeldPane whose session is created
+// WITHOUT `-e AF_SESSION`: the shape a pre-marker session, a tmux <3.2 launch
+// that could not stamp the env, or a root that exec'd under env -i produces —
+// the pane root carries no ownership marker for deadPaneProcesses' not-reaped
+// arm to read.
+func startHeldPaneWithoutMarker(t *testing.T, name, command string) string {
+	return startHeldPaneMarked(t, name, command, nil, false)
+}
+
+func startHeldPaneMarked(t *testing.T, name, command string, hookOverride []string, mark bool) string {
 	t.Helper()
 	dir := t.TempDir()
 	release := filepath.Join(dir, "release")
@@ -90,8 +111,20 @@ func startHeldPaneWithHook(t *testing.T, name, command string, hookOverride []st
 	// running (DeadPaneWithARunningRootStopsTheRoot) would leave the pane
 	// undead forever.
 	program := "exec sh " + shellquote.Quote(script)
-	require.NoError(t, exec.Command("tmux", "new-session", "-d", "-s", name, afPaneLaunch(program),
-		";", "set-option", "-w", "-t", ExactTarget(name), "remain-on-exit", "on").Run())
+	args := []string{"new-session", "-d", "-s", name}
+	if mark {
+		// The marker set a real af launch stamps (sessionEnvFlags): the
+		// name, this launch's generation and this af home — the not-reaped
+		// arm's proof needs all three to accept a live pid as this launch's
+		// own pane root.
+		args = append(args,
+			"-e", EnvMarkerSession+"="+name,
+			"-e", EnvMarkerGeneration+"=af-test-gen",
+			"-e", EnvMarkerHome+"="+fixtureAFHome(t))
+	}
+	args = append(args, afPaneLaunch(program),
+		";", "set-option", "-w", "-t", ExactTarget(name), "remain-on-exit", "on")
+	require.NoError(t, exec.Command("tmux", args...).Run())
 	require.NoError(t, exec.Command("tmux", panePidStampArgs(ExactTarget(name))...).Run())
 	if hookOverride != nil {
 		require.NoError(t, exec.Command("tmux", append([]string{
@@ -105,6 +138,17 @@ func startHeldPaneWithHook(t *testing.T, name, command string, hookOverride []st
 		return err == nil && strings.TrimSpace(string(out)) == "1"
 	}, 5*time.Second, 20*time.Millisecond, "the pane never died")
 	return program
+}
+
+// fixtureAFHome is the AF_HOME a marked fixture's session env stamps: this
+// test run's own af home, so the marker classifies homeSame against the
+// home afHomeDir resolves here — the same value sessionEnvFlags stamps on
+// a real launch.
+func fixtureAFHome(t *testing.T) string {
+	t.Helper()
+	home, err := afHomeDir()
+	require.NoError(t, err)
+	return home
 }
 
 // probeHeldExit probes a held dead pane once and requires its exit status. One
@@ -142,6 +186,324 @@ func requireSessionGone(t *testing.T, name string) {
 	t.Helper()
 	require.Error(t, exec.Command("tmux", "has-session", "-t", ExactTarget(name)).Run(),
 		"the held dead pane's session must be gone after teardown")
+}
+
+// #3699 via #7435 R6/R9/R14 — the re-hosted shape, end to end: a process
+// that setsid'd out of the pane leads its own kernel session while
+// carrying the pane's exact markers. Once the session vanishes no kernel
+// membership tier can place it — not the recorded root's SID, not a
+// recorded pair, not capture inside a tree that no longer exists — and
+// before tier 2 every trusting close refused it as unproven, which is
+// what wedged root-reap forever. The generation-identity admission
+// converges it: exact markers, an in-cohort generation, a start no
+// earlier than the recorded pane root, a positively clean ancestry — and
+// an executable identity the allowlist accepts: the session's own AGENT
+// program or its marked subtree, each admitted by its own identity
+// (#7435 R14/R15).
+//
+// The same close holds the boundary's other half: a pane on a SECOND tmux
+// server stamped with the vanished session's exact markers — the #6846
+// global-env copy — carries our name but holds no kernel proof, so the
+// boundary refuses it: REPORTED, never silently left, and never signalled
+// (#7435, Codex 4597265500). The refusal blocks the worktree cleanup while
+// the member cohort still converges.
+func TestCloseAndWaitForPaneExit_VanishedRehostedAgentConverges(t *testing.T) {
+	testguard.IsolateTmux(t)
+	shrinkReapWaits(t)
+	name := fmt.Sprintf("af_test_rehost_%d", time.Now().UnixNano())
+	home := t.TempDir()
+	t.Setenv("AGENT_FACTORY_HOME", home)
+	gen := "gen-rehost"
+
+	// The re-hosted member: the full two-level `claude daemon run ->
+	// bg-pty-host -> claude` shape — a marked host shim (this test binary
+	// exec'd through a `claude`-named symlink, so its own argv[0] answers
+	// "claude" the way the real re-exec'd host does) re-hosting a marked
+	// `claude`-named window. BOTH are admitted by their own executable
+	// identity — the host never by its child's (#7435 R14). The session's
+	// program is the same `claude`-spelled binary so AgentForCommand
+	// resolves the agent identity and tier 2 runs at all (#7435 R15).
+	agentSpec := agentSleeperSpec(t)
+	host, rehosted := spawnMarkedSessionWithRehostedChild(t, name, home, gen, agentSpec[0], agentSpec[1:]...)
+
+	// Record the pane root while tmux can still answer for it — the stamp
+	// Start plants in production. Without it the trusting sweep has no anchor
+	// and tier 2 cannot run.
+	s := NewTmuxSessionFromSanitizedName(name, agentSpec[0])
+	root, err := s.PaneRootProcess()
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, rehosted.StartID, root.StartID,
+		"the re-hosted process must postdate the recorded root for tier 2 to admit it")
+
+	// The unrelated server: the vanished session's exact markers copied onto
+	// a pane of a DIFFERENT server — #6846's global-env leak shape. A tmux
+	// server sits in its ancestry, so the vanished sweep must exclude it as
+	// positively foreign.
+	sock2 := testguard.SocketPath(t, "rehostforeign.sock")
+	out, err := exec.Command("tmux", "-S", sock2, "new-session", "-d", "-s", "foreign",
+		"-e", EnvMarkerSession+"="+name,
+		"-e", EnvMarkerHome+"="+home,
+		"-e", EnvMarkerGeneration+"="+gen,
+		"sleep", "300").CombinedOutput()
+	require.NoError(t, err, "start the foreign marked session: %s", out)
+	t.Cleanup(func() { _ = exec.Command("tmux", "-S", sock2, "kill-server").Run() })
+	var foreignPane int
+	require.Eventually(t, func() bool {
+		lout, err := exec.Command("tmux", "-S", sock2, "list-panes", "-t", "foreign", "-F", "#{pane_pid}").Output()
+		if err != nil {
+			return false
+		}
+		foreignPane, err = strconv.Atoi(strings.TrimSpace(string(lout)))
+		return err == nil && foreignPane > 0
+	}, 5*time.Second, 20*time.Millisecond, "the foreign pane never reported its pid")
+	foreign := processIdentity(t, foreignPane)
+
+	// The session vanishes externally — the #3699 shape: tmux forgot the
+	// ancestry before af ever closed, so the close below is the trusting
+	// vanished-session sweep, not a captured-tree reap.
+	vanishSessionWithObservableEscapee(t, name, host)
+
+	state, blind, err := s.CloseAndWaitForPaneExitTrustingOwnGeneration()
+	require.True(t, blind, "a session gone before the close ran is the vanished-sweep path")
+	require.Error(t, err,
+		"the excluded foreign pane is REPORTED — an excluded marked carrier is never a silent keep")
+	require.Equal(t, PaneStateUnknown, state,
+		"an unplaceable marked survivor blocks the close from proving the cohort dead")
+	require.Contains(t, err.Error(), "pid "+strconv.Itoa(foreign.PID)+" ",
+		"the refusal names the foreign pane's pid for the operator")
+
+	require.Eventually(t, func() bool {
+		return !proctree.AliveSame(host) && !proctree.AliveSame(rehosted)
+	}, 10*time.Second, 50*time.Millisecond,
+		"the re-hosted pair (host %d, program %d) must be reaped — tier 2 admits the program plus its marked host",
+		host.PID, rehosted.PID)
+
+	// The foreign pane on its own server must be untouched: still alive, its
+	// server still answering — refused and reported, never signalled.
+	require.True(t, proctree.AliveSame(foreign),
+		"the marked process behind a foreign tmux server was signalled — the boundary exclusion failed")
+	require.NoError(t, exec.Command("tmux", "-S", sock2, "has-session", "-t", "foreign").Run(),
+		"the unrelated tmux server must still own its session")
+}
+
+// #7435 R14, on an isolated server — a host is admitted by its OWN
+// executable identity, never by its child's. The same trusting close that
+// converges the #3699 re-host faces a marked multiplexer pair where one
+// window IS the session's program — the `screen` hosting `claude` plus
+// `vim` shape. The program-named window admits by its own identity and
+// dies; its host does NOT inherit the admission — the one-hop rule that
+// let the screen in is gone — so the host, the other window, and a lone
+// marked helper are all refused, named in the error, and left alive. A
+// refused process's host is never signalled through it.
+func TestCloseAndWaitForPaneExit_VanishedTier2RefusesAHostByItsChildsIdentity(t *testing.T) {
+	testguard.IsolateTmux(t)
+	shrinkReapWaits(t)
+	name := fmt.Sprintf("af_test_tier2host_%d", time.Now().UnixNano())
+	home := t.TempDir()
+	t.Setenv("AGENT_FACTORY_HOME", home)
+	gen := "gen-tier2host"
+
+	agentSpec := agentSleeperSpec(t)
+	host, rehosted := spawnMarkedSessionWithRehostedChild(t, name, home, gen, agentSpec[0], agentSpec[1:]...)
+	s := NewTmuxSessionFromSanitizedName(name, agentSpec[0])
+	_, err := s.PaneRootProcess()
+	require.NoError(t, err)
+
+	// The screen shape: ONE marked `sh` host carrying two windows — a
+	// `claude`-named one that IS the session's program identity and a
+	// `tail` vim. The claude window admits by its own identity; the host
+	// does not inherit the admission, and the vim window is refused by its
+	// own — exactly what the old one-hop rule got wrong.
+	screenHost, screenWins := spawnMarkedHostWithWindows(t, name, home, gen,
+		agentSleeperSpec(t),
+		[]string{"tail", "-f", "/dev/null"})
+	claudeWin, vimWin := screenWins[0], screenWins[1]
+	// A lone marked orphan that is not the program — the escaped-helper
+	// shape: refused, reported, alive.
+	helper := spawnMarkedProgram(t, name, home, gen, "tail", "-f", "/dev/null")
+
+	vanishSessionWithObservableEscapee(t, name, host)
+
+	state, blind, err := s.CloseAndWaitForPaneExitTrustingOwnGeneration()
+	require.True(t, blind, "a session gone before the close ran is the vanished-sweep path")
+	require.Error(t, err,
+		"the refused cohort must be REPORTED — an error, never a silent keep and never a signal")
+	require.Equal(t, PaneStateUnknown, state,
+		"refused survivors mean the teardown cannot prove the cohort dead — "+
+			"the close must not claim Known while look-alikes still run")
+	for _, p := range []proctree.Process{screenHost, vimWin, helper} {
+		require.Contains(t, err.Error(), "pid "+strconv.Itoa(p.PID)+" ",
+			"the refusal names pid %d for the operator", p.PID)
+	}
+
+	// The session's own re-host pair and the screen's program window die by
+	// their own identities; every refused process — including the program
+	// window's own host — is still alive.
+	require.Eventually(t, func() bool {
+		return !proctree.AliveSame(host) && !proctree.AliveSame(rehosted) &&
+			!proctree.AliveSame(claudeWin)
+	}, 10*time.Second, 50*time.Millisecond,
+		"the agent identity is reaped — the re-host pair and the program-named window")
+	for _, p := range []proctree.Process{screenHost, vimWin, helper} {
+		require.True(t, proctree.AliveSame(p),
+			"pid %d (%s) is not the session's program — refused means never signalled", p.PID, p.Comm)
+	}
+}
+
+// #7435 R15, on an isolated server — tier 2 runs only for an AGENT tab's
+// identity. A shell or process tab's program is a general-purpose runtime
+// (sh, bash, python, node), so the SAME marked cohort that would converge
+// under an agent tab is refused wholesale: a multiplexer pair, a lone
+// helper, and — the property's sharp edge — a `claude`-named carrier that
+// an agent session WOULD admit. The identity that opens tier 2 is the
+// session's own agent, not a name a process happens to answer to.
+func TestCloseAndWaitForPaneExit_VanishedTier2RunsOnlyForAgentTabs(t *testing.T) {
+	testguard.IsolateTmux(t)
+	shrinkReapWaits(t)
+	name := fmt.Sprintf("af_test_tier2shell_%d", time.Now().UnixNano())
+	home := t.TempDir()
+	t.Setenv("AGENT_FACTORY_HOME", home)
+	gen := "gen-tier2shell"
+
+	// A shell tab: the recorded program is a general-purpose runtime, so
+	// agentProgramExe resolves "" and tier 2 never runs — kernel evidence
+	// only.
+	escapee := spawnMarkedSessionWithEscapee(t, name, home, gen)
+	s := NewTmuxSessionFromSanitizedName(name, "bash pane.sh")
+	_, err := s.PaneRootProcess()
+	require.NoError(t, err)
+
+	screenHost, screenWin := spawnMarkedHostPair(t, name, home, gen, "tail", "-f", "/dev/null")
+	// The sharp edge: a `claude`-named carrier an AGENT session would admit
+	// by identity — under a shell tab it is refused like everything else.
+	impostorSpec := agentSleeperSpec(t)
+	impostor := spawnMarkedProgram(t, name, home, gen, impostorSpec[0], impostorSpec[1:]...)
+	// And a carrier named for the tab's OWN runtime: under a gate that
+	// resolves ANY program to an identity this would admit — the guard's
+	// kill side. Under agent-identity-only it is refused too.
+	shellImpostorSpec := namedSleeperSpec(t, "bash")
+	shellImpostor := spawnMarkedProgram(t, name, home, gen, shellImpostorSpec[0], shellImpostorSpec[1:]...)
+
+	vanishSessionWithObservableEscapee(t, name, escapee)
+
+	state, blind, err := s.CloseAndWaitForPaneExitTrustingOwnGeneration()
+	require.True(t, blind, "a session gone before the close ran is the vanished-sweep path")
+	require.Error(t, err,
+		"a shell tab's whole marked cohort is refused — tier 2 never opens")
+	require.Equal(t, PaneStateUnknown, state)
+	for _, p := range []proctree.Process{escapee, screenHost, screenWin, impostor, shellImpostor} {
+		require.Contains(t, err.Error(), "pid "+strconv.Itoa(p.PID)+" ",
+			"the refusal names pid %d for the operator", p.PID)
+		require.True(t, proctree.AliveSame(p),
+			"pid %d (%s) is refused — a shell tab's carrier is never signalled", p.PID, p.Comm)
+	}
+}
+
+// #7435 (Codex 4597265500), on an isolated server — proof is consulted
+// BEFORE the ancestry exclusions. A SIGHUP-ignoring pane root whose session
+// vanished under a still-live server is still that server's child, so its
+// ancestry meets a tmux process — and the tmux-boundary rule, consulted
+// ahead of kernel proof, classified this session's own recorded root as a
+// foreign pane and left it alive and unreported, where master's sweep
+// reaped it. With proof first the recorded (pid, StartID) pair and the pane
+// SID it still leads admit it, and the trusting close converges the session
+// exactly like the ordinary vanished sweep.
+func TestCloseAndWaitForPaneExit_VanishedSighupRootBehindLiveServerConverges(t *testing.T) {
+	testguard.IsolateTmux(t)
+	shrinkReapWaits(t)
+	name := fmt.Sprintf("af_test_sighup_%d", time.Now().UnixNano())
+	home := t.TempDir()
+	t.Setenv("AGENT_FACTORY_HOME", home)
+	gen := "gen-sighup"
+
+	root := spawnSighupIgnoringPaneRoot(t, name, home, gen)
+	// The server must outlive the session it is asked to give up — the
+	// "shared server lives on" half of the shape.
+	testguard.KeepTmuxServerOnEmpty(t)
+
+	s := NewTmuxSessionFromSanitizedName(name, "sleep 300")
+	_, err := s.PaneRootProcess()
+	require.NoError(t, err, "the recorded root anchor is stamped while tmux can still answer")
+
+	vanishSessionWithSurvivingRoot(t, name, root)
+
+	state, blind, err := s.CloseAndWaitForPaneExitTrustingOwnGeneration()
+	require.NoError(t, err,
+		"a proven member behind the live server is still a member — the close must converge it")
+	require.True(t, blind, "a session gone before the close ran is the vanished-sweep path")
+	require.Equal(t, PaneStateKnown, state)
+
+	require.Eventually(t, func() bool {
+		return !proctree.AliveSame(root)
+	}, 10*time.Second, 50*time.Millisecond,
+		"the SIGHUP-ignoring root must be reaped — proof beats the tmux boundary")
+}
+
+// The boundary's other half on the same fixture (#7435, Codex 4597265500):
+// a pane of a DIFFERENT tmux session on the SAME still-live server, stamped
+// with the vanished session's exact markers — the #6846 global-env copy one
+// hop over. It carries our session's name but holds no kernel proof, so the
+// sweep leaves it ALIVE and REPORTED — an excluded carrier is never
+// silently left and never signalled — while the proven root converges.
+func TestCloseAndWaitForPaneExit_VanishedSiblingPaneUnderSharedServerLeftAlive(t *testing.T) {
+	testguard.IsolateTmux(t)
+	shrinkReapWaits(t)
+	name := fmt.Sprintf("af_test_sighupsib_%d", time.Now().UnixNano())
+	home := t.TempDir()
+	t.Setenv("AGENT_FACTORY_HOME", home)
+	gen := "gen-sighupsib"
+	sibling := "af_sighup_sibling"
+
+	root := spawnSighupIgnoringPaneRoot(t, name, home, gen)
+	// The sibling session doubles as the server's reason to stay alive
+	// after the victim is killed — no exit-empty pin needed.
+	out, err := exec.Command("tmux", "new-session", "-d", "-s", sibling,
+		"-e", EnvMarkerSession+"="+name,
+		"-e", EnvMarkerHome+"="+home,
+		"-e", EnvMarkerGeneration+"="+gen,
+		"sleep", "300").CombinedOutput()
+	require.NoError(t, err, "start the marked sibling session: %s", out)
+	var siblingPane int
+	require.Eventually(t, func() bool {
+		lout, lerr := exec.Command("tmux", "list-panes", "-t", ExactTarget(sibling),
+			"-F", "#{pane_pid}").Output()
+		if lerr != nil {
+			return false
+		}
+		siblingPane, lerr = strconv.Atoi(strings.TrimSpace(string(lout)))
+		return lerr == nil && siblingPane > 0
+	}, 5*time.Second, 20*time.Millisecond, "the sibling pane never reported its pid")
+	foreign := processIdentity(t, siblingPane)
+	t.Cleanup(func() {
+		_ = exec.Command("tmux", "kill-session", "-t", ExactTarget(sibling)).Run()
+		_ = proctree.Signal(foreign, syscall.SIGKILL)
+	})
+
+	s := NewTmuxSessionFromSanitizedName(name, "sleep 300")
+	_, err = s.PaneRootProcess()
+	require.NoError(t, err)
+
+	vanishSessionWithSurvivingRoot(t, name, root)
+
+	state, blind, err := s.CloseAndWaitForPaneExitTrustingOwnGeneration()
+	require.True(t, blind, "a session gone before the close ran is the vanished-sweep path")
+	require.Error(t, err,
+		"the excluded sibling is REPORTED — an excluded marked carrier is never a silent keep")
+	require.Equal(t, PaneStateUnknown, state)
+	require.Contains(t, err.Error(), "pid "+strconv.Itoa(foreign.PID)+" ",
+		"the refusal names the sibling's pid for the operator")
+
+	// The proven root still converges — proof is consulted before the
+	// boundary — while the unproven sibling pane is left alive and its own
+	// tmux session untouched.
+	require.Eventually(t, func() bool {
+		return !proctree.AliveSame(root)
+	}, 10*time.Second, 50*time.Millisecond,
+		"the recorded root is reaped by proof even behind the boundary")
+	require.True(t, proctree.AliveSame(foreign),
+		"the marked sibling under the same server was signalled — an unproven carrier is never ours to kill")
+	require.NoError(t, exec.Command("tmux", "has-session", "-t", ExactTarget(sibling)).Run(),
+		"the sibling tmux session must be untouched")
 }
 
 func TestCloseAndWaitForPaneExit_TearsDownAHeldDeadPane(t *testing.T) {
@@ -269,6 +631,76 @@ func TestCloseAndWaitForPaneExit_DeadPaneWithARunningRootStopsTheRoot(t *testing
 	require.False(t, proctree.AliveSame(root), "the running root of a dead pane survived the teardown")
 }
 
+// The markerless variant of the fixture above (#7988): a dead pane whose
+// uncollected root is still running but carries no AF_SESSION marker — the
+// shape a pre-marker session, a tmux <3.2 launch, or a root that exec'd
+// under env -i produces. What the teardown owes it depends on which kind of
+// row the answering server produces, and this test asserts whichever kind
+// the real tmux in front of it answers:
+//
+//   - tmux ≥3.3 reports the death fields, so an unreaped row PROVES tmux
+//     still holds the pid as this pane's child: reuse is impossible and the
+//     markerless root is accepted and reaped exactly like the marked one —
+//     no needless refusal.
+//   - tmux <3.3 cannot prove that, so the markerless root is ambiguous: the
+//     teardown refuses, kill-session does NOT run — the row and the session
+//     are the evidence every retry re-decides — and the root is left
+//     untouched and alive.
+//
+// Linux only, same as the marked variant.
+func TestCloseAndWaitForPaneExit_DeadPaneWithAMarkerlessRunningRootOutlivesTheAttempt(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skipf("a pane is held dead with its root running only on Linux ptys, not on %s", runtime.GOOS)
+	}
+	testguard.IsolateTmux(t)
+	shrinkReapWaits(t)
+	name := fmt.Sprintf("af_test_dead_pane_unmarked_%d", time.Now().UnixNano())
+	program := startHeldPaneWithoutMarker(t, name,
+		`sh -c 'trap "" HUP; exec </dev/null >/dev/null 2>&1; exec sleep 300'`)
+
+	out, err := exec.Command("tmux", "display-message", "-p", "-t", ExactTarget(name),
+		"#{pane_pid}|#{pane_dead_status}#{pane_dead_signal}#{pane_dead_time}|#{version}").Output()
+	require.NoError(t, err)
+	fields := strings.Split(strings.TrimSpace(string(out)), "|")
+	require.Len(t, fields, 3)
+	require.Empty(t, fields[1], "the fixture must hold a dead pane whose root tmux has not reaped")
+	rootPID, err := strconv.Atoi(fields[0])
+	require.NoError(t, err)
+	root := processIdentity(t, rootPID)
+	t.Cleanup(func() { _ = syscall.Kill(rootPID, syscall.SIGKILL) })
+
+	// The fixture must be genuinely markerless — a pane launched without -e
+	// AF_SESSION on a fresh server — or it proves nothing about the arm.
+	_, markerStatus := proctree.LookupEnv(rootPID, EnvMarkerSession)
+	require.NotEqual(t, proctree.EnvFound, markerStatus,
+		"the root must not carry an AF_SESSION marker — the variant exercises the unmarked row")
+
+	s := NewTmuxSessionFromSanitizedName(name, program)
+	if tmuxVersionAtLeast(strings.TrimSpace(fields[2]), 3, 3) {
+		// The row proves tmux still holds the pid: accept and reap it.
+		state, err := s.CloseAndWaitForPaneExit()
+		require.NoError(t, err,
+			"a tmux ≥3.3 unreaped row proves tmux still holds the markerless pid — refusing would be needless")
+		require.Equal(t, PaneStateKnown, state)
+		requireSessionGone(t, name)
+		require.False(t, proctree.AliveSame(root),
+			"the markerless running root of a tmux-held dead pane must be reaped with the session")
+		return
+	}
+	// The row cannot prove tmux still holds the pid: refuse, and let the
+	// ambiguity outlive the attempt — kill-session must not have run, so
+	// the session and the row survive for every retry to re-decide.
+	state, err := s.CloseAndWaitForPaneExit()
+	require.Error(t, err,
+		"a markerless live pid behind an unprovable unreaped row must refuse the teardown")
+	require.ErrorIs(t, err, errDeadPaneOwnershipAmbiguous)
+	require.Equal(t, PaneStateUnknown, state)
+	require.NoError(t, exec.Command("tmux", "has-session", "-t", ExactTarget(name)).Run(),
+		"kill-session must not have run — the session outlives the attempt so the retry re-decides the row")
+	require.True(t, proctree.AliveSame(root),
+		"the ambiguous markerless root must not be signalled")
+}
+
 // tmux marks a pane dead when its pty hits EOF, and the kernel closes a dying
 // process's descriptors before the process becomes a zombie. A root that closes
 // its terminal and exits a moment later is therefore, for that moment, a dead
@@ -337,159 +769,6 @@ func TestProbePaneExit_AStatusRecordedBetweenTheReadAndTheLivenessCheckIsNotLost
 	status, _ := probeHeldExit(t, NewTmuxSessionFromSanitizedName(name, program), name)
 	require.Equal(t, 7, status)
 	require.True(t, raced.Load(), "the fixture never reached the liveness check")
-}
-
-// shimStartCommand is what #{pane_start_command} answers for a pane af
-// launched through its exec shim: the sessionenv marker and the recorded
-// command as the wrapper's last word are what paneLaunchIsRecorded reads as
-// launch provenance — the fixture sessions run program "true", so that is the
-// command the string must end with — and as stampCmd it is what the stamp's
-// command pin (@af_pane_cmd) byte-matches against.
-const shimStartCommand = "/usr/bin/af " + sessionenv.ExecMarker + " sh 0 true"
-
-// paneState is the part of a dead pane's row the stamp's freshness is judged
-// against: the deaths counter the pane-died hook maintains, the pane's
-// reported pty name, the command the stamp pinned (@af_pane_cmd), and the
-// start command tmux records now. stampCmd == startCmd is what a commandless
-// respawn — which re-ran the shim — reports.
-type paneState struct {
-	deaths, tty, stampCmd, startCmd string
-}
-
-// freshPane is the state a shim-stamped pane reports after its first death:
-// its own exit is the counter's first increment, so the stamp's deaths field
-// is exactly one behind.
-func freshPane() paneState {
-	return paneState{deaths: "1", tty: "/dev/pts/0", stampCmd: shimStartCommand, startCmd: shimStartCommand}
-}
-
-func (s paneState) cmdMatch() string {
-	if s.stampCmd == s.startCmd {
-		return "1"
-	}
-	return "0"
-}
-
-// heldPaneExec answers every pane query as tmux would for one held dead pane:
-// it expands whatever format was asked for, so the fixture tracks the query
-// instead of a canned shape. Every command is accepted, including kill-session.
-func heldPaneExec(t *testing.T, pid int, status, signal, deadTime string, killed *bool) cmd_test.MockCmdExec {
-	return deadPaneExec(t, strconv.Itoa(pid), strconv.Itoa(pid)+":0:/dev/pts/0", freshPane(), status, signal, deadTime, killed)
-}
-
-// deadPaneExpand builds the row expander deadPaneExec answers with.
-func deadPaneExpand(panePID, stamp string, state paneState, status, signal, deadTime string) *strings.Replacer {
-	return strings.NewReplacer(
-		"#{pane_pid}", panePID,
-		"#{pane_dead}", "1",
-		"#{pane_dead_status}", status,
-		"#{pane_dead_signal}", signal,
-		"#{pane_dead_time}", deadTime,
-		"#{"+PanePidMarker+"}", stamp,
-		"#{"+paneDeathsMarker+"}", state.deaths,
-		"#{pane_tty}", state.tty,
-		paneCommandMatchField, state.cmdMatch(),
-		// After paneCommandMatchField so the == token is consumed whole: the
-		// raw start command is the probe's last field.
-		"#{pane_start_command}", state.startCmd,
-	)
-}
-
-// deadPaneExec is heldPaneExec with independent control over the pid fields
-// and the pane's incarnation state: panePID is what #{pane_pid} expands to —
-// "" models tmux ≥3.8's held dead pane (#5319) — stamp is what the pane's
-// @af_pane_pid bundle answers ("" for a pane that was never recorded), and
-// state carries the freshness inputs: the deaths counter, the reported pty
-// name, and the stamped/recorded commands the server-side equality reads.
-func deadPaneExec(t *testing.T, panePID, stamp string, state paneState, status, signal, deadTime string, killed *bool) cmd_test.MockCmdExec {
-	expand := deadPaneExpand(panePID, stamp, state, status, signal, deadTime)
-	return cmd_test.MockCmdExec{
-		RunFunc: func(c *exec.Cmd) error {
-			if strings.Contains(c.String(), "kill-session") && killed != nil {
-				*killed = true
-			}
-			return nil
-		},
-		OutputFunc: func(c *exec.Cmd) ([]byte, error) {
-			s := c.String()
-			if strings.Contains(s, "list-panes") || strings.Contains(s, "display-message") {
-				return []byte(expand.Replace(c.Args[len(c.Args)-1]) + "\n"), nil
-			}
-			return nil, nil
-		},
-	}
-}
-
-// laggingDeathsExec is deadPaneExec whose deaths counter stays empty for the
-// first 150ms of row reads — pane_dead already visible while the queued
-// pane-died hook has not incremented @af_pane_deaths yet (#5335) — then
-// counts the death. The lag is wall-clock, not read-counted: the race is a
-// server-queue delay, and both the panePID read AND the later list-panes
-// capture have to see it for the window to matter.
-func laggingDeathsExec(t *testing.T, panePID, stamp string, state paneState, status, signal, deadTime string, killed *bool) cmd_test.MockCmdExec {
-	lagging := state
-	lagging.deaths = ""
-	lagExpand := deadPaneExpand(panePID, stamp, lagging, status, signal, deadTime)
-	liveExpand := deadPaneExpand(panePID, stamp, state, status, signal, deadTime)
-	var lagUntil time.Time
-	return cmd_test.MockCmdExec{
-		RunFunc: func(c *exec.Cmd) error {
-			if strings.Contains(c.String(), "kill-session") && killed != nil {
-				*killed = true
-			}
-			return nil
-		},
-		OutputFunc: func(c *exec.Cmd) ([]byte, error) {
-			s := c.String()
-			if strings.Contains(s, "list-panes") || strings.Contains(s, "display-message") {
-				if lagUntil.IsZero() {
-					lagUntil = time.Now().Add(150 * time.Millisecond)
-				}
-				expand := liveExpand
-				if time.Now().Before(lagUntil) {
-					expand = lagExpand
-				}
-				return []byte(expand.Replace(c.Args[len(c.Args)-1]) + "\n"), nil
-			}
-			return nil, nil
-		},
-	}
-}
-
-// uncollectedDeathsExec models the Ubuntu utempter failure mode the deaths
-// wait must survive: tmux marks pane_dead but never collects the root's exit
-// status — SIGCHLD lost in utempter's SIG_DFL window (#4682) — and pane-died,
-// which fires on collection rather than on pane_dead, never increments the
-// counter. The first run-shell nudge delivers the SIGCHLD that collects the
-// root; the status bundle and the deaths counter then land together.
-func uncollectedDeathsExec(t *testing.T, panePID, stamp string, state paneState, status, signal, deadTime string, killed *bool) cmd_test.MockCmdExec {
-	before := deadPaneExpand(panePID, stamp,
-		paneState{deaths: "", tty: state.tty, stampCmd: state.stampCmd, startCmd: state.startCmd}, "", "", "")
-	after := deadPaneExpand(panePID, stamp, state, status, signal, deadTime)
-	var collected bool
-	return cmd_test.MockCmdExec{
-		RunFunc: func(c *exec.Cmd) error {
-			s := c.String()
-			if strings.Contains(s, "kill-session") && killed != nil {
-				*killed = true
-			}
-			if strings.Contains(s, "run-shell") {
-				collected = true
-			}
-			return nil
-		},
-		OutputFunc: func(c *exec.Cmd) ([]byte, error) {
-			s := c.String()
-			if strings.Contains(s, "list-panes") || strings.Contains(s, "display-message") {
-				expand := before
-				if collected {
-					expand = after
-				}
-				return []byte(expand.Replace(c.Args[len(c.Args)-1]) + "\n"), nil
-			}
-			return nil, nil
-		},
-	}
 }
 
 // The #4682 shape through the #5335 wait: pane_dead is up, the status bundle
@@ -771,6 +1050,16 @@ func TestParsePaneRowStampedPid(t *testing.T) {
 		{"|1|71726000000|", 0, true, true, "af sessions kill"},
 		{"|0||", 0, false, false, "invalid pane pid"},
 		{"abc|1|71726000000|", 0, true, true, "invalid pane pid"},
+		// A LIVE row (pane_dead=0) with an empty pane_pid must fail closed for
+		// every stamp verdict: the stamp is a fallback authority for held DEAD
+		// panes only (tmux ≥3.8 empties pane_pid once the root exits), never for
+		// a live one. Before this gate, a fresh stamp adopted its pid as the
+		// session's live pane root, bypassing every dead-pane ownership proof.
+		{"|0|71726000000|5:0:/dev/pts/0|1|/dev/pts/0|1", 0, false, false, "invalid pane pid"},              // fresh stamp — the harmful shape
+		{"|0|71726000000|5:0:/dev/pts/0|1|/dev/pts/0|1|42|$1|3.8|g7", 0, false, false, "invalid pane pid"}, // the full harmful row with server/generation
+		{"|0|71726000000|5:0:/dev/pts/0|0|/dev/pts/0|1", 0, false, false, "invalid pane pid"},              // pending stamp
+		{"|0|71726000000|5:0:/dev/pts/0|2|/dev/pts/0|1", 0, false, false, "invalid pane pid"},              // stale stamp
+		{"|1|71726000000|5:0:/dev/pts/0|1|/dev/pts/0|1|42|$1|3.8|g7", 5, true, true, ""},                   // the dead counterpart with full fields still parses
 	} {
 		row, err := parsePaneRow(tc.field)
 		if tc.wantErr != "" {
@@ -817,7 +1106,9 @@ func TestStartHeldPaneStampsItsRootPid(t *testing.T) {
 		}
 		lastErr = nil
 		fields = strings.Split(strings.TrimSpace(string(out)), "|")
-		if len(fields) != 7 {
+		// paneRowFormat appends fields (the server identity rides the tail,
+		// #7469): read the stable prefix positions, not the count.
+		if len(fields) < 7 {
 			return false
 		}
 		// pane-died fires when the server collects the exit status, not on
@@ -847,6 +1138,234 @@ func TestStartHeldPaneStampsItsRootPid(t *testing.T) {
 		require.Equal(t, fields[0], stampParts[0],
 			"where tmux still reports pane_pid, the stamp must record the same pid")
 	}
+}
+
+// Codex 4597265491 — every successful fresh spawn records its OWN pane
+// root's evidence. A respawn of an existing TmuxSession (restored shell
+// tabs) reaches Start with the previous launch's paneRootEvidence already
+// populated; the nil-gate skipped the restamp, so the recorded anchor
+// stayed a different pane incarnation's pair forever and tier 2's
+// no-earlier-than bound anchored on the wrong root. Seeding a stale pair
+// and spawning once exercises the same gate: the stamp must name the pane
+// tmux just answered for.
+func TestStartRestampsPaneRootEvidenceOnEverySpawn(t *testing.T) {
+	testguard.IsolateTmux(t)
+	session := NewTmuxSession("af-restamp-anchor", "sleep 300")
+	session.SeedPaneRootEvidence(424242, 1)
+
+	require.NoError(t, session.Start(t.TempDir()))
+	t.Cleanup(func() { _, _ = session.Close() })
+
+	pid, startID, ok := session.PaneRootEvidence()
+	require.True(t, ok, "a successful spawn must leave pane-root evidence")
+	require.NotEqual(t, 424242, pid,
+		"the previous launch's anchor must be replaced by THIS spawn's root")
+	require.NotEqual(t, uint64(1), startID,
+		"the previous launch's pair is replaced, not kept")
+	matches, err := session.PaneRootProcessMatches(pid, startID)
+	require.NoError(t, err)
+	require.True(t, matches,
+		"the restamped pair must name a pane tmux still answers for")
+}
+
+// The pane-root anchor rules share ONE table — paneRootEvidenceAfter — and
+// ONE writer that applies it (#7484 item 3): an answered mismatch retires
+// the seeded pair only (R11), an unanswered query keeps whatever stands
+// (R17), a root that exited before capture keeps the previous anchor (Codex
+// 4596311717), a fresh spawn records its own root (Codex 4597265491), and a
+// persisted restore seed fills only an empty cell. Exercised as a pure
+// function so every rule and the races between them are decided without a
+// tmux server — the two keeps are DISTINCT inputs even though they produce
+// the same verdict, because the answer a site reports is its own evidence.
+func TestPaneRootEvidenceTableIsTheOnlyRule(t *testing.T) {
+	old := &proctree.Process{PID: 4242, StartID: 99}
+	newer := &proctree.Process{PID: 7777, StartID: 55}
+	for _, tc := range []struct {
+		name   string
+		cur    *proctree.Process
+		answer paneRootAnswer
+		want   *proctree.Process
+		// wantVerdict names the rule the row must fire — the observable
+		// that keeps the two keep inputs DISTINCT rows: a mutation that
+		// drops one keep kind from the answer's fields returns
+		// verdictKept here instead of the kind the row asserts (#7491
+		// item 4).
+		wantVerdict paneRootVerdict
+	}{
+		{"answered mismatch retires the claim's seeded pair (R11)", old,
+			paneRootAnswer{disproven: *old}, nil, paneRootVerdictRetired},
+		{"answered mismatch leaves a different claim's pair standing", newer,
+			paneRootAnswer{disproven: *old}, newer, paneRootVerdictKept},
+		{"unanswered query keeps the anchor (R17)", old,
+			paneRootAnswer{keep: paneRootKeepUnanswered}, old, paneRootVerdictKeptUnanswered},
+		{"root exited before capture keeps the previous anchor", old,
+			paneRootAnswer{keep: paneRootKeepExited}, old, paneRootVerdictKeptExited},
+		{"a fresh spawn records its own root", old,
+			paneRootAnswer{resolved: *newer}, newer, paneRootVerdictResolved},
+		{"a fresh spawn supersedes even when the re-stamp cannot answer", old,
+			paneRootAnswer{supersede: true}, nil, paneRootVerdictSuperseded},
+		{"supersede then resolve lands the new root", old,
+			paneRootAnswer{supersede: true, resolved: *newer}, newer, paneRootVerdictResolved},
+		{"a live resolution outranks a racing disproof", newer,
+			paneRootAnswer{resolved: *newer, disproven: *old}, newer, paneRootVerdictResolved},
+		{"no anchor to retire", nil,
+			paneRootAnswer{disproven: *old}, nil, paneRootVerdictKept},
+		{"a restore seed fills an empty cell", nil,
+			paneRootAnswer{seed: old}, old, paneRootVerdictSeeded},
+		{"a restore seed never displaces a standing anchor", newer,
+			paneRootAnswer{seed: old}, newer, paneRootVerdictKept},
+		{"supersede clears, then the seed fills", old,
+			paneRootAnswer{supersede: true, seed: newer}, newer, paneRootVerdictSeeded},
+		{"a disproof in the same answer outranks a seed", old,
+			paneRootAnswer{disproven: *old, seed: newer}, nil, paneRootVerdictRetired},
+		{"a keep keeps an empty cell empty", nil,
+			paneRootAnswer{keep: paneRootKeepUnanswered}, nil, paneRootVerdictKeptUnanswered},
+		{"an exited keep keeps an empty cell empty", nil,
+			paneRootAnswer{keep: paneRootKeepExited}, nil, paneRootVerdictKeptExited},
+		{"an answer that names nothing keeps", old,
+			paneRootAnswer{}, old, paneRootVerdictKept},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, verdict := paneRootEvidenceAfter(tc.cur, tc.answer)
+			require.Equal(t, tc.wantVerdict, verdict,
+				"the rule that fired must name THIS input's kind — two keep kinds are not interchangeable")
+			if tc.want == nil {
+				require.Nil(t, got)
+				return
+			}
+			require.NotNil(t, got)
+			require.Equal(t, *tc.want, *got)
+		})
+	}
+}
+
+// The reconcile writer applies the table to the cell atomically. In sequence
+// it composes like the pure table; under a racing storm every goroutine's
+// verdict is computed against a value that actually won a CAS, so the cell
+// only ever holds a pair some input produced — never a write built on a cell
+// the caller already lost.
+func TestReconcilePaneRootEvidenceAppliesTheTableAtomically(t *testing.T) {
+	old := proctree.Process{PID: 4242, StartID: 99}
+	newer := proctree.Process{PID: 7777, StartID: 55}
+	third := proctree.Process{PID: 9001, StartID: 12}
+
+	t.Run("serial answers compose like the pure table", func(t *testing.T) {
+		s := &TmuxSession{}
+		s.reconcilePaneRootEvidence(paneRootAnswer{seed: &old})
+		pid, startID, ok := s.PaneRootEvidence()
+		require.True(t, ok)
+		require.Equal(t, proctree.Process{PID: 4242, StartID: 99},
+			proctree.Process{PID: pid, StartID: startID},
+			"the seed fills the empty cell")
+		s.reconcilePaneRootEvidence(paneRootAnswer{seed: &newer})
+		pid, _, _ = s.PaneRootEvidence()
+		require.Equal(t, 4242, pid, "a second seed loses to the standing anchor")
+		s.reconcilePaneRootEvidence(paneRootAnswer{disproven: old})
+		_, _, ok = s.PaneRootEvidence()
+		require.False(t, ok, "the disproof retires the seeded pair")
+		s.reconcilePaneRootEvidence(paneRootAnswer{resolved: newer})
+		pid, startID, ok = s.PaneRootEvidence()
+		require.True(t, ok)
+		require.Equal(t, newer, proctree.Process{PID: pid, StartID: startID})
+	})
+
+	t.Run("a racing storm lands only pairs an input produced", func(t *testing.T) {
+		s := &TmuxSession{}
+		answers := []paneRootAnswer{
+			{seed: &old},
+			{resolved: newer},
+			{supersede: true, resolved: third},
+			{disproven: old},
+			{keep: paneRootKeepUnanswered},
+			{keep: paneRootKeepExited},
+		}
+		var wg sync.WaitGroup
+		for _, a := range answers {
+			wg.Add(1)
+			go func(a paneRootAnswer) {
+				defer wg.Done()
+				s.reconcilePaneRootEvidence(a)
+			}(a)
+		}
+		wg.Wait()
+		// Every table output names one of the input pairs, or the empty
+		// cell — whichever interleaving won, the cell is coherent.
+		legal := map[proctree.Process]bool{old: true, newer: true, third: true}
+		if cur := s.paneRootEvidence.Load(); cur != nil {
+			require.True(t, legal[*cur],
+				"the cell holds %v — a pair no answer ever produced", *cur)
+		}
+	})
+
+	t.Run("a racing storm converges to the serial order's winner", func(t *testing.T) {
+		// The oracle: seed and resolved racing — EVERY serial order of
+		// the two inputs converges on the resolved pair (seed fills only
+		// an empty cell; resolved replaces anything). A reconcile built
+		// as Load-then-Store would let the seed's write land AFTER the
+		// resolved write it lost to, so this goes red on any lost update
+		// (#7491 item 4).
+		s := &TmuxSession{}
+		var start, wg sync.WaitGroup
+		start.Add(2)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			start.Done()
+			start.Wait()
+			for range 300 {
+				s.reconcilePaneRootEvidence(paneRootAnswer{seed: &old})
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			start.Done()
+			start.Wait()
+			for range 300 {
+				s.reconcilePaneRootEvidence(paneRootAnswer{resolved: newer})
+			}
+		}()
+		wg.Wait()
+		cur := s.paneRootEvidence.Load()
+		require.NotNil(t, cur)
+		require.Equal(t, newer, *cur,
+			"every serial order converges on the resolved root — the seed surviving is a lost update")
+	})
+
+	t.Run("a racer parked in the Load-CAS gap cannot resurrect its verdict", func(t *testing.T) {
+		// The deterministic lost update (#7494 item 4): park the seed's
+		// reconcile between Load and CAS, let resolved win the cell, then
+		// release. Under the real CAS loop the seed's swap fails on the
+		// newer cell and its retry keeps it; under Load-then-Store the
+		// parked write lands on top — the cell ends at `old`, red.
+		s := &TmuxSession{}
+		seated := make(chan struct{})
+		release := make(chan struct{})
+		var parked atomic.Bool
+		oldGap := paneRootReconcileGap
+		paneRootReconcileGap = func() {
+			if parked.CompareAndSwap(false, true) {
+				close(seated)
+				<-release
+			}
+		}
+		t.Cleanup(func() { paneRootReconcileGap = oldGap })
+
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.reconcilePaneRootEvidence(paneRootAnswer{seed: &old})
+		}()
+		<-seated
+		s.reconcilePaneRootEvidence(paneRootAnswer{resolved: newer})
+		close(release)
+		wg.Wait()
+
+		cur := s.paneRootEvidence.Load()
+		require.NotNil(t, cur)
+		require.Equal(t, newer, *cur,
+			"the verdict the parked load lost to must stand — a stale Store resurrects the seed")
+	})
 }
 
 // startDeadLeaderWithSessionChild spawns a kernel-session leader with one

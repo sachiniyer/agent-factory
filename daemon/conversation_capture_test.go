@@ -15,16 +15,28 @@ import (
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
+// captureAgentConversation runs one capture attempt the way the loop's first
+// attempt does — the loop's snapshot, no baseline retake — and commits any id
+// it finds. It is a test helper: the loop calls captureAgentConversationAttempt
+// directly (#7140).
+func (m *Manager) captureAgentConversation(repoID, key string, inst *session.Instance, snap session.ConversationCaptureSnapshot, token session.AgentRuntimeToken, timeout time.Duration) error {
+	return m.captureAgentConversationAttempt(repoID, key, inst, &snap, token, timeout, false)
+}
+
+// Rollouts these fixtures write must sit in the day dir a real recorder
+// would mint them in now — the bounded capture scan prunes directories
+// provably older than the snapshot window, so a file dated in the past is
+// invisible to the very capture path the fixture feeds (#6845).
 func writeDaemonCodexRolloutFile(t *testing.T, codexHome, name string) {
 	t.Helper()
-	path := filepath.Join(codexHome, "sessions", "2026", "07", "06", name)
+	path := filepath.Join(configAgentCodexDayDir(codexHome, time.Now()), name)
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0755))
 	require.NoError(t, os.WriteFile(path, []byte(`{"type":"session_meta"}`+"\n"), 0644))
 }
 
 func writeDaemonCodexRolloutFileWithCwd(t *testing.T, codexHome, name, cwd string) {
 	t.Helper()
-	path := filepath.Join(codexHome, "sessions", "2026", "08", "10", name)
+	path := filepath.Join(configAgentCodexDayDir(codexHome, time.Now()), name)
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0755))
 	data, err := json.Marshal(map[string]any{
 		"type":    "session_meta",
@@ -32,6 +44,25 @@ func writeDaemonCodexRolloutFileWithCwd(t *testing.T, codexHome, name, cwd strin
 	})
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(path, append(data, '\n'), 0644))
+}
+
+// heldAllCodexRollouts answers capture attribution's question — "does the
+// runtime hold this rollout open" — with a live view of the fixture store:
+// every rollout the test wrote is the session's own, exactly as a real pane's
+// Codex would hold every file it minted. It re-globs on each judgement, so a
+// rollout written after the arm is held the moment it exists (#6847).
+func heldAllCodexRollouts(codexHome string) func() (map[string]struct{}, error) {
+	return func() (map[string]struct{}, error) {
+		paths, err := filepath.Glob(filepath.Join(codexHome, "sessions", "*", "*", "*", "rollout-*.jsonl"))
+		if err != nil {
+			return nil, err
+		}
+		held := make(map[string]struct{}, len(paths))
+		for _, path := range paths {
+			held[path] = struct{}{}
+		}
+		return held, nil
+	}
 }
 
 func TestCaptureAgentConversationPersistsCodexRolloutID(t *testing.T) {
@@ -51,6 +82,9 @@ func TestCaptureAgentConversationPersistsCodexRolloutID(t *testing.T) {
 	})
 	require.NoError(t, err)
 	inst.SetTmuxSession(tmux.NewTmuxSession("codex-worker", tmux.ProgramCodex))
+	// Attribution needs a runtime holding the rollout open; the fixture's
+	// pane is a name-only handle, so the test hands the walk its store.
+	inst.SetCodexRuntimeHeldOverrideForTest(heldAllCodexRollouts(codexHome))
 	inst.SetStatusForTest(session.Running)
 	key := daemonInstanceKey(repo.ID, inst.Title)
 	manager.mu.Lock()

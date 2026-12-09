@@ -60,14 +60,20 @@ var allowedBareMkdirAll = map[string]struct {
 			"scripts/ci-test-exec.sh. It is never at or inside the AF home, and this runs in " +
 			"a test binary's signal handler, where the guarded helper's latch has no meaning " +
 			"(#5766)."},
-	"internal/testguard/sleeper/sleeper.go:Path": {1,
+	"internal/testguard/sleeper/sleeper.go:build": {1,
 		"Creates the content-addressed test-sleeper cache directory directly under os.TempDir() " +
-			"(af-testsleeper-<uid>-<hash>). Nothing in it derives from HOME or AGENT_FACTORY_HOME; it is a " +
+			"(af-testsleeper-<uid>-<hash>), shared by Path and the fixture variants. Nothing in it " +
+			"derives from HOME or AGENT_FACTORY_HOME; it is a " +
 			"build cache for test binaries and is never at or inside the AF home (#6281)."},
 	"internal/testguard/sleeper/sleeper.go:Named": {1,
 		"Creates the parent of a path the calling test chose, always under t.TempDir() or another " +
 			"test-owned temp dir (a fake tmux or agent-server location). It never takes an AF-home path " +
 			"and is test-only (#6281)."},
+	"internal/testguard/fakedaemon/fakedaemon.go:Path": {1,
+		"Creates the content-addressed fake-daemon build cache directly under os.TempDir() " +
+			"(af-testfakedaemon-<uid>-<hash>) — the same shape as sleeper.go:Path. Nothing in it " +
+			"derives from HOME or AGENT_FACTORY_HOME; it is a build cache for a test fixture " +
+			"binary and is never at or inside the AF home (#7494)."},
 	"daemon/singleton_lock.go:acquireHomeLock": {1,
 		"The one deliberate pre-arm creator, and creating the home is its job. Its " +
 			"only production caller is RunDaemon (daemon/daemon.go:129), which arms " +
@@ -89,6 +95,17 @@ var allowedBareMkdirAll = map[string]struct {
 		"Writes generated plugin files into an af SOURCE CHECKOUT selected by " +
 			"--plugin-root, which the caller has already validated by reading its " +
 			"go.mod module path. Never the AF home."},
+	"internal/throwawaysandbox/throwawaysandbox.go:WriteRegistryEntry": {1,
+		"Creates the per-user registry af-throwaway-sandboxes-<uid> directly under " +
+			"os.TempDir() (#6844). Its whole purpose is outliving the marked home: the " +
+			"next marked daemon start reads it to find sandboxes whose own daemon is " +
+			"gone, so placing any of it under an AF home would chain the sweep to the " +
+			"thing it reaps. Callers pass RegistryDir(os.TempDir(), uid)."},
+	"internal/throwawaysandbox/throwawaysandbox.go:WriteRootSentinel": {1,
+		"Creates the sandbox ROOT the scaffolding declared (#6844) — the directory " +
+			"that contains the AF home, never anything under one. The marker records " +
+			"the root and the sentinel inside proves this sandbox made the tree; " +
+			"neither can live below the home they describe."},
 }
 
 func TestNoBareMkdirAllUnderTheAFHome(t *testing.T) {
@@ -153,6 +170,10 @@ var auditedMkdir = map[string]struct {
 		"Creates one metadata directory after validateDirectoryNoSymlink checks its immediate parent; ENOENT if gone."},
 	"internal/upgradetxn/storage.go:createDurableDirectory": {1,
 		"Requires filepath.Dir(path) == parent and validates that parent before creating its immediate child; ENOENT if gone."},
+	"session/git/setup_overlay.go:copyOverlayEntry": {1,
+		"Creates one overlay directory level under the worktree root or under a directory the same walk just created; the parent always exists by then, so ENOENT propagates rather than resurrecting anything."},
+	"session/backend_docker_staging.go:dockerProvisioner.dockerStagingDir": {1,
+		"The exclusive per-session staging leaf, one level under a parent created a line earlier through config.MkdirAllUnderAFHome; EEXIST means collision and a fresh suffix is tried, and a gone parent is ENOENT, not resurrected."},
 }
 
 func TestAuditedMkdirSites(t *testing.T) {

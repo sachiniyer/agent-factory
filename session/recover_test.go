@@ -158,7 +158,7 @@ func TestRecover_RespawnsLostSession(t *testing.T) {
 		"resolved-program injection must appear exactly once in the spawn: %s", agentSpawn)
 	require.NotEmpty(t, restored.RuntimeProgram(),
 		"Recover respawns a real process, so it must record the command it launched (#5066)")
-	assert.Equal(t, resolveLaunchProgramForInstance(restored).command, restored.RuntimeProgram(),
+	assert.Equal(t, launchResolutionForTest(t, restored).command, restored.RuntimeProgram(),
 		"the recorded command must be the respawn's resolved base, not the bare persisted Program")
 }
 
@@ -618,6 +618,11 @@ func TestRecover_RebuildsMissingWorktreeFromExistingBranchAndResumesRecordedConv
 	const agentName = "af_recover_branch"
 	shellName := agentName + tmuxTabSeparator + shellTabName
 	const conversationID = "019f386f-7206-7fc2-803b-f7045e07a242"
+	// The restore guard proves the recorded rollout exists in the session's
+	// own store before it resumes it (#6769).
+	codexHome := t.TempDir()
+	t.Setenv("CODEX_HOME", codexHome)
+	writeCodexRolloutFile(t, codexHome, "rollout-2026-07-06T10-17-35-"+conversationID+".jsonl")
 	worktreePath := filepath.Join(t.TempDir(), "repo-lost-recover")
 	branchCreatedByUs := true
 	data := InstanceData{
@@ -713,6 +718,10 @@ func TestRecover_RebuildsBranchGoneWorktreeFromRecordedBaseAndResumesRecordedCon
 	shellName := agentName + tmuxTabSeparator + shellTabName
 	const conversationID = "019f386f-7206-7fc2-803b-f7045e07a242"
 	worktreePath := filepath.Join(t.TempDir(), "repo-branch-gone")
+	// A fresh rebuild resumes only a conversation Claude filed (#7215).
+	claudeConfigDir := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", claudeConfigDir)
+	writeCarryFile(t, claudeConfigDir, claudeTranscriptRel(worktreePath, conversationID), "{}\n")
 	branchCreatedByUs := false
 	data := InstanceData{
 		Title:    "branch-gone",

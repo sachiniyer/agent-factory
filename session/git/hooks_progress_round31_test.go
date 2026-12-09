@@ -58,7 +58,7 @@ func TestHookProgressTimedOutPreparationUsesCapturedIO(t *testing.T) {
 	}()
 	select {
 	case <-entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(relocationTimeoutObservationBudget):
 		t.Fatal("journal preparation did not reach the stalled seam")
 	}
 	select {
@@ -66,7 +66,7 @@ func TestHookProgressTimedOutPreparationUsesCapturedIO(t *testing.T) {
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("preparation error = %v, want deadline", err)
 		}
-	case <-time.After(3 * relocationIdentityTimeout.Load()):
+	case <-time.After(relocationTimeoutObservationBudget):
 		t.Fatal("journal preparation did not return at its bound")
 	}
 
@@ -101,7 +101,7 @@ func TestHookProgressTimedOutPreparationUsesCapturedIO(t *testing.T) {
 
 func waitForHookProgressPrepareFlight(t *testing.T, directory string) {
 	t.Helper()
-	waitForHookTestCondition(t, 5*time.Second, func() bool {
+	waitForHookTestCondition(t, relocationTimeoutObservationBudget, func() bool {
 		hookProgressPrepareFlights.Lock()
 		active := hookProgressPrepareFlights.byDirectory[directory]
 		hookProgressPrepareFlights.Unlock()

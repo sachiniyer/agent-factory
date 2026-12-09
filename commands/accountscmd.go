@@ -120,9 +120,10 @@ to while every visible signal reported the selected account.
 
 Account-scoped sessions need tmux 3.2 or newer and run on the local backend, the docker backend, or an ssh
 session placed on a host in the global host list (--host <name>). On a listed host
-af syncs the session's account — only its credential files — into that session's
-own directory on the host, never the remote user's global agent config, writes
-refreshes back, and removes it when the session is killed or archived. A default
+af syncs the session's account — its credential files, plus any files the
+operator lists in ` + "`sandbox_agent_config`" + ` — into that session's own directory on
+the host, never the remote user's global agent config, writes refreshes back,
+and removes it when the session is killed or archived. A default
 account (default_accounts) is applied the same way; on a target that is not a listed
 host it is not applied, and the session runs on the host's own credentials. An
 explicit --account on such a target is refused, naming the remedy. af refuses rather
@@ -135,7 +136,8 @@ bind-MOUNTS the directory, so account writes land in your real account. ` +
 		session.AccountWriteBackRationale + `
 
 By default af never switches accounts on its own. With limit_auto_resume enabled,
-an explicit limit_account_candidates list may opt an unpinned local session into
+an explicit limit_account_candidates list may opt an unpinned local or eligible
+listed-host SSH/sandbox session into
 switching after a usage limit. af skips registered candidates with a current
 limit observation, says which identity changed in the session, and waits normally
 when none is usable. Docker account-scoped creates remain supported, but
@@ -276,7 +278,13 @@ settings may be seeded; notices explaining them are printed to stderr.`,
 		for _, notice := range agentaccount.RegistrationNotices(agent, dir) {
 			fmt.Fprintln(cmd.ErrOrStderr(), notice)
 		}
-		entry := accountEntry{Agent: agent, Name: name, Dir: dir, LoggedIn: loggedIn}
+		// RegistrationOnly mirrors the list path: like list --json and the
+		// daemon's register/list routes, this surface sets the field from
+		// sessionenv.AccountRegistrationOnly. The field is always emitted
+		// (never omitempty), so the uncomputed zero value would read as a
+		// "false" claim even for a registration-only agent (#3609 review).
+		entry := accountEntry{Agent: agent, Name: name, Dir: dir,
+			RegistrationOnly: sessionenv.AccountRegistrationOnly(agent), LoggedIn: loggedIn}
 		if accountsJSONFlag {
 			return apiproto.WriteEnvelope(cmd.OutOrStdout(), apiproto.Success(entry))
 		}

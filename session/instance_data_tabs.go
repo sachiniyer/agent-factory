@@ -7,7 +7,7 @@ import "github.com/sachiniyer/agent-factory/session/tmux"
 // shares (#5571 W4.3), so the snapshot projection and the wire roster cannot
 // drift. Caller holds i.mu.
 func (i *Instance) tabDataLocked(tab *Tab) TabData {
-	td := TabData{ID: tab.ID, Gen: tab.gen, Name: tab.Name, Kind: tab.Kind, Command: tab.Command, URL: tab.URL, Proposal: tab.Proposal, PushMode: tab.PushMode}
+	td := TabData{ID: tab.ID, Gen: tab.gen, Name: tab.Name, Kind: tab.Kind, Command: tab.Command, URL: tab.URL, Proposal: tab.Proposal}
 	if tab.tmux != nil {
 		td.TmuxName = tab.tmux.SanitizedName()
 	}
@@ -26,8 +26,8 @@ func (i *Instance) tabDataLocked(tab *Tab) TabData {
 // ToInstanceData serializes, agent tab at index 0 — so a peer can consume the
 // roster without the rest of the instance record. It is the /v1/agent/tabs
 // payload the in-sandbox agent-server reports to the driving daemon (#5571
-// W4.3). It does NOT refresh process-exit evidence: stampProcessTabExit runs on
-// restore/attach paths, and the roster endpoint runs RecordProcessTabExits
+// W4.3). It does NOT refresh process-exit evidence: stampTabExit runs on
+// restore/attach paths, and the roster endpoint runs RecordTabExits
 // first — the separation keeps a pure read a pure read.
 func (i *Instance) TabsData() []TabData {
 	i.mu.RLock()
@@ -62,6 +62,16 @@ func restoreLocalTabs(instance *Instance, data InstanceData) {
 				if ts != nil && kind == TabKindProcess {
 					ts.SetRemainOnExit()
 				}
+				// Anchor coverage (#7435 R6): the persisted runtime pair names
+				// the AGENT pane root (the tab at index 0 is the agent's), so
+				// it seeds that tab's evidence — a session whose pane vanishes
+				// before any live resolution still proves its cohort instead
+				// of wedging the sweep on no evidence.
+				if ts != nil && idx == 0 && kind == TabKindAgent {
+					ts.SeedPaneRootEvidence(data.RuntimePID, data.RuntimeStartID)
+					ts.SeedServerEvidence(data.RuntimeServerSocket, data.RuntimeServerPID,
+						data.RuntimeServerStartID, data.RuntimeServerSessionID, data.RuntimeServerPIDNS)
+				}
 			}
 			var conversation AgentConversationData
 			if td.Conversation != nil {
@@ -87,7 +97,6 @@ func restoreLocalTabs(instance *Instance, data InstanceData) {
 				Command:                       td.Command,
 				URL:                           td.URL,
 				Proposal:                      td.Proposal,
-				PushMode:                      td.PushMode,
 				Conversation:                  conversation,
 				Handoffs:                      handoffs,
 				Exit:                          tabExitFromData(td.Exit),
@@ -106,6 +115,13 @@ func restoreLocalTabs(instance *Instance, data InstanceData) {
 	var ts *tmux.TmuxSession
 	if data.TmuxName != "" {
 		ts = restoreTmuxSession(data.TmuxName, data.Program)
+		// Same seed as the new-format agent tab (#7435 R6): the persisted
+		// runtime pair is this exact legacy session's recorded pane root.
+		if ts != nil {
+			ts.SeedPaneRootEvidence(data.RuntimePID, data.RuntimeStartID)
+			ts.SeedServerEvidence(data.RuntimeServerSocket, data.RuntimeServerPID,
+				data.RuntimeServerStartID, data.RuntimeServerSessionID, data.RuntimeServerPIDNS)
+		}
 	} else {
 		ts = tmux.NewTmuxSession(data.Title, data.Program)
 	}

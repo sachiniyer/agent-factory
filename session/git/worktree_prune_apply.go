@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/sachiniyer/agent-factory/internal/pathutil"
 )
 
 // Deletion-side guards for `af sessions prune --apply` (#5189). They run inside
@@ -92,9 +94,13 @@ func VerifyArchiveOccupant(worktreePath, recordedNonce string, archivedAt time.T
 	return nil
 }
 
-// WorktreeUnrecoverableContent returns one reason per way the worktree holds
-// content the kept branch cannot restore, or an error when that could not be
-// established (callers fail closed on an error). It is the dirty probe plus what
+// WorktreeUnrecoverableContent returns reasons the worktree holds content the
+// kept branch cannot restore, or an error when that could not be established
+// (callers fail closed on an error). Once a refusal stands it stops looking:
+// every remaining check can only add more refusals or fail closed, so skipping
+// them cannot change the verdict — and the object-storage walk below is the
+// bounded-but-costly one (up to objectStorageScanTimeout) a fleet of refused
+// rows would otherwise each pay (#6770). It is the dirty probe plus what
 // `git status` cannot see:
 //
 //   - index entries flagged assume-unchanged (`h`) or skip-worktree (`S`/`s`):
@@ -141,6 +147,19 @@ func WorktreeUnrecoverableContent(worktreePath string) ([]string, error) {
 		reasons = append(reasons, fmt.Sprintf("%d index entr(ies) flagged assume-unchanged or skip-worktree (%s) — git status cannot see their content, so it may not be on the kept branch; clear the flag (git update-index --no-assume-unchanged / --no-skip-worktree) and commit or discard the change",
 			flagged, sampleList(flaggedSample, flagged)))
 	}
+	// ANY submodule is refused outright, and it is named HERE — another cheap
+	// index read — rather than after the costly walk: without this a submodule
+	// row would report only the object storage its .git happens to place under
+	// a deleted root, which does not tell the user what actually must be
+	// preserved or removed.
+	subs, err := gitlinkPaths(worktreePath)
+	if err != nil {
+		return nil, err
+	}
+	if len(subs) > 0 {
+		reasons = append(reasons, fmt.Sprintf("the worktree contains %d submodule(s) (%s) — pruning does not support submodules, because their objects and local files are not covered by the kept branch; remove the archive by hand after preserving them",
+			len(subs), sampleList(firstN(subs, pruneSamplePaths), len(subs))))
+	}
 	// Anything a later step would refuse is refused HERE, before any mutation: a
 	// locked registration (`git worktree lock`) is one that removal refuses after
 	// the rename, which would strand a half-done prune.
@@ -155,6 +174,12 @@ func WorktreeUnrecoverableContent(worktreePath string) ([]string, error) {
 	if locked {
 		reasons = append(reasons, "the worktree is locked (git worktree lock) — unlock it (git worktree unlock) and re-run")
 	}
+	// The verdict is already decided: everything below can only add refusals or
+	// fail closed, never admit the row. Skip the costly evidence — the
+	// object-storage walk and the store/gitlink probes — once a refusal stands.
+	if len(reasons) > 0 {
+		return reasons, nil
+	}
 	// The principle, not a list of shapes: prune deletes the worktree tree and its
 	// registration leaf, so neither may hold ANY git object storage — however it got
 	// there (absorbed, non-absorbed, retained after the gitlink was removed, a nested
@@ -166,6 +191,7 @@ func WorktreeUnrecoverableContent(worktreePath string) ([]string, error) {
 	if len(storage) > 0 {
 		reasons = append(reasons, fmt.Sprintf("git object storage lives inside what pruning deletes (%s) — its commits may exist nowhere else; pruning does not touch such worktrees, so preserve or relocate that repository first",
 			sampleList(firstN(storage, pruneSamplePaths), len(storage))))
+		return reasons, nil
 	}
 	// The same principle stated as a DEPENDENCY: every object store the kept
 	// branch's repository depends on — its objects directory and the transitive
@@ -178,14 +204,6 @@ func WorktreeUnrecoverableContent(worktreePath string) ([]string, error) {
 	if len(deps) > 0 {
 		reasons = append(reasons, fmt.Sprintf("the kept branch's repository depends on an object store inside what pruning deletes (%s) — its objects would be destroyed; move that store out (or run `git repack -a -d` in the origin to make it self-contained) first",
 			sampleList(firstN(deps, pruneSamplePaths), len(deps))))
-	}
-	subs, err := gitlinkPaths(worktreePath)
-	if err != nil {
-		return nil, err
-	}
-	if len(subs) > 0 {
-		reasons = append(reasons, fmt.Sprintf("the worktree contains %d submodule(s) (%s) — pruning does not support submodules, because their objects and local files are not covered by the kept branch; remove the archive by hand after preserving them",
-			len(subs), sampleList(firstN(subs, pruneSamplePaths), len(subs))))
 	}
 	return reasons, nil
 }
@@ -215,9 +233,16 @@ func gitlinkPaths(dir string) ([]string, error) {
 	return paths, nil
 }
 
-// WorktreeHeadMatchesBranch proves every commit of the worktree is on the kept
-// branch: HEAD must resolve to the same object as refs/heads/<branch> in the
-// origin. It returns that object id for the intent record.
+// WorktreeHeadMatchesBranch proves the worktree's CURRENT HEAD is the kept
+// branch's tip: HEAD must resolve to the same object as refs/heads/<branch> in
+// the origin. It returns that object id for the intent record.
+//
+// This is a point-in-time check on HEAD alone: it does NOT prove every commit
+// the worktree has ever held is on the kept branch. A commit made on a detached
+// HEAD and then abandoned by a checkout back to the branch tip passes this
+// guard while its only remaining reachability root (the leaf's logs/HEAD
+// reflog) is what prune deletes. VerifyWorktreeHeadReflogRecoverable
+// closes that gap.
 func WorktreeHeadMatchesBranch(worktreePath, repoRoot, branch string) (string, error) {
 	head, err := runBoundedWorktreeGit(worktreePath, false, "--no-optional-locks", "rev-parse", "--verify", "HEAD")
 	if err != nil {
@@ -232,6 +257,203 @@ func WorktreeHeadMatchesBranch(worktreePath, repoRoot, branch string) (string, e
 		return "", fmt.Errorf("the worktree is at %s but branch %s is at %s — the kept branch does not hold the worktree's commits", h, branch, t)
 	}
 	return h, nil
+}
+
+// zeroOID is the null object id git records as the old value of a reflog's
+// first entry. It is 40 zeros for SHA-1 repos and a prefix of the 64-zero
+// SHA-256 value, so a HasPrefix check covers both.
+const zeroOID = "0000000000000000000000000000000000000000"
+
+// VerifyWorktreeHeadReflogRecoverable proves the worktree's per-HEAD
+// reflog (the registration leaf's logs/HEAD) holds no commit that exists
+// only there. A commit made on a detached HEAD and then abandoned by a
+// checkout back to the branch tip passes WorktreeHeadMatchesBranch — HEAD
+// equals the tip again — while its only remaining reachability root may be
+// this reflog, which prune deletes with the leaf; a later gc destroys the
+// commit. This guard refuses such rows.
+//
+// Recoverability after the leaf is deleted rests on every root prune
+// preserves: all refs in the repository — branches (the kept branch's tip
+// among them), tags, remote-tracking refs and the rest of refs/, none of
+// which prune deletes — plus the main worktree's HEAD and every value the
+// kept branch's reflog has recorded, since that reflog survives with the
+// branch. The leaf's own HEAD is NOT a root: prune deletes it with the
+// leaf, so counting it (as `rev-list --all` would, for every worktree's
+// HEAD) lets a currently-detached commit vouch for itself. A commit the
+// worktree's HEAD merely visited — a detached checkout of main, the onto
+// position an aborted rebase recorded — is recoverable from its ref and
+// must not block the prune; a commit no root reaches exists only in the
+// leaf reflog and still refuses.
+//
+// A commit dropped by `reset --hard` on the branch is recorded in the
+// branch's own reflog (<repo>/.git/logs/refs/heads/<branch>), so it is not
+// refused here.
+func VerifyWorktreeHeadReflogRecoverable(worktreePath, repoRoot, branch string) error {
+	leaf, err := registrationLeaf(worktreePath)
+	if err != nil {
+		return err
+	}
+	shas, err := readLeafHeadReflogSHAs(leaf)
+	if err != nil {
+		return fmt.Errorf("could not read the HEAD reflog of %s: %w", worktreePath, err)
+	}
+	if len(shas) == 0 {
+		return nil
+	}
+	// A commit made on a detached HEAD and then abandoned is safe to prune
+	// only if it is an ancestor of one of the surviving roots — not merely
+	// if its exact hash appears in the branch reflog, which would refuse a
+	// safe prune when an orphaned D was merged into a later branch tip M
+	// that the reflog still records.
+	refs, err := survivingRefRoots(repoRoot)
+	if err != nil {
+		return err
+	}
+	roots, err := branchReflogRoots(repoRoot, branch)
+	if err != nil {
+		return err
+	}
+	lost, err := leafReflogOnlyCommits(repoRoot, shas, refs, roots)
+	if err != nil {
+		return err
+	}
+	if len(lost) > 0 {
+		return fmt.Errorf("the worktree's HEAD reflog references %s, which no ref reaches and the %s branch's reflog does not contain — commit it onto a branch, or discard it deliberately, then re-run", lost[0], branch)
+	}
+	return nil
+}
+
+// readLeafHeadReflogSHAs reads the registration leaf's per-worktree HEAD reflog
+// (logs/HEAD) and returns every object id it records, old and new, deduplicated.
+// A missing reflog file is not an error: it holds no entries to check.
+func readLeafHeadReflogSHAs(leaf string) ([]string, error) {
+	data, err := boundedReadFile(filepath.Join(leaf, "logs", "HEAD"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var shas []string
+	seen := make(map[string]bool)
+	for _, line := range strings.Split(string(data), "\n") {
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		for _, sha := range fields[:2] {
+			if strings.HasPrefix(sha, zeroOID) {
+				continue
+			}
+			if !seen[sha] {
+				seen[sha] = true
+				shas = append(shas, sha)
+			}
+		}
+	}
+	return shas, nil
+}
+
+// branchReflogRoots returns the object ids the branch reflog has ever recorded
+// as the branch's value (the new id of each entry). Every old value is the new
+// value of the preceding entry, so this set covers every value the branch ref
+// has ever pointed to — the recoverability roots gc keeps after the leaf is
+// gone. The trailing -- keeps the refname a revision: in a bare origin a
+// refname that exists as a path under refs/ could otherwise be read as a path
+// filter and silently empty the root set (#6906, Codex).
+func branchReflogRoots(repoRoot, branch string) ([]string, error) {
+	out, err := runBoundedWorktreeGit(repoRoot, true, "--no-optional-locks", "log", "-g", "--format=%H", "refs/heads/"+branch, "--")
+	if err != nil {
+		return nil, fmt.Errorf("could not read the reflog of branch %s in %s: %w", branch, repoRoot, err)
+	}
+	var roots []string
+	seen := make(map[string]bool)
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if len(line) == 40 || len(line) == 64 {
+			if !seen[line] {
+				seen[line] = true
+				roots = append(roots, line)
+			}
+		}
+	}
+	return roots, nil
+}
+
+// survivingRefRoots returns every ref in the repository — roots gc keeps
+// that prune never deletes. It runs in repoRoot, the main worktree, so the
+// enumeration sees shared refs and this worktree's own per-worktree refs,
+// never the leaf's: the leaf's HEAD and refs/worktree entries die with the
+// leaf and must not count. Other worktrees' HEADs are likewise not counted
+// — they can be pruned later, so a leaf must hand its commits to keepers
+// that cannot be pruned away. Names, not object ids: a ref deleted between
+// the listing and the traversal then fails to resolve, an error that
+// refuses the row — unknown is never "safe".
+func survivingRefRoots(repoRoot string) ([]string, error) {
+	out, err := runBoundedWorktreeGit(repoRoot, false, "--no-optional-locks", "for-each-ref", "--format=%(refname)")
+	if err != nil {
+		return nil, fmt.Errorf("could not enumerate the refs of %s: %w", repoRoot, err)
+	}
+	var refs []string
+	for _, line := range strings.Split(string(out), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			refs = append(refs, line)
+		}
+	}
+	return refs, nil
+}
+
+// leafReflogOnlyCommits returns the given leaf-reflog commits that exist
+// ONLY in that reflog — the ones no surviving root reaches. `git rev-list
+// <shas> --not <resolved HEAD> <refs> <reflog roots> --` prints exactly
+// those: the main worktree's HEAD (when it resolves), every ref, and each
+// kept-branch reflog value count as roots, and a single bounded traversal
+// judges the whole reflog at once (one timeout for the verdict) rather
+// than one `merge-base --is-ancestor` per SHA. The output is proportional
+// to the commits that are actually unrecoverable — a positive `rev-list
+// <roots>` would instead enumerate the repository's whole reachable
+// history into a set the check then queries (#6903).
+//
+// Every argument must BE a revision, which is what the trailing --
+// guarantees: without it, git reinterprets an argument that does not
+// resolve — and everything after it — as path filters, silently narrowing
+// the traversal until it reports nothing lost (#6906, Codex). A bare
+// origin makes the trap literal: its root holds a HEAD file and a refs/
+// tree, so a dangling HEAD or an unlucky object id is a valid path there.
+func leafReflogOnlyCommits(repoRoot string, shas, refs, reflogRoots []string) ([]string, error) {
+	args := append([]string{"--no-optional-locks", "rev-list"}, shas...)
+	args = append(args, "--not")
+	// HEAD counts as a root only when it resolves to a commit — a bare
+	// origin's HEAD can name a branch nobody ever created — and the resolved
+	// object id is passed rather than re-reading HEAD inside the traversal.
+	// A HEAD that does not resolve is left out on purpose; passing the token
+	// through would either error the whole check (non-bare) or, worse, become
+	// the HEAD path filter described above (bare) and hide lost work.
+	if head, err := runBoundedWorktreeGit(repoRoot, false,
+		"--no-optional-locks", "rev-parse", "--verify", "--quiet", "HEAD^{commit}"); err == nil {
+		args = append(args, strings.TrimSpace(string(head)))
+	}
+	args = append(args, refs...)
+	args = append(args, reflogRoots...)
+	// -- terminates the revision arguments: a leaf sha or reflog root whose
+	// object is missing — or a ref deleted since survivingRefRoots listed it —
+	// fails the command instead of silently narrowing it into a path filter.
+	args = append(args, "--")
+	out, err := runBoundedWorktreeGit(repoRoot, false, args...)
+	if err != nil {
+		return nil, fmt.Errorf("could not judge the reachability of the worktree's HEAD-reflog commits in %s: %w", repoRoot, err)
+	}
+	var lost []string
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if len(line) == 40 || len(line) == 64 {
+			lost = append(lost, line)
+		}
+	}
+	return lost, nil
 }
 
 // pruneNonceFile is stamped into the registration leaf just before prune records
@@ -479,8 +701,16 @@ func gitfileTarget(path string) (string, error) {
 		return "", fmt.Errorf("%s is a .git file but not a gitdir pointer", path)
 	}
 	target := strings.TrimSpace(rest)
+	// A relative target resolves the way git resolves it on access — against
+	// the kernel's spelling of the gitfile's own directory, never lexically
+	// (#8003 F2). The bounded eval keeps the resolution inside this scan's own
+	// deadline discipline rather than an unbounded walk.
 	if !filepath.IsAbs(target) {
-		target = filepath.Join(filepath.Dir(path), target)
+		resolved, rerr := pathutil.ResolveRelativeTarget(filepath.Dir(path), target, boundedEvalSymlinks)
+		if rerr != nil {
+			return "", fmt.Errorf("%s names a relative gitdir %q but its directory cannot be resolved to its kernel spelling: %w", path, target, rerr)
+		}
+		target = resolved
 	}
 	target = filepath.Clean(target)
 	if real, err := boundedEvalSymlinks(target); err == nil {

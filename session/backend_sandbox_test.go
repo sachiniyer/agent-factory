@@ -11,11 +11,16 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/sachiniyer/agent-factory/internal/testguard"
 )
 
 // The two traps the #2476 handoff calls "the whole risk of PR2", pinned WITHOUT
@@ -174,36 +179,78 @@ func TestSandboxReapWithoutASessionDirIsANoOp(t *testing.T) {
 // The tunnel readiness probe must FAIL a provision whose forward never came up,
 // rather than handing back an endpoint nothing is listening on.
 func TestSandboxTunnelProbeFailsWhenNothingListens(t *testing.T) {
-	// Bind and release a port so it is almost certainly free, then never listen.
-	free := freeLocalAddrForTest(t)
+	p := &sandboxProvisioner{socketPath: filepath.Join(t.TempDir(), "never.sock")}
 	start := time.Now()
-	err := waitForSandboxTunnelWithin(string(BackendSandbox), free, 300*time.Millisecond, 50*time.Millisecond)
+	err := waitForSandboxTunnelWithin(p, 300*time.Millisecond, 50*time.Millisecond)
 	require.Error(t, err)
 	assert.Less(t, time.Since(start), 5*time.Second)
 	assert.Contains(t, err.Error(), "never started listening")
 	assert.Contains(t, err.Error(), "sandbox.ssh", "the error must name the thing the operator can test by hand")
 }
 
+// tunnelChildOnMyGroup builds a tunnelChild whose leader is this process's
+// own process-group leader: the leader pid is this process's group id, so the
+// test binary's listeners walk straight up their ancestry to it — the
+// stand-in for "af's own ssh child bound the socket".
+func tunnelChildOnMyGroup(t *testing.T) *tunnelChild {
+	t.Helper()
+	pgid, err := unix.Getpgid(0)
+	require.NoError(t, err)
+	leader, err := os.FindProcess(pgid)
+	require.NoError(t, err)
+	return &tunnelChild{cmd: &exec.Cmd{Process: leader}, done: make(chan struct{})}
+}
+
+// The probe must also succeed when something listens — and only because the
+// acceptor proved to descend from the tunnel's own spawn (#7495): a listener
+// nobody can attribute never reaches "ready".
 func TestSandboxTunnelProbeSucceedsWhenSomethingListens(t *testing.T) {
-	ln := listenLocalForTest(t)
+	sockPath := testguard.SocketPath(t, "probe.sock")
+	ln, err := net.Listen("unix", sockPath)
+	require.NoError(t, err)
 	defer func() { _ = ln.Close() }()
-	require.NoError(t, waitForSandboxTunnelWithin(string(BackendSandbox), ln.Addr().String(), 2*time.Second, 20*time.Millisecond))
+	// The probe lstat-proves the bound socket (af's ssh masks it 0600) — the
+	// test's listener binds under its own umask, so tighten it the same way.
+	require.NoError(t, os.Chmod(sockPath, 0o600))
+	p := &sandboxProvisioner{socketPath: sockPath}
+	p.setTunnel(tunnelChildOnMyGroup(t))
+	require.NoError(t, waitForSandboxTunnelWithin(p, 2*time.Second, 20*time.Millisecond))
 }
 
-func freeLocalAddrForTest(t *testing.T) string {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+// ...and a listener that ANSWERS but does not descend from the tunnel's own
+// spawn is refused: "ready" is never reported for an endpoint af cannot prove
+// is its own ssh child, and the error says so rather than blaming the
+// transport (#7495).
+func TestSandboxTunnelProbeRefusesAForeignListener(t *testing.T) {
+	sockPath := testguard.SocketPath(t, "foreign-probe.sock")
+	ln, err := net.Listen("unix", sockPath)
 	require.NoError(t, err)
-	addr := ln.Addr().String()
-	require.NoError(t, ln.Close())
-	return addr
-}
+	go func() {
+		for {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	defer func() { _ = ln.Close() }()
 
-func listenLocalForTest(t *testing.T) net.Listener {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	return ln
+	// The listener is this test process; the provisioner's tunnel is a real
+	// child in a DIFFERENT process group — exactly a foreign holder.
+	fakeChild := exec.Command("sleep", "30")
+	fakeChild.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	require.NoError(t, fakeChild.Start())
+	t.Cleanup(func() {
+		_ = fakeChild.Process.Kill()
+		_ = fakeChild.Wait()
+	})
+	p := &sandboxProvisioner{socketPath: sockPath}
+	p.setTunnel(&tunnelChild{cmd: fakeChild, done: make(chan struct{})})
+
+	err = waitForSandboxTunnelWithin(p, 300*time.Millisecond, 30*time.Millisecond)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not provably af's own")
 }
 
 // Codex 3725079692: sandbox_ssh is a free-form shell command, so a wrapper can
@@ -257,10 +304,39 @@ func TestSandboxReapScriptKillsByIdentityAndGatesTheRemoval(t *testing.T) {
 	assert.Contains(t, noPID, "| tr 'a-z' 'A-Z'")
 }
 
-// Codex 3725079706: the local port is reserved by binding :0 and closing it, so
-// another process can win it in the gap. Without ExitOnForwardFailure, ssh stays
-// up after a FAILED bind and the readiness probe connects to the competing
-// listener — reporting a healthy tunnel owned by an unrelated process.
+// #7770: a ':'-bearing session dir could not be its own pane-PATH entry, so
+// provision staged a colon-free indirection outside the dir the rm reaps —
+// under $HOME/.af-path or an unpredictable mktemp root nothing re-derives, so
+// the reap removes exactly the persisted panePathDir, then its parent when it
+// empties. The link rm is best-effort and never masks the session dir's own
+// rm status, which stays the group's answer.
+func TestSandboxReapScriptRemovesThePanePathIndirection(t *testing.T) {
+	p := &sandboxProvisioner{
+		sessionDir:  "/srv/af:sessions/work.abc123",
+		panePathDir: "/tmp/af-path.aBcDeF/sess-0123456789abcdef",
+	}
+	script, _ := p.reapScript("a1b2c3d4")
+
+	assert.Contains(t, script, `if [ -L "$l" ] && [ "$(readlink "$l")" = `+shellQuote("/srv/af:sessions/work.abc123")+" ]; then rm -f -- \"$l\"",
+		"the link is removed only after proving it is af's: a symlink still pointing at THIS session dir (#7787)")
+	assert.Contains(t, script, "l="+shellQuote("/tmp/af-path.aBcDeF/sess-0123456789abcdef"),
+		"the persisted panePathDir — or the orphan's own marker — names the link")
+	assert.Contains(t, script, "rmdir -- "+shellQuote("/tmp/af-path.aBcDeF"),
+		"and the link's parent — a .af-path dir or the mktemp root — is dropped when it empties")
+	assert.Contains(t, script, `rc=$?; l=`+shellQuote("/tmp/af-path.aBcDeF/sess-0123456789abcdef"),
+		"the link removal runs only after the dir rm's status is latched, so it can never mask it")
+
+	// No recorded indirection — a colon-free session dir or a row that
+	// predates the field — composes no link removal.
+	plain, _ := (&sandboxProvisioner{sessionDir: "/remote/af-session"}).reapScript("a1b2c3d4")
+	assert.NotContains(t, plain, ".af-path",
+		"a colon-free session dir has no indirection to remove")
+}
+
+// A forward that cannot bind must kill the child rather than leave it up:
+// without ExitOnForwardFailure, ssh stays up after a FAILED bind and the
+// readiness probe connects to whatever already held the endpoint — reporting
+// a healthy tunnel owned by an unrelated process.
 func TestSandboxTunnelRefusesToOutliveAFailedForward(t *testing.T) {
 	p := &sandboxProvisioner{sshCmd: "ssh host"}
 	// Reach the composed command without starting it: the flag must be present
@@ -271,9 +347,9 @@ func TestSandboxTunnelRefusesToOutliveAFailedForward(t *testing.T) {
 	// the lifeline and direct spawn shapes alike), so that is the file pinned.
 	src, err := os.ReadFile("sandbox_tunnel.go")
 	require.NoError(t, err)
-	assert.Contains(t, string(src), `-o ExitOnForwardFailure=yes -N -L`,
+	assert.Contains(t, string(src), `-o ExitOnForwardFailure=yes`,
 		"spawnTunnel must pass ExitOnForwardFailure so a lost bind kills the child instead of "+
-			"leaving the probe to succeed against whoever won the port")
+			"leaving the probe to succeed against whatever held the endpoint")
 }
 
 // Codex 3725178152: the first sentinel was a fixed string echoed verbatim, and
@@ -477,17 +553,19 @@ const sandboxOrphanGuard = 8 * time.Second
 // exits 0 — so CombinedOutput() returns exec.ErrWaitDelay after
 // sandboxTunnelWaitDelay while the buffer already holds printCmd's output. The
 // straggler is killed on cleanup so a regression cannot leak it past the test.
-func stubSSHStraggler(t *testing.T, printCmd string) string {
+// The returned pidFile holds the straggler's pid so a test can assert on its
+// liveness after the run.
+func stubSSHStraggler(t *testing.T, printCmd string) (sshPath, pidFile string) {
 	t.Helper()
 	dir := t.TempDir()
-	pidFile := filepath.Join(dir, "straggler.pid")
+	pidFile = filepath.Join(dir, "straggler.pid")
 	body := "#!/usr/bin/env bash\n" +
 		printCmd + "\n" +
 		"sleep 30 &\n" +
 		"echo $! > " + shellQuote(pidFile) + "\n" +
 		"exit 0\n"
-	path := filepath.Join(dir, "ssh")
-	require.NoError(t, os.WriteFile(path, []byte(body), 0o755))
+	sshPath = filepath.Join(dir, "ssh")
+	require.NoError(t, os.WriteFile(sshPath, []byte(body), 0o755))
 	t.Cleanup(func() {
 		data, rerr := os.ReadFile(pidFile)
 		if rerr != nil {
@@ -501,7 +579,7 @@ func stubSSHStraggler(t *testing.T, printCmd string) string {
 			_ = proc.Kill()
 		}
 	})
-	return path
+	return sshPath, pidFile
 }
 
 // TestSandboxRunNormalizesErrWaitDelayToNilWhenOrphanHoldsPipe drives the REAL
@@ -514,7 +592,7 @@ func stubSSHStraggler(t *testing.T, printCmd string) string {
 // a timeout. Before the fix this returned "...timed out...: context deadline
 // exceeded"; after, it returns the complete output and no error.
 func TestSandboxRunNormalizesErrWaitDelayToNilWhenOrphanHoldsPipe(t *testing.T) {
-	ssh := stubSSHStraggler(t, "printf 'AF-SANDBOX-ANSWER\\n'")
+	ssh, _ := stubSSHStraggler(t, "printf 'AF-SANDBOX-ANSWER\\n'")
 	p := &sandboxProvisioner{sshCmd: ssh}
 
 	var (
@@ -540,6 +618,56 @@ func TestSandboxRunNormalizesErrWaitDelayToNilWhenOrphanHoldsPipe(t *testing.T) 
 	assert.GreaterOrEqual(t, elapsed, sandboxTunnelWaitDelay-500*time.Millisecond,
 		"the return must wait at least sandboxTunnelWaitDelay for the orphan's pipe")
 	assert.Less(t, elapsed, sandboxOrphanGuard, "and must not block on the straggler's full sleep")
+}
+
+// TestSandboxRunReapsStragglerOnNormalCompletion pins the process-group reap
+// contract for runCommand: a descendant that outlived the leader on a SUCCESSFUL
+// run — the ErrWaitDelay case, where the child exited 0 and only a backgrounded
+// transport child held the capture pipe past WaitDelay — must be SIGKILLed by
+// execgroup.Reap, not left running. Without the reap this site alone among the
+// bounded runners leaked a wedged `af ssh-relay`/ProxyCommand holding open
+// upstream connections after a step that reported success; the survivor is a
+// local process with no observable effect on the current command's result, which
+// is why the leak went undetected.
+//
+// The stub orphans a `sleep 30 &` grandchild that inherits the capture pipe,
+// records its pid, and exits 0 — so CombinedOutput() returns exec.ErrWaitDelay
+// (normalized to nil) while the sleep survives. After runCommand returns the
+// recorded pid must be dead: the reap SIGKILLed the process group the leader
+// bound, reaching the grandchild. A regression that drops the reap leaves the
+// sleep alive for ~30s, re-parented to pid 1 — the leaked transport helper.
+func TestSandboxRunReapsStragglerOnNormalCompletion(t *testing.T) {
+	ssh, pidFile := stubSSHStraggler(t, "printf 'AF-SANDBOX-ANSWER\\n'")
+	p := &sandboxProvisioner{sshCmd: ssh}
+
+	var (
+		out []byte
+		err error
+	)
+	require.True(t, returnsWithinExec(sandboxOrphanGuard, func() {
+		out, err = p.Run(1*time.Second, "true", nil, true)
+	}), "runCommand must return within the guard — a missing WaitDelay would block on the straggler (#1967)")
+
+	require.NoError(t, err,
+		"a bare exec.ErrWaitDelay (child exited 0, output complete) must be normalized to nil")
+	assert.Contains(t, string(out), "AF-SANDBOX-ANSWER",
+		"the orphaned pipe-holder must not lose already-written output")
+
+	// The straggler must be DEAD: execgroup.Reap SIGKILLed the process group the
+	// leader bound, reaching the backgrounded grandchild that held the capture
+	// pipe. Without the reap the sleep would survive ~30s, re-parented to pid 1.
+	data, rerr := os.ReadFile(pidFile)
+	require.NoError(t, rerr, "the stub must have recorded the straggler's pid")
+	pid, perr := strconv.Atoi(strings.TrimSpace(string(data)))
+	require.NoError(t, perr)
+	require.Positive(t, pid, "the recorded straggler pid must be a real pid")
+	// Poll briefly: the reap sent SIGKILL, and the sleep takes a moment to die. A
+	// 3s window is ample for a SIGKILLed sleep and far below the 30s the
+	// straggler lives without the reap. A zombie counts as killed: under a
+	// container PID 1 that never collects orphans, kill(pid, 0) keeps succeeding
+	// on a sleep the reap did kill (see processGone).
+	assert.True(t, waitProcessGone(pid, sandboxReapObservationBudget),
+		"the straggler must be reaped (SIGKILLed) on normal completion — a survivor is a leaked transport helper")
 }
 
 // TestSandboxRunGenuineTimeoutWrapsAsDeadlineExceeded pins the path the fix must
@@ -640,7 +768,7 @@ func TestSandboxReapSentinelRoutingDependsOnRunCommandErrorIdentity(t *testing.T
 // of misrouting a completed reap into ErrWorkspaceStateUnknown (the bug, end to
 // end through the real transport).
 func TestSandboxReapLatchesRealErrWaitDelayOrphanEndToEnd(t *testing.T) {
-	ssh := stubSSHStraggler(t, `printf '%s' "${!#}" | grep -o 'af-sandbox-reaped-[0-9a-f]*' | tr 'a-z' 'A-Z'`)
+	ssh, _ := stubSSHStraggler(t, `printf '%s' "${!#}" | grep -o 'af-sandbox-reaped-[0-9a-f]*' | tr 'a-z' 'A-Z'`)
 	p := &sandboxProvisioner{sshCmd: ssh, sessionDir: "/remote/dir", remotePID: "77"}
 	p.runCommandFn = func(_ time.Duration, script string, stdin io.Reader, combined bool) ([]byte, error) {
 		return p.runCommand(1*time.Second, script, stdin, combined)

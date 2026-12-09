@@ -44,7 +44,7 @@ func TestHookProgressRetirementBoundsProgressLockOpen(t *testing.T) {
 		case <-entered:
 			select {
 			case <-drained:
-			case <-time.After(5 * time.Second):
+			case <-time.After(relocationTimeoutObservationBudget):
 				t.Error("teardown lock-file open did not drain")
 			}
 		default:
@@ -65,7 +65,7 @@ func TestHookProgressRetirementBoundsProgressLockOpen(t *testing.T) {
 	case <-entered:
 	case result := <-results:
 		t.Fatalf("teardown bypassed the bounded progress-lock opener: acquired=%v err=%v", result.acquired, result.err)
-	case <-time.After(5 * time.Second):
+	case <-time.After(relocationTimeoutObservationBudget):
 		t.Fatal("teardown did not reach progress-lock open")
 	}
 	select {
@@ -73,7 +73,7 @@ func TestHookProgressRetirementBoundsProgressLockOpen(t *testing.T) {
 		if result.acquired || !errors.Is(result.err, config.ErrLockTimeout) {
 			t.Fatalf("teardown lock result = acquired %v, err %v; want bounded timeout", result.acquired, result.err)
 		}
-	case <-time.After(3 * relocationIdentityTimeout.Load()):
+	case <-time.After(relocationTimeoutObservationBudget):
 		t.Fatal("teardown progress-lock open exceeded its bound")
 	}
 	releaseOnce.Do(func() { close(release) })

@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 )
 
@@ -22,6 +23,7 @@ const testSecretA = "refresh-token-AAAA"
 
 func writeAccount(t *testing.T, agent, secret string) sessionenv.Account {
 	t.Helper()
+	listBox1(t)
 	dir := t.TempDir()
 	rel := accountCredentialRel[agent][0]
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, filepath.Dir(rel)), 0o700))
@@ -38,8 +40,29 @@ func workspaceOn(t *testing.T, acct sessionenv.Account, host string) *sandboxWor
 	return &sandboxWorkspace{
 		shell:      localShell{},
 		SessionDir: t.TempDir(),
-		spec:       ProvisionSpec{Account: acct, AccountSyncHost: host},
+		spec:       ProvisionSpec{Account: acct, AccountSyncHost: host, AccountSyncTarget: box1Target},
 	}
+}
+
+// box1Target is where a transport composed from oneListedHost's box1 logs in:
+// what a workspace licensed as "box1" must dial for a send to be allowed (#7342).
+var box1Target = accountSyncTargetOf(sshConfigForHost(oneListedHost["box1"]))
+
+// listBox1 makes sure the global host list names box1, as oneListedHost has it,
+// so a workspace built by hand with AccountSyncHost "box1" and box1Target holds
+// a licence that is good at the send. A test that already listed box1 keeps its
+// AF home; any other gets a fresh one.
+func listBox1(t *testing.T) {
+	t.Helper()
+	if cfg, err := config.LoadConfig(); err == nil {
+		if _, ok := cfg.Hosts["box1"]; ok {
+			return
+		}
+	}
+	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	cfg := config.DefaultConfig()
+	cfg.Hosts = oneListedHost
+	require.NoError(t, config.SaveConfig(cfg))
 }
 
 func TestAccountSyncOnlyToAListedHost(t *testing.T) {
@@ -148,7 +171,7 @@ func TestAccountWriteBackRefusesAHostileArchive(t *testing.T) {
 			}
 			require.NoError(t, tw.Close())
 			w := &sandboxWorkspace{shell: fixedOutputShell{out: buf.Bytes()}, SessionDir: "/s",
-				spec: ProvisionSpec{Account: acct, AccountSyncHost: "box1"}}
+				spec: ProvisionSpec{Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target}}
 			_, err := w.pullAccountBack(time.Second)
 			require.Error(t, err)
 			got, _ := os.ReadFile(filepath.Join(acct.Dir, ".credentials.json"))
@@ -168,7 +191,7 @@ func (f fixedOutputShell) Run(time.Duration, string, io.Reader, bool) ([]byte, e
 func TestAccountEnvPointsTheAgentAtTheScopedDir(t *testing.T) {
 	acct := writeAccount(t, "claude", testSecretA)
 	w := &sandboxWorkspace{shell: &recordingShell{}, SessionDir: "/s", program: "claude",
-		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1"}}
+		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target}}
 	name, value, ok := w.accountEnv()
 	require.True(t, ok)
 	assert.Equal(t, "CLAUDE_CONFIG_DIR", name)
@@ -195,7 +218,7 @@ func TestRemoteLaunchIsolatesTheAccountFromTheHostsOwnIdentity(t *testing.T) {
 	acct := writeAccount(t, "claude", testSecretA)
 	sh := &recordingShell{}
 	w := &sandboxWorkspace{shell: sh, SessionDir: t.TempDir(), tokenRef: "ref", agentServerToken: "tok", program: "claude",
-		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1"}}
+		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target}}
 	require.NoError(t, w.writeRuntimeIdentity(time.Second))
 	envFile := filepath.Join(t.TempDir(), "af-identity.env")
 	require.NoError(t, os.WriteFile(envFile, []byte(sh.stdin[1]), 0o600))
@@ -221,7 +244,7 @@ func TestRemoteLaunchIsolatesTheAccountFromTheHostsOwnIdentity(t *testing.T) {
 func TestRemoteLaunchFailsClosedWithoutTheSessionScope(t *testing.T) {
 	acct := writeAccount(t, "claude", testSecretA)
 	w := &sandboxWorkspace{shell: &recordingShell{}, SessionDir: t.TempDir(), program: "claude",
-		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1"}}
+		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target}}
 	guard := w.accountLaunchGuard()
 	require.NotEmpty(t, guard)
 	run := func(env ...string) error {
@@ -261,10 +284,12 @@ func TestAgentServerLaunchScriptCarriesTheGuardBetweenIdentityAndStart(t *testin
 	acct := writeAccount(t, "claude", testSecretA)
 	sh := &recordingShell{}
 	w := &sandboxWorkspace{shell: sh, SessionDir: "/s", program: "claude",
-		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1"}}
+		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target}}
 	_ = w.startAgentServer(time.Second)
 	require.NotEmpty(t, sh.scripts)
-	script := sh.scripts[len(sh.scripts)-1]
+	// scripts[0] is the launch; a discarded-env report read-back (#7668)
+	// can follow it as a second command on the same shell.
+	script := sh.scripts[0]
 	identity := strings.Index(script, "af-identity.env")
 	guard := strings.Index(script, "account scope is not in place")
 	start := strings.Index(script, "nohup")
@@ -284,7 +309,7 @@ func TestAgentServerLaunchScriptCarriesTheGuardBetweenIdentityAndStart(t *testin
 func TestGeminiIdentityPinsSurviveTheLaunchFilters(t *testing.T) {
 	acct := writeAccount(t, "gemini", "gemini-cred")
 	w := &sandboxWorkspace{shell: &recordingShell{}, SessionDir: "/s", program: "gemini",
-		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1"}}
+		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target}}
 	// What the launch shell exports after sourcing the identity file.
 	env := []string{"PATH=/usr/bin", "GOOGLE_APPLICATION_CREDENTIALS=", "GOOGLE_GENAI_USE_VERTEXAI=",
 		"GOOGLE_GENAI_USE_GCA=", "GEMINI_API_KEY=", "GOOGLE_API_KEY=", "GEMINI_CLI_HOME=" + w.AccountDir()}
@@ -311,6 +336,78 @@ func TestGeminiIdentityPinsSurviveTheLaunchFilters(t *testing.T) {
 
 	plain := &sandboxWorkspace{shell: &recordingShell{}, SessionDir: "/s", spec: ProvisionSpec{Title: "t"}}
 	assert.Empty(t, plain.accountPassthroughNames())
+}
+
+// #7555's keep-if-set, decided where the value lives: the identity file's
+// conditional lines run in the remote launch shell, against the remote login
+// environment — the daemon cannot see it, so it emits a test the remote shell
+// evaluates. A name the operator forwarded keeps whatever their remote env set
+// — a deliberate EMPTY included, because ${NAME+x} is true for defined-empty —
+// while an unforwarded name is remote ambient state and pinned unconditionally.
+func TestAccountScrubEnv_LoaderNamesAreConditionalOnPassthrough(t *testing.T) {
+	acct := writeAccount(t, "gemini", "gemini-cred")
+	loader := sessionenv.AccountLoaderFilledNames("gemini")
+	require.NotEmpty(t, loader)
+
+	forwarded := &sandboxWorkspace{shell: &recordingShell{}, SessionDir: "/s", program: "gemini",
+		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target,
+			SessionEnvPassthrough: []string{"GIT_CONFIG_COUNT", "CLOUD_SHELL"}}}
+	scrub := forwarded.accountScrubEnv()
+	for _, name := range loader {
+		if name == "GIT_CONFIG_COUNT" || name == "CLOUD_SHELL" {
+			require.Contains(t, scrub, "[ -n \"${"+name+"+x}\" ] || "+name+"=",
+				"a forwarded name is decided remotely: the conditional keeps the remote value (an empty one included)")
+		} else {
+			require.Contains(t, scrub, "\n"+name+"=\n",
+				"an unforwarded name is remote ambient state: pinned unconditionally")
+			require.NotContains(t, scrub, "${"+name+"+x}\" ] || ",
+				"an unforwarded name must never get the ||-conditional (the #7668 detection probe's &&-form is not a pin decision)")
+		}
+	}
+	// Identity pins stay unconditional — a forwarded value can never resurrect one.
+	require.Contains(t, scrub, "GEMINI_API_KEY=\n")
+
+	plain := &sandboxWorkspace{shell: &recordingShell{}, SessionDir: "/s", program: "gemini",
+		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target}}
+	scrub = plain.accountScrubEnv()
+	for _, name := range loader {
+		require.Contains(t, scrub, "\n"+name+"=\n", "%s: unforwarded means unconditionally pinned", name)
+	}
+}
+
+// The conditional's semantics, executed the way the launch shell runs it: under
+// `set -a` against a remote login environment. A forwarded name with a remote
+// value keeps it — including a defined-EMPTY one, which ${NAME+x} reads as set
+// — and an unforwarded name is neutralized whatever the remote env held.
+func TestAccountScrubEnv_ConditionalRunsInTheRemoteEnvironment(t *testing.T) {
+	acct := writeAccount(t, "gemini", "gemini-cred")
+	w := &sandboxWorkspace{shell: &recordingShell{}, SessionDir: "/s", program: "gemini",
+		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target,
+			SessionEnvPassthrough: []string{"GIT_CONFIG_COUNT", "CLOUD_SHELL", "GCE_METADATA_IP"}}}
+	envFile := filepath.Join(t.TempDir(), "af-identity.env")
+	require.NoError(t, os.WriteFile(envFile, []byte(w.accountScrubEnv()), 0o600))
+
+	// The remote login env: GIT_CONFIG_COUNT forwarded+valued, CLOUD_SHELL
+	// forwarded+defined-EMPTY, GCE_METADATA_IP forwarded but unset remotely,
+	// GCE_METADATA_HOST NOT forwarded but set remotely (ambient, must die).
+	script := "set -a && . " + shellQuote(envFile) + " && set +a || exit 1; " +
+		`for n in GIT_CONFIG_COUNT CLOUD_SHELL GCE_METADATA_IP GCE_METADATA_HOST GIT_CONFIG_PARAMETERS; do` +
+		` eval "v=\${$n+x}"; if [ "$v" = x ]; then eval "printf '%s=%s\n' $n \"\${$n}\""; else echo "$n=<unset>"; fi; done`
+	run := func(env ...string) string {
+		cmd := exec.Command("sh", "-c", script)
+		cmd.Env = append([]string{"PATH=/usr/bin:/bin"}, env...)
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+		return string(out)
+	}
+	got := run(
+		"GIT_CONFIG_COUNT=1", "CLOUD_SHELL=", "GCE_METADATA_HOST=ambient-host",
+		"GIT_CONFIG_PARAMETERS=ambient-params")
+	assert.Contains(t, got, "GIT_CONFIG_COUNT=1\n", "a forwarded remote value is the operator's claim — kept")
+	assert.Contains(t, got, "CLOUD_SHELL=\n", "a forwarded DEFINED-EMPTY is kept: ${NAME+x} reads it as set")
+	assert.Contains(t, got, "GCE_METADATA_IP=\n", "forwarded but unset remotely: pinned empty, not removed")
+	assert.Contains(t, got, "GCE_METADATA_HOST=\n", "unforwarded: the remote ambient value is neutralized")
+	assert.Contains(t, got, "GIT_CONFIG_PARAMETERS=\n", "unforwarded: the remote ambient value is neutralized")
 }
 
 // A fresh gemini scope must start without the authentication picker: the Google-login
@@ -387,7 +484,7 @@ func TestAccountScopeMarkerReachesTheAgentServerOnly(t *testing.T) {
 	acct := writeAccount(t, "claude", testSecretA)
 	sh := &recordingShell{}
 	w := &sandboxWorkspace{shell: sh, SessionDir: t.TempDir(), tokenRef: "ref", agentServerToken: "tok", program: "claude",
-		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1"}}
+		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target}}
 	require.NoError(t, w.writeRuntimeIdentity(time.Second))
 	assert.Contains(t, sh.stdin[1], AccountScopeAgentEnv+"='claude'", "the identity file marks the launch account-scoped")
 
@@ -411,7 +508,7 @@ func TestRemoteLaunchNeutralizesHostCloudAuthSelectors(t *testing.T) {
 	acct := writeAccount(t, "claude", testSecretA)
 	sh := &recordingShell{}
 	w := &sandboxWorkspace{shell: sh, SessionDir: t.TempDir(), tokenRef: "ref", agentServerToken: "tok", program: "claude",
-		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1"}}
+		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target}}
 	require.NoError(t, w.writeRuntimeIdentity(time.Second))
 	envFile := filepath.Join(t.TempDir(), "af-identity.env")
 	require.NoError(t, os.WriteFile(envFile, []byte(sh.stdin[1]), 0o600))
@@ -466,4 +563,199 @@ func TestRemoteLaunchNeutralizesHostCloudAuthSelectors(t *testing.T) {
 	ok.Env = append(os.Environ(), "CLAUDE_CONFIG_DIR="+w.AccountDir())
 	o, gerr := ok.CombinedOutput()
 	require.NoError(t, gerr, string(o))
+}
+
+// TestAccountScrubEnv_ProxyCaseTwinReseat: the remote scrub honors the same
+// case-twin rule applyAccount enforces on the local/docker paths — a
+// forwarded proxy spelling exempts its twin from the unconditional pin and
+// reseats it to the forwarded spelling's value, emitted after every loader
+// line so the expansion sees the kept value.
+func TestAccountScrubEnv_ProxyCaseTwinReseat(t *testing.T) {
+	acct := writeAccount(t, "gemini", "gemini-cred")
+	w := &sandboxWorkspace{shell: &recordingShell{}, SessionDir: "/s", program: "gemini",
+		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target,
+			SessionEnvPassthrough: []string{"HTTPS_PROXY", "no_proxy"}}}
+	scrub := w.accountScrubEnv()
+	require.Contains(t, scrub, "https_proxy=\"$HTTPS_PROXY\"\n",
+		"forwarded HTTPS_PROXY reseats its lowercase twin")
+	require.Contains(t, scrub, "NO_PROXY=\"$no_proxy\"\n",
+		"forwarded no_proxy reseats its uppercase twin")
+	require.NotContains(t, scrub, "\nhttps_proxy=\n",
+		"the twin must not take the unconditional pin")
+	require.NotContains(t, scrub, "\nNO_PROXY=\n")
+	// Unrelated pair members still pin; the reseat runs after every loader line.
+	require.Contains(t, scrub, "\nhttp_proxy=\n")
+	require.Contains(t, scrub, "\nHTTP_PROXY=\n")
+	require.Less(t, strings.LastIndex(scrub, "no_proxy="), strings.LastIndex(scrub, "NO_PROXY=\"$no_proxy\""),
+		"the reseat must run after the twin's own keep-if-set line")
+}
+
+// TestAccountScrubEnv_ForwardedTwinReseatsToSibling: when BOTH spellings are
+// forwarded and only the sibling is set remotely, the twin's keep-if-set
+// line must reseat to the sibling's remote value — a `NAME=` blank would
+// reach applyAccount as an explicit empty and a lowercase-preferring
+// reader would lose the operator's proxy (Codex P2 on 8dcd89757).
+func TestAccountScrubEnv_ForwardedTwinReseatsToSibling(t *testing.T) {
+	acct := writeAccount(t, "gemini", "gemini-cred")
+	w := &sandboxWorkspace{shell: &recordingShell{}, SessionDir: "/s", program: "gemini",
+		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target,
+			SessionEnvPassthrough: []string{"HTTPS_PROXY", "https_proxy", "http_proxy"}}}
+	scrub := w.accountScrubEnv()
+	require.Contains(t, scrub,
+		"[ -n \"${https_proxy+x}\" ] || https_proxy=\"$HTTPS_PROXY\"\n",
+		"a forwarded twin reseats to its forwarded sibling's remote value")
+	require.NotContains(t, scrub, "|| https_proxy=\n",
+		"the twin must not take the forwarded-but-unset blank")
+	require.Contains(t, scrub, "[ -n \"${http_proxy+x}\" ] || http_proxy=\n",
+		"a twin whose sibling was never forwarded still takes the ordinary keep-if-set line")
+}
+
+// The #7668 detection block is the remote half of the mount path's
+// overridden-env notice, run where only the remote shell can see the
+// operator's login environment: it must evaluate BEFORE the pins it
+// precedes (a `${NAME+x}` probe after `NAME=` is always true), and its
+// report carries names only — a discarded value can be a credential or an
+// internal proxy address, so it must never reach a file the daemon reads
+// back.
+func TestAccountScrubEnv_DiscardedReportIsNamesOnlyAndPrePin(t *testing.T) {
+	acct := writeAccount(t, "gemini", "gemini-cred")
+	const secretProxy = "http://s3cr3t.corp.internal:8888"
+	const secretProject = "s3cr3t-internal-proj-do-not-log"
+	dir := t.TempDir()
+	w := &sandboxWorkspace{shell: &recordingShell{}, SessionDir: dir, program: "gemini",
+		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target,
+			SessionEnvPassthrough: []string{"HTTPS_PROXY"}}}
+	scrub := w.accountScrubEnv()
+
+	// Structural: the detection block precedes the first pin it probes for,
+	// and clears any previous report before probing.
+	require.Less(t, strings.Index(scrub, "rm -f "), strings.Index(scrub, "${HTTP_PROXY+x}"),
+		"the report's rm precedes every probe — each launch reports its own launch")
+	require.Less(t, strings.Index(scrub, "${HTTP_PROXY+x}"), strings.Index(scrub, "\nHTTP_PROXY="),
+		"a ${NAME+x} probe must run before the pin — after it the answer is always 'set'")
+	require.Contains(t, scrub, "af-discarded-env.names")
+
+	// Executable: run the env file the way the launch shell sources it,
+	// against a remote login environment holding sentinel values.
+	envFile := filepath.Join(dir, "af-identity.env")
+	require.NoError(t, os.WriteFile(envFile, []byte(scrub), 0o600))
+	cmd := exec.Command("sh", "-c", "set -a && . "+shellQuote(envFile)+" && set +a")
+	cmd.Env = []string{
+		"PATH=/usr/bin:/bin",
+		"HTTP_PROXY=" + secretProxy,
+		"GOOGLE_CLOUD_PROJECT=" + secretProject,
+		"HTTPS_PROXY=http://corp:3128", // forwarded → claimed, not a discard
+		"https_proxy=http://low:3128",  // unforwarded twin → reseated to $HTTPS_PROXY
+	}
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+
+	report, err := os.ReadFile(filepath.Join(dir, discardedEnvReportName))
+	require.NoError(t, err)
+	names := strings.Fields(string(report))
+	require.Contains(t, names, "HTTP_PROXY")
+	require.Contains(t, names, "GOOGLE_CLOUD_PROJECT")
+	require.NotContains(t, names, "HTTPS_PROXY",
+		"a forwarded name is claimed — never reported as discarded")
+	require.NotContains(t, names, "https_proxy",
+		"reseated to the forwarded twin's remote value — an operator value arrives")
+	for _, sentinel := range []string{secretProxy, secretProject} {
+		require.NotContains(t, string(report), sentinel,
+			"the report is names-only: a value must never reach it")
+	}
+}
+
+// A report left over from the session dir's previous life — or planted as a
+// symlink into something a credential read would follow — must never leak
+// into a later launch's notice: the env file's `rm -f` removes it before
+// probing, and a launch that drops nothing leaves no file at all (#7668
+// R3).
+func TestAccountScrubEnv_StaleOrSymlinkReportIsRemoved(t *testing.T) {
+	acct := writeAccount(t, "gemini", "gemini-cred")
+	dir := t.TempDir()
+	victim := filepath.Join(dir, "victim.txt")
+	require.NoError(t, os.WriteFile(victim, []byte("untouched"), 0o600))
+	reportPath := filepath.Join(dir, discardedEnvReportName)
+	require.NoError(t, os.Symlink(victim, reportPath))
+
+	w := &sandboxWorkspace{shell: &recordingShell{}, SessionDir: dir, program: "gemini",
+		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target}}
+	envFile := filepath.Join(dir, "af-identity.env")
+	require.NoError(t, os.WriteFile(envFile, []byte(w.accountScrubEnv()), 0o600))
+
+	// Nothing in this remote login environment is a discard, so the rm must
+	// be the only thing that touches the path: the symlink — and through it
+	// the victim — is gone or harmless, and no report exists afterwards.
+	cmd := exec.Command("sh", "-c", "set -a && . "+shellQuote(envFile)+" && set +a")
+	cmd.Env = []string{"PATH=/usr/bin:/bin"}
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+	data, rerr := os.ReadFile(victim)
+	require.NoError(t, rerr)
+	require.Equal(t, "untouched", string(data), "the write must never go through a planted symlink")
+	_, statErr := os.Lstat(reportPath)
+	require.True(t, os.IsNotExist(statErr), "a launch with no discards leaves no report — stale content can never re-warn")
+}
+
+// The daemon-side read-back is the hostile half of R3: the report lives in
+// the session dir the sandbox can write, so anything in it that is not in
+// af's own per-launch discard set must never reach the log — token-shaped
+// fields, config-root names, forwarded names, or an oversized dump — and
+// removing the read-back must leave this test failing.
+func TestWarnDiscardedAccountEnvNames_ReportReadBackTrustsOnlyAfSet(t *testing.T) {
+	acct := writeAccount(t, "gemini", "gemini-cred")
+	dir := t.TempDir()
+	report := "ghp_FAKEtoken123 sk_live_abc123 hunter2 AKIAIOSFODNN7EXAMPLE " +
+		"GEMINI_CLI_HOME HTTPS_PROXY HTTP_PROXY " + strings.Repeat("X", 300000)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, discardedEnvReportName), []byte(report), 0o600))
+
+	w := &sandboxWorkspace{shell: localShell{}, SessionDir: dir, program: "gemini",
+		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target,
+			SessionEnvPassthrough: []string{"HTTPS_PROXY"}}}
+	buf := captureWarningLog(t)
+	w.warnDiscardedAccountEnvNames(time.Minute)
+	out := buf.String()
+
+	require.Contains(t, out, "HTTP_PROXY",
+		"a report field that IS in af's computed set still warns — the read-back must run")
+	for _, foreign := range []string{
+		"ghp_FAKEtoken123", "sk_live_abc123", "hunter2", "AKIAIOSFODNN7EXAMPLE",
+		"GEMINI_CLI_HOME", "HTTPS_PROXY",
+	} {
+		require.NotContains(t, out, foreign,
+			"only names in this launch's computed set may reach the log")
+	}
+	require.Less(t, len(out), 8192, "the read-back is bounded: an oversized report cannot flood the log")
+}
+
+// The notice is scoped to gemini account sessions (#7668): a claude scope's
+// identity file carries no detection block and its launch warns nothing.
+func TestAccountScrubEnv_NoDetectionBlockForNonGemini(t *testing.T) {
+	acct := writeAccount(t, "claude", testSecretA)
+	w := &sandboxWorkspace{shell: &recordingShell{}, SessionDir: "/s", program: "claude",
+		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target}}
+	require.NotContains(t, w.accountScrubEnv(), "af-discarded-env",
+		"the remote detection block is emitted for gemini account sessions only")
+}
+
+// The read-back is WIRED, not just callable: startAgentServer emits the
+// notice from the report the remote env file's detection block wrote.
+// Removing the call must fail this test — the launch itself can fail (no
+// af binary exists under localShell) and the warning still fires, exactly
+// like the mount path's warn-before-dependent-steps placement.
+func TestStartAgentServer_WarnsFromTheDiscardedReport(t *testing.T) {
+	acct := writeAccount(t, "gemini", "gemini-cred")
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, discardedEnvReportName),
+		[]byte("HTTP_PROXY GEMINI_API_KEY"), 0o600))
+	w := &sandboxWorkspace{shell: localShell{}, SessionDir: dir, tokenRef: "ref", agentServerToken: "tok", program: "gemini",
+		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target}}
+
+	buf := captureWarningLog(t)
+	_ = w.startAgentServer(time.Second) // the launch fails without an af binary; the notice must still fire
+	out := buf.String()
+	require.Contains(t, out, "HTTP_PROXY")
+	require.Contains(t, out, "account sessions always ignore",
+		"pinned names are named without the remedy that cannot restore them")
+	require.Contains(t, out, "GEMINI_API_KEY")
 }

@@ -3,12 +3,15 @@ package session
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -84,7 +87,11 @@ func (w *sandboxWorkspace) accountEnv() (name, value string, ok bool) {
 }
 
 // accountSyncApplies reports whether this provision carries an account, and
-// refuses — before anything is sent — when it has no licence to.
+// refuses when it holds no recorded licence. On its own it licenses only the
+// READ-BACK (and the removal that follows it): credentials already on a host
+// must stay readable and removable after the operator takes that host out of
+// the list. A SEND asks accountSendApplies, which adds the live check that the
+// licensed entry still names the machine the transport reaches (#7342).
 func (w *sandboxWorkspace) accountSyncApplies() (bool, error) {
 	if w.spec.Account.Dir == "" {
 		return false, nil
@@ -103,7 +110,7 @@ func (w *sandboxWorkspace) accountSyncApplies() (bool, error) {
 // syncAccountIn copies the account's credential files into the session-scoped
 // directory. A no-op without an account; an error without a licence.
 func (w *sandboxWorkspace) syncAccountIn(timeout time.Duration) error {
-	apply, err := w.accountSyncApplies()
+	apply, err := w.accountSendApplies()
 	if err != nil || !apply {
 		return err
 	}
@@ -211,6 +218,30 @@ func (w *sandboxWorkspace) writeBackAccount(timeout time.Duration) (accountWrite
 	return w.writeBackAccountFrom(w.AccountDir(), timeout)
 }
 
+// accountReadBackStderr returns the stderr a failed read-back command captured,
+// collapsed to one line, or "" when the failure carries none. It travels on the
+// *exec.ExitError for a command that exited, and on RunLimited's
+// capturedStderrError for one that timed out (#7323). RunLimited attaches the bounded ssh/remote stderr it captured to the
+// *exec.ExitError it returns, and the unbounded shell path's execgroup.Output
+// does the same, so the operator's warning log can carry what the host actually
+// said ("Permission denied", "Connection refused", a tar error) instead of only
+// "exit status N" — %v on an *exec.ExitError renders only the bare status. The
+// full bytes stay on Stderr for errors.As; this is the one-line form the
+// "reading account … back from the host failed" message embeds, the same way
+// syncAccountIn and reap embed captured output.
+func accountReadBackStderr(err error) string {
+	var captured []byte
+	var timedOut *capturedStderrError
+	var ee *exec.ExitError
+	switch {
+	case errors.As(err, &timedOut):
+		captured = timedOut.stderr
+	case errors.As(err, &ee):
+		captured = ee.Stderr
+	}
+	return strings.Join(strings.Fields(string(captured)), " ")
+}
+
 // writeBackAccountFrom is writeBackAccount for a scope directory other than the
 // live one: the account handoff reads the OUTGOING account from the directory it
 // was rotated to, with the same allowlist, bound, validation and CAS.
@@ -247,6 +278,9 @@ func (w *sandboxWorkspace) writeBackAccountFrom(dir string, timeout time.Duratio
 	if err != nil {
 		if errors.Is(err, ErrOutputOverLimit) {
 			return res, fmt.Errorf("account %q write-back refused: the host sent more than the %d-byte bound: %w", w.spec.Account.Name, limit, err)
+		}
+		if detail := accountReadBackStderr(err); detail != "" {
+			return res, fmt.Errorf("reading account %q back from the host failed: %s: %w", w.spec.Account.Name, detail, err)
 		}
 		return res, fmt.Errorf("reading account %q back from the host failed: %w", w.spec.Account.Name, err)
 	}
@@ -521,8 +555,111 @@ func writeFileAtomic0600(path string, data []byte) error {
 // the 0600 identity file the launch shell sources — the docker backend's shape.
 func (w *sandboxWorkspace) accountScrubEnv() string {
 	var b strings.Builder
+	// #7668: the once-per-session notice the credential-mount path emits on
+	// the daemon must run HERE for a remote session, because the remote
+	// login environment is invisible to the daemon. The detection has to
+	// precede every pin below — `${NAME+x}` after a `NAME=` line is always
+	// true — and it writes names only, never a value: a value could be a
+	// credential or an internal proxy address. The launch step reads the
+	// report back and names the names to the operator with the remedy.
+	// `rm -f` first makes the report reflect THIS launch alone: it clears a
+	// stale file from the dir's previous life and a planted symlink alike
+	// (rm removes the link itself before `>` would follow it).
+	if discarded := sessionenv.AccountDiscardedEnvNames(w.spec.Account.Agent, w.spec.SessionEnvPassthrough); len(discarded) > 0 && w.spec.Account.Agent == discardedWarningAgent {
+		report := shellQuote(w.DiscardedEnvReportPath())
+		b.WriteString("( rm -f " + report + "; _af_dropped=\n")
+		// The twin claim the scrub below performs: an unforwarded proxy
+		// spelling whose case twin is forwarded is reseated to the twin's
+		// remote value, so its own value being replaced is only a discard
+		// when the twin has no remote value to deliver.
+		twins := make(map[string]string, 2*len(sessionenv.ProxyEnvCasePairs))
+		for _, pair := range sessionenv.ProxyEnvCasePairs {
+			twins[pair[0]] = pair[1]
+			twins[pair[1]] = pair[0]
+		}
+		forwarded := make(map[string]struct{}, len(w.spec.SessionEnvPassthrough))
+		for _, name := range w.spec.SessionEnvPassthrough {
+			forwarded[name] = struct{}{}
+		}
+		for _, name := range discarded {
+			probe := "[ -n \"${" + name + "+x}\" ]"
+			if twin, isPair := twins[name]; isPair {
+				if _, twinForwarded := forwarded[twin]; twinForwarded {
+					probe += " && [ ! -n \"$" + twin + "\" ]"
+				}
+			}
+			b.WriteString(probe + " && _af_dropped=\"$_af_dropped " + name + "\"\n")
+		}
+		b.WriteString("[ -n \"$_af_dropped\" ] && printf '%s\\n' \"$_af_dropped\" > " + report + "\n)\n")
+	}
+	// The valued names take their first-party default, not `NAME=`: they are
+	// `??`-family reads that treat defined-empty as a real broken value, so
+	// blanking them here would break the agent exactly the way the class
+	// exists to prevent (#7531, #7662 — the remote file must say what
+	// ApplyAccount would install).
+	valued := sessionenv.AccountEnvironmentValues(w.spec.Account.Agent)
 	for _, name := range w.accountPinnedNames() {
+		if _, isValued := valued[name]; isValued {
+			continue
+		}
 		b.WriteString(name + "=\n")
+	}
+	valuedNames := make([]string, 0, len(valued))
+	for name := range valued {
+		valuedNames = append(valuedNames, name)
+	}
+	sort.Strings(valuedNames)
+	for _, name := range valuedNames {
+		b.WriteString(name + "=" + shellQuote(valued[name]) + "\n")
+	}
+	// The keep-if-set names are decided in the remote launch shell, where the
+	// forwarded value actually lives: a name the operator forwarded keeps
+	// whatever their own login environment set — including a deliberate empty
+	// (`${NAME+x}` is true for a defined-empty value, so the conditional never
+	// clobbers one) — while an unforwarded name is remote ambient state the
+	// boundary neutralizes unconditionally (#7555).
+	passthrough := make(map[string]struct{}, len(w.spec.SessionEnvPassthrough))
+	for _, name := range w.spec.SessionEnvPassthrough {
+		passthrough[name] = struct{}{}
+	}
+	// A forwarded proxy spelling claims its case twin too, exactly as
+	// applyAccount does on the local/docker paths (#7665): the twin is
+	// reseated to the forwarded spelling's value — after every loader line,
+	// so the expansion sees the kept value — rather than pinned empty where
+	// a lowercase-preferring reader would lose the operator's proxy.
+	twinOf := make(map[string]string, 2*len(sessionenv.ProxyEnvCasePairs))
+	for _, pair := range sessionenv.ProxyEnvCasePairs {
+		twinOf[pair[0]] = pair[1]
+		twinOf[pair[1]] = pair[0]
+	}
+	var reseat []string
+	for _, name := range sessionenv.AccountLoaderFilledNames(w.spec.Account.Agent) {
+		if _, forwarded := passthrough[name]; forwarded {
+			// A forwarded proxy spelling whose twin is also forwarded
+			// reseats to the twin's remote value rather than blanking —
+			// `NAME=` would reach applyAccount as an explicit empty and a
+			// lowercase-preferring reader would lose the operator's proxy
+			// (the docker-path fix's remote twin). A remote-defined twin —
+			// including a deliberate empty — is kept untouched.
+			if twin, isPair := twinOf[name]; isPair {
+				if _, twinForwarded := passthrough[twin]; twinForwarded {
+					b.WriteString("[ -n \"${" + name + "+x}\" ] || " + name + "=\"$" + twin + "\"\n")
+					continue
+				}
+			}
+			b.WriteString("[ -n \"${" + name + "+x}\" ] || " + name + "=\n")
+			continue
+		}
+		if twin, isPair := twinOf[name]; isPair {
+			if _, twinForwarded := passthrough[twin]; twinForwarded {
+				reseat = append(reseat, name+"=\"$"+twin+"\"\n")
+				continue
+			}
+		}
+		b.WriteString(name + "=\n")
+	}
+	for _, line := range reseat {
+		b.WriteString(line)
 	}
 	return b.String()
 }
@@ -650,6 +787,153 @@ func accountScopeSeed(agent string) map[string][]byte {
 	return map[string][]byte{
 		".gemini/settings.json": []byte(`{"security":{"auth":{"selectedType":"oauth-personal"}}}` + "\n"),
 	}
+}
+
+// accountStageSeed is the non-credential seed for a STAGED swap scope: the
+// provision-time accountScopeSeed plus, for the agents that DISCOVER af's
+// guidance under the account's config root, the af-managed skill file itself.
+//
+// The rotation replaces the whole live directory with this staged one, and the
+// in-sandbox swap build resolves its skill target unscoped — into the OUTGOING
+// live scope, which the rotation then renames to account.prev and deletes
+// (#7368). The staged scope is therefore the only place the guidance can
+// survive from, exactly as a local swap lands it under the incoming account's
+// directory. The tar path comes from the same skills-base functions the
+// launch's own write resolves through, so a staged scope and a scoped local
+// launch cannot disagree on the shape; and it rides the credential archive
+// rather than a later pass, so a declared sandbox_agent_config file landing
+// afterward can still win — the precedence the marker guard already gives a
+// user's own file. Only the discovery seams take one: claude's guidance rides
+// --plugin-dir outside the scope, and the remaining agents are not
+// account-scopable. The consent check is the same global_agent_skills gate
+// the launch's write honors — asked of the ONE answer this swap acts on, the
+// snapshot the in-sandbox relaunch installs (swapSkillConsent, #7644), never
+// of the daemon's live config, which a swap does not refresh. An answer af
+// cannot establish is unknown, and unknown writes nothing — the same arm an
+// explicit "no" takes.
+func accountStageSeed(agent string, consent globalSkillConsent) map[string][]byte {
+	seed := accountScopeSeed(agent)
+	rel, scoped := scopeDiscoveredSkillRel(agent)
+	if !scoped || consent != globalSkillGranted {
+		return seed
+	}
+	if seed == nil {
+		seed = map[string][]byte{}
+	}
+	seed[rel] = []byte(afSkillDoc)
+	return seed
+}
+
+// scopeDiscoveredSkillRel is the account-scope-relative path of af's managed
+// skill for the agents that DISCOVER guidance under the account's config root
+// — codex under skills/, gemini under .gemini/skills — and false for the rest:
+// claude's guidance rides --plugin-dir outside the scope, and the remaining
+// agents are not account-scopable. The path derives from the same skills-base
+// functions the launch's own write resolves through, so a staged scope and a
+// scoped local launch cannot disagree on the shape.
+func scopeDiscoveredSkillRel(agent string) (string, bool) {
+	var base func(string) string
+	switch agent {
+	case tmux.ProgramCodex:
+		base = codexSkillsBase
+	case tmux.ProgramGemini:
+		base = geminiSkillsBase
+	default:
+		return "", false
+	}
+	return filepath.ToSlash(filepath.Join(base(""), afSkillDirName, "SKILL.md")), true
+}
+
+// swapSkillConsent is this swap's ONE answer to "may af manage the agent's
+// config root?", read from the policy snapshot the in-sandbox agent-server
+// acts under — never from the daemon's live config (#7644). The agent-server
+// installs that snapshot at launch (--policy-file af-policy.json →
+// InstallAgentPolicy → every LoadConfig it makes, including the relaunch this
+// swap is about to run), and a swap does not refresh it, so staging from a
+// fresh daemon-side read could act on a different answer than the relaunch —
+// the flap #7644 names, in both directions.
+//
+// spec.AgentPolicy is the byte-exact copy provision shipped — what the server
+// parsed. A workspace rebuilt from the session row after a daemon restart
+// keeps no copy, so the file the server installed it from is read back over
+// the session's own channel: the same file a later agent-server restart would
+// re-install. An answer af cannot establish is UNKNOWN — on this side of the
+// write it must never count as "yes" (the staged scope gets no skill), and
+// the caller reports the loss in the swap's result rather than a log line
+// alone.
+func (w *sandboxWorkspace) swapSkillConsent(timeout time.Duration) (globalSkillConsent, error) {
+	data := w.spec.AgentPolicy
+	if len(data) == 0 {
+		script := "cat " + shellQuote(w.PolicyPath())
+		var out []byte
+		var err error
+		if ls, ok := w.shell.(limitedShell); ok {
+			out, err = ls.RunLimited(timeout, script, accountSyncMaxFileBytes)
+		} else {
+			out, err = w.shell.Run(timeout, script, nil, false)
+			if err == nil && int64(len(out)) > accountSyncMaxFileBytes {
+				err = ErrOutputOverLimit
+			}
+		}
+		if err != nil {
+			// The entry's reason is fixed daemon-local text: out is the host's
+			// own reply — unbounded past the limit, arbitrary bytes, and ';'
+			// could forge extra agent:file entries — so no host-authored bytes
+			// may reach a skip entry, a row, or a warning (#7644 R1). The
+			// underlying error still lands in the daemon log, with the bounded
+			// stderr the sibling refusals carry.
+			reason := w.PolicyPath() + " could not be read on the host"
+			switch {
+			case errors.Is(err, ErrOutputOverLimit):
+				reason = w.PolicyPath() + " is larger than the bound af reads it under"
+			case errors.Is(err, context.DeadlineExceeded):
+				reason = w.PolicyPath() + " timed out while being read"
+			}
+			if detail := accountReadBackStderr(err); detail != "" {
+				log.WarningLog.Printf("account swap: the consent snapshot could not be read: %v: %s", err, detail)
+			} else {
+				log.WarningLog.Printf("account swap: the consent snapshot could not be read: %v", err)
+			}
+			return globalSkillUnknown, fmt.Errorf("af could not confirm whether the sandbox's operator policy grants global_agent_skills: %s", reason)
+		}
+		data = out
+	}
+	policy, err := config.ParseAgentPolicy(data)
+	if err != nil {
+		log.WarningLog.Printf("account swap: the consent snapshot could not be used: %v", err)
+		return globalSkillUnknown, fmt.Errorf("af could not confirm whether the sandbox's operator policy grants global_agent_skills: %s", policySnapshotRefusal(data, err))
+	}
+	if policy.Global.GlobalAgentSkills {
+		return globalSkillGranted, nil
+	}
+	return globalSkillDeclined, nil
+}
+
+// policySnapshotRefusal renders the reason a policy snapshot could not be used
+// as the consent answer, in fixed daemon-local words — ParseAgentPolicy's own
+// message embeds the offending bytes (an unknown field's name is file content,
+// and the host writes the file), so it is logged, never carried in a skip
+// entry (#7644 R1). A version or schema this af does not know reads the same
+// way as damage: the likelier story is that the snapshot was written by
+// another af — a daemon restart onto a newer binary leaves the host's file at
+// the old build's schema, the nightly upgrade case — and that is what the
+// entry says (#7644 R2). The strict parse itself is not loosened.
+func policySnapshotRefusal(data []byte, err error) string {
+	var top any
+	if json.Unmarshal(data, &top) != nil {
+		return "the snapshot is not valid JSON"
+	}
+	var probe struct {
+		Version int `json:"version"`
+	}
+	_ = json.Unmarshal(data, &probe)
+	if probe.Version != config.AgentPolicyVersion {
+		return fmt.Sprintf("the snapshot is from another af version (version %d; this af reads %d)", probe.Version, config.AgentPolicyVersion)
+	}
+	if strings.Contains(err.Error(), "unknown field") {
+		return "the snapshot is from another af version"
+	}
+	return "the snapshot is not valid"
 }
 
 // AccountScopeAgentEnv names the variable the launch's identity file sets for an

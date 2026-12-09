@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -39,6 +40,7 @@ type fakeHeadlessAgentServer struct {
 	snapshotText string
 	baseline     bool
 	modelChange  *session.AgentModelChange
+	stagedRead   session.StagedDraftRead
 }
 
 func newFakeHeadlessAgentServer() *fakeHeadlessAgentServer {
@@ -83,6 +85,13 @@ func (f *fakeHeadlessAgentServer) SendPromptWithStatus(p string) (session.Prompt
 		return session.PromptCouldNotConfirm, err
 	}
 	return session.PromptNotDelivered, nil
+}
+
+// BoundDraftStillStaged is the fake's StagedDraftChecker half (#7546): the
+// read a test sets, with a fake phrase the wire must NOT carry — the response
+// is {read} alone, the daemon phrases verdicts itself.
+func (f *fakeHeadlessAgentServer) BoundDraftStillStaged() (session.StagedDraftRead, string) {
+	return f.stagedRead, "a fake reason the wire must not carry"
 }
 func (f *fakeHeadlessAgentServer) Subscribe(_ int, _ session.Seq) (session.PTYSubscription, error) {
 	f.mu.Lock()
@@ -297,6 +306,54 @@ func TestHeadlessAgentServer_HTTPTokenRoundTrip(t *testing.T) {
 	require.Error(t, err, "unauthenticated WS handshake must be rejected")
 }
 
+// TestHeadlessBoundDraftStillStagedGate pins the #7546 wire contract: the
+// staged-draft recheck route answers {read} — the closed enum ALONE, never a
+// reason string — for the same bearer token send-prompt already requires,
+// and refuses without it. The raw body pins the shape, not a decoded struct
+// that could silently drop a widened field.
+func TestHeadlessBoundDraftStillStagedGate(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
+
+	fake := newFakeHeadlessAgentServer()
+	fake.stagedRead = session.StagedDraftStaged
+	hs := &headlessServer{as: fake, title: "probe", events: newEventsHub()}
+
+	cfg := config.DefaultConfig()
+	cfg.ListenAddr = "127.0.0.1:0"
+	closeTCP, info, err := startTCPListener(hs.newMux(), cfg.ListenAddr, cfg, tokenGatePolicy{}, withoutWebShell, nil, nil)
+	require.NoError(t, err)
+	defer func() { _ = closeTCP.close() }()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	baseURL := "http://" + info.Addr
+
+	req, err := http.NewRequest(http.MethodPost, baseURL+"/v1/agent/bound-draft-still-staged", strings.NewReader(`{}`))
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "Bearer "+info.Token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	require.NoError(t, err)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Contains(t, string(body), `"read"`)
+	require.NotContains(t, string(body), "a fake reason the wire must not carry")
+	var env struct {
+		Data agentBoundDraftStillStagedResponse `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(body, &env))
+	require.Equal(t, session.StagedDraftStaged, env.Data.Read)
+
+	req, err = http.NewRequest(http.MethodPost, baseURL+"/v1/agent/bound-draft-still-staged", nil)
+	require.NoError(t, err)
+	resp, err = client.Do(req)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	require.Equal(t, http.StatusUnauthorized, resp.StatusCode,
+		"the staged-draft route must sit behind the same token gate as send-prompt")
+}
+
 func TestHeadlessAgentServerRemovedTapEnterReturnsMigrationGuidance(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/v1/agent/tap-enter", nil)
@@ -441,3 +498,49 @@ func TestHeadlessWorkspaceFactsMeasuresLinkedWorktree(t *testing.T) {
 		}
 	}
 }
+
+// The Kill RPC retires the durable swap record the agent-server installed in
+// this session dir (#7897): af sessions kill and create-cleanup remove the
+// session's row through this handler, and archive teardown calls it on a row
+// it keeps — safe because archive refuses a session with an in-flight swap
+// (daemon/archive.go). Signal-driven kills of the same backend — a host
+// reboot's SIGTERM through shutdownWorkspace, a restart's pre-launch
+// stopUnadoptedServer — never reach this handler, so the record survives for
+// the reattach's restart; a record that still outlives its row (af reset, an
+// unanswered kill) sits in a per-generation mktemp dir nothing reuses. Fails
+// on 95a8028e9, whose handler retired nothing: the record outlived the row
+// for a session re-created on the same (repo, title) key to inherit.
+func TestHeadlessKillRPCRetiresTheSwapRecord(t *testing.T) {
+	dir := t.TempDir()
+	key := session.RebuildTeardownKey("/repo", "title")
+	inst := &session.Instance{Title: "title"}
+	require.NoError(t, inst.InstallDurableAccountSwapRecord(dir, key))
+	// The on-disk name is the cross-process contract between this daemon's
+	// session dir and the agent-server's recorder (accountSwapRecordPrefix).
+	path := filepath.Join(dir, "account-swap-record-"+key)
+	require.NoError(t, os.WriteFile(path, []byte(`{"outcome":"committed","id":"swap-1"}`), 0o600))
+
+	fake := newFakeHeadlessAgentServer()
+	hs := &headlessServer{as: fake, inst: inst}
+	var resp agentOKResponse
+	require.NoError(t, hs.Kill(struct{}{}, &resp))
+	require.True(t, resp.OK)
+	require.True(t, fake.killed)
+	require.NoFileExists(t, path, "the Kill RPC retired the record with the row")
+
+	// A failed backend kill is no row removal: the record stays.
+	dir2 := t.TempDir()
+	inst2 := &session.Instance{Title: "title"}
+	require.NoError(t, inst2.InstallDurableAccountSwapRecord(dir2, key))
+	path2 := filepath.Join(dir2, "account-swap-record-"+key)
+	require.NoError(t, os.WriteFile(path2, []byte(`{"outcome":"committed","id":"swap-1"}`), 0o600))
+	hs2 := &headlessServer{as: &failingKillServer{}, inst: inst2}
+	require.Error(t, hs2.Kill(struct{}{}, &resp))
+	require.FileExists(t, path2, "a refused teardown keeps the record — the row survives")
+}
+
+type failingKillServer struct {
+	session.AgentServer
+}
+
+func (f *failingKillServer) Kill(bool) error { return fmt.Errorf("teardown refused") }

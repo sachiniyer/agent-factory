@@ -23,11 +23,13 @@ func TestTabAlive_StreamedSandboxTabsUseRoster(t *testing.T) {
 	require.False(t, inst.TabAlive(3), "a process tab that recorded an exit is gone")
 	require.False(t, inst.TabAlive(9), "out of range")
 
-	// A hook-backed remote row has no streamed PTY here: unchanged.
+	// A hook-backed remote row streams over the same agent-server WS plane as
+	// docker/ssh/sandbox: #1592 Phase 4 PR7 deleted the standalone terminal_cmd
+	// attach path, so its streamed shell tab is alive from the roster too.
 	hook := &Instance{}
 	hook.SetBackend(&failingStartBackend{FakeBackend: NewFakeBackend(), typ: "remote"})
 	hook.AddTabWithIDForTest("s", "shell", TabKindShell)
-	require.False(t, hook.TabAlive(0))
+	require.True(t, hook.TabAlive(0), "streamed hook shell tab is alive, same as sandbox")
 }
 
 // #5953: a client row built from a snapshot has no live agent-server to read the

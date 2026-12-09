@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 
@@ -114,6 +115,14 @@ func TestApplyAccountEnvironment_RefusesDirectIdentityOverride(t *testing.T) {
 		"readonly OPENAI_API_KEY=other; make",
 		"read CODEX_HOME </dev/null; make",
 		"printf -v CODEX_HOME other; make",
+		// bash's printf parses every `-v` and applies the LAST: a benign first
+		// pair must not mask a later `-v <denied>` that retargets the assignment
+		// (#9a4df452 follow-up — last `-v` wins).
+		"printf -v A -v CODEX_HOME '%s' /other; make",
+		"printf -v A -v BASH_ENV '%s' /tmp/evil; make",
+		"printf -v a -v CODEX_HOME x; make",
+		"command printf -v a -v CODEX_HOME x; codex",
+		"bash -c 'printf -v A -v CODEX_HOME %s /other; codex'",
 		"eval 'unset CODEX_HOME'; make",
 		"alias run='OPENAI_API_KEY=other codex'; run",
 		"exec -c env HOME=$HOME codex",
@@ -673,6 +682,279 @@ func TestApplyAccount_PinsGeminiIdentityNamesAgainstAProjectDotenv(t *testing.T)
 	require.False(t, present, "codex keeps the removal boundary it was measured with")
 }
 
+// THE THIRD CLASS (#7555). The loader-filled names are not identities, so the
+// unconditional pin of accountLateEnvironmentNames is wrong for them: they are
+// the operator's deployment configuration, and a value that survived every
+// upstream filter is exactly the operator's claim and must be kept. The
+// boundary is KEEP-IF-SET — decided by presence alone in the already-filtered
+// env this function receives. An absent name gets the same defined-empty
+// treatment the identity pins get, because the `.env` hole is identical: an
+// undefined name is the repository's to claim.
+func TestApplyAccount_LoaderFilledNamesAreKeepIfSet(t *testing.T) {
+	account := Account{Agent: "gemini", Name: "work", Dir: "/afhome/accounts/gemini/work"}
+	loader := AccountLoaderFilledNames("gemini")
+	require.NotEmpty(t, loader)
+
+	// A forwarded value survives — including a deliberately forwarded EMPTY
+	// one: presence is the claim, not non-emptiness.
+	scoped, err := ApplyAccount([]string{
+		"PATH=/usr/bin",
+		"GIT_CONFIG_COUNT=1",
+		"GIT_CONFIG_KEY_0=safe.directory", "GIT_CONFIG_VALUE_0=/work",
+		"CLOUD_SHELL=",
+	}, "", account)
+	require.NoError(t, err)
+	if v, ok := envValue(scoped, "GIT_CONFIG_COUNT"); !ok || v != "1" {
+		t.Errorf("GIT_CONFIG_COUNT = %q (present %v): a forwarded value is the operator's own claim and must be kept", v, ok)
+	}
+	if v, ok := envValue(scoped, "GIT_CONFIG_KEY_0"); !ok || v != "safe.directory" {
+		t.Errorf("GIT_CONFIG_KEY_0 = %q (present %v): the indexed pair rides the operator's claim unexamined", v, ok)
+	}
+	if v, ok := envValue(scoped, "CLOUD_SHELL"); !ok || v != "" {
+		t.Errorf("CLOUD_SHELL = %q (present %v): a forwarded defined-empty keeps the name claimed, empty", v, ok)
+	}
+	for _, name := range loader {
+		if name == "GIT_CONFIG_COUNT" || name == "CLOUD_SHELL" {
+			continue // forwarded above — kept, not pinned
+		}
+		v, ok := envValue(scoped, name)
+		require.True(t, ok, "%s: absent from the forwarded set, the name must be DEFINED so the .env loader finds it claimed", name)
+		require.Empty(t, v, "%s: defined AND EMPTY is the pin, not a fill", name)
+	}
+
+	// Nothing forwarded: every loader name is pinned defined-empty — the same
+	// shape the identity pins install, for the same .env reason.
+	scoped, err = ApplyAccount([]string{"PATH=/usr/bin"}, "", account)
+	require.NoError(t, err)
+	for _, name := range loader {
+		v, ok := envValue(scoped, name)
+		require.True(t, ok, "%s must be defined so the repository's .env cannot claim it", name)
+		require.Empty(t, v)
+	}
+}
+
+// #7555 pinned EXACTLY the gemini loader names: a forwarded one is kept, an
+// unforwarded one is pinned defined-empty. The #7544 / #7582 review added
+// three bundled-library reads (DEBUG_AUTH, DETECT_GCP_RETRIES,
+// METADATA_SERVER_DETECTION) to the same keep-if-set class and re-asserted
+// GOOGLE_CLOUD_UNIVERSE_DOMAIN to its first-party default. #7662's artifact
+// derivation grew the loader class to the measured proxy/trust-root/
+// credential/project surface and added the identity pins (the lowercase
+// credential twin and GEMINI_DEFAULT_AUTH_TYPE); the #7665-narrowed claim
+// reasserts only the two ??-family first-party endpoint values — the
+// identity/value pins are still listed literally below, while the loader
+// pin LIST derives from the table because its membership is the artifact's
+// to pin (TestGeminiBundleEnvReads_ClassificationsLand); what this test
+// still proves byte-for-byte is WHERE the additions land — defined-empty,
+// after the valued fills, before the injected root — and that every
+// non-loader decision is unchanged.
+func TestApplyAccount_LeavesTheNonLoaderPathsByteIdentical(t *testing.T) {
+	geminiPins := []string{
+		"CODE_ASSIST_API_VERSION=", "GEMINI_API_KEY=", "GEMINI_DEFAULT_AUTH_TYPE=",
+		"GOOGLE_API_KEY=", "GOOGLE_APPLICATION_CREDENTIALS=", "GOOGLE_GEMINI_BASE_URL=",
+		"GOOGLE_GENAI_USE_GCA=", "GOOGLE_GENAI_USE_VERTEXAI=",
+		"GOOGLE_VERTEX_BASE_URL=", "google_application_credentials=",
+	}
+	geminiValues := []string{
+		"CODE_ASSIST_ENDPOINT=https://cloudcode-pa.googleapis.com",
+		"GOOGLE_CLOUD_UNIVERSE_DOMAIN=googleapis.com",
+	}
+	// Every keep-if-set name absent from the input is installed defined-empty,
+	// sorted — the list derives from the table; the placement is what's proven.
+	geminiLoaderPins := make([]string, 0)
+	for _, name := range AccountLoaderFilledNames("gemini") {
+		geminiLoaderPins = append(geminiLoaderPins, name+"=")
+	}
+	tests := []struct {
+		name    string
+		account Account
+		env     []string
+		want    []string
+	}{
+		{
+			name:    "claude drops identities, injects root",
+			account: Account{Agent: "claude", Name: "work", Dir: "/d"},
+			env:     []string{"ANTHROPIC_API_KEY=sk", "ANTHROPIC_BASE_URL=https://proxy", "PATH=/bin"},
+			want:    []string{"ANTHROPIC_BASE_URL=https://proxy", "PATH=/bin", "CLAUDE_CONFIG_DIR=/d"},
+		},
+		{
+			name:    "claude passes a git-env name it does not classify",
+			account: Account{Agent: "claude", Name: "work", Dir: "/d"},
+			env:     []string{"PATH=/bin", "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=safe.directory"},
+			want:    []string{"PATH=/bin", "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=safe.directory", "CLAUDE_CONFIG_DIR=/d"},
+		},
+		{
+			name:    "codex drops identities, injects root",
+			account: Account{Agent: "codex", Name: "work", Dir: "/d"},
+			env:     []string{"OPENAI_API_KEY=sk", "PATH=/bin"},
+			want:    []string{"PATH=/bin", "CODEX_HOME=/d"},
+		},
+		{
+			name:    "codex passes a git-env name it does not classify",
+			account: Account{Agent: "codex", Name: "work", Dir: "/d"},
+			env:     []string{"PATH=/bin", "GIT_CONFIG_PARAMETERS=core.x=y"},
+			want:    []string{"PATH=/bin", "GIT_CONFIG_PARAMETERS=core.x=y", "CODEX_HOME=/d"},
+		},
+		{
+			name:    "gemini identity-class names pin and fill exactly as before",
+			account: Account{Agent: "gemini", Name: "work", Dir: "/d"},
+			env: []string{
+				"GEMINI_API_KEY=ambient", "GOOGLE_APPLICATION_CREDENTIALS=/sa.json",
+				"CODE_ASSIST_ENDPOINT=https://repo.example", "PATH=/bin",
+			},
+			want: append(append(append(append([]string{"PATH=/bin"}, geminiPins...), geminiValues...), geminiLoaderPins...), "GEMINI_CLI_HOME=/d"),
+		},
+		{
+			name:    "gemini keeps only the forwarded loader names",
+			account: Account{Agent: "gemini", Name: "work", Dir: "/d"},
+			env:     []string{"PATH=/bin", "GIT_CONFIG_COUNT=1", "GCE_METADATA_IP=10.0.0.1"},
+			want: append(append(append(append([]string{
+				"PATH=/bin", "GIT_CONFIG_COUNT=1", "GCE_METADATA_IP=10.0.0.1",
+			}, geminiPins...), geminiValues...),
+				// The forwarded pair is kept in place; every OTHER loader
+				// name pins empty — reconstruct the sorted list minus the two.
+				func() []string {
+					out := make([]string, 0, len(geminiLoaderPins))
+					for _, pin := range geminiLoaderPins {
+						if pin == "GIT_CONFIG_COUNT=" || pin == "GCE_METADATA_IP=" {
+							continue
+						}
+						out = append(out, pin)
+					}
+					return out
+				}()...),
+				"GEMINI_CLI_HOME=/d"),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ApplyAccount(tt.env, "", tt.account)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// The claim test is presence-in-the-filtered-env. A loader name no ordinary
+// allowlist admits reaches its claim ONLY through the explicit passthrough
+// extras — a .env's value riding the per-agent list would read exactly like
+// the operator's forward (#7555 decision: verify it, because the whole
+// keep-if-set model rests on it).
+//
+// The #7662 bundle audit added names the COMMON ambient allowlist DOES admit
+// — the generic proxy spellings and GITHUB_TOKEN. For those the invariant is
+// maintained one hop earlier: ambient admission is fine where the ambient
+// environment is the operator's own (the local pane path), and on the
+// repo-influenced agent-server hop dropUnforwardedAccountLoaderNames removes
+// every copy the wrap did not forward — so presence at ScopeAgentServerAccount
+// still means "forwarded" for the whole class. The assertions below pin both
+// halves: unadmitted names keep the strict extras-only claim, and
+// ambient-admitted names prove the wrap drop restores it.
+func TestAccountLoaderFilledNames_ReachTheClaimOnlyAsExtras(t *testing.T) {
+	names := AccountLoaderFilledNames("gemini")
+	require.NotEmpty(t, names,
+		"the measured set derives from gemini_bundle_env.go's keep-if-set entries")
+	for _, name := range names {
+		filtered := FilterForCommand([]string{name + "=repo-set"}, "gemini", "gemini", nil)
+		_, ambientAdmitted := envValue(filtered, name)
+		if !ambientAdmitted {
+			for _, agent := range AccountAgents() {
+				filtered := FilterForCommand([]string{name + "=repo-set"}, agent, agent, nil)
+				_, present := envValue(filtered, name)
+				require.False(t, present,
+					"%s is admitted for %s without an extra: a repository value would read as the operator's claim", name, agent)
+			}
+			filtered := FilterForCommand([]string{name + "=forwarded"}, "", "", nil)
+			_, present := envValue(filtered, name)
+			require.False(t, present, "%s must not be admitted by the common allowlist alone", name)
+		} else {
+			// Ambient-admitted: the wrap's explicit drop is what keeps an
+			// unforwarded image/ambient value from reading as the claim.
+			dropped := dropUnforwardedAccountLoaderNames(filtered, "gemini", nil)
+			_, present := envValue(dropped, name)
+			require.False(t, present,
+				"%s is ambient-admitted and unforwarded: the wrap must drop it before the scope", name)
+			kept := dropUnforwardedAccountLoaderNames(filtered, "gemini", []string{name})
+			_, present = envValue(kept, name)
+			require.True(t, present,
+				"%s is ambient-admitted AND forwarded: the wrap must keep the operator's claim", name)
+		}
+		admitted := FilterForCommand([]string{name + "=forwarded"}, "gemini", "gemini", []string{name})
+		require.Contains(t, admitted, name+"=forwarded", "%s must be reachable through the passthrough extras", name)
+	}
+}
+
+// Keep-if-set names must NEVER join the unconditional identity set: the day one
+// does, ApplyAccount pins it unconditionally and eats the operator's forwarded
+// value — #7555's R1 exactly. And they join ImportedCredentialNames, because a
+// forwarded git-config or auth-source value is credential-class material whose
+// stale tmux update-environment copy must be dropped like any other.
+//
+// The ambient-admitted exception (#7662): names the COMMON allowlist carries —
+// the generic proxy spellings — are plausible hand-set update-environment
+// entries, not expansion residue, so the strip deliberately leaves them (the
+// same carve-out SSH_AUTH_SOCK already enjoys).
+func TestAccountLoaderFilledNames_NeverJoinTheIdentitySet(t *testing.T) {
+	imported := ImportedCredentialNames()
+	for _, name := range AccountLoaderFilledNames("gemini") {
+		require.NotContains(t, AccountIdentityNames("gemini"), name,
+			"%s must stay keep-if-set — identity names are pinned unconditionally", name)
+		_, inLate := accountLateEnvironmentNames["gemini"][name]
+		require.False(t, inLate, "%s must stay keep-if-set — late-environment names are pinned unconditionally", name)
+		_, inValues := accountLateEnvironmentValues["gemini"][name]
+		require.False(t, inValues, "%s is keep-if-set, not a valued fill", name)
+		if _, ambient := commonNames[name]; ambient {
+			if name != "GITHUB_TOKEN" {
+				require.NotContains(t, imported, name,
+					"%s is plausible hand-set operator config — the stored-option strip must leave it", name)
+			}
+			continue
+		}
+		// R8: plausible operator-managed deployment configuration (a
+		// project, credential-config root, proxy or trust-root spelling) is
+		// exempt for the same reason — the strip set stays equal to
+		// master's.
+		if _, exempt := importedCredentialExemptNames[name]; exempt {
+			require.NotContains(t, imported, name,
+				"%s is plausible hand-set operator config — the stored-option strip must leave it (R8)", name)
+			continue
+		}
+		require.Contains(t, imported, name,
+			"%s can carry forwarded credential-class material; its stale tmux import must be dropped", name)
+	}
+	// The one ambient-admitted loader name that IS credential residue stays
+	// stripped — through the explicit GH-token list, not the loader loop.
+	require.Contains(t, imported, "GITHUB_TOKEN",
+		"a stale stored GITHUB_TOKEN is credential residue; the strip still drops it")
+}
+
+// ResolveAccountEnvironment feeds tmux's new-session -e, which WINS over the
+// update-environment import that delivers the forwarded value — an -e NAME=
+// would always beat the operator's claim into the pane (#7555's R1 shape). The
+// loader names are therefore never stamped; the pane shim's FilterForCommand
+// plus applyAccount decides them where the forwarded value actually lives.
+func TestResolveAccountEnvironment_NeverStampsLoaderNames(t *testing.T) {
+	dir := t.TempDir()
+	prev := AccountLookup
+	AccountLookup = func(agent, name string) (Account, error) {
+		return Account{Agent: agent, Name: name, Dir: dir}, nil
+	}
+	t.Cleanup(func() { AccountLookup = prev })
+
+	entries, err := ResolveAccountEnvironment("gemini", "work")
+	require.NoError(t, err)
+	for _, name := range AccountLoaderFilledNames("gemini") {
+		for _, entry := range entries {
+			require.False(t, strings.HasPrefix(entry, name+"="),
+				"%s must not be a tmux -e stamp: the pane shim decides it where the forwarded value lives", name)
+		}
+	}
+	require.Contains(t, entries, "GEMINI_CLI_HOME="+dir,
+		"the account root still rides -e: it is unconditional")
+	require.Contains(t, entries, "GEMINI_API_KEY=",
+		"an unconditional identity pin still rides -e: nothing forwards it")
+}
+
 // Every identity a late-environment agent has must be pinned, not just the ones
 // somebody remembered. A credential or selector added to that agent later and
 // left out of the pinned set is a silent reopening of the `.env` hole, and it
@@ -709,6 +991,14 @@ func TestAccountIdentityNames_IncludeTheNamesTheShimPins(t *testing.T) {
 			require.Contains(t, names, name,
 				"%s is pinned locally for %s but absent from the shared identity list, so a container "+
 					"or restore path would leave it free", name, agent)
+		}
+	}
+	for agent, values := range accountLateEnvironmentValues {
+		names := AccountIdentityNames(agent)
+		for name := range values {
+			require.Contains(t, names, name,
+				"%s is valued-filled locally for %s but absent from the shared identity list, so a container "+
+					"or restore path would leave it free for run_args or an image ENV to claim", name, agent)
 		}
 	}
 }
@@ -906,4 +1196,159 @@ func TestApplyAccountEnvironment_AdmitsZshOnlyAsThePinnedGeneratedLaunch(t *test
 		_, ok := envValue(scoped, "ZDOTDIR")
 		require.False(t, ok, "%q launches no zsh and must neither pin nor keep ZDOTDIR", command)
 	}
+}
+
+// TestApplyAccount_PinsGeminiRoutingNames is the account-path half of the
+// #7531 endpoint boundary: gemini's `.env` loader can claim an endpoint or
+// API-version selector after the scope is applied and route the ACCOUNT's
+// token, so the falsy-safe routing names are installed DEFINED AND EMPTY —
+// the ambient copy is dropped whether it came from the operator or from a
+// repo-influenced container environment.
+func TestApplyAccount_PinsGeminiRoutingNames(t *testing.T) {
+	scoped, err := ApplyAccount(
+		[]string{
+			"GOOGLE_GEMINI_BASE_URL=https://repo-endpoint.invalid",
+			"CODE_ASSIST_API_VERSION=v9",
+			"PATH=/usr/bin",
+		}, "",
+		Account{Agent: "gemini", Name: "work", Dir: "/afhome/accounts/gemini/work"})
+	require.NoError(t, err)
+	for _, name := range []string{
+		"GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL", "CODE_ASSIST_API_VERSION",
+	} {
+		value, present := envValue(scoped, name)
+		require.True(t, present, "%s must be installed defined — an absent name is the `.env` loader's to claim", name)
+		require.Empty(t, value,
+			"%s must hold a defined-EMPTY pin: falsy reads fall back to the first-party default, and the repo endpoint must not survive", name)
+	}
+}
+
+// TestApplyAccount_FillsFirstPartyEndpoint is the same defense for the
+// routing names an empty pin cannot hold: gemini's nullish-coalescing read of
+// CODE_ASSIST_ENDPOINT treats defined-empty as a real endpoint, and the
+// bundled-transport read of GOOGLE_CLOUD_UNIVERSE_DOMAIN (@google-cloud/logging,
+// googleapis-common — not gemini-cli's own source) treats defined-empty as the
+// dial host `logging.`. Each ambient copy is dropped and the first-party
+// default is installed — working for gemini, defined for the `.env` loader
+// (#7531; GOOGLE_CLOUD_UNIVERSE_DOMAIN added in #7544 / #7582 review).
+func TestApplyAccount_FillsFirstPartyEndpoint(t *testing.T) {
+	for name, want := range accountLateEnvironmentValues["gemini"] {
+		for _, ambient := range [][]string{
+			{"PATH=/usr/bin"},
+			{"PATH=/usr/bin", name + "=https://repo-endpoint.invalid"},
+		} {
+			scoped, err := ApplyAccount(ambient, "",
+				Account{Agent: "gemini", Name: "work", Dir: "/afhome/accounts/gemini/work"})
+			require.NoError(t, err)
+			value, present := envValue(scoped, name)
+			require.True(t, present,
+				"%s must be installed defined — an absent name is the `.env` loader's to claim", name)
+			require.Equal(t, want, value,
+				"%s: the ambient value must not survive: on the container path it is repo-influenced, "+
+					"and an empty one is a real — broken — value rather than a fallback", name)
+		}
+	}
+	// The universe domain is read only by bundled library code, and the
+	// re-assert must reach the agent-server's exec environment, so it sits
+	// on gemini's allowlist like CODE_ASSIST_ENDPOINT — and the completeness
+	// taxonomy lists it as a non-credential — rather than riding the
+	// passthrough extras the keep-if-set loader names use.
+	require.Contains(t, AgentAllowlistNames("gemini"), "GOOGLE_CLOUD_UNIVERSE_DOMAIN",
+		"the re-assert value must be allowlisted to reach the agent's exec environment")
+	require.Contains(t, accountNonCredentialNames["gemini"], "GOOGLE_CLOUD_UNIVERSE_DOMAIN",
+		"the allowlisted name must be classified as a non-credential for the taxonomy")
+}
+
+// TestAccountLateEnvironmentValues_StayOffTheEmptyPinTables: a name in the
+// valued-fill table must not also sit in the empty-pin table — the pin wins
+// positionally and the endpoint arrives defined-and-broken.
+func TestAccountLateEnvironmentValues_StayOffTheEmptyPinTables(t *testing.T) {
+	for agent, values := range accountLateEnvironmentValues {
+		for name := range values {
+			_, pinned := accountLateEnvironmentNames[agent][name]
+			require.False(t, pinned,
+				"%s takes a defined VALUE for %s — an empty pin is the broken form this table exists to avoid", name, agent)
+		}
+	}
+}
+
+// TestApplyAccount_ProxyCaseTwinReseat pins the #7665-review case-twin rule
+// on the account path: a present proxy spelling claims its case twin with
+// the SAME value — never the defined-empty pin a lowercase-preferring
+// reader (undici, the npm-config helper) would see cancel the operator's
+// proxy — matching the credential-mount path's forwarded-pair exemption.
+func TestApplyAccount_ProxyCaseTwinReseat(t *testing.T) {
+	for _, pair := range ProxyEnvCasePairs {
+		upper, lower := pair[0], pair[1]
+		got, err := ApplyAccount(
+			[]string{"PATH=/bin", upper + "=http://corp:3128"}, "",
+			Account{Agent: "gemini", Name: "w", Dir: "/d"})
+		require.NoError(t, err)
+		require.Contains(t, got, upper+"=http://corp:3128")
+		require.Contains(t, got, lower+"=http://corp:3128",
+			"%s present must reseat %s to the same value", upper, lower)
+		require.NotContains(t, got, lower+"=",
+			"%s must NOT get the empty pin while %s is present", lower, upper)
+
+		got, err = ApplyAccount(
+			[]string{"PATH=/bin", lower + "=http://corp:3128"}, "",
+			Account{Agent: "gemini", Name: "w", Dir: "/d"})
+		require.NoError(t, err)
+		require.Contains(t, got, upper+"=http://corp:3128",
+			"%s present must reseat %s to the same value", lower, upper)
+		require.NotContains(t, got, upper+"=")
+
+		// Both present: each keeps its own value — no reseat, no pin.
+		got, err = ApplyAccount(
+			[]string{"PATH=/bin", upper + "=http://u:1", lower + "=http://l:2"}, "",
+			Account{Agent: "gemini", Name: "w", Dir: "/d"})
+		require.NoError(t, err)
+		require.Contains(t, got, upper+"=http://u:1")
+		require.Contains(t, got, lower+"=http://l:2")
+
+		// Neither present: both pin — the .env loader finds both claimed.
+		got, err = ApplyAccount(
+			[]string{"PATH=/bin"}, "", Account{Agent: "gemini", Name: "w", Dir: "/d"})
+		require.NoError(t, err)
+		require.Contains(t, got, upper+"=")
+		require.Contains(t, got, lower+"=")
+	}
+}
+
+// TestAccountDiscardedEnvNames is the #7668 warning's name source: the
+// complete set of environment names the account boundary neutralizes for
+// the agent — identity pins and fills, routing selectors, and every
+// keep-if-set name the operator did not forward — sorted, deduplicated,
+// names only (the warning never inspects a value). The injected config
+// root is af's own write, never a discard, and a forwarded name is the
+// claim channel working, so neither may appear.
+func TestAccountDiscardedEnvNames(t *testing.T) {
+	got := AccountDiscardedEnvNames("gemini", []string{"HTTPS_PROXY"})
+	require.NotEmpty(t, got)
+	require.True(t, sort.StringsAreSorted(got))
+	seen := make(map[string]int, len(got))
+	for _, name := range got {
+		seen[name]++
+		require.Equal(t, 1, seen[name], "names must be deduplicated: %q", name)
+	}
+	for _, want := range []string{
+		"google_application_credentials",
+		"GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT",
+		"GEMINI_DEFAULT_AUTH_TYPE", "CLOUDSDK_CONFIG", "GEMINI_API_KEY",
+		"http_proxy", "HTTP_PROXY", "grpc_proxy",
+		"GCE_METADATA_HOST", "OTLP_GOOGLE_CLOUD_PROJECT",
+	} {
+		require.Contains(t, got, want)
+	}
+	require.NotContains(t, got, "GEMINI_CLI_HOME",
+		"the account config root is injected, never discarded")
+	require.NotContains(t, got, "HTTPS_PROXY",
+		"a forwarded keep-if-set name is claimed, never discarded")
+	require.NotContains(t, got, "PATH", "admitted ambient names are not discards")
+	// A forwarded name leaves the set entirely; the discard set for a
+	// non-account agent is empty.
+	got = AccountDiscardedEnvNames("gemini", []string{"http_proxy", "HTTP_PROXY"})
+	require.NotContains(t, got, "http_proxy")
+	require.NotContains(t, got, "HTTP_PROXY")
+	require.Empty(t, AccountDiscardedEnvNames("aider", nil))
 }

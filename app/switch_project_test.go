@@ -33,7 +33,7 @@ func TestSelectProjectRowSwitchesProject(t *testing.T) {
 	t.Cleanup(SetInstanceBuilderForTest(func(d session.InstanceData) (*session.Instance, error) {
 		return newSnapshotTestInstance(t, d.Title), nil
 	}))
-	h.snapshotFetcher = func(string) (daemon.SnapshotResponse, error) {
+	h.snapshotFetcher = func(_ context.Context, _ string) (daemon.SnapshotResponse, error) {
 		return daemon.SnapshotResponse{}, nil
 	}
 	resizeHome(h, 100, 30)
@@ -58,6 +58,7 @@ func TestSelectProjectRowSwitchesProject(t *testing.T) {
 
 	// Enter is routed through the focused Projects section.
 	mod, _, consumed := h.handleProjectsFocus(tea.KeyMsg{Type: tea.KeyEnter})
+	settleProjectSwitch(t, h)
 	require.True(t, consumed, "Enter must be consumed by the focused Projects section")
 	require.NotNil(t, mod)
 
@@ -540,7 +541,7 @@ func TestSwitchProjectRescopesSidebar(t *testing.T) {
 
 	// The per-repo fetcher returns repo B's sessions only for repo B's id. Any
 	// bleed of repo A into the post-switch sidebar would show up as a stale row.
-	h.snapshotFetcher = func(repoID string) (daemon.SnapshotResponse, error) {
+	h.snapshotFetcher = func(_ context.Context, repoID string) (daemon.SnapshotResponse, error) {
 		if repoID == repoB.ID {
 			return daemon.SnapshotResponse{Instances: []session.InstanceData{
 				{Title: "repoB-session", CreatedAt: time.Now()},
@@ -549,7 +550,7 @@ func TestSwitchProjectRescopesSidebar(t *testing.T) {
 		return daemon.SnapshotResponse{}, nil
 	}
 
-	mod, _ := h.switchProject(repoB)
+	mod, _ := switchProjectNow(t, h, repoB)
 	require.NotNil(t, mod)
 
 	// repoID/repoRoot re-scoped to the target project.
@@ -582,7 +583,7 @@ func TestSwitchProjectDropsStaleSnapshot(t *testing.T) {
 
 	repoBRoot := t.TempDir()
 	repoB := &config.RepoContext{Root: repoBRoot, ID: config.RepoIDFromRoot(repoBRoot)}
-	h.snapshotFetcher = func(repoID string) (daemon.SnapshotResponse, error) {
+	h.snapshotFetcher = func(_ context.Context, repoID string) (daemon.SnapshotResponse, error) {
 		if repoID == repoB.ID {
 			return daemon.SnapshotResponse{Instances: []session.InstanceData{
 				{Title: "repoB-session", CreatedAt: time.Now()},
@@ -590,7 +591,7 @@ func TestSwitchProjectDropsStaleSnapshot(t *testing.T) {
 		}
 		return daemon.SnapshotResponse{}, nil
 	}
-	h.switchProject(repoB)
+	switchProjectNow(t, h, repoB)
 	require.NotNil(t, findSidebarInstance(h, "repoB-session"))
 
 	// A stale snapshot for the OLD repo lands after the switch. The repoID guard
@@ -611,7 +612,7 @@ func TestBackgroundRefreshFollowsActiveProject(t *testing.T) {
 	t.Cleanup(SetInstanceBuilderForTest(func(d session.InstanceData) (*session.Instance, error) {
 		return newSnapshotTestInstance(t, d.Title), nil
 	}))
-	h.snapshotFetcher = func(string) (daemon.SnapshotResponse, error) {
+	h.snapshotFetcher = func(_ context.Context, _ string) (daemon.SnapshotResponse, error) {
 		return daemon.SnapshotResponse{}, nil
 	}
 
@@ -626,7 +627,7 @@ func TestBackgroundRefreshFollowsActiveProject(t *testing.T) {
 		ProjectPath: "/some/other/repo", Program: "claude", Enabled: true, CreatedAt: time.Now(),
 	}))
 
-	h.switchProject(repoB)
+	switchProjectNow(t, h, repoB)
 
 	msg, ok := h.fetchSnapshotCmd()().(snapshotFetchedMsg)
 	require.True(t, ok)
@@ -660,7 +661,7 @@ func TestSwitchProjectWithArchivedSection(t *testing.T) {
 
 	repoBRoot := t.TempDir()
 	repoB := &config.RepoContext{Root: repoBRoot, ID: config.RepoIDFromRoot(repoBRoot)}
-	h.snapshotFetcher = func(repoID string) (daemon.SnapshotResponse, error) {
+	h.snapshotFetcher = func(_ context.Context, repoID string) (daemon.SnapshotResponse, error) {
 		if repoID == repoB.ID {
 			return daemon.SnapshotResponse{Instances: []session.InstanceData{
 				{Title: "repoB-live", CreatedAt: time.Now()},
@@ -669,7 +670,7 @@ func TestSwitchProjectWithArchivedSection(t *testing.T) {
 		return daemon.SnapshotResponse{}, nil
 	}
 
-	h.switchProject(repoB)
+	switchProjectNow(t, h, repoB)
 
 	assert.Nil(t, findSidebarInstance(h, "repoA-live"), "previous project's live row must be gone")
 	assert.Nil(t, findSidebarInstance(h, "repoA-archived"), "previous project's archived row must be gone")
@@ -688,7 +689,7 @@ func TestSwitchProjectSameRepoIsNoop(t *testing.T) {
 	h.store.AddInstance(newSnapshotTestInstance(t, "existing"))
 
 	same := &config.RepoContext{Root: h.repoRoot, ID: h.repoID}
-	h.switchProject(same)
+	switchProjectNow(t, h, same)
 
 	require.NotNil(t, findSidebarInstance(h, "existing"), "a same-repo switch must not wipe the sidebar")
 }
@@ -719,14 +720,14 @@ func TestSwitchProjectFailedSnapshotLeavesProjectIntact(t *testing.T) {
 	repoB := &config.RepoContext{Root: repoBRoot, ID: config.RepoIDFromRoot(repoBRoot)}
 
 	// Repo B's snapshot is unavailable; repo A's would still succeed.
-	h.snapshotFetcher = func(repoID string) (daemon.SnapshotResponse, error) {
+	h.snapshotFetcher = func(_ context.Context, repoID string) (daemon.SnapshotResponse, error) {
 		if repoID == repoB.ID {
 			return daemon.SnapshotResponse{}, errors.New("daemon unavailable")
 		}
 		return daemon.SnapshotResponse{}, nil
 	}
 
-	h.switchProject(repoB)
+	switchProjectNow(t, h, repoB)
 
 	// The repo context never moved, so polls and new sessions stay on repo A.
 	assert.Equal(t, repoAID, h.repoID, "a failed switch must not re-scope repoID")
@@ -752,7 +753,7 @@ func TestSwitchProjectFailedSnapshotLeavesProjectIntact(t *testing.T) {
 // previous project's hooks into the new project's in-repo config.
 func TestSwitchProjectClearsHooksWhenConfigResolveFails(t *testing.T) {
 	h := newTestHome(t)
-	h.snapshotFetcher = func(string) (daemon.SnapshotResponse, error) {
+	h.snapshotFetcher = func(_ context.Context, _ string) (daemon.SnapshotResponse, error) {
 		return daemon.SnapshotResponse{}, nil
 	}
 
@@ -776,7 +777,7 @@ func TestSwitchProjectClearsHooksWhenConfigResolveFails(t *testing.T) {
 	_, err = config.ResolveConfig(projectBRoot)
 	require.Error(t, err, "precondition: ResolveConfig must fail with the corrupt global config")
 
-	h.switchProject(repoB)
+	switchProjectNow(t, h, repoB)
 
 	assert.Equal(t, projectBRoot, h.repoRoot, "repoRoot must be re-scoped to the new project")
 	assert.Empty(t, h.hooksPane.GetCommands(), "stale hooks from the previous project must be cleared, not carried over")
@@ -800,7 +801,7 @@ func writeInRepoConfig(t *testing.T, root, body string) {
 // silently runs the new project's tasks under the previous project's agent.
 func TestSwitchProjectResetsProgramWhenConfigResolveFails(t *testing.T) {
 	h := newTestHome(t)
-	h.snapshotFetcher = func(string) (daemon.SnapshotResponse, error) {
+	h.snapshotFetcher = func(_ context.Context, _ string) (daemon.SnapshotResponse, error) {
 		return daemon.SnapshotResponse{}, nil
 	}
 
@@ -827,7 +828,7 @@ func TestSwitchProjectResetsProgramWhenConfigResolveFails(t *testing.T) {
 	require.NoError(t, err, "precondition: the global config must still load")
 	require.Equal(t, globalDefault, global.DefaultProgram)
 
-	h.switchProject(repoB)
+	switchProjectNow(t, h, repoB)
 
 	assert.Equal(t, projectBRoot, h.repoRoot, "repoRoot must be re-scoped to the new project")
 	assert.Equal(t, globalDefault, h.program,
@@ -842,7 +843,7 @@ func TestSwitchProjectResetsProgramWhenConfigResolveFails(t *testing.T) {
 // default.
 func TestSwitchProjectAppliesProjectProgramWhenConfigResolves(t *testing.T) {
 	h := newTestHome(t)
-	h.snapshotFetcher = func(string) (daemon.SnapshotResponse, error) {
+	h.snapshotFetcher = func(_ context.Context, _ string) (daemon.SnapshotResponse, error) {
 		return daemon.SnapshotResponse{}, nil
 	}
 	h.program = "codex"
@@ -851,7 +852,7 @@ func TestSwitchProjectAppliesProjectProgramWhenConfigResolves(t *testing.T) {
 	writeInRepoConfig(t, projectBRoot, "default_program = \"aider\"\n")
 	repoB := &config.RepoContext{Root: projectBRoot, ID: config.RepoIDFromRoot(projectBRoot)}
 
-	h.switchProject(repoB)
+	switchProjectNow(t, h, repoB)
 
 	assert.Equal(t, "aider", h.program, "the incoming project's default_program must win on a successful resolve")
 }
@@ -871,7 +872,7 @@ func TestSwitchProjectAppliesProjectProgramWhenConfigResolves(t *testing.T) {
 // leak shape as #2138 one branch over.
 func TestSwitchProjectUsesGlobalDefaultWhenProjectSetsNoProgram(t *testing.T) {
 	h := newTestHome(t)
-	h.snapshotFetcher = func(string) (daemon.SnapshotResponse, error) {
+	h.snapshotFetcher = func(_ context.Context, _ string) (daemon.SnapshotResponse, error) {
 		return daemon.SnapshotResponse{}, nil
 	}
 	globalDefault := h.appConfig.DefaultProgram
@@ -886,14 +887,14 @@ func TestSwitchProjectUsesGlobalDefaultWhenProjectSetsNoProgram(t *testing.T) {
 		"precondition: a project with no default_program resolves to the global default")
 
 	h.program = "codex"
-	h.switchProject(&config.RepoContext{Root: withConfig, ID: config.RepoIDFromRoot(withConfig)})
+	switchProjectNow(t, h, &config.RepoContext{Root: withConfig, ID: config.RepoIDFromRoot(withConfig)})
 	assert.Equal(t, globalDefault, h.program,
 		"a project that sets no default_program must use the global default, not the outgoing project's program")
 
 	// (2) A project with no in-repo config at all — the common case.
 	noConfig := initTestGitRepo(t)
 	h.program = "codex"
-	h.switchProject(&config.RepoContext{Root: noConfig, ID: config.RepoIDFromRoot(noConfig)})
+	switchProjectNow(t, h, &config.RepoContext{Root: noConfig, ID: config.RepoIDFromRoot(noConfig)})
 	assert.Equal(t, globalDefault, h.program,
 		"a project with no in-repo config must use the global default, not the outgoing project's program")
 }
@@ -904,7 +905,7 @@ func TestSwitchProjectUsesGlobalDefaultWhenProjectSetsNoProgram(t *testing.T) {
 // default program, not the previous project's.
 func TestTaskCreateAfterFailedResolveUsesGlobalProgram(t *testing.T) {
 	h := newTestHome(t)
-	h.snapshotFetcher = func(string) (daemon.SnapshotResponse, error) {
+	h.snapshotFetcher = func(_ context.Context, _ string) (daemon.SnapshotResponse, error) {
 		return daemon.SnapshotResponse{}, nil
 	}
 	h.program = "codex"
@@ -915,7 +916,7 @@ func TestTaskCreateAfterFailedResolveUsesGlobalProgram(t *testing.T) {
 	_, err := config.ResolveConfig(projectBRoot)
 	require.Error(t, err, "precondition: ResolveConfig must fail with the corrupt in-repo config")
 
-	h.switchProject(repoB)
+	switchProjectNow(t, h, repoB)
 
 	// Enter the form with the switched-to repo explicitly: this test is about the
 	// program fallback, not the list's `n` shortcut or its process-CWD fallback.
@@ -965,7 +966,7 @@ func TestBuildProjectListUnionsSourcesWithCounts(t *testing.T) {
 	}))
 	h.appConfig.RootAgents = map[string]config.RootAgentConfig{}
 
-	got, _ := h.buildProjectList()
+	got, _, _ := h.buildProjectListWithSnapshotStatus()
 	byRoot := map[string]overlay.Project{}
 	for _, p := range got {
 		byRoot[p.Root] = p
@@ -1004,7 +1005,7 @@ func TestBuildProjectListUnionsTheRegistry(t *testing.T) {
 	_, err := config.RegisterProject(repoRoot)
 	require.NoError(t, err)
 
-	got, _ := h.buildProjectList()
+	got, _, _ := h.buildProjectListWithSnapshotStatus()
 	var registered *overlay.Project
 	for i := range got {
 		if got[i].Root == repoRoot {
@@ -1041,7 +1042,7 @@ func TestHandleAddProjectRegistersAndSwitches(t *testing.T) {
 	t.Cleanup(SetInstanceBuilderForTest(func(d session.InstanceData) (*session.Instance, error) {
 		return newSnapshotTestInstance(t, d.Title), nil
 	}))
-	h.snapshotFetcher = func(string) (daemon.SnapshotResponse, error) {
+	h.snapshotFetcher = func(_ context.Context, _ string) (daemon.SnapshotResponse, error) {
 		return daemon.SnapshotResponse{}, nil
 	}
 	h.projectPickerOverlay = overlay.NewProjectPickerOverlay(nil, h.repoRoot)
@@ -1064,10 +1065,12 @@ func TestHandleAddProjectRegistersAndSwitches(t *testing.T) {
 	// A real git repo so RepoFromPath resolves.
 	repoRoot := initTestGitRepo(t)
 	mod, cmd := h.handleAddProject(repoRoot)
+	settleProjectSwitch(t, h)
 	require.NotNil(t, mod)
 
-	// The switch happens SYNCHRONOUSLY (fast + local), and the registration is
-	// dispatched as an off-loop command rather than blocking this keystroke (#2456).
+	// The switch lands once its off-loop fetch replies (#7377; settled above), and
+	// the registration is dispatched as an off-loop command too, rather than
+	// blocking this keystroke (#2456).
 	assert.Equal(t, stateDefault, h.state, "a valid add closes the picker")
 	assert.Nil(t, h.projectPickerOverlay)
 	assert.Equal(t, config.RepoIDFromRoot(repoRoot), h.repoID, "add should switch to the new project")
@@ -1132,7 +1135,7 @@ func TestBuildProjectListReportsDegradedRegistry(t *testing.T) {
 	h.appConfig.RootAgents = map[string]config.RootAgentConfig{}
 
 	// A healthy (absent) registry is not degraded.
-	_, degraded := h.buildProjectList()
+	_, degraded, _ := h.buildProjectListWithSnapshotStatus()
 	assert.False(t, degraded, "an absent registry lists as zero projects, not as a failed read")
 
 	// A corrupt registry is: the strict read fails, and the union may be
@@ -1144,7 +1147,7 @@ func TestBuildProjectListReportsDegradedRegistry(t *testing.T) {
 	_, err = config.ListProjects()
 	require.Error(t, err, "fixture: the strict registry read must fail")
 
-	got, degraded := h.buildProjectList()
+	got, degraded, _ := h.buildProjectListWithSnapshotStatus()
 	assert.True(t, degraded, "a failed registry read must be reported to the switcher surfaces")
 	require.NotEmpty(t, got, "the union still renders from the other sources")
 }
@@ -1196,7 +1199,7 @@ func TestBuildProjectListRequiresProvenRegisteredCheckoutIdentity(t *testing.T) 
 	require.Equal(t, outerRepo.ID, generic.ID,
 		"test premise: the generic resolver adopts the ENCLOSING repository for the de-gitted registration")
 
-	got, degraded := h.buildProjectList()
+	got, degraded, _ := h.buildProjectListWithSnapshotStatus()
 	require.False(t, degraded)
 
 	ids := map[string]overlay.Project{}

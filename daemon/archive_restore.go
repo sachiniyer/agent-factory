@@ -382,10 +382,27 @@ func (m *Manager) restoreArchivedInstance(instance *session.Instance, repoID, ti
 	// both its transitions (#5371 review). Install the checkpoint the setter
 	// requires.
 	instance.SetRebuildTeardownNotify(m.rebuildTeardownNotify(repoID))
+	// A fresh rebuild arms branch ownership durably before its `worktree add` —
+	// the same whole-row persist the teardown arming uses — so a SIGKILL/OOM in
+	// that window cannot strand an af-created branch beside a persisted `false`
+	// (#8066 crash window).
+	instance.SetBranchOwnershipNotify(m.rebuildTeardownNotify(repoID))
 	instance.SetRebuildTeardownRuntimesStop(func(i *session.Instance) error {
 		return m.stopVSCodeForInstance(key, i.ID)
 	})
+	// The respawn's persist hook, as every other daemon re-spawn path installs
+	// it (#7209 review R2-1): a restore that refuses the recorded conversation
+	// (#7206's own route: /clear, archive, restore) makes its replacement
+	// durable before the spawn, and a relocation it settles likewise. The write
+	// is commitRestore's, taken under admission while the runtime call holds it.
+	instance.SetRelocationSettleNotify(func(i *session.Instance) error {
+		if worktreeAdmissionHeld {
+			return m.persistUnderAdmission(repoID, i)
+		}
+		return m.persistInstanceErr(repoID, i)
+	})
 	restoreRuntimeErr := instance.RestoreFromArchiveHeldFenced()
+	instance.SetRelocationSettleNotify(nil)
 	// LocalBackend's Recover can rebuild if the restored path vanishes before it
 	// inspects it. Keep the same admission through that one rebuild choke point,
 	// then release as soon as the runtime call returns; persistence and reporting
@@ -465,8 +482,9 @@ func (m *Manager) moveArchivedWorktreeBack(repoID, title string, instance *sessi
 	}
 	// Honor the configured worktree_root placement, exactly as session creation
 	// does (#1540): a subdirectory user's worktree is restored under
-	// $AF_HOME/worktrees/<branch>, not stranded beside the repo. The branch is
-	// needed only for subdirectory placement.
+	// $AF_HOME/worktrees/, in one directory named after the branch with each "/"
+	// replaced by "-", not stranded beside the repo. The branch is needed only
+	// for subdirectory placement.
 	beforeRestoreWorktreePath()
 	dest, err := sessiongit.RestoreWorktreePath(repoPath, title, instance.GetBranch())
 	if err != nil {

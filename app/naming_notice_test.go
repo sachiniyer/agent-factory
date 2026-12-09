@@ -12,16 +12,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// namingFormWithConflict opens the naming form holding a title an existing
-// session already has, and submits it: #4123's repro. The title is long enough
-// that the conflict notice clips at 80 columns.
+// namingFormWithConflict opens the naming form holding a title that collides
+// with an existing session's, and submits it: #4123's repro. The existing title
+// differs only in case, so the notice names both titles. An exact duplicate
+// reads as a short "already exists" since #7136, which no longer clips. The
+// title is long enough that the conflict notice clips at 80 columns.
 func namingFormWithConflict(t *testing.T) (*home, *session.Instance, string) {
 	t.Helper()
 	h := newTestHome(t)
 	resizeHome(h, 80, 24)
 	const title = "todo-core-with-a-longer-title"
+	const existingTitle = "Todo-Core-With-A-Longer-Title"
 
-	existing, err := session.NewInstance(session.InstanceOptions{Title: title, Path: t.TempDir(), Program: "claude"})
+	existing, err := session.NewInstance(session.InstanceOptions{Title: existingTitle, Path: t.TempDir(), Program: "claude"})
 	require.NoError(t, err)
 	h.store.AddInstance(existing)
 	naming, err := session.NewInstance(session.InstanceOptions{Title: title, Path: t.TempDir(), Program: "claude"})
@@ -32,9 +35,42 @@ func namingFormWithConflict(t *testing.T) (*home, *session.Instance, string) {
 
 	_, _ = h.handleKeyPress(tea.KeyMsg{Type: tea.KeyEnter})
 	require.Equal(t, stateNew, h.state, "precondition: the form refuses the title and stays open")
-	want := fmt.Sprintf("a session titled %q conflicts with existing session %q", title, title)
+	want := fmt.Sprintf("a session titled %q conflicts with existing session %q", title, existingTitle)
 	require.Contains(t, h.errBox.FullError(), want, "precondition: the conflict notice is up")
 	return h, naming, want
+}
+
+// TestNamingFormDuplicateTitleReadsAsTaken pins #7136. Submitting the exact
+// title of an existing session read "a session titled "alpha" conflicts with
+// existing session "alpha"": the name twice, as if two different sessions
+// collided. An exact duplicate is a name already taken, and it now says so in
+// the words the daemon and `af sessions create` use for the same refusal. A
+// variant that differs only in case or branch spelling still names both
+// titles, because there the two differ and the user needs to see which one.
+func TestNamingFormDuplicateTitleReadsAsTaken(t *testing.T) {
+	for _, tc := range []struct {
+		name, existing, typed, want string
+	}{
+		{"exact duplicate", "alpha", "alpha", `session with title "alpha" already exists`},
+		{"case variant", "Alpha", "alpha", `a session titled "alpha" conflicts with existing session "Alpha"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTestHome(t)
+			resizeHome(h, 120, 24)
+			existing, err := session.NewInstance(session.InstanceOptions{Title: tc.existing, Path: t.TempDir(), Program: "claude"})
+			require.NoError(t, err)
+			h.store.AddInstance(existing)
+			naming, err := session.NewInstance(session.InstanceOptions{Title: tc.typed, Path: t.TempDir(), Program: "claude"})
+			require.NoError(t, err)
+			h.state = stateNew
+			h.pendingProgram = "claude"
+			h.namingInstance = naming
+
+			_, _ = h.handleKeyPress(tea.KeyMsg{Type: tea.KeyEnter})
+			require.Equal(t, stateNew, h.state, "the form refuses the title and stays open")
+			assert.Equal(t, tc.want, h.errBox.FullError())
+		})
+	}
 }
 
 // TestNamingFormNoticeStaysWhileFormOpen: the reason the form refused its
@@ -253,4 +289,73 @@ func TestNamingFormDetailsOverlayAdvertisesNoDetailsKey(t *testing.T) {
 	require.Equal(t, stateNew, h.state)
 	_ = h.View()
 	assert.Contains(t, h.errBox.String(), "ctrl+e details", "back on the form, ctrl+e is advertised again")
+}
+
+// TestNamingFormAcceptedSubmitRetractsTheRefusal is #7844: a name the form
+// refused pins its reason to the bar for as long as the form holds that
+// input — but the pin lapsed only on the next timer tick, so fixing the name
+// and submitting left the old refusal painted beside the session the retried
+// create just landed. The accepted submit retracts it: the input it explained
+// no longer exists.
+func TestNamingFormAcceptedSubmitRetractsTheRefusal(t *testing.T) {
+	h, _ := namingSelectionHome(t, "alpha")
+	stubStartedSession(t)
+
+	_, _ = h.startNewInstance()
+	naming := h.namingInstance
+	require.NotNil(t, naming)
+
+	// The issue's repro: the field keeps the rejected input armed for
+	// replace-on-type (#8026), so the second attempt retypes it wholesale and
+	// lands "delta".
+	typeRunes(t, h, "alpha")
+	pressFormKey(t, h, tea.KeyMsg{Type: tea.KeyEnter})
+	require.Equal(t, stateNew, h.state, "precondition: a taken name is refused, the form stays open")
+	require.Contains(t, h.errBox.FullError(), `session with title "alpha" already exists`,
+		"precondition: the refusal is on the bar")
+
+	typeRunes(t, h, "delta")
+	require.True(t, submitNaming(t, h), "the retried create must land")
+	created := h.sidebar.GetSelectedInstance()
+	require.NotNil(t, created)
+	require.Equal(t, "delta", created.Title,
+		"precondition: the create landed under the corrected name")
+
+	assert.Empty(t, h.errBox.FullError(),
+		"a create that landed must not leave the earlier attempt's refusal painted")
+	assert.NotContains(t, h.errBox.String(), "already exists")
+	text, _ := h.errBox.RetainedNotice()
+	assert.Empty(t, text,
+		"the refusal is retracted, not just expired — `E details` must not reopen it")
+}
+
+// TestNamingFormAcceptedSubmitKeepsTheCreatesOwnError is the second half of
+// #7844's contract: the retraction lifts only the SUPERSEDED refusal. An
+// error the landing create itself raises still reaches the bar — here the
+// account-skew refusal for a session that now exists running as an identity
+// nobody chose (#3844 constraint 5).
+func TestNamingFormAcceptedSubmitKeepsTheCreatesOwnError(t *testing.T) {
+	h, _ := namingSelectionHome(t, "alpha")
+	stubStartedSession(t)
+
+	_, _ = h.startNewInstance()
+	naming := h.namingInstance
+	require.NotNil(t, naming)
+	require.NoError(t, naming.SetTitle("alpha"))
+
+	pressFormKey(t, h, tea.KeyMsg{Type: tea.KeyEnter})
+	require.Contains(t, h.errBox.FullError(), "already exists", "precondition: the refusal is up")
+
+	require.NoError(t, naming.SetTitle("beta"))
+	// A chosen account goes out on the wire; the stubbed start answers with a
+	// session carrying none, so the same handler that lands the create raises
+	// the skew refusal.
+	h.pendingAccount = "work"
+	h.pendingAccountChosen = true
+
+	require.True(t, submitNaming(t, h), "the retried create must land")
+	assert.Contains(t, h.errBox.FullError(), `account "work"`,
+		"the error the successful create itself raised must still show")
+	assert.NotContains(t, h.errBox.FullError(), "already exists",
+		"the superseded refusal is retracted even while the create's own error shows")
 }

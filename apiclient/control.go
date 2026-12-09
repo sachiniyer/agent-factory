@@ -67,16 +67,20 @@ func (c *Client) WorkspaceFacts(ctx context.Context, req daemon.WorkspaceFactsRe
 }
 
 // ArchiveSession asks the daemon to archive a session (#1028) and returns the
-// relocated worktree's new path.
-func (c *Client) ArchiveSession(req daemon.ArchiveSessionRequest) (string, error) {
+// relocated worktree's new path alongside where an off-box session's work lives
+// (the preserved directory on its host, or the pushed branch — #5571 W8.5). The
+// workspace is the authoritative value the daemon computed and returned; the
+// CLI threads it straight to its output instead of re-deriving it through a
+// snapshot read-back whose sandbox projection strips the field (#5804).
+func (c *Client) ArchiveSession(req daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, error) {
 	var resp daemon.ArchiveSessionResponse
 	err := c.call("ArchiveSession", req, &resp)
 	// call() classifies a committed outcome generically; this only keeps the
 	// payload, which a committed archive still needs to report where it landed.
 	if err != nil && !IsMutationCommitted(err) {
-		return "", err
+		return "", nil, err
 	}
-	return resp.ArchivedPath, err
+	return resp.ArchivedPath, resp.ArchivedWorkspace, err
 }
 
 // RestoreSession asks the daemon to restore an archived, Lost, or Dead session.
@@ -116,14 +120,35 @@ func (c *Client) PruneSessions(req daemon.PruneSessionsRequest) (daemon.PruneSes
 
 // ResumeFromLimit asks the daemon to resume a usage-limit-blocked session
 // (#1146) — the action behind the TUI's `c` key and the web's Retry button.
-// The CLI reaches the same public handler over its gob control transport.
-func (c *Client) ResumeFromLimit(req daemon.ResumeFromLimitRequest) error {
+// The CLI reaches the same public handler over its gob control transport. The
+// response travels with the error so its conversation outcome (#6768) survives
+// the not-performed and committed paths.
+func (c *Client) ResumeFromLimit(req daemon.ResumeFromLimitRequest) (daemon.ResumeFromLimitResponse, error) {
 	var resp daemon.ResumeFromLimitResponse
 	if err := c.call("ResumeFromLimit", req, &resp); err != nil {
+		return resp, err
+	}
+	if !resp.OK {
+		return resp, fmt.Errorf("resume was not performed: %s", resp.Reason)
+	}
+	return resp, nil
+}
+
+// SetConversation asks the daemon to validate and record a provider
+// conversation id on a session's Agent tab (#6769) — the repair for a Codex
+// conversation af never captured or recorded stale. A pre-verb daemon refuses
+// loudly (route not served) rather than write an unvalidated id.
+func (c *Client) SetConversation(req daemon.SetConversationRequest) error {
+	var resp daemon.SetConversationResponse
+	err := c.call("SetConversation", req, &resp)
+	if IsRouteNotServed(err) {
+		return fmt.Errorf("this daemon does not support set-conversation (upgrade the daemon), so the session's recorded conversation was left untouched")
+	}
+	if err != nil {
 		return err
 	}
 	if !resp.OK {
-		return fmt.Errorf("resume was not performed: %s", resp.Reason)
+		return fmt.Errorf("the conversation was not recorded: %s", resp.Reason)
 	}
 	return nil
 }
@@ -134,19 +159,19 @@ func (c *Client) ResumeFromLimit(req daemon.ResumeFromLimitRequest) error {
 // supported way out of a startup-unknown wedge. It never resends: a daemon
 // predating the verb refuses loudly (route not served) rather than run a retry
 // against a mission that may already be executing.
-func (c *Client) ConfirmHandoffDelivery(req daemon.ConfirmHandoffDeliveryRequest) error {
+func (c *Client) ConfirmHandoffDelivery(req daemon.ConfirmHandoffDeliveryRequest) (daemon.ConfirmHandoffDeliveryResponse, error) {
 	var resp daemon.ConfirmHandoffDeliveryResponse
 	err := c.call("ConfirmHandoffDelivery", req, &resp)
 	if IsRouteNotServed(err) {
-		return fmt.Errorf("this daemon does not support confirming a handoff delivery (upgrade the daemon), so the pending mission was left untouched")
+		return resp, fmt.Errorf("this daemon does not support confirming a handoff delivery (upgrade the daemon), so the pending mission was left untouched")
 	}
 	if err != nil {
-		return err
+		return resp, err
 	}
 	if !resp.OK {
-		return fmt.Errorf("delivery was not confirmed: %s", resp.Reason)
+		return resp, fmt.Errorf("delivery was not confirmed: %s", resp.Reason)
 	}
-	return nil
+	return resp, nil
 }
 
 // HandoffSession asks the daemon to continue a session under a different agent,
@@ -400,6 +425,19 @@ func (c *Client) ListBackends(req daemon.ListBackendsRequest) (daemon.ListBacken
 	return resp, nil
 }
 
+// CheckHost asks the daemon to probe a listed host (empty: every listed host)
+// and record its readiness — POST /v1/CheckHost, the same route the web's
+// Hosts section calls. It dials the host, so unlike ListBackends it is not
+// free; the daemon refuses a name outside its own global host list before
+// anything is dialed.
+func (c *Client) CheckHost(req daemon.CheckHostRequest) (daemon.CheckHostResponse, error) {
+	var resp daemon.CheckHostResponse
+	if err := c.call("CheckHost", req, &resp); err != nil {
+		return daemon.CheckHostResponse{}, err
+	}
+	return resp, nil
+}
+
 // ListPrograms reports the daemon host's program catalog and the default a
 // program-less create resolves to for repoPath (#4889). For a remote target
 // this is the only honest answer — the remote daemon's default_program is
@@ -453,6 +491,29 @@ func (c *Client) QuotaReport() (daemon.QuotaReportResponse, error) {
 	var resp daemon.QuotaReportResponse
 	if err := c.call("QuotaReport", daemon.QuotaReportRequest{}, &resp); err != nil {
 		return daemon.QuotaReportResponse{}, err
+	}
+	return resp, nil
+}
+
+// HandoffStatus reads the daemon host's auto-handoff rails state (#6776
+// slice 5) — HTTP twin of daemon.HandoffStatus, so a remote
+// `af accounts handoff status` describes the daemon it is pointed at.
+func (c *Client) HandoffStatus() (daemon.HandoffStatusResponse, error) {
+	var resp daemon.HandoffStatusResponse
+	if err := c.call("HandoffStatus", daemon.HandoffStatusRequest{}, &resp); err != nil {
+		return daemon.HandoffStatusResponse{}, err
+	}
+	return resp, nil
+}
+
+// HandoffReset clears one named auto-handoff rail record on the daemon host
+// (#6776 slice 5) — HTTP twin of daemon.HandoffReset. One call is one
+// mutation: c.call does not replay, so an uncertain transport answer is the
+// caller's to surface, never resend behind the operator's back.
+func (c *Client) HandoffReset(req daemon.HandoffResetRequest) (daemon.HandoffResetResponse, error) {
+	var resp daemon.HandoffResetResponse
+	if err := c.call("HandoffReset", req, &resp); err != nil {
+		return daemon.HandoffResetResponse{}, err
 	}
 	return resp, nil
 }

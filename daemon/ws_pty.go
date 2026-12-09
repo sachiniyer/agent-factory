@@ -5,11 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -43,6 +46,12 @@ import (
 // subscribers. Overridable via AF_WS_KEEPALIVE_INTERVAL so the integration
 // harness can shorten it (the daemon runs as its own process, so a package var
 // alone is not reachable from the harness).
+//
+// It is a var only because its value comes from the environment. Tests must
+// never assign it: a stream's goroutines outlive the test that started them and
+// keep reading the interval, so a later test's write races an earlier test's
+// stream (#7000). A test that needs a short interval passes one to
+// servePTYStreamWithKeepalive or keepaliveLoop instead.
 var wsKeepaliveInterval = envDurationOr("AF_WS_KEEPALIVE_INTERVAL", 15*time.Second)
 
 // streamSeqHeader carries the subscription's starting seq on the WS handshake
@@ -52,9 +61,10 @@ const streamSeqHeader = "X-Af-Stream-Seq"
 
 // wsWriteTimeout bounds a single frame write to a subscriber, so a wedged client
 // that has stopped reading cannot block its writer goroutine forever — the write
-// fails, the subscriber is dropped, and the session is untouched. var so tests
-// can shrink it.
-var wsWriteTimeout = 10 * time.Second
+// fails, the subscriber is dropped, and the session is untouched. A const, so no
+// test can assign it while another test's stream goroutines are still reading it
+// (the race described on wsKeepaliveInterval).
+const wsWriteTimeout = 10 * time.Second
 
 // envDurationOr parses a time.Duration from env key, falling back to def when the
 // variable is unset or unparseable.
@@ -162,14 +172,8 @@ func (cs *controlServer) streamHandler(w http.ResponseWriter, r *http.Request) {
 		cs.manager.acknowledgeRootRecreate(instance)
 		binding = attentionClearingBinding{ptyTabBinding: binding, instance: instance, submit: &submitDetector{},
 			clear: func(setAt time.Time) { cs.manager.queueAttentionClear(instance, setAt) }}
-		if instance.BacklogItem != 0 {
-			binding = backlogSubmitBinding{ptyTabBinding: binding,
-				submit:       &submitDetector{},
-				openQuestion: func() seenQuestion { return cs.manager.backlogSeenQuestion(instance) },
-				submitted:    func(q seenQuestion) { cs.manager.noteBacklogSubmitted(instance, q) }}
-		}
 	}
-	servePTYStream(binding, sub, conn)
+	servePTYStream(ptyTracedBinding{ptyTabBinding: binding, who: ptyTraceWho(r)}, sub, conn)
 }
 
 // ptyTabBinding is how ONE connection addresses its tab for the whole of its
@@ -181,6 +185,44 @@ type ptyTabBinding interface {
 	subscribe(since session.Seq) (session.PTYSubscription, error)
 	input(b []byte) error
 	resize(rows, cols uint16) error
+}
+
+// ptyStreamTrace gates the #6964 stray-writer log line at this boundary: the
+// shared PTY is last-resize-wins, so one stray OpResize un-writes a concession —
+// and the authoritative echo a client sees names no author. With AF_PTY_TRACE
+// set, every client resize frame is logged with the connection's identity
+// (remote address + tab addressing), which is what tells the pane's own
+// ?tab_id= socket apart from a probe's ?tab= one. Unset in production: nothing
+// logs.
+var ptyStreamTrace = os.Getenv("AF_PTY_TRACE") != ""
+
+// ptyTraceWho is the ONLY request data the trace line may carry: the remote
+// address plus the tab addressing params. The stream URL authorizes with
+// ?access_token= (the browser cannot set headers on a WS handshake), so
+// RawQuery is a credential — logging it wrote every connecting stream's
+// bearer token to agent-factory.log (#6974 review). tab_id is quoted so a
+// crafted id cannot smuggle newlines into the line.
+func ptyTraceWho(r *http.Request) string {
+	if id := r.URL.Query().Get("tab_id"); id != "" {
+		return r.RemoteAddr + " tab_id=" + strconv.Quote(id)
+	}
+	return r.RemoteAddr + " tab=" + r.URL.Query().Get("tab")
+}
+
+// ptyTracedBinding wraps a connection's tab binding so each resize frame it
+// applies is logged with WHO wrote it — the socket-level half of naming the
+// stray writer. An echoed grid with no OpResize line here was adopted
+// broker-side, not written by a client.
+type ptyTracedBinding struct {
+	ptyTabBinding
+	who string
+}
+
+func (b ptyTracedBinding) resize(rows, cols uint16) error {
+	if ptyStreamTrace {
+		log.InfoLog.Printf("pty trace: OpResize %dx%d <- %s", rows, cols, b.who)
+	}
+	return b.ptyTabBinding.resize(rows, cols)
 }
 
 // idTabBinding addresses the tab by its STABLE id through the agent-server's
@@ -291,21 +333,29 @@ func (d *ptyInputDelivery) current() <-chan error {
 // detach → agent-server), and the keepalive pinger. It owns closing the
 // subscription and the socket.
 func servePTYStream(binding ptyTabBinding, sub session.PTYSubscription, conn *websocket.Conn) {
+	servePTYStreamWithKeepalive(binding, sub, conn, wsKeepaliveInterval)
+}
+
+// servePTYStreamWithKeepalive is servePTYStream with the keepalive interval
+// passed in, so a test can run the real stream with a short interval without
+// assigning wsKeepaliveInterval.
+func servePTYStreamWithKeepalive(binding ptyTabBinding, sub session.PTYSubscription, conn *websocket.Conn, keepalive time.Duration) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	defer func() { _ = sub.Close() }()
 
 	inputDelivery := &ptyInputDelivery{}
+	reader := &ptyReaderAvailability{}
 	readerDone := make(chan error, 1)
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		err := readPTYClient(ctx, binding, conn, inputDelivery)
+		err := readPTYClient(ctx, binding, conn, inputDelivery, reader)
 		readerDone <- err
 		cancel()
 	}()
-	go func() { defer wg.Done(); defer cancel(); keepalivePTY(ctx, conn) }()
+	go func() { defer wg.Done(); defer cancel(); keepalivePTY(ctx, conn, keepalive, reader) }()
 
 	writePTYStream(ctx, sub, conn)
 
@@ -443,7 +493,12 @@ func writePTYStream(ctx context.Context, sub session.PTYSubscription, conn *webs
 // the agent-server (multi-writer, from any subscriber); a detach control frame or
 // any read error ends the connection. A failed INPUT ends the stream with an
 // error so the client can reconnect rather than silently losing later keys.
-func readPTYClient(ctx context.Context, binding ptyTabBinding, conn *websocket.Conn, inputDelivery *ptyInputDelivery) error {
+//
+// Each frame is applied on this goroutine before it reads again, and it is the
+// only goroutine that reads, so a pong that arrives meanwhile waits unread.
+// reader records each such stretch so the keepalive does not blame the peer
+// for it (#7105).
+func readPTYClient(ctx context.Context, binding ptyTabBinding, conn *websocket.Conn, inputDelivery *ptyInputDelivery, reader *ptyReaderAvailability) error {
 	for {
 		msg, err := agentproto.ReadMessage(ctx, conn)
 		if err != nil {
@@ -458,7 +513,9 @@ func readPTYClient(ctx context.Context, binding ptyTabBinding, conn *websocket.C
 			switch msg.Frame.Op {
 			case agentproto.OpInput:
 				inputResult := inputDelivery.begin()
+				reader.away()
 				err := binding.input(msg.Frame.Data)
+				reader.back()
 				if err != nil {
 					err = fmt.Errorf("apply PTY input: %w", err)
 				}
@@ -467,7 +524,9 @@ func readPTYClient(ctx context.Context, binding ptyTabBinding, conn *websocket.C
 					return err
 				}
 			case agentproto.OpResize:
+				reader.away()
 				_ = binding.resize(msg.Frame.Rows, msg.Frame.Cols)
+				reader.back()
 			}
 			continue
 		}
@@ -477,25 +536,146 @@ func readPTYClient(ctx context.Context, binding ptyTabBinding, conn *websocket.C
 	}
 }
 
-// keepalivePTY pings the subscriber every wsKeepaliveInterval; a missed pong
-// within the same interval drops this (dead) subscriber. Dropping never touches
-// the PTY/session or other subscribers.
-func keepalivePTY(ctx context.Context, conn *websocket.Conn) {
-	ticker := time.NewTicker(wsKeepaliveInterval)
+// keepalivePTY pings the subscriber every interval (wsKeepaliveInterval in
+// production) and drops it only when the peer has genuinely STOPPED RESPONDING —
+// a ping that was written but never answered with a pong within the interval —
+// or when the connection is closed. Dropping never touches the PTY/session or
+// other subscribers.
+//
+// It must NOT drop a subscriber merely because the ping's WRITE failed. The
+// pinned github.com/coder/websocket v1.8.15 wraps every Conn.Ping call's context
+// with a hidden 5s write-path deadline and must acquire the same write mutex a
+// data-frame Write holds for its whole duration; a single subscriber frame can
+// be up to the full 256KB ring (session/ptybroker_sub.go delivers a lagging
+// subscriber's cursor→head span as ONE event), so a slow-but-healthy subscriber
+// that is reading every byte can still hold that mutex for 5-10s. A ping issued
+// during such a write fails with "failed to acquire lock: context deadline
+// exceeded" even though the peer is alive — treating that as "dead" (the
+// pre-fix behavior) disconnected exactly the slow-but-healthy clients the
+// keepalive is documented to keep alive, churning them through reconnect +
+// backlog replay. So a ping WRITE failure is retried on the next tick.
+//
+// A truly wedged client that has stopped reading is dropped by the writer
+// goroutine's wsWriteTimeout on the next data frame, and a broken transport is
+// torn down by the reader goroutine; retrying write-path failures is therefore
+// bounded by those paths, not by the keepalive.
+//
+// Nor may it drop a subscriber because the SERVER was too busy to read its pong
+// (#7105). Conn.Ping does not read; it waits for a Conn.Read to process the
+// pong, and the stream's one reader applies each INPUT/RESIZE frame before it
+// reads again. A paste is one tmux send-keys per chunk, each bounded at 10s, so
+// one frame can outlast the interval. A missed pong counts against the peer
+// only when reader was on Conn.Read for the ping's whole wait; otherwise the
+// ping is retried on the next tick. A nil reader is one that never leaves
+// Conn.Read.
+func keepalivePTY(ctx context.Context, conn *websocket.Conn, interval time.Duration, reader *ptyReaderAvailability) {
+	keepaliveLoop(ctx, interval, conn.Ping, reader)
+}
+
+// keepaliveLoop is keepalivePTY with an injectable ping function so the
+// drop-vs-retry decision is unit-testable without a live *websocket.Conn. The
+// interval is both the ping period and the pong deadline. It is a parameter,
+// not a read of wsKeepaliveInterval, so tests never have to assign the global.
+func keepaliveLoop(ctx context.Context, interval time.Duration, ping func(context.Context) error, reader *ptyReaderAvailability) {
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			pctx, pcancel := context.WithTimeout(context.Background(), wsKeepaliveInterval)
-			err := conn.Ping(pctx)
+			mark := reader.mark()
+			pctx, pcancel := context.WithTimeout(context.Background(), interval)
+			err := ping(pctx)
 			pcancel()
-			if err != nil {
+			switch classifyPing(err, reader.awaySince(mark)) {
+			case keepaliveContinue:
+			case keepaliveDrop:
 				return
+			case keepaliveRetry:
+				// Write-path failure (e.g. the library's hidden 5s write-lock
+				// timeout contending with a slow data-frame write), or a pong
+				// the reader was too busy to read: the peer may still be alive
+				// and reading, so try again on the next tick instead of
+				// dropping. The writer's wsWriteTimeout drops a wedged client
+				// that has actually stopped reading.
 			}
 		}
 	}
+}
+
+// ptyReaderAvailability records when a stream's one reader is off Conn.Read,
+// applying a client frame, and so cannot process a pong (#7105). It is a
+// counter that only the reader moves: odd while away, even while reading.
+type ptyReaderAvailability struct{ n atomic.Uint64 }
+
+func (a *ptyReaderAvailability) away() { a.n.Add(1) }
+func (a *ptyReaderAvailability) back() { a.n.Add(1) }
+
+// mark opens a ping's wait. awaySince reports whether the reader was off
+// Conn.Read at any moment since that mark: away at the mark, or it left after.
+func (a *ptyReaderAvailability) mark() uint64 {
+	if a == nil {
+		return 0
+	}
+	return a.n.Load()
+}
+
+func (a *ptyReaderAvailability) awaySince(mark uint64) bool {
+	if a == nil {
+		return false
+	}
+	return mark%2 == 1 || a.n.Load() != mark
+}
+
+// classifyPing is classifyPingError for a ping whose pong the reader may not
+// have been free to process. A missed pong while readerAway is the server's
+// delay, not the peer's silence, so it is retried. A closed connection still
+// drops.
+func classifyPing(err error, readerAway bool) keepaliveDecision {
+	decision := classifyPingError(err)
+	if decision == keepaliveDrop && readerAway && !errors.Is(err, net.ErrClosed) {
+		return keepaliveRetry
+	}
+	return decision
+}
+
+// keepaliveDecision is the outcome of classifying one Conn.Ping result.
+type keepaliveDecision int
+
+const (
+	keepaliveContinue keepaliveDecision = iota // pong arrived; subscriber is alive
+	keepaliveDrop                              // peer stopped responding (missed pong) or the connection is closed
+	keepaliveRetry                             // ping WRITE failed (write-lock contention/timeout); the peer may still be live
+)
+
+// classifyPingError distinguishes a dead peer from a ping whose WRITE failed.
+//
+// coder/websocket v1.8.15's Conn.Ping routes errors through two paths:
+//   - the ping was written but no pong arrived before the caller's context
+//     expired → "failed to wait for pong: ...". Only THIS proves the peer
+//     stopped responding; it is the documented "dead subscriber" signal.
+//   - the ping's WRITE failed before it ever left the process → "failed to
+//     write control frame opPing: failed to acquire lock: ..." when the
+//     connection's write mutex is held past the library's hidden 5s cap by a
+//     slow data-frame Write. The peer may still be alive and reading, so this
+//     must NOT drop.
+//
+// A closed connection (net.ErrClosed, surfaced by either path once the library
+// has torn the transport down) is a definitive "gone" → drop. The pong-wait
+// failure is detected by message because coder/websocket does not export a
+// typed error for it (v1.8.15); the string is stable in the pinned version.
+func classifyPingError(err error) keepaliveDecision {
+	if err == nil {
+		return keepaliveContinue
+	}
+	if errors.Is(err, net.ErrClosed) {
+		return keepaliveDrop
+	}
+	if strings.Contains(err.Error(), "failed to wait for pong") {
+		return keepaliveDrop
+	}
+	return keepaliveRetry
 }
 
 // streamInfoResponse tells a client WHERE a session's PTY stream is reachable —

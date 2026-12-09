@@ -1,9 +1,12 @@
 package app
 
 import (
+	"context"
 	"fmt"
 	"strings"
+	"time"
 
+	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/keys"
 	"github.com/sachiniyer/agent-factory/session/tmux"
@@ -119,6 +122,21 @@ func (m *home) handleStateSearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.searchOverlay.IsSubmitted() {
 			if inst := m.searchOverlay.GetSelectedInstance(); inst != nil {
 				m.sidebar.SelectInstance(inst)
+				// Re-home the focus ring onto the tree so selection-scoped
+				// verbs (the attach verb `o`, Enter) resolve the session the
+				// user just searched for. Every other selection-changing entry
+				// point does this (handleTaskTrigger, tree nav via
+				// focusTreeForNav, mouse wheel/click, project switch/delete, Esc
+				// out of the Automations/Projects rails); the search close
+				// predates the focus ring and never gained it. Without this the
+				// ring stays wherever `/` was pressed — on a workspace pane, so
+				// `o` attaches the pane's stale committed binding instead of the
+				// searched session; or on the Projects rail, where `o` is an
+				// inert no-op and the searched session is unreachable. The mouse
+				// submit path closes through this same branch, so it is covered.
+				// tea.WindowSize()'s relayout preserves the active ring id, so
+				// setting it here before the return sticks through the resize.
+				m.focusRegion(layout.RegionTree)
 			}
 		}
 		m.searchOverlay = nil
@@ -222,7 +240,7 @@ func (m *home) handleProjectsFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd, bool) {
 	switch msg.String() {
 	case "enter":
 		if proj, ok := m.projects.SelectedProject(); ok {
-			mod, cmd := m.switchToProjectRoot(proj.Root)
+			mod, cmd := m.switchToProjectRoot(proj.Root, proj.RepoID, proj.CheckoutID)
 			return mod, cmd, true
 		}
 		return m, nil, true
@@ -232,10 +250,12 @@ func (m *home) handleProjectsFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd, bool) {
 	}
 	// Delete the cursor's project (#1735): archive restorable worktree sessions,
 	// tear down in-place ones, and remove its project registration. Routed explicitly
-	// like `/` so the captive-section no-op below does not swallow it.
+	// like `/` so the captive-section no-op below does not swallow it. The row's
+	// counts are only as good as the latest snapshot the section applied, so a
+	// failed one refuses the verb (#7180).
 	if key.Matches(msg, keys.GlobalKeyBindings[keys.KeyDeleteProject]) {
 		if proj, ok := m.projects.SelectedProject(); ok {
-			mod, cmd := m.handleDeleteProject(proj)
+			mod, cmd := m.handleDeleteProject(proj, m.sidebarSnapshotDegraded)
 			return mod, cmd, true
 		}
 		return m, nil, true
@@ -316,10 +336,12 @@ func automationsConsumesMutationVerb(msg tea.KeyMsg) bool {
 // centered modal overlay, preselecting the in-rail cursor's task and dropping
 // straight into that task's editable config in a single action (#1249) — no
 // second keypress to enter edit mode. The edit form still handles the selected
-// task's list verbs (`r` run now, `x` toggle, `D` delete) and advertises Esc
-// as the way back to the list, so the one-step edit flow does not hide the
-// run-now path (#1288). When there are no tasks the overlay stays in list mode
-// so `n` can create the first one.
+// task's list verbs (`r` run now, `x` toggle, `D` delete) at its selector
+// stops, so the one-step edit flow does not hide the run-now path (#1288). On
+// the Name field it opens on, those letters type, so that footer names only
+// typing, tab and Esc back to the list, where `n` and `r` are live (#6400).
+// When there are no tasks the overlay stays in list mode so `n` can create
+// the first one.
 func (m *home) showTasksOverlay() (tea.Model, tea.Cmd) {
 	sp := m.automations.TaskPane()
 	if idx := m.automations.SelectedTaskIndex(); idx >= 0 {
@@ -418,15 +440,136 @@ func (m *home) handleStateTasks(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// hooksReseedTimeout bounds the hooks pane's on-open re-read. The read is
+// ordinary file I/O (global/legacy/checked-in/personal TOML) that an
+// unavailable mount can stall indefinitely; bounding it keeps a stuck read
+// from freezing the Bubble Tea update loop when the user opens Hooks. Mirrors
+// refreshDefaultProgram's localDefaultProgramTimeout — the same bounded
+// synchronous read the event loop already uses for live config probes — and a
+// var so tests can shorten it.
+var hooksReseedTimeout = 10 * time.Second
+
 // showHooksOverlay opens the post-worktree hooks editor as a modal overlay
 // (#1024 PR 4: hooks lost their persistent sidebar slot). The editor opens
 // with input focus so its key loop (n add, enter edit, D delete, esc close)
 // is live immediately.
+//
+// The pane is re-read from disk on every open unless it is dirty — the same
+// no-stale-copy contract showConfigEditor applies to the global config editor
+// (a stale editor would "silently overwrite the newer file"). config.toml is
+// hand-editable by design, and the daemon resolves hook commands fresh from
+// disk at every hook-run, so an out-of-band edit (a second TUI, a hand edit)
+// is live immediately — the pane must show it as it is NOW rather than the
+// startup snapshot, or any save clobbers the out-of-band hooks from the
+// repo config with no error. A dirty pane is left untouched: it holds an
+// in-memory-only edit from a failed save (#1001) that lives nowhere on disk,
+// and reloading would discard the very edit the user is trying to save.
+//
+// A re-read that fails is surfaced and the overlay is NOT opened: the save
+// path writes only the in-repo key, so a stale pane opened for editing could
+// save successfully and overwrite newer on-disk hooks without ever surfacing
+// the read failure. Refusing to open until a fresh snapshot is obtained is the
+// same "do not edit onto a broken read" contract showConfigEditor applies.
+// registryHooksReadOnlyReason is the reason the hooks pane shows in registry
+// mode (#2477: launched outside a git repo, no active project). The hooks
+// editor's save target is the active project's in-repo config, and registry
+// mode has none, so any edit would enter the permanent failed-save cycle
+// ("repo root is required to save in-repo config"). Mirroring the remote-mode
+// treatment (remoteHooksReadOnlyReason), the pane is made read-only at open
+// time rather than inviting edits nothing can persist.
+//
+// The reason names the action that unblocks the user — picking a project —
+// through the same key-naming helper the create refusal uses, so a rebound
+// ctrl+p is named correctly instead of being hardcoded as a dead key. The
+// hooks pane is focused when this is shown, so neither the Projects-section
+// nor Enter variant applies; switchProjectPickHint(false, false) names the
+// default/tree key.
+//
+// That key has to work from the overlay this is shown on (#7324): the focused
+// pane consumes every key but Esc and quit, so handleStateHooks passes the
+// project-switch key through while this reason is the one on screen.
+func registryHooksReadOnlyReason() string {
+	return "Hooks belong to a project — " + switchProjectPickHint(false, false) +
+		", then reopen this editor."
+}
+
+// registryModeHooksReadOnly reports whether the hooks overlay shows the
+// registry-mode reason: a local target with no active project. One predicate
+// for the open gate and the key pass-through, so the reason and the key it
+// names cannot come apart.
+func (m *home) registryModeHooksReadOnly() bool {
+	return m.repoRoot == "" && !isRemoteTarget()
+}
+
 func (m *home) showHooksOverlay() (tea.Model, tea.Cmd) {
+	if err := m.reseedHooksFromDisk(); err != nil {
+		return m, m.handleError(err)
+	}
+	// Registry mode (local target, no active project) has no save target, so
+	// make the pane read-only up front — the same treatment remote-mode gets
+	// (remoteHooksReadOnlyReason at startup). Without this the overlay opened
+	// editable, invited edits ("Press Enter to focus, then n to add."), and
+	// every save failed at SaveInRepoPostWorktreeCommands("", ...) with "repo
+	// root is required to save in-repo config", trapping the user in a
+	// dirty-pane/failed-save loop. isRemoteTarget already set its own reason
+	// at startup, so this branch is local-target-only.
+	if m.registryModeHooksReadOnly() {
+		m.hooksPane.SetReadOnly(registryHooksReadOnlyReason())
+	}
 	m.hooksPane.SetFocus(true)
 	m.layoutPaneOverlays()
 	m.state = stateHooks
 	return m, nil
+}
+
+// reseedHooksFromDisk re-reads the repo's post-worktree hooks from the on-disk
+// config into the hooks pane, so the editor shows the config as it is now
+// rather than the startup snapshot. It is the hooks-pane half of the
+// no-stale-copy contract showConfigEditor applies to the global config
+// editor: an editor showing a stale copy would silently overwrite a newer
+// file on save, deleting hooks added out-of-band (a hand edit, a second TUI
+// session, an `af config set`) since the TUI started.
+//
+// The re-read is gated on !IsDirty: a dirty pane holds an in-memory-only edit
+// from a failed save (#1001) that lives nowhere on disk, so reloading would
+// discard the very edit the user is retrying. SetCommands resets the pane's
+// committed baseline and dirty flag, so a clean re-read leaves the pane
+// non-dirty and ready to edit the live list.
+//
+// The read runs under hooksReseedTimeout via ResolveConfigForRepoContext, the
+// bounded variant of ResolveConfigForRepo: the unbounded call could block
+// indefinitely on a slow or unavailable mount and freeze the Bubble Tea update
+// loop on every Hooks open. This matches refreshDefaultProgram's bounded
+// synchronous read on the event loop.
+//
+// Skipped (returns nil) in remote mode: the project's in-repo config is on the
+// daemon's host, so resolving it from this machine would read an unrelated
+// (or absent) file. The pane is already read-only in remote mode
+// (switchProject/home_model set the reason at startup), so there is nothing
+// to clobber and nothing to re-read. A read failure is returned so the caller
+// can surface it rather than open an editable stale pane (see showHooksOverlay).
+func (m *home) reseedHooksFromDisk() error {
+	hp := m.hooksPane
+	if hp.IsDirty() {
+		return nil
+	}
+	if isRemoteTarget() || m.repoRoot == "" {
+		return nil
+	}
+	repo := &config.RepoContext{
+		Root:         m.repoRoot,
+		IdentityRoot: m.repoIdentityRoot,
+		ID:           m.repoID,
+	}
+	ctx, cancel := context.WithTimeout(m.ctx, hooksReseedTimeout)
+	defer cancel()
+	repoCfg, err := config.ResolveConfigForRepoContext(ctx, repo)
+	if err != nil {
+		return fmt.Errorf("hooks overlay: failed to re-resolve repo config for %s: %w", m.repoRoot, err)
+	}
+	hp.SetCommands(repoCfg.PostWorktreeCommands)
+	m.store.SetHookCount(len(repoCfg.PostWorktreeCommands))
+	return nil
 }
 
 // showConfigEditor opens the global config editor overlay, reading config fresh
@@ -443,13 +586,22 @@ func (m *home) showHooksOverlay() (tea.Model, tea.Cmd) {
 // opening an editor onto a broken or absent config and letting the user "fix"
 // one key would write the rest of that state back.
 func (m *home) showConfigEditor() (tea.Model, tea.Cmd) {
-	m.accountGeneration++ // discard account results from an earlier opening
-	m.quotaGeneration++   // discard usage results from an earlier opening
-	entries, location, err := ui.ReadConfigForEditor()
+	m.accountGeneration++   // discard account results from an earlier opening
+	m.quotaGeneration++     // discard usage results from an earlier opening
+	m.hostCheckGeneration++ // discard host probes from an earlier opening
+	// The active project's effective values, not the global file's (#7009): the
+	// same identity reseedHooksFromDisk builds. Under a remote target these are
+	// the target's registry paths — paths on the daemon's host, which is exactly
+	// what repo_path means there.
+	var repo *config.RepoContext
+	if m.repoRoot != "" {
+		repo = &config.RepoContext{Root: m.repoRoot, IdentityRoot: m.repoIdentityRoot, ID: m.repoID}
+	}
+	entries, location, scope, err := ui.ReadConfigForEditor(repo)
 	if err != nil {
 		return m, m.handleError(err)
 	}
-	m.configPane.SetEntries(entries, location)
+	m.configPane.SetEntries(entries, location, scope)
 	// The Accounts section (#3385), read on every open for the same reason the
 	// config is: an account registered from the CLI, or logged in from the web,
 	// since this TUI started must show as it is now rather than as af remembers.
@@ -499,6 +651,12 @@ func (m *home) handleStateConfigEditor(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, cmd
 	}
+	// The Hosts section's check verb (#5571 W10.5): the pane records the request
+	// — it cannot run an ssh probe on the Update goroutine — and the app runs it
+	// on a tea.Cmd. Taking it consumes it, so one keypress is one probe.
+	if name, asked := m.configPane.TakeHostCheckRequest(); asked {
+		return m, m.hostCheckCmd(name)
+	}
 	if !m.configPane.HasFocus() {
 		m.state = stateDefault
 		// The pane released focus. If that was the assistant button (C), open the
@@ -528,15 +686,23 @@ func (m *home) handleStateHooks(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handleQuit()
 	}
 
+	// The registry-mode reason tells the user to press the project-switch key,
+	// and the pane below would swallow it: a read-only pane consumes every key
+	// but Esc and quit. Every key the reason names has to work from the screen
+	// it is shown on, so that one key closes the overlay — exactly as Esc does —
+	// and opens the picker it advertises (#7324). Registry mode only: an
+	// editable overlay shows no such reason and keeps its keys.
+	if m.registryModeHooksReadOnly() && key.Matches(msg, keys.GlobalKeyBindings[keys.KeySwitchProject]) {
+		m.hooksPane.SetFocus(false)
+		closeCmd := m.closeHooksOverlay()
+		mod, pickerCmd := m.showProjectPickerOverlay()
+		return mod, tea.Batch(closeCmd, pickerCmd)
+	}
+
 	consumed := m.hooksPane.HandleKeyPress(msg)
 	if !m.hooksPane.HasFocus() {
-		// The pane released focus (Esc): close the overlay and save. A failed
-		// save keeps the pane dirty (#1001) and surfaces the error.
-		m.state = stateDefault
-		if err := m.saveContentPaneState(); err != nil {
-			return m, m.handleError(err)
-		}
-		return m, nil
+		// The pane released focus (Esc): close the overlay and save.
+		return m, m.closeHooksOverlay()
 	}
 	if !consumed {
 		if msg.String() == "ctrl+c" || key.Matches(msg, keys.GlobalKeyBindings[keys.KeyQuit]) {
@@ -544,4 +710,14 @@ func (m *home) handleStateHooks(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 	return m, nil
+}
+
+// closeHooksOverlay hands the keyboard back and saves the pane. A failed save
+// keeps the pane dirty (#1001) and surfaces the error.
+func (m *home) closeHooksOverlay() tea.Cmd {
+	m.state = stateDefault
+	if err := m.saveContentPaneState(); err != nil {
+		return m.handleError(err)
+	}
+	return nil
 }

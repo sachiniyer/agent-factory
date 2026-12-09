@@ -50,6 +50,39 @@ type PromptDeliveryReporter interface {
 	SendPromptWithStatus(prompt string) (PromptDeliveryStatus, error)
 }
 
+// StagedDraftRead is the closed verdict of the staged-draft recheck (#7545) —
+// where a sent-unverified send's bound composer evidence sits in the pane now.
+// It is an alias of the tmux-layer type so the read can cross the runtime
+// boundary without a second vocabulary.
+type StagedDraftRead = tmux.StagedDraftRead
+
+const (
+	StagedDraftNoEvidence = tmux.StagedDraftNoEvidence
+	StagedDraftUnreadable = tmux.StagedDraftUnreadable
+	StagedDraftGone       = tmux.StagedDraftGone
+	StagedDraftSubmitted  = tmux.StagedDraftSubmitted
+	StagedDraftStaged     = tmux.StagedDraftStaged
+)
+
+// StagedDraftChecker is the additive capability a runtime implements when it
+// can re-read where the last send's bound composer evidence sits (#7545). The
+// local tmux runtime implements it, and remoteAgentServer implements it for
+// every off-box runtime (#7546): the bound evidence already lives in the
+// sandbox's own tmux session — the remote read is the same checker, reached
+// over the authenticated agent-server route. A runtime that cannot answer —
+// or an agent-server old enough not to know the route — reports
+// StagedDraftNoEvidence, and the daemon's watch never arms on an answer it
+// cannot make.
+//
+// The call runs under the instance's observation-settlement fence on the
+// daemon's status poll: an implementation must be bounded (the local read is
+// an atomic load plus one capture-pane subprocess) and must never acquire a
+// session-operation lock — the send path holds those while it waits on this
+// same fence.
+type StagedDraftChecker interface {
+	BoundDraftStillStaged() (StagedDraftRead, string)
+}
+
 // SendPromptWithStatus uses a runtime's observation when available. A legacy
 // runtime that only implements SendPrompt is honest uncertainty, not delivery:
 // nil error proves the command completed, not that the pane received the text.
@@ -68,6 +101,17 @@ func SendPromptWithStatus(server AgentServer, prompt string) (PromptDeliveryStat
 		return PromptCouldNotConfirm, err
 	}
 	return PromptCouldNotConfirm, nil
+}
+
+// BoundDraftStillStaged asks a runtime where the last send's bound composer
+// evidence sits (#7545) — the staged-draft watch's one read. A runtime
+// without the capability honestly cannot read: StagedDraftNoEvidence, the
+// same answer the watch treats as never armed.
+func BoundDraftStillStaged(server AgentServer) (StagedDraftRead, string) {
+	if checker, ok := server.(StagedDraftChecker); ok {
+		return checker.BoundDraftStillStaged()
+	}
+	return StagedDraftNoEvidence, "the runtime cannot read bound composer evidence"
 }
 
 // TabAddressableServer is implemented by an agent-server whose data plane can be
@@ -213,6 +257,14 @@ type AgentServer interface {
 	Archive() (string, error)
 }
 
+// RowsPreviewer is an optional AgentServer capability: PreviewByID with the
+// pane captured as the rows it draws, never joining a soft-wrapped row onto the
+// row below it (#7406). A renderer asks for it; a server without it answers the
+// joined capture, which is what every preview returned before.
+type RowsPreviewer interface {
+	PreviewRowsByID(tabID string, full bool) (PreviewSnapshot, error)
+}
+
 // Seq is a monotonic cursor into a session's PTY output ring buffer, used by
 // Subscribe(since) to replay the gap after a reconnect (#1592 Phase 2). Defined
 // here so the data-plane signatures are stable; the ring buffer that mints these
@@ -261,6 +313,19 @@ type Observation struct {
 	// narrower contract already asserts the observation ran — and a remote
 	// observation resolves the wire field's compat default before here.
 	Captured bool
+	// Reflow marks an Updated observation whose change is attributed to a
+	// daemon-driven viewer resize — the pane reflowed or repainted under a
+	// size-changing resize-window apply (#7434). It is churn, not the agent's
+	// work, so it must never answer an attention request. Every other
+	// consumer of the observation still reads it as updated. Backends that
+	// cannot attribute a resize report false — a remote observation of a
+	// sandbox that predates the wire field included, which keeps the legacy
+	// (answer-on-churn) behavior there.
+	Reflow bool
+	// DialogHold is set while the agent's trust gate holds a launch dialog it
+	// will not answer on a pane unchanged past the settle time (#7635). Nil
+	// means no settled hold, or a backend or sandbox that cannot report one.
+	DialogHold *DialogHold
 }
 
 // PTYSubscription is one subscriber's read side of a session's PTY stream

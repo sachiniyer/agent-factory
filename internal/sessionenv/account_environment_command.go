@@ -12,6 +12,15 @@ import (
 // path launches arbitrary user processes, so unrelated configuration such as
 // PORT=3000 remains allowed. Shell decorations do not hide calls from the walk,
 // and an unsupported form of a recognized environment mutator fails closed.
+//
+// The gate's limit: it judges the VISIBLE command line. Content inside
+// script files, sourced files, file-descriptor payloads, or programs it
+// cannot read is out of scope — that is why flags feeding argv or
+// environment from a file (bwrap --args, --env-file, xargs -a, …) refuse
+// outright rather than model what they load. The gate's job is the
+// obvious, accidental re-root: a determined user can always write a
+// script file that re-pins the account, and no command-line check can
+// see inside it.
 func commandMutatesAccountEnvironment(command string, names map[string]struct{}) bool {
 	if command == "" {
 		return false
@@ -436,7 +445,109 @@ func peelAccountWrapper(words []*syntax.Word, names map[string]struct{}, memo op
 		if unsafe || childTailBuriesMutation(words, names, memo) {
 			return nil, false, true
 		}
+	case isAccountCommandName(words[0], "sudo"):
+		// The env-injection launchers and environment-source writers —
+		// sudo, docker (+compose/podman/nerdctl), systemd-run/run0,
+		// bwrap, su, script, systemctl's environment subcommands and
+		// dbus-update-activation-environment — get the conservative
+		// lexical scan of account_environment_launchers.go: any argument
+		// word that could assign or name a protected variable refuses,
+		// env-file spellings refuse on sight, and the surviving tail is
+		// judged in place before it returns — a shadowed launcher can
+		// exec at any tail word, so sudo, systemd-run and bwrap's tails
+		// get the per-position child-tail judgement rather than
+		// re-entering wrapper peeling at command position (where
+		// `command -v` could discard a later `env` as query operands)
+		// and rather than the buried-suffix scan, which would judge
+		// operand words like the `.` in `docker build .` as exec
+		// boundaries and refuse ordinary use. requireCommand is false
+		// here: at command position a denied env spelling refuses on
+		// sight, the same contract the env command itself keeps.
+		var unsafe bool
+		words, unsafe = unwrapSudo(words[1:], names, memo, false)
+		if unsafe {
+			return nil, false, true
+		}
+	case isAccountCommandName(words[0], "docker") ||
+		isAccountCommandName(words[0], "docker-compose"):
+		// docker-compose is the standalone binary shipping the same
+		// compose grammar (run/exec -e, --env-file) — the rule is keyed
+		// by the grammar, so the alias lands the same check.
+		var unsafe bool
+		words, unsafe = unwrapDocker(words[1:], names, memo, false)
+		if unsafe {
+			return nil, false, true
+		}
+	case isAccountCommandName(words[0], "systemd-run"):
+		var unsafe bool
+		words, unsafe = unwrapSystemdRun(words[1:], names, memo, false, false)
+		if unsafe {
+			return nil, false, true
+		}
+	case isAccountCommandName(words[0], "run0"):
+		// run0 is systemd-run's argv[0] sudo-mode (systemd 256+) — the
+		// same grammar under a second name, but always a service unit, so
+		// its environment always resets.
+		var unsafe bool
+		words, unsafe = unwrapSystemdRun(words[1:], names, memo, false, true)
+		if unsafe {
+			return nil, false, true
+		}
+	case isAccountCommandName(words[0], "podman") ||
+		isAccountCommandName(words[0], "nerdctl"):
+		// podman and nerdctl ship the docker CLI grammar (run/exec -e,
+		// --env-file) — the rule is keyed by the grammar, so they take
+		// docker's arm.
+		var unsafe bool
+		words, unsafe = unwrapDocker(words[1:], names, memo, false)
+		if unsafe {
+			return nil, false, true
+		}
+	case isAccountCommandName(words[0], "bwrap"):
+		var unsafe bool
+		words, unsafe = unwrapBwrap(words[1:], names, memo, false)
+		if unsafe {
+			return nil, false, true
+		}
+	case isAccountCommandName(words[0], "su") || isAccountCommandName(words[0], "runuser"):
+		var unsafe bool
+		words, unsafe = unwrapSu(words[1:], names, memo, false)
+		if unsafe {
+			return nil, false, true
+		}
+	case isAccountCommandName(words[0], "script"):
+		var unsafe bool
+		words, unsafe = unwrapScript(words[1:], names, memo, false)
+		if unsafe {
+			return nil, false, true
+		}
+	case isAccountCommandName(words[0], "systemctl"):
+		var unsafe bool
+		words, unsafe = unwrapSystemctlEnvironmentWriter(words[1:], names, memo, false)
+		if unsafe {
+			return nil, false, true
+		}
+	case isAccountCommandName(words[0], "dbus-update-activation-environment"):
+		var unsafe bool
+		words, unsafe = unwrapDbusUpdateActivationEnvironment(words[1:], names, memo, false)
+		if unsafe {
+			return nil, false, true
+		}
 	default:
+		// An unmodeled argv-passthrough wrapper (strace/perf/valgrind/
+		// gdb --args/chrt/numactl/unshare/prlimit/...) runs a child
+		// command and forwards argv, so a PATH-shadowed copy
+		// (`shift N; exec "$@"`) can replace the selected account
+		// environment exactly the way a shadowed nohup or ionice can. A
+		// static command-line check cannot enumerate every shape a
+		// shadowed wrapper can shift to (a buried suffix scan was bypassed
+		// twice by Codex), so for the wrappers in this class the check
+		// fails closed whatever their tail contains: the effect of an
+		// unmodeled wrapper on the account environment is unknown, so the
+		// command is unverifiable rather than clean.
+		if isUnmodeledArgvPassthroughWrapper(words[0]) {
+			return nil, false, true
+		}
 		if unrecognizedWrapperHidesAccountAssignment(words, names, memo) {
 			return nil, false, true
 		}
@@ -516,10 +627,16 @@ func wrapperTailHidesAccountAssignment(words []*syntax.Word, strace bool, names 
 // reports how many words it consumed.
 func wrapperTailWordHidesAccountAssignment(words []*syntax.Word, strace bool, names map[string]struct{}, memo operandTailMemo) (int, bool) {
 	word := words[0]
-	if isAccountCommandName(word, "strace") && straceOptionRunRefused(words[1:], names, false, memo) {
+	if isAccountCommandName(word, "strace") && straceOptionRunRefused(words[1:], names, true, memo) {
 		// A strace in an unrecognized wrapper's — or another strace's — child
 		// command position gets the same option-run judgement the outermost one
 		// does (#5033); the recognized wrappers reach it through the default arm.
+		// The run uses the strict leading-expansion rule: a wholly-dynamic word
+		// in strace's option position could expand to a single -E/--env=NAME=VAL
+		// argv word, and the tail walk's unprovable-word path only judges the
+		// words AFTER it (it cannot see what the word itself expands to), so the
+		// option run must refuse such a word itself rather than end the run at it.
+		// Symmetric with the head-level refusal of `strace "$OPT" codex`.
 		return 1, true
 	}
 	if isAccountCommandName(word, "env") {
@@ -527,6 +644,21 @@ func wrapperTailWordHidesAccountAssignment(words []*syntax.Word, strace bool, na
 		// keeps an `env CODEX_HOME=/tmp` whose argv ends there — env's
 		// print mode, which overrides nothing — allowed.
 		return 1, envCallMutatesAccountEnvironment(words[1:], names, true, memo)
+	}
+	if isAccountLauncherName(word) {
+		// These launchers inject environment through env spellings this
+		// tail scan reads as inert words (sudo's positional NAME=value,
+		// docker's -e/--env and env files, systemd-run's --setenv and
+		// Environment=), so each gets the conservative lexical scan of
+		// account_environment_launchers.go. Judge the suffix at the
+		// launcher's own position with env's requireCommand rule — the
+		// launcher is only a hypothesis here, so `prog sudo
+		// CODEX_HOME=/other` stays admitted the way `prog env
+		// CODEX_HOME=/other` does, while `prog sudo CODEX_HOME=/other
+		// codex` refuses the way the bare command does. A suffix whose
+		// env spellings are absent or allowed answers clean and the scan
+		// continues past it.
+		return 1, launcherSuffixMutates(words, names, memo)
 	}
 	literal, ok := literalShellWord(word)
 	if !ok && strace && stracePrefixMutates(word, names) {
@@ -548,15 +680,17 @@ func wrapperTailWordHidesAccountAssignment(words []*syntax.Word, strace bool, na
 		// A shell in the wrapper's tail gets the same verdict a bare
 		// shell command gets: `strace sh -c 'unset CODEX_HOME; codex'`
 		// execs the literal script the modeled path already refuses
-		// under `nice sh -c ...`. Only the trusted account-shell form
-		// proves out. A trailing shell name with no argv (echo sh,
-		// strace -p 1 sh) has nothing to judge and stays allowed.
-		return 1, len(words) > 1 && knownShellName(filepath.Base(literal)) &&
+		// under `nice sh -c ...`, while `strace sh -c 'make'` is the
+		// decodable payload #7604 admits either way. A trailing shell
+		// name with no argv (echo sh, strace -p 1 sh) has nothing to
+		// judge and stays allowed.
+		return 1, len(words) > 1 && KnownShellName(filepath.Base(literal)) &&
 			shellCommandIsUnproven(words)
 	}
 	if strace {
+		normalized := escapeQuoteNormalizedSpelling(literal)
 		switch {
-		case literal == "-E" || straceEnvLongName(literal):
+		case literal == "-E" || straceEnvLongNameReading(literal):
 			// strace's env option takes var[=val] as a separate word and
 			// injects or REMOVES the variable in the traced child's
 			// environment — the same mutation the env arm refuses, in
@@ -567,6 +701,13 @@ func wrapperTailWordHidesAccountAssignment(words []*syntax.Word, strace bool, na
 			}
 			value, ok := literalShellWord(words[1])
 			return 2, !ok || accountEnvironmentOperandDenied(value, names)
+		case normalized != literal &&
+			(normalized == "-E" || straceEnvLongNameReading(normalized)):
+			// The env option shows only on the normalized spelling — a
+			// hidden mark. Refusing the word itself, rather than treating
+			// the next word as its operand, keeps master's option width so
+			// the reading can only add a refusal (#7627).
+			return 1, true
 		case strings.HasPrefix(literal, "--") && strings.Contains(literal, "="):
 			name, operand, _ := strings.Cut(literal, "=")
 			if straceEnvLongName(name) {
@@ -577,7 +718,15 @@ func wrapperTailWordHidesAccountAssignment(words []*syntax.Word, strace bool, na
 			// (`-fECODEX_HOME=/o`), but an option that takes an operand
 			// consumes the REST of the cluster (`-oECODEX_HOME=x` is -o with
 			// that file name), so read it with strace's real option table.
-			if operand, isEnv := straceClusterEnvOperand(literal[1:]); isEnv {
+			operand, isEnv := straceClusterEnvOperand(literal[1:])
+			if !isEnv && normalized != literal {
+				if _, hidden := straceClusterEnvOperand(normalized[1:]); hidden {
+					// Same hidden mark as the normalized -E/--env spelling:
+					// refuse rather than judge an operand by a changed width.
+					return 1, true
+				}
+			}
+			if isEnv {
 				if operand != "" {
 					return 1, accountEnvironmentOperandDenied(operand, names)
 				}
@@ -622,6 +771,48 @@ func childTailBuriesMutation(words []*syntax.Word, names map[string]struct{}, me
 	return len(words) > 1 && laterLiteralChildSuffixMutates(words[1:], names, memo)
 }
 
+// isUnmodeledArgvPassthroughWrapper reports whether word is one of the argv-
+// passthrough wrappers the modeled peel list does not name but the threat
+// model still treats as a child-executing wrapper: the binary runs a child
+// command and forwards argv, so a PATH-shadowed copy (`shift N; exec "$@"`)
+// can replace the selected account environment exactly the way a shadowed
+// nohup or ionice can. Matched by basename, the way the modeled arms match
+// (isAccountCommandName uses filepath.Base), so a path form (/usr/bin/perf)
+// is the same wrapper. The class is open in principle; this names the members
+// the parity test enumerates — the tracing tools (strace/ltrace/perf/valgrind/
+// gdb) and the util-linux argv-passthrough launchers that exec a child and
+// forward argv the same way (chrt/numactl/unshare/prlimit) — mirroring the
+// closed list the strace special-case in unrecognizedWrapperHidesAccountAssignment
+// already keeps.
+//
+// peelAccountWrapper's default arm refuses a listed passthrough wrapper
+// whatever its tail contains, rather than pattern-matching a buried suffix.
+// Ordinary commands that do not exec a child (echo/rg/codex/grep/...) are
+// intentionally NOT wrappers: their arguments never reach an exec boundary,
+// so they fall through to unrecognizedWrapperHidesAccountAssignment (which
+// still judges a visible account-environment assignment under any such
+// command) and otherwise stay admitted.
+//
+// Scope: this check covers the visible command line and the modeled
+// wrappers it peels. A user's own wrapper script (a program_overrides
+// target af does not model) has internals the command line cannot see, so
+// what it does with the account environment is outside what af can verify;
+// refusing every unmodeled executable would break every custom-script
+// program_overrides, which is out of this fix's scope and is a product
+// decision for the owner.
+func isUnmodeledArgvPassthroughWrapper(word *syntax.Word) bool {
+	value, literal := literalShellWord(word)
+	if !literal {
+		return false
+	}
+	switch filepath.Base(value) {
+	case "strace", "ltrace", "perf", "valgrind", "gdb",
+		"chrt", "numactl", "unshare", "prlimit":
+		return true
+	}
+	return false
+}
+
 // stracePrefixMutates judges a strace option word that carries an expansion by
 // the literal text before its first non-literal part, where that text alone
 // decides: strace's -E/--env takes var[=val], so a literal NAME ahead of the
@@ -657,6 +848,19 @@ func stracePrefixMutates(word *syntax.Word, names map[string]struct{}) bool {
 // strace. Three or more characters are treated as --env (fail closed — `--e`
 // would be ambiguous to getopt, and refusing it costs nothing real).
 func straceEnvLongName(word string) bool {
+	if straceEnvLongNameReading(word) {
+		return true
+	}
+	// Second reading on the normalized spelling (#7627): `--e\nv` and
+	// `--e'nv'` spell --env once a downstream decode removes the escape
+	// or quote.
+	if normalized := escapeQuoteNormalizedSpelling(word); normalized != word {
+		return straceEnvLongNameReading(normalized)
+	}
+	return false
+}
+
+func straceEnvLongNameReading(word string) bool {
 	return len(word) >= 3 && strings.HasPrefix("--env", word)
 }
 

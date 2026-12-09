@@ -62,6 +62,7 @@ func TestOrphanedProcessKill_SameHomeSymlinkSpelling_Armed(t *testing.T) {
 	orphan := spawnWithEnv(t, "sh", nil, map[string]string{
 		tmux.EnvMarkerSession: "af_doctor-dead-symlink-home",
 		tmux.EnvMarkerHome:    canonical,
+		"AGENT_FACTORY_HOME":  canonical,
 		// The orphan's session lived on doctor's ambient server (the inherited
 		// TMUX socket matches), so the record-absent kill arm corroborates its
 		// death and arms the kill — isolating the under-kill fix (symlinked
@@ -121,6 +122,7 @@ func TestOrphanedProcessKill_SameHomeCaseInsensitiveNotForeign_Armed(t *testing.
 	orphan := spawnWithEnv(t, "sh", nil, map[string]string{
 		tmux.EnvMarkerSession: "af_doctor-dead-case-home",
 		tmux.EnvMarkerHome:    markerHome,
+		"AGENT_FACTORY_HOME":  ourHome,
 		// The orphan's session lived on doctor's ambient server (the inherited
 		// TMUX socket matches), so the record-absent kill arm corroborates its
 		// death and arms the kill — isolating the os.SameFile arm of the under-
@@ -197,6 +199,9 @@ func TestOrphanedProcessKill_RelativeMarkerNeverArmed(t *testing.T) {
 		"the finding must name the relative marker: %s", foreign[0].Detail)
 	require.NotContains(t, foreign[0].Detail, "another agent-factory home",
 		"a relative marker is unproven, not a confirmed foreign home: %s", foreign[0].Detail)
+	require.Equal(t,
+		"inspect the process's launching frame to identify which install its relative AF_HOME names",
+		foreign[0].Remediation, "the relative-marker remedy must be exactly the true one (#6716)")
 	require.False(t, foreign[0].Actionable,
 		"an unproven-ownership orphan must not drive the exit code")
 	require.Zero(t, report.UnresolvedCount(),

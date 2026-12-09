@@ -74,11 +74,11 @@ func sourceMappedURIComponents(outer View, prov Provenance) ([]viewOut, []Range)
 	recoveryStart, recoveryEnd, recoveryWork := 0, -1, 0
 	queryStart, queryEnd, queryValueEnd := -1, -1, -1
 	for start := 0; start < len(s); start++ {
-		if !isASCIIAlpha(s[start]) || start > 0 && isURISchemeByte(s[start-1]) {
+		if !IsASCIIAlpha(s[start]) || start > 0 && IsURISchemeByte(s[start-1]) {
 			continue
 		}
 		colon := start + 1
-		for colon < len(s) && isURISchemeByte(s[colon]) {
+		for colon < len(s) && IsURISchemeByte(s[colon]) {
 			colon++
 		}
 		if colon >= len(s) || s[colon] != ':' {
@@ -344,14 +344,19 @@ func decodeURIPathView(s string, start, end int, parsedPath string) (View, bool)
 // candidate token; net/url remains authoritative for whether the candidate and
 // its decoded Path are valid.
 func isURIReferenceByte(b byte) bool {
-	return isASCIIAlpha(b) || b >= '0' && b <= '9' ||
+	return IsASCIIAlpha(b) || b >= '0' && b <= '9' ||
 		strings.ContainsRune("-._~:/?#[]@!$&'()*+,;=%", rune(b)) || b >= 0x80
 }
 
-func isURISchemeByte(b byte) bool {
-	return isASCIIAlpha(b) || b >= '0' && b <= '9' || b == '+' || b == '-' || b == '.'
+// IsURISchemeByte is the RFC 3986 scheme alphabet past the leading letter.
+// Exported so a consumer locating the same scheme boundary applies this
+// grammar rather than a copy of it.
+func IsURISchemeByte(b byte) bool {
+	return IsASCIIAlpha(b) || b >= '0' && b <= '9' || b == '+' || b == '-' || b == '.'
 }
 
-func isASCIIAlpha(b byte) bool {
+// IsASCIIAlpha reports whether b is an ASCII letter — the byte a URI scheme
+// must open with.
+func IsASCIIAlpha(b byte) bool {
 	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
 }

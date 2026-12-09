@@ -38,6 +38,14 @@ import {
   emptyQuotaState,
   renderQuotaSection,
 } from "./quota.js";
+import {
+  HOST_INPUT_ATTR,
+  type HostActions,
+  type HostAddDraft,
+  type HostsState,
+  emptyHostsState,
+  renderHostsSection,
+} from "./hosts.js";
 import { h } from "./dom.js";
 import type {
   ConfigEntry,
@@ -80,6 +88,11 @@ export interface ConfigActions {
    *  host, not a settable key, and routing them through the config writer would
    *  be the category error #3385 asks this surface to avoid. */
   accounts: AccountActions;
+  /** The Hosts section's verbs (#5571 W10.5). The add/remove pair DOES go
+   *  through SetConfigValue — through its hosts_edit arm, the same atomic
+   *  per-entry edit `af hosts` rides — so they are not routed through `save`,
+   *  which serializes whole-value writes and could not express them. */
+  hosts: HostActions;
   setTheme: (choice: ThemeChoice) => void;
   disconnect: () => void;
 }
@@ -172,6 +185,64 @@ export function canCommit(shown: string, current: string): boolean {
 }
 
 /**
+ * The scope the Config view's rows were read in (#7009): the project the view
+ * asked for (`requested`, "" for none), the root the daemon resolved (`root`),
+ * and why it could not (`error`). `root` is what the explain request carries, so
+ * a trace is never asked for a scope the rows were not read in.
+ */
+export interface ConfigScope {
+  requested: string;
+  root: string;
+  error: string;
+}
+
+export const GLOBAL_CONFIG_SCOPE: ConfigScope = { requested: "", root: "", error: "" };
+
+/**
+ * The value a row's control edits and compares against: the WRITE target. Every
+ * save goes to the global file, so a scope-marked row's baseline is its global
+ * value — seeding the field with the project's effective value would make an
+ * untouched-looking save copy the override into the global file. Exported so the
+ * test locks the rule every control uses.
+ */
+export function editBaseline(e: ConfigEntry): string {
+  return e.scope ? (e.global_value ?? "") : e.value;
+}
+
+/** The marker line under a scope-marked row, or "" for a global row. The scope
+ *  set is open: an unknown value still says the row is not the global value. */
+function scopeLine(e: ConfigEntry): string {
+  if (!e.scope) {
+    return "";
+  }
+  if (e.scope === "personal-ignored") {
+    return "personal override — stored, not applied · this project uses the global value";
+  }
+  const label = e.scope === "project" ? "project override"
+    : e.scope === "personal" ? "personal override"
+      : e.scope === "project+personal" ? "project + personal overrides"
+        : "project-scoped override";
+  const uses = e.value === "" ? "(unset)" : e.value;
+  return `${label} · this project uses: ${uses} · the field above edits the global value`;
+}
+
+/** The banner naming the scope the rows were read in, or "" with no project
+ *  selected. A fallback says so: global rows under a selected project would
+ *  otherwise pass as that project's. */
+function scopeBanner(scope: ConfigScope): string {
+  if (scope.requested === "") {
+    return "";
+  }
+  if (scope.error !== "") {
+    return `project values unavailable: ${scope.error} — showing global values`;
+  }
+  if (scope.root !== "") {
+    return `project ${scope.root} · values shown are what af uses there · edits write the global file`;
+  }
+  return "this daemon is too old to resolve project values — showing global values";
+}
+
+/**
  * Whether a freshly delivered status should CLOSE the field that is open.
  *
  * A save closes the field it came from: the value is committed, and leaving it open
@@ -184,9 +255,10 @@ export function canCommit(shown: string, current: string): boolean {
  *
  * That window is not hypothetical: it is precisely the window this view's focus
  * restoration exists to make usable, so the edit sitting in it is the user typing
- * again in the field they just saved. Closing it clears `editing` and `draft`, and
- * the rebuild then paints the re-read value over text that was on screen a frame
- * earlier — a silent loss, with no error and nothing to undo.
+ * again in the field they just saved. Closing it clears `editing` and retires the
+ * committed draft from `drafts`, and the rebuild then paints the re-read value
+ * over text that was on screen a frame earlier — a silent loss, with no error
+ * and nothing to undo.
  *
  * The failure direction is deliberate. Requiring the edge can only ever leave an
  * edit OPEN that a re-delivery would have closed, and an edit that outlived its own
@@ -247,11 +319,69 @@ export function saveNotice(resp: ConfigSetResponse): string {
   return parts.join(" · ");
 }
 
-/** The web spelling of config.FormatExplainValue (#4803): an explicitly
- *  configured empty string stays visible as `""` — a bare blank would read as
- *  absent — scalars print bare, and composites print as compact JSON. Exported
- *  so config.test.ts locks the REAL renderer rather than a copy. */
-export function explainValueText(value: unknown): string {
+/** The comma-list keys — config.isCommaListKey's opt-in set (the cfgStringList
+ *  leaves), mirrored here because the web bundle cannot import Go. This is not
+ *  a second list trusted to stay current: the parity test in
+ *  config/web_explain_parity_test.go parses this literal and asserts it equals
+ *  isCommaListKey's opt-in set over SettableKeys(), so a comma-list key added
+ *  on the Go side fails that test until this line is updated. */
+const COMMA_LIST_KEYS: ReadonlySet<string> = new Set([
+  "account_handoff.exclude_sessions",
+  "limit_account_candidates",
+  "network.allowed_hosts",
+  "network.cors_allowed_origins",
+]);
+
+/** Mirrors config.commaJoinStringList's representable check: every element is
+ *  a string, none carries a comma or a control character, and re-splitting
+ *  the join through the same trim-and-drop-empty rule as splitListValue
+ *  reproduces every element exactly. Otherwise the caller keeps the JSON
+ *  spelling — the unambiguous form that signals the value cannot be typed
+ *  back through `af config set <key> a,b` as one line.
+ *
+ *  One Go-side guard is deliberately not mirrored: the per-key leaf validator
+ *  (spec.validate on the joined string) stays in config/, so a hand-edited
+ *  element its leaf would reject keeps the JSON spelling on the CLI/TUI while
+ *  the web joins it — an accepted gap rather than a second copy of the
+ *  validation rules drifting from them. Every element a validated write path
+ *  can produce joins identically on all three surfaces. */
+function commaJoinStringList(value: unknown[]): string | null {
+  if (!value.every((elem): elem is string => typeof elem === "string")) {
+    return null;
+  }
+  for (const s of value) {
+    if (s.includes(",") || /\p{Cc}/u.test(s)) {
+      return null;
+    }
+  }
+  const joined = value.join(",");
+  const roundTripped = joined
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s !== "");
+  if (
+    roundTripped.length !== value.length ||
+    roundTripped.some((s, i) => s !== value[i])
+  ) {
+    return null;
+  }
+  return joined;
+}
+
+/** The web spelling of config.FormatExplainValueForKey (#4803, #6950): an
+ *  explicitly configured empty string stays visible as `""` — a bare blank
+ *  would read as absent — scalars print bare, composites print as compact
+ *  JSON, and a string list under a comma-list key comma-joins into the form
+ *  `af config set` accepts, so the trace shows exactly what the CLI and TUI
+ *  show for the same key. Exported so config.test.ts locks the REAL renderer
+ *  rather than a copy. */
+export function explainValueText(key: string, value: unknown): string {
+  if (COMMA_LIST_KEYS.has(key) && Array.isArray(value)) {
+    const joined = commaJoinStringList(value);
+    if (joined !== null) {
+      return joined === "" ? '""' : joined;
+    }
+  }
   if (typeof value === "string") {
     return value === "" ? '""' : value;
   }
@@ -319,21 +449,46 @@ export class ConfigPane {
 
   private entries: ConfigEntry[] = [];
   private registration = { open: false, agent: "" };
+  /** The Hosts section's add-form disclosure state (#5571 W10.5). */
+  private hostDisclosure = { open: false };
   private path = "";
   private status: ConfigStatus | null = null;
   /** The Accounts section's data (#3385). It is rendered by this view but is not
    *  config: see accounts.ts. */
   private accounts: AccountsState = emptyAccountsState();
+  /** The Hosts section's data (#5571 W10.5): the daemon's hosts-edit capability
+   *  bit, this view's probe results, and the last mutation's outcome. It
+   *  manages config keys (`hosts`, `default_host`) but is not itself a key, so
+   *  it rides beside `accounts` rather than inside `entries`. */
+  private hosts: HostsState = emptyHostsState();
   /** The Usage section's data (#2983) — daemon's QuotaReport, rendered below
    *  Accounts. Same "not config" rule: see quota.ts. */
   private quota: QuotaState = emptyQuotaState();
   private theme: ThemeChoice = "system";
   private showAdvanced = false;
-  /** The key whose field is open, if any. Only one row edits at a time: a config
-   *  write is per-key (like `af config set`), so a multi-row "save all" would
-   *  imply an atomicity across keys that the writer does not offer. */
+  /** The key whose field the focus machinery is tracking — the row
+   *  `editingInput` repoints to on each rebuild and `shouldCloseSavedField`
+   *  closes. Typing into a row marks it; only that row's own successful save
+   *  unmarks it, so it names where the user most recently typed, not the only
+   *  row holding a draft. */
   private editing: string | null = null;
-  private draft = "";
+  /** Every row's typed-but-unsaved text, keyed by config key. A rebuild repaints
+   *  from this map rather than from `editing`/`draft`, so a refresh never eats
+   *  a draft the user did not submit: the single-slot pair it replaced kept
+   *  only the most recently typed row and silently dropped every earlier one
+   *  (#6692). A key's own successful save deletes its entry — a committed draft
+   *  is done, and replaying it would show a saved value as unsaved — while a
+   *  refused save keeps it so the rejected text stays to be corrected. */
+  private readonly drafts = new Map<string, string>();
+  /** What each save carried, per key, in send order — the pane's only record of
+   *  what went out, since the returned status names only the key. Saves for one
+   *  key are serialized (queueConfigSave in index.ts), so a key's status edges
+   *  land in send order and the head of its queue is the send the next edge
+   *  answers. The edge consumes that send either way, but retires the draft
+   *  only when it still holds exactly what the send carried — text typed while
+   *  the save flew is the next edit's draft (#6949), the same guard
+   *  retireCommittedHostAdd applies field by field. */
+  private readonly committedSaves = new Map<string, string[]>();
   // The live controls a rebuild replaces, so focus can be handed back to whichever of
   // them had it (#2933). Null whenever that control is not currently rendered.
   private editingInput: HTMLInputElement | null = null;
@@ -354,15 +509,58 @@ export class ConfigPane {
   private explainBusy = false;
   private explainGeneration = 0;
 
+  private scope: ConfigScope = GLOBAL_CONFIG_SCOPE;
+  private lastScope: ConfigScope | null = null;
   private lastEntries: ConfigEntry[] | null = null;
   private lastStatus: ConfigStatus | null = null;
   private lastAccounts: AccountsState | null = null;
+  private lastHosts: HostsState | null = null;
   private lastQuota: QuotaState | null = null;
   private lastTheme: ThemeChoice | null = null;
+
+  /** The Hosts add form exactly as it stood when each send went out — keyed by
+   *  HOST_INPUT_ATTR like readHostDrafts' map, and filed under the submitted
+   *  name so a success edge retires ITS OWN send's draft. Adds are not
+   *  serialized: a second "Add host" can go out while the first is still in
+   *  flight, and the answers may land in either order — one snapshot would
+   *  retire the wrong send's values. On the success edge each field still
+   *  holding what was sent is retired; one retyped since is the NEXT host's
+   *  draft, not a replay of the saved one (#6861). */
+  private readonly committedHostAdds = new Map<string, Map<string, { value: string; checked: boolean }>>();
+  /** HostActions with `add` wrapped to snapshot the form at send time — the
+   *  only record of what was committed, since the returned status names no
+   *  draft. The other verbs pass straight through. */
+  private readonly hostActions: HostActions;
+  /** The names each register send carried, per agent, in send order — the
+   *  pane's only record of what went out, since the register status names only
+   *  the agent (its `name` is always ""). Registers are NOT serialized, so the
+   *  success edge's message identifies its own send; when the name cannot be
+   *  matched the oldest pending send is the best available answer. */
+  private readonly committedRegisters = new Map<string, string[]>();
+  /** AccountActions with `register` wrapped to record what was sent at submit
+   *  time — the same "what was committed" record committedSaves keeps for
+   *  config rows. The other verbs pass straight through. */
+  private readonly accountActions: AccountActions;
 
   constructor(private readonly actions: ConfigActions) {
     this.el = h("section", { class: "af-config" });
     this.el.setAttribute("aria-label", "Config");
+    this.hostActions = {
+      ...actions.hosts,
+      add: (draft: HostAddDraft) => {
+        this.committedHostAdds.set(draft.name, this.readHostDrafts());
+        actions.hosts.add(draft);
+      },
+    };
+    this.accountActions = {
+      ...actions.accounts,
+      register: (agent: string, name: string) => {
+        const pending = this.committedRegisters.get(agent) ?? [];
+        pending.push(name);
+        this.committedRegisters.set(agent, pending);
+        actions.accounts.register(agent, name);
+      },
+    };
   }
 
   /** Feeds the pane fresh manifest rows. Re-rendering is skipped when nothing
@@ -374,9 +572,12 @@ export class ConfigPane {
     accounts: AccountsState,
     quota: QuotaState,
     theme: ThemeChoice = this.theme,
+    hosts: HostsState = this.hosts,
+    scope: ConfigScope = this.scope,
   ): void {
     if (this.lastEntries === entries && this.lastStatus === status && this.lastAccounts === accounts
-      && this.lastQuota === quota && this.lastTheme === theme) {
+      && this.lastQuota === quota && this.lastTheme === theme && this.lastHosts === hosts
+      && this.lastScope === scope) {
       return;
     }
     // Captured before `lastStatus`/`lastEntries` are overwritten below: the
@@ -388,14 +589,28 @@ export class ConfigPane {
     const registrationSucceeded = accounts.status !== this.accounts.status && accounts.status
       && accounts.status.name === "" && !accounts.status.error;
     if (registrationSucceeded) {
-      const submitted = this.accountInput(accounts.status!.agent);
-      if (submitted) submitted.value = "";
+      this.retireCommittedRegister(accounts.status!.agent, accounts.status!.message);
+    }
+    // The Hosts add form's equivalent edge (#6861): a successful add arrives as
+    // a `name === ""` non-error status — the register form's own convention —
+    // but ONLY when it is not a check outcome, which carries the same shape
+    // with `check: true` (a check-all's "no hosts saved" answer must never
+    // retire a half-typed form). Retiring happens now, before
+    // rerenderKeepingUserState's readHostDrafts, so the committed values are
+    // not snapshotted and replayed onto the fresh form.
+    const hostAddSucceeded = hosts.status !== this.hosts.status && hosts.status !== null
+      && hosts.status.name === "" && !hosts.status.error && hosts.status.check !== true;
+    if (hostAddSucceeded) {
+      this.retireCommittedHostAdd(hosts.status!.message);
     }
     this.lastEntries = entries;
     this.lastStatus = status;
     this.lastAccounts = accounts;
     this.lastQuota = quota;
     this.lastTheme = theme;
+    this.lastHosts = hosts;
+    this.lastScope = scope;
+    this.scope = scope;
     this.theme = theme;
     // Retired web appearance keys from older daemons are never editable here.
     this.entries = entries.filter((entry) => entry.key !== "theme" && !entry.key.startsWith("theme."));
@@ -403,9 +618,33 @@ export class ConfigPane {
     this.status = status;
     this.accounts = accounts;
     this.quota = quota;
+    this.hosts = hosts;
     if (shouldCloseSavedField(status, this.editing, statusIsNew)) {
       this.editing = null;
-      this.draft = "";
+    }
+    // A committed draft is done: the success edge retires that key's text from
+    // the map — whether or not it is still the open edit — so the rebuild shows
+    // what the daemon now holds rather than replaying saved text as though it
+    // were still unsaved. A refused save carries `error`, keeps the draft, and
+    // leaves the rejected text to be corrected.
+    //
+    // Retirement is guarded by WHAT THE SEND CARRIED, not only by the key
+    // (#6949): the send's round trip is not instant, and text the user typed
+    // into the row while it flew is the next edit's draft — deleting it is the
+    // silent loss the drafts map exists to prevent. Every fresh settle edge
+    // consumes the send it answers (success and refusal alike: the send is
+    // done either way), but only a success whose draft still holds exactly
+    // what was sent may retire it. A status this pane never sent — a
+    // dotted-leaf font save, say — finds no pending send and touches nothing.
+    if (statusIsNew && status !== null) {
+      const pending = this.committedSaves.get(status.key);
+      const sent = pending?.shift();
+      if (pending !== undefined && pending.length === 0) {
+        this.committedSaves.delete(status.key);
+      }
+      if (status.error === "" && sent !== undefined && this.drafts.get(status.key) === sent) {
+        this.drafts.delete(status.key);
+      }
     }
     // An open trace describes the manifest it was fetched from. A refresh that
     // carries NEW entries — a save landing, a hand-edit, an `af config set`
@@ -554,6 +793,34 @@ export class ConfigPane {
         && active.classList.contains("af-accounts-add")
         ? active.closest(".af-accounts-register")?.querySelector<HTMLInputElement>(`input[${ACCOUNT_INPUT_ATTR}]`)?.getAttribute(ACCOUNT_INPUT_ATTR) ?? null
         : null;
+    // The Hosts section's fields (#5571 W10.5) get the same treatment: the add
+    // form holds a half-typed draft a refresh must not eat, and its buttons'
+    // own actions rebuild the pane while they still hold focus. Drafts are
+    // keyed by HOST_INPUT_ATTR; buttons by their class + row's data-host so a
+    // multi-host roster restores the right one — and the add-form's submit by
+    // its class alone (its draft's identity lives in the fields, not the
+    // button).
+    const hostDrafts = this.readHostDrafts();
+    const focusedHostField =
+      active instanceof HTMLInputElement || active instanceof HTMLSelectElement
+        ? active.getAttribute(HOST_INPUT_ATTR)
+        : null;
+    const hostCaret = focusedHostField !== null && active instanceof HTMLInputElement
+      && (active.type === "text" || active.type === "number")
+      ? { start: active.selectionStart, end: active.selectionEnd }
+      : null;
+    const hostSummaryFocused = active === this.el.querySelector(".af-host-disclosure summary");
+    const focusedHostButton =
+      active instanceof HTMLButtonElement
+        && (active.classList.contains("af-hosts-check")
+          || active.classList.contains("af-hosts-remove")
+          || active.classList.contains("af-hosts-add")
+          || active.classList.contains("af-hosts-check-all"))
+        ? {
+          cls: ["af-hosts-check", "af-hosts-remove", "af-hosts-add", "af-hosts-check-all"].find((c) => active.classList.contains(c))!,
+          host: active.closest("[data-host]")?.getAttribute("data-host") ?? null,
+        }
+        : null;
     // The config list is always the same list — one global manifest — so a rebuild
     // never legitimately starts at the top. Keeping the place matters most right after
     // a save, which is exactly when this fires.
@@ -575,6 +842,7 @@ export class ConfigPane {
     // reader this change exists for, and a plain focus() would yank them back to the
     // field the moment a save or an external refresh landed.
     this.restoreAccountDrafts(accountDrafts);
+    this.restoreHostDrafts(hostDrafts);
     if (wasEditing && this.editingInput) {
       this.editingInput.focus({ preventScroll: true });
       if (caretStart !== null) {
@@ -658,6 +926,26 @@ export class ConfigPane {
         ?.closest(".af-accounts-register")
         ?.querySelector<HTMLElement>(".af-accounts-add")
         ?.focus({ preventScroll: true });
+    } else if (hostSummaryFocused) {
+      this.el.querySelector<HTMLElement>(".af-host-disclosure summary")?.focus({ preventScroll: true });
+    } else if (focusedHostField !== null) {
+      const field = this.hostInput(focusedHostField);
+      field?.focus({ preventScroll: true });
+      if (field instanceof HTMLInputElement && hostCaret?.start != null
+        && (field.type === "text" || field.type === "number")) {
+        field.setSelectionRange(hostCaret.start, hostCaret.end ?? hostCaret.start);
+      }
+    } else if (focusedHostButton !== null) {
+      // The row-keyed rung: check-all and the add-form's submit have no
+      // data-host row, so they restore by class alone; a row's Check/Remove
+      // restores within its own `data-host` so the rebuilt button is the one
+      // the user pressed, not the first match.
+      const scope = focusedHostButton.host !== null
+        ? `[data-host="${CSS.escape(focusedHostButton.host)}"] `
+        : "";
+      this.el
+        .querySelector<HTMLElement>(`${scope}button.${focusedHostButton.cls}`)
+        ?.focus({ preventScroll: true });
     }
   }
 
@@ -691,6 +979,120 @@ export class ConfigPane {
     );
   }
 
+  /** Every add-form field's current value, keyed by HOST_INPUT_ATTR. Checkboxes
+   *  record their checked flag rather than a value; selects record the chosen
+   *  option. Skipping EMPTY text fields would lose a deliberate blank, so they
+   *  are recorded unconditionally — the restore re-applies "" harmlessly. */
+  private readHostDrafts(): Map<string, { value: string; checked: boolean }> {
+    const drafts = new Map<string, { value: string; checked: boolean }>();
+    for (const field of this.el.querySelectorAll<HTMLInputElement | HTMLSelectElement>(`[${HOST_INPUT_ATTR}]`)) {
+      const key = field.getAttribute(HOST_INPUT_ATTR);
+      if (key === null) continue;
+      const checked = field instanceof HTMLInputElement && field.type === "checkbox" ? field.checked : false;
+      drafts.set(key, { value: field.value, checked });
+    }
+    return drafts;
+  }
+
+  /** Puts them back on the freshly rendered fields. A field that is gone — the
+   *  capability gate closed the form mid-draft — simply drops its draft. */
+  private restoreHostDrafts(drafts: Map<string, { value: string; checked: boolean }>): void {
+    for (const [key, draft] of drafts) {
+      const field = this.hostInput(key);
+      if (field === null) continue;
+      if (field instanceof HTMLInputElement && field.type === "checkbox") {
+        field.checked = draft.checked;
+      } else {
+        field.value = draft.value;
+      }
+    }
+  }
+
+  /** Retires the committed add-form draft field by field (#6861): a field
+   *  still holding exactly what was sent clears, while one retyped since keeps
+   *  its new text — that text is the NEXT host's draft, and clearing it would
+   *  be the same silent loss the draft mechanism exists to prevent. Runs before
+   *  readHostDrafts so retired values are never snapshotted for a replay.
+   *
+   *  `message` names the send this success answers (`saved host <name> (…)` —
+   *  host names carry no spaces or parens, config/hosts.go hostNameRE), so an
+   *  add landing while another is still in flight retires its own draft rather
+   *  than whichever send happened to be last. When the name cannot be matched
+   *  — the format drifting, or a send this pane never saw — the oldest pending
+   *  snapshot is the best available answer. */
+  private retireCommittedHostAdd(message: string): void {
+    const named = /^saved host ([a-z0-9-]+)/.exec(message)?.[1];
+    const key = named !== undefined && this.committedHostAdds.has(named)
+      ? named
+      : this.committedHostAdds.keys().next().value;
+    if (key === undefined) {
+      return;
+    }
+    const committed = this.committedHostAdds.get(key)!;
+    this.committedHostAdds.delete(key);
+    for (const [field, sent] of committed) {
+      const input = this.hostInput(field);
+      if (input === null) {
+        continue;
+      }
+      if (input instanceof HTMLInputElement && input.type === "checkbox") {
+        if (input.checked === sent.checked) {
+          input.checked = false;
+        }
+      } else if (input.value === sent.value) {
+        input.value = "";
+      }
+    }
+  }
+
+  /** Retires a committed register-form draft (#6949): the field clears only
+   *  while it still holds exactly what the answered send carried — a name
+   *  typed while the register was in flight is the NEXT account's draft, and
+   *  clearing it would be the same silent loss the draft capture exists to
+   *  prevent. Runs before rerenderKeepingUserState's readAccountDrafts so a
+   *  retired value is never snapshotted for a replay.
+   *
+   *  `message` names the send this success answers (`Registered <agent>
+   *  account "<name>"`), so a register landing while another is still in
+   *  flight retires its own send's draft rather than whichever send happened
+   *  to be last — registers are not serialized. When the name cannot be
+   *  matched, the oldest pending send for the agent is the best available
+   *  answer, the same fallback retireCommittedHostAdd uses. */
+  private retireCommittedRegister(agent: string, message: string): void {
+    const pending = this.committedRegisters.get(agent);
+    if (pending === undefined || pending.length === 0) {
+      return;
+    }
+    const named = /account "([^"]+)"/.exec(message)?.[1];
+    const at = named !== undefined ? pending.indexOf(named) : -1;
+    const sent = at >= 0 ? pending.splice(at, 1)[0] : pending.shift()!;
+    if (pending.length === 0) {
+      this.committedRegisters.delete(agent);
+    }
+    const submitted = this.accountInput(agent);
+    // The send went out trimmed (see the submit handler in accounts.ts), so
+    // the comparison trims too — padding the user never edited is not typing.
+    if (submitted !== null && submitted.value.trim() === sent) {
+      submitted.value = "";
+    }
+  }
+
+  /** The one path every config-row commit goes through: records what was sent
+   *  for this key (send order) before delegating to the shell's serialized
+   *  save, so the settle edge can match the answer back to its own send. */
+  private commitSave(key: string, value: string): void {
+    const pending = this.committedSaves.get(key) ?? [];
+    pending.push(value);
+    this.committedSaves.set(key, pending);
+    this.actions.save(key, value);
+  }
+
+  private hostInput(key: string): HTMLInputElement | HTMLSelectElement | null {
+    return this.el.querySelector<HTMLInputElement | HTMLSelectElement>(
+      `[${HOST_INPUT_ATTR}="${CSS.escape(key)}"]`,
+    );
+  }
+
   private render(): void {
     // Dropped first: every rebuild replaces the controls, and a handle to a previous
     // one would name a detached node for the rest of this render.
@@ -717,6 +1119,8 @@ export class ConfigPane {
     );
     assistantBtn.addEventListener("click", () => this.actions.openAssistant());
     head.append(assistantBtn);
+    const bannerText = scopeBanner(this.scope);
+    const banner = bannerText === "" ? [] : [h("div", { class: "af-config-banner", role: "status" }, bannerText)];
 
     const sections: HTMLElement[] = [];
     for (const { tier, name } of tiersInOrder(this.entries)) {
@@ -759,12 +1163,17 @@ export class ConfigPane {
               "No settings available. Try Configure with assistant.",
             ),
           ];
-    // Accounts LAST, then Usage (#2983): the config keys are what this view is
-    // for, and daemon-reported sections above them would push them below the fold.
+    // Hosts sits between the config list and the non-config sections: it
+    // manages the `hosts`/`default_host` keys, so it is closer in kind to the
+    // list than to Accounts. Accounts LAST, then Usage (#2983): the config
+    // keys are what this view is for, and daemon-reported sections above them
+    // would push them below the fold.
     this.el.replaceChildren(
       head,
+      ...banner,
       h("div", { class: "af-config-list" }, ...this.renderBrowser(), ...content),
-      renderAccountsSection(this.accounts, this.actions.accounts, this.registration),
+      renderHostsSection(this.entries, this.hosts, this.hostActions, this.hostDisclosure),
+      renderAccountsSection(this.accounts, this.accountActions, this.registration),
       renderQuotaSection(this.quota),
     );
   }
@@ -844,6 +1253,10 @@ export class ConfigPane {
     );
     row.append(label);
     row.append(this.renderControl(e));
+    const marker = scopeLine(e);
+    if (marker !== "") {
+      row.append(h("div", { class: "af-config-scope" }, marker));
+    }
 
     const status = this.status;
     // A status for a dotted LEAF (web.terminal_font_size_desktop, written by the
@@ -947,7 +1360,7 @@ export class ConfigPane {
     }
 
     body.append(
-      h("div", { class: "af-config-explain-effective" }, `${v.key} = ${explainValueText(v.value)}`),
+      h("div", { class: "af-config-explain-effective" }, `${v.key} = ${explainValueText(v.key, v.value)}`),
       h(
         "div",
         { class: "af-config-explain-line" },
@@ -957,7 +1370,10 @@ export class ConfigPane {
     );
     for (const cand of v.candidates) {
       const result = cand.reason !== "" ? `${cand.result} · ${cand.reason}` : cand.result;
-      const value = cand.present ? explainValueText(cand.value) : "—";
+      // Candidates format under the PARENT key — the same argument the CLI
+      // passes (commands/configexplain.go formats candidate.Value with
+      // value.Key), so a dotted leaf's candidates join like its own rows.
+      const value = cand.present ? explainValueText(v.key, cand.value) : "—";
       const location = cand.path ? `${cand.path}:${cand.key_path}` : "compiled default";
       body.append(
         h("div", { class: `af-config-explain-cand af-config-explain-${cand.result}` },
@@ -981,8 +1397,9 @@ export class ConfigPane {
     // The route is explicit about this (running_value_checked): the trace says
     // what the FILES resolve to, which is also what the next start reads — a
     // running daemon's snapshot is a different question.
+    const projectScope = this.explainResp?.scope === "project" ? " · project scope" : "";
     body.append(
-      h("div", { class: "af-config-explain-note" }, "On-disk sources · the running daemon's value was not checked."),
+      h("div", { class: "af-config-explain-note" }, `On-disk sources · the running daemon's value was not checked${projectScope}.`),
     );
     return body;
   }
@@ -999,10 +1416,10 @@ export class ConfigPane {
 
     if (kind === "checkbox") {
       const box = h("input", { type: "checkbox", class: "af-config-check" });
-      box.checked = e.value === "true";
+      box.checked = editBaseline(e) === "true";
       box.setAttribute("aria-label", e.key);
       // A checkbox has no separate commit gesture: toggling IS the edit.
-      box.addEventListener("change", () => this.actions.save(e.key, box.checked ? "true" : "false"));
+      box.addEventListener("change", () => this.commitSave(e.key, box.checked ? "true" : "false"));
       return h("div", { class: "af-config-control" }, box);
     }
 
@@ -1014,17 +1431,20 @@ export class ConfigPane {
       // keep the two in agreement.
       for (const v of e.enum ?? []) {
         const opt = h("option", { value: v }, v);
-        if (v === e.value) {
+        if (v === editBaseline(e)) {
           opt.selected = true;
         }
         select.append(opt);
       }
-      select.addEventListener("change", () => this.actions.save(e.key, select.value));
+      select.addEventListener("change", () => this.commitSave(e.key, select.value));
       return h("div", { class: "af-config-control" }, select);
     }
 
     const input = h("input", { type: "text", class: "af-input af-config-input", autocomplete: "off" });
-    input.value = this.editing === e.key ? this.draft : e.value;
+    // The row repaints its own draft when it has one: drafts is a per-key map,
+    // so every typed row survives the rebuild — not only the one `editing`
+    // names. A key absent from the map paints the edit baseline (editBaseline).
+    input.value = this.drafts.get(e.key) ?? editBaseline(e);
     if (this.editing === e.key) {
       this.editingInput = input;
     }
@@ -1045,7 +1465,7 @@ export class ConfigPane {
     // that finds the row still focused, including the one the post-save refetch
     // triggers, so focus survives both renders. It does not re-open the edit:
     // `editing` stays null and the Save button stays disabled via `canCommit`
-    // against the refreshed `e.value`.
+    // against the refreshed baseline.
     if (this.restoreKey === e.key && this.editingInput === null) {
       this.editingInput = input;
     }
@@ -1062,20 +1482,20 @@ export class ConfigPane {
     // no-op, telling the user something happened when nothing did. Routing both
     // through commit() is what keeps a disabled control actually disabled.
     const commit = () => {
-      if (!canCommit(input.value, e.value)) {
+      if (!canCommit(input.value, editBaseline(e))) {
         return;
       }
-      this.actions.save(e.key, input.value);
+      this.commitSave(e.key, input.value);
     };
 
     const syncSave = () => {
-      save.disabled = !canCommit(input.value, e.value);
+      save.disabled = !canCommit(input.value, editBaseline(e));
       dirty.hidden = save.disabled;
     };
 
     input.addEventListener("input", () => {
       this.editing = e.key;
-      this.draft = input.value;
+      this.drafts.set(e.key, input.value);
       this.editingInput = input;
       syncSave();
     });

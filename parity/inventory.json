@@ -95,11 +95,11 @@
       "title": "Open the config agent (the default agent, briefed to help configure af)",
       "tui": {
         "status": "yes",
-        "pointer": "keys/keys.go:319 (C) -> app/config_agent.go:97 handleConfigAgent"
+        "pointer": "keys/keys.go:319 (C) -> app/config_agent.go:98 handleConfigAgent"
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/config.ts:447 'Configure with assistant' -> web/src/config_assistant.ts openConfigAssistant -> web/src/api.ts:1204 spawnConfigAssistant (af POST /v1/config-assistant) -> daemon/configassistant_hub.go -> Manager.SpawnConfigAgent"
+        "pointer": "web/src/config.ts:1118 'Configure with assistant' -> web/src/config_assistant.ts openConfigAssistant -> web/src/api.ts:1599 spawnConfigAssistant (af POST /v1/config-assistant) -> daemon/configassistant_hub.go -> Manager.SpawnConfigAgent"
       },
       "cli": {
         "status": "no",
@@ -125,7 +125,7 @@
       },
       "verdict": "parity",
       "issue": "#4803",
-      "notes": "The CLI's --explain resolution now lives in config/explain.go so every surface renders the SAME config.ResolvedValue rather than growing a second precedence implementation. The daemon serves it over POST /v1/ExplainConfig: the TUI explains in-process locally and through the targeted daemon under --daemon-url/AF_DAEMON_URL (never falling back to the local file), and the web renders the trace in a per-row Explain disclosure. The trace covers on-disk sources only (running_value_checked=false), matching the CLI's 'running daemon value not checked' contract. Project-scoped explanation stays with the project-config work; the route is global-only."
+      "notes": "The CLI's --explain resolution now lives in config/explain.go so every surface renders the SAME config.ResolvedValue rather than growing a second precedence implementation. The daemon serves it over POST /v1/ExplainConfig: the TUI explains in-process locally and through the targeted daemon under --daemon-url/AF_DAEMON_URL (never falling back to the local file), and the web renders the trace in a per-row Explain disclosure. The trace covers on-disk sources only (running_value_checked=false), matching the CLI's 'running daemon value not checked' contract. Since #7009 an optional repo_path explains a key in a project (scope \"project\"); both editors pass the scope their rows were actually read in, so a trace never contradicts the row it opened from."
     },
     {
       "id": "config.read",
@@ -167,20 +167,20 @@
       "id": "config.read-project",
       "title": "Read the effective config for a selected project",
       "tui": {
-        "status": "no",
-        "pointer": ""
+        "status": "yes",
+        "pointer": "app/handle_overlay.go showConfigEditor (the active project) -> ui/config_target.go ReadConfigForEditor -> config/editor_entries.go EditorEntriesForRepo in-process, or the targeted daemon's GetConfig repo_path"
       },
       "web": {
-        "status": "no",
-        "pointer": ""
+        "status": "yes",
+        "pointer": "web/src/index.ts configRefetcher (the selected project) -> web/src/api.ts getConfig repo_path -> daemon POST /v1/GetConfig -> web/src/config.ts scopeLine/scopeBanner"
       },
       "cli": {
         "status": "yes",
         "pointer": "commands/configcmd.go config get/list --repo (with deprecated --project alias)"
       },
-      "verdict": "real-gap",
+      "verdict": "parity",
       "issue": "#5289",
-      "notes": "Stage 2 of #2216 added read-only CLI selection of an existing repository path; it neither registers a project nor writes identity state. #2607 aligned that read path with the shared project-context contract: get/list default to the cwd's repository, --repo selects another path, and the old --project spelling remains a compatibility alias. The #2216 epic has closed; TUI/web exposure is in flight as PR #4947, which is also the write half's (#5157) sequencing dependency."
+      "notes": "Stage 2 of #2216 added read-only CLI selection of an existing repository path; it neither registers a project nor writes identity state. #2607 aligned that read path with the shared project-context contract: get/list default to the cwd's repository, --repo selects another path, and the old --project spelling remains a compatibility alias. #7009 closed the UI half in the narrow shape approved after #4947's scope picker was declined: both editors read the ACTIVE project's effective values through config.EditorEntriesForRepo (the TUI's current project, the web's selected project), with a scope marker on every row a non-global layer supplies, and every edit still writes the global file. GetConfig gained an optional repo_path (empty is byte-identical to the global read) because the daemon cannot learn the web's or a remote TUI's project any other way; an unresolvable project degrades to global rows, with project_error naming only the requested path. There is no scope picker and no project-scope editing: the write half stays with config.write-project."
     },
     {
       "id": "appearance.select",
@@ -271,7 +271,7 @@
       },
       "verdict": "unclear",
       "issue": "#5157",
-      "notes": "Stage 5 of #2216 adds CLI per-project writes: `af config set <key> --project <id-or-path>` and `af config unset <key> --project`. The value lands in the project's machine-local ~/.agent-factory/.agent-factory-projects/<id>/config.toml, above the checked-in in-repo layer, and only for the preference keys the manifest admits per project; the CLI path is deliberately local-only (commands/configremote.go refuses --project under --daemon-url) because that file lives on the daemon's host. The UI half still needs a project-scoped admission-gated write route beside GetProjectConfig (the UIs cannot write in-process — #3231 routes every UI write through the daemon) and the editor scope selector the config.read-project fix (#4634, PR #4947) adds to both surfaces — building a second selector would be the parallel-implementation failure the parity rules exist to prevent. AWAITING OWNER CALL: the tracker #5157 was closed by the maintainer on 2026-10-27 without comment, and its only path forward (#4947) sits on 'hold' for an owner decision about the new scope-picker surface it adds. Whether UI project-writes should be re-filed once that lands — or whether they should exist at all — is his call, so the row is 'unclear' rather than 'real-gap'; the gap itself (tui=no, web=no) is unchanged."
+      "notes": "Stage 5 of #2216 adds CLI per-project writes: `af config set <key> --project <id-or-path>` and `af config unset <key> --project`. The value lands in the project's machine-local ~/.agent-factory/.agent-factory-projects/<id>/config.toml, above the checked-in in-repo layer, and only for the preference keys the manifest admits per project; the CLI path is deliberately local-only (commands/configremote.go refuses --project under --daemon-url) because that file lives on the daemon's host. A UI half would need a project-scoped admission-gated write beside the project-scoped GetConfig repo_path read (the UIs cannot write in-process — #3231 routes every UI write through the daemon) and an answer to which project the write targets: the scope-picker approach (#4947) was declined — closed unmerged 2026-11-09 — and the read half that landed instead (#7017, Fixes #7009) has both editors read only the ACTIVE project. AWAITING OWNER CALL: the tracker #5157 was closed by the maintainer on 2026-10-27 without comment. Whether a UI write should follow that same narrow active-project shape — or whether UI project-writes should exist at all — is his call, so the row is 'unclear' rather than 'real-gap'; the gap itself (tui=no, web=no) is unchanged."
     },
     {
       "id": "daemon.lifecycle",
@@ -385,39 +385,39 @@
       "id": "host.manage",
       "title": "Add, list, check and remove sandbox hosts in one command",
       "tui": {
-        "status": "no",
-        "pointer": ""
+        "status": "yes",
+        "pointer": "ui/config_pane_hosts.go (the `,` config overlay's Hosts section: add form, per-row enter/d/D verbs for check/remove/default) -> ui/config_target.go applyingHostsEdit + CheckHostForEditor (daemon.EditGlobalHosts / daemon.CheckHost locally, health-gated SetConfigValue hosts_edit / apiclient.CheckHost remote) -> app/host_check.go hostCheckCmd for the async probe; verdicts render daemon.HostCheckLines, the same arms `af hosts check` prints and the web mirrors"
       },
       "web": {
-        "status": "no",
-        "pointer": ""
+        "status": "yes",
+        "pointer": "web/src/hosts.ts renderHostsSection (the config view's Hosts section) -> web/src/index.ts doHostAdd/doHostRemove -> api.ts editHosts (POST /v1/SetConfigValue hosts_edit -> config.EditGlobalHosts, the same atomic per-entry write `af hosts` rides, #5855) and doHostCheck -> POST /v1/CheckHost; add/remove are refused unless Ping's config_hosts_edit bit landed (GET /v1/health)"
       },
       "cli": {
         "status": "yes",
         "pointer": "commands/hostscmd.go af hosts add|list|check|remove: add writes the W6.1 entry through the admission-gated `config set hosts` path, then runs daemon.CheckHost and prints each missing tool with its fix"
       },
-      "verdict": "real-gap",
+      "verdict": "parity",
       "issue": "#5571",
-      "notes": "W10.5 of the sandbox-parity epic. The CLI half landed first. The web and TUI equivalents (an add-host form that writes the same entry and shows the same CheckHost result) are the remaining half, tracked on #5571's W10.5 plan comment; when they land, flip those cells to yes. Connectivity stays the operator's: af opens no tunnel and edits no ssh config."
+      "notes": "W10.5 of the sandbox-parity epic, now landed on all three surfaces. Every surface manages the operator's host list through the same paths: add/remove ride the atomic per-entry hosts_edit write (config.EditGlobalHosts — never a second whole-table writer), with the daemon's ConfigHostsEdit bit re-read at send time so a daemon too old to apply hosts_edit atomically is refused rather than risk an empty-`hosts` write; check rides the daemon's CheckHost probe and renders the shared HostCheckLines arms. The TUI's section sits in the `,` config overlay, the same place the web's does; a remote --daemon-url target never falls back to the local machine for a write or a probe. Connectivity stays the operator's: af opens no tunnel and edits no ssh config."
     },
     {
       "id": "host.check",
       "title": "Probe a listed host for the tools a sandbox session needs and record its readiness",
       "tui": {
-        "status": "n/a",
-        "pointer": ""
+        "status": "yes",
+        "pointer": "ui/config_pane_hosts.go (enter on a host row, or the check-all row, records a probe) -> app/host_check.go hostCheckCmd -> ui/config_target.go CheckHostForEditor: daemon.CheckHost on the local control socket, apiclient.Client.CheckHost (POST /v1/CheckHost) under a remote target — never the local daemon for a remote target; verdicts render daemon.HostCheckLines under the row"
       },
       "web": {
-        "status": "n/a",
-        "pointer": ""
+        "status": "yes",
+        "pointer": "web/src/hosts.ts renderHostsSection Check/Check all -> web/src/index.ts doHostCheck -> api.ts checkHost (POST /v1/CheckHost); hostCheckLines renders the same verdict arms as commands/hostscmd.go renderHostCheck"
       },
       "cli": {
         "status": "yes",
         "pointer": "doctor/hosts.go checkListedHosts -> daemon/control_client.go CheckHost (POST /v1/CheckHost); the daemon's supervisor also refreshes every listed host on a timer (daemon/checkhost.go)"
       },
-      "verdict": "deliberate",
+      "verdict": "parity",
       "issue": "#5571",
-      "notes": "W2.3 of the sandbox-parity epic. A diagnostic, like install.doctor: the TUI and web pickers do not run it, they READ its result (HostOption.readiness/note on ListBackends), which the daemon refreshes on a ~10 minute jittered timer and on `af doctor`. The RPC refuses a name outside the global host list before anything is dialed, and stays out of the sandbox credential scope (sandboxAllowed is false): a probe dials the operator's hosts."
+      "notes": "W2.3 of the sandbox-parity epic. All three surfaces run the daemon's CheckHost probe: the CLI via `af hosts check`/`af doctor`, the web and the TUI inside their Hosts sections on demand and after add, each showing the verdict under its row. The create pickers also READ the cached readiness (HostOption.readiness) the daemon's ~10 minute jittered refresh keeps current. The TUI probe runs async (app/host_check.go) because an ssh probe is a dial, not a bounded socket call. The RPC refuses a name outside the global host list before anything is dialed, and stays out of the sandbox credential scope (sandboxAllowed is false)."
     },
     {
       "id": "install.doctor",
@@ -486,7 +486,7 @@
       },
       "cli": {
         "status": "yes",
-        "pointer": "commands/root.go:173,201,210; api/apicmd.go:26"
+        "pointer": "commands/root.go:224,251,260; api/apicmd.go:26"
       },
       "verdict": "deliberate",
       "notes": "af version/keys/debug/api are introspection verbs for humans and scripts at a shell, and cobra's built-in `af help` / `--help` / `--version` are the same class. The TUI's ? overlay covers the keys half for its own surface; the web has neither, since a GUI's affordances are the help. cobra adds the built-ins lazily at Execute() time, so the derivation inits them before walking — see docs/dev/surface-parity.md."
@@ -507,7 +507,7 @@
         "pointer": "commands/docs_gen.go:29 (hidden); commands/docs_gen.go:61 (--plugin-root); commands/agentservercmd.go:34; commands/legacy_tmuxguardcmd.go"
       },
       "verdict": "deliberate",
-      "notes": "af gen-docs is Hidden:true (CI docs generation). af agent-server is daemon-consumed plumbing — its own Long says it 'exists to be consumed by a daemon rather than opened by a person' — and af --daemon is a hidden flag. af hook-guard-tmux is also hidden: #2608 retains the removed command name only as an exit-0 compatibility tombstone for already-running pre-#2563 Codex hooks; it performs no guard or user operation. af ssh-relay is hidden for the same class of reason (#3086): it is the stdio\u2194TCP relay af composes into its OWN ssh invocations as a ProxyCommand, so every step of a remote session dials the one address the session was pinned to. Its stdout IS the ssh transport stream while it runs, so it is af talking to af and not something a person invokes \u2014 running it by hand does nothing useful. af internal plan-tap is hidden too: it is the Claude Code status line command af injects into the Claude sessions it launches, so Claude Code runs it, not a person; it records plan usage and runs the user's own status line. None are user capabilities. af gen-docs --plugin-root (#2172) regenerates the committed per-agent plugin artifacts from the canonical af usage text; like the rest of gen-docs it is build tooling, run by scripts/gen-docs.sh and the CI drift gate. The TUI and web will deliberately never expose these internals — regenerating a repo's committed build artifacts and legacy hook compatibility are not things either surface should offer — so this is a recorded decision, not a parity gap to re-report."
+      "notes": "af gen-docs is Hidden:true (CI docs generation). af agent-server is daemon-consumed plumbing — its own Long says it 'exists to be consumed by a daemon rather than opened by a person' — and af --daemon is a hidden flag. af hook-guard-tmux is also hidden: #2608 retains the removed command name only as an exit-0 compatibility tombstone for already-running pre-#2563 Codex hooks; it performs no guard or user operation. af ssh-relay is hidden for the same class of reason (#3086): it is the stdio↔TCP relay af composes into its OWN ssh invocations as a ProxyCommand, so every step of a remote session dials the one address the session was pinned to. Its stdout IS the ssh transport stream while it runs, so it is af talking to af and not something a person invokes — running it by hand does nothing useful. None are user capabilities. af gen-docs --plugin-root (#2172) regenerates the committed per-agent plugin artifacts from the canonical af usage text; like the rest of gen-docs it is build tooling, run by scripts/gen-docs.sh and the CI drift gate. The TUI and web will deliberately never expose these internals — regenerating a repo's committed build artifacts and legacy hook compatibility are not things either surface should offer — so this is a recorded decision, not a parity gap to re-report."
     },
     {
       "id": "task.path-validate",
@@ -716,6 +716,25 @@
       "notes": "Closed by serving the report from the daemon (POST /v1/QuotaReport, daemon/quota_report.go): all three surfaces render the SAME records->quota.Build read — internal/quotaobs Collect is the one projection, and the rows ship pre-rendered (quota.RenderedAgent) so no client re-derives the vocabulary. The panel sits in the config view/pane next to Accounts, per #3385's precedent for daemon-reported non-config sections. The report keeps provider ENTITLEMENT (always \"not reported\" — no supported agent exposes a quota surface af can read) apart from af's own OBSERVATION of sessions parked at a usage wall; a surface that renders it must preserve that separation: a blank or zero quota cell reads as exhausted, which is the failure the command exists to avoid. Not sandboxAllowed — it reports fleet-wide session health with no per-session owner to narrow to. Multiple accounts per agent (#2983 Part 2) is a separate capability, session.accounts."
     },
     {
+      "id": "handoff.mover-rails",
+      "title": "Inspect and reset the automatic account handoff's durable rails",
+      "tui": {
+        "status": "partial",
+        "pointer": "ui/config_pane_quota.go (the served mover line in the Usage section); app/quota_load.go (resp.Mover passthrough)"
+      },
+      "web": {
+        "status": "partial",
+        "pointer": "web/src/quota.ts renderQuotaSection (the served mover line in the Usage section); web/src/index.ts quotaRefetcher"
+      },
+      "cli": {
+        "status": "yes",
+        "pointer": "commands/accountshandoffcmd.go (af accounts handoff status|reset) → daemon/handoff_status.go over the gob socket locally or POST /v1/HandoffStatus|HandoffReset on a remote target"
+      },
+      "verdict": "deliberate",
+      "issue": "#6776",
+      "notes": "The durable rails (#6776 slice 5): the mover halt record (on_failure), refusal backoffs, and the recent-move ledger the switch-loop rail and anti-pile-on credits count — keyed by stable session identity, never titles. `af accounts handoff status` serves the same HandoffStatus RPC answer on every transport; `af accounts handoff reset` clears exactly the one record the operator names (halt | backoff | moves, --session scoping the latter two), never silently clearing sibling rails. A halt is never silent (R16): it rides the served mover line on QuotaReport, so the TUI and web render it in their Usage sections alongside `af quota` — partial here because a dedicated sidebar badge lands with the live-mover slice, when the badge has a mover to report on; HandoffStatus already serves the field it will read. reset stays CLI-only by design: it is the operator's repair verb over fleet rails, and POST /v1/HandoffReset|HandoffStatus are deliberately not sandboxAllowed — like QuotaReport the records name the operator's session identities and account names with no session owner to narrow to."
+    },
+    {
       "id": "session.account-login",
       "title": "Log in to an agent account by running the agent's own login flow",
       "tui": {
@@ -853,11 +872,11 @@
       },
       "web": {
         "status": "no",
-        "pointer": "web/src/api.ts:414-438 never sends in_place"
+        "pointer": "web/src/api.ts:536-566 never sends in_place"
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/api.go:653-654 --here / --in-place"
+        "pointer": "api/api.go:784-785 --here / --in-place"
       },
       "verdict": "unclear",
       "notes": "CLI-only. Plausibly deliberate: --here is a scripting affordance for 'run an agent right here in my checkout', and the TUI/web are worktree-oriented session managers. Needs an owner call before filing."
@@ -934,7 +953,7 @@
         "pointer": "api/api.go:649 --name (required)"
       },
       "verdict": "parity",
-      "notes": "TUI/web send title_base so the daemon auto-suffixes collisions; the CLI sends title and errors on collision instead."
+      "notes": "All three surfaces set the title but answer a collision differently: the web sends title_base so the daemon auto-suffixes and returns the resolved title; the TUI's naming form refuses a colliding title before submit (git.TitlesCollide mirrors the daemon's rule, #936) and sends exact title, keeping the user editing; the CLI sends title and errors on collision. The earlier 'TUI/web send title_base' claim was wrong about the TUI — sessionStartRequest.TitleBase was declared and forwarded but never populated, so the wire key was always empty; the dead forward was removed and the absence declared in field_coverage."
     },
     {
       "id": "session.get",
@@ -1028,6 +1047,25 @@
       "verdict": "parity",
       "issue": "#4429",
       "notes": "A handoff whose mission delivery reports sent-unverified or could-not-confirm may already have landed: resending can double-deliver, doing nothing leaves a durable obligation no verb used to retire. ConfirmHandoffDelivery is the attestation half of the exit — a separate verb rather than a ResumeFromLimit flag so a pre-verb daemon refuses loudly instead of silently resending. The daemon probes that a runtime answers at the binding, then settles the leftover replacement/startup-unknown state and clears the mission in one commit. Automatic recovery still owns only positive mission-scoped non-delivery (PromptNotDelivered); ambiguous verdicts stay operator-resolved. The TUI surfaces it inside the `c` resolve picker (no new binding — the same key now chooses between resend and mark-delivered when a confirmable verdict exists); the web grows a second head action with a confirmation modal; the CLI spells it as a flag on the same recovery command."
+    },
+    {
+      "id": "session.set-conversation",
+      "title": "Record a provider conversation id on a session's Agent tab",
+      "tui": {
+        "status": "no",
+        "pointer": "deliberately CLI-only: a rare operator repair, not a pane action (#6769)"
+      },
+      "web": {
+        "status": "no",
+        "pointer": "deliberately CLI-only: a rare operator repair, not a row action (#6769)"
+      },
+      "cli": {
+        "status": "yes",
+        "pointer": "api/sessions_set_conversation.go (af sessions set-conversation <title> <id>) -> daemon controlServer.SetConversation -> Manager.setConversation + session.ValidateSettableConversation"
+      },
+      "verdict": "deliberate",
+      "issue": "#6769",
+      "notes": "The repair for a conversation af never recorded or recorded stale. It is deliberately a CLI verb only: correcting durable state the capture loop missed is an occasional operator action, and the strict store-correlation refusals (wrong worktree, sub-agent thread, unclassifiable first record, mid-operation row) read better as a command error than as a greyed-out button. The daemon owns validation and the write; the TUI and web would only ever render the result the next Snapshot delivers. Served on the sandbox-scoped route so a sandbox credential can repair a sibling in its own project but nothing outside it."
     },
     {
       "id": "session.list",
@@ -1205,7 +1243,7 @@
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/api.go:678-680 --all/--all-repos/--include-root"
+        "pointer": "api/api.go:811-813 --all/--all-repos/--include-root"
       },
       "verdict": "deliberate",
       "notes": "A fan-out scripting verb with no interactive analogue: broadcasting to every live session is a batch operation, and both UIs are single-selection by construction."
@@ -1255,11 +1293,11 @@
       },
       "web": {
         "status": "partial",
-        "pointer": "web/src/api.ts:793,816 sets shell/kind but never command/name"
+        "pointer": "web/src/api.ts:1063,1086 sets shell/kind but never command/name"
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/sessions_tabs.go:190 sends Command, Name, Kind, URL, Port"
+        "pointer": "api/sessions_tabs.go:217-225 sends Command, Name, Kind, URL, Port"
       },
       "verdict": "unclear",
       "notes": "#2077 added the no-input kind choice (Terminal / VS Code) to `t`. The TUI still cannot name a tab or supply a process command; those input-bearing options remain CLI/API surface. Distinct from session.tab.create.web, which is a deliberate omission."
@@ -1309,14 +1347,14 @@
       },
       "web": {
         "status": "no",
-        "pointer": "web/src/ui.ts:78-81 NewTabKind deliberately excludes 'web'"
+        "pointer": "web/src/ui.ts:145-148 NewTabKind deliberately excludes 'web'"
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/sessions_tabs.go:27-29 --kind web --url/--port"
+        "pointer": "api/sessions_tabs.go:28-30 --kind web --url/--port"
       },
       "verdict": "deliberate",
-      "notes": "Documented in code: 'A web tab is deliberately absent: its target comes from whatever an agent is running, so it stays CLI/API-created' (web/src/ui.ts:78-81, docs/web.md). Both UIs RENDER existing web tabs; only creation is CLI/API-scoped."
+      "notes": "Documented in code: 'A web tab is deliberately absent: its target comes from whatever an agent is running, so it stays CLI/API-created' (web/src/ui.ts:145-148, docs/web.md). Both UIs RENDER existing web tabs; only creation is CLI/API-scoped."
     },
     {
       "id": "session.tab.rename",
@@ -1485,7 +1523,7 @@
       "title": "Inspect whether a task is actually firing on its schedule, and who last changed it",
       "tui": {
         "status": "yes",
-        "pointer": "ui/automations.go titleRow ([!] on an overdue, unschedulable or unarmed row, [?] on an unassessable one), attentionFragment (\"overdue · missed N\", the unschedulable reason, or \"not armed\") and nextRunSummary (the armed entry's next fire, or a computed time marked \"(from cron)\"); the arming observation reaches the rail on the existing snapshot poll (app/sync.go -> liveTaskArmingFetcher -> task.ApplyLiveArming)"
+        "pointer": "ui/automations.go titleRow ([!] on an overdue, unschedulable or unarmed row, [?] on an unassessable one), attentionFragment (\"overdue · missed N\", the unschedulable reason, or \"not armed\") and runFragments (the armed entry's next fire, or a computed time marked \"(from cron)\"); the arming observation reaches the rail on the existing snapshot poll (app/sync.go -> liveTaskArmingFetcher -> task.ApplyLiveArming)"
       },
       "web": {
         "status": "yes",
@@ -1497,7 +1535,7 @@
       },
       "verdict": "parity",
       "issue": "#3626",
-      "notes": "Landed with #3623: overdue/missed_occurrences derived at read time, next_run_at and arming read off the live scheduler entry, and a bounded audit trail of who created, enabled, or disabled the task. #3626 closed both display gaps. The TUI one was structural rather than an oversight \u2014 the Automations rail reads tasks.json on its 750ms poll, and a disk read can never observe arming, which only the process holding the scheduler can see \u2014 so the poll that already reads the tasks now fetches the observation beside them and the rail keeps its single input. It still evaluates the expression when nothing has reported, but labels that number \"(from cron)\" so an inference cannot be read as an observation. Both surfaces mark an overdue, unschedulable or enabled-but-unarmed task, word the verdict from the daemon's own classifier rather than re-deriving it, and run the same precedence chain for the mark and the text. The audit trail stays CLI-only by design: it answers a forensic question (\"who turned this off, and when\") that belongs in `af tasks show`, not on a navigation rail or in a task list row."
+      "notes": "Landed with #3623: overdue/missed_occurrences derived at read time, next_run_at and arming read off the live scheduler entry, and a bounded audit trail of who created, enabled, or disabled the task. #3626 closed both display gaps. The TUI one was structural rather than an oversight — the Automations rail reads tasks.json on its 750ms poll, and a disk read can never observe arming, which only the process holding the scheduler can see — so the poll that already reads the tasks now fetches the observation beside them and the rail keeps its single input. It still evaluates the expression when nothing has reported, but labels that number \"(from cron)\" so an inference cannot be read as an observation. Both surfaces mark an overdue, unschedulable or enabled-but-unarmed task, word the verdict from the daemon's own classifier rather than re-deriving it, and run the same precedence chain for the mark and the text. The audit trail stays CLI-only by design: it answers a forensic question (\"who turned this off, and when\") that belongs in `af tasks show`, not on a navigation rail or in a task list row."
     },
     {
       "id": "task.list",
@@ -1603,7 +1641,7 @@
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/tasks.go:365 tasksRestartCmd"
+        "pointer": "api/tasks.go:386 tasksRestartCmd"
       },
       "verdict": "deliberate",
       "notes": "This is an operator workflow after editing an external script file, which neither UI owns. Both task UIs already expose the enabled toggle; its daemon update is synchronous and therefore remains a safe manual cycle. The dedicated one-command restart belongs in the scripting CLI."
@@ -1653,7 +1691,7 @@
       },
       "web": {
         "status": "partial",
-        "pointer": "web/src/nav.ts:108-233 (its own j/k, [/], 1-9, Enter, Esc, Alt+j/k/w)"
+        "pointer": "web/src/nav.ts:110-238 (its own j/k, [/], 1-9, Enter, Esc, Alt+j/k/w)"
       },
       "cli": {
         "status": "n/a",
@@ -1707,7 +1745,7 @@
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/api.ts:281 et al send id"
+        "pointer": "web/src/api.ts:614 et al send id"
       },
       "cli": {
         "status": "partial",
@@ -1722,7 +1760,7 @@
       "title": "Edit a repo's post-worktree hooks",
       "tui": {
         "status": "yes",
-        "pointer": "keys/keys.go:313 (e) -> app/handle_overlay.go:385"
+        "pointer": "keys/keys.go:318 (e) -> app/handle_actions.go:86 -> app/handle_overlay.go:504 showHooksOverlay"
       },
       "web": {
         "status": "no",
@@ -1733,7 +1771,7 @@
         "pointer": ""
       },
       "verdict": "unclear",
-      "notes": "TUI-only editor over in-repo config. Same question as config.write: is editing repo config a UI concern at all?"
+      "notes": "TUI-only: `e` opens a post-worktree hooks editor over the ACTIVE PROJECT's in-repo config — the checked-in repo layer config/inrepo.go resolves — read-only in registry mode (no active project) and remote mode (the in-repo file lives on the daemon's host, out of a local TUI's reach). The undecided calls are per missing surface: whether the web gains a hooks editor — which needs a daemon read/write route, since the in-repo file is not on the browser's host — and whether the CLI gains a verb; both are contract-shape decisions for the maintainer, not filed. The original note deferred to 'is editing repo config a UI concern' via config.write — that question is ANSWERED (global config editing is parity since #1960), so it cannot stand in as this row's blocker. The live analogue is config.write-project, the per-repo config write that is itself still an owner call (#5157)."
     },
     {
       "id": "proposal.agent-workflow",
@@ -1743,16 +1781,16 @@
         "pointer": ""
       },
       "web": {
-        "status": "no",
-        "pointer": ""
+        "status": "yes",
+        "pointer": "web/src/ui.ts Proposal action → index.ts doProposal → web/src/proposal_modal.ts + web/src/proposal_api.ts listProposals/startProposal/attachProposal/detachProposal → POST /v1/{List,Start,Attach,Detach}Proposal (daemon/proposals.go)"
       },
       "cli": {
         "status": "yes",
         "pointer": "api/proposals.go proposalStartCmd/proposalAttachCmd/proposalDetachCmd/proposalChangesCmd/proposalCheckpointCmd → POST /v1/{Start,Attach,Detach}Proposal, PullProposalChanges, CheckpointProposal (daemon/proposals.go)"
       },
-      "verdict": "real-gap",
-      "issue": "TBD",
-      "notes": "Step 2a (docs/dev/proposals/proposal-mode/api.md) put these verbs on daemon routes, which the CLI calls and the web can call. The remaining gap is web-only: step 2b adds the web Docs tab, which start and attach open beside the agent. The tui cell is n/a rather than a gap: goals.md's non-goals state 'The TUI does not get an editor. The Docs tab is web only.', so the TUI has no proposal-editing analogue by design; future.md's read-only TUI view is a different, later capability, not this one."
+      "verdict": "deliberate",
+      "issue": "#6753",
+      "notes": "The web's Proposal modal (the session Actions menu) starts a proposal, attaches the session to an existing one over ListProposals, or detaches it — the same daemon routes the CLI verbs call, so the surfaces cannot disagree (#6753 closed the step-2b web gap). PullProposalChanges and CheckpointProposal stay unwebbed on purpose: they are the agent's cursor verbs (`af proposal changes|checkpoint` run inside the session), and the agent reads the user's edits itself with `af proposal changes`. The web addresses the project by session_id like every proposal route it calls (field_coverage.web_rpcs). The tui cell is n/a rather than a gap: goals.md's non-goals state 'The TUI does not get an editor. The Docs tab is web only.', so the TUI has no proposal-editing analogue by design; future.md's read-only TUI view is a different, later capability, not this one. The web's start/attach opt into daemon delivery of the rules contract (deliver_rules, #6755): the daemon pastes Rules() into the agent's pane once, only into a pane that can take it, so both surfaces leave the agent briefed — the CLI instead prints the rules field for the agent to read."
     },
     {
       "id": "proposal.docs",
@@ -1763,7 +1801,7 @@
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/docs_pane.ts (doc strip, add and delete) and web/src/proposal_api.ts getProposal/getDoc/addDoc/removeDoc/putDoc \u2192 POST /v1/GetProposal, ReadProposalDoc, AddProposalDoc, RemoveProposalDoc, SaveProposalDoc"
+        "pointer": "web/src/docs_pane.ts (doc strip, add and delete) and web/src/proposal_api.ts getProposal/getDoc/addDoc/removeDoc/putDoc → POST /v1/GetProposal, ReadProposalDoc, AddProposalDoc, RemoveProposalDoc, SaveProposalDoc"
       },
       "cli": {
         "status": "yes",
@@ -1790,134 +1828,7 @@
       },
       "verdict": "deliberate",
       "issue": "#5848",
-      "notes": "The web renders the docs tab kind (session.TabKindDocs) as the proposal editor. the TUI's proposal editor is a recorded non-goal (#5848; goals.md: 'The TUI does not get an editor. The Docs tab is web only.'); the TUI's handling of an existing docs tab IS docsTabPlaceholder, a pane that says so and hands the user `af proposal path <slug>` for a terminal view \u2014 the surface's designed analogue, not a missing editor."
-    },
-    {
-      "id": "proposal.push",
-      "title": "Send the user's proposal edits to the agent as a prompt",
-      "tui": {
-        "status": "n/a",
-        "pointer": ""
-      },
-      "web": {
-        "status": "yes",
-        "pointer": "web/src/docs_push.ts PushChip (mode switch, countdown, Hold, Send now) \u2192 POST /v1/SetProposalPushMode, HoldProposalPush, SendProposalChanges"
-      },
-      "cli": {
-        "status": "yes",
-        "pointer": "api/proposals_push.go proposalPushModeCmd/proposalSendCmd → POST /v1/SetProposalPushMode, SendProposalChanges (daemon/proposals_push.go)"
-      },
-      "verdict": "deliberate",
-      "issue": "#5848",
-      "notes": "The web push chip (step 3b) now sets the mode, holds the countdown and sends now over the daemon routes the CLI uses (HoldProposalPush has no CLI verb: a hold only means something to the Docs tab whose save started the countdown). the TUI's proposal editor is a recorded non-goal (#5848; goals.md: 'The TUI does not get an editor. The Docs tab is web only.'), so with no TUI proposal edits there is nothing for a TUI push affordance to send."
-    },
-    {
-      "id": "backlog.items",
-      "title": "Keep an ordered backlog of work items per project",
-      "tui": {
-        "status": "no",
-        "pointer": ""
-      },
-      "web": {
-        "status": "yes",
-        "pointer": "web/src/backlog_pane.ts BacklogPane, web/src/backlog_panel.ts ItemPanel → web/src/backlog_api.ts getBacklog/addItem/updateItem/moveItem/deleteItem/addNote"
-      },
-      "cli": {
-        "status": "yes",
-        "pointer": "api/backlog.go backlogListCmd/backlogShowCmd/backlogAddCmd/backlogEditCmd/backlogMoveCmd, api/backlog_status.go backlogDeleteCmd, api/backlog_self.go backlogNoteCmd (note <id> and note --self) → POST /v1/GetBacklog, AddBacklogItems, UpdateBacklogItem, MoveBacklogItem, DeleteBacklogItem, PostBacklogMessage (daemon/backlog.go)"
-      },
-      "verdict": "deliberate",
-      "notes": "Backlog PR 2 adds the daemon routes and the CLI; PR 3 adds the web Backlog view (list, reorder, item panel, waits-on picker, notes). The TUI deliberately has no backlog board: the backlog proposal's goals.md lists a TUI board as a non-goal, and the CLI covers every action."
-    },
-    {
-      "id": "backlog.status",
-      "title": "Queue, review, finish, drop and reopen backlog items",
-      "tui": {
-        "status": "no",
-        "pointer": ""
-      },
-      "web": {
-        "status": "yes",
-        "pointer": "web/src/backlog_panel.ts ItemPanel actionsRow → web/src/backlog_api.ts setItemStatus"
-      },
-      "cli": {
-        "status": "yes",
-        "pointer": "api/backlog_status.go backlogStatusCmd (queue, draft, review, reopen, drop), api/backlog_self.go backlogDoneCmd (done <id> and the agent's done --self --pr) → POST /v1/SetBacklogItemStatus (daemon/backlog.go)"
-      },
-      "verdict": "deliberate",
-      "notes": "The web item panel offers Queue, Back to draft, Mark done, Drop, Reopen and Delete; Send to review arrives in backlog PR 8. The agent's done --self (session_id, pr) is CLI-only by design: it runs inside an item session. The TUI deliberately has no backlog board: the backlog proposal's goals.md lists a TUI board as a non-goal, and the CLI covers every action."
-    },
-    {
-      "id": "backlog.groups",
-      "title": "Pause, unpause, archive and unarchive backlog groups",
-      "tui": {
-        "status": "no",
-        "pointer": ""
-      },
-      "web": {
-        "status": "no",
-        "pointer": ""
-      },
-      "cli": {
-        "status": "yes",
-        "pointer": "api/backlog_groups.go backlogPauseCmd/backlogUnpauseCmd/backlogArchiveCmd/backlogUnarchiveCmd, api/backlog.go backlogListCmd --archived → POST /v1/UpdateBacklogItem paused/archived (daemon/backlog.go)"
-      },
-      "verdict": "deliberate",
-      "notes": "Backlog v2 PR 2 adds the CLI and the UpdateBacklogItem fields; the web group panel gains Pause, Unpause and Archive in backlog v2 PR 7. The TUI deliberately has no backlog board: the backlog proposal's goals.md lists a TUI board as a non-goal, and the CLI covers every action."
-    },
-    {
-      "id": "backlog.sessions",
-      "title": "Start backlog items as sessions",
-      "tui": {
-        "status": "no",
-        "pointer": ""
-      },
-      "web": {
-        "status": "yes",
-        "pointer": "web/src/backlog_panel.ts ItemPanel actionsRow (Start now) → web/src/backlog_pane.ts BacklogPane.start → web/src/backlog_api.ts startItem"
-      },
-      "cli": {
-        "status": "yes",
-        "pointer": "api/backlog_self.go backlogStartCmd → POST /v1/StartBacklogItem (daemon/backlog_start.go)"
-      },
-      "verdict": "deliberate",
-      "notes": "Backlog PR 4 starts items as sessions from the CLI; PR 8 adds Start now to the web item panel, which shows Starting until the session exists. Item sessions are ordinary sessions, so open, archive and restore use the session routes. The TUI deliberately has no backlog board: the backlog proposal's goals.md lists a TUI board as a non-goal, and the CLI covers every action."
-    },
-    {
-      "id": "backlog.questions",
-      "title": "Ask and answer questions on backlog items",
-      "tui": {
-        "status": "no",
-        "pointer": ""
-      },
-      "web": {
-        "status": "yes",
-        "pointer": "web/src/backlog_panel.ts ItemPanel question box (Send answer) → web/src/backlog_api.ts answerQuestion"
-      },
-      "cli": {
-        "status": "yes",
-        "pointer": "api/backlog_self.go backlogAskCmd (ask --self --handoff-file) and backlogAnswerCmd → POST /v1/PostBacklogMessage kind question and answer (backlog/service_messages.go, daemon/backlog_questions.go); api/backlog_inbox.go backlogInboxCmd reads /v1/GetBacklog"
-      },
-      "verdict": "deliberate",
-      "notes": "Backlog PR 5 adds questions from item sessions and answers from the CLI; PR 8 adds the web answer box at the top of the item panel. Asking is agent-only (ask --self), so the web only answers. A question also sets the session's attention, which every surface already shows. The TUI deliberately has no backlog board: the backlog proposal's goals.md lists a TUI board as a non-goal, and the CLI covers every action."
-    },
-    {
-      "id": "backlog.runner",
-      "title": "Show and change a project's backlog runner and the global budget",
-      "tui": {
-        "status": "no",
-        "pointer": ""
-      },
-      "web": {
-        "status": "yes",
-        "pointer": "web/src/backlog_runner.ts RunnerBar (switch, max running, Run next, ⋯ budget and when-done settings) → web/src/backlog_api.ts getBudget/setBudget/setSettings/runNext"
-      },
-      "cli": {
-        "status": "yes",
-        "pointer": "api/backlog_status.go backlogRunnerCmd/backlogBudgetCmd, api/backlog_self.go backlogRunCmd → POST /v1/SetBacklogSettings, GetBudget, SetBudget, GetBacklog, RunBacklog (daemon/backlog.go, daemon/backlog_runner.go)"
-      },
-      "verdict": "deliberate",
-      "notes": "Backlog PR 2 stores the runner switch, slots, on-done choice and the budget settings (share of the Claude plan, stop-at, cap per run, dollar limit); plan readings arrive in PR 6 and the runner loop, af backlog run and the backlog.runner event in PR 7. PR 3 shows a read-only runner bar on the web and PR 8 makes it editable: the switch, max running, plan use, and the ⋯ budget settings. The TUI deliberately has no backlog board: the backlog proposal's goals.md lists a TUI board as a non-goal, and the CLI covers every action."
+      "notes": "The web renders the docs tab kind (session.TabKindDocs) as the proposal editor. the TUI's proposal editor is a recorded non-goal (#5848; goals.md: 'The TUI does not get an editor. The Docs tab is web only.'); the TUI's handling of an existing docs tab IS docsTabPlaceholder, a pane that says so and hands the user `af proposal path <slug>` for a terminal view — the surface's designed analogue, not a missing editor."
     }
   ],
   "ledger": {
@@ -1928,32 +1839,11 @@
       "'-' means the item is not a user capability (grouping node, internal route)."
     ],
     "cli_verbs": {
-      "af backlog list": "backlog.items",
-      "af backlog show": "backlog.items",
-      "af backlog add": "backlog.items",
-      "af backlog edit": "backlog.items",
-      "af backlog move": "backlog.items",
-      "af backlog delete": "backlog.items",
-      "af backlog note": "backlog.items",
-      "af backlog ask": "backlog.questions",
-      "af backlog answer": "backlog.questions",
-      "af backlog inbox": "backlog.questions",
-      "af backlog queue": "backlog.status",
-      "af backlog draft": "backlog.status",
-      "af backlog review": "backlog.status",
-      "af backlog reopen": "backlog.status",
-      "af backlog done": "backlog.status",
-      "af backlog start": "backlog.sessions",
-      "af backlog drop": "backlog.status",
-      "af backlog pause": "backlog.groups",
-      "af backlog unpause": "backlog.groups",
-      "af backlog archive": "backlog.groups",
-      "af backlog unarchive": "backlog.groups",
-      "af backlog runner": "backlog.runner",
-      "af backlog run": "backlog.runner",
-      "af backlog budget": "backlog.runner",
       "af": "meta.discovery",
       "af accounts add": "session.accounts",
+      "af accounts handoff": "handoff.mover-rails",
+      "af accounts handoff reset": "handoff.mover-rails",
+      "af accounts handoff status": "handoff.mover-rails",
       "af accounts list": "session.accounts",
       "af accounts login": "session.account-login",
       "af agent-server": "meta.internal",
@@ -1979,7 +1869,6 @@
       "af gen-docs": "meta.internal",
       "af help": "meta.discovery",
       "af hook-guard-tmux": "meta.internal",
-      "af internal plan-tap": "meta.internal",
       "af keys": "meta.discovery",
       "af projects add": "project.add",
       "af projects delete": "project.delete",
@@ -1996,8 +1885,6 @@
       "af proposal remove-doc": "proposal.docs",
       "af proposal cat": "proposal.docs",
       "af proposal write": "proposal.docs",
-      "af proposal push-mode": "proposal.push",
-      "af proposal send": "proposal.push",
       "af projects color": "project.color",
       "af sessions attention": "session.attention",
       "af quota": "quota.usage-report",
@@ -2015,6 +1902,7 @@
       "af sessions restore": "session.restore",
       "af sessions retry-limit": "session.limit-retry",
       "af sessions send-prompt": "session.send-prompt",
+      "af sessions set-conversation": "session.set-conversation",
       "af sessions tab-create": "session.tab.create",
       "af sessions tab-delete": "session.tab.close",
       "af sessions tab-rename": "session.tab.rename",
@@ -2048,18 +1936,6 @@
       "af version": "meta.discovery"
     },
     "routes": {
-      "POST /v1/GetBacklog": "backlog.items",
-      "POST /v1/AddBacklogItems": "backlog.items",
-      "POST /v1/UpdateBacklogItem": "backlog.items",
-      "POST /v1/MoveBacklogItem": "backlog.items",
-      "POST /v1/DeleteBacklogItem": "backlog.items",
-      "POST /v1/PostBacklogMessage": "backlog.items",
-      "POST /v1/SetBacklogItemStatus": "backlog.status",
-      "POST /v1/SetBacklogSettings": "backlog.runner",
-      "POST /v1/StartBacklogItem": "backlog.sessions",
-      "POST /v1/GetBudget": "backlog.runner",
-      "POST /v1/SetBudget": "backlog.runner",
-      "POST /v1/RunBacklog": "backlog.runner",
       "GET /v1/health": "-",
       "POST /v1/AddProposalDoc": "proposal.docs",
       "POST /v1/RemoveProposalDoc": "proposal.docs",
@@ -2073,9 +1949,6 @@
       "POST /v1/SaveProposalDoc": "proposal.docs",
       "POST /v1/StartProposal": "proposal.agent-workflow",
       "POST /v1/WriteProposalDoc": "proposal.docs",
-      "POST /v1/SetProposalPushMode": "proposal.push",
-      "POST /v1/HoldProposalPush": "proposal.push",
-      "POST /v1/SendProposalChanges": "proposal.push",
       "POST /v1/AddTask": "task.add",
       "POST /v1/AccountLogin": "session.account-login",
       "POST /v1/ArchiveSession": "session.archive",
@@ -2087,7 +1960,9 @@
       "POST /v1/DeliverPrompt": "-",
       "POST /v1/GetConfig": "config.read",
       "POST /v1/ExplainConfig": "config.explain",
+      "POST /v1/HandoffReset": "handoff.mover-rails",
       "POST /v1/HandoffSession": "session.handoff",
+      "POST /v1/HandoffStatus": "handoff.mover-rails",
       "POST /v1/KillSession": "session.kill",
       "POST /v1/ListAccounts": "session.accounts",
       "POST /v1/CheckHost": "host.check",
@@ -2116,6 +1991,7 @@
       "POST /v1/SendPrompt": "session.send-prompt",
       "POST /v1/ResumeFromLimit": "session.limit-retry",
       "POST /v1/SetConfigValue": "config.write",
+      "POST /v1/SetConversation": "session.set-conversation",
       "POST /v1/Snapshot": "session.list",
       "POST /v1/SuggestSessionName": "-",
       "POST /v1/TriggerTask": "task.trigger",
@@ -2179,18 +2055,6 @@
       "up": "tui.navigation"
     },
     "web_rpcs": {
-      "GetBacklog": "backlog.items",
-      "AddBacklogItems": "backlog.items",
-      "UpdateBacklogItem": "backlog.items",
-      "MoveBacklogItem": "backlog.items",
-      "DeleteBacklogItem": "backlog.items",
-      "PostBacklogMessage": "backlog.items",
-      "SetBacklogItemStatus": "backlog.status",
-      "GetBudget": "backlog.runner",
-      "SetBudget": "backlog.runner",
-      "SetBacklogSettings": "backlog.runner",
-      "RunBacklog": "backlog.runner",
-      "StartBacklogItem": "backlog.sessions",
       "SetAttention": "session.attention",
       "AccountLogin": "session.account-login",
       "ListAccounts": "session.accounts",
@@ -2223,6 +2087,7 @@
       "ReorderTab": "session.tab.reorder",
       "RestoreSession": "session.restore",
       "ResumeFromLimit": "session.limit-retry",
+      "CheckHost": "host.check",
       "SetConfigValue": "config.write",
       "Snapshot": "session.list",
       "SuggestSessionName": "-",
@@ -2234,70 +2099,12 @@
       "GetProposal": "proposal.docs",
       "ReadProposalDoc": "proposal.docs",
       "RemoveProposalDoc": "proposal.docs",
-      "HoldProposalPush": "proposal.push",
-      "SendProposalChanges": "proposal.push"
+      "ListProposals": "proposal.docs",
+      "StartProposal": "proposal.agent-workflow",
+      "AttachProposal": "proposal.agent-workflow",
+      "DetachProposal": "proposal.agent-workflow"
     },
     "cli_flags": {
-      "af backlog --help": "meta.discovery",
-      "af backlog --json": "cli.json-envelope",
-      "af backlog --repo": "project.switch",
-      "af backlog list --help": "meta.discovery",
-      "af backlog show --help": "meta.discovery",
-      "af backlog add --help": "meta.discovery",
-      "af backlog edit --help": "meta.discovery",
-      "af backlog move --help": "meta.discovery",
-      "af backlog delete --help": "meta.discovery",
-      "af backlog note --help": "meta.discovery",
-      "af backlog ask --help": "meta.discovery",
-      "af backlog answer --help": "meta.discovery",
-      "af backlog queue --help": "meta.discovery",
-      "af backlog draft --help": "meta.discovery",
-      "af backlog review --help": "meta.discovery",
-      "af backlog reopen --help": "meta.discovery",
-      "af backlog done --help": "meta.discovery",
-      "af backlog start --help": "meta.discovery",
-      "af backlog done --self": "backlog.status",
-      "af backlog done --pr": "backlog.status",
-      "af backlog note --self": "backlog.items",
-      "af backlog ask --self": "backlog.questions",
-      "af backlog ask --handoff-file": "backlog.questions",
-      "af backlog inbox --help": "meta.discovery",
-      "af backlog answer --question": "backlog.questions",
-      "af backlog drop --help": "meta.discovery",
-      "af backlog pause --help": "meta.discovery",
-      "af backlog unpause --help": "meta.discovery",
-      "af backlog archive --help": "meta.discovery",
-      "af backlog unarchive --help": "meta.discovery",
-      "af backlog runner --help": "meta.discovery",
-      "af backlog run --help": "meta.discovery",
-      "af backlog budget --help": "meta.discovery",
-      "af backlog add --after": "backlog.items",
-      "af backlog add --before": "backlog.items",
-      "af backlog add --body": "backlog.items",
-      "af backlog add --file": "backlog.items",
-      "af backlog add --parent": "backlog.items",
-      "af backlog add --program": "backlog.items",
-      "af backlog add --waits-on": "backlog.items",
-      "af backlog edit --body": "backlog.items",
-      "af backlog edit --program": "backlog.items",
-      "af backlog edit --sequential": "backlog.items",
-      "af backlog edit --title": "backlog.items",
-      "af backlog edit --waits-on": "backlog.items",
-      "af backlog list --all": "backlog.items",
-      "af backlog list --archived": "backlog.groups",
-      "af backlog list --state": "backlog.items",
-      "af backlog move --after": "backlog.items",
-      "af backlog move --before": "backlog.items",
-      "af backlog move --bottom": "backlog.items",
-      "af backlog move --into": "backlog.items",
-      "af backlog move --top": "backlog.items",
-      "af backlog runner --max-running": "backlog.runner",
-      "af backlog runner --on-done": "backlog.runner",
-      "af backlog run --count": "backlog.runner",
-      "af backlog budget --max-per-run": "backlog.runner",
-      "af backlog budget --share": "backlog.runner",
-      "af backlog budget --stop-at": "backlog.runner",
-      "af backlog budget --usd-limit": "backlog.runner",
       "af --daemon": "meta.internal",
       "af --daemon-url": "daemon.remote-access",
       "af --help": "meta.discovery",
@@ -2308,6 +2115,12 @@
       "af accounts --help": "meta.discovery",
       "af accounts add --help": "meta.discovery",
       "af accounts add --json": "cli.json-envelope",
+      "af accounts handoff --help": "meta.discovery",
+      "af accounts handoff reset --help": "meta.discovery",
+      "af accounts handoff reset --json": "cli.json-envelope",
+      "af accounts handoff reset --session": "handoff.mover-rails",
+      "af accounts handoff status --help": "meta.discovery",
+      "af accounts handoff status --json": "cli.json-envelope",
       "af accounts list --help": "meta.discovery",
       "af accounts list --json": "cli.json-envelope",
       "af accounts login --help": "meta.discovery",
@@ -2317,11 +2130,13 @@
       "af agent-server --branch": "meta.internal",
       "af agent-server --help": "meta.discovery",
       "af agent-server --listen": "meta.internal",
+      "af agent-server --no-tmux-config": "meta.internal",
       "af agent-server --policy-file": "meta.internal",
       "af agent-server --program": "meta.internal",
       "af agent-server --program-resolved": "meta.internal",
       "af agent-server --repo": "meta.internal",
       "af agent-server --session-env": "meta.internal",
+      "af agent-server --session-env-empty": "meta.internal",
       "af agent-server --title": "meta.internal",
       "af api --help": "meta.discovery",
       "af api --json": "cli.json-envelope",
@@ -2378,8 +2193,6 @@
       "af gen-docs --plugin-root": "meta.internal",
       "af help --help": "meta.discovery",
       "af hook-guard-tmux --help": "meta.internal",
-      "af internal --help": "meta.internal",
-      "af internal plan-tap --help": "meta.internal",
       "af keys --help": "meta.discovery",
       "af keys --json": "cli.json-envelope",
       "af projects --help": "meta.discovery",
@@ -2406,10 +2219,6 @@
       "af proposal cat --help": "meta.discovery",
       "af proposal write --help": "meta.discovery",
       "af proposal write --session": "proposal.docs",
-      "af proposal push-mode --help": "meta.discovery",
-      "af proposal push-mode --session": "proposal.push",
-      "af proposal send --help": "meta.discovery",
-      "af proposal send --session": "proposal.push",
       "af proposal start --docs": "proposal.agent-workflow",
       "af projects add --help": "meta.discovery",
       "af projects delete --help": "meta.discovery",
@@ -2477,6 +2286,7 @@
       "af sessions send-prompt --include-root": "session.send-prompt.broadcast",
       "af sessions send-prompt --program": "session.send-prompt",
       "af sessions send-prompt --prompt": "session.send-prompt",
+      "af sessions set-conversation --help": "meta.discovery",
       "af sessions tab-create --command": "session.tab.create.options",
       "af sessions tab-create --help": "meta.discovery",
       "af sessions tab-create --kind": "session.tab.create.options",
@@ -2611,44 +2421,8 @@
       },
       "SetConfigValueRequest": {
         "tui": {
-          "hosts_edit": {
-            "ok": "A per-entry edit of the host table (add or remove one entry), applied by the writer as one read-modify-write under the config file lock (#5855). Only `af hosts add/remove` edit a single entry of the table; the TUI and web write single scalar keys, or replace a whole value the user just edited, and a client that omits the field gets exactly that."
-          },
-          "hosts_edit.clear_default": {
-            "ok": "A per-entry edit of the host table (add or remove one entry), applied by the writer as one read-modify-write under the config file lock (#5855). Only `af hosts add/remove` edit a single entry of the table; the TUI and web write single scalar keys, or replace a whole value the user just edited, and a client that omits the field gets exactly that."
-          },
-          "hosts_edit.host": {
-            "ok": "A per-entry edit of the host table (add or remove one entry), applied by the writer as one read-modify-write under the config file lock (#5855). Only `af hosts add/remove` edit a single entry of the table; the TUI and web write single scalar keys, or replace a whole value the user just edited, and a client that omits the field gets exactly that."
-          },
-          "hosts_edit.name": {
-            "ok": "A per-entry edit of the host table (add or remove one entry), applied by the writer as one read-modify-write under the config file lock (#5855). Only `af hosts add/remove` edit a single entry of the table; the TUI and web write single scalar keys, or replace a whole value the user just edited, and a client that omits the field gets exactly that."
-          },
-          "hosts_edit.op": {
-            "ok": "A per-entry edit of the host table (add or remove one entry), applied by the writer as one read-modify-write under the config file lock (#5855). Only `af hosts add/remove` edit a single entry of the table; the TUI and web write single scalar keys, or replace a whole value the user just edited, and a client that omits the field gets exactly that."
-          },
-          "hosts_edit.host.host": {
-            "ok": "A per-entry edit of the host table (add or remove one entry), applied by the writer as one read-modify-write under the config file lock (#5855). Only `af hosts add/remove` edit a single entry of the table; the TUI and web write single scalar keys, or replace a whole value the user just edited, and a client that omits the field gets exactly that."
-          },
-          "hosts_edit.host.user": {
-            "ok": "A per-entry edit of the host table (add or remove one entry), applied by the writer as one read-modify-write under the config file lock (#5855). Only `af hosts add/remove` edit a single entry of the table; the TUI and web write single scalar keys, or replace a whole value the user just edited, and a client that omits the field gets exactly that."
-          },
-          "hosts_edit.host.port": {
-            "ok": "A per-entry edit of the host table (add or remove one entry), applied by the writer as one read-modify-write under the config file lock (#5855). Only `af hosts add/remove` edit a single entry of the table; the TUI and web write single scalar keys, or replace a whole value the user just edited, and a client that omits the field gets exactly that."
-          },
-          "hosts_edit.host.identity_file": {
-            "ok": "A per-entry edit of the host table (add or remove one entry), applied by the writer as one read-modify-write under the config file lock (#5855). Only `af hosts add/remove` edit a single entry of the table; the TUI and web write single scalar keys, or replace a whole value the user just edited, and a client that omits the field gets exactly that."
-          },
-          "hosts_edit.host.workspace_root": {
-            "ok": "A per-entry edit of the host table (add or remove one entry), applied by the writer as one read-modify-write under the config file lock (#5855). Only `af hosts add/remove` edit a single entry of the table; the TUI and web write single scalar keys, or replace a whole value the user just edited, and a client that omits the field gets exactly that."
-          },
-          "hosts_edit.host.host_key_verification": {
-            "ok": "A per-entry edit of the host table (add or remove one entry), applied by the writer as one read-modify-write under the config file lock (#5855). Only `af hosts add/remove` edit a single entry of the table; the TUI and web write single scalar keys, or replace a whole value the user just edited, and a client that omits the field gets exactly that."
-          },
-          "hosts_edit.host.use_ssh_config": {
-            "ok": "A per-entry edit of the host table (add or remove one entry), applied by the writer as one read-modify-write under the config file lock (#5855). Only `af hosts add/remove` edit a single entry of the table; the TUI and web write single scalar keys, or replace a whole value the user just edited, and a client that omits the field gets exactly that."
-          },
           "hosts_edit.host.push_credentials": {
-            "ok": "A per-entry edit of the host table (add or remove one entry), applied by the writer as one read-modify-write under the config file lock (#5855). Only `af hosts add/remove` edit a single entry of the table; the TUI and web write single scalar keys, or replace a whole value the user just edited, and a client that omits the field gets exactly that."
+            "ok": "The TUI host editor (ui/config_pane_hosts.go commitHostAdd) assigns every HostConfig field it exposes by name, and it deliberately has no push-credentials control: the opt-in is an operator trust statement written through `af hosts add --push-credentials` or a `hosts` table write, not a form toggle the TUI offers."
           }
         }
       },
@@ -2729,6 +2503,11 @@
         }
       },
       "PreviewRequest": {
+        "cli": {
+          "rows": {
+            "ok": "Rows is a TUI-only rendering option (#7406): the TUI draws the capture, and a capture that joins soft-wrapped rows glued an exact-width readline row onto the output printed below it. `af sessions preview` and every detector (readiness, trust, limit, delivery observation) keep the joined capture because their text is searched, and joined logical lines keep a match from breaking at a wrap; changing the CLI's output would be a separate contract decision. Remote and sandbox previews also stay joined, but for a different reason: they are not searched, and the TUI draws them, yet #7406's option 1 left the agent-server wire unchanged, so the fusion still shows in the TUI for hook and sandbox sessions. Carrying rows over that wire is option 2 on #7406, a follow-up if wanted. Nothing is missing from the CLI."
+          }
+        },
         "tui": {
           "tab_name": {
             "ok": "The TUI holds the live tab object and addresses it by TabID, which is the stronger handle: a name is freed by a close and handed to the next tab that asks for it, a stable id never is. TabName exists for the CLI, where a person types the handle they actually have on hand (#1948)."
@@ -2753,6 +2532,9 @@
           },
           "in_place": {
             "gap": "session.create.opt.inplace"
+          },
+          "title_base": {
+            "ok": "The naming form refuses a colliding title before submit (git.TitlesCollide mirrors the daemon's rule, #936) and keeps the user editing — an interactive surface surfaces the conflict rather than silently creating '<title>-2', so it sends exact `title` like the CLI. sessionStartRequest.TitleBase was declared and forwarded but never populated, so the wire key was always empty and the audit read the forward as a reach; the dead field was removed so this absence is a real non-send. See session.create.opt.title."
           }
         }
       },
@@ -2760,6 +2542,20 @@
         "tui": {
           "push": {
             "ok": "Opt-in: the default archive preserves the workspace and publishes nothing (W8.5); publishing the branch before the sandbox is reaped is an explicit CLI choice (`sessions archive --push`). The TUI and web archive actions take the default until the restore half (W8.6) makes the pushed path a pickable choice."
+          }
+        }
+      },
+      "AttachProposalRequest": {
+        "cli": {
+          "deliver_rules": {
+            "ok": "Web-only (#6755). `af proposal attach` runs INSIDE the agent's pane and prints the rules to its stdout — that print IS the delivery, so asking the daemon to also paste them would brief the agent twice. The web's attach never runs af in the pane, so it sets the flag and the daemon owes the delivery instead."
+          }
+        }
+      },
+      "StartProposalRequest": {
+        "cli": {
+          "deliver_rules": {
+            "ok": "Web-only (#6755). `af proposal start` runs INSIDE the agent's pane and prints the rules to its stdout — that print IS the delivery, so asking the daemon to also paste them would brief the agent twice. The web's start never runs af in the pane, so it sets the flag and the daemon owes the delivery instead."
           }
         }
       },
@@ -2885,6 +2681,9 @@
           "task.last_run_status": {
             "ok": "Scheduler-owned, never a client input: the daemon stamps it after a run (task.Task last_run_at/last_run_status). A surface setting it would be lying about history."
           },
+          "task.last_run_target": {
+            "ok": "Delivery-owned, never a client input: the daemon stamps the session title a delivery targeted with the verdict (task.UpdateTaskStatusForTarget) so a restarted daemon re-arms re-verification on the send's real session, not the task's possibly-retargeted config (#6590). A surface setting it would be lying about history."
+          },
           "task.last_run_id": {
             "ok": "Scheduler-owned run identity, never a client input: the daemon records which run last_run_status describes (task.RecordRunStatus) so a stale writer cannot overwrite a newer run. A surface setting it would be lying about history."
           },
@@ -2943,6 +2742,9 @@
           },
           "task.last_run_status": {
             "ok": "Scheduler-owned, never a client input: the daemon stamps it after a run (task.Task last_run_at/last_run_status). A surface setting it would be lying about history."
+          },
+          "task.last_run_target": {
+            "ok": "Delivery-owned, never a client input: the daemon stamps the session title a delivery targeted with the verdict (task.UpdateTaskStatusForTarget) so a restarted daemon re-arms re-verification on the send's real session, not the task's possibly-retargeted config (#6590). A surface setting it would be lying about history."
           },
           "task.last_run_id": {
             "ok": "Scheduler-owned run identity, never a client input: the daemon records which run last_run_status describes (task.RecordRunStatus) so a stale writer cannot overwrite a newer run. A surface setting it would be lying about history."
@@ -3094,6 +2896,13 @@
           }
         }
       },
+      "SetConversationRequest": {
+        "cli": {
+          "id": {
+            "ok": "The CLI resolves sessions by title under --repo scoping, exactly as retry-limit/kill/archive/send-prompt do; the stable id is for clients that already hold one."
+          }
+        }
+      },
       "ConfirmHandoffDeliveryRequest": {
         "cli": {
           "id": {
@@ -3134,86 +2943,6 @@
       "PruneSessionsRequest": {}
     },
     "web_rpcs": {
-      "GetBacklog": {
-        "repo_id": {
-          "ok": "The web names a project by repo_path, the root it scopes every view by; the daemon resolves it to the repo id."
-        }
-      },
-      "AddBacklogItems": {
-        "before": {
-          "ok": "The New item row and Add child append at the bottom; the user then places the item by drag, Alt+arrows or Move…."
-        },
-        "after": {
-          "ok": "The New item row and Add child append at the bottom; the user then places the item by drag, Alt+arrows or Move…."
-        },
-        "proposal": {
-          "ok": "Items keyed by a proposal come from the agent attached to it (af backlog add --file); the web adds single drafts."
-        },
-        "repo_id": {
-          "ok": "The web names a project by repo_path, the root it scopes every view by; the daemon resolves it to the repo id."
-        }
-      },
-      "UpdateBacklogItem": {
-        "repo_id": {
-          "ok": "The web names a project by repo_path, the root it scopes every view by; the daemon resolves it to the repo id."
-        },
-        "program": {
-          "ok": "Program choice matters only when an item starts a session; the web gains it with Start now in backlog PR 8."
-        },
-        "paused": {
-          "ok": "The web group panel gains Pause and Unpause in backlog v2 PR 7; the CLI has af backlog pause and unpause."
-        },
-        "archived": {
-          "ok": "The web group panel gains Archive in backlog v2 PR 7; the CLI has af backlog archive and unarchive."
-        }
-      },
-      "MoveBacklogItem": {
-        "repo_id": {
-          "ok": "The web names a project by repo_path, the root it scopes every view by; the daemon resolves it to the repo id."
-        }
-      },
-      "DeleteBacklogItem": {
-        "repo_id": {
-          "ok": "The web names a project by repo_path, the root it scopes every view by; the daemon resolves it to the repo id."
-        }
-      },
-      "PostBacklogMessage": {
-        "repo_id": {
-          "ok": "The web names a project by repo_path, the root it scopes every view by; the daemon resolves it to the repo id."
-        },
-        "session_id": {
-          "ok": "Set only for an agent's question (af backlog ask --self), which arrives with backlog PR 5."
-        },
-        "handoff": {
-          "ok": "Set only on an agent's question (af backlog ask --self --handoff-file); the web only answers."
-        }
-      },
-      "SetBacklogItemStatus": {
-        "repo_id": {
-          "ok": "The web names a project by repo_path, the root it scopes every view by; the daemon resolves it to the repo id."
-        },
-        "session_id": {
-          "ok": "Set only by the agent's af backlog done --self, which arrives with item sessions in backlog PR 4."
-        },
-        "pr": {
-          "ok": "Set only by the agent's af backlog done --self --pr, which arrives with item sessions in backlog PR 4."
-        }
-      },
-      "StartBacklogItem": {
-        "repo_id": {
-          "ok": "The web names a project by repo_path, the root it scopes every view by; the daemon resolves it to the repo id."
-        }
-      },
-      "SetBacklogSettings": {
-        "repo_id": {
-          "ok": "The web names a project by repo_path, the root it scopes every view by; the daemon resolves it to the repo id."
-        }
-      },
-      "RunBacklog": {
-        "repo_id": {
-          "ok": "The web names a project by repo_path, the root it scopes every view by; the daemon resolves it to the repo id."
-        }
-      },
       "SetAttention": {
         "reason": {
           "ok": "The web only clears a request (clear: true). A reason belongs to setting one, which agents do with `af sessions attention --self`."
@@ -3226,44 +2955,29 @@
         }
       },
       "SetConfigValue": {
-        "hosts_edit": {
-          "ok": "A per-entry edit of the host table (add or remove one entry), applied by the writer as one read-modify-write under the config file lock (#5855). Only `af hosts add/remove` edit a single entry of the table; the TUI and web write single scalar keys, or replace a whole value the user just edited, and a client that omits the field gets exactly that."
-        },
-        "hosts_edit.clear_default": {
-          "ok": "A per-entry edit of the host table (add or remove one entry), applied by the writer as one read-modify-write under the config file lock (#5855). Only `af hosts add/remove` edit a single entry of the table; the TUI and web write single scalar keys, or replace a whole value the user just edited, and a client that omits the field gets exactly that."
-        },
-        "hosts_edit.host": {
-          "ok": "A per-entry edit of the host table (add or remove one entry), applied by the writer as one read-modify-write under the config file lock (#5855). Only `af hosts add/remove` edit a single entry of the table; the TUI and web write single scalar keys, or replace a whole value the user just edited, and a client that omits the field gets exactly that."
-        },
-        "hosts_edit.name": {
-          "ok": "A per-entry edit of the host table (add or remove one entry), applied by the writer as one read-modify-write under the config file lock (#5855). Only `af hosts add/remove` edit a single entry of the table; the TUI and web write single scalar keys, or replace a whole value the user just edited, and a client that omits the field gets exactly that."
-        },
-        "hosts_edit.op": {
-          "ok": "A per-entry edit of the host table (add or remove one entry), applied by the writer as one read-modify-write under the config file lock (#5855). Only `af hosts add/remove` edit a single entry of the table; the TUI and web write single scalar keys, or replace a whole value the user just edited, and a client that omits the field gets exactly that."
-        },
         "hosts_edit.host.host": {
-          "ok": "A per-entry edit of the host table (add or remove one entry), applied by the writer as one read-modify-write under the config file lock (#5855). Only `af hosts add/remove` edit a single entry of the table; the TUI and web write single scalar keys, or replace a whole value the user just edited, and a client that omits the field gets exactly that."
+          "ok": "The web DOES send this — inside the whole HostConfig object it passes under hosts_edit.host (the HostsEdit.host literal in web/src/index.ts doHostAdd, typed by web/src/types.ts HostEntry). The derivation reads one level of nesting, so the inner fields are declared rather than derived; every one the add form fills rides inside that object."
         },
         "hosts_edit.host.user": {
-          "ok": "A per-entry edit of the host table (add or remove one entry), applied by the writer as one read-modify-write under the config file lock (#5855). Only `af hosts add/remove` edit a single entry of the table; the TUI and web write single scalar keys, or replace a whole value the user just edited, and a client that omits the field gets exactly that."
+          "ok": "The web DOES send this — inside the whole HostConfig object it passes under hosts_edit.host (the HostsEdit.host literal in web/src/index.ts doHostAdd, typed by web/src/types.ts HostEntry). The derivation reads one level of nesting, so the inner fields are declared rather than derived; every one the add form fills rides inside that object."
         },
         "hosts_edit.host.port": {
-          "ok": "A per-entry edit of the host table (add or remove one entry), applied by the writer as one read-modify-write under the config file lock (#5855). Only `af hosts add/remove` edit a single entry of the table; the TUI and web write single scalar keys, or replace a whole value the user just edited, and a client that omits the field gets exactly that."
+          "ok": "The web DOES send this — inside the whole HostConfig object it passes under hosts_edit.host (the HostsEdit.host literal in web/src/index.ts doHostAdd, typed by web/src/types.ts HostEntry). The derivation reads one level of nesting, so the inner fields are declared rather than derived; every one the add form fills rides inside that object."
         },
         "hosts_edit.host.identity_file": {
-          "ok": "A per-entry edit of the host table (add or remove one entry), applied by the writer as one read-modify-write under the config file lock (#5855). Only `af hosts add/remove` edit a single entry of the table; the TUI and web write single scalar keys, or replace a whole value the user just edited, and a client that omits the field gets exactly that."
+          "ok": "The web DOES send this — inside the whole HostConfig object it passes under hosts_edit.host (the HostsEdit.host literal in web/src/index.ts doHostAdd, typed by web/src/types.ts HostEntry). The derivation reads one level of nesting, so the inner fields are declared rather than derived; every one the add form fills rides inside that object."
         },
         "hosts_edit.host.workspace_root": {
-          "ok": "A per-entry edit of the host table (add or remove one entry), applied by the writer as one read-modify-write under the config file lock (#5855). Only `af hosts add/remove` edit a single entry of the table; the TUI and web write single scalar keys, or replace a whole value the user just edited, and a client that omits the field gets exactly that."
+          "ok": "The web DOES send this — inside the whole HostConfig object it passes under hosts_edit.host (the HostsEdit.host literal in web/src/index.ts doHostAdd, typed by web/src/types.ts HostEntry). The derivation reads one level of nesting, so the inner fields are declared rather than derived; every one the add form fills rides inside that object."
         },
         "hosts_edit.host.host_key_verification": {
-          "ok": "A per-entry edit of the host table (add or remove one entry), applied by the writer as one read-modify-write under the config file lock (#5855). Only `af hosts add/remove` edit a single entry of the table; the TUI and web write single scalar keys, or replace a whole value the user just edited, and a client that omits the field gets exactly that."
+          "ok": "The web DOES send this — inside the whole HostConfig object it passes under hosts_edit.host (the HostsEdit.host literal in web/src/index.ts doHostAdd, typed by web/src/types.ts HostEntry). The derivation reads one level of nesting, so the inner fields are declared rather than derived; every one the add form fills rides inside that object."
         },
         "hosts_edit.host.use_ssh_config": {
-          "ok": "A per-entry edit of the host table (add or remove one entry), applied by the writer as one read-modify-write under the config file lock (#5855). Only `af hosts add/remove` edit a single entry of the table; the TUI and web write single scalar keys, or replace a whole value the user just edited, and a client that omits the field gets exactly that."
+          "ok": "The web DOES send this — inside the whole HostConfig object it passes under hosts_edit.host (the HostsEdit.host literal in web/src/index.ts doHostAdd, typed by web/src/types.ts HostEntry). The derivation reads one level of nesting, so the inner fields are declared rather than derived; every one the add form fills rides inside that object."
         },
         "hosts_edit.host.push_credentials": {
-          "ok": "A per-entry edit of the host table (add or remove one entry), applied by the writer as one read-modify-write under the config file lock (#5855). Only `af hosts add/remove` edit a single entry of the table; the TUI and web write single scalar keys, or replace a whole value the user just edited, and a client that omits the field gets exactly that."
+          "ok": "The web's HostEntry type (web/src/types.ts) has no push_credentials member, so no object it builds can name the field — the add form has no opt-in control by design: the licence is an operator trust statement written through `af hosts add --push-credentials` or a `hosts` table write, not a form toggle. The same is true of the TUI host editor."
         }
       },
       "ListAccounts": {
@@ -3293,7 +3007,7 @@
       },
       "CreateSession": {
         "title": {
-          "ok": "The web sends title_base so the daemon auto-suffixes a collision and returns the resolved title (web/src/api.ts:236-238) — the TUI's friendly behavior. See session.create.opt.title."
+          "ok": "The web sends title_base so the daemon auto-suffixes a collision and returns the resolved title (web/src/api.ts:236-238) — the browser modal has no pre-submit collision check, so it takes the resolved name back from the daemon. See session.create.opt.title."
         },
         "in_place": {
           "gap": "session.create.opt.inplace"
@@ -3382,6 +3096,9 @@
         "task.last_run_status": {
           "ok": "Scheduler-owned, never a client input: the daemon stamps it after a run. A surface setting it would be lying about history."
         },
+        "task.last_run_target": {
+          "ok": "Delivery-owned, never a client input: the daemon stamps the session title a delivery targeted with the verdict so a restarted daemon re-arms re-verification on the send's real session, not the task's possibly-retargeted config (#6590). A surface setting it would be lying about history."
+        },
         "task.last_run_id": {
           "ok": "Scheduler-owned run identity, never a client input: the daemon records which run last_run_status describes (task.RecordRunStatus) so a stale writer cannot overwrite a newer run. A surface setting it would be lying about history."
         },
@@ -3444,6 +3161,19 @@
         "repo_path": {
           "ok": "The web names a proposal by session_id and the daemon resolves its repo from that session; repo_id and repo_path address a repo for a caller with no session (the CLI's `af proposal` verbs run from a checkout), which the Docs tab never is."
         }
+      },
+      "ListProposals": {
+        "repo_id": {
+          "ok": "The web names a proposal by session_id and the daemon resolves its repo from that session; repo_id and repo_path address a repo for a caller with no session (the CLI's `af proposal` verbs run from a checkout), which the Docs tab never is."
+        },
+        "repo_path": {
+          "ok": "The web names a proposal by session_id and the daemon resolves its repo from that session; repo_id and repo_path address a repo for a caller with no session (the CLI's `af proposal` verbs run from a checkout), which the Docs tab never is."
+        }
+      },
+      "StartProposal": {
+        "docs": {
+          "ok": "The web start form takes only the slug: the daemon's empty docs IS the CLI's no-flag default (the full built-in template set), and no route serves the template enum for a picker to offer subsets — hardcoding a doc list in the client is exactly the drift the enum derivations exist to prevent."
+        }
       }
     }
   },
@@ -3469,10 +3199,6 @@
     "synonyms": {
       "af sessions create name": "title"
     },
-    "declared": {
-      "af backlog title": {
-        "ok": "add takes the one title it needs as a positional, like af sessions create <title>; edit changes only the fields you pass, so every field, the title included, is a flag."
-      }
-    }
+    "declared": {}
   }
 }

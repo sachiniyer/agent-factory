@@ -49,7 +49,8 @@ produced.
 
 An idle row also says **why** it's idle, as far as the daemon can mechanically
 tell — `usage limit`, `process exited`, `restore gave up after 6 attempts: …`,
-`no change after delivery`, `pane changed · 12m ago` — next to its branch name.
+`archive did not finish — …`, `no change after delivery`,
+`pane changed · 12m ago` — next to its branch name.
 The detail reports mechanically established facts only: process and restore
 state, prompt-delivery evidence, and when the pane's rendered bytes last changed.
 No reason ever claims the agent *finished*, *asked a question*, or is
@@ -68,6 +69,14 @@ There are two ways in, split deliberately:
 - **`o` — attach full-screen.** Hand the whole terminal to the session's tmux.
   The tmux detach key returns you to the sidebar. The agent keeps running either
   way.
+
+Each pane is a real tmux session named `af_<session>`, so `tmux attach -t
+af_<name>` works too. af pins `window-size manual` on its session and tab
+panes, so attaching with tmux shows the pane at its current size instead of
+resizing it to your terminal — the same shape it already has once any af
+viewer has attached. Use `tmux resize-window` if you want the pane at a
+different size. (Account login panes and the config agent are the exception:
+they still size to the attaching client, the way tmux does by default.)
 
 ## Accounts
 
@@ -88,14 +97,16 @@ matching the 1-9 jump keys; it was removed in #3023):
   worktree, or **VS Code** for a browser editor on that worktree (the TUI shows
   its placeholder; open the web client to use the editor).
 - **`1`–`9`** jump straight to a tab by number. **`g`** opens a prompt that jumps
-  to any tab by number or name — past the ninth, or to the one called `deploy`.
+  to any of the session's tabs by number or name — past the ninth, or to the one
+  called `deploy`.
 - **`w`** asks to delete the focused tab and names its session. Press `y` to
   confirm or `n`/`Esc` to cancel. The agent tab stays; use Delete session for it.
   Hiding a pane leaves its tab available; deletion requests runtime cleanup.
 - **`R`** opens a rename prompt for the focused tab, seeded with its current
-  name. Only tabs that display a name can be renamed — web, process, and VS
-  Code tabs. The agent tab always shows "Agent" and a Terminal tab always shows
-  "Terminal", so they refuse; `af sessions tab-rename` is the CLI equivalent.
+  name. Only tabs that display a name can be renamed — web, process, VS Code,
+  and docs tabs. The agent tab always shows "Agent" and a Terminal tab always
+  shows "Terminal", so they refuse; `af sessions tab-rename` is the CLI
+  equivalent.
 - **`<`** / **`>`** move the focused tab one slot left or right — the same
   reorder the web tab bar performs by dragging. The agent tab is pinned to the
   first slot, so nothing moves past it in either direction. Like `w`/`R`,
@@ -121,7 +132,8 @@ For a named long-running command or a web preview with a URL/port, use
   binding remains accepted and opens the creation form with the backend field focused;
   it does not force a remote backend.
 - **`a`** archives the selected live session as the default done action, behind
-  a confirmation — on an archived, Lost, or Dead row it does nothing. **`r`**
+  a confirmation — on an archived, Lost, or Dead row it answers with a notice
+  pointing at `r` rather than archiving. **`r`**
   restores an archived, Lost, or Dead session. **`D`** permanently kills a
   session, removing only the worktrees and branches af owns — user-owned
   resources stay; uncommitted or unmerged work in af-owned resources may be lost.
@@ -137,7 +149,7 @@ For a named long-running command or a web preview with a URL/port, use
   active preview as another pane.
 - **`Left`** / **`Right`** move focus between open workspace panes when a pane
   has focus.
-- **`ctrl+u`** / **`ctrl+d`** preview-scroll the current tab. In a full-screen attach the child program owns input and scrolling; these only work in AF's navigation mode.
+- **`ctrl+u`** / **`ctrl+d`** scroll the selected tab's pane. In a full-screen attach the child program owns input and scrolling; these only work in AF's navigation mode.
 - **`ctrl+p`** switches the active project without restarting the TUI. It works
   from navigation only — while you're attached to a pane, `ctrl+p` is forwarded
   to the running program, so detach (`ctrl+]`) first.

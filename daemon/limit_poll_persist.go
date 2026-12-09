@@ -13,6 +13,7 @@ func (m *Manager) persistPollChangeWithIdleEvidence(
 	instance *session.Instance,
 	before session.Liveness,
 	beforeReset time.Time,
+	beforeEvidence string,
 	projectionChanged bool,
 	settlementCheckpoint bool,
 ) {
@@ -25,10 +26,35 @@ func (m *Manager) persistPollChangeWithIdleEvidence(
 		}
 		return
 	}
-	data := instance.ToInstanceData()
-	livenessChanged := data.Liveness != before
-	resetChanged := !data.LimitResetAt.Equal(beforeReset)
-	durableChanged := livenessChanged || resetChanged || settlementCheckpoint || conversationNeedsWrite(instance)
+	// The change gate reads the fields it diffs through their accessors rather
+	// than a whole ToInstanceData: the snapshot is the largest single allocator
+	// in the #6845 profile, and on an unchanged tick nothing here is used beyond
+	// these comparisons. The accessors carry the same liveness gating the
+	// projection applies (LimitResetAt/LimitResetEvidence report their stored
+	// values only while LiveLimitReached), so the verdicts are identical; the
+	// full projection is still re-read under the lock below whenever something
+	// actually changed — that build is both the write and the publish payload.
+	livenessChanged := instance.GetLiveness() != before
+	resetAt, _ := instance.LimitResetAt()
+	resetChanged := !resetAt.Equal(beforeReset)
+	// Evidence is durable too (#6765 post-merge): a send-path park stores a
+	// reset with NO phrase, so the first poll that adopts the banner's phrase
+	// changes nothing else — and dropping it would leave a restart re-parsing
+	// the same banner against a later clock.
+	evidenceChanged := instance.LimitResetEvidence() != beforeEvidence
+	// A wall observation can change — a first sighting, a fresh wall event
+	// after recovery, a tightened reset claim — while every axis above stays
+	// put. The instance flags it like an unpersisted conversation, or the
+	// stored record would carry a fact the reconcile no longer decides
+	// against (#6802 review). Re-seeing an UNCHANGED wall flags nothing and
+	// writes nothing — see recordAccountLimitObservationLocked.
+	obsChanged := instance.AccountLimitObservationsUnpersisted()
+	// The durable wall record can mutate under an unchanged liveness: a new
+	// emission re-parking the row rewrites its anchor and drops the send
+	// tombstone — a fact no axis above sees, and one a restart must not lose
+	// or the scheduler settles a wall it never answered (#6972, Codex).
+	wallChanged := instance.LimitWallUnpersisted()
+	durableChanged := livenessChanged || resetChanged || evidenceChanged || settlementCheckpoint || conversationNeedsWrite(instance) || obsChanged || wallChanged
 	publishChanged := durableChanged || projectionChanged
 	if !publishChanged {
 		return
@@ -46,7 +72,7 @@ func (m *Manager) persistPollChangeWithIdleEvidence(
 	// re-check and the write, and this older snapshot would then overwrite it.
 	rowLock := m.rowWriteLockForRepo(repoID)
 	rowLock.Lock()
-	data = instance.ToInstanceData()
+	data := instance.ToInstanceData()
 	// The lock-free gate above can pass an OpNone a client op raises before the
 	// re-read lands. A handoff is the concrete case: between the gate and this
 	// lock it runs BeginHandoff (OpReplacing) and RecordHandoffSwap (rewriting
@@ -75,6 +101,10 @@ func (m *Manager) persistPollChangeWithIdleEvidence(
 		err = persistInstanceData(repoID, data)
 		rowLock.Unlock()
 		noteConversationWritten(instance, data, err)
+		if err == nil {
+			instance.MarkAccountLimitObservationsPersisted(data.AccountLimitObservations)
+			instance.MarkLimitWallPersisted(data.LastLimitWall)
+		}
 	} else {
 		rowLock.Unlock()
 	}

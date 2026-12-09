@@ -182,7 +182,10 @@ var sensitiveJSONKeys = map[string]bool{
 	//   - agent_config_skipped entries quote the declared file's path under the
 	//     operator's agent home in their reasons (#6337); the typed path marks
 	//     each entry, so the list drops wholesale here.
-	"alternate_path": true, "archive_warning": true, "agent_config_skipped": true,
+	//   - setup_hook_failed quotes the retained hook log's path under the
+	//     operator's AF home and can carry an output tail (#6667); the typed
+	//     path marks it, so the field drops wholesale here.
+	"alternate_path": true, "archive_warning": true, "agent_config_skipped": true, "setup_hook_failed": true,
 	"name": true, "account": true, "account_scope": true, "program": true, "runtime_program": true, "error": true,
 	// The usage-limit swap's account labels (#3127), mirrored here for the reason
 	// every entry above is: a record the typed decode REJECTS must never be less
@@ -254,10 +257,97 @@ var sensitiveJSONKeys = map[string]bool{
 	// free-text prompt/goal verbatim, the same sensitivity class as prompt. A
 	// record that fails the typed decode must still drop it (#2419).
 	"pending_handoff_mission": true,
+	// off_box_swap_in_flight is the durable swap record (#7793), dropped
+	// WHOLESALE like pending_account_swap above: on a shape this path could not
+	// parse its per-field layout is not worth relying on, and the record now
+	// also carries notice — the same takeover-brief free text as
+	// pending_handoff_mission, which no other key here reaches inside it. The
+	// marker keeps "a swap was in flight" for triage.
+	"off_box_swap_in_flight": true,
+	// evidence and limit_reset_evidence are the reset clause a stored wall
+	// parsed from — provider free text that can embed the rendered timezone
+	// name, the operator's locale. The typed path marks both
+	// (AccountLimitObservations[].Evidence mirrors LimitResetEvidence), so the
+	// fallback masks both keys wherever a rejected record carries them: the
+	// per-observation spelling inside account_limit_observations and the
+	// live-claim spelling beside it (#6959).
+	"evidence": true, "limit_reset_evidence": true,
+	// limit_banner_prefix and banner_prefix are pane content captured above a
+	// usage-limit banner — the anchor the stale-read decision compares (#6959).
+	// last_limit_wall drops the shadow claim wholesale: on a record this path
+	// could not parse its per-field layout is not worth relying on, and the
+	// marker still tells triage a wall claim was recorded.
+	"limit_banner_prefix": true, "banner_prefix": true, "last_limit_wall": true,
 	// attention mirrors the typed path, which blanks Attention.Reason: the agent
 	// writes it as free text about the user's work. The whole object goes here
 	// because a record the typed decode rejected may hold the reason elsewhere.
 	"attention": true,
+	// dialog_hold_flagged mirrors the typed path: the key of a held pane is a
+	// host-authored digest of pane content (#7635), blanked wherever it sits.
+	"dialog_hold_flagged": true,
+	// The #5571 off-box workstream, #5189 prune intent, #5105 missing worktree,
+	// and #5459 push mode all added typed-path redactions in redactInstanceData
+	// and redactTabData without mirroring them here. A record the typed decode
+	// REJECTS must never be less private than one it accepts, so each field the
+	// typed path redacts gets the fallback's treatment too: wholesale object
+	// drops where the typed path nils the struct, whole-value blanking for
+	// scalars — the same two conventions every entry above follows.
+	//
+	// placement, archived_workspace, and prune_intent are dropped WHOLESALE,
+	// matching how runtime_cleanup, remote_meta, and attention are handled
+	// above: the typed path nils each struct (d.Placement = nil,
+	// d.ArchivedWorkspace = nil, and every sensitive field inside PruneIntent is
+	// redacted), and on a shape this path could not parse the per-field layout
+	// is not worth relying on. The marker replaces the VALUE and leaves the KEY,
+	// so "this row had a placement / an archived workspace / a prune intent"
+	// survives for triage while the locators and nonces inside do not.
+	"placement": true, "archived_workspace": true, "prune_intent": true,
+	// host is the listed host a session was placed on (#5571 W6.3). The operator
+	// names it, and the name can carry an internal hostname, so it never reaches
+	// a shared bundle verbatim. The typed path digests it to a stable
+	// [host:<8 hex>] placeholder; this path cannot digest (it has no record to
+	// key on), so it blanks the value wholesale.
+	"host": true,
+	// callback_unavailable is the reason a session has no af callback (#5571
+	// W3.1) — mint refusals and revalidation failures can embed the operator's
+	// configured callback endpoint or sandbox host detail, the same class of
+	// user-chosen text as Account. The typed path replaces it with the marker.
+	"callback_unavailable": true,
+	// archive_nonce is the occupant nonce stamped into the archived worktree's
+	// registration leaf (#5189). It is an unguessable occupancy proof, so a
+	// shared bundle does not carry it. The typed path replaces it with the
+	// marker; this path does the same.
+	"archive_nonce": true,
+	// tombstone_path, leaf_name, leaf_nonce, and nonce are the prune intent's
+	// durable locators and occupancy proofs (#5189). prune_intent is dropped
+	// wholesale above, but these keys are mirrored individually too — a legacy
+	// or hand-edited record may carry them at a different level, and the map
+	// is deliberately broad and fail-safe. The typed path collapses
+	// tombstone_path via collapsePathField and replaces the nonces and leaf
+	// name with the marker; this path blanks each value.
+	"tombstone_path": true, "leaf_name": true, "leaf_nonce": true, "nonce": true,
+	// missing_reason is the operator-facing explanation behind
+	// worktree.Missing (#5102) — it embeds the worktree path, a user-meaningful
+	// repo location, in an af-authored sentence. The typed path rebuilds it
+	// from af's own forms or collapses it whole; this path blanks it.
+	"missing_reason": true,
+	// push_mode is a retired docs tab wire key (proposal push, #7442) that
+	// legacy or hand-edited records may still carry. A value af did not write
+	// cannot carry user text into a shared report, so this path blanks it
+	// wholesale — on a shape it could not parse it cannot distinguish the two
+	// enum words from a hand-edited string.
+	"push_mode": true,
+	// runtime_server_socket is the tmux server socket path redactInstanceData
+	// collapses via collapsePathField (#7469): it sits under TMUX_TMPDIR and
+	// can carry a username and a lane scratch dir — user-chosen text the
+	// residual text scrub cannot reach on an arbitrary /tmp path (the scrub
+	// matches only registered roots and $HOME, not /tmp or TMPDIR text). It
+	// takes Path's trade: the pid/StartID pair and tmux's machine-minted
+	// session id beside it are structural keys absent from this map, so they
+	// survive here exactly as they survive verbatim on the typed path; only
+	// the socket scalar is blanked, the same whole-value treatment path and
+	// path_bytes give the other collapsePathField-collapsed scalars.
+	"runtime_server_socket": true,
 }
 
 // redactUnknownJSON recursively rebuilds a decoded JSON value, blanking any

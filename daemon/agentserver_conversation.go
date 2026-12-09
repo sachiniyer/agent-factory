@@ -3,6 +3,7 @@ package daemon
 import (
 	"time"
 
+	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
@@ -32,8 +33,28 @@ func (hs *headlessServer) captureCodexConversation(snap session.ConversationCapt
 		return
 	}
 	go func() {
-		conv, err := session.CaptureAgentConversation(token.Agent(), snap, agentServerCaptureTimeout)
-		if err != nil || !conv.HasID() {
+		// The same chokepoint as the daemon's loop: settle the evidence first
+		// (re-verifying a kept identity, #7123), and say so when there is
+		// none rather than waiting out the window in silence (#7124 review
+		// F5) — a server restarted over a surviving tmux session rebuilds its
+		// instance with no launch record at all.
+		if err := hs.inst.CheckConversationCaptureEvidence(); err != nil {
+			// Its own wording, not the loop's: this capture runs once and never
+			// retries, and the set-conversation repair the loop names is refused
+			// for a row that runs off its host, while this server serves no such
+			// route (#7131).
+			log.WarningLog.Printf("agent-server: conversation capture for %q recorded nothing, so restoring this session starts a fresh conversation: %v",
+				hs.inst.Title, err)
+			return
+		}
+		// Adoption is attributed to the launched runtime's own open files,
+		// not merely to a new rollout naming the right directory (#6847).
+		conv, err := session.CaptureAgentConversation(token.Agent(), hs.inst.BindConversationCaptureRuntime(snap), agentServerCaptureTimeout)
+		if err != nil {
+			log.WarningLog.Printf("agent-server: conversation capture for %q failed: %v", hs.inst.Title, err)
+			return
+		}
+		if !conv.HasID() {
 			return
 		}
 		hs.inst.SetAgentConversationForRuntime(token, conv)

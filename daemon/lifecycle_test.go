@@ -147,6 +147,16 @@ func TestRunDaemonUpgradeProbationEndToEnd(t *testing.T) {
 	}
 }
 
+// tcpDisabledConfig is DefaultConfig with the TCP listener off. A test that runs
+// a daemon without exercising the network listener must never bind the shipped
+// 127.0.0.1:8443 default on a shared runner: a held port flakes the bind, and a
+// free one squats the real daemon's address for the test's lifetime (#6625).
+func tcpDisabledConfig() *config.Config {
+	cfg := config.DefaultConfig()
+	cfg.ListenAddr = ""
+	return cfg
+}
+
 func waitForDaemonPhase(t *testing.T, want DaemonPhase) PingResponse {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -268,6 +278,7 @@ var controlMethodPolicies = map[string]probationPolicy{
 	"SendPrompt":           blockedDuringProbation,
 	"SetAttention":         blockedDuringProbation,
 	"SetConfigValue":       blockedDuringProbation,
+	"SetConversation":      blockedDuringProbation,
 	"UnsetConfigValue":     blockedDuringProbation,
 	"SpawnConfigAgent":     blockedDuringProbation,
 	"RebindProject":        blockedDuringProbation,
@@ -309,8 +320,17 @@ var controlMethodPolicies = map[string]probationPolicy{
 	// section that cannot read reports "af could not look", which is a worse
 	// answer than the true one.
 	"QuotaReport": allowedDuringProbation,
-	"TriggerTask": blockedDuringProbation,
-	"UpdateTask":  blockedDuringProbation,
+	// HandoffStatus is a read of the rails file plus resolved config (#6776
+	// slice 5): no manager mutation, nothing an upgrade window is protecting —
+	// same class as QuotaReport, whose vocabulary its halt state feeds. A
+	// status that refuses during probation would read as "af could not look",
+	// which is the worse answer.
+	"HandoffStatus": allowedDuringProbation,
+	// HandoffReset clears durable rail records — a mutation of the candidate
+	// under validation like every other write. A refusal costs a retry.
+	"HandoffReset": blockedDuringProbation,
+	"TriggerTask":  blockedDuringProbation,
+	"UpdateTask":   blockedDuringProbation,
 	// ApplyConfig was allowed during probation on the reasoning that a blocked
 	// SetConfigValue kept the file from changing, so an apply could only re-read
 	// unchanged bytes. #3231 disproved the premise: pre-#3231 CLIs and hand-edits
@@ -360,23 +380,6 @@ var controlMethodPolicies = map[string]probationPolicy{
 	"WriteProposalDoc":    blockedDuringProbation,
 	"PullProposalChanges": blockedDuringProbation,
 	"CheckpointProposal":  blockedDuringProbation,
-	"SetProposalPushMode": blockedDuringProbation,
-	"HoldProposalPush":    blockedDuringProbation,
-	"SendProposalChanges": blockedDuringProbation,
-	// Backlog reads answer during probation; every write waits like the other
-	// mutations.
-	"GetBacklog":           allowedDuringProbation,
-	"GetBudget":            allowedDuringProbation,
-	"AddBacklogItems":      blockedDuringProbation,
-	"UpdateBacklogItem":    blockedDuringProbation,
-	"MoveBacklogItem":      blockedDuringProbation,
-	"SetBacklogItemStatus": blockedDuringProbation,
-	"DeleteBacklogItem":    blockedDuringProbation,
-	"PostBacklogMessage":   blockedDuringProbation,
-	"SetBacklogSettings":   blockedDuringProbation,
-	"SetBudget":            blockedDuringProbation,
-	"StartBacklogItem":     blockedDuringProbation,
-	"RunBacklog":           blockedDuringProbation,
 }
 
 func TestControlServerProbationAdmissionLedger(t *testing.T) {

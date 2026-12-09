@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"fmt"
+
+	"github.com/sachiniyer/agent-factory/session"
 )
 
 type resumeFromLimitOutcome uint8
@@ -9,6 +11,12 @@ type resumeFromLimitOutcome uint8
 const (
 	resumeNotPerformed resumeFromLimitOutcome = iota
 	resumePerformed
+	// resumeTransferred is a committed-but-not-a-resume outcome: a pending
+	// handoff mission was queued into the stored Prompt for the scheduled
+	// limit retry — no prompt was delivered and no agent restarted. It is a
+	// success (OK with a queue note), not the refusal that not-performed
+	// reports (#6928 review MED).
+	resumeTransferred
 )
 
 // The TUI and web reach this handler through apiclient/HTTP. The CLI reaches the
@@ -22,15 +30,32 @@ func (s *controlServer) ResumeFromLimit(req ResumeFromLimitRequest, resp *Resume
 	if err := validateRPCRepoID(req.RepoID); err != nil {
 		return err
 	}
-	outcome, err := s.manager.resumeFromLimitOutcome(req)
-	resp.OK = outcome == resumePerformed
+	outcome, conversation, err := s.manager.resumeFromLimitOutcomeConversation(req)
+	resp.OK = outcome == resumePerformed || outcome == resumeTransferred
+	resp.Conversation = conversation
 	if !resp.MutationOutcome.record(err) {
 		return err
 	}
-	if !resp.OK {
+	switch {
+	case outcome == resumeTransferred:
+		resp.Reason = s.manager.resumeTransferredNote()
+	case !resp.OK:
 		resp.Reason = "the session changed or another operation owns its retry"
 	}
 	return nil
+}
+
+// resumeTransferredNote phrases the queued-transfer outcome for the live
+// config. The mission goes out on the NEXT limit resume — which is automatic
+// only when limit_auto_resume is on, and that defaults OFF, so the note must
+// otherwise say how to send it (#6928 review MED). Kept beside the outcome
+// so the RPC, the TUI notice, the CLI's note field and the web toast all
+// quote one string.
+func (m *Manager) resumeTransferredNote() string {
+	if cfg := m.Config(); cfg != nil && cfg.LimitAutoResume {
+		return "the pending mission was queued for the scheduled limit retry — it sends when the agent resumes"
+	}
+	return "the pending mission was queued — resume the session (the c key, or 'af sessions retry-limit') to send it; automatic retry is off"
 }
 
 // testHookResumeAfterFirstLock fires in resumeFromLimitOutcome immediately after
@@ -40,7 +65,16 @@ func (s *controlServer) ResumeFromLimit(req ResumeFromLimitRequest, resp *Resume
 // inverted order deadlocked on.
 var testHookResumeAfterFirstLock = func() {}
 
+// resumeFromLimitOutcome is the outcome-only view every existing caller and
+// test holds: callers that need the retry's conversation outcome (#6768) — the
+// control handler and the handoff wrapper — call
+// resumeFromLimitOutcomeConversation instead.
 func (m *Manager) resumeFromLimitOutcome(req ResumeFromLimitRequest) (resumeFromLimitOutcome, error) {
+	outcome, _, err := m.resumeFromLimitOutcomeConversation(req)
+	return outcome, err
+}
+
+func (m *Manager) resumeFromLimitOutcomeConversation(req ResumeFromLimitRequest) (resumeFromLimitOutcome, session.HandoffConversation, error) {
 	// resolveActionSession, not findSession: id-first with a {title, repoID}
 	// fallback, the same resolver kill/archive/restore and the tab verbs use. This
 	// verb re-delivers a prompt INTO a pane, so resolving it by title alone would
@@ -51,10 +85,10 @@ func (m *Manager) resumeFromLimitOutcome(req ResumeFromLimitRequest) (resumeFrom
 	// id-keyed request may leave empty.
 	instance, repoID, title, _, _, err := m.resolveActionSession(req.ID, req.Title, req.RepoID)
 	if err != nil {
-		return resumeNotPerformed, err
+		return resumeNotPerformed, session.HandoffConversation{}, err
 	}
 	if instance == nil {
-		return resumeNotPerformed, fmt.Errorf("session %q not found", title)
+		return resumeNotPerformed, session.HandoffConversation{}, fmt.Errorf("session %q not found", title)
 	}
 	// ResumeFromLimit is also the explicit recovery door for an ambiguous
 	// agent-only handoff. The TUI c action, web Retry handoff button, and CLI
@@ -62,13 +96,22 @@ func (m *Manager) resumeFromLimitOutcome(req ResumeFromLimitRequest) (resumeFrom
 	// uses ResumePendingHandoffs and still requires PromptNotDelivered.
 	if mission := instance.PendingHandoffMission(); mission != "" && instance.CanRetryPendingHandoffMissionDelivery() {
 		key := daemonInstanceKey(repoID, instance.Title)
-		performed, retryErr := m.retryPendingHandoff(pendingHandoffEntry{
+		handoffOutcome, retryErr := m.retryPendingHandoff(pendingHandoffEntry{
 			repoID: repoID, key: key, instance: instance,
 		}, mission, true)
-		if performed {
-			return resumePerformed, retryErr
+		switch handoffOutcome {
+		case handoffRetryPerformed:
+			// A pending agent-handoff mission only exists where the handoff
+			// replaced the program — the incoming agent's conversation is a
+			// fresh one, resent mission or not (#6768).
+			return resumePerformed, session.HandoffConversation{CarryFailure: crossAgentConversationReason}, retryErr
+		case handoffRetryTransferred:
+			// The mission moved into the stored Prompt for the scheduled
+			// limit retry — committed, but nothing was sent or restarted.
+			return resumeTransferred, session.HandoffConversation{}, retryErr
+		default:
+			return resumeNotPerformed, session.HandoffConversation{}, retryErr
 		}
-		return resumeNotPerformed, retryErr
 	}
 	// A committed account swap whose post-commit respawn went blind
 	// (ErrAccountSwapAgentTeardownBlind) is recoverable through the alreadySet
@@ -82,14 +125,14 @@ func (m *Manager) resumeFromLimitOutcome(req ResumeFromLimitRequest) (resumeFrom
 	// committed-swap bypass lives here at the explicit RPC rather than inside
 	// the shared predicate.
 	if committedAccountSwap(instance) == nil && !accountSwapResumeEligible(instance) {
-		return resumeNotPerformed, fmt.Errorf("session %q is not blocked on a usage limit", title)
+		return resumeNotPerformed, session.HandoffConversation{}, fmt.Errorf("session %q is not blocked on a usage limit", title)
 	}
 
 	key := daemonInstanceKey(repoID, instance.Title)
 	m.mu.Lock()
 	if _, killing := m.killsInFlight[key]; killing {
 		m.mu.Unlock()
-		return resumeNotPerformed, nil
+		return resumeNotPerformed, session.HandoffConversation{}, nil
 	}
 	m.mu.Unlock()
 
@@ -106,22 +149,25 @@ func (m *Manager) resumeFromLimitOutcome(req ResumeFromLimitRequest) (resumeFrom
 
 	opLock := m.opLockFor(key)
 	if !opLock.TryLock() {
-		return resumeNotPerformed, nil
+		return resumeNotPerformed, session.HandoffConversation{}, nil
 	}
 	defer opLock.Unlock()
-	worktreeAdmission, err := m.lockLocalWorktreeAdmissionWithin(repoID, title, "resume", instance)
-	if err != nil {
-		return resumeNotPerformed, err
-	}
-	defer unlockWorktreeAdmission(worktreeAdmission)
+	// No worktree admission here. The shared body takes it only around the
+	// respawn — the one span that can rebuild a missing local worktree —
+	// because every other phase persists through the repository start lock,
+	// which sits LEFT of admission in the documented order (startLockForRepo).
+	// Holding it across the whole request inverted that order against
+	// CreateSession's start -> admission sequence (#6197 class, #6880), and on
+	// this arm an admission timeout inside the body is still an untouched
+	// refusal: nothing below can commit before the respawn runs.
 
 	m.mu.Lock()
 	current := m.instances[key]
 	_, killing := m.killsInFlight[key]
 	m.mu.Unlock()
 	if killing || current != instance || instance.IsTearingDown() {
-		return resumeNotPerformed, nil
+		return resumeNotPerformed, session.HandoffConversation{}, nil
 	}
 
-	return m.resumeFromLimitLockedOutcome(repoID, key, instance, title, committedAccountSwap(instance), true)
+	return m.resumeFromLimitLockedOutcome(repoID, key, instance, title, committedAccountSwap(instance), true, false)
 }

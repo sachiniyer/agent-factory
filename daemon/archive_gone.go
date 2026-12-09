@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/sachiniyer/agent-factory/agentproto"
 	"github.com/sachiniyer/agent-factory/session"
@@ -11,8 +13,8 @@ import (
 )
 
 // archiveSessionSourceAbsent routes an archive whose relocation claim found the
-// tracked worktree conclusively absent with no recovery record (#5102). Two
-// histories produce that, and they must not be confused:
+// tracked worktree conclusively absent with no recovery record (#5102). Three
+// histories can produce that, and they must not be confused:
 //
 //   - The worktree was deleted outside af. There is nothing to move; the row is
 //     archived as missing and restore rebuilds from the kept branch. (A user's
@@ -21,13 +23,40 @@ import (
 //   - An earlier archive's move landed at dest, and the daemon died before it
 //     recorded the new path. The bytes are all at dest. Archiving that as
 //     "missing" would commit a row pointing at nothing and orphan them.
+//   - A cross-device archive move was cut off between its quarantine rename and
+//     its publish rename. The bytes are all stranded at a record-free
+//     `.af-source-<32hex>` sibling of the source (with a staged copy beside the
+//     destination), the destination is absent, and no relocation record names
+//     either. Archiving that as "missing" would commit the row Archived with the
+//     worktree-missing stamp and let a later restore rebuild from the branch,
+//     silently discarding the uncommitted work stranded under the unguessable
+//     private name. af's own residue (`.af-source-`/`.af-copy-` plus 32 hex) is
+//     detected before the deletion route so the retry refuses and points at it
+//     instead.
 //
-// dest is deterministic for a title, so its state separates the two. Absent:
-// a deletion. Occupied and proven by git to be this session's own worktree:
-// the landed move, adopted in place. Occupied by anything else, or
-// unanswerable: refuse, because af cannot tell which history it is looking at
-// and both wrong answers lose track of someone's bytes. Every refusal here is
-// before teardown, so it cancels the fence and leaves the session as it was.
+// dest is deterministic for a title, so its state separates the first two. Absent
+// with no af residue: a deletion. Occupied and proven by git to be this
+// session's own worktree: the landed move, adopted in place. Occupied by
+// anything else, or unanswerable: refuse, because af cannot tell which history
+// it is looking at and both wrong answers lose track of someone's bytes. Every
+// refusal here is before teardown, so it cancels the fence and leaves the
+// session as it was.
+//
+// The landed-move route carries one more obligation (#7816): a cross-device
+// archive publishes dest BEFORE persisting the new path and its ArchiveReport,
+// and when skipUnreadable omitted files it also retains the COMPLETE original
+// as a `.af-source-<32hex>` sibling of the source — a tree only that unwritten
+// report references. A daemon death in that window lands here too: dest is
+// occupied and provable and the source is absent, exactly like a complete
+// landed move, but the retained original still survives beside the source with
+// nothing naming it. Committing an empty report would orphan the only complete
+// copy and let a later restore from dest silently lack the skipped files, so
+// the dest-present branch first establishes whether such a quarantine survives
+// — by the same binding the dest-absent branch uses, anchored at dest and at
+// the recorded source so it answers wherever the registration backpointer was
+// left pointing — and adopts as "nothing retained" only on proven absence. A
+// tree the session's loaded report already retains is the exception that
+// proves the rule: it is durably owned, so adoption carries it forward.
 func (m *Manager) archiveSessionSourceAbsent(repoID, title string, instance *session.Instance, dest string) (string, session.InstanceData, error) {
 	refuse := func(err error) (string, session.InstanceData, error) {
 		_ = instance.Transition(session.CancelArchive())
@@ -64,6 +93,109 @@ func (m *Manager) archiveSessionSourceAbsent(repoID, title string, instance *ses
 				"cannot archive session %q: its worktree was moved outside af to %s (git has its branch checked out there) — move it back to %s with 'git worktree move' and retry, or remove it with 'git worktree remove' and retry to archive it as deleted",
 				title, moved, source))
 		}
+		// Before classifying the absent source as a deletion outside af, reject
+		// the record-free footprint of a cross-device archive move cut off
+		// between its quarantine rename and its publish rename. The source is
+		// gone (renamed to a `.af-source-<32hex>` sibling) and the destination is
+		// absent (the publish rename never ran), but the COMPLETE worktree —
+		// including any uncommitted changes — is stranded at that hidden
+		// sibling and a staged copy sits at a `.af-copy-<32hex>` sibling of the
+		// destination. No relocation record names either (the recovery record is
+		// materialized only after the publish), so a bare ENOENT here lets the
+		// retry commit the row Archived with the worktree-missing "deleted
+		// outside af" stamp and lets a later restore rebuild from the branch,
+		// silently discarding the stranded work behind an unguessable name no
+		// record, log, or sweep references. Detect the residue and refuse,
+		// pointing at it, so it is not archived over.
+		residue, resErr := sessiongit.ListAFRelocationResidue(filepath.Dir(source), filepath.Dir(dest))
+		if resErr != nil {
+			return refuse(fmt.Errorf(
+				"cannot archive session %q: its worktree path %s is gone and af could not scan for relocation residue beside it, so it cannot tell a deletion outside af from its own interrupted cross-device move: %w",
+				title, source, resErr))
+		}
+		// The source parent and the archive root are shared by every
+		// session, so residue blocks this archive only when it is proven to
+		// be THIS session's worktree. Another session's interrupted move,
+		// or a tree another session's archive retained on purpose, is
+		// foreign and must not block this archive — and the refusal must
+		// never tell the operator to move another session's tree into this
+		// session's path. Verify each candidate's git binding against this
+		// session's recorded source; a candidate whose binding cannot be
+		// read still refuses (fail-closed), but the message names it as
+		// unverified rather than this session's stranded work.
+		//
+		// The proven-ours residue is split by purpose: `.af-source-*` is the
+		// renamed source — the COMPLETE worktree, including any uncommitted
+		// changes — so recovery is directed from it. `.af-copy-*` is the
+		// staged copy beside the destination, which under skipUnreadable may
+		// intentionally omit unreadable paths; it must never be described as
+		// the complete worktree, and the operator is never told to move it
+		// back as the worktree (doing so and then removing the source
+		// quarantine as redundant would silently discard the skipped files).
+		var oursSource, oursCopy, unverified []string
+		var unprovenComponents, danglingComponents []string
+		seenUnproven, seenDangling := map[string]bool{}, map[string]bool{}
+		for _, candidate := range residue {
+			binding, bErr := sessiongit.BindAFRelocationResidue(candidate, source, instance.GetRepoPath())
+			if bErr != nil || binding == sessiongit.ResidueUnknown {
+				unverified = append(unverified, candidate)
+				if sessiongit.ResidueBindingUnproven(bErr) {
+					component := sessiongit.ResidueUnprovenComponent(bErr)
+					if component == "" {
+						component = candidate
+					}
+					if sessiongit.ResidueBindingDangling(bErr) {
+						if !seenDangling[component] {
+							seenDangling[component] = true
+							danglingComponents = append(danglingComponents, component)
+						}
+					} else if !seenUnproven[component] {
+						seenUnproven[component] = true
+						unprovenComponents = append(unprovenComponents, component)
+					}
+				}
+				continue
+			}
+			if binding == sessiongit.ResidueOurs {
+				if strings.HasPrefix(filepath.Base(candidate), ".af-source-") {
+					oursSource = append(oursSource, candidate)
+				} else {
+					oursCopy = append(oursCopy, candidate)
+				}
+			}
+		}
+		if len(oursSource) > 0 || len(oursCopy) > 0 || len(unverified) > 0 {
+			named := append(append(append([]string{}, oursSource...), oursCopy...), unverified...)
+			m.warn().Printf("archive of session %q refused: its worktree path %s is gone but af relocation residue is present at %s — a cross-device archive move appears to have been cut off between its quarantine and publish renames; the complete worktree may be stranded there and was not archived as deleted",
+				title, source, strings.Join(named, ", "))
+			if len(oursSource) > 0 || len(oursCopy) > 0 {
+				// Direct recovery only from the `.af-source-*` quarantine
+				// (the complete original); describe the `.af-copy-*` staging
+				// copy as possibly incomplete and never as the worktree to
+				// move back.
+				var recovery strings.Builder
+				if len(oursSource) > 0 {
+					fmt.Fprintf(&recovery,
+						"the complete worktree (including any uncommitted changes) is stranded at the .af-source-* quarantine %s — inspect it and move it back to %s with 'mv' (or remove the residue once you have verified the work is saved)",
+						strings.Join(oursSource, ", "), source)
+				} else {
+					fmt.Fprintf(&recovery,
+						"a staged copy proven to be this session's is present at %s but its .af-source-* quarantine is absent, and the copy may be incomplete if the interrupted archive skipped unreadable files — inspect %s and do not move it into %s unless you have verified it is complete",
+						strings.Join(oursCopy, ", "), strings.Join(oursCopy, ", "), source)
+				}
+				if len(oursSource) > 0 && len(oursCopy) > 0 {
+					fmt.Fprintf(&recovery,
+						"; a staged copy is also present at the .af-copy-* sibling %s beside the destination and may be incomplete if the interrupted archive skipped unreadable files, so do not move it into %s as the worktree — recover from the .af-source-* quarantine instead",
+						strings.Join(oursCopy, ", "), source)
+				}
+				return refuse(fmt.Errorf(
+					"cannot archive session %q: its worktree path %s is gone, but af relocation residue proven to be this session's worktree is present at %s — a cross-device archive move was cut off between its quarantine and publish renames and %s before retrying the archive: %w",
+					title, source, strings.Join(named, ", "), recovery.String(), sessiongit.ErrRelocateStateUnknown))
+			}
+			return refuse(fmt.Errorf(
+				"cannot archive session %q: its worktree path %s is gone, but af relocation residue is present at %s and af could not verify whether it is this session's worktree — it may belong to another session, or its git binding could not be read%s; inspect %s, then move it out of %s to somewhere safe (or remove it once you have confirmed it holds nothing you need) and retry the archive; do not move it into %s unless you have proven it is this session's work (see #7819): %w",
+				title, source, strings.Join(unverified, ", "), residueUnprovenClause(unprovenComponents, danglingComponents), strings.Join(unverified, ", "), filepath.Dir(unverified[0]), source, sessiongit.ErrRelocateStateUnknown))
+		}
 		// The deletion route promises restore can rebuild from the kept branch,
 		// which holds only if the branch is still there: a user who deleted the
 		// worktree may have deleted the branch with it. That row is still worth
@@ -95,6 +227,144 @@ func (m *Manager) archiveSessionSourceAbsent(repoID, title string, instance *ses
 	}
 	if owner != "" {
 		return refuse(fmt.Errorf("cannot archive session %q: its worktree path %s is gone, and destination %s already exists and belongs to session %q", title, source, dest, owner))
+	}
+	// Before adopting dest, establish whether a quarantine of THIS session's
+	// source survives beside the source (#7816). A cross-device archive
+	// publishes dest and repairs its registration BEFORE the new path and
+	// ArchiveReport are persisted; a daemon death in that window lands the
+	// retry here, where dest looks like an ordinary landed move. When
+	// skipUnreadable omitted files, though, the COMPLETE original was retained
+	// as a `.af-source-<32hex>` sibling of the source — referenced only by the
+	// report the crash never wrote. Adopting dest with an empty report would
+	// leave that only complete tree untracked, and a later restore from dest
+	// would silently lack the skipped files. The scan runs on the source
+	// parent only: that is the one place a quarantine of this source can sit.
+	//
+	// Only `.af-source-*` candidates answer the question. The `.af-copy-*`
+	// staging copy is never the retained original — it is what dest's own
+	// publication consumed — so it is not even bound.
+	//
+	// Attribution shares the dest-absent branch's mechanism, anchored at BOTH
+	// places the quarantine's registration backpointer can name (#7816 R2):
+	// dest, after `git worktree repair` re-aimed it at the published copy —
+	// the crash this branch exists for — and the recorded source, where it
+	// still points when the daemon died between publish and repair. The leaf
+	// backpoints at exactly one of them, so the anchor that answers Ours also
+	// names the crash window, and each gets its own refusal (#7816 N4): a
+	// dest-bound quarantine means the published copy is already registered,
+	// while a source-bound one means git still registers the vacated source —
+	// dest is unproven then, and the recovery step that makes a retry adopt
+	// is the repair, not any remedy aimed at dest. Ours against NEITHER
+	// anchor, with both bindings answered, is foreign — another session's
+	// quarantine is never claimed. A candidate that cannot be bound is NOT
+	// absence: the read that would classify it failed, so the adoption
+	// refuses — it may be this session's retained tree that af cannot see —
+	// but without claiming it is this session's work, exactly like the
+	// dest-absent branch's unverified arm.
+	//
+	// One quarantine never blocks: a tree this session's loaded ArchiveReport
+	// already retains — the same recorded path and the same on-disk identity
+	// its durable entry pinned (#7816 R1). The adopted commit carries that
+	// same report forward untouched, so the tree neither blocks the adoption
+	// nor drops out of it — exactly what an uninterrupted re-archive commits
+	// when a restore kept the report.
+	residue, resErr := sessiongit.ListAFRelocationResidue(filepath.Dir(source))
+	if resErr != nil {
+		return refuse(fmt.Errorf(
+			"cannot archive session %q: its worktree path %s is gone and archive destination %s already exists, but af could not scan for a retained source quarantine beside %s, so it cannot prove the landed destination is the only complete tree: %w",
+			title, source, dest, filepath.Dir(source), resErr))
+	}
+	loadedReport := instance.GetArchiveReport()
+	var destBound, sourceBound, unverifiedQuarantine, unprovenComponents, danglingComponents []string
+	seenUnproven, seenDangling := map[string]bool{}, map[string]bool{}
+	for _, candidate := range residue {
+		if !strings.HasPrefix(filepath.Base(candidate), ".af-source-") {
+			continue
+		}
+		tracked, trackErr := loadedReport.RetainedTreeAtPath(candidate)
+		if trackErr != nil {
+			// A tree whose tracked state cannot be proven is arbitrated as
+			// untracked: it is bound below like any other candidate, and the
+			// refusal it may cause names what af could not establish.
+			m.warn().Printf(
+				"archive of session %q: could not prove whether the .af-source-* residue %s beside the source is already tracked by the session's archive report, so it is arbitrated as untracked: %v",
+				title, candidate, trackErr)
+		}
+		if tracked {
+			continue
+		}
+		destBinding, destBindErr := sessiongit.BindAFRelocationResidue(candidate, dest, instance.GetRepoPath())
+		sourceBinding, sourceBindErr := sessiongit.BindAFRelocationResidue(candidate, source, instance.GetRepoPath())
+		switch {
+		case destBindErr == nil && destBinding == sessiongit.ResidueOurs:
+			// Post-repair window: the registration leaf backpoints at the
+			// published copy, so dest is this session's registered worktree.
+			destBound = append(destBound, candidate)
+		case sourceBindErr == nil && sourceBinding == sessiongit.ResidueOurs:
+			// Pre-repair window: the leaf still backpoints at the vacated
+			// source — definitive proof repair never ran, whatever the dest
+			// read said.
+			sourceBound = append(sourceBound, candidate)
+		case destBindErr != nil || sourceBindErr != nil ||
+			destBinding == sessiongit.ResidueUnknown || sourceBinding == sessiongit.ResidueUnknown:
+			unverifiedQuarantine = append(unverifiedQuarantine, candidate)
+			// An Unknown that came from a component af could not read —
+			// rather than from an answered comparison — is transient or
+			// fixable: the refusal below names it, split by class so a
+			// retryable read says retry while a dangling link says
+			// fix-or-remove (#7900).
+			for _, bindErr := range []error{destBindErr, sourceBindErr} {
+				if sessiongit.ResidueBindingUnproven(bindErr) {
+					component := sessiongit.ResidueUnprovenComponent(bindErr)
+					if component == "" {
+						component = candidate
+					}
+					if sessiongit.ResidueBindingDangling(bindErr) {
+						if !seenDangling[component] {
+							seenDangling[component] = true
+							danglingComponents = append(danglingComponents, component)
+						}
+					} else if !seenUnproven[component] {
+						seenUnproven[component] = true
+						unprovenComponents = append(unprovenComponents, component)
+					}
+				}
+			}
+		}
+		// Answered Foreign on both anchors: another session's tree, ignored.
+	}
+	if len(sourceBound) > 0 {
+		extraBound := ""
+		if len(destBound) > 0 {
+			extraBound = fmt.Sprintf(
+				"; the .af-source-* quarantine %s is also present, bound to this session's registration at the destination",
+				strings.Join(destBound, ", "))
+		}
+		m.warn().Printf(
+			"archive of session %q refused: its worktree path %s is gone and destination %s is present, but the .af-source-* quarantine %s survives beside the source bound to this session's git registration at the vacated source — git still registers %s because the interrupted archive never ran its registration repair%s",
+			title, source, dest, strings.Join(sourceBound, ", "), source, extraBound)
+		return refuse(fmt.Errorf(
+			"cannot archive session %q: its worktree path %s is gone and destination %s is present, but git still registers the vacated source %s as this session's worktree — the interrupted archive that published %s was cut off before 'git worktree repair' re-aimed the registration, so af cannot yet prove the published copy is this session's worktree — and the .af-source-* quarantine %s beside the source is bound to that registration%s: the shape of the complete original an interrupted cross-device archive retains when its published copy skipped unreadable files (af proves the registration binding, not which attempt left the tree). Run 'git worktree repair %s' so git registers the published copy, compare %s with %s and restore into %s anything it lacks, then move the quarantine aside — it may be the only complete copy, so do not remove it until the destination is verified — and retry the archive: repaired, the retry adopts %s: %w",
+			title, source, dest, source, dest,
+			strings.Join(sourceBound, ", "), extraBound, dest,
+			strings.Join(sourceBound, ", "), dest, dest, dest,
+			sessiongit.ErrRelocateStateUnknown))
+	}
+	if len(destBound) > 0 {
+		m.warn().Printf(
+			"archive of session %q refused: its worktree path %s is gone and destination %s is present, but the .af-source-* quarantine %s survives beside the source bound to this session's git registration — the shape of the complete original an interrupted cross-device archive retains, which adopting the destination would leave untracked",
+			title, source, dest, strings.Join(destBound, ", "))
+		return refuse(fmt.Errorf(
+			"cannot archive session %q: its worktree path %s is gone and destination %s already holds this session's worktree, but the .af-source-* quarantine %s beside the vacated source is bound to this session's git registration — the shape of the complete original an interrupted cross-device archive retains when its published copy skipped unreadable files (af proves the registration binding, not which attempt left the tree); compare %s with %s before restoring anything from it, restore into %s anything the published copy lacks, then move the quarantine aside or remove it once the destination is verified complete, and retry the archive — af will not adopt %s while a tree bound to its registration is untracked: %w",
+			title, source, dest, strings.Join(destBound, ", "), strings.Join(destBound, ", "), dest, dest, dest, sessiongit.ErrRelocateStateUnknown))
+	}
+	if len(unverifiedQuarantine) > 0 {
+		m.warn().Printf(
+			"archive of session %q refused: its worktree path %s is gone and destination %s is present, but .af-source-*-shaped residue is present at %s beside the source and af could not verify whether it is this session's retained original",
+			title, source, dest, strings.Join(unverifiedQuarantine, ", "))
+		return refuse(fmt.Errorf(
+			"cannot archive session %q: its worktree path %s is gone and destination %s already exists, but af relocation residue shaped like a source quarantine is present at %s beside the vacated source and af could not verify whether it is this session's retained complete original — it may belong to another session, or its git binding could not be read%s; inspect %s (if it is this session's quarantine, recover into %s anything the published copy lacks), then move it out of %s or remove it once you have confirmed it holds nothing you need, and retry the archive: %w",
+			title, source, dest, strings.Join(unverifiedQuarantine, ", "), residueUnprovenClause(unprovenComponents, danglingComponents), strings.Join(unverifiedQuarantine, ", "), dest, filepath.Dir(unverifiedQuarantine[0]), sessiongit.ErrRelocateStateUnknown))
 	}
 	if err := instance.AdoptLandedArchiveMove(dest); err != nil {
 		return refuse(fmt.Errorf(
@@ -196,10 +466,11 @@ func (m *Manager) archiveSessionWorktreeGone(repoID, title string, instance *ses
 	}, true, adopted)
 	if err != nil {
 		// Same recovery as the relocating route's teardown failure: drop to Lost
-		// with started kept, so the Lost loop re-spawns the agent — in the
-		// adopted worktree where it now is, or, for a deletion, in one its
-		// rebuild recreates from the branch, the same self-heal a restore would
-		// perform.
+		// with started kept, fenced off the automatic restore loop (#7752 — the
+		// user asked for this agent to stop). An explicit restore re-spawns it
+		// in the adopted worktree where it now is, or, for a deletion, in one
+		// its rebuild recreates from the branch; retrying the archive finishes
+		// the job.
 		if adopted && errors.Is(err, os.ErrNotExist) {
 			// The directory git proved vanished during teardown. Record that
 			// durably, exactly as a deletion outside af is recorded: the sticky
@@ -208,7 +479,7 @@ func (m *Manager) archiveSessionWorktreeGone(repoID, title string, instance *ses
 			// the stall the teardown installed settles once the path is absent.
 			instance.SetWorktreeMissing(session.WorktreeMissingDeletedReason(origPath))
 		}
-		_ = instance.Transition(session.AbortArchiveToLost())
+		m.abortRequestedArchiveToLost(instance, err)
 		if perr := m.persistInstanceErr(repoID, instance); perr != nil {
 			return failedArchiveResult(instance, failedArchiveWithHook(title, fmt.Errorf(
 				"failed to archive session %q AND could not record its recovered state on disk (%v); %s: %w",
@@ -223,7 +494,7 @@ func (m *Manager) archiveSessionWorktreeGone(repoID, title string, instance *ses
 				title, err, origPath), hookErr))
 		}
 		return failedArchiveResult(instance, failedArchiveWithHook(title, fmt.Errorf(
-			"failed to archive session %q (its agent will be restored in place): %w", title, err), hookErr))
+			"failed to archive session %q (%s): %w", title, archiveAbortedDetail, err), hookErr))
 	}
 
 	_ = instance.Transition(session.CommitArchive())
@@ -326,4 +597,32 @@ func (m *Manager) cancelArchiveWorktreeGone(repoID string, instance *session.Ins
 		return errors.Join(cause, fmt.Errorf("could not record the session's worktree state on disk: %w", perr))
 	}
 	return cause
+}
+
+// residueUnprovenClause renders the clause a residue refusal gains when an
+// Unknown verdict came from a lookup af could not complete rather than a
+// comparison that answered (#7900), so the refusal does more than say the
+// residue "may belong to another session". The remedy forks by unproven
+// class: a retryable component — an EACCES/ENOTCONN/ESTALE/EIO read that
+// did not happen — may answer later, so the clause says a retry may clear
+// once it is readable; a dangling component — a symlink resolving to
+// nothing — is itself readable and no retry makes it resolve, so the clause
+// says to fix or remove it or move the residue out (#7900 R3). Each
+// component gets its own clause so the literal remedy survives whatever
+// else the message says; both lists empty returns "" and the refusal keeps
+// its generic wording.
+func residueUnprovenClause(retryable, dangling []string) string {
+	var clauses []string
+	for _, component := range retryable {
+		clauses = append(clauses, fmt.Sprintf(
+			"the binding failed on %s — retry once %s is readable", component, component))
+	}
+	for _, component := range dangling {
+		clauses = append(clauses, fmt.Sprintf(
+			"%s is a dangling link: fix or remove it, or move the residue out", component))
+	}
+	if len(clauses) == 0 {
+		return ""
+	}
+	return "; " + strings.Join(clauses, "; ")
 }

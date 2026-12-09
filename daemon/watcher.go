@@ -35,6 +35,10 @@ import (
 //     exponential backoff
 //   - ≥5 non-zero exits within 10 minutes = crash loop (status "errored",
 //     restarts stop)
+//   - the daemon's own stop is never a failure: once it begins, no watch
+//     command is restarted, and an exit it caused — systemd stopping the
+//     watch's bound scope, or refusing one while the daemon's unit has a stop
+//     job queued — is not counted (#7392, watcher_shutdown.go)
 //   - both stops are DURABLE: only a gesture naming this task re-arms it —
 //     `af tasks restart <id>`, an enable/disable or watch_cmd/project_path/name
 //     edit of this task, a full reload, or a daemon start. A write to some
@@ -64,7 +68,10 @@ const (
 
 	// watcherStopGrace bounds how long a stop request waits after SIGTERM
 	// before escalating to a process-group SIGKILL. Mirrors
-	// sigtermFallbackGrace on the daemon-shutdown path.
+	// sigtermFallbackGrace on the daemon-shutdown path. It is also how long
+	// run()'s lifecycle graces wait for the daemon's stop, so it is pinned to
+	// at least the bound-scope stop timeout plus slack (watcher_shutdown.go,
+	// #7404).
 	watcherStopGrace = 5 * time.Second
 
 	// watcherTailMaxLines/watcherTailMaxBytes bound the per-run buffer of
@@ -121,6 +128,12 @@ type watcherSupervisor struct {
 	// scheduler's does: before arming has run, an empty watcher map means "not
 	// observed yet", never "this watch task is not armed" (#3623).
 	armed bool
+	// shutdownCh closes when the daemon begins stopping (beginShutdown, the
+	// first step of drainDaemon) — long before Stop, which is the last (#7392).
+	// From then on no watch command is restarted and no exit is a failure.
+	shutdownMu    sync.Mutex
+	shutdownCh    chan struct{}
+	shutdownBegun bool
 
 	// Injection points for tests: loadTasks substitutes fixture task lists,
 	// deliver observes events without spawning sessions, setStatus observes
@@ -152,15 +165,23 @@ type watcherSupervisor struct {
 	lifelineExe         string
 	lifelineUnsupported atomic.Bool
 	lifelineProbeHold   atomic.Int64
-	baseBackoff         time.Duration
-	maxBackoff          time.Duration
-	crashWindow         time.Duration
-	crashMaxExits       int
-	eventsPerMinute     int
-	stopGrace           time.Duration
-	drainBaseBackoff    time.Duration
-	drainMaxBackoff     time.Duration
-	queueMaxAge         time.Duration
+	// rearmMu guards lifelineRearm, the broadcast channel every successful
+	// probe closes and replaces: a run that started unbound binds a member
+	// lifeline the moment the degraded window ends instead of waiting out its
+	// retry (#6771). lifelineMemberWarned scopes the cannot-bind warning to
+	// once per daemon, like lifelineUnsupported does for probe failures.
+	rearmMu              sync.Mutex
+	lifelineRearm        chan struct{}
+	lifelineMemberWarned atomic.Bool
+	baseBackoff          time.Duration
+	maxBackoff           time.Duration
+	crashWindow          time.Duration
+	crashMaxExits        int
+	eventsPerMinute      int
+	stopGrace            time.Duration
+	drainBaseBackoff     time.Duration
+	drainMaxBackoff      time.Duration
+	queueMaxAge          time.Duration
 }
 
 func newWatcherSupervisor() *watcherSupervisor {
@@ -198,8 +219,10 @@ func newWatcherSupervisorWithEventsPerMinute(eventsPerMinute int) *watcherSuperv
 }
 
 // Stop terminates every watcher: SIGTERM to each process group, group SIGKILL
-// after the grace. Blocks until all watcher goroutines have returned.
+// after the grace. Blocks until all watcher goroutines have returned. It implies
+// beginShutdown, which a daemon stop has normally latched long before.
 func (s *watcherSupervisor) Stop() {
+	s.beginShutdown()
 	s.mu.Lock()
 	s.stopped = true
 	stale := make([]*taskWatcher, 0, len(s.watchers))
@@ -285,6 +308,11 @@ type taskWatcher struct {
 	// in the kernel pipe — from one blocked on a writer that never closes (#4321).
 	readerBusy     atomic.Int32
 	readerProgress atomic.Uint64
+	// exitedClean is set as run() enters the clean-exit grace: the command
+	// exited 0 and the watcher is only waiting to see whether a stop caused
+	// it. A re-arm treats that watcher as already terminal (terminal), so the
+	// gesture is not dropped during the grace (#7423).
+	exitedClean atomic.Bool
 
 	taskID string
 	name   string
@@ -386,6 +414,14 @@ func (w *taskWatcher) finished() bool {
 	}
 }
 
+// terminal reports whether the watcher has stopped for good, or is only
+// waiting out the clean-exit grace before it records that it has. A re-arm
+// replaces either: before #7404 added the grace, an exit 0 finished the
+// watcher at once, and a re-arm in those 5 seconds must still re-arm (#7423).
+func (w *taskWatcher) terminal() bool {
+	return w.finished() || w.exitedClean.Load()
+}
+
 func (w *taskWatcher) stopRequested() bool {
 	select {
 	case <-w.stopCh:
@@ -413,15 +449,18 @@ func (w *taskWatcher) run() {
 
 	backoff := w.sup.baseBackoff
 	var failures []time.Time
+	stopping := w.sup.daemonStopping()
 
 	for {
-		if w.stopRequested() {
+		// A stopping daemon restarts nothing (#7392): the latch is set at the
+		// start of shutdown, long before Stop closes stopCh.
+		if w.stopRequested() || w.sup.shuttingDown() {
 			return
 		}
 
 		started := time.Now()
 		tail, runErr := w.runOnce()
-		if w.stopRequested() {
+		if w.stopRequested() || w.sup.shuttingDown() {
 			if runErr != nil {
 				log.InfoLog.Printf("watch task %s: watch command terminated during stop/reload (%v); not a failure", w.taskID, runErr)
 			}
@@ -429,6 +468,23 @@ func (w *taskWatcher) run() {
 		}
 
 		if runErr == nil {
+			// An exit 0 can be the daemon's stop too. A script that handles the
+			// scope's SIGTERM gracefully (`trap 'exit 0' TERM`, or a Python or
+			// Node handler) exits 0 before the latch arrives. "stopped" is
+			// durable, so it waits the same grace and is not recorded when a
+			// stop arrives. The grace returns the moment one does, so it never
+			// holds Stop (#7404). A re-arm during the grace reads this watcher
+			// as terminal and stops it, so the grace ends on stopCh, records
+			// nothing, and a replacement runs (#7423).
+			w.exitedClean.Store(true)
+			switch w.awaitDaemonStop(graceCleanExit) {
+			case daemonStopArrived:
+				log.InfoLog.Printf("watch task %s: watch command exited cleanly as the daemon began stopping; not recording it as stopped", w.taskID)
+				return
+			case watcherStopArrived:
+				log.InfoLog.Printf("watch task %s: watch command exited cleanly as this task was stopped or reloaded; not recording it as stopped", w.taskID)
+				return
+			}
 			// The condition, stated so an operator can act on it: this stop
 			// holds until something names THIS task (#3837).
 			log.InfoLog.Printf("watch task %s: watch command exited cleanly; stopped until this task is restarted (af tasks restart %s), re-enabled, or the daemon restarts", w.taskID, w.taskID)
@@ -436,18 +492,33 @@ func (w *taskWatcher) run() {
 			return
 		}
 
-		// A SIGTERM-shaped death is often daemon shutdown or a unit restart
-		// reaching the child before the stop request reaches this loop — unit
-		// managers signal the whole control group, not just the daemon. Give
-		// the stop channel a grace before treating it as a script failure, so
-		// shutdown doesn't log spurious failed/restarting warnings or count
-		// toward the crash-loop breaker.
-		if exitedFromSignal(runErr, syscall.SIGTERM) {
-			select {
-			case <-w.stopCh:
+		// Two exits are the daemon's own stop arriving just before the latch
+		// does (#7392, watcher_shutdown.go): systemd's SIGTERM to the watch's
+		// bound scope, which stopping the daemon's unit sends first, and a
+		// scope systemd refused because that unit has a stop job installed.
+		// Each gets a grace to see the stop arrive before it is counted, so a
+		// stop logs no failed/restarting warning and spends no budget.
+		graced := false
+		switch {
+		case exitedFromSignal(runErr, syscall.SIGTERM):
+			graced = true
+			switch w.awaitDaemonStop(graceSigterm) {
+			case daemonStopArrived:
+				log.InfoLog.Printf("watch task %s: watch command was terminated as the daemon began stopping; not a failure", w.taskID)
+				return
+			case watcherStopArrived:
 				log.InfoLog.Printf("watch task %s: watch command terminated during stop/reload; not a failure", w.taskID)
 				return
-			case <-time.After(w.sup.stopGrace):
+			}
+		case scopeRefusedForDaemonStop(tail):
+			graced = true
+			switch w.awaitDaemonStop(graceScopeRefused) {
+			case daemonStopArrived:
+				log.InfoLog.Printf("watch task %s: systemd refused the watch command's scope because the daemon's unit is stopping; not a failure", w.taskID)
+				return
+			case watcherStopArrived:
+				log.InfoLog.Printf("watch task %s: systemd refused the watch command's scope as this task was stopped or reloaded; not a failure", w.taskID)
+				return
 			}
 		}
 
@@ -459,6 +530,19 @@ func (w *taskWatcher) run() {
 		}
 		failures = failures[cut:]
 		if len(failures) >= w.sup.crashMaxExits {
+			// The trip is durable, so it must never be the daemon's stop: an
+			// exit the daemon cannot attribute yet (a script that traps TERM
+			// and exits 1) gets the same grace before it can give up.
+			if !graced {
+				switch w.awaitDaemonStop(graceBreaker) {
+				case daemonStopArrived:
+					log.InfoLog.Printf("watch task %s: watch command failed (%v) as the daemon began stopping; not giving up", w.taskID, runErr)
+					return
+				case watcherStopArrived:
+					log.InfoLog.Printf("watch task %s: watch command failed (%v) as this task was stopped or reloaded; not giving up", w.taskID, runErr)
+					return
+				}
+			}
 			log.ErrorLog.Printf("watch task %s: %d failures within %s (last: %v); giving up until this task is restarted (af tasks restart %s), re-enabled, or the daemon restarts%s", w.taskID, len(failures), w.sup.crashWindow, runErr, w.taskID, tail.logSuffix())
 			w.persistTerminalStatus(giveUpSummary(runErr, tail, len(failures), w.sup.crashWindow))
 			return
@@ -475,6 +559,9 @@ func (w *taskWatcher) run() {
 		log.WarningLog.Printf("watch task %s: watch command failed (%v); restarting in %s%s", w.taskID, runErr, wait, tail.logSuffix())
 		select {
 		case <-w.stopCh:
+			return
+		case <-stopping:
+			log.InfoLog.Printf("watch task %s: not restarting the watch command: the daemon is stopping", w.taskID)
 			return
 		case <-time.After(wait):
 		}
@@ -598,6 +685,16 @@ func (w *taskWatcher) runOnce() (*tailBuffer, error) {
 		log.WarningLog.Printf("watch task %s: cannot spawn a process-group anchor for the watch command; "+
 			"if the leader's exit cannot be awaited without reaping it, the group cleanup kill is skipped", w.taskID)
 	}
+	// A run that started while the lifeline was degraded stays uncovered
+	// against an unclean daemon death until a lifeline binds to it: the
+	// binder joins a member lifeline to the run's group once a probe re-arms
+	// — and retries at the probe cadence — so the run is not left unbound
+	// for its whole life (#6771). finish tears down whatever it bound.
+	var rebind *watchLifelineBinder
+	if lifeline == nil && w.sup.lifelineExe != "" {
+		rebind = w.sup.startWatchLifelineBinder(w.taskID, cmd.Process.Pid, w.stopCh)
+		defer rebind.finish()
+	}
 	_ = pw.Close() // the child holds its own dup
 	if stderrW != nil {
 		_ = stderrW.Close()
@@ -654,6 +751,15 @@ func (w *taskWatcher) runOnce() (*tailBuffer, error) {
 	// (reapWatchGroupLeader).
 	groupKilled, waitErr := reapWatchGroupLeader(cmd, anchor, func() {
 		close(leaderExited)
+		// The group's number stays pinned until the kill below lands on the
+		// anchor; this is the last moment a member bind can safely target it.
+		// Stop and join the binder's attempts BEFORE the number is freed —
+		// the reader drain below can hold runOnce open indefinitely, so the
+		// deferred finish alone is too late to keep a stale setpgid out of a
+		// reused group.
+		if rebind != nil {
+			rebind.stopAttempts()
+		}
 		// The run ends when the leader is observed dead: disarm HERE, not
 		// at runOnce return — reader drain can hold runOnce open past the
 		// crash window, and a timer firing then would write "started" for

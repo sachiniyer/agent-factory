@@ -1,14 +1,15 @@
 package daemon
 
 import (
-	"fmt"
 	stdlog "log"
+	"net"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
-	"github.com/sachiniyer/agent-factory/log"
+	"github.com/sachiniyer/agent-factory/internal/handoffengine"
+	"github.com/sachiniyer/agent-factory/internal/rateindex"
 	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/session/accountlogin"
 	"github.com/sachiniyer/agent-factory/task"
@@ -21,6 +22,10 @@ type Manager struct {
 	// transports or joins anything, so a probe's ssh child is killed rather than
 	// waited on (#5839). Zero-value safe; see advisory.go.
 	advisory advisoryScope
+	// reattachRuns tracks the startup sandbox reattach (reattachRestoredRuntimes),
+	// which persists to instances.json, so a stop joins it by its deadline or
+	// exits holding the home (#7440). Zero-value safe.
+	reattachRuns joinedRuns
 	// cfg is the FROZEN startup config. It is read only by the keys that
 	// deliberately do NOT hot-reload: root_agents (its next-daemon-start contract,
 	// manager.go's deletedRootRepos, carved out of #2480 pending #2216) and
@@ -61,6 +66,13 @@ type Manager struct {
 	// (many tests); ApplyConfig's reconcile is a no-op then. The auth/CORS keys do
 	// NOT go through here — their handlers read live config per request.
 	webListeners *webListeners
+
+	// listenTCP is the construction-time arm of the webListeners.listenTCP seam
+	// (#7460): when set, the webListeners startHTTPServer builds bind through it
+	// instead of net.Listen. Only tests set it — a fixture that must hand an
+	// already-open listener to a bind that happens INSIDE startHTTPServer has no
+	// wl to install listenTCP on yet. Read once at webListeners construction.
+	listenTCP func(network, address string) (net.Listener, error)
 
 	// sandboxTokens holds the per-session callback credentials handed to
 	// provisioned sandboxes (#2999). In memory only and never persisted: a
@@ -323,11 +335,6 @@ type Manager struct {
 	rootProgramDriftInFlight map[string]int
 	rootProgramDriftWG       sync.WaitGroup
 	rootProgramDriftStopping bool
-	// Transcript probe overrides are manager-local and set only before the
-	// manager is used. Never restore them during cleanup: a timed-out filesystem
-	// inspection may outlive both its caller and the joined poll loop (#4212).
-	inspectClaudeProjectConversations func(string, string, session.AgentConversationData) (session.ClaudeProjectConversationState, error)
-	claudeTranscriptInspectBudget     time.Duration
 	// rootCreateRefusals holds each repo's standing create-boundary identity
 	// refusal (#3714): the outcome class of the most recent identity proof at
 	// a root create, and when it was taken. Keyed by REPO ID — the key
@@ -343,9 +350,9 @@ type Manager struct {
 	// the state key above, because two root_agents spellings of one repository are
 	// two states and one repo — see launchRootCreate. Guarded by mu; set with the
 	// launch and cleared by the create's own deferred exit, whatever ends it. The
-	// value is that repo's workspace path, so the shutdown wait can name the
-	// checkout holding it rather than a repo-ID hash.
-	rootCreatesInFlight map[string]string
+	// value is that create's ticket (rootagent_carry.go): what a delete withdraws,
+	// and the workspace the shutdown wait names instead of a repo-ID hash.
+	rootCreatesInFlight map[string]*rootCreateTicket
 	// rootCreateWG counts those goroutines, so shutdown can JOIN them instead of
 	// abandoning a half-provisioned session (waitRootAgentCreates). A WaitGroup is
 	// internally synchronized and needs no lock of its own; the Add nonetheless
@@ -431,21 +438,21 @@ type Manager struct {
 	// deletedRootRepos records repos (by repo ID) whose project was deleted at
 	// runtime (#1735), so the ensure loop STOPS re-creating their always-on root
 	// agent even though m.cfg is immutable in memory after start. DeleteProject
-	// also removes the repo from root_agents ON DISK, so a daemon restart drops it
-	// for good; this in-memory set is what suppresses the respawn for the rest of
-	// the running daemon's life (matching the existing "root_agents changes take
-	// effect on the next daemon start" contract — a re-added project's root
-	// materializes on restart, not mid-run). Guarded by m.mu.
+	// also removes the repo from root_agents ON DISK, so a restart drops it for
+	// good; this set suppresses the respawn for the rest of the running daemon's
+	// life (a re-added project's root materializes on restart, not mid-run).
 	// The value is the deleted claimant's project ID ("" when the delete
 	// targeted an unregistered repo, e.g. a path occupant): a later PROVEN
-	// mismatch releases the tombstone only when the disproven claimant IS
-	// the deleted one (#3299 review round 15), so an occupant's own deletion
-	// can never be released by a dead third party's mismatch. It is also what
-	// scopes an ALIAS tombstone to the record that owns the alias (#3299
-	// review id 3884615898). Since #3611 that mismatch must also be CURRENT:
-	// a verdict nobody has re-proved since the checkout could have changed is
-	// unknown rather than disproof, and unknown holds the tombstone.
-	deletedRootRepos map[string]string
+	// mismatch releases the tombstone only when the disproven claimant IS the
+	// deleted one (#3299 review round 15), so an occupant's own deletion can
+	// never be released by a dead third party's mismatch. It also scopes an
+	// ALIAS tombstone to the record that owns the alias (#3299 review id
+	// 3884615898). Since #3611 that mismatch must also be CURRENT: a verdict
+	// nobody has re-proved is unknown rather than disproof, and unknown holds.
+	// deletedRootEvidence maps a historical stand-in to the derived id holding
+	// its release evidence (suppressHistoricalRootAgent). Both guarded by m.mu.
+	deletedRootRepos    map[string]string
+	deletedRootEvidence map[string]string
 	// deferredTaskLifecycle parks a task's declared on_complete verb (#2595) for a
 	// session whose run finished while a TUI was attached, mapping the session's
 	// daemon key to the stable id of the session that finished. The paused poll
@@ -560,6 +567,14 @@ type Manager struct {
 	// Guarded by m.mu and keyed by pointer so a same-title successor never
 	// inherits its predecessor's pending work.
 	pendingConversationCaptures map[*session.Instance]int
+	// armedConversationCaptures marks the one capture loop admitted for an
+	// instance's CURRENT runtime generation (#6769). An arm for the same token
+	// already exists, so admission is refused; an arm for a different token —
+	// a handoff or swap that replaced the runtime — displaces the marker, and
+	// the displaced goroutine exits on its next qualifier check instead of
+	// holding the slot while the new conversation goes unrecorded. Only the
+	// goroutine owning the recorded token clears the entry. Guarded by m.mu.
+	armedConversationCaptures map[*session.Instance]session.AgentRuntimeToken
 
 	// pausedPolls records sessions whose daemon capture-pane liveness poll is
 	// paused while a TUI is attached full-screen to them (#1160), keyed by stable
@@ -603,6 +618,67 @@ type Manager struct {
 	// once the run ends or the row is gone. Guarded by pausedMu.
 	taskRunTurnWatches map[string]*taskRunTurnWatchEntry
 
+	// unverifiedSendWatches holds the poll-fed chrome watchers re-verifying
+	// task sends recorded unproven — sent-unverified or sent-unconfirmed
+	// (#6590, #6819): a turn the agent began after the send promotes the
+	// recorded verdict to sent. Keyed by stableSessionKey then task ID.
+	// Guarded by pausedMu.
+	unverifiedSendWatches map[string]map[string]*unverifiedSendWatch
+	// pendingSwapNoticeWatches holds the poll-fed chrome watchers
+	// re-verifying ambiguous account-swap notice verdicts — one per committed
+	// swap, keyed by stableSessionKey like unverifiedSendWatches (#6767).
+	pendingSwapNoticeWatches map[string]*pendingSwapNoticeWatch
+	// stagedDraftWatches holds the poll-fed staged-draft watches (#7545): one
+	// per session whose last send still reads sent-unverified and whose bound
+	// composer evidence is being re-checked while the agent sits Ready.
+	// Keyed by stableSessionKey; guarded by pausedMu.
+	stagedDraftWatches map[string]*stagedDraftWatch
+	// dialogHolds is what one poll owes the next about a session whose trust
+	// gate holds a launch dialog (#7635): a hold to flag, or marks to take
+	// down. What is durable — the request's Origin marker and the flagged
+	// pane's key — lives on the session, not here. Keyed by stableSessionKey;
+	// guarded by dialogHoldMu, a leaf.
+	dialogHoldMu sync.Mutex
+	dialogHolds  map[string]*dialogHoldEntry
+	// rateIndexer is the bounded rollout-store reader the account-limit proof
+	// reconcile refreshes per walled account (#6776 1d). Its per-file memo is
+	// the reason an every-45s cadence is cheap: an unchanged file costs zero
+	// bytes on the next pass. Built lazily by usageIndexer; guarded by
+	// rateIndexerMu now that the shadow-engine ticker is a second caller
+	// (both still serialize — the memoization is what they share).
+	rateIndexerMu sync.Mutex
+	rateIndexer   *rateindex.Indexer
+	// handoffEngine is the shadow decision engine (#6776 slice 4): built
+	// lazily by accountHandoffEngine and touched only from its own ticker
+	// goroutine — no lock.
+	handoffEngine *handoffengine.Engine
+	// handoffObserved carries the status poll's last capture verdict per
+	// session — the ONLY pane knowledge the engine sees, so fact assembly
+	// adds zero pane reads. Keyed by stableSessionKey; guarded by m.mu.
+	handoffObserved map[string]handoffObservation
+	// handoffReportCh feeds the report_to delivery worker (R15): buffered so
+	// the decision ticker never blocks — a full queue drops with a warn.
+	handoffReportCh chan handoffReportJob
+	// handoffActive is the poll hook's and tick's cheap gate (#6817 round-2
+	// review): while no resolved config has engaged shadow — recomputed by
+	// accountHandoffDiscover at daemon start and on every config apply,
+	// never on a timer — a probe's noteHandoffObservation and an engine
+	// tick both do literally nothing. Read from every poll goroutine.
+	handoffActive atomic.Bool
+	// handoffDiscoverMu serialises accountHandoffDiscover (#6817 final
+	// review): compute and store run under the same hold, so a discovery
+	// that began before a newer config apply cannot win the store with a
+	// stale answer — whoever computes under the lock sees the newest config.
+	handoffDiscoverMu sync.Mutex
+	// handoffMoveMu is the one-move-at-a-time rail (design R14): the live
+	// mover (slice 6) must hold it for the WHOLE move — swap, verification,
+	// recovery — and the tick must only ever TryLock, never Lock, so a busy
+	// mover skips the tick instead of queueing behind a minutes-long move.
+	handoffMoveMu sync.Mutex
+	// sendReverifyRearmOnce runs the boot re-arm once on the first sweep: the
+	// watches are memory-only while their verdict rows are durable (#6590).
+	sendReverifyRearmOnce sync.Once
+
 	// events is the WS events-plane fan-out (#1592 Phase 2 PR5): every session/
 	// task mutation the daemon owns publishes here, and GET /v1/events streams it
 	// to clients. On the Manager (not a controlServer) because both transports
@@ -618,7 +694,7 @@ type Manager struct {
 	// relayTransports caches one workspace-loopback transport per off-box session
 	// (W5.3); see relayTransport.
 	relayTransports sync.Map
-	// routeServices runs the proposal and backlog routes.
+	// routeServices runs the proposal routes.
 	routeServices
 	// configAgents owns the bare tmux sessions spawned for config agents. They
 	// have no Instance and so appear in no roster; this is the only thing that
@@ -666,234 +742,6 @@ type Manager struct {
 	errorLog *stdlog.Logger
 }
 
-// warn returns the logger this Manager's warnings go to. Nil-safe on both the
-// receiver and the field, so a Manager built by any path — including the shells
-// that predate managerOptions — logs to the process-global sink exactly as
-// before.
-func (m *Manager) warn() *stdlog.Logger {
-	if m == nil {
-		return log.WarningLog
-	}
-	return warnLoggerOr(m.warnLog)
-}
-
-// info returns the logger this Manager's INFO lines go to (#3797), nil-safe on
-// both the receiver and the field.
-func (m *Manager) info() *stdlog.Logger {
-	if m == nil {
-		return log.InfoLog
-	}
-	return infoLoggerOr(m.infoLog)
-}
-
-// err returns the logger this Manager's ERROR lines go to (#3797), nil-safe on
-// both the receiver and the field.
-func (m *Manager) err() *stdlog.Logger {
-	if m == nil {
-		return log.ErrorLog
-	}
-	return errorLoggerOr(m.errorLog)
-}
-
-// The three resolvers below exist separately from the accessors for the callers
-// that need them before a Manager exists: the root-agent snapshot is built
-// inside the constructor, and its diagnostics are the ones #3787's race report
-// actually names. loggerOr carries the nil rule once so the three cannot drift.
-func loggerOr(logger, fallback *stdlog.Logger) *stdlog.Logger {
-	if logger == nil {
-		return fallback
-	}
-	return logger
-}
-
-func warnLoggerOr(logger *stdlog.Logger) *stdlog.Logger {
-	return loggerOr(logger, log.WarningLog)
-}
-
-func infoLoggerOr(logger *stdlog.Logger) *stdlog.Logger {
-	return loggerOr(logger, log.InfoLog)
-}
-
-func errorLoggerOr(logger *stdlog.Logger) *stdlog.Logger {
-	return loggerOr(logger, log.ErrorLog)
-}
-
-// managerOptions carries construction-time seams. Everything here has a
-// production default, and production passes the zero value: these exist so a
-// test can scope to one Manager what the daemon keeps process-global.
-type managerOptions struct {
-	// warnLog, infoLog and errorLog route this Manager's diagnostics away from
-	// the process-global sinks. Only tests set them; see
-	// newManagerCapturingWarnings and newManagerCapturingLogs.
-	warnLog  *stdlog.Logger
-	infoLog  *stdlog.Logger
-	errorLog *stdlog.Logger
-}
-
-// NewManager constructs a manager and synchronously restores all persisted
-// instances into it, returning only once the manager is ready. RunDaemon
-// deliberately does NOT use this: it builds the shell with newManagerShell,
-// binds the control socket, and only then runs RestoreInstances so rehydrating
-// persisted state cannot delay the bind (#829).
-func NewManager(cfg *config.Config) (*Manager, error) {
-	return newManagerWithOptions(cfg, managerOptions{})
-}
-
-// newManagerWithOptions is NewManager with the construction seams exposed. It is
-// unexported because every option is a test seam: an external caller gets the
-// production defaults and nothing else.
-//
-// The options have to be applied by the CONSTRUCTOR rather than assigned to the
-// returned Manager, because warnings fire from the root-agent snapshot inside
-// this call — the fail-closed warning the singleton tests assert on is emitted
-// before NewManager returns, so a logger installed afterwards would miss it.
-func newManagerWithOptions(cfg *config.Config, opts managerOptions) (*Manager, error) {
-	manager, err := newManagerShellWithOptions(cfg, "", opts)
-	if err != nil {
-		return nil, err
-	}
-	if err := manager.RestoreInstances(); err != nil {
-		return nil, err
-	}
-	// NewManager is used without RunDaemon's scheduler/watcher startup. For that
-	// standalone manager, restore completion is the full readiness barrier.
-	if err := manager.lifecycle.markReady(); err != nil {
-		return nil, err
-	}
-	return manager, nil
-}
-
-// newManagerShell constructs a Manager with no instances loaded. The manager
-// reports !Ready() until RestoreInstances completes.
-func newManagerShell(cfg *config.Config) (*Manager, error) {
-	return newManagerShellForDaemon(cfg, "")
-}
-
-// newManagerShellForDaemon constructs the same manager shell with an optional
-// upgrade transaction identity. The transaction-bearing path stays unexported:
-// an ordinary caller can construct only a normal shell, while runDaemon owns
-// the probation selection.
-func newManagerShellForDaemon(cfg *config.Config, transactionID string) (*Manager, error) {
-	return newManagerShellWithOptions(cfg, transactionID, managerOptions{})
-}
-
-// newManagerShellWithOptions is the one place a Manager is actually built. The
-// two wrappers above pass the zero options, which is production.
-func newManagerShellWithOptions(cfg *config.Config, transactionID string, opts managerOptions) (*Manager, error) {
-	lifecycle, err := newDaemonLifecycle(transactionID, cfg.ListenAddr, cfg.PreviewListenAddr)
-	if err != nil {
-		return nil, err
-	}
-	// Mint the ephemeral preview HMAC secret (#1856 step 3). In memory only, so it
-	// never touches disk and rotates on restart; generateToken is the same 256-bit
-	// crypto/rand source the daemon bearer uses. Per-tab tokens are derived from it
-	// (previewTabToken); the secret itself is never vended or logged.
-	previewSecret, err := generateToken()
-	if err != nil {
-		return nil, fmt.Errorf("mint preview secret: %w", err)
-	}
-	// The editor-origin secret is PERSISTED, unlike the one above (#2743): a session's
-	// VS Code origin must survive a daemon restart or the browser hands the editor a
-	// fresh, empty IndexedDB every time. Non-fatal — a daemon that cannot keep this
-	// secret should still start and simply serve editors on the app origin as before,
-	// rather than refusing to run over a preview feature that is off by default.
-	editorSecret, err := ensureEditorOriginSecret()
-	if err != nil {
-		log.WarningLog.Printf("editor preview origins disabled: %v", err)
-		editorSecret = ""
-	}
-	claimLaunchCapabilityOwnership() // before any restore: restoring a session re-establishes its default-command
-	state := config.LoadState()
-	storage, err := session.NewStorage(state, "")
-	if err != nil {
-		return nil, fmt.Errorf("failed to initialize storage: %w", err)
-	}
-	vscode := newVSCodeSupervisor()
-	configAgents := newConfigAgentSupervisor()
-	accountLogins := accountlogin.New()
-	rootAgentLayers := buildRootAgentSnapshot(warnLoggerOr(opts.warnLog), errorLoggerOr(opts.errorLog), cfg)
-	mgr := &Manager{
-		cfg:                       cfg,
-		warnLog:                   opts.warnLog,
-		infoLog:                   opts.infoLog,
-		errorLog:                  opts.errorLog,
-		previewSecret:             previewSecret,
-		previewOrigins:            newPreviewOriginRegistry(),
-		editorOriginSecret:        editorSecret,
-		editorLabels:              newEditorLabelIndex(),
-		editorPorts:               newEditorPortOrigins(),
-		pollReloadCh:              make(chan struct{}, 1),
-		ready:                     make(chan struct{}),
-		lifecycle:                 lifecycle,
-		storage:                   storage,
-		instances:                 make(map[string]*session.Instance),
-		pendingCreates:            make(map[string]session.InstanceData),
-		reservedTitles:            make(map[string]struct{}),
-		projectDeletes:            make(map[string]struct{}),
-		projectDeleteLastSeq:      make(map[string]uint64),
-		reservedTmuxNames:         make(map[string]string),
-		reservedRemoteNames:       make(map[string]struct{}),
-		reservedTaskRuns:          make(map[string]int),
-		ghostTaskRuns:             make(map[string]int),
-		repoStartLocks:            make(map[string]*sync.Mutex),
-		worktreeAdmissionLocks:    make(map[string]*sync.Mutex),
-		aliveObservations:         make(map[string]uint64),
-		targetLocks:               make(map[string]*sync.Mutex),
-		rootEnsureStates:          make(map[string]*rootEnsureState),
-		rootProgramDriftLogged:    make(map[string]bool),
-		rootProgramDriftInFlight:  make(map[string]int),
-		rootCreateRefusals:        make(map[string]rootCreateRefusal),
-		rootCreatesInFlight:       make(map[string]string),
-		rootKilledAt:              make(map[string]time.Time),
-		deletedRootRepos:          make(map[string]string),
-		killsInFlight:             make(map[string]struct{}),
-		killRetries:               make(map[string]*session.CleanupRetry),
-		ghostCleanupStalls:        make(map[string]string),
-		backgroundMutationStop:    make(chan struct{}),
-		restoresInFlight:          make(map[string]struct{}),
-		lostRestoreStates:         make(map[string]*lostRestoreState),
-		lostRestoreConfirmations:  make(map[string][]time.Time),
-		limitResumeStates:         make(map[string]*limitResumeState),
-		handoffRetryDue:           make(map[string]time.Time),
-		settleOwed:                make(map[string]settleOwedEntry),
-		dischargeOwed:             make(map[string]dischargeRetryEntry),
-		remoteLossStates:          make(map[string]*remoteLossState),
-		taskRunTurnWatches:        make(map[string]*taskRunTurnWatchEntry),
-		instanceOpLocks:           make(map[string]*sync.Mutex),
-		pausedPolls:               make(map[string]map[string]time.Time),
-		taskRunProbeDue:           make(map[string]time.Time),
-		rootHealAbsenceStreaks:    make(map[string]int),
-		rootHealAbsenceLastStrike: make(map[string]time.Time),
-		rootHealProbes:            make(map[string]*rootReattributionProbe),
-		rootHealProbeFailures:     make(map[string]int),
-		events:                    newEventsHub(),
-		vscode:                    vscode,
-		configAgents:              configAgents,
-		accountLogins:             accountLogins,
-	}
-	// Publish the start-of-day root-agent snapshot; healRootAgentLayers is the
-	// only later writer, and it republishes wholesale (#3264).
-	mgr.rootAgentLayers.Store(&rootAgentLayers)
-	// Seed the hot-reloadable live config with the startup config (#2480). Config()
-	// reads it; ApplyConfig swaps it in place.
-	mgr.live.Store(&livePosturePublication{cfg: cfg})
-	// Build the usage-limit detector from the startup config; ApplyConfig rebuilds
-	// it in place when limit_patterns changes.
-	initialDetector := task.NewLimitDetector(cfg.LimitPatterns)
-	mgr.limitDetector.Store(&initialDetector)
-	// Read the editor override off the LIVE config, not a captured one: an
-	// ApplyConfig swap of vscode_server_binary then reaches new spawns in place
-	// (#2480), and the closure still never re-reads disk per spawn.
-	vscode.configuredBinary = func() string {
-		if c := mgr.Config(); c != nil {
-			return c.VSCodeServerBinary
-		}
-		return ""
-	}
-	mgr.configAssistants = newConfigAssistantHub(mgr)
-	return mgr, nil
-}
-
 // RestoreInstances loads every repo's persisted instances into a standalone
 // manager and marks it ready. RunDaemon uses restoreInstances directly and opens
 // readiness only after its startup orphan sweep (#2632).
@@ -927,6 +775,14 @@ func (m *Manager) restoreInstances() error {
 	// this into a manager round trip per tick, while a survivor by definition
 	// belongs to the generation this one replaced.
 	session.AdoptRunningHookRuns(daemonInstances(instances))
+	// #7880 rollback fence: re-derive TaskTargetSession from task-side evidence
+	// before the rows are published and before armOwedTaskLifecyclesLocked may
+	// drain anything. A binary rolled back to the release before the additive
+	// field existed decodes it as false and erases it on its next durable write;
+	// this restores the sticky fact so the on_complete lifecycle keeps the target
+	// in place — the same load-time re-derivation the other rollback fences
+	// perform.
+	m.restoreTaskTargetSessionFence(instances)
 	m.mu.Lock()
 	m.instances = instances
 	m.ghostTaskRuns = ghosts

@@ -2,6 +2,7 @@ package doctor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -12,6 +13,7 @@ import (
 	"github.com/sachiniyer/agent-factory/internal/shellsuggest"
 	aflog "github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/preflight"
+	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
@@ -130,7 +132,7 @@ func checkGit(report *Report) {
 	}
 	report.Pass(sectionEnvironment, "git", fmt.Sprintf("available at %s", gitPath))
 
-	cwd, err := os.Getwd()
+	cwd, err := readableCurrentDir()
 	if err != nil {
 		report.addActionableFinding(Finding{
 			Check:  "git-repo",
@@ -153,10 +155,55 @@ func checkGit(report *Report) {
 			})
 			return
 		}
+		// An ANSWERED git failure is not necessarily a verdict about the path
+		// (#3794's twin, which fixed the daemon's equivalent site without
+		// updating the doctor). git ran and exited non-zero, but only the
+		// specific "not a git repository (or any of the parent directories...)"
+		// diagnostic — with no .git metadata present — says the path is outside
+		// git. A safe.directory / dubious-ownership rejection, an unreadable
+		// .git, an invalid .git file are all answered failures that say nothing
+		// about whether this is a repository, so they must remain visible rather
+		// than being mistaken for "outside git" (config/repo.go,
+		// ErrNotGitRepository doc). Classify through the resolver's rule, the
+		// same one the daemon uses, instead of the bare fall-through that
+		// treated every answered failure as "not a repository".
+		_, repoErr := config.RepoFromPath(cwd)
+		if repoErr == nil {
+			// The toplevel probe refused but the resolver still accepted
+			// the path: a bare repository has no work tree, so
+			// --show-toplevel exits 128 while the resolver's direct-bare
+			// fallback recovers the bare root. Treat it as the valid
+			// repository the resolver says it is so the identity check
+			// runs instead of being silently skipped (#6954 review).
+			report.Pass(sectionConfig, "git repo", cwd)
+			checkGitIdentity(gitPath, cwd, report)
+			return
+		}
+		if errors.Is(repoErr, config.ErrNotGitRepository) {
+			report.addActionableFinding(Finding{
+				Check:       "git-repo",
+				Detail:      fmt.Sprintf("%s is not inside a git repository — run `af` from a repo root or pass --repo where supported", cwd),
+				Remediation: "cd into a git repository (or run `git init` in your project), then rerun `af doctor --setup`",
+			})
+			return
+		}
+		// Answered, but the answer says nothing about whether this is a
+		// repository: keep the failure visible without "git init" advice, which
+		// is misleading for a checkout that already exists.
+		// Format the captured stderr, not just "exit status 128", so the user
+		// can see git's own diagnostic (dubious ownership, unreadable .git,
+		// ...) and pick the matching remedy (#6954 review).
+		gitErrDetail := fmt.Sprintf("%v", err)
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			if stderr := strings.TrimSpace(string(exitErr.Stderr)); stderr != "" {
+				gitErrDetail = stderr
+			}
+		}
 		report.addActionableFinding(Finding{
 			Check:       "git-repo",
-			Detail:      fmt.Sprintf("%s is not inside a git repository — run `af` from a repo root or pass --repo where supported", cwd),
-			Remediation: "cd into a git repository (or run `git init` in your project), then rerun `af doctor --setup`",
+			Detail:      fmt.Sprintf("git could not resolve a repository root at %s — git's error: %s", cwd, gitErrDetail),
+			Remediation: "address the git error above (e.g. `git config --global --add safe.directory <path>` for an ownership refusal), then rerun `af doctor --setup`",
 		})
 		return
 	}
@@ -194,30 +241,151 @@ func checkTmux(report *Report) {
 }
 
 func checkAgentPrograms(cfg *config.Config, report *Report) {
-	if cfg.DefaultProgram == "" {
+	// Resolve the effective config the way session launch does: when the doctor
+	// is inside a git repo, merge the in-repo layer over the global config so
+	// the setup profile verifies the first session's actual prerequisites, not
+	// the global layer alone. Outside a repo the global config is the only
+	// layer sessions could launch under, so it is kept unchanged.
+	repo, repoErr := currentRepoContext()
+	workspace := ""
+	if repoErr == nil {
+		workspace = repo.Root
+	}
+	// Classify the repo probe the way checkGit does (#3794's twin): only
+	// ErrNotGitRepository is a verdict that the path is outside git, so only
+	// it entitles the agent checks to fall back to the global config layer.
+	// An answered git refusal (dubious ownership, an invalid .git) or an
+	// unanswered probe says nothing about whether this is a repository, so
+	// the in-repo layer and its backend could not be inspected — the global
+	// layer's programs must not be silently validated, because the repo's
+	// sessions will not launch them (config/repo.go, ErrNotGitRepository doc).
+	//
+	// In the --setup flow, checkGit (above) has already classified this same
+	// probe and recorded the matching git/git-repo finding. Adding a second
+	// agent-program finding here would double-count one underlying git
+	// failure in UnresolvedCount and the summary, so reuse that finding:
+	// when checkGit already reported the probe, skip the program checks
+	// without a new finding. When checkAgentPrograms runs in isolation (no
+	// prior git/git-repo finding), emit the agent-program finding so the
+	// failure is never silent (#6995 review).
+	if repoErr != nil && !errors.Is(repoErr, config.ErrNotGitRepository) {
+		if report.hasActionableFindingByCheck("git", "git-repo") {
+			return
+		}
+		cwd := "<unknown>"
+		if wd, err := readableCurrentDir(); err == nil {
+			cwd = wd
+		}
+		detail, remediation := repoNotInspectableDetail(cwd, repoErr, "af doctor --setup")
+		report.addActionableFinding(Finding{
+			Check:       "agent-program",
+			Detail:      detail,
+			Remediation: remediation,
+		})
+		return
+	}
+	effective, backend, resolved, resolveErr := resolveEffectiveConfig(cfg, repo)
+	if resolveErr != nil {
+		// A repo whose in-repo config exists but cannot be resolved refuses
+		// session creation with this same error (#5801). Report it as an
+		// actionable finding instead of checking a command the session would
+		// never launch. The resolver error names the offending layer, so the
+		// remediation stays layer-neutral rather than unconditionally pointing
+		// at the checked-in in-repo file.
+		report.addActionableFinding(Finding{
+			Check: "agent-program",
+			Detail: fmt.Sprintf("could not resolve config for the repo at %s — fix the config layer named in this error and rerun `af doctor --setup`: %v",
+				repo.Root, resolveErr),
+		})
+		return
+	}
+	if effective == nil || effective.DefaultProgram == "" {
 		report.addActionableFinding(Finding{
 			Check:  "agent-program",
 			Detail: fmt.Sprintf("default_program is empty — set it to one of %s in ~/.agent-factory/config.toml", tmux.SupportedProgramsString()),
 		})
 		return
 	}
-	checkOneProgram("default_program", cfg.DefaultProgram, config.ResolveProgram(cfg, cfg.DefaultProgram), report)
-	for _, agent := range sortedKeys(cfg.ProgramOverrides) {
-		command := strings.TrimSpace(cfg.ProgramOverrides[agent])
+	if !isLocalBackend(backend) {
+		// Validate the selector and the backend's preconditions the way session
+		// creation does. An unknown backend value (e.g. `backend = "dokcer"`)
+		// is a misconfiguration af refuses at create time, not a remote backend
+		// to skip host checks for; and a supported but unusable one (docker
+		// without docker.image or a docker CLI, ssh without ssh.host or an
+		// `origin` remote, hook without runnable remote_hooks) is rejected by
+		// BackendUnusableReason — the same side-effect-free check a default
+		// create fails. Either way report an actionable finding instead of a
+		// silent skip that exits cleanly for a repo whose every default create
+		// would fail (#6792 item 4).
+		kind, kerr := session.ParseBackendKind(backend)
+		if kerr != nil {
+			report.addActionableFinding(Finding{
+				Check: "agent-program",
+				Detail: fmt.Sprintf("unknown backend %q in the in-repo config: %v — set `backend` to one of %s in the in-repo config (.agent-factory/config.toml) and rerun `af doctor --setup`",
+					backend, kerr, config.SupportedBackendsString()),
+			})
+			return
+		}
+		if resolved != nil {
+			if reason := session.BackendUnusableReason(kind, resolved, repo.Root); reason != nil {
+				report.addActionableFinding(Finding{
+					Check: "agent-program",
+					Detail: fmt.Sprintf("backend %q is not usable for sessions in this repo: %v — address the problem named above and rerun `af doctor --setup`",
+						backend, reason),
+				})
+				return
+			}
+		}
+		// docker/ssh/hook/sandbox run the agent off the daemon host, so the
+		// host's agent binaries are not prerequisites for them — mirroring
+		// daemon.createNeedsDaemonHostPrereqs. Report a non-actionable row so
+		// the setup profile records why no binary check ran: an informational
+		// row, not a PASS for a check that never ran.
+		report.Info(sectionEnvironment, "agent-program",
+			fmt.Sprintf("host agent binaries not checked — this repo's sessions run on the %q backend", backend))
+		return
+	}
+	// Anchor relative program_overrides to the session's launch directory (the
+	// repo the doctor is inside), never the doctor's own cwd. The daemon's
+	// create-validation path does the same with repo.WorkspacePath() (#5779);
+	// the doctor was left behind, so the same relative override flipped
+	// between PASS and FAIL purely on where `af doctor` was typed. Outside any
+	// repo the launch directory cannot be determined, so today's CheckCommand
+	// is kept and any failure is reported with an honest message instead of
+	// install/reinstall guidance (#6487).
+	checkOneProgram(workspace, repoErr, "default_program", effective.DefaultProgram, config.ResolveProgram(effective, effective.DefaultProgram), report)
+	for _, agent := range sortedKeys(effective.ProgramOverrides) {
+		command := strings.TrimSpace(effective.ProgramOverrides[agent])
 		if command == "" {
 			continue
 		}
-		checkOneProgram("program_overrides."+agent, agent, command, report)
+		checkOneProgram(workspace, repoErr, "program_overrides."+agent, agent, command, report)
 	}
 }
 
-func checkOneProgram(field, agent, command string, report *Report) {
-	check, err := preflight.CheckCommand(command)
+func checkOneProgram(workspace string, repoErr error, field, agent, command string, report *Report) {
+	check, err, outsideRepo := checkProgramCommand(workspace, repoErr, command)
 	if err != nil {
+		detail := fmt.Sprintf("%s resolves to %q but is not runnable — %v", field, command, preflight.ProgramError(agent, command, err))
+		if outsideRepo {
+			detail = noAnchorMessage(command)
+		}
 		report.addActionableFinding(Finding{
 			Check:  "agent-program",
-			Detail: fmt.Sprintf("%s resolves to %q but is not runnable — %v", field, command, preflight.ProgramError(agent, command, err)),
+			Detail: detail,
 		})
+		return
+	}
+	// A resolution that depended on the launch directory and landed inside the
+	// repo is honest only when the tree a session branches from — origin's
+	// default branch, else HEAD — holds a runnable file at the same
+	// repo-relative path: the worktree is a clean checkout of that tree, not
+	// of this checkout's index or working tree (#6499, #6792). Downgrade the
+	// PASS to an advisory WARN so the doctor does not report a
+	// guaranteed-false PASS for a file the session's worktree will not
+	// contain.
+	if detail, remediation := overrideAbsentFromSessionBase(workspace, check); detail != "" {
+		report.Warn(sectionEnvironment, field, detail, remediation, false)
 		return
 	}
 	report.Pass(sectionEnvironment, field, fmt.Sprintf("%q uses %s", command, check.Path))

@@ -117,6 +117,12 @@ const DEAD_PORT = process.env.AF_WEB_DEAD_PORT ?? "8892";
 // gamma(process)] in creation order. The tests below permute and rename these, so
 // they run in file order against the state the previous one left.
 const SESSION_ORDER = process.env.AF_WEB_SESSION_ORDER ?? "probe-order";
+// The #2347 geometry-reclaim session: dedicated because the assertion samples the
+// emulator ~50ms after activation, and on SHARED probe-a the peer's pane sat on
+// the agent stream until peer-fit-2347's roster row landed — then re-bound on
+// activation, a fresh attach force-sending the peer's grid inside the read
+// window (run 42244518786, #6892). No other test may open tabs on this session.
+const SESSION_GEOM = process.env.AF_WEB_SESSION_GEOM ?? "probe-geometry";
 
 /** session.TabKindWeb — the kind travels as a bare int in the snapshot projection
  *  (web/src/types.ts TabKind.Web), never as a name. */
@@ -1680,22 +1686,20 @@ test("status semantics (#1766, #3220): action groups are legible and only the wo
   await p.mouse.move(0, 0);
   await expect(waitingActions).toHaveCSS("opacity", "0");
 
-  // Put focus on the preceding button in DOM order, then use a real Tab keystroke to
-  // enter this row. The opacity-zero action remains tabbable and :focus-within makes
-  // it visible as soon as focus arrives.
+  // #6409: the rail's quiet controls reveal on keyboard focus too, but the Tab
+  // order is bounded — only the SELECTED row and its actions button are stops.
+  // An unselected row's button leaves the order entirely.
   const keyboardTarget = row(p, "probe-needs-you").getByRole("button", { name: "Actions for probe-needs-you", exact: true });
-  await keyboardTarget.evaluate((target) => {
-    const buttons = [...document.querySelectorAll<HTMLButtonElement>('button:not([disabled])')].filter((button) => button.getClientRects().length > 0);
-    const before = buttons[buttons.indexOf(target as HTMLButtonElement) - 1];
-    if (!before) {
-      throw new Error("archive action has no preceding tab stop");
-    }
-    before.focus();
-  });
+  await expect(keyboardTarget).toHaveJSProperty("tabIndex", -1);
+  const selectedRow = row(p, "probe-limit");
+  await selectedRow.focus();
+  await expect(selectedRow).toBeFocused();
+  await expect(selectedActions).toHaveCSS("opacity", "1");
+  const selectedTrigger = selectedRow.getByRole("button", { name: "Actions for probe-limit", exact: true });
   await p.keyboard.press("Tab");
-  await expect(keyboardTarget).toBeFocused();
-  await expect(waitingActions).toHaveCSS("opacity", "1");
-  await keyboardTarget.evaluate((el) => el.blur());
+  await expect(selectedTrigger).toBeFocused();
+  await expect(selectedActions).toHaveCSS("opacity", "1");
+  await selectedTrigger.evaluate((el) => el.blur());
   await row(p, "probe-needs-you").click();
   await expect(retry).toBeHidden();
 
@@ -4034,7 +4038,7 @@ test("#3626: the tasks list marks a task that has stopped firing, and says how f
   await page.locator('.af-viewtab[data-view="sessions"]').click();
 });
 
-test("the #1694 keyboard model: [ / ] cycle the top-level view (sessions → backlog → tasks → config)", REAL_FIXTURE, async () => {
+test("the #1694 keyboard model: [ / ] cycle the top-level view (sessions → tasks → config)", REAL_FIXTURE, async () => {
   // Establish rail mode on the sessions view rather than inheriting it from the
   // previous flow (#2816) — same reasoning as the j/k test above: an inherited
   // precondition turns a predecessor's failure into this test's failure.
@@ -4048,9 +4052,7 @@ test("the #1694 keyboard model: [ / ] cycle the top-level view (sessions → bac
   const active = (view: string) =>
     expect(page.locator(`.af-viewtab[data-view="${view}"]`)).toHaveClass(/af-viewtab-active/);
   await active("sessions");
-  // ] advances sessions -> backlog -> tasks -> config, then wraps config -> sessions.
-  await page.keyboard.press("]");
-  await active("backlog");
+  // ] advances sessions -> tasks -> config, then wraps config -> sessions.
   await page.keyboard.press("]");
   await active("tasks");
   await page.keyboard.press("]");
@@ -4063,8 +4065,6 @@ test("the #1694 keyboard model: [ / ] cycle the top-level view (sessions → bac
   await active("config");
   await page.keyboard.press("[");
   await active("tasks");
-  await page.keyboard.press("[");
-  await active("backlog");
   await page.keyboard.press("[");
   await active("sessions");
   await expect(page.locator(".af-rail-list")).toBeVisible();
@@ -8497,7 +8497,7 @@ test("empty state (#1592 PR9, #2456): an empty Snapshot + registry renders the z
   // With no project registered the recovery pane offers registration.
   await expect(page.locator(".af-main-empty")).toContainText("No project registered");
 
-  // #2456: the zero-projects switcher is still OPENABLE (the dead end lane-detail-backlog
+  // #2456: the zero-projects switcher is still OPENABLE (the dead end it replaced
   // removed its dead-end "+ New" for), and its ONE coherent action is the "+ Add project"
   // footer — the empty state points the user straight at it. With no project selected
   // there is no Delete-project action alongside it.
@@ -8776,6 +8776,25 @@ async function terminalGeometry(host: Locator, includeHost = false): Promise<Ter
   );
 }
 
+// #6964 stray-writer diagnostics: install the opt-in flag before the bundle's
+// first fit so every terminal appends its resize-machinery events to
+// window.__afTermTrace (see terminal.ts). A late OpResize then names its
+// producer — arm, delivery, decision, or connect — in the run log. The flag is
+// off in production; the trace stays inert.
+const TERM_DIAG_INIT = "window.__afTermDiag = true; window.__afTermTrace = [];";
+const dumpTermTrace = async (p: Page, label: string): Promise<void> => {
+  try {
+    const trace = await p.evaluate(
+      () => (window as unknown as { __afTermTrace?: unknown[] }).__afTermTrace ?? [],
+    );
+    if (trace.length > 0) {
+      console.log(`[6964-diag] ${label}: ${JSON.stringify(trace)}`);
+    }
+  } catch {
+    // The page/context is already gone — nothing to dump.
+  }
+};
+
 /** Proves the #2347 failure boundary and the user-visible repair against two real
  *  browser subscribers to one PTY. The tall peer deliberately owns a grid larger
  *  than all emitted output, collapsing the first client's scroll range to zero. */
@@ -8976,13 +8995,14 @@ test("#2347: activating a terminal repairs peer-owned geometry before scrolling"
   const shellName = "peer-fit-2347";
 
   const firstCtx = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+  await firstCtx.addInitScript(TERM_DIAG_INIT);
   let secondCtx: BrowserContext | null = null;
   let created = false;
   try {
     const first = await firstCtx.newPage();
     await openTokenless(first);
-    await row(first, SESSION_A).click();
-    af("sessions", "tab-create", SESSION_A, "--command", "bash", "--name", shellName);
+    await row(first, SESSION_GEOM).click();
+    af("sessions", "tab-create", SESSION_GEOM, "--command", "bash", "--name", shellName);
     created = true;
     const firstShell = first.locator(".af-tabbar .af-tab", { hasText: shellName });
     await expect(firstShell).toHaveCount(1, { timeout: 15_000 });
@@ -9014,9 +9034,10 @@ test("#2347: activating a terminal repairs peer-owned geometry before scrolling"
     await first.mouse.move(0, 0);
 
     secondCtx = await browser.newContext({ viewport: { width: 1280, height: 2000 } });
+    await secondCtx.addInitScript(TERM_DIAG_INIT);
     const second = await secondCtx.newPage();
     await openTokenless(second);
-    await row(second, SESSION_A).click();
+    await row(second, SESSION_GEOM).click();
     const secondShell = second.locator(".af-tabbar .af-tab", { hasText: shellName });
     await expect(secondShell).toHaveCount(1, { timeout: 15_000 });
     await secondShell.click();
@@ -9053,6 +9074,8 @@ test("#2347: activating a terminal repairs peer-owned geometry before scrolling"
         .poll(firstRows, { message: "the tall peer must own the grid before returning it to local size" })
         .toBeGreaterThan(60);
       await second.setViewportSize(localViewport!);
+      await awaitFrame(second, "the peer restoring the first host's viewport size");
+      await awaitFrame(first, "the first client repainting the echoed grid");
       await expect
         .poll(firstRows, { message: "the peer's second resize must already match the first host's local rows" })
         .toBe(localRows);
@@ -9075,11 +9098,13 @@ test("#2347: activating a terminal repairs peer-owned geometry before scrolling"
       ).toHaveText(secondReadingLine);
     });
   } finally {
+    for (const p of firstCtx.pages()) await dumpTermTrace(p, "2347-first");
+    for (const p of secondCtx?.pages() ?? []) await dumpTermTrace(p, "2347-second");
     await secondCtx?.close();
     await firstCtx.close();
     if (created) {
       try {
-        af("sessions", "tab-delete", SESSION_A, "--name", shellName);
+        af("sessions", "tab-delete", SESSION_GEOM, "--name", shellName);
       } catch {
         // The throwaway daemon may already have removed a failed startup.
       }
@@ -9099,6 +9124,7 @@ test("#2347: the mobile agent terminal also reclaims peer-owned geometry", REAL_
   af("sessions", "create", "--name", sessionName, "--program", "claude");
 
   const firstCtx = await browser.newContext({ viewport: { width: 375, height: 667 } });
+  await firstCtx.addInitScript(TERM_DIAG_INIT);
   let secondCtx: BrowserContext | null = null;
   try {
     const first = await firstCtx.newPage();
@@ -9153,6 +9179,7 @@ test("#2347: the mobile agent terminal also reclaims peer-owned geometry", REAL_
     await first.mouse.move(0, 0);
 
     const peerContext = await browser.newContext({ viewport: { width: 375, height: 2000 } });
+    await peerContext.addInitScript(TERM_DIAG_INIT);
     secondCtx = peerContext;
     const openTallPeer = async (label: string): Promise<Page> => {
       const peer = await peerContext.newPage();
@@ -9244,6 +9271,8 @@ test("#2347: the mobile agent terminal also reclaims peer-owned geometry", REAL_
       true,
     );
   } finally {
+    for (const p of firstCtx.pages()) await dumpTermTrace(p, "2347m-first");
+    for (const p of secondCtx?.pages() ?? []) await dumpTermTrace(p, "2347m-peer");
     await secondCtx?.close();
     await firstCtx.close();
     try {
@@ -10450,6 +10479,7 @@ test("#2219/#3981: phone tab scrolling never moves the header's new-tab buttons"
   }
   await row(page, SESSION_ORDER).click();
   await page.setViewportSize({ width: 375, height: 700 });
+  await awaitFrame(page, "the 375px viewport change");
   await expect(page.locator(".af-app")).toHaveClass(/af-session-first/);
   const terminal = page.locator(".af-appbar .af-term-new-shell");
   await expect(terminal).toBeVisible();
@@ -10463,6 +10493,7 @@ test("#2219/#3981: phone tab scrolling never moves the header's new-tab buttons"
   await page.keyboard.press("Escape");
   await expect(page.locator(".af-appbar-more")).toBeFocused();
   await page.setViewportSize({ width: 1280, height: 720 });
+  await awaitFrame(page, "the desktop viewport change");
   await expect(page.locator(".af-app")).not.toHaveClass(/af-session-first/);
 });
 
@@ -10555,6 +10586,7 @@ test("#2224/#3981: desktop keeps title + tabs; phone consolidates session contro
               await expect(more).toBeFocused();
               await expect(panel).toBeHidden();
               await p.setViewportSize({ width: 1280, height: 720 });
+              await awaitFrame(p, "the desktop viewport change");
               await expect(p.locator(".af-app")).not.toHaveClass(/af-session-first/);
               await expect(p.locator(".af-term-head .af-term-title")).toBeVisible();
               await expect(p.locator(".af-term-head .af-tabbar")).toBeVisible();
@@ -11860,8 +11892,18 @@ test("#1813: renaming from the UI repaints the tab bar AND an open pane, live", 
   await row(page, SESSION_ORDER).click();
   // Put alpha in its own pane, so the rename has an open pane header to repaint —
   // the case reconcile() used to miss entirely (it set a pane's label only when the
-  // pane was created or rebound, and a rename does neither).
-  await dragTabToPane(page, "alpha", "right");
+  // pane was created or rebound, and a rename does neither). Reload first for a
+  // single-pane start (the retained trees are in-memory): under #6429's pane
+  // minimum, an inherited three-leaf layout can legitimately hide a leaf — and a
+  // drop onto a pane's own tab opens the COMPANION tab, not a copy, which is how
+  // a hidden beta sliver replaced the alpha pane this assertion reads.
+  await page.reload();
+  await expect(page.locator(".af-app")).toBeVisible();
+  await assertRealRailFixture(page);
+  await row(page, SESSION_ORDER).click();
+  await expect(page.locator(".af-term-host .af-pane")).toHaveCount(1, { timeout: 15_000 });
+  await tabByLabel(page, "alpha").click();
+  await dragTabToPane(page, "Agent", "right");
   await expect(page.locator(".af-term-host .af-pane-label")).toContainText(["alpha"]);
 
   await renameTabViaUI(page, "alpha", "storefront");
@@ -12926,6 +12968,29 @@ async function horizontalOverflow(p: Page): Promise<number> {
   });
 }
 
+/** One rendered frame must follow any viewport change: ResizeObserver delivery,
+ *  matchMedia change events, and xterm's rAF row renderer all go silent with the
+ *  same compositor stall, so every paint-gated predicate after `setViewportSize`
+ *  would otherwise die on an opaque timeout on the wrong assertion — exactly what
+ *  the 15s row-count timeout in run 41592002500 was (#6215). A stalled browser
+ *  still answers `evaluate`, so a single armed rAF plus a plain property read is
+ *  enough to name the real fault: no frame, not no refit. */
+async function awaitFrame(p: Page, note: string): Promise<void> {
+  await p.evaluate(() => {
+    const w = window as unknown as { __afFrame?: number };
+    w.__afFrame = 0;
+    requestAnimationFrame((t) => {
+      w.__afFrame = t;
+    });
+  });
+  await expect
+    .poll(() => p.evaluate(() => (window as unknown as { __afFrame?: number }).__afFrame ?? 0), {
+      message: `browser produced no frame after ${note} — the compositor stalled (see #6215)`,
+      timeout: 10_000,
+    })
+    .toBeGreaterThan(0);
+}
+
 /** Waits on the browser's own drawer/descendant animation timeline, then captures the
  *  CURRENT row and all relevant geometry in one page task. Live session events rebuild
  *  the rail with replaceChildren(); resolving action locators and later measuring a row
@@ -13106,6 +13171,7 @@ test("#3981 mobile: session-first budget and drawer navigation survive viewport 
         await expect.poll(rows, { message: "the selected mobile tab has fitted terminal rows" }).toBeGreaterThan(0);
         const beforeResizeRows = await rows();
         await p.setViewportSize({ width, height: height + 120 });
+        await awaitFrame(p, `the ${width}px viewport growing to height ${height + 120}`);
         await expect(p.locator(".af-app")).toHaveClass(/af-session-first/);
         await expect
           .poll(rows, { message: "a taller mobile viewport refits the active terminal without manual recovery" })
@@ -13413,7 +13479,7 @@ test("#2227 mobile appbar: project context wins scarce width at 320px and 375px"
         // tabindex or CSS-only reordering would still leave assistive technology
         // jumping between rows, so walk the native DOM sequence end to end.
         await toggle.focus();
-        for (let i = 0; i < 4; i++) {
+        for (let i = 0; i < (await viewTabs.count()); i++) {
           await p.keyboard.press("Tab");
           await expect(viewTabs.nth(i), `view tab ${i + 1} follows the drawer toggle`).toBeFocused();
         }
@@ -13528,15 +13594,18 @@ test("#3981: a split terminal fills the phone and restores both panes on desktop
     await expect(p.locator(".af-pane")).toHaveCount(2);
     for (const width of [360, 390, 430]) {
       await p.setViewportSize({ width, height: 812 });
+      await awaitFrame(p, `the ${width}px viewport change`);
       await expect(p.locator(".af-app")).toHaveClass(/af-session-first/);
       await expect(p.locator(".af-pane:visible")).toHaveCount(1);
       await expect(p.locator(".af-pane-head:visible")).toHaveCount(0);
       await expect.poll(() => p.locator(".af-pane-focused .xterm").evaluate(el => el.getBoundingClientRect().height / visualViewport!.height)).toBeGreaterThanOrEqual(0.85);
     }
     await p.setViewportSize({ width: 1280, height: 812 });
+    await awaitFrame(p, "the desktop viewport change");
     await expect(p.locator(".af-app")).not.toHaveClass(/af-session-first/);
     await expect(p.locator(".af-pane:visible")).toHaveCount(2);
     await p.setViewportSize({ width: 360, height: 812 });
+    await awaitFrame(p, "the 360px viewport change");
     await expect(p.locator(".af-app")).toHaveClass(/af-session-first/);
     await openSessionActions(p);
     await p.getByRole("button", { name: "Hide pane", exact: true }).click();
@@ -13584,6 +13653,7 @@ test("320px focused keybar keeps its last button inside the viewport", async ({ 
     await openTokenless(p);
     await row(p, SESSION_A).click();
     await p.setViewportSize({ width: 320, height: 812 });
+    await awaitFrame(p, "the 320px viewport change");
     await p.locator(".af-pane-host .xterm").first().click();
     const arrows = p.locator(".af-terminal-keybar:visible").getByRole("button", { name: "Arrows", exact: true });
     await expect(arrows).toBeVisible();

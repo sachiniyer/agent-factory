@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,7 +19,21 @@ func TestHookProgressDirectorySyncIsBoundedUnderProgressLock(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
 	repo, tree := linkedHookWorktree(t)
 	originalSync := hookProgressSyncDirectory
-	useRelocationIdentityTimeoutForTest(t, 50*time.Millisecond)
+	// The stalled sync keeps a compressed bound, narrowed to the flights
+	// armed inside the progress lock's callback; the publication's identity
+	// record, owner scan, and lock open before it keep the completion bound,
+	// and the rollback's discard after it widens back.
+	originalLockHook := hookProgressLockAcquired
+	var lockAcquires atomic.Int32
+	hookProgressLockAcquired = func() {
+		if lockAcquires.Add(1) == 1 {
+			useRelocationIdentityTimeoutForTest(t, 50*time.Millisecond)
+		} else {
+			storeRelocationIdentityTimeoutForTest(t, relocationIdentityCompletionBound)
+		}
+		originalLockHook()
+	}
+	t.Cleanup(func() { hookProgressLockAcquired = originalLockHook })
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	drained := make(chan struct{})
@@ -39,7 +54,7 @@ func TestHookProgressDirectorySyncIsBoundedUnderProgressLock(t *testing.T) {
 		releaseOnce.Do(func() { close(release) })
 		select {
 		case <-drained:
-		case <-time.After(5 * time.Second):
+		case <-time.After(relocationTimeoutObservationBudget):
 			t.Fatal("blocked directory sync did not drain")
 		}
 	})
@@ -54,7 +69,7 @@ func TestHookProgressDirectorySyncIsBoundedUnderProgressLock(t *testing.T) {
 	}()
 	select {
 	case <-entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(relocationTimeoutObservationBudget):
 		t.Fatal("journal publication did not reach the stalled directory sync")
 	}
 	select {
@@ -95,7 +110,18 @@ func TestHookProgressRetirementSyncIsBoundedUnderProgressLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	originalSync := hookProgressSyncDirectory
-	useRelocationIdentityTimeoutForTest(t, 50*time.Millisecond)
+	// The stalled sync keeps a compressed bound, narrowed to the flights
+	// armed inside the progress lock's callback; the fixture above and the
+	// lock open and acquire before it keep the completion bound.
+	originalLockHook := hookProgressLockAcquired
+	var lockAcquires atomic.Int32
+	hookProgressLockAcquired = func() {
+		if lockAcquires.Add(1) == 1 {
+			useRelocationIdentityTimeoutForTest(t, 50*time.Millisecond)
+		}
+		originalLockHook()
+	}
+	t.Cleanup(func() { hookProgressLockAcquired = originalLockHook })
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	drained := make(chan struct{})
@@ -116,7 +142,7 @@ func TestHookProgressRetirementSyncIsBoundedUnderProgressLock(t *testing.T) {
 		releaseOnce.Do(func() { close(release) })
 		select {
 		case <-drained:
-		case <-time.After(5 * time.Second):
+		case <-time.After(relocationTimeoutObservationBudget):
 			t.Fatal("blocked retirement sync did not drain")
 		}
 	})
@@ -129,7 +155,7 @@ func TestHookProgressRetirementSyncIsBoundedUnderProgressLock(t *testing.T) {
 	}()
 	select {
 	case <-entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(relocationTimeoutObservationBudget):
 		t.Fatal("retirement did not reach the stalled directory sync")
 	}
 	select {
@@ -160,7 +186,21 @@ func TestHookProgressPreparationIsBoundedUnderProgressLock(t *testing.T) {
 	}
 	journalDirectory := filepath.Dir(journal)
 	originalPrepare := hookProgressPrepare
-	useRelocationIdentityTimeoutForTest(t, 50*time.Millisecond)
+	// The stalled preparation keeps a compressed bound, narrowed to the
+	// flights armed inside the progress lock's callback; the publication's
+	// identity record, owner scan, and lock open before it keep the
+	// completion bound, and the rollback's discard after it widens back.
+	originalLockHook := hookProgressLockAcquired
+	var lockAcquires atomic.Int32
+	hookProgressLockAcquired = func() {
+		if lockAcquires.Add(1) == 1 {
+			useRelocationIdentityTimeoutForTest(t, 50*time.Millisecond)
+		} else {
+			storeRelocationIdentityTimeoutForTest(t, relocationIdentityCompletionBound)
+		}
+		originalLockHook()
+	}
+	t.Cleanup(func() { hookProgressLockAcquired = originalLockHook })
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	drained := make(chan struct{})
@@ -181,10 +221,10 @@ func TestHookProgressPreparationIsBoundedUnderProgressLock(t *testing.T) {
 		releaseOnce.Do(func() { close(release) })
 		select {
 		case <-drained:
-		case <-time.After(5 * time.Second):
+		case <-time.After(relocationTimeoutObservationBudget):
 			t.Fatal("blocked journal preparation did not drain")
 		}
-		deadline := time.Now().Add(5 * time.Second)
+		deadline := time.Now().Add(relocationTimeoutObservationBudget)
 		for {
 			hookProgressPrepareFlights.Lock()
 			active := hookProgressPrepareFlights.byDirectory[journalDirectory]
@@ -209,7 +249,7 @@ func TestHookProgressPreparationIsBoundedUnderProgressLock(t *testing.T) {
 	}()
 	select {
 	case <-entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(relocationTimeoutObservationBudget):
 		t.Fatal("journal publication did not reach the stalled preparation")
 	}
 	select {

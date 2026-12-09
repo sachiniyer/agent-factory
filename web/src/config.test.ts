@@ -259,7 +259,7 @@ test("explainConfig posts only the key — the daemon owns resolution", async ()
   const resp = await explainConfig("default_program", "tok");
 
   assert.equal(cap.url, "/v1/ExplainConfig");
-  assert.deepEqual(cap.body, { key: "default_program" }, "no scope flag: the route is global-only");
+  assert.deepEqual(cap.body, { key: "default_program" }, "no repo_path without a project: the global explain");
   assert.equal(cap.auth, "Bearer tok");
   assert.equal(resp.explanation.candidates.length, 2);
   assert.equal(resp.explanation.candidates[1].result, "winner");
@@ -282,16 +282,72 @@ test("explainConfig surfaces the daemon's own refusal on an unknown key", async 
 });
 
 test("explainValueText spells values the way the CLI's explanation does", () => {
-  // The web half of one renderer: config.FormatExplainValue prints an
+  // The web half of one renderer: config.FormatExplainValueForKey prints an
   // explicitly configured empty string as `""` (a bare blank would read as
-  // absent), scalars bare, composites as compact JSON.
-  assert.equal(explainValueText("codex"), "codex");
-  assert.equal(explainValueText(""), '""');
-  assert.equal(explainValueText(true), "true");
-  assert.equal(explainValueText(42), "42");
-  assert.equal(explainValueText(null), "null");
-  assert.equal(explainValueText({ claude: "/usr/bin/claude" }), '{"claude":"/usr/bin/claude"}');
-  assert.equal(explainValueText(["a", "b"]), '["a","b"]');
+  // absent), scalars bare, composites as compact JSON — and a string list
+  // under a comma-list key in the comma-joined form `af config set` accepts.
+  assert.equal(explainValueText("default_program", "codex"), "codex");
+  assert.equal(explainValueText("default_program", ""), '""');
+  assert.equal(explainValueText("default_program", true), "true");
+  assert.equal(explainValueText("default_program", 42), "42");
+  assert.equal(explainValueText("default_program", null), "null");
+  assert.equal(
+    explainValueText("default_program", { claude: "/usr/bin/claude" }),
+    '{"claude":"/usr/bin/claude"}',
+  );
+  // A composite under a key that is not comma-list stays compact JSON.
+  assert.equal(explainValueText("default_program", ["a", "b"]), '["a","b"]');
+});
+
+test("explainValueText comma-joins the comma-list keys like the CLI and TUI (#6950)", () => {
+  // Every comma-list key renders a string list in the comma-joined form
+  // `af config set <key> a,b` round-trips, matching
+  // config.FormatExplainValueForKey — the web trace shows exactly what the
+  // CLI and TUI show for the same key.
+  assert.equal(
+    explainValueText("network.cors_allowed_origins", ["https://a.example", "https://b.example"]),
+    "https://a.example,https://b.example",
+  );
+  assert.equal(
+    explainValueText("network.allowed_hosts", ["alpha.internal", "beta.internal"]),
+    "alpha.internal,beta.internal",
+  );
+  assert.equal(
+    explainValueText("limit_account_candidates", ["codex", "claude"]),
+    "codex,claude",
+  );
+  assert.equal(
+    explainValueText("account_handoff.exclude_sessions", ["maint", "scratch"]),
+    "maint,scratch",
+  );
+  // An explicitly empty list renders `""`, the same absent-vs-empty signal
+  // the CLI prints.
+  assert.equal(explainValueText("network.cors_allowed_origins", []), '""');
+});
+
+test("explainValueText keeps the JSON spelling when a comma-join would lose information", () => {
+  // FormatExplainValueForKey falls back to JSON for an element that would not
+  // survive a set->explain->set round trip: one carrying a comma, a control
+  // character, edge whitespace, or an empty entry, and for a list holding a
+  // non-string. The web renderer mirrors those guards so the trace is honest
+  // about what the file actually holds.
+  assert.equal(
+    explainValueText("network.cors_allowed_origins", ["a,b", "c"]),
+    '["a,b","c"]',
+  );
+  assert.equal(
+    explainValueText("network.cors_allowed_origins", ["a\x1bb", "c"]),
+    '["a\\u001bb","c"]',
+  );
+  assert.equal(
+    explainValueText("network.cors_allowed_origins", [" a", "b"]),
+    '[" a","b"]',
+  );
+  assert.equal(explainValueText("network.cors_allowed_origins", ["a", ""]), '["a",""]');
+  assert.equal(
+    explainValueText("network.cors_allowed_origins", ["a", 1]),
+    '["a",1]',
+  );
 });
 
 // The web half of the anti-drift guarantee.
@@ -451,4 +507,34 @@ test("a save for another key never closes the field being edited", () => {
   );
   assert.equal(shouldCloseSavedField(okStatus("auto_update"), null, true), false);
   assert.equal(shouldCloseSavedField(null, "network.listen_addr", true), false);
+});
+
+// --- project-scoped reads (#7009) ---------------------------------------------
+
+test("getConfig names the selected project only when there is one", async () => {
+  const cap = stubFetch({ entries: [entry()], path: "/p", project_root: "/srv/app" });
+  const resp = await getConfig("tok", "/srv/app");
+  assert.deepEqual(cap.body, { repo_path: "/srv/app" });
+  assert.equal(resp.project_root, "/srv/app", "the daemon's echo of the project it resolved is passed through");
+  assert.equal(resp.project_error, "");
+
+  const global = stubFetch({ entries: [entry()], path: "/p" });
+  const plain = await getConfig("tok", "");
+  assert.deepEqual(global.body, {}, "no project selected keeps today's empty request");
+  assert.equal(plain.project_root, "", "an older daemon's missing field reads as empty, never undefined");
+});
+
+test("getConfig passes the daemon's project error through", async () => {
+  stubFetch({ entries: [entry()], path: "/p", project_error: "not a git repository: /srv/gone" });
+  const resp = await getConfig("tok", "/srv/gone");
+  assert.equal(resp.project_error, "not a git repository: /srv/gone");
+  assert.equal(resp.project_root, "");
+});
+
+test("explainConfig names the project only when one was honored", async () => {
+  const cap = stubFetch({ explanation: { key: "k", value: "v", merge: "replace", precedence: [], candidates: [] }, scope: "project", running_value_checked: false });
+  await explainConfig("default_program", "tok", "/srv/app");
+  assert.deepEqual(cap.body, { key: "default_program", repo_path: "/srv/app" });
+  await explainConfig("default_program", "tok");
+  assert.deepEqual(cap.body, { key: "default_program" });
 });

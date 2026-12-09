@@ -3,7 +3,9 @@
 package git
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -37,14 +39,16 @@ func TestHookProgressOwnerScanDoesNotHoldPublicationLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	originalLoad := hookProgressOwnerLoad
-	useRelocationIdentityTimeoutForTest(t, 50*time.Millisecond)
 	entered, release, workerDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	var enteredOnce, releaseOnce, workerDoneOnce sync.Once
 	hookProgressOwnerLoad = func() (map[string]json.RawMessage, []config.RepoInstancesSkip, error) {
 		enteredOnce.Do(func() { close(entered) })
 		<-release
 		workerDoneOnce.Do(func() { close(workerDone) })
-		return originalLoad()
+		// Inconclusive on release: the flight's own bound producing that
+		// answer is covered by TestHookProgressOwnerScanIsBounded; here the
+		// publication path only needs an owner-scan failure.
+		return nil, nil, errors.New("owner scan released as inconclusive")
 	}
 	publisherDone := make(chan error, 1)
 	publisherJoined := false
@@ -60,7 +64,7 @@ func TestHookProgressOwnerScanDoesNotHoldPublicationLock(t *testing.T) {
 		if !publisherJoined {
 			<-publisherDone
 		}
-		deadline := time.Now().Add(5 * time.Second)
+		deadline := time.Now().Add(relocationTimeoutObservationBudget)
 		for {
 			hookProgressOwnerFlights.Lock()
 			active := hookProgressOwnerFlights.byHome[home]
@@ -80,13 +84,14 @@ func TestHookProgressOwnerScanDoesNotHoldPublicationLock(t *testing.T) {
 	}()
 	select {
 	case <-entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(relocationTimeoutObservationBudget):
 		t.Fatal("hook progress owner scan did not start")
 	}
 	acquired, lockErr := config.TryWithFileLock(filepath.Join(filepath.Dir(path), ".progress"), func() error { return nil })
 	if lockErr != nil || !acquired {
 		t.Fatalf("owner scan retained the publication lock: acquired=%v err=%v", acquired, lockErr)
 	}
+	releaseOnce.Do(func() { close(release) })
 	select {
 	case publishErr := <-publisherDone:
 		publisherJoined = true
@@ -94,7 +99,68 @@ func TestHookProgressOwnerScanDoesNotHoldPublicationLock(t *testing.T) {
 			t.Fatalf("inconclusive owner scan blocked journal publication: %v", publishErr)
 		}
 	case <-time.After(relocationTimeoutObservationBudget):
-		t.Fatal("stalled instances file wedged publication past the observation watchdog")
+		t.Fatal("released instances file wedged publication past the observation watchdog")
+	}
+}
+
+// TestHookProgressOwnerScanIsBounded covers the flight bound the publication
+// test above no longer exercises: a scan that never answers must time out and
+// latch, so later calls fail fast instead of re-arming around the wedge.
+func TestHookProgressOwnerScanIsBounded(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	home, err := config.GetConfigDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	originalLoad := hookProgressOwnerLoad
+	useRelocationIdentityTimeoutForTest(t, 50*time.Millisecond)
+	entered, release, workerDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var enteredOnce, releaseOnce, workerDoneOnce sync.Once
+	hookProgressOwnerLoad = func() (map[string]json.RawMessage, []config.RepoInstancesSkip, error) {
+		enteredOnce.Do(func() { close(entered) })
+		<-release
+		workerDoneOnce.Do(func() { close(workerDone) })
+		return nil, nil, errors.New("owner scan released")
+	}
+	t.Cleanup(func() { hookProgressOwnerLoad = originalLoad })
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(release) })
+		<-workerDone
+	})
+	result := make(chan error, 1)
+	go func() {
+		_, err := boundedHookProgressOwners()
+		result <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(relocationTimeoutObservationBudget):
+		t.Fatal("hook progress owner scan did not start")
+	}
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("stalled owner scan error = %v, want deadline exceeded", err)
+		}
+	case <-time.After(3 * relocationIdentityTimeout.Load()):
+		releaseOnce.Do(func() { close(release) })
+		<-result
+		t.Fatal("stalled owner scan ignored its bound")
+	}
+	// A timed-out worker still parked on the scan keeps later calls failing
+	// fast rather than letting them wait on the same wedge.
+	if _, err := boundedHookProgressOwners(); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("owner scan after a timed-out flight error = %v, want still-running deadline", err)
 	}
 	releaseOnce.Do(func() { close(release) })
+	<-workerDone
+	waitForHookTestCondition(t, relocationTimeoutObservationBudget, func() bool {
+		hookProgressOwnerFlights.Lock()
+		defer hookProgressOwnerFlights.Unlock()
+		return hookProgressOwnerFlights.byHome[home] == nil
+	}, "hook progress owner flight did not drain")
+	hookProgressOwnerLoad = originalLoad
+	if _, err := boundedHookProgressOwners(); errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("owner scan stayed latched after the stalled flight drained: %v", err)
+	}
 }

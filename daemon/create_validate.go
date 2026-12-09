@@ -1,6 +1,8 @@
 package daemon
 
 import (
+	"strings"
+
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/agentaccount"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
@@ -26,12 +28,32 @@ func validateCreateFirst(req CreateSessionRequest) error {
 	if program == "" {
 		program = cfg.DefaultProgram
 	}
-	if req.Account != "" {
+	// Trim the account so a whitespace-only value is treated as "no account"
+	// here too, rather than reaching agentaccount.Selected — which trims
+	// internally and silently returns a zero Account for whitespace, skipping
+	// the validation a non-empty value must pass.
+	if account := strings.TrimSpace(req.Account); account != "" {
 		home, err := config.GetConfigDir()
 		if err != nil {
 			return err
 		}
-		if _, err := agentaccount.Selected(home, sessionenv.AgentForCommand(program), req.Account); err != nil {
+		if _, err := agentaccount.Selected(home, sessionenv.AgentForCommand(program), account); err != nil {
+			return err
+		}
+	}
+	// The host pick is a record-independent refusal knowable from cfg.Hosts —
+	// exactly the class #5744 moved ahead of the reservation. reserveCreate can
+	// rename an archived session holding the requested title (relocating its
+	// worktree and rewriting its durable record) to free the name, and an
+	// unlisted host fails only later inside sshRuntime.Provision, after that
+	// rename has run. The local CLI already gives this refusal client-side
+	// (localCreateInputs); the daemon owns the same list here, so this is the
+	// one check the hook's doc comment promises. An empty host is "no pick"
+	// and is not an error, matching localCreateInputs and ValidateHostPick's
+	// own contract. A whitespace-only value is treated as absent for the same
+	// reason the account is trimmed above.
+	if host := strings.TrimSpace(req.Host); host != "" {
+		if err := config.ValidateHostPick(cfg.Hosts, host); err != nil {
 			return err
 		}
 	}

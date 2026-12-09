@@ -137,10 +137,24 @@ func resetAccountsJSONFlags() {
 	for _, cmd := range accountsCmd.Commands() {
 		// Every bound boolean, not just --json: `login` also binds --no-attach, and
 		// cobra keeps flag values and Changed across Execute calls, so a leaked
-		// --no-attach would silently decide a later case's branch.
+		// --no-attach would silently decide a later case's branch. The handoff
+		// verbs nest a level deeper, so their bound flags are reset the same
+		// way rather than leaking --session or --json between cases.
 		for _, name := range []string{"json", "no-attach"} {
 			if flag := cmd.Flags().Lookup(name); flag != nil {
 				_ = flag.Value.Set("false")
+				flag.Changed = false
+			}
+		}
+		for _, sub := range cmd.Commands() {
+			for _, name := range []string{"json"} {
+				if flag := sub.Flags().Lookup(name); flag != nil {
+					_ = flag.Value.Set("false")
+					flag.Changed = false
+				}
+			}
+			if flag := sub.Flags().Lookup("session"); flag != nil {
+				_ = flag.Value.Set("")
 				flag.Changed = false
 			}
 		}
@@ -296,6 +310,117 @@ func TestAccountsAddJSONSuccessEnvelope(t *testing.T) {
 	}
 	if entry.Agent != "codex" || entry.Name != "work" || entry.Dir == "" {
 		t.Fatalf("unexpected entry: %+v", entry)
+	}
+	// registration_only is always emitted (never omitempty), so the field must
+	// be present even when false — and it must match what sessionenv says for
+	// the agent, not an uncomputed zero value (#3609 review).
+	if !strings.Contains(stdout, "\"registration_only\"") {
+		t.Fatalf("envelope must emit registration_only even when false: %q", stdout)
+	}
+	if want := sessionenv.AccountRegistrationOnly("codex"); entry.RegistrationOnly != want {
+		t.Fatalf("registration_only is %v, want %v (sessionenv.AccountRegistrationOnly): %q",
+			entry.RegistrationOnly, want, stdout)
+	}
+}
+
+// TestAccountsAddJSONRegistrationOnlyAgreesWithList is the consistency guard the
+// shared accountEntry type exists for: `add --json` and `list --json` are two
+// surfaces reading the same shared struct, so the same account must not report
+// registration_only differently between them. The add path once emitted the
+// field's zero value without computing it, so it disagreed with list (and the
+// daemon) for any registration-only agent (#3609).
+func TestAccountsAddJSONRegistrationOnlyAgreesWithList(t *testing.T) {
+	home := t.TempDir()
+	addOut, _, err := runAccountsInHome(t, home, "add", "codex", "work", "--json")
+	if err != nil {
+		t.Fatalf("add failed: %v", err)
+	}
+	addEnv := requireEnvelope(t, addOut, "stdout")
+	if addEnv.Error != nil {
+		t.Fatalf("add envelope carries an error: %q", addOut)
+	}
+	var addEntry accountEntry
+	if err := json.Unmarshal(addEnv.Data, &addEntry); err != nil {
+		t.Fatalf("add envelope data is not an accountEntry: %v (%q)", err, addOut)
+	}
+
+	listOut, _, err := runAccountsInHome(t, home, "list", "codex", "--json")
+	if err != nil {
+		t.Fatalf("list failed: %v", err)
+	}
+	listEnv := requireEnvelope(t, listOut, "stdout")
+	if listEnv.Error != nil {
+		t.Fatalf("list envelope carries an error: %q", listOut)
+	}
+	var listEntries []accountEntry
+	if err := json.Unmarshal(listEnv.Data, &listEntries); err != nil {
+		t.Fatalf("list envelope data is not a list of accountEntry: %v (%q)", err, listOut)
+	}
+	if len(listEntries) != 1 {
+		t.Fatalf("expected one account, got %d: %q", len(listEntries), listOut)
+	}
+	if addEntry.RegistrationOnly != listEntries[0].RegistrationOnly {
+		t.Fatalf("add and list disagree on registration_only for the same account: add=%v list=%v\nadd: %q\nlist: %q",
+			addEntry.RegistrationOnly, listEntries[0].RegistrationOnly, addOut, listOut)
+	}
+}
+
+// TestAccountsAddJSONReportsRegistrationOnlyForUnprovenAgent is the case that
+// catches the bug: an agent on the roster without a launch proof is
+// registration-only, so `add --json` must report registration_only:true — not
+// the uncomputed false the add path once emitted. No real agent is in that
+// state today (claude, codex, and gemini are all launch-proven), so the test
+// rosters a throwaway agent the way internal/sessionenv's own tests do.
+func TestAccountsAddJSONReportsRegistrationOnlyForUnprovenAgent(t *testing.T) {
+	restore := sessionenv.RosterUnprovenAgentForTest("probeagent", "PROBEAGENT_HOME",
+		"https://github.com/sachiniyer/agent-factory/issues/9999")
+	t.Cleanup(restore)
+
+	home := t.TempDir()
+	addOut, _, err := runAccountsInHome(t, home, "add", "probeagent", "work", "--json")
+	if err != nil {
+		t.Fatalf("add failed: %v", err)
+	}
+	addEnv := requireEnvelope(t, addOut, "stdout")
+	if addEnv.Error != nil {
+		t.Fatalf("success envelope carries an error: %q", addOut)
+	}
+	var addEntry accountEntry
+	if err := json.Unmarshal(addEnv.Data, &addEntry); err != nil {
+		t.Fatalf("envelope data is not an accountEntry: %v (%q)", err, addOut)
+	}
+	if addEntry.Agent != "probeagent" || addEntry.Name != "work" || addEntry.Dir == "" {
+		t.Fatalf("unexpected entry: %+v", addEntry)
+	}
+	// The field is always emitted, never omitempty — so it must be present even
+	// when true, and it must be true for a registration-only agent.
+	if !strings.Contains(addOut, "\"registration_only\"") {
+		t.Fatalf("envelope must emit registration_only: %q", addOut)
+	}
+	if !addEntry.RegistrationOnly {
+		t.Fatalf("add --json must report registration_only:true for a registration-only agent: %q", addOut)
+	}
+
+	// The same account via list --json must agree: the shared type cannot drift
+	// between the two surfaces.
+	listOut, _, err := runAccountsInHome(t, home, "list", "probeagent", "--json")
+	if err != nil {
+		t.Fatalf("list failed: %v", err)
+	}
+	listEnv := requireEnvelope(t, listOut, "stdout")
+	var listEntries []accountEntry
+	if err := json.Unmarshal(listEnv.Data, &listEntries); err != nil {
+		t.Fatalf("list envelope data is not a list of accountEntry: %v (%q)", err, listOut)
+	}
+	if len(listEntries) != 1 {
+		t.Fatalf("expected one account, got %d: %q", len(listEntries), listOut)
+	}
+	if !listEntries[0].RegistrationOnly {
+		t.Fatalf("list --json must also report registration_only:true: %q", listOut)
+	}
+	if addEntry.RegistrationOnly != listEntries[0].RegistrationOnly {
+		t.Fatalf("add and list disagree on registration_only: add=%v list=%v\nadd: %q\nlist: %q",
+			addEntry.RegistrationOnly, listEntries[0].RegistrationOnly, addOut, listOut)
 	}
 }
 

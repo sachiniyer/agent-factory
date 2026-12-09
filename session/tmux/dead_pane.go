@@ -34,219 +34,20 @@ import (
 // still has it as a session id, so while the pid is not a live process, every
 // process whose SID equals it was started inside that pane.
 
-// paneFieldSeparator keeps pane fields positional. tmux prints an unset field as
-// nothing, so a whitespace split would shift later fields left. Every field is
-// numeric, a pty name, or a predicate digit — none can contain the separator.
-const paneFieldSeparator = "|"
-
-// paneRowFormat is what the teardown asks list-panes and display-message for.
-// The third field concatenates every value tmux reports only after reaping the
-// root, so it is non-empty exactly when the root is known to be gone. The
-// fourth carries the pane's @af_pane_pid identity stamp: tmux ≥3.8 empties
-// pane_pid once the root exits (#5319), and the stamp is how a held dead pane
-// still names its root. The last three fields are the stamp's freshness proof
-// — the deaths counter, the live pty name, and the command pin — because a
-// pane option outlives the pane incarnation that wrote it (see paneStampPID).
-//
-// A reply without the separator is a bare pane_pid, which is what a tmux that
-// cannot expand the later fields, or a test executor, returns. It reads as a
-// live pane, the behaviour from before #4479.
-const paneRowFormat = "#{pane_pid}" + paneFieldSeparator + "#{pane_dead}" + paneFieldSeparator +
-	"#{pane_dead_status}#{pane_dead_signal}#{pane_dead_time}" + paneFieldSeparator + "#{" + PanePidMarker + "}" +
-	paneFieldSeparator + "#{" + paneDeathsMarker + "}" + paneFieldSeparator + "#{pane_tty}" +
-	paneFieldSeparator + paneCommandMatchField
-
-// paneCommandMatchField asks the server — not the row — whether the pane's
-// recorded start command is still the exact command the stamp pinned: one
-// digit, answered by == equality rather than a substring match, so a foreign
-// respawn whose argv merely contains a launch marker still answers 0. The
-// comparison runs server-side because the recorded command is free-form text
-// that can contain both spaces and the field separator.
-const paneCommandMatchField = "#{==:#{" + paneCommandMarker + "},#{pane_start_command}}"
-
-// paneRow is one pane of a list-panes or display-message reply.
-type paneRow struct {
-	pid int
-	// dead: tmux holds the pane after its terminal closed.
-	dead bool
-	// reaped: tmux collected the root, so the pid no longer names it.
-	reaped bool
-}
-
-func parsePaneRow(field string) (paneRow, error) {
-	parts := strings.Split(strings.TrimSpace(field), paneFieldSeparator)
-	row := paneRow{}
-	if len(parts) > 1 {
-		row.dead = strings.TrimSpace(parts[1]) == "1"
-	}
-	if len(parts) > 2 {
-		row.reaped = row.dead && strings.TrimSpace(parts[2]) != ""
-	}
-	// The stamp is a fallback authority only, consulted when tmux itself can
-	// no longer answer: a held dead pane on tmux ≥3.8 reports the pane_pid
-	// FIELD EMPTY. A populated pane_pid is tmux's own maintained value and
-	// always wins — after a respawn-pane the new root has a different pid
-	// while the old stamp is simply stale — so the two are never compared
-	// against each other, only substituted. A malformed pane_pid stays
-	// malformed; only an empty one is the tmux ≥3.8 shape the stamp exists
-	// to cover. And the stamp counts only while it still names the pane's
-	// current incarnation — pane options outlive respawn-pane, so paneStampPID
-	// proves the stamp was written by the run that most recently died.
-	stampPID, verdict := 0, stampUnusable
-	if len(parts) > 3 {
-		var deaths, tty, cmdMatch string
-		if len(parts) > 4 {
-			deaths = strings.TrimSpace(parts[4])
-		}
-		if len(parts) > 5 {
-			tty = strings.TrimSpace(parts[5])
-		}
-		if len(parts) > 6 {
-			cmdMatch = strings.TrimSpace(parts[6])
-		}
-		stampPID, verdict = paneStampPID(strings.TrimSpace(parts[3]), deaths, tty, cmdMatch)
-	}
-	panePIDRaw := strings.TrimSpace(parts[0])
-	pid, err := strconv.Atoi(panePIDRaw)
-	switch {
-	case err == nil:
-		// pane_pid answered; the stamp is never consulted.
-	case panePIDRaw == "" && verdict == stampFresh:
-		pid = stampPID
-	case panePIDRaw == "" && row.dead && verdict == stampPending:
-		return paneRow{}, fmt.Errorf("dead pane carries a %s stamp for root %d whose incarnation proof is one counter short — tmux reports pane_dead before its queued pane-died hook increments the deaths counter, so the hook has not counted the death yet and the process tree cannot be proven — the workspace is left intact; the recorded kill is retried automatically once the session is gone from tmux, and `af sessions kill` re-run drives the same teardown to completion: %w", PanePidMarker, stampPID, errPaneStampPending)
-	case panePIDRaw == "" && row.dead && verdict == stampStale:
-		return paneRow{}, fmt.Errorf("dead pane carries a %s stamp for root %d from an earlier incarnation — the pane was respawned or its stamp write failed, so its process tree cannot be proven — the workspace is left intact; the recorded kill is retried automatically once the session is gone from tmux, and `af sessions kill` re-run drives the same teardown to completion", PanePidMarker, stampPID)
-	case panePIDRaw == "" && row.dead && stampPID > 0:
-		return paneRow{}, fmt.Errorf("dead pane carries a %s stamp for root %d that predates the incarnation proof, so its process tree cannot be proven — the workspace is left intact; the recorded kill is retried automatically once the session is gone from tmux, and `af sessions kill` re-run drives the same teardown to completion", PanePidMarker, stampPID)
-	case panePIDRaw == "" && row.dead:
-		return paneRow{}, fmt.Errorf("dead pane reports no pane_pid and no %s stamp; it predates pid stamping or was not created by af, so its process tree cannot be proven — the workspace is left intact; the recorded kill is retried automatically once the session is gone from tmux, and `af sessions kill` re-run drives the same teardown to completion", PanePidMarker)
-	default:
-		return paneRow{}, fmt.Errorf("invalid pane pid %q", field)
-	}
-	row.pid = pid
-	return row, nil
-}
-
-// paneStampVerdict is paneStampPID's ruling on the stamp read from one row:
-// how far the incarnation proof got, and specifically whether its only
-// shortfall is a counter the queued pane-died hook has not run yet (#5335).
-type paneStampVerdict int
-
-const (
-	// stampUnusable means the stamp names nobody: unset, malformed, or a
-	// non-positive pid — the pane reads exactly like an unstamped one.
-	stampUnusable paneStampVerdict = iota
-	// stampLegacy means a readable stamp carrying no incarnation bundle at
-	// all — a bare pid written before the proof fields existed. It cannot
-	// name the current incarnation, but unlike a stale bundle nothing in it
-	// positively contradicts the current run either. Evidence that does not
-	// come from the stamp — tmux's own collected status — may stand beside
-	// it; the stamped pid itself stays unusable, exactly like an unstamped
-	// pane's.
-	stampLegacy
-	// stampStale means a readable stamp that cannot name the pane's current
-	// incarnation: a deaths gap that is not 0-or-1, a moved pty, or a
-	// replaced start command — a respawn, or a stamp write that never
-	// landed.
-	stampStale
-	// stampPending means every freshness input matches except the deaths
-	// counter, whose gap is exactly 0 — the pane-died hook has not counted
-	// this death yet, not a stale record. tmux reports pane_dead before the
-	// queued hook runs (#5335), so a reader that can wait re-reads the row
-	// until the hook lands; one that cannot must treat the stamp as still
-	// unproven, never as proven-false.
-	stampPending
-	// stampFresh means the stamp names the run that most recently died:
-	// deaths gap exactly one, pty and command pins intact.
-	stampFresh
-)
-
-// errPaneStampPending marks a dead-pane row whose stamp is provable on every
-// input but the deaths counter — the pane-died hook has not run yet (#5335).
-// panePID re-reads on this error instead of refusing; by the time it escapes,
-// the wait deadline has passed and the message stands as the refusal.
-var errPaneStampPending = errors.New("the pane-died hook has not counted the death")
-
-// paneStampPID extracts the pane-root pid a @af_pane_pid stamp recorded —
-// "<pid>:<deaths>:<pane_tty>" — and rules on whether it still names the
-// pane's current incarnation. The pane option outlives the run that wrote it
-// (respawn-pane keeps the pane struct and its options), so three proofs must
-// all hold before the pid is trusted:
-//
-//   - deathsNow == stamped deaths + 1: the pane-died hook bumps the counter
-//     on every natural root exit, so a stamp from an earlier run shows a
-//     wider gap. A gap of exactly 0 is the one case that is NOT stale: the
-//     hook runs on tmux's command queue and pane_dead is observable first
-//     (#5335), so a fresh pane's own death can still be uncounted — that is
-//     stampPending, and it resolves when the queued hook runs.
-//   - stamp tty == the pane's reported tty: every respawn allocates a fresh
-//     pty. The name is only corroborating evidence — `respawn-pane -k` frees
-//     the devpts index before allocating the replacement and Linux can
-//     reissue the same pathname to the new allocation (#5328 review), so a
-//     matching name alone proves nothing. What normally makes the stale
-//     record unreachable for a re-run is the shim's restamp-or-die
-//     (sessionenv.stampPaneRootPid): a respawn re-executes the shim, which
-//     either lands a fresh bundle or, when the option provably still names
-//     an earlier run, exits without running the command. The accepted
-//     residual is the shim that can neither write nor read the option at
-//     all — manual `respawn-pane -e` sabotage of the pane env — which
-//     launches anyway because a first launch must never die over
-//     bookkeeping; a stale record that survives these pins is bounded to
-//     the stamped session's own earlier run.
-//   - cmdMatch == "1": the pane's recorded start command still byte-equals
-//     the command the stamp pinned, so a replacement respawn — even one
-//     whose argv happens to contain a launch marker — fails it, while an
-//     identical commandless re-run re-executed the shim and restamped.
-//
-// A stamp written before the incarnation proof existed — a bare pid with no
-// second colon — is stampLegacy: it fails every proof it was never given
-// rather than contradicting one, so readers choose how much that absence
-// costs. A bundle that did set out to carry the proof and is malformed still
-// fails closed as stale. A deaths field left empty at stamp time is the
-// counter's unset state, i.e. zero.
-func paneStampPID(stamp, deathsNow, ttyNow, cmdMatch string) (int, paneStampVerdict) {
-	pidRaw, rest, hasRest := strings.Cut(stamp, ":")
-	pid, err := strconv.Atoi(pidRaw)
-	if err != nil || pid <= 0 {
-		return 0, stampUnusable
-	}
-	if !hasRest {
-		// A bare pid is a stamp written before the incarnation proof
-		// existed: readable, but unprovable — it cannot name the current
-		// incarnation, only fail the proofs it was never given. That is
-		// weaker than a stale bundle, which DID carry the proof and
-		// contradicted it.
-		return pid, stampLegacy
-	}
-	deathsRaw, ttyRaw, ok := strings.Cut(rest, ":")
-	if !ok {
-		return pid, stampStale
-	}
-	stampedDeaths := 0
-	if deathsRaw != "" {
-		stampedDeaths, err = strconv.Atoi(deathsRaw)
-		if err != nil || stampedDeaths < 0 {
-			return pid, stampStale
-		}
-	}
-	current := 0
-	if deathsNow != "" {
-		current, err = strconv.Atoi(deathsNow)
-		if err != nil || current < 0 {
-			return pid, stampStale
-		}
-	}
-	pins := ttyRaw == ttyNow && cmdMatch == "1"
-	switch gap := current - stampedDeaths; {
-	case gap == 1 && pins:
-		return pid, stampFresh
-	case gap == 0 && pins:
-		return pid, stampPending
-	default:
-		return pid, stampStale
-	}
-}
+// errDeadPaneOwnershipAmbiguous marks the refusal a held dead pane's live pid
+// gets when neither the marker nor the row can prove the pid is still this
+// session's own pane root (#7988): the answering server cannot report the
+// death fields that would prove tmux still holds it (tmux <3.3, or a reply
+// that cannot name its server), and the pid carries no AF_SESSION marker. It
+// is a sentinel because the ownership decision must OUTLIVE the attempt that
+// found it: every kill-session path — close, the verified-incarnation reap,
+// the failed-start cleanup — refuses to run on this signal, exactly the rule
+// CleanupSessions already follows for an incompletely captured session. The
+// row and the session stay, so the next teardown attempt re-decides the same
+// evidence instead of dropping the record over a live process, and a
+// non-waiting Close() keeps the refusal in its returned error rather than
+// discarding it with the other capture failures.
+var errDeadPaneOwnershipAmbiguous = errors.New("a dead pane's live pid cannot be proven to be the session's own pane root")
 
 // deadPaneProcesses resolves one held dead pane for the process capture.
 //
@@ -255,7 +56,16 @@ func paneStampPID(stamp, deathsNow, ttyNow, cmdMatch string) (int, paneStampVerd
 // processes that outlived a root that is gone. A nil procs with asLive false
 // means nothing of this pane can still be running. An error means the pane's
 // process set could not be established, and the capture reports it as such.
-func deadPaneProcesses(snap map[int]proctree.Process, sanitizedName string, row paneRow) (procs []proctree.Process, asLive bool, err error) {
+//
+// prove is the capture's lazy server-identity corroboration (#8032): every
+// verdict that reads "the pid is not the named server's child" as a
+// determinate reuse or foreign process requires the named server proven the
+// same live instance first — tied to the snapshot's own record of that pid
+// by StartID, so a pid reissued to a new server cannot stand in for the
+// instance that produced the row — because a server that died without
+// reaping orphans its still-running pane root to init, which reads
+// identically.
+func deadPaneProcesses(snap map[int]proctree.Process, sanitizedName string, row paneRow, prove deadPaneServerProof) (procs []proctree.Process, asLive bool, err error) {
 	_, present := snap[row.pid]
 	switch {
 	case present && row.reaped:
@@ -266,17 +76,109 @@ func deadPaneProcesses(snap map[int]proctree.Process, sanitizedName string, row 
 			sanitizedName, row.pid)
 		return nil, false, nil
 	case present:
-		// Not reaped, so tmux still holds the pid as its child: normally the
-		// root, still running after its terminal closed. tmux older than 3.3
-		// never reports a signal death, though, so there the pid may have been
-		// reaped and reused. A launch marker naming a different session proves
-		// that. Without one, the live-root checks decide.
-		if marker, status := proctree.LookupEnv(row.pid, EnvMarkerSession); status == proctree.EnvFound && marker != sanitizedName {
+		// Not reaped. Where the answering server reports the death fields
+		// (tmux ≥3.3 — row.deathFields, read off the same row), an unreaped
+		// row PROVES tmux still holds the pid as this pane's child: the kernel
+		// cannot have reissued it, so the live pid is still this pane's root
+		// and needs no marker. Where the row cannot prove that (tmux older
+		// than 3.3 never reports a signal death, so an unreaped row there
+		// cannot tell "root still running" from "reaped and reused", and a
+		// reply that cannot name its server reads the same way), the live pid
+		// may instead be a reuse — including the unmarked pane root of another
+		// session on the same server, which the live-root checks in reap.go
+		// cannot tell from this session's own pane root (both are direct
+		// children of a tmux server). The fail-closed direction the sibling
+		// row.reaped arm already takes applies to that second kind: a launch
+		// marker naming THIS session is the only positive proof the live pid
+		// could still be ours — and even it must be re-proven against the
+		// launch identity, because the name alone is reusable by a
+		// same-titled session from another AF home (#8007). A marker naming
+		// ANOTHER session is a determinate
+		// foreign process — the pane is not captured and the teardown
+		// proceeds with an empty capture. One more shape is determinate
+		// before the marker ever matters: an unreaped pane root stays a
+		// DIRECT CHILD of its tmux server until tmux reaps it — but only
+		// while that server still runs. A server that dies without
+		// reaping orphans its still-running pane root to init, which
+		// reads identically to a kernel reissue (#8032). So a live pid
+		// the snapshot shows is not such a child is a determinate reuse
+		// — the same empty capture the reaped arm returns, never the
+		// ambiguity sentinel (#8010) — only when the server the row names
+		// is corroborated as the same live instance: its socket bound to
+		// the pid, and the resolve's StartID matching the snapshot's own
+		// record of that pid — the instance fields a pid reissued to a
+		// new server cannot fake (#8040).
+		// Anything less — no server named, a server gone, an instance the
+		// resolve cannot prove — is the ambiguous refusal, never the
+		// empty capture. An ABSENT or unreadable marker
+		// on a pid that IS still a tmux child is ambiguous — a pre-marker
+		// session, a root that exec'd under env -i, a setuid root, or a
+		// transient env-read failure all leave this session's own pane
+		// root unmarked — so unlike a mismatched marker it surfaces as a
+		// capture error carrying errDeadPaneOwnershipAmbiguous:
+		// kill-session then does not run at all (close, the verified-
+		// incarnation reap, and the failed-start cleanup all refuse on that
+		// signal — the rule CleanupSessions already follows), so the row and
+		// the session outlive the attempt and every retry re-decides the same
+		// evidence while that process lives. The markerless-occupant backstop
+		// — the vanished-session marker scan in closeAndWaitForPaneExit — is
+		// the retry's check for a session that disappears anyway; it does not
+		// engage on this call.
+		marker, status := proctree.LookupEnv(row.pid, EnvMarkerSession)
+		switch {
+		case status == proctree.EnvFound && marker == sanitizedName:
+			if row.deathFields {
+				// The answering server reports the death fields (tmux
+				// ≥3.3), so an unreaped row already proves tmux still
+				// holds the pid as THIS pane's child — reuse is
+				// impossible, so the pid IS this pane's root whatever
+				// its environment says, and the launch identity is not
+				// needed (#8008). The proof below gates only the rows
+				// that cannot prove the hold.
+				return nil, true, nil
+			}
+			// The name marker alone does not make the pid this pane's
+			// root: it carries only the reusable session name, so a pid
+			// reused by a same-titled session from ANOTHER AF home — on
+			// another tmux server — matches it too (#8007). Its launch
+			// identity must prove it is this launch's own root.
+			own, err := deadPaneOwnRootProof(snap, sanitizedName, row, prove)
+			return nil, own, err
+		case status == proctree.EnvFound:
 			log.InfoLog.Printf("tmux session %s: dead pane pid %d belongs to session %s; not capturing it",
 				sanitizedName, row.pid, marker)
 			return nil, false, nil
+		case row.deathFields:
+			// tmux still holds the pid: it is this pane's root, no reuse
+			// possible, so no marker is needed to accept it.
+			return nil, true, nil
+		case !paneRootStillServerChild(snap, row) && deadPaneServerStillSameInstance(snap, prove, row):
+			// An unreaped pane root stays a direct child of its tmux
+			// server until tmux reaps it — while that server still runs.
+			// Under a corroborated live server a live pid that is not
+			// such a child is a determinate reuse — the same empty
+			// capture the reaped arm returns, never the ambiguity
+			// sentinel (#8010's speed-up, kept where it is sound).
+			log.InfoLog.Printf("tmux session %s: dead pane pid %d is no longer a tmux server's child; not capturing it",
+				sanitizedName, row.pid)
+			return nil, false, nil
+		case !paneRootStillServerChild(snap, row):
+			// Not a server child, and the server the row names cannot be
+			// corroborated as the same live instance — gone, reissued,
+			// unprovable, or never named at all. A server that dies
+			// without reaping orphans its still-running pane root to
+			// init, which reads identically to a kernel reissue (#8032),
+			// so the empty capture is not determinate: the row is kept
+			// and kill-session does not run.
+			log.InfoLog.Printf("tmux session %s: dead pane pid %d is not a tmux server's child and its named server cannot be corroborated; keeping the session",
+				sanitizedName, row.pid)
+			return nil, false, deadPaneUnprovenServerRefusal(sanitizedName, row)
+		default:
+			log.InfoLog.Printf("tmux session %s: dead pane pid %d does not carry this session's marker; not capturing it",
+				sanitizedName, row.pid)
+			return nil, false, fmt.Errorf("tmux session %s: dead pane pid %d carries no %s marker, so af cannot tell whether it belongs to this session — the workspace is left intact and the session was not killed, so the ownership decision survives for the retry; if pid %d does belong to this session, stop it, then re-run `af sessions kill`: %w",
+				sanitizedName, row.pid, EnvMarkerSession, row.pid, errDeadPaneOwnershipAmbiguous)
 		}
-		return nil, true, nil
 	}
 	members := proctree.SessionMembers(snap, row.pid)
 	if len(members) == 0 || pidGone(row.pid) {
@@ -303,6 +205,46 @@ func deadPaneProcesses(snap map[int]proctree.Process, sanitizedName string, row 
 	}
 }
 
+// paneRootStillServerChild reports whether the live pid could still be the
+// held pane's root: an unreaped pane root stays a direct child of its tmux
+// server until tmux reaps it, so the snapshot's parent link decides. Where
+// the row names its server (row.server.PID, the #{pid} the answering server
+// evaluated) the parent must be that pid. Where it cannot, the parent must
+// still read as A tmux server — the same identification the live-root check
+// in reap.go makes — because a pane root's parent is never anything else,
+// and a parent the snapshot cannot show at all cannot be a live server.
+// Reading the pid as not-such-a-child is what makes the reuse determinate
+// (#8010): a kernel reissue under a non-tmux parent (or under a DIFFERENT
+// tmux server, which a session-row server pin already rules out) can never
+// have been this pane's still-held root.
+func paneRootStillServerChild(snap map[int]proctree.Process, row paneRow) bool {
+	ppid := snap[row.pid].PPID
+	if row.server.PID > 0 {
+		return ppid == row.server.PID
+	}
+	parent, ok := snap[ppid]
+	return ok && strings.HasPrefix(parent.Comm, "tmux")
+}
+
+// deadPaneUnprovenServerRefusal is the ambiguous refusal a not-a-server-child
+// verdict fails closed to when the row's named server cannot be corroborated
+// as the same live instance: an unreaped pane root that outlived its server
+// orphans to init and reads identically to a kernel reissue (#8032). Every
+// refusal names the session, the suspect pid, and the operator's way out.
+// It does NOT promise the retry re-decides: once the server is gone the row
+// is gone, and the vanished-session sweep seeds candidates only from the
+// marker scan, so an UNMARKED pid — this arm's shape — is invisible to a
+// later attempt (#8032 stays open on that shape). Stopping the pid is the
+// way out that holds either way.
+func deadPaneUnprovenServerRefusal(sanitizedName string, row paneRow) error {
+	link := fmt.Sprintf("the tmux server %d its row names cannot be proven still alive as the same instance", row.server.PID)
+	if row.server.PID <= 0 {
+		link = "its row names no answering tmux server to corroborate"
+	}
+	return fmt.Errorf("tmux session %s: dead pane pid %d carries no %s marker and is not a tmux server's child, but %s — a server that dies without reaping orphans its still-running pane root to init, which reads identically — so af cannot tell whether the pid belongs to this session; the workspace is left intact and the session was not killed. If pid %d does belong to this session, stop it, then re-run `af sessions kill` — an unmarked pid cannot be re-decided by a later attempt once its server is gone: %w",
+		sanitizedName, row.pid, EnvMarkerSession, link, row.pid, errDeadPaneOwnershipAmbiguous)
+}
+
 // pidGone reports whether no process has this pid. EPERM means one does.
 func pidGone(pid int) bool {
 	return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
@@ -315,9 +257,10 @@ var paneRootGone = pidGone
 // paneRowHasNoPane recognizes the reply a missing session produces on this
 // multi-field format: every pane-sourced field empty. Field 1 — pane_dead —
 // is the discriminator because it is a boolean tmux always answers for a real
-// pane, while on an empty target it stays empty; the only non-empty field in
-// the missing-session reply is the trailing command-equality digit, which is
-// "1" even there (empty == empty). Measured on tmux 3.8: `||||||1`. A bare
+// pane, while on an empty target it stays empty; the non-empty fields in the
+// missing-session reply are only the command-equality digit, which is "1"
+// even there (empty == empty), and the server-global trailing fields that
+// answer without a session. Measured on tmux 3.8: `||||||1||3.8`. A bare
 // pane_pid reply has no separator at all and is not this shape.
 func paneRowHasNoPane(trimmed string) bool {
 	parts := strings.Split(trimmed, paneFieldSeparator)
@@ -379,6 +322,7 @@ func (t *TmuxSession) readPaneRow(budget time.Duration) (paneRow, error) {
 	// kill-session is even attempted.
 	ctx, cancel := tmuxTimeoutContextWithin(budget)
 	defer cancel()
+	deadline, _ := ctx.Deadline()
 	output, err := t.outputTmuxBounded(ctx, "display-message", "-p", "-t", ExactTarget(t.sanitizedName), paneRowFormat)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -409,6 +353,20 @@ func (t *TmuxSession) readPaneRow(budget time.Duration) (paneRow, error) {
 	if row.pid <= 0 {
 		return paneRow{}, fmt.Errorf("unexpected pane pid output %q", string(output))
 	}
+	// The pane query answered — stamp the server it answered from (#7469)
+	// here, while the row is in hand: callers that return early because the
+	// root is already gone or uninspectable would otherwise leave a stale
+	// record standing, and a replacement server's own survivors would then
+	// be judged foreign against the old identity (Codex on #7469). The
+	// socket is no row field (R5): merge the corroborated single-value read
+	// so the stamped record is complete, or stays incomplete — never wrong.
+	// That read spends only what this row's budget has LEFT — it is part of
+	// this bounded read, never a fresh deadline stacked after it (#7581
+	// item 4); an exhausted budget leaves the record incomplete.
+	row.server = corroboratedServerSocket(row.server, func() (int, string, error) {
+		return readSocketPIDWithin(t, time.Until(deadline))
+	})
+	t.noteServerIdentity(row.server, time.Until(deadline))
 	return row, nil
 }
 
@@ -421,15 +379,38 @@ func (t *TmuxSession) readPaneRow(budget time.Duration) (paneRow, error) {
 func (t *TmuxSession) PaneRootProcess() (proctree.Process, error) {
 	row, err := t.panePID()
 	if err != nil {
+		if errors.Is(err, errPaneQueryFoundNoPane) {
+			// tmux ANSWERED — the session reports no pane, so no live
+			// root. That is the same class as a held dead pane: answered,
+			// no live root (#7491 item 4).
+			t.reconcilePaneRootEvidence(paneRootAnswer{keep: paneRootKeepExited})
+		} else {
+			t.reconcilePaneRootEvidence(paneRootAnswer{keep: paneRootKeepUnanswered})
+		}
 		return proctree.Process{}, err
 	}
 	if row.dead {
+		// tmux answered that the pane's root already exited — answered,
+		// no live root — not an unanswerable query (#7491 item 4).
+		t.reconcilePaneRootEvidence(paneRootAnswer{keep: paneRootKeepExited})
 		return proctree.Process{}, fmt.Errorf("tmux session %s: pane root is a held dead pane", t.sanitizedName)
 	}
 	proc, err := proctree.Lookup(row.pid)
 	if err != nil {
+		if proctreeErrIsGone(err) {
+			// The pid tmux named is absent from the process table —
+			// answered, no live root (#7491 item 4).
+			t.reconcilePaneRootEvidence(paneRootAnswer{keep: paneRootKeepExited})
+		} else {
+			t.reconcilePaneRootEvidence(paneRootAnswer{keep: paneRootKeepUnanswered})
+		}
 		return proctree.Process{}, fmt.Errorf("cannot inspect pane root pid %d: %w", row.pid, err)
 	}
+	// Stamp the resolved root as this session's membership evidence (#7435
+	// item 5): every launch/reattach boundary resolves through here, so the
+	// vanished-session sweep can admit only what the recorded root's kernel
+	// session still leads — never an env-marker scan's unverifiable finds.
+	t.reconcilePaneRootEvidence(paneRootAnswer{resolved: proc})
 	return proc, nil
 }
 
@@ -445,25 +426,78 @@ func (t *TmuxSession) PaneRootProcess() (proctree.Process, error) {
 func (t *TmuxSession) PaneRootProcessMatches(pid int, startID uint64) (bool, error) {
 	// A restore pass primes one server-wide listing (#6423): a session that is in
 	// it answers from there, in place of its own list-panes.
-	if rows, ok := currentSnapshot().paneRows(t.sanitizedName); ok {
-		return paneRowsHoldRoot(rows, pid, startID)
+	if snap := currentSnapshot(); snap != nil {
+		if rows, ok := snap.paneRows(t.sanitizedName); ok {
+			holds, err := paneRowsHoldRoot(rows, pid, startID)
+			if err == nil && holds {
+				// The same confirmed match the list-panes path stamps
+				// below — the funnel takes the verdict, not the transport
+				// (#7484 item 3). The socket corroboration comes from the
+				// snapshot's own once-per-capture read, so the restore
+				// batch spends zero subprocesses per session (Codex on
+				// #7469).
+				t.reconcilePaneRootEvidence(paneRootAnswer{
+					resolved: proctree.Process{PID: pid, StartID: startID},
+				})
+				// The snapshot carries no caller deadline — the proof's
+				// bound is the flat command timeout (#7581 item 4).
+				t.noteServerIdentity(corroboratedServerSocket(
+					serverFromPaneRows(rows), snap.serverSocketPID), tmuxCommandTimeout)
+			}
+			return holds, err
+		}
 	}
 	ctx, cancel := tmuxTimeoutContext()
 	defer cancel()
 	output, err := t.outputTmuxBounded(ctx, "list-panes", "-s", "-t", ExactTarget(t.sanitizedName), "-F", paneRowFormat)
 	if err != nil {
 		if ctx.Err() != nil {
+			t.reconcilePaneRootEvidence(paneRootAnswer{keep: paneRootKeepUnanswered})
 			return false, fmt.Errorf("%w: list-panes for %s after %s", ErrTmuxTimeout, t.sanitizedName, tmuxCommandTimeout)
 		}
 		if missingTmuxSession(err, t.sanitizedName) {
+			// tmux ANSWERED — this session is absent, so no live root
+			// (#7491 item 4).
+			t.reconcilePaneRootEvidence(paneRootAnswer{keep: paneRootKeepExited})
 			return false, errPaneQueryFoundNoPane
 		}
+		t.reconcilePaneRootEvidence(paneRootAnswer{keep: paneRootKeepUnanswered})
 		return false, fmt.Errorf("failed to list session panes: %w", err)
 	}
 	if strings.TrimSpace(string(output)) == "" {
+		t.reconcilePaneRootEvidence(paneRootAnswer{keep: paneRootKeepExited})
 		return false, errPaneQueryFoundNoPane
 	}
-	return paneRowsHoldRoot(strings.Fields(string(output)), pid, startID)
+	holds, err := paneRowsHoldRoot(splitPaneRows(string(output)), pid, startID)
+	if err != nil {
+		t.reconcilePaneRootEvidence(paneRootAnswer{keep: paneRootKeepUnanswered})
+	}
+	if err == nil && holds {
+		// A confirmed match re-proves the recorded root on THIS session —
+		// the same kernel identity PaneRootProcess stamps, so a reattach
+		// leaves the vanished-session sweep its evidence too (#7435 R2).
+		t.reconcilePaneRootEvidence(paneRootAnswer{
+			resolved: proctree.Process{PID: pid, StartID: startID},
+		})
+		// The socket corroboration spends what the list-panes ctx had LEFT
+		// — part of this bounded read, never a fresh deadline after it
+		// (#7581 item 4).
+		deadline, _ := ctx.Deadline()
+		t.noteServerIdentity(corroboratedServerSocket(
+			serverFromPaneRows(splitPaneRows(string(output))),
+			func() (int, string, error) {
+				return readSocketPIDWithin(t, time.Until(deadline))
+			}), time.Until(deadline))
+	}
+	return holds, err
+}
+
+// PaneQueryFoundNoPane reports whether err is a pane query that tmux ANSWERED
+// with no pane at all — a session that no longer exists. Unlike every other
+// pane-query failure it is an answer, not an unanswerable probe, so a caller
+// settling "is the recorded process still here?" may treat it as "no" (#7123).
+func PaneQueryFoundNoPane(err error) bool {
+	return errors.Is(err, errPaneQueryFoundNoPane)
 }
 
 // paneRowsHoldRoot is PaneRootProcessMatches' verdict over a session's pane rows,
@@ -527,7 +561,9 @@ func paneRowsHoldRoot(fields []string, pid int, startID uint64) (bool, error) {
 // the oldest tmux af supports.
 //
 // The known contract matches ProbeSession: known=false means tmux could not
-// answer (timeout, socket policy), never that the pane is alive. status is
+// name a live pane — a timeout, a socket-policy failure, or the
+// answered-but-pane-less reply a KILLED SESSION produces while the tmux server
+// stays alive (readPaneExit) — never that the pane is alive. status is
 // meaningful only when statusKnown: a signal death, a tmux too old to report
 // the field, or a root tmux did not collect within paneStatusWait leaves it
 // unknown.
@@ -686,7 +722,21 @@ func (t *TmuxSession) readPaneExit(budget time.Duration) (exit paneExit, uncolle
 		return ""
 	}
 	if field(0) != "1" {
-		return paneExit{known: true}, false
+		// pane_dead != "1" is a LIVE pane ("0") — unless tmux answered with
+		// no pane at all. That is the shape a KILLED SESSION produces while the
+		// tmux server stays alive: display-message answers exit 0 with every
+		// pane-sourced field empty (only the server-global fields — version,
+		// the command-equality digit "1" from empty==empty — fill). readPaneRow
+		// classifies the identical reply as errPaneQueryFoundNoPane (#7469);
+		// folding it into known:true (alive) here made a vanished-session
+		// process tab read as a still-running command forever, so its Tab.Exit
+		// was never recorded while the daemon stayed live. pane_pid (field 4)
+		// is the discriminator: tmux always populates it for a real pane, so an
+		// empty one on this branch is the answered-but-pane-less reply — known:
+		// false, the same fail-safe direction a timeout takes ("tmux could not
+		// say the pane is alive"), leaving a caller to stamp a proven absence.
+		alive := field(4) != ""
+		return paneExit{known: alive}, false
 	}
 	// The reading comes from the session's ACTIVE pane — what `=name:`
 	// resolves to (see ExactTarget) — and under remain-on-exit a user who
@@ -787,26 +837,6 @@ func (t *TmuxSession) readPaneExit(budget time.Duration) (exit paneExit, uncolle
 // run the recorded command. startFields is the raw tail of the probe's reply
 // split on the field separator, joined so a command containing the separator
 // still reads whole.
-// unquotePaneStartCommand undoes the quoting tmux applies when it records
-// pane_start_command: a command containing spaces or quote characters is
-// stored as "…" with \, ", $ and ` escaped. The launch marker and the
-// program tail must be matched on the command as af wrote it, so the wrap
-// comes off first; a verbatim recording passes through unchanged.
-func unquotePaneStartCommand(s string) string {
-	if len(s) < 2 || s[0] != '"' || s[len(s)-1] != '"' {
-		return s
-	}
-	var b strings.Builder
-	b.Grow(len(s) - 2)
-	for i := 1; i < len(s)-1; i++ {
-		if s[i] == '\\' && i+1 < len(s)-1 {
-			i++
-		}
-		b.WriteByte(s[i])
-	}
-	return b.String()
-}
-
 func (t *TmuxSession) paneLaunchIsRecorded(startFields []string) bool {
 	start := unquotePaneStartCommand(strings.Join(startFields, paneFieldSeparator))
 	program := t.Program()

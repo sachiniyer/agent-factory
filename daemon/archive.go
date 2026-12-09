@@ -10,6 +10,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/agentproto"
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/shellsuggest"
 	"github.com/sachiniyer/agent-factory/session"
 	sessiongit "github.com/sachiniyer/agent-factory/session/git"
 	"github.com/sachiniyer/agent-factory/task"
@@ -70,23 +71,28 @@ func describeTargetTasks(tasks []task.Task) string {
 // instead of depending on a second Snapshot request (#2680). Its stable id still
 // prevents cross-repo title misrouting (#1592 Phase 5).
 func (m *Manager) ArchiveSession(req ArchiveSessionRequest) (string, session.InstanceData, error) {
-	return m.archiveSessionGuarded(req, nil)
+	path, data, err := m.archiveSessionGuarded(req, nil, nil)
+	// The returned row is a client projection: the daemon-side wall machinery
+	// the record carries (raw pane anchors, runtime pins, the retired shadow)
+	// is not client data (#6972).
+	return path, data.ForClients(), err
 }
 
 // archiveSessionGuarded is ArchiveSession with a sessionTeardownGuard evaluated
 // inside the archive fence. See sessionTeardownGuard; a nil guard is plain
-// ArchiveSession.
-func (m *Manager) archiveSessionGuarded(req ArchiveSessionRequest, guard sessionTeardownGuard) (string, session.InstanceData, error) {
+// ArchiveSession. register is the requesterTargetRegistrar the control server
+// bound for this call (#7760); nil for callers with no blocked RPC requester.
+func (m *Manager) archiveSessionGuarded(req ArchiveSessionRequest, guard sessionTeardownGuard, register requesterTargetRegistrar) (string, session.InstanceData, error) {
 	m.taskTargetMu.Lock()
 	defer m.taskTargetMu.Unlock()
-	return m.archiveSession(req, nil, guard)
+	return m.archiveSession(req, nil, guard, register)
 }
 
 // archiveSession performs ArchiveSession while taskTargetMu is already held.
 // DeleteProject uses it inside its wider, preflight-to-commit task transaction
 // and passes the project-wide target index it loaded once during preflight.
 // A nil taskTargets means the caller has not supplied a serialized snapshot.
-func (m *Manager) archiveSession(req ArchiveSessionRequest, taskTargets map[string][]task.Task, guard sessionTeardownGuard) (string, session.InstanceData, error) {
+func (m *Manager) archiveSession(req ArchiveSessionRequest, taskTargets map[string][]task.Task, guard sessionTeardownGuard, register requesterTargetRegistrar) (string, session.InstanceData, error) {
 	instance, repoID, title, _, _, err := m.resolveActionSession(req.ID, req.Title, req.RepoID)
 	if err != nil {
 		return "", session.InstanceData{}, err
@@ -104,6 +110,15 @@ func (m *Manager) archiveSession(req ArchiveSessionRequest, taskTargets map[stri
 		return "", session.InstanceData{}, fmt.Errorf("cannot archive session %q: it is not currently active", req.Title)
 	}
 	if instance.StartupStateUnknown() {
+		if instance.InFlightOffBoxSwap() != nil {
+			// The swap fence's own refusal (#7799): this row's startup state is
+			// unknown because an off-box account swap it sent has no reconciled
+			// verdict, and its exits are known — a daemon restart re-asks the
+			// host for that swap, or kill removes the row. No operator unfence
+			// verb exists until #7797 is decided, so nothing else is offered.
+			return "", session.InstanceData{}, fmt.Errorf("cannot archive session %q: an account swap it sent has no reconciled verdict and may still commit on the host, so the row stays fenced until a daemon restart reconciles that swap or `%s` removes it; no other verb lifts this fence (#7797)",
+				req.Title, shellsuggest.PositionalCommand("af", []string{"sessions", "kill"}, req.Title))
+		}
 		return "", session.InstanceData{}, fmt.Errorf("cannot archive session %q: its startup state is unknown, so af cannot safely move its workspace through an unconfirmed runtime binding; inspect it and explicitly remove it instead", req.Title)
 	}
 	if !instance.Capabilities().Archive {
@@ -176,6 +191,11 @@ func (m *Manager) archiveSession(req ArchiveSessionRequest, taskTargets map[stri
 		return "", session.InstanceData{}, err
 	}
 	defer opLock.Unlock()
+
+	// Same re-derivation the kill runs (#7760): the registered set must follow
+	// the claim this archive actually took, derived under the same lock that
+	// serializes any mover ahead of this op.
+	rederiveRequesterTargetsUnderLock(register, repoID, req.Title, instance, nil)
 
 	// Re-verify under the op-lock: findSession released m.mu, so a racing kill
 	// may have torn the session down (map entry gone/replaced) or tombstoned it.
@@ -262,10 +282,12 @@ func (m *Manager) archiveSession(req ArchiveSessionRequest, taskTargets map[stri
 	// sets OpArchiving (I4) so the status poll skips this instance — and the
 	// checkpoint save skips persisting a mid-op row — while tmux is down and the
 	// worktree is mid-move, never misread as Lost. started stays true throughout so
-	// a move failure self-heals via the Lost loop, and OpArchiving is a DISTINCT op
-	// from a kill so the fence can never be confused with a TUI optimistic kill
-	// (#1187). The guards re-read under the op-lock above guarantee this edge is
-	// legal; a rejection surfaces here, before any teardown.
+	// a failed archive leaves a restorable Lost row — fenced off the automatic
+	// loop, which must not re-spawn what the user asked to stop (#7752) — and
+	// OpArchiving is a DISTINCT op from a kill so the fence can never be confused
+	// with a TUI optimistic kill (#1187). The guards re-read under the op-lock
+	// above guarantee this edge is legal; a rejection surfaces here, before any
+	// teardown.
 	if err := instance.Transition(session.BeginArchive()); err != nil {
 		return "", session.InstanceData{}, fmt.Errorf("cannot archive session %q: %w", req.Title, err)
 	}
@@ -419,8 +441,10 @@ func (m *Manager) archiveSession(req ArchiveSessionRequest, taskTargets map[stri
 		// The worktree is still at a valid location (the git layer guarantees
 		// worktreePath points at the actual bytes even on a repair failure).
 		// Roll the fence back to Lost — started is still true and the agent tmux
-		// binding was kept — so the Lost-restore loop re-spawns the agent in place.
-		// Persist the recovery-eligible state, then surface the failure.
+		// binding was kept — but fence the Lost-restore loop off it: the user
+		// asked for this agent to stop, and re-spawning it is the #7752 failure
+		// (see abortRequestedArchiveToLost). Persist the Lost row and its fence,
+		// then surface the failure.
 		//
 		// The error-returning persist, for the same reason as the restore path
 		// below: since the relocate became bounded, this branch is reachable with
@@ -433,14 +457,14 @@ func (m *Manager) archiveSession(req ArchiveSessionRequest, taskTargets map[stri
 		// failing, and the move error alone is not the whole outcome (#2763).
 		// failedArchiveWithHook is what keeps the hook failure attached and logged;
 		// this path never reaches the committed-archive warning below.
-		_ = instance.Transition(session.AbortArchiveToLost())
+		m.abortRequestedArchiveToLost(instance, err)
 		if perr := m.persistInstanceErr(repoID, instance); perr != nil {
 			return failedArchiveResult(instance, failedArchiveWithHook(req.Title, fmt.Errorf(
 				"failed to archive session %q AND could not record its recovered state on disk (%v); worktree recovery location: %s — inspect those path(s) before restarting the daemon: %w",
 				req.Title, perr, worktreeRecoveryLocation(instance), err), hookErr))
 		}
 		return failedArchiveResult(instance, failedArchiveWithHook(req.Title, fmt.Errorf(
-			"failed to archive session %q (its agent will be restored in place): %w", req.Title, err), hookErr))
+			"failed to archive session %q (%s): %w", req.Title, archiveAbortedDetail, err), hookErr))
 	}
 
 	// Success: worktree relocated, tmux down. Commit the inert Archived state
@@ -497,7 +521,8 @@ func (m *Manager) archiveSession(req ArchiveSessionRequest, taskTargets map[stri
 			)
 		}
 		m.err().Printf("archive of session %q: final VS Code editor teardown was not confirmed (%v); rolling back the moved worktree", req.Title, stopErr)
-		if rbErr := m.undoCommittedArchive(repoID, instance, origPath); rbErr != nil {
+		rbErr, rbPersistErr := m.undoCommittedArchive(repoID, instance, origPath, stopErr)
+		if rbErr != nil {
 			// The worktree cannot be returned home. Keep the committed archive
 			// rather than claiming a live Lost session at a path that no longer
 			// exists, and report it as committed — with the location and
@@ -508,13 +533,23 @@ func (m *Manager) archiveSession(req ArchiveSessionRequest, taskTargets map[stri
 		}
 		// Rolled back: the session is Lost, still drivable, so it keeps its credential.
 		archiveCommitted = false
+		// The rollback left the row fenced off the automatic restore loop
+		// (#7754) — the user asked for this agent to stop. If the fence did
+		// not reach disk, a restart would reload the pre-archive live row and
+		// re-spawn what the archive was meant to shelve, so the durable
+		// write's failure is reported with the rollback rather than swallowed.
+		if rbPersistErr != nil {
+			return "", session.InstanceData{}, failedArchiveWithHook(req.Title, fmt.Errorf(
+				"could not confirm final VS Code editor teardown for session %q; rolled the archive back and left it Lost, fenced off the automatic restore loop, AND could not record its recovered state on disk (%v) — a daemon restart may re-spawn the agent; retry the archive, or restore the session to resume it: %w",
+				req.Title, rbPersistErr, stopErr), hookErr)
+		}
 		// A clean rollback is still reachable with a failed on-archive hook behind
 		// it — the hook ran before the move — and the hook may already have mutated
 		// external resources. Surface both (#3452): the teardown failure is what the
 		// caller acts on, the hook failure is what the operator must fix.
 		return "", session.InstanceData{}, failedArchiveWithHook(req.Title, fmt.Errorf(
-			"could not confirm final VS Code editor teardown for session %q; rolled the archive back and left it Lost for retry: %w",
-			req.Title, stopErr), hookErr)
+			"could not confirm final VS Code editor teardown for session %q; rolled the archive back and left it Lost (%s): %w",
+			req.Title, archiveAbortedDetail, stopErr), hookErr)
 	}
 	if perr := archivePersist(m, repoID, instance); perr != nil {
 		if !instance.GetArchiveReport().Empty() {
@@ -524,7 +559,8 @@ func (m *Manager) archiveSession(req ArchiveSessionRequest, taskTargets map[stri
 			)
 		}
 		m.err().Printf("archive of session %q: failed to durably record the Archived state (%v); rolling back to keep the on-disk record consistent", req.Title, perr)
-		if rbErr := m.undoCommittedArchive(repoID, instance, origPath); rbErr != nil {
+		rbErr, rbPersistErr := m.undoCommittedArchive(repoID, instance, origPath, perr)
+		if rbErr != nil {
 			// Could not move the worktree home: the committed archive is the
 			// safest remaining state. Keep it and report it as committed — with
 			// the location and projection — like the sibling above (#3235).
@@ -534,10 +570,17 @@ func (m *Manager) archiveSession(req ArchiveSessionRequest, taskTargets map[stri
 		}
 		// Rolled back: the session is Lost, still drivable, so it keeps its credential.
 		// The hook failure rides along for the same reason as the sibling above.
+		// The row is fenced off the automatic restore loop (#7754), and an
+		// undurable fence is named exactly as above.
 		archiveCommitted = false
+		if rbPersistErr != nil {
+			return "", session.InstanceData{}, failedArchiveWithHook(req.Title, fmt.Errorf(
+				"failed to durably archive session %q; rolled it back and left it Lost, fenced off the automatic restore loop, AND could not record its recovered state on disk (%v) — a daemon restart may re-spawn the agent; retry the archive, or restore the session to resume it: %w",
+				req.Title, rbPersistErr, perr), hookErr)
+		}
 		return "", session.InstanceData{}, failedArchiveWithHook(req.Title, fmt.Errorf(
-			"failed to durably archive session %q; rolled it back and left it Lost to be restored in place: %w",
-			req.Title, perr), hookErr)
+			"failed to durably archive session %q; rolled it back and left it Lost (%s): %w",
+			req.Title, archiveAbortedDetail, perr), hookErr)
 	}
 	m.info().Printf("archived session %q (repo %s): tmux torn down, worktree moved to %s", req.Title, repoID, archivedPath)
 	archived := instance.ToInstanceData()
@@ -553,24 +596,33 @@ func (m *Manager) archiveSession(req ArchiveSessionRequest, taskTargets map[stri
 }
 
 // undoCommittedArchive rolls a committed-but-unpersisted archive back to a
-// self-healing live state (#1538). It moves the worktree back to its pre-archive
-// location (origPath) and returns the instance to a plain Lost with started=true,
-// via the only legal edge path out of the committed Archived state: BeginRestore
-// (Archived -> Lost + OpRestoring, started=true) then AbortRestoreToLost (op
-// cleared). With the worktree home and the record dropped to Lost, the on-disk
-// record — still the pre-archive one, since the archive persist failed — matches
-// reality, so a daemon restart re-spawns at the right path and the #1108 restore
-// loop heals the agent in place. The rolled-back state is persisted best-effort;
-// even if that write also fails, the worktree being home already keeps disk and
-// reality consistent. Returns an error only when the move home itself fails.
-func (m *Manager) undoCommittedArchive(repoID string, instance *session.Instance, origPath string) error {
+// fenced Lost row (#1538, #7754). It moves the worktree back to its
+// pre-archive location (origPath) and returns the instance to Lost with
+// started=true, via the only legal edge path out of the committed Archived
+// state: BeginRestore (Archived -> Lost + OpRestoring, started=true) then
+// AbortRestoreToLost (op cleared).
+//
+// The Lost row is then fenced off the automatic restore loop with the SAME
+// mechanism every other requested-archive refusal uses
+// (fenceRequestedArchiveRestore): the archive was user-requested, and a row
+// it left behind must never re-spawn the agent the user asked to stop — not
+// on the next loop tick and not after a daemon restart (#7754 closes the
+// un-fenced window this function used to leave open). The fence lands in the
+// same durable write as the rolled-back state, and the write's error is
+// RETURNED, not best-effort: an undurable fence means a restart reloads the
+// pre-archive live row and re-spawns the agent, which is exactly the breach
+// the fence exists to stop. undoErr says the move home itself failed — the
+// committed archive is kept then (keepUnrollableArchiveCommitted), which is
+// also never auto-restored — while persistErr says the fenced row could not
+// be recorded durably.
+func (m *Manager) undoCommittedArchive(repoID string, instance *session.Instance, origPath string, cause error) (undoErr, persistErr error) {
 	if err := instance.RestoreArchivedWorktree(origPath); err != nil {
-		return err
+		return err, nil
 	}
 	_ = instance.Transition(session.BeginRestore())
 	_ = instance.Transition(session.AbortRestoreToLost())
-	m.persistInstance(repoID, instance)
-	return nil
+	m.fenceRequestedArchiveRestore(instance, cause)
+	return nil, m.persistInstanceErr(repoID, instance)
 }
 
 // archiveRemoteSession archives an off-box session (docker/ssh/hook) by pushing
@@ -596,9 +648,32 @@ func (m *Manager) archiveRemoteSession(repoID string, instance *session.Instance
 	branch, err := instance.ArchiveSandbox()
 	if err != nil {
 		// Push and/or teardown failed. Roll the fence back to Lost so the session
-		// stays recovery-eligible, persist that, and surface the failure.
-		_ = instance.Transition(session.AbortArchiveToLost())
-		m.persistInstance(repoID, instance)
+		// stays recoverable by an explicit restore or archive retry — fenced off
+		// the automatic loop, which must not re-provision a sandbox the user
+		// asked to archive (#7752) — persist that, and surface the failure.
+		//
+		// The durable write IS the mitigation here, exactly as the local route's
+		// rollback treats it (the archiveTeardown failure path below):
+		// ArchiveSandbox records the pushed branch only in memory, so a swallowed
+		// persist failure leaves the on-disk row with an empty branch — and a
+		// restart's Lost re-provision then clones the repo's default branch,
+		// stranding the pushed work (#1781/#3335). Surface the persist failure so
+		// the operator knows the recovery record (including the pushed branch)
+		// may not survive a restart.
+		m.abortRequestedArchiveToLost(instance, err)
+		if perr := m.persistInstanceErr(repoID, instance); perr != nil {
+			// Only name and recommend inspecting the pushed branch when one
+			// actually reached origin: ArchiveSandbox returns an empty branch
+			// when it fails before completing the push (no live client, push
+			// error), and claiming an empty branch is on origin gives wrong
+			// recovery guidance during exactly the incident this diagnostic
+			// clarifies.
+			branchClause := ""
+			if branch != "" {
+				branchClause = fmt.Sprintf("; pushed branch %q is on origin but the session record may not name it — inspect the repo on origin before restarting the daemon", branch)
+			}
+			return "", fmt.Errorf("failed to archive session %q AND could not record its recovered state on disk (%v)%s: %w", title, perr, branchClause, err)
+		}
 		return "", fmt.Errorf("failed to archive session %q: %w", title, err)
 	}
 
@@ -656,8 +731,18 @@ func (m *Manager) archiveRemoteSession(repoID string, instance *session.Instance
 func (m *Manager) archiveRemotePreserving(repoID string, instance *session.Instance, title string) (string, error) {
 	loc, err := instance.ArchiveSandboxPreserving()
 	if err != nil {
-		_ = instance.Transition(session.AbortArchiveToLost())
-		m.persistInstance(repoID, instance)
+		// Stop failed. Roll the fence back to Lost — fenced off the automatic
+		// restore loop exactly as the push route above is (#7752) — persist
+		// that, and surface the failure. The durable write IS the mitigation
+		// here, exactly as the push route above and the local route treat it: a
+		// swallowed persist failure leaves the on-disk row without the Lost
+		// rollback, so a restart may re-provision against a stale record.
+		// Surface the persist failure so the operator knows the recovery record
+		// may not survive a restart.
+		m.abortRequestedArchiveToLost(instance, err)
+		if perr := m.persistInstanceErr(repoID, instance); perr != nil {
+			return "", fmt.Errorf("failed to archive session %q AND could not record its recovered state on disk (%v); the session record may not reflect its Lost rollback — inspect it before restarting the daemon: %w", title, perr, err)
+		}
 		return "", fmt.Errorf("failed to archive session %q: %w", title, err)
 	}
 	_ = instance.Transition(session.CommitArchive())
@@ -752,9 +837,10 @@ func (m *Manager) persistInstanceErr(repoID string, instance *session.Instance) 
 // takes only the instances.json file lock and is what actually serializes writers
 // of the row.
 //
-// Safe for the same reason rebuildTeardownNotify is: every caller runs under the
-// session's op-lock and restore/recover fence, the op axis already excludes the
-// poll's whole-row persist (the InFlightOp gate in settleInstancePoll), and every
+// Safe for the same reason rebuildTeardownNotify is: every caller runs under
+// the session's op-lock and its restore/recover/resume fence, the op axis
+// already excludes the poll's whole-row persist (the InFlightOp gate in
+// settleInstancePoll), and every
 // other mutation writer for the row is action-gated while the op is up. The
 // snapshot is still taken inside the write, never passed in.
 func (m *Manager) persistUnderAdmission(repoID string, instance *session.Instance) error {

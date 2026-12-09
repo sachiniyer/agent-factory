@@ -347,6 +347,13 @@ type promptDeliveryStatusBackend interface {
 	SendPromptCommandWithStatus(instance *Instance, prompt string) (PromptDeliveryStatus, error)
 }
 
+// stagedDraftBackend is the additive staged-draft recheck capability used by
+// the local agent-server (#7545): it answers where the last send's bound
+// composer evidence sits now. Backends without it report StagedDraftNoEvidence.
+type stagedDraftBackend interface {
+	BoundDraftStillStaged(instance *Instance) (StagedDraftRead, string)
+}
+
 // AgentSwapPlan is the immutable boundary between handoff preflight and runtime
 // replacement. Its fields are intentionally private: only a Backend can produce
 // a plan, and callers can only hand that same value back to SwapAgent. That makes
@@ -359,6 +366,15 @@ type AgentSwapPlan struct {
 	conversation        AgentConversationData
 	conversationCapture ConversationCaptureSnapshot
 	afterStop           func() error
+	// beforeStart runs after afterStop, immediately before the incoming runtime
+	// starts (WithBeforeStart).
+	beforeStart func() error
+	// passthrough is the session-environment list preflight resolved, applied
+	// after the outgoing agent stops instead of re-reading config (#7077).
+	// passthroughFrozen distinguishes a frozen empty list from a plan built
+	// without one.
+	passthrough       []string
+	passthroughFrozen bool
 }
 
 // ConversationCapture returns the provider-store before-image frozen by

@@ -22,7 +22,7 @@ import (
 // (the #3660 shape, in the store #3672 had just promised would follow).
 //
 // The load path is where it matters most: writeTasks runs because the user typed
-// `af task add`, but this fires on a plain `af` start, so the user has no reason
+// `af tasks add`, but this fires on a plain `af` start, so the user has no reason
 // to look at their dotfiles afterwards.
 func TestLoadTasksMigratesThroughASymlinkWithoutReplacingIt(t *testing.T) {
 	afHome := t.TempDir()

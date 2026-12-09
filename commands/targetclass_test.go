@@ -18,59 +18,43 @@ import (
 // refusing it, or being client-local by design, instead of defaulting to
 // answering about this machine.
 var verbTargetClass = map[string]string{
+	// `af --daemon` refuses an EXPLICIT target (--daemon-url/AF_DAEMON_URL)
+	// in-verb, since the daemon it starts is always this machine's; a saved
+	// target is logged and ignored, never refused (requireLocalDaemonStart).
 	"af": classRouted, // the TUI itself: W9.7
 
-	"af sessions archive":      classRouted,
-	"af sessions attach":       classRouted,
-	"af sessions attention":    classRouted,
-	"af sessions backends":     classRouted,
-	"af sessions create":       classRouted,
-	"af sessions get":          classRouted,
-	"af sessions handoff":      classRouted,
-	"af sessions kill":         classRouted,
-	"af sessions list":         classRouted,
-	"af sessions preview":      classRouted,
-	"af sessions prune":        classRouted,
-	"af sessions restore":      classRouted,
-	"af sessions retry-limit":  classRouted,
-	"af sessions send-prompt":  classRouted, // --all / --create refuse by name
-	"af sessions tab-create":   classRouted,
-	"af sessions tab-delete":   classRouted,
-	"af sessions tab-rename":   classRouted,
-	"af sessions tab-reorder":  classRouted,
-	"af sessions tabs create":  classRouted,
-	"af sessions tabs delete":  classRouted,
-	"af sessions tabs rename":  classRouted,
-	"af sessions tabs reorder": classRouted,
-	"af sessions watch":        classRouted,
+	"af sessions archive":          classRouted,
+	"af sessions attach":           classRouted,
+	"af sessions attention":        classRouted,
+	"af sessions backends":         classRouted,
+	"af sessions create":           classRouted,
+	"af sessions get":              classRouted,
+	"af sessions handoff":          classRouted,
+	"af sessions kill":             classRouted,
+	"af sessions list":             classRouted,
+	"af sessions preview":          classRouted,
+	"af sessions prune":            classRouted,
+	"af sessions restore":          classRouted,
+	"af sessions retry-limit":      classRouted,
+	"af sessions send-prompt":      classRouted, // --all / --create refuse by name
+	"af sessions set-conversation": classRouted,
+	"af sessions tab-create":       classRouted,
+	"af sessions tab-delete":       classRouted,
+	"af sessions tab-rename":       classRouted,
+	"af sessions tab-reorder":      classRouted,
+	"af sessions tabs create":      classRouted,
+	"af sessions tabs delete":      classRouted,
+	"af sessions tabs rename":      classRouted,
+	"af sessions tabs reorder":     classRouted,
+	"af sessions watch":            classRouted,
 	// whoami reads the TMUX pane it runs in, which only exists on this machine.
 	"af sessions whoami": classLocal,
 
-	// The backlog verbs talk to the daemon the client targets (api/backlog.go).
-	"af backlog add":       classRouted,
-	"af backlog answer":    classRouted,
-	"af backlog archive":   classRouted,
-	"af backlog ask":       classRouted,
-	"af backlog budget":    classRouted,
-	"af backlog delete":    classRouted,
-	"af backlog done":      classRouted,
-	"af backlog draft":     classRouted,
-	"af backlog drop":      classRouted,
-	"af backlog edit":      classRouted,
-	"af backlog inbox":     classRouted,
-	"af backlog list":      classRouted,
-	"af backlog move":      classRouted,
-	"af backlog note":      classRouted,
-	"af backlog pause":     classRouted,
-	"af backlog queue":     classRouted,
-	"af backlog reopen":    classRouted,
-	"af backlog run":       classRouted,
-	"af backlog review":    classRouted,
-	"af backlog runner":    classRouted,
-	"af backlog show":      classRouted,
-	"af backlog start":     classRouted,
-	"af backlog unarchive": classRouted,
-	"af backlog unpause":   classRouted,
+	// The handoff rails verbs route: the durable record is the daemon's
+	// authority, so --daemon-url must reach the targeted daemon rather than
+	// answer about this machine.
+	"af accounts handoff reset":  classRouted,
+	"af accounts handoff status": classRouted,
 
 	"af tasks add":     classRouted,
 	"af tasks get":     classRouted,
@@ -95,9 +79,7 @@ var verbTargetClass = map[string]string{
 	"af proposal detach":     classRouted,
 	"af proposal list":       classRouted,
 	"af proposal path":       classRouted,
-	"af proposal push-mode":  classRouted,
 	"af proposal remove-doc": classRouted,
-	"af proposal send":       classRouted,
 	"af proposal start":      classRouted,
 	"af proposal write":      classRouted,
 
@@ -130,20 +112,19 @@ var verbTargetClass = map[string]string{
 
 	// Client-local by design: the binary, its terminal, its own saved target,
 	// static catalogs and daemon-consumed plumbing.
-	"af target set":        classLocal,
-	"af target show":       classLocal,
-	"af target clear":      classLocal,
-	"af upgrade":           classLocal, // replaces THIS client's binary
-	"af bug-report":        classLocal, // a bundle of THIS client's diagnostics
-	"af version":           classLocal,
-	"af keys":              classLocal,
-	"af debug":             classLocal,
-	"af api":               classLocal, // this build's route catalog
-	"af agent-server":      classLocal,
-	"af ssh-relay":         classLocal,
-	"af gen-docs":          classLocal,
-	"af hook-guard-tmux":   classLocal,
-	"af internal plan-tap": classLocal, // Claude Code's status line command, run on THIS machine
+	"af target set":      classLocal,
+	"af target show":     classLocal,
+	"af target clear":    classLocal,
+	"af upgrade":         classLocal, // replaces THIS client's binary
+	"af bug-report":      classLocal, // a bundle of THIS client's diagnostics
+	"af version":         classLocal,
+	"af keys":            classLocal,
+	"af debug":           classLocal,
+	"af api":             classLocal, // this build's route catalog
+	"af agent-server":    classLocal,
+	"af ssh-relay":       classLocal,
+	"af gen-docs":        classLocal,
+	"af hook-guard-tmux": classLocal,
 }
 
 func collectLeaves(c *cobra.Command, out *[]string) {

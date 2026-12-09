@@ -180,7 +180,10 @@ func TestNewGitWorktree_SubdirectoryCleanName(t *testing.T) {
 	assert.Equal(t, "test/my-feature", branchName)
 	configDir, err := config.GetConfigDir()
 	require.NoError(t, err)
-	assert.Equal(t, filepath.Join(configDir, "worktrees", "test", "my-feature"), gw.GetWorktreePath())
+	// The branch name's "/" is collapsed to "-" in the worktree leaf so the
+	// directory is a single component under the shared subdirectory root and can
+	// never nest inside another repo's worktree.
+	assert.Equal(t, filepath.Join(configDir, "worktrees", "test-my-feature"), gw.GetWorktreePath())
 }
 
 func TestNewGitWorktree_CollisionSuffix(t *testing.T) {
@@ -224,23 +227,20 @@ func TestNewGitWorktree_StatErrorReturns(t *testing.T) {
 	sandboxHome(t)
 
 	repoRoot := createGitRepo(t)
-	// Subdirectory mode nests the worktree under the branch-prefix path, giving an
-	// intermediate directory to sabotage. (A long title no longer works as the
-	// trigger — #2528 bounds title-derived path components under NAME_MAX.)
+	// Subdirectory mode places the worktree under the shared {AF_HOME}/worktrees
+	// root. Plant a FILE where that root directory would be so os.Lstat of the
+	// worktree path (worktrees/<leaf>) returns a non-ENOENT error (ENOTDIR).
+	// firstFreeWorktreePath must surface it as "cannot check worktree path",
+	// never hang or treat the path as free.
 	cfg := config.DefaultConfig()
 	cfg.WorktreeRoot = config.WorktreeRootSubdirectory
 	cfg.BranchPrefix = "blocker/"
 	require.NoError(t, config.SaveConfig(cfg))
 
-	// Plant a FILE where the "blocker" branch-prefix subdirectory would be, so
-	// os.Stat of the worktree path (worktrees/blocker/<title>) returns a non-ENOENT
-	// error (ENOTDIR). firstFreeWorktreePath must surface it as "cannot check
-	// worktree path", never hang or treat the path as free.
 	configDir, err := config.GetConfigDir()
 	require.NoError(t, err)
 	worktreeDir := filepath.Join(configDir, "worktrees")
-	require.NoError(t, os.MkdirAll(worktreeDir, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(worktreeDir, "blocker"), []byte("not a dir"), 0o644))
+	require.NoError(t, os.WriteFile(worktreeDir, []byte("not a dir"), 0o644))
 
 	errCh := make(chan error, 1)
 	go func() {

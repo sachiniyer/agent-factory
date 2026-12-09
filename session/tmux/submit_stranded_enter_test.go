@@ -39,7 +39,13 @@ type stagedDraftPane struct {
 	movedCursor     bool
 	clearIsNoop     bool
 	swallowedEnters int
-	render          func(payload string) []string
+	// swallowNoNewline, when set, makes a swallowed Enter absorb WITHOUT
+	// appending a blank composer row — the no-newline-swallow shape: the
+	// draft stays and the cursor remains on the chip's last row instead of
+	// dropping to a blank continuation row. Zero value (false) keeps the
+	// canonical absorbed-newline behavior every other test relies on.
+	swallowNoNewline bool
+	render           func(payload string) []string
 	// cursorCol, when non-zero, overrides the column cursorLineLocked reports —
 	// the hook that lets a test model the cursor moving off the insert column
 	// (e.g. a user typing a space onto a blank composer row).
@@ -51,13 +57,27 @@ type stagedDraftPane struct {
 	// afterSnapshot runs after the n-th atomic cursor+grid snapshot is
 	// answered — the hook that models input arriving between two reads.
 	afterSnapshot func(m *stagedDraftPane, n int)
-	// failSnapshotsAfter fails atomic snapshots beyond this count.
+	// failSnapshotsAfter fails atomic snapshots beyond this count. The grace
+	// read inside remedyStrandedSubmit is snapshot #1, and the predicate is a
+	// strict >, so no value fails only snapshot #1: 0 disables the gate, 1
+	// lets snapshot #1 through and fails the settle read (#2). failFirstSnapshot
+	// is the only way to reach the grace-read failure branch.
 	failSnapshotsAfter int
+	// failFirstSnapshot, when set, fails snapshot #1 — the grace read inside
+	// remedyStrandedSubmit. failSnapshotsAfter cannot target it (see above).
+	failFirstSnapshot bool
 	// paneWidth, when >0, wraps every logical row into paneWidth-wide physical
 	// rows in grid captures. The boundary's -J capture still emits logical
 	// rows, so a wrapped transcript line shifts every row index below it —
 	// the two capture modes disagree by construction (#4530 review).
 	paneWidth int
+	// reportedPaneWidth, when >0, is appended to the cursor-state wire as its
+	// fourth field — the #{pane_width} a producer carrying the #7901 field
+	// answers. Left unset the mock answers the older 3-field shape: width
+	// unknown. It is deliberately independent of paneWidth, so a test can
+	// report a width that does not match the grid the capture draws (#7901's
+	// mismatched-width withhold).
+	reportedPaneWidth int
 	// height, when >0, caps the pane's visible rows: content that grows past
 	// the cap scrolls older transcript rows off the top — a history-less pane.
 	height int
@@ -66,6 +86,22 @@ type stagedDraftPane struct {
 	// poll and the Enter boundary, so the polls classify absent while the
 	// boundary binds the whole draft.
 	pollPartial bool
+	// placeholder is the hint an agent draws inside its EMPTY input row (Devin's
+	// "Guide Devin while it works"). It shows only while the composer holds
+	// nothing, the way the real agents draw it (#7023).
+	placeholder string
+	// echoGlyph, when set, is the glyph the transcript echo row carries instead
+	// of the composer glyph — real Codex marks every echoed user prompt "› "
+	// even while the Ultra-tier composer prompts with "»" (codex-rs
+	// history_cell/messages.rs vs bottom_pane/effort_ignition.rs) — so the
+	// echo row is a narrow-set glyph row sitting above the real composer
+	// (#7801).
+	echoGlyph string
+	// footer, when set, is drawn below the composer — the status and shortcut
+	// rows an agent leaves a blank row under its unruled composer (the shape
+	// composerRegion's post-blank cut exists for). The cursor stays on the
+	// composer's last row.
+	footer []string
 }
 
 func (m *stagedDraftPane) glyphOr() string {
@@ -75,6 +111,13 @@ func (m *stagedDraftPane) glyphOr() string {
 	return "›"
 }
 
+func (m *stagedDraftPane) echoGlyphOr() string {
+	if m.echoGlyph != "" {
+		return m.echoGlyph
+	}
+	return m.glyphOr()
+}
+
 func (m *stagedDraftPane) rowsLocked() (rows []string, cursorRow int) {
 	rows = append(rows, m.transcript...)
 	if m.boxed {
@@ -82,7 +125,7 @@ func (m *stagedDraftPane) rowsLocked() (rows []string, cursorRow int) {
 	}
 	composer := m.composer
 	if len(composer) == 0 {
-		composer = []string{""}
+		composer = []string{m.placeholder}
 	}
 	for i, c := range composer {
 		line := "  " + c
@@ -97,10 +140,11 @@ func (m *stagedDraftPane) rowsLocked() (rows []string, cursorRow int) {
 	if m.boxed {
 		rows = append(rows, "╰────────────────╯")
 	}
+	rows = append(rows, m.footer...)
 	if m.height > 0 && len(rows) > m.height {
 		rows = rows[len(rows)-m.height:]
 	}
-	cursorRow = len(rows) - 1
+	cursorRow = len(rows) - 1 - len(m.footer)
 	if m.boxed {
 		// The cursor rests on the composer's last row, not the box's bottom edge.
 		cursorRow--
@@ -143,7 +187,17 @@ func (m *stagedDraftPane) joinedPaneLocked() string {
 }
 
 func (m *stagedDraftPane) cursorLineLocked() string {
+	// The cursor rests on the composer's last row: the last grid row minus
+	// the footer rows an agent draws below it.
 	row := len(m.gridRowsLocked()) - 1
+	for _, f := range m.footer {
+		rs := []rune(f)
+		if m.paneWidth > 0 && len(rs) > m.paneWidth {
+			row -= (len(rs) + m.paneWidth - 1) / m.paneWidth
+		} else {
+			row--
+		}
+	}
 	flag := 1
 	if m.hiddenCursor {
 		flag = 0
@@ -158,9 +212,13 @@ func (m *stagedDraftPane) cursorLineLocked() string {
 		col = m.cursorCol
 	}
 	if m.movedCursor {
-		return fmt.Sprintf("0 0 %d", flag)
+		row, col = 0, 0
 	}
-	return fmt.Sprintf("%d %d %d", row, col, flag)
+	line := fmt.Sprintf("%d %d %d", row, col, flag)
+	if m.reportedPaneWidth > 0 {
+		line += fmt.Sprintf(" %d", m.reportedPaneWidth)
+	}
+	return line
 }
 
 // userPastes models an attached user pasting a multiline draft into the
@@ -212,9 +270,11 @@ func (m *stagedDraftPane) exec() cmd_test.MockCmdExec {
 				frame := m.paneLocked()
 				joinedFrame := m.joinedPaneLocked()
 				if m.enters <= m.swallowedEnters {
-					m.composer = append(m.composer, "")
+					if !m.swallowNoNewline {
+						m.composer = append(m.composer, "")
+					}
 				} else if len(m.composer) > 0 {
-					m.transcript = append(m.transcript, m.glyphOr()+" "+strings.TrimSpace(strings.Join(m.composer, " ")))
+					m.transcript = append(m.transcript, m.echoGlyphOr()+" "+strings.TrimSpace(strings.Join(m.composer, " ")))
 					m.composer = nil
 				}
 				return []byte(deliveryBoundarySentinel + "\n" + joinedFrame +
@@ -222,6 +282,9 @@ func (m *stagedDraftPane) exec() cmd_test.MockCmdExec {
 			}
 			if strings.Contains(joined, "display-message") && strings.Contains(joined, "capture-pane") {
 				m.snapshots++
+				if m.failFirstSnapshot && m.snapshots == 1 {
+					return nil, exec.ErrNotFound
+				}
 				if m.failSnapshotsAfter > 0 && m.snapshots > m.failSnapshotsAfter {
 					return nil, exec.ErrNotFound
 				}
@@ -300,6 +363,9 @@ func TestPaneEchoedDelimiterCannotForgeBoundarySplit(t *testing.T) {
 		"agent quoting the source it was asked about:",
 		deliveryBoundaryGridSentinel,
 		deliveryBoundaryGridSentinel + "-0123456789abcdef0123456789abcdef",
+		// Codex draws its composer a blank row under the transcript; the
+		// still-chip proof requires that transcript gap above the anchor.
+		"",
 	}
 	status, pastes, enters := sendStaged(t, m, redeliverPrompt)
 	require.Equal(t, PromptSentUnverified, status)
@@ -319,6 +385,25 @@ func TestChipStrandGetsExactlyOneRemedyEnter(t *testing.T) {
 	require.Equal(t, PromptSentUnverified, status)
 	require.Equal(t, 1, pastes, "the remedy must never re-paste")
 	require.Equal(t, 2, enters, "a swallowed Enter on a bound chip gets exactly one remedy Enter")
+}
+
+// TestChipStrandAboveAnAgentFooterStillRemedies is the positive #7850 R3
+// control: the composer holds only this delivery's chip, and the row below the
+// blank gap is provably the agent's own footer — Codex's model/warning status
+// line — not draft text. The remedy still sends its one Enter.
+func TestChipStrandAboveAnAgentFooterStillRemedies(t *testing.T) {
+	m := &stagedDraftPane{
+		swallowedEnters: 1,
+		render:          codexChipRender,
+		footer: []string{
+			"",
+			"  GPT-6.1 Terra ultra · ~/sahara/sahara-cheaper-ci · ⚠ 1 warning · f2 to view",
+		},
+	}
+	status, pastes, enters := sendStaged(t, m, redeliverPrompt)
+	require.Equal(t, PromptSentUnverified, status)
+	require.Equal(t, 1, pastes, "the remedy must never re-paste")
+	require.Equal(t, 2, enters, "a still chip-only composer above the agent's own footer gets its one remedy Enter")
 }
 
 // TestLiteralStrandStandsDown: a draft rendered as literal text is bound by
@@ -586,6 +671,32 @@ func TestRemedyWithUnobservableOutcomeReportsUnverified(t *testing.T) {
 	require.Equal(t, 2, enters)
 }
 
+// TestRemedyGraceCaptureFailureReportsUnverified is the sibling of
+// TestRemedyWithUnobservableOutcomeReportsUnverified for the grace read: the
+// paste's completion tail visibly landed pre-Enter, so the pre-Enter
+// observation is deliveryObservedLanded, and the tail binds at the Enter
+// boundary (bound.tail is true), reaching remedyStrandedSubmit. The grace read
+// — the one capture that decides whether the draft left the composer — then
+// fails. A failed capture cannot confirm delivery, so the report must be
+// sent-unverified, never delivered. The grace read is snapshot #1, which
+// failSnapshotsAfter (strict >) cannot target, so the harness fails it via
+// failFirstSnapshot. (Before the fix the stale landed observation was returned
+// unchanged, rounding an unsubmitted prompt up to delivered.)
+//
+// The control is TestLiteralStrandStandsDown: the same landed observation and
+// bound tail, but the grace capture succeeds — the literal strand is still
+// staged, so the remedy stands down and reports sent-unverified. The only
+// difference between the two is whether the grace read errored, isolating the
+// asymmetry the fix closes.
+func TestRemedyGraceCaptureFailureReportsUnverified(t *testing.T) {
+	m := &stagedDraftPane{swallowedEnters: 1, render: literalRender, failFirstSnapshot: true}
+	status, pastes, enters := sendStaged(t, m, redeliverPrompt)
+	require.Equal(t, PromptSentUnverified, status,
+		"a failed grace capture cannot confirm the draft left the composer, so the stale landed observation must not round up to delivered")
+	require.Equal(t, 1, pastes, "the remedy must never re-paste")
+	require.Equal(t, 1, enters, "no remedy Enter may fire when the grace capture failed before the remedy could run")
+}
+
 // TestWrappedTranscriptStillRemedies is the capture-mode P1: a transcript line
 // above the composer wraps in the physical grid, so the -J boundary and the
 // post-grace grid capture disagree on every row index below it. Row indexes
@@ -597,7 +708,7 @@ func TestWrappedTranscriptStillRemedies(t *testing.T) {
 		swallowedEnters: 1,
 		render:          codexChipRender,
 		paneWidth:       20,
-		transcript:      []string{"a much longer transcript row that wraps"},
+		transcript:      []string{"a much longer transcript row that wraps", ""},
 	}
 	status, _, enters := sendStaged(t, m, redeliverPrompt)
 	require.Equal(t, 2, enters, "a wrapped transcript row must not defeat the still-chip remedy")
@@ -683,4 +794,115 @@ func TestInputBetweenCheckAndRemedyReportsUnverified(t *testing.T) {
 	status, _, enters := sendStaged(t, m, redeliverPrompt)
 	require.Equal(t, PromptSentUnverified, status)
 	require.Equal(t, 2, enters, "input in the check-then-act gap cannot be prevented; the report must not round up")
+}
+
+// wrappedTailCol returns the content-end column of the last physical grid row
+// when line wraps at paneWidth — where an undisturbed draft parks the cursor for
+// a chip whose text wraps across physical rows.
+func wrappedTailCol(line string, paneWidth int) int {
+	rs := []rune(line)
+	for len(rs) > paneWidth {
+		rs = rs[paneWidth:]
+	}
+	return contentEndCol(string(rs))
+}
+
+// TestWrappedChipTailCursorNoNewlineSwallowStillRemedies is the end-to-end shape
+// the unit-level TestStillChipComposerAcceptsWrappedChipTailCursor pins: a paste
+// chip long enough to wrap across physical grid rows, whose Enter was swallowed
+// WITHOUT inserting a newline (the draft stays, no blank continuation row), with
+// the visible cursor parked at the content-end of the chip's LAST wrapped row.
+// This is exactly where an undisturbed draft leaves the cursor for a wrapped
+// chip, so the strand must receive its one remedy Enter (#4200 wrapped-chip fix).
+// The default harness models cursor-at-insert and absorbed-newline Enter; the
+// swallowNoNewline mode plus cursorCol=pasted-chip tail model this shape here.
+func TestWrappedChipTailCursorNoNewlineSwallowStillRemedies(t *testing.T) {
+	chipRow := "› " + codexChipRender(redeliverPrompt)[0]
+	m := &stagedDraftPane{
+		swallowedEnters:  1,
+		swallowNoNewline: true,
+		render:           codexChipRender,
+		paneWidth:        20,
+		cursorCol:        wrappedTailCol(chipRow, 20),
+	}
+	status, pastes, enters := sendStaged(t, m, redeliverPrompt)
+	require.Equal(t, 1, pastes, "the remedy must never re-paste")
+	require.Equal(t, 2, enters, "a still wrapped chip with the cursor at the wrapped tail (no-newline swallow) gets exactly one remedy Enter")
+	require.Equal(t, PromptSentUnverified, status)
+}
+
+// TestExactFillWrappedChipTailStillRemedies is the #7901 shape end-to-end: the
+// chip's last wrapped row fills the pane exactly ("› [Pasted Content 89
+// chars]" is 27 runes — at pane width 9 its tail row "89 chars]" renders all
+// 9 cells), and the agent draws its composer cursor with an explicit
+// cursor-move — codex-rs emits a CUP for the frame's cursor on every draw —
+// which tmux clamps to the last cell at paneWidth-1, one column inside the
+// one-past-end column a natural write leaves (that column is master's own
+// content-end accept). The cursor-state wire carries tmux's own
+// #{pane_width}, which proves the fill, so the strand gets its one remedy
+// Enter. Master withholds this frame: the clamped column never equalled
+// contentEndCol, and no pane width rode the cursor answer.
+func TestExactFillWrappedChipTailStillRemedies(t *testing.T) {
+	chipRow := "› " + codexChipRender(redeliverPrompt)[0]
+	m := &stagedDraftPane{
+		swallowedEnters:   1,
+		swallowNoNewline:  true,
+		render:            codexChipRender,
+		paneWidth:         9,
+		reportedPaneWidth: 9,
+		cursorCol:         wrappedTailCol(chipRow, 9) - 1,
+	}
+	status, pastes, enters := sendStaged(t, m, redeliverPrompt)
+	require.Equal(t, 1, pastes, "the remedy must never re-paste")
+	require.Equal(t, 2, enters, "an exact-fill chip tail parked at paneWidth-1 with tmux's matching width gets exactly one remedy Enter")
+	require.Equal(t, PromptSentUnverified, status)
+}
+
+// TestExactFillWrappedChipTailWidthGateWithholds bounds the #7901 widening
+// end-to-end: the cursor sitting one column inside the tail row's content end
+// — the cursor-move park of an exact fill — is accepted ONLY when tmux's
+// reported pane width proves that row fills the pane. A short tail row, an
+// unreported width (the older 3-field answer), and a mismatched width each
+// keep master's withhold — that one park is the only shape the new accept
+// exists for.
+func TestExactFillWrappedChipTailWidthGateWithholds(t *testing.T) {
+	chipRow := "› " + codexChipRender(redeliverPrompt)[0]
+	for name, m := range map[string]*stagedDraftPane{
+		// At pane width 7 the chip's last wrapped row is "chars]" — 6
+		// cells of a 7-pane, one column short of filling it.
+		"tail row one column short of the pane width": {
+			swallowedEnters:   1,
+			swallowNoNewline:  true,
+			render:            codexChipRender,
+			paneWidth:         7,
+			reportedPaneWidth: 7,
+			cursorCol:         wrappedTailCol(chipRow, 7) - 1,
+		},
+		// The exact-fill tail row with the older 3-field cursor answer —
+		// tmux reported no width, so nothing proves the fill.
+		"pane width unreported": {
+			swallowedEnters:  1,
+			swallowNoNewline: true,
+			render:           codexChipRender,
+			paneWidth:        9,
+			cursorCol:        wrappedTailCol(chipRow, 9) - 1,
+		},
+		// tmux's reported width does not equal the row's rendered width —
+		// the proof compares the wire to the row, not to the cursor.
+		"pane width mismatched": {
+			swallowedEnters:   1,
+			swallowNoNewline:  true,
+			render:            codexChipRender,
+			paneWidth:         9,
+			reportedPaneWidth: 10,
+			cursorCol:         wrappedTailCol(chipRow, 9) - 1,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			status, pastes, enters := sendStaged(t, m, redeliverPrompt)
+			require.Equal(t, 1, pastes, "the remedy must never re-paste")
+			require.Equal(t, 1, enters, "without a proved exact fill the remedy Enter stays withheld")
+			require.Equal(t, PromptSentUnverified, status)
+		})
+	}
 }

@@ -28,7 +28,6 @@ import {
   canCreateTabKind,
   canCloseTabs,
   canMutateTabRoster,
-  setNeedsYouBadge,
   offeredNewTabKinds,
 } from "./ui.js";
 import type { AppState } from "./ui.js";
@@ -181,6 +180,85 @@ test("root is not openable while any op is in flight; idle root and non-root row
     "a non-root row is unchanged by this fence (its verbs are cleared by the projection)");
 });
 
+test("a live session stays openable through its agent tab's restore (#8053)", () => {
+  // OpRestoring withholds lifecycle_action because the op fence refuses a
+  // competing mutation — not because the row stopped being a live session.
+  // The restore respawns only the agent tab while sibling tabs keep their
+  // live panes and streams; unbinding the row here is what tore a shell pane
+  // down mid-keystroke and swallowed the input typed into it.
+  for (const lv of ["Lost", "Dead"] as const) {
+    assert.equal(
+      isOpenableSession(sess({ liveness: Liveness[lv], in_flight_op: InFlightOp.Restoring })),
+      true,
+      `a ${lv} row stays openable through its own restore`,
+    );
+  }
+  // Root gets the same exception — its agent tab restores the same way.
+  assert.equal(
+    isOpenableSession(
+      sess({ is_root: true, liveness: Liveness.Lost, in_flight_op: InFlightOp.Restoring }),
+    ),
+    true,
+    "a lost root under its own restore stays openable",
+  );
+  // An archived row's restore is the shelved-record case — nothing under it is
+  // live — so it stays inert.
+  assert.equal(
+    isOpenableSession(sess({ liveness: Liveness.Archived, in_flight_op: InFlightOp.Restoring })),
+    false,
+    "an archived row's restore stays inert",
+  );
+  // A restore projected on a row that never went lost stays fenced (the daemon
+  // only raises OpRestoring on Lost/Archived rows — fail closed on a shape it
+  // does not emit).
+  assert.equal(
+    isOpenableSession(sess({ liveness: Liveness.Ready, in_flight_op: InFlightOp.Restoring })),
+    false,
+    "a Ready row carrying OpRestoring stays fenced",
+  );
+  // Every OTHER op still fences a lost row.
+  for (const [name, op] of Object.entries(InFlightOp)) {
+    if (op === InFlightOp.None || op === InFlightOp.Restoring) continue;
+    assert.equal(
+      isOpenableSession(sess({ liveness: Liveness.Lost, in_flight_op: op })),
+      false,
+      `a Lost row with ${name} in flight stays fenced`,
+    );
+  }
+  // The same durable causes that fence root still fence a restoring row.
+  for (const [name, over] of Object.entries({
+    "id-less": { id: undefined },
+    "kill pending": { user_killed: true },
+    "startup unknown": { startup_state_unknown: true },
+    "account swap": { pending_account_swap: {} },
+    unreachable: { unreachable: { since: "2026-10-28T00:00:00Z", error: "x" } },
+  }) as Array<[string, Partial<SessionData>]>) {
+    assert.equal(
+      isOpenableSession(
+        sess({ liveness: Liveness.Lost, in_flight_op: InFlightOp.Restoring, ...over }),
+      ),
+      false,
+      `a restoring row fails closed: ${name}`,
+    );
+  }
+  // Openable does not grow a verb — the op fence still withholds the lifecycle
+  // action until the restore completes.
+  assert.equal(
+    isActionableSession(sess({ liveness: Liveness.Lost, in_flight_op: InFlightOp.Restoring })),
+    false,
+    "the restore fence still withholds the lifecycle verbs",
+  );
+});
+
+test("a restoring row stays clickable and reads working, not inert (#8053)", () => {
+  const { el, open } = row({ liveness: Liveness.Lost, in_flight_op: InFlightOp.Restoring });
+  assert.equal(el.dataset.state, "working", "the op still reads as working");
+  assert.notEqual(el.getAttribute("aria-disabled"), "true", "the row must not read as disabled");
+  assert.ok(!el.className.includes("af-row-inert"), "the row must not be styled inert");
+  el.click();
+  assert.equal(open.calls, 1, "a click still opens the row mid-restore");
+});
+
 test("a healthy root row is clickable and carries no lifecycle controls (#5406)", () => {
   const { el, open } = row({ is_root: true, can_kill: true });
   assert.notEqual(el.getAttribute("aria-disabled"), "true", "root must not read as disabled");
@@ -257,6 +335,16 @@ test("an actionable row still opens on click and carries no disabled marker", ()
   assert.equal(open.calls, 1, "the fix must not disable a row that CAN open");
 });
 
+test("the selected row is the rail's Tab stop; others carry no tabindex (#6409)", () => {
+  const noActions = () => new RowElement() as unknown as HTMLElement;
+  const { el } = row({ lifecycle_action: "archive", can_kill: true });
+  assert.equal(el.getAttribute("tabindex"), null, "an unselected row is as unfocusable as a plain li");
+  const selected = sessionRow(sess({ lifecycle_action: "archive", can_kill: true }), true, () => {}, noActions);
+  assert.equal(selected.getAttribute("tabindex"), "0", "the selected row carries the listbox's one stop");
+  const reused = sessionRow(sess({ lifecycle_action: "archive", can_kill: true }), false, () => {}, noActions, selected);
+  assert.equal(reused.getAttribute("tabindex"), null, "a reused element loses the stop on deselection");
+});
+
 test("each rail option names its state in visually hidden text", () => {
   const hidden = (el: RowElement): string[] => [
     ...(el.className === "af-visually-hidden" ? [el.textContent.trim()] : []),
@@ -327,6 +415,22 @@ test("Retry names an ambiguous handoff separately from a usage-limit retry", () 
     },
     "a startup-unknown ambiguous row is the #4429 wedge — the explicit retry's " +
     "own readiness wait re-proves the binding before the composer is touched",
+  );
+  assert.deepEqual(
+    retryActionForSession(sess({
+      liveness: Liveness.LimitReached,
+      in_flight_op: InFlightOp.Replacing,
+      pending_handoff_mission: "continue the inherited work",
+      pending_handoff_delivery_status: "could-not-confirm",
+      startup_state_unknown: true,
+    })),
+    {
+      kind: "handoff",
+      label: "Queue for limit resume",
+      title: "Queue the pending mission — it sends when the agent resumes",
+    },
+    "a startup-unknown handoff at its limit is queued into the scheduled " +
+    "retry, not resent — the label must say so (#6928 review MED)",
   );
   assert.deepEqual(
     retryActionForSession(sess({ liveness: Liveness.LimitReached })),
@@ -425,6 +529,17 @@ test("moving the active tab or the shown-set CHANGES the sig", () => {
   const base = state({ sessions: [sess(twoTabs)] });
   assert.notEqual(tabBarSig(base), tabBarSig(state({ sessions: [sess(twoTabs)], activeTab: 1 })));
   assert.notEqual(tabBarSig(base), tabBarSig(state({ sessions: [sess(twoTabs)], shownTabs: [0, 1] })));
+});
+
+test("a tab's exit stamp CHANGES the sig — the strip must rebuild into/out of dead (#7944)", () => {
+  const live = { tabs: [{ name: "agent", kind: 0 }, { name: "shell", kind: 1 }] };
+  const dead = { tabs: [{ name: "agent", kind: 0 }, { name: "shell", kind: 1, exit: { status_known: false } }] };
+  const liveSig = tabBarSig(state({ sessions: [sess(live)] }));
+  const deadSig = tabBarSig(state({ sessions: [sess(dead)] }));
+  assert.notEqual(liveSig, deadSig, "a stamped shell must rebuild the bar into the dead class");
+  // And back again: a daemon-cleared stamp (the shell was respawned or the
+  // absence was superseded) must rebuild the bar back to live in one event.
+  assert.notEqual(deadSig, tabBarSig(state({ sessions: [sess(live)] })));
 });
 
 test("the shown-set sig is order-independent (a set, not a list)", () => {
@@ -778,6 +893,8 @@ test("skippedRepoRepairHint sends the operator to the same remedy as the CLI for
     "Make the file(s) readable by the user the af daemon runs as (check ownership, permissions and the disk), then restart the daemon so it re-reads them; do not delete them, they hold the hidden sessions.");
   assert.match(skippedRepoRepairHint(SKIPPED_REPO_REASON.newerSchema), /Upgrade af to a version that understands the newer state file/);
   assert.match(skippedRepoRepairHint(SKIPPED_REPO_REASON.rowsFailed), /Restore or delete the sessions the daemon could not load/);
+  assert.match(skippedRepoRepairHint(SKIPPED_REPO_REASON.rowsFailed), /af sessions kill/,
+    "the remedy must name the verb that exists; `af sessions delete` is not a command (#6791)");
   assert.match(skippedRepoRepairHint(SKIPPED_REPO_REASON.corrupted), /Stop the af daemon, copy the corrupt file/);
   // Unknown/empty → the corrupted remedy (the older-daemon default), never blank.
   assert.equal(skippedRepoRepairHint(undefined), skippedRepoRepairHint(SKIPPED_REPO_REASON.corrupted));
@@ -796,21 +913,4 @@ test("each known reason gets a distinct label and hint, so the notice can tell f
   assert.equal(hints.size, reasons.length, "each reason has a unique repair hint");
 });
 
-test("setNeedsYouBadge hides at zero and labels the count", () => {
-  // No DOM under node:test: the badge only needs hidden, textContent and attributes.
-  const attrs = new Map<string, string>();
-  const el = {
-    hidden: true,
-    textContent: "",
-    setAttribute: (k: string, v: string) => void attrs.set(k, v),
-    getAttribute: (k: string) => attrs.get(k) ?? null,
-  } as unknown as HTMLElement;
-  setNeedsYouBadge(el, 2);
-  assert.equal(el.hidden, false);
-  assert.equal(el.textContent, "2");
-  assert.equal(el.getAttribute("aria-label"), "2 need you");
-  setNeedsYouBadge(el, 1);
-  assert.equal(el.getAttribute("aria-label"), "1 needs you");
-  setNeedsYouBadge(el, 0);
-  assert.equal(el.hidden, true);
-});
+

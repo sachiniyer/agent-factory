@@ -39,9 +39,12 @@ func (m *home) showJumpTabPrompt() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if m.store.GetSelectedInstance() == nil {
-		return m, nil // nothing to jump within
+		return m, m.handleNotice(m.tabRosterRefusal("jump to a tab"))
 	}
-	m.promptOverlay = overlay.NewPromptOverlay("Jump to tab (number or name)", "")
+	// The title names the scope the prompt resolves against — this session's
+	// roster (the focused pane's when a pane is focused) — since the bare
+	// "Jump to tab" left the fleet-wide reading open (#8209).
+	m.promptOverlay = overlay.NewPromptOverlay("Jump to tab in this session (number or name)", "")
 	// The widget is the naming form's initial-prompt field; handleStateJumpTab
 	// re-owns its keys (see below), so it must also own the copy that describes
 	// them. Inheriting the composer's told the operator "enter newline" while
@@ -116,13 +119,20 @@ func (m *home) handleStateJumpTab(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 // jumpTargetTabs returns the tabs of whichever instance a jump would act on: the
-// focused pane's, or the sidebar selection when no pane is
-// focused. Mirrors handleTabJump's own target choice deliberately — a resolver that
-// disagrees with the mover is how a jump lands somewhere the user did not name.
+// focused pane's effective binding — what it is ACTUALLY SHOWING — or the sidebar
+// selection when no pane is focused. Mirrors handleTabJump's own target choice
+// deliberately — a resolver that disagrees with the mover is how a jump lands
+// somewhere the user did not name. Reading the raw committed binding here while
+// handleTabJump read the on-screen one made the `g` prompt list the hidden
+// committed session's tabs while the digit keys acted on the visible one (#1884),
+// so this resolves the effective binding the same way the digit jump does: a
+// pane previewing a different session names THAT session's roster.
 func (m *home) jumpTargetTabs() []*session.Tab {
 	inst := m.store.GetSelectedInstance()
-	if p := m.focusedOpenPane(); p != nil && p.Instance() != nil {
-		inst = p.Instance()
+	if p := m.focusedOpenPane(); p != nil {
+		if b := m.effectivePaneBinding(p); b.instance != nil {
+			inst = b.instance
+		}
 	}
 	if inst == nil {
 		return nil

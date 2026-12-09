@@ -40,7 +40,7 @@ func bindTabDeleteFlags(c *cobra.Command) {
 
 var sessionsTabCreateCmd = &cobra.Command{
 	Use:   "tab-create <title>",
-	Short: "Spawn a shell, process, web, or VS Code tab in a session",
+	Short: "Spawn a shell, process, web, VS Code, or docs tab in a session",
 	Long: `Create a new tab in an existing session.
 
 Shell tab (--kind shell): starts the user's $SHELL in the session's git
@@ -71,7 +71,7 @@ preview works even when the web UI is viewed remotely (Tailscale/SSH); an extern
 URL is iframed directly (best-effort — many sites block embedding). The web tab
 renders as an iframe in the web UI and as a placeholder in the TUI.
 
-Docs tab (--kind docs --proposal <slug>): the web UI's editor for a proposal of
+Proposal tab (--kind docs --proposal <slug>): the web UI's editor for a proposal of
 the session's project (see af proposal). It has no process. The TUI shows a
 placeholder, because the editor is web only. af proposal start and attach create
 this tab for you.
@@ -80,7 +80,7 @@ The tab persists and reconnects across a daemon/af restart like every other
 tab — for a process tab "reconnect" means reattach-only, never re-running the
 command (see above).
 
---name sets a process, web, VS Code, or docs tab's name — the handle every other tab
+--name sets a process, web, VS Code, or Proposal tab's name — the handle every other tab
 verb addresses it by. A shell tab does not accept --name: its canonical name is
 "shell" (auto-suffixed on collision), while the TUI renders the
 presentation-only label "Terminal". Other names are sanitized before use:
@@ -200,7 +200,7 @@ func runTabCreate(cmd *cobra.Command, args []string) error {
 	// empty repoID preserves the all-repo search; a non-empty one confines the
 	// session lookup to that repo so a same-titled session in another repo
 	// never receives the tab.
-	repoID, err := resolveRepoIDForLookup()
+	scope, err := resolveLookupScope()
 	if err != nil {
 		return jsonError(err)
 	}
@@ -216,7 +216,7 @@ func runTabCreate(cmd *cobra.Command, args []string) error {
 	}
 	created, err := createTabViaDaemon(daemon.CreateTabRequest{
 		Title:    args[0],
-		RepoID:   repoID,
+		RepoID:   scope.RepoID,
 		Command:  tabCreateCommandFlag,
 		Name:     tabCreateNameFlag,
 		Shell:    isShell,
@@ -226,7 +226,7 @@ func runTabCreate(cmd *cobra.Command, args []string) error {
 		Proposal: tabCreateProposalFlag,
 	})
 	if err != nil {
-		return jsonError(err)
+		return jsonError(scope.nameMiss(args[0], err))
 	}
 	return jsonOut(map[string]string{"name": created.Name})
 }
@@ -270,18 +270,18 @@ func runTabDelete(cmd *cobra.Command, args []string) error {
 	// repoID preserves the all-repo search; a non-empty one confines the
 	// session lookup to that repo so a same-titled session in another repo
 	// never loses a tab.
-	repoID, err := resolveRepoIDForLookup()
+	scope, err := resolveLookupScope()
 	if err != nil {
 		return jsonError(err)
 	}
 
 	name, err := closeTabViaDaemon(daemon.CloseTabRequest{
 		Title:   args[0],
-		RepoID:  repoID,
+		RepoID:  scope.RepoID,
 		TabName: tabDeleteNameFlag,
 	})
 	if err != nil {
-		return jsonError(err)
+		return jsonError(scope.nameMiss(args[0], err))
 	}
 	return jsonOut(map[string]string{"name": name})
 }
@@ -306,11 +306,11 @@ var sessionsTabRenameCmd = &cobra.Command{
 	Long: `Rename an existing tab — the fix for a name you have to live with all day,
 typically one an agent picked when it created the tab.
 
-Only web, process and VS Code tabs can be renamed: those are the tabs that
-display their name. The agent tab always shows "Agent" and shell tabs always show
-"Terminal" on every surface, so renaming one would change the handle you address
-it by without changing anything you can see — confusing rather than useful, so it
-is refused.
+Only web, process, VS Code and docs tabs can be renamed: those are the tabs
+that display their name. The agent tab always shows "Agent" and shell tabs always
+show "Terminal" on every surface, so renaming one would change the handle you
+address it by without changing anything you can see — confusing rather than
+useful, so it is refused.
 
 --new-name follows the same rules as tab-create's --name: characters outside
 [A-Za-z0-9_-] become "-", and the name is made unique within the session
@@ -345,19 +345,19 @@ func runTabRename(cmd *cobra.Command, args []string) error {
 	// empty repoID preserves the all-repo search; a non-empty one confines the
 	// session lookup to that repo so a same-titled session in another repo never
 	// has a tab renamed out from under it.
-	repoID, err := resolveRepoIDForLookup()
+	scope, err := resolveLookupScope()
 	if err != nil {
 		return jsonError(err)
 	}
 
 	name, err := renameTabViaDaemon(daemon.RenameTabRequest{
 		Title:   args[0],
-		RepoID:  repoID,
+		RepoID:  scope.RepoID,
 		TabName: tabRenameNameFlag,
 		NewName: tabRenameNewNameFlag,
 	})
 	if err != nil {
-		return jsonError(err)
+		return jsonError(scope.nameMiss(args[0], err))
 	}
 	return jsonOut(map[string]string{"name": name})
 }
@@ -410,19 +410,19 @@ func runTabReorder(cmd *cobra.Command, args []string) error {
 	}
 
 	// Honor --repo scoping (#891 class), mirroring the other tab verbs.
-	repoID, err := resolveRepoIDForLookup()
+	scope, err := resolveLookupScope()
 	if err != nil {
 		return jsonError(err)
 	}
 
 	name, index, err := reorderTabViaDaemon(daemon.ReorderTabRequest{
 		Title:    args[0],
-		RepoID:   repoID,
+		RepoID:   scope.RepoID,
 		TabName:  tabReorderNameFlag,
 		NewIndex: tabReorderIndexFlag,
 	})
 	if err != nil {
-		return jsonError(err)
+		return jsonError(scope.nameMiss(args[0], err))
 	}
 	return jsonOut(map[string]any{"name": name, "index": index})
 }
@@ -461,7 +461,7 @@ var sessionsTabsReorderCmd = &cobra.Command{
 
 var sessionsTabsCreateCmd = &cobra.Command{
 	Use:   "create <title>",
-	Short: "Spawn a shell, process, web, or VS Code tab in a session",
+	Short: "Spawn a shell, process, web, VS Code, or docs tab in a session",
 	Long:  `Alias for "sessions tab-create". See "af sessions tab-create --help" for details.`,
 	Args:  cobra.ExactArgs(1),
 	RunE:  runTabCreate,

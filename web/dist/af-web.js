@@ -6559,10 +6559,14 @@ function idleReasonDetail(s, now = /* @__PURE__ */ new Date()) {
   }
   let detail = label;
   if (s.idle_reason === "restore-gave-up" && s.lost_restore_failure) {
-    const { attempts, error } = s.lost_restore_failure;
+    const { attempts, error, kind } = s.lost_restore_failure;
     if (Number.isInteger(attempts) && attempts > 0 && error.trim() !== "") {
-      const noun = attempts === 1 ? "attempt" : "attempts";
-      detail = `restore gave up after ${attempts} ${noun}: ${error}`;
+      if (kind === "archive-did-not-finish") {
+        detail = error;
+      } else {
+        const noun = attempts === 1 ? "attempt" : "attempts";
+        detail = `restore gave up after ${attempts} ${noun}: ${error}`;
+      }
     }
   }
   if (s.idle_reason === "restore-waiting-on-environment" && s.lost_restore_wait) {
@@ -6615,6 +6619,10 @@ function isWorking(s) {
 }
 function hasInFlightOp(s) {
   return (s.in_flight_op ?? InFlightOp.None) !== InFlightOp.None;
+}
+function isRestoringLiveSession(s) {
+  const lv = livenessOf(s);
+  return (s.in_flight_op ?? InFlightOp.None) === InFlightOp.Restoring && (lv === Liveness.Lost || lv === Liveness.Dead);
 }
 function isCreating(s) {
   return (s.in_flight_op ?? InFlightOp.None) === InFlightOp.Creating;
@@ -6720,10 +6728,13 @@ function isArchived(s) {
 function isLimitReached(s) {
   return livenessOf(s) === Liveness.LimitReached && (s.in_flight_op ?? InFlightOp.None) === InFlightOp.None;
 }
+function hasLimitWallLiveness(s) {
+  return livenessOf(s) === Liveness.LimitReached;
+}
 function isPendingManualHandoffDeliveryUnconfirmed(s) {
   const pending = s.pending_account_swap;
   const liveness = livenessOf(s);
-  return (s.in_flight_op ?? InFlightOp.None) === InFlightOp.None && s.startup_state_unknown !== true && s.user_killed !== true && (liveness === Liveness.Running || liveness === Liveness.Ready) && pending?.manual === true && pending.replacement_panes_started === true && pending.mission_delivery_status !== void 0 && pending.mission_delivery_status !== "not-delivered";
+  return (s.in_flight_op ?? InFlightOp.None) === InFlightOp.None && s.user_killed !== true && (liveness === Liveness.Running || liveness === Liveness.Ready || liveness === Liveness.LimitReached) && pending?.manual === true && pending.replacement_panes_started === true && pending.mission_delivery_status !== void 0 && pending.mission_delivery_status !== "not-delivered";
 }
 function ambiguousHandoffDelivery(status) {
   return status === "sent-unverified" || status === "could-not-confirm";
@@ -6736,7 +6747,13 @@ function isPendingAgentHandoffDeliveryUnconfirmed(s) {
   const status = s.pending_handoff_delivery_status;
   const op = s.in_flight_op ?? InFlightOp.None;
   const dead = liveness === Liveness.Lost || liveness === Liveness.Dead || liveness === Liveness.Archived;
-  return s.pending_handoff_mission !== void 0 && s.pending_handoff_mission !== "" && ambiguousHandoffDelivery(status) && s.user_killed !== true && !dead && (liveness === Liveness.Running || liveness === Liveness.Ready || s.startup_state_unknown === true) && (op === InFlightOp.None || op === InFlightOp.Replacing);
+  return s.pending_handoff_mission !== void 0 && s.pending_handoff_mission !== "" && ambiguousHandoffDelivery(status) && s.user_killed !== true && !dead && // Mirrors CanRetryPendingHandoffMissionDelivery: ADMISSION, not
+  // presentation — the daemon routes on this shape, and its limit arm
+  // transfers a startup-unknown-at-the-wall mission to scheduled retry
+  // rather than refusing it (#6928 review). The resend-vs-resume label
+  // split lives in the TUI picker; the web offers the retry the daemon
+  // admits.
+  (liveness === Liveness.Running || liveness === Liveness.Ready || s.startup_state_unknown === true) && (op === InFlightOp.None || op === InFlightOp.Replacing);
 }
 function isPendingAgentHandoffDeliveryConfirmable(s) {
   const liveness = livenessOf(s);
@@ -6745,16 +6762,19 @@ function isPendingAgentHandoffDeliveryConfirmable(s) {
   const dead = liveness === Liveness.Lost || liveness === Liveness.Dead || liveness === Liveness.Archived;
   return s.pending_handoff_mission !== void 0 && s.pending_handoff_mission !== "" && confirmableHandoffDelivery(status) && s.user_killed !== true && !dead && (op === InFlightOp.None || op === InFlightOp.Replacing) && (s.startup_state_unknown === true || liveness === Liveness.Running || liveness === Liveness.Ready || liveness === Liveness.LimitReached);
 }
-function isPendingManualSwapDeliveryConfirmable(s) {
+function isPendingSwapDeliveryConfirmable(s) {
   const pending = s.pending_account_swap;
   const liveness = livenessOf(s);
   const op = s.in_flight_op ?? InFlightOp.None;
   const dead = liveness === Liveness.Lost || liveness === Liveness.Dead || liveness === Liveness.Archived;
   const status = pending?.mission_delivery_status;
-  return pending?.manual === true && pending.replacement_panes_started === true && confirmableHandoffDelivery(status) && s.user_killed !== true && !dead && (op === InFlightOp.None || op === InFlightOp.Respawning) && (s.startup_state_unknown === true || liveness === Liveness.Running || liveness === Liveness.Ready || liveness === Liveness.LimitReached);
+  return pending !== void 0 && pending !== null && pending.replacement_panes_started === true && confirmableHandoffDelivery(status) && s.user_killed !== true && !dead && (op === InFlightOp.None || op === InFlightOp.Respawning) && (s.startup_state_unknown === true || liveness === Liveness.Running || liveness === Liveness.Ready || liveness === Liveness.LimitReached);
 }
 function canHandoff(s) {
   return s.can_handoff === true;
+}
+function canProposal(s) {
+  return !isArchived(s) && !isOffBoxWorkspace(s);
 }
 function isRootSession(s) {
   return s.is_root === true;
@@ -6827,8 +6847,18 @@ function agentConfigSkippedText(s) {
   const entries = (s.agent_config_skipped ?? []).map((entry) => entry.trim()).filter((entry) => entry !== "");
   return entries.length === 0 ? "" : AGENT_CONFIG_SKIPPED_PREFIX + entries.join("; ");
 }
+var SETUP_HOOK_FAILED_PREFIX = "af setup hook failed: ";
+function setupHookFailedText(s) {
+  const note = s.setup_hook_failed?.trim() ?? "";
+  return note === "" ? "" : SETUP_HOOK_FAILED_PREFIX + note;
+}
 function sessionWarningText(s) {
-  return [archiveWarningText(s), callbackUnavailableText(s), agentConfigSkippedText(s)].filter((t) => t !== "").join(" \xB7 ");
+  return [
+    archiveWarningText(s),
+    callbackUnavailableText(s),
+    agentConfigSkippedText(s),
+    setupHookFailedText(s)
+  ].filter((t) => t !== "").join(" \xB7 ");
 }
 function rootRecreateNote(s) {
   switch (s.root_recreate_context) {
@@ -7042,7 +7072,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "ee1ee038e40f";
+var CLIENT_VERSION = "18d2388346da";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -7201,6 +7231,7 @@ async function resumeFromLimit(id, title, token2) {
   if (!result.ok) {
     throw new Error(result.reason || "resume was not performed");
   }
+  return result.reason ?? null;
 }
 var CONFIRM_HANDOFF_UNSUPPORTED = "daemon does not serve ConfirmHandoffDelivery (likely an older daemon \u2014 upgrade it); the pending mission was left untouched";
 async function confirmHandoffDelivery(id, title, token2) {
@@ -7451,15 +7482,50 @@ async function removeTask(task, token2) {
   requireTaskID(task.id, "remove a task");
   await af("RemoveTask", { id: task.id, expect: projectExpectation(task) }, token2);
 }
-async function getConfig(token2) {
-  const resp = await af("GetConfig", {}, token2);
-  return { entries: resp?.entries ?? [], path: resp?.path ?? "" };
+async function getConfig(token2, repoPath = "") {
+  const body = {};
+  if (repoPath) body.repo_path = repoPath;
+  const resp = await af("GetConfig", body, token2);
+  return {
+    entries: resp?.entries ?? [],
+    path: resp?.path ?? "",
+    project_root: resp?.project_root ?? "",
+    project_error: resp?.project_error ?? ""
+  };
 }
 async function setConfigValue(key, value, token2) {
   return af("SetConfigValue", { key, value }, token2);
 }
-async function explainConfig(key, token2) {
-  return af("ExplainConfig", { key }, token2);
+async function editHosts(edit, token2) {
+  return af(
+    "SetConfigValue",
+    { key: "hosts", hosts_edit: edit },
+    token2
+  );
+}
+async function checkHost(name, token2) {
+  return af("CheckHost", { host: name }, token2);
+}
+async function daemonHealth(token2) {
+  const headers = {
+    [CLIENT_VERSION_HEADER]: CLIENT_VERSION
+  };
+  if (token2 !== "") {
+    headers.Authorization = `Bearer ${token2}`;
+  }
+  try {
+    const resp = await fetch("/v1/health", { headers });
+    if (!resp.ok) return null;
+    const env = await resp.json();
+    return env?.data ?? null;
+  } catch {
+    return null;
+  }
+}
+async function explainConfig(key, token2, repoPath) {
+  const body = { key };
+  if (repoPath) body.repo_path = repoPath;
+  return af("ExplainConfig", body, token2);
 }
 function spawnConfigAssistant(token2) {
   return af("config-assistant", {}, token2);
@@ -7495,7 +7561,7 @@ async function listAccounts(token2, repoPath = "") {
 }
 async function quotaReport(token2) {
   const resp = await af("QuotaReport", {}, token2);
-  return { agents: resp?.agents ?? [], warnings: resp?.warnings ?? [] };
+  return { agents: resp?.agents ?? [], warnings: resp?.warnings ?? [], accounts: resp?.accounts ?? [], mover: resp?.mover ?? "" };
 }
 async function registerAccount(agent, name, token2) {
   return af("RegisterAccount", { agent, name }, token2);
@@ -7505,7 +7571,7 @@ async function startAccountLogin(agent, name, token2) {
 }
 
 // src/nav.ts
-var VIEWS = ["sessions", "backlog", "tasks", "config"];
+var VIEWS = ["sessions", "tasks", "config"];
 function cycleView(current, delta) {
   const i = VIEWS.indexOf(current);
   const n = VIEWS.length;
@@ -8045,32 +8111,32 @@ function terminalChrome(opts) {
   menu.trigger.replaceChildren(icon("ellipsis"));
   menu.trigger.title = "More session actions";
   const action = (label, className, run) => {
-    const button2 = h("button", { type: "button", class: `af-ghost af-term-action ${className}` }, label);
-    button2.addEventListener("click", () => {
+    const button = h("button", { type: "button", class: `af-ghost af-term-action ${className}` }, label);
+    button.addEventListener("click", () => {
       menu.close();
       run();
     });
-    return button2;
+    return button;
   };
   const newTabButton = (kind, label, glyph, name) => {
-    const button2 = h(
+    const button = h(
       "button",
       { type: "button", class: `af-ghost af-term-action af-term-new af-term-new-${kind}`, title: name },
       icon(glyph),
       h("span", { class: "af-term-new-label" }, label)
     );
-    button2.setAttribute("aria-label", name);
-    button2.hidden = true;
-    button2.addEventListener("mousedown", (event) => {
+    button.setAttribute("aria-label", name);
+    button.hidden = true;
+    button.addEventListener("mousedown", (event) => {
       if (event.detail > 1) event.preventDefault();
     });
-    button2.addEventListener("click", (event) => {
+    button.addEventListener("click", (event) => {
       if (event.detail > 1) return;
       menu.close();
-      button2.blur();
+      button.blur();
       opts.newTab(kind);
     });
-    return button2;
+    return button;
   };
   const newTerminal = newTabButton("shell", "Terminal", "terminal", "New terminal tab");
   const newVSCode = newTabButton("vscode", "VS Code", "panels", "New VS Code tab");
@@ -8092,6 +8158,9 @@ function terminalChrome(opts) {
   deliver.hidden = true;
   const handoff = action("Handoff", "", opts.handoff);
   handoff.title = "Continue this session under another agent or account";
+  const proposal = action("Proposal", "", opts.proposal);
+  proposal.title = "Start a proposal, attach the session to one, or detach it";
+  proposal.hidden = true;
   const copy = action("Copy link", "af-copy-link", opts.copyLink);
   copy.title = "Copy link to this session";
   const fontDecrease = action("A\u2212", "af-term-zoom", () => opts.fontSizeStep?.(-1));
@@ -8104,10 +8173,10 @@ function terminalChrome(opts) {
   tabUnavailable.hidden = true;
   const closePane = action("Hide pane", "af-phone-pane-close", () => opts.closePane?.());
   closePane.hidden = true;
-  menu.panel.append(placement, tabUnavailable, copy, handoff, deliver, actions2, closePane);
+  menu.panel.append(placement, tabUnavailable, copy, handoff, proposal, deliver, actions2, closePane);
   const attention = attentionChip(opts.clearAttention);
   const head = h("div", { class: "af-term-head" }, titleBox, tabs, newTabs, attention.el, fontDecrease, fontIncrease, retry, menu.el);
-  return { head, title, placement, tabs, attention, retry, deliver, handoff, closePane, actions: actions2, newTabs, newTerminal, newVSCode, docsShortcuts: docsShortcuts2, tabUnavailable, menu, dispose: menu.dispose };
+  return { head, title, placement, tabs, attention, retry, deliver, handoff, proposal, closePane, actions: actions2, newTabs, newTerminal, newVSCode, docsShortcuts: docsShortcuts2, tabUnavailable, menu, dispose: menu.dispose };
 }
 function attentionChip(onDismiss) {
   const label = h("span", { class: "af-term-attention-label" }, "Attention");
@@ -8158,7 +8227,7 @@ function viewNavigation(onSelect) {
   const el2 = h("div", { class: "af-viewnav", role: "tablist" });
   el2.setAttribute("aria-label", "Views");
   const tabs = /* @__PURE__ */ new Map();
-  const labels = { sessions: "Sessions", backlog: "Backlog", tasks: "Tasks", config: "Config" };
+  const labels = { sessions: "Sessions", tasks: "Tasks", config: "Config" };
   for (const view of VIEWS) {
     const tab = h("button", { type: "button", class: "af-viewtab", role: "tab" }, labels[view]);
     tab.dataset.view = view;
@@ -8264,11 +8333,11 @@ function emptyAccountsState() {
 var ACCOUNT_INPUT_ATTR = "data-account-input";
 var ACCOUNTS_NOTE = "Sign in with the agent\u2019s login flow. Follow the URL in the pane.";
 function renderAccountsSection(state, actions2, registration = { open: false, agent: "" }) {
-  const section2 = h("section", { class: "af-accounts" });
-  section2.setAttribute("aria-label", "Accounts");
+  const section = h("section", { class: "af-accounts" });
+  section.setAttribute("aria-label", "Accounts");
   if (state.loaded === false && !state.error) {
-    section2.append(h("p", {}, "Connecting\u2026"));
-    return section2;
+    section.append(h("p", {}, "Connecting\u2026"));
+    return section;
   }
   const head = h(
     "div",
@@ -8276,22 +8345,22 @@ function renderAccountsSection(state, actions2, registration = { open: false, ag
     h("span", { class: "af-accounts-title" }, "Accounts"),
     h("span", { class: "af-view-count" }, String(state.entries.length))
   );
-  section2.append(head, h("p", { class: "af-accounts-note" }, ACCOUNTS_NOTE));
+  section.append(head, h("p", { class: "af-accounts-note" }, ACCOUNTS_NOTE));
   if (state.error !== "") {
-    section2.append(
+    section.append(
       h("p", { class: "af-accounts-error", role: "alert" }, `Accounts could not be read: ${state.error}`)
     );
-    return section2;
+    return section;
   }
   if (state.agents.length === 0) {
-    section2.append(
+    section.append(
       h(
         "p",
         { class: "af-accounts-empty" },
         "No agents support accounts."
       )
     );
-    return section2;
+    return section;
   }
   const list = h("div", { class: "af-accounts-list" });
   for (const agent of state.agents) {
@@ -8321,7 +8390,7 @@ function renderAccountsSection(state, actions2, registration = { open: false, ag
   agentSelect.addEventListener("change", sync);
   sync();
   add.append(h("summary", {}, "Add account"), h("label", { class: "af-modal-field" }, "Agent", agentSelect), ...forms);
-  section2.append(list, add);
+  section.append(list, add);
   if (state.entries.length === 0 && !registration.open) {
     add.hidden = true;
     const empty = recoveryScreen({ condition: "No accounts", action: "Add account", run: () => {
@@ -8331,9 +8400,9 @@ function renderAccountsSection(state, actions2, registration = { open: false, ag
       registration.open = true;
       add.querySelector(".af-accounts-register:not([hidden]) input")?.focus();
     } });
-    section2.prepend(empty);
+    section.prepend(empty);
   }
-  return section2;
+  return section;
 }
 function renderAccountRow(entry, status, actions2) {
   const row = h("div", { class: "af-accounts-row" });
@@ -8351,13 +8420,13 @@ function renderAccountRow(entry, status, actions2) {
       h("span", { class: "af-accounts-dir" }, entry.dir)
     )
   );
-  const button2 = h(
+  const button = h(
     "button",
     { type: "button", class: "af-ghost af-accounts-login" },
     entry.logged_in ? "Log in again" : "Log in"
   );
-  button2.addEventListener("click", () => actions2.login(entry.agent, entry.name));
-  row.append(button2);
+  button.addEventListener("click", () => actions2.login(entry.agent, entry.name));
+  row.append(button);
   if (entry.registration_only) {
     row.append(
       h(
@@ -8392,9 +8461,9 @@ function renderRegisterRow(agent, status, actions2) {
       submit();
     }
   });
-  const button2 = h("button", { type: "button", class: "af-ghost af-accounts-add" }, "Register");
-  button2.addEventListener("click", submit);
-  row.append(h("div", { class: "af-accounts-label" }, field("Name", input)), button2);
+  const button = h("button", { type: "button", class: "af-ghost af-accounts-add" }, "Register");
+  button.addEventListener("click", submit);
+  row.append(h("div", { class: "af-accounts-label" }, field("Name", input)), button);
   appendStatus(row, status, agent, "");
   return row;
 }
@@ -8411,15 +8480,48 @@ function appendStatus(row, status, agent, name) {
 
 // src/quota.ts
 function emptyQuotaState() {
-  return { agents: [], warnings: [], loaded: false, error: "" };
+  return { agents: [], warnings: [], accounts: [], mover: "", loaded: false, error: "" };
 }
 var QUOTA_NOTE = "Quota is what the provider reports \u2014 today \u201Cnot reported\u201D everywhere, af declining to guess a ceiling. Observed is what af\u2019s own sessions show. af quota prints the same report.";
+var QUOTA_ACCOUNTS_NOTE = "ACCOUNTS is what af recorded in each account\u2019s own rollout files \u2014 observed evidence, never a provider claim. It appears only when [account_handoff] mode is enabled (or its machinery left a state file), and is codex-only today: no other agent writes an equivalent record. mover: is the configured mode plus any halt the engine recorded.";
+function renderQuotaAccountsSection(state) {
+  if (state.accounts.length === 0 && state.mover === "") {
+    return null;
+  }
+  const block = h("div", { class: "af-quota-accounts" });
+  block.setAttribute("aria-label", "Account evidence");
+  block.append(h("div", { class: "af-quota-accounts-head" }, "Account evidence"));
+  if (state.accounts.length === 0) {
+    block.append(h("p", { class: "af-quota-accounts-empty" }, "(no codex accounts registered)"));
+  } else {
+    block.append(
+      h("div", { class: "af-quota-accounts-header" }, "ACCOUNT  OBSERVED  WINDOWS  DETAIL")
+    );
+    const list = h("div", { class: "af-quota-list" });
+    for (const acct of state.accounts) {
+      const row = h(
+        "div",
+        { class: "af-quota-row" },
+        h("span", { class: "af-quota-agent af-quota-account-agent" }, `${acct.agent}/${acct.name}`),
+        h("span", { class: "af-quota-cell" }, acct.observed),
+        h("span", { class: "af-quota-cell" }, acct.windows)
+      );
+      list.append(row, h("p", { class: "af-quota-detail" }, acct.detail));
+    }
+    block.append(list);
+  }
+  if (state.mover !== "") {
+    block.append(h("p", { class: "af-quota-note" }, `mover: ${state.mover}`));
+  }
+  block.append(h("p", { class: "af-quota-accounts-note" }, QUOTA_ACCOUNTS_NOTE));
+  return block;
+}
 function renderQuotaSection(state) {
-  const section2 = h("section", { class: "af-quota" });
-  section2.setAttribute("aria-label", "Usage");
+  const section = h("section", { class: "af-quota" });
+  section.setAttribute("aria-label", "Usage");
   if (state.loaded === false && !state.error) {
-    section2.append(h("p", {}, "Connecting\u2026"));
-    return section2;
+    section.append(h("p", {}, "Connecting\u2026"));
+    return section;
   }
   const head = h(
     "div",
@@ -8427,39 +8529,343 @@ function renderQuotaSection(state) {
     h("span", { class: "af-quota-title" }, "Usage"),
     h("span", { class: "af-view-count" }, String(state.agents.length))
   );
-  section2.append(head, h("p", { class: "af-quota-note" }, QUOTA_NOTE));
+  section.append(head, h("p", { class: "af-quota-note" }, QUOTA_NOTE));
   if (state.error !== "") {
-    section2.append(
+    section.append(
       h("p", { class: "af-quota-error", role: "alert" }, `Usage limits could not be read: ${state.error}`)
     );
-    return section2;
+    return section;
   }
   for (const warning of state.warnings) {
-    section2.append(h("p", { class: "af-quota-warning", role: "alert" }, warning));
+    section.append(h("p", { class: "af-quota-warning", role: "alert" }, warning));
   }
   if (state.agents.length === 0) {
-    section2.append(
+    section.append(
       h("p", { class: "af-quota-empty" }, "No agent CLIs are configured, so there is nothing to report.")
     );
-    return section2;
+  } else {
+    const list = h("div", { class: "af-quota-list" });
+    for (const agent of state.agents) {
+      const row = h(
+        "div",
+        { class: "af-quota-row" },
+        h("span", { class: "af-quota-agent" }, agent.program),
+        h("span", { class: "af-quota-cell" }, agent.quota),
+        h(
+          "span",
+          { class: agent.limited_sessions > 0 ? "af-quota-cell af-quota-limited" : "af-quota-cell" },
+          agent.observed
+        )
+      );
+      list.append(row, h("p", { class: "af-quota-detail" }, agent.detail));
+    }
+    section.append(list);
   }
-  const list = h("div", { class: "af-quota-list" });
-  for (const agent of state.agents) {
-    const row = h(
-      "div",
-      { class: "af-quota-row" },
-      h("span", { class: "af-quota-agent" }, agent.program),
-      h("span", { class: "af-quota-cell" }, agent.quota),
-      h(
-        "span",
-        { class: agent.limited_sessions > 0 ? "af-quota-cell af-quota-limited" : "af-quota-cell" },
-        agent.observed
-      )
+  const accounts = renderQuotaAccountsSection(state);
+  if (accounts !== null) {
+    section.append(accounts);
+  }
+  return section;
+}
+
+// src/hosts.ts
+function emptyHostsState() {
+  return { editable: null, checks: {}, status: null, busy: [] };
+}
+var HOST_INPUT_ATTR = "data-host-input";
+function hostRows(entries) {
+  let raw = "{}";
+  let defaultName = "";
+  for (const e of entries) {
+    if (e.key === "hosts") raw = e.value;
+    if (e.key === "default_host") defaultName = e.value;
+  }
+  let table;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { rows: [], defaultName, parseError: `hosts is ${raw}, not a table of entries` };
+    }
+    table = parsed;
+  } catch (err) {
+    return { rows: [], defaultName, parseError: `hosts could not be read: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  const rows = Object.keys(table).sort().map((name) => ({ name, entry: table[name], isDefault: name === defaultName }));
+  return { rows, defaultName, parseError: "" };
+}
+function hostKeyPostures(entries) {
+  for (const e of entries) {
+    if (e.key === "ssh.host_key_verification") {
+      return e.enum ?? [];
+    }
+  }
+  return [];
+}
+function describeHost(entry) {
+  let s = entry.host ?? "";
+  if (entry.user) s = `${entry.user}@${s}`;
+  if (entry.port) s = `${s}:${entry.port}`;
+  return s;
+}
+function effectiveHostKeyPosture(entry, entries) {
+  if (entry.use_ssh_config === true) {
+    return "";
+  }
+  if (entry.host_key_verification) {
+    return entry.host_key_verification;
+  }
+  for (const e of entries) {
+    if (e.key === "ssh.host_key_verification") {
+      return e.value === "" ? "strict" : e.value;
+    }
+  }
+  return "strict";
+}
+function sameHostEntry(a, b) {
+  if (a === void 0) {
+    return false;
+  }
+  return a.host === b.host && (a.user ?? "") === (b.user ?? "") && (a.port ?? 0) === (b.port ?? 0) && (a.identity_file ?? "") === (b.identity_file ?? "") && (a.workspace_root ?? "") === (b.workspace_root ?? "") && (a.host_key_verification ?? "") === (b.host_key_verification ?? "") && (a.use_ssh_config ?? false) === (b.use_ssh_config ?? false);
+}
+function hostCheckLines(r) {
+  const out = [];
+  if (!r.probed) {
+    out.push(`another probe is already running (cached state: ${r.readiness}); rerun in a moment`);
+  } else if (!r.reachable) {
+    out.push(`could not be probed${r.error ? `: ${r.error}` : ""}`);
+    out.push("fix: make ssh to it succeed from the daemon host \u2014 bring the tailnet or VPN up, load the key, trust the host key \u2014 then check it again. af opens no tunnel and edits no ssh config.");
+  } else if ((r.problems ?? []).length > 0) {
+    out.push("cannot run a session yet");
+    for (const p of r.problems ?? []) out.push(`fix: ${p}`);
+    out.push("then check it again");
+  } else if (!r.complete) {
+    out.push(`unknown: the host answered but not with a recognisable git, tmux and gh report${r.readiness ? `; cached state: ${r.readiness}` : ""}`);
+    out.push("fix: check that a non-interactive ssh prints no banner or extra output for a plain command, then check it again");
+  } else {
+    out.push("ready (git, tmux and gh answered)");
+  }
+  for (const w of r.warnings ?? []) out.push(`note: ${w}`);
+  return out;
+}
+function hostsEditRefusal(version) {
+  const v = version !== void 0 && version !== "" ? ` (${version})` : "";
+  return `the running daemon${v} cannot apply a host-list edit atomically; run \`af daemon restart\` to upgrade it, then retry (nothing was written)`;
+}
+function renderHostsSection(entries, state, actions2, disclosure = { open: false }) {
+  const section = h("section", { class: "af-hosts" });
+  section.setAttribute("aria-label", "Hosts");
+  const { rows, parseError } = hostRows(entries);
+  const busy = (name) => state.busy.includes(name) || state.busy.includes("");
+  const checkAllBtn = h(
+    "button",
+    { type: "button", class: "af-ghost af-hosts-check-all" },
+    "Check all"
+  );
+  checkAllBtn.disabled = state.busy.length > 0;
+  checkAllBtn.addEventListener("click", () => actions2.check(""));
+  const head = h(
+    "div",
+    { class: "af-hosts-head" },
+    h("span", { class: "af-hosts-title" }, "Hosts"),
+    h("span", { class: "af-view-count" }, String(rows.length)),
+    checkAllBtn
+  );
+  section.append(
+    head,
+    h(
+      "p",
+      { class: "af-hosts-note" },
+      "The ssh hosts a sandbox session can run on \xB7 you own connectivity \u2014 af opens no tunnel and edits no ssh config."
+    )
+  );
+  if (parseError !== "") {
+    section.append(
+      h("p", { class: "af-hosts-error", role: "alert" }, `The host table could not be read: ${parseError}`)
     );
-    list.append(row, h("p", { class: "af-quota-detail" }, agent.detail));
+    return section;
   }
-  section2.append(list);
-  return section2;
+  if (state.editable !== true) {
+    const reason = state.editable === false ? "This daemon is older than atomic host-list edits; adding or removing a host here is refused rather than risk writing an empty host table. `af hosts` on the host itself works, or upgrade the daemon." : "The daemon's capabilities could not be read; adding or removing a host here is refused until they can. Check the connection and reopen this view.";
+    section.append(h("p", { class: "af-hosts-notice" }, reason));
+  }
+  const list = h("div", { class: "af-hosts-list" });
+  for (const row of rows) {
+    list.append(renderHostRow(row, entries, state, actions2, busy(row.name)));
+  }
+  section.append(list);
+  if (state.editable === true) {
+    const add = h("details", { class: "af-host-disclosure" });
+    add.open = disclosure.open;
+    add.addEventListener("toggle", () => {
+      disclosure.open = add.open;
+    });
+    add.append(
+      h("summary", {}, "Add host"),
+      renderAddForm(entries, state.status, actions2)
+    );
+    section.append(add);
+    if (rows.length === 0 && !disclosure.open) {
+      add.hidden = true;
+      const empty = recoveryScreen({
+        condition: "No hosts saved",
+        action: "Add host",
+        run: () => {
+          empty.remove();
+          add.hidden = false;
+          add.open = true;
+          disclosure.open = true;
+          add.querySelector(`input[${HOST_INPUT_ATTR}="name"]`)?.focus();
+        }
+      });
+      section.prepend(empty);
+    }
+  } else if (rows.length === 0) {
+    section.append(h("p", { class: "af-hosts-empty" }, "No hosts saved."));
+  }
+  if (state.status !== null) {
+    const formShowsIt = state.status.name === "" && state.editable === true && disclosure.open;
+    const orphaned = state.status.name !== "" && !rows.some((r) => r.name === state.status.name);
+    if (orphaned || state.status.name === "" && !formShowsIt) {
+      section.append(statusBlock(state.status));
+    }
+  }
+  return section;
+}
+function renderHostRow(row, entries, state, actions2, isBusy) {
+  const el2 = h("div", { class: "af-hosts-row" });
+  el2.setAttribute("data-host", row.name);
+  el2.append(
+    h(
+      "div",
+      { class: "af-hosts-label" },
+      h("span", { class: "af-hosts-name" }, row.name),
+      h("span", { class: "af-hosts-desc" }, describeHost(row.entry)),
+      row.isDefault ? h("span", { class: "af-hosts-default" }, "default") : ""
+    )
+  );
+  const buttons = h("div", { class: "af-hosts-verbs" });
+  const checkBtn = h(
+    "button",
+    { type: "button", class: "af-ghost af-hosts-check" },
+    "Check"
+  );
+  checkBtn.disabled = isBusy;
+  checkBtn.addEventListener("click", () => actions2.check(row.name));
+  buttons.append(checkBtn);
+  if (state.editable === true) {
+    const removeBtn = h(
+      "button",
+      { type: "button", class: "af-ghost af-hosts-remove" },
+      row.isDefault ? "Remove and clear the default" : "Remove"
+    );
+    removeBtn.disabled = isBusy;
+    removeBtn.addEventListener("click", () => actions2.remove(row.name, row.isDefault));
+    buttons.append(removeBtn);
+  }
+  el2.append(buttons);
+  const check = state.checks[row.name];
+  if (check !== void 0 && sameHostEntry(check.entry, row.entry) && check.posture === effectiveHostKeyPosture(row.entry, entries)) {
+    el2.append(h("div", { class: "af-hosts-check-lines" }, ...hostCheckLines(check.result).map((line) => h("div", {}, line))));
+  }
+  if (state.status !== null && state.status.name === row.name) {
+    el2.append(statusBlock(state.status));
+  }
+  return el2;
+}
+function renderAddForm(entries, status, actions2) {
+  const form = h("div", { class: "af-hosts-row af-hosts-addform" });
+  const text = (key, label, placeholder, type = "text") => {
+    const input = h("input", { type, class: "af-input", placeholder });
+    input.setAttribute("aria-label", `New host ${label}`);
+    input.setAttribute(HOST_INPUT_ATTR, key);
+    return { el: field(label, input), input };
+  };
+  const name = text("name", "Name", "what --host takes");
+  const host = text("host", "Host", "hostname or address \u2014 no user@, no :port");
+  const user = text("user", "User", "ssh login, optional");
+  const port = text("port", "Port", "22");
+  const identityFile = text("identity_file", "Identity file", "absolute path, optional");
+  const workspaceRoot = text("workspace_root", "Workspace root", "absolute path, optional");
+  const postures = hostKeyPostures(entries);
+  let hkvControl;
+  let hkvValue;
+  if (postures.length > 0) {
+    const sel = h("select", { class: "af-input" });
+    sel.setAttribute("aria-label", "New host Host key verification");
+    sel.setAttribute(HOST_INPUT_ATTR, "host_key_verification");
+    sel.append(h("option", { value: "" }, "Global default"));
+    for (const p of postures) sel.append(h("option", { value: p }, p));
+    hkvControl = field("Host key verification", sel);
+    hkvValue = () => sel.value;
+  } else {
+    const t = text("host_key_verification", "Host key verification", "strict | accept-new | insecure, optional");
+    hkvControl = t.el;
+    hkvValue = () => t.input.value.trim();
+  }
+  const sshConfig = h("input", { type: "checkbox" });
+  sshConfig.setAttribute("aria-label", "New host Use ssh_config");
+  sshConfig.setAttribute(HOST_INPUT_ATTR, "use_ssh_config");
+  sshConfig.addEventListener("change", () => {
+    const overridden = hkvControl.querySelector("input, select");
+    if (overridden instanceof HTMLInputElement || overridden instanceof HTMLSelectElement) {
+      overridden.disabled = sshConfig.checked;
+    }
+  });
+  const sshConfigField = field("Use your ssh_config for this host", sshConfig);
+  const makeDefault = h("input", { type: "checkbox" });
+  makeDefault.setAttribute("aria-label", "New host Set as default");
+  makeDefault.setAttribute(HOST_INPUT_ATTR, "make_default");
+  const makeDefaultField = field("Make this the default host", makeDefault);
+  const submit = () => {
+    const draft = {
+      name: name.input.value.trim(),
+      host: host.input.value.trim(),
+      user: user.input.value.trim(),
+      port: port.input.value.trim(),
+      identityFile: identityFile.input.value.trim(),
+      workspaceRoot: workspaceRoot.input.value.trim(),
+      hostKeyVerification: sshConfig.checked ? "" : hkvValue(),
+      useSSHConfig: sshConfig.checked,
+      makeDefault: makeDefault.checked
+    };
+    if (draft.name === "" || draft.host === "") {
+      return;
+    }
+    actions2.add(draft);
+  };
+  const button = h("button", { type: "button", class: "af-ghost af-hosts-add" }, "Add host");
+  button.addEventListener("click", submit);
+  name.input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      submit();
+    }
+  });
+  host.input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      submit();
+    }
+  });
+  form.append(
+    name.el,
+    host.el,
+    user.el,
+    port.el,
+    identityFile.el,
+    workspaceRoot.el,
+    hkvControl,
+    sshConfigField,
+    makeDefaultField,
+    h("div", { class: "af-hosts-addrow" }, button)
+  );
+  if (status !== null && status.name === "") {
+    form.append(statusBlock(status));
+  }
+  return form;
+}
+function statusBlock(status) {
+  return status.error ? h("div", { class: "af-hosts-error", role: "alert" }, status.message) : h("div", { class: "af-hosts-echo" }, status.message);
 }
 
 // src/scrollkeep.ts
@@ -8512,6 +8918,33 @@ function controlKind(e) {
 function canCommit(shown, current) {
   return shown !== current;
 }
+var GLOBAL_CONFIG_SCOPE = { requested: "", root: "", error: "" };
+function editBaseline(e) {
+  return e.scope ? e.global_value ?? "" : e.value;
+}
+function scopeLine(e) {
+  if (!e.scope) {
+    return "";
+  }
+  if (e.scope === "personal-ignored") {
+    return "personal override \u2014 stored, not applied \xB7 this project uses the global value";
+  }
+  const label = e.scope === "project" ? "project override" : e.scope === "personal" ? "personal override" : e.scope === "project+personal" ? "project + personal overrides" : "project-scoped override";
+  const uses = e.value === "" ? "(unset)" : e.value;
+  return `${label} \xB7 this project uses: ${uses} \xB7 the field above edits the global value`;
+}
+function scopeBanner(scope) {
+  if (scope.requested === "") {
+    return "";
+  }
+  if (scope.error !== "") {
+    return `project values unavailable: ${scope.error} \u2014 showing global values`;
+  }
+  if (scope.root !== "") {
+    return `project ${scope.root} \xB7 values shown are what af uses there \xB7 edits write the global file`;
+  }
+  return "this daemon is too old to resolve project values \u2014 showing global values";
+}
 function shouldCloseSavedField(status, editing, statusIsNew) {
   return statusIsNew && status !== null && !status.error && status.key === editing;
 }
@@ -8531,7 +8964,35 @@ function saveNotice(resp) {
   }
   return parts.join(" \xB7 ");
 }
-function explainValueText(value) {
+var COMMA_LIST_KEYS = /* @__PURE__ */ new Set([
+  "account_handoff.exclude_sessions",
+  "limit_account_candidates",
+  "network.allowed_hosts",
+  "network.cors_allowed_origins"
+]);
+function commaJoinStringList(value) {
+  if (!value.every((elem) => typeof elem === "string")) {
+    return null;
+  }
+  for (const s of value) {
+    if (s.includes(",") || /\p{Cc}/u.test(s)) {
+      return null;
+    }
+  }
+  const joined = value.join(",");
+  const roundTripped = joined.split(",").map((s) => s.trim()).filter((s) => s !== "");
+  if (roundTripped.length !== value.length || roundTripped.some((s, i) => s !== value[i])) {
+    return null;
+  }
+  return joined;
+}
+function explainValueText(key, value) {
+  if (COMMA_LIST_KEYS.has(key) && Array.isArray(value)) {
+    const joined = commaJoinStringList(value);
+    if (joined !== null) {
+      return joined === "" ? '""' : joined;
+    }
+  }
   if (typeof value === "string") {
     return value === "" ? '""' : value;
   }
@@ -8567,25 +9028,66 @@ var ConfigPane = class {
     this.actions = actions2;
     this.el = h("section", { class: "af-config" });
     this.el.setAttribute("aria-label", "Config");
+    this.hostActions = {
+      ...actions2.hosts,
+      add: (draft) => {
+        this.committedHostAdds.set(draft.name, this.readHostDrafts());
+        actions2.hosts.add(draft);
+      }
+    };
+    this.accountActions = {
+      ...actions2.accounts,
+      register: (agent, name) => {
+        const pending = this.committedRegisters.get(agent) ?? [];
+        pending.push(name);
+        this.committedRegisters.set(agent, pending);
+        actions2.accounts.register(agent, name);
+      }
+    };
   }
   el;
   entries = [];
   registration = { open: false, agent: "" };
+  /** The Hosts section's add-form disclosure state (#5571 W10.5). */
+  hostDisclosure = { open: false };
   path = "";
   status = null;
   /** The Accounts section's data (#3385). It is rendered by this view but is not
    *  config: see accounts.ts. */
   accounts = emptyAccountsState();
+  /** The Hosts section's data (#5571 W10.5): the daemon's hosts-edit capability
+   *  bit, this view's probe results, and the last mutation's outcome. It
+   *  manages config keys (`hosts`, `default_host`) but is not itself a key, so
+   *  it rides beside `accounts` rather than inside `entries`. */
+  hosts = emptyHostsState();
   /** The Usage section's data (#2983) — daemon's QuotaReport, rendered below
    *  Accounts. Same "not config" rule: see quota.ts. */
   quota = emptyQuotaState();
   theme = "system";
   showAdvanced = false;
-  /** The key whose field is open, if any. Only one row edits at a time: a config
-   *  write is per-key (like `af config set`), so a multi-row "save all" would
-   *  imply an atomicity across keys that the writer does not offer. */
+  /** The key whose field the focus machinery is tracking — the row
+   *  `editingInput` repoints to on each rebuild and `shouldCloseSavedField`
+   *  closes. Typing into a row marks it; only that row's own successful save
+   *  unmarks it, so it names where the user most recently typed, not the only
+   *  row holding a draft. */
   editing = null;
-  draft = "";
+  /** Every row's typed-but-unsaved text, keyed by config key. A rebuild repaints
+   *  from this map rather than from `editing`/`draft`, so a refresh never eats
+   *  a draft the user did not submit: the single-slot pair it replaced kept
+   *  only the most recently typed row and silently dropped every earlier one
+   *  (#6692). A key's own successful save deletes its entry — a committed draft
+   *  is done, and replaying it would show a saved value as unsaved — while a
+   *  refused save keeps it so the rejected text stays to be corrected. */
+  drafts = /* @__PURE__ */ new Map();
+  /** What each save carried, per key, in send order — the pane's only record of
+   *  what went out, since the returned status names only the key. Saves for one
+   *  key are serialized (queueConfigSave in index.ts), so a key's status edges
+   *  land in send order and the head of its queue is the send the next edge
+   *  answers. The edge consumes that send either way, but retires the draft
+   *  only when it still holds exactly what the send carried — text typed while
+   *  the save flew is the next edit's draft (#6949), the same guard
+   *  retireCommittedHostAdd applies field by field. */
+  committedSaves = /* @__PURE__ */ new Map();
   // The live controls a rebuild replaces, so focus can be handed back to whichever of
   // them had it (#2933). Null whenever that control is not currently rendered.
   editingInput = null;
@@ -8604,38 +9106,80 @@ var ConfigPane = class {
   explainError = "";
   explainBusy = false;
   explainGeneration = 0;
+  scope = GLOBAL_CONFIG_SCOPE;
+  lastScope = null;
   lastEntries = null;
   lastStatus = null;
   lastAccounts = null;
+  lastHosts = null;
   lastQuota = null;
   lastTheme = null;
+  /** The Hosts add form exactly as it stood when each send went out — keyed by
+   *  HOST_INPUT_ATTR like readHostDrafts' map, and filed under the submitted
+   *  name so a success edge retires ITS OWN send's draft. Adds are not
+   *  serialized: a second "Add host" can go out while the first is still in
+   *  flight, and the answers may land in either order — one snapshot would
+   *  retire the wrong send's values. On the success edge each field still
+   *  holding what was sent is retired; one retyped since is the NEXT host's
+   *  draft, not a replay of the saved one (#6861). */
+  committedHostAdds = /* @__PURE__ */ new Map();
+  /** HostActions with `add` wrapped to snapshot the form at send time — the
+   *  only record of what was committed, since the returned status names no
+   *  draft. The other verbs pass straight through. */
+  hostActions;
+  /** The names each register send carried, per agent, in send order — the
+   *  pane's only record of what went out, since the register status names only
+   *  the agent (its `name` is always ""). Registers are NOT serialized, so the
+   *  success edge's message identifies its own send; when the name cannot be
+   *  matched the oldest pending send is the best available answer. */
+  committedRegisters = /* @__PURE__ */ new Map();
+  /** AccountActions with `register` wrapped to record what was sent at submit
+   *  time — the same "what was committed" record committedSaves keeps for
+   *  config rows. The other verbs pass straight through. */
+  accountActions;
   /** Feeds the pane fresh manifest rows. Re-rendering is skipped when nothing
    *  changed, matching the rest of the shell's patch-in-place model. */
-  update(entries, path, status, accounts, quota, theme = this.theme) {
-    if (this.lastEntries === entries && this.lastStatus === status && this.lastAccounts === accounts && this.lastQuota === quota && this.lastTheme === theme) {
+  update(entries, path, status, accounts, quota, theme = this.theme, hosts = this.hosts, scope = this.scope) {
+    if (this.lastEntries === entries && this.lastStatus === status && this.lastAccounts === accounts && this.lastQuota === quota && this.lastTheme === theme && this.lastHosts === hosts && this.lastScope === scope) {
       return;
     }
     const statusIsNew = status !== this.lastStatus;
     const entriesAreNew = this.lastEntries !== entries;
     const registrationSucceeded = accounts.status !== this.accounts.status && accounts.status && accounts.status.name === "" && !accounts.status.error;
     if (registrationSucceeded) {
-      const submitted = this.accountInput(accounts.status.agent);
-      if (submitted) submitted.value = "";
+      this.retireCommittedRegister(accounts.status.agent, accounts.status.message);
+    }
+    const hostAddSucceeded = hosts.status !== this.hosts.status && hosts.status !== null && hosts.status.name === "" && !hosts.status.error && hosts.status.check !== true;
+    if (hostAddSucceeded) {
+      this.retireCommittedHostAdd(hosts.status.message);
     }
     this.lastEntries = entries;
     this.lastStatus = status;
     this.lastAccounts = accounts;
     this.lastQuota = quota;
     this.lastTheme = theme;
+    this.lastHosts = hosts;
+    this.lastScope = scope;
+    this.scope = scope;
     this.theme = theme;
     this.entries = entries.filter((entry) => entry.key !== "theme" && !entry.key.startsWith("theme."));
     this.path = path;
     this.status = status;
     this.accounts = accounts;
     this.quota = quota;
+    this.hosts = hosts;
     if (shouldCloseSavedField(status, this.editing, statusIsNew)) {
       this.editing = null;
-      this.draft = "";
+    }
+    if (statusIsNew && status !== null) {
+      const pending = this.committedSaves.get(status.key);
+      const sent = pending?.shift();
+      if (pending !== void 0 && pending.length === 0) {
+        this.committedSaves.delete(status.key);
+      }
+      if (status.error === "" && sent !== void 0 && this.drafts.get(status.key) === sent) {
+        this.drafts.delete(status.key);
+      }
     }
     if (entriesAreNew && this.explainKey !== null) {
       this.requestExplain(this.explainKey);
@@ -8675,10 +9219,19 @@ var ConfigPane = class {
     const saveFocusedKey = active instanceof HTMLButtonElement && active.closest(".af-config-list") !== null && active.classList.contains("af-config-save") ? active.closest(".af-config-control")?.querySelector("input")?.getAttribute("aria-label") ?? null : null;
     const accountsLoginFocusedKey = active instanceof HTMLButtonElement && active.classList.contains("af-accounts-login") ? active.closest("[data-account]")?.getAttribute("data-account") ?? null : null;
     const accountsAddFocusedAgent = active instanceof HTMLButtonElement && active.classList.contains("af-accounts-add") ? active.closest(".af-accounts-register")?.querySelector(`input[${ACCOUNT_INPUT_ATTR}]`)?.getAttribute(ACCOUNT_INPUT_ATTR) ?? null : null;
+    const hostDrafts = this.readHostDrafts();
+    const focusedHostField = active instanceof HTMLInputElement || active instanceof HTMLSelectElement ? active.getAttribute(HOST_INPUT_ATTR) : null;
+    const hostCaret = focusedHostField !== null && active instanceof HTMLInputElement && (active.type === "text" || active.type === "number") ? { start: active.selectionStart, end: active.selectionEnd } : null;
+    const hostSummaryFocused = active === this.el.querySelector(".af-host-disclosure summary");
+    const focusedHostButton = active instanceof HTMLButtonElement && (active.classList.contains("af-hosts-check") || active.classList.contains("af-hosts-remove") || active.classList.contains("af-hosts-add") || active.classList.contains("af-hosts-check-all")) ? {
+      cls: ["af-hosts-check", "af-hosts-remove", "af-hosts-add", "af-hosts-check-all"].find((c) => active.classList.contains(c)),
+      host: active.closest("[data-host]")?.getAttribute("data-host") ?? null
+    } : null;
     this.restoreKey = wasEditing ? this.editingInput?.getAttribute("aria-label") ?? null : null;
     rebuildKeepingScroll(this.el, CONFIG_LIST_TOKEN, CONFIG_LIST_TOKEN, () => this.render());
     this.restoreKey = null;
     this.restoreAccountDrafts(accountDrafts);
+    this.restoreHostDrafts(hostDrafts);
     if (wasEditing && this.editingInput) {
       this.editingInput.focus({ preventScroll: true });
       if (caretStart !== null) {
@@ -8719,24 +9272,35 @@ var ConfigPane = class {
       )?.focus({ preventScroll: true });
     } else if (accountsAddFocusedAgent !== null) {
       this.accountInput(accountsAddFocusedAgent)?.closest(".af-accounts-register")?.querySelector(".af-accounts-add")?.focus({ preventScroll: true });
+    } else if (hostSummaryFocused) {
+      this.el.querySelector(".af-host-disclosure summary")?.focus({ preventScroll: true });
+    } else if (focusedHostField !== null) {
+      const field2 = this.hostInput(focusedHostField);
+      field2?.focus({ preventScroll: true });
+      if (field2 instanceof HTMLInputElement && hostCaret?.start != null && (field2.type === "text" || field2.type === "number")) {
+        field2.setSelectionRange(hostCaret.start, hostCaret.end ?? hostCaret.start);
+      }
+    } else if (focusedHostButton !== null) {
+      const scope = focusedHostButton.host !== null ? `[data-host="${CSS.escape(focusedHostButton.host)}"] ` : "";
+      this.el.querySelector(`${scope}button.${focusedHostButton.cls}`)?.focus({ preventScroll: true });
     }
   }
   /** Every register field's current text, keyed by agent. */
   readAccountDrafts() {
-    const drafts2 = /* @__PURE__ */ new Map();
+    const drafts = /* @__PURE__ */ new Map();
     for (const field2 of this.el.querySelectorAll(`input[${ACCOUNT_INPUT_ATTR}]`)) {
       const agent = field2.getAttribute(ACCOUNT_INPUT_ATTR);
       if (agent !== null && field2.value !== "") {
-        drafts2.set(agent, field2.value);
+        drafts.set(agent, field2.value);
       }
     }
-    return drafts2;
+    return drafts;
   }
   /** Puts them back on the freshly rendered fields. An agent whose row is gone —
    *  a roster that shrank between renders — simply drops its draft; there is no
    *  field left to hold it. */
-  restoreAccountDrafts(drafts2) {
-    for (const [agent, value] of drafts2) {
+  restoreAccountDrafts(drafts) {
+    for (const [agent, value] of drafts) {
       const field2 = this.accountInput(agent);
       if (field2) {
         field2.value = value;
@@ -8746,6 +9310,110 @@ var ConfigPane = class {
   accountInput(agent) {
     return this.el.querySelector(
       `input[${ACCOUNT_INPUT_ATTR}="${CSS.escape(agent)}"]`
+    );
+  }
+  /** Every add-form field's current value, keyed by HOST_INPUT_ATTR. Checkboxes
+   *  record their checked flag rather than a value; selects record the chosen
+   *  option. Skipping EMPTY text fields would lose a deliberate blank, so they
+   *  are recorded unconditionally — the restore re-applies "" harmlessly. */
+  readHostDrafts() {
+    const drafts = /* @__PURE__ */ new Map();
+    for (const field2 of this.el.querySelectorAll(`[${HOST_INPUT_ATTR}]`)) {
+      const key = field2.getAttribute(HOST_INPUT_ATTR);
+      if (key === null) continue;
+      const checked = field2 instanceof HTMLInputElement && field2.type === "checkbox" ? field2.checked : false;
+      drafts.set(key, { value: field2.value, checked });
+    }
+    return drafts;
+  }
+  /** Puts them back on the freshly rendered fields. A field that is gone — the
+   *  capability gate closed the form mid-draft — simply drops its draft. */
+  restoreHostDrafts(drafts) {
+    for (const [key, draft] of drafts) {
+      const field2 = this.hostInput(key);
+      if (field2 === null) continue;
+      if (field2 instanceof HTMLInputElement && field2.type === "checkbox") {
+        field2.checked = draft.checked;
+      } else {
+        field2.value = draft.value;
+      }
+    }
+  }
+  /** Retires the committed add-form draft field by field (#6861): a field
+   *  still holding exactly what was sent clears, while one retyped since keeps
+   *  its new text — that text is the NEXT host's draft, and clearing it would
+   *  be the same silent loss the draft mechanism exists to prevent. Runs before
+   *  readHostDrafts so retired values are never snapshotted for a replay.
+   *
+   *  `message` names the send this success answers (`saved host <name> (…)` —
+   *  host names carry no spaces or parens, config/hosts.go hostNameRE), so an
+   *  add landing while another is still in flight retires its own draft rather
+   *  than whichever send happened to be last. When the name cannot be matched
+   *  — the format drifting, or a send this pane never saw — the oldest pending
+   *  snapshot is the best available answer. */
+  retireCommittedHostAdd(message) {
+    const named = /^saved host ([a-z0-9-]+)/.exec(message)?.[1];
+    const key = named !== void 0 && this.committedHostAdds.has(named) ? named : this.committedHostAdds.keys().next().value;
+    if (key === void 0) {
+      return;
+    }
+    const committed = this.committedHostAdds.get(key);
+    this.committedHostAdds.delete(key);
+    for (const [field2, sent] of committed) {
+      const input = this.hostInput(field2);
+      if (input === null) {
+        continue;
+      }
+      if (input instanceof HTMLInputElement && input.type === "checkbox") {
+        if (input.checked === sent.checked) {
+          input.checked = false;
+        }
+      } else if (input.value === sent.value) {
+        input.value = "";
+      }
+    }
+  }
+  /** Retires a committed register-form draft (#6949): the field clears only
+   *  while it still holds exactly what the answered send carried — a name
+   *  typed while the register was in flight is the NEXT account's draft, and
+   *  clearing it would be the same silent loss the draft capture exists to
+   *  prevent. Runs before rerenderKeepingUserState's readAccountDrafts so a
+   *  retired value is never snapshotted for a replay.
+   *
+   *  `message` names the send this success answers (`Registered <agent>
+   *  account "<name>"`), so a register landing while another is still in
+   *  flight retires its own send's draft rather than whichever send happened
+   *  to be last — registers are not serialized. When the name cannot be
+   *  matched, the oldest pending send for the agent is the best available
+   *  answer, the same fallback retireCommittedHostAdd uses. */
+  retireCommittedRegister(agent, message) {
+    const pending = this.committedRegisters.get(agent);
+    if (pending === void 0 || pending.length === 0) {
+      return;
+    }
+    const named = /account "([^"]+)"/.exec(message)?.[1];
+    const at = named !== void 0 ? pending.indexOf(named) : -1;
+    const sent = at >= 0 ? pending.splice(at, 1)[0] : pending.shift();
+    if (pending.length === 0) {
+      this.committedRegisters.delete(agent);
+    }
+    const submitted = this.accountInput(agent);
+    if (submitted !== null && submitted.value.trim() === sent) {
+      submitted.value = "";
+    }
+  }
+  /** The one path every config-row commit goes through: records what was sent
+   *  for this key (send order) before delegating to the shell's serialized
+   *  save, so the settle edge can match the answer back to its own send. */
+  commitSave(key, value) {
+    const pending = this.committedSaves.get(key) ?? [];
+    pending.push(value);
+    this.committedSaves.set(key, pending);
+    this.actions.save(key, value);
+  }
+  hostInput(key) {
+    return this.el.querySelector(
+      `[${HOST_INPUT_ATTR}="${CSS.escape(key)}"]`
     );
   }
   render() {
@@ -8767,6 +9435,8 @@ var ConfigPane = class {
     );
     assistantBtn.addEventListener("click", () => this.actions.openAssistant());
     head.append(assistantBtn);
+    const bannerText = scopeBanner(this.scope);
+    const banner = bannerText === "" ? [] : [h("div", { class: "af-config-banner", role: "status" }, bannerText)];
     const sections = [];
     for (const { tier, name } of tiersInOrder(this.entries)) {
       const inTier = this.entries.filter((e) => e.tier === tier);
@@ -8805,8 +9475,10 @@ var ConfigPane = class {
     ];
     this.el.replaceChildren(
       head,
+      ...banner,
       h("div", { class: "af-config-list" }, ...this.renderBrowser(), ...content),
-      renderAccountsSection(this.accounts, this.actions.accounts, this.registration),
+      renderHostsSection(this.entries, this.hosts, this.hostActions, this.hostDisclosure),
+      renderAccountsSection(this.accounts, this.accountActions, this.registration),
       renderQuotaSection(this.quota)
     );
   }
@@ -8878,6 +9550,10 @@ var ConfigPane = class {
     );
     row.append(label);
     row.append(this.renderControl(e));
+    const marker = scopeLine(e);
+    if (marker !== "") {
+      row.append(h("div", { class: "af-config-scope" }, marker));
+    }
     const status = this.status;
     if (status && (status.key === e.key || status.key.startsWith(`${e.key}.`))) {
       if (status.error !== "") {
@@ -8901,9 +9577,9 @@ var ConfigPane = class {
    *  a layer did. Rendered only while the row's key trigger is open, so a closed
    *  row carries no trace chrome. */
   renderExplainSection(e) {
-    const section2 = h("div", { class: "af-config-explain", id: `af-config-explain-${e.key}` });
-    section2.append(this.renderExplainBody());
-    return section2;
+    const section = h("div", { class: "af-config-explain", id: `af-config-explain-${e.key}` });
+    section.append(this.renderExplainBody());
+    return section;
   }
   toggleExplain(key) {
     if (this.explainKey === key) {
@@ -8964,7 +9640,7 @@ var ConfigPane = class {
       return body;
     }
     body.append(
-      h("div", { class: "af-config-explain-effective" }, `${v.key} = ${explainValueText(v.value)}`),
+      h("div", { class: "af-config-explain-effective" }, `${v.key} = ${explainValueText(v.key, v.value)}`),
       h(
         "div",
         { class: "af-config-explain-line" },
@@ -8974,7 +9650,7 @@ var ConfigPane = class {
     );
     for (const cand of v.candidates) {
       const result = cand.reason !== "" ? `${cand.result} \xB7 ${cand.reason}` : cand.result;
-      const value = cand.present ? explainValueText(cand.value) : "\u2014";
+      const value = cand.present ? explainValueText(v.key, cand.value) : "\u2014";
       const location2 = cand.path ? `${cand.path}:${cand.key_path}` : "compiled default";
       body.append(
         h(
@@ -8997,8 +9673,9 @@ var ConfigPane = class {
         );
       }
     }
+    const projectScope = this.explainResp?.scope === "project" ? " \xB7 project scope" : "";
     body.append(
-      h("div", { class: "af-config-explain-note" }, "On-disk sources \xB7 the running daemon's value was not checked.")
+      h("div", { class: "af-config-explain-note" }, `On-disk sources \xB7 the running daemon's value was not checked${projectScope}.`)
     );
     return body;
   }
@@ -9013,9 +9690,9 @@ var ConfigPane = class {
     const kind = controlKind(e);
     if (kind === "checkbox") {
       const box = h("input", { type: "checkbox", class: "af-config-check" });
-      box.checked = e.value === "true";
+      box.checked = editBaseline(e) === "true";
       box.setAttribute("aria-label", e.key);
-      box.addEventListener("change", () => this.actions.save(e.key, box.checked ? "true" : "false"));
+      box.addEventListener("change", () => this.commitSave(e.key, box.checked ? "true" : "false"));
       return h("div", { class: "af-config-control" }, box);
     }
     if (kind === "select") {
@@ -9023,16 +9700,16 @@ var ConfigPane = class {
       select.setAttribute("aria-label", e.key);
       for (const v of e.enum ?? []) {
         const opt = h("option", { value: v }, v);
-        if (v === e.value) {
+        if (v === editBaseline(e)) {
           opt.selected = true;
         }
         select.append(opt);
       }
-      select.addEventListener("change", () => this.actions.save(e.key, select.value));
+      select.addEventListener("change", () => this.commitSave(e.key, select.value));
       return h("div", { class: "af-config-control" }, select);
     }
     const input = h("input", { type: "text", class: "af-input af-config-input", autocomplete: "off" });
-    input.value = this.editing === e.key ? this.draft : e.value;
+    input.value = this.drafts.get(e.key) ?? editBaseline(e);
     if (this.editing === e.key) {
       this.editingInput = input;
     }
@@ -9043,18 +9720,18 @@ var ConfigPane = class {
     const save = h("button", { type: "button", class: "af-primary af-config-save" }, "Save");
     const dirty = h("span", { class: "af-config-dirty", role: "status" }, "Unsaved");
     const commit = () => {
-      if (!canCommit(input.value, e.value)) {
+      if (!canCommit(input.value, editBaseline(e))) {
         return;
       }
-      this.actions.save(e.key, input.value);
+      this.commitSave(e.key, input.value);
     };
     const syncSave = () => {
-      save.disabled = !canCommit(input.value, e.value);
+      save.disabled = !canCommit(input.value, editBaseline(e));
       dirty.hidden = save.disabled;
     };
     input.addEventListener("input", () => {
       this.editing = e.key;
-      this.draft = input.value;
+      this.drafts.set(e.key, input.value);
       this.editingInput = input;
       syncSave();
     });
@@ -9934,11 +10611,11 @@ var TerminalKeybar = class {
       row.className = "af-keybar-row";
       this.rows.push(row);
       for (const key of keys) {
-        const button2 = document.createElement("button");
-        button2.type = "button";
-        button2.textContent = key;
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = key;
         const zoom = FONT_ZOOM_LABELS[key];
-        button2.setAttribute("aria-label", key === "^C" ? "Interrupt (^C)" : zoom?.name ?? key);
+        button.setAttribute("aria-label", key === "^C" ? "Interrupt (^C)" : zoom?.name ?? key);
         const act = (event) => {
           if (!this.focused || !this.phone.matches) return;
           if (key === "Arrows" || key === "More keys") this.arrows = key === "Arrows";
@@ -9952,29 +10629,29 @@ var TerminalKeybar = class {
         };
         const onRelease = key === "Paste";
         let pressedId;
-        button2.addEventListener("pointerdown", (event) => {
+        button.addEventListener("pointerdown", (event) => {
           if (onRelease) pressedId = event.pointerId;
           keybarPointerDown(event, onRelease ? void 0 : act);
         });
         if (onRelease) {
-          button2.addEventListener("pointerup", (event) => {
+          button.addEventListener("pointerup", (event) => {
             if (event.pointerId !== pressedId) return;
             pressedId = void 0;
-            const rect = button2.getBoundingClientRect();
+            const rect = button.getBoundingClientRect();
             if (event.clientX >= rect.left && event.clientX < rect.right && event.clientY >= rect.top && event.clientY < rect.bottom) act(event);
           });
-          button2.addEventListener("pointercancel", (event) => {
+          button.addEventListener("pointercancel", (event) => {
             if (event.pointerId === pressedId) pressedId = void 0;
           });
-          button2.addEventListener("pointerleave", () => {
+          button.addEventListener("pointerleave", () => {
             pressedId = void 0;
           });
         }
-        button2.addEventListener("click", (event) => {
+        button.addEventListener("click", (event) => {
           if (keybarClickIsPointerless(event)) act();
         });
-        if (key === "Ctrl" || key === "Alt") this.buttons.set(key, button2);
-        row.append(button2);
+        if (key === "Ctrl" || key === "Alt") this.buttons.set(key, button);
+        row.append(button);
       }
       this.bar.append(row);
     }
@@ -10264,13 +10941,13 @@ var TerminalKeybar = class {
     this.rows.forEach((row, index) => {
       row.hidden = index !== (this.arrows ? 1 : 0);
     });
-    for (const [key, button2] of this.buttons) {
+    for (const [key, button] of this.buttons) {
       const state = this.modifiers.state(key);
-      button2.dataset.state = state;
-      button2.setAttribute("aria-pressed", String(state !== "off"));
-      button2.setAttribute("aria-description", state === "locked" ? "Locked; tap to release" : state === "once" ? "Next key" : "Double tap to lock");
-      button2.title = state === "locked" ? `${key} locked \xB7 Tap to release` : `${key} \xB7 Double tap to lock`;
-      button2.textContent = state === "locked" ? `\u25B8 ${key}` : key;
+      button.dataset.state = state;
+      button.setAttribute("aria-pressed", String(state !== "off"));
+      button.setAttribute("aria-description", state === "locked" ? "Locked; tap to release" : state === "once" ? "Next key" : "Double tap to lock");
+      button.title = state === "locked" ? `${key} locked \xB7 Tap to release` : `${key} \xB7 Double tap to lock`;
+      button.textContent = state === "locked" ? `\u25B8 ${key}` : key;
     }
   }
   layout = () => {
@@ -10289,9 +10966,9 @@ var TerminalKeybar = class {
       this.bar.style.width = `${width}px`;
       const narrow = width < 348;
       this.bar.classList.toggle("af-keybar-narrow", narrow);
-      for (const button2 of this.bar.querySelectorAll("button[aria-label='More keys']")) {
+      for (const button of this.bar.querySelectorAll("button[aria-label='More keys']")) {
         const text = narrow ? "More" : "More keys";
-        if (button2.textContent !== text) button2.textContent = text;
+        if (button.textContent !== text) button.textContent = text;
       }
       this.bar.style.top = `${bottom - this.bar.getBoundingClientRect().height}px`;
       const height = Math.max(0, bottom - this.bar.getBoundingClientRect().height - this.host.getBoundingClientRect().top);
@@ -10747,15 +11424,15 @@ function wordRangeAtColumn(cells, col) {
   if (!partOfWord(col)) {
     return null;
   }
-  let start2 = col;
-  while (start2 > 0 && partOfWord(start2 - 1)) {
-    start2 -= 1;
+  let start = col;
+  while (start > 0 && partOfWord(start - 1)) {
+    start -= 1;
   }
   let end = col;
   while (end + 1 < cells.length && partOfWord(end + 1)) {
     end += 1;
   }
-  return { start: start2, length: end - start2 + 1 };
+  return { start, length: end - start + 1 };
 }
 function lineContentColumns(cells) {
   let last = -1;
@@ -10870,6 +11547,12 @@ function terminalLinkHandler(open, setTooltip) {
 }
 
 // src/terminal.ts
+var termDiagSeq = 0;
+var TERM_DIAG_LIMIT = 4e3;
+function termDiagSite() {
+  const stack = new Error().stack ?? "";
+  return stack.split("\n").slice(3, 6).map((line) => line.trim().replace(/^at /, "").replace(/\s*\(.*$/, "")).join("<-");
+}
 function holdClockMs() {
   return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
 }
@@ -10878,6 +11561,7 @@ var BACKOFF_MAX_MS = 1e4;
 var RESIZE_DEBOUNCE_MS = 120;
 var VISIBLE_FIT_TIMER_MS = 250;
 var VISIBLE_FIT_MAX_ATTEMPTS = 60;
+var FOREIGN_ECHO_YIELD_MS = 1500;
 var TOUCH_PRESS_MAX_ROWS = 32;
 function terminalFontSize(phone) {
   return terminalFontSizeFor(phone);
@@ -10888,6 +11572,7 @@ var AttachTerminal = class {
     this.token = token2;
     this.endpoint = endpoint;
     this.cb = cb;
+    this.diag("ctor", { cls: container.className });
     this.mouseOverride = terminalMouseOverride(navigator.platform);
     this.term = new import_xterm.Terminal({
       allowProposedApi: true,
@@ -10925,7 +11610,10 @@ var AttachTerminal = class {
       // block a desktop Ctrl+V produces — and the delivery hold reads the
       // PASTE_START wrapper as a draft (web/src/delivery_hold.ts).
       (data) => (this.stopCoast(), this.term.paste(data)),
-      () => this.scheduleVisibleFit(),
+      () => {
+        this.diag("sig-keybar");
+        this.scheduleVisibleFit();
+      },
       () => this.term.modes.applicationCursorKeysMode,
       // The keybar's A−/A+ keys step the device class's shared size (#5500) —
       // this terminal is one subscriber among the panes that pick it up.
@@ -10986,12 +11674,14 @@ var AttachTerminal = class {
       return accepted;
     });
     this.ro = new ResizeObserver(() => {
+      this.diag("sig-ro");
       this.parked = false;
       this.scheduleFit();
     });
     this.ro.observe(container);
     this.io = new IntersectionObserver((entries) => {
       if (entries.some((entry) => entry.target === container && entry.isIntersecting)) {
+        this.diag("sig-io");
         this.parked = false;
         this.scheduleVisibleFit();
       }
@@ -11028,6 +11718,7 @@ var AttachTerminal = class {
   midLineTimer = null;
   ro;
   io;
+  diagId = ++termDiagSeq;
   // The app's one phone breakpoint — ui.ts, terminal-keybar.ts, and
   // appbarControls() hold the same query. It picks the halved default pitch
   // (#5492) at construction, and its "change" listener re-fits across it.
@@ -11042,6 +11733,15 @@ var AttachTerminal = class {
   visibleFitFrame = null;
   visibleFitTimer = null;
   visibleFitAttempts = 0;
+  /** Stamped into every armed fit delivery and advanced on each concession.
+   *  cancelVisibleFitFrame clears the armed handles, but a callback the browser
+   *  already dispatched — an rAF mid-flight, a debounce timer on its way to the
+   *  queue — cannot be recalled: it lands ~one frame after the yield and would
+   *  refit the emulator off the authoritative grid and write the conceded size
+   *  back out (#6964). A delivery stamped before the concession does nothing at
+   *  all: it must not even touch the pair's handles, which may already point at
+   *  newer work. */
+  fitEpoch = 0;
   /** Whether this page is currently unpaintable, detected the only way the
    *  platform exposes it: a scheduled fit whose armed rAF never ran and whose
    *  250ms timer had to deliver instead. An occluded page keeps
@@ -11130,6 +11830,40 @@ var AttachTerminal = class {
   // an authoritative echo that matches is a no-op.
   lastRows = 0;
   lastCols = 0;
+  // A force write that could not leave — dropped before the parked
+  // classification landed, or withheld by a parked/hidden page — is still owed
+  // as a CLAIM, not just as a size: the flush that eventually carries it is an
+  // ordinary deduped write, and applyEchoedSize credits lastRows/lastCols from
+  // every echo. When the subscribe replay carries the same grid the claim was
+  // about to assert (the pane's own fit already matched the authority), the
+  // credit lands first and the deferred write dedups to nothing — the claim
+  // evaporates without a frame ever reaching the broker (#6635, run
+  // 42361281090: B's subscribe claim never produced its echo). The flag rides
+  // onto the next write attempt and survives until ANY frame leaves, a yield
+  // concedes it, or a new socket starts the epoch over.
+  owedForceResize = false;
+  // When this pane last re-contested each foreign authoritative grid. A repeat
+  // of the same foreign grid inside FOREIGN_ECHO_YIELD_MS is an insistent
+  // writer and wins unchallenged; anything else gets one reclaim. The history
+  // is per-grid, not last-only: alternating peers (three visible clients
+  // fitting the shared PTY to different hosts) would otherwise overwrite each
+  // other's contest record and reclaim every echo — an indefinite resize
+  // ping-pong. Entries older than the window are pruned on each use.
+  contestedEchoes = /* @__PURE__ */ new Map();
+  // Whether this connection has consumed its subscribe admission — the FIRST
+  // delivered echo after (re)connect, divergent or not. The broker replays the
+  // current authority to every fresh subscriber, so that echo is the grid the
+  // world already had, not a contested answer to a claim this pane had not yet
+  // made. Recording it would let the peer's FIRST real answer to our claim read
+  // as a repeat inside the yield window — the activation would stand down to
+  // the grid it was meant to take (#6635, the #2347 recurrence). Spending it
+  // only on a divergent echo has the mirror defect: a pane that already owns
+  // the authority sees its replay as a no-op, so the peer's first real write
+  // takes the admission's pass instead, leaves the contest record un-seeded,
+  // and the peer's counter reads as a fresh sighting this pane re-claims —
+  // landing on the peer as the repeat it then yields to (#6635, the
+  // 2026-11-06 recurrence).
+  admittedEcho = false;
   // A peer resize can temporarily collapse this client's scrollback (for example,
   // 60 lines fit in a peer's 111-row grid). Anchor the actual visible buffer line,
   // not a one-time distance from the bottom: output can keep arriving while this
@@ -11141,8 +11875,29 @@ var AttachTerminal = class {
   // authoritative echo. When this window becomes active again, its visible host
   // becomes the local writer: refit once instead of leaving a peer-sized emulator in
   // an unchanged container until the user physically resizes the window (#2347).
-  onWindowFocus = () => {
+  //
+  // A user-coupled activation does two things, not one: it un-parks the page
+  // AND starts a new contest epoch. contestedEchoes timestamps are wall-clock
+  // only, so a foreign grid echoed again inside FOREIGN_ECHO_YIELD_MS reads as
+  // an insistent writer no matter when the sighting was recorded — including
+  // sightings from BEFORE this activation, which are not answers to the claim
+  // it is about to produce but the previous contest's echoes arriving late.
+  // Counting them stands the fresh activation down to the very write it was
+  // meant to take (#6635, run 42370084465: the counter-echo landed ~16ms after
+  // the activation claim, ~820ms after the pre-claim sighting, and the yield
+  // branch stranded the pane on the peer's rows). Only signals the platform
+  // ties to a user qualify — trusted input, window focus, a real visibility
+  // or phone-boundary change. Observer and layout deliveries (Intersection-
+  // Observer, ResizeObserver, the scheduled-fit pair) wake a page without
+  // user intent and must not erase a concession another client just won.
+  noteActivation() {
+    this.diag("activate");
     this.parked = false;
+    this.contestedEchoes.clear();
+  }
+  onWindowFocus = () => {
+    this.diag("sig-wfocus");
+    this.noteActivation();
     this.scheduleVisibleFit();
   };
   onWindowBlur = () => {
@@ -11151,7 +11906,8 @@ var AttachTerminal = class {
   };
   onVisibilityChange = () => {
     if (document.visibilityState === "visible") {
-      this.parked = false;
+      this.diag("sig-vis");
+      this.noteActivation();
       this.scheduleVisibleFit();
     } else {
       this.mouseOverrideKeyHeld = false;
@@ -11160,15 +11916,17 @@ var AttachTerminal = class {
   // A crossing of the phone boundary re-picks the default pitch (#5492) —
   // rotation past 768px, or a desktop window dragged narrow and back.
   onPhoneChange = () => {
-    this.parked = false;
+    this.diag("sig-phone");
+    this.noteActivation();
     this.applyDeviceFontSize();
   };
   // Entering a pane is the earliest reliable activation signal for side-by-side
   // clients: reconcile before the wheel gesture arrives so xterm can consume that
   // first gesture rather than making the user scroll twice.
   onPointerEnter = (event) => {
+    this.diag("sig-enter", { trusted: event.isTrusted });
     if (event.isTrusted) {
-      this.parked = false;
+      this.noteActivation();
     }
     this.fitVisibleHost();
   };
@@ -11180,7 +11938,7 @@ var AttachTerminal = class {
     if (!event.isTrusted) {
       return;
     }
-    this.parked = false;
+    this.noteActivation();
     this.stopCoast();
     this.handleUserScroll("wheel");
     if (!terminalMouseOverrideHeld(event, this.mouseOverride) && !this.mouseOverrideKeyHeld && this.applicationOwnsWheel()) {
@@ -11251,7 +12009,7 @@ var AttachTerminal = class {
   };
   onTouchMove = (event) => {
     if (event.isTrusted) {
-      this.parked = false;
+      this.noteActivation();
     }
     this.handleUserScroll("touch");
     const touch = event.touches[0];
@@ -11294,12 +12052,12 @@ var AttachTerminal = class {
   };
   onPointerDown = (event) => {
     this.lastPointerWasTouch = event.pointerType === "touch";
+    if (event.isTrusted) {
+      this.noteActivation();
+    }
     this.stopCoast();
     const viewport = this.container.querySelector(".xterm-viewport");
     if (event.target === viewport) {
-      if (event.isTrusted) {
-        this.parked = false;
-      }
       this.handleUserScroll("scrollbar");
       return;
     }
@@ -11341,6 +12099,7 @@ var AttachTerminal = class {
     if (this.pendingViewport === null) {
       return;
     }
+    this.diag("sig-scroll", { src: source });
     const plan = terminalUserScrollPlan(
       source,
       this.visibleFitFrame !== null || this.visibleFitTimer !== null
@@ -11397,7 +12156,12 @@ var AttachTerminal = class {
     this.unsubscribeFontSizes = null;
     this.closeSocket();
     this.container.removeAttribute("title");
-    this.term.dispose();
+    const term = this.term;
+    term.element?.remove();
+    window.setTimeout(() => {
+      window.requestAnimationFrame(() => term.dispose());
+      window.setTimeout(() => term.dispose(), 200);
+    }, 0);
   }
   applicationOwnsMouse() {
     return this.term.modes.mouseTrackingMode !== "none";
@@ -11721,6 +12485,7 @@ var AttachTerminal = class {
   /** Gives the terminal the keyboard (focuses xterm's helper textarea) so typed
    *  keys reach the agent — the attach half of the #1693 nav/attach model. */
   focus() {
+    this.diag("sig-focus");
     this.fitVisibleHost();
     this.term.focus();
   }
@@ -11728,6 +12493,7 @@ var AttachTerminal = class {
    *  Coalesced onto the next painted frame so CSS has settled; the measurable-host
    *  gate in fitVisibleHost keeps hidden or zero-sized panes inert. */
   refit() {
+    this.diag("sig-refit");
     this.scheduleVisibleFit();
   }
   /** Takes the keyboard away from the terminal (blurs it) so document-level rail
@@ -11746,6 +12512,7 @@ var AttachTerminal = class {
     if (this.stopped) {
       return;
     }
+    this.diag("connect");
     this.cb.onStatus(this.everOpened ? "reconnecting" : "connecting");
     const url = this.endpoint.url(this.token, this.seeded ? this.cursor : null);
     let ws;
@@ -11757,12 +12524,18 @@ var AttachTerminal = class {
     }
     ws.binaryType = "arraybuffer";
     this.ws = ws;
+    this.contestedEchoes.clear();
+    this.admittedEcho = false;
+    this.owedForceResize = false;
     ws.onopen = () => {
       this.retry = 0;
       this.everOpened = true;
       this.exited = false;
+      this.diag("open");
       this.cb.onStatus("open");
-      this.sendResize(this.term.rows, this.term.cols, true);
+      if (this.container.clientWidth > 0 && this.container.clientHeight > 0) {
+        this.sendResize(this.term.rows, this.term.cols, true);
+      }
       this.flushPendingInput();
     };
     ws.onmessage = (e) => this.onMessage(e.data);
@@ -11879,6 +12652,7 @@ var AttachTerminal = class {
     if (this.term.options.fontSize === size) {
       return;
     }
+    this.diag("sig-font", { size });
     this.term.options.fontSize = size;
     this.scheduleVisibleFit();
   }
@@ -11909,12 +12683,14 @@ var AttachTerminal = class {
     if (this.stopped) {
       return;
     }
+    this.diag("arm-pair", { attempts: this.visibleFitAttempts });
+    const epoch = this.fitEpoch;
     if (this.visibleFitFrame !== null) {
       window.cancelAnimationFrame(this.visibleFitFrame);
     }
-    this.visibleFitFrame = window.requestAnimationFrame(() => this.onVisibleFit(true));
+    this.visibleFitFrame = window.requestAnimationFrame(() => this.onVisibleFit(true, epoch));
     if (this.visibleFitTimer === null) {
-      this.visibleFitTimer = window.setTimeout(() => this.onVisibleFit(false), VISIBLE_FIT_TIMER_MS);
+      this.visibleFitTimer = window.setTimeout(() => this.onVisibleFit(false, epoch), VISIBLE_FIT_TIMER_MS);
     }
   }
   /** Arms ONLY the frame probe — the wake detector for a resize this page is
@@ -11937,13 +12713,15 @@ var AttachTerminal = class {
     if (this.stopped) {
       return;
     }
+    this.diag("arm-wake");
     if (this.visibleFitAttempts <= 0) {
       this.visibleFitAttempts = VISIBLE_FIT_MAX_ATTEMPTS;
     }
     if (this.visibleFitFrame !== null) {
       window.cancelAnimationFrame(this.visibleFitFrame);
     }
-    this.visibleFitFrame = window.requestAnimationFrame(() => this.onVisibleFit(true));
+    const epoch = this.fitEpoch;
+    this.visibleFitFrame = window.requestAnimationFrame(() => this.onVisibleFit(true, epoch));
   }
   /** Whichever of the twin triggers delivers first runs the fit and drops the
    *  other. The channel the delivery arrived on is the parked detector: the
@@ -11952,7 +12730,11 @@ var AttachTerminal = class {
    *  still cannot measure the host retries within the attempt budget — a
    *  transient bail used to be FINAL, which is how one bad instant could strand
    *  the pane on a peer's grid permanently. */
-  onVisibleFit(deliveredByFrame) {
+  onVisibleFit(deliveredByFrame, epoch) {
+    if (epoch !== this.fitEpoch) {
+      this.diag("stale-fit", { epoch, fitEpoch: this.fitEpoch });
+      return;
+    }
     this.parked = !deliveredByFrame;
     if (this.visibleFitTimer !== null) {
       window.clearTimeout(this.visibleFitTimer);
@@ -11965,7 +12747,9 @@ var AttachTerminal = class {
     if (this.stopped) {
       return;
     }
-    if (this.fitVisibleHost() || --this.visibleFitAttempts <= 0 || this.container.isConnected === false) {
+    const settled = this.fitVisibleHost();
+    this.diag("fire", { ch: deliveredByFrame ? "raf" : "timer", ok: settled });
+    if (settled || --this.visibleFitAttempts <= 0 || this.container.isConnected === false) {
       if (this.visibleFitFrame === null) {
         this.visibleFitAttempts = 0;
       }
@@ -11977,6 +12761,7 @@ var AttachTerminal = class {
    * alive lets it run after the input fit and rebase the restore onto the new user
    * revision, which makes the first gesture appear inert. */
   cancelVisibleFitFrame() {
+    this.diag("cancel");
     this.visibleFitAttempts = 0;
     if (this.visibleFitTimer !== null) {
       window.clearTimeout(this.visibleFitTimer);
@@ -12005,6 +12790,7 @@ var AttachTerminal = class {
       return true;
     }
     const host = { width: this.container.clientWidth, height: this.container.clientHeight };
+    this.diag("fit", { w: host.width, h: host.height });
     if (host.width <= 0 || host.height <= 0) {
       return true;
     }
@@ -12043,6 +12829,7 @@ var AttachTerminal = class {
     const scheduledUserScroll = this.userScrollRevision;
     this.viewportRestoreFrame = window.requestAnimationFrame(() => {
       this.viewportRestoreFrame = null;
+      this.diag("vp-fire", { r: rows, c: cols });
       if (this.stopped || this.term.rows !== rows || this.term.cols !== cols) {
         return;
       }
@@ -12082,12 +12869,15 @@ var AttachTerminal = class {
     this.pendingViewport = null;
   }
   scheduleFit() {
+    this.diag("arm-ro");
+    const epoch = this.fitEpoch;
     if (this.resizeTimer !== null) {
       window.clearTimeout(this.resizeTimer);
     }
     this.resizeTimer = window.setTimeout(() => {
       this.resizeTimer = null;
-      if (this.stopped) {
+      this.diag("fire-ro");
+      if (this.stopped || epoch !== this.fitEpoch) {
         return;
       }
       if (!this.fitVisibleHost()) {
@@ -12117,28 +12907,39 @@ var AttachTerminal = class {
       return;
     }
     if (this.parked === null) {
+      this.owedForceResize ||= force;
+      this.diag("send", { r: rows, c: cols, f: force, out: "unclassified" });
       return;
     }
     if (this.parked || typeof document !== "undefined" && document.visibilityState !== "visible") {
+      this.owedForceResize ||= force;
+      this.diag("send", { r: rows, c: cols, f: force, out: "withheld" });
       this.retryOwedResize(rows, cols);
       return;
     }
+    force ||= this.owedForceResize;
     if (!force && rows === this.lastRows && cols === this.lastCols) {
+      this.diag("send", { r: rows, c: cols, f: force, out: "dedupe" });
       return;
     }
     if (this.send(encode(resizeFrame(rows, cols)))) {
       this.lastRows = rows;
       this.lastCols = cols;
+      this.owedForceResize = false;
+      this.diag("send", { r: rows, c: cols, f: force, out: "wire" });
       return;
     }
+    this.diag("send", { r: rows, c: cols, f: force, out: "dropped" });
   }
   /** Keeps the wake probe armed while a resize is owed — withheld by a
    *  parked/hidden page. Self-limiting: the check re-reads the divergence,
-   *  so a converged grid stops re-arming. Re-arms ONLY the frame probe —
+   *  so a converged grid stops re-arming — UNLESS the owed write is a claim,
+   *  which has no wire-visible effect to converge against and must still
+   *  reach the broker (owedForceResize). Re-arms ONLY the frame probe —
    *  the channel whose delivery can change the outcome; arming the timer
    *  would just fit-and-withhold again on every tick. */
   retryOwedResize(rows, cols) {
-    if (rows !== this.lastRows || cols !== this.lastCols) {
+    if (this.owedForceResize || rows !== this.lastRows || cols !== this.lastCols) {
       this.armWakeProbe();
     }
   }
@@ -12146,27 +12947,119 @@ var AttachTerminal = class {
    *  as an OpResize (which would ping-pong). Records it as our last-known size so a
    *  later identical local fit doesn't re-send. */
   applyEchoedSize(rows, cols) {
+    this.diag("echo", { r: rows, c: cols });
     this.lastRows = rows;
     this.lastCols = cols;
-    if (rows !== this.term.rows || cols !== this.term.cols) {
-      if (this.pendingViewport === null) {
-        const buffer = this.term.buffer.active;
-        const atBottom = buffer.viewportY >= buffer.baseY;
-        let marker = null;
-        if (!atBottom) {
-          try {
-            marker = this.term.registerMarker(viewportMarkerOffset(buffer));
-          } catch {
-          }
-        }
-        this.pendingViewport = { marker, line: buffer.viewportY, atBottom };
-      }
-      this.cancelViewportRestoreFrame();
-      try {
-        this.term.resize(cols, rows);
-      } catch {
-      }
+    const admitted = this.admittedEcho;
+    this.admittedEcho = true;
+    if (rows === this.term.rows && cols === this.term.cols) {
+      return;
     }
+    if (this.pendingViewport === null) {
+      const buffer = this.term.buffer.active;
+      const atBottom = buffer.viewportY >= buffer.baseY;
+      let marker = null;
+      if (!atBottom) {
+        try {
+          marker = this.term.registerMarker(viewportMarkerOffset(buffer));
+        } catch {
+        }
+      }
+      this.pendingViewport = { marker, line: buffer.viewportY, atBottom };
+      this.diag("vp-cap", { atBottom });
+    }
+    if (this.container.clientWidth <= 0 || this.container.clientHeight <= 0) {
+      this.diag("echo-hidden", { r: rows, c: cols });
+      this.applyForeignEchoToEmulator(rows, cols);
+      return;
+    }
+    if (!admitted) {
+      this.diag("echo-admit", { r: rows, c: cols });
+      if (!this.reassertHostFit()) {
+        this.applyForeignEchoToEmulator(rows, cols);
+      }
+      return;
+    }
+    const now = Date.now();
+    const key = `${rows}x${cols}`;
+    const last = this.contestedEchoes.get(key);
+    if (last === void 0 || now - last >= FOREIGN_ECHO_YIELD_MS) {
+      for (const [k, at] of this.contestedEchoes) {
+        if (now - at >= FOREIGN_ECHO_YIELD_MS) {
+          this.contestedEchoes.delete(k);
+        }
+      }
+      this.contestedEchoes.set(key, now);
+      this.diag("echo-contest", { key, dt: last === void 0 ? -1 : Math.round(now - last) });
+      if (!this.reassertHostFit()) {
+        this.applyForeignEchoToEmulator(rows, cols);
+      }
+      return;
+    }
+    this.diag("echo-yield", { key, dt: Math.round(now - last) });
+    this.cancelVisibleFitFrame();
+    this.fitEpoch += 1;
+    this.owedForceResize = false;
+    this.applyForeignEchoToEmulator(rows, cols);
+  }
+  /** Applies a foreign grid the pane has accepted as authoritative — the
+   *  yielded concession, a pane too hidden to contest, or the transient
+   *  apply while an unmeasurable host's reclaim retries through the pair. A
+   *  contested echo never reaches this: reassertHostFit refits the emulator
+   *  in the same task, so resizing here would only churn the buffer. */
+  applyForeignEchoToEmulator(rows, cols) {
+    this.cancelViewportRestoreFrame();
+    try {
+      this.term.resize(cols, rows);
+    } catch {
+    }
+  }
+  /** Re-asserts this host's fit after a foreign echo moved the emulator — in
+   *  the same task, not on a scheduled frame. A measurable visible host owns
+   *  its grid, so the emulator is refit before the echo handler returns and
+   *  the foreign size is never painted: a grid that does not fit its host is
+   *  not merely ugly for a frame, it is a lie anything can read (the #6215
+   *  flake sampled one as this pane's own baseline). A host that cannot be
+   *  measured at this instant — xterm's metrics mid-invalidation, the element
+   *  mid-move — falls back to the scheduled-fit pair, which retries within
+   *  its attempt budget like any other failed measurement.
+   *
+   *  The wire reclaim is a different matter: a stale `parked === false`
+   *  cannot clear it. Every flag-clearing signal is trusted input or a
+   *  rendering-step delivery — neither can arrive on an occluded page — but
+   *  a resize echo is a NETWORK event and can land exactly there, where
+   *  visibilityState still reads 'visible' and frames have already starved.
+   *  Writing on that stale 'live' would resize the shared PTY out from under
+   *  the active peer — the violation the parked latch exists to prevent. So
+   *  a `false` reading is downgraded to unclassified before the fit: the
+   *  local refit still runs at once, while the write defers to the delivery
+   *  pair, whose first delivery classifies the page and flushes whatever is
+   *  owed (a starved twin marks the page parked and the wake probe alone
+   *  owns the flush — never a timer poll). */
+  reassertHostFit() {
+    this.diag("reassert", { parked: this.parked });
+    if (this.parked === false) {
+      this.parked = null;
+    }
+    const settled = this.fitVisibleHost();
+    if (!settled || this.parked === null) {
+      this.scheduleVisibleFit();
+    }
+    return settled;
+  }
+  /** Appends one #6964 trace entry when the page opted in — see the module
+   *  header above. Every arm, delivery, decision and write of the resize
+   *  machinery funnels here so a late OpResize names its producer. */
+  diag(ev, d) {
+    const w = globalThis.window;
+    if (w === void 0 || w.__afTermDiag !== true) {
+      return;
+    }
+    const trace = w.__afTermTrace ?? (w.__afTermTrace = []);
+    if (trace.length >= TERM_DIAG_LIMIT) {
+      return;
+    }
+    trace.push({ t: holdClockMs(), id: this.diagId, ev, d, site: termDiagSite() });
   }
   /** Writes a frame if the socket can carry one right now. Returns whether it
    *  went out, so the ONE caller whose payload must not be lost — typed input —
@@ -12698,6 +13591,16 @@ function handoffAccountChoices(accounts, agent, currentAccount = "") {
   const rows = accountChoices(accounts, agent);
   return accounts.entries.filter((entry) => entry.agent === agent && entry.name !== currentAccount && !entry.registration_only).map((entry) => ({ ...rows.find((row) => row.value === entry.name), logged_in: entry.logged_in }));
 }
+function handoffLoadError(state) {
+  if (state.catalogFailed) return "Could not load the agent list. Try again.";
+  if (state.accountsFailed) {
+    return state.scoped ? "Could not load accounts. Try again to choose a registered target account." : "Could not load accounts. You can still hand off to another agent using its ambient identity.";
+  }
+  if (state.targets === 0) {
+    return state.scoped ? "No registered target account is available to hand off to." : "No other agent is available to hand off to.";
+  }
+  return null;
+}
 
 // src/account_selection.ts
 var AccountSelection = class {
@@ -13011,6 +13914,8 @@ function newSessionModal(projects, defaultProject2, callbacks) {
     accountHint.textContent = accountNotice(accountRows, accountSelect.value);
     if (accountSelection.namedChoicePending && !programsPending && (accountsFailed || programCatalog === null)) {
       accountHint.textContent = "Cannot verify the selected account. Reopen this form to try again.";
+    } else if (accountSelection.namedChoicePending && !programsPending && accounts !== null && !accountsFailed && programCatalog !== null && !accountAgentFor(programSelect.value, programCatalog)) {
+      accountHint.textContent = "The picked account cannot be verified while Repo default is selected: pick a specific Program.";
     }
     const choiceLabel = (select) => (select.selectedOptions[0]?.textContent ?? "Loading\u2026").replace(/^Repo default \((.*)\)$/, "$1 (default)").replace(/^Use configured default \((.*)\)$/, "$1 (default)");
     const accountNeedsChoice = !!accountHint.textContent || accountSelection.picked || accountRows.length > 2 && !accountDefaultFor(accounts, accountAgentFor(programSelect.value, programCatalog));
@@ -13173,7 +14078,11 @@ function newSessionModal(projects, defaultProject2, callbacks) {
       backend: backendSelect.value,
       // AMBIENT_ACCOUNT ("") when the user did not choose — createSession then omits
       // `account` entirely and the daemon applies its default, if any (#3844).
-      account: accountSelect.value
+      // The select DISPLAYS that default once the registry lands, but a
+      // preselect is not a choice: only a deliberate pick may travel as an
+      // explicit account, or off-box backends see the default as a user
+      // request and refuse the create outright (#6695).
+      account: accountSelection.picked ? accountSelect.value : AMBIENT_ACCOUNT
     });
   });
   queueMicrotask(() => titleInput.focus());
@@ -13225,6 +14134,9 @@ function handoffModal(sessionTitle, currentAgent, recordedProgram, callbacks) {
   agentSelect.setAttribute("aria-label", "New agent");
   confirmBtn.disabled = true;
   let catalogChoices = null;
+  let catalogFailed = false;
+  let targetCount = null;
+  let loadError = null;
   const renderChoices = (choices) => {
     agentSelect.replaceChildren();
     for (const choice of choices) {
@@ -13253,7 +14165,13 @@ function handoffModal(sessionTitle, currentAgent, recordedProgram, callbacks) {
     renderChoices(choices);
     if (choices.some((choice) => choice.value === previous)) agentSelect.value = previous;
     refreshAccounts2();
-    if (accountsLoaded) handle.setError(choices.length === 0 ? callbacks.currentAccount ? "No registered target account is available to hand off to." : "No other agent is available to hand off to." : null);
+    targetCount = choices.length;
+  };
+  const settle = () => {
+    refreshAgentChoices();
+    const next = handoffLoadError({ catalogFailed, accountsFailed, scoped: !!callbacks.currentAccount, targets: targetCount });
+    if (next !== loadError) handle.setError(next);
+    loadError = next;
   };
   body.append(
     field("New agent", agentSelect),
@@ -13267,10 +14185,11 @@ function handoffModal(sessionTitle, currentAgent, recordedProgram, callbacks) {
   );
   void callbacks.loadPrograms().then((catalog) => {
     catalogChoices = handoffAgentChoices(catalog, "");
-    refreshAgentChoices();
+    settle();
   }).catch(() => {
+    catalogFailed = true;
     renderChoices([]);
-    handle.setError("Could not load the agent list. Try again.");
+    settle();
   });
   agentSelect.addEventListener("change", refreshAccounts2);
   accountSelect.addEventListener("change", syncAccountSelection);
@@ -13278,12 +14197,11 @@ function handoffModal(sessionTitle, currentAgent, recordedProgram, callbacks) {
     void callbacks.loadAccounts().then((result) => {
       accounts = result;
       accountsLoaded = true;
-      refreshAgentChoices();
+      settle();
     }).catch(() => {
       accountsLoaded = true;
       accountsFailed = true;
-      refreshAgentChoices();
-      handle.setError(callbacks.currentAccount ? "Could not load accounts. Try again to choose a registered target account." : "Could not load accounts. You can still hand off to another agent using its ambient identity.");
+      settle();
     });
   }
   const card = handle.el.firstElementChild;
@@ -13355,7 +14273,7 @@ function confirmModal(opts) {
       title: `Archive ${opts.sessionTitle}?`,
       confirmLabel: "Archive",
       confirmClass: "af-primary",
-      body: "Local: move the worktree to the archive. Sandboxes: publish work, then remove the sandbox. Restore anytime."
+      body: "Local: move the worktree to the archive. Sandboxes: publish work, then remove the sandbox. Shell and process tabs are not restored. Restore anytime."
     },
     restore: {
       title: `Restore ${opts.sessionTitle}?`,
@@ -13430,27 +14348,36 @@ function confirmModal(opts) {
   }
   return handle;
 }
+function deleteProjectMessage(statement) {
+  if (!statement.checked) {
+    return `Could not check live sessions \u2014 ${statement.reason}. You can delete once the session counts are current.`;
+  }
+  const { sessionCount, inPlaceCount } = statement;
+  const word = sessionCount === 1 ? "session" : "sessions";
+  let message = sessionCount === 0 ? "No live sessions to archive. Remove the project; the repo stays and you can add it again." : `Archive ${sessionCount} ${word} and remove the project. Keep the repo; restore sessions anytime.`;
+  if (inPlaceCount > 0) {
+    const inPlaceWord = inPlaceCount === 1 ? "session is" : "sessions are";
+    message = `${inPlaceCount} in-place ${inPlaceWord} ended permanently and cannot be restored. Their checkouts and branches are kept.`;
+    if (sessionCount > 0) message += ` Archive ${sessionCount} regular ${word}; restore those sessions anytime.`;
+    message += " Remove the project; the repo stays.";
+  }
+  if (sessionCount === 0 && inPlaceCount === 0) {
+    message += " Archived sessions and tasks stay. Tasks keep the project in the switcher; otherwise, add it again to see archives.";
+  }
+  return message;
+}
 function confirmDeleteProjectModal(opts) {
-  const word = opts.sessionCount === 1 ? "session" : "sessions";
-  const { handle, body } = modalChrome({
+  const { handle, body, confirmBtn } = modalChrome({
     title: `Delete project ${opts.projectLabel}?`,
     confirmLabel: "Delete project",
     confirmClass: "af-primary",
     onCancel: opts.onCancel
   });
-  let message = opts.sessionCount === 0 ? "No live sessions to archive. Remove the project; the repo stays and you can add it again." : `Archive ${opts.sessionCount} ${word} and remove the project. Keep the repo; restore sessions anytime.`;
-  if (opts.inPlaceCount > 0) {
-    const inPlaceWord = opts.inPlaceCount === 1 ? "session is" : "sessions are";
-    message = `${opts.inPlaceCount} in-place ${inPlaceWord} ended permanently and cannot be restored. Their checkouts and branches are kept.`;
-    if (opts.sessionCount > 0) message += ` Archive ${opts.sessionCount} regular ${word}; restore those sessions anytime.`;
-    message += " Remove the project; the repo stays.";
-  }
-  if (opts.sessionCount === 0 && opts.inPlaceCount === 0) {
-    message += " Archived sessions and tasks stay. Tasks keep the project in the switcher; otherwise, add it again to see archives.";
-  }
-  body.append(h("p", { class: "af-modal-text" }, message));
+  body.append(h("p", { class: "af-modal-text" }, deleteProjectMessage(opts.statement)));
+  confirmBtn.disabled = !opts.statement.checked;
   const card = handle.el.firstElementChild;
   asForm(card, () => {
+    if (!opts.statement.checked) return;
     handle.setError(null);
     opts.onConfirm();
   });
@@ -13550,39 +14477,6 @@ function removeTaskModal(name, onConfirm, onCancel) {
   const { handle, body } = modalChrome({ title: `Remove ${name}?`, confirmLabel: "Remove", confirmClass: "af-primary", onCancel });
   body.append(h("p", { class: "af-modal-text af-modal-danger" }, "Delete the task and stop future runs. Keep existing sessions."));
   asForm(handle.el.firstElementChild, onConfirm);
-  return handle;
-}
-function askConfirm(opts, mount2, dismiss) {
-  return new Promise((resolve) => {
-    let settled = false;
-    const settle = (ok) => {
-      if (settled) return;
-      settled = true;
-      resolve(ok);
-    };
-    const m = textConfirmModal({
-      ...opts,
-      onConfirm: () => {
-        settle(true);
-        dismiss(m);
-      },
-      onCancel: () => {
-        settle(false);
-        dismiss(m);
-      }
-    });
-    const close = m.close.bind(m);
-    m.close = () => {
-      settle(false);
-      close();
-    };
-    mount2(m);
-  });
-}
-function textConfirmModal(opts) {
-  const { handle, body } = modalChrome({ title: opts.title, confirmLabel: opts.confirmLabel, confirmClass: "af-primary", onCancel: opts.onCancel });
-  body.append(h("p", { class: "af-modal-text" }, opts.body));
-  asForm(handle.el.firstElementChild, opts.onConfirm);
   return handle;
 }
 function markDeliveredModal(sessionTitle, onConfirm, onCancel) {
@@ -13820,9 +14714,9 @@ function projectSummaries(sessions, tasks, registeredRoots = []) {
     if (!root2) {
       continue;
     }
-    const arr2 = byRoot.get(root2) ?? [];
-    arr2.push(s);
-    byRoot.set(root2, arr2);
+    const arr = byRoot.get(root2) ?? [];
+    arr.push(s);
+    byRoot.set(root2, arr);
   }
   const taskCounts = /* @__PURE__ */ new Map();
   for (const t of tasks) {
@@ -13902,11 +14796,11 @@ function defaultProject(sessions, tasks, registeredRoots = []) {
   if (summaries.length === 0) {
     return null;
   }
-  const valid2 = new Set(summaries.map((p) => p.root));
+  const valid = new Set(summaries.map((p) => p.root));
   let best = null;
   for (const s of sessions) {
     const root2 = s.worktree?.repo_path;
-    if (!root2 || isArchived(s) || !valid2.has(root2)) {
+    if (!root2 || isArchived(s) || !valid.has(root2)) {
       continue;
     }
     if (!best || (s.created_at ?? "") > (best.created_at ?? "")) {
@@ -13918,7 +14812,7 @@ function defaultProject(sessions, tasks, registeredRoots = []) {
   }
   let bestTask = null;
   for (const t of tasks) {
-    if (!t.project_path || !valid2.has(t.project_path)) {
+    if (!t.project_path || !valid.has(t.project_path)) {
       continue;
     }
     if (!bestTask || (t.created_at ?? "") > (bestTask.created_at ?? "")) {
@@ -13928,11 +14822,11 @@ function defaultProject(sessions, tasks, registeredRoots = []) {
   return bestTask?.project_path ?? summaries[0]?.root ?? null;
 }
 function reconcileProject(sessions, tasks, persisted, current, registeredRoots = []) {
-  const valid2 = validRoots(sessions, tasks, registeredRoots);
-  if (current && valid2.has(current)) {
+  const valid = validRoots(sessions, tasks, registeredRoots);
+  if (current && valid.has(current)) {
     return current;
   }
-  if (persisted && valid2.has(persisted)) {
+  if (persisted && valid.has(persisted)) {
     return persisted;
   }
   return defaultProject(sessions, tasks, registeredRoots);
@@ -13955,6 +14849,20 @@ function projectDeletionBreakdown(sessions, root2) {
   const live = sessions.filter((s) => s.worktree?.repo_path === root2 && !isArchived(s));
   const inPlaceCount = live.filter((s) => s.worktree?.external_worktree === true).length;
   return { sessionCount: live.length - inPlaceCount, inPlaceCount };
+}
+function deleteProjectStatement(view, settled, root2) {
+  if (view.live !== "open") return { checked: false, reason: "the live connection is down" };
+  if (!settled) return { checked: false, reason: "the session list is still catching up with the daemon" };
+  const skipped = view.skippedRepos?.length ?? 0;
+  if (skipped > 0) {
+    return { checked: false, reason: `the daemon could not load ${skipped} repo${skipped === 1 ? "" : "s"}, so some sessions are hidden` };
+  }
+  return { checked: true, ...projectDeletionBreakdown(view.sessions, root2) };
+}
+function sameDeleteProjectStatement(a, b) {
+  if (a.checked && b.checked) return a.sessionCount === b.sessionCount && a.inPlaceCount === b.inPlaceCount;
+  if (!a.checked && !b.checked) return a.reason === b.reason;
+  return false;
 }
 
 // src/sessions.ts
@@ -14037,16 +14945,16 @@ function rebindTargetAfterAwait(inputs) {
   return { kind: "rebind", idx: inputs.targetIdx };
 }
 function tabRebindRefusalNotice(reason, verb) {
-  const done2 = verb === "create" ? "Tab created" : "Tab closed";
+  const done = verb === "create" ? "Tab created" : "Tab closed";
   switch (reason) {
     case "session-gone":
-      return `${done2} \xB7 its session is gone now`;
+      return `${done} \xB7 its session is gone now`;
     case "selection-moved":
-      return `${done2} on the session you left \xB7 this pane kept its tab`;
+      return `${done} on the session you left \xB7 this pane kept its tab`;
     case "layout-moved":
-      return `${done2} \xB7 the layout changed meanwhile, so the pane kept its tab`;
+      return `${done} \xB7 the layout changed meanwhile, so the pane kept its tab`;
     case "tab-gone":
-      return verb === "create" ? `${done2}, but it is no longer in the tab list \xB7 the pane kept its tab` : `${done2} \xB7 the tab the pane would have moved to is gone too`;
+      return verb === "create" ? `${done}, but it is no longer in the tab list \xB7 the pane kept its tab` : `${done} \xB7 the tab the pane would have moved to is gone too`;
   }
 }
 
@@ -14069,11 +14977,32 @@ function leaves(node) {
 function leafCount(node) {
   return leaves(node).length;
 }
+function invisiblePaneCount(fitHidden, leafIds, focusedId, sessionFirstBand) {
+  if (!sessionFirstBand) {
+    return fitHidden.length;
+  }
+  const invisible = new Set(fitHidden);
+  for (const id of leafIds) {
+    if (id !== focusedId) {
+      invisible.add(id);
+    }
+  }
+  return invisible.size;
+}
 function findLeaf(node, id) {
   if (node.kind === "leaf") {
     return node.id === id ? node : null;
   }
   return findLeaf(node.a, id) ?? findLeaf(node.b, id);
+}
+function findSplitById(node, id) {
+  if (node.kind === "leaf") {
+    return null;
+  }
+  if (node.id === id) {
+    return node;
+  }
+  return findSplitById(node.a, id) ?? findSplitById(node.b, id);
 }
 function mapLeaf(node, id, fn) {
   if (node.kind === "leaf") {
@@ -14128,17 +15057,17 @@ function siblingSubtreeOf(root2, leafId) {
   return siblingSubtreeOf(root2.b, leafId);
 }
 function focusSuccessorAfterDrop(prev, droppedId, survivors) {
-  const siblings2 = [];
+  const siblings = [];
   let node = prev;
   while (node && node.kind === "split") {
     const inA = findLeaf(node.a, droppedId);
     if (!inA && !findLeaf(node.b, droppedId)) {
       return null;
     }
-    siblings2.unshift(inA ? node.b : node.a);
+    siblings.unshift(inA ? node.b : node.a);
     node = inA ? node.a : node.b;
   }
-  for (const sib of siblings2) {
+  for (const sib of siblings) {
     const hit = leaves(sib).find((l) => survivors.has(l.id));
     if (hit) {
       return hit.id;
@@ -14215,6 +15144,70 @@ function setRatio(root2, splitId, ratio) {
     return { ...node, a: rec(node.a), b: rec(node.b) };
   };
   return rec(root2);
+}
+var PANE_MIN_WIDTH_PX = 320;
+var PANE_MIN_HEIGHT_PX = 80;
+var PANE_DIVIDER_PX = 4;
+function minSubtreeSize(node, dir, leafMinPx, dividerPx, visible) {
+  if (node.kind === "leaf") {
+    return visible !== void 0 && !visible.has(node.id) ? 0 : leafMinPx;
+  }
+  const a = minSubtreeSize(node.a, dir, leafMinPx, dividerPx, visible);
+  const b = minSubtreeSize(node.b, dir, leafMinPx, dividerPx, visible);
+  if (node.dir !== dir) {
+    return Math.max(a, b);
+  }
+  if (a === 0 || b === 0) {
+    return Math.max(a, b);
+  }
+  const r = Math.min(Math.max(node.ratio, 0.01), 0.99);
+  return Math.max(a / r, b / (1 - r)) + dividerPx;
+}
+function leafSizes(root2, w, h2, dividerPx) {
+  const out = /* @__PURE__ */ new Map();
+  const walk = (node, nw, nh) => {
+    if (node.kind === "leaf") {
+      out.set(node.id, { w: nw, h: nh });
+      return;
+    }
+    if (node.dir === "row") {
+      const content = Math.max(0, nw - dividerPx);
+      walk(node.a, content * node.ratio, nh);
+      walk(node.b, content * (1 - node.ratio), nh);
+    } else {
+      const content = Math.max(0, nh - dividerPx);
+      walk(node.a, nw, content * node.ratio);
+      walk(node.b, nw, content * (1 - node.ratio));
+    }
+  };
+  walk(root2, w, h2);
+  return out;
+}
+function fitToSize(root2, w, h2, protectedId) {
+  let tree = root2;
+  const hidden = [];
+  for (; ; ) {
+    const sizes2 = leafSizes(tree, w, h2, PANE_DIVIDER_PX);
+    const ids = leaves(tree).map((l) => l.id);
+    const violators = new Set(
+      [...sizes2].filter(([, s]) => s.w < PANE_MIN_WIDTH_PX || s.h < PANE_MIN_HEIGHT_PX).map(([id]) => id)
+    );
+    if (violators.size === 0 || ids.length <= 1) {
+      break;
+    }
+    const droppable = [...ids].reverse().filter((id) => id !== protectedId);
+    const drop = droppable.find((id) => violators.has(id)) ?? droppable[0];
+    if (drop === void 0) {
+      break;
+    }
+    const next = closeLeaf(tree, drop);
+    if (next === null) {
+      break;
+    }
+    tree = next;
+    hidden.push(drop);
+  }
+  return { tree, hidden };
 }
 function validate(root2, tabCount) {
   const max = Math.max(0, tabCount - 1);
@@ -14426,10 +15419,6 @@ function subscribe(fn) {
   listeners2.add(fn);
   return () => listeners2.delete(fn);
 }
-var pushListeners = /* @__PURE__ */ new Set();
-function publishProposalPush(status) {
-  for (const fn of pushListeners) fn(status);
-}
 var resyncListeners = /* @__PURE__ */ new Set();
 function publishProposalResync() {
   for (const fn of resyncListeners) fn();
@@ -14437,10 +15426,6 @@ function publishProposalResync() {
 function subscribeResync(fn) {
   resyncListeners.add(fn);
   return () => resyncListeners.delete(fn);
-}
-function subscribePush(fn) {
-  pushListeners.add(fn);
-  return () => pushListeners.delete(fn);
 }
 function mountDocsTab(host, opts) {
   let disposed = false;
@@ -14469,7 +15454,7 @@ function mountDocsTab(host, opts) {
     notice("Loading editor\u2026", false);
     loadDocsModule().then(
       (mod) => {
-        if (!disposed) pane = new mod.DocsPane(host, { ...opts, subscribe, subscribePush, subscribeResync });
+        if (!disposed) pane = new mod.DocsPane(host, { ...opts, subscribe, subscribeResync });
       },
       (e) => {
         if (!disposed) notice(`Could not load the editor: ${errorText(e)}`, true);
@@ -14702,12 +15687,12 @@ function framedReachable(port, probeSrc, probeMessage, fresh) {
     frame.setAttribute("referrerpolicy", "no-referrer");
     frame.setAttribute("aria-hidden", "true");
     frame.style.display = "none";
-    let done2 = false;
+    let done = false;
     const finish = (ok) => {
-      if (done2) {
+      if (done) {
         return;
       }
-      done2 = true;
+      done = true;
       window.clearTimeout(timer);
       window.removeEventListener("message", onMessage);
       frame.remove();
@@ -14744,6 +15729,9 @@ var SplitView = class {
     this.host = host;
     this.cb = cb;
     this.narrow = narrow;
+    if (this.host && typeof ResizeObserver === "function") {
+      new ResizeObserver(() => this.scheduleRefit()).observe(this.host);
+    }
   }
   // Retained layout per session id (in-memory; a nice-to-have to persist across
   // reload is out of scope for v1). Keyed by the stable session id.
@@ -14796,10 +15784,37 @@ var SplitView = class {
   // changed layout. setRatio rebuilds every SplitNode it walks, so persisting a
   // divider drag produces a new root for a layout already on screen, and a
   // reference check would rebuild on the next resync — the same rewind, one
-  // gesture later. The stale nodes the live dividers still capture are harmless:
-  // a divider resolves its split by ID when it persists, and the only state it
-  // reads back (ratio) is what it wrote during that same drag.
+  // gesture later. The stale nodes the live dividers still capture are harmless
+  // because buildDivider re-resolves its split from the CURRENT tree on each
+  // pointerdown (findSplitById), so the in-place ratio write lands on the live
+  // node — and onUp aliases builtTree back to the post-setRatio tree, keeping
+  // sameLayout closed across consecutive drags. Without that, a second drag would
+  // mutate only the stale captured node, diverging builtTree from tree mid-gesture
+  // and flipping the very gate this field exists to guard (#6555).
   builtTree = null;
+  // The tree after the pane-minimum fit (#6429): the layout the DOM is asked to
+  // show, equal to `tree` minus whichever leaves the host cannot give
+  // PANE_MIN_WIDTH_PX/PANE_MIN_HEIGHT_PX. `tree` itself is untouched — the
+  // hidden panes keep their terminals and come back the moment the host grows,
+  // the same way the TUI keeps its pane bindings across a "too narrow" span.
+  // null until the first fit, in which case the full tree is the display one.
+  displayTree = null;
+  // The ".af-split-narrow" notice shown while the fit hides panes — the visible,
+  // deliberate half of the degradation. Created lazily on the first hide.
+  narrowEl = null;
+  // The root element the current DOM was built from — the element buildNode
+  // returned for this.tree's root. syncFitHidden walks it in parallel with the
+  // tree to hide/show nodes in place (#6555).
+  builtRootEl = null;
+  // One ResizeObserver-detected host resize is one refit, however many entries
+  // the observer batches.
+  refitQueued = false;
+  // Set when focusPane lands on a leaf the fit hid: the queued reconcile
+  // un-hides it, and the keyboard handoff (refocus) must happen AFTER that,
+  // not at the call site — pane.term.focus() on a display:none container
+  // silently no-ops, leaving the highlight and the keyboard on different
+  // panes (#6562). Consumed by the refit's run().
+  pendingRefocus = false;
   // Counts explicit layout/focus mutations, for the stale-async guard — see
   // layoutGeneration(), which is the documented contract.
   layoutGen = 0;
@@ -14816,6 +15831,19 @@ var SplitView = class {
   // sets stopped before xterm tears the textarea down), so the callback alone would
   // leave it stale-true across a session switch and arm a spurious refocus.
   termHoldsFocus = false;
+  // The session and leaf whose terminal held the keyboard when a deselect tore
+  // the view down — the only memory that the keyboard was interrupted rather
+  // than deliberately detached, since the disposed terminal's suppressed blur
+  // never reaches onPaneFocus. The different-session branch consumes it: when
+  // the SAME session is re-shown right after (its row flapped unopenable
+  // mid-op and came back — a fenced row can still deselect for an op's
+  // duration: the live-session restore #8053 kept bound is out, but an
+  // unreachable or swap-owned row's restore, a respawn, or a teardown gap
+  // still is), the rebuilt pane gets the keyboard back instead of leaving
+  // it silently on document.body while store.focus still reads "terminal"
+  // (#8053). Null when the deselected view had no terminal attached — a
+  // detached (rail-mode) operator is never re-attached.
+  interruptedTermFocus = null;
   // Last values reported via onLayout, so a no-op reconcile never re-fires it (which
   // would re-enter the store→rerender→setSession loop).
   lastFocusedTab = -1;
@@ -14864,6 +15892,7 @@ var SplitView = class {
     const tabCount = tabIds.length > 0 ? tabIds.length : 1;
     const nextSynth = synthIdentities(tabKinds, tabNames);
     if (sessionId === null || token2 === null) {
+      this.captureInterruptedTermFocus();
       this.teardown();
       this.sessionId = null;
       this.tree = null;
@@ -14897,8 +15926,12 @@ var SplitView = class {
       tabKinds
     );
     this.retain(sessionId, this.tree, tabIds);
-    this.focusedId = leaves(this.tree)[0]?.id ?? null;
+    const interrupted = this.takeInterruptedTermFocus(sessionId);
+    this.focusedId = this.reselectFocusedLeaf(interrupted);
     this.reconcile();
+    if (interrupted && this.focusParkedOnBody()) {
+      this.reEngageFocusedPane();
+    }
     this.report();
   }
   /** The tab `sessionId` will actually be shown on once selected: the focused pane's
@@ -14971,9 +16004,13 @@ var SplitView = class {
     }
     const ratio = this.sessionId && this.proposalRatios.get(this.sessionId) || 0.5;
     const apply = awaited ? rebindTab : showTab;
+    const prev = this.focusedId;
     const next = apply(this.tree, this.focusedId, tab, this.tabKinds, this.narrow(), ratio);
     this.tree = next.tree;
     this.focusedId = next.focus;
+    if (this.focusedId !== prev) {
+      this.publishFocusedStatus();
+    }
     return true;
   }
   /** Gives the keyboard to the focused pane's terminal (attach), returning whether
@@ -15009,6 +16046,8 @@ var SplitView = class {
   }
   /** Takes the keyboard away from every pane (back to rail nav). */
   blur() {
+    this.pendingRefocus = false;
+    this.interruptedTermFocus = null;
     for (const pane of this.panes.values()) {
       pane.term?.blur();
     }
@@ -15067,6 +16106,7 @@ var SplitView = class {
     this.trees.clear();
     this.sessionId = null;
     this.tree = null;
+    this.interruptedTermFocus = null;
     this.lastFocusedTab = -1;
     this.lastShown = "";
     this.lastPaneCount = 0;
@@ -15132,6 +16172,7 @@ var SplitView = class {
     if (heldFocus) {
       const fallback = leaves(this.tree)[0]?.id ?? null;
       this.focusedId = (siblingSubtree ? leaves(siblingSubtree)[0]?.id : null) ?? fallback;
+      this.publishFocusedStatus();
     }
     this.commit();
     this.refocus();
@@ -15155,6 +16196,111 @@ var SplitView = class {
     this.focusedId = null;
     this.termHoldsFocus = false;
     this.builtTree = null;
+    this.displayTree = null;
+    this.builtRootEl = null;
+    this.pendingRefocus = false;
+  }
+  /** Coalesces ResizeObserver entries into at most one refit per frame: the
+   *  report follows so a resize that hid or restored panes updates the strip's
+   *  shown-tabs mirror the same pass. */
+  scheduleRefit() {
+    if (this.refitQueued) {
+      return;
+    }
+    this.refitQueued = true;
+    const run = () => {
+      this.refitQueued = false;
+      this.reconcile();
+      this.report();
+      if (this.pendingRefocus) {
+        this.pendingRefocus = false;
+        this.refocus();
+      }
+    };
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(run);
+    } else {
+      setTimeout(run, 0);
+    }
+  }
+  /** Applies the fit's hide/show state to the BUILT DOM in place (#6555). The
+   *  wrappers always mirror the full retained tree, so a leaf the fit dropped is
+   *  still mounted — it just gets display:none, and a split whose every leaf is
+   *  hidden collapses whole, divider included. Nothing is detached or reparented:
+   *  re-inserting an <iframe> would destroy its browsing context, so Web/VS Code
+   *  panes keep their document across any number of refits. The DOM children of a
+   *  split wrap are exactly [a, divider, b] — the shape buildNode appends — so the
+   *  walk mirrors the tree node-for-node. */
+  syncFitHidden(fit) {
+    if (!this.tree || !this.builtRootEl) {
+      return;
+    }
+    const hiddenIds = new Set(fit.hidden);
+    const walk = (node, el2) => {
+      if (node.kind === "leaf") {
+        const hidden2 = hiddenIds.has(node.id);
+        el2.classList.toggle("af-pane-hidden", hidden2);
+        return hidden2;
+      }
+      const aEl = el2.children[0];
+      const divider = el2.children[1];
+      const bEl = el2.children[2];
+      if (!aEl || !divider || !bEl) {
+        return false;
+      }
+      const hiddenA = walk(node.a, aEl);
+      const hiddenB = walk(node.b, bEl);
+      const hidden = hiddenA && hiddenB;
+      const wantA = hiddenB ? "1 1 0" : `${node.ratio} 1 0`;
+      const wantB = hiddenA ? "1 1 0" : `${1 - node.ratio} 1 0`;
+      if (aEl.style.flex !== wantA) {
+        aEl.style.flex = wantA;
+      }
+      if (bEl.style.flex !== wantB) {
+        bEl.style.flex = wantB;
+      }
+      el2.classList.toggle("af-split-hidden", hidden);
+      divider.classList.toggle("af-divider-hidden", hiddenA || hiddenB);
+      return hidden;
+    };
+    walk(this.tree, this.builtRootEl);
+  }
+  /** Keeps the ".af-split-narrow" notice in step with the fit on EVERY pass
+   *  (#6556): the hidden count can change while the visible tree does not (a
+   *  split opened into an already-narrow host, a hidden leaf closed), and a
+   *  refit never rebuilds — so the notice mounts, unmounts, and rewrites its
+   *  count here rather than inside the rebuild gate. The text write is guarded:
+   *  assigning textContent records a DOM mutation even when nothing changed. */
+  syncNarrowNotice(fit) {
+    if (!this.host) {
+      return;
+    }
+    const hidden = this.invisiblePanes(fit);
+    if (hidden === 0) {
+      this.narrowEl?.remove();
+      return;
+    }
+    if (!this.narrowEl) {
+      this.narrowEl = el("div", "af-split-narrow");
+    }
+    const text = `${hidden} pane${hidden === 1 ? "" : "s"} hidden \u2014 too narrow; resize or close a pane`;
+    if (this.narrowEl.textContent !== text) {
+      this.narrowEl.textContent = text;
+    }
+    if (this.narrowEl.parentElement !== this.host) {
+      this.host.prepend(this.narrowEl);
+    }
+  }
+  /** Panes invisible under the narrow-layout rules (#6589): the fit's dropped
+   *  leaves in every band, plus every non-focused leaf in the session-first
+   *  band, where the ≤768px CSS hides them outright. */
+  invisiblePanes(fit) {
+    return this.tree ? invisiblePaneCount(
+      fit.hidden,
+      leaves(this.tree).map((l) => l.id),
+      this.focusedId,
+      this.narrow()
+    ) : fit.hidden.length;
   }
   /** Brings the live panes + DOM in line with the current tree: disposes gone panes,
    *  (re)creates terminals whose tab changed, rebuilds the split wrappers (reusing
@@ -15184,13 +16330,28 @@ var SplitView = class {
     if (!this.focusedId || !wanted.has(this.focusedId)) {
       const successor = this.focusedId && this.builtTree ? focusSuccessorAfterDrop(this.builtTree, this.focusedId, wanted) : null;
       this.focusedId = successor ?? desired[0]?.id ?? null;
+      this.publishFocusedStatus();
     }
+    const hostW = this.host ? this.host.clientWidth : 0;
+    const hostH = this.host ? this.host.clientHeight : 0;
+    let fit = hostW > 0 && hostH > 0 ? fitToSize(this.tree, hostW, hostH, this.focusedId) : { tree: this.tree, hidden: [] };
+    if (this.invisiblePanes(fit) > 0) {
+      this.syncNarrowNotice(fit);
+      const noticeH = this.narrowEl?.offsetHeight ?? 0;
+      if (noticeH > 0 && noticeH < hostH) {
+        fit = fitToSize(this.tree, hostW, hostH - noticeH, this.focusedId);
+      }
+    }
+    this.displayTree = fit.tree;
     if (!sameLayout(this.tree, this.builtTree)) {
       const rootEl = this.buildNode(this.tree);
       rootEl.style.flex = "1 1 0";
       this.host.replaceChildren(rootEl);
       this.builtTree = this.tree;
+      this.builtRootEl = rootEl;
     }
+    this.syncFitHidden(fit);
+    this.syncNarrowNotice(fit);
     const multi = desired.length > 1;
     this.host.classList.toggle("af-split-multi", multi);
     let focusedRebuilt = false;
@@ -15327,6 +16488,16 @@ var SplitView = class {
     if (!focusedRebuilt && !focusedDropped || !this.termHoldsFocus) {
       return;
     }
+    this.reEngageFocusedPane();
+  }
+  /** The outcome half of reEngageFocusAfterRebuild: the focused pane gets the
+   *  keyboard back when it has a terminal, else the suppressed blur is reported
+   *  so store.focus lands on "rail" (the right mode when the focused pane ceases
+   *  to be a terminal) instead of staying pinned on a dead "terminal". setSession
+   *  also calls it directly for the deselect→reselect flap (#8053): there the
+   *  same desync stands, but the reEngageFocusAfterRebuild gate does not reach
+   *  it — teardown cleared termHoldsFocus during the gap. */
+  reEngageFocusedPane() {
     const focused = this.focusedId ? this.panes.get(this.focusedId) : null;
     if (focused?.term) {
       this.refocus();
@@ -15334,6 +16505,42 @@ var SplitView = class {
       this.cb.onFocusChange(false);
       this.termHoldsFocus = false;
     }
+  }
+  /** Records that the session about to be torn down held the keyboard, and in
+   *  which pane. Called by setSession's deselect branch BEFORE teardown clears
+   *  termHoldsFocus; the disposed terminal's blur is suppressed, so without
+   *  this record the interruption is invisible to the re-show (#8053).
+   *  Deliberately does NOT clear an existing record on a no-op deselect: a
+   *  second setSession(null) during the same unbound gap (syncSplit runs on
+   *  every store change) has nothing attached, and overwriting with null would
+   *  forget the interruption before the session comes back. */
+  captureInterruptedTermFocus() {
+    if (this.termHoldsFocus && this.sessionId) {
+      this.interruptedTermFocus = { sessionId: this.sessionId, leafId: this.focusedId };
+    }
+  }
+  /** Answers whether `sessionId` is the session the last deselect interrupted
+   *  mid-keystroke, and clears the record either way — consumption is
+   *  unconditional so a stale record cannot arm a later, unrelated show. */
+  takeInterruptedTermFocus(sessionId) {
+    const record = this.interruptedTermFocus?.sessionId === sessionId ? { leafId: this.interruptedTermFocus.leafId } : null;
+    this.interruptedTermFocus = null;
+    return record;
+  }
+  /** The leaf the newly shown session's focus should start on: the leaf the
+   *  keyboard was interrupted in when this show re-selects that same session
+   *  and the leaf survived the gap, else the tree's first leaf (#8053). */
+  reselectFocusedLeaf(interrupted) {
+    if (interrupted?.leafId && this.tree && findLeaf(this.tree, interrupted.leafId)) {
+      return interrupted.leafId;
+    }
+    return this.tree ? leaves(this.tree)[0]?.id ?? null : null;
+  }
+  /** Whether DOM focus still sits where a teardown leaves it — parked on
+   *  document.body (or nowhere) — rather than on a control the operator chose
+   *  during the deselect gap (#8053). */
+  focusParkedOnBody() {
+    return document.activeElement === null || document.activeElement === document.body;
   }
   createPane(leaf) {
     const container = el("div", "af-pane");
@@ -15629,13 +16836,24 @@ var SplitView = class {
       if (!parent) {
         return;
       }
+      const live = this.tree ? findSplitById(this.tree, node.id) : null;
+      const split = live ?? node;
       divider.setPointerCapture(e.pointerId);
-      document.body.classList.add(node.dir === "row" ? "af-resizing-col" : "af-resizing-row");
+      document.body.classList.add(split.dir === "row" ? "af-resizing-col" : "af-resizing-row");
       const rect = parent.getBoundingClientRect();
+      const leafMin = split.dir === "row" ? PANE_MIN_WIDTH_PX : PANE_MIN_HEIGHT_PX;
+      const visibleRoot = this.displayTree ?? this.tree;
+      const visible = visibleRoot ? new Set(leaves(visibleRoot).map((l) => l.id)) : void 0;
+      const minA = minSubtreeSize(split.a, split.dir, leafMin, PANE_DIVIDER_PX, visible);
+      const minB = minSubtreeSize(split.b, split.dir, leafMin, PANE_DIVIDER_PX, visible);
+      const span = Math.max(1, (split.dir === "row" ? rect.width : rect.height) - PANE_DIVIDER_PX);
+      const lo = minA / span;
+      const hi = 1 - minB / span;
       const onMove = (ev) => {
-        const ratio = node.dir === "row" ? (ev.clientX - rect.left) / rect.width : (ev.clientY - rect.top) / rect.height;
-        const clamped = Math.min(0.9, Math.max(0.1, ratio));
-        node.ratio = clamped;
+        const pos = split.dir === "row" ? ev.clientX - rect.left : ev.clientY - rect.top;
+        const want = pos / span;
+        const clamped = lo <= hi ? Math.min(Math.min(hi, 0.9), Math.max(Math.max(lo, 0.1), want)) : split.ratio;
+        split.ratio = clamped;
         aEl.style.flex = `${clamped} 1 0`;
         bEl.style.flex = `${1 - clamped} 1 0`;
       };
@@ -15643,9 +16861,11 @@ var SplitView = class {
         divider.releasePointerCapture(ev.pointerId);
         divider.removeEventListener("pointermove", onMove);
         divider.removeEventListener("pointerup", onUp);
+        divider.removeEventListener("pointercancel", onUp);
         document.body.classList.remove("af-resizing-col", "af-resizing-row");
         if (this.tree) {
-          this.tree = setRatio(this.tree, node.id, node.ratio);
+          this.tree = setRatio(this.tree, split.id, split.ratio);
+          this.builtTree = this.tree;
           if (this.sessionId && this.tree.kind === "split" && isProposalView(this.tree, this.tabKinds)) {
             this.proposalRatios.set(this.sessionId, this.tree.ratio);
           }
@@ -15656,6 +16876,7 @@ var SplitView = class {
       };
       divider.addEventListener("pointermove", onMove);
       divider.addEventListener("pointerup", onUp);
+      divider.addEventListener("pointercancel", onUp);
     });
     return divider;
   }
@@ -15740,6 +16961,7 @@ var SplitView = class {
     if (landed) {
       this.focusedId = landed.id;
     }
+    this.publishFocusedStatus();
     this.commit();
     this.refocus();
     return true;
@@ -15834,6 +17056,29 @@ var SplitView = class {
     this.focusPane(leafId);
     this.refocus();
   }
+  /** Publishes the FOCUSED pane's connection status as the header status — the
+   *  invariant "The focused pane's status becomes the header status." `focusPane`
+   *  calls this on an explicit focus move, and every OUT-OF-BAND `focusedId`
+   *  re-point that bypasses `focusPane` (a tab drop, a pane close, a reconcile
+   *  successor pick) must call it too. Those paths' trailing `refocus()` cannot
+   *  rely on a focus echo to re-publish: `focusPane` early-returns once
+   *  `focusedId` has been re-pointed to the leaf, and `onPaneFocus` only diverts
+   *  to `focusPane` when focus DIFFERS — so the compensating publish never fires,
+   *  and store.termStatus/termRetryAt would keep describing the PREVIOUS pane
+   *  (e.g. a stuck "reconnecting" + stale retryAt) until some unrelated event
+   *  churned it. The edge-split path self-corrects (a brand-new pane's
+   *  AttachTerminal emits "connecting"→"open" with focus already re-pointed), so
+   *  this is a no-op when the pane does not yet exist there. */
+  publishFocusedStatus() {
+    const leafId = this.focusedId;
+    if (!leafId) {
+      return;
+    }
+    const pane = this.panes.get(leafId);
+    if (pane) {
+      this.cb.onStatus(pane.status, pane.status === "reconnecting" ? pane.retryAt : void 0);
+    }
+  }
   focusPane(leafId) {
     if (this.focusedId === leafId) {
       return;
@@ -15841,10 +17086,11 @@ var SplitView = class {
     this.focusedId = leafId;
     this.layoutGen++;
     this.applyFocusClass();
-    const pane = this.panes.get(leafId);
-    if (pane) {
-      this.cb.onStatus(pane.status, pane.status === "reconnecting" ? pane.retryAt : void 0);
+    if (this.displayTree && !findLeaf(this.displayTree, leafId)) {
+      this.pendingRefocus = true;
+      this.scheduleRefit();
     }
+    this.publishFocusedStatus();
     this.report();
   }
   applyFocusClass() {
@@ -15925,10 +17171,11 @@ var SplitView = class {
    *  changed — never on a no-op, so writing the store from it can't loop. */
   report() {
     this.syncFocusedTabId();
-    const shownTabs = this.tree ? leaves(this.tree).map((l) => l.tab) : [];
-    const openTabs = this.tree ? leaves(this.tree).filter((l) => this.panes.get(l.id)?.status === "open").map((l) => l.tab) : [];
+    const display = this.displayTree ?? this.tree;
+    const shownTabs = display ? leaves(display).map((l) => l.tab) : [];
+    const openTabs = display ? leaves(display).filter((l) => this.panes.get(l.id)?.status === "open").map((l) => l.tab) : [];
     const focusedTab = this.focusedId ? findLeaf(this.tree ?? { kind: "leaf", id: "", tab: 0 }, this.focusedId)?.tab ?? 0 : 0;
-    const paneCount = shownTabs.length;
+    const paneCount = this.tree ? leaves(this.tree).length : 0;
     const shownKey = `${shownTabs.join(",")}|${openTabs.join(",")}`;
     if (focusedTab === this.lastFocusedTab && shownKey === this.lastShown && paneCount === this.lastPaneCount) {
       return;
@@ -17065,7 +18312,7 @@ var TasksPane = class {
     }
     if (focusedId && focused?.name) {
       const row = this.el.querySelector(`[data-task-id="${CSS.escape(focusedId)}"]`);
-      const control = [...row?.querySelectorAll("button") ?? []].find((button2) => sameControlKey(controlKey(button2), focused));
+      const control = [...row?.querySelectorAll("button") ?? []].find((button) => sameControlKey(controlKey(button), focused));
       control?.focus({ preventScroll: true });
     }
   }
@@ -17837,17 +19084,24 @@ function connectionWords(notice) {
 }
 
 // src/project-menu-focus.ts
-function replaceProjectMenuChildren(menu, children, fallback) {
+function replaceMenuChildrenPreservingFocus(menu, children, fallback, keyOf, selector) {
   const active = menu.ownerDocument.activeElement;
-  const key = active && menu.contains(active) ? active.dataset.projectFocus : void 0;
+  const wasInMenu = active != null && menu.contains(active);
+  const key = wasInMenu ? keyOf(active) : void 0;
   menu.replaceChildren(...children);
-  if (key === void 0) return;
-  if (menu.getClientRects().length === 0) {
+  if (!wasInMenu) return;
+  if (key === void 0 || menu.getClientRects().length === 0) {
     fallback.focus({ preventScroll: true });
     return;
   }
-  const replacement = Array.from(menu.querySelectorAll("[data-project-focus]")).find((control) => control.dataset.projectFocus === key && !control.disabled);
+  const replacement = Array.from(menu.querySelectorAll(selector)).find((control) => keyOf(control) === key && !control.disabled);
   (replacement ?? fallback).focus({ preventScroll: true });
+}
+function replaceProjectMenuChildren(menu, children, fallback) {
+  replaceMenuChildrenPreservingFocus(menu, children, fallback, (el2) => el2.dataset.projectFocus, "[data-project-focus]");
+}
+function replaceFilterMenuChildren(menu, children, fallback) {
+  replaceMenuChildrenPreservingFocus(menu, children, fallback, (el2) => el2.dataset.kind, ".af-filter-item");
 }
 
 // src/project_color.ts
@@ -18083,18 +19337,18 @@ function docsShortcuts(tabs, open) {
   return docsTabIndexes(tabs).map((index) => {
     const tab = tabs[index];
     const name = `Open ${tabDisplayLabel(tab)}`;
-    const button2 = h(
+    const button = h(
       "button",
       { type: "button", class: "af-ghost af-term-action af-term-docs", title: name },
       icon(tabIcon(tab.kind))
     );
-    button2.setAttribute("aria-label", name);
-    button2.dataset.tabIndex = String(index);
-    button2.addEventListener("click", () => {
-      button2.blur();
+    button.setAttribute("aria-label", name);
+    button.dataset.tabIndex = String(index);
+    button.addEventListener("click", () => {
+      button.blur();
       open(index);
     });
-    return button2;
+    return button;
   });
 }
 
@@ -18125,6 +19379,13 @@ function scrollDeltaToReveal(barLeft, barRight, tabLeft, tabRight) {
   if (tabLeft < barLeft - slack) return tabLeft - barLeft;
   if (tabRight > barRight + slack) return tabRight - barRight;
   return 0;
+}
+function tabOverflowFlags(scrollLeft, clientWidth, scrollWidth) {
+  const slack = 1;
+  return {
+    left: scrollLeft > slack,
+    right: scrollLeft + clientWidth < scrollWidth - slack
+  };
 }
 function shouldRevealActive(previousKey, sessionId, activeIndex) {
   return previousKey !== `${sessionId}:${activeIndex}`;
@@ -18198,2138 +19459,6 @@ function orderChildren(parent, children) {
   }
 }
 
-// src/backlog_model.ts
-var STATE_LABELS = {
-  done: "Done",
-  dropped: "Dropped",
-  needs_you: "Needs you",
-  in_review: "In review",
-  working: "Working",
-  starting: "Starting",
-  stopped: "Stopped",
-  waiting: "Waiting",
-  queued: "Queued",
-  draft: "Draft"
-};
-var STATE_GLYPHS = {
-  done: "\u2713",
-  dropped: "\xD7",
-  needs_you: "?",
-  in_review: "\u270E",
-  working: "\u25CF",
-  starting: "\u25CC",
-  stopped: "\u25A0",
-  waiting: "\u23F8",
-  queued: "\u25B8",
-  draft: "\u25CB"
-};
-var FILTERS = [
-  { filter: "all", label: "All" },
-  { filter: "needs_you", label: "Needs you" },
-  { filter: "in_review", label: "In review" },
-  { filter: "working", label: "Working" },
-  { filter: "queued", label: "Queued" },
-  { filter: "waiting", label: "Waiting" },
-  { filter: "draft", label: "Draft" }
-];
-var FILTER_STATES = {
-  needs_you: ["needs_you"],
-  in_review: ["in_review"],
-  working: ["working", "starting"],
-  queued: ["queued"],
-  waiting: ["waiting"],
-  draft: ["draft"]
-};
-function formatID(id) {
-  return `B-${id}`;
-}
-function isRecord(v) {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
-}
-function arr(v) {
-  return Array.isArray(v) ? v : [];
-}
-function parseItem(v) {
-  const it = isRecord(v) ? v : {};
-  return { ...it, waits_on: arr(it.waits_on), runs: arr(it.runs), thread: arr(it.thread) };
-}
-function parseBacklogView(d) {
-  const v = isRecord(d) ? d : {};
-  const b = isRecord(v.backlog) ? v.backlog : {};
-  const settings = isRecord(b.settings) ? b.settings : { runner: false, max_running: 1, on_done: "keep" };
-  const runner = isRecord(v.runner) ? v.runner : { state: "off", used: 0, max: 1 };
-  return {
-    backlog: {
-      schema_version: Number(b.schema_version) || 0,
-      next_id: Number(b.next_id) || 1,
-      settings,
-      items: arr(b.items).map(parseItem)
-    },
-    states: isRecord(v.states) ? v.states : {},
-    runner
-  };
-}
-function itemByID(b, id) {
-  return b.items.find((it) => it.id === id);
-}
-function childrenOf(b, id) {
-  return b.items.filter((it) => (it.parent ?? 0) === id);
-}
-function isParent(b, id) {
-  return b.items.some((it) => it.parent === id);
-}
-function isAncestor(b, anc, id) {
-  const seen = /* @__PURE__ */ new Set();
-  for (let it = itemByID(b, id); it && it.parent && !seen.has(it.id); it = itemByID(b, it.parent)) {
-    seen.add(it.id);
-    if (it.parent === anc) return true;
-  }
-  return false;
-}
-function derivedOf(view, id) {
-  return view.states[String(id)] ?? { state: "draft" };
-}
-function openQuestion(it) {
-  const thread = it.thread ?? [];
-  const answered = new Set(thread.filter((m) => m.kind === "answer" && m.answers).map((m) => m.answers));
-  return thread.find((m) => m.kind === "question" && !m.closed && !answered.has(m.id));
-}
-function needsYouCount(views) {
-  let n = 0;
-  for (const v of views) n += v.backlog.items.filter((it) => openQuestion(it)).length;
-  return n;
-}
-function needsYouByRoot(views) {
-  const out = /* @__PURE__ */ new Map();
-  for (const [root2, v] of views) {
-    const n = needsYouCount([v]);
-    if (n > 0) out.set(root2, n);
-  }
-  return out;
-}
-function sources(b) {
-  return [...new Set(b.items.map((it) => it.source?.proposal ?? "").filter(Boolean))];
-}
-function sessionItemsSig(items) {
-  return JSON.stringify([...items].map(([sid, it]) => [sid, it.id, it.title, it.root]));
-}
-function sessionItems(views) {
-  const out = /* @__PURE__ */ new Map();
-  for (const [root2, v] of views) {
-    for (const it of v.backlog.items) {
-      for (const run of it.runs ?? []) {
-        if (run.session_id) out.set(run.session_id, { root: root2, id: it.id, title: it.title });
-      }
-    }
-  }
-  return out;
-}
-function closedState(s) {
-  return s === "done" || s === "dropped";
-}
-function listRows(view, opts) {
-  const b = view.backlog;
-  const kids = /* @__PURE__ */ new Map();
-  for (const it of b.items) {
-    const p = it.parent ?? 0;
-    kids.set(p, [...kids.get(p) ?? [], it.id]);
-  }
-  const wanted = opts.filter === "all" ? null : FILTER_STATES[opts.filter];
-  const matchMemo = /* @__PURE__ */ new Map();
-  const matches = (id) => {
-    const memo = matchMemo.get(id);
-    if (memo !== void 0) return memo;
-    matchMemo.set(id, false);
-    const it = itemByID(b, id);
-    const own = (wanted === null || wanted.includes(derivedOf(view, id).state)) && (!opts.source || it?.source?.proposal === opts.source);
-    const r = own || (kids.get(id) ?? []).some(matches);
-    matchMemo.set(id, r);
-    return r;
-  };
-  const needsBelow = (id) => (kids.get(id) ?? []).reduce((n, c) => {
-    const it = itemByID(b, c);
-    return n + (it && openQuestion(it) ? 1 : 0) + needsBelow(c);
-  }, 0);
-  const rows = [];
-  const walk = (parent, depth) => {
-    for (const id of kids.get(parent) ?? []) {
-      const item = itemByID(b, id);
-      if (!item) continue;
-      const derived = derivedOf(view, id);
-      if (!opts.showDone && closedState(derived.state)) continue;
-      if (!matches(id)) continue;
-      const hasKids = (kids.get(id) ?? []).length > 0;
-      const folded = hasKids && opts.folded.has(id);
-      let reason = derived.reason ?? "";
-      if (hasKids) {
-        const n = needsBelow(id);
-        if (n > 0) reason = reason ? `${reason} \xB7 ${n} needs you` : `${n} needs you`;
-      }
-      rows.push({ item, depth, derived, parent: hasKids, folded, reason });
-      if (hasKids && !folded) walk(id, depth + 1);
-    }
-  };
-  walk(0, 0);
-  return rows;
-}
-function siblings(b, id) {
-  const it = itemByID(b, id);
-  return it ? childrenOf(b, it.parent ?? 0) : [];
-}
-function canBeParent(it) {
-  return it.status !== "running" && (it.runs ?? []).length === 0;
-}
-function keyboardMove(b, id, dir) {
-  const it = itemByID(b, id);
-  if (!it) return null;
-  const sibs = siblings(b, id);
-  const i = sibs.findIndex((s) => s.id === id);
-  switch (dir) {
-    case "up":
-      return i > 0 ? { before: sibs[i - 1].id } : null;
-    case "down":
-      return i >= 0 && i < sibs.length - 1 ? { after: sibs[i + 1].id } : null;
-    case "in": {
-      const prev = i > 0 ? sibs[i - 1] : void 0;
-      return prev && canBeParent(prev) ? { into: prev.id } : null;
-    }
-    case "out":
-      return it.parent ? { after: it.parent } : null;
-  }
-}
-function dropMove(b, dragId, targetId, zone) {
-  const target = itemByID(b, targetId);
-  if (!target || !itemByID(b, dragId) || dragId === targetId || isAncestor(b, dragId, targetId)) return null;
-  if (zone === "into") return canBeParent(target) ? { into: targetId } : null;
-  return zone === "before" ? { before: targetId } : { after: targetId };
-}
-function subtreeEnd(items, i, b) {
-  const root2 = items[i].id;
-  let j = i + 1;
-  while (j < items.length && isAncestor(b, root2, items[j].id)) j++;
-  return j;
-}
-function applyMove(b, id, to) {
-  const it = itemByID(b, id);
-  if (!it) return null;
-  let parent = it.parent ?? 0;
-  let anchor = 0;
-  if ("before" in to || "after" in to) {
-    anchor = "before" in to ? to.before : to.after;
-    const a = itemByID(b, anchor);
-    if (!a) return null;
-    parent = a.parent ?? 0;
-  } else if ("into" in to) {
-    anchor = to.into;
-    parent = to.into;
-  }
-  if (anchor === id || anchor !== 0 && isAncestor(b, id, anchor)) return null;
-  if (parent !== 0) {
-    const p = itemByID(b, parent);
-    if (!p || !canBeParent(p)) return null;
-  }
-  const items = b.items.map((x) => ({ ...x }));
-  const start2 = items.findIndex((x) => x.id === id);
-  const end = subtreeEnd(items, start2, b);
-  const block = items.splice(start2, end - start2);
-  block[0].parent = parent || void 0;
-  const moved = { ...b, items };
-  const indexOf = (x) => items.findIndex((y) => y.id === x);
-  const bottomOf = (p) => p === 0 ? items.length : subtreeEnd(items, indexOf(p), moved);
-  let at;
-  if ("before" in to) at = indexOf(to.before);
-  else if ("after" in to) at = subtreeEnd(items, indexOf(to.after), moved);
-  else if ("top" in to) at = parent === 0 ? 0 : indexOf(parent) + 1;
-  else at = bottomOf(parent);
-  items.splice(at, 0, ...block);
-  if (parent !== 0) {
-    const p = items.find((x) => x.id === parent);
-    if (p) p.status = "draft";
-  }
-  return moved;
-}
-function overlayMove(fresh, moved, base) {
-  const now = new Map(fresh.items.map((x) => [x.id, x]));
-  const was = new Map(base.items.map((x) => [x.id, x]));
-  const seen = /* @__PURE__ */ new Set();
-  const items = [];
-  for (const m of moved.items) {
-    const f = now.get(m.id);
-    if (!f) continue;
-    seen.add(m.id);
-    const b = was.get(m.id);
-    items.push({ ...f, parent: m.parent, ...b && b.status !== m.status ? { status: m.status } : {} });
-  }
-  for (const f of fresh.items) if (!seen.has(f.id)) items.push(f);
-  return { ...fresh, items };
-}
-function neededBy(b, id) {
-  return b.items.filter((it) => (it.waits_on ?? []).includes(id));
-}
-var ACTION_LABELS = {
-  queue: "Queue",
-  draft: "Back to draft",
-  start: "Start now",
-  review: "Send to review",
-  done: "Mark done",
-  drop: "Drop",
-  reopen: "Reopen",
-  delete: "Delete"
-};
-function canStartNow(b, it, derived) {
-  if (isParent(b, it.id)) return false;
-  if (it.status === "done" || it.status === "dropped") return false;
-  return derived.state !== "working" && derived.state !== "starting" && derived.state !== "needs_you";
-}
-function itemActions(b, it, derived) {
-  if (isParent(b, it.id)) {
-    const out2 = [];
-    if (b.items.some((c) => isAncestor(b, it.id, c.id) && c.status === "draft" && !isParent(b, c.id))) out2.push("queue");
-    if (!closedState(derived.state)) out2.push("drop");
-    return out2;
-  }
-  const out = [];
-  const s = it.status;
-  if (s === "draft" || s === "review") out.push("queue");
-  if (s === "queued" || s === "review") out.push("draft");
-  if (canStartNow(b, it, derived)) out.push("start");
-  if (s === "running" && openQuestion(it)?.author === "af") out.push("review");
-  if (s !== "done" && s !== "dropped") out.push("done", "drop");
-  else out.push("reopen");
-  if (s === "draft" && (it.runs ?? []).length === 0 && (it.thread ?? []).length === 0) out.push("delete");
-  return out;
-}
-function safeHttpUrl2(raw) {
-  if (!raw) return null;
-  try {
-    const u = new URL(raw);
-    return (u.protocol === "http:" || u.protocol === "https:") && u.host ? u.href : null;
-  } catch {
-    return null;
-  }
-}
-function topQueued(view) {
-  return view.backlog.items.find((it) => derivedOf(view, it.id).state === "queued" && !isParent(view.backlog, it.id));
-}
-function needsYouLabel(n) {
-  return n === 1 ? "1 needs you" : `${n} need you`;
-}
-
-// src/backlog_usage.ts
-var WINDOW_LABELS = {
-  five_hour: { bar: "5-hour window", gate: "the 5-hour window", hover: "5-hour" },
-  seven_day: { bar: "week", gate: "the week", hover: "Weekly" }
-};
-var WINDOWS = ["five_hour", "seven_day"];
-function isRecord2(v) {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
-}
-function numbers(v) {
-  const out = {};
-  if (isRecord2(v)) {
-    for (const [k, x] of Object.entries(v)) if (typeof x === "number") out[k] = x;
-  }
-  return out;
-}
-function strings(v) {
-  const out = {};
-  if (isRecord2(v)) {
-    for (const [k, x] of Object.entries(v)) if (typeof x === "string") out[k] = x;
-  }
-  return out;
-}
-function parseWindow(v) {
-  const w = isRecord2(v) ? v : {};
-  return {
-    plan: Number(w.plan) || 0,
-    backlog: Number(w.backlog) || 0,
-    resets_at: typeof w.resets_at === "string" ? w.resets_at : null,
-    all_cost: Number(w.all_cost) || 0
-  };
-}
-function parseUsage(d) {
-  const v = isRecord2(d) ? d : {};
-  const w = isRecord2(v.windows) ? v.windows : {};
-  const accounts = {};
-  if (isRecord2(v.accounts)) {
-    for (const [name, a] of Object.entries(v.accounts)) {
-      if (isRecord2(a) && isRecord2(a.windows)) accounts[name] = parseWindow(a.windows.five_hour);
-    }
-  }
-  return {
-    metering: v.metering === true,
-    account: typeof v.account === "string" ? v.account : "",
-    accounts,
-    five_hour: parseWindow(w.five_hour),
-    seven_day: parseWindow(w.seven_day),
-    reading_at: typeof v.reading_at === "string" ? v.reading_at : null,
-    runs: numbers(v.runs),
-    run_window: numbers(v.run_window),
-    unmeterable: strings(v.unmeterable)
-  };
-}
-function spendHasUnmeterable(ev) {
-  return isRecord2(ev) && "unmeterable" in ev;
-}
-function applySpend(prev, ev) {
-  if (!isRecord2(ev)) return prev;
-  return {
-    metering: false,
-    account: prev?.account ?? "",
-    accounts: prev?.accounts ?? {},
-    five_hour: parseWindow(ev.five_hour),
-    seven_day: parseWindow(ev.seven_day),
-    reading_at: typeof ev.reading_at === "string" ? ev.reading_at : null,
-    runs: numbers(ev.runs),
-    run_window: "run_window" in ev ? numbers(ev.run_window) : prev?.run_window ?? {},
-    unmeterable: spendHasUnmeterable(ev) ? strings(ev.unmeterable) : prev?.unmeterable ?? {}
-  };
-}
-function valid(w, now) {
-  return w.resets_at !== null && Date.parse(w.resets_at) > now;
-}
-function pct(v) {
-  return `${Number(v.toFixed(1))}%`;
-}
-function usd(v) {
-  return `$${v.toFixed(2)}`;
-}
-function tighterWindow(u, b, now) {
-  const ratio = (v, limit) => limit > 0 ? v / limit : Infinity;
-  let best = null;
-  let score = -Infinity;
-  for (const k of WINDOWS) {
-    const w = u[k];
-    if (!valid(w, now)) continue;
-    const s = Math.max(ratio(w.backlog, b.share), ratio(w.plan, b.stop_at));
-    if (s > score) {
-      best = k;
-      score = s;
-    }
-  }
-  return best;
-}
-function resetLabel(at, now) {
-  const d = new Date(at);
-  const hm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-  if (d.getTime() - now < 24 * 36e5) return hm;
-  return `${d.toLocaleDateString("en-US", { weekday: "short" })} ${hm}`;
-}
-function readingAge(at, now) {
-  if (!at) return "no reading yet";
-  const min = Math.floor(Math.max(0, now - Date.parse(at)) / 6e4);
-  if (min < 1) return "read just now";
-  if (min < 60) return `read ${min} min ago`;
-  const hours = Math.floor(min / 60);
-  return hours < 24 ? `read ${hours} h ago` : `read ${Math.floor(hours / 24)} d ago`;
-}
-function usageLines(u, now) {
-  const line = (k) => {
-    const w = u[k];
-    const label = WINDOW_LABELS[k].hover;
-    if (!valid(w, now)) return `${label} \xB7 no reading`;
-    return `${label} \xB7 plan ${pct(w.plan)} \xB7 backlog ${pct(w.backlog)} \xB7 resets ${resetLabel(w.resets_at, now)}`;
-  };
-  return [line("five_hour"), line("seven_day"), `${readingAge(u.reading_at, now)} \xB7 all projects`];
-}
-function usageHover(u, now) {
-  return usageLines(u, now).join("\n");
-}
-function runUse(sessionId, u, now, account = "") {
-  const name = account || "default";
-  const w = name !== u.account && u.accounts[name] ? u.accounts[name] : u.five_hour;
-  const cost = u.run_window[sessionId];
-  if (cost === void 0 || !valid(w, now) || !w.all_cost || w.all_cost <= 0) return null;
-  return Math.min(100, w.plan * cost / w.all_cost);
-}
-function closedGate(b, u, runner, now) {
-  if (b && b.share <= 0) return { key: "share:zero", text: "The backlog share is 0%." };
-  const daemonGate = runner !== null && runner.state !== "off";
-  if (b && u && !daemonGate) {
-    for (const k of WINDOWS) {
-      const w = u[k];
-      if (valid(w, now) && w.backlog >= b.share) {
-        return { key: `share:${k}:${w.resets_at}`, text: `The backlog used its ${pct(b.share)} of ${WINDOW_LABELS[k].gate}.` };
-      }
-    }
-    for (const k of WINDOWS) {
-      const w = u[k];
-      if (valid(w, now) && w.plan >= b.stop_at) {
-        return { key: `stop_at:${k}:${w.resets_at}`, text: `The plan is at ${pct(w.plan)} of ${WINDOW_LABELS[k].gate}.` };
-      }
-    }
-  }
-  if (b && b.usd_limit > 0 && b.usd_spent >= b.usd_limit) {
-    return { key: "usd_limit", text: `The backlog spent its ${usd(b.usd_limit)} dollar limit.` };
-  }
-  if (runner?.state === "stopped" && runner.reason) {
-    const text = `${webReason(runner.reason).replace(/\.$/, "")}.`;
-    if (runner.gate === "usage_limit" || runner.gate === "usd_limit") return { key: runner.gate, text };
-    if (runner.gate === "share" || runner.gate === "stop_at") return { key: `${runner.gate}:${runner.reason}`, text };
-  }
-  return null;
-}
-function webReason(reason) {
-  const out = reason.replace(/,?\s+or\s+[^;,·]*"af [^"]*"[^;,·]*/g, "").replace(/(?:[;,]\s*|\s·\s)?[^;,·]*"af [^"]*"[^;,·]*/g, "").trim();
-  return out || reason;
-}
-
-// src/backlog_api.ts
-async function getBacklog(root2, token2) {
-  return parseBacklogView(await af("GetBacklog", { repo_path: root2 }, token2));
-}
-function parseBudgetReply(resp) {
-  const b = resp?.budget;
-  return {
-    budget: {
-      share: Number(b?.share) || 0,
-      stop_at: Number(b?.stop_at) || 0,
-      max_per_run: Number(b?.max_per_run) || 0,
-      usd_limit: Number(b?.usd_limit) || 0,
-      usd_spent: Number(b?.usd_spent) || 0
-    },
-    usage: parseUsage(resp)
-  };
-}
-async function getBudget(token2) {
-  return parseBudgetReply(await af("GetBudget", {}, token2));
-}
-async function setBudget(update, token2) {
-  return parseBudgetReply(await af("SetBudget", {
-    share: update.share,
-    stop_at: update.stop_at,
-    max_per_run: update.max_per_run,
-    usd_limit: update.usd_limit
-  }, token2));
-}
-async function setSettings(root2, update, token2) {
-  const resp = await af("SetBacklogSettings", {
-    repo_path: root2,
-    runner: update.runner,
-    max_running: update.max_running,
-    on_done: update.on_done
-  }, token2);
-  return resp.settings;
-}
-async function startItem(root2, id, token2) {
-  const resp = await af("StartBacklogItem", { repo_path: root2, id }, token2);
-  return resp.run;
-}
-var backlogRoutes = { runBacklog: true };
-async function runNext(root2, token2) {
-  const resp = await af("RunBacklog", { repo_path: root2, count: 1 }, token2);
-  return { started: Array.isArray(resp?.started) ? resp.started : [], reason: resp?.reason ?? "" };
-}
-async function answerQuestion(root2, id, questionId, text, token2) {
-  const resp = await af("PostBacklogMessage", {
-    repo_path: root2,
-    id,
-    kind: "answer",
-    text,
-    question_id: questionId
-  }, token2);
-  return resp.message;
-}
-async function addItem(root2, input, token2) {
-  const resp = await af("AddBacklogItems", {
-    repo_path: root2,
-    items: [{ key: "new", title: input.title, parent: input.parent || void 0 }]
-  }, token2);
-  return resp?.ids?.new ?? 0;
-}
-async function updateItem(root2, id, update, token2) {
-  const resp = await af("UpdateBacklogItem", {
-    repo_path: root2,
-    id,
-    title: update.title,
-    body: update.body,
-    waits_on: update.waits_on,
-    sequential: update.sequential
-  }, token2);
-  return resp.item;
-}
-async function moveItem(root2, id, to, token2) {
-  await af("MoveBacklogItem", {
-    repo_path: root2,
-    id,
-    before: "before" in to ? to.before : void 0,
-    after: "after" in to ? to.after : void 0,
-    into: "into" in to ? to.into : void 0,
-    top: "top" in to ? true : void 0,
-    bottom: "bottom" in to ? true : void 0
-  }, token2);
-}
-async function setItemStatus(root2, id, status, token2) {
-  await af("SetBacklogItemStatus", { repo_path: root2, id, status }, token2);
-}
-async function deleteItem(root2, id, token2) {
-  await af("DeleteBacklogItem", { repo_path: root2, id }, token2);
-}
-async function addNote(root2, id, text, token2) {
-  const resp = await af("PostBacklogMessage", { repo_path: root2, id, kind: "note", text }, token2);
-  return resp.message;
-}
-
-// src/backlog_serial.ts
-var SerialQueue = class {
-  saving = false;
-  queued = null;
-  /** True while a request is in flight or waiting: an older write could still land. */
-  busy() {
-    return this.saving || this.queued !== null;
-  }
-  /** `run` may return a promise that settles true once the write AND the refresh after
-   *  it have landed; a plain void return counts as settled at once. `done` hears that
-   *  request's own outcome. */
-  submit(run, done2) {
-    if (this.saving) {
-      this.queued = { run, done: done2 };
-      return;
-    }
-    const result = run();
-    if (!result) {
-      done2(true);
-      return;
-    }
-    this.saving = true;
-    const finish = (ok) => {
-      this.saving = false;
-      done2(ok);
-      const next = this.queued;
-      this.queued = null;
-      if (next) this.submit(next.run, next.done);
-    };
-    result.then(finish, () => finish(false));
-  }
-};
-var queues = /* @__PURE__ */ new Map();
-function queueFor(key) {
-  let q = queues.get(key);
-  if (!q) {
-    q = new SerialQueue();
-    queues.set(key, q);
-  }
-  return q;
-}
-var SerialSaver = class {
-  constructor(save, settled, queue = new SerialQueue()) {
-    this.save = save;
-    this.settled = settled;
-    this.queue = queue;
-  }
-  submit(value) {
-    this.queue.submit(() => this.save(value), (ok) => this.settled(value, ok));
-  }
-};
-var drafts = /* @__PURE__ */ new Map();
-function getDraft(key) {
-  return drafts.has(key) ? drafts.get(key) : null;
-}
-function setDraft(key, value) {
-  if (value === null) drafts.delete(key);
-  else drafts.set(key, value);
-}
-
-// src/backlog_body.ts
-var SAVE_DELAY_MS = 800;
-function createTextareaEditor(parent, opts) {
-  const area = document.createElement("textarea");
-  area.className = "af-backlog-body-input";
-  area.value = opts.text;
-  area.rows = 6;
-  area.setAttribute("aria-label", opts.label);
-  area.addEventListener("input", () => opts.onChange(area.value));
-  parent.append(area);
-  return {
-    getText: () => area.value,
-    setText: (t) => {
-      area.value = t;
-    },
-    destroy: () => area.remove()
-  };
-}
-var bodyEditorLoader = {
-  load: async () => ({ createDocsEditor: createTextareaEditor })
-};
-var BodyEditor = class {
-  /** `queueKey` names the item's body: editors for the same body share one save
-   *  queue, so a save held by a closed panel cannot land after a reopened one's. */
-  constructor(save, label, queueKey) {
-    this.save = save;
-    this.queue = queueKey === void 0 ? new SerialQueue() : queueFor(queueKey);
-    this.draftKey = queueKey;
-    if (this.draft !== null) this.text = this.draft;
-    this.el = document.createElement("div");
-    this.el.className = "af-backlog-body";
-    const fallback = document.createElement("pre");
-    fallback.className = "af-backlog-body-text";
-    this.el.append(fallback);
-    bodyEditorLoader.load().then((mod) => {
-      if (this.disposed) return;
-      this.el.replaceChildren();
-      this.editor = mod.createDocsEditor(this.el, { text: this.text, label, onChange: (t) => this.changed(t) });
-    }, () => {
-      fallback.textContent = this.text;
-    });
-  }
-  el;
-  editor = null;
-  text = "";
-  timer = null;
-  // The edit the user made that no confirming response has covered yet: typed (the
-  // debounce is running) or saved and still in flight. Stored text arriving while it
-  // is set is older than the edit and must not replace it. It survives a failed save,
-  // so the edit is kept (and the next change saves it again).
-  localDraft = null;
-  draftKey;
-  get draft() {
-    return this.draftKey === void 0 ? this.localDraft : getDraft(this.draftKey);
-  }
-  set draft(v) {
-    if (this.draftKey === void 0) this.localDraft = v;
-    else setDraft(this.draftKey, v);
-  }
-  disposed = false;
-  // Counts the item's edits, shared with every editor of it like the draft: a save's
-  // acknowledgement covers the edit it carried only if no edit has been made since,
-  // whatever text that edit left (typing A, B, A again is three edits, not none).
-  get rev() {
-    return this.draftKey === void 0 ? this.localRev : getDraft(`${this.draftKey}\0rev`) ?? 0;
-  }
-  set rev(v) {
-    if (this.draftKey === void 0) this.localRev = v;
-    else setDraft(`${this.draftKey}\0rev`, v);
-  }
-  localRev = 0;
-  /** `save` may return a promise that settles true once the write AND the refresh
-   *  after it have landed; a plain void return acknowledges at once. */
-  queue;
-  /** Shows the stored body. An edit that is typed or not yet acknowledged is kept. Once
-   *  every write has settled and nothing is waiting to be saved, a stored body that is
-   *  exactly the draft releases it (a save whose confirming read failed is acknowledged
-   *  by a later one); while a write is in flight or the debounce is running, a matching
-   *  snapshot may be stale and proves nothing. */
-  setText(text) {
-    if (this.draft !== null && this.draft === text && this.timer === null && !this.queue.busy()) this.draft = null;
-    if (this.draft !== null || text === this.text) return;
-    this.text = text;
-    if (this.editor) {
-      if (this.editor.getText() !== text) this.editor.setText(text);
-    } else {
-      const pre = this.el.querySelector("pre");
-      if (pre) pre.textContent = text;
-    }
-  }
-  changed(text) {
-    this.text = text;
-    this.draft = text;
-    this.rev++;
-    if (this.timer !== null) clearTimeout(this.timer);
-    this.timer = setTimeout(() => this.flush(), SAVE_DELAY_MS);
-  }
-  flush() {
-    if (this.timer === null) return;
-    clearTimeout(this.timer);
-    this.timer = null;
-    const text = this.text;
-    const rev = this.rev;
-    this.queue.submit(() => this.save(text), (ok) => {
-      if (ok && this.rev === rev && this.draft === text) this.draft = null;
-    });
-  }
-  dispose() {
-    this.flush();
-    this.disposed = true;
-    this.editor?.destroy();
-  }
-};
-
-// src/backlog_cycle.ts
-var start = (id) => `${id}s`;
-var done = (id) => `${id}d`;
-var nodeID = (n) => Number(n.slice(0, -1));
-var isDone = (n) => n.endsWith("d");
-function edges(b) {
-  const g = /* @__PURE__ */ new Map();
-  const add = (from, to) => {
-    g.set(from, [...g.get(from) ?? [], to]);
-  };
-  const exists = new Set(b.items.map((it) => it.id));
-  const prevChild = /* @__PURE__ */ new Map();
-  for (const it of b.items) {
-    for (const w of it.waits_on ?? []) {
-      if (exists.has(w)) add(start(it.id), done(w));
-    }
-    const p = it.parent ?? 0;
-    if (p !== 0 && exists.has(p)) {
-      add(start(it.id), start(p));
-      const prev = prevChild.get(p);
-      if (prev !== void 0 && itemByID(b, p)?.sequential) add(start(it.id), done(prev));
-      prevChild.set(p, it.id);
-      add(done(p), done(it.id));
-    }
-  }
-  for (const it of b.items) {
-    if (!isParent(b, it.id)) add(done(it.id), start(it.id));
-  }
-  return g;
-}
-function findPath(g, from, to) {
-  const prev = /* @__PURE__ */ new Map([[from, from]]);
-  const queue = [from];
-  while (queue.length > 0) {
-    let n = queue.shift();
-    if (n === to) {
-      const path = [];
-      for (; n !== from; n = prev.get(n)) path.push(n);
-      path.push(from);
-      return path.reverse();
-    }
-    for (const m of g.get(n) ?? []) {
-      if (!prev.has(m)) {
-        prev.set(m, n);
-        queue.push(m);
-      }
-    }
-  }
-  return null;
-}
-function collapse(path) {
-  const ids = [];
-  for (const n of path) {
-    const id = nodeID(n);
-    if (ids.length === 0 || ids[ids.length - 1] !== id) ids.push(id);
-  }
-  return ids;
-}
-function isWaitEdge(b, from, to) {
-  if (isDone(from) || !isDone(to) || nodeID(from) === nodeID(to)) return false;
-  return (itemByID(b, nodeID(from))?.waits_on ?? []).includes(nodeID(to));
-}
-function allWaitEdges(b, path) {
-  for (let k = 0; k + 1 < path.length; k++) {
-    const from = path[k];
-    const to = path[k + 1];
-    if (nodeID(from) === nodeID(to) && isDone(from) && !isDone(to)) continue;
-    if (!isWaitEdge(b, from, to)) return false;
-  }
-  return true;
-}
-var formatPath = (ids) => ids.map(formatID).join(" \u2192 ");
-function waitsOnBlock(b, id, target) {
-  if (!itemByID(b, id) || !itemByID(b, target)) return `${formatID(target)} not found`;
-  const a = formatID(id);
-  const t = formatID(target);
-  if (id === target) return `${a} cannot wait on itself`;
-  if (isAncestor(b, target, id)) return `${a} cannot wait on ${t}: ${t} contains it`;
-  if (isAncestor(b, id, target)) return `${a} cannot wait on ${t}: ${t} is inside it`;
-  const g = edges(b);
-  const from = done(target);
-  const to = start(id);
-  g.set(to, [...g.get(to) ?? [], from]);
-  const path = findPath(g, from, to);
-  if (path === null) return null;
-  const ids = [id, ...collapse(path)];
-  if (!allWaitEdges(b, path)) return `${a} cannot wait on ${t}: that would make a wait cycle (${formatPath(ids)})`;
-  return `${a} cannot wait on ${t}: ${t} already waits on ${a} (${formatPath(ids)})`;
-}
-
-// src/backlog_panel.ts
-function sameList(a, b) {
-  return a.length === b.length && a.every((v, i) => v === b[i]);
-}
-function outcomeSaver(done2, note) {
-  if (!done2) return;
-  return done2.then((o) => {
-    note(o);
-    return o === "confirmed";
-  });
-}
-var ACTION_STATUS = {
-  queue: "queued",
-  draft: "draft",
-  review: "review",
-  done: "done",
-  drop: "dropped",
-  reopen: "draft"
-};
-function stateChip(view, id, reason = derivedOf(view, id).reason ?? "") {
-  const d = derivedOf(view, id);
-  const chip = h(
-    "span",
-    { class: `af-backlog-chip af-backlog-state-${d.state}` },
-    h("span", { class: "af-backlog-glyph", ariaHidden: "true" }, STATE_GLYPHS[d.state]),
-    STATE_LABELS[d.state]
-  );
-  return reason ? h("span", { class: "af-backlog-state" }, chip, h("span", { class: "af-backlog-reason" }, reason)) : chip;
-}
-function section(title, ...children) {
-  return h("section", { class: "af-backlog-section" }, h("h3", { class: "af-backlog-section-title" }, title), ...children);
-}
-function button(label, run, cls = "af-ghost") {
-  const b = h("button", { type: "button", class: cls }, label);
-  b.addEventListener("click", run);
-  return b;
-}
-function entryField(placeholder, label, submit) {
-  const input = h("input", { type: "text", class: "af-backlog-entry", placeholder });
-  input.setAttribute("aria-label", label);
-  input.addEventListener("keydown", (e) => {
-    if (e.key !== "Enter" || e.isComposing) return;
-    const text = input.value.trim();
-    if (!text) return;
-    e.preventDefault();
-    input.value = "";
-    submit(text);
-  });
-  return input;
-}
-var ItemPanel = class {
-  constructor(root2, id, actions2) {
-    this.root = root2;
-    this.id = id;
-    this.actions = actions2;
-    this.titleKey = `${root2}\0${id}\0title`;
-    this.waitsKey = `${root2}\0${id}\0waits`;
-    let titleOutcome = "confirmed";
-    let waitsOutcome = "confirmed";
-    this.titles = new SerialSaver((title) => outcomeSaver(actions2.update(id, { title }), (o) => {
-      titleOutcome = o;
-    }), (title) => {
-      if (this.titleDraft !== title) return;
-      if (titleOutcome !== "unconfirmed") this.titleDraft = null;
-      this.repaint();
-    }, queueFor(`${root2}\0${id}\0title`));
-    this.waits = new SerialSaver((waits_on) => outcomeSaver(actions2.update(id, { waits_on }), (o) => {
-      waitsOutcome = o;
-    }), (list) => {
-      if (this.waitsDraft !== null && sameList(this.waitsDraft, list) && waitsOutcome !== "unconfirmed") this.waitsDraft = null;
-      this.repaint();
-    }, queueFor(`${root2}\0${id}\0waits`));
-    this.title = h("input", { type: "text", class: "af-backlog-title-input" });
-    this.title.setAttribute("aria-label", "Backlog item title");
-    const commitTitle = () => {
-      const it = this.item();
-      const t = this.title.value.trim();
-      if (!it) return;
-      if (t && t !== (this.titleDraft ?? it.title)) {
-        this.titleDraft = t;
-        this.titles.submit(t);
-      } else this.title.value = this.titleDraft ?? it.title;
-    };
-    this.title.addEventListener("change", commitTitle);
-    this.title.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && !e.isComposing) this.title.blur();
-    });
-    this.body = new BodyEditor((text) => outcomeSaver(actions2.update(id, { body: text }), () => {
-    }), "Body", `${root2}\0${id}\0body`);
-    this.note = h("textarea", { class: "af-backlog-note", rows: 2, placeholder: "Add a note\u2026" });
-    this.note.setAttribute("aria-label", "Note");
-    const addNote2 = button("Add note", () => {
-      const text = this.note.value.trim();
-      if (!text) return;
-      this.note.value = "";
-      const done2 = actions2.note(id, text);
-      if (done2) done2.then((ok) => {
-        if (!ok) this.note.value = this.note.value ? `${text}
-${this.note.value}` : text;
-      }, () => {
-      });
-    });
-    this.head = h("div", { class: "af-backlog-panel-state", tabIndex: -1 });
-    this.answer = h("textarea", { class: "af-backlog-note", rows: 2, placeholder: `Answer ${formatID(id)}\u2026` });
-    this.answer.setAttribute("aria-label", "Answer");
-    this.sendAnswer = button("Send answer", () => this.submitAnswer(), "af-primary");
-    this.answer.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.isComposing) {
-        e.preventDefault();
-        this.submitAnswer();
-      }
-    });
-    this.question = h(
-      "div",
-      { class: "af-backlog-question", role: "group", hidden: true },
-      h("div", { class: "af-backlog-question-text" }, icon("circle-question"), this.questionText),
-      h("div", { class: "af-backlog-note-row" }, this.answer, this.sendAnswer)
-    );
-    this.question.setAttribute("aria-label", "Open question");
-    this.above = h("div", { class: "af-backlog-panel-rest" });
-    this.below = h("div", { class: "af-backlog-panel-rest" });
-    this.threadList = h("ol", { class: "af-backlog-thread" });
-    const close = h("button", { type: "button", class: "af-ghost af-backlog-close", title: "Close" }, icon("x"));
-    close.setAttribute("aria-label", "Close item");
-    close.addEventListener("click", () => actions2.close());
-    this.closeButton = close;
-    const top = h(
-      "div",
-      { class: "af-backlog-panel-top" },
-      h("span", { class: "af-backlog-id" }, formatID(id)),
-      this.title,
-      close
-    );
-    this.el = h(
-      "aside",
-      { class: "af-backlog-panel" },
-      top,
-      this.head,
-      this.question,
-      this.above,
-      section("Body", this.body.el),
-      this.below,
-      section("Thread", this.threadList, h("div", { class: "af-backlog-note-row" }, this.note, addNote2))
-    );
-    this.el.setAttribute("aria-label", `Item ${formatID(id)}`);
-    this.el.addEventListener("keydown", (e) => {
-      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
-      e.preventDefault();
-      actions2.close();
-    });
-  }
-  el;
-  title;
-  body;
-  note;
-  head;
-  question;
-  questionText = h("span", {});
-  answer;
-  sendAnswer;
-  questionId = 0;
-  above;
-  below;
-  threadList;
-  closeButton;
-  pickerQuery = "";
-  pickerOpen = false;
-  moveOpen = false;
-  view = null;
-  sessions = [];
-  usage = null;
-  // Run sessions the rail did not hold, by id: asked for, answered, or unanswerable.
-  lookups = /* @__PURE__ */ new Map();
-  // The title the user submitted that no confirming response has covered yet: a
-  // refresh that read the old item must not put the old title back over it.
-  get titleDraft() {
-    return getDraft(this.titleKey);
-  }
-  set titleDraft(v) {
-    setDraft(this.titleKey, v);
-  }
-  // The waits-on list the user last submitted, likewise held until acknowledged, so
-  // a second change builds on it instead of on the stored list.
-  get waitsDraft() {
-    return getDraft(this.waitsKey);
-  }
-  set waitsDraft(v) {
-    setDraft(this.waitsKey, v);
-  }
-  titleKey;
-  waitsKey;
-  titles;
-  waits;
-  focus() {
-    this.closeButton.focus({ preventScroll: true });
-  }
-  /** An absent run session is not proof it is gone: the rail pages archived rows in
-   *  only when the archive filter is on. Ask the daemon for them by id once. */
-  lookUpMissing(it) {
-    const missing = (it.runs ?? []).map((r) => r.session_id).filter((id) => !!id && !this.lookups.has(id) && !this.sessions.some((s) => s.id === id));
-    if (missing.length === 0) return;
-    for (const id of missing) this.lookups.set(id, "pending");
-    const settle = (state) => {
-      for (const id of missing) this.lookups.set(id, state);
-      this.repaint();
-    };
-    this.actions.loadSessions(missing).then(() => settle("done"), () => settle("failed"));
-  }
-  /** The waits-on list as the user sees it: their last submission until it is acknowledged. */
-  waitsOf(it) {
-    return this.waitsDraft ?? it.waits_on ?? [];
-  }
-  setWaits(it, list) {
-    this.waitsDraft = list;
-    this.waits.submit(list);
-    this.repaint();
-  }
-  /** Draws again from what the panel last rendered, for a change that arrives on its own (a lookup, a write's outcome). */
-  repaint() {
-    if (this.view) this.render(this.view, this.sessions, this.usage);
-  }
-  item() {
-    return this.view ? itemByID(this.view.backlog, this.id) : void 0;
-  }
-  submitAnswer() {
-    const text = this.answer.value.trim();
-    const qid = this.questionId;
-    if (!text || !qid || this.sendAnswer.disabled) return;
-    this.sendAnswer.disabled = true;
-    void this.actions.answer(this.id, qid, text).then((ok) => {
-      this.sendAnswer.disabled = false;
-      if (ok && this.questionId === qid && this.answer.value.trim() === text) this.answer.value = "";
-    });
-  }
-  render(view, sessions, usage = null) {
-    this.view = view;
-    this.sessions = sessions;
-    this.usage = usage;
-    const it = this.item();
-    if (!it) return;
-    this.lookUpMissing(it);
-    if (this.titleDraft !== null && this.titleDraft === it.title && !queueFor(this.titleKey).busy()) this.titleDraft = null;
-    if (this.waitsDraft !== null && sameList(this.waitsDraft, it.waits_on ?? []) && !queueFor(this.waitsKey).busy()) this.waitsDraft = null;
-    if (document.activeElement !== this.title) this.title.value = this.titleDraft ?? it.title;
-    this.body.setText(it.body ?? "");
-    const restore = this.keepField();
-    this.head.replaceChildren(stateChip(view, it.id));
-    const q = openQuestion(it);
-    this.question.hidden = !q;
-    if ((q?.id ?? 0) !== this.questionId) this.answer.value = "";
-    this.questionId = q?.id ?? 0;
-    this.questionText.textContent = q ? q.author === "af" ? `af asks: ${q.text}` : q.text : "";
-    this.above.replaceChildren(this.actionsRow(view, it));
-    const below = [this.waitsSection(view, it)];
-    const children = this.childrenSection(view, it);
-    if (children) below.push(children);
-    below.push(this.runsSection(it));
-    if (it.source?.proposal) below.push(h("p", { class: "af-backlog-source" }, icon("file-text"), `From proposal ${it.source.proposal}`));
-    this.below.replaceChildren(...below);
-    this.threadList.replaceChildren(...(it.thread ?? []).map((m) => h(
-      "li",
-      { class: `af-backlog-msg af-backlog-msg-${m.kind}` },
-      h("div", { class: "af-backlog-msg-meta" }, [
-        m.kind === "note" ? "Note" : m.kind === "question" ? "Question" : "Answer",
-        m.author === "user" ? "you" : m.author.startsWith("agent:") ? "agent" : m.author,
-        formatTime(m.at),
-        ...m.closed ? [m.closed === "answered in session" ? "Answered in session" : `Closed \xB7 ${m.closed}`] : []
-      ].join(" \xB7 ")),
-      h("div", { class: "af-backlog-msg-text" }, m.text)
-    )));
-    restore();
-  }
-  /** Keeps the focus, and a field's value, across a rebuild: the same control
-   *  is found again by its tag, label and text. An item action that went away,
-   *  such as Start now once the item starts, hands focus to the first action
-   *  left, else to the state chip. */
-  keepField() {
-    const active = document.activeElement;
-    const box = [this.above, this.below].find((b) => active && b.contains(active));
-    if (!box || !active) return () => {
-    };
-    const tag = active.tagName;
-    const label = active.getAttribute("aria-label");
-    const text = active.textContent;
-    const field2 = tag === "INPUT" || tag === "SELECT";
-    const value = field2 ? active.value : "";
-    const action = active.dataset.action;
-    return () => {
-      const next = action ? this.above.querySelector(`[data-action="${action}"]`) : [...box.querySelectorAll(tag.toLowerCase())].find((el2) => el2.getAttribute("aria-label") === label && (field2 || el2.textContent === text));
-      if (!next) {
-        if (action) (this.above.querySelector("[data-action]") ?? this.head).focus({ preventScroll: true });
-        return;
-      }
-      if (field2) next.value = value;
-      next.focus({ preventScroll: true });
-    };
-  }
-  actionsRow(view, it) {
-    const row = h("div", { class: "af-backlog-actions" });
-    for (const a of itemActions(view.backlog, it, derivedOf(view, it.id))) {
-      const b = button(ACTION_LABELS[a], () => {
-        if (a === "delete") this.actions.remove(it.id);
-        else if (a === "start") this.actions.start(it.id);
-        else this.actions.status(it.id, ACTION_STATUS[a]);
-      }, a === "queue" || a === "start" ? "af-primary" : "af-ghost");
-      b.dataset.action = a;
-      row.append(b);
-    }
-    row.append(this.moveMenu(view, it));
-    return row;
-  }
-  moveMenu(view, it) {
-    const b = view.backlog;
-    const others = b.items.filter((o) => o.id !== it.id && !isAncestor(b, it.id, o.id));
-    const pick = (label, opts, to) => {
-      const sel = h(
-        "select",
-        { class: "af-backlog-move-select" },
-        h("option", { value: "" }, label),
-        ...opts.map((o) => h("option", { value: String(o.id) }, `${formatID(o.id)} ${o.title}`))
-      );
-      sel.setAttribute("aria-label", label);
-      sel.addEventListener("change", () => {
-        if (sel.value) this.actions.move(it.id, to(Number(sel.value)));
-      });
-      return sel;
-    };
-    const panel = h(
-      "div",
-      { class: "af-backlog-move-panel" },
-      button("Top", () => this.actions.move(it.id, { top: true })),
-      button("Bottom", () => this.actions.move(it.id, { bottom: true })),
-      pick("Above\u2026", others, (id) => ({ before: id })),
-      pick(
-        "Into\u2026",
-        others.filter((o) => o.id !== it.parent && o.status !== "running" && (o.runs ?? []).length === 0),
-        (id) => ({ into: id })
-      )
-    );
-    const details = h("details", { class: "af-backlog-move", open: this.moveOpen }, h("summary", { class: "af-ghost" }, "Move\u2026"), panel);
-    details.addEventListener("toggle", () => {
-      this.moveOpen = details.open;
-    });
-    return details;
-  }
-  waitsSection(view, it) {
-    const b = view.backlog;
-    const chips = h("div", { class: "af-backlog-chips" });
-    for (const w of this.waitsOf(it)) {
-      const target = itemByID(b, w);
-      const remove = h("button", { type: "button", class: "af-backlog-chip-x", title: `Remove ${formatID(w)}` }, icon("x"));
-      remove.setAttribute("aria-label", `Remove ${formatID(w)}`);
-      remove.addEventListener("click", () => this.setWaits(it, this.waitsOf(it).filter((x) => x !== w)));
-      const state = target ? STATE_LABELS[derivedOf(view, w).state] : "missing";
-      chips.append(h(
-        "span",
-        { class: "af-backlog-link" },
-        h("span", {}, `${formatID(w)} ${target?.title ?? ""}`),
-        h("span", { class: "af-backlog-reason" }, state),
-        remove
-      ));
-    }
-    const add = button("Add", () => {
-      this.pickerOpen = !this.pickerOpen;
-      this.render(view, this.sessions, this.usage);
-      this.el.querySelector(".af-backlog-picker input")?.focus();
-    });
-    add.classList.add("af-backlog-wait-add");
-    add.setAttribute("aria-expanded", String(this.pickerOpen));
-    chips.append(add);
-    const parts = [chips];
-    if (this.pickerOpen) parts.push(this.picker(view, it));
-    const needed = neededBy(b, it.id);
-    if (needed.length > 0) {
-      parts.push(h(
-        "div",
-        { class: "af-backlog-needed" },
-        h("span", { class: "af-backlog-label" }, "Needed by"),
-        ...needed.map((n) => this.itemLink(n))
-      ));
-    }
-    return section("Waits on", ...parts);
-  }
-  picker(view, it) {
-    const b = view.backlog;
-    const input = h("input", { type: "search", class: "af-backlog-entry", placeholder: "Search by id or title\u2026", value: this.pickerQuery });
-    input.setAttribute("aria-label", "Search items to wait on");
-    const list = h("ul", { class: "af-backlog-picker-list" });
-    const fill = () => {
-      const q = this.pickerQuery.trim().toLowerCase().replace(/^b-/, "");
-      const options = b.items.filter((o) => o.id !== it.id && !this.waitsOf(it).includes(o.id) && (q === "" || String(o.id).startsWith(q) || o.title.toLowerCase().includes(q)));
-      list.replaceChildren(...options.map((o) => {
-        const block = waitsOnBlock(b, it.id, o.id);
-        const opt = h(
-          "button",
-          { type: "button", class: "af-backlog-option", disabled: block !== null },
-          h("span", {}, `${formatID(o.id)} ${o.title}`),
-          ...block ? [h("span", { class: "af-backlog-reason" }, block)] : []
-        );
-        opt.addEventListener("click", () => {
-          this.pickerOpen = false;
-          this.pickerQuery = "";
-          this.setWaits(it, [...this.waitsOf(it), o.id]);
-        });
-        return h("li", {}, opt);
-      }));
-      if (options.length === 0) list.append(h("li", { class: "af-backlog-reason" }, "No matching items"));
-    };
-    input.addEventListener("input", () => {
-      this.pickerQuery = input.value;
-      fill();
-    });
-    input.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        this.pickerOpen = false;
-        this.render(view, this.sessions, this.usage);
-        this.below.querySelector(".af-backlog-wait-add")?.focus();
-      }
-    });
-    fill();
-    return h("div", { class: "af-backlog-picker" }, input, list);
-  }
-  itemLink(o) {
-    const b = h("button", { type: "button", class: "af-backlog-item-link" }, `${formatID(o.id)} ${o.title}`);
-    b.addEventListener("click", () => this.actions.select(o.id));
-    return b;
-  }
-  childrenSection(view, it) {
-    const b = view.backlog;
-    const parent = isParent(b, it.id);
-    if (!parent && (it.status === "running" || (it.runs ?? []).length > 0)) return null;
-    const parts = [];
-    if (parent) {
-      parts.push(h(
-        "ul",
-        { class: "af-backlog-children" },
-        ...childrenOf(b, it.id).map((c) => h("li", {}, this.itemLink(c), stateChip(view, c.id, "")))
-      ));
-      const sw = h("input", { type: "checkbox", checked: it.sequential === true });
-      sw.setAttribute("role", "switch");
-      sw.addEventListener("change", () => this.actions.update(it.id, { sequential: sw.checked }));
-      parts.push(h("label", { class: "af-backlog-switch" }, sw, "Run children in order"));
-    }
-    parts.push(entryField("Add child\u2026", `Add a child to ${formatID(it.id)}`, (title) => this.actions.addChild(it.id, title)));
-    return section("Children", ...parts);
-  }
-  runsSection(it) {
-    const runs = it.runs ?? [];
-    const parts = [];
-    const pr = safeHttpUrl2(it.pr);
-    if (pr) parts.push(h("a", { class: "af-backlog-pr", href: pr, target: "_blank", rel: "noopener noreferrer" }, icon("external-link"), "Pull request"));
-    if (runs.length === 0) parts.push(h("p", { class: "af-backlog-reason" }, "No runs yet"));
-    const list = h("ul", { class: "af-backlog-runs" });
-    for (const run of [...runs].reverse()) {
-      const s = run.session_id ? this.sessions.find((x) => x.id === run.session_id) : void 0;
-      const asked = run.session_id ? this.lookups.get(run.session_id) : void 0;
-      const absent = asked === "pending" ? "Checking\u2026" : asked === "failed" ? "Unavailable" : "Gone";
-      const live = s ? ROW_KIND_LABELS[rowKind(s)] : run.state === "starting" ? "Starting" : run.state === "failed" ? "Failed" : absent;
-      const by = run.started_by === "runner" ? "runner" : "you";
-      const meta = h("div", { class: "af-backlog-reason" }, [`Started by ${by}`, formatTime(run.started_at), live].join(" \xB7 "));
-      const cost = run.session_id ? this.usage?.runs[run.session_id] : void 0;
-      if (cost !== void 0 && this.usage) {
-        const use = runUse(run.session_id, this.usage, Date.now(), s?.account);
-        const words = use === null ? [`${usd(cost)} at API prices`] : [`${pct(use)} of the 5-hour window`, `${usd(cost)} at API prices`];
-        const span = h("span", { class: "af-backlog-run-use" }, words.join(" \xB7 "));
-        span.title = use === null ? "No reading for the 5-hour window" : `${usd(this.usage.run_window[run.session_id] ?? 0)} in this 5-hour window`;
-        meta.append(" \xB7 ", span);
-      }
-      const btns = h("div", { class: "af-backlog-run-actions" });
-      if (s?.id) {
-        const sid = s.id;
-        btns.append(button("Open", () => this.actions.openSession(sid)));
-        const kind = rowKind(s);
-        if (kind === "archived" || kind === "lost" || kind === "dead") btns.append(button("Restore", () => this.actions.restoreSession(sid)));
-        if (!isArchived(s)) btns.append(button("Archive", () => this.actions.archiveSession(sid)));
-      }
-      list.append(h(
-        "li",
-        { class: "af-backlog-run" },
-        h(
-          "div",
-          { class: "af-backlog-run-main" },
-          h("div", { class: "af-backlog-run-title" }, run.title || run.session_id),
-          meta
-        ),
-        btns
-      ));
-    }
-    parts.push(list);
-    return section("Runs", ...parts);
-  }
-  dispose() {
-    this.body.dispose();
-  }
-};
-
-// src/backlog_runner.ts
-var MAX_RUNNING = 8;
-var RUNNER_STATES = {
-  off: "Runner off",
-  idle: "Runner on",
-  running: "Runner on",
-  waiting: "Runner waiting",
-  stopped: "Runner paused"
-};
-function runnerWords(view) {
-  const r = view.runner;
-  return {
-    state: RUNNER_STATES[r.state] ?? "Runner on",
-    reason: webReason(r.reason ?? "").replace(/\.$/, ""),
-    warn: r.state === "stopped" || r.state === "waiting"
-  };
-}
-function unmeterableItem(view, usage) {
-  const sessions = Object.keys(usage?.unmeterable ?? {});
-  for (const it of view.backlog.items) {
-    if ((it.runs ?? []).some((r) => sessions.includes(r.session_id))) return it.id;
-  }
-  const m = /\bB-(\d+)\b/.exec(view.runner.reason ?? "");
-  return m ? Number(m[1]) : null;
-}
-function mainAction(view, usage) {
-  if (view.runner.state !== "stopped" && view.runner.state !== "waiting") return null;
-  switch (view.runner.gate) {
-    case "share":
-      return { kind: "share" };
-    case "no_reading":
-      return { kind: "run" };
-    case "unmeterable": {
-      const id = unmeterableItem(view, usage);
-      return id === null ? null : { kind: "open", id };
-    }
-  }
-  return null;
-}
-var BUDGET_FIELDS = [
-  { key: "share", label: "Backlog share", unit: "% of each plan window", max: 100, step: 1 },
-  { key: "stop_at", label: "Stop at plan %", unit: "% of either window, any use", max: 100, step: 1 },
-  { key: "max_per_run", label: "Cap per run", unit: "% of the 5-hour window", max: 100, step: 1 },
-  { key: "usd_limit", label: "Dollar limit", unit: "$ per window at API prices \xB7 0 is off", max: 1e6, step: 0.01 }
-];
-var RunnerBar = class {
-  constructor(actions2, now = Date.now) {
-    this.actions = actions2;
-    this.now = now;
-    this.toggle = h(
-      "button",
-      { type: "button", class: "af-backlog-toggle" },
-      h("span", { class: "af-backlog-toggle-knob", ariaHidden: "true" }),
-      this.toggleLabel
-    );
-    this.toggle.setAttribute("role", "switch");
-    this.toggle.setAttribute("aria-label", "Runner");
-    this.toggle.addEventListener("click", () => {
-      if (this.view) actions2.setRunner(!this.view.backlog.settings.runner);
-    });
-    this.slots = h("select", { class: "af-backlog-slots" });
-    this.slots.setAttribute("aria-label", "Max running");
-    this.slots.addEventListener("change", () => actions2.setMaxRunning(Number(this.slots.value)));
-    const hover = () => {
-      if (this.usage) this.plan.title = usageHover(this.usage, this.now());
-    };
-    this.plan.addEventListener("pointerenter", hover);
-    this.plan.setAttribute("aria-expanded", "false");
-    this.plan.addEventListener("click", () => {
-      this.planDetail.hidden = !this.planDetail.hidden;
-      this.plan.setAttribute("aria-expanded", String(!this.planDetail.hidden));
-      this.fillDetail();
-    });
-    this.main = h("button", { type: "button", class: "af-primary", hidden: true });
-    this.main.addEventListener("click", () => this.runMain());
-    this.run = h("button", { type: "button", class: "af-ghost" }, "Run next");
-    this.run.hidden = actions2.runNext === void 0;
-    this.run.addEventListener("click", () => actions2.runNext?.());
-    this.onDone = h(
-      "select",
-      { class: "af-backlog-move-select" },
-      h("option", { value: "keep" }, "Keep session"),
-      h("option", { value: "archive" }, "Archive session")
-    );
-    this.onDone.setAttribute("aria-label", "When an item is done");
-    this.onDone.addEventListener("change", () => actions2.setOnDone(this.onDone.value));
-    this.menu = h("details", { class: "af-backlog-settings" }, this.menuSummary(), this.menuPanel());
-    this.el = h(
-      "div",
-      { class: "af-backlog-head" },
-      h("span", { class: "af-backlog-heading" }, "Backlog"),
-      h("div", { class: "af-backlog-runner" }, this.toggle, this.reason, this.slots, this.plan),
-      h("div", { class: "af-backlog-runner-actions" }, this.main, this.run, this.menu),
-      this.planDetail
-    );
-  }
-  el;
-  toggle;
-  toggleLabel = h("span", { class: "af-backlog-runner-state" });
-  reason = h("span", { class: "af-backlog-reason" });
-  slots;
-  plan = h("button", { type: "button", class: "af-backlog-plan" });
-  planDetail = h("div", { class: "af-backlog-plan-detail", hidden: true });
-  slotsKey = "";
-  main;
-  run;
-  menu;
-  inputs = /* @__PURE__ */ new Map();
-  onDone;
-  view = null;
-  budget = null;
-  // Budget values asked for and not yet acknowledged, by field, and the chain that sends them.
-  pendingBudget = /* @__PURE__ */ new Map();
-  budgetRev = 0;
-  budgetQueue = Promise.resolve();
-  usage = null;
-  action = null;
-  menuSummary() {
-    const s = h("summary", { class: "af-ghost af-backlog-more" }, "\u22EF");
-    s.setAttribute("aria-label", "Runner and budget settings");
-    return s;
-  }
-  menuPanel() {
-    const fields2 = BUDGET_FIELDS.map((f) => {
-      const input = h("input", { type: "number", class: "af-backlog-number", min: "0", max: String(f.max), step: String(f.step) });
-      input.setAttribute("aria-label", f.label);
-      input.addEventListener("change", () => {
-        const v = Number(input.value);
-        if (input.value.trim() === "" || !Number.isFinite(v) || v < 0 || v > f.max) {
-          this.fill();
-          return;
-        }
-        const current = this.pendingBudget.get(f.key)?.v ?? this.budget?.[f.key];
-        if (current === v) return;
-        const rev = ++this.budgetRev;
-        this.pendingBudget.set(f.key, { v, rev });
-        this.writeBudget(f.key, v, rev);
-      });
-      this.inputs.set(f.key, input);
-      return h(
-        "label",
-        { class: "af-backlog-setting" },
-        h("span", { class: "af-backlog-label" }, f.label),
-        input,
-        h("span", { class: "af-backlog-reason" }, f.unit)
-      );
-    });
-    return h(
-      "div",
-      { class: "af-backlog-settings-panel" },
-      h("p", { class: "af-backlog-reason" }, "Budget \xB7 all projects"),
-      ...fields2,
-      h("p", { class: "af-backlog-reason" }, "Runner \xB7 this project"),
-      h("label", { class: "af-backlog-setting" }, h("span", { class: "af-backlog-label" }, "When an item is done"), this.onDone)
-    );
-  }
-  /** Writes go out one at a time, in the order they were made, so the last edit of a field is the
-   *  one the daemon ends up with. */
-  writeBudget(key, v, rev) {
-    const done2 = () => {
-      if (this.pendingBudget.get(key)?.rev === rev) this.pendingBudget.delete(key);
-      this.fill();
-    };
-    this.budgetQueue = this.budgetQueue.then(() => this.actions.setBudget({ [key]: v })).then(done2, done2);
-  }
-  runMain() {
-    const a = this.action;
-    if (!a) return;
-    if (a.kind === "run") this.actions.runNext?.();
-    else if (a.kind === "open") this.actions.openItem(a.id);
-    else {
-      this.menu.open = true;
-      this.inputs.get("share")?.focus();
-    }
-  }
-  update(view, budget, usage, busy) {
-    this.view = view;
-    this.budget = budget;
-    this.usage = usage;
-    const words = runnerWords(view);
-    const on = view.backlog.settings.runner;
-    this.toggle.setAttribute("aria-checked", String(on));
-    this.toggle.classList.toggle("af-backlog-toggle-on", on);
-    this.toggleLabel.textContent = words.state;
-    this.toggleLabel.classList.toggle("af-backlog-warn", words.warn);
-    this.reason.textContent = words.reason ? `\xB7 ${words.reason}` : "";
-    this.fillSlots(view);
-    this.fillPlan();
-    this.action = mainAction(view, usage);
-    const a = this.action;
-    this.main.hidden = a === null || a.kind === "run";
-    this.main.textContent = a?.kind === "open" ? `Open ${formatID(a.id)}` : "Change share";
-    this.run.className = a?.kind === "run" ? "af-primary" : "af-ghost";
-    this.run.disabled = busy;
-    this.fill();
-  }
-  /** Rebuilds the options only when their words change: replacing them
-   *  closes a native select the user has open. */
-  fillSlots(view) {
-    const used = view.runner.used;
-    const max = Math.max(1, view.backlog.settings.max_running);
-    const key = `${used}/${max}`;
-    if (key === this.slotsKey) return;
-    this.slotsKey = key;
-    const top = Math.max(MAX_RUNNING, max);
-    const opts = [];
-    for (let n = 1; n <= top; n++) opts.push(h("option", { value: String(n) }, `${used} of ${n} working`));
-    this.slots.replaceChildren(...opts);
-    this.slots.value = String(max);
-  }
-  fillDetail() {
-    if (this.planDetail.hidden || !this.usage) return;
-    this.planDetail.replaceChildren(...usageLines(this.usage, this.now()).map((l) => h("div", {}, l)));
-  }
-  fillPlan() {
-    const u = this.usage;
-    const b = this.budget;
-    this.plan.hidden = !u || !b;
-    if (!u || !b) {
-      this.planDetail.hidden = true;
-      return;
-    }
-    this.plan.title = usageHover(u, this.now());
-    this.fillDetail();
-    if (u.metering) {
-      this.plan.replaceChildren("Reading plan usage\u2026");
-      return;
-    }
-    const k = tighterWindow(u, b, this.now());
-    if (k === null) {
-      this.plan.replaceChildren(b.usd_limit > 0 ? `Backlog limit ${usd(b.usd_limit)} per window` : `Backlog share ${pct(b.share)}`);
-      return;
-    }
-    const w = u[k];
-    const fill = h("span", { class: "af-backlog-meter-fill" });
-    fill.style.width = `${b.share > 0 ? Math.min(100, w.backlog / b.share * 100) : 100}%`;
-    const meter = h("span", { class: "af-backlog-meter", role: "img" }, fill);
-    meter.setAttribute("aria-label", `${pct(w.backlog)} of a ${pct(b.share)} share`);
-    this.plan.replaceChildren(
-      `Backlog ${pct(w.backlog)} of ${WINDOW_LABELS[k].bar} `,
-      meter,
-      ` ${pct(b.share)} \xB7 You ${pct(Math.max(0, w.plan - w.backlog))}`
-    );
-  }
-  fill() {
-    for (const [key, input] of this.inputs) {
-      const shown = this.pendingBudget.get(key)?.v ?? this.budget?.[key];
-      if (document.activeElement !== input && shown !== void 0) input.value = String(shown);
-    }
-    if (this.view && document.activeElement !== this.onDone) this.onDone.value = this.view.backlog.settings.on_done || "keep";
-  }
-};
-
-// src/backlog_pane.ts
-var DRAG_TYPE = "application/x-af-backlog-item";
-var EMPTY_COPY = "No items yet \xB7 Add one below, or ask an agent to make items from a proposal.";
-function stillStarting(it, derived, inFlight, sessions) {
-  if (inFlight) return true;
-  if (derived !== void 0 && derived !== "starting" && derived !== "working") return false;
-  const run = it?.runs?.at(-1);
-  if (!run || run.state === "failed") return false;
-  if (run.state === "starting") return true;
-  return run.session_id !== "" && !sessions.some((s) => s.id === run.session_id);
-}
-var BacklogPane = class {
-  constructor(host) {
-    this.host = host;
-    this.el = h("section", { class: "af-backlog" });
-    this.el.setAttribute("aria-label", "Backlog");
-    this.runner = new RunnerBar(this.runnerActions());
-    this.headSlot.append(this.runner.el);
-    this.newItem = entryField("New item\u2026", "New item title", (title) => this.mutate((t) => addItem(this.root ?? "", { title }, t)));
-    const listWrap = h(
-      "div",
-      { class: "af-backlog-listwrap" },
-      this.filterSlot,
-      this.listSlot,
-      this.emptySlot,
-      h("div", { class: "af-backlog-new" }, icon("plus"), this.newItem)
-    );
-    this.main = h("div", { class: "af-backlog-main" }, listWrap);
-    const endDrag = () => {
-      this.dragId = null;
-    };
-    this.listSlot.addEventListener("dragend", endDrag);
-    this.listSlot.addEventListener("drop", endDrag);
-  }
-  el;
-  data = null;
-  root = null;
-  sessions = [];
-  selected = null;
-  filter = "all";
-  source = null;
-  showDone = false;
-  folded = /* @__PURE__ */ new Set();
-  // A reorder shown before the daemon has it. It stays until data from a refresh
-  // started after the move committed arrives; gen is Infinity until then.
-  pending = null;
-  // Reorder writes go out one at a time: each target is computed from the previous
-  // optimistic order, so they must commit in the order they were made.
-  moves = Promise.resolve();
-  panel = null;
-  dragId = null;
-  focusId = null;
-  cursor = null;
-  focusPanel = false;
-  want = null;
-  requested = /* @__PURE__ */ new Set();
-  rowEls = /* @__PURE__ */ new Map();
-  newItem;
-  // Items started from this tab, by project and id: gen is the refresh that
-  // follows the start's reply, Infinity until it comes.
-  starts = /* @__PURE__ */ new Map();
-  running = false;
-  // Starts asked for and not yet answered by the daemon, so a second click
-  // while the confirm or the request is out does nothing.
-  asking = /* @__PURE__ */ new Set();
-  confirmed = /* @__PURE__ */ new Set();
-  runner;
-  headSlot = h("div", {});
-  filterSlot = h("div", {});
-  listSlot = h("div", {});
-  emptySlot = h("div", {});
-  main;
-  update(data, root2, sessions) {
-    if (data === this.data && root2 === this.root) {
-      if (sessions === this.sessions) return;
-      const before = this.runSig(this.sessions);
-      this.sessions = sessions;
-      if (this.runSig(sessions) === before && this.starts.size === 0) return;
-      this.render();
-      return;
-    }
-    if (root2 !== this.root) {
-      this.closePanel();
-      this.selected = this.want?.root === root2 ? this.want.id : null;
-      this.focusPanel = this.selected !== null;
-      this.want = null;
-      this.source = null;
-      this.cursor = null;
-      this.folded.clear();
-    }
-    if (this.pending && data.generation > this.pending.gen && !data.errors.has(this.pending.root)) this.pending = null;
-    this.data = data;
-    this.root = root2;
-    this.sessions = sessions;
-    this.render();
-  }
-  /** The selected item's runs as the panel shows them, to skip unrelated session events. */
-  runSig(sessions) {
-    const it = this.selected !== null ? this.view()?.backlog.items.find((x) => x.id === this.selected) : void 0;
-    return JSON.stringify((it?.runs ?? []).map((r) => {
-      const s = sessions.find((x) => x.id === r.session_id);
-      return s ? [s.id, rowKind(s)] : null;
-    }));
-  }
-  /** Opens an item's panel. The Sessions view's item chip names the project it
-   *  is switching to, which may not have reached update() yet. */
-  select(id, root2 = this.root) {
-    if (root2 !== this.root) {
-      this.want = root2 ? { root: root2, id } : null;
-      return;
-    }
-    this.selected = id;
-    this.cursor = id;
-    this.focusPanel = true;
-    this.render();
-  }
-  view() {
-    const v = this.root ? this.data?.views.get(this.root) : void 0;
-    if (!v) return v;
-    let out = v;
-    if (this.pending && this.pending.root === this.root) out = { ...out, backlog: overlayMove(out.backlog, this.pending.backlog, this.pending.base) };
-    const starting = [...this.starts.values()].filter((s) => s.root === this.root);
-    if (starting.length > 0) {
-      const states = { ...out.states };
-      for (const s of starting) states[String(s.id)] = { state: "starting" };
-      out = { ...out, states };
-    }
-    return out;
-  }
-  /** Drops the starts that the daemon's data and the session list now show. */
-  pruneStarts() {
-    const gen = this.data?.generation ?? 0;
-    for (const [k, s] of this.starts) {
-      const it = this.data?.views.get(s.root)?.backlog.items.find((x) => x.id === s.id);
-      const derived = this.data?.views.get(s.root)?.states[String(s.id)]?.state;
-      if (!stillStarting(it, derived, gen <= s.gen, this.sessions)) this.starts.delete(k);
-    }
-  }
-  /** Asks once per closed budget gate, by gate and window, before a start
-   *  by hand. */
-  async gateOK(v, verb, id) {
-    const gate = closedGate(this.data?.budget ?? null, this.data?.usage ?? null, v.runner, Date.now());
-    if (gate === null || this.confirmed.has(gate.key)) return true;
-    const ok = await this.host.confirm(
-      "Budget gate closed",
-      `${gate.text} ${verb} ${formatID(id)} anyway? Its use still counts.`,
-      `${verb} anyway`
-    );
-    if (ok) this.confirmed.add(gate.key);
-    return ok;
-  }
-  markStarting(root2, id) {
-    const entry = { root: root2, id, gen: Infinity };
-    this.starts.set(`${root2}
-${id}`, entry);
-    return entry;
-  }
-  settle(root2, entries) {
-    for (const e of entries) e.gen = this.host.started();
-    return this.host.refresh();
-  }
-  start(root2, id) {
-    const v = this.root === root2 ? this.view() : void 0;
-    const key = `${root2}
-${id}`;
-    if (!v || this.asking.has(key)) return;
-    this.asking.add(key);
-    void this.gateOK(v, "Start", id).then((ok) => {
-      const token2 = this.host.token();
-      if (!ok || token2 === null) {
-        this.asking.delete(key);
-        return;
-      }
-      const entry = this.markStarting(root2, id);
-      this.render();
-      startItem(root2, id, token2).then(() => {
-        this.asking.delete(key);
-        return this.settle(root2, [entry]);
-      }, (e) => {
-        this.asking.delete(key);
-        this.starts.delete(key);
-        this.host.notify(errorText(e));
-        this.render();
-        void this.host.refresh();
-      });
-    });
-  }
-  runNext() {
-    const v = this.view();
-    const root2 = this.root;
-    if (!v || !root2 || this.running) return;
-    this.running = true;
-    this.render();
-    const top = topQueued(v);
-    void (top ? this.gateOK(v, "Start", top.id) : Promise.resolve(true)).then((ok) => {
-      const token2 = this.host.token();
-      if (!ok || token2 === null) {
-        this.running = false;
-        this.render();
-        return;
-      }
-      runNext(root2, token2).then((r) => {
-        this.running = false;
-        if (r.started.length === 0 && r.reason) {
-          const why = webReason(r.reason);
-          this.host.notify(why.charAt(0).toUpperCase() + why.slice(1));
-        }
-        return this.settle(root2, r.started.map((id) => this.markStarting(root2, id)));
-      }, (e) => {
-        this.running = false;
-        this.host.notify(errorText(e));
-        void this.host.refresh();
-      }).finally(() => this.render());
-    });
-  }
-  async answer(root2, id, questionId, text) {
-    const v = this.root === root2 ? this.view() : this.data?.views.get(root2);
-    if (v && !await this.gateOK(v, "Answer", id)) return false;
-    const token2 = this.host.token();
-    if (token2 === null) return false;
-    try {
-      await answerQuestion(root2, id, questionId, text, token2);
-      void this.host.refresh();
-      return true;
-    } catch (e) {
-      this.host.notify(errorText(e));
-      void this.host.refresh();
-      return false;
-    }
-  }
-  runnerActions() {
-    return {
-      setRunner: (on) => this.mutate((t) => setSettings(this.root ?? "", { runner: on }, t)),
-      setMaxRunning: (n) => this.mutate((t) => setSettings(this.root ?? "", { max_running: n }, t)),
-      setOnDone: (onDone) => this.mutate((t) => setSettings(this.root ?? "", { on_done: onDone }, t)),
-      setBudget: (u) => this.write(this.root ?? "", (t) => setBudget(u, t).then((r) => this.host.applyBudget?.(r))),
-      runNext: backlogRoutes.runBacklog ? () => this.runNext() : void 0,
-      openItem: (id) => this.select(id)
-    };
-  }
-  mutate(run) {
-    if (this.root) this.write(this.root, run);
-  }
-  /** `root` is the project the write modifies, bound by the caller: a save the serial queue starts
-   *  later must be acknowledged by a read of that project, not of whichever one is selected by then.
-   *  Settles "confirmed" once the write and a refresh that read the project have landed, "refused" when
-   *  the write failed, and "unconfirmed" when the daemon took it but the read after it failed (the
-   *  edit may be saved; the caller keeps what it shows until a snapshot says so). */
-  write(root2, run) {
-    const token2 = this.host.token();
-    if (token2 === null) return Promise.resolve("refused");
-    return run(token2).then(() => this.host.refresh(root2).then((read) => read ? "confirmed" : "unconfirmed"), (e) => {
-      this.host.notify(errorText(e));
-      return this.host.refresh(root2).then(() => "refused");
-    });
-  }
-  move(id, to) {
-    const v = this.view();
-    const root2 = this.root;
-    if (!v || !root2) return;
-    const next = applyMove(v.backlog, id, to);
-    const pending = next ? { root: root2, backlog: next, base: v.backlog, gen: Infinity } : null;
-    if (pending) {
-      this.pending = pending;
-      this.focusId = id;
-      this.render();
-    }
-    const token2 = this.host.token();
-    if (token2 === null) return;
-    this.moves = this.moves.then(() => moveItem(root2, id, to, token2).then(() => {
-      if (pending) pending.gen = this.host.started();
-      return this.host.refresh();
-    }, (e) => {
-      if (pending && this.pending === pending) {
-        this.pending = null;
-        this.focusId = id;
-        this.render();
-      }
-      this.host.notify(errorText(e));
-      return this.host.refresh();
-    }).catch(() => {
-    }));
-  }
-  render() {
-    this.pruneStarts();
-    const v = this.view();
-    const error = this.root ? this.data?.errors.get(this.root) : void 0;
-    if (this.root === null || !v) {
-      this.closePanel();
-      this.el.classList.remove("af-backlog-has-panel");
-      if (this.root === null) {
-        this.el.replaceChildren(recoveryScreen({ condition: "No project registered", action: "Add project", run: () => this.host.addProject?.() }));
-      } else if (error) {
-        this.el.replaceChildren(recoveryScreen({
-          condition: "Backlog unavailable",
-          detail: error,
-          failed: true,
-          action: "Retry",
-          run: () => void this.host.refresh()
-        }));
-      } else {
-        this.el.replaceChildren(h("p", { class: "af-backlog-empty" }, "Loading backlog\u2026"));
-        if (!this.requested.has(this.root)) {
-          this.requested.add(this.root);
-          void this.host.refresh();
-        }
-      }
-      return;
-    }
-    this.requested.delete(this.root);
-    if (this.el.firstChild !== this.headSlot) this.el.replaceChildren(this.headSlot, this.main);
-    if (this.selected !== null && !itemByID(v.backlog, this.selected)) this.selected = null;
-    const focusedRow = document.activeElement?.closest(".af-backlog-row");
-    if (focusedRow && this.focusId === null && this.listSlot.contains(focusedRow)) this.focusId = Number(focusedRow.dataset.itemId);
-    const rows = listRows(v, { filter: this.filter, showDone: this.showDone, folded: this.folded, source: this.source });
-    const shown = (id) => id !== null && rows.some((r) => r.item.id === id);
-    this.cursor = [this.focusId, this.cursor, this.selected].find(shown) ?? rows[0]?.item.id ?? null;
-    const list = h("ul", { class: "af-backlog-list", role: "tree" });
-    list.setAttribute("aria-label", "Items");
-    this.rowEls = /* @__PURE__ */ new Map();
-    for (const row of rows) list.append(this.row(v, row));
-    this.runner.update(v, this.data?.budget ?? null, this.data?.usage ?? null, this.running);
-    this.filterSlot.replaceChildren(this.filters(v));
-    this.listSlot.replaceChildren(list);
-    this.emptySlot.replaceChildren();
-    if (v.backlog.items.length === 0) this.emptySlot.append(h("p", { class: "af-backlog-empty" }, EMPTY_COPY));
-    else if (rows.length === 0) this.emptySlot.append(h("p", { class: "af-backlog-empty" }, "No items match this filter"));
-    if (this.selected !== null) {
-      if (this.panel?.id !== this.selected) {
-        this.closePanel();
-        this.panel = new ItemPanel(this.root, this.selected, this.panelActions(this.root));
-        this.main.append(this.panel.el);
-      }
-      this.panel.render(v, this.sessions, this.data?.usage ?? null);
-    } else {
-      this.closePanel();
-    }
-    this.el.classList.toggle("af-backlog-has-panel", this.selected !== null);
-    if (this.focusPanel && this.panel) this.panel.focus();
-    else if (this.focusId !== null) {
-      (this.rowEls.get(this.focusId) ?? (this.cursor !== null ? this.rowEls.get(this.cursor) : void 0))?.focus({ preventScroll: true });
-    }
-    this.focusPanel = false;
-    this.focusId = null;
-  }
-  closePanel() {
-    this.panel?.dispose();
-    this.panel?.el.remove();
-    this.panel = null;
-  }
-  filters(v) {
-    const row = h("div", { class: "af-backlog-filters", role: "group" });
-    row.setAttribute("aria-label", "Filter items");
-    const chip = (label, on, click) => {
-      const b = h("button", { type: "button", class: `af-backlog-filter${on ? " af-backlog-filter-on" : ""}` }, label);
-      b.setAttribute("aria-pressed", String(on));
-      b.addEventListener("click", () => {
-        click();
-        this.render();
-      });
-      return b;
-    };
-    for (const f of FILTERS) row.append(chip(f.label, this.filter === f.filter, () => {
-      this.filter = f.filter;
-    }));
-    for (const s of sources(v.backlog)) {
-      row.append(chip(`From ${s}`, this.source === s, () => {
-        this.source = this.source === s ? null : s;
-      }));
-    }
-    row.append(chip("Show done", this.showDone, () => {
-      this.showDone = !this.showDone;
-    }));
-    return row;
-  }
-  row(v, row) {
-    const it = row.item;
-    const li = h("li", {
-      class: `af-backlog-row${it.id === this.selected ? " af-backlog-row-selected" : ""}`,
-      tabIndex: it.id === this.cursor ? 0 : -1,
-      draggable: true
-    });
-    this.rowEls.set(it.id, li);
-    li.dataset.itemId = String(it.id);
-    li.style.paddingLeft = `calc(var(--af-space-2) + var(--af-space-4) * ${row.depth})`;
-    li.setAttribute("role", "treeitem");
-    li.setAttribute("aria-level", String(row.depth + 1));
-    li.setAttribute("aria-selected", String(it.id === this.selected));
-    if (row.parent) li.setAttribute("aria-expanded", String(!row.folded));
-    const handle = h("span", { class: "af-backlog-handle", ariaHidden: "true", title: "Drag to reorder" }, "\u283F");
-    const fold = h("button", { type: "button", class: "af-backlog-fold", hidden: !row.parent, tabIndex: -1 }, row.folded ? "\u25B8" : "\u25BE");
-    fold.setAttribute("aria-label", row.folded ? `Expand ${formatID(it.id)}` : `Collapse ${formatID(it.id)}`);
-    fold.addEventListener("click", (e) => {
-      e.stopPropagation();
-      this.toggleFold(it.id, !this.folded.has(it.id));
-    });
-    li.append(
-      handle,
-      fold,
-      h("span", { class: "af-backlog-id" }, formatID(it.id)),
-      h("span", { class: "af-backlog-row-title" }, it.title),
-      stateChip(v, it.id, row.reason)
-    );
-    li.addEventListener("click", () => this.select(it.id));
-    li.addEventListener("focus", () => this.setCursor(it.id));
-    li.addEventListener("keydown", (e) => this.rowKey(e, v, row, li));
-    this.wireDrag(li, v.backlog, it.id);
-    return li;
-  }
-  setCursor(id) {
-    this.cursor = id;
-    for (const [rid, el2] of this.rowEls) el2.tabIndex = rid === id ? 0 : -1;
-  }
-  toggleFold(id, fold) {
-    if (fold) this.folded.add(id);
-    else this.folded.delete(id);
-    this.focusId = id;
-    this.render();
-  }
-  rowKey(e, v, row, li) {
-    if (e.target !== li) return;
-    const id = row.item.id;
-    const dirs = { ArrowUp: "up", ArrowDown: "down", ArrowRight: "in", ArrowLeft: "out" };
-    if (e.altKey && dirs[e.key]) {
-      e.preventDefault();
-      const to = keyboardMove(v.backlog, id, dirs[e.key]);
-      if (to) this.move(id, to);
-      return;
-    }
-    if (e.altKey || e.ctrlKey || e.metaKey) return;
-    const els = [...this.rowEls.values()];
-    const at = els.indexOf(li);
-    let next;
-    switch (e.key) {
-      case "Enter":
-      case " ":
-        e.preventDefault();
-        this.select(id);
-        return;
-      case "ArrowDown":
-        next = els[at + 1];
-        break;
-      case "ArrowUp":
-        next = els[at - 1];
-        break;
-      case "Home":
-        next = els[0];
-        break;
-      case "End":
-        next = els[els.length - 1];
-        break;
-      case "ArrowRight":
-        if (row.parent && row.folded) {
-          e.preventDefault();
-          this.toggleFold(id, false);
-          return;
-        }
-        if (row.parent && els[at + 1] && Number(els[at + 1].getAttribute("aria-level")) > row.depth + 1) next = els[at + 1];
-        break;
-      case "ArrowLeft":
-        if (row.parent && !row.folded) {
-          e.preventDefault();
-          this.toggleFold(id, true);
-          return;
-        }
-        next = row.item.parent ? this.rowEls.get(row.item.parent) : void 0;
-        break;
-      default:
-        return;
-    }
-    e.preventDefault();
-    next?.focus();
-  }
-  wireDrag(li, b, id) {
-    const zoneAt = (e) => {
-      const r = li.getBoundingClientRect();
-      const y = (e.clientY - r.top) / Math.max(1, r.height);
-      const target = itemByID(b, id);
-      const nestable = target && target.status !== "running" && (target.runs ?? []).length === 0;
-      if (nestable && y > 0.3 && y < 0.7) return "into";
-      return y < 0.5 ? "before" : "after";
-    };
-    const clear = () => li.classList.remove("af-backlog-drop-before", "af-backlog-drop-after", "af-backlog-drop-into");
-    const ours = (e) => this.dragId !== null && (e.dataTransfer?.types ?? []).includes(DRAG_TYPE);
-    li.addEventListener("dragstart", (e) => {
-      this.dragId = id;
-      e.dataTransfer?.setData(DRAG_TYPE, String(id));
-      e.dataTransfer?.setData("text/plain", formatID(id));
-      if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
-    });
-    li.addEventListener("dragend", () => {
-      this.dragId = null;
-    });
-    li.addEventListener("dragover", (e) => {
-      if (!ours(e) || dropMove(b, this.dragId ?? 0, id, zoneAt(e)) === null) return;
-      e.preventDefault();
-      clear();
-      li.classList.add(`af-backlog-drop-${zoneAt(e)}`);
-    });
-    li.addEventListener("dragleave", (e) => {
-      if (!li.contains(e.relatedTarget)) clear();
-    });
-    li.addEventListener("drop", (e) => {
-      clear();
-      const drag = ours(e) ? this.dragId : null;
-      this.dragId = null;
-      if (drag === null) return;
-      e.preventDefault();
-      const to = dropMove(b, drag, id, zoneAt(e));
-      if (to) this.move(drag, to);
-    });
-  }
-  /** Actions bound to one project, so a panel never writes to another. */
-  panelActions(root2) {
-    const here = () => this.root === root2;
-    return {
-      update: (id, u) => this.write(root2, (t) => updateItem(root2, id, u, t)),
-      status: (id, s) => this.write(root2, (t) => setItemStatus(root2, id, s, t)),
-      remove: (id) => {
-        if (here()) this.selected = null;
-        this.write(root2, (t) => deleteItem(root2, id, t));
-      },
-      move: (id, to) => {
-        if (here()) this.move(id, to);
-      },
-      // A note is appended once the daemon accepts it, whether or not the read after it landed.
-      note: (id, text) => this.write(root2, (t) => addNote(root2, id, text, t)).then((o) => o !== "refused"),
-      start: (id) => this.start(root2, id),
-      answer: (id, questionId, text) => this.answer(root2, id, questionId, text),
-      addChild: (parent, title) => this.write(root2, (t) => addItem(root2, { title, parent }, t)),
-      select: (id) => this.select(id, root2),
-      close: () => {
-        if (!here()) return;
-        const id = this.selected;
-        this.selected = null;
-        this.focusId = id;
-        this.render();
-      },
-      openSession: (id) => this.host.openSession(id),
-      archiveSession: (id) => this.host.archiveSession(id),
-      restoreSession: (id) => this.host.restoreSession(id),
-      loadSessions: (ids) => this.host.loadSessions(ids)
-    };
-  }
-};
-
 // src/ui.ts
 var SKIPPED_REPO_REASON = {
   corrupted: "corrupted-instances-json",
@@ -20356,7 +19485,7 @@ function skippedRepoRepairHint(reason) {
     case SKIPPED_REPO_REASON.newerSchema:
       return "Upgrade af to a version that understands the newer state file, then restart the daemon; do not edit or delete these files, they hold sessions this binary cannot read.";
     case SKIPPED_REPO_REASON.rowsFailed:
-      return "Restore or delete the sessions the daemon could not load (their worktree or tmux is gone), then the daemon re-reads the complete list on the next poll; e.g. `af sessions restore <title>` or `af sessions delete <title>`; the instances.json itself is not the problem.";
+      return "Restore or delete the sessions the daemon could not load (their worktree or tmux is gone), then the daemon re-reads the complete list on the next poll; e.g. `af sessions restore <title>` or `af sessions kill <title>`; the instances.json itself is not the problem.";
     default:
       return "Stop the af daemon, copy the corrupt file(s) aside, fix the JSON or restore it from a backup, then start the daemon; af keeps no backup of these files.";
   }
@@ -20368,9 +19497,22 @@ function isOpenableSession(s) {
   if (isActionableSession(s)) {
     return true;
   }
-  return s.is_root === true && typeof s.id === "string" && s.id !== "" && !hasInFlightOp(s) && s.user_killed !== true && s.startup_state_unknown !== true && s.pending_account_swap === void 0 && !s.unreachable;
+  if (typeof s.id !== "string" || s.id === "" || s.user_killed === true || s.startup_state_unknown === true || s.pending_account_swap !== void 0 || s.unreachable) {
+    return false;
+  }
+  if (isRestoringLiveSession(s)) {
+    return true;
+  }
+  return s.is_root === true && !hasInFlightOp(s);
 }
 function retryActionForSession(s) {
+  if (isPendingAgentHandoffDeliveryUnconfirmed(s) && s.startup_state_unknown === true && hasLimitWallLiveness(s)) {
+    return {
+      kind: "handoff",
+      label: "Queue for limit resume",
+      title: "Queue the pending mission \u2014 it sends when the agent resumes"
+    };
+  }
   if (isPendingManualHandoffDeliveryUnconfirmed(s) || isPendingAgentHandoffDeliveryUnconfirmed(s)) {
     return {
       kind: "handoff",
@@ -20383,15 +19525,15 @@ function retryActionForSession(s) {
   }
   return null;
 }
-function patchRetryButton(button2, action) {
-  button2.hidden = action === null;
+function patchRetryButton(button, action) {
+  button.hidden = action === null;
   if (action) {
-    button2.textContent = action.label;
-    button2.title = action.title;
+    button.textContent = action.label;
+    button.title = action.title;
   }
 }
 function markDeliveredActionForSession(s) {
-  if (isPendingAgentHandoffDeliveryConfirmable(s) || isPendingManualSwapDeliveryConfirmable(s)) {
+  if (isPendingAgentHandoffDeliveryConfirmable(s) || isPendingSwapDeliveryConfirmable(s)) {
     return {
       kind: "handoff",
       label: "Mark delivered",
@@ -20535,7 +19677,7 @@ function loginView(state, actions2) {
     disabled: state.connecting
   });
   input.setAttribute("aria-label", "Daemon bearer token");
-  const button2 = h(
+  const button = h(
     "button",
     { type: "submit", class: "af-primary", disabled: state.connecting },
     state.connecting ? "Connecting\u2026" : "Connect"
@@ -20545,7 +19687,7 @@ function loginView(state, actions2) {
     { class: "af-login-form" },
     h("label", { class: "af-field-label", htmlFor: "af-token" }, "Daemon token"),
     input,
-    button2
+    button
   );
   form.addEventListener("submit", (e) => {
     e.preventDefault();
@@ -20585,12 +19727,12 @@ function noAuthLoginView(state, actions2) {
   if (state.loginCondition === "expired") {
     return expiredTokenlessView(state, actions2);
   }
-  const button2 = h(
+  const button = h(
     "button",
     { type: "submit", class: "af-primary", disabled: state.connecting },
     state.connecting ? "Connecting\u2026" : "Connect"
   );
-  const form = h("form", { class: "af-login-form" }, button2);
+  const form = h("form", { class: "af-login-form" }, button);
   form.addEventListener("submit", (e) => {
     e.preventDefault();
     actions2.connect("");
@@ -20618,7 +19760,7 @@ function expiredTokenlessView(state, actions2) {
     disabled: state.connecting
   });
   input.setAttribute("aria-label", "Daemon bearer token");
-  const button2 = h(
+  const button = h(
     "button",
     { type: "submit", class: "af-primary", disabled: state.connecting },
     state.connecting ? "Connecting\u2026" : "Connect"
@@ -20628,7 +19770,7 @@ function expiredTokenlessView(state, actions2) {
     { class: "af-login-form" },
     h("label", { class: "af-field-label", htmlFor: "af-token" }, "Daemon token"),
     input,
-    button2
+    button
   );
   form.addEventListener("submit", (e) => {
     e.preventDefault();
@@ -20662,7 +19804,6 @@ var AppShell = class {
     const { el: viewNav, tabs } = viewNavigation((view) => this.switchView(view));
     this.viewTabs = tabs;
     this.viewNav = viewNav;
-    tabs.get("backlog")?.append(this.backlogBadge);
     this.projectSwitchName = h("span", { class: "af-project-switch-name" }, "\u2014");
     const switchGlyph = icon("folder-git", "af-project-glyph");
     const switchCaret = icon("chevron-down", "af-project-caret");
@@ -20806,23 +19947,6 @@ var AppShell = class {
       trigger: (task) => this.actions.triggerTask(task),
       remove: (task) => this.actions.removeTask(task)
     });
-    this.backlogPane = new BacklogPane(this.actions.backlog ?? {
-      token: () => null,
-      refresh: async () => true,
-      started: () => 0,
-      notify: () => {
-      },
-      confirm: async () => false,
-      openSession: () => {
-      },
-      archiveSession: () => {
-      },
-      restoreSession: () => {
-      },
-      loadSessions: async () => {
-      }
-    });
-    this.backlogPane.el.hidden = true;
     this.configPane = new ConfigPane({
       save: (key, value) => this.actions.setConfigValue(key, value),
       openAssistant: () => this.actions.openConfigAssistant(),
@@ -20831,10 +19955,15 @@ var AppShell = class {
         register: (agent, name) => this.actions.registerAccount(agent, name),
         login: (agent, name) => this.actions.openAccountLogin(agent, name)
       },
+      hosts: {
+        check: (name) => this.actions.hostCheck(name),
+        add: (draft) => this.actions.hostAdd(draft),
+        remove: (name, clearDefault) => this.actions.hostRemove(name, clearDefault)
+      },
       setTheme: (choice) => this.actions.setTheme(choice),
       disconnect: () => this.actions.disconnect()
     });
-    const viewport = h("div", { class: "af-viewport" }, this.sessionsBody, this.backlogPane.el, this.tasksPane.el, this.configPane.el);
+    const viewport = h("div", { class: "af-viewport" }, this.sessionsBody, this.tasksPane.el, this.configPane.el);
     this.toast = h("div", { class: "af-toast" });
     this.toast.setAttribute("role", "alert");
     this.el = h("main", { class: "af-app" }, header, viewport, this.toast, this.modalHost);
@@ -20892,17 +20021,6 @@ var AppShell = class {
   appControls;
   sessionsBody;
   tasksPane;
-  backlogPane;
-  backlogBadge = h("span", { class: "af-viewtab-badge", hidden: true });
-  sessionItemMap = /* @__PURE__ */ new Map();
-  sessionItemSig = "[]";
-  chipsChanged = false;
-  lastBacklog;
-  /** Needs-you counts by project root. The Backlog tab badge shows the selected
-   *  project's; the project switcher shows each other project's. */
-  needsYou = /* @__PURE__ */ new Map();
-  needsYouSig = "";
-  needsYouChanged = false;
   configPane;
   lastView = null;
   lastTasks = null;
@@ -20975,10 +20093,16 @@ var AppShell = class {
   // change, so patchMainHead toggles it rather than deciding once at build time.
   handoffBtn = null;
   handoffVisible = false;
+  proposalBtn = null;
+  proposalVisible = false;
   // The tab bar for the selected session, (re)created per selection and patched in
   // place when the tab list or active tab changes (#1592 Phase 5 PR7). null when
   // nothing is selected (the empty state has no tabs).
   tabBar = null;
+  // Watches the strip's box so the overflow cue (#6408) resyncs on a resize that
+  // changes clientWidth without touching scrollLeft — a viewport change, a pane
+  // split, or the phone composition reparenting the bar into the controls panel.
+  tabOverflowRO = null;
   // The tab identities (kind:name) drawn in the bar at its last render, stamped into a
   // dragged tab's payload by the delegated dragstart so a drop can detect a mid-drag
   // tab-set change and cancel (see split.ts). Kept live by renderTabBar.
@@ -21140,7 +20264,6 @@ var AppShell = class {
       this.lastView = state.view;
       this.sessionsBody.hidden = state.view !== "sessions";
       this.tasksPane.el.hidden = state.view !== "tasks";
-      this.backlogPane.el.hidden = state.view !== "backlog";
       this.configPane.el.hidden = state.view !== "config";
       for (const [v, tab] of this.viewTabs) {
         tab.classList.toggle("af-viewtab-active", v === state.view);
@@ -21155,26 +20278,7 @@ var AppShell = class {
       this.lastTasksProject = state.selectedProject;
       this.tasksPane.update(state.tasks, state.selectedProject, state.tasksError);
     }
-    if (state.backlog && state.backlog !== this.lastBacklog) {
-      this.lastBacklog = state.backlog;
-      const items = sessionItems(state.backlog.views);
-      const sig = sessionItemsSig(items);
-      if (sig !== this.sessionItemSig) {
-        this.sessionItemSig = sig;
-        this.sessionItemMap = items;
-        this.chipsChanged = true;
-      }
-      const needs = needsYouByRoot(state.backlog.views);
-      const needsSig = JSON.stringify([...needs]);
-      if (needsSig !== this.needsYouSig) {
-        this.needsYouSig = needsSig;
-        this.needsYou = needs;
-        this.needsYouChanged = true;
-      }
-    }
-    setNeedsYouBadge(this.backlogBadge, state.selectedProject ? this.needsYou.get(state.selectedProject) ?? 0 : 0);
-    if (state.backlog) this.backlogPane.update(state.backlog, state.selectedProject, state.sessions);
-    this.configPane.update(state.config, state.configPath, state.configStatus, state.accounts, state.quota, state.themeChoice);
+    this.configPane.update(state.config, state.configPath, state.configStatus, state.accounts, state.quota, state.themeChoice, state.hosts, state.configScope);
     const sessionsChanged = this.lastSessions !== state.sessions;
     const selectionChanged = this.lastSelectedId !== state.selectedId;
     const projectChanged = this.lastSelectedProject !== state.selectedProject;
@@ -21182,8 +20286,7 @@ var AppShell = class {
     if (selectionChanged && state.selectedId) {
       this.setNav(false);
     }
-    if (this.lastProjectSessions !== state.sessions || this.lastProjectTasks !== state.tasks || this.lastRegisteredProjects !== state.registeredProjects || this.needsYouChanged || projectChanged) {
-      this.needsYouChanged = false;
+    if (this.lastProjectSessions !== state.sessions || this.lastProjectTasks !== state.tasks || this.lastRegisteredProjects !== state.registeredProjects || projectChanged) {
       this.lastProjectSessions = state.sessions;
       this.lastProjectTasks = state.tasks;
       this.lastRegisteredProjects = state.registeredProjects;
@@ -21194,9 +20297,7 @@ var AppShell = class {
     this.lastSelectedId = state.selectedId;
     const filterChanged = this.lastStatusFilter !== state.statusFilter;
     this.lastStatusFilter = state.statusFilter;
-    const chipsChanged = this.chipsChanged;
-    this.chipsChanged = false;
-    if (sessionsChanged || selectionChanged || projectChanged || filterChanged || restoresChanged || registryChanged || archiveChanged || chipsChanged) {
+    if (sessionsChanged || selectionChanged || projectChanged || filterChanged || restoresChanged || registryChanged || archiveChanged) {
       if (!this.railPainted && prioritizeTerminal) {
         this.pendingInitialRail = state;
         if (this.initialRailFrame === null) {
@@ -21291,19 +20392,13 @@ var AppShell = class {
       this.renderFilterMenu(state, scoped);
     }
     const activeBefore = document.activeElement;
+    const activeRowBefore = activeBefore && this.railList.contains(activeBefore) ? activeBefore.closest(".af-row") : null;
     let restoreChangedFocus;
     const reopened = [];
     const rows = this.railRows.reconcile(
       state.selectedProject ? visible : [],
       sessionKey,
-      (s) => JSON.stringify([
-        s,
-        s.id === state.selectedId,
-        this.pendingRestores?.has(s.id ?? "") === true,
-        this.sessionItemMap.get(s.id ?? "")?.id ?? 0,
-        this.sessionItemMap.get(s.id ?? "")?.title ?? "",
-        this.sessionItemMap.get(s.id ?? "")?.root ?? ""
-      ]),
+      (s) => JSON.stringify([s, s.id === state.selectedId, this.pendingRestores?.has(s.id ?? "") === true]),
       (s, previous) => {
         const key = sessionKey(s);
         const oldMenu = this.railMenus.get(key);
@@ -21317,8 +20412,7 @@ var AppShell = class {
           s.id === state.selectedId,
           (id) => this.runRailExit(() => this.actions.open(id)),
           (target) => this.rowActions(target, s.id === state.selectedId),
-          previous,
-          this.itemChip(s.id ?? "")
+          previous
         );
         const menu = wasOpen ? this.railMenus.get(key) : void 0;
         if (menu) {
@@ -21371,6 +20465,36 @@ var AppShell = class {
     if (!restoreChangedFocus && activeBefore && this.railList.contains(activeBefore) && document.activeElement !== activeBefore) {
       activeBefore.focus({ preventScroll: true });
     }
+    const railRows = this.railList.querySelectorAll(".af-row");
+    let hasStop = false;
+    for (const railRow of railRows) {
+      const isSelected = railRow.classList.contains("af-row-selected");
+      if (isSelected) {
+        if (railRow.getAttribute("tabindex") !== "0") railRow.setAttribute("tabindex", "0");
+      } else if (railRow.hasAttribute("tabindex")) {
+        railRow.removeAttribute("tabindex");
+      }
+      hasStop ||= isSelected;
+      const reachable = isSelected || railRow.getAttribute("aria-disabled") === "true";
+      for (const ctrl of railRow.querySelectorAll(".af-row-actions .af-term-more")) {
+        const wanted = reachable ? 0 : -1;
+        if (ctrl.tabIndex !== wanted) ctrl.tabIndex = wanted;
+      }
+    }
+    if (!hasStop) {
+      const fallback = [...railRows].find((railRow) => !railRow.classList.contains("af-row-creating"));
+      if (fallback && fallback.getAttribute("tabindex") !== "0") {
+        fallback.setAttribute("tabindex", "0");
+      }
+    }
+    if (activeRowBefore) {
+      const after = document.activeElement;
+      const afterRow = after && this.railList.contains(after) ? after.closest(".af-row") : null;
+      const deadSpot = !afterRow || after === afterRow && !afterRow.classList.contains("af-row-selected");
+      if (deadSpot) {
+        (this.railList.querySelector(".af-row-selected") ?? this.railList.querySelector('.af-row[tabindex="0"]'))?.focus();
+      }
+    }
     const selectedMenu = state.selectedId ? this.railMenus.get(`id ${state.selectedId}`) : void 0;
     this.lifecycleBtn = selectedMenu?.panel.querySelector(".af-rail-lifecycle") ?? null;
     this.lifecycleAction = selectedSession(state)?.lifecycle_action ?? null;
@@ -21397,6 +20521,7 @@ var AppShell = class {
     const menu = actionsDisclosure(`Actions for ${session.title}`);
     menu.el.dataset.sessionId = session.id;
     this.railMenus.set(sessionKey(session), menu);
+    menu.trigger.tabIndex = selected || !isOpenableSession(session) ? 0 : -1;
     menu.trigger.replaceChildren("\u2026");
     menu.trigger.addEventListener("click", () => {
       if (!menu.panel.hidden) placeMenu(menu.trigger, menu.panel);
@@ -21607,13 +20732,14 @@ var AppShell = class {
       children.push(this.filterItem(kind, state.statusFilter[kind], counts[kind]));
     }
     const reset = h("button", { type: "button", class: "af-ghost af-filter-reset" }, "Reset to default");
+    reset.dataset.kind = "reset";
     reset.disabled = !narrowed;
     reset.addEventListener("click", (e) => {
       e.stopPropagation();
       this.actions.resetStatusFilter();
     });
     children.push(h("div", { class: "af-filter-menu-foot" }, reset));
-    this.filterMenu.replaceChildren(...children);
+    replaceFilterMenuChildren(this.filterMenu, children, this.filterBtn);
   }
   /** One state's checkbox in the filter menu: a check when shown, the state's label
    *  (the row's own words — status.ts OPERATOR_KIND_LABELS), and how many sessions in this
@@ -21652,7 +20778,7 @@ var AppShell = class {
     }
     for (const p of summaries) {
       const record = state.registeredProjects.find((r) => r.root === p.root);
-      children.push(this.projectItem(p, p.root === current, record, p.root === current ? 0 : this.needsYou.get(p.root) ?? 0));
+      children.push(this.projectItem(p, p.root === current, record));
     }
     const footChildren = [];
     const add = h("button", { type: "button", class: "af-ghost af-project-add" }, "+ Add project");
@@ -21723,7 +20849,7 @@ var AppShell = class {
    *  registration behind the row, when there is one — a registration whose
    *  recorded root is gone (path_exists=false) is marked missing, the state the
    *  footer Rebind action repairs. */
-  projectItem(p, current, record, needsYou) {
+  projectItem(p, current, record) {
     const cls = `af-project-item${current ? " af-project-item-current" : ""}`;
     const check = h("span", { class: "af-project-check" }, ...current ? [icon("check")] : []);
     check.setAttribute("aria-hidden", "true");
@@ -21735,16 +20861,10 @@ var AppShell = class {
       dot.setAttribute("aria-hidden", "true");
       name.prepend(dot, " ");
     }
-    let title = name;
-    if (needsYou > 0) {
-      const badge = h("span", { class: "af-viewtab-badge af-project-item-badge" });
-      setNeedsYouBadge(badge, needsYou);
-      title = h("span", { class: "af-project-item-title" }, name, badge);
-    }
     const label = h(
       "span",
       { class: "af-project-item-label" },
-      title,
+      name,
       h("span", { class: "af-project-item-path" }, p.path)
     );
     const meta = h(
@@ -21800,24 +20920,6 @@ var AppShell = class {
   dismissCarriedActions() {
     if (this.el.classList.contains("af-session-first")) this.appControls.dismiss();
     else this.terminalChrome?.menu.dismiss();
-  }
-  /** The B-12 chip of an item session; a click opens the item in the Backlog view. */
-  itemChip(sessionId) {
-    const item = this.sessionItemMap.get(sessionId);
-    if (!item) return void 0;
-    const chip = h(
-      "button",
-      { type: "button", class: "af-backlog-session-chip", title: `Open ${formatID(item.id)} ${item.title}` },
-      formatID(item.id)
-    );
-    chip.setAttribute("aria-label", `Open item ${formatID(item.id)}`);
-    chip.addEventListener("click", (e) => {
-      e.stopPropagation();
-      this.actions.switchProject(item.root);
-      this.backlogPane.select(item.id, item.root);
-      this.switchView("backlog");
-    });
-    return chip;
   }
   /** One user-owned view transition for both appbar tabs and document shortcuts. */
   switchView(view) {
@@ -21902,6 +21004,8 @@ var AppShell = class {
       this.deliverBtn = null;
       this.deliverVisible = false;
       this.tabBar = null;
+      this.tabOverflowRO?.disconnect();
+      this.tabOverflowRO = null;
       this.main.className = "af-main af-main-empty";
       delete this.main.dataset.afTheme;
       delete this.main.dataset.termStatus;
@@ -21933,6 +21037,7 @@ var AppShell = class {
       placement: { detail: placementDetail(selected), remote: selected.placement?.kind === "remote" },
       copyLink: () => this.actions.copyLink(),
       handoff: () => this.actions.handoff(),
+      proposal: () => this.actions.proposal(),
       newTab: (kind) => {
         if (this.appControls.trigger.getAttribute("aria-expanded") === "true") this.appControls.dismiss();
         this.actions.newTab(kind);
@@ -21956,6 +21061,9 @@ var AppShell = class {
     this.handoffBtn = chrome.handoff;
     this.handoffVisible = canHandoff(selected);
     chrome.handoff.hidden = !this.handoffVisible;
+    this.proposalBtn = chrome.proposal;
+    this.proposalVisible = canProposal(selected);
+    chrome.proposal.hidden = !this.proposalVisible;
     this.headActions = chrome.actions;
     this.headActionSig = "";
     const tabBar = chrome.tabs;
@@ -21967,6 +21075,7 @@ var AppShell = class {
     this.attachTabReorder(tabBar);
     this.attachTabRename(tabBar);
     this.attachTabTouchDrag(tabBar);
+    this.attachTabOverflow(tabBar);
     const head = chrome.head;
     head.insertBefore(this.connNotice, chrome.attention.el);
     const warningText = sessionWarningText(selected);
@@ -22043,6 +21152,12 @@ var AppShell = class {
         () => this.openTab(i),
         () => this.closeTab(i),
         () => this.liveTabIdentity(i),
+        (id) => {
+          const at = this.currentTabIds.indexOf(id);
+          if (at > 0) {
+            this.closeTab(at);
+          }
+        },
         selected.id ?? ""
       )
     );
@@ -22078,6 +21193,7 @@ var AppShell = class {
     document.body.classList.remove("af-dragging-tab");
     this.dragFromIndex = null;
     this.lastTabBarSig = tabBarSig(state);
+    this.syncTabOverflow();
   }
   /** Wires the tab bar as a DRAG SOURCE via event DELEGATION on the (stable) bar
    *  container. Binding once here — rather than per button in tabButton — means every
@@ -22169,6 +21285,9 @@ var AppShell = class {
         if (press?.held) {
           return;
         }
+        if (e.target instanceof Element && e.target.closest(".af-tab-close")) {
+          return;
+        }
         const btn = e.target instanceof Element ? e.target.closest(".af-tab") : null;
         if (!btn || !bar.contains(btn)) {
           return;
@@ -22257,6 +21376,37 @@ var AppShell = class {
     );
     bar.addEventListener("pointercancel", release, { passive: true });
   }
+  /** Binds the overflow cue (#6408) once per bar element: a scroll handler for
+   *  position changes and a ResizeObserver for box changes that move no
+   *  scrollbar — a viewport resize, a pane split, or the phone composition
+   *  reparenting the bar. Called from renderMain with the other one-time wiring;
+   *  renderMain rebuilds the chrome per selection, so the previous observer is
+   *  released before the new bar is watched. */
+  attachTabOverflow(bar) {
+    bar.addEventListener("scroll", () => this.syncTabOverflow(), { passive: true });
+    this.tabOverflowRO?.disconnect();
+    this.tabOverflowRO = null;
+    if (typeof ResizeObserver === "function") {
+      this.tabOverflowRO = new ResizeObserver(() => this.syncTabOverflow());
+      this.tabOverflowRO.observe(bar);
+    }
+  }
+  /** Re-derives which strip edges still hide tabs and restates the cue classes.
+   *  Writes are guarded so an unchanged answer emits no DOM write — the same
+   *  steady-state-mutation rule the rail rove obeys (the perf gate counts them). */
+  syncTabOverflow() {
+    const bar = this.tabBar;
+    if (!bar) {
+      return;
+    }
+    const { left, right } = tabOverflowFlags(bar.scrollLeft, bar.clientWidth, bar.scrollWidth);
+    if (bar.classList.contains("af-tabbar-more-left") !== left) {
+      bar.classList.toggle("af-tabbar-more-left", left);
+    }
+    if (bar.classList.contains("af-tabbar-more-right") !== right) {
+      bar.classList.toggle("af-tabbar-more-right", right);
+    }
+  }
   /** Owns inline rename on the stable bar rather than on an individual button.
    *  Activating an inactive tab rebuilds the buttons synchronously on the first
    *  click of a double-click. Depending on geometry, Chromium may then target the
@@ -22270,8 +21420,8 @@ var AppShell = class {
       "click",
       (e) => {
         const target = e.target instanceof Element ? e.target.closest(".af-tab") : null;
-        const button2 = target && bar.contains(target) ? target : null;
-        const targetIntent = button2 ? tabRenameIntents.get(button2) : void 0;
+        const button = target && bar.contains(target) ? target : null;
+        const targetIntent = button ? tabRenameIntents.get(button) : void 0;
         if (e.detail === 1) {
           firstIdentity = targetIntent?.identity() ?? null;
           return;
@@ -22446,7 +21596,7 @@ var AppShell = class {
     applyTerminalTitle(this.headTitle, selected.title);
     if (this.terminalChrome) applyTerminalPlacement(this.terminalChrome.placement, placementDetail(selected), selected.placement?.kind === "remote");
     if (this.terminalChrome) {
-      this.terminalChrome.closePane.hidden = state.shownTabs.length < 2;
+      this.terminalChrome.closePane.hidden = state.paneCount < 2;
     }
     this.attentionChip?.patch(hasAttention(selected), attentionReason(selected));
     const warningText = sessionWarningText(selected);
@@ -22483,6 +21633,11 @@ var AppShell = class {
     if (this.handoffBtn && nowHandoff !== this.handoffVisible) {
       this.handoffVisible = nowHandoff;
       this.handoffBtn.hidden = !nowHandoff;
+    }
+    const nowProposal = canProposal(selected);
+    if (this.proposalBtn && nowProposal !== this.proposalVisible) {
+      this.proposalVisible = nowProposal;
+      this.proposalBtn.hidden = !nowProposal;
     }
   }
   /** Keeps management reachable when the selected session's rail row is filtered
@@ -22550,7 +21705,7 @@ function tabBarSig(state) {
   const shown = [...new Set(state.shownTabs)].sort((a, b) => a - b);
   return JSON.stringify([
     selected.id ?? "",
-    tabs.map((t) => [t.kind, t.name]),
+    tabs.map((t) => [t.kind, t.name, t.exit != null]),
     active,
     shown,
     canRename,
@@ -22569,8 +21724,9 @@ function tabCenters(bar) {
     return r.left + r.width / 2;
   });
 }
-function tabButton(tab, index, active, shown, canRename, canClose, actions2, openTab2, closeTab2, liveIdentity, selectedSessionId) {
-  const cls = `af-tab${active ? " af-tab-active" : ""}${shown && !active ? " af-tab-shown" : ""}`;
+function tabButton(tab, index, active, shown, canRename, canClose, actions2, openTab2, closeTab2, liveIdentity, closeTabByIdentity, selectedSessionId) {
+  const deadShell = tab.exit != null && tab.kind === TabKind.Shell;
+  const cls = `af-tab${active ? " af-tab-active" : ""}${shown && !active ? " af-tab-shown" : ""}${deadShell ? " af-tab-dead" : ""}`;
   const btn = h("button", { type: "button", class: cls, draggable: true });
   btn.setAttribute("role", "tab");
   btn.setAttribute("aria-selected", active ? "true" : "false");
@@ -22578,7 +21734,7 @@ function tabButton(tab, index, active, shown, canRename, canClose, actions2, ope
   btn.append(icon(tabIcon(tab.kind), "af-tab-glyph"), h("span", { class: "af-tab-label" }, tabLabel(tab)));
   btn.addEventListener("click", openTab2);
   const renameable = canRename && isRenameableTab(tab.kind);
-  btn.title = renameable ? `${tabDisplayLabel(tab)} \u2014 double-click to rename` : tabDisplayLabel(tab);
+  btn.title = `${tabDisplayLabel(tab)}${deadShell ? " \u2014 dead" : ""}${renameable ? " \u2014 double-click to rename" : ""}`;
   if (renameable) {
     tabRenameIntents.set(btn, {
       identity: liveIdentity,
@@ -22590,6 +21746,39 @@ function tabButton(tab, index, active, shown, canRename, canClose, actions2, ope
   if (index > 0 && canClose) {
     const close = h("span", { class: "af-tab-close", title: `Delete tab \u201C${tabDisplayLabel(tab)}\u201D` }, icon("x"));
     close.setAttribute("aria-hidden", "true");
+    close.addEventListener("mousedown", (e) => e.preventDefault());
+    close.addEventListener("pointerdown", (e) => {
+      if (!e.isPrimary || e.button !== 0) {
+        return;
+      }
+      const strip = btn.closest(".af-tabbar");
+      if (!strip) {
+        return;
+      }
+      const pressedId = liveIdentity();
+      const disarm = () => {
+        window.removeEventListener("click", onClick, true);
+        window.removeEventListener("pointerdown", disarm, true);
+        window.removeEventListener("pointercancel", disarm, true);
+        window.removeEventListener("blur", disarm);
+      };
+      const onClick = (ev) => {
+        disarm();
+        const target = ev.target;
+        if (ev.detail === 0) {
+          return;
+        }
+        if (target instanceof Element && target !== close && target.closest(".af-tabbar") !== null) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          closeTabByIdentity(pressedId);
+        }
+      };
+      window.addEventListener("click", onClick, true);
+      window.addEventListener("pointerdown", disarm, true);
+      window.addEventListener("pointercancel", disarm, true);
+      window.addEventListener("blur", disarm);
+    });
     close.addEventListener("click", (e) => {
       e.stopPropagation();
       closeTab2();
@@ -22601,12 +21790,12 @@ function tabButton(tab, index, active, shown, canRename, canClose, actions2, ope
 function beginTabRename(btn, tab, actions2, editedId, editedSessionId) {
   const input = h("input", { type: "text", class: "af-tab-edit", value: tab.name });
   input.setAttribute("aria-label", `Rename tab ${tabLabel(tab)}`);
-  let done2 = false;
+  let done = false;
   const finish = (commit) => {
-    if (done2) {
+    if (done) {
       return;
     }
-    done2 = true;
+    done = true;
     const next = input.value.trim();
     input.replaceWith(btn);
     if (commit && next !== "" && next !== tab.name) {
@@ -22645,14 +21834,14 @@ function archiveFooterSignature(state) {
   const a = state.archive;
   return JSON.stringify([a.lazy, a.loading, a.error ?? "", archiveHasMore(a, state.selectedProject), state.statusFilter.archived]);
 }
-function sessionRow(s, selected, openSession, buildActions, previous, itemChip) {
+function sessionRow(s, selected, openSession, buildActions, previous) {
   const status = rowStatus(s);
   const operator = operatorKind(s);
   const creating = isCreating(s);
   const actionable = isOpenableSession(s);
   const killable = isKillableSession(s);
   const managed = isActionableSession(s) || killable;
-  const title = h("div", { class: "af-row-title" }, ...itemChip ? [itemChip] : [], rowTitle(s));
+  const title = h("div", { class: "af-row-title" }, rowTitle(s));
   const outageDetail = unreachableDetail(s);
   const idleDetail = outageDetail === "" ? idleReasonDetail(s) : outageDetail;
   const branchParts = [];
@@ -22708,6 +21897,11 @@ function sessionRow(s, selected, openSession, buildActions, previous, itemChip) 
   }
   row.setAttribute("role", "option");
   row.setAttribute("aria-selected", selected ? "true" : "false");
+  if (selected) {
+    row.setAttribute("tabindex", "0");
+  } else {
+    row.removeAttribute("tabindex");
+  }
   const modelChange = s.model_change ? `; model changed from ${s.model_change.before} to ${s.model_change.after}` : "";
   const idleReason = idleDetail ? `; ${idleDetail}` : "";
   const archiveWarning = archiveWarningText(s);
@@ -22769,12 +21963,6 @@ function refreshIdleReasonAges(root2, now = /* @__PURE__ */ new Date()) {
     }
   }
 }
-function setNeedsYouBadge(el2, n) {
-  el2.hidden = n === 0;
-  if (el2.textContent === String(n)) return;
-  el2.textContent = String(n);
-  el2.setAttribute("aria-label", needsYouLabel(n));
-}
 
 // src/project_color_writes.ts
 function createLatestWriter(write, onError) {
@@ -22815,36 +22003,52 @@ function captureTabDeleteTarget(target) {
 }
 
 // src/proposal_api.ts
-function isRecord3(v) {
+var RULES_DELIVERIES = ["delivered", "unconfirmed", "held", "failed"];
+function parseProposalSummary(d) {
+  if (!isRecord(d)) {
+    throw new ApiError(500, "the daemon sent a proposal without fields");
+  }
+  const names = (v) => Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
+  const out = {
+    slug: str(d.slug),
+    docs: names(d.docs),
+    attachedSessions: names(d.attached_sessions),
+    lastEdit: str(d.last_edit),
+    tab: str(d.tab),
+    tabError: str(d.tab_error)
+  };
+  if (typeof d.rules_delivery === "string" && RULES_DELIVERIES.includes(d.rules_delivery)) {
+    out.rulesDelivery = d.rules_delivery;
+    out.rulesError = str(d.rules_error);
+  }
+  return out;
+}
+async function listProposals(sessionId, token2) {
+  const d = await af("ListProposals", { session_id: sessionId }, token2);
+  const rows = isRecord(d) && Array.isArray(d.proposals) ? d.proposals : [];
+  return rows.map(parseProposalSummary);
+}
+async function startProposal(sessionId, slug, token2) {
+  return parseProposalSummary(await af("StartProposal", { session_id: sessionId, slug, deliver_rules: true }, token2));
+}
+async function attachProposal(sessionId, slug, token2) {
+  return parseProposalSummary(await af("AttachProposal", { session_id: sessionId, slug, deliver_rules: true }, token2));
+}
+async function detachProposal(sessionId, token2) {
+  const d = await af("DetachProposal", { session_id: sessionId }, token2);
+  if (!isRecord(d)) {
+    throw new ApiError(500, "the daemon sent a detach reply without fields");
+  }
+  return { slug: str(d.slug), detached: d.detached === true };
+}
+function isRecord(v) {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 function str(v) {
   return typeof v === "string" ? v : "";
 }
-var PUSH_STATES = ["idle", "countdown", "waiting_agent", "held", "sent"];
-function parsePushStatus(d) {
-  if (!isRecord3(d) || typeof d.state !== "string" || !PUSH_STATES.includes(d.state)) {
-    return null;
-  }
-  const due = typeof d.due_in_ms === "number" && Number.isFinite(d.due_in_ms) ? Math.max(0, d.due_in_ms) : null;
-  return {
-    sessionId: str(d.session_id),
-    slug: str(d.slug),
-    mode: d.mode === "manual" ? "manual" : "auto",
-    state: d.state,
-    dueInMs: due,
-    unsent: typeof d.unsent === "number" && d.unsent > 0 ? d.unsent : 0
-  };
-}
-function parseProposalPush(ev) {
-  if (!isRecord3(ev) || ev.type !== "proposal.push") {
-    return null;
-  }
-  const status = parsePushStatus(ev.data);
-  return status && status.sessionId !== "" && status.slug !== "" ? status : null;
-}
 function parseProposalChange(ev) {
-  if (!isRecord3(ev) || ev.type !== "proposal.changed" || !isRecord3(ev.data)) {
+  if (!isRecord(ev) || ev.type !== "proposal.changed" || !isRecord(ev.data)) {
     return null;
   }
   const d = ev.data;
@@ -22855,153 +22059,119 @@ function parseProposalChange(ev) {
   return { repoId: str(d.repo_id), slug, doc: str(d.doc), commit: str(d.commit), author: str(d.author) };
 }
 
-// src/backlog_data.ts
-var EMPTY_BACKLOG_DATA = { views: /* @__PURE__ */ new Map(), errors: /* @__PURE__ */ new Map(), budget: null, usage: null, generation: 0 };
-var DEBOUNCE_MS = 150;
-function runSessionIds(data) {
-  const ids = /* @__PURE__ */ new Set();
-  for (const view of data.views.values()) {
-    for (const it of view.backlog.items) {
-      for (const run of it.runs ?? []) if (run.session_id) ids.add(run.session_id);
+// src/proposal_modal.ts
+function proposalModal(opts) {
+  const { handle, body, confirmBtn } = modalChrome({
+    title: `Proposal \xB7 ${opts.sessionTitle}`,
+    confirmLabel: "Start",
+    confirmClass: "af-primary",
+    onCancel: opts.onCancel
+  });
+  let busy = false;
+  const rowButtons = [];
+  let detachBtn = null;
+  const slugInput = h("input", {
+    type: "text",
+    class: "af-input",
+    placeholder: "auth-rework",
+    autocomplete: "off"
+  });
+  slugInput.setAttribute("aria-label", "New proposal name");
+  const syncSubmit = () => {
+    confirmBtn.disabled = busy || slugInput.value.trim() === "";
+    if (detachBtn) {
+      detachBtn.disabled = busy;
     }
-  }
-  return ids;
+    for (const btn of rowButtons) {
+      btn.disabled = busy || btn.dataset.current === "true";
+    }
+  };
+  const chromeSetBusy = handle.setBusy.bind(handle);
+  handle.setBusy = (b) => {
+    busy = b;
+    chromeSetBusy(b);
+    syncSubmit();
+  };
+  slugInput.addEventListener("input", syncSubmit);
+  let attached = [...opts.attached];
+  const attachedSlot = h("div");
+  const renderAttached = () => {
+    detachBtn = null;
+    attachedSlot.replaceChildren();
+    if (attached.length === 0) {
+      return;
+    }
+    detachBtn = h("button", { type: "button", class: "af-ghost af-prop-detach" }, "Detach");
+    detachBtn.title = "Remove this session's proposal attachment and close its Proposal tab";
+    detachBtn.addEventListener("click", () => opts.onDetach());
+    attachedSlot.append(
+      h(
+        "p",
+        { class: "af-modal-text af-prop-attached" },
+        `Attached to ${attached.map((s) => `\u201C${s}\u201D`).join(", ")} \xB7 starting or attaching another moves the session `,
+        detachBtn
+      )
+    );
+    syncSubmit();
+  };
+  const list = h("div", { class: "af-prop-list", role: "listbox" });
+  list.setAttribute("aria-label", "Existing proposals");
+  const listNote = h("p", { class: "af-prop-note", role: "status" }, "Loading\u2026");
+  const renderRows = (rows) => {
+    attached = rows.filter((r) => r.attachedSessions.includes(opts.sessionTitle) || r.attachedSessions.includes(opts.sessionId)).map((r) => r.slug);
+    renderAttached();
+    rowButtons.length = 0;
+    list.replaceChildren();
+    for (const row of rows) {
+      const current = attached.includes(row.slug);
+      const item = h(
+        "button",
+        { type: "button", class: "af-prop-item", role: "option" },
+        h(
+          "span",
+          { class: "af-prop-name" },
+          h("span", { class: "af-prop-text" }, row.slug)
+        ),
+        h(
+          "span",
+          { class: "af-prop-meta" },
+          `${row.docs.length} doc${row.docs.length === 1 ? "" : "s"}` + (row.attachedSessions.length > 0 ? ` \xB7 ${row.attachedSessions.join(", ")}` : "") + (current ? " \xB7 attached" : "")
+        )
+      );
+      item.dataset.current = String(current);
+      item.setAttribute("aria-selected", String(current));
+      item.addEventListener("click", () => opts.onAttach(row.slug));
+      rowButtons.push(item);
+      list.append(h("div", { class: "af-prop-row" }, item));
+    }
+    listNote.textContent = rows.length === 0 ? "No proposals yet \u2014 start one above." : "";
+    syncSubmit();
+  };
+  void opts.loadProposals().then(renderRows).catch((e) => {
+    listNote.textContent = `Could not load proposals: ${errorText(e)}`;
+  });
+  body.append(
+    attachedSlot,
+    field("New proposal", slugInput),
+    h("p", { class: "af-modal-hint" }, "Creates the proposal from the doc templates and attaches the session \u2014 its docs open beside the agent."),
+    h("span", { class: "af-modal-label" }, "Attach an existing proposal"),
+    list,
+    listNote
+  );
+  renderAttached();
+  asForm(handle.el.firstElementChild, () => {
+    const slug = slugInput.value.trim();
+    if (slug === "") {
+      handle.setError("Name the proposal.");
+      return;
+    }
+    handle.setError(null);
+    opts.onStart(slug);
+  });
+  syncSubmit();
+  queueMicrotask(() => slugInput.focus());
+  return handle;
 }
-var SESSION_EVENTS = /* @__PURE__ */ new Set(["session.updated", "session.killed", "session.archived", "session.restored"]);
-function backlogEventAction(type, sessionId, runSessions) {
-  if (type === "backlog.changed" || type === "backlog.runner") return "refresh";
-  if (type === "backlog.spend") return "spend";
-  if (SESSION_EVENTS.has(type) && sessionId && runSessions?.has(sessionId)) return "refresh";
-  return null;
-}
-var BacklogLoader = class {
-  constructor(opts) {
-    this.opts = opts;
-  }
-  generation = 0;
-  timer = null;
-  budgetGeneration = 0;
-  spendGeneration = 0;
-  accountsTimer = null;
-  // Whether a backlog.spend since the last GetBudget reply named the
-  // unmeterable runs; an older daemon's payload does not.
-  spendUnmeterable = false;
-  /** The newest refresh started so far. */
-  started() {
-    return this.generation;
-  }
-  /** Refetches every project. A later call wins over one still in flight. Settles true
-   *  when a snapshot that read `root` (every project, when none is named) was committed
-   *  after this call: a read that failed leaves the old snapshot in place, and a write
-   *  that was only followed by such a read has not been confirmed. A refresh that a newer
-   *  one superseded settles with the newer one's outcome, since its own result was
-   *  discarded. */
-  refresh(root2) {
-    const run = this.run();
-    this.tail = run;
-    return run.then((ok) => ok.size === 0 ? false : root2 === void 0 || !ok.has(root2) ? [...ok.values()].every(Boolean) : ok.get(root2) === true);
-  }
-  /** The newest refresh started so far, settled with whether each project's read landed in a committed snapshot. */
-  tail = Promise.resolve(/* @__PURE__ */ new Map());
-  async run() {
-    const token2 = this.opts.token();
-    if (token2 === null) return /* @__PURE__ */ new Map();
-    const gen = ++this.generation;
-    const budgetGen = ++this.budgetGeneration;
-    const spendGen = this.spendGeneration;
-    const roots = [...new Set(this.opts.roots().filter(Boolean))];
-    const [results, budget] = await Promise.all([
-      Promise.all(roots.map((root2) => getBacklog(root2, token2).then((view) => ({ root: root2, view, error: "" })).catch((e) => ({ root: root2, view: null, error: errorText(e) })))),
-      getBudget(token2).catch(() => null)
-    ]);
-    if (this.opts.token() !== token2) return /* @__PURE__ */ new Map();
-    if (gen !== this.generation) return this.tail;
-    const ok = new Map(results.map((r) => [r.root, r.view !== null]));
-    const cur = this.opts.current();
-    const prev = cur.views;
-    const views = /* @__PURE__ */ new Map();
-    const errors = /* @__PURE__ */ new Map();
-    for (const r of results) {
-      if (r.view) views.set(r.root, r.view);
-      else {
-        errors.set(r.root, r.error);
-        const old = prev.get(r.root);
-        if (old) views.set(r.root, old);
-      }
-    }
-    const fresh = budgetGen === this.budgetGeneration ? budget : null;
-    let usage = cur.usage;
-    if (fresh && spendGen === this.spendGeneration) {
-      usage = fresh.usage;
-      this.spendUnmeterable = false;
-    } else if (fresh && cur.usage && !this.spendUnmeterable) {
-      usage = { ...cur.usage, unmeterable: fresh.usage.unmeterable };
-    }
-    this.opts.commit({ views, errors, budget: fresh?.budget ?? cur.budget, usage, generation: gen });
-    return ok;
-  }
-  /** Takes the budget and plan use a SetBudget reply carries. A GetBudget still in flight was read
-   *  before the save, so its reply is dropped. */
-  applyBudget(reply) {
-    this.budgetGeneration++;
-    this.opts.commit({ ...this.opts.current(), budget: reply.budget, usage: reply.usage });
-  }
-  /** Applies a backlog.spend payload. A GetBudget still in flight was read
-   *  before it, so that reply's plan use is dropped. */
-  applySpend(ev) {
-    const cur = this.opts.current();
-    const usage = applySpend(cur.usage, ev);
-    if (usage === cur.usage) return;
-    this.spendGeneration++;
-    if (spendHasUnmeterable(ev)) this.spendUnmeterable = true;
-    this.opts.commit({ ...cur, usage });
-    this.requestAccounts();
-  }
-  /** A spend event carries the top-level windows but not which account they are for, nor the
-   *  other accounts' windows, and the account the daemon meters can change between events. So
-   *  each burst of events is followed by one budget-only read, whose account identity and
-   *  per-account windows replace the ones kept. */
-  requestAccounts() {
-    if (this.accountsTimer !== null) return;
-    this.accountsTimer = setTimeout(() => {
-      this.accountsTimer = null;
-      void this.refreshAccounts();
-    }, DEBOUNCE_MS);
-  }
-  async refreshAccounts() {
-    const token2 = this.opts.token();
-    if (token2 === null) return;
-    const budgetGen = this.budgetGeneration;
-    const spendGen = this.spendGeneration;
-    const fresh = await getBudget(token2).catch(() => null);
-    if (!fresh || this.opts.token() !== token2 || budgetGen !== this.budgetGeneration) return;
-    const cur = this.opts.current();
-    let usage = fresh.usage;
-    if (spendGen !== this.spendGeneration && cur.usage) {
-      usage = { ...cur.usage, account: fresh.usage.account, accounts: fresh.usage.accounts };
-    } else {
-      this.spendUnmeterable = false;
-    }
-    this.opts.commit({ ...cur, budget: fresh.budget, usage });
-  }
-  /** Coalesces a burst of events into one refetch. */
-  request() {
-    if (this.timer !== null) return;
-    this.timer = setTimeout(() => {
-      this.timer = null;
-      void this.refresh();
-    }, DEBOUNCE_MS);
-  }
-  reset() {
-    this.generation++;
-    this.budgetGeneration++;
-    this.spendGeneration++;
-    if (this.timer !== null) clearTimeout(this.timer);
-    this.timer = null;
-    if (this.accountsTimer !== null) clearTimeout(this.accountsTimer);
-    this.accountsTimer = null;
-  }
-};
 
 // src/viewport-insets.ts
 function viewportInsets(innerHeight, vv) {
@@ -23037,8 +22207,10 @@ var store = new Store({
   view: "sessions",
   config: [],
   configPath: "",
+  configScope: GLOBAL_CONFIG_SCOPE,
   configStatus: null,
   accounts: emptyAccountsState(),
+  hosts: emptyHostsState(),
   quota: emptyQuotaState(),
   selectedProject: null,
   authRequired: true,
@@ -23061,10 +22233,10 @@ var store = new Store({
   activeTab: 0,
   shownTabs: [0],
   openTabs: [],
+  paneCount: 1,
   tabError: null,
   tasks: [],
   registeredProjects: [],
-  backlog: EMPTY_BACKLOG_DATA,
   themeChoice: initialThemeChoice,
   // Resume the persisted filter (feat: hide archived by default) before first paint,
   // for the same reason the theme is boot-stamped: rendering the default set first
@@ -23074,27 +22246,6 @@ var store = new Store({
 });
 var durableFilter = loadFilter();
 var token = null;
-var backlogLoader = new BacklogLoader({
-  token: () => token,
-  roots: () => {
-    const state = store.get();
-    const roots = projectSummaries(state.sessions, state.tasks, projectRoots(state.registeredProjects)).map((p) => p.root);
-    return state.selectedProject ? [state.selectedProject, ...roots] : roots;
-  },
-  current: () => store.get().backlog ?? EMPTY_BACKLOG_DATA,
-  commit: (backlog) => store.set({ backlog })
-});
-var backlogPhase = store.get().phase;
-store.subscribe((state) => {
-  if (state.phase === backlogPhase) return;
-  backlogPhase = state.phase;
-  if (state.phase === "app") {
-    void backlogLoader.refresh();
-  } else {
-    backlogLoader.reset();
-    if (state.backlog !== EMPTY_BACKLOG_DATA) store.set({ backlog: EMPTY_BACKLOG_DATA });
-  }
-});
 var connectionGeneration = 0;
 var pendingRestoreResync = false;
 var stream = null;
@@ -23112,6 +22263,7 @@ var loadPrograms = (repoPath) => token === null ? Promise.reject(new Error("not 
 var loadCreateAccounts = (repoPath) => token === null ? Promise.reject(new Error("not authorized")) : listAccounts(token, repoPath);
 var resyncTimer = null;
 var resyncCompletions = [];
+var sessionsSettled = false;
 var sessionEventGeneration = 0;
 var resyncRequestGeneration = 0;
 var taskResyncTimer = null;
@@ -23137,7 +22289,7 @@ var splitView = new SplitView(termHost, {
   // Mirror the layout into the store so the tab bar can highlight the focused pane's
   // tab (activeTab) and flag which tabs are shown across panes (shownTabs). Fired only
   // on a real change, so this write never loops back through rerender → syncSplit.
-  onLayout: ({ focusedTab, shownTabs, openTabs }) => store.set({ activeTab: focusedTab, shownTabs, openTabs })
+  onLayout: ({ focusedTab, shownTabs, openTabs, paneCount }) => store.set({ activeTab: focusedTab, shownTabs, openTabs, paneCount })
 });
 var root = null;
 function mount() {
@@ -23274,6 +22426,7 @@ async function connect(candidate) {
     activeTab: 0,
     shownTabs: [0],
     openTabs: [],
+    paneCount: 1,
     tabError: null,
     mutationError: void 0,
     tasks,
@@ -23335,10 +22488,20 @@ function disconnect(loginError = null, authRequired = store.get().authRequired) 
     activeTab: 0,
     shownTabs: [0],
     openTabs: [],
+    paneCount: 1,
     tabError: null,
     mutationError: void 0,
     tasks: [],
-    registeredProjects: []
+    registeredProjects: [],
+    // The hosts-edit capability bit belongs to the connection just torn down —
+    // the next daemon may not honour hosts_edit at all, and a stale `true`
+    // would arm the send that writes an empty hosts table on it. `busy` goes
+    // with it: an in-flight edit's finally is fenced off by the generation
+    // bump, so it would never lift the row's buttons itself. So do the earned
+    // results: a verdict was probed against THIS connection's host table, and
+    // the rows index checks by name alone — a stale "ready" would sit beside a
+    // different destination the next daemon saved under the same name.
+    hosts: { ...store.get().hosts, editable: null, checks: {}, status: null, busy: [] }
   });
 }
 function tabIdsOf(list, id) {
@@ -23402,6 +22565,12 @@ async function resolveArchivedRoute(id, ticket) {
       disconnect(describeError(e), true);
       return;
     }
+    if (tok !== null && token === tok && connectionGeneration === generation && createSelectionIntent.isCurrent(ticket)) {
+      showTransientNotice(
+        `Could not look up that session: ${errorText(e)} The link is preserved \u2014 try again.`
+      );
+    }
+    return;
   }
   if (token !== tok || connectionGeneration !== generation) return;
   const missing = () => {
@@ -23421,28 +22590,6 @@ async function resolveArchivedRoute(id, ticket) {
     },
     missing
   });
-}
-async function adoptSessionsById(ids) {
-  const tok = token;
-  if (tok === null) return;
-  const known = new Set(store.get().sessions.map((s) => s.id));
-  const want = ids.filter((id) => !known.has(id));
-  if (want.length === 0) return;
-  const generation = connectionGeneration;
-  const fence = optimisticSessions.snapshotFence();
-  const rows = await fetchSessionsById(tok, want);
-  if (token !== tok || connectionGeneration !== generation) return;
-  if (optimisticSessions.adopt(rows, fence).length > 0) applySessions(optimisticSessions.project());
-}
-function openBacklogSession(id) {
-  const session = store.get().sessions.find((s) => s.id === id);
-  if (!session?.id) {
-    showTransientNotice("That session is gone");
-    return;
-  }
-  if (session.worktree?.repo_path) switchProject(session.worktree.repo_path);
-  setStatusFilter(operatorKind(session), true);
-  openFromRail(session.id);
 }
 function moveSelection(id) {
   createSelectionIntent.navigate();
@@ -23491,13 +22638,11 @@ function switchView(view) {
   if (view === "tasks") {
     refreshTasks();
   }
-  if (view === "backlog") {
-    void backlogLoader.refresh();
-  }
   if (view === "config") {
     refreshConfig();
     refreshAccounts();
     refreshQuota();
+    refreshHostsCapability();
   }
 }
 function setStatusFilter(kind, on) {
@@ -23696,7 +22841,7 @@ function newSession() {
           }
           m.setBusy(false);
           m.setError(errorText(e));
-          if (!modal && token === tok) {
+          if (!modal && !configAssistant && !accountLogin && token === tok) {
             openModal(m, true, invoker);
             m.el.querySelector(".af-modal-card input, .af-modal-card select, .af-modal-card textarea")?.focus({ preventScroll: true });
           } else surfaceMutationError(e);
@@ -23791,7 +22936,7 @@ function openConfirm(action, session, invoker = captureModalInvoker()) {
         }
         m.setBusy(false);
         m.setError(errorText(e));
-        if (!modal) mountConfirmation(m);
+        if (!modal && !configAssistant && !accountLogin) mountConfirmation(m);
         else surfaceMutationError(e);
         return;
       }
@@ -23810,7 +22955,7 @@ function openConfirm(action, session, invoker = captureModalInvoker()) {
       const showRefusal = () => {
         m.setBusy(false);
         m.setError(errorText(e));
-        if (immediateRestore && modal !== m) surfaceMutationError(e);
+        if (modal !== m) surfaceMutationError(e);
       };
       if (action === "restore") {
         void pendingRestores.waitForRefusalResync(target.id).then(() => {
@@ -23849,22 +22994,38 @@ function openConfirm(action, session, invoker = captureModalInvoker()) {
     mountWith();
   }
 }
-function confirmBacklog(title, body, confirmLabel) {
-  return askConfirm({ title, body, confirmLabel }, (m) => openModal(m, true), (m) => {
-    if (modal === m) closeModal();
-    else m.close();
-  });
-}
-function openDeleteProject(root2, label) {
+function openDeleteProject(root2, label, invoker, refusal) {
+  const statementNow = () => deleteProjectStatement(store.get(), sessionsSettled, root2);
+  const stated = statementNow();
+  if (invoker === void 0) {
+    invoker = captureModalInvoker();
+    if (!stated.checked && store.get().live === "open" && !sessionsSettled) requestResync();
+  }
+  const restate = (carry) => openDeleteProject(root2, label, invoker, carry);
+  const watchStatement = (carry) => {
+    stopModalProjectionWatch?.();
+    const reconcile = () => {
+      if (!sameDeleteProjectStatement(statementNow(), stated)) restate(carry);
+    };
+    stopModalProjectionWatch = store.subscribe(reconcile);
+    reconcile();
+  };
   openModal(
     confirmDeleteProjectModal({
       projectLabel: label,
-      ...projectDeletionBreakdown(store.get().sessions, root2),
+      statement: stated,
       onConfirm: () => {
         const tok = token;
         if (tok === null || !modal) {
           return;
         }
+        if (!sameDeleteProjectStatement(statementNow(), stated)) {
+          restate();
+          return;
+        }
+        if (!stated.checked) return;
+        stopModalProjectionWatch?.();
+        stopModalProjectionWatch = null;
         const m = modal;
         m.setBusy(true);
         const connection = connectionGeneration;
@@ -23900,12 +23061,17 @@ function openDeleteProject(root2, label) {
             }
             m.setBusy(false);
             m.setError(errorText(e));
+            if (modal === m) watchStatement(errorText(e));
           });
         });
       },
       onCancel: closeModal
-    })
+    }),
+    false,
+    invoker
   );
+  if (refusal !== void 0) modal?.setError(refusal);
+  watchStatement(refusal);
 }
 function openAddProject() {
   const invoker = captureModalInvoker();
@@ -24378,11 +23544,21 @@ function clearTabError() {
 var configReadCommits = 0;
 var configRefetcher = createFencedRefetcher({
   readToken: () => token,
-  fetch: getConfig,
+  // The selected project's effective values (#7009). The project is captured
+  // with the request so the committed scope names what THIS read asked for, not
+  // whatever is selected by the time it lands.
+  fetch: (tok) => {
+    const requested = store.get().selectedProject ?? "";
+    return getConfig(tok, requested).then((resp) => ({ ...resp, requested }));
+  },
   commit: (resp) => {
     configReadCommits++;
     setTerminalFontSizes(terminalFontSizesFromConfig(resp.entries));
-    store.set({ config: resp.entries, configPath: resp.path });
+    store.set({
+      config: resp.entries,
+      configPath: resp.path,
+      configScope: { requested: resp.requested, root: resp.project_root ?? "", error: resp.project_error ?? "" }
+    });
   },
   // Surfaced, not swallowed: an empty config screen would read as "you have no
   // settings" rather than "the read failed". Under the fence like the commit — an
@@ -24395,6 +23571,16 @@ var configRefetcher = createFencedRefetcher({
 function refreshConfig() {
   return configRefetcher.refresh();
 }
+var configProjectSeen = null;
+store.subscribe((state) => {
+  if (state.selectedProject === configProjectSeen) {
+    return;
+  }
+  configProjectSeen = state.selectedProject;
+  if (state.view === "config") {
+    void refreshConfig();
+  }
+});
 var CONNECT_CONFIG_RETRY_DELAYS_MS = [1e3, 2e3, 4e3, 8e3, 16e3];
 async function reconcileConfigRead(candidate, attempt) {
   const landed = await retryWithBackoff(
@@ -24434,7 +23620,7 @@ var quotaRefetcher = createFencedRefetcher({
   fetch: quotaReport,
   commit: (resp) => {
     store.set({
-      quota: { agents: resp.agents, warnings: resp.warnings ?? [], error: "", loaded: true }
+      quota: { agents: resp.agents, warnings: resp.warnings ?? [], accounts: resp.accounts ?? [], mover: resp.mover ?? "", error: "", loaded: true }
     });
   },
   onError: (err) => {
@@ -24443,6 +23629,211 @@ var quotaRefetcher = createFencedRefetcher({
 });
 function refreshQuota() {
   quotaRefetcher.refresh();
+}
+var hostsCapabilityRefetcher = createFencedRefetcher({
+  readToken: () => token,
+  fetch: daemonHealth,
+  commit: (resp) => {
+    store.set({
+      hosts: {
+        ...store.get().hosts,
+        editable: resp === null ? null : resp.config_hosts_edit === true
+      }
+    });
+  }
+});
+function refreshHostsCapability() {
+  hostsCapabilityRefetcher.refresh();
+}
+function setHostStatus(name, message, error, check = false) {
+  store.set({ hosts: { ...store.get().hosts, status: { name, message, error, check } } });
+}
+function setHostBusy(name, on) {
+  const hosts = store.get().hosts;
+  const busy = on ? [.../* @__PURE__ */ new Set([...hosts.busy, name])] : hosts.busy.filter((n) => n !== name);
+  store.set({ hosts: { ...hosts, busy } });
+}
+function doHostCheck(name) {
+  const tok = token;
+  if (tok === null) {
+    return;
+  }
+  const requestGeneration = connectionGeneration;
+  const config = store.get().config;
+  const probed = {};
+  for (const row of hostRows(config).rows) {
+    probed[row.name] = { entry: row.entry, posture: effectiveHostKeyPosture(row.entry, config) };
+  }
+  setHostBusy(name, true);
+  void checkHost(name, tok).then((resp) => {
+    if (requestGeneration !== connectionGeneration || token !== tok) {
+      return;
+    }
+    const hosts = store.get().hosts;
+    const checks = { ...hosts.checks };
+    for (const r of resp.hosts ?? []) {
+      checks[r.name] = { entry: probed[r.name]?.entry, posture: probed[r.name]?.posture ?? "", result: r };
+    }
+    if ((resp.hosts ?? []).length === 0) {
+      store.set({
+        hosts: {
+          ...hosts,
+          checks,
+          status: { name, message: "no hosts saved; add one below", error: false, check: true }
+        }
+      });
+      return;
+    }
+    store.set({
+      hosts: {
+        ...hosts,
+        checks,
+        // A retry that answered retires the error the failed try left — this
+        // host's, or any check error when every host was just reprobed. An
+        // add or remove refusal is not a check outcome; it stays.
+        status: hosts.status?.check === true && hosts.status.error && (name === "" || hosts.status.name === name) ? null : hosts.status
+      }
+    });
+  }).catch((err) => {
+    if (requestGeneration !== connectionGeneration || token !== tok) {
+      return;
+    }
+    setHostStatus(name, errorText(err), true, true);
+  }).finally(() => {
+    if (requestGeneration === connectionGeneration) {
+      setHostBusy(name, false);
+    }
+  });
+}
+async function hostsHealthNow(tok) {
+  const requestGeneration = connectionGeneration;
+  const resp = await daemonHealth(tok);
+  if (requestGeneration === connectionGeneration && token === tok && resp?.config_hosts_edit !== true) {
+    store.set({ hosts: { ...store.get().hosts, editable: false } });
+  }
+  return resp;
+}
+function doHostAdd(draft) {
+  const tok = token;
+  if (tok === null) {
+    return;
+  }
+  let port;
+  if (draft.port !== "") {
+    const n = Number(draft.port);
+    if (!Number.isInteger(n) || n < 1 || n > 65535) {
+      setHostStatus("", "the port must be a number from 1 to 65535", true);
+      return;
+    }
+    port = n;
+  }
+  const requestGeneration = connectionGeneration;
+  const live = () => requestGeneration === connectionGeneration && token === tok;
+  void (async () => {
+    try {
+      const health = await hostsHealthNow(tok);
+      if (!live()) {
+        return;
+      }
+      if (health?.config_hosts_edit !== true) {
+        setHostStatus("", hostsEditRefusal(health?.version), true);
+        return;
+      }
+      await editHosts(
+        {
+          op: "add",
+          name: draft.name,
+          host: {
+            host: draft.host,
+            user: draft.user === "" ? void 0 : draft.user,
+            port,
+            identity_file: draft.identityFile === "" ? void 0 : draft.identityFile,
+            workspace_root: draft.workspaceRoot === "" ? void 0 : draft.workspaceRoot,
+            host_key_verification: draft.hostKeyVerification === "" ? void 0 : draft.hostKeyVerification,
+            use_ssh_config: draft.useSSHConfig ? true : void 0
+          }
+        },
+        tok
+      );
+      if (!live()) {
+        await refreshConfig();
+        return;
+      }
+      let madeDefault = false;
+      let defaultErr = "";
+      if (draft.makeDefault) {
+        try {
+          await setConfigValue("default_host", draft.name, tok);
+          madeDefault = true;
+        } catch (err) {
+          defaultErr = errorText(err);
+        }
+        if (!live()) {
+          await refreshConfig();
+          return;
+        }
+      }
+      const desc = [draft.user === "" ? "" : `${draft.user}@`, draft.host, port ? `:${port}` : ""].join("");
+      if (defaultErr !== "") {
+        setHostStatus("", `saved host ${draft.name} (${desc}), but could not make it the default: ${defaultErr}`, true);
+      } else {
+        setHostStatus("", `saved host ${draft.name} (${desc})${madeDefault ? " as the default" : ""}`, false);
+      }
+      await refreshConfig();
+      if (!live()) {
+        return;
+      }
+      doHostCheck(draft.name);
+    } catch (err) {
+      if (live()) {
+        setHostStatus("", errorText(err), true);
+      }
+    }
+  })();
+}
+function doHostRemove(name, clearDefault) {
+  const tok = token;
+  if (tok === null) {
+    return;
+  }
+  const requestGeneration = connectionGeneration;
+  setHostBusy(name, true);
+  void (async () => {
+    try {
+      const health = await hostsHealthNow(tok);
+      if (requestGeneration !== connectionGeneration || token !== tok) {
+        return;
+      }
+      if (health?.config_hosts_edit !== true) {
+        setHostStatus(name, hostsEditRefusal(health?.version), true);
+        return;
+      }
+      await editHosts({ op: "remove", name, clear_default: clearDefault }, tok);
+      if (requestGeneration !== connectionGeneration || token !== tok) {
+        await refreshConfig();
+        return;
+      }
+      const checks = { ...store.get().hosts.checks };
+      delete checks[name];
+      store.set({
+        hosts: {
+          ...store.get().hosts,
+          checks,
+          status: { name, message: `removed host ${name}${clearDefault ? " (the default was cleared)" : ""}`, error: false }
+        }
+      });
+      await refreshConfig();
+    } catch (err) {
+      if (requestGeneration !== connectionGeneration || token !== tok) {
+        return;
+      }
+      setHostStatus(name, errorText(err), true);
+    } finally {
+      if (requestGeneration === connectionGeneration) {
+        setHostBusy(name, false);
+      }
+    }
+  })();
 }
 function setAccountStatus(agent, name, message, error) {
   store.set({ accounts: { ...store.get().accounts, status: { agent, name, message, error } } });
@@ -24510,7 +23901,7 @@ function explainConfigValue(key) {
   if (tok === null) {
     return Promise.resolve({ ok: false, error: "not connected to the daemon" });
   }
-  return explainConfig(key, tok).then(
+  return explainConfig(key, tok, store.get().configScope.root || void 0).then(
     (resp) => ({ ok: true, resp }),
     (err) => ({ ok: false, error: errorText(err) })
   );
@@ -24771,7 +24162,11 @@ function doRetryLimit() {
   if (!sel || tok === null) {
     return;
   }
-  void resumeFromLimit(sel.id, sel.title, tok).catch((e) => {
+  void resumeFromLimit(sel.id, sel.title, tok).then((note) => {
+    if (note) {
+      surfaceNotice(note);
+    }
+  }).catch((e) => {
     if (isMutationCommittedError(e)) {
       surfaceMutationError(e, "confirmed");
       return;
@@ -24846,6 +24241,73 @@ function doHandoff() {
     })
   );
 }
+function doProposal() {
+  const sel = selectedSessionData();
+  if (!sel || !sel.id || !canProposal(sel)) {
+    return;
+  }
+  const sessionId = sel.id;
+  const attached = sessionTabs(sel).filter((t) => t.kind === TabKind.Docs && typeof t.proposal === "string" && t.proposal !== "").map((t) => t.proposal);
+  const run = (verb, describe2) => {
+    const tok = token;
+    if (tok === null || !modal) {
+      return;
+    }
+    const m = modal;
+    m.setBusy(true);
+    void verb(tok).then((r) => {
+      if (modal === m) closeModal();
+      requestResync();
+      const note = describe2(r);
+      if (note !== null) surfaceNotice(note);
+    }).catch((e) => {
+      if (isMutationCommittedError(e)) {
+        if (modal === m) closeModal();
+        requestResync();
+        surfaceMutationError(e, "confirmed");
+        return;
+      }
+      m.setBusy(false);
+      m.setError(errorText(e));
+    });
+  };
+  const attachNote = (verbName) => (r) => {
+    if (!("docs" in r)) {
+      return null;
+    }
+    const notes = [];
+    if (r.tabError !== "") {
+      notes.push(`the Docs tab did not open: ${r.tabError}`);
+    }
+    switch (r.rulesDelivery) {
+      case "delivered":
+        break;
+      case "unconfirmed":
+        notes.push("the working rules were sent to the agent but its pane did not confirm them \u2014 they may still have landed");
+        break;
+      case "held":
+        notes.push(`the working rules are still owed to the agent: ${r.rulesError || "its pane cannot take them yet"}`);
+        break;
+      case "failed":
+        notes.push(`the working rules could not reach the agent: ${r.rulesError || "delivery failed"}`);
+        break;
+      default:
+        notes.push(`the agent was not briefed \u2014 this daemon predates rules delivery; run "af proposal attach" inside the session to show it the rules`);
+    }
+    return notes.length ? `${verbName} \u2014 ${notes.join("; ")}` : null;
+  };
+  const loadProposalList = () => token === null ? Promise.reject(new Error("not authorized")) : listProposals(sessionId, token);
+  openModal(proposalModal({
+    sessionTitle: sel.title,
+    sessionId,
+    attached,
+    loadProposals: loadProposalList,
+    onStart: (slug) => run((tok) => startProposal(sessionId, slug, tok), attachNote("Proposal started")),
+    onAttach: (slug) => run((tok) => attachProposal(sessionId, slug, tok), attachNote("Attached")),
+    onDetach: () => run((tok) => detachProposal(sessionId, tok), () => null),
+    onCancel: closeModal
+  }));
+}
 function doRemoveTask(task) {
   const tok = token;
   if (tok === null) {
@@ -24917,6 +24379,7 @@ var actions = {
   clearAttention: doClearAttention,
   markDelivered: doMarkDelivered,
   handoff: doHandoff,
+  proposal: doProposal,
   switchTab,
   layoutChanged: () => splitView.refit(),
   closePane: () => splitView.closeFocusedPane(),
@@ -24933,25 +24396,6 @@ var actions = {
     void bootstrap();
   },
   retryTasks: refreshTasks,
-  backlog: {
-    token: () => token,
-    refresh: (root2) => backlogLoader.refresh(root2),
-    started: () => backlogLoader.started(),
-    applyBudget: (reply) => backlogLoader.applyBudget(reply),
-    notify: (message) => showTransientNotice(message),
-    openSession: openBacklogSession,
-    archiveSession: (id) => {
-      const s = store.get().sessions.find((x) => x.id === id);
-      if (s && isActionableSession(s)) openConfirm("archive", s);
-    },
-    restoreSession: (id) => {
-      const s = store.get().sessions.find((x) => x.id === id);
-      if (s && isActionableSession(s)) openConfirm("restore", s);
-    },
-    loadSessions: adoptSessionsById,
-    addProject: () => openAddProject(),
-    confirm: confirmBacklog
-  },
   notice: surfaceNotice,
   paneDropHintAt: (x, y) => splitView.showTabDropHintAt(x, y),
   clearPaneDropHint: () => splitView.clearTabDropHint(),
@@ -24963,6 +24407,9 @@ var actions = {
   explainConfig: explainConfigValue,
   registerAccount: doRegisterAccount,
   openAccountLogin: doOpenAccountLogin,
+  hostCheck: doHostCheck,
+  hostAdd: doHostAdd,
+  hostRemove: doHostRemove,
   switchProject,
   setStatusFilter,
   resetStatusFilter,
@@ -25013,13 +24460,14 @@ function startStream(tok) {
   stream = new EventStream(tok, {
     onEvent,
     onResync: () => {
+      sessionsSettled = false;
       markArchiveDirty();
       requestResync();
-      backlogLoader.request();
       publishProposalResync();
     },
     onStatus: (s, retryAt) => {
       if (s !== "open") markArchiveDirty();
+      sessionsSettled = false;
       store.set({ live: s, liveRetryAt: retryAt ?? null });
     },
     // The WS upgrade keeps closing before open (see events.ts). Probe with an
@@ -25042,7 +24490,9 @@ function stopStream() {
   configRefetcher.invalidate();
   accountsRefetcher.invalidate();
   quotaRefetcher.invalidate();
+  hostsCapabilityRefetcher.invalidate();
   root?.removeAttribute("data-af-resync-settled");
+  sessionsSettled = false;
   if (resyncTimer !== null) {
     window.clearTimeout(resyncTimer);
     resyncTimer = null;
@@ -25066,20 +24516,6 @@ function onEvent(ev) {
     const change = parseProposalChange(ev);
     if (change) publishProposalChange(change);
     return;
-  }
-  if (ev.type === "proposal.push") {
-    const status = parseProposalPush(ev);
-    if (status) publishProposalPush(status);
-    return;
-  }
-  const backlogAction = backlogEventAction(ev.type, ev.data?.id, runSessionIds(store.get().backlog ?? EMPTY_BACKLOG_DATA));
-  if (backlogAction === "spend") {
-    backlogLoader.applySpend(ev.data);
-    return;
-  }
-  if (backlogAction === "refresh") {
-    backlogLoader.request();
-    if (ev.type.startsWith("backlog.")) return;
   }
   if (ev.type === "task.created" || ev.type === "task.updated" || ev.type === "task.removed") {
     requestTaskResync();
@@ -25161,11 +24597,11 @@ async function loadArchivedPage() {
   if (tok === null) return;
   const project = store.get().selectedProject;
   const key = archiveKey(project);
-  const start2 = store.get().archive;
-  if (!start2.lazy || start2.loading || start2.cursors[key] === null) return;
+  const start = store.get().archive;
+  if (!start.lazy || start.loading || start.cursors[key] === null) return;
   const generation = connectionGeneration;
-  const before = start2.cursors[key] ?? null;
-  store.set({ archive: { ...start2, loading: true, error: void 0 } });
+  const before = start.cursors[key] ?? null;
+  store.set({ archive: { ...start, loading: true, error: void 0 } });
   try {
     const fence = optimisticSessions.snapshotFence();
     const page = await fetchArchivedPage(tok, { project, before });
@@ -25257,6 +24693,7 @@ function requestResync() {
         requestResync();
         return;
       }
+      sessionsSettled = store.get().live === "open";
       applySessions(optimisticSessions.project(), {
         kind: "snapshot",
         generation: restoreSnapshot,

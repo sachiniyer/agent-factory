@@ -11,7 +11,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/sachiniyer/agent-factory/backlog"
 	cmdutil "github.com/sachiniyer/agent-factory/cmd"
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/daemon"
@@ -46,7 +45,7 @@ const worktreesResidueDir = "worktrees"
 //   - config.toml / config.json(.bak) — daemon config: network.listen_addr, defaults,
 //     root_agents, update_channel (#1736 keeps these; root_agents legitimately
 //     re-register from config on the next start).
-//   - repos/ — per-repo config (e.g. remote_hooks provisioner commands) and backlogs, which
+//   - repos/ — per-repo config (e.g. remote_hooks provisioner commands), which
 //     is user configuration, not session state.
 //   - daemon-token, daemon-tls.* — daemon runtime IDENTITY; wiping it would
 //     needlessly break already-configured remote clients.
@@ -84,7 +83,6 @@ var resetWipePaths = []string{
 	"locks",                 // per-task run locks
 	config.StateFileName,    // state.json (help-screen bitmask etc.)
 	config.TUIStateFileName, // tui-state.json (TUI layout state)
-	backlog.BudgetFileName,  // budget.json (runner spend limit and total)
 }
 
 // resetPlan is the pre-computed, non-destructive picture of what a factory
@@ -136,12 +134,15 @@ type worktreeTarget struct {
 }
 
 // branchTarget is one AF-created branch to prune, with the repo root git needs
-// to operate on it and the repoID whose record set planned it (the record is
-// retained when the branch could not be confirmed gone — see #3243).
+// to operate on it, the repoID whose record set planned it (the record is
+// retained when the branch could not be confirmed gone — see #3243), and the
+// record's worktree path so the branch pass can keep a branch whose worktree
+// the removal pass refused (#8142).
 type branchTarget struct {
 	repoID string
 	root   string
 	name   string
+	path   string // the record's WorktreePath; "" when the session had no AF worktree
 }
 
 type resetSessionCounts struct {
@@ -167,6 +168,10 @@ type resetSummary struct {
 	// probe failed, or the deletion itself did. Their session records are
 	// retained so a re-run can finish the cleanup (#3243).
 	unverified int
+	// branchesKept counts branches the pass deliberately skipped because their
+	// worktree was refused — the branch stays with the surviving worktree and
+	// its retained record (#8142).
+	branchesKept int
 }
 
 var resetCmd = &cobra.Command{
@@ -586,7 +591,9 @@ func planFactoryReset() (*resetPlan, error) {
 			// the default cannot un-write those records; this structural guard is
 			// what actually protects them.
 			if !r.Worktree.ExternalWorktree && branchCreatedByAF(r.Worktree) && r.Worktree.BranchName != "" {
-				plan.branches = append(plan.branches, branchTarget{repoID: repoID, root: root, name: r.Worktree.BranchName})
+				plan.branches = append(plan.branches, branchTarget{
+					repoID: repoID, root: root, name: r.Worktree.BranchName, path: r.Worktree.WorktreePath,
+				})
 			}
 		}
 	}
@@ -707,7 +714,20 @@ func executeFactoryReset(plan *resetPlan) (*resetSummary, error) {
 	// beyond the reach of any re-run.
 	branchesDeleted := 0
 	unverifiedBranches := make(map[string][]string) // repoID -> branch names not confirmed deleted
+	keptBranches := make(map[string][]string)       // repoID -> branch names kept with a refused worktree
 	for _, ref := range plan.branches {
+		// A branch whose worktree was REFUSED stays with it (#8142 C1): while
+		// the worktree's state is unproven its registration may still be live —
+		// git itself refuses `branch -D` on a checked-out branch — and deleting
+		// the branch anyway would make the removal's refusal a lie while the
+		// worktree sits on disk with nothing pointing at it. The record is
+		// retained via the blocked-worktree rule below, so a re-run after the
+		// cause clears revisits the branch too. Say so in the reset's output.
+		if ref.path != "" && worktreePathBlocked(blockedWorktrees[ref.repoID], ref.path) {
+			keptBranches[ref.repoID] = append(keptBranches[ref.repoID], ref.name)
+			errs = append(errs, fmt.Errorf("kept branch %s: its worktree %s was left in place, so the branch stays with it", ref.name, ref.path))
+			continue
+		}
 		removed, err := git.DeleteLocalBranch(ref.root, ref.name)
 		if removed {
 			branchesDeleted++
@@ -750,7 +770,10 @@ func executeFactoryReset(plan *resetPlan) (*resetSummary, error) {
 			paths, worktreeBlocked := blockedWorktrees[rid]
 			branchNames, branchUnverified := unverifiedBranches[rid]
 			if worktreeBlocked || branchUnverified {
-				kept, err := retainIncompleteInstances(rid, paths, branchNames)
+				// Kept-branch records already match a blocked worktree path;
+				// naming their branches too is a second, redundant key that
+				// keeps the record even if the path spelling ever differs.
+				kept, err := retainIncompleteInstances(rid, paths, append(branchNames, keptBranches[rid]...))
 				if err != nil {
 					errs = append(errs, fmt.Errorf("retain session records for repo %s: %w", rid, err))
 				} else {
@@ -820,16 +843,21 @@ func executeFactoryReset(plan *resetPlan) (*resetSummary, error) {
 	for _, names := range unverifiedBranches {
 		unverifiedCount += len(names)
 	}
+	keptCount := 0
+	for _, names := range keptBranches {
+		keptCount += len(names)
+	}
 	summary := &resetSummary{
-		sessions:   removedSessions.sessions,
-		archived:   removedSessions.archived,
-		tasks:      tasksRemoved,
-		projects:   projectsRemoved,
-		worktrees:  worktreesRemoved,
-		branches:   branchesDeleted,
-		corrupt:    len(plan.corruptRepoIDs),
-		blocked:    blockedCount,
-		unverified: unverifiedCount,
+		sessions:     removedSessions.sessions,
+		archived:     removedSessions.archived,
+		tasks:        tasksRemoved,
+		projects:     projectsRemoved,
+		worktrees:    worktreesRemoved,
+		branches:     branchesDeleted,
+		corrupt:      len(plan.corruptRepoIDs),
+		blocked:      blockedCount,
+		unverified:   unverifiedCount,
+		branchesKept: keptCount,
 	}
 	if len(errs) > 0 {
 		return summary, errors.Join(errs...)
@@ -850,11 +878,11 @@ func printResetPlan(out io.Writer, plan *resetPlan) {
 	}
 	fmt.Fprintf(out, "  • %d AF worktree(s) across %d repo(s)\n", plan.worktrees, len(plan.repoRoots))
 	fmt.Fprintf(out, "  • %d AF-created session branch(es)\n", plan.branchCount())
-	fmt.Fprintln(out, "  • all AF state (live sessions, archived sessions, events, logs, locks, backlog budget)")
+	fmt.Fprintln(out, "  • all AF state (live sessions, archived sessions, events, logs, locks)")
 	fmt.Fprintln(out)
 	fmt.Fprintln(out, "WILL KEEP:")
 	fmt.Fprintln(out, "  • your git repositories (working tree, .git, and your own branches)")
-	fmt.Fprintln(out, "  • daemon config: config.toml (network.listen_addr, defaults, root_agents, update_channel) and per-repo config, including each project's backlog items")
+	fmt.Fprintln(out, "  • daemon config: config.toml (network.listen_addr, defaults, root_agents, update_channel) and per-repo config, including each project's files under repos/")
 	fmt.Fprintln(out, "  • registered agent accounts and their credentials (accounts/) — log out with the agent's own CLI to remove those")
 }
 
@@ -882,6 +910,11 @@ func printResetSummary(out io.Writer, s *resetSummary) {
 			"check or a deletion failed, and a failed check does not mean the branch is gone. Each error below "+
 			"names what could not be checked. The affected session records were kept so the branches stay "+
 			"findable; fix the cause, then re-run `af reset` to finish.\n", s.unverified)
+	}
+	if s.branchesKept > 0 {
+		fmt.Fprintf(out, "  Needs attention: %d session branch(es) were kept because their worktree is still "+
+			"registered — each stays in place with it, and its session record was kept. Fix the worktree cause "+
+			"below, then re-run `af reset` to finish.\n", s.branchesKept)
 	}
 	fmt.Fprintln(out, "Preserved: your git repositories, daemon config (config.toml), and registered agent accounts (accounts/).")
 	fmt.Fprintln(out, "The supervised daemon will restart with empty session/task/project-registration state and the same config.")

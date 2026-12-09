@@ -19,11 +19,13 @@ import (
 // restored, honoring the configured worktree_root placement (#1540) exactly as
 // NewGitWorktree does at creation — routing through the shared
 // resolveWorktreePlacement. Sibling mode returns {repoParent}/{repoName}-
-// {safeTitle}; subdirectory mode returns {AF_HOME}/worktrees/{branchName}, so a
-// subdirectory user gets the worktree back where it belongs instead of stranded
-// beside the repo. branchName is the session's persisted branch (used only for
-// subdirectory placement). A numeric suffix is appended if the path is occupied,
-// and the result is validated to sit strictly inside the worktree parent (#461).
+// {safeTitle}; subdirectory mode returns {AF_HOME}/worktrees/{leaf}, where leaf
+// is the branch name collapsed into one path component by
+// subdirectoryLeafForBranch, so a subdirectory user gets the worktree back where
+// it belongs instead of stranded beside the repo. branchName is the session's
+// persisted branch (used only for subdirectory placement). A numeric suffix is
+// appended if the path is occupied, and the result is validated to sit strictly
+// inside the worktree parent (#461).
 func RestoreWorktreePath(repoPath, title, branchName string) (string, error) {
 	cfg, err := config.LoadConfig()
 	if err != nil {
@@ -194,6 +196,134 @@ func boundedRelocationPathIdentity(path string) (pathIdentity, error) {
 	}
 }
 
+// inspectRelocationPathPin probes the creation pin of the entry at path —
+// the value a delete-and-recreate at the same path cannot keep (#7900) —
+// through the same fd-anchored parent walk the identity probe uses, so a
+// raced-in symlink at a parent component cannot redirect it either. A
+// platform or filesystem that offers no pin answers 0 (see
+// worktree_identity_pin_*.go); the caller then has nothing to compare and a
+// recorded pin reads as untracked rather than falling back to the reusable
+// half of the identity.
+func inspectRelocationPathPin(path string) (int64, error) {
+	parent, _, err := openDirectoryPathFollowingLinks(filepath.Dir(path), "relocation parent")
+	if err != nil {
+		return 0, err
+	}
+	defer parent.Close()
+	pin, err := creationPin(parent, filepath.Base(path))
+	if err != nil {
+		return 0, fmt.Errorf("inspect relocation path pin %s: %w", path, err)
+	}
+	return pin, nil
+}
+
+// relocationPathPin is a test seam for filesystem metadata I/O. Production
+// always uses inspectRelocationPathPin.
+var relocationPathPin = inspectRelocationPathPin
+
+// boundedRelocationPathPin runs the pin probe behind the same hard caller
+// bound boundedRelocationPathIdentity applies: the filesystem itself may be
+// stalled, and a statx against it is no more cancellable than an fstatat.
+func boundedRelocationPathPin(path string) (int64, error) {
+	type result struct {
+		pin int64
+		err error
+	}
+	resultC := make(chan result, 1)
+	inspect := relocationPathPin // seam read at spawn: the worker may be abandoned
+	go func() {
+		pin, err := inspect(path)
+		resultC <- result{pin: pin, err: err}
+	}()
+
+	timer := time.NewTimer(relocationIdentityTimeout.Load())
+	defer timer.Stop()
+	select {
+	case observed := <-resultC:
+		return observed.pin, observed.err
+	case <-timer.C:
+		return 0, fmt.Errorf(
+			"timed out after %s while checking relocation path pin %s: %w",
+			relocationIdentityTimeout.Load(), path, context.DeadlineExceeded,
+		)
+	}
+}
+
+// boundedDestExists reports whether dest is occupied, fail-closed on an
+// inconclusive non-deadline stat exactly as pathExists does: a stat error that
+// proves neither presence nor absence (EACCES, EIO, ...) reads as "exists" so
+// an unreadable destination is never clobbered. It routes the probe through
+// BoundedStat — the same per-path flight, relocationIdentityTimeout deadline
+// and timed-out latch every other stat on this path uses — so a stalled
+// destination filesystem surfaces a deadline (latched by the caller via
+// noteDeadline and joined into ErrRelocateStateUnknown) instead of wedging
+// teardown forever in its optimistic OpArchiving/OpRestoring state (#1917).
+//
+// On a deadline it returns the deadline error rather than the fail-closed
+// "exists" answer, so noteDeadline can classify it and markRelocationStalled
+// can latch — a stall that reads as "destination exists" would be an ordinary
+// refusal the daemon finalizes over, not the state-unknown verdict the
+// teardown contract requires for a cut-off operation. Every other answered
+// error keeps pathExists's fail-closed refusal: the kernel proved nothing
+// usable, and treating an unreadable destination as free would clobber it.
+//
+// BoundedStat follows a final symlink as os.Stat did, so the probe keeps the
+// semantics pathExists had: a dest that resolves through a symlink is tested
+// at what the link points at, not at the link itself.
+func boundedDestExists(dest string) (bool, error) {
+	_, err := BoundedStat(dest)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return false, err
+	}
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	return true, nil
+}
+
+// ensureWorktreeParentForRelocation is a test seam for the destination parent
+// creation that stalls beneath the bounded worker. Production always uses
+// ensureWorktreeParent.
+var ensureWorktreeParentForRelocation = ensureWorktreeParent
+
+// boundedEnsureWorktreeParent runs ensureWorktreeParent behind the same hard
+// caller bound boundedRelocationPathIdentity applies. The destination parent
+// may live on a stalled NFS/FUSE/sshfs mount, and os.MkdirAll (plus the home
+// presence stat config.MkdirAllUnderAFHome performs) blocks just as hard as
+// os.Stat against it — so an unbounded call here wedges the session in its
+// optimistic Archiving/Restoring state before any of the bounded git steps
+// can run or report (#1917). A timeout surfaces as context.DeadlineExceeded
+// so the caller's noteDeadline latches markRelocationStalled and joins
+// ErrRelocateStateUnknown exactly as a tripped git deadline does.
+//
+// Filesystem syscalls cannot be cancelled in-process, so a truly
+// uninterruptible mount may retain one goroutine for this failed lifecycle
+// attempt; the buffered result still lets a late completion exit, while the
+// daemon and the only durable session record remain responsive.
+func boundedEnsureWorktreeParent(dest string) error {
+	type result struct{ err error }
+	resultC := make(chan result, 1)
+	ensure := ensureWorktreeParentForRelocation // seam read at spawn: the worker may be abandoned
+	go func() {
+		resultC <- result{err: ensure(dest)}
+	}()
+
+	timer := time.NewTimer(relocationIdentityTimeout.Load())
+	defer timer.Stop()
+	select {
+	case observed := <-resultC:
+		return observed.err
+	case <-timer.C:
+		return fmt.Errorf(
+			"timed out after %s while creating destination parent directory for %s: %w",
+			relocationIdentityTimeout.Load(), dest, context.DeadlineExceeded,
+		)
+	}
+}
+
 // worktreeContainsSubmodules identifies the worktree shape that `git worktree
 // move` explicitly does not support: a worktree with an INITIALIZED submodule.
 // Checking before the move keeps the manual move + repair path a deliberate
@@ -257,6 +387,8 @@ var (
 	renamePath                  = renamePathNoReplace
 	removeDirectoryTree         = removeOpenedDirectory
 	moveDirInspectClaimedSource = identityAt
+	creationPin                 = creationPinAt
+	creationPinOpened           = creationPinFile
 	copyTreeBeforeSourceOpen    = func(string) error { return nil }
 	copyTreeAfterSourceInspect  = func(string) error { return nil }
 	copyTreeAfterSymlinkCreate  = func(string) error { return nil }
@@ -484,10 +616,13 @@ func (g *GitWorktree) relocateWorktreeTo(dest, operation string, requiredClaim *
 		reportRelocationResidue(sourceClaim.AlternatePath, dest)
 		return nil
 	}
-	if pathExists(dest) {
+	if destOccupied, destStatErr := boundedDestExists(dest); destStatErr != nil {
+		noteDeadline(destStatErr)
+		return unknownIfCutOff(fmt.Errorf("cannot relocate worktree: could not establish whether destination %s exists: %w", dest, destStatErr))
+	} else if destOccupied {
 		return unknownIfCutOff(fmt.Errorf("cannot relocate worktree: destination %s already exists", dest))
 	}
-	if err := ensureWorktreeParent(dest); err != nil {
+	if err := noteDeadline(boundedEnsureWorktreeParent(dest)); err != nil {
 		return unknownIfCutOff(fmt.Errorf("failed to create destination parent directory for %s: %w", dest, err))
 	}
 	useFallback, inspectErr := worktreeContainsSubmodules(g, src)
@@ -512,7 +647,31 @@ func (g *GitWorktree) relocateWorktreeTo(dest, operation string, requiredClaim *
 	// move would otherwise strand at a vacated pathname (#3391).
 	vacated, reapErr := g.reapRelocationSourceWriters(src, dest, sourceClaim)
 	if reapErr != nil {
-		return reapErr
+		// The claim's own revalidation errors already classify themselves as
+		// state-unknown. The reap's unresolved root is the same verdict as any
+		// other deadline on this path — nothing has moved, but whether writers
+		// are positioned at the source could not be established — so it latches
+		// the stalled record and refuses as unestablished rather than reporting
+		// an ordinary answered failure (#8126).
+		if errors.Is(reapErr, ErrRelocateStateUnknown) {
+			return reapErr
+		}
+		// noteDeadline latches the stalled record only for a walk deadline
+		// (context.DeadlineExceeded). The resolver now ALSO reports the
+		// non-deadline unresolved root — a dangling symlink ancestor, or a
+		// transient EIO/ESTALE/EACCES during the walk — which is not a
+		// DeadlineExceeded and so would pass through noteDeadline unlatched,
+		// leaving unknownIfCutOff to return an ordinary answered failure the
+		// daemon would finalize (clearing the worktree pointer) on a path
+		// whose state was never established. That is the same verdict a
+		// timeout gives: the comment above promises an unresolved root latches
+		// the stalled record. Latch it here for every other reap failure too —
+		// the reap's ONLY error is an unresolved root — so unknownIfCutOff
+		// refuses as unestablished and the teardown skips finalize (#8126).
+		if !errors.Is(reapErr, context.DeadlineExceeded) {
+			g.markRelocationStalled(&sourceClaim)
+		}
+		return unknownIfCutOff(noteDeadline(reapErr))
 	}
 	if !useFallback {
 		// The record was consumed at resolution. Revalidate its ephemeral claim

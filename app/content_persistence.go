@@ -131,6 +131,15 @@ func (m *home) saveContentPaneState() error {
 		// say so once, and carry on: nothing is lost that could have been kept.
 		hp.Discard()
 		m.pendingPaneNotice = errRemoteHooksSave().Error() + " — the unsaved hook edit was discarded"
+	} else if hp.IsDirty() && m.repoRoot == "" {
+		// Registry mode (#2477): no active project, so SaveInRepoPostWorktreeCommands
+		// would hard-fail with "repo root is required to save in-repo config" on
+		// every attempt — the cycle the read-only gate at showHooksOverlay exists to
+		// prevent. This is the safety net for a pane that got dirty anyway (a stale
+		// state, or a path the open gate did not cover): mirror the remote branch —
+		// discard the unsaveable edit, say so once, and do not trap quit (#5860).
+		hp.Discard()
+		m.pendingPaneNotice = registryHooksReadOnlyReason() + " — the unsaved hook edit was discarded"
 	} else if hp.IsDirty() {
 		// Hook edits are written to the in-repo .agent-factory/config.json —
 		// the canonical location for post_worktree_commands since #800. The
@@ -145,6 +154,12 @@ func (m *home) saveContentPaneState() error {
 			// the recovery note above) so the in-memory edit survives for retry.
 			saveErr = errors.Join(saveErr, fmt.Errorf("failed to save hooks: %w", err))
 		} else {
+			// The write committed what the pane holds: advance its baseline
+			// so the pane is clean (#6790). Without this it stayed dirty for
+			// the session — every later Esc or quit re-saved the in-memory
+			// list over hooks added on disk in the meantime, and the re-read
+			// on open was skipped as a dirty-pane guard.
+			hp.MarkSaved()
 			m.store.SetHookCount(len(hp.GetCommands()))
 		}
 	}

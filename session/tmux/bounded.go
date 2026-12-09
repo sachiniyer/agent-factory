@@ -1,15 +1,16 @@
 package tmux
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
-	"os"
 	"os/exec"
-	"syscall"
+	"sync/atomic"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/cmd"
+	"github.com/sachiniyer/agent-factory/internal/execgroup"
 )
 
 // Bounded tmux control commands (#1787).
@@ -99,58 +100,61 @@ var ErrTmuxTimeout = errors.New("tmux command timed out")
 // (#5295 review).
 var ErrTmuxServerNoAnswer = errors.New("tmux server did not answer the pre-spawn has-session probe")
 
+// noTmuxConfigFiles, when set, makes every tmux invocation this process builds
+// carry -f /dev/null: inside a container the image's /etc/tmux.conf or a user's
+// ~/.tmux.conf could choose programs (default-shell, hooks, run-shell) or write
+// session environment (set-environment -g) between af's credential-mount env
+// pins and the agent's exec. `af agent-server` sets it under --no-tmux-config,
+// which the docker credential-mount path emits (#7529 R1).
+var noTmuxConfigFiles atomic.Bool
+
+// SetNoConfigFiles makes every subsequent tmux invocation skip the system and
+// user config files. The agent-server calls it once, before any session work;
+// inside a serving process it never resets.
+func SetNoConfigFiles(v bool) { noTmuxConfigFiles.Store(v) }
+
+// tmuxArgv returns the argv for a tmux invocation, prepending -f /dev/null
+// when config files are skipped. -f is a client flag: it takes effect only
+// when the call starts the server — exactly when /etc/tmux.conf or ~/.tmux.conf
+// would otherwise be read — and is ignored by calls against a running server.
+func tmuxArgv(args ...string) []string {
+	if !noTmuxConfigFiles.Load() {
+		return args
+	}
+	return append([]string{"-f", "/dev/null"}, args...)
+}
+
 // boundedTmuxCommand builds a tmux command bound to ctx. It runs in its own
 // process group so the deadline tears down the whole tree — tmux plus any child
 // that inherited the capture pipe — rather than SIGKILLing only the tmux client
 // and orphaning a child that still holds the fd (exec.CommandContext's default
 // Cancel kills just the direct process; #610/#769/#856 precedent).
 func boundedTmuxCommand(ctx context.Context, args ...string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, "tmux", args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		// Negative pid targets the whole group led by cmd.Process.Pid. A group
-		// already gone (ESRCH) maps to os.ErrProcessDone, which Wait ignores
-		// rather than reporting as a command failure.
-		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
-			if errors.Is(err, syscall.ESRCH) {
-				return os.ErrProcessDone
-			}
-			return err
-		}
-		return nil
-	}
+	cmd := exec.CommandContext(ctx, "tmux", tmuxArgv(args...)...)
+	execgroup.Lead(cmd)
 	cmd.WaitDelay = tmuxWaitDelay
 	return cmd
 }
 
-// reapTmuxGroup SIGKILLs any process that outlived the tmux client on every exit
-// path — normal completion or timeout — so a wedged server never leaves a
-// pipe-holding child behind. The group is led by tmux, which has already exited,
-// so this is ESRCH (ignored) in the common case. A nil Process means the command
-// never started (a mock executor in tests, or a failed fork), so there is nothing
-// to reap.
-func reapTmuxGroup(cmd *exec.Cmd) {
-	if cmd.Process != nil {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
-}
-
 // runTmuxBoundedWith runs a tmux command under ctx against an explicit executor,
-// discarding output. The receiver-less teardown helpers (sessionExists,
-// SessionProcessTrees) are handed a cmd.Executor rather than a TmuxSession, so
-// they cannot use the methods below; this is the same body they share.
+// discarding output. The receiver-less teardown helper sessionExists is handed
+// a cmd.Executor rather than a TmuxSession, so it cannot use the methods below;
+// this is the same body it shares.
 func runTmuxBoundedWith(ctx context.Context, cmdExec cmd.Executor, args ...string) error {
 	c := boundedTmuxCommand(ctx, args...)
+	stderr := attachStderrCapture(c)
 	err := cmdExec.Run(c)
-	reapTmuxGroup(c)
-	return normalizeWaitDelay(err)
+	// Reap any process that outlived the tmux client on every exit path, so a
+	// wedged server never leaves a pipe-holding child behind.
+	execgroup.Reap(c)
+	return graftStderrCapture(normalizeWaitDelay(err), stderr)
 }
 
 // outputTmuxBoundedWith is outputTmuxBounded against an explicit executor.
 func outputTmuxBoundedWith(ctx context.Context, cmdExec cmd.Executor, args ...string) ([]byte, error) {
 	c := boundedTmuxCommand(ctx, args...)
 	out, err := cmdExec.Output(c)
-	reapTmuxGroup(c)
+	execgroup.Reap(c)
 	return out, normalizeWaitDelay(err)
 }
 
@@ -183,8 +187,38 @@ func (t *TmuxSession) outputTmuxBounded(ctx context.Context, args ...string) ([]
 func runTmuxBoundedStdin(ctx context.Context, cmdExec cmd.Executor, r io.Reader, args ...string) error {
 	c := boundedTmuxCommand(ctx, args...)
 	c.Stdin = r
+	stderr := attachStderrCapture(c)
 	err := cmdExec.Run(c)
-	reapTmuxGroup(c)
+	execgroup.Reap(c)
+	return graftStderrCapture(err, stderr)
+}
+
+// attachStderrCapture points c's stderr at a fresh buffer when the caller did
+// not set one — Run leaves a nil Stderr connected to the null device, so tmux's
+// reason would be discarded. stderr is the only place tmux's reason lives:
+// missingTmuxSession, NoServerRunning and CommandDiagnostic all read it off
+// *exec.ExitError.Stderr, which only (*exec.Cmd).Output populates.
+func attachStderrCapture(c *exec.Cmd) *bytes.Buffer {
+	if c.Stderr != nil {
+		return nil
+	}
+	buf := &bytes.Buffer{}
+	c.Stderr = buf
+	return buf
+}
+
+// graftStderrCapture copies the capture onto the command's *exec.ExitError —
+// the field Output would have filled — so Run-executed failures carry tmux's
+// own words. An error without an ExitError (deadline, exec failure) has no
+// place to put it and is returned untouched.
+func graftStderrCapture(err error, stderr *bytes.Buffer) error {
+	if stderr == nil || stderr.Len() == 0 {
+		return err
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && len(exitErr.Stderr) == 0 {
+		exitErr.Stderr = stderr.Bytes()
+	}
 	return err
 }
 

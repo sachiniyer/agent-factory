@@ -56,6 +56,13 @@ type AgentHandoff struct {
 	// reading a ledger written by a future af still learns whether a human was in
 	// the loop, rather than inferring it from the af version.
 	Automatic bool `json:"automatic,omitempty"`
+	// Conversation is what the incoming agent can read of the outgoing
+	// conversation: the carry a same-agent account swap committed, or the reason
+	// it starts fresh. Written when the swap's delivery obligation retires — the
+	// outcome is only final once no re-plan can still demote it — so a recorded
+	// entry answers the handoff's conversation question after the pending record
+	// is gone (#6768).
+	Conversation HandoffConversation `json:"conversation,omitzero"`
 }
 
 // HandoffSwap is the process-local transaction token returned when the ledger
@@ -71,6 +78,11 @@ type HandoffSwap struct {
 	previousAccount      string
 	previousAccountAgent string
 	previousAuto         bool
+	// previousLimitWall is the rollback-only copy of the retired wall shadow
+	// the speculative record mutation drops with the generation bump: when the
+	// runtime swap never completes, the outgoing runtime still runs and its
+	// wall claims remain provable, so the shadow comes back on revert (#6972).
+	previousLimitWall limitWallClaim
 	// crossAgent is admission's verdict on whether this swap changed the agent,
 	// threaded to the mission brief so Render honors it instead of re-deriving
 	// sameness from From == To. A program_overrides redirect can make the two
@@ -134,7 +146,10 @@ func (i *Instance) ValidateHandoffTarget(target string) error {
 	// does config I/O and must not run under i.mu.
 	effective := ""
 	if tmux.IsSupportedProgram(target) {
-		effective = handoffEffectiveAgent(i, target)
+		var err error
+		if effective, err = handoffEffectiveAgent(i, target); err != nil {
+			return fmt.Errorf("cannot hand off to %s: %w", target, err)
+		}
 	}
 	i.mu.RLock()
 	defer i.mu.RUnlock()
@@ -232,7 +247,7 @@ func (i *Instance) CurrentAgentName() string {
 // axes it was read beside.
 func (i *Instance) canHandoffLocked() bool {
 	return i.capabilitiesLocked().Handoff &&
-		i.lifecycleViewLocked().ValidateRuntimeAction(RuntimeActionHandoff) == nil
+		i.lifecycleViewLocked().AdmitsRuntimeAction(RuntimeActionHandoff)
 }
 
 // currentAgentNameLocked is CurrentAgentName's already-locked half, for callers
@@ -266,7 +281,7 @@ func (i *Instance) currentAgentNameLocked() string {
 // irreversible teardown and cheap to test on its own.
 //
 // Clearing Tab.Conversation is load-bearing, not tidiness. respawn feeds the
-// program through prepareResumeConversation, which would otherwise hand the
+// program through prepareExactResumeConversation, which would otherwise hand the
 // INCOMING agent the outgoing agent's recorded conversation id. That specific
 // call is already guarded (ResumeProgramWithConversationID refuses a
 // provider mismatch), but leaving a stale codex id on a tab now running claude
@@ -279,7 +294,10 @@ func (i *Instance) SwapAgentProgram(target, reason, headSHA string, automatic bo
 	target = strings.TrimSpace(target)
 	// Resolve the effective agent before the lock — resolveProgramForAgent does
 	// config I/O and must not run under i.mu.
-	effectiveAgent := handoffEffectiveAgent(i, target)
+	effectiveAgent, err := handoffEffectiveAgent(i, target)
+	if err != nil {
+		return HandoffSwap{}, fmt.Errorf("cannot hand off to %s: %w", target, err)
+	}
 
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -325,7 +343,7 @@ func (i *Instance) RecordHandoffSwap(target, effectiveAgent, reason, headSHA str
 // holding i.mu must not invoke it. Where a frozen AgentSwapPlan exists its
 // EffectiveAgent is the same answer computed once, and preferred: a
 // re-resolution could see a different config than the plan already froze.
-func handoffEffectiveAgent(i *Instance, target string) string {
+func handoffEffectiveAgent(i *Instance, target string) (string, error) {
 	return HandoffEffectiveAgentForPath(i.Path, target)
 }
 
@@ -336,6 +354,11 @@ func handoffEffectiveAgent(i *Instance, target string) string {
 // Instance, so a picker classifies a target by the agent its command launches,
 // never by the enum the request happened to name (#4430 review).
 //
+// Every consumer is an admission or launch decision, so it fails with a
+// *ProjectConfigUnknownError rather than classify the target against the global
+// config when the project's cannot be read (#7077). Read-only pickers use
+// HandoffEffectiveAgentsForPathInspection instead.
+//
 // The answer comes from the credential-boundary parser — the same
 // AgentForCommand the account selection and launch checks use — because every
 // consumer of this value decides whether an ACCOUNT can follow the target, and
@@ -344,8 +367,12 @@ func handoffEffectiveAgent(i *Instance, target string) string {
 // (`bash`) answers "": the target is non-scopable, and callers must not fall
 // back to the enum — an enum answer would offer --account remedies that can
 // never succeed (#4430 review round 3).
-func HandoffEffectiveAgentForPath(path, target string) string {
-	return sessionenv.AgentForCommand(resolveProgramForPath(path, target))
+func HandoffEffectiveAgentForPath(path, target string) (string, error) {
+	program, err := resolveProgramForPath(path, target)
+	if err != nil {
+		return "", err
+	}
+	return sessionenv.AgentForCommand(program), nil
 }
 
 // HandoffEffectiveAgentsForPathInspection answers HandoffEffectiveAgentForPath
@@ -404,6 +431,22 @@ func (i *Instance) handoffStorageCheckpoint() InstanceData {
 	return data
 }
 
+// HandoffCheckpointBeforeStart is the durable record of a handoff whose
+// outgoing runtime is confirmed stopped and whose incoming runtime is about to
+// start (#7215): the post-swap projection (handoffStorageCheckpoint), naming the
+// incoming Program and conversation, with the outgoing runtime's idle facts and
+// launch claim dropped. That claim describes a process that is gone, and the
+// incoming one has not launched, so the record claims no runtime: a reattach
+// after a crash past the start then has nothing of the outgoing agent's to
+// distrust and comes back as Program, and a restore re-resolves it from there.
+func (i *Instance) HandoffCheckpointBeforeStart() InstanceData {
+	data := i.handoffStorageCheckpoint().WithoutIdleEvidence()
+	data.RuntimeProgram = ""
+	data.RuntimePID, data.RuntimeStartID = 0, 0
+	data.CaptureRuntimePID, data.CaptureRuntimeStartID = 0, 0
+	return data
+}
+
 // recordHandoffSwapLocked takes crossAgent from its caller rather than
 // re-deriving it: the decision belongs to the admission that froze the launch
 // plan. An account-only request's target is the current agent's IDENTITY, not
@@ -451,12 +494,19 @@ func (i *Instance) recordHandoffSwapLocked(target, effectiveAgent string, crossA
 		previousAccount:      i.Account,
 		previousAccountAgent: i.accountAgent,
 		previousAuto:         i.accountAutoSelected,
+		previousLimitWall:    i.lastLimitWall,
 		crossAgent:           crossAgent,
 		effectiveTo:          effectiveAgent,
 	}
 	i.Tabs[0].Handoffs = append(i.Tabs[0].Handoffs, entry)
 	i.touchLocked()
 	i.Tabs[0].Conversation = AgentConversationData{}
+	// The reported handle belongs to the outgoing agent's runtime; retiring it
+	// with the live slot keeps a post-swap checkpoint (handoffStorageCheckpoint)
+	// from serializing the outgoing id into AgentConversation, where it would
+	// outlive a daemon restart and let a reattach hand the incoming agent the
+	// wrong conversation (the toInstanceDataLocked reattach fallback).
+	i.reportedConversation = AgentConversationData{}
 	// Same-agent (account-only) handoffs retain the exact configured command for
 	// subsequent restarts — its override still produces the running command, and
 	// the detected agent enum is only the ledger's identity. A cross-agent swap
@@ -492,6 +542,7 @@ func (i *Instance) recordHandoffSwapLocked(target, effectiveAgent string, crossA
 	// already waiting on a rollout must not refill the live slot after this record
 	// has been rewritten for the incoming agent.
 	i.agentRuntimeGeneration++
+	i.retireLimitWallShadowOnRuntimeReplaceLocked()
 
 	return swap, nil
 }
@@ -529,6 +580,11 @@ func (i *Instance) RevertHandoff(swap HandoffSwap) error {
 	i.Tabs[0].Handoffs = i.Tabs[0].Handoffs[:n-1]
 	i.touchLocked()
 	i.Tabs[0].Conversation = swap.From
+	if swap.From.HasID() {
+		// The revert restores a recorded conversation: a parked capture
+		// baseline's purpose — getting one recorded — is already met (#6946).
+		i.pendingConversationCapture = nil
+	}
 	if i.Program != swap.previousProgram {
 		i.Program = swap.previousProgram
 		i.touchLocked()
@@ -552,6 +608,27 @@ func (i *Instance) RevertHandoff(swap HandoffSwap) error {
 	// make a token from the abandoned target indistinguishable from the restored
 	// outgoing runtime.
 	i.agentRuntimeGeneration++
+	// But the runtime itself never changed: the outgoing pane still runs, so
+	// its wall claims remain provable where a real replacement's would not.
+	// Restore the shadow the speculative bump dropped, and re-pin both claims
+	// to the advanced generation — the emitting process is unchanged, only the
+	// capture token moved. Without the re-pin the row's own unchanged banner
+	// reads as a new emission and re-mints/replays its claim (#6972, Codex).
+	if i.lastLimitWall == (limitWallClaim{}) {
+		i.lastLimitWall = swap.previousLimitWall
+	}
+	if i.lastLimitWall.agent != "" {
+		i.lastLimitWall.runtimePID = i.runtimePID
+		i.lastLimitWall.runtimeStartID = i.runtimeStartID
+		i.lastLimitWall.runtimeGen = i.agentRuntimeGeneration
+		i.limitWallUnpersisted = true
+	}
+	if i.liveness == LiveLimitReached {
+		i.limitWallRuntimePID = i.runtimePID
+		i.limitWallRuntimeStartID = i.runtimeStartID
+		i.limitWallRuntimeGen = i.agentRuntimeGeneration
+		i.limitWallUnpersisted = true
+	}
 	return nil
 }
 
@@ -588,4 +665,40 @@ func (i *Instance) handoffUnsettledAccountError(plan AgentSwapPlan) error {
 		"session %q still records account %q on a handoff to %s, which cannot carry an account scope — "+
 			"the session record must drop the scope before the runtime changes",
 		i.Title, account, incoming)
+}
+
+// ManualAccountSwapProgram decides which program a manual account swap
+// launches: agent's own command for a cross-agent handoff, the recorded
+// program otherwise. The daemon asks it once, at admission, and hands the same
+// crossAgent to ValidateManualAccountSwap and SelectAccountForHandoff so the
+// frozen launch and the record cannot disagree.
+//
+// "Same agent" is HandoffTargetIsCurrent, the same-target guard's predicate:
+// with program_overrides.aider = "codex" running a codex pane, `--to codex`
+// whose own override resolves to aider is CROSS-agent, while `--to aider` is
+// the same-agent account change despite the enum differing from Program.
+//
+// accountOnly (no --to) is same-agent by construction and skips the predicate.
+// Its agent is the running IDENTITY, not an enum whose override produced the
+// pane, so resolving it through its own override answers a question nobody
+// asked: with program_overrides.claude = "codex" and program_overrides.codex =
+// "gemini", a claude-configured codex pane would read "codex" as a gemini
+// launch and turn `--account work` into a cross-agent handoff (#4430 review).
+// Resolution does config I/O, so this must not run under i.mu. It fails, rather
+// than classify the target against the global config, when the project's config
+// cannot be read (#7077).
+func (i *Instance) ManualAccountSwapProgram(agent string, accountOnly bool) (program string, crossAgent bool, err error) {
+	program = i.AgentProgram()
+	agent = strings.TrimSpace(agent)
+	if accountOnly || agent == "" {
+		return program, false, nil
+	}
+	effective, err := handoffEffectiveAgent(i, agent)
+	if err != nil {
+		return "", false, err
+	}
+	if HandoffTargetIsCurrent(i.CurrentAgentName(), agent, effective, program) {
+		return program, false, nil
+	}
+	return agent, true, nil
 }
