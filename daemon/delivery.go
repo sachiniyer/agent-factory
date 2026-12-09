@@ -150,6 +150,58 @@ func isNotAttemptedErr(err error) bool {
 	return err != nil && (errors.Is(err, errNotAttempted) || strings.Contains(err.Error(), notDeliveredMarker))
 }
 
+// The target-lost refusals (#8150): the two wire phrases a Lost/Dead session's
+// delivery refusal carries, from both transports that produce it
+// (prompt_target_liveness.go over the control socket, stream_liveness.go over
+// the agent websocket). Like notDeliveredMarker the match is on text because
+// the delivery reaches the manager over net/rpc, which flattens any type. The
+// phrases are specific to the Lost/Dead states — the Archived and not-running
+// refusals carry different prose — so a "recover the session" verdict is the
+// only error this ever counts toward the task's consecutive-refusal run.
+func isTargetNotLiveErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(err.Error(), "is Lost; prompt not delivered") ||
+		strings.Contains(err.Error(), "is Dead; prompt not delivered")
+}
+
+// targetLostMarkedError wraps a Lost/Dead refusal whose recording crossed the
+// consecutive-refusal threshold: the row's last_run_status was already stamped
+// "target-lost" under the store lock, so the cron fire's error-exit defer must
+// not overwrite the marker with the generic "errored:" line. The wrapped error
+// keeps the notAttempted tag so the watch paths still refund the rate slot.
+type targetLostMarkedError struct{ err error }
+
+func (e *targetLostMarkedError) Error() string { return e.err.Error() }
+func (e *targetLostMarkedError) Unwrap() error { return e.err }
+
+func isTargetLostMarkedErr(err error) bool {
+	var m *targetLostMarkedError
+	return errors.As(err, &m)
+}
+
+// errTargetBackedOff marks a delivery skipped while the task's lost-target
+// backoff window is still open (#8150): nothing was attempted, and the caller
+// handles it as a hold, not a failure — the scheduler logs nothing, the watch
+// drainer parks the head until the window's named end, and a manual `af tasks
+// trigger` reports the window rather than a silent skip.
+var errTargetBackedOff = errors.New("target session is marked lost; deliveries backed off")
+
+// targetBackedOffError carries the window's end so the drainer can sleep until
+// exactly it instead of polling on a fixed cadence. Is answers both its own
+// sentinel and errNotAttempted: a gated attempt provably delivered nothing,
+// the same rule the pre-flight family is built on (tearingDownError).
+type targetBackedOffError struct{ next time.Time }
+
+func (e *targetBackedOffError) Error() string {
+	return fmt.Sprintf("%v until %s", errTargetBackedOff, e.next.Format(time.RFC3339))
+}
+
+func (e *targetBackedOffError) Is(target error) bool {
+	return target == errTargetBackedOff || target == errNotAttempted
+}
+
 // deferWhileAttached reports whether an automated delivery must be held because a
 // TUI is attached full-screen to the target (#1586). Every SendPrompt delivery
 // path routes through this: the fast "exists" path AND both wait-then-send paths

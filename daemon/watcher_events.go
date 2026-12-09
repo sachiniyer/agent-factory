@@ -97,6 +97,13 @@ func (w *taskWatcher) handleEvent(line string, tail *tailBuffer) {
 			// quietly.
 			w.releaseEventSlot()
 			log.InfoLog.Printf("watch task %s: target session attached; deferring event until detach (#1586)", w.taskID)
+		case errors.Is(err, errTargetBackedOff):
+			// Held while the lost-target backoff window is open (#8150): the
+			// event queues for the next permitted attempt and says nothing —
+			// the drainer's own park notice announces the hold, and one line
+			// per gated event is the spam the marker exists to end. The typed
+			// refusal delivered nothing, so the rate slot is refunded.
+			w.releaseEventSlot()
 		case errors.Is(err, errAtConcurrencyLimit):
 			// Not a failure either: the task is at its max_concurrent_runs cap
 			// (#1892), so nothing was created. Refund the rate slot for the same
@@ -199,6 +206,15 @@ func deliverWatchEventWithOptions(taskID, line string, options watchDeliveryOpti
 	}
 	if !t.Enabled {
 		return notAttempted(fmt.Errorf("task %s is disabled", taskID))
+	}
+	// A task whose target is marked lost paces deliveries to one attempt per
+	// TargetLostBackoff (#8150) — the same gate the cron fire consults, read
+	// off the row this call already re-loaded. Inside the window the attempt
+	// is a hold carrying the window's end: the drainer parks the head until it
+	// opens, and the typed refusal refunds its rate slot like every delivery
+	// that provably sent nothing.
+	if next, gated := task.BackedOffToLostTarget(*t, time.Now()); gated {
+		return &targetBackedOffError{next: next}
 	}
 	prompt := task.RenderWatchPrompt(t.Prompt, line)
 	if strings.TrimSpace(prompt) == "" {

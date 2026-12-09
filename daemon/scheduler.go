@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -82,7 +83,13 @@ func newTaskScheduler() *taskScheduler {
 		parse:     task.ParseCron,
 		runTask: func(taskID string) {
 			if err := RunTask(taskID, task.ProjectExpectation{}); err != nil {
-				log.WarningLog.Printf("scheduled task %s failed to run: %v", taskID, err)
+				// A fire skipped for the lost-target backoff is a hold, not a
+				// failure (#8150): the row already reads "target-lost", and one
+				// warning per skipped occurrence on a frequent cron is the log
+				// spam the backoff exists to end.
+				if !errors.Is(err, errTargetBackedOff) {
+					log.WarningLog.Printf("scheduled task %s failed to run: %v", taskID, err)
+				}
 			}
 		},
 	}

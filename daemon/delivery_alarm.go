@@ -54,6 +54,12 @@ func (w *taskWatcher) recordDeliveryResult(now time.Time, err error) {
 		// at its own configured cap and the pipeline is working exactly as asked.
 		// Alarming on it would fire the delivery-failure alarm on every healthy
 		// task that ever saturates its cap.
+		//
+		// A lost-target backoff hold (#8150) deliberately does NOT clear the
+		// run: the typed refusal skips the network attempt, but the pipeline is
+		// still broken — every permitted attempt inside the window is refused —
+		// so the banner stays up as the operator-facing signal while the row's
+		// "target-lost" marker explains why the rate fell to a crawl.
 		w.deliverFailSince = time.Time{}
 		w.deliverFailCount = 0
 		w.deliverFailErr = ""

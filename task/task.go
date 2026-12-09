@@ -148,6 +148,13 @@ type Task struct {
 	// definition field: create clears a client-supplied value and updates cannot
 	// patch it. Queue overflow/expiry has separate semantics and is not included.
 	DroppedEvents int `json:"dropped_events,omitempty"`
+	// TargetLostRefusals counts the CONSECUTIVE deliveries refused because the
+	// target session was Lost or Dead (#8150). Daemon-owned like DroppedEvents:
+	// create clears a client-supplied value, updates cannot patch it — a
+	// retarget resets it — and a delivery that reaches the target clears it via
+	// ClearTargetLostRefusals. At TargetLostRefusalThreshold the daemon stamps
+	// last_run_status "target-lost" and paces retries at TargetLostBackoff.
+	TargetLostRefusals int `json:"target_lost_refusals,omitempty"`
 	// Audit is the bounded trail of mutations to this task — the one field here
 	// that is a HISTORY rather than a current value, and the only way to answer
 	// "did someone turn this off?" (#3623). Written by the store inside the same
