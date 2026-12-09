@@ -451,8 +451,15 @@ func (h helpTypeInstanceStart) toContent() string {
 		runLine = "• Agent process running in the sandbox"
 		managing = nil
 	}
+	// The actions row leads the card, directly under the title: at 80x24 the
+	// card outgrows the overlay frame, and as the tail it sat below the scroll
+	// fold — the only dismiss affordance was the one line the user could not
+	// see (#8231). The general help keeps its "Close:" line in the header for
+	// the same reason.
 	lines := []string{
 		titleStyle.Render("Session created"),
+		headerStyle.Render("Actions:"),
+		firstRunActionLine("enter continue · esc close"),
 		"",
 		descStyle.Render("New session created:"),
 		descStyle.Render(fmt.Sprintf(branchLine,
@@ -464,9 +471,6 @@ func (h helpTypeInstanceStart) toContent() string {
 	lines = append(lines, managing...)
 	lines = append(lines, tabHelp,
 		keyStyle.Render(helpKey(keys.KeyKill))+descStyle.Render("     - Permanently delete the session"),
-		"",
-		headerStyle.Render("Actions:"),
-		firstRunActionLine("enter continue · esc close"),
 	)
 	return lipgloss.JoinVertical(lipgloss.Left, lines...)
 }
@@ -474,6 +478,9 @@ func (h helpTypeInstanceStart) toContent() string {
 func (h helpTypeInstanceAttach) toContent() string {
 	lines := []string{
 		titleStyle.Render("Attaching to session"),
+		// The actions row leads (#8231): on an overflowing card a trailing
+		// hint is invisible until the user has scrolled to the tail.
+		firstRunActionLine("enter attach full-screen · esc cancel"),
 		"",
 		descStyle.Render("The attached program owns input and scrolling."),
 		descStyle.Render("AF's ") + keyStyle.Render(helpKey(keys.KeyShiftUp)+"/"+helpKey(keys.KeyShiftDown)) + descStyle.Render(" pane scrolling works only in navigation mode."),
@@ -483,7 +490,6 @@ func (h helpTypeInstanceAttach) toContent() string {
 	}
 	lines = append(lines,
 		"",
-		firstRunActionLine("enter attach full-screen · esc cancel"),
 		descStyle.Render("Detach later with ")+keyStyle.Render(tmux.DetachKeyDisplay),
 	)
 	return lipgloss.JoinVertical(lipgloss.Left, lines...)
@@ -492,6 +498,12 @@ func (h helpTypeInstanceAttach) toContent() string {
 func (h helpTypeInteractive) toContent() string {
 	content := lipgloss.JoinVertical(lipgloss.Left,
 		titleStyle.Render("Interactive pane"),
+		// The same actions row as the "Session created" screen (#7408): the
+		// overlay is a modal, so it must name its way out — and it leads so the
+		// named keys stay on the first page when the card overflows (#8231).
+		// Both keys close it and continue into the pane; neither reaches the
+		// pane (#4722).
+		firstRunActionLine("enter continue · esc close"),
 		"",
 		descStyle.Render("All keys, including tab, go to the pane."),
 		descStyle.Render("The pane’s keyboard label shows where you type."),
@@ -499,11 +511,6 @@ func (h helpTypeInteractive) toContent() string {
 		"",
 		descStyle.Render("Press ")+keyStyle.Render(helpKey(keys.KeyExitInteractive))+descStyle.Render(" to navigate."),
 		descStyle.Render("Attach full-screen with ")+keyStyle.Render(helpKey(keys.KeyAttach))+descStyle.Render(" in navigation mode."),
-		"",
-		// The same actions row as the "Session created" screen (#7408): the
-		// overlay is a modal, so it must name its way out. Both keys close it
-		// and continue into the pane; neither reaches the pane (#4722).
-		firstRunActionLine("enter continue · esc close"),
 	)
 	return content
 }
