@@ -32,11 +32,12 @@ func (s *TaskPane) validateForm() (string, int) {
 	if strings.TrimSpace(s.editName.Value()) == "" {
 		return "name is required", taskFocusName
 	}
-	if s.editTriggerIsWatch {
+	switch s.editTrigger {
+	case editTriggerWatch:
 		if strings.TrimSpace(s.editWatch.Value()) == "" {
 			return "watch command is required", taskFocusTriggerValue
 		}
-	} else {
+	case editTriggerCron:
 		// The schedule picker owns the generated cron and its own validation
 		// (a weekly needs a day, custom needs a valid expression); it round-
 		// trips the same task.ValidateCronExpr gate the raw field used (#2057).
@@ -45,6 +46,15 @@ func (s *TaskPane) validateForm() (string, int) {
 		}
 		if strings.TrimSpace(s.editPrompt.Value()) == "" {
 			return "prompt must be non-empty", taskFocusPrompt
+		}
+	default:
+		// "none" carries no value to check — but only a disabled task may save
+		// without a trigger (task.ValidateTrigger requires exactly one once
+		// enabled), so an enabled task pointed at none is refused here rather
+		// than by the daemon. Create mode never reaches this arm: its selector
+		// omits none entirely.
+		if s.creating || (s.selectedTaskInRange() && s.tasks[s.selectedIdx].Enabled) {
+			return "an enabled task needs a trigger — pick cron or watch, or press x to disable it", taskFocusTrigger
 		}
 	}
 
@@ -98,15 +108,20 @@ func (s *TaskPane) validateForm() (string, int) {
 // schedule picker's Custom/raw-cron cell is a free-text input that r/x/D must
 // reach — so the verbs never fire while the trigger value is focused.
 func (s *TaskPane) textFocusStop() bool {
-	return textStopAt(s.focusIndex, s.capApplies())
+	return textStopAt(s.focusIndex, s.capApplies(), s.editTrigger != editTriggerNone)
 }
 
 // textStopAt is the pure form of textFocusStop. capApplies is whether the form's
-// current shape carries a run cap, which decides if the cap row is a text stop.
-func textStopAt(focusIndex int, capApplies bool) bool {
+// current shape carries a run cap, which decides if the cap row is a text stop;
+// hasTriggerValue is whether the trigger-value row holds an input at all — a
+// "none" trigger renders a reason line instead, so the stop routes verbs like a
+// selector.
+func textStopAt(focusIndex int, capApplies bool, hasTriggerValue bool) bool {
 	switch focusIndex {
-	case taskFocusName, taskFocusTriggerValue, taskFocusPrompt, taskFocusTarget, taskFocusHost, taskFocusPath:
+	case taskFocusName, taskFocusPrompt, taskFocusTarget, taskFocusHost, taskFocusPath:
 		return true
+	case taskFocusTriggerValue:
+		return hasTriggerValue
 	case taskFocusMaxRuns:
 		// The cap row is a live text input only when the shape carries one;
 		// inapplicable it renders a reason line and routes verbs like a
@@ -227,11 +242,13 @@ func (s *TaskPane) handleEditMode(msg tea.KeyMsg) bool {
 		case taskFocusTrigger:
 			s.handleTriggerKey(msg)
 		case taskFocusTriggerValue:
-			if s.editTriggerIsWatch {
+			switch s.editTrigger {
+			case editTriggerWatch:
 				s.editWatch, _ = s.editWatch.Update(msg)
-			} else {
+			case editTriggerCron:
 				s.schedule.handleKey(msg)
 			}
+			// editTriggerNone has no value input — the row is explanatory.
 		case taskFocusPrompt:
 			s.editPrompt, _ = s.editPrompt.Update(msg)
 		case taskFocusTarget:
@@ -256,15 +273,24 @@ func (s *TaskPane) handleEditMode(msg tea.KeyMsg) bool {
 	return true
 }
 
-// handleTriggerKey moves the trigger-type selector: cron sits on the left,
-// watch on the right. Other keys are ignored so the selector behaves like a
-// list, not a free-text input.
+// handleTriggerKey moves the trigger-type selector: cron, watch, then none.
+// Create mode stops at watch — a new task is armed on create, which requires a
+// trigger, so "none" is an edit-mode choice only. Other keys are ignored so
+// the selector behaves like a list, not a free-text input.
 func (s *TaskPane) handleTriggerKey(msg tea.KeyMsg) {
+	last := editTriggerNone
+	if s.creating {
+		last = editTriggerWatch
+	}
 	switch msg.String() {
 	case "left", "h", "up", "k":
-		s.editTriggerIsWatch = false
+		if s.editTrigger > 0 {
+			s.editTrigger--
+		}
 	case "right", "l", "down", "j":
-		s.editTriggerIsWatch = true
+		if s.editTrigger < last {
+			s.editTrigger++
+		}
 	}
 }
 
@@ -324,13 +350,13 @@ func (s *TaskPane) updateEditFocus() {
 	s.editPath.Blur()
 	// The schedule picker is active only while it is the focused trigger value
 	// on a cron task; blur it otherwise so its raw-cron cursor stays hidden.
-	s.schedule.setFocused(s.focusIndex == taskFocusTriggerValue && !s.editTriggerIsWatch)
+	s.schedule.setFocused(s.focusIndex == taskFocusTriggerValue && s.editTrigger == editTriggerCron)
 
 	switch s.focusIndex {
 	case taskFocusName:
 		s.editName.Focus()
 	case taskFocusTriggerValue:
-		if s.editTriggerIsWatch {
+		if s.editTrigger == editTriggerWatch {
 			s.editWatch.Focus()
 		}
 	case taskFocusPrompt:
@@ -383,8 +409,9 @@ func (s *TaskPane) renderEditMode() string {
 	s.editPath.Width = inputWidth
 
 	// The prompt's role depends on the trigger: cron tasks require it, watch
-	// tasks default each event to the raw emitted line.
-	if s.editTriggerIsWatch {
+	// tasks default each event to the raw emitted line, and a triggerless
+	// draft has nothing that consumes it.
+	if s.editTrigger == editTriggerWatch {
 		s.editPrompt.Placeholder = "Optional · {{line}} inserts the event"
 	} else {
 		s.editPrompt.Placeholder = "Enter task prompt…"
@@ -448,20 +475,28 @@ func (s *TaskPane) renderEditMode() string {
 	b.WriteString(fieldErr(taskFocusTrigger))
 	markEnd(taskFocusTrigger)
 	markStart(taskFocusTriggerValue)
-	if s.editTriggerIsWatch {
+	switch s.editTrigger {
+	case editTriggerWatch:
 		b.WriteString(label("Watch:"))
 		b.WriteString(s.editWatch.View())
-	} else {
+	case editTriggerCron:
 		// The picker renders its own multi-line block (type selector,
 		// contextual inputs, preview, read-only cron) in place of the raw field.
 		b.WriteString(s.schedule.render())
+	default:
+		// No value input exists for "none" — the row says what it means,
+		// the same way the cap row renders its inapplicable reason.
+		b.WriteString(label("Value:"))
+		b.WriteString(hintStyle.Render(s.wrapFieldText("none — the task saves with no trigger")))
 	}
 	b.WriteString("\n")
 	b.WriteString(fieldErr(taskFocusTriggerValue))
 	markEnd(taskFocusTriggerValue)
 	markStart(taskFocusPrompt)
 	b.WriteString(labelStyle.Render("Prompt:"))
-	if s.editTriggerIsWatch {
+	if s.editTrigger != editTriggerCron {
+		// Only the cron arm refuses an empty prompt — a watch falls back to
+		// the event line, and a triggerless draft has nothing to deliver yet.
 		b.WriteString(hintStyle.Render(" (optional)"))
 	}
 	b.WriteString("\n")
@@ -568,7 +603,7 @@ func (s *TaskPane) renderEditMode() string {
 				"tab next · esc list",
 				"esc list",
 			}
-			if s.focusIndex == taskFocusTriggerValue && !s.editTriggerIsWatch {
+			if s.focusIndex == taskFocusTriggerValue && s.editTrigger == editTriggerCron {
 				tiers = tiers[1:]
 			}
 		} else {
@@ -705,7 +740,12 @@ func (s *TaskPane) renderTriggerSelector() string {
 			return normalStyle.Render("  " + name)
 		}
 	}
-	out := option("cron", !s.editTriggerIsWatch) + "  " + option("watch", s.editTriggerIsWatch)
+	out := option("cron", s.editTrigger == editTriggerCron) + "  " + option("watch", s.editTrigger == editTriggerWatch)
+	if !s.creating {
+		// "none" exists because a disabled task may carry no trigger at all;
+		// a new task is armed on create and always needs one.
+		out += "  " + option("none", s.editTrigger == editTriggerNone)
+	}
 	if focused {
 		out += hintStyle.Render("   ←/→ switch")
 	}
@@ -753,7 +793,10 @@ func (s *TaskPane) renderOnCompleteSelector() string {
 // task.CapUnavailableReason — the same words the daemon's validator gives and
 // the web modal shows (#4180).
 func (s *TaskPane) renderCapField() string {
-	if reason := task.CapUnavailableReason(s.editTriggerIsWatch, s.editTarget.Value()); reason != "" {
+	if s.editTrigger == editTriggerNone {
+		return DialogHintStyle().Render(s.wrapFieldText("The task has no trigger."))
+	}
+	if reason := task.CapUnavailableReason(s.editTrigger == editTriggerWatch, s.editTarget.Value()); reason != "" {
 		return DialogHintStyle().Render(s.wrapFieldText(reason))
 	}
 	return s.editMaxRuns.View()

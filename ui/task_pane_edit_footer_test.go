@@ -183,7 +183,7 @@ func footerRows(tp *TaskPane) []string {
 func focusTextStop(tp *TaskPane, stop int) bool {
 	tp.focusIndex = stop
 	tp.updateEditFocus()
-	return textStopAt(stop, tp.capApplies())
+	return textStopAt(stop, tp.capApplies(), tp.editTrigger != editTriggerNone)
 }
 
 // TestTaskPaneTextStopFooterListsNoVerbKey is the #6400 regression, stated as
