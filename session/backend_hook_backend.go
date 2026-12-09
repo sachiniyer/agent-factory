@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/internal/shellsuggest"
 	"github.com/sachiniyer/agent-factory/log"
@@ -130,6 +131,15 @@ func (hookRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 		return ProvisionResult{}, fmt.Errorf("backend=hook: %w", err)
 	}
 	hooks := *resolved.RemoteHooks
+	// The operator's injected environment (#8236): hooks have no listed host,
+	// so only the global set applies — resolved before launch_cmd/provision_cmd
+	// run, so a missing name is a create-time error that runs nothing on the
+	// operator's infrastructure. Delivery is through the hook's own process
+	// environment — never argv — and forwarding onward is the script's job
+	// (docs/remote-hooks.md).
+	if _, err := injectRemoteEnv(&spec, resolved, nil, "backend=hook"); err != nil {
+		return ProvisionResult{}, err
+	}
 	p := &hookProvisioner{
 		hooks: hooks,
 		spec:  spec,
@@ -146,9 +156,19 @@ func (hookRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 		// The ssh-host contract (#2847): the script makes a machine and says how
 		// to reach it; af runs the agent-server itself over the sandbox transport.
 		// Teardown is still delete_cmd, so the reap path below is shared verbatim.
-		return p.provisionHostOrReap()
+		res, err := p.provisionHostOrReap()
+		if err != nil {
+			return res, err
+		}
+		res.RemoteEnv = remoteenv.Entries(spec.InjectedEnv)
+		return res, nil
 	}
-	return p.provisionOrReap()
+	res, err := p.provisionOrReap()
+	if err != nil {
+		return res, err
+	}
+	res.RemoteEnv = remoteenv.Entries(spec.InjectedEnv)
+	return res, nil
 }
 
 // provisionOrReap provisions and, on ANY failure, reaps whatever launch_cmd may
@@ -284,7 +304,14 @@ func (o hookScriptOutput) Combined() []byte {
 // endpoint (#2637). Two regular files keep every property the comment above is
 // about — still no pipe, still nothing a surviving tunnel can hold open — while
 // letting launch read the stream the docs actually promise.
-func runHookScriptWithResolvedEnvironment(timeout time.Duration, name, agent string, authSelectors, passthrough []string, args ...string) (hookScriptOutput, *exec.Cmd, error) {
+// injected carries the operator's resolved remote_env pairs (#8236) into the
+// script's environment — overlaid AFTER the policy filter so a file-sourced
+// name (absent from the daemon's environment) still arrives, and an
+// env-sourced one re-states itself identically. The values sit in the
+// process's environment block: in argv they would be visible to `ps`, which
+// is exactly the leak class this feature exists under. nil for every script
+// that is not an environment-contract hook — today only delete_cmd.
+func runHookScriptWithResolvedEnvironment(timeout time.Duration, name, agent string, authSelectors, passthrough []string, injected []remoteenv.Var, args ...string) (hookScriptOutput, *exec.Cmd, error) {
 	makeContext := hookScriptMakeContext
 	if makeContext == nil {
 		makeContext = func(timeout time.Duration) (context.Context, context.CancelFunc) {
@@ -308,7 +335,7 @@ func runHookScriptWithResolvedEnvironment(timeout time.Duration, name, agent str
 	if err != nil {
 		return hookScriptOutput{}, nil, fmt.Errorf("resolving the hook environment policy failed: %w", err)
 	}
-	cmd.Env = filtered
+	cmd.Env = remoteenv.Overlay(filtered, injected)
 	cmd.Stdout = stdoutFile
 	cmd.Stderr = stderrFile
 	// Lead a process group so that a FAILED launch's descendants can be torn down
@@ -504,7 +531,7 @@ func (p *hookProvisioner) launch() (*AgentServerEndpoint, error) {
 	}
 
 	out, cmd, err := runHookScriptWithResolvedEnvironment(hookLaunchTimeout, p.hooks.LaunchCmd,
-		p.environmentAgent(), p.authSelectors, p.spec.SessionEnvPassthrough, args...)
+		p.environmentAgent(), p.authSelectors, p.spec.SessionEnvPassthrough, p.spec.InjectedEnv, args...)
 
 	// Gate the reap on whether launch_cmd STARTED, not on whether it succeeded
 	// (#1955). A script that creates a VM and then times out or exits non-zero
@@ -602,7 +629,7 @@ func (p *hookProvisioner) reap() error {
 	// spawn and the sandbox would leak in silence. That is the exact failure #1955 is
 	// about, reintroduced by the cleanup.
 	out, _, err := runHookScriptWithResolvedEnvironment(hookDeleteTimeout, p.hooks.DeleteCmd,
-		p.environmentAgent(), p.authSelectors, p.spec.SessionEnvPassthrough, "--name", p.slug)
+		p.environmentAgent(), p.authSelectors, p.spec.SessionEnvPassthrough, nil, "--name", p.slug)
 	if err == nil {
 		p.reaped = true
 		p.reapErr = nil

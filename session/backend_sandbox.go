@@ -90,6 +90,14 @@ func (sandboxRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 			return ProvisionResult{}, missingOriginError(BackendSandbox, spec.RepoRoot)
 		}
 	}
+	// The operator's injected environment (#8236): sandbox.ssh is a bare ssh
+	// command, never a host-list entry, so only the global set applies. Resolve
+	// before the host is contacted — a missing name is a create-time error that
+	// leaves nothing on the wire.
+	remoteEnvEntries, err := injectRemoteEnv(&spec, cfg, nil, "backend=sandbox")
+	if err != nil {
+		return ProvisionResult{}, err
+	}
 	afBin, err := sshSelfBinary()
 	if err != nil {
 		return ProvisionResult{}, fmt.Errorf("backend=sandbox: cannot locate the af binary to stream onto the sandbox: %w", err)
@@ -112,6 +120,7 @@ func (sandboxRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 	if err != nil {
 		return p.failedProvision(err)
 	}
+	res.RemoteEnv = remoteEnvEntries
 	return res, nil
 }
 
@@ -386,6 +395,11 @@ func (p *sandboxProvisioner) provision() (ProvisionResult, error) {
 		return ProvisionResult{}, p.sandboxWriteErr(err)
 	}
 	if err := w.writeCallbackEnv(sshShortStepTimeout); err != nil {
+		return ProvisionResult{}, p.sandboxWriteErr(err)
+	}
+	// #8236: the operator's env file, before the launch that sources it —
+	// same stdin/umask-077 channel as the callback env above.
+	if err := w.writeRemoteEnv(sshShortStepTimeout); err != nil {
 		return ProvisionResult{}, p.sandboxWriteErr(err)
 	}
 	// W7.3: the session-scoped account, before the agent-server can launch the

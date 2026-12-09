@@ -204,7 +204,15 @@ var settableKeySpecs = map[string]settableKeySpec{
 	}},
 	"session_env_passthrough": {structured: true},
 	"sandbox_agent_config":    {structured: true},
-	"root_agents":             {structured: true},
+	// The operator's off-box injection set (#8236): names is a POSIX-name list
+	// (comma-separated on the CLI like every list leaf), file a daemon-local
+	// path to the operator env file. Values never enter config — a leaf write
+	// can only ever name a variable or point at the file that holds it.
+	"remote_env": {structured: true, subkeys: map[string]settableLeafSpec{
+		"names": {kind: cfgStringList, validate: validateRemoteEnvNamesValue},
+		"file":  {kind: cfgString},
+	}},
+	"root_agents": {structured: true},
 	"root_agent": {structured: true, subkeys: map[string]settableLeafSpec{
 		"enabled": {kind: cfgBool},
 		"program": {kind: cfgString},

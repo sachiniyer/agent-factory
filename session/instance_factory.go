@@ -10,6 +10,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/hostlayout"
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session/git"
@@ -909,6 +910,7 @@ func NewInstance(opts InstanceOptions) (*Instance, error) {
 		callbackUnavailable:   callbackUnavailableReasonFor(opts, res),
 		agentConfigSkipped:    append([]string(nil), res.AgentConfigSkipped...),
 		setupHookFailed:       res.SetupHookFailed,
+		remoteEnvEntries:      append([]remoteenv.Entry(nil), res.RemoteEnv...),
 		hostedRemotely:        opts.HostedRemotely,
 		advertisedFeatures:    opts.AdvertisedFeatures,
 		beforeWorktreeCreate:  opts.BeforeWorktreeCreate,

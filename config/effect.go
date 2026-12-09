@@ -65,8 +65,11 @@ var keyEffectClasses = map[string]EffectClass{
 	// default_accounts is read per create, from the daemon's live config snapshot
 	// and the per-repo resolution beside it, so a change reaches the next session
 	// with no restart (#3386).
-	"default_accounts":               EffectAppliedLive,
-	"session_env_passthrough":        EffectAppliedLive,
+	"default_accounts":        EffectAppliedLive,
+	"session_env_passthrough": EffectAppliedLive,
+	// remote_env resolves per provision from the daemon's live config — the
+	// next off-box session a running daemon creates injects the new set.
+	"remote_env":                     EffectAppliedLive,
 	"on_archive_command":             EffectAppliedLive,
 	"move_cmd":                       EffectAppliedLive,
 	"sandbox_agent_config":           EffectAppliedLive,

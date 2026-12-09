@@ -3,6 +3,7 @@ package session
 import (
 	"fmt"
 
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/session/git"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
@@ -41,6 +42,7 @@ func (i *Instance) toInstanceDataLocked() InstanceData {
 		CallbackUnavailable:      i.callbackUnavailable,
 		AgentConfigSkipped:       append([]string(nil), i.agentConfigSkipped...),
 		SetupHookFailed:          i.setupHookFailed,
+		RemoteEnv:                append([]remoteenv.Entry(nil), i.remoteEnvEntries...),
 		LostRestoreFailure:       cloneLostRestoreFailure(i.lostRestoreFailure),
 		LostRestoreWait:          cloneLostRestoreWait(i.lostRestoreWait),
 		LostAgentGone:            i.liveness == LiveLost && i.lostAgentGone,
@@ -509,6 +511,7 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 		callbackUnavailable:      data.CallbackUnavailable,
 		agentConfigSkipped:       append([]string(nil), data.AgentConfigSkipped...),
 		setupHookFailed:          data.SetupHookFailed,
+		remoteEnvEntries:         append([]remoteenv.Entry(nil), data.RemoteEnv...),
 		lostRestoreFailure:       lostRestoreFailureFromData(data.LostRestoreFailure),
 		lostRestoreWait:          lostRestoreWaitFromData(data.LostRestoreWait),
 		lostAgentGone:            liveness == LiveLost && data.LostAgentGone,

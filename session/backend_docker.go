@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/log"
 )
@@ -233,6 +234,14 @@ func (dockerRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 	if spec.CloneURL == "" {
 		return ProvisionResult{}, missingOriginError(BackendDocker, spec.RepoRoot)
 	}
+	// The operator's injected environment (#8236): docker has no listed host,
+	// so only the global set applies — resolved before the image is pulled or
+	// the container created, so a missing name is a create-time error. The
+	// account filter below may narrow the delivered set, so the reported
+	// entries are taken from the provisioner's spec, not this return.
+	if _, err := injectRemoteEnv(&spec, cfg, nil, "backend=docker"); err != nil {
+		return ProvisionResult{}, err
+	}
 	if _, err := lookPath("docker"); err != nil {
 		return ProvisionResult{}, dockerCLIMissingError(err)
 	}
@@ -278,6 +287,24 @@ func (dockerRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 			return ProvisionResult{}, aerr
 		}
 		spec.SessionEnvPassthrough = filtered
+		// Keep the injected delivery set in lock-step with the filtered
+		// admission set: a name the account boundary drops gets no -e, so its
+		// pair must not sit in the client env where a bare repo -e could name
+		// it (denied names are refused to run_args, but the boundary's rule is
+		// that delivery equals admission — keep it exact).
+		if len(spec.InjectedEnv) > 0 {
+			admitted := make(map[string]struct{}, len(filtered))
+			for _, name := range filtered {
+				admitted[name] = struct{}{}
+			}
+			kept := spec.InjectedEnv[:0]
+			for _, v := range spec.InjectedEnv {
+				if _, ok := admitted[v.Name]; ok {
+					kept = append(kept, v)
+				}
+			}
+			spec.InjectedEnv = kept
+		}
 	}
 	// Stamp the AF home onto the container (af.home label) so the orphan sweeper
 	// can scope to this daemon's home. If it can't be resolved, omit the label —
@@ -371,6 +398,10 @@ func (dockerRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 	if err != nil {
 		return ProvisionResult{}, p.reapProvisionFailure(err)
 	}
+	// Report what the container actually received: the post-account-filter
+	// injected set, not the pre-filter resolution — a name the boundary dropped
+	// never reached the container, so the record must not claim it did.
+	res.RemoteEnv = remoteenv.Entries(p.spec.InjectedEnv)
 	return res, nil
 }
 

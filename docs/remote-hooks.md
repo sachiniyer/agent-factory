@@ -185,6 +185,18 @@ delivering approved values through that provider's secret mechanism and for
 forwarding the `--session-env` **names** to the remote agent-server. Do not put a
 credential value in argv or endpoint JSON.
 
+The operator's `[remote_env]` set (#8236) rides this same environment: each
+resolved name is already present in the hook process's own environment with
+its value, and its name also arrives as a `--session-env` flag. **Forwarding
+the values onward to the workspace is the script's job** — af cannot know what
+your provisioner's secret mechanism is. Export them to the agent-server's
+environment, write them through your provider's secret store, or pass them as
+the provider's env API — keeping them out of argv and stdout the same way the
+endpoint's token stays out. On the `provision_cmd` path, when af provisions
+the ssh host itself the file delivery described in
+[configuration.md → Session environment isolation](configuration.md#session-environment-isolation)
+applies instead and this paragraph's manual step is unnecessary.
+
 **stdout (the endpoint JSON, and nothing else):**
 
 ```json

@@ -325,6 +325,15 @@ func (sshRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 	if err != nil {
 		return ProvisionResult{}, err
 	}
+	// The operator's injected environment (#8236) resolves here — daemon env,
+	// then the env file — BEFORE the host is contacted, so a name missing from
+	// both sources fails the create without anything reaching the wire. The
+	// listed host's additive set joins the global one; a repo's own [ssh]
+	// target (listed == nil) gets the global set only.
+	remoteEnvEntries, err := injectRemoteEnv(&spec, cfg, hostRemoteEnv(listed), "backend=ssh")
+	if err != nil {
+		return ProvisionResult{}, err
+	}
 	// BEFORE any remote state exists, and before the host is even contacted: the
 	// resolved agent command must be one af PROVES honours the account scope — the
 	// same predicate the local and docker paths apply — or the account is never
@@ -470,6 +479,7 @@ func (sshRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 		// retry handle, so silently dropping it would hide an orphan.
 		return p.failedProvision(err)
 	}
+	res.RemoteEnv = remoteEnvEntries
 	res.Backend = &sshBackend{
 		// The command the sandbox's agent-server was bound to launch (#5108) —
 		// the host-resolved value reported back in the banner (#5571 W2.1),

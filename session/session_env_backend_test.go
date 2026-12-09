@@ -463,7 +463,7 @@ func TestHookScriptRejectsAgentNameUsedAsDataAndGetsConfiguredEnvironment(t *tes
 	p := &hookProvisioner{program: "./collect codex"}
 	p.resolveAuthSelectors()
 	out, _, err := runHookScriptWithResolvedEnvironment(
-		hookDeleteTimeout, script, p.environmentAgent(), p.authSelectors, []string{customName},
+		hookDeleteTimeout, script, p.environmentAgent(), p.authSelectors, []string{customName}, nil,
 	)
 	if err != nil {
 		t.Fatal(err)

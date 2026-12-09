@@ -562,6 +562,18 @@ func (w *sandboxWorkspace) startAgentServer(timeout time.Duration) error {
 	// /proc/<pid>/environ probe can bind the live process to the row. Same
 	// `set -a`/`;`/`|| exit 1` contract the callback source below documents.
 	launch = "set -a && . " + shellQuote(w.IdentityEnvPath()) + " && set +a || exit 1; " + w.accountLaunchGuard() + launch
+	if len(w.spec.InjectedEnv) > 0 {
+		// #8236: the operator's env file is sourced BEFORE af's own identity
+		// file, so an injected value beats the host account's ambient
+		// environment (the property) while af's identity/account pins — the
+		// scope pointer the guard checks — always win a name collision. The
+		// values arrive in the agent-server's exec environment, and the
+		// merged SessionEnvPassthrough list names them to --session-env and
+		// the wrap's extras, so the pane and tab environments inherit them.
+		// Same `set -a`/`;`/`|| exit 1` contract the identity source above
+		// documents.
+		launch = "set -a && . " + shellQuote(w.RemoteEnvPath()) + " && set +a || exit 1; " + launch
+	}
 	if w.spec.CallbackToken != "" {
 		// Sourced into the shell that launches the agent-server, so the variables
 		// are in its ENVIRONMENT rather than its argv. AF_DAEMON_URL and

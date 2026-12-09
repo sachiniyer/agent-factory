@@ -1,0 +1,116 @@
+package doctor
+
+import (
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+
+	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
+)
+
+// The operator's injected off-box environment (#8236). Doctor's job here is
+// the same as every other property-7 surface: report the NAMES and which
+// source supplies each — "environment" or "file" — never a value. Silent
+// when nothing is configured, so a local-only box sees no new output.
+//
+// One honesty caveat the detail wording carries: the values a create
+// resolves live in the DAEMON's environment, which is not necessarily this
+// process's — `af doctor` runs as a foreground CLI. A name reported "not
+// resolvable" here may still resolve at create when the daemon's own
+// environment holds it, so a missing name is a WARN with that caveat, not a
+// FAIL.
+
+// checkRemoteEnv reports the configured injection set and where each name
+// resolves.
+func checkRemoteEnv(report *Report, cfg *config.Config) {
+	if cfg == nil {
+		return
+	}
+	re := cfg.RemoteEnv
+	var hostNames []string
+	for name, h := range cfg.Hosts {
+		if len(h.RemoteEnv) > 0 {
+			hostNames = append(hostNames, name)
+		}
+	}
+	sort.Strings(hostNames)
+	if !config.RemoteEnvConfigured(re) && len(hostNames) == 0 {
+		return
+	}
+	names, err := remoteenv.MergeNames(re.Names, nil)
+	if err != nil {
+		report.Fail(sectionRemote, "remote_env", "remote_env.names is invalid: "+err.Error(),
+			"fix the names list — `af config get remote_env` shows the stored value")
+		return
+	}
+	// The env file's posture is checked whenever the table names one — and it
+	// is a FAIL, not a warn: an unsafe file is exactly the state a create
+	// would refuse for.
+	fileValues := map[string]string(nil)
+	if path := config.ExpandTilde(strings.TrimSpace(re.File)); path != "" {
+		if err := remoteenv.CheckEnvFile(path); err != nil {
+			report.Fail(sectionRemote, "remote_env file", err.Error(),
+				"chmod 600 the file and make sure it is a regular file owned by the daemon's user")
+		} else if values, err := remoteenv.ReadEnvFile(path); err != nil {
+			report.Fail(sectionRemote, "remote_env file", err.Error(),
+				"fix the file — every line must be NAME=value or a comment")
+		} else {
+			fileValues = values
+		}
+	}
+	if len(names) == 0 {
+		// Only per-host leaves are configured, or only a file: still say what
+		// carries the names.
+		switch {
+		case re.File != "" && len(hostNames) == 0:
+			report.Pass(sectionRemote, "remote_env",
+				fmt.Sprintf("env file %s configured (no global names; values are looked up by name per session)", config.ExpandTilde(re.File)))
+		case re.File != "":
+			report.Pass(sectionRemote, "remote_env",
+				fmt.Sprintf("env file %s configured; per-host name sets on: %s", config.ExpandTilde(re.File), strings.Join(hostNames, ", ")))
+		default:
+			report.Pass(sectionRemote, "remote_env",
+				"no global names; per-host name sets on: "+strings.Join(hostNames, ", "))
+		}
+		return
+	}
+	envSet := make(map[string]struct{})
+	for _, entry := range os.Environ() {
+		if name, _, ok := strings.Cut(entry, "="); ok {
+			envSet[name] = struct{}{}
+		}
+	}
+	var envSrc, fileSrc, missing []string
+	for _, name := range names {
+		if _, ok := envSet[name]; ok {
+			envSrc = append(envSrc, name)
+		} else if _, ok := fileValues[name]; ok {
+			fileSrc = append(fileSrc, name)
+		} else {
+			missing = append(missing, name)
+		}
+	}
+	summary := fmt.Sprintf("%d name(s)", len(names))
+	var sources []string
+	if len(envSrc) > 0 {
+		sources = append(sources, "environment: "+strings.Join(envSrc, ", "))
+	}
+	if len(fileSrc) > 0 {
+		sources = append(sources, "file: "+strings.Join(fileSrc, ", "))
+	}
+	if len(sources) > 0 {
+		summary += " — " + strings.Join(sources, " · ")
+	}
+	if len(hostNames) > 0 {
+		summary += " · per-host sets on: " + strings.Join(hostNames, ", ")
+	}
+	if len(missing) > 0 {
+		report.Warn(sectionRemote, "remote_env", summary+
+			fmt.Sprintf(" · not resolvable here: %s — the values a create resolves live in the daemon's environment, which this check cannot see", strings.Join(missing, ", ")),
+			"export the names to the daemon or add KEY=value lines to the env file", false)
+		return
+	}
+	report.Pass(sectionRemote, "remote_env", summary)
+}

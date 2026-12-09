@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
@@ -59,6 +60,13 @@ func (p *dockerProvisioner) dockerEnvironment() []string {
 	// client's allowlist unless the operator forwarded it, so the synthesized
 	// entry is the only one that name can resolve to. Same credential-mount
 	// scope as containerEnvironmentNames (#7529 R8).
+	// The operator's injected pairs (#8236) land in the client env last-wins:
+	// the bare `-e NAME` runContainer emits resolves HERE, so the value crosses
+	// into the container through docker's own name lookup — never as a
+	// `-e NAME=value` in argv. File-sourced names are absent from os.Environ()
+	// and env-sourced ones carry the same value the daemon already has, so the
+	// overlay either appends the pair or re-states it identically.
+	env = remoteenv.Overlay(env, p.spec.InjectedEnv)
 	if len(p.credentialMounts) == 0 {
 		return env
 	}

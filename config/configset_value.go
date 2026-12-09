@@ -337,6 +337,14 @@ func validateStructuredConfigValue(key string, field reflect.Value) error {
 			return err
 		}
 		field.Set(reflect.ValueOf(normalized))
+	case "remote_env":
+		// The names the table requests injected must each be a POSIX name —
+		// the same eager check the remote_env.names leaf writer runs, so a
+		// whole-table write cannot smuggle an entry the leaf form refuses.
+		re := field.Interface().(RemoteEnvConfig)
+		if err := ValidateRemoteEnvNames("remote_env.names", re.Names); err != nil {
+			return err
+		}
 	case "default_accounts":
 		for agent, name := range field.Interface().(map[string]string) {
 			if err := ValidateDefaultAccountEntry("default_accounts key", agent, name); err != nil {
