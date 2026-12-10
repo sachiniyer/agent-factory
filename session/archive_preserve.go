@@ -216,12 +216,18 @@ func (i *Instance) releaseSyncedAccount() {
 // (#8236). An adoption re-creates the file from the CURRENT sources before
 // its launch sources it, and an archived-but-preserved row runs no agent,
 // so the values have no business sitting on the host in between.
-// Best-effort like the account release: the archived row's later reap
-// removes the whole session dir as the backstop. A provision with nothing
-// injected staged no file, so it makes no remote call at all.
+//
+// The rm is unconditional once a session dir exists: whether a file was
+// ever staged is PROVISION-TIME knowledge — a provisioner rebuilt after a
+// daemon restart carries no spec.InjectedEnv, and a reattached session's
+// restored spec likewise says nothing about what the original staged
+// (Codex on the #8236 credential review). The path is deterministic and
+// `rm -f` a missing file is a no-op, so the delete never depends on
+// in-memory injection state. Best-effort like the account release: the
+// archived row's later reap removes the whole session dir as the backstop.
 func (i *Instance) removeInjectedEnvFile() {
 	p := i.sandboxProvisioner()
-	if p == nil || p.sessionDir == "" || len(p.spec.InjectedEnv) == 0 {
+	if p == nil || p.sessionDir == "" {
 		return
 	}
 	p.reapMu.Lock()
