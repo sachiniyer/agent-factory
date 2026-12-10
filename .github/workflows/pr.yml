@@ -642,6 +642,19 @@ jobs:
           # the unit systemd is holding.
           run_pinned ./session/git \
             '^TestRestoreAdoptsAHookRunStillLiveInItsRealScope$' 1
+          # #8113's move on a real manager: StartTransientUnit with PIDs=[pid]
+          # must actually land a live child in the fresh scope the caller named.
+          # The busctl reply alone proves nothing — the attach lands after it.
+          run_pinned ./internal/systemdunit \
+            '^TestRealSystemdTransientScopeAttachesTheNamedPid$' 1
+          # #8113 and #8116-O5 end to end: on the dedicated server a pane lands
+          # in a scope of its own, and a per-session fallback scope carries
+          # OOMPolicy=continue where the manager accepts it — the 24.04 lane
+          # asserts continue; on 22.04 the manager cannot know the property, so
+          # the launch correctly omits it and the test asserts the named
+          # warning that replaces it.
+          run_pinned ./session/tmux \
+            '^(TestRealSystemdPaneMovesOutOfTheServerScope|TestRealSystemdFallbackScopePerSessionWithOOMPolicy)$' 2
 
       - name: Test abrupt daemon failure ownership
         env:

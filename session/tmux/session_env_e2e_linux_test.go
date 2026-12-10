@@ -35,7 +35,7 @@ func TestFirstDaemonSessionImportsEnvironmentAfterServerBootstrap(t *testing.T) 
 set -eu
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --user|--scope|--quiet|--collect|--unit=*|--property=*) shift ;;
+        --user|--scope|--quiet|--collect|--unit=*|--property=*|--expand-environment=*) shift ;;
         --) shift; break ;;
         *) exit 64 ;;
     esac
