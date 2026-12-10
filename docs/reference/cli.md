@@ -1855,7 +1855,7 @@ af mail blocked [--summary <text> | --summary-file <path>] [--payload <json>] [f
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--payload` | `string` | Machine-readable JSON object (max 8 KiB); the `done` convention for code lanes is {"pr":<n>,"head":"<sha>","report":"<path>"} |
+| `--payload` | `string` | Machine-readable `json` object (max 8 KiB); the done convention for code lanes is {"pr":<n>,"head":"<sha>","report":"<path>"} |
 | `--summary` | `string` | Report text sent with the finish |
 | `--summary-file` | `string` | Read the report text from a file; - reads stdin |
 
@@ -1915,7 +1915,7 @@ af mail done [--summary <text> | --summary-file <path>] [--payload <json>] [flag
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--payload` | `string` | Machine-readable JSON object (max 8 KiB); the `done` convention for code lanes is {"pr":<n>,"head":"<sha>","report":"<path>"} |
+| `--payload` | `string` | Machine-readable `json` object (max 8 KiB); the done convention for code lanes is {"pr":<n>,"head":"<sha>","report":"<path>"} |
 | `--summary` | `string` | Report text sent with the finish |
 | `--summary-file` | `string` | Read the report text from a file; - reads stdin |
 
@@ -1946,7 +1946,7 @@ af mail failed [--summary <text> | --summary-file <path>] [--payload <json>] [fl
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--payload` | `string` | Machine-readable JSON object (max 8 KiB); the `done` convention for code lanes is {"pr":<n>,"head":"<sha>","report":"<path>"} |
+| `--payload` | `string` | Machine-readable `json` object (max 8 KiB); the done convention for code lanes is {"pr":<n>,"head":"<sha>","report":"<path>"} |
 | `--summary` | `string` | Report text sent with the finish |
 | `--summary-file` | `string` | Read the report text from a file; - reads stdin |
 
@@ -2006,7 +2006,7 @@ af mail send --to <addr> [--body <text> | --body-file <path>] [flags]
 |------|------|-------------|
 | `--body` | `string` | Message body text |
 | `--body-file` | `string` | Read the message body from a file; - reads stdin |
-| `--payload` | `string` | Machine-readable JSON object (max 8 KiB) |
+| `--payload` | `string` | Machine-readable `json` object (max 8 KiB) |
 | `--reply-to` | `string` | Message id this answers |
 | `--subject` | `string` | Subject line (single line) |
 | `--to` | `string` | Recipient: a session title, human, or a group (@idle, @program:<name>) (required) |
