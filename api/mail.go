@@ -40,7 +40,7 @@ var MailCmd = &cobra.Command{
 	Long: "The mailbox is how agents exchange messages without typing into each other's " +
 		"panes. Mail is stored durably per project; the daemon stamps the sender from the " +
 		"caller's identity — a session sends as its title, a terminal outside any af session " +
-		"as \"human\".\n\n" +
+		"as \"human\", and a sandbox's callback credential as the session it is bound to.\n\n" +
 		"Scope follows the shared project contract: --repo names a project, otherwise the " +
 		"current directory's project is used.",
 }
