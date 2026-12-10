@@ -337,6 +337,12 @@ type Manager struct {
 	// second concurrent teardown, duplicate operations are rejected, and project
 	// deletion can see a restore claim before the row changes lifecycle state.
 	killsInFlight map[string]struct{}
+	// dispatchIdleSince times each OPEN dispatch's current idle streak, keyed
+	// by dispatch id — the in-memory half of the "idle without done" notice
+	// clock (#8235 PR 4). Deliberately in-memory: a restart re-arms the 20m
+	// window (delaying the notice), while the mail log's notice event is the
+	// once-ever dedupe. Guarded by m.mu; the poll sweep alone touches it.
+	dispatchIdleSince map[string]time.Time
 
 	// killRetries paces finishUserKill's retry of a retained tombstone, keyed by
 	// daemon instance key. Without it the poll retried every second forever

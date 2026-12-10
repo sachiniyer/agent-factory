@@ -85,6 +85,12 @@ func (m *Manager) RefreshStatuses() {
 	// "paused is never read as an outage").
 	m.evaluateIdlePauses(probes)
 
+	// The completion-contract notices (#8235 PR 4): ended-without-reporting
+	// and idle-without-done, one per open dispatch, once each ever. Runs on
+	// the same tick as the probe results it reads — ended sessions are those
+	// the pass just found gone or terminal.
+	m.sweepDispatchNotices()
+
 	lastStatusSweepNs.Store(int64(nowFunc().Sub(sweepStart)))
 }
 
