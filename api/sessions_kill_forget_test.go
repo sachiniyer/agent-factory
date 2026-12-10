@@ -130,9 +130,10 @@ func TestSessionsPrune_ForgetRecordFlagReachesDaemon(t *testing.T) {
 	assert.True(t, gotReq.All)
 }
 
-// The apply request keeps forget-record AND binds the whole confirmed plan —
-// candidates AND forgettable skips — into Only (#8286 Codex): a forgettable
-// row absent from Only would be refused by the daemon's bound-plan gate.
+// The apply request keeps forget-record AND binds the confirmed plan through
+// the two operation-scoped sets: candidates bind into Only (deletion) while
+// forgettable skips bind into ForgetOnly (record removal) — NEVER merged, so
+// a forget-confirmed row cannot become a worktree deletion (#8286 Codex).
 func TestApplyPrunePlan_ForgetRecordCarriedWithBoundPlan(t *testing.T) {
 	prevYes := sessionsPruneYesFlag
 	sessionsPruneYesFlag = true
@@ -157,14 +158,16 @@ func TestApplyPrunePlan_ForgetRecordCarriedWithBoundPlan(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, gotReq.Apply)
 	assert.True(t, gotReq.ForgetRecord, "the apply must carry forget_record so the daemon drops the marked records")
-	assert.ElementsMatch(t, []string{"cand-1", "skip-1"}, gotReq.Only,
-		"the confirmed plan binds candidates AND forgettable skips — the daemon's bound gate forgets nothing outside it")
+	assert.Equal(t, []string{"cand-1"}, gotReq.Only,
+		"deletion-confirmed ids bind into Only")
+	assert.Equal(t, []string{"skip-1"}, gotReq.ForgetOnly,
+		"forget-confirmed ids bind into ForgetOnly — merged into Only they would authorize worktree deletion")
 }
 
-// A plan holding ONLY forgettable skips still binds a non-empty Only
-// (#8286 Codex): an empty Only is an unrestricted plan-and-apply on the
-// daemon, which could delete archives that became prunable after the
-// confirmation the operator never gave.
+// A plan holding ONLY forgettable skips still binds a non-empty ForgetOnly
+// (#8286 Codex): an apply carrying neither set is an unrestricted
+// plan-and-apply on the daemon, which could delete archives that became
+// prunable after the confirmation the operator never gave.
 func TestApplyPrunePlan_OnlyForgettableSkipsBindOnly(t *testing.T) {
 	prevYes := sessionsPruneYesFlag
 	sessionsPruneYesFlag = true
@@ -188,6 +191,7 @@ func TestApplyPrunePlan_OnlyForgettableSkipsBindOnly(t *testing.T) {
 		daemon.PruneSessionsRequest{RepoID: "r1", OlderThan: "720h", ForgetRecord: true}, plan)
 	require.NoError(t, err)
 	assert.True(t, gotReq.Apply)
-	assert.Equal(t, []string{"forget-1"}, gotReq.Only,
-		"a forget-only plan must still bind Only — empty means unrestricted to the daemon")
+	assert.Empty(t, gotReq.Only, "no deletions were confirmed")
+	assert.Equal(t, []string{"forget-1"}, gotReq.ForgetOnly,
+		"a forget-only plan must still bind ForgetOnly — both sets empty means unrestricted to the daemon")
 }

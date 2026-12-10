@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/sachiniyer/agent-factory/agentproto"
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/session"
 )
@@ -215,9 +216,9 @@ func TestPruneForgetRecord_ApplyWithoutFlagKeepsSkips(t *testing.T) {
 }
 
 // TestPruneForgetRecord_ApplyBoundOnlyKeepsUnconfirmedRows: an apply bound to
-// a confirmed plan (Only) must not forget rows outside that plan — a skip
-// that became forgettable after the confirmation keeps its record (#8286
-// Codex).
+// a confirmed plan must not forget rows outside that plan — a skip that
+// became forgettable after the confirmation keeps its record (#8286 Codex).
+// The forget pass binds through ForgetOnly, never Only.
 func TestPruneForgetRecord_ApplyBoundOnlyKeepsUnconfirmedRows(t *testing.T) {
 	manager, repoID, _, inst, archivedPath := seedPrunableArchive(t, "bound-forget")
 	rowID := inst.ToInstanceData().ID
@@ -237,14 +238,102 @@ func TestPruneForgetRecord_ApplyBoundOnlyKeepsUnconfirmedRows(t *testing.T) {
 	assert.False(t, diskRowGone(t, repoID, "bound-forget"), "an unconfirmed row keeps its record")
 	assert.Equal(t, before, treeFingerprint(t, archivedPath))
 
-	// Bound to the plan that DID confirm the row: it is forgotten.
+	// An Only-confirmed row is authorized for DELETION, not record removal:
+	// the forget pass still does not touch it.
 	applied, err = manager.PruneSessions(PruneSessionsRequest{
 		RepoID: repoID, OlderThan: "1ms", Apply: true, ForgetRecord: true,
 		Only: []string{rowID},
+	})
+	require.NoError(t, err)
+	require.Empty(t, applied.Forgotten, "Only confirms deletion — it never authorizes a forget")
+	assert.False(t, diskRowGone(t, repoID, "bound-forget"))
+	assert.Equal(t, before, treeFingerprint(t, archivedPath))
+
+	// Bound to the plan that DID confirm the row for record removal: it is
+	// forgotten — through ForgetOnly.
+	applied, err = manager.PruneSessions(PruneSessionsRequest{
+		RepoID: repoID, OlderThan: "1ms", Apply: true, ForgetRecord: true,
+		ForgetOnly: []string{rowID},
 	})
 	require.NoError(t, err)
 	require.Len(t, applied.Forgotten, 1, "the confirmed row is forgotten")
 	assert.Equal(t, "bound-forget", applied.Forgotten[0].Title)
 	assert.True(t, diskRowGone(t, repoID, "bound-forget"))
 	assert.Equal(t, before, treeFingerprint(t, archivedPath), "the directory is left in place")
+}
+
+// TestPruneForgetRecord_ForgetOnlyCandidateIsNeverDeleted pins the round-2
+// P1 (#8286 Codex 4879858771): Only is the deletion authorization and
+// ForgetOnly must never carry it. A row the plan confirmed for record
+// removal only — then drifts into a cleanly prunable verdict before the
+// apply lands — is demoted out of the candidate pass: its directory is left
+// untouched and its record kept (the forget verdict re-judges it killable).
+func TestPruneForgetRecord_ForgetOnlyCandidateIsNeverDeleted(t *testing.T) {
+	manager, repoID, _, inst, archivedPath := seedPrunableArchive(t, "forgetonly-cand")
+	rowID := inst.ToInstanceData().ID
+	before := treeFingerprint(t, archivedPath)
+
+	applied, err := manager.PruneSessions(PruneSessionsRequest{
+		RepoID: repoID, OlderThan: "1ms", Apply: true, ForgetRecord: true,
+		ForgetOnly: []string{rowID},
+	})
+	require.NoError(t, err)
+	assert.Empty(t, applied.Pruned,
+		"a forget-only confirmation must never authorize a worktree deletion")
+	assert.Empty(t, applied.Forgotten,
+		"a row that drifts killable is refused the forget")
+	require.Len(t, applied.Skipped, 1)
+	assert.Contains(t, applied.Skipped[0].Reason, "record removal only")
+	assert.Equal(t, before, treeFingerprint(t, archivedPath), "the worktree is byte-identical")
+	assert.False(t, diskRowGone(t, repoID, "forgetonly-cand"), "the record stays")
+}
+
+// TestPruneForgetRecord_ConfirmedIDMismatchKeepsRecord pins the round-2
+// identity check (#8286 Codex 4880224012): the plan binds a record ID, not
+// a title — when resolution's title fallback lands on a different row (the
+// confirmed record vanished and its title was reused) the forget must
+// refuse rather than drop a record the plan never named.
+func TestPruneForgetRecord_ConfirmedIDMismatchKeepsRecord(t *testing.T) {
+	manager, repoID, _, inst, _ := seedPrunableArchive(t, "id-mismatch")
+	rowID := inst.ToInstanceData().ID
+
+	_, err := manager.pruneForgetRecord(PruneSkippedEntry{
+		ID: "vanished-" + rowID, Title: "id-mismatch", RepoID: repoID,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no longer this row")
+	assert.False(t, diskRowGone(t, repoID, "id-mismatch"),
+		"the replacement row's record was never confirmed — it stays")
+
+	// The row's own confirmed id proceeds past the check (the verdict then
+	// refuses the forget — this archive is cleanly killable).
+	_, err = manager.pruneForgetRecord(PruneSkippedEntry{
+		ID: rowID, Title: "id-mismatch", RepoID: repoID,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no longer admits")
+	assert.False(t, diskRowGone(t, repoID, "id-mismatch"))
+}
+
+// TestPruneForgetRecord_ApplyPublishesKilledEvent pins the round-2
+// events-plane fix (#8286 Codex 4879858756): a record the prune forget pass
+// drops must publish session.killed like every other record deletion —
+// without it web clients keep the row on their rails forever.
+func TestPruneForgetRecord_ApplyPublishesKilledEvent(t *testing.T) {
+	manager, repoID, _, inst, archivedPath := seedPrunableArchive(t, "prune-evt")
+	rowID := inst.ToInstanceData().ID
+
+	require.NoError(t, os.RemoveAll(archivedPath))
+	require.NoError(t, os.MkdirAll(archivedPath, 0755))
+
+	_, ch := manager.events.subscribe()
+	applied, err := manager.PruneSessions(PruneSessionsRequest{
+		RepoID: repoID, OlderThan: "1ms", Apply: true, ForgetRecord: true,
+	})
+	require.NoError(t, err)
+	require.Len(t, applied.Forgotten, 1)
+
+	got := drainNextSessionEvent(t, ch, agentproto.EventSessionKilled)
+	assert.Equal(t, rowID, got.ID, "clients drop the row by stable id")
+	assert.Equal(t, "prune-evt", got.Title)
 }

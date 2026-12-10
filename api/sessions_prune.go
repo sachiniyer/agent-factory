@@ -186,13 +186,14 @@ func applyPrunePlan(cmd *cobra.Command, req daemon.PruneSessionsRequest, plan da
 			return daemon.PruneSessionsResponse{}, fmt.Errorf("not confirmed; nothing was deleted")
 		}
 	}
-	// The apply is bound to exactly the plan the user saw: the sessions it listed
-	// plus any interrupted prune it will finish AND every forgettable skip the
-	// forget pass will drop records for. Without the forgettable ids the daemon's
-	// bound-only gate would see them as unconfirmed — and an apply whose plan was
-	// nothing BUT forgets would send an EMPTY Only, which the daemon reads as an
-	// unrestricted plan-and-apply (#8286 Codex).
-	var only []string
+	// The apply is bound to exactly the plan the user saw, through TWO id sets:
+	// candidates plus interrupted prunes go in Only (worktree deletion), and
+	// forgettable skips go in ForgetOnly (record removal only). The two are
+	// never merged — a row confirmed for forget-only must not become eligible
+	// for worktree deletion if it drifts into a prunable verdict before the
+	// apply lands — and a forget-only plan still binds, since an apply with
+	// BOTH sets empty would read as unrestricted (#8286 Codex).
+	var only, forgetOnly []string
 	for _, c := range plan.Candidates {
 		only = append(only, c.ID)
 	}
@@ -200,10 +201,10 @@ func applyPrunePlan(cmd *cobra.Command, req daemon.PruneSessionsRequest, plan da
 		only = append(only, sk.ID)
 	}
 	for _, sk := range forgettable {
-		only = append(only, sk.ID)
+		forgetOnly = append(forgetOnly, sk.ID)
 	}
 	return pruneSessionsViaDaemon(daemon.PruneSessionsRequest{
 		RepoID: req.RepoID, All: req.All, OlderThan: req.OlderThan,
-		Apply: true, Only: only, ForgetRecord: req.ForgetRecord,
+		Apply: true, Only: only, ForgetOnly: forgetOnly, ForgetRecord: req.ForgetRecord,
 	})
 }

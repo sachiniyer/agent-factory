@@ -201,6 +201,15 @@ func (m *Manager) pruneForgetRecord(entry PruneSkippedEntry) (*PruneForgottenEnt
 	}
 	defer release()
 	targetID := killTargetStableID(instance, data)
+	// The confirmation bound a record id, not a title: a resolved row whose
+	// id is not the confirmed one — the confirmed record vanished and its
+	// title was reused — is not this plan's target, however eligible the
+	// replacement may be. Refuse rather than drop a record the plan never
+	// named — the same check pruneApplyOne makes for its candidate id
+	// (#8286 Codex).
+	if entry.ID != "" && targetID != entry.ID {
+		return nil, fmt.Errorf("the confirmed record (id %s) is no longer this row (id %s) — rerun the plan", entry.ID, targetID)
+	}
 	if m.currentInstanceReplaced(key, instance, targetID) {
 		return nil, fmt.Errorf("the session's identity changed between the listing and the forget — rerun")
 	}

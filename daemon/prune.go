@@ -49,6 +49,14 @@ type PruneSessionsRequest struct {
 	// is never touched, and a planned row that no longer passes is reported as
 	// skipped. Empty means "plan and apply in one run".
 	Only []string `json:"only,omitempty"`
+	// ForgetOnly carries the confirmed plan's record-only IDs: the
+	// identity-skipped rows the operator approved "forget af's record only —
+	// its directory is left in place" for. They authorize the forget pass and
+	// NOTHING else — never a worktree deletion — so a row that drifts into a
+	// prunable verdict between confirmation and apply cannot ride a shared
+	// deletion set into losing its directory (#8286 Codex). Meaningful only on
+	// an --apply with ForgetRecord.
+	ForgetOnly []string `json:"forget_only,omitempty"`
 	// ForgetRecord is the prune counterpart of `kill --forget-record` (#8265):
 	// rows the verdict skips on IDENTITY grounds — the occupant at the recorded
 	// archive path is not provably this session's — have their af records dropped
@@ -185,10 +193,13 @@ func (m *Manager) PruneSessions(req PruneSessionsRequest) (PruneSessionsResponse
 		return resp, fmt.Errorf("a scope is required: pass repo_id for one project or all=true for every project")
 	}
 
+	if len(req.ForgetOnly) > 0 && !req.ForgetRecord {
+		return resp, fmt.Errorf("forget_only binds an apply's record removals; it requires forget_record on the same call")
+	}
 	if req.Apply {
 		return m.pruneApply(req, resp)
 	}
-	if len(req.Only) > 0 {
+	if len(req.Only) > 0 || len(req.ForgetOnly) > 0 {
 		return resp, fmt.Errorf("only binds an --apply to a confirmed plan; it has no meaning on a dry run")
 	}
 	candidates, skipped, warnings := m.pruneCandidates(req, resp.ArchivedBefore)
@@ -579,6 +590,21 @@ func (s *controlServer) PruneSessions(req PruneSessionsRequest, resp *PruneSessi
 	result, err := s.manager.PruneSessions(req)
 	*resp = result
 	return err
+}
+
+// PruneSessionsForgetRecord is the forget-record twin of PruneSessions
+// (#8286): it exists only on daemons that honor ForgetRecord/ForgetOnly, so
+// a client sending forget-bound requests is refused method-not-found by a
+// pre-flag daemon — which would otherwise decode the request without
+// forget_only and read an apply holding ONLY record removals as
+// unrestricted — the same capability shape as RebindProjectGuarded and
+// ForgetSessionRecord, and deliberately not a Ping bit: a Ping answered by
+// one daemon can never vouch for the one a proxy routes the apply to.
+func (s *controlServer) PruneSessionsForgetRecord(req PruneSessionsRequest, resp *PruneSessionsResponse) error {
+	if !req.ForgetRecord {
+		return fmt.Errorf("PruneSessionsForgetRecord serves only forget_record requests — use PruneSessions")
+	}
+	return s.PruneSessions(req, resp)
 }
 
 // boundedRead runs a persisted-row read on its own goroutine and returns its

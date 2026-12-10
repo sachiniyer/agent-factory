@@ -135,10 +135,29 @@ func (m *Manager) pruneApply(req PruneSessionsRequest, resp PruneSessionsRespons
 	resp.Pruned = []PrunedEntry{}
 	free := newFreeSpaceProbe(m.pruneArchiveRoots(req))
 
+	// The confirmed plan binds through TWO id sets: Only confirms worktree
+	// deletions (and resumed intents); ForgetOnly confirms record removals
+	// only. bound covers either — an apply that names only forgets is still
+	// bound, so nothing outside the plan is touched. Crucially the two are
+	// never merged: a ForgetOnly id was never authorized for deletion, so a
+	// row that drifts into a prunable verdict after confirmation cannot ride
+	// this set into losing its directory (#8286 Codex).
+	only := map[string]bool{}
+	for _, id := range req.Only {
+		only[id] = true
+	}
+	forgetOnly := map[string]bool{}
+	for _, id := range req.ForgetOnly {
+		forgetOnly[id] = true
+	}
+	bound := len(only) > 0 || len(forgetOnly) > 0
+
 	// A deletion an earlier run started is finished first, from its durable
 	// intent, so a crash never leaves a half-pruned row blocking the listing.
+	// Only deletion-confirmed ids resume one — a forget confirmation never
+	// authorizes a worktree removal.
 	for _, row := range m.pruneRows(req) {
-		if row.instance.PruneIntent() == nil || (len(req.Only) > 0 && !containsString(req.Only, row.instance.ID)) {
+		if row.instance.PruneIntent() == nil || (bound && !only[row.instance.ID]) {
 			continue
 		}
 		entry, inc := m.resumePruneIntent(row.repoID, row.instance)
@@ -152,15 +171,14 @@ func (m *Manager) pruneApply(req PruneSessionsRequest, resp PruneSessionsRespons
 
 	candidates, skipped, warnings := m.pruneCandidates(req, resp.ArchivedBefore)
 	resp.Warnings = warnings
-	only := map[string]bool{}
-	for _, id := range req.Only {
-		only[id] = true
-	}
-	bound := len(only) > 0
 	for _, c := range candidates {
 		if bound && !only[c.ID] {
+			reason := "not in the confirmed plan — left untouched"
+			if forgetOnly[c.ID] {
+				reason = "confirmed for record removal only — its worktree is left in place"
+			}
 			skipped = append(skipped, PruneSkippedEntry{ID: c.ID, Title: c.Title, RepoID: c.RepoID,
-				Reason: "not in the confirmed plan — left untouched"})
+				Reason: reason})
 			continue
 		}
 		entry, skip, inc := m.pruneApplyOne(c, resp.ArchivedBefore)
@@ -188,18 +206,28 @@ func (m *Manager) pruneApply(req PruneSessionsRequest, resp PruneSessionsRespons
 				skipped = append(skipped, PruneSkippedEntry{ID: id, Reason: "planned session no longer exists or is no longer listed — nothing was deleted for it"})
 			}
 		}
+		for id := range forgetOnly {
+			if !seen[id] {
+				skipped = append(skipped, PruneSkippedEntry{ID: id, Reason: "planned session no longer exists or is no longer listed — nothing was deleted for it"})
+			}
+		}
 	}
 	if req.ForgetRecord {
 		// The --forget-record pass (#8265): every row the verdict refused on
 		// identity grounds has its af record dropped while its directory is
 		// left in place. A forget that fails keeps the row in skipped with
 		// the failure named; a forgotten row leaves the skipped list — it
-		// was not "untouched". The pass honors the same bound-Only set the
-		// candidate pass does: a confirmed plan forgets exactly the rows it
-		// displayed (#8286 Codex).
+		// was not "untouched". A bound apply forgets exactly the ForgetOnly
+		// ids — the rows the confirmation named for record removal — never
+		// Only, which authorizes worktree deletion instead (#8286 Codex).
 		kept := make([]PruneSkippedEntry, 0, len(skipped))
 		for _, s := range skipped {
-			if !s.Forgettable || (bound && !only[s.ID]) {
+			if bound {
+				if !forgetOnly[s.ID] {
+					kept = append(kept, s)
+					continue
+				}
+			} else if !s.Forgettable {
 				kept = append(kept, s)
 				continue
 			}
@@ -210,6 +238,10 @@ func (m *Manager) pruneApply(req PruneSessionsRequest, resp PruneSessionsRespons
 				continue
 			}
 			resp.Forgotten = append(resp.Forgotten, *forgotten)
+			// session.killed means the durable row and the authoritative map
+			// entry disappeared — what the forget did; web reducers drop the
+			// row on this event (#8286 Codex).
+			m.publishEvent(agentproto.EventSessionKilled, session.InstanceData{ID: forgotten.ID, Title: forgotten.Title})
 		}
 		skipped = kept
 	}

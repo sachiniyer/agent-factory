@@ -260,6 +260,13 @@ var httpRoutes = []HTTPRoute{
 	},
 	{
 		Method:      http.MethodPost,
+		Path:        "/v1/PruneSessionsForgetRecord",
+		Description: "Forget-record twin of PruneSessions (#8286): requires forget_record and exists only on daemons that honor forget_record/forget_only — a pre-flag daemon answers the marked 404, which clients map to an upgrade refusal rather than let a forget-only apply arrive with an empty only and read as unrestricted.",
+		requestType: reflect.TypeOf(PruneSessionsRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.PruneSessionsForgetRecord) },
+	},
+	{
+		Method:      http.MethodPost,
 		Path:        "/v1/RestoreSession",
 		Description: "Restore an archived, Lost, or Dead session; an optional expected daemon boot ID refuses before admission if the process changed.",
 		requestType: reflect.TypeOf(RestoreSessionRequest{}),

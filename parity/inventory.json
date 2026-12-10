@@ -2059,6 +2059,7 @@
       "POST /v1/ListTasks": "task.list",
       "POST /v1/PreviewSession": "session.preview",
       "POST /v1/PruneSessions": "session.prune",
+      "POST /v1/PruneSessionsForgetRecord": "session.prune",
       "POST /v1/QuotaReport": "quota.usage-report",
       "POST /v1/RegisterAccount": "session.accounts",
       "POST /v1/RegisterProject": "project.add",
