@@ -57,3 +57,29 @@ func (p *sandboxProvisioner) restoreAccountWorkspace(account restoredAccount, ho
 	p.spec.AccountSyncTarget = target
 	p.account = &sandboxWorkspace{shell: p, spec: p.spec, SessionDir: p.sessionDir, restored: true}
 }
+
+// restoreHookAccountWorkspace is the provision_cmd half of
+// restoreAccountWorkspace (#5571 hook lane): a hook session names no listed
+// host, so the rebuilt spec records the OTHER licence — AccountSyncHook plus
+// the provision record's own machine as AccountSyncTarget — and the live
+// opt-in is re-read against RepoRoot on every later send, the same
+// refuse-at-the-send rule the listed arm keeps.
+//
+// Same restored: true baseline rule as the listed arm: the workspace holds no
+// sync-in versions, so a write-back from this process can never replace the
+// registry's copy.
+func (p *sandboxProvisioner) restoreHookAccountWorkspace(account restoredAccount, target accountSyncTarget) {
+	if account.Name == "" || account.Agent == "" || p.sessionDir == "" {
+		return
+	}
+	acct, err := selectAccountInNamespace(account.Agent, account.Name)
+	if err != nil {
+		log.WarningLog.Printf("session %q: not restoring its synced account %q after the restart: %v", p.spec.Title, account.Name, err)
+		return
+	}
+	p.spec.Account = acct
+	p.spec.Program = account.Program
+	p.spec.AccountSyncHook = true
+	p.spec.AccountSyncTarget = target
+	p.account = &sandboxWorkspace{shell: p, spec: p.spec, SessionDir: p.sessionDir, restored: true}
+}

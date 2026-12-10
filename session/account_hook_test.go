@@ -231,10 +231,111 @@ func TestHookProvisionArmsTheSpecWithTheSyncLicence(t *testing.T) {
 	assert.NoFileExists(t, provRan, "and provision_cmd never ran for it")
 }
 
-// A provision_cmd session's workspace lives on the sandboxProvisioner its
-// transport was built through: the backend retains it so the reconcile sweep,
-// an off-box handoff, the archive's credential release and the teardown all
-// reach it. A launch_cmd-shaped backend (nil) answers nil, not a crash.
+// A provision_cmd session's teardown honors the hook licence in the final
+// write-back: the pull that lands the agent's last rotation in the registry
+// runs before the scope is removed — the same order the listed arm keeps —
+// instead of deleting the refreshed credentials with the scope.
+func TestHookTeardownPullsTheLastRotationBeforeRemoving(t *testing.T) {
+	acct := writeAccount(t, "claude", testSecretA)
+	repo := hookRepo(t, map[string]any{"remote_hooks": map[string]any{
+		"provision_cmd": "/bin/true", "delete_cmd": "/bin/true"}})
+	optInHookAgent(t, true)
+	sh := &recordingShell{}
+	w := &sandboxWorkspace{shell: sh, SessionDir: t.TempDir(), spec: ProvisionSpec{
+		RepoRoot: repo, Account: acct, AccountSyncHook: true,
+		AccountSyncTarget: accountSyncTarget{Host: "made.example", Port: 22, User: "dev"}}}
+
+	require.NoError(t, w.teardownAccount(time.Second))
+	require.NotEmpty(t, sh.scripts, "the teardown ran the pull — the agent's last rotation comes home")
+}
+
+// A hook session that outlives its daemon rebuilds the whole account
+// workspace from the cleanup record — the transport, the licence and the
+// repo root the send re-reads — the same obligation the ssh arm of
+// restoreRuntimeCleanupWithAccount meets for a listed host.
+func TestRestoredHookSessionRebuildsItsAccountWorkspace(t *testing.T) {
+	listBox1(t)
+	repo := hookRepo(t, map[string]any{"remote_hooks": map[string]any{
+		"provision_cmd": "/bin/true", "delete_cmd": "/bin/true"}})
+	optInHookAgent(t, true)
+	home, err := config.GetConfigDir()
+	require.NoError(t, err)
+	_, err = agentaccount.Register(home, "claude", "work")
+	require.NoError(t, err)
+
+	data := &RuntimeCleanupData{Hook: &HookRuntimeCleanupData{
+		DeleteCmd: "/bin/true", Slug: "restored", HasKnownHostsDir: true,
+		AccountSync: true, Host: "made.example", Port: 2222, User: "dev",
+		SessionDir: "/remote/sessions/restored", RepoRoot: repo,
+	}}
+	backend, teardown, err := restoreRuntimeCleanupWithAccount("restored", "remote", data,
+		restoredAccount{Name: "work", Agent: "claude", Program: "claude"})
+	require.NoError(t, err)
+	require.NotNil(t, teardown)
+	hook, ok := backend.(*HookBackend)
+	require.True(t, ok)
+	require.NotNil(t, hook.sandbox, "the workspace the record named is rebuilt")
+	require.NotNil(t, hook.sandbox.account, "and its synced account scope with it")
+	spec := hook.sandbox.account.spec
+	assert.True(t, spec.AccountSyncHook, "the hook licence is what was persisted — never a listed name")
+	assert.Empty(t, spec.AccountSyncHost)
+	assert.Equal(t, accountSyncTarget{Host: "made.example", Port: 2222, User: "dev"}, spec.AccountSyncTarget)
+	assert.Equal(t, repo, spec.RepoRoot, "every send re-reads the opt-in against the session's own project")
+	assert.True(t, hook.sandbox.account.restored,
+		"no sync-in baseline: a write-back can never replace the registry's copy")
+	assert.Contains(t, hook.sandbox.sshCmd, "StrictHostKeyChecking=yes",
+		"the rebuilt transport verifies the pin the record still owns")
+	assert.Contains(t, hook.sandbox.sshCmd, "dev@made.example")
+}
+
+// And the tombstone edge: a record with no account-sync half restores the
+// same inert hook backend it always did — no workspace, no sends, no crash.
+func TestRestoredHookSessionWithoutAccountSyncStaysInert(t *testing.T) {
+	data := &RuntimeCleanupData{Hook: &HookRuntimeCleanupData{
+		DeleteCmd: "/bin/true", Slug: "plain", HasKnownHostsDir: true}}
+	backend, teardown, err := restoreRuntimeCleanupWithAccount("plain", "remote", data, restoredAccount{})
+	require.NoError(t, err)
+	require.NotNil(t, teardown)
+	hook, ok := backend.(*HookBackend)
+	require.True(t, ok)
+	assert.Nil(t, hook.sandbox)
+}
+
+// A provision that would carry an account runs the SAME command-shape proof
+// the ssh runtime does: a program_overrides command that sets the agent's own
+// identity variable is refused before provision_cmd runs — the account never
+// reaches a machine whose launch would replace the scoped credentials.
+func TestHookProvisionRefusesAnIdentitySettingOverride(t *testing.T) {
+	listBox1(t)
+	dir := t.TempDir()
+	provPath := filepath.Join(dir, "provision.sh")
+	provRan := filepath.Join(dir, "provision-ran.log")
+	record := `{"host":"made.example","port":2222,"user":"dev","host_key":"ssh-ed25519 AAAAZmFrZS1rZXktdGhhdC1pcy1ub3QtcmVhbA=="}`
+	require.NoError(t, os.WriteFile(provPath, []byte("#!/bin/sh\ntouch '"+provRan+"'\nprintf '%s' '"+record+"'\n"), 0o755))
+	delPath := filepath.Join(dir, "delete.sh")
+	require.NoError(t, os.WriteFile(delPath, []byte("#!/bin/sh\nexit 0\n"), 0o755))
+	repo := hookRepo(t, map[string]any{"remote_hooks": map[string]any{
+		"provision_cmd": provPath, "delete_cmd": delPath}})
+	optInHookAgent(t, true)
+	home, err := config.GetConfigDir()
+	require.NoError(t, err)
+	_, err = agentaccount.Register(home, "claude", "work")
+	require.NoError(t, err)
+	// The override claude's shape check must refuse: it sets the agent's own
+	// identity directory, so the launched agent would read credentials the
+	// account scope never placed.
+	cfg, err := config.LoadConfig()
+	require.NoError(t, err)
+	cfg.ProgramOverrides = map[string]string{"claude": "CLAUDE_CONFIG_DIR=/other claude"}
+	require.NoError(t, config.SaveConfig(cfg))
+
+	_, err = NewInstance(InstanceOptions{Title: "hooked", Path: repo, Program: tmux.ProgramClaude,
+		Backend: BackendHook, Account: "work", SandboxCredentials: &recorder{}})
+	require.Error(t, err, "the command-shape proof refuses before any hook script runs")
+	assert.Contains(t, err.Error(), "backend=hook", "the refusal names THIS backend, not ssh's")
+	assert.NoFileExists(t, provRan, "and provision_cmd never ran for it")
+}
+
 func TestProvisionedHookSessionKeepsItsWorkspaceProvisioner(t *testing.T) {
 	sp := &sandboxProvisioner{spec: ProvisionSpec{Title: "hooked"}}
 	p := newHookProvisioner(hookState{}, "hooked")

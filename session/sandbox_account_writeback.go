@@ -290,7 +290,12 @@ func (w *sandboxWorkspace) teardownAccount(timeout time.Duration) error {
 		return nil
 	}
 	var pullErr error
-	if strings.TrimSpace(w.spec.AccountSyncHost) != "" {
+	if strings.TrimSpace(w.spec.AccountSyncHost) != "" || w.spec.AccountSyncHook {
+		// The pull is licensed wherever the scope is — either licence records
+		// that the machine is one af made: the listed-host read-back, or the
+		// hook record's own machine. Without it the last refresh the agent
+		// rotated between reconcile ticks would be deleted with the scope,
+		// leaving the registry on the older — possibly invalidated — token.
 		_, pullErr = w.pullAccountBack(timeout)
 	}
 	rmErr := w.removeAccount(timeout)

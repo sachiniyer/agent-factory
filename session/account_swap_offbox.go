@@ -463,7 +463,11 @@ func (i *Instance) admitOffBoxAccountSwap(p *sandboxProvisioner, name string) (*
 		return nil, sessionenv.Account{}, nil, fmt.Errorf("cannot hand %q off to account %q: its program cannot be checked against the account: %w", i.Title, name, err)
 	}
 	spec := check.spec
-	if err := validateRemoteAccountProgram(rc, &spec); err != nil {
+	swapKind := BackendSSH
+	if spec.AccountSyncHook {
+		swapKind = BackendHook
+	}
+	if err := validateRemoteAccountProgram(rc, &spec, swapKind); err != nil {
 		return nil, sessionenv.Account{}, nil, fmt.Errorf("cannot hand %q off to account %q: %w", i.Title, name, err)
 	}
 	next.TrustedExecutable, next.GeneratedArgs = spec.Account.TrustedExecutable, spec.Account.GeneratedArgs

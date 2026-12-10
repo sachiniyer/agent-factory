@@ -160,6 +160,18 @@ func (hookRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 		if p.spec.AccountSyncHook {
 			p.spec.AgentConfigFiles = append([]string(nil), resolved.Config.SandboxAgentConfig...)
 		}
+		// BEFORE provision_cmd runs or a credential is sent: the resolved agent
+		// command must be one af PROVES honours the account scope — the same
+		// predicate sshRuntime.Provision applies to a listed host. A
+		// program_overrides wrapper that sets CODEX_HOME itself would otherwise
+		// replace the scoped variable at launch while the session reported the
+		// selected account, and the launch guard cannot see the command-local
+		// assignment in time to keep the account off the machine.
+		if p.spec.Account.Dir != "" {
+			if err := validateRemoteAccountProgram(resolved, &p.spec, BackendHook); err != nil {
+				return ProvisionResult{}, err
+			}
+		}
 		return p.provisionHostOrReap()
 	}
 	return p.provisionOrReap()

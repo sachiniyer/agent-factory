@@ -168,13 +168,13 @@ func (i *Instance) reprovisionRemoteOpts(adopt *AdoptSpec, replacePreserved bool
 		// reaped, like the persisted-account checks around it: a program override
 		// that changed since the session was created must leave the recoverable
 		// runtime intact, not delete it and then refuse the replacement.
-		if kind == BackendSSH {
+		if kind == BackendSSH || kind == BackendHook {
 			rc, rcErr := resolveRepoConfig(i.Path)
 			if rcErr != nil {
 				return fmt.Errorf("cannot re-provision session %q: its account cannot be checked against the resolved program: %w", i.Title, rcErr)
 			}
 			check := spec
-			if verr := validateRemoteAccountProgram(rc, &check); verr != nil {
+			if verr := validateRemoteAccountProgram(rc, &check, kind); verr != nil {
 				return fmt.Errorf("cannot re-provision session %q: %w", i.Title, verr)
 			}
 		}

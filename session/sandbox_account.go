@@ -321,7 +321,10 @@ func (w *sandboxWorkspace) accountLaunchGuard() string {
 // agent name is independently provable; a daemon-qualified path fails closed). The
 // ambient environment is empty here by design: the host's own is scrubbed at launch
 // (accountScrubEnv), and the daemon's says nothing about it.
-func validateRemoteAccountProgram(cfg *config.ResolvedConfig, spec *ProvisionSpec) error {
+//
+// kind only names the runtime in the refusal; the check itself is identical for
+// every transport af provisions onto.
+func validateRemoteAccountProgram(cfg *config.ResolvedConfig, spec *ProvisionSpec, kind BackendKind) error {
 	// What the sandbox is told to launch: the daemon's configured program with af's
 	// own auto-detected executable path rewritten to the bare agent name (W2.1) —
 	// the daemon's path means nothing on another filesystem. Whether the ORIGINAL
@@ -330,7 +333,7 @@ func validateRemoteAccountProgram(cfg *config.ResolvedConfig, spec *ProvisionSpe
 	original := config.ResolveProgram(&cfg.Config, spec.Program)
 	resolved := remoteProgramForHost(cfg, spec.Program)
 	if err := refuseAccountAgentDrift(spec.Account.Name, spec.Account.Agent, resolved); err != nil {
-		return fmt.Errorf("backend=ssh: %w", err)
+		return fmt.Errorf("backend=%s: %w", kind, err)
 	}
 	proof := accountLaunchProof(resolved, resolved, builtInProgramOverride(cfg, spec.Program, original), nil, "")
 	hostExecutable := proof.TrustedExecutable
@@ -338,9 +341,9 @@ func validateRemoteAccountProgram(cfg *config.ResolvedConfig, spec *ProvisionSpe
 	spec.Account.GeneratedArgs = proof.GeneratedArgs
 	if _, err := sessionenv.ApplyAccount([]string{}, resolved, spec.Account); err != nil {
 		if hostExecutable != "" && sessionenv.IsAccountCommandValidationError(err) {
-			return fmt.Errorf("backend=ssh: resolved program names host executable %q, whose identity cannot be established on the sandbox host: %w", hostExecutable, err)
+			return fmt.Errorf("backend=%s: resolved program names host executable %q, whose identity cannot be established on the sandbox host: %w", kind, hostExecutable, err)
 		}
-		return fmt.Errorf("backend=ssh: %w", err)
+		return fmt.Errorf("backend=%s: %w", kind, err)
 	}
 	return nil
 }

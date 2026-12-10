@@ -383,6 +383,17 @@ func (p *hookProvisioner) provisionHost() (ProvisionResult, error) {
 	}
 	res.Teardown = teardown
 	res.Backend = p.provisionedBackend(sp)
+	if hb, ok := res.Backend.(*HookBackend); ok && sp.account != nil {
+		// The account workspace survives a daemon restart only if its identity
+		// does: persist the record's machine, the remote session dir and the
+		// licence's repo root, so restore can rebuild the provisioner and the
+		// write-back channel with it (#5571 hook lane).
+		t := sp.spec.AccountSyncTarget
+		hb.cleanup.AccountSync = true
+		hb.cleanup.Host, hb.cleanup.Port, hb.cleanup.User = t.Host, t.Port, t.User
+		hb.cleanup.SessionDir = sp.sessionDir
+		hb.cleanup.RepoRoot = sp.spec.RepoRoot
+	}
 	removeKnownHostsOnFailure = false
 	return res, nil
 }

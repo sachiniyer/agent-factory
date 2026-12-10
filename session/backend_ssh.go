@@ -332,7 +332,7 @@ func (sshRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 	// would otherwise replace the scoped variable at launch while the session
 	// reported the selected account.
 	if spec.Account.Dir != "" {
-		if err := validateRemoteAccountProgram(cfg, &spec); err != nil {
+		if err := validateRemoteAccountProgram(cfg, &spec, BackendSSH); err != nil {
 			return ProvisionResult{}, err
 		}
 	}

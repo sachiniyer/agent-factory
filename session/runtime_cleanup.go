@@ -1,7 +1,9 @@
 package session
 
 import (
+	"errors"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -205,6 +207,26 @@ type HookRuntimeCleanupData struct {
 	// release without the field silently DROPS it on its next checkpoint (#3122)
 	// and lands in the same place. Nothing removes a pin it cannot prove it owns.
 	HasKnownHostsDir bool `json:"has_known_hosts_dir,omitempty"`
+	// The account-sync half of a provision_cmd session's workspace identity
+	// (#5571 hook lane) — enough to rebuild the account workspace after a
+	// daemon restart, the same obligation SSHRuntimeCleanupData.SessionDir and
+	// its address pin meet for a listed host: the record's own machine, the
+	// remote session directory the synced scope lives under, and the repo root
+	// the live licence is re-read against on every send. Written only when the
+	// provision carried an account (AccountSync); a launch_cmd session and an
+	// accountless provision_cmd one record none of it.
+	//
+	// omitempty again keeps both directions degrading to the pre-field leak: a
+	// record written before these fields restores no workspace — reconcile and
+	// write-back simply have nowhere to run, exactly as before — and a rollback
+	// drops them into that same place. Nothing is sent or removed on a machine
+	// the record cannot name.
+	AccountSync bool   `json:"account_sync,omitempty"`
+	Host        string `json:"host,omitempty"`
+	Port        int    `json:"port,omitempty"`
+	User        string `json:"user,omitempty"`
+	SessionDir  string `json:"session_dir,omitempty"`
+	RepoRoot    string `json:"repo_root,omitempty"`
 }
 
 type runtimeCleanupProvider interface {
@@ -509,17 +531,57 @@ func restoreRuntimeCleanupWithAccount(title, backendType string, data *RuntimeCl
 			launchStarted:         true,
 		}
 		teardown := p.reap
+		var sp *sandboxProvisioner
+		if data.Hook.AccountSync && strings.TrimSpace(data.Hook.Host) != "" && strings.TrimSpace(data.Hook.SessionDir) != "" {
+			// The account-bearing provision_cmd session (#5571 hook lane): the
+			// record carried enough to rebuild the workspace — the machine, its
+			// session dir and the licence's repo root. The transport recomposes
+			// from the same constructor the provision used: the per-session pin
+			// under hook-hosts/<slug> outlives the restart (the record owns it),
+			// so the rebuilt ssh command keeps verifying the SAME key.
+			dir, derr := hookProvisionSessionDir(data.Hook.Slug)
+			if derr != nil {
+				return nil, nil, fmt.Errorf("hook cleanup handle's per-session host-key store could not be resolved: %w", derr)
+			}
+			record := &hookProvisionRecord{Host: data.Hook.Host, Port: data.Hook.Port, User: data.Hook.User}
+			sp = &sandboxProvisioner{
+				spec:         ProvisionSpec{Title: title, RepoRoot: data.Hook.RepoRoot},
+				sshCmd:       hookProvisionSSHCommand(filepath.Join(dir, HookHostsPinFileName), record),
+				sessionDir:   data.Hook.SessionDir,
+				backendLabel: string(BackendHook),
+			}
+			sp.restoreHookAccountWorkspace(account, accountSyncTarget{
+				Host: data.Hook.Host, Port: data.Hook.Port, User: data.Hook.User})
+		}
 		if data.Hook.HasKnownHostsDir {
 			// A provision_cmd session, which pinned one host key under
 			// hook-hosts/<slug>. Finish that half of the teardown too, or a kill that
 			// outlives its daemon reaps the machine and orphans the pin forever
 			// (#3454). See restoredHookProvisionTeardown for why the directory is
 			// resolved per attempt rather than here.
-			teardown = restoredHookProvisionTeardown(p.reap, p.slug, title)
+			hookTeardown := restoredHookProvisionTeardown(p.reap, p.slug, title)
+			teardown = hookTeardown
+			if sp != nil {
+				// The live composition's order: the workspace first — its
+				// teardownAccount writes the credentials back before the scope
+				// is removed — then the machine. delete_cmd success stays
+				// conclusive: once the machine is gone, the workspace state is
+				// moot, so a confirmed reap drops the workspace error exactly as
+				// the provision-time teardown does.
+				teardown = func() error {
+					sandboxErr := sp.reap()
+					hookErr := hookTeardown()
+					if hookErr == nil {
+						return nil
+					}
+					return errors.Join(sandboxErr, hookErr)
+				}
+			}
 		}
 		return &HookBackend{
 			provisioner: p,
 			cleanup:     &cleanup,
+			sandbox:     sp,
 		}, teardown, nil
 	default:
 		return nil, nil, fmt.Errorf("backend %q has no restorable remote cleanup handle", backendType)
