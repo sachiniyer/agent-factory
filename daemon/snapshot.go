@@ -431,7 +431,7 @@ func (m *Manager) SnapshotWithSkipped(repoID string) ([]session.InstanceData, []
 	// Post-projection so a pending row (projected without ToInstanceData) and
 	// an instance row both fill it: parent is the id's title resolved against
 	// this read's own row set (#8235 PR 3).
-	session.FillParentTitles(data, idToTitle)
+	session.FillTreeFields(data, idToTitle)
 	return data, skipped
 }
 

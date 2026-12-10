@@ -144,7 +144,7 @@ func findInstanceByTitle(title string) (*session.InstanceData, string, error) {
 		// The parent is stored by id and shown by title, resolved against
 		// the matched row's own repo — the same read the daemon's snapshot
 		// does (#8235 PR 3).
-		fillParentTitle(&projected, matchRepoRows)
+		fillTreeFields(&projected, matchRepoRows)
 		return &projected, matchRepoIDs[0], nil
 	}
 	// A repo whose file could not be READ is the same kind of gap as one whose
@@ -370,7 +370,7 @@ func diskListSessions(repoID string) ([]session.InstanceData, error) {
 		for i := range data {
 			data[i] = data[i].ForClientRead().ProjectIdleReason()
 		}
-		session.FillParentTitles(data, session.ParentTitleIndex(data))
+		session.FillTreeFields(data, session.ParentTitleIndex(data))
 		// Single repo: the (repoID, title) key reduces to title order.
 		sort.Slice(data, func(i, j int) bool { return data[i].Title < data[j].Title })
 		return data, nil
@@ -429,7 +429,7 @@ func diskListSessions(repoID string) ([]session.InstanceData, error) {
 	// Parent resolves by stable id over every parsed row — ids are globally
 	// unique, so one index is correct even though a same-project parent is
 	// the only valid one (#8235 PR 3).
-	session.FillParentTitles(data, session.ParentTitleIndex(allRepoRows))
+	session.FillTreeFields(data, session.ParentTitleIndex(allRepoRows))
 	return data, nil
 }
 
@@ -453,7 +453,7 @@ func diskWhoami(tmuxName string) (*session.InstanceData, error) {
 		for i := range instances {
 			if instances[i].TmuxName == tmuxName {
 				view := instances[i].ForClientRead().ProjectIdleReason()
-				fillParentTitle(&view, instances)
+				fillTreeFields(&view, instances)
 				return &view, nil
 			}
 		}
@@ -567,7 +567,7 @@ func findInstanceByTitleInScope(repoID, title string) (*session.InstanceData, st
 	for i := range instances {
 		if instances[i].Title == title {
 			projected := instances[i].ProjectIdleReason()
-			fillParentTitle(&projected, instances)
+			fillTreeFields(&projected, instances)
 			return &projected, repoID, nil
 		}
 	}

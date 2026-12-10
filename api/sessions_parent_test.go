@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/sachiniyer/agent-factory/daemon"
+	"github.com/sachiniyer/agent-factory/session"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -58,4 +59,26 @@ func TestCreateDispatchFlagsValidatesReportTo(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "human", reportTo)
 	assert.Empty(t, parent)
+}
+
+// The disk-fallback projection carries the same effective report_to the
+// snapshot stamps (#8253 F4): a record written before the tree fields
+// existed reads "human", a child without a stored value reads its parent's
+// title, and a stored value is never shadowed.
+func TestFillTreeFieldsDiskFallbackStampsEffectiveReportTo(t *testing.T) {
+	siblings := []session.InstanceData{{ID: "parent-id", Title: "caller"}}
+
+	old := session.InstanceData{ID: "lone-id", Title: "lone"} // a pre-field record
+	fillTreeFields(&old, siblings)
+	assert.Equal(t, "human", old.ReportTo)
+	assert.Empty(t, old.Parent)
+
+	child := session.InstanceData{ID: "child-id", Title: "child", ParentID: "parent-id"}
+	fillTreeFields(&child, siblings)
+	assert.Equal(t, "caller", child.Parent)
+	assert.Equal(t, "caller", child.ReportTo)
+
+	stored := session.InstanceData{ID: "s-id", Title: "s", ReportTo: "other"}
+	fillTreeFields(&stored, siblings)
+	assert.Equal(t, "other", stored.ReportTo)
 }

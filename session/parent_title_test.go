@@ -2,8 +2,9 @@ package session
 
 // Tests for the read-time `parent` projection and the tree's durable fields
 // (#8235 PR 3): ParentID/ReportTo persist, Parent is resolved on each read
-// and never stored, and a record written before the fields existed loads
-// unchanged.
+// and never stored, a record written before the fields existed loads
+// unchanged, and such a record still reads its EFFECTIVE report_to — the
+// resolved parent's title, else "human" — on the projection (#8253 F4).
 
 import (
 	"encoding/json"
@@ -13,14 +14,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestFillParentTitlesResolvesAndLeavesMisses(t *testing.T) {
+func TestFillTreeFieldsResolvesAndLeavesMisses(t *testing.T) {
 	rows := []InstanceData{
 		{ID: "child-id", Title: "child", ParentID: "parent-id"},
 		{ID: "lone-id", Title: "lone"},
 		{ID: "orphan-id", Title: "orphan", ParentID: "gone-id"},
 	}
 	idx := ParentTitleIndex([]InstanceData{{ID: "parent-id", Title: "caller"}})
-	FillParentTitles(rows, idx)
+	FillTreeFields(rows, idx)
 	assert.Equal(t, "caller", rows[0].Parent, "a stored parent_id resolves to the title")
 	assert.Empty(t, rows[1].Parent)
 	assert.Empty(t, rows[2].Parent, "a parent the read cannot find stays empty")
@@ -29,10 +30,35 @@ func TestFillParentTitlesResolvesAndLeavesMisses(t *testing.T) {
 // A read whose index cannot see the id keeps the row's existing projection —
 // the case the daemon snapshot relies on when a pending row's dispatch stamp
 // names a parent only the persisted records know.
-func TestFillParentTitlesKeepsExistingValueOnMiss(t *testing.T) {
-	rows := []InstanceData{{ID: "child-id", Title: "child", ParentID: "parent-id", Parent: "caller"}}
-	FillParentTitles(rows, ParentTitleIndex())
+func TestFillTreeFieldsKeepsExistingValueOnMiss(t *testing.T) {
+	rows := []InstanceData{{ID: "child-id", Title: "child", ParentID: "parent-id", Parent: "caller", ReportTo: "caller"}}
+	FillTreeFields(rows, ParentTitleIndex())
 	assert.Equal(t, "caller", rows[0].Parent)
+	assert.Equal(t, "caller", rows[0].ReportTo)
+}
+
+// The effective report_to at read time: a row that never stored one gets
+// the resolved parent's title, else "human" — so a pre-field record reads
+// exactly like a row create wrote today. A stored value (a --report-to
+// override included) always wins; the fill never shadows it.
+func TestFillTreeFieldsStampsEffectiveReportTo(t *testing.T) {
+	idx := ParentTitleIndex([]InstanceData{{ID: "parent-id", Title: "caller"}})
+	rows := []InstanceData{
+		// An old record — neither tree field stored — reads "human".
+		{ID: "lone-id", Title: "lone"},
+		// parent_id without a stored report_to (a partially old write)
+		// resolves to the live parent's title.
+		{ID: "child-id", Title: "child", ParentID: "parent-id"},
+		// A stored override is never shadowed.
+		{ID: "overridden-id", Title: "overridden", ParentID: "parent-id", ReportTo: "other"},
+		// A dead parent leaves no one to report to: "human".
+		{ID: "orphan-id", Title: "orphan", ParentID: "gone-id"},
+	}
+	FillTreeFields(rows, idx)
+	assert.Equal(t, "human", rows[0].ReportTo)
+	assert.Equal(t, "caller", rows[1].ReportTo)
+	assert.Equal(t, "other", rows[2].ReportTo)
+	assert.Equal(t, "human", rows[3].ReportTo)
 }
 
 func TestParentTitleIndexSkipsIdlessRows(t *testing.T) {

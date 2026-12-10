@@ -3,9 +3,9 @@ package api
 // The session-tree create flags and the read-time `parent` projection
 // (#8235 PR 3): --parent overrides the identity-stamped parent, --report-to
 // the stamped completion-mail address, and the disk-fallback reads fill the
-// resolved title exactly as the daemon snapshot does — through the shared
-// session.FillParentTitles, so the two cannot drift on what a dead parent
-// shows.
+// resolved title and effective report_to exactly as the daemon snapshot does
+// — through the shared session.FillTreeFields, so the two cannot drift on
+// what a dead parent or an unstored default shows.
 
 import (
 	"errors"
@@ -158,16 +158,17 @@ func sendPromptSessionClaim() (string, error) {
 	return selfSessionID("af sessions send-prompt", "create it top-level")
 }
 
-// fillParentTitle resolves data.Parent against siblings — the same row set
-// the caller's read already loaded (its own repo's instances, for the
-// disk-fallback paths). A no-op for a row with no parent_id; a parent the
-// siblings do not contain reads empty, matching the snapshot's answer for a
-// gone parent.
-func fillParentTitle(data *session.InstanceData, siblings []session.InstanceData) {
-	if data == nil || data.ParentID == "" {
+// fillTreeFields resolves data's tree projections against siblings — the
+// same row set the caller's read already loaded (its own repo's instances,
+// for the disk-fallback paths). A parent the siblings do not contain reads
+// empty, matching the snapshot's answer for a gone parent, and a row that
+// never stored report_to gets its effective default — the resolved parent's
+// title, else "human" — so pre-field records read like new ones.
+func fillTreeFields(data *session.InstanceData, siblings []session.InstanceData) {
+	if data == nil {
 		return
 	}
 	rows := []session.InstanceData{*data}
-	session.FillParentTitles(rows, session.ParentTitleIndex(siblings))
+	session.FillTreeFields(rows, session.ParentTitleIndex(siblings))
 	*data = rows[0]
 }
