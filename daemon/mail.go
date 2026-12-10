@@ -645,7 +645,8 @@ func (s *controlServer) listMail(req ListMailRequest, resp *ListMailResponse) er
 		}
 		if req.To != caller.addr {
 			return &mailError{http.StatusForbidden, fmt.Sprintf(
-				"%s: the caller is %q — pass --to %s or omit it", MailForeignMailboxLead, caller.addr, caller.addr)}
+				"%s: af mail list reads only your own mail — --to can name only you (%q); omit it for your own mail",
+				MailForeignMailboxLead, caller.addr)}
 		}
 	}
 	box, err := s.manager.mailStoreFor(caller.repoID)

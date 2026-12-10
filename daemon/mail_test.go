@@ -158,11 +158,13 @@ func TestMailRead_ForeignMailIsRefusedNotHidden(t *testing.T) {
 	assert.Contains(t, err.Error(), MailForeignMailboxLead)
 	assert.Equal(t, 403, mailHTTPStatus(t, err))
 
-	// Nor list another address's mailbox — refused, not an empty list.
+	// Nor list another address's mailbox — refused, not an empty list. The
+	// refusal says plainly that list reads only the caller's own mail.
 	var list ListMailResponse
 	err = f.cs.listMail(ListMailRequest{SessionID: f.lurker.ID, To: "peer"}, &list)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), MailForeignMailboxLead)
+	assert.Contains(t, err.Error(), "reads only your own mail")
 
 	// And its own list is genuinely empty (the refusal above is what proves
 	// the empty list isn't hiding foreign mail).
