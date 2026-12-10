@@ -59,6 +59,12 @@ type lockedTarget struct {
 	// dirResolved while the lock was being opened; the acquisition is refused
 	// with it rather than re-pinned (#6130).
 	retargeted error
+	// lockFileExisted is whether <name>.lock already stood in dir when the lock
+	// was acquired — checked through the pinned fd before withLock's openat
+	// could create it. A body that deletes link rather than writing file can
+	// then take back a lock file this operation itself created, instead of
+	// leaving one beside a file it never wrote (#8247).
+	lockFileExisted bool
 	// dirFD is that same directory, held open for the length of the critical
 	// section. Every syscall that creates, renames or stats inside it goes
 	// through this fd rather than through dir, so a link ABOVE the file cannot
@@ -460,6 +466,14 @@ func withFollowedFileLock(path string, fn func(lockedTarget) error) error {
 	// Close whatever fd the target holds when the body returns, not the one it was
 	// first pinned with: acquiring the lock may re-pin a replaced directory.
 	defer func() { _ = unix.Close(locked.dirFD) }()
+	// withLock's openat(O_CREAT) creates <name>.lock in the pinned directory
+	// whether or not the body writes anything there. Record whether it already
+	// existed so a body whose only change was outside the directory — deleting
+	// link, say — can distinguish a lock this operation littered from one it
+	// found (#8247). A re-pinned directory in repinIfReplaced conservatively
+	// reports true: the check below described a directory we no longer hold.
+	var preexisting unix.Stat_t
+	locked.lockFileExisted = unix.Fstatat(locked.dirFD, locked.name+".lock", &preexisting, 0) == nil
 	if followedLockRaceHookForTest != nil {
 		followedLockRaceHookForTest()
 	}
@@ -828,6 +842,9 @@ func (t *lockedTarget) repinIfReplaced() string {
 	stale := t.dirFD
 	t.dirFD = fresh
 	_ = unix.Close(stale)
+	// lockFileExisted described the stale directory; whatever stands in the
+	// fresh one was not created by this acquisition, so report it as found.
+	t.lockFileExisted = true
 	return fmt.Sprintf("fd dev=%d ino=%d nlink=%d differs from %s dev=%d ino=%d: the directory was replaced, re-pinned from the path",
 		pinned.Dev, pinned.Ino, pinned.Nlink, t.dir, now.Dev, now.Ino)
 }

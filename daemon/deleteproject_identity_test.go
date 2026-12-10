@@ -239,7 +239,7 @@ func TestProvisionalDeleteRefusesForAnUnprovableLegacyRowPresentPath(t *testing.
 	manager.instances[daemonInstanceKey(historical, "left-behind")] = inst
 	manager.mu.Unlock()
 
-	// The durable root_agents sweep must not run: the refusal claims nothing
+	// The durable removals must not run: the refusal claims nothing
 	// was changed, so it must precede the durable mutation.
 	mutated := false
 	deleteProjectPreMutationHookForTest = func() error { mutated = true; return nil }
@@ -255,7 +255,7 @@ func TestProvisionalDeleteRefusesForAnUnprovableLegacyRowPresentPath(t *testing.
 		}
 	}
 	if mutated {
-		t.Fatalf("the refusal must precede the durable root_agents sweep — it claims nothing was changed")
+		t.Fatalf("the refusal must precede the durable removals — it claims nothing was changed")
 	}
 	if len(result.Archived) != 0 || len(result.Killed) != 0 || result.Deregistered {
 		t.Fatalf("a refused delete must archive, kill and deregister nothing: archived=%d killed=%d deregistered=%v",
@@ -333,7 +333,7 @@ func TestProvisionalDeleteRefusesAnUnprovableLegacyRowPresentPathWithNoLiveSessi
 			}
 		}
 		if mutated {
-			t.Fatalf("the refusal must precede the durable root_agents sweep — it claims nothing was changed (req %+v)", req)
+			t.Fatalf("the refusal must precede the durable removals — it claims nothing was changed (req %+v)", req)
 		}
 		if len(result.Archived) != 0 || len(result.Killed) != 0 || result.Deregistered {
 			t.Fatalf("a refused delete must archive, kill and deregister nothing (req %+v)", req)
@@ -720,7 +720,7 @@ func TestDeleteByIdentityRefusesAnUnattributableLegacyRecord(t *testing.T) {
 		t.Fatalf("and must name only the record whose recorded path this identity would have come from: %v", err)
 	}
 	if mutated {
-		t.Fatalf("the refusal must precede the durable root_agents sweep — it claims nothing was changed")
+		t.Fatalf("the refusal must precede the durable removals — it claims nothing was changed")
 	}
 	manager.mu.Lock()
 	live := manager.instances[daemonInstanceKey(realID, "left-behind")]

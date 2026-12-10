@@ -565,6 +565,16 @@ func migrateConfigFileWithPolicy(locked lockedTarget, doc migrateDocKind) (*Migr
 			}
 			return nil, fmt.Errorf("failed to remove the emptied personal config %s (no changes written): %w", prettyPath, err)
 		}
+		if linkWasSymlink && !locked.lockFileExisted {
+			// The followed lock created <target>.lock in the user's own
+			// directory for a write that never came — this delete touched only
+			// the link. Take the lock file back out through the pinned dir so a
+			// migrate that writes nothing beside a file leaves nothing beside
+			// it (#8247). A lock that pre-existed is somebody else's and stays.
+			if rmErr := locked.removeSibling(locked.file + ".lock"); rmErr != nil && !os.IsNotExist(rmErr) {
+				log.WarningLog.Printf("migrate: could not remove the lock file %s it created beside a deleted link: %v", prettyHomePath(locked.file+".lock"), rmErr)
+			}
+		}
 		result.Backup = backupPath
 		result.DeletedFile = true
 		if linkWasSymlink {

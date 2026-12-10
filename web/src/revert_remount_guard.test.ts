@@ -145,7 +145,7 @@ function confirmHarness(action: "kill" | "archive") {
   const events: string[] = [];
   const confirms: Array<{ onConfirm(): void }> = [];
   const pending: Array<Deferred<void>> = [];
-  const session = { id: "session", title: "Session", is_root: false };
+  const session = { id: "session", title: "Session" };
   const context = {
     captureModalInvoker: () => ({ actionLabel: null, header: false }),
     confirmModal: (opts: { onConfirm(): void }) => {
@@ -179,7 +179,7 @@ function confirmHarness(action: "kill" | "archive") {
     ${topLevelFunction(indexSource, "openConfirm")}
   `, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText;
   runInNewContext(code, context);
-  const app = context as typeof context & { openConfirm(action: string, session: { id: string; title: string; is_root: boolean }, invoker: unknown): void };
+  const app = context as typeof context & { openConfirm(action: string, session: { id: string; title: string }, invoker: unknown): void };
   return { app, context, events, confirms, pending, session };
 }
 

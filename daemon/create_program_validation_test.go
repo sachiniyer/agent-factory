@@ -28,12 +28,12 @@ import (
 // The fix lives at the RPC boundary (controlServer.createSession — the single
 // entry point for both the net/rpc control socket and the HTTP /v1/CreateSession
 // route), NOT in Manager.CreateSession. That placement is load-bearing: the
-// daemon's own root-agent ensure loop and DeliverPrompt auto-create call
-// Manager.CreateSession DIRECTLY with programs a raw RPC caller cannot (including
-// root_agents.program entries that are custom commands running NO known agent,
-// e.g. "/opt/bare-root"). Validating in Manager.CreateSession would reject those
-// and break the root-agent ensure flow; validating at the RPC boundary rejects
-// only external input. TestControlServer_CreateSession_DirectManagerCallSkipsGate
+// daemon's own internal create paths — DeliverPrompt auto-create is the
+// surviving example — call Manager.CreateSession DIRECTLY with programs a raw
+// RPC caller cannot send (custom commands running NO known agent, e.g.
+// "/opt/bare-root"). Validating in Manager.CreateSession would reject those and
+// break the internal callers; validating at the RPC boundary rejects only
+// external input. TestControlServer_CreateSession_DirectManagerCallSkipsGate
 // pins that contract.
 
 // TestControlServer_CreateSession_RejectsUnsupportedProgram: the RPC entry point
@@ -281,15 +281,14 @@ func TestControlServer_CreateSession_EmptyProgramDefaultsAndSucceeds(t *testing.
 // TestControlServer_CreateSession_DirectManagerCallSkipsGate pins the
 // load-bearing design choice: the program gate is on the RPC boundary
 // (controlServer.createSession), NOT in Manager.CreateSession. The daemon's own
-// root-agent ensure loop (rootagent_create.go → createVerifiedRoot →
-// m.CreateSession) and DeliverPrompt auto-create (delivery.go → m.CreateSession)
-// call Manager.CreateSession DIRECTLY, bypassing controlServer, with programs a
-// raw RPC caller cannot send — including root_agents.program entries that are
-// custom commands running NO known agent (e.g. "/opt/bare-root", exercised by
-// TestEnsureRootAgentsCreatesRootAtBareCloneWorktree). This test asserts a direct
-// manager.CreateSession call with such a program SUCCEEDS (the gate does not
-// fire), so the root-agent ensure flow keeps working. Moving the gate into
-// Manager.CreateSession would make this test fail and break that flow.
+// internal create paths — DeliverPrompt auto-create (delivery.go →
+// m.CreateSession) is the surviving example — call Manager.CreateSession
+// DIRECTLY, bypassing controlServer, with programs a raw RPC caller cannot
+// send, including custom commands running NO known agent (e.g.
+// "/opt/bare-root"). This test asserts a direct manager.CreateSession call
+// with such a program SUCCEEDS (the gate does not fire), so internal callers
+// keep working. Moving the gate into Manager.CreateSession would make this
+// test fail and break them.
 func TestControlServer_CreateSession_DirectManagerCallSkipsGate(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
 	installUniversalReadyBackend(t)
@@ -300,23 +299,23 @@ func TestControlServer_CreateSession_DirectManagerCallSkipsGate(t *testing.T) {
 		t.Fatalf("NewManager: %v", err)
 	}
 
-	// A custom non-agent program (the root-agent ensure shape) handed DIRECTLY to
-	// Manager.CreateSession — bypassing controlServer — must succeed (no gate).
-	// DetectAgentFromCommand returns "" for this (the basename is not a known
-	// agent), so the SAME string over the RPC boundary would be rejected.
+	// A custom non-agent program handed DIRECTLY to Manager.CreateSession —
+	// bypassing controlServer — must succeed (no gate). DetectAgentFromCommand
+	// returns "" for this (the basename is not a known agent), so the SAME
+	// string over the RPC boundary would be rejected.
 	if got := tmux.DetectAgentFromCommand("/opt/bare-root"); got != "" {
 		t.Fatalf("precondition: DetectAgentFromCommand(\"/opt/bare-root\") = %q, want \"\" — this test proves a program the RPC gate REJECTS is still accepted by a direct manager call", got)
 	}
 	data, err := manager.CreateSession(context.Background(), CreateSessionRequest{
-		Title:    "root-agent-shape",
+		Title:    "custom-shape",
 		RepoPath: repoPath,
 		Program:  "/opt/bare-root",
 	})
 	if err != nil {
-		t.Fatalf("direct Manager.CreateSession with a custom non-agent program (the root-agent ensure contract) must succeed — the gate is on the RPC boundary, not the manager; got: %v", err)
+		t.Fatalf("direct Manager.CreateSession with a custom non-agent program must succeed — the gate is on the RPC boundary, not the manager; got: %v", err)
 	}
-	if data.Title != "root-agent-shape" {
-		t.Fatalf("direct create title = %q, want %q", data.Title, "root-agent-shape")
+	if data.Title != "custom-shape" {
+		t.Fatalf("direct create title = %q, want %q", data.Title, "custom-shape")
 	}
 }
 

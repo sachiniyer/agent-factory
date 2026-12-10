@@ -40,7 +40,7 @@ test("#3914: a routed terminal starts attaching before the initial 1000-row rail
     session.title === (process.env.AF_WEB_SESSION_A ?? "probe-a"));
   expect(selected?.id).toBeTruthy();
   const sessions = [selected, ...Array.from({ length: 999 }, (_, i) => ({
-    ...selected, id: `rail-fixture-${i}`, title: `rail-fixture-${i}`, is_root: false,
+    ...selected, id: `rail-fixture-${i}`, title: `rail-fixture-${i}`,
     liveness: 3, in_flight_op: 0, lifecycle_action: undefined, can_kill: false,
   }))];
   await page.route("**/v1/Snapshot", route => route.fulfill({ json: {

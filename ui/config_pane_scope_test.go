@@ -311,8 +311,8 @@ func TestConfigPaneScopedSaveSaysWhenTheReReadFails(t *testing.T) {
 }
 
 // TestConfigPaneProjectPaneReReadsAfterAnUnmarkedSave: in a project pane the
-// edited row is not the only one a global write can move (root_agents feeds
-// root_agent's legacy layer), so even an unmarked save re-reads the project.
+// edited row is not the only one a global write can move, so even an unmarked
+// save re-reads the project.
 func TestConfigPaneProjectPaneReReadsAfterAnUnmarkedSave(t *testing.T) {
 	project := &config.RepoContext{Root: "/srv/app"}
 	c := scopedPane(t, config.ScopeProject, project)

@@ -182,8 +182,8 @@ func LoadProjectConfig(id string) (*ProjectConfig, error) {
 	}
 	// A stored per-project branch_prefix is inert until #4539 — say so once per
 	// file per process rather than on every daemon-driven reload. Not every
-	// consumer resolves (the daemon's root-agent snapshot reads this file
-	// directly), so the warning lives at the load itself; the global value it
+	// consumer resolves (the migrate sweep and the daemon's session loads read
+	// this file directly), so the warning lives at the load itself; the global value it
 	// names comes from a strictly read-only load, never a materializing one.
 	// The resolver is passed lazily so the once-per-file memo answers before a
 	// repeated load re-reads the global config (#5026).

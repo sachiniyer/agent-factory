@@ -45,7 +45,7 @@ interface Harness {
 }
 
 function buildHarness(requiresConfirmation: boolean): Harness {
-  const session = { id: "session", title: "Session", is_root: false, backend_type: "local", lifecycle_action: "restore" };
+  const session = { id: "session", title: "Session", backend_type: "local", lifecycle_action: "restore" };
   const body = { closest: () => null, getAttribute: () => null, isConnected: true, getClientRects: () => [{}] };
   const card = { focus() {}, isConnected: true, getClientRects: () => [{}], matches: () => false };
   const busy: boolean[] = [];

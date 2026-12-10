@@ -473,8 +473,7 @@ func TestRestoreLostSessions_LogsVanishedWorktreeOnce(t *testing.T) {
 
 // TestRestoreLostSessions_SkipsIneligible: tombstoned records (their only
 // future is a finished kill), sessions with a kill in flight, remote sessions
-// (flagged, not auto-restored), non-Lost sessions, and the reserved root
-// (EnsureRootAgents owns it) are never Recover'd.
+// (flagged, not auto-restored), and non-Lost sessions are never Recover'd.
 func TestRestoreLostSessions_SkipsIneligible(t *testing.T) {
 	t.Run("tombstoned", func(t *testing.T) {
 		manager, repoID, repoPath := newStatusTestManager(t)

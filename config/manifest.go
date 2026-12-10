@@ -79,7 +79,7 @@ type ManifestEntry struct {
 	// Settable reports whether the current global `af config set` accepts this
 	// whole key. Dynamic families (program_overrides, limit_patterns) and selected
 	// structured tables additionally retain leaf forms, e.g. `af config set
-	// program_overrides.claude …` and `af config set root_agent.enabled …`.
+	// program_overrides.claude …` and `af config set web.terminal_font_size_desktop …`.
 	// It is pinned against the real allowlist by TestManifestAgreesWithSettableKeys,
 	// so it can never become a claim the CLI does not honor. Global entries are
 	// uniformly true; false is reserved for repo-only keys outside these panes.

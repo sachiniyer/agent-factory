@@ -68,9 +68,8 @@ func plantVanishedWorktreeInstance(t *testing.T, m *Manager, repoID, repoPath, t
 	m.mu.Unlock()
 }
 
-// TestAForeignManagersErrorCannotSatisfyThisManagersCount is #3797's regression,
-// and it is the ERROR-level twin of the warning-level one in
-// rootagent_warning_ownership_test.go.
+// TestAForeignManagersErrorCannotSatisfyThisManagersCount is #3797's regression;
+// its warning-level twin was removed with the root agent (#8247).
 //
 // The assertion it protects COUNTS: TestRestoreLostSessions_LogsVanishedWorktreeOnce
 // requires exactly one WORKTREE_MISSING_DETECTED across two restore passes, which

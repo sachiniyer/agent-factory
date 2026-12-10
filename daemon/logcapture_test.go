@@ -103,9 +103,9 @@ func silenceWarnings(t *testing.T) {
 // formatted exactly as the shared capture formatted it and an assertion moved
 // onto this helper does not have to change what it matches.
 //
-// The options go through the CONSTRUCTOR because warnings fire from the
-// root-agent snapshot inside NewManager: a logger installed on the returned
-// Manager would miss the fail-closed warning the singleton tests assert on.
+// The options go through the CONSTRUCTOR because warnings fire inside
+// NewManager itself — the startup registry-problem and identity passes — so a
+// logger installed on the returned Manager would miss them.
 func newManagerCapturingWarnings(t *testing.T, cfg *config.Config) (*Manager, *logCapture) {
 	t.Helper()
 	capture := &logCapture{}
@@ -134,8 +134,8 @@ type managerLogs struct {
 // asserts on more than one.
 //
 // Same reason the options go through the CONSTRUCTOR as at the warning level:
-// the root-agent snapshot logs from inside NewManager, so a logger installed on
-// the returned Manager would miss it.
+// the startup passes inside NewManager log, so a logger installed on the
+// returned Manager would miss it.
 func newManagerCapturingLogs(t *testing.T, cfg *config.Config) (*Manager, managerLogs) {
 	t.Helper()
 	logs := managerLogs{warnings: &logCapture{}, info: &logCapture{}, errors: &logCapture{}}

@@ -97,7 +97,7 @@ func TestResolveForCompareOrClean_BoundsAWedgedWalk(t *testing.T) {
 
 // TestResolveForCompareOrClean_AnswersACanonicalResolve is the non-regression:
 // a healthy mount still canonicalizes — both spellings of one path compare equal
-// under the #2110 rule, so a registered project and a root_agents key that spell
+// under the #2110 rule, so a registered project and an active workspace that spell
 // the same directory through different symlinks still collapse to one row.
 func TestResolveForCompareOrClean_AnswersACanonicalResolve(t *testing.T) {
 	base := t.TempDir()

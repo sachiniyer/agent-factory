@@ -124,9 +124,9 @@ func TestPrepareLaunchConversationResumesCarriedConversation(t *testing.T) {
 
 // TestPrepareLaunchConversationIgnoresCarriedConversationForAnotherAgent: the
 // carry is only honored when the program will actually run the agent that owns
-// the conversation. A root handed off to another agent, or a root_agents
-// program pointed at one, must launch fresh rather than have a codex id
-// handed to claude.
+// the conversation. A session handed off to another agent, or a custom program
+// pointed at one, must launch fresh rather than have a codex id handed to
+// claude.
 func TestPrepareLaunchConversationIgnoresCarriedConversationForAnotherAgent(t *testing.T) {
 	const instanceID = "5299e00d-1111-4222-8333-f7045e07a242"
 	inst := &Instance{
@@ -147,8 +147,8 @@ func TestPrepareLaunchConversationIgnoresCarriedConversationForAnotherAgent(t *t
 	require.Equal(t, tmux.ProgramClaude, inst.AgentConversation().Agent)
 }
 
-// TestPrepareLaunchConversationLeavesAUserPinnedResumeAlone: a root_agents
-// program that already pins its own --resume/--session-id owns the decision.
+// TestPrepareLaunchConversationLeavesAUserPinnedResumeAlone: a custom program
+// that already pins its own --resume/--session-id owns the decision.
 // ResumeProgramWithConversationID refuses to add a second one, so the launch
 // falls through with the command untouched and no conversation recorded.
 func TestPrepareLaunchConversationLeavesAUserPinnedResumeAlone(t *testing.T) {

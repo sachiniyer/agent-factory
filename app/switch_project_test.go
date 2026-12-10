@@ -1115,7 +1115,7 @@ func TestTaskCreateAfterFailedResolveUsesGlobalProgram(t *testing.T) {
 }
 
 // TestBuildProjectListUnionsSourcesWithCounts: the picker list unions the
-// cross-repo session snapshot (with counts), the root_agents opt-ins, and the
+// cross-repo session snapshot (with counts), the durable registry, and the
 // active project, deduped by repo root.
 func TestBuildProjectListUnionsSourcesWithCounts(t *testing.T) {
 	h := newTestHome(t)
@@ -1154,7 +1154,7 @@ func TestBuildProjectListUnionsSourcesWithCounts(t *testing.T) {
 
 // TestBuildProjectListUnionsTheRegistry pins the #2456 union: a repo registered in
 // the durable project registry (config.RegisterProject) shows in the switcher even
-// with no live session and no root_agents opt-in — the read side that makes the
+// with no live session — the read side that makes the
 // TUI add-project affordance observable.
 func TestBuildProjectListUnionsTheRegistry(t *testing.T) {
 	h := newTestHome(t)
@@ -1213,7 +1213,7 @@ func TestHandleAddProjectRegistersAndSwitches(t *testing.T) {
 	h.state = stateSwitchProject
 
 	// The add-project verb now writes through the daemon (the single writer, #2456
-	// step 3), not the in-process root_agents, and does so OFF the event loop (the
+	// step 3), not an in-process config opt-in, and does so OFF the event loop (the
 	// register is a daemon round-trip). There is no real daemon in the app suite, so
 	// stub the seam — recording the path AND applying the daemon's effect
 	// (config.RegisterProject) so the durable-registry assertion is faithful.
@@ -1249,8 +1249,8 @@ func TestHandleAddProjectRegistersAndSwitches(t *testing.T) {
 	require.NoError(t, done.err)
 	assert.Equal(t, repoRoot, registeredPath, "the add must forward the resolved root to the daemon")
 
-	// Persisted into the durable registry (the #2355 store), NOT the legacy
-	// root_agents, so it appears in the switcher union next launch.
+	// Persisted into the durable registry (the #2355 store), so it appears in
+	// the switcher union next launch.
 	projects, err := config.ListProjects()
 	require.NoError(t, err)
 	found := false
@@ -1321,7 +1321,7 @@ func TestBuildProjectListReportsDegradedRegistry(t *testing.T) {
 // its directory survives inside an outer repository resolves UPWARD through the
 // generic path resolver, so the switcher would add or merge a Projects row for a
 // repository the user never registered — switching opens that foreign checkout,
-// and deleting the row aims delete-project at its sessions and root-agent state.
+// and deleting the row aims delete-project at its sessions and registry record.
 //
 // The union must union the entry only under an identity Git actually vouches for
 // (config.ResolveRegisteredProjectRepoID: exact workspace plus checkout marker,

@@ -121,9 +121,14 @@ func TestMigrateProjectPersonalConfigsSymlinkedLinkOnlyRemoval(t *testing.T) {
 	assert.Equal(t, wantTarget, gotTarget)
 
 	// Nothing outside the project registry changed: the target AND the
-	// lookalike beside it are byte-identical.
+	// lookalike beside it are byte-identical, and the followed lock's .lock
+	// file — created beside the target for a write that never came — is gone
+	// too. A migrate that writes nothing beside a file leaves nothing beside
+	// it (#8247).
 	assert.Equal(t, targetBody, readFile(t, target))
 	assert.Equal(t, siblingBody, readFile(t, sibling))
+	_, lockStatErr := os.Lstat(target + ".lock")
+	assert.True(t, os.IsNotExist(lockStatErr), "the link-only delete must not leave a %s.lock behind", target)
 	// Only the link went — and the personal layer with it. The backup stays
 	// inside the registry too, holding the pre-migration bytes.
 	_, statErr := os.Lstat(link)
@@ -137,6 +142,36 @@ func TestMigrateProjectPersonalConfigsSymlinkedLinkOnlyRemoval(t *testing.T) {
 	cfg, lerr := LoadProjectConfig(projectID)
 	require.NoError(t, lerr)
 	assert.Nil(t, cfg, "a removed personal config.toml must read as an absent layer")
+}
+
+// TestMigrateProjectPersonalConfigsKeepsAPreexistingTargetLock is the other
+// half of the cleanup rule (#8247): the delete only removes a .lock migrate
+// itself created. One already standing beside the target belongs to whoever
+// put it there and must survive the link's removal.
+func TestMigrateProjectPersonalConfigsKeepsAPreexistingTargetLock(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("AGENT_FACTORY_HOME", home)
+	t.Setenv("SHELL", "/bin/sh")
+
+	dotfiles := filepath.Join(home, "dotfiles")
+	require.NoError(t, os.MkdirAll(dotfiles, 0o755))
+	target := filepath.Join(dotfiles, "profile.toml")
+	require.NoError(t, os.WriteFile(target, []byte("[root_agent]\nenabled = true\n"), 0o644))
+	preexisting := target + ".lock"
+	require.NoError(t, os.WriteFile(preexisting, []byte{}, 0o644))
+
+	projectID := "prj_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	dir := filepath.Join(home, ProjectRegistryDirName, projectID)
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	require.NoError(t, os.Symlink(target, filepath.Join(dir, TomlConfigFileName)))
+
+	results, err := MigrateProjectPersonalConfigs()
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	res := results[0]
+	require.Empty(t, res.Err)
+	assert.True(t, res.Result.DeletedFile)
+	assert.Equal(t, "", readFile(t, preexisting), "a .lock migrate did not create must be left alone")
 }
 
 // TestMigrateProjectPersonalConfigsValidatesWithPersonalSemantics pins the

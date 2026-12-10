@@ -152,7 +152,7 @@ func TestReserveCreate_RefusesADeleteStillRunningAfterResolvingTheRepo(t *testin
 	select {
 	case <-inDelete:
 	case <-time.After(20 * time.Second):
-		t.Fatal("the delete never reached its root-agent deregistration")
+		t.Fatal("the delete never reached its pre-mutation stage")
 	}
 
 	got := make(chan error, 1)

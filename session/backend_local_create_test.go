@@ -423,8 +423,7 @@ func TestPreparedCreateLaunchSnapshotsBeforeAgentProcessStart(t *testing.T) {
 
 // TestLaunchPreparedCreateRecordsRuntimeProgram is the #5066 pin for the one
 // boundary every fresh local create funnels through — the daemon's session
-// create AND the root agent's reap-and-recreate (rootagent_create.go →
-// CreateSession → the task start helpers → this plan). Once launch succeeds,
+// create → the task start helpers → this plan. Once launch succeeds,
 // the plan's resolved base command becomes durable runtime evidence: it is
 // what doctor and the daemon's drift checker compare the configured profile
 // against, and it must survive ToInstanceData.
