@@ -63,28 +63,15 @@ func TestMailExitCode_UsageErrorsAreRefusals(t *testing.T) {
 	assert.Equal(t, 2, mailExitCode(fmt.Errorf("check: %w", mailUsage("bad wait"))))
 }
 
-// A 404 carrying a mail refusal body is the refusal — only the bare mux
-// catch-all ("unknown route") means the daemon predates mail (#8248 review).
-func TestMailRouteError_Handler404SurfacesItsRefusal(t *testing.T) {
-	muxMiss := fmt.Sprintf("unknown route %q", "/v1/CheckMail")
-
-	// The catch-all stays a missing route — transport failure, exit 1.
-	err := mailRouteError("CheckMail", &apiclient.RouteNotServedError{
-		Route: "/v1/CheckMail", Detail: muxMiss})
-	assert.True(t, apiclient.IsRouteNotServed(err))
-	assert.Equal(t, 1, mailExitCode(err))
-
-	// A handler-refusal 404 surfaces its own text and exit code.
+// A 404 carrying a mail refusal body surfaces the refusal — apiclient
+// classifies it at the transport now (only the mux catch-all's own
+// `unknown route` sentence is RouteNotServedError), so the lead match is
+// all mailExitCode needs (#8248 review, #8253 play-test F1).
+func TestMailExitCode_Handler404LeadStillMapsToRefusal(t *testing.T) {
 	detail := daemon.MailUnknownProjectLead + ": no registered project or session has repo id zz — run `af projects add <path>`"
-	err = mailRouteError("CheckMail", &apiclient.RouteNotServedError{
-		Route: "/v1/CheckMail", Detail: detail})
-	assert.False(t, apiclient.IsRouteNotServed(err))
-	assert.Equal(t, detail, err.Error())
-	assert.Equal(t, 2, mailExitCode(err))
-
-	// Anything that is not a 404 passes through untouched.
-	sentinel := errors.New("boom")
-	assert.Equal(t, sentinel, mailRouteError("CheckMail", sentinel))
+	assert.Equal(t, 2, mailExitCode(errors.New(detail)))
+	assert.Equal(t, 1, mailExitCode(&apiclient.RouteNotServedError{
+		Route: "/v1/CheckMail", Detail: fmt.Sprintf("unknown route %q", "/v1/CheckMail")}))
 }
 
 // Every list-returning mail verb prints `[]` for "nothing to show", never

@@ -163,16 +163,16 @@ func IsMutationCommitted(err error) bool {
 	return apiproto.IsMutationCommitted(err)
 }
 
-// RouteNotServedError reports that the daemon's marked 404 catch-all answered a
-// /v1 route this client called. The marker proves the route is absent from THAT
-// daemon's table, so the daemon is older than this client.
+// RouteNotServedError reports that the daemon's 404 catch-all answered a
+// /v1 route this client called. The catch-all's own sentence proves the route
+// is absent from THAT daemon's table, so the daemon is older than this client.
 //
 // The inference is sound rather than a guess, and it is the reason this is a
-// separate type from VersionSkewError. The daemon's rpcHandler answers only 200,
-// 400, 405, 409, 413, 500 and 503; a 404 comes from exactly one place, the mux
-// catch-all (daemon/httpserver.go), which is reached only by a path no route
-// registers. So a 404 on /v1/<Method> means the method is not served, never that
-// a handler ran and refused.
+// separate type from VersionSkewError. A handler CAN answer 404 — a create
+// whose --parent names no session refuses with one — so status alone no
+// longer separates "route absent" from "handler refused". What does is the
+// catch-all's exact `unknown route "/v1/<path>"` envelope, which only the mux
+// emits (daemon/httpserver.go) and only for a path no route registers.
 //
 // It exists because the two are opposite instructions to a caller. An envelope
 // error is the daemon's considered answer and is final. A route that is not
@@ -218,26 +218,33 @@ func (e *UnconfirmedHTTPResponseError) Error() string {
 }
 
 func routeNotServed404(raw []byte, route string, trustedLocalSocket bool) bool {
-	// A Unix-socket client has no HTTP intermediary: the peer bound at the
-	// selected AF home's 0600 socket is the daemon, including older daemons whose
-	// catch-all predates DaemonRejected.
-	if trustedLocalSocket {
-		return true
-	}
 	var env struct {
 		Error *apiproto.EnvelopeError `json:"error"`
 	}
 	if json.Unmarshal(raw, &env) != nil || env.Error == nil {
+		// With no envelope there is nothing to match the catch-all's sentence
+		// against. The unix socket still has no intermediary — the peer bound
+		// at the selected AF home's 0600 socket is the daemon — so a bare 404
+		// there is a pre-envelope daemon's own catch-all answer. Remotely it
+		// is an intermediary's and proves nothing.
+		return trustedLocalSocket
+	}
+	// daemon_rejected alone cannot classify a 404: it marks EVERY error
+	// envelope the daemon writes, a handler's refusal included. Only the
+	// catch-all's own `unknown route "<this path>"` sentence proves the mux —
+	// not a handler — answered, and binding it to the requested path keeps a
+	// refusal whose text happens to name some other route from being read as
+	// route absence.
+	if env.Error.Message != fmt.Sprintf("unknown route %q", route) {
 		return false
 	}
-	if env.Error.DaemonRejected {
-		return true
-	}
-	// DaemonRejected is additive. A remote daemon from before that field can
-	// still prove route absence with its exact catch-all envelope. Bind the legacy
-	// sentence to the requested path; a generic, mismatched, or non-envelope proxy
-	// 404 remains UnconfirmedHTTPResponseError.
-	return env.Error.Code == "" && env.Error.Message == fmt.Sprintf("unknown route %q", route)
+	// On the socket the daemon's own envelope needs no further proof. Remote,
+	// the daemon_rejected marker is what proves the answer is the daemon's;
+	// the legacy clause keeps a pre-marker daemon's identical catch-all
+	// envelope in — already bound to the path by the message check — and a
+	// generic, mismatched, or non-envelope proxy 404 remains an
+	// UnconfirmedHTTPResponseError.
+	return trustedLocalSocket || env.Error.DaemonRejected || env.Error.Code == ""
 }
 
 // notServedDetail renders a 404 body for the refusal message: the daemon's own
