@@ -147,6 +147,46 @@ func TestRetargetClearsLostRefusals(t *testing.T) {
 	assert.Equal(t, 0, merged.TargetLostRefusals)
 }
 
+// Delivery resolves a target by (host, repo, title), so a project_path or
+// host rebind aims the task at a different session even when the title text
+// survives — the run resets the same way (#8150, Codex P2). Spelling-only
+// reassertions of the same directory keep it.
+func TestRebindClearsLostRefusals(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
+	addTargetedTask(t, "dead-one")
+	at := time.Now()
+	for i := 0; i < TargetLostRefusalThreshold; i++ {
+		_, err := RecordTargetLostRefusal("f9a0b1c2", at, "dead-one")
+		require.NoError(t, err)
+	}
+	sameProject := "/tmp"
+	merged, err := UpdateTask("f9a0b1c2", TaskUpdate{ProjectPath: &sameProject}, ProjectExpectation{})
+	require.NoError(t, err)
+	assert.Equal(t, TargetLostRefusalThreshold, merged.TargetLostRefusals)
+
+	slashed := "/tmp/"
+	merged, err = UpdateTask("f9a0b1c2", TaskUpdate{ProjectPath: &slashed}, ProjectExpectation{})
+	require.NoError(t, err)
+	assert.Equal(t, TargetLostRefusalThreshold, merged.TargetLostRefusals,
+		"a spelling-only reassertion is not a rebind")
+
+	newProject := "/var/tmp"
+	merged, err = UpdateTask("f9a0b1c2", TaskUpdate{ProjectPath: &newProject}, ProjectExpectation{})
+	require.NoError(t, err)
+	assert.Equal(t, 0, merged.TargetLostRefusals)
+
+	for i := 0; i < TargetLostRefusalThreshold; i++ {
+		_, err := RecordTargetLostRefusal("f9a0b1c2", at, "dead-one")
+		require.NoError(t, err)
+	}
+	// A host patch is validated against the config's host list at the
+	// UpdateTask seam; the merge rule it feeds is what the count reset pins,
+	// so exercise apply directly.
+	newHost := "builder"
+	merged = TaskUpdate{Host: &newHost}.ApplyTo(merged)
+	assert.Equal(t, 0, merged.TargetLostRefusals)
+}
+
 // A create supplies the task's definition; the store owns the refusal count.
 func TestCreateClearsClientSuppliedLostRefusals(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))

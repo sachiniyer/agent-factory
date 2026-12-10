@@ -63,7 +63,7 @@ func (w *taskWatcher) handleEvent(line string, tail *tailBuffer) {
 		return
 	}
 
-	err := w.sup.deliver(w.taskID, line, watchDeliveryOptions{})
+	err := w.sup.deliver(w.taskID, line, watchDeliveryOptions{onTargetLostMarked: w.publishTargetLostMark})
 	w.recordDeliveryResult(time.Now(), err)
 	if err != nil {
 		if isMutationCommitted(err) {
@@ -230,6 +230,13 @@ func deliverWatchEventWithOptions(taskID, line string, options watchDeliveryOpti
 	var run task.RunKey
 	status, promptRetained, err := deliverTaskPromptRun(t, prompt, true, &run)
 	if err != nil {
+		// A refusal that stamped "target-lost" already committed the verdict
+		// to the row (#8150): publish it through the watcher's status
+		// transaction so a latched terminal overlay stops hiding the marker
+		// on daemon-backed listings.
+		if isTargetLostMarkedErr(err) && options.onTargetLostMarked != nil {
+			options.onTargetLostMarked()
+		}
 		return err
 	}
 	if status == StatusDeferredAttached {

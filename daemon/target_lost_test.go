@@ -47,6 +47,16 @@ func TestTargetLostMarkedErrorPreservesTheChains(t *testing.T) {
 	assert.False(t, isTargetLostMarkedErr(nil))
 }
 
+// A latched terminal overlay ("stopped", "errored: ...") hides the row's
+// freshly stamped "target-lost" on daemon-backed listings; the publication
+// hook retires it so the marker shows (#8150, Codex P2).
+func TestPublishTargetLostMarkRetiresTheTerminalOverlay(t *testing.T) {
+	w := &taskWatcher{taskID: "f9a0b1c2"}
+	w.terminalStatus = "stopped"
+	w.publishTargetLostMark()
+	assert.Empty(t, w.terminalStatus)
+}
+
 // The backoff refusal answers both its own sentinel and errNotAttempted — a
 // gated attempt provably delivered nothing — and carries the window's end.
 func TestTargetBackedOffErrorIsAndCarriesNext(t *testing.T) {

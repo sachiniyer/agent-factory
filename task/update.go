@@ -92,7 +92,7 @@ func (u TaskUpdate) ApplyTo(t Task) Task { return u.apply(t) }
 // touches CreatedAt, LastRunAt, LastRunStatus, DroppedEvents, or TargetLostRefusals, so a merge onto
 // the freshly-loaded record preserves those daemon-owned values automatically.
 func (u TaskUpdate) apply(t Task) Task {
-	prevTarget := t.TargetSession
+	prevTarget, prevProject, prevHost := t.TargetSession, t.ProjectPath, t.Host
 	if u.Name != nil {
 		t.Name = *u.Name
 	}
@@ -142,8 +142,14 @@ func (u TaskUpdate) apply(t Task) Task {
 	// aiming the task at a different session — likely how the operator
 	// recovered from the marker — must not carry the old target's refusals
 	// against the new one, and the next fire gets its probe now rather than
-	// after the old window ends. Same-target reassertions keep the count.
-	if u.TargetSession != nil && t.TargetSession != CanonicalTargetSession(prevTarget) {
+	// after the old window ends. Delivery resolves a target by (host, repo,
+	// title), so a project_path or host rebind is a retarget even when the
+	// title text survives — and "rebind" uses the same filesystem-identity
+	// notion as the RepoID overwrite below, so a spelling-only reassertion
+	// keeps the count too. Same-target reassertions keep the count.
+	if (u.TargetSession != nil && t.TargetSession != CanonicalTargetSession(prevTarget)) ||
+		(u.ProjectPath != nil && !sameProjectPathReassertion(prevProject, *u.ProjectPath)) ||
+		(u.Host != nil && t.Host != prevHost) {
 		t.TargetLostRefusals = 0
 	}
 	t.canonicalizeOnComplete()
