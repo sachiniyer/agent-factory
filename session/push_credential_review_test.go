@@ -40,19 +40,19 @@ func TestPushPlacementLicenceComparesTheRecordedDestination(t *testing.T) {
 		"opted out":                     {config.HostConfig{Host: "box1.example"}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, tc.want, p.Licensed(cfg(tc.entry), string(BackendSSH)))
+			assert.Equal(t, tc.want, p.Licensed(cfg(tc.entry), string(BackendSSH), false))
 		})
 	}
-	assert.False(t, p.Licensed(&config.Config{}, string(BackendSSH)), "a host no longer listed")
-	assert.False(t, p.Licensed(cfg(config.HostConfig{Host: "box1.example", PushCredentials: true}), string(BackendSandbox)),
+	assert.False(t, p.Licensed(&config.Config{}, string(BackendSSH), false), "a host no longer listed")
+	assert.False(t, p.Licensed(cfg(config.HostConfig{Host: "box1.example", PushCredentials: true}), string(BackendSandbox), false),
 		"a listed placement on a sandbox row")
 
 	free := PushPlacement{FreeFormSandbox: true, SandboxSSH: "ssh box3", CallbackRef: "r"}
-	assert.True(t, free.Licensed(&config.Config{SandboxSSH: " ssh box3 ", SandboxPushCredentials: true}, string(BackendSandbox)))
-	assert.False(t, free.Licensed(&config.Config{SandboxSSH: "ssh box4", SandboxPushCredentials: true}, string(BackendSandbox)),
+	assert.True(t, free.Licensed(&config.Config{SandboxSSH: " ssh box3 ", SandboxPushCredentials: true}, string(BackendSandbox), false))
+	assert.False(t, free.Licensed(&config.Config{SandboxSSH: "ssh box4", SandboxPushCredentials: true}, string(BackendSandbox), false),
 		"a changed sandbox.ssh reaches another target")
-	assert.False(t, free.Licensed(&config.Config{SandboxSSH: "ssh box3"}, string(BackendSandbox)))
-	assert.False(t, (PushPlacement{FreeFormSandbox: true}).Licensed(&config.Config{SandboxPushCredentials: true}, string(BackendSandbox)),
+	assert.False(t, free.Licensed(&config.Config{SandboxSSH: "ssh box3"}, string(BackendSandbox), false))
+	assert.False(t, (PushPlacement{FreeFormSandbox: true}).Licensed(&config.Config{SandboxPushCredentials: true}, string(BackendSandbox), false),
 		"no recorded command matches nothing")
 }
 

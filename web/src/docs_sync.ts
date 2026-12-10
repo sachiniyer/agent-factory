@@ -4,7 +4,6 @@
 // the pane wires it to the editor.
 
 import type { DocText, SaveResult } from "./proposal_api.js";
-import { hasConflictMarkers } from "./text_diff.js";
 import {
   AUTOSAVE_DELAY_MS,
   SAVE_DROP_GIVE_UP_MS,
@@ -62,7 +61,6 @@ export class DocSync {
   private shown: { status: SyncStatus; detail: string } | null = null;
   private starting: { resolve(): void; reject(e: unknown): void } | null = null;
   private quietWaiters: (() => void)[] = [];
-  private savedWaiters: ((v: "saved" | "blocked") => void)[] = [];
   /** The draft this sync last wrote to (or read from) per-viewer storage, as JSON. */
   private storedKey: string | null = null;
   private closed = false;
@@ -217,46 +215,6 @@ export class DocSync {
     return this.model.closed ? null : head;
   }
 
-  /** Saves what is unsaved and resolves "saved" once it has landed, or "blocked"
-   *  when it cannot (an open conflict, conflict markers, a failed save). A caller
-   *  that must not act ahead of a newer edit waits on this. */
-  whenSaved(): Promise<"saved" | "blocked"> {
-    this.pumpSaved();
-    const now = this.savedVerdict();
-    if (now) return Promise.resolve(now);
-    return new Promise((resolve) => this.savedWaiters.push(resolve));
-  }
-
-  private savedVerdict(): "saved" | "blocked" | null {
-    const m = this.model;
-    // An abandoned sync (its doc deleted) will never save: a waiter must not hang on it.
-    if (m.dead) return "blocked";
-    if (!m.loaded) return m.loadFailed !== null ? "blocked" : null;
-    if (m.phase === "conflict" || m.gone || m.fatal) return "blocked";
-    // Clean is not saved while the outcome of a save is unknown: the daemon may hold
-    // text the buffer has since moved off (an undo back to the acknowledged text), and
-    // the corrective save follows the reconcile read.
-    // A save that timed out can still land: until it has ended, the daemon may come to hold
-    // text the buffer has moved off.
-    if (!isDirty(m)) return m.phase === "saving" || m.phase === "reconciling" || m.unknown || m.late.some((l) => l.ended === null) ? null : "saved";
-    if (m.phase === "idle" && !m.unknown && (hasConflictMarkers(m.buffer) || m.note?.kind === "error")) return "blocked";
-    return null;
-  }
-
-  /** Starts the save of anything unsaved that is waiting on a timer. */
-  private pumpSaved(): void {
-    const m = this.model;
-    if (
-      m.phase === "idle" && isDirty(m) && !hasConflictMarkers(m.buffer) && m.note?.kind !== "error" &&
-      !m.closed && !m.unknown && !m.gone && !m.fatal && !m.suspended && m.loaded &&
-      // after failures the retry timer sends it, with its growing delay: a waiter that pumps on
-      // every reply would make a loop of save, read, save
-      m.fails === 0
-    ) {
-      this.dispatch({ t: "flush" });
-    }
-  }
-
   /** Resolves when no save is in flight and none is queued. A tab that reopens
    *  a doc waits for the closing tab's final save, so its first load does not
    *  return text older than what the user just typed. */
@@ -294,15 +252,6 @@ export class DocSync {
     this.model = next;
     for (const fx of effects) this.run(fx);
     this.emit();
-    if (this.savedWaiters.length) {
-      this.pumpSaved();
-      const v = this.savedVerdict();
-      if (v) {
-        const waiters = this.savedWaiters;
-        this.savedWaiters = [];
-        for (const w of waiters) w(v);
-      }
-    }
     if (this.quiet() && this.quietWaiters.length) {
       const waiters = this.quietWaiters;
       this.quietWaiters = [];

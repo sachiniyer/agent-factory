@@ -192,20 +192,28 @@ func (l *crossForwardLog) record(owner, how string) {
 // --- eligibility ------------------------------------------------------------------
 
 // pushEligible reports whether inst could be answered with a push credential by
-// the operator's decision alone: an off-box row the operator created, on a
-// placement the live config licenses. It reads no origin (no git run) and no
-// other row (the host-sharing rule), so it is safe under an op lock; both
-// omissions only make the escalation guard that uses it more conservative.
+// the operator's decision alone: an off-box row on a placement the live config
+// licenses — created by the operator everywhere but a provision_cmd hook
+// sandbox, whose per-session machine makes the listed-host creator rule
+// meaningless. There the rule is the stamped create-time verdict on the
+// creator's own eligibility instead (#8267 review, P2-1), so a lane an
+// ineligible session dispatched — before OR after the licence was on — is not
+// one. It reads no origin (no git run) and no other row (the host-sharing
+// rule), so it is safe under an op lock; both omissions only make the
+// escalation guard that uses it more conservative.
 func (m *Manager) pushEligible(inst *session.Instance) bool {
-	if inst == nil || !inst.OperatorCreated() {
+	if inst == nil {
 		return false
 	}
 	backend := instanceBackendType(inst)
-	if backend != "ssh" && backend != "sandbox" {
+	if backend != "ssh" && backend != "sandbox" && backend != "remote" {
+		return false
+	}
+	if !(inst.OperatorCreated() || (backend == "remote" && inst.CreatorPushEligible())) {
 		return false
 	}
 	placement, ok := instancePushPlacement(inst)
-	return ok && placement.Licensed(m.Config(), backend)
+	return ok && m.placementLicensed(inst, placement, backend)
 }
 
 const refusePushEscalationText = "a session without push credentials (or on a machine af won't trust with them) cannot prompt, schedule a task for, or push-archive a session that has them, or any session on a machine opted into them"
@@ -225,6 +233,30 @@ func (m *Manager) refusePushEscalation(owner string, target *session.Instance) e
 		return nil
 	}
 	return sandboxRefusal(refusePushEscalationText)
+}
+
+const refuseCredentialedHookCreateText = "this project lends its provision_cmd hook sandboxes GitHub push credentials (hook_credentials.push), and a session that could not itself be lent them — one without push credentials, or on a machine af won't trust with them — cannot create one; dispatch the lane from the operator's own session or an eligible one"
+
+// refuseCredentialedHookCreate is the caller-side of refusePushEscalation
+// applied to the create itself (#5571 review): when a hook create would land a
+// CREDENTIALED session, the creator must be one the operator's rules would
+// lend to. A local session is the operator's code on the daemon box — nothing
+// is lent that the box does not already hold — and an eligible,
+// machine-trusted off-box session may dispatch further lanes. Anything else —
+// an off-box session on a machine af does not license for pushes, a tainted
+// one, a row that is gone — must not launder GitHub authority through a
+// credentialed lane it then prompts.
+func (m *Manager) refuseCredentialedHookCreate(owner string) error {
+	m.mu.Lock()
+	caller, _ := m.trackedSessionByIDLocked(owner)
+	m.mu.Unlock()
+	if caller != nil && !offBoxBackendType(instanceBackendType(caller)) {
+		return nil
+	}
+	if m.pushEligible(caller) && m.pushMachineTrusted(caller) {
+		return nil
+	}
+	return sandboxRefusal(refuseCredentialedHookCreateText)
 }
 
 // onLicensedMachine reports whether inst's runtime may run on a machine the

@@ -190,29 +190,26 @@ test('post-merge dispatch list includes pr.yml (master-only heavy jobs, #5674)',
 
 // Test (macOS) runs only on master's pr.yml; its Build is cancelled with the run,
 // so verifyMasterHead cannot see a red macOS job. The merger reads the verdict
-// itself and halts like a red master — fix-master PRs excepted.
-const withMacos = (conclusion) => (g) => {
+// itself — advisory since the 2026-12-10 owner decision (#6631): a red verdict
+// warns in the run but no longer halts merging. The job carries
+// continue-on-error, so a failed leg's job conclusion reads `success` and the
+// real outcome lives in the steps — the fake carries both fields.
+const withMacos = (conclusion, steps) => (g) => {
   const actions = g.rest.actions;
   Object.assign(github_runs.byWf, { 'pr.yml': [{ id: 7, status: 'in_progress', head_sha: 'z'.repeat(40), html_url: 'u' }] });
-  actions.listJobsForWorkflowRun = async () => ({ data: { jobs: [{ name: 'Test (macOS)', status: 'completed', conclusion, html_url: 'j' }] } });
+  actions.listJobsForWorkflowRun = async () => ({ data: { jobs: [{ name: 'Test (macOS)', status: 'completed', conclusion, steps, html_url: 'j' }] } });
 };
-test('a red Test (macOS) verdict halts merging even with green Build/Lint; fix-master still lands', async () => {
-  const red = await runWith({}, undefined, withMacos('failure'));
-  assert.deepEqual(red.github.merged, []);
-  assert.equal(red.core.outputs.merged, 'false');
-  const fix = await runWith({}, undefined, (g) => {
-    withMacos('failure')(g);
-    const orig = g.graphql;
-    g.graphql = async (q) => { const r = await orig(q); const n = r.repository.pullRequests && r.repository.pullRequests.nodes[0];
-      if (n) n.labels = { nodes: [{ name: 'fix-master' }] }; return r; };
-  });
-  assert.deepEqual(fix.github.merged, [1]);
+test('a red Test (macOS) verdict warns but no longer halts merging (advisory, #6631)', async () => {
+  const res = await runWith({}, undefined, withMacos('success', [{ conclusion: 'failure' }]));
+  assert.deepEqual(res.github.merged, [1, 2]);
+  assert.equal(res.core.outputs.merged, 'true');
+  assert.ok(res.core.warnings.some((w) => /Test \(macOS\) verdict on master is RED/.test(w)));
 });
 
 test('a green Test (macOS) verdict, or an unreadable one, does not stop merging', async () => {
-  assert.deepEqual((await runWith({}, undefined, withMacos('success'))).github.merged, [1, 2]);
+  assert.deepEqual((await runWith({}, undefined, withMacos('success', [{ conclusion: 'success' }]))).github.merged, [1, 2]);
   const unreadable = await runWith({}, undefined, (g) => {
-    withMacos('failure')(g);
+    withMacos('success', [{ conclusion: 'failure' }])(g);
     g.rest.actions.listJobsForWorkflowRun = async () => { throw new Error('502'); };
   });
   assert.deepEqual(unreadable.github.merged, [1, 2]);

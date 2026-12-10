@@ -119,6 +119,12 @@ type CreateSessionRequest struct {
 	// this create (#5571 W7.8). Unexported, so no client can send or forge it: the
 	// scoped create stamps it from the credential that admitted the request.
 	createdBySandbox string
+	// creatorPushEligible is the create-time verdict on that creator's push
+	// eligibility (#8267 review, P2-1): stamped on EVERY sandbox hook create —
+	// whatever the licence read then — so a lane dispatched while push was off
+	// stays refused if the licence is later turned on. Unexported for the same
+	// reason as createdBySandbox: only createSessionScoped may write it.
+	creatorPushEligible bool
 }
 
 type CreateSessionResponse struct {

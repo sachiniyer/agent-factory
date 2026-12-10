@@ -44,6 +44,11 @@ type InstanceOptions struct {
 	// CreatedBySandbox is the session whose sandbox credential asked for this
 	// create (#5571 W7.8): set by the daemon from that credential, never a field.
 	CreatedBySandbox string
+	// CreatorPushEligible is the daemon's verdict on that creator's push
+	// eligibility at create time (#8267 review): stamped on every sandbox
+	// hook create, whatever the licence read then, so a lane dispatched while
+	// push was off stays refused if the licence is later turned on.
+	CreatorPushEligible bool
 	// ParentID is the stable session id the daemon stamped as this session's
 	// parent in the tree (#8235 PR 3): the creating session for a pane create,
 	// the task's adder for a task spawn, or the --parent override. Empty for a
@@ -871,7 +876,7 @@ func NewInstance(opts InstanceOptions) (*Instance, error) {
 		// is never counted against a cap.
 		taskRunActive:         opts.TaskID != "",
 		BacklogItem:           opts.BacklogItem,
-		provenance:            provenance{createdBySandbox: opts.CreatedBySandbox, createdByOperator: opts.CreatedBySandbox == "", parentID: opts.ParentID, reportTo: opts.ReportTo},
+		provenance:            provenance{createdBySandbox: opts.CreatedBySandbox, createdByOperator: opts.CreatedBySandbox == "", creatorPushEligible: opts.CreatorPushEligible, parentID: opts.ParentID, reportTo: opts.ReportTo},
 		liveness:              LiveReady,
 		Path:                  absPath,
 		repoIdentityPath:      opts.RepoIdentityPath,

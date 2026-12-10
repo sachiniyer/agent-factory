@@ -92,6 +92,7 @@ var globalConfigReadOrder = []string{
 	"limit_retry_interval",
 	"limit_patterns",
 	"account_handoff",
+	"hook_credentials",
 	"keys",
 	"web",
 }
