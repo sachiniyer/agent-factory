@@ -232,6 +232,10 @@ func (i *Instance) reconcileInFlightOffBoxSwap(sw AccountSwapper, p *sandboxProv
 	if rec == nil {
 		return true, nil
 	}
+	p.reapMu.Lock()
+	defer p.reapMu.Unlock()
+	// p.account is read under reapMu: teardown writes it under the same lock,
+	// and a read ahead of it could hand the reconcile a workspace mid-removal.
 	w := p.account
 	if w == nil {
 		// A restored row can carry the record without a rebuilt account
@@ -241,8 +245,6 @@ func (i *Instance) reconcileInFlightOffBoxSwap(sw AccountSwapper, p *sandboxProv
 		// handle.
 		w = &sandboxWorkspace{shell: p, spec: p.spec, SessionDir: p.sessionDir}
 	}
-	p.reapMu.Lock()
-	defer p.reapMu.Unlock()
 	committed, program, known, cause := w.reconcileSwap(sw, rec.SwapID, rec.ScopedStage)
 	switch {
 	case known && committed:
