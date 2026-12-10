@@ -203,6 +203,12 @@ values, so after a daemon restart with a removed env file or dropped name the
 script runs without them. Write `delete_cmd` to need nothing from the injected
 set — it owns cleanup for a slug, not the session's environment.
 
+Injected values are also scrubbed out of every captured-output excerpt af
+puts in an error or log — if your script echoes one (a provider diagnostic
+that quotes the credential it was called with), you will see `[REDACTED]`
+where it appeared. The scrub never touches the endpoint parse itself: the
+raw stdout still supplies the `{"url","token"}` record.
+
 **stdout (the endpoint JSON, and nothing else):**
 
 ```json

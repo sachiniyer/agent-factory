@@ -254,10 +254,18 @@ func (p *hookProvisioner) manualReapCommand() string {
 
 // hookScriptOutput is one hook script's captured output, kept per-stream because
 // the endpoint contract is a STDOUT contract (docs/remote-hooks.md). Combined is
-// only for diagnostics, where both streams are worth showing.
+// only for diagnostics, where both streams are worth showing — and where the
+// injected set must be scrubbed: Stdout/Stderr stay RAW for protocol parsing
+// (an injected PORT=8080 must not corrupt the echoed http://…:8080 endpoint
+// that launch() parses), so diagnostics go through CombinedDiagnostic, which
+// removes exactly the values this run overlaid (#8236, Codex review).
 type hookScriptOutput struct {
 	Stdout []byte
 	Stderr []byte
+	// injected is the remote_env set this run overlaid into the hook's
+	// environment — kept so every diagnostic copy can scrub exactly the
+	// values af put there rather than guessing at credential shapes.
+	injected []remoteenv.Var
 }
 
 // Combined renders both streams for an error message. Interleaving is not
@@ -275,6 +283,22 @@ func (o hookScriptOutput) Combined() []byte {
 	combined = append(combined, bytes.TrimRight(o.Stderr, "\n")...)
 	combined = append(combined, '\n')
 	return append(combined, o.Stdout...)
+}
+
+// CombinedDiagnostic is the combined output scrubbed of this run's injected
+// values — the only copy error strings and logs may use. The raw Combined is
+// protocol data: a value the hook legitimately echoed inside its endpoint
+// (an injected PORT inside a URL) must survive there or the parse fails and
+// the freshly provisioned resource is reaped as a "failure" (#8236, Codex).
+func (o hookScriptOutput) CombinedDiagnostic() []byte {
+	return redactHookInjectedValues(o.Combined(), o.injected)
+}
+
+// DiagnosticSlice scrubs the same injected values out of a slice of the raw
+// streams — the contract violation's offending excerpt, which error strings
+// show but parseHookEndpoint extracted from the raw stdout.
+func (o hookScriptOutput) DiagnosticSlice(raw string) string {
+	return string(redactHookInjectedValues([]byte(raw), o.injected))
 }
 
 // runHookScriptWithResolvedEnvironment runs one hook script under a timeout and
@@ -409,14 +433,11 @@ func runHookScriptWithResolvedEnvironment(timeout time.Duration, name, agent str
 	if readErr != nil && runErr == nil {
 		return hookScriptOutput{}, cmd, fmt.Errorf("reading the hook output failed: %w", readErr)
 	}
-	// A hook that echoes an injected value — a provider diagnostic carrying
-	// the credential it was called with — must not persist it: every
-	// consumer of this output (error suffixes, daemon logs, the launch-stdout
-	// contract) sees only the scrubbed copy (#8236, Codex review).
-	return hookScriptOutput{
-		Stdout: redactHookInjectedValues(stdout, injected),
-		Stderr: redactHookInjectedValues(stderr, injected),
-	}, cmd, runErr
+	// The streams stay raw — Stdout is protocol data for the endpoint parse.
+	// The injected set rides the struct so every DIAGNOSTIC copy
+	// (CombinedDiagnostic, DiagnosticSlice) scrubs exactly those values
+	// (#8236, Codex review).
+	return hookScriptOutput{Stdout: stdout, Stderr: stderr, injected: injected}, cmd, runErr
 }
 
 func createHookOutputFiles() (*os.File, *os.File, func(), error) {
@@ -595,7 +616,7 @@ func (p *hookProvisioner) launch() (*AgentServerEndpoint, error) {
 		// it. The path is added AFTER, so #1946's diagnostic detail and #1955's
 		// contract both hold.
 		return nil, fmt.Errorf("launch_cmd failed (%s): %w%s", p.hooks.LaunchCmd, err,
-			hookOutputSuffix(out.Combined()))
+			hookOutputSuffix(out.CombinedDiagnostic()))
 	}
 
 	endpoint, sawJSON, violation := parseHookEndpoint(string(out.Stdout))
@@ -611,16 +632,16 @@ func (p *hookProvisioner) launch() (*AgentServerEndpoint, error) {
 			"stdout carries the {\"url\",\"token\"} endpoint JSON and nothing else. Redirect every other "+
 			"writer off it — start a tunnel as `mytunnel >/dev/null 2>&1 &`, or send it to a file — and "+
 			"write progress to stderr instead. See docs/remote-hooks.md%s",
-			p.hooks.LaunchCmd, hookStdoutExcerpt(violation.offending), hookOutputSuffix(out.Combined()))
+			p.hooks.LaunchCmd, hookStdoutExcerpt(out.DiagnosticSlice(violation.offending)), hookOutputSuffix(out.CombinedDiagnostic()))
 	}
 	if !sawJSON {
 		return nil, fmt.Errorf("launch_cmd (%s) exited 0 but printed no {\"url\",\"token\"} JSON on stdout "+
-			"(see docs/remote-hooks.md for the recipe)%s", p.hooks.LaunchCmd, hookOutputSuffix(out.Combined()))
+			"(see docs/remote-hooks.md for the recipe)%s", p.hooks.LaunchCmd, hookOutputSuffix(out.CombinedDiagnostic()))
 	}
 	return nil, fmt.Errorf("launch_cmd (%s) exited 0 and printed JSON on stdout, but it is not the endpoint record; "+
 		"it must echo the af agent-server's {\"url\",\"token\"} with both non-empty "+
 		"(see docs/remote-hooks.md for the recipe)%s",
-		p.hooks.LaunchCmd, hookOutputSuffix(out.Combined()))
+		p.hooks.LaunchCmd, hookOutputSuffix(out.CombinedDiagnostic()))
 }
 
 // reap runs delete_cmd to tear down whatever launch_cmd provisioned, idempotently
@@ -686,7 +707,7 @@ func (p *hookProvisioner) reap() error {
 		return nil
 	}
 	reapErr := fmt.Errorf("backend=hook: delete_cmd failed for %q: %s: %w", p.slug,
-		strings.TrimSpace(redactHookOutputTokens(string(out.Combined()))), err)
+		strings.TrimSpace(redactHookOutputTokens(string(out.CombinedDiagnostic()))), err)
 	if errors.Is(err, context.DeadlineExceeded) {
 		// A timeout is proof of NOTHING: delete_cmd was SIGKILLed mid-reap, so the
 		// remote workspace may still be running. Mark it unknown-state so
