@@ -723,7 +723,7 @@ func projectPathExists(path string) bool {
 // PathDeterminatelyAbsent reports whether a stat error PROVES nothing is at the
 // path, as opposed to leaving the question open. Exported so callers outside
 // this package classify absence the same way the registry does — the daemon's
-// root-agent delete and heal paths decide a tombstone claimant and a
+// delete and heal paths decide a tombstone claimant and a
 // vanished-vs-unreadable remedy on exactly this distinction, and an incomplete
 // copy of the rule silently answers "unknown" for a path that is provably gone
 // (#3299 review id 3910107324).

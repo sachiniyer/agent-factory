@@ -8,9 +8,9 @@ import (
 // Test-only seams exposed to external test packages that need to verify a
 // caller routes a metadata lookup through the bounded fsprobe.Stat rather
 // than a raw os.Stat. These follow the repo's ForTest convention (see e.g.
-// config.SetRegisteredProjectProofRaceHookForTest): the underlying package
-// vars stay unexported in production, and the helpers restore the prior value
-// via the returned closure so no test can permanently change the bound.
+// task.SetTasksPathFnForTest): the underlying package vars stay unexported in
+// production, and the helpers restore the prior value via the returned closure
+// so no test can permanently change the bound.
 
 // SetStatPathForTest overrides the underlying metadata syscall Stat runs
 // inside its bounded flight. Callers must restore the original via the

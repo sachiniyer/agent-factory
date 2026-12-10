@@ -449,7 +449,7 @@ func TestTaskMutations_LegacyTaskScopeStillValidatesTarget(t *testing.T) {
 
 // TestDeleteProject_TaskBlockerIsPreflight preserves the project's lifecycle
 // configuration when a predictable blocker makes deletion impossible. The
-// root-agent opt-in and in-memory respawn policy must be unchanged.
+// session's liveness and its worktree must be unchanged.
 func TestDeleteProject_TaskBlockerIsPreflight(t *testing.T) {
 	manager, repoID, repoPath := newStatusTestManager(t)
 	inst, source := registerArchivable(t, manager, repoID, repoPath, "worker")

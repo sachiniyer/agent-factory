@@ -322,8 +322,8 @@ func TestRegisteredProjectRootForRepoID_RejectsReplacementCheckout(t *testing.T)
 }
 
 // TestDeleteProject_RejectsMismatchedRepoIDAndPath prevents a split-target
-// delete: RepoID selects the sessions/root-agent state, while RepoPath selects
-// the durable registry row. If they describe different projects, fail before
+// delete: RepoID selects the session set, while RepoPath selects the durable
+// registry row. If they describe different projects, fail before
 // either half is mutated instead of reporting success for a partial request.
 func TestDeleteProject_RejectsMismatchedRepoIDAndPath(t *testing.T) {
 	manager, repoID, repoPath := newStatusTestManager(t)

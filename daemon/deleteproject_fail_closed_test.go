@@ -83,7 +83,7 @@ func TestProvisionalDeleteRefusesWhileSessionsMayKeyUnderAnUncomputableIdentity(
 	manager.instances[daemonInstanceKey(bareID, "bare-session")] = inst
 	manager.mu.Unlock()
 
-	// The durable root_agents sweep must not run: the refusal claims nothing
+	// The durable removals must not run: the refusal claims nothing
 	// was changed, so it must precede the durable mutation.
 	mutated := false
 	deleteProjectPreMutationHookForTest = func() error { mutated = true; return nil }
@@ -105,7 +105,7 @@ func TestProvisionalDeleteRefusesWhileSessionsMayKeyUnderAnUncomputableIdentity(
 			}
 		}
 		if mutated {
-			t.Fatalf("the refusal must precede the durable root_agents sweep — it claims nothing was changed (req %+v)", req)
+			t.Fatalf("the refusal must precede the durable removals — it claims nothing was changed (req %+v)", req)
 		}
 		if len(result.Archived) != 0 || len(result.Killed) != 0 || result.Deregistered {
 			t.Fatalf("a refused delete must archive, kill and deregister nothing (req %+v): archived=%d killed=%d deregistered=%v",
@@ -133,19 +133,19 @@ func TestProvisionalDeleteRefusesWhileSessionsMayKeyUnderAnUncomputableIdentity(
 // the derived-id match must hold (PR #7853 review R5 setup A, R13): the
 // invented namespace exists for roots that cannot answer. Once the recorded
 // root resolves again the row has a knowable real identity, and honoring the
-// stale derived id would deregister the row while the opt-in sweep skips the
-// path id — which a resolving checkout does not own under its path hash —
-// leaving root_agents behind to recreate the project after restart. The
-// request stays the no-op it was before the derived match existed: the row
-// answers to its real id and its recorded path, not to this selector.
+// stale derived id would deregister the row while the durable removal skips
+// the record's path — which a resolving checkout does not own under its path
+// hash — leaving the registration behind so the project returns on the next
+// start. The request stays the no-op it was before the derived match existed:
+// the row answers to its real id and its recorded path, not to this selector.
 //
 // The row must stay unreconciled THROUGH startup, which is why the recorded
-// root is present-but-not-git while NewManager runs its snapshot —
-// rootagent_snapshot reconciles a resolving root into the row's RepoID before
-// the fixture can exercise the selector. The checkout is restored only after
-// startup, without the marker proof reconciliation needs — exactly how
-// production reaches the stale selector: .git returns before the row's
-// RepoID is backfilled.
+// root is present-but-not-git while NewManager runs its startup identity
+// reconciliation — project_identity.go re-attributes a resolving root into the
+// row's RepoID before the fixture can exercise the selector. The checkout is
+// restored only after startup, without the marker proof reconciliation needs —
+// exactly how production reaches the stale selector: .git returns before the
+// row's RepoID is backfilled.
 func TestStaleDerivedIDDoesNotSelectARowWhoseRootResolvesAgain(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
 	installOptionsRecordingBackend(t)
@@ -280,7 +280,7 @@ func TestProvisionalDeleteRefusesWhileASessionKeysUnderAnIdentityItsPathsCannotR
 			}
 		}
 		if mutated {
-			t.Fatalf("the refusal must precede the durable root_agents sweep — it claims nothing was changed (req %+v)", req)
+			t.Fatalf("the refusal must precede the durable removals — it claims nothing was changed (req %+v)", req)
 		}
 		if len(result.Archived) != 0 || len(result.Killed) != 0 || result.Deregistered {
 			t.Fatalf("a refused delete must archive, kill and deregister nothing (req %+v): archived=%d killed=%d deregistered=%v",

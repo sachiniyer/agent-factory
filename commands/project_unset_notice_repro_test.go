@@ -24,10 +24,8 @@ import (
 // former, wrong surface for the latter. PR #4381 fixed the set side; this pins
 // the unset side so set and unset cannot re-diverge.
 //
-// root_agent / root_agent.* on unset are covered separately by
-// TestRootAgentDottedProjectUnsetNamesAdoptedSessionRemedy (which pins the
-// restart notice and the root-agent adoption remedy), so they are not duplicated
-// here; this test covers the keys #4381 explicitly deferred plus one
+// root_agent / root_agent.* are removed decode-only keys (#8247), so they are
+// not duplicated here; this test covers the keys #4381 explicitly deferred plus one
 // session-scoped representative to guard the else branch against
 // over-correction. branch_prefix's stored-but-never-applied interim state
 // (#4539) means its unset prints no effect notice — the last subtest pins that.

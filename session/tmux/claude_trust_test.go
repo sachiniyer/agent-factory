@@ -857,7 +857,7 @@ func pollStaticPane(t *testing.T, content string, polls int) (handled bool, cmds
 //
 // #7271 changed what such a pane REPORTS, not what it sends. #3587 held it
 // (true): af refused to answer the quote on every poll, so a create, or a
-// root-agent heal resuming a transcript that shows this file, failed after its
+// session restore resuming a transcript that shows this file, failed after its
 // 20 attempts. The dialog's text with the agent's composer painted below it is
 // an observed dialog-free pane, so it now reports false, and the create
 // delivers its prompt to the agent. Only the composer shows that (#7275 review,

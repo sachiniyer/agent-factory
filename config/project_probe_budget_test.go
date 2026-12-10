@@ -18,7 +18,7 @@ import (
 // regression. A checkout-marker probe that outlives only its own 250ms slice —
 // routine on a loaded box at daemon startup — failed the personal lookup and
 // the lookup silently degraded to "no personal layer", so per-project
-// default_program/program_overrides/root_agent went inert with one warn-once
+// default_program/program_overrides went inert with one warn-once
 // line. A lapsed slice inside a still-live scan budget failed an ATTEMPT, not
 // the lookup: slow is not absent.
 func TestResolveConfigAppliesPersonalLayerPastAProbeSliceTimeout(t *testing.T) {

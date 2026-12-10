@@ -398,9 +398,9 @@ func (s *controlServer) expandMailAddress(addr, repoID string) ([]string, error)
 			// `af mail check` runs outside a session (or the web UI reads it).
 			return []string{addr}, nil
 		}
-		// "root" is a title like any other — the root agent a repo has under
-		// root_agents — so it takes the same live-or-persisted lookup; a repo
-		// with no root agent gets the unknown-recipient refusal.
+		// "root" is a title like any other, so it takes the same
+		// live-or-persisted lookup; a repo whose sessions answer to no such
+		// title gets the unknown-recipient refusal.
 		// A tracked in-memory session first…
 		s.manager.mu.Lock()
 		instance := s.manager.instances[daemonInstanceKey(repoID, addr)]

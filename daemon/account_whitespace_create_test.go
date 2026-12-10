@@ -94,8 +94,8 @@ func TestCreateRPC_ValidAccountWithSurroundingWhitespaceIsTrimmed(t *testing.T) 
 
 // TestManagerCreateSession_WhitespaceAccountNormalizedDirectly verifies the
 // Manager.CreateSession path (not the RPC boundary) also normalizes a
-// whitespace-only account, so direct callers — the root-agent ensure loop, task
-// delivery — that bypass controlServer.createSession still get the invariant.
+// whitespace-only account, so direct callers — task delivery's auto-create —
+// that bypass controlServer.createSession still get the invariant.
 func TestManagerCreateSession_WhitespaceAccountNormalizedDirectly(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
 	require.NoError(t, config.SaveConfig(config.DefaultConfig()))

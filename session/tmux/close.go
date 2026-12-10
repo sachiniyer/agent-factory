@@ -428,8 +428,8 @@ func (t *TmuxSession) CloseAndWaitForPaneExitReportingBlindness() (PaneState, bo
 // CloseAndWaitForPaneExitTrustingOwnGeneration is
 // CloseAndWaitForPaneExitReportingBlindness for the one class of caller that can
 // vouch for something the generic path cannot: exclusive ownership of this
-// session's lifecycle for the ENTIRE call (#3413). Archive, kill, and the
-// root-agent reap are those callers — reaching here through
+// session's lifecycle for the ENTIRE call (#3413). Archive and kill are those
+// callers — reaching here through
 // closeTabForDestructiveTeardown while holding this session's op-lock unbroken,
 // with the instance still occupying its (repo, title) map slot — so no other
 // daemon-created instance can mint a same-named replacement mid-call, and a

@@ -1383,16 +1383,16 @@ func TestMarkedOrphanProcessesDecisionTable(t *testing.T) {
 		},
 		{
 			// Codex 4598849310: an agent-identity carrier that PREDATES the
-			// recorded root is refused by the StartID guard — yet the old
+			// recorded bound is refused by the StartID guard — yet the old
 			// loop keyed it into exeMatch on identity alone, so its newer
 			// marked child was admitted by descent from a refused ancestor.
 			// Anchors are only carriers that pass EVERY tier-2 guard;
 			// descent is admitted only from an admitted anchor — both
 			// refuse, both are reported, neither is signalled. The escapee
 			// pauses between publishing itself and spawning the child so the
-			// two StartIDs sit on different kernel ticks and the root's
+			// two StartIDs sit on different kernel ticks and the recorded
 			// bound lands strictly between them.
-			name: "pre-root agent does not vouch for its newer child — refused",
+			name: "pre-bound carrier does not vouch for its newer child — refused",
 			build: func(t *testing.T) ([]proctree.Process, cohortMembership) {
 				host, child := spawnMarkedProcessWithChild(t, name, home, gen, "sleep", "300")
 				require.Less(t, host.StartID, child.StartID,

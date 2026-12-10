@@ -15,8 +15,9 @@ import (
 // the bare RPC create path gates Program through validateCreateProgram (the
 // tokenizer trims leading/trailing whitespace, so " claude" is accepted). The
 // fix trims req.Program at the RPC create boundary (controlServer.createSession,
-// not Manager.CreateSession — the root-agent ensure loop calls the latter
-// directly with command strings that must not be trimmed) so the stored enum
+// not Manager.CreateSession — internal callers like DeliverPrompt auto-create
+// call the latter directly with command strings that must not be trimmed) so
+// the stored enum
 // cannot carry surrounding whitespace: ResolveProgram's program_overrides lookup
 // is an EXACT map key, so an untrimmed " claude" would miss the "claude"
 // override and launch the bare command instead of the wrapper, and the opaque

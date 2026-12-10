@@ -595,7 +595,7 @@ func projectPersonalDocumentForRoots(identityRoot, workspaceRoot string, strict 
 // could not answer — most often a deadline the box could not meet — is
 // UNKNOWN, never "no personal layer" (#6746): resolving the lower layers as
 // if the user had configured none silently rewrote per-project
-// default_program/program_overrides/root_agent for the rest of the process.
+// default_program/program_overrides for the rest of the process.
 // The caller's budget already bounded the asking; whatever outlives it is
 // propagated so the caller fails or narrates the resolve instead of launching
 // a session on fabricated absence.

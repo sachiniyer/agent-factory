@@ -22,7 +22,7 @@ for (const operation of ["kill", "archive"]) {
     let focusedAction = false;
     let railFocused = false;
     let confirms: { onConfirm(): void };
-    const session = { id: "original-session", title: "Original", is_root: false };
+    const session = { id: "original-session", title: "Original" };
     const actionLabel = `${operation === "kill" ? "Kill" : "Archive"} session “Original”`;
     const focusable = (focus: () => void) => ({
       isConnected: true, getClientRects: () => [{}], matches: () => false,
@@ -102,7 +102,7 @@ for (const [name, committed, optimisticConfirmed] of [
       .map(node => node.getText(ast)).join("\n");
     let confirms: { onConfirm(): void };
     let releases = 0;
-    const session = { id: "session", title: "Session", is_root: false };
+    const session = { id: "session", title: "Session" };
     const body = { closest: () => null, getAttribute: () => null, isConnected: true, getClientRects: () => [{}] };
     const card = { focus() {}, isConnected: true, getClientRects: () => [{}], matches: () => false };
     const context = {
@@ -154,7 +154,7 @@ test(`a definitive restore refusal waits for accepted resync (replaced=${connect
   const names = new Set(["openModal", "mountOverlay", "closeModal", "closeOverlays", "openConfirm"]);
   const handlers = ast.statements.filter(node => ts.isFunctionDeclaration(node) && names.has(node.name?.text ?? ""))
     .map(node => node.getText(ast)).join("\n");
-  const session = { id: "session", title: "Session", is_root: false, backend_type: "local", lifecycle_action: "restore" };
+  const session = { id: "session", title: "Session", backend_type: "local", lifecycle_action: "restore" };
   const body = { closest: () => null, getAttribute: () => null, isConnected: true, getClientRects: () => [{}] };
   const card = { focus() {}, isConnected: true, getClientRects: () => [{}], matches: () => false };
   const busy: boolean[] = [];
@@ -275,7 +275,7 @@ for (const [name, supersede] of [
     const names = new Set(["openModal", "mountOverlay", "closeModal", "closeOverlays", "openConfirm", "captureModalInvoker"]);
     const handlers = ast.statements.filter(node => ts.isFunctionDeclaration(node) && names.has(node.name?.text ?? ""))
       .map(node => node.getText(ast)).join("\n");
-    const session = { id: "s", title: "S", is_root: false, backend_type: "local" };
+    const session = { id: "s", title: "S" , backend_type: "local" };
     const body = { closest: () => null, getAttribute: () => null, isConnected: true, getClientRects: () => [{}] };
     const card = { focus() {}, isConnected: true, getClientRects: () => [{}], matches: () => false };
     const mounted: string[] = [];

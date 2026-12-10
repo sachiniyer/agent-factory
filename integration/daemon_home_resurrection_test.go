@@ -129,9 +129,8 @@ func TestDaemonDoesNotResurrectAHomeDeletedUnderIt(t *testing.T) {
 // afterwards. So a create against a deleted home used to re-create it as an
 // ancestor of <home>/plugin/commands, applyHomeCheck's consecutive-miss counter
 // cleared on the next tick, and the abandoned daemon ran forever — the #1093
-// outcome through a fourth door. Two of the three routes to CreateSession are
-// automatic (delivery auto-create, the root-agent ensure loop), so this needs no
-// user present.
+// outcome through a fourth door. An automatic route to CreateSession exists
+// (delivery auto-create), so this needs no user present.
 //
 // Anti-vacuity, in three parts. The FIRST create is required to succeed and to
 // leave <home>/plugin/commands behind, which pins that this configuration really
