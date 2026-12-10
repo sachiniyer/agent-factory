@@ -69,9 +69,24 @@ type TreeCPUMember struct {
 // the same amount nets a zero rate that reads as idle. Carried adds the
 // missing contributions back to the sum so the total stays a monotonic
 // counter instead of a live-only snapshot.
+//
+// The carry is skipped when the dead member's reaper is itself counted: a
+// member's clock is children-inclusive, so a child reaped by a live member
+// (or folded into another carried member's last reading) is already inside
+// that reading — adding it again would double the same work, reading an
+// idle interval as busy and postponing the window. Parent records each
+// entry's last-seen reaper candidate as a (pid, startID) so the test is
+// against a process lifetime, not a number that can be recycled.
 type TreeLedger struct {
 	SIDs    map[int]struct{}
-	Carried map[TreeProcKey]time.Duration
+	Carried map[TreeProcKey]CarriedCPU
+}
+
+// CarriedCPU is one remembered member reading plus the parent it was last
+// seen under — the fold test needs the parent's identity, not just its pid.
+type CarriedCPU struct {
+	CPU    time.Duration
+	Parent TreeProcKey
 }
 
 // TreeProcKey pins a carried contribution to one process lifetime: a pid
@@ -101,7 +116,7 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 			ledger.SIDs = map[int]struct{}{}
 		}
 		if ledger.Carried == nil {
-			ledger.Carried = map[TreeProcKey]time.Duration{}
+			ledger.Carried = map[TreeProcKey]CarriedCPU{}
 		}
 	}
 	var remembered map[int]struct{}
@@ -180,18 +195,38 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 			p := m.Process
 			key := TreeProcKey{PID: p.PID, StartID: p.StartID}
 			liveKeys[key] = true
-			ledger.Carried[key] = m.CPU
+			var parent TreeProcKey
+			if q, live := snap[p.PPID]; live {
+				parent = TreeProcKey{PID: p.PPID, StartID: q.StartID}
+			} else {
+				parent = TreeProcKey{PID: p.PPID}
+			}
+			ledger.Carried[key] = CarriedCPU{CPU: m.CPU, Parent: parent}
 			if p.SID > 0 && p.SID != server.SID && p.SID != agentSID {
 				ledger.SIDs[p.SID] = struct{}{}
 			}
 		}
-		// A member gone from the snapshot took its lifetime CPU with it (its
-		// reaper's accounting is excluded): contribute its last reading so
-		// the total can never fall — a drop cancelling a sibling's work
-		// would read a busy tree as a zero rate.
-		for key, cpu := range ledger.Carried {
-			if !liveKeys[key] {
-				total += cpu
+		// Every process a reading could fold into: live members and every
+		// remembered entry. A dead member whose last-seen parent is in this
+		// set was reaped by a counted process — its CPU is already inside
+		// that parent's reading, so contributing its own would count it
+		// twice. (The approximation errs the other way only for a child
+		// that outlived its member parent: its parent went to an excluded
+		// reaper first, and the tail it ran up before dying is lost.)
+		counted := make(map[TreeProcKey]bool, len(liveKeys)+len(ledger.Carried))
+		for k := range liveKeys {
+			counted[k] = true
+		}
+		for k := range ledger.Carried {
+			counted[k] = true
+		}
+		// A member gone from the snapshot took its lifetime CPU with it when
+		// an EXCLUDED process reaped it: contribute its last reading so the
+		// total can never fall — a drop cancelling a sibling's work would
+		// read a busy tree as a zero rate.
+		for key, e := range ledger.Carried {
+			if !liveKeys[key] && !counted[e.Parent] {
+				total += e.CPU
 			}
 		}
 	}

@@ -238,11 +238,54 @@ func TestWorkspaceTreeCPU_RetiredPaneCPUDoesNotCancelLiveWork(t *testing.T) {
 	if want := 100*time.Second + 150*time.Second + 5*time.Second + 2*time.Second; total3 != want {
 		t.Fatalf("total = %v, want %v — dead carries stay, and the recycled pid counts only its own clock", total3, want)
 	}
-	if got := ledger.Carried[TreeProcKey{PID: 110, StartID: 11}]; got != 100*time.Second {
+	if got := ledger.Carried[TreeProcKey{PID: 110, StartID: 11}].CPU; got != 100*time.Second {
 		t.Fatalf("the dead pane's carry = %v — the recycled pid absorbed it", got)
 	}
-	if got := ledger.Carried[TreeProcKey{PID: 110, StartID: 99}]; got != 5*time.Second {
+	if got := ledger.Carried[TreeProcKey{PID: 110, StartID: 99}].CPU; got != 5*time.Second {
 		t.Fatalf("the recycled pid's entry = %v — it inherited the predecessor's clock", got)
+	}
+}
+
+// The fold, not the loss: a member that exits under a SURVIVING member parent
+// is reaped by that parent — and a member's clock is children-inclusive, so
+// the parent's next reading already contains the child's CPU. Carrying the
+// child's last reading on top would count the same work twice (a 100-second
+// child under an idle parent would read 100s, then 200s, for zero new work).
+func TestWorkspaceTreeCPU_ReapedByAMemberIsNotCountedTwice(t *testing.T) {
+	ledger := &TreeLedger{}
+	first := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
+		130: {PID: 130, PPID: 120, SID: 120, StartID: 13, Comm: "compiler"},
+	}
+	clocks := map[int]time.Duration{120: 50 * time.Second, 130: 100 * time.Second}
+	read := func(pid int) (time.Duration, error) { return clocks[pid], nil }
+
+	total1, _, err := WorkspaceTreeCPU(first, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("first sample: %v", err)
+	}
+	if total1 != 150*time.Second {
+		t.Fatalf("first total = %v, want 150s", total1)
+	}
+
+	// The compiler exits; the shell reaps it, so the shell's next
+	// children-inclusive reading carries the whole 100s. Nothing worked at
+	// all in this interval — the total must be FLAT, not +100s.
+	clocks[120] = 150 * time.Second
+	second := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
+	}
+	total2, members, err := WorkspaceTreeCPU(second, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("second sample: %v", err)
+	}
+	if len(members) != 1 {
+		t.Fatalf("members = %d, want just the surviving shell", len(members))
+	}
+	if total2 != 150*time.Second {
+		t.Fatalf("total = %v, want 150s — the reaped child's CPU folded into the parent's reading; counting the carry double-books it", total2)
 	}
 }
 
