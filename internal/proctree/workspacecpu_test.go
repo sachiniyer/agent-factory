@@ -311,10 +311,11 @@ func TestWorkspaceTreeCPU_ReapedByAMemberIsNotCountedTwice(t *testing.T) {
 
 	// The compiler EXITS but the shell has not wait()ed yet: it drops out of
 	// the snapshot as a zombie while its CPU sits in NO ONE's counter — the
-	// parent's children-inclusive clock only grows at reap time. Suppressing
-	// the carry on the live parent here reads this interval as a zero rate
-	// for a machine that is merely between exit and wait (the Codex repro:
-	// identical totals while a sibling pane accumulated real work).
+	// parent's children-inclusive clock only grows at reap time. Its final
+	// clock (110s — it burned 10 more between the last live reading and
+	// exit) still answers the probe, and must REPLACE the stale carry:
+	// falling back to the live reading after the reap would lose those 10s.
+	entries[130] = ProcClock{StartID: 13, CPU: 110 * time.Second}
 	second := map[int]Process{
 		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
 		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
@@ -326,27 +327,30 @@ func TestWorkspaceTreeCPU_ReapedByAMemberIsNotCountedTwice(t *testing.T) {
 	if len(members) != 1 {
 		t.Fatalf("members = %d, want just the surviving shell", len(members))
 	}
-	if total2 != 150*time.Second {
-		t.Fatalf("total = %v, want 150s — the zombie's own clock must still count: nothing has folded it yet", total2)
+	if total2 != 160*time.Second {
+		t.Fatalf("total = %v, want 160s — the zombie's own clock must still count: nothing has folded it yet", total2)
+	}
+	if got := ledger.Carried[TreeProcKey{PID: 130, StartID: 13}].CPU; got != 110*time.Second {
+		t.Fatalf("the zombie's carry = %v, want its FINAL 110s kept — a stale carry would be lost at the reap", got)
 	}
 
 	// THEN the shell reaps it: the stat row is gone and the shell's next
-	// children-inclusive reading carries the whole 100s. Nothing worked at
-	// all in this interval — the total must stay FLAT, not +100s.
+	// children-inclusive reading carries the whole 110s. Nothing worked at
+	// all in this interval — the total must stay FLAT, not +110s.
 	delete(entries, 130)
-	entries[120] = ProcClock{StartID: 12, CPU: 150 * time.Second}
+	entries[120] = ProcClock{StartID: 12, CPU: 160 * time.Second}
 	total3, _, err := WorkspaceTreeCPU(second, 100, 7, 10, ledger, read)
 	if err != nil {
 		t.Fatalf("reaped sample: %v", err)
 	}
-	if total3 != 150*time.Second {
-		t.Fatalf("total = %v, want 150s — the reaped child's CPU folded into the parent's reading; counting the carry double-books it", total3)
+	if total3 != 160*time.Second {
+		t.Fatalf("total = %v, want 160s — the reaped child's CPU folded into the parent's reading; counting the carry double-books it", total3)
 	}
 
 	// And when the PARENT exits a sample later, its frozen carry already
-	// holds the child's folded 100s — the child's entry must stay retired or
+	// holds the child's folded 110s — the child's entry must stay retired or
 	// the same work is counted a third time (the three-snapshot repro:
-	// 150s → 150s → 250s of phantom work for a quiet machine).
+	// 160s → 160s → 270s of phantom work for a quiet machine).
 	delete(entries, 120)
 	third := map[int]Process{
 		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
@@ -355,8 +359,8 @@ func TestWorkspaceTreeCPU_ReapedByAMemberIsNotCountedTwice(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parent-exit sample: %v", err)
 	}
-	if total4 != 150*time.Second {
-		t.Fatalf("total = %v, want 150s — the parent's carry already holds the absorbed child; resurrecting it double-books the fold", total4)
+	if total4 != 160*time.Second {
+		t.Fatalf("total = %v, want 160s — the parent's carry already holds the absorbed child; resurrecting it double-books the fold", total4)
 	}
 }
 

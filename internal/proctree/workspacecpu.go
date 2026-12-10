@@ -238,6 +238,11 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 				continue
 			}
 			if c, rerr := read(key.PID); rerr == nil && c.StartID == key.StartID {
+				// The zombie's clock is final but newer than the entry's —
+				// keep the fresher reading or a later reap falls back to a
+				// STALE carry and the loss cancels a sibling's work.
+				e.CPU = c.CPU
+				ledger.Carried[key] = e
 				total += c.CPU
 				continue
 			}

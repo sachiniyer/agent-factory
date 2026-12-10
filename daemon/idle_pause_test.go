@@ -486,3 +486,31 @@ func TestResolveStreamTargetGatesTheWakeOnMutationAdmission(t *testing.T) {
 	assert.Equal(t, int32(0), srv.alive.Load(), "nothing reached the suspended host")
 	assert.True(t, inst.IsPaused(), "the row stays paused")
 }
+
+// A restart-restored paused row keeps only the durable marker — ForStorage
+// scrubs the tab-capability advertisement the suspend projected, and
+// startup reattach skips paused rows, so Capabilities() answers a blank
+// slate. Refusing a dynamically-gated kind BEFORE the wake reads that
+// blank slate as "no tab API" and the op could never reach the resume
+// gate: the wake has to run first so the refreshed advertisement answers
+// the refuse honestly.
+func TestCreateTabWakesAPausedRowBeforeRefusingTheKind(t *testing.T) {
+	fx := newIdlePauseFixture(t, "60ms", "exit 0", "exit 0")
+	srv := newCPUScriptServer(t, nil)
+	inst := fx.hookInstance(t, srv, "restored")
+	inst.SetStatusForTest(session.Ready)
+	inst.ReconcilePaused(&session.PausedData{Since: time.Now(), Reason: "idle for 15m"})
+	key := daemonInstanceKey(fx.repoID, inst.Title)
+	m := &Manager{cfg: &config.Config{}, instances: map[string]*session.Instance{key: inst}, events: newEventsHub()}
+
+	_, err := m.CreateTab(CreateTabRequest{Title: "restored", RepoID: fx.repoID, Shell: true})
+	require.True(t, fx.ran(t, "resume-ran.log"),
+		"the paused row was woken before the capability verdict ran")
+	assert.False(t, inst.IsPaused(), "the wake completed")
+	// The fixture's /v1/health advertises no tab-api feature, so the
+	// refreshed verdict is the honest refusal — the point is that it is
+	// answered AFTER the host is reachable again, not before.
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot create a tab",
+		"a post-wake refuse reports the refreshed advertisement")
+}
