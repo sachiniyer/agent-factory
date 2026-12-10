@@ -1090,6 +1090,30 @@ func TestHookProvisionRefusesUnadoptableSeeds(t *testing.T) {
 	}
 }
 
+// A seed carrying submodule state is never sanitized piecemeal: the check's
+// SUBMODULE verdict declines into the cold clone the record would have
+// produced anyway — the provision succeeds, the adopt never runs, and the
+// workspace is af's own clone.
+func TestHookProvisionFallsBackToCloneOnASubmoduleSeed(t *testing.T) {
+	p, pipe := newSeedPipeline(t, seedPipelineSpec(),
+		"SUBMODULE an initialized .git/modules tree\n")
+
+	res, err := p.provisionHost()
+	require.NoError(t, err, "a submodule-bearing seed declines into the clone, not a failure")
+	require.NotNil(t, res.Backend)
+
+	var adopted, cloned bool
+	for _, script := range pipe.scripts {
+		adopted = adopted || strings.Contains(script, "gitc fetch")
+		cloned = cloned || scriptRunsAClone(script)
+	}
+	assert.False(t, adopted, "a declined seed is never fetched into")
+	assert.True(t, cloned, "the cold clone stands in for it")
+	assert.Contains(t, pipe.launchScript, "--repo /remote/session/workspace",
+		"the workspace is the clone, not the declined seed")
+	assert.NotContains(t, pipe.launchScript, "--seed-worktree")
+}
+
 // A restore provision names the archived branch the checkpoint recorded; the
 // adopt must fetch it and check it out in the seed.
 func TestHookProvisionRestoreChecksOutTheArchivedBranchInTheSeed(t *testing.T) {
@@ -1113,9 +1137,9 @@ func TestHookProvisionRestoreChecksOutTheArchivedBranchInTheSeed(t *testing.T) {
 	assert.Contains(t, adopt, "'siyer/w11-archived'",
 		"and checks the archived branch out in the seed")
 	assert.Contains(t, adopt, "--no-recurse-submodules",
-		"fetch never recurses into submodules before their URLs are synced")
-	assert.Contains(t, adopt, "submodule sync",
-		"and cached submodule URLs are synced before update asks them for objects")
+		"no af git call during adoption ever recurses into submodules")
+	assert.Contains(t, adopt, "rev_submod_why",
+		"a submodule-bearing fetched revision declines into the clone fallback")
 }
 
 // Without workspace_seed the record is today's record: the pipeline cold-clones

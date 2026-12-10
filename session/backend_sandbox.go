@@ -338,9 +338,21 @@ func (p *sandboxProvisioner) provision() (ProvisionResult, error) {
 				// to a later failure — carry the acquisition fact so the reap
 				// releases only what this attempt actually took.
 				p.seedLeaseHeld = w.seedLeaseHeld
-				return ProvisionResult{}, p.sandboxWriteErr(err)
+				var fb *seedFallbackError
+				if !errors.As(err, &fb) {
+					return ProvisionResult{}, p.sandboxWriteErr(err)
+				}
+				// A seed is only an optimisation: state af cannot cheaply
+				// prove safe (a submodule is a second repository) declines
+				// into the cold clone the record would have produced anyway
+				// — never into a failed provision or a piecemeal sanitization.
+				log.WarningLog.Printf("sandbox provision: %v", err)
+				if err := w.cloneWorkspace(sshProvisionStepTimeout, sshShortStepTimeout); err != nil {
+					return ProvisionResult{}, p.sandboxWriteErr(err)
+				}
+			} else {
+				p.seedLeaseHeld = w.seedLeaseHeld
 			}
-			p.seedLeaseHeld = w.seedLeaseHeld
 		} else if err := w.cloneWorkspace(sshProvisionStepTimeout, sshShortStepTimeout); err != nil {
 			return ProvisionResult{}, p.sandboxWriteErr(err)
 		}
@@ -354,8 +366,9 @@ func (p *sandboxProvisioner) provision() (ProvisionResult, error) {
 	// seeded workspace counts as adopted too — it is a checkout af did not
 	// create, so a prior session's af credential wiring in it must be
 	// reconciled (unwired when unlicensed), not left pointing at a session
-	// dir that no longer exists.
-	w.reconcilePushCredentials(sshShortStepTimeout, p.spec.Adopt != nil || p.spec.WorkspaceSeed != "")
+	// dir that no longer exists. seedPath, not spec.WorkspaceSeed: a seed
+	// declined into the clone fallback produced an af-created checkout.
+	w.reconcilePushCredentials(sshShortStepTimeout, p.spec.Adopt != nil || w.seedPath != "")
 	// The binary stage is platform-aware (#5571 W2.2): probe the host's uname,
 	// pick the af build it can actually run (sandbox.binary override / the
 	// daemon's own binary / a sha256-verified release artifact), install it
