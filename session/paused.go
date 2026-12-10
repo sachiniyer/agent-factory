@@ -532,13 +532,23 @@ const TreeCPUFeature = "tree-cpu"
 
 // TreeCPUReading is one sample of the remote process tree's CPU clock for the
 // idle-pause evaluator: cumulative user+system seconds, the remote wall clock
-// the sample was taken at, and the tree's process count. A rate falls out of
-// two samples — cumulative counters survive tree churn that a per-process
-// percentage would smear.
+// the sample was taken at, the tree's process count, and the per-member
+// breakdown the evaluator's debug log uses to name what kept a rate up. A
+// rate falls out of two samples — cumulative counters survive tree churn
+// that a per-process percentage would smear.
 type TreeCPUReading struct {
 	CPUSeconds float64
 	At         time.Time
 	Processes  int
+	Members    []TreeCPUMemberSample
+}
+
+// TreeCPUMemberSample is one pane process's share of a TreeCPUReading —
+// identity plus its cumulative CPU seconds, for diagnostics only.
+type TreeCPUMemberSample struct {
+	PID        int
+	Comm       string
+	CPUSeconds float64
 }
 
 // RemoteTreeCPU samples this session's remote process tree through the
@@ -556,7 +566,11 @@ func (i *Instance) RemoteTreeCPU() (TreeCPUReading, error) {
 	if err != nil {
 		return TreeCPUReading{}, err
 	}
-	return TreeCPUReading{CPUSeconds: resp.CPUSeconds, At: time.Unix(resp.AtUnix, 0), Processes: resp.Processes}, nil
+	reading := TreeCPUReading{CPUSeconds: resp.CPUSeconds, At: time.Unix(resp.AtUnix, 0), Processes: resp.Processes}
+	for _, m := range resp.Members {
+		reading.Members = append(reading.Members, TreeCPUMemberSample{PID: m.PID, Comm: m.Comm, CPUSeconds: m.CPUSeconds})
+	}
+	return reading, nil
 }
 
 // rebindHookTransport re-establishes the transport a suspend (or a failed

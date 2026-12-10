@@ -175,12 +175,22 @@ type agentHealthResp struct {
 }
 
 // agentCPUResp is /v1/agent/cpu's payload (#5571 W11): the cumulative
-// user+system CPU seconds across the agent-server's whole process tree, the
+// user+system CPU seconds across the workspace's PANE processes, the
 // server's own wall clock so a two-sample rate can be computed without
-// trusting clock agreement, and the process count for diagnostics. Mirrors
-// the daemon's agentCPUResponse field-for-field.
+// trusting clock agreement, the process count, and a per-member breakdown
+// the evaluator's debug log uses to name what kept a rate up. Mirrors the
+// daemon's agentCPUResponse field-for-field.
 type agentCPUResp struct {
+	CPUSeconds float64          `json:"cpu_seconds"`
+	AtUnix     int64            `json:"at_unix"`
+	Processes  int              `json:"processes,omitempty"`
+	Members    []agentCPUMember `json:"members,omitempty"`
+}
+
+// agentCPUMember is one pane process's contribution — see the daemon's
+// agentCPUMember for the contract.
+type agentCPUMember struct {
+	PID        int     `json:"pid"`
+	Comm       string  `json:"comm"`
 	CPUSeconds float64 `json:"cpu_seconds"`
-	AtUnix     int64   `json:"at_unix"`
-	Processes  int     `json:"processes,omitempty"`
 }

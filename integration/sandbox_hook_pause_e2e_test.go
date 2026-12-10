@@ -43,6 +43,11 @@ func TestSandboxHookPauseE2E(t *testing.T) {
 	}
 	h := newHarness(t)
 
+	// The next failure should name its culprit: arm the daemon's debug
+	// channel (it inherits this environment) so an idle-pause window reset
+	// logs the per-process CPU breakdown that kept the rate up.
+	t.Setenv("AF_DEBUG_LOG", "1")
+
 	// Same origin trick as the hook round-trip: launch_cmd clones --repo,
 	// which resolves from this repo's origin remote.
 	bare := filepath.Join(t.TempDir(), "repo.git")

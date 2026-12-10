@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sort"
 	"syscall"
 	"time"
 
@@ -793,20 +794,30 @@ func (hs *headlessServer) Alive(_ struct{}, resp *agentAliveResponse) error {
 // percentage would smear tab churn. Processes rides along so the daemon can
 // log what it measured.
 type agentCPUResponse struct {
+	CPUSeconds float64          `json:"cpu_seconds"`
+	AtUnix     int64            `json:"at_unix"`
+	Processes  int              `json:"processes"`
+	Members    []agentCPUMember `json:"members,omitempty"`
+}
+
+// agentCPUMember is one workspace pane process's contribution to the tree
+// sum — reported so the evaluator's debug log can name what kept a rate up
+// instead of arguing about it.
+type agentCPUMember struct {
+	PID        int     `json:"pid"`
+	Comm       string  `json:"comm"`
 	CPUSeconds float64 `json:"cpu_seconds"`
-	AtUnix     int64   `json:"at_unix"`
-	Processes  int     `json:"processes"`
 }
 
 // TreeCPU is the evidence route the daemon's idle-pause evaluator samples over
-// pause_after. The workspace's process tree is NOT this server's own subtree:
-// tmux daemonizes (its server reparents to init), so the panes — every shell
-// tab, process tab and agent — hang under the workspace's tmux server, rooted
-// by the instance's pinned (pid, startID) server evidence and verified against
+// pause_after. The workspace's process tree is the pane set alone: tmux
+// daemonizes (its server reparents to init), so the panes — every shell tab,
+// process tab and agent — hang under the workspace's tmux server, rooted by
+// the instance's pinned (pid, startID) server evidence and verified against
 // the live snapshot so a recycled pid cannot pull a foreign tree in.
-// proctree.WorkspaceTreeCPU owns the walk and the per-member accounting —
-// which reaped-children clocks are pane work and which are af's own
-// instrumentation churn.
+// proctree.WorkspaceTreeCPU owns the membership — the agent-server, the tmux
+// server, and everything af spawns to observe are excluded by construction,
+// since none of them carry a pane session.
 //
 // Any unreadable process fails the whole probe: an unmeasurable subtree is not
 // a quiet one. The caller treats a failure exactly like a missing route —
@@ -824,19 +835,26 @@ func (hs *headlessServer) TreeCPU(_ struct{}, resp *agentCPUResponse) error {
 	if !ok {
 		return fmt.Errorf("cpu probe: no tmux server identity was recorded for the workspace")
 	}
-	read := func(pid int, inclChildren bool) (time.Duration, error) {
-		if inclChildren {
+	total, members, err := proctree.WorkspaceTreeCPU(snap, serverPID, serverStartID,
+		func(pid int) (time.Duration, error) {
 			return proctree.CPUTimeIncludingChildren(proctree.Process{PID: pid})
-		}
-		return proctree.CPUTime(proctree.Process{PID: pid})
-	}
-	total, processes, err := proctree.WorkspaceTreeCPU(snap, serverPID, serverStartID, os.Getpid(), read)
+		})
 	if err != nil {
 		return fmt.Errorf("cpu probe: %w", err)
 	}
 	resp.CPUSeconds = total.Seconds()
 	resp.AtUnix = time.Now().Unix()
-	resp.Processes = processes
+	resp.Processes = len(members)
+	// The member breakdown is what the evaluator's debug log needs to NAME
+	// the process keeping a rate up — sorted by cost so the top of the list
+	// is the answer, and capped so an unbounded tree stays a bounded reply.
+	sort.Slice(members, func(i, j int) bool { return members[i].CPU > members[j].CPU })
+	for i, m := range members {
+		if i >= 24 {
+			break
+		}
+		resp.Members = append(resp.Members, agentCPUMember{PID: m.Process.PID, Comm: m.Process.Comm, CPUSeconds: m.CPU.Seconds()})
+	}
 	return nil
 }
 

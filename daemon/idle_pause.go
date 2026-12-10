@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -204,6 +205,14 @@ func (m *Manager) evaluateIdlePause(repoID string, inst *session.Instance) {
 	}
 	if rate > idlePauseCPUThreshold {
 		reset(fmt.Sprintf("tree CPU rate %.3f/s over %s exceeds %.3f", rate, span.Round(time.Millisecond), idlePauseCPUThreshold))
+		// The INFO line says the number; the member breakdown is what names
+		// the process keeping it up — the difference between "rate too high"
+		// and WHICH of af's own machinery was miscounted as pane work.
+		var b strings.Builder
+		for _, m := range cpu.Members {
+			fmt.Fprintf(&b, " %s(pid %d)=%.3fs", m.Comm, m.PID, m.CPUSeconds)
+		}
+		log.DebugLog.Printf("session %q: idle-pause CPU breakdown:%s", inst.Title, b.String())
 		return
 	}
 	reset("")
