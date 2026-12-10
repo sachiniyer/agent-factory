@@ -442,26 +442,15 @@ func dropExempted(procs []Process, exempt func(Process) bool) []Process {
 // and only one of them means the caller may stop looking.
 var ErrCPUUnknown = errors.New("proctree: cpu time is not readable for this process")
 
-// CPUTime returns the process's cumulative user+system CPU time, or
-// ErrCPUUnknown when the kernel would not report it — the same
-// unmeasurable-is-an-error contract CPUFraction carries, for callers that
-// take their own two-sample rate instead of a lifetime average (#5571 W11).
-func CPUTime(p Process) (time.Duration, error) {
-	cpu, err := readCPUTime(p.PID)
-	if err != nil {
-		return 0, fmt.Errorf("%w: %v", ErrCPUUnknown, err)
-	}
-	return cpu, nil
-}
-
-// CPUTimeIncludingChildren returns CPUTime plus the CPU of children the
-// process already reaped — the kernel's cutime+cstime, accumulated at wait()
-// and therefore immune to the worker vanishing between samples. The
-// idle-pause probe wants it (#5571 W11): a build that churns short-lived
-// runners must not read quiet because each runner died before the next
-// sample — its CPU landed on the parent that waited it, which is in the
-// tree. On platforms with no children counters the answer is CPUTime's
-// own-only value: the sum sees less there, never wrongly more.
+// CPUTimeIncludingChildren returns the process's cumulative user+system CPU
+// time plus the CPU of children it already reaped — the kernel's
+// cutime+cstime, accumulated at wait() and therefore immune to the worker
+// vanishing between samples. The idle-pause probe wants it (#5571 W11): a
+// build that churns short-lived runners must not read quiet because each
+// runner died before the next sample — its CPU landed on the parent that
+// waited it, which is in the tree. On platforms with no children counters
+// the answer is the own-only value: the sum sees less there, never wrongly
+// more. ErrCPUUnknown marks the unmeasurable answer, same as CPUFraction.
 func CPUTimeIncludingChildren(p Process) (time.Duration, error) {
 	cpu, err := readCPUTimeWithChildren(p.PID)
 	if err != nil {

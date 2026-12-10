@@ -47,8 +47,6 @@ type PausedData struct {
 	Reason string    `json:"reason,omitempty"`
 }
 
-func (p *PausedData) valid() bool { return p != nil && !p.Since.IsZero() }
-
 // clonePausedData copies a pause marker — the projections copy out, so a
 // snapshot can never alias the instance's live value.
 func clonePausedData(p *PausedData) *PausedData {
