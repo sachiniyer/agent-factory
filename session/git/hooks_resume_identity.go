@@ -58,8 +58,65 @@ func verifyHookResumeWorktree(ctx context.Context, repoPath, worktreePath, branc
 // checkout. It does not prove the saved list complete: the adoption watcher
 // remains pending so worktree recovery can restore the original occupant.
 // Timeouts, filesystem I/O errors and all other unknown failures are retryable too.
+//
+// The sentinel also marks the kill-side "not provably this session's" refusals
+// (#8265): an occupant at a recorded path that cannot be proven this session's
+// cannot become provable on any retry cadence, so the daemon's paced kill retry
+// classifies it needs-operator instead of re-litigating it forever.
 var errWorktreeIdentityMismatch = errors.New("worktree identity mismatch")
 
+// worktreeIdentityRefusal carries an identity mismatch with the occupant it
+// was observed against — the registered branch (or occupant kind) a caller
+// already proved — so surfaces like `af doctor` can name WHO was found without
+// re-parsing the refusal text (#8265).
+type worktreeIdentityRefusal struct {
+	msg      string
+	occupant string
+}
+
+func (e *worktreeIdentityRefusal) Error() string { return e.msg }
+
+func (e *worktreeIdentityRefusal) Is(target error) bool {
+	return target == errWorktreeIdentityMismatch
+}
+
 func worktreeIdentityMismatchf(format string, args ...any) error {
-	return fmt.Errorf("%w: %s", errWorktreeIdentityMismatch, fmt.Sprintf(format, args...))
+	return &worktreeIdentityRefusal{msg: fmt.Sprintf(format, args...)}
+}
+
+func worktreeIdentityMismatchOccupantf(occupant, format string, args ...any) error {
+	return &worktreeIdentityRefusal{msg: fmt.Sprintf(format, args...), occupant: occupant}
+}
+
+// IsWorktreeIdentityMismatch reports whether err carries the identity-refusal
+// sentinel: positive evidence that the occupant at a recorded worktree path is
+// not provably this session's. Callers outside this package (the kill retry)
+// use it to tell a refusal that cannot heal from one that might — probe
+// failures deliberately do NOT carry it.
+func IsWorktreeIdentityMismatch(err error) bool {
+	return errors.Is(err, errWorktreeIdentityMismatch)
+}
+
+// WorktreeIdentityOccupant returns the occupant detail an identity refusal was
+// stamped with — the registered branch ref or occupant kind the refusing code
+// already observed — or "" when it recorded none.
+func WorktreeIdentityOccupant(err error) string {
+	var refusal *worktreeIdentityRefusal
+	if errors.As(err, &refusal) {
+		return refusal.occupant
+	}
+	return ""
+}
+
+// WorktreeIdentityMismatchf wraps worktreeIdentityMismatchf for packages that
+// must mark their own not-provably-this-session's refusals (the session-side
+// deletion-boundary probe) with the same classification.
+func WorktreeIdentityMismatchf(format string, args ...any) error {
+	return worktreeIdentityMismatchf(format, args...)
+}
+
+// WorktreeIdentityMismatchOccupantf is WorktreeIdentityMismatchf with the
+// occupant detail attached for later surfacing.
+func WorktreeIdentityMismatchOccupantf(occupant, format string, args ...any) error {
+	return worktreeIdentityMismatchOccupantf(occupant, format, args...)
 }

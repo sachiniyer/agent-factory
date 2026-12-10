@@ -272,9 +272,12 @@ func (m *Manager) prepareDirectRepoGoneKillCleanup(
 	}
 	repoPath := instance.GetRepoPath()
 	if repoPath == "" {
+		// The record cannot supply what the cleanup authorization needs, and
+		// no retry can — a permanent refusal, classified so the kill retry
+		// marks the row needs-operator rather than storming it (#8265).
 		return fmt.Errorf(
-			"cannot kill archived session %q: it has no repo path on record to establish its origin state; nothing was changed",
-			title,
+			"%w: cannot kill archived session %q: it has no repo path on record to establish its origin state; nothing was changed",
+			session.ErrCleanupHandleUnusable, title,
 		)
 	}
 	claim, claimErr := instance.ClaimWorktreeRelocationForRetry()
@@ -364,7 +367,7 @@ func (m *Manager) prepareDirectRepoGoneKillCleanup(
 	// moved the worktree location there.
 	if pointerErr := sessiongit.VerifyArchivedWorktreePointer(claim.Path); pointerErr != nil {
 		refusal := fmt.Errorf(
-			"refusing to authorize repo-gone cleanup for session %q: %v — inspect %s manually, or run a restore first: a failed repo-gone restore installs the cleanup authorization kill needs",
+			"refusing to authorize repo-gone cleanup for session %q: %w — inspect %s manually, or run a restore first: a failed repo-gone restore installs the cleanup authorization kill needs",
 			title, pointerErr, claim.Path,
 		)
 		if unresolved {
