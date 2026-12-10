@@ -321,15 +321,20 @@ func (s *controlServer) createSessionScoped(ctx context.Context, req CreateSessi
 			if err := s.manager.refuseSandboxCreateOnLicensedHost(req.Host); err != nil {
 				return err
 			}
-		} else if hookPushLicenceForRoot(proj.path) {
-			// The lane would land credentialed: its project lends it push
-			// credentials on arrival. A creator the operator's own rules would
-			// not lend to must not launder that authority through a session it
-			// creates and then prompts — the same caller-side check
-			// refusePushEscalation applies, on the create itself.
-			if err := s.manager.refuseCredentialedHookCreate(owner); err != nil {
-				return err
+		} else {
+			// The creator's push eligibility is evaluated and stamped on the
+			// row at EVERY hook create, whatever the licence reads now (#8267
+			// credential review, P2-1): the licence resolves live per request,
+			// so a lane dispatched while it was off must not gain credentials
+			// when the operator turns it on. While the licence IS on the same
+			// verdict refuses the create outright — a creator the operator's
+			// own rules would not lend to must not launder that authority
+			// through a session it creates and then prompts.
+			createErr := s.manager.refuseCredentialedHookCreate(owner)
+			if createErr != nil && hookPushLicenceForRoot(proj.path) {
+				return createErr
 			}
+			req.creatorPushEligible = createErr == nil
 		}
 		// The project is the owner's, never the caller's: the sandbox's own
 		// working directory is not a path on this host.

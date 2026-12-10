@@ -188,9 +188,16 @@ func (m *Manager) authorizePushCredential(ask pushAsk) (pushcred.Origin, pushPas
 	// ran on an opted-in machine before its session came from anywhere, so only
 	// operator-made sessions are lent credentials there. A provision_cmd hook
 	// sandbox is made FOR its session and dies with it — the taint model's
-	// whole premise is absent — so a session another session created is lent
-	// like the operator's own under the session's project's opt-in (#5571).
-	if backend != "remote" && !inst.OperatorCreated() {
+	// whole premise is absent — so the rule takes its hook form instead: a
+	// session another session created is lent only when its creator passed the
+	// push-eligibility check the scoped create stamps on the row at create time
+	// (#8267 review, P2-1) — evaluated whatever the licence read then, so a
+	// lane dispatched while the licence was off stays refused if it is turned
+	// on. The stamp is durable provenance, not a live re-check: an eligible
+	// creator that later loses its standing keeps the lanes it dispatched
+	// (they answer under their own licence, liveness and taint gates), and a
+	// row written before the stamp existed has none — it fails closed.
+	if !(inst.OperatorCreated() || (backend == "remote" && inst.CreatorPushEligible())) {
 		return pushcred.Origin{}, none, sandboxRefusal(refusePushSandboxCreated)
 	}
 	placement, ok := instancePushPlacement(inst)
@@ -435,6 +442,13 @@ func (m *Manager) provisionPushRow(owner string) (pending session.InstanceData, 
 		if instanceBackendType(inst) != "remote" {
 			return session.InstanceData{}, nil, sandboxRefusal(refusePushNotLicensed)
 		}
+		// The creator rule's hook form, same as the route's: a sandbox-created
+		// row is lent only on its stamped create-time verdict — a lane
+		// dispatched while the licence was off does not gain a credentialed
+		// RE-provision when the licence turns on (#8267 review, P2-1).
+		if !inst.OperatorCreated() && !inst.CreatorPushEligible() {
+			return session.InstanceData{}, nil, sandboxRefusal(refusePushSandboxCreated)
+		}
 		if inst.GetStatus() == session.Deleting {
 			return session.InstanceData{}, nil, sandboxRefusal(refusePushNotLive)
 		}
@@ -446,6 +460,12 @@ func (m *Manager) provisionPushRow(owner string) (pending session.InstanceData, 
 		}
 		return session.InstanceData{}, inst, nil
 	case pending.ID != "":
+		// The pending row was stamped by the same create gate: an ineligible
+		// creator's lane admitted while the licence was off reaches this clone
+		// only if the licence lands mid-create — the stamp still refuses it.
+		if !(pending.CreatedByOperator && pending.CreatedBySandbox == "") && !pending.CreatorPushEligible {
+			return session.InstanceData{}, nil, sandboxRefusal(refusePushSandboxCreated)
+		}
 		return pending, nil, nil
 	}
 	return session.InstanceData{}, nil, sandboxRefusal(refusePushNotLive)

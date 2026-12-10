@@ -194,8 +194,11 @@ func (l *crossForwardLog) record(owner, how string) {
 // pushEligible reports whether inst could be answered with a push credential by
 // the operator's decision alone: an off-box row on a placement the live config
 // licenses — created by the operator everywhere but a provision_cmd hook
-// sandbox, whose per-session machine makes the creator rule meaningless
-// (#5571). It reads no origin (no git run) and no other row (the host-sharing
+// sandbox, whose per-session machine makes the listed-host creator rule
+// meaningless. There the rule is the stamped create-time verdict on the
+// creator's own eligibility instead (#8267 review, P2-1), so a lane an
+// ineligible session dispatched — before OR after the licence was on — is not
+// one. It reads no origin (no git run) and no other row (the host-sharing
 // rule), so it is safe under an op lock; both omissions only make the
 // escalation guard that uses it more conservative.
 func (m *Manager) pushEligible(inst *session.Instance) bool {
@@ -206,7 +209,7 @@ func (m *Manager) pushEligible(inst *session.Instance) bool {
 	if backend != "ssh" && backend != "sandbox" && backend != "remote" {
 		return false
 	}
-	if backend != "remote" && !inst.OperatorCreated() {
+	if !(inst.OperatorCreated() || (backend == "remote" && inst.CreatorPushEligible())) {
 		return false
 	}
 	placement, ok := instancePushPlacement(inst)

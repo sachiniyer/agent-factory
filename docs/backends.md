@@ -1979,6 +1979,20 @@ apply. What the opt-in grants instead:
   the agent, its hooks, anything it spawned — can ask for the credential the
   same way the session does. Opt in only a project whose hook sandbox you trust
   with your GitHub login for its repository.
+- **The project's `provision_cmd` chooses where the credential goes.** The
+  opt-in licenses the project; the destination is whatever that repo's
+  `remote_hooks` resolves to — checked-in `.agent-factory/config.json`
+  included, since it shadows the machine-local project config. That hook runs
+  on this machine **as you** on every provision and restore, so opting in
+  trusts the repo's hook script with your full local login — a capability it
+  already holds, independently of the credential af lends to the sandbox it
+  returns. The **global** `af config set hook_credentials.push true` extends
+  exactly this grant to every registered project's hooks.
+- **A hook create from a lane is an exec-capable verb.** When one session
+  creates another through `af sessions create --backend hook`, the project's
+  `provision_cmd` runs locally on the daemon host — the create is a verb that
+  executes repo-chosen code on this machine whether or not the lane lands
+  credentialed.
 - **Sessions created by another session are covered.** A lane's agent can
   dispatch further lanes to the project's hook sandboxes, and those sessions get
   credentials under the same project opt-in. (A sandbox-credential create on a

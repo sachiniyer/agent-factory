@@ -243,6 +243,7 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 		Account:                        req.Account,
 		AccountSource:                  req.AccountSource,
 		CreatedBySandbox:               req.createdBySandbox,
+		CreatorPushEligible:            req.creatorPushEligible,
 		BranchPrefix:                   &frozenBranchPrefix,
 		ProvisionSessionEnvPassthrough: append([]string(nil), cfg.SessionEnvPassthrough...),
 		// Mints and revokes this session's credential, driven by the RUNTIME's

@@ -42,10 +42,14 @@ func (pf *pushFixture) placeHook(title, ref string) {
 }
 
 // registerHookChild tracks a hook session ANOTHER session created — the lane an
-// agent dispatched, which the project's opt-in still licenses (#5571).
-func (pf *pushFixture) registerHookChild(t *testing.T) (*session.Instance, string) {
+// agent dispatched, which the project's opt-in still licenses (#5571). eligible
+// is the create-time verdict stamped on the row: the lane of a creator that
+// passed the eligibility check is lent like the operator's own; an ineligible
+// creator's is never credentialed, whatever the licence reads later (#8267
+// review, P2-1).
+func (pf *pushFixture) registerHookChild(t *testing.T, eligible bool) (*session.Instance, string) {
 	t.Helper()
-	child, err := session.NewInstance(session.InstanceOptions{Title: "hook-child", Path: pf.me.Path, Program: "claude", CreatedBySandbox: pf.me.ID})
+	child, err := session.NewInstance(session.InstanceOptions{Title: "hook-child", Path: pf.me.Path, Program: "claude", CreatedBySandbox: pf.me.ID, CreatorPushEligible: eligible})
 	require.NoError(t, err)
 	child.SetStartedForTest(true)
 	child.SetStatusForTest(session.Ready)
@@ -98,7 +102,7 @@ func TestGitCredential_RefusesAHookSessionWithoutTheOptIn(t *testing.T) {
 func TestGitCredential_AnswersASessionAnotherSessionCreatedOnAHook(t *testing.T) {
 	pf := newPushFixture(t)
 	pf.licenseHooks(t, true)
-	child, secret := pf.registerHookChild(t)
+	child, secret := pf.registerHookChild(t, true)
 
 	code, got, msg := pf.ask(t, secret, "https", "github.com", "owner/repo.git")
 	requireAnswered(t, code, got, msg)
@@ -159,7 +163,8 @@ func TestPushCredentialForProvision_AnswersALicensedPendingHookCreate(t *testing
 	pf.mgr.mu.Lock()
 	pf.mgr.pendingCreates[daemonInstanceKey(pf.repoA, "newbie")] = session.InstanceData{
 		ID: pendingID, Title: "newbie", Status: session.Loading, InFlightOp: session.OpCreating,
-		Worktree: session.GitWorktreeData{RepoPath: pf.me.Path},
+		CreatedByOperator: true,
+		Worktree:          session.GitWorktreeData{RepoPath: pf.me.Path},
 	}
 	pf.mgr.mu.Unlock()
 	_, err := pf.mgr.sandboxTokens.mint(pendingID)
@@ -363,6 +368,7 @@ func TestSandboxScopedCreate_ACredentialedLaneChecksItsCreator(t *testing.T) {
 	require.Equal(t, http.StatusOK, code, out)
 	require.True(t, called)
 	assert.Equal(t, pf.me.ID, captured.createdBySandbox)
+	assert.True(t, captured.creatorPushEligible, "the eligible creator's verdict is stamped")
 
 	// And a LOCAL session — the operator's code on the daemon box — creates
 	// lanes without any licence of its own.
@@ -373,11 +379,78 @@ func TestSandboxScopedCreate_ACredentialedLaneChecksItsCreator(t *testing.T) {
 }
 
 // With the project's opt-in off the lane lands uncredentialed, so the creator
-// rule does not engage: the same ineligible caller's hook create proceeds.
+// rule does not refuse the create — but the creator's verdict is STILL
+// stamped, so the lane cannot gain credentials if the licence is later turned
+// on (#8267 credential review, P2-1).
 func TestSandboxScopedCreate_AnUncredentialedLaneNeedsNoEligibleCreator(t *testing.T) {
 	pf := newPushFixture(t)
-	pf.licenseHooks(t, false) // me is an unlicensed listed-host session, ineligible
-	code, out, called, _ := pf.scopedHookCreate(t, `{"title":"lane","backend":"hook"}`)
+	pf.licenseHooks(t, false)
+	// me on a listed host the operator never licensed: ineligible — yet its
+	// hook create lands, because the lane will not be credentialed anyway.
+	pf.placements["me"] = listedOn("box9", config.SSHConfig{Host: "box9.example"}, "ref-me")
+	code, out, called, captured := pf.scopedHookCreate(t, `{"title":"lane","backend":"hook"}`)
 	require.Equal(t, http.StatusOK, code, out)
 	require.True(t, called)
+	assert.Equal(t, pf.me.ID, captured.createdBySandbox)
+	assert.False(t, captured.creatorPushEligible, "the ineligible verdict is stamped even though nothing is lent now")
+}
+
+// The stamp is the durable verdict: a lane an INELIGIBLE creator dispatched
+// while the licence was off stays refused on the route AND on the
+// provision-time fetch once the operator turns it on — while the lane an
+// eligible creator dispatched in the same window is answered (#8267 review,
+// P2-1). The stamp, not a live re-check: an eligible creator that later loses
+// its standing keeps the lanes it already dispatched.
+func TestSandboxScopedCreate_TheCreateStampOutlivesTheLicenceFlip(t *testing.T) {
+	for name, creatorEligible := range map[string]bool{
+		"an ineligible creator's lane stays refused": false,
+		"an eligible creator's lane is answered":     true,
+	} {
+		t.Run(name, func(t *testing.T) {
+			pf := newPushFixture(t)
+			pf.licenseHooks(t, false)
+			if creatorEligible {
+				pf.placeHook("me", "ref-me")
+			} else {
+				// me on a listed host the operator never licensed.
+				pf.placements["me"] = listedOn("box9", config.SSHConfig{Host: "box9.example"}, "ref-me")
+			}
+			code, out, called, captured := pf.scopedHookCreate(t, `{"title":"lane","backend":"hook"}`)
+			require.Equal(t, http.StatusOK, code, out)
+			require.True(t, called)
+			require.Equal(t, creatorEligible, captured.creatorPushEligible)
+
+			// The lane lands with that stamp on its row.
+			lane, err := session.NewInstance(session.InstanceOptions{
+				Title: "lane", Path: pf.me.Path, Program: "claude",
+				CreatedBySandbox:    captured.createdBySandbox,
+				CreatorPushEligible: captured.creatorPushEligible,
+			})
+			require.NoError(t, err)
+			lane.SetStartedForTest(true)
+			lane.SetStatusForTest(session.Ready)
+			pf.placeHook("lane", "ref-lane")
+			pf.mgr.mu.Lock()
+			pf.mgr.instances[daemonInstanceKey(pf.repoA, "lane")] = lane
+			pf.mgr.mu.Unlock()
+			secret, err := pf.mgr.sandboxTokens.mint(lane.ID)
+			require.NoError(t, err)
+			pf.giveForward(secret, "ref-lane")
+
+			// The operator turns push on — mid-incident, as documented.
+			pf.licenseHooks(t, true)
+			code, got, msg := pf.ask(t, secret, "https", "github.com", "owner/repo.git")
+			token, fetchErr := pf.fetch(t, lane.ID, "https://github.com/owner/repo.git")
+			if creatorEligible {
+				requireAnswered(t, code, got, msg)
+				require.NoError(t, fetchErr)
+				assert.Equal(t, testPushToken, token)
+			} else {
+				requireRefused(t, code, got, msg, refusePushSandboxCreated)
+				require.Error(t, fetchErr)
+				assert.Contains(t, fetchErr.Error(), refusePushSandboxCreated)
+				assert.Zero(t, pf.tokenReads.Load(), "a refused lane never reads the token")
+			}
+		})
+	}
 }

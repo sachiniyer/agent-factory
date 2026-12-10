@@ -130,8 +130,15 @@ func sameSSHDestination(a, b config.SSHConfig) bool {
 type provenance struct {
 	createdBySandbox  string
 	createdByOperator bool
-	parentID          string
-	reportTo          string
+	// creatorPushEligible is the verdict recorded at create time on every
+	// hook lane a sandbox session dispatched: its creator passed the push
+	// eligibility check (or is the operator). Meaningful only with
+	// createdBySandbox set — and stamped whatever the licence read then, so a
+	// lane made while hook_credentials.push was off cannot gain credentials
+	// when the operator turns it on (#8267 credential review, P2-1).
+	creatorPushEligible bool
+	parentID            string
+	reportTo            string
 }
 
 // CreatedBySandbox is the id of the session whose sandbox callback credential
@@ -145,6 +152,16 @@ func (i *Instance) CreatedBySandbox() string {
 // provenance (InstanceData.CreatedByOperator), which fails closed.
 func (i *Instance) OperatorCreated() bool {
 	return i.createdByOperator && i.createdBySandbox == ""
+}
+
+// CreatorPushEligible reports the verdict stamped on a sandbox-created row at
+// create time: the session that dispatched it passed the push-eligibility
+// check then (#8267 credential review, P2-1). Only provision_cmd hook rows can
+// carry it — every other backend's creator rule is the unconditional
+// OperatorCreated — and it never turns a row's licence on: the licence,
+// taints and liveness gates still apply to every request.
+func (i *Instance) CreatorPushEligible() bool {
+	return i.creatorPushEligible
 }
 
 // ProvenanceText describes a row that OperatorCreated refuses, for a message
