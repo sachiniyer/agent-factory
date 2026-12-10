@@ -145,10 +145,14 @@ normcfg() {
   if [ ! -w "$cfgdir" ]; then
     echo "workspace_seed: cannot normalize $cfg — its directory is not writable; declining"; return 1
   fi
-  # mktemp, not a fixed name: a planted .af-normalized symlink inside the
-  # untrusted snapshot would otherwise redirect the truncation at a host
-  # file — mktemp allocates a name the snapshot cannot have planted.
-  newcfg=$(mktemp "$cfgdir/.af-normalized.XXXXXX") || return 1
+  # The replacement is written inside a fresh private (0700) mktemp -d
+  # directory — created inside the config's own directory so the mv is a
+  # same-filesystem atomic rename. Neither the dir nor the file inside it
+  # has a name the snapshot could have pre-planted: a predictable
+  # .af-normalized would have let a planted symlink redirect the
+  # truncation at a host file.
+  newdir=$(mktemp -d "$cfgdir/.af-scrub.XXXXXX") || return 1
+  newcfg="$newdir/config"
   git config --file "$cfg" --list --show-origin 2>/dev/null | \
   while IFS="$(printf '\t')" read -r src kv; do
     [ "$src" = "file:$cfg" ] || continue
@@ -161,7 +165,14 @@ branch.*.remote|branch.*.merge|submodule.*.url|submodule.*.active)
         gitc config --file "$newcfg" --add "${kv%%=*}" "$v" ;;
     esac
   done
-  mv -f "$newcfg" "$cfg"
+  # No allowlisted keys at all still means a (empty) normalized config —
+  # gitc --add only creates the file when something survived.
+  [ -f "$newcfg" ] || : > "$newcfg"
+  if mv -f "$newcfg" "$cfg"; then
+    rmdir "$newdir"
+  else
+    rm -f "$newcfg"; rmdir "$newdir"; return 1
+  fi
 }
 {
   printf '%s\n' "$cdir/config" "$cdir/config.worktree"

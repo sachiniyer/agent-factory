@@ -924,13 +924,14 @@ func newSeedPipeline(t *testing.T, spec ProvisionSpec, verdict string) (*hookPro
 				// reports. Checked BEFORE pwd -P: the check script itself
 				// runs `pwd -P` to prove the seed is at its repo root.
 				return []byte(verdict), nil
+			case strings.Contains(script, "gitc fetch"):
+				// The seed ADOPT — checked BEFORE mktemp -d AND pwd -P:
+				// the adopt's scrub allocates a mktemp -d dir and its
+				// canonicalization probe uses `pwd -P` too, so neither
+				// generic answer may claim it.
+				return nil, nil
 			case strings.Contains(script, "mktemp -d"):
 				return []byte("/remote/session\n"), nil
-			case strings.Contains(script, "gitc fetch"):
-				// The seed ADOPT — checked BEFORE pwd -P: the adopt's
-				// canonicalization probe uses `pwd -P` too, so the
-				// session-dir answer must not claim it.
-				return nil, nil
 			case strings.Contains(script, "pwd -P"):
 				return []byte("/remote/session\n"), nil
 			case strings.Contains(script, "credential.") && strings.Contains(script, "config --local"):

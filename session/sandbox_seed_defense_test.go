@@ -32,7 +32,7 @@ func TestAdoptScriptScrubsEveryExecSurface(t *testing.T) {
 		"core.repositoryformatversion|core.filemode|core.bare|core.worktree",
 		"extensions.*", "remote.origin.url|remote.origin.fetch",
 		"branch.*.remote|branch.*.merge", "submodule.*.url|submodule.*.active",
-		".af-normalized", "mv -f",
+		".af-scrub", "mv -f",
 		"checkgitlinks", "\"$cdir/modules\"", "config.worktree",
 		"--replace-all remote.origin.url",
 		"--replace-all core.hooksPath /dev/null", "ls-files --others -z",
@@ -212,7 +212,8 @@ func TestAdoptWorkspaceSeedScrubsHostileConfig(t *testing.T) {
 
 	// A predictable temp name inside the untrusted snapshot is an attack
 	// surface: a planted .af-normalized symlink once redirected the rewrite's
-	// truncation at a host file. mktemp allocates the name instead.
+	// truncation at a host file. The rewrite now allocates a private
+	// mktemp -d directory — the plant below must simply never be touched.
 	precious := filepath.Join(markers, "precious")
 	require.NoError(t, os.WriteFile(precious, []byte("keep me\n"), 0o644))
 	require.NoError(t, os.Symlink(precious, filepath.Join(seedGitDir, ".af-normalized")))
