@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/sachiniyer/agent-factory/session/git"
 )
 
 // Adopting a pre-seeded workspace (#5571 W11): when provision_cmd's record
@@ -25,44 +27,65 @@ import (
 //	NOTREPO      — not a git working tree (includes a bare repo and a .git leaf)
 //	NOTROOT <r>  — inside a work tree but not at its root <r>
 //	NOWRITE      — the ssh user cannot write the checkout or its git metadata
+//	LEASED <b>   — a live session on branch <b> already adopted this seed
 //	NOORIGIN     — a work tree with no origin remote
 //	DIRTY        — tracked or staged changes; untracked files do not count
-//	OK <url>     — a clean, writable work tree whose origin is <url>
+//	OK <u> [<u>] — a clean, writable work tree; the last fields are the seed's
+//	              origin URL and this session's clone URL, each resolved to its
+//	              canonical path on the host when it names a directory (a
+//	              symlinked /var must compare equal to its /private/var target)
 //
 // A verdict other than OK refuses the provision: a seed is the provisioner's
 // promise of a pristine snapshot checkout, so anything unexpected — a dirty
-// tree, a different origin, a path the user cannot write — means something is
-// wrong on the host, and refusing beats adopting it. Git's own diagnostics go
-// to stderr, which the caller folds into the error rather than discarding.
+// tree, a different origin, a path the user cannot write, a live sibling
+// session — means something is wrong on the host, and refusing beats adopting
+// it. Git's own diagnostics go to stderr, which the caller folds into the
+// error rather than discarding.
 //
-// The adopt script then points the seed's origin at the session's clone URL
-// — verification only proved the two name the same repository, and the seed
-// may carry a different transport spelling (ssh where the session is https);
-// fetching and pushing through cloneURL is what a fresh clone's origin would
-// do, so the persisted credential helper and any configured tokens apply —
-// fetches it in place — with an explicit refspec for the archived branch on a
+// The adopt script then claims the seed's single-session lease, scrubs the
+// repo-local config the snapshot carried (the checkout is not trusted — see
+// the script comments), repoints origin at the session's clone URL, fetches
+// it in place — with an explicit refspec for the archived branch on a
 // restore, so a --single-branch seed whose fetch config names only its
 // snapshot branch still materializes it — checks out the session's branch —
 // created from the default-branch head on a fresh create, resumed at its
-// archived commit on a restore — and updates submodules when the checkout has
-// them. Untracked build outputs (node_modules, dist, …) are never touched:
-// they are what makes the seed worth adopting.
+// archived commit on a restore — records the untracked set for archive --push,
+// and updates submodules when the checkout has them. Untracked build outputs
+// (node_modules, dist, …) are never touched: they are what makes the seed
+// worth adopting.
 
 // workspaceSeedCheckScript reports the one-line verdict described above.
-func workspaceSeedCheckScript(seed string) string {
+// Every git call runs with hooksPath and fsmonitor pinned off: the seed's
+// config is not trusted, and `status` or a submodule probe must never exec
+// what it names.
+func workspaceSeedCheckScript(seed, cloneURL string) string {
 	return fmt.Sprintf(
 		`d=%s
 if [ ! -e "$d" ]; then echo MISSING; exit 0; fi
 if [ ! -d "$d" ]; then echo NOTDIR; exit 0; fi
-if ! git -C "$d" rev-parse --is-inside-work-tree >/dev/null 2>&1; then echo NOTREPO; exit 0; fi
-root=$(git -C "$d" rev-parse --show-toplevel 2>/dev/null)
+gitc() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C "$d" "$@"; }
+if ! gitc rev-parse --is-inside-work-tree >/dev/null 2>&1; then echo NOTREPO; exit 0; fi
+root=$(gitc rev-parse --show-toplevel 2>/dev/null)
 if [ -z "$root" ] || [ "$root" != "$(cd "$d" && pwd -P)" ]; then echo "NOTROOT $root"; exit 0; fi
-gd=$(git -C "$d" rev-parse --absolute-git-dir 2>/dev/null)
+gd=$(gitc rev-parse --absolute-git-dir 2>/dev/null)
 if [ ! -w "$d" ] || [ -z "$gd" ] || [ ! -w "$gd" ]; then echo NOWRITE; exit 0; fi
-if ! git -C "$d" remote get-url origin >/dev/null 2>&1; then echo NOORIGIN; exit 0; fi
-if [ -n "$(git -C "$d" status --porcelain -uno)" ]; then echo DIRTY; exit 0; fi
-echo "OK $(git -C "$d" remote get-url origin)"`,
-		shellQuote(seed))
+if [ -f "$gd/%s" ]; then echo "LEASED $(cat "$gd/%s" 2>/dev/null)"; exit 0; fi
+if ! gitc remote get-url origin >/dev/null 2>&1; then echo NOORIGIN; exit 0; fi
+if [ -n "$(gitc status --porcelain -uno)" ]; then echo DIRTY; exit 0; fi
+# A URL that names a directory resolves to its canonical path right here on
+# the host, so a path crossing a symlink (/var to /private/var, a linked
+# checkout dir) compares equal to the same directory spelled differently.
+canonurl() {
+  (
+    cd "$d" || exit 0
+    case "$1" in
+      file://*) p=${1#file://}; if [ -d "$p" ]; then cd "$p" && printf 'file://%%s\n' "$(pwd -P)"; else printf '%%s\n' "$1"; fi ;;
+      *) if [ -d "$1" ]; then cd "$1" && pwd -P; else printf '%%s\n' "$1"; fi ;;
+    esac
+  )
+}
+printf 'OK\t%%s\t%%s\n' "$(canonurl "$(gitc remote get-url origin)")" "$(canonurl %s)"`,
+		shellQuote(seed), git.SeedLeaseFileName, git.SeedLeaseFileName, shellQuote(cloneURL))
 }
 
 // workspaceSeedCheckVerdict turns a check run's stdout into a refusal, or nil
@@ -74,13 +97,29 @@ func (w *sandboxWorkspace) workspaceSeedCheckVerdict(seed, out string) error {
 			verdict = strings.TrimSpace(line)
 		}
 	}
-	if strings.HasPrefix(verdict, "OK ") {
-		origin := strings.TrimSpace(strings.TrimPrefix(verdict, "OK "))
-		if !sameGitRemoteURL(origin, w.spec.CloneURL) {
+	if verdict == "OK" || strings.HasPrefix(verdict, "OK ") || strings.HasPrefix(verdict, "OK\t") {
+		// The last two tab-separated fields are the canonicalized URLs the
+		// script resolved on the host; an older/one-field answer compares
+		// against the spec's clone URL as-is.
+		parts := strings.Split(strings.TrimSpace(verdict[len("OK"):]), "\t")
+		origin := strings.TrimSpace(parts[0])
+		want := w.spec.CloneURL
+		if len(parts) > 1 && strings.TrimSpace(parts[1]) != "" {
+			want = strings.TrimSpace(parts[1])
+		}
+		if !sameGitRemoteURL(origin, want) {
 			return fmt.Errorf("workspace_seed %q is a checkout of %q, not this session's origin %q; refusing to adopt it",
-				seed, origin, w.spec.CloneURL)
+				seed, origin, want)
 		}
 		return nil
+	}
+	if strings.HasPrefix(verdict, "LEASED") {
+		if holder := strings.TrimSpace(strings.TrimPrefix(verdict, "LEASED")); holder != "" {
+			return fmt.Errorf("workspace_seed %q is already adopted by the live session on branch %q — a seed serves one concurrent session; refusing to re-branch its workspace",
+				seed, holder)
+		}
+		return fmt.Errorf("workspace_seed %q is already adopted by a live session — a seed serves one concurrent session; refusing to re-branch its workspace",
+			seed)
 	}
 	if strings.HasPrefix(verdict, "NOTROOT") {
 		if root := strings.TrimSpace(strings.TrimPrefix(verdict, "NOTROOT")); root != "" {
@@ -107,38 +146,99 @@ func (w *sandboxWorkspace) workspaceSeedCheckVerdict(seed, out string) error {
 	return fmt.Errorf("the provisioned host's answer about workspace_seed %q was not understood: %q", seed, out)
 }
 
-// workspaceSeedAdoptScript repoints the seed's origin at the session's clone
-// URL — same repository, but the transport and credentials af was configured
-// for, not whatever spelling the snapshot happened to record — then fetches
-// it and checks out the session's branch. On a restore the branch is the one
-// archive pushed: a seed
-// that already holds it locally keeps it when it matches origin's tip and
-// fast-forwards to origin's tip when it is strictly behind — but a local tip
-// containing work origin does not is refused, because deleting a commit the
-// snapshot claims is the session's would lose work af cannot see. On a fresh
-// create the branch is created at the default-branch head, and a leftover
-// local branch of that name makes checkout fail loudly rather than attach to
-// state from a different session.
-func workspaceSeedAdoptScript(seed, branch, restoreBranch, cloneURL string) string {
+// workspaceSeedAdoptScript claims the seed's lease, scrubs the untrusted
+// repo-local config, points origin at the session's clone URL — same
+// repository, but the transport and credentials af was configured for — then
+// fetches it and checks out the session's branch. On a restore the branch is
+// the one archive pushed: a seed that already holds it locally keeps it when
+// it matches origin's tip and fast-forwards to origin's tip when it is
+// strictly behind — but a local tip containing work origin does not is
+// refused, because deleting a commit the snapshot claims is the session's
+// would lose work af cannot see. On a fresh create the branch is created at
+// the default-branch head, and a leftover local branch of that name makes
+// checkout fail loudly rather than attach to state from a different session.
+func workspaceSeedAdoptScript(seed, branch, restoreBranch, cloneURL, persistCmd string) string {
 	d := shellQuote(seed)
 	b := shellQuote(branch)
 	u := shellQuote(cloneURL)
-	if restoreBranch != "" {
-		return fmt.Sprintf(`set -e
+	// The preamble both arms share: claim the lease, then neutralize the
+	// snapshot's config before the first fetch or checkout touches it.
+	preamble := fmt.Sprintf(`set -e
 cd %s
-# The seed's origin names the same repository but may carry a different
-# transport than the session's configured URL (ssh where the session is
-# https, with no ssh key to fetch it). Point it at that URL — exactly what
-# a fresh clone's origin would hold — before fetching, and drop any pushurl
-# the snapshot carried: set-url touches only the fetch URL, while pushes are
-# this session's business.
-git remote set-url origin %s
-git config --unset-all remote.origin.pushurl 2>/dev/null || true
-# Fetch ONLY the archived branch, by explicit refspec — the same shape
-# fetchRestoreBranch uses for fresh clones. The snapshot's own fetch config
-# may name a branch origin has renamed away, and a configured-refspec fetch
-# first would die on the dead ref before this branch could be fetched.
-if ! git fetch --no-recurse-submodules origin "+refs/heads/%s:refs/remotes/origin/%s" 2>/dev/null; then
+# Every git command af runs in the seed goes through gitc: the checkout is
+# the provisioner's and its config is NOT trusted, so hooksPath and fsmonitor
+# are pinned off for the whole adopt — no repo-configured exec fires here or
+# in the submodule children (-c propagates through GIT_CONFIG_PARAMETERS).
+gitc() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+gd=$(gitc rev-parse --absolute-git-dir)
+# The lease is claimed BEFORE anything else is touched: two sessions handed
+# the same seed would each re-branch the other's live workspace without it.
+# noclobber makes the create atomic — a second claim fails outright, so the
+# check-to-adopt window cannot admit two adopters. The holder is this
+# session's branch; teardown (and the daemon-side reap on a failed
+# provision) releases it only when the file names that branch.
+( set -C; printf '%%s\n' %s > "$gd/%s" ) 2>/dev/null || {
+  echo "the seed is already leased to a live session; refusing to re-branch its workspace" >&2
+  exit 1
+}
+# Scrub the config keys a hostile checkout could plant against the fetches,
+# checkouts and pushes af is about to run — a fresh checkout's config holds
+# none of them, so adoption must not keep them either: URL rewrites
+# (insteadOf/pushInsteadOf reach the transport even when remote.origin.url
+# compared equal), remote helper-command overrides, exec hooks, and every
+# credential helper — af's own is re-added right below, after the scrub, so
+# it is the only helper standing. Includes are cut FIRST: an include.path or
+# includeIf.path file can supply every other key all over again.
+gitc config --local --get-regexp '^include' 2>/dev/null | while read -r k _; do
+  gitc config --local --unset-all "$k" 2>/dev/null || true
+done
+gitc config --local --get-regexp '^url\.' 2>/dev/null | while read -r k _; do
+  gitc config --local --unset-all "$k" 2>/dev/null || true
+done
+gitc config --local --get-regexp '^credential\..*helper$' 2>/dev/null | while read -r k _; do
+  gitc config --local --unset-all "$k" 2>/dev/null || true
+done
+for k in core.sshCommand core.askpass core.hooksPath core.fsmonitor core.worktree \
+    remote.origin.pushurl remote.origin.push remote.origin.proxy \
+    remote.origin.uploadpack remote.origin.receivepack remote.origin.mirror; do
+  gitc config --local --unset-all "$k" 2>/dev/null || true
+done
+# Exactly one origin URL — the session's configured one, what a fresh
+# checkout's origin would hold: extra url values the snapshot carried would
+# still receive a plain "git push origin", and an ssh spelling the session's
+# https credentials cannot answer would break every fetch.
+gitc config --local --replace-all remote.origin.url %s
+`, d, b, git.SeedLeaseFileName, u)
+	if persistCmd != "" {
+		// Same credential-helper persistence the clone writes (#5571 W2.6),
+		// re-added AFTER the scrub so it is the only helper in the file: the
+		// fetches below and any later pushes authenticate against the
+		// environment's GitHub credentials. Only the GitHub URL form gets it.
+		preamble += persistCmd + "\n"
+	}
+	// The shared tail both arms end with: record the untracked baseline for
+	// archive --push, then update submodules as a warning, never a refusal.
+	epilogue := fmt.Sprintf(`
+# Record what the image carried untracked — the baked build outputs —
+# so archive --push can keep them out of the snapshot commit instead of
+# publishing them (and any baked secrets) to origin.
+gitc ls-files --others --exclude-standard -z > "$gd/%s"
+# A checked-out gitlink commit may name a URL the snapshot's submodule
+# config predates — sync before updating, or update asks the old remote for
+# a ref only the new one has. Both are best effort on purpose, matching the
+# fresh-checkout path that never inits submodules at all: an unreachable
+# submodule remote must not refuse an adoption a cold checkout would have
+# survived.
+if [ -f .gitmodules ]; then
+  gitc submodule sync --recursive || echo "warning: submodule sync failed; the snapshot's submodule state is kept" >&2
+  gitc submodule update --init --recursive || echo "warning: submodule update failed; the snapshot's submodule state is kept" >&2
+fi`, git.SeedUntrackedBaselineName)
+	if restoreBranch != "" {
+		return preamble + fmt.Sprintf(`# Fetch ONLY the archived branch, by explicit refspec — the same shape
+# fetchRestoreBranch uses for fresh checkouts. The snapshot's own fetch
+# config may name a branch origin has renamed away, and a configured-refspec
+# fetch first would die on the dead ref before this branch could be fetched.
+if ! gitc fetch --no-recurse-submodules origin "+refs/heads/%s:refs/remotes/origin/%s" 2>/dev/null; then
   echo "the archived branch %s is not on origin; cannot restore into the seed" >&2
   exit 1
 fi
@@ -147,29 +247,24 @@ fi
 # reason to refuse. Never recurse into submodules: the snapshot's cached
 # submodule URLs may not carry the new gitlinks, so recursion aborts under
 # set-e before sync can correct it — update below fetches them after.
-git fetch --no-recurse-submodules origin 2>/dev/null || true
+gitc fetch --no-recurse-submodules origin 2>/dev/null || true
 # Fully qualified refs in every comparison: a snapshot could carry a tag
 # with the session branch's name, and unqualified revs would resolve to the
 # tag — passing or failing the ancestry check on the wrong commit.
-if git rev-parse -q --verify "refs/heads/%s" >/dev/null 2>&1; then
-  if [ "$(git rev-parse "refs/heads/%s")" = "$(git rev-parse "refs/remotes/origin/%s")" ]; then
-    git checkout -q %s
-  elif git merge-base --is-ancestor "refs/heads/%s" "refs/remotes/origin/%s"; then
-    git checkout -q -B %s "refs/remotes/origin/%s"
+if gitc rev-parse -q --verify "refs/heads/%s" >/dev/null 2>&1; then
+  if [ "$(gitc rev-parse "refs/heads/%s")" = "$(gitc rev-parse "refs/remotes/origin/%s")" ]; then
+    gitc checkout -q %s
+  elif gitc merge-base --is-ancestor "refs/heads/%s" "refs/remotes/origin/%s"; then
+    gitc checkout -q -B %s "refs/remotes/origin/%s"
   else
     echo "the seed's branch %s has commits origin/%s does not contain; refusing to overwrite them" >&2
     exit 1
   fi
 else
-  git checkout -q -b %s "refs/remotes/origin/%s"
-fi
-# A checked-out gitlink commit may name a URL the snapshot's submodule
-# config predates — sync before updating, or update asks the old remote
-# for a ref only the new one has.
-if [ -f .gitmodules ]; then git submodule sync --recursive; git submodule update --init --recursive; fi`,
+  gitc checkout -q -b %s "refs/remotes/origin/%s"
+fi`,
 			// Bare command arguments take the shell-quoted name; operands
 			// already inside double quotes take it plain.
-			d, u,
 			branch, branch,
 			branch,
 			branch,
@@ -178,35 +273,41 @@ if [ -f .gitmodules ]; then git submodule sync --recursive; git submodule update
 			branch, branch,
 			b, branch,
 			branch, branch,
-			b, branch)
+			b, branch) + epilogue
 	}
-	return fmt.Sprintf(`set -e
-cd %s
-# The seed's origin names the same repository but may carry a different
-# transport than the session's configured URL — repoint it at that URL
-# before fetching, matching a fresh clone's origin — and drop any pushurl
-# the snapshot carried, which set-url leaves untouched.
-git remote set-url origin %s
-git config --unset-all remote.origin.pushurl 2>/dev/null || true
-# Resolve the session branch's base from the remote's CURRENTLY advertised
+	return preamble + fmt.Sprintf(`# Resolve the session branch's base from the remote's CURRENTLY advertised
 # HEAD, fetched by explicit refspec — before anything touches the snapshot's
 # own fetch config, which a --single-branch seed narrows to a branch origin
 # may have renamed away since; a configured-refspec fetch first would die
 # on the dead ref. The fetch that produces the base is REQUIRED — if no
 # fetch can reach origin, the tracking refs are unverifiably stale and must
-# not quietly authorize the session (a cold clone would fail loudly here).
-defref=$(git ls-remote --symref origin HEAD 2>/dev/null | sed -n 's/^ref: refs\/heads\/\([^[:space:]]*\).*/\1/p' | head -n1)
+# not quietly authorize the session (a cold checkout would fail loudly here).
+defref=$(gitc ls-remote --symref origin HEAD 2>/dev/null | sed -n 's/^ref: refs\/heads\/\([^[:space:]]*\).*/\1/p' | head -n1)
 if [ -n "$defref" ]; then
-  if ! git fetch --no-recurse-submodules origin "+refs/heads/$defref:refs/remotes/origin/$defref" 2>/dev/null; then
+  # The advertised name is remote-controlled text interpolated into ref
+  # arguments below — it must be a plain portable branch name AND a legal
+  # ref. The charset test alone lets ".." through, and check-ref-format
+  # alone lets shell metachars through ($ is a legal ref char), so it takes
+  # both before the name reaches a double-quoted refspec.
+  case "$defref" in
+    ''|*[!A-Za-z0-9._/-]*)
+      echo "origin advertised a default-branch name af will not use: $defref" >&2
+      exit 1 ;;
+  esac
+  if ! gitc check-ref-format "refs/heads/$defref"; then
+    echo "origin advertised a default-branch name that is not a valid ref: $defref" >&2
+    exit 1
+  fi
+  if ! gitc fetch --no-recurse-submodules origin "+refs/heads/$defref:refs/remotes/origin/$defref" 2>/dev/null; then
     echo "cannot fetch origin's advertised default $defref into the seed" >&2
     exit 1
   fi
-  # the origin/HEAD a fresh clone writes — fetch alone never updates it
-  git symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/$defref" 2>/dev/null || true
+  # the origin/HEAD a fresh checkout writes — fetch alone never updates it
+  gitc symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/$defref" 2>/dev/null || true
   # the rest of origin under the snapshot's own refspec — best effort:
   # a renamed-away branch is the seed's quirk, not a reason to refuse
-  git fetch --no-recurse-submodules origin 2>/dev/null || true
-elif ! git fetch --no-recurse-submodules origin 2>/dev/null; then
+  gitc fetch --no-recurse-submodules origin 2>/dev/null || true
+elif ! gitc fetch --no-recurse-submodules origin 2>/dev/null; then
   # no HEAD advertisement to fetch explicitly — the configured fetch IS
   # the required one
   echo "cannot reach origin; refusing to adopt the seed" >&2
@@ -218,25 +319,28 @@ fi
 # Qualified refs only: an unqualified origin/HEAD would resolve a
 # seed-local tag or branch of that name ahead of the remote-tracking ref
 # the fetch just refreshed, silently branching the session off wrong work.
-base=$(git rev-parse -q --verify refs/remotes/origin/HEAD 2>/dev/null || \
-  git rev-parse -q --verify refs/remotes/origin/main 2>/dev/null || \
-  git rev-parse -q --verify refs/remotes/origin/master 2>/dev/null || true)
+base=$(gitc rev-parse -q --verify refs/remotes/origin/HEAD 2>/dev/null || \
+  gitc rev-parse -q --verify refs/remotes/origin/main 2>/dev/null || \
+  gitc rev-parse -q --verify refs/remotes/origin/master 2>/dev/null || true)
 if [ -z "$base" ]; then
   echo "the seed's origin has no default branch to create %s from" >&2
   exit 1
 fi
-git checkout -q -b %s "$base"
-if [ -f .gitmodules ]; then git submodule sync --recursive; git submodule update --init --recursive; fi`,
-		d, u, branch, b)
+gitc checkout -q -b %s "$base"`,
+		branch, b) + epilogue
 }
 
 // adoptWorkspaceSeed verifies the record's pre-seeded checkout on the
-// provisioned host and, when it passes, fetches origin and checks out the
-// session's branch in it. On success the workspace's path is the seed's, so
-// the agent-server and every later step run against the adopted checkout.
-// Any refusal — missing, relative, unwritable, not a work tree, a different
-// origin, uncommitted changes — aborts the provision; nothing in the seed is
-// modified before the checks pass, so a refused seed is left exactly as found.
+// provisioned host and, when it passes, claims the seed's lease, fetches
+// origin, and checks out the session's branch in it. On success the
+// workspace's path is the seed's, so the agent-server and every later step
+// run against the adopted checkout. Any refusal — missing, relative,
+// unwritable, not a work tree, a different origin, uncommitted changes, a
+// live sibling session's lease — aborts the provision; the check-stage
+// verdicts run before anything in the seed is modified, so a seed refused
+// there is left exactly as found. An ADOPT-stage failure is different: the
+// lease, the rewritten origin, and the config scrub have already landed —
+// see docs/remote-hooks.md for the mutation contract.
 func (w *sandboxWorkspace) adoptWorkspaceSeed(cloneTimeout, shortTimeout time.Duration) error {
 	seed := w.spec.WorkspaceSeed
 	// Absolute and exactly what it claims to be: starts with "/", holds no
@@ -249,23 +353,13 @@ func (w *sandboxWorkspace) adoptWorkspaceSeed(cloneTimeout, shortTimeout time.Du
 		strings.Contains(seed, "\\") || filepath.Clean(seed) != seed {
 		return fmt.Errorf("workspace_seed %q is not a clean absolute path on the provisioned host", seed)
 	}
-	out, err := w.shell.Run(shortTimeout, workspaceSeedCheckScript(seed), nil, false)
+	out, err := w.shell.Run(shortTimeout, workspaceSeedCheckScript(seed, w.spec.CloneURL), nil, false)
 	if err != nil {
 		return fmt.Errorf("checking workspace_seed %q on the remote failed: %s: %w",
 			seed, strings.TrimSpace(string(out)), err)
 	}
 	if err := w.workspaceSeedCheckVerdict(seed, string(out)); err != nil {
 		return err
-	}
-	// Same credential-helper persistence the clone writes after it finishes
-	// (#5571 W2.6): the fetch below and any later pushes authenticate against
-	// the environment's GitHub credentials. Only for the GitHub form; other
-	// origins keep the credentials the seed's own remote implies.
-	if cmd := gitPersistCredentialCommand(w.spec.CloneURL, seed); cmd != "" {
-		if out, err := w.shell.Run(shortTimeout, cmd, nil, true); err != nil {
-			return fmt.Errorf("persisting the environment credential for workspace_seed %q on the remote failed: %s: %w",
-				seed, strings.TrimSpace(string(out)), err)
-		}
 	}
 	// On a restore the checkout is the archived ref the checkpoint recorded
 	// (equal to spec.Branch on every path that reaches here); on a create it is
@@ -275,7 +369,8 @@ func (w *sandboxWorkspace) adoptWorkspaceSeed(cloneTimeout, shortTimeout time.Du
 		checkout = w.spec.RestoreBranch
 	}
 	out, err = w.shell.Run(cloneTimeout,
-		workspaceSeedAdoptScript(seed, checkout, w.spec.RestoreBranch, w.spec.CloneURL), nil, true)
+		workspaceSeedAdoptScript(seed, checkout, w.spec.RestoreBranch, w.spec.CloneURL,
+			gitPersistCredentialCommand(w.spec.CloneURL, seed)), nil, true)
 	if err != nil {
 		return fmt.Errorf("adopting workspace_seed %q on the remote failed: %s: %w",
 			seed, strings.TrimSpace(string(out)), err)
@@ -335,12 +430,21 @@ func normalizeGitRemoteURL(raw string) string {
 
 // fileRemoteIdentity is the normalized identity of a filesystem remote path:
 // trailing slashes fold, but ".git" stays — on a filesystem it is part of
-// which repository the path names, not a cosmetic suffix.
+// which repository the path names, not a cosmetic suffix. A path that
+// resolves through symlinks takes its target's identity — /var and
+// /private/var spell the same directory, and a clone URL written through a
+// linked component names the same repository the seed recorded. Best effort:
+// a path that cannot be resolved keeps its raw identity, so a missing path
+// never matches a sibling it merely spells similarly.
 func fileRemoteIdentity(path string) string {
-	if p := strings.TrimRight(path, "/"); p != "" {
-		return "file:" + p
+	p := strings.TrimRight(path, "/")
+	if p == "" {
+		return ""
 	}
-	return ""
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		p = resolved
+	}
+	return "file:" + p
 }
 
 // trimRemoteSuffixes drops the spellings that do not change which repository

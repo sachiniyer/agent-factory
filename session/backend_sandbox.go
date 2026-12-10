@@ -17,6 +17,7 @@ import (
 	"github.com/sachiniyer/agent-factory/internal/execgroup"
 	"github.com/sachiniyer/agent-factory/internal/runtimetoken"
 	"github.com/sachiniyer/agent-factory/log"
+	"github.com/sachiniyer/agent-factory/session/git"
 )
 
 // The sandbox runtime (#2476 PR2) — the same provision-and-expose model as the
@@ -339,8 +340,12 @@ func (p *sandboxProvisioner) provision() (ProvisionResult, error) {
 	}
 	// After the clone (or the adoption) and before anything can run in the
 	// workspace: the repo-local credential helper and the gh shim for push
-	// credentials (W7.8). Never fails the provision; see the function.
-	w.reconcilePushCredentials(sshShortStepTimeout, p.spec.Adopt != nil)
+	// credentials (W7.8). Never fails the provision; see the function. A
+	// seeded workspace counts as adopted too — it is a checkout af did not
+	// create, so a prior session's af credential wiring in it must be
+	// reconciled (unwired when unlicensed), not left pointing at a session
+	// dir that no longer exists.
+	w.reconcilePushCredentials(sshShortStepTimeout, p.spec.Adopt != nil || p.spec.WorkspaceSeed != "")
 	// The binary stage is platform-aware (#5571 W2.2): probe the host's uname,
 	// pick the af build it can actually run (sandbox.binary override / the
 	// daemon's own binary / a sha256-verified release artifact), install it
@@ -853,9 +858,29 @@ func (p *sandboxProvisioner) reapScript(nonce string) (script, expect string) {
 		linkRm = "; l=" + shellQuote(p.panePathDir) + "; if [ -L \"$l\" ] && [ \"$(readlink \"$l\")\" = " + shellQuote(p.sessionDir) + " ]; then rm -f -- \"$l\"; fi" +
 			"; rmdir -- " + shellQuote(path.Dir(p.panePathDir)) + " 2>/dev/null"
 	}
+	// A seeded workspace's adoption lease (session/sandbox_seed.go) survives
+	// the session dir — it lives in the SEED's git dir — so a provision that
+	// failed after the lease was claimed, or an agent-server that died before
+	// its own cleanup ran, would leave the snapshot refusing every later
+	// session. Release it here too, guarded by content: the file is removed
+	// only when it names THIS session's branch, so a lease somebody else
+	// holds is never deleted under them. Best effort — the rm of the session
+	// dir remains the group's answer.
+	seedRelease := ""
+	if p.spec.WorkspaceSeed != "" {
+		leaseBranch := p.spec.Branch
+		if p.spec.RestoreBranch != "" {
+			leaseBranch = p.spec.RestoreBranch
+		}
+		lease := "\"$sgd\"/" + git.SeedLeaseFileName
+		seedRelease = "; sgd=$(git -C " + shellQuote(p.spec.WorkspaceSeed) + " rev-parse --absolute-git-dir 2>/dev/null)" +
+			" && [ -f " + lease + " ]" +
+			" && [ \"$(cat " + lease + " 2>/dev/null)\" = " + shellQuote(leaseBranch) + " ]" +
+			" && rm -f " + lease + " || true"
+	}
 	// A subshell so `exit "$rc"` reports rm's status as this group's status
 	// without terminating anything that might follow it.
-	removeAndConfirm := "( " + rm + "; rc=$?" + linkRm + "; " + respond + `; exit "$rc" )`
+	removeAndConfirm := "( " + rm + "; rc=$?" + linkRm + seedRelease + "; " + respond + `; exit "$rc" )`
 	afPath := p.sessionDir + "/" + sshAfBinaryName
 	// A restart records the PID it launched on the HOST before af learns it, so a
 	// daemon that exited in between leaves a row naming the dead server while the

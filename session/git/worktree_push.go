@@ -2,6 +2,8 @@ package git
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -110,8 +112,31 @@ func (g *GitWorktree) SnapshotAndPushBranch() (string, error) {
 		if _, err := g.runGitCommand(g.worktreePath, "add", "-A"); err != nil {
 			return "", g.annotateGitWriteError(fmt.Errorf("failed to stage uncommitted work before archive push: %w", err), probeDir)
 		}
-		if _, err := g.runGitCommand(g.worktreePath, "commit", "--no-verify", "-m", archiveSnapshotMessage); err != nil {
-			return "", g.annotateGitWriteError(fmt.Errorf("failed to snapshot uncommitted work before archive push: %w", err), probeDir)
+		// A seeded workspace's `add -A` also swept up the IMAGE's untracked
+		// outputs — the snapshot's baked node_modules/dist (and anything else
+		// .gitignore never covered, possibly baked secrets). Those belong to
+		// the provisioner's image, not to this session's branch on origin:
+		// unstage the recorded at-adoption baseline before committing so it is
+		// never published (#5571 W11 review). A missing baseline — a seed
+		// adopted before the marker existed — keeps everything staged, which
+		// is the old behavior rather than a new refusal.
+		if g.seededWorkspace {
+			if baseline := g.seedUntrackedBaselinePath(); baseline != "" {
+				if _, err := g.runGitCommand(g.worktreePath, "reset", "-q", "--pathspec-from-file="+baseline, "--pathspec-file-nul"); err != nil {
+					return "", g.annotateGitWriteError(fmt.Errorf("failed to exclude the seed's pre-existing untracked files from the archive snapshot: %w", err), probeDir)
+				}
+			}
+		}
+		// If the only dirt was baseline content, nothing remains staged now —
+		// and a commit with no staged changes would fail as a no-op.
+		staged, err := g.runGitCommand(g.worktreePath, "diff", "--cached", "--name-only")
+		if err != nil {
+			return "", g.annotateGitWriteError(fmt.Errorf("failed to check staged work before archive push: %w", err), probeDir)
+		}
+		if strings.TrimSpace(staged) != "" {
+			if _, err := g.runGitCommand(g.worktreePath, "commit", "--no-verify", "-m", archiveSnapshotMessage); err != nil {
+				return "", g.annotateGitWriteError(fmt.Errorf("failed to snapshot uncommitted work before archive push: %w", err), probeDir)
+			}
 		}
 	}
 
@@ -174,6 +199,22 @@ func (g *GitWorktree) publishArchiveHead(branch, probeDir string) (string, error
 	}
 	log.WarningLog.Printf("archive of %q: HEAD cannot be combined with origin's branch without conflicts; the work was pushed to %q instead and the session will restore from it", branch, side)
 	return side, nil
+}
+
+// seedUntrackedBaselinePath returns the path of the untracked-at-adoption
+// baseline the adopt script recorded in the seed's git directory, or "" when
+// there is none (unreadable git dir, or a seed adopted before the marker
+// existed).
+func (g *GitWorktree) seedUntrackedBaselinePath() string {
+	gd, err := g.runGitCommand(g.worktreePath, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return ""
+	}
+	baseline := filepath.Join(strings.TrimSpace(gd), SeedUntrackedBaselineName)
+	if _, err := os.Stat(baseline); err != nil {
+		return ""
+	}
+	return baseline
 }
 
 func (g *GitWorktree) revParse(rev string) string {

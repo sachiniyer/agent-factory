@@ -245,6 +245,15 @@ printf '{"deleted":true}\n'`, filepath.Join(stateDir, "deletes.log")))
 		t.Fatalf("pushed archive archived_workspace = %+v, want pushed with a branch", w)
 	}
 	restoredBranch := pushed.ArchivedWorkspace.Branch
+	// The image's untracked outputs were never published: the adopt recorded
+	// them as the baseline and archive --push excluded them from the snapshot
+	// commit — e2e-work.txt (session-made, post-adoption) is the work carried.
+	if out := host.execOK(t, "git -C /repo.git ls-tree -r --name-only "+restoredBranch+" -- node_modules"); out != "" {
+		t.Fatalf("archive --push published the seed's untracked baseline: %s", out)
+	}
+	if out := host.execOK(t, "git -C /repo.git ls-tree --name-only "+restoredBranch+" -- e2e-work.txt"); out != "e2e-work.txt" {
+		t.Fatalf("archive --push lost the session's work: %q", out)
+	}
 
 	// --- restore: provision_cmd re-runs, the SAME seed lands on the pushed
 	// branch ----------------------------------------------------------------
@@ -275,9 +284,14 @@ printf '{"deleted":true}\n'`, filepath.Join(stateDir, "deletes.log")))
 	waitFor(t, "the host to be clean after kill", 30*time.Second, func() bool {
 		return agentServers() == 0 && sessionDirs() == ""
 	})
-	// The seed belongs to the provisioner, not af: kill must leave it whole.
+	// The seed belongs to the provisioner, not af: kill must leave it whole —
+	// AND release this session's lease, or the snapshot would refuse every
+	// later session.
 	if out := host.execOK(t, "test -d /seed && cat /seed/node_modules/dep/index.js"); out != "built-output" {
 		t.Fatalf("kill disturbed the provisioner's seed: %q", out)
+	}
+	if out := host.exec(t, "test -f /seed/.git/af-seed-lease && echo held"); out == "held" {
+		t.Fatal("kill left the adoption lease held — the seed would refuse a later session")
 	}
 	deletesRaw, err := os.ReadFile(filepath.Join(stateDir, "deletes.log"))
 	if err != nil {

@@ -710,8 +710,12 @@ func (g *GitWorktree) cleanup(allowUnregisteredRemoval bool) (state CleanupState
 	// remove` on the repo's own main checkout would fail anyway, and force-
 	// deleting the tree is exactly what the snapshot's owner does not want.
 	// The hook join above still ran, so a returning cleanup has no hook work
-	// left in flight.
+	// left in flight. The seeded leave DOES release the adoption lease the
+	// provision claimed, so the snapshot is free for a later session.
 	if g.externalWorktree || g.seededWorkspace {
+		if g.seededWorkspace {
+			g.releaseSeedLease()
+		}
 		return r.state(), nil
 	}
 	// Retained archive trees are owned only by archive_report. Consume them before

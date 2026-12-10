@@ -379,6 +379,21 @@ func (g *GitWorktree) IsSeededWorkspace() bool {
 	return g.seededWorkspace
 }
 
+// SeedLeaseFileName is the adoption lease a hook provision leaves in the
+// seed's git directory: the file names the session branch holding the
+// checkout, so a second concurrent adopt refuses rather than re-branching a
+// live session's workspace (#5571 W11 review). It is released by cleanup —
+// and by the daemon-side reap on a failed provision — only when its content
+// is that session's own branch.
+const SeedLeaseFileName = "af-seed-lease"
+
+// SeedUntrackedBaselineName is the NUL-separated list of paths that were
+// untracked in the seed at adoption — the image's baked outputs — recorded
+// by the adopt script so SnapshotAndPushBranch can keep them out of the
+// snapshot commit instead of publishing the image's files (and any baked
+// secrets) to origin.
+const SeedUntrackedBaselineName = "af-seed-untracked"
+
 // BranchCreatedByUs returns true if this session created the underlying
 // branch (rather than reusing a pre-existing one). Cleanup() uses this to
 // decide whether it is safe to delete the branch.
@@ -878,6 +893,22 @@ func NewGitWorktreeSeeded(worktreePath, sessionName, branchName string) (*GitWor
 	if strings.TrimSpace(top) != resolved {
 		cancel()
 		return nil, fmt.Errorf("the seeded workspace %s is inside the checkout rooted at %s, not the root itself", worktreePath, strings.TrimSpace(top))
+	}
+	// And it must be ON this session's branch — the one checkout fact af
+	// itself established in the seed (the daemon's adopt checked it out
+	// before launch, and the restart re-bind requires it). A seed that
+	// moved branches between provision and bind — a second adoption, or
+	// anything host-side — is refused rather than running setup hooks and
+	// the agent there, which archive --push would then publish onto this
+	// branch's name.
+	current, err := g.CheckedOutBranch()
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("failed to verify the seeded workspace's branch: %w", err)
+	}
+	if current != branchName {
+		cancel()
+		return nil, fmt.Errorf("the seeded workspace %s is on branch %q, not this session's %q", worktreePath, current, branchName)
 	}
 	return g, nil
 }

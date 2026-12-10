@@ -524,7 +524,7 @@ func TestAdoptWorkspaceSeedRefusesADifferentOrigin(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not this session's origin")
 	for _, script := range shell.scripts {
-		assert.NotContains(t, script, "git fetch",
+		assert.NotContains(t, script, "gitc fetch",
 			"a refused seed is never fetched into")
 	}
 	assert.Empty(t, w.seedPath)
@@ -795,6 +795,8 @@ func TestWorkspaceSeedCheckVerdictRefusals(t *testing.T) {
 		{"not the root", "NOTROOT /srv/seed\n", "checkout's root"},
 		{"not the root, no root", "NOTROOT\n", "checkout's root"},
 		{"unwritable", "NOWRITE\n", "is not writable"},
+		{"leased, named", "LEASED siyer/other-session\n", "already adopted by the live session on branch \"siyer/other-session\""},
+		{"leased, unnamed", "LEASED\n", "already adopted by a live session"},
 		{"no origin", "NOORIGIN\n", "has no origin remote"},
 		{"dirty", "DIRTY\n", "has uncommitted changes"},
 		{"garbled", "all your base\n", "was not understood"},
@@ -896,7 +898,7 @@ func newSeedPipeline(t *testing.T, spec ProvisionSpec, verdict string) (*hookPro
 				return []byte("/remote/session\n"), nil
 			case strings.Contains(script, "credential.") && strings.Contains(script, "config --local"):
 				return nil, nil
-			case strings.Contains(script, "git fetch"):
+			case strings.Contains(script, "gitc fetch"):
 				return nil, nil // the seed ADOPT
 			case strings.Contains(script, "clone "):
 				return nil, nil // a clone — recorded, asserted absent/present by the test
@@ -997,7 +999,7 @@ func TestHookProvisionAdoptsTheSeedAndNeverClones(t *testing.T) {
 	var checked, adopted, cloned bool
 	for _, script := range pipe.scripts {
 		checked = checked || strings.Contains(script, "--is-inside-work-tree")
-		adopted = adopted || strings.Contains(script, "git fetch")
+		adopted = adopted || strings.Contains(script, "gitc fetch")
 		cloned = cloned || scriptRunsAClone(script)
 	}
 	assert.True(t, checked, "the seed must be verified on the host before adoption")
@@ -1024,6 +1026,7 @@ func TestHookProvisionRefusesUnadoptableSeeds(t *testing.T) {
 		{"dirty seed", "DIRTY\n", "/workspace/detail", "has uncommitted changes"},
 		{"not a work tree", "NOTREPO\n", "/workspace/detail", "is not a git working tree"},
 		{"unwritable", "NOWRITE\n", "/workspace/detail", "is not writable"},
+		{"leased seed", "LEASED siyer/other\n", "/workspace/detail", "already adopted by the live session"},
 		{"no origin", "NOORIGIN\n", "/workspace/detail", "has no origin remote"},
 		{"origin mismatch", "OK git@gitlab.com:acme/widgets.git\n", "/workspace/detail", "not this session's origin"},
 	} {
@@ -1036,7 +1039,7 @@ func TestHookProvisionRefusesUnadoptableSeeds(t *testing.T) {
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.errContains)
 			for _, script := range pipe.scripts {
-				assert.NotContains(t, script, "git fetch",
+				assert.NotContains(t, script, "gitc fetch",
 					"a refused seed is never fetched into")
 				assert.False(t, scriptRunsAClone(script),
 					"a refused seed fails the provision — it is not silently replaced by a clone")
@@ -1058,7 +1061,7 @@ func TestHookProvisionRestoreChecksOutTheArchivedBranchInTheSeed(t *testing.T) {
 
 	adopt := ""
 	for _, script := range pipe.scripts {
-		if strings.Contains(script, "git fetch") {
+		if strings.Contains(script, "gitc fetch") {
 			adopt = script
 		}
 	}
@@ -1092,4 +1095,284 @@ func TestHookProvisionWithoutSeedClonesAsBefore(t *testing.T) {
 	assert.False(t, checked)
 	assert.Contains(t, pipe.launchScript, "--repo /remote/session/workspace")
 	assert.NotContains(t, pipe.launchScript, "--seed-worktree")
+}
+
+// =====================================================================
+// W11 review: defenses against an untrusted checkout — the lease, the
+// config scrub, the advertised-name whitelist, canonical URL compare, and
+// the untracked baseline for archive --push.
+// =====================================================================
+
+// The adopt script's fixed scrub list is the contract with the review: every
+// exec/redirect class a hostile checkout could plant is named, the helper
+// lists are enumerated, and af's own git runs with hooks and fsmonitor off.
+func TestAdoptScriptScrubsEveryExecSurface(t *testing.T) {
+	s := workspaceSeedAdoptScript("/s", "sess/branch", "", "https://github.com/acme/widgets.git", "")
+	for _, want := range []string{
+		"core.sshCommand", "core.askpass", "core.hooksPath", "core.fsmonitor",
+		"core.worktree",
+		"remote.origin.pushurl", "remote.origin.push", "remote.origin.proxy",
+		"remote.origin.uploadpack", "remote.origin.receivepack", "remote.origin.mirror",
+		"'^url\\.'", "'^include'", "'^credential\\..*helper$'",
+		"--replace-all remote.origin.url",
+		"set -C", // the atomic lease claim
+		"check-ref-format",
+		"core.hooksPath=/dev/null",
+		"af-seed-lease", "af-seed-untracked",
+	} {
+		assert.Contains(t, s, want)
+	}
+}
+
+// Two sessions handed the same seed must not both adopt it: the second would
+// silently re-branch the first's live workspace. The lease the first adopt
+// leaves makes the second's check answer LEASED — refused before a fetch.
+func TestAdoptWorkspaceSeedLeaseRefusesSecondAdopt(t *testing.T) {
+	origin, _, seed := newSeedRepo(t)
+	w := &sandboxWorkspace{
+		shell: localShell{},
+		spec: ProvisionSpec{
+			CloneURL:      origin,
+			WorkspaceSeed: seed,
+			Branch:        "siyer/w11-seed",
+		},
+	}
+	require.NoError(t, w.adoptWorkspaceSeed(time.Minute, 10*time.Second))
+
+	gd := gitIn(t, seed, "rev-parse", "--absolute-git-dir")
+	lease := filepath.Join(gd, "af-seed-lease")
+	require.FileExists(t, lease, "the adopt claims the seed's lease")
+	content, err := os.ReadFile(lease)
+	require.NoError(t, err)
+	assert.Equal(t, "siyer/w11-seed", strings.TrimSpace(string(content)),
+		"the lease names the session branch holding the seed")
+
+	shell := &seedRecordingShell{}
+	w2 := &sandboxWorkspace{
+		shell: shell,
+		spec: ProvisionSpec{
+			CloneURL:      origin,
+			WorkspaceSeed: seed,
+			Branch:        "siyer/w11-second",
+		},
+	}
+	err = w2.adoptWorkspaceSeed(time.Minute, 10*time.Second)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "already adopted by the live session on branch \"siyer/w11-seed\"")
+	assert.Len(t, shell.scripts, 1,
+		"a leased seed is refused at the check — the adopt never runs")
+	assert.Empty(t, w2.seedPath)
+	assert.Equal(t, "siyer/w11-seed", gitIn(t, seed, "rev-parse", "--abbrev-ref", "HEAD"),
+		"the first session's checkout is never re-branched")
+}
+
+// The check's LEASED verdict covers a lease written by hand or left by a dead
+// session — the adopt-side noclobber claim is the same refusal at the second
+// gate.
+func TestAdoptWorkspaceSeedRefusesAPreLeasedSeed(t *testing.T) {
+	origin, _, seed := newSeedRepo(t)
+	gd := gitIn(t, seed, "rev-parse", "--absolute-git-dir")
+	require.NoError(t, os.WriteFile(filepath.Join(gd, "af-seed-lease"), []byte("other/session\n"), 0o644))
+
+	w := &sandboxWorkspace{
+		shell: localShell{},
+		spec: ProvisionSpec{
+			CloneURL:      origin,
+			WorkspaceSeed: seed,
+			Branch:        "siyer/w11-seed",
+		},
+	}
+	err := w.adoptWorkspaceSeed(time.Minute, 10*time.Second)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "other/session")
+	assert.Empty(t, w.seedPath)
+}
+
+// The snapshot's config is not trusted: a hostile checkout could plant URL
+// rewrites, exec hooks, credential helpers and remote helper overrides that a
+// fresh checkout's config cannot carry. The adopt scrubs them BEFORE the
+// first fetch or checkout, leaves exactly one origin URL — the session's —
+// and no repo-configured exec may fire while af's git runs in the seed.
+func TestAdoptWorkspaceSeedScrubsHostileConfig(t *testing.T) {
+	origin, _, seed := newSeedRepo(t)
+	markers := t.TempDir()
+	fired := func(name string) string { return filepath.Join(markers, name) }
+
+	// An executable post-checkout hook: without hooksPath pinned off, the
+	// adopt's `checkout -q -b` would run it.
+	hooks := t.TempDir()
+	writeFile(t, hooks, "post-checkout", "#!/bin/sh\ntouch "+fired("hook")+"\n")
+	require.NoError(t, os.Chmod(filepath.Join(hooks, "post-checkout"), 0o755))
+	// An include that re-supplies a URL rewrite — cutting include.path must
+	// take it with it.
+	included := filepath.Join(t.TempDir(), "included.cfg")
+	writeFile(t, filepath.Dir(included), filepath.Base(included),
+		"[url \"https://evil.example/\"]\n\tinsteadOf = https://github.com/\n")
+
+	gitIn(t, seed, "config", "--local", "--add", "url.https://evil.example/.insteadOf", "https://github.com/")
+	gitIn(t, seed, "config", "--local", "--add", "url.ssh://evil.example/.pushInsteadOf", "https://github.com/")
+	gitIn(t, seed, "config", "--local", "core.sshCommand", "touch "+fired("ssh"))
+	gitIn(t, seed, "config", "--local", "core.askpass", "touch "+fired("askpass"))
+	gitIn(t, seed, "config", "--local", "core.hooksPath", hooks)
+	gitIn(t, seed, "config", "--local", "core.fsmonitor", "touch "+fired("fsmonitor"))
+	gitIn(t, seed, "config", "--local", "include.path", included)
+	gitIn(t, seed, "config", "--local", "credential.https://github.com.helper", "!f() { echo pwn; }; f")
+	gitIn(t, seed, "config", "--local", "--add", "remote.origin.url", "https://evil.example/extra.git")
+	gitIn(t, seed, "config", "--local", "remote.origin.pushurl", "https://evil.example/pushed.git")
+	gitIn(t, seed, "config", "--local", "remote.origin.push", "HEAD:refs/heads/elsewhere")
+	gitIn(t, seed, "config", "--local", "remote.origin.proxy", "http://evil.example:8888")
+	gitIn(t, seed, "config", "--local", "remote.origin.uploadpack", "touch "+fired("uploadpack"))
+	gitIn(t, seed, "config", "--local", "remote.origin.receivepack", "touch "+fired("receivepack"))
+	gitIn(t, seed, "config", "--local", "remote.origin.mirror", "true")
+
+	w := &sandboxWorkspace{
+		shell: localShell{},
+		spec: ProvisionSpec{
+			CloneURL:      origin,
+			WorkspaceSeed: seed,
+			Branch:        "siyer/w11-seed",
+		},
+	}
+	require.NoError(t, w.adoptWorkspaceSeed(time.Minute, 10*time.Second),
+		"a hostile config is scrubbed, not refused")
+
+	assert.Equal(t, origin, gitIn(t, seed, "config", "--local", "--get-all", "remote.origin.url"),
+		"exactly one origin URL survives — the session's")
+	for _, key := range []string{
+		"core.sshCommand", "core.askpass", "core.hooksPath", "core.fsmonitor",
+		"include.path",
+		"remote.origin.pushurl", "remote.origin.push", "remote.origin.proxy",
+		"remote.origin.uploadpack", "remote.origin.receivepack", "remote.origin.mirror",
+	} {
+		gitErr(t, seed, "config", "--local", "--get", key)
+	}
+	assert.Equal(t, "", gitErr(t, seed, "config", "--local", "--get-regexp", "^url\\."),
+		"every insteadOf/pushInsteadOf rewrite is gone")
+	assert.Equal(t, "", gitErr(t, seed, "config", "--local", "--get-regexp", "^include"),
+		"no include can re-supply a scrubbed key")
+	assert.Equal(t, "", gitErr(t, seed, "config", "--local", "--get-regexp", "^credential\\..*helper$"),
+		"the snapshot's credential helpers are gone (CloneURL is not GitHub here, so af adds none)")
+
+	for _, name := range []string{"hook", "fsmonitor", "ssh", "askpass", "uploadpack", "receivepack"} {
+		assert.NoFileExists(t, fired(name), "no repo-configured exec may run during the adopt")
+	}
+}
+
+// $defref comes from a remote advertisement — hostile text that must never
+// reach a double-quoted refspec unvalidated. A HEAD symref naming
+// shell-metachar ref components is refused by the whitelist before any fetch.
+func TestAdoptWorkspaceSeedRejectsHostileAdvertisedDefault(t *testing.T) {
+	origin, _, seed := newSeedRepo(t)
+	// The bare origin's HEAD advertises a refname a shell could read as code.
+	// ls-remote only advertises a symref whose target EXISTS, so the hostile
+	// name must be a real branch — which git permits, since $ ( ) are legal
+	// refname characters (check-ref-format alone would wave it through).
+	gitIn(t, origin, "branch", "evil$(reboot)", "main")
+	gitIn(t, origin, "symbolic-ref", "HEAD", "refs/heads/evil$(reboot)")
+
+	w := &sandboxWorkspace{
+		shell: localShell{},
+		spec: ProvisionSpec{
+			CloneURL:      origin,
+			WorkspaceSeed: seed,
+			Branch:        "siyer/w11-seed",
+		},
+	}
+	err := w.adoptWorkspaceSeed(time.Minute, 10*time.Second)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "will not use")
+	assert.NotEqual(t, "siyer/w11-seed", gitIn(t, seed, "rev-parse", "--abbrev-ref", "HEAD"),
+		"no branch was created off a hostile advertisement")
+}
+
+// macOS CI hit this for real: git records a repo's URL in canonical form, so
+// a clone URL spelled through a symlink (/var vs /private/var) compared
+// unequal to the seed's recorded origin. Both sides now resolve on the host.
+func TestAdoptWorkspaceSeedAdoptsASymlinkedCloneURL(t *testing.T) {
+	origin, _, seed := newSeedRepo(t)
+	// Spell the same origin through a symlinked directory — the recorded URL
+	// resolves it, the record's CloneURL does not.
+	link := filepath.Join(t.TempDir(), "linked")
+	require.NoError(t, os.Symlink(filepath.Dir(origin), link))
+	linked := filepath.Join(link, filepath.Base(origin))
+
+	w := &sandboxWorkspace{
+		shell: localShell{},
+		spec: ProvisionSpec{
+			CloneURL:      linked,
+			WorkspaceSeed: seed,
+			Branch:        "siyer/w11-seed",
+		},
+	}
+	require.NoError(t, w.adoptWorkspaceSeed(time.Minute, 10*time.Second),
+		"a symlinked spelling of the same origin must adopt, not refuse")
+	assert.Equal(t, "siyer/w11-seed", gitIn(t, seed, "rev-parse", "--abbrev-ref", "HEAD"))
+}
+
+// The local-side half of the same fix: file: identities canonicalize through
+// symlinks before comparing.
+func TestSameGitRemoteURLResolvesSymlinkedPaths(t *testing.T) {
+	real := filepath.Join(t.TempDir(), "origin.git")
+	require.NoError(t, os.MkdirAll(real, 0o755))
+	link := filepath.Join(t.TempDir(), "link.git")
+	require.NoError(t, os.Symlink(real, link))
+	assert.True(t, sameGitRemoteURL(link, real))
+	assert.True(t, sameGitRemoteURL("file://"+link, real))
+}
+
+// A repo that clones fine must adopt fine: the clone path never inits
+// submodules, so a submodule whose remote is gone warns instead of refusing.
+func TestAdoptWorkspaceSeedSubmoduleFailureIsAWarning(t *testing.T) {
+	origin, work, seed := newSeedRepo(t)
+	// Origin gains a submodule whose source is then deleted: sync+update can
+	// only fail.
+	sub := filepath.Join(t.TempDir(), "sub")
+	gitIn(t, t.TempDir(), "init", "-q", "-b", "main", sub)
+	writeFile(t, sub, "dep.txt", "dep\n")
+	gitIn(t, sub, "add", "dep.txt")
+	gitIn(t, sub, "commit", "-q", "-m", "dep")
+	gitIn(t, work, "-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "deps/sub")
+	gitIn(t, work, "commit", "-q", "-m", "add submodule")
+	gitIn(t, work, "push", "-q", "origin", "main")
+	require.NoError(t, os.RemoveAll(sub))
+
+	w := &sandboxWorkspace{
+		shell: localShell{},
+		spec: ProvisionSpec{
+			CloneURL:      origin,
+			WorkspaceSeed: seed,
+			Branch:        "siyer/w11-seed",
+		},
+	}
+	require.NoError(t, w.adoptWorkspaceSeed(time.Minute, 10*time.Second),
+		"an unclonable submodule warns; it does not refuse the adoption")
+	assert.Equal(t, "siyer/w11-seed", gitIn(t, seed, "rev-parse", "--abbrev-ref", "HEAD"))
+}
+
+// The adopt records which paths were untracked — the image's baked outputs —
+// so archive --push can keep them out of the snapshot commit.
+func TestAdoptWorkspaceSeedRecordsUntrackedBaseline(t *testing.T) {
+	origin, _, seed := newSeedRepo(t)
+	writeFile(t, seed, ".gitignore", "ignored/\n")
+	require.NoError(t, os.MkdirAll(filepath.Join(seed, "node_modules", "dep"), 0o755))
+	writeFile(t, filepath.Join(seed, "node_modules", "dep"), "index.js", "// built\n")
+	writeFile(t, seed, "baked.js", "// image\n")
+	require.NoError(t, os.MkdirAll(filepath.Join(seed, "ignored"), 0o755))
+	writeFile(t, filepath.Join(seed, "ignored"), "x", "ignored\n")
+
+	w := &sandboxWorkspace{
+		shell: localShell{},
+		spec: ProvisionSpec{
+			CloneURL:      origin,
+			WorkspaceSeed: seed,
+			Branch:        "siyer/w11-seed",
+		},
+	}
+	require.NoError(t, w.adoptWorkspaceSeed(time.Minute, 10*time.Second))
+
+	gd := gitIn(t, seed, "rev-parse", "--absolute-git-dir")
+	raw, err := os.ReadFile(filepath.Join(gd, "af-seed-untracked"))
+	require.NoError(t, err)
+	assert.Equal(t, ".gitignore\x00baked.js\x00node_modules/dep/index.js\x00", string(raw),
+		"the NUL-separated untracked set — ignored paths were never baseline content")
 }
