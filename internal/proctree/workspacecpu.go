@@ -73,21 +73,27 @@ type TreeCPUMember struct {
 // The carry is skipped only when the dead member's last-seen parent is a
 // LIVE member: a children-inclusive reading demonstrably postdates the
 // reaping and already contains the child's CPU — adding it again would
-// count the same work twice. A parent that retired in the same interval
-// left a frozen reading which cannot be proven to postdate the child's
-// death, so the child still contributes. Parent records each entry's
-// last-seen reaper candidate as a (pid, startID) so the test is against a
-// process lifetime, not a number that can be recycled.
+// count the same work twice. That suppression is recorded as Absorbed so a
+// later exit of the parent cannot resurrect the child on top of the
+// parent's already-folded carry. A parent that retired in the same
+// interval left a frozen reading which cannot be proven to postdate the
+// child's death, so the child still contributes. Parent records each
+// entry's last-seen reaper candidate as a (pid, startID) so the test is
+// against a process lifetime, not a number that can be recycled.
 type TreeLedger struct {
 	SIDs    map[int]struct{}
 	Carried map[TreeProcKey]CarriedCPU
 }
 
 // CarriedCPU is one remembered member reading plus the parent it was last
-// seen under — the fold test needs the parent's identity, not just its pid.
+// seen under — the fold test needs the parent's identity, not just its
+// pid. Absorbed marks a contribution a live parent's children-inclusive
+// reading demonstrably folded: it never contributes again, because the
+// parent's own frozen total already holds it when the parent later exits.
 type CarriedCPU struct {
-	CPU    time.Duration
-	Parent TreeProcKey
+	CPU      time.Duration
+	Parent   TreeProcKey
+	Absorbed bool
 }
 
 // TreeProcKey pins a carried contribution to one process lifetime: a pid
@@ -228,16 +234,23 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 		//     that cannot be proven to postdate the child's death, so the
 		//     child contributes too.
 		for key, e := range ledger.Carried {
-			if liveKeys[key] {
+			if liveKeys[key] || e.Absorbed {
 				continue
 			}
 			if c, rerr := read(key.PID); rerr == nil && c.StartID == key.StartID {
 				total += c.CPU
 				continue
 			}
-			if !liveKeys[e.Parent] {
-				total += e.CPU
+			if liveKeys[e.Parent] {
+				// The live parent's children-inclusive reading demonstrably
+				// folded this member's CPU — retire the entry rather than
+				// only skip it, or a later exit of that parent would add the
+				// child a second time on top of the parent's folded carry.
+				e.Absorbed = true
+				ledger.Carried[key] = e
+				continue
 			}
+			total += e.CPU
 		}
 	}
 	return total, members, nil

@@ -342,6 +342,22 @@ func TestWorkspaceTreeCPU_ReapedByAMemberIsNotCountedTwice(t *testing.T) {
 	if total3 != 150*time.Second {
 		t.Fatalf("total = %v, want 150s — the reaped child's CPU folded into the parent's reading; counting the carry double-books it", total3)
 	}
+
+	// And when the PARENT exits a sample later, its frozen carry already
+	// holds the child's folded 100s — the child's entry must stay retired or
+	// the same work is counted a third time (the three-snapshot repro:
+	// 150s → 150s → 250s of phantom work for a quiet machine).
+	delete(entries, 120)
+	third := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+	}
+	total4, _, err := WorkspaceTreeCPU(third, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("parent-exit sample: %v", err)
+	}
+	if total4 != 150*time.Second {
+		t.Fatalf("total = %v, want 150s — the parent's carry already holds the absorbed child; resurrecting it double-books the fold", total4)
+	}
 }
 
 // An unreadable member clock is unmeasurable, and unmeasurable is not quiet:
