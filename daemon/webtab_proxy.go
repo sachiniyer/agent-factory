@@ -172,6 +172,18 @@ func (m *Manager) WebTabTarget(sessionID, tabID string) (webTabTarget, error) {
 	if blocked := instance.WebTabServeBlocked(); blocked != nil {
 		return webTabTarget{}, fmt.Errorf("cannot open the tab of session %q: %w", sessionID, blocked)
 	}
+	// A paused hook row must wake BEFORE the tab lookup: a row reloaded after
+	// a restart stages its tabs in pendingMetadataTabs, leaving Tabs empty
+	// until the resume binds a transport and materializes them — resolving
+	// first would answer "no such tab" for a tab that exists once the session
+	// is awake, and the lookup is itself what a serving op must survive
+	// (#5571 W11). The wake gates inside relayTransport/remoteEditorTarget
+	// only see rows that get this far.
+	if instance.IsHookRemote() {
+		if err := m.ensureRemoteAwake(repoID, instance); err != nil {
+			return webTabTarget{}, err
+		}
+	}
 	// Resolved under ONE lock: id→ordinal then ordinal→tab takes the instance lock
 	// twice, and a tab closing between the two shifts a LOWER ordinal away, leaving
 	// the captured index in range but pointing at a different tab — which would

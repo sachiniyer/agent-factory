@@ -627,7 +627,12 @@ func IsProjectRebound(err error) bool {
 // manufactured "delivered".
 func (c *Client) SendPrompt(req daemon.SendPromptRequest) (session.PromptDeliveryStatus, error) {
 	var resp daemon.SendPromptResponse
-	if err := c.call("SendPrompt", req, &resp); err != nil {
+	// A prompt to a paused sandbox waits out the wake inside the request —
+	// resume_cmd's contract budget plus the transport rebind and the delivery
+	// after it — so this call's floor clears the resume contract rather than
+	// reporting a failure for a prompt the daemon still delivers (a retry
+	// would then duplicate it) (#5571 W11).
+	if err := c.callCtxMin(context.Background(), session.RemoteResumeBudget()+time.Minute, "SendPrompt", req, &resp); err != nil {
 		return session.PromptCouldNotConfirm, err
 	}
 	if !resp.Status.Valid() {

@@ -195,15 +195,30 @@ func (i *Instance) IsHookRemote() bool {
 }
 
 // --- the pause gate -------------------------------------------------------
-//
+
+// pauseTransition is one in-flight suspend or resume: done is the release
+// broadcast every waiter parks on, and err is the transition's result —
+// written before done closes, so a waiter that joined the transition shares
+// its outcome instead of re-running it. A failed resume in particular must
+// reach every parked waiter directly: without it each wakes, sees the row
+// still paused, and queues its own full resume — sequential ten-minute
+// attempts behind one provider outage. An operation arriving after the gate
+// released still claims a fresh attempt, which is what makes a transient
+// failure retryable.
+type pauseTransition struct {
+	done chan struct{}
+	err  error
+}
+
 // pauseGate serializes suspend and resume and coalesces concurrent resumes:
-// it is non-nil exactly while a transition holds the session, and closing it
-// is the release broadcast every waiter parks on — a waiter that wakes simply
-// re-evaluates the row, which is how a resume arriving during an in-flight
-// resume joins the finished transition, and a suspend never starts over one
-// (SuspendForIdlePause refuses a busy gate). Guarded by its own pauseGateMu,
-// separate from i.mu, because waiters block on the channel for minutes and
-// i.mu is the session's hot lock.
+// it is non-nil exactly while a transition holds the session, and closing its
+// done channel is the release broadcast every waiter parks on — a waiter that
+// wakes re-evaluates the row (or takes a failed resume's shared error), which
+// is how a resume arriving during an in-flight resume joins the finished
+// transition, and a suspend never starts over one (SuspendForIdlePause
+// refuses a busy gate). Guarded by its own pauseGateMu, separate from i.mu,
+// because waiters block on the channel for minutes and i.mu is the session's
+// hot lock.
 
 // EnsureRemoteAwake is the op-level resume gate (#5571 W11): every operation
 // that needs this session's remote — attach/stream/preview/send-prompt, tab
@@ -235,11 +250,13 @@ func (i *Instance) EnsureRemoteAwake(ctx context.Context, persist func(*Instance
 				return nil // awake, no transition in flight
 			}
 			// Claim the resume: one transition, every other caller joins on it.
-			i.pauseGate = make(chan struct{})
+			transition := &pauseTransition{done: make(chan struct{})}
+			i.pauseGate = transition
 			i.pauseGateMu.Unlock()
 			err := i.resumeRemote(persist)
 			i.pauseGateMu.Lock()
-			close(i.pauseGate)
+			transition.err = err
+			close(transition.done)
 			i.pauseGate = nil
 			i.pauseGateMu.Unlock()
 			return err
@@ -247,9 +264,16 @@ func (i *Instance) EnsureRemoteAwake(ctx context.Context, persist func(*Instance
 		i.pauseGateMu.Unlock()
 		// A transition is in flight — resume or suspend. Wait for its release
 		// and loop: after a suspend the row is paused and this op becomes the
-		// resume owner; after a resume it is awake and the loop returns.
+		// resume owner; after a successful resume it is awake and the loop
+		// returns; a FAILED resume hands its error to every parked waiter so a
+		// provider outage does not become sequential ten-minute attempts — the
+		// next operation after that still claims a fresh transition, which is
+		// what keeps a transient failure retryable.
 		select {
-		case <-gate:
+		case <-gate.done:
+			if gate.err != nil {
+				return gate.err
+			}
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -388,11 +412,15 @@ func (i *Instance) SuspendForIdlePause(hooks *config.RemoteHooks, window time.Du
 		i.pauseGateMu.Unlock()
 		return false, nil
 	}
-	i.pauseGate = make(chan struct{})
+	transition := &pauseTransition{done: make(chan struct{})}
+	i.pauseGate = transition
 	i.pauseGateMu.Unlock()
 	defer func() {
 		i.pauseGateMu.Lock()
-		close(i.pauseGate)
+		// A suspend carries no shared failure: its waiters re-evaluate the row
+		// (paused → they become resume owners; unpaused → they proceed) — the
+		// failed-transition result is the resume's alone.
+		close(transition.done)
 		i.pauseGate = nil
 		i.pauseGateMu.Unlock()
 		i.mu.Lock()
@@ -423,6 +451,17 @@ func (i *Instance) SuspendForIdlePause(hooks *config.RemoteHooks, window time.Du
 	out, _, err := runHookScriptWithResolvedEnvironment(hookPauseTimeout, hooks.PauseCmd,
 		agent, selectors, passthrough, "--name", slug)
 	if err != nil {
+		// The provider may have suspended anyway — a script that fails AFTER
+		// its suspend call leaves a host this row can never reach: no marker
+		// is installed, so no resume gate will ever fire for it. Run
+		// resume_cmd first to wake a possibly-suspended host (it is the
+		// provider's own API, not the dead transport), THEN rebuild.
+		if hooks.ResumeCmd != "" {
+			if rout, _, rerr := runHookScriptWithResolvedEnvironment(hookResumeTimeout, hooks.ResumeCmd,
+				agent, selectors, passthrough, "--name", slug); rerr != nil {
+				log.WarningLog.Printf("session %q: pause_cmd failed (%v) AND resume_cmd could not confirm the host: %v%s — the sandbox may be left suspended", i.Title, err, rerr, hookOutputSuffix(rout.Combined()))
+			}
+		}
 		if rerr := i.rebindHookTransport(); rerr != nil {
 			log.WarningLog.Printf("session %q: pause_cmd failed (%v) AND the transport could not be rebuilt: %v — the session is left running but may need attention", i.Title, err, rerr)
 		} else {
@@ -447,10 +486,34 @@ func (i *Instance) SuspendForIdlePause(hooks *config.RemoteHooks, window time.Du
 	i.ClearUnreachable()
 	if persist != nil {
 		if perr := persist(i); perr != nil {
-			// The in-memory marker still protects the row this run; a restart
-			// before the next checkpoint reloads it running — the conservative
-			// direction, worth a warning rather than an error.
-			log.WarningLog.Printf("session %q: paused but the marker could not be persisted: %v", i.Title, perr)
+			// A suspended host whose marker never reached disk is lost on the
+			// next restart: the row reloads unpaused-and-unreachable, and no
+			// resume gate will ever fire for it. Undo the suspension now —
+			// while the hook facts are in hand — rather than carry a pause the
+			// durable record cannot recover.
+			rundone := false
+			if hooks.ResumeCmd != "" {
+				rout, _, rerr := runHookScriptWithResolvedEnvironment(hookResumeTimeout, hooks.ResumeCmd,
+					agent, selectors, passthrough, "--name", slug)
+				if rerr != nil {
+					log.WarningLog.Printf("session %q: pause checkpoint failed (%v) AND resume_cmd could not undo it: %v%s", i.Title, perr, rerr, hookOutputSuffix(rout.Combined()))
+				} else {
+					rundone = true
+				}
+			}
+			if rundone {
+				i.mu.Lock()
+				i.paused = nil
+				i.touchLocked()
+				i.mu.Unlock()
+				if berr := i.rebindHookTransport(); berr != nil {
+					log.WarningLog.Printf("session %q: pause undone after a failed checkpoint, but the transport could not be rebuilt: %v", i.Title, berr)
+				}
+				return false, fmt.Errorf("session %q: paused but the marker could not be persisted (%v) — the suspension was undone", i.Title, perr)
+			}
+			// The undo failed or had no script: keep the in-memory marker — a
+			// live resume gate this run beats a suspended host with no path.
+			log.WarningLog.Printf("session %q: paused but the marker could not be persisted: %v — the pause is held in memory only and will not survive a restart", i.Title, perr)
 		}
 	}
 	log.InfoLog.Printf("session %q: paused idle remote sandbox via pause_cmd (%s)", i.Title, i.paused.Reason)
@@ -529,6 +592,14 @@ func (i *Instance) resumeRemote(persist func(*Instance) error) error {
 // gate on it — a route-missing answer is already "CPU unknown" — the token is
 // for operators and diagnostics reading the advertisement.
 const TreeCPUFeature = "tree-cpu"
+
+// RemoteResumeBudget returns the upper bound the resume contract grants a
+// provider — the same number hookResumeTimeout enforces inside the session.
+// Exported for the apiclient floor: a request that lands on a paused sandbox
+// waits out the wake inside its RPC, so that call's REST budget must clear
+// this plus the op's own delivery slack — otherwise the client reports a
+// failure for work the daemon still completes, and a retry duplicates it.
+func RemoteResumeBudget() time.Duration { return hookResumeTimeout }
 
 // TreeCPUReading is one sample of the remote process tree's CPU clock for the
 // idle-pause evaluator: cumulative user+system seconds, the remote wall clock
@@ -635,5 +706,15 @@ func (i *Instance) rebindHookTransport() error {
 	i.liveness = LiveRunning
 	i.touchLocked()
 	i.mu.Unlock()
+	// Warm the fresh server's feature advertisement before returning: the
+	// rebind replaced remoteClient, so a lazily-built remoteAgentServer would
+	// answer offBoxTabAPI()'s dispatch "unknown" and send a shell/process tab
+	// create down the local-spawn path — which fails its missing-tmux
+	// precondition — while the preserved projectedTabManagement admitted the
+	// op at preflight. One health fetch here lands the bound server's real
+	// verdict in the cached server the spawn dispatch consults.
+	if rs, ok := i.AgentServer().(*remoteAgentServer); ok {
+		rs.featureVerdict(tabAPIFeature)
+	}
 	return nil
 }

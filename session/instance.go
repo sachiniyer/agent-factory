@@ -985,9 +985,10 @@ type Instance struct {
 	// Guarded by i.mu.
 	lastExternalContact time.Time
 	// pauseGate serializes suspend and resume and coalesces concurrent resumes
-	// — non-nil exactly while a transition runs, closed on its release.
+	// — non-nil exactly while a transition runs, released by closing its done
+	// channel; its err lets waiters share a failed resume (#5571 W11).
 	// Guarded by its own pauseGateMu, separate from i.mu, because waiters block
 	// on the channel for minutes while i.mu is the session's hot lock.
 	pauseGateMu sync.Mutex
-	pauseGate   chan struct{}
+	pauseGate   *pauseTransition
 }

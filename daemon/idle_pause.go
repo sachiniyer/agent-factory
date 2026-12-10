@@ -137,6 +137,15 @@ func (m *Manager) evaluateIdlePause(repoID string, inst *session.Instance) {
 		reset("pause_after unset")
 		return
 	}
+	// A pause without a working resume pair wedges the session permanently.
+	// The repo-config validation refuses that at construction — but sessions
+	// already running when the keys changed never re-validate, so the
+	// freshly resolved pair gets the same refusal here before any suspension
+	// may land.
+	if err := rc.RemoteHooks.Validate(); err != nil {
+		reset(fmt.Sprintf("remote_hooks invalid: %v", err))
+		return
+	}
 	// The settled-agent leg. LiveReady is af's existing idle detection — the
 	// sweep marks a pane that stops answering churn Ready; Running/Lost/Dead/
 	// LimitReached/Archived rows are all disqualified by this one read.
@@ -231,6 +240,12 @@ func (m *Manager) suspendIdleSession(repoID string, inst *session.Instance, hook
 	go func() {
 		defer m.backgroundMutationWG.Done()
 		paused, err := inst.SuspendForIdlePause(hooks, window, func(i *session.Instance) error {
+			// The pause marker is a whole-row write like the poll's: hold the
+			// repo row-write lock so an older poll snapshot already in flight
+			// cannot land after it and erase the marker (#6210's ordering).
+			rowLock := m.rowWriteLockForRepo(repoID)
+			rowLock.Lock()
+			defer rowLock.Unlock()
 			return persistInstanceData(repoID, i.ToInstanceData())
 		})
 		switch {
@@ -266,6 +281,11 @@ func (m *Manager) suspendIdleSession(repoID string, inst *session.Instance, hook
 func (m *Manager) ensureRemoteAwake(repoID string, inst *session.Instance) error {
 	was := inst.PauseTransitioning()
 	err := inst.EnsureRemoteAwake(context.Background(), func(i *session.Instance) error {
+		// Same whole-row ordering as the pause write: the marker-clear must
+		// not be overwritten by an older poll snapshot landing after it.
+		rowLock := m.rowWriteLockForRepo(repoID)
+		rowLock.Lock()
+		defer rowLock.Unlock()
 		return persistInstanceData(repoID, i.ToInstanceData())
 	})
 	if was || inst.PauseTransitioning() || inst.IsPaused() {
