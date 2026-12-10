@@ -550,50 +550,67 @@ func (w *sandboxWorkspace) startAgentServer(timeout time.Duration) error {
 	// The detached launch (#5571 W1.4). The provisioning ssh session's teardown
 	// — SIGHUP, and the session-scope kill KillUserProcesses=yes adds — must not
 	// take the agent-server with it, so the launch prefers a systemd user scope
-	// where a user manager answers: a scope is its own cgroup under user.slice,
-	// which no session-scope teardown reaches. systemd-run --scope cannot
-	// report the child's pid via `$!` (it forks the command itself and only
-	// waits), so the scope child writes its own pid through a tmp+mv pidfile
-	// this script then reads: pid $$ is recorded BEFORE the exec so it names
-	// the exec'd af, and the rename publishes it complete or not at all. A
-	// scope that never reports is not silently bound — if its systemd-run is
-	// still alive, or a partial pidfile exists, both are SIGKILLed and the
-	// launch refuses rather than fall through beside an untracked child; a
-	// systemd-run that exited on its own wrote nothing and is a clean refusal,
-	// so the setsid arm still runs.
+	// where a PERSISTENT user manager answers: a scope lives under user.slice
+	// inside user@UID.service, and logind stops that service UserStopDelaySec
+	// after the uid's LAST session closes unless the user lingers — the ssh
+	// session that provisioned is a logind session, so a non-lingering manager
+	// would answer the probe now and take the agent-server down ~10s later,
+	// the very loss this detach exists to prevent. The proof is the linger
+	// marker or `loginctl show-user -p Linger` — the same evidence
+	// pane_path_dir's XDG-runtime candidate requires, since both die at last
+	// logout without it; hosts with neither fall through to setsid.
+	// systemd-run --scope cannot report the child's pid via `$!` (it forks the
+	// command itself and only waits), so the scope child writes its own pid
+	// through a tmp+mv pidfile this script then reads: pid $$ is recorded
+	// BEFORE the exec so it names the exec'd af, and the rename publishes it
+	// complete or not at all. The --expand-environment=no probe mirrors
+	// internal/systemdunit.ScopePreamble's — expansion was added in systemd
+	// 254 and defaults ON for scopes in 258, where it would rewrite the
+	// payload's `$$` to a literal `$` before sh ever ran it; the option is
+	// omitted only where `systemd-run --help` proves it unknown. A scope that
+	// never reports is not silently bound — if its systemd-run is still
+	// alive, or a partial pidfile exists, both are SIGKILLed and the launch
+	// refuses rather than fall through beside an untracked child; a
+	// systemd-run that exited on its own wrote nothing and is a clean
+	// refusal, so the setsid arm still runs.
 	//
-	// The setsid/nohup arm is the fallback for hosts with no systemd user
-	// manager (containers, macOS — W9.8 owns refusing the rest): setsid execs
-	// the agent-server in place, moving it into its own session and out of
-	// this shell's process group, so `$!` stays the agent-server's own pid —
-	// the value the reap-side argv[0] identity check depends on. The poll's
-	// sd_live helper is a zombie-aware kill -0: systemd-run remains this
-	// shell's child until `wait` reaps it, and kill -0 answers true for a
-	// zombie.
+	// The setsid/nohup arm is the fallback for hosts with no persistent
+	// systemd user manager (containers, macOS, non-lingering users — W9.8
+	// owns refusing the rest): setsid execs the agent-server in place, moving
+	// it into its own session and out of this shell's process group, so `$!`
+	// stays the agent-server's own pid — the value the reap-side argv[0]
+	// identity check depends on. The poll's sd_live helper is a zombie-aware
+	// kill -0: systemd-run remains this shell's child until `wait` reaps it,
+	// and kill -0 answers true for a zombie.
 	launchPid := shellQuote(w.launchPIDPath())
 	launch := "af_pid=\n" +
 		"sd_live() { kill -0 \"$1\" 2>/dev/null || return 1; s=$(cat \"/proc/$1/stat\" 2>/dev/null) || return 0; s=${s##*) }; case \"$s\" in \"Z \"*) return 1 ;; esac; return 0; }\n" +
 		"uid=$(id -u 2>/dev/null); rt=\"${XDG_RUNTIME_DIR:-/run/user/$uid}\"\n" +
 		"[ -S \"$rt/systemd/private\" ] || rt=\"/run/user/$uid\"\n" +
 		"if [ -S \"$rt/systemd/private\" ] && command -v systemd-run >/dev/null 2>&1; then\n" +
-		"  rm -f " + launchPid + " " + launchPid + ".tmp\n" +
-		"  XDG_RUNTIME_DIR=\"$rt\" PATH=" + shellQuote(pathDir) + ":\"$PATH\" " + SessionPathDirEnv + "=" + shellQuote(pathDir) +
-		" systemd-run --user --scope --quiet --unit=" + systemdUnitPart(w.SessionDir) + "-$$" +
+		"  linger=${AF_LINGER_FILE:-/var/lib/systemd/linger/$(id -un 2>/dev/null)}\n" +
+		"  if [ -f \"$linger\" ] || [ \"$(loginctl show-user -p Linger 2>/dev/null)\" = \"Linger=yes\" ]; then\n" +
+		"    nx=--expand-environment=no\n" +
+		"    if h=$(systemd-run --help 2>/dev/null); then case \"$h\" in *--expand-environment=*) ;; *) nx=;; esac; fi\n" +
+		"    rm -f " + launchPid + " " + launchPid + ".tmp\n" +
+		"    XDG_RUNTIME_DIR=\"$rt\" PATH=" + shellQuote(pathDir) + ":\"$PATH\" " + SessionPathDirEnv + "=" + shellQuote(pathDir) +
+		" systemd-run --user --scope --quiet $nx --unit=" + systemdUnitPart(w.SessionDir) + "-$$" +
 		" -- sh -c 'echo \"$$\" > \"$1.tmp\" && mv -f \"$1.tmp\" \"$1\" && shift && exec nohup \"$@\"' sh " + launchPid + " " + filteredInner +
 		" >" + shellQuote(w.BannerPath()) + " 2>" + shellQuote(w.LogPath()) + " </dev/null &\n" +
-		"  sd=$!\n" +
-		"  n=0\n" +
-		"  while [ ! -s " + launchPid + " ] && sd_live \"$sd\"; do n=$((n+1)); [ \"$n\" -gt 100 ] && break; sleep 0.1; done\n" +
-		"  if [ -s " + launchPid + " ]; then af_pid=$(cat " + launchPid + "); rm -f " + launchPid + " " + launchPid + ".tmp; fi\n" +
-		"  if [ -z \"$af_pid\" ]; then\n" +
-		"    if [ -s " + launchPid + ".tmp ] || sd_live \"$sd\"; then\n" +
-		"      tp=$(cat " + launchPid + ".tmp 2>/dev/null); kill -9 \"$sd\" 2>/dev/null\n" +
-		"      case \"$tp\" in ''|*[!0-9]*) ;; *) kill -9 \"$tp\" 2>/dev/null ;; esac\n" +
-		"      rm -f " + launchPid + " " + launchPid + ".tmp\n" +
-		"      echo \"af: the agent-server's systemd user scope was accepted but its pid could not be proven — the scope and its child were torn down\"\n" +
-		"      exit 1\n" +
+		"    sd=$!\n" +
+		"    n=0\n" +
+		"    while [ ! -s " + launchPid + " ] && sd_live \"$sd\"; do n=$((n+1)); [ \"$n\" -gt 100 ] && break; sleep 0.1; done\n" +
+		"    if [ -s " + launchPid + " ]; then af_pid=$(cat " + launchPid + "); rm -f " + launchPid + " " + launchPid + ".tmp; fi\n" +
+		"    if [ -z \"$af_pid\" ]; then\n" +
+		"      if [ -s " + launchPid + ".tmp ] || sd_live \"$sd\"; then\n" +
+		"        tp=$(cat " + launchPid + ".tmp 2>/dev/null); kill -9 \"$sd\" 2>/dev/null\n" +
+		"        case \"$tp\" in ''|*[!0-9]*) ;; *) kill -9 \"$tp\" 2>/dev/null ;; esac\n" +
+		"        rm -f " + launchPid + " " + launchPid + ".tmp\n" +
+		"        echo \"af: the agent-server's systemd user scope was accepted but its pid could not be proven — the scope and its child were torn down\"\n" +
+		"        exit 1\n" +
+		"      fi\n" +
+		"      wait \"$sd\" 2>/dev/null\n" +
 		"    fi\n" +
-		"    wait \"$sd\" 2>/dev/null\n" +
 		"  fi\n" +
 		"fi\n" +
 		"if [ -z \"$af_pid\" ]; then\n" +

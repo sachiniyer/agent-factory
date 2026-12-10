@@ -32,6 +32,17 @@ func TestStartAgentServerDetachesWithSystemdOrSetsidWhenAvailable(t *testing.T) 
 	assert.Contains(t, launch, "systemd-run --user --scope", "the scope is the preferred detach")
 	assert.Contains(t, launch, "$rt/systemd/private", "the systemd user manager must be probed, not assumed")
 	assert.Contains(t, launch, "command -v systemd-run", "systemd-run must be probed, not assumed")
+	// The scope arm also requires linger: a non-lingering user manager dies
+	// ~10s after the uid's last logind session closes — taking the scope with
+	// it — so the marker file or `loginctl ... Linger=yes` must answer.
+	assert.Contains(t, launch, "/var/lib/systemd/linger/", "the scope arm must be gated on linger")
+	assert.Contains(t, launch, "loginctl show-user -p Linger", "the linger proof is marker-file OR loginctl")
+	assert.Contains(t, launch, `= "Linger=yes"`, "the loginctl half asks for an affirmative answer")
+	// systemd 258 expands $-words in the child argv by default — the pidfile
+	// reporter's `$$` must be defended with --expand-environment=no where the
+	// installed systemd-run knows it (feature-detected via --help).
+	assert.Contains(t, launch, "--expand-environment=no", "the scope arm defends the payload against expansion")
+	assert.Contains(t, launch, "systemd-run --help", "the option is feature-detected, not assumed")
 	assert.Contains(t, launch, "command -v setsid", "setsid must be probed, not assumed (macOS has none)")
 	assert.Contains(t, launch, "nohup $d ", "the detach prefix rides in front of the agent-server")
 	assert.Less(t, strings.Index(launch, "systemd-run --user"), strings.Index(launch, "command -v setsid"),
@@ -95,6 +106,44 @@ func capturedLaunch(t *testing.T, sessionDir string) string {
 	return w.launchScript
 }
 
+// fakeSystemdRun writes a systemd-run stand-in into a fresh dir and returns
+// its dir plus the file the shim records its whole argv into. --help answers
+// helpBody (so a test controls whether --expand-environment= is advertised);
+// otherwise the shim records the argv, skips its flags to `--`, then
+// fork+execs the command and waits — the semantics --scope has.
+func fakeSystemdRun(t *testing.T, helpBody string) (string, string) {
+	t.Helper()
+	shimDir := t.TempDir()
+	argvFile := filepath.Join(shimDir, "argv")
+	shim := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"--help\" ]; then printf '%s\\n' '" + helpBody + "'; exit 0; fi\n" +
+		"printf '%s\\n' \"$@\" > '" + argvFile + "'\n" +
+		"while [ \"$1\" != \"--\" ]; do shift; done; shift\n" +
+		"\"$@\" &\nc=$!\nwait \"$c\"\n"
+	require.NoError(t, os.WriteFile(filepath.Join(shimDir, "systemd-run"), []byte(shim), 0755))
+	return shimDir, argvFile
+}
+
+// fakeLinger mints the marker file the launch's linger proof accepts; the
+// AF_LINGER_FILE override keeps the check off the real /var/lib/systemd.
+func fakeLinger(t *testing.T) string {
+	t.Helper()
+	f := filepath.Join(t.TempDir(), "linger-marker")
+	require.NoError(t, os.WriteFile(f, []byte(""), 0644))
+	return f
+}
+
+// fakeSystemdRuntime points a fake user manager's private socket at a new dir.
+func fakeSystemdRuntime(t *testing.T) string {
+	t.Helper()
+	runtimeDir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(runtimeDir, "systemd"), 0755))
+	sock, err := net.Listen("unix", filepath.Join(runtimeDir, "systemd", "private"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sock.Close() })
+	return runtimeDir
+}
+
 // The generated launch, run through a real shell against a fake systemd
 // user manager + systemd-run, must report the pid of the process systemd-run
 // forked — the value a `$!` on systemd-run could never name.
@@ -102,16 +151,8 @@ func TestSystemdScopeLaunchReportsTheForkedChildsPID(t *testing.T) {
 	if _, err := os.Stat("/proc/self/cmdline"); err != nil {
 		t.Skip("needs /proc")
 	}
-	runtimeDir := t.TempDir()
-	require.NoError(t, os.MkdirAll(filepath.Join(runtimeDir, "systemd"), 0755))
-	sock, err := net.Listen("unix", filepath.Join(runtimeDir, "systemd", "private"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sock.Close() })
-	// A stand-in systemd-run: skip its own flags up to `--`, then fork+exec the
-	// command and wait for it — the semantics --scope has.
-	shimDir := t.TempDir()
-	shim := "#!/bin/sh\nwhile [ \"$1\" != \"--\" ]; do shift; done; shift\n\"$@\" &\nc=$!\nwait \"$c\"\n"
-	require.NoError(t, os.WriteFile(filepath.Join(shimDir, "systemd-run"), []byte(shim), 0755))
+	runtimeDir := fakeSystemdRuntime(t)
+	shimDir, _ := fakeSystemdRun(t, "systemd-run: --expand-environment=")
 
 	sessionDir := t.TempDir()
 	launch := capturedLaunch(t, sessionDir)
@@ -121,6 +162,7 @@ func TestSystemdScopeLaunchReportsTheForkedChildsPID(t *testing.T) {
 	cmd.Env = append(os.Environ(),
 		"PATH="+shimDir+":"+os.Getenv("PATH"),
 		"XDG_RUNTIME_DIR="+runtimeDir,
+		"AF_LINGER_FILE="+fakeLinger(t),
 		"HOME="+sessionDir)
 	out, err := cmd.Output()
 	require.NoError(t, err)
@@ -134,6 +176,102 @@ func TestSystemdScopeLaunchReportsTheForkedChildsPID(t *testing.T) {
 		"the reported pid must be the scope child (the exec'd af), not the launching shell or systemd-run")
 	require.NoFileExists(t, filepath.Join(sessionDir, "agent-server.launch-pid"),
 		"the launch consumes its scratch pidfile")
+}
+
+// The scope child keeps its `$$` payload only where systemd's expansion is
+// off: the flag must reach systemd-run's argv exactly when the installed
+// binary's --help advertises it — omitted entirely on a pre-254 systemd-run
+// that would reject an unknown option.
+func TestSystemdScopeLaunchPassesExpandEnvironmentOff(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		help    string
+		wantArg bool
+	}{
+		{"flag advertised", "run: --expand-environment=BOOL", true},
+		{"flag unknown", "run: --user --scope", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := os.Stat("/proc/self/cmdline"); err != nil {
+				t.Skip("needs /proc")
+			}
+			runtimeDir := fakeSystemdRuntime(t)
+			shimDir, argvFile := fakeSystemdRun(t, tc.help)
+
+			sessionDir := t.TempDir()
+			launch := capturedLaunch(t, sessionDir)
+
+			cmd := exec.Command("sh", "-c", launch)
+			cmd.Dir = sessionDir
+			cmd.Env = append(os.Environ(),
+				"PATH="+shimDir+":"+os.Getenv("PATH"),
+				"XDG_RUNTIME_DIR="+runtimeDir,
+				"AF_LINGER_FILE="+fakeLinger(t),
+				"HOME="+sessionDir)
+			out, err := cmd.Output()
+			require.NoError(t, err)
+			pid, err := strconv.Atoi(strings.TrimSpace(string(out)))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+			// The scope arm was taken only if the shim recorded an argv.
+			argv, err := os.ReadFile(argvFile)
+			require.NoError(t, err, "the scope arm never ran")
+			assert.Equal(t, tc.wantArg, strings.Contains(string(argv), "--expand-environment=no"),
+				"systemd-run argv:\n%s", argv)
+			// And whatever the flag state, the reporter still published the
+			// child's own pid.
+			require.Eventually(t, func() bool {
+				cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+				return err == nil && strings.HasPrefix(string(cmdline), "sleep\x00")
+			}, 5*time.Second, 20*time.Millisecond, "the reported pid is the scope child")
+		})
+	}
+}
+
+// A host whose user manager answers but will NOT linger must not take the
+// scope arm: logind stops user@UID ~10s after the last session closes — the
+// teardown the whole detach exists to survive — so the socket answering is
+// not enough. No linger marker and no Linger=yes answer means setsid.
+func TestLaunchFallsBackToSetsidWithoutLinger(t *testing.T) {
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("needs setsid")
+	}
+	if _, err := os.Stat("/proc/self/stat"); err != nil {
+		t.Skip("needs /proc")
+	}
+	runtimeDir := fakeSystemdRuntime(t) // the socket answers; linger does not
+	shimDir, argvFile := fakeSystemdRun(t, "run: --expand-environment=")
+	// loginctl answers nothing — no Linger=yes and no marker (AF_LINGER_FILE
+	// points at a file that does not exist).
+	require.NoError(t, os.WriteFile(filepath.Join(shimDir, "loginctl"), []byte("#!/bin/sh\nexit 1\n"), 0755))
+
+	sessionDir := t.TempDir()
+	launch := capturedLaunch(t, sessionDir)
+
+	cmd := exec.Command("sh", "-c", launch)
+	cmd.Dir = sessionDir
+	cmd.Env = append(os.Environ(),
+		"PATH="+shimDir+":"+os.Getenv("PATH"),
+		"XDG_RUNTIME_DIR="+runtimeDir,
+		"AF_LINGER_FILE="+filepath.Join(t.TempDir(), "no-such-linger-marker"),
+		"HOME="+sessionDir)
+	out, err := cmd.Output()
+	require.NoError(t, err)
+	pid, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	require.Eventually(t, func() bool {
+		cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+		return err == nil && strings.HasPrefix(string(cmdline), "sleep\x00")
+	}, 5*time.Second, 20*time.Millisecond, "the setsid arm ran the inner command")
+	_, statErr := os.Stat(argvFile)
+	assert.True(t, os.IsNotExist(statErr), "a non-lingering host must never invoke systemd-run")
+	// And the fallback is still a real detach: its own session leader.
+	stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	require.NoError(t, err)
+	fields := strings.Fields(string(stat[strings.LastIndex(string(stat), ")")+1:]))
+	require.GreaterOrEqual(t, len(fields), 4)
+	assert.Equal(t, strconv.Itoa(pid), fields[3], "the fallback pid is its own session id")
 }
 
 // With no user-manager socket answering for the uid the generated launch must

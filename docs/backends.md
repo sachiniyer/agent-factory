@@ -2002,9 +2002,11 @@ What the sandbox host needs, and what af does to it:
   withholds the tmux name and the repository paths), and every other admitted
   route is bounded by its handler to the caller's own project.
 - **Daemon restart.** The agent-server is launched detached — under a
-  `systemd-run --user` scope where the host runs a systemd user manager (the
-  only arrangement that survives a `KillUserProcesses=yes` session-scope
-  teardown), and under `setsid`+`nohup` elsewhere — so it outlives both the
+  `systemd-run --user` scope where the host runs a *persistent* systemd user
+  manager (lingering on: logind otherwise stops `user@UID.service` ~10s after
+  the uid's last session closes and takes the scope — and the agent-server —
+  with it, which is exactly what this detach exists to survive), and under
+  `setsid`+`nohup` elsewhere — so it outlives both the
   provisioning ssh session and a daemon restart on the host. On start the
   daemon tries to reattach to it in the background (`ReattachSandbox`): it
   re-dials the tunnel and rebinds the same agent-server, with no re-provision.
