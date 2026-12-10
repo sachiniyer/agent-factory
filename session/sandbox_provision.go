@@ -254,14 +254,17 @@ func (w *sandboxWorkspace) provisionCredential() {
 // credentialedGitScript wraps a remote git script so its git invocations read
 // the provision-time credential from their environment: the value crosses only
 // this step's stdin into the exported variable the persisted (or -c-carried)
-// helper expands — never argv, a file or the provision record.
-// GIT_TERMINAL_PROMPT=0 makes an unanswered request fail rather than block on
-// a prompt nothing watches.
+// helper expands — never argv, a file or the provision record. The variable
+// and GIT_TERMINAL_PROMPT are exported as their own statements rather than
+// prefixing the script — an assignment prefix only binds a simple command, so
+// `VAR=0 if …` on a compound script is a syntax error. GIT_TERMINAL_PROMPT=0
+// makes an unanswered request fail rather than block on a prompt nothing
+// watches.
 func (w *sandboxWorkspace) credentialedGitScript(script string) (string, io.Reader) {
 	if w.cloneCredential == "" {
 		return script, nil
 	}
-	return "export " + hookCloneCredentialVar + "=$(cat) && GIT_TERMINAL_PROMPT=0 " + script,
+	return "export " + hookCloneCredentialVar + "=$(cat)\nexport GIT_TERMINAL_PROMPT=0\n" + script,
 		strings.NewReader(w.cloneCredential)
 }
 
@@ -275,9 +278,14 @@ func (w *sandboxWorkspace) cloneWorkspace(cloneTimeout, shortTimeout time.Durati
 		// The clone predates the repo config the persist step writes, so its
 		// helper arrives on git's -c flag instead — the same value-free shape
 		// the env helper uses, reading the credential af feeds this step's
-		// stdin.
-		if kv, ok := hookCloneCredentialPair(w.spec.CloneURL); ok {
-			clone = "git -c " + shellQuote(kv) + " " + strings.TrimPrefix(clone, "git ")
+		// stdin. The empty helper entry resets the inherited list first:
+		// without it a global credential.helper=store on the host also
+		// receives the token git fills and persists it in ~/.git-credentials,
+		// a copy callback revocation cannot reach (#5571).
+		key, _, ok := githubCredentialContext(w.spec.CloneURL)
+		if kv, helperOK := hookCloneCredentialPair(w.spec.CloneURL); ok && helperOK {
+			clone = "git -c " + shellQuote(key+"=") + " -c " + shellQuote(kv) +
+				" " + strings.TrimPrefix(clone, "git ")
 		}
 	}
 	script, stdin := w.credentialedGitScript(clone)
@@ -304,12 +312,16 @@ func (w *sandboxWorkspace) cloneWorkspace(cloneTimeout, shortTimeout time.Durati
 // provision credential's variable instead, so the restore-branch and seed
 // fetches that run before the callback wiring authenticate the same way —
 // until reconcilePushCredentials replaces it with the callback helper (or the
-// variable's absence makes it inert when no licence remains).
+// variable's absence makes it inert when no licence remains). The persisted
+// helper gets wirePushCredentials' empty reset for the same reason the -c
+// flags do: an inherited store helper must never see the provision token.
 func (w *sandboxWorkspace) persistCredentialCommand() string {
 	if w.cloneCredential != "" {
 		if key, _, ok := githubCredentialContext(w.spec.CloneURL); ok {
-			return "git -C " + shellQuote(w.WorkspacePath()) + " config --local " +
-				shellQuote(key) + " " + shellQuote(envTokenHelper("$"+hookCloneCredentialVar))
+			ws := shellQuote(w.WorkspacePath())
+			return "git -C " + ws + " config --local --add " + shellQuote(key) + " ''" +
+				" && git -C " + ws + " config --local --add " + shellQuote(key) + " " +
+				shellQuote(envTokenHelper("$"+hookCloneCredentialVar))
 		}
 	}
 	return gitPersistCredentialCommand(w.spec.CloneURL, w.WorkspacePath())

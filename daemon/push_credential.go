@@ -341,7 +341,8 @@ func (m *Manager) placementLicensed(inst *session.Instance, p session.PushPlacem
 //   - no taint or unconfirmed ledger entry blocks it;
 //   - the minted callback grant still stands — the fetch exists to feed a
 //     workspace that will live under the grant's lifetime;
-//   - and after the (possibly seconds-long) token read, the row still exists.
+//   - and after the (possibly seconds-long) token read the gates still stand:
+//     row live, grant minted, licence on — the route's post-read recheck.
 //
 // The session itself is authenticated by the ssh channel the clone rides, not
 // by a credential it presents — which is what the in-session route's
@@ -390,8 +391,17 @@ func (m *Manager) pushCredentialForProvision(ctx context.Context, owner, cloneUR
 	if err != nil {
 		return "", err
 	}
+	// The token read can take seconds; the answer is authorized only if the
+	// gates still stand after it — row live, grant minted, licence on — the
+	// same recheck the route applies after its read.
 	if _, _, err := m.provisionPushRow(owner); err != nil {
 		return "", err
+	}
+	if m.sandboxTokens.refFor(owner) == "" {
+		return "", sandboxRefusal(refusePushNotLive)
+	}
+	if !hookPushLicenceForRoot(licenceRoot) {
+		return "", sandboxRefusal(refusePushNotLicensed)
 	}
 	m.info().Printf("push credential: answered session %s's provision-time clone for https://%s/%s", owner, origin.Host, origin.Path)
 	return token, nil
@@ -401,7 +411,9 @@ func (m *Manager) pushCredentialForProvision(ctx context.Context, owner, cloneUR
 // pending create is admitted — its clone runs before the row commits, and the
 // caller is that row's own provisioner, the only code holding the seam. A
 // tracked row qualifies only on the remote backend (a restore's re-provision
-// reaches the same clone) and only while it is neither resting nor deleting.
+// reaches the same clone) and only while it is not deleting; a resting row is
+// admitted only mid-restore, when its OpRestoring fence is the authorized
+// in-flight reprovision itself rather than a settled inert state.
 func (m *Manager) provisionPushRow(owner string) (pending session.InstanceData, inst *session.Instance, err error) {
 	m.mu.Lock()
 	inst, _ = m.trackedSessionByIDLocked(owner)
@@ -419,7 +431,13 @@ func (m *Manager) provisionPushRow(owner string) (pending session.InstanceData, 
 		if instanceBackendType(inst) != "remote" {
 			return session.InstanceData{}, nil, sandboxRefusal(refusePushNotLicensed)
 		}
-		if inst.IsResting() || inst.GetStatus() == session.Deleting {
+		if inst.GetStatus() == session.Deleting {
+			return session.InstanceData{}, nil, sandboxRefusal(refusePushNotLive)
+		}
+		// A restore's re-provision reaches this same clone while the row is
+		// still fenced: LiveLost + OpRestoring is the explicitly authorized
+		// in-flight reprovision — a settled resting row is not.
+		if inst.IsResting() && inst.GetInFlightOp() != session.OpRestoring {
 			return session.InstanceData{}, nil, sandboxRefusal(refusePushNotLive)
 		}
 		return session.InstanceData{}, inst, nil

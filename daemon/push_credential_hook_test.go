@@ -181,6 +181,21 @@ func TestPushCredentialForProvision_AnswersALiveTrackedHookRow(t *testing.T) {
 	token, err := pf.fetch(t, pf.me.ID, "https://github.com/owner/repo.git")
 	require.NoError(t, err)
 	assert.Equal(t, testPushToken, token)
+
+	// A restore's re-provision reaches the same clone while the row is still
+	// fenced: LiveLost + OpRestoring is the authorized in-flight reprovision —
+	// the settled resting row (IsResting alone) is refused.
+	pf.me.SetStatusForTest(session.Lost)
+	pf.me.SetInFlightOpForTest(session.OpRestoring)
+	token, err = pf.fetch(t, pf.me.ID, "https://github.com/owner/repo.git")
+	require.NoError(t, err, "an in-flight restore's re-provision must clone a private origin again")
+	assert.Equal(t, testPushToken, token)
+
+	pf.me.SetInFlightOpForTest(session.OpNone)
+	_, err = pf.fetch(t, pf.me.ID, "https://github.com/owner/repo.git")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), refusePushNotLive,
+		"the same liveness without the restore fence is a settled resting row")
 }
 
 func TestPushCredentialForProvision_RefusesTheGatesTheRouteApplies(t *testing.T) {
