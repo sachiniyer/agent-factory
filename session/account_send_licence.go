@@ -102,6 +102,15 @@ func accountSendLicence(spec ProvisionSpec) error {
 	refusal := fmt.Sprintf("account %q is not sent", spec.Account.Name)
 	const untouched = "Nothing was sent"
 	if name == "" {
+		if spec.AccountSyncHook {
+			// The hook licence: the session's own project opted in via
+			// [hook_credentials] agent when the runtime resolved it under the
+			// provision_cmd contract (AccountSyncHook records that). The answer
+			// is re-read LIVE here for the same reason the host list is re-read
+			// below — the opt-in does not hold still for the session's life, and
+			// a send is the last point a revoked one can still be withheld.
+			return hookAccountSendLicence(spec, refusal, untouched)
+		}
 		// accountSyncApplies words this case; it is repeated so that no caller of
 		// this function alone can send without a licensed name.
 		return fmt.Errorf("%s: the target is not in the global host list, and credentials are only ever sent to a listed host. %s", refusal, untouched)
@@ -138,6 +147,32 @@ func accountSendLicence(spec ProvisionSpec) error {
 	if now != dialled {
 		return fmt.Errorf("%s: [hosts.%s] now names %s, but this session's workspace is on %s, and credentials are only ever sent to the machine a listed host names. %s. Point [hosts.%s] back at %s in the global config and try again",
 			refusal, name, now, dialled, untouched, name, dialled)
+	}
+	return nil
+}
+
+// hookAccountSendLicence is the provision_cmd half of accountSendLicence
+// (#5571 hook lane). A hook sandbox's machine is made per-session by the
+// project's provision_cmd — there is no listed name to re-resolve and nothing
+// that could re-point it, so the licence's live question is only the project
+// opt-in: [hook_credentials] agent, resolved for the session's own repository
+// at the moment of the send. The recorded AccountSyncTarget still carries the
+// provision_cmd record's machine — for refusal text and the same did-record-
+// the-transport invariant the listed arm checks.
+func hookAccountSendLicence(spec ProvisionSpec, refusal, untouched string) error {
+	dialled := spec.AccountSyncTarget
+	if dialled.isZero() {
+		return fmt.Errorf("%s: this session did not record where its transport connects, so af cannot tell that it is the machine provision_cmd returned. %s. %s",
+			refusal, accountInvariantBug, untouched)
+	}
+	resolved, err := resolveRepoConfig(spec.RepoRoot)
+	if err != nil {
+		return fmt.Errorf("%s: the project's config could not be read to check that it still opts hook sandboxes in: %w. %s. Correct the config and try again",
+			refusal, err, untouched)
+	}
+	if resolved == nil || !resolved.HookCredentials.Agent {
+		return fmt.Errorf("%s: this project no longer opts provision_cmd hook sandboxes into the session's account (hook_credentials.agent is off). %s. Re-enable it (`af config set hook_credentials.agent true`, or --project %s for this project only) and try again",
+			refusal, untouched, shellQuote(spec.RepoRoot))
 	}
 	return nil
 }

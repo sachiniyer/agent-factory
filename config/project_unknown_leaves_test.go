@@ -295,6 +295,9 @@ func TestProjectPersonalAllowedTableLeavesMatchStruct(t *testing.T) {
 			"max_moves_window": true, "refused_backoff": true,
 			"on_failure": true, "report_to": true,
 		},
+		"hook_credentials": {
+			"agent": true,
+		},
 	}
 	assert.Equal(t, want, projectPersonalAllowedTableLeaves,
 		"projectPersonalAllowedTableLeaves must match the personal table types' struct tags")

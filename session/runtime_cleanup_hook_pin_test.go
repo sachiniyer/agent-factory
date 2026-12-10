@@ -61,7 +61,7 @@ func hookPinnedProvisionSession(t *testing.T, deleteBody string) (inst *Instance
 		ID:              t.Name() + "-id",
 		Title:           t.Name(),
 		Path:            "/repo",
-		backend:         p.provisionedBackend(),
+		backend:         p.provisionedBackend(&sandboxProvisioner{spec: ProvisionSpec{Title: t.Name()}}),
 		runtimeTeardown: live,
 		userKilled:      true,
 	}, dir, filepath.Join(h.dir, "delete-ran.log")

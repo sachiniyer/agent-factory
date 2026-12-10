@@ -1,0 +1,86 @@
+package daemon
+
+import (
+	"strings"
+
+	"github.com/sachiniyer/agent-factory/session"
+)
+
+// The hook lane's creator rule (#5571), the account counterpart of
+// refuseCredentialedHookCreate (the push lane's).
+//
+// hook_credentials.agent lends a project's provision_cmd hook sandboxes the
+// SESSION'S credential account — the same synced scope a listed host's
+// account gets (W7.3), on a machine provision_cmd made for the session. When a
+// sandbox-credentialed create would land an account-bearing hook session, the
+// creator must be a session the operator's own rules would lend an account
+// to: a session that cannot hold the account must not launder it through a
+// child it creates and then prompts — the same caller-side check
+// refusePushEscalation applies to push credentials, on the create itself.
+//
+// accountCarriedForPlacement is session.AccountCarriedForType behind a var so
+// a test can answer the licence question without provisioning a host or
+// writing config files.
+var accountCarriedForPlacement = session.AccountCarriedForType
+
+// hookAgentLicenceForRoot reports whether a hook session created in the project
+// owning root would land credentialed — the project opted its provision_cmd
+// hook sandboxes in (hook_credentials.agent) AND runs the provision_cmd
+// contract, the one mode af itself provisions on the hook's behalf (#2847).
+// It is the SAME predicate the session package's admission gate applies,
+// resolved live per create: a licence revoked between this check and the
+// provision's own read is refused there too (hookAccountSendLicence).
+var hookAgentLicenceForRoot = func(root string) bool {
+	if strings.TrimSpace(root) == "" {
+		return false
+	}
+	carried, err := accountCarriedForPlacement("remote", root, "")
+	return err == nil && carried
+}
+
+// accountHoldable reports whether inst's own placement could carry an account
+// under the live licence — the caller-side half of the creator rule:
+//
+//   - a docker session mounts the operator's account registry: it already
+//     holds the very thing a hook child would be sent;
+//   - an ssh session holds it when its recorded host pick still resolves to a
+//     listed host — the same live licence every send re-checks (#7342), so a
+//     delisted host withdraws the answer rather than grandfathering it;
+//   - a hook session holds it when its own project's licence still stands —
+//     a credentialed hook lane may dispatch further credentialed lanes;
+//   - a sandbox.ssh session and anything else: never carried, never holdable.
+//
+// A non-nil error — the licence could not be determined, #7078 — is read as
+// not holdable: a rule that exists to refuse must fail closed.
+func (m *Manager) accountHoldable(inst *session.Instance) bool {
+	if inst == nil {
+		return false
+	}
+	carried, err := accountCarriedForPlacement(instanceBackendType(inst), inst.Path, inst.Host)
+	return err == nil && carried
+}
+
+const refuseAgentCredentialedHookCreateText = "this project lends its provision_cmd hook sandboxes the session's credential account (hook_credentials.agent), and a session that could not itself carry an account — one without an account-scoped placement, or on a machine af won't license for it — cannot create one; dispatch the lane from the operator's own session or an eligible one"
+
+// refuseAgentCredentialedHookCreate is refuseCredentialedHookCreate's account
+// counterpart, applied to the create itself: the create ran past
+// checkSandboxCreate's shape rules and applyDefaultAccount resolved an account
+// the project would carry onto the hook sandbox. A caller on the daemon box —
+// a local session, the operator's own code — lends nothing the box does not
+// already hold. An off-box caller may dispatch a credentialed hook lane only
+// when its own placement could carry the account (accountHoldable); anything
+// else — a session on an unlisted machine, one whose project does not opt in,
+// a row that is gone — must not launder the account through a session it
+// creates and then prompts.
+func (m *Manager) refuseAgentCredentialedHookCreate(owner string) error {
+	m.mu.Lock()
+	caller, _ := m.trackedSessionByIDLocked(owner)
+	m.mu.Unlock()
+	if caller != nil && !offBoxBackendType(instanceBackendType(caller)) {
+		return nil
+	}
+	if m.accountHoldable(caller) {
+		return nil
+	}
+	return sandboxRefusal(refuseAgentCredentialedHookCreateText)
+}

@@ -181,6 +181,11 @@ func (i *Instance) sandboxProvisioner() *sandboxProvisioner {
 		return b.provisioner
 	case *sshBackend:
 		return b.provisioner
+	case *HookBackend:
+		// A provision_cmd hook session's workspace lives on the sandboxProvisioner
+		// its transport was built through (#2847); nil for launch_cmd and for a
+		// tombstone rebuilt from the cleanup record, which compose no transport.
+		return b.sandbox
 	}
 	return nil
 }

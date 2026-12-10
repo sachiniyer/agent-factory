@@ -118,6 +118,10 @@ var keyEffectClasses = map[string]EffectClass{
 	// --project write never reaches the daemon, and its notice says what happens
 	// instead (projectConfigEffectNotice in commands/configcmd.go).
 	"account_handoff": EffectAppliedLive,
+	// The account-sync licence re-resolves the session's own project config at
+	// every send (#5571 hook lane), so a save is in force for the very next
+	// send — same live posture as the hosts opt-ins beside it.
+	"hook_credentials": EffectAppliedLive,
 	// Next daemon start — the daemon reads these once, at startup.
 	"branch_prefix": EffectNextDaemonStart,
 	// The watcher supervisor snapshots this cap when the daemon constructs it;

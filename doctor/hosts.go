@@ -20,6 +20,7 @@ import (
 
 // checkListedHosts reports each listed host's probe result.
 func checkListedHosts(ctx *scanContext, report *Report, cfg *config.Config, health daemon.HealthStatus) {
+	reportHookCredentialOptIn(report, cfg)
 	if cfg == nil || len(cfg.Hosts) == 0 {
 		return
 	}
@@ -75,6 +76,20 @@ func checkListedHosts(ctx *scanContext, report *Report, cfg *config.Config, heal
 		reportPushCredentialBlockers(report, name, h.PushCredentialBlockers)
 	}
 	reportPushCredentialBlockers(report, "sandbox.ssh target", resp.SandboxPushCredentialBlockers)
+}
+
+// reportHookCredentialOptIn shows the global [hook_credentials] opt-in and its
+// scope (#5571): while it is on, a provision_cmd hook sandbox in a licensed
+// project carries the session's registered account in a per-session synced
+// scope — synced in at provision, refreshed back to the registry while the
+// session lives, removed at teardown. A personal project value narrows or
+// widens it per project (`af config get --project <path> hook_credentials.agent`).
+func reportHookCredentialOptIn(report *Report, cfg *config.Config) {
+	if cfg == nil || !cfg.HookCredentials.Agent {
+		return
+	}
+	report.Info(sectionRemote, "hook_credentials.agent",
+		"on: provision_cmd hook sandboxes in a licensed project carry the session's account in a per-session synced scope (refreshes write back to the registry; the scope is removed at teardown); a project may override it (`af config get --project <path> hook_credentials.agent`)")
 }
 
 // reportPushCredentialBlockers names each session that keeps a push-licensed

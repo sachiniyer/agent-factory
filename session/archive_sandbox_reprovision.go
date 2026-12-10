@@ -146,6 +146,14 @@ func (i *Instance) reprovisionRemoteOpts(adopt *AdoptSpec, replacePreserved bool
 			// would run the session on the host's own login (or another account) while
 			// the row still reports this one. Refused BEFORE anything is reaped, so the
 			// old runtime stays recoverable.
+			if kind == BackendHook {
+				// A hook session names no host — its licence is the project's
+				// hook_credentials.agent opt-in, and that is what can lapse. The
+				// remedy names the opt-in, not a host list it never read.
+				return fmt.Errorf("cannot re-provision session %q: it runs under account %q, but this project no longer opts provision_cmd hook sandboxes into carrying an account (hook_credentials.agent is off, or the project is not on the provision_cmd contract), so the account cannot be synced; "+
+					"re-enable it (`af config set hook_credentials.agent true`, or --project %s for this project only) and try again. af does not restore a session under another identity or without its account, so the only other way out is `af sessions kill %s`, which removes the session; copy or push any unpushed work off the machine first",
+					i.Title, accountName, shellQuote(i.Path), shellQuote(i.Title))
+			}
 			return fmt.Errorf("cannot re-provision session %q: it runs under account %q, but its target %s is not a host in the global host list, so the account cannot be synced; "+
 				"re-add the host under [hosts.<name>] (it is recorded as %q) and try again. af does not restore a session under another identity or without its account, so the only other way out is `af sessions kill %s`, which removes the session; copy or push any unpushed work off the host first",
 				i.Title, accountName, string(kind), i.Host, shellQuote(i.Title))

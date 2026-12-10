@@ -588,6 +588,18 @@ var configManifest = []ManifestEntry{
 		Formats:    formatTOMLJSON,
 	},
 	{
+		Key:        "hook_credentials",
+		Type:       "table",
+		Default:    "no table · nothing is lent",
+		Purpose:    "Credential opt-ins for remote_hooks provision_cmd sandboxes (#5571): agent syncs the session's registered account into the per-session scope on the host provision_cmd returns — the same W7.3 write-back/reconcile/teardown mechanism a listed host gets (a parallel lane adds push) · global or personal per-project, never checked in: whose credentials a machine may borrow is identity policy, the #3174 boundary.",
+		Tier:       TierAdvanced,
+		Settable:   true,
+		Sources:    sourceGlobalPersonal,
+		Precedence: precedenceGlobalPersonal,
+		Merge:      MergeTableByField,
+		Formats:    formatTOMLOnly,
+	},
+	{
 		Key:        "hosts",
 		Type:       "table",
 		Default:    "none",

@@ -1754,14 +1754,16 @@ skip is not silent: the session row carries one `agent:file: <reason>` entry per
 skipped file in `agent_config_skipped`, surfaced on `af sessions get`, the TUI row,
 and the web view until a later provision or account swap places every file.
 
-Not yet built: an opt-in for `provision_cmd` (remote-hook) hosts — they are not
-`[hosts.<name>]` entries, so an account is never synced to one. The decided
-shape is a `[hook_credentials]` table holding exactly two booleans —
-`agent = true` gates agent-credential sync to `provision_cmd` hosts for
-whichever agent the session runs, and `push` (added by a separate lane) does
-the same for push credentials. It is settable only in the global config or a
-personal project config (a checked-in value is a load error); see the tracking
-comment on #5571.
+On a `provision_cmd` (remote-hook) sandbox the same scope needs its own opt-in:
+the machine is not a `[hosts.<name>]` entry, so no host row can license it.
+`[hook_credentials] agent = true` lends the project's provision_cmd hook
+sandboxes the session's registered account — synced in at provision, refreshed
+back to the registry while the session lives, removed at teardown. Set it in
+the global config, or narrower in a personal project config (`af config set
+--project <path> hook_credentials.agent true`); a checked-in value is a load
+error. The key covers whichever agent the session runs. The table's second
+boolean, `push` (push credentials), is added by a separate lane; see the
+tracking comment on #5571.
 
 ## Push credentials (listed hosts)
 

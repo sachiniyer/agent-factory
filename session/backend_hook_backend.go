@@ -146,6 +146,20 @@ func (hookRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 		// The ssh-host contract (#2847): the script makes a machine and says how
 		// to reach it; af runs the agent-server itself over the sandbox transport.
 		// Teardown is still delete_cmd, so the reap path below is shared verbatim.
+		//
+		// AccountSyncHook is set HERE, on the resolved proof of the contract, so
+		// a spec field never stands in for it: only this path — never launch_cmd —
+		// is a provision af performs on the hook's behalf. It records the account-
+		// sync licence the project's own config grants (#5571): the session's
+		// project's opt-in, never the global file's alone — a personal project
+		// layer narrows or widens it per project, and every send re-reads it.
+		// AgentConfigFiles rides the same licence exactly as it does a listed
+		// host's: the operator's declared agent config is placed into the synced
+		// scope and nowhere else (W7.7).
+		p.spec.AccountSyncHook = resolved.HookCredentials.Agent
+		if p.spec.AccountSyncHook {
+			p.spec.AgentConfigFiles = append([]string(nil), resolved.Config.SandboxAgentConfig...)
+		}
 		return p.provisionHostOrReap()
 	}
 	return p.provisionOrReap()
@@ -748,6 +762,14 @@ type HookBackend struct {
 	// identity. Both are nil for an ordinary inert backend.
 	provisioner *hookProvisioner
 	cleanup     *HookRuntimeCleanupData
+	// sandbox is the sandboxProvisioner a provision_cmd session's transport was
+	// built through (#2847). It owns the remote workspace — the synced account
+	// scope, the tunnel, the launch state — so the reconcile sweep, an off-box
+	// account handoff, the archive's credential release and the teardown all go
+	// through it exactly as they do on ssh/sandbox (Instance.sandboxProvisioner
+	// reaches it). nil on a launch_cmd session and on a rebuilt tombstone: those
+	// paths compose no ssh transport, so they have no workspace to answer for.
+	sandbox *sandboxProvisioner
 }
 
 var _ Backend = (*HookBackend)(nil)

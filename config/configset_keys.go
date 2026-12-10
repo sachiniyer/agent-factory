@@ -238,6 +238,12 @@ var settableKeySpecs = map[string]settableKeySpec{
 		"on_failure":           {kind: cfgString, validate: validateAccountHandoffLeaf},
 		"report_to":            {kind: cfgString},
 	}},
+	// The [hook_credentials] table (#5571) — the per-send-checked opt-in for
+	// lending the session's registered account to provision_cmd hook sandboxes.
+	// A parallel lane adds `push`; nothing here reserves it beyond this note.
+	"hook_credentials": {structured: true, subkeys: map[string]settableLeafSpec{
+		"agent": {kind: cfgBool},
+	}},
 }
 
 func requirePositiveInt(name, v string) error {

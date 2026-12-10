@@ -191,6 +191,16 @@ type ProvisionSpec struct {
 	// Required with a non-empty Account on the ssh kind; empty otherwise (docker
 	// carries an account by mount and has no host).
 	AccountHost string
+	// AccountSyncHook is the OTHER account-sync licence (#5571 hook lane): a
+	// provision_cmd hook sandbox has no listed host, so its licence is the
+	// session's own project opting in — hook_credentials.agent, recorded on the
+	// spec when the runtime resolved it under the provision_cmd contract (the
+	// one path af provisions on the hook's behalf; launch_cmd is never
+	// licensed). Like AccountSyncHost it only records that the licence was
+	// seen: every send re-asks the live opt-in (accountSendLicence), while a
+	// revoked opt-in still leaves read-back and removal licensed, so the
+	// credentials it synced can leave the machine.
+	AccountSyncHook bool
 	// PushCredentials is the operator's opt-in to push credentials for this
 	// provision's target (#5571 W7.8): set only by a runtime, from global config —
 	// the ssh runtime from the listed host's push_credentials, the sandbox runtime

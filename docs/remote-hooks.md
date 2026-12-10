@@ -298,6 +298,34 @@ Because the session is driven through a real `af agent-server`, a remote-hook se
 - **Preview / liveness / prompt delivery** go over the same REST surface.
 - The agent-server drives the terminal surface, so a remote session gets its Agent tab with no per-config gating. A current agent-server advertises a `tab-api` feature, which lifts `TabManagement` for the remote workspace and runs **shell and process tabs on the session's host** (the daemon keeps a tmux-less roster row whose data plane is the id-addressed stream); only an older host lacking that advertisement keeps the daemon-side-worktree refusal for those PTY-backed kinds. A VS Code tab runs on the session's host and is relayed to the daemon (needs the `editor` health feature); an external HTTPS web tab is metadata-only and is admitted; a **loopback** web target is admitted through the agent-server's port relay (`--port` previews the workspace's own loopback). A **docs** tab is admitted on every backend — it edits a proposal in the daemon's own store, so the workspace's location does not matter. The remaining refusals are the web-target checks that precede the scheme test: browser-loopback shorthands such as `http://127.1` and unspecified addresses such as `http://0.0.0.0` are refused (an HTTPS variant of either is refused too, because the host check runs before the scheme), and beyond those only external **plain-HTTP** targets remain refused (see [backends.md](backends.md)).
 
+## The session's credential account on a `provision_cmd` sandbox
+
+A `provision_cmd` machine af makes is eligible for the same per-session
+**account sync** a host in the global `[hosts.<name>]` list carries (#5571):
+the session's registered account is placed into the session's own scope at
+provision, refreshed back to the registry while the session lives, and removed
+at teardown. A hook machine is not a listed host, so it needs its own opt-in —
+`[hook_credentials] agent`, set in the global config or narrowed per project in
+its personal project config (`af config set --project <path>
+hook_credentials.agent false`); a checked-in value is a load error, because
+whose identity a machine may hold is never a repository's choice.
+
+With the opt-in on, `af sessions create --account work` (or a project's
+`default_accounts` entry) on a `provision_cmd` repo carries the account onto
+the machine the hook returned — the record's own `host`/`port`/`user` is the
+send target; there is no listed name to resolve. The licence is re-read at
+every send, so revoking the opt-in stops the next send while the read-back and
+teardown removal stay licensed for the recorded machine — the credentials
+already placed can still leave it. Without the opt-in a create that names an
+account is refused naming `hook_credentials.agent`, before any hook script
+runs. The opt-in covers whichever agent the session runs, and applies only to
+`provision_cmd` — a `launch_cmd` hook builds its own environment, so nothing is
+sent to it.
+
+See [backends.md](backends.md#session-scoped-account-sync-listed-hosts) for the
+account-sync mechanics the hook lane shares, and [configuration.md](configuration.md)
+for the key's full layering rules.
+
 ## Archive and restore
 
 Durability lives in **GitHub, not the sandbox** (the epic's push/pull-branch model), identical to docker (an `ssh`/`sandbox` session preserves its workspace by default instead):

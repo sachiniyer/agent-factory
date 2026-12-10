@@ -1,0 +1,254 @@
+package session
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/agentaccount"
+	"github.com/sachiniyer/agent-factory/session/tmux"
+)
+
+// The hook lane's licence (#5571): a project's [hook_credentials] agent opts
+// its provision_cmd hook sandboxes into the same per-session account sync a
+// listed host carries — resolved live, at every send, for the session's own
+// project. These tests pin the licence's shape: WHICH projects carry, what the
+// spec records, what a revoked opt-in refuses, and that the workspace the sync
+// lives on stays reachable for the reconcile sweep and teardown.
+
+// hookRepo registers an in-repo remote_hooks table for the test repo — the
+// contract half of the licence (provision_cmd vs launch_cmd). The opt-in half
+// is written by optInHookAgent, through the real config save path.
+func hookRepo(t *testing.T, fields map[string]any) string {
+	t.Helper()
+	repo := initTempGitRepo(t)
+	writeInRepoConfig(t, repo, fields)
+	return repo
+}
+
+// optInHookAgent writes the global config with hook_credentials.agent set to
+// on — the same file `af config set hook_credentials.agent` maintains.
+func optInHookAgent(t *testing.T, on bool) {
+	t.Helper()
+	cfg, err := config.LoadConfig()
+	require.NoError(t, err)
+	cfg.HookCredentials.Agent = on
+	require.NoError(t, config.SaveConfig(cfg))
+}
+
+// The licence is the project opt-in AND the provision_cmd contract, read
+// together: an opted-in provision_cmd project carries; an opted-out one and a
+// launch_cmd-only one do not — a launch_cmd project has no af-made synced scope
+// to put an account in.
+func TestHookAccountCarriedIsTheOptInAndTheContract(t *testing.T) {
+	listBox1(t)
+	prov := hookRepo(t, map[string]any{"remote_hooks": map[string]any{
+		"provision_cmd": "/bin/true", "delete_cmd": "/bin/true"}})
+	launch := hookRepo(t, map[string]any{"remote_hooks": map[string]any{
+		"launch_cmd": "/bin/true", "delete_cmd": "/bin/true"}})
+
+	optInHookAgent(t, true)
+	carried, err := hookAccountCarried(prov)
+	require.NoError(t, err)
+	assert.True(t, carried, "an opted-in provision_cmd project carries the account")
+
+	carried, err = hookAccountCarried(launch)
+	require.NoError(t, err)
+	assert.False(t, carried, "a launch_cmd project is never carried — af provisions nothing on its behalf")
+
+	optInHookAgent(t, false)
+	carried, err = hookAccountCarried(prov)
+	require.NoError(t, err)
+	assert.False(t, carried, "the opt-in off is a determined no, not an error")
+}
+
+// A personal project layer narrows the global opt-in per project — the licence
+// is the session's OWN project's answer, so global on + project off is off.
+func TestHookAccountCarriedFollowsThePersonalProjectLayer(t *testing.T) {
+	listBox1(t)
+	repo := hookRepo(t, map[string]any{"remote_hooks": map[string]any{
+		"provision_cmd": "/bin/true", "delete_cmd": "/bin/true"}})
+	optInHookAgent(t, true)
+
+	p, err := config.RegisterProject(repo)
+	require.NoError(t, err)
+	path, err := config.ProjectConfigTomlPath(p.ID)
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	require.NoError(t, os.WriteFile(path, []byte("[hook_credentials]\nagent = false\n"), 0o600))
+
+	carried, err := hookAccountCarried(repo)
+	require.NoError(t, err)
+	assert.False(t, carried, "a personal project layer that says agent = false narrows the global opt-in")
+}
+
+// accountCarriedHost's hook arm: the admission gate's single licence read lands
+// the hook answer, and it names no host — a hook session's machine is named by
+// provision_cmd, never by a host list.
+func TestAccountCarriedHostAnswersForTheHookKind(t *testing.T) {
+	listBox1(t)
+	repo := hookRepo(t, map[string]any{"remote_hooks": map[string]any{
+		"provision_cmd": "/bin/true", "delete_cmd": "/bin/true"}})
+	optInHookAgent(t, true)
+
+	host, carried, err := accountCarriedHost(BackendHook, repo, "")
+	require.NoError(t, err)
+	assert.True(t, carried)
+	assert.Empty(t, host, "a hook placement records no listed host — there is none")
+}
+
+// The spec's own record of the licence: the workspace answers
+// accountSyncApplies on AccountSyncHook alone — no listed name — while an
+// unflagged workspace still refuses without a listed host.
+func TestAccountSyncAppliesReadsTheHookLicence(t *testing.T) {
+	acct := writeAccount(t, "claude", testSecretA)
+	w := &sandboxWorkspace{shell: localShell{}, SessionDir: t.TempDir(),
+		spec: ProvisionSpec{Account: acct, AccountSyncHook: true,
+			AccountSyncTarget: accountSyncTarget{Host: "made.example", Port: 22, User: "dev"}}}
+	ok, err := w.accountSyncApplies()
+	require.NoError(t, err)
+	assert.True(t, ok, "AccountSyncHook is the licence a provision_cmd sandbox carries")
+
+	plain := &sandboxWorkspace{spec: ProvisionSpec{Account: acct}}
+	ok, err = plain.accountSyncApplies()
+	assert.False(t, ok)
+	require.ErrorContains(t, err, "not in the global host list",
+		"without the hook record or a listed name there is no licence")
+}
+
+// A send over the hook licence re-reads the project's opt-in at the send — the
+// same refuse-at-the-send rule the listed arm keeps (#7342): a revoked opt-in
+// stops the next send while the read-back stays licensed for the recorded
+// machine, so the credentials already placed can still leave it.
+func TestHookSendLicenceIsReReadAtEverySend(t *testing.T) {
+	acct := writeAccount(t, "claude", testSecretA)
+	repo := hookRepo(t, map[string]any{"remote_hooks": map[string]any{
+		"provision_cmd": "/bin/true", "delete_cmd": "/bin/true"}})
+	optInHookAgent(t, true)
+	sh := &recordingShell{}
+	w := &sandboxWorkspace{shell: sh, SessionDir: t.TempDir(), spec: ProvisionSpec{
+		RepoRoot: repo, Account: acct, AccountSyncHook: true,
+		AccountSyncTarget: accountSyncTarget{Host: "made.example", Port: 22, User: "dev"}}}
+
+	require.NoError(t, w.syncAccountIn(time.Second))
+	assert.Len(t, sh.scripts, 1, "control: the opted-in send lands")
+
+	// The opt-in is revoked. Read-back/removal stay licensed — they are how
+	// the placed credentials come home — but the next send is refused, and
+	// nothing reaches the transport for it.
+	optInHookAgent(t, false)
+	sh.scripts, sh.stdin = nil, nil
+	ok, err := w.accountSendApplies()
+	assert.False(t, ok)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "hook_credentials.agent")
+	assert.Contains(t, err.Error(), "Nothing was sent")
+	ok, err = w.accountSyncApplies()
+	require.NoError(t, err)
+	assert.True(t, ok, "the read-back stays licensed — the credentials must be able to leave")
+}
+
+// A hook spec that recorded no machine answers for nothing — the same
+// did-record-the-transport invariant the listed arm's zero-target case holds.
+func TestHookSendLicenceRequiresARecordedTarget(t *testing.T) {
+	acct := writeAccount(t, "claude", testSecretA)
+	repo := hookRepo(t, map[string]any{"remote_hooks": map[string]any{
+		"provision_cmd": "/bin/true", "delete_cmd": "/bin/true"}})
+	optInHookAgent(t, true)
+	sh := &recordingShell{}
+	w := &sandboxWorkspace{shell: sh, SessionDir: t.TempDir(), spec: ProvisionSpec{
+		RepoRoot: repo, Account: acct, AccountSyncHook: true}}
+	err := w.syncAccountIn(time.Second)
+	require.Error(t, err)
+	assert.Empty(t, sh.scripts, "nothing is sent before the refusal")
+	assert.Contains(t, err.Error(), "did not record where its transport connects")
+	assert.Contains(t, err.Error(), "bug in af")
+}
+
+// The admission gate to the provision: a --account create on the hook backend
+// is carried when the project opts in AND is on the provision_cmd contract —
+// the spec the runtime provisions with then records the licence
+// (AccountSyncHook) and the machine provision_cmd returned
+// (AccountSyncTarget), the two facts every later send re-checks. The create
+// stops at the ssh transport (made.example dials nothing) — after the spec is
+// captured, so what it proves is what the provision was HANDED.
+func TestHookProvisionArmsTheSpecWithTheSyncLicence(t *testing.T) {
+	listBox1(t)
+	dir := t.TempDir()
+	provPath := filepath.Join(dir, "provision.sh")
+	delPath := filepath.Join(dir, "delete.sh")
+	record := `{"host":"made.example","port":2222,"user":"dev","host_key":"ssh-ed25519 AAAAZmFrZS1rZXktdGhhdC1pcy1ub3QtcmVhbA=="}`
+	require.NoError(t, os.WriteFile(provPath, []byte("#!/bin/sh\nprintf '%s' '"+record+"'\n"), 0o755))
+	require.NoError(t, os.WriteFile(delPath, []byte("#!/bin/sh\nexit 0\n"), 0o755))
+	repo := initTempGitRepo(t)
+	runGit(t, repo, "remote", "add", "origin", "https://example.invalid/fixture.git")
+	writeInRepoConfig(t, repo, map[string]any{"remote_hooks": map[string]any{
+		"provision_cmd": provPath, "delete_cmd": delPath}})
+	optInHookAgent(t, true)
+	home, err := config.GetConfigDir()
+	require.NoError(t, err)
+	_, err = agentaccount.Register(home, "claude", "work")
+	require.NoError(t, err)
+	// af's own binary is the test binary — provision never streams it, the
+	// transport refuses first.
+	prevBin := sshSelfBinary
+	sshSelfBinary = func() (string, error) { return "/bin/true", nil }
+	t.Cleanup(func() { sshSelfBinary = prevBin })
+	var captured ProvisionSpec
+	prevProv := newHookSandboxProvisioner
+	newHookSandboxProvisioner = func(spec ProvisionSpec, sshCmd, afBin, program string) *sandboxProvisioner {
+		captured = spec
+		return prevProv(spec, sshCmd, afBin, program)
+	}
+	t.Cleanup(func() { newHookSandboxProvisioner = prevProv })
+
+	_, err = NewInstance(InstanceOptions{Title: "hooked", Path: repo, Program: tmux.ProgramClaude,
+		Backend: BackendHook, Account: "work", SandboxCredentials: &recorder{}})
+	require.Error(t, err, "the transport to made.example cannot come up — the create stops there, not at the licence")
+	require.NotEmpty(t, captured.Account.Dir, "the account was resolved onto the spec — admission carried it")
+	assert.True(t, captured.AccountSyncHook, "the licence the runtime resolved is on the spec")
+	assert.Equal(t, "made.example", captured.AccountSyncTarget.Host)
+	assert.Equal(t, 2222, captured.AccountSyncTarget.Port)
+	assert.Equal(t, "dev", captured.AccountSyncTarget.User,
+		"the provision record's machine is the send target — there is no listed name to re-resolve")
+
+	// And the NEGATIVE half of admission: the same create without the opt-in is
+	// refused before any hook script runs — the account has nowhere licensed
+	// to go.
+	optInHookAgent(t, false)
+	provRan := filepath.Join(dir, "provision-ran.log")
+	require.NoError(t, os.WriteFile(provPath, []byte("#!/bin/sh\ntouch '"+provRan+"'\nprintf '%s' '"+record+"'\n"), 0o755))
+	_, err = NewInstance(InstanceOptions{Title: "hooked2", Path: repo, Program: tmux.ProgramClaude,
+		Backend: BackendHook, Account: "work", SandboxCredentials: &recorder{}})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "hook_credentials.agent",
+		"the refusal names the opt-in the project must set")
+	assert.NoFileExists(t, provRan, "and provision_cmd never ran for it")
+}
+
+// A provision_cmd session's workspace lives on the sandboxProvisioner its
+// transport was built through: the backend retains it so the reconcile sweep,
+// an off-box handoff, the archive's credential release and the teardown all
+// reach it. A launch_cmd-shaped backend (nil) answers nil, not a crash.
+func TestProvisionedHookSessionKeepsItsWorkspaceProvisioner(t *testing.T) {
+	sp := &sandboxProvisioner{spec: ProvisionSpec{Title: "hooked"}}
+	p := newHookProvisioner(hookState{}, "hooked")
+	p.hooks.DeleteCmd = "/bin/true"
+	p.hooks.ProvisionCmd = "/bin/true"
+	b := p.provisionedBackend(sp)
+	hook, ok := b.(*HookBackend)
+	require.True(t, ok)
+	assert.Same(t, sp, hook.sandbox, "the backend retains the workspace provisioner")
+	inst := &Instance{backend: b}
+	assert.Same(t, sp, inst.sandboxProvisioner(),
+		"the account paths reach the session's workspace through it")
+
+	inert := &Instance{backend: newHookProvisioner(hookState{}, "idle").provisionedBackend(nil)}
+	assert.Nil(t, inert.sandboxProvisioner(),
+		"a hook backend without a workspace answers nil — the unprovisioned-hook answer")
+}

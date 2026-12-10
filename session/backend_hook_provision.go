@@ -297,6 +297,27 @@ func (p *hookProvisioner) provisionHost() (ProvisionResult, error) {
 	if err != nil {
 		return ProvisionResult{}, fmt.Errorf("backend=hook: provision_cmd returned an unusable address: %w", err)
 	}
+	// The machine this session's transport logs in to, recorded the way a listed
+	// host's target is (accountSendLicence, #7342): there is no listed name to
+	// re-resolve — provision_cmd made this machine for this session — so the
+	// record's own host/port/user is the whole identity. The live licence check
+	// below asks the OTHER half of the ssh question: does the project still opt
+	// in (hook_credentials.agent). Asked before the transport exists, so a
+	// refused send never runs a remote command — the same refuse-before-contact
+	// ordering sshProvisionHost keeps.
+	if port == 0 {
+		port = sshDefaultPort
+	}
+	p.spec.AccountSyncTarget = accountSyncTarget{
+		Host: strings.ToLower(host),
+		Port: port,
+		User: strings.TrimSpace(record.User),
+	}
+	if p.spec.Account.Dir != "" {
+		if lerr := accountSendLicence(p.spec); lerr != nil {
+			return ProvisionResult{}, fmt.Errorf("backend=hook: %w", lerr)
+		}
+	}
 	dir, err := hookProvisionSessionDir(p.slug)
 	if err != nil {
 		return ProvisionResult{}, fmt.Errorf("backend=hook: %w", err)
@@ -361,7 +382,7 @@ func (p *hookProvisioner) provisionHost() (ProvisionResult, error) {
 		return errors.Join(sandboxErr, hookErr)
 	}
 	res.Teardown = teardown
-	res.Backend = p.provisionedBackend()
+	res.Backend = p.provisionedBackend(sp)
 	removeKnownHostsOnFailure = false
 	return res, nil
 }
@@ -438,7 +459,14 @@ func restoredHookProvisionTeardown(reap func() error, slug, title string) func()
 // Split out so a test drives the real constructor rather than a restatement of
 // it: asserting on a hand-built HookBackend would pass even if provisionHost
 // returned the sandbox one.
-func (p *hookProvisioner) provisionedBackend() Backend {
+//
+// sp is the sandboxProvisioner the transport was provisioned through — the
+// session's account workspace, tunnel and remote directory live on it. The
+// backend retains it so the reconcile sweep, the account handoff, the archive's
+// credential release and the teardown all reach the same workspace the
+// provision synced into (Instance.sandboxProvisioner). launch_cmd sessions
+// have none — a nil sp is the unprovisioned-hook answer.
+func (p *hookProvisioner) provisionedBackend(sp *sandboxProvisioner) Backend {
 	cleanup := p.cleanupData()
 	// The one place this claim is made, and the only path entitled to make it:
 	// provisionHost reaches here solely after hookProvisionKnownHosts wrote the
@@ -458,6 +486,7 @@ func (p *hookProvisioner) provisionedBackend() Backend {
 		remoteAgentBackend: remoteAgentBackend{resolvedProgram: p.environmentProgram()},
 		provisioner:        p,
 		cleanup:            cleanup,
+		sandbox:            sp,
 	}
 }
 

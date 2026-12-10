@@ -93,7 +93,7 @@ func (w *sandboxWorkspace) accountSyncApplies() (bool, error) {
 	if w.spec.Account.Dir == "" {
 		return false, nil
 	}
-	if strings.TrimSpace(w.spec.AccountSyncHost) == "" {
+	if strings.TrimSpace(w.spec.AccountSyncHost) == "" && !w.spec.AccountSyncHook {
 		return false, fmt.Errorf("account %q is not synced: the target is not in the global host list, and credentials are only ever sent to a listed host; add the host under [hosts.<name>] or omit --account",
 			w.spec.Account.Name)
 	}

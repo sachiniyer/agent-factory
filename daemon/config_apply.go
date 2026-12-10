@@ -206,6 +206,14 @@ var keyDiff = map[string]func(a, b *config.Config) bool{
 	"account_handoff": func(a, b *config.Config) bool {
 		return !reflect.DeepEqual(a.AccountHandoff, b.AccountHandoff)
 	},
+	// hook_credentials is consulted at two live moments: the create path checks
+	// the resolved value before a hook session is staged with an account
+	// (refuseAgentCredentialedHookCreate), and hookAccountSendLicence re-reads
+	// the project's config on every account send. Neither caches a copy, so a
+	// changed table is applied — EffectAppliedLive (config/effect.go).
+	"hook_credentials": func(a, b *config.Config) bool {
+		return !reflect.DeepEqual(a.HookCredentials, b.HookCredentials)
+	},
 	// EffectNextDaemonStart keys — read once at startup.
 	"branch_prefix": func(a, b *config.Config) bool { return a.BranchPrefix != b.BranchPrefix },
 	// The watcher supervisor snapshots this cap when the daemon constructs it

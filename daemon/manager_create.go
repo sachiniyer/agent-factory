@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/agentproto"
@@ -83,6 +84,21 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 	// Account is left exactly as the client sent it.
 	if err := applyDefaultAccount(cfg, &req); err != nil {
 		return session.InstanceData{}, err
+	}
+	// The hook lane's creator rule (#5571): a create a sandbox credential
+	// dispatched on the hook backend lands the account it just resolved when
+	// the project lends provision_cmd hook sandboxes the account
+	// (hook_credentials.agent). A creator that could not itself hold the
+	// account must not launder it through a session it creates and then
+	// prompts — the same caller-side check refusePushEscalation applies, on
+	// the create itself. Placed HERE, after the account resolved and before
+	// reserveCreate commits a worktree or a machine, so a refusal costs
+	// nothing; createdBySandbox is stamped only by the scoped create path.
+	if req.createdBySandbox != "" && strings.TrimSpace(req.Backend) == "hook" &&
+		strings.TrimSpace(req.Account) != "" && hookAgentLicenceForRoot(req.RepoPath) {
+		if err := m.refuseAgentCredentialedHookCreate(req.createdBySandbox); err != nil {
+			return session.InstanceData{}, err
+		}
 	}
 	// The dispatch record (#8235 PR 3): the session's parent in the tree and
 	// the address its completion mail reports to. Resolved BEFORE
