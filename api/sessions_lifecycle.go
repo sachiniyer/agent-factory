@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"fmt"
 
 	"github.com/spf13/cobra"
@@ -113,7 +114,11 @@ re-hooked. A session run under a synced account starts a fresh conversation
 on that restore instead, since that account directory is removed on archive.
 If the host proves the workspace gone, restore re-provisions onto the
 recorded branch or fails. In-place (--here) sessions cannot be archived because af does not own
-their worktree. Local archives print the relocated worktree path on success.`,
+their worktree.
+
+On success the output is the archived session's record — the same JSON
+'af sessions get <title>' prints (status_name/liveness_name read "archived") —
+plus archived_path, the relocated worktree's location for a local archive.`,
 	Args: cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		log.Initialize(false)
@@ -196,7 +201,7 @@ their worktree. Local archives print the relocated worktree path on success.`,
 
 		// --self's reason for existing: same SIGHUP shield as kill (#5182).
 		defer ignoreTeardownHangup()()
-		archivedPath, workspace, err := archiveSessionViaDaemon(daemon.ArchiveSessionRequest{ID: sessionID, Title: title, RepoID: repoID, Push: sessionsArchivePush})
+		archivedPath, workspace, instance, err := archiveSessionViaDaemon(daemon.ArchiveSessionRequest{ID: sessionID, Title: title, RepoID: repoID, Push: sessionsArchivePush})
 		warning := ""
 		if err != nil && apiclient.IsMutationCommitted(err) {
 			warning = err.Error()
@@ -204,64 +209,172 @@ their worktree. Local archives print the relocated worktree path on success.`,
 			return jsonError(scope.nameMiss(title, err))
 		}
 
-		result := map[string]any{"ok": true, "title": title, "archived_path": archivedPath}
-		if warning != "" {
-			result["warning"] = warning
-		}
-		// Where an off-box session's work lives: the preserved directory on its
-		// host, or the pushed branch (#5571 W8.5). The daemon computes and
-		// returns this in the ArchiveSessionResponse, so thread it straight
-		// through — the snapshot read-back below cannot recover it for a
-		// sandbox caller: the daemon's sandbox projection
-		// (sandboxSafeInstanceData) strips ArchivedWorkspace from every row, so
-		// the only reachable route for an off-box --self archive can never see
-		// the field (#5804). Keep the read-back as a best-effort fallback for an
-		// older daemon whose response omits the additive field (gob/JSON
-		// additive safety); a local archive has none and the key is absent.
-		if workspace == nil {
-			workspace = archivedWorkspaceOf(repoID, sessionID, title)
-		}
-		if workspace != nil {
-			// A sandbox caller's ArchiveSession response passes through the
-			// sandbox response boundary (daemon/sandbox_scrub.go), which
-			// classifies ArchivedWorkspaceData.host and .dir as withheld and
-			// omits them (daemon/sandbox_classify.go): the sandbox must not
-			// learn the daemon host's layout. A non-push preserve then arrives
-			// as a non-nil workspace with only pushed:false, which looks
-			// complete but names no location. Say so instead of echoing the
-			// hollow object (#5804). A pushed branch is the sandbox's own repo
-			// data, so a push archive still names it. An operator's response
-			// carries host and/or dir verbatim and takes the plain path.
-			if !workspace.Pushed && workspace.Host == "" && workspace.Dir == "" {
-				result["archived_workspace"] = map[string]any{
-					"pushed":   false,
-					"withheld": true,
-					"note":     "the work was preserved on the session's host; its location is withheld from sandbox callers",
+		// Print the archived session's record the way `af sessions get` does
+		// (#8260): bare in text mode, envelope-wrapped under --json — so
+		// status_name/liveness_name read "archived" without a follow-up get.
+		// The daemon returns the committed row in the response; a daemon that
+		// predates the field leaves it empty, and the fallback is the same
+		// snapshot read-back that resolves the get. For --self the pane is
+		// already torn down by the time this prints: the read is a plain
+		// no-spawn snapshot (the daemon is local or the credential stays
+		// valid), and a dead pty merely drops the write.
+		record := &instance
+		if record.Title == "" || workspace == nil {
+			if rb := archivedRecordOf(repoID, sessionID, title); rb != nil {
+				if record.Title == "" {
+					record = rb
 				}
-			} else {
-				result["archived_workspace"] = workspace
+				if workspace == nil {
+					workspace = rb.ArchivedWorkspace
+				}
 			}
 		}
-		return jsonOut(result)
+		if record.Title == "" {
+			// No record from either source (an old daemon plus an unreadable
+			// snapshot): keep the pre-#8260 summary so success still reports.
+			result := map[string]any{"ok": true, "title": title, "archived_path": archivedPath}
+			if warning != "" {
+				result["warning"] = warning
+			}
+			if workspace != nil {
+				result["archived_workspace"] = archiveWorkspaceOutput(workspace)
+			}
+			return jsonOut(result)
+		}
+		return jsonOut(archiveRecordOutput{
+			record:       record,
+			archivedPath: archivedPath,
+			workspace:    archiveWorkspaceMember(record, workspace),
+			warning:      warning,
+		})
 	},
 }
 
-// archivedWorkspaceOf reads back where an archived off-box session's work lives.
-// Best-effort: any read failure just omits the additive field.
-func archivedWorkspaceOf(repoID, sessionID, title string) *session.ArchivedWorkspaceData {
+// archivedRecordOf reads back the archived session's row the way `af sessions
+// get` resolves one — through the same snapshot the read path uses. It is the
+// fallback for a daemon whose ArchiveSession response predates the record
+// field, and doubles as the archived_workspace fallback for a response that
+// omits it. Best-effort: any read failure returns nil.
+func archivedRecordOf(repoID, sessionID, title string) *session.InstanceData {
 	rows, _, err := snapshotViaDaemon(daemon.SnapshotRequest{RepoID: repoID})
 	if err != nil {
 		return nil
 	}
-	for _, d := range rows {
-		if d.ArchivedWorkspace == nil {
-			continue
-		}
+	for i := range rows {
+		d := &rows[i]
 		if (sessionID != "" && d.ID == sessionID) || (sessionID == "" && d.Title == title) {
-			return d.ArchivedWorkspace
+			return d
 		}
 	}
 	return nil
+}
+
+// archiveWorkspaceMember decides which archived_workspace the output needs
+// appended as a member beside the record — none when the record already
+// carries a real one, otherwise the response's standalone field, and the
+// withheld note whenever a boundary scrub hollowed the location out (#5804).
+//
+// A sandbox caller's ArchiveSession response passes through the sandbox
+// response boundary (daemon/sandbox_scrub.go), which classifies
+// ArchivedWorkspaceData.host and .dir as withheld and omits them
+// (daemon/sandbox_classify.go): the sandbox must not learn the daemon host's
+// layout. A non-push preserve then arrives as a non-nil workspace with only
+// pushed:false — hollow, complete-looking, and naming no location — and the
+// sandbox's projected row strips the field entirely (sandboxSafeInstanceData),
+// leaving the response's own field the only reachable route. A pushed branch
+// is the sandbox's own repo data, so a push archive still names it; an
+// operator's values carry host and/or dir verbatim.
+func archiveWorkspaceMember(record *session.InstanceData, workspace *session.ArchivedWorkspaceData) any {
+	recordWS := record.ArchivedWorkspace
+	ws := recordWS
+	if ws == nil {
+		ws = workspace
+	}
+	if hollowArchivedWorkspace(ws) {
+		// Blank the record's hollowed copy so the appended note is the only
+		// archived_workspace the printed record carries.
+		record.ArchivedWorkspace = nil
+		return withheldArchivedWorkspace
+	}
+	if recordWS == nil && ws != nil {
+		// Appended only when the record lacks one — a typed nil must NOT go
+		// out as a non-nil any or the member would marshal as null.
+		return ws
+	}
+	return nil
+}
+
+// hollowArchivedWorkspace reports whether a boundary scrub left a workspace
+// that looks complete but names no location: not pushed, and no host or dir.
+func hollowArchivedWorkspace(ws *session.ArchivedWorkspaceData) bool {
+	return ws != nil && !ws.Pushed && ws.Host == "" && ws.Dir == ""
+}
+
+// withheldArchivedWorkspace is the printed shape for a preserved workspace the
+// caller is not allowed to locate (#5804).
+var withheldArchivedWorkspace = map[string]any{
+	"pushed":   false,
+	"withheld": true,
+	"note":     "the work was preserved on the session's host; its location is withheld from sandbox callers",
+}
+
+// archiveWorkspaceOutput renders one ArchivedWorkspaceData for the legacy
+// summary fallback — the same hollow-vs-plain rule as archiveWorkspaceMember.
+func archiveWorkspaceOutput(workspace *session.ArchivedWorkspaceData) any {
+	if hollowArchivedWorkspace(workspace) {
+		return withheldArchivedWorkspace
+	}
+	return workspace
+}
+
+// archiveRecordOutput is the archived session's JSON record plus the two
+// members the record itself cannot carry verbatim: archived_path (the
+// relocated worktree's new location, what the verb used to print) and
+// warnings for the committed-with-warning case (the same additive-member
+// convention sessionGetResult uses on `sessions get`, #3511).
+//
+// MarshalJSON exists for the same embedding hazard sessionGetResult's does:
+// InstanceData has its own MarshalJSON, which is promoted and would emit only
+// the record. Splicing the members in after the fact keeps the record's field
+// order instead of alphabetizing through a map.
+type archiveRecordOutput struct {
+	record       *session.InstanceData
+	archivedPath string
+	workspace    any
+	warning      string
+}
+
+func (o archiveRecordOutput) MarshalJSON() ([]byte, error) {
+	object, err := json.Marshal(o.record)
+	if err != nil {
+		return nil, err
+	}
+	archivedPath, err := json.Marshal(o.archivedPath)
+	if err != nil {
+		return nil, err
+	}
+	if object, err = session.AppendJSONMember(object, "archived_path", archivedPath); err != nil {
+		return nil, err
+	}
+	if o.workspace != nil {
+		workspace, err := json.Marshal(o.workspace)
+		if err != nil {
+			return nil, err
+		}
+		if object, err = session.AppendJSONMember(object, "archived_workspace", workspace); err != nil {
+			return nil, err
+		}
+	}
+	if o.warning != "" {
+		warnings, err := json.Marshal([]string{o.warning})
+		if err != nil {
+			return nil, err
+		}
+		if object, err = session.AppendJSONMember(object, "warnings", warnings); err != nil {
+			return nil, err
+		}
+	}
+	return object, nil
 }
 
 var sessionsRestoreCmd = &cobra.Command{

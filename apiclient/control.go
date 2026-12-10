@@ -68,19 +68,22 @@ func (c *Client) WorkspaceFacts(ctx context.Context, req daemon.WorkspaceFactsRe
 
 // ArchiveSession asks the daemon to archive a session (#1028) and returns the
 // relocated worktree's new path alongside where an off-box session's work lives
-// (the preserved directory on its host, or the pushed branch — #5571 W8.5). The
-// workspace is the authoritative value the daemon computed and returned; the
-// CLI threads it straight to its output instead of re-deriving it through a
-// snapshot read-back whose sandbox projection strips the field (#5804).
-func (c *Client) ArchiveSession(req daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, error) {
+// (the preserved directory on its host, or the pushed branch — #5571 W8.5) and
+// the committed post-archive row (#8260). The workspace and the row are the
+// authoritative values the daemon computed and returned; the CLI threads them
+// straight to its output instead of re-deriving them through a snapshot
+// read-back whose sandbox projection strips fields (#5804). A daemon that
+// predates the row field leaves it zero — the caller falls back to the
+// read-back.
+func (c *Client) ArchiveSession(req daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, session.InstanceData, error) {
 	var resp daemon.ArchiveSessionResponse
 	err := c.call("ArchiveSession", req, &resp)
 	// call() classifies a committed outcome generically; this only keeps the
 	// payload, which a committed archive still needs to report where it landed.
 	if err != nil && !IsMutationCommitted(err) {
-		return "", nil, err
+		return "", nil, session.InstanceData{}, err
 	}
-	return resp.ArchivedPath, resp.ArchivedWorkspace, err
+	return resp.ArchivedPath, resp.ArchivedWorkspace, resp.Instance, err
 }
 
 // RestoreSession asks the daemon to restore an archived, Lost, or Dead session.

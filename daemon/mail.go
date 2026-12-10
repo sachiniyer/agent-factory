@@ -387,7 +387,7 @@ func mailUnknownRecipient(addr string, titles []string) error {
 // expandMailAddress resolves the `to` address to concrete recipients. Groups
 // expand over this project's live sessions at send time; a title must name an
 // actual session in the project (archived/lost counts — mail waits for a
-// restore); root and human are always deliverable.
+// restore); human is always deliverable.
 func (s *controlServer) expandMailAddress(addr, repoID string) ([]string, error) {
 	if err := mail.ValidateAddress(addr); err != nil {
 		return nil, &mailError{http.StatusBadRequest, fmt.Sprintf("to: %v", err)}
@@ -533,7 +533,7 @@ func (s *controlServer) sendMail(req SendMailRequest, resp *SendMailResponse) er
 		return err
 	}
 	if req.To == "" {
-		return &mailError{http.StatusBadRequest, fmt.Sprintf("%s: to is required (a session title, root, human, or a group like @idle)", MailBadRequestLead)}
+		return &mailError{http.StatusBadRequest, fmt.Sprintf("%s: to is required (a session title, human, or a group like @idle)", MailBadRequestLead)}
 	}
 	msgType := mail.TypeMessage
 	if req.Type != "" {

@@ -120,12 +120,13 @@ func TestSessionsArchiveShieldedFromTeardownHangup(t *testing.T) {
 	resetSighupForShieldTest(t)
 
 	prev := archiveSessionViaDaemon
-	archiveSessionViaDaemon = func(daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, error) {
+	archiveSessionViaDaemon = func(daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, session.InstanceData, error) {
 		if err := syscall.Kill(syscall.Getpid(), syscall.SIGHUP); err != nil {
-			return "", nil, err
+			return "", nil, session.InstanceData{}, err
 		}
 		time.Sleep(200 * time.Millisecond)
-		return "/archived/worker", nil, nil
+		return "/archived/worker", nil,
+			session.InstanceData{Title: "worker", Status: session.Archived, Liveness: session.LiveArchived}, nil
 	}
 	t.Cleanup(func() { archiveSessionViaDaemon = prev })
 
@@ -134,6 +135,6 @@ func TestSessionsArchiveShieldedFromTeardownHangup(t *testing.T) {
 
 	var parsed map[string]any
 	require.NoError(t, json.Unmarshal(out, &parsed))
-	assert.Equal(t, true, parsed["ok"])
+	assert.Equal(t, "worker", parsed["title"])
 	assert.Equal(t, "/archived/worker", parsed["archived_path"])
 }

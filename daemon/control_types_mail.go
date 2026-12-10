@@ -23,7 +23,7 @@ type SendMailRequest struct {
 	SessionID string `json:"session_id,omitempty"`
 	RepoID    string `json:"repo_id,omitempty"`
 	RepoPath  string `json:"repo_path,omitempty"`
-	// To is the address as sent: a session title, root, human, or a group
+	// To is the address as sent: a session title, human, or a group
 	// (@idle, @program:<name>, @dispatched). Required.
 	To string `json:"to"`
 	// Type is a mail.Type; empty means "message".
