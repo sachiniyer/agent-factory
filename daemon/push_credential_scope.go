@@ -232,6 +232,30 @@ func (m *Manager) refusePushEscalation(owner string, target *session.Instance) e
 	return sandboxRefusal(refusePushEscalationText)
 }
 
+const refuseCredentialedHookCreateText = "this project lends its provision_cmd hook sandboxes GitHub push credentials (hook_credentials.push), and a session that could not itself be lent them — one without push credentials, or on a machine af won't trust with them — cannot create one; dispatch the lane from the operator's own session or an eligible one"
+
+// refuseCredentialedHookCreate is the caller-side of refusePushEscalation
+// applied to the create itself (#5571 review): when a hook create would land a
+// CREDENTIALED session, the creator must be one the operator's rules would
+// lend to. A local session is the operator's code on the daemon box — nothing
+// is lent that the box does not already hold — and an eligible,
+// machine-trusted off-box session may dispatch further lanes. Anything else —
+// an off-box session on a machine af does not license for pushes, a tainted
+// one, a row that is gone — must not launder GitHub authority through a
+// credentialed lane it then prompts.
+func (m *Manager) refuseCredentialedHookCreate(owner string) error {
+	m.mu.Lock()
+	caller, _ := m.trackedSessionByIDLocked(owner)
+	m.mu.Unlock()
+	if caller != nil && !offBoxBackendType(instanceBackendType(caller)) {
+		return nil
+	}
+	if m.pushEligible(caller) && m.pushMachineTrusted(caller) {
+		return nil
+	}
+	return sandboxRefusal(refuseCredentialedHookCreateText)
+}
+
 // onLicensedMachine reports whether inst's runtime may run on a machine the
 // config licenses (Shares, so one af can't establish counts): any session
 // there, eligible or not, sits beside an eligible neighbour's callback files,

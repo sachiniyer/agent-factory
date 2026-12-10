@@ -316,6 +316,15 @@ func (s *controlServer) createSessionScoped(ctx context.Context, req CreateSessi
 			if err := s.manager.refuseSandboxCreateOnLicensedHost(req.Host); err != nil {
 				return err
 			}
+		} else if hookPushLicenceForRoot(proj.path) {
+			// The lane would land credentialed: its project lends it push
+			// credentials on arrival. A creator the operator's own rules would
+			// not lend to must not launder that authority through a session it
+			// creates and then prompts — the same caller-side check
+			// refusePushEscalation applies, on the create itself.
+			if err := s.manager.refuseCredentialedHookCreate(owner); err != nil {
+				return err
+			}
 		}
 		// The project is the owner's, never the caller's: the sandbox's own
 		// working directory is not a path on this host.

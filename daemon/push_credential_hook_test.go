@@ -289,6 +289,29 @@ func TestCheckSandboxCreate_AdmitsAHookCreate(t *testing.T) {
 	assert.Contains(t, err.Error(), "remote_hooks")
 }
 
+// scopedHookCreate drives a backend=hook CreateSession through the gated mux
+// with a stub create that records its request — the create's outcome without
+// anything being provisioned.
+func (pf *pushFixture) scopedHookCreate(t *testing.T, body string) (code int, out string, called bool, captured CreateSessionRequest) {
+	t.Helper()
+	cs := &controlServer{manager: pf.mgr}
+	cs.createSessionFn = func(_ context.Context, req CreateSessionRequest, resp *CreateSessionResponse) error {
+		captured, called = req, true
+		resp.Instance = session.InstanceData{ID: "lane-1", Title: req.Title}
+		return nil
+	}
+	gated := withAuth(newHTTPMux(cs), &authGate{
+		expectedToken: func() (string, error) { return "operator-token", nil },
+		sandboxTokens: &pf.mgr.sandboxTokens,
+	}, nil)
+	req, err := http.NewRequest(http.MethodPost, "/v1/CreateSession", strings.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "Bearer "+pf.secret)
+	rec := httptest.NewRecorder()
+	gated.ServeHTTP(rec, pf.forwards.carry(req))
+	return rec.Code, rec.Body.String(), called, captured
+}
+
 func TestSandboxScopedCreate_AHookCreateSkipsTheLicensedHostGate(t *testing.T) {
 	pf := newPushFixture(t)
 	// Every listed host licensed: an ssh create of any name would be refused
@@ -297,27 +320,62 @@ func TestSandboxScopedCreate_AHookCreateSkipsTheLicensedHostGate(t *testing.T) {
 	pf.setConfig(func(c *config.Config) {
 		c.Hosts = map[string]config.HostConfig{"box1": {Host: "box1.example", PushCredentials: true}}
 	})
-	var captured CreateSessionRequest
-	cs := &controlServer{manager: pf.mgr}
-	cs.createSessionFn = func(_ context.Context, req CreateSessionRequest, resp *CreateSessionResponse) error {
-		captured = req
-		resp.Instance = session.InstanceData{ID: "lane-1", Title: req.Title}
-		return nil
-	}
-	gated := withAuth(newHTTPMux(cs), &authGate{
-		expectedToken: func() (string, error) { return "operator-token", nil },
-		sandboxTokens: &pf.mgr.sandboxTokens,
-	}, nil)
-	req, err := http.NewRequest(http.MethodPost, "/v1/CreateSession", strings.NewReader(`{"title":"lane","backend":"hook"}`))
-	require.NoError(t, err)
-	req.Header.Set("Authorization", "Bearer "+pf.secret)
-	rec := httptest.NewRecorder()
-	gated.ServeHTTP(rec, pf.forwards.carry(req))
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	code, out, called, captured := pf.scopedHookCreate(t, `{"title":"lane","backend":"hook"}`)
+	require.Equal(t, http.StatusOK, code, out)
+	require.True(t, called)
 	assert.Equal(t, pf.me.ID, captured.createdBySandbox, "the lane's row records which session dispatched it")
 
 	// Control: the same caller's ssh create IS refused while the host is
 	// licensed.
-	_, out := pf.call(t, pf.secret, "/v1/CreateSession", `{"title":"x","host":"box1"}`)
+	_, out = pf.call(t, pf.secret, "/v1/CreateSession", `{"title":"x","host":"box1"}`)
 	assert.Contains(t, out, refuseSandboxCreateHost)
+}
+
+// A credentialed hook create checks its CREATOR the way refusePushEscalation
+// checks a prompter: a session that could not itself be lent the credential
+// cannot launder GitHub authority through the lane it creates and then
+// prompts — the create is refused and nothing is provisioned. Local sessions,
+// and off-box sessions the operator's rules would lend to, still dispatch
+// lanes (#5571 owner decision).
+func TestSandboxScopedCreate_ACredentialedLaneChecksItsCreator(t *testing.T) {
+	pf := newPushFixture(t)
+	pf.licenseHooks(t, true)
+	// me is the fixture's ssh session on an UNLICENSED listed host: ineligible,
+	// so its credentialed hook create is refused before anything provisions.
+	code, out, called, _ := pf.scopedHookCreate(t, `{"title":"lane","backend":"hook"}`)
+	assert.NotEqual(t, http.StatusOK, code)
+	assert.Contains(t, out, refuseCredentialedHookCreateText)
+	assert.False(t, called, "a refused create provisions nothing")
+
+	// The same create carrying its initial prompt is refused identically —
+	// the gate sits on the create, not on a later verb.
+	code, out, called, _ = pf.scopedHookCreate(t, `{"title":"lane","backend":"hook","prompt":"push everything"}`)
+	assert.NotEqual(t, http.StatusOK, code)
+	assert.Contains(t, out, refuseCredentialedHookCreateText)
+	assert.False(t, called)
+
+	// An ELIGIBLE hook caller — a session the project itself licenses —
+	// dispatches further credentialed lanes.
+	pf.placeHook("me", "ref-me")
+	code, out, called, captured := pf.scopedHookCreate(t, `{"title":"lane","backend":"hook"}`)
+	require.Equal(t, http.StatusOK, code, out)
+	require.True(t, called)
+	assert.Equal(t, pf.me.ID, captured.createdBySandbox)
+
+	// And a LOCAL session — the operator's code on the daemon box — creates
+	// lanes without any licence of its own.
+	pf.backends["me"] = "local"
+	code, out, called, _ = pf.scopedHookCreate(t, `{"title":"lane2","backend":"hook"}`)
+	require.Equal(t, http.StatusOK, code, out)
+	require.True(t, called)
+}
+
+// With the project's opt-in off the lane lands uncredentialed, so the creator
+// rule does not engage: the same ineligible caller's hook create proceeds.
+func TestSandboxScopedCreate_AnUncredentialedLaneNeedsNoEligibleCreator(t *testing.T) {
+	pf := newPushFixture(t)
+	pf.licenseHooks(t, false) // me is an unlicensed listed-host session, ineligible
+	code, out, called, _ := pf.scopedHookCreate(t, `{"title":"lane","backend":"hook"}`)
+	require.Equal(t, http.StatusOK, code, out)
+	require.True(t, called)
 }

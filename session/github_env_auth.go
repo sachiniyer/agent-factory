@@ -73,21 +73,6 @@ func hookCloneCredentialPair(cloneURL string) (string, bool) {
 	return key + "=" + envTokenHelper("$"+hookCloneCredentialVar), true
 }
 
-func configuredGitHubHostname(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
-	}
-	if !strings.Contains(raw, "://") {
-		raw = "https://" + raw
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return ""
-	}
-	return u.Hostname()
-}
-
 func gitCloneCommand(cloneURL, destination string, suppressTemplate bool) string {
 	command := "git "
 	if key, helper, ok := githubEnvironmentCredential(cloneURL); ok {
