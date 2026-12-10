@@ -677,6 +677,14 @@ func agentServerProgram(args []string) (string, bool) {
 			idx += 2
 			continue
 		}
+		// --seed-worktree names the pre-seeded checkout a provisioned session
+		// binds as its workspace (provision_cmd's "workspace_seed", #5571 W11):
+		// an absolute path the daemon verified, fetched and checked out, bound
+		// as the workspace and never executed.
+		if args[idx] == "--seed-worktree" && idx+1 < len(args) && strings.HasPrefix(args[idx+1], "/") {
+			idx += 2
+			continue
+		}
 		// --policy-file names the daemon-resolved operator policy to READ
 		// (#5571 W2.5): an absolute path, never executed.
 		if args[idx] == "--policy-file" && idx+1 < len(args) && strings.HasPrefix(args[idx+1], "/") {
