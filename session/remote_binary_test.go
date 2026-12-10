@@ -193,6 +193,14 @@ func TestAfVersionOutputParsesTheVersionToken(t *testing.T) {
 	assert.False(t, ok)
 	_, ok = afVersionOutput("agent-factory version") // truncated
 	assert.False(t, ok)
+
+	// Transport noise shares the merged output — an ssh host-key warning
+	// (accept-new's first connect, insecure's every connect) must not hide
+	// the version line.
+	got, ok = afVersionOutput("Warning: Permanently added '[127.0.0.1]:32965' (ED25519) to the list of known hosts.\r\n" +
+		"agent-factory version 1.0.328\nhttps://github.com/sachiniyer/agent-factory/releases/tag/v1.0.328\n")
+	require.True(t, ok)
+	assert.Equal(t, "1.0.328", got)
 }
 
 // ---------------------------------------------------------------------------

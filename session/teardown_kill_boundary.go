@@ -39,9 +39,18 @@ func SetBeforeKillTeardownOriginRecheckForTest(hook func()) func() {
 // daemon log. This type renders only its own message while errors.Is still
 // matches the sentinel, so TeardownStateUnknown, record retention and the kill
 // retry classify it exactly as before.
-type workspaceStateUnknownRefusal struct{ msg string }
+// Its cause field keeps the underlying refusal in the chain so classification
+// (errors.Is/As) can still reach it — in particular the worktree-identity
+// sentinel a not-provably-this-session's refusal carries, which the kill retry
+// reads to mark the row needs-operator rather than storm it (#8265).
+type workspaceStateUnknownRefusal struct {
+	msg   string
+	cause error
+}
 
 func (r *workspaceStateUnknownRefusal) Error() string { return r.msg }
+
+func (r *workspaceStateUnknownRefusal) Unwrap() error { return r.cause }
 
 func (r *workspaceStateUnknownRefusal) Is(target error) bool {
 	return target == ErrWorkspaceStateUnknown
@@ -63,9 +72,14 @@ func workspaceStateRefusal(err error) bool {
 // workspaceStateUnknownRefusal it renders only its own message: a deliberate
 // refusal is not a deadline cut, so the sentinel's "cut off by its deadline;
 // the workspace may be partially removed" prose does not prepend.
-type unusableCleanupRefusal struct{ msg string }
+type unusableCleanupRefusal struct {
+	msg   string
+	cause error
+}
 
 func (r *unusableCleanupRefusal) Error() string { return r.msg }
+
+func (r *unusableCleanupRefusal) Unwrap() error { return r.cause }
 
 func (r *unusableCleanupRefusal) Is(target error) bool {
 	return target == ErrWorkspaceStateUnknown || target == ErrCleanupHandleUnusable
@@ -77,7 +91,10 @@ func (r *unusableCleanupRefusal) Is(target error) bool {
 // deadline cut it is the sentinel wrap it always was.
 func worktreeRetentionError(worktreeErr error, title string) error {
 	if workspaceStateRefusal(worktreeErr) {
-		return &workspaceStateUnknownRefusal{msg: fmt.Sprintf("leaving %q's session state intact so the cleanup can be retried", title)}
+		return &workspaceStateUnknownRefusal{
+			msg:   fmt.Sprintf("leaving %q's session state intact so the cleanup can be retried", title),
+			cause: worktreeErr,
+		}
 	}
 	return fmt.Errorf("%w: leaving %q's session state intact so the cleanup can be retried", ErrWorkspaceStateUnknown, title)
 }
@@ -95,10 +112,13 @@ func recheckMissingWorktreeAbsent(path string) error {
 		if errors.Is(statErr, os.ErrNotExist) {
 			return nil
 		}
-		return &workspaceStateUnknownRefusal{msg: fmt.Sprintf(
-			"the session's worktree was deleted outside af, and the state of its path %s could not be established (%v) — kill the session again once the path answers",
-			path, statErr,
-		)}
+		return &workspaceStateUnknownRefusal{
+			msg: fmt.Sprintf(
+				"the session's worktree was deleted outside af, and the state of its path %s could not be established (%v) — kill the session again once the path answers",
+				path, statErr,
+			),
+			cause: statErr,
+		}
 	}
 	kind := "a directory"
 	switch {
@@ -107,10 +127,17 @@ func recheckMissingWorktreeAbsent(path string) error {
 	case !info.IsDir():
 		kind = "a file"
 	}
-	return &workspaceStateUnknownRefusal{msg: fmt.Sprintf(
-		"the session's worktree was deleted outside af, and %s has since appeared at %s — af has not verified it and will not delete it; inspect it, remove it or move it aside, then kill the session again",
-		kind, path,
-	)}
+	// An occupant that appeared after the deletion proof is not provably this
+	// session's and cannot become so on its own — mark it with the identity
+	// sentinel so the kill retry surfaces the row as needs-operator (#8265).
+	return &workspaceStateUnknownRefusal{
+		msg: fmt.Sprintf(
+			"the session's worktree was deleted outside af, and %s has since appeared at %s — af has not verified it and will not delete it; inspect it, remove it or move it aside, then kill the session again",
+			kind, path,
+		),
+		cause: git.WorktreeIdentityMismatchOccupantf(kind,
+			"the occupant at %s is not provably this session's worktree", path),
+	}
 }
 
 // worktreeAbsentAtEntry reports whether a live row's recorded path

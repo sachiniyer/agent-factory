@@ -311,11 +311,18 @@ func (w *sandboxWorkspace) linkSessionBinary(timeout time.Duration, quotedCacheP
 
 // afVersionOutput parses `af version` output for the version token — the
 // remote verify gate reads exactly what install.sh's post-install check runs.
+// The marker is searched per line, not at byte 0: the verify read merges stderr
+// (for exec-failure detail), and ssh writes its own lines there — "Warning:
+// Permanently added ..." on an accept-new first connect, and on EVERY connect
+// under host_key_verification=insecure. Requiring position 0 made those
+// postures unprovisionable.
 func afVersionOutput(out string) (string, bool) {
-	fields := strings.Fields(out)
-	// "agent-factory version <v>"
-	if len(fields) >= 3 && fields[0] == "agent-factory" && fields[1] == "version" {
-		return fields[2], true
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		// "agent-factory version <v>"
+		if len(fields) >= 3 && fields[0] == "agent-factory" && fields[1] == "version" {
+			return fields[2], true
+		}
 	}
 	return "", false
 }

@@ -369,6 +369,24 @@ func (m *Manager) killSessionRequestedBy(req KillSessionRequest, requester strin
 				m.warn().Printf("kill of session %q could not complete its ghost teardown; the record is kept, and no second descriptor cleanup may start in this process — restart the daemon before retrying if the first worker does not settle: %v", req.Title, teardownErr)
 				return resolved, &mutationCommittedError{err: fmt.Errorf("kill of session %q could not finish tearing it down safely, so its workspace was left intact and its record kept; this one is not retried automatically — restart the daemon before retrying once the cause clears: %w", req.Title, teardownErr)}
 			}
+			// A ghost has no live instance to carry the needs-operator mark,
+			// so its durable row carries it directly: stamp the refusal class
+			// that cannot heal without the operator (#8265), and clear a stale
+			// one when a different, healable failure now owns the teardown.
+			if session.KillCleanupNeedsOperator(teardownErr) {
+				data.KillNeedsOperator = session.NewKillNeedsOperatorData(teardownErr, data.Worktree.WorktreePath, nowFunc())
+				if persistErr := m.persistGhostCleanupStall(repoID, data); persistErr != nil {
+					teardownErr = errors.Join(teardownErr, fmt.Errorf("persist the needs-operator mark: %w", persistErr))
+				}
+				m.warn().Printf("kill of session %q could not complete its ghost teardown; the record is kept and marked needs-operator — run the kill again once the cause clears: %v", req.Title, teardownErr)
+				return resolved, &mutationCommittedError{err: fmt.Errorf("kill of session %q could not finish tearing it down safely, so its workspace was left intact and its record kept; it is marked needs-operator — inspect the refusal, then kill the session again once af can prove it: %w", req.Title, teardownErr)}
+			}
+			if data.KillNeedsOperator != nil {
+				data.KillNeedsOperator = nil
+				if persistErr := m.persistGhostCleanupStall(repoID, data); persistErr != nil {
+					teardownErr = errors.Join(teardownErr, fmt.Errorf("clear the stale needs-operator mark: %w", persistErr))
+				}
+			}
 			m.warn().Printf("kill of session %q could not complete its ghost teardown; the record is kept, but nothing will retry it automatically (a ghost has no live instance for the poll to visit) — retry the kill once the cause clears: %v", req.Title, teardownErr)
 			return resolved, &mutationCommittedError{err: fmt.Errorf("kill of session %q could not finish tearing it down safely, so its workspace was left intact and its record kept; this one is not retried automatically — run the kill again once the cause clears: %w", req.Title, teardownErr)}
 		}

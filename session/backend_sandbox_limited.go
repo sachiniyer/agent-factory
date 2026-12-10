@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os/exec"
 	"time"
 
@@ -20,9 +21,10 @@ var ErrOutputOverLimit = errors.New("remote command output exceeded its limit")
 // command's stdout while it streams (#5865). The host is untrusted by W7.3's own
 // design, so a response that is read in full before it is checked bounds nothing.
 type limitedShell interface {
-	// RunLimited runs script and returns its stdout, holding at most limit bytes.
-	// Past the limit the command is killed and ErrOutputOverLimit is returned.
-	RunLimited(timeout time.Duration, script string, limit int64) ([]byte, error)
+	// RunLimited runs script with stdin and returns its stdout, holding at
+	// most limit bytes. Past the limit the command is killed and
+	// ErrOutputOverLimit is returned.
+	RunLimited(timeout time.Duration, script string, stdin io.Reader, limit int64) ([]byte, error)
 }
 
 // limitWriter accepts at most limit bytes, then cancels the command and refuses
@@ -50,11 +52,11 @@ func (w *limitWriter) Write(p []byte) (int, error) {
 
 // RunLimited satisfies limitedShell over the operator's ssh invocation, with the
 // same command composition, process group and deadline as Run.
-func (p *sandboxProvisioner) RunLimited(timeout time.Duration, script string, limit int64) ([]byte, error) {
+func (p *sandboxProvisioner) RunLimited(timeout time.Duration, script string, stdin io.Reader, limit int64) ([]byte, error) {
 	if p.runCommandFn != nil {
 		// A test seam that returns whole buffers cannot stream; it is bounded after
 		// the fact, which is all a seam can honestly do.
-		out, err := p.runCommandFn(timeout, script, nil, false)
+		out, err := p.runCommandFn(timeout, script, stdin, false)
 		if err == nil && int64(len(out)) > limit {
 			return nil, ErrOutputOverLimit
 		}
@@ -62,7 +64,7 @@ func (p *sandboxProvisioner) RunLimited(timeout time.Duration, script string, li
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	cmd := p.buildRunCommand(ctx, script, nil)
+	cmd := p.buildRunCommand(ctx, script, stdin)
 	out := &limitWriter{limit: limit, cancel: cancel}
 	var stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = out, &boundedBuffer{buf: &stderr, max: 4096}
