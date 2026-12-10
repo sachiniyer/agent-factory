@@ -200,7 +200,11 @@ func newCrashedHost(t *testing.T, probe string) (*Instance, *sandboxProvisioner,
 			h.staged = true
 			h.events = append(h.events, "stream")
 			return nil, nil
-		case strings.Contains(script, "readlink "):
+		case strings.HasPrefix(script, "if [ -L "):
+			// The upgrade's link snapshot — `if [ -L af ]; then readlink af;
+			// fi`. Matched on its head, not on "readlink": the pane-path
+			// ensure script also runs readlink (on "$link") and must keep
+			// falling through to its own AF_PANE_LINK answer.
 			if h.readlinkErr {
 				return nil, errors.New("the transport dropped mid-read")
 			}
