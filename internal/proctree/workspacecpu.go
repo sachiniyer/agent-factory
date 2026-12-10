@@ -87,13 +87,20 @@ type TreeLedger struct {
 
 // CarriedCPU is one remembered member reading plus the parent it was last
 // seen under — the fold test needs the parent's identity, not just its
-// pid. Absorbed marks a contribution a live parent's children-inclusive
-// reading demonstrably folded: it never contributes again, because the
-// parent's own frozen total already holds it when the parent later exits.
+// pid. ParentKids is the parent's reaped-children counter as of this
+// member's last live sample: the child is provably folded only when a
+// counted parent reading shows that counter grown by the child's CPU —
+// the member-loop read alone cannot prove it, since a reap landing
+// between that read and the zombie probe posts the fold AFTER the sample
+// was taken. Absorbed marks a contribution a live parent's
+// children-inclusive reading demonstrably folded: it never contributes
+// again, because the parent's own frozen total already holds it when the
+// parent later exits.
 type CarriedCPU struct {
-	CPU      time.Duration
-	Parent   TreeProcKey
-	Absorbed bool
+	CPU        time.Duration
+	Parent     TreeProcKey
+	ParentKids time.Duration
+	Absorbed   bool
 }
 
 // TreeProcKey pins a carried contribution to one process lifetime: a pid
@@ -188,28 +195,37 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 			}
 		}
 	}
-	for _, p := range memberProcs {
+	var memberIdx map[TreeProcKey]int
+	var memberClock map[TreeProcKey]ProcClock
+	if ledger != nil {
+		memberIdx = make(map[TreeProcKey]int, len(memberProcs))
+		memberClock = make(map[TreeProcKey]ProcClock, len(memberProcs))
+	}
+	for i, p := range memberProcs {
 		c, rerr := read(p.PID)
 		if rerr != nil {
 			return 0, nil, fmt.Errorf("pid %d (%s): %w", p.PID, p.Comm, rerr)
 		}
 		total += c.CPU
+		if ledger != nil {
+			key := TreeProcKey{PID: p.PID, StartID: p.StartID}
+			memberIdx[key] = i
+			memberClock[key] = c
+		}
 		members = append(members, TreeCPUMember{Process: p, CPU: c.CPU})
 	}
 	if ledger != nil {
 		agentSID := snap[agentPID].SID
-		liveKeys := make(map[TreeProcKey]bool, len(members))
 		for _, m := range members {
 			p := m.Process
 			key := TreeProcKey{PID: p.PID, StartID: p.StartID}
-			liveKeys[key] = true
 			var parent TreeProcKey
 			if q, live := snap[p.PPID]; live {
 				parent = TreeProcKey{PID: p.PPID, StartID: q.StartID}
 			} else {
 				parent = TreeProcKey{PID: p.PPID}
 			}
-			ledger.Carried[key] = CarriedCPU{CPU: m.CPU, Parent: parent}
+			ledger.Carried[key] = CarriedCPU{CPU: m.CPU, Parent: parent, ParentKids: memberClock[parent].Kids}
 			if p.SID > 0 && p.SID != server.SID && p.SID != agentSID {
 				ledger.SIDs[p.SID] = struct{}{}
 			}
@@ -228,13 +244,22 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 		//     recycled pid answers differently), a reaped pid is gone. It
 		//     stays counted while it is only dead.
 		//   - A truly reaped member is suppressed only when its last-seen
-		//     parent is ALIVE — a live children-inclusive reading
-		//     demonstrably postdates the reaping and already contains the
-		//     child's CPU. A parent that also retired left a frozen reading
-		//     that cannot be proven to postdate the child's death, so the
-		//     child contributes too.
+		//     parent is ALIVE and a FRESH reading of it proves the fold: the
+		//     member-loop parent clock can predate the wait() — a reap
+		//     landing between that read and this probe would retire the
+		//     child against a counter that does not yet hold it. The proof
+		//     is the parent's reaped-children counter (Kids): it jumps
+		//     exactly at wait(), so a post-probe reading grown by at least
+		//     the carried contribution demonstrates the child's CPU now
+		//     lives inside a counted reading. The fresh reading then
+		//     becomes the parent's charge — the fold and the parent's own
+		//     work since the member-loop read are both in it. An unproven
+		//     fold carries the child like a dead parent does — a transient
+		//     read failure, a recycled parent pid, or a platform without
+		//     children counters (Kids stays zero there: the carry persists
+		//     — the sum sees more there, never wrongly less).
 		for key, e := range ledger.Carried {
-			if liveKeys[key] || e.Absorbed {
+			if _, live := memberIdx[key]; live || e.Absorbed {
 				continue
 			}
 			if c, rerr := read(key.PID); rerr == nil && c.StartID == key.StartID {
@@ -246,14 +271,26 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 				total += c.CPU
 				continue
 			}
-			if liveKeys[e.Parent] {
-				// The live parent's children-inclusive reading demonstrably
-				// folded this member's CPU — retire the entry rather than
-				// only skip it, or a later exit of that parent would add the
-				// child a second time on top of the parent's folded carry.
-				e.Absorbed = true
-				ledger.Carried[key] = e
-				continue
+			if pi, live := memberIdx[e.Parent]; live {
+				// Retire the entry only on PROOF: the parent's reaped-
+				// children counter grew by this member's CPU since the
+				// member's last live reading — the wait() that reaped it
+				// demonstrably posted the fold into a counter this sample
+				// counts. The parent is re-read AFTER the failed probe so
+				// a reap landing mid-sample is seen; skipping the re-read
+				// would credit the fold to a reading that predates it.
+				if pc, perr := read(e.Parent.PID); perr == nil &&
+					pc.StartID == e.Parent.StartID &&
+					pc.Kids-e.ParentKids >= e.CPU {
+					total += pc.CPU - members[pi].CPU
+					members[pi].CPU = pc.CPU
+					pe := ledger.Carried[e.Parent]
+					pe.CPU = pc.CPU
+					ledger.Carried[e.Parent] = pe
+					e.Absorbed = true
+					ledger.Carried[key] = e
+					continue
+				}
 			}
 			total += e.CPU
 		}

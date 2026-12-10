@@ -497,13 +497,39 @@ func TestResolveStreamTargetGatesTheWakeOnMutationAdmission(t *testing.T) {
 func TestCreateTabWakesAPausedRowBeforeRefusingTheKind(t *testing.T) {
 	fx := newIdlePauseFixture(t, "60ms", "exit 0", "exit 0")
 	srv := newCPUScriptServer(t, nil)
-	inst := fx.hookInstance(t, srv, "restored")
-	inst.SetStatusForTest(session.Ready)
-	inst.ReconcilePaused(&session.PausedData{Since: time.Now(), Reason: "idle for 15m"})
+	// The row is built the way a daemon restart actually delivers it:
+	// FromInstanceData reloads the persisted record — paused marker, inert
+	// classification, and the RuntimeCleanup handle whose rebuild binds the
+	// provisioner (endpoint included) a resume rebinds through. The
+	// hookInstance factory would leave HookBackend.provisioner nil, which a
+	// real restored row never is.
+	inst, err := session.FromInstanceData(session.InstanceData{
+		Title:       "restored",
+		Path:        fx.repo,
+		BackendType: "remote",
+		Liveness:    session.LiveReady,
+		Paused:      &session.PausedData{Since: time.Now(), Reason: "idle for 15m"},
+		Worktree: session.GitWorktreeData{
+			RepoPath:     fx.repo,
+			WorktreePath: fx.repo,
+			SessionName:  "restored",
+			BranchName:   "main",
+		},
+		RuntimeCleanup: &session.RuntimeCleanupData{
+			Hook: &session.HookRuntimeCleanupData{
+				DeleteCmd: filepath.Join(fx.dir, "delete.sh"),
+				Slug:      "restored",
+				Agent:     "claude",
+				Endpoint:  &session.HookEndpointData{URL: srv.srv.URL, Token: "test-token"},
+			},
+		},
+	})
+	require.NoError(t, err)
+	fx.seedStorage(t, inst)
 	key := daemonInstanceKey(fx.repoID, inst.Title)
 	m := &Manager{cfg: &config.Config{}, instances: map[string]*session.Instance{key: inst}, events: newEventsHub()}
 
-	_, err := m.CreateTab(CreateTabRequest{Title: "restored", RepoID: fx.repoID, Shell: true})
+	_, err = m.CreateTab(CreateTabRequest{Title: "restored", RepoID: fx.repoID, Shell: true})
 	require.True(t, fx.ran(t, "resume-ran.log"),
 		"the paused row was woken before the capability verdict ran")
 	assert.False(t, inst.IsPaused(), "the wake completed")

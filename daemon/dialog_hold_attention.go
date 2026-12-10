@@ -307,8 +307,15 @@ func (m *Manager) raiseDialogHoldLocked(repoID string, instance *session.Instanc
 		wrote = true
 	}
 	previousKey := instance.SetDialogHoldFlagged(hold.Key)
+	// Snapshot+persist under the repo row-write lock — the same ordering
+	// domain the pause/resume checkpoints (#5571 W11) write under, so a
+	// stale whole-row payload can never erase the durable pause marker.
+	rowLock := m.rowWriteLockForRepo(repoID)
+	rowLock.Lock()
 	data := instance.ToInstanceData()
-	if err := persistInstanceData(repoID, data); err != nil {
+	err := persistInstanceData(repoID, data)
+	rowLock.Unlock()
+	if err != nil {
 		if wrote {
 			instance.RestoreAttention(undo)
 		}
@@ -335,8 +342,15 @@ func (m *Manager) resolveDialogHoldLocked(repoID string, instance *session.Insta
 		undo, cleared = instance.ClearAttention(ownedSetAt)
 	}
 	instance.SetDialogHoldFlagged("")
+	// Same shared ordering domain as the raise path: snapshot+persist under
+	// the row-write lock so a pause checkpoint can never be overwritten by
+	// an older whole-row payload (#5571 W11).
+	rowLock := m.rowWriteLockForRepo(repoID)
+	rowLock.Lock()
 	data := instance.ToInstanceData()
-	if err := persistInstanceData(repoID, data); err != nil {
+	err := persistInstanceData(repoID, data)
+	rowLock.Unlock()
+	if err != nil {
 		if cleared {
 			instance.RestoreAttention(undo)
 		}

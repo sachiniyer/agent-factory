@@ -463,13 +463,19 @@ func CPUTimeIncludingChildren(p Process) (time.Duration, error) {
 // CPU: StartID is the stable half of the (pid, StartID) pair — a pid
 // recycled between samples cannot impersonate the process that was
 // measured — and CPU is the including-children counter
-// CPUTimeIncludingChildren serves. On Linux a zombie still answers: its
-// stat persists and its clock is final, which is exactly how "exited but
-// not yet reaped" is told apart from "gone" — the former's CPU has not
-// folded into its parent.
+// CPUTimeIncludingChildren serves. Kids is the reaped-children component
+// alone (Linux cutime+cstime): it jumps exactly at wait(), which is how a
+// departed member's contribution is PROVEN folded into a parent's counted
+// reading rather than assumed. Platforms with no children counters leave
+// it zero — a fold there is never provable, and an unproven fold is never
+// suppressed. On Linux a zombie still answers: its stat persists and its
+// clock is final, which is exactly how "exited but not yet reaped" is
+// told apart from "gone" — the former's CPU has not folded into its
+// parent.
 type ProcClock struct {
 	StartID uint64
 	CPU     time.Duration
+	Kids    time.Duration
 }
 
 // CPUClock reads pid's identity and including-children CPU in one shot —

@@ -288,7 +288,7 @@ func readCPUClock(pid int) (ProcClock, error) {
 			return ProcClock{}, fmt.Errorf("bad stat field %d for pid %d: %w", idx+3, pid, err)
 		}
 	}
-	return ProcClock{StartID: start, CPU: ticksToDuration(u + s + cu + cs)}, nil
+	return ProcClock{StartID: start, CPU: ticksToDuration(u + s + cu + cs), Kids: ticksToDuration(cu + cs)}, nil
 }
 
 func readCPUTimes(pid int) (utime, stime, cutime, cstime uint64, err error) {
