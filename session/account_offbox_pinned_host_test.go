@@ -277,6 +277,10 @@ func accountRow(f listedFixture, host string, reap func() error) *Instance {
 	return &Instance{
 		Title: "s", Path: f.repo, Branch: "root/s", Host: host, Program: tmux.ProgramClaude,
 		Account: "work", backend: newInertSandboxBackend("ssh"), runtimeTeardown: reap,
+		// a durable row as a restore finds it: the operator's own session, with
+		// the daemon's recorder the placement plan needs (#5571 W7.8)
+		provenance:   provenance{createdByOperator: true},
+		sandboxCreds: &recorder{},
 	}
 }
 

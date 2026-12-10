@@ -305,6 +305,7 @@ func (i *Instance) bindProvisionResult(res ProvisionResult) error {
 		i.touchLocked()
 	}
 	i.mu.Unlock()
+	i.recordBoundPlacement()
 	return nil
 }
 

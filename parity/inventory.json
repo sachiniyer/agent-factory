@@ -1926,6 +1926,7 @@
       "af hosts check": "host.manage",
       "af hosts list": "host.manage",
       "af hosts remove": "host.manage",
+      "af hosts reset-trust": "host.manage",
       "af target clear": "daemon.client-target",
       "af target set": "daemon.client-target",
       "af target show": "daemon.client-target",
@@ -1965,6 +1966,7 @@
       "POST /v1/KillSession": "session.kill",
       "POST /v1/ListAccounts": "session.accounts",
       "POST /v1/CheckHost": "host.check",
+      "POST /v1/ResetPushTrust": "host.manage",
       "POST /v1/ListBackends": "backend.list",
       "POST /v1/ListDirectory": "project.browse",
       "POST /v1/ListProjects": "project.list",
@@ -2366,12 +2368,16 @@
       "af hosts add --host-key-verification": "host.manage",
       "af hosts add --identity-file": "host.manage",
       "af hosts add --no-check": "host.manage",
+      "af hosts add --push-credentials": "host.manage",
       "af hosts add --workspace-root": "host.manage",
       "af hosts add --help": "meta.discovery",
       "af hosts check --help": "meta.discovery",
       "af hosts list --help": "meta.discovery",
       "af hosts remove --clear-default": "host.manage",
       "af hosts remove --help": "meta.discovery",
+      "af hosts reset-trust --all": "host.manage",
+      "af hosts reset-trust --entry": "host.manage",
+      "af hosts reset-trust --help": "meta.discovery",
       "af target show --help": "meta.discovery",
       "af token --help": "meta.discovery",
       "af token rotate --help": "meta.discovery",
@@ -2417,6 +2423,9 @@
         "tui": {
           "hosts_edit.host.remote_env": {
             "ok": "The `,` config overlay's host add-form edits connectivity fields only — the remote_env leaf (#8236) is operator-owned and set through `af config set hosts.<name>.remote_env` or the config file, both of which ride the same daemon hosts_edit write path."
+          },
+          "hosts_edit.host.push_credentials": {
+            "ok": "The TUI host editor (ui/config_pane_hosts.go commitHostAdd) assigns every HostConfig field it exposes by name, and it deliberately has no push-credentials control: the opt-in is an operator trust statement written through `af hosts add --push-credentials` or a `hosts` table write, not a form toggle the TUI offers."
           }
         }
       },
@@ -2972,6 +2981,9 @@
         },
         "hosts_edit.host.remote_env": {
           "ok": "The web host add-form does not render a remote_env field — HostEntry in web/src/types.ts carries connectivity fields only. The leaf (#8236) is operator-owned and set through `af config set hosts.<name>.remote_env` or the config file, both riding the same hosts_edit write path."
+        },
+        "hosts_edit.host.push_credentials": {
+          "ok": "The web's HostEntry type (web/src/types.ts) has no push_credentials member, so no object it builds can name the field — the add form has no opt-in control by design: the licence is an operator trust statement written through `af hosts add --push-credentials` or a `hosts` table write, not a form toggle. The same is true of the TUI host editor."
         }
       },
       "ListAccounts": {

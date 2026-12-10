@@ -33,11 +33,13 @@ import type { OnCompleteOption, TaskData } from "./types.js";
 import { listToken, rebuildKeepingScroll } from "./scrollkeep.js";
 
 /** The add-task form's inputs (a subset of task.Task the browser fills; the daemon
- *  re-validates). Exactly one of cron / watchCmd is meaningful, per `trigger`. */
+ *  re-validates). Exactly one of cron / watchCmd is meaningful, per `trigger`;
+ *  "none" — offered only by the edit form — submits both empty so a triggerless
+ *  task stays triggerless instead of gaining the picker's default cron (#8128). */
 export interface AddTaskInput {
   name: string;
   projectPath: string;
-  trigger: "cron" | "watch";
+  trigger: "cron" | "watch" | "none";
   cron: string;
   watchCmd: string;
   prompt: string;
@@ -122,8 +124,12 @@ export function onCompleteUnavailableReason(targetSession: string): string | nul
  *  deliveries into a named session already serialize, so those shapes show the
  *  reason in place of the input rather than offering a value ValidateTrigger
  *  would refuse. Reason order is part of the contract: a shape failing both
- *  rules reports the trigger. */
-export function capUnavailableReason(trigger: "cron" | "watch", targetSession: string): string | null {
+ *  rules reports the trigger. The "none" arm is web-side only — the shared
+ *  vectors cover the is_watch shapes the Go twin can express (#8128). */
+export function capUnavailableReason(trigger: "cron" | "watch" | "none", targetSession: string): string | null {
+  if (trigger === "none") {
+    return "The task has no trigger.";
+  }
   if (trigger !== "watch") {
     return "Cron fires already coalesce.";
   }
@@ -1112,6 +1118,14 @@ function taskFormModal(opts: {
   triggerSelect.setAttribute("aria-label", "Trigger type");
   triggerSelect.append(h("option", { value: "cron" }, "Cron schedule"));
   triggerSelect.append(h("option", { value: "watch" }, "Watch command"));
+  if (opts.seed) {
+    // Only an EDIT may leave a task triggerless: a created task is armed
+    // (enabled=true), and an enabled task must carry exactly one trigger
+    // (task.ValidateTrigger). "none" is the draft state a disabled task can
+    // hold — and the state a triggerless seed must open on, not the picker's
+    // reset default (#8128).
+    triggerSelect.append(h("option", { value: "none" }, "No trigger"));
+  }
 
   // The friendly schedule picker replaces the raw-cron text field (#2057). It still
   // yields a cron expression — the stored/wire format is unchanged — and keeps the
@@ -1123,15 +1137,24 @@ function taskFormModal(opts: {
   const watchField = field("Watch command", watchInput);
   watchField.hidden = true;
 
+  // A "none" selection carries no value input — the same explanatory-row
+  // pattern the inapplicable cap and On done rows use.
+  const noTriggerReason = h("p", { class: "af-muted" });
+  noTriggerReason.textContent = "The task saves with no trigger.";
+  const noTriggerField = fieldGroup("Trigger", noTriggerReason);
+  noTriggerField.hidden = true;
+
   // Show only the field(s) for the selected trigger; the other is hidden (its value
   // is ignored on submit, and the daemon rejects a task with both set).
   const syncTriggerFields = (): void => {
     const isWatch = triggerSelect.value === "watch";
+    const isNone = triggerSelect.value === "none";
     for (const row of picker.rows) {
-      row.hidden = isWatch;
+      row.hidden = isWatch || isNone;
     }
     watchField.hidden = !isWatch;
-    if (!isWatch) {
+    noTriggerField.hidden = !isNone;
+    if (!isWatch && !isNone) {
       // Re-assert the picker's own per-type row visibility, which the blanket
       // unhide above just cleared.
       picker.refresh();
@@ -1175,7 +1198,10 @@ function taskFormModal(opts: {
   const capReason = h("p", { class: "af-muted" });
   const capReasonField = fieldGroup("Max concurrent runs", capReason);
   const syncCap = (): void => {
-    const reason = capUnavailableReason(triggerSelect.value === "watch" ? "watch" : "cron", targetInput.value);
+    const reason = capUnavailableReason(
+      triggerSelect.value === "watch" ? "watch" : triggerSelect.value === "none" ? "none" : "cron",
+      targetInput.value,
+    );
     capField.hidden = reason !== null;
     capReasonField.hidden = reason === null;
     capReason.textContent = reason ?? "";
@@ -1311,13 +1337,15 @@ function taskFormModal(opts: {
   projectSelect.addEventListener("change", () => loadProgramsFor(projectSelect.value));
 
   // Seed every field from the existing task (edit mode). The trigger picker follows
-  // whichever of watch_cmd / cron_expr the task carries, and its field visibility is
-  // synced to match.
+  // whichever of watch_cmd / cron_expr the task carries — a task with neither is a
+  // triggerless draft and opens on "none", not on a daily-9:00 cron (#8128) — and
+  // its field visibility is synced to match.
   if (opts.seed) {
     const s = opts.seed;
     nameInput.value = s.name ?? "";
     const isWatch = !!(s.watch_cmd && s.watch_cmd.trim() !== "");
-    triggerSelect.value = isWatch ? "watch" : "cron";
+    const isCron = !!(s.cron_expr && s.cron_expr.trim() !== "");
+    triggerSelect.value = isWatch ? "watch" : isCron ? "cron" : "none";
     // The picker re-opens as the preset the stored cron maps to, or as Custom
     // holding the original expression verbatim (#2057).
     picker.seed(s.cron_expr ?? "");
@@ -1345,6 +1373,7 @@ function taskFormModal(opts: {
     field("Trigger", triggerSelect),
     ...picker.rows,
     watchField,
+    noTriggerField,
     field("Prompt", promptArea),
     field("Target session", targetInput),
     onCompleteField,
@@ -1357,12 +1386,20 @@ function taskFormModal(opts: {
 
   const card = handle.el.firstElementChild as HTMLElement;
   asForm(card, () => {
-    const trigger = triggerSelect.value === "watch" ? "watch" : "cron";
+    const trigger = triggerSelect.value === "watch" ? "watch" : triggerSelect.value === "none" ? "none" : "cron";
     const name = nameInput.value.trim();
     const watchCmd = watchInput.value.trim();
     const prompt = promptArea.value.trim();
     if (name === "" || projectSelect.value === "") {
       handle.setError("Enter a name and choose a project.");
+      return;
+    }
+    // Only a disabled task may save without a trigger (task.ValidateTrigger
+    // requires exactly one once enabled), so an enabled seed pointed at "none"
+    // is refused here rather than by the daemon. Create mode never offers the
+    // option, but a stale value is refused the same way.
+    if (trigger === "none" && (opts.seed === undefined || opts.seed.enabled)) {
+      handle.setError("An enabled task needs a trigger — pick cron or watch, or disable the task first.");
       return;
     }
     // The picker always yields a well-formed expression for a preset; validate()

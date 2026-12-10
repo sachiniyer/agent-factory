@@ -7072,7 +7072,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "3ffb41be1e74";
+var CLIENT_VERSION = "1f40d5f08188";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -18107,6 +18107,9 @@ function onCompleteUnavailableReason(targetSession) {
   return targetSession.trim() ? "Target session will be reused." : null;
 }
 function capUnavailableReason(trigger, targetSession) {
+  if (trigger === "none") {
+    return "The task has no trigger.";
+  }
   if (trigger !== "watch") {
     return "Cron fires already coalesce.";
   }
@@ -18789,18 +18792,27 @@ function taskFormModal(opts) {
   triggerSelect.setAttribute("aria-label", "Trigger type");
   triggerSelect.append(h("option", { value: "cron" }, "Cron schedule"));
   triggerSelect.append(h("option", { value: "watch" }, "Watch command"));
+  if (opts.seed) {
+    triggerSelect.append(h("option", { value: "none" }, "No trigger"));
+  }
   const picker = new SchedulePicker();
   const watchInput = h("input", { type: "text", class: "af-input", placeholder: "tail -F events.log", autocomplete: "off" });
   watchInput.setAttribute("aria-label", "Watch command");
   const watchField = field("Watch command", watchInput);
   watchField.hidden = true;
+  const noTriggerReason = h("p", { class: "af-muted" });
+  noTriggerReason.textContent = "The task saves with no trigger.";
+  const noTriggerField = fieldGroup("Trigger", noTriggerReason);
+  noTriggerField.hidden = true;
   const syncTriggerFields = () => {
     const isWatch = triggerSelect.value === "watch";
+    const isNone = triggerSelect.value === "none";
     for (const row of picker.rows) {
-      row.hidden = isWatch;
+      row.hidden = isWatch || isNone;
     }
     watchField.hidden = !isWatch;
-    if (!isWatch) {
+    noTriggerField.hidden = !isNone;
+    if (!isWatch && !isNone) {
       picker.refresh();
     }
   };
@@ -18832,7 +18844,10 @@ function taskFormModal(opts) {
   const capReason = h("p", { class: "af-muted" });
   const capReasonField = fieldGroup("Max concurrent runs", capReason);
   const syncCap = () => {
-    const reason = capUnavailableReason(triggerSelect.value === "watch" ? "watch" : "cron", targetInput.value);
+    const reason = capUnavailableReason(
+      triggerSelect.value === "watch" ? "watch" : triggerSelect.value === "none" ? "none" : "cron",
+      targetInput.value
+    );
     capField.hidden = reason !== null;
     capReasonField.hidden = reason === null;
     capReason.textContent = reason ?? "";
@@ -18940,7 +18955,8 @@ function taskFormModal(opts) {
     const s = opts.seed;
     nameInput.value = s.name ?? "";
     const isWatch = !!(s.watch_cmd && s.watch_cmd.trim() !== "");
-    triggerSelect.value = isWatch ? "watch" : "cron";
+    const isCron = !!(s.cron_expr && s.cron_expr.trim() !== "");
+    triggerSelect.value = isWatch ? "watch" : isCron ? "cron" : "none";
     picker.seed(s.cron_expr ?? "");
     watchInput.value = s.watch_cmd ?? "";
     syncTriggerFields();
@@ -18959,6 +18975,7 @@ function taskFormModal(opts) {
     field("Trigger", triggerSelect),
     ...picker.rows,
     watchField,
+    noTriggerField,
     field("Prompt", promptArea),
     field("Target session", targetInput),
     onCompleteField,
@@ -18970,12 +18987,16 @@ function taskFormModal(opts) {
   );
   const card = handle.el.firstElementChild;
   asForm(card, () => {
-    const trigger = triggerSelect.value === "watch" ? "watch" : "cron";
+    const trigger = triggerSelect.value === "watch" ? "watch" : triggerSelect.value === "none" ? "none" : "cron";
     const name = nameInput.value.trim();
     const watchCmd = watchInput.value.trim();
     const prompt = promptArea.value.trim();
     if (name === "" || projectSelect.value === "") {
       handle.setError("Enter a name and choose a project.");
+      return;
+    }
+    if (trigger === "none" && (opts.seed === void 0 || opts.seed.enabled)) {
+      handle.setError("An enabled task needs a trigger \u2014 pick cron or watch, or disable the task first.");
       return;
     }
     const scheduleErr = trigger === "cron" ? picker.validate() : null;

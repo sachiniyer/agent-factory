@@ -288,9 +288,18 @@ not list. They fall into three groups:
   unadvertised as public API: `POST /v1/Preview` (the TUI's render path),
   `POST /v1/PauseStatusPoll` and `POST /v1/ResumeStatusPoll` (attach coordination),
   `POST /v1/HandoffSessionV2` (the version-bound account-aware handoff transport),
-  and `POST /v1/WorkspaceFacts` (reads a session's workspace for kill
+  `POST /v1/WorkspaceFacts` (reads a session's workspace for kill
   confirmations: the off-box TUI's remote measurement of what a kill destroys,
-  and the web client's local kept-branch lookup).
+  and the web client's local kept-branch lookup), and `POST /v1/GitCredential`
+  (the push credential a sandbox session's own git credential helper asks for).
+  `GitCredential` answers only a sandbox
+  session's own callback credential, only on the dedicated sandbox callback
+  endpoint, and only for that session's own origin on a host the operator opted in
+  with `push_credentials`; the operator's token, and a sandbox credential presented
+  on the network listener, get a refusal. Every route a sandbox credential may
+  call accepts it only through its own session's ssh forward to that endpoint: the
+  same credential sent through another session's forward, or to a listener with no
+  forward, is refused as unauthorized.
 - **Non-RPC surfaces**, which speak something other than the envelope: the WebSocket
   planes `GET /v1/sessions/{id}/stream`, `GET /v1/sessions/{id}/stream-info` and
   `GET /v1/events`; the config-assistant trio on `/v1/config-assistant` and the

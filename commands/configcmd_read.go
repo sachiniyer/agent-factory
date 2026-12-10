@@ -90,6 +90,7 @@ var globalConfigReadOrder = []string{
 	"ssh.host_key_verification",
 	"sandbox.ssh",
 	"sandbox.binary",
+	"sandbox.push_credentials",
 	"hosts",
 	"default_host",
 	"limit_retry_interval",
