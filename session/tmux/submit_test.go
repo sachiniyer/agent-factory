@@ -545,7 +545,7 @@ func TestBashWrappedSubmitDoesNotDuplicateCommandPrefix(t *testing.T) {
 	requireBashAdoptedWidth(t, session, 24)
 
 	const command = "printf '%s\\n' AF1292_DONE"
-	status, _, err := session.sendKeysPasteBuffer(command)
+	status, _, err := session.sendKeysPasteBuffer(command, false)
 	require.NoError(t, err, "the single submit attempt must reach tmux")
 	require.True(t, status.Valid(), "a completed attempt must report a wire-supported status, got %q", status)
 

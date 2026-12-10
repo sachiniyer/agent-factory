@@ -7,7 +7,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
-	"unicode"
 
 	xansi "github.com/charmbracelet/x/ansi"
 
@@ -178,7 +177,19 @@ func pasteBufferName(processToken, sanitizedName string, seq uint64) string {
 // this path reports only when absence held through the post-Enter boundary
 // frame; an observed-absent attempt whose boundary frame cannot prove absence
 // is reported as sent-unverified instead (#4884).
-func (t *TmuxSession) sendKeysPasteBuffer(text string) (PromptDeliveryStatus, *absenceProof, error) {
+//
+// redelivery marks the one automatic retry (#3293): it additionally requires
+// THIS attempt's own pre-paste clear to leave a provably empty composer
+// (composerProvenEmpty) before the paste — the clear is the entire reason an
+// automatic retry is safe by construction, and on a composer it cannot clear
+// the second paste would land behind whatever draft or strand survived and
+// fuse the prompt with it (#8216). A frame that cannot prove emptiness —
+// leftover text, a composer that cannot be located, a failed post-clear
+// capture — withholds the paste: the delivery reports sent-unverified and the
+// first attempt's staged evidence is kept rather than doubled over. The first
+// attempt is unaffected: its pre-paste clear stays unconditional best-effort,
+// and a failed clear must never block a paste the user just asked for.
+func (t *TmuxSession) sendKeysPasteBuffer(text string, redelivery bool) (PromptDeliveryStatus, *absenceProof, error) {
 	// A per-call unique buffer name: two concurrent deliveries to the same
 	// session must not share a buffer, or one call's load-buffer could overwrite
 	// the other's content between its load and paste and corrupt the submit. The
@@ -299,6 +310,40 @@ func (t *TmuxSession) sendKeysPasteBuffer(text string) (PromptDeliveryStatus, *a
 		// baseline. Reusing it is conservative: content the clear removed can
 		// only make confirmation harder, never create a false success.
 		probe = probe.withBaseline(before)
+	}
+
+	// The redelivery pastes only into a composer THIS attempt's pre-paste
+	// clear left provably empty (#8216): that clear is the entire reason an
+	// automatic retry is safe by construction, and on a composer it cannot
+	// clear — a vim-NORMAL composer resting where C-u is inert, a modal
+	// picker — the second paste would land behind the surviving draft and
+	// strand, fusing the prompt with them. The post-clear frame captured
+	// above is what must carry the proof; a capture that failed, a composer
+	// that cannot be located, and any leftover text all withhold the paste,
+	// and the delivery reports sent-unverified while the first attempt's
+	// staged evidence stays in place. This can only ever remove a
+	// redelivery — the pre-clear fallback baseline keeps its conservative
+	// role below, never authorizing a retry the composer did not clear.
+	if redelivery {
+		empty, why := false, "the post-clear pane could not be captured"
+		if afterOK {
+			empty, why = composerProvenEmpty(after)
+		}
+		if !empty {
+			// The buffer loaded above is server-scoped, so free it exactly
+			// as the paste-failure path does.
+			delCtx, delCancel := tmuxTimeoutContext()
+			derr := t.runTmuxBounded(delCtx, "delete-buffer", "-b", buf)
+			delCancel()
+			if derr != nil {
+				log.ErrorLog.Printf("failed to delete paste buffer %q after the withheld redelivery: %v", buf, derr)
+			}
+			log.WarningLog.Printf("submit: withholding redelivery to session %q and reporting sent-unverified: its own pre-paste clear did not leave a provably empty composer — %s — so a second paste could fuse the prompt with uncleared text (#8216)",
+				t.sanitizedName, why)
+			return PromptSentUnverified, nil, nil
+		}
+		log.WarningLog.Printf("submit: redelivering prompt to session %q once after %s; delivery was observed absent through the submit boundary, the stranded render stood still through the wait, and the pre-paste clear makes redelivery safe (#3293)",
+			t.sanitizedName, redeliverAfterAbsentDelay)
 	}
 
 	// `-d` deletes the buffer after pasting, `-p` brackets it (see the doc
@@ -692,26 +737,6 @@ func distinctivePreviousPasteTail(tail string) bool {
 	return len([]rune(tail)) >= minDistinctiveFragment && hasLetterOrNumber(tail)
 }
 
-func paneRowAt(pane string, row int) (string, bool) {
-	if row < 0 {
-		return "", false
-	}
-	// capture-pane terminates its grid with one newline. Remove that terminator,
-	// not every trailing newline: an actually blank bottom row must retain its
-	// index so tmux's 0-based cursor_y still names the same row.
-	rows := strings.Split(strings.TrimSuffix(pane, "\n"), "\n")
-	if row >= len(rows) {
-		return "", false
-	}
-	return rows[row], true
-}
-
-func hasLetterOrNumber(s string) bool {
-	return strings.IndexFunc(s, func(r rune) bool {
-		return unicode.IsLetter(r) || unicode.IsNumber(r)
-	}) >= 0
-}
-
 // newDeliveryProbe derives two disjoint, payload-specific witnesses. The suffix
 // confirms the WHOLE paste landed before submitting: a racing Enter drops the
 // tail, so the tail is exactly what must be visible. A disjoint prefix can prove
@@ -783,21 +808,6 @@ func (p deliveryProbe) withBaseline(content string) deliveryProbe {
 		p.renderWitnessBaseline = strings.Count(normalized, p.renderWitness)
 	}
 	return p
-}
-
-// normalizeDelivery strips whitespace and box-drawing / block-element glyphs so
-// a prompt wrapped inside a composer box reads back as one contiguous run,
-// independent of the pane's width or the agent's framing.
-func normalizeDelivery(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if unicode.IsSpace(r) || (r >= 0x2500 && r <= 0x259F) {
-			continue
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
 }
 
 // capturePaneForDelivery returns the pane's visible content, or "" if capture
@@ -965,25 +975,4 @@ func (t *TmuxSession) waitForPasteDelivered(probe deliveryProbe) deliveryObserva
 		}
 		pasteDeliverySleep(pasteDeliveryPollInterval)
 	}
-}
-
-// oneLineTail condenses pane content to a short, single-line excerpt for a log
-// line: the last few non-blank rows, whitespace collapsed, row breaks marked
-// with ⏎, and truncated. Shared by the terminal delivery observation and
-// noteClearedComposerContent so both diagnostics use the same escaping policy.
-func oneLineTail(content string) string {
-	lines := strings.Split(strings.TrimRight(content, "\n \t"), "\n")
-	keep := lines
-	if len(keep) > 3 {
-		keep = keep[len(keep)-3:]
-	}
-	joined := strings.Join(keep, " ⏎ ")
-	joined = strings.Join(strings.Fields(joined), " ")
-	if len([]rune(joined)) > 200 {
-		joined = string([]rune(joined)[:200]) + "…"
-	}
-	if joined == "" {
-		return "<pane empty>"
-	}
-	return joined
 }

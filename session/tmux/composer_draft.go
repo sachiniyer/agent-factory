@@ -192,10 +192,11 @@ func composerBlockDraftBelow(rows []string, anchor int) bool {
 // composerBoxResidual reports whether a composer region still holds visible
 // content once the frame is peeled away — a whole row of box runes is a
 // border and skipped, then one border column is trimmed from each surviving
-// row's edges, and the anchor row sheds its prompt glyph. Whatever remains
-// is text normalizeDelivery erased without being a frame: a border
-// fragment, or a draft typed in box-drawing/block runes — af cannot tell,
-// so its existence is unprovable, never empty (#6817 review).
+// row's edges, and the anchor row sheds its prompt glyph (the staged
+// readers' set, so Ultra's "»" sheds too — the #8216 redelivery gate anchors
+// on it). Whatever remains is text normalizeDelivery erased without being a
+// frame: a border fragment, or a draft typed in box-drawing/block runes — af
+// cannot tell, so its existence is unprovable, never empty (#6817 review).
 func composerBoxResidual(regionRows []string) bool {
 	for i, row := range regionRows {
 		s := strings.TrimSpace(row)
@@ -205,7 +206,7 @@ func composerBoxResidual(regionRows []string) bool {
 		s = strings.TrimSpace(trimOneBoxRune(s, true))
 		s = strings.TrimSpace(trimOneBoxRune(s, false))
 		if i == 0 {
-			s = strings.TrimSpace(afterComposerGlyph(s))
+			s = strings.TrimSpace(stagedComposerText(s))
 		}
 		if s != "" {
 			return true

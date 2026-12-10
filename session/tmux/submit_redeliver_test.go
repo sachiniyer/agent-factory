@@ -53,7 +53,11 @@ type redeliverPaneModel struct {
 }
 
 func (m *redeliverPaneModel) pane() string {
-	frame := "╭─ composer ─╮\n│ > " + m.composer + " │\n╰────────────╯"
+	// The box's top edge must be an untitled ╭───╮ — a titled box is a tool
+	// or dialog box, never the composer frame the "│ > " prompt proof keys
+	// on (composerBoxTopRow), and the #8216 redelivery gate requires the
+	// anchor provably at the block's first row.
+	frame := "╭────────────╮\n│ > " + m.composer + " │\n╰────────────╯"
 	if m.backdrop != "" {
 		return m.backdrop + "\n" + frame
 	}

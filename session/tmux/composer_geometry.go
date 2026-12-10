@@ -1,6 +1,7 @@
 package tmux
 
 import (
+	"fmt"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -23,6 +24,41 @@ const claudeComposerGlyph = "❯"
 // blank rows so tmux's 0-based cursor_y still names the same index.
 func paneGridRows(pane string) []string {
 	return strings.Split(strings.TrimSuffix(pane, "\n"), "\n")
+}
+
+// normalizeDelivery strips whitespace and box-drawing / block-element glyphs so
+// a prompt wrapped inside a composer box reads back as one contiguous run,
+// independent of the pane's width or the agent's framing.
+func normalizeDelivery(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if unicode.IsSpace(r) || (r >= 0x2500 && r <= 0x259F) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func paneRowAt(pane string, row int) (string, bool) {
+	if row < 0 {
+		return "", false
+	}
+	// capture-pane terminates its grid with one newline. Remove that terminator,
+	// not every trailing newline: an actually blank bottom row must retain its
+	// index so tmux's 0-based cursor_y still names the same row.
+	rows := strings.Split(strings.TrimSuffix(pane, "\n"), "\n")
+	if row >= len(rows) {
+		return "", false
+	}
+	return rows[row], true
+}
+
+func hasLetterOrNumber(s string) bool {
+	return strings.IndexFunc(s, func(r rune) bool {
+		return unicode.IsLetter(r) || unicode.IsNumber(r)
+	}) >= 0
 }
 
 // lastComposerGlyphRow is the index of the pane's LAST prompt-glyph row — the
@@ -352,4 +388,115 @@ func chipStartsOnAnchorRow(region []string, chipText string) bool {
 		}
 	}
 	return true
+}
+
+// composerProvenEmpty reports whether a pane frame PROVES the live composer
+// holds no text — the #8216 gate the #3293 automatic redelivery runs against
+// its own post-clear capture. That retry is safe only because the pre-paste
+// clear removes whatever the failed attempt stranded; a composer the clear
+// cannot empty — a vim-NORMAL composer, a modal picker — would fuse the
+// second paste behind the surviving draft and strand. The proof therefore
+// requires ALL of: a live composer located by its last prompt-glyph row
+// (» included — Ultra's composer must count), the anchor provably the
+// block's first row (a glyph-leading continuation inside a draft is never
+// the composer head — #7850 R1's hole), a region holding nothing but the
+// bare glyph or the agent's own ghost text, no content normalizeDelivery
+// erased inside it (#6817's residue rules), and only provable chrome below
+// the region (stillChipTailAudit — a draft that opened with blank lines or
+// after the absorbed Enter's newline must not pass as a footer). Anything
+// less is not proven, and a redelivery gated on it is withheld. The second
+// return value names what failed, for the withhold warning.
+func composerProvenEmpty(pane string) (bool, string) {
+	rows := paneGridRows(xansi.Strip(pane))
+	anchor := stagedLastComposerAnchor(rows)
+	if anchor < 0 {
+		return false, "no composer prompt row is visible, so the composer cannot be located"
+	}
+	if why := composerBlockFirstRow(rows, anchor); why != "" {
+		return false, why
+	}
+	if composerBlockDraftBelow(rows, anchor) {
+		return false, "a block-rune row sits inside the composer below the prompt row — the composer did not clear"
+	}
+	region := composerRegion(rows, anchor)
+	glyph, _ := utf8.DecodeRuneInString(normalizeDelivery(rows[anchor]))
+	interior := stagedComposerText(normalizeDelivery(strings.Join(region, "")))
+	switch {
+	case interior == "":
+		// normalizeDelivery erases box and block runes, so a visibly empty
+		// region is only empty if nothing survives peeling the frame away.
+		if composerBoxResidual(region) {
+			return false, "the composer region holds residue the frame cannot read, so it is not provably empty"
+		}
+	case composerGhostText(string(glyph), interior):
+		// Exactly the agent's own empty-input ghost text — nothing else.
+	default:
+		return false, fmt.Sprintf("the composer still holds text: %q", oneLineTail(interior))
+	}
+	if why := stillChipTailAudit(rows, anchor, anchor+len(region)); why != "" {
+		return false, why
+	}
+	return true, ""
+}
+
+// composerBlockFirstRow reports why the composer anchor is not provably the
+// composer block's FIRST row — the condition the region below it being the
+// whole composer rests on. It is stillChipFirstRow's per-glyph proof plus
+// Ultra's "»": a line-leading "»" can only be Codex's Ultra composer prompt —
+// it is the only row the TUI draws one on — so it takes the "›" lane's bound:
+// column 0, bounded above by the transcript gap, the agent's own rule, or the
+// pane's top edge.
+func composerBlockFirstRow(rows []string, anchor int) string {
+	if strings.HasPrefix(rows[anchor], "»") {
+		if anchor == 0 || blankComposerRow(rows[anchor-1]) || composerRuleRow(rows[anchor-1]) {
+			return ""
+		}
+		return "a row sits between the » anchor and the composer's top edge — the transcript gap — so the anchor is not provably the composer block's first row"
+	}
+	return stillChipFirstRow(rows, anchor)
+}
+
+// composerGhostText reports whether the composer region's interior text —
+// the joined rows after their one leading prompt glyph — is text the agent
+// itself paints inside an EMPTY input: an exact known placeholder (#6817's
+// set), the agent's own idle placeholder, or its mid-turn hint, each only
+// under its own glyph. A placeholder-SHAPED text af cannot name is NOT
+// accepted — Claude's rotating `Try "…"` suggestions are a shape a user can
+// type, and under an inert clear that draft would fuse with the redelivery.
+func composerGhostText(glyph, interior string) bool {
+	if composerPlaceholderText(interior) {
+		return true
+	}
+	for _, placeholder := range idleComposerPlaceholders[glyph] {
+		if interior == placeholder {
+			return true
+		}
+	}
+	for _, hint := range busyComposerHints[glyph] {
+		if interior == hint {
+			return true
+		}
+	}
+	return false
+}
+
+// oneLineTail condenses pane content to a short, single-line excerpt for a log
+// line: the last few non-blank rows, whitespace collapsed, row breaks marked
+// with ⏎, and truncated. Shared by the terminal delivery observation and
+// noteClearedComposerContent so both diagnostics use the same escaping policy.
+func oneLineTail(content string) string {
+	lines := strings.Split(strings.TrimRight(content, "\n \t"), "\n")
+	keep := lines
+	if len(keep) > 3 {
+		keep = keep[len(keep)-3:]
+	}
+	joined := strings.Join(keep, " ⏎ ")
+	joined = strings.Join(strings.Fields(joined), " ")
+	if len([]rune(joined)) > 200 {
+		joined = string([]rune(joined)[:200]) + "…"
+	}
+	if joined == "" {
+		return "<pane empty>"
+	}
+	return joined
 }
