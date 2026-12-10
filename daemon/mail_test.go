@@ -439,7 +439,7 @@ func TestMail_SessionClaimStampsCanonicalTitle(t *testing.T) {
 	assert.Equal(t, "me", got.From)
 	assert.Equal(t, "peer", got.To)
 	assert.Equal(t, []string{"peer"}, got.Recipients)
-	assert.False(t, got.StoredAt.IsZero())
+	assert.False(t, got.CreatedAt.IsZero())
 	assert.NotEmpty(t, got.ID)
 }
 

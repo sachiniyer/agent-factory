@@ -512,7 +512,7 @@ func (s *controlServer) sendMail(req SendMailRequest, resp *SendMailResponse) er
 	resp.To = stored.To
 	resp.From = stored.From
 	resp.Recipients = stored.Recipients
-	resp.StoredAt = stored.CreatedAt
+	resp.CreatedAt = stored.CreatedAt
 	return nil
 }
 

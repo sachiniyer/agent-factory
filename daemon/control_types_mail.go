@@ -43,7 +43,9 @@ type SendMailResponse struct {
 	ID         string    `json:"id"`
 	To         string    `json:"to"`
 	Recipients []string  `json:"recipients"`
-	StoredAt   time.Time `json:"stored_at"`
+	// CreatedAt is the message's stored instant — the same name every other
+	// mail shape uses for it (api.md: one field, one name, everywhere).
+	CreatedAt time.Time `json:"created_at"`
 	// From reports the sender the daemon stamped, so a caller can see who it
 	// was recorded as.
 	From string `json:"from"`
