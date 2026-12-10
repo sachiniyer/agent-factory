@@ -73,9 +73,12 @@ func TestUltraTruncatedRedeliveryFiresOnce(t *testing.T) {
 	warnings := captureWarningLog(t)
 
 	m := &stagedDraftPane{
-		glyph:           "»",
-		echoGlyph:       "›",
-		transcript:      []string{"› " + redeliverPrompt},
+		glyph:     "»",
+		echoGlyph: "›",
+		// Codex draws its composer a blank row under the transcript; without
+		// that gap the » anchor is not provably the block's first row and the
+		// #8216 own-clear gate withholds the retry.
+		transcript:      []string{"› " + redeliverPrompt, ""},
 		swallowedEnters: 1,
 		render:          func(payload string) []string { return []string{redeliverStrandRender} },
 		afterPaste: func(inner *stagedDraftPane) {

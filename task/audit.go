@@ -195,7 +195,7 @@ func auditUpdate(before, after *Task, actor Actor, at time.Time) bool {
 //
 // It mirrors DiffTask's field list deliberately: those are exactly the fields a
 // surface can patch, so a field that gains an editor must be added to both. The
-// daemon-owned LastRunAt/LastRunStatus/DroppedEvents are absent because they are
+// daemon-owned LastRunAt/LastRunStatus/DroppedEvents/TargetLostRefusals are absent because they are
 // not mutations anyone made — auditing every delivery outcome would push the
 // enable/disable entries this exists for straight out of the bounded window.
 // RepoID is absent for the same reason: it is derived from ProjectPath, which is
@@ -257,6 +257,10 @@ func changedFields(before, after Task) []string {
 //     forged title could credit another session's turn to this task (#7059).
 //   - DroppedEvents: watcher-owned delivery history. A forged value would claim
 //     af discarded source events that it never observed.
+//   - TargetLostRefusals: delivery-owned refusal history (#8150). A forged value
+//     at the threshold would open the task already backed off to a dead target
+//     — and worse, a forged sub-threshold count would mark a healthy target
+//     lost early.
 //   - SandboxOwner: daemon-stamped provenance (#5571 W3.5). A client-supplied
 //     value would forge which credential a task's deliveries are held to: the
 //     run path refuses a sandbox-created task with no target session forever, and
@@ -288,6 +292,7 @@ func (t *Task) resetStoreOwnedFields(now time.Time) {
 	t.LastRunTarget = ""
 	t.LastRunID, t.LastRunStartedAt = "", nil
 	t.DroppedEvents = 0
+	t.TargetLostRefusals = 0
 	t.SandboxOwner = ""
 	t.RepoID = ""
 	if t.CreatedAt.IsZero() || t.CreatedAt.After(now) {

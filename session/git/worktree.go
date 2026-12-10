@@ -68,6 +68,16 @@ func (g *GitWorktree) resolvedWorktreePath() string {
 	return resolveAgainstDaemonLaunchCwd(g.worktreePath)
 }
 
+// ResolvedWorktreePath is resolvedWorktreePath for filesystem observers
+// outside session/git — the daemon's disk-pressure watch statfs'es the same
+// checkout the worktree operations do, so a relative persisted path must
+// resolve against the daemon's launch cwd, not the post-chdir AF home
+// (#6979 review). The persisted spelling GetWorktreePath returns stays
+// unmutated.
+func (g *GitWorktree) ResolvedWorktreePath() string {
+	return g.resolvedWorktreePath()
+}
+
 // ensureWorktreeParent creates the directory a session worktree is provisioned
 // into, for every path that provisions one.
 //

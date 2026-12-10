@@ -114,6 +114,11 @@ func (pf *pushFixture) track(t *testing.T, data session.InstanceData) *session.I
 	data.Path = pf.me.Path
 	if !archived {
 		data.Status = session.Ready
+		// Keep the load inert: an unconfirmed startup returns before the
+		// restore's Start(false), the one step that would reach for a real tmux
+		// server. ResolveStartupState below is the probe's answering call — the
+		// row reads started and no longer unknown, no tmux touched either way.
+		data.StartupStateUnknown = true
 	}
 	if data.BackendType == "" {
 		data.BackendType = "local"
@@ -122,6 +127,7 @@ func (pf *pushFixture) track(t *testing.T, data session.InstanceData) *session.I
 	inst, err := session.FromInstanceData(data)
 	require.NoError(t, err)
 	if !archived {
+		inst.ResolveStartupState()
 		inst.SetStartedForTest(true)
 		inst.SetStatusForTest(session.Ready)
 	}

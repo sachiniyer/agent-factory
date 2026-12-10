@@ -567,9 +567,14 @@ func (m *Manager) commitNewAccountSwapIdentity(
 				_ = instance.RevertHandoff(handoff)
 				instance.SetPrompt(previousPrompt)
 			}
+			// The superseded pending rides the handoff token (#8145): a
+			// rolled-back redirect restores the stranded swap's own record
+			// rather than leaving it marked abandoned by a handoff that no
+			// longer exists — and nil on every non-redirect rollback.
 			_ = instance.RestoreAccountSelectionUnderResumeFence(
 				scheduled.previousAccount, scheduled.previousAccountAgent,
-				scheduled.previousAuto, scheduled.previousConversation)
+				scheduled.previousAuto, scheduled.previousConversation,
+				handoff.SupersededPending())
 			if scheduled.manual && !instance.LimitReached() {
 				// Teardown already succeeded, and the prepared launch belongs to the
 				// rejected target identity. Hand the restored old identity to ordinary

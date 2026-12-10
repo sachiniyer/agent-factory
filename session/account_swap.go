@@ -274,7 +274,11 @@ func (i *Instance) selectAccountLocked(from, name, accountAgent string, automati
 // the next scheduler pass retries from the still-durable previous identity.
 // accountAgent is the previous selection's namespace — captured beside the
 // account name at admission, so the rollback restores the same pin (#4430).
-func (i *Instance) RestoreAccountSelectionUnderResumeFence(name, accountAgent string, auto bool, conversation AgentConversationData) error {
+// pending is the transaction the rolled-back commit superseded (#8145): a
+// redirect whose checkpoint failed leaves the stranded swap's own obligation
+// still owned by its record, so it returns rather than vanishing with the
+// handoff that replaced it. nil restores nothing, as before.
+func (i *Instance) RestoreAccountSelectionUnderResumeFence(name, accountAgent string, auto bool, conversation AgentConversationData, pending *AccountSwapData) error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if i.inFlightOp != OpRespawning {
@@ -292,8 +296,8 @@ func (i *Instance) RestoreAccountSelectionUnderResumeFence(name, accountAgent st
 		i.accountAutoSelected = auto
 		i.touchLocked()
 	}
-	if i.pendingAccountSwap != nil {
-		i.pendingAccountSwap = nil
+	if i.pendingAccountSwap != nil || pending != nil {
+		i.pendingAccountSwap = cloneAccountSwapData(pending)
 		i.pendingAccountSwapUnwritten = false
 		i.touchLocked()
 	}

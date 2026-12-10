@@ -47,7 +47,8 @@ func checkConfigAndStorage(ctx *scanContext, report *Report) *config.Config {
 	}
 	mode := worktreeMode(cfg, load.Missing, load.EmptyStub)
 	report.AddHeader("repo", repoHeader(repoRoot, repoErr, mode))
-	checkWorktreeMode(ctx, report, repoRoot, repoErr, mode)
+	checkWorktreeMode(ctx, report, repo, repoErr, mode)
+	checkDiskPressure(ctx, report, repo, repoErr, mode)
 	return cfg
 }
 
@@ -309,7 +310,7 @@ func repoHeader(repoRoot string, repoErr error, mode string) string {
 	return fmt.Sprintf("%s (worktree_root: %s)", repoRoot, mode)
 }
 
-func checkWorktreeMode(ctx *scanContext, report *Report, repoRoot string, repoErr error, mode string) {
+func checkWorktreeMode(ctx *scanContext, report *Report, repo *config.RepoContext, repoErr error, mode string) {
 	if repoErr != nil {
 		if errors.Is(repoErr, config.ErrNotGitRepository) {
 			report.Warn(sectionConfig, "worktrees", "repo-scoped worktree checks skipped: "+repoErr.Error(),
@@ -334,7 +335,19 @@ func checkWorktreeMode(ctx *scanContext, report *Report, repoRoot string, repoEr
 	case config.WorktreeRootSubdirectory:
 		parent = filepath.Join(ctx.opts.ConfigDir, "worktrees")
 	case config.WorktreeRootSibling:
-		parent = filepath.Dir(repoRoot)
+		// Sibling worktrees land beside the repository's identity root:
+		// for a bare repository's linked worktree Root is the linked
+		// checkout while session creation places siblings beside the bare
+		// directory (config.ResolveMainRepoRoot). IdentityRoot names the
+		// filesystem new checkouts actually fill.
+		if repo != nil && repo.IdentityRoot != "" {
+			parent = filepath.Dir(repo.IdentityRoot)
+		}
+		if parent == "" {
+			report.Warn(sectionConfig, "worktrees", "repo-scoped worktree checks skipped: repo identity root unavailable",
+				"address the git error above, then rerun `af doctor`", false)
+			return
+		}
 	default:
 		report.Warn(sectionConfig, "worktrees", "worktree_root is unknown because config did not load",
 			"fix config first, then rerun `af doctor`", true)

@@ -71,6 +71,14 @@ func SetRegularFileStatForTest(f func(*os.File) (os.FileInfo, error)) func() {
 	return regularFileStat.replace(f)
 }
 
+// SetSpaceProbeForTest overrides the whole-probe seam Space runs inside its
+// bounded flight, so a test can hand a caller any free/total/device reading —
+// or a stall — without needing a real full filesystem or a wedged mount
+// (#6979). Callers must restore the original via the returned function.
+func SetSpaceProbeForTest(f func(string) (SpaceInfo, error)) func() {
+	return spaceProbe.replace(f)
+}
+
 // SetFlightClockForTest installs the clock every bounded flight's bound runs
 // on — Paced's per-step bound and the plain probes' deadlines alike — so a
 // test can declare how long each lookup takes on a ManualClock instead of

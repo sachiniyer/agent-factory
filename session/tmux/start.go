@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -68,6 +69,22 @@ func tmuxSocketFilesystemDir() (string, error) {
 		return base, nil
 	}
 }
+
+// spawnPaneColumns and spawnPaneRows are the window size every pane af
+// creates starts at. `new-session -d` gives a detached pane no client to size
+// against, so without -x/-y it keeps whatever the server's default-size or a
+// transient client last left — measured at 68 columns on a daemon-created
+// session in #8227, under the ~110 columns Claude Code's folder-trust dialog
+// needs to render unwrapped (it prints "Resize your terminal to at least 110
+// columns" below that). The floor clears the dialog's own minimum with
+// margin, and it is a SPAWN size only: the window-size manual pin queued
+// below keeps it against a plain `tmux attach` (#7434), while every af-driven
+// resize — a viewer's ResizeWindow — still applies over it, so the floor
+// costs a viewed pane one repaint and a headless one nothing.
+const (
+	spawnPaneColumns = 120
+	spawnPaneRows    = 40
+)
 
 // Start creates and starts a new tmux session, then attaches to it. Program is the command to run in
 // the session (ex. claude). workdir is the git worktree directory.
@@ -211,7 +228,8 @@ func (t *TmuxSession) start(workDir string) error {
 		t.proveNoPaneIfDeterminatelyAbsent()
 		return fmt.Errorf("%w: prepare filtered session environment: %w", ErrSessionNotStarted, envErr)
 	}
-	args := []string{"new-session", "-d", "-s", t.sanitizedName, "-c", workDir}
+	args := []string{"new-session", "-d", "-s", t.sanitizedName, "-c", workDir,
+		"-x", strconv.Itoa(spawnPaneColumns), "-y", strconv.Itoa(spawnPaneRows)}
 	args = append(args, sessionEnvFlags(t.sanitizedName, newSessionGeneration(), t.launchInstanceID())...)
 	for _, entry := range sessionEnv {
 		args = append(args, "-e", entry)

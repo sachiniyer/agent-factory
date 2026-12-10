@@ -609,9 +609,12 @@ func TestRebuildTeardownPending_CommittedSwapRetryAdmitted(t *testing.T) {
 	require.NoError(t, restored.BeginManualAccountSwap(),
 		"the scheduled retry must reach the same respawn")
 
-	// A request naming a DIFFERENT account is a new transaction and stays
-	// fenced — the pending gate still does its job for everything but the
-	// owner.
+	// A request naming a DIFFERENT account is the #8145 redirect — the
+	// stranded swap admits it as the abandon, and the same recovery view
+	// carries it to the respawn: its own commit proves the dead replacement
+	// ended (conclusive teardown precedes the pending-record release), so
+	// the wedge's teardown obligation is discharged by the same transaction
+	// that abandons it.
 	other := deadInstanceData(t, Running, "af_swap_other", "af_swap_other"+tmuxTabSeparator+shellTabName)
 	other.Liveness = LiveLimitReached
 	other.RebuildTeardownPending = true
@@ -623,7 +626,8 @@ func TestRebuildTeardownPending_CommittedSwapRetryAdmitted(t *testing.T) {
 	restored2, err := FromInstanceData(other)
 	require.NoError(t, err)
 	err = restored2.ValidateHandoffRuntimeAction("claude", "work")
-	require.Error(t, err, "a foreign target is a new transaction, not the committed retry")
+	require.NoError(t, err,
+		"a different account is the abandon the stranded swap admits (#8145)")
 }
 
 // The rebuild teardown must cover EVERY tmux name the row binds, not only the

@@ -28,6 +28,13 @@ func redactHandoffAccount(entry *session.AgentHandoff) {
 	if entry.Conversation.CarryFailure != "" {
 		entry.Conversation.CarryFailure = redactedMarker
 	}
+	// The superseded-swap failure verdict (#8145) names the superseding
+	// handoff's destination account label ("superseded by a handoff to %s
+	// account %q") — the same unregistered-label leak as CarryFailure. The
+	// failed verdict survives via presence; the prose does not.
+	if entry.Failed != "" {
+		entry.Failed = redactedMarker
+	}
 }
 
 func redactAccountSwapMission(pending *session.AccountSwapData) {

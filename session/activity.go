@@ -213,6 +213,11 @@ type LifecycleView struct {
 	// is also empty for the ambient identity.
 	PendingAccountSwapFrom string
 	PendingAccountSwapTo   string
+	// PendingAccountSwapManual is whether the committed swap is the operator's
+	// own transaction — the only kind a redirect may abandon (#8145), so the
+	// refusal's abandon hint is printed only where that door exists. An
+	// automatic swap's record owns its own recovery.
+	PendingAccountSwapManual bool
 	// PendingHandoffMission is an agent handoff whose takeover brief has not been
 	// confirmed delivered. The swap itself is complete — its fence settles on the
 	// incoming runtime's liveness (#4429) — so this obligation, not the op axis,
@@ -311,6 +316,7 @@ func (i *Instance) lifecycleViewLocked() LifecycleView {
 	if i.pendingAccountSwap != nil {
 		view.PendingAccountSwapFrom = i.pendingAccountSwap.From
 		view.PendingAccountSwapTo = i.pendingAccountSwap.To
+		view.PendingAccountSwapManual = i.pendingAccountSwap.Manual
 	}
 	return view
 }

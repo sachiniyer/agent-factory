@@ -63,6 +63,14 @@ type AgentHandoff struct {
 	// entry answers the handoff's conversation question after the pending record
 	// is gone (#6768).
 	Conversation HandoffConversation `json:"conversation,omitzero"`
+	// Failed records that this swap's delivery obligation retired WITHOUT
+	// completing: the committed replacement's mission never reached a delivered
+	// verdict and a later handoff superseded the transaction — the redirect a
+	// stranded swap admits (#8145). Its text names the handoff that replaced it.
+	// Empty on a completed or still-open swap: the field's presence, not its
+	// wording, is the failed verdict, and the retired transaction can never be
+	// reported delivered.
+	Failed string `json:"failed,omitempty"`
 }
 
 // HandoffSwap is the process-local transaction token returned when the ledger
@@ -94,6 +102,26 @@ type HandoffSwap struct {
 	// To. Mission briefs render sameness against it; the enum stays the ledger
 	// and retry identity (#4430 review round 5).
 	effectiveTo string
+	// supersededPending/supersededEntry/supersededIndex are the stranded
+	// committed swap a redirect's checkpoint replaced (#8145): its pending
+	// record cloned before selectAccountLocked overwrote it, its ledger entry
+	// as it stood before the failed mark, and where that entry sat. They ride
+	// the token so a rolled-back checkpoint restores them — the abandoned
+	// transaction was never delivered, so a failed redirect must not leave it
+	// marked as superseded by a handoff that no longer exists, nor lose the
+	// delivery obligation its record still owned. supersededIndex is -1 when
+	// the commit superseded nothing.
+	supersededPending *AccountSwapData
+	supersededEntry   AgentHandoff
+	supersededIndex   int
+}
+
+// SupersededPending reports the pending record a redirect's checkpoint
+// replaced (#8145), or nil when the commit superseded nothing. The rollback
+// path restores it so the abandoned transaction's obligation survives the
+// unwind instead of being lost with the handoff that superseded it.
+func (s HandoffSwap) SupersededPending() *AccountSwapData {
+	return s.supersededPending
 }
 
 // From/To agent names for display, e.g. "codex → claude".
@@ -497,6 +525,7 @@ func (i *Instance) recordHandoffSwapLocked(target, effectiveAgent string, crossA
 		previousLimitWall:    i.lastLimitWall,
 		crossAgent:           crossAgent,
 		effectiveTo:          effectiveAgent,
+		supersededIndex:      -1,
 	}
 	i.Tabs[0].Handoffs = append(i.Tabs[0].Handoffs, entry)
 	i.touchLocked()
@@ -579,6 +608,19 @@ func (i *Instance) RevertHandoff(swap HandoffSwap) error {
 
 	i.Tabs[0].Handoffs = i.Tabs[0].Handoffs[:n-1]
 	i.touchLocked()
+	// A redirect's rolled-back checkpoint also restores the stranded
+	// transaction it superseded (#8145): the handoff the failed mark named no
+	// longer exists, so the abandoned swap's own unmarked entry returns. The
+	// identity check guards the restore the same way the trailing-entry check
+	// above guards the pop — the pending fence made no append possible in
+	// between, but a mismatched slot is refused rather than overwritten.
+	if swap.supersededIndex >= 0 && swap.supersededIndex < len(i.Tabs[0].Handoffs) {
+		if h := &i.Tabs[0].Handoffs[swap.supersededIndex]; h.To == swap.supersededEntry.To &&
+			h.ToAccount == swap.supersededEntry.ToAccount && h.At.Equal(swap.supersededEntry.At) {
+			*h = swap.supersededEntry
+			i.touchLocked()
+		}
+	}
 	i.Tabs[0].Conversation = swap.From
 	if swap.From.HasID() {
 		// The revert restores a recorded conversation: a parked capture

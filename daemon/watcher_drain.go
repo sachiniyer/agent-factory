@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/sachiniyer/agent-factory/log"
+	"github.com/sachiniyer/agent-factory/task"
 )
 
 // sleepStopAware waits d, or returns false immediately when a stop arrives:
@@ -268,6 +269,43 @@ func (w *taskWatcher) drainLoop() {
 				if !w.sleepStopAware(w.sup.drainBaseBackoff) {
 					w.stopDraining()
 					return
+				}
+				continue
+			}
+			var backedOff *targetBackedOffError
+			if errors.As(err, &backedOff) {
+				// The task's target is marked lost (#8150): hold the head on the
+				// refusal's own cadence — the window's end the error carries —
+				// rather than the failure backoff, which would cap out retrying a
+				// dead target every five minutes and burn the rate window against
+				// it. The typed refusal delivered nothing, so the slot is
+				// refunded, and the head stays so FIFO holds across the window.
+				w.releaseEventSlot()
+				if parkLog.allow("target-lost", time.Now()) {
+					log.InfoLog.Printf("watch task %s: target session is marked lost; holding %d queued event(s) until %s — repeats at most every %s while this holds (#8150)", w.taskID, w.queue.pendingCount(), backedOff.next.Format(time.RFC3339), watcherParkLogInterval)
+				}
+				// Hold in slices capped at the base cadence, re-checking the row
+				// between them: a retarget clears the refusal count on the store
+				// (TaskUpdate.apply) while watcherSignature excludes
+				// target_session, so no restart wakes this drainer — one unbroken
+				// wait would sit out the old target's whole window with its
+				// replacement starving behind the head.
+				for {
+					wait := time.Until(backedOff.next)
+					if wait <= 0 {
+						break
+					}
+					if !w.sleepStopAware(min(wait, w.sup.drainBaseBackoff)) {
+						w.stopDraining()
+						return
+					}
+					cur, gerr := task.GetTask(w.taskID)
+					if gerr != nil {
+						break
+					}
+					if _, gated := task.BackedOffToLostTarget(*cur, time.Now()); !gated {
+						break
+					}
 				}
 				continue
 			}

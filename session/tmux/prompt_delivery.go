@@ -160,7 +160,7 @@ func (t *TmuxSession) SendKeysCommand(text string) error {
 func (t *TmuxSession) SendKeysCommandObserved(text string) (PromptDeliveryStatus, error) {
 	t.inputMu.Lock()
 	defer t.inputMu.Unlock()
-	status, proof, err := t.sendKeysPasteBuffer(text)
+	status, proof, err := t.sendKeysPasteBuffer(text, false)
 	if err != nil || status != PromptNotDelivered || proof == nil {
 		return status, err
 	}
@@ -194,7 +194,12 @@ func (t *TmuxSession) SendKeysCommandObserved(text string) (PromptDeliveryStatus
 	// whatever the failed attempt stranded in the composer, so the retry
 	// replaces the strand instead of fusing with it into
 	// STRANDED-DRAFTNEW-PROMPT (#2070). That clear is the entire reason an
-	// automatic retry is safe by construction here.
+	// automatic retry is safe by construction here — so it is verified, not
+	// assumed: the retry pastes only when its own post-clear frame proves the
+	// composer empty, and withholds as sent-unverified otherwise, because on a
+	// composer the clear cannot empty (a vim-NORMAL composer resting where
+	// C-u is inert) the second paste would land behind the draft and strand
+	// it was meant to replace (#8216).
 	//
 	// Exactly one retry, after a seconds-scale wait. Observed-absent clusters on
 	// a pane that was busy mid-render, and an immediate retry re-enters the very
@@ -233,9 +238,11 @@ func (t *TmuxSession) SendKeysCommandObserved(text string) (PromptDeliveryStatus
 			t.sanitizedName, redeliverAfterAbsentDelay)
 		return PromptSentUnverified, nil
 	}
-	log.WarningLog.Printf("submit: redelivering prompt to session %q once after %s; delivery was observed absent through the submit boundary, the stranded render stood still through the wait, and the pre-paste clear makes redelivery safe (#3293)",
-		t.sanitizedName, redeliverAfterAbsentDelay)
-	status, _, err = t.sendKeysPasteBuffer(text)
+	// The "redelivering" line is logged inside sendKeysPasteBuffer once its
+	// own-clear gate has passed: logging it here would claim a second paste
+	// the gate may still withhold (#4934's discipline — the log must describe
+	// what the path did, not what it was about to try).
+	status, _, err = t.sendKeysPasteBuffer(text, true)
 	return status, err
 }
 

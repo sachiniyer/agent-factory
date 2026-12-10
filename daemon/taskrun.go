@@ -236,6 +236,23 @@ func deliverTaskPromptRun(t *task.Task, prompt string, deferWhileAttached bool, 
 			return "", false, err
 		}
 		wrapped := fmt.Errorf("failed to deliver prompt to target session %q: %w", target, err)
+		// A refusal because the target is Lost or Dead counts toward the task's
+		// consecutive-refusal run (#8150): the recording lives on the row, so it
+		// survives a daemon restart, and crossing the threshold stamps
+		// "target-lost" and backs retries off to TargetLostBackoff. Record before
+		// the re-mint below so the count sees the refusal regardless of how the
+		// transport flattened it — the matched phrases are the wire-visible text.
+		if isTargetNotLiveErr(err) {
+			marked, rerr := task.RecordTargetLostRefusal(t.ID, nowFunc(), target)
+			if rerr != nil {
+				log.ErrorLog.Printf("task %s: failed to record lost-target refusal: %v", t.ID, rerr)
+			} else if marked {
+				// The refusal's own recording already wrote the row's status;
+				// the run's error-exit defer recognizes the mark and leaves the
+				// "target-lost" head alone.
+				return "", false, &targetLostMarkedError{err: notAttempted(wrapped)}
+			}
+		}
 		// deliverPromptForTask reached the manager over net/rpc, which flattened
 		// any pre-flight notAttempted tag to a plain string. Re-mint the in-process
 		// sentinel by matching the wire marker, so the watch paths' errors.Is
@@ -246,6 +263,14 @@ func deliverTaskPromptRun(t *task.Task, prompt string, deferWhileAttached bool, 
 			return "", false, notAttempted(wrapped)
 		}
 		return "", false, wrapped
+	}
+	// The delivery got far enough to prove the target answered — sent,
+	// deferred to an attached TUI, parked at a limit: none of those outcomes
+	// happens for a session that is Lost or Dead, so any consecutive-refusal
+	// run the task accumulated ends here (#8150). The clear is a no-op write
+	// skip at zero, so a routine delivery pays nothing.
+	if cerr := task.ClearTargetLostRefusals(t.ID); cerr != nil {
+		log.ErrorLog.Printf("task %s: failed to clear lost-target refusals: %v", t.ID, cerr)
 	}
 	status := result.status
 	// A targeted delivery that auto-created its absent target reports the
@@ -470,6 +495,17 @@ func runTaskDelivery(taskID string, expect task.ProjectExpectation, replay *task
 		return fmt.Errorf("task %s is a watch task; it fires when its watch command emits output, not on manual trigger", taskID)
 	}
 
+	// A task whose target is marked lost retries it at most once per
+	// TargetLostBackoff (#8150): the consecutive-refusal count and the
+	// "target-lost" stamp move together under the store lock, and LastRunAt
+	// carries the last recorded refusal's time. Inside the window the fire is
+	// refused before the lock or any status write — the row already reads
+	// target-lost — and the typed error lets the scheduler stay quiet while
+	// `af tasks trigger` names the window the refusal protects.
+	if next, gated := task.BackedOffToLostTarget(*t, time.Now()); gated {
+		return &targetBackedOffError{next: next}
+	}
+
 	// Create lock file to prevent overlapping runs.
 	configDir, err := config.GetConfigDir()
 	if err != nil {
@@ -601,9 +637,12 @@ func runTaskDelivery(taskID string, expect task.ProjectExpectation, replay *task
 				}
 			}
 		}
+		// A refusal whose recording already stamped "target-lost" carries its own
+		// verdict (#8150): the generic "errored:" line would erase the marker
+		// the backoff gate and the operator both read.
 		// A held replay asks again on a cadence (replayTaskFire). The same verdict
 		// again is not a new run outcome, so it does not rewrite the status.
-		if !errors.Is(err, errTaskFireRuntimeUnknown) || t.LastRunStatus != status {
+		if !isTargetLostMarkedErr(err) && (!errors.Is(err, errTaskFireRuntimeUnknown) || t.LastRunStatus != status) {
 			if _, uerr := task.UpdateTaskStatus(taskID, &now, status); uerr != nil {
 				log.ErrorLog.Printf("failed to record run status for task %s: %v", taskID, uerr)
 			}

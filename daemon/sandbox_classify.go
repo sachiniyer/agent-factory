@@ -136,6 +136,9 @@ var sandboxRunStatusHeads = map[string]bool{
 	// (taskStatusAbortedRuntimeReplaced). It is its own head (no ':'), so a
 	// closed-vocabulary consumer needs it listed — same rule as the sent-* heads.
 	"aborted": true,
+	// target-lost marks a task whose target session refused the threshold of
+	// consecutive deliveries for being Lost or Dead (#8150) — its own head.
+	"target-lost": true,
 }
 
 // sandboxRunStatusHead projects a run status to its closed head, or "" when the head

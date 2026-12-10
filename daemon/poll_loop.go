@@ -130,6 +130,15 @@ func startInstancePollLoop(manager *Manager, pollInterval time.Duration, stopCh 
 			// holds this loop.
 			manager.deliverOwedProposalBriefs()
 
+			// The disk-pressure watch (#6979): statfs the filesystems backing
+			// the AF home and each session's worktree parent, gated to at most
+			// once a minute — never per operation — and edge-logging one
+			// WARNING when a filesystem crosses under the warn watermark and
+			// one INFO when it recovers. Runs on the poll cadence so the loop
+			// body executes it before the first tick, and each statfs is
+			// bounded so a stalled mount cannot stall the passes below.
+			manager.checkDiskPressure()
+
 			// Handle stop before ticker.
 			select {
 			case <-stopCh:
