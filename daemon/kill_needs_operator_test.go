@@ -184,8 +184,10 @@ func TestFinishUserKill_DifferentInstanceIdentityRetires(t *testing.T) {
 	require.NotNil(t, retry)
 	assert.True(t, retry.Retired(), "a refusal that cannot heal retires on first booking")
 	assert.Equal(t, 1, retry.Failures())
+	// The retirement line itself — "cannot be completed by retrying" also
+	// appears inside the wrapped refusal, so count the unique lead-in.
 	assert.Equal(t, 1, strings.Count(logs.warnings.String()+logs.errors.String(),
-		"cannot be completed by retrying"), "the retirement is reported once")
+		"af has stopped trying"), "the retirement is reported once")
 }
 
 // A repo-gone kill-admission refusal is permanent — a plain directory at the
