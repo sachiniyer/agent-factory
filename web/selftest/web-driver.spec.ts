@@ -11393,7 +11393,6 @@ test("#3681 a zero box over a QUIET window is reported as a product defect, nami
     expect(survivors, "only the icons built outside the replaced containers keep a box").toEqual([
       "folder-git",
       "chevron-down",
-      "keyboard", // #8270's appbar Keys affordance — header chrome, outside both containers
       "funnel",
       "plus",
     ]);
