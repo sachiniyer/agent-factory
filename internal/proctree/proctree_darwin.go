@@ -315,6 +315,22 @@ func readCPUTimeWithChildren(pid int) (time.Duration, error) {
 	return readCPUTime(pid)
 }
 
+// readCPUClock pairs the cpu read with the identity read. On darwin the
+// identity read goes through readProc's zombie filter, so an unreaped
+// member answers unknown — the caller then treats it as already reaped,
+// the residue documented on CPUClock.
+func readCPUClock(pid int) (ProcClock, error) {
+	p, err := readProc(pid)
+	if err != nil {
+		return ProcClock{}, err
+	}
+	cpu, err := readCPUTimeWithChildren(pid)
+	if err != nil {
+		return ProcClock{}, err
+	}
+	return ProcClock{StartID: p.StartID, CPU: cpu}, nil
+}
+
 // readWorkingDir reads pid's cwd from proc_info(PROC_PIDVNODEPATHINFO), the
 // darwin equivalent of reading Linux's /proc/<pid>/cwd symlink (#2050).
 //

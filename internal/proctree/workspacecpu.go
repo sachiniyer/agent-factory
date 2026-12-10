@@ -104,10 +104,11 @@ type TreeProcKey struct {
 // carries. agentPID is the calling agent-server's own pid — its identity is
 // not pinned because the caller is definitionally alive.
 //
-// read(pid) is the per-process clock: production passes
-// CPUTimeIncludingChildren; tests pass a fabricated table, which is what
-// pins the membership without a live process tree.
-func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64, agentPID int, ledger *TreeLedger, read func(pid int) (time.Duration, error)) (total time.Duration, members []TreeCPUMember, err error) {
+// read(pid) is the per-process clock+identity: production passes CPUClock;
+// tests pass a fabricated table, which is what pins the membership without
+// a live process tree. The identity half is what lets a departed member
+// still present as a zombie be told apart from a reaped one.
+func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64, agentPID int, ledger *TreeLedger, read func(pid int) (ProcClock, error)) (total time.Duration, members []TreeCPUMember, err error) {
 	server, live := snap[serverPID]
 	if !live || server.StartID != serverStartID {
 		return 0, nil, fmt.Errorf("the workspace tmux server (pid %d) is gone or recycled — its pane tree cannot be identified", serverPID)
@@ -182,12 +183,12 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 		}
 	}
 	for _, p := range memberProcs {
-		cpu, rerr := read(p.PID)
+		c, rerr := read(p.PID)
 		if rerr != nil {
 			return 0, nil, fmt.Errorf("pid %d (%s): %w", p.PID, p.Comm, rerr)
 		}
-		total += cpu
-		members = append(members, TreeCPUMember{Process: p, CPU: cpu})
+		total += c.CPU
+		members = append(members, TreeCPUMember{Process: p, CPU: c.CPU})
 	}
 	if ledger != nil {
 		agentSID := snap[agentPID].SID
@@ -210,16 +211,31 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 		// A member gone from the snapshot took its lifetime CPU with it when
 		// an EXCLUDED process reaped it: contribute its last reading so the
 		// total can never fall — a drop cancelling a sibling's work would
-		// read a busy tree as a zero rate. The carry is suppressed only when
-		// the member's last-seen parent is ALIVE and counted — a live
-		// children-inclusive reading demonstrably postdates the reaping and
-		// already contains the child's CPU. A parent that also retired left
-		// a frozen reading that cannot be proven to postdate the child's
-		// death (parent and child may have exited in the same interval), so
-		// the child contributes too — the residue is the bounded overlap of
-		// a child that died before its parent's last sample.
+		// read a busy tree as a zero rate. Two refinements bound the carry:
+		//
+		//   - A member that exited but has NOT been reaped yet sits below
+		//     the snapshot's zombie cutoff with its CPU unfrozen-but-final —
+		//     it enters the parent's children-inclusive counter only at
+		//     wait(), so suppressing it now would lose work that exists.
+		//     Reading the member itself distinguishes the states: a zombie
+		//     still answers with its final clock (and the same startID — a
+		//     recycled pid answers differently), a reaped pid is gone. It
+		//     stays counted while it is only dead.
+		//   - A truly reaped member is suppressed only when its last-seen
+		//     parent is ALIVE — a live children-inclusive reading
+		//     demonstrably postdates the reaping and already contains the
+		//     child's CPU. A parent that also retired left a frozen reading
+		//     that cannot be proven to postdate the child's death, so the
+		//     child contributes too.
 		for key, e := range ledger.Carried {
-			if !liveKeys[key] && !liveKeys[e.Parent] {
+			if liveKeys[key] {
+				continue
+			}
+			if c, rerr := read(key.PID); rerr == nil && c.StartID == key.StartID {
+				total += c.CPU
+				continue
+			}
+			if !liveKeys[e.Parent] {
 				total += e.CPU
 			}
 		}

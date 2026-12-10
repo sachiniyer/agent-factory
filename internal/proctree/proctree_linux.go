@@ -254,6 +254,43 @@ func readCPUTimeWithChildren(pid int) (time.Duration, error) {
 	return ticksToDuration(u + s + cu + cs), nil
 }
 
+// readCPUClock is readCPUTimeWithChildren plus the starttime in the same
+// /proc/<pid>/stat parse — and unlike parseStat it does NOT filter zombies:
+// a zombie's stat still answers and its clock is final, which is exactly
+// the "exited but unreaped" evidence the idle-pause probe needs.
+func readCPUClock(pid int) (ProcClock, error) {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return ProcClock{}, err
+	}
+	close_ := bytes.LastIndexByte(data, ')')
+	if close_ < 0 || close_+2 > len(data) {
+		return ProcClock{}, fmt.Errorf("malformed stat for pid %d", pid)
+	}
+	fields := strings.Fields(string(data[close_+2:]))
+	// stat field N lives at fields[N-3]: 14 utime, 15 stime, 16 cutime,
+	// 17 cstime, 22 starttime.
+	const (
+		idxUtime  = 14 - 3
+		idxStime  = 15 - 3
+		idxCutime = 16 - 3
+		idxCstime = 17 - 3
+		idxStart  = 22 - 3
+	)
+	if len(fields) <= idxStart {
+		return ProcClock{}, fmt.Errorf("truncated stat for pid %d", pid)
+	}
+	var u, s, cu, cs, start uint64
+	for idx, dst := range map[int]*uint64{
+		idxUtime: &u, idxStime: &s, idxCutime: &cu, idxCstime: &cs, idxStart: &start,
+	} {
+		if *dst, err = strconv.ParseUint(fields[idx], 10, 64); err != nil {
+			return ProcClock{}, fmt.Errorf("bad stat field %d for pid %d: %w", idx+3, pid, err)
+		}
+	}
+	return ProcClock{StartID: start, CPU: ticksToDuration(u + s + cu + cs)}, nil
+}
+
 func readCPUTimes(pid int) (utime, stime, cutime, cstime uint64, err error) {
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {

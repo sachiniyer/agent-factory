@@ -56,13 +56,13 @@ func TestWorkspaceTreeCPU_QuietPanePlusAfMachineryReadsIdle(t *testing.T) {
 		999: time.Hour,
 	}
 	var read []int
-	total, members, err := WorkspaceTreeCPU(snap, 100, 7, 10, nil, func(pid int) (time.Duration, error) {
+	total, members, err := WorkspaceTreeCPU(snap, 100, 7, 10, nil, func(pid int) (ProcClock, error) {
 		read = append(read, pid)
 		v, ok := clocks[pid]
 		if !ok {
-			return 0, fmt.Errorf("no fabricated clock for pid %d", pid)
+			return ProcClock{}, fmt.Errorf("no fabricated clock for pid %d", pid)
 		}
-		return v, nil
+		return ProcClock{CPU: v}, nil
 	})
 	if err != nil {
 		t.Fatalf("WorkspaceTreeCPU: %v", err)
@@ -98,7 +98,7 @@ func TestWorkspaceTreeCPU_UnidentifiedServerIsUnknown(t *testing.T) {
 	snap := map[int]Process{
 		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
 	}
-	read := func(int) (time.Duration, error) { return time.Second, nil }
+	read := func(int) (ProcClock, error) { return ProcClock{CPU: time.Second}, nil }
 	if _, _, err := WorkspaceTreeCPU(snap, 100, 8, 10, nil, read); err == nil {
 		t.Fatal("a recycled server pid was accepted — a foreign tree could be measured as this workspace")
 	}
@@ -113,11 +113,20 @@ func TestWorkspaceTreeCPU_UnidentifiedServerIsUnknown(t *testing.T) {
 // the first call sees the pane alive and remembers its SID, the second sees
 // only the orphan and still sums it.
 func TestWorkspaceTreeCPU_OrphanedPaneSessionStaysCounted(t *testing.T) {
-	read := func(pid int) (time.Duration, error) {
-		if pid == 210 {
-			return 42 * time.Second, nil
+	// Every member a sample can measure must have a table entry — a departed
+	// member's probe needs an error for "reaped", and a fabricated StartID
+	// for "still there as a zombie".
+	clocks := map[int]ProcClock{
+		50:  {},
+		110: {},
+		210: {CPU: 42 * time.Second},
+	}
+	read := func(pid int) (ProcClock, error) {
+		c, ok := clocks[pid]
+		if !ok {
+			return ProcClock{}, fmt.Errorf("pid %d is gone", pid)
 		}
-		return 0, nil
+		return c, nil
 	}
 	ledger := &TreeLedger{}
 	alive := map[int]Process{
@@ -190,8 +199,21 @@ func TestWorkspaceTreeCPU_RetiredPaneCPUDoesNotCancelLiveWork(t *testing.T) {
 		111: {PID: 111, PPID: 110, SID: 110, StartID: 14, Comm: "linker"},
 		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
 	}
-	clocks := map[int]time.Duration{110: 100 * time.Second, 111: 30 * time.Second, 120: 50 * time.Second}
-	read := func(pid int) (time.Duration, error) { return clocks[pid], nil }
+	// The fabricated stat table doubles as the zombie probe: a pid deleted
+	// from it answers "gone" (reaped), an entry left behind answers with its
+	// StartID — a zombie, still present below the snapshot's cutoff.
+	entries := map[int]ProcClock{
+		110: {StartID: 11, CPU: 100 * time.Second},
+		111: {StartID: 14, CPU: 30 * time.Second},
+		120: {StartID: 12, CPU: 50 * time.Second},
+	}
+	read := func(pid int) (ProcClock, error) {
+		c, ok := entries[pid]
+		if !ok {
+			return ProcClock{}, fmt.Errorf("pid %d is gone", pid)
+		}
+		return c, nil
+	}
 
 	total1, _, err := WorkspaceTreeCPU(first, 100, 7, 10, ledger, read)
 	if err != nil {
@@ -201,11 +223,14 @@ func TestWorkspaceTreeCPU_RetiredPaneCPUDoesNotCancelLiveWork(t *testing.T) {
 		t.Fatalf("first total = %v, want 180s", total1)
 	}
 
-	// Pane A retired WHOLE — root and its child exited in the same interval,
-	// so the parent's frozen reading cannot be proven to fold the child;
-	// pane B kept working. A live-only sum reads 150s again — a zero rate
-	// for 100s of work (Codex's simultaneous-retirement repro).
-	clocks[120] = 150 * time.Second
+	// Pane A retired WHOLE — root and its child exited in the same interval.
+	// The root was reaped (its table row is gone); the child exited but its
+	// new parent has not wait()ed yet — a zombie the snapshot drops while
+	// its CPU sits in no one's counter. Pane B kept working. A live-only
+	// sum reads 150s again — a zero rate for 100s of work (Codex's
+	// simultaneous-retirement repro).
+	delete(entries, 110)
+	entries[120] = ProcClock{StartID: 12, CPU: 150 * time.Second}
 	second := map[int]Process{
 		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
 		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
@@ -218,7 +243,7 @@ func TestWorkspaceTreeCPU_RetiredPaneCPUDoesNotCancelLiveWork(t *testing.T) {
 		t.Fatalf("members = %d, want just the surviving pane", len(members))
 	}
 	if total2 != 280*time.Second {
-		t.Fatalf("total = %v, want 280s — the retired pane's 100s AND its child's 30s must still contribute", total2)
+		t.Fatalf("total = %v, want 280s — the retired pane's 100s AND its unreaped child's 30s must still contribute", total2)
 	}
 	if rate := total2 - total1; rate != 100*time.Second {
 		t.Fatalf("delta = %v, want the surviving pane's 100s of work", rate)
@@ -226,9 +251,10 @@ func TestWorkspaceTreeCPU_RetiredPaneCPUDoesNotCancelLiveWork(t *testing.T) {
 	// A recycled pid must not inherit the carry: pane A's pid reused by a NEW
 	// process carries a different startID, so the dead A's 100s stays AND the
 	// new process counts only its own clock — keyed on the lifetime, not the
-	// number.
-	clocks[110] = 5 * time.Second // the recycled pid's fresh clock
-	clocks[130] = 2 * time.Second
+	// number. The zombie probe is the same identity check: the recycled
+	// entry answers with startID 99, not the dead pane's 11.
+	entries[110] = ProcClock{StartID: 99, CPU: 5 * time.Second}
+	entries[130] = ProcClock{StartID: 12, CPU: 2 * time.Second}
 	third := map[int]Process{
 		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
 		110: {PID: 110, PPID: 100, SID: 110, StartID: 99, Comm: "recycled"},
@@ -261,8 +287,19 @@ func TestWorkspaceTreeCPU_ReapedByAMemberIsNotCountedTwice(t *testing.T) {
 		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
 		130: {PID: 130, PPID: 120, SID: 120, StartID: 13, Comm: "compiler"},
 	}
-	clocks := map[int]time.Duration{120: 50 * time.Second, 130: 100 * time.Second}
-	read := func(pid int) (time.Duration, error) { return clocks[pid], nil }
+	// A pid in the table answers the probe (a zombie — still present below
+	// the snapshot cutoff); a pid deleted from it is gone for real (reaped).
+	entries := map[int]ProcClock{
+		120: {StartID: 12, CPU: 50 * time.Second},
+		130: {StartID: 13, CPU: 100 * time.Second},
+	}
+	read := func(pid int) (ProcClock, error) {
+		c, ok := entries[pid]
+		if !ok {
+			return ProcClock{}, fmt.Errorf("pid %d is gone", pid)
+		}
+		return c, nil
+	}
 
 	total1, _, err := WorkspaceTreeCPU(first, 100, 7, 10, ledger, read)
 	if err != nil {
@@ -272,23 +309,38 @@ func TestWorkspaceTreeCPU_ReapedByAMemberIsNotCountedTwice(t *testing.T) {
 		t.Fatalf("first total = %v, want 150s", total1)
 	}
 
-	// The compiler exits; the shell reaps it, so the shell's next
-	// children-inclusive reading carries the whole 100s. Nothing worked at
-	// all in this interval — the total must be FLAT, not +100s.
-	clocks[120] = 150 * time.Second
+	// The compiler EXITS but the shell has not wait()ed yet: it drops out of
+	// the snapshot as a zombie while its CPU sits in NO ONE's counter — the
+	// parent's children-inclusive clock only grows at reap time. Suppressing
+	// the carry on the live parent here reads this interval as a zero rate
+	// for a machine that is merely between exit and wait (the Codex repro:
+	// identical totals while a sibling pane accumulated real work).
 	second := map[int]Process{
 		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
 		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
 	}
 	total2, members, err := WorkspaceTreeCPU(second, 100, 7, 10, ledger, read)
 	if err != nil {
-		t.Fatalf("second sample: %v", err)
+		t.Fatalf("zombie sample: %v", err)
 	}
 	if len(members) != 1 {
 		t.Fatalf("members = %d, want just the surviving shell", len(members))
 	}
 	if total2 != 150*time.Second {
-		t.Fatalf("total = %v, want 150s — the reaped child's CPU folded into the parent's reading; counting the carry double-books it", total2)
+		t.Fatalf("total = %v, want 150s — the zombie's own clock must still count: nothing has folded it yet", total2)
+	}
+
+	// THEN the shell reaps it: the stat row is gone and the shell's next
+	// children-inclusive reading carries the whole 100s. Nothing worked at
+	// all in this interval — the total must stay FLAT, not +100s.
+	delete(entries, 130)
+	entries[120] = ProcClock{StartID: 12, CPU: 150 * time.Second}
+	total3, _, err := WorkspaceTreeCPU(second, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("reaped sample: %v", err)
+	}
+	if total3 != 150*time.Second {
+		t.Fatalf("total = %v, want 150s — the reaped child's CPU folded into the parent's reading; counting the carry double-books it", total3)
 	}
 }
 
@@ -300,11 +352,11 @@ func TestWorkspaceTreeCPU_UnreadableMemberIsUnknown(t *testing.T) {
 		110: {PID: 110, PPID: 100, SID: 110, Comm: "cat"},
 	}
 	boom := errors.New("gone between snapshot and read")
-	read := func(pid int) (time.Duration, error) {
+	read := func(pid int) (ProcClock, error) {
 		if pid == 110 {
-			return 0, boom
+			return ProcClock{}, boom
 		}
-		return time.Second, nil
+		return ProcClock{CPU: time.Second}, nil
 	}
 	if _, _, err := WorkspaceTreeCPU(snap, 100, 7, 10, nil, read); !errors.Is(err, boom) {
 		t.Fatalf("err = %v, want the member's read failure", err)

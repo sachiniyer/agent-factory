@@ -857,8 +857,8 @@ func (hs *headlessServer) TreeCPU(_ struct{}, resp *agentCPUResponse) error {
 		hs.cpuLedgerStart = serverStartID
 	}
 	total, members, err := proctree.WorkspaceTreeCPU(snap, serverPID, serverStartID, os.Getpid(), hs.cpuLedger,
-		func(pid int) (time.Duration, error) {
-			return proctree.CPUTimeIncludingChildren(proctree.Process{PID: pid})
+		func(pid int) (proctree.ProcClock, error) {
+			return proctree.CPUClock(proctree.Process{PID: pid})
 		})
 	hs.cpuLedgerMu.Unlock()
 	if err != nil {
