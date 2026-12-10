@@ -274,6 +274,13 @@ func (m *Manager) agentPaneAwaitingInput(inst *session.Instance) bool {
 // is seconds-to-minutes of work (quiesce, pause_cmd, checkpoint) and re-checks
 // eligibility inside the pause gate, so it must not run inline on this pass.
 func (m *Manager) suspendIdleSession(repoID string, inst *session.Instance, hooks *config.RemoteHooks, window time.Duration) {
+	// Suspending is a mutation — provider pause_cmd, a transport quiesce, a
+	// row checkpoint — so a probationary upgrade candidate must not run it:
+	// its supervisor has not approved this daemon touching sandbox or durable
+	// state, and the next pass re-evaluates anyway once probation lifts.
+	if m.lifecycle != nil && m.lifecycle.mutationAdmissionError() != nil {
+		return
+	}
 	if _, ok := m.beginBackgroundMutation(); !ok {
 		return
 	}
