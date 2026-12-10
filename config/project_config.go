@@ -80,6 +80,11 @@ type ProjectConfig struct {
 	// zero values for unwritten leaves; ordering is checked on the merged
 	// result, not here.
 	AccountHandoff AccountHandoffConfig `toml:"account_handoff,omitempty"`
+	// HookCredentials is the personal per-project [hook_credentials] layer
+	// (#5571): whose GitHub authority a provision_cmd sandbox may borrow is
+	// identity policy, so it lives beside account_handoff — machine-local,
+	// never checked in — and merges leaf-wise over the global table.
+	HookCredentials HookCredentialsConfig `toml:"hook_credentials,omitempty"`
 
 	// unknownLeaves lists the structured-table leaves the typed decode dropped
 	// because no field matches them; see UnknownLeaves.
@@ -132,7 +137,8 @@ var projectPersonalAllowedKeys = manifestKeysForSource(SourceProjectPersonal)
 // surface and the global strict probe — without it a typo'd leaf would be
 // silently dropped with no diagnostic.
 var projectPersonalAllowedTableLeaves = map[string]map[string]bool{
-	"account_handoff": tableLeavesForType(reflect.TypeOf(AccountHandoffConfig{})),
+	"account_handoff":  tableLeavesForType(reflect.TypeOf(AccountHandoffConfig{})),
+	"hook_credentials": tableLeavesForType(reflect.TypeOf(HookCredentialsConfig{})),
 }
 
 // projectDir returns the per-project directory <AF home>/<registry>/<id>,
@@ -271,7 +277,10 @@ func parseProjectConfig(data []byte, path string) (*ProjectConfig, error) {
 		}
 	}
 
-	cfg := ProjectConfig{AccountHandoff: defaultAccountHandoffConfig()}
+	cfg := ProjectConfig{
+		AccountHandoff:  defaultAccountHandoffConfig(),
+		HookCredentials: defaultHookCredentialsConfig(),
+	}
 	if err := toml.Unmarshal(data, &cfg); err != nil {
 		return nil, tomlParseError("personal project config "+prettyPath, err)
 	}

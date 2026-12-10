@@ -181,6 +181,9 @@ Settable keys:
                              the whole list is replaced; elements cannot contain commas, brackets, or quotes (use the
                              whole-table JSON form for titles containing those characters)
   global_agent_skills        true | false
+  hook_credentials           compact JSON object of credential opt-ins for remote_hooks provision_cmd sandboxes
+  hook_credentials.push      true | false  (let this project's provision_cmd hook sandboxes clone a private https origin,
+                             git push and run gh as you; fetched per use over the session's callback, never stored)
   docker.mount_agent_credentials  true | false  (let a docker session mount the operator's credential for that session's own agent, read-only)
   ssh.host_key_verification  strict | accept-new | insecure  (how the ssh backend verifies a remote host key; strict is the default)
   network.cors_allowed_origins  comma-separated browser origins (scheme://host[:port]) allowed to call the API cross-origin, or "" to allow none — the whole list is replaced
@@ -210,7 +213,7 @@ With --project <id-or-path> the value is written to a registered project's
 machine-local config instead of the global file, as a personal override that
 beats the checked-in in-repo value on this machine and is never committed. Only
 the preference keys the manifest admits per project are accepted there
-(default_program, program_overrides, program_overrides.<agent>, default_accounts, default_accounts.<agent>, branch_prefix, on_archive_command, limit_account_candidates, account_handoff, account_handoff.<leaf>); a global-only key
+(default_program, program_overrides, program_overrides.<agent>, default_accounts, default_accounts.<agent>, branch_prefix, on_archive_command, limit_account_candidates, account_handoff, account_handoff.<leaf>, hook_credentials, hook_credentials.push); a global-only key
 is rejected with the location it actually belongs to. One caveat: a
 per-project branch_prefix is accepted and stored but ignored for now — the
 global prefix applies to every project until #4539 lands the real feature.

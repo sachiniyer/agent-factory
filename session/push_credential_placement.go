@@ -32,6 +32,12 @@ type PushPlacement struct {
 	FreeFormSandbox bool
 	// SandboxSSH is the sandbox.ssh command a free-form session was placed with.
 	SandboxSSH string
+	// Hook is true for a session on a provision_cmd hook sandbox (#5571): a
+	// per-session machine the operator's own provision_cmd made and delete_cmd
+	// removes, which carries no machine identity — nothing the taint model can
+	// name. Its licence is the session's project's hook_credentials.push,
+	// resolved per request, never a machine-level opt-in.
+	Hook bool
 	// CallbackRef is the runtime's callback identity (#5571 W3.6): the ref its
 	// af callback credential derives from, stable across daemon restarts and new
 	// for a replacement runtime. Empty when no callback was granted.
@@ -43,8 +49,9 @@ type PushPlacement struct {
 
 // PushCredentialPlacement reports where this session's workspace runs, from the
 // runtime handle its provision recorded (and a reattach restored). ok is false
-// for a session with no off-box runtime af can name: local, docker, hook, a
-// repository-chosen [ssh] target, or a runtime that has been reaped.
+// for a session with no off-box runtime af can name: local, docker, a launch_cmd
+// hook session (whose script owns the transport — only a provision_cmd one
+// counts), a repository-chosen [ssh] target, or a runtime that has been reaped.
 //
 // Read under the instance lock: a teardown clears the runtime handle under it.
 func (i *Instance) PushCredentialPlacement() (PushPlacement, bool) {
@@ -62,17 +69,27 @@ func (i *Instance) PushCredentialPlacement() (PushPlacement, bool) {
 		return PushPlacement{ListedHost: data.SSH.HostName, Destination: data.SSH.Config, CallbackRef: data.SSH.CallbackRef, Machine: machineOf(data)}, true
 	case data.Sandbox != nil:
 		return PushPlacement{FreeFormSandbox: true, SandboxSSH: data.Sandbox.SSHCommand, CallbackRef: data.Sandbox.CallbackRef, Machine: machineOf(data)}, true
+	case data.Hook != nil && data.Hook.HasKnownHostsDir:
+		// HasKnownHostsDir is the record's proof the hook ran provision_cmd —
+		// the one claim only that constructor makes. A launch_cmd record carries
+		// it never, so it lands below like a repo-chosen target does.
+		return PushPlacement{Hook: true, CallbackRef: data.Hook.CallbackRef, Machine: machineOf(data)}, true
 	}
 	return PushPlacement{}, false
 }
 
 // Licensed reports whether the operator's live config licenses this placement:
 // the placement agrees with the row's backend (a listed host is an ssh
-// placement, the free-form target a sandbox one), the operator's opt-in is on,
-// and the opted-in entry still names the machine the session runs on. A listed
-// host re-pointed elsewhere, or a sandbox.ssh command changed, licenses the NEW
-// target's sessions, not this one.
-func (p PushPlacement) Licensed(cfg *config.Config, backend string) bool {
+// placement, the free-form target a sandbox one, a provision_cmd hook sandbox a
+// remote one), the operator's opt-in is on, and the opted-in entry still names
+// the machine the session runs on. A listed host re-pointed elsewhere, or a
+// sandbox.ssh command changed, licenses the NEW target's sessions, not this
+// one.
+//
+// The hook placement's licence is not in cfg — it is per-project, resolved for
+// the session's own repository — so the caller computes hookLicensed from the
+// session's project config (hook_credentials.push) and passes it in.
+func (p PushPlacement) Licensed(cfg *config.Config, backend string, hookLicensed bool) bool {
 	if cfg == nil {
 		return false
 	}
@@ -83,6 +100,10 @@ func (p PushPlacement) Licensed(cfg *config.Config, backend string) bool {
 	case p.FreeFormSandbox && backend == string(BackendSandbox):
 		recorded := strings.TrimSpace(p.SandboxSSH)
 		return cfg.SandboxPushCredentials && recorded != "" && recorded == strings.TrimSpace(cfg.SandboxSSH)
+	case p.Hook && backend == "remote":
+		// The persisted backend type of a hook session — not the BackendKind
+		// string, which is "hook"; HookBackend.Type() is what the row records.
+		return hookLicensed
 	}
 	return false
 }
@@ -109,8 +130,15 @@ func sameSSHDestination(a, b config.SSHConfig) bool {
 type provenance struct {
 	createdBySandbox  string
 	createdByOperator bool
-	parentID          string
-	reportTo          string
+	// creatorPushEligible is the verdict recorded at create time on every
+	// hook lane a sandbox session dispatched: its creator passed the push
+	// eligibility check (or is the operator). Meaningful only with
+	// createdBySandbox set — and stamped whatever the licence read then, so a
+	// lane made while hook_credentials.push was off cannot gain credentials
+	// when the operator turns it on (#8267 credential review, P2-1).
+	creatorPushEligible bool
+	parentID            string
+	reportTo            string
 }
 
 // CreatedBySandbox is the id of the session whose sandbox callback credential
@@ -124,6 +152,16 @@ func (i *Instance) CreatedBySandbox() string {
 // provenance (InstanceData.CreatedByOperator), which fails closed.
 func (i *Instance) OperatorCreated() bool {
 	return i.createdByOperator && i.createdBySandbox == ""
+}
+
+// CreatorPushEligible reports the verdict stamped on a sandbox-created row at
+// create time: the session that dispatched it passed the push-eligibility
+// check then (#8267 credential review, P2-1). Only provision_cmd hook rows can
+// carry it — every other backend's creator rule is the unconditional
+// OperatorCreated — and it never turns a row's licence on: the licence,
+// taints and liveness gates still apply to every request.
+func (i *Instance) CreatorPushEligible() bool {
+	return i.creatorPushEligible
 }
 
 // ProvenanceText describes a row that OperatorCreated refuses, for a message

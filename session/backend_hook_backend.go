@@ -146,6 +146,16 @@ func (hookRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 		// The ssh-host contract (#2847): the script makes a machine and says how
 		// to reach it; af runs the agent-server itself over the sandbox transport.
 		// Teardown is still delete_cmd, so the reap path below is shared verbatim.
+		//
+		// HookProvision is set HERE, on the resolved proof of the contract, so a
+		// spec field never stands in for it: only this path — never launch_cmd —
+		// is a provision af performs on the hook's behalf. PushCredentials reads
+		// the same resolved config the hook did (#5571): the session's project's
+		// opt-in, never the global file's (a project cannot raise the global
+		// licence, and the global opt-in does not reach a project that did not
+		// ask — the table is per-project only).
+		p.spec.HookProvision = true
+		p.spec.PushCredentials = resolved.HookCredentials.Push
 		return p.provisionHostOrReap()
 	}
 	return p.provisionOrReap()
