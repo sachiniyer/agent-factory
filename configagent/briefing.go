@@ -175,9 +175,6 @@ to `+"`af config set <key> '<json>'`"+`. Shell-quote the JSON so it remains one 
 The structured settings are:
 
 - `+"`keys`"+` — an object whose entries rebind TUI actions.
-- `+"`root_agents`"+` — an object keyed by repository path, with one root-agent profile
-  per value.
-- `+"`root_agent`"+` — one object containing the default root-agent profile.
 - `+"`program_overrides`"+` — an object keyed by agent; a single entry may also be set
   with `+"`program_overrides.<agent>`"+`.
 - `+"`limit_patterns`"+` — an object keyed by agent; a single entry may also be set with

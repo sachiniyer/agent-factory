@@ -8,13 +8,11 @@ import (
 	"github.com/sachiniyer/agent-factory/session"
 )
 
-// The Lost-session restore loop (#1108 PR 2): the general form of the
-// root-agent self-heal. Every daemon poll, each local session marked Lost —
-// its tmux vanished with no kill intent on record (outage, OOM, reboot; see
-// #1104/#1122) — gets a best-effort Instance.Recover, re-spawning the program
-// in its worktree. Root keeps its stronger always-ensure semantics
-// (reap-and-recreate in EnsureRootAgents); everyone else is restored in place
-// here. Retries use exponential backoff and end after a bounded number of
+// The Lost-session restore loop (#1108 PR 2). Every daemon poll, each local
+// session marked Lost — its tmux vanished with no kill intent on record
+// (outage, OOM, reboot; see #1104/#1122) — gets a best-effort Instance.Recover,
+// re-spawning the program in its worktree. Retries use exponential backoff and
+// end after a bounded number of
 // failures. The terminal failure is both logged and stored on the Lost session,
 // so an outage cannot disappear into a silent retry gap and clients can show why
 // automatic recovery stopped. An explicit restore remains the operator off-ramp.
@@ -34,7 +32,7 @@ import (
 const lostRestoreMaxAttempts = 6
 
 // Backoff between failed restore attempts for one session. Package vars so
-// tests can shorten them (same pattern as rootEnsureBackoff*).
+// tests can shorten them.
 var (
 	lostRestoreBackoffBase = 10 * time.Second
 	lostRestoreBackoffMax  = 5 * time.Minute
@@ -194,8 +192,8 @@ const (
 )
 
 // RestoreLostSessions runs one restore pass over every Lost session the
-// manager owns. Called from the daemon poll loop after EnsureRootAgents (which
-// owns the reserved root title); a no-op until the initial restore finishes.
+// manager owns. Called from the daemon poll loop; a no-op until the initial
+// restore finishes.
 func (m *Manager) RestoreLostSessions() {
 	if !m.Ready() {
 		return
@@ -296,7 +294,7 @@ func (m *Manager) RestoreLostSessions() {
 	}
 
 	// Stable order so multi-session recovery after an outage is deterministic
-	// and the logs read coherently (same rationale as EnsureRootAgents).
+	// and the logs read coherently.
 	sort.Slice(entries, func(i, j int) bool { return entries[i].key < entries[j].key })
 	for _, e := range entries {
 		m.restoreLostSession(e.key, e.repoID, e.instance)
@@ -304,7 +302,7 @@ func (m *Manager) RestoreLostSessions() {
 }
 
 // lostSessionWantsRestore reports whether a session is one this loop wants back:
-// Lost, started, not tombstoned, not the reserved root. It is the loop's own
+// Lost, started, not tombstoned. It is the loop's own
 // entry gate, factored out because the watch-task concurrency cap (#1892) has to
 // ask the same question — see canAutoRestoreLostSession.
 //
@@ -329,7 +327,7 @@ func lostSessionWantsRestore(v session.LifecycleView) bool {
 	if !v.AdmitsRuntimeAction(session.RuntimeActionRecoverLost) {
 		return false
 	}
-	return !session.IsReservedTitle(v.Title) && !v.LostRestoreGaveUp
+	return !v.LostRestoreGaveUp
 }
 
 // canAutoRestoreLostSession reports whether RestoreLostSessions will keep trying

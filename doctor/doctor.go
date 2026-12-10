@@ -246,6 +246,11 @@ type Options struct {
 	// the current working directory; tests inject a hermetic list.
 	inRepoUnknownLeaves func() []config.InRepoUnknownLeaf
 
+	// removedRootAgentKeyFiles lists the config files still holding removed
+	// root-agent keys (#8247). Defaults to config.RemovedRootAgentKeyFiles,
+	// which sweeps the af home; tests inject a hermetic list.
+	removedRootAgentKeyFiles func() ([]string, error)
+
 	// The skew checks' injection points (#1044). Every one of them reaches for
 	// real daemon/system state, so each is a func field the tests replace with
 	// a fake: doctor's own tests must never depend on — let alone disturb — the
@@ -524,6 +529,7 @@ func Run(opts Options) (*Report, error) {
 
 	cfg := checkConfigAndStorage(ctx, report)
 	checkInRepoUnknownLeaves(ctx, report)
+	checkRemovedRootAgentKeys(ctx, report)
 	checkEnvironment(ctx, report, cfg)
 
 	// A failed snapshot is recorded, never discarded: checkProcessInspection

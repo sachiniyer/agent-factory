@@ -207,30 +207,6 @@ func TestValidateAccountSwapStillRefusesAnUnaddressableProcessPane(t *testing.T)
 		"a process pane af cannot address cannot be proven stopped, so the refusal stays")
 }
 
-// The root heal rebuilds the reaped root's roster from its record; a finished
-// process tab's recorded exit is part of that roster, and the reap just killed
-// the session it could otherwise have been re-read from.
-func TestRestoreCarriedTabsKeepsRecordedExit(t *testing.T) {
-	when := time.Unix(1726000000, 0).UTC()
-	agentTs := tmux.NewTmuxSessionFromSanitizedNameWithDeps("af_4506_root", "bash",
-		persistPtyFactory{t: t, cmdExec: nameKeyedExec(map[string]bool{})}, nameKeyedExec(map[string]bool{}))
-	inst := &Instance{
-		Title: "root",
-		Tabs:  []*Tab{newAgentTab(agentTs)},
-		carriedTabs: []TabData{
-			{ID: "tab-agent", Name: agentTabName, Kind: TabKindAgent},
-			{ID: "tab-deploy", Name: "deploy", Kind: TabKindProcess, Command: "./deploy.sh",
-				TmuxName: "af_4506_root__deploy",
-				Exit:     &TabExitData{Status: 3, StatusKnown: true, At: when}},
-		},
-	}
-
-	inst.restoreCarriedTabs()
-	require.Len(t, inst.Tabs, 2)
-	require.NotNil(t, inst.Tabs[1].Exit, "the carried roster must keep the tab's recorded completion")
-	assert.Equal(t, TabExit{Status: 3, StatusKnown: true, At: when}, *inst.Tabs[1].Exit)
-}
-
 // A dead pane tmux reported no death time for keeps an unknown time: the wire
 // must not present year one as when the command finished.
 func TestTabExitDataOmitsAnUnknownTime(t *testing.T) {

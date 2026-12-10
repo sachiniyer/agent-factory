@@ -72,11 +72,11 @@ func TestConversion_MigratesLegacyJSON(t *testing.T) {
 	rootAgent := cfg.RootAgents["/tmp/repo"]
 	assert.Equal(t, "codex", rootAgent.Program)
 	assert.NotContains(t, warnBuf.String(), "worktree_root", "worktree_root must be recognized and preserved, not warned as dropped")
-	assert.Equal(t, 1, strings.Count(warnBuf.String(), "root_agents is the legacy path map"),
-		"one JSON-to-TOML conversion must emit one migration notice")
-	assert.Contains(t, warnBuf.String(), "conversion wrote")
-	assert.NotContains(t, warnBuf.String(), "leaves this one in place",
-		"the conversion warning must describe the write that just occurred, not the read-only remedy")
+	// root_agents survives the JSON upgrade into TOML as an inert decode-only
+	// key (#8247): the load warns once with the removal notice naming the
+	// `af config migrate` remedy.
+	assert.Equal(t, 1, strings.Count(warnBuf.String(), RemovedRootAgentMessage),
+		"one JSON-to-TOML conversion must emit one removal warning")
 
 	// config.toml is now canonical; config.json is moved aside to .bak.
 	tomlPath := filepath.Join(configDir, TomlConfigFileName)
@@ -101,7 +101,7 @@ func TestConversion_MigratesLegacyJSON(t *testing.T) {
 	assert.Equal(t, "codex", cfg2.DefaultProgram)
 	assert.Equal(t, WorktreeRootSubdirectory, cfg2.WorktreeRoot)
 	require.Contains(t, cfg2.RootAgents, "/tmp/repo",
-		"the legacy path map must survive the JSON upgrade and canonical TOML reload")
+		"the inert path map must survive the JSON upgrade and canonical TOML reload")
 	assert.Equal(t, "codex", cfg2.RootAgents["/tmp/repo"].Program)
 	assert.NotContains(t, reloadWarnBuf.String(), "both", "a clean conversion leaves no duplicate-config warning")
 }

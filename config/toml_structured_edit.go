@@ -30,7 +30,7 @@ type byteRange struct {
 // for source ranges: unlike line regexes it sees a multiline array or inline
 // table as one expression, so replacing session_env_passthrough cannot strand
 // half of the old value in the file. Unrelated expressions stay byte-identical.
-// root_agent is a field-wise patch: omitted profile members are retained.
+// account_handoff is a field-wise patch: omitted profile members are retained.
 func setTOMLStructured(content, key, definition string) (string, error) {
 	definition, err := preserveStructuredMembers(content, key, definition)
 	if err != nil {
@@ -78,10 +78,10 @@ func canonicalStructuredTOMLValue(content, key string) (string, error) {
 }
 
 // projectStructuredCurrentValue returns the typed, writer-accepted form of a
-// structured personal-project value. root_agent and account_handoff need their
-// source shape as well as their decoded value: enabled=false, mode="off", and
-// move_idle_at_percent=0 are meaningful when explicitly present, while an
-// omitted field must keep inheriting from the global layer.
+// structured personal-project value. account_handoff needs its source shape as
+// well as its decoded value: mode="off" and move_idle_at_percent=0 are
+// meaningful when explicitly present, while an omitted field must keep
+// inheriting from the global layer.
 func projectStructuredCurrentValue(cfg *ProjectConfig, key string) (string, bool) {
 	field, ok := taggedFieldByKey(reflect.ValueOf(cfg), key)
 	if !ok {
@@ -95,34 +95,17 @@ func projectStructuredCurrentValue(cfg *ProjectConfig, key string) (string, bool
 		}
 		return editorValue(accountHandoffSparseCurrentValue(field, shape)), true
 	}
-	if key != "root_agent" {
-		if key == "program_overrides" {
-			visible := make(map[string]string, field.Len())
-			iter := field.MapRange()
-			for iter.Next() {
-				if command := iter.Value().String(); command != "" {
-					visible[iter.Key().String()] = command
-				}
+	if key == "program_overrides" {
+		visible := make(map[string]string, field.Len())
+		iter := field.MapRange()
+		for iter.Next() {
+			if command := iter.Value().String(); command != "" {
+				visible[iter.Key().String()] = command
 			}
-			return editorValue(reflect.ValueOf(visible)), true
 		}
-		return editorValue(field), true
+		return editorValue(reflect.ValueOf(visible)), true
 	}
-	shapeValue, _ := cfg.source.topLevel(key)
-	shape, ok := shapeValue.(map[string]any)
-	if !ok {
-		return "", false
-	}
-	var value rootAgentConfigJSON
-	if _, present := shape["enabled"]; present {
-		enabled := cfg.RootAgent.Enabled
-		value.Enabled = &enabled
-	}
-	if _, present := shape["program"]; present {
-		program := cfg.RootAgent.Program
-		value.Program = &program
-	}
-	return editorValue(reflect.ValueOf(value)), true
+	return editorValue(field), true
 }
 
 // accountHandoffSparseCurrentValue renders only the [account_handoff] leaves a
@@ -159,7 +142,7 @@ func accountHandoffSparseCurrentValue(field reflect.Value, shape map[string]any)
 	return out
 }
 
-// preserveStructuredMembers retains omitted root_agent profile fields and
+// preserveStructuredMembers retains omitted account_handoff profile fields and
 // carries fields this binary does not know
 // from the old target table into its replacement. The loader deliberately
 // ignores such fields for rollback tolerance; dropping them during an edit of a
@@ -186,7 +169,7 @@ func preserveStructuredMembers(content, key, definition string) (string, error) 
 	}
 	var merged any
 	var changed bool
-	if key == "root_agent" || key == "account_handoff" {
+	if key == "account_handoff" {
 		previous, oldOK := existing.(map[string]any)
 		next, newOK := replacement.(map[string]any)
 		if !oldOK || !newOK {

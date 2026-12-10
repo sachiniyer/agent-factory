@@ -27,6 +27,11 @@ import "fmt"
 // readable forever — an older config must keep loading, and a rolled-back binary
 // must keep understanding a file this migration has rewritten. Migration is
 // about ending the noise, not the compatibility.
+//
+// A removed feature's keys are a third thing entirely — neither a deprecated
+// spelling (there is no successor to move them to) nor a live one. The removed
+// root agent's root_agents/[root_agent] keys (#8247) live in removed.go: their
+// load-time notice warns there, and `af config migrate` strips them outright.
 
 // configDeprecation is one deprecated top-level config key together with the
 // remedy that ends its warning.
@@ -59,40 +64,16 @@ type configDeprecation struct {
 	present func(shape map[string]any) (detail []string, ok bool)
 }
 
-// legacyRootAgentsManualStep is the recipe for the root_agents entries a
-// migration CANNOT carry: paths that do not name a registered project. An
-// entry whose path already resolves to a registered project moves on its own
-// (#6957) — the successor is that project's personal [root_agent], and migrate
-// writes it. But for any other path the move would have to invent project
-// registrations — durable state outside the config file, and visible in the
-// TUI's project list — a decision this migration does not get to make on the
-// reader's behalf. So it names the step and stops.
-//
-// The step still ends with removing the legacy entry. Registering the project
-// and re-running migrate (or writing [root_agent] by hand) reproduces the
-// behavior, but the root_agents key is what the loader warns about — a remedy
-// that stops before the removal leaves the reader having done the work and
-// still seeing the warning that sent them (#3624 review).
-const legacyRootAgentsManualStep = "register the path as a project, then run `af config migrate` again — or set enabled = true plus the optional program in its personal [root_agent] and remove its root_agents entry by hand"
-
 // configDeprecations returns every deprecated global-config key in one list.
 // The flat aliases are derived from configKeyAliases rather than restated, so a
 // new alias is a deprecation — with a migration — the moment it is added there.
 func configDeprecations() []configDeprecation {
-	out := make([]configDeprecation, 0, len(configKeyAliases)+1)
+	out := make([]configDeprecation, 0, len(configKeyAliases))
 	for i := range configKeyAliases {
 		out = append(out, configDeprecation{key: configKeyAliases[i].legacy, alias: &configKeyAliases[i]})
 	}
-	out = append(out, configDeprecation{
-		key:     LegacyRootAgentsKey,
-		manual:  legacyRootAgentsManualStep,
-		present: legacyRootAgentsPaths,
-	})
 	return out
 }
-
-// LegacyRootAgentsKey is the legacy path-keyed root-agent map's config key.
-const LegacyRootAgentsKey = "root_agents"
 
 // migratable reports whether `af config migrate` can rewrite this key in place.
 func (d configDeprecation) migratable() bool { return d.alias != nil }
@@ -101,9 +82,6 @@ func (d configDeprecation) migratable() bool { return d.alias != nil }
 // half of the warning that tells the reader how to stop seeing it, and it is
 // generated here so it can never promise something the migration does not do.
 func (d configDeprecation) tomlRemedy(bothPresent bool) string {
-	if !d.migratable() {
-		return "run `af config migrate` — it moves every entry whose path already names a registered project into that project's personal [root_agent], and leaves entries for unregistered paths in place, since it cannot register a project for you"
-	}
 	if bothPresent {
 		return "run `af config migrate` to drop the flat spelling once the two agree"
 	}

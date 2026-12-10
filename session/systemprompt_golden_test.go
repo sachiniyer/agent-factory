@@ -150,9 +150,9 @@ func TestAfUsageReferenceJoints(t *testing.T) {
 			want: "no code changes\".\n\nProposals: when the user asks",
 		},
 		{
-			// tasks + "\n\n" + root agent, inside the body.
-			name: "tasks to root agent",
-			want: "manage its login autostart.\n\nRoot-agent configuration",
+			// tasks + "\n\n" + prompt-creation guidance, inside the body.
+			name: "tasks to prompt guidance",
+			want: "manage its login autostart.\n\nCreating or prompting a session:",
 		},
 		{
 			// proposals + "\n\n" + attention: a blank line, a new paragraph.

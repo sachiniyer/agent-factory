@@ -40,16 +40,11 @@ import (
 // sandbox provisioning path, so the fail-closed security property holds for any
 // program this accepts.)
 //
-// This gate is NOT in Manager.CreateSession, on purpose: the daemon's own
-// root-agent ensure loop (rootagent_create.go) calls Manager.CreateSession
-// DIRECTLY with programs a raw RPC caller cannot — including root_agents.program
-// entries that are custom commands running NO known agent (e.g. "/opt/bare-root",
-// exercised by TestEnsureRootAgentsCreatesRootAtBareCloneWorktree). Validating in
-// Manager.CreateSession would reject those and break the root-agent ensure flow.
+// This gate is NOT in Manager.CreateSession, on purpose: internal daemon flows
+// can reach Manager.CreateSession with programs a raw RPC caller cannot.
 // For DeliverPrompt, this gate is applied only on the absent-session auto-create
 // branch (delivery.go), not unconditionally — so delivering to an existing
-// session whose stored program is not a recognized agent (e.g. a root session
-// running "/opt/bare-root") is not blocked.
+// session whose stored program is not a recognized agent is not blocked.
 func validateCreateProgram(program string) error {
 	if program != "" && tmux.DetectAgentExecutable(program) == "" {
 		return fmt.Errorf(

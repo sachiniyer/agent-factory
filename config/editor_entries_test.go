@@ -95,36 +95,6 @@ func TestEditorEntriesForRepoMarksAStoredButIgnoredPersonalBranchPrefix(t *testi
 	assert.Equal(t, "global/", e.GlobalValue)
 }
 
-// TestEditorEntriesForRepoUsesTheFourLayerRootAgentTrace pins that root_agent's
-// row comes from the specialized resolver, not the generic two-layer one: a
-// personal [root_agent] disabling a globally enabled profile is a personal
-// override in exactly the shape the daemon will apply.
-func TestEditorEntriesForRepoUsesTheFourLayerRootAgentTrace(t *testing.T) {
-	home, repoRoot, project := registeredTestProject(t)
-	writeGlobalTOML(t, home, "schema_version = 1\n\n[root_agent]\nenabled = true\nprogram = \"codex\"\n")
-	writePersonalConfig(t, project.ID, "[root_agent]\nenabled = false\n")
-
-	e := editorEntry(t, mustEntries(editorEntriesFor(t, repoRoot)), "root_agent")
-	assert.Equal(t, ScopePersonal, e.Scope)
-	var effective map[string]any
-	require.NoError(t, json.Unmarshal([]byte(e.Value), &effective), "root_agent's effective value is a table: %q", e.Value)
-	assert.Equal(t, false, effective["enabled"], "the personal enabled=false is what the daemon applies")
-	assert.Equal(t, `{"enabled":true,"program":"codex"}`, e.GlobalValue)
-}
-
-// TestEditorEntriesForRepoMarksAGlobalRootAgentTheProjectIgnores covers the
-// ignored-global shape: an unregistered project with no legacy entry does not
-// run the global root agent at all. The row must not show the global table as
-// though it applied — the project decided its own value.
-func TestEditorEntriesForRepoMarksAGlobalRootAgentTheProjectIgnores(t *testing.T) {
-	_, repoRoot := setupUnregisteredProjectWithGlobalRootAgent(t)
-
-	e := editorEntry(t, mustEntries(editorEntriesFor(t, repoRoot)), "root_agent")
-	assert.Equal(t, ScopeProject, e.Scope)
-	assert.NotEqual(t, e.GlobalValue, e.Value, "the global table is not what runs here")
-	assert.Equal(t, `{"enabled":true,"program":"codex"}`, e.GlobalValue)
-}
-
 // TestEditorEntriesForRepoLeavesUnoverriddenRowsExactlyGlobal is the contract
 // the open-set `scope` rests on: no marker means the row IS the global row, so
 // a project with no overrides reads byte-identically to the global editor.
@@ -176,19 +146,6 @@ func TestExplainRepoValueAnswersForTheProjectNotTheGlobalFile(t *testing.T) {
 	_, err = ExplainRepoValue(repo, "theme")
 	assert.ErrorIs(t, err, ErrUnknownConfigKey, "a retired key is a key refusal too")
 	assert.Contains(t, err.Error(), "retired", "and keeps its own hint")
-}
-
-func TestExplainRepoValueRoutesRootAgentThroughTheFourLayerTrace(t *testing.T) {
-	home, repoRoot, project := registeredTestProject(t)
-	writeGlobalTOML(t, home, "schema_version = 1\n\n[root_agent]\nenabled = true\n")
-	writePersonalConfig(t, project.ID, "[root_agent]\nenabled = false\n")
-	repo, err := RepoFromPath(repoRoot)
-	require.NoError(t, err)
-
-	value, err := ExplainRepoValue(repo, "root_agent.enabled")
-	require.NoError(t, err)
-	assert.Equal(t, false, value.Value)
-	assert.Equal(t, []string{"built-in", "global", "legacy root_agents", "personal project"}, value.Precedence)
 }
 
 // TestProjectScopeErrorNamesOnlyTheRequestedPath pins the remote-safety half:
@@ -244,9 +201,9 @@ func mustEntries(entries []ConfigEntry, _ string) []ConfigEntry { return entries
 // value fields may differ from the global row.
 func TestEditorEntriesForRepoKeepsEveryGlobalKey(t *testing.T) {
 	home, repoRoot, project := registeredTestProject(t)
-	writeGlobalTOML(t, home, "default_program = \"codex\"\nauto_update = false\nschema_version = 1\n\n[root_agent]\nenabled = true\n")
+	writeGlobalTOML(t, home, "default_program = \"codex\"\nauto_update = false\nschema_version = 1\n")
 	writeInRepoTomlConfig(t, repoRoot, "default_program = \"aider\"\n[program_overrides]\ncodex = \"repo-codex\"\n")
-	writePersonalConfig(t, project.ID, "branch_prefix = \"local/\"\n[root_agent]\nenabled = false\n")
+	writePersonalConfig(t, project.ID, "branch_prefix = \"local/\"\n")
 
 	entries, _ := editorEntriesFor(t, repoRoot)
 	global, err := LoadConfig()
@@ -263,5 +220,5 @@ func TestEditorEntriesForRepoKeepsEveryGlobalKey(t *testing.T) {
 		}
 		assert.Equal(t, want[i], got, "row %q: only value, scope and global_value may differ in project scope", want[i].Key)
 	}
-	assert.GreaterOrEqual(t, marked, 4, "fixture: default_program, program_overrides, branch_prefix and root_agent are marked")
+	assert.GreaterOrEqual(t, marked, 3, "fixture: default_program, program_overrides and branch_prefix are marked")
 }

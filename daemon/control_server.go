@@ -523,8 +523,8 @@ func (s *controlServer) createSession(ctx context.Context, req CreateSessionRequ
 	// Reject a program that runs no recognized agent BEFORE the create proceeds —
 	// the one boundary a raw RPC caller can reach without the upstream enum
 	// validation every shipped client applies (see validateCreateProgram for why
-	// this gate is at the RPC boundary, not Manager.CreateSession, which the
-	// root-agent ensure loop calls with command strings that must NOT be trimmed).
+	// this gate is at the RPC boundary, not Manager.CreateSession, which callers
+	// may invoke with command strings that must NOT be trimmed).
 	// trimProgramEnumIfBare normalizes only a bare enum with surrounding whitespace
 	// into Instance.Program (the form the opaque same-target guard and
 	// ResolveProgram's exact program_overrides lookup care about); it preserves

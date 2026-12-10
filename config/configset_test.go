@@ -267,17 +267,17 @@ func TestSetGlobalConfigValuePreservesUnknownStructuredMembers(t *testing.T) {
 		name, input, key, value, preserved string
 	}{
 		{
-			name:      "root agent direct member",
-			input:     "[root_agent]\nprogram = 'claude'\nfuture_policy = 'keep'\n",
-			key:       "root_agent",
-			value:     `{"enabled":true,"program":"codex"}`,
+			name:      "account_handoff direct member",
+			input:     "[account_handoff]\nmode = 'off'\nfuture_policy = 'keep'\n",
+			key:       "account_handoff",
+			value:     `{"mode":"shadow"}`,
 			preserved: "future_policy = 'keep'",
 		},
 		{
-			name:      "root agents nested member",
-			input:     "[root_agents.'/tmp/repo']\nprogram = 'claude'\nfuture_policy = 'keep'\n",
-			key:       "root_agents",
-			value:     `{"/tmp/repo":{"program":"codex"}}`,
+			name:      "hosts nested member",
+			input:     "[hosts.box1]\nhost = 'box1.internal'\nfuture_policy = 'keep'\n",
+			key:       "hosts",
+			value:     `{"box1":{"host":"box2.internal"}}`,
 			preserved: "future_policy = 'keep'",
 		},
 	}
@@ -324,7 +324,7 @@ func TestResolveSettable(t *testing.T) {
 	if s, leaf, _, ok := resolveSettable("program_overrides.claude"); !ok || s != "program_overrides" || leaf != "claude" {
 		t.Fatalf("dynamic resolve wrong: s=%q leaf=%q ok=%v", s, leaf, ok)
 	}
-	if s, leaf, spec, ok := resolveSettable("root_agent.enabled"); !ok || s != "root_agent" || leaf != "enabled" || spec.kind != cfgBool {
+	if s, leaf, spec, ok := resolveSettable("network.listen_addr"); !ok || s != "network" || leaf != "listen_addr" || spec.kind != cfgString {
 		t.Fatalf("fixed leaf resolve wrong: s=%q leaf=%q kind=%v ok=%v", s, leaf, spec.kind, ok)
 	}
 	// A dotted leaf on a fixed key, an unknown key, and a nested dynamic leaf are rejected.
@@ -450,7 +450,7 @@ func TestSetGlobalConfigValueRejectsBadValues(t *testing.T) {
 		{"limit_patterns.claude", "(", "regular expression"},
 		{"program_overrides.notaprogram", "cmd", "must be one of"},
 		{"nope", "1", "not a settable config key"},
-		{"root_agents.x", "y", "not a settable config key"},
+		{"root_agents.x", "y", "removed (#8247)"},
 	}
 	for _, c := range cases {
 		_, err := SetGlobalConfigValue(c.key, c.val)
@@ -739,16 +739,12 @@ func TestSetGlobalConfigValueFormerlyImmutableKeysRoundTrip(t *testing.T) {
 	want.ProgramOverrides["codex"] = "codex --model gpt-5"
 	want.SessionEnvPassthrough = []string{"AF_TEST_ONE", "AF_TEST_TWO"}
 	want.LimitPatterns = map[string]string{"claude": "usage limit reached"}
-	want.RootAgents = map[string]RootAgentConfig{"/tmp/repo": {Program: "codex"}}
-	want.RootAgent = RootAgent{Enabled: true, Program: "codex"}
 	want.Keys = map[string]any{"quit": "Q"}
 
 	for _, key := range []string{
 		"program_overrides",
 		"session_env_passthrough",
 		"limit_patterns",
-		"root_agents",
-		"root_agent",
 		"keys",
 	} {
 		t.Run(key, func(t *testing.T) {
@@ -921,8 +917,6 @@ func TestSetGlobalConfigValueStructuredValidationRejectsBeforeWrite(t *testing.T
 		{"program_overrides", `{"not-an-agent":"cmd"}`, "must be one of"},
 		{"session_env_passthrough", `["SECRET=value"]`, "exact POSIX name"},
 		{"limit_patterns", `{"claude":"("}`, "regular expression"},
-		{"root_agents", `[]`, "cannot unmarshal"},
-		{"root_agent", `{"enabled":true,"future_field":"x"}`, "unknown field"},
 		{"keys", `{"quit":"enter"}`, "reserved"},
 		{"keys", `null`, "got null"},
 	}

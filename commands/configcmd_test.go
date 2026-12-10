@@ -3,7 +3,6 @@ package commands
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -177,7 +176,6 @@ func TestConfigListDistinguishesUnsetFromConfiguredEmpty(t *testing.T) {
 		"network.cors_allowed_origins",
 		"on_archive_command",
 		"vscode_server_binary",
-		"root_agents",
 		"sandbox.ssh",
 		"limit_patterns",
 		"keys",
@@ -219,7 +217,7 @@ func TestConfigListDistinguishesUnsetFromConfiguredEmpty(t *testing.T) {
 
 func TestConfigSetHelpListsEveryProjectAdmittedKey(t *testing.T) {
 	want := "(default_program, program_overrides, program_overrides.<agent>, default_accounts, " +
-		"default_accounts.<agent>, root_agent, root_agent.enabled, root_agent.program, branch_prefix, on_archive_command, " +
+		"default_accounts.<agent>, branch_prefix, on_archive_command, " +
 		"limit_account_candidates, account_handoff, account_handoff.<leaf>)"
 	if !strings.Contains(configSetCmd.Long, want) {
 		t.Fatalf("config set help omits a valid per-project key form; want %q in:\n%s", want, configSetCmd.Long)
@@ -283,29 +281,6 @@ func TestConfigSetHelpUsesSentenceCaseSecurityWarning(t *testing.T) {
 	}
 }
 
-func TestConfigListLabelsRootAgentMigrationShapes(t *testing.T) {
-	tempAFHome(t)
-	var out bytes.Buffer
-	cmd := &cobra.Command{}
-	cmd.SetOut(&out)
-	if err := configListCmd.RunE(cmd, nil); err != nil {
-		t.Fatalf("config list: %v", err)
-	}
-
-	for _, want := range []string{"root_agents: legacy path map", "root_agent: current project profile"} {
-		if !strings.Contains(out.String(), want) {
-			t.Errorf("config list does not contain %q:\n%s", want, out.String())
-		}
-	}
-}
-
-func TestRootAgentShapeLegendReturnsWriteError(t *testing.T) {
-	err := writeRootAgentShapeLegend(closedPipeWriter{})
-	if !errors.Is(err, io.ErrClosedPipe) {
-		t.Fatalf("legend error = %v, want io.ErrClosedPipe", err)
-	}
-}
-
 type closedPipeWriter struct{}
 
 func (closedPipeWriter) Write([]byte) (int, error) {
@@ -322,6 +297,11 @@ var configEntriesInternalKeys = map[string]string{
 	// it in `af config list` would invite hand-editing a field that must only
 	// ever be moved by a migration.
 	"schema_version": "internal migration bookkeeping, not a user-settable setting",
+	// The removed root agent's fields (#8247): kept decodable so stale configs
+	// load, but inert — `af config set` refuses them and `af config migrate`
+	// removes them, so `af config get` has nothing meaningful to show.
+	"root_agents": "removed feature kept decode-only for stale configs (#8247)",
+	"root_agent":  "removed feature kept decode-only for stale configs (#8247)",
 }
 
 // TestConfigEntriesCoverAllKeys guards that globalConfigReadOrder covers every

@@ -14,11 +14,11 @@ import (
 // promising one (#4247).
 
 var saveRuleKeys = []string{
-	"default_program",     // EffectAppliedLive
-	"network.listen_addr", // EffectAppliedLive, and a socket key
-	"branch_prefix",       // EffectNextDaemonStart
-	"root_agents",         // EffectNextDaemonStart, with the adoption suffix
-	"appearance",          // EffectNextAfLaunch
+	"default_program",           // EffectAppliedLive
+	"network.listen_addr",       // EffectAppliedLive, and a socket key
+	"branch_prefix",             // EffectNextDaemonStart
+	"watcher_events_per_minute", // EffectNextDaemonStart
+	"appearance",                // EffectNextAfLaunch
 	"not_a_real_config_key",
 }
 
@@ -77,7 +77,7 @@ func TestNoWithholdingRowPromisesAnEffect(t *testing.T) {
 // not load — and a deferred key's next start reads that same file. Every cause
 // of DaemonApplyUnconfirmed leaves the file written and loadable (#4247).
 func TestDeferredKeyDistinguishesAFailedReloadFromAnUnconfirmedOne(t *testing.T) {
-	for _, key := range []string{"branch_prefix", "root_agents", "appearance", "debug_pprof"} {
+	for _, key := range []string{"branch_prefix", "watcher_events_per_minute", "appearance", "debug_pprof"} {
 		failed := ApplyOutcome{DaemonApply: DaemonApplyFailed}
 		if got := failed.StatusForKey(key); got != ApplyStatusFailed {
 			t.Errorf("StatusForKey(%q) with a failed reload = %q, want %q", key, got, ApplyStatusFailed)

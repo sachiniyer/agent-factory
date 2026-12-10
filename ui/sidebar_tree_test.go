@@ -376,53 +376,6 @@ func TestSidebarTreeCollapseDownLandsOnNextInstance(t *testing.T) {
 	assert.Equal(t, 0, sel.TabIndex, "lands on its first tab")
 }
 
-// TestSidebarTreeCollapseDownSkipsRootSeparator pins the P1 inline Codex
-// finding (review 5385343335): when the reserved root agent is the explicitly
-// folded (h/←) row and a non-root instance follows it, rebuildVisibleItems
-// inserts an IsRootSep hairline (ItemIndex == -1, a SectionInstances item that
-// is neither a header nor a tab) immediately below the root. moveCursorToNext
-// InstanceRow must skip that decorative row — the pre-fix predicate accepted
-// it, set the cursor to its ItemIndex == -1 row, and reported success; at the
-// app boundary that resolved to no instance, and a second Down then targeted the
-// root's hidden tab and re-expanded the fold (#4770 regression). Down off the
-// folded root must land on the next real instance row instead.
-func TestSidebarTreeCollapseDownSkipsRootSeparator(t *testing.T) {
-	s := NewSidebar(store.NewProjection())
-	dir := t.TempDir()
-	for _, title := range []string{"root", "alpha"} {
-		inst, err := session.NewInstance(session.InstanceOptions{Title: title, Path: dir, Program: "test"})
-		require.NoError(t, err)
-		addAgentShellTabs(inst)
-		addTestInstance(s, inst)
-	}
-	s.SetSize(40, 24)
-
-	// The reserved root sorts first (LessInstanceOrder), so it is index 0; a
-	// root+non-root pair is exactly the shape that emits the IsRootSep row.
-	require.True(t, session.IsReservedTitle(s.proj.GetInstances()[0].Title), "root is index 0")
-	s.SetSelectedInstance(0)
-	require.Equal(t, 2, tabRowCount(s), "root auto-expanded")
-
-	// h/← folds the root in place; the cursor stays on its row and the tab
-	// children disappear. The IsRootSep hairline is still emitted below it.
-	s.CollapseSection()
-	require.Same(t, s.proj.GetInstances()[0], s.treeCollapsed)
-	require.Equal(t, 0, tabRowCount(s))
-	require.False(t, s.GetSelection().IsTab, "cursor on the folded root row")
-
-	// Down must NOT land on the IsRootSep row (ItemIndex -1): it moves past it
-	// to the next real instance row, selecting alpha. The root stays folded
-	// (#4770) and the override clears once the selection moves on.
-	s.Down()
-	sel := s.GetSelection()
-	assert.NotEqual(t, -1, sel.ItemIndex, "Down must not land on the IsRootSep hairline")
-	assert.False(t, sel.IsTab, "cursor lands on the next instance row")
-	assert.Equal(t, "alpha", s.GetSelectedInstance().Title, "Down selects the next real instance")
-	assert.False(t, s.instanceExpanded(s.proj.GetInstances()[0]),
-		"the folded root does not re-expand")
-	assert.Nil(t, s.treeCollapsed, "the override clears once the selection moves on")
-}
-
 // TestSidebarTreeCollapseDownSkipsInFlightInstance pins the P2 inline Codex
 // finding (review 5385343335): when the next live instance after a folded one
 // is mid-op (in-flight, non-expandable), normal vertical nav (liveTabStops)

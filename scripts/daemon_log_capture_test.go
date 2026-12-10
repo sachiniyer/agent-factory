@@ -223,7 +223,7 @@ func TestDaemonLogCaptureLintOverTheRealTree(t *testing.T) {
 	for _, must := range []string{
 		daemonLogCaptureHelper,
 		"daemon/daemon_test.go",
-		"daemon/rootagent_singleton_test.go",
+		"daemon/kill_test.go",
 	} {
 		if content, ok := files[must]; !ok || len(content) == 0 {
 			t.Fatalf("scan did not read %s — the lint is not looking where it thinks it is", must)

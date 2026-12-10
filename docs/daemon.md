@@ -44,19 +44,7 @@ paragraph because it's why `af` doesn't corrupt itself:
   preserve push where work could be lost). A sandbox whose reachability cannot be
   determined — an outage, a timeout — is left intact and retried with backoff: unreachable is
   not dead, so a network outage never replaces it. A relaunch that is attempted and fails is
-  reported and retried, not replaced. The always-on [root agent](configuration.md#root-agents-always-ensured)
-  is re-created rather than re-spawned — its record is replaced, but its recorded
-  conversation and its tabs are carried across, so it comes back on the same
-  context with the same tab strip. Nothing else ever stands in for that
-  conversation — not the newest one in the checkout, which may be your own, and
-  not one started inside the root after a `/clear`, which af does not follow.
-  When that conversation cannot be resumed (for Claude, when no transcript store
-  holds it any more, the root starts a new conversation on the same id) the
-  root still comes back, on a fresh context — an always-on root that exists
-  outranks one that keeps its history — and every rail marks the replacement's
-  row with a one-shot note (`fresh context`, or `context unknown` when af cannot
-  tell) that clears the first time you open the pane; the application log says
-  which happened.
+  reported and retried, not replaced.
 - **Runs the scheduler.** All [tasks](tasks.md) — cron schedules and
   watch-script triggers — are hosted by the daemon. It arms the timers, watches
   the scripts, and delivers prompts on time, whether or not a TUI is open.

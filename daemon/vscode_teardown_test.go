@@ -571,35 +571,6 @@ func TestFinishUserKill_RetainsRecordWhenEditorOwnershipIsUnknown(t *testing.T) 
 	requireSessionRecordRetained(t, manager, repoID, key, inst)
 }
 
-// TestReapDeadRoot_StopsVSCodeEditor is the adjacent automatic teardown path.
-// A dead root is removed and recreated under the same session key, but its old
-// vscode tabs are not carried forward, so retaining their editor leaks an
-// unreachable daemon child into the replacement root's lifetime.
-func TestReapDeadRoot_StopsVSCodeEditor(t *testing.T) {
-	manager, repoID, repoPath := newStatusTestManager(t)
-	inst := registerStarted(t, manager, repoID, repoPath, session.RootSessionTitle, session.NewFakeBackend(), true, session.Dead)
-	key := daemonInstanceKey(repoID, session.RootSessionTitle)
-	registerVSCodeMarker(manager, key)
-
-	_, reaped, err := manager.reapDeadRoot(repoID, inst, nil)
-	require.NoError(t, err)
-	require.True(t, reaped)
-	require.False(t, vscodeServerRegistered(manager, key),
-		"reaping a dead root left its unreachable VS Code editor running")
-}
-
-func TestReapDeadRoot_RetainsRecordWhenEditorOwnershipIsUnknown(t *testing.T) {
-	manager, repoID, repoPath := newStatusTestManager(t)
-	inst := registerStarted(t, manager, repoID, repoPath, session.RootSessionTitle, session.NewFakeBackend(), true, session.Dead)
-	key := daemonInstanceKey(repoID, session.RootSessionTitle)
-	writeUnreadableVSCodeOwnerFixture(t, key)
-
-	_, reaped, err := manager.reapDeadRoot(repoID, inst, nil)
-	require.ErrorContains(t, err, "VS Code editor")
-	require.False(t, reaped)
-	requireSessionRecordRetained(t, manager, repoID, key, inst)
-}
-
 // TestEnsureVSCodeServer_RefusesInertSessions is the codex P1 gate: the webtab
 // proxy resolves (and may spawn) an editor WITHOUT the kill/archive op-lock — it
 // must, since a spawn blocks for seconds — so nothing but this check stops a

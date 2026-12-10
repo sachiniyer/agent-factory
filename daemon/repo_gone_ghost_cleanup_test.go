@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -12,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sachiniyer/agent-factory/agentproto"
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/session"
 	sessiongit "github.com/sachiniyer/agent-factory/session/git"
@@ -602,52 +600,4 @@ func retainedProjectionFixture(root string) *sessiongit.ArchiveReport {
 			Path: "private/work", Reason: sessiongit.ArchiveSkipPermissionDenied,
 		}},
 	}}}
-}
-
-func TestLateGhostCleanup_SuccessCompletesRootKill(t *testing.T) {
-	manager, repoID := newCleanupReadyGhost(t, session.RootSessionTitle)
-	key := daemonInstanceKey(repoID, session.RootSessionTitle)
-	const stableID = "root-id"
-
-	deleted := make(chan struct{})
-	stubLateGhostSeam(t, manager, &lateGhostDeleteSessionRecord,
-		func(*Manager, string, string, string, error) (bool, error) {
-			close(deleted)
-			return true, nil
-		})
-
-	subscriberID, events := manager.events.subscribe()
-	t.Cleanup(func() { manager.events.unsubscribe(subscriberID) })
-	lateResult := make(chan error, 1)
-	lateResult <- nil
-	manager.reconcileLateGhostCleanup(repoID, session.RootSessionTitle, key, stableID, lateResult)
-
-	select {
-	case <-deleted:
-	case <-time.After(lateGhostWait):
-		t.Fatal("late ghost finalizer did not consume its durable row")
-	}
-
-	select {
-	case event := <-events:
-		assert.Equal(t, agentproto.EventSessionKilled, event.Type)
-		var data session.InstanceData
-		require.NoError(t, json.Unmarshal(event.Data, &data))
-		assert.Equal(t, stableID, data.ID)
-		assert.Equal(t, session.RootSessionTitle, data.Title)
-	case <-time.After(lateGhostWait):
-		t.Error("late ghost cleanup removed the row without publishing session.killed")
-	}
-
-	// Read rootKilledAt only AFTER the event receive (#3283). `deleted` closes
-	// inside the finalizer's record-delete call, BEFORE completeLateGhostKill
-	// arms the grace window, so a read anchored on it races the arm. The event
-	// is the correct happens-before anchor: completeLateGhostKill arms root
-	// grace before publishing removal — the product invariant its own comment
-	// states — so by the time the event is received the map write is ordered
-	// before this read.
-	manager.mu.Lock()
-	_, rootGraceArmed := manager.rootKilledAt[repoID]
-	manager.mu.Unlock()
-	assert.True(t, rootGraceArmed, "late root cleanup must arm the same grace window as synchronous kill")
 }

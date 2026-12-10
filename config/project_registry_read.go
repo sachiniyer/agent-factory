@@ -395,9 +395,6 @@ func ReconcileProjectRepoID(projectID, repoID string, stillWanted func() bool) (
 		// backfill passes.
 		if stillWanted != nil && !stillWanted() {
 			declined = true
-			if identityWriteDeclinedHookForTest != nil {
-				identityWriteDeclinedHookForTest()
-			}
 			return nil
 		}
 		for _, record := range records {
@@ -426,20 +423,6 @@ func ReconcileProjectRepoID(projectID, repoID string, stillWanted func() bool) (
 		return false, ErrIdentityWriteDeclined
 	}
 	return wrote, err
-}
-
-// identityWriteDeclinedHookForTest, when non-nil, runs the moment a write is
-// declined under the registry lock. It exists for one interleaving: a caller
-// whose predicate said no can have its reason disappear before the caller acts
-// on the decline (#3530 review id 3920258558), and that window is a few
-// instructions wide in a real daemon.
-var identityWriteDeclinedHookForTest func()
-
-// SetIdentityWriteDeclinedHookForTest installs hook for the duration of a test
-// in another package, and clears it afterwards.
-func SetIdentityWriteDeclinedHookForTest(t interface{ Cleanup(func()) }, hook func()) {
-	identityWriteDeclinedHookForTest = hook
-	t.Cleanup(func() { identityWriteDeclinedHookForTest = nil })
 }
 
 // ProjectCheckoutMatchesContext is ProjectCheckoutMatches with caller-owned

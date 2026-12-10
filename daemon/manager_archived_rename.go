@@ -49,7 +49,7 @@ import (
 //     It is the claim the rename is about to release, so counting it would refuse
 //     a reuse that would have succeeded — turning a data-integrity fix into a
 //     feature regression.
-func (m *Manager) refuseUnclaimableTitleReuseLocked(repoID, repoPath, title, program string, namespace runtimeNameNamespace, allowReserved bool, diskData []session.InstanceData, inPlace bool, remedyPath ...string) error {
+func (m *Manager) refuseUnclaimableTitleReuseLocked(repoID, repoPath, title, program string, namespace runtimeNameNamespace, diskData []session.InstanceData, inPlace bool, remedyPath ...string) error {
 	archived, _, err := m.findArchivedOnlyCollisionLocked(repoID, repoPath, title, namespace, diskData)
 	if err != nil || archived == nil {
 		return err
@@ -57,7 +57,7 @@ func (m *Manager) refuseUnclaimableTitleReuseLocked(repoID, repoPath, title, pro
 	if err := m.pruneRowFence(repoID, archived); err != nil {
 		return fmt.Errorf("the title %q is held by an archived session: %w", archived.Title, err)
 	}
-	return m.validateTitleClaimableLocked(repoID, repoPath, title, program, namespace, allowReserved, diskData, archived, inPlace, remedyPath...)
+	return m.validateTitleClaimableLocked(repoID, repoPath, title, program, namespace, diskData, archived, inPlace, remedyPath...)
 }
 
 // reuseArchivedRenamePersist is the durable title rewrite the archived-name-reuse
@@ -377,7 +377,7 @@ func (m *Manager) uniqueArchivedTitleLocked(repoID, repoPath, base, program stri
 		if i > 1 {
 			candidate = fmt.Sprintf("%s (archived %d)", base, i)
 		}
-		err := m.validateTitleAvailableLocked(repoID, repoPath, candidate, program, namespace, false, diskData, false)
+		err := m.validateTitleAvailableLocked(repoID, repoPath, candidate, program, namespace, diskData, false)
 		if err == nil && namespace == runtimeNamespaceLocalTmux {
 			err = archiveNames.validateArchiveRelocationDestination(candidate)
 		}

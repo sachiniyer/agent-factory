@@ -95,9 +95,6 @@ func PruneSkipReason(data InstanceData, archivedBefore time.Time) string {
 	if data.StartupStateUnknown {
 		return "startup state unknown — af could not confirm which runtime owns its workspace"
 	}
-	if IsReservedTitle(data.Title) {
-		return "reserved session title"
-	}
 	if !data.UsesLocalTmux() {
 		return "remote session — no local worktree to reclaim"
 	}

@@ -26,7 +26,7 @@ type projectRegistryView struct {
 	projects []config.Project
 	err      error
 	// spellings holds the canonical spelling of every registry root,
-	// root_agents key and extra path the read covered.
+	// registry root and extra path the read covered.
 	spellings pathSpellings
 	// gen is the loop's registry generation when the read began. A read on the
 	// loop advances it, so a poll that read the registry before that refresh
@@ -48,7 +48,7 @@ func (v *projectRegistryView) binding(id string) (config.Project, bool) {
 }
 
 // readProjectRegistryView reads the registry and the spelling of every registry
-// root, root_agents key and extra path in ONE concurrent phase: each root's
+// root and extra path in ONE concurrent phase: each root's
 // stat, each root's resolve and every other resolve start together, so the read
 // holds its caller for one bound in total, whatever the number of paths and
 // however many are stalled. Each lookup still has a bound of its own, so a slow
@@ -56,9 +56,9 @@ func (v *projectRegistryView) binding(id string) (config.Project, bool) {
 // R1's class). With revalidate every path is resolved again (the poll, off the
 // loop); without it only the paths the cache has never seen are (a read on the
 // loop).
-func readProjectRegistryView(rootAgentKeys, extra []string, cache *projectSpellingCache, revalidate bool) *projectRegistryView {
-	others := make([]string, 0, len(rootAgentKeys)+len(extra))
-	others = append(append(others, rootAgentKeys...), extra...)
+func readProjectRegistryView(extra []string, cache *projectSpellingCache, revalidate bool) *projectRegistryView {
+	others := make([]string, 0, len(extra))
+	others = append(others, extra...)
 	otherSpellings := startResolvingSpellings(others, cache, revalidate)
 	projects, rootSpellings, err := config.ListProjectsAlongside(func(root string) string {
 		return cache.spellingFor(root, revalidate)
@@ -74,18 +74,6 @@ func readProjectRegistryView(rootAgentKeys, extra []string, cache *projectSpelli
 	return view
 }
 
-// rootAgentKeys is every root_agents key, expanded the way the union reads it.
-func (m *home) rootAgentKeys() []string {
-	if m.appConfig == nil {
-		return nil
-	}
-	keys := make([]string, 0, len(m.appConfig.RootAgents))
-	for path := range m.appConfig.RootAgents {
-		keys = append(keys, config.ExpandTilde(path))
-	}
-	return keys
-}
-
 // spellingCache is the home's spelling cache, created on the loop at first use.
 func (m *home) spellingCache() *projectSpellingCache {
 	if m.projectSpellings == nil {
@@ -98,7 +86,7 @@ func (m *home) spellingCache() *projectSpellingCache {
 // installs the view as the one the Projects section renders and advances the
 // generation, so a poll whose read began before it is not applied over it.
 func (m *home) readRegistryViewOnLoop(extra []string) *projectRegistryView {
-	view := readProjectRegistryView(m.rootAgentKeys(), extra, m.spellingCache(), false)
+	view := readProjectRegistryView(extra, m.spellingCache(), false)
 	m.registryViewGen++
 	view.gen = m.registryViewGen
 	m.registryView = view

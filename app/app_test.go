@@ -259,7 +259,7 @@ func TestConfirmationMessageFormatting(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			message := killConfirmMessage(tc.sessionTitle, "", false, nil)
+			message := killConfirmMessage(tc.sessionTitle, "", nil)
 			assert.Equal(t, tc.firstLine, strings.SplitN(message, "\n", 2)[0])
 		})
 	}
@@ -294,7 +294,7 @@ func TestConfirmationFlowSimulation(t *testing.T) {
 	require.NotNil(t, selected)
 
 	// This is what the KeyKill handler does
-	message := killConfirmMessage(selected.Title, "", false, nil)
+	message := killConfirmMessage(selected.Title, "", nil)
 	h.confirmationOverlay = overlay.NewConfirmationOverlay(message)
 	h.state = stateConfirm
 

@@ -884,13 +884,6 @@ func localCreateInputs(createTitle string, inPlace bool) (string, string, error)
 		return "", "", err
 	}
 
-	// Fail fast on the reserved root-agent title (#1106) before any daemon
-	// round trip, through the daemon's own refusal rather than a copy of its
-	// message: what is reserved is the derived tmux name, not the spelling (#3732).
-	if err := session.ReservedTitleRefusalFor(createTitle, workspace); err != nil {
-		return "", "", err
-	}
-
 	// Best-effort per-repo pre-check to fail fast on duplicate titles
 	// before we spend time creating a tmux session and git worktree we'd
 	// just have to tear down. The authoritative race-safe check still

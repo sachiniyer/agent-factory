@@ -11,15 +11,16 @@ import (
 )
 
 // TestProjectUnknownLeafWarnsOnTypos is the regression test for the silent-drop
-// bug on the personal per-project [root_agent] surface: a hand-edited typo'd
-// leaf (enabld, prograam) was silently discarded by Go's non-strict
-// unmarshalling, so the layer parsed with err = nil and contributed nothing
-// (EnabledSet=false, zero-value profile) with no diagnostic — unlike the
-// sibling in-repo [docker]/[ssh] surface (#4599) and the global strict probe.
-// After the fix every typo row loads with NO error (warn now, reject later),
-// warns naming the typo'd leaf, its table, and the likely intended key, and
-// the layer is still inert — the typed decode ignores the typo'd value exactly
-// as before, only the silence is removed.
+// bug on the personal per-project structured-table surface: a hand-edited
+// typo'd leaf (modde, walll_percent) was silently discarded by Go's non-strict
+// unmarshalling, so the table parsed with err = nil and contributed nothing
+// with no diagnostic — unlike the sibling in-repo [docker]/[ssh] surface
+// (#4599) and the global strict probe. After the fix every typo row loads
+// with NO error (warn now, reject later), warns naming the typo'd leaf, its
+// table, and the likely intended key, and the leaf is still ignored — the
+// typed decode discards the typo'd value exactly as before, only the silence
+// is removed. [account_handoff] is the structured personal table under test;
+// [root_agent] no longer participates (#8247).
 func TestProjectUnknownLeafWarnsOnTypos(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -28,22 +29,22 @@ func TestProjectUnknownLeafWarnsOnTypos(t *testing.T) {
 		wantSuggest string
 	}{
 		{
-			name:        "enabld typo (enabled misspelled)",
-			body:        "[root_agent]\nenabld = true\n",
-			wantKey:     "enabld",
-			wantSuggest: "enabled",
+			name:        "modde typo (mode misspelled)",
+			body:        "[account_handoff]\nmodde = 'shadow'\n",
+			wantKey:     "modde",
+			wantSuggest: "mode",
 		},
 		{
-			name:        "prograam typo (program misspelled)",
-			body:        "[root_agent]\nprograam = 'claude'\n",
-			wantKey:     "prograam",
-			wantSuggest: "program",
+			name:        "walll_percent typo (wall_percent misspelled)",
+			body:        "[account_handoff]\nwalll_percent = 90\n",
+			wantKey:     "walll_percent",
+			wantSuggest: "wall_percent",
 		},
 		{
-			name:        "disable spelled wrong (enabld = false)",
-			body:        "[root_agent]\nenabld = false\n",
-			wantKey:     "enabld",
-			wantSuggest: "enabled",
+			name:        "disable spelled wrong (confirm_walll = false)",
+			body:        "[account_handoff]\nconfirm_walll = false\n",
+			wantKey:     "confirm_walll",
+			wantSuggest: "confirm_wall",
 		},
 	}
 	for _, tc := range tests {
@@ -56,15 +57,11 @@ func TestProjectUnknownLeafWarnsOnTypos(t *testing.T) {
 			cfg, err := LoadProjectConfig(project.ID)
 			require.NoError(t, err, "an unknown leaf must warn, not fail the load")
 			require.NotNil(t, cfg)
-			layer := cfg.RootAgentLayer()
-			require.NotNil(t, layer, "the [root_agent] table is still present")
-			assert.False(t, layer.EnabledSet, "the typo'd enabled leaf does not set EnabledSet")
-			assert.Equal(t, "", layer.Value.Program, "the typo'd program leaf does not set Program")
-			assert.True(t, cfg.IsSet("root_agent"), "the table itself still counts as present")
+			assert.True(t, cfg.IsSet("account_handoff"), "the table itself still counts as present")
 
 			logged := warnings.String()
 			assert.Contains(t, logged, tc.wantKey, "warning must name the typo'd leaf")
-			assert.Contains(t, logged, "root_agent", "warning must name the table")
+			assert.Contains(t, logged, "account_handoff", "warning must name the table")
 			assert.Contains(t, logged, "unknown key", "warning must call out the unknown key")
 			assert.Contains(t, logged, "ignored", "warning must say the leaf is ignored")
 			assert.Contains(t, logged, "config still loads", "warning must say the config still loads")
@@ -73,8 +70,6 @@ func TestProjectUnknownLeafWarnsOnTypos(t *testing.T) {
 			assert.Contains(t, logged, "personal project config",
 				"warning must label the personal layer, not the in-repo one")
 			assert.Contains(t, logged, path, "warning must name the personal config file")
-			assert.NotContains(t, logged, "in-repo config",
-				"the personal warning must not reuse the in-repo wording")
 		})
 	}
 }
@@ -83,11 +78,11 @@ func TestProjectUnknownLeafWarnsOnTypos(t *testing.T) {
 // an interactive writer installed, the unknown-leaf warning is printed there
 // as well as logged, once per process across repeated loads, while the load
 // succeeds. A nil writer (daemon, TUI) keeps it log-only. The full message
-// format — file path, typo'd leaf, table, did-you-mean, sorted allowed set —
-// is pinned exactly so the CLI/doctor surfaces stay stable.
+// format — file path, typo'd leaf, table, did-you-mean — is pinned on its
+// stable parts so the CLI/doctor surfaces stay stable.
 func TestProjectUnknownLeafInteractiveWarning(t *testing.T) {
 	_, _, project := registeredTestProject(t)
-	path := writePersonalConfig(t, project.ID, "[root_agent]\nenabld = true\n")
+	path := writePersonalConfig(t, project.ID, "[account_handoff]\nmodde = 'shadow'\n")
 	warnings := captureLog(t, &aflog.WarningLog)
 	var stderr bytes.Buffer
 	SetInteractiveWarningWriter(&stderr)
@@ -99,9 +94,13 @@ func TestProjectUnknownLeafInteractiveWarning(t *testing.T) {
 		require.NotNil(t, cfg)
 	}
 
-	want := "warning: personal project config " + path + `: unknown key "enabld" under "root_agent" is ignored; did you mean "enabled"? the config still loads (allowed root_agent keys: enabled, program)` + "\n"
-	assert.Equal(t, want, stderr.String(), "printed once, not once per load")
-	assert.Equal(t, 1, strings.Count(warnings.String(), `unknown key "enabld"`),
+	printed := stderr.String()
+	assert.True(t, strings.HasPrefix(printed,
+		"warning: personal project config "+path+`: unknown key "modde" under "account_handoff" is ignored; did you mean "mode"? the config still loads`),
+		"the warning must keep its stable prefix; got %q", printed)
+	assert.Equal(t, 1, strings.Count(printed, `unknown key "modde"`),
+		"printed once, not once per load")
+	assert.Equal(t, 1, strings.Count(warnings.String(), `unknown key "modde"`),
 		"logged once, not once per load")
 
 	SetInteractiveWarningWriter(nil)
@@ -118,22 +117,22 @@ func TestProjectUnknownLeafInteractiveWarning(t *testing.T) {
 // none.
 func TestProjectUnknownLeavesReported(t *testing.T) {
 	_, _, project := registeredTestProject(t)
-	writePersonalConfig(t, project.ID, "[root_agent]\nenabld = true\nprograam = 'claude'\n")
+	writePersonalConfig(t, project.ID, "[account_handoff]\nmodde = 'shadow'\nwalll_percent = 90\n")
 	for range 2 {
 		cfg, err := LoadProjectConfig(project.ID)
 		require.NoError(t, err)
 		leaves := cfg.UnknownLeaves()
 		require.Len(t, leaves, 2)
-		assert.Equal(t, []string{"root_agent.enabld", "root_agent.prograam"},
+		assert.Equal(t, []string{"account_handoff.modde", "account_handoff.walll_percent"},
 			[]string{leaves[0].Table + "." + leaves[0].Key, leaves[1].Table + "." + leaves[1].Key})
-		assert.Equal(t, "enabled", leaves[0].Suggestion)
-		assert.Equal(t, "program", leaves[1].Suggestion)
-		assert.Contains(t, leaves[0].Message, `did you mean "enabled"?`)
-		assert.Contains(t, leaves[1].Message, `did you mean "program"?`)
+		assert.Equal(t, "mode", leaves[0].Suggestion)
+		assert.Equal(t, "wall_percent", leaves[1].Suggestion)
+		assert.Contains(t, leaves[0].Message, `did you mean "mode"?`)
+		assert.Contains(t, leaves[1].Message, `did you mean "wall_percent"?`)
 	}
 
 	// A clean file reports no leaves.
-	writePersonalConfig(t, project.ID, "[root_agent]\nenabled = true\nprogram = 'claude'\n")
+	writePersonalConfig(t, project.ID, "[account_handoff]\nmode = 'shadow'\nwall_percent = 90\n")
 	cfg, err := LoadProjectConfig(project.ID)
 	require.NoError(t, err)
 	assert.Empty(t, cfg.UnknownLeaves())
@@ -142,60 +141,48 @@ func TestProjectUnknownLeavesReported(t *testing.T) {
 // TestProjectUnknownLeafCorrectKeysNoWarn confirms the fix does not warn on
 // valid leaves and that their values round-trip through the typed decode
 // unchanged. Case-folded spellings load cleanly (matching the typed decoder's
-// case-insensitive field matching), an empty [root_agent] table sets nothing
-// and warns nothing, and a personal file with no [root_agent] table produces
-// no layer and no warning.
+// case-insensitive field matching), an empty [account_handoff] table sets
+// nothing and warns nothing, and a personal file with no [account_handoff]
+// table produces no warning.
 func TestProjectUnknownLeafCorrectKeysNoWarn(t *testing.T) {
 	t.Run("lowercase", func(t *testing.T) {
 		_, _, project := registeredTestProject(t)
-		writePersonalConfig(t, project.ID, "[root_agent]\nenabled = true\nprogram = 'codex'\n")
+		writePersonalConfig(t, project.ID, "[account_handoff]\nmode = 'shadow'\nwall_percent = 90\n")
 		resetUnknownTableLeafWarnings()
 		warnings := captureLog(t, &aflog.WarningLog)
 		cfg, err := LoadProjectConfig(project.ID)
 		require.NoError(t, err)
 		require.NotNil(t, cfg)
-		layer := cfg.RootAgentLayer()
-		require.NotNil(t, layer)
-		assert.True(t, layer.EnabledSet)
-		assert.True(t, layer.Value.Enabled)
-		assert.Equal(t, "codex", layer.Value.Program)
+		assert.Equal(t, "shadow", cfg.AccountHandoff.Mode)
+		assert.Equal(t, 90, cfg.AccountHandoff.WallPercent)
 		assert.Empty(t, warnings.String(), "correct leaves must not warn")
 		assert.Empty(t, cfg.UnknownLeaves())
 	})
 
 	t.Run("case-insensitive", func(t *testing.T) {
 		_, _, project := registeredTestProject(t)
-		writePersonalConfig(t, project.ID, "[root_agent]\nEnabled = true\nPROGRAM = 'codex'\n")
+		writePersonalConfig(t, project.ID, "[account_handoff]\nMode = 'shadow'\nWALL_PERCENT = 90\n")
 		resetUnknownTableLeafWarnings()
 		warnings := captureLog(t, &aflog.WarningLog)
 		cfg, err := LoadProjectConfig(project.ID)
 		require.NoError(t, err)
-		layer := cfg.RootAgentLayer()
-		require.NotNil(t, layer)
-		// The typed decode matches field names case-insensitively, so the
-		// values decode; the leaf check lowercases before lookup, so these
-		// spellings do NOT earn a warning. EnabledSet is the pre-existing
-		// exact-key shape lookup in rootAgentLayerFromShape (sub["enabled"]),
-		// so a case-variant leaf does not set it — a behavior this fix does
-		// not touch, kept here only to document that the case fold lives in
-		// the leaf check, not in EnabledSet.
-		assert.Equal(t, true, layer.Value.Enabled, "Enabled is case-insensitively decoded")
-		assert.Equal(t, "codex", layer.Value.Program, "PROGRAM is case-insensitively decoded")
-		assert.False(t, layer.EnabledSet, "EnabledSet is the exact-key shape lookup, unchanged by this fix")
+		// The typed decode matches field names case-insensitively, and the
+		// leaf check lowercases before lookup — so these spellings decode and
+		// do NOT earn a warning.
+		assert.Equal(t, "shadow", cfg.AccountHandoff.Mode, "Mode is case-insensitively decoded")
+		assert.Equal(t, 90, cfg.AccountHandoff.WallPercent, "WALL_PERCENT is case-insensitively decoded")
 		assert.Empty(t, warnings.String(), "case-folded correct spellings must not warn")
 		assert.Empty(t, cfg.UnknownLeaves())
 	})
 
 	t.Run("empty table", func(t *testing.T) {
 		_, _, project := registeredTestProject(t)
-		writePersonalConfig(t, project.ID, "[root_agent]\n")
+		writePersonalConfig(t, project.ID, "[account_handoff]\n")
 		resetUnknownTableLeafWarnings()
 		warnings := captureLog(t, &aflog.WarningLog)
 		cfg, err := LoadProjectConfig(project.ID)
 		require.NoError(t, err)
-		layer := cfg.RootAgentLayer()
-		require.NotNil(t, layer, "an empty [root_agent] table is still present")
-		assert.False(t, layer.EnabledSet, "an empty [root_agent] sets nothing")
+		assert.True(t, cfg.IsSet("account_handoff"), "an empty [account_handoff] table is still present")
 		assert.Empty(t, warnings.String(), "an empty table must not warn")
 		assert.Empty(t, cfg.UnknownLeaves())
 	})
@@ -207,125 +194,85 @@ func TestProjectUnknownLeafCorrectKeysNoWarn(t *testing.T) {
 		warnings := captureLog(t, &aflog.WarningLog)
 		cfg, err := LoadProjectConfig(project.ID)
 		require.NoError(t, err)
-		assert.Nil(t, cfg.RootAgentLayer(), "no [root_agent] table means no layer")
-		assert.Empty(t, warnings.String(), "a file without [root_agent] must not warn")
+		assert.False(t, cfg.IsSet("account_handoff"), "no [account_handoff] table means it is unset")
+		assert.Empty(t, warnings.String(), "a file without [account_handoff] must not warn")
 		assert.Empty(t, cfg.UnknownLeaves())
 	})
 }
 
 // TestProjectUnknownLeavesMixedWithCorrectKeys confirms a typo'd leaf does not
-// suppress the correctly-spelled sibling: enabled still decodes while the
-// typo'd prograam is ignored and warned about, exactly as the in-repo
+// suppress the correctly-spelled sibling: mode still decodes while the typo'd
+// walll_percent is ignored and warned about, exactly as the in-repo
 // [docker]/[ssh] behavior is under [docker] image + runargs.
 func TestProjectUnknownLeavesMixedWithCorrectKeys(t *testing.T) {
 	_, _, project := registeredTestProject(t)
-	writePersonalConfig(t, project.ID, "[root_agent]\nenabled = true\nprograam = 'claude'\nprogram = 'codex'\n")
+	writePersonalConfig(t, project.ID, "[account_handoff]\nmode = 'shadow'\nwalll_percent = 90\nwall_percent = 85\n")
 	resetUnknownTableLeafWarnings()
 	warnings := captureLog(t, &aflog.WarningLog)
 
 	cfg, err := LoadProjectConfig(project.ID)
 	require.NoError(t, err)
-	layer := cfg.RootAgentLayer()
-	require.NotNil(t, layer)
-	assert.True(t, layer.EnabledSet, "the correctly-spelled enabled still sets EnabledSet")
-	assert.True(t, layer.Value.Enabled)
-	assert.Equal(t, "codex", layer.Value.Program, "the correctly-spelled program wins; the typo'd prograam is ignored")
+	assert.Equal(t, "shadow", cfg.AccountHandoff.Mode, "the correctly-spelled mode still applies")
+	assert.Equal(t, 85, cfg.AccountHandoff.WallPercent, "the correctly-spelled wall_percent wins; the typo'd leaf is ignored")
 
-	assert.Contains(t, warnings.String(), `unknown key "prograam"`)
-	assert.NotContains(t, warnings.String(), `"program" is ignored`,
-		"the correctly-spelled program must not be warned about")
+	assert.Contains(t, warnings.String(), `unknown key "walll_percent"`)
+	assert.NotContains(t, warnings.String(), `"wall_percent" is ignored`,
+		"the correctly-spelled leaf must not be warned about")
 
 	leaves := cfg.UnknownLeaves()
 	require.Len(t, leaves, 1)
-	assert.Equal(t, "prograam", leaves[0].Key)
-	assert.Equal(t, "program", leaves[0].Suggestion)
+	assert.Equal(t, "walll_percent", leaves[0].Key)
+	assert.Equal(t, "wall_percent", leaves[0].Suggestion)
 }
 
-// TestProjectUnknownLeafDisableScenario is the headline impact scenario from
-// the bug report: a user hand-edits the personal config to SILENCE a root the
-// legacy entry enabled, but typos `enabled` as `enabld`. Before the fix the
-// typo'd `enabld = false` was silently dropped, so the personal layer
-// contributed nothing and ResolveRootAgent kept the legacy enabled root
-// running forever with zero feedback. After the fix the load still succeeds
-// (warn now, reject later) but warns loudly, and the resolution still shows
-// the legacy root enabled — the warning is the feedback the user was missing.
-func TestProjectUnknownLeafDisableScenario(t *testing.T) {
-	_, _, project := registeredTestProject(t)
-	writePersonalConfig(t, project.ID, "[root_agent]\nenabld = false\n")
-	resetUnknownTableLeafWarnings()
-	warnings := captureLog(t, &aflog.WarningLog)
-
-	cfg, err := LoadProjectConfig(project.ID)
-	require.NoError(t, err)
-	personal := cfg.RootAgentLayer()
-	require.NotNil(t, personal)
-	assert.False(t, personal.EnabledSet, "the typo'd enabld does not set enabled")
-
-	resolved := ResolveRootAgent(RootAgentInputs{
-		Legacy:   &RootAgentConfig{Program: "claude"}, // a present legacy entry enables
-		Personal: personal,
-	})
-	assert.True(t, resolved.Enabled, "the typo'd disable is dropped, so the legacy root stays enabled")
-	assert.Equal(t, RootAgentSourceLegacy, resolved.EnabledSource)
-
-	assert.Contains(t, warnings.String(), `unknown key "enabld"`, "the silent drop now has a diagnostic")
-	assert.Contains(t, warnings.String(), `did you mean "enabled"?`)
-}
-
-// TestProjectUnknownLeafDoesNotFailTheLoad pins the warn-now-reject-later
-// contract: an unknown leaf never turns into a load error, so the rollback
-// tolerance posture (a stored future-policy member is kept loadable and
-// preserved in the file) and the unknown-member preservation tests are
-// unaffected. The typo'd value is ignored, not stored.
+// TestProjectUnknownLeafDoesNotFailTheLoad keeps the warn-only contract: a
+// personal file whose [account_handoff] table holds unknown leaves alongside
+// correct ones still loads, with every unknown leaf reported in sorted order.
 func TestProjectUnknownLeafDoesNotFailTheLoad(t *testing.T) {
 	_, _, project := registeredTestProject(t)
-	writePersonalConfig(t, project.ID, "[root_agent]\nenabled = true\nfuture_policy = 'keep'\nenabld = true\n")
+	writePersonalConfig(t, project.ID, "[account_handoff]\nmode = 'shadow'\nfuture_policy = 'keep'\nmodde = 'live'\n")
 	resetUnknownTableLeafWarnings()
 	warnings := captureLog(t, &aflog.WarningLog)
 
 	cfg, err := LoadProjectConfig(project.ID)
 	require.NoError(t, err, "warn-only: the load must succeed so rollback tolerance holds")
 	require.NotNil(t, cfg)
-	layer := cfg.RootAgentLayer()
-	require.NotNil(t, layer)
-	assert.True(t, layer.EnabledSet, "the correctly-spelled enabled still applies")
-	assert.True(t, layer.Value.Enabled)
+	assert.Equal(t, "shadow", cfg.AccountHandoff.Mode, "the correctly-spelled mode still applies")
 	// Both unknown leaves are reported and warned, in sorted order.
-	assert.Contains(t, warnings.String(), `unknown key "enabld"`)
+	assert.Contains(t, warnings.String(), `unknown key "modde"`)
 	assert.Contains(t, warnings.String(), `unknown key "future_policy"`)
 	leaves := cfg.UnknownLeaves()
 	require.Len(t, leaves, 2)
-	assert.Equal(t, []string{"root_agent.enabld", "root_agent.future_policy"},
+	assert.Equal(t, []string{"account_handoff.future_policy", "account_handoff.modde"},
 		[]string{leaves[0].Table + "." + leaves[0].Key, leaves[1].Table + "." + leaves[1].Key})
 }
 
 // TestProjectUnknownLeafDottedInlineTableShape verifies metadataForSource
-// decodes a TOML inline-table [root_agent] (root_agent = {...}) as
+// decodes a TOML inline-table [account_handoff] (account_handoff = {...}) as
 // map[string]any so the leaf check's type assertion holds for that spelling
 // too — the same property TestAuditNestedTypoShapeTOML pins for [docker]. A
-// dotted root_agent = { enabld = true } must warn just like the [root_agent]
-// header form.
+// dotted account_handoff = { modde = 'x' } must warn just like the
+// [account_handoff] header form.
 func TestProjectUnknownLeafDottedInlineTableShape(t *testing.T) {
 	t.Run("inline table warns", func(t *testing.T) {
 		_, _, project := registeredTestProject(t)
-		writePersonalConfig(t, project.ID, "root_agent = { enabld = true }\n")
+		writePersonalConfig(t, project.ID, "account_handoff = { modde = 'shadow' }\n")
 		resetUnknownTableLeafWarnings()
 		warnings := captureLog(t, &aflog.WarningLog)
 		cfg, err := LoadProjectConfig(project.ID)
 		require.NoError(t, err)
 		require.NotNil(t, cfg)
-		assert.False(t, cfg.RootAgentLayer().EnabledSet)
-		assert.Contains(t, warnings.String(), `unknown key "enabld"`,
+		assert.Contains(t, warnings.String(), `unknown key "modde"`,
 			"the inline-table form must be walked the same as the [header] form")
 	})
 
 	t.Run("shape is map[string]any", func(t *testing.T) {
-		body := "root_agent = { enabld = true }\n"
+		body := "account_handoff = { modde = 'shadow' }\n"
 		metadata, err := metadataForSource([]byte(body), "config.toml", FormatTOML)
 		require.NoError(t, err)
-		sub, ok := metadata.shape["root_agent"].(map[string]any)
-		require.True(t, ok, `shape["root_agent"] must be map[string]any for an inline table`)
-		assert.Contains(t, sub, "enabld", "the typo'd leaf must be present in the shape")
+		sub, ok := metadata.shape["account_handoff"].(map[string]any)
+		require.True(t, ok, `shape["account_handoff"] must be map[string]any for an inline table`)
+		assert.Contains(t, sub, "modde", "the typo'd leaf must be present in the shape")
 	})
 }
 
@@ -333,13 +280,12 @@ func TestProjectUnknownLeafDottedInlineTableShape(t *testing.T) {
 // personal table leaf allowlist, mirroring
 // TestInRepoAllowedTableLeavesMatchStructs: projectPersonalAllowedTableLeaves
 // must be exactly the leaf keys derived from the struct tags of each personal
-// table type (RootAgent, AccountHandoffConfig). A future field added without
+// table type (AccountHandoffConfig). A future field added without
 // acknowledging the new leaf here fails this test demanding an explicit
 // update; a hand-maintained literal that drops a field (the #1817 class)
 // fails because the literal is missing the struct's field.
 func TestProjectPersonalAllowedTableLeavesMatchStruct(t *testing.T) {
 	want := map[string]map[string]bool{
-		"root_agent": {"enabled": true, "program": true},
 		"account_handoff": {
 			"mode": true, "include_pinned": true, "target_order": true,
 			"confirm_wall": true, "wall_percent": true,
@@ -361,28 +307,28 @@ func TestProjectPersonalAllowedTableLeavesMatchStruct(t *testing.T) {
 // source contract the in-repo loader and the daemon's repeated loads rely on.
 func TestProjectUnknownLeafWarningsMemoIsPerSource(t *testing.T) {
 	_, _, project := registeredTestProject(t)
-	writePersonalConfig(t, project.ID, "[root_agent]\nenabld = true\nprograam = 'claude'\n")
+	writePersonalConfig(t, project.ID, "[account_handoff]\nmodde = 'shadow'\nwalll_percent = 90\n")
 	resetUnknownTableLeafWarnings()
 	warnings := captureLog(t, &aflog.WarningLog)
 
 	// First load: both leaves warn.
 	_, err := LoadProjectConfig(project.ID)
 	require.NoError(t, err)
-	assert.Equal(t, 1, strings.Count(warnings.String(), `unknown key "enabld"`))
-	assert.Equal(t, 1, strings.Count(warnings.String(), `unknown key "prograam"`))
+	assert.Equal(t, 1, strings.Count(warnings.String(), `unknown key "modde"`))
+	assert.Equal(t, 1, strings.Count(warnings.String(), `unknown key "walll_percent"`))
 
 	// Second load of the same file: neither warns again.
 	_, err = LoadProjectConfig(project.ID)
 	require.NoError(t, err)
-	assert.Equal(t, 1, strings.Count(warnings.String(), `unknown key "enabld"`),
+	assert.Equal(t, 1, strings.Count(warnings.String(), `unknown key "modde"`),
 		"the same (file,table,leaf) warns exactly once per process")
-	assert.Equal(t, 1, strings.Count(warnings.String(), `unknown key "prograam"`))
+	assert.Equal(t, 1, strings.Count(warnings.String(), `unknown key "walll_percent"`))
 
 	// A different file with the same leaf warns independently.
 	_, _, other := registeredTestProject(t)
-	writePersonalConfig(t, other.ID, "[root_agent]\nenabld = true\n")
+	writePersonalConfig(t, other.ID, "[account_handoff]\nmodde = 'live'\n")
 	_, err = LoadProjectConfig(other.ID)
 	require.NoError(t, err)
-	assert.Equal(t, 2, strings.Count(warnings.String(), `unknown key "enabld"`),
+	assert.Equal(t, 2, strings.Count(warnings.String(), `unknown key "modde"`),
 		"a distinct file with the same leaf warns a second time")
 }

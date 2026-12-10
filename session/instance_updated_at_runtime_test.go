@@ -22,10 +22,6 @@ func TestUpdatedAtRuntimeMutations(t *testing.T) {
 			_, err := i.AttachShellTab("shell", "af_updated_at__shell", "shell")
 			require.NoError(t, err)
 		},
-		"carried roster": func(t *testing.T, i *Instance) {
-			i.carriedTabs = []TabData{{Kind: TabKindAgent}, {Kind: TabKindWeb, Name: "web", URL: "https://example.com"}}
-			i.restoreCarriedTabs()
-		},
 		"reconciled roster": func(t *testing.T, i *Instance) {
 			require.True(t, i.appendReconciledTab("web", "web", &Tab{ID: "web", Name: "web", Kind: TabKindWeb}))
 		},

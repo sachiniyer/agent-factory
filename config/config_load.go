@@ -699,7 +699,6 @@ func convertJSONToTOML(configPath, tomlPath, prettyConfigPath, prettyTomlPath st
 					prettyTomlPath, prettyHomePath(bakPath), prettyTomlPath)
 			}
 		}
-		warnConvertedLegacyRootAgents(cfg.RootAgents, prettyConfigPath, prettyTomlPath)
 		result, err = parseLoadedConfigTOML(tomlBytes, prettyTomlPath, tomlPath)
 		if err != nil {
 			return fmt.Errorf("failed to reload converted config %s: %w", prettyTomlPath, err)

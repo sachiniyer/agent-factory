@@ -162,7 +162,7 @@ func MergePreservingSessionRows(old, projects []Project, registryDegraded bool) 
 			// that session source. Falling back to the missing path would
 			// point the sidebar and picker at a directory that is not there
 			// (#4888 review). A fresh Root that a higher-priority source (the
-			// active workspace, root_agents) still supplies is left alone.
+			// active workspace) still supplies is left alone.
 			if fresh.MissingPath && row.Root != "" &&
 				filepath.Clean(row.Root) != filepath.Clean(row.RegistryRoot) &&
 				filepath.Clean(fresh.Root) == filepath.Clean(fresh.RegistryRoot) {
@@ -213,7 +213,7 @@ func MergePreservingSessionRows(old, projects []Project, registryDegraded bool) 
 		}
 	}
 	// Registry-side rows with no counterpart in the old list — a registration
-	// newer than the picker, or the root_agents/active rows the snapshot used
+	// newer than the picker, or the active rows the snapshot used
 	// to supply — still land; an existing row claiming the same identity or
 	// root already wins. One exception: a registration whose repo a preserved
 	// session row already claims still appends, so the coalesce can graft its

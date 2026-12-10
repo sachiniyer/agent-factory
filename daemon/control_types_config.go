@@ -106,8 +106,7 @@ type GetConfigResponse struct {
 // `af config get <key> --explain` prints rather than a second precedence
 // implementation.
 type ExplainConfigRequest struct {
-	// Key is the manifest key to explain — a top-level key or a dotted leaf
-	// (root_agent resolves through its specialized four-layer trace).
+	// Key is the manifest key to explain — a top-level key or a dotted leaf.
 	Key string `json:"key"`
 	// RepoPath optionally explains Key in a project on the daemon's host, the
 	// same path GetConfigRequest.RepoPath takes (#7009), so an editor showing
@@ -158,8 +157,8 @@ type SetConfigValueResponse struct {
 	// Applied and Pending report the ApplyConfig outcome (#2480): the daemon
 	// applies the write to itself in place, so a save surface can say what took
 	// effect rather than telling the user to restart. Applied keys are live now;
-	// Pending keys (root_agents/root_agent until #2216, branch_prefix) take effect
-	// on the next daemon start.
+	// Pending keys (branch_prefix and the other EffectNextDaemonStart keys) take
+	// effect on the next daemon start.
 	Applied []string `json:"applied"`
 	Pending []string `json:"pending"`
 	// Warnings carries apply-time notices: tokenless-network exposure, listener

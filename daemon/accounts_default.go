@@ -43,22 +43,6 @@ func applyDefaultAccount(cfg *config.Config, req *CreateSessionRequest) error {
 		// every case, by the launch boundary itself.
 		return nil
 	}
-	if req.allowReserved {
-		// The daemon's own root-agent ensure loop, and deliberately out of scope.
-		//
-		// A root agent is an always-ensured singleton whose command comes from
-		// `[root_agent]` config rather than from an agent enum — a full command
-		// string, with `--dangerously-skip-permissions` ensured. Nothing has
-		// established that the account boundary can PROVE that shape of launch, and
-		// the boundary fails closed: pulling roots into account scoping as a side
-		// effect of a per-project preference could leave a project's guaranteed
-		// session refusing to start on every ensure tick, for a key the user set
-		// about their ordinary creates. #3386 is about sessions a person makes.
-		//
-		// Scoping a root deliberately belongs in `[root_agent]`, beside the program
-		// it already names, where it would be a choice rather than a consequence.
-		return nil
-	}
 	// The LABEL's agent, which is what an account name is validated against
 	// everywhere else (api/sessions.go, app/account_picker.go). A program_overrides
 	// entry that points the label at another agent is refused by

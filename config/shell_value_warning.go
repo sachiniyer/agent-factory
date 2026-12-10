@@ -44,8 +44,6 @@ var warnedShellValueKeys = []string{
 	"on_archive_command",
 	"post_worktree_commands",
 	"program_overrides",
-	"root_agent.program",
-	"root_agents",
 	"sandbox.ssh",
 	"setup_commands",
 }
@@ -119,15 +117,6 @@ func (s *shellValueSet) addList(key string, values []string) {
 	}
 }
 
-// addRootAgents records the legacy path-keyed root_agents map, whose per-repo
-// program is a full command string that the root session runs — through the same
-// pane shell as any other program.
-func (s *shellValueSet) addRootAgents(values map[string]RootAgentConfig) {
-	for path, entry := range values {
-		s.add(fmt.Sprintf("root_agents[%q].program", path), entry.Program)
-	}
-}
-
 // warnExecSeparator logs one line for each collected value whose exec builtin is
 // followed by `--`. Keys are visited in sorted order so a file with several
 // affected values logs the same way on every load.
@@ -180,8 +169,6 @@ func warnGlobalShellValues(config *Config, prettyConfigPath string) {
 	values.add("on_archive_command", config.OnArchiveCommand)
 	values.add("move_cmd", config.MoveCmd)
 	values.add("sandbox.ssh", config.SandboxSSH)
-	values.add("root_agent.program", config.RootAgent.Program)
-	values.addRootAgents(config.RootAgents)
 	values.warnExecSeparator(prettyConfigPath)
 }
 

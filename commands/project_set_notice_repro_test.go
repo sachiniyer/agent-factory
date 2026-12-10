@@ -29,12 +29,10 @@ import (
 //     fix that silently drops the notice AND a fix that uses session-scoped
 //     wording for the per-archive key.
 //
-// The keep_restart subtable pins the opposite partition — root_agent.program is
-// EffectNextDaemonStart, so it MUST still print the restart notice — so a fix
-// that over-corrects by dropping the notice for a restart-needed key fails.
-// branch_prefix is EffectNextDaemonStart too, but its project-scoped write is
-// stored and never applied (#4539), so it gets a stderr warning and no restart
-// notice — the final subtest pins that exception.
+// The opposite partition no longer has a personal key that needs it: every
+// remaining personal-settable key is EffectAppliedLive except branch_prefix,
+// which is EffectNextDaemonStart but stored and never applied (#4539) — it
+// gets a stderr warning and no restart notice, pinned by the last subtest.
 func TestProjectSetAppliedLiveKeyNoticeIsNotRestart(t *testing.T) {
 	appliedLive := []struct {
 		name       string
@@ -63,24 +61,6 @@ func TestProjectSetAppliedLiveKeyNoticeIsNotRestart(t *testing.T) {
 			})
 		})
 	}
-
-	t.Run("keep_restart", func(t *testing.T) {
-		restartNeeded := []struct {
-			name, key, value string
-		}{
-			{"root_agent.program", "root_agent.program", "claude"},
-		}
-		for _, c := range restartNeeded {
-			t.Run(c.name, func(t *testing.T) {
-				projectSetNoticeRun(t, c.key, c.value, func(t *testing.T, got string) {
-					require.Contains(t, got, "restart them to apply",
-						"`af config set --project %s` (%s is EffectNextDaemonStart) must "+
-							"still print the restart notice. Got: %q",
-						c.key, c.key, got)
-				})
-			})
-		}
-	})
 
 	// branch_prefix is EffectNextDaemonStart but prints NO restart notice:
 	// the write is stored and never applied (#4539), so "restart them to

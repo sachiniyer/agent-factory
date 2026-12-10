@@ -16,8 +16,7 @@ import (
 // shared failure accounting every path ends in.
 
 // restoreLostSession attempts recovery of one session when it is eligible:
-// Lost, Recover-capable, not tombstoned, not the reserved root
-// (EnsureRootAgents owns that), and no kill in flight. Recover runs under the
+// Lost, Recover-capable, not tombstoned, and no kill in flight. Recover runs under the
 // per-session operation lock KillSession takes, so a kill arriving mid-attempt
 // waits for the attempt and then tears down — the two operations never
 // interleave. This side only TryLocks: the poll goroutine must never stall

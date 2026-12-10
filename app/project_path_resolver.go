@@ -107,7 +107,7 @@ type projectPathResolution struct {
 	// ownership, an unreadable .git — leaves this false (#3530 review ids
 	// 3918120760, 3919195017). resolvedAt alone cannot tell those apart, and a
 	// caller that treats any failure as "nothing is there" hands a live
-	// repository's root_agents key to a stale registry row.
+	// repository's identity to a stale registry row.
 	answeredNotARepo bool
 }
 
@@ -390,7 +390,7 @@ type registeredProjectProbeResult struct {
 // happily answers with the ENCLOSING or REPLACEMENT repository — and the
 // switcher would then add or merge a Projects row for it. Switching there opens
 // a repository the user never registered, and deleting the row aims
-// delete-project at that repository's sessions and root-agent state.
+// delete-project at that repository's sessions.
 //
 // config.ResolveRegisteredProjectRepoID is the same exact-workspace plus
 // checkout-marker check delete-project already applies, so the picker and the

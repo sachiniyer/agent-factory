@@ -178,7 +178,7 @@ func (m *Manager) resumeLimitedSession(
 			return
 		}
 	}
-	if inst.UserKilled() || session.IsReservedTitle(inst.Title) {
+	if inst.UserKilled() {
 		return
 	}
 	// Two keys, deliberately, exactly as restoreLostSession carries them. `key`
@@ -303,7 +303,7 @@ func (m *Manager) resumeLimitedSession(
 	current := m.instances[key]
 	_, killing := m.killsInFlight[key]
 	m.mu.Unlock()
-	if killing || current != inst || inst.UserKilled() || session.IsReservedTitle(inst.Title) || !accountSwapScheduledResumeEligible(inst) {
+	if killing || current != inst || inst.UserKilled() || !accountSwapScheduledResumeEligible(inst) {
 		return
 	}
 	if inst.LimitWallPromptSent() {

@@ -166,7 +166,7 @@ func TestBriefingSetsStructuredKeysThroughConfigSet(t *testing.T) {
 	out := BuildBriefing(ModeOnboard, briefingConfig(), "/tmp/af/config.toml")
 
 	for _, key := range []string{
-		"keys", "root_agents", "root_agent", "program_overrides",
+		"keys", "program_overrides",
 		"limit_patterns", "session_env_passthrough",
 	} {
 		if !strings.Contains(out, "`"+key+"`") {

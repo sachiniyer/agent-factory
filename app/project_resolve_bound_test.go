@@ -157,7 +157,6 @@ func TestBuildProjectListFromCounted_BoundsAWedgedRegisteredRoot(t *testing.T) {
 	t.Cleanup(SetAllReposSnapshotFetcherForTest(func(context.Context) ([]session.InstanceData, error) {
 		return nil, nil
 	}))
-	h.appConfig.RootAgents = map[string]config.RootAgentConfig{}
 
 	// A real registered project, the way the daemon writes one.
 	registeredRoot := initTestGitRepo(t)

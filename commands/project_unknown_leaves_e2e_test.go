@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -62,164 +63,147 @@ func wireCLIWarnings(t *testing.T, jsonMode bool) *bytes.Buffer {
 	return nil
 }
 
-// TestCLIConfigGetRootAgentTypoWarnsOnStderr is the primary end-to-end: a
-// registered project's personal config carries `enabld = true`, and the real
-// `af config get root_agent --repo <path>` warns on stderr (the surface a person
-// running af sees), still exits 0, and renders the (inert) value.
-func TestCLIConfigGetRootAgentTypoWarnsOnStderr(t *testing.T) {
-	_, repoRoot := setupRootAgentProject(t, "schema_version = 1\n", false,
-		"[root_agent]\nenabld = true\n")
+// setupPersonalConfigProject git-inits and registers a repo under a fresh AF
+// home, writes the global config.toml (baseGlobalTOML, plus a [root_agents]
+// entry keyed by the real repo path when addLegacyEntry is set — inert since
+// #8247 but still valid TOML a stale config carries), and — when personalTOML
+// != "" — the project's personal config. It returns the home and repo root.
+func setupPersonalConfigProject(t *testing.T, baseGlobalTOML string, addLegacyEntry bool, personalTOML string) (home, repoRoot string) {
+	t.Helper()
+	home = t.TempDir()
+	t.Setenv("AGENT_FACTORY_HOME", home)
+	t.Setenv("SHELL", "/bin/sh")
+
+	repoRoot = t.TempDir()
+	for _, args := range [][]string{
+		{"-C", repoRoot, "init", "-q"},
+		{"-C", repoRoot, "config", "user.email", "test@example.com"},
+		{"-C", repoRoot, "config", "user.name", "Test User"},
+		{"-C", repoRoot, "commit", "--allow-empty", "-m", "init"},
+	} {
+		require.NoError(t, exec.Command("git", args...).Run())
+	}
+
+	globalTOML := baseGlobalTOML
+	if addLegacyEntry {
+		// The inert root_agents map is keyed by repo path; the real repo root is
+		// known only now, so it is appended after the repo exists.
+		globalTOML += "\n[root_agents]\n\"" + repoRoot + "\" = {}\n"
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(home, config.TomlConfigFileName), []byte(globalTOML), 0644))
+
+	project, err := config.RegisterProject(repoRoot)
+	require.NoError(t, err)
+	if personalTOML != "" {
+		path, err := config.ProjectConfigTomlPath(project.ID)
+		require.NoError(t, err)
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, os.WriteFile(path, []byte(personalTOML), 0644))
+	}
+	return home, repoRoot
+}
+
+// TestCLIPersonalConfigTypoWarnsOnStderr is the primary end-to-end: a
+// registered project's personal config carries `walll_percent = 90`, and the
+// real `af config get` CLI command path warns on stderr (the surface a person
+// running af sees), still exits 0, and renders the resolved value.
+func TestCLIPersonalConfigTypoWarnsOnStderr(t *testing.T) {
+	_, repoRoot := setupPersonalConfigProject(t, "schema_version = 1\n", false,
+		"[account_handoff]\nwalll_percent = 90\n")
 
 	setConfigGetReadFlags(t, repoRoot, false, false)
 	stderr := wireCLIWarnings(t, false)
 	suppressWarningLog(t)
 
-	out, err := runConfigGetForTest(t, "root_agent")
+	out, err := runConfigGetForTest(t, "default_program")
 	require.NoError(t, err, "an unknown leaf must warn, not fail the load")
-	assert.Equal(t, "{\"enabled\":false}\n", out, "the typo'd enabled is dropped, so the root resolves disabled")
+	assert.NotContains(t, out, "error", "the typo'd leaf is ignored, not fatal")
 
 	require.NotNil(t, stderr)
 	assert.Contains(t, stderr.String(), `warning: personal project config`,
 		"the interactive CLI must surface the warning on stderr")
-	assert.Contains(t, stderr.String(), `unknown key "enabld" under "root_agent" is ignored`)
-	assert.Contains(t, stderr.String(), `did you mean "enabled"?`)
+	assert.Contains(t, stderr.String(), `unknown key "walll_percent" under "account_handoff" is ignored`)
+	assert.Contains(t, stderr.String(), `did you mean "wall_percent"?`)
 	assert.Contains(t, stderr.String(), "the config still loads")
-	assert.Contains(t, stderr.String(), "allowed root_agent keys: enabled, program")
+	assert.Contains(t, stderr.String(), "allowed account_handoff keys:")
 	assert.NotContains(t, stderr.String(), "in-repo config",
 		"the personal warning must not reuse the in-repo wording")
 }
 
-// TestCLIConfigGetRootAgentTypoJSONIsLogOnly pins the --json contract: stderr
+// TestCLIPersonalConfigTypoJSONIsLogOnly pins the --json contract: stderr
 // carries only the {data,error} envelope, so the unknown-leaf warning stays
 // log-only and does NOT leak onto stderr.
-func TestCLIConfigGetRootAgentTypoJSONIsLogOnly(t *testing.T) {
-	_, repoRoot := setupRootAgentProject(t, "schema_version = 1\n", false,
-		"[root_agent]\nenabld = true\n")
+func TestCLIPersonalConfigTypoJSONIsLogOnly(t *testing.T) {
+	_, repoRoot := setupPersonalConfigProject(t, "schema_version = 1\n", false,
+		"[account_handoff]\nwalll_percent = 90\n")
 
 	setConfigGetReadFlags(t, repoRoot, false, true)
 	stderr := wireCLIWarnings(t, true)
 	suppressWarningLog(t)
 
-	out, err := runConfigGetForTest(t, "root_agent")
+	out, err := runConfigGetForTest(t, "default_program")
 	require.NoError(t, err, "the load still succeeds under --json")
 	// stderr is reserved for the JSON envelope; the warning must not leak there.
 	if stderr != nil {
-		assert.NotContains(t, stderr.String(), `unknown key "enabld"`,
+		assert.NotContains(t, stderr.String(), `unknown key "walll_percent"`,
 			"--json must keep the unknown-leaf warning off stderr")
 	}
-	// stdout carries the JSON envelope with the resolved value.
+	// stdout carries the JSON envelope.
 	var envelope struct {
-		Data struct {
-			Key   string `json:"key"`
-			Value struct {
-				Enabled bool `json:"enabled"`
-			} `json:"value"`
-		} `json:"data"`
+		Data  any `json:"data"`
 		Error any `json:"error"`
 	}
 	require.NoError(t, json.Unmarshal([]byte(out), &envelope))
-	assert.Equal(t, "root_agent", envelope.Data.Key)
-	assert.False(t, envelope.Data.Value.Enabled, "the typo'd enabled is dropped; the root resolves disabled")
+	assert.NotNil(t, envelope.Data, "the resolved value renders")
 	assert.Nil(t, envelope.Error, "a warn-only leaf must not surface as a JSON error")
 }
 
-// TestCLIConfigGetRootAgentDisableScenarioIsWarned is the headline impact
-// scenario from the bug report: a user hand-edits the personal config to
-// SILENCE a root the legacy root_agents entry enabled, but typos `enabled` as
-// `enabld`. The typo'd disable is dropped, so the root resolves ENABLED (the
-// "root won't stay down" symptom); --explain makes the legacy layer legible,
-// and the warning is the new feedback the user was missing.
-func TestCLIConfigGetRootAgentDisableScenarioIsWarned(t *testing.T) {
-	_, repoRoot := setupRootAgentProject(t, "schema_version = 1\n", true,
-		"[root_agent]\nenabld = false\n")
+// TestCLIPersonalConfigCleanFileIsSilent confirms the fix does not warn on a
+// clean personal table: a correctly-spelled leaf loads with no warning.
+func TestCLIPersonalConfigCleanFileIsSilent(t *testing.T) {
+	_, repoRoot := setupPersonalConfigProject(t, "schema_version = 1\n", false,
+		"[account_handoff]\nconfirm_wall = false\n")
 
-	setConfigGetReadFlags(t, repoRoot, true, false)
+	setConfigGetReadFlags(t, repoRoot, false, false)
 	stderr := wireCLIWarnings(t, false)
 	suppressWarningLog(t)
 
-	out, err := runConfigGetForTest(t, "root_agent")
+	_, err := runConfigGetForTest(t, "default_program")
 	require.NoError(t, err)
-	// The effective value is enabled: the typo'd enabld=false is dropped, so
-	// the legacy entry's enabled=true wins.
-	assert.Contains(t, out, `root_agent = {"enabled":true}`, "the typo'd disable is dropped; the legacy root stays enabled")
-	assert.Contains(t, out, "legacy root_agents", "the trace must show the legacy layer")
-	assert.Contains(t, out, "personal project", "the trace must show the personal layer that was meant to disable")
-	// The disable attempt is the feedback the user was missing.
-	require.NotNil(t, stderr)
-	assert.Contains(t, stderr.String(), `unknown key "enabld"`)
-	assert.Contains(t, stderr.String(), `did you mean "enabled"?`)
-}
-
-// TestCLIConfigGetRootAgentCleanFileIsSilent confirms the fix does not warn on
-// a clean personal [root_agent]: a correctly-spelled `enabled = false` loads
-// with no warning, the root resolves disabled, and --explain attributes the
-// enabled decision to the personal layer.
-func TestCLIConfigGetRootAgentCleanFileIsSilent(t *testing.T) {
-	_, repoRoot := setupRootAgentProject(t, "schema_version = 1\n", true,
-		"[root_agent]\nenabled = false\n")
-
-	setConfigGetReadFlags(t, repoRoot, true, false)
-	stderr := wireCLIWarnings(t, false)
-	suppressWarningLog(t)
-
-	out, err := runConfigGetForTest(t, "root_agent")
-	require.NoError(t, err)
-	assert.Contains(t, out, `root_agent = {"enabled":false}`, "the correctly-spelled disable wins")
-	assert.Contains(t, out, "enabled: personal project", "the personal layer wins the enabled decision")
 	require.NotNil(t, stderr)
 	assert.Empty(t, stderr.String(), "a clean file must not warn on stderr")
 }
 
-// TestCLIConfigGetRootAgentTypoWarnsOnceAcrossRepeatedLoads pins the
+// TestCLIPersonalConfigTypoWarnsOnceAcrossRepeatedLoads pins the
 // once-per-source memo against the daemon's repeated config reads: a second
-// config-get against the same typo'd file does not re-emit the stderr warning,
-// while the value still resolves the same way.
-func TestCLIConfigGetRootAgentTypoWarnsOnceAcrossRepeatedLoads(t *testing.T) {
-	_, repoRoot := setupRootAgentProject(t, "schema_version = 1\n", false,
-		"[root_agent]\nenabld = true\n")
+// config-get against the same typo'd file does not re-emit the stderr warning.
+func TestCLIPersonalConfigTypoWarnsOnceAcrossRepeatedLoads(t *testing.T) {
+	_, repoRoot := setupPersonalConfigProject(t, "schema_version = 1\n", false,
+		"[account_handoff]\nwalll_percent = 90\n")
 
 	setConfigGetReadFlags(t, repoRoot, false, false)
 	stderr := wireCLIWarnings(t, false)
 	suppressWarningLog(t)
 
 	// First load: warns.
-	_, err := runConfigGetForTest(t, "root_agent")
+	_, err := runConfigGetForTest(t, "default_program")
 	require.NoError(t, err)
 	require.NotNil(t, stderr)
-	require.Equal(t, 1, strings.Count(stderr.String(), `unknown key "enabld"`))
+	require.Equal(t, 1, strings.Count(stderr.String(), `unknown key "walll_percent"`))
 
 	// Second load of the same file: the memo holds — no second warning.
-	_, err = runConfigGetForTest(t, "root_agent")
+	_, err = runConfigGetForTest(t, "default_program")
 	require.NoError(t, err)
-	assert.Equal(t, 1, strings.Count(stderr.String(), `unknown key "enabld"`),
+	assert.Equal(t, 1, strings.Count(stderr.String(), `unknown key "walll_percent"`),
 		"the same (file,table,leaf) warns exactly once per process across repeated CLI loads")
-}
-
-// TestCLIConfigGetRootAgentProgramTypoWarns pins the other typo class from the
-// bug report: a typo'd program leaf (`prograam`) is silently dropped today,
-// leaving the root running the default/wrong profile. After the fix the
-// warning names the typo and suggests `program`.
-func TestCLIConfigGetRootAgentProgramTypoWarns(t *testing.T) {
-	_, repoRoot := setupRootAgentProject(t, "schema_version = 1\n[root_agent]\nenabled = true\n", false,
-		"[root_agent]\nprograam = 'claude'\n")
-
-	setConfigGetReadFlags(t, repoRoot, false, false)
-	stderr := wireCLIWarnings(t, false)
-	suppressWarningLog(t)
-
-	_, err := runConfigGetForTest(t, "root_agent")
-	require.NoError(t, err)
-	require.NotNil(t, stderr)
-	assert.Contains(t, stderr.String(), `unknown key "prograam" under "root_agent" is ignored`)
-	assert.Contains(t, stderr.String(), `did you mean "program"?`)
 }
 
 // TestCLIPersonalConfigPathIsNamedInWarning confirms the warning names the
 // actual personal config file path so the user can find and fix the typo
 // without consulting docs.
 func TestCLIPersonalConfigPathIsNamedInWarning(t *testing.T) {
-	_, repoRoot := setupRootAgentProject(t, "schema_version = 1\n", false,
-		"[root_agent]\nenabld = true\n")
+	_, repoRoot := setupPersonalConfigProject(t, "schema_version = 1\n", false,
+		"[account_handoff]\nwalll_percent = 90\n")
 	// Resolve the personal config path the same way the loader does.
 	project, err := config.ResolveProjectSelector(repoRoot)
 	require.NoError(t, err)
@@ -230,7 +214,7 @@ func TestCLIPersonalConfigPathIsNamedInWarning(t *testing.T) {
 	stderr := wireCLIWarnings(t, false)
 	suppressWarningLog(t)
 
-	_, err = runConfigGetForTest(t, "root_agent")
+	_, err = runConfigGetForTest(t, "default_program")
 	require.NoError(t, err)
 	require.NotNil(t, stderr)
 	assert.Contains(t, stderr.String(), filepath.Base(personalPath),
@@ -238,5 +222,22 @@ func TestCLIPersonalConfigPathIsNamedInWarning(t *testing.T) {
 	// Sanity: the personal file does carry the typo.
 	data, readErr := os.ReadFile(personalPath)
 	require.NoError(t, readErr)
-	assert.Contains(t, string(data), "enabld")
+	assert.Contains(t, string(data), "walll_percent")
+}
+
+// TestCLIConfigGetRefusesTheRemovedRootAgentKeys pins #8247's refusal: both
+// root-agent config keys were removed with the feature, so reads name the
+// removal and the `af config migrate` remedy rather than resolving a value.
+func TestCLIConfigGetRefusesTheRemovedRootAgentKeys(t *testing.T) {
+	_, repoRoot := setupPersonalConfigProject(t, "schema_version = 1\n", true,
+		"[root_agent]\nenabled = true\n")
+
+	for _, key := range []string{"root_agent", "root_agents", "root_agent.enabled"} {
+		setConfigGetReadFlags(t, repoRoot, false, false)
+		suppressWarningLog(t)
+		_, err := runConfigGetForTest(t, key)
+		require.Error(t, err, "config get %s must refuse the removed key", key)
+		assert.Contains(t, err.Error(), "the root agent was removed (#8247)")
+		assert.Contains(t, err.Error(), "af config migrate")
+	}
 }

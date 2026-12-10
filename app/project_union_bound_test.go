@@ -208,36 +208,27 @@ func newUnionHome(t *testing.T) *home {
 	t.Cleanup(SetAllReposSnapshotFetcherForTest(func(context.Context) ([]session.InstanceData, error) {
 		return nil, nil
 	}))
-	h.appConfig.RootAgents = map[string]config.RootAgentConfig{}
 	h.repoRoot = initTestGitRepo(t)
 	h.repoID = config.RepoIDFromRoot(h.repoRoot)
 	return h
 }
 
 // TestBuildProjectListFromCounted_HoldsOneBoundForManyStalledRoots is the R1
-// regression for the poll: ten registered roots and two root_agents keys, all
-// on a mount that answers no stat and no resolve. a9694c16c3 statted the roots
-// one after another and then resolved them one after another — about twenty
-// bounds before the probes even began. In one phase it is one bound.
+// regression for the poll: twelve registered roots, all on a mount that answers
+// no stat and no resolve. a9694c16c3 statted the roots one after another and
+// then resolved them one after another — about twenty bounds before the probes
+// even began. In one phase it is one bound.
 func TestBuildProjectListFromCounted_HoldsOneBoundForManyStalledRoots(t *testing.T) {
 	h := newUnionHome(t)
-	registered := registerUnionRoots(t, 10)
+	registered := registerUnionRoots(t, 12)
 	stalled := projectRoots(registered)
-	// Two root_agents keys on the same mount that git answers are no
-	// repository: the union canonicalizes exactly those against the registry.
-	for _, name := range []string{"agents-a", "agents-b"} {
-		key := filepath.Join(t.TempDir(), name)
-		require.NoError(t, os.Mkdir(key, 0o755))
-		h.appConfig.RootAgents[key] = config.RootAgentConfig{}
-		stalled = append(stalled, key)
-	}
 
 	var loop sync.WaitGroup
 	t.Cleanup(loop.Wait) // after the mount below is released
 	mountForUnionTest(t, stalled, unionBound, -1)
 
 	var rows []overlay.Project
-	elapsed := onLoopWithin(t, &loop, 2*unionBound, "a poll over ten stalled roots", func() {
+	elapsed := onLoopWithin(t, &loop, 2*unionBound, "a poll over twelve stalled roots", func() {
 		rows, _, _ = h.buildProjectListFromCounted(nil)
 	})
 	t.Logf("the poll held Update for %s at a %s bound", elapsed, unionBound)
@@ -283,7 +274,6 @@ func TestProjectRebound_HoldsOneBoundForManyStalledRoots(t *testing.T) {
 	t.Cleanup(SetAllReposSnapshotFetcherForTest(func(context.Context) ([]session.InstanceData, error) {
 		return nil, nil
 	}))
-	h.appConfig.RootAgents = map[string]config.RootAgentConfig{}
 	before, err := config.ListProjects()
 	require.NoError(t, err)
 	require.Len(t, before, 1)
@@ -414,19 +404,13 @@ func TestProjectPoll_HoldsOneProbePerStalledPathAcrossPolls(t *testing.T) {
 }
 
 // TestSnapshotPoll_ReadsTheRegistryOffTheLoop: the 750 ms poll reads the
-// registry, and resolves every root and root_agents key, inside the fetch it
-// already runs off the loop. Applying the poll then looks up no path on the
-// stalled mount at all: the mount delays the poll, never Update.
+// registry and resolves every registered root inside the fetch it already runs
+// off the loop. Applying the poll then looks up no path on the stalled mount
+// at all: the mount delays the poll, never Update.
 func TestSnapshotPoll_ReadsTheRegistryOffTheLoop(t *testing.T) {
 	h := newUnionHome(t)
-	registered := registerUnionRoots(t, 10)
+	registered := registerUnionRoots(t, 12)
 	stalled := projectRoots(registered)
-	for _, name := range []string{"agents-a", "agents-b"} {
-		key := filepath.Join(t.TempDir(), name)
-		require.NoError(t, os.Mkdir(key, 0o755))
-		h.appConfig.RootAgents[key] = config.RootAgentConfig{}
-		stalled = append(stalled, key)
-	}
 
 	// Applying the poll also opens each path's Git probe — a verdict
 	// resolveProjectPaths deliberately never caches, so a probe that misses
@@ -478,7 +462,7 @@ func TestSnapshotPoll_ReadsTheRegistryOffTheLoop(t *testing.T) {
 func TestSnapshotPoll_DoesNotApplyARegistryViewOlderThanTheLoops(t *testing.T) {
 	h := newUnionHome(t)
 	first := registerUnionRoots(t, 1)
-	stale := readProjectRegistryView(h.rootAgentKeys(), nil, h.spellingCache(), true)
+	stale := readProjectRegistryView(nil, h.spellingCache(), true)
 	stale.gen = h.registryViewGen // the poll's read began here
 
 	added := registerUnionRoots(t, 1)
@@ -490,22 +474,22 @@ func TestSnapshotPoll_DoesNotApplyARegistryViewOlderThanTheLoops(t *testing.T) {
 	requireRegistryRowsKept(t, h.sidebarProjects, both, nil)
 	assert.NotSame(t, stale, h.registryView, "the older poll read is not installed over the loop's")
 
-	current := readProjectRegistryView(h.rootAgentKeys(), nil, h.spellingCache(), true)
+	current := readProjectRegistryView(nil, h.spellingCache(), true)
 	current.gen = h.registryViewGen
 	h.refreshSidebarProjectsFromPoll(nil, nil, nil, current, h.projectMutationSeq)
 	assert.Same(t, current, h.registryView, "a poll read that nothing superseded is the one installed")
 	requireRegistryRowsKept(t, h.sidebarProjects, both, nil)
 }
 
-// TestProjectUnion_DoesNotReprobeASlowRootAgentKeyOnTheLoop: a root_agents key
-// on a mount that answers, but slowly — inside the bound, past the probe
-// window. The loop resolves it the first time it sees it; after that its reads
-// take the cached spelling and never wait on that mount again.
-func TestProjectUnion_DoesNotReprobeASlowRootAgentKeyOnTheLoop(t *testing.T) {
+// TestProjectUnion_DoesNotReprobeASlowExtraPathOnTheLoop: an extra union path
+// (a rebind follow-path) on a mount that answers, but slowly — inside the
+// bound, past the probe window. The loop resolves it the first time it sees
+// it; after that its reads take the cached spelling and never wait on that
+// mount again.
+func TestProjectUnion_DoesNotReprobeASlowExtraPathOnTheLoop(t *testing.T) {
 	h := newUnionHome(t)
 	key := filepath.Join(t.TempDir(), "agents")
 	require.NoError(t, os.Mkdir(key, 0o755))
-	h.appConfig.RootAgents[key] = config.RootAgentConfig{}
 
 	// Every read also opens the key's Git probe — a non-repo directory whose
 	// "not a repository" verdict resolveProjectPaths deliberately never
@@ -529,23 +513,23 @@ func TestProjectUnion_DoesNotReprobeASlowRootAgentKeyOnTheLoop(t *testing.T) {
 	mount := mountForUnionTest(t, []string{key}, unionBound, unionBound*6/10)
 
 	onLoopWithin(t, &loop, 2*unionBound, "the loop's first read", func() {
-		h.buildProjectListFromCounted(nil)
+		h.buildProjectListFromCountedResolving(nil, []string{key})
 	})
 	learned := mount.lookups.Load()
 	require.Positive(t, learned, "premise: the first read resolved the key")
 	for read := 2; read <= 4; read++ {
 		elapsed := onLoopWithin(t, &loop, unionBound/2, "a later read on the loop", func() {
-			h.buildProjectListFromCounted(nil)
+			h.buildProjectListFromCountedResolving(nil, []string{key})
 		})
 		t.Logf("read %d held Update for %s", read, elapsed)
 	}
 	assert.Equal(t, learned, mount.lookups.Load(), "the slow key was looked up again on the loop")
 }
 
-// TestProjectUnion_PollRevalidatesACachedSpelling: the cache the loop reads
-// from follows a changed symlink within a poll, because the poll resolves every
-// path it covers again, off the loop.
-func TestProjectUnion_PollRevalidatesACachedSpelling(t *testing.T) {
+// TestProjectUnion_RevalidatingReadResolvesACachedSpellingAgain: the cache the
+// loop reads from follows a changed symlink, because a revalidating read — the
+// kind the off-loop poll makes — resolves every path it covers again.
+func TestProjectUnion_RevalidatingReadResolvesACachedSpellingAgain(t *testing.T) {
 	h := newUnionHome(t)
 	base := t.TempDir()
 	dirA, dirB := filepath.Join(base, "a"), filepath.Join(base, "b")
@@ -553,25 +537,24 @@ func TestProjectUnion_PollRevalidatesACachedSpelling(t *testing.T) {
 	require.NoError(t, os.Mkdir(dirB, 0o755))
 	key := filepath.Join(base, "agents")
 	require.NoError(t, os.Symlink(dirA, key))
-	h.appConfig.RootAgents[key] = config.RootAgentConfig{}
 	canonical := func(dir string) string {
 		resolved, err := filepath.EvalSymlinks(dir)
 		require.NoError(t, err)
 		return resolved
 	}
 
-	h.buildProjectListFromCounted(nil)
+	h.readRegistryViewOnLoop([]string{key})
 	require.Equal(t, canonical(dirA), h.registryView.spellings[key], "premise: the loop learned the key's spelling")
 
 	require.NoError(t, os.Remove(key))
 	require.NoError(t, os.Symlink(dirB, key))
-	h.buildProjectListFromCounted(nil)
+	h.readRegistryViewOnLoop([]string{key})
 	assert.Equal(t, canonical(dirA), h.registryView.spellings[key],
-		"between polls, the loop reads the spelling it learned rather than resolving again")
+		"between revalidating reads, the loop reads the spelling it learned rather than resolving again")
 
-	h.Update(h.fetchSnapshotCmd()())
-	assert.Equal(t, canonical(dirB), h.registryView.spellings[key], "the poll resolved the key again")
-	h.buildProjectListFromCounted(nil)
+	revalidated := readProjectRegistryView([]string{key}, h.spellingCache(), true)
+	assert.Equal(t, canonical(dirB), revalidated.spellings[key], "the revalidating read resolved the key again")
+	h.readRegistryViewOnLoop([]string{key})
 	assert.Equal(t, canonical(dirB), h.registryView.spellings[key], "and the loop's next read has the new spelling")
 }
 
@@ -581,7 +564,6 @@ func TestProjectUnion_PollRevalidatesACachedSpelling(t *testing.T) {
 // the follow must target it too — never a binding read before the refresh.
 func TestRebindFollow_FollowsTheBindingTheSidebarShows(t *testing.T) {
 	h, id := activeRebindHome(t)
-	h.appConfig.RootAgents = map[string]config.RootAgentConfig{}
 	stubRebindThrough(t, nil)
 	echo, newer := initTestGitRepo(t), initTestGitRepo(t)
 	reply := submitPickerRebind(t, h, echo)()

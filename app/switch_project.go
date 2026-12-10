@@ -18,8 +18,8 @@ import (
 )
 
 // showProjectPickerOverlay opens the project switcher (#1461): every repo af has
-// seen — the current project, repos with tracked sessions, and the root_agents
-// opt-ins — each with its session count, plus a "+ Add project…" affordance for
+// seen — the current project, repos with tracked sessions, and the registry —
+// each with its session count, plus a "+ Add project…" affordance for
 // registering a new repo on the fly. The picker navigates like the instances
 // rail (up/k, down/j over the full list); there is no search.
 func (m *home) showProjectPickerOverlay() (tea.Model, tea.Cmd) {
@@ -196,7 +196,7 @@ func (m *home) handleAddProject(path string) (tea.Model, tea.Cmd) {
 	// Switch NOW (local + fast), and register through the daemon off the event loop —
 	// mirroring deleteProjectCmd (#1735). RegisterProject is a daemon round-trip that
 	// blocks on the admission-retry window while the daemon warms, so running it inline
-	// (as the pre-#2456 root_agents file write did) would freeze the TUI on this
+	// (as the pre-#2456 in-process file write did) would freeze the TUI on this
 	// keystroke. The switch does not depend on the write: the active project already
 	// shows (buildProjectListFrom seeds it from m.repoRoot); the registry write only
 	// has to persist for the switcher union and the next launch, and handleProjectAdded

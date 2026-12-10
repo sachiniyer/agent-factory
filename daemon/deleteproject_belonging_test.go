@@ -162,12 +162,6 @@ func assertAbsentRowSurvives(t *testing.T, m *Manager, projectID string, fencedI
 			t.Fatalf("the live session %s must survive the refused delete", key[1])
 		}
 	}
-	for _, id := range fencedIDs {
-		if _, suppressed := m.deletedRootRepos[id]; suppressed {
-			m.mu.Unlock()
-			t.Fatalf("a refused delete must not suppress identity %s", id)
-		}
-	}
 	m.mu.Unlock()
 }
 
