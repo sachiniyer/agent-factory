@@ -1300,3 +1300,47 @@ func TestProvisionPreamblePinsHeaderIFS(t *testing.T) {
 	require.Equal(t, "/operator/certs", string(content),
 		"a frame after an exported IFS=: must still parse — an unpinned header read would silently drop it")
 }
+
+// A forwarded LC_ALL is the operator's locale claim: the framing pin still
+// needs C for ${#} byte agreement, so the ambient value is captured into a
+// scratch before the pin and its frame staged LAST — an exported locale
+// mid-stream would skew the loader's byte counting on later frames. The
+// forwarded name must deliver its own value, and a witness frame must still
+// deliver after it (Codex round-6 #8236).
+func TestProvisionPreamblePreservesForwardedLocale(t *testing.T) {
+	t.Setenv("LC_ALL", "C.UTF-8")
+	// The witness is multibyte on purpose: were the locale frame NOT staged
+	// last, its C.UTF-8 export would make the loader's ${#} count CHARS —
+	// 6 here — against the staged byte length 8, and the frame would
+	// overread into the next header.
+	t.Setenv("WITNESS_LOCALE", "café-☃")
+	p := &dockerProvisioner{spec: ProvisionSpec{
+		Account:               sessionenv.Account{Agent: "codex", Name: "work", Dir: "/af-account"},
+		SessionEnvPassthrough: []string{"LC_ALL", "WITNESS_LOCALE"},
+	}}
+	bin := t.TempDir()
+	lcOut := filepath.Join(bin, "lc.out")
+	wOut := filepath.Join(bin, "w.out")
+	stub := "#!/bin/sh\n" +
+		"printf '%s' \"${LC_ALL-NOTSET}\" > " + shellQuote(lcOut) + "\n" +
+		"printf '%s' \"${WITNESS_LOCALE-NOTSET}\" > " + shellQuote(wOut) + "\n" +
+		"exit 0\n"
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "git"), []byte(stub), 0o755))
+	cmd := exec.Command("/bin/sh", "-c", p.trustPathUnpinnedScript("git -C /workspace status"))
+	cmd.Env = []string{
+		"PATH=" + bin + ":" + os.Getenv("PATH"),
+		"HOME=/af-home",
+		"LC_ALL=C.UTF-8",
+		"WITNESS_LOCALE=café-☃",
+	}
+	out, err := cmd.CombinedOutput()
+	require.NoErrorf(t, err, "replay must succeed: %s", out)
+	content, err := os.ReadFile(lcOut)
+	require.NoError(t, err)
+	require.Equal(t, "C.UTF-8", string(content),
+		"the forwarded LC_ALL must cross with the operator's value — the framing pin must not clobber it")
+	content, err = os.ReadFile(wOut)
+	require.NoError(t, err)
+	require.Equal(t, "café-☃", string(content),
+		"a multibyte frame sharing the wall with an exported UTF-8 locale must still deliver byte-exact")
+}

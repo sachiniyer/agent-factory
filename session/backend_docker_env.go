@@ -662,6 +662,14 @@ func (p *dockerProvisioner) trustPathUnpinnedScript(script string) string {
 			emitted[pin[0]] = true
 		}
 	}
+	// A forwarded LC_ALL is the operator's locale claim — capture the
+	// ambient value into a scratch BEFORE the framing pin below overwrites
+	// it, so the staged value (at the tail) is theirs rather than the C
+	// the ${#} byte agreement needs (Codex round-6 #8236).
+	lcAllForwarded := slices.Contains(forwarded, "LC_ALL")
+	if lcAllForwarded {
+		clauses = append(clauses, "__af_lc=${LC_ALL-}")
+	}
 	for _, pair := range afProvisionSelectorPairs {
 		if slices.Contains(forwarded, pair[0]) || slices.Contains(forwarded, pair[1]) {
 			// An operator's claim on either member wins whichever name
@@ -702,8 +710,16 @@ func (p *dockerProvisioner) trustPathUnpinnedScript(script string) string {
 	for _, name := range afProvisionKeepNames {
 		stageAmbient(name)
 	}
+	var deferredLocale []string
 	for _, name := range forwarded {
 		if emitted[name] {
+			continue
+		}
+		// Locale names stage LAST: an exported LC_ALL/LANG/LC_* inside the
+		// loader changes what ${#} counts for every frame after it, so the
+		// frame goes to the tail where nothing is left to miscount.
+		if name == "LC_ALL" || name == "LANG" || strings.HasPrefix(name, "LC_") {
+			deferredLocale = append(deferredLocale, name)
 			continue
 		}
 		stageAmbient(name)
@@ -757,6 +773,18 @@ func (p *dockerProvisioner) trustPathUnpinnedScript(script string) string {
 			continue // the forwarded pass above already carried it
 		}
 		stageSurvivor(name)
+	}
+	// The deferred locale frames go last: the loader's byte counting stays
+	// under the C pin for every earlier frame, and the operator's locale
+	// still lands for the exec'd payload. LC_ALL's ambient value was
+	// captured into __af_lc before the framing pin overwrote it (Codex
+	// round-6 #8236).
+	for _, name := range deferredLocale {
+		if name == "LC_ALL" {
+			stage("LC_ALL", "${#__af_lc}", "$__af_lc")
+			continue
+		}
+		stageAmbient(name)
 	}
 	// `exec 3<<` is a bare redirection on the special builtin — it opens
 	// the heredoc as fd 3 of THIS shell with the expansions applied at
