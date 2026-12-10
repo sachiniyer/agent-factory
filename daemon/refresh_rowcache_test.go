@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/testguard"
@@ -13,12 +14,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// pastRacyMarginClock reports every loader observation as comfortably past
+// the racy-timestamp margin (#8284): the tests below pin the steady-state
+// contract — zero reads, outcome replays — that the racy re-verification
+// window converges to one margin after the last write, and a back-to-back
+// refresh otherwise always lands inside.
+func pastRacyMarginClock() func() time.Time {
+	return func() time.Time { return time.Now().Add(time.Hour) }
+}
+
 // TestRefreshDaemonInstances_UnchangedPollDoesNotReadOrReparse is the #5169
 // property end to end: the second refresh over unchanged files performs zero
 // file reads (the loader's cache hit) and zero row decodes (the outcome
 // replay), so the tick's cost is O(repo dirs) rather than O(rows).
 func TestRefreshDaemonInstances_UnchangedPollDoesNotReadOrReparse(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
+	defer refreshRepoFileCache.SetRacyClockForTest(pastRacyMarginClock())()
 	stubFromInstanceForRefresh(t)
 	_ = captureWarnings(t)
 	seedPollRepo(t, "repo-a", "one", "two")
@@ -99,6 +110,7 @@ func TestRefreshDaemonInstances_FailedRowStillRetriesOnCachedTicks(t *testing.T)
 // instances array is never re-read or re-decoded.
 func TestRefreshDaemonInstances_ArchivedRowsAreNotReparsed(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
+	defer refreshRepoFileCache.SetRacyClockForTest(pastRacyMarginClock())()
 	stubFromInstanceForRefresh(t)
 	_ = captureWarnings(t)
 

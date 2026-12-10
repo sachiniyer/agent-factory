@@ -99,7 +99,9 @@ jobs:
       run: scripts/ci-apt-install.sh zsh
 
     # Test (macOS) is the only darwin test run and lives on master's pr.yml, which
-    # the preflight below cannot see. Block on a known-red verdict (#5818).
+    # the preflight below cannot see. Advisory for now (owner decision
+    # 2026-12-10, #6631): a known-red verdict warns but no longer blocks the
+    # release.
     - name: Test (macOS) verdict on master
       if: steps.check.outputs.should_release == 'true'
       uses: actions/github-script@v8
