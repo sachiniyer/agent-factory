@@ -2,12 +2,14 @@ package daemon
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/agentproto"
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session"
 )
 
@@ -102,34 +104,43 @@ func (m *Manager) evaluateIdlePauses(targets []worktreeProbeTarget) {
 // "the conditions must hold continuously" — a leg that flickers restarts the
 // measurement rather than pausing on a stale verdict.
 func (m *Manager) evaluateIdlePause(repoID string, inst *session.Instance) {
-	reset := func() { idlePauseEvidenceMap.Delete(inst) }
+	// reset deletes the open window, logging WHICH leg killed it when one was
+	// actually open: a session whose conditions flicker gets one line per
+	// reset naming the leg, and a session that never opens a window stays
+	// silent — the evaluator's verdicts are diagnosable without spamming the
+	// steady state.
+	reset := func(leg string) {
+		if _, had := idlePauseEvidenceMap.LoadAndDelete(inst); had {
+			log.InfoLog.Printf("session %q: idle-pause window reset — %s", inst.Title, leg)
+		}
+	}
 	// A paused or transitioning row owns its state — the sweep never reaches
 	// for it, and neither do we.
 	if inst.PauseTransitioning() {
-		reset()
+		reset("paused or transitioning")
 		return
 	}
 	// Scoped to hook-provisioned sandboxes (#5571 W11): docker/ssh/sandbox
 	// sessions keep their existing lifecycle.
 	if !inst.IsHookRemote() {
-		reset()
+		reset("not a remote-hook session")
 		return
 	}
 	rc, err := inspectRepoConfigForDefault(inst.Path)
 	if err != nil || rc == nil || rc.RemoteHooks == nil {
-		reset()
+		reset("remote_hooks not resolvable")
 		return
 	}
 	window, ok := rc.RemoteHooks.IdlePause()
 	if !ok {
-		reset()
+		reset("pause_after unset")
 		return
 	}
 	// The settled-agent leg. LiveReady is af's existing idle detection — the
 	// sweep marks a pane that stops answering churn Ready; Running/Lost/Dead/
 	// LimitReached/Archived rows are all disqualified by this one read.
 	if inst.GetLiveness() != session.LiveReady {
-		reset()
+		reset(fmt.Sprintf("agent not idle (liveness %s)", session.LivenessName(inst.GetLiveness())))
 		return
 	}
 	// The not-mid-anything legs: no op on the axis, no task run, no pending
@@ -138,24 +149,24 @@ func (m *Manager) evaluateIdlePause(repoID string, inst *session.Instance) {
 		inst.TaskRunActive() ||
 		inst.UserKilled() ||
 		inst.StartupStateUnknown() {
-		reset()
+		reset("lifecycle in flight")
 		return
 	}
 	if _, _, pending := inst.PendingAccountSwap(); pending {
-		reset()
+		reset("account swap pending")
 		return
 	}
 	// The no-contact leg: an op's EnsureRemoteAwake stamp inside the window
 	// disqualifies. A zero stamp reads as ancient — a freshly loaded row
 	// starts its window from observation, not from a synthetic contact.
 	if since := time.Since(inst.LastExternalContact()); since < window {
-		reset()
+		reset("op contact inside the window")
 		return
 	}
 	// The no-clients leg: any live PTY subscriber or open relay on the remote
 	// server disqualifies.
-	if inst.RemoteStreamsActive() > 0 {
-		reset()
+	if n := inst.RemoteStreamsActive(); n > 0 {
+		reset(fmt.Sprintf("%d client stream(s) active", n))
 		return
 	}
 	// The CPU leg. Take the sample BEFORE consulting the window so a fresh
@@ -163,7 +174,7 @@ func (m *Manager) evaluateIdlePause(repoID string, inst *session.Instance) {
 	// sample that cannot be taken is "unknown", which never pauses.
 	cpu, err := inst.RemoteTreeCPU()
 	if err != nil {
-		reset()
+		reset(fmt.Sprintf("tree CPU unreadable: %v", err))
 		return
 	}
 	now := nowFunc()
@@ -181,21 +192,21 @@ func (m *Manager) evaluateIdlePause(repoID string, inst *session.Instance) {
 	// than divide.
 	span := cpu.At.Sub(ev.cpuStart.At)
 	if span <= 0 {
-		reset()
+		reset("remote clock span was not positive")
 		return
 	}
 	rate := (cpu.CPUSeconds - ev.cpuStart.CPUSeconds) / span.Seconds()
 	if rate < 0 {
 		// The counter went backwards — a remote clock adjustment or a tree
 		// rebuild. Unknown, and unknown never pauses.
-		reset()
+		reset("tree CPU clock went backwards")
 		return
 	}
 	if rate > idlePauseCPUThreshold {
-		reset()
+		reset(fmt.Sprintf("tree CPU rate %.3f/s over %s exceeds %.3f", rate, span.Round(time.Millisecond), idlePauseCPUThreshold))
 		return
 	}
-	reset()
+	reset("")
 	m.suspendIdleSession(repoID, inst, rc.RemoteHooks, window)
 }
 
