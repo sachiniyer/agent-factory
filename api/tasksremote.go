@@ -121,9 +121,12 @@ func remoteTaskByID(verb, id string) (*task.Task, error) {
 
 // routedAddTask returns the id the daemon stored, which differs from t.ID when
 // the daemon mints it (a sandbox credential's add, #5890).
-func routedAddTask(t task.Task, actor task.Actor) (string, error) {
+// sessionID is the caller's session claim (#8235 PR 3), recorded as the task's
+// added_by; it is local-only — a remote target cannot resolve a pane on this
+// host — so the remote branch ignores it.
+func routedAddTask(t task.Task, actor task.Actor, sessionID string) (string, error) {
 	if !apiclient.IsRemoteTarget() {
-		return t.ID, daemonAddTask(t, actor)
+		return t.ID, daemonAddTask(t, actor, sessionID)
 	}
 	client, err := remoteTaskClient()
 	if err != nil {

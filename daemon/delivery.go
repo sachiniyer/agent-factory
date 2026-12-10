@@ -526,6 +526,11 @@ func (m *Manager) createMissingPromptTarget(req DeliverPromptRequest) (_ session
 		// reloads the task's CURRENT policy, so this records that intent at
 		// creation and carries it across such an edit.
 		TaskTargetSession: true,
+		// The caller's session claim (#8235 PR 3): a send-prompt --create run
+		// inside an af pane hangs the auto-created session under that session;
+		// a task delivery carries no claim — its parent comes from the task's
+		// added_by inside the create's dispatch resolution.
+		SessionID: req.SessionID,
 	})
 }
 

@@ -112,6 +112,18 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 		m.publishEvent(agentproto.EventSessionUpdated, *renamedArchived)
 	}
 
+	// The dispatch record (#8235 PR 3): the session's parent in the tree and
+	// the address its completion mail reports to. Resolved here — after the
+	// reservation committed the repo and title, before the pending row is
+	// published — so the stamp is part of the same create projection rather
+	// than a follow-up a crash could leave half-written. The id is minted
+	// first so the resolver's cycle check can name it.
+	newID := session.NewInstanceID()
+	dispatch, err := m.resolveCreateDispatch(req, repo, title, newID)
+	if err != nil {
+		return session.InstanceData{}, err
+	}
+
 	// Publish the daemon's real in-flight state before anything that can be slow:
 	// waiting behind another create in this repo, provisioning docker/ssh/hook in
 	// NewInstance, creating the local worktree, and waiting for agent readiness.
@@ -122,9 +134,12 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 	// one identity with another.
 	createdAt := time.Now()
 	pending := session.InstanceData{
-		ID:                session.NewInstanceID(),
+		ID:                newID,
 		TaskID:            req.TaskID,
 		TaskTargetSession: req.TaskTargetSession,
+		ParentID:          dispatch.parentID,
+		ReportTo:          dispatch.reportTo,
+		Parent:            dispatch.parentTitle,
 		Title:             title,
 		Path:              workspace,
 		Status:            session.Loading,
@@ -176,7 +191,9 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 	}()
 	settleRetainedCreate := func(instance *session.Instance) {
 		creatingProjectionSettled = true
-		m.publishEvent(agentproto.EventSessionUpdated, instance.ToInstanceData())
+		retained := instance.ToInstanceData()
+		retained.Parent = dispatch.parentTitle
+		m.publishEvent(agentproto.EventSessionUpdated, retained)
 	}
 
 	repoStartLock := m.startLockForRepo(repo.ID)
@@ -200,6 +217,8 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 		Title:                          title,
 		TaskID:                         req.TaskID,
 		TaskTargetSession:              req.TaskTargetSession,
+		ParentID:                       dispatch.parentID,
+		ReportTo:                       dispatch.reportTo,
 		Path:                           workspace,
 		RepoIdentityPath:               repo.IdentityPath(),
 		Program:                        req.Program,
@@ -255,6 +274,17 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 		m.warn().Printf("create of session %q: could not journal the pending create (a crash-leftover would stay unprovable): %v", title, err)
 	}
 	instance, err := session.NewInstance(launchOpts)
+	// Every InstanceData this create emits — retained records and the
+	// success response alike — carries the resolved parent TITLE for the
+	// read-time `parent` projection (#8235 PR 3). The id is what persists;
+	// this is the same projection Snapshot and the disk list fill from their
+	// own row sets. ForStorage scrubs it on the way to disk, so appending the
+	// returned data can never persist a stale title.
+	dispatchData := func(i *session.Instance) session.InstanceData {
+		d := i.ToInstanceData()
+		d.Parent = dispatch.parentTitle
+		return d
+	}
 	if instance != nil && req.configSnapshot != nil {
 		// The create's reads answer from the snapshot primed before it (#7084);
 		// once the create returns, the session reads its config afresh.
@@ -307,7 +337,7 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 			// so a plain error with an empty InstanceData would read as
 			// failed-nothing-committed and invite an immediate retry against a name
 			// this record still owns.
-			return orphan.OrphanRecord().ToInstanceData(), &mutationCommittedError{err: fmt.Errorf("failed to create instance %q, and the sandbox provisioned for it could not be confirmed torn down; it is recorded and the daemon will keep retrying that cleanup — the record clears once it succeeds: %w",
+			return dispatchData(orphan.OrphanRecord()), &mutationCommittedError{err: fmt.Errorf("failed to create instance %q, and the sandbox provisioned for it could not be confirmed torn down; it is recorded and the daemon will keep retrying that cleanup — the record clears once it succeeds: %w",
 				title, err)}
 		}
 		// NewInstance failed before anything spawned — no session can carry the
@@ -378,7 +408,7 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 			// so the retained projection rides back with the marker — a plain error
 			// with an empty InstanceData reads as failed-nothing-committed and
 			// invites a free retry against a title this row still holds.
-			return instance.ToInstanceData(), &mutationCommittedError{err: fmt.Errorf("failed to start instance %q, and its startup outcome could not be determined safely, so its workspace was left in place; the session is recorded for inspection and no automatic cleanup will run: %w",
+			return dispatchData(instance), &mutationCommittedError{err: fmt.Errorf("failed to start instance %q, and its startup outcome could not be determined safely, so its workspace was left in place; the session is recorded for inspection and no automatic cleanup will run: %w",
 				title, serr)}
 		}
 
@@ -416,7 +446,7 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 			clearPendingCreate(pending.ID)
 			// Same committed contract as the unknown-start branch above (#3233):
 			// the tombstoned row is durable and the daemon owns its cleanup retry.
-			return instance.ToInstanceData(), &mutationCommittedError{err: fmt.Errorf("failed to start instance %q, and its cleanup could not complete safely, so its workspace was left in place; the session is recorded and the daemon will keep retrying the cleanup — it will clear once that succeeds: %w",
+			return dispatchData(instance), &mutationCommittedError{err: fmt.Errorf("failed to start instance %q, and its cleanup could not complete safely, so its workspace was left in place; the session is recorded and the daemon will keep retrying the cleanup — it will clear once that succeeds: %w",
 				title, errors.Join(serr, killErr))}
 		}
 		// Teardown answered (dead or never spawned), so nothing live can carry
@@ -452,7 +482,7 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 			*req.recreateOutcome = outcome
 		}
 	}
-	data := instance.ToInstanceData()
+	data := dispatchData(instance)
 	conversationToken := instance.AgentRuntimeToken()
 
 	// Register the in-memory instance and persist it to disk inside the

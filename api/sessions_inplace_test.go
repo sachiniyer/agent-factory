@@ -33,9 +33,12 @@ func silenceStdio(t *testing.T) {
 }
 
 // setSessionsCreateFlags sets the package-level flag vars used by
-// sessionsCreateCmd and restores them afterwards.
+// sessionsCreateCmd and restores them afterwards. TMUX is cleared so a test
+// run inside an af pane does not carry the caller's pane identity into the
+// session claim `sessions create` now sends (#8235 PR 3).
 func setSessionsCreateFlags(t *testing.T, name, repo string, here, inPlace bool) {
 	t.Helper()
+	t.Setenv("TMUX", "")
 	prevName, prevPrompt, prevProgram, prevBackend := createNameFlag, createPromptFlag, createProgramFlag, createBackendFlag
 	prevHere, prevInPlace, prevRepo := createHereFlag, createInPlaceFlag, repoFlag
 	prevPreflight := preflightLocalSession
@@ -172,6 +175,8 @@ func TestSessionsCreate_HereOutsideRepoErrors(t *testing.T) {
 
 func TestSessionsCreatePreflightErrorSkipsDaemon(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	// See setSessionsCreateFlags: run the create sessionless.
+	t.Setenv("TMUX", "")
 	silenceStdio(t)
 
 	repoRoot := filepath.Join(t.TempDir(), "repo")

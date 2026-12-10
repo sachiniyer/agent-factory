@@ -88,6 +88,32 @@ type CreateSessionRequest struct {
 	// Host picks a listed host (the global `hosts` table) for the session — the
 	// `--host` create flag. It selects the ssh runtime; empty means no pick.
 	Host string `json:"host,omitempty"`
+	// SessionID is the caller's session claim: the stable id of the af session
+	// whose pane the create ran inside (#8235 PR 3). The daemon resolves it
+	// exactly like the mail sender (resolveActionSession, the same resolution
+	// resolveMailCaller applies) and stamps the resolved session as the new
+	// session's parent — an unresolved claim refuses the create rather than
+	// silently landing it top-level. Exported and JSON-carried because it is a
+	// CLAIM inside the local trust model: the daemon resolves it against its
+	// own records, and the tree it feeds grants no authority (hierarchy.md) —
+	// claiming another session only re-points provenance the caller could
+	// name outright with Parent below.
+	SessionID string `json:"session_id,omitempty"`
+	// Parent overrides the identity-stamped parent — the `--parent` flag: the
+	// title of a session in the new session's project, or "none" to force it
+	// top-level. Empty means "stamp from the creator" — the SessionID claim,
+	// the task's added_by for a TaskID spawn, the sandbox credential's owner.
+	// Exported like SessionID: it names WHICH session should parent this one,
+	// which is a request, not an identity — the daemon's checks (the named
+	// session exists in this project, the link creates no cycle) are what make
+	// it legal, and a same-project parent is the only shape it can produce.
+	Parent string `json:"parent,omitempty"`
+	// ReportTo overrides the stamped completion-mail address — the
+	// `--report-to` flag: a concrete mail recipient under PR 2's rules
+	// (mail.ValidateRecipient — a session title in this project, root, or
+	// human). Empty defaults to the parent's title, or "human" when the
+	// session is top-level.
+	ReportTo string `json:"report_to,omitempty"`
 
 	// allowReserved lets the daemon's own root-agent ensure loop (#1106)
 	// create the reserved "root" title that reserveCreate rejects for
@@ -374,6 +400,12 @@ type DeliverPromptRequest struct {
 	// leave it false so an explicit, user-initiated send always lands
 	// immediately.
 	DeferWhileAttached bool `json:"defer_while_attached,omitempty"`
+	// SessionID is the caller's session claim, same shape and resolution as
+	// CreateSessionRequest.SessionID (#8235 PR 3): when this call auto-creates
+	// its target (af sessions send-prompt --create), the create hangs under the
+	// claimed session rather than landing top-level. Ignored when the prompt
+	// lands in an existing session.
+	SessionID string `json:"session_id,omitempty"`
 }
 
 // DeliverPromptResponse reports how the prompt was handled. Status is "started"

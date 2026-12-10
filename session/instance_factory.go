@@ -44,6 +44,15 @@ type InstanceOptions struct {
 	// CreatedBySandbox is the session whose sandbox credential asked for this
 	// create (#5571 W7.8): set by the daemon from that credential, never a field.
 	CreatedBySandbox string
+	// ParentID is the stable session id the daemon stamped as this session's
+	// parent in the tree (#8235 PR 3): the creating session for a pane create,
+	// the task's adder for a task spawn, or the --parent override. Empty for a
+	// top-level session.
+	ParentID string
+	// ReportTo is the concrete mail address this session's completion traffic
+	// reports to (#8235 PR 3): the --report-to override, else the parent's
+	// title, else "human".
+	ReportTo string
 	// SandboxCredentials mints and revokes the per-session credential a provisioned
 	// sandbox uses to call back into the daemon (#2999, #3068). An INTERFACE rather
 	// than a pair of values so it runs only for off-box kinds — session cannot
@@ -886,7 +895,7 @@ func NewInstance(opts InstanceOptions) (*Instance, error) {
 		// is never counted against a cap.
 		taskRunActive:         opts.TaskID != "",
 		BacklogItem:           opts.BacklogItem,
-		provenance:            provenance{createdBySandbox: opts.CreatedBySandbox, createdByOperator: opts.CreatedBySandbox == ""},
+		provenance:            provenance{createdBySandbox: opts.CreatedBySandbox, createdByOperator: opts.CreatedBySandbox == "", parentID: opts.ParentID, reportTo: opts.ReportTo},
 		liveness:              LiveReady,
 		Path:                  absPath,
 		repoIdentityPath:      opts.RepoIdentityPath,

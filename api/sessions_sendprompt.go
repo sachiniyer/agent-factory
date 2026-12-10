@@ -237,12 +237,20 @@ can inspect per-session results.`,
 				}
 			}
 
+			// The claim hangs a --create'd session under the session whose
+			// pane asked for it (#8235 PR 3), exactly as sessions create
+			// stamps it; a caller outside an af session claims nothing.
+			sessionID, err := sendPromptSessionClaim()
+			if err != nil {
+				return jsonError(err)
+			}
 			_, status, err := deliverPromptViaDaemon(daemon.DeliverPromptRequest{
-				Title:    title,
-				RepoPath: workspace,
-				Program:  program,
-				Host:     sendPromptHostFlag,
-				Prompt:   prompt,
+				Title:     title,
+				RepoPath:  workspace,
+				Program:   program,
+				Host:      sendPromptHostFlag,
+				Prompt:    prompt,
+				SessionID: sessionID,
 			})
 			// A committed auto-create (the sandbox provisioned but start or
 			// teardown is unconfirmed, #3357) durably made the session. Report

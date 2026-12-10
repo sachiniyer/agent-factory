@@ -374,6 +374,21 @@ func (m *Manager) SnapshotWithSkipped(repoID string) ([]session.InstanceData, []
 		pending  session.InstanceData
 	}
 	entries := make([]snapshotEntry, 0, len(keys))
+	// The id→title index the read-time `parent` projection resolves against
+	// (#8235 PR 3): every materialized row plus the pending creates, so a
+	// parent on any of them names its title — and one already gone stays
+	// empty, which is the honest answer for a killed parent.
+	idToTitle := make(map[string]string, len(m.instances)+len(m.pendingCreates))
+	for _, inst := range m.instances {
+		if inst != nil && inst.ID != "" {
+			idToTitle[inst.ID] = inst.Title
+		}
+	}
+	for _, p := range m.pendingCreates {
+		if p.ID != "" {
+			idToTitle[p.ID] = p.Title
+		}
+	}
 	for _, key := range keys {
 		if inst := m.instances[key]; inst != nil {
 			entries = append(entries, snapshotEntry{key: key, instance: inst})
@@ -413,6 +428,10 @@ func (m *Manager) SnapshotWithSkipped(repoID string) ([]session.InstanceData, []
 		}
 		data = append(data, projected)
 	}
+	// Post-projection so a pending row (projected without ToInstanceData) and
+	// an instance row both fill it: parent is the id's title resolved against
+	// this read's own row set (#8235 PR 3).
+	session.FillParentTitles(data, idToTitle)
 	return data, skipped
 }
 

@@ -8,6 +8,7 @@ package daemon
 import (
 	"context"
 	"fmt"
+	"net/http"
 
 	"github.com/sachiniyer/agent-factory/agentproto"
 	"github.com/sachiniyer/agent-factory/config"
@@ -110,7 +111,22 @@ func (s *controlServer) addTask(ctx context.Context, req AddTaskRequest, resp *A
 	// resetStoreOwnedFields clears any client-supplied value and AddTaskChecked
 	// re-stamps this one. An empty owner is an operator-created task.
 	owner, _ := sandboxOwner(ctx)
-	created, err := task.AddTaskChecked(req.Task, taskActor(ctx, req.Actor), validate, owner)
+	// addedBy is the session-side provenance a task-spawned session parents
+	// under (#8235 PR 3): the credential's owner for a sandbox add, else the
+	// caller's session claim — resolved against the daemon's own rows like a
+	// create's claim, never the client's bytes. An unresolved claim refuses
+	// the add rather than recording an operator add for a pane-side caller.
+	addedBy := owner
+	if addedBy == "" && req.SessionID != "" && s.manager != nil {
+		_, _, _, id, _, err := s.manager.resolveActionSession(req.SessionID, "", "")
+		if err != nil {
+			return &mailError{http.StatusNotFound, fmt.Sprintf(
+				"%s %q is not tracked by the daemon — it may have been killed or archived; run outside a session to add the task as the operator (%v)",
+				CreateCallerMissLead, req.SessionID, err)}
+		}
+		addedBy = id
+	}
+	created, err := task.AddTaskChecked(req.Task, taskActor(ctx, req.Actor), validate, owner, addedBy)
 	if targetLocked {
 		s.manager.taskTargetMu.Unlock()
 		targetLocked = false

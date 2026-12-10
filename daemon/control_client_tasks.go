@@ -31,9 +31,13 @@ func ListTasksNoSpawn() ([]task.Task, error) {
 // running daemon.
 // actor names the calling surface for the task's audit trail (#3623); pass
 // task.ActorUnknown from a caller that has no surface to name.
-func AddTask(t task.Task, actor task.Actor) error {
+// sessionID is the caller's session claim (#8235 PR 3): the stable id of the
+// af session whose pane ran the add, recorded as the task's added_by. Empty
+// for an operator add — the claim is a request field the daemon resolves and
+// re-stamps, never stored verbatim.
+func AddTask(t task.Task, actor task.Actor, sessionID string) error {
 	var resp AddTaskResponse
-	return callDaemon("AddTask", AddTaskRequest{Task: t, Actor: string(actor)}, &resp)
+	return callDaemon("AddTask", AddTaskRequest{Task: t, Actor: string(actor), SessionID: sessionID}, &resp)
 }
 
 // UpdateTask asks the daemon to apply a field-level patch to the task with the

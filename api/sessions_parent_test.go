@@ -1,0 +1,61 @@
+package api
+
+// Tests for the create-tree flags' refusal mapping (#8235 PR 3): a --parent
+// cycle or cross-project name, an unmatched --parent/--report-to, a bad
+// --report-to grammar, and a dead session claim all exit 2 — the daemon's
+// leads flattened over the socket and the locally-raised usage class map to
+// the same code.
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/sachiniyer/agent-factory/daemon"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestCreateExitCodeMapsRefusalsTo2(t *testing.T) {
+	for _, lead := range []string{
+		daemon.CreateParentCycleLead,
+		daemon.CreateParentForeignLead,
+		daemon.CreateParentMissLead,
+		daemon.CreateCallerMissLead,
+		daemon.CreateReportToLead,
+	} {
+		// The gob socket flattens the refusal to message text that merely
+		// CONTAINS the lead, so match on a wrapped sentence, not a prefix.
+		err := errors.New("create failed: " + lead + ": details here")
+		assert.Equal(t, 2, createExitCode(err), "lead %q must exit 2", lead)
+	}
+}
+
+func TestCreateExitCodeMapsUsageErrorTo2(t *testing.T) {
+	assert.Equal(t, 2, createExitCode(createUsage("--report-to: invalid mail address")))
+}
+
+func TestCreateExitCodeLeavesOrdinaryFailuresAt1(t *testing.T) {
+	assert.Equal(t, 1, createExitCode(errors.New("daemon not running")))
+	assert.Equal(t, 1, createExitCode(errors.New("failed to create instance: provision failed")))
+}
+
+// --report-to's grammar is checked before the request leaves, where a bad
+// flag can still refuse cleanly; the trailing space case trims away.
+func TestCreateDispatchFlagsValidatesReportTo(t *testing.T) {
+	old := createReportToFlag
+	t.Cleanup(func() { createReportToFlag = old })
+	// No pane identity: the claim resolves empty, so this test never reaches
+	// the daemon lookup regardless of where it runs.
+	t.Setenv("TMUX", "")
+
+	createReportToFlag = "task:abc" // sender-only: cannot receive mail
+	_, _, _, err := createDispatchFlags()
+	require.Error(t, err)
+	assert.Equal(t, 2, createExitCode(err), "a bad --report-to is a create usage refusal")
+
+	createReportToFlag = "  human  "
+	reportTo, parent, _, err := createDispatchFlags()
+	require.NoError(t, err)
+	assert.Equal(t, "human", reportTo)
+	assert.Empty(t, parent)
+}

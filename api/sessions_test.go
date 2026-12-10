@@ -476,6 +476,9 @@ func TestSessionsSendPrompt_CreateRoutesThroughDeliverPrompt(t *testing.T) {
 	const title = "captain"
 	const prompt = "triage the new issue"
 
+	// --create claims the calling pane's session (#8235 PR 3): run it as a
+	// sessionless caller regardless of where the suite is executed.
+	t.Setenv("TMUX", "")
 	prevRepoFlag := repoFlag
 	repoFlag = repoRoot
 	prevCreate := sendPromptCreateFlag

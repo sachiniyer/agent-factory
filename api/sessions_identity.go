@@ -282,3 +282,38 @@ func pollCredentialBoundCaller() (session.InstanceData, bool, error) {
 // substitute the daemon. The context bounds the round-trip, so the retry loop
 // above is bounded in wall time and not only in sleeps.
 var callerSessionFn = apiclient.CallerNoSpawn
+
+// selfSessionForCaller resolves the calling pane to its session row — the
+// session claim every identity-stamping verb sends (#8248 mail, #8235 PR 3
+// sessions create/tasks add/send-prompt --create) — or nil when the caller is
+// not inside an af session. A non-af tmux pane is an ordinary terminal, which
+// acts as the operator rather than failing; only a SUCCESSFUL lookup of a
+// non-af name earns that fallback: inside tmux with an unclassifiable
+// identity the caller might be a broken af pane, and an af pane must never
+// silently become the operator (Codex on #8248).
+//
+// refusal builds each boundary failure's error so every verb keeps its own
+// exit class — mail's exits 2 via mailUsageError, create's via
+// createUsageError — and verb/humanAction word its messages for that verb.
+func selfSessionForCaller(verb, humanAction string, refusal func(string) error) (*session.InstanceData, error) {
+	if os.Getenv("TMUX") == "" {
+		return nil, nil
+	}
+	tmuxName, err := currentTmuxName()
+	if err != nil {
+		return nil, refusal(fmt.Sprintf("cannot identify the calling pane — run outside tmux to %s: %v", humanAction, err))
+	}
+	if !strings.HasPrefix(tmuxName, tmux.TmuxPrefix) {
+		return nil, nil
+	}
+	data, err := resolveSelfSession()
+	if err != nil {
+		return nil, refusal(fmt.Sprintf("cannot resolve the calling af session — run outside a session to %s: %v", humanAction, err))
+	}
+	if data.ID == "" {
+		// Same refusal as the proposal verbs: a session row with no stable id
+		// predates the field and cannot claim an identity.
+		return nil, refusal(fmt.Sprintf("session %q has no stable id; %s needs a session created by a newer af", data.Title, verb))
+	}
+	return data, nil
+}

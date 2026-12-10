@@ -16,7 +16,6 @@ import (
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/mail"
 	"github.com/sachiniyer/agent-factory/session"
-	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
 // The `af mail` CLI (#8235 PR 2): send/check/list/show against the local
@@ -93,26 +92,7 @@ func mailCaller() (mailIdentity, error) {
 // might be a broken af pane, and an af pane must never silently become the
 // operator (Codex on #8248).
 func mailSelfSession() (*session.InstanceData, error) {
-	if os.Getenv("TMUX") == "" {
-		return nil, nil
-	}
-	tmuxName, err := currentTmuxName()
-	if err != nil {
-		return nil, mailUsage(fmt.Sprintf("cannot identify the calling pane — run outside tmux to act as human: %v", err))
-	}
-	if !strings.HasPrefix(tmuxName, tmux.TmuxPrefix) {
-		return nil, nil
-	}
-	data, err := resolveSelfSession()
-	if err != nil {
-		return nil, mailUsage(fmt.Sprintf("cannot resolve the calling af session — run outside a session to act as human: %v", err))
-	}
-	if data.ID == "" {
-		// Same refusal as the proposal verbs: a session row with no stable id
-		// predates the field and cannot claim an identity.
-		return nil, mailUsage(fmt.Sprintf("session %q has no stable id; af mail needs a session created by a newer af", data.Title))
-	}
-	return data, nil
+	return selfSessionForCaller("af mail", "act as human", mailUsage)
 }
 
 // mailSessionID is the stable id a session claims; an af pane without one was

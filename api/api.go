@@ -114,6 +114,7 @@ func findInstanceByTitle(title string) (*session.InstanceData, string, error) {
 	var corrupted []string
 	var matches []session.InstanceData
 	var matchRepoIDs []string
+	var matchRepoRows []session.InstanceData
 	for repoID, raw := range allInstances {
 		var instances []session.InstanceData
 		if err := json.Unmarshal(raw, &instances); err != nil {
@@ -128,6 +129,7 @@ func findInstanceByTitle(title string) (*session.InstanceData, string, error) {
 			if instances[i].Title == title {
 				matches = append(matches, instances[i])
 				matchRepoIDs = append(matchRepoIDs, repoID)
+				matchRepoRows = instances
 			}
 		}
 	}
@@ -139,6 +141,10 @@ func findInstanceByTitle(title string) (*session.InstanceData, string, error) {
 	}
 	if len(matches) > 0 {
 		projected := matches[0].ProjectIdleReason()
+		// The parent is stored by id and shown by title, resolved against
+		// the matched row's own repo — the same read the daemon's snapshot
+		// does (#8235 PR 3).
+		fillParentTitle(&projected, matchRepoRows)
 		return &projected, matchRepoIDs[0], nil
 	}
 	// A repo whose file could not be READ is the same kind of gap as one whose
@@ -364,6 +370,7 @@ func diskListSessions(repoID string) ([]session.InstanceData, error) {
 		for i := range data {
 			data[i] = data[i].ForClientRead().ProjectIdleReason()
 		}
+		session.FillParentTitles(data, session.ParentTitleIndex(data))
 		// Single repo: the (repoID, title) key reduces to title order.
 		sort.Slice(data, func(i, j int) bool { return data[i].Title < data[j].Title })
 		return data, nil
@@ -392,6 +399,7 @@ func diskListSessions(repoID string) ([]session.InstanceData, error) {
 		data session.InstanceData
 	}
 	var rows []keyedInstance
+	var allRepoRows []session.InstanceData
 	var corrupted []string
 	for rid, raw := range allInstances {
 		var instances []session.InstanceData
@@ -400,6 +408,7 @@ func diskListSessions(repoID string) ([]session.InstanceData, error) {
 			corrupted = append(corrupted, rid)
 			continue
 		}
+		allRepoRows = append(allRepoRows, instances...)
 		for _, inst := range instances {
 			inst = inst.ForClientRead()
 			// Build the same composite key the daemon sorts by:
@@ -417,6 +426,10 @@ func diskListSessions(repoID string) ([]session.InstanceData, error) {
 	for _, r := range rows {
 		data = append(data, r.data)
 	}
+	// Parent resolves by stable id over every parsed row — ids are globally
+	// unique, so one index is correct even though a same-project parent is
+	// the only valid one (#8235 PR 3).
+	session.FillParentTitles(data, session.ParentTitleIndex(allRepoRows))
 	return data, nil
 }
 
@@ -440,6 +453,7 @@ func diskWhoami(tmuxName string) (*session.InstanceData, error) {
 		for i := range instances {
 			if instances[i].TmuxName == tmuxName {
 				view := instances[i].ForClientRead().ProjectIdleReason()
+				fillParentTitle(&view, instances)
 				return &view, nil
 			}
 		}
@@ -553,6 +567,7 @@ func findInstanceByTitleInScope(repoID, title string) (*session.InstanceData, st
 	for i := range instances {
 		if instances[i].Title == title {
 			projected := instances[i].ProjectIdleReason()
+			fillParentTitle(&projected, instances)
 			return &projected, repoID, nil
 		}
 	}
@@ -795,6 +810,11 @@ func init() {
 	// Naming that verb here is the only place a --backend reader will look.
 	sessionsCreateCmd.Flags().StringVar(&createHostFlag, "host", "", "Listed host to run the session on, by name from the global host list (af config set hosts …); implies --backend ssh. Run \"af sessions backends\" to see each host and whether it is usable")
 	sessionsCreateCmd.Flags().StringVar(&createBackendFlag, "backend", "", "Runtime to run the session on (one of: "+config.SupportedBackendsString()+"; defaults to the repo's backend config, or local). docker runs the session in a container (set docker.image in the repo config); ssh runs it on a remote host (set ssh.host in the repo config). Run \"af sessions backends\" for which of these this project can actually use, and why not")
+	// The tree's create overrides (#8235 PR 3): absent, the daemon stamps the
+	// parent from WHO created the session — the session whose pane this ran
+	// in, or nothing for an operator create.
+	sessionsCreateCmd.Flags().StringVar(&createParentFlag, "parent", "", "Parent session for the tree, by title in the same project, or `none` to force top-level (defaults to the session this was created from, else none)")
+	sessionsCreateCmd.Flags().StringVar(&createReportToFlag, "report-to", "", "Mail address this session's completion traffic reports to (a session title in this project, root, or human; defaults to the parent, else human)")
 
 	// Tab addressing for `sessions preview` (#1948). The daemon's PreviewRequest
 	// always carried Tab/TabID/Full and the CLI sent none of them, so `af sessions

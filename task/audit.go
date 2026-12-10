@@ -267,6 +267,10 @@ func changedFields(before, after Task) []string {
 //     every delivery is re-authorized against the stored owner. AddTaskChecked
 //     re-stamps the field from its sandboxOwner parameter after this reset, so
 //     only the daemon's credential can supply it.
+//   - AddedBy: daemon-stamped provenance of the same class (#8235 PR 3): the
+//     session a task-spawned session parents under. AddTaskChecked re-stamps
+//     it from its addedBy parameter — the caller's resolved claim — after
+//     this reset, exactly like SandboxOwner above.
 //   - RepoID: resolved by the daemon at bind time (Task.RepoID). AddTaskChecked
 //     re-derives it from ProjectPath after this reset.
 //   - CreatedAt: the fallback reference for a task that has never run. Absent, no
@@ -294,6 +298,7 @@ func (t *Task) resetStoreOwnedFields(now time.Time) {
 	t.DroppedEvents = 0
 	t.TargetLostRefusals = 0
 	t.SandboxOwner = ""
+	t.AddedBy = ""
 	t.RepoID = ""
 	if t.CreatedAt.IsZero() || t.CreatedAt.After(now) {
 		t.CreatedAt = now
