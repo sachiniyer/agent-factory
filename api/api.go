@@ -814,7 +814,7 @@ func init() {
 	// parent from WHO created the session — the session whose pane this ran
 	// in, or nothing for an operator create.
 	sessionsCreateCmd.Flags().StringVar(&createParentFlag, "parent", "", "Parent session for the tree, by title in the same project, or `none` to force top-level (defaults to the session this was created from, else none)")
-	sessionsCreateCmd.Flags().StringVar(&createReportToFlag, "report-to", "", "Mail address this session's completion traffic reports to (a session title in this project, root, or human; defaults to the parent, else human)")
+	sessionsCreateCmd.Flags().StringVar(&createReportToFlag, "report-to", "", "Mail address this session's completion traffic reports to (a session title in this project, or human; defaults to the parent, else human)")
 
 	// Tab addressing for `sessions preview` (#1948). The daemon's PreviewRequest
 	// always carried Tab/TabID/Full and the CLI sent none of them, so `af sessions

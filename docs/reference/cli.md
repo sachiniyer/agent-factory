@@ -2750,7 +2750,7 @@ af sessions create [title] [flags]
 | `--parent` | `string` | Parent session for the tree, by title in the same project, or `none` to force top-level (defaults to the session this was created from, else none) |
 | `--program` | `string` | Program to run (one of: claude, codex, aider, gemini, amp, opencode, devin; defaults to config default) |
 | `--prompt` | `string` | Initial prompt to send |
-| `--report-to` | `string` | Mail address this session's completion traffic reports to (a session title in this project, root, or human; defaults to the parent, else human) |
+| `--report-to` | `string` | Mail address this session's completion traffic reports to (a session title in this project, or human; defaults to the parent, else human) |
 
 **Global flags**
 
