@@ -729,13 +729,15 @@ func newSeedPipeline(t *testing.T, spec ProvisionSpec, verdict string) (*hookPro
 			switch {
 			case strings.HasPrefix(script, "if command -v git"):
 				return []byte("git=ok\ntmux=tmux 3.4\ngh=ok\n"), nil
+			case strings.Contains(script, "--is-inside-work-tree"):
+				// The seed CHECK — the test's verdict is what the host
+				// reports. Checked BEFORE pwd -P: the check script itself
+				// runs `pwd -P` to prove the seed is at its repo root.
+				return []byte(verdict), nil
 			case strings.Contains(script, "mktemp -d"):
 				return []byte("/remote/session\n"), nil
 			case strings.Contains(script, "pwd -P"):
 				return []byte("/remote/session\n"), nil
-			case strings.Contains(script, "--is-inside-work-tree"):
-				// The seed CHECK — the test's verdict is what the host reports.
-				return []byte(verdict), nil
 			case strings.Contains(script, "credential.") && strings.Contains(script, "config --local"):
 				return nil, nil
 			case strings.Contains(script, "git fetch origin"):
