@@ -652,12 +652,18 @@ func TestAckRetryReconfirmsDurability(t *testing.T) {
 
 	err = s.MarkHandled(got.ID, "worker")
 	assert.ErrorIs(t, err, injected)
+	// The landed-but-unsynced class is distinguishable — the daemon's claim
+	// loop owns the item it consumed rather than hiding it behind an error
+	// the transport drops (Codex on #8248).
+	assert.ErrorIs(t, err, ErrDurabilityUnconfirmed)
 
 	// Retry while the file still cannot be synced: still an error, never a
-	// silent "already handled" success.
+	// silent "already handled" success — and still the same class, since the
+	// record stays indexed.
 	s.syncFile = func(string) error { return injected }
 	err = s.MarkHandled(got.ID, "worker")
 	assert.ErrorIs(t, err, injected)
+	assert.ErrorIs(t, err, ErrDurabilityUnconfirmed)
 
 	// Once storage recovers, the same retry confirms the record and
 	// answers nil.

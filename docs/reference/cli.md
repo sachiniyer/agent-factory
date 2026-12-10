@@ -46,6 +46,11 @@ Run `af <command> --help` for the same information at the terminal. For a narrat
 - [`af hosts remove`](#af-hosts-remove) — Drop a host from the list
 - [`af hosts reset-trust`](#af-hosts-reset-trust) — Clear a host's push-credential taint after recreating or wiping its users
 - [`af keys`](#af-keys) — Show the effective TUI key bindings (defaults plus [keys] rebinds)
+- [`af mail`](#af-mail) — Send and read durable per-project mail between agents
+- [`af mail check`](#af-mail-check) — Read this address's unhandled mail and mark it handled
+- [`af mail list`](#af-mail-list) — List this address's mail without marking it handled
+- [`af mail send`](#af-mail-send) — Store a mail message to a session, root, human or a group
+- [`af mail show`](#af-mail-show) — Print one mail message by id
 - [`af projects`](#af-projects) — Manage projects and durable registrations
 - [`af projects add`](#af-projects-add) — Add a project: register a repo by path with a stable local identity
 - [`af projects color`](#af-projects-color) — Set the display color of a registered project
@@ -142,6 +147,7 @@ af [flags]
 - [`af doctor`](#af-doctor) — Diagnose setup, daemon health, and leaked session resources
 - [`af hosts`](#af-hosts) — Add, list, check and remove sandbox hosts
 - [`af keys`](#af-keys) — Show the effective TUI key bindings (defaults plus [keys] rebinds)
+- [`af mail`](#af-mail) — Send and read durable per-project mail between agents
 - [`af projects`](#af-projects) — Manage projects and durable registrations
 - [`af proposal`](#af-proposal) — Write proposals together with agents
 - [`af quota`](#af-quota) — Show usage-limit status for each agent CLI
@@ -1795,6 +1801,149 @@ af keys [flags]
 | Flag | Type | Description |
 |------|------|-------------|
 | `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af mail
+
+Send and read durable per-project mail between agents
+
+The mailbox is how agents exchange messages without typing into each other's panes. Mail is stored durably per project; the daemon stamps the sender from the caller's identity — a session sends as its title, a terminal outside any af session as "human".
+
+Scope follows the shared project contract: --repo names a project, otherwise the current directory's project is used.
+
+```
+af mail
+```
+
+**Subcommands**
+
+- [`af mail check`](#af-mail-check) — Read this address's unhandled mail and mark it handled
+- [`af mail list`](#af-mail-list) — List this address's mail without marking it handled
+- [`af mail send`](#af-mail-send) — Store a mail message to a session, root, human or a group
+- [`af mail show`](#af-mail-show) — Print one mail message by id
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af mail check
+
+Read this address's unhandled mail and mark it handled
+
+Return the caller's unhandled mail, oldest first, and mark each message handled. Inside an af session the caller is that session; outside one it is "human". --peek reads without marking. --wait holds the request until mail arrives or the duration ends, and returns [] on timeout — coordinators use it in place of polling.
+
+```
+af mail check [flags]
+```
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--from` | `string` | Only mail sent by this address |
+| `--limit` | `int` | Return at most this many messages (default: all matching) (default `0`) |
+| `--peek` |  | Read without marking the messages handled |
+| `--type` | `stringSlice` | Only these message types, comma-separated |
+| `--wait` | `duration` | Hold the request until mail arrives or this duration ends (returns [] on timeout) (default `0s`) |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af mail list
+
+List this address's mail without marking it handled
+
+List the caller's own mail, oldest first, without marking anything handled — the read-only side for humans and debugging. Filters: --from, --unhandled, --since, --limit. --to names an address; it must be the caller's own — a caller reads only mail addressed to it.
+
+```
+af mail list [flags]
+```
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--from` | `string` | Only mail sent by this address |
+| `--limit` | `int` | Return at most this many messages (default: all matching) (default `0`) |
+| `--since` | `duration` | Only mail created within this window (for example 1h or 30m) (default `0s`) |
+| `--to` | `string` | Address whose mail to list; must be the caller's own |
+| `--unhandled` |  | Only mail the recipient has not handled |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af mail send
+
+Store a mail message to a session, root, human or a group
+
+Store a mail message into the project's mailbox; "stored" is the whole delivery receipt — there is no delivered or read state to wait on.
+
+--to is a session title, root, human, or a group: @idle, @program:<name>. A message body comes from --body or --body-file <path>; --body-file - reads stdin. The daemon stamps the sender from the caller's identity; there is no --from.
+
+```
+af mail send --to <addr> [--body <text> | --body-file <path>] [flags]
+```
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--body` | `string` | Message body text |
+| `--body-file` | `string` | Read the message body from a file; - reads stdin |
+| `--payload` | `string` | Machine-readable JSON object (max 8 KiB) |
+| `--reply-to` | `string` | Message id this answers |
+| `--subject` | `string` | Subject line (single line) |
+| `--to` | `string` | Recipient: a session title, root, human, or a group (@idle, @program:<name>) (required) |
+| `--type` | `string` | Message type: "message" (default) or "status" |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af mail show
+
+Print one mail message by id
+
+Print one stored message. The caller must have sent it or be among its recipients — anything else is a named refusal, not an empty answer.
+
+```
+af mail show <id>
+```
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af projects
