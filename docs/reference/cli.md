@@ -3014,7 +3014,9 @@ escape hatch for rows af cannot otherwise kill (a kill that refuses on
 worktree identity, the needs-operator state, lost or dead sessions): a live
 or cleanly killable session is refused, so the flag never becomes a lazy
 kill. The workspace path, its occupant and a left-in-place note are printed —
-inspect and remove by hand.
+inspect and remove by hand. For an off-box session (ssh, sandbox, docker,
+hook) the workspace lives on its runtime: the report names the host and the
+directory on it, never the daemon's local checkout.
 
 ```
 af sessions kill [title] [flags]

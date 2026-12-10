@@ -185,9 +185,16 @@ type ForgetSessionRecordResponse struct {
 // ForgetRecordInfo reports what a `kill --forget-record` left behind: the
 // workspace path it did not touch, the occupant the verdict observed there
 // (a checked-out branch, or "unregistered"), and the note that states the
-// contract. Detail carries the refusal that established eligibility.
+// contract. Detail carries the refusal that established eligibility. For an
+// off-box row the workspace lives on its runtime: Host names the listed host
+// it was placed on and Backend the runtime type, while WorkspacePath is the
+// workspace directory ON THAT HOST (empty when the runtime keeps none af can
+// name — a docker container's filesystem) — never the daemon's local project
+// checkout (#8286 Codex).
 type ForgetRecordInfo struct {
 	WorkspacePath string `json:"workspace_path"`
+	Host          string `json:"host,omitempty"`
+	Backend       string `json:"backend,omitempty"`
 	Occupant      string `json:"occupant"`
 	Note          string `json:"note"`
 	Detail        string `json:"detail,omitempty"`

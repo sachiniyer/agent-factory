@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 
 	"github.com/sachiniyer/agent-factory/session/git"
 )
@@ -214,15 +215,71 @@ func forgetListingVerdict(repoPath, worktreePath string) (verdict ForgetKillVerd
 	}
 }
 
-// ForgetRecordWorkspace resolves the workspace path --forget-record reports:
-// the recorded worktree path first (the workspace the verdict weighed), then
-// the record's path fields — the same precedence sessionDisplayPath keeps for
-// the surfaces that already name a session's workspace.
-func ForgetRecordWorkspace(data InstanceData) string {
-	for _, p := range []string{data.Worktree.WorktreePath, data.Path, data.Worktree.RepoPath} {
-		if p != "" {
-			return p
+// ForgetRecordWorkspace resolves where --forget-record reports the workspace
+// lives, in the placement vocabulary (Host names the box, Location the
+// directory on it, Backend the runtime type).
+//
+// For a LOCAL row the workspace is on this filesystem: the recorded worktree
+// path first — the workspace the verdict weighed — then the record's other
+// path fields, the same precedence sessionDisplayPath keeps.
+//
+// For an OFF-BOX row (ssh, sandbox, docker, hook) the workspace never lived
+// here: Path names the daemon's LOCAL project checkout, and reporting it —
+// or probing it for an occupant — would mislead the "inspect and remove by
+// hand" the note asks for (#8286 Codex). The remote location is resolved
+// from the record's own cleanup metadata — the live placement projection
+// first (ToInstanceData already derives it from the staged handle), then the
+// preserved-archive dir, then the persisted runtime cleanup handle — and the
+// host is named so the operator knows which box to inspect. When nothing on
+// the record names the workspace (a docker container's filesystem, a hook
+// row), Location stays empty rather than substitute a local path.
+func ForgetRecordWorkspace(data InstanceData) *PlacementData {
+	if !isSandboxBackendType(data.BackendType) {
+		for _, p := range []string{data.Worktree.WorktreePath, data.Path, data.Worktree.RepoPath} {
+			if p != "" {
+				return &PlacementData{Kind: PlacementLocal, Location: p}
+			}
+		}
+		return &PlacementData{Kind: PlacementLocal}
+	}
+	// A live-projected placement answers only when it carries a location —
+	// one that has just the host (a docker row's container filesystem) adds
+	// nothing the cleanup metadata below cannot still name.
+	if p := data.Placement; p != nil && p.Remote() && p.Location != "" {
+		return clonePlacement(p)
+	}
+	host, location := data.Host, ""
+	if w := data.ArchivedWorkspace; w != nil {
+		if w.Host != "" {
+			host = w.Host
+		}
+		if w.Dir != "" {
+			location = path.Join(w.Dir, sshWorkspaceSubdir)
 		}
 	}
-	return ""
+	if location == "" {
+		rc := data.RuntimeCleanup
+		if rc == nil {
+			rc = data.runtimeCleanup
+		}
+		if rc != nil {
+			switch {
+			case rc.SSH != nil && rc.SSH.SessionDir != "":
+				location = path.Join(rc.SSH.SessionDir, sshWorkspaceSubdir)
+				if rc.SSH.HostName != "" {
+					host = rc.SSH.HostName
+				} else if host == "" {
+					host = rc.SSH.DialAddress
+				}
+			case rc.Sandbox != nil && rc.Sandbox.SessionDir != "":
+				location = path.Join(rc.Sandbox.SessionDir, sshWorkspaceSubdir)
+			}
+		}
+	}
+	return &PlacementData{
+		Kind:     PlacementRemote,
+		Host:     host,
+		Backend:  data.BackendType,
+		Location: location,
+	}
 }

@@ -203,14 +203,97 @@ func TestForgetRecordWorkspace_PrefersWorktreePath(t *testing.T) {
 			WorktreePath: "/the/worktree",
 		},
 	}
-	assert.Equal(t, "/the/worktree", ForgetRecordWorkspace(data))
+	p := ForgetRecordWorkspace(data)
+	assert.Equal(t, PlacementLocal, p.Kind)
+	assert.Equal(t, "/the/worktree", p.Location)
 
 	data.Worktree.WorktreePath = ""
-	assert.Equal(t, "/recorded/path", ForgetRecordWorkspace(data))
+	assert.Equal(t, "/recorded/path", ForgetRecordWorkspace(data).Location)
 
 	data.Path = ""
-	assert.Equal(t, "/repo", ForgetRecordWorkspace(data))
+	assert.Equal(t, "/repo", ForgetRecordWorkspace(data).Location)
 
 	data.Worktree.RepoPath = ""
-	assert.Empty(t, ForgetRecordWorkspace(data))
+	assert.Empty(t, ForgetRecordWorkspace(data).Location)
+}
+
+// ForgetRecordWorkspace on an OFF-BOX row must never substitute Path — that
+// is the daemon's local project checkout, not the workspace (#8286 Codex).
+// The remote workspace resolves from the record's own cleanup metadata and
+// the host is named; when nothing names it the location stays empty.
+func TestForgetRecordWorkspace_OffBoxNeverReportsLocalCheckout(t *testing.T) {
+	// An ssh/sandbox row resolves its workspace dir on its host from the
+	// persisted runtime cleanup handle — naming the host, not the checkout.
+	data := InstanceData{
+		Path:        "/daemon/local/checkout",
+		BackendType: "ssh",
+		RuntimeCleanup: &RuntimeCleanupData{
+			SSH: &SSHRuntimeCleanupData{SessionDir: "/home/u/.af/sessions/s-1", HostName: "build-box"},
+		},
+	}
+	p := ForgetRecordWorkspace(data)
+	assert.True(t, p.Remote())
+	assert.Equal(t, "/home/u/.af/sessions/s-1/workspace", p.Location)
+	assert.Equal(t, "build-box", p.Host)
+	assert.Equal(t, "ssh", p.Backend)
+
+	data = InstanceData{
+		Path:        "/daemon/local/checkout",
+		BackendType: "sandbox",
+		Host:        "gpu-2",
+		RuntimeCleanup: &RuntimeCleanupData{
+			Sandbox: &SandboxRuntimeCleanupData{SessionDir: "/home/u/.af/sessions/s-2"},
+		},
+	}
+	p = ForgetRecordWorkspace(data)
+	assert.Equal(t, "/home/u/.af/sessions/s-2/workspace", p.Location)
+	assert.Equal(t, "gpu-2", p.Host, "the listed host the session was placed on names the box")
+
+	// An ssh row with no listed host still names its pinned dial address.
+	data = InstanceData{
+		Path:        "/daemon/local/checkout",
+		BackendType: "ssh",
+		RuntimeCleanup: &RuntimeCleanupData{
+			SSH: &SSHRuntimeCleanupData{SessionDir: "/home/u/.af/sessions/s-3", DialAddress: "198.51.100.8"},
+		},
+	}
+	p = ForgetRecordWorkspace(data)
+	assert.Equal(t, "198.51.100.8", p.Host)
+
+	// A preserved archived workspace wins over a stale cleanup handle.
+	data = InstanceData{
+		Path:              "/daemon/local/checkout",
+		BackendType:       "ssh",
+		ArchivedWorkspace: &ArchivedWorkspaceData{Host: "arch-box", Dir: "/home/u/.af/archived/s-4"},
+		RuntimeCleanup: &RuntimeCleanupData{
+			SSH: &SSHRuntimeCleanupData{SessionDir: "/reaped/s-4", HostName: "old-box"},
+		},
+	}
+	p = ForgetRecordWorkspace(data)
+	assert.Equal(t, "/home/u/.af/archived/s-4/workspace", p.Location)
+	assert.Equal(t, "arch-box", p.Host)
+
+	// A live-projected placement is taken as-is.
+	data = InstanceData{
+		Path:        "/daemon/local/checkout",
+		BackendType: "ssh",
+		Placement:   &PlacementData{Kind: PlacementRemote, Host: "live-box", Backend: "ssh", Location: "/proj/ws"},
+	}
+	p = ForgetRecordWorkspace(data)
+	assert.Equal(t, "/proj/ws", p.Location)
+	assert.Equal(t, "live-box", p.Host)
+
+	// A docker/hook row keeps no directory af can name — empty and honest,
+	// never the local checkout.
+	data = InstanceData{
+		Path:        "/daemon/local/checkout",
+		BackendType: "docker",
+		RuntimeCleanup: &RuntimeCleanupData{
+			Docker: &DockerRuntimeCleanupData{ContainerID: "abc123"},
+		},
+	}
+	p = ForgetRecordWorkspace(data)
+	assert.True(t, p.Remote())
+	assert.Empty(t, p.Location, "a container's filesystem is no path af can name")
+	assert.Empty(t, p.Host)
 }

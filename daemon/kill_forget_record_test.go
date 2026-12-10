@@ -315,6 +315,89 @@ func TestPruneForgetRecord_ConfirmedIDMismatchKeepsRecord(t *testing.T) {
 	assert.False(t, diskRowGone(t, repoID, "id-mismatch"))
 }
 
+// TestForgetSessionRecord_StableIDResolveRefusesTrackedReplacement pins the
+// round-3 identity check (#8286 Codex 4880668473): when the disk fallback
+// resolves the record an --id forget named but the title's tracked instance
+// is a DIFFERENT record — the named row vanished and its title was reused —
+// the resolve must refuse. Returning the successor would let the verdict and
+// the record drop land on a session the operator never confirmed.
+func TestForgetSessionRecord_StableIDResolveRefusesTrackedReplacement(t *testing.T) {
+	manager, repoID, repoPath := newStatusTestManager(t)
+	tracked, _ := registerArchivable(t, manager, repoID, repoPath, "reused")
+	require.NotEmpty(t, tracked.ID)
+
+	seedDiskInstanceData(t, repoID, session.InstanceData{
+		ID:       "vanished-A",
+		Title:    "reused",
+		Path:     repoPath,
+		Status:   session.Dead,
+		Liveness: session.LiveDead,
+	})
+
+	// The disk row materializes, so the dedupe branch runs.
+	prev := fromInstanceDataForRefresh
+	fromInstanceDataForRefresh = func(d session.InstanceData, rc *session.RestoreContext) (*session.Instance, error) {
+		inst, err := session.NewInstance(session.InstanceOptions{Title: d.Title, Path: repoPath, Program: "claude"})
+		if err != nil {
+			return nil, err
+		}
+		inst.SetBackend(session.NewFakeBackend())
+		return inst, nil
+	}
+	t.Cleanup(func() { fromInstanceDataForRefresh = prev })
+
+	_, _, _, _, _, err := manager.resolveSessionDataByStableID("vanished-A", repoID)
+	require.Error(t, err, "a title-reused tracked row must refuse, not impersonate the named record")
+	assert.Contains(t, err.Error(), "vanished-A")
+	assert.Contains(t, err.Error(), tracked.ID)
+
+	// The same tracked row — whose id IS the named record's — resolves.
+	seedDiskInstanceData(t, repoID, session.InstanceData{
+		ID:       tracked.ID,
+		Title:    "reused",
+		Path:     repoPath,
+		Status:   session.Dead,
+		Liveness: session.LiveDead,
+	})
+	instance, _, _, resolvedID, _, err := manager.resolveSessionDataByStableID(tracked.ID, repoID)
+	require.NoError(t, err)
+	assert.Same(t, tracked, instance, "the tracked row itself is returned, not a duplicate")
+	assert.Equal(t, tracked.ID, resolvedID)
+}
+
+// TestForgetSessionRecord_OffBoxRowReportsRemoteWorkspace pins the round-3
+// workspace fix (#8286 Codex 4880668482): a lost ssh ghost row's workspace is
+// on its host — resolved from the runtime cleanup handle — so the report
+// names the remote dir and host, probes no local occupant, and never
+// substitutes the daemon's local project checkout.
+func TestForgetSessionRecord_OffBoxRowReportsRemoteWorkspace(t *testing.T) {
+	manager, repoID, repoPath := newStatusTestManager(t)
+	seedDiskInstanceData(t, repoID, session.InstanceData{
+		ID:          "ssh-ghost-1",
+		Title:       "ssh-gone",
+		Path:        repoPath,
+		BackendType: "ssh",
+		Host:        "build-box",
+		Status:      session.Lost,
+		Liveness:    session.LiveLost,
+		RuntimeCleanup: &session.RuntimeCleanupData{
+			SSH: &session.SSHRuntimeCleanupData{SessionDir: "/home/u/.af/sessions/s-1", HostName: "build-box"},
+		},
+	})
+
+	_, info, err := manager.ForgetSessionRecord(ForgetSessionRecordRequest{
+		ID: "ssh-ghost-1", RepoID: repoID,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, info)
+	assert.Equal(t, "/home/u/.af/sessions/s-1/workspace", info.WorkspacePath,
+		"the workspace dir on the host — never the daemon's local checkout")
+	assert.Equal(t, "build-box", info.Host)
+	assert.Equal(t, "ssh", info.Backend)
+	assert.Equal(t, "unknown", info.Occupant, "no local probe may stand in for the remote workspace")
+	assert.True(t, diskRowGone(t, repoID, "ssh-gone"))
+}
+
 // TestPruneForgetRecord_ApplyPublishesKilledEvent pins the round-2
 // events-plane fix (#8286 Codex 4879858756): a record the prune forget pass
 // drops must publish session.killed like every other record deletion —

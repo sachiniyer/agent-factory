@@ -131,12 +131,26 @@ func (m *Manager) forgetSessionRecordDrop(repoID, title, key, targetID string, i
 	} else if data != nil {
 		evidence = *data
 	}
-	workspacePath := session.ForgetRecordWorkspace(evidence)
+	placement := session.ForgetRecordWorkspace(evidence)
+	workspacePath, workspaceHost, workspaceBackend := "", "", ""
+	if placement != nil {
+		workspacePath = placement.Location
+		workspaceHost = placement.Host
+		workspaceBackend = placement.Backend
+	}
 	if occupant == "" {
-		if branch, ok := sessiongit.OccupantBranchAt(workspacePath); ok {
-			occupant = branch
-		} else {
-			occupant = "unregistered"
+		switch {
+		case placement != nil && placement.Remote():
+			// The workspace lives on another box — af has no local probe for
+			// it, and running one on the remote path string could hit a
+			// coincidental LOCAL directory (#8286 Codex). Honest unknown.
+			occupant = "unknown"
+		default:
+			if branch, ok := sessiongit.OccupantBranchAt(workspacePath); ok {
+				occupant = branch
+			} else {
+				occupant = "unregistered"
+			}
 		}
 	}
 
@@ -170,6 +184,8 @@ func (m *Manager) forgetSessionRecordDrop(repoID, title, key, targetID string, i
 
 	return &ForgetRecordInfo{
 		WorkspacePath: workspacePath,
+		Host:          workspaceHost,
+		Backend:       workspaceBackend,
 		Occupant:      occupant,
 		Detail:        detail,
 		Note:          forgetRecordNote,
@@ -244,6 +260,8 @@ func (m *Manager) pruneForgetRecord(entry PruneSkippedEntry) (*PruneForgottenEnt
 		Title:         title,
 		RepoID:        rid,
 		WorkspacePath: info.WorkspacePath,
+		Host:          info.Host,
+		Backend:       info.Backend,
 		Occupant:      info.Occupant,
 		Note:          info.Note,
 		Detail:        info.Detail,
@@ -273,6 +291,16 @@ func (m *Manager) resolveSessionDataByStableID(id, repoID string) (*session.Inst
 		m.mu.Unlock()
 		if err := instance.CloseAttachOnly(); err != nil {
 			m.warn().Printf("resolveSessionDataByStableID %q: closing duplicate instance attach failed: %v", data.Title, err)
+		}
+		// A tracked instance whose stable id is NOT the resolved record's is a
+		// title-reused replacement: the forget was requested against the record
+		// the id named, and returning the successor's row would let the verdict
+		// — and the record drop — land on a session the operator never
+		// confirmed (#8286 Codex). Refuse; the retry resolves fresh.
+		if tracked.ID != data.ID {
+			return nil, rid, data.Title, data.ID, data, fmt.Errorf(
+				"the session now answering for title %q is a different record (id %s) than the one the forget named (id %s) — retry against its current identity",
+				data.Title, tracked.ID, data.ID)
 		}
 		return tracked, rid, data.Title, data.ID, data, nil
 	}

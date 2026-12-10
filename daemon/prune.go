@@ -162,8 +162,13 @@ type PruneForgottenEntry struct {
 	Title         string `json:"title"`
 	RepoID        string `json:"repo_id"`
 	WorkspacePath string `json:"workspace_path"`
-	Occupant      string `json:"occupant"`
-	Note          string `json:"note"`
+	// Host and Backend name the box and runtime an off-box row's workspace
+	// lives on — see ForgetRecordInfo (#8286 Codex). Both empty for a local
+	// worktree row, which is every row today's forget verdict admits.
+	Host     string `json:"host,omitempty"`
+	Backend  string `json:"backend,omitempty"`
+	Occupant string `json:"occupant"`
+	Note     string `json:"note"`
 	// Detail carries the refusal that established the row's eligibility.
 	Detail string `json:"detail,omitempty"`
 }
