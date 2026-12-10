@@ -673,9 +673,11 @@ func TestAdoptWorkspaceSeedRemovesInheritedReplaceRefs(t *testing.T) {
 	gitIn(t, seed, "update-index", "--add", "--cacheinfo", "100644,"+blob+",planted.txt")
 	tree := gitIn(t, seed, "write-tree")
 	repl := gitIn(t, seed, "commit-tree", tree, "-p", mainTip, "-m", "replacement")
-	gitIn(t, seed, "replace", mainTip, repl)
+	// Unstage and remove BEFORE planting the replace ref — a reset after
+	// would read the REPLACED head's tree and keep planted.txt in the index.
 	gitIn(t, seed, "reset", "-q")
 	require.NoError(t, os.Remove(filepath.Join(seed, "planted.txt")))
+	gitIn(t, seed, "replace", mainTip, repl)
 	gd := gitIn(t, seed, "rev-parse", "--absolute-git-dir")
 	require.NoError(t, os.MkdirAll(filepath.Join(gd, "info"), 0o755))
 	writeFile(t, gd, filepath.Join("info", "grafts"), mainTip+" "+mainTip+"\n")
