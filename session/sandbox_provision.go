@@ -569,10 +569,24 @@ func (w *sandboxWorkspace) startAgentServer(timeout time.Duration) error {
 	// payload's `$$` to a literal `$` before sh ever ran it; the option is
 	// omitted only where `systemd-run --help` proves it unknown. A scope that
 	// never reports is not silently bound — if its systemd-run is still
-	// alive, or a partial pidfile exists, both are SIGKILLed and the launch
-	// refuses rather than fall through beside an untracked child; a
-	// systemd-run that exited on its own wrote nothing and is a clean
-	// refusal, so the setsid arm still runs.
+	// alive, or a partial pidfile exists, the launch refuses rather than fall
+	// through beside an untracked child; a systemd-run that exited on its own
+	// wrote nothing and is a clean refusal, so the setsid arm still runs.
+	//
+	// The refusal's teardown has to reach the child systemd-run FORKED, not
+	// just the client: killing systemd-run does not propagate into the scope
+	// (that is the property the scope is for), so a forked-but-unscheduled
+	// child would publish and exec anyway — a detached agent-server no record
+	// names. Two covers close that: the child re-checks a cancel sentinel
+	// after the mv and before the exec (every child that has not yet run its
+	// payload exits on it), and the teardown re-reads BOTH publications after
+	// dropping the sentinel, SIGKILLing any pid they name that owns() proves
+	// session — never a bare kill on a number a file happened to hold. owns()
+	// matches the session's af path as a whole argv ELEMENT, true pre-exec
+	// (the reporter's positional args carry it) and post (argv[0] is it), so
+	// a reused pid can never satisfy it. The sentinel keeps its $$-unique
+	// name even after a refusal — a straggler from THIS attempt must still
+	// find it on whatever later run it finally wakes for.
 	//
 	// The setsid/nohup arm is the fallback for hosts with no persistent
 	// systemd user manager (containers, macOS, non-lingering users — W9.8
@@ -583,8 +597,15 @@ func (w *sandboxWorkspace) startAgentServer(timeout time.Duration) error {
 	// kill -0: systemd-run remains this shell's child until `wait` reaps it,
 	// and kill -0 answers true for a zombie.
 	launchPid := shellQuote(w.launchPIDPath())
+	// The cancel sentinel's name is unique to THIS launch attempt ($$ is the
+	// script's own pid), so a straggler child from a refused attempt can
+	// never confuse it with a later attempt's — and a later attempt's own
+	// rm never clears a predecessor's sentinel out from under a straggler.
+	cancel := shellQuote(w.launchPIDPath()+"-cancel.") + "$$"
 	launch := "af_pid=\n" +
 		"sd_live() { kill -0 \"$1\" 2>/dev/null || return 1; s=$(cat \"/proc/$1/stat\" 2>/dev/null) || return 0; s=${s##*) }; case \"$s\" in \"Z \"*) return 1 ;; esac; return 0; }\n" +
+		"expected=" + shellQuote(w.SessionDir+"/"+sshAfBinaryName) + "\n" +
+		"owns() { [ -r \"/proc/$1/cmdline\" ] || return 2; tr '\\000' '\\n' < \"/proc/$1/cmdline\" 2>/dev/null | grep -qxF -- \"$expected\"; }\n" +
 		"uid=$(id -u 2>/dev/null); rt=\"${XDG_RUNTIME_DIR:-/run/user/$uid}\"\n" +
 		"[ -S \"$rt/systemd/private\" ] || rt=\"/run/user/$uid\"\n" +
 		"if [ -S \"$rt/systemd/private\" ] && command -v systemd-run >/dev/null 2>&1; then\n" +
@@ -592,19 +613,30 @@ func (w *sandboxWorkspace) startAgentServer(timeout time.Duration) error {
 		"  if [ -f \"$linger\" ] || [ \"$(loginctl show-user -p Linger 2>/dev/null)\" = \"Linger=yes\" ]; then\n" +
 		"    nx=--expand-environment=no\n" +
 		"    if h=$(systemd-run --help 2>/dev/null); then case \"$h\" in *--expand-environment=*) ;; *) nx=;; esac; fi\n" +
-		"    rm -f " + launchPid + " " + launchPid + ".tmp\n" +
+		"    rm -f " + launchPid + " " + launchPid + ".tmp " + cancel + "\n" +
 		"    XDG_RUNTIME_DIR=\"$rt\" PATH=" + shellQuote(pathDir) + ":\"$PATH\" " + SessionPathDirEnv + "=" + shellQuote(pathDir) +
 		" systemd-run --user --scope --quiet $nx --unit=" + systemdUnitPart(w.SessionDir) + "-$$" +
-		" -- sh -c 'echo \"$$\" > \"$1.tmp\" && mv -f \"$1.tmp\" \"$1\" && shift && exec nohup \"$@\"' sh " + launchPid + " " + filteredInner +
+		" -- sh -c 'echo \"$$\" > \"$1.tmp\" && mv -f \"$1.tmp\" \"$1\" && shift && [ ! -f \"$1\" ] && shift && exec nohup \"$@\"' sh " + launchPid + " " + cancel + " " + filteredInner +
 		" >" + shellQuote(w.BannerPath()) + " 2>" + shellQuote(w.LogPath()) + " </dev/null &\n" +
 		"    sd=$!\n" +
 		"    n=0\n" +
-		"    while [ ! -s " + launchPid + " ] && sd_live \"$sd\"; do n=$((n+1)); [ \"$n\" -gt 100 ] && break; sleep 0.1; done\n" +
+		"    while [ ! -s " + launchPid + " ] && sd_live \"$sd\"; do n=$((n+1)); [ \"$n\" -gt \"${AF_LAUNCH_PID_POLL:-100}\" ] && break; sleep 0.1; done\n" +
 		"    if [ -s " + launchPid + " ]; then af_pid=$(cat " + launchPid + "); rm -f " + launchPid + " " + launchPid + ".tmp; fi\n" +
 		"    if [ -z \"$af_pid\" ]; then\n" +
 		"      if [ -s " + launchPid + ".tmp ] || sd_live \"$sd\"; then\n" +
-		"        tp=$(cat " + launchPid + ".tmp 2>/dev/null); kill -9 \"$sd\" 2>/dev/null\n" +
-		"        case \"$tp\" in ''|*[!0-9]*) ;; *) kill -9 \"$tp\" 2>/dev/null ;; esac\n" +
+		// Sentinel first: a child still pre-check exits on it; one already
+		// past it published its pid and the re-read below reaches it.
+		"        : > " + cancel + "; kill -9 \"$sd\" 2>/dev/null\n" +
+		"        i=0\n" +
+		"        while [ \"$i\" -lt 20 ]; do left=\n" +
+		"          for f in " + launchPid + " " + launchPid + ".tmp; do\n" +
+		"            tp=$(cat \"$f\" 2>/dev/null)\n" +
+		"            case \"$tp\" in ''|*[!0-9]*|0*) ;; *)\n" +
+		"              if kill -0 \"$tp\" 2>/dev/null; then owns \"$tp\" && kill -9 \"$tp\" 2>/dev/null || left=1; fi ;; esac\n" +
+		"          done\n" +
+		"          [ -z \"$left\" ] && break\n" +
+		"          sleep 0.1; i=$((i+1))\n" +
+		"        done\n" +
 		"        rm -f " + launchPid + " " + launchPid + ".tmp\n" +
 		"        echo \"af: the agent-server's systemd user scope was accepted but its pid could not be proven — the scope and its child were torn down\"\n" +
 		"        exit 1\n" +

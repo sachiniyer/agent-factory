@@ -56,8 +56,11 @@ func TestStartAgentServerDetachesWithSystemdOrSetsidWhenAvailable(t *testing.T) 
 }
 
 // A scope launch that was accepted but never reports its pid must not leave an
-// untracked child: the half-written record and systemd-run itself are killed
-// and the launch refuses rather than fall through to setsid beside it.
+// untracked child: the half-written record, the forked child and systemd-run
+// itself are all reached — the child through a cancel sentinel it re-checks
+// after publishing, and through a re-read of BOTH pidfile spellings gated by
+// an argv-element identity check (never a bare kill of a number a file held)
+// — and the launch refuses rather than fall through to setsid beside it.
 func TestStartAgentServerSystemdArmRefusesAnUnprovenScope(t *testing.T) {
 	var launch string
 	p := &sandboxProvisioner{runCommandFn: func(_ time.Duration, script string, _ io.Reader, _ bool) ([]byte, error) {
@@ -69,6 +72,14 @@ func TestStartAgentServerSystemdArmRefusesAnUnprovenScope(t *testing.T) {
 	assert.Contains(t, launch, `kill -9 "$sd"`, "a scope whose reporter never fired is torn down")
 	assert.Contains(t, launch, "exit 1", "an unproven scope pid refuses the launch")
 	assert.Contains(t, launch, ".tmp", "the pid file is published by rename, so a torn child never looks complete")
+	assert.Contains(t, launch, "launch-pid-cancel.'$$", "a per-attempt cancel sentinel stops a forked-but-unscheduled child")
+	assert.Contains(t, launch, `[ ! -f "$1" ]`, "the child re-checks the sentinel after the mv, before the exec")
+	assert.Contains(t, launch, "owns()", "the teardown's kill is session-identity checked, never a bare kill of a file's number")
+	assert.Contains(t, launch, "grep -qxF", "the identity is an exact argv ELEMENT, not a substring")
+	// The teardown re-reads both spellings — a child mv'd between the success
+	// check and the teardown is named by the pidfile, one still mid-echo by
+	// the tmp, and only systemd-run's own kill is unguarded.
+	assert.Contains(t, launch, "for f in ")
 }
 
 // The detach prefix, run through a real POSIX shell, must report the PID of the
@@ -152,7 +163,7 @@ func TestSystemdScopeLaunchReportsTheForkedChildsPID(t *testing.T) {
 		t.Skip("needs /proc")
 	}
 	runtimeDir := fakeSystemdRuntime(t)
-	shimDir, _ := fakeSystemdRun(t, "systemd-run: --expand-environment=")
+	shimDir, argvFile := fakeSystemdRun(t, "systemd-run: --expand-environment=")
 
 	sessionDir := t.TempDir()
 	launch := capturedLaunch(t, sessionDir)
@@ -169,6 +180,8 @@ func TestSystemdScopeLaunchReportsTheForkedChildsPID(t *testing.T) {
 	pid, err := strconv.Atoi(strings.TrimSpace(string(out)))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	require.FileExists(t, argvFile,
+		"the scope arm must have run — a silent setsid fallback would make every assertion below vacuous")
 	require.Eventually(t, func() bool {
 		cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
 		return err == nil && strings.HasPrefix(string(cmdline), "sleep\x00")
@@ -287,7 +300,12 @@ func TestLaunchFallsBackToSetsidWithoutAUserManagerSocket(t *testing.T) {
 	}
 	shimDir := t.TempDir()
 	// systemd-run exists but must never be invoked (no user manager socket).
-	require.NoError(t, os.WriteFile(filepath.Join(shimDir, "systemd-run"), []byte("#!/bin/sh\necho INVOKED >&2\nexit 99\n"), 0755))
+	// The marker file — not stderr, which the caller never sees — is the
+	// proof: the assertions below pass identically whether or not the shim
+	// ran unless its execution leaves evidence.
+	invoked := filepath.Join(shimDir, "invoked")
+	require.NoError(t, os.WriteFile(filepath.Join(shimDir, "systemd-run"),
+		[]byte("#!/bin/sh\necho ran > '"+invoked+"'\nexit 99\n"), 0755))
 	// A uid whose /run/user entry cannot exist, so the fallback lookup misses too.
 	require.NoError(t, os.WriteFile(filepath.Join(shimDir, "id"), []byte("#!/bin/sh\nif [ \"$1\" = \"-u\" ]; then echo 499999; else exec /usr/bin/id \"$@\"; fi\n"), 0755))
 
@@ -309,6 +327,7 @@ func TestLaunchFallsBackToSetsidWithoutAUserManagerSocket(t *testing.T) {
 		cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
 		return err == nil && strings.HasPrefix(string(cmdline), "sleep\x00")
 	}, 5*time.Second, 20*time.Millisecond, "the setsid arm ran the inner command")
+	assert.NoFileExists(t, invoked, "with no user-manager socket the systemd arm must not even probe systemd-run")
 	// The setsid arm's process is its own session leader — the detach the
 	// systemd-less host relies on.
 	stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
@@ -317,4 +336,65 @@ func TestLaunchFallsBackToSetsidWithoutAUserManagerSocket(t *testing.T) {
 	// Past comm: state, ppid, pgrp, session — the session field must be the pid.
 	require.GreaterOrEqual(t, len(fields), 4)
 	assert.Equal(t, strconv.Itoa(pid), fields[3], "the setsid arm's pid is its own session id")
+}
+
+// The refusal path, driven for real: the shim forks the payload child but
+// holds it off the CPU for a second, so the pidfile poll expires while a
+// LIVE, never-yet-scheduled scope child exists — the forked-child case a
+// bare `kill -9 "$sd"` could never reach (killing the systemd-run client
+// does not propagate into the scope). The launch must refuse AND no process
+// naming this session dir may be left standing: the straggler either found
+// the cancel sentinel or was identity-killed off the pidfile it published.
+func TestSystemdArmTeardownLeavesNoSurvivingChild(t *testing.T) {
+	if _, err := os.Stat("/proc/self/cmdline"); err != nil {
+		t.Skip("needs /proc")
+	}
+	runtimeDir := fakeSystemdRuntime(t)
+	shimDir := t.TempDir()
+	// systemd-run: linger/expand probes pass through, then it forks the real
+	// payload — behind a 1s delay so the poll expires with the child forked
+	// but not yet run — and stays alive waiting for it (sd_live stays true,
+	// which is what selects the refusal branch over the clean one).
+	shim := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"--help\" ]; then exit 0; fi\n" +
+		"while [ \"$1\" != \"--\" ]; do shift; done; shift\n" +
+		"sh -c 'sleep 1; exec \"$@\"' delayed \"$@\" &\n" +
+		"wait \"$!\"\n"
+	require.NoError(t, os.WriteFile(filepath.Join(shimDir, "systemd-run"), []byte(shim), 0755))
+
+	sessionDir := t.TempDir()
+	launch := capturedLaunch(t, sessionDir)
+
+	cmd := exec.Command("sh", "-c", launch)
+	cmd.Dir = sessionDir
+	cmd.Env = append(os.Environ(),
+		"PATH="+shimDir+":"+os.Getenv("PATH"),
+		"XDG_RUNTIME_DIR="+runtimeDir,
+		"AF_LINGER_FILE="+fakeLinger(t),
+		"AF_LAUNCH_PID_POLL=3", // 0.3s < the child's 1s delay → the refusal arm
+		"HOME="+sessionDir)
+	err := cmd.Run()
+	require.Error(t, err, "an unproven scope must refuse the launch, not report a pid")
+
+	// Let the delayed child wake and run its payload — then prove nothing
+	// carrying this session's dir in its argv survived. Any leaked `af` or
+	// `sleep` shows the sessionDir path in its cmdline either way.
+	require.Eventually(t, func() bool {
+		entries, err := os.ReadDir("/proc")
+		if err != nil {
+			return false
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if name[0] < '0' || name[0] > '9' {
+				continue
+			}
+			cmdline, err := os.ReadFile(filepath.Join("/proc", name, "cmdline"))
+			if err == nil && strings.Contains(string(cmdline), sessionDir) {
+				return false
+			}
+		}
+		return true
+	}, 5*time.Second, 50*time.Millisecond,
+		"a forked scope child survived the teardown as an untracked agent-server")
 }

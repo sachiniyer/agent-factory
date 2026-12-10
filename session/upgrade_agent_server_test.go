@@ -153,12 +153,16 @@ func TestReattachBindsTheOldBuildWhenTheUpgradeCannotStage(t *testing.T) {
 	inst, p, h := newLiveHost(t, agentServerProvedDead)
 	h.healthVersion = "1.0.0"
 	// The only candidate is the operator override, and the host reports the
-	// staged build as the wrong version — the verify gate refuses it.
+	// staged build as the wrong version — the verify gate refuses it. The sha
+	// must be VALID so the gate that fires is the version check, not the
+	// earlier digest check.
 	override := filepath.Join(t.TempDir(), "af-old")
 	require.NoError(t, os.WriteFile(override, []byte("operator build"), 0755))
 	p.sandboxBinary = override
 	h.binVersion = "2.0.0" // not the daemon's
-	h.binSHA = "f00f"
+	sha, err := sha256File(override)
+	require.NoError(t, err)
+	h.binSHA = sha
 
 	require.NoError(t, inst.ReattachSandbox())
 	assert.Empty(t, h.killScripts, "the live server is never stopped on a pre-stop failure")
@@ -172,6 +176,63 @@ func TestReattachBindsTheOldBuildWhenTheUpgradeCannotStage(t *testing.T) {
 	require.NotEmpty(t, h.linkTargets)
 	assert.Equal(t, shellQuote(h.afLinkTarget), h.linkTargets[len(h.linkTargets)-1],
 		"the failed stage restores the af link the running server launched from")
+}
+
+// When the af link's current target cannot even be read, the stage must not
+// run at all — a restore that cannot tell "not a symlink" from "couldn't say"
+// would rm -f the real link on a transient transport error. The old server
+// binds instead.
+func TestReattachBindsTheOldBuildWhenTheLinkCannotBeRead(t *testing.T) {
+	withDaemonVersion(t, "9.9.9")
+	inst, p, h := newLiveHost(t, agentServerProvedDead)
+	h.healthVersion = "1.0.0"
+	h.readlinkErr = true
+	stageableBinary(t, p, h)
+
+	require.NoError(t, inst.ReattachSandbox())
+	assert.False(t, h.staged, "no stage runs without a provable restore path")
+	assert.False(t, h.ran("rm -f "+shellQuote("/remote/af-sessions/x/af")),
+		"the real link must never be removed on a read failure")
+	assert.Empty(t, h.killScripts)
+	assert.NotNil(t, inst.remoteClient)
+	assert.Equal(t, "4242", p.remotePID)
+}
+
+// A stop signal that never left — 75 (identity unprovable) or 77 (the kill
+// call failed) — means the old server is still alive: the reattach binds it
+// like every other pre-stop skip instead of leaving the row Lost. 78 is the
+// different animal — the signal left and the process survived — and stays a
+// hard failure for the crash path to own.
+func TestReattachBindsTheOldBuildWhenTheStopIsRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		code    int
+		wantErr string
+	}{
+		{"identity unprovable", 75, ""},
+		{"kill call failed", 77, ""},
+		{"survived the signal", 78, "upgrade failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withDaemonVersion(t, "9.9.9")
+			inst, p, h := newLiveHost(t, agentServerProvedDead)
+			h.healthVersion = "1.0.0"
+			h.killExitCode = tc.code
+			stageableBinary(t, p, h)
+
+			err := inst.ReattachSandbox()
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				assert.False(t, h.ran("echo relaunched"), "the old server was never stopped — no relaunch")
+				assert.NotNil(t, inst.remoteClient, "the still-alive old build binds")
+				assert.Equal(t, "4242", p.remotePID)
+			} else {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+			}
+			require.NotEmpty(t, h.killScripts, "the stop was attempted")
+		})
+	}
 }
 
 // A row that never recorded its launch cannot be safely replaced — it binds

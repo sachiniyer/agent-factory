@@ -3,6 +3,7 @@ package session
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -68,9 +69,16 @@ type crashedHost struct {
 	// afLinkTarget is what `readlink <sessionDir>/af` answers — the build the
 	// running server was launched from — and linkTargets records the target
 	// of every `ln -sfn` the host ran, so a failed stage's link restore is
-	// observable.
+	// observable. readlinkErr makes the snapshot read itself fail (a
+	// transport error the restore path must not confuse with "not a link").
 	afLinkTarget string
 	linkTargets  []string
+	readlinkErr  bool
+	// killExitCode, when nonzero, is the exit status every signal-bearing
+	// script returns — a REAL *exec.ExitError produced by running sh — so a
+	// test can drive the refusal (75), kill-call failure (77) and
+	// survived-the-signal (78) exits the force-kill distinguishes.
+	killExitCode int
 	// unameS/unameM are what the fake host's `uname -s; uname -m` answers.
 	// They default to THIS runner's platform spelled the way uname reports
 	// it: a hardcoded "Linux" on a darwin runner would probe a foreign
@@ -176,6 +184,9 @@ func newCrashedHost(t *testing.T, probe string) (*Instance, *sandboxProvisioner,
 			// assert WHICH signal the server got.
 			h.killScripts = append(h.killScripts, script)
 			h.events = append(h.events, "kill")
+			if h.killExitCode != 0 {
+				return nil, exec.Command("sh", "-c", fmt.Sprintf("exit %d", h.killExitCode)).Run()
+			}
 			return nil, nil
 		case strings.HasPrefix(script, "uname -s"):
 			return []byte(h.unameS + "\n" + h.unameM + "\n"), nil
@@ -189,7 +200,10 @@ func newCrashedHost(t *testing.T, probe string) (*Instance, *sandboxProvisioner,
 			h.staged = true
 			h.events = append(h.events, "stream")
 			return nil, nil
-		case strings.HasPrefix(script, "readlink "):
+		case strings.Contains(script, "readlink "):
+			if h.readlinkErr {
+				return nil, errors.New("the transport dropped mid-read")
+			}
 			return []byte(h.afLinkTarget + "\n"), nil
 		case strings.HasPrefix(script, "ln -sfn"):
 			h.events = append(h.events, "link")

@@ -3,6 +3,7 @@ package session
 import (
 	"errors"
 	"fmt"
+	"os/exec"
 	"strings"
 	"time"
 
@@ -16,7 +17,10 @@ import (
 // agent-server still running the old one. The wire contract between the two
 // is versioned — the provision's own gate refuses to LAUNCH a build that is
 // not the daemon's — so a reattach that finds a skewed-but-answering server
-// replaces it in place: stage the daemon's binary, record the adoption debt,
+// replaces it in place. Skew is `!=`, in BOTH directions: an `af downgrade`
+// converges the row's live servers to the daemon's older build exactly the
+// same way, which is as destructive to them as an upgrade. The mechanics:
+// stage the daemon's binary, record the adoption debt,
 // stop the old process the way a crash would (SIGKILL, never SIGTERM — a
 // server that has adopted its workspace answers SIGTERM by destroying the
 // worktree, the tmux server and the agent's own process), then let the
@@ -26,9 +30,10 @@ import (
 
 // errAgentServerUpgradeSkipped marks an upgrade that stopped before the
 // running server was touched — the row predates restartable launches or
-// records no PID, the daemon's build could not be staged, or the debt could
-// not be recorded. The caller binds the still-running older build rather than
-// fail the reattach over a version it could not change.
+// records no PID, the daemon's build could not be staged, the debt could
+// not be recorded, or the stop signal itself was refused before it could
+// leave. The caller binds the still-running older build rather than fail
+// the reattach over a version it could not change.
 var errAgentServerUpgradeSkipped = errors.New("the in-place agent-server upgrade was not attempted")
 
 // agentServerVersionSkewed answers whether the live agent-server is a build
@@ -73,24 +78,34 @@ func (p *sandboxProvisioner) stageAgentServerBinaryForUpgrade() error {
 	// verify runs — harmless to a create, whose failure discards the session,
 	// but the upgrade's failure binds the still-running older server: a link
 	// left on a rejected build would break in-pane `af` and the next crash
-	// restart's exec. Capture the target first and put it back on failure.
-	before := w.sessionBinaryLinkTarget(sshShortStepTimeout)
+	// restart's exec. Capture the target first and put it back on failure —
+	// and if the target cannot even be READ, refuse to stage at all: a
+	// restore that cannot tell "not a symlink" from "couldn't read it" would
+	// rm -f a perfectly good link on a transient transport error.
+	before, err := w.sessionBinaryLinkTarget(sshShortStepTimeout)
+	if err != nil {
+		return fmt.Errorf("the session's af link cannot be snapshotted, so the stage's restore path is not safe: %w", err)
+	}
 	if err := p.stageRemoteBinary(w); err != nil {
 		w.restoreSessionBinaryLink(sshShortStepTimeout, before)
+		if p.sandboxBinary != "" {
+			return fmt.Errorf("%w — the sandbox.binary pin %s is what was staged; update or unset the pin to let the row converge", err, p.sandboxBinary)
+		}
 		return err
 	}
 	return nil
 }
 
-// sessionBinaryLinkTarget reads what the session's af path currently names —
-// "" when it is not a readable symlink, which the restore then treats as "no
-// link stood here" rather than a target to point at.
-func (w *sandboxWorkspace) sessionBinaryLinkTarget(timeout time.Duration) string {
-	out, err := w.shell.Run(timeout, "readlink "+shellQuote(w.AfPath()), nil, false)
+// sessionBinaryLinkTarget reads what the session's af path currently names.
+// "" with a nil error means it is definitively NOT a symlink (the restore
+// then removes nothing); an error means the host could not say — callers must
+// not treat that as "no link stood here" and rm the real thing.
+func (w *sandboxWorkspace) sessionBinaryLinkTarget(timeout time.Duration) (string, error) {
+	out, err := w.shell.Run(timeout, "if [ -L "+shellQuote(w.AfPath())+" ]; then readlink "+shellQuote(w.AfPath())+"; fi", nil, false)
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("%s: %w", strings.TrimSpace(string(out)), err)
 	}
-	return strings.TrimSpace(string(out))
+	return strings.TrimSpace(string(out)), nil
 }
 
 // restoreSessionBinaryLink puts back the af link target captured before a
@@ -154,6 +169,16 @@ func (p *sandboxProvisioner) upgradeAgentServer(expectedToken string, persist fu
 		return fmt.Errorf("%w: the upgrade could not be recorded before the live server was stopped: %v", errAgentServerUpgradeSkipped, err)
 	}
 	if err := p.forceKillAgentServer(); err != nil {
+		// 75 (identity unprovable — kill refused) and 77 (the kill call
+		// itself failed) both mean the signal never left: the old server is
+		// still alive, so this is the same pre-stop posture as the skips
+		// above — bind the build it runs rather than fail the reattach over
+		// a retryable state. 78 stays hard: the signal DID leave and the
+		// process survived it, which is a different thing entirely.
+		var ee *exec.ExitError
+		if errors.As(err, &ee) && (ee.ExitCode() == 75 || ee.ExitCode() == 77) {
+			return fmt.Errorf("%w: the running server refused or could not take the stop signal (exit %d) — it is still alive", errAgentServerUpgradeSkipped, ee.ExitCode())
+		}
 		return err
 	}
 	return p.restartAgentServer(expectedToken, persist)
