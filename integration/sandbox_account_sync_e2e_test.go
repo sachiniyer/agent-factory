@@ -66,7 +66,13 @@ func TestSandboxAccountSyncE2E(t *testing.T) {
 		t.Fatalf("register the fake account: %v", err)
 	}
 	registryCredPath := filepath.Join(acctDir, ".credentials.json")
-	writeFile(t, registryCredPath, `{"token":"e2e-fake-v1"}`, 0600)
+	// The fake credential keeps claude's shape — the reconcile's structural
+	// gate requires the format to parse and the account identity (accountUuid)
+	// to survive a refresh, so rotations keep it and change only the token.
+	cred := func(token string) string {
+		return `{"claudeAiOauth":{"accessToken":"` + token + `","refreshToken":"rt-` + token + `","expiresAt":4102444800000,"accountUuid":"e2e-acct-1"}}`
+	}
+	writeFile(t, registryCredPath, cred("e2e-fake-v1"), 0600)
 
 	h := &harness{t: t, bin: afBin, home: home, repo: repo}
 	t.Cleanup(func() { stopDaemons(t, afBin, home) })
@@ -97,7 +103,7 @@ func TestSandboxAccountSyncE2E(t *testing.T) {
 		return scopeDir("sync-a") != ""
 	})
 	dirA := scopeDir("sync-a")
-	if got := host.exec(t, "cat "+dirA+"/.credentials.json"); got != `{"token":"e2e-fake-v1"}` {
+	if got := host.exec(t, "cat "+dirA+"/.credentials.json"); got != cred("e2e-fake-v1") {
 		t.Fatalf("the synced credential on the host is %q", got)
 	}
 	if got := host.exec(t, "cat /root/.claude/.credentials.json 2>/dev/null"); got != "" {
@@ -114,7 +120,7 @@ func TestSandboxAccountSyncE2E(t *testing.T) {
 	dirB := scopeDir("sync-b")
 
 	// --- a refresh on A reaches the registry, then B, without a teardown ------
-	host.execOK(t, "printf '%s' '{\"token\":\"e2e-rotated-v2\"}' > "+dirA+"/.credentials.json")
+	host.execOK(t, "printf '%s' '"+strings.ReplaceAll(cred("e2e-rotated-v2"), "'", "'\\''")+"' > "+dirA+"/.credentials.json")
 	waitFor(t, "the refresh to be written back to the registry", 90*time.Second, func() bool {
 		raw, err := os.ReadFile(registryCredPath)
 		return err == nil && strings.Contains(string(raw), "e2e-rotated-v2")
@@ -130,7 +136,7 @@ func TestSandboxAccountSyncE2E(t *testing.T) {
 	})
 	// The fan-out still works with A gone: B's own rotation round-trips and
 	// lands back in the registry.
-	host.execOK(t, "printf '%s' '{\"token\":\"e2e-rotated-v3\"}' > "+dirB+"/.credentials.json")
+	host.execOK(t, "printf '%s' '"+strings.ReplaceAll(cred("e2e-rotated-v3"), "'", "'\\''")+"' > "+dirB+"/.credentials.json")
 	waitFor(t, "session B's refresh to be written back", 90*time.Second, func() bool {
 		raw, err := os.ReadFile(registryCredPath)
 		return err == nil && strings.Contains(string(raw), "e2e-rotated-v3")

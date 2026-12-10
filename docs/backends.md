@@ -1652,12 +1652,21 @@ config, so the host's own login is neither read nor replaced.
   last time, then removes the scope. A refresh that loses the race stays on the host
   and is discarded with the session.
 - **Refreshes reach every live session on the account.** On a ticker the daemon
-  reconciles each live session's scope: the same bounded pull commits a refresh
-  its agent wrote, and where the registry then holds something newer — another
-  session's committed refresh — it is pushed into this scope. The push is
+  reconciles each live session's scope: the bounded pull commits a refresh its
+  agent wrote, and where the registry then holds something newer — another
+  session's committed refresh — it is pushed into this scope. A pull commit is
+  gated twice before it can land: the pulled file must look like a refresh of
+  that account — it must parse as the agent's format and carry the same
+  identity fields as the registry copy, so garbage or another account's token
+  is refused, logged, and never reaches a sibling session — and the host must
+  still hold the live send licence, so a host taken off the list keeps a
+  reachable, removable scope but commits nothing and is sent nothing new. The
+  push is
   conditional and lossless: the host moves each destination aside, re-proves
   the displaced file's digest against what the pull observed, then links the
-  staged copy into the emptied path — rename and hard-link, both atomic — so
+  staged copy into the emptied path — atomic no-clobber, with the same
+  guarantee on filesystems without hard links (a noclobber create, never a
+  rename that could clobber) — so
   an agent write at any point in the window either fails the re-proof or wins
   the path back. No host-side write is ever silently clobbered: the
   stale-never-wins rule runs in both directions. A credential the agent
@@ -1665,13 +1674,12 @@ config, so the host's own login is neither read nor replaced.
   same way (absence needs no proof, since nothing is overwritten). Each session
   converges independently under its own lock, the registry is the hub, and first
   committer wins; propagation takes on the order of a reconcile tick rather than
-  a session lifetime. The push asks the send licence again, so a host the
-  operator removed from the list still reads back and removes but is sent
-  nothing new. A reconcile never runs during a teardown, a swap, or any moment
+  a session lifetime. A reconcile never runs during a teardown, a swap, or any moment
   the account's identity is in doubt (an in-flight swap's durable record fences
   it), and a workspace rebuilt after a daemon restart re-arms its baseline
-  wherever host and registry already agree — a divergence with no baseline is
-  still skipped rather than guessed.
+  wherever host and registry already agree — where they diverge and no
+  baseline can order them, the registry is the designated authority and the
+  scope converges to its copy, so a file can never silently stop syncing.
 - **`handoff --account` and limit failover work on a listed host.** The new account is
   staged beside the live scope while the old agent still runs; the agent-server then
   stops the agent, moves the old scope aside, moves the new one into place and starts
@@ -1748,9 +1756,12 @@ and the web view until a later provision or account swap places every file.
 
 Not yet built: an opt-in for `provision_cmd` (remote-hook) hosts — they are not
 `[hosts.<name>]` entries, so an account is never synced to one. The decided
-shape is a `[hook_credentials]` table with a boolean per agent, settable only
-in the global config or a personal project config (a checked-in value is a load
-error); see the tracking comment on #5571.
+shape is a `[hook_credentials]` table holding exactly two booleans —
+`agent = true` gates agent-credential sync to `provision_cmd` hosts for
+whichever agent the session runs, and `push` (added by a separate lane) does
+the same for push credentials. It is settable only in the global config or a
+personal project config (a checked-in value is a load error); see the tracking
+comment on #5571.
 
 ## Push credentials (listed hosts)
 

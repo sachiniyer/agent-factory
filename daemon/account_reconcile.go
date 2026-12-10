@@ -102,7 +102,8 @@ dispatch:
 			<-sem
 			continue
 		}
-		if _, ok := m.beginBackgroundMutation(); !ok {
+		stop, ok := m.beginBackgroundMutation()
+		if !ok {
 			remoteReconcilesActive.Delete(inst)
 			<-sem
 			continue
@@ -113,7 +114,7 @@ dispatch:
 			defer wg.Done()
 			defer remoteReconcilesActive.Delete(inst)
 			defer func() { <-sem }()
-			_ = inst.ReconcileSyncedAccount()
+			_ = inst.ReconcileSyncedAccount(stop)
 		}(inst)
 	}
 	finished := make(chan struct{})

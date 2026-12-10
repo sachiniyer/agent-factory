@@ -57,6 +57,15 @@ type sandboxWorkspace struct {
 	// only — a process with no baseline writes nothing back.
 	syncedVersion map[string]string
 
+	// skipWarned rate-limits the reconcile's per-file skip warnings: one warn
+	// per file per distinct digest, so a permanently-refused file warns once
+	// and a churning file warns per rotation it never committed — never once
+	// per tick.
+	skipWarned map[string]string
+	// reconcileWarnedAt throttles the pass-level warnings (remote errors, a
+	// stuck push) the same way on a time basis.
+	reconcileWarnedAt time.Time
+
 	// restored marks a workspace rebuilt from the session row by
 	// restoreAccountWorkspace after a daemon restart rather than provisioned
 	// this process's life: its spec carries only the durable fields the row

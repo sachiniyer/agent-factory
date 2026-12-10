@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/sachiniyer/agent-factory/log"
 )
@@ -206,7 +207,7 @@ func recordedAccountHost(opts InstanceOptions, resolvedListedHost string) string
 // the durable in-flight swap record (its indeterminate arm is when the host's
 // live scope can no longer be proven to belong to the recorded account).
 // A skipped tick loses nothing: the next one re-derives everything.
-func (i *Instance) ReconcileSyncedAccount() error {
+func (i *Instance) ReconcileSyncedAccount(stop <-chan struct{}) error {
 	p := i.sandboxProvisioner()
 	if p == nil {
 		return nil
@@ -228,15 +229,35 @@ func (i *Instance) ReconcileSyncedAccount() error {
 	if w == nil || w.spec.Account.Dir == "" {
 		return nil
 	}
-	res, err := w.reconcileAccount(sshShortStepTimeout)
+	res, err := w.reconcileAccount(sshShortStepTimeout, stop)
 	if err != nil {
-		log.WarningLog.Printf("reconciling synced account %q on %q failed: %v", w.spec.Account.Name, i.Title, err)
+		w.warnReconcile("reconciling synced account %q on %q failed: %v", w.spec.Account.Name, i.Title, err)
 		return err
 	}
-	if res.Written > 0 || len(res.Adopted) > 0 || len(res.Pushed) > 0 ||
-		len(res.Skipped) > 0 || len(res.PushSkipped) > 0 || res.PushErr != nil {
+	if res.Written > 0 || len(res.Adopted) > 0 || len(res.Pushed) > 0 {
+		// Real movement always reports — a committed refresh, a re-armed
+		// baseline, a converged file is the news the loop exists to make.
 		log.InfoLog.Printf("reconciled synced account %q on %q: wrote back %d, adopted %v, pushed %v, skipped %v, push-skipped %v, push error %v",
 			w.spec.Account.Name, i.Title, res.Written, res.Adopted, res.Pushed, res.Skipped, res.PushSkipped, res.PushErr)
+	} else if len(res.Skipped) > 0 || len(res.PushSkipped) > 0 || res.PushErr != nil {
+		// A stuck or refused pass is worth surfacing, but not once per tick.
+		w.warnReconcile("reconcile on synced account %q on %q could not move everything: skipped %v, push-skipped %v, push error %v",
+			w.spec.Account.Name, i.Title, res.Skipped, res.PushSkipped, res.PushErr)
 	}
 	return nil
+}
+
+// reconcileWarnQuiet is the throttle on the pass-level reconcile warnings: a
+// session whose host is unreachable, delisted or stuck warns at most this
+// often rather than once per reconcile interval.
+const reconcileWarnQuiet = 10 * time.Minute
+
+// warnReconcile rate-limits the pass-level warnings to one per quiet window.
+// w is the session's workspace, so the throttle is per session, not global.
+func (w *sandboxWorkspace) warnReconcile(format string, args ...any) {
+	if time.Since(w.reconcileWarnedAt) < reconcileWarnQuiet {
+		return
+	}
+	w.reconcileWarnedAt = time.Now()
+	log.WarningLog.Printf(format, args...)
 }
