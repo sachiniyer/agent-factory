@@ -87,6 +87,29 @@ func TestMailRouteError_Handler404SurfacesItsRefusal(t *testing.T) {
 	assert.Equal(t, sentinel, mailRouteError("CheckMail", sentinel))
 }
 
+// Every list-returning mail verb prints `[]` for "nothing to show", never
+// `null` — gob decoding loses the store's empty-vs-nil distinction, and JSON
+// output is the contract (#8248 review F3). Pinned through marshalHuman, the
+// bare-output print path.
+func TestMailListOrEmpty_PrintsBracketsNotNull(t *testing.T) {
+	var msgs []mail.Message // gob's empty decode: nil
+	out, err := marshalHuman(mailMessagesOrEmpty(msgs), "  ")
+	require.NoError(t, err)
+	assert.Equal(t, "[]", string(out))
+
+	var recips []string // send's / a message's recipients field the same way
+	out, err = marshalHuman(mailListOrEmpty(recips), "  ")
+	require.NoError(t, err)
+	assert.Equal(t, "[]", string(out))
+
+	// A message's own recipients field normalizes the same way inside a list.
+	one := []mail.Message{{ID: "01A"}}
+	out, err = marshalHuman(mailMessagesOrEmpty(one), "  ")
+	require.NoError(t, err)
+	assert.Contains(t, string(out), `"id": "01A"`)
+	assert.Contains(t, string(out), `"recipients": []`)
+}
+
 func TestMailVerbGuard_RefusesRemoteTarget(t *testing.T) {
 	t.Setenv("AF_DAEMON_URL", "http://box.example:8443")
 	err := mailVerbGuard("af mail check")

@@ -199,6 +199,28 @@ const (
 	mailCheckAdmissionPoll = 250 * time.Millisecond
 )
 
+// mailListOrEmpty normalizes a response's list field to non-nil so every
+// mail verb prints `[]` for "nothing to show", never `null`. Gob decoding
+// loses the empty-vs-nil distinction the store kept, and JSON output is the
+// contract — a script checking `.messages == []` must not trip on `null`.
+func mailListOrEmpty[T any](v []T) []T {
+	if v == nil {
+		return []T{}
+	}
+	return v
+}
+
+// mailMessagesOrEmpty is mailListOrEmpty for a message list plus each
+// message's own recipients — a stored message always has recipients, so the
+// inner normalize only guarantees the `[]` shape, never invents data.
+func mailMessagesOrEmpty(msgs []mail.Message) []mail.Message {
+	msgs = mailListOrEmpty(msgs)
+	for i := range msgs {
+		msgs[i].Recipients = mailListOrEmpty(msgs[i].Recipients)
+	}
+	return msgs
+}
+
 // mailVerbGuard refuses a remote target in-verb (classRefusedInVerb): the
 // mailbox lives on this machine's daemon until the sandbox callback wiring
 // lands, so --daemon-url must not read or write this machine's mail while
@@ -397,6 +419,7 @@ var mailSendCmd = &cobra.Command{
 				ReplyTo:   mailSendReplyToFlag,
 				Payload:   payload,
 			}, &resp)
+			resp.Recipients = mailListOrEmpty(resp.Recipients)
 			return resp, err
 		})
 	},
@@ -436,7 +459,7 @@ var mailCheckCmd = &cobra.Command{
 			}, &resp); err != nil {
 				return nil, err
 			}
-			return resp.Messages, nil
+			return mailMessagesOrEmpty(resp.Messages), nil
 		})
 	},
 }
@@ -479,7 +502,7 @@ var mailListCmd = &cobra.Command{
 			}, &resp); err != nil {
 				return nil, err
 			}
-			return resp.Messages, nil
+			return mailMessagesOrEmpty(resp.Messages), nil
 		})
 	},
 }
@@ -506,6 +529,7 @@ var mailShowCmd = &cobra.Command{
 			}, &resp); err != nil {
 				return nil, err
 			}
+			resp.Recipients = mailListOrEmpty(resp.Recipients)
 			return resp, nil
 		})
 	},
