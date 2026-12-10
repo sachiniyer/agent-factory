@@ -43,6 +43,13 @@ type instanceData struct {
 	Worktree struct {
 		WorktreePath string `json:"worktree_path"`
 	} `json:"worktree"`
+	// Paused/Resuming are the durable idle-pause marker and the in-flight
+	// resume flag (session.InstanceData, #5571 W11).
+	Paused *struct {
+		Since  string `json:"since"`
+		Reason string `json:"reason"`
+	} `json:"paused"`
+	Resuming bool `json:"resuming"`
 }
 
 func TestBlackBoxCLIDaemonLifecycle(t *testing.T) {

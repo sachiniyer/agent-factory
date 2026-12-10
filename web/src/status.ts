@@ -142,6 +142,30 @@ export function unreachableDetail(s: SessionData, now: Date = new Date()): strin
   return `unreachable ${formatPaneChurnAge(since, now)} ago · ${u.error}`;
 }
 
+/** Row detail for a deliberately suspended remote-hook session (#5571 W11):
+ *  static text like the outage detail, mirroring the TUI's "paused <age> ago ·
+ *  <reason>" / "resuming paused sandbox" (render.go). It outranks the idle
+ *  detail — the pause is why nothing on the row moves. Returns "" when the
+ *  marker is absent or its timestamp malformed, so a half-projection renders
+ *  nothing rather than a claim. */
+export function pausedDetail(s: SessionData, now: Date = new Date()): string {
+  const p = s.paused;
+  if (!p) {
+    return "";
+  }
+  if (s.resuming) {
+    return "resuming paused sandbox";
+  }
+  const since = p.since ? new Date(p.since) : null;
+  if (!since || Number.isNaN(since.getTime())) {
+    return "";
+  }
+  const reason = p.reason?.trim() ?? "";
+  return reason === ""
+    ? `paused ${formatPaneChurnAge(since, now)} ago`
+    : `paused ${formatPaneChurnAge(since, now)} ago · ${reason}`;
+}
+
 function formatPaneChurnAge(churn: Date, now: Date): string {
   return formatDuration(now.getTime() - churn.getTime());
 }
@@ -629,6 +653,11 @@ export function rowTitle(s: SessionData): string {
   // [model changed]; only a complete since/error pair earns it.
   if (s.unreachable?.since && s.unreachable?.error) {
     title = "[unreachable] " + title;
+  }
+  // Same slot, same static-text rule (#5571 W11): [resuming] wins while the
+  // wake is in flight so the row says which way the state is moving.
+  if (s.paused) {
+    title = (s.resuming ? "[resuming] " : "[paused] ") + title;
   }
   if (s.model_change) {
     title = "[model changed] " + title;

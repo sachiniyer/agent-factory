@@ -10,9 +10,11 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/sachiniyer/agent-factory/agentproto"
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/proctree"
 	"github.com/sachiniyer/agent-factory/internal/runtimetoken"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session"
@@ -478,6 +480,9 @@ func (hs *headlessServer) newMux() *http.ServeMux {
 	mux.HandleFunc("/v1/agent/snapshot", rpcHandler(hs.Snapshot))
 	mux.HandleFunc("/v1/agent/preview", rpcHandler(hs.Preview))
 	mux.HandleFunc("/v1/agent/alive", rpcHandler(hs.Alive))
+	// Internal like the rest of /v1/agent/* — the daemon's idle-pause evaluator
+	// samples it twice over pause_after (#5571 W11).
+	mux.HandleFunc("/v1/agent/cpu", rpcHandler(hs.TreeCPU))
 	mux.HandleFunc("/v1/agent/send-prompt", rpcHandler(hs.SendPrompt))
 	// The #7545 staged-draft recheck, ferried for the daemon's watch (#7546).
 	// Internal like the rest of /v1/agent/* — daemon-to-agent-server only,
@@ -573,6 +578,10 @@ var agentServerWireFeatures = []string{
 	// "tab-restore-retry": POST /v1/agent/restore-tabs, the same rebind on a
 	// running server (#6235).
 	session.TabRestoreRetryFeature,
+	// "tree-cpu": POST /v1/agent/cpu — the workspace process tree's cumulative
+	// CPU clock, the idle-pause evaluator's "is it working" evidence (#5571
+	// W11).
+	session.TreeCPUFeature,
 }
 
 // agentHealthResponse is GET /v1/health's payload: liveness, the build version
@@ -775,6 +784,91 @@ func (hs *headlessServer) Alive(_ struct{}, resp *agentAliveResponse) error {
 		return err
 	}
 	resp.Alive = alive
+	return nil
+}
+
+// agentCPUResponse is POST /v1/agent/cpu's payload (#5571 W11) — this
+// workspace's process tree cumulative CPU clock as of AtUnix. Two samples over
+// the evaluator's window give the "is the tree working" rate; a one-shot
+// percentage would smear tab churn. Processes rides along so the daemon can
+// log what it measured.
+type agentCPUResponse struct {
+	CPUSeconds float64 `json:"cpu_seconds"`
+	AtUnix     int64   `json:"at_unix"`
+	Processes  int     `json:"processes"`
+}
+
+// TreeCPU is the evidence route the daemon's idle-pause evaluator samples over
+// pause_after. The workspace's process tree is NOT this server's own subtree:
+// tmux daemonizes (its server reparents to init), so the panes — every shell
+// tab, process tab and agent — hang under the workspace's tmux server, rooted
+// here by the instance's pinned (pid, startID) server evidence and verified
+// against the live snapshot so a recycled pid cannot pull a foreign tree in.
+// Pane roots are session leaders, so the walk unions each leader's session
+// members as well: a build orphaned to init still burns this workspace's CPU.
+//
+// Any unreadable process fails the whole probe: an unmeasurable subtree is not
+// a quiet one. The caller treats a failure exactly like a missing route —
+// "CPU unknown" — and an unknown reading is never eligible to pause, so the
+// honest answer is the error, not a partial sum.
+func (hs *headlessServer) TreeCPU(_ struct{}, resp *agentCPUResponse) error {
+	snap, err := proctree.Snapshot()
+	if err != nil {
+		return fmt.Errorf("cpu probe: %w", err)
+	}
+	seen := map[int]bool{}
+	var tree []proctree.Process
+	addTree := func(root int) {
+		for _, p := range proctree.TreeOf(snap, root) {
+			if !seen[p.PID] {
+				seen[p.PID] = true
+				tree = append(tree, p)
+			}
+		}
+	}
+	addTree(os.Getpid())
+	// The workspace half. Missing evidence, a server absent from the
+	// snapshot, or a pid that no longer names the recorded instance all mean
+	// the same thing: the pane tree cannot be positively identified — it may
+	// be quiet, or orphaned off the dead server and still busy. Unmeasurable
+	// is an error here too, for the same reason an unreadable proc is.
+	if hs.inst == nil {
+		return fmt.Errorf("cpu probe: no workspace instance is bound")
+	}
+	serverPID, serverStartID, ok := hs.inst.RuntimeServerIdentity()
+	if !ok {
+		return fmt.Errorf("cpu probe: no tmux server identity was recorded for the workspace")
+	}
+	server, live := snap[serverPID]
+	if !live || server.StartID != serverStartID {
+		return fmt.Errorf("cpu probe: the workspace tmux server (pid %d) is gone or recycled — its pane tree cannot be identified", serverPID)
+	}
+	addTree(serverPID)
+	// Pane descendants orphaned to init keep their pane root's kernel SID
+	// (proctree.Process.SID): union every session leader's members so they
+	// cannot escape measurement the way they escape the ppid walk.
+	for _, p := range append([]proctree.Process(nil), tree...) {
+		if p.SID <= 0 || p.SID != p.PID {
+			continue
+		}
+		for _, m := range proctree.SessionMembers(snap, p.SID) {
+			if !seen[m.PID] {
+				seen[m.PID] = true
+				tree = append(tree, m)
+			}
+		}
+	}
+	var total time.Duration
+	for _, p := range tree {
+		cpu, err := proctree.CPUTime(p)
+		if err != nil {
+			return fmt.Errorf("cpu probe: pid %d (%s): %w", p.PID, p.Comm, err)
+		}
+		total += cpu
+	}
+	resp.CPUSeconds = total.Seconds()
+	resp.AtUnix = time.Now().Unix()
+	resp.Processes = len(tree)
 	return nil
 }
 

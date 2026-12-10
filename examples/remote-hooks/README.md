@@ -13,6 +13,8 @@ For the full protocol specification and a ready-to-use reference `launch.sh`, se
 |---|---|
 | `launch.sh` | Provision the workspace, start an `af agent-server`, echo its `{url,token}` |
 | `delete.sh` | Tear the provisioned sandbox back down |
+| `pause.sh` | *(optional)* Suspend a session af judged idle — preserves memory/processes/files |
+| `resume.sh` | *(optional, required with `pause.sh`)* Wake it; exit 0 only once reachable |
 
 `launch.sh`'s **stdout carries that `{url,token}` object and nothing else** — put
 progress on stderr, and redirect anything you background (`mytunnel >/dev/null
@@ -42,4 +44,10 @@ backend = "hook"
 [remote_hooks]
 launch_cmd = "./.agent-factory/hooks/launch.sh"
 delete_cmd = "./.agent-factory/hooks/delete.sh"
+
+# Optional idle pause — af quiesces the session, runs pause.sh, and resumes
+# it with resume.sh before the next operation. See docs/remote-hooks.md.
+# pause_cmd = "./.agent-factory/hooks/pause.sh"
+# resume_cmd = "./.agent-factory/hooks/resume.sh"
+# pause_after = "15m"
 ```

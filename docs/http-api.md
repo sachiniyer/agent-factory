@@ -648,6 +648,29 @@ target account and `from` the outgoing one (omitted for the ambient
 identity); the rest is recovery bookkeeping that consumers should treat as
 opaque rather than a vocabulary.
 
+### Session pause state
+
+Two `<session>` fields report the [remote-hook idle pause](remote-hooks.md#pause_cmd--resume_cmd--the-idle-pause)
+(#5571), which applies only to sessions on the `hook` backend whose repo
+configures `remote_hooks.pause_cmd`:
+
+**`paused`** (object, omitted when the session is not suspended) —
+`{ "since": "<RFC 3339>", "reason": "<why af paused it>" }`. The marker is
+durable: it survives a daemon restart, and a paused session is deliberately
+unreachable — the daemon suspended it on purpose — so it is never probed and
+never reported Lost. `reason` is a human-readable one-liner such as
+`idle for 15m`; it is diagnostic text, not a vocabulary to branch on.
+
+**`resuming`** (boolean, omitted when false) — a pause→awake transition is in
+flight: `resume_cmd` is running or the transport is rebuilding. Resuming a
+cold worker can take minutes, so clients should render this as a state, not
+a spinner wait. Process-local like `in_flight_op` — a row read off disk or
+after a daemon restart reports `paused` only.
+
+Any operation that needs the remote — attach, preview, send-prompt, tab ops,
+task or mail delivery, handoff, restore, archive — waits for a resumed row
+before proceeding; `kill` is the exception and never resumes first.
+
 ### Session warnings
 
 Session objects also carry daemon-projected warnings as additive,

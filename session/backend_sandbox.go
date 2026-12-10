@@ -255,6 +255,13 @@ type sandboxProvisioner struct {
 	// stoppedChanLocked because reap-only provisioners never spawn one.
 	stopped   bool
 	stoppedCh chan struct{}
+	// paused is the reversible cousin of stopped (#5571 W11): the idle-pause
+	// suspend latches it while it kills the live tunnel generation, so the
+	// spawn gate (provisionTunnelChild) and the supervisor exit instead of
+	// re-dialing — without touching stopped, which must stay one-way because a
+	// stopped provisioner may already have been reaped. resumeTransport lifts
+	// it so the reattach can re-dial. Guarded by reapMu.
+	paused bool
 
 	// runCtx, when set, parents every command Run starts, so cancelling it kills
 	// the ssh process group. nil means context.Background (a create, which must

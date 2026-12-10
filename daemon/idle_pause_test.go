@@ -1,0 +1,346 @@
+package daemon
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/testguard"
+	"github.com/sachiniyer/agent-factory/session"
+)
+
+// The idle-pause evaluator (#5571 W11): the conjunctive idle verdict must hold
+// CONTINUOUSLY for pause_after, measured against a real repo config, a real
+// (httptest) agent-server, and a real pause_cmd script — never by mocking the
+// legs themselves. nowFunc is the time seam the window math reads.
+
+// idlePauseFixture is a hook repo: git checkout + .agent-factory/config.toml
+// declaring remote_hooks with pause/resume scripts that log into dir.
+type idlePauseFixture struct {
+	dir    string
+	repo   string
+	repoID string
+	pause  string
+	resume string
+}
+
+func (fx *idlePauseFixture) log(name string) string { return filepath.Join(fx.dir, name) }
+
+func (fx *idlePauseFixture) ran(t *testing.T, name string) bool {
+	t.Helper()
+	_, err := os.Stat(fx.log(name))
+	return err == nil
+}
+
+func newIdlePauseFixture(t *testing.T, pauseAfter, pauseBody, resumeBody string) *idlePauseFixture {
+	t.Helper()
+	t.Setenv("AGENT_FACTORY_HOME", filepath.Join(testguard.CanonicalTempDir(t), "af-home"))
+	require.NoError(t, config.SaveConfig(config.DefaultConfig()))
+	repo := setupControlRepo(t)
+	project, err := config.RegisterProject(repo)
+	require.NoError(t, err)
+	dir := t.TempDir()
+	fx := &idlePauseFixture{
+		dir:    dir,
+		repo:   repo,
+		repoID: project.ID,
+		pause:  filepath.Join(dir, "pause.sh"),
+		resume: filepath.Join(dir, "resume.sh"),
+	}
+	launch := filepath.Join(dir, "launch.sh")
+	del := filepath.Join(dir, "delete.sh")
+	writePauseScript(t, launch, `echo '{"url":"http://127.0.0.1:1","token":"t"}'`)
+	writePauseScript(t, del, fmt.Sprintf(`echo "$name" >> '%s'`, fx.log("delete-ran.log")))
+	writePauseScript(t, fx.pause, fmt.Sprintf(`echo "$name" >> '%s'
+%s`, fx.log("pause-ran.log"), pauseBody))
+	writePauseScript(t, fx.resume, fmt.Sprintf(`echo "$name" >> '%s'
+%s`, fx.log("resume-ran.log"), resumeBody))
+
+	cfgDir := filepath.Join(repo, config.InRepoConfigDirName)
+	require.NoError(t, os.MkdirAll(cfgDir, 0o755))
+	body := fmt.Sprintf(`backend = "hook"
+
+[remote_hooks]
+launch_cmd = %q
+delete_cmd = %q
+pause_cmd = %q
+resume_cmd = %q
+pause_after = %q
+`, launch, del, fx.pause, fx.resume, pauseAfter)
+	require.NoError(t, os.WriteFile(filepath.Join(cfgDir, config.TomlConfigFileName), []byte(body), 0o644))
+	return fx
+}
+
+// writePauseScript emits an executable that accepts --name <slug> like every
+// hook script, then runs body.
+func writePauseScript(t *testing.T, path, body string) {
+	t.Helper()
+	const preamble = `#!/usr/bin/env bash
+name=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --name) name="$2"; shift 2;;
+    *) shift;;
+  esac
+done
+`
+	require.NoError(t, os.WriteFile(path, []byte(preamble+body), 0o755))
+}
+
+// cpuScriptServer is the session's agent-server: /v1/agent/cpu answers the
+// scripted cumulative-clock readings in order (repeating the last), /v1/agent
+// /alive answers up. Reading the tree's clock from the SERVER's own at_unix
+// means two samples never depend on clock agreement between af and the host.
+type cpuScriptServer struct {
+	readings []map[string]any
+	calls    atomic.Int32
+	srv      *httptest.Server
+	alive    atomic.Int32
+}
+
+func newCPUScriptServer(t *testing.T, readings []map[string]any) *cpuScriptServer {
+	c := &cpuScriptServer{readings: readings}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/agent/cpu", func(w http.ResponseWriter, r *http.Request) {
+		n := int(c.calls.Add(1)) - 1
+		if n >= len(c.readings) {
+			n = len(c.readings) - 1
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": c.readings[n], "error": nil})
+	})
+	mux.HandleFunc("/v1/agent/alive", func(w http.ResponseWriter, r *http.Request) {
+		c.alive.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"alive": true}, "error": nil})
+	})
+	mux.HandleFunc("/v1/health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"ok": true, "features": []string{session.TreeCPUFeature}}, "error": nil})
+	})
+	c.srv = httptest.NewServer(mux)
+	t.Cleanup(c.srv.Close)
+	return c
+}
+
+// hookInstance builds a hook-backend session whose transport is wired to srv.
+// The provision factory stands in for launch_cmd: an inert HookBackend plus
+// the endpoint and a counting teardown, exactly the shape a provision returns.
+func (fx *idlePauseFixture) hookInstance(t *testing.T, srv *cpuScriptServer, title string) *session.Instance {
+	t.Helper()
+	restore := session.SetProvisionResultFactoryForTest(func(opts session.InstanceOptions, absPath string, kind session.BackendKind) (session.ProvisionResult, error) {
+		return session.ProvisionResult{
+			Backend:  &session.HookBackend{},
+			Endpoint: &session.AgentServerEndpoint{URL: srv.srv.URL, Token: "test-token"},
+			Teardown: func() error { return nil },
+		}, nil
+	})
+	t.Cleanup(restore)
+	inst, err := session.NewInstance(session.InstanceOptions{
+		Title:   title,
+		Path:    fx.repo,
+		Program: "claude",
+		Backend: session.BackendHook,
+	})
+	require.NoError(t, err)
+	return inst
+}
+
+// seedStorage writes inst's row to the repo's instances.json so the suspend's
+// targeted persistInstanceData lands on a real record.
+func (fx *idlePauseFixture) seedStorage(t *testing.T, inst *session.Instance) {
+	t.Helper()
+	raw, err := json.Marshal([]session.InstanceData{inst.ToInstanceData().ForStorage()})
+	require.NoError(t, err)
+	require.NoError(t, config.SaveRepoInstances(fx.repoID, raw))
+}
+
+// evalOnce runs one evaluator pass over the instance (synchronously — the
+// production pass is a goroutine off the status tick; the legs are identical).
+func (fx *idlePauseFixture) evalOnce(m *Manager, inst *session.Instance) {
+	m.evaluateIdlePause(fx.repoID, inst)
+}
+
+func cpuReading(seconds float64, at time.Time) map[string]any {
+	return map[string]any{"cpu_seconds": seconds, "at_unix": at.Unix(), "processes": 4}
+}
+
+func TestIdlePauseEvaluatorNeverPausesAWorkingAgent(t *testing.T) {
+	fx := newIdlePauseFixture(t, "50ms", "exit 0", "exit 0")
+	srv := newCPUScriptServer(t, []map[string]any{cpuReading(10, time.Now())})
+	inst := fx.hookInstance(t, srv, "worker")
+	inst.SetStatusForTest(session.Running) // agent mid-turn — the #1 never-pause
+	m := &Manager{cfg: &config.Config{}, instances: map[string]*session.Instance{}}
+
+	for n := 0; n < 4; n++ {
+		fx.evalOnce(m, inst)
+		time.Sleep(20 * time.Millisecond)
+	}
+	assert.False(t, inst.IsPaused())
+	assert.False(t, fx.ran(t, "pause-ran.log"))
+	_, have := idlePauseEvidenceMap.Load(inst)
+	assert.False(t, have, "a working agent never opens an idle window")
+}
+
+func TestIdlePauseEvaluatorUnknownCPUNeverPauses(t *testing.T) {
+	fx := newIdlePauseFixture(t, "50ms", "exit 0", "exit 0")
+	// The agent-server does not serve /v1/agent/cpu — the probe errors, and an
+	// unmeasurable tree is never a quiet one.
+	srv := newCPUScriptServer(t, nil)
+	srv.srv.Config.Handler.(*http.ServeMux).Handle("/v1/agent/cpu",
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) }))
+	inst := fx.hookInstance(t, srv, "mystery")
+	inst.SetStatusForTest(session.Ready)
+	m := &Manager{cfg: &config.Config{}, instances: map[string]*session.Instance{}}
+
+	for n := 0; n < 4; n++ {
+		fx.evalOnce(m, inst)
+		time.Sleep(20 * time.Millisecond)
+	}
+	assert.False(t, inst.IsPaused())
+	assert.False(t, fx.ran(t, "pause-ran.log"))
+	_, have := idlePauseEvidenceMap.Load(inst)
+	assert.False(t, have, "an unmeasurable tree opens no window")
+}
+
+func TestIdlePauseEvaluatorBusyTreeBlocksThePause(t *testing.T) {
+	fx := newIdlePauseFixture(t, "60ms", "exit 0", "exit 0")
+	base := time.Now().Add(-time.Minute)
+	// Two samples across the window: the clock advanced 60s of CPU in 60ms of
+	// wall — a tree running a build flat out.
+	srv := newCPUScriptServer(t, []map[string]any{
+		cpuReading(100, base),
+		cpuReading(160, base.Add(60*time.Millisecond)),
+	})
+	inst := fx.hookInstance(t, srv, "builder")
+	inst.SetStatusForTest(session.Ready)
+	m := &Manager{cfg: &config.Config{}, instances: map[string]*session.Instance{}}
+
+	fx.evalOnce(m, inst) // opens the window on reading 1
+	time.Sleep(80 * time.Millisecond)
+	fx.evalOnce(m, inst) // window closes on reading 2 — the rate is enormous
+	assert.False(t, inst.IsPaused())
+	assert.False(t, fx.ran(t, "pause-ran.log"))
+	_, have := idlePauseEvidenceMap.Load(inst)
+	assert.False(t, have, "a busy tree resets the window, it does not pause")
+}
+
+func TestIdlePauseEvaluatorSuspendsAfterTheWindow(t *testing.T) {
+	fx := newIdlePauseFixture(t, "60ms", "exit 0", "exit 0")
+	base := time.Now().Add(-time.Minute)
+	// The tree's clock barely moved across the window — a genuinely idle host.
+	srv := newCPUScriptServer(t, []map[string]any{
+		cpuReading(100, base),
+		cpuReading(100.0005, base.Add(60*time.Millisecond)),
+	})
+	inst := fx.hookInstance(t, srv, "sleeper")
+	inst.SetStatusForTest(session.Ready)
+	fx.seedStorage(t, inst)
+	m := &Manager{cfg: &config.Config{}, instances: map[string]*session.Instance{}}
+
+	fx.evalOnce(m, inst) // opens the window
+	assert.False(t, inst.IsPaused())
+	time.Sleep(80 * time.Millisecond)
+	fx.evalOnce(m, inst) // window closes — suspend is admitted
+
+	m.backgroundMutationWG.Wait() // the suspend is a background mutation
+	assert.True(t, inst.IsPaused(), "the idle session was paused after the window")
+	assert.True(t, fx.ran(t, "pause-ran.log"), "pause_cmd ran")
+	assert.False(t, fx.ran(t, "resume-ran.log"))
+	// The durable marker made it to the repo's instances.json.
+	raw, err := config.LoadRepoInstances(fx.repoID)
+	require.NoError(t, err)
+	var rows []session.InstanceData
+	require.NoError(t, json.Unmarshal(raw, &rows))
+	require.Len(t, rows, 1)
+	require.NotNil(t, rows[0].Paused, "the pause marker survives the checkpoint")
+}
+
+func TestIdlePauseEvaluatorResetsOnAFlicker(t *testing.T) {
+	fx := newIdlePauseFixture(t, "80ms", "exit 0", "exit 0")
+	base := time.Now().Add(-time.Minute)
+	srv := newCPUScriptServer(t, []map[string]any{cpuReading(100, base)})
+	inst := fx.hookInstance(t, srv, "flicker")
+	inst.SetStatusForTest(session.Ready)
+	m := &Manager{cfg: &config.Config{}, instances: map[string]*session.Instance{}}
+
+	fx.evalOnce(m, inst) // opens the window
+	_, have := idlePauseEvidenceMap.Load(inst)
+	require.True(t, have, "the window opened")
+
+	// An op lands mid-window — the no-contact leg fails and the window dies.
+	inst.NoteExternalContact()
+	fx.evalOnce(m, inst)
+	_, have = idlePauseEvidenceMap.Load(inst)
+	assert.False(t, have, "a fresh op contact resets the window")
+	time.Sleep(100 * time.Millisecond)
+	fx.evalOnce(m, inst)
+	assert.False(t, inst.IsPaused(), "the window restarted — the stale verdict did not fire")
+}
+
+func TestIdlePauseEvaluatorSkipsPausedAndTransitioningRows(t *testing.T) {
+	fx := newIdlePauseFixture(t, "50ms", "exit 0", "exit 0")
+	srv := newCPUScriptServer(t, nil)
+	inst := fx.hookInstance(t, srv, "already")
+	inst.SetStatusForTest(session.Ready)
+	inst.ReconcilePaused(&session.PausedData{Since: time.Now(), Reason: "idle for 15m"})
+	m := &Manager{cfg: &config.Config{}, instances: map[string]*session.Instance{}}
+
+	fx.evalOnce(m, inst)
+	assert.True(t, inst.IsPaused())
+	assert.False(t, fx.ran(t, "pause-ran.log"), "a paused row is never re-paused")
+	assert.Equal(t, int32(0), srv.calls.Load(), "a paused row is never probed for CPU")
+}
+
+func TestIdlePauseEvaluatorSkipsNonHookBackends(t *testing.T) {
+	fx := newIdlePauseFixture(t, "50ms", "exit 0", "exit 0")
+	inst := &session.Instance{Title: "local", Path: fx.repo}
+	inst.SetStatusForTest(session.Ready)
+	m := &Manager{cfg: &config.Config{}, instances: map[string]*session.Instance{}}
+
+	fx.evalOnce(m, inst)
+	assert.False(t, inst.IsPaused())
+	_, have := idlePauseEvidenceMap.Load(inst)
+	assert.False(t, have, "the evaluator is scoped to hook-provisioned sessions")
+}
+
+func TestIdlePauseEvaluatorSkipsATaskRun(t *testing.T) {
+	fx := newIdlePauseFixture(t, "50ms", "exit 0", "exit 0")
+	srv := newCPUScriptServer(t, nil)
+	inst := fx.hookInstance(t, srv, "tasked")
+	inst.SetStatusForTest(session.Ready)
+	inst.ReconcileTaskRunState(true, false, false)
+	m := &Manager{cfg: &config.Config{}, instances: map[string]*session.Instance{}}
+
+	for n := 0; n < 3; n++ {
+		fx.evalOnce(m, inst)
+	}
+	assert.False(t, inst.IsPaused(), "a mid-task-run session is not lifecycle-idle")
+	_, have := idlePauseEvidenceMap.Load(inst)
+	assert.False(t, have)
+}
+
+func TestStatusSweepShortCircuitsAPausedRow(t *testing.T) {
+	fx := newIdlePauseFixture(t, "50ms", "exit 0", "exit 0")
+	srv := newCPUScriptServer(t, nil)
+	inst := fx.hookInstance(t, srv, "asleep")
+	inst.SetStatusForTest(session.Ready)
+	inst.ReconcilePaused(&session.PausedData{Since: time.Now(), Reason: "idle for 15m"})
+	key := daemonInstanceKey(fx.repoID, inst.Title)
+	m := &Manager{cfg: &config.Config{}, instances: map[string]*session.Instance{key: inst}}
+
+	m.refreshInstanceStatus(fx.repoID, inst)
+	assert.True(t, inst.IsPaused(), "the sweep left the paused row paused")
+	assert.NotEqual(t, session.LiveLost, inst.GetLiveness(), "paused is never read as an outage")
+	assert.Equal(t, int32(0), srv.alive.Load(), "the sweep probed nothing on a paused row")
+}

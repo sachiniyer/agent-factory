@@ -78,6 +78,13 @@ func (m *Manager) RefreshStatuses() {
 
 	m.refreshStatusProbes(probes)
 
+	// The idle-pause evaluator rides the same tick (#5571 W11): it samples the
+	// remote CPU clock on its own background pass, so a wedged transport cannot
+	// hold the sweep, and it never observes a paused row (the probe skip in
+	// refreshInstanceStatus and the evaluator's own gate are the two halves of
+	// "paused is never read as an outage").
+	m.evaluateIdlePauses(probes)
+
 	lastStatusSweepNs.Store(int64(nowFunc().Sub(sweepStart)))
 }
 
@@ -179,6 +186,18 @@ func (m *Manager) refreshInstanceStatus(repoID string, instance *session.Instanc
 	// killing after a false "absent" answer could delete its live worktree. Only an
 	// explicit user action may move this record into the UserKilled branch above.
 	if instance.StartupStateUnknown() {
+		m.clearRemoteLoss(key)
+		instance.ClearUnreachable()
+		return
+	}
+	// A paused row owns its state completely (#5571 W11): af suspended this
+	// session's remote sandbox deliberately, its transport is cut, and it
+	// answers nothing — a probe would read a deliberate pause as an outage and
+	// feed the remote-loss debounce toward a re-provision over a live host.
+	// Like every skip above, the tick leaves no debounce evidence. Only an
+	// op's EnsureRemoteAwake (or kill's teardown) moves the row from here;
+	// the same covers a mid-suspend/resume transition.
+	if instance.PauseTransitioning() {
 		m.clearRemoteLoss(key)
 		instance.ClearUnreachable()
 		return

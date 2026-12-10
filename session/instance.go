@@ -965,4 +965,29 @@ type Instance struct {
 	// observed. Guarded by i.mu.
 	unreachableSince time.Time
 	unreachableErr   string
+
+	// paused is the durable idle-pause marker (#5571 W11): non-nil while this
+	// session's hook-provisioned sandbox is deliberately suspended — remoteClient
+	// is nil, the transport was quiesced, and pause_cmd ran at paused.Since.
+	// Persisted (unlike unreachable) because only the marker separates a
+	// suspended host from a dead one after a daemon restart: while held, the
+	// sweep never probes the row and never reports it lost, and kill reaches
+	// delete_cmd through the dead-remote shape. Guarded by i.mu.
+	paused *PausedData
+	// pausing/resuming mark a suspend/resume transition in flight — for the
+	// sweep's skip and the surfaces' "resuming" glyph. Transition state:
+	// in-memory only, never persisted. Guarded by i.mu.
+	pausing  bool
+	resuming bool
+	// lastExternalContact is when an op or client attach last targeted this
+	// session (stamped by EnsureRemoteAwake and the attach funnels). The idle
+	// evaluator requires no such contact for the whole pause_after window.
+	// Guarded by i.mu.
+	lastExternalContact time.Time
+	// pauseGate serializes suspend and resume and coalesces concurrent resumes
+	// — non-nil exactly while a transition runs, closed on its release.
+	// Guarded by its own pauseGateMu, separate from i.mu, because waiters block
+	// on the channel for minutes while i.mu is the session's hot lock.
+	pauseGateMu sync.Mutex
+	pauseGate   chan struct{}
 }

@@ -151,6 +151,18 @@ func (m *Manager) preserveSandboxBeforeReap(repoID, key string, instance *sessio
 				"It stays recoverable. Recovery guidance: %s",
 			instance.Title, ferr, reapGuidance)
 	}
+	// The push is a remote op like any other (#5571 W11): a paused row's
+	// transport is down, so wake it through the resume gate first. In practice
+	// the callers of this path only reach Lost rows — a paused row is never
+	// Lost — but the gate is cheap on an awake row and honest if the states
+	// ever meet.
+	if err := m.ensureRemoteAwake(repoID, instance); err != nil {
+		endFence(false)
+		return fmt.Errorf(
+			"refusing to replace the sandbox for %q: it could not be woken for the preserve-push (%w). "+
+				"It stays recoverable. Recovery guidance: %s",
+			instance.Title, err, reapGuidance)
+	}
 	branch, err := archiveWithin(instance.AgentServer(), sandboxPushTimeout)
 	endFence(err == nil)
 	if err != nil {

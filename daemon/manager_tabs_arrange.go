@@ -100,6 +100,14 @@ func (m *Manager) tabMutationTarget(reqID, reqTitle, reqRepoID string, labels ta
 		return nil, "", "", nil, errTabMutationArchived(labels.action, title)
 	}
 
+	// Resume a paused row before the mutation reaches its remote (#5571 W11).
+	// The refusals above are daemon-side facts, so a refused verb never wakes
+	// the host; the locks below then serialize the mutation itself, while the
+	// resume's own gate keeps concurrent wakers on one transition.
+	if err := m.ensureRemoteAwake(repoID, instance); err != nil {
+		return nil, "", "", nil, err
+	}
+
 	key := daemonInstanceKey(repoID, title)
 	opLock := m.opLockFor(key)
 	opLock.Lock()

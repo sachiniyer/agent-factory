@@ -147,6 +147,12 @@ func (m *Manager) HandoffSession(req HandoffSessionRequest) (HandoffSessionRespo
 	if err := instance.ValidateHandoffRuntimeAction(req.To, req.Account); err != nil {
 		return HandoffSessionResponse{}, err
 	}
+	// Resume a paused row before the swap reaches its remote (#5571 W11): a
+	// handoff is a remote op, and the refusals above are daemon-side facts so
+	// a refused handoff never wakes the host.
+	if err := m.ensureRemoteAwake(repoID, instance); err != nil {
+		return HandoffSessionResponse{}, err
+	}
 	if strings.TrimSpace(req.Account) != "" {
 		return m.handoffAccount(req, instance, repoID)
 	}

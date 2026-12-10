@@ -150,6 +150,12 @@ func (m *Manager) CreateTab(req CreateTabRequest) (CreateTabResponse, error) {
 			return CreateTabResponse{}, err
 		}
 	}
+	// Resume a paused row before the spawn reaches its remote (#5571 W11): the
+	// kind refusals above are answered from capabilities alone, so a refused
+	// kind never wakes the host — an admitted one must.
+	if err := m.ensureRemoteAwake(repoID, instance); err != nil {
+		return CreateTabResponse{}, err
+	}
 
 	// Serialize the tab spawn against an archive/kill/restore teardown+move for
 	// this session and reject if it is archived/mid-archive (#1195); see

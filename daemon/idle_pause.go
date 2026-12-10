@@ -1,0 +1,255 @@
+package daemon
+
+import (
+	"context"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/sachiniyer/agent-factory/agentproto"
+	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/session"
+)
+
+// The idle-pause evaluator (#5571 W11). Once per status tick it asks, for every
+// remote-hook session whose repo configures remote_hooks.pause_cmd, whether the
+// session has been GENUINELY idle for the whole pause_after window — and when
+// it has, it suspends the transport and runs the operator's pause_cmd.
+//
+// "Genuinely idle" is the contract's conjunctive test, and every leg of it must
+// hold CONTINUOUSLY for the window:
+//
+//   - the agent is idle — af's own idle detection reads it awaiting input
+//     (LiveReady), not working;
+//   - no client is attached or streaming any of the session's tabs;
+//   - no af operation has targeted the session (the lastExternalContact stamp
+//     every gated op leaves);
+//   - the remote process tree is quiet — CPU below a small threshold measured
+//     across the whole window by the agent-server's /v1/agent/cpu clock. A
+//     reading that cannot be taken is "unknown", and unknown NEVER pauses;
+//   - nothing lifecycle-y is in flight — no op, task run, pending swap, kill
+//     intent, or mid-pause/resume transition.
+//
+// Continuous-hold is expressed by PRESENCE in idlePauseEvidence: an entry
+// exists only while every cheap leg was true when last observed, so any
+// failing leg deletes it and the window restarts from the next tick. The CPU
+// leg is sampled at window open and window close — two points on the tree's
+// cumulative clock, so the rate covers exactly the window rather than an
+// instantaneous blip.
+
+// idlePauseCPUThreshold is the average CPU fraction of one core below which a
+// remote process tree counts as quiet over the window. Picked conservative:
+// af's own probes, tmux, and an idle agent burn well under this, while any
+// real build, test, or agent turn is an order of magnitude over it. An agent
+// sitting at an interactive prompt that burns CPU polling would sit under the
+// threshold yet still fail the liveness leg — the legs are a conjunction, so
+// each only has to be honest about what it measures.
+var idlePauseCPUThreshold = 0.05
+
+// idlePauseEvidence is one session's open measurement window: the daemon-side
+// instant every cheap condition was first observed holding, and the remote CPU
+// sample taken at that instant.
+type idlePauseEvidence struct {
+	observedAt time.Time
+	cpuStart   session.TreeCPUReading
+}
+
+// idlePauseEvidenceMap holds the open windows, keyed by the instance they
+// measure (the same identity keying remoteProbesActive uses). Entries are
+// created only under all-conditions-hold and deleted on any failure, by kill,
+// or by suspend — the sweep pass also reaps keys for sessions no longer
+// tracked so a killed row cannot leak one.
+var idlePauseEvidenceMap sync.Map
+
+// idlePauseSweepInFlight bounds the evaluator to one pass at a time: its CPU
+// sampling blocks on the remote transport, so a wedged host must not stack a
+// second pass behind the first. A skipped tick just evaluates one tick later —
+// the windows are measured in minutes, never ticks.
+var idlePauseSweepInFlight atomic.Bool
+
+// evaluateIdlePauses runs one evaluator pass over the sweep's targets, on a
+// background goroutine — remote CPU calls must not hold the status tick. A
+// pass already in flight absorbs this tick; RefreshStatuses is the only caller.
+func (m *Manager) evaluateIdlePauses(targets []worktreeProbeTarget) {
+	if !idlePauseSweepInFlight.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer idlePauseSweepInFlight.Store(false)
+		live := make(map[*session.Instance]bool, len(targets))
+		for _, t := range targets {
+			inst := t.instance
+			if inst == nil {
+				continue
+			}
+			live[inst] = true
+			m.evaluateIdlePause(t.repoID, inst)
+		}
+		// Reap evidence for rows that left the roster (killed, archived,
+		// re-created): a stale key would otherwise live until process end and,
+		// worse, could be claimed by a recycled pointer.
+		idlePauseEvidenceMap.Range(func(k, _ any) bool {
+			if inst, ok := k.(*session.Instance); ok && !live[inst] {
+				idlePauseEvidenceMap.Delete(k)
+			}
+			return true
+		})
+	}()
+}
+
+// evaluateIdlePause is one session's leg of the pass. Every early return is a
+// window reset: failing any leg deletes the evidence entry, which is exactly
+// "the conditions must hold continuously" — a leg that flickers restarts the
+// measurement rather than pausing on a stale verdict.
+func (m *Manager) evaluateIdlePause(repoID string, inst *session.Instance) {
+	reset := func() { idlePauseEvidenceMap.Delete(inst) }
+	// A paused or transitioning row owns its state — the sweep never reaches
+	// for it, and neither do we.
+	if inst.PauseTransitioning() {
+		reset()
+		return
+	}
+	// Scoped to hook-provisioned sandboxes (#5571 W11): docker/ssh/sandbox
+	// sessions keep their existing lifecycle.
+	if !inst.IsHookRemote() {
+		reset()
+		return
+	}
+	rc, err := inspectRepoConfigForDefault(inst.Path)
+	if err != nil || rc == nil || rc.RemoteHooks == nil {
+		reset()
+		return
+	}
+	window, ok := rc.RemoteHooks.IdlePause()
+	if !ok {
+		reset()
+		return
+	}
+	// The settled-agent leg. LiveReady is af's existing idle detection — the
+	// sweep marks a pane that stops answering churn Ready; Running/Lost/Dead/
+	// LimitReached/Archived rows are all disqualified by this one read.
+	if inst.GetLiveness() != session.LiveReady {
+		reset()
+		return
+	}
+	// The not-mid-anything legs: no op on the axis, no task run, no pending
+	// account swap, no kill intent, not a startup-unknown row.
+	if inst.GetInFlightOp() != session.OpNone ||
+		inst.TaskRunActive() ||
+		inst.UserKilled() ||
+		inst.StartupStateUnknown() {
+		reset()
+		return
+	}
+	if _, _, pending := inst.PendingAccountSwap(); pending {
+		reset()
+		return
+	}
+	// The no-contact leg: an op's EnsureRemoteAwake stamp inside the window
+	// disqualifies. A zero stamp reads as ancient — a freshly loaded row
+	// starts its window from observation, not from a synthetic contact.
+	if since := time.Since(inst.LastExternalContact()); since < window {
+		reset()
+		return
+	}
+	// The no-clients leg: any live PTY subscriber or open relay on the remote
+	// server disqualifies.
+	if inst.RemoteStreamsActive() > 0 {
+		reset()
+		return
+	}
+	// The CPU leg. Take the sample BEFORE consulting the window so a fresh
+	// window opens on evidence from this tick rather than a stale one — and a
+	// sample that cannot be taken is "unknown", which never pauses.
+	cpu, err := inst.RemoteTreeCPU()
+	if err != nil {
+		reset()
+		return
+	}
+	now := nowFunc()
+	prev, have := idlePauseEvidenceMap.Load(inst)
+	if !have {
+		idlePauseEvidenceMap.Store(inst, idlePauseEvidence{observedAt: now, cpuStart: cpu})
+		return
+	}
+	ev := prev.(idlePauseEvidence)
+	if now.Sub(ev.observedAt) < window {
+		return // window still open — conditions keep holding
+	}
+	// The window closed with every leg still true: rate the tree's CPU clock
+	// across it. A non-positive remote span is not evidence — reset rather
+	// than divide.
+	span := cpu.At.Sub(ev.cpuStart.At)
+	if span <= 0 {
+		reset()
+		return
+	}
+	rate := (cpu.CPUSeconds - ev.cpuStart.CPUSeconds) / span.Seconds()
+	if rate < 0 {
+		// The counter went backwards — a remote clock adjustment or a tree
+		// rebuild. Unknown, and unknown never pauses.
+		reset()
+		return
+	}
+	if rate > idlePauseCPUThreshold {
+		reset()
+		return
+	}
+	reset()
+	m.suspendIdleSession(repoID, inst, rc.RemoteHooks, window)
+}
+
+// suspendIdleSession launches the suspend on the background-mutation budget —
+// the same admission the remote probes take, so shutdown's terminal checkpoint
+// cannot be overwritten by a suspend that outlives its sweep. SuspendForIdlePause
+// is seconds-to-minutes of work (quiesce, pause_cmd, checkpoint) and re-checks
+// eligibility inside the pause gate, so it must not run inline on this pass.
+func (m *Manager) suspendIdleSession(repoID string, inst *session.Instance, hooks *config.RemoteHooks, window time.Duration) {
+	if _, ok := m.beginBackgroundMutation(); !ok {
+		return
+	}
+	go func() {
+		defer m.backgroundMutationWG.Done()
+		paused, err := inst.SuspendForIdlePause(hooks, window, func(i *session.Instance) error {
+			return persistInstanceData(repoID, i.ToInstanceData())
+		})
+		switch {
+		case err != nil:
+			// SuspendForIdlePause already left the session reconnected and
+			// running; the warning is its own audit trail.
+			m.warn().Printf("idle pause of %q failed: %v", inst.Title, err)
+		case paused:
+			// The quiesce dropped the session's remote server; the cached
+			// web-tab/editor relay transports' idle conns point at it. Drop
+			// them so a post-resume dial is fresh rather than reusing a dead
+			// relay conn.
+			m.evictRelayTransport(daemonInstanceKey(repoID, inst.Title))
+			m.publishEvent(agentproto.EventSessionUpdated, inst.ToInstanceData())
+		}
+	}()
+}
+
+// ensureRemoteAwake is the daemon's resume gate (#5571 W11): every operation
+// that needs a session's remote calls it after resolving and refusing cheaply,
+// and proceeds only on nil. On an awake row it returns immediately; on a
+// paused row it runs resume_cmd, rebuilds the transport, clears the durable
+// marker through the targeted writer, and publishes the edge so clients flip
+// the paused glyph the moment it clears — not on the next snapshot poll.
+//
+// context.Background(): the gate's ctx bounds only the WAIT on an in-flight
+// transition, and these RPC/RPC-adjacent entry points carry no request ctx —
+// abandoning the wait on a client disconnect must never abandon the resume
+// itself, which is the expensive part and is bounded by its own timeout.
+//
+// Kill and the status sweep deliberately never call this: delete_cmd closes a
+// paused host without waking it, and a probe must never be what wakes a row.
+func (m *Manager) ensureRemoteAwake(repoID string, inst *session.Instance) error {
+	was := inst.PauseTransitioning()
+	err := inst.EnsureRemoteAwake(context.Background(), func(i *session.Instance) error {
+		return persistInstanceData(repoID, i.ToInstanceData())
+	})
+	if was || inst.PauseTransitioning() || inst.IsPaused() {
+		m.publishEvent(agentproto.EventSessionUpdated, inst.ToInstanceData())
+	}
+	return err
+}

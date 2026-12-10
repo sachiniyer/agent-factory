@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -248,6 +249,117 @@ func TestRemoteHooksValidate(t *testing.T) {
 			assert.EqualError(t, err, tc.wantMsg)
 		})
 	}
+}
+
+// TestRemoteHooksValidatePause covers the idle-pause contract (#5571 W11):
+// pause_cmd and resume_cmd are required together — a session af can suspend
+// but never wake is a session it has lost — and pause_after parses as a
+// duration only alongside pause_cmd.
+func TestRemoteHooksValidatePause(t *testing.T) {
+	full := func() RemoteHooks {
+		return RemoteHooks{
+			LaunchCmd: "/bin/launch",
+			DeleteCmd: "/bin/delete",
+		}
+	}
+
+	t.Run("pause_cmd + resume_cmd is valid", func(t *testing.T) {
+		h := full()
+		h.PauseCmd = "/bin/pause"
+		h.ResumeCmd = "/bin/resume"
+		assert.NoError(t, h.Validate())
+	})
+
+	t.Run("pause_cmd + resume_cmd + pause_after is valid", func(t *testing.T) {
+		h := full()
+		h.PauseCmd = "/bin/pause"
+		h.ResumeCmd = "/bin/resume"
+		h.PauseAfter = "30m"
+		assert.NoError(t, h.Validate())
+	})
+
+	cases := []struct {
+		name    string
+		mutate  func(*RemoteHooks)
+		wantMsg string
+	}{
+		{"pause_cmd without resume_cmd", func(h *RemoteHooks) { h.PauseCmd = "/bin/pause" },
+			"remote_hooks.resume_cmd is required when remote_hooks.pause_cmd is set — " +
+				"a paused sandbox cannot be reached over its own network, so af needs the provider-API " +
+				"resume path before it may pause anything (see docs/remote-hooks.md)"},
+		{"resume_cmd without pause_cmd", func(h *RemoteHooks) { h.ResumeCmd = "/bin/resume" },
+			"remote_hooks.resume_cmd is set without remote_hooks.pause_cmd — " +
+				"nothing would ever pause; set pause_cmd or remove resume_cmd"},
+		{"pause_after without pause_cmd", func(h *RemoteHooks) { h.PauseAfter = "15m" },
+			"remote_hooks.pause_after is set without remote_hooks.pause_cmd — " +
+				"nothing would ever pause; set pause_cmd or remove pause_after"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := full()
+			tc.mutate(&h)
+			err := h.Validate()
+			require.Error(t, err)
+			assert.EqualError(t, err, tc.wantMsg)
+		})
+	}
+
+	t.Run("bad pause_after duration", func(t *testing.T) {
+		h := full()
+		h.PauseCmd = "/bin/pause"
+		h.ResumeCmd = "/bin/resume"
+		h.PauseAfter = "soon"
+		err := h.Validate()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "pause_after")
+		assert.Contains(t, err.Error(), "\"soon\"")
+	})
+}
+
+// TestRemoteHooksPauseAfterResolution pins the pause_after contract's
+// defaults: unset reads as the default window only when pause_cmd is set,
+// "0" disables explicitly, and IdlePause is the evaluator's one-line answer.
+func TestRemoteHooksPauseAfterResolution(t *testing.T) {
+	t.Run("unset defaults to 15m when pause_cmd is set", func(t *testing.T) {
+		h := RemoteHooks{PauseCmd: "/bin/pause", ResumeCmd: "/bin/resume"}
+		d, err := h.PauseAfterDuration()
+		require.NoError(t, err)
+		assert.Equal(t, DefaultHookPauseAfter, d)
+		window, ok := h.IdlePause()
+		assert.True(t, ok)
+		assert.Equal(t, DefaultHookPauseAfter, window)
+	})
+
+	t.Run("explicit window wins", func(t *testing.T) {
+		h := RemoteHooks{PauseCmd: "/bin/pause", ResumeCmd: "/bin/resume", PauseAfter: "1h30m"}
+		window, ok := h.IdlePause()
+		assert.True(t, ok)
+		assert.Equal(t, 90*time.Minute, window)
+	})
+
+	t.Run("zero disables even with pause_cmd", func(t *testing.T) {
+		h := RemoteHooks{PauseCmd: "/bin/pause", ResumeCmd: "/bin/resume", PauseAfter: "0"}
+		d, err := h.PauseAfterDuration()
+		require.NoError(t, err)
+		assert.Equal(t, time.Duration(0), d)
+		_, ok := h.IdlePause()
+		assert.False(t, ok)
+	})
+
+	t.Run("no pause_cmd is never idle-pausable", func(t *testing.T) {
+		h := RemoteHooks{LaunchCmd: "/bin/launch", DeleteCmd: "/bin/delete"}
+		d, err := h.PauseAfterDuration()
+		require.NoError(t, err)
+		assert.Equal(t, time.Duration(0), d)
+		_, ok := h.IdlePause()
+		assert.False(t, ok)
+	})
+
+	t.Run("negative pause_after refuses", func(t *testing.T) {
+		h := RemoteHooks{PauseCmd: "/bin/pause", ResumeCmd: "/bin/resume", PauseAfter: "-5m"}
+		_, err := h.PauseAfterDuration()
+		require.Error(t, err)
+	})
 }
 
 // TestRemoteHooksValidateMigration verifies the tripwire guard: a stale config

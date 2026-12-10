@@ -442,6 +442,18 @@ func dropExempted(procs []Process, exempt func(Process) bool) []Process {
 // and only one of them means the caller may stop looking.
 var ErrCPUUnknown = errors.New("proctree: cpu time is not readable for this process")
 
+// CPUTime returns the process's cumulative user+system CPU time, or
+// ErrCPUUnknown when the kernel would not report it — the same
+// unmeasurable-is-an-error contract CPUFraction carries, for callers that
+// take their own two-sample rate instead of a lifetime average (#5571 W11).
+func CPUTime(p Process) (time.Duration, error) {
+	cpu, err := readCPUTime(p.PID)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %v", ErrCPUUnknown, err)
+	}
+	return cpu, nil
+}
+
 // CPUFraction returns the process's lifetime-average CPU usage as a fraction
 // of one core (1.0 = a full core since it started), plus its age in seconds.
 // A brand new process (age < 1s) reports 0 to avoid a noisy division.

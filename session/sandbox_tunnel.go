@@ -196,6 +196,12 @@ func StopAllSandboxTunnels() {
 // supervisor can tell a re-dial that must abort from one that should retry.
 var errTunnelOwnerStopped = errors.New("the tunnel's owner is already stopping")
 
+// errTunnelPaused is the spawn gate's answer while the provisioner is
+// suspended for an idle pause (#5571 W11): like errTunnelOwnerStopped it is
+// an abort-not-retry for the supervisor, but reversible — resumeTransport
+// lifts it and the reattach re-dials.
+var errTunnelPaused = errors.New("the tunnel's owner is paused")
+
 // tunnelChild is one generation of the supervised ssh transport: the spawned
 // child, its lifeline pipes when it runs under the watch lifeline, and the
 // reaper broadcast announcing its single cmd.Wait() result.
@@ -259,6 +265,10 @@ func (p *sandboxProvisioner) provisionTunnelChild() (*tunnelChild, error) {
 	if p.stopped {
 		killTunnel(child)
 		return nil, errTunnelOwnerStopped
+	}
+	if p.paused {
+		killTunnel(child)
+		return nil, errTunnelPaused
 	}
 	p.setTunnel(child)
 	return child, nil
@@ -733,8 +743,9 @@ func (p *sandboxProvisioner) superviseTunnel() {
 		p.reapMu.Lock()
 		child := p.tunnel
 		stopped := p.stopped
+		paused := p.paused
 		p.reapMu.Unlock()
-		if stopped {
+		if stopped || paused {
 			return
 		}
 
@@ -756,7 +767,7 @@ func (p *sandboxProvisioner) superviseTunnel() {
 			p.clearStaleCallbackSocket()
 			next, err := p.provisionTunnelChild()
 			switch {
-			case errors.Is(err, errTunnelOwnerStopped):
+			case errors.Is(err, errTunnelOwnerStopped), errors.Is(err, errTunnelPaused):
 				return
 			case err != nil:
 				m.noteEvent(err)
@@ -798,8 +809,9 @@ func (p *sandboxProvisioner) superviseTunnel() {
 				p.setTunnel(nil)
 			}
 			stopped := p.stopped
+			paused := p.paused
 			p.reapMu.Unlock()
-			if stopped {
+			if stopped || paused {
 				return
 			}
 			m.mu.Lock()
@@ -830,4 +842,43 @@ func (p *sandboxProvisioner) clearStaleCallbackSocket() {
 		return
 	}
 	_, _ = p.Run(sshShortStepTimeout, "rm -f -- "+shellQuote(sock), nil, true)
+}
+
+// suspendTransport drops the live tunnel generation WITHOUT latching the
+// provisioner stopped (#5571 W11): the idle-pause path uses it where a reap
+// would use stopTunnel. The differences from stopTunnel are all load-bearing:
+//
+//   - stopped is NOT set and stoppedCh is NOT closed — a stopped provisioner
+//     is spent forever (a reap may have run), while a paused one must take a
+//     tunnel again the moment resumeTransport lifts the latch.
+//   - paused IS set first, so the supervisor's every decision point — the
+//     loop top, the re-dial gate in provisionTunnelChild, the death path —
+//     exits instead of re-dialing the generation this call just killed.
+//
+// The tunnel is unregistered for the same reason: a paused row owns no live
+// child, and daemon-exit's StopAllSandboxTunnels must not run stopTunnel over
+// it — that stop latches stopped, which would poison the resume on the
+// provisioner that outlives it in memory.
+func (p *sandboxProvisioner) suspendTransport() {
+	p.reapMu.Lock()
+	defer p.reapMu.Unlock()
+	unregisterSandboxTunnel(p)
+	p.paused = true
+	killTunnel(p.tunnel)
+	p.setTunnel(nil)
+	// The dead generation's socket is unlinked here exactly as stopTunnel does —
+	// hygiene inside this daemon's own generation dir (#7495): the -L re-dial
+	// at resume re-binds the same pinned path through StreamLocalBindUnlink.
+	p.removeTunnelSocketLocked()
+}
+
+// resumeTransport lifts the pause latch suspendTransport set, so the next
+// provisionTunnelChild may spawn again. The caller then re-dials and
+// re-registers the tunnel through the ordinary reattach path — suspend only
+// cut the transport; the provisioner's remote identity (addr, token ref,
+// forwards) is untouched.
+func (p *sandboxProvisioner) resumeTransport() {
+	p.reapMu.Lock()
+	p.paused = false
+	p.reapMu.Unlock()
 }

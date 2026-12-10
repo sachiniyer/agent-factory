@@ -154,6 +154,11 @@ func (d InstanceData) ForStorage() InstanceData {
 	// fields above are scrubbed for: re-derived by the restarted daemon's own
 	// probes, never inherited (#5571 W1.3).
 	d.Unreachable = nil
+	// Paused stays — it is the durable record of a suspension the restart must
+	// honor — but Resuming is transition state: a resume that was in flight
+	// when the daemon died reloads as "still paused, awaiting its next op"
+	// (#5571 W11).
+	d.Resuming = false
 	// The compatibility projection must capture original values before either it
 	// or the relocation fence below overwrites them. The live archiveReportSource
 	// block above already stamps the fence pre-projection; on the disk-reload path

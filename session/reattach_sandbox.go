@@ -15,7 +15,10 @@ import (
 var ErrReattachIneligible = errors.New("session has no reattachable runtime identity")
 
 // reattachProvisioner returns the provisioner of an ssh/sandbox backend that
-// persisted a complete runtime identity, or nil.
+// persisted a complete runtime identity, or nil. A remote-hook backend
+// (#2847's provision_cmd) joins through the sandboxProvisioner provisionHost
+// retained — its identity is the nested transport the row's cleanup carries
+// (#5571 W11). launch_cmd rows hold no tunnel identity and stay ineligible.
 func reattachProvisioner(b Backend) *sandboxProvisioner {
 	var p *sandboxProvisioner
 	switch be := b.(type) {
@@ -23,6 +26,10 @@ func reattachProvisioner(b Backend) *sandboxProvisioner {
 		p = be.provisioner
 	case *sshBackend:
 		p = be.provisioner
+	case *HookBackend:
+		if be.provisioner != nil {
+			p = be.provisioner.transport
+		}
 	}
 	if p == nil || p.tokenRef == "" || p.remoteAddr == "" || p.sessionDir == "" || p.sshCmd == "" {
 		return nil
@@ -42,6 +49,26 @@ func reattachProvisioner(b Backend) *sandboxProvisioner {
 // loader produced it (inert, Lost), so a later attempt or the existing
 // restore path still works. ErrReattachIneligible means nothing was tried.
 func (i *Instance) ReattachSandbox() error {
+	i.mu.Lock()
+	paused := i.paused != nil || i.pausing || i.resuming
+	i.mu.Unlock()
+	if paused {
+		// A paused row is NOT an unbound one that needs a transport — its
+		// transport was cut deliberately, and only an op-driven resume
+		// (EnsureRemoteAwake → rebindHookTransport → reattachSandbox) may
+		// rebuild it. Letting the restart sweep dial a suspended host would
+		// stall on ssh's connect timeout AND could bind a live client over
+		// the pause marker if an external actor woke it.
+		return ErrReattachIneligible
+	}
+	return i.reattachSandbox()
+}
+
+// reattachSandbox is the shared reattach body: the startup sweep reaches it
+// through ReattachSandbox's eligibility check, and the idle-pause resume
+// reaches it directly — a paused row is BY DEFINITION unbound with its
+// teardown retained, which is what the eligibility check below requires.
+func (i *Instance) reattachSandbox() error {
 	i.mu.Lock()
 	b := i.backend
 	// A startup-unknown row is inert and ineligible — except when it carries an
@@ -252,12 +279,21 @@ func (i *Instance) ReattachSandbox() error {
 	priorCallbackReason := i.callbackUnavailable
 	priorAgentConfigSkipped := append([]string(nil), i.agentConfigSkipped...)
 	priorSetupHookFailed := i.setupHookFailed
+	// For a hook row the transport's provisioner is NESTED inside the hook's:
+	// p.reap here would reap the sandbox's remote dir but never run
+	// delete_cmd — the row's own runtimeTeardown is the composite that does
+	// both (and drops the pinned host-key dir on success). Sandbox/ssh rows
+	// carry no such split: p.reap IS their recorded teardown.
+	teardown := i.runtimeTeardown
+	if _, isHook := b.(*HookBackend); !isHook {
+		teardown = p.reap
+	}
 	i.mu.Unlock()
 	if !stillCurrent {
 		p.abandonUnadoptedTunnel()
 		return ErrReattachIneligible
 	}
-	if err := i.bindProvisionResult(ProvisionResult{Backend: b, Endpoint: endpoint, Teardown: p.reap, CallbackUnavailable: priorCallbackReason, AgentConfigSkipped: priorAgentConfigSkipped, SetupHookFailed: priorSetupHookFailed}); err != nil {
+	if err := i.bindProvisionResult(ProvisionResult{Backend: b, Endpoint: endpoint, Teardown: teardown, CallbackUnavailable: priorCallbackReason, AgentConfigSkipped: priorAgentConfigSkipped, SetupHookFailed: priorSetupHookFailed}); err != nil {
 		p.abandonUnadoptedTunnel()
 		return fmt.Errorf("reattach %q: %w", i.Title, err)
 	}

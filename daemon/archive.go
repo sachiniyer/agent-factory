@@ -634,6 +634,14 @@ func (m *Manager) archiveRemoteSession(repoID string, instance *session.Instance
 	if err := instance.Transition(session.BeginArchive()); err != nil {
 		return "", fmt.Errorf("cannot archive session %q: %w", title, err)
 	}
+	// Resume a paused row before anything reaches the transport (#5571 W11):
+	// both arms below — the push and the preserve — talk to the agent-server,
+	// and archive's contract is to wake the host, not refuse. The fence is up,
+	// so the evaluator can no longer re-pause it mid-op.
+	if err := m.ensureRemoteAwake(repoID, instance); err != nil {
+		_ = instance.Transition(session.CancelArchive())
+		return "", fmt.Errorf("cannot archive session %q: %w", title, err)
+	}
 	// Archive publishes nothing the user did not push (#5571 W8.5): unless push was
 	// asked for, an ssh/sandbox session stops where it is and keeps its workspace.
 	// A backend with no host directory to leave in place (docker, hook) cannot, and

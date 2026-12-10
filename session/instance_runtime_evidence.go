@@ -26,6 +26,20 @@ func (i *Instance) RuntimeProgram() string {
 	return i.runtimeProgram
 }
 
+// RuntimeServerIdentity returns the (pid, kernel start-ID) of the tmux server
+// this session's runtime was launched under (#7469 evidence, stamped at the
+// same pane-query boundary as runtimePID), or ok=false when no server
+// evidence was recorded. The agent-server's /v1/agent/cpu probe roots its
+// workspace CPU walk there (#5571 W11): tmux daemonizes, so the pane tree is
+// NOT a descendant of the agent-server — the pair must be verified against a
+// live snapshot, never trusted as a bare pid.
+func (i *Instance) RuntimeServerIdentity() (pid int, startID uint64, ok bool) {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.runtimeServerPID, i.runtimeServerStartID,
+		i.runtimeServerPID > 0 && i.runtimeServerStartID != 0
+}
+
 // RuntimeProgramEvidence binds one runtime command to the lifecycle generation
 // in which it was observed. Its generation is deliberately opaque outside the
 // session package; callers can only validate it through Instance.

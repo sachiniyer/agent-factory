@@ -154,6 +154,18 @@ type InstanceData struct {
 	// a restarted daemon re-derives the claim from its own probes rather than
 	// inheriting an outage it never observed.
 	Unreachable *UnreachableData `json:"unreachable,omitempty"`
+	// Paused projects the durable idle-pause marker (#5571 W11): this remote
+	// hook session's sandbox was deliberately suspended at Since, Reason is the
+	// one-line cause, and its transport was quiesced — the row answers nothing
+	// and must never be read as an outage or reported lost. Unlike Unreachable
+	// it IS persisted: the pause is durable state, and only the marker
+	// separates a suspended host from a dead one after a daemon restart.
+	Paused *PausedData `json:"paused,omitempty"`
+	// Resuming projects an in-flight resume of a paused session (#5571 W11) —
+	// the state surfaces show while an operation waits out a cold worker.
+	// Transition state, projection-only: ForStorage scrubs it, so a restarted
+	// daemon reloads the row paused (waiting for its first op to resume it).
+	Resuming bool `json:"resuming,omitempty"`
 
 	// LastPromptAttemptAt orders the most recent actual prompt send against later
 	// pane churn. Callers capture it before sending so churn racing the delivery is

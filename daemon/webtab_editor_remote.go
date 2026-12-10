@@ -35,6 +35,11 @@ func (m *Manager) remoteEditorTarget(instance *session.Instance, repoID, title s
 	if instance.UserKilled() {
 		return webTabTarget{Kind: kind}, fmt.Errorf("session %q has been killed", title)
 	}
+	// Resume a paused row before the editor relay is asked for (#5571 W11):
+	// opening the VS Code pane is an op that wakes the session.
+	if err := m.ensureRemoteAwake(repoID, instance); err != nil {
+		return webTabTarget{Kind: kind}, err
+	}
 	er, ok := instance.AgentServer().(session.EditorRelayer)
 	if !ok {
 		return webTabTarget{Kind: kind}, fmt.Errorf("this session's workspace is off-box and its runtime cannot run an editor there; refusing to open one on the daemon host")

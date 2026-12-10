@@ -555,6 +555,13 @@ func (m *Manager) sendPromptGuarded(req SendPromptRequest, guard func(inst *sess
 		return session.PromptCouldNotConfirm, notAttempted(fmt.Errorf(
 			"target session %q still owes the teardown of the runtime its rebuilt worktree replaced; prompt not delivered; its recovery retries on its own", req.Title))
 	}
+	// Resume a paused row before any byte heads for the transport (#5571 W11):
+	// the send is the op that wakes it, not the other way around. A resume
+	// failure never reached a pane — refundable like every refusal above.
+	if err := m.ensureRemoteAwake(repoID, instance); err != nil {
+		releaseObservationFence()
+		return session.PromptCouldNotConfirm, notAttempted(err)
+	}
 	// Deliver through the agent-server (#1592 Phase 2 PR4), not the tmux-shaped
 	// Backend method — the daemon's delivery path is runtime-agnostic. SendPrompt
 	// is the reliable command path automated deliveries need. This crosses the

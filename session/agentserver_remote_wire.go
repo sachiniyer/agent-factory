@@ -173,3 +173,14 @@ type agentHealthResp struct {
 	Version  string   `json:"version"`
 	Features []string `json:"features"`
 }
+
+// agentCPUResp is /v1/agent/cpu's payload (#5571 W11): the cumulative
+// user+system CPU seconds across the agent-server's whole process tree, the
+// server's own wall clock so a two-sample rate can be computed without
+// trusting clock agreement, and the process count for diagnostics. Mirrors
+// the daemon's agentCPUResponse field-for-field.
+type agentCPUResp struct {
+	CPUSeconds float64 `json:"cpu_seconds"`
+	AtUnix     int64   `json:"at_unix"`
+	Processes  int     `json:"processes,omitempty"`
+}

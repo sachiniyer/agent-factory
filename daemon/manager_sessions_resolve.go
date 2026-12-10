@@ -80,6 +80,13 @@ func (m *Manager) resolveAgentServerForTarget(target streamTarget, attach bool) 
 	if killing {
 		return nil, nil, fmt.Errorf("session %q is being deleted", title)
 	}
+	// Resume a paused row before the caller's first byte reaches the transport
+	// (#5571 W11): attach, stream-info, preview and workspace-facts all funnel
+	// through here, and each is an op that wakes the session rather than one
+	// that may ride a suspended one.
+	if err := m.ensureRemoteAwake(resolvedRepoID, instance); err != nil {
+		return nil, nil, err
+	}
 	return instance.AgentServer(), instance, nil
 }
 

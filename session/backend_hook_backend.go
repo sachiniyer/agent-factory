@@ -424,6 +424,19 @@ type hookProvisioner struct {
 	// provisioner was rebuilt for a Kill/archive rather than the launch itself.
 	launchPgid int
 
+	// endpoint records the {url,token} launch_cmd printed (#5571 W11): a
+	// resume after an idle-pause rebinds through it, and it persists on the
+	// cleanup handle so a daemon restart can rebuild the same transport.
+	// nil on the provision_cmd path, whose transport is below.
+	endpoint *AgentServerEndpoint
+
+	// transport is the ssh/tunnel provisioner a provision_cmd session runs
+	// through (#2847): the inner sandboxProvisioner provisionHost builds and
+	// retains so the idle-pause suspend can drop its tunnel and the resume
+	// can re-dial it through the ordinary reattach (#5571 W11). nil for
+	// launch_cmd sessions — their "transport" is the recorded endpoint.
+	transport *sandboxProvisioner
+
 	// Reap memoizes only an attempt that COMPLETED — a success or a delete_cmd that
 	// ANSWERED with an error. A TIMEOUT deliberately does NOT latch: it leaves the
 	// remote workspace state unknown, so the daemon must retain the record and
@@ -445,6 +458,10 @@ func (p *hookProvisioner) provision() (ProvisionResult, error) {
 	if err != nil {
 		return ProvisionResult{}, err
 	}
+	// Recorded before cleanupData() runs below so the endpoint rides the
+	// persisted handle: a resume after a suspend — or a daemon restart —
+	// rebinds through it (#5571 W11).
+	p.endpoint = ep
 	teardown := p.reap
 	log.InfoLog.Printf("hook runtime: session %q provisioned via launch_cmd, agent-server at %s", p.spec.Title, ep.URL)
 	return ProvisionResult{
@@ -470,6 +487,8 @@ func (p *hookProvisioner) cleanupData() *HookRuntimeCleanupData {
 		AuthSelectors:         append([]string(nil), p.authSelectors...),
 		AuthSelectorsResolved: true,
 		SessionEnvPassthrough: append([]string(nil), p.spec.SessionEnvPassthrough...),
+		Endpoint:              hookEndpointData(p.endpoint),
+		Transport:             sandboxTransportCleanup(p.transport),
 	}
 }
 

@@ -108,6 +108,15 @@ export interface UnreachableData {
   error?: string;
 }
 
+/** Durable idle-pause marker (#5571 W11): the hook-provisioned sandbox was
+ *  deliberately suspended at `since`, `reason` the one-line cause. Unlike
+ *  `unreachable` it is persisted — only the marker separates a suspended host
+ *  from a dead one across a daemon restart. */
+export interface PausedData {
+  since?: string;
+  reason?: string;
+}
+
 /** Durable identity transaction retained until its replacement mission settles. */
 export interface AccountSwapData {
   manual?: boolean;
@@ -235,6 +244,13 @@ export interface SessionData {
    *  this row cannot currently be re-confirmed. The daemon already bounds and
    *  token-redacts `error`; clients render it verbatim. */
   unreachable?: UnreachableData;
+  /** Daemon-projected idle-pause marker (#5571 W11). A suspended remote-hook
+   *  session: it answers nothing BY INTENT, never an outage. Static state —
+   *  no liveness change; surfaces render it as a marker, not a status. */
+  paused?: PausedData;
+  /** Transition state only: an op is running resume_cmd for a paused session.
+   *  Present while the wake is in flight; rides the snapshot, never persisted. */
+  resuming?: boolean;
   /** RFC3339 time of the most recent actual prompt send attempt. */
   last_prompt_attempt_at?: string;
   /** Closed delivery observation. Both unverified values are uncertainty, not failure. */

@@ -1,0 +1,599 @@
+package session
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"time"
+
+	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/log"
+)
+
+// Pause on idle for hook-provisioned sandboxes (#5571 W11).
+//
+// A hook-provisioned sandbox keeps billing while it sits unused, and the
+// provider's own auto-pause never fires once the sandbox joins a VPN — the
+// guest's keepalive traffic counts as "use". So af decides idleness itself
+// (the daemon's evaluator requires every idle condition to hold continuously
+// for remote_hooks.pause_after), then SUSPENDS the transport and runs the
+// operator's pause_cmd. While a row is paused it is NEVER probed and NEVER
+// reported lost: its remoteClient is nil and its runtimeTeardown survives, so
+// kill still reaches delete_cmd through the dead-remote shape.
+//
+// Resume is lazy and op-driven: any operation that needs the remote —
+// attach, preview, send-prompt, tab ops, task/mail delivery, handoff,
+// restore, archive — funnels through EnsureRemoteAwake first. It runs
+// resume_cmd, re-establishes the transport (the provision_cmd path re-dials
+// its ssh tunnel through the ordinary reattach; the launch_cmd path rebinds
+// the endpoint launch_cmd printed), and only then lets the operation
+// proceed. Concurrent resumes coalesce on one transition through the
+// pauseGate singleflight; a suspend and a resume never overlap.
+//
+// The marker is DURABLE (InstanceData.Paused, kept by ForStorage — unlike
+// Unreachable which is scrubbed): a daemon that restarts under a paused row
+// must reload it paused, because only the marker separates a suspended host
+// from a dead one. pausing/resuming are transition flags: in-memory only,
+// they exist so the sweep and the surfaces can see a suspend/resume that is
+// in flight without reading it as settled.
+
+// PausedData is the durable record of a deliberately suspended remote
+// session (#5571 W11): af quiesced this session's transport and ran its
+// remote_hooks pause_cmd at Since. Reason is the one-line cause surfaces
+// render (e.g. "idle for 15m").
+type PausedData struct {
+	Since  time.Time `json:"since"`
+	Reason string    `json:"reason,omitempty"`
+}
+
+func (p *PausedData) valid() bool { return p != nil && !p.Since.IsZero() }
+
+// clonePausedData copies a pause marker — the projections copy out, so a
+// snapshot can never alias the instance's live value.
+func clonePausedData(p *PausedData) *PausedData {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	return &cp
+}
+
+// The bounds on the operator's pause/resume scripts. Vars (not consts) so a
+// test can shrink them, matching hookLaunchTimeout/hookDeleteTimeout above.
+//
+//   - hookPauseTimeout is tight: pause_cmd must be quick — it only tells the
+//     provider to suspend, and a script that has not answered in two minutes
+//     is wedged, not thinking.
+//   - hookResumeTimeout is deliberately generous: the contract measures a
+//     resume at ~1.2s on a warm worker but 4–5 minutes on a cold one, and a
+//     resume that timed out just under the host's wake would fail an
+//     operation the host was about to serve. resume_cmd's contract is to
+//     exit 0 only once the host is reachable again, so the bound exists to
+//     catch a genuinely wedged provider, not to hurry a cold start.
+var (
+	hookPauseTimeout  = 2 * time.Minute
+	hookResumeTimeout = 10 * time.Minute
+)
+
+// --- live-state accessors ------------------------------------------------
+
+// IsPaused reports whether this session is durably recorded as suspended by
+// its remote_hooks pause_cmd.
+func (i *Instance) IsPaused() bool {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.paused != nil
+}
+
+// PausedSnapshot returns a detached copy of the pause marker, or nil.
+func (i *Instance) PausedSnapshot() *PausedData {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	if i.paused == nil {
+		return nil
+	}
+	cp := *i.paused
+	return &cp
+}
+
+// IsResuming reports whether a resume transition is in flight — the state
+// surfaces render while an operation waits out a cold worker.
+func (i *Instance) IsResuming() bool {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.resuming
+}
+
+// PauseTransitioning reports whether the row is in ANY pause state — paused,
+// mid-suspend, or mid-resume. The status sweep leaves all three alone: a
+// paused row must never be probed (a suspended host answers nothing, and a
+// failed probe would read a deliberate pause as an outage), and a row
+// mid-transition must not be judged on a transport that is being rebuilt.
+func (i *Instance) PauseTransitioning() bool {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.paused != nil || i.pausing || i.resuming
+}
+
+// ReconcilePaused installs the loader's persisted pause marker (or clears
+// it). Returns true when the live value changed.
+func (i *Instance) ReconcilePaused(p *PausedData) bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	same := (i.paused == nil && p == nil) ||
+		(i.paused != nil && p != nil && i.paused.Since.Equal(p.Since) && i.paused.Reason == p.Reason)
+	if same {
+		return false
+	}
+	if p == nil {
+		i.paused = nil
+	} else {
+		cp := *p
+		i.paused = &cp
+	}
+	return true
+}
+
+// ReconcileResuming installs the loader's resuming flag. It exists for
+// parity with the reconcile surface; resuming is transition state that is
+// never persisted, so the only live writer is resumeRemote.
+func (i *Instance) ReconcileResuming(v bool) bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.resuming == v {
+		return false
+	}
+	i.resuming = v
+	return true
+}
+
+// NoteExternalContact stamps that an operation or a client attach targeted
+// this session. The idle evaluator requires no such contact for the whole
+// pause_after window, and EnsureRemoteAwake stamps every gated op — so a
+// session anything touched is never inside its quiet window.
+func (i *Instance) NoteExternalContact() {
+	i.mu.Lock()
+	i.lastExternalContact = time.Now()
+	i.mu.Unlock()
+}
+
+// LastExternalContact returns the last stamped op/client contact, zero when
+// none has landed since the row was (re)built. A zero stamp reads as "long
+// ago" for the idle window — a freshly loaded row whose idle conditions
+// already hold should not have to wait for a first op to start aging.
+func (i *Instance) LastExternalContact() time.Time {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.lastExternalContact
+}
+
+// remoteStreamsActive counts the live client streams this session's remote
+// agent-server is fanning out — PTY subscribers on every broker plane plus
+// open loopback relays. 0 for a local session, a row whose server was never
+// built, or a paused row (whose server was dropped at suspend).
+func (i *Instance) remoteStreamsActive() int {
+	i.mu.RLock()
+	srv, ok := i.agentSrv.(*remoteAgentServer)
+	i.mu.RUnlock()
+	if !ok {
+		return 0
+	}
+	return srv.activeStreams()
+}
+
+// RemoteStreamsActive is the evaluator's exported read of remoteStreamsActive:
+// the "no client is attached or streaming" leg of the idle verdict.
+func (i *Instance) RemoteStreamsActive() int { return i.remoteStreamsActive() }
+
+// IsHookRemote reports whether this session runs on the remote-hooks backend —
+// the only kind the idle-pause evaluator ever suspends (#5571 W11 is scoped to
+// hook-provisioned sandboxes; docker/ssh keep their own lifecycle story).
+func (i *Instance) IsHookRemote() bool {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	_, ok := i.backend.(*HookBackend)
+	return ok
+}
+
+// --- the pause gate -------------------------------------------------------
+//
+// pauseGate serializes suspend and resume and coalesces concurrent resumes:
+// it is non-nil exactly while a transition holds the session, and closing it
+// is the release broadcast every waiter parks on — a waiter that wakes simply
+// re-evaluates the row, which is how a resume arriving during an in-flight
+// resume joins the finished transition, and a suspend never starts over one
+// (SuspendForIdlePause refuses a busy gate). Guarded by its own pauseGateMu,
+// separate from i.mu, because waiters block on the channel for minutes and
+// i.mu is the session's hot lock.
+
+// EnsureRemoteAwake is the op-level resume gate (#5571 W11): every operation
+// that needs this session's remote — attach/stream/preview/send-prompt, tab
+// ops, task or mail delivery, handoff, restore, archive — calls it first and
+// proceeds only when it returns nil. It stamps the op's contact (which is
+// also what keeps the session out of the idle window), waits out any
+// transition already in flight, and runs resume_cmd + the transport rebind
+// when the row is paused — once, with concurrent callers coalescing on the
+// same transition.
+//
+// Kill and the status sweep deliberately do NOT call it: kill's delete_cmd
+// closes a paused host without waking it, and a probe must never be what
+// wakes a session.
+//
+// ctx bounds only the WAIT for an in-flight transition — resume_cmd itself
+// runs on hookResumeTimeout so an operation's abandoned client cannot
+// SIGKILL a provider resume mid-flight.
+func (i *Instance) EnsureRemoteAwake(ctx context.Context, persist func(*Instance) error) error {
+	i.NoteExternalContact()
+	for {
+		i.pauseGateMu.Lock()
+		gate := i.pauseGate
+		if gate == nil {
+			i.mu.Lock()
+			paused := i.paused
+			i.mu.Unlock()
+			if paused == nil {
+				i.pauseGateMu.Unlock()
+				return nil // awake, no transition in flight
+			}
+			// Claim the resume: one transition, every other caller joins on it.
+			i.pauseGate = make(chan struct{})
+			i.pauseGateMu.Unlock()
+			err := i.resumeRemote(persist)
+			i.pauseGateMu.Lock()
+			close(i.pauseGate)
+			i.pauseGate = nil
+			i.pauseGateMu.Unlock()
+			return err
+		}
+		i.pauseGateMu.Unlock()
+		// A transition is in flight — resume or suspend. Wait for its release
+		// and loop: after a suspend the row is paused and this op becomes the
+		// resume owner; after a resume it is awake and the loop returns.
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// --- quiesce + suspend ----------------------------------------------------
+
+// hookProvisioner returns the provisioner of a remote-hook session, or nil.
+func (i *Instance) hookProvisioner() *hookProvisioner {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	if be, ok := i.backend.(*HookBackend); ok {
+		return be.provisioner
+	}
+	return nil
+}
+
+// hookTransportProvisioner returns the sandboxProvisioner driving a
+// provision_cmd hook session's ssh tunnel — the transport suspend/resume
+// target. nil for launch_cmd (whose endpoint is a direct URL, rebound at
+// resume from the recorded value) and for non-hook backends.
+func (i *Instance) hookTransportProvisioner() *sandboxProvisioner {
+	if hp := i.hookProvisioner(); hp != nil {
+		return hp.transport
+	}
+	return nil
+}
+
+// hookRunFacts assembles the environment and slug a hook script runs under —
+// the same facts delete_cmd's reap composes, so pause_cmd/resume_cmd get the
+// contract's "same arguments as delete_cmd".
+func (i *Instance) hookRunFacts() (agent string, selectors, passthrough []string, slug string) {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	be, ok := i.backend.(*HookBackend)
+	if !ok || be.provisioner == nil {
+		return "", nil, nil, Slugify(i.Title)
+	}
+	p := be.provisioner
+	// resolveAuthSelectors lazily materializes the selector list; the reap
+	// serializes the same call under reapMu, so take it here too.
+	p.reapMu.Lock()
+	p.resolveAuthSelectors()
+	agent, selectors, passthrough, slug = p.environmentAgent(),
+		append([]string(nil), p.authSelectors...),
+		append([]string(nil), p.spec.SessionEnvPassthrough...), p.slug
+	p.reapMu.Unlock()
+	if slug == "" {
+		slug = Slugify(i.Title)
+	}
+	return agent, selectors, passthrough, slug
+}
+
+// pauseHooks re-resolves this session's repo config so pause/resume read the
+// CURRENT hooks — not the copy provision ran under — matching how the
+// account-swap and reprovision paths reach the same config.
+func (i *Instance) pauseHooks() (*config.RemoteHooks, error) {
+	i.mu.RLock()
+	path := i.Path
+	i.mu.RUnlock()
+	rc, err := resolveRepoConfig(path)
+	if err != nil {
+		return nil, err
+	}
+	if rc == nil {
+		return nil, nil
+	}
+	return rc.RemoteHooks, nil
+}
+
+// quiesceRemoteTransport performs the contract's suspend steps 1–2: stop
+// af's own probes, keepalives and port-forwards to the session — drop the
+// fanned-out remote server (closing every relay conn and stopping every
+// capture's WS upstream), idle-close the REST client's pooled connections —
+// then close the ssh tunnel generation. Called only by the idle-pause path,
+// under the pause gate, so nothing inside races an op through the transport
+// it is cutting.
+//
+// remoteClient is nilled with agentSrv so a kill racing the suspend builds
+// the dead-remote shape — whose Kill runs the surviving runtimeTeardown —
+// instead of a client to a transport being torn down.
+func (i *Instance) quiesceRemoteTransport() {
+	i.mu.Lock()
+	srv := i.agentSrv
+	rc := i.remoteClient
+	i.agentSrv = nil
+	i.remoteClient = nil
+	i.mu.Unlock()
+	if rs, ok := srv.(*remoteAgentServer); ok {
+		rs.quiesce()
+	}
+	if rc != nil {
+		rc.closeIdleConnections()
+	}
+	if p := i.hookTransportProvisioner(); p != nil {
+		p.suspendTransport()
+	}
+}
+
+// SuspendForIdlePause runs the idle pause (#5571 W11): verify the row is
+// still pause-eligible inside the gate, quiesce the transport, run
+// pause_cmd, then record the durable marker. persist is the daemon's
+// instances.json checkpoint writer; nil leaves the marker in memory (tests).
+//
+// The eligibility re-check is what keeps an operation from being paused out
+// from under itself: the evaluator's continuous-idle verdict can be seconds
+// stale by the time the gate is taken, and EnsureRemoteAwake stamps every
+// gated op's contact — so a fresh lastExternalContact, a live stream, or a
+// kill that raced in all abort the suspend BEFORE the transport is cut.
+//
+// On a pause_cmd failure the transport is rebuilt and the session is left
+// running with a warning — af cannot tell whether the provider heard the
+// script at all, so claiming the pause would risk a row that reads paused
+// over a host that is not. Returns (paused, err).
+func (i *Instance) SuspendForIdlePause(hooks *config.RemoteHooks, window time.Duration, persist func(*Instance) error) (bool, error) {
+	if hooks == nil || hooks.PauseCmd == "" {
+		return false, nil
+	}
+	i.pauseGateMu.Lock()
+	if i.pauseGate != nil {
+		// A transition is in flight; the next sweep re-evaluates.
+		i.pauseGateMu.Unlock()
+		return false, nil
+	}
+	i.mu.Lock()
+	eligible := i.paused == nil && !i.userKilled && i.remoteClient != nil
+	i.mu.Unlock()
+	if !eligible {
+		i.pauseGateMu.Unlock()
+		return false, nil
+	}
+	i.pauseGate = make(chan struct{})
+	i.pauseGateMu.Unlock()
+	defer func() {
+		i.pauseGateMu.Lock()
+		close(i.pauseGate)
+		i.pauseGate = nil
+		i.pauseGateMu.Unlock()
+		i.mu.Lock()
+		i.pausing = false
+		i.mu.Unlock()
+	}()
+	i.mu.Lock()
+	i.pausing = true
+	i.mu.Unlock()
+
+	// Still-eligible check inside the gate: the window between the
+	// evaluator's verdict and this point admits a landing op, a subscribing
+	// client, or a kill — and a pause taken over any of them either parks a
+	// live client behind a dead transport or papers over a teardown.
+	i.mu.RLock()
+	userKilled := i.userKilled
+	freshContact := time.Since(i.lastExternalContact) < window
+	i.mu.RUnlock()
+	if userKilled || freshContact || i.remoteStreamsActive() > 0 {
+		return false, nil
+	}
+
+	// Steps 1–2 of the contract: quiesce, then close the tunnel.
+	i.quiesceRemoteTransport()
+
+	// Step 3: pause_cmd, same --name <slug> argument shape delete_cmd gets.
+	agent, selectors, passthrough, slug := i.hookRunFacts()
+	out, _, err := runHookScriptWithResolvedEnvironment(hookPauseTimeout, hooks.PauseCmd,
+		agent, selectors, passthrough, "--name", slug)
+	if err != nil {
+		if rerr := i.rebindHookTransport(); rerr != nil {
+			log.WarningLog.Printf("session %q: pause_cmd failed (%v) AND the transport could not be rebuilt: %v — the session is left running but may need attention", i.Title, err, rerr)
+		} else {
+			log.WarningLog.Printf("session %q: pause_cmd failed; reconnected and left running: %v", i.Title, err)
+		}
+		return false, fmt.Errorf("pause_cmd failed for session %q: %w%s", i.Title, err, hookOutputSuffix(out.Combined()))
+	}
+
+	// Step 4: the durable marker. A kill that landed while the script ran
+	// owns the row now — its teardown already deletes the host — so the
+	// marker is not installed over a tombstone.
+	i.mu.Lock()
+	if i.userKilled {
+		i.mu.Unlock()
+		return false, nil
+	}
+	i.paused = &PausedData{Since: time.Now(), Reason: "idle for " + pauseWindowText(window)}
+	i.touchLocked()
+	i.mu.Unlock()
+	// A paused row is deliberately silent, not an outage — drop any live
+	// unreachable observation the flag so surfaces and the debounce agree.
+	i.ClearUnreachable()
+	if persist != nil {
+		if perr := persist(i); perr != nil {
+			// The in-memory marker still protects the row this run; a restart
+			// before the next checkpoint reloads it running — the conservative
+			// direction, worth a warning rather than an error.
+			log.WarningLog.Printf("session %q: paused but the marker could not be persisted: %v", i.Title, perr)
+		}
+	}
+	log.InfoLog.Printf("session %q: paused idle remote sandbox via pause_cmd (%s)", i.Title, i.paused.Reason)
+	return true, nil
+}
+
+// pauseWindowText renders the idle window for the reason line: whole hours
+// and minutes read like the config value ("15m", "1h"), anything else falls
+// back to the duration string.
+func pauseWindowText(window time.Duration) string {
+	switch {
+	case window >= time.Hour && window%time.Hour == 0:
+		return strconv.Itoa(int(window/time.Hour)) + "h"
+	case window >= time.Minute && window%time.Minute == 0:
+		return strconv.Itoa(int(window/time.Minute)) + "m"
+	default:
+		return window.String()
+	}
+}
+
+// --- resume ---------------------------------------------------------------
+
+// resumeRemote is the single transition every EnsureRemoteAwake coalesces
+// on: run resume_cmd (whose contract is to exit 0 only once the host is
+// reachable), rebuild the transport, then clear the durable marker. The
+// marker is cleared only after the transport answers — a resume whose rebind
+// fails keeps the row paused so the next op retries the whole transition,
+// which is what makes a cold worker's mid-resume failure self-healing.
+func (i *Instance) resumeRemote(persist func(*Instance) error) error {
+	i.mu.Lock()
+	i.resuming = true
+	i.mu.Unlock()
+	defer func() {
+		i.mu.Lock()
+		i.resuming = false
+		i.mu.Unlock()
+	}()
+
+	hooks, err := i.pauseHooks()
+	if err != nil {
+		return fmt.Errorf("session %q is paused but its remote_hooks could not be re-resolved: %w", i.Title, err)
+	}
+	var resumeCmd string
+	if hooks != nil {
+		resumeCmd = hooks.ResumeCmd
+	}
+	if resumeCmd == "" {
+		return fmt.Errorf("session %q is paused but remote_hooks.resume_cmd is no longer configured — restore the key (or run delete_cmd and re-provision the session)", i.Title)
+	}
+	agent, selectors, passthrough, slug := i.hookRunFacts()
+	out, _, err := runHookScriptWithResolvedEnvironment(hookResumeTimeout, resumeCmd,
+		agent, selectors, passthrough, "--name", slug)
+	if err != nil {
+		return fmt.Errorf("session %q: resume_cmd failed: %w%s — the session stays paused; fix resume_cmd or the provider and retry", i.Title, err, hookOutputSuffix(out.Combined()))
+	}
+	if err := i.rebindHookTransport(); err != nil {
+		return fmt.Errorf("session %q: resume_cmd succeeded but the session is still unreachable: %w — it stays paused; the next operation retries", i.Title, err)
+	}
+	i.mu.Lock()
+	i.paused = nil
+	i.touchLocked()
+	i.mu.Unlock()
+	if persist != nil {
+		if perr := persist(i); perr != nil {
+			log.WarningLog.Printf("session %q: resumed but the marker clear could not be persisted: %v", i.Title, perr)
+		}
+	}
+	log.InfoLog.Printf("session %q: resumed remote sandbox via resume_cmd", i.Title)
+	return nil
+}
+
+// --- the process-tree CPU evidence -----------------------------------------
+
+// TreeCPUFeature is the /v1/health feature token an in-sandbox agent-server
+// advertises when it serves /v1/agent/cpu (#5571 W11). The evaluator does not
+// gate on it — a route-missing answer is already "CPU unknown" — the token is
+// for operators and diagnostics reading the advertisement.
+const TreeCPUFeature = "tree-cpu"
+
+// TreeCPUReading is one sample of the remote process tree's CPU clock for the
+// idle-pause evaluator: cumulative user+system seconds, the remote wall clock
+// the sample was taken at, and the tree's process count. A rate falls out of
+// two samples — cumulative counters survive tree churn that a per-process
+// percentage would smear.
+type TreeCPUReading struct {
+	CPUSeconds float64
+	At         time.Time
+	Processes  int
+}
+
+// RemoteTreeCPU samples this session's remote process tree through the
+// agent-server. A nil client (local session, paused row, dead remote) and a
+// transport failure are both errors — the evaluator treats every one as
+// "CPU unknown" and never pauses on it.
+func (i *Instance) RemoteTreeCPU() (TreeCPUReading, error) {
+	i.mu.RLock()
+	rc := i.remoteClient
+	i.mu.RUnlock()
+	if rc == nil {
+		return TreeCPUReading{}, fmt.Errorf("session %q has no remote agent-server to measure", i.Title)
+	}
+	resp, err := rc.treeCPU()
+	if err != nil {
+		return TreeCPUReading{}, err
+	}
+	return TreeCPUReading{CPUSeconds: resp.CPUSeconds, At: time.Unix(resp.AtUnix, 0), Processes: resp.Processes}, nil
+}
+
+// rebindHookTransport re-establishes the transport a suspend (or a failed
+// pause_cmd) cut. For provision_cmd that is the ordinary sandbox reattach —
+// the spawn gate is lifted first so the re-dial may spawn. For launch_cmd
+// there is no tunnel to reattach: the endpoint the script printed at launch
+// is re-proven with an alive check and rebound, the same bound the reattach
+// performs for every other runtime.
+func (i *Instance) rebindHookTransport() error {
+	if p := i.hookTransportProvisioner(); p != nil {
+		p.resumeTransport()
+		return i.reattachSandbox()
+	}
+	hp := i.hookProvisioner()
+	if hp == nil {
+		return errors.New("no hook provisioner is bound")
+	}
+	if hp.endpoint == nil {
+		return errors.New("no agent-server endpoint was recorded for this session")
+	}
+	endpoint := *hp.endpoint
+	rc, err := newRemoteAgentClient(endpoint, i.Title)
+	if err != nil {
+		return err
+	}
+	// The probe client exists only to prove reachability — bindProvisionResult
+	// builds the one the row keeps. Drop its pooled conns rather than let them
+	// idle to GC.
+	defer rc.closeIdleConnections()
+	if _, aerr := (&remoteAgentServer{rc: rc}).Alive(); aerr != nil {
+		return fmt.Errorf("the agent-server did not answer: %w", aerr)
+	}
+	i.mu.RLock()
+	res := ProvisionResult{
+		Backend:             i.backend,
+		Endpoint:            &endpoint,
+		Teardown:            i.runtimeTeardown,
+		CallbackUnavailable: i.callbackUnavailable,
+		AgentConfigSkipped:  append([]string(nil), i.agentConfigSkipped...),
+		SetupHookFailed:     i.setupHookFailed,
+	}
+	i.mu.RUnlock()
+	return i.bindProvisionResult(res)
+}

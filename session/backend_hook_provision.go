@@ -361,6 +361,11 @@ func (p *hookProvisioner) provisionHost() (ProvisionResult, error) {
 		return errors.Join(sandboxErr, hookErr)
 	}
 	res.Teardown = teardown
+	// Retain the inner provisioner so its transport stays reachable for the
+	// session's life (#5571 W11): the idle-pause suspend drops its tunnel and
+	// the resume re-dials it — and provisionedBackend snapshots its identity
+	// into the persisted cleanup handle for a daemon restart.
+	p.transport = sp
 	res.Backend = p.provisionedBackend()
 	removeKnownHostsOnFailure = false
 	return res, nil

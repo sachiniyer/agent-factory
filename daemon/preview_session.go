@@ -79,6 +79,11 @@ func (s *controlServer) PreviewSession(req PreviewSessionRequest, resp *PreviewS
 	if tabID == "" {
 		return fmt.Errorf("session %q has no agent tab to preview", req.ID)
 	}
+	// Resume a paused row before the capture (#5571 W11): preview is one of the
+	// ops that wakes the session rather than one that may ride a suspended one.
+	if err := m.ensureRemoteAwake(repoID, instance); err != nil {
+		return err
+	}
 	snap, err := instance.AgentServer().PreviewByID(tabID, false)
 	if err != nil {
 		return previewSessionErr(req.ID, err)

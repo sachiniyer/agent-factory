@@ -1,0 +1,385 @@
+package session
+
+import (
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/sachiniyer/agent-factory/config"
+)
+
+// The idle-pause contract (#5571 W11): quiesce the transport, run pause_cmd,
+// record the durable marker; resume_cmd + transport rebind before any op that
+// needs the remote. These tests mutate the package-level hook timeout vars
+// and drive real script execs inside their own t.TempDir()s, so none run in
+// parallel and every process they spawn is their own child.
+
+// pauseFixture is a repo whose in-repo config declares remote_hooks with a
+// pause/resume script pair logging to files — the "provider" the tests
+// suspend and wake. A real git repo because pauseHooks resolves the session's
+// repo config from disk, exactly like the daemon does.
+type pauseFixture struct {
+	dir    string
+	repo   string
+	launch string
+	del    string
+	pause  string
+	resume string
+}
+
+// pauseLog records a script invocation's slug, one line per run.
+func (fx *pauseFixture) log(name string) string { return filepath.Join(fx.dir, name) }
+
+// ran reports whether the named script has been invoked.
+func (fx *pauseFixture) ran(t *testing.T, name string) bool {
+	t.Helper()
+	_, err := os.Stat(fx.log(name))
+	return err == nil
+}
+
+// runCount counts a script's invocations.
+func (fx *pauseFixture) runCount(t *testing.T, name string) int {
+	t.Helper()
+	data, err := os.ReadFile(fx.log(name))
+	if err != nil {
+		return 0
+	}
+	return strings.Count(strings.TrimSpace(string(data)), "\n") + 1
+}
+
+func newPauseFixture(t *testing.T, pauseBody, resumeBody string) *pauseFixture {
+	t.Helper()
+	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	dir := t.TempDir()
+	repo := initTempGitRepo(t)
+	fx := &pauseFixture{
+		dir:    dir,
+		repo:   repo,
+		launch: filepath.Join(dir, "launch.sh"),
+		del:    filepath.Join(dir, "delete.sh"),
+		pause:  filepath.Join(dir, "pause.sh"),
+		resume: filepath.Join(dir, "resume.sh"),
+	}
+	writeHookScript(t, fx.launch, `echo '{"url":"http://127.0.0.1:1","token":"t"}'`)
+	writeHookScript(t, fx.del, fmt.Sprintf(`echo "$name" >> '%s'`, fx.log("delete-ran.log")))
+	writeHookScript(t, fx.pause, fmt.Sprintf(`echo "$name" >> '%s'
+%s`, fx.log("pause-ran.log"), pauseBody))
+	writeHookScript(t, fx.resume, fmt.Sprintf(`echo "$name" >> '%s'
+%s`, fx.log("resume-ran.log"), resumeBody))
+
+	cfgDir := filepath.Join(repo, config.InRepoConfigDirName)
+	require.NoError(t, os.MkdirAll(cfgDir, 0o755))
+	body := fmt.Sprintf(`backend = "hook"
+
+[remote_hooks]
+launch_cmd = %q
+delete_cmd = %q
+pause_cmd = %q
+resume_cmd = %q
+pause_after = "15m"
+`, fx.launch, fx.del, fx.pause, fx.resume)
+	require.NoError(t, os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(body), 0o644))
+	return fx
+}
+
+// pauseWireServer is the fake remote agent-server the instance's
+// remoteClient speaks to: alive answers up, cpu answers a fixed clock.
+func pauseWireServer(t *testing.T) (*tabWireServer, *httptest.Server) {
+	srv := newTabWireServer(t).
+		route("/v1/agent/alive", map[string]any{"alive": true}).
+		route("/v1/agent/cpu", map[string]any{"cpu_seconds": 1.0, "at_unix": time.Now().Unix(), "processes": 3}).
+		route("/v1/health", map[string]any{"ok": true, "features": []string{TreeCPUFeature}})
+	httpSrv := httptest.NewServer(srv.mux)
+	t.Cleanup(httpSrv.Close)
+	return srv, httpSrv
+}
+
+// launchStyleInstance is a launch_cmd-contract hook session: the provisioner
+// recorded the endpoint at launch and owns no tunnel — rebind re-proves the
+// endpoint. remoteClient rides the fixture's fake agent-server.
+func (fx *pauseFixture) launchStyleInstance(t *testing.T, httpSrv *httptest.Server) *Instance {
+	t.Helper()
+	ep := &AgentServerEndpoint{URL: httpSrv.URL, Token: "test-token"}
+	rc, err := newRemoteAgentClient(*ep, "pause-me")
+	require.NoError(t, err)
+	hp := &hookProvisioner{
+		hooks: config.RemoteHooks{
+			LaunchCmd: fx.launch, DeleteCmd: fx.del,
+			PauseCmd: fx.pause, ResumeCmd: fx.resume,
+		},
+		spec:     ProvisionSpec{Title: "pause-me"},
+		slug:     "pause-me",
+		endpoint: ep,
+	}
+	return &Instance{
+		Title:        "pause-me",
+		Path:         fx.repo,
+		backend:      &HookBackend{provisioner: hp},
+		remoteClient: rc,
+		liveness:     LiveReady,
+		started:      true,
+	}
+}
+
+func TestPausedMarkerSurvivesStorageRoundTrip(t *testing.T) {
+	inst := &Instance{
+		Title:    "nap",
+		liveness: LiveReady,
+		paused:   &PausedData{Since: time.Now(), Reason: "idle for 15m"},
+		resuming: true, // transition state must never be persisted
+	}
+	stored := inst.ToInstanceData().ForStorage()
+	require.NotNil(t, stored.Paused, "the pause marker is durable — a restart must keep the row paused")
+	assert.False(t, stored.Resuming, "resuming is transition state — a reloaded row is simply paused")
+	restored, err := FromInstanceData(stored)
+	require.NoError(t, err)
+	assert.True(t, restored.IsPaused(), "a daemon restart keeps a paused session paused, not lost")
+	assert.False(t, restored.IsResuming())
+	snap := restored.PausedSnapshot()
+	require.NotNil(t, snap)
+	assert.Equal(t, "idle for 15m", snap.Reason)
+}
+
+func TestSuspendForIdlePauseQuiescesThenRunsPauseCmd(t *testing.T) {
+	fx := newPauseFixture(t, "exit 0", "exit 0")
+	_, httpSrv := pauseWireServer(t)
+	inst := fx.launchStyleInstance(t, httpSrv)
+	hooks := &config.RemoteHooks{PauseCmd: fx.pause}
+
+	paused, err := inst.SuspendForIdlePause(hooks, 15*time.Minute, nil)
+	require.NoError(t, err)
+	require.True(t, paused)
+	assert.True(t, fx.ran(t, "pause-ran.log"), "pause_cmd ran")
+	assert.True(t, inst.IsPaused())
+	inst.mu.RLock()
+	rc := inst.remoteClient
+	inst.mu.RUnlock()
+	assert.Nil(t, rc, "the transport client was dropped by the quiesce")
+	// The paused row's AgentServer is the dead-remote shape: its Kill runs the
+	// recorded teardown — delete_cmd — rather than touching a transport.
+	_, dead := inst.AgentServer().(*deadRemoteAgentServer)
+	assert.True(t, dead, "a paused session's server is deadRemoteAgentServer so kill reaches delete_cmd")
+}
+
+func TestSuspendForIdlePauseClosesTunnelBeforePauseCmd(t *testing.T) {
+	fx := newPauseFixture(t, "", "exit 0")
+	_, httpSrv := pauseWireServer(t)
+
+	// A provision_cmd-contract session: the inner sandboxProvisioner owns an
+	// ssh tunnel, faked here by a real child in its own process group (the
+	// group kill must never reach this test's own group).
+	cmd := exec.Command("sleep", "300")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	require.NoError(t, cmd.Start())
+	child := newTunnelChild(cmd, nil)
+	sp := &sandboxProvisioner{}
+	sp.setTunnel(child)
+	t.Cleanup(func() { killTunnel(child) })
+
+	inst := fx.launchStyleInstance(t, httpSrv)
+	hp := inst.backend.(*HookBackend).provisioner
+	hp.transport = sp
+
+	// pause_cmd asserts on the wire what it sees: the tunnel pid must already
+	// be dead when the script runs — quiesce BEFORE pause_cmd is the contract.
+	probe := fx.log("tunnel-probe.log")
+	fx2 := newPauseFixture(t, fmt.Sprintf(
+		`if kill -0 %d 2>/dev/null; then echo alive > '%s'; else echo dead > '%s'; fi`, cmd.Process.Pid, probe, probe),
+		"exit 0")
+	inst.Path = fx2.repo
+	hooks := &config.RemoteHooks{PauseCmd: fx2.pause}
+
+	paused, err := inst.SuspendForIdlePause(hooks, 15*time.Minute, nil)
+	require.NoError(t, err)
+	require.True(t, paused)
+	out, err := os.ReadFile(probe)
+	require.NoError(t, err)
+	assert.Equal(t, "dead", strings.TrimSpace(string(out)),
+		"the tunnel was closed before pause_cmd ran")
+	assert.True(t, sp.paused, "the provisioner is latched paused until a resume lifts it")
+}
+
+func TestSuspendForIdlePauseFailureReconnects(t *testing.T) {
+	fx := newPauseFixture(t, "exit 1", "exit 0")
+	_, httpSrv := pauseWireServer(t)
+	inst := fx.launchStyleInstance(t, httpSrv)
+	hooks := &config.RemoteHooks{PauseCmd: fx.pause}
+
+	paused, err := inst.SuspendForIdlePause(hooks, 15*time.Minute, nil)
+	require.Error(t, err)
+	assert.False(t, paused)
+	assert.Contains(t, err.Error(), "pause_cmd")
+	assert.False(t, inst.IsPaused(), "a failed pause is a stayed-awake session, never a paused one")
+	inst.mu.RLock()
+	rc := inst.remoteClient
+	inst.mu.RUnlock()
+	assert.NotNil(t, rc, "the transport was rebuilt after the failed pause")
+	assert.False(t, fx.ran(t, "resume-ran.log"),
+		"resume_cmd does not run after a failed pause — the host never slept")
+}
+
+func TestSuspendForIdlePauseRefusesARecentContact(t *testing.T) {
+	fx := newPauseFixture(t, "exit 0", "exit 0")
+	_, httpSrv := pauseWireServer(t)
+	inst := fx.launchStyleInstance(t, httpSrv)
+	inst.NoteExternalContact() // an op landed between the verdict and the gate
+
+	paused, err := inst.SuspendForIdlePause(&config.RemoteHooks{PauseCmd: fx.pause}, 15*time.Minute, nil)
+	require.NoError(t, err)
+	assert.False(t, paused)
+	assert.False(t, fx.ran(t, "pause-ran.log"), "no pause ran over a session an op just touched")
+	inst.mu.RLock()
+	rc := inst.remoteClient
+	inst.mu.RUnlock()
+	assert.NotNil(t, rc, "the transport was not quiesced for a refused pause")
+}
+
+func TestSuspendForIdlePauseRefusesLiveStreams(t *testing.T) {
+	fx := newPauseFixture(t, "exit 0", "exit 0")
+	_, httpSrv := pauseWireServer(t)
+	inst := fx.launchStyleInstance(t, httpSrv)
+
+	// One open relay conn stands in for "a client is streaming a tab".
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	srv := &remoteAgentServer{rc: inst.remoteClient}
+	srv.relays = map[*trackedRelayConn]struct{}{{Conn: c1, owner: srv}: {}}
+	inst.agentSrv = srv
+	t.Cleanup(func() { c1.Close() })
+
+	paused, err := inst.SuspendForIdlePause(&config.RemoteHooks{PauseCmd: fx.pause}, 15*time.Minute, nil)
+	require.NoError(t, err)
+	assert.False(t, paused, "an attached client blocks the pause")
+	assert.False(t, fx.ran(t, "pause-ran.log"))
+}
+
+func TestEnsureRemoteAwakeResumesAPausedSessionOnce(t *testing.T) {
+	fx := newPauseFixture(t, "exit 0", "exit 0")
+	_, httpSrv := pauseWireServer(t)
+	inst := fx.launchStyleInstance(t, httpSrv)
+	paused, err := inst.SuspendForIdlePause(&config.RemoteHooks{PauseCmd: fx.pause}, 15*time.Minute, nil)
+	require.NoError(t, err)
+	require.True(t, paused)
+
+	require.NoError(t, inst.EnsureRemoteAwake(t.Context(), nil))
+	assert.False(t, inst.IsPaused())
+	assert.Equal(t, 1, fx.runCount(t, "resume-ran.log"), "resume_cmd ran exactly once")
+	inst.mu.RLock()
+	rc := inst.remoteClient
+	inst.mu.RUnlock()
+	assert.NotNil(t, rc, "the transport was rebound for the op to proceed")
+
+	// A second op on the awake row is a no-op — resume_cmd must not re-run.
+	require.NoError(t, inst.EnsureRemoteAwake(t.Context(), nil))
+	assert.Equal(t, 1, fx.runCount(t, "resume-ran.log"))
+}
+
+func TestEnsureRemoteAwakeConcurrentResumesCoalesce(t *testing.T) {
+	// resume_cmd takes a beat so the callers genuinely overlap mid-resume.
+	fx := newPauseFixture(t, "exit 0", "sleep 0.3\nexit 0")
+	_, httpSrv := pauseWireServer(t)
+	inst := fx.launchStyleInstance(t, httpSrv)
+	paused, err := inst.SuspendForIdlePause(&config.RemoteHooks{PauseCmd: fx.pause}, 15*time.Minute, nil)
+	require.NoError(t, err)
+	require.True(t, paused)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for n := 0; n < 8; n++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); errs <- inst.EnsureRemoteAwake(t.Context(), nil) }()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	assert.Equal(t, 1, fx.runCount(t, "resume-ran.log"),
+		"concurrent resumes coalesce into one transition")
+	assert.False(t, inst.IsPaused())
+}
+
+func TestEnsureRemoteAwakeResumeTimeoutIsActionable(t *testing.T) {
+	fx := newPauseFixture(t, "exit 0", "sleep 5\nexit 0")
+	_, httpSrv := pauseWireServer(t)
+	inst := fx.launchStyleInstance(t, httpSrv)
+	paused, err := inst.SuspendForIdlePause(&config.RemoteHooks{PauseCmd: fx.pause}, 15*time.Minute, nil)
+	require.NoError(t, err)
+	require.True(t, paused)
+
+	old := hookResumeTimeout
+	hookResumeTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { hookResumeTimeout = old })
+
+	err = inst.EnsureRemoteAwake(t.Context(), nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "resume_cmd", "the error names what failed")
+	assert.Contains(t, err.Error(), "stays paused", "the error says what state the session is in")
+	assert.Contains(t, err.Error(), "retry", "the error says what to do")
+	assert.True(t, inst.IsPaused(), "a failed resume keeps the marker so the next op retries")
+}
+
+func TestKillOnAPausedSessionRunsOnlyDeleteCmd(t *testing.T) {
+	fx := newPauseFixture(t, "exit 0", "exit 0")
+	_, httpSrv := pauseWireServer(t)
+	inst := fx.launchStyleInstance(t, httpSrv)
+	paused, err := inst.SuspendForIdlePause(&config.RemoteHooks{PauseCmd: fx.pause}, 15*time.Minute, nil)
+	require.NoError(t, err)
+	require.True(t, paused)
+
+	// The paused row's teardown is the hook's delete_cmd path — the same
+	// closure a live row's kill would run — never a resume first.
+	var toreDown int
+	inst.mu.Lock()
+	inst.runtimeTeardown = func() error {
+		toreDown++
+		// the real teardown is hp.reap → delete_cmd; emulate its log line.
+		return nil
+	}
+	inst.mu.Unlock()
+	require.NoError(t, inst.AgentServer().Kill(false))
+	assert.Equal(t, 1, toreDown)
+	assert.False(t, fx.ran(t, "resume-ran.log"), "kill never wakes a paused session")
+}
+
+func TestEnsureRemoteAwakeStampsContactOnTheAwakePath(t *testing.T) {
+	fx := newPauseFixture(t, "exit 0", "exit 0")
+	_, httpSrv := pauseWireServer(t)
+	inst := fx.launchStyleInstance(t, httpSrv)
+	assert.True(t, inst.LastExternalContact().IsZero())
+	require.NoError(t, inst.EnsureRemoteAwake(t.Context(), nil))
+	assert.WithinDuration(t, time.Now(), inst.LastExternalContact(), 30*time.Second,
+		"every gated op stamps the contact that keeps the session out of the idle window")
+}
+
+func TestRemoteTreeCPUSamplesTheAgentServer(t *testing.T) {
+	fx := newPauseFixture(t, "exit 0", "exit 0")
+	srv, httpSrv := pauseWireServer(t)
+	inst := fx.launchStyleInstance(t, httpSrv)
+
+	reading, err := inst.RemoteTreeCPU()
+	require.NoError(t, err)
+	assert.Equal(t, 1.0, reading.CPUSeconds)
+	assert.Equal(t, 3, reading.Processes)
+	assert.Equal(t, http.MethodPost, srv.methods["/v1/agent/cpu"],
+		"the CPU probe rides the POST control envelope")
+
+	// A row with no remote client cannot measure — and unknown never pauses.
+	inst.mu.Lock()
+	inst.remoteClient = nil
+	inst.mu.Unlock()
+	_, err = inst.RemoteTreeCPU()
+	assert.Error(t, err)
+}

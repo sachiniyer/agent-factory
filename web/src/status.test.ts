@@ -33,6 +33,7 @@ import {
   rowDot,
   rowStatus,
   rowTitle,
+  pausedDetail,
   unreachableDetail,
   sessionWarningText,
   SETUP_HOOK_FAILED_PREFIX,
@@ -283,6 +284,49 @@ test("unreachable detail mirrors the TUI outage line", () => {
   assert.equal(unreachableDetail(sess({}), now), "");
   assert.equal(
     unreachableDetail(sess({ unreachable: { since: "bad", error: "down" } }), now),
+    "",
+    "an unparseable since renders nothing rather than half a claim",
+  );
+});
+
+test("paused/resuming markers and detail mirror the TUI pause line", () => {
+  const now = new Date("2026-12-10T15:00:00Z");
+  // The markers are static text in the same slot as [unreachable]; resuming
+  // wins while the wake is in flight (render.go, #5571 W11).
+  assert.equal(
+    rowTitle(sess({
+      title: "w", backend_type: "remote",
+      paused: { since: "2026-12-10T14:40:00Z", reason: "idle for 15m" },
+    })),
+    "[paused] [remote] w",
+  );
+  assert.equal(
+    rowTitle(sess({
+      title: "w", backend_type: "remote",
+      paused: { since: "2026-12-10T14:40:00Z", reason: "idle for 15m" },
+      resuming: true,
+    })),
+    "[resuming] [remote] w",
+    "the in-flight wake names which way the state is moving",
+  );
+  assert.equal(
+    pausedDetail(
+      sess({ paused: { since: "2026-12-10T14:40:00Z", reason: "idle for 15m" } }),
+      now,
+    ),
+    "paused 20m ago · idle for 15m",
+  );
+  assert.equal(
+    pausedDetail(
+      sess({ paused: { since: "2026-12-10T14:40:00Z" }, resuming: true }),
+      now,
+    ),
+    "resuming paused sandbox",
+    "the transition detail never shows the stale reason",
+  );
+  assert.equal(pausedDetail(sess({}), now), "");
+  assert.equal(
+    pausedDetail(sess({ paused: { since: "bad" } }), now),
     "",
     "an unparseable since renders nothing rather than half a claim",
   );
