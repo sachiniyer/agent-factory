@@ -530,6 +530,80 @@ func TestAdoptWorkspaceSeedRefusesADifferentOrigin(t *testing.T) {
 	assert.Empty(t, w.seedPath)
 }
 
+// The check must refuse a path INSIDE a work tree — adopting it would switch
+// the containing repository's branch while the workspace stayed rooted at the
+// subdirectory, which is where the setup payload and hooks would then run.
+func TestAdoptWorkspaceSeedRefusesASubdirectory(t *testing.T) {
+	origin, _, seed := newSeedRepo(t)
+	subdir := filepath.Join(seed, "pkg")
+	require.NoError(t, os.MkdirAll(subdir, 0o755))
+
+	w := &sandboxWorkspace{
+		shell: localShell{},
+		spec: ProvisionSpec{
+			CloneURL:      origin,
+			WorkspaceSeed: subdir,
+			Branch:        "siyer/w11-seed",
+		},
+	}
+	err := w.adoptWorkspaceSeed(time.Minute, 10*time.Second)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "checkout's root")
+	assert.Contains(t, err.Error(), seed, "the refusal names the root the seed sat inside")
+	assert.Empty(t, w.seedPath)
+}
+
+// A --single-branch seed's fetch config names only the snapshot branch, so a
+// plain `git fetch origin` never materializes the archived session branch.
+// The restore arm fetches it by explicit refspec instead.
+func TestAdoptWorkspaceSeedRestoresIntoSingleBranchSeed(t *testing.T) {
+	origin, work, seed := newSeedRepo(t)
+	// Re-create the seed as a --single-branch clone: remote.origin.fetch then
+	// names main only.
+	require.NoError(t, os.RemoveAll(seed))
+	gitIn(t, filepath.Dir(origin), "clone", "-q", "--single-branch", "origin.git", "seed")
+
+	gitIn(t, work, "checkout", "-q", "-b", "siyer/w11-archived")
+	writeFile(t, work, "session.go", "package main\n")
+	gitIn(t, work, "add", "session.go")
+	gitIn(t, work, "commit", "-q", "-m", "session work")
+	archivedTip := gitIn(t, work, "rev-parse", "HEAD")
+	gitIn(t, work, "push", "-q", "origin", "siyer/w11-archived")
+
+	w := &sandboxWorkspace{
+		shell: localShell{},
+		spec: ProvisionSpec{
+			CloneURL:      origin,
+			WorkspaceSeed: seed,
+			Branch:        "siyer/w11-archived",
+			RestoreBranch: "siyer/w11-archived",
+		},
+	}
+	require.NoError(t, w.adoptWorkspaceSeed(time.Minute, 10*time.Second))
+	assert.Equal(t, "siyer/w11-archived", gitIn(t, seed, "rev-parse", "--abbrev-ref", "HEAD"))
+	assert.Equal(t, archivedTip, gitIn(t, seed, "rev-parse", "HEAD"),
+		"the explicit refspec fetch must materialize a branch the single-branch config excludes")
+}
+
+// "/srv/x" and "/srv/x.git" are different repositories on a filesystem: a seed
+// whose origin differs only by the .git suffix must not pass the origin check.
+func TestAdoptWorkspaceSeedRefusesAGitSuffixOnlyMismatch(t *testing.T) {
+	origin, _, seed := newSeedRepo(t)
+
+	w := &sandboxWorkspace{
+		shell: localShell{},
+		spec: ProvisionSpec{
+			CloneURL:      strings.TrimSuffix(origin, ".git"),
+			WorkspaceSeed: seed,
+			Branch:        "siyer/w11-seed",
+		},
+	}
+	err := w.adoptWorkspaceSeed(time.Minute, 10*time.Second)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not this session's origin")
+	assert.Empty(t, w.seedPath)
+}
+
 func TestAdoptWorkspaceSeedRefusesMissingAndRelativePaths(t *testing.T) {
 	w := &sandboxWorkspace{
 		shell: localShell{},
@@ -562,6 +636,8 @@ func TestWorkspaceSeedCheckVerdictRefusals(t *testing.T) {
 		{"missing", "MISSING\n", "does not exist"},
 		{"not a directory", "NOTDIR\n", "is not a directory"},
 		{"not a work tree", "NOTREPO\n", "is not a git working tree"},
+		{"not the root", "NOTROOT /srv/seed\n", "checkout's root"},
+		{"not the root, no root", "NOTROOT\n", "checkout's root"},
 		{"unwritable", "NOWRITE\n", "is not writable"},
 		{"no origin", "NOORIGIN\n", "has no origin remote"},
 		{"dirty", "DIRTY\n", "has uncommitted changes"},
@@ -590,8 +666,16 @@ func TestSameGitRemoteURL(t *testing.T) {
 		{"https://github.com/acme/widgets", "git@github.com:acme/widgets", true},
 		{"ssh://git@github.com/acme/widgets.git", "https://github.com/acme/widgets", true},
 		{"git@github.com:acme/widgets.git", "git@github.com:acme/widgets/", true},
-		{"/srv/checkouts/widgets.git", "file:///srv/checkouts/widgets", true},
-		{"/srv/checkouts/widgets", "/srv/checkouts/widgets.git", true},
+		// The e2e shape: a record's file:// clone source vs the absolute path
+		// `git clone` recorded as origin inside the container.
+		{"file:///repo.git", "/repo.git", true},
+		{"file:///srv/checkouts/widgets.git", "/srv/checkouts/widgets.git", true},
+		{"file:///srv/checkouts/widgets/", "/srv/checkouts/widgets", true},
+		// On a FILESYSTEM ".git" is not a cosmetic suffix: /srv/x and
+		// /srv/x.git can be two repositories, so they must never match
+		// (hosted-URL equivalence does not apply to paths).
+		{"/srv/checkouts/widgets.git", "file:///srv/checkouts/widgets", false},
+		{"/srv/checkouts/widgets", "/srv/checkouts/widgets.git", false},
 		{"git@github.com:acme/widgets.git", "git@gitlab.com:acme/widgets.git", false},
 		{"https://github.com/acme/widgets.git", "https://github.com/acme/other.git", false},
 		{"", "https://github.com/acme/widgets.git", false},

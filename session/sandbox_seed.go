@@ -19,13 +19,14 @@ import (
 //
 // The check prints ONE verdict line on stdout:
 //
-//	MISSING  — the path does not exist
-//	NOTDIR   — the path exists but is not a directory
-//	NOTREPO  — not a git working tree (includes a bare repo and a .git leaf)
-//	NOWRITE  — the ssh user cannot write the checkout or its git metadata
-//	NOORIGIN — a work tree with no origin remote
-//	DIRTY    — tracked or staged changes; untracked files do not count
-//	OK <url> — a clean, writable work tree whose origin is <url>
+//	MISSING      — the path does not exist
+//	NOTDIR       — the path exists but is not a directory
+//	NOTREPO      — not a git working tree (includes a bare repo and a .git leaf)
+//	NOTROOT <r>  — inside a work tree but not at its root <r>
+//	NOWRITE      — the ssh user cannot write the checkout or its git metadata
+//	NOORIGIN     — a work tree with no origin remote
+//	DIRTY        — tracked or staged changes; untracked files do not count
+//	OK <url>     — a clean, writable work tree whose origin is <url>
 //
 // A verdict other than OK refuses the provision: a seed is the provisioner's
 // promise of a pristine snapshot checkout, so anything unexpected — a dirty
@@ -33,8 +34,10 @@ import (
 // wrong on the host, and refusing beats adopting it. Git's own diagnostics go
 // to stderr, which the caller folds into the error rather than discarding.
 //
-// The adopt script then fetches origin in place (bringing the session's
-// archived branch back on a restore), checks out the session's branch —
+// The adopt script then fetches origin in place — with an explicit refspec
+// for the archived branch on a restore, so a --single-branch seed whose fetch
+// config names only its snapshot branch still materializes it — checks out
+// the session's branch —
 // created from the default-branch head on a fresh create, resumed at its
 // archived commit on a restore — and updates submodules when the checkout has
 // them. Untracked build outputs (node_modules, dist, …) are never touched:
@@ -47,6 +50,8 @@ func workspaceSeedCheckScript(seed string) string {
 if [ ! -e "$d" ]; then echo MISSING; exit 0; fi
 if [ ! -d "$d" ]; then echo NOTDIR; exit 0; fi
 if ! git -C "$d" rev-parse --is-inside-work-tree >/dev/null 2>&1; then echo NOTREPO; exit 0; fi
+root=$(git -C "$d" rev-parse --show-toplevel 2>/dev/null)
+if [ -z "$root" ] || [ "$root" != "$(cd "$d" && pwd -P)" ]; then echo "NOTROOT $root"; exit 0; fi
 gd=$(git -C "$d" rev-parse --absolute-git-dir 2>/dev/null)
 if [ ! -w "$d" ] || [ -z "$gd" ] || [ ! -w "$gd" ]; then echo NOWRITE; exit 0; fi
 if ! git -C "$d" remote get-url origin >/dev/null 2>&1; then echo NOORIGIN; exit 0; fi
@@ -71,6 +76,12 @@ func (w *sandboxWorkspace) workspaceSeedCheckVerdict(seed, out string) error {
 				seed, origin, w.spec.CloneURL)
 		}
 		return nil
+	}
+	if strings.HasPrefix(verdict, "NOTROOT") {
+		if root := strings.TrimSpace(strings.TrimPrefix(verdict, "NOTROOT")); root != "" {
+			return fmt.Errorf("workspace_seed %q is inside the checkout rooted at %q — it must name the checkout's root, not a subdirectory", seed, root)
+		}
+		return fmt.Errorf("workspace_seed %q is inside a git work tree but not at its root — it must name the checkout's root", seed)
 	}
 	switch verdict {
 	case "MISSING":
@@ -107,7 +118,10 @@ func workspaceSeedAdoptScript(seed, branch, restoreBranch string) string {
 		return fmt.Sprintf(`set -e
 cd %s
 git fetch origin
-if ! git rev-parse -q --verify "refs/remotes/origin/%s" >/dev/null 2>&1; then
+# A --single-branch seed's fetch config names only the snapshot branch, so
+# the archived one is fetched by explicit refspec — the same shape
+# fetchRestoreBranch uses for a fresh clone — not by the configured fetch.
+if ! git fetch origin "+refs/heads/%s:refs/remotes/origin/%s" 2>/dev/null; then
   echo "the archived branch %s is not on origin; cannot restore into the seed" >&2
   exit 1
 fi
@@ -126,8 +140,12 @@ fi
 if [ -f .gitmodules ]; then git submodule update --init --recursive; fi`,
 			// Bare command arguments take the shell-quoted name; operands
 			// already inside double quotes take it plain.
-			d, branch, branch, branch,
-			b, branch, b,
+			d,
+			branch, branch,
+			branch,
+			branch,
+			b, branch,
+			b,
 			b, branch,
 			b, branch,
 			branch, branch,
@@ -136,9 +154,16 @@ if [ -f .gitmodules ]; then git submodule update --init --recursive; fi`,
 	return fmt.Sprintf(`set -e
 cd %s
 git fetch origin
-base=$(git rev-parse -q --verify origin/HEAD 2>/dev/null || \
-  git rev-parse -q --verify origin/main 2>/dev/null || \
-  git rev-parse -q --verify origin/master 2>/dev/null || true)
+# origin/HEAD answers for any default-branch name; when the seed's fetch
+# config never wrote it (a narrowed --single-branch refspec), ask origin
+# for its HEAD directly before falling back to the usual names.
+base=$(git rev-parse -q --verify origin/HEAD 2>/dev/null || true)
+if [ -z "$base" ]; then
+  git remote set-head origin -a >/dev/null 2>&1 || true
+  base=$(git rev-parse -q --verify origin/HEAD 2>/dev/null || \
+    git rev-parse -q --verify origin/main 2>/dev/null || \
+    git rev-parse -q --verify origin/master 2>/dev/null || true)
+fi
 if [ -z "$base" ]; then
   echo "the seed's origin has no default branch to create %s from" >&2
   exit 1
@@ -157,7 +182,11 @@ if [ -f .gitmodules ]; then git submodule update --init --recursive; fi`,
 // modified before the checks pass, so a refused seed is left exactly as found.
 func (w *sandboxWorkspace) adoptWorkspaceSeed(cloneTimeout, shortTimeout time.Duration) error {
 	seed := w.spec.WorkspaceSeed
-	if !strings.HasPrefix(seed, "/") {
+	// Absolute and plainly rooted: "/x", never "//x" (POSIX gives a leading
+	// double-slash an implementation-defined meaning) or a value whose second
+	// byte is a separator — the check has to prove the path is what it claims,
+	// not merely that it opens with a slash.
+	if len(seed) < 2 || seed[0] != '/' || seed[1] == '/' || seed[1] == '\\' {
 		return fmt.Errorf("workspace_seed %q is not an absolute path on the provisioned host", seed)
 	}
 	out, err := w.shell.Run(shortTimeout, workspaceSeedCheckScript(seed), nil, false)
@@ -197,10 +226,13 @@ func (w *sandboxWorkspace) adoptWorkspaceSeed(cloneTimeout, shortTimeout time.Du
 
 // sameGitRemoteURL reports whether two remote URLs name the same repository
 // after normalization — scheme and user-info dropped (the ssh and https
-// spellings of one GitHub repo are the same repo), ".git" and "/" suffixes
-// trimmed, scp-style (host:path) and bare local paths covered. Two URLs that
-// normalize to nothing never match: an unclassifiable answer cannot authorize
-// adopting a checkout.
+// spellings of one GitHub repo are the same repo), scp-style (host:path) and
+// bare local paths covered. For HOSTED spellings ".git" and "/" suffixes fold,
+// since they change nothing about which repository the URL reaches; for a
+// filesystem path they do NOT — /srv/repo and /srv/repo.git can be two
+// repositories, and folding them would authorize adopting the wrong checkout.
+// Two URLs that normalize to nothing never match: an unclassifiable answer
+// cannot authorize adopting a checkout.
 func sameGitRemoteURL(a, b string) bool {
 	na, nb := normalizeGitRemoteURL(a), normalizeGitRemoteURL(b)
 	return na != "" && na == nb
@@ -218,11 +250,12 @@ func normalizeGitRemoteURL(raw string) string {
 		if err != nil {
 			return ""
 		}
+		if parsed.Scheme == "file" {
+			// file:///path/to/repo.git — the path IS the identity, ".git"
+			// included: it distinguishes one checkout from its neighbour.
+			return fileRemoteIdentity(parsed.Path)
+		}
 		if parsed.Host == "" {
-			// file:///path/to/repo.git — the path IS the identity.
-			if parsed.Scheme == "file" {
-				return "file:" + trimRemoteSuffixes(parsed.Path)
-			}
 			return ""
 		}
 		return strings.ToLower(parsed.Host) + "/" + trimRemoteSuffixes(strings.TrimPrefix(parsed.Path, "/"))
@@ -236,11 +269,24 @@ func normalizeGitRemoteURL(raw string) string {
 		}
 		return strings.ToLower(host) + "/" + trimRemoteSuffixes(u[i+1:])
 	}
-	return "file:" + trimRemoteSuffixes(u)
+	// A bare local path is the same identity class as file://.
+	return fileRemoteIdentity(u)
+}
+
+// fileRemoteIdentity is the normalized identity of a filesystem remote path:
+// trailing slashes fold, but ".git" stays — on a filesystem it is part of
+// which repository the path names, not a cosmetic suffix.
+func fileRemoteIdentity(path string) string {
+	if p := strings.TrimRight(path, "/"); p != "" {
+		return "file:" + p
+	}
+	return ""
 }
 
 // trimRemoteSuffixes drops the spellings that do not change which repository
-// a URL names: trailing slashes and a terminal ".git".
+// a HOSTED URL names: trailing slashes and a terminal ".git". Filesystem
+// paths go through fileRemoteIdentity instead — there the suffix means a
+// different directory.
 func trimRemoteSuffixes(path string) string {
 	for {
 		t := strings.TrimSuffix(strings.TrimSuffix(path, "/"), ".git")

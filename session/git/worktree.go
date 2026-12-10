@@ -861,6 +861,24 @@ func NewGitWorktreeSeeded(worktreePath, sessionName, branchName string) (*GitWor
 		cancel()
 		return nil, fmt.Errorf("the seeded workspace %s is repository metadata, not a working tree", worktreePath)
 	}
+	// And it must BE the checkout's root — the daemon's verify script refuses
+	// a subdirectory, so reaching one here means the handoff was spoofed or
+	// the checkout moved; the overlay payload and post-worktree hooks all run
+	// at worktreePath, which must be the tree's top.
+	top, err := g.runGitCommand(worktreePath, "rev-parse", "--show-toplevel")
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("failed to verify the seeded workspace: %w", err)
+	}
+	resolved, err := filepath.EvalSymlinks(worktreePath)
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("failed to verify the seeded workspace: %w", err)
+	}
+	if strings.TrimSpace(top) != resolved {
+		cancel()
+		return nil, fmt.Errorf("the seeded workspace %s is inside the checkout rooted at %s, not the root itself", worktreePath, strings.TrimSpace(top))
+	}
 	return g, nil
 }
 
