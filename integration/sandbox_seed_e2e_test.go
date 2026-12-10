@@ -191,8 +191,10 @@ printf '{"deleted":true}\n'`, filepath.Join(stateDir, "deletes.log")))
 	if in == nil {
 		t.Fatalf("created session %q is not in the daemon snapshot", title)
 	}
-	if in.BackendType != "hook" {
-		t.Fatalf("backend_type = %q, want hook", in.BackendType)
+	// A hook-backed row reports the generic "remote" backend type — the hook
+	// kind is the provisioning mechanism, not a distinct surface type.
+	if in.BackendType != "remote" {
+		t.Fatalf("backend_type = %q, want remote (hook)", in.BackendType)
 	}
 	if agentServers() == 0 || sessionDirs() == "" {
 		t.Fatalf("host shows no agent-server (%d) or session dir (%q) after create", agentServers(), sessionDirs())
