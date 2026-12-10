@@ -826,7 +826,16 @@ func (hs *headlessServer) TreeCPU(_ struct{}, resp *agentCPUResponse) error {
 			}
 		}
 	}
-	addTree(os.Getpid())
+	// The agent-server's own subtree is af instrumentation, not workspace
+	// work: its children are the probes af itself runs (tmux capture, status
+	// reads) every sweep tick. It is summed own-time-only below — including
+	// its reaped children would make the probe read its own noise as churn
+	// and never see a quiet tree.
+	var instrument []proctree.Process
+	for _, p := range proctree.TreeOf(snap, os.Getpid()) {
+		seen[p.PID] = true
+		instrument = append(instrument, p)
+	}
 	// The workspace half. Missing evidence, a server absent from the
 	// snapshot, or a pid that no longer names the recorded instance all mean
 	// the same thing: the pane tree cannot be positively identified — it may
@@ -870,9 +879,16 @@ func (hs *headlessServer) TreeCPU(_ struct{}, resp *agentCPUResponse) error {
 		}
 		total += cpu
 	}
+	for _, p := range instrument {
+		cpu, err := proctree.CPUTime(p)
+		if err != nil {
+			return fmt.Errorf("cpu probe: pid %d (%s): %w", p.PID, p.Comm, err)
+		}
+		total += cpu
+	}
 	resp.CPUSeconds = total.Seconds()
 	resp.AtUnix = time.Now().Unix()
-	resp.Processes = len(tree)
+	resp.Processes = len(tree) + len(instrument)
 	return nil
 }
 
