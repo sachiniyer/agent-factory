@@ -7,12 +7,15 @@ name: Closing keyword lint
 # merges. Advisory only: it never fails, so it is not a required check and a
 # false positive costs a warning.
 #
-# pull_request_target so a fork PR can run it too; that is safe because the job
-# holds a read-only token, checks out MASTER (never the PR), and reads the PR only
-# as event-payload text passed through env, never interpolated into a script.
+# Plain pull_request: GitHub restricts pull_request_target on public
+# repositories by default (#8251), and this job does not need it. Fork PRs run
+# it too, behind the first-time-contributor approval, and it stays safe: the
+# token is read-only, the job checks out MASTER (never the PR head), and the PR
+# reaches it only as event-payload text passed through env, never interpolated
+# into a script.
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, edited, reopened, synchronize]
     branches: [master]
 
