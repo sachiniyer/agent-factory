@@ -337,8 +337,9 @@ markers (`AF_*`, `AGENT_FACTORY_*`), tmux's `TMUX`/`TMUX_PANE`, and af's
 in-container shell scratch (`_af*`, `__af*` — the provisioning loader's own
 variables) are reserved and refused by name. On `backend = "docker"` the
 variables the docker **client** itself reads to pick an engine —
-`DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_TLS_VERIFY`, `DOCKER_CERT_PATH`,
-`DOCKER_API_VERSION`, `DOCKER_CONFIG`, `DOCKER_DEFAULT_PLATFORM` — are
+`DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_TLS`, `DOCKER_TLS_VERIFY`,
+`DOCKER_CERT_PATH`, `DOCKER_API_VERSION`, `DOCKER_CONFIG`,
+`DOCKER_DEFAULT_PLATFORM` — are
 refused too: they share the `docker run` environment with the name lookup,
 so they would steer which engine creates the container rather than merely
 reaching it (they stay injectable on the other off-box backends).

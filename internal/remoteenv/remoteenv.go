@@ -107,6 +107,7 @@ func DeniedName(name string) bool {
 var dockerClientSelectorNames = map[string]bool{
 	"DOCKER_HOST":             true, // engine endpoint
 	"DOCKER_CONTEXT":          true, // overrides DOCKER_HOST and the default context
+	"DOCKER_TLS":              true, // enables TLS for the client connection
 	"DOCKER_TLS_VERIFY":       true, // TLS on/off for the client connection
 	"DOCKER_CERT_PATH":        true, // TLS material directory
 	"DOCKER_API_VERSION":      true, // pins the negotiated API version

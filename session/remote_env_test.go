@@ -90,7 +90,7 @@ func TestInjectRemoteEnvDeniedName(t *testing.T) {
 // Every other backend admits the same names as ordinary remote-side values.
 func TestInjectRemoteEnvDockerSelectorDenied(t *testing.T) {
 	for _, denied := range []string{
-		"DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS_VERIFY",
+		"DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS", "DOCKER_TLS_VERIFY",
 		"DOCKER_CERT_PATH", "DOCKER_API_VERSION", "DOCKER_CONFIG",
 		"DOCKER_DEFAULT_PLATFORM",
 	} {
