@@ -813,7 +813,7 @@ func init() {
 	// The tree's create overrides (#8235 PR 3): absent, the daemon stamps the
 	// parent from WHO created the session — the session whose pane this ran
 	// in, or nothing for an operator create.
-	sessionsCreateCmd.Flags().StringVar(&createParentFlag, "parent", "", "Parent session for the tree, by title in the same project, or `none` to force top-level (defaults to the session this was created from, else none)")
+	sessionsCreateCmd.Flags().Var(&titleFlag{target: &createParentFlag}, "parent", "Parent session for the tree, by title in the same project — pass `none` to force a top-level session (defaults to the session this was created from, else none)")
 	sessionsCreateCmd.Flags().StringVar(&createReportToFlag, "report-to", "", "Mail address this session's completion traffic reports to (a session title in this project, or human; defaults to the parent, else human)")
 
 	// Tab addressing for `sessions preview` (#1948). The daemon's PreviewRequest

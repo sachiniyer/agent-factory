@@ -25,6 +25,21 @@ var (
 	createReportToFlag string
 )
 
+// titleFlag is a string flag whose metavar names what it takes. `--parent
+// title` in help reads as a session title where `--parent string` read as a
+// freeform value — and the literal `none` the flag also takes belongs to the
+// usage prose, not the placeholder (#8253 play-test F3).
+type titleFlag struct{ target *string }
+
+func (f *titleFlag) String() string { return *f.target }
+
+func (f *titleFlag) Set(v string) error {
+	*f.target = v
+	return nil
+}
+
+func (f *titleFlag) Type() string { return "title" }
+
 // createUsageError marks a refusal raised before the request left this
 // process — a bad flag value, an unresolvable calling pane — which exits
 // like the daemon's own request refusals rather than like a transport
