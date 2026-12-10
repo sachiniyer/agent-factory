@@ -708,6 +708,31 @@ func TestAbandonAdoptionRemovesThePanePathIndirection(t *testing.T) {
 	}
 }
 
+// Codex on the #8236 credential review: an adopting provision stages
+// af-remote.env before the steps that can fail (account sync, launch,
+// banner). The abandoned-adoption cleanup preserves the workspace — but the
+// plaintext values file must go back to the state the archive left it in:
+// removed. The workspace itself is untouched.
+func TestFailedAdoptionRemovesTheStagedEnvFile(t *testing.T) {
+	dir := t.TempDir()
+	envFile := filepath.Join(dir, "af-remote.env")
+	require.NoError(t, os.WriteFile(envFile, []byte("NPM_TOKEN=op-value\n"), 0o600))
+	workspace := filepath.Join(dir, "workspace")
+	require.NoError(t, os.MkdirAll(workspace, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(workspace, "work.txt"), []byte("preserved"), 0o644))
+
+	p := &sandboxProvisioner{
+		sessionDir: dir, sshCmd: "ssh recorded-host", tokenRef: "new-ref",
+		spec: ProvisionSpec{Adopt: &AdoptSpec{SessionDir: dir, Branch: "b"}},
+		runCommandFn: func(d time.Duration, script string, stdin io.Reader, combined bool) ([]byte, error) {
+			return localShell{}.Run(d, script, stdin, combined)
+		},
+	}
+	require.Error(t, p.provisionFailure(errors.New("banner never appeared")))
+	assert.NoFileExists(t, envFile, "a failed adoption must not leave the plaintext injected values on the host")
+	assert.FileExists(t, filepath.Join(workspace, "work.txt"), "the preserved workspace itself is untouched")
+}
+
 // The double failure: the adopting provision fails AND its server cannot be
 // confirmed stopped. The row records the new identity, persisted and unknown; no
 // adoption proceeds; a retry that can reach the host reaps the survivor first.

@@ -211,6 +211,19 @@ func (p *sandboxProvisioner) abandonAdoption(cause error) error {
 			log.WarningLog.Printf("sandbox runtime: account teardown for %q: %v", p.sessionDir, aerr)
 		}
 	}
+	// The env file this attempt staged before the step that failed:
+	// af-remote.env carries the operator's injected values in plaintext, and
+	// an abandoned adoption preserves the workspace — not the credential
+	// copy. The archive removed the file when the workspace was preserved
+	// (#8236) and the next adoption re-stages it, so the row goes back
+	// exactly as the archive left it: workspace intact, values file gone.
+	// Unconditional like the archive's removal — `rm -f` a missing file is
+	// a no-op — and best-effort like the account teardown above.
+	if p.sessionDir != "" {
+		if _, rerr := p.Run(sshShortStepTimeout, "rm -f "+shellQuote(p.sessionDir+"/"+RemoteEnvFileName), nil, false); rerr != nil {
+			log.WarningLog.Printf("sandbox runtime: removing %s from %q after a failed adoption: %v", RemoteEnvFileName, p.sessionDir, rerr)
+		}
+	}
 	if len(cleanup) > 0 {
 		// af started a server it could not confirm stopped: its identity must reach
 		// the row, not be dropped with this provisioner (leakedBackend). The
