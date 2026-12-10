@@ -131,6 +131,29 @@ func TestSnapshotAndPushBranchSeededExcludesBaseline(t *testing.T) {
 	assert.FileExists(t, filepath.Join(repo, "node_modules", "dep", "index.js"))
 }
 
+// An EMPTY baseline file is not "unstage nothing": feeding it to
+// `reset --pathspec-from-file` behaves like a bare `git reset` and unstages
+// EVERYTHING add -A staged — the archive would silently push bare HEAD with
+// no snapshot. An empty baseline must skip the reset entirely.
+func TestSnapshotAndPushBranchSeededEmptyBaseline(t *testing.T) {
+	repo, gw := seededCheckoutForTest(t, "sess/emptybase")
+	gd := seedGitDir(t, repo)
+	// The adopt writes an empty file when nothing was untracked at adoption.
+	require.NoError(t, os.WriteFile(filepath.Join(gd, SeedUntrackedBaselineName), nil, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "session.go"), []byte("package main\n"), 0o644))
+
+	bare := filepath.Join(t.TempDir(), "origin.git")
+	runGit(t, repo, "clone", "--bare", "--quiet", repo, bare)
+	runGit(t, repo, "remote", "add", "origin", bare)
+
+	got, err := gw.SnapshotAndPushBranch()
+	require.NoError(t, err)
+	pushed := strings.TrimSpace(runGitOut(t, bare, "rev-parse", "refs/heads/"+got))
+	tree := runGitOut(t, bare, "ls-tree", "-r", "--name-only", pushed)
+	assert.Contains(t, tree, "session.go",
+		"an empty baseline must NOT unstage the session's work — the snapshot commit carries it")
+}
+
 // When every dirty path was already untracked at adoption, nothing remains
 // staged after the baseline exclusion — the push must still carry the
 // committed HEAD rather than fail on a nothing-to-commit snapshot.

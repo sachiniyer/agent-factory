@@ -211,7 +211,11 @@ func (g *GitWorktree) seedUntrackedBaselinePath() string {
 		return ""
 	}
 	baseline := filepath.Join(strings.TrimSpace(gd), SeedUntrackedBaselineName)
-	if _, err := os.Stat(baseline); err != nil {
+	// An EMPTY baseline is not a no-op pathspec: `reset --pathspec-from-file`
+	// on an empty file behaves like a bare `git reset` and unstages
+	// EVERYTHING — the whole add -A the archive is about to snapshot. Zero
+	// baseline paths means "unstage nothing", so report no baseline at all.
+	if info, err := os.Stat(baseline); err != nil || info.Size() == 0 {
 		return ""
 	}
 	return baseline

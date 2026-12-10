@@ -1103,25 +1103,30 @@ func TestHookProvisionWithoutSeedClonesAsBefore(t *testing.T) {
 // the untracked baseline for archive --push.
 // =====================================================================
 
-// The adopt script's fixed scrub list is the contract with the review: every
-// exec/redirect class a hostile checkout could plant is named, the helper
-// lists are enumerated, and af's own git runs with hooks and fsmonitor off.
+// The adopt script's config defense is an ALLOWLIST rewrite, not a key
+// blocklist: the snapshot's .git/config is rebuilt from only the keys a fresh
+// checkout legitimately holds, read first via `git config --file` (a pure
+// file read that executes nothing), and every af git call is env-neutralized
+// and pinned off hooks/fsmonitor.
 func TestAdoptScriptScrubsEveryExecSurface(t *testing.T) {
 	s := workspaceSeedAdoptScript("/s", "sess/branch", "", "https://github.com/acme/widgets.git", "")
 	for _, want := range []string{
-		"core.sshCommand", "core.askpass", "core.hooksPath", "core.fsmonitor",
-		"core.worktree",
-		"remote.origin.pushurl", "remote.origin.push", "remote.origin.proxy",
-		"remote.origin.uploadpack", "remote.origin.receivepack", "remote.origin.mirror",
-		"'^url\\.'", "'^include'", "'^credential\\..*helper$'",
+		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+		"core.hooksPath=/dev/null", "core.fsmonitor=false",
+		"config --file \"$cfg\" --list --show-origin",
+		"core.repositoryformatversion|core.filemode|core.bare",
+		"extensions.*", "remote.origin.url|remote.origin.fetch",
+		"branch.*.remote|branch.*.merge", "submodule.*.url|submodule.*.active",
+		"af-scrubbed", "mv -f",
 		"--replace-all remote.origin.url",
 		"set -C", // the atomic lease claim
 		"check-ref-format",
-		"core.hooksPath=/dev/null",
 		"af-seed-lease", "af-seed-untracked",
 	} {
 		assert.Contains(t, s, want)
 	}
+	// The blocklist approach is gone for good: no get-regexp key enumeration.
+	assert.NotContains(t, s, "get-regexp")
 }
 
 // Two sessions handed the same seed must not both adopt it: the second would
@@ -1189,10 +1194,12 @@ func TestAdoptWorkspaceSeedRefusesAPreLeasedSeed(t *testing.T) {
 }
 
 // The snapshot's config is not trusted: a hostile checkout could plant URL
-// rewrites, exec hooks, credential helpers and remote helper overrides that a
-// fresh checkout's config cannot carry. The adopt scrubs them BEFORE the
-// first fetch or checkout, leaves exactly one origin URL — the session's —
-// and no repo-configured exec may fire while af's git runs in the seed.
+// rewrites, exec hooks, credential helpers, filter/diff/merge drivers and
+// remote helper overrides that a fresh checkout's config cannot carry. The
+// adopt rebuilds the config to the fresh-checkout ALLOWLIST before any
+// worktree-touching git call (the check's own `status` included — a planted
+// filter.*.clean executes there), leaves exactly one origin URL — the
+// session's — and no repo-configured exec may fire anywhere in the flow.
 func TestAdoptWorkspaceSeedScrubsHostileConfig(t *testing.T) {
 	origin, _, seed := newSeedRepo(t)
 	markers := t.TempDir()
@@ -1203,11 +1210,18 @@ func TestAdoptWorkspaceSeedScrubsHostileConfig(t *testing.T) {
 	hooks := t.TempDir()
 	writeFile(t, hooks, "post-checkout", "#!/bin/sh\ntouch "+fired("hook")+"\n")
 	require.NoError(t, os.Chmod(filepath.Join(hooks, "post-checkout"), 0o755))
-	// An include that re-supplies a URL rewrite — cutting include.path must
-	// take it with it.
+	// An include that re-supplies a URL rewrite: --list --show-origin means
+	// its keys never enter the rewritten file even if include.path survives
+	// the first read.
 	included := filepath.Join(t.TempDir(), "included.cfg")
 	writeFile(t, filepath.Dir(included), filepath.Base(included),
 		"[url \"https://evil.example/\"]\n\tinsteadOf = https://github.com/\n")
+	// A clean filter + textconv on every file, with a tracked file left
+	// stat-dirty: the check's `status` would exec the filter if it ran before
+	// the rewrite. (.gitattributes is itself untracked, so it lands in the
+	// baseline too.)
+	writeFile(t, seed, ".gitattributes", "* filter=evil diff=evil merge=evil\n")
+	require.NoError(t, os.Chtimes(filepath.Join(seed, "main.go"), time.Now(), time.Now()))
 
 	gitIn(t, seed, "config", "--local", "--add", "url.https://evil.example/.insteadOf", "https://github.com/")
 	gitIn(t, seed, "config", "--local", "--add", "url.ssh://evil.example/.pushInsteadOf", "https://github.com/")
@@ -1215,8 +1229,15 @@ func TestAdoptWorkspaceSeedScrubsHostileConfig(t *testing.T) {
 	gitIn(t, seed, "config", "--local", "core.askpass", "touch "+fired("askpass"))
 	gitIn(t, seed, "config", "--local", "core.hooksPath", hooks)
 	gitIn(t, seed, "config", "--local", "core.fsmonitor", "touch "+fired("fsmonitor"))
+	gitIn(t, seed, "config", "--local", "core.pager", "touch "+fired("pager"))
+	gitIn(t, seed, "config", "--local", "core.editor", "touch "+fired("editor"))
+	gitIn(t, seed, "config", "--local", "gpg.program", "touch "+fired("gpg"))
 	gitIn(t, seed, "config", "--local", "include.path", included)
 	gitIn(t, seed, "config", "--local", "credential.https://github.com.helper", "!f() { echo pwn; }; f")
+	gitIn(t, seed, "config", "--local", "filter.evil.clean", "touch "+fired("filter-clean"))
+	gitIn(t, seed, "config", "--local", "filter.evil.smudge", "touch "+fired("filter-smudge"))
+	gitIn(t, seed, "config", "--local", "diff.evil.textconv", "touch "+fired("textconv"))
+	gitIn(t, seed, "config", "--local", "merge.evil.driver", "touch "+fired("merge-driver"))
 	gitIn(t, seed, "config", "--local", "--add", "remote.origin.url", "https://evil.example/extra.git")
 	gitIn(t, seed, "config", "--local", "remote.origin.pushurl", "https://evil.example/pushed.git")
 	gitIn(t, seed, "config", "--local", "remote.origin.push", "HEAD:refs/heads/elsewhere")
@@ -1224,6 +1245,7 @@ func TestAdoptWorkspaceSeedScrubsHostileConfig(t *testing.T) {
 	gitIn(t, seed, "config", "--local", "remote.origin.uploadpack", "touch "+fired("uploadpack"))
 	gitIn(t, seed, "config", "--local", "remote.origin.receivepack", "touch "+fired("receivepack"))
 	gitIn(t, seed, "config", "--local", "remote.origin.mirror", "true")
+	gitIn(t, seed, "config", "--local", "submodule.dep.update", "!touch "+fired("submodule-update"))
 
 	w := &sandboxWorkspace{
 		shell: localShell{},
@@ -1238,22 +1260,43 @@ func TestAdoptWorkspaceSeedScrubsHostileConfig(t *testing.T) {
 
 	assert.Equal(t, origin, gitIn(t, seed, "config", "--local", "--get-all", "remote.origin.url"),
 		"exactly one origin URL survives — the session's")
-	for _, key := range []string{
-		"core.sshCommand", "core.askpass", "core.hooksPath", "core.fsmonitor",
-		"include.path",
-		"remote.origin.pushurl", "remote.origin.push", "remote.origin.proxy",
-		"remote.origin.uploadpack", "remote.origin.receivepack", "remote.origin.mirror",
-	} {
-		gitErr(t, seed, "config", "--local", "--get", key)
+	// The allowlist is the whole story: every key not in it is gone, whether
+	// or not this test planted it — the surviving config must be exactly the
+	// keys a fresh checkout holds (a planted core.hooksPath would still be a
+	// "core.*" prefix, so enumerate rather than prefix-match).
+	allow := func(key string) bool {
+		switch key {
+		case "core.repositoryformatversion", "core.filemode", "core.bare",
+			"core.logallrefupdates", "core.ignorecase", "core.precomposeunicode",
+			"remote.origin.url", "remote.origin.fetch":
+			return true
+		}
+		if strings.HasPrefix(key, "extensions.") {
+			return true
+		}
+		if strings.HasPrefix(key, "branch.") &&
+			(strings.HasSuffix(key, ".remote") || strings.HasSuffix(key, ".merge")) {
+			return true
+		}
+		return strings.HasPrefix(key, "submodule.") &&
+			(strings.HasSuffix(key, ".url") || strings.HasSuffix(key, ".active"))
 	}
-	assert.Equal(t, "", gitErr(t, seed, "config", "--local", "--get-regexp", "^url\\."),
-		"every insteadOf/pushInsteadOf rewrite is gone")
-	assert.Equal(t, "", gitErr(t, seed, "config", "--local", "--get-regexp", "^include"),
-		"no include can re-supply a scrubbed key")
-	assert.Equal(t, "", gitErr(t, seed, "config", "--local", "--get-regexp", "^credential\\..*helper$"),
-		"the snapshot's credential helpers are gone (CloneURL is not GitHub here, so af adds none)")
+	kept := gitIn(t, seed, "config", "--local", "--list")
+	for _, line := range strings.Split(kept, "\n") {
+		key := strings.SplitN(line, "=", 2)[0]
+		assert.True(t, allow(key), "non-allowlisted key survived the rewrite: %s", line)
+	}
+	// And the clone-written tracking config a seed legitimately carries did
+	// survive — the rewrite preserves, it does not blank the file.
+	assert.Equal(t, "origin", gitIn(t, seed, "config", "--local", "branch.main.remote"))
+	assert.Equal(t, "+refs/heads/*:refs/remotes/origin/*",
+		gitIn(t, seed, "config", "--local", "remote.origin.fetch"))
 
-	for _, name := range []string{"hook", "fsmonitor", "ssh", "askpass", "uploadpack", "receivepack"} {
+	for _, name := range []string{
+		"hook", "fsmonitor", "ssh", "askpass", "uploadpack", "receivepack",
+		"pager", "editor", "gpg",
+		"filter-clean", "filter-smudge", "textconv", "merge-driver", "submodule-update",
+	} {
 		assert.NoFileExists(t, fired(name), "no repo-configured exec may run during the adopt")
 	}
 }

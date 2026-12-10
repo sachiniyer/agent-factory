@@ -54,23 +54,68 @@ import (
 // (node_modules, dist, …) are never touched: they are what makes the seed
 // worth adopting.
 
+// workspaceSeedGitcDef is the shell function af's git in the seed runs
+// through: the checkout's repo-local config is not trusted, so hooksPath and
+// fsmonitor are pinned off for every call (no repo-configured exec may fire),
+// and the system/global config layers are dropped — the snapshot must behave
+// like the fresh checkout it replaces, which inherits none of the host's
+// ~/.gitconfig rewrites either. -c propagates through GIT_CONFIG_PARAMETERS
+// into submodule children.
+const workspaceSeedGitcDef = `gitc() { env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C "$d" "$@"; }
+`
+
+// workspaceSeedConfigScrub rewrites the seed's repo-local config(s) to ONLY
+// the keys a fresh checkout legitimately holds. A blocklist cannot win here —
+// filter.*.clean/smudge, diff.*.textconv, merge.*.driver, core.pager,
+// core.editor, gpg.program, url.*.insteadOf, include*, credential.*.helper,
+// remote.*.uploadpack/receivepack/proxy/pushurl/push and more all reach exec
+// or redirect surfaces af's fetch/checkout/status will hit — so the config is
+// rebuilt instead of audited. `git config --file --list` is a pure file read:
+// it executes nothing, and --show-origin lets only entries that came FROM the
+// local file survive (include-supplied keys can never enter the rewrite).
+// submodule.*.update/ignore are deliberately absent — update may name a shell
+// command. A linked worktree's config.worktree gets the same treatment.
+const workspaceSeedConfigScrub = `cdir=$(gitc rev-parse --git-common-dir 2>/dev/null)
+case "$cdir" in /*) ;; *) cdir="$d/$cdir";; esac
+for cfg in "$cdir/config" "$gd/config.worktree"; do
+  [ -f "$cfg" ] || continue
+  newcfg="$cfg.af-scrubbed"
+  : > "$newcfg" || continue
+  env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git config --file "$cfg" --list --show-origin 2>/dev/null | \
+  while IFS="$(printf '\t')" read -r src kv; do
+    [ "$src" = "file:$cfg" ] || continue
+    case "$kv" in *=*) v=${kv#*=};; *) v=true;; esac
+    case "${kv%%=*}" in
+      core.repositoryformatversion|core.filemode|core.bare|\
+core.logallrefupdates|core.ignorecase|core.precomposeunicode|\
+extensions.*|remote.origin.url|remote.origin.fetch|\
+branch.*.remote|branch.*.merge|submodule.*.url|submodule.*.active)
+        gitc config --file "$newcfg" --add "${kv%%=*}" "$v" ;;
+    esac
+  done
+  mv -f "$newcfg" "$cfg"
+done
+`
+
 // workspaceSeedCheckScript reports the one-line verdict described above.
-// Every git call runs with hooksPath and fsmonitor pinned off: the seed's
-// config is not trusted, and `status` or a submodule probe must never exec
-// what it names.
+// Every git call runs through gitc (env-neutralized, hooks and fsmonitor
+// pinned off), and the config is rewritten to the allowlist before `status`
+// or any worktree-touching git call runs — a planted filter.*.clean would
+// execute on the status itself otherwise.
 func workspaceSeedCheckScript(seed, cloneURL string) string {
 	return fmt.Sprintf(
 		`d=%s
 if [ ! -e "$d" ]; then echo MISSING; exit 0; fi
 if [ ! -d "$d" ]; then echo NOTDIR; exit 0; fi
-gitc() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C "$d" "$@"; }
-if ! gitc rev-parse --is-inside-work-tree >/dev/null 2>&1; then echo NOTREPO; exit 0; fi
+%sif ! gitc rev-parse --is-inside-work-tree >/dev/null 2>&1; then echo NOTREPO; exit 0; fi
 root=$(gitc rev-parse --show-toplevel 2>/dev/null)
 if [ -z "$root" ] || [ "$root" != "$(cd "$d" && pwd -P)" ]; then echo "NOTROOT $root"; exit 0; fi
 gd=$(gitc rev-parse --absolute-git-dir 2>/dev/null)
-if [ ! -w "$d" ] || [ -z "$gd" ] || [ ! -w "$gd" ]; then echo NOWRITE; exit 0; fi
+cdir=$(gitc rev-parse --git-common-dir 2>/dev/null)
+case "$cdir" in /*) ;; *) cdir="$d/$cdir";; esac
+if [ ! -w "$d" ] || [ -z "$gd" ] || [ ! -w "$gd" ] || [ -z "$cdir" ] || [ ! -w "$cdir" ]; then echo NOWRITE; exit 0; fi
 if [ -f "$gd/%s" ]; then echo "LEASED $(cat "$gd/%s" 2>/dev/null)"; exit 0; fi
-if ! gitc remote get-url origin >/dev/null 2>&1; then echo NOORIGIN; exit 0; fi
+%sif ! gitc remote get-url origin >/dev/null 2>&1; then echo NOORIGIN; exit 0; fi
 if [ -n "$(gitc status --porcelain -uno)" ]; then echo DIRTY; exit 0; fi
 # A URL that names a directory resolves to its canonical path right here on
 # the host, so a path crossing a symlink (/var to /private/var, a linked
@@ -85,7 +130,8 @@ canonurl() {
   )
 }
 printf 'OK\t%%s\t%%s\n' "$(canonurl "$(gitc remote get-url origin)")" "$(canonurl %s)"`,
-		shellQuote(seed), git.SeedLeaseFileName, git.SeedLeaseFileName, shellQuote(cloneURL))
+		shellQuote(seed), workspaceSeedGitcDef, git.SeedLeaseFileName, git.SeedLeaseFileName,
+		workspaceSeedConfigScrub, shellQuote(cloneURL))
 }
 
 // workspaceSeedCheckVerdict turns a check run's stdout into a refusal, or nil
@@ -161,16 +207,18 @@ func workspaceSeedAdoptScript(seed, branch, restoreBranch, cloneURL, persistCmd 
 	d := shellQuote(seed)
 	b := shellQuote(branch)
 	u := shellQuote(cloneURL)
-	// The preamble both arms share: claim the lease, then neutralize the
-	// snapshot's config before the first fetch or checkout touches it.
+	// The preamble both arms share: claim the lease, then rebuild the
+	// snapshot's config to the allowlist before the first fetch or checkout
+	// touches it.
 	preamble := fmt.Sprintf(`set -e
 cd %s
+d=%s
 # Every git command af runs in the seed goes through gitc: the checkout is
 # the provisioner's and its config is NOT trusted, so hooksPath and fsmonitor
 # are pinned off for the whole adopt — no repo-configured exec fires here or
-# in the submodule children (-c propagates through GIT_CONFIG_PARAMETERS).
-gitc() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
-gd=$(gitc rev-parse --absolute-git-dir)
+# in the submodule children (-c propagates through GIT_CONFIG_PARAMETERS) —
+# and the system/global config layers are dropped for the same reason.
+%sgd=$(gitc rev-parse --absolute-git-dir)
 # The lease is claimed BEFORE anything else is touched: two sessions handed
 # the same seed would each re-branch the other's live workspace without it.
 # noclobber makes the create atomic — a second claim fails outright, so the
@@ -181,34 +229,15 @@ gd=$(gitc rev-parse --absolute-git-dir)
   echo "the seed is already leased to a live session; refusing to re-branch its workspace" >&2
   exit 1
 }
-# Scrub the config keys a hostile checkout could plant against the fetches,
-# checkouts and pushes af is about to run — a fresh checkout's config holds
-# none of them, so adoption must not keep them either: URL rewrites
-# (insteadOf/pushInsteadOf reach the transport even when remote.origin.url
-# compared equal), remote helper-command overrides, exec hooks, and every
-# credential helper — af's own is re-added right below, after the scrub, so
-# it is the only helper standing. Includes are cut FIRST: an include.path or
-# includeIf.path file can supply every other key all over again.
-gitc config --local --get-regexp '^include' 2>/dev/null | while read -r k _; do
-  gitc config --local --unset-all "$k" 2>/dev/null || true
-done
-gitc config --local --get-regexp '^url\.' 2>/dev/null | while read -r k _; do
-  gitc config --local --unset-all "$k" 2>/dev/null || true
-done
-gitc config --local --get-regexp '^credential\..*helper$' 2>/dev/null | while read -r k _; do
-  gitc config --local --unset-all "$k" 2>/dev/null || true
-done
-for k in core.sshCommand core.askpass core.hooksPath core.fsmonitor core.worktree \
-    remote.origin.pushurl remote.origin.push remote.origin.proxy \
-    remote.origin.uploadpack remote.origin.receivepack remote.origin.mirror; do
-  gitc config --local --unset-all "$k" 2>/dev/null || true
-done
-# Exactly one origin URL — the session's configured one, what a fresh
-# checkout's origin would hold: extra url values the snapshot carried would
-# still receive a plain "git push origin", and an ssh spelling the session's
-# https credentials cannot answer would break every fetch.
+# Rebuild the config to the allowlist BEFORE the first fetch/checkout —
+# the check already rewrote it, but the check-to-adopt window lets a hostile
+# host re-plant keys, so the rewrite is idempotent and repeated.
+%s# Exactly one origin URL — the session's configured one, what a fresh
+# checkout's origin would hold: the snapshot's url value survived the
+# allowlist but may spell a transport the session's credentials cannot
+# answer.
 gitc config --local --replace-all remote.origin.url %s
-`, d, b, git.SeedLeaseFileName, u)
+`, d, d, workspaceSeedGitcDef, b, git.SeedLeaseFileName, workspaceSeedConfigScrub, u)
 	if persistCmd != "" {
 		// Same credential-helper persistence the clone writes (#5571 W2.6),
 		// re-added AFTER the scrub so it is the only helper in the file: the
