@@ -585,6 +585,45 @@ func TestAdoptWorkspaceSeedRestoresIntoSingleBranchSeed(t *testing.T) {
 		"the explicit refspec fetch must materialize a branch the single-branch config excludes")
 }
 
+// A snapshot can carry a tag with the session branch's name. Unqualified revs
+// resolve the tag first (refs/tags precedes refs/heads), so the restore arm's
+// equality and ancestry checks must name refs/heads and refs/remotes
+// explicitly — otherwise a divergent local tip reads as an ancestor of origin
+// and the refusal that protects its unpushed commits never fires.
+func TestAdoptWorkspaceSeedRestoreIsNotTagShadowed(t *testing.T) {
+	origin, work, seed := newSeedRepo(t)
+	gitIn(t, work, "checkout", "-q", "-b", "siyer/w11-archived")
+	writeFile(t, work, "session.go", "package main\n")
+	gitIn(t, work, "add", "session.go")
+	gitIn(t, work, "commit", "-q", "-m", "session work")
+	gitIn(t, work, "push", "-q", "origin", "siyer/w11-archived")
+
+	// The shadow: a tag of the branch's own name at the shared ancestor, and
+	// a local branch tip that carries a commit origin never saw.
+	gitIn(t, seed, "tag", "siyer/w11-archived", "origin/main")
+	gitIn(t, seed, "checkout", "-q", "-b", "siyer/w11-archived")
+	writeFile(t, seed, "unpushed.go", "package seed\n")
+	gitIn(t, seed, "add", "unpushed.go")
+	gitIn(t, seed, "commit", "-q", "-m", "unpushed divergence")
+	divergentTip := gitIn(t, seed, "rev-parse", "HEAD")
+
+	w := &sandboxWorkspace{
+		shell: localShell{},
+		spec: ProvisionSpec{
+			CloneURL:      origin,
+			WorkspaceSeed: seed,
+			Branch:        "siyer/w11-archived",
+			RestoreBranch: "siyer/w11-archived",
+		},
+	}
+	err := w.adoptWorkspaceSeed(time.Minute, 10*time.Second)
+	require.Error(t, err,
+		"a divergent local tip must refuse even when a same-named tag makes revs ambiguous")
+	assert.Contains(t, err.Error(), "does not contain")
+	assert.Equal(t, divergentTip, gitIn(t, seed, "rev-parse", "refs/heads/siyer/w11-archived"),
+		"the divergent tip is left in place when the restore refuses")
+}
+
 // "/srv/x" and "/srv/x.git" are different repositories on a filesystem: a seed
 // whose origin differs only by the .git suffix must not pass the origin check.
 func TestAdoptWorkspaceSeedRefusesAGitSuffixOnlyMismatch(t *testing.T) {
@@ -620,7 +659,34 @@ func TestAdoptWorkspaceSeedRefusesMissingAndRelativePaths(t *testing.T) {
 	w.spec.WorkspaceSeed = "relative/seed"
 	err = w.adoptWorkspaceSeed(time.Minute, 10*time.Second)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "not an absolute path")
+	assert.Contains(t, err.Error(), "not a clean absolute path")
+}
+
+// The seed path is handed to a remote shell that resolves it, so only the
+// plainly clean absolute form is accepted: no "//" (implementation-defined
+// in POSIX), no backslash, no "."/".."/empty segments, no trailing slash —
+// nothing af would have normalized away before the host saw it.
+func TestAdoptWorkspaceSeedRefusesUncleanPaths(t *testing.T) {
+	for _, bad := range []string{
+		"", "x", "/", "relative/seed", "//workspace/detail", "/\\workspace",
+		"/workspace\\detail", "/workspace/../x", "/workspace/./x",
+		"/x//y", "/workspace/detail/",
+	} {
+		shell := &seedRecordingShell{}
+		w := &sandboxWorkspace{
+			shell: shell,
+			spec: ProvisionSpec{
+				CloneURL:      "https://github.com/acme/widgets.git",
+				WorkspaceSeed: bad,
+				Branch:        "siyer/w11-seed",
+			},
+		}
+		err := w.adoptWorkspaceSeed(time.Minute, 10*time.Second)
+		require.Error(t, err, "seed %q must be refused", bad)
+		assert.Contains(t, err.Error(), "not a clean absolute path")
+		assert.Empty(t, shell.scripts,
+			"seed %q is refused before a single remote command runs", bad)
+	}
 }
 
 // The verdicts a real host reports but a test cannot stage without root —
@@ -845,7 +911,7 @@ func TestHookProvisionRefusesUnadoptableSeeds(t *testing.T) {
 		errContains string
 	}{
 		{"missing path", "MISSING\n", "/workspace/detail", "does not exist"},
-		{"relative path", "", "workspace/detail", "not an absolute path"},
+		{"relative path", "", "workspace/detail", "not a clean absolute path"},
 		{"dirty seed", "DIRTY\n", "/workspace/detail", "has uncommitted changes"},
 		{"not a work tree", "NOTREPO\n", "/workspace/detail", "is not a git working tree"},
 		{"unwritable", "NOWRITE\n", "/workspace/detail", "is not writable"},

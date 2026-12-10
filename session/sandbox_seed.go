@@ -3,6 +3,7 @@ package session
 import (
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -141,28 +142,34 @@ if ! git fetch origin "+refs/heads/%s:refs/remotes/origin/%s" 2>/dev/null; then
   echo "the archived branch %s is not on origin; cannot restore into the seed" >&2
   exit 1
 fi
+# Fully qualified refs in every comparison: a snapshot could carry a tag
+# with the session branch's name, and unqualified revs would resolve to the
+# tag — passing or failing the ancestry check on the wrong commit.
 if git rev-parse -q --verify "refs/heads/%s" >/dev/null 2>&1; then
-  if [ "$(git rev-parse %s)" = "$(git rev-parse "origin/%s")" ]; then
+  if [ "$(git rev-parse "refs/heads/%s")" = "$(git rev-parse "refs/remotes/origin/%s")" ]; then
     git checkout -q %s
-  elif git merge-base --is-ancestor %s "origin/%s"; then
-    git checkout -q -B %s "origin/%s"
+  elif git merge-base --is-ancestor "refs/heads/%s" "refs/remotes/origin/%s"; then
+    git checkout -q -B %s "refs/remotes/origin/%s"
   else
     echo "the seed's branch %s has commits origin/%s does not contain; refusing to overwrite them" >&2
     exit 1
   fi
 else
-  git checkout -q -b %s "origin/%s"
+  git checkout -q -b %s "refs/remotes/origin/%s"
 fi
-if [ -f .gitmodules ]; then git submodule update --init --recursive; fi`,
+# A checked-out gitlink commit may name a URL the snapshot's submodule
+# config predates — sync before updating, or update asks the old remote
+# for a ref only the new one has.
+if [ -f .gitmodules ]; then git submodule sync --recursive; git submodule update --init --recursive; fi`,
 			// Bare command arguments take the shell-quoted name; operands
 			// already inside double quotes take it plain.
 			d, u,
 			branch, branch,
 			branch,
 			branch,
-			b, branch,
+			branch, branch,
 			b,
-			b, branch,
+			branch, branch,
 			b, branch,
 			branch, branch,
 			b, branch)
@@ -176,22 +183,25 @@ cd %s
 git remote set-url origin %s
 git config --unset-all remote.origin.pushurl 2>/dev/null || true
 git fetch origin
-# origin/HEAD answers for any default-branch name; when the seed's fetch
-# config never wrote it (a narrowed --single-branch refspec), ask origin
-# for its HEAD directly before falling back to the usual names.
-base=$(git rev-parse -q --verify origin/HEAD 2>/dev/null || true)
-if [ -z "$base" ]; then
-  git remote set-head origin -a >/dev/null 2>&1 || true
-  base=$(git rev-parse -q --verify origin/HEAD 2>/dev/null || \
-    git rev-parse -q --verify origin/main 2>/dev/null || \
-    git rev-parse -q --verify origin/master 2>/dev/null || true)
+# Fetch updates branch refs but never origin/HEAD: a snapshot taken before
+# origin's default branch changed still names the old one — and a narrowed
+# --single-branch refspec may not even carry the current default. Ask the
+# remote which branch HEAD advertises, fetch it explicitly when the seed
+# lacks it, and repoint origin/HEAD at it — what a fresh clone records.
+defref=$(git ls-remote --symref origin HEAD 2>/dev/null | sed -n 's/^ref: refs\/heads\/\([^[:space:]]*\).*/\1/p' | head -n1)
+if [ -n "$defref" ]; then
+  git fetch origin "+refs/heads/$defref:refs/remotes/origin/$defref" >/dev/null 2>&1 || true
+  git symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/$defref" 2>/dev/null || true
 fi
+base=$(git rev-parse -q --verify origin/HEAD 2>/dev/null || \
+  git rev-parse -q --verify origin/main 2>/dev/null || \
+  git rev-parse -q --verify origin/master 2>/dev/null || true)
 if [ -z "$base" ]; then
   echo "the seed's origin has no default branch to create %s from" >&2
   exit 1
 fi
 git checkout -q -b %s "$base"
-if [ -f .gitmodules ]; then git submodule update --init --recursive; fi`,
+if [ -f .gitmodules ]; then git submodule sync --recursive; git submodule update --init --recursive; fi`,
 		d, u, branch, b)
 }
 
@@ -204,12 +214,15 @@ if [ -f .gitmodules ]; then git submodule update --init --recursive; fi`,
 // modified before the checks pass, so a refused seed is left exactly as found.
 func (w *sandboxWorkspace) adoptWorkspaceSeed(cloneTimeout, shortTimeout time.Duration) error {
 	seed := w.spec.WorkspaceSeed
-	// Absolute and plainly rooted: "/x", never "//x" (POSIX gives a leading
-	// double-slash an implementation-defined meaning) or a value whose second
-	// byte is a separator — the check has to prove the path is what it claims,
-	// not merely that it opens with a slash.
-	if len(seed) < 2 || seed[0] != '/' || seed[1] == '/' || seed[1] == '\\' {
-		return fmt.Errorf("workspace_seed %q is not an absolute path on the provisioned host", seed)
+	// Absolute and exactly what it claims to be: starts with "/", holds no
+	// backslash (a separator spelling the remote shell would honor but the
+	// check's quoting would not), and is already clean — so "//x" (POSIX
+	// gives a leading double-slash an implementation-defined meaning),
+	// "/a/./b", "/a/../b", "/a//b" and a trailing "/" are all refused rather
+	// than adopted under a path af normalized away.
+	if len(seed) < 2 || seed[0] != '/' || strings.Contains(seed, "\\") ||
+		filepath.Clean(seed) != seed {
+		return fmt.Errorf("workspace_seed %q is not a clean absolute path on the provisioned host", seed)
 	}
 	out, err := w.shell.Run(shortTimeout, workspaceSeedCheckScript(seed), nil, false)
 	if err != nil {
