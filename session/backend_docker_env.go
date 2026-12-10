@@ -790,8 +790,11 @@ func (p *dockerProvisioner) trustPathUnpinnedScript(script string) string {
 // consumes the frame's single value line. `read`, `export`, `exec` and
 // `case` are builtins or reserved words, the loader's own $@ IS the
 // command, and the staged text is runtime data to `export` — never
-// re-parsed, so metacharacters stay inert.
-const afProvisionEnvLoader = `while read -r _af_n _af_l; do
+// re-parsed, so metacharacters stay inert. Every read pins its own IFS —
+// an injected IFS would otherwise persist through export and resplit the
+// space-separated headers: the header read fixes the ' ' split, the value
+// reads fix ” so whitespace survives verbatim.
+const afProvisionEnvLoader = `while IFS=' ' read -r _af_n _af_l; do
 	IFS= read -r _af_v || _af_v=
 	case $_af_l in ''|*[!0-9]*) continue;; esac
 	while [ "${#_af_v}" -lt "$_af_l" ]; do

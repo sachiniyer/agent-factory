@@ -1267,3 +1267,36 @@ func TestProvisionPreamblePreservesMultilineValues(t *testing.T) {
 	require.Equal(t, "UNSET", string(content),
 		"a name embedded in a staged value must never become a real export — that is the poison line")
 }
+
+// The header read must pin its own IFS: a staged `IFS=:` frame persists
+// through `export` and would otherwise resplit every `NAME LEN` frame header
+// after it — _af_l comes up empty and the name is silently skipped. Replaying
+// an IFS frame followed by a victim frame through the real loader must still
+// deliver the victim (Codex round-5 #8236).
+func TestProvisionPreamblePinsHeaderIFS(t *testing.T) {
+	// A staged frame carrying IFS=: exports that value INSIDE the loader's
+	// own shell — under an unpinned `read` it resplits the NEXT header and
+	// the framed name is silently dropped (#8236 review). The outer sh's
+	// environ cannot carry the poison on this box (dash resets IFS at
+	// startup), so the frames are hand-staged here exactly as a bash-sh
+	// image or a non-resetting sh would produce them; the loader const
+	// under test is the real one.
+	sslOut := filepath.Join(t.TempDir(), "ssl.out")
+	probe := "printf '%s' \"${SSL_CERT_DIR-NOTSET}\" > " + shellQuote(sslOut) + "\n"
+	script := "exec 3<<__AF_PROV_ENV__\n" +
+		"IFS 1\n" +
+		":\n" +
+		"SSL_CERT_DIR 15\n" +
+		"/operator/certs\n" +
+		"__AF_PROV_ENV__\n" +
+		"exec env -i LC_ALL=C " + dockerContainerShell + " -c " +
+		shellQuote(afProvisionEnvLoader) + " _af " +
+		dockerContainerShell + " -c " + shellQuote(probe)
+	cmd := exec.Command("/bin/sh", "-c", script)
+	out, err := cmd.CombinedOutput()
+	require.NoErrorf(t, err, "replay must succeed: %s", out)
+	content, err := os.ReadFile(sslOut)
+	require.NoError(t, err)
+	require.Equal(t, "/operator/certs", string(content),
+		"a frame after an exported IFS=: must still parse — an unpinned header read would silently drop it")
+}
