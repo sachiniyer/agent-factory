@@ -396,10 +396,15 @@ func (p *hookProvisioner) provisionHost() (ProvisionResult, error) {
 		// The account workspace survives a daemon restart only if its identity
 		// does: persist the record's machine, the remote session dir and the
 		// licence's repo root, so restore can rebuild the provisioner and the
-		// write-back channel with it (#5571 hook lane).
-		t := sp.spec.AccountSyncTarget
+		// write-back channel with it (#5571 hook lane). The transport fields
+		// are the record's OWN spelling — what hookProvisionSSHCommand dialled
+		// — not spec.AccountSyncTarget's normalized form: a case-sensitive Host
+		// block in the operator's ssh_config resolves user/identity on the
+		// verbatim name, and restoring the lowercased target would lose it
+		// (#8272 review). The licence's comparison target is re-derived from
+		// these fields on restore.
 		hb.cleanup.AccountSync = true
-		hb.cleanup.Host, hb.cleanup.Port, hb.cleanup.User = t.Host, t.Port, t.User
+		hb.cleanup.Host, hb.cleanup.Port, hb.cleanup.User = pinned.Host, pinned.Port, pinned.User
 		hb.cleanup.SessionDir = sp.sessionDir
 		hb.cleanup.RepoRoot = sp.spec.RepoRoot
 		// The creator verdict is durable provenance the rebuilt workspace spec

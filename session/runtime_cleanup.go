@@ -221,6 +221,16 @@ type HookRuntimeCleanupData struct {
 	// write-back simply have nowhere to run, exactly as before — and a rollback
 	// drops them into that same place. Nothing is sent or removed on a machine
 	// the record cannot name.
+	// Host/Port/User are the provision record's OWN spelling — the identity
+	// hookProvisionSSHCommand dialled, case included: a case-sensitive Host
+	// block in the operator's ssh_config resolves user and identity on the
+	// verbatim name, so restore must recompose with it (#8272 review). They
+	// are NOT the licence's comparison target: accountSyncTarget re-derives
+	// its normalized form (lowercased host, defaulted port, trimmed user)
+	// from these fields, exactly as provision normalized the record into
+	// spec.AccountSyncTarget. Records written before the distinction was
+	// persisted hold the normalized form here and restore under it — a
+	// Host-block resolution difference a then-written row cannot retro-fix.
 	AccountSync bool   `json:"account_sync,omitempty"`
 	Host        string `json:"host,omitempty"`
 	Port        int    `json:"port,omitempty"`
@@ -587,8 +597,17 @@ func restoreRuntimeCleanupWithAccount(title, backendType string, data *RuntimeCl
 			}
 			sp.restoreCallbackIdentity(data.Hook.CallbackRef, data.Hook.CallbackReverse)
 			sp.launchAttempted = data.Hook.LaunchUnconfirmed
+			// The record owns the transport's verbatim spelling; the licence's
+			// comparison target re-derives its normalized form here exactly as
+			// provision normalized the record into spec.AccountSyncTarget
+			// (#8272 review): case folded, the unset port defaulted, the user
+			// trimmed.
+			targetPort := data.Hook.Port
+			if targetPort == 0 {
+				targetPort = sshDefaultPort
+			}
 			sp.restoreHookAccountWorkspace(account, accountSyncTarget{
-				Host: data.Hook.Host, Port: data.Hook.Port, User: data.Hook.User})
+				Host: strings.ToLower(data.Hook.Host), Port: targetPort, User: strings.TrimSpace(data.Hook.User)})
 		}
 		if data.Hook.HasKnownHostsDir {
 			// A provision_cmd session, which pinned one host key under

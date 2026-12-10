@@ -174,6 +174,16 @@ func (hookRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 		}
 		return p.provisionHostOrReap()
 	}
+	// The account admission (accountCarriedHost) read this project as a
+	// provision_cmd contract at create time; the contract the runtime just
+	// resolved may have changed since. launch_cmd owns the sandbox's own
+	// credentials — nothing on this path consumes spec.Account — so falling
+	// through would run the session under whatever the hook supplies while its
+	// row still reports the selected account (#8272 review). Refuse rather
+	// than misreport.
+	if p.spec.Account.Dir != "" {
+		return ProvisionResult{}, fmt.Errorf("backend=hook: this project's hooks no longer use provision_cmd — launch_cmd supplies the sandbox's own credentials and cannot carry the session's account; restore provision_cmd or create the session without an account")
+	}
 	return p.provisionOrReap()
 }
 

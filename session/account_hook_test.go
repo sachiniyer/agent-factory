@@ -267,7 +267,11 @@ func TestRestoredHookSessionRebuildsItsAccountWorkspace(t *testing.T) {
 
 	data := &RuntimeCleanupData{Hook: &HookRuntimeCleanupData{
 		DeleteCmd: "/bin/true", Slug: "restored", HasKnownHostsDir: true,
-		AccountSync: true, Host: "made.example", Port: 2222, User: "dev",
+		// The transport spelling is verbatim — a case-sensitive Host block in
+		// the operator's ssh_config resolved on exactly this name (#8272
+		// review): the record restores what the command dialled, and the
+		// licence's comparison target re-derives its normalized form.
+		AccountSync: true, Host: "Made.Example", Port: 2222, User: "dev",
 		SessionDir: "/remote/sessions/restored", RepoRoot: repo,
 		TokenRef: "tok-ref", RemoteAddr: "127.0.0.1:41000",
 		RemotePID: "4242", AgentServerVersion: "1.2.3",
@@ -284,7 +288,8 @@ func TestRestoredHookSessionRebuildsItsAccountWorkspace(t *testing.T) {
 	spec := hook.sandbox.account.spec
 	assert.True(t, spec.AccountSyncHook, "the hook licence is what was persisted — never a listed name")
 	assert.Empty(t, spec.AccountSyncHost)
-	assert.Equal(t, accountSyncTarget{Host: "made.example", Port: 2222, User: "dev"}, spec.AccountSyncTarget)
+	assert.Equal(t, accountSyncTarget{Host: "made.example", Port: 2222, User: "dev"}, spec.AccountSyncTarget,
+		"the licence compare re-normalizes what the record persisted verbatim")
 	assert.Equal(t, repo, spec.RepoRoot, "every send re-reads the opt-in against the session's own project")
 	assert.True(t, spec.OperatorCreated, "the create-time provenance rides the record back")
 	assert.True(t, spec.CreatorAccountEligible,
@@ -293,7 +298,8 @@ func TestRestoredHookSessionRebuildsItsAccountWorkspace(t *testing.T) {
 		"no sync-in baseline: a write-back can never replace the registry's copy")
 	assert.Contains(t, hook.sandbox.sshCmd, "StrictHostKeyChecking=yes",
 		"the rebuilt transport verifies the pin the record still owns")
-	assert.Contains(t, hook.sandbox.sshCmd, "dev@made.example")
+	assert.Contains(t, hook.sandbox.sshCmd, "dev@Made.Example",
+		"and dials the verbatim spelling a case-sensitive Host block resolved")
 
 	// The W1.1 identity rides the record back too — the surviving agent-server
 	// can answer for the row (and settle an in-flight swap) instead of the
@@ -666,4 +672,22 @@ func TestHookProvisionSSHCommandNeverForwardsTheOperatorsAgent(t *testing.T) {
 		&hookProvisionRecord{Host: "made.example", Port: 2222, User: "dev"})
 	assert.Contains(t, cmd, "-o ForwardAgent=no",
 		"the operator's ssh-agent is never forwarded to a machine provision_cmd chose")
+}
+
+// The contract-drift guard (#8272 review): accountCarriedHost admitted the
+// spec while the project offered provision_cmd, but the runtime resolves the
+// contract FRESH at Provision — a repo that became launch_cmd in between can
+// no longer carry the account it was admitted with. launch_cmd supplies the
+// sandbox's own credentials and never consumes spec.Account, so the session
+// would run accountless while its row reports the selected account; the
+// provision must refuse instead of misreporting.
+func TestHookProvisionRefusesAnAccountWhenTheContractBecameLaunchCmd(t *testing.T) {
+	repo := hookRepo(t, map[string]any{"remote_hooks": map[string]any{
+		"launch_cmd": "/bin/true", "delete_cmd": "/bin/true"}})
+	acct := writeAccount(t, "claude", testSecretA)
+
+	_, err := hookRuntime{}.Provision(ProvisionSpec{RepoRoot: repo, Account: acct})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "launch_cmd")
+	assert.Contains(t, err.Error(), "provision_cmd")
 }
