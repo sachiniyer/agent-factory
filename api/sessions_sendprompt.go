@@ -294,7 +294,15 @@ can inspect per-session results.`,
 			return jsonError(fmt.Errorf("%w. Use --create to auto-create the session, or run: %s --prompt <prompt>", miss, shellsuggest.Command("af", "sessions", "create", "--name", title)))
 		}
 
-		status, err := sendPromptViaDaemon(daemon.SendPromptRequest{Title: title, RepoID: repoID, Prompt: prompt})
+		// The claim opens the target's dispatch (#8235 PR 4): a send-prompt
+		// run inside another session's pane is a dispatch to its target, not
+		// the operator's traffic. Same stamp the --create path makes.
+		sessionID, err := sendPromptSessionClaim()
+		if err != nil {
+			return jsonError(err)
+		}
+
+		status, err := sendPromptViaDaemon(daemon.SendPromptRequest{Title: title, RepoID: repoID, Prompt: prompt, SessionID: sessionID})
 		if err != nil {
 			return jsonError(scope.nameMiss(title, err))
 		}
@@ -424,6 +432,14 @@ func runBroadcast(prompt string) error {
 		return targets[i].Title < targets[j].Title
 	})
 
+	// A broadcast run inside a session's pane is that session dispatching
+	// every target — each send carries the same claim the single-target path
+	// stamps (#8235 PR 4).
+	claimID, err := sendPromptSessionClaim()
+	if err != nil {
+		return jsonError(err)
+	}
+
 	result := broadcastResult{Prompt: prompt, Scope: scopeLabel, Results: []broadcastTarget{}}
 	for _, t := range targets {
 		// Lost/Dead sessions have no live backing session to deliver into
@@ -456,7 +472,7 @@ func runBroadcast(prompt string) error {
 		// this dispatch must fail rather than inherit the prompt (#2358's class,
 		// inside one command). A pre-ID record sends "" and the daemon resolves
 		// by title as before.
-		status, err := sendPromptViaDaemon(daemon.SendPromptRequest{ID: t.ID, Title: t.Title, RepoID: t.RepoID, Prompt: prompt})
+		status, err := sendPromptViaDaemon(daemon.SendPromptRequest{ID: t.ID, Title: t.Title, RepoID: t.RepoID, Prompt: prompt, SessionID: claimID})
 		if err != nil {
 			result.Failed++
 			result.Results = append(result.Results, broadcastTarget{

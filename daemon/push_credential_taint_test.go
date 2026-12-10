@@ -359,6 +359,14 @@ func TestLicensingIsRefusedWhileAnUnconfirmedEntryExists(t *testing.T) {
 	require.Error(t, err, "a machine nothing names is still refused while the entry exists")
 	assert.Contains(t, err.Error(), "af hosts reset-trust --entry "+thin[0].ID)
 
+	// The hook licence names no machine either: turning hook_credentials.push
+	// on while an unconfirmed entry exists gets the same refusal (#8267 review,
+	// P3-2), and only a licence going ON is guarded — off is never refused.
+	err = pf.mgr.refuseLicensingTainted(SetConfigValueRequest{Key: "hook_credentials.push", Value: "true"})
+	require.Error(t, err, "the global hook licence is refused while the entry exists")
+	assert.Contains(t, err.Error(), "af hosts reset-trust --entry "+thin[0].ID)
+	assert.NoError(t, pf.mgr.refuseLicensingTainted(SetConfigValueRequest{Key: "hook_credentials.push", Value: "false"}))
+
 	resp := &CheckHostResponse{Hosts: []HostCheckResult{{Name: "box1"}}}
 	pf.mgr.fillPushCredentialBlockers(pf.mgr.Config(), resp)
 	require.Len(t, resp.Hosts[0].PushCredentialBlockers, 1, "every host names it")
@@ -377,6 +385,7 @@ func TestLicensingIsRefusedWhileAnUnconfirmedEntryExists(t *testing.T) {
 	var rr ResetPushTrustResponse
 	require.NoError(t, cs.ResetPushTrust(ResetPushTrustRequest{Entry: thin[0].ID}, &rr))
 	assert.NoError(t, pf.mgr.refuseLicensingTainted(SetConfigValueRequest{HostsEdit: &config.HostsEdit{Op: config.HostsEditAdd, Name: "box9", Host: &licensed}}))
+	assert.NoError(t, pf.mgr.refuseLicensingTainted(SetConfigValueRequest{Key: "hook_credentials.push", Value: "true"}), "cleared: the hook licence can go on")
 	code, got, msg = pf.askOwn(t)
 	requireAnswered(t, code, got, msg)
 }

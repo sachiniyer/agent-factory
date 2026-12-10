@@ -1,6 +1,11 @@
 package daemon
 
-import "github.com/sachiniyer/agent-factory/session"
+import (
+	"context"
+	"errors"
+
+	"github.com/sachiniyer/agent-factory/session"
+)
 
 // The daemon's implementation of session.SandboxCredentials (#3068).
 //
@@ -88,6 +93,20 @@ func (c *sandboxCredentials) RestoreCallback(ref string) error {
 	}
 	_, err := c.manager.sandboxTokens.adopt(c.sessionID, ref, false)
 	return err
+}
+
+// PushCredentialForProvision is the daemon's session.PushCredentialSource
+// (#5571): the one credential answer given before the session's callback
+// carrier exists — the provision_cmd hook sandbox's clone. The request is
+// in-process, made by the daemon's own provision loop, so it needs none of the
+// route's carrier proof; its gates are pushCredentialForProvision's. The token
+// it hands back travels only into the clone's environment, never to disk,
+// argv, logs or the provision record.
+func (c *sandboxCredentials) PushCredentialForProvision(ctx context.Context, cloneURL string) (string, error) {
+	if c == nil || c.manager == nil {
+		return "", errors.New("no daemon is attached to answer a provision-time credential request")
+	}
+	return c.manager.pushCredentialForProvision(ctx, c.sessionID, cloneURL)
 }
 
 // Revoke drops this session's credential. Idempotent, and a no-op for a session

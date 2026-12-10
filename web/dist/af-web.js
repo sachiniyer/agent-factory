@@ -7047,7 +7047,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "553cabd83a7e";
+var CLIENT_VERSION = "1a14e3463bac";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -7565,67 +7565,185 @@ function nextSelection(orderedIds, selectedId, delta) {
   }
   return orderedIds[next] ?? null;
 }
-function decideKey(key, ctx, mods = {}) {
-  if (ctx.modalOpen) {
-    return key === "Escape" ? { kind: "closeModal" } : { kind: "none" };
-  }
-  if (mods.alt === true && (key === "j" || key === "k" || key === "w")) {
-    if (ctx.view !== "sessions" || !ctx.selectedId) {
-      return { kind: "none" };
+var KEY_GROUPS = [
+  { id: "navigation", title: "Navigation" },
+  { id: "attach", title: "Attach and detach" },
+  { id: "tabs", title: "Tabs" },
+  { id: "panes", title: "Panes" }
+];
+var anyFocus = (ctx) => !ctx.modalOpen;
+var onRail = (ctx) => !ctx.modalOpen && ctx.focus === "rail";
+var onRailSessions = (ctx) => onRail(ctx) && ctx.view === "sessions";
+var onRailSessionsSelected = (ctx) => onRailSessions(ctx) && ctx.selectedId !== null;
+var KEY_BINDINGS = [
+  // Split-pane keys (feat: drag-and-drop split tabs): an Alt chord over the
+  // j/k/w movement vocabulary so they read as "same motion, on PANES not the
+  // rail". They fire in EITHER focus mode — a split is only meaningful while
+  // attached, and in terminal mode a bare j/k/w must still reach the agent; the
+  // Alt guard is what keeps them from leaking there. They are consumed even
+  // with no selection / outside the sessions view: a pane action with no panes
+  // is a no-op, never a rail navigation.
+  {
+    group: "panes",
+    chords: [
+      { key: "j", mods: { alt: true }, label: "Alt+j" },
+      { key: "k", mods: { alt: true }, label: "Alt+k" }
+    ],
+    description: "Cycle pane focus",
+    when: anyFocus,
+    action: (chord, ctx) => ctx.view === "sessions" && ctx.selectedId ? { kind: "cyclePane", delta: chord.key === "j" ? 1 : -1 } : { kind: "none" }
+  },
+  {
+    group: "panes",
+    chords: [{ key: "w", mods: { alt: true }, label: "Alt+w" }],
+    description: "Close the focused pane",
+    when: anyFocus,
+    action: (_chord, ctx) => ctx.view === "sessions" && ctx.selectedId ? { kind: "closePane" } : { kind: "none" }
+  },
+  // ctrl+] is the terminal-detach chord (#2517), mirroring the TUI's
+  // tea.KeyCtrlCloseBracket (app/interactive.go). It is guarded against
+  // Alt/AltGr: on Windows AltGr arrives as ctrl+alt, and "]" is an AltGr key on
+  // many EU layouts (German AltGr+9, Spanish, French, Italian, …), so a "]"
+  // typed via AltGr must NOT be read as the chord — it has to reach the agent.
+  // Both altKey and the AltGraph modifier are excluded (Chromium on Linux
+  // signals AltGr through the latter, not ctrlKey), matching clipboard.ts's
+  // Ctrl-chord guard. Ordered before the bare ] view cycle so a habitual repeat
+  // after detaching is inert, not a view switch; its toRail is a no-op when
+  // already on the rail.
+  {
+    group: "attach",
+    chords: [{ key: "]", mods: { ctrl: true, alt: false, altGraph: false }, label: "Ctrl+]" }],
+    description: "Detach the terminal and return to the rail",
+    when: anyFocus,
+    action: (_chord, ctx) => ctx.focus === "terminal" ? { kind: "toRail" } : { kind: "none" }
+  },
+  // Rail navigation (the default): j/k and the arrows move the selection. These
+  // are the SESSIONS view's model, like the tab keys below — the tasks view is
+  // a mouse/button-driven list surface, so they pass through there.
+  {
+    group: "navigation",
+    chords: [
+      { key: "j" },
+      { key: "k" },
+      { key: "ArrowDown", label: "\u2193" },
+      { key: "ArrowUp", label: "\u2191" }
+    ],
+    description: "Move the rail selection",
+    when: onRailSessions,
+    action: (chord, ctx) => {
+      const next = nextSelection(
+        ctx.orderedIds,
+        ctx.selectedId,
+        chord.key === "j" || chord.key === "ArrowDown" ? 1 : -1
+      );
+      return next ? { kind: "select", id: next } : { kind: "none" };
     }
-    if (key === "j") {
-      return { kind: "cyclePane", delta: 1 };
+  },
+  // View switching: [ / ] cycle the top-level view. Rail-mode ONLY — a modal
+  // owns the keyboard (every other row's when starts there) and a focused
+  // terminal forwards them to the agent — shared across every view, unlike the
+  // session keys above and below.
+  {
+    group: "navigation",
+    chords: [{ key: "[" }, { key: "]" }],
+    description: "Cycle the Sessions \xB7 Tasks \xB7 Config views",
+    when: onRail,
+    action: (chord, ctx) => ({ kind: "switchView", view: cycleView(ctx.view, chord.key === "]" ? 1 : -1) })
+  },
+  // `?` opens the keys overlay (#8270) — the web's analogue of the TUI's `?`
+  // help (KeyHelp). Rail mode only: a focused terminal must receive a typed `?`
+  // for the agent (shells need it), and a modal owns the keyboard.
+  {
+    group: "navigation",
+    chords: [{ key: "?" }],
+    description: "Show or close these keys",
+    when: onRail,
+    action: () => ({ kind: "openKeys" })
+  },
+  // Escape closes an open modal — the modal owns the keyboard while open, so it
+  // is the one row gated ON a modal rather than around it. In rail mode with
+  // nothing open Escape is a pass-through; attached, it is the agents'
+  // INTERRUPT key (#2517) and forwards like every other key.
+  {
+    group: "navigation",
+    chords: [{ key: "Escape" }],
+    description: "Close a modal or menu",
+    when: (ctx) => ctx.modalOpen,
+    action: () => ({ kind: "closeModal" })
+  },
+  // Enter attaches the current selection to the terminal and hands it the
+  // keyboard.
+  {
+    group: "attach",
+    chords: [{ key: "Enter" }],
+    description: "Attach the selected session",
+    when: onRailSessions,
+    action: (_chord, ctx) => ctx.selectedId ? { kind: "attach" } : { kind: "none" }
+  },
+  // Tab management, mirroring the TUI's nav-mode tab keys (#930 t/w/1-9). Rail
+  // mode + a selected session only: in terminal mode these reach the agent (a
+  // shell needs t/w/digits), exactly like the TUI forwards everything while
+  // interactive.
+  {
+    group: "tabs",
+    chords: ["1", "2", "3", "4", "5", "6", "7", "8", "9"].map((key) => ({ key })),
+    display: ["1\u20139"],
+    description: "Select a tab",
+    when: onRailSessionsSelected,
+    // A digit past the last tab or onto the already-active tab is a no-op.
+    action: (chord, ctx) => {
+      const index = Number(chord.key) - 1;
+      return index < ctx.tabCount && index !== ctx.activeTab ? { kind: "switchTab", index } : { kind: "none" };
     }
-    if (key === "k") {
-      return { kind: "cyclePane", delta: -1 };
-    }
-    return { kind: "closePane" };
-  }
-  if (key === "]" && mods.ctrl === true && mods.alt !== true && mods.altGraph !== true) {
-    return ctx.focus === "terminal" ? { kind: "toRail" } : { kind: "none" };
-  }
-  if (ctx.focus === "terminal") {
-    return { kind: "none" };
-  }
-  if (key === "[") {
-    return { kind: "switchView", view: cycleView(ctx.view, -1) };
-  }
-  if (key === "]") {
-    return { kind: "switchView", view: cycleView(ctx.view, 1) };
-  }
-  if (ctx.view !== "sessions") {
-    return { kind: "none" };
-  }
-  if (key === "Enter") {
-    return ctx.selectedId ? { kind: "attach" } : { kind: "none" };
-  }
-  if (ctx.selectedId) {
-    if (key.length === 1 && key >= "1" && key <= "9") {
-      const index = key.charCodeAt(0) - "1".charCodeAt(0);
-      if (index < ctx.tabCount && index !== ctx.activeTab) {
-        return { kind: "switchTab", index };
-      }
-      return { kind: "none" };
-    }
-    if (key === "t" || key === "T") {
-      if (mods.ctrl || mods.meta || mods.alt) return { kind: "none" };
-      const tabKind = mods.shift ?? key === "T" ? "vscode" : "shell";
+  },
+  // t opens a terminal tab, T a VS Code tab; creation uses the daemon's
+  // per-kind verdict. The mod guards keep browser chords: Ctrl/Cmd+Shift+T
+  // reopens a closed tab; Shift+Alt+T focuses Chrome's toolbar.
+  {
+    group: "tabs",
+    chords: [
+      { key: "t", mods: { ctrl: false, meta: false, alt: false } },
+      { key: "T", mods: { ctrl: false, meta: false, alt: false } }
+    ],
+    description: "New terminal tab \xB7 new VS Code tab",
+    when: onRailSessionsSelected,
+    // Caps Lock flips the reported case; Shift, not case, picks the kind.
+    action: (chord, ctx, mods) => {
+      const tabKind = mods.shift ?? chord.key === "T" ? "vscode" : "shell";
       return ctx.newTabKinds.includes(tabKind) ? { kind: "newTab", tabKind } : { kind: "none" };
     }
-    if (key === "w") {
-      return ctx.tabClosable && ctx.activeTab > 0 ? { kind: "closeTab" } : { kind: "none" };
+  },
+  // w closes the active non-agent tab — never the agent tab, and only when the
+  // daemon's CloseTab allows it (a live, unarchived session).
+  {
+    group: "tabs",
+    chords: [{ key: "w" }],
+    description: "Close the active tab",
+    when: onRailSessionsSelected,
+    action: (_chord, ctx) => ctx.tabClosable && ctx.activeTab > 0 ? { kind: "closeTab" } : { kind: "none" }
+  }
+];
+function chordMatches(chord, key, mods) {
+  if (chord.key !== key) {
+    return false;
+  }
+  const need = chord.mods;
+  if (!need) {
+    return true;
+  }
+  return (need.alt === void 0 || mods.alt === true === need.alt) && (need.ctrl === void 0 || mods.ctrl === true === need.ctrl) && (need.altGraph === void 0 || mods.altGraph === true === need.altGraph) && (need.shift === void 0 || mods.shift === true === need.shift) && (need.meta === void 0 || mods.meta === true === need.meta);
+}
+function decideKey(key, ctx, mods = {}) {
+  for (const binding of KEY_BINDINGS) {
+    if (!binding.when(ctx)) {
+      continue;
+    }
+    const chord = binding.chords.find((c) => chordMatches(c, key, mods));
+    if (chord) {
+      return binding.action(chord, ctx, mods);
     }
   }
-  let delta;
-  if (key === "ArrowDown" || key === "j") {
-    delta = 1;
-  } else if (key === "ArrowUp" || key === "k") {
-    delta = -1;
-  } else {
-    return { kind: "none" };
-  }
-  const next = nextSelection(ctx.orderedIds, ctx.selectedId, delta);
-  return next ? { kind: "select", id: next } : { kind: "none" };
+  return { kind: "none" };
 }
 
 // node_modules/lucide/dist/esm/icons/archive-restore.mjs
@@ -14543,6 +14661,63 @@ var InstallAffordance = class {
   }
 };
 
+// src/keys_overlay.ts
+function bindingLabels(binding) {
+  return binding.display ?? binding.chords.map((chord) => chord.label ?? chord.key);
+}
+function keysGroup(id, title) {
+  const rows = KEY_BINDINGS.filter((binding) => binding.group === id);
+  if (rows.length === 0) {
+    return null;
+  }
+  const list = h("div", { class: "af-keys-rows" });
+  for (const row of rows) {
+    const chords = h("span", { class: "af-keys-chords" });
+    bindingLabels(row).forEach((label, i) => {
+      if (i > 0) {
+        chords.append(h("span", { class: "af-keys-sep", ariaHidden: "true" }, "\xB7"));
+      }
+      chords.append(h("kbd", { class: "af-keys-kbd" }, label));
+    });
+    list.append(h("div", { class: "af-keys-row" }, chords, h("span", { class: "af-keys-desc" }, row.description)));
+  }
+  return h("section", { class: "af-keys-group" }, h("h3", { class: "af-keys-group-title" }, title), list);
+}
+function keysOverlay(onCancel) {
+  const { handle, body, cancelBtn, confirmBtn } = modalChrome({
+    title: "Keyboard shortcuts",
+    confirmLabel: "Close",
+    confirmClass: "af-primary",
+    onCancel
+  });
+  cancelBtn.hidden = true;
+  confirmBtn.addEventListener("click", (event) => {
+    event.preventDefault();
+    onCancel();
+  });
+  for (const group of KEY_GROUPS) {
+    const section = keysGroup(group.id, group.title);
+    if (section) {
+      body.append(section);
+    }
+  }
+  const onQuestionMark = (event) => {
+    if (event.key !== "?") {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    onCancel();
+  };
+  handle.el.addEventListener("keydown", onQuestionMark);
+  const innerClose = handle.close.bind(handle);
+  handle.close = () => {
+    handle.el.removeEventListener("keydown", onQuestionMark);
+    innerClose();
+  };
+  return handle;
+}
+
 // src/tab_create.ts
 function tabCreateKey(generation, sessionId, kind) {
   return `${generation}\0${sessionId}\0${kind}`;
@@ -19764,6 +19939,18 @@ function expiredTokenlessView(state, actions2) {
   }
   return scopeRecovery(h("main", { class: "af-login af-recovery af-recovery-login" }, ...children));
 }
+function keysOpenButton(phone, onPress) {
+  const el2 = h("button", { type: "button", class: "af-keys-open" }, h("kbd", { class: "af-keys-kbd" }, "?"), "Keys");
+  el2.title = "Keyboard shortcuts (?)";
+  el2.setAttribute("aria-label", "Keyboard shortcuts");
+  el2.addEventListener("click", onPress);
+  const syncHidden = () => {
+    el2.hidden = phone.matches;
+  };
+  phone.addEventListener("change", syncHidden);
+  syncHidden();
+  return { el: el2, dispose: () => phone.removeEventListener("change", syncHidden) };
+}
 var AppShell = class {
   constructor(actions2, termHost2, modalHost2, installEl) {
     this.actions = actions2;
@@ -19817,8 +20004,13 @@ var AppShell = class {
     this.navBadge.setAttribute("aria-hidden", "true");
     this.navBadge.hidden = true;
     this.navToggle.append(this.navBadge);
+    this.keysButton = keysOpenButton(this.phone, () => {
+      this.appControls.dismiss();
+      this.actions.openKeys();
+    });
     this.appControls = appbarControls([
-      ...this.installEl ? [this.installEl] : []
+      ...this.installEl ? [this.installEl] : [],
+      this.keysButton.el
     ], this.phone, () => {
     }, () => {
       const panel = this.terminalChrome?.menu.panel;
@@ -19988,6 +20180,7 @@ var AppShell = class {
     this.actions.layoutChanged();
   }
   appControls;
+  keysButton;
   sessionsBody;
   tasksPane;
   configPane;
@@ -20140,6 +20333,7 @@ var AppShell = class {
     this.terminalChrome?.dispose();
     this.phone.removeEventListener("change", this.schedulePhoneSync);
     this.sessionFirst?.setActive(false);
+    this.keysButton.dispose();
     this.appControls.dispose();
     for (const menu of this.railMenus.values()) menu.dispose();
     applyProjectColor(this.el, null, themeSurfaces);
@@ -22739,6 +22933,9 @@ function openModal(m, focusCard = false, explicitInvoker) {
     if (focusCard) m.el.querySelector(".af-modal-card")?.focus({ preventScroll: true });
   });
 }
+function openKeysOverlay() {
+  openModal(keysOverlay(() => closeModal()), true);
+}
 function doOpenConfigAssistant() {
   const tok = token;
   if (tok === null) {
@@ -24357,6 +24554,7 @@ var actions = {
   setConfigValue: applyConfigValue,
   stepTerminalFontSize: (delta) => stepTerminalFontSize(delta),
   openConfigAssistant: doOpenConfigAssistant,
+  openKeys: openKeysOverlay,
   explainConfig: explainConfigValue,
   registerAccount: doRegisterAccount,
   openAccountLogin: doOpenAccountLogin,
@@ -24747,6 +24945,9 @@ function onKeydown(e) {
   switch (action.kind) {
     case "closeModal":
       closeModal();
+      break;
+    case "openKeys":
+      openKeysOverlay();
       break;
     case "select":
       moveSelection(action.id);

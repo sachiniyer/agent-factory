@@ -38,6 +38,14 @@ test("pr.yml's darwin test job runs on the pinned arm64 image", () => {
   const block = next ? rest.slice(0, next.index) : rest;
   assert.match(block, /^ {4}name: Test \(macOS\)$/m, "its check name is a contract — macos-verdict.js reads it exactly");
   assert.match(block, /^ {4}runs-on: macos-15$/m, "the arm64 leg must pin macos-15, not the floating label");
+  // Advisory while the runners starve (owner decision 2026-12-10, #6631): the
+  // leg is report-only, so a failed or cancelled leg must not redden the run,
+  // and it stays out of Build's `needs` (web-selftest-scope.test.js exempts it).
+  assert.match(block, /^ {4}continue-on-error: true$/m, "the leg is advisory for now — keep continue-on-error while it is");
+  const buildNeeds = read("pr.yml").match(/^ {4}needs: \[.*\]$/gm)
+    .find((line) => line.includes("test-systemd") && line.includes("perf"));
+  assert.ok(buildNeeds, "no Build `needs` line found in pr.yml");
+  assert.doesNotMatch(buildNeeds, /test-macos/, "the advisory leg must stay out of Build's needs");
 });
 
 test("mac-e2e.yml's arm64 journey leg runs on the pinned image", () => {

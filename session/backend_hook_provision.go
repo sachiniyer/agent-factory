@@ -416,7 +416,8 @@ func (p *hookProvisioner) provisionHost() (ProvisionResult, error) {
 		// persists: without it a restart leaves an in-flight account swap
 		// unsettleable — the row would fence forever behind
 		// ErrReattachIneligible even while the agent-server that could confirm
-		// the swap still runs.
+		// the swap still runs. The callback pair provisionedBackend persists
+		// under the same sp-non-nil guard is the rest of that identity.
 		hb.cleanup.RemoteAddr = sp.remoteAddr
 		hb.cleanup.AgentServerVersion = sp.agentServerVersion
 		hb.cleanup.TokenRef = sp.tokenRef
@@ -425,8 +426,6 @@ func (p *hookProvisioner) provisionHost() (ProvisionResult, error) {
 		hb.cleanup.LaunchUnconfirmed = sp.launchAttempted
 		hb.cleanup.AdoptPending = sp.adoptPending
 		hb.cleanup.PanePathDir = sp.panePathDir
-		hb.cleanup.CallbackRef = sp.callbackRef
-		hb.cleanup.CallbackReverse = sp.callbackReverse()
 	}
 	removeKnownHostsOnFailure = false
 	return res, nil
@@ -524,6 +523,15 @@ func (p *hookProvisioner) provisionedBackend(sp *sandboxProvisioner) Backend {
 	// recycled slug that claim deletes a live provision_cmd session's pin,
 	// breaking the very teardown this field exists to complete.
 	cleanup.HasKnownHostsDir = true
+	if sp != nil {
+		// The callback half of the runtime identity — the same pair the ssh and
+		// sandbox backends persist (#5571 W3.6) — so the daemon's placement read
+		// sees the ref this session's callback derives from, and a tombstone
+		// built after a restart still carries it. Empty when no callback was
+		// granted; the mint's refusal is what the row reports then.
+		cleanup.CallbackRef = sp.callbackRef
+		cleanup.CallbackReverse = sp.callbackReverse()
+	}
 	return &HookBackend{
 		// The command the agent-server af started on the provisioned host was
 		// bound to launch (#5108) — recorded as runtime evidence when the

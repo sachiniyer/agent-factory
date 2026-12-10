@@ -451,11 +451,13 @@ type Config struct {
 	// machine into spending different accounts.
 	AccountHandoff AccountHandoffConfig `json:"-" toml:"account_handoff,omitempty"`
 	// HookCredentials is the [hook_credentials] table (#5571): the opt-in that
-	// lets a session provisioned by remote_hooks provision_cmd carry the
-	// session's registered account — W7.3's synced account scope on the host
-	// provision_cmd returns. Global + personal-project only, TOML-only, like
-	// [account_handoff]: a repo can never opt a clone's machine into borrowing
-	// the operator's credentials. A parallel lane adds `push` to this table.
+	// lets a session provisioned by remote_hooks provision_cmd borrow
+	// credentials it could not otherwise hold: `agent` carries the session's
+	// registered account — W7.3's synced scope on the host provision_cmd
+	// returns — and `push` lends the daemon's GitHub push credentials to the
+	// provision-time clone and the live session's git push/gh alike. Global +
+	// personal-project only, TOML-only, like [account_handoff]: a repo can
+	// never opt a clone's machine into borrowing the operator's credentials.
 	HookCredentials HookCredentialsConfig `json:"-" toml:"hook_credentials,omitempty"`
 	// VSCodeServerBinary overrides the binary a VS Code tab (--kind vscode) is
 	// served by. Empty (the default) DETECTS one on PATH: code-server first, then

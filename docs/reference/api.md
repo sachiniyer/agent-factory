@@ -32,7 +32,7 @@ Request fields are the JSON keys of each route's request body; a `—` means the
 | `POST` | `/v1/RestoreArchived` | `title`, `repo_id`, `id` | Restore an archived session: move its worktree back next to the repo and re-spawn the agent. |
 | `POST` | `/v1/PruneSessions` | `repo_id`, `all`, `older_than`, `apply`, `only` | `af sessions prune`: without apply, a strictly read-only listing of the old archived sessions a reclaim would remove and the allocated bytes each would free; with apply, deletes the worktrees that same verdict lists (optionally bound to a confirmed plan by session id), keeps each branch and leaves a pruned tombstone row. |
 | `POST` | `/v1/RestoreSession` | `title`, `repo_id`, `id`, `expected_daemon_boot_id`, `force_reap` | Restore an archived, Lost, or Dead session; an optional expected daemon boot ID refuses before admission if the process changed. |
-| `POST` | `/v1/SendPrompt` | `title`, `repo_id`, `prompt`, `id` | Send a prompt to an existing session's agent. |
+| `POST` | `/v1/SendPrompt` | `title`, `repo_id`, `prompt`, `id`, `session_id` | Send a prompt to an existing session's agent. |
 | `POST` | `/v1/ResumeFromLimit` | `title`, `repo_id`, `id` | Resume a usage-limit-blocked session, or explicitly retry an inspected handoff whose mission delivery was ambiguous. |
 | `POST` | `/v1/ConfirmHandoffDelivery` | `title`, `repo_id`, `id` | Retire a pending handoff mission on the operator's attestation that it already landed — settles the replacement fence and startup-unknown flag without resending. |
 | `POST` | `/v1/SetConversation` | `title`, `repo_id`, `id`, `conversation_id` | Record a provider conversation id on a session's Agent tab after proving it against the session's own conversation store — the repair for an unrecorded or stale recorded conversation. |
@@ -76,6 +76,7 @@ Request fields are the JSON keys of each route's request body; a `—` means the
 | `POST` | `/v1/CheckMail` | `session_id`, `repo_id`, `repo_path`, `peek`, `wait_ms`, `types`, `from`, `limit` | Return the caller's own unhandled mail and mark it handled (peek leaves it unhandled). wait_ms long-polls, bounded, for the next matching message. Reads only the caller's own mailbox. |
 | `POST` | `/v1/ListMail` | `session_id`, `repo_id`, `repo_path`, `to`, `from`, `unhandled`, `since`, `limit` | List the caller's own mail, oldest first; filters: from, unhandled, since, limit. Reads only the caller's own mailbox. |
 | `POST` | `/v1/GetMail` | `session_id`, `repo_id`, `repo_path`, `id` | Return one message by id — only if the caller sent it or is among its recipients. |
+| `POST` | `/v1/FinishDispatch` | `session_id`, `repo_id`, `repo_path`, `type`, `summary`, `payload` | Close the calling session's current dispatch and mail its finish type (done\|failed\|blocked), summary and payload to the session's effective report_to, reply_to naming the dispatch. A sessionless caller is refused — it has no report_to. |
 | `POST` | `/v1/ListOnComplete` | — | List task spawned-session lifecycle choices and consequences, least destructive first. |
 | `POST` | `/v1/ListTasks` | — | List every task across all repos. |
 | `POST` | `/v1/AddTask` | `task`, `actor`, `validate_path`, `session_id` | Append a new task and re-arm the scheduler; an enabled archived/archiving target_session is refused before commit. |

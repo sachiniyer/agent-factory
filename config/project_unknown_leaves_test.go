@@ -297,6 +297,7 @@ func TestProjectPersonalAllowedTableLeavesMatchStruct(t *testing.T) {
 		},
 		"hook_credentials": {
 			"agent": true,
+			"push":  true,
 		},
 	}
 	assert.Equal(t, want, projectPersonalAllowedTableLeaves,

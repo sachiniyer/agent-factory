@@ -171,7 +171,7 @@ closes the form before submission.
 
 The **Agent** tab streams the agent's terminal output. Click the terminal to give
 it keyboard focus and type a follow-up prompt. While attached, ordinary keys go
-to the agent, including `Escape`; the agent decides what they do. Press `ctrl+]`
+to the agent, including `Escape`; the agent decides what they do. Press `Ctrl+]`
 to return keyboard focus to navigation. Clicking the rail or opening its mobile
 drawer also returns to navigation.
 
@@ -411,7 +411,7 @@ the listener or putting it behind a proxy.
 ### Keyboard reference
 
 These are the web client's bindings. Shortcuts for the rail and view switching
-apply outside focused form controls and attached terminals. While attached, `ctrl+]`
+apply outside focused form controls and attached terminals. While attached, `Ctrl+]`
 detaches, and `Alt+j`, `Alt+k`, and `Alt+w` still act on panes. Other keys pass
 through to the agent unless a modal or menu handles them.
 
@@ -419,7 +419,7 @@ through to the agent unless a modal or menu handles them.
 | --- | --- |
 | `j` · `k`, `↓` · `↑` | Move the Sessions rail selection without attaching |
 | `Enter` | Attach the selected session in navigation mode |
-| `ctrl+]` | Detach the terminal and return to navigation |
+| `Ctrl+]` | Detach the terminal and return to navigation |
 | `Escape` | Close an open modal or menu; otherwise pass through to an attached agent |
 | `1`–`9` | Select a tab in navigation mode |
 | `t` · `T` | Open a terminal tab · a VS Code tab, when the session supports that kind |
@@ -427,6 +427,12 @@ through to the agent unless a modal or menu handles them.
 | `[` · `]` | Cycle Sessions · Tasks · Config in navigation mode |
 | `Alt+j` · `Alt+k` | Cycle pane focus in Sessions, including while attached |
 | `Alt+w` | Close the focused pane in Sessions |
+| `?` | Show the keyboard-shortcut overlay in navigation mode; `Escape` or `?` closes it |
+
+The same reference lives inside the app: press `?` in navigation mode or click
+**Keys** in the app bar for the overlay, which the client generates from its own
+bindings table. With a terminal focused, `?` types into the terminal instead.
+The Keys button is desktop-only; on a phone the keybar is the input surface.
 
 The web view-cycle and split-pane chords are defined by the browser client;
 the TUI has its own [keyboard reference](tui.md).

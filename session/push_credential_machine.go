@@ -447,6 +447,14 @@ func machineOf(data *RuntimeCleanupData) RuntimeMachine {
 		return RuntimeMachine{Host: data.SSH.Config.Host, Addr: addr, RepoChosen: data.SSH.HostName == ""}
 	case data.Sandbox != nil:
 		return RuntimeMachine{SandboxSSH: data.Sandbox.SSHCommand}
+	case data.Hook != nil:
+		// A hook sandbox names no machine the taint model can trust: the
+		// provision_cmd contract's only handle is a per-session pinned ssh
+		// command, and the machine it made is meant to be per-session and die
+		// with it (#5571). An empty identity never Shares, so a hook session
+		// taints nothing and a hook session's requests skip the machine gates —
+		// the licence lives in the session's project config instead.
+		return RuntimeMachine{}
 	}
 	return RuntimeMachine{}
 }

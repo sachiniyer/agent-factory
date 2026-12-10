@@ -65,10 +65,16 @@ type InstanceData struct {
 	// dispatched while hook_credentials.agent was off cannot gain the account
 	// when it is turned on. Only ever set with CreatedBySandbox; a record
 	// without it fails closed alongside the licence. omitempty + additive.
-	CreatorAccountEligible bool   `json:"creator_account_eligible,omitempty"`
-	Title                  string `json:"title"`
-	Path                   string `json:"path"`
-	Branch                 string `json:"branch"`
+	CreatorAccountEligible bool `json:"creator_account_eligible,omitempty"`
+	// CreatorPushEligible is the create-time verdict on a sandbox creator's
+	// push eligibility (#8267 review, P2-1): stamped at EVERY sandbox hook
+	// create — whatever the licence read then — so a lane dispatched while
+	// hook_credentials.push was off cannot gain credentials when it is turned
+	// on. Only ever set with CreatedBySandbox. omitempty + additive.
+	CreatorPushEligible bool   `json:"creator_push_eligible,omitempty"`
+	Title               string `json:"title"`
+	Path                string `json:"path"`
+	Branch              string `json:"branch"`
 	// Status is the legacy single-axis status int (#1195). Still written for one
 	// release for rollback safety and read as the fallback source for records
 	// that predate the `liveness` field. New code should read Liveness.
@@ -652,6 +658,16 @@ type InstanceData struct {
 	// private staging field below is never serialized.
 	OriginalRuntimeCleanupStateUnknown *bool `json:"original_runtime_cleanup_state_unknown,omitempty"`
 	runtimeCleanup                     *RuntimeCleanupData
+	// KillNeedsOperator is the durable mark left when an interrupted kill's
+	// cleanup refuses in a way that cannot complete without operator action
+	// (#8265): the occupant at the recorded worktree path is not provably this
+	// session's, or its cleanup handle cannot be rebuilt at all. Persisted like
+	// the LostRestoreFailure durability class — the refusal is still true after
+	// a restart, so the row keeps saying so until a successful finish deletes
+	// the row or a transient-failure retry clears it. The daemon stops
+	// auto-retrying a marked row; an explicit `af sessions kill` or a daemon
+	// restart retries it once. `af doctor` lists marked rows.
+	KillNeedsOperator *KillNeedsOperatorData `json:"kill_needs_operator,omitempty"`
 	// KilledWithoutLiveRuntime is the inert-at-kill admission marker for a
 	// sandbox kill tombstone (docker/ssh/hook/remote) whose commit found no live
 	// off-box runtime to reap: the kill ran against an inert rebuild (nil

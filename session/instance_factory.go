@@ -50,6 +50,11 @@ type InstanceOptions struct {
 	// dispatched while hook_credentials.agent was off stays refused if the
 	// licence is later turned on.
 	CreatorAccountEligible bool
+	// CreatorPushEligible is the daemon's verdict on that creator's push
+	// eligibility at create time (#8267 review): stamped on every sandbox
+	// hook create, whatever the licence read then, so a lane dispatched while
+	// push was off stays refused if the licence is later turned on.
+	CreatorPushEligible bool
 	// ParentID is the stable session id the daemon stamped as this session's
 	// parent in the tree (#8235 PR 3): the creating session for a pane create,
 	// the task's adder for a task spawn, or the --parent override. Empty for a
@@ -873,7 +878,7 @@ func NewInstance(opts InstanceOptions) (*Instance, error) {
 		// is never counted against a cap.
 		taskRunActive:         opts.TaskID != "",
 		BacklogItem:           opts.BacklogItem,
-		provenance:            provenance{createdBySandbox: opts.CreatedBySandbox, createdByOperator: opts.CreatedBySandbox == "", creatorAccountEligible: opts.CreatorAccountEligible, parentID: opts.ParentID, reportTo: opts.ReportTo},
+		provenance:            provenance{createdBySandbox: opts.CreatedBySandbox, createdByOperator: opts.CreatedBySandbox == "", creatorAccountEligible: opts.CreatorAccountEligible, creatorPushEligible: opts.CreatorPushEligible, parentID: opts.ParentID, reportTo: opts.ReportTo},
 		liveness:              LiveReady,
 		Path:                  absPath,
 		repoIdentityPath:      opts.RepoIdentityPath,

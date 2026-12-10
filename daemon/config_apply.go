@@ -206,11 +206,13 @@ var keyDiff = map[string]func(a, b *config.Config) bool{
 	"account_handoff": func(a, b *config.Config) bool {
 		return !reflect.DeepEqual(a.AccountHandoff, b.AccountHandoff)
 	},
-	// hook_credentials is consulted at two live moments: the create path checks
-	// the resolved value before a hook session is staged with an account
-	// (refuseAgentCredentialedHookCreate), and hookAccountSendLicence re-reads
-	// the project's config on every account send. Neither caches a copy, so a
-	// changed table is applied — EffectAppliedLive (config/effect.go).
+	// hook_credentials is consulted at three live moments: the create path
+	// checks the resolved value before a hook session is staged with an
+	// account (refuseAgentCredentialedHookCreate), hookAccountSendLicence
+	// re-reads the project's config on every account send, and the
+	// push-credential gate re-resolves it on every credential request (#5571
+	// hook slices). None caches a copy, so a changed table is applied —
+	// EffectAppliedLive (config/effect.go).
 	"hook_credentials": func(a, b *config.Config) bool {
 		return !reflect.DeepEqual(a.HookCredentials, b.HookCredentials)
 	},

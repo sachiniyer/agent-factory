@@ -238,11 +238,13 @@ var settableKeySpecs = map[string]settableKeySpec{
 		"on_failure":           {kind: cfgString, validate: validateAccountHandoffLeaf},
 		"report_to":            {kind: cfgString},
 	}},
-	// The [hook_credentials] table (#5571) — the per-send-checked opt-in for
-	// lending the session's registered account to provision_cmd hook sandboxes.
-	// A parallel lane adds `push`; nothing here reserves it beyond this note.
+	// The [hook_credentials] table (#5571) — the credential opt-ins for
+	// provision_cmd hook sandboxes: `agent` lends the session's registered
+	// account (checked per send), `push` lends the daemon's GitHub authority
+	// (read per credential request).
 	"hook_credentials": {structured: true, subkeys: map[string]settableLeafSpec{
 		"agent": {kind: cfgBool},
+		"push":  {kind: cfgBool},
 	}},
 }
 

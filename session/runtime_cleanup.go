@@ -258,8 +258,14 @@ type HookRuntimeCleanupData struct {
 	LaunchUnconfirmed  bool   `json:"launch_unconfirmed,omitempty"`
 	AdoptPending       bool   `json:"adopt_pending,omitempty"`
 	PanePathDir        string `json:"pane_path_dir,omitempty"`
-	CallbackRef        string `json:"callback_ref,omitempty"`
-	CallbackReverse    string `json:"callback_reverse,omitempty"`
+	// CallbackRef and CallbackReverse are the callback half of the runtime
+	// identity (#5571 W3.6), as SandboxRuntimeCleanupData carries it: the
+	// reference the sandbox's callback credential derives from and the `-R`
+	// spec its forward uses. Only a provision_cmd session holds either — the
+	// launch_cmd contract is never granted a callback — and both are absent on
+	// rows with no grant or written before the fields.
+	CallbackRef     string `json:"callback_ref,omitempty"`
+	CallbackReverse string `json:"callback_reverse,omitempty"`
 }
 
 type runtimeCleanupProvider interface {
@@ -685,7 +691,7 @@ func unavailableRuntimeCleanup(instance *Instance, data InstanceData, cause erro
 			lead = fmt.Sprintf("session %q's recorded cleanup handle for backend %q could not be rebuilt (%v), so af cannot prove its runtime's state; not proceeding on a guess. ",
 				title, backendType, cause)
 		}
-		return &unusableCleanupRefusal{msg: lead + cleanupRecordManualWayOut(id, title, ws, handle, committed)}
+		return &unusableCleanupRefusal{msg: lead + cleanupRecordManualWayOut(id, title, ws, handle, committed), cause: cause}
 	}
 }
 

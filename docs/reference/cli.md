@@ -47,7 +47,10 @@ Run `af <command> --help` for the same information at the terminal. For a narrat
 - [`af hosts reset-trust`](#af-hosts-reset-trust) — Clear a host's push-credential taint after recreating or wiping its users
 - [`af keys`](#af-keys) — Show the effective TUI key bindings (defaults plus [keys] rebinds)
 - [`af mail`](#af-mail) — Send and read durable per-project mail between agents
+- [`af mail blocked`](#af-mail-blocked) — Report this session as blocked to its dispatcher
 - [`af mail check`](#af-mail-check) — Read this address's unhandled mail and mark it handled
+- [`af mail done`](#af-mail-done) — Report this session as done to its dispatcher
+- [`af mail failed`](#af-mail-failed) — Report this session as failed to its dispatcher
 - [`af mail list`](#af-mail-list) — List this address's mail without marking it handled
 - [`af mail send`](#af-mail-send) — Store a mail message to a session, human or a group
 - [`af mail show`](#af-mail-show) — Print one mail message by id
@@ -1092,6 +1095,8 @@ Settable keys:
   hook_credentials.agent     true | false  (let this project's provision_cmd hook sandboxes carry the session's
                              registered account: synced in at provision, refreshed back to the registry while the
                              session lives, removed at teardown)
+  hook_credentials.push      true | false  (let this project's provision_cmd hook sandboxes clone a private https origin,
+                             git push and run gh as you; fetched per use over the session's callback, never stored)
   docker.mount_agent_credentials  true | false  (let a docker session mount the operator's credential for that session's own agent, read-only)
   ssh.host_key_verification  strict | accept-new | insecure  (how the ssh backend verifies a remote host key; strict is the default)
   network.cors_allowed_origins  comma-separated browser origins (scheme://host[:port]) allowed to call the API cross-origin, or "" to allow none — the whole list is replaced
@@ -1121,7 +1126,7 @@ With --project <id-or-path> the value is written to a registered project's
 machine-local config instead of the global file, as a personal override that
 beats the checked-in in-repo value on this machine and is never committed. Only
 the preference keys the manifest admits per project are accepted there
-(default_program, program_overrides, program_overrides.<agent>, default_accounts, default_accounts.<agent>, branch_prefix, on_archive_command, limit_account_candidates, account_handoff, account_handoff.<leaf>, hook_credentials, hook_credentials.agent); a global-only key
+(default_program, program_overrides, program_overrides.<agent>, default_accounts, default_accounts.<agent>, branch_prefix, on_archive_command, limit_account_candidates, account_handoff, account_handoff.<leaf>, hook_credentials, hook_credentials.agent, hook_credentials.push); a global-only key
 is rejected with the location it actually belongs to. One caveat: a
 per-project branch_prefix is accepted and stored but ignored for now — the
 global prefix applies to every project until #4539 lands the real feature.
@@ -1514,6 +1519,13 @@ accumulate silently on a machine running agent-factory:
     daemon runs the probe, doctor does not dial the host. The probe is the
     one thing a default run can write: under accept-new host-key
     verification its ssh can pin a newly learned key
+  - disk free space on the filesystems backing the AF home and the session
+    worktree parent (one row per filesystem — a home and a worktree parent on
+    the same mount fold into one row naming both). The row warns when free
+    drops below 15% or 20 GiB and fails when it drops below 5% or 5 GiB; the
+    fail contributes to the exit code. A missing directory or a mount that
+    does not answer the bounded probe surfaces as an advisory warn rather
+    than a false clean bill
 
 The version-skew check exists because a skewed daemon fails quietly: it keeps
 answering while rejecting fields a newer client sends, which surfaces as
@@ -1816,7 +1828,10 @@ af mail
 
 **Subcommands**
 
+- [`af mail blocked`](#af-mail-blocked) — Report this session as blocked to its dispatcher
 - [`af mail check`](#af-mail-check) — Read this address's unhandled mail and mark it handled
+- [`af mail done`](#af-mail-done) — Report this session as done to its dispatcher
+- [`af mail failed`](#af-mail-failed) — Report this session as failed to its dispatcher
 - [`af mail list`](#af-mail-list) — List this address's mail without marking it handled
 - [`af mail send`](#af-mail-send) — Store a mail message to a session, human or a group
 - [`af mail show`](#af-mail-show) — Print one mail message by id
@@ -1833,6 +1848,37 @@ af mail
 | Flag | Type | Description |
 |------|------|-------------|
 | `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af mail blocked
+
+Report this session as blocked to its dispatcher
+
+Close this session's current dispatch and send "blocked" to its report_to — the address its dispatcher's notices and your report both reach.
+
+--summary (or --summary-file <path>; - reads stdin) is the report text. --payload carries a machine-readable JSON object (max 8 KiB). For a code lane's `done` the payload convention is {"pr": <n>, "head": "<sha>", "report": "<path>"} — documented, not enforced.
+
+Run inside an af session; outside one there is no report_to and the verb is refused (use `af mail send --to <addr>` to mail an address directly).
+
+```
+af mail blocked [--summary <text> | --summary-file <path>] [--payload <json>] [flags]
+```
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--payload` | `string` | Machine-readable `json` object (max 8 KiB); the done convention for code lanes is {"pr":<n>,"head":"<sha>","report":"<path>"} |
+| `--summary` | `string` | Report text sent with the finish |
+| `--summary-file` | `string` | Read the report text from a file; - reads stdin |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af mail check
@@ -1854,6 +1900,68 @@ af mail check [flags]
 | `--peek` |  | Read without marking the messages handled |
 | `--type` | `stringSlice` | Only these message types, comma-separated |
 | `--wait` | `duration` | Hold the request until mail arrives or this duration ends (returns [] on timeout) (default `0s`) |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af mail done
+
+Report this session as done to its dispatcher
+
+Close this session's current dispatch and send "done" to its report_to — the address its dispatcher's notices and your report both reach.
+
+--summary (or --summary-file <path>; - reads stdin) is the report text. --payload carries a machine-readable JSON object (max 8 KiB). For a code lane's `done` the payload convention is {"pr": <n>, "head": "<sha>", "report": "<path>"} — documented, not enforced.
+
+Run inside an af session; outside one there is no report_to and the verb is refused (use `af mail send --to <addr>` to mail an address directly).
+
+```
+af mail done [--summary <text> | --summary-file <path>] [--payload <json>] [flags]
+```
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--payload` | `string` | Machine-readable `json` object (max 8 KiB); the done convention for code lanes is {"pr":<n>,"head":"<sha>","report":"<path>"} |
+| `--summary` | `string` | Report text sent with the finish |
+| `--summary-file` | `string` | Read the report text from a file; - reads stdin |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af mail failed
+
+Report this session as failed to its dispatcher
+
+Close this session's current dispatch and send "failed" to its report_to — the address its dispatcher's notices and your report both reach.
+
+--summary (or --summary-file <path>; - reads stdin) is the report text. --payload carries a machine-readable JSON object (max 8 KiB). For a code lane's `done` the payload convention is {"pr": <n>, "head": "<sha>", "report": "<path>"} — documented, not enforced.
+
+Run inside an af session; outside one there is no report_to and the verb is refused (use `af mail send --to <addr>` to mail an address directly).
+
+```
+af mail failed [--summary <text> | --summary-file <path>] [--payload <json>] [flags]
+```
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--payload` | `string` | Machine-readable `json` object (max 8 KiB); the done convention for code lanes is {"pr":<n>,"head":"<sha>","report":"<path>"} |
+| `--summary` | `string` | Report text sent with the finish |
+| `--summary-file` | `string` | Read the report text from a file; - reads stdin |
 
 **Global flags**
 
@@ -1911,7 +2019,7 @@ af mail send --to <addr> [--body <text> | --body-file <path>] [flags]
 |------|------|-------------|
 | `--body` | `string` | Message body text |
 | `--body-file` | `string` | Read the message body from a file; - reads stdin |
-| `--payload` | `string` | Machine-readable JSON object (max 8 KiB) |
+| `--payload` | `string` | Machine-readable `json` object (max 8 KiB) |
 | `--reply-to` | `string` | Message id this answers |
 | `--subject` | `string` | Subject line (single line) |
 | `--to` | `string` | Recipient: a session title, human, or a group (@idle, @program:<name>) (required) |

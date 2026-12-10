@@ -481,15 +481,15 @@
         "pointer": "keys/keys.go:275 (?) help overlay"
       },
       "web": {
-        "status": "no",
-        "pointer": ""
+        "status": "partial",
+        "pointer": "web/src/keys_overlay.ts (?) overlay + appbar Keys button, generated from web/src/nav.ts KEY_BINDINGS"
       },
       "cli": {
         "status": "yes",
         "pointer": "commands/root.go:224,251,260; api/apicmd.go:26"
       },
       "verdict": "deliberate",
-      "notes": "af version/keys/debug/api are introspection verbs for humans and scripts at a shell, and cobra's built-in `af help` / `--help` / `--version` are the same class. The TUI's ? overlay covers the keys half for its own surface; the web has neither, since a GUI's affordances are the help. cobra adds the built-ins lazily at Execute() time, so the derivation inits them before walking — see docs/dev/surface-parity.md."
+      "notes": "af version/keys/debug/api are introspection verbs for humans and scripts at a shell, and cobra's built-in `af help` / `--help` / `--version` are the same class. The TUI's ? overlay covers the keys half for its own surface; the web now matches it — the gap was reported for adjudication in #8270 and the `?` overlay (plus the appbar Keys button) that resolved it renders from the same KEY_BINDINGS table decideKey dispatches on, so the legend cannot drift — but the web still offers no version/debug/API discovery in-app, so it stays partial. cobra adds the built-ins lazily at Execute() time, so the derivation inits them before walking — see docs/dev/surface-parity.md."
     },
     {
       "id": "meta.internal",
@@ -1727,7 +1727,7 @@
       },
       "web": {
         "status": "partial",
-        "pointer": "web/src/nav.ts:110-238 (its own j/k, [/], 1-9, Enter, Esc, Alt+j/k/w)"
+        "pointer": "web/src/nav.ts:179-358 (KEY_BINDINGS — its own j/k, [/], 1-9, Enter, Esc, Alt+j/k/w, ?)"
       },
       "cli": {
         "status": "n/a",
@@ -1884,6 +1884,25 @@
       "verdict": "deliberate",
       "issue": "#8235",
       "notes": "PR 2 of the agent-mailbox epic is local-only by contract: the store lives under <AF home>/mail/<repoID>/ on this machine's daemon, none of the routes is sandboxAllowed, and each verb refuses a remote --target in-verb (api/mail.go mailVerbGuard). The web cell is 'no' rather than a gap: the browser reaches these routes only after the epic's sandbox/web milestone wires the credential-bound caller identity, which is what a web caller would have to be. The tui cell is n/a — the mailbox's surfaces are the operator CLI and the in-pane agent verbs of the epic's later PRs; the design docs scope no TUI mail view. Sender identity is never request-supplied: the daemon stamps `from` from the resolved caller (a bound session's title, or human), so field_coverage records the CLI's `from` as a non-send by contract, not a missing option."
+    },
+    {
+      "id": "mail.completion",
+      "title": "Report a session's completion to its dispatcher",
+      "tui": {
+        "status": "n/a",
+        "pointer": ""
+      },
+      "web": {
+        "status": "no",
+        "pointer": ""
+      },
+      "cli": {
+        "status": "yes",
+        "pointer": "api/mail.go mailFinishCmd → POST /v1/FinishDispatch (daemon/mail_dispatch.go); the gob control socket carries the same method via daemon.CallMail"
+      },
+      "verdict": "deliberate",
+      "issue": "#8235",
+      "notes": "PR 4 of the agent-mailbox epic: af mail done/failed/blocked close the calling session's open dispatch and mail its finish to the effective report_to — a session-only verb (a sessionless caller has no report_to and is refused naming `af mail send --to`). Local-only by the same contract as the mailbox routes: no sandboxAllowed and the verbs refuse a remote --target. The web cell is 'no' for the same reason mail.mailbox's is — a browser caller reaches it only after the epic's sandbox/web milestone binds the caller identity."
     }
   ],
   "ledger": {
@@ -1994,7 +2013,10 @@
       "af mail send": "mail.mailbox",
       "af mail check": "mail.mailbox",
       "af mail list": "mail.mailbox",
-      "af mail show": "mail.mailbox"
+      "af mail show": "mail.mailbox",
+      "af mail done": "mail.completion",
+      "af mail failed": "mail.completion",
+      "af mail blocked": "mail.completion"
     },
     "routes": {
       "GET /v1/health": "-",
@@ -2061,7 +2083,8 @@
       "POST /v1/SendMail": "mail.mailbox",
       "POST /v1/CheckMail": "mail.mailbox",
       "POST /v1/ListMail": "mail.mailbox",
-      "POST /v1/GetMail": "mail.mailbox"
+      "POST /v1/GetMail": "mail.mailbox",
+      "POST /v1/FinishDispatch": "mail.completion"
     },
     "tui_bindings": {
       "archive": "session.archive",
@@ -2485,7 +2508,19 @@
       "af mail send --subject": "mail.mailbox",
       "af mail send --to": "mail.mailbox",
       "af mail send --type": "mail.mailbox",
-      "af mail show --help": "meta.discovery"
+      "af mail show --help": "meta.discovery",
+      "af mail done --help": "meta.discovery",
+      "af mail done --summary": "mail.completion",
+      "af mail done --summary-file": "mail.completion",
+      "af mail done --payload": "mail.completion",
+      "af mail failed --help": "meta.discovery",
+      "af mail failed --summary": "mail.completion",
+      "af mail failed --summary-file": "mail.completion",
+      "af mail failed --payload": "mail.completion",
+      "af mail blocked --help": "meta.discovery",
+      "af mail blocked --summary": "mail.completion",
+      "af mail blocked --summary-file": "mail.completion",
+      "af mail blocked --payload": "mail.completion"
     }
   },
   "field_coverage": {
@@ -3086,6 +3121,13 @@
         }
       },
       "GetMailRequest": {
+        "cli": {
+          "repo_path": {
+            "ok": "The CLI scopes by repo_id: mailCaller resolves --repo or the current directory's project client-side and sends the id. repo_path exists for a caller that holds only a daemon-host path (the sandbox callback, a later epic PR)."
+          }
+        }
+      },
+      "FinishDispatchRequest": {
         "cli": {
           "repo_path": {
             "ok": "The CLI scopes by repo_id: mailCaller resolves --repo or the current directory's project client-side and sends the id. repo_path exists for a caller that holds only a daemon-host path (the sandbox callback, a later epic PR)."

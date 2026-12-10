@@ -8,7 +8,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { type NavContext, cycleView, decideKey, nextSelection } from "./nav.js";
+import { KEY_BINDINGS, type NavContext, cycleView, decideKey, nextSelection } from "./nav.js";
 
 
 const IDS = ["a", "b", "c"];
@@ -250,4 +250,47 @@ test("t opens a terminal tab and T a VS Code tab, each only when offered", () =>
   const shellOnly = ctx({ newTabKinds: ["shell"] });
   assert.deepEqual(decideKey("t", shellOnly), { kind: "newTab", tabKind: "shell" });
   assert.deepEqual(decideKey("T", shellOnly), { kind: "none" }, "T must not fire when VS Code is not offered");
+});
+
+// --- the `?` keys overlay (#8270) -------------------------------------------
+
+test("nav mode: ? opens the keys overlay, in every view's rail mode", () => {
+  assert.deepEqual(decideKey("?", ctx()), { kind: "openKeys" });
+  // The overlay documents keys for every surface, so `?` works from the tasks
+  // and config rails too — like the [ / ] view cycle, not the sessions keys.
+  assert.deepEqual(decideKey("?", ctx({ view: "tasks" })), { kind: "openKeys" });
+  assert.deepEqual(decideKey("?", ctx({ view: "config" })), { kind: "openKeys" });
+  assert.deepEqual(decideKey("?", ctx({ selectedId: null })), { kind: "openKeys" }, "no selection still opens it");
+});
+
+test("terminal mode: ? reaches the agent — the overlay never steals a typed character", () => {
+  // The whole point of the nav-only gate: a focused terminal owns the keyboard,
+  // and a `?` is a real character shells and agents need.
+  assert.deepEqual(decideKey("?", ctx({ focus: "terminal" })), { kind: "none" });
+});
+
+test("modal mode: ? types into the form — the open modal owns the keyboard", () => {
+  assert.deepEqual(decideKey("?", ctx({ modalOpen: true })), { kind: "none" });
+  // While the overlay itself is the open modal, Escape still closes it — the
+  // `?` toggle-off is the overlay's own keydown listener, not a binding.
+  assert.deepEqual(decideKey("Escape", ctx({ modalOpen: true })), { kind: "closeModal" });
+});
+
+test("the binding table is decideKey's whole model: every listed chord fires somewhere", () => {
+  // KEY_BINDINGS is the single source BOTH decideKey and the `?` overlay read.
+  // A chord no context could fire would be dead legend — probe each one in
+  // every mode it could plausibly live in and demand a real action once.
+  const contexts: NavContext[] = [
+    ctx({ tabCount: 9, activeTab: 9 }), // rail · sessions · selected · tabs galore
+    ctx({ selectedId: null }), // rail · nothing selected
+    ctx({ view: "tasks" }), // rail · another view
+    ctx({ focus: "terminal" }), // attached
+    ctx({ modalOpen: true }), // a modal owns the keyboard
+  ];
+  for (const binding of KEY_BINDINGS) {
+    for (const chord of binding.chords) {
+      const fired = contexts.some((c) => decideKey(chord.key, c, chord.mods ?? {}).kind !== "none");
+      assert.ok(fired, `chord ${chord.mods?.alt ? "Alt+" : ""}${chord.mods?.ctrl ? "ctrl+" : ""}${chord.key} ("${binding.description}") resolves to none in every context — a dead row in the table`);
+    }
+  }
 });

@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -66,6 +67,12 @@ var testHookPersistInstanceData = func(string, session.InstanceData) error { ret
 // Errors when no record with that title exists (the caller already resolved a
 // live instance, so a missing disk record means storage drifted out from under
 // us).
+// errStorageIdentityChanged marks the same-title/different-id refusal: the
+// durable row's stable id belongs to a different (newer) instance, so no
+// retry of the write or delete can succeed against it — a permanent
+// condition the kill retry classifies as needs-operator (#8265).
+var errStorageIdentityChanged = errors.New("identity changed in storage")
+
 func persistInstanceData(repoID string, data session.InstanceData) error {
 	data = data.ForStorage()
 	if err := testHookPersistInstanceData(repoID, data); err != nil {
@@ -108,7 +115,7 @@ func persistInstanceData(repoID string, data session.InstanceData) error {
 		return err
 	}
 	if !found && sameTitleDifferentID {
-		return fmt.Errorf("instance %q identity changed in storage", data.Title)
+		return fmt.Errorf("instance %q %w", data.Title, errStorageIdentityChanged)
 	}
 	if !found {
 		return fmt.Errorf("instance %q not found in storage", data.Title)

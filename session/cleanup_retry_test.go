@@ -46,7 +46,7 @@ func TestCleanupRetryEscalatesOnce(t *testing.T) {
 
 	escalations := 0
 	for i := 0; i < cleanupRetryEscalationThreshold*3; i++ {
-		if retry.RecordFailure(now, errors.New("still unreachable")) {
+		if escalate, _ := retry.RecordFailure(now, errors.New("still unreachable")); escalate {
 			escalations++
 		}
 		now = now.Add(cleanupRetryBackoffMax)
@@ -64,11 +64,15 @@ func TestCleanupRetryRetiresAnUnusableHandle(t *testing.T) {
 	unusable := fmt.Errorf("%w: %w", ErrCleanupHandleUnusable,
 		fmt.Errorf("%w: reconnecting failed", ErrWorkspaceStateUnknown))
 
-	assert.True(t, retry.RecordFailure(now, unusable), "retiring is worth one report")
+	escalate, report := retry.RecordFailure(now, unusable)
+	assert.True(t, escalate, "retiring is worth one report")
+	assert.True(t, report)
 	assert.True(t, retry.Retired())
 	assert.False(t, retry.Due(now), "a retired handle is never due again")
 	assert.False(t, retry.Due(now.Add(24*time.Hour)), "not even much later — no cadence can help it")
-	assert.False(t, retry.RecordFailure(now, unusable), "and it is not reported twice")
+	escalate, report = retry.RecordFailure(now, unusable)
+	assert.False(t, escalate, "and it is not reported twice")
+	assert.False(t, report)
 
 	// Retiring must not weaken the retention rule: the workspace state is still
 	// unknown, so the record is still kept.
@@ -95,7 +99,7 @@ func TestCleanupRetryReportsRetirementAfterAnEscalation(t *testing.T) {
 
 	escalations := 0
 	for i := 0; i < cleanupRetryEscalationThreshold; i++ {
-		if retry.RecordFailure(now, errors.New("host unreachable")) {
+		if escalate, _ := retry.RecordFailure(now, errors.New("host unreachable")); escalate {
 			escalations++
 		}
 		now = now.Add(cleanupRetryBackoffMax)
@@ -104,8 +108,10 @@ func TestCleanupRetryReportsRetirementAfterAnEscalation(t *testing.T) {
 	require.False(t, retry.Retired())
 
 	unusable := fmt.Errorf("%w: posture never recorded", ErrCleanupHandleUnusable)
-	assert.True(t, retry.RecordFailure(now, unusable),
+	escalate, _ := retry.RecordFailure(now, unusable)
+	assert.True(t, escalate,
 		"discovering the cause is permanent must be reported even after a backoff escalation")
 	assert.True(t, retry.Retired())
-	assert.False(t, retry.RecordFailure(now, unusable), "but only once")
+	escalate, _ = retry.RecordFailure(now, unusable)
+	assert.False(t, escalate, "but only once")
 }

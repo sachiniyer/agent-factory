@@ -186,6 +186,9 @@ func (s *controlServer) sendPromptScoped(ctx context.Context, req SendPromptRequ
 	}
 	req.ID, req.Title, req.RepoID = inst.ID, inst.Title, proj.repoID
 	req.TaskOrigin = false
+	// The bound session is the caller — its sends dispatch their targets like
+	// any session's send-prompt (#8235 PR 4).
+	req.SessionID = owner
 	if testHookSandboxAfterAuthorize != nil {
 		testHookSandboxAfterAuthorize()
 	}
@@ -316,13 +319,28 @@ func (s *controlServer) createSessionScoped(ctx context.Context, req CreateSessi
 		}
 		// While a host is push-licensed, no code the operator did not place runs
 		// on it (#5571 W7.8): sessions on one host share its ssh user. A hook
-		// create names no listed host — its provision_cmd decides where it runs,
-		// and the account half of its boundary is checked inside createSession
-		// (refuseAgentCredentialedHookCreate), where the resolved account is known.
+		// create names no listed host — its provision_cmd decides where it
+		// runs. The account half of its boundary is checked inside
+		// createSession (refuseAgentCredentialedHookCreate), where the resolved
+		// account is known; the push half stamps here.
 		if strings.TrimSpace(req.Backend) != "hook" {
 			if err := s.manager.refuseSandboxCreateOnLicensedHost(req.Host); err != nil {
 				return err
 			}
+		} else {
+			// The creator's push eligibility is evaluated and stamped on the
+			// row at EVERY hook create, whatever the licence reads now (#8267
+			// credential review, P2-1): the licence resolves live per request,
+			// so a lane dispatched while it was off must not gain credentials
+			// when the operator turns it on. While the licence IS on the same
+			// verdict refuses the create outright — a creator the operator's
+			// own rules would not lend to must not launder that authority
+			// through a session it creates and then prompts.
+			createErr := s.manager.refuseCredentialedHookCreate(owner)
+			if createErr != nil && hookPushLicenceForRoot(proj.path) {
+				return createErr
+			}
+			req.creatorPushEligible = createErr == nil
 		}
 		// The project is the owner's, never the caller's: the sandbox's own
 		// working directory is not a path on this host.

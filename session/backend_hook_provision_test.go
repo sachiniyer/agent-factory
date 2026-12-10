@@ -239,7 +239,7 @@ func TestProvisionedSessionKeepsTheHookBackendIdentity(t *testing.T) {
 	p.hooks.DeleteCmd = "/bin/echo"
 	p.hooks.ProvisionCmd = "/bin/echo"
 
-	backend := p.provisionedBackend(&sandboxProvisioner{spec: ProvisionSpec{Title: "identity"}})
+	backend := p.provisionedBackend(nil)
 	assert.Equal(t, "remote", backend.Type(),
 		"a provision_cmd session must persist as a hook session, or restore looks for sandbox_ssh")
 
