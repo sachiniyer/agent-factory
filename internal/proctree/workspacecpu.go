@@ -48,6 +48,17 @@ type TreeCPUMember struct {
 // children-inclusive — a build's exited compilers charge their CPU to the
 // parent at wait(), which is the signal this sum exists for.
 //
+// remembered carries the session ids verified as workspace sessions across
+// samples. A pane root can DIE while its session lives on — `nohup build &
+// exit` orphans the build to init, where nothing in the snapshot ties it
+// back to the pane — and a sample taken then would count a burning build
+// as quiet. Every member's session id is recorded here (except the tmux
+// server's and the agent-server's own sessions, which must never admit
+// af's machinery), and any process carrying a remembered SID joins the
+// membership whether or not its leader survives. The caller owns the map
+// and its synchronization, resets it when the pinned server identity
+// changes, and may pass nil for a stateless sample.
+//
 // The tmux server is pinned by (pid, startID): absent from the snapshot or
 // a mismatched start stamp makes the pane set unidentifiable — the panes
 // could be quiet or orphaned-and-busy, so the honest answer is an error,
@@ -58,7 +69,7 @@ type TreeCPUMember struct {
 // read(pid) is the per-process clock: production passes
 // CPUTimeIncludingChildren; tests pass a fabricated table, which is what
 // pins the membership without a live process tree.
-func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64, agentPID int, read func(pid int) (time.Duration, error)) (total time.Duration, members []TreeCPUMember, err error) {
+func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64, agentPID int, remembered map[int]struct{}, read func(pid int) (time.Duration, error)) (total time.Duration, members []TreeCPUMember, err error) {
 	server, live := snap[serverPID]
 	if !live || server.StartID != serverStartID {
 		return 0, nil, fmt.Errorf("the workspace tmux server (pid %d) is gone or recycled — its pane tree cannot be identified", serverPID)
@@ -66,6 +77,14 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 	seen := map[int]bool{agentPID: true}
 	var memberProcs []Process
 	for _, p := range snap {
+		// Retained membership: a session verified as workspace work on an
+		// earlier sample still counts after its leader dies — the orphan
+		// carries the pane's SID and nothing else in the snapshot names it.
+		if _, ok := remembered[p.SID]; ok && p.SID > 0 && !seen[p.PID] {
+			seen[p.PID] = true
+			memberProcs = append(memberProcs, p)
+			continue
+		}
 		// Pane roots: direct children of the tmux server that lead their own
 		// session — the forkpty shape.
 		if p.PPID == serverPID && p.SID > 0 && p.SID == p.PID && !seen[p.PID] {
@@ -94,6 +113,14 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 			if !seen[m.PID] {
 				seen[m.PID] = true
 				memberProcs = append(memberProcs, m)
+			}
+		}
+	}
+	if remembered != nil {
+		agentSID := snap[agentPID].SID
+		for _, p := range memberProcs {
+			if p.SID > 0 && p.SID != server.SID && p.SID != agentSID {
+				remembered[p.SID] = struct{}{}
 			}
 		}
 	}

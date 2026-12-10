@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
@@ -482,9 +483,20 @@ func (i *Instance) SuspendForIdlePause(hooks *config.RemoteHooks, window time.Du
 
 	// Step 3: pause_cmd, same --name <slug> argument shape delete_cmd gets.
 	agent, selectors, passthrough, slug := i.hookRunFacts()
-	out, _, err := runHookScriptWithResolvedEnvironment(hookPauseTimeout, hooks.PauseCmd,
+	out, pauseCmd, err := runHookScriptWithResolvedEnvironment(hookPauseTimeout, hooks.PauseCmd,
 		agent, selectors, passthrough, "--name", slug)
 	if err != nil {
+		// A failed pause_cmd is killed only at the SCRIPT — its provider CLI
+		// child survives in the group the script led (Setpgid in the runner),
+		// and left running it can still suspend the host AFTER this recovery
+		// clears the marker — the unmarked-suspended-host hole all over
+		// again. The pgid is fresh: the script just returned, so signalling
+		// the group it led is the same safe signal quiesceLaunchGroup makes
+		// for launch_cmd — an empty group answers ESRCH, which is the common
+		// case and not a failure.
+		if pauseCmd != nil && pauseCmd.Process != nil {
+			_ = syscall.Kill(-pauseCmd.Process.Pid, syscall.SIGKILL)
+		}
 		// The provider may have suspended anyway — a script that fails AFTER
 		// its suspend call leaves a host this row can never reach. Run
 		// resume_cmd first to wake a possibly-suspended host (it is the
@@ -584,6 +596,14 @@ func (i *Instance) resumeRemote(persist func(*Instance) error) error {
 	}
 	if err := i.rebindHookTransport(); err != nil {
 		return fmt.Errorf("session %q: resume_cmd succeeded but the session is still unreachable: %w — it stays paused; the next operation retries", i.Title, err)
+	}
+	// The host is provably alive again, so any earlier delete_cmd answer no
+	// longer describes it: unlatch the reap so a teardown that runs now —
+	// the kill-during-resume compensation below, or an ordinary later kill —
+	// actually reaches the provider instead of replaying the pre-revive
+	// answer.
+	if hp := i.hookProvisioner(); hp != nil {
+		hp.unlatchReap()
 	}
 	i.mu.Lock()
 	if i.userKilled {

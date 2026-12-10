@@ -56,7 +56,7 @@ func TestWorkspaceTreeCPU_QuietPanePlusAfMachineryReadsIdle(t *testing.T) {
 		999: time.Hour,
 	}
 	var read []int
-	total, members, err := WorkspaceTreeCPU(snap, 100, 7, 10, func(pid int) (time.Duration, error) {
+	total, members, err := WorkspaceTreeCPU(snap, 100, 7, 10, nil, func(pid int) (time.Duration, error) {
 		read = append(read, pid)
 		v, ok := clocks[pid]
 		if !ok {
@@ -99,11 +99,79 @@ func TestWorkspaceTreeCPU_UnidentifiedServerIsUnknown(t *testing.T) {
 		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
 	}
 	read := func(int) (time.Duration, error) { return time.Second, nil }
-	if _, _, err := WorkspaceTreeCPU(snap, 100, 8, 10, read); err == nil {
+	if _, _, err := WorkspaceTreeCPU(snap, 100, 8, 10, nil, read); err == nil {
 		t.Fatal("a recycled server pid was accepted — a foreign tree could be measured as this workspace")
 	}
-	if _, _, err := WorkspaceTreeCPU(snap, 300, 1, 10, read); err == nil {
+	if _, _, err := WorkspaceTreeCPU(snap, 300, 1, 10, nil, read); err == nil {
 		t.Fatal("a missing server was accepted — orphaned panes would read as nothing running")
+	}
+}
+
+// A pane root that DIES mid-window — `nohup build & exit` — orphans its build
+// to init with the pane's SID still on it. Nothing in a fresh snapshot names
+// that session, so retention across samples is what keeps the build counted:
+// the first call sees the pane alive and remembers its SID, the second sees
+// only the orphan and still sums it.
+func TestWorkspaceTreeCPU_OrphanedPaneSessionStaysCounted(t *testing.T) {
+	read := func(pid int) (time.Duration, error) {
+		if pid == 210 {
+			return 42 * time.Second, nil
+		}
+		return 0, nil
+	}
+	remembered := map[int]struct{}{}
+	alive := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		110: {PID: 110, PPID: 100, SID: 110, Comm: "sh"},
+		210: {PID: 210, PPID: 110, SID: 110, Comm: "build"},
+	}
+	if _, _, err := WorkspaceTreeCPU(alive, 100, 7, 10, remembered, read); err != nil {
+		t.Fatalf("live pane sample: %v", err)
+	}
+	if _, ok := remembered[110]; !ok {
+		t.Fatal("the pane session was not retained")
+	}
+	// The pane root exited: the build is init-adopted, and nothing but the
+	// retained SID ties it back to the workspace.
+	orphaned := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		210: {PID: 210, PPID: 1, SID: 110, Comm: "build"},
+		999: {PID: 999, PPID: 1, SID: 999, Comm: "unrelated"},
+	}
+	total, members, err := WorkspaceTreeCPU(orphaned, 100, 7, 10, remembered, read)
+	if err != nil {
+		t.Fatalf("orphaned sample: %v", err)
+	}
+	if total != 42*time.Second || len(members) != 1 {
+		t.Fatalf("total = %v members = %d — the dead pane's build dropped out of the sum", total, len(members))
+	}
+	// And a session NEVER verified — the stranger's own session — stays out.
+	if _, ok := remembered[999]; ok {
+		t.Fatal("an unverified session entered the retained set")
+	}
+	// A stateless caller (nil remembered) reads the same orphaned snapshot as
+	// empty — retention is the ledger's, not the snapshot's.
+	total, members, err = WorkspaceTreeCPU(orphaned, 100, 7, 10, nil, read)
+	if err != nil {
+		t.Fatalf("stateless sample: %v", err)
+	}
+	if total != 0 || len(members) != 0 {
+		t.Fatalf("stateless total = %v — proving the retention, not the snapshot, carried the orphan", total)
+	}
+	// The agent-server's own session must never enter the retained set: its
+	// children (code-server) are members but share the server's SID, and
+	// retaining it would admit every future probe exec.
+	remembered = map[int]struct{}{}
+	withServer := map[int]Process{
+		10:  {PID: 10, PPID: 1, SID: 10, Comm: "af"},
+		50:  {PID: 50, PPID: 10, SID: 10, Comm: "code-server"},
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+	}
+	if _, _, err := WorkspaceTreeCPU(withServer, 100, 7, 10, remembered, read); err != nil {
+		t.Fatalf("server-session sample: %v", err)
+	}
+	if _, ok := remembered[10]; ok {
+		t.Fatal("the agent-server's session entered the retained set — probe execs would count as work")
 	}
 }
 
@@ -121,7 +189,7 @@ func TestWorkspaceTreeCPU_UnreadableMemberIsUnknown(t *testing.T) {
 		}
 		return time.Second, nil
 	}
-	if _, _, err := WorkspaceTreeCPU(snap, 100, 7, 10, read); !errors.Is(err, boom) {
+	if _, _, err := WorkspaceTreeCPU(snap, 100, 7, 10, nil, read); !errors.Is(err, boom) {
 		t.Fatalf("err = %v, want the member's read failure", err)
 	}
 }

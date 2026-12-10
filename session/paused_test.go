@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -297,6 +298,37 @@ func TestSuspendForIdlePauseFailureReconnects(t *testing.T) {
 	require.Len(t, persisted, 2, "the durable intent lands before pause_cmd and is cleared only after the host is reachable")
 	assert.NotNil(t, persisted[0].Paused, "intent persisted before the destructive step")
 	assert.Nil(t, persisted[1].Paused, "marker-clear persisted after the transport was rebuilt")
+}
+
+// A pause_cmd the timeout kills is dead only at the SCRIPT — a provider CLI
+// it spawned survives in the group the runner made it lead, and left running
+// it can still suspend the host after the recovery clears the marker. The
+// failed-pause path kills that group before the compensating resume, the
+// same freshness quiesceLaunchGroup relies on for launch_cmd.
+func TestSuspendForIdlePauseQuiescesPauseDescendants(t *testing.T) {
+	old := hookPauseTimeout
+	hookPauseTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { hookPauseTimeout = old })
+
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	fx := newPauseFixture(t,
+		fmt.Sprintf("sleep 60 & echo $! > %q\nsleep 60", pidFile),
+		"exit 0")
+	_, httpSrv := pauseWireServer(t)
+	inst := fx.launchStyleInstance(t, httpSrv)
+
+	paused, err := inst.SuspendForIdlePause(&config.RemoteHooks{PauseCmd: fx.pause, ResumeCmd: fx.resume}, 15*time.Minute, nil)
+	require.Error(t, err, "the wedged pause_cmd timed out")
+	assert.False(t, paused)
+
+	raw, rerr := os.ReadFile(pidFile)
+	require.NoError(t, rerr, "the script spawned its detached child before the timeout")
+	childPID, cerr := strconv.Atoi(strings.TrimSpace(string(raw)))
+	require.NoError(t, cerr)
+	require.Eventually(t, func() bool {
+		return errors.Is(syscall.Kill(childPID, 0), syscall.ESRCH)
+	}, 3*time.Second, 50*time.Millisecond,
+		"the detached pause descendant survived — it could suspend the host after the marker cleared")
 }
 
 func TestSuspendForIdlePauseRefusesARecentContact(t *testing.T) {

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"sort"
+	"sync"
 	"syscall"
 	"time"
 
@@ -83,6 +84,16 @@ type headlessServer struct {
 	// archive collapses concurrent /v1/agent/archive requests onto one in-flight
 	// archive (#2997 finding 2). See singleFlightArchive.
 	archive singleFlightArchive
+	// cpuLedger retains the SIDs verified as workspace sessions across /v1/agent/cpu
+	// samples, so a build orphaned to init by its pane's exit keeps counting —
+	// without it a dead pane root's session silently drops out of the sum.
+	// cpuLedgerPID/cpuLedgerStart pin it to the server it was accumulated under:
+	// a recycled tmux server invalidates the old SIDs, so the set resets on a
+	// mismatch. cpuLedgerMu serializes the probe across concurrent calls.
+	cpuLedgerMu    sync.Mutex
+	cpuLedger      map[int]struct{}
+	cpuLedgerPID   int
+	cpuLedgerStart uint64
 	// editor is the workspace's code-server supervisor (W5.4), created on first use.
 	editor agentEditor
 }
@@ -838,10 +849,17 @@ func (hs *headlessServer) TreeCPU(_ struct{}, resp *agentCPUResponse) error {
 	if !ok {
 		return fmt.Errorf("cpu probe: no tmux server identity was recorded for the workspace")
 	}
-	total, members, err := proctree.WorkspaceTreeCPU(snap, serverPID, serverStartID, os.Getpid(),
+	hs.cpuLedgerMu.Lock()
+	if hs.cpuLedger == nil || hs.cpuLedgerPID != serverPID || hs.cpuLedgerStart != serverStartID {
+		hs.cpuLedger = map[int]struct{}{}
+		hs.cpuLedgerPID = serverPID
+		hs.cpuLedgerStart = serverStartID
+	}
+	total, members, err := proctree.WorkspaceTreeCPU(snap, serverPID, serverStartID, os.Getpid(), hs.cpuLedger,
 		func(pid int) (time.Duration, error) {
 			return proctree.CPUTimeIncludingChildren(proctree.Process{PID: pid})
 		})
+	hs.cpuLedgerMu.Unlock()
 	if err != nil {
 		return fmt.Errorf("cpu probe: %w", err)
 	}

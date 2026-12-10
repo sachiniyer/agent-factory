@@ -73,7 +73,14 @@ func (s *controlServer) PreviewSession(req PreviewSessionRequest, resp *PreviewS
 	// the ops that wakes the session rather than one that may ride a suspended
 	// one — and it must run before the Started check and the agent-tab
 	// lookup: a reloaded paused row is inert with an empty roster, and the
-	// rebind is what marks it started and materializes its tabs.
+	// rebind is what marks it started and materializes its tabs. The wake is
+	// a mutation riding a read-admitted route, so during upgrade probation it
+	// takes mutation admission's answer instead.
+	if instance.PauseTransitioning() && m.lifecycle != nil {
+		if aerr := m.lifecycle.mutationAdmissionError(); aerr != nil {
+			return aerr
+		}
+	}
 	if err := m.ensureRemoteAwake(repoID, instance); err != nil {
 		return err
 	}

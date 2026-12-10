@@ -84,6 +84,19 @@ func (m *Manager) resolveAgentServerForTarget(target streamTarget, attach bool) 
 	// (#5571 W11): attach, stream-info, preview and workspace-facts all funnel
 	// through here, and each is an op that wakes the session rather than one
 	// that may ride a suspended one.
+	//
+	// The wake itself is a MUTATION — provider scripts, a transport rebuild,
+	// a row checkpoint — riding paths that read-admission otherwise lets in:
+	// Preview/WorkspaceFacts/attach pass requireManagerReady during upgrade
+	// probation, so gate the wake on mutation admission. An already-awake
+	// row's read stays a read; a probationary candidate answers the probation
+	// refusal rather than mutating sandbox and durable state its supervisor
+	// has not yet approved.
+	if instance.PauseTransitioning() && m.lifecycle != nil {
+		if aerr := m.lifecycle.mutationAdmissionError(); aerr != nil {
+			return nil, nil, aerr
+		}
+	}
 	if attach && instance.PauseTransitioning() {
 		// The attach paths (WS stream upgrade, stream-info) run inside the
 		// client's ~10s handshake budget (remoteWSHandshakeTimeout) while a

@@ -463,3 +463,26 @@ drained:
 		t.Fatal("no resuming edge on the second pause/resume cycle")
 	}
 }
+
+// A paused row's wake is a mutation — provider scripts, a transport rebuild,
+// a row checkpoint — so a read-admitted resolve during upgrade probation must
+// not run it: the candidate would mutate a sandbox and durable state its
+// supervisor never approved.
+func TestResolveStreamTargetGatesTheWakeOnMutationAdmission(t *testing.T) {
+	fx := newIdlePauseFixture(t, "60ms", "exit 0", "exit 0")
+	srv := newCPUScriptServer(t, nil)
+	inst := fx.hookInstance(t, srv, "parked")
+	inst.SetStatusForTest(session.Ready)
+	inst.ReconcilePaused(&session.PausedData{Since: time.Now(), Reason: "idle for 15m"})
+	key := daemonInstanceKey(fx.repoID, inst.Title)
+	lifecycle, err := newDaemonLifecycle("txn-test", "", "")
+	require.NoError(t, err)
+	lifecycle.markRestoreComplete()
+	m := &Manager{cfg: &config.Config{}, instances: map[string]*session.Instance{key: inst}, lifecycle: lifecycle}
+
+	_, _, err = m.agentServerForStreamTarget(authoritativeStreamTarget("parked", fx.repoID))
+	require.True(t, IsDaemonUpgradeProbationErr(err),
+		"a probationary daemon refuses the mutating wake")
+	assert.Equal(t, int32(0), srv.alive.Load(), "nothing reached the suspended host")
+	assert.True(t, inst.IsPaused(), "the row stays paused")
+}

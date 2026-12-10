@@ -650,6 +650,21 @@ func (p *hookProvisioner) reap() error {
 	return reapErr
 }
 
+// unlatchReap drops the memoized delete_cmd answer: the latch records "the
+// host was deleted as of that call", and a resume_cmd that just brought the
+// sandbox back invalidates it — a teardown that runs now must reach the
+// provider again, not read the pre-revive answer. resumeRemote calls this
+// once the rebound transport proves the host is up, which is exactly the
+// moment the kill-during-resume compensation path can face a resurrected
+// runtime the first delete_cmd already reported gone (#5571 W11). reapMu
+// serializes the drop against a reap in flight.
+func (p *hookProvisioner) unlatchReap() {
+	p.reapMu.Lock()
+	p.reaped = false
+	p.reapErr = nil
+	p.reapMu.Unlock()
+}
+
 // quiesceLaunchGroup SIGKILLs launch_cmd's process group and waits for it to
 // drain, so delete_cmd runs against a world in which nothing can still be
 // provisioning.
