@@ -84,6 +84,31 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 	if err := applyDefaultAccount(cfg, &req); err != nil {
 		return session.InstanceData{}, err
 	}
+	// The dispatch record (#8235 PR 3): the session's parent in the tree and
+	// the address its completion mail reports to. Resolved BEFORE
+	// reserveCreateForSession — a --parent/--report-to/claim refusal must
+	// not leave behind the archived-name-reuse rename the reservation can
+	// apply while freeing a colliding title. The repo is resolved exactly
+	// the way the reservation resolves it — the second RepoFromPath call is
+	// the price of refusing ahead of that mutation — and the committed
+	// (collision-suffixed) title is not needed here: the resolver's only
+	// title-sensitive check names --parent against the REQUESTED title,
+	// which is exact for an explicit-title create (its committed title is
+	// the request's or the create refuses) and right under title_base too,
+	// where a same-named parent is the session the suffix steps around.
+	newID := session.NewInstanceID()
+	if req.RepoPath == "" {
+		return session.InstanceData{}, fmt.Errorf("repo path is required")
+	}
+	dispatchRepo, err := repoFromPathForCreate(req.RepoPath)
+	if err != nil {
+		return session.InstanceData{}, err
+	}
+	dispatch, err := m.resolveCreateDispatch(req, dispatchRepo, req.Title, newID)
+	if err != nil {
+		return session.InstanceData{}, err
+	}
+
 	reservationBoundaryDelegated = true
 	repo, title, release, renamedArchived, err := m.reserveCreateForSession(req)
 	if err != nil {
@@ -110,18 +135,6 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 	// never runs under the manager lock.
 	if renamedArchived != nil {
 		m.publishEvent(agentproto.EventSessionUpdated, *renamedArchived)
-	}
-
-	// The dispatch record (#8235 PR 3): the session's parent in the tree and
-	// the address its completion mail reports to. Resolved here — after the
-	// reservation committed the repo and title, before the pending row is
-	// published — so the stamp is part of the same create projection rather
-	// than a follow-up a crash could leave half-written. The id is minted
-	// first so the resolver's cycle check can name it.
-	newID := session.NewInstanceID()
-	dispatch, err := m.resolveCreateDispatch(req, repo, title, newID)
-	if err != nil {
-		return session.InstanceData{}, err
 	}
 
 	// Publish the daemon's real in-flight state before anything that can be slow:

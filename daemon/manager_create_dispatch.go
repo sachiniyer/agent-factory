@@ -65,9 +65,11 @@ type createDispatch struct {
 }
 
 // resolveCreateDispatch computes the dispatch record for one admitted create.
-// It runs after reserveCreate — repo and the committed title exist — and
-// before the pending row is published, so the stamp is part of the same
-// projection a crash cannot leave half-written.
+// It runs BEFORE reserveCreateForSession — a --parent/--report-to/claim
+// refusal must not leave behind the archived-name-reuse rename the
+// reservation can apply while freeing a colliding title — and its stamp is
+// published on the pending row, part of the same create projection a crash
+// cannot leave half-written.
 //
 // Parent precedence: an explicit --parent (a title, or "none" to force
 // top-level) beats the stamped creator; a task spawn's parent is the task's
@@ -234,28 +236,37 @@ func (m *Manager) resolveCreateParent(req CreateSessionRequest, repo *config.Rep
 // lives there (the actionable half of api.md's contract), and the plain miss
 // lists this project's sessions like an unknown mail recipient does.
 func (m *Manager) createParentMiss(req CreateSessionRequest, repo *config.RepoContext) error {
-	m.mu.Lock()
 	foreignPath := ""
-	for key, inst := range m.instances {
-		if inst == nil || inst.Title != req.Parent {
-			continue
+	// A sandbox credential gets the uniform out-of-scope refusal the rest of
+	// the sandbox boundary gives (authorizeSandboxSession): distinguishing
+	// "the title lives in another project" from "it lives nowhere" — 409
+	// versus 404 — would let it probe session titles outside its project,
+	// since ScrubbedSandboxResponses sanitizes the message but keeps the
+	// status. For its creates the miss is all a foreign title can be.
+	if req.createdBySandbox == "" {
+		m.mu.Lock()
+		for key, inst := range m.instances {
+			if inst == nil || inst.Title != req.Parent {
+				continue
+			}
+			rid, _ := splitDaemonInstanceKey(key)
+			if rid != repo.ID {
+				foreignPath = inst.Path
+				break
+			}
 		}
-		rid, _ := splitDaemonInstanceKey(key)
-		if rid != repo.ID {
-			foreignPath = inst.Path
-			break
-		}
-	}
-	m.mu.Unlock()
-	if foreignPath == "" {
-		// The materialized map covers live and restored rows; the disk scan
-		// covers what refresh skipped (a record it could not restore). Skipped
-		// or failed reads only ever hide a match, never invent one.
-		if found, _, err := collectTitleRepoPaths(req.Parent); err == nil {
-			for rid, path := range found {
-				if rid != repo.ID {
-					foreignPath = path
-					break
+		m.mu.Unlock()
+		if foreignPath == "" {
+			// The materialized map covers live and restored rows; the disk
+			// scan covers what refresh skipped (a record it could not
+			// restore). Skipped or failed reads only ever hide a match,
+			// never invent one.
+			if found, _, err := collectTitleRepoPaths(req.Parent); err == nil {
+				for rid, path := range found {
+					if rid != repo.ID {
+						foreignPath = path
+						break
+					}
 				}
 			}
 		}

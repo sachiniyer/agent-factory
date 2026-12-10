@@ -155,6 +155,23 @@ func TestResolveCreateDispatchUnknownParentRefused(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, mailErrorStatus(t, err))
 }
 
+// A sandbox credential cannot probe titles outside its project: the same
+// --parent that earns an operator the cross-project 409 earns it the plain
+// 404 miss — the status cannot distinguish "in another project" from
+// "nowhere", matching authorizeSandboxSession's uniform out-of-scope
+// refusal (Codex review on #8253).
+func TestResolveCreateDispatchSandboxParentForeignIsUniformMiss(t *testing.T) {
+	m, repo := dispatchFixture(t)
+	seedDispatchSession(m, "repoB", "maker-id", "maker")
+	req := CreateSessionRequest{Parent: "maker"}
+	req.createdBySandbox = "owner-id"
+	_, err := m.resolveCreateDispatch(req, repo, "child", "new-id-1")
+	require.Error(t, err)
+	assert.ErrorContains(t, err, CreateParentMissLead)
+	assert.NotContains(t, err.Error(), "another project")
+	assert.Equal(t, http.StatusNotFound, mailErrorStatus(t, err))
+}
+
 // A task-spawned session's parent is the session that ADDED the task —
 // recorded as added_by when the task was written — resolved inside the
 // spawn's own project.
