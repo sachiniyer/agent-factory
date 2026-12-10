@@ -206,6 +206,14 @@ func (i *Instance) placementSyncTarget() accountSyncTarget {
 // at the moment of the send. The recorded AccountSyncTarget still carries the
 // provision_cmd record's machine — for refusal text and the same did-record-
 // the-transport invariant the listed arm checks.
+//
+// A second, durable conjunct rides the spec: the creator verdict stamped at
+// the session's create (#8272 credential review, P2-1). A hook lane a sandbox
+// session dispatched is licensed only when its creator could itself have held
+// an account THEN — the licence re-read answers what the project allows NOW,
+// and cannot speak for who asked, so the stamp is honoured on every send,
+// sync, write-back and swap the live licence would otherwise permit. An
+// operator-created row carries no verdict to honour.
 func hookAccountSendLicence(spec ProvisionSpec, refusal, untouched string) error {
 	dialled := spec.AccountSyncTarget
 	if dialled.isZero() {
@@ -220,6 +228,10 @@ func hookAccountSendLicence(spec ProvisionSpec, refusal, untouched string) error
 	if resolved == nil || !resolved.HookCredentials.Agent {
 		return fmt.Errorf("%s: this project no longer opts provision_cmd hook sandboxes into the session's account (hook_credentials.agent is off). %s. Re-enable it (`af config set hook_credentials.agent true`, or --project %s for this project only) and try again",
 			refusal, untouched, shellQuote(spec.RepoRoot))
+	}
+	if !spec.OperatorCreated && !spec.CreatorAccountEligible {
+		return fmt.Errorf("%s: this session was dispatched by another session that could not itself hold an account — a verdict its create recorded, and one that does not change with the licence. %s. Dispatch the lane from the operator's own session or an eligible one",
+			refusal, untouched)
 	}
 	return nil
 }

@@ -68,6 +68,10 @@ func (i *Instance) reprovisionRemoteOpts(adopt *AdoptSpec, replacePreserved bool
 		SessionEnvPassthrough: passthrough,
 		Adopt:                 adopt,
 		OperatorCreated:       i.OperatorCreated(),
+		// The creator verdict is durable provenance like OperatorCreated: a
+		// stamped-ineligible hook lane's re-provision refuses the account send
+		// exactly as its provision did (#8272 credential review, P2-1).
+		CreatorAccountEligible: i.CreatorAccountEligible(),
 	}
 	if adopt != nil {
 		// Nothing is cloned or fetched when adopting.

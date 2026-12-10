@@ -56,8 +56,11 @@ var hookAgentLicenceForRoot = func(root string) bool {
 //     the live entry still names the machine its transport is recorded
 //     dialling: an entry repointed since the caller provisioned still resolves
 //     while the workspace sits on the old, now-unlicensed machine;
-//   - a hook session holds it when its own project's licence still stands —
-//     a credentialed hook lane may dispatch further credentialed lanes;
+//   - a hook session holds it when its own project's licence still stands AND
+//     its row does not record an ineligible creator — the stamp
+//     hookAccountSendLicence honours on every send means a lane an ineligible
+//     session dispatched can never hold an account itself, so it cannot lend
+//     one to a child either (#8272 credential review, P2-1);
 //   - a sandbox.ssh session and anything else: never carried, never holdable.
 //
 // A non-nil error — the licence could not be determined, #7078 — is read as
@@ -78,10 +81,46 @@ func (m *Manager) accountHoldable(inst *session.Instance) bool {
 		// machine af no longer licenses at all.
 		return accountPlacementSendLicence(inst) == nil
 	}
+	if backendType == "remote" && !inst.OperatorCreated() && !inst.CreatorAccountEligible() {
+		return false
+	}
 	return true
 }
 
 const refuseAgentCredentialedHookCreateText = "this project lends its provision_cmd hook sandboxes the session's credential account (hook_credentials.agent), and a session that could not itself carry an account — one without an account-scoped placement, or on a machine af won't license for it — cannot create one; dispatch the lane from the operator's own session or an eligible one"
+
+// refuseAgentHookCreateNoRecordedHostText is the refusal's cause for an ssh
+// caller whose row names no listed host: the session reached its machine
+// through default_host or the repo's own [ssh] settings, so no listed name is
+// recorded for the licence check to re-resolve — the placement may be
+// perfectly good, but af cannot SHOW it is licensed (#8272 credential review,
+// P3-1). The remedy is a caller whose host pick IS a recorded name.
+const refuseAgentHookCreateNoRecordedHostText = "this project lends its provision_cmd hook sandboxes the session's credential account (hook_credentials.agent), and only a session whose own placement af can check against the licence may create one — this session recorded no listed host, because it reached its machine through default_host or the repo's ssh settings, so af cannot show the machine it sits on is licensed; dispatch the lane from a session created with --host <name> (or an account), or from the operator's own session"
+
+// gateAgentCredentialedHookCreate is the creator rule applied inside
+// createSession, AFTER applyDefaultAccount resolved the account this create
+// would carry. A create a sandbox credential dispatched on the hook backend
+// lands the account it just resolved when the project lends provision_cmd
+// hook sandboxes the account (hook_credentials.agent). The verdict is
+// stamped on the request — and through it the row and every spec built from
+// it — at EVERY such create, whatever the licence reads then (#8272
+// credential review, P2-1): the licence resolves live per send, so a lane
+// dispatched while it was off — or while its read errored — must not gain
+// the account when it turns on. While the licence IS on the same verdict
+// refuses the create outright: a creator that could not itself hold the
+// account must not launder it through a session it creates and then prompts.
+func (m *Manager) gateAgentCredentialedHookCreate(req *CreateSessionRequest) error {
+	if req.createdBySandbox == "" || strings.TrimSpace(req.Backend) != "hook" ||
+		strings.TrimSpace(req.Account) == "" {
+		return nil
+	}
+	createErr := m.refuseAgentCredentialedHookCreate(req.createdBySandbox)
+	if createErr != nil && hookAgentLicenceForRoot(req.RepoPath) {
+		return createErr
+	}
+	req.creatorAccountEligible = createErr == nil
+	return nil
+}
 
 // refuseAgentCredentialedHookCreate is refuseCredentialedHookCreate's account
 // counterpart, applied to the create itself: the create ran past
@@ -99,6 +138,13 @@ func (m *Manager) refuseAgentCredentialedHookCreate(owner string) error {
 	m.mu.Unlock()
 	if caller != nil && !offBoxBackendType(instanceBackendType(caller)) {
 		return nil
+	}
+	// An ssh caller whose pick was never a listed name records no host for the
+	// licence to re-resolve — the accountHoldable check below can only answer
+	// "unproven", so name the actual cause and its remedy rather than report
+	// it as ineligible (#8272 credential review, P3-1).
+	if caller != nil && instanceBackendType(caller) == "ssh" && strings.TrimSpace(caller.Host) == "" {
+		return sandboxRefusal(refuseAgentHookCreateNoRecordedHostText)
 	}
 	if m.accountHoldable(caller) {
 		return nil

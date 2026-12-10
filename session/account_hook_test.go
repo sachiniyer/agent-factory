@@ -110,7 +110,7 @@ func TestAccountCarriedHostAnswersForTheHookKind(t *testing.T) {
 func TestAccountSyncAppliesReadsTheHookLicence(t *testing.T) {
 	acct := writeAccount(t, "claude", testSecretA)
 	w := &sandboxWorkspace{shell: localShell{}, SessionDir: t.TempDir(),
-		spec: ProvisionSpec{Account: acct, AccountSyncHook: true,
+		spec: ProvisionSpec{Account: acct, AccountSyncHook: true, OperatorCreated: true,
 			AccountSyncTarget: accountSyncTarget{Host: "made.example", Port: 22, User: "dev"}}}
 	ok, err := w.accountSyncApplies()
 	require.NoError(t, err)
@@ -134,7 +134,7 @@ func TestHookSendLicenceIsReReadAtEverySend(t *testing.T) {
 	optInHookAgent(t, true)
 	sh := &recordingShell{}
 	w := &sandboxWorkspace{shell: sh, SessionDir: t.TempDir(), spec: ProvisionSpec{
-		RepoRoot: repo, Account: acct, AccountSyncHook: true,
+		RepoRoot: repo, Account: acct, AccountSyncHook: true, OperatorCreated: true,
 		AccountSyncTarget: accountSyncTarget{Host: "made.example", Port: 22, User: "dev"}}}
 
 	require.NoError(t, w.syncAccountIn(time.Second))
@@ -164,7 +164,7 @@ func TestHookSendLicenceRequiresARecordedTarget(t *testing.T) {
 	optInHookAgent(t, true)
 	sh := &recordingShell{}
 	w := &sandboxWorkspace{shell: sh, SessionDir: t.TempDir(), spec: ProvisionSpec{
-		RepoRoot: repo, Account: acct, AccountSyncHook: true}}
+		RepoRoot: repo, Account: acct, AccountSyncHook: true, OperatorCreated: true}}
 	err := w.syncAccountIn(time.Second)
 	require.Error(t, err)
 	assert.Empty(t, sh.scripts, "nothing is sent before the refusal")
@@ -244,7 +244,7 @@ func TestHookTeardownPullsTheLastRotationBeforeRemoving(t *testing.T) {
 	optInHookAgent(t, true)
 	sh := &recordingShell{}
 	w := &sandboxWorkspace{shell: sh, SessionDir: t.TempDir(), spec: ProvisionSpec{
-		RepoRoot: repo, Account: acct, AccountSyncHook: true,
+		RepoRoot: repo, Account: acct, AccountSyncHook: true, OperatorCreated: true,
 		AccountSyncTarget: accountSyncTarget{Host: "made.example", Port: 22, User: "dev"}}}
 
 	require.NoError(t, w.teardownAccount(time.Second))
@@ -271,6 +271,7 @@ func TestRestoredHookSessionRebuildsItsAccountWorkspace(t *testing.T) {
 		SessionDir: "/remote/sessions/restored", RepoRoot: repo,
 		TokenRef: "tok-ref", RemoteAddr: "127.0.0.1:41000",
 		RemotePID: "4242", AgentServerVersion: "1.2.3",
+		OperatorCreated: true, CreatorAccountEligible: true,
 	}}
 	backend, teardown, err := restoreRuntimeCleanupWithAccount("restored", "remote", data,
 		restoredAccount{Name: "work", Agent: "claude", Program: "claude"})
@@ -285,6 +286,9 @@ func TestRestoredHookSessionRebuildsItsAccountWorkspace(t *testing.T) {
 	assert.Empty(t, spec.AccountSyncHost)
 	assert.Equal(t, accountSyncTarget{Host: "made.example", Port: 2222, User: "dev"}, spec.AccountSyncTarget)
 	assert.Equal(t, repo, spec.RepoRoot, "every send re-reads the opt-in against the session's own project")
+	assert.True(t, spec.OperatorCreated, "the create-time provenance rides the record back")
+	assert.True(t, spec.CreatorAccountEligible,
+		"and the stamped creator verdict with it — a restart must not un-veto an ineligible lane")
 	assert.True(t, hook.sandbox.account.restored,
 		"no sync-in baseline: a write-back can never replace the registry's copy")
 	assert.Contains(t, hook.sandbox.sshCmd, "StrictHostKeyChecking=yes",
@@ -377,6 +381,7 @@ func hookRestoredFrom(t *testing.T, f *swapFixture) *Instance {
 		DeleteCmd: "/bin/true", Slug: "hooked", HasKnownHostsDir: true,
 		AccountSync: true, Host: "made.example", Port: 2222, User: "dev",
 		SessionDir: f.dir, RepoRoot: f.inst.Path,
+		OperatorCreated: true,
 	}}
 	backend, _, err := restoreRuntimeCleanupWithAccount("swap", "remote", data,
 		restoredAccount{Name: "work", Agent: tmux.ProgramClaude, Program: tmux.ProgramClaude})
@@ -471,7 +476,7 @@ func TestRestoredHookTeardownReapsWorkspaceThenMachine(t *testing.T) {
 	data := &RuntimeCleanupData{Hook: &HookRuntimeCleanupData{
 		DeleteCmd: delScript, Slug: "reaped", HasKnownHostsDir: true,
 		AccountSync: true, Host: "made.example", Port: 2222, User: "dev",
-		SessionDir: sessionDir, RepoRoot: repo,
+		SessionDir: sessionDir, RepoRoot: repo, OperatorCreated: true,
 	}}
 	backend, teardown, err := restoreRuntimeCleanupWithAccount("reaped", "remote", data,
 		restoredAccount{Name: "work", Agent: tmux.ProgramClaude, Program: tmux.ProgramClaude})
@@ -525,6 +530,7 @@ func TestAutomaticAccountSwapAdmitsAnAccountBearingHookSession(t *testing.T) {
 			p.account = &sandboxWorkspace{shell: p, spec: ProvisionSpec{
 				Account:           acct,
 				AccountSyncHook:   true,
+				OperatorCreated:   true,
 				AccountSyncTarget: accountSyncTarget{Host: "made.example", Port: 22, User: "dev"}}}
 		}
 		inst.SetBackend(&HookBackend{provisioner: newHookProvisioner(hookState{}, "hooked"), sandbox: p})
@@ -547,4 +553,117 @@ func TestAutomaticAccountSwapAdmitsAnAccountBearingHookSession(t *testing.T) {
 	accountless := hookWith(false)
 	assert.False(t, accountless.SupportsAutomaticAccountSwap(),
 		"an accountless provision_cmd session has no synced scope — nothing to swap")
+}
+
+// The durable creator verdict (#8272 credential review, P2-1): a hook lane a
+// sandbox session dispatched is licensed for the account only when the
+// verdict its create stamped says the creator could itself have held one. It
+// rides the spec beside OperatorCreated and is honoured on every send AFTER
+// the live licence read — so a lane dispatched while the opt-in was off never
+// gains the account when the operator turns it on, and an operator-created
+// row carries no verdict to honour.
+func TestHookSendLicenceHonoursTheStampedCreatorVerdict(t *testing.T) {
+	listBox1(t)
+	acct := writeAccount(t, "claude", testSecretA)
+	repo := hookRepo(t, map[string]any{"remote_hooks": map[string]any{
+		"provision_cmd": "/bin/true", "delete_cmd": "/bin/true"}})
+	optInHookAgent(t, true)
+	spec := func() ProvisionSpec {
+		return ProvisionSpec{RepoRoot: repo, Account: acct, AccountSyncHook: true,
+			AccountSyncTarget: accountSyncTarget{Host: "made.example", Port: 22, User: "dev"}}
+	}
+
+	operator := spec()
+	operator.OperatorCreated = true
+	require.NoError(t, accountSendLicence(operator),
+		"an operator-created row carries no verdict — the live licence decides")
+
+	eligible := spec()
+	eligible.CreatorAccountEligible = true
+	require.NoError(t, accountSendLicence(eligible),
+		"a creator stamped eligible at the create may send under the live licence")
+
+	// The veto: CreatorAccountEligible=false on a sandbox-dispatched spec is a
+	// determined no, independent of what the licence reads NOW.
+	stampedOut := spec()
+	err := accountSendLicence(stampedOut)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "could not itself hold an account")
+	assert.Contains(t, err.Error(), "Nothing was sent")
+
+	// And the licence still gates FIRST — a revoked opt-in answers its own
+	// refusal for the stamped-out lane too, never the verdict's.
+	optInHookAgent(t, false)
+	err = accountSendLicence(stampedOut)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "hook_credentials.agent")
+}
+
+// The verdict at the provision itself: a create the daemon stamped ineligible
+// (dispatched by a session that could not hold an account) is refused at the
+// send-licence check after provision_cmd has named the machine — the account
+// never reaches the transport. A lane stamped eligible is handed the account
+// exactly as an operator's create is: provision_cmd's record is the target,
+// and only the dial stops it.
+func TestHookProvisionHonoursTheStampedCreatorVerdict(t *testing.T) {
+	listBox1(t)
+	dir := t.TempDir()
+	provPath := filepath.Join(dir, "provision.sh")
+	delPath := filepath.Join(dir, "delete.sh")
+	record := `{"host":"made.example","port":2222,"user":"dev","host_key":"ssh-ed25519 AAAAZmFrZS1rZXktdGhhdC1pcy1ub3QtcmVhbA=="}`
+	provRan := filepath.Join(dir, "provision-ran.log")
+	require.NoError(t, os.WriteFile(provPath,
+		[]byte("#!/bin/sh\ntouch '"+provRan+"'\nprintf '%s' '"+record+"'\n"), 0o755))
+	require.NoError(t, os.WriteFile(delPath, []byte("#!/bin/sh\nexit 0\n"), 0o755))
+	repo := initTempGitRepo(t)
+	runGit(t, repo, "remote", "add", "origin", "https://example.invalid/fixture.git")
+	writeInRepoConfig(t, repo, map[string]any{"remote_hooks": map[string]any{
+		"provision_cmd": provPath, "delete_cmd": delPath}})
+	optInHookAgent(t, true)
+	home, err := config.GetConfigDir()
+	require.NoError(t, err)
+	_, err = agentaccount.Register(home, "claude", "work")
+	require.NoError(t, err)
+	prevBin := sshSelfBinary
+	sshSelfBinary = func() (string, error) { return "/bin/true", nil }
+	t.Cleanup(func() { sshSelfBinary = prevBin })
+	var captured ProvisionSpec
+	prevProv := newHookSandboxProvisioner
+	newHookSandboxProvisioner = func(spec ProvisionSpec, sshCmd, afBin, program string) *sandboxProvisioner {
+		captured = spec
+		return prevProv(spec, sshCmd, afBin, program)
+	}
+	t.Cleanup(func() { newHookSandboxProvisioner = prevProv })
+
+	// The lane dispatched by a session that could not hold an account: the
+	// verdict was stamped at its create — when the licence may have been off —
+	// and it is honoured now that the licence reads on.
+	_, err = NewInstance(InstanceOptions{Title: "stamped-out", Path: repo, Program: tmux.ProgramClaude,
+		Backend: BackendHook, Account: "work", SandboxCredentials: &recorder{},
+		CreatedBySandbox: "caller-1", CreatorAccountEligible: false})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "could not itself hold an account")
+	assert.FileExists(t, provRan, "provision_cmd ran — the machine was named before the verdict refused the account")
+	assert.Empty(t, captured.Account.Dir, "the account never reaches the workspace provisioner")
+
+	// The eligible stamp is handed the same account an operator's create is.
+	_, err = NewInstance(InstanceOptions{Title: "stamped-in", Path: repo, Program: tmux.ProgramClaude,
+		Backend: BackendHook, Account: "work", SandboxCredentials: &recorder{},
+		CreatedBySandbox: "caller-1", CreatorAccountEligible: true})
+	require.Error(t, err, "the create proceeds to the transport — made.example dials nothing")
+	assert.NotEmpty(t, captured.Account.Dir,
+		"the stamped-eligible lane carries its account through to the workspace spec")
+	assert.True(t, captured.AccountSyncHook)
+}
+
+// provision_cmd picks the machine — the operator's ssh-agent must never be
+// forwarded to it (#8272 credential review, P3-2). The pin is deliberate:
+// af's remote scripts never need agent forwarding, while a broad Host block
+// in the operator's ssh_config would otherwise hand a signing oracle to a
+// machine the repository's own script chose.
+func TestHookProvisionSSHCommandNeverForwardsTheOperatorsAgent(t *testing.T) {
+	cmd := hookProvisionSSHCommand("/tmp/known_hosts.test",
+		&hookProvisionRecord{Host: "made.example", Port: 2222, User: "dev"})
+	assert.Contains(t, cmd, "-o ForwardAgent=no",
+		"the operator's ssh-agent is never forwarded to a machine provision_cmd chose")
 }

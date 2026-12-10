@@ -215,6 +215,13 @@ type ProvisionSpec struct {
 	// operator decision (#5571 W7.8, security reviews of #6433). Positive, so a
 	// spec built anywhere without it fails closed.
 	OperatorCreated bool
+	// CreatorAccountEligible is the create-time verdict on a sandbox creator's
+	// account eligibility (#8272 credential review, P2-1): stamped at every
+	// sandbox hook create, whatever the licence read then, and carried beside
+	// OperatorCreated through the workspace spec so hookAccountSendLicence can
+	// refuse an ineligible lane's sends even after the licence turns on — the
+	// hook lane's counterpart of the push credentials' OperatorCreated rule.
+	CreatorAccountEligible bool
 	// AgentConfigFiles is the operator's sandbox_agent_config selection (#5571
 	// W7.7), as "<agent>:<file>" entries, copied from the global config by the ssh
 	// runtime. It is placed only where AccountSyncHost licenses a sync.

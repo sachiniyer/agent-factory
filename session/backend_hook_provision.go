@@ -197,12 +197,21 @@ func hookProvisionSSHCommand(knownHostsPath string, record *hookProvisionRecord)
 		// and the whole transport ceasing to run.
 		//
 		// All-upside, unlike the other config-injected directives this command leaves
-		// unpinned (SendEnv, ForwardAgent): RemoteCommand=none is the documented
+		// unpinned (SendEnv, which stays unpinned deliberately: -o cannot clear it —
+		// list options accumulate, and only -F none would exclude it — and it needs
+		// AcceptEnv on the remote sshd to take effect at all, while accountScrubEnv
+		// re-scopes the account identity vars inside the launch env regardless):
+		// RemoteCommand=none is the documented
 		// default (no command), the transport never wants a config-injected one, and
 		// no hook workflow depends on it — af's commands are one-shot scripts, not
 		// interactive sessions. It arrived in OpenSSH 7.6, beneath the 8.5 floor
 		// KnownHostsCommand=none above already requires, so it costs no version.
 		"-o", "RemoteCommand=none",
+		// ForwardAgent=yes under a broad Host block would hand the operator's
+		// ssh-agent signing oracle to whatever machine the repo's provision_cmd
+		// chose to return — a trust shape listed hosts never carry, since the
+		// operator names those. af's remote scripts never need agent forwarding.
+		"-o", "ForwardAgent=no",
 		"-o", "StrictHostKeyChecking=yes",
 		// The script vouches for the key, so there is nobody to ask. Refuse
 		// rather than hang forever on a prompt no unattended provision can answer.
@@ -393,6 +402,11 @@ func (p *hookProvisioner) provisionHost() (ProvisionResult, error) {
 		hb.cleanup.Host, hb.cleanup.Port, hb.cleanup.User = t.Host, t.Port, t.User
 		hb.cleanup.SessionDir = sp.sessionDir
 		hb.cleanup.RepoRoot = sp.spec.RepoRoot
+		// The creator verdict is durable provenance the rebuilt workspace spec
+		// must keep (#8272 credential review, P2-1): without it a restart would
+		// rearm an ineligible lane's sends the stamp exists to refuse.
+		hb.cleanup.OperatorCreated = sp.spec.OperatorCreated
+		hb.cleanup.CreatorAccountEligible = sp.spec.CreatorAccountEligible
 		// The W1.1 reattach identity, the same set SSHRuntimeCleanupData
 		// persists: without it a restart leaves an in-flight account swap
 		// unsettleable — the row would fence forever behind

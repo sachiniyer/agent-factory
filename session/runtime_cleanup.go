@@ -227,6 +227,14 @@ type HookRuntimeCleanupData struct {
 	User        string `json:"user,omitempty"`
 	SessionDir  string `json:"session_dir,omitempty"`
 	RepoRoot    string `json:"repo_root,omitempty"`
+	// The creator verdict is durable provenance the rebuilt workspace spec
+	// must keep (#8272 credential review, P2-1): a lane a sandbox session
+	// dispatched is licensed to SEND only when its creator passed the
+	// account-eligibility check at its create, and a record without the stamp
+	// restores CreatorAccountEligible=false beside OperatorCreated=false —
+	// the send licence fails closed on it exactly as on an unstamped row.
+	OperatorCreated        bool `json:"operator_created,omitempty"`
+	CreatorAccountEligible bool `json:"creator_account_eligible,omitempty"`
 	// The reattach identity (#5571 W1.1), the same set SSHRuntimeCleanupData
 	// carries — see its fields for the contract. Written only with the
 	// account-sync half above: it is what lets a reloaded row re-dial the
@@ -563,7 +571,9 @@ func restoreRuntimeCleanupWithAccount(title, backendType string, data *RuntimeCl
 			}
 			record := &hookProvisionRecord{Host: data.Hook.Host, Port: data.Hook.Port, User: data.Hook.User}
 			sp = &sandboxProvisioner{
-				spec:               ProvisionSpec{Title: title, RepoRoot: data.Hook.RepoRoot},
+				spec: ProvisionSpec{Title: title, RepoRoot: data.Hook.RepoRoot,
+					OperatorCreated:        data.Hook.OperatorCreated,
+					CreatorAccountEligible: data.Hook.CreatorAccountEligible},
 				sshCmd:             hookProvisionSSHCommand(filepath.Join(dir, HookHostsPinFileName), record),
 				sessionDir:         data.Hook.SessionDir,
 				remotePID:          data.Hook.RemotePID,

@@ -4,12 +4,16 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/agentaccount"
 	"github.com/sachiniyer/agent-factory/session"
 )
 
@@ -75,6 +79,33 @@ func TestAccountHoldableIsTheLiveLicenceForTheCallersPlacement(t *testing.T) {
 	assert.False(t, f.mgr.accountHoldable(nil), "a gone caller holds nothing")
 }
 
+// The remote arm's second conjunct (#8272 credential review, P2-1): a hook
+// caller's row records the create-time verdict on its OWN creator — a lane an
+// ineligible session dispatched can never hold an account itself, so it
+// cannot lend one to a child either. The stamp, not the live licence, decides.
+func TestAccountHoldableHonoursTheCreatorStampForAHookCaller(t *testing.T) {
+	f := newScopeFixture(t)
+	prev := accountCarriedForPlacement
+	t.Cleanup(func() { accountCarriedForPlacement = prev })
+	accountCarriedForPlacement = func(string, string, string) (bool, error) { return true, nil }
+
+	mkHook := func(title string, createdBySandbox string, eligible bool) *session.Instance {
+		t.Helper()
+		inst, err := session.NewInstance(session.InstanceOptions{Title: title, Path: f.me.Path, Program: "claude",
+			CreatedBySandbox: createdBySandbox, CreatorAccountEligible: eligible})
+		require.NoError(t, err)
+		f.backends[title] = "remote"
+		return inst
+	}
+
+	assert.True(t, f.mgr.accountHoldable(mkHook("operator-hook", "", false)),
+		"an operator-created hook session under a live licence holds")
+	assert.True(t, f.mgr.accountHoldable(mkHook("eligible-hook", "creator", true)),
+		"a lane stamped eligible at its create holds")
+	assert.False(t, f.mgr.accountHoldable(mkHook("ineligible-hook", "creator", false)),
+		"a lane stamped ineligible never holds — the stamp is the veto every send honours")
+}
+
 // refuseAgentCredentialedHookCreate: a local caller is the operator's own code
 // (nothing is lent that the box does not already hold); an off-box caller must
 // itself be able to carry an account; a gone caller is refused.
@@ -92,6 +123,7 @@ func TestRefuseAgentCredentialedHookCreateChecksTheCreator(t *testing.T) {
 	// An off-box caller that could carry the account may dispatch the lane —
 	// both an ssh caller on a listed host and a hook caller in an opted-in
 	// project answer through the same predicate.
+	f.me.Host = "box1" // the flag-recorded pick an ssh caller carries
 	accountCarriedForPlacement = func(string, string, string) (bool, error) { return true, nil }
 	accountPlacementSendLicence = func(*session.Instance) error { return nil }
 	assert.NoError(t, f.mgr.refuseAgentCredentialedHookCreate(f.me.ID), "ssh caller, holdable")
@@ -115,6 +147,20 @@ func TestRefuseAgentCredentialedHookCreateChecksTheCreator(t *testing.T) {
 	assert.True(t, sandboxRefusalMessage(err.Error()),
 		"a typed refusal — the response boundary withholds the rest")
 
+	// The distinct refusal for the ssh caller whose pick was never a listed
+	// name (#8272 credential review, P3-1): the licence cannot be checked
+	// against an unrecorded host, so the refusal says THAT and names the
+	// remedy — dispatch from a listed-host session — instead of reporting the
+	// caller as generically ineligible.
+	f.me.Host = ""
+	err = f.mgr.refuseAgentCredentialedHookCreate(f.me.ID)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), refuseAgentHookCreateNoRecordedHostText)
+	assert.Contains(t, err.Error(), "recorded no listed host")
+	assert.Contains(t, err.Error(), "--host")
+	assert.True(t, sandboxRefusalMessage(err.Error()), "a typed refusal either way")
+	f.me.Host = "box1"
+
 	// A caller that is gone holds nothing.
 	err = f.mgr.refuseAgentCredentialedHookCreate("no-such-session")
 	require.Error(t, err)
@@ -127,6 +173,7 @@ func TestRefuseAgentCredentialedHookCreateChecksTheCreator(t *testing.T) {
 // at a later boundary in every case, so the assertion is WHICH refusal it meets.
 func TestCreateSessionAppliesTheHookCreatorGateAfterTheAccountResolves(t *testing.T) {
 	f := newScopeFixture(t)
+	f.me.Host = "box1" // a listed pick, so an ineligible verdict lands the generic text
 
 	prevLicence, prevCarried, prevPlacement := hookAgentLicenceForRoot, accountCarriedForPlacement, accountPlacementSendLicence
 	t.Cleanup(func() {
@@ -156,14 +203,17 @@ func TestCreateSessionAppliesTheHookCreatorGateAfterTheAccountResolves(t *testin
 			"an eligible creator is past the gate: %v", err)
 	}
 
-	// A project that does NOT lend its hook sandboxes the account asks the
-	// caller nothing — the same create fails elsewhere, never at this gate.
+	// The licence decides only the REFUSAL, never whether the verdict stamps
+	// (#8272 credential review, P2-1): with the licence off the ineligible
+	// create still proceeds — stamped — so the licence turning on later cannot
+	// hand it the account. What the stamp lands is covered end-to-end by
+	// TestHookCreatorVerdictIsStampedOnTheRowWhateverTheLicenceRead.
 	hookAgentLicenceForRoot = func(string) bool { return false }
 	accountCarriedForPlacement = func(string, string, string) (bool, error) { return false, nil }
 	_, err = f.mgr.createSession(context.Background(), req())
 	if err != nil {
 		assert.NotContains(t, err.Error(), refuseAgentCredentialedHookCreateText,
-			"an unlicensed project's create never reaches the creator gate: %v", err)
+			"the licence read gates only the refusal — the verdict stamps regardless: %v", err)
 	}
 
 	// And a create WITHOUT an account is not credentialed at all — no gate.
@@ -175,6 +225,81 @@ func TestCreateSessionAppliesTheHookCreatorGateAfterTheAccountResolves(t *testin
 		assert.NotContains(t, err.Error(), refuseAgentCredentialedHookCreateText,
 			"an accountless hook create is not credentialed: %v", err)
 	}
+}
+
+// The demanded property end to end (#8272 credential review, P2-1): an
+// ineligible creator's hook lane made while hook_credentials.agent was off
+// never receives the account when the licence turns on — the verdict is
+// stamped on the row at create time and every send honours the stamp rather
+// than the live licence alone — while an eligible creator's lane carries the
+// account through.
+//
+// The fixture resolves the REAL licence on (the in-repo provision_cmd
+// contract plus the global opt-in) while the gate's seam reads it off, so the
+// create runs the exact flip the finding describes: licence off at the gate,
+// on at the factory. The factory capture proves what the spec — and the
+// persisted row — hand every later send.
+func TestHookCreatorVerdictIsStampedOnTheRowWhateverTheLicenceRead(t *testing.T) {
+	f := newScopeFixture(t)
+	f.me.Host = "box1"
+
+	require.NoError(t, os.MkdirAll(filepath.Join(f.me.Path, config.InRepoConfigDirName), 0o755))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(f.me.Path, config.InRepoConfigDirName, config.ConfigFileName),
+		[]byte(`{"remote_hooks":{"provision_cmd":"/bin/true","delete_cmd":"/bin/true"}}`), 0o644))
+	cfg, err := config.LoadConfig()
+	require.NoError(t, err)
+	cfg.HookCredentials.Agent = true
+	require.NoError(t, config.SaveConfig(cfg))
+	home, err := config.GetConfigDir()
+	require.NoError(t, err)
+	_, err = agentaccount.Register(home, "claude", "work")
+	require.NoError(t, err)
+
+	var captured session.InstanceOptions
+	reached := false
+	restore := session.SetBackendFactoryForTest(func(opts session.InstanceOptions, _ string) (session.Backend, error) {
+		captured, reached = opts, true
+		backend := session.NewFakeBackend()
+		backend.CompleteStart()
+		return readyFakeBackend{backend}, nil
+	})
+	t.Cleanup(restore)
+
+	prevLicence, prevCarried, prevPlacement := hookAgentLicenceForRoot, accountCarriedForPlacement, accountPlacementSendLicence
+	t.Cleanup(func() {
+		hookAgentLicenceForRoot, accountCarriedForPlacement, accountPlacementSendLicence = prevLicence, prevCarried, prevPlacement
+	})
+	// The licence reads OFF at the gate — its transient state is the whole
+	// point: it gates only the refusal, never the verdict.
+	hookAgentLicenceForRoot = func(string) bool { return false }
+	accountPlacementSendLicence = func(*session.Instance) error { return nil }
+
+	req := func(title string) CreateSessionRequest {
+		return CreateSessionRequest{Title: title, RepoPath: f.me.Path, Program: "claude",
+			Backend: "hook", Account: "work", createdBySandbox: f.me.ID}
+	}
+
+	// The ineligible lane, made while the licence was off: the verdict stamps
+	// false and the row keeps it — the licence the factory resolves on cannot
+	// un-make it.
+	accountCarriedForPlacement = func(string, string, string) (bool, error) { return false, nil }
+	reached = false
+	data, err := f.mgr.createSession(context.Background(), req("lane-ineligible"))
+	require.NoError(t, err)
+	require.True(t, reached, "the licence-off create proceeds — the gate stamps rather than skips")
+	assert.False(t, captured.CreatorAccountEligible)
+	assert.False(t, data.CreatorAccountEligible, "the stamp is durable provenance, not a read")
+
+	// The eligible lane stamps true — the same account the operator's create
+	// would carry.
+	accountCarriedForPlacement = func(string, string, string) (bool, error) { return true, nil }
+	reached = false
+	data, err = f.mgr.createSession(context.Background(), req("lane-eligible"))
+	require.NoError(t, err)
+	require.True(t, reached)
+	assert.True(t, captured.CreatorAccountEligible)
+	assert.True(t, data.CreatorAccountEligible)
 }
 
 // The scope boundary's own half: a sandbox-credentialed hook create is admitted

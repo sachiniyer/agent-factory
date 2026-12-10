@@ -44,6 +44,12 @@ type InstanceOptions struct {
 	// CreatedBySandbox is the session whose sandbox credential asked for this
 	// create (#5571 W7.8): set by the daemon from that credential, never a field.
 	CreatedBySandbox string
+	// CreatorAccountEligible is the daemon's verdict on that creator's account
+	// eligibility at create time (#8272 credential review): stamped on every
+	// sandbox hook create, whatever the licence read then, so a lane
+	// dispatched while hook_credentials.agent was off stays refused if the
+	// licence is later turned on.
+	CreatorAccountEligible bool
 	// ParentID is the stable session id the daemon stamped as this session's
 	// parent in the tree (#8235 PR 3): the creating session for a pane create,
 	// the task's adder for a task spawn, or the --parent override. Empty for a
@@ -234,6 +240,10 @@ func defaultBackendFactoryForKind(opts InstanceOptions, absPath string, kind Bac
 		Host:                  opts.Host,
 		SessionEnvPassthrough: provisionSessionEnv,
 		OperatorCreated:       opts.CreatedBySandbox == "",
+		// The creator verdict rides the spec the workspace spec copies, so the
+		// send licence (hookAccountSendLicence) can hold a stamped-ineligible
+		// lane's account off the machine whatever the licence reads then.
+		CreatorAccountEligible: opts.CreatorAccountEligible,
 	}
 	// An off-box runtime clones the workspace from the repo's origin (epic
 	// decision 4: GitHub is the durable store); resolve it only for those kinds so
@@ -863,7 +873,7 @@ func NewInstance(opts InstanceOptions) (*Instance, error) {
 		// is never counted against a cap.
 		taskRunActive:         opts.TaskID != "",
 		BacklogItem:           opts.BacklogItem,
-		provenance:            provenance{createdBySandbox: opts.CreatedBySandbox, createdByOperator: opts.CreatedBySandbox == "", parentID: opts.ParentID, reportTo: opts.ReportTo},
+		provenance:            provenance{createdBySandbox: opts.CreatedBySandbox, createdByOperator: opts.CreatedBySandbox == "", creatorAccountEligible: opts.CreatorAccountEligible, parentID: opts.ParentID, reportTo: opts.ReportTo},
 		liveness:              LiveReady,
 		Path:                  absPath,
 		repoIdentityPath:      opts.RepoIdentityPath,
