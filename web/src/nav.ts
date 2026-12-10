@@ -79,6 +79,7 @@ export interface NavContext {
 export type NavAction =
   | { kind: "none" }
   | { kind: "closeModal" }
+  | { kind: "openKeys" }
   | { kind: "select"; id: string }
   | { kind: "attach" }
   | { kind: "toRail" }
@@ -121,118 +122,250 @@ export function nextSelection(orderedIds: string[], selectedId: string | null, d
   return orderedIds[next] ?? null;
 }
 
+/** The overlay's binding groups, in the order the `?` keys overlay shows them.
+ *  `id` is what each KeyBinding files under; `title` is the section heading. */
+export type KeyGroup = "navigation" | "attach" | "tabs" | "panes";
+
+export const KEY_GROUPS: readonly { id: KeyGroup; title: string }[] = [
+  { id: "navigation", title: "Navigation" },
+  { id: "attach", title: "Attach and detach" },
+  { id: "tabs", title: "Tabs" },
+  { id: "panes", title: "Panes" },
+];
+
+/** One chord of a binding: a KeyboardEvent.key plus the modifier state it needs.
+ *  `mods` lists only the flags the chord CONSTRAINS — each must equal the named
+ *  state; an unlisted flag is unconstrained (so `{ key: "t", mods: { ctrl:
+ *  false } }` matches t and Shift+t, never Ctrl+t). `label` is what the overlay
+ *  renders inside its kbd; without it the key itself is rendered. */
+export interface KeyChord {
+  key: string;
+  mods?: KeyMods;
+  label?: string;
+}
+
+/** One row of the keyboard model: the chords that fire it, the context it fires
+ *  in (`when`), the action it resolves to, and the group + description the `?`
+ *  keys overlay renders it under. This is the SINGLE table both surfaces read
+ *  (#8270): decideKey dispatches on it — first matching row wins, so row order
+ *  IS precedence — and keys_overlay.ts renders it, so the legend cannot drift
+ *  from the real dispatch the way a hand-written copy could (the same role
+ *  keys/keys.go's specs table plays for the TUI). */
+export interface KeyBinding {
+  group: KeyGroup;
+  chords: KeyChord[];
+  /** Kbd labels the overlay renders INSTEAD of one kbd per chord — for a row
+   *  like 1–9, whose nine chords read better as a single range. */
+  display?: string[];
+  description: string;
+  when(ctx: NavContext): boolean;
+  action(chord: KeyChord, ctx: NavContext, mods: KeyMods): NavAction;
+}
+
+// The `when` helpers spell the mode gates a binding lives under. An open modal
+// owns the keyboard: every row but Escape's starts `!ctx.modalOpen`, so a
+// keystroke with a modal up reaches no row but hers — the same short-circuit
+// the pre-table decideKey had as its first branch.
+const anyFocus = (ctx: NavContext): boolean => !ctx.modalOpen;
+const onRail = (ctx: NavContext): boolean => !ctx.modalOpen && ctx.focus === "rail";
+const onRailSessions = (ctx: NavContext): boolean => onRail(ctx) && ctx.view === "sessions";
+const onRailSessionsSelected = (ctx: NavContext): boolean => onRailSessions(ctx) && ctx.selectedId !== null;
+
+/** The canonical binding table, in decideKey's precedence order — which also
+ *  fixes each group's display order in the overlay. Two orderings are
+ *  load-bearing: the Alt pane chords precede the bare j/k/w rows (an Alt+j must
+ *  resolve to the pane cycle, never a rail move), and the ctrl+] detach chord
+ *  precedes the bare ] view cycle (the chord must never switch a view). */
+export const KEY_BINDINGS: readonly KeyBinding[] = [
+  // Split-pane keys (feat: drag-and-drop split tabs): an Alt chord over the
+  // j/k/w movement vocabulary so they read as "same motion, on PANES not the
+  // rail". They fire in EITHER focus mode — a split is only meaningful while
+  // attached, and in terminal mode a bare j/k/w must still reach the agent; the
+  // Alt guard is what keeps them from leaking there. They are consumed even
+  // with no selection / outside the sessions view: a pane action with no panes
+  // is a no-op, never a rail navigation.
+  {
+    group: "panes",
+    chords: [
+      { key: "j", mods: { alt: true }, label: "Alt+j" },
+      { key: "k", mods: { alt: true }, label: "Alt+k" },
+    ],
+    description: "Cycle pane focus",
+    when: anyFocus,
+    action: (chord, ctx) =>
+      ctx.view === "sessions" && ctx.selectedId
+        ? { kind: "cyclePane", delta: chord.key === "j" ? 1 : -1 }
+        : { kind: "none" },
+  },
+  {
+    group: "panes",
+    chords: [{ key: "w", mods: { alt: true }, label: "Alt+w" }],
+    description: "Close the focused pane",
+    when: anyFocus,
+    action: (_chord, ctx) =>
+      ctx.view === "sessions" && ctx.selectedId ? { kind: "closePane" } : { kind: "none" },
+  },
+  // ctrl+] is the terminal-detach chord (#2517), mirroring the TUI's
+  // tea.KeyCtrlCloseBracket (app/interactive.go). It is guarded against
+  // Alt/AltGr: on Windows AltGr arrives as ctrl+alt, and "]" is an AltGr key on
+  // many EU layouts (German AltGr+9, Spanish, French, Italian, …), so a "]"
+  // typed via AltGr must NOT be read as the chord — it has to reach the agent.
+  // Both altKey and the AltGraph modifier are excluded (Chromium on Linux
+  // signals AltGr through the latter, not ctrlKey), matching clipboard.ts's
+  // Ctrl-chord guard. Ordered before the bare ] view cycle so a habitual repeat
+  // after detaching is inert, not a view switch; its toRail is a no-op when
+  // already on the rail.
+  {
+    group: "attach",
+    chords: [{ key: "]", mods: { ctrl: true, alt: false, altGraph: false }, label: "ctrl+]" }],
+    description: "Detach the terminal and return to the rail",
+    when: anyFocus,
+    action: (_chord, ctx) => (ctx.focus === "terminal" ? { kind: "toRail" } : { kind: "none" }),
+  },
+  // Rail navigation (the default): j/k and the arrows move the selection. These
+  // are the SESSIONS view's model, like the tab keys below — the tasks view is
+  // a mouse/button-driven list surface, so they pass through there.
+  {
+    group: "navigation",
+    chords: [
+      { key: "j" },
+      { key: "k" },
+      { key: "ArrowDown", label: "↓" },
+      { key: "ArrowUp", label: "↑" },
+    ],
+    description: "Move the rail selection",
+    when: onRailSessions,
+    action: (chord, ctx) => {
+      const next = nextSelection(
+        ctx.orderedIds,
+        ctx.selectedId,
+        chord.key === "j" || chord.key === "ArrowDown" ? 1 : -1,
+      );
+      return next ? { kind: "select", id: next } : { kind: "none" };
+    },
+  },
+  // View switching: [ / ] cycle the top-level view. Rail-mode ONLY — a modal
+  // owns the keyboard (every other row's when starts there) and a focused
+  // terminal forwards them to the agent — shared across every view, unlike the
+  // session keys above and below.
+  {
+    group: "navigation",
+    chords: [{ key: "[" }, { key: "]" }],
+    description: "Cycle the Sessions · Tasks · Config views",
+    when: onRail,
+    action: (chord, ctx) => ({ kind: "switchView", view: cycleView(ctx.view, chord.key === "]" ? 1 : -1) }),
+  },
+  // `?` opens the keys overlay (#8270) — the web's analogue of the TUI's `?`
+  // help (KeyHelp). Rail mode only: a focused terminal must receive a typed `?`
+  // for the agent (shells need it), and a modal owns the keyboard.
+  {
+    group: "navigation",
+    chords: [{ key: "?" }],
+    description: "Show or close these keys",
+    when: onRail,
+    action: () => ({ kind: "openKeys" }),
+  },
+  // Escape closes an open modal — the modal owns the keyboard while open, so it
+  // is the one row gated ON a modal rather than around it. In rail mode with
+  // nothing open Escape is a pass-through; attached, it is the agents'
+  // INTERRUPT key (#2517) and forwards like every other key.
+  {
+    group: "navigation",
+    chords: [{ key: "Escape" }],
+    description: "Close a modal or menu",
+    when: (ctx) => ctx.modalOpen,
+    action: () => ({ kind: "closeModal" }),
+  },
+  // Enter attaches the current selection to the terminal and hands it the
+  // keyboard.
+  {
+    group: "attach",
+    chords: [{ key: "Enter" }],
+    description: "Attach the selected session",
+    when: onRailSessions,
+    action: (_chord, ctx) => (ctx.selectedId ? { kind: "attach" } : { kind: "none" }),
+  },
+  // Tab management, mirroring the TUI's nav-mode tab keys (#930 t/w/1-9). Rail
+  // mode + a selected session only: in terminal mode these reach the agent (a
+  // shell needs t/w/digits), exactly like the TUI forwards everything while
+  // interactive.
+  {
+    group: "tabs",
+    chords: ["1", "2", "3", "4", "5", "6", "7", "8", "9"].map((key) => ({ key })),
+    display: ["1–9"],
+    description: "Select a tab",
+    when: onRailSessionsSelected,
+    // A digit past the last tab or onto the already-active tab is a no-op.
+    action: (chord, ctx) => {
+      const index = Number(chord.key) - 1;
+      return index < ctx.tabCount && index !== ctx.activeTab ? { kind: "switchTab", index } : { kind: "none" };
+    },
+  },
+  // t opens a terminal tab, T a VS Code tab; creation uses the daemon's
+  // per-kind verdict. The mod guards keep browser chords: Ctrl/Cmd+Shift+T
+  // reopens a closed tab; Shift+Alt+T focuses Chrome's toolbar.
+  {
+    group: "tabs",
+    chords: [
+      { key: "t", mods: { ctrl: false, meta: false, alt: false } },
+      { key: "T", mods: { ctrl: false, meta: false, alt: false } },
+    ],
+    description: "New terminal tab · new VS Code tab",
+    when: onRailSessionsSelected,
+    // Caps Lock flips the reported case; Shift, not case, picks the kind.
+    action: (chord, ctx, mods) => {
+      const tabKind = (mods.shift ?? chord.key === "T") ? "vscode" : "shell";
+      return ctx.newTabKinds.includes(tabKind) ? { kind: "newTab", tabKind } : { kind: "none" };
+    },
+  },
+  // w closes the active non-agent tab — never the agent tab, and only when the
+  // daemon's CloseTab allows it (a live, unarchived session).
+  {
+    group: "tabs",
+    chords: [{ key: "w" }],
+    description: "Close the active tab",
+    when: onRailSessionsSelected,
+    action: (_chord, ctx) => (ctx.tabClosable && ctx.activeTab > 0 ? { kind: "closeTab" } : { kind: "none" }),
+  },
+];
+
+/** Whether one chord matches a keydown: the key itself plus every modifier the
+ *  chord lists, where a listed `false` requires the flag unheld. Unlisted
+ *  flags are unconstrained. */
+function chordMatches(chord: KeyChord, key: string, mods: KeyMods): boolean {
+  if (chord.key !== key) {
+    return false;
+  }
+  const need = chord.mods;
+  if (!need) {
+    return true;
+  }
+  return (
+    (need.alt === undefined || (mods.alt === true) === need.alt) &&
+    (need.ctrl === undefined || (mods.ctrl === true) === need.ctrl) &&
+    (need.altGraph === undefined || (mods.altGraph === true) === need.altGraph) &&
+    (need.shift === undefined || (mods.shift === true) === need.shift) &&
+    (need.meta === undefined || (mods.meta === true) === need.meta)
+  );
+}
+
 /** Resolves one keydown against the current mode. Pure: it never touches the DOM or
  *  the store — the caller (index.ts onKeydown) performs the effect for the returned
  *  action. Precedence is modal → terminal → rail, so an open modal and a focused
- *  terminal never leak keys to the rail. */
+ *  terminal never leak keys to the rail: it walks KEY_BINDINGS — the same table the
+ *  `?` overlay renders (#8270) — and the FIRST row whose context gate and chord both
+ *  match wins. A matched row returning "none" is still consumed at its place in the
+ *  order (ctrl+] on the rail is inert, never a view cycle); an unmatched key falls
+ *  through to "none", which forwards to the agent or the focused form. */
 export function decideKey(key: string, ctx: NavContext, mods: KeyMods = {}): NavAction {
-  // A modal owns the keyboard while open: Escape cancels it; everything else falls
-  // through to the form (a normal keystroke into its input), never the rail.
-  if (ctx.modalOpen) {
-    return key === "Escape" ? { kind: "closeModal" } : { kind: "none" };
-  }
-  // Split-pane keys (feat: drag-and-drop split tabs), an Alt chord over the j/k/w
-  // movement vocabulary so they read as "same motion, on PANES not the rail": Alt+j/k
-  // cycle pane focus, Alt+w closes the focused pane. They fire in EITHER mode (a split
-  // is only meaningful while attached, and in terminal mode a bare j/k/w must still
-  // reach the agent — the Alt guard is what keeps them from leaking there) but only in
-  // the sessions view with a selection. Handled before the terminal branch so terminal
-  // mode doesn't swallow them.
-  if (mods.alt === true && (key === "j" || key === "k" || key === "w")) {
-    // Consume the chord even with no selection / outside the sessions view, so Alt+j
-    // never falls through to a rail navigation (a pane action with no panes is just a
-    // no-op, not a selection move).
-    if (ctx.view !== "sessions" || !ctx.selectedId) {
-      return { kind: "none" };
+  for (const binding of KEY_BINDINGS) {
+    if (!binding.when(ctx)) {
+      continue;
     }
-    if (key === "j") {
-      return { kind: "cyclePane", delta: 1 };
-    }
-    if (key === "k") {
-      return { kind: "cyclePane", delta: -1 };
-    }
-    return { kind: "closePane" };
-  }
-  // ctrl+] is the terminal-detach chord (#2517), mirroring the TUI's
-  // tea.KeyCtrlCloseBracket (app/interactive.go). It is guarded against Alt/AltGr: on
-  // Windows AltGr arrives as ctrl+alt, and "]" is an AltGr key on many EU layouts
-  // (German AltGr+9, Spanish, French, Italian, …), so a "]" typed via AltGr must NOT
-  // be read as the chord — it has to reach the agent. Both altKey and the AltGraph
-  // modifier are excluded (Chromium on Linux signals AltGr through the latter, not
-  // ctrlKey), matching clipboard.ts's Ctrl-chord guard. Handled before BOTH the
-  // terminal branch (so it detaches) and the rail-mode [ / ] view cycle below (so a
-  // habitual repeat after detaching is inert, not a view switch); its toRail is a
-  // no-op when already on the rail.
-  if (key === "]" && mods.ctrl === true && mods.alt !== true && mods.altGraph !== true) {
-    return ctx.focus === "terminal" ? { kind: "toRail" } : { kind: "none" };
-  }
-  // The terminal owns the keyboard: EVERY OTHER key goes to the agent, Escape
-  // included. Escape is the agents' INTERRUPT key (#2070) — swallowing it here (as a
-  // detach) meant a running agent could never be interrupted from the web at all
-  // (#2517). Only the ctrl+] chord above is ours; everything else forwards. (An open
-  // menu/modal still owns Escape: the modal branch above, and each menu's own capture
-  // listener in ui.ts, run first.)
-  if (ctx.focus === "terminal") {
-    return { kind: "none" };
-  }
-  // View switching: [ / ] cycle the top-level view (sessions ⇄ tasks). Rail-mode
-  // ONLY — a modal owns the keyboard (handled above) and a focused terminal forwards
-  // them to the agent (also above), so switching views composes with the #1694 focus
-  // model instead of fighting it. Shared across every view, unlike the session keys
-  // below.
-  if (key === "[") {
-    return { kind: "switchView", view: cycleView(ctx.view, -1) };
-  }
-  if (key === "]") {
-    return { kind: "switchView", view: cycleView(ctx.view, 1) };
-  }
-  // The remaining rail keys (Enter/attach, j/k selection, 1-9/t/w tabs) are the
-  // SESSIONS view's model: they act on the live session list + the selected
-  // session's terminal. The tasks view is a mouse/button-driven list surface with no
-  // terminal, so those keys pass through there — only the view-switch keys above are
-  // ours outside the sessions view.
-  if (ctx.view !== "sessions") {
-    return { kind: "none" };
-  }
-  // Rail navigation (the default). Enter attaches the current selection to the
-  // terminal and hands it the keyboard; j/k and the arrows move the selection.
-  if (key === "Enter") {
-    return ctx.selectedId ? { kind: "attach" } : { kind: "none" };
-  }
-  // Tab management, mirroring the TUI's nav-mode tab keys (#930 t/w/1-9). These
-  // only fire in rail mode: in terminal mode the branch above already forwards
-  // them to the agent (a shell needs t/w/digits), exactly like the TUI forwards
-  // everything while interactive. All require a selected session.
-  if (ctx.selectedId) {
-    // 1-9 switch to that tab of the selected session; a digit past the last tab
-    // or onto the already-active tab is a no-op (passes through).
-    if (key.length === 1 && key >= "1" && key <= "9") {
-      const index = key.charCodeAt(0) - "1".charCodeAt(0);
-      if (index < ctx.tabCount && index !== ctx.activeTab) {
-        return { kind: "switchTab", index };
-      }
-      return { kind: "none" };
-    }
-    // t opens a terminal tab, T a VS Code tab; w closes the active non-agent tab.
-    // Creation and closure each use their own capability verdict.
-    if (key === "t" || key === "T") {
-      // Ctrl/Cmd+Shift+T reopens a closed tab; Shift+Alt+T focuses Chrome's toolbar.
-      if (mods.ctrl || mods.meta || mods.alt) return { kind: "none" };
-      const tabKind = (mods.shift ?? key === "T") ? "vscode" : "shell";
-      return ctx.newTabKinds.includes(tabKind) ? { kind: "newTab", tabKind } : { kind: "none" };
-    }
-    if (key === "w") {
-      return ctx.tabClosable && ctx.activeTab > 0 ? { kind: "closeTab" } : { kind: "none" };
+    const chord = binding.chords.find((c) => chordMatches(c, key, mods));
+    if (chord) {
+      return binding.action(chord, ctx, mods);
     }
   }
-  let delta: 1 | -1;
-  if (key === "ArrowDown" || key === "j") {
-    delta = 1;
-  } else if (key === "ArrowUp" || key === "k") {
-    delta = -1;
-  } else {
-    return { kind: "none" };
-  }
-  const next = nextSelection(ctx.orderedIds, ctx.selectedId, delta);
-  return next ? { kind: "select", id: next } : { kind: "none" };
+  return { kind: "none" };
 }

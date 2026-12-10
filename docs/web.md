@@ -427,6 +427,11 @@ through to the agent unless a modal or menu handles them.
 | `[` · `]` | Cycle Sessions · Tasks · Config in navigation mode |
 | `Alt+j` · `Alt+k` | Cycle pane focus in Sessions, including while attached |
 | `Alt+w` | Close the focused pane in Sessions |
+| `?` | Show the keyboard-shortcut overlay in navigation mode; `Escape` or `?` closes it |
+
+The same reference lives inside the app: press `?` in navigation mode or click
+**Keys** in the app bar for the overlay, which the client generates from its own
+bindings table. With a terminal focused, `?` types into the terminal instead.
 
 The web view-cycle and split-pane chords are defined by the browser client;
 the TUI has its own [keyboard reference](tui.md).

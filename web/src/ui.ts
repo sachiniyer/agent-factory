@@ -517,6 +517,10 @@ export interface Actions {
    *  close. The config pane only reports the intent; the shell owns the token and the
    *  modal host. */
   openConfigAssistant(): void;
+  /** Opens the keys overlay (#8270): the `?` legend generated from the same
+   *  KEY_BINDINGS table decideKey dispatches on. The appbar's Keys button is the
+   *  mouse-side discovery path — the keyboard side is the `?` binding itself. */
+  openKeys(): void;
   /** Resolves one config key's provenance through POST /v1/ExplainConfig (#4803)
    *  — the same config.ResolvedValue `af config get --explain` renders, computed
    *  daemon-side so the view formats a trace it could not diverge from. Always
@@ -1322,10 +1326,23 @@ export class AppShell {
     this.navBadge.hidden = true;
     this.navToggle.append(this.navBadge);
 
+    // The Keys button (#8270): the mouse-side discovery path into the `?` keys
+    // overlay — a phone has no `?` to press, and a GUI never shows its keyboard
+    // model. It lives in the app controls group so the phone breakpoint folds it
+    // into the ⋯ disclosure with the rest of the secondary controls.
+    const keysBtn = h("button", { type: "button", class: "af-ghost af-keys-open" }, "Keys");
+    keysBtn.title = "Keyboard shortcuts";
+    keysBtn.setAttribute("aria-label", "Keyboard shortcuts");
+    keysBtn.addEventListener("click", () => {
+      this.appControls.dismiss();
+      this.actions.openKeys();
+    });
+
     // Share one MediaQueryList so app-controls closes its old layout before
     // syncPhone reparents the session controls.
     this.appControls = appbarControls([
       ...(this.installEl ? [this.installEl] : []),
+      keysBtn,
     ], this.phone, () => {}, () => {
       // The phone disclosure owns the carried session actions. A user dismissal
       // retires that state, unlike layout-driven programmatic closes.
