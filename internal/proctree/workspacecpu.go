@@ -70,13 +70,14 @@ type TreeCPUMember struct {
 // missing contributions back to the sum so the total stays a monotonic
 // counter instead of a live-only snapshot.
 //
-// The carry is skipped when the dead member's reaper is itself counted: a
-// member's clock is children-inclusive, so a child reaped by a live member
-// (or folded into another carried member's last reading) is already inside
-// that reading — adding it again would double the same work, reading an
-// idle interval as busy and postponing the window. Parent records each
-// entry's last-seen reaper candidate as a (pid, startID) so the test is
-// against a process lifetime, not a number that can be recycled.
+// The carry is skipped only when the dead member's last-seen parent is a
+// LIVE member: a children-inclusive reading demonstrably postdates the
+// reaping and already contains the child's CPU — adding it again would
+// count the same work twice. A parent that retired in the same interval
+// left a frozen reading which cannot be proven to postdate the child's
+// death, so the child still contributes. Parent records each entry's
+// last-seen reaper candidate as a (pid, startID) so the test is against a
+// process lifetime, not a number that can be recycled.
 type TreeLedger struct {
 	SIDs    map[int]struct{}
 	Carried map[TreeProcKey]CarriedCPU
@@ -206,26 +207,19 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 				ledger.SIDs[p.SID] = struct{}{}
 			}
 		}
-		// Every process a reading could fold into: live members and every
-		// remembered entry. A dead member whose last-seen parent is in this
-		// set was reaped by a counted process — its CPU is already inside
-		// that parent's reading, so contributing its own would count it
-		// twice. (The approximation errs the other way only for a child
-		// that outlived its member parent: its parent went to an excluded
-		// reaper first, and the tail it ran up before dying is lost.)
-		counted := make(map[TreeProcKey]bool, len(liveKeys)+len(ledger.Carried))
-		for k := range liveKeys {
-			counted[k] = true
-		}
-		for k := range ledger.Carried {
-			counted[k] = true
-		}
 		// A member gone from the snapshot took its lifetime CPU with it when
 		// an EXCLUDED process reaped it: contribute its last reading so the
 		// total can never fall — a drop cancelling a sibling's work would
-		// read a busy tree as a zero rate.
+		// read a busy tree as a zero rate. The carry is suppressed only when
+		// the member's last-seen parent is ALIVE and counted — a live
+		// children-inclusive reading demonstrably postdates the reaping and
+		// already contains the child's CPU. A parent that also retired left
+		// a frozen reading that cannot be proven to postdate the child's
+		// death (parent and child may have exited in the same interval), so
+		// the child contributes too — the residue is the bounded overlap of
+		// a child that died before its parent's last sample.
 		for key, e := range ledger.Carried {
-			if !liveKeys[key] && !counted[e.Parent] {
+			if !liveKeys[key] && !liveKeys[e.Parent] {
 				total += e.CPU
 			}
 		}

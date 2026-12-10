@@ -187,21 +187,24 @@ func TestWorkspaceTreeCPU_RetiredPaneCPUDoesNotCancelLiveWork(t *testing.T) {
 	first := map[int]Process{
 		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
 		110: {PID: 110, PPID: 100, SID: 110, StartID: 11, Comm: "build"},
+		111: {PID: 111, PPID: 110, SID: 110, StartID: 14, Comm: "linker"},
 		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
 	}
-	clocks := map[int]time.Duration{110: 100 * time.Second, 120: 50 * time.Second}
+	clocks := map[int]time.Duration{110: 100 * time.Second, 111: 30 * time.Second, 120: 50 * time.Second}
 	read := func(pid int) (time.Duration, error) { return clocks[pid], nil }
 
 	total1, _, err := WorkspaceTreeCPU(first, 100, 7, 10, ledger, read)
 	if err != nil {
 		t.Fatalf("first sample: %v", err)
 	}
-	if total1 != 150*time.Second {
-		t.Fatalf("first total = %v, want 150s", total1)
+	if total1 != 180*time.Second {
+		t.Fatalf("first total = %v, want 180s", total1)
 	}
 
-	// Pane A retired; pane B kept working — same net CPU change as the review
-	// scenario: a live-only sum reads 150s again, a zero rate for 100s of work.
+	// Pane A retired WHOLE — root and its child exited in the same interval,
+	// so the parent's frozen reading cannot be proven to fold the child;
+	// pane B kept working. A live-only sum reads 150s again — a zero rate
+	// for 100s of work (Codex's simultaneous-retirement repro).
 	clocks[120] = 150 * time.Second
 	second := map[int]Process{
 		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
@@ -214,8 +217,8 @@ func TestWorkspaceTreeCPU_RetiredPaneCPUDoesNotCancelLiveWork(t *testing.T) {
 	if len(members) != 1 {
 		t.Fatalf("members = %d, want just the surviving pane", len(members))
 	}
-	if total2 != 250*time.Second {
-		t.Fatalf("total = %v, want 250s — the retired pane's 100s must still contribute", total2)
+	if total2 != 280*time.Second {
+		t.Fatalf("total = %v, want 280s — the retired pane's 100s AND its child's 30s must still contribute", total2)
 	}
 	if rate := total2 - total1; rate != 100*time.Second {
 		t.Fatalf("delta = %v, want the surviving pane's 100s of work", rate)
@@ -235,7 +238,7 @@ func TestWorkspaceTreeCPU_RetiredPaneCPUDoesNotCancelLiveWork(t *testing.T) {
 	if err != nil {
 		t.Fatalf("third sample: %v", err)
 	}
-	if want := 100*time.Second + 150*time.Second + 5*time.Second + 2*time.Second; total3 != want {
+	if want := 100*time.Second + 30*time.Second + 150*time.Second + 5*time.Second + 2*time.Second; total3 != want {
 		t.Fatalf("total = %v, want %v — dead carries stay, and the recycled pid counts only its own clock", total3, want)
 	}
 	if got := ledger.Carried[TreeProcKey{PID: 110, StartID: 11}].CPU; got != 100*time.Second {

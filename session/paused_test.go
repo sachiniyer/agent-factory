@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net"
@@ -326,9 +327,30 @@ func TestSuspendForIdlePauseQuiescesPauseDescendants(t *testing.T) {
 	childPID, cerr := strconv.Atoi(strings.TrimSpace(string(raw)))
 	require.NoError(t, cerr)
 	require.Eventually(t, func() bool {
-		return errors.Is(syscall.Kill(childPID, 0), syscall.ESRCH)
+		return pidTerminated(childPID)
 	}, 3*time.Second, 50*time.Millisecond,
 		"the detached pause descendant survived — it could suspend the host after the marker cleared")
+}
+
+// pidTerminated reports the pid is gone OR already terminated: in Linux
+// containers whose PID 1 never reaps adopted children, a killed descendant
+// stays a zombie — signal-0 then still answers instead of ESRCH, even though
+// the process is dead (state Z in /proc).
+func pidTerminated(pid int) bool {
+	if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+		return true
+	}
+	st, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return true
+	}
+	if i := bytes.LastIndexByte(st, ')'); i >= 0 && i+2 < len(st) {
+		f := strings.Fields(string(st[i+2:]))
+		if len(f) > 0 && f[0] == "Z" {
+			return true
+		}
+	}
+	return false
 }
 
 func TestSuspendForIdlePauseRefusesARecentContact(t *testing.T) {
