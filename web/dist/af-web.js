@@ -7047,7 +7047,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "b8f0388a0d61";
+var CLIENT_VERSION = "1a14e3463bac";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -7612,7 +7612,7 @@ var KEY_BINDINGS = [
   // already on the rail.
   {
     group: "attach",
-    chords: [{ key: "]", mods: { ctrl: true, alt: false, altGraph: false }, label: "ctrl+]" }],
+    chords: [{ key: "]", mods: { ctrl: true, alt: false, altGraph: false }, label: "Ctrl+]" }],
     description: "Detach the terminal and return to the rail",
     when: anyFocus,
     action: (_chord, ctx) => ctx.focus === "terminal" ? { kind: "toRail" } : { kind: "none" }

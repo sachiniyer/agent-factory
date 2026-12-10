@@ -2895,11 +2895,12 @@ body[data-project-color] [data-af-theme="dark"] {
 }
 
 .af-keys-chords {
-  flex: 0 0 calc(var(--af-space-1) * 26);
+  flex: 0 0 calc(var(--af-space-1) * 30);
   display: inline-flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: baseline;
   gap: var(--af-space-1);
+  white-space: nowrap;
 }
 
 .af-keys-kbd {

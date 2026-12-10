@@ -217,7 +217,7 @@ export const KEY_BINDINGS: readonly KeyBinding[] = [
   // already on the rail.
   {
     group: "attach",
-    chords: [{ key: "]", mods: { ctrl: true, alt: false, altGraph: false }, label: "ctrl+]" }],
+    chords: [{ key: "]", mods: { ctrl: true, alt: false, altGraph: false }, label: "Ctrl+]" }],
     description: "Detach the terminal and return to the rail",
     when: anyFocus,
     action: (_chord, ctx) => (ctx.focus === "terminal" ? { kind: "toRail" } : { kind: "none" }),
