@@ -269,8 +269,15 @@ func shapeHoldsRemovedRootAgent(shape map[string]any) bool {
 func RemovedRootAgentKeyFiles() ([]string, error) {
 	var files []string
 	if dir, err := GetConfigDir(); err == nil {
-		files = appendRemovedRootAgentKeyFile(files, filepath.Join(dir, TomlConfigFileName), FormatTOML)
-		files = appendRemovedRootAgentKeyFile(files, filepath.Join(dir, ConfigFileName), FormatJSON)
+		tomlPath := filepath.Join(dir, TomlConfigFileName)
+		files = appendRemovedRootAgentKeyFile(files, tomlPath, FormatTOML)
+		// config.json is authoritative only while config.toml is absent: af
+		// never reads it otherwise, and af config migrate never rewrites it —
+		// so its keys are inert in a way the prescribed remedy cannot end, and
+		// naming the file would send the warning round in a circle (#8247).
+		if _, err := os.Lstat(tomlPath); errors.Is(err, os.ErrNotExist) {
+			files = appendRemovedRootAgentKeyFile(files, filepath.Join(dir, ConfigFileName), FormatJSON)
+		}
 	}
 	registryDir, err := ProjectRegistryDir()
 	if err != nil {
