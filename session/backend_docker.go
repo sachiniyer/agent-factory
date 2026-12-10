@@ -239,7 +239,7 @@ func (dockerRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 	// the container created, so a missing name is a create-time error. The
 	// account filter below may narrow the delivered set, so the reported
 	// entries are taken from the provisioner's spec, not this return.
-	if _, err := injectRemoteEnv(&spec, cfg, nil, "backend=docker"); err != nil {
+	if _, err := injectRemoteEnv(&spec, cfg, nil, "backend=docker", remoteenv.DockerSelectorDenial); err != nil {
 		return ProvisionResult{}, err
 	}
 	if _, err := lookPath("docker"); err != nil {

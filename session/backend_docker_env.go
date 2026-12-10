@@ -87,6 +87,15 @@ func (p *dockerProvisioner) dockerRunEnvironment() []string {
 	// and env-sourced ones carry the same value the daemon already has, so the
 	// overlay either appends the pair or re-states it identically.
 	env := remoteenv.Overlay(p.dockerEnvironment(), p.spec.InjectedEnv)
+	// The resolved context pin must still win LAST inside the run env —
+	// injectRemoteEnv already refuses the docker client selectors for this
+	// backend, but `docker run` is the one call where the block is both the
+	// CLI's engine selection and the -e lookup: re-asserting the pin keeps
+	// container creation on the engine provision recorded even if a selector
+	// name ever reaches InjectedEnv by another path.
+	if p.dockerContextPin != "" {
+		env = append(env, "DOCKER_CONTEXT="+p.dockerContextPin)
+	}
 	if len(p.credentialMounts) == 0 {
 		return env
 	}

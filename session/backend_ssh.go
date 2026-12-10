@@ -353,7 +353,7 @@ func (sshRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 	// both sources fails the create without anything reaching the wire. The
 	// listed host's additive set joins the global one; a repo's own [ssh]
 	// target (listed == nil) gets the global set only.
-	remoteEnvEntries, err := injectRemoteEnv(&spec, cfg, hostRemoteEnv(listed), "backend=ssh")
+	remoteEnvEntries, err := injectRemoteEnv(&spec, cfg, hostRemoteEnv(listed), "backend=ssh", nil)
 	if err != nil {
 		return ProvisionResult{}, err
 	}

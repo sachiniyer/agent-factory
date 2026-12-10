@@ -332,14 +332,46 @@ func TestMergeNames(t *testing.T) {
 }
 
 func TestDeniedName(t *testing.T) {
-	for _, denied := range []string{"AF_SESSION", "AF_HOME", "AF_DAEMON_TOKEN", "AF_TOKEN_REF", "AGENT_FACTORY_HOME", "TMUX", "TMUX_PANE"} {
+	for _, denied := range []string{
+		"AF_SESSION", "AF_HOME", "AF_DAEMON_TOKEN", "AF_TOKEN_REF", "AGENT_FACTORY_HOME", "TMUX", "TMUX_PANE",
+		// _af*/__af* are the docker provisioning wall's loader scratch space:
+		// admitting one would let an injected binding share storage with the
+		// frame parser and be overwritten mid-read (#8236 review).
+		"_af", "_af_v", "_af_p", "__af_g", "__af_prov",
+	} {
 		if !DeniedName(denied) {
 			t.Fatalf("%s should be denied", denied)
 		}
 	}
-	for _, ok := range []string{"ANTHROPIC_API_KEY", "MY_TOKEN", "AFK_VAR", "TMUX_TMPDIR", "HOME"} {
+	for _, ok := range []string{"ANTHROPIC_API_KEY", "MY_TOKEN", "AFK_VAR", "TMUX_TMPDIR", "HOME", "AFTER_MORE", "DOCKER_HOST"} {
 		if DeniedName(ok) {
 			t.Fatalf("%s should be allowed", ok)
+		}
+	}
+}
+
+// DockerSelectorDenial is the backend-scoped half of the deny rule: the names
+// af's own docker client reads for engine/context selection cannot be
+// injected on backend=docker, because the `docker run` env block steers which
+// engine creates the container before the value could ever reach it (#8236
+// review). It is deliberately NOT part of DeniedName — the same names are
+// ordinary remote-side values on ssh/sandbox/hook.
+func TestDockerSelectorDenial(t *testing.T) {
+	for _, denied := range []string{
+		"DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS_VERIFY",
+		"DOCKER_CERT_PATH", "DOCKER_API_VERSION", "DOCKER_CONFIG",
+		"DOCKER_DEFAULT_PLATFORM",
+	} {
+		if DockerSelectorDenial(denied) == "" {
+			t.Fatalf("%s should carry a docker denial reason", denied)
+		}
+		if DeniedName(denied) {
+			t.Fatalf("%s must stay injectable on non-docker backends — the denial is docker-scoped", denied)
+		}
+	}
+	for _, ok := range []string{"DOCKER_CLI_HINTS", "DOCKER_BUILDKIT", "MY_TOKEN"} {
+		if DockerSelectorDenial(ok) != "" {
+			t.Fatalf("%s should be allowed on docker", ok)
 		}
 	}
 }

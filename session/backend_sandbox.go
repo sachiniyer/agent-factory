@@ -94,7 +94,7 @@ func (sandboxRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 	// command, never a host-list entry, so only the global set applies. Resolve
 	// before the host is contacted — a missing name is a create-time error that
 	// leaves nothing on the wire.
-	remoteEnvEntries, err := injectRemoteEnv(&spec, cfg, nil, "backend=sandbox")
+	remoteEnvEntries, err := injectRemoteEnv(&spec, cfg, nil, "backend=sandbox", nil)
 	if err != nil {
 		return ProvisionResult{}, err
 	}

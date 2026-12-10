@@ -20,7 +20,7 @@ func TestInjectRemoteEnvResolvesAndMerges(t *testing.T) {
 	cfg := &config.ResolvedConfig{}
 	cfg.RemoteEnv = config.RemoteEnvConfig{Names: []string{"AF8236_ALPHA", "AF8236_BETA"}}
 
-	entries, err := injectRemoteEnv(spec, cfg, nil, "backend=test")
+	entries, err := injectRemoteEnv(spec, cfg, nil, "backend=test", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -52,7 +52,7 @@ func TestInjectRemoteEnvPerHostAdditive(t *testing.T) {
 	cfg := &config.ResolvedConfig{}
 	cfg.RemoteEnv = config.RemoteEnvConfig{Names: []string{"AF8236_GLOBAL"}}
 
-	entries, err := injectRemoteEnv(spec, cfg, []string{"AF8236_HOST"}, "backend=test")
+	entries, err := injectRemoteEnv(spec, cfg, []string{"AF8236_HOST"}, "backend=test", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -62,17 +62,60 @@ func TestInjectRemoteEnvPerHostAdditive(t *testing.T) {
 }
 
 func TestInjectRemoteEnvDeniedName(t *testing.T) {
-	for _, denied := range []string{"AF_SESSION", "AF_TOKEN_REF", "TMUX", "AGENT_FACTORY_HOME"} {
+	// The _af*/__af* names are the provisioning wall's loader scratch —
+	// admitting them would let an injected binding share storage with the
+	// frame parser and get overwritten mid-read (Codex round-4 #8236).
+	for _, denied := range []string{
+		"AF_SESSION", "AF_TOKEN_REF", "TMUX", "AGENT_FACTORY_HOME",
+		"_af", "_af_v", "_af_p", "__af_g", "__af_prov",
+	} {
 		spec := &ProvisionSpec{}
 		cfg := &config.ResolvedConfig{}
 		cfg.RemoteEnv = config.RemoteEnvConfig{Names: []string{denied}}
-		_, err := injectRemoteEnv(spec, cfg, nil, "backend=test")
+		_, err := injectRemoteEnv(spec, cfg, nil, "backend=test", nil)
 		if err == nil {
 			t.Fatalf("denied name %s accepted", denied)
 		}
 		if !strings.Contains(err.Error(), denied) || !strings.Contains(err.Error(), "backend=test") {
 			t.Fatalf("error %q should name the denied name and the backend label", err)
 		}
+	}
+}
+
+// backend=docker refuses the names af's own docker client reads for engine
+// selection: the `docker run` env block is the CLI's selection env AND the
+// bare -e lookup, so an injected DOCKER_HOST or DOCKER_CONTEXT would steer
+// which engine creates the container — away from the one provision validated
+// and pinned — before it ever reached the container (Codex round-4 #8236).
+// Every other backend admits the same names as ordinary remote-side values.
+func TestInjectRemoteEnvDockerSelectorDenied(t *testing.T) {
+	for _, denied := range []string{
+		"DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS_VERIFY",
+		"DOCKER_CERT_PATH", "DOCKER_API_VERSION", "DOCKER_CONFIG",
+		"DOCKER_DEFAULT_PLATFORM",
+	} {
+		spec := &ProvisionSpec{}
+		cfg := &config.ResolvedConfig{}
+		cfg.RemoteEnv = config.RemoteEnvConfig{Names: []string{denied}}
+		_, err := injectRemoteEnv(spec, cfg, nil, "backend=docker", remoteenv.DockerSelectorDenial)
+		if err == nil {
+			t.Fatalf("docker selector %s accepted for injection", denied)
+		}
+		if !strings.Contains(err.Error(), denied) || !strings.Contains(err.Error(), "engine") {
+			t.Fatalf("error %q should name the selector and say it steers engine selection", err)
+		}
+	}
+	// The same names pass on a backend that does not own a docker client —
+	// with a source value present, resolve succeeds and the name travels.
+	t.Setenv("DOCKER_HOST", "tcp://remote-docker:2375")
+	spec := &ProvisionSpec{}
+	cfg := &config.ResolvedConfig{}
+	cfg.RemoteEnv = config.RemoteEnvConfig{Names: []string{"DOCKER_HOST"}}
+	if _, err := injectRemoteEnv(spec, cfg, nil, "backend=ssh", nil); err != nil {
+		t.Fatalf("DOCKER_HOST must stay injectable off the docker backend: %v", err)
+	}
+	if len(spec.InjectedEnv) != 1 || spec.InjectedEnv[0].Value != "tcp://remote-docker:2375" {
+		t.Fatalf("DOCKER_HOST must resolve as an ordinary remote-side value off docker: %+v", spec.InjectedEnv)
 	}
 }
 
@@ -83,7 +126,7 @@ func TestInjectRemoteEnvMissingNamesError(t *testing.T) {
 	cfg := &config.ResolvedConfig{}
 	cfg.RemoteEnv = config.RemoteEnvConfig{Names: []string{"AF8236_PRESENT", "AF8236_ABSENT"}}
 
-	_, err := injectRemoteEnv(spec, cfg, nil, "backend=test")
+	_, err := injectRemoteEnv(spec, cfg, nil, "backend=test", nil)
 	if err == nil {
 		t.Fatal("missing name accepted")
 	}

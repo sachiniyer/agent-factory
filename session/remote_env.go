@@ -52,10 +52,13 @@ const RemoteEnvFileName = "af-remote.env"
 //
 // The error precedence matches the runtime's own: a repo-config resolution
 // failure stays the first error a create sees. A denied name (af's own
-// AF_*/AGENT_FACTORY_* session markers and tmux's pane stamps), a missing
-// source value, and an unsafe env file are all create-time errors named by
-// label — and none ever echoes a value.
-func injectRemoteEnv(spec *ProvisionSpec, cfg *config.ResolvedConfig, perHost []string, label string) ([]remoteenv.Entry, error) {
+// AF_*/AGENT_FACTORY_* session markers, tmux's pane stamps, and the _af*/__af*
+// in-container shell scratch space), a backend-specific denial from denyExtra
+// (backend=docker refuses the names af's own docker client reads for engine
+// selection — remoteenv.DockerSelectorDenial), a missing source value, and an
+// unsafe env file are all create-time errors named by label — and none ever
+// echoes a value.
+func injectRemoteEnv(spec *ProvisionSpec, cfg *config.ResolvedConfig, perHost []string, label string, denyExtra func(name string) string) ([]remoteenv.Entry, error) {
 	re := cfg.RemoteEnv
 	names, err := remoteenv.MergeNames(re.Names, perHost)
 	if err != nil {
@@ -67,8 +70,13 @@ func injectRemoteEnv(spec *ProvisionSpec, cfg *config.ResolvedConfig, perHost []
 	for _, name := range names {
 		if remoteenv.DeniedName(name) {
 			return nil, fmt.Errorf(
-				"%s: remote_env name %q is reserved — AF_* and AGENT_FACTORY_* are af's own session markers and TMUX/TMUX_PANE are tmux's pane identity; pick another name",
+				"%s: remote_env name %q is reserved — AF_* and AGENT_FACTORY_* are af's own session markers, TMUX/TMUX_PANE are tmux's pane identity, and _af*/__af* are af's in-container shell scratch; pick another name",
 				label, name)
+		}
+		if denyExtra != nil {
+			if reason := denyExtra(name); reason != "" {
+				return nil, fmt.Errorf("%s: remote_env name %q is reserved on this backend — %s", label, name, reason)
+			}
 		}
 	}
 	vars, err := remoteenv.Resolve(names, remoteEnvFilePath(re), os.Environ())

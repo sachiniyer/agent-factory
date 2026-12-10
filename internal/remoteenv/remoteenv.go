@@ -79,15 +79,48 @@ func MergeNames(global, perHost []string) ([]string, error) {
 // DeniedName reports whether name is one af reserves for its own machinery —
 // the pane-boundary session markers (TMUX, TMUX_PANE, and every AF_* /
 // AGENT_FACTORY_* name af or tmux stamps into a session environment:
-// AF_SESSION, AF_HOME, AF_TOKEN_REF, AF_DAEMON_URL, …). An injected
-// collision would either falsify session identity or be silently overridden
-// by the launch's own env files, so the create refuses it by name rather
-// than deliver a lie.
+// AF_SESSION, AF_HOME, AF_TOKEN_REF, AF_DAEMON_URL, …) and af's
+// in-container shell scratch space (_af*/__af* — the docker provisioning
+// wall's fd-frame loader owns _af_n/_af_l/_af_v/_af_p, the XDG redirect
+// mints __af_g, and _af is its argv0). An injected collision would either
+// falsify session identity or be exported then overwritten mid-parse by
+// the loader's own reads, so the create refuses it by name rather than
+// deliver a lie.
 func DeniedName(name string) bool {
 	if name == "TMUX" || name == "TMUX_PANE" {
 		return true
 	}
+	if strings.HasPrefix(name, "_af") || strings.HasPrefix(name, "__af") {
+		return true
+	}
 	return strings.HasPrefix(name, "AF_") || strings.HasPrefix(name, "AGENT_FACTORY_")
+}
+
+// dockerClientSelectorNames are the variables the DOCKER CLIENT itself reads
+// for engine, context, API-version, platform and config selection — the
+// documented docker CLI environment. They are denied on backend=docker for
+// one structural reason: the `docker run` env block is both the CLI's own
+// selection env AND the lookup the bare `-e NAME` args resolve through, so
+// an injected value cannot reach the container without first steering which
+// engine creates it — and provision validates and pins one engine. On every
+// other backend the same names are ordinary remote-side values.
+var dockerClientSelectorNames = map[string]bool{
+	"DOCKER_HOST":             true, // engine endpoint
+	"DOCKER_CONTEXT":          true, // overrides DOCKER_HOST and the default context
+	"DOCKER_TLS_VERIFY":       true, // TLS on/off for the client connection
+	"DOCKER_CERT_PATH":        true, // TLS material directory
+	"DOCKER_API_VERSION":      true, // pins the negotiated API version
+	"DOCKER_CONFIG":           true, // the client config directory itself
+	"DOCKER_DEFAULT_PLATFORM": true, // platform the CLI requests for run/pull
+}
+
+// DockerSelectorDenial explains why name may not be injected on
+// backend=docker — "" when it may.
+func DockerSelectorDenial(name string) string {
+	if dockerClientSelectorNames[name] {
+		return "af's own docker client reads it for engine/context selection — injected into the `docker run` env it steers which engine creates the container, not just what the container sees; rename it"
+	}
+	return ""
 }
 
 // Resolve turns an effective name list into valued variables: each name is

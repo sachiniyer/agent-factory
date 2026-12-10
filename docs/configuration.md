@@ -333,8 +333,15 @@ remote_env = ["KARGO_API_TOKEN"]   # additive over remote_env.names
 `remote_env.names` is a list of exact POSIX names. A `[hosts.<name>]`
 `remote_env` leaf adds names for sessions placed on that one listed host, on
 top of the global list — additive, never a replacement. af's own session
-markers (`AF_*`, `AGENT_FACTORY_*`) and tmux's `TMUX`/`TMUX_PANE` are reserved
-and refused by name.
+markers (`AF_*`, `AGENT_FACTORY_*`), tmux's `TMUX`/`TMUX_PANE`, and af's
+in-container shell scratch (`_af*`, `__af*` — the provisioning loader's own
+variables) are reserved and refused by name. On `backend = "docker"` the
+variables the docker **client** itself reads to pick an engine —
+`DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_TLS_VERIFY`, `DOCKER_CERT_PATH`,
+`DOCKER_API_VERSION`, `DOCKER_CONFIG`, `DOCKER_DEFAULT_PLATFORM` — are
+refused too: they share the `docker run` environment with the name lookup,
+so they would steer which engine creates the container rather than merely
+reaching it (they stay injectable on the other off-box backends).
 
 Each name resolves at provision time from exactly two sources, in order:
 

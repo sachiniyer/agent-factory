@@ -137,7 +137,7 @@ func (hookRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 	// operator's infrastructure. Delivery is through the hook's own process
 	// environment — never argv — and forwarding onward is the script's job
 	// (docs/remote-hooks.md).
-	if _, err := injectRemoteEnv(&spec, resolved, nil, "backend=hook"); err != nil {
+	if _, err := injectRemoteEnv(&spec, resolved, nil, "backend=hook", nil); err != nil {
 		return ProvisionResult{}, err
 	}
 	p := &hookProvisioner{
