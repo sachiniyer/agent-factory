@@ -34,10 +34,14 @@ import (
 // wrong on the host, and refusing beats adopting it. Git's own diagnostics go
 // to stderr, which the caller folds into the error rather than discarding.
 //
-// The adopt script then fetches origin in place — with an explicit refspec
-// for the archived branch on a restore, so a --single-branch seed whose fetch
-// config names only its snapshot branch still materializes it — checks out
-// the session's branch —
+// The adopt script then points the seed's origin at the session's clone URL
+// — verification only proved the two name the same repository, and the seed
+// may carry a different transport spelling (ssh where the session is https);
+// fetching and pushing through cloneURL is what a fresh clone's origin would
+// do, so the persisted credential helper and any configured tokens apply —
+// fetches it in place — with an explicit refspec for the archived branch on a
+// restore, so a --single-branch seed whose fetch config names only its
+// snapshot branch still materializes it — checks out the session's branch —
 // created from the default-branch head on a fresh create, resumed at its
 // archived commit on a restore — and updates submodules when the checkout has
 // them. Untracked build outputs (node_modules, dist, …) are never touched:
@@ -102,8 +106,11 @@ func (w *sandboxWorkspace) workspaceSeedCheckVerdict(seed, out string) error {
 	return fmt.Errorf("the provisioned host's answer about workspace_seed %q was not understood: %q", seed, out)
 }
 
-// workspaceSeedAdoptScript fetches origin in the seed and checks out the
-// session's branch. On a restore the branch is the one archive pushed: a seed
+// workspaceSeedAdoptScript repoints the seed's origin at the session's clone
+// URL — same repository, but the transport and credentials af was configured
+// for, not whatever spelling the snapshot happened to record — then fetches
+// it and checks out the session's branch. On a restore the branch is the one
+// archive pushed: a seed
 // that already holds it locally keeps it when it matches origin's tip and
 // fast-forwards to origin's tip when it is strictly behind — but a local tip
 // containing work origin does not is refused, because deleting a commit the
@@ -111,16 +118,22 @@ func (w *sandboxWorkspace) workspaceSeedCheckVerdict(seed, out string) error {
 // create the branch is created at the default-branch head, and a leftover
 // local branch of that name makes checkout fail loudly rather than attach to
 // state from a different session.
-func workspaceSeedAdoptScript(seed, branch, restoreBranch string) string {
+func workspaceSeedAdoptScript(seed, branch, restoreBranch, cloneURL string) string {
 	d := shellQuote(seed)
 	b := shellQuote(branch)
+	u := shellQuote(cloneURL)
 	if restoreBranch != "" {
 		return fmt.Sprintf(`set -e
 cd %s
+# The seed's origin names the same repository but may carry a different
+# transport than the session's configured URL (ssh where the session is
+# https, with no ssh key to fetch it). Point it at that URL — exactly what
+# a fresh clone's origin would hold — before fetching.
+git remote set-url origin %s
 git fetch origin
 # A --single-branch seed's fetch config names only the snapshot branch, so
 # the archived one is fetched by explicit refspec — the same shape
-# fetchRestoreBranch uses for a fresh clone — not by the configured fetch.
+# fetchRestoreBranch uses for fresh clones — not by the configured fetch.
 if ! git fetch origin "+refs/heads/%s:refs/remotes/origin/%s" 2>/dev/null; then
   echo "the archived branch %s is not on origin; cannot restore into the seed" >&2
   exit 1
@@ -140,7 +153,7 @@ fi
 if [ -f .gitmodules ]; then git submodule update --init --recursive; fi`,
 			// Bare command arguments take the shell-quoted name; operands
 			// already inside double quotes take it plain.
-			d,
+			d, u,
 			branch, branch,
 			branch,
 			branch,
@@ -153,6 +166,10 @@ if [ -f .gitmodules ]; then git submodule update --init --recursive; fi`,
 	}
 	return fmt.Sprintf(`set -e
 cd %s
+# The seed's origin names the same repository but may carry a different
+# transport than the session's configured URL — repoint it at that URL
+# before fetching, matching a fresh clone's origin.
+git remote set-url origin %s
 git fetch origin
 # origin/HEAD answers for any default-branch name; when the seed's fetch
 # config never wrote it (a narrowed --single-branch refspec), ask origin
@@ -170,7 +187,7 @@ if [ -z "$base" ]; then
 fi
 git checkout -q -b %s "$base"
 if [ -f .gitmodules ]; then git submodule update --init --recursive; fi`,
-		d, branch, b)
+		d, u, branch, b)
 }
 
 // adoptWorkspaceSeed verifies the record's pre-seeded checkout on the
@@ -215,7 +232,7 @@ func (w *sandboxWorkspace) adoptWorkspaceSeed(cloneTimeout, shortTimeout time.Du
 		checkout = w.spec.RestoreBranch
 	}
 	out, err = w.shell.Run(cloneTimeout,
-		workspaceSeedAdoptScript(seed, checkout, w.spec.RestoreBranch), nil, true)
+		workspaceSeedAdoptScript(seed, checkout, w.spec.RestoreBranch, w.spec.CloneURL), nil, true)
 	if err != nil {
 		return fmt.Errorf("adopting workspace_seed %q on the remote failed: %s: %w",
 			seed, strings.TrimSpace(string(out)), err)
