@@ -598,6 +598,12 @@ async function recordChrome(browser: Browser, pass: Pick<Pass, "colorScheme" | "
       await expect(page.locator(".af-project-menu")).toBeVisible();
       await shot("project-menu");
       await page.getByRole("button", { name: "Switch project", exact: true }).click();
+      // #8270: pin the generated keys legend in both themes.
+      await page.getByRole("button", { name: "Keyboard shortcuts", exact: true }).click();
+      await expect(page.locator(".af-modal-card")).toBeVisible();
+      await shot("keys-overlay");
+      await page.keyboard.press("Escape");
+      await expect(page.locator(".af-modal-card")).toBeHidden();
       await recordLogin(page, shot);
       return;
     }

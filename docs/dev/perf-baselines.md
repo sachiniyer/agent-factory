@@ -98,7 +98,7 @@ under the `perf-baselines` artifact.
 | Metric | Mean | Min–max | SD | Budget |
 | --- | ---: | ---: | ---: | ---: |
 | raw_bytes | 1212950.000 | 1212950.000–1212950.000 | 0.000 | 1281826.800 |
-| gzip_bytes | 275801.000 | 275801.000–275801.000 | 0.000 | 291585.800 |
+| gzip_bytes | 292384.000 | 292384.000–292384.000 | 0.000 | 307003.200 |
 | lazy_raw_bytes | 397628.000 | 397628.000–397628.000 | 0.000 | 417509.400 |
 | lazy_gzip_bytes | 129634.000 | 129634.000–129634.000 | 0.000 | 136115.700 |
 | codeblocks_raw_bytes | 321641.000 | 321641.000–321641.000 | 0.000 | 337723.050 |
@@ -129,6 +129,29 @@ To deliberately rebaseline, run `AF_PERF_RECORD=1 make perf-container`, inspect
 `scripts/perf/baselines.json` and update this table with `metrics.md`. Explain the
 reason in the PR. A slower result is evidence to investigate, not an automatic
 reason to move a budget.
+
+### Bundle refresh provenance (#8270)
+
+Master's committed bundle at `3f4a0526f` is 1,260,446 raw / 289,517 gzip over
+`web/dist/**.{js,css,html}` (gzip level 9) — already within 2,069 gzip bytes of
+the 291,585.8 committed budget, after the web merges since (the recorded
+275,801/1,212,950 predates them). The `?` keys overlay (Refs
+#8270, branch `siyer/fix-8270-web-keys-help`: the KEY_BINDINGS table decideKey
+now dispatches on, the generated dialog and appbar Keys button, and their CSS)
+takes it to 1,270,192 raw / 292,384 gzip, +9,746 raw / +2,867 gzip over master.
+Comments do not ship (esbuild strips them), so the growth is feature code. The
+lazy sums wobble a few hundred bytes at the shared-chunk boundary; codeblocks
+and mermaid are byte-identical to master's. Only `gzip_bytes` moves, to the
+deterministic byte sum from `bundleBytes` in `scripts/perf/check.mjs` (the
+function `report.mjs` calls) over the PR's rebuilt `web/dist`, three identical
+samples, margin baseline x 0.05. Every timing and layout-shift baseline is
+unchanged. Not recorded with `make perf-container`; the figure is byte-exact.
+The same change refreshes the 56 desktop visual goldens whose appbar gains the
+Keys button and adds 2 new `keys-overlay` goldens pinning the open legend in
+light and dark, via `AF_UPDATE_GOLDENS=1 make perf-container`. Phone captures
+are untouched: Keys is desktop-only — on a phone the keybar is the input
+surface — so the button hides at the appbar breakpoint and the ⋯ disclosure
+stays empty there, keeping the #2458/#2227 mobile-appbar contract.
 
 ### Mermaid lazy chunk provenance (#6642)
 
