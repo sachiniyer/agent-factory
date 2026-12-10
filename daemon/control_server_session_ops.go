@@ -38,6 +38,11 @@ func (s *controlServer) archiveSessionGuarded(ctx context.Context, req *ArchiveS
 	resp.OK = true
 	resp.ArchivedPath = archivedPath
 	resp.ArchivedWorkspace = archived.ArchivedWorkspace
+	// The row the clients should see afterwards (#8260): the committed
+	// post-archive projection, narrowed like every other RPC row return
+	// (#6972) — and like the snapshot paths for a sandbox caller, which is
+	// applied in archiveSessionScoped.
+	resp.Instance = archived.ForClients()
 	return nil
 }
 

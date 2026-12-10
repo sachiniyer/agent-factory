@@ -359,7 +359,9 @@ var archiveSessionThroughDaemon = func(request daemon.ArchiveSessionRequest) (st
 	var workspace *session.ArchivedWorkspaceData
 	err := withDaemonHTTPMutation(func(c *apiclient.Client) error {
 		var e error
-		path, workspace, e = c.ArchiveSession(request)
+		// The returned row is for the CLI's record output (#8260); the TUI
+		// reconciles through its snapshot subscription instead.
+		path, workspace, _, e = c.ArchiveSession(request)
 		return e
 	})
 	return path, workspace, err

@@ -525,8 +525,9 @@ func (w *sandboxWorkspace) startAgentServer(timeout time.Duration) error {
 	// Put the session dir — which holds the `af` symlink — on the
 	// agent-server's PATH so the agent pane inherits `af` through the env
 	// filter (PATH rides the allowlist) and in-sandbox `af` commands work
-	// (#5571 W2.2, AR-02 PATH half). The VAR=val prefix sits inside the launch
-	// command, left of nohup, so the `& echo $!` tail is undisturbed.
+	// (#5571 W2.2, AR-02 PATH half). The VAR=val prefix sits inside each
+	// launch arm's command, so the detach scaffolding around them is
+	// undisturbed.
 	//
 	// The entry is panePathDir — ensurePanePathDir's colon-free spelling, the
 	// session dir itself or the af-owned indirection outside it. A ':' inside
@@ -546,21 +547,119 @@ func (w *sandboxWorkspace) startAgentServer(timeout time.Duration) error {
 	if !strings.HasPrefix(pathDir, "/") || strings.Contains(pathDir, ":") {
 		return fmt.Errorf("the session's PATH dir %q is unusable: a PATH entry must be an absolute path without ':'", pathDir)
 	}
-	// setsid, when the host has it, moves the agent-server into its own session
-	// (#5571 W1.4): it then outlives the provisioning ssh session's teardown,
-	// whose SIGHUP/session-kill nohup alone does not survive under
-	// KillUserProcesses=yes. It is a plain background child of this
-	// non-interactive shell — never a process-group leader — so setsid execs in
-	// place rather than forking, and `$!` below is still the agent-server's own
-	// PID, which the reap-side argv[0] identity check depends on. Hosts without
-	// setsid (macOS) keep the nohup-only launch.
-	// The setsid scratch is _af_d, inside the `_af*` namespace remoteenv.DeniedName
-	// reserves from injection (#8236): a plain `d` can be an operator's injected
-	// name — the env file exports it under `set -a` — and this line's `d=setsid`
-	// would then carry the launcher scratch INTO the agent-server's environment,
-	// replacing the operator's value (Codex on the credential review).
-	launch := fmt.Sprintf("_af_d=; if command -v setsid >/dev/null 2>&1; then _af_d=setsid; fi; PATH=%s:\"$PATH\" %s=%s nohup $_af_d %s >%s 2>%s </dev/null & echo $!",
-		shellQuote(pathDir), SessionPathDirEnv, shellQuote(pathDir), filteredInner, shellQuote(w.BannerPath()), shellQuote(w.LogPath()))
+	// The detached launch (#5571 W1.4). The provisioning ssh session's teardown
+	// — SIGHUP, and the session-scope kill KillUserProcesses=yes adds — must not
+	// take the agent-server with it, so the launch prefers a systemd user scope
+	// where a PERSISTENT user manager answers: a scope lives under user.slice
+	// inside user@UID.service, and logind stops that service UserStopDelaySec
+	// after the uid's LAST session closes unless the user lingers — the ssh
+	// session that provisioned is a logind session, so a non-lingering manager
+	// would answer the probe now and take the agent-server down ~10s later,
+	// the very loss this detach exists to prevent. The proof is the linger
+	// marker or `loginctl show-user -p Linger` — the same evidence
+	// pane_path_dir's XDG-runtime candidate requires, since both die at last
+	// logout without it; hosts with neither fall through to setsid.
+	// systemd-run --scope cannot report the child's pid via `$!` (it forks the
+	// command itself and only waits), so the scope child writes its own pid
+	// through a tmp+mv pidfile this script then reads: pid $$ is recorded
+	// BEFORE the exec so it names the exec'd af, and the rename publishes it
+	// complete or not at all. The --expand-environment=no probe mirrors
+	// internal/systemdunit.ScopePreamble's — expansion was added in systemd
+	// 254 and defaults ON for scopes in 258, where it would rewrite the
+	// payload's `$$` to a literal `$` before sh ever ran it; the option is
+	// omitted only where `systemd-run --help` proves it unknown. A scope that
+	// never reports is not silently bound — if its systemd-run is still
+	// alive, or a partial pidfile exists, the launch refuses rather than fall
+	// through beside an untracked child; a systemd-run that exited on its own
+	// wrote nothing and is a clean refusal, so the setsid arm still runs.
+	//
+	// The refusal's teardown has to reach the child systemd-run FORKED, not
+	// just the client: killing systemd-run does not propagate into the scope
+	// (that is the property the scope is for), so a forked-but-unscheduled
+	// child would publish and exec anyway — a detached agent-server no record
+	// names. Two covers close that: the child re-checks a cancel sentinel
+	// after the mv and before the exec (every child that has not yet run its
+	// payload exits on it), and the teardown re-reads BOTH publications after
+	// dropping the sentinel, SIGKILLing any pid they name that owns() proves
+	// session — never a bare kill on a number a file happened to hold. owns()
+	// matches the session's af path as a whole argv ELEMENT, true pre-exec
+	// (the reporter's positional args carry it) and post (argv[0] is it), so
+	// a reused pid can never satisfy it. The sentinel keeps its $$-unique
+	// name even after a refusal — a straggler from THIS attempt must still
+	// find it on whatever later run it finally wakes for.
+	//
+	// The setsid/nohup arm is the fallback for hosts with no persistent
+	// systemd user manager (containers, macOS, non-lingering users — W9.8
+	// owns refusing the rest): setsid execs the agent-server in place, moving
+	// it into its own session and out of this shell's process group, so `$!`
+	// stays the agent-server's own pid — the value the reap-side argv[0]
+	// identity check depends on. The poll's sd_live helper is a zombie-aware
+	// kill -0: systemd-run remains this shell's child until `wait` reaps it,
+	// and kill -0 answers true for a zombie.
+	launchPid := shellQuote(w.launchPIDPath())
+	// The cancel sentinel's name is unique to THIS launch attempt ($$ is the
+	// script's own pid), so a straggler child from a refused attempt can
+	// never confuse it with a later attempt's — and a later attempt's own
+	// rm never clears a predecessor's sentinel out from under a straggler.
+	cancel := shellQuote(w.launchPIDPath()+"-cancel.") + "$$"
+	// Every scratch variable in this script lives in the _af* namespace
+	// remoteenv.DeniedName reserves from injection (#8236): the env file the
+	// launch sources under `set -a` can export ANY non-reserved name —
+	// d, af_pid, rt, sd, i, n, h, f, s, tp, left, linger, nx, uid, expected —
+	// and a colliding scratch assignment keeps the export attribute and
+	// delivers the launcher's value, not the operator's, into the
+	// agent-server's environment (Codex on the credential review). Function
+	// names (sd_live, owns) are not variables — nothing can inject them.
+	launch := "_af_pid=\n" +
+		"sd_live() { kill -0 \"$1\" 2>/dev/null || return 1; _af_s=$(cat \"/proc/$1/stat\" 2>/dev/null) || return 0; _af_s=${_af_s##*) }; case \"$_af_s\" in \"Z \"*) return 1 ;; esac; return 0; }\n" +
+		"_af_expected=" + shellQuote(w.SessionDir+"/"+sshAfBinaryName) + "\n" +
+		"owns() { [ -r \"/proc/$1/cmdline\" ] || return 2; tr '\\000' '\\n' < \"/proc/$1/cmdline\" 2>/dev/null | grep -qxF -- \"$_af_expected\"; }\n" +
+		"_af_uid=$(id -u 2>/dev/null); _af_rt=\"${XDG_RUNTIME_DIR:-/run/user/$_af_uid}\"\n" +
+		"[ -S \"$_af_rt/systemd/private\" ] || _af_rt=\"/run/user/$_af_uid\"\n" +
+		"if [ -S \"$_af_rt/systemd/private\" ] && command -v systemd-run >/dev/null 2>&1; then\n" +
+		"  _af_linger=${AF_LINGER_FILE:-/var/lib/systemd/linger/$(id -un 2>/dev/null)}\n" +
+		"  if [ -f \"$_af_linger\" ] || [ \"$(loginctl show-user -p Linger 2>/dev/null)\" = \"Linger=yes\" ]; then\n" +
+		"    _af_nx=--expand-environment=no\n" +
+		"    if _af_h=$(systemd-run --help 2>/dev/null); then case \"$_af_h\" in *--expand-environment=*) ;; *) _af_nx=;; esac; fi\n" +
+		"    rm -f " + launchPid + " " + launchPid + ".tmp " + cancel + "\n" +
+		"    XDG_RUNTIME_DIR=\"$_af_rt\" PATH=" + shellQuote(pathDir) + ":\"$PATH\" " + SessionPathDirEnv + "=" + shellQuote(pathDir) +
+		" systemd-run --user --scope --quiet $_af_nx --unit=" + systemdUnitPart(w.SessionDir) + "-$$" +
+		" -- sh -c 'echo \"$$\" > \"$1.tmp\" && mv -f \"$1.tmp\" \"$1\" && shift && [ ! -f \"$1\" ] && shift && exec nohup \"$@\"' sh " + launchPid + " " + cancel + " " + filteredInner +
+		" >" + shellQuote(w.BannerPath()) + " 2>" + shellQuote(w.LogPath()) + " </dev/null &\n" +
+		"    _af_sd=$!\n" +
+		"    _af_n=0\n" +
+		"    while [ ! -s " + launchPid + " ] && sd_live \"$_af_sd\"; do _af_n=$((_af_n+1)); [ \"$_af_n\" -gt \"${AF_LAUNCH_PID_POLL:-100}\" ] && break; sleep 0.1; done\n" +
+		"    if [ -s " + launchPid + " ]; then _af_pid=$(cat " + launchPid + "); rm -f " + launchPid + " " + launchPid + ".tmp; fi\n" +
+		"    if [ -z \"$_af_pid\" ]; then\n" +
+		"      if [ -s " + launchPid + ".tmp ] || sd_live \"$_af_sd\"; then\n" +
+		// Sentinel first: a child still pre-check exits on it; one already
+		// past it published its pid and the re-read below reaches it.
+		"        : > " + cancel + "; kill -9 \"$_af_sd\" 2>/dev/null\n" +
+		"        _af_i=0\n" +
+		"        while [ \"$_af_i\" -lt 20 ]; do _af_left=\n" +
+		"          for _af_f in " + launchPid + " " + launchPid + ".tmp; do\n" +
+		"            _af_tp=$(cat \"$_af_f\" 2>/dev/null)\n" +
+		"            case \"$_af_tp\" in ''|*[!0-9]*|0*) ;; *)\n" +
+		"              if kill -0 \"$_af_tp\" 2>/dev/null; then owns \"$_af_tp\" && kill -9 \"$_af_tp\" 2>/dev/null || _af_left=1; fi ;; esac\n" +
+		"          done\n" +
+		"          [ -z \"$_af_left\" ] && break\n" +
+		"          sleep 0.1; _af_i=$((_af_i+1))\n" +
+		"        done\n" +
+		"        rm -f " + launchPid + " " + launchPid + ".tmp\n" +
+		"        echo \"af: the agent-server's systemd user scope was accepted but its pid could not be proven — the scope and its child were torn down\"\n" +
+		"        exit 1\n" +
+		"      fi\n" +
+		"      wait \"$_af_sd\" 2>/dev/null\n" +
+		"    fi\n" +
+		"  fi\n" +
+		"fi\n" +
+		"if [ -z \"$_af_pid\" ]; then\n" +
+		"  _af_d=; if command -v setsid >/dev/null 2>&1; then _af_d=setsid; fi\n" +
+		"  PATH=" + shellQuote(pathDir) + ":\"$PATH\" " + SessionPathDirEnv + "=" + shellQuote(pathDir) + " nohup $_af_d " + filteredInner +
+		" >" + shellQuote(w.BannerPath()) + " 2>>" + shellQuote(w.LogPath()) + " </dev/null & _af_pid=$!\n" +
+		"fi\n" +
+		"echo \"$_af_pid\""
+
 	// The runtime-identity env is unconditional — every W1.1 provision writes
 	// af-identity.env before this point. AF_TOKEN_REF must land in the
 	// agent-server's exec-time environment so the persisted identity's host-side
@@ -586,10 +685,11 @@ func (w *sandboxWorkspace) startAgentServer(timeout time.Duration) error {
 		// the filtered re-exec carries them through to the agent.
 		//
 		// SEPARATED BY ";" AND NOT "&&", which is load-bearing (#3012 review).
-		// `launch` ends in "... & echo $!", and `&` is a list separator that
-		// backgrounds everything to its LEFT in the AND-list — so chaining the setup
-		// with && made the whole chain one asynchronous job and `$!` reported the
-		// subshell instead of the agent-server. Teardown then compares that PID's
+		// `launch` reports its background pid on the last line, and `&` is a
+		// list separator that backgrounds everything to its LEFT in the AND-list
+		// — so chaining the setup with && made the whole chain one asynchronous
+		// job and the report named the subshell instead of the agent-server.
+		// Teardown then compares that PID's
 		// argv against the session's af path, sees a shell (or a process already
 		// gone), treats it as reused/absent, removes the session directory, and
 		// leaves the real agent-server running. Measured: under bash the reported
@@ -752,6 +852,35 @@ func (w *sandboxWorkspace) readBanner(pollTimeout, pollInterval, stepTimeout tim
 func (w *sandboxWorkspace) WorkspacePath() string { return w.SessionDir + "/" + sshWorkspaceSubdir }
 func (w *sandboxWorkspace) AfPath() string        { return w.SessionDir + "/" + sshAfBinaryName }
 func (w *sandboxWorkspace) BannerPath() string    { return w.SessionDir + "/" + sshBannerName }
+
+// launchPIDPath is the scratch file the detached launch's systemd-scope child
+// publishes its own pid through (tmp+mv): systemd-run --scope forks the
+// command itself, so `$!` names systemd-run, never the agent-server (#5571
+// W1.4). It is launch scaffolding, read and removed by the launching script —
+// distinct from agentServerPIDName, the host's durable record of the newest
+// server pid a restart must be able to prove dead.
+func (w *sandboxWorkspace) launchPIDPath() string { return w.SessionDir + "/agent-server.launch-pid" }
+
+// systemdUnitPart renders the session-dir basename into something a systemd
+// unit name accepts (ASCII letters, digits and ./_-), so `systemctl --user
+// list-units` names which session a scope belongs to.
+func systemdUnitPart(sessionDir string) string {
+	base := strings.Trim(filepath.Base(sessionDir), ".-")
+	var b strings.Builder
+	for _, r := range base {
+		switch {
+		case r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '.' || r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('-')
+		}
+	}
+	name := "af-agent-server-" + b.String()
+	if len(name) > 200 {
+		name = name[:200]
+	}
+	return name
+}
 
 // CallbackEnvPath is the 0600 file holding AF_DAEMON_URL/AF_DAEMON_TOKEN. It sits
 // under SessionDir so the existing one-`rm -rf` teardown reaps the credential

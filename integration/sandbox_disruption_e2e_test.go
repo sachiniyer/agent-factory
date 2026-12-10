@@ -60,14 +60,18 @@ const leftoverScanScript = `for p in /proc/[0-9]*; do pid=${p#/proc/}; ` +
 // TestSandboxDisruptionsE2E is the W10.4 regression net (epic #5571): the same
 // real daemon and containerized sshd host as TestSandboxDaemonE2E, but the point
 // is what survives a disruption, not the happy lifecycle. One live session takes
-// three hits in turn:
+// four hits in turn:
 //
 //  1. The daemon restarts mid-session. The SAME agent-server process, the same
 //     tab roster and the conversation stay live, and nothing is re-provisioned.
 //  2. The daemon-to-sandbox ssh connection is killed. The session reconnects with
 //     no operator action, the agent-server is still the same process, and a new
 //     prompt round-trips.
-//  3. The session is archived (the workspace is preserved), the host and the
+//  3. The agent-server is SIGKILLed while the session's af link names an OLDER
+//     build. The reattach relaunches it, sees the skew, and upgrades it in
+//     place to the daemon's version — the tmux session is re-adopted and the
+//     agent's own process (pid) is untouched (W1.4).
+//  4. The session is archived (the workspace is preserved), the host and the
 //     daemon restart, and restore hands back the SAME workspace byte for byte:
 //     HEAD, a staged file, an unstaged edit, an untracked file and an ignored
 //     one (W8.5/W8.6).
@@ -247,6 +251,16 @@ func TestSandboxDisruptionsE2E(t *testing.T) {
 	if dirs == "" || !strings.HasSuffix(tabs, ":dev") {
 		t.Fatalf("setup: session dirs %q, roster %q", dirs, tabs)
 	}
+	// W1.4's detach: the provisioning ssh session is long gone, and the
+	// agent-server is its own session leader re-parented to init — never a
+	// child of a session whose teardown could have reached it.
+	if pidPart, _, _ := strings.Cut(server, ":"); true {
+		fields := strings.Fields(host.execOK(t,
+			`awk '{sub(/^.*\) /,""); print $2, $4}' /proc/`+pidPart+`/stat`))
+		if len(fields) != 2 || fields[0] != "1" || fields[1] != pidPart {
+			t.Fatalf("the agent-server is not detached (want ppid=1 sid=pid): ppid=%s sid=%s", fields[0], fields[1])
+		}
+	}
 
 	// --- 1. daemon restart mid-session ------------------------------------------
 	stopDaemons(t, afBin, home)
@@ -318,7 +332,64 @@ func TestSandboxDisruptionsE2E(t *testing.T) {
 		t.Fatalf("tunnel loss re-provisioned the session: dirs %q -> %q", dirs, got)
 	}
 
-	// --- 3. archive-preserve, restart the host and the daemon, restore ----------
+	// --- 3. SIGKILL the agent-server on a skewed build: restart + upgrade -------
+	// W1.4: a crashed agent-server restarts on the next probe and re-adopts its
+	// tmux without re-running the agent, and the same path upgrades it in place
+	// to the daemon's build. Repoint the session's af link at an OLDER-stamped
+	// build and SIGKILL the server — the crash restart relaunches the OLD
+	// binary, the health probe reads the skew, and the upgrade replaces it —
+	// while the agent's own process never dies, so its pid must not change.
+	agentPane := func() string {
+		return host.exec(t, `for s in /tmp/tmux-*/default; do tmux -S "$s" list-panes -a -F '#{pane_pid} #{pane_current_command}' 2>/dev/null; done | awk '$2=="cat"{print $1}'`)
+	}
+	agentPID := agentPane()
+	if agentPID == "" {
+		t.Fatalf("setup: no agent pane (the stub's cat) found in the sandbox tmux")
+	}
+	oldBin := buildStaticBinaryVersion(t, "0.0.0-e2e-old")
+	runExternal(t, "", "docker", "cp", oldBin, host.container+":/root/.af-bin/af-e2e-old")
+	host.execOK(t, "chmod +x /root/.af-bin/af-e2e-old && d=$(ls -d /root/.af-sessions/*/ | head -1) && ln -sfn /root/.af-bin/af-e2e-old ${d}af")
+	serverPID, _, _ := strings.Cut(server, ":")
+	oldServer := server
+	host.execOK(t, "kill -9 "+serverPID)
+
+	stopDaemons(t, afBin, home)
+	h.startDaemon()
+	waitFor(t, "the session to be live again after the agent-server crash", 240*time.Second, func() bool {
+		return live() && len(agentServers()) > 0
+	})
+	server = wantSingleAgentServer("agent-server crash")
+	if server == oldServer {
+		t.Fatalf("the SIGKILLed agent-server %s is still the live one", oldServer)
+	}
+	// The banner proves the replacement is the daemon's own build — the skewed
+	// restart was upgraded in place, not just relaunched as the old binary.
+	// It is rewritten on each launch (the crash restart briefly writes the OLD
+	// stamp before the upgrade replaces it), so poll for the daemon's.
+	afVersion := func() string {
+		out, err := exec.Command(afBin, "version").Output()
+		if err != nil {
+			t.Fatalf("af version failed: %v", err)
+		}
+		f := strings.Fields(strings.TrimSpace(string(out)))
+		if len(f) < 3 {
+			t.Fatalf("unparseable af version output %q", out)
+		}
+		return f[2]
+	}
+	waitFor(t, "the upgraded agent-server's banner to report the daemon's build", 60*time.Second, func() bool {
+		return strings.Contains(host.exec(t, "cat /root/.af-sessions/*/agent-server.json 2>/dev/null"),
+			`"version":"`+afVersion()+`"`)
+	})
+	if got := agentPane(); got != agentPID {
+		t.Fatalf("the crash+upgrade re-ran the agent: pane pid %s -> %s", agentPID, got)
+	}
+	if !strings.Contains(preview(), "after-tunnel-loss-marker") {
+		t.Fatalf("the conversation did not survive the agent-server crash; preview:\n%s", preview())
+	}
+	prompt("after-crash-marker")
+
+	// --- 4. archive-preserve, restart the host and the daemon, restore ----------
 	// A host restart kills every process on it (the agent-server included) but the
 	// container filesystem survives, so the preserved workspace is still there.
 	// Archive keeps it (W8.5) and restore reattaches it (W8.6, #5947) instead of

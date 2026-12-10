@@ -348,8 +348,8 @@ func TestDaemonRoutedTitleVerbs_CwdScopedMissNamesTheProject(t *testing.T) {
 			name: "archive",
 			install: func(t *testing.T, miss missFn) {
 				prev := archiveSessionViaDaemon
-				archiveSessionViaDaemon = func(req daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, error) {
-					return "", nil, miss(req.Title, req.RepoID)
+				archiveSessionViaDaemon = func(req daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, session.InstanceData, error) {
+					return "", nil, session.InstanceData{}, miss(req.Title, req.RepoID)
 				}
 				t.Cleanup(func() { archiveSessionViaDaemon = prev })
 			},
