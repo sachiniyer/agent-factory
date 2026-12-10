@@ -496,8 +496,10 @@ func worktreePathOf(gw *git.GitWorktree) string {
 	// nothing for it. There is no destructive action to protect, while the path
 	// is exactly where the user's own shell normally sits: gating on it would
 	// refuse the kill and retain the tombstoned record indefinitely, over a
-	// process that was never in danger (Codex on #3001).
-	if gw.IsExternalWorktree() {
+	// process that was never in danger (Codex on #3001). A seeded workspace
+	// (#5571 W11) leaves the same way — the checkout is the provisioner's, and
+	// nothing in teardown mutates it — so it names no teardown target either.
+	if gw.IsExternalWorktree() || gw.IsSeededWorkspace() {
 		return ""
 	}
 	return gw.GetWorktreePath()

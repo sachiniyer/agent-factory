@@ -55,6 +55,14 @@ type hookProvisionRecord struct {
 	// ("ssh-ed25519 AAAA…"). REQUIRED, and the heart of the contract — see
 	// hookProvisionKnownHosts.
 	HostKey string `json:"host_key"`
+	// WorkspaceSeed names an existing git checkout ON THE PROVISIONED HOST
+	// (#5571 W11): af adopts it as the session's workspace instead of
+	// cold-cloning origin — the point of a snapshot that already has the
+	// project and its build outputs. Optional; empty is the ordinary clone.
+	// Verification before it is used lives in session/sandbox_seed.go and
+	// refuses a path that is missing, relative, unwritable, not a work tree,
+	// on a different origin, or carrying uncommitted changes.
+	WorkspaceSeed string `json:"workspace_seed,omitempty"`
 }
 
 // parseHookProvisionRecord reads provision_cmd's stdout, which by contract holds
@@ -328,6 +336,7 @@ func (p *hookProvisioner) provisionHost() (ProvisionResult, error) {
 	// provisioning from transport.
 	sp := newHookSandboxProvisioner(p.spec, hookProvisionSSHCommand(knownHosts, &pinned), afBin, p.program)
 	sp.sandboxBinary = p.sandboxBinary
+	sp.spec.WorkspaceSeed = strings.TrimSpace(record.WorkspaceSeed)
 	res, err := sp.provision()
 	if err != nil {
 		// sp owns LOCAL state the hook cleanup cannot touch: a tunnel child whose

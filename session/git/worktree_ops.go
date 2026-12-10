@@ -24,6 +24,31 @@ func (g *GitWorktree) Setup() error {
 		return nil
 	}
 
+	// A seeded workspace (provision_cmd's "workspace_seed", #5571 W11) is a
+	// checkout the provisioning daemon already fetched origin into and
+	// switched to this session's branch. There is no worktree to add — the
+	// seed IS the workspace — and `git worktree add` would fail on a branch
+	// already checked out here. But unlike an external worktree this IS af's
+	// session workspace, so the staged setup payload and post_worktree_commands
+	// still run in it, exactly as they would in a fresh clone's linked
+	// worktree: an incremental `make dev_install` lands on the build outputs
+	// the seed exists to preserve.
+	if g.seededWorkspace {
+		baseRef := g.resolveOriginHead()
+		if baseRef == "" {
+			baseRef = "HEAD"
+		}
+		if output, err := g.runGitCommand(g.repoPath, "merge-base", baseRef, g.branchName); err == nil {
+			g.baseCommitSHA = strings.TrimSpace(output)
+		} else if output, err := g.runGitCommand(g.worktreePath, "rev-parse", "HEAD"); err == nil {
+			g.baseCommitSHA = strings.TrimSpace(output)
+		}
+		g.markWorktreePlaced()
+		g.applySetupOverlay()
+		g.hooksDone = g.runHooks()
+		return nil
+	}
+
 	// Ensure worktrees directory exists early (can be done in parallel with branch check)
 	if g.worktreeDir == "" {
 		return fmt.Errorf("failed to get worktree directory: empty worktree directory")
@@ -679,8 +704,14 @@ func (g *GitWorktree) cleanup(allowUnregisteredRemoval bool) (state CleanupState
 		return r.state(), errors.Join(r.errs...)
 	}
 
-	// For external worktrees, don't remove the worktree or delete the branch
-	if g.externalWorktree {
+	// For external worktrees, don't remove the worktree or delete the branch.
+	// A seeded workspace (#5571 W11) gets the same leave: its checkout and
+	// branch belong to the provisioner's snapshot, not to af — `git worktree
+	// remove` on the repo's own main checkout would fail anyway, and force-
+	// deleting the tree is exactly what the snapshot's owner does not want.
+	// The hook join above still ran, so a returning cleanup has no hook work
+	// left in flight.
+	if g.externalWorktree || g.seededWorkspace {
 		return r.state(), nil
 	}
 	// Retained archive trees are owned only by archive_report. Consume them before

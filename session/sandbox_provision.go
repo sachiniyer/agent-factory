@@ -96,6 +96,13 @@ type sandboxWorkspace struct {
 
 	// adoptedWorktree is the linked worktree an adopting launch binds (W8.6).
 	adoptedWorktree string
+
+	// seedPath is the adopted pre-seeded checkout (#5571 W11), set by
+	// adoptWorkspaceSeed once verification and the branch checkout succeed.
+	// It lives OUTSIDE SessionDir — the provisioner's snapshot owns it — and
+	// takes over as WorkspacePath so the agent-server and every later step
+	// run against it instead of a SessionDir clone.
+	seedPath string
 }
 
 // bannerJSON is the one JSON line `af agent-server` prints on startup — addr,
@@ -614,6 +621,14 @@ func (w *sandboxWorkspace) agentServerCommand() (string, error) {
 	if w.adoptedWorktree != "" {
 		args = append(args, "--adopt-worktree", w.adoptedWorktree)
 	}
+	// An adopted seed binds the same path as the session's worktree — not only
+	// the repo the agent-server worktrees from — so the in-sandbox backend
+	// attaches to it instead of `git worktree add`-ing a second checkout that
+	// would sit empty of the build outputs the seed exists to keep
+	// (session/git.NewGitWorktreeSeeded).
+	if w.seedPath != "" {
+		args = append(args, "--seed-worktree", w.seedPath)
+	}
 	if len(w.spec.AgentPolicy) > 0 {
 		args = append(args, "--policy-file", w.PolicyPath())
 	}
@@ -732,9 +747,17 @@ func (w *sandboxWorkspace) readBanner(pollTimeout, pollInterval, stepTimeout tim
 	}
 }
 
-func (w *sandboxWorkspace) WorkspacePath() string { return w.SessionDir + "/" + sshWorkspaceSubdir }
-func (w *sandboxWorkspace) AfPath() string        { return w.SessionDir + "/" + sshAfBinaryName }
-func (w *sandboxWorkspace) BannerPath() string    { return w.SessionDir + "/" + sshBannerName }
+// WorkspacePath is the session workspace's location: the clone inside the
+// session directory, or the adopted seed's own path when provision_cmd named
+// one — the seed IS the workspace, not a staging area to copy out of.
+func (w *sandboxWorkspace) WorkspacePath() string {
+	if w.seedPath != "" {
+		return w.seedPath
+	}
+	return w.SessionDir + "/" + sshWorkspaceSubdir
+}
+func (w *sandboxWorkspace) AfPath() string     { return w.SessionDir + "/" + sshAfBinaryName }
+func (w *sandboxWorkspace) BannerPath() string { return w.SessionDir + "/" + sshBannerName }
 
 // CallbackEnvPath is the 0600 file holding AF_DAEMON_URL/AF_DAEMON_TOKEN. It sits
 // under SessionDir so the existing one-`rm -rf` teardown reaps the credential

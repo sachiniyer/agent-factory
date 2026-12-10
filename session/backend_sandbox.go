@@ -324,9 +324,13 @@ func (p *sandboxProvisioner) provision() (ProvisionResult, error) {
 		p.panePathDir = w.panePathDir
 	}
 	if p.spec.Adopt == nil {
-		// The identity is repo-local (#5571 W2.7), so it is written after the clone
-		// that creates the repository.
-		if err := w.cloneWorkspace(sshProvisionStepTimeout, sshShortStepTimeout); err != nil {
+		// The identity is repo-local (#5571 W2.7), so it is written after the
+		// clone — or the verified seed — creates the repository it lands in.
+		if w.spec.WorkspaceSeed != "" {
+			if err := w.adoptWorkspaceSeed(sshProvisionStepTimeout, sshShortStepTimeout); err != nil {
+				return ProvisionResult{}, p.sandboxWriteErr(err)
+			}
+		} else if err := w.cloneWorkspace(sshProvisionStepTimeout, sshShortStepTimeout); err != nil {
 			return ProvisionResult{}, p.sandboxWriteErr(err)
 		}
 		if err := w.configureGit(sshShortStepTimeout); err != nil {

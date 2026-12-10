@@ -19,6 +19,13 @@ func (i *Instance) newWorktreeHandle() (*git.GitWorktree, string, error) {
 		// branch. The worktree is external, so Setup() below is a no-op
 		// and Cleanup()/Kill never removes the user's tree or branch.
 		gitWorktree, branchName, err = git.NewGitWorktreeInPlace(i.Path)
+	} else if i.seedWorktree != "" {
+		// --seed-worktree: bind the pre-seeded checkout the provisioning
+		// daemon adopted (#5571 W11). It is already on the session branch,
+		// so Setup() runs only the setup overlay and post-worktree hooks;
+		// cleanup leaves the checkout for the snapshot's owner.
+		gitWorktree, err = git.NewGitWorktreeSeeded(i.seedWorktree, i.Title, i.branchName)
+		branchName = i.branchName
 	} else {
 		branchPrefix := i.branchPrefix
 		if i.branchName == "" && !i.branchPrefixResolved {

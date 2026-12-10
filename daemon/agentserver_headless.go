@@ -146,6 +146,13 @@ type AgentServerOptions struct {
 	// creating one (#5571 W8.6). The provisioning daemon proved it present and on
 	// Branch before starting this process.
 	AdoptWorktree string
+	// SeedWorktree is a pre-seeded checkout the provisioning daemon adopted as
+	// the session's workspace (provision_cmd's "workspace_seed", #5571 W11):
+	// already verified, fetched, and checked out on Branch. The in-sandbox
+	// backend binds it as the session's worktree — running post_worktree_commands
+	// in it like any fresh workspace — rather than `git worktree add`-ing a
+	// second checkout empty of the build outputs the seed exists to keep.
+	SeedWorktree string
 	// PolicyFile is the daemon-resolved operator policy (config.AgentPolicy).
 	// When set, this process answers every config read from it and never reads
 	// or creates anything under its own host's af home (#5571 W2.5); a file it
@@ -308,6 +315,9 @@ func RunAgentServer(opts AgentServerOptions, stdout io.Writer) error {
 		// like the host daemon's. NewGitWorktree must not reload a later save.
 		BranchPrefix: &branchPrefix,
 		BranchName:   opts.Branch,
+		// A seeded provision binds the checkout the daemon adopted rather than
+		// deriving a fresh worktree placement (#5571 W11).
+		SeedWorktree: opts.SeedWorktree,
 		// The in-sandbox agent-server ALWAYS runs the local runtime (tmux + git
 		// worktree against RepoPath) — it IS the sandbox (§1.2). Force it explicitly
 		// so a workspace whose repo config declares backend=docker/ssh/hook does

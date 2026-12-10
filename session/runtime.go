@@ -132,6 +132,16 @@ type ProvisionSpec struct {
 	// Only off-box runtimes (docker/ssh/hook) honor it; the in-process local
 	// runtime never clones, so it is a no-op there.
 	RestoreBranch string
+	// WorkspaceSeed, when set, names an existing git checkout on the target the
+	// provision adopts INSTEAD of cloning (#5571 W11): after the seed is
+	// verified (absolute path, a git work tree, origin URL matching CloneURL
+	// after normalization, ssh-user writable, and no uncommitted changes), af
+	// fetches origin in it, checks out the session's branch — created from the
+	// default-branch head on a fresh create, the archived branch on restore —
+	// and updates submodules, leaving untracked build outputs in place. Only
+	// the hook runtime sets it, from provision_cmd's "workspace_seed" field;
+	// see docs/remote-hooks.md and session/sandbox_seed.go.
+	WorkspaceSeed string
 	// GitUserName and GitUserEmail are the operator's committer identity on the
 	// daemon host, written into the off-box workspace's repo-local git config
 	// (#5571 W2.7). Empty falls back to a placeholder identity.

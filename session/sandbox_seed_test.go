@@ -1,6 +1,7 @@
 package session
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -9,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -275,4 +277,554 @@ func TestSeedFromBundleIntoUnbornHeadDifferentBranch(t *testing.T) {
 	wt := assertWorktreeAddOK(t, ws, "af/task")
 	require.FileExists(t, filepath.Join(wt, "a.txt"))
 	require.FileExists(t, filepath.Join(wt, "b.txt"))
+}
+
+// =====================================================================
+// #5571 W11: provision_cmd's "workspace_seed" — adopting the pre-seeded
+// checkout a provisioned host already holds instead of cold-cloning origin.
+//
+// The adopt path is exercised against REAL repositories through localShell: a
+// scripted remote could only restate the check/adopt scripts, while these
+// prove the scripts do what they claim against live git state. Verdicts a
+// test cannot stage without root (unwritable) or that name no git state are
+// pinned at the verdict parser.
+// =====================================================================
+
+// seedRecordingShell runs each script in a real local sh like localShell and
+// records it, so an adopt test can prove a refused seed was never fetched
+// into.
+type seedRecordingShell struct {
+	localShell
+	scripts []string
+}
+
+func (s *seedRecordingShell) Run(timeout time.Duration, script string, stdin io.Reader, combined bool) ([]byte, error) {
+	s.scripts = append(s.scripts, script)
+	return s.localShell.Run(timeout, script, stdin, combined)
+}
+
+// newSeedRepo builds a bare origin plus two clones: a "work" clone the test
+// commits through, and the "seed" clone af will be asked to adopt — the
+// checkout a provision_cmd record's workspace_seed names.
+func newSeedRepo(t *testing.T) (origin, work, seed string) {
+	t.Helper()
+	root := t.TempDir()
+	origin = filepath.Join(root, "origin.git")
+	work = filepath.Join(root, "work")
+	seed = filepath.Join(root, "seed")
+	gitIn(t, root, "init", "--bare", "-b", "main", "origin.git")
+	gitIn(t, root, "clone", "origin.git", "work")
+	writeFile(t, work, "main.go", "package main\n")
+	gitIn(t, work, "add", "main.go")
+	gitIn(t, work, "commit", "-q", "-m", "initial")
+	gitIn(t, work, "push", "-q", "origin", "main")
+	gitIn(t, root, "clone", "origin.git", "seed")
+	return origin, work, seed
+}
+
+func TestAdoptWorkspaceSeedCreatesSessionBranchAtOriginHead(t *testing.T) {
+	origin, _, seed := newSeedRepo(t)
+	originHead := gitIn(t, origin, "rev-parse", "refs/heads/main")
+
+	w := &sandboxWorkspace{
+		shell: localShell{},
+		spec: ProvisionSpec{
+			CloneURL:      origin,
+			WorkspaceSeed: seed,
+			Branch:        "siyer/w11-seed",
+		},
+	}
+	require.NoError(t, w.adoptWorkspaceSeed(time.Minute, 10*time.Second))
+
+	assert.Equal(t, seed, w.seedPath)
+	assert.Equal(t, seed, w.WorkspacePath(), "the adopted seed IS the workspace")
+	assert.Equal(t, "siyer/w11-seed", gitIn(t, seed, "rev-parse", "--abbrev-ref", "HEAD"),
+		"the session branch must be checked out in the seed")
+	assert.Equal(t, originHead, gitIn(t, seed, "rev-parse", "HEAD"),
+		"created at the default branch head, like the clone it replaces")
+	assertCleanWorktree(t, seed)
+}
+
+// Build outputs are untracked files — node_modules, dist, the whole reason a
+// snapshot seed is worth adopting. They must not count as dirt, and the adopt
+// must leave them in place.
+func TestAdoptWorkspaceSeedLeavesUntrackedOutputs(t *testing.T) {
+	origin, _, seed := newSeedRepo(t)
+	require.NoError(t, os.MkdirAll(filepath.Join(seed, "node_modules", "dep"), 0o755))
+	writeFile(t, filepath.Join(seed, "node_modules", "dep"), "index.js", "// built\n")
+
+	w := &sandboxWorkspace{
+		shell: localShell{},
+		spec: ProvisionSpec{
+			CloneURL:      origin,
+			WorkspaceSeed: seed,
+			Branch:        "siyer/w11-seed",
+		},
+	}
+	require.NoError(t, w.adoptWorkspaceSeed(time.Minute, 10*time.Second))
+	assert.FileExists(t, filepath.Join(seed, "node_modules", "dep", "index.js"),
+		"untracked build outputs survive the adopt — they are what makes the seed worth keeping")
+}
+
+func TestAdoptWorkspaceSeedRestoresArchivedBranch(t *testing.T) {
+	origin, work, seed := newSeedRepo(t)
+	// The archived session branch: one commit past main, pushed to origin.
+	gitIn(t, work, "checkout", "-q", "-b", "siyer/w11-archived")
+	writeFile(t, work, "session.go", "package main\n")
+	gitIn(t, work, "add", "session.go")
+	gitIn(t, work, "commit", "-q", "-m", "session work")
+	archivedTip := gitIn(t, work, "rev-parse", "HEAD")
+	gitIn(t, work, "push", "-q", "origin", "siyer/w11-archived")
+
+	w := &sandboxWorkspace{
+		shell: localShell{},
+		spec: ProvisionSpec{
+			CloneURL:      origin,
+			WorkspaceSeed: seed,
+			Branch:        "siyer/w11-archived",
+			RestoreBranch: "siyer/w11-archived",
+		},
+	}
+	require.NoError(t, w.adoptWorkspaceSeed(time.Minute, 10*time.Second))
+	assert.Equal(t, "siyer/w11-archived", gitIn(t, seed, "rev-parse", "--abbrev-ref", "HEAD"),
+		"restore must check out the archived branch, not the default head")
+	assert.Equal(t, archivedTip, gitIn(t, seed, "rev-parse", "HEAD"))
+	assert.FileExists(t, filepath.Join(seed, "session.go"))
+}
+
+// A seed can hold a local branch of the session's name that is strictly
+// behind origin's tip (the snapshot predates a push). Adopting fast-forwards
+// it rather than refusing or silently staying behind.
+func TestAdoptWorkspaceSeedRestoreFastForwardsALaggingLocalBranch(t *testing.T) {
+	origin, work, seed := newSeedRepo(t)
+	gitIn(t, work, "checkout", "-q", "-b", "siyer/w11-archived")
+	writeFile(t, work, "a.go", "package main\n")
+	gitIn(t, work, "add", "a.go")
+	gitIn(t, work, "commit", "-q", "-m", "first")
+	first := gitIn(t, work, "rev-parse", "HEAD")
+	gitIn(t, work, "push", "-q", "origin", "siyer/w11-archived")
+
+	// The seed's local copy of the branch sits at the FIRST commit…
+	gitIn(t, seed, "fetch", "-q", "origin")
+	gitIn(t, seed, "branch", "siyer/w11-archived", first)
+
+	// …while origin has since gained a second.
+	writeFile(t, work, "b.go", "package main\n")
+	gitIn(t, work, "add", "b.go")
+	gitIn(t, work, "commit", "-q", "-m", "second")
+	second := gitIn(t, work, "rev-parse", "HEAD")
+	gitIn(t, work, "push", "-q", "origin", "siyer/w11-archived")
+
+	w := &sandboxWorkspace{
+		shell: localShell{},
+		spec: ProvisionSpec{
+			CloneURL:      origin,
+			WorkspaceSeed: seed,
+			Branch:        "siyer/w11-archived",
+			RestoreBranch: "siyer/w11-archived",
+		},
+	}
+	require.NoError(t, w.adoptWorkspaceSeed(time.Minute, 10*time.Second))
+	assert.Equal(t, second, gitIn(t, seed, "rev-parse", "HEAD"),
+		"a strictly-behind local branch fast-forwards to origin's tip")
+	assert.Equal(t, "siyer/w11-archived", gitIn(t, seed, "rev-parse", "--abbrev-ref", "HEAD"))
+}
+
+// The one refusal in the restore arm: a seed-side branch tip with commits
+// origin lacks is work af cannot account for — never overwritten.
+func TestAdoptWorkspaceSeedRestoreRefusesADivergedLocalBranch(t *testing.T) {
+	origin, work, seed := newSeedRepo(t)
+	gitIn(t, work, "checkout", "-q", "-b", "siyer/w11-archived")
+	writeFile(t, work, "a.go", "package main\n")
+	gitIn(t, work, "add", "a.go")
+	gitIn(t, work, "commit", "-q", "-m", "archived")
+	gitIn(t, work, "push", "-q", "origin", "siyer/w11-archived")
+
+	// The seed's local branch carries a commit origin never saw.
+	gitIn(t, seed, "fetch", "-q", "origin")
+	gitIn(t, seed, "checkout", "-q", "-b", "siyer/w11-archived", "origin/siyer/w11-archived")
+	writeFile(t, seed, "local.go", "package main\n")
+	gitIn(t, seed, "add", "local.go")
+	gitIn(t, seed, "commit", "-q", "-m", "unpushed")
+	diverged := gitIn(t, seed, "rev-parse", "HEAD")
+
+	w := &sandboxWorkspace{
+		shell: localShell{},
+		spec: ProvisionSpec{
+			CloneURL:      origin,
+			WorkspaceSeed: seed,
+			Branch:        "siyer/w11-archived",
+			RestoreBranch: "siyer/w11-archived",
+		},
+	}
+	err := w.adoptWorkspaceSeed(time.Minute, 10*time.Second)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "has commits origin/siyer/w11-archived does not contain")
+	assert.Equal(t, diverged, gitIn(t, seed, "rev-parse", "siyer/w11-archived"),
+		"the diverged commit must survive the refusal untouched")
+	assert.Empty(t, w.seedPath)
+}
+
+// A leftover local branch with the session's name makes the create-arm
+// checkout fail loudly rather than attach to a different session's state.
+func TestAdoptWorkspaceSeedCreateRefusesALeftoverBranch(t *testing.T) {
+	origin, _, seed := newSeedRepo(t)
+	gitIn(t, seed, "branch", "siyer/w11-seed")
+
+	w := &sandboxWorkspace{
+		shell: localShell{},
+		spec: ProvisionSpec{
+			CloneURL:      origin,
+			WorkspaceSeed: seed,
+			Branch:        "siyer/w11-seed",
+		},
+	}
+	err := w.adoptWorkspaceSeed(time.Minute, 10*time.Second)
+	require.Error(t, err)
+	assert.Empty(t, w.seedPath, "a failed adopt must not report the seed adopted")
+}
+
+func TestAdoptWorkspaceSeedRefusesUncommittedChanges(t *testing.T) {
+	origin, _, seed := newSeedRepo(t)
+	before := gitIn(t, seed, "rev-parse", "HEAD")
+	writeFile(t, seed, "main.go", "package main // touched\n")
+
+	w := &sandboxWorkspace{
+		shell: localShell{},
+		spec: ProvisionSpec{
+			CloneURL:      origin,
+			WorkspaceSeed: seed,
+			Branch:        "siyer/w11-seed",
+		},
+	}
+	err := w.adoptWorkspaceSeed(time.Minute, 10*time.Second)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "has uncommitted changes")
+	assert.Equal(t, before, gitIn(t, seed, "rev-parse", "HEAD"),
+		"a refused seed is left exactly as found")
+	assert.Empty(t, w.seedPath)
+}
+
+func TestAdoptWorkspaceSeedRefusesADifferentOrigin(t *testing.T) {
+	origin, _, seed := newSeedRepo(t)
+	// Repoint the seed at an unrelated remote: the check must compare origins,
+	// not just find one.
+	gitIn(t, seed, "remote", "set-url", "origin", "https://other.invalid/corp/widgets.git")
+
+	shell := &seedRecordingShell{}
+	w := &sandboxWorkspace{
+		shell: shell,
+		spec: ProvisionSpec{
+			CloneURL:      origin,
+			WorkspaceSeed: seed,
+			Branch:        "siyer/w11-seed",
+		},
+	}
+	err := w.adoptWorkspaceSeed(time.Minute, 10*time.Second)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not this session's origin")
+	for _, script := range shell.scripts {
+		assert.NotContains(t, script, "git fetch origin",
+			"a refused seed is never fetched into")
+	}
+	assert.Empty(t, w.seedPath)
+}
+
+func TestAdoptWorkspaceSeedRefusesMissingAndRelativePaths(t *testing.T) {
+	w := &sandboxWorkspace{
+		shell: localShell{},
+		spec: ProvisionSpec{
+			CloneURL:      "/nonexistent/origin.git",
+			WorkspaceSeed: "/nonexistent/seed",
+			Branch:        "siyer/w11-seed",
+		},
+	}
+	err := w.adoptWorkspaceSeed(time.Minute, 10*time.Second)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "does not exist")
+
+	w.spec.WorkspaceSeed = "relative/seed"
+	err = w.adoptWorkspaceSeed(time.Minute, 10*time.Second)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not an absolute path")
+}
+
+// The verdicts a real host reports but a test cannot stage without root —
+// unwritable, not a repo, a plain file, a work tree with no origin — are
+// pinned at the parser so each refusal's message stays honest.
+func TestWorkspaceSeedCheckVerdictRefusals(t *testing.T) {
+	w := &sandboxWorkspace{spec: ProvisionSpec{CloneURL: "https://github.com/acme/widgets.git"}}
+	cases := []struct {
+		name     string
+		verdict  string
+		contains string
+	}{
+		{"missing", "MISSING\n", "does not exist"},
+		{"not a directory", "NOTDIR\n", "is not a directory"},
+		{"not a work tree", "NOTREPO\n", "is not a git working tree"},
+		{"unwritable", "NOWRITE\n", "is not writable"},
+		{"no origin", "NOORIGIN\n", "has no origin remote"},
+		{"dirty", "DIRTY\n", "has uncommitted changes"},
+		{"garbled", "all your base\n", "was not understood"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := w.workspaceSeedCheckVerdict("/workspace/detail", tc.verdict)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.contains)
+			assert.Contains(t, err.Error(), "/workspace/detail",
+				"every refusal names the seed path it was asked about")
+		})
+	}
+}
+
+// The origin comparison ignores the spellings that do not change which
+// repository a URL names — and never treats an unclassifiable answer as a
+// match.
+func TestSameGitRemoteURL(t *testing.T) {
+	for _, tc := range []struct {
+		a, b  string
+		equal bool
+	}{
+		{"https://github.com/acme/widgets.git", "git@github.com:acme/widgets.git", true},
+		{"https://github.com/acme/widgets", "git@github.com:acme/widgets", true},
+		{"ssh://git@github.com/acme/widgets.git", "https://github.com/acme/widgets", true},
+		{"git@github.com:acme/widgets.git", "git@github.com:acme/widgets/", true},
+		{"/srv/checkouts/widgets.git", "file:///srv/checkouts/widgets", true},
+		{"/srv/checkouts/widgets", "/srv/checkouts/widgets.git", true},
+		{"git@github.com:acme/widgets.git", "git@gitlab.com:acme/widgets.git", false},
+		{"https://github.com/acme/widgets.git", "https://github.com/acme/other.git", false},
+		{"", "https://github.com/acme/widgets.git", false},
+		{"", "", false},
+	} {
+		assert.Equal(t, tc.equal, sameGitRemoteURL(tc.a, tc.b), "%q vs %q", tc.a, tc.b)
+	}
+}
+
+// seedPipeline drives provisionHost end to end with a scripted remote: every
+// remote command is dispatched on its content, answered with the response its
+// step's contract expects, and recorded so the test can assert which steps
+// ran — or provably did not, since "no clone ran" is a property of the whole
+// stream.
+type seedPipeline struct {
+	scripts      []string
+	launchScript string
+	token        string
+}
+
+// newSeedPipeline wires a hookProvisioner through the newHookSandboxProvisioner
+// seam so provisionHost runs the REAL pipeline — prereqs, session dir,
+// workspace, git identity, binary stage, runtime identity, agent-server
+// launch, banner, tunnel — against this scriptable host.
+func newSeedPipeline(t *testing.T, spec ProvisionSpec, verdict string) (*hookProvisioner, *seedPipeline) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("AGENT_FACTORY_HOME", home)
+
+	// A stand-in for the daemon's own af binary; the staged-binary check
+	// answers with its real sha so the stream is skipped like a cache hit.
+	afBin := filepath.Join(t.TempDir(), "af")
+	require.NoError(t, os.WriteFile(afBin, []byte("fake-af-binary-for-tests"), 0o755))
+	wantSHA, err := sha256File(afBin)
+	require.NoError(t, err)
+	prevSelf := sshSelfBinary
+	sshSelfBinary = func() (string, error) { return afBin, nil }
+	t.Cleanup(func() { sshSelfBinary = prevSelf })
+	// verifyRemoteBinary gates on the daemon's own version string: pin it so a
+	// version another test in the package left set cannot fail this provision.
+	prevVersion := DaemonVersion()
+	SetDaemonVersion("0.0.0-seedtest")
+	t.Cleanup(func() { SetDaemonVersion(prevVersion) })
+
+	pipe := &seedPipeline{}
+	prev := newHookSandboxProvisioner
+	newHookSandboxProvisioner = func(spec ProvisionSpec, sshCmd, afBin, program string) *sandboxProvisioner {
+		sp := prev(spec, sshCmd, afBin, program)
+		sp.runCommandFn = func(_ time.Duration, script string, stdin io.Reader, _ bool) ([]byte, error) {
+			pipe.scripts = append(pipe.scripts, script)
+			switch {
+			case strings.HasPrefix(script, "if command -v git"):
+				return []byte("git=ok\ntmux=tmux 3.4\ngh=ok\n"), nil
+			case strings.Contains(script, "mktemp -d"):
+				return []byte("/remote/session\n"), nil
+			case strings.Contains(script, "pwd -P"):
+				return []byte("/remote/session\n"), nil
+			case strings.Contains(script, "--is-inside-work-tree"):
+				// The seed CHECK — the test's verdict is what the host reports.
+				return []byte(verdict), nil
+			case strings.Contains(script, "credential.") && strings.Contains(script, "config --local"):
+				return nil, nil
+			case strings.Contains(script, "git fetch origin"):
+				return nil, nil // the seed ADOPT
+			case strings.Contains(script, "clone "):
+				return nil, nil // a clone — recorded, asserted absent/present by the test
+			case strings.Contains(script, "config --local user.email"):
+				return nil, nil
+			case strings.HasPrefix(script, "uname -s; uname -m"):
+				return []byte("Linux\nx86_64\n"), nil
+			case strings.Contains(script, "sha256sum"):
+				return []byte(wantSHA + "\n"), nil
+			case strings.HasPrefix(script, "ln -sfn"):
+				return nil, nil
+			case strings.HasSuffix(strings.TrimSpace(script), " version"):
+				return []byte("agent-factory version 0.0.0-seedtest\n"), nil
+			case strings.Contains(script, "nohup"):
+				// The agent-server launch. Checked BEFORE the file cases: the
+				// same script sources af-identity.env and names the banner file
+				// in its redirects, so it contains those markers too.
+				pipe.launchScript = script
+				return []byte("4242\n"), nil
+			case strings.Contains(script, "af-server-token") || strings.Contains(script, "af-identity.env"):
+				if stdin != nil {
+					body, _ := io.ReadAll(stdin)
+					if strings.Contains(script, "af-server-token") {
+						pipe.token = strings.TrimSpace(string(body))
+					}
+				}
+				return nil, nil
+			case strings.Contains(script, "agent-server.json"):
+				return []byte(fmt.Sprintf(
+					`{"addr":"127.0.0.1:5001","token":%q,"title":"seed","version":"v0"}`+"\n%s\n",
+					pipe.token, remoteProcAlive)), nil
+			case strings.Contains(script, "AF_CAPACITY"):
+				return []byte("AF_CAPACITY_OK\n"), nil
+			default:
+				// The failure-path reap: answer the remote challenge transformed.
+				return []byte(strings.ToUpper(script)), nil
+			}
+		}
+		sp.startTunnelFn = func(remoteAddr string) (*AgentServerEndpoint, error) {
+			return &AgentServerEndpoint{URL: "http://127.0.0.1:1"}, nil
+		}
+		return sp
+	}
+	t.Cleanup(func() { newHookSandboxProvisioner = prev })
+
+	record := `{"host":"10.0.0.7","host_key":"` + provisionKey + `"}`
+	if spec.WorkspaceSeed != "" {
+		record = `{"host":"10.0.0.7","host_key":"` + provisionKey + `","workspace_seed":"` + spec.WorkspaceSeed + `"}`
+	}
+	h := newHookState(t, "printf '%s' '"+record+"'\n", "")
+	p := newHookProvisioner(h, t.Name())
+	p.hooks.LaunchCmd = ""
+	p.hooks.ProvisionCmd = h.launch
+	p.spec = spec
+	return p, pipe
+}
+
+func seedPipelineSpec() ProvisionSpec {
+	return ProvisionSpec{
+		Title:         "seeded-session",
+		CloneURL:      "https://github.com/acme/widgets.git",
+		Branch:        "siyer/w11-seed",
+		WorkspaceSeed: "/workspace/detail",
+	}
+}
+
+// The headline: a provision_cmd that names workspace_seed is adopted, and the
+// clone that would otherwise run provably never does.
+func TestHookProvisionAdoptsTheSeedAndNeverClones(t *testing.T) {
+	p, pipe := newSeedPipeline(t, seedPipelineSpec(),
+		// The seed's origin in ssh spelling — the same repo as the https
+		// CloneURL after normalization, which is what allows the adopt.
+		"OK git@github.com:acme/widgets.git\n")
+
+	res, err := p.provisionHost()
+	require.NoError(t, err)
+	require.NotNil(t, res.Backend)
+
+	var checked, adopted, cloned bool
+	for _, script := range pipe.scripts {
+		checked = checked || strings.Contains(script, "--is-inside-work-tree")
+		adopted = adopted || strings.Contains(script, "git fetch origin")
+		cloned = cloned || strings.Contains(script, "clone ")
+	}
+	assert.True(t, checked, "the seed must be verified on the host before adoption")
+	assert.True(t, adopted, "the seed must be fetched and checked out in place")
+	assert.False(t, cloned, "a named seed replaces the clone entirely")
+
+	assert.Contains(t, pipe.launchScript, "--seed-worktree /workspace/detail",
+		"the agent-server binds the seed as its worktree, not only as its repo")
+	assert.Contains(t, pipe.launchScript, "--repo /workspace/detail",
+		"WorkspacePath() reports the seed to every downstream step")
+}
+
+// Each refusal aborts the provision BEFORE the adopt — the host's checkout is
+// never fetched into, and no clone stands in for it either.
+func TestHookProvisionRefusesUnadoptableSeeds(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		verdict     string
+		seed        string
+		errContains string
+	}{
+		{"missing path", "MISSING\n", "/workspace/detail", "does not exist"},
+		{"relative path", "", "workspace/detail", "not an absolute path"},
+		{"dirty seed", "DIRTY\n", "/workspace/detail", "has uncommitted changes"},
+		{"not a work tree", "NOTREPO\n", "/workspace/detail", "is not a git working tree"},
+		{"unwritable", "NOWRITE\n", "/workspace/detail", "is not writable"},
+		{"no origin", "NOORIGIN\n", "/workspace/detail", "has no origin remote"},
+		{"origin mismatch", "OK git@gitlab.com:acme/widgets.git\n", "/workspace/detail", "not this session's origin"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := seedPipelineSpec()
+			spec.WorkspaceSeed = tc.seed
+			p, pipe := newSeedPipeline(t, spec, tc.verdict)
+
+			_, err := p.provisionHost()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.errContains)
+			for _, script := range pipe.scripts {
+				assert.NotContains(t, script, "git fetch origin",
+					"a refused seed is never fetched into")
+				assert.NotContains(t, script, "clone ",
+					"a refused seed fails the provision — it is not silently replaced by a clone")
+			}
+		})
+	}
+}
+
+// A restore provision names the archived branch the checkpoint recorded; the
+// adopt must fetch it and check it out in the seed.
+func TestHookProvisionRestoreChecksOutTheArchivedBranchInTheSeed(t *testing.T) {
+	spec := seedPipelineSpec()
+	spec.Branch = "siyer/w11-archived"
+	spec.RestoreBranch = "siyer/w11-archived"
+	p, pipe := newSeedPipeline(t, spec, "OK git@github.com:acme/widgets.git\n")
+
+	_, err := p.provisionHost()
+	require.NoError(t, err)
+
+	adopt := ""
+	for _, script := range pipe.scripts {
+		if strings.Contains(script, "git fetch origin") {
+			adopt = script
+		}
+	}
+	require.NotEmpty(t, adopt, "the adopt must run for a restore too")
+	assert.Contains(t, adopt, "refs/remotes/origin/siyer/w11-archived",
+		"the restore arm verifies the archived ref exists on origin")
+	assert.Contains(t, adopt, "'siyer/w11-archived'",
+		"and checks the archived branch out in the seed")
+}
+
+// Without workspace_seed the record is today's record: the pipeline cold-clones
+// into the session dir exactly as before.
+func TestHookProvisionWithoutSeedClonesAsBefore(t *testing.T) {
+	spec := seedPipelineSpec()
+	spec.WorkspaceSeed = ""
+	p, pipe := newSeedPipeline(t, spec, "")
+
+	_, err := p.provisionHost()
+	require.NoError(t, err)
+
+	var cloned, checked bool
+	for _, script := range pipe.scripts {
+		cloned = cloned || strings.Contains(script, "clone ")
+		checked = checked || strings.Contains(script, "--is-inside-work-tree")
+	}
+	assert.True(t, cloned, "absent workspace_seed keeps the cold clone")
+	assert.False(t, checked)
+	assert.Contains(t, pipe.launchScript, "--repo /remote/session/workspace")
+	assert.NotContains(t, pipe.launchScript, "--seed-worktree")
 }

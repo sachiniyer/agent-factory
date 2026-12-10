@@ -95,6 +95,27 @@ printf '{"host":"%s","user":"af","host_key":"%s"}\n' "$IP" "$(cat hostkey.pub)"
 
 There is **no opt-out**. A record without a key is refused, because an escape hatch here would restore exactly the trust-on-sight this design removes.
 
+#### Skipping the clone: `workspace_seed`
+
+A provisioned host whose image already holds a checkout of the project — a snapshot with dependencies installed and builds done — can hand it to af instead of letting af cold-clone `origin` on every session. Add one field to the record:
+
+```json
+{"host": "10.0.0.7", "host_key": "ssh-ed25519 AAAAC3Nz…", "workspace_seed": "/workspace/detail"}
+```
+
+`workspace_seed` (**optional**) is an **absolute path on the provisioned host** naming a git checkout of the **same `origin`** af would have cloned. af verifies it before touching it and **refuses the provision** — it never deletes or repairs the checkout — when:
+
+- the path is missing, relative, or not a directory;
+- it is not a git work tree, has no `origin` remote, or the ssh user cannot write it;
+- its `origin` URL does not match the session's after normalization (the ssh and https spellings of one repository **do** match — `git@github.com:org/repo.git` equals `https://github.com/org/repo`, as do `.git` and trailing-slash variants);
+- it has **uncommitted changes** — staged or modified tracked files. A seed is a pristine snapshot checkout, so a dirty one means something unexpected happened; it is refused, not discarded. Untracked files (`node_modules`, `dist`, build outputs) do not count — they are the point.
+
+When it passes, af **adopts the checkout as the session workspace**: it runs `git fetch origin`, checks out the session's branch — created from the default branch head on a fresh create, materialized from the archived branch on restore — and updates submodules when the repo has them. Untracked build outputs are left in place, which is where the speed comes from: an incremental `make dev_install` runs against the existing `node_modules` instead of starting from an empty clone. The agent-server is launched with the seed as its workspace, so `post_worktree_commands` — which for `provision_cmd` sessions run inside the sandbox, in the session's worktree, resolved from the workspace's own `.agent-factory/config.toml` — run in the adopted checkout exactly as they would in the clone.
+
+Two edge cases worth knowing on **restore**: if the seed already holds a local branch of the session's name, af keeps it when it matches `origin`'s tip and fast-forwards it when strictly behind — but a tip containing commits `origin` lacks is refused rather than overwritten, since that would be work af cannot account for. On a fresh **create**, a leftover local branch with the session's name fails the checkout loudly instead of attaching to a different session's state.
+
+Without the field nothing changes: af clones into the session directory exactly as before.
+
 ## Configuration
 
 Add remote hooks to the repo's own config file at `<repo-root>/.agent-factory/config.toml` (check it into the repo so every clone gets the same backend), and select the backend:

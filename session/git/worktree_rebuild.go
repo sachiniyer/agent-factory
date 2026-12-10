@@ -24,6 +24,9 @@ func (g *GitWorktree) RebuildFromExistingBranch() error {
 	if g.externalWorktree {
 		return fmt.Errorf("cannot rebuild external worktree %s", g.worktreePath)
 	}
+	if g.seededWorkspace {
+		return fmt.Errorf("cannot rebuild seeded worktree %s: the checkout belongs to the provisioner's snapshot and is never recreated by af", g.worktreePath)
+	}
 	if g.worktreeDir == "" {
 		return fmt.Errorf("failed to get worktree directory: empty worktree directory")
 	}
@@ -85,6 +88,9 @@ func (g *GitWorktree) RebuildFromExistingBranch() error {
 func (g *GitWorktree) RebuildFreshFromRecordedBase() error {
 	if g.externalWorktree {
 		return fmt.Errorf("cannot rebuild external worktree %s", g.worktreePath)
+	}
+	if g.seededWorkspace {
+		return fmt.Errorf("cannot rebuild seeded worktree %s: the checkout belongs to the provisioner's snapshot and is never recreated by af", g.worktreePath)
 	}
 	if g.worktreeDir == "" {
 		return fmt.Errorf("failed to get worktree directory: empty worktree directory")

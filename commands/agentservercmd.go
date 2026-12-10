@@ -29,6 +29,7 @@ var (
 	agentServerTitle           string
 	agentServerBranch          string
 	agentServerAdoptWorktree   string
+	agentServerSeedWorktree    string
 	agentServerPolicyFile      string
 	agentServerProgram         string
 	agentServerProgramResolved bool
@@ -94,6 +95,7 @@ branch before shutdown), not this server's.`,
 			Title:                 agentServerTitle,
 			Branch:                agentServerBranch,
 			AdoptWorktree:         agentServerAdoptWorktree,
+			SeedWorktree:          agentServerSeedWorktree,
 			PolicyFile:            agentServerPolicyFile,
 			Program:               agentServerProgram,
 			ProgramResolved:       agentServerProgramResolved,
@@ -137,6 +139,8 @@ func init() {
 		"Exact git branch for the workspace's worktree (default: derived from branch_prefix and the title)")
 	agentServerCmd.Flags().StringVar(&agentServerAdoptWorktree, "adopt-worktree", "",
 		"Bind this existing linked worktree instead of creating one (set by the provisioning daemon when it reattaches an archived workspace)")
+	agentServerCmd.Flags().StringVar(&agentServerSeedWorktree, "seed-worktree", "",
+		"Bind this pre-seeded checkout as the workspace instead of adding a worktree (set by the provisioning daemon when provision_cmd returned workspace_seed)")
 	agentServerCmd.Flags().StringVar(&agentServerPolicyFile, "policy-file", "",
 		"Operator policy file written by the provisioning daemon; when set, this server reads no config from the host's af home")
 	agentServerCmd.Flags().StringVar(&agentServerProgram, "program", "",

@@ -1,0 +1,252 @@
+package session
+
+import (
+	"fmt"
+	"net/url"
+	"strings"
+	"time"
+)
+
+// Adopting a pre-seeded workspace (#5571 W11): when provision_cmd's record
+// carries "workspace_seed", the clone that would normally create the session's
+// workspace is replaced by verifying and adopting the checkout the provisioned
+// host already holds — a snapshot's copy of the project with its dependencies
+// installed and its builds done. Everything downstream of the workspace step
+// (repo-local git identity, the agent-server, hooks) then runs in the seed
+// exactly as it would in the clone.
+//
+// The two scripts below run over the provisioned host's ssh session.
+//
+// The check prints ONE verdict line on stdout:
+//
+//	MISSING  — the path does not exist
+//	NOTDIR   — the path exists but is not a directory
+//	NOTREPO  — not a git working tree (includes a bare repo and a .git leaf)
+//	NOWRITE  — the ssh user cannot write the checkout or its git metadata
+//	NOORIGIN — a work tree with no origin remote
+//	DIRTY    — tracked or staged changes; untracked files do not count
+//	OK <url> — a clean, writable work tree whose origin is <url>
+//
+// A verdict other than OK refuses the provision: a seed is the provisioner's
+// promise of a pristine snapshot checkout, so anything unexpected — a dirty
+// tree, a different origin, a path the user cannot write — means something is
+// wrong on the host, and refusing beats adopting it. Git's own diagnostics go
+// to stderr, which the caller folds into the error rather than discarding.
+//
+// The adopt script then fetches origin in place (bringing the session's
+// archived branch back on a restore), checks out the session's branch —
+// created from the default-branch head on a fresh create, resumed at its
+// archived commit on a restore — and updates submodules when the checkout has
+// them. Untracked build outputs (node_modules, dist, …) are never touched:
+// they are what makes the seed worth adopting.
+
+// workspaceSeedCheckScript reports the one-line verdict described above.
+func workspaceSeedCheckScript(seed string) string {
+	return fmt.Sprintf(
+		`d=%s
+if [ ! -e "$d" ]; then echo MISSING; exit 0; fi
+if [ ! -d "$d" ]; then echo NOTDIR; exit 0; fi
+if ! git -C "$d" rev-parse --is-inside-work-tree >/dev/null 2>&1; then echo NOTREPO; exit 0; fi
+gd=$(git -C "$d" rev-parse --absolute-git-dir 2>/dev/null)
+if [ ! -w "$d" ] || [ -z "$gd" ] || [ ! -w "$gd" ]; then echo NOWRITE; exit 0; fi
+if ! git -C "$d" remote get-url origin >/dev/null 2>&1; then echo NOORIGIN; exit 0; fi
+if [ -n "$(git -C "$d" status --porcelain -uno)" ]; then echo DIRTY; exit 0; fi
+echo "OK $(git -C "$d" remote get-url origin)"`,
+		shellQuote(seed))
+}
+
+// workspaceSeedCheckVerdict turns a check run's stdout into a refusal, or nil
+// when the verdict is OK and the seed's origin is this session's own.
+func (w *sandboxWorkspace) workspaceSeedCheckVerdict(seed, out string) error {
+	verdict := ""
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if strings.TrimSpace(line) != "" {
+			verdict = strings.TrimSpace(line)
+		}
+	}
+	if strings.HasPrefix(verdict, "OK ") {
+		origin := strings.TrimSpace(strings.TrimPrefix(verdict, "OK "))
+		if !sameGitRemoteURL(origin, w.spec.CloneURL) {
+			return fmt.Errorf("workspace_seed %q is a checkout of %q, not this session's origin %q; refusing to adopt it",
+				seed, origin, w.spec.CloneURL)
+		}
+		return nil
+	}
+	switch verdict {
+	case "MISSING":
+		return fmt.Errorf("workspace_seed %q does not exist on the provisioned host", seed)
+	case "NOTDIR":
+		return fmt.Errorf("workspace_seed %q is not a directory", seed)
+	case "NOTREPO":
+		return fmt.Errorf("workspace_seed %q is not a git working tree", seed)
+	case "NOWRITE":
+		return fmt.Errorf("workspace_seed %q is not writable by the ssh user", seed)
+	case "NOORIGIN":
+		return fmt.Errorf("workspace_seed %q has no origin remote to compare against this session's %q",
+			seed, w.spec.CloneURL)
+	case "DIRTY":
+		return fmt.Errorf("workspace_seed %q has uncommitted changes; a seed must be a pristine checkout, so a dirty one is refused rather than discarded",
+			seed)
+	}
+	return fmt.Errorf("the provisioned host's answer about workspace_seed %q was not understood: %q", seed, out)
+}
+
+// workspaceSeedAdoptScript fetches origin in the seed and checks out the
+// session's branch. On a restore the branch is the one archive pushed: a seed
+// that already holds it locally keeps it when it matches origin's tip and
+// fast-forwards to origin's tip when it is strictly behind — but a local tip
+// containing work origin does not is refused, because deleting a commit the
+// snapshot claims is the session's would lose work af cannot see. On a fresh
+// create the branch is created at the default-branch head, and a leftover
+// local branch of that name makes checkout fail loudly rather than attach to
+// state from a different session.
+func workspaceSeedAdoptScript(seed, branch, restoreBranch string) string {
+	d := shellQuote(seed)
+	b := shellQuote(branch)
+	if restoreBranch != "" {
+		return fmt.Sprintf(`set -e
+cd %s
+git fetch origin
+if ! git rev-parse -q --verify "refs/remotes/origin/%s" >/dev/null 2>&1; then
+  echo "the archived branch %s is not on origin; cannot restore into the seed" >&2
+  exit 1
+fi
+if git rev-parse -q --verify "refs/heads/%s" >/dev/null 2>&1; then
+  if [ "$(git rev-parse %s)" = "$(git rev-parse "origin/%s")" ]; then
+    git checkout -q %s
+  elif git merge-base --is-ancestor %s "origin/%s"; then
+    git checkout -q -B %s "origin/%s"
+  else
+    echo "the seed's branch %s has commits origin/%s does not contain; refusing to overwrite them" >&2
+    exit 1
+  fi
+else
+  git checkout -q -b %s "origin/%s"
+fi
+if [ -f .gitmodules ]; then git submodule update --init --recursive; fi`,
+			// Bare command arguments take the shell-quoted name; operands
+			// already inside double quotes take it plain.
+			d, branch, branch, branch,
+			b, branch, b,
+			b, branch,
+			b, branch,
+			branch, branch,
+			b, branch)
+	}
+	return fmt.Sprintf(`set -e
+cd %s
+git fetch origin
+base=$(git rev-parse -q --verify origin/HEAD 2>/dev/null || \
+  git rev-parse -q --verify origin/main 2>/dev/null || \
+  git rev-parse -q --verify origin/master 2>/dev/null || true)
+if [ -z "$base" ]; then
+  echo "the seed's origin has no default branch to create %s from" >&2
+  exit 1
+fi
+git checkout -q -b %s "$base"
+if [ -f .gitmodules ]; then git submodule update --init --recursive; fi`,
+		d, branch, b)
+}
+
+// adoptWorkspaceSeed verifies the record's pre-seeded checkout on the
+// provisioned host and, when it passes, fetches origin and checks out the
+// session's branch in it. On success the workspace's path is the seed's, so
+// the agent-server and every later step run against the adopted checkout.
+// Any refusal — missing, relative, unwritable, not a work tree, a different
+// origin, uncommitted changes — aborts the provision; nothing in the seed is
+// modified before the checks pass, so a refused seed is left exactly as found.
+func (w *sandboxWorkspace) adoptWorkspaceSeed(cloneTimeout, shortTimeout time.Duration) error {
+	seed := w.spec.WorkspaceSeed
+	if !strings.HasPrefix(seed, "/") {
+		return fmt.Errorf("workspace_seed %q is not an absolute path on the provisioned host", seed)
+	}
+	out, err := w.shell.Run(shortTimeout, workspaceSeedCheckScript(seed), nil, false)
+	if err != nil {
+		return fmt.Errorf("checking workspace_seed %q on the remote failed: %s: %w",
+			seed, strings.TrimSpace(string(out)), err)
+	}
+	if err := w.workspaceSeedCheckVerdict(seed, string(out)); err != nil {
+		return err
+	}
+	// Same credential-helper persistence the clone writes after it finishes
+	// (#5571 W2.6): the fetch below and any later pushes authenticate against
+	// the environment's GitHub credentials. Only for the GitHub form; other
+	// origins keep the credentials the seed's own remote implies.
+	if cmd := gitPersistCredentialCommand(w.spec.CloneURL, seed); cmd != "" {
+		if out, err := w.shell.Run(shortTimeout, cmd, nil, true); err != nil {
+			return fmt.Errorf("persisting the environment credential for workspace_seed %q on the remote failed: %s: %w",
+				seed, strings.TrimSpace(string(out)), err)
+		}
+	}
+	// On a restore the checkout is the archived ref the checkpoint recorded
+	// (equal to spec.Branch on every path that reaches here); on a create it is
+	// the daemon-named session branch the agent-server will be told --branch.
+	checkout := w.spec.Branch
+	if w.spec.RestoreBranch != "" {
+		checkout = w.spec.RestoreBranch
+	}
+	out, err = w.shell.Run(cloneTimeout,
+		workspaceSeedAdoptScript(seed, checkout, w.spec.RestoreBranch), nil, true)
+	if err != nil {
+		return fmt.Errorf("adopting workspace_seed %q on the remote failed: %s: %w",
+			seed, strings.TrimSpace(string(out)), err)
+	}
+	w.seedPath = seed
+	return nil
+}
+
+// sameGitRemoteURL reports whether two remote URLs name the same repository
+// after normalization — scheme and user-info dropped (the ssh and https
+// spellings of one GitHub repo are the same repo), ".git" and "/" suffixes
+// trimmed, scp-style (host:path) and bare local paths covered. Two URLs that
+// normalize to nothing never match: an unclassifiable answer cannot authorize
+// adopting a checkout.
+func sameGitRemoteURL(a, b string) bool {
+	na, nb := normalizeGitRemoteURL(a), normalizeGitRemoteURL(b)
+	return na != "" && na == nb
+}
+
+// normalizeGitRemoteURL reduces a git remote URL to a comparable "host/path"
+// identity, or "" for an input it cannot classify.
+func normalizeGitRemoteURL(raw string) string {
+	u := strings.TrimSpace(raw)
+	if u == "" {
+		return ""
+	}
+	if strings.Contains(u, "://") {
+		parsed, err := url.Parse(u)
+		if err != nil {
+			return ""
+		}
+		if parsed.Host == "" {
+			// file:///path/to/repo.git — the path IS the identity.
+			if parsed.Scheme == "file" {
+				return "file:" + trimRemoteSuffixes(parsed.Path)
+			}
+			return ""
+		}
+		return strings.ToLower(parsed.Host) + "/" + trimRemoteSuffixes(strings.TrimPrefix(parsed.Path, "/"))
+	}
+	// scp form [user@]host:path — no "/" may precede the ":", or it is a bare
+	// path like /repo.git or ./x:y that a colon test would misread as a host.
+	if i := strings.Index(u, ":"); i > 0 && !strings.Contains(u[:i], "/") {
+		host := u[:i]
+		if at := strings.LastIndex(host, "@"); at >= 0 {
+			host = host[at+1:]
+		}
+		return strings.ToLower(host) + "/" + trimRemoteSuffixes(u[i+1:])
+	}
+	return "file:" + trimRemoteSuffixes(u)
+}
+
+// trimRemoteSuffixes drops the spellings that do not change which repository
+// a URL names: trailing slashes and a terminal ".git".
+func trimRemoteSuffixes(path string) string {
+	for {
+		t := strings.TrimSuffix(strings.TrimSuffix(path, "/"), ".git")
+		if t == path {
+			return path
+		}
+		path = t
+	}
+}

@@ -29,6 +29,13 @@ on:
       - 'integration/sandbox_*'
       - 'integration/backend_ssh*'
       - 'integration/testdata/fakeghe/**'
+      # W11 workspace_seed: the hook provision contract, the seeded-worktree
+      # arm of the git package, and the agent-server launch wiring.
+      - 'session/backend_hook*'
+      - 'session/git/worktree*'
+      - 'session/instance*'
+      - 'commands/agentservercmd*'
+      - 'daemon/agentserver*'
       # W7.8 push credentials: the route, the host-side helper and gh shim.
       - 'daemon/push_credential*'
       - 'internal/pushcred/**'
@@ -58,4 +65,4 @@ jobs:
           cache: true
 
       - name: Run the sandbox end-to-end
-        run: go test ./integration -run 'TestSandbox(Daemon|Disruptions|PushCredentials)E2E' -v -count=1 -timeout 30m
+        run: go test ./integration -run 'TestSandbox(Daemon|Disruptions|PushCredentials|Seed)E2E' -v -count=1 -timeout 30m
