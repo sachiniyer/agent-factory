@@ -489,7 +489,7 @@
         "pointer": "commands/root.go:224,251,260; api/apicmd.go:26"
       },
       "verdict": "deliberate",
-      "notes": "af version/keys/debug/api are introspection verbs for humans and scripts at a shell, and cobra's built-in `af help` / `--help` / `--version` are the same class. The TUI's ? overlay covers the keys half for its own surface; the web now matches it — #8270's `?` overlay and the appbar Keys button render from the same KEY_BINDINGS table decideKey dispatches on, so the legend cannot drift, but the web still offers no version/debug/API discovery in-app, so it stays partial. cobra adds the built-ins lazily at Execute() time, so the derivation inits them before walking — see docs/dev/surface-parity.md."
+      "notes": "af version/keys/debug/api are introspection verbs for humans and scripts at a shell, and cobra's built-in `af help` / `--help` / `--version` are the same class. The TUI's ? overlay covers the keys half for its own surface; the web now matches it — the gap was reported for adjudication in #8270 and the `?` overlay (plus the appbar Keys button) that resolved it renders from the same KEY_BINDINGS table decideKey dispatches on, so the legend cannot drift — but the web still offers no version/debug/API discovery in-app, so it stays partial. cobra adds the built-ins lazily at Execute() time, so the derivation inits them before walking — see docs/dev/surface-parity.md."
     },
     {
       "id": "meta.internal",
