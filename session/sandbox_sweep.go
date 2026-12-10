@@ -146,8 +146,11 @@ func sweepHostsOf(rows []SweepRow) []*sweepHostState {
 			prov = b.provisioner
 		case *sshBackend:
 			prov = b.provisioner
-		case *HookBackend:
-			prov = b.sandbox
+			// *HookBackend is deliberately absent: its sshCmd embeds the session's
+			// own known-hosts pin path, so two sessions on the same machine key
+			// differently and each would read the other's workspace as an orphan
+			// (#5571 hook lane). Hook machines are per-session: the row's delete_cmd
+			// owns their lifetime, the sweep has nothing to add.
 		}
 		if prov == nil || prov.sessionDir == "" || !path.IsAbs(prov.sessionDir) {
 			continue

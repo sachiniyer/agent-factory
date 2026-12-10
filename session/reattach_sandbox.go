@@ -299,12 +299,22 @@ func (i *Instance) ReattachSandbox() error {
 	priorCallbackReason := i.callbackUnavailable
 	priorAgentConfigSkipped := append([]string(nil), i.agentConfigSkipped...)
 	priorSetupHookFailed := i.setupHookFailed
+	loaderTeardown := i.runtimeTeardown
 	i.mu.Unlock()
 	if !stillCurrent {
 		p.abandonUnadoptedTunnel()
 		return ErrReattachIneligible
 	}
-	if err := i.bindProvisionResult(ProvisionResult{Backend: b, Endpoint: endpoint, Teardown: p.reap, CallbackUnavailable: priorCallbackReason, AgentConfigSkipped: priorAgentConfigSkipped, SetupHookFailed: priorSetupHookFailed}); err != nil {
+	teardown := p.reap
+	if _, isHook := b.(*HookBackend); isHook && loaderTeardown != nil {
+		// A hook row's teardown is the COMPOSITE the loader installed — the
+		// workspace reaper first, then delete_cmd and the known-hosts pin
+		// removal. Binding p.reap alone would drop the machine teardown: a
+		// reattached session killed later would reap its scope and leak the
+		// provisioned machine forever.
+		teardown = loaderTeardown
+	}
+	if err := i.bindProvisionResult(ProvisionResult{Backend: b, Endpoint: endpoint, Teardown: teardown, CallbackUnavailable: priorCallbackReason, AgentConfigSkipped: priorAgentConfigSkipped, SetupHookFailed: priorSetupHookFailed}); err != nil {
 		p.abandonUnadoptedTunnel()
 		return fmt.Errorf("reattach %q: %w", i.Title, err)
 	}

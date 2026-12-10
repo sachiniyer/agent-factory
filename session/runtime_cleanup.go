@@ -586,23 +586,23 @@ func restoreRuntimeCleanupWithAccount(title, backendType string, data *RuntimeCl
 			// outlives its daemon reaps the machine and orphans the pin forever
 			// (#3454). See restoredHookProvisionTeardown for why the directory is
 			// resolved per attempt rather than here.
-			hookTeardown := restoredHookProvisionTeardown(p.reap, p.slug, title)
-			teardown = hookTeardown
-			if sp != nil {
-				// The live composition's order: the workspace first — its
-				// teardownAccount writes the credentials back before the scope
-				// is removed — then the machine. delete_cmd success stays
-				// conclusive: once the machine is gone, the workspace state is
-				// moot, so a confirmed reap drops the workspace error exactly as
-				// the provision-time teardown does.
-				teardown = func() error {
-					sandboxErr := sp.reap()
-					hookErr := hookTeardown()
-					if hookErr == nil {
-						return nil
-					}
-					return errors.Join(sandboxErr, hookErr)
+			teardown = restoredHookProvisionTeardown(p.reap, p.slug, title)
+		}
+		if sp != nil {
+			// The live composition's order: the workspace first — its
+			// teardownAccount writes the credentials back before the scope
+			// is removed — then the machine. delete_cmd success stays
+			// conclusive: once the machine is gone, the workspace state is
+			// moot, so a confirmed reap drops the workspace error exactly as
+			// the provision-time teardown does.
+			machineTeardown := teardown
+			teardown = func() error {
+				sandboxErr := sp.reap()
+				hookErr := machineTeardown()
+				if hookErr == nil {
+					return nil
 				}
+				return errors.Join(sandboxErr, hookErr)
 			}
 		}
 		return &HookBackend{

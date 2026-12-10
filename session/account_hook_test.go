@@ -4,6 +4,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -448,4 +449,59 @@ func TestRestoredHookSessionSwapRefusesARevokedOptIn(t *testing.T) {
 	require.ErrorContains(t, err, "hook_credentials.agent is off")
 	assert.Equal(t, secretWork, readOrEmpty(f.workReg), "A's registry copy is untouched")
 	assert.Equal(t, secretWork, f.hostCred(t, "account"), "and the scope still runs A")
+}
+
+// The composite teardown a restored account-bearing hook session returns is the
+// same order the live provision composes: the workspace first (its write-back
+// pull runs before the scope is removed), then the machine — and it is what a
+// reattach re-binds, never the workspace reaper alone.
+func TestRestoredHookTeardownReapsWorkspaceThenMachine(t *testing.T) {
+	listBox1(t)
+	home, err := config.GetConfigDir()
+	require.NoError(t, err)
+	_, err = agentaccount.Register(home, "claude", "work")
+	require.NoError(t, err)
+	repo := initTempGitRepo(t)
+	sessionDir := t.TempDir()
+	order := filepath.Join(t.TempDir(), "order.log")
+	delScript := filepath.Join(t.TempDir(), "delete.sh")
+	require.NoError(t, os.WriteFile(delScript,
+		[]byte("#!/bin/sh\nprintf machine >> '"+order+"'\n"), 0o755))
+
+	data := &RuntimeCleanupData{Hook: &HookRuntimeCleanupData{
+		DeleteCmd: delScript, Slug: "reaped", HasKnownHostsDir: true,
+		AccountSync: true, Host: "made.example", Port: 2222, User: "dev",
+		SessionDir: sessionDir, RepoRoot: repo,
+	}}
+	backend, teardown, err := restoreRuntimeCleanupWithAccount("reaped", "remote", data,
+		restoredAccount{Name: "work", Agent: tmux.ProgramClaude, Program: tmux.ProgramClaude})
+	require.NoError(t, err)
+	require.NotNil(t, teardown)
+	sp := backend.(*HookBackend).sandbox
+	require.NotNil(t, sp)
+	var ran []string
+	sp.runCommandFn = func(d time.Duration, script string, stdin io.Reader, combined bool) ([]byte, error) {
+		ran = append(ran, script)
+		f, ferr := os.OpenFile(order, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		require.NoError(t, ferr)
+		_, _ = f.WriteString("workspace\n")
+		require.NoError(t, f.Close())
+		return localShell{}.Run(d, script, stdin, combined)
+	}
+
+	require.NoError(t, teardown())
+
+	assert.NotEmpty(t, ran, "the workspace half ran — its pull/reap scripts")
+	log, err := os.ReadFile(order)
+	require.NoError(t, err)
+	assert.Equal(t, "machine", lastToken(string(log)),
+		"the machine teardown ran LAST — delete_cmd stays conclusive after the workspace")
+}
+
+func lastToken(s string) string {
+	fields := strings.Fields(s)
+	if len(fields) == 0 {
+		return ""
+	}
+	return fields[len(fields)-1]
 }
