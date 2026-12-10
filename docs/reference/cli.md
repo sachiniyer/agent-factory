@@ -1515,10 +1515,10 @@ accumulate silently on a machine running agent-factory:
     verification its ssh can pin a newly learned key
   - disk free space on the filesystems backing the AF home and the session
     worktree parent (one row per filesystem — a home and a worktree parent on
-    the same mount fold into one row naming both). The row WARNs when free
-    drops below 15% or 20 GiB and FAILs when it drops below 5% or 5 GiB; the
-    FAIL contributes to the exit code. A missing directory or a mount that
-    does not answer the bounded probe surfaces as an advisory WARN rather
+    the same mount fold into one row naming both). The row warns when free
+    drops below 15% or 20 GiB and fails when it drops below 5% or 5 GiB; the
+    fail contributes to the exit code. A missing directory or a mount that
+    does not answer the bounded probe surfaces as an advisory warn rather
     than a false clean bill
 
 The version-skew check exists because a skewed daemon fails quietly: it keeps
