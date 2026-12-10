@@ -104,6 +104,7 @@ func validateGhostWorktreeDestructionAdmission(data *session.InstanceData) error
 	if err != nil {
 		return fmt.Errorf("load cleanup-ready worktree: %w", err)
 	}
+	gw.SetArchiveNonce(restored.ArchiveNonce)
 	if err := gw.RestoreRelocationRecovery(git.RelocationRecovery{
 		State:             recovery.State,
 		AlternatePath:     recovery.AlternatePath,
@@ -223,6 +224,7 @@ var ghostCleanupWorktree = func(
 		log.WarningLog.Printf("ghost session %q: failed to load worktree for cleanup: %v", title, gwErr)
 		return git.CleanupSettled, nil, nil
 	}
+	gw.SetArchiveNonce(data.ArchiveNonce)
 	recovery := data.Worktree.RelocationRecovery
 	if recovery != nil {
 		if recoveryErr := gw.RestoreRelocationRecovery(git.RelocationRecovery{

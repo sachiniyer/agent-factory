@@ -1,0 +1,113 @@
+package git
+
+import (
+	"path/filepath"
+	"testing"
+
+	"github.com/sachiniyer/agent-factory/internal/testguard"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// =============================================================================
+// #8265 Q1 — an agent that ran `git checkout <other>` inside its own worktree
+// before the archive leaves the registration's branch spelling different from
+// the record's. The kill-side branch check alone cannot tell that occupant from
+// a foreign worktree parked at the path, but the leaf's af-archive-nonce can:
+// it is the identity a `git worktree add` cannot reproduce. The registered-only
+// cleanup must accept the nonce as the stronger proof, and must keep refusing —
+// as a needs-operator identity refusal — when no nonce was recorded.
+// =============================================================================
+
+// The genuine archive is admitted by its nonce even though the registration
+// reports the branch the agent moved to, not the record's. Before the nonce
+// path this run refused on the branch mismatch every retry — the stuck kill.
+func TestCleanupRegisteredOnly_AgentSwitchedBranchAdmittedByNonce(t *testing.T) {
+	sandboxHome(t)
+	repoRoot := createGitRepo(t)
+	runGit(t, repoRoot, "commit", "--allow-empty", "-m", "initial")
+
+	base := testguard.CanonicalTempDir(t)
+	wt := filepath.Join(base, "wt")
+	runGit(t, repoRoot, "worktree", "add", "-b", "siyer/orig", wt)
+	nonce, err := StampArchiveNonce(wt)
+	require.NoError(t, err)
+
+	// The agent switched branches inside its own worktree: the registration
+	// leaf still carries the archive nonce, but `worktree list` now reports
+	// refs/heads/agent/other for the recorded branch siyer/orig.
+	gitIn(t, wt, "checkout", "-b", "agent/other")
+
+	gw := &GitWorktree{
+		repoPath:          repoRoot,
+		worktreePath:      wt,
+		branchName:        "siyer/orig",
+		branchCreatedByUs: true,
+	}
+	gw.SetArchiveNonce(nonce)
+
+	state, err := gw.CleanupRegisteredOnly()
+
+	require.NoError(t, err, "the archive nonce proves the occupant despite the moved branch")
+	assert.Equal(t, CleanupSettled, state)
+	assert.NoDirExists(t, wt)
+}
+
+// The same switched-branch worktree WITHOUT a recorded nonce has no proof the
+// occupant is the archived original — a re-created worktree could carry the
+// same shape — so it must still refuse, and the refusal must carry the
+// identity sentinel the kill retry classifies as needs-operator.
+func TestCleanupRegisteredOnly_BranchMismatchWithoutNonceStaysAnIdentityRefusal(t *testing.T) {
+	sandboxHome(t)
+	repoRoot := createGitRepo(t)
+	runGit(t, repoRoot, "commit", "--allow-empty", "-m", "initial")
+
+	base := testguard.CanonicalTempDir(t)
+	wt := filepath.Join(base, "wt")
+	runGit(t, repoRoot, "worktree", "add", "-b", "siyer/orig", wt)
+	gitIn(t, wt, "checkout", "-b", "agent/other")
+
+	gw := &GitWorktree{
+		repoPath:          repoRoot,
+		worktreePath:      wt,
+		branchName:        "siyer/orig",
+		branchCreatedByUs: true,
+	}
+
+	state, err := gw.CleanupRegisteredOnly()
+
+	assert.Equal(t, CleanupStateUnknown, state, "the unprovable occupant is retained")
+	require.Error(t, err)
+	assert.True(t, IsWorktreeIdentityMismatch(err),
+		"the refusal must be classified needs-operator, not retried forever")
+	assert.DirExists(t, wt, "nothing unprovable is deleted")
+}
+
+// A recorded nonce that does NOT match the leaf's — a worktree genuinely
+// re-created at the archived path — refuses as an identity mismatch, not a
+// retryable failure.
+func TestCleanupRegisteredOnly_WrongNonceRefusesAsIdentity(t *testing.T) {
+	sandboxHome(t)
+	repoRoot := createGitRepo(t)
+	runGit(t, repoRoot, "commit", "--allow-empty", "-m", "initial")
+
+	base := testguard.CanonicalTempDir(t)
+	wt := filepath.Join(base, "wt")
+	runGit(t, repoRoot, "worktree", "add", "-b", "siyer/orig", wt)
+	gitIn(t, wt, "checkout", "-b", "agent/other")
+
+	gw := &GitWorktree{
+		repoPath:          repoRoot,
+		worktreePath:      wt,
+		branchName:        "siyer/orig",
+		branchCreatedByUs: true,
+	}
+	gw.SetArchiveNonce("not-the-leaf-nonce")
+
+	state, err := gw.CleanupRegisteredOnly()
+
+	assert.Equal(t, CleanupStateUnknown, state)
+	require.Error(t, err)
+	assert.True(t, IsWorktreeIdentityMismatch(err))
+	assert.DirExists(t, wt)
+}

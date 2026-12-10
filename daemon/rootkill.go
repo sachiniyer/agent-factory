@@ -5,6 +5,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/agentproto"
 	"github.com/sachiniyer/agent-factory/session"
+	"github.com/sachiniyer/agent-factory/session/git"
 )
 
 // killTombstonePersist is the durable write persistKillTombstone runs. A package
@@ -117,33 +118,62 @@ func (m *Manager) forgetKillRetry(key string) {
 //
 // A cause that may heal backs off and keeps trying, so an outage that ends still
 // recovers without a daemon restart (#1122). A cause that cannot heal by
-// retrying — a cleanup handle missing something no attempt can supply — is
-// retired: it is reported ONCE with what the operator can do, and then left
-// alone instead of relitigating it every poll (#2737). The record is retained
-// either way; retiring stops the retrying, not the retention.
-func (m *Manager) noteKillRetryFailure(key, title string, err error) {
+// retrying — a cleanup handle missing something no attempt can supply, or an
+// occupant that is not provably this session's — is retired AND marked
+// needs-operator on the durable row: it is reported ONCE with what the operator
+// can do, then left alone instead of relitigating it every poll (#2737, #8265).
+// The record is retained either way; retiring stops the retrying, not the
+// retention.
+func (m *Manager) noteKillRetryFailure(repoID, key string, instance *session.Instance, err error) {
+	title := instance.Title
 	m.mu.Lock()
 	retry := m.killRetries[key]
 	if retry == nil {
 		retry = &session.CleanupRetry{}
 		m.killRetries[key] = retry
 	}
-	escalate := retry.RecordFailure(nowFunc(), err)
+	escalate, report := retry.RecordFailure(nowFunc(), err)
 	retired, failures := retry.Retired(), retry.Failures()
 	m.mu.Unlock()
 
 	switch {
-	case retired && escalate:
-		m.err().Printf("finishing kill of %q: this cleanup cannot be completed by retrying it, so af has stopped trying "+
-			"after %d attempt(s). The record is KEPT so nothing is silently orphaned — resolve the cause and restart the daemon, "+
-			"or kill the session again to retry: %v", title, failures, err)
 	case retired:
-		// Already reported; stay silent rather than repeat it.
+		if escalate {
+			// First failure in the needs-operator class: stamp the durable mark
+			// BEFORE reporting it, so the log's claim and the row agree.
+			m.markKillNeedsOperator(repoID, instance, err)
+			m.err().Printf("finishing kill of %q: this cleanup cannot be completed by retrying it, so af has stopped trying "+
+				"after %d attempt(s). The record is KEPT so nothing is silently orphaned, and the session is marked "+
+				"needs-operator — resolve the cause and restart the daemon, or kill the session again to retry: %v",
+				title, failures, err)
+		}
+		// Otherwise already reported; stay silent rather than repeat it.
 	case escalate:
 		m.err().Printf("finishing kill of %q failed %d consecutive times; the cause looks persistent — "+
 			"retrying every %s: %v", title, failures, session.CleanupRetrySettledInterval(), err)
-	default:
+	case report:
 		m.warn().Printf("finishing kill of %q: not deleting the record yet (retrying): %v", title, err)
+	}
+
+	// A failure outside the needs-operator class supersedes an older mark: the
+	// operator may have resolved the refusal and a transient cause now owns the
+	// retry, so the stale mark must not keep claiming needs-operator.
+	if !session.KillCleanupNeedsOperator(err) && instance.ClearKillNeedsOperator() {
+		if perr := m.persistInstanceErr(repoID, instance); perr != nil {
+			m.warn().Printf("session %q: could not clear the needs-operator mark (will retry on the next attempt): %v",
+				title, perr)
+		}
+	}
+}
+
+// markKillNeedsOperator stamps the durable needs-operator mark on the row and
+// persists it, so `af doctor` — and a restarted daemon's own record — keep
+// saying the kill cannot complete without operator action (#8265).
+func (m *Manager) markKillNeedsOperator(repoID string, instance *session.Instance, err error) {
+	instance.SetKillNeedsOperator(session.NewKillNeedsOperatorData(err, instance.GetWorktreePath(), nowFunc()))
+	if perr := m.persistInstanceErr(repoID, instance); perr != nil {
+		m.warn().Printf("session %q: could not persist the needs-operator mark (the row is still marked in memory): %v",
+			instance.Title, perr)
 	}
 }
 
@@ -207,7 +237,7 @@ func (m *Manager) finishUserKill(repoID string, instance *session.Instance) {
 		// Paced like the record-delete failure below: a persistent editor cleanup
 		// failure is the same once-per-poll hot loop this scheduler exists to bound
 		// (#2737), just reached by a different return.
-		m.noteKillRetryFailure(key, instance.Title,
+		m.noteKillRetryFailure(repoID, key, instance,
 			fmt.Errorf("VS Code editor teardown remains unknown: %w", err))
 		return
 	}
@@ -221,7 +251,7 @@ func (m *Manager) finishUserKill(repoID string, instance *session.Instance) {
 	// and this retry loop can never converge. A no-op for everything but an
 	// archived, local, record-free instance.
 	if err := m.prepareDirectRepoGoneKillCleanup(repoID, instance.Title, instance); err != nil {
-		m.noteKillRetryFailure(key, instance.Title,
+		m.noteKillRetryFailure(repoID, key, instance,
 			fmt.Errorf("could not re-establish repo-gone cleanup authorization: %w", err))
 		return
 	}
@@ -256,13 +286,13 @@ func (m *Manager) finishUserKill(repoID string, instance *session.Instance) {
 		// editor/delete tail, matching explicit KillSession; otherwise a daemon exit
 		// after either tail failure reloads the stale record against an absent archive.
 		if err := m.persistInstanceErr(repoID, instance); err != nil {
-			m.noteKillRetryFailure(key, instance.Title,
+			m.noteKillRetryFailure(repoID, key, instance,
 				fmt.Errorf("could not persist the settled live teardown: %w", err))
 			return
 		}
 	}
 	if err := m.stopVSCodeForInstance(key, instance.ID); err != nil {
-		m.noteKillRetryFailure(key, instance.Title,
+		m.noteKillRetryFailure(repoID, key, instance,
 			fmt.Errorf("could not confirm the VS Code editor stopped: %w", err))
 		return
 	}
@@ -272,11 +302,16 @@ func (m *Manager) finishUserKill(repoID string, instance *session.Instance) {
 	deleted, err := m.deleteSessionRecord(repoID, instance.Title, instance.ID, teardownErr,
 		instance.ToInstanceData())
 	if err != nil {
-		m.noteKillRetryFailure(key, instance.Title, err)
+		m.noteKillRetryFailure(repoID, key, instance, err)
 		return
 	}
 	if !deleted {
-		m.info().Printf("finishing kill of %q skipped storage delete: current record has a different instance identity", instance.Title)
+		// The identity refusal is the archive's way of saying this row no longer
+		// belongs to this instance: book it through the same pacing path so a
+		// stubborn identity refusal still retires as needs-operator rather than
+		// retried every poll (#8265).
+		m.noteKillRetryFailure(repoID, key, instance,
+			fmt.Errorf("current record has a different instance identity; not deleting it"))
 		return
 	}
 	m.forgetKillRetry(key)
@@ -310,6 +345,10 @@ func (m *Manager) retainedKillTeardownError(title string, teardownErr error) *mu
 	if session.CleanupHandleUnusable(teardownErr) {
 		m.warn().Printf("kill of session %q could not complete its teardown; the record is kept, the daemon tries it once more on the next poll, and its cleanup handle cannot be repaired by retrying it: %v", title, teardownErr)
 		return &mutationCommittedError{err: fmt.Errorf("kill of session %q could not finish tearing it down safely, so its workspace was left intact and its record kept; the daemon makes one more attempt on its next poll and then stops — its cleanup handle cannot be repaired by retrying: %w", title, teardownErr)}
+	}
+	if git.IsWorktreeIdentityMismatch(teardownErr) {
+		m.warn().Printf("kill of session %q could not complete its teardown; the occupant at its worktree path is not provably this session's, the record is kept, and the daemon tries it once more before marking it needs-operator: %v", title, teardownErr)
+		return &mutationCommittedError{err: fmt.Errorf("kill of session %q could not finish tearing it down safely: the occupant at its recorded worktree path is not provably this session's, so af will not delete it. Its record is kept; the daemon makes one more attempt on its next poll and then marks the session needs-operator — inspect the path, then kill the session again once af can prove it: %w", title, teardownErr)}
 	}
 	m.warn().Printf("kill of session %q could not complete its teardown; the record is kept and the daemon will retry it: %v", title, teardownErr)
 	return &mutationCommittedError{err: fmt.Errorf("kill of session %q could not finish tearing it down safely, so its workspace was left intact; the kill is recorded and will be retried automatically: %w", title, teardownErr)}

@@ -587,6 +587,7 @@ func Run(opts Options) (*Report, error) {
 	checkOrphanedHookHosts(ctx, report)
 	checkListedHosts(ctx, report, cfg, health)
 	checkPendingAccountSwaps(ctx, report, health)
+	checkKillNeedsOperator(ctx, report, health)
 
 	if ctx.opts.Fix {
 		for i := range report.Findings {

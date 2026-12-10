@@ -1,9 +1,11 @@
 package git
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // Cleanup removes the worktree and associated branch. It reports whether it
@@ -145,13 +147,20 @@ func (r *cleanupRun) registered() (yes bool, ok bool) {
 // path is THIS session's before the registered-only archive mode acts on it
 // (#3278 review). `git worktree remove -f` trusts the registration alone, so a
 // different worktree of the same still-present origin parked at the archived
-// path would be accepted and deleted, dirty changes included. The
-// registration's branch is the session-identifying fact git itself maintains;
-// a different branch, a detached checkout, an UNLISTED occupant, or a probe
+// path would be accepted and deleted, dirty changes included.
+//
+// Two proofs are accepted, the stronger first: the af-owned archive nonce in
+// the registration leaf (#5189), which a `git worktree add` at the path cannot
+// reproduce and which survives the agent switching branches inside its own
+// worktree (#8265) — and, for rows archived before the nonce existed, the
+// registration's branch, the session-identifying fact git itself maintains.
+// A different branch, a detached checkout, an UNLISTED occupant, or a probe
 // that could not answer all refuse and retain — an unlisted directory is not
 // provably the archive either, this mode may never RemoveAll it, and its only
 // possible end state is retention, so nothing destructive (the writer reap
-// included) should touch it first.
+// included) should touch it first. The identity refusals carry
+// errWorktreeIdentityMismatch so the kill retry can mark the row
+// needs-operator; the cannot-verify refusals stay retryable.
 func (r *cleanupRun) requireRegisteredBranchMatch() error {
 	// -z: NUL-delimited records (#3278 review) — a repository or worktree
 	// parent containing a newline would otherwise truncate the listed path
@@ -189,12 +198,40 @@ func (r *cleanupRun) requireRegisteredBranchMatch() error {
 	}
 	if !listed {
 		r.unknown = true
-		refusal := fmt.Errorf(
+		refusal := worktreeIdentityMismatchOccupantf("unregistered directory",
 			"refusing to act on %s: git does not register it as a worktree, so it is not provably this session's archive; leaving it and the record in place",
 			r.g.worktreePath,
 		)
 		r.errs = append(r.errs, refusal)
 		return refusal
+	}
+	if r.g.archiveNonce != "" {
+		// For an archived row the af-owned nonce stamped into the registration
+		// leaf is the identity a `git worktree add` at this path cannot
+		// reproduce (#5189) — strictly stronger than the branch spelling below,
+		// which a re-created worktree CAN carry. It also admits the genuine
+		// archive whose agent switched branches inside its own worktree before
+		// the archive: the listing reports the moved branch while the leaf's
+		// nonce still proves the occupant (#8265). The zero archivedAt is fine —
+		// a recorded nonce never consults it.
+		if err := VerifyArchiveOccupant(r.g.worktreePath, r.g.archiveNonce, time.Time{}); err != nil {
+			r.unknown = true
+			var refusal error
+			if errors.Is(err, errWorktreeIdentityMismatch) {
+				refusal = worktreeIdentityMismatchOccupantf(branch,
+					"refusing to remove %s: %v; leaving it and the record in place",
+					r.g.worktreePath, err,
+				)
+			} else {
+				refusal = fmt.Errorf(
+					"cannot verify the archived worktree at %s: %w; leaving it and the record in place",
+					r.g.worktreePath, err,
+				)
+			}
+			r.errs = append(r.errs, refusal)
+			return refusal
+		}
+		return nil
 	}
 	// A legacy archive persisted before branches were recorded has no branch
 	// to compare (#3278 review); ownership for those rests on the exact
@@ -204,7 +241,7 @@ func (r *cleanupRun) requireRegisteredBranchMatch() error {
 		expected := "refs/heads/" + r.g.branchName
 		if branch != expected {
 			r.unknown = true
-			refusal := fmt.Errorf(
+			refusal := worktreeIdentityMismatchOccupantf(branch,
 				"refusing to remove %s: git registers it with branch %q, not this session's %q — it is not provably this session's worktree; leaving it and the record in place",
 				r.g.worktreePath, branch, expected,
 			)
@@ -221,10 +258,18 @@ func (r *cleanupRun) requireRegisteredBranchMatch() error {
 	// destructive, the writer reap included, touches it.
 	if err := VerifyRegisteredWorktreeOccupant(r.g.worktreePath, r.g.repoPath); err != nil {
 		r.unknown = true
-		refusal := fmt.Errorf(
-			"refusing to act on %s: its occupant does not carry this worktree's linkage (%v) — the registration is stale evidence about a replaced directory; leaving it and the record in place",
-			r.g.worktreePath, err,
-		)
+		var refusal error
+		if errors.Is(err, errWorktreeIdentityMismatch) {
+			refusal = worktreeIdentityMismatchOccupantf(branch,
+				"refusing to act on %s: its occupant does not carry this worktree's linkage (%v) — the registration is stale evidence about a replaced directory; leaving it and the record in place",
+				r.g.worktreePath, err,
+			)
+		} else {
+			refusal = fmt.Errorf(
+				"refusing to act on %s: its occupant does not carry this worktree's linkage (%w) — the registration is stale evidence about a replaced directory; leaving it and the record in place",
+				r.g.worktreePath, err,
+			)
+		}
 		r.errs = append(r.errs, refusal)
 		return refusal
 	}
