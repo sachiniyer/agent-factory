@@ -37,9 +37,10 @@ func TestTrustPathUnpinnedScriptUnsetsPinnedTrustNames(t *testing.T) {
 	}
 	// The ambient survivors re-admit a name still defined after the
 	// guard — an image pair, an af blank beside a defined sibling, or a
-	// forwarded sibling's partner — via the ${NAME+NAME=$NAME} fd lines.
+	// forwarded sibling's partner — via the `${NAME+${#NAME}}` fd
+	// frames' conditional length.
 	for _, name := range []string{"SSL_CERT_FILE", "SSL_CERT_DIR"} {
-		survivor := fmt.Sprintf(`${%s+%s=$%s}`, name, name, name)
+		survivor := fmt.Sprintf(`${%s+${#%s}}`, name, name)
 		if !strings.Contains(got, survivor) {
 			t.Fatalf("the defined-after-guard %s must pass its ambient value: %q", name, got)
 		}
@@ -75,10 +76,11 @@ func TestTrustPathUnpinnedScriptUnsetsPinnedTrustNames(t *testing.T) {
 	}
 	// The unclaimed redirect names ride only as af's own -e emission —
 	// the ambient pass resolves af's re-asserted value, never the
-	// image's: after stripping the `NAME=$NAME` fd lines the name must
-	// leave no literal arg behind.
+	// image's: after stripping the `NAME ${#NAME}`/`$NAME` fd frame the
+	// name must leave no literal arg behind.
 	for _, name := range []string{"GIT_CONFIG_SYSTEM", "XDG_CONFIG_HOME"} {
-		withoutPasses := strings.ReplaceAll(got, name+"=$"+name, "")
+		withoutPasses := strings.NewReplacer(
+			name+" ${#"+name+"}", "", "$"+name, "").Replace(got)
 		if strings.Contains(withoutPasses, name+"=") {
 			t.Fatalf("the unclaimed redirect name %s may carry only af's -e emission — no literal arg: %q", name, got)
 		}
@@ -120,7 +122,7 @@ func TestTrustPathUnpinnedScriptKeepsForwardedValues(t *testing.T) {
 		if strings.Contains(got, "unset "+name) {
 			t.Fatalf("a trust name forwarded WITH a host value must not be unset: %q", got)
 		}
-		if !strings.Contains(got, name+"=$"+name) {
+		if !strings.Contains(got, name+" ${#"+name+"}") {
 			t.Fatalf("a trust name forwarded WITH a host value must pass the env -i wall: %q", got)
 		}
 	}
@@ -130,7 +132,7 @@ func TestTrustPathUnpinnedScriptKeepsForwardedValues(t *testing.T) {
 	if !strings.Contains(got, `case $SSL_CERT_FILE in "") unset SSL_CERT_DIR;; esac`) {
 		t.Fatalf("an unforwarded trust name's ambient unset must stay sibling-guarded: %q", got)
 	}
-	if !strings.Contains(got, `${SSL_CERT_DIR+SSL_CERT_DIR=$SSL_CERT_DIR}`) {
+	if !strings.Contains(got, `${SSL_CERT_DIR+${#SSL_CERT_DIR}}`) {
 		t.Fatalf("an unforwarded trust name must keep its ambient survivor beside the forwarded sibling: %q", got)
 	}
 }
@@ -156,12 +158,13 @@ func TestTrustPathUnpinnedScriptLockdownIsPerSlot(t *testing.T) {
 		t.Fatalf("forwarding GIT_CONFIG_GLOBAL claims only the global slot — NOSYSTEM must still pin: %q", got)
 	}
 	for _, name := range []string{"GIT_CONFIG_SYSTEM", "XDG_CONFIG_HOME"} {
-		withoutPasses := strings.ReplaceAll(got, name+"=$"+name, "")
+		withoutPasses := strings.NewReplacer(
+			name+" ${#"+name+"}", "", "$"+name, "").Replace(got)
 		if strings.Contains(withoutPasses, name+"=") {
 			t.Fatalf("the unclaimed %s may carry only af's -e emission — no literal arg: %q", name, got)
 		}
 	}
-	if !strings.Contains(got, "GIT_CONFIG_GLOBAL=$GIT_CONFIG_GLOBAL") {
+	if !strings.Contains(got, "GIT_CONFIG_GLOBAL ${#GIT_CONFIG_GLOBAL}") {
 		t.Fatalf("the claimed global slot must pass the operator's file through the wall: %q", got)
 	}
 	if strings.Contains(got, " GIT_CONFIG_GLOBAL=") {
@@ -176,12 +179,13 @@ func TestTrustPathUnpinnedScriptLockdownIsPerSlot(t *testing.T) {
 		t.Fatalf("forwarding GIT_CONFIG_NOSYSTEM claims only the flag — af's global must still pin: %q", got)
 	}
 	for _, name := range []string{"GIT_CONFIG_SYSTEM", "XDG_CONFIG_HOME"} {
-		withoutPasses := strings.ReplaceAll(got, name+"=$"+name, "")
+		withoutPasses := strings.NewReplacer(
+			name+" ${#"+name+"}", "", "$"+name, "").Replace(got)
 		if strings.Contains(withoutPasses, name+"=") {
 			t.Fatalf("the unclaimed %s may carry only af's -e emission — no literal arg: %q", name, got)
 		}
 	}
-	if !strings.Contains(got, "GIT_CONFIG_NOSYSTEM=$GIT_CONFIG_NOSYSTEM") {
+	if !strings.Contains(got, "GIT_CONFIG_NOSYSTEM ${#GIT_CONFIG_NOSYSTEM}") {
 		t.Fatalf("the claimed NOSYSTEM slot must pass the operator's value through the wall: %q", got)
 	}
 	if strings.Contains(got, " GIT_CONFIG_NOSYSTEM=") {
@@ -196,7 +200,7 @@ func TestTrustPathUnpinnedScriptLockdownIsPerSlot(t *testing.T) {
 	if !strings.Contains(got, "GIT_CONFIG_GLOBAL='/root/.af-gitconfig'") {
 		t.Fatalf("the unclaimed global slot stays af's when SYSTEM is claimed: %q", got)
 	}
-	if !strings.Contains(got, "GIT_CONFIG_SYSTEM=$GIT_CONFIG_SYSTEM") {
+	if !strings.Contains(got, "GIT_CONFIG_SYSTEM ${#GIT_CONFIG_SYSTEM}") {
 		t.Fatalf("the claimed system slot must pass through the wall: %q", got)
 	}
 	if strings.Contains(got, "GIT_CONFIG_NOSYSTEM") {
@@ -220,7 +224,8 @@ func TestTrustPathUnpinnedScriptLockdownIsPerSlot(t *testing.T) {
 	// The name is still af's own -e re-assert (`-e XDG_CONFIG_HOME=<session
 	// home>/.config`), so it rides the wall only as af's ambient pass —
 	// resolving af's value, never the operator's undeliverable file.
-	withoutXDGPass := strings.ReplaceAll(got, "XDG_CONFIG_HOME=$XDG_CONFIG_HOME", "")
+	withoutXDGPass := strings.NewReplacer(
+		"XDG_CONFIG_HOME ${#XDG_CONFIG_HOME}", "", "$XDG_CONFIG_HOME", "").Replace(got)
 	if strings.Contains(withoutXDGPass, "XDG_CONFIG_HOME") {
 		t.Fatalf("an undeliverable XDG claim must not exempt its slot — only af's -e pass may name it: %q", got)
 	}
@@ -233,7 +238,8 @@ func TestTrustPathUnpinnedScriptLockdownIsPerSlot(t *testing.T) {
 			SessionEnvPassthrough: []string{"XDG_CONFIG_HOME"},
 		},
 	}).trustPathUnpinnedScript("true")
-	if !strings.Contains(got, `GIT_CONFIG_GLOBAL=${XDG_CONFIG_HOME%/}/git/config`) {
+	if !strings.Contains(got, `__af_g=${XDG_CONFIG_HOME%/}/git/config`) ||
+		!strings.Contains(got, "GIT_CONFIG_GLOBAL ${#__af_g}") {
 		t.Fatalf("an XDG-only claim must redirect af's global at the claimed XDG file where the forward is deliverable: %q", got)
 	}
 	os.Unsetenv("XDG_CONFIG_HOME")
@@ -256,12 +262,13 @@ func TestTrustPathUnpinnedScriptLockdownIsPerSlot(t *testing.T) {
 	// XDG_CONFIG_HOME cannot be claimed on credential-mount — but af's own
 	// -e re-assert still emits it, so the only spelling allowed inside the
 	// wall is af's ambient pass resolving af's session-home value.
-	withoutXDGPass = strings.ReplaceAll(got, "XDG_CONFIG_HOME=$XDG_CONFIG_HOME", "")
+	withoutXDGPass = strings.NewReplacer(
+		"XDG_CONFIG_HOME ${#XDG_CONFIG_HOME}", "", "$XDG_CONFIG_HOME", "").Replace(got)
 	if strings.Contains(withoutXDGPass, "XDG_CONFIG_HOME") {
 		t.Fatalf("XDG_CONFIG_HOME cannot be claimed on credential-mount — only af's -e pass may name it: %q", got)
 	}
 	for _, name := range []string{"GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"} {
-		if !strings.Contains(got, name+"=$"+name) {
+		if !strings.Contains(got, name+" ${#"+name+"}") {
 			t.Fatalf("a deliverable route claim must pass through the wall: %q", got)
 		}
 	}
@@ -279,7 +286,7 @@ func TestTrustPathUnpinnedScriptLockdownIsPerSlot(t *testing.T) {
 		t.Fatalf("claiming every route name lifts the lockdown on the account path — af's file must not pin: %q", got)
 	}
 	for _, name := range afGitConfigRouteNames {
-		if !strings.Contains(got, name+"=$"+name) {
+		if !strings.Contains(got, name+" ${#"+name+"}") {
 			t.Fatalf("claiming every route name lifts the lockdown — %s must pass through the wall: %q", name, got)
 		}
 	}

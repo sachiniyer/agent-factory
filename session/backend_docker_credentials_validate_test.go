@@ -1092,13 +1092,13 @@ func TestDockerMountAgentCredentials_ProxyTwinRidesRunArgvAndClientEnv(t *testin
 	require.Contains(t, names, "HTTPS_PROXY")
 	require.Contains(t, names, "https_proxy",
 		"the unforwarded twin must be emitted so the image's value cannot stand")
-	env := p.dockerEnvironment()
+	env := p.dockerRunEnvironment()
 	require.Contains(t, env, "https_proxy=http://operator-proxy:8080",
-		"the client env must resolve the twin to the forwarded value")
+		"the docker run env must resolve the twin to the forwarded value")
 	// And without the passthrough, neither the emission nor the synthesis.
 	p.spec.SessionEnvPassthrough = nil
 	require.NotContains(t, p.containerEnvironmentNames(), "https_proxy")
-	require.NotContains(t, p.dockerEnvironment(), "https_proxy=http://operator-proxy:8080")
+	require.NotContains(t, p.dockerRunEnvironment(), "https_proxy=http://operator-proxy:8080")
 }
 
 // TestCredentialMountOverriddenWarning_NamesOnly pins the migration warning's

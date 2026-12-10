@@ -127,7 +127,7 @@ func TestDockerRunArgsEnvValue_LastWinsAcrossSpellings(t *testing.T) {
 		spec: ProvisionSpec{Program: "codex",
 			Account: sessionenv.Account{Dir: "/acct", Agent: "codex", Name: "work"}},
 	}
-	value, state := dockerRunArgsEnvValue(p.runArgs, "GIT_CONFIG_GLOBAL", p.dockerEnvironment())
+	value, state := dockerRunArgsEnvValue(p.runArgs, "GIT_CONFIG_GLOBAL", p.dockerRunEnvironment())
 	require.Equal(t, dockerRunArgsEnvSet, state,
 		"a bare -e the CLI env cannot fill changes no earlier =-valued entry — the merge cannot remove it")
 	require.Equal(t, "/runargs.gitconfig", value)
@@ -291,7 +291,7 @@ func TestAgentGitConfigFile_BareNameResolvesAgainstTheCLIEnv(t *testing.T) {
 		t.Setenv("GIT_CONFIG_GLOBAL", "")
 		p := account("GIT_CONFIG_GLOBAL")
 		p.runArgs = []string{"-e", "GIT_CONFIG_GLOBAL"}
-		value, state := dockerRunArgsEnvValue(p.runArgs, "GIT_CONFIG_GLOBAL", p.dockerEnvironment())
+		value, state := dockerRunArgsEnvValue(p.runArgs, "GIT_CONFIG_GLOBAL", p.dockerRunEnvironment())
 		require.Equal(t, dockerRunArgsEnvSet, state)
 		require.Equal(t, "", value,
 			"a forwarded defined-empty value resolves to \"\" — the container keeps NAME=, it is not unset")

@@ -526,7 +526,7 @@ func (p *dockerProvisioner) runContainer() error {
 	args = append(args, p.stagingMounts()...)
 	args = append(args, "--entrypoint", "sleep", p.image, "2147483647")
 
-	out, err := p.docker(dockerProvisionStepTimeout, args...)
+	out, err := p.dockerRun(dockerProvisionStepTimeout, args...)
 	if err != nil {
 		// `docker run -d` can CREATE the container and print its id to stdout, then
 		// still exit non-zero when a later start step fails — a run_arg naming a

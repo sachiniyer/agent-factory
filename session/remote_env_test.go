@@ -255,9 +255,13 @@ func TestDockerInjectedNamesTravelBare(t *testing.T) {
 	if !slices.Contains(names, name) {
 		t.Fatalf("bare -e %s missing from docker argv list: %v", name, names)
 	}
-	env := p.dockerEnvironment()
+	env := p.dockerRunEnvironment()
 	if !slices.Contains(env, name+"=file-supplied") {
-		t.Fatalf("client env missing the injected pair: %v", env)
+		t.Fatalf("docker run env missing the injected pair: %v", env)
+	}
+	transport := p.dockerEnvironment()
+	if slices.Contains(transport, name+"=file-supplied") {
+		t.Fatalf("the injected pair must not reach the host-side transport env — it would redirect engine selection: %v", transport)
 	}
 	// And argv stays clean — the names list is what runContainer renders into
 	// `docker run`, and it holds bare names only.

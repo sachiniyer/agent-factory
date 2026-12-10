@@ -40,6 +40,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
@@ -493,8 +494,8 @@ func TestProvisionPreambleUnsetsRepoChosenGitNames(t *testing.T) {
 			}
 			require.NotContainsf(t, got, " "+name+"=",
 				"%s: %s must not be pinned or passed for af's own provisioning git: %q", shape, name, got)
-			require.NotContainsf(t, got, "\n"+name+"=$"+name,
-				"%s: %s must not get an unconditional fd pass unforwarded: %q", shape, name, got)
+			require.NotContainsf(t, got, "\n"+name+" ${#",
+				"%s: %s must not get an unconditional fd frame unforwarded: %q", shape, name, got)
 		}
 	}
 	// The operator's forwarded claim stays the boundary's escape hatch: a
@@ -515,7 +516,7 @@ func TestProvisionPreambleUnsetsRepoChosenGitNames(t *testing.T) {
 				}},
 			} {
 				got := p.trustPathUnpinnedScript("true")
-				require.Containsf(t, got, fmt.Sprintf(`%s=$%s`, name, name),
+				require.Containsf(t, got, fmt.Sprintf(`%s ${#%s}`, name, name),
 					"%s: a host-valued %s forward is the operator's claim — it must pass the env -i wall: %q", shape, name, got)
 			}
 		})
@@ -564,7 +565,7 @@ func TestProvisionPreambleBackstopsTransportAndAskpass(t *testing.T) {
 		SessionEnvPassthrough: []string{"GIT_SSH"},
 	}}
 	got := p.trustPathUnpinnedScript("true")
-	require.Contains(t, got, `GIT_SSH=$GIT_SSH`,
+	require.Contains(t, got, `GIT_SSH ${#GIT_SSH}`,
 		"the forwarded GIT_SSH is the operator's claim — it must pass the env -i wall")
 	require.NotContains(t, got, " GIT_SSH=",
 		"the forwarded GIT_SSH is the operator's claim — af must not pin its own literal")
@@ -579,7 +580,7 @@ func TestProvisionPreambleBackstopsTransportAndAskpass(t *testing.T) {
 		SessionEnvPassthrough: []string{"GIT_SSH_COMMAND"},
 	}}
 	got = p.trustPathUnpinnedScript("true")
-	require.Contains(t, got, `GIT_SSH_COMMAND=$GIT_SSH_COMMAND`)
+	require.Contains(t, got, `GIT_SSH_COMMAND ${#GIT_SSH_COMMAND}`)
 	require.NotContains(t, got, " GIT_SSH_COMMAND=")
 	require.NotContains(t, got, " GIT_SSH=")
 
@@ -592,7 +593,7 @@ func TestProvisionPreambleBackstopsTransportAndAskpass(t *testing.T) {
 		SessionEnvPassthrough: []string{"SSH_ASKPASS"},
 	}}
 	got = p.trustPathUnpinnedScript("true")
-	require.Contains(t, got, `SSH_ASKPASS=$SSH_ASKPASS`,
+	require.Contains(t, got, `SSH_ASKPASS ${#SSH_ASKPASS}`,
 		"the forwarded SSH_ASKPASS is the operator's claim — it must pass the env -i wall")
 	require.NotContains(t, got, " SSH_ASKPASS=",
 		"the forwarded SSH_ASKPASS is the operator's claim — af must not pin its own literal")
@@ -605,7 +606,7 @@ func TestProvisionPreambleBackstopsTransportAndAskpass(t *testing.T) {
 		SessionEnvPassthrough: []string{"GIT_ASKPASS"},
 	}}
 	got = p.trustPathUnpinnedScript("true")
-	require.Contains(t, got, `GIT_ASKPASS=$GIT_ASKPASS`)
+	require.Contains(t, got, `GIT_ASKPASS ${#GIT_ASKPASS}`)
 	require.NotContains(t, got, " GIT_ASKPASS=")
 	require.NotContains(t, got, "SSH_ASKPASS")
 
@@ -619,7 +620,7 @@ func TestProvisionPreambleBackstopsTransportAndAskpass(t *testing.T) {
 	}
 	got = p.trustPathUnpinnedScript("true")
 	for _, name := range []string{"GIT_SSH", "GIT_SSH_COMMAND"} {
-		require.Containsf(t, got, fmt.Sprintf(`%s=$%s`, name, name),
+		require.Containsf(t, got, fmt.Sprintf(`%s ${#%s}`, name, name),
 			"credential-mount: the reseated twin claims %s too — it must pass", name)
 		require.NotContainsf(t, got, " "+name+"=",
 			"credential-mount: the operator's pair stands — no af literal", name)
@@ -749,9 +750,11 @@ func TestProvisionScopedNamesReachRealExecs(t *testing.T) {
 			"ambient-valued legs must ride the fd stage, never argv: %q", script)
 		require.Contains(t, script, `exec "$@"`,
 			"the loader must exec the real script inside the wall: %q", script)
-		// Every name riding the wall — a staged fd line or an argv
+		// Every name riding the wall — a staged fd frame or an argv
 		// literal — is either an af -e emission or an af-authored
-		// literal, so nothing a provisioner never emitted may ride.
+		// literal, so nothing a provisioner never emitted may ride. Each
+		// frame's header line is `NAME <len-expansion>`; the value
+		// line(s) that follow are raw ambient data and are not names.
 		literals := map[string]bool{
 			"PATH": true, "HOME": true, "LC_ALL": true, "GIT_TERMINAL_PROMPT": true,
 			"GIT_SSH_COMMAND": true, "GIT_SSH": true, "GIT_ASKPASS": true, "SSH_ASKPASS": true,
@@ -765,14 +768,12 @@ func TestProvisionScopedNamesReachRealExecs(t *testing.T) {
 		require.Len(t, parts, 2, "the fd stage opens exactly once: %q", script)
 		body, tail, _ := strings.Cut(parts[1], "\n__AF_PROV_ENV__")
 		for _, line := range strings.Split(body, "\n") {
-			var name string
-			if strings.HasPrefix(line, "${") {
-				name, _, _ = strings.Cut(strings.TrimPrefix(line, "${"), "+")
-			} else {
-				name, _, _ = strings.Cut(line, "=")
+			name, rest, found := strings.Cut(line, " ")
+			if !found || !strings.HasPrefix(rest, "${") {
+				continue // a value line — ambient data, not a name
 			}
 			require.Truef(t, allowed(name),
-				"fd line %q names %s, which af never emitted and is no af literal — nothing else may ride the wall: %q", line, name, script)
+				"fd frame %q names %s, which af never emitted and is no af literal — nothing else may ride the wall: %q", line, name, script)
 		}
 		argv := tail
 		if i := strings.Index(argv, "exec env -i "); i >= 0 {
@@ -1220,4 +1221,49 @@ func TestProvisionPreambleAllowlistPassesForwarded(t *testing.T) {
 	require.Contains(t, env, "GIT_ASKPASS=/bin/false")
 	require.Contains(t, env, "SSH_ASKPASS=/bin/false")
 	require.NotContains(t, env, "/image/askpass")
+}
+
+// #8236 review: an injected value containing newlines is contractual
+// (remoteEnvScriptBody shell-quotes them for the session file). The wall's
+// fd staging must carry them losslessly — a line-oriented `NAME=$NAME`
+// read would truncate the value and export each later `X=y` line as a real
+// name, which is exactly how a poisoned `GIT_SSL_NO_VERIFY=1` line would
+// reach af's git. The stub records the variable STATES (parameter
+// expansion, not env text) so a name embedded in a value cannot be
+// mistaken for an export.
+func TestProvisionPreamblePreservesMultilineValues(t *testing.T) {
+	const name = "AF8236_TOKEN"
+	multi := "line one\nGIT_SSL_NO_VERIFY=1\nline three"
+	p := &dockerProvisioner{spec: ProvisionSpec{
+		Account:               sessionenv.Account{Agent: "codex", Name: "work", Dir: "/af-account"},
+		SessionEnvPassthrough: []string{name},
+		InjectedEnv: []remoteenv.Var{{
+			Entry: remoteenv.Entry{Name: name, Source: remoteenv.SourceFile},
+			Value: multi,
+		}},
+	}}
+	bin := t.TempDir()
+	tok := filepath.Join(bin, "tok.out")
+	ssl := filepath.Join(bin, "ssl.out")
+	stub := "#!/bin/sh\n" +
+		"printf '%s' \"$" + name + "\" > " + shellQuote(tok) + "\n" +
+		"printf '%s' \"${GIT_SSL_NO_VERIFY-UNSET}\" > " + shellQuote(ssl) + "\n" +
+		"exit 0\n"
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "git"), []byte(stub), 0o755))
+	cmd := exec.Command("/bin/sh", "-c", p.trustPathUnpinnedScript("git -C /workspace status"))
+	cmd.Env = []string{
+		"PATH=" + bin + ":" + os.Getenv("PATH"),
+		"HOME=/af-home",
+		name + "=" + multi,
+	}
+	out, err := cmd.CombinedOutput()
+	require.NoErrorf(t, err, "replay must succeed: %s", out)
+	content, err := os.ReadFile(tok)
+	require.NoError(t, err)
+	require.Equal(t, multi, string(content),
+		"the multiline value must cross the wall verbatim — a truncated stage would split it")
+	content, err = os.ReadFile(ssl)
+	require.NoError(t, err)
+	require.Equal(t, "UNSET", string(content),
+		"a name embedded in a staged value must never become a real export — that is the poison line")
 }

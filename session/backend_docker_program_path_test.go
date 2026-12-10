@@ -258,8 +258,8 @@ func TestDockerContainerEnvironment_MountSessionNormalizesTwin(t *testing.T) {
 	}
 	require.Contains(t, p.containerEnvironmentNames(), "https_proxy",
 		"the unforwarded twin must be emitted on the credential-mount path")
-	require.Contains(t, p.dockerEnvironment(), "https_proxy=http://operator-proxy:8080",
-		"the twin must resolve to the operator's value through the CLI environment")
+	require.Contains(t, p.dockerRunEnvironment(), "https_proxy=http://operator-proxy:8080",
+		"the twin must resolve to the operator's value through the docker run env")
 	for _, arg := range p.containerEnvironmentNames() {
 		require.NotContains(t, arg, "operator-proxy",
 			"the proxy value must never enter argv — only the name does")

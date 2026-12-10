@@ -251,7 +251,7 @@ func TestForwardedGitCAPathStaysOnlyEnvRoot(t *testing.T) {
 		spec:             ProvisionSpec{SessionEnvPassthrough: []string{"GIT_SSL_CAPATH"}},
 	}
 	got := p.trustPathUnpinnedScript("git fetch origin")
-	require.Contains(t, got, "GIT_SSL_CAPATH=$GIT_SSL_CAPATH",
+	require.Contains(t, got, "GIT_SSL_CAPATH ${#GIT_SSL_CAPATH}",
 		"the forwarded CA dir is the operator's claim — it must pass the wall")
 	for _, name := range []string{"GIT_SSL_CAINFO", "GIT_PROXY_SSL_CAINFO"} {
 		require.NotContains(t, got, name,
@@ -274,7 +274,7 @@ func TestForwardedGitConfigCARouteStaysOnlyRoot(t *testing.T) {
 		}},
 	}
 	got := p.trustPathUnpinnedScript("git fetch origin")
-	require.Contains(t, got, "GIT_CONFIG_COUNT=$GIT_CONFIG_COUNT",
+	require.Contains(t, got, "GIT_CONFIG_COUNT ${#GIT_CONFIG_COUNT}",
 		"the operator's forwarded count must pass the wall to af's git")
 	for _, name := range sessionenv.TrustStripNames() {
 		require.NotContains(t, got, " "+name+"=",
@@ -293,7 +293,7 @@ func TestForwardedGitTLSNameExemptsAllGuards(t *testing.T) {
 		spec:             ProvisionSpec{SessionEnvPassthrough: []string{"GIT_SSL_CAINFO"}},
 	}
 	require.Contains(t,
-		p.trustPathUnpinnedScript("true"), "GIT_SSL_CAINFO=$GIT_SSL_CAINFO",
+		p.trustPathUnpinnedScript("true"), "GIT_SSL_CAINFO ${#GIT_SSL_CAINFO}",
 		"a forwarded GIT_SSL_CAINFO must pass the env -i wall verbatim")
 	pinned := credentialMountPinnedNames("opencode", []string{"GIT_SSL_CAINFO"})
 	require.NotContains(t, pinned, "GIT_SSL_CAINFO",
@@ -406,7 +406,8 @@ func TestXdgClaimOnCredentialMountKeepsAfGitGlobal(t *testing.T) {
 	// (`-e XDG_CONFIG_HOME=<session home>/.config`) still emits the name,
 	// so the only spelling allowed inside the wall is af's ambient pass
 	// resolving af's session-home value, never the claimed file.
-	withoutXDGPass := strings.ReplaceAll(got, "XDG_CONFIG_HOME=$XDG_CONFIG_HOME", "")
+	withoutXDGPass := strings.NewReplacer(
+		"XDG_CONFIG_HOME ${#XDG_CONFIG_HOME}", "", "$XDG_CONFIG_HOME", "").Replace(got)
 	require.NotContains(t, withoutXDGPass, "XDG_CONFIG_HOME",
 		"the undeliverable claim may not ride the wall — only af's own -e re-assert may name it")
 	require.NotContains(t, got, "git/config",
