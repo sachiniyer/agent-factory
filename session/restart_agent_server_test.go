@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -70,6 +71,12 @@ type crashedHost struct {
 	// observable.
 	afLinkTarget string
 	linkTargets  []string
+	// unameS/unameM are what the fake host's `uname -s; uname -m` answers.
+	// They default to THIS runner's platform spelled the way uname reports
+	// it: a hardcoded "Linux" on a darwin runner would probe a foreign
+	// platform, drop the daemon's-own-binary candidate the tests stream, and
+	// leave only the release fetch — which cannot exist for a test version.
+	unameS, unameM string
 }
 
 func newCrashedHost(t *testing.T, probe string) (*Instance, *sandboxProvisioner, *crashedHost) {
@@ -80,7 +87,18 @@ func newCrashedHost(t *testing.T, probe string) (*Instance, *sandboxProvisioner,
 	token, err := runtimetoken.DeriveAgentServerToken(key, p.tokenRef)
 	require.NoError(t, err)
 
-	h := &crashedHost{probe: probe, bannerVersion: "9.9.9", binVersion: "9.9.9", afLinkTarget: "af-1.0.0-prev"}
+	// The fake host claims the RUNNER's own platform: the staged
+	// daemon's-own-binary candidate must survive the platform check on every
+	// CI OS, so the host's uname is spelled to match.
+	unameS, unameM := "Linux", "x86_64"
+	if runtime.GOOS == "darwin" {
+		unameS = "Darwin"
+	}
+	if runtime.GOARCH == "arm64" {
+		unameM = "arm64"
+	}
+	h := &crashedHost{probe: probe, bannerVersion: "9.9.9", binVersion: "9.9.9",
+		afLinkTarget: "af-1.0.0-prev", unameS: unameS, unameM: unameM}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/agent/alive", func(w http.ResponseWriter, r *http.Request) {
 		h.mu.Lock()
@@ -160,7 +178,7 @@ func newCrashedHost(t *testing.T, probe string) (*Instance, *sandboxProvisioner,
 			h.events = append(h.events, "kill")
 			return nil, nil
 		case strings.HasPrefix(script, "uname -s"):
-			return []byte("Linux\nx86_64\n"), nil
+			return []byte(h.unameS + "\n" + h.unameM + "\n"), nil
 		case strings.Contains(script, "sha256sum"):
 			if h.staged {
 				return []byte(h.binSHA + "\n"), nil
