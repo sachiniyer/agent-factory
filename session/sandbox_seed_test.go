@@ -585,6 +585,41 @@ func TestAdoptWorkspaceSeedRestoresIntoSingleBranchSeed(t *testing.T) {
 		"the explicit refspec fetch must materialize a branch the single-branch config excludes")
 }
 
+// A --single-branch seed can also predate an upstream branch rename: its
+// configured fetch refspec then names a branch origin no longer has, and a
+// configured-refspec fetch dies on the dead ref before the branch af needs
+// could be fetched. The adopt must fetch what it needs by explicit refspec
+// first and treat the configured fetch as best effort — a fresh clone of the
+// renamed remote succeeds, so the seed must too.
+func TestAdoptWorkspaceSeedSurvivesARenamedDefaultBranch(t *testing.T) {
+	origin, work, seed := newSeedRepo(t)
+	// Re-create the seed as a --single-branch clone: remote.origin.fetch
+	// names main only.
+	require.NoError(t, os.RemoveAll(seed))
+	gitIn(t, filepath.Dir(origin), "clone", "-q", "--single-branch", "origin.git", "seed")
+
+	// Origin renames main to develop — the seed's configured ref now resolves
+	// to nothing, so `git fetch origin` exits 128 on it.
+	gitIn(t, work, "push", "-q", "origin", "main:develop")
+	gitIn(t, origin, "update-ref", "-d", "refs/heads/main")
+	gitIn(t, origin, "symbolic-ref", "HEAD", "refs/heads/develop")
+	devTip := gitIn(t, work, "rev-parse", "main")
+
+	w := &sandboxWorkspace{
+		shell: localShell{},
+		spec: ProvisionSpec{
+			CloneURL:      origin,
+			WorkspaceSeed: seed,
+			Branch:        "siyer/w11-seed",
+		},
+	}
+	require.NoError(t, w.adoptWorkspaceSeed(time.Minute, 10*time.Second),
+		"a seed whose configured refspec names a renamed-away branch is adopted anyway")
+	assert.Equal(t, "siyer/w11-seed", gitIn(t, seed, "rev-parse", "--abbrev-ref", "HEAD"))
+	assert.Equal(t, devTip, gitIn(t, seed, "rev-parse", "HEAD"),
+		"the session branch is created from the remote's current default, not the dead ref")
+}
+
 // A snapshot can carry a tag with the session branch's name. Unqualified revs
 // resolve the tag first (refs/tags precedes refs/heads), so the restore arm's
 // equality and ancestry checks must name refs/heads and refs/remotes

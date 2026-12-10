@@ -134,19 +134,20 @@ cd %s
 # this session's business.
 git remote set-url origin %s
 git config --unset-all remote.origin.pushurl 2>/dev/null || true
-# Never let fetch recurse into submodules: the snapshot's cached submodule
-# URLs may name a remote the new gitlinks are not on, so recursion fetches a
-# ref the old remote does not have and fails under set-e before the sync can
-# correct it. Submodule objects are fetched after checkout + sync, matching
-# what cloning does — it fetches no submodule objects at all.
-git fetch --no-recurse-submodules origin
-# A --single-branch seed's fetch config names only the snapshot branch, so
-# the archived one is fetched by explicit refspec — the same shape
-# fetchRestoreBranch uses for fresh clones — not by the configured fetch.
+# Fetch ONLY the archived branch, by explicit refspec — the same shape
+# fetchRestoreBranch uses for fresh clones. The snapshot's own fetch config
+# may name a branch origin has renamed away, and a configured-refspec fetch
+# first would die on the dead ref before this branch could be fetched.
 if ! git fetch --no-recurse-submodules origin "+refs/heads/%s:refs/remotes/origin/%s" 2>/dev/null; then
   echo "the archived branch %s is not on origin; cannot restore into the seed" >&2
   exit 1
 fi
+# The rest of origin under the snapshot's own refspec — best effort, for
+# the same reason: a renamed-away branch is the seed's own quirk, not a
+# reason to refuse. Never recurse into submodules: the snapshot's cached
+# submodule URLs may not carry the new gitlinks, so recursion aborts under
+# set-e before sync can correct it — update below fetches them after.
+git fetch --no-recurse-submodules origin 2>/dev/null || true
 # Fully qualified refs in every comparison: a snapshot could carry a tag
 # with the session branch's name, and unqualified revs would resolve to the
 # tag — passing or failing the ancestry check on the wrong commit.
@@ -187,20 +188,22 @@ cd %s
 # the snapshot carried, which set-url leaves untouched.
 git remote set-url origin %s
 git config --unset-all remote.origin.pushurl 2>/dev/null || true
-# --no-recurse-submodules on every fetch: the snapshot's cached submodule
-# URLs may not carry the new gitlinks, so recursion aborts under set-e
-# before sync can correct it. Submodule objects come from update below.
-git fetch --no-recurse-submodules origin
-# Fetch updates branch refs but never origin/HEAD: a snapshot taken before
-# origin's default branch changed still names the old one — and a narrowed
-# --single-branch refspec may not even carry the current default. Ask the
-# remote which branch HEAD advertises, fetch it explicitly when the seed
-# lacks it, and repoint origin/HEAD at it — exactly what cloning records.
+# Resolve the session branch's base from the remote's CURRENTLY advertised
+# HEAD, fetched by explicit refspec — before anything touches the snapshot's
+# own fetch config, which a --single-branch seed narrows to a branch origin
+# may have renamed away since; a configured-refspec fetch first would die
+# on the dead ref. The symbolic-ref then gives the seed the origin/HEAD a
+# fresh clone records — fetch alone never updates it.
 defref=$(git ls-remote --symref origin HEAD 2>/dev/null | sed -n 's/^ref: refs\/heads\/\([^[:space:]]*\).*/\1/p' | head -n1)
 if [ -n "$defref" ]; then
   git fetch --no-recurse-submodules origin "+refs/heads/$defref:refs/remotes/origin/$defref" >/dev/null 2>&1 || true
   git symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/$defref" 2>/dev/null || true
 fi
+# The rest of origin under the snapshot's own refspec — best effort, for
+# the same reason. --no-recurse-submodules on every fetch: cached submodule
+# URLs may not carry the new gitlinks, so recursion aborts under set-e
+# before sync can correct it — update below fetches them after.
+git fetch --no-recurse-submodules origin 2>/dev/null || true
 base=$(git rev-parse -q --verify origin/HEAD 2>/dev/null || \
   git rev-parse -q --verify origin/main 2>/dev/null || \
   git rev-parse -q --verify origin/master 2>/dev/null || true)
