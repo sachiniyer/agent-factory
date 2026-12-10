@@ -97,6 +97,12 @@ branch.*.remote|branch.*.merge|submodule.*.url|submodule.*.active)
 done
 `
 
+// workspaceSeedLeaseRefusal is the adopt script's claim-stage refusal line —
+// the ONLY line that distinguishes "another session holds the lease" from a
+// post-claim failure. adoptWorkspaceSeed greps for it to decide whether this
+// attempt owns the lease its teardown may later release.
+const workspaceSeedLeaseRefusal = "the seed is already leased to a live session; refusing to re-branch its workspace"
+
 // workspaceSeedCheckScript reports the one-line verdict described above.
 // Every git call runs through gitc (env-neutralized, hooks and fsmonitor
 // pinned off), and the config is rewritten to the allowlist before `status`
@@ -226,7 +232,7 @@ d=%s
 # session's branch; teardown (and the daemon-side reap on a failed
 # provision) releases it only when the file names that branch.
 ( set -C; printf '%%s\n' %s > "$gd/%s" ) 2>/dev/null || {
-  echo "the seed is already leased to a live session; refusing to re-branch its workspace" >&2
+  echo "%s" >&2
   exit 1
 }
 # Rebuild the config to the allowlist BEFORE the first fetch/checkout —
@@ -237,7 +243,7 @@ d=%s
 # allowlist but may spell a transport the session's credentials cannot
 # answer.
 gitc config --local --replace-all remote.origin.url %s
-`, d, d, workspaceSeedGitcDef, b, git.SeedLeaseFileName, workspaceSeedConfigScrub, u)
+`, d, d, workspaceSeedGitcDef, b, git.SeedLeaseFileName, workspaceSeedLeaseRefusal, workspaceSeedConfigScrub, u)
 	if persistCmd != "" {
 		// Same credential-helper persistence the clone writes (#5571 W2.6),
 		// re-added AFTER the scrub so it is the only helper in the file: the
@@ -401,9 +407,16 @@ func (w *sandboxWorkspace) adoptWorkspaceSeed(cloneTimeout, shortTimeout time.Du
 		workspaceSeedAdoptScript(seed, checkout, w.spec.RestoreBranch, w.spec.CloneURL,
 			gitPersistCredentialCommand(w.spec.CloneURL, seed)), nil, true)
 	if err != nil {
+		// The claim is the script's first mutation and its ONLY refusal that
+		// leaves the lease in somebody else's hands: a failure carrying the
+		// refusal line never claimed, but any other failure got past the
+		// noclobber create — the lease names this session, and the reap must
+		// be allowed to release it.
+		w.seedLeaseHeld = !strings.Contains(string(out), workspaceSeedLeaseRefusal)
 		return fmt.Errorf("adopting workspace_seed %q on the remote failed: %s: %w",
 			seed, strings.TrimSpace(string(out)), err)
 	}
+	w.seedLeaseHeld = true
 	w.seedPath = seed
 	return nil
 }

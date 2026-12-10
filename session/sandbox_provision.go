@@ -103,6 +103,15 @@ type sandboxWorkspace struct {
 	// takes over as WorkspacePath so the agent-server and every later step
 	// run against it instead of a SessionDir clone.
 	seedPath string
+
+	// seedLeaseHeld records whether THIS provision attempt claimed the
+	// seed's adoption lease — set when the adopt ran past its atomic claim
+	// (success, or a failure after the claim). A refused claim — the check's
+	// LEASED verdict, or the adopt's noclobber refusing — leaves it false,
+	// which is what keeps a same-named sibling's reap from deleting a live
+	// session's lease: the release guard must know acquisition, not just the
+	// branch name the file happens to print.
+	seedLeaseHeld bool
 }
 
 // bannerJSON is the one JSON line `af agent-server` prints on startup — addr,

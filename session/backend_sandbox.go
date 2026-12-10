@@ -199,6 +199,11 @@ type sandboxProvisioner struct {
 	// persistIdentity is the daemon-installed durable write of the row a W1.4
 	// restart fires before it spawns, before it adopts and when adoption ends.
 	// In memory only; the daemon reinstalls it per reattach attempt.
+	// seedLeaseHeld mirrors workspace.seedLeaseHeld: whether THIS provision
+	// attempt claimed the seed's adoption lease. The reap releases the lease
+	// only under this flag — a same-named sibling refused at the check or at
+	// the adopt's own claim must leave the live holder's file alone.
+	seedLeaseHeld      bool
 	persistIdentity    func(*Instance) error
 	remoteAddr         string
 	agentServerVersion string
@@ -329,8 +334,13 @@ func (p *sandboxProvisioner) provision() (ProvisionResult, error) {
 		// clone — or the verified seed — creates the repository it lands in.
 		if w.spec.WorkspaceSeed != "" {
 			if err := w.adoptWorkspaceSeed(sshProvisionStepTimeout, sshShortStepTimeout); err != nil {
+				// Even a refused adopt may have claimed the lease on its way
+				// to a later failure — carry the acquisition fact so the reap
+				// releases only what this attempt actually took.
+				p.seedLeaseHeld = w.seedLeaseHeld
 				return ProvisionResult{}, p.sandboxWriteErr(err)
 			}
+			p.seedLeaseHeld = w.seedLeaseHeld
 		} else if err := w.cloneWorkspace(sshProvisionStepTimeout, sshShortStepTimeout); err != nil {
 			return ProvisionResult{}, p.sandboxWriteErr(err)
 		}
@@ -867,7 +877,11 @@ func (p *sandboxProvisioner) reapScript(nonce string) (script, expect string) {
 	// holds is never deleted under them. Best effort — the rm of the session
 	// dir remains the group's answer.
 	seedRelease := ""
-	if p.spec.WorkspaceSeed != "" {
+	// Only an attempt that actually CLAIMED the lease may release it: the
+	// branch-name guard alone would let a same-named sibling — refused at
+	// the check or at the adopt's own noclobber — delete a live session's
+	// lease and open the snapshot to a second adopter mid-run.
+	if p.spec.WorkspaceSeed != "" && p.seedLeaseHeld {
 		leaseBranch := p.spec.Branch
 		if p.spec.RestoreBranch != "" {
 			leaseBranch = p.spec.RestoreBranch

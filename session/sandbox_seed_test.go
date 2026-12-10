@@ -1143,6 +1143,7 @@ func TestAdoptWorkspaceSeedLeaseRefusesSecondAdopt(t *testing.T) {
 		},
 	}
 	require.NoError(t, w.adoptWorkspaceSeed(time.Minute, 10*time.Second))
+	assert.True(t, w.seedLeaseHeld, "a successful adopt holds the lease it claimed")
 
 	gd := gitIn(t, seed, "rev-parse", "--absolute-git-dir")
 	lease := filepath.Join(gd, "af-seed-lease")
@@ -1167,6 +1168,8 @@ func TestAdoptWorkspaceSeedLeaseRefusesSecondAdopt(t *testing.T) {
 	assert.Len(t, shell.scripts, 1,
 		"a leased seed is refused at the check — the adopt never runs")
 	assert.Empty(t, w2.seedPath)
+	assert.False(t, w2.seedLeaseHeld,
+		"a refused claim owns no lease — its reap must not release the holder's")
 	assert.Equal(t, "siyer/w11-seed", gitIn(t, seed, "rev-parse", "--abbrev-ref", "HEAD"),
 		"the first session's checkout is never re-branched")
 }
@@ -1191,6 +1194,35 @@ func TestAdoptWorkspaceSeedRefusesAPreLeasedSeed(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "other/session")
 	assert.Empty(t, w.seedPath)
+	assert.False(t, w.seedLeaseHeld,
+		"refused at the check — this attempt owns no lease")
+}
+
+// A failure AFTER the lease claim still owns the lease: the refusal line is
+// the only marker of "somebody else holds it". A leftover local branch makes
+// `checkout -b` fail loudly — post-claim — and the lease names this session.
+func TestAdoptWorkspaceSeedPostClaimFailureStillHoldsTheLease(t *testing.T) {
+	origin, _, seed := newSeedRepo(t)
+	// A leftover local branch of the session's name: checkout -b refuses it
+	// after the lease was already claimed.
+	gitIn(t, seed, "branch", "siyer/w11-seed")
+	w := &sandboxWorkspace{
+		shell: localShell{},
+		spec: ProvisionSpec{
+			CloneURL:      origin,
+			WorkspaceSeed: seed,
+			Branch:        "siyer/w11-seed",
+		},
+	}
+	err := w.adoptWorkspaceSeed(time.Minute, 10*time.Second)
+	require.Error(t, err)
+	assert.True(t, w.seedLeaseHeld,
+		"a post-claim failure holds the lease — teardown releases it")
+	gd := gitIn(t, seed, "rev-parse", "--absolute-git-dir")
+	content, rerr := os.ReadFile(filepath.Join(gd, "af-seed-lease"))
+	require.NoError(t, rerr)
+	assert.Equal(t, "siyer/w11-seed", strings.TrimSpace(string(content)),
+		"the claimed lease names this session's branch")
 }
 
 // The snapshot's config is not trusted: a hostile checkout could plant URL
