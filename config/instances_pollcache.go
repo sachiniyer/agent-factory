@@ -193,6 +193,17 @@ func (c *RepoInstancesFileCache) Stats() (hits, reads int64) {
 	return c.hits.Load(), c.reads.Load()
 }
 
+// SetRacyClockForTest swaps the observation clock and returns a function
+// restoring the production default. It exists for other packages' tests —
+// the daemon's refresh-path assertions — that need to observe the post-margin
+// steady state deterministically instead of waiting out the real racy window.
+// The same-package tests drive now, statSig, and racyMargin directly.
+func (c *RepoInstancesFileCache) SetRacyClockForTest(now func() time.Time) (restore func()) {
+	prev := c.now
+	c.now = now
+	return func() { c.now = prev }
+}
+
 // LoadAll returns the per-repo view the daemon refreshes from. Its contract
 // mirrors LoadAllRepoInstancesReportingMissing — same Instances map, same
 // Missing semantics, same skip-list shape for repoIDs that cannot resolve to a
