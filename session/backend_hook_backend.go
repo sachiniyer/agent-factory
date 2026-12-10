@@ -144,6 +144,10 @@ func (hookRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 		hooks: hooks,
 		spec:  spec,
 		slug:  Slugify(spec.Title),
+		// The env-file path the injected set resolved against — persisted
+		// (never the values) so a restored cleanup can re-resolve the same
+		// names for delete_cmd after a daemon restart.
+		remoteEnvFile: remoteEnvFilePath(resolved.RemoteEnv),
 		// The wire program is the configured name and flags — never af's
 		// auto-detected daemon path. The hook's agent-server resolves it on
 		// the host's login PATH (#5571).
@@ -441,6 +445,12 @@ type hookProvisioner struct {
 	authSelectors         []string
 	authSelectorsResolved bool
 
+	// remoteEnvFile is the env-file path the session's injected remote_env
+	// names resolved against — persisted in the cleanup handle (never the
+	// values) so a teardown rebuilt after a daemon restart can re-resolve
+	// the same names for delete_cmd (#8236, Codex round-7).
+	remoteEnvFile string
+
 	// launchStarted records that the kernel spawned launch_cmd — NOT that it
 	// succeeded. It gates the delete_cmd reap, so it must stay the weaker of the
 	// two claims: a launch that started and then failed may have provisioned
@@ -492,6 +502,10 @@ func (p *hookProvisioner) provision() (ProvisionResult, error) {
 }
 
 func (p *hookProvisioner) cleanupData() *HookRuntimeCleanupData {
+	injectedNames := make([]string, 0, len(p.spec.InjectedEnv))
+	for _, v := range p.spec.InjectedEnv {
+		injectedNames = append(injectedNames, v.Name)
+	}
 	return &HookRuntimeCleanupData{
 		DeleteCmd:             p.hooks.DeleteCmd,
 		Slug:                  p.slug,
@@ -500,6 +514,8 @@ func (p *hookProvisioner) cleanupData() *HookRuntimeCleanupData {
 		AuthSelectors:         append([]string(nil), p.authSelectors...),
 		AuthSelectorsResolved: true,
 		SessionEnvPassthrough: append([]string(nil), p.spec.SessionEnvPassthrough...),
+		RemoteEnvNames:        injectedNames,
+		RemoteEnvFile:         p.remoteEnvFile,
 	}
 }
 

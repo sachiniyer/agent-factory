@@ -1057,3 +1057,64 @@ func TestArchivedInertKillTombstoneDropsMarker(t *testing.T) {
 		t.Fatalf("archived tombstone retained a cleanup handle: %#v", stored.RuntimeCleanup)
 	}
 }
+
+// A hook cleanup rebuilt after a daemon restart re-resolves the session's
+// injected remote_env names — the values were never persisted — so delete_cmd
+// keeps the provider auth launch_cmd had (#8236, Codex round-7). A name that
+// no longer resolves is a named restore error, not a credential-less delete.
+func TestHookCleanupRestoredReapResolvesInjectedEnv(t *testing.T) {
+	dir := t.TempDir()
+	envFile := filepath.Join(dir, "remote.env")
+	if err := os.WriteFile(envFile, []byte("PROVIDER_TOKEN=file-sourced\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	envDump := filepath.Join(dir, "delete-env.log")
+	deleteCmd := filepath.Join(dir, "delete.sh")
+	script := "#!/bin/sh\nprintf '%s' \"${PROVIDER_TOKEN-NOTSET}\" > " + shellQuote(envDump) + "\n"
+	if err := os.WriteFile(deleteCmd, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	_, teardown, err := restoreRuntimeCleanup("hook-injected", "remote", &RuntimeCleanupData{
+		Hook: &HookRuntimeCleanupData{
+			DeleteCmd:      deleteCmd,
+			Slug:           "hook-injected",
+			AgentResolved:  true,
+			RemoteEnvNames: []string{"PROVIDER_TOKEN"},
+			RemoteEnvFile:  envFile,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := teardown(); err != nil {
+		t.Fatalf("restored cleanup's delete_cmd failed: %v", err)
+	}
+	content, err := os.ReadFile(envDump)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(content); got != "file-sourced" {
+		t.Fatalf("delete_cmd saw PROVIDER_TOKEN=%q; want the re-resolved file value %q",
+			got, "file-sourced")
+	}
+
+	// A name that resolves nowhere must stop the restore with its name in
+	// the error — never a delete run that silently loses the credential.
+	_, _, err = restoreRuntimeCleanup("hook-injected-missing", "remote", &RuntimeCleanupData{
+		Hook: &HookRuntimeCleanupData{
+			DeleteCmd:      deleteCmd,
+			Slug:           "hook-injected-missing",
+			AgentResolved:  true,
+			RemoteEnvNames: []string{"DEFINITELY_MISSING_VAR"},
+			RemoteEnvFile:  envFile,
+		},
+	})
+	if err == nil {
+		t.Fatal("restore accepted an injected name nothing can resolve")
+	}
+	if !strings.Contains(err.Error(), "DEFINITELY_MISSING_VAR") {
+		t.Fatalf("unresolvable-name restore error must name the var, got: %v", err)
+	}
+}

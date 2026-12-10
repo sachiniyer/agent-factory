@@ -2,10 +2,12 @@ package session
 
 import (
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
@@ -187,6 +189,15 @@ type HookRuntimeCleanupData struct {
 	AuthSelectors         []string `json:"auth_selectors,omitempty"`
 	AuthSelectorsResolved bool     `json:"auth_selectors_resolved,omitempty"`
 	SessionEnvPassthrough []string `json:"session_env_passthrough,omitempty"`
+	// RemoteEnvNames is the session's injected remote_env name list and
+	// RemoteEnvFile the env-file path they resolved against (#8236) — the
+	// non-secret resolution metadata a restored cleanup needs, never the
+	// values. A reap rebuilt after a daemon restart re-resolves the names
+	// against the SAME sources so delete_cmd keeps the provider auth
+	// launch_cmd had; records written before the fields restore with an
+	// empty set and reap exactly as they did before (Codex round-7).
+	RemoteEnvNames []string `json:"remote_env_names,omitempty"`
+	RemoteEnvFile  string   `json:"remote_env_file,omitempty"`
 	// HasKnownHostsDir marks a session provisioned through provision_cmd, which
 	// pins one host key per session under hook-hosts/<slug> and OWNS that
 	// directory. It is what lets a teardown rebuilt after a daemon restart drop
@@ -496,16 +507,29 @@ func restoreRuntimeCleanupWithAccount(title, backendType string, data *RuntimeCl
 		}
 		cleanup.SessionEnvPassthrough = append([]string(nil), passthrough...)
 		cleanup.AuthSelectors = append([]string(nil), authSelectors...)
+		// Re-resolve the session's injected remote_env set from the recorded
+		// names + env-file path — the values were never persisted, so a
+		// delete_cmd rebuilt after a daemon restart must run the same
+		// resolution launch_cmd did or its provider auth silently vanishes
+		// (#8236, Codex round-7). A missing name is a named error here
+		// rather than a delete that fails one layer down; an empty set is
+		// the pre-field shape and resolves to nothing.
+		injected, err := remoteenv.Resolve(data.Hook.RemoteEnvNames, data.Hook.RemoteEnvFile, os.Environ())
+		if err != nil {
+			return nil, nil, fmt.Errorf("hook cleanup handle cannot re-resolve remote_env for delete_cmd: %w", err)
+		}
 		p := &hookProvisioner{
 			hooks: config.RemoteHooks{DeleteCmd: data.Hook.DeleteCmd},
 			spec: ProvisionSpec{
 				Title:                 title,
 				SessionEnvPassthrough: passthrough,
+				InjectedEnv:           injected,
 			},
 			slug:                  data.Hook.Slug,
 			program:               program,
 			authSelectors:         authSelectors,
 			authSelectorsResolved: data.Hook.AuthSelectorsResolved,
+			remoteEnvFile:         data.Hook.RemoteEnvFile,
 			launchStarted:         true,
 		}
 		teardown := p.reap
