@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
 )
@@ -68,7 +69,41 @@ func (p *sandboxProvisioner) stageAgentServerBinaryForUpgrade() error {
 		}
 	}
 	w := &sandboxWorkspace{shell: p, SessionDir: p.sessionDir}
-	return p.stageRemoteBinary(w)
+	// The stage repoints the session's af link at each candidate BEFORE its
+	// verify runs — harmless to a create, whose failure discards the session,
+	// but the upgrade's failure binds the still-running older server: a link
+	// left on a rejected build would break in-pane `af` and the next crash
+	// restart's exec. Capture the target first and put it back on failure.
+	before := w.sessionBinaryLinkTarget(sshShortStepTimeout)
+	if err := p.stageRemoteBinary(w); err != nil {
+		w.restoreSessionBinaryLink(sshShortStepTimeout, before)
+		return err
+	}
+	return nil
+}
+
+// sessionBinaryLinkTarget reads what the session's af path currently names —
+// "" when it is not a readable symlink, which the restore then treats as "no
+// link stood here" rather than a target to point at.
+func (w *sandboxWorkspace) sessionBinaryLinkTarget(timeout time.Duration) string {
+	out, err := w.shell.Run(timeout, "readlink "+shellQuote(w.AfPath()), nil, false)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// restoreSessionBinaryLink puts back the af link target captured before a
+// failed upgrade stage, so the still-running older server's launch path — and
+// the exec a later crash restart replays — keep working. An empty before
+// means the path was not a symlink, so it is removed rather than pointed
+// anywhere.
+func (w *sandboxWorkspace) restoreSessionBinaryLink(timeout time.Duration, before string) {
+	script := "rm -f " + shellQuote(w.AfPath())
+	if before != "" {
+		script = fmt.Sprintf("ln -sfn %s %s", shellQuote(before), shellQuote(w.AfPath()))
+	}
+	_, _ = w.shell.Run(timeout, script, nil, true)
 }
 
 // forceKillAgentServer stops the live agent-server the upgrade replaces — the

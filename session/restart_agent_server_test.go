@@ -64,6 +64,12 @@ type crashedHost struct {
 	binSHA      string
 	killScripts []string
 	events      []string
+	// afLinkTarget is what `readlink <sessionDir>/af` answers — the build the
+	// running server was launched from — and linkTargets records the target
+	// of every `ln -sfn` the host ran, so a failed stage's link restore is
+	// observable.
+	afLinkTarget string
+	linkTargets  []string
 }
 
 func newCrashedHost(t *testing.T, probe string) (*Instance, *sandboxProvisioner, *crashedHost) {
@@ -74,7 +80,7 @@ func newCrashedHost(t *testing.T, probe string) (*Instance, *sandboxProvisioner,
 	token, err := runtimetoken.DeriveAgentServerToken(key, p.tokenRef)
 	require.NoError(t, err)
 
-	h := &crashedHost{probe: probe, bannerVersion: "9.9.9", binVersion: "9.9.9"}
+	h := &crashedHost{probe: probe, bannerVersion: "9.9.9", binVersion: "9.9.9", afLinkTarget: "af-1.0.0-prev"}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/agent/alive", func(w http.ResponseWriter, r *http.Request) {
 		h.mu.Lock()
@@ -165,8 +171,13 @@ func newCrashedHost(t *testing.T, probe string) (*Instance, *sandboxProvisioner,
 			h.staged = true
 			h.events = append(h.events, "stream")
 			return nil, nil
+		case strings.HasPrefix(script, "readlink "):
+			return []byte(h.afLinkTarget + "\n"), nil
 		case strings.HasPrefix(script, "ln -sfn"):
 			h.events = append(h.events, "link")
+			if f := strings.Fields(script); len(f) > 2 {
+				h.linkTargets = append(h.linkTargets, f[2])
+			}
 			return nil, nil
 		case strings.HasSuffix(strings.TrimSpace(script), " version"):
 			h.events = append(h.events, "verify")

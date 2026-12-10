@@ -166,6 +166,12 @@ func TestReattachBindsTheOldBuildWhenTheUpgradeCannotStage(t *testing.T) {
 	assert.Equal(t, "4242", p.remotePID, "the old server's identity is what binds")
 	assert.NotNil(t, inst.remoteClient)
 	assert.False(t, p.adoptPending)
+	// The stage repointed the session's af link at the rejected build before
+	// refusing it; the last link must have put the old server's build back so
+	// its pane's `af` and a later crash restart still exec a working binary.
+	require.NotEmpty(t, h.linkTargets)
+	assert.Equal(t, shellQuote(h.afLinkTarget), h.linkTargets[len(h.linkTargets)-1],
+		"the failed stage restores the af link the running server launched from")
 }
 
 // A row that never recorded its launch cannot be safely replaced — it binds

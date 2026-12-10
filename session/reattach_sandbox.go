@@ -189,6 +189,11 @@ func (i *Instance) ReattachSandbox() error {
 			switch {
 			case uerr == nil:
 				log.InfoLog.Printf("sandbox runtime: session %q: upgraded its agent-server in place to %s (pid %s, %s)", i.Title, DaemonVersion(), p.remotePID, p.remoteAddr)
+				// The probe's tunnel forwards to the killed server's port —
+				// dead. dial() opens a fresh generation, which overwrites
+				// p.tunnel without stopping it, so the old ssh child is dropped
+				// here rather than leaked for the daemon's remaining lifetime.
+				p.abandonUnadoptedTunnel()
 				// Nothing has asked the fresh server to touch the workspace yet,
 				// so one this attempt cannot even reach is stopped rather than
 				// left to answer a later probe.
