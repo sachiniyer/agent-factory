@@ -34,6 +34,7 @@ func TestMailExitCode_MapsRefusalsByClass(t *testing.T) {
 		{"cross project", fmt.Errorf("%s: session \"me\" belongs to project abc", daemon.MailCrossProjectLead), 2},
 		{"dispatched not wired", fmt.Errorf("%s: it expands from each session's report_to", daemon.MailDispatchedLead), 2},
 		{"bad request", fmt.Errorf("%s: wait_ms must be between 0 and 1800000", daemon.MailBadRequestLead), 2},
+		{"reserved title", fmt.Errorf("%s: session title %q spells a reserved mail address", daemon.MailReservedTitleLead, "human"), 2},
 		{"stale session claim", errors.New("the calling session \"ghost\" is not tracked by the daemon"), 2},
 		{"body too large", fmt.Errorf("%s: 70000 bytes; commit a file and send its path instead", mail.ErrBodyTooLarge), 2},
 		{"payload too large", fmt.Errorf("%s: 9000 bytes; commit a file and send its path instead", mail.ErrPayloadTooLarge), 2},
@@ -67,4 +68,45 @@ func TestMailVerbGuard_RefusesRemoteTarget(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "local-only")
 	assert.Contains(t, err.Error(), "http://box.example:8443")
+}
+
+// Inside tmux, a pane identity that cannot be classified — a failed tmux
+// query, missing TMUX_PANE, an AF_SESSION conflict — must surface as an
+// error, not silently become the operator: a broken af pane would otherwise
+// stamp `from: human` and consume operator mail (Codex on #8248).
+func TestMailSelfSession_TmuxLookupErrorIsRefusal(t *testing.T) {
+	t.Setenv("TMUX", "/tmp/tmux-1000/default,1234,0")
+	prev := currentTmuxName
+	currentTmuxName = func() (string, error) { return "", errors.New("tmux query failed") }
+	t.Cleanup(func() { currentTmuxName = prev })
+
+	_, err := mailSelfSession()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot identify the calling pane")
+	assert.Equal(t, 2, mailExitCode(err))
+}
+
+// Only a SUCCESSFUL lookup of a non-af tmux name falls back to human — a
+// terminal in a random tmux session is an ordinary operator shell.
+func TestMailSelfSession_NonAfPaneIsHuman(t *testing.T) {
+	t.Setenv("TMUX", "/tmp/tmux-1000/default,1234,0")
+	prev := currentTmuxName
+	currentTmuxName = func() (string, error) { return "scratch-term", nil }
+	t.Cleanup(func() { currentTmuxName = prev })
+
+	data, err := mailSelfSession()
+	require.NoError(t, err)
+	assert.Nil(t, data)
+}
+
+// No tmux at all — a plain terminal — is the sessionless operator.
+func TestMailSelfSession_NoTmuxIsHuman(t *testing.T) {
+	t.Setenv("TMUX", "")
+	prev := currentTmuxName
+	currentTmuxName = func() (string, error) { return "", errors.New("must not be called") }
+	t.Cleanup(func() { currentTmuxName = prev })
+
+	data, err := mailSelfSession()
+	require.NoError(t, err)
+	assert.Nil(t, data)
 }

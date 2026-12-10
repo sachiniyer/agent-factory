@@ -113,6 +113,13 @@ type mailBox struct {
 // (mark=false) takes no lock at all: it is a look, never a claim. The
 // long-poll wait stays outside this call: a waiter holds claimMu only while
 // querying.
+//
+// A mid-batch mark failure (a full disk) splits the batch at the failed
+// mark: the already-acked prefix is returned as a successful partial read,
+// because both transports drop the response body on error and an error would
+// hide mail that is durably consumed. Only a failure on the FIRST mark is an
+// error — nothing was consumed, so the caller keeps the error and every
+// message (Codex on #8248).
 func (b *mailBox) claimUnhandled(addr string, filter mail.UnhandledFilter, mark bool) ([]mail.Message, error) {
 	if !mark {
 		return b.store.Unhandled(addr, filter), nil
@@ -122,7 +129,10 @@ func (b *mailBox) claimUnhandled(addr string, filter mail.UnhandledFilter, mark 
 	msgs := b.store.Unhandled(addr, filter)
 	for i := range msgs {
 		if err := b.store.MarkHandled(msgs[i].ID, addr); err != nil {
-			return nil, mailStoreError(err)
+			if i == 0 {
+				return nil, mailStoreError(err)
+			}
+			return msgs[:i], nil
 		}
 	}
 	return msgs, nil

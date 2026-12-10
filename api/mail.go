@@ -87,13 +87,20 @@ func mailCaller() (mailIdentity, error) {
 // mailSelfSession resolves the calling pane to a session row, or nil when the
 // caller is not inside an af session. Mirrors proposalSessionFromFlagOrSelf's
 // self path with one difference: a non-af tmux pane is an ordinary terminal —
-// it acts as human rather than failing.
+// it acts as human rather than failing. Only a SUCCESSFUL lookup of a non-af
+// name earns that fallback: a caller inside tmux whose identity cannot be
+// classified (missing TMUX_PANE, a failed tmux query, an AF_SESSION conflict)
+// might be a broken af pane, and an af pane must never silently become the
+// operator (Codex on #8248).
 func mailSelfSession() (*session.InstanceData, error) {
 	if os.Getenv("TMUX") == "" {
 		return nil, nil
 	}
 	tmuxName, err := currentTmuxName()
-	if err != nil || !strings.HasPrefix(tmuxName, tmux.TmuxPrefix) {
+	if err != nil {
+		return nil, mailUsage(fmt.Sprintf("cannot identify the calling pane — run outside tmux to act as human: %v", err))
+	}
+	if !strings.HasPrefix(tmuxName, tmux.TmuxPrefix) {
 		return nil, nil
 	}
 	data, err := resolveSelfSession()
@@ -208,6 +215,7 @@ var mailRefusalLeads = []string{
 	daemon.MailForeignMailboxLead,
 	daemon.MailCrossProjectLead,
 	daemon.MailDispatchedLead,
+	daemon.MailReservedTitleLead,
 	"the calling session",
 	"unknown mail type",
 	mail.ErrBodyTooLarge.Error(),
