@@ -638,3 +638,44 @@ func TestTeardownWriteBackCommitsALegitimateRefresh(t *testing.T) {
 		"a legitimate refresh still comes home")
 	assert.NoDirExists(t, w.AccountDir())
 }
+
+// The commit fails closed on a registry read error (#8287): a path that exists
+// but cannot be read — here a directory — is neither "account removed" nor
+// "stale version". The gate cannot judge the pulled bytes against a copy it
+// could not prove it read, so the write-back errors instead of committing
+// blind: previously a transient read error could skip the gate while the CAS's
+// own read still landed the commit.
+func TestCommitPulledCredentialFailsClosedOnARegistryReadError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".credentials.json")
+	require.NoError(t, os.Mkdir(path, 0o700)) // exists, unreadable as a file
+
+	swapped, refusal, err := commitPulledCredential(path, ".credentials.json",
+		accountVersion([]byte(sharedCred("v0"))), []byte(sharedCred("fresh")))
+	assert.False(t, swapped)
+	assert.Nil(t, refusal, "a read error is not a gate verdict — it fails closed")
+	require.Error(t, err)
+	entries, derr := os.ReadDir(path)
+	require.NoError(t, derr)
+	assert.Empty(t, entries, "no credential materialized inside")
+}
+
+// And at the teardown boundary the same refusal holds: the write-back reports
+// the failure (a warning alone would hide an unreadable registry), the pulled
+// refresh commits nothing, and the scope is still removed.
+func TestTeardownWriteBackFailsClosedWhenTheRegistryCopyIsUnreadable(t *testing.T) {
+	acct := writeAccount(t, "claude", sharedCred("v0"))
+	w := workspaceOn(t, acct, "box1")
+	require.NoError(t, w.syncAccountIn(time.Minute))
+	writeScopeCred(t, w, sharedCred("fresh"))
+
+	path := filepath.Join(acct.Dir, ".credentials.json")
+	require.NoError(t, os.Remove(path))
+	require.NoError(t, os.Mkdir(path, 0o700))
+
+	err := w.teardownAccount(time.Minute)
+	require.Error(t, err, "an unreadable registry copy refuses the write-back — it cannot be proven what the pulled file refreshes")
+	entries, derr := os.ReadDir(path)
+	require.NoError(t, derr)
+	assert.Empty(t, entries, "nothing was committed")
+	assert.NoDirExists(t, w.AccountDir(), "teardown still removes the scope")
+}

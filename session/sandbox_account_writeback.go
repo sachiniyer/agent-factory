@@ -263,7 +263,12 @@ var registryLocks sync.Map // path -> *sync.Mutex
 //
 //   - reads the registry's copy — gone, or no longer the version expected, is a
 //     stale verdict: a removed account is never resurrected and a stale
-//     snapshot never overwrites a fresher one;
+//     snapshot never overwrites a fresher one. ANY other read error refuses
+//     the write-back outright: the gate cannot judge pulled bytes against a
+//     copy it could not prove it read, so an error there must fail closed,
+//     never slip the file past the gate (previously a transient read error
+//     outside the lock could skip validation while the CAS's own read still
+//     committed — #8287);
 //   - refuses pulled bytes that are not a refresh of THAT copy
 //     (validatePulledCredential). The digest and the CAS prove ORDERING only;
 //     the gate judges the very bytes the CAS just proved current, inside the
