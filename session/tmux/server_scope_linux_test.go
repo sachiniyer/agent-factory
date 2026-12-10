@@ -26,7 +26,7 @@ import (
 func TestNewTmuxServerCommandScopesDaemonUnitSpawn(t *testing.T) {
 	t.Setenv(systemdunit.DaemonMarkerEnv, systemdunit.DaemonUnitName)
 	t.Setenv("SYSTEMD_EXEC_PID", strconv.Itoa(os.Getpid()))
-	stubScopeOOMPolicyProbe(t, "", false)
+	stubScopeOOMPolicyProbe(t, "", false, true)
 
 	cmd, scoped := newTmuxServerCommandAfterEnsure(EnsureDaemonServer(), "new-session", "-d", "-s", "af_worker")
 	if !scoped {
@@ -103,7 +103,7 @@ func TestOldTmuxUsesSessionScopeCompatibilityFallback(t *testing.T) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv(systemdunit.DaemonMarkerEnv, systemdunit.DaemonUnitName)
 	t.Setenv("SYSTEMD_EXEC_PID", strconv.Itoa(os.Getpid()))
-	stubScopeOOMPolicyProbe(t, "", false)
+	stubScopeOOMPolicyProbe(t, "", false, true)
 	restore := ConfigureDaemonServer(t.TempDir())
 	t.Cleanup(restore)
 
@@ -380,7 +380,7 @@ func TestDedicatedServerFailureFallsBackToSessionScope(t *testing.T) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv(systemdunit.DaemonMarkerEnv, systemdunit.DaemonUnitName)
 	t.Setenv("SYSTEMD_EXEC_PID", strconv.Itoa(os.Getpid()))
-	stubScopeOOMPolicyProbe(t, "", false)
+	stubScopeOOMPolicyProbe(t, "", false, true)
 	restore := ConfigureDaemonServer(t.TempDir())
 	t.Cleanup(restore)
 

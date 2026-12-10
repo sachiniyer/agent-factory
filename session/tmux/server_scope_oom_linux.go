@@ -113,10 +113,10 @@ var fallbackOOMPolicyProbe struct {
 // launcherRejectedOOMPolicy reads back on the dedicated path. The fallback's
 // own systemd-run writes its stderr into the pane's PTY, so on this path
 // there is no launcher output to read a refusal back from; support has to be
-// answered up front. Any other failure — an unreachable manager, a transient
-// error — is not a refusal: the launch that follows hits the same wall
-// either way, with or without the property.
-var probeScopeOOMPolicyRefusal = func() (string, bool) {
+// answered up front. answered is the verdict's definiteness: a clean run and
+// a named refusal are both answers, while an unreachable manager or a
+// transient error answers nothing — only a definitive outcome may latch.
+var probeScopeOOMPolicyRefusal = func() (detail string, refused, answered bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), oomPolicyProbeTimeout)
 	defer cancel()
 	args := append(systemdunit.ScopePreamble(),
@@ -125,22 +125,26 @@ var probeScopeOOMPolicyRefusal = func() (string, bool) {
 		"--", "/bin/true")
 	out, err := exec.CommandContext(ctx, "systemd-run", args...).CombinedOutput()
 	if err == nil {
-		return "", false
+		return "", false, true
 	}
 	for _, line := range strings.Split(string(out), "\n") {
 		if strings.Contains(line, "OOMPolicy") {
-			return strings.TrimSpace(line), true
+			return strings.TrimSpace(line), true, true
 		}
 	}
-	return "", false
+	return "", false, false
 }
 
 // fallbackScopeOOMPolicy reports whether the per-session fallback scope may
 // carry OOMPolicy=continue (#8116 item O5). It takes the dedicated launch's
 // latch first — a refusal already proved is never re-probed — and otherwise
-// answers once per daemon generation with the probe above. A refusal latches
-// the shared verdict and warns through noteScopeOOMPolicyRejected, so the
-// dedicated and fallback paths still log exactly one named warning per daemon.
+// asks the probe above. Only a definitive outcome latches: a clean probe
+// selects "carry", a named refusal latches the shared verdict and warns
+// through noteScopeOOMPolicyRejected, and anything else — a bus stall past
+// the probe bound, a fork failure under load — omits the property for that
+// launch and is asked again at the next. Omission is always the launchable
+// side: on a pre-253 manager a scope carrying the property is refused
+// outright, so only a proved success may add it to a real session's argv.
 func fallbackScopeOOMPolicy() bool {
 	if !scopeOOMPolicyAccepted() {
 		return false
@@ -148,10 +152,13 @@ func fallbackScopeOOMPolicy() bool {
 	fallbackOOMPolicyProbe.Lock()
 	defer fallbackOOMPolicyProbe.Unlock()
 	if !fallbackOOMPolicyProbe.done {
-		fallbackOOMPolicyProbe.done = true
-		if detail, refused := probeScopeOOMPolicyRefusal(); refused {
+		detail, refused, answered := probeScopeOOMPolicyRefusal()
+		switch {
+		case refused:
 			noteScopeOOMPolicyRejected(detail)
-		} else {
+			fallbackOOMPolicyProbe.done = true
+		case answered:
+			fallbackOOMPolicyProbe.done = true
 			fallbackOOMPolicyProbe.accepted = true
 		}
 	}

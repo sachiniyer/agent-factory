@@ -632,14 +632,14 @@ func TestDedicatedServerWrapperLeavesAnEarlierOOMKillUncaused(t *testing.T) {
 // scope's support probe and resets the shared verdict, so a test pins the
 // argv the fallback builds rather than whatever the host's manager would say.
 // The returned counter reports how many times the probe ran.
-func stubScopeOOMPolicyProbe(t *testing.T, detail string, refused bool) *int {
+func stubScopeOOMPolicyProbe(t *testing.T, detail string, refused, answered bool) *int {
 	t.Helper()
 	resetScopeOOMPolicyVerdict()
 	probes := 0
 	old := probeScopeOOMPolicyRefusal
-	probeScopeOOMPolicyRefusal = func() (string, bool) {
+	probeScopeOOMPolicyRefusal = func() (string, bool, bool) {
 		probes++
-		return detail, refused
+		return detail, refused, answered
 	}
 	t.Cleanup(func() {
 		probeScopeOOMPolicyRefusal = old
@@ -702,7 +702,7 @@ func oldTmuxFallbackEnv(t *testing.T, home string) {
 // touching the tmux argv that follows.
 func TestFallbackScopeCarriesOOMPolicyWhereAccepted(t *testing.T) {
 	oldTmuxFallbackEnv(t, t.TempDir())
-	probes := stubScopeOOMPolicyProbe(t, "", false)
+	probes := stubScopeOOMPolicyProbe(t, "", false, true)
 
 	cmd, scoped := newTmuxServerCommandAfterEnsure(nil, "new-session", "-d", "-s", "af_fb")
 	if !scoped {
@@ -721,7 +721,7 @@ func TestFallbackScopeCarriesOOMPolicyWhereAccepted(t *testing.T) {
 func TestFallbackScopeOmitsARefusedOOMPolicy(t *testing.T) {
 	warnings := captureWarnings(t)
 	oldTmuxFallbackEnv(t, t.TempDir())
-	probes := stubScopeOOMPolicyProbe(t, "Unknown assignment: OOMPolicy=continue", true)
+	probes := stubScopeOOMPolicyProbe(t, "Unknown assignment: OOMPolicy=continue", true, true)
 
 	cmd, scoped := newTmuxServerCommandAfterEnsure(nil, "new-session", "-d", "-s", "af_fb")
 	if !scoped {
@@ -755,7 +755,7 @@ func TestFallbackScopeOmitsARefusedOOMPolicy(t *testing.T) {
 // on the latched answer alone.
 func TestFallbackScopeSharesTheDedicatedRefusalLatch(t *testing.T) {
 	oldTmuxFallbackEnv(t, t.TempDir())
-	probes := stubScopeOOMPolicyProbe(t, "", false)
+	probes := stubScopeOOMPolicyProbe(t, "", false, true)
 	noteScopeOOMPolicyRejected("probe detail: systemd would refuse")
 
 	cmd, scoped := newTmuxServerCommandAfterEnsure(nil, "new-session", "-d", "-s", "af_fb")
@@ -765,6 +765,52 @@ func TestFallbackScopeSharesTheDedicatedRefusalLatch(t *testing.T) {
 	assertFallbackScopeArgv(t, cmd, false, "new-session", "-d", "-s", "af_fb")
 	if *probes != 0 {
 		t.Fatalf("the fallback probed %d times despite a refusal already latched by the dedicated launch", *probes)
+	}
+}
+
+// TestFallbackScopeOmitsOOMPolicyOnAnIndeterminateProbe is the failure mode an
+// earlier version got wrong: a probe that answers nothing definitive — a bus
+// stall past the bound, a fork failure under load — must not select "carry".
+// On a pre-253 manager the property makes every session's systemd-run refuse
+// outright, so the launch goes out without it — always the launchable side —
+// and the verdict stays unlatched: the next launch asks again, and a
+// definitive yes carries the property then.
+func TestFallbackScopeOmitsOOMPolicyOnAnIndeterminateProbe(t *testing.T) {
+	warnings := captureWarnings(t)
+	oldTmuxFallbackEnv(t, t.TempDir())
+	resetScopeOOMPolicyVerdict()
+	probes := 0
+	old := probeScopeOOMPolicyRefusal
+	probeScopeOOMPolicyRefusal = func() (string, bool, bool) {
+		probes++
+		if probes == 1 {
+			return "", false, false
+		}
+		return "", false, true
+	}
+	t.Cleanup(func() {
+		probeScopeOOMPolicyRefusal = old
+		resetScopeOOMPolicyVerdict()
+	})
+
+	cmd, scoped := newTmuxServerCommandAfterEnsure(nil, "new-session", "-d", "-s", "af_fb")
+	if !scoped {
+		t.Fatal("an old-tmux session client bypassed the per-session fallback scope")
+	}
+	assertFallbackScopeArgv(t, cmd, false, "new-session", "-d", "-s", "af_fb")
+	if n := strings.Count(warnings.String(), oomPolicyWarningName); n != 0 {
+		t.Fatalf("an indeterminate probe logged %q %d times; only a named refusal warns", oomPolicyWarningName, n)
+	}
+
+	// Nothing latched: the next launch pays for a new probe, and a definitive
+	// answer carries the property.
+	cmd, scoped = newTmuxServerCommandAfterEnsure(nil, "new-session", "-d", "-s", "af_fb2")
+	if !scoped {
+		t.Fatal("second old-tmux session client bypassed the per-session fallback scope")
+	}
+	assertFallbackScopeArgv(t, cmd, true, "new-session", "-d", "-s", "af_fb2")
+	if probes != 2 {
+		t.Fatalf("support probe ran %d times across two launches; an indeterminate answer must not latch", probes)
 	}
 }
 
@@ -785,26 +831,26 @@ func TestFallbackScopeProbeReadsOnlyOOMPolicyLines(t *testing.T) {
 		"exit 1\n")
 	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	detail, isRefusal := probeScopeOOMPolicyRefusal()
-	if !isRefusal || detail != "Unknown assignment: OOMPolicy=continue" {
-		t.Fatalf("probe = %q, %v; want the refusal line", detail, isRefusal)
+	detail, isRefusal, answered := probeScopeOOMPolicyRefusal()
+	if !isRefusal || !answered || detail != "Unknown assignment: OOMPolicy=continue" {
+		t.Fatalf("probe = %q, refused=%v answered=%v; want the refusal line, definitive", detail, isRefusal, answered)
 	}
 	argvs := launchArgvs(t, argsLog)
 	if len(argvs) != 1 || !strings.Contains(argvs[0], "OOMPolicy=continue") || !strings.Contains(argvs[0], "af-oomprobe-") || !strings.HasSuffix(argvs[0], "-- /bin/true") {
 		t.Fatalf("probe launch argv = %q, want one trivial scope launch carrying the property", argvs)
 	}
 
-	// A failure that is not about the property is not a refusal.
+	// A failure that is not about the property is no answer at all.
 	shimDir2 := writeShim(t, "systemd-run", "#!/bin/sh\nprintf '%s\\n' 'Failed to connect to bus: No medium found' >&2\nexit 1\n")
 	t.Setenv("PATH", shimDir2+string(os.PathListSeparator)+os.Getenv("PATH"))
-	if detail, isRefusal := probeScopeOOMPolicyRefusal(); isRefusal || detail != "" {
-		t.Fatalf("a bus failure read as an OOMPolicy refusal: %q", detail)
+	if detail, isRefusal, answered := probeScopeOOMPolicyRefusal(); isRefusal || answered || detail != "" {
+		t.Fatalf("a bus failure read as a definitive answer: %q refused=%v answered=%v", detail, isRefusal, answered)
 	}
 
-	// And a systemd-run that accepts the trivial scope is not a refusal.
+	// And a systemd-run that accepts the trivial scope answers yes.
 	shimDir3 := writeShim(t, "systemd-run", "#!/bin/sh\nexit 0\n")
 	t.Setenv("PATH", shimDir3+string(os.PathListSeparator)+os.Getenv("PATH"))
-	if detail, isRefusal := probeScopeOOMPolicyRefusal(); isRefusal || detail != "" {
-		t.Fatalf("an accepted trivial scope read as a refusal: %q", detail)
+	if detail, isRefusal, answered := probeScopeOOMPolicyRefusal(); isRefusal || !answered || detail != "" {
+		t.Fatalf("an accepted trivial scope read as %q refused=%v answered=%v", detail, isRefusal, answered)
 	}
 }
