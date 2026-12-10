@@ -309,8 +309,11 @@ func (o hookScriptOutput) Combined() []byte {
 // name (absent from the daemon's environment) still arrives, and an
 // env-sourced one re-states itself identically. The values sit in the
 // process's environment block: in argv they would be visible to `ps`, which
-// is exactly the leak class this feature exists under. nil for every script
-// that is not an environment-contract hook — today only delete_cmd.
+// is exactly the leak class this feature exists under. Every environment-
+// contract hook receives them — launch_cmd, provision_cmd, and delete_cmd
+// alike, because the provider credentials a launch authenticates with are
+// the same ones its delete must authenticate with (Codex round-7 #8236:
+// file-sourced tokens used to vanish on the reap path and leak the sandbox).
 func runHookScriptWithResolvedEnvironment(timeout time.Duration, name, agent string, authSelectors, passthrough []string, injected []remoteenv.Var, args ...string) (hookScriptOutput, *exec.Cmd, error) {
 	makeContext := hookScriptMakeContext
 	if makeContext == nil {
@@ -629,7 +632,7 @@ func (p *hookProvisioner) reap() error {
 	// spawn and the sandbox would leak in silence. That is the exact failure #1955 is
 	// about, reintroduced by the cleanup.
 	out, _, err := runHookScriptWithResolvedEnvironment(hookDeleteTimeout, p.hooks.DeleteCmd,
-		p.environmentAgent(), p.authSelectors, p.spec.SessionEnvPassthrough, nil, "--name", p.slug)
+		p.environmentAgent(), p.authSelectors, p.spec.SessionEnvPassthrough, p.spec.InjectedEnv, "--name", p.slug)
 	if err == nil {
 		p.reaped = true
 		p.reapErr = nil

@@ -486,8 +486,10 @@ func TestProvisionTrustWritesBothGitconfigs(t *testing.T) {
 		"the agent's own gitconfig must keep master's safe.directory mark (M3)")
 
 	// With GIT_CONFIG_GLOBAL claimed the agent's file is the operator's too
-	// — absent or read-only inside the container — so its write takes the
-	// same mkdir + best-effort shape (Codex on #7891 N1).
+	// — the claim IS the global under the lockdown, so the env-referenced
+	// write already marks it and the resolved path never enters the exec
+	// argv (Codex round-7 #8236: the same shape keeps a file-sourced
+	// injected path out of the host's docker exec arguments).
 	t.Setenv("GIT_CONFIG_GLOBAL", "/operator/global.gitconfig")
 	trust = ""
 	execScripts, _, _ = provisionDockerCapturingExecs(t, tmux.ProgramGemini, []string{"GIT_CONFIG_GLOBAL"})
@@ -497,12 +499,12 @@ func TestProvisionTrustWritesBothGitconfigs(t *testing.T) {
 		}
 	}
 	require.NotEmpty(t, trust, "the safe.directory exec was not captured under a claimed global")
-	require.Contains(t, trust, "dirname",
-		"the claimed agent global's directory must be created before writing")
-	require.Contains(t, trust, "/operator/global.gitconfig",
-		"the claimed agent global's path must be the write target")
-	require.Contains(t, trust, `--add safe.directory "*" 2>/dev/null || true`,
-		"a claimed global may be read-only or already marked — the write must be best-effort")
+	require.Contains(t, trust, `dirname "$GIT_CONFIG_GLOBAL"`,
+		"the claimed global's directory must be created before writing")
+	require.Contains(t, trust, `git config --file "$GIT_CONFIG_GLOBAL" --add safe.directory "*" 2>/dev/null || true`,
+		"the claimed global may be read-only or already marked — the write is best-effort and env-referenced")
+	require.NotContains(t, trust, "/operator/global.gitconfig",
+		"the resolved claimed path must never reach the host's docker exec argv — the env reference carries it")
 }
 
 // Codex on #7891 N1: under the per-slot rule a forwarded GIT_CONFIG_GLOBAL
