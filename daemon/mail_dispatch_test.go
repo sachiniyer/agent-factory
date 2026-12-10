@@ -400,6 +400,23 @@ func TestDispatchUndelivered_ClosesOnlyWhatThisSendOpened(t *testing.T) {
 	assert.Equal(t, d2.ID, f.mustDispatch(t, f.repoA, f.peer.ID).ID)
 }
 
+// A brief to a session that is only PERSISTED — never materialized into
+// m.instances, exactly the row expandMailAddress accepts for delivery —
+// still gets its dispatch bookkeeping (Codex on #8254).
+func TestSendMailBriefRedispathcesPersistedOnlyRecipient(t *testing.T) {
+	f := newMailFixture(t)
+	// Persisted row, NO live instance: report_to = me, like a live worker.
+	row := f.mkReportSession(t, f.repoA, "disk-worker", "me")
+	f.mgr.mu.Lock()
+	delete(f.mgr.instances, daemonInstanceKey(f.repoA, "disk-worker"))
+	f.mgr.mu.Unlock()
+
+	f.send(t, SendMailRequest{SessionID: f.me.ID, To: "disk-worker", Type: "message", Body: "new brief"})
+	d := f.mustDispatch(t, f.repoA, row.ID)
+	assert.Equal(t, mail.DispatchViaBrief, d.Via)
+	assert.Equal(t, "me", d.ReportTo)
+}
+
 // THE SOCKET HALF (Codex P1 on #8254): CallMail gates on mailMethods, but
 // net/rpc only serves EXPORTED methods — an admitted name with no exported
 // entrypoint dies at the socket with "can't find method", invisible to the

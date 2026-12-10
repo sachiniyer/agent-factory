@@ -464,9 +464,12 @@ func (s *Store) PublishDispatchNotice(sessionID, dispatchID, notice string, m Me
 		return Message{}, false, nil
 	}
 	stored, err := s.appendMessageLocked(m)
-	if err != nil {
+	if err != nil && stored.ID == "" {
 		return Message{}, false, err
 	}
+	// A landed-but-unsynced notice message is already readable — skipping its
+	// mark now would let every later sweep republish a duplicate (Codex on
+	// #8254), so the bookkeeping continues and the durability error reports.
 	at := s.now().UTC()
 	werr := s.appendDispatchEvent(dispatchEvent{
 		V: logVersion, Kind: kindDispatchNotice, ID: dispatchID,
@@ -476,9 +479,9 @@ func (s *Store) PublishDispatchNotice(sessionID, dispatchID, notice string, m Me
 		// Same landed-write contract as NoteDispatchNotice: the index fold
 		// already applied what the file holds — report the mark's real state
 		// so the caller never double-sends off a false "unrecorded".
-		return stored, d.noticeMarked(notice), werr
+		return stored, d.noticeMarked(notice), errors.Join(err, werr)
 	}
-	return stored, true, nil
+	return stored, true, err
 }
 
 // FinishWithReport is the completion contract's one-lock form: it stamps

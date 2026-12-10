@@ -225,22 +225,42 @@ func (m *Manager) closeUndeliveredDispatch(repoID, dispatchID string) {
 func (m *Manager) briefRedisps(repoID, fromAddr string, recipients []string) []mail.Dispatch {
 	var out []mail.Dispatch
 	for _, r := range recipients {
-		m.mu.Lock()
-		inst := m.instances[daemonInstanceKey(repoID, r)]
-		m.mu.Unlock()
-		if inst == nil || inst.ID == "" {
+		data, ok := m.briefTargetRow(repoID, r)
+		if !ok {
 			continue
 		}
-		data := inst.ToInstanceData()
 		if m.effectiveReportTo(repoID, data) != fromAddr {
 			continue
 		}
 		out = append(out, mail.Dispatch{
-			SessionID: inst.ID, Title: data.Title,
+			SessionID: data.ID, Title: data.Title,
 			ReportTo: fromAddr, Via: mail.DispatchViaBrief,
 		})
 	}
 	return out
+}
+
+// briefTargetRow resolves a brief recipient to its session row — the live
+// instance when it is materialized, else the persisted record.
+// expandMailAddress accepts the same persisted row for delivery (an archived or
+// not-yet-loaded session's mail waits for it), so the dispatch bookkeeping
+// must see it too: a brief its report_to sent while it was only on disk is
+// still a re-dispatch (Codex on #8254).
+func (m *Manager) briefTargetRow(repoID, title string) (session.InstanceData, bool) {
+	m.mu.Lock()
+	inst := m.instances[daemonInstanceKey(repoID, title)]
+	m.mu.Unlock()
+	if inst != nil && inst.ID != "" {
+		return inst.ToInstanceData(), true
+	}
+	row, _, err := findInstanceDataByTitle(title, repoID)
+	if err != nil || row == nil || row.ID == "" {
+		if err != nil && !errors.Is(err, errSessionNotFound) {
+			log.WarningLog.Printf("mail dispatch: cannot read %q's persisted row for a brief's dispatch bookkeeping: %v", title, err)
+		}
+		return session.InstanceData{}, false
+	}
+	return *row, true
 }
 
 func (m *Manager) openDispatchFor(repoID string, d mail.Dispatch) {
