@@ -1513,6 +1513,13 @@ accumulate silently on a machine running agent-factory:
     daemon runs the probe, doctor does not dial the host. The probe is the
     one thing a default run can write: under accept-new host-key
     verification its ssh can pin a newly learned key
+  - disk free space on the filesystems backing the AF home and the session
+    worktree parent (one row per filesystem — a home and a worktree parent on
+    the same mount fold into one row naming both). The row WARNs when free
+    drops below 15% or 20 GiB and FAILs when it drops below 5% or 5 GiB; the
+    FAIL contributes to the exit code. A missing directory or a mount that
+    does not answer the bounded probe surfaces as an advisory WARN rather
+    than a false clean bill
 
 The version-skew check exists because a skewed daemon fails quietly: it keeps
 answering while rejecting fields a newer client sends, which surfaces as
