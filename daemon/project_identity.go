@@ -89,8 +89,10 @@ func identityWriteWanted(fence identityWriteFence, repoID string) func() bool {
 
 // projectIdentityOwedEntry latches a durable identity write the pass proved
 // but could not persist. The proof rides with the entry so a retry re-does
-// only the WRITE — an unproven entry (the marker read failed, not the write)
-// re-establishes the proof first.
+// only the WRITE — an unproven entry (the marker read failed, not the write,
+// or the path probe itself never answered) re-establishes the proof first. An
+// unproven entry may carry an empty repoID: a probe that timed out named no
+// candidate at all, and the retry derives it fresh from the re-proof.
 type projectIdentityOwedEntry struct {
 	repoID string
 	proven bool
@@ -126,6 +128,18 @@ func reconcileProjectIdentities(warn, errs *stdlog.Logger, fence identityWriteFe
 		if repoErr != nil {
 			if cancelProbe != nil {
 				cancelProbe()
+			}
+			// A failed probe on a legacy record is unfinished work, not a
+			// verdict: an absent mount or a stalled fs answers nothing, and a
+			// record that predates repo_id still owes an identity. Latched
+			// UNPROVEN with no candidate — the probe never named one — so the
+			// retry re-resolves and re-proves from scratch; dropping it here
+			// means the path coming back never backfills, and a checkout that
+			// later goes away matches only provisionally — the stranding this
+			// pass exists to prevent (#8250 review).
+			if p.RepoID == "" {
+				owed[p.ID] = projectIdentityOwedEntry{}
+				warn.Printf("project identity: project %s's recorded root did not resolve; its identity is not recorded yet — re-checking on the backoff cadence: %v", p.ID, repoErr)
 			}
 			continue
 		}
@@ -281,14 +295,15 @@ func (m *Manager) retryOwedProjectIdentities() bool {
 				remaining[projectID] = entry
 				continue
 			}
-			if provenRepo.ID != entry.repoID {
+			if entry.repoID != "" && provenRepo.ID != entry.repoID {
 				// The proof named a different identity than the pass
 				// resolved — the checkout is this project's, but its
 				// repository's identity root moved. The write goes to the
-				// identity just proven.
+				// identity just proven. An empty candidate needs no notice —
+				// the probe that latched it never named one to contradict.
 				m.info().Printf("project identity: project %s's checkout is verified under %s rather than the %s it resolved to; recording the identity it actually has", projectID, provenRepo.ID, entry.repoID)
-				entry.repoID = provenRepo.ID
 			}
+			entry.repoID = provenRepo.ID
 			entry.proven = true
 			changed = true
 		}
