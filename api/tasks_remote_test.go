@@ -228,7 +228,7 @@ func localTaskGuard(t *testing.T) {
 	origRemove, origRestart := daemonRemoveTask, daemonRestartTask
 	origTrigger, origList := daemonTriggerTask, daemonListTasksNoSpawn
 
-	daemonAddTask = func(task.Task, task.Actor) error { trip("daemon.AddTask"); return nil }
+	daemonAddTask = func(task.Task, task.Actor, string) error { trip("daemon.AddTask"); return nil }
 	daemonUpdateTask = func(string, task.TaskUpdate, task.ProjectExpectation, task.Actor) (task.Task, error) {
 		trip("daemon.UpdateTask")
 		return task.Task{}, nil

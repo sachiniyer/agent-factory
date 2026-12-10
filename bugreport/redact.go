@@ -295,6 +295,15 @@ func (r *redactor) noteSession(d *session.InstanceData) {
 	r.noteTmuxName(d.TmuxName)
 	r.noteTitle(d.Title)
 	r.noteTitle(d.Worktree.SessionName)
+	// The tree's two title-shaped fields (#8235 PR 3): Parent IS a resolved
+	// session title, and ReportTo is one whenever it is not a reserved
+	// literal ("human"/"root" are never user-authored). Registering them
+	// scrubs the names from the log tail even when the parent or the
+	// report target is a session whose own row is not in the bundle.
+	r.noteTitle(d.Parent)
+	if d.ReportTo != "human" && d.ReportTo != "root" {
+		r.noteTitle(d.ReportTo)
+	}
 	// A sibling worktree path carries a sanitized and possibly truncated title
 	// segment, which can differ byte-for-byte from both display-title fields. It
 	// is still user-authored title data, so register the exact representation the
@@ -386,6 +395,19 @@ func (r *redactor) redactInstanceData(d *session.InstanceData) {
 	d.Placement = nil
 	if d.Title != "" {
 		d.Title = redactedMarker
+	}
+	// Parent is the resolved parent TITLE (#8235 PR 3) — the same
+	// user-chosen text Title carries. ReportTo is a mail address that is
+	// either a reserved literal ("human"/"root") or a session title, both
+	// of them nameable by user text, so it takes the same marker. ParentID
+	// stays verbatim: it is a minted instance id like ID above, and it is
+	// what lets a bundle still correlate the child row with its parent
+	// once the titles are gone.
+	if d.Parent != "" {
+		d.Parent = redactedMarker
+	}
+	if d.ReportTo != "" {
+		d.ReportTo = redactedMarker
 	}
 	// Program and RuntimeProgram are the session-level analogues of
 	// TabData.Command, which

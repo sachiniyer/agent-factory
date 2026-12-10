@@ -2747,8 +2747,10 @@ af sessions create [title] [flags]
 | `--host` | `string` | Listed host to run the session on, by name from the global host list (af config set hosts …); implies --backend ssh. Run "af sessions backends" to see each host and whether it is usable |
 | `--in-place` |  | Alias for --here |
 | `--name` | `string` | Session title (alternative to positional <title>) |
+| `--parent` | `title` | Parent session for the tree, by title in the same project — pass none to force a top-level session (defaults to the session this was created from, else none) |
 | `--program` | `string` | Program to run (one of: claude, codex, aider, gemini, amp, opencode, devin; defaults to config default) |
 | `--prompt` | `string` | Initial prompt to send |
+| `--report-to` | `string` | Mail address this session's completion traffic reports to (a session title in this project, or human; defaults to the parent, else human) |
 
 **Global flags**
 
@@ -3217,7 +3219,7 @@ af sessions send-prompt <title> <prompt> [flags]
 |------|------|-------------|
 | `--all` |  | Broadcast the prompt to every live session in scope (current repo by default) |
 | `--all-repos` |  | With --all, broadcast across every repo instead of only the current/--repo one |
-| `--create` |  | Auto-create the session if it doesn't exist |
+| `--create` |  | Auto-create the session if it doesn't exist (run from inside another session, the new session is placed under it in the tree) |
 | `--host` | `string` | With --create: place a NEWLY created session on a host from your global `hosts` list, over ssh (see `af sessions backends`). If the session already exists the prompt is sent to it unchanged |
 | `--include-root` |  | Deprecated no-op, accepted for compatibility: every session is included |
 | `--program` | `string` | Program to run when creating a new session (one of: claude, codex, aider, gemini, amp, opencode, devin; defaults to config default) |

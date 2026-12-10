@@ -21,6 +21,9 @@ func (committedAutoCreateTestError) MutationCommitted() bool { return true }
 
 func stubSendPromptCreate(t *testing.T, status session.PromptDeliveryStatus, deliverErr error) {
 	t.Helper()
+	// --create claims the calling pane's session (#8235 PR 3): clear the pane
+	// identity so a suite run inside an af session stays a sessionless caller.
+	t.Setenv("TMUX", "")
 	setupRepoForCmd(t)
 	prevCreate, prevPreflight, prevDeliver := sendPromptCreateFlag, preflightLocalSession, deliverPromptViaDaemon
 	sendPromptCreateFlag = true

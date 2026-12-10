@@ -242,8 +242,14 @@ var tasksAddCmd = &cobra.Command{
 
 		// Route the write through the daemon: it owns scheduling and reloads its
 		// own scheduler/watchers in-process, so no separate reload poke is needed
-		// (#1029 PR 3). The on-disk tasks.json format is unchanged.
-		storedID, err := routedAddTask(s, task.ActorCLI)
+		// (#1029 PR 3). The on-disk tasks.json format is unchanged. The claim is
+		// what makes a session-added task record its adder — the id a
+		// task-spawned session's parent hangs from (#8235 PR 3).
+		sessionID, err := taskSessionClaim()
+		if err != nil {
+			return jsonError(err)
+		}
+		storedID, err := routedAddTask(s, task.ActorCLI, sessionID)
 		if err != nil {
 			if !apiclient.IsMutationCommitted(err) {
 				return jsonError(fmt.Errorf("failed to add task: %w", err))

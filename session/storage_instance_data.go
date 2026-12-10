@@ -275,6 +275,38 @@ type InstanceData struct {
 	// evidence still exists — the same load-time re-derivation the other
 	// rollback fences perform (RestoreRuntimeCleanupRollbackFence et al.).
 	TaskTargetSession bool `json:"task_target_session,omitempty"`
+	// ParentID is the stable session id of the session whose identity created
+	// this one — the tree half of the dispatch record (#8235 PR 3). The daemon
+	// stamps it at create: the claimed session for a create run inside an af
+	// pane, the task's added_by for a task-spawned session, the credential's
+	// owning session for a sandbox create, or the --parent override's resolved
+	// title — always another session in the same project. Empty makes the
+	// session top-level (an operator's own create). Stored by id rather than
+	// title because titles are reused after a kill: the read-time `parent`
+	// projection resolves it and reports empty once the parent is gone.
+	// omitempty + additive: a record written before the field decodes to
+	// top-level, exactly the pre-field reading; a binary that predates it
+	// ignores the key and erases it on its next durable write, which the
+	// tree's read-time resolution absorbs (the row reads parentless until a
+	// newer daemon re-stamps on a future write — there is no re-derivation,
+	// the stamp is provenance, not derivable fact).
+	ParentID string `json:"parent_id,omitempty"`
+	// ReportTo is the concrete mail address this session's completion traffic
+	// reports to — the report half of the dispatch record (#8235 PR 3): the
+	// --report-to override, else the parent's title, else "human" for a
+	// top-level session. Written once at create under PR 2's recipient rules
+	// (mail.ValidateRecipient); a send into a title that has since died waits
+	// for a recipient that may return, and re-pointing an orphaned report_to
+	// is a later PR (hierarchy.md "When a parent ends"). omitempty +
+	// additive: a pre-field record decodes empty, which the completion
+	// contract reads as "no address recorded".
+	ReportTo string `json:"report_to,omitempty"`
+	// Parent is ParentID resolved to the parent's TITLE at read time — what
+	// `af sessions get`/`list` show — empty when the parent is gone (killed,
+	// or its row unreadable). Projection-only like IsRoot: derived on each
+	// read against the same sibling row set and scrubbed by ForStorage so a
+	// stale title can never persist and be mistaken for the truth.
+	Parent string `json:"parent,omitempty"`
 	// PendingOnComplete records an on_complete teardown owed to this session's
 	// finished task run (#4162). The daemon files it BEFORE waiting on
 	// post-worktree hooks, so a shutdown that drops the in-flight lifecycle
