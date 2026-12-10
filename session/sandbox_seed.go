@@ -31,6 +31,7 @@ import (
 //	NOORIGIN     — a work tree with no origin remote
 //	DIRTY        — tracked or staged changes; untracked files do not count
 //	SUBMODULE <r>— the seed carries submodule state <r>
+//	SPARSE <r>   — the index carries skip-worktree (sparse) state <r>
 //	OK <u> [<u>] — a clean, writable work tree; the last fields are the seed's
 //	              origin URL and this session's clone URL, each resolved to its
 //	              canonical path on the host when it names a directory (a
@@ -40,9 +41,9 @@ import (
 // promise of a pristine snapshot checkout, so anything unexpected — a dirty
 // tree, a different origin, a path the user cannot write, a live sibling
 // session — means something is wrong on the host, and refusing beats adopting
-// it. SUBMODULE refuses differently: a submodule is a second repository af
-// cannot cheaply prove safe, and a seed is only an optimisation, so the
-// provision falls back to the cold clone instead of sanitizing it piecemeal.
+// it. SUBMODULE/SPARSE refuse differently: that state cannot be cheaply
+// proven safe, and a seed is only an optimisation, so the provision falls
+// back to the cold clone instead of sanitizing it piecemeal.
 // Git's own diagnostics go to stderr, which the caller folds into the error
 // rather than discarding.
 //
@@ -73,21 +74,26 @@ import (
 const workspaceSeedGitcDef = `gitc() { GIT_NO_REPLACE_OBJECTS=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c submodule.recurse=false -C "$d" "$@"; }
 `
 
-// workspaceSeedSubmoduleProbe detects ANY submodule state the seed carries —
-// an initialized .git/modules tree, a .gitmodules file, a gitlink in the
-// index, or .gitmodules/gitlinks in HEAD's tree. A submodule is a second
-// repository — its own config, hooks, replace refs and gitdir indirection
-// af cannot cheaply prove safe — and a seed is only an optimisation, so the
-// answer is never to sanitize one piecemeal: the probe reports the state in
-// $submod_why and the caller falls back to the cold clone (SUBMODULE at
-// check time, workspace_seed_fallback: during the adopt). The probe runs
-// BEFORE the config scrub so a refused seed is left exactly as found.
-const workspaceSeedSubmoduleProbe = `submod_why=""
-if [ -d "$cdir/modules" ]; then submod_why="an initialized .git/modules tree";
-elif [ -f "$d/.gitmodules" ]; then submod_why="a .gitmodules file";
-elif gitc ls-files -s | grep -q '^160000 '; then submod_why="a gitlink recorded in the index";
-elif gitc cat-file -e "HEAD:.gitmodules" 2>/dev/null; then submod_why=".gitmodules in HEAD's tree";
-elif gitc ls-tree -r HEAD 2>/dev/null | grep -q '^160000 '; then submod_why="a gitlink in HEAD's tree"; fi
+// workspaceSeedDeclineProbe detects seed state af cannot cheaply prove safe —
+// declined into the cold clone rather than sanitized piecemeal, because a
+// seed is only an optimisation. Two kinds today: SUBMODULE state (an
+// initialized .git/modules tree, a .gitmodules file, a gitlink in the index
+// or in HEAD's tree — a second repository with its own config, hooks,
+// replace refs and gitdir indirection) and SPARSE state (skip-worktree bits
+// in the index outlive the scrub's removal of sparse config, so the adopted
+// checkout would silently miss tracked files a cold clone has). The reason
+// lands in $decline_why for the stage's own verdict line (the check emits
+// "$decline_kind $decline_why"; the adopt writes workspace_seed_fallback:).
+// The probe runs BEFORE the config scrub so a refused seed is left exactly
+// as found.
+const workspaceSeedDeclineProbe = `decline_kind=""; decline_why=""
+if [ -d "$cdir/modules" ]; then decline_kind=SUBMODULE; decline_why="an initialized .git/modules tree";
+elif [ -f "$d/.gitmodules" ]; then decline_kind=SUBMODULE; decline_why="a .gitmodules file";
+elif gitc ls-files -s | grep -q '^160000 '; then decline_kind=SUBMODULE; decline_why="a gitlink recorded in the index";
+elif gitc cat-file -e "HEAD:.gitmodules" 2>/dev/null; then decline_kind=SUBMODULE; decline_why=".gitmodules in HEAD's tree";
+elif gitc ls-tree -r HEAD 2>/dev/null | grep -q '^160000 '; then decline_kind=SUBMODULE; decline_why="a gitlink in HEAD's tree";
+elif gitc ls-files -t | grep -q '^S '; then decline_kind=SPARSE; decline_why="skip-worktree entries in the index (a sparse checkout)";
+fi
 `
 
 // workspaceSeedConfigScrub rewrites EVERY config file git can read inside
@@ -110,6 +116,11 @@ case "$cdir" in /*) ;; *) cdir="$d/$cdir";; esac
 normcfg() {
   cfg="$1"
   [ -f "$cfg" ] || [ -L "$cfg" ] || return 0
+  # A config path resolving to a DIRECTORY is not a config file — a symlink
+  # naming one would make mv follow it and write <dir>/config on the host.
+  if [ -d "$cfg" ]; then
+    echo "workspace_seed: $cfg resolves to a directory, not a config file — declining"; return 1
+  fi
   cfgdir=${cfg%/*}
   if [ ! -w "$cfgdir" ]; then
     echo "workspace_seed: cannot normalize $cfg — its directory is not writable; declining"; return 1
@@ -199,7 +210,7 @@ cdir=$(gitc rev-parse --git-common-dir 2>/dev/null)
 case "$cdir" in /*) ;; *) cdir="$d/$cdir";; esac
 if [ ! -w "$d" ] || [ -z "$gd" ] || [ ! -w "$gd" ] || [ -z "$cdir" ] || [ ! -w "$cdir" ]; then echo NOWRITE; exit 0; fi
 if [ -f "$gd/%s" ]; then echo "LEASED $(cat "$gd/%s" 2>/dev/null)"; exit 0; fi
-%sif [ -n "$submod_why" ]; then echo "SUBMODULE $submod_why"; exit 0; fi
+%sif [ -n "$decline_kind" ]; then echo "$decline_kind $decline_why"; exit 0; fi
 %sif ! gitc remote get-url origin >/dev/null 2>&1; then echo NOORIGIN; exit 0; fi
 if [ -n "$(gitc status --porcelain -uno)" ]; then echo DIRTY; exit 0; fi
 # A URL that names a directory resolves to its canonical path right here on
@@ -216,14 +227,14 @@ canonurl() {
 }
 printf 'OK\t%%s\t%%s\n' "$(canonurl "$(gitc remote get-url origin)")" "$(canonurl %s)"`,
 		shellQuote(seed), workspaceSeedGitcDef, git.SeedLeaseFileName, git.SeedLeaseFileName,
-		workspaceSeedSubmoduleProbe, workspaceSeedConfigScrub, shellQuote(cloneURL))
+		workspaceSeedDeclineProbe, workspaceSeedConfigScrub, shellQuote(cloneURL))
 }
 
 // seedFallbackError is a seed refusal that falls back to the cold clone: the
 // seed's state could not be cheaply proven safe (today: ANY submodule
-// state), and a seed is only an optimisation — the clone the record would
-// have produced anyway is always the safe answer. The caller distinguishes
-// it from a hard refusal with errors.As.
+// state, or a sparse index), and a seed is only an optimisation — the clone
+// the record would have produced anyway is always the safe answer. The
+// caller distinguishes it from a hard refusal with errors.As.
 type seedFallbackError struct {
 	seed   string
 	reason string
@@ -307,12 +318,14 @@ func (w *sandboxWorkspace) workspaceSeedCheckVerdict(seed, out string) error {
 		return fmt.Errorf("workspace_seed %q has uncommitted changes; a seed must be a pristine checkout, so a dirty one is refused rather than discarded",
 			seed)
 	}
-	if strings.HasPrefix(verdict, "SUBMODULE") {
-		reason := strings.TrimSpace(strings.TrimPrefix(verdict, "SUBMODULE"))
-		if reason == "" {
-			reason = "unidentified submodule state"
+	for _, kind := range []string{"SUBMODULE", "SPARSE"} {
+		if verdict == kind || strings.HasPrefix(verdict, kind+" ") {
+			reason := strings.TrimSpace(strings.TrimPrefix(verdict, kind))
+			if reason == "" {
+				reason = "unverifiable seed state"
+			}
+			return &seedFallbackError{seed: seed, reason: reason}
 		}
-		return &seedFallbackError{seed: seed, reason: reason}
 	}
 	return fmt.Errorf("the provisioned host's answer about workspace_seed %q was not understood: %q", seed, out)
 }
@@ -348,12 +361,12 @@ d=%s
 %sgd=$(gitc rev-parse --absolute-git-dir)
 cdir=$(gitc rev-parse --git-common-dir 2>/dev/null)
 case "$cdir" in /*) ;; *) cdir="$d/$cdir";; esac
-# A seed is only an optimisation — ANY submodule state (a second repository
-# af cannot cheaply prove safe) declines into the cold clone rather than a
-# piecemeal sanitization or a failed provision. seed_decline_submodules is
-# the adopt stage's marker for it; rev_submod_why probes a fetched revision
-# the check could not see.
-seed_decline_submodules() { echo "workspace_seed_fallback: $1" >&2; exit 1; }
+# A seed is only an optimisation — state af cannot cheaply prove safe (any
+# submodule state, or a sparse index whose bits outlive the scrub) declines
+# into the cold clone rather than a piecemeal sanitization or a failed
+# provision. seed_decline is the adopt stage's marker for it; rev_submod_why
+# probes a fetched revision the check could not see.
+seed_decline() { echo "workspace_seed_fallback: $1" >&2; exit 1; }
 rev_submod_why() {
   gitc cat-file -e "$1:.gitmodules" 2>/dev/null && { echo ".gitmodules in the revision to check out"; return 0; }
   gitc ls-tree -r "$1" 2>/dev/null | grep -q '^160000 ' && { echo "a gitlink in the revision to check out"; return 0; }
@@ -369,9 +382,9 @@ rev_submod_why() {
   echo "%s" >&2
   exit 1
 }
-# The check probed submodule state too, but the check-to-adopt window lets a
+# The check probed the same state too, but the check-to-adopt window lets a
 # hostile host plant it — probe again before anything else runs.
-%sif [ -n "$submod_why" ]; then seed_decline_submodules "$submod_why"; fi
+%sif [ -n "$decline_kind" ]; then seed_decline "$decline_why"; fi
 # Rebuild the config to the allowlist BEFORE the first fetch/checkout —
 # the check already rewrote it, but the check-to-adopt window lets a hostile
 # host re-plant keys, so the rewrite is idempotent and repeated.
@@ -389,7 +402,7 @@ gitc config --local --replace-all remote.origin.url %s
 # state a fresh clone's sample-only hooks dir is in.
 gitc config --local --replace-all core.hooksPath /dev/null
 `, d, d, workspaceSeedGitcDef, b, git.SeedLeaseFileName, workspaceSeedLeaseRefusal,
-		workspaceSeedSubmoduleProbe, workspaceSeedConfigScrub, u)
+		workspaceSeedDeclineProbe, workspaceSeedConfigScrub, u)
 	if persistCmd != "" {
 		// Same credential-helper persistence the clone writes (#5571 W2.6),
 		// re-added AFTER the scrub so it is the only helper in the file: the
@@ -428,7 +441,7 @@ fi
 # The fetched archived tip may carry submodule state the seed's HEAD did not
 # — decline into the clone fallback before any checkout lands it.
 submod_why=$(rev_submod_why "refs/remotes/origin/%s") || true
-if [ -n "$submod_why" ]; then seed_decline_submodules "$submod_why"; fi
+if [ -n "$submod_why" ]; then seed_decline "$submod_why"; fi
 # Fully qualified refs in every comparison: a snapshot could carry a tag
 # with the session branch's name, and unqualified revs would resolve to the
 # tag — passing or failing the ancestry check on the wrong commit.
@@ -512,7 +525,7 @@ fi
 # The fetched default tip may carry submodule state the seed's HEAD did not
 # — decline into the clone fallback before any checkout lands it.
 submod_why=$(rev_submod_why "$base") || true
-if [ -n "$submod_why" ]; then seed_decline_submodules "$submod_why"; fi
+if [ -n "$submod_why" ]; then seed_decline "$submod_why"; fi
 gitc checkout -q -b %s "$base"`,
 		branch, b) + epilogue
 }

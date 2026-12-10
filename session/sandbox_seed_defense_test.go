@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -45,19 +46,20 @@ func TestAdoptScriptScrubsEveryExecSurface(t *testing.T) {
 	} {
 		assert.Contains(t, s, want)
 	}
-	// Submodule state is declined into the clone fallback, never sanitized:
-	// the probes, the marker and the verdict are all present, and no
-	// submodule command survives in either script.
+	// State af cannot cheaply prove safe is declined into the clone
+	// fallback, never sanitized: the probes, the marker and the verdict are
+	// all present, and no submodule command survives in either script.
 	for _, want := range []string{
-		"workspace_seed_fallback:", "seed_decline_submodules", "rev_submod_why",
-		"^160000 ", "ls-tree -r", "$cdir/modules",
+		"workspace_seed_fallback:", "seed_decline", "rev_submod_why",
+		"^160000 ", "ls-tree -r", "$cdir/modules", "ls-files -t",
+		"resolves to a directory",
 	} {
 		assert.Contains(t, s, want)
 	}
 	check := workspaceSeedCheckScript("/s", "https://github.com/acme/widgets.git")
 	for _, want := range []string{
-		"status --porcelain -uno", "SUBMODULE $submod_why", "$cdir/modules",
-		"ls-files -s", "^160000 ", "HEAD:.gitmodules",
+		"status --porcelain -uno", "$decline_kind $decline_why", "$cdir/modules",
+		"ls-files -s", "^160000 ", "HEAD:.gitmodules", "ls-files -t",
 	} {
 		assert.Contains(t, check, want)
 	}
@@ -348,6 +350,16 @@ func TestAdoptWorkspaceSeedDeclinesSubmoduleState(t *testing.T) {
 			},
 			"a .gitmodules file",
 		},
+		{
+			// Skip-worktree bits outlive the scrub's removal of sparse
+			// config — the adopted checkout would silently miss tracked
+			// files a cold clone has.
+			"sparse index bits",
+			func(t *testing.T, seed string) {
+				gitIn(t, seed, "update-index", "--skip-worktree", "main.go")
+			},
+			"skip-worktree entries in the index",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var origin, seed string
@@ -383,6 +395,36 @@ func TestAdoptWorkspaceSeedDeclinesSubmoduleState(t *testing.T) {
 				"a check-stage refusal leaves the seed exactly as found")
 		})
 	}
+}
+
+// A config path that resolves to a DIRECTORY is not a config file: a symlink
+// naming a writable host directory would make `mv -f` follow it and write
+// <host-dir>/config. normcfg declines rather than replacing — and the target
+// directory must be provably untouched. A plain refusal, not the clone
+// fallback: a planted hostile link is not merely unprovable, it is hostile.
+// (.git/config itself cannot carry the link — without a readable config the
+// seed never reaches the rewrite; config.worktree is enumerated regardless.)
+func TestAdoptWorkspaceSeedDeclinesADirectoryValuedConfigSymlink(t *testing.T) {
+	origin, _, seed := newSeedRepo(t)
+	gd := gitIn(t, seed, "rev-parse", "--absolute-git-dir")
+	hostDir := t.TempDir()
+	require.NoError(t, os.Symlink(hostDir, filepath.Join(gd, "config.worktree")))
+
+	w := &sandboxWorkspace{
+		shell: localShell{},
+		spec: ProvisionSpec{
+			CloneURL:      origin,
+			WorkspaceSeed: seed,
+			Branch:        "siyer/w11-seed",
+		},
+	}
+	err := w.adoptWorkspaceSeed(time.Minute, 10*time.Second)
+	require.Error(t, err)
+	var fb *seedFallbackError
+	assert.False(t, errors.As(err, &fb),
+		"a planted directory symlink is a hard refusal, not the clone fallback")
+	assert.NoFileExists(t, filepath.Join(hostDir, "config"),
+		"mv never wrote <host-dir>/config — the directory stayed untouched")
 }
 
 // The check probes the seed's HEAD — but the revision af checks out comes

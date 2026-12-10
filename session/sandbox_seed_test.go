@@ -1090,28 +1090,37 @@ func TestHookProvisionRefusesUnadoptableSeeds(t *testing.T) {
 	}
 }
 
-// A seed carrying submodule state is never sanitized piecemeal: the check's
-// SUBMODULE verdict declines into the cold clone the record would have
-// produced anyway — the provision succeeds, the adopt never runs, and the
-// workspace is af's own clone.
-func TestHookProvisionFallsBackToCloneOnASubmoduleSeed(t *testing.T) {
-	p, pipe := newSeedPipeline(t, seedPipelineSpec(),
-		"SUBMODULE an initialized .git/modules tree\n")
+// Seed state af cannot cheaply prove safe is never sanitized piecemeal: the
+// check's SUBMODULE/SPARSE verdicts decline into the cold clone the record
+// would have produced anyway — the provision succeeds, the adopt never
+// runs, and the workspace is af's own clone.
+func TestHookProvisionFallsBackToCloneOnADeclinedSeed(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		verdict string
+	}{
+		{"submodule state", "SUBMODULE an initialized .git/modules tree\n"},
+		{"sparse index", "SPARSE skip-worktree entries in the index (a sparse checkout)\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, pipe := newSeedPipeline(t, seedPipelineSpec(), tc.verdict)
 
-	res, err := p.provisionHost()
-	require.NoError(t, err, "a submodule-bearing seed declines into the clone, not a failure")
-	require.NotNil(t, res.Backend)
+			res, err := p.provisionHost()
+			require.NoError(t, err, "a declined seed falls back to the clone, not a failure")
+			require.NotNil(t, res.Backend)
 
-	var adopted, cloned bool
-	for _, script := range pipe.scripts {
-		adopted = adopted || strings.Contains(script, "gitc fetch")
-		cloned = cloned || scriptRunsAClone(script)
+			var adopted, cloned bool
+			for _, script := range pipe.scripts {
+				adopted = adopted || strings.Contains(script, "gitc fetch")
+				cloned = cloned || scriptRunsAClone(script)
+			}
+			assert.False(t, adopted, "a declined seed is never fetched into")
+			assert.True(t, cloned, "the cold clone stands in for it")
+			assert.Contains(t, pipe.launchScript, "--repo /remote/session/workspace",
+				"the workspace is the clone, not the declined seed")
+			assert.NotContains(t, pipe.launchScript, "--seed-worktree")
+		})
 	}
-	assert.False(t, adopted, "a declined seed is never fetched into")
-	assert.True(t, cloned, "the cold clone stands in for it")
-	assert.Contains(t, pipe.launchScript, "--repo /remote/session/workspace",
-		"the workspace is the clone, not the declined seed")
-	assert.NotContains(t, pipe.launchScript, "--seed-worktree")
 }
 
 // A restore provision names the archived branch the checkpoint recorded; the
