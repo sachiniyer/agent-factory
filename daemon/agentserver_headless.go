@@ -84,14 +84,15 @@ type headlessServer struct {
 	// archive collapses concurrent /v1/agent/archive requests onto one in-flight
 	// archive (#2997 finding 2). See singleFlightArchive.
 	archive singleFlightArchive
-	// cpuLedger retains the SIDs verified as workspace sessions across /v1/agent/cpu
-	// samples, so a build orphaned to init by its pane's exit keeps counting —
-	// without it a dead pane root's session silently drops out of the sum.
+	// cpuLedger retains the cross-sample evidence a single /v1/agent/cpu snapshot
+	// cannot carry: SIDs verified as workspace sessions (a build orphaned to init
+	// by its pane's exit keeps counting) and the last CPU read for every member
+	// (a retired pane's contribution cannot cancel a sibling's accumulating work).
 	// cpuLedgerPID/cpuLedgerStart pin it to the server it was accumulated under:
-	// a recycled tmux server invalidates the old SIDs, so the set resets on a
+	// a recycled tmux server invalidates the old evidence, so it resets on a
 	// mismatch. cpuLedgerMu serializes the probe across concurrent calls.
 	cpuLedgerMu    sync.Mutex
-	cpuLedger      map[int]struct{}
+	cpuLedger      *proctree.TreeLedger
 	cpuLedgerPID   int
 	cpuLedgerStart uint64
 	// editor is the workspace's code-server supervisor (W5.4), created on first use.
@@ -851,7 +852,7 @@ func (hs *headlessServer) TreeCPU(_ struct{}, resp *agentCPUResponse) error {
 	}
 	hs.cpuLedgerMu.Lock()
 	if hs.cpuLedger == nil || hs.cpuLedgerPID != serverPID || hs.cpuLedgerStart != serverStartID {
-		hs.cpuLedger = map[int]struct{}{}
+		hs.cpuLedger = &proctree.TreeLedger{}
 		hs.cpuLedgerPID = serverPID
 		hs.cpuLedgerStart = serverStartID
 	}

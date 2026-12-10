@@ -119,16 +119,16 @@ func TestWorkspaceTreeCPU_OrphanedPaneSessionStaysCounted(t *testing.T) {
 		}
 		return 0, nil
 	}
-	remembered := map[int]struct{}{}
+	ledger := &TreeLedger{}
 	alive := map[int]Process{
 		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
 		110: {PID: 110, PPID: 100, SID: 110, Comm: "sh"},
 		210: {PID: 210, PPID: 110, SID: 110, Comm: "build"},
 	}
-	if _, _, err := WorkspaceTreeCPU(alive, 100, 7, 10, remembered, read); err != nil {
+	if _, _, err := WorkspaceTreeCPU(alive, 100, 7, 10, ledger, read); err != nil {
 		t.Fatalf("live pane sample: %v", err)
 	}
-	if _, ok := remembered[110]; !ok {
+	if _, ok := ledger.SIDs[110]; !ok {
 		t.Fatal("the pane session was not retained")
 	}
 	// The pane root exited: the build is init-adopted, and nothing but the
@@ -138,18 +138,19 @@ func TestWorkspaceTreeCPU_OrphanedPaneSessionStaysCounted(t *testing.T) {
 		210: {PID: 210, PPID: 1, SID: 110, Comm: "build"},
 		999: {PID: 999, PPID: 1, SID: 999, Comm: "unrelated"},
 	}
-	total, members, err := WorkspaceTreeCPU(orphaned, 100, 7, 10, remembered, read)
+	total, members, err := WorkspaceTreeCPU(orphaned, 100, 7, 10, ledger, read)
 	if err != nil {
 		t.Fatalf("orphaned sample: %v", err)
 	}
+	// The orphan's 42s plus the dead pane root's carried last read (0s).
 	if total != 42*time.Second || len(members) != 1 {
 		t.Fatalf("total = %v members = %d — the dead pane's build dropped out of the sum", total, len(members))
 	}
 	// And a session NEVER verified — the stranger's own session — stays out.
-	if _, ok := remembered[999]; ok {
+	if _, ok := ledger.SIDs[999]; ok {
 		t.Fatal("an unverified session entered the retained set")
 	}
-	// A stateless caller (nil remembered) reads the same orphaned snapshot as
+	// A stateless caller (nil ledger) reads the same orphaned snapshot as
 	// empty — retention is the ledger's, not the snapshot's.
 	total, members, err = WorkspaceTreeCPU(orphaned, 100, 7, 10, nil, read)
 	if err != nil {
@@ -161,17 +162,87 @@ func TestWorkspaceTreeCPU_OrphanedPaneSessionStaysCounted(t *testing.T) {
 	// The agent-server's own session must never enter the retained set: its
 	// children (code-server) are members but share the server's SID, and
 	// retaining it would admit every future probe exec.
-	remembered = map[int]struct{}{}
+	ledger = &TreeLedger{}
 	withServer := map[int]Process{
 		10:  {PID: 10, PPID: 1, SID: 10, Comm: "af"},
 		50:  {PID: 50, PPID: 10, SID: 10, Comm: "code-server"},
 		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
 	}
-	if _, _, err := WorkspaceTreeCPU(withServer, 100, 7, 10, remembered, read); err != nil {
+	if _, _, err := WorkspaceTreeCPU(withServer, 100, 7, 10, ledger, read); err != nil {
 		t.Fatalf("server-session sample: %v", err)
 	}
-	if _, ok := remembered[10]; ok {
+	if _, ok := ledger.SIDs[10]; ok {
 		t.Fatal("the agent-server's session entered the retained set — probe execs would count as work")
+	}
+}
+
+// The pane retire mid-window case from review: pane A exits after burning
+// 100s — its root's reaping charges that CPU to the excluded tmux server —
+// while pane B accumulates the same 100s. Without carried contributions the
+// two samples read identically and the rate is ZERO for a workload that was
+// anything but. The carried map keeps retired contributions in the sum, so
+// the total stays a monotonic counter.
+func TestWorkspaceTreeCPU_RetiredPaneCPUDoesNotCancelLiveWork(t *testing.T) {
+	ledger := &TreeLedger{}
+	first := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		110: {PID: 110, PPID: 100, SID: 110, StartID: 11, Comm: "build"},
+		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
+	}
+	clocks := map[int]time.Duration{110: 100 * time.Second, 120: 50 * time.Second}
+	read := func(pid int) (time.Duration, error) { return clocks[pid], nil }
+
+	total1, _, err := WorkspaceTreeCPU(first, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("first sample: %v", err)
+	}
+	if total1 != 150*time.Second {
+		t.Fatalf("first total = %v, want 150s", total1)
+	}
+
+	// Pane A retired; pane B kept working — same net CPU change as the review
+	// scenario: a live-only sum reads 150s again, a zero rate for 100s of work.
+	clocks[120] = 150 * time.Second
+	second := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
+	}
+	total2, members, err := WorkspaceTreeCPU(second, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("second sample: %v", err)
+	}
+	if len(members) != 1 {
+		t.Fatalf("members = %d, want just the surviving pane", len(members))
+	}
+	if total2 != 250*time.Second {
+		t.Fatalf("total = %v, want 250s — the retired pane's 100s must still contribute", total2)
+	}
+	if rate := total2 - total1; rate != 100*time.Second {
+		t.Fatalf("delta = %v, want the surviving pane's 100s of work", rate)
+	}
+	// A recycled pid must not inherit the carry: pane A's pid reused by a NEW
+	// process carries a different startID, so the dead A's 100s stays AND the
+	// new process counts only its own clock — keyed on the lifetime, not the
+	// number.
+	clocks[110] = 5 * time.Second // the recycled pid's fresh clock
+	clocks[130] = 2 * time.Second
+	third := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		110: {PID: 110, PPID: 100, SID: 110, StartID: 99, Comm: "recycled"},
+		130: {PID: 130, PPID: 100, SID: 130, StartID: 12, Comm: "sh"},
+	}
+	total3, _, err := WorkspaceTreeCPU(third, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("third sample: %v", err)
+	}
+	if want := 100*time.Second + 150*time.Second + 5*time.Second + 2*time.Second; total3 != want {
+		t.Fatalf("total = %v, want %v — dead carries stay, and the recycled pid counts only its own clock", total3, want)
+	}
+	if got := ledger.Carried[TreeProcKey{PID: 110, StartID: 11}]; got != 100*time.Second {
+		t.Fatalf("the dead pane's carry = %v — the recycled pid absorbed it", got)
+	}
+	if got := ledger.Carried[TreeProcKey{PID: 110, StartID: 99}]; got != 5*time.Second {
+		t.Fatalf("the recycled pid's entry = %v — it inherited the predecessor's clock", got)
 	}
 }
 

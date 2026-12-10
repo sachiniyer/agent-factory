@@ -379,6 +379,47 @@ func TestPersistKillTombstone_ConcurrentPollWrite_TombstoneSurvives(t *testing.T
 	}
 }
 
+// TestPersistKillTombstone_SerializesWithTheRowWriteLock is the #5571 W11
+// finding on the tombstone side: the pause/resume checkpoints snapshot and
+// persist under the repo ROW-WRITE lock WITHOUT the start lock, so a
+// tombstone written only under the start lock could be overtaken by a pause
+// callback that snapshotted userKilled=false — erasing the commit on disk
+// and leaving a paused, resumable row where a kill was committed.
+//
+// The fix must serialize the tombstone writer on that same row lock. The
+// deterministic check is the blocking itself: hold the row lock and the
+// tombstone write cannot complete until it is released.
+//
+// PRE-FIX BEHAVIOR THIS REPRODUCES: persistKillTombstone takes only the
+// start lock, so it completes while the row lock is held.
+func TestPersistKillTombstone_SerializesWithTheRowWriteLock(t *testing.T) {
+	backend := &raceBackend{}
+	manager, repoID, inst := installRaceBackend(t, backend, "rowlock")
+
+	rowLock := manager.rowWriteLockForRepo(repoID)
+	rowLock.Lock()
+
+	done := make(chan error, 1)
+	go func() { done <- manager.persistKillTombstone(repoID, inst, nil) }()
+
+	select {
+	case err := <-done:
+		rowLock.Unlock()
+		t.Fatalf("the tombstone write completed while a pause checkpoint held the row lock (err=%v): "+
+			"its snapshot+write is not serialized against pause/resume persists, so a stale "+
+			"userKilled=false row can land after the commit", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	rowLock.Unlock()
+	if err := <-done; err != nil {
+		t.Fatalf("persistKillTombstone: %v", err)
+	}
+	if rec := recordFor(t, repoID, "rowlock"); rec == nil || !rec.UserKilled {
+		t.Fatal("the tombstone never committed")
+	}
+}
+
 // TestKillSession_GhostWorktreeTimeout_RetainsTheRecord is round-3 finding (2):
 // the third instance of the orphaning class.
 //

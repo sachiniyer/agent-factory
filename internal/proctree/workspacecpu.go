@@ -48,17 +48,39 @@ type TreeCPUMember struct {
 // children-inclusive — a build's exited compilers charge their CPU to the
 // parent at wait(), which is the signal this sum exists for.
 //
-// remembered carries the session ids verified as workspace sessions across
-// samples. A pane root can DIE while its session lives on — `nohup build &
-// exit` orphans the build to init, where nothing in the snapshot ties it
-// back to the pane — and a sample taken then would count a burning build
-// as quiet. Every member's session id is recorded here (except the tmux
-// server's and the agent-server's own sessions, which must never admit
-// af's machinery), and any process carrying a remembered SID joins the
-// membership whether or not its leader survives. The caller owns the map
-// and its synchronization, resets it when the pinned server identity
-// changes, and may pass nil for a stateless sample.
+// TreeLedger retains the cross-sample evidence a single snapshot cannot
+// carry. The caller owns it and its synchronization, resets it when the
+// pinned server identity changes, and may pass nil for a stateless sample.
 //
+// SIDs are the session ids verified as workspace sessions. A pane root can
+// DIE while its session lives on — `nohup build & exit` orphans the build
+// to init, where nothing in the snapshot ties it back to the pane — and a
+// sample taken then would count a burning build as quiet. Every member's
+// session id is recorded (except the tmux server's and the agent-server's
+// own sessions, which must never admit af's machinery), and any process
+// carrying a remembered SID joins the membership whether or not its leader
+// survives.
+//
+// Carried keeps the last CPU clock read for every member ever counted,
+// keyed by (pid, startID) so a recycled pid never inherits it. A member
+// that EXITS between samples — its root reaped by the tmux server, whose
+// own accounting is deliberately excluded — takes its lifetime CPU with
+// it: the live sum can then drop, and a concurrent workload accumulating
+// the same amount nets a zero rate that reads as idle. Carried adds the
+// missing contributions back to the sum so the total stays a monotonic
+// counter instead of a live-only snapshot.
+type TreeLedger struct {
+	SIDs    map[int]struct{}
+	Carried map[TreeProcKey]time.Duration
+}
+
+// TreeProcKey pins a carried contribution to one process lifetime: a pid
+// recycled onto a new process never inherits its predecessor's CPU.
+type TreeProcKey struct {
+	PID     int
+	StartID uint64
+}
+
 // The tmux server is pinned by (pid, startID): absent from the snapshot or
 // a mismatched start stamp makes the pane set unidentifiable — the panes
 // could be quiet or orphaned-and-busy, so the honest answer is an error,
@@ -69,10 +91,22 @@ type TreeCPUMember struct {
 // read(pid) is the per-process clock: production passes
 // CPUTimeIncludingChildren; tests pass a fabricated table, which is what
 // pins the membership without a live process tree.
-func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64, agentPID int, remembered map[int]struct{}, read func(pid int) (time.Duration, error)) (total time.Duration, members []TreeCPUMember, err error) {
+func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64, agentPID int, ledger *TreeLedger, read func(pid int) (time.Duration, error)) (total time.Duration, members []TreeCPUMember, err error) {
 	server, live := snap[serverPID]
 	if !live || server.StartID != serverStartID {
 		return 0, nil, fmt.Errorf("the workspace tmux server (pid %d) is gone or recycled — its pane tree cannot be identified", serverPID)
+	}
+	if ledger != nil {
+		if ledger.SIDs == nil {
+			ledger.SIDs = map[int]struct{}{}
+		}
+		if ledger.Carried == nil {
+			ledger.Carried = map[TreeProcKey]time.Duration{}
+		}
+	}
+	var remembered map[int]struct{}
+	if ledger != nil {
+		remembered = ledger.SIDs
 	}
 	seen := map[int]bool{agentPID: true}
 	var memberProcs []Process
@@ -116,14 +150,6 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 			}
 		}
 	}
-	if remembered != nil {
-		agentSID := snap[agentPID].SID
-		for _, p := range memberProcs {
-			if p.SID > 0 && p.SID != server.SID && p.SID != agentSID {
-				remembered[p.SID] = struct{}{}
-			}
-		}
-	}
 	for _, p := range memberProcs {
 		cpu, rerr := read(p.PID)
 		if rerr != nil {
@@ -131,6 +157,28 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 		}
 		total += cpu
 		members = append(members, TreeCPUMember{Process: p, CPU: cpu})
+	}
+	if ledger != nil {
+		agentSID := snap[agentPID].SID
+		liveKeys := make(map[TreeProcKey]bool, len(members))
+		for _, m := range members {
+			p := m.Process
+			key := TreeProcKey{PID: p.PID, StartID: p.StartID}
+			liveKeys[key] = true
+			ledger.Carried[key] = m.CPU
+			if p.SID > 0 && p.SID != server.SID && p.SID != agentSID {
+				ledger.SIDs[p.SID] = struct{}{}
+			}
+		}
+		// A member gone from the snapshot took its lifetime CPU with it (its
+		// reaper's accounting is excluded): contribute its last reading so
+		// the total can never fall — a drop cancelling a sibling's work
+		// would read a busy tree as a zero rate.
+		for key, cpu := range ledger.Carried {
+			if !liveKeys[key] {
+				total += cpu
+			}
+		}
 	}
 	return total, members, nil
 }
