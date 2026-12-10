@@ -488,6 +488,52 @@ func TestEnsureRemoteAwakeKilledMidResumeTearsTheHostDown(t *testing.T) {
 		"the resumed host's delete_cmd teardown ran again — no sandbox left running unowned")
 }
 
+func TestSuspendForIdlePauseKillDuringRecoveryTearsDownTheRecoveredHost(t *testing.T) {
+	// Codex on the failed-pause recovery arm: it runs resume_cmd + rebind
+	// DIRECTLY, bypassing resumeRemote's kill-tombstone compensation — a kill
+	// landing there may have already deleted the host while it was still
+	// suspended, and the recovery's wake then revives a sandbox whose row is
+	// gone. The arm must drop the reap latch and tear down again, the same
+	// compensation a mid-resume kill gets.
+	goFile := filepath.Join(t.TempDir(), "recovery-go")
+	fx := newPauseFixture(t, "exit 1",
+		fmt.Sprintf("while [ ! -f %q ]; do sleep 0.05; done; exit 0", goFile))
+	_, httpSrv := pauseWireServer(t)
+	inst := fx.launchStyleInstance(t, httpSrv)
+	// The REAL hook reap is the teardown here — the latch is the thing under
+	// test: the first delete's answer must not be replayed for the second.
+	// launchStarted makes the provisioner's reap actually run delete_cmd,
+	// matching a live provisioned session.
+	hp := inst.hookProvisioner()
+	hp.launchStarted = true
+	inst.mu.Lock()
+	inst.runtimeTeardown = hp.reap
+	inst.mu.Unlock()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := inst.SuspendForIdlePause(&config.RemoteHooks{PauseCmd: fx.pause, ResumeCmd: fx.resume}, 15*time.Minute, nil)
+		done <- err
+	}()
+	require.Eventually(t, func() bool { return fx.ran(t, "resume-ran.log") },
+		2*time.Second, 10*time.Millisecond, "the recovery arm entered resume_cmd")
+
+	// The kill: its own teardown fired while the host was still suspended
+	// (the recovery's resume_cmd is still spinning), and the row is
+	// tombstoned. The first delete's answer is latched — without the unlatch
+	// the compensating teardown would replay it and never reach the provider.
+	require.NoError(t, hp.reap())
+	require.Equal(t, 1, fx.runCount(t, "delete-ran.log"))
+	inst.MarkUserKilled()
+	require.NoError(t, os.WriteFile(goFile, []byte("go"), 0o644))
+
+	err := <-done
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "killed")
+	assert.Equal(t, 2, fx.runCount(t, "delete-ran.log"),
+		"the compensating teardown re-ran delete_cmd — the revived host is never left running over a deleted row")
+}
+
 func TestSuspendForIdlePauseRefusesWhenTheMarkerCannotPersist(t *testing.T) {
 	// A pause whose durable marker cannot be written is REFUSED, not run and
 	// undone: the marker is the only thing keeping a suspended host

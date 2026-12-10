@@ -300,6 +300,20 @@ func (i *Instance) hookTransportProvisioner() *sandboxProvisioner {
 	return nil
 }
 
+// unlatchHookReap drops the memoized "the host was deleted" answer on every
+// provisioner this session owns — the launch_cmd provisioner and, for
+// provision_cmd, the transport provisioner inside it. A wake that just
+// brought the host back invalidates every such answer an earlier teardown
+// recorded: the next reap must reach the provider again, not replay it.
+func (i *Instance) unlatchHookReap() {
+	if hp := i.hookProvisioner(); hp != nil {
+		hp.unlatchReap()
+	}
+	if sp := i.hookTransportProvisioner(); sp != nil {
+		sp.unlatchReap()
+	}
+}
+
 // hookRunFacts assembles the environment and slug a hook script runs under —
 // the same facts delete_cmd's reap composes, so pause_cmd/resume_cmd get the
 // contract's "same arguments as delete_cmd".
@@ -510,9 +524,32 @@ func (i *Instance) SuspendForIdlePause(hooks *config.RemoteHooks, window time.Du
 				log.WarningLog.Printf("session %q: pause_cmd failed (%v) AND resume_cmd could not confirm the host: %v%s — the sandbox may be left suspended", i.Title, err, rerr, hookOutputSuffix(rout.Combined()))
 			}
 		}
-		if rerr := i.rebindHookTransport(); rerr != nil {
-			log.WarningLog.Printf("session %q: pause_cmd failed (%v) AND the transport could not be rebuilt: %v — the pause marker stays durable so the next operation still wakes the host", i.Title, err, rerr)
-		} else {
+		rebindErr := i.rebindHookTransport()
+		if rebindErr != nil {
+			log.WarningLog.Printf("session %q: pause_cmd failed (%v) AND the transport could not be rebuilt: %v — the pause marker stays durable so the next operation still wakes the host", i.Title, err, rebindErr)
+		}
+		// A kill that landed anywhere in this recovery owns the row now — and
+		// its teardown may have fired while the host was still suspended,
+		// BEFORE this arm's wake could bring it back. The same compensation
+		// resumeRemote applies to a mid-resume kill runs here too, and it runs
+		// whether or not the rebind landed (delete_cmd is the host's own
+		// contract — it needs no transport): drop the reap latch first so the
+		// delete really reaches the provider instead of replaying a pre-wake
+		// answer, then tear the recovered host down.
+		i.unlatchHookReap()
+		i.mu.Lock()
+		if i.userKilled {
+			td := i.runtimeTeardown
+			i.mu.Unlock()
+			if td != nil {
+				if terr := td(); terr != nil {
+					log.WarningLog.Printf("session %q: teardown of a host recovered under a kill failed: %v", i.Title, terr)
+				}
+			}
+			return false, fmt.Errorf("session %q was killed while a failed pause_cmd's recovery ran — the recovered host was torn back down", i.Title)
+		}
+		i.mu.Unlock()
+		if rebindErr == nil {
 			i.mu.Lock()
 			i.paused = nil
 			i.touchLocked()
@@ -602,9 +639,7 @@ func (i *Instance) resumeRemote(persist func(*Instance) error) error {
 	// the kill-during-resume compensation below, or an ordinary later kill —
 	// actually reaches the provider instead of replaying the pre-revive
 	// answer.
-	if hp := i.hookProvisioner(); hp != nil {
-		hp.unlatchReap()
-	}
+	i.unlatchHookReap()
 	i.mu.Lock()
 	if i.userKilled {
 		// A kill landed while resume_cmd ran and already owns this row's

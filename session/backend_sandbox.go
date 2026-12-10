@@ -786,6 +786,22 @@ func (p *sandboxProvisioner) reap() error {
 	return reapErr
 }
 
+// unlatchReap drops the memoized delete answer: the latch records "the
+// sandbox was torn down as of that call", and a wake that just brought the
+// host back (resume_cmd for pause, or a failed pause's own recovery)
+// invalidates it — a teardown that runs now must reach the provider again,
+// not read the pre-revive answer. The pause/resume compensation paths call
+// this the moment the host is proven or attempted up, which is exactly when
+// the kill-during-wake path can face a resurrected runtime an earlier reap
+// already reported gone (#5571 W11). reapMu serializes the drop against a
+// reap in flight.
+func (p *sandboxProvisioner) unlatchReap() {
+	p.reapMu.Lock()
+	p.reaped = false
+	p.reapErr = nil
+	p.reapMu.Unlock()
+}
+
 // The reap's proof-of-execution marker.
 //
 // A fixed string echoed verbatim does NOT work, and the first version of this
