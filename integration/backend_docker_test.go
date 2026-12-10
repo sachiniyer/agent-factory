@@ -255,6 +255,44 @@ func buildStaticBinary(t *testing.T) string {
 	return integrationStaticBinPath
 }
 
+// versionedStaticBins caches one stamped build per version token.
+var (
+	versionedStaticBinsMu sync.Mutex
+	versionedStaticBins   = map[string]string{}
+)
+
+// buildStaticBinaryVersion builds the same fully static `af` but with
+// main.version stamped to version — the "older build" a version-skew upgrade
+// is exercised against (#5571 W1.4).
+func buildStaticBinaryVersion(t *testing.T, version string) string {
+	t.Helper()
+	versionedStaticBinsMu.Lock()
+	defer versionedStaticBinsMu.Unlock()
+	if bin, ok := versionedStaticBins[version]; ok {
+		return bin
+	}
+	dir, err := os.MkdirTemp("", "af-integration-static-bin")
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("runtime.Caller failed")
+	}
+	repoRoot := filepath.Dir(filepath.Dir(file))
+	bin := filepath.Join(dir, "af")
+	ctx, cancel := buildDeadlineContext(t)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "go", "build", "-ldflags", "-X main.version="+version, "-o", bin, repoRoot)
+	cmd.Dir = repoRoot
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("stamped static go build failed: %v\n%s", err, out)
+	}
+	versionedStaticBins[version] = bin
+	return bin
+}
+
 // buildDockerRoundTripImage builds a slim image carrying git + tmux + bash — the
 // minimum a BYO image needs for the in-container agent-server (git worktree + tmux
 // PTY). Returns the image tag. Cached across runs by docker's layer cache.

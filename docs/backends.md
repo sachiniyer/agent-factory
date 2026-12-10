@@ -2001,13 +2001,24 @@ What the sandbox host needs, and what af does to it:
   `Snapshot` returns the caller's project (the sandbox-safe projection
   withholds the tmux name and the repository paths), and every other admitted
   route is bounded by its handler to the caller's own project.
-- **Daemon restart.** The agent-server is started with `nohup`, so it
-  outlives a daemon restart on the host, and on start the daemon tries to
-  reattach to it in the background (`ReattachSandbox`): it re-dials the tunnel
-  and rebinds the same agent-server, with no re-provision. What happens next
-  depends on the row:
-  - **Reattach succeeds.** The row is live again with the same agent-server.
-    Nothing is pushed, replaced or restarted.
+- **Daemon restart.** The agent-server is launched detached — under a
+  `systemd-run --user` scope where the host runs a systemd user manager (the
+  only arrangement that survives a `KillUserProcesses=yes` session-scope
+  teardown), and under `setsid`+`nohup` elsewhere — so it outlives both the
+  provisioning ssh session and a daemon restart on the host. On start the
+  daemon tries to reattach to it in the background (`ReattachSandbox`): it
+  re-dials the tunnel and rebinds the same agent-server, with no re-provision.
+  When the answering server is an older build than the daemon — the row's
+  runtime outlived an `af upgrade` — it is upgraded in place through the same
+  restart path: the daemon's binary is staged, the old process is stopped the
+  way a crash stops it (SIGKILL, so the workspace and tmux server it adopted
+  are untouched), the persisted launch is replayed against the staged build,
+  and the surviving tmux session is re-adopted with the agent's process and
+  conversation intact. A build that cannot be staged binds the old server
+  rather than kill it. What happens next depends on the row:
+  - **Reattach succeeds.** The row is live again with the same agent-server —
+    same version, or the in-place upgrade above left the new build serving it.
+    Nothing is pushed, re-cloned or re-run.
   - **The agent-server crashed but its host is still up** (the host answered
     over a working transport but the agent-server did not, leaving the
     worktree and tmux server the agent runs in alive). When the row recorded

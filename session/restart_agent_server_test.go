@@ -21,10 +21,14 @@ import (
 
 // crashedHost stands in for a sandbox whose agent-server crashed: the loopback
 // server answers alive only once the (fake) host has run the restart script, and
-// the host's probe answers what the test dictates.
+// the host's probe answers what the test dictates. A host with `live` set is the
+// same stand-in with its agent-server answering from the start — the skewed
+// server an in-place upgrade replaces.
 type crashedHost struct {
 	mu        sync.Mutex
 	restarted bool
+	// live makes the agent-server answer before any restart ran.
+	live      bool
 	scripts   []string
 	lifecycle []string
 	probe     string
@@ -46,6 +50,20 @@ type crashedHost struct {
 	// (#7799: the orphan sweep runs on whichever server answered).
 	discards             []string
 	discardBeforeRestart bool
+	// healthVersion is what /v1/health reports; health404 makes the route
+	// absent, as on a server predating it. bannerVersion is what the restart's
+	// banner reports; binVersion is what `<af> version` on the host reports
+	// (the staged build's answer).
+	healthVersion, bannerVersion, binVersion string
+	health404                                bool
+	// staged records that the binary stream ran (its sha check then answers
+	// binSHA), and killScripts records each signal-bearing script the host
+	// ran, so a test can assert WHICH signal the server got. events is the
+	// order the steps ran in.
+	staged      bool
+	binSHA      string
+	killScripts []string
+	events      []string
 }
 
 func newCrashedHost(t *testing.T, probe string) (*Instance, *sandboxProvisioner, *crashedHost) {
@@ -56,17 +74,27 @@ func newCrashedHost(t *testing.T, probe string) (*Instance, *sandboxProvisioner,
 	token, err := runtimetoken.DeriveAgentServerToken(key, p.tokenRef)
 	require.NoError(t, err)
 
-	h := &crashedHost{probe: probe}
+	h := &crashedHost{probe: probe, bannerVersion: "9.9.9", binVersion: "9.9.9"}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/agent/alive", func(w http.ResponseWriter, r *http.Request) {
 		h.mu.Lock()
-		up := h.restarted
+		up := h.restarted || h.live
 		h.mu.Unlock()
 		if !up {
 			http.Error(w, "not listening", http.StatusBadGateway)
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"data": agentAliveResp{Alive: true}})
+	})
+	mux.HandleFunc("/v1/health", func(w http.ResponseWriter, r *http.Request) {
+		h.mu.Lock()
+		v, gone := h.healthVersion, h.health404
+		h.mu.Unlock()
+		if gone {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": agentHealthResp{OK: true, Version: v}})
 	})
 	for _, route := range []string{"provision", "launch"} {
 		route := route
@@ -114,11 +142,35 @@ func newCrashedHost(t *testing.T, probe string) (*Instance, *sandboxProvisioner,
 		}
 	})
 	p.remotePID = "4242"
-	p.runCommandFn = func(_ time.Duration, script string, _ io.Reader, _ bool) ([]byte, error) {
+	p.runCommandFn = func(_ time.Duration, script string, stdin io.Reader, _ bool) ([]byte, error) {
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		h.scripts = append(h.scripts, script)
 		switch {
+		case strings.Contains(script, "kill -9") || strings.Contains(script, `kill "$pid"`):
+			// SIGTERM- and SIGKILL-bearing scripts both land here so a test can
+			// assert WHICH signal the server got.
+			h.killScripts = append(h.killScripts, script)
+			h.events = append(h.events, "kill")
+			return nil, nil
+		case strings.HasPrefix(script, "uname -s"):
+			return []byte("Linux\nx86_64\n"), nil
+		case strings.Contains(script, "sha256sum"):
+			if h.staged {
+				return []byte(h.binSHA + "\n"), nil
+			}
+			return []byte("0000000000000000000000000000000000000000000000000000000000000000\n"), nil
+		case strings.Contains(script, `cat > "$tmp"`):
+			_, _ = io.Copy(io.Discard, stdin)
+			h.staged = true
+			h.events = append(h.events, "stream")
+			return nil, nil
+		case strings.HasPrefix(script, "ln -sfn"):
+			h.events = append(h.events, "link")
+			return nil, nil
+		case strings.HasSuffix(strings.TrimSpace(script), " version"):
+			h.events = append(h.events, "verify")
+			return []byte("agent-factory version " + h.binVersion + "\n"), nil
 		case strings.Contains(script, "agent-server.pid") && strings.HasPrefix(script, "if [ -r"):
 			return []byte(h.hostPID + "\n"), nil
 		case strings.Contains(script, "matches_session") && h.hostPID != "" && strings.Contains(script, "pid='"+h.hostPID+"'"):
@@ -129,11 +181,12 @@ func newCrashedHost(t *testing.T, probe string) (*Instance, *sandboxProvisioner,
 			return []byte("AF_PANE_LINK=" + h.ensureLink + "\n"), nil
 		case strings.Contains(script, "echo relaunched"):
 			h.restarted = true
+			h.events = append(h.events, "relaunch")
 			return []byte("4343\n"), nil
 		case strings.HasPrefix(script, "cat ") && h.badBanner:
 			return []byte(`{"addr":"127.0.0.1:9999","token":"someone-else","version":"9.9.9"}` + "\n" + remoteProcAlive + "\n"), nil
 		case strings.HasPrefix(script, "cat "):
-			return []byte(`{"addr":"127.0.0.1:9999","token":"` + token + `","version":"9.9.9"}` + "\n" + remoteProcAlive + "\n"), nil
+			return []byte(`{"addr":"127.0.0.1:9999","token":"` + token + `","version":"` + h.bannerVersion + `"}` + "\n" + remoteProcAlive + "\n"), nil
 		}
 		return nil, nil
 	}

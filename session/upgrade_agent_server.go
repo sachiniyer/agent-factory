@@ -1,0 +1,125 @@
+package session
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/sachiniyer/agent-factory/config"
+)
+
+// Upgrading a skewed agent-server in place (#5571 W1.4).
+//
+// The row's runtime outlives the daemon that provisioned it: `af upgrade`
+// restarts the daemon on a new build and the next reattach meets an
+// agent-server still running the old one. The wire contract between the two
+// is versioned — the provision's own gate refuses to LAUNCH a build that is
+// not the daemon's — so a reattach that finds a skewed-but-answering server
+// replaces it in place: stage the daemon's binary, record the adoption debt,
+// stop the old process the way a crash would (SIGKILL, never SIGTERM — a
+// server that has adopted its workspace answers SIGTERM by destroying the
+// worktree, the tmux server and the agent's own process), then let the
+// ordinary restart path relaunch and re-adopt. The agent's tmux session, its
+// pane and its conversation are the surviving side's — they never belonged to
+// the process being replaced.
+
+// errAgentServerUpgradeSkipped marks an upgrade that stopped before the
+// running server was touched — the row predates restartable launches or
+// records no PID, the daemon's build could not be staged, or the debt could
+// not be recorded. The caller binds the still-running older build rather than
+// fail the reattach over a version it could not change.
+var errAgentServerUpgradeSkipped = errors.New("the in-place agent-server upgrade was not attempted")
+
+// agentServerVersionSkewed answers whether the live agent-server is a build
+// other than the daemon's. A health call that fails ONLY for a missing route
+// is a skew too — the answering server predates /v1/health entirely — and an
+// empty version field can never equal a real daemon version. Any other health
+// failure, or a daemon without a recorded version, names no skew to act on.
+func agentServerVersionSkewed(h agentHealthResp, herr error) bool {
+	want := DaemonVersion()
+	if want == "" {
+		return false
+	}
+	if herr != nil {
+		return errors.Is(herr, errAgentRouteMissing)
+	}
+	return h.Version != want
+}
+
+// stageAgentServerBinaryForUpgrade re-points the session's af link at the
+// daemon's own build — the same stageRemoteBinary contract the provision ran
+// — so the relaunch that follows execs the new version. A provisioner rebuilt
+// from a persisted row lost its binary provenance, which is re-derived the
+// way the backend set it: the daemon's own executable for afBin, and the
+// global config's sandbox.binary for the operator override. The running
+// server keeps its mapped binary — the relink changes only what the next exec
+// reads.
+func (p *sandboxProvisioner) stageAgentServerBinaryForUpgrade() error {
+	if p.afBin == "" {
+		afBin, err := sshSelfBinary()
+		if err != nil {
+			return fmt.Errorf("cannot locate the af binary to stream onto the host: %w", err)
+		}
+		p.afBin = afBin
+	}
+	if p.sandboxBinary == "" {
+		if cfg, err := config.LoadConfig(); err == nil {
+			p.sandboxBinary = strings.TrimSpace(cfg.SandboxBinary)
+		}
+	}
+	w := &sandboxWorkspace{shell: p, SessionDir: p.sessionDir}
+	return p.stageRemoteBinary(w)
+}
+
+// forceKillAgentServer stops the live agent-server the upgrade replaces — the
+// crash-side counterpart of stopUnadoptedServer: identical identity proof,
+// SIGKILL only, because this server HAS adopted its workspace and a SIGTERM
+// would take the worktree, the tmux server and the agent with it. The host's
+// own launch record is killed under the same check too: an agent-server the
+// row's pid field missed still owns the workspace either way.
+func (p *sandboxProvisioner) forceKillAgentServer() error {
+	afPath := p.sessionDir + "/" + sshAfBinaryName
+	if p.remotePID != "" {
+		out, err := p.Run(sshShortStepTimeout, remotePIDIdentityForceKillScript(p.remotePID, afPath, p.tokenRef), nil, true)
+		if err != nil {
+			return fmt.Errorf("the running agent-server could not be stopped for the upgrade: %s: %w", strings.TrimSpace(string(out)), err)
+		}
+	}
+	out, err := p.Run(sshShortStepTimeout, remoteRecordedPIDForceKillScript(p.agentServerPIDPath(), p.remotePID, afPath, p.tokenRef), nil, true)
+	if err != nil {
+		return fmt.Errorf("the host's recorded agent-server could not be stopped for the upgrade: %s: %w", strings.TrimSpace(string(out)), err)
+	}
+	return nil
+}
+
+// upgradeAgentServer replaces the live-but-skewed agent-server with the
+// daemon's own build, in place. The ordering is load-bearing: the binary is
+// staged and the adoption debt is recorded BEFORE the live server is stopped,
+// so a failure that early degrades (the row binds the build it already runs)
+// rather than stranding a dead one. Everything after the stop is the ordinary
+// crash restart: prove the old process gone, replay the persisted launch —
+// which now execs the staged build — and verify the new banner's token.
+//
+// A relaunch that cannot prove its own success leaves the row errored and the
+// fresh server recorded: the next probe's crash path owns the recovery.
+func (p *sandboxProvisioner) upgradeAgentServer(expectedToken string, persist func() error) error {
+	if p.launchScript == "" {
+		return fmt.Errorf("%w: this row predates restartable launches", errAgentServerUpgradeSkipped)
+	}
+	if !positivePID(p.remotePID) {
+		return fmt.Errorf("%w: this row records no agent-server PID to replace", errAgentServerUpgradeSkipped)
+	}
+	if err := p.stageAgentServerBinaryForUpgrade(); err != nil {
+		return fmt.Errorf("%w: %v", errAgentServerUpgradeSkipped, err)
+	}
+	wasPending := p.adoptPending
+	p.adoptPending = true
+	if err := persist(); err != nil {
+		p.adoptPending = wasPending
+		return fmt.Errorf("%w: the upgrade could not be recorded before the live server was stopped: %v", errAgentServerUpgradeSkipped, err)
+	}
+	if err := p.forceKillAgentServer(); err != nil {
+		return err
+	}
+	return p.restartAgentServer(expectedToken, persist)
+}
