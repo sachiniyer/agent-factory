@@ -861,12 +861,12 @@ func (w *sandboxWorkspace) readBanner(pollTimeout, pollInterval, stepTimeout tim
 		if liveness == remoteProcDead {
 			logOut, _ := w.shell.Run(stepTimeout, "cat "+shellQuote(w.LogPath()), nil, true)
 			return bannerJSON{}, fmt.Errorf("af agent-server (pid %s) exited before reporting a startup banner; remote log:\n%s",
-				w.RemotePID, strings.TrimSpace(string(logOut)))
+				w.RemotePID, strings.TrimSpace(w.diagOut(logOut)))
 		}
 		if time.Now().After(deadline) {
 			logOut, _ := w.shell.Run(stepTimeout, "cat "+shellQuote(w.LogPath()), nil, true)
 			return bannerJSON{}, fmt.Errorf("af agent-server did not report a startup banner within %s; remote log:\n%s",
-				pollTimeout, strings.TrimSpace(string(logOut)))
+				pollTimeout, strings.TrimSpace(w.diagOut(logOut)))
 		}
 		time.Sleep(pollInterval)
 	}

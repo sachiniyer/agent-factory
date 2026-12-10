@@ -603,3 +603,38 @@ func TestSandboxRunScrubsInjectedValuesFromFailedCommand(t *testing.T) {
 		t.Fatalf("successful output is protocol and must stay byte-exact: %s", ok)
 	}
 }
+
+// Codex on the #8236 scrub: readBanner's failure arms cat the agent-server's
+// startup log into the returned error — a SUCCESSFUL read (err == nil) that
+// bypasses the Run scrubber even though the log describes a failed startup.
+// diagOut on the embed covers both the dead-process and the timeout arm.
+func TestReadBannerScrubsInjectedValuesFromTheStartupLog(t *testing.T) {
+	const planted = "banner-helper-SECRET-33"
+	w := &sandboxWorkspace{
+		SessionDir: "/d/af-session",
+		RemotePID:  "4242",
+		spec:       ProvisionSpec{InjectedEnv: []remoteenv.Var{{Entry: remoteenv.Entry{Name: "GIT_SSH", Source: remoteenv.SourceFile}, Value: planted}}},
+		shell:      deadProcShell{log: "af: agent-server: fatal: cannot exec '" + planted + "': No such file or directory\n"},
+	}
+	_, err := w.readBanner(50*time.Millisecond, time.Millisecond, 50*time.Millisecond)
+	if err == nil {
+		t.Fatal("a dead process must return the startup-log error")
+	}
+	if strings.Contains(err.Error(), planted) {
+		t.Fatalf("a startup log read that succeeds still carries the injected value into the error: %v", err)
+	}
+	if !strings.Contains(err.Error(), remoteenv.ScrubMarker) {
+		t.Fatalf("the injected value was dropped rather than marked: %v", err)
+	}
+}
+
+// deadProcShell answers every banner poll with the dead marker and every log
+// cat with the seeded startup text.
+type deadProcShell struct{ log string }
+
+func (s deadProcShell) Run(_ time.Duration, script string, _ io.Reader, _ bool) ([]byte, error) {
+	if strings.Contains(script, "kill -0") {
+		return []byte(remoteProcDead + "\n"), nil
+	}
+	return []byte(s.log), nil
+}
