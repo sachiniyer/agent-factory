@@ -363,6 +363,16 @@ func TestAdoptWorkspaceSeedDeclinesSubmoduleState(t *testing.T) {
 			"skip-worktree entries in the index",
 		},
 		{
+			// assume-unchanged is the same lie: --porcelain reports a
+			// modified file clean, and the bit survives adoption, hiding
+			// that file from archive's status gate forever.
+			"assume-unchanged bits in the index",
+			func(t *testing.T, seed string) {
+				gitIn(t, seed, "update-index", "--assume-unchanged", "main.go")
+			},
+			"assume-unchanged entries in the index",
+		},
+		{
 			// A clone writes exactly one symref — origin/HEAD into
 			// refs/remotes/origin/ — and every passing seed fixture carries
 			// it. Anything else symbolic (a tracking ref aimed at

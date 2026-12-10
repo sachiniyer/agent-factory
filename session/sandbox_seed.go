@@ -80,9 +80,11 @@ const workspaceSeedGitcDef = `gitc() { GIT_NO_REPLACE_OBJECTS=1 git -c core.hook
 // seed is only an optimisation. Three kinds today: SUBMODULE state (an
 // initialized .git/modules tree, a .gitmodules file, a gitlink in the index
 // or in HEAD's tree — a second repository with its own config, hooks,
-// replace refs and gitdir indirection); SPARSE state (skip-worktree bits in
-// the index outlive the scrub's removal of sparse config, so the adopted
-// checkout would silently miss tracked files a cold clone has); and SYMREF
+// replace refs and gitdir indirection); SPARSE state (index bits that lie
+// about content: skip-worktree outlives the scrub's removal of sparse
+// config so the adopted checkout misses files a cold clone has, and
+// assume-unchanged makes status report a modified file clean forever);
+// and SYMREF
 // state (a symbolic ref af did not write — a planted remote-tracking or
 // branch symref resolves the fetch destinations and ancestry reads through
 // attacker-chosen indirection; only a clone's own origin/HEAD into
@@ -97,6 +99,10 @@ elif gitc ls-files -s | grep -q '^160000 '; then decline_kind=SUBMODULE; decline
 elif gitc cat-file -e "HEAD:.gitmodules" 2>/dev/null; then decline_kind=SUBMODULE; decline_why=".gitmodules in HEAD's tree";
 elif gitc ls-tree -r HEAD 2>/dev/null | grep -q '^160000 '; then decline_kind=SUBMODULE; decline_why="a gitlink in HEAD's tree";
 elif gitc ls-files -t | grep -q '^S '; then decline_kind=SPARSE; decline_why="skip-worktree entries in the index (a sparse checkout)";
+# assume-unchanged is the same lie: status reports a modified file clean,
+# and the bit survives adoption, hiding that file from archive's gate
+# forever. -v lowercases the tag for it (H cached -> h).
+elif gitc ls-files -v | grep -q '^[a-z] '; then decline_kind=SPARSE; decline_why="assume-unchanged entries in the index — status would report a modified seed clean";
 fi
 # Symbolic refs are the same class: a snapshot-planted symref — a remote-
 # tracking ref aimed at refs/heads/*, a branch name, a tag — resolves the
