@@ -70,12 +70,19 @@ func VerifyArchiveOccupant(worktreePath, recordedNonce string, archivedAt time.T
 	}
 	if recordedNonce != "" {
 		got, err := boundedReadFile(filepath.Join(leaf, archiveNonceFile))
-		if errors.Is(err, context.DeadlineExceeded) {
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
 			// Unknown, not "no nonce": the read did not answer. Refuses all the same.
 			return fmt.Errorf("could not read the archive nonce of %s: %w", worktreePath, err)
-		}
-		if err != nil {
+		case errors.Is(err, os.ErrNotExist):
+			// A conclusive absence is the only "no nonce" verdict: the leaf is
+			// provably not the stamped original.
 			return worktreeIdentityMismatchf("worktree %s carries no archive nonce (%v) — it is not the archived original", worktreePath, err)
+		case err != nil:
+			// EIO/ESTALE/EACCES and friends are UNKNOWN, not mismatch — they
+			// can heal, and the kill-side caller must keep retrying rather
+			// than retiring the row needs-operator (#8265).
+			return fmt.Errorf("could not read the archive nonce of %s: %w", worktreePath, err)
 		}
 		if strings.TrimSpace(string(got)) != recordedNonce {
 			return worktreeIdentityMismatchf("worktree %s carries a different archive nonce — it is not the archived original", worktreePath)

@@ -541,8 +541,13 @@ func (teardownArchive) finalize(i *Instance, _ []closedTab, gw *git.GitWorktree)
 	if gw != nil {
 		if nonce, err := git.StampArchiveNonce(gw.GetWorktreePath()); err != nil {
 			log.WarningLog.Printf("archive %q: %v (prune will judge it by the legacy predate rule)", i.Title, err)
+			gw.SetArchiveNonce("")
 		} else {
 			i.prune.nonce = nonce
+			// Keep the worktree's cached nonce in step: a restored-and-
+			// re-archived row would otherwise verify its genuine new leaf
+			// against the nonce the PREVIOUS archive recorded (#8265).
+			gw.SetArchiveNonce(nonce)
 		}
 	}
 	// Reduce to the tabs an un-archive can actually bring back: the agent tab

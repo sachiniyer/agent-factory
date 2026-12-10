@@ -1,8 +1,10 @@
 package git
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/sachiniyer/agent-factory/internal/testguard"
 	"github.com/stretchr/testify/assert"
@@ -110,4 +112,31 @@ func TestCleanupRegisteredOnly_WrongNonceRefusesAsIdentity(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, IsWorktreeIdentityMismatch(err))
 	assert.DirExists(t, wt)
+}
+
+// A nonce READ that fails without answering ENOENT — EIO, ESTALE, a directory
+// in the file's place — is unknown, not mismatch: the filesystem may heal, so
+// the failure must stay retryable rather than retiring needs-operator (#8265
+// Codex P2).
+func TestVerifyArchiveOccupant_UnreadableNonceIsRetryableNotIdentity(t *testing.T) {
+	sandboxHome(t)
+	repoRoot := createGitRepo(t)
+	runGit(t, repoRoot, "commit", "--allow-empty", "-m", "initial")
+
+	base := testguard.CanonicalTempDir(t)
+	wt := filepath.Join(base, "wt")
+	runGit(t, repoRoot, "worktree", "add", "-b", "siyer/orig", wt)
+	nonce, err := StampArchiveNonce(wt)
+	require.NoError(t, err)
+
+	leaf, err := registrationLeaf(wt)
+	require.NoError(t, err)
+	noncePath := filepath.Join(leaf, archiveNonceFile)
+	require.NoError(t, os.Remove(noncePath))
+	require.NoError(t, os.Mkdir(noncePath, 0o755))
+
+	err = VerifyArchiveOccupant(wt, nonce, time.Now())
+	require.Error(t, err)
+	assert.False(t, IsWorktreeIdentityMismatch(err),
+		"an unreadable nonce is a retryable failure, not identity proof")
 }
