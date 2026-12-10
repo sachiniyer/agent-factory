@@ -409,7 +409,7 @@ func TestRepoHeader_AnsweredGitFailure_ClassifiesAsNotInspectable(t *testing.T) 
 		"an answered refusal is not a not-a-repo verdict; the header must say the repo was not inspectable")
 
 	rep := &Report{}
-	checkWorktreeMode(&scanContext{opts: Options{ConfigDir: t.TempDir()}}, rep, "", repoErr, "")
+	checkWorktreeMode(&scanContext{opts: Options{ConfigDir: t.TempDir()}}, rep, nil, repoErr, "")
 	row := findCheck(t, rep, "worktrees")
 	require.Equal(t, StatusWarn, row.Status, "the worktree row stays advisory — the actionable finding is checkAgentBinaries'")
 	require.Contains(t, row.Detail, "repo not inspectable",
@@ -439,7 +439,7 @@ func TestRepoHeader_GenuineNonRepo_StillClassifiesAsNotInsideARepo(t *testing.T)
 		"a genuine non-repo must still be reported as not inside a git repository")
 
 	rep := &Report{}
-	checkWorktreeMode(&scanContext{opts: Options{ConfigDir: t.TempDir()}}, rep, "", repoErr, "")
+	checkWorktreeMode(&scanContext{opts: Options{ConfigDir: t.TempDir()}}, rep, nil, repoErr, "")
 	row := findCheck(t, rep, "worktrees")
 	require.Contains(t, row.Remediation, "inside a git repository",
 		"a genuine non-repo must still advise running from inside a git repository")
