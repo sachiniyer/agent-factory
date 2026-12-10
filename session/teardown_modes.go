@@ -120,10 +120,13 @@ func (i *Instance) prepareKillTeardown(trustLiveGeneration bool) (teardownKill, 
 					if errors.Is(statErr, os.ErrNotExist) {
 						return nil
 					}
-					return fmt.Errorf(
-						"%w: the archived worktree's state at %s could not be established (%v) — kill the session again once the path answers",
-						ErrWorkspaceStateUnknown, gw.GetWorktreePath(), statErr,
-					)
+					return &workspaceStateUnknownRefusal{
+						msg: fmt.Sprintf(
+							"the archived worktree's state at %s could not be established (%v) — kill the session again once the path answers",
+							gw.GetWorktreePath(), statErr,
+						),
+						cause: statErr,
+					}
 				}
 				// A genuine archive is a real directory, never a symlink —
 				// and cleanup's own first probe FOLLOWS links, so a symlink
@@ -132,19 +135,24 @@ func (i *Instance) prepareKillTeardown(trustLiveGeneration bool) (teardownKill, 
 				// and mark it as the not-provably-this-session's class: no
 				// retry turns a planted symlink into the archive (#8265).
 				if info.Mode()&os.ModeSymlink != 0 {
-					return fmt.Errorf(
-						"%w: %w",
-						ErrWorkspaceStateUnknown,
-						git.WorktreeIdentityMismatchOccupantf("a symlink",
+					return &workspaceStateUnknownRefusal{
+						msg: fmt.Sprintf(
+							"the occupant at %s is a symlink, not the archived directory — refusing to enter cleanup through it",
+							gw.GetWorktreePath(),
+						),
+						cause: git.WorktreeIdentityMismatchOccupantf("a symlink",
 							"the occupant at %s is a symlink, not the archived directory — refusing to enter cleanup through it",
 							gw.GetWorktreePath()),
-					)
+					}
 				}
 				if err := git.CheckRepoPresentForRelocation(gw.GetRepoPath()); err != nil {
-					return fmt.Errorf(
-						"%w: origin repo state for this archived worktree changed or could not be established after kill admission — kill the session again to re-establish cleanup authorization: %v",
-						ErrWorkspaceStateUnknown, err,
-					)
+					return &workspaceStateUnknownRefusal{
+						msg: fmt.Sprintf(
+							"origin repo state for this archived worktree changed or could not be established after kill admission — kill the session again to re-establish cleanup authorization: %v",
+							err,
+						),
+						cause: err,
+					}
 				}
 				return nil
 			}}, noop, nil

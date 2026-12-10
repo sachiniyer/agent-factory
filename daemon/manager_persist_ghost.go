@@ -310,8 +310,10 @@ var ghostCleanupWorktree = func(
 		} else if info.Mode()&os.ModeSymlink != 0 {
 			// Same rule as the live teardown (#3278 review): a genuine archive
 			// is a real directory, and cleanup's own first probe follows
-			// links, so a symlink occupant must refuse here.
-			return git.CleanupStateUnknown, fmt.Errorf(
+			// links, so a symlink occupant must refuse here — and no retry
+			// turns a planted symlink into the archive, so classify it as the
+			// identity class (#8265).
+			return git.CleanupStateUnknown, git.WorktreeIdentityMismatchOccupantf("a symlink",
 				"the occupant at %s is a symlink, not the archived directory — refusing to enter ghost cleanup through it",
 				data.Worktree.WorktreePath,
 			), nil
@@ -673,7 +675,7 @@ func ghostCleanup(
 	}
 	state, cleanupErr, lateResult := ghostCleanupWorktree(data, title, checkpoint)
 	if state != git.CleanupSettled {
-		return fmt.Errorf("ghost session %q: %w: keeping its record so the cleanup can be retried: %v",
+		return fmt.Errorf("ghost session %q: %w: keeping its record so the cleanup can be retried: %w",
 			title, session.ErrWorkspaceStateUnknown, cleanupErr), lateResult
 	}
 	return nil, nil

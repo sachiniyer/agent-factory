@@ -199,3 +199,79 @@ func TestVerifyRegisteredWorktreeOccupant_MissingPointerIsIdentity(t *testing.T)
 	assert.True(t, IsWorktreeIdentityMismatch(err),
 		"a provably-present occupant with no .git pointer is conclusively not a worktree")
 }
+
+// A nonce-admitted archive whose agent detached HEAD and committed inside its
+// own worktree holds a commit reachable only through the registration leaf's
+// reflog — which `git worktree remove` destroys with the leaf. The nonce
+// proves the directory is this session's but cannot rescue that commit, so
+// cleanup must refuse as needs-operator, naming the sha the operator has to
+// rescue (#8265 review).
+func TestCleanupRegisteredOnly_DetachedUnreachableCommitRefused(t *testing.T) {
+	sandboxHome(t)
+	repoRoot := createGitRepo(t)
+	runGit(t, repoRoot, "commit", "--allow-empty", "-m", "initial")
+
+	base := testguard.CanonicalTempDir(t)
+	wt := filepath.Join(base, "wt")
+	runGit(t, repoRoot, "worktree", "add", "-b", "siyer/orig", wt)
+	nonce, err := StampArchiveNonce(wt)
+	require.NoError(t, err)
+
+	// The agent detached HEAD inside its own worktree and committed there:
+	// no ref contains the new commit — the leaf's HEAD reflog is the only
+	// path to it.
+	gitIn(t, wt, "checkout", "--detach", "HEAD")
+	require.NoError(t, os.WriteFile(filepath.Join(wt, "rescue.txt"), []byte("keep me"), 0o644))
+	gitIn(t, wt, "add", "rescue.txt")
+	gitIn(t, wt, "commit", "-qm", "detached work")
+	sha := gitIn(t, wt, "rev-parse", "HEAD")
+
+	gw := &GitWorktree{
+		repoPath:          repoRoot,
+		worktreePath:      wt,
+		branchName:        "siyer/orig",
+		branchCreatedByUs: true,
+	}
+	gw.SetArchiveNonce(nonce)
+
+	state, err := gw.CleanupRegisteredOnly()
+
+	assert.Equal(t, CleanupStateUnknown, state, "the unrescued commit is retained")
+	require.Error(t, err)
+	assert.True(t, IsWorktreeIdentityMismatch(err),
+		"the refusal must be the needs-operator class")
+	assert.Contains(t, err.Error(), sha,
+		"the refusal names the commit the operator has to rescue")
+	assert.DirExists(t, wt, "nothing that strands the commit is deleted")
+}
+
+// A detached HEAD at a commit some ref still contains — mid-rebase back at the
+// branch tip, say — survives the leaf's removal, so the nonce admission stands.
+func TestCleanupRegisteredOnly_DetachedReachableCommitStillAdmitted(t *testing.T) {
+	sandboxHome(t)
+	repoRoot := createGitRepo(t)
+	runGit(t, repoRoot, "commit", "--allow-empty", "-m", "initial")
+
+	base := testguard.CanonicalTempDir(t)
+	wt := filepath.Join(base, "wt")
+	runGit(t, repoRoot, "worktree", "add", "-b", "siyer/orig", wt)
+	nonce, err := StampArchiveNonce(wt)
+	require.NoError(t, err)
+
+	// Detached at the branch tip: refs/heads/siyer/orig still contains it.
+	gitIn(t, wt, "checkout", "--detach", "HEAD")
+
+	gw := &GitWorktree{
+		repoPath:          repoRoot,
+		worktreePath:      wt,
+		branchName:        "siyer/orig",
+		branchCreatedByUs: true,
+	}
+	gw.SetArchiveNonce(nonce)
+
+	state, err := gw.CleanupRegisteredOnly()
+
+	require.NoError(t, err, "a reachable detached commit needs no rescue")
+	assert.Equal(t, CleanupSettled, state)
+	assert.NoDirExists(t, wt)
+}

@@ -306,12 +306,12 @@ func (m *Manager) finishUserKill(repoID string, instance *session.Instance) {
 		return
 	}
 	if !deleted {
-		// The identity refusal is the archive's way of saying this row no longer
-		// belongs to this instance: book it through the same pacing path so a
-		// stubborn identity refusal still retires as needs-operator rather than
-		// retried every poll (#8265).
-		m.noteKillRetryFailure(repoID, key, instance,
-			fmt.Errorf("current record has a different instance identity; not deleting it"))
+		// The identity refusal is the record's way of saying this row no longer
+		// belongs to this instance: the on-disk row's id can never equal the
+		// tombstoned instance's again, so the refusal cannot heal — book it
+		// through the needs-operator class rather than retrying it every poll
+		// (#8265).
+		m.noteKillRetryFailure(repoID, key, instance, differentInstanceIdentityRefusal())
 		return
 	}
 	m.forgetKillRetry(key)
@@ -331,6 +331,19 @@ func (m *Manager) finishUserKill(repoID string, instance *session.Instance) {
 		// removing a replacement that reused the title.
 		m.publishEvent(agentproto.EventSessionKilled, session.InstanceData{ID: instance.ID, Title: instance.Title})
 	}
+}
+
+// differentInstanceIdentityRefusal is booked when the durable row for a
+// tombstoned title names a different instance id than the instance that was
+// killed — the record this teardown can act on is not this instance's, and no
+// retry makes it so: the id on disk cannot change back. It carries
+// ErrCleanupHandleUnusable so the paced retry retires the row as
+// needs-operator instead of relitigating identical inputs forever (#8265).
+func differentInstanceIdentityRefusal() error {
+	return fmt.Errorf(
+		"%w: current record has a different instance identity; not deleting it",
+		session.ErrCleanupHandleUnusable,
+	)
 }
 
 // retainedKillTeardownError renders the committed-error text for a teardown

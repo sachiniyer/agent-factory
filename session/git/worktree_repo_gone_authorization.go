@@ -617,18 +617,6 @@ func VerifyArchivedWorktreePointer(worktreePath string) error {
 func VerifyRegisteredWorktreeOccupant(worktreePath, repoPath string) error {
 	return boundedPointerCheck("occupant\x00"+repoPath, worktreePath, func(path string) error {
 		target, err := verifyWorktreePointerShape(path)
-		if errors.Is(err, os.ErrNotExist) {
-			// A missing .git pointer is a conclusive "not a linked worktree"
-			// only when the occupant directory itself resolved — the same
-			// ENOENT reports a dangling ancestor while it is dead, which is a
-			// failed observation, not absence (#8003 F2, #8265).
-			if _, serr := os.Stat(path); serr == nil {
-				return worktreeIdentityMismatchf(
-					"the occupant at %s carries no .git worktree pointer — it is not a linked worktree: %v",
-					path, err,
-				)
-			}
-		}
 		if err != nil {
 			return err
 		}
@@ -892,6 +880,18 @@ func readBoundedPointerLineFd(f *os.File, label, displayPath string) (string, er
 func verifyWorktreePointerShape(worktreePath string) (string, error) {
 	pointerPath := filepath.Join(worktreePath, ".git")
 	target, err := readGitdirPointerFile("archived worktree pointer", pointerPath, worktreePath)
+	if errors.Is(err, os.ErrNotExist) {
+		// A missing .git pointer is a conclusive "not a linked worktree" only
+		// when the occupant directory itself resolved — the same ENOENT
+		// reports a dangling ancestor while it is dead, which is a failed
+		// observation, not absence (#8003 F2, #8265).
+		if _, serr := os.Stat(worktreePath); serr == nil {
+			return "", worktreeIdentityMismatchf(
+				"the occupant at %s carries no .git worktree pointer — it is not a linked worktree: %v",
+				worktreePath, err,
+			)
+		}
+	}
 	if err != nil {
 		return "", err
 	}
@@ -964,7 +964,7 @@ func verifyArchivedWorktreePointer(worktreePath string) error {
 	// through the restore route, which validates the origin directly and
 	// never consults the pointer.
 	if _, err := os.Lstat(target); err == nil {
-		return fmt.Errorf(
+		return worktreeIdentityMismatchf(
 			"archived worktree pointer %s names gitdir %s, which still exists — the occupant belongs to a live repository, or the origin kept a separate git dir that outlived it; run a restore first: a failed repo-gone restore installs the cleanup authorization kill needs",
 			pointerPath, target,
 		)

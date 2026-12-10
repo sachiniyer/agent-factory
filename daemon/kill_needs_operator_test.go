@@ -3,6 +3,7 @@ package daemon
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -138,6 +139,84 @@ func TestKillNeedsOperator_ExplicitKillRetriesOnce(t *testing.T) {
 	combined := logs.warnings.String() + logs.errors.String()
 	assert.Equal(t, 2, strings.Count(combined, "cannot be completed by retrying"),
 		"each retirement is reported once per retry cycle — the storm never returns")
+}
+
+// The "current record has a different instance identity" refusal can never
+// heal — the durable row's stable id cannot change back to the tombstoned
+// instance's — so its booking must retire as needs-operator on the first
+// attempt, not pace identical retries forever (#8265 review P2-1). A recreate
+// writing a same-title row between the committed tombstone and the record
+// delete is the refusal's real-world trigger.
+func TestFinishUserKill_DifferentInstanceIdentityRetires(t *testing.T) {
+	manager, repoID, _, inst, _ := archivedRecordFreeInstance(t, "id-mismatch")
+	restoreSeam := session.SetBeforeKillTeardownOriginRecheckForTest(func() {
+		data := inst.ToInstanceData().ForStorage()
+		data.ID = "a-different-stable-id"
+		data.UserKilled = true
+		raw, err := json.Marshal([]session.InstanceData{data})
+		require.NoError(t, err)
+		require.NoError(t, config.LoadState().SaveInstances(repoID, raw))
+	})
+	t.Cleanup(restoreSeam)
+
+	inst.SetBackend(&session.LocalBackend{})
+	_, err := manager.KillSession(KillSessionRequest{Title: "id-mismatch", RepoID: repoID})
+	require.NoError(t, err, "the explicit kill tolerates the identity mismatch")
+
+	// The tombstoned instance stays registered; the next poll's finishUserKill
+	// retries the delete against the same refusal and books it.
+	manager.RefreshStatuses()
+
+	require.NotNil(t, inst.KillNeedsOperator(),
+		"the permanent identity refusal must mark the instance needs-operator")
+	assert.Equal(t, session.KillNeedsOperatorHandle, inst.KillNeedsOperator().Kind)
+	rec := persistedInstanceByTitle(t, repoID, "id-mismatch")
+	require.NotNil(t, rec.KillNeedsOperator, "the mark must persist on the row")
+	manager.mu.Lock()
+	retry := manager.killRetries[daemonInstanceKey(repoID, "id-mismatch")]
+	manager.mu.Unlock()
+	require.NotNil(t, retry)
+	assert.True(t, retry.Retired(), "a refusal that cannot heal retires on first booking")
+	assert.Equal(t, 1, retry.Failures())
+}
+
+// A repo-gone kill-admission refusal is permanent — a plain directory at the
+// archived path can never grow the .git pointer retry needs — so once the
+// tombstoned row's poll hits it, the refusal must book as needs-operator, not
+// transient (#8265 review P2-2).
+func TestFinishUserKill_RepoGoneAdmissionRefusalMarksNeedsOperator(t *testing.T) {
+	manager, repoID, repoPath, inst, archivedPath := archivedRecordFreeInstance(t, "repo-gone-admission")
+	restoreSeam := session.SetBeforeKillTeardownOriginRecheckForTest(func() {
+		require.NoError(t, os.RemoveAll(repoPath),
+			"the origin vanishes between admission and the teardown boundary")
+		require.NoError(t, os.Rename(archivedPath, archivedPath+"-aside"))
+		require.NoError(t, os.MkdirAll(archivedPath, 0o755),
+			"a plain directory occupies the archived path — no .git pointer at all")
+	})
+	t.Cleanup(restoreSeam)
+
+	inst.SetBackend(&session.LocalBackend{})
+	_, err := manager.KillSession(KillSessionRequest{Title: "repo-gone-admission", RepoID: repoID})
+	require.Error(t, err, "the vanished origin refuses the teardown boundary")
+	require.True(t, inst.UserKilled(), "the tombstone is the poll's retry handle")
+
+	// The poll's re-admission probes the now-gone origin, claims the archived
+	// path, and the pointer check refuses conclusively — booked transient
+	// before the refusal carried its sentinel through the wrap.
+	manager.RefreshStatuses()
+
+	require.NotNil(t, inst.KillNeedsOperator(),
+		"the permanent admission refusal must mark the instance needs-operator")
+	rec := persistedInstanceByTitle(t, repoID, "repo-gone-admission")
+	require.NotNil(t, rec.KillNeedsOperator, "the mark must persist on the row")
+	assert.Equal(t, session.KillNeedsOperatorIdentity, rec.KillNeedsOperator.Kind)
+	assert.Contains(t, rec.KillNeedsOperator.Refusal, "refusing to authorize repo-gone cleanup")
+	assert.True(t, exists(archivedPath), "the unprovable occupant is untouched")
+	manager.mu.Lock()
+	retry := manager.killRetries[daemonInstanceKey(repoID, "repo-gone-admission")]
+	manager.mu.Unlock()
+	require.NotNil(t, retry)
+	assert.True(t, retry.Retired(), "the permanent refusal retires on first booking")
 }
 
 // A transient failure after a marked refusal clears the mark: the operator may

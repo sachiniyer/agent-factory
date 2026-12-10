@@ -248,7 +248,13 @@ func (r *cleanupRun) requireRegisteredBranchMatch() error {
 		switch err := VerifyArchiveOccupant(r.g.worktreePath, r.g.archiveNonce, time.Time{}); {
 		case err == nil:
 			// The nonce is the stronger proof — admit regardless of the
-			// registration's branch spelling.
+			// registration's branch spelling. One guard first: the nonce
+			// identifies the DIRECTORY, but cannot rescue a commit that lives
+			// only in the registration leaf's reflog, which the remove deletes
+			// with the leaf (#8265 review).
+			if err := r.refuseUnreachableDetachedHead(); err != nil {
+				return err
+			}
 			return nil
 		case errors.Is(err, errWorktreeIdentityMismatch):
 			// Keep the verdict: if the branch also mismatches, the branch
@@ -295,6 +301,61 @@ func (r *cleanupRun) requireRegisteredBranchMatch() error {
 		return refusal
 	}
 	return nil
+}
+
+// refuseUnreachableDetachedHead conserves the one casualty a nonce admission
+// adds (#8265 review): an agent that detached HEAD inside its own worktree and
+// committed there leaves the commit reachable only through the registration
+// leaf's reflog, which `git worktree remove` deletes with the leaf. When HEAD
+// is detached at a commit no ref contains, refuse as needs-operator and name
+// the sha so the operator knows what to rescue. Only the nonce path calls
+// this: a branch-admitted occupant's commits are reachable through the ref
+// the branch check already matched.
+func (r *cleanupRun) refuseUnreachableDetachedHead() error {
+	headRef, err := r.git("-C", r.g.worktreePath, "rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil {
+		r.unknown = true
+		refusal := fmt.Errorf(
+			"cannot establish whether the archived worktree at %s is detached at an unrecoverable commit: %w; leaving it and the record in place",
+			r.g.worktreePath, err,
+		)
+		r.errs = append(r.errs, refusal)
+		return refusal
+	}
+	if strings.TrimSpace(headRef) != "HEAD" {
+		return nil // attached — its commits are reachable through the ref
+	}
+	sha, err := r.git("-C", r.g.worktreePath, "rev-parse", "HEAD")
+	if err != nil {
+		r.unknown = true
+		refusal := fmt.Errorf(
+			"cannot establish the detached commit of the archived worktree at %s: %w; leaving it and the record in place",
+			r.g.worktreePath, err,
+		)
+		r.errs = append(r.errs, refusal)
+		return refusal
+	}
+	commit := strings.TrimSpace(sha)
+	containing, err := r.git("for-each-ref", "--contains", commit)
+	if err != nil {
+		r.unknown = true
+		refusal := fmt.Errorf(
+			"cannot establish whether the detached commit %s of the archived worktree at %s is reachable: %w; leaving it and the record in place",
+			commit, r.g.worktreePath, err,
+		)
+		r.errs = append(r.errs, refusal)
+		return refusal
+	}
+	if strings.TrimSpace(containing) != "" {
+		return nil
+	}
+	r.unknown = true
+	refusal := worktreeIdentityMismatchOccupantf(commit,
+		"refusing to remove %s: its HEAD is detached at %s, which no ref contains — the commit survives only in this worktree's registration metadata and the removal would destroy the only path to it; rescue it (git branch or tag it at that commit), then kill again; leaving it and the record in place",
+		r.g.worktreePath, commit,
+	)
+	r.errs = append(r.errs, refusal)
+	return refusal
 }
 
 // worktreeListedBranchBounded finds the listing entry for worktreePath and its
