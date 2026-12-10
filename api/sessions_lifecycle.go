@@ -212,18 +212,17 @@ plus archived_path, the relocated worktree's location for a local archive.`,
 		// Print the archived session's record the way `af sessions get` does
 		// (#8260): bare in text mode, envelope-wrapped under --json — so
 		// status_name/liveness_name read "archived" without a follow-up get.
-		// The daemon returns the committed row in the response; a daemon that
-		// predates the field leaves it empty, and the fallback is the same
-		// snapshot read-back that resolves the get. For --self the pane is
-		// already torn down by the time this prints: the read is a plain
-		// no-spawn snapshot (the daemon is local or the credential stays
-		// valid), and a dead pty merely drops the write.
+		// The daemon returns the committed row in the response — workspace and
+		// all — so the read-back runs ONLY when the response predates the field
+		// (an older daemon leaves it empty), and the fallback is the same
+		// snapshot that resolves the get. For --self the pane is already torn
+		// down by the time this prints: the read is a plain no-spawn snapshot
+		// (the daemon is local or the credential stays valid), and a dead pty
+		// merely drops the write.
 		record := &instance
-		if record.Title == "" || workspace == nil {
+		if record.Title == "" {
 			if rb := archivedRecordOf(repoID, sessionID, title); rb != nil {
-				if record.Title == "" {
-					record = rb
-				}
+				record = rb
 				if workspace == nil {
 					workspace = rb.ArchivedWorkspace
 				}
