@@ -136,12 +136,12 @@ func TestDockerMountAgentCredentials_OperatorGrantIsAgentSelective(t *testing.T)
 //
 // This drives the real dockerRuntime.Provision path that was broken: with the
 // grant on and BOTH the devin and claude credential files present, a devin
-// session must mount its OWN config and not the Claude token.
+// session must mount its OWN login file and not the Claude token.
 func TestDockerMountAgentCredentials_DevinMountsItsOwnCredential(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	writeCredFile(t, filepath.Join(home, ".config/devin/config.json"))
+	writeCredFile(t, filepath.Join(home, ".local/share/devin/credentials.toml"))
 	writeCredFile(t, filepath.Join(home, ".claude/.credentials.json"))
 
 	cfg := config.DefaultConfig()
@@ -151,9 +151,9 @@ func TestDockerMountAgentCredentials_DevinMountsItsOwnCredential(t *testing.T) {
 	wantMode := forceCredentialMountMode(t)
 	runArgs := provisionDockerCapturingRun(t, tmux.ProgramDevin)
 
-	wantDevin := filepath.Join(home, ".config/devin/config.json") + ":" + dockerContainerHome + "/.config/devin/config.json:" + wantMode
+	wantDevin := filepath.Join(home, ".local/share/devin/credentials.toml") + ":" + dockerContainerHome + "/.local/share/devin/credentials.toml:" + wantMode
 	if !argsHave(runArgs, wantDevin) {
-		t.Fatalf("operator grant on, devin session: the devin config must be mounted %q; args=%v", wantDevin, runArgs)
+		t.Fatalf("operator grant on, devin session: the devin login file must be mounted %q; args=%v", wantDevin, runArgs)
 	}
 	if argsHave(runArgs, ".claude/.credentials.json") {
 		t.Fatalf("devin session must NOT receive the Claude credential; args=%v", runArgs)

@@ -94,7 +94,7 @@ func TestSelected_RefusesAnUnregisteredAccount(t *testing.T) {
 // variables move settings or config while the credentials follow a generic
 // XDG/HOME path — amp and opencode were both measured doing exactly that.
 func TestDir_RefusesAnUnverifiedAgent(t *testing.T) {
-	for _, agent := range []string{"amp", "aider", "opencode", "devin", "unknown"} {
+	for _, agent := range []string{"amp", "aider", "opencode", "unknown"} {
 		_, err := Dir(t.TempDir(), agent, "work")
 		require.ErrorIs(t, err, ErrUnsupportedAgent, "agent %q", agent)
 	}
