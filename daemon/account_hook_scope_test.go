@@ -48,17 +48,26 @@ func TestAccountHoldableIsTheLiveLicenceForTheCallersPlacement(t *testing.T) {
 	f := newScopeFixture(t)
 	f.backends["me"] = "ssh"
 
-	prev := accountCarriedForPlacement
-	t.Cleanup(func() { accountCarriedForPlacement = prev })
+	prev, prevPlacement := accountCarriedForPlacement, accountPlacementSendLicence
+	t.Cleanup(func() { accountCarriedForPlacement, accountPlacementSendLicence = prev, prevPlacement })
 	var gotType, gotRoot, gotPick string
 	accountCarriedForPlacement = func(ty, root, pick string) (bool, error) {
 		gotType, gotRoot, gotPick = ty, root, pick
 		return true, nil
 	}
+	accountPlacementSendLicence = func(*session.Instance) error { return nil }
 	assert.True(t, f.mgr.accountHoldable(f.me))
 	assert.Equal(t, "ssh", gotType, "the caller's own persisted backend type")
 	assert.Equal(t, f.me.Path, gotRoot, "its own project")
 	assert.Equal(t, f.me.Host, gotPick, "and its own recorded host pick")
+
+	// The recorded-destination half: the alias may still resolve while the
+	// caller's workspace sits on the machine the entry was repointed AWAY from
+	// — the send licence's own live compare decides, not the name's existence.
+	accountPlacementSendLicence = func(*session.Instance) error { return assert.AnError }
+	assert.False(t, f.mgr.accountHoldable(f.me),
+		"a repointed host entry leaves the caller's workspace unlicensed — not holdable")
+	accountPlacementSendLicence = func(*session.Instance) error { return nil }
 
 	accountCarriedForPlacement = func(string, string, string) (bool, error) { return false, assert.AnError }
 	assert.False(t, f.mgr.accountHoldable(f.me),
@@ -72,8 +81,8 @@ func TestAccountHoldableIsTheLiveLicenceForTheCallersPlacement(t *testing.T) {
 func TestRefuseAgentCredentialedHookCreateChecksTheCreator(t *testing.T) {
 	f := newScopeFixture(t)
 
-	prev := accountCarriedForPlacement
-	t.Cleanup(func() { accountCarriedForPlacement = prev })
+	prev, prevPlacement := accountCarriedForPlacement, accountPlacementSendLicence
+	t.Cleanup(func() { accountCarriedForPlacement, accountPlacementSendLicence = prev, prevPlacement })
 
 	// The operator's own box carries no licence question at all.
 	f.backends["local-one"] = "local"
@@ -84,13 +93,23 @@ func TestRefuseAgentCredentialedHookCreateChecksTheCreator(t *testing.T) {
 	// both an ssh caller on a listed host and a hook caller in an opted-in
 	// project answer through the same predicate.
 	accountCarriedForPlacement = func(string, string, string) (bool, error) { return true, nil }
+	accountPlacementSendLicence = func(*session.Instance) error { return nil }
 	assert.NoError(t, f.mgr.refuseAgentCredentialedHookCreate(f.me.ID), "ssh caller, holdable")
 	assert.NoError(t, f.mgr.refuseAgentCredentialedHookCreate(f.peer.ID), "remote caller, holdable")
+
+	// ...but an ssh caller whose entry was repointed away from its workspace —
+	// alias still resolves, destination no longer licensed — is refused, the
+	// same answer its own sends would get.
+	accountPlacementSendLicence = func(*session.Instance) error { return assert.AnError }
+	err := f.mgr.refuseAgentCredentialedHookCreate(f.me.ID)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), refuseAgentCredentialedHookCreateText)
+	accountPlacementSendLicence = func(*session.Instance) error { return nil }
 
 	// An off-box caller that could NOT carry the account cannot launder one
 	// through a child it then prompts.
 	accountCarriedForPlacement = func(string, string, string) (bool, error) { return false, nil }
-	err := f.mgr.refuseAgentCredentialedHookCreate(f.me.ID)
+	err = f.mgr.refuseAgentCredentialedHookCreate(f.me.ID)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), refuseAgentCredentialedHookCreateText)
 	assert.True(t, sandboxRefusalMessage(err.Error()),
@@ -109,9 +128,12 @@ func TestRefuseAgentCredentialedHookCreateChecksTheCreator(t *testing.T) {
 func TestCreateSessionAppliesTheHookCreatorGateAfterTheAccountResolves(t *testing.T) {
 	f := newScopeFixture(t)
 
-	prevLicence, prevCarried := hookAgentLicenceForRoot, accountCarriedForPlacement
-	t.Cleanup(func() { hookAgentLicenceForRoot, accountCarriedForPlacement = prevLicence, prevCarried })
+	prevLicence, prevCarried, prevPlacement := hookAgentLicenceForRoot, accountCarriedForPlacement, accountPlacementSendLicence
+	t.Cleanup(func() {
+		hookAgentLicenceForRoot, accountCarriedForPlacement, accountPlacementSendLicence = prevLicence, prevCarried, prevPlacement
+	})
 	hookAgentLicenceForRoot = func(string) bool { return true }
+	accountPlacementSendLicence = func(*session.Instance) error { return nil }
 
 	req := func() CreateSessionRequest {
 		return CreateSessionRequest{Title: "lane", RepoPath: f.me.Path, Program: "claude",

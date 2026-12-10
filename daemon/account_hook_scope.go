@@ -23,6 +23,13 @@ import (
 // writing config files.
 var accountCarriedForPlacement = session.AccountCarriedForType
 
+// accountPlacementSendLicence is (*Instance).AccountPlacementSendLicence behind
+// the same seam: the recorded-destination half of the caller check — a test
+// answers it without standing a real ssh transport up.
+var accountPlacementSendLicence = func(i *session.Instance) error {
+	return i.AccountPlacementSendLicence()
+}
+
 // hookAgentLicenceForRoot reports whether a hook session created in the project
 // owning root would land credentialed — the project opted its provision_cmd
 // hook sandboxes in (hook_credentials.agent) AND runs the provision_cmd
@@ -45,7 +52,10 @@ var hookAgentLicenceForRoot = func(root string) bool {
 //     holds the very thing a hook child would be sent;
 //   - an ssh session holds it when its recorded host pick still resolves to a
 //     listed host — the same live licence every send re-checks (#7342), so a
-//     delisted host withdraws the answer rather than grandfathering it;
+//     delisted host withdraws the answer rather than grandfathering it — AND
+//     the live entry still names the machine its transport is recorded
+//     dialling: an entry repointed since the caller provisioned still resolves
+//     while the workspace sits on the old, now-unlicensed machine;
 //   - a hook session holds it when its own project's licence still stands —
 //     a credentialed hook lane may dispatch further credentialed lanes;
 //   - a sandbox.ssh session and anything else: never carried, never holdable.
@@ -56,8 +66,19 @@ func (m *Manager) accountHoldable(inst *session.Instance) bool {
 	if inst == nil {
 		return false
 	}
-	carried, err := accountCarriedForPlacement(instanceBackendType(inst), inst.Path, inst.Host)
-	return err == nil && carried
+	backendType := instanceBackendType(inst)
+	carried, err := accountCarriedForPlacement(backendType, inst.Path, inst.Host)
+	if err != nil || !carried {
+		return false
+	}
+	if backendType == "ssh" {
+		// The alias's existence is not the whole answer for an ssh caller:
+		// accountSendLicence's destination compare must hold for the caller's
+		// own transport, or the account it laundered would be bound for a
+		// machine af no longer licenses at all.
+		return accountPlacementSendLicence(inst) == nil
+	}
+	return true
 }
 
 const refuseAgentCredentialedHookCreateText = "this project lends its provision_cmd hook sandboxes the session's credential account (hook_credentials.agent), and a session that could not itself carry an account — one without an account-scoped placement, or on a machine af won't license for it — cannot create one; dispatch the lane from the operator's own session or an eligible one"

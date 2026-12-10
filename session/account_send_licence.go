@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 )
 
 // The licence to SEND an account, checked at the send (#7342).
@@ -149,6 +150,52 @@ func accountSendLicence(spec ProvisionSpec) error {
 			refusal, name, now, dialled, untouched, name, dialled)
 	}
 	return nil
+}
+
+// AccountPlacementSendLicence answers the create gate's caller-side question —
+// could THIS session's own placement carry an account right now? — by asking
+// accountSendLicence the same question it asks of every send: does the listed
+// name the session carries still resolve, and does it still name the machine
+// the session's transport is recorded dialling? (#5571 hook lane; Codex)
+//
+// The name-resolves half alone is not proof: an ssh session on a machine its
+// [hosts.<name>] entry was repointed away from still resolves the name while
+// its workspace sits on the old machine — the exact re-addressed case #7342's
+// send-time compare exists to refuse. Asking it of the caller here keeps a
+// delisted-in-effect session from laundering an account through a hook child
+// it could not receive itself.
+//
+// The recorded target comes from the provisioner's spec — set at provision,
+// adoption, and the post-restart rebuild — falling back to the ssh cleanup
+// handle's persisted config for a restored row whose spec never carried it.
+func (i *Instance) AccountPlacementSendLicence() error {
+	i.mu.RLock()
+	name, title := i.Host, i.Title
+	i.mu.RUnlock()
+	if strings.TrimSpace(name) == "" {
+		return fmt.Errorf("session %q names no listed host, so its placement cannot be shown licensed for an account", title)
+	}
+	target := i.placementSyncTarget()
+	if target.isZero() {
+		return fmt.Errorf("session %q did not record where its transport connects, so its placement cannot be shown licensed for an account", title)
+	}
+	return accountSendLicence(ProvisionSpec{
+		Account:           sessionenv.Account{Name: "the account"},
+		AccountSyncHost:   name,
+		AccountSyncTarget: target,
+	})
+}
+
+// placementSyncTarget is the machine the session's transport is recorded
+// dialling, the same fact accountSendLicence compares against the live entry.
+func (i *Instance) placementSyncTarget() accountSyncTarget {
+	if p := i.sandboxProvisioner(); p != nil && !p.spec.AccountSyncTarget.isZero() {
+		return p.spec.AccountSyncTarget
+	}
+	if be, ok := i.currentBackend().(*sshBackend); ok && be.cleanup != nil {
+		return accountSyncTargetOf(be.cleanup.Config)
+	}
+	return accountSyncTarget{}
 }
 
 // hookAccountSendLicence is the provision_cmd half of accountSendLicence

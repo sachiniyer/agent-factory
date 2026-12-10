@@ -505,3 +505,46 @@ func lastToken(s string) string {
 	}
 	return fields[len(fields)-1]
 }
+
+// handoffInPlaceBackend admits the hook backend's "remote" discriminator, so an
+// account-bearing provision_cmd session is a swap candidate for limit failover
+// and the committed-swap recovery — while launch_cmd and accountless hook
+// sessions stay excluded by the availability layer (Codex P2 on this lane).
+func TestAutomaticAccountSwapAdmitsAnAccountBearingHookSession(t *testing.T) {
+	acct := writeAccount(t, "claude", testSecretA)
+
+	// The predicate itself: the backend kind, nothing about the account.
+	assert.True(t, handoffInPlaceBackend("remote"))
+	assert.False(t, handoffInPlaceBackend("docker"),
+		"docker stays a non-goal — its embedded remote backend is not a parity target")
+
+	hookWith := func(accountDir bool) *Instance {
+		inst := &Instance{Title: "hooked"}
+		p := &sandboxProvisioner{spec: ProvisionSpec{Title: "hooked"}}
+		if accountDir {
+			p.account = &sandboxWorkspace{shell: p, spec: ProvisionSpec{
+				Account:           acct,
+				AccountSyncHook:   true,
+				AccountSyncTarget: accountSyncTarget{Host: "made.example", Port: 22, User: "dev"}}}
+		}
+		inst.SetBackend(&HookBackend{provisioner: newHookProvisioner(hookState{}, "hooked"), sandbox: p})
+		inst.agentSrv = &remoteAgentServer{idPlaneKnown: true, features: []string{accountSwapFeature}}
+		return inst
+	}
+
+	assert.True(t, hookWith(true).SupportsAutomaticAccountSwap(),
+		"an account-bearing provision_cmd session is an automatic-swap candidate")
+
+	// The availability layer still fences the two hook shapes that have no
+	// synced scope: a launch_cmd backend (no workspace) and a provision_cmd
+	// session the opt-in never licensed (workspace, no account).
+	launchOnly := &Instance{Title: "idle"}
+	launchOnly.SetBackend(newHookProvisioner(hookState{}, "idle").provisionedBackend(nil))
+	launchOnly.agentSrv = &remoteAgentServer{idPlaneKnown: true, features: []string{accountSwapFeature}}
+	assert.False(t, launchOnly.SupportsAutomaticAccountSwap(),
+		"a launch_cmd hook session has no workspace — nothing to swap")
+
+	accountless := hookWith(false)
+	assert.False(t, accountless.SupportsAutomaticAccountSwap(),
+		"an accountless provision_cmd session has no synced scope — nothing to swap")
+}
