@@ -570,7 +570,16 @@ func distinguishListingMiss(porcelain, worktreePath, repoPath string, missAuthor
 		}
 		return nil
 	case errors.Is(occupantErr, errWorktreeIdentityMismatch):
-		return worktreeIdentityMismatchOccupantf(leaf,
+		// The probe returns no leaf under this root on this arm — the occupant
+		// vouches for a DIFFERENT linkage (another repository's metadata, or a
+		// registration describing another path) — so name WHO is there from the
+		// occupant itself: its checked-out branch, else the kind the surfaces
+		// report.
+		occupant := "a foreign worktree"
+		if branch, ok := OccupantBranchAt(worktreePath); ok {
+			occupant = branch
+		}
+		return worktreeIdentityMismatchOccupantf(occupant,
 			"git's worktree listing did not match the recorded spelling for %s, but the occupant still vouches "+
 				"for this worktree's linkage: %v — likely a symlinked-ancestor retarget; cannot determine "+
 				"whether git deregistered it, so the directory, the registration and the record are left in "+

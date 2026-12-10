@@ -260,6 +260,7 @@ var controlMethodPolicies = map[string]probationPolicy{
 	"CreateTab":            blockedDuringProbation,
 	"DeleteProject":        blockedDuringProbation,
 	"DeliverPrompt":        blockedDuringProbation,
+	"ForgetSessionRecord":  blockedDuringProbation,
 	"HandoffSession":       blockedDuringProbation,
 	"HandoffSessionV2":     blockedDuringProbation,
 	"KillSession":          blockedDuringProbation,

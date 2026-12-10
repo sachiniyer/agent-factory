@@ -174,7 +174,7 @@ func TestForgetKillVerdictData_TombstonedForeignOccupantIsEligible(t *testing.T)
 	verdict, detail, occupant := ForgetKillVerdictData(data)
 	assert.Equal(t, ForgetKillEligible, verdict)
 	assert.NotEmpty(t, detail)
-	assert.NotEmpty(t, occupant, "an identity verdict names the occupant")
+	assert.Equal(t, "other/branch", occupant, "an identity verdict names the occupant")
 }
 
 // A tombstoned row whose recorded path is empty on disk has a kill that

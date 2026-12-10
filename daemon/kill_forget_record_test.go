@@ -180,7 +180,7 @@ func TestPruneForgetRecord_DryRunMarksAndApplyForgets(t *testing.T) {
 
 	// Apply: the record is dropped, the directory and branch stay.
 	applied, err := manager.PruneSessions(PruneSessionsRequest{
-		RepoID: repoID, OlderThan: "1ms", Apply: true,
+		RepoID: repoID, OlderThan: "1ms", Apply: true, ForgetRecord: true,
 	})
 	require.NoError(t, err)
 	require.Empty(t, applied.Pruned)
