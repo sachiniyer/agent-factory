@@ -286,14 +286,20 @@ func (w *sandboxWorkspace) pushAccountFiles(expected map[string]string, timeout 
 		// the call FAILS rather than overwrite anything that landed first, and
 		// the empty-path check before it shrinks that refusal to the syscall.
 		// On filesystems with no hard links (sshfs, SMB mounts) ln fails; the
-		// fallback is set -C's noclobber create — still atomic, still refusing
-		// anything at the path — never a mv, whose rename could clobber.
-		"install() { ln \"$1\" \"$2\" 2>/dev/null || ( set -C; cat \"$1\" > \"$2\" ) 2>/dev/null; }\n" +
+		// fallback is mv -n — an atomic no-clobber rename on GNU, BSD and
+		// busybox mv — verified by the source being consumed (a skipped -n
+		// leaves it behind and reads as a failure). There is deliberately no
+		// copy-then-delete fallback: a redirect that fails mid-write leaves a
+		// truncated credential, which is worse than a refused install.
+		"install() { ln \"$1\" \"$2\" 2>/dev/null || { mv -n \"$1\" \"$2\" 2>/dev/null && [ ! -e \"$1\" ]; }; }\n" +
 		// putback restores a displaced file while the path is still empty; a
 		// file the agent wrote into the gap always wins over what we moved.
 		// It uses install — on a no-hardlink filesystem a bare ln would fail,
 		// the rm would run next, and the agent's newer write would be lost.
-		"putback() { [ -e \"$dst\" ] || install \"$1\" \"$dst\"; rm -f \"$1\"; }\n" +
+		// And when install itself fails (an mv without -n, a read-only dir),
+		// a bare mv renames the file back rather than deleting it: the
+		// displaced credential is lost only when restoring it was impossible.
+		"putback() { [ -e \"$dst\" ] || install \"$1\" \"$dst\" || { [ ! -e \"$dst\" ] && mv \"$1\" \"$dst\"; }; rm -f \"$1\"; }\n" +
 		"set --")
 	for _, rel := range rels {
 		if _, ok := versions[rel]; !ok {

@@ -203,6 +203,21 @@ func TestAccountPushPutbackRestoresWhenLnFails(t *testing.T) {
 	assert.Equal(t, []string{testCredRel}, skipped)
 	assert.Equal(t, secretV1, scopeCred(t, b),
 		"the displaced file is restored by the no-hardlink fallback, never rm'ed away")
+
+	// When install's mv -n is refused too — an mv without the flag, or a
+	// read-only directory — the displaced file is renamed back by a bare mv
+	// rather than deleted: the credential is lost only when restoring it was
+	// impossible.
+	writeFile("mv", "#!/bin/sh\n"+
+		"PATH=\"${PATH#"+shim+":}\"; export PATH\n"+
+		"case \"$1\" in -n) exit 1 ;; *) mv \"$@\" ;; esac\n")
+	writeScopeCred(t, b, secretV1)
+	applied, skipped, err = b.pushAccountFiles(map[string]string{testCredRel: accountVersion([]byte(secretV1))}, time.Minute)
+	require.NoError(t, err)
+	assert.Empty(t, applied)
+	assert.Equal(t, []string{testCredRel}, skipped)
+	assert.Equal(t, secretV1, scopeCred(t, b),
+		"a failed install falls back to renaming the displaced file back — it is never deleted on a restore failure")
 }
 
 // A pass that dies mid-install leaves .afq.*/.afsync.* leftovers holding
@@ -289,6 +304,10 @@ func TestAccountReconcileRefusesNonCredentialContent(t *testing.T) {
 		{"another account's credential", fakeClaudeCred("v2", "acct-2")},
 		{"dropped identity field", `{"claudeAiOauth":{"accessToken":"x","refreshToken":"r","expiresAt":4102444800000}}`},
 		{"rewritten plan", fakeClaudeCredWithPlan("v2", "acct-1", "max")},
+		// The identity fields all match but the token's type changed — a
+		// corrupted credential, not a refresh; committing it would log every
+		// sibling out.
+		{"null token", `{"claudeAiOauth":{"accessToken":null,"refreshToken":"rt-v1","expiresAt":4102444800000,"accountUuid":"acct-1","subscriptionType":"pro","scopes":["user:inference","user:profile"]}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, b := syncedPair(t, secretV1)

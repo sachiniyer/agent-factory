@@ -110,6 +110,13 @@ func credentialSubset(reg, pulled map[string]any, path string) error {
 			}
 		default:
 			if credentialMutableFields[k] {
+				// A rotating secret may take any new VALUE — but it keeps
+				// its JSON type: a pulled null, object or number where the
+				// registry held a string is not a refresh, it is a corrupted
+				// credential the fan-out would carry to every sibling.
+				if reflect.TypeOf(rv) != reflect.TypeOf(pv) {
+					return fmt.Errorf("changes the type of the rotating field %q — not a refresh of the same account", path+k)
+				}
 				continue
 			}
 			if !reflect.DeepEqual(rv, pv) {
