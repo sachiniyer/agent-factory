@@ -611,8 +611,12 @@ async function mergeAll({ github, core, context }) {
   let red = verdict.status === "red";
   // Test (macOS) runs only on master's pr.yml and its run (hence Build) is often
   // cancelled by the next merge, so verifyMasterHead cannot see it. Read its
-  // latest completed verdict directly; a red one halts like a red Build. An
-  // unreadable verdict warns and proceeds — it must not freeze all merging.
+  // latest completed verdict directly and warn on a red one — the signal is
+  // kept — but a red verdict no longer halts merging: the leg is advisory for
+  // now (owner decision 2026-12-10, #6631), because GitHub's hosted macOS
+  // runners keep cancelling queued jobs before they start, which would freeze
+  // every merge for no code reason. An unreadable verdict warns and proceeds
+  // too.
   let macos = null;
   if (!red && verdict.status === "ok") {
     try {
@@ -621,10 +625,7 @@ async function mergeAll({ github, core, context }) {
       core.warning(`Could not read the Test (macOS) verdict: ${error.message}`);
     }
     if (macos && macos.verdict === "failure") {
-      red = true;
-      verdict.status = "red";
-      verdict.states["pr.yml (Test (macOS))"] = "red";
-      verdict.runs["pr.yml (Test (macOS))"] = { id: macos.runId, html_url: macos.url };
+      core.warning(`Latest Test (macOS) verdict on master is RED at ${macos.sha.slice(0, 10)} (${macos.completedAt}): ${macos.url} — advisory only for now (owner decision 2026-12-10, #6631); merging continues.`);
     }
   }
   const lines = Object.entries(verdict.states).map(([wf, st]) => {
