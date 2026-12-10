@@ -222,13 +222,12 @@ func mailAddressableTitle(title string) bool {
 // fields can only be a foreign-project reach.
 func (s *controlServer) resolveMailCaller(sessionID, repoID, repoPath string) (mailCaller, error) {
 	if sessionID != "" {
-		instance, sessRepoID, title, _, data, err := s.manager.resolveActionSession(sessionID, "", "")
+		// The id path resolves to a live instance or a named miss — never a
+		// bare row — so the resolved title is the session's own.
+		_, sessRepoID, title, _, _, err := s.manager.resolveActionSession(sessionID, "", "")
 		if err != nil {
 			return mailCaller{}, &mailError{http.StatusNotFound, fmt.Sprintf(
 				"the calling session %q is not tracked by the daemon — it may have been killed or archived; run outside a session to act as human (%v)", sessionID, err)}
-		}
-		if instance == nil && data != nil {
-			title = data.Title
 		}
 		// A session's mail identity IS its title, so a title spelling a
 		// reserved address — "human", a sender-only form (daemon, task:<id>),

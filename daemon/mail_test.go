@@ -179,6 +179,43 @@ func TestMailRead_ForeignMailIsRefusedNotHidden(t *testing.T) {
 	assert.Empty(t, list.Messages)
 }
 
+// The sessionless caller is `human`, and own-mailbox-only applies to the
+// operator exactly as it does to a session: check returns only mail
+// addressed to human, another address's mailbox is a named refusal, and a
+// message between two sessions is not the operator's to show.
+func TestMail_HumanReadsOnlyHumanMail(t *testing.T) {
+	f := newMailFixture(t)
+
+	toHuman := f.send(t, SendMailRequest{SessionID: f.me.ID, To: "human", Body: "for the operator"})
+	between := f.send(t, SendMailRequest{SessionID: f.me.ID, To: "peer", Body: "session mail"})
+
+	// Check as the sessionless caller: only the human-addressed message, and
+	// claiming it marks only the operator's copy.
+	var check CheckMailResponse
+	require.NoError(t, f.cs.checkMail(context.Background(), CheckMailRequest{RepoID: f.repoA}, &check))
+	require.Len(t, check.Messages, 1)
+	assert.Equal(t, toHuman.ID, check.Messages[0].ID)
+
+	var peek CheckMailResponse
+	require.NoError(t, f.cs.checkMail(context.Background(), CheckMailRequest{SessionID: f.peer.ID, Peek: true}, &peek))
+	assert.Len(t, peek.Messages, 1, "peer's copy is untouched — handled state is per recipient")
+
+	// --to another address is the same named refusal a session gets.
+	var list ListMailResponse
+	err := f.cs.listMail(ListMailRequest{RepoID: f.repoA, To: "peer"}, &list)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), MailForeignMailboxLead)
+	assert.Equal(t, 403, mailHTTPStatus(t, err))
+
+	// And a message between two sessions is not the operator's to show.
+	err = f.getErr(GetMailRequest{RepoID: f.repoA, ID: between.ID})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), MailForeignMailboxLead)
+
+	// But a message addressed TO the operator shows fine — it is a party.
+	f.mustGet(t, GetMailRequest{RepoID: f.repoA, ID: toHuman.ID})
+}
+
 // A sessionless repo_id must name a REGISTERED project: a well-formed but
 // unregistered id used to mint <AF home>/mail/<id>/ on first use, stranding
 // mail in a store no project owns. The same applies to a repo_path whose

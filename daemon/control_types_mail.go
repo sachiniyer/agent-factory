@@ -31,7 +31,8 @@ type SendMailRequest struct {
 	// Subject and Body are the message text.
 	Subject string `json:"subject,omitempty"`
 	Body    string `json:"body,omitempty"`
-	// ReplyTo names the address a reply should go to; defaults to the sender.
+	// ReplyTo is the id of the message this one answers — a message id, not
+	// an address. Empty means the message replies to nothing.
 	ReplyTo string `json:"reply_to,omitempty"`
 	// Payload is an optional machine-readable JSON object (max 8 KiB).
 	Payload json.RawMessage `json:"payload,omitempty"`
@@ -40,9 +41,9 @@ type SendMailRequest struct {
 }
 
 type SendMailResponse struct {
-	ID         string    `json:"id"`
-	To         string    `json:"to"`
-	Recipients []string  `json:"recipients"`
+	ID         string   `json:"id"`
+	To         string   `json:"to"`
+	Recipients []string `json:"recipients"`
 	// CreatedAt is the message's stored instant — the same name every other
 	// mail shape uses for it (api.md: one field, one name, everywhere).
 	CreatedAt time.Time `json:"created_at"`
