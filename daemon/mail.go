@@ -119,9 +119,16 @@ type mailBox struct {
 // A mid-batch mark failure (a full disk) splits the batch at the failed
 // mark: the already-acked prefix is returned as a successful partial read,
 // because both transports drop the response body on error and an error would
-// hide mail that is durably consumed. Only a failure on the FIRST mark is an
-// error — nothing was consumed, so the caller keeps the error and every
-// message (Codex on #8248).
+// hide mail that is durably consumed. Two failure classes matter, and
+// ErrDurabilityUnconfirmed is the distinction (Codex on #8248):
+//   - the record never landed — nothing was consumed: an error when it is
+//     the FIRST mark, else the acked prefix as a successful partial read;
+//   - the record landed but its fsync failed — markAck STILL indexed it
+//     (a landed line must be counted or a later torn-tail recovery would
+//     disagree with the file): the item is consumed either way, so it stays
+//     in the returned batch. Excluding it would lose consumed mail;
+//     including it risks at most a re-delivery after a crash — the
+//     documented at-least-once trade-off.
 func (b *mailBox) claimUnhandled(addr string, filter mail.UnhandledFilter, mark bool) ([]mail.Message, error) {
 	if !mark {
 		return b.store.Unhandled(addr, filter), nil
@@ -130,7 +137,10 @@ func (b *mailBox) claimUnhandled(addr string, filter mail.UnhandledFilter, mark 
 	defer b.claimMu.Unlock()
 	msgs := b.store.Unhandled(addr, filter)
 	for i := range msgs {
-		if err := b.store.MarkHandled(msgs[i].ID, addr); err != nil {
+		if err := mailMarkHandled(b, msgs[i].ID, addr); err != nil {
+			if errors.Is(err, mail.ErrDurabilityUnconfirmed) {
+				return msgs[:i+1], nil
+			}
 			if i == 0 {
 				return nil, mailStoreError(err)
 			}
@@ -138,6 +148,13 @@ func (b *mailBox) claimUnhandled(addr string, filter mail.UnhandledFilter, mark 
 		}
 	}
 	return msgs, nil
+}
+
+// mailMarkHandled is claimUnhandled's mark call as a var seam: a test
+// injects the two failure classes appendLine produces — a record never
+// written, and a landed-but-unsynced one — without forcing a disk fault.
+var mailMarkHandled = func(b *mailBox, id, recipient string) error {
+	return b.store.MarkHandled(id, recipient)
 }
 
 // mailStoreFor returns the repo's mailbox, opening it under <AF

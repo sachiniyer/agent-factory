@@ -672,3 +672,77 @@ func TestMailCheck_CancelledWaitMarksNothing(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, box.store.UnhandledCount(), "the cancelled check must not have marked the message")
 }
+
+// A mark whose ack record landed but never fsynced is STILL consumed —
+// markAck indexes a landed line on purpose — so the claim must return the
+// item, not hide it behind an error the transports drop the body for
+// (Codex on #8248). The seam marks for real first, exactly as markAck does
+// on a landed line, then reports the unconfirmed durability.
+func TestMailCheck_LandedUnsyncedAckIsStillDelivered(t *testing.T) {
+	f := newMailFixture(t)
+	f.send(t, SendMailRequest{SessionID: f.me.ID, To: "peer", Body: "one"})
+	f.send(t, SendMailRequest{SessionID: f.me.ID, To: "peer", Body: "two"})
+	f.send(t, SendMailRequest{SessionID: f.me.ID, To: "peer", Body: "three"})
+
+	prev := mailMarkHandled
+	t.Cleanup(func() { mailMarkHandled = prev })
+	calls := 0
+	mailMarkHandled = func(b *mailBox, id, recipient string) error {
+		calls++
+		err := b.store.MarkHandled(id, recipient)
+		require.NoError(t, err)
+		if calls == 1 || calls == 3 {
+			return fmt.Errorf("%w: injected fsync failure", mail.ErrDurabilityUnconfirmed)
+		}
+		return err
+	}
+
+	// First mark lands-but-unsyncs: the item is consumed either way, so it
+	// IS the returned batch — excluding it would lose delivered mail.
+	var check CheckMailResponse
+	require.NoError(t, f.cs.checkMail(context.Background(), CheckMailRequest{SessionID: f.peer.ID}, &check))
+	require.Len(t, check.Messages, 1)
+	assert.Equal(t, "one", check.Messages[0].Body)
+
+	// Mid-batch landed failure: the acked prefix plus the landed item.
+	check = CheckMailResponse{}
+	require.NoError(t, f.cs.checkMail(context.Background(), CheckMailRequest{SessionID: f.peer.ID}, &check))
+	require.Len(t, check.Messages, 2)
+	assert.Equal(t, "two", check.Messages[0].Body)
+	assert.Equal(t, "three", check.Messages[1].Body)
+}
+
+// The other class: an ack that never landed. First-mark failure errors —
+// nothing was consumed — and a mid-batch one returns only the acked prefix.
+func TestMailCheck_UnwrittenAckStopsTheClaim(t *testing.T) {
+	f := newMailFixture(t)
+	f.send(t, SendMailRequest{SessionID: f.me.ID, To: "peer", Body: "one"})
+	f.send(t, SendMailRequest{SessionID: f.me.ID, To: "peer", Body: "two"})
+
+	prev := mailMarkHandled
+	t.Cleanup(func() { mailMarkHandled = prev })
+	mailMarkHandled = func(*mailBox, string, string) error {
+		return errors.New("disk gone")
+	}
+	var check CheckMailResponse
+	err := f.cs.checkMail(context.Background(), CheckMailRequest{SessionID: f.peer.ID}, &check)
+	require.Error(t, err, "first-mark unwritten failure is an error — nothing was consumed")
+	box, berr := f.mgr.mailStoreFor(f.repoA)
+	require.NoError(t, berr)
+	assert.Equal(t, 2, box.store.UnhandledCount(), "both messages stay unhandled")
+
+	// Mid-batch unwritten failure returns only the really-acked prefix.
+	calls := 0
+	mailMarkHandled = func(b *mailBox, id, recipient string) error {
+		calls++
+		if calls == 1 {
+			return b.store.MarkHandled(id, recipient)
+		}
+		return errors.New("disk gone")
+	}
+	check = CheckMailResponse{}
+	require.NoError(t, f.cs.checkMail(context.Background(), CheckMailRequest{SessionID: f.peer.ID}, &check))
+	require.Len(t, check.Messages, 1)
+	assert.Equal(t, "one", check.Messages[0].Body)
+	assert.Equal(t, 1, box.store.UnhandledCount(), "only the unwritten message remains")
+}

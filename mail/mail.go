@@ -82,6 +82,12 @@ var (
 	ErrNotFound             = errors.New("mail message not found")
 	ErrNotRecipient         = errors.New("address is not a recipient of this mail message")
 	ErrInvalidAddress       = errors.New("invalid mail address")
+	// ErrDurabilityUnconfirmed marks an event whose bytes landed in full but
+	// whose fsync/close failed — the record IS indexed (the store keeps index
+	// and file consistent on a landed line), so callers must not treat it as
+	// unwritten. A batch that aborts on this error still owns the item: it is
+	// consumed, not lost.
+	ErrDurabilityUnconfirmed = errors.New("mail record landed but durability unconfirmed")
 )
 
 // Message is the materialized record the index returns. On disk a message
