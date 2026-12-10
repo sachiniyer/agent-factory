@@ -138,7 +138,7 @@ func MigrateProjectPersonalConfigs() ([]PersonalConfigMigration, error) {
 		var result *MigrationResult
 		lerr := withFollowedFileLock(path, func(locked lockedTarget) error {
 			var err error
-			result, err = migrateConfigFileWithPolicy(locked, emptiedDocDelete)
+			result, err = migrateConfigFileWithPolicy(locked, migrateDocPersonal)
 			return err
 		})
 		if lerr != nil {
@@ -149,19 +149,6 @@ func MigrateProjectPersonalConfigs() ([]PersonalConfigMigration, error) {
 	}
 	return out, nil
 }
-
-// emptiedDocRule picks what the migration does when removing keys leaves the
-// file effectively empty. The global file stamps schema_version (a contentless
-// config.toml is a load error, and deleting it could dangle a config.toml
-// symlink or un-shadow a legacy config.json); a personal file is deleted
-// instead, exactly as `af config unset` removes one — schema_version is not a
-// personal key, so stamping it would poison the file for the personal loader.
-type emptiedDocRule int
-
-const (
-	emptiedDocStamp emptiedDocRule = iota
-	emptiedDocDelete
-)
 
 // MigrationResult is one `af config migrate` run.
 type MigrationResult struct {
@@ -254,15 +241,37 @@ var migrateBackupRaceHookForTest func()
 // use it to drive that window deterministically.
 var migrateWriteRaceHookForTest func()
 
+// migrateDocKind names which parser, rewrite guard and emptied-document rule
+// the migrated file answers to.
+type migrateDocKind int
+
+const (
+	// migrateDocGlobal is ~/.agent-factory/config.toml: validated as a
+	// complete global config, and stamped with schema_version when the
+	// migration empties it — an effectively empty config.toml is a load
+	// error, deleting it leaves a config.toml symlink dangling
+	// (RefuseDanglingConfigLink refuses it), and it un-shadows a legacy
+	// config.json the TOML was authoritative over.
+	migrateDocGlobal migrateDocKind = iota
+	// migrateDocPersonal is a per-project config.toml under the project
+	// registry: validated with the SAME parser and inheritance the personal
+	// loader applies (parseProjectConfig — leaf-level checks only; unwritten
+	// leaves inherit the global layer, so global-table ordering rules must
+	// not run here, #8247), and deleted when the migration empties it — the
+	// personal loader refuses an emptied file by contract, and
+	// `af config unset` removes one outright.
+	migrateDocPersonal
+)
+
 // migrateConfigFile is MigrateGlobalConfig's body, minus the lock and the
 // load precondition, so tests can drive it against a file directly.
 func migrateConfigFile(locked lockedTarget) (*MigrationResult, error) {
-	return migrateConfigFileWithPolicy(locked, emptiedDocStamp)
+	return migrateConfigFileWithPolicy(locked, migrateDocGlobal)
 }
 
-// migrateConfigFileWithPolicy is migrateConfigFile with the emptied-document
-// rule chosen by the caller — see emptiedDocRule.
-func migrateConfigFileWithPolicy(locked lockedTarget, emptied emptiedDocRule) (*MigrationResult, error) {
+// migrateConfigFileWithPolicy is migrateConfigFile with the document's
+// semantics chosen by the caller — see migrateDocKind.
+func migrateConfigFileWithPolicy(locked lockedTarget, doc migrateDocKind) (*MigrationResult, error) {
 	// Read the file the caller's lock covers, not the path it was reached
 	// through: a path re-opened by name is resolved again by the kernel, so a
 	// config.toml link — or an AF home link above an ordinary one — that moved
@@ -303,7 +312,18 @@ func migrateConfigFileWithPolicy(locked lockedTarget, emptied emptiedDocRule) (*
 	if err != nil {
 		return nil, tomlParseError("config file "+prettyPath, err)
 	}
-	beforeCfg, err := parseLoadedConfigTOML([]byte(before), prettyPath, locked.link)
+	// The before-parse doubles as the load check: a file that does not parse
+	// under its own layer's rules is left exactly where it is, because a
+	// rewrite can no longer prove it changed nothing the user meant. Personal
+	// files take the personal parser — with its leaf-level validation and
+	// global-layer inheritance — so anything that loads also migrates (#8247).
+	var beforeCfg *Config
+	var beforePersonal *ProjectConfig
+	if doc == migrateDocPersonal {
+		beforePersonal, err = parseProjectConfig([]byte(before), locked.link)
+	} else {
+		beforeCfg, err = parseLoadedConfigTOML([]byte(before), prettyPath, locked.link)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("refusing to migrate: the current config does not load: %w", err)
 	}
@@ -426,33 +446,52 @@ func migrateConfigFileWithPolicy(locked lockedTarget, emptied emptiedDocRule) (*
 	//
 	// A rewrite can also empty the document outright: a config that held only
 	// removed keys has nothing left once they are excised. What an emptied
-	// document becomes is the caller's choice (emptiedDocRule): the global
+	// document becomes is the document's rule (migrateDocKind): the global
 	// file gets the schema_version stamp every other writer leaves — deleting
 	// it is NOT the answer, an effectively empty config.toml is a load error,
 	// a deletion leaves a config.toml symlink dangling (RefuseDanglingConfigLink
 	// refuses it), and it un-shadows a legacy config.json the TOML was
 	// authoritative over. A personal file is deleted instead — its loader
-	// rejects a stamped file (schema_version is not a personal key) and
-	// `af config unset` already deletes emptied personal files.
+	// rejects a stamped file (schema_version is not a personal key) — through
+	// the pinned target so a config.toml symlink deletes the file it resolves
+	// to, never a lookalike name beside it (#8247).
 	deleteFile := false
 	if isEffectivelyEmptyToml([]byte(content)) {
-		switch emptied {
-		case emptiedDocDelete:
+		switch doc {
+		case migrateDocPersonal:
 			deleteFile = true
 		default:
 			content = setTOMLScalar(strings.TrimRight(content, "\n")+"\n", "", SchemaVersionField, strconv.Itoa(GlobalConfigSchemaVersion))
 		}
 	}
+	// The re-parse-before-write gate validates the rewritten bytes under the
+	// same rules a LOAD applies to this file — global semantics for the global
+	// config, personal semantics for a per-project one, so a file that loads
+	// cannot be refused by a rule its own loader never runs (#8247).
 	var afterCfg *Config
-	if deleteFile {
-		// The emptied document is being deleted, not rewritten — the drift
-		// check compares against the defaults it leaves behind. (The empty
-		// content would not parse; the file-level rule rejects it.)
-		afterCfg = DefaultConfig()
-	} else if afterCfg, err = parseConfigTOML([]byte(content), prettyPath); err != nil {
-		return nil, fmt.Errorf("internal error: the migrated config would not load (no changes written): %w", err)
+	var afterPersonal *ProjectConfig
+	switch {
+	case deleteFile:
+		// The emptied personal document is being deleted, not rewritten — the
+		// drift check compares against the absent layer it leaves behind. (The
+		// empty content would not parse; the file-level rule rejects it.) That
+		// layer carries the same decode seed parseProjectConfig plants — an
+		// absent [account_handoff] resolves to the compiled table either way.
+		afterPersonal = &ProjectConfig{AccountHandoff: defaultAccountHandoffConfig()}
+	case doc == migrateDocPersonal:
+		if afterPersonal, err = parseProjectConfig([]byte(content), locked.link); err != nil {
+			return nil, fmt.Errorf("internal error: the migrated config would not load (no changes written): %w", err)
+		}
+	default:
+		if afterCfg, err = parseConfigTOML([]byte(content), prettyPath); err != nil {
+			return nil, fmt.Errorf("internal error: the migrated config would not load (no changes written): %w", err)
+		}
 	}
-	if diff := configRewriteDrift(beforeCfg, afterCfg, exempt...); diff != "" {
+	if doc == migrateDocPersonal {
+		if diff := projectRewriteDrift(beforePersonal, afterPersonal, exempt...); diff != "" {
+			return nil, fmt.Errorf("internal error: migrating %s would change %s (no changes written)", prettyPath, diff)
+		}
+	} else if diff := configRewriteDrift(beforeCfg, afterCfg, exempt...); diff != "" {
 		return nil, fmt.Errorf("internal error: migrating %s would change %s (no changes written)", prettyPath, diff)
 	}
 
@@ -502,9 +541,22 @@ func migrateConfigFileWithPolicy(locked lockedTarget, emptied emptiedDocRule) (*
 	}
 	if deleteFile {
 		// The emptied personal file's last act: the backup above preserves the
-		// bytes, and unlinking through the pinned directory removes the file
-		// the lock names — not whatever the path happens to resolve to now.
-		if err := locked.removeSibling(locked.link); err != nil {
+		// bytes, and the RESOLVED file is unlinked — never a name re-derived
+		// inside that directory. removeSibling unlinks filepath.Base(file)
+		// through the pinned dirFD, so a config.toml symlinked to
+		// dotfiles/profile.toml deletes profile.toml itself and cannot touch
+		// a real dotfiles/config.toml sitting beside it (#8247). Rewriting the
+		// target is out — the personal loader refuses an emptied file, even a
+		// comments-only one — and unlinking the LINK instead would orphan a
+		// target still carrying the removed table. The link that remains is
+		// dangling: the personal loader reads ENOENT as "no personal config",
+		// so the layer is gone exactly as a deleted regular file leaves it,
+		// and a config set --project recreates the target when the user
+		// wants the arrangement back.
+		if err := locked.confirm(); err != nil {
+			return nil, err
+		}
+		if err := locked.removeSibling(locked.file); err != nil {
 			if rmErr := locked.removeSibling(backup); rmErr != nil && !os.IsNotExist(rmErr) {
 				log.WarningLog.Printf("migrate: could not remove the backup %s after the file delete failed: %v", prettyHomePath(backup), rmErr)
 			}
@@ -512,7 +564,7 @@ func migrateConfigFileWithPolicy(locked lockedTarget, emptied emptiedDocRule) (*
 		}
 		result.Backup = backup
 		result.DeletedFile = true
-		result.Diff = udiff.Unified(prettyPath, prettyPath, before, content)
+		result.Diff = udiff.Unified(prettyPath, prettyPath, before, "")
 		return result, nil
 	}
 	if err := locked.write([]byte(bom+content), mode); err != nil {
@@ -532,7 +584,9 @@ func migrateConfigFileWithPolicy(locked lockedTarget, emptied emptiedDocRule) (*
 	// should be the ordinary unified diff they already know how to read — and one
 	// this repo does not have to own a differ to produce.
 	result.Diff = udiff.Unified(prettyPath, prettyPath, before, content)
-	result.Cautions = downgradeCautions(result.Migrated, beforeCfg, prettyHomePath(backup))
+	if doc == migrateDocGlobal {
+		result.Cautions = downgradeCautions(result.Migrated, beforeCfg, prettyHomePath(backup))
+	}
 	return result, nil
 }
 
