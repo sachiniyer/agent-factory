@@ -192,20 +192,25 @@ func (l *crossForwardLog) record(owner, how string) {
 // --- eligibility ------------------------------------------------------------------
 
 // pushEligible reports whether inst could be answered with a push credential by
-// the operator's decision alone: an off-box row the operator created, on a
-// placement the live config licenses. It reads no origin (no git run) and no
-// other row (the host-sharing rule), so it is safe under an op lock; both
-// omissions only make the escalation guard that uses it more conservative.
+// the operator's decision alone: an off-box row on a placement the live config
+// licenses — created by the operator everywhere but a provision_cmd hook
+// sandbox, whose per-session machine makes the creator rule meaningless
+// (#5571). It reads no origin (no git run) and no other row (the host-sharing
+// rule), so it is safe under an op lock; both omissions only make the
+// escalation guard that uses it more conservative.
 func (m *Manager) pushEligible(inst *session.Instance) bool {
-	if inst == nil || !inst.OperatorCreated() {
+	if inst == nil {
 		return false
 	}
 	backend := instanceBackendType(inst)
-	if backend != "ssh" && backend != "sandbox" {
+	if backend != "ssh" && backend != "sandbox" && backend != "remote" {
+		return false
+	}
+	if backend != "remote" && !inst.OperatorCreated() {
 		return false
 	}
 	placement, ok := instancePushPlacement(inst)
-	return ok && placement.Licensed(m.Config(), backend)
+	return ok && m.placementLicensed(inst, placement, backend)
 }
 
 const refusePushEscalationText = "a session without push credentials (or on a machine af won't trust with them) cannot prompt, schedule a task for, or push-archive a session that has them, or any session on a machine opted into them"

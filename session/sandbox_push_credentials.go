@@ -90,10 +90,13 @@ func unsetAll(ws, key string) string {
 // useful than no session (the W3.1 rule for the callback itself).
 func (w *sandboxWorkspace) reconcilePushCredentials(timeout time.Duration, adopted bool) {
 	origin, ok := pushOriginFor(w.spec)
-	// Only a session the operator created is wired, whatever the runtime's
-	// licence says: the daemon refuses any other too, but nothing on the host
-	// should even ask.
-	wire := ok && w.spec.PushCredentials && w.spec.OperatorCreated
+	// Only a session the operator created is wired on a listed host or the
+	// free-form target, whatever the runtime's licence says: the daemon refuses
+	// any other too, but nothing on the host should even ask. A hook-provisioned
+	// sandbox is exempt — provision_cmd made it for this session and delete_cmd
+	// retires it, so a session another session created is wired like the
+	// operator's own (#5571); the daemon's route answers it either way.
+	wire := ok && w.spec.PushCredentials && (w.spec.OperatorCreated || w.spec.HookProvision)
 	if !wire && !adopted {
 		return
 	}

@@ -361,7 +361,7 @@ func (p *hookProvisioner) provisionHost() (ProvisionResult, error) {
 		return errors.Join(sandboxErr, hookErr)
 	}
 	res.Teardown = teardown
-	res.Backend = p.provisionedBackend()
+	res.Backend = p.provisionedBackend(sp)
 	removeKnownHostsOnFailure = false
 	return res, nil
 }
@@ -438,7 +438,7 @@ func restoredHookProvisionTeardown(reap func() error, slug, title string) func()
 // Split out so a test drives the real constructor rather than a restatement of
 // it: asserting on a hand-built HookBackend would pass even if provisionHost
 // returned the sandbox one.
-func (p *hookProvisioner) provisionedBackend() Backend {
+func (p *hookProvisioner) provisionedBackend(sp *sandboxProvisioner) Backend {
 	cleanup := p.cleanupData()
 	// The one place this claim is made, and the only path entitled to make it:
 	// provisionHost reaches here solely after hookProvisionKnownHosts wrote the
@@ -451,6 +451,15 @@ func (p *hookProvisioner) provisionedBackend() Backend {
 	// recycled slug that claim deletes a live provision_cmd session's pin,
 	// breaking the very teardown this field exists to complete.
 	cleanup.HasKnownHostsDir = true
+	if sp != nil {
+		// The callback half of the runtime identity — the same pair the ssh and
+		// sandbox backends persist (#5571 W3.6) — so the daemon's placement read
+		// sees the ref this session's callback derives from, and a tombstone
+		// built after a restart still carries it. Empty when no callback was
+		// granted; the mint's refusal is what the row reports then.
+		cleanup.CallbackRef = sp.callbackRef
+		cleanup.CallbackReverse = sp.callbackReverse()
+	}
 	return &HookBackend{
 		// The command the agent-server af started on the provisioned host was
 		// bound to launch (#5108) — recorded as runtime evidence when the

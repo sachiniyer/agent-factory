@@ -8,33 +8,69 @@ import (
 	"github.com/sachiniyer/agent-factory/internal/pushcred"
 )
 
-// githubEnvironmentCredential returns a Git config key/value that teaches Git
-// to use an allowlisted GitHub token for one exact HTTPS origin. The helper
-// string contains variable NAMES only; the shell reads the value when Git asks
-// for a credential, so neither a docker/ssh argv nor .git/config stores it.
-func githubEnvironmentCredential(cloneURL string) (key, helper string, ok bool) {
+// githubCredentialContext parses an HTTPS GitHub clone URL into the credential
+// context key git scopes helpers by — `credential.<scheme>://<host>.helper` —
+// and whether the host's token comes from the enterprise variables. ok is false
+// for a non-https URL or a non-GitHub host. One predicate for "is this GitHub,
+// and which token names does it use", shared with the push credential (#5571
+// W7.8), so the clone helpers and the push route can never disagree about which
+// origins are GitHub.
+func githubCredentialContext(cloneURL string) (key string, enterprise, ok bool) {
 	u, err := url.Parse(strings.TrimSpace(cloneURL))
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" {
-		return "", "", false
+		return "", false, false
 	}
-	// One predicate for "is this GitHub, and which token names does it use",
-	// shared with the push credential (#5571 W7.8), so the clone helper and the
-	// push route can never disagree about which origins are GitHub.
 	github, enterprise := pushcred.GitHubHost(u.Hostname(), os.Getenv("GH_HOST"))
 	if !github {
-		return "", "", false
+		return "", false, false
 	}
 	// Keep a non-default port in the credential scope. Hostname() would broaden
 	// https://git.example:8443 to every HTTPS service on git.example.
-	host := u.Host
+	return "credential." + u.Scheme + "://" + u.Host + ".helper", enterprise, true
+}
+
+// envTokenHelper is the value-free credential helper reading tokenExpression
+// when Git asks for a credential: the helper string contains variable NAMES
+// only; the shell reads the value at ask time, so neither a docker/ssh argv
+// nor .git/config stores it. An empty expansion emits no credential, so Git
+// falls through to the next helper exactly as if this one were absent.
+func envTokenHelper(tokenExpression string) string {
+	return `!f() { token="` + tokenExpression + `"; ` +
+		`if [ "$1" = get ] && [ -n "$token" ]; then ` +
+		`printf '%s\n' 'username=x-access-token' "password=$token"; fi; }; f`
+}
+
+// githubEnvironmentCredential returns a Git config key/value that teaches Git
+// to use an allowlisted GitHub token for one exact HTTPS origin.
+func githubEnvironmentCredential(cloneURL string) (key, helper string, ok bool) {
+	key, enterprise, ok := githubCredentialContext(cloneURL)
+	if !ok {
+		return "", "", false
+	}
 	tokenExpression := `${GH_TOKEN:-${GITHUB_TOKEN:-}}`
 	if enterprise {
 		tokenExpression = `${GH_ENTERPRISE_TOKEN:-${GITHUB_ENTERPRISE_TOKEN:-}}`
 	}
-	helper = `!f() { token="` + tokenExpression + `"; ` +
-		`if [ "$1" = get ] && [ -n "$token" ]; then ` +
-		`printf '%s\n' 'username=x-access-token' "password=$token"; fi; }; f`
-	return "credential." + u.Scheme + "://" + host + ".helper", helper, true
+	return key, envTokenHelper(tokenExpression), true
+}
+
+// hookCloneCredentialVar is the environment variable a provision_cmd clone's
+// git credential helper reads (#5571): filled from that step's own stdin into
+// the remote command's environment, never from the host's config, argv or a
+// file. An af-specific name keeps it out of the GH_TOKEN collision class.
+const hookCloneCredentialVar = "AF_CLONE_PUSH_CREDENTIAL"
+
+// hookCloneCredentialPair is the `key=helper` pair a credentialed hook
+// provision passes to the clone's git through -c: the same value-free shape as
+// the environment helper, reading the provision-time credential af fills from
+// the step's stdin. ok is false when the origin is not an HTTPS GitHub one —
+// the clone then runs exactly as unlicensed clones do.
+func hookCloneCredentialPair(cloneURL string) (string, bool) {
+	key, _, ok := githubCredentialContext(cloneURL)
+	if !ok {
+		return "", false
+	}
+	return key + "=" + envTokenHelper("$"+hookCloneCredentialVar), true
 }
 
 func configuredGitHubHostname(raw string) string {

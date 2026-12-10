@@ -1901,9 +1901,66 @@ host the daemon's `GH_HOST` names. An ssh origin keeps using the host's own ssh 
 | A copy of the workspace or session directory | **No.** Neither the workspace nor `.git/config` holds a secret. The callback credential in `af-callback.env` is accepted, on every af route, only through that session's own forward. So it is useless through any other session's connection, on the network listener, or off the host, and it stops working when the session ends. |
 | A compromised host you opted in | **Yes**, for its live sessions' origins, with gh carrying your full login. Turning `push_credentials` on means you trust that host with your GitHub authority. |
 
-Not covered yet: cloning a private repository through the helper (the af callback
-comes up after the clone, so the host still needs read access of its own), ssh
+Not covered yet: cloning a private repository through the helper on a listed host
+(the af callback comes up after the clone, so the host still needs read access of
+its own — a `provision_cmd` hook sandbox's clone *is* covered; see below), ssh
 origins, and a repository-scoped token source.
+
+## Push credentials (provision_cmd hook sandboxes)
+
+A session on a `provision_cmd`-provisioned hook sandbox
+([remote hooks](remote-hooks.md)) can be lent the same credential: its clone of a
+private https GitHub origin at provision, and `git push` / `gh` inside the live
+session — all as the daemon machine's own GitHub login, none of it stored on the
+sandbox.
+
+Opt in per project, or globally for every project, from the machine-local config
+only. A repository can never set it, and a checked-in value is a load error
+(exactly like `push_credentials`):
+
+```bash
+af config set hook_credentials.push true                    # every project
+af config set --project /path/to/repo hook_credentials.push true   # one project
+```
+
+Turn it off the same way with `false`. `af config get --repo <path>
+hook_credentials.push` shows the value a project resolves to; `af doctor` shows
+when the global opt-in is on. The daemon re-reads the licence on every request:
+turning it off refuses the next request, and a restore without it leaves the
+workspace unwired.
+
+**How the trust model differs from a listed host.** There is no machine to opt in
+and no taint ledger: the sandbox is made for the one session and retired with it
+(`provision_cmd` / `delete_cmd`), so the rules a long-lived machine needs do not
+apply. What the opt-in grants instead:
+
+- **Anything in the live sandbox can use your GitHub authority for that
+  session's own origin.** The credential arrives per use over the session's af
+  callback (or, for the provision-time clone, through the ssh channel af itself
+  is running). While the session is live, every process inside the sandbox —
+  the agent, its hooks, anything it spawned — can ask for the credential the
+  same way the session does. Opt in only a project whose hook sandbox you trust
+  with your GitHub login for its repository.
+- **Sessions created by another session are covered.** A lane's agent can
+  dispatch further lanes to the project's hook sandboxes, and those sessions get
+  credentials under the same project opt-in. (A sandbox-credential create on a
+  *listed host* remains ineligible — the listed-host rules above still apply
+  unchanged.)
+- **The clone is covered.** `af`'s own provision-time clone of a private https
+  GitHub origin is lent the credential straight from the daemon — no callback,
+  no disk, no argv.
+- **`launch_cmd` hook sessions are not covered.** That contract hands the
+  transport and workspace to the hook script, so af neither clones nor wires
+  the callback into it.
+- **Access ends with the session.** Kill, archive and reap revoke the callback
+  and the wiring goes with the sandbox or the session directory; a request from
+  a dead session's callback is refused.
+
+Everything else is the listed-host model: https GitHub origins only, the
+session's own repository only, the token fetched fresh per request from the
+daemon machine's `gh` login (never in argv, logs, the provision JSON, or any
+file on the sandbox), `gh` carrying the full login, and `af`'s own pushes never
+receiving it.
 
 ## Archive and restore
 

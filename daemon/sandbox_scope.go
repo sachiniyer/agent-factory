@@ -310,9 +310,12 @@ func (s *controlServer) createSessionScoped(ctx context.Context, req CreateSessi
 			return err
 		}
 		// While a host is push-licensed, no code the operator did not place runs
-		// on it (#5571 W7.8): sessions on one host share its ssh user.
-		if err := s.manager.refuseSandboxCreateOnLicensedHost(req.Host); err != nil {
-			return err
+		// on it (#5571 W7.8): sessions on one host share its ssh user. A hook
+		// create names no listed host — its provision_cmd decides where it runs.
+		if strings.TrimSpace(req.Backend) != "hook" {
+			if err := s.manager.refuseSandboxCreateOnLicensedHost(req.Host); err != nil {
+				return err
+			}
 		}
 		// The project is the owner's, never the caller's: the sandbox's own
 		// working directory is not a path on this host.
@@ -353,13 +356,22 @@ func projectSandboxCreateResponse(resp *CreateSessionResponse) {
 	resp.Instance.Host = host
 }
 
-// checkSandboxCreate is the create-shape rule for a sandbox caller.
+// checkSandboxCreate is the create-shape rule for a sandbox caller. Two off-box
+// placements are admitted: a listed host, and the project's own remote_hooks —
+// a provision_cmd hook sandbox is made per session by the operator's script
+// (#5571), which is what lets a lane's agent dispatch further lanes there.
 func checkSandboxCreate(req CreateSessionRequest) error {
-	if strings.TrimSpace(req.Host) == "" {
-		return sandboxRefusal("a sandbox creates sessions on a listed host only (--host); it cannot start one on the daemon box")
-	}
-	if b := strings.TrimSpace(req.Backend); b != "" && b != "ssh" {
-		return sandboxRefusal("a sandbox creates sessions through a listed host (the ssh runtime) only")
+	if strings.TrimSpace(req.Backend) == "hook" {
+		if strings.TrimSpace(req.Host) != "" {
+			return sandboxRefusal("a hook session names no listed host (the project's remote_hooks decide where it runs)")
+		}
+	} else {
+		if strings.TrimSpace(req.Host) == "" {
+			return sandboxRefusal("a sandbox creates sessions on a listed host only (--host); it cannot start one on the daemon box")
+		}
+		if b := strings.TrimSpace(req.Backend); b != "" && b != "ssh" {
+			return sandboxRefusal("a sandbox creates sessions through a listed host (the ssh runtime) only")
+		}
 	}
 	if req.InPlace {
 		return sandboxRefusal("--here attaches the daemon host's own working tree")

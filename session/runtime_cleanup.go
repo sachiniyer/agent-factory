@@ -205,6 +205,14 @@ type HookRuntimeCleanupData struct {
 	// release without the field silently DROPS it on its next checkpoint (#3122)
 	// and lands in the same place. Nothing removes a pin it cannot prove it owns.
 	HasKnownHostsDir bool `json:"has_known_hosts_dir,omitempty"`
+	// CallbackRef and CallbackReverse are the callback half of the runtime
+	// identity (#5571 W3.6), as SandboxRuntimeCleanupData carries it: the
+	// reference the sandbox's callback credential derives from and the `-R`
+	// spec its forward uses. Only a provision_cmd session holds either — the
+	// launch_cmd contract is never granted a callback — and both are absent on
+	// rows with no grant or written before the fields.
+	CallbackRef     string `json:"callback_ref,omitempty"`
+	CallbackReverse string `json:"callback_reverse,omitempty"`
 }
 
 type runtimeCleanupProvider interface {

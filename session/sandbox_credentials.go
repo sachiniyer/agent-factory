@@ -1,6 +1,10 @@
 package session
 
-import "github.com/sachiniyer/agent-factory/log"
+import (
+	"context"
+
+	"github.com/sachiniyer/agent-factory/log"
+)
 
 // The sandbox callback credential's binding to a RUNTIME's lifetime (#3068).
 //
@@ -100,6 +104,25 @@ type CallbackRestorer interface {
 	RestoreCallback(ref string) error
 }
 
+// PushCredentialSource is the optional half of SandboxCredentials that answers
+// the ONE credential request that runs before its session's callback carrier
+// exists (#5571): a provision_cmd hook sandbox's clone. Only the daemon
+// implements it; the request is in-process (the daemon's own provision loop on
+// its own seam), so none of the route's carrier checks apply — the daemon is
+// the carrier. Its other gates are the route's, re-checked live per call: the
+// session's row exists (a pending create included — the clone runs before the
+// row commits), the session's project licenses hook sandboxes
+// (hook_credentials.push), the clone URL is an HTTPS GitHub origin, and no
+// taint blocks it. The token is handed back only, never persisted: it crosses
+// the provisioner's own encrypted channel into the clone's environment.
+type PushCredentialSource interface {
+	// PushCredentialForProvision answers the credential for a clone of
+	// cloneURL — always the session's recorded origin by construction — while
+	// its session is still being provisioned. The clone authenticates as
+	// GitHub's token placeholder ("x-access-token") with the returned token.
+	PushCredentialForProvision(ctx context.Context, cloneURL string) (password string, err error)
+}
+
 // mintForProvision fills spec's callback fields for a kind that provisions a
 // sandbox, and returns the credential so the caller can revalidate it after
 // provisioning.
@@ -120,7 +143,16 @@ type CallbackRestorer interface {
 // comes back in UnavailableReason and the caller records it on the instance,
 // where every surface renders it.
 func mintForProvision(spec *ProvisionSpec, kind BackendKind, creds SandboxCredentials) SandboxCredential {
-	if !kind.InjectsSandboxCallback() {
+	injects := kind.InjectsSandboxCallback()
+	if !injects && kind == BackendHook {
+		// A provision_cmd hook sandbox is provisioned by the same machinery as
+		// ssh/sandbox — af clones the workspace, stages the binary and runs the
+		// supervised tunnel itself — so the callback is injected the same way.
+		// launch_cmd is the other hook form and gets nothing: its script owns
+		// the transport and the workspace.
+		injects = hookUsesProvisionCmd(spec.RepoRoot)
+	}
+	if !injects {
 		// This kind never had a callback; nothing is lost and nothing to say.
 		return SandboxCredential{}
 	}
@@ -148,7 +180,20 @@ func mintForProvision(spec *ProvisionSpec, kind BackendKind, creds SandboxCreden
 	// too late to keep a dead token out of the launched server's environment
 	// (#5571 W3.1, PR #5577 review).
 	spec.CallbackRevalidate = cred.Revalidate
+	// The provision-time credential seam rides the same gate: only a
+	// hook-provisioned clone reads it, and only the daemon implements it.
+	spec.PushCredentialSource, _ = creds.(PushCredentialSource)
 	return cred
+}
+
+// hookUsesProvisionCmd reports whether a BackendHook provision will run the
+// remote_hooks provision_cmd contract — the only hook form whose workspace af
+// provisions, so the only one a callback can be injected into. A repo config
+// that fails to resolve says false: the provision hits the same resolution and
+// reports its own error. A var so a test can place hook creates without files.
+var hookUsesProvisionCmd = func(repoRoot string) bool {
+	resolved, err := resolveRepoConfig(repoRoot)
+	return err == nil && resolved != nil && resolved.RemoteHooks != nil && resolved.RemoteHooks.UsesProvisionCmd()
 }
 
 // revalidateAfterProvision re-checks a credential once the sandbox it was minted
