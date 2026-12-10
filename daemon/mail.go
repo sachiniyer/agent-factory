@@ -48,6 +48,7 @@ const (
 	MailCrossProjectLead     = "a session cannot send or read mail outside its project"
 	MailBadRequestLead       = "invalid mail request"
 	MailDispatchedLead       = "@dispatched is not wired yet"
+	MailReservedTitleLead    = "session title collides with a reserved mail address"
 )
 
 // mailError is a refusal that carries its own HTTP status: rpcHandlerCtx
@@ -98,6 +99,33 @@ type mailRegistry struct {
 type mailBox struct {
 	store   *mail.Store
 	changed chan struct{}
+	// claimMu serializes a non-peek check's select-and-ack. Unhandled and
+	// MarkHandled lock the store separately, so without it two overlapping
+	// checks for the same caller — two long polls waking on the same send —
+	// could both read a message as unhandled and both return it (marking is
+	// idempotent), double-delivering one message to the same coordinator.
+	claimMu sync.Mutex
+}
+
+// claimUnhandled reads one address's unhandled mail and, when mark is set,
+// marks each returned message handled atomically — inside claimMu, so an
+// overlapping claim sees the marks rather than the same messages. A peek
+// (mark=false) takes no lock at all: it is a look, never a claim. The
+// long-poll wait stays outside this call: a waiter holds claimMu only while
+// querying.
+func (b *mailBox) claimUnhandled(addr string, filter mail.UnhandledFilter, mark bool) ([]mail.Message, error) {
+	if !mark {
+		return b.store.Unhandled(addr, filter), nil
+	}
+	b.claimMu.Lock()
+	defer b.claimMu.Unlock()
+	msgs := b.store.Unhandled(addr, filter)
+	for i := range msgs {
+		if err := b.store.MarkHandled(msgs[i].ID, addr); err != nil {
+			return nil, mailStoreError(err)
+		}
+	}
+	return msgs, nil
 }
 
 // mailStoreFor returns the repo's mailbox, opening it under <AF
@@ -180,6 +208,18 @@ func (s *controlServer) resolveMailCaller(sessionID, repoID, repoPath string) (m
 		}
 		if instance == nil && data != nil {
 			title = data.Title
+		}
+		// A session's mail identity IS its title, so a title spelling a
+		// reserved address — "human", a sender-only form (daemon, task:<id>),
+		// or a group — would stamp mail as the operator or a system sender and
+		// read mail that was never addressed to a session. The title grammar
+		// permits those spellings (mail/address.go documents them as creatable
+		// but unaddressable); the mailbox refuses the identity itself. "root"
+		// stays deliverable: whoever owns the title owns the address.
+		if title == "human" || mail.ValidateRecipient(title) != nil {
+			return mailCaller{}, &mailError{http.StatusConflict, fmt.Sprintf(
+				"%s: session title %q spells a reserved mail address — a session's title is its mail identity, and titles cannot change; recreate the session under another title to use mail",
+				MailReservedTitleLead, title)}
 		}
 		if repoID != "" || repoPath != "" {
 			want, err := mailRepoScope(repoID, repoPath)
@@ -491,13 +531,19 @@ func (s *controlServer) checkMail(ctx context.Context, req CheckMailRequest, res
 	filter := mail.UnhandledFilter{Types: types, From: req.From, Limit: req.Limit}
 
 	deadline := time.Now().Add(time.Duration(req.WaitMs) * time.Millisecond)
-	msgs := box.store.Unhandled(caller.addr, filter)
+	msgs, err := box.claimUnhandled(caller.addr, filter, !req.Peek)
+	if err != nil {
+		return err
+	}
 	for len(msgs) == 0 && req.WaitMs > 0 {
 		// Read the generation BEFORE re-querying: an append that lands between
 		// the query and the select has already closed this channel, so the
 		// select wakes immediately instead of sleeping through its own mail.
 		changed := s.manager.mailGeneration(caller.repoID)
-		msgs = box.store.Unhandled(caller.addr, filter)
+		msgs, err = box.claimUnhandled(caller.addr, filter, !req.Peek)
+		if err != nil {
+			return err
+		}
 		if len(msgs) > 0 {
 			break
 		}
@@ -519,13 +565,6 @@ func (s *controlServer) checkMail(ctx context.Context, req CheckMailRequest, res
 		case <-time.After(remaining):
 		case <-ctx.Done():
 			return ctx.Err()
-		}
-	}
-	if !req.Peek {
-		for i := range msgs {
-			if err := box.store.MarkHandled(msgs[i].ID, caller.addr); err != nil {
-				return mailStoreError(err)
-			}
 		}
 	}
 	resp.Messages = msgs

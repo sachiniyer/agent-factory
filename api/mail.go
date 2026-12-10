@@ -119,11 +119,30 @@ func mailSessionID(data *session.InstanceData) string {
 
 // --- routing & exit codes -------------------------------------------------------
 
-// callMailRoute reaches the local daemon's mailbox over the control socket,
-// starting the daemon when needed. Mail is local-only this PR: a remote
-// target is refused by mailVerbGuard before a call ever gets here.
+// callMailRoute reaches the local daemon's mailbox, starting the daemon when
+// needed. Mail is local-only this PR: a remote target is refused by
+// mailVerbGuard before a call ever gets here.
+//
+// CheckMail alone rides the HTTP socket rather than the control socket: it is
+// the one verb whose handler mutates the store — marking handled — AFTER a
+// wait that can run for minutes, and net/rpc cannot cancel an in-flight call
+// when the caller's connection dies. An interrupted `check --wait` over gob
+// would keep waiting, wake on the next send, and mark mail handled that
+// nobody read; the HTTP route ties the handler's context to the connection,
+// so a disconnect aborts the wait before the marks (Codex on #8248).
 var callMailRoute = func(method string, req, resp any) error {
-	return daemon.CallMail(method, req, resp)
+	if method != "CheckMail" {
+		return daemon.CallMail(method, req, resp)
+	}
+	if err := daemon.EnsureDaemon(); err != nil {
+		return err
+	}
+	client, err := apiclient.New()
+	if err != nil {
+		return err
+	}
+	defer client.CloseIdleConnections()
+	return client.CallMail(method, req, resp)
 }
 
 // mailVerbGuard refuses a remote target in-verb (classRefusedInVerb): the

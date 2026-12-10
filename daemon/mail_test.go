@@ -32,14 +32,44 @@ import (
 )
 
 type mailFixture struct {
-	cs      *controlServer
-	mgr     *Manager
-	repoA   string // the caller sessions' project
-	repoB   string // another project
-	me      *session.Instance
-	peer    *session.Instance
-	lurker  *session.Instance // same project, never a party to the mail
-	foreign *session.Instance // repoB's session
+	cs       *controlServer
+	mgr      *Manager
+	repoA    string // the caller sessions' project
+	repoB    string // another project
+	repoPath string
+	me       *session.Instance
+	peer     *session.Instance
+	lurker   *session.Instance // same project, never a party to the mail
+	foreign  *session.Instance // repoB's session
+}
+
+// mkSession registers a live session in a project. Running, not Ready:
+// LiveReady classifies ActivityIdle, and the empty-group tests need sessions
+// that are NOT idle by default.
+func (f *mailFixture) mkSession(t *testing.T, repoID, title string) *session.Instance {
+	t.Helper()
+	inst, err := session.NewInstance(session.InstanceOptions{Title: title, Path: f.repoPath, Program: "claude"})
+	require.NoError(t, err)
+	inst.SetStartedForTest(true)
+	inst.SetStatusForTest(session.Running)
+	f.mgr.mu.Lock()
+	f.mgr.instances[daemonInstanceKey(repoID, title)] = inst
+	f.mgr.mu.Unlock()
+	return inst
+}
+
+// persistRows writes a project's instances.json the way the real manager
+// does — refreshLocked re-derives the tracked set from disk, and an
+// unpersisted fixture row could be dropped by the first refresh.
+func (f *mailFixture) persistRows(t *testing.T, repoID string, insts ...*session.Instance) {
+	t.Helper()
+	var data []session.InstanceData
+	for _, i := range insts {
+		data = append(data, session.InstanceData{ID: i.ID, Title: i.Title, Path: f.repoPath, Status: session.Running})
+	}
+	raw, err := json.Marshal(data)
+	require.NoError(t, err)
+	require.NoError(t, config.LoadState().SaveInstances(repoID, raw))
 }
 
 func newMailFixture(t *testing.T) *mailFixture {
@@ -48,38 +78,13 @@ func newMailFixture(t *testing.T) *mailFixture {
 	mgr.readyOnce.Do(func() { close(mgr.ready) })
 	const repoB = "zz-other-project-0001"
 
-	f := &mailFixture{cs: &controlServer{manager: mgr}, mgr: mgr, repoA: repoA, repoB: repoB}
-	mk := func(repoID, title string) *session.Instance {
-		inst, err := session.NewInstance(session.InstanceOptions{Title: title, Path: repoPath, Program: "claude"})
-		require.NoError(t, err)
-		inst.SetStartedForTest(true)
-		// Running, not Ready: LiveReady classifies ActivityIdle, and the
-		// empty-group tests need sessions that are NOT idle by default.
-		inst.SetStatusForTest(session.Running)
-		mgr.mu.Lock()
-		mgr.instances[daemonInstanceKey(repoID, title)] = inst
-		mgr.mu.Unlock()
-		return inst
-	}
-	f.me = mk(repoA, "me")
-	f.peer = mk(repoA, "peer")
-	f.lurker = mk(repoA, "lurker")
-	f.foreign = mk(repoB, "foreign")
-
-	// Persist the rows the way the real manager does — refreshLocked
-	// re-derives the tracked set from disk, and an unpersisted fixture row
-	// could be dropped by the first refresh.
-	rows := func(insts ...*session.Instance) []byte {
-		var data []session.InstanceData
-		for _, i := range insts {
-			data = append(data, session.InstanceData{ID: i.ID, Title: i.Title, Path: repoPath, Status: session.Running})
-		}
-		raw, err := json.Marshal(data)
-		require.NoError(t, err)
-		return raw
-	}
-	require.NoError(t, config.LoadState().SaveInstances(repoA, rows(f.me, f.peer, f.lurker)))
-	require.NoError(t, config.LoadState().SaveInstances(repoB, rows(f.foreign)))
+	f := &mailFixture{cs: &controlServer{manager: mgr}, mgr: mgr, repoA: repoA, repoB: repoB, repoPath: repoPath}
+	f.me = f.mkSession(t, repoA, "me")
+	f.peer = f.mkSession(t, repoA, "peer")
+	f.lurker = f.mkSession(t, repoA, "lurker")
+	f.foreign = f.mkSession(t, repoB, "foreign")
+	f.persistRows(t, repoA, f.me, f.peer, f.lurker)
+	f.persistRows(t, repoB, f.foreign)
 	return f
 }
 
@@ -430,4 +435,95 @@ func TestMailSend_UnhandledCapNamesTheFix(t *testing.T) {
 	assert.Contains(t, err.Error(), "unhandled-message cap")
 	assert.Contains(t, err.Error(), "af mail list --unhandled")
 	assert.Equal(t, 507, mailHTTPStatus(t, err))
+}
+
+// A session titled after a reserved address — "human", or a sender-only
+// form like daemon / task:<id> — could otherwise stamp `from` as the
+// operator or a system sender and consume mail never addressed to a
+// session. The title grammar permits the spellings (Codex on #8248);
+// the mailbox refuses the identity itself, on sends AND reads.
+func TestMail_ReservedTitleCannotSendOrRead(t *testing.T) {
+	f := newMailFixture(t)
+	reserved := f.mkSession(t, f.repoA, "human")
+	senderOnly := f.mkSession(t, f.repoA, "daemon")
+	taskNamed := f.mkSession(t, f.repoA, "task:abc123")
+	root := f.mkSession(t, f.repoA, "root")
+	// refreshLocked re-derives tracked sessions from disk on the first RPC —
+	// persist every row before asserting.
+	f.persistRows(t, f.repoA, f.me, f.peer, f.lurker, reserved, senderOnly, taskNamed, root)
+
+	for _, bad := range []*session.Instance{reserved, senderOnly, taskNamed} {
+		err := f.sendErr(t, SendMailRequest{SessionID: bad.ID, To: "peer", Body: "x"})
+		require.Errorf(t, err, "%s send must be refused", bad.Title)
+		assert.Contains(t, err.Error(), MailReservedTitleLead)
+		assert.Equal(t, 409, mailHTTPStatus(t, err))
+
+		var check CheckMailResponse
+		err = f.cs.checkMail(context.Background(), CheckMailRequest{SessionID: bad.ID}, &check)
+		require.Errorf(t, err, "%s check must be refused", bad.Title)
+		assert.Contains(t, err.Error(), MailReservedTitleLead)
+	}
+	// "root" is a reserved TITLE, not a reserved address: whoever owns it is
+	// legitimately the repo's root address, so it keeps its mail identity.
+	got := f.send(t, SendMailRequest{SessionID: root.ID, To: "peer", Body: "from root"})
+	assert.Equal(t, "root", got.From)
+}
+
+// Two overlapping non-peek checks for the same caller must not both consume
+// one message: the select-and-ack is atomic per mailbox, so exactly one
+// claim returns it (Codex on #8248).
+func TestMailCheck_ClaimIsAtomic(t *testing.T) {
+	f := newMailFixture(t)
+
+	results := make(chan CheckMailResponse, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			var resp CheckMailResponse
+			_ = f.cs.checkMail(context.Background(), CheckMailRequest{SessionID: f.peer.ID, WaitMs: 2500}, &resp)
+			results <- resp
+		}()
+	}
+	time.Sleep(50 * time.Millisecond)
+	f.send(t, SendMailRequest{SessionID: f.me.ID, To: "peer", Body: "once only"})
+
+	total := 0
+	deadline := time.After(5 * time.Second)
+	for i := 0; i < 2; i++ {
+		select {
+		case resp := <-results:
+			total += len(resp.Messages)
+		case <-deadline:
+			t.Fatal("a waiting check never returned")
+		}
+	}
+	assert.Equal(t, 1, total, "exactly one of two overlapping claims may return a message")
+}
+
+// A check whose context is cancelled while it waits unwinds BEFORE marking —
+// the handler half of the disconnect fix; the transport half is the HTTP
+// socket wiring r.Context() to the connection (api/mail.go callMailRoute).
+func TestMailCheck_CancelledWaitMarksNothing(t *testing.T) {
+	f := newMailFixture(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		var resp CheckMailResponse
+		done <- f.cs.checkMail(ctx, CheckMailRequest{SessionID: f.peer.ID, WaitMs: 30000}, &resp)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		require.Error(t, err)
+		assert.ErrorIs(t, err, context.Canceled)
+	case <-time.After(3 * time.Second):
+		t.Fatal("a cancelled wait did not unwind")
+	}
+
+	// Mail arriving after the cancel must not be marked by the abandoned wait.
+	f.send(t, SendMailRequest{SessionID: f.me.ID, To: "peer", Body: "x"})
+	box, err := f.mgr.mailStoreFor(f.repoA)
+	require.NoError(t, err)
+	assert.Equal(t, 1, box.store.UnhandledCount(), "the cancelled check must not have marked the message")
 }
