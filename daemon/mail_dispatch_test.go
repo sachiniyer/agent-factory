@@ -8,7 +8,7 @@ package daemon
 //     refused naming `af mail send --to` (TestFinishDispatch_SessionlessIsRefused).
 //   - The open edges: create-with-prompt by a session/task, a send-prompt
 //     from a session/task, and a report_to's type=message re-dispatch
-//     (TestNoteSendDispatch_*, TestSendMailBriefRedispathces).
+//     (TestNoteSendDispatch_*, TestSendMailBriefRedispatches).
 //   - THE HARD RULE: notices fire ONLY for sessions holding an OPEN dispatch
 //     this code recorded — a pre-upgrade row with an effective report_to of
 //     `human` produces zero notices, ever
@@ -27,13 +27,17 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/mail"
 	"github.com/sachiniyer/agent-factory/session"
 )
 
 // mkReportSession is mkSession plus a stored report_to — the field every
 // row this codebase's create writes (or, for a pre-upgrade row test, the
-// field the read-time projection defaults).
+// field the read-time projection defaults). The row is persisted the same
+// way persistRows does: refreshLocked re-derives the tracked set from disk,
+// so an unpersisted fixture row is dropped by the first resolveActionSession
+// refresh — the caller resolution every mail verb runs.
 func (f *mailFixture) mkReportSession(t *testing.T, repoID, title, reportTo string) *session.Instance {
 	t.Helper()
 	inst, err := session.NewInstance(session.InstanceOptions{
@@ -45,6 +49,7 @@ func (f *mailFixture) mkReportSession(t *testing.T, repoID, title, reportTo stri
 	f.mgr.mu.Lock()
 	f.mgr.instances[daemonInstanceKey(repoID, title)] = inst
 	f.mgr.mu.Unlock()
+	f.persistTracked(t, repoID)
 	return inst
 }
 
@@ -67,12 +72,55 @@ func (f *mailFixture) mailTo(t *testing.T, repoID, addr string) []mail.Message {
 	return box.store.Unhandled(addr, mail.UnhandledFilter{})
 }
 
-// dropSession removes the row the way a kill does — the dispatch's session
-// leaving the tracked set IS the ended transition.
-func (f *mailFixture) dropSession(repoID, title string) {
+// persistTracked rewrites the repo's instances.json from the tracked set —
+// the same durable shape the manager's targeted writes leave.
+func (f *mailFixture) persistTracked(t *testing.T, repoID string) {
+	t.Helper()
+	f.mgr.mu.Lock()
+	var insts []*session.Instance
+	for key, inst := range f.mgr.instances {
+		if rid, _ := splitDaemonInstanceKey(key); rid == repoID {
+			insts = append(insts, inst)
+		}
+	}
+	f.mgr.mu.Unlock()
+	f.persistRows(t, repoID, insts...)
+}
+
+// dropSession removes the session the way a kill does — from the tracked set
+// AND from the persisted rows. The dispatch's session leaving both IS the
+// ended transition; a row left on disk is the unmaterialized case instead.
+func (f *mailFixture) dropSession(t *testing.T, repoID, title string) {
+	t.Helper()
+	f.dropSessionFromMemory(repoID, title)
+	f.unpersistRow(t, repoID, title)
+}
+
+// dropSessionFromMemory removes only the tracked instance — the shape a row
+// that failed to materialize takes: still persisted, absent from memory.
+func (f *mailFixture) dropSessionFromMemory(repoID, title string) {
 	f.mgr.mu.Lock()
 	delete(f.mgr.instances, daemonInstanceKey(repoID, title))
 	f.mgr.mu.Unlock()
+}
+
+// unpersistRow deletes one session's record from the repo's instances.json —
+// the disk half of a kill.
+func (f *mailFixture) unpersistRow(t *testing.T, repoID, title string) {
+	t.Helper()
+	raw, err := config.LoadRepoInstances(repoID)
+	require.NoError(t, err)
+	var rows []session.InstanceData
+	require.NoError(t, json.Unmarshal(raw, &rows))
+	var kept []session.InstanceData
+	for _, r := range rows {
+		if r.Title != title {
+			kept = append(kept, r)
+		}
+	}
+	out, err := json.Marshal(kept)
+	require.NoError(t, err)
+	require.NoError(t, config.LoadState().SaveInstances(repoID, out))
 }
 
 // simulateRestart drops the cached mailboxes and idle clocks: the next sweep
@@ -287,7 +335,7 @@ func (f *mailFixture) assertNoDispatch(t *testing.T, repoID, sessionID string) {
 // The re-dispatch edge: a type=message the recipient's own report_to sent
 // opens a fresh dispatch — superseding the open one — while the same send
 // from anyone else opens nothing.
-func TestSendMailBriefRedispathces(t *testing.T) {
+func TestSendMailBriefRedispatches(t *testing.T) {
 	f := newMailFixture(t)
 	worker := f.mkReportSession(t, f.repoA, "worker", "me")
 
@@ -324,7 +372,7 @@ func TestSweepDispatchNotices_NoDispatchNoNotice(t *testing.T) {
 	f := newMailFixture(t)
 
 	// An ended session with NO dispatch record — the pre-upgrade kill.
-	f.dropSession(f.repoA, "lurker")
+	f.dropSession(t, f.repoA, "lurker")
 	// An idle session with NO dispatch record — the pre-upgrade straggler.
 	f.peer.SetStatusForTest(session.Ready)
 
@@ -344,7 +392,7 @@ func TestSweepDispatchNotices_EndedOnceAndSurvivesRestart(t *testing.T) {
 	worker := f.mkReportSession(t, f.repoA, "worker", "me")
 	d := f.openDispatch(t, f.repoA, worker, "me", mail.DispatchViaCreate)
 
-	f.dropSession(f.repoA, "worker")
+	f.dropSession(t, f.repoA, "worker")
 	f.mgr.sweepDispatchNotices()
 
 	msgs := f.mailTo(t, f.repoA, "me")
@@ -419,12 +467,11 @@ func TestSweepDispatchNotices_IdleOnce(t *testing.T) {
 func TestSweepDispatchNotices_SkippedOrUnmaterializedDefers(t *testing.T) {
 	f := newMailFixture(t)
 	worker := f.mkReportSession(t, f.repoA, "worker", "me")
-	f.persistRows(t, f.repoA, f.me, f.peer, f.lurker, worker)
 	f.openDispatch(t, f.repoA, worker, "me", mail.DispatchViaCreate)
 
 	// Case 1: row still persisted, instance dropped from memory (failed to
 	// materialize) — defer, dispatch stays open, no notice.
-	f.dropSession(f.repoA, "worker")
+	f.dropSessionFromMemory(f.repoA, "worker")
 	f.mgr.sweepDispatchNotices()
 	assert.Empty(t, f.mailTo(t, f.repoA, "me"), "persisted row still exists — must defer, not report ended")
 	f.mustDispatch(t, f.repoA, worker.ID)
@@ -442,8 +489,8 @@ func TestSweepDispatchNotices_SkippedRepoDefers(t *testing.T) {
 	worker := f.mkReportSession(t, f.repoA, "worker", "me")
 	f.openDispatch(t, f.repoA, worker, "me", mail.DispatchViaCreate)
 
-	// Repo flagged skipped (corrupted load) + instance absent → defer.
-	f.dropSession(f.repoA, "worker")
+	// Repo flagged skipped (corrupted load) + session killed → defer.
+	f.dropSession(t, f.repoA, "worker")
 	f.mgr.mu.Lock()
 	f.mgr.skippedRepos = []SkippedRepo{{RepoID: f.repoA, Reason: SkippedRepoReasonCorruptedInstancesJSON}}
 	f.mgr.mu.Unlock()

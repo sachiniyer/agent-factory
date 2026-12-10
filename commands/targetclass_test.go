@@ -86,10 +86,13 @@ var verbTargetClass = map[string]string{
 	// The mailbox is local-only in #8235 PR 2: the store lives on this
 	// machine's daemon and the sandbox callback wiring is a later milestone,
 	// so each verb refuses a remote target itself (api/mail.go mailVerbGuard).
-	"af mail send":  classRefusedInVerb,
-	"af mail check": classRefusedInVerb,
-	"af mail list":  classRefusedInVerb,
-	"af mail show":  classRefusedInVerb,
+	"af mail send":    classRefusedInVerb,
+	"af mail check":   classRefusedInVerb,
+	"af mail list":    classRefusedInVerb,
+	"af mail show":    classRefusedInVerb,
+	"af mail done":    classRefusedInVerb,
+	"af mail failed":  classRefusedInVerb,
+	"af mail blocked": classRefusedInVerb,
 
 	"af quota":             classRouted,
 	"af daemon status":     classRouted, // the target's health route
