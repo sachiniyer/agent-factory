@@ -328,6 +328,14 @@ d=%s
 # allowlist but may spell a transport the session's credentials cannot
 # answer.
 gitc config --local --replace-all remote.origin.url %s
+# Suppress the checkout's own hooks PERSISTENTLY, not just for this script:
+# .git/hooks is image content — an executable prepare-commit-msg in the
+# snapshot would otherwise run as the remote user on every later commit in
+# the bound workspace (archive --push's snapshot commit included), which no
+# config rewrite can stop. /dev/null is never a directory, so this resolves
+# to "no hooks" for every git call in the workspace forever after — the same
+# state a fresh clone's sample-only hooks dir is in.
+gitc config --local --replace-all core.hooksPath /dev/null
 `, d, d, workspaceSeedGitcDef, b, git.SeedLeaseFileName, workspaceSeedLeaseRefusal, workspaceSeedConfigScrub, u)
 	if persistCmd != "" {
 		// Same credential-helper persistence the clone writes (#5571 W2.6),
@@ -341,8 +349,10 @@ gitc config --local --replace-all remote.origin.url %s
 	epilogue := fmt.Sprintf(`
 # Record what the image carried untracked — the baked build outputs —
 # so archive --push can keep them out of the snapshot commit instead of
-# publishing them (and any baked secrets) to origin.
-gitc ls-files --others --exclude-standard -z > "$gd/%s"
+# publishing them (and any baked secrets) to origin. NO --exclude-standard:
+# an ignored .env is image content too, and a session that later edits the
+# ignore rules must not resurrect it into the push as if it were new work.
+gitc ls-files --others -z > "$gd/%s"
 # A checked-out gitlink commit may name a URL the snapshot's submodule
 # config predates — sync before updating, or update asks the old remote for
 # a ref only the new one has. Both are best effort on purpose, matching the

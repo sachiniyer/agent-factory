@@ -35,6 +35,7 @@ func TestAdoptScriptScrubsEveryExecSurface(t *testing.T) {
 		".af-normalized", "mv -f",
 		"checkgitlinks", "\"$cdir/modules\"", "config.worktree",
 		"--replace-all remote.origin.url",
+		"--replace-all core.hooksPath /dev/null", "ls-files --others -z",
 		"set -C", // the atomic lease claim
 		"check-ref-format",
 		"af-seed-lease", "af-seed-untracked",
@@ -238,6 +239,9 @@ func TestAdoptWorkspaceSeedScrubsHostileConfig(t *testing.T) {
 		case "core.repositoryformatversion", "core.filemode", "core.bare",
 			"core.logallrefupdates", "core.ignorecase", "core.precomposeunicode",
 			"core.worktree",
+			// core.hooksPath is af's own post-rewrite suppression write,
+			// not a surviving plant — asserted to /dev/null below.
+			"core.hooksPath",
 			"remote.origin.url", "remote.origin.fetch":
 			return true
 		}
@@ -261,6 +265,9 @@ func TestAdoptWorkspaceSeedScrubsHostileConfig(t *testing.T) {
 	assert.Equal(t, "origin", gitIn(t, seed, "config", "--local", "branch.main.remote"))
 	assert.Equal(t, "+refs/heads/*:refs/remotes/origin/*",
 		gitIn(t, seed, "config", "--local", "remote.origin.fetch"))
+	// The planted hooksPath is gone AND the suppression is persistent:
+	// /dev/null is what every later git call in this workspace resolves.
+	assert.Equal(t, "/dev/null", gitIn(t, seed, "config", "--local", "--get", "core.hooksPath"))
 
 	// The per-worktree config got the same rewrite: the extension survives
 	// but the file it opens holds only allowlisted keys.
@@ -495,7 +502,9 @@ func TestAdoptWorkspaceSeedSubmoduleFailureIsAWarning(t *testing.T) {
 }
 
 // The adopt records which paths were untracked — the image's baked outputs —
-// so archive --push can keep them out of the snapshot commit.
+// so archive --push can keep them out of the snapshot commit. IGNORED paths
+// are recorded too: a session that later removes an ignore rule must not
+// resurrect an image file into the push as if it were new work.
 func TestAdoptWorkspaceSeedRecordsUntrackedBaseline(t *testing.T) {
 	origin, _, seed := newSeedRepo(t)
 	writeFile(t, seed, ".gitignore", "ignored/\n")
@@ -518,6 +527,46 @@ func TestAdoptWorkspaceSeedRecordsUntrackedBaseline(t *testing.T) {
 	gd := gitIn(t, seed, "rev-parse", "--absolute-git-dir")
 	raw, err := os.ReadFile(filepath.Join(gd, "af-seed-untracked"))
 	require.NoError(t, err)
-	assert.Equal(t, ".gitignore\x00baked.js\x00node_modules/dep/index.js\x00", string(raw),
-		"the NUL-separated untracked set — ignored paths were never baseline content")
+	assert.Equal(t, ".gitignore\x00baked.js\x00ignored/x\x00node_modules/dep/index.js\x00", string(raw),
+		"the NUL-separated untracked set — ignored paths are baseline content too")
+}
+
+// The checkout's .git/hooks is image content too: an executable hook planted
+// there survives any config rewrite, and the -c pin dies with the adopt
+// script — so suppression has to persist into the workspace for the agent-
+// server's later commits (archive --push's snapshot commit included).
+func TestAdoptWorkspaceSeedSuppressesSeedHooksPersistently(t *testing.T) {
+	origin, _, seed := newSeedRepo(t)
+	markers := t.TempDir()
+	fired := func(name string) string { return filepath.Join(markers, name) }
+
+	gd := gitIn(t, seed, "rev-parse", "--absolute-git-dir")
+	hooksDir := filepath.Join(gd, "hooks")
+	require.NoError(t, os.MkdirAll(hooksDir, 0o755))
+	for _, hook := range []string{"prepare-commit-msg", "post-checkout", "pre-commit", "commit-msg"} {
+		writeFile(t, hooksDir, hook, "#!/bin/sh\ntouch "+fired(hook)+"\n")
+		require.NoError(t, os.Chmod(filepath.Join(hooksDir, hook), 0o755))
+	}
+
+	w := &sandboxWorkspace{
+		shell: localShell{},
+		spec: ProvisionSpec{
+			CloneURL:      origin,
+			WorkspaceSeed: seed,
+			Branch:        "siyer/w11-seed",
+		},
+	}
+	require.NoError(t, w.adoptWorkspaceSeed(time.Minute, 10*time.Second))
+	for _, hook := range []string{"prepare-commit-msg", "post-checkout", "pre-commit", "commit-msg"} {
+		assert.NoFileExists(t, fired(hook), "no planted hook may run during the adopt")
+	}
+	assert.Equal(t, "/dev/null", gitIn(t, seed, "config", "--local", "--get", "core.hooksPath"),
+		"the suppression outlives the adopt: every later git call in the workspace resolves to no hooks")
+
+	// The agent-server's GitWorktree ops carry no -c pins — a plain commit in
+	// the bound workspace, exactly what SnapshotAndPushBranch does.
+	gitIn(t, seed, "commit", "--allow-empty", "-q", "-m", "snapshot")
+	for _, hook := range []string{"prepare-commit-msg", "pre-commit", "commit-msg"} {
+		assert.NoFileExists(t, fired(hook), "no planted hook may run on a later commit in the workspace")
+	}
 }
