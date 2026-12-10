@@ -1052,6 +1052,25 @@ function expiredTokenlessView(state: AppState, actions: Actions): HTMLElement {
  * pane and is only reparented when the selected session changes — so live events
  * that rebuild the rail never disturb the focused terminal.
  */
+/** The "Keys" appbar button (#8270): the pointer path into the `?` keys overlay.
+ *  It is desktop-only — on a phone the keybar is the input surface and there is
+ *  no `?` to press — so `hidden` tracks the appbar's phone breakpoint. `hidden`
+ *  is what appbarControls' emptiness check (hasContent) reads, which keeps the ⋯
+ *  disclosure empty and its trigger away at phone widths, rather than stranding
+ *  a menu whose only item is an invisible button. The caller constructs this
+ *  before appbarControls registers its own listener on the same query, so a
+ *  breakpoint flip updates the flag before the disclosure re-checks content. */
+export function keysOpenButton(phone: MediaQueryList, onPress: () => void) {
+  const el = h("button", { type: "button", class: "af-ghost af-keys-open" }, "Keys");
+  el.title = "Keyboard shortcuts";
+  el.setAttribute("aria-label", "Keyboard shortcuts");
+  el.addEventListener("click", onPress);
+  const syncHidden = () => { el.hidden = phone.matches; };
+  phone.addEventListener("change", syncHidden);
+  syncHidden();
+  return { el, dispose: () => phone.removeEventListener("change", syncHidden) };
+}
+
 export class AppShell {
   readonly el: HTMLElement;
   private readonly railCount: HTMLElement;
@@ -1107,6 +1126,7 @@ export class AppShell {
     this.actions.layoutChanged();
   }
   private readonly appControls: ReturnType<typeof appbarControls>;
+  private readonly keysButton: ReturnType<typeof keysOpenButton>;
   private readonly sessionsBody: HTMLElement;
   private readonly tasksPane: TasksPane;
   private readonly configPane: ConfigPane;
@@ -1327,13 +1347,11 @@ export class AppShell {
     this.navToggle.append(this.navBadge);
 
     // The Keys button (#8270): the mouse-side discovery path into the `?` keys
-    // overlay — a phone has no `?` to press, and a GUI never shows its keyboard
-    // model. It lives in the app controls group so the phone breakpoint folds it
-    // into the ⋯ disclosure with the rest of the secondary controls.
-    const keysBtn = h("button", { type: "button", class: "af-ghost af-keys-open" }, "Keys");
-    keysBtn.title = "Keyboard shortcuts";
-    keysBtn.setAttribute("aria-label", "Keyboard shortcuts");
-    keysBtn.addEventListener("click", () => {
+    // overlay — a GUI never shows its keyboard model. Desktop-only: on a phone
+    // the keybar is the input surface, so keysOpenButton hides it at the appbar's
+    // breakpoint and the ⋯ disclosure stays empty there. Constructed before
+    // appControls so its breakpoint listener is registered first.
+    this.keysButton = keysOpenButton(this.phone, () => {
       this.appControls.dismiss();
       this.actions.openKeys();
     });
@@ -1342,7 +1360,7 @@ export class AppShell {
     // syncPhone reparents the session controls.
     this.appControls = appbarControls([
       ...(this.installEl ? [this.installEl] : []),
-      keysBtn,
+      this.keysButton.el,
     ], this.phone, () => {}, () => {
       // The phone disclosure owns the carried session actions. A user dismissal
       // retires that state, unlike layout-driven programmatic closes.
@@ -1509,6 +1527,7 @@ export class AppShell {
     this.terminalChrome?.dispose();
     this.phone.removeEventListener("change", this.schedulePhoneSync);
     this.sessionFirst?.setActive(false);
+    this.keysButton.dispose();
     this.appControls.dispose();
     for (const menu of this.railMenus.values()) menu.dispose();
     applyProjectColor(this.el, null, themeSurfaces);

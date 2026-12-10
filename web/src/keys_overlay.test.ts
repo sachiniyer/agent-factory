@@ -18,8 +18,10 @@ import { runInNewContext } from "node:vm";
 import ts from "typescript";
 
 import { FakeEvent, installFakeDom, type FakeElement } from "./fakedom.js";
+import { appbarControls } from "./components.js";
 import { keysOverlay } from "./keys_overlay.js";
 import { KEY_BINDINGS, KEY_GROUPS, decideKey } from "./nav.js";
+import { keysOpenButton } from "./ui.js";
 
 const fakeEl = (el: HTMLElement): FakeElement => el as unknown as FakeElement;
 
@@ -120,6 +122,32 @@ test("the ? close listener is removed when the overlay closes", () => {
     handle.close();
     card.dispatchEvent(new FakeEvent("keydown", { key: "?" }));
     assert.equal(cancels, 0, "a detached overlay cannot fire its cancel again");
+  } finally {
+    restore();
+  }
+});
+
+test("the Keys appbar button is desktop-only: absent at 375px so the ⋯ disclosure stays empty", () => {
+  const { restore } = installFakeDom();
+  try {
+    // The appbar's own breakpoint, faked at a phone width — the #2458/#2227
+    // selftest specs assert the ⋯ trigger is hidden whenever the menu is empty.
+    const query = Object.assign(new EventTarget(), { matches: true }) as unknown as MediaQueryList;
+    const keys = keysOpenButton(query, () => {});
+    const menu = appbarControls([keys.el], query);
+    assert.equal(keys.el.hidden, true, "375px: a phone has no `?` — the button is absent");
+    assert.equal(menu.trigger.hidden, true,
+      "with its only item hidden the ⋯ trigger stays away, keeping the menu empty");
+    Object.assign(query, { matches: false });
+    query.dispatchEvent(new Event("change"));
+    assert.equal(keys.el.hidden, false, "desktop renders the button inline");
+    assert.equal(menu.trigger.hidden, true, "desktop shows controls inline, never the trigger");
+    Object.assign(query, { matches: true });
+    query.dispatchEvent(new Event("change"));
+    assert.equal(keys.el.hidden, true, "shrinking back to a phone width removes it again");
+    assert.equal(menu.trigger.hidden, true);
+    menu.dispose();
+    keys.dispose();
   } finally {
     restore();
   }

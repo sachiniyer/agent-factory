@@ -432,6 +432,7 @@ through to the agent unless a modal or menu handles them.
 The same reference lives inside the app: press `?` in navigation mode or click
 **Keys** in the app bar for the overlay, which the client generates from its own
 bindings table. With a terminal focused, `?` types into the terminal instead.
+The Keys button is desktop-only; on a phone the keybar is the input surface.
 
 The web view-cycle and split-pane chords are defined by the browser client;
 the TUI has its own [keyboard reference](tui.md).

@@ -7047,7 +7047,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "c1d60ad1e517";
+var CLIENT_VERSION = "e553481bacd6";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -19939,6 +19939,18 @@ function expiredTokenlessView(state, actions2) {
   }
   return scopeRecovery(h("main", { class: "af-login af-recovery af-recovery-login" }, ...children));
 }
+function keysOpenButton(phone, onPress) {
+  const el2 = h("button", { type: "button", class: "af-ghost af-keys-open" }, "Keys");
+  el2.title = "Keyboard shortcuts";
+  el2.setAttribute("aria-label", "Keyboard shortcuts");
+  el2.addEventListener("click", onPress);
+  const syncHidden = () => {
+    el2.hidden = phone.matches;
+  };
+  phone.addEventListener("change", syncHidden);
+  syncHidden();
+  return { el: el2, dispose: () => phone.removeEventListener("change", syncHidden) };
+}
 var AppShell = class {
   constructor(actions2, termHost2, modalHost2, installEl) {
     this.actions = actions2;
@@ -19992,16 +20004,13 @@ var AppShell = class {
     this.navBadge.setAttribute("aria-hidden", "true");
     this.navBadge.hidden = true;
     this.navToggle.append(this.navBadge);
-    const keysBtn = h("button", { type: "button", class: "af-ghost af-keys-open" }, "Keys");
-    keysBtn.title = "Keyboard shortcuts";
-    keysBtn.setAttribute("aria-label", "Keyboard shortcuts");
-    keysBtn.addEventListener("click", () => {
+    this.keysButton = keysOpenButton(this.phone, () => {
       this.appControls.dismiss();
       this.actions.openKeys();
     });
     this.appControls = appbarControls([
       ...this.installEl ? [this.installEl] : [],
-      keysBtn
+      this.keysButton.el
     ], this.phone, () => {
     }, () => {
       const panel = this.terminalChrome?.menu.panel;
@@ -20171,6 +20180,7 @@ var AppShell = class {
     this.actions.layoutChanged();
   }
   appControls;
+  keysButton;
   sessionsBody;
   tasksPane;
   configPane;
@@ -20323,6 +20333,7 @@ var AppShell = class {
     this.terminalChrome?.dispose();
     this.phone.removeEventListener("change", this.schedulePhoneSync);
     this.sessionFirst?.setActive(false);
+    this.keysButton.dispose();
     this.appControls.dispose();
     for (const menu of this.railMenus.values()) menu.dispose();
     applyProjectColor(this.el, null, themeSurfaces);
