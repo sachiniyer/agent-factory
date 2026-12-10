@@ -291,10 +291,13 @@ jobs:
 
       # The arm64 macOS legs pin macos-15 while GitHub migrates its floating
       # arm64 label to macOS 26 — a starved-capacity queue was cancelling legs
-      # that ran zero steps (#6631). The pin has teeth only in a required
-      # check, so it lives here with the other workflow-shape tests.
-      - name: Test the macOS image pin
-        run: node --test .github/scripts/macos-image-pin.test.js
+      # that ran zero steps (#6631), which is also why the leg is advisory for
+      # now (owner decision 2026-12-10). The pin, the continue-on-error stance
+      # and the verdict reader the auto-merger and release workflows consult
+      # have teeth only in a required check, so they live here with the other
+      # workflow-shape tests.
+      - name: Test the macOS CI helpers
+        run: node --test .github/scripts/macos-image-pin.test.js .github/scripts/macos-verdict.test.js
 
       # The container harness's own disk hygiene (#2133): cleanup must run on a
       # FAILING run, and every prune must be scoped to artifacts the harness
@@ -899,6 +902,15 @@ jobs:
   # ever executed on the OS we ship to. macOS-only defects reached users instead
   # of CI (#1918, #1916). This job closes that gap.
   #
+  # ADVISORY for now (owner decision 2026-12-10, #6631): GitHub's hosted macOS
+  # runners keep cancelling queued jobs before they start, so the leg goes red
+  # for no code reason. It still runs on the post-PR lanes and a genuinely red
+  # suite is still worth reading — the signal is kept — but it can never fail a
+  # gate: it is not in Build's `needs`, and `continue-on-error` keeps the run's
+  # own conclusion green when the leg fails or is starved. macos-verdict.js
+  # reads it for the advisory warnings in the auto-merger and the release
+  # workflows.
+  #
   # Core Go suite only: the *-container targets need Docker, which GitHub's macOS
   # runners do not have. Those stay on Linux.
   #
@@ -915,6 +927,11 @@ jobs:
     # migrates to macOS 26 (#6631); the pin test in Lint holds it until the
     # revisit.
     runs-on: macos-15
+    # Report-only while the runners starve (see the header above): a failed or
+    # cancelled leg reports `success` as its job conclusion and never reddens
+    # the run. The real outcome is in its steps, which is where macos-verdict.js
+    # reads it.
+    continue-on-error: true
     # macOS runner minutes bill at 10x Linux; a hung PTY/daemon test must not burn
     # a six-hour default. Sized from the go test budget below: see there.
     timeout-minutes: 45
@@ -1010,9 +1027,14 @@ jobs:
     name: ${{ inputs.probe && 'Build (skipped by probe)' || 'Build' }}
     runs-on: ubuntu-24.04
     # "Build" and "Lint" are this repo's only required checks (ruleset 14851503),
-    # so Build is where Test and Test (macOS) get their teeth — a new standalone
-    # job would gate nothing until someone edited the ruleset (see the same note on
-    # the auto-gate helper test above).
+    # so Build is where Test and the other listed jobs get their teeth — a new
+    # standalone job would gate nothing until someone edited the ruleset (see
+    # the same note on the auto-gate helper test above). Test (macOS) is
+    # deliberately NOT in `needs`: it is advisory for now (owner decision
+    # 2026-12-10, #6631) because GitHub's hosted macOS runners keep cancelling
+    # queued jobs before they start, so a failed, cancelled or starved leg must
+    # never fail this required check. It still runs and still reports — see the
+    # job above.
     #
     # `needs` ALONE is not enough, and this is the trap: a failed dependency leaves
     # Build SKIPPED, and a skipped required check does not fail — GitHub's docs are
@@ -1020,40 +1042,44 @@ jobs:
     # required check never goes red and the merge button stays live. (auto-gate.js
     # blocks anyway, since it demands conclusion === "success", but the native path
     # would not.) So: run ALWAYS, and fail loudly on any unsuccessful need. Now a
-    # red macOS job turns the REQUIRED check red instead of quietly skipping it.
+    # red systemd or perf job turns the REQUIRED check red instead of quietly
+    # skipping it.
     #
     # `skipped` is deliberately NOT a failure on a pull_request: macOS, systemd,
     # web-selftest and perf never run there (master and the nightly run them).
-    # Off-PR the step below demands they succeed, so a skip cannot impersonate
-    # a pass on master. A skipped *scope* job would be a different matter, but its
-    # only `if:` is the probe skip, and a probe skips Build too. Otherwise it skips
-    # only when the run itself is going away.
+    # Off-PR the step below demands the gated ones succeed — systemd and perf —
+    # so a skip cannot impersonate a pass on master. A skipped *scope* job would
+    # be a different matter, but its only `if:` is the probe skip, and a probe
+    # skips Build too. Otherwise it skips only when the run itself is going away.
     #
     # `&& !inputs.probe` keeps always() in force on every other event: `inputs`
     # is empty there, so the clause is true. A probe gates nothing, so Build has
     # nothing to stand in for, and running it would only spend a runner on
     # `go build` and repeat the probe's red Test as a second red row.
-    needs: [lint, test, test-systemd, test-macos, web, registry-free, web-selftest-scope, web-selftest, tui-driver-selftest, perf]
+    needs: [lint, test, test-systemd, web, registry-free, web-selftest-scope, web-selftest, tui-driver-selftest, perf]
     if: always() && !inputs.probe
     steps:
       - name: Gate on the jobs this check stands in for
         if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
         run: |
           echo "::error::A required job failed — failing Build so the required check goes RED rather than skipping."
-          # needs['test-macos'], not needs.test-macos: a hyphen in a property path is
-          # parsed as subtraction, so the dotted form silently yields an empty string.
-          echo "lint=${{ needs.lint.result }} test=${{ needs.test.result }} test-systemd=${{ needs['test-systemd'].result }} test-macos=${{ needs['test-macos'].result }} web=${{ needs.web.result }} registry-free=${{ needs['registry-free'].result }}"
+          # needs['test-systemd'], not needs.test-systemd: a hyphen in a property
+          # path is parsed as subtraction, so the dotted form silently yields an
+          # empty string.
+          echo "lint=${{ needs.lint.result }} test=${{ needs.test.result }} test-systemd=${{ needs['test-systemd'].result }} web=${{ needs.web.result }} registry-free=${{ needs['registry-free'].result }}"
           echo "web-selftest-scope=${{ needs['web-selftest-scope'].result }} web-selftest=${{ needs['web-selftest'].result }} tui-driver-selftest=${{ needs['tui-driver-selftest'].result }} perf=${{ needs.perf.result }}"
           exit 1
 
       # A skipped heavy job is fine on a pull_request (they verify master) but
       # must never pass for a verdict anywhere else: if the scope job said
-      # "heavy" and a job still ended skipped, something upstream broke.
+      # "heavy" and a job still ended skipped, something upstream broke. Test
+      # (macOS) is not here — it is advisory for now (see its job and the needs
+      # note above), so neither its red nor its absence can fail Build.
       - name: Heavy jobs must have run off-PR
-        if: needs.web-selftest-scope.outputs.heavy == 'true' && (needs.test-macos.result != 'success' || needs.test-systemd.result != 'success' || needs.perf.result != 'success')
+        if: needs.web-selftest-scope.outputs.heavy == 'true' && (needs['test-systemd'].result != 'success' || needs.perf.result != 'success')
         run: |
           echo "::error::A heavy job did not succeed on ${{ github.event_name }} — failing Build rather than letting a skip stand in for a pass."
-          echo "test-macos=${{ needs['test-macos'].result }} test-systemd=${{ needs['test-systemd'].result }} perf=${{ needs.perf.result }}"
+          echo "test-systemd=${{ needs['test-systemd'].result }} perf=${{ needs.perf.result }}"
           exit 1
 
       - uses: actions/checkout@v6

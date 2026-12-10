@@ -446,10 +446,17 @@ and `Web selftest` — run on a push to master, on the nightly schedule (04:37
 UTC), on `merge_group` and on `workflow_dispatch`, so a regression they catch
 is named on master (or in the merge queue) rather than blocking each PR.
 
-`Build` stays honest because it still lists every job in `needs`: on a PR an
-out-of-scope heavy job is `skipped` by design while `Build` runs; on any other
-event `Build` fails unless macOS, systemd and perf succeeded, so a skip can
-never stand in for a pass on master. A master push also runs
+`Build` stays honest because it still lists every gating job in `needs`: on a
+PR an out-of-scope heavy job is `skipped` by design while `Build` runs; on any
+other event `Build` fails unless systemd and perf succeeded, so a skip can
+never stand in for a pass on master. `Test (macOS)` is the deliberate
+exception — it is **advisory for now** (owner decision 2026-12-10,
+[#6631](https://github.com/sachiniyer/agent-factory/issues/6631)): GitHub's
+hosted macOS runners keep cancelling queued legs before they start, so the leg
+is out of `Build`'s `needs` and runs `continue-on-error`, and neither a red nor
+a cancelled leg can fail a required check. It still runs on the post-PR lanes,
+and `macos-verdict.js` feeds the advisory warnings in the auto-merger and the
+release workflows. A master push also runs
 `web-selftest.yml` directly (path-filtered), which is why `pr.yml` skips its own
 `Web selftest` call on `push` only. Push workflows cancel a superseded run
 (`concurrency` keyed on workflow + ref), so a burst of merges verifies the tip

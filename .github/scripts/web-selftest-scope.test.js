@@ -238,6 +238,12 @@ test("every job in pr.yml is listed in Build's needs", () => {
     // 26.04 runner must not hold every merge. Remove this exemption, and add the
     // job to Build's needs, when the leg is made blocking.
     if (id === "test-ubuntu-26") continue;
+    // Deliberately advisory (#6631, owner decision 2026-12-10): the macOS leg is
+    // report-only (continue-on-error) because GitHub's hosted macOS runners keep
+    // cancelling queued legs before they start, so it must not gate Build and a
+    // starved runner must not hold every merge. Remove this exemption, and add
+    // the job back to Build's needs, when macOS validation is re-enabled.
+    if (id === "test-macos") continue;
     assert.ok(needs.includes(id), `pr.yml job "${id}" is not in Build's needs, so it gates nothing`);
   }
 });
