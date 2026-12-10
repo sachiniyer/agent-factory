@@ -319,8 +319,8 @@ var mailSendCmd = &cobra.Command{
 	Long: "Store a mail message into the project's mailbox; \"stored\" is the whole delivery " +
 		"receipt — there is no delivered or read state to wait on.\n\n" +
 		"--to is a session title, root, human, or a group: @idle, @program:<name>. A message " +
-		"body comes from --body, --body-file, or --body-file - for stdin. The daemon stamps " +
-		"the sender from the caller's identity; there is no --from.",
+		"body comes from --body or --body-file <path>; --body-file - reads stdin. The daemon " +
+		"stamps the sender from the caller's identity; there is no --from.",
 	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		return runMail("af mail send", func() (any, error) {
