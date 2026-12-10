@@ -2846,7 +2846,7 @@ body[data-project-color] [data-af-theme="dark"] {
 /* The `?` keys overlay (#8270): the generated legend of the keyboard model. Rows
  * are kbd chips left, description right — a denser version of docs/web.md's
  * keyboard reference, drawn from the same KEY_BINDINGS decideKey reads. Its
- * header button is nav-link quiet: a keyboard glyph plus muted text, no border
+ * header button is nav-link quiet: a `?` keycap plus muted text, no border
  * or fill at rest, the shared appbar underline + ink on hover, and the generic
  * :focus-visible ring. The [hidden] override is required — the button's own
  * display would outrank the UA rule and un-hide it at phone widths. */

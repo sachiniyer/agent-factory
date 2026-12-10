@@ -98,7 +98,7 @@ under the `perf-baselines` artifact.
 | Metric | Mean | Min–max | SD | Budget |
 | --- | ---: | ---: | ---: | ---: |
 | raw_bytes | 1212950.000 | 1212950.000–1212950.000 | 0.000 | 1281826.800 |
-| gzip_bytes | 292447.000 | 292447.000–292447.000 | 0.000 | 307069.350 |
+| gzip_bytes | 292381.000 | 292381.000–292381.000 | 0.000 | 307000.050 |
 | lazy_raw_bytes | 397628.000 | 397628.000–397628.000 | 0.000 | 417509.400 |
 | lazy_gzip_bytes | 129634.000 | 129634.000–129634.000 | 0.000 | 136115.700 |
 | codeblocks_raw_bytes | 321641.000 | 321641.000–321641.000 | 0.000 | 337723.050 |
@@ -138,7 +138,7 @@ the 291,585.8 committed budget, after the web merges since (the recorded
 275,801/1,212,950 predates them). The `?` keys overlay (Refs
 #8270, branch `siyer/fix-8270-web-keys-help`: the KEY_BINDINGS table decideKey
 now dispatches on, the generated dialog and appbar Keys button, and their CSS)
-takes it to 1,270,597 raw / 292,447 gzip, +10,151 raw / +2,930 gzip over master.
+takes it to 1,270,167 raw / 292,381 gzip, +9,721 raw / +2,864 gzip over master.
 Comments do not ship (esbuild strips them), so the growth is feature code. The
 lazy sums wobble a few hundred bytes at the shared-chunk boundary; codeblocks
 and mermaid are byte-identical to master's. Only `gzip_bytes` moves, to the
