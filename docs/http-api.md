@@ -448,7 +448,7 @@ same value, so a payload can be read without consulting Go source:
 |---------|------|------------|
 | `status` | `status_name` | `running`, `ready`, `loading`, `deleting`, `dead`, `lost`, `archived` |
 | `liveness` | `liveness_name` | `running`, `ready`, `lost`, `dead`, `archived`, `limit-reached` |
-| `tabs[].kind` | `tabs[].kind_name` | `agent`, `shell`, `process`, `web`, `vscode` |
+| `tabs[].kind` | `tabs[].kind_name` | `agent`, `shell`, `process`, `web`, `vscode`, `docs` |
 
 The twins are **always present** — never omitted, even when the integer beside
 them is (`liveness` carries `omitempty`) — and they are derived by whichever
