@@ -145,26 +145,20 @@ func TestKillNeedsOperator_ExplicitKillRetriesOnce(t *testing.T) {
 // heal — the durable row's stable id cannot change back to the tombstoned
 // instance's — so its booking must retire as needs-operator on the first
 // attempt, not pace identical retries forever (#8265 review P2-1). A recreate
-// writing a same-title row between the committed tombstone and the record
-// delete is the refusal's real-world trigger.
+// writing a same-title row while the tombstone stood is the refusal's
+// real-world trigger.
 func TestFinishUserKill_DifferentInstanceIdentityRetires(t *testing.T) {
 	manager, repoID, _, inst, _ := archivedRecordFreeInstance(t, "id-mismatch")
-	restoreSeam := session.SetBeforeKillTeardownOriginRecheckForTest(func() {
-		data := inst.ToInstanceData().ForStorage()
-		data.ID = "a-different-stable-id"
-		data.UserKilled = true
-		raw, err := json.Marshal([]session.InstanceData{data})
-		require.NoError(t, err)
-		require.NoError(t, config.LoadState().SaveInstances(repoID, raw))
-	})
-	t.Cleanup(restoreSeam)
+	inst.MarkUserKilled()
+	data := inst.ToInstanceData().ForStorage()
+	data.ID = "a-different-stable-id"
+	data.UserKilled = true
+	raw, err := json.Marshal([]session.InstanceData{data})
+	require.NoError(t, err)
+	require.NoError(t, config.LoadState().SaveInstances(repoID, raw))
 
-	inst.SetBackend(&session.LocalBackend{})
-	_, err := manager.KillSession(KillSessionRequest{Title: "id-mismatch", RepoID: repoID})
-	require.NoError(t, err, "the explicit kill tolerates the identity mismatch")
-
-	// The tombstoned instance stays registered; the next poll's finishUserKill
-	// retries the delete against the same refusal and books it.
+	// The poll's finishUserKill tears the archive down cleanly, then the
+	// record delete finds the identity refusal and books it.
 	manager.RefreshStatuses()
 
 	require.NotNil(t, inst.KillNeedsOperator(),
