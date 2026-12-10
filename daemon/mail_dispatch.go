@@ -78,32 +78,65 @@ func (m *Manager) effectiveReportTo(repoID string, data session.InstanceData) st
 
 // --- the open edges -----------------------------------------------------------
 
-// noteCreateDispatch opens a dispatch on a just-committed create when the
-// session was handed a prompt by another session or a task — the "created
-// with a prompt" edge. A human's own create (no claim, no task provenance)
-// never dispatches: prompt or not, nobody is owed a report.
+// createDispatchOpens reports whether a committed create owes a dispatch —
+// the "created with a prompt" edge. The create carried a prompt AND a
+// session claim, a sandbox stamp, or a task id claimed it: a human's own
+// create never dispatches even when it carries a prompt, and TaskOrigin
+// ALONE claims nothing (every task delivery carries TaskID; TaskOrigin by
+// itself only marks daemon-internal automation, same rule as
+// openSendDispatch).
 //
-// Failures are logged, never returned: the session itself already committed
-// and refusing the create over bookkeeping would strand the prompt.
-func (m *Manager) noteCreateDispatch(repoID string, data session.InstanceData, req CreateSessionRequest) {
+// The create must also have DELIVERED: a nil-error PromptNotDelivered
+// verdict is the one provable miss — opening a lane for work the worker
+// never received mints false idle/ended notices (Codex on #8254). Every
+// other verdict is ambiguous and keeps its dispatch, the same rule
+// dispatchUndelivered applies on the send edge.
+func createDispatchOpens(req CreateSessionRequest, data session.InstanceData) bool {
 	if req.Prompt == "" {
-		return
+		return false
 	}
-	// Session claim, sandbox stamp, or task id — TaskOrigin ALONE is not a
-	// claim: every task delivery carries TaskID, and TaskOrigin by itself
-	// only marks daemon-internal automation (same rule as openSendDispatch).
 	if req.SessionID == "" && req.createdBySandbox == "" && req.TaskID == "" {
-		return
+		return false
 	}
 	if data.ID == "" || data.ReportTo == "" {
 		// A create this code wrote always stamps both; the guard only keeps
 		// a hypothetical unreportable row from minting an unanswerable record.
-		return
+		return false
 	}
-	m.openDispatchFor(repoID, mail.Dispatch{
+	return data.LastPromptDeliveryStatus != session.PromptNotDelivered
+}
+
+// createDispatchBox resolves the mailbox a qualifying create's dispatch
+// record needs — BEFORE the commit critical section, so the open/load cost
+// never runs under m.mu. nil means no dispatch owed (createDispatchOpens)
+// or the mailbox is unreachable (logged; the create commits regardless).
+func (m *Manager) createDispatchBox(repoID string, req CreateSessionRequest, data session.InstanceData) *mailBox {
+	if !createDispatchOpens(req, data) {
+		return nil
+	}
+	box, err := m.mailStoreFor(repoID)
+	if err != nil {
+		log.WarningLog.Printf("mail dispatch: cannot open %q's mailbox for a dispatch record: %v", repoID, err)
+		return nil
+	}
+	return box
+}
+
+// recordCreateDispatch appends the create edge's dispatch through an
+// already-open mailbox. It runs INSIDE createSession's commit critical
+// section — the prompt transported before registration, so the record must
+// exist before a FinishDispatch's resolveActionSession (which takes the
+// same m.mu) can see the worker; a post-commit open leaves a
+// finish-then-open gap that reports unlinked and mints a stale lane (Codex
+// on #8254). Failures are logged, never returned: the session itself is
+// already committed and bookkeeping cannot uncommit it.
+func (m *Manager) recordCreateDispatch(box *mailBox, data session.InstanceData) {
+	if _, _, err := box.store.OpenDispatch(mail.Dispatch{
 		SessionID: data.ID, Title: data.Title,
 		ReportTo: data.ReportTo, Via: mail.DispatchViaCreate,
-	})
+	}); err != nil {
+		log.WarningLog.Printf("mail dispatch: could not record a dispatch for %q: %v", data.Title, err)
+	}
 }
 
 // openSendDispatch records the send edge's dispatch on the RESOLVED target

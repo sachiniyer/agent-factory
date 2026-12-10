@@ -270,7 +270,7 @@ func TestFinishDispatch_BadReportKeepsDispatch(t *testing.T) {
 // when a session, a sandbox stamp, or a task id claimed the create — a
 // human's own create never dispatches even when it carries a prompt, and
 // TaskOrigin alone (daemon-internal automation) claims nothing.
-func TestNoteCreateDispatch_OpensOnlyForClaimedPromptedCreates(t *testing.T) {
+func TestCreateDispatchOpens_OnlyForClaimedPromptedCreates(t *testing.T) {
 	f := newMailFixture(t)
 	data := func(title string) session.InstanceData {
 		inst := f.mkReportSession(t, f.repoA, title, "")
@@ -280,31 +280,41 @@ func TestNoteCreateDispatch_OpensOnlyForClaimedPromptedCreates(t *testing.T) {
 	}
 
 	// A human create with a prompt: no claim — no dispatch.
-	humanData := data("human-create")
-	f.mgr.noteCreateDispatch(f.repoA, humanData, CreateSessionRequest{Prompt: "work"})
-	f.assertNoDispatch(t, f.repoA, humanData.ID)
+	assert.False(t, createDispatchOpens(CreateSessionRequest{Prompt: "work"}, data("human-create")))
 
 	// Daemon-internal automation: TaskOrigin with no TaskID is not a claim.
-	autoData := data("auto-create")
-	f.mgr.noteCreateDispatch(f.repoA, autoData, CreateSessionRequest{Prompt: "work", TaskOrigin: true})
-	f.assertNoDispatch(t, f.repoA, autoData.ID)
+	assert.False(t, createDispatchOpens(CreateSessionRequest{Prompt: "work", TaskOrigin: true}, data("auto-create")))
 
-	// A session-claimed create with a prompt opens.
-	instSess := f.mkReportSession(t, f.repoA, "sess-create", "me")
-	f.mgr.noteCreateDispatch(f.repoA, instSess.ToInstanceData(), CreateSessionRequest{Prompt: "work", SessionID: f.me.ID})
-	d := f.mustDispatch(t, f.repoA, instSess.ID)
+	// The provable miss: a nil-error PromptNotDelivered verdict means the
+	// worker never received the prompt — no lane mints (Codex on #8254).
+	undelivered := data("missed-create")
+	undelivered.LastPromptDeliveryStatus = session.PromptNotDelivered
+	assert.False(t, createDispatchOpens(CreateSessionRequest{Prompt: "work", SessionID: f.me.ID}, undelivered))
+
+	// An ambiguous verdict keeps its dispatch — the work may have landed.
+	ambiguous := data("unverified-create")
+	ambiguous.LastPromptDeliveryStatus = session.PromptCouldNotConfirm
+	assert.True(t, createDispatchOpens(CreateSessionRequest{Prompt: "work", SessionID: f.me.ID}, ambiguous))
+
+	// A session-claimed create with a delivered prompt opens.
+	box, err := f.mgr.mailStoreFor(f.repoA)
+	require.NoError(t, err)
+	sessData := data("sess-create")
+	sessData.LastPromptDeliveryStatus = session.PromptDelivered
+	assert.True(t, createDispatchOpens(CreateSessionRequest{Prompt: "work", SessionID: f.me.ID}, sessData))
+	f.mgr.recordCreateDispatch(box, sessData)
+	d := f.mustDispatch(t, f.repoA, sessData.ID)
 	assert.Equal(t, mail.DispatchViaCreate, d.Via)
 	assert.Equal(t, "me", d.ReportTo)
 
 	// A task-spawned create with a prompt opens.
-	instTask := f.mkReportSession(t, f.repoA, "task-create", "me")
-	f.mgr.noteCreateDispatch(f.repoA, instTask.ToInstanceData(), CreateSessionRequest{Prompt: "work", TaskOrigin: true, TaskID: "task9"})
-	f.mustDispatch(t, f.repoA, instTask.ID)
+	taskData := data("task-create")
+	taskData.LastPromptDeliveryStatus = session.PromptDelivered
+	assert.True(t, createDispatchOpens(CreateSessionRequest{Prompt: "work", TaskOrigin: true, TaskID: "task9"}, taskData))
 
 	// No prompt on the create — nothing to answer for.
-	instIdle := f.mkReportSession(t, f.repoA, "noprompt-create", "me")
-	f.mgr.noteCreateDispatch(f.repoA, instIdle.ToInstanceData(), CreateSessionRequest{SessionID: f.me.ID})
-	f.assertNoDispatch(t, f.repoA, instIdle.ID)
+	idleData := data("noprompt-create")
+	assert.False(t, createDispatchOpens(CreateSessionRequest{SessionID: f.me.ID}, idleData))
 }
 
 // A send-prompt from a session or a task opens a dispatch on the resolved
