@@ -2693,6 +2693,9 @@
           "task.dropped_events": {
             "ok": "Daemon-owned watch-delivery history (#4357): the supervisor advances it only when the per-minute source cap discards an event, and task.AddTaskChecked clears any client-supplied value. A surface setting it would forge loss that did not occur."
           },
+          "task.target_lost_refusals": {
+            "ok": "Daemon-owned delivery history (#8150): the delivery path advances it only on a Lost/Dead target refusal, stamps last_run_status \"target-lost\" at the threshold, and task.AddTaskChecked clears any client-supplied value. A surface setting it would forge the backoff state."
+          },
           "task.sandbox_owner": {
             "ok": "Daemon-owned provenance (#5571 W3.5): the daemon stamps the sandbox session that created a task, and task.AddTaskChecked clears any client-supplied value. No client surface sets it; a client that could would forge which credential a task's deliveries are held to."
           },
@@ -2754,6 +2757,9 @@
           },
           "task.dropped_events": {
             "ok": "Daemon-owned watch-delivery history (#4357): the supervisor advances it only when the per-minute source cap discards an event, and task.AddTaskChecked clears any client-supplied value. A surface setting it would forge loss that did not occur."
+          },
+          "task.target_lost_refusals": {
+            "ok": "Daemon-owned delivery history (#8150): the delivery path advances it only on a Lost/Dead target refusal, stamps last_run_status \"target-lost\" at the threshold, and task.AddTaskChecked clears any client-supplied value. A surface setting it would forge the backoff state."
           },
           "task.sandbox_owner": {
             "ok": "Daemon-owned provenance (#5571 W3.5): the daemon stamps the sandbox session that created a task, and task.AddTaskChecked clears any client-supplied value. No client surface sets it; a client that could would forge which credential a task's deliveries are held to."
@@ -3107,6 +3113,9 @@
         },
         "task.dropped_events": {
           "ok": "Daemon-owned watch-delivery history (#4357): the supervisor advances it only when the per-minute source cap discards an event, and task.AddTaskChecked clears any client-supplied value. A surface setting it would forge loss that did not occur."
+        },
+        "task.target_lost_refusals": {
+          "ok": "Daemon-owned delivery history (#8150): the delivery path advances it only on a Lost/Dead target refusal, stamps last_run_status \"target-lost\" at the threshold, and task.AddTaskChecked clears any client-supplied value. A surface setting it would forge the backoff state."
         },
         "task.sandbox_owner": {
           "ok": "Daemon-owned provenance (#5571 W3.5): the daemon stamps the sandbox session that created a task, and task.AddTaskChecked clears any client-supplied value. No client surface sets it; a client that could would forge which credential a task's deliveries are held to."

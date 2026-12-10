@@ -23,7 +23,7 @@ import (
 // clobbering a concurrent edit another client made to a different field.
 //
 // Only the user-editable fields are patchable. The daemon-owned LastRunAt,
-// LastRunStatus, and DroppedEvents fields and the immutable CreatedAt never
+// LastRunStatus, DroppedEvents, and TargetLostRefusals fields and the immutable CreatedAt never
 // appear here — their dedicated writers remain canonical, and preserving them
 // is now inherent to the merge (the record starts from the on-disk copy).
 //
@@ -89,9 +89,10 @@ func (u TaskUpdate) IsEmpty() bool {
 func (u TaskUpdate) ApplyTo(t Task) Task { return u.apply(t) }
 
 // apply merges the non-nil fields of u onto t and returns the result. It never
-// touches CreatedAt, LastRunAt, LastRunStatus, or DroppedEvents, so a merge onto
+// touches CreatedAt, LastRunAt, LastRunStatus, DroppedEvents, or TargetLostRefusals, so a merge onto
 // the freshly-loaded record preserves those daemon-owned values automatically.
 func (u TaskUpdate) apply(t Task) Task {
+	prevTarget, prevProject, prevHost := t.TargetSession, t.ProjectPath, t.Host
 	if u.Name != nil {
 		t.Name = *u.Name
 	}
@@ -136,6 +137,21 @@ func (u TaskUpdate) apply(t Task) Task {
 	// write now canonicalizes what it is about to store, so the record cannot
 	// persist a value the two sides would read differently.
 	t.canonicalizeTargetSession()
+	// A retarget starts a fresh lost-target count (#8150): TargetLostRefusals
+	// is consecutive history about the session deliveries were refused by, so
+	// aiming the task at a different session — likely how the operator
+	// recovered from the marker — must not carry the old target's refusals
+	// against the new one, and the next fire gets its probe now rather than
+	// after the old window ends. Delivery resolves a target by (host, repo,
+	// title), so a project_path or host rebind is a retarget even when the
+	// title text survives — and "rebind" uses the same filesystem-identity
+	// notion as the RepoID overwrite below, so a spelling-only reassertion
+	// keeps the count too. Same-target reassertions keep the count.
+	if (u.TargetSession != nil && t.TargetSession != CanonicalTargetSession(prevTarget)) ||
+		(u.ProjectPath != nil && !sameProjectPathReassertion(prevProject, *u.ProjectPath)) ||
+		(u.Host != nil && t.Host != prevHost) {
+		t.TargetLostRefusals = 0
+	}
 	t.canonicalizeOnComplete()
 	// Drop a cap the merged record can no longer carry, unless this patch set it
 	// explicitly (#1892). A partial patch that only moves the trigger or the
@@ -232,7 +248,7 @@ func DiffTask(old, cur Task) TaskUpdate {
 // The merged task is validated (ValidateTrigger, plus the program enum when the
 // patch sets Program) before it is written, so a patch that would leave the task
 // in an invalid state is rejected. Daemon-owned fields (LastRunAt/LastRunStatus/
-// DroppedEvents) and CreatedAt are never patchable — their dedicated store
+// DroppedEvents/TargetLostRefusals) and CreatedAt are never patchable — their dedicated store
 // operations remain canonical (#731/#1215). Returns the not-found error when no
 // task with the given id exists.
 // UpdateTask applies a field-level patch. expect optionally asserts, inside the
