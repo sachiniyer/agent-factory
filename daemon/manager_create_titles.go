@@ -423,9 +423,7 @@ func (m *Manager) nextAvailableTitleLocked(repoID, repoPath, baseTitle, program 
 	// Shape errors belong to the base, not to any candidate's availability.
 	// Validate once before the suffix walk so controls do not burn all 10,000
 	// rungs and whitespace cannot turn into a punctuation-only "   -2" title.
-	// allowReserved stays true here because a base of "root" deliberately skips
-	// the reserved bare candidate and resolves to "root-2" below.
-	if err := m.validateTitleShapeLocked(repoPath, baseTitle, namespace, true); err != nil {
+	if err := m.validateTitleShapeLocked(repoPath, baseTitle, namespace); err != nil {
 		return "", err
 	}
 	// Session records are not the only thing that can make a candidate unusable
@@ -457,7 +455,7 @@ func (m *Manager) nextAvailableTitleLocked(repoID, repoPath, baseTitle, program 
 			skipped = append(skipped, heldRung{title: candidate, holder: strings.Join(holders, ", ")})
 			continue
 		}
-		err := m.validateTitleAvailableLocked(repoID, repoPath, candidate, program, namespace, false, diskData, inPlace)
+		err := m.validateTitleAvailableLocked(repoID, repoPath, candidate, program, namespace, diskData, inPlace)
 		if err == nil {
 			m.logHeldSuffixWalkLocked(baseTitle, candidate, skipped)
 			return candidate, nil

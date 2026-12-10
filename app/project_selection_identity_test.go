@@ -47,7 +47,6 @@ func projectSelectionHome(t *testing.T) *home {
 	t.Cleanup(SetAllReposSnapshotFetcherForTest(func(context.Context) ([]session.InstanceData, error) {
 		return nil, nil
 	}))
-	h.appConfig.RootAgents = map[string]config.RootAgentConfig{}
 	resizeHome(h, 120, 40)
 	return h
 }

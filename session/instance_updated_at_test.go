@@ -78,7 +78,6 @@ func TestUpdatedAtUnchangedWritesAndCaches(t *testing.T) {
 		"reorder unchanged":    func(i *Instance) { require.NoError(t, i.ReorderTab(1, 1)) },
 		"rejected title":       func(i *Instance) { i.started = true; require.Error(t, i.SetTitle("different")) },
 		"empty evidence":       func(i *Instance) { i.ClearIdleEvidence() },
-		"root snapshot":        func(i *Instance) { i.ReconcileRootRecreateContext(RootRecreateContextNone) },
 		"failed tab checkpoint": func(i *Instance) {
 			_, err := i.CloseTabByIDWithCommit("web", func(InstanceData) error { return fmt.Errorf("disk unavailable") })
 			require.Error(t, err)

@@ -197,16 +197,91 @@ func resetRemovedBacklogWarnings() {
 	removedBacklogWarned.Clear()
 }
 
+// RemovedRootAgentMessage is the human sentence every root-agent refusal and
+// warning shares (#8247): the feature is gone, its config keys are inert, and
+// `af config migrate` deletes them. Keeping the wording in one constant keeps
+// `af config set`'s refusal and the load warning consistent.
+const RemovedRootAgentMessage = "the root agent was removed (#8247); the root_agents and [root_agent] config keys are inert — run `af config migrate` to drop them"
+
+// RemovedRootAgentError is the `af config set`/`unset` refusal for both keys.
+// SettableConfigKeyError would have reported them as unknown; this names why.
+func RemovedRootAgentError() error {
+	return errors.New(RemovedRootAgentMessage)
+}
+
+// removedRootAgentWarned memoizes the once-per-source warning. A personal
+// project layer is loaded per project on daemon start, so each project's file
+// is its own source and warns on its own load.
+var removedRootAgentWarned sync.Map
+
+// LegacyRootAgentsKey is the removed path-keyed root-agent map's config key.
+const LegacyRootAgentsKey = "root_agents"
+
+// removedRootAgentKey reports whether a canonical config key belongs to the
+// removed root agent — the whole root_agents map or anything under
+// [root_agent]. Dotted spellings (root_agent.enabled) name the same removal.
+func removedRootAgentKey(key string) bool {
+	switch {
+	case key == LegacyRootAgentsKey || strings.HasPrefix(key, LegacyRootAgentsKey+"."):
+		return true
+	case key == "root_agent" || strings.HasPrefix(key, "root_agent."):
+		return true
+	}
+	return false
+}
+
+// warnRemovedRootAgent fires the once-per-source upgrade warning when a decoded
+// global config still declares either root-agent key, in any spelling the
+// source shape records. A [root_agent] table counts on presence alone — the
+// file asked for the feature even with defaults — while [root_agents] needs a
+// real entry, matching how the legacy feature defined "configured".
+func warnRemovedRootAgent(shape map[string]any, source string) {
+	present := false
+	if table, ok := shape["root_agent"].(map[string]any); ok && table != nil {
+		present = true
+	}
+	if entries, ok := shape[LegacyRootAgentsKey].(map[string]any); ok && len(entries) > 0 {
+		present = true
+	}
+	if !present {
+		return
+	}
+	warnRemovedRootAgentAt(source)
+}
+
+// warnRemovedRootAgentValue is warnRemovedRootAgent for the personal project
+// loader, which strips [root_agent] from its own presence shape.
+func warnRemovedRootAgentValue(value any, source string) {
+	if _, ok := value.(map[string]any); ok {
+		warnRemovedRootAgentAt(source)
+	}
+}
+
+func warnRemovedRootAgentAt(source string) {
+	if _, seen := removedRootAgentWarned.LoadOrStore(source, struct{}{}); seen {
+		return
+	}
+	log.WarningLog.Printf("%s: %s; the stale setting is ignored during upgrade", source, RemovedRootAgentMessage)
+}
+
+// resetRemovedRootAgentWarnings clears the once-per-source memo for tests.
+func resetRemovedRootAgentWarnings() {
+	removedRootAgentWarned.Clear()
+}
+
 // removedKeyError returns the migration error for a canonical config key a
-// removed feature owned — auto_yes, or anything under [backlog] — or nil when
-// the key is live. The set/unset paths call it once instead of enumerating
-// tombstones.
+// removed feature owned — auto_yes, anything under [backlog], or either
+// root-agent key (#8247) — or nil when the key is live. The set/unset paths
+// call it once instead of enumerating tombstones.
 func removedKeyError(key string) error {
 	if key == "auto_yes" {
 		return RemovedAutoYesError()
 	}
 	if removedBacklogKey(key) {
 		return RemovedBacklogError()
+	}
+	if removedRootAgentKey(key) {
+		return RemovedRootAgentError()
 	}
 	return nil
 }

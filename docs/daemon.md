@@ -44,10 +44,7 @@ paragraph because it's why `af` doesn't corrupt itself:
   preserve push where work could be lost). A sandbox whose reachability cannot be
   determined — an outage, a timeout — is left intact and retried with backoff: unreachable is
   not dead, so a network outage never replaces it. A relaunch that is attempted and fails is
-  reported and retried, not replaced. The always-on [root agent](configuration.md#root-agents-always-ensured)
-  is re-created rather than re-spawned — its record is replaced, but its recorded
-  conversation and its tabs are carried across, so it comes back on the same
-  context with the same tab strip. Nothing else ever stands in for that
+  reported and retried, not replaced. Nothing else ever stands in for that
   conversation — not the newest one in the checkout, which may be your own, and
   not one started inside the root after a `/clear`, which af does not follow.
   When that conversation cannot be resumed (for Claude, when no transcript store

@@ -57,9 +57,7 @@ Sometimes you don't want a new worktree — you want an agent in the repo you're
 already sitting in, on the branch you already have checked out. `af sessions
 create --here` (alias `--in-place`) does exactly that: the agent runs in the
 repo root at its current branch, **no worktree or branch is created**, and
-killing the session never removes your working tree or branch. This is also how
-the always-on [root agent](configuration.md#root-agents-always-ensured)
-attaches to a repo.
+killing the session never removes your working tree or branch.
 
 ## Local and remote
 

@@ -72,21 +72,6 @@ func TestProvenShellGrammarRecognizesPathnameExpansion(t *testing.T) {
 	}
 }
 
-func TestScrubLogRecognizesRootAgentProgramShellField(t *testing.T) {
-	r := &redactor{}
-	r.noteRepoRoot(siblingLeakRepo)
-	command := "cd " + siblingLeakRepo + "${SUBDIR:+/$SUBDIR}"
-	line := "ensured root agent for " + siblingLeakRepo + " (in-place, program " + strconv.Quote(command) + ")"
-
-	got := r.scrubLog(line)
-	if strings.Contains(got, "ConfidentialClient") {
-		t.Fatalf("root-agent program log field leaked its private path: %s", got)
-	}
-	if want := "program \"cd [repo:1]${SUBDIR:+/$SUBDIR}\""; !strings.Contains(got, want) {
-		t.Errorf("scrubbed log lost root-agent program shape, want %q in %q", want, got)
-	}
-}
-
 func TestScrubbersRecognizePercentEncodedURIPathSeparator(t *testing.T) {
 	r := &redactor{}
 	r.noteRepoRoot(siblingLeakRepo)

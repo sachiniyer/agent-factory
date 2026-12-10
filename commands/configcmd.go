@@ -125,10 +125,6 @@ Settable keys:
   default_accounts.<agent>   registered account name a new session for that agent runs as
   session_env_passthrough    compact JSON array of exact environment variable names
   sandbox_agent_config       compact JSON array of agent:file entries (claude:settings.json, claude:CLAUDE.md, claude:.claude.json, codex:config.toml, codex:AGENTS.md) placed in a sandbox session's account scope
-  root_agents                compact JSON object keyed by repository path
-  root_agent                 compact JSON object with enabled and optional program
-  root_agent.enabled         true | false
-  root_agent.program         full command string for the singleton root agent
   keys                       compact JSON object of TUI action-to-key rebinds
   web                        compact JSON object of browser-terminal display preferences
   web.terminal_font_size_phone   number in [4, 32] — xterm font size at the phone breakpoint (default 6.5)
@@ -214,7 +210,7 @@ With --project <id-or-path> the value is written to a registered project's
 machine-local config instead of the global file, as a personal override that
 beats the checked-in in-repo value on this machine and is never committed. Only
 the preference keys the manifest admits per project are accepted there
-(default_program, program_overrides, program_overrides.<agent>, default_accounts, default_accounts.<agent>, root_agent, root_agent.enabled, root_agent.program, branch_prefix, on_archive_command, limit_account_candidates, account_handoff, account_handoff.<leaf>); a global-only key
+(default_program, program_overrides, program_overrides.<agent>, default_accounts, default_accounts.<agent>, branch_prefix, on_archive_command, limit_account_candidates, account_handoff, account_handoff.<leaf>); a global-only key
 is rejected with the location it actually belongs to. One caveat: a
 per-project branch_prefix is accepted and stored but ignored for now — the
 global prefix applies to every project until #4539 lands the real feature.
@@ -226,8 +222,6 @@ Examples:
   af config set auto_update false
   af config set appearance dark
   af config set session_env_passthrough '["HTTP_PROXY","NO_PROXY"]'
-  af config set root_agent.enabled true --project .
-  af config set root_agent.program "codex --profile work" --project .
   af config set keys '{"quit":"Q"}'
   af config set web.terminal_font_size_phone 8
   af config set web.terminal_font_size_desktop 14
@@ -513,7 +507,7 @@ func projectConfigEffectNotice(key string) string {
 	case config.IsAccountHandoffKey(config.CanonicalConfigKey(key)):
 		return projectAccountHandoffNotice
 	case config.KeyEffectClass(key) == config.EffectNextDaemonStart:
-		return projectConfigRestartNotice(key)
+		return projectConfigRestartNotice()
 	case key == "on_archive_command":
 		return "saved. It applies to archive operations in this project from now on."
 	default:
@@ -521,9 +515,8 @@ func projectConfigEffectNotice(key string) string {
 	}
 }
 
-func projectConfigRestartNotice(key string) string {
-	notice := "note: af and the daemon read config at startup — restart them to apply (same as a hand-edit)"
-	return config.WithRootAgentAdoptionNotice(key, notice)
+func projectConfigRestartNotice() string {
+	return "note: af and the daemon read config at startup — restart them to apply (same as a hand-edit)"
 }
 
 // echoValue renders a just-set value for the `set <key> = <value>` echo. An

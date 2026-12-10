@@ -53,7 +53,6 @@ const (
 	runtimeActionNotStarted
 	runtimeActionNotLimitReached
 	runtimeActionBusy
-	runtimeActionRootHandoff
 	runtimeActionPendingHandoffMission
 	runtimeActionRebuildTeardownPending
 	runtimeActionHandoffNotRunning
@@ -180,25 +179,6 @@ func (v LifecycleView) refuseRuntimeAction(action RuntimeAction) runtimeActionRe
 			return runtimeActionBusy
 		}
 	case RuntimeActionHandoff:
-		// The reserved root agent is the daemon's own singleton: it is re-ensured
-		// when it dies, so swapping its agent out from under the daemon is not a
-		// thing that can be committed to. This is checked FIRST, and here rather
-		// than at a caller, for two different reasons.
-		//
-		// First over the others because it is permanent. A busy row says "try again
-		// in a moment"; root will never become eligible, and sending the user back
-		// to retry a thing that cannot work is the worse of the two answers.
-		//
-		// Here rather than at a caller because the daemon used to hold this rule
-		// alone, next to its own call into this function. The TUI asks this
-		// predicate and nothing else before opening the handoff picker, so it
-		// believed root was eligible and only surfaced the refusal after the user
-		// had picked an agent and confirmed the swap (#2436). A rule each caller has
-		// to remember separately is one a caller will forget; this is the question
-		// they already share.
-		if IsReservedTitle(v.Title) {
-			return runtimeActionRootHandoff
-		}
 		// An unresolved mission from the LAST handoff (#4429). Its replacement
 		// fence settles on the incoming runtime's liveness, so the op axis below
 		// is OpNone and cannot speak for this obligation — and a second handoff
@@ -282,8 +262,6 @@ func (r runtimeActionRefusal) Error() string {
 		return fmt.Sprintf("session %q is not blocked on a usage limit", v.Title)
 	case runtimeActionBusy:
 		return fmt.Sprintf("session %q is busy (%v); try again in a moment", v.Title, v.Status)
-	case runtimeActionRootHandoff:
-		return fmt.Sprintf("session %q is the daemon-managed root agent and cannot be handed off", v.Title)
 	case runtimeActionPendingHandoffMission:
 		// The remedies come from the same predicates the daemon routes on,
 		// shared with the off-box swap refusal (pendingHandoffMissionRemedy),

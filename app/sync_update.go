@@ -186,14 +186,6 @@ func (m *home) updateInstanceFromSnapshot(inst *session.Instance, d session.Inst
 	if inst.ReconcileLostRestoreWait(wait) {
 		changed = true
 	}
-	// Same shape for the re-created-root notice (#2629): it appears when the
-	// daemon heals a root and clears when any client opens that session's pane,
-	// both while the liveness sits at Ready. Reconciling it here is what makes an
-	// already-open rail drop the note once the user has actually looked, instead
-	// of showing it until the next restart.
-	if inst.ReconcileRootRecreateContext(d.RootRecreateContext) {
-		changed = true
-	}
 	// Backends without user-managed tabs (the off-box docker/ssh/sandbox/hook
 	// runtimes) have a tab list their runtime owns: the agent tab, plus any
 	// metadata-only external web tabs the daemon admits (#3062). There is no

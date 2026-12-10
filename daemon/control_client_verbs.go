@@ -240,7 +240,7 @@ func RestoreSession(req RestoreSessionRequest) (string, error) {
 }
 
 // DeleteProject asks the daemon to delete a project (#1735): archive its live
-// sessions (restorable), tear down any in-place ones, and drop its root_agents
+// sessions (restorable), and tear down any in-place ones.
 // opt-in. Returns how many sessions were archived and how many were torn down.
 func DeleteProject(req DeleteProjectRequest) (DeleteProjectResponse, error) {
 	var resp DeleteProjectResponse

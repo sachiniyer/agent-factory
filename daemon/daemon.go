@@ -720,10 +720,9 @@ func runDaemon(cfg *config.Config, upgradeTransactionID string) (retErr error) {
 
 	// Start task automation only after the control server is up and restore has
 	// finished: a task firing immediately loops back through our own socket and
-	// needs a ready manager. Revalidate every persisted target first. In
-	// particular, root-agent policy takes effect on this daemon start, so a root
-	// task accepted under the previous config must not be armed when the new
-	// policy can no longer materialize it. One preflight owns both cron and watch:
+	// needs a ready manager. Revalidate every persisted target first: a task
+	// accepted under a previous config or daemon generation must not be armed
+	// when its target can no longer materialize. One preflight owns both cron and watch:
 	// on failure neither starts, and one actionable log replaces a permanent
 	// per-fire retry loop (#2646).
 	var taskArmErr error
@@ -789,7 +788,6 @@ func runDaemon(cfg *config.Config, upgradeTransactionID string) (retErr error) {
 	if err := manager.lifecycle.markReady(); err != nil {
 		close(stopCh)
 		wg.Wait()
-		manager.waitRootAgentCreatesForShutdown()
 		return fmt.Errorf("failed to mark daemon ready: %w", err)
 	}
 	log.InfoLog.Printf("daemon ready")

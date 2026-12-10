@@ -212,8 +212,12 @@ func TestKillSessionInPlaceDoesNotDeleteRepoRoot(t *testing.T) {
 	runGitTest(t, repoPath, "commit", "-m", "user work")
 	branch := strings.TrimSpace(runGitTest(t, repoPath, "rev-parse", "--abbrev-ref", "HEAD"))
 
+	// Title "root" deliberately: an in-place session created by the old root
+	// code carried that exact title, and #8247 pins that a later kill treats
+	// it like every other --here session — no special root teardown, no
+	// touching the user's checkout.
 	data, err := manager.CreateSession(context.Background(), CreateSessionRequest{
-		Title:    "inplace",
+		Title:    "root",
 		RepoPath: repoPath,
 		Program:  "claude",
 		InPlace:  true,
@@ -230,7 +234,7 @@ func TestKillSessionInPlaceDoesNotDeleteRepoRoot(t *testing.T) {
 		t.Fatalf("write scratch: %v", err)
 	}
 
-	if _, err := manager.KillSession(KillSessionRequest{Title: "inplace", RepoID: repo.ID}); err != nil {
+	if _, err := manager.KillSession(KillSessionRequest{Title: "root", RepoID: repo.ID}); err != nil {
 		t.Fatalf("kill of in-place session: %v", err)
 	}
 
@@ -246,5 +250,5 @@ func TestKillSessionInPlaceDoesNotDeleteRepoRoot(t *testing.T) {
 	}
 	// The user's branch must survive — the session never created it.
 	runGitTest(t, repoPath, "rev-parse", "--verify", "refs/heads/"+branch)
-	assertNoSessionRecord(t, repo.ID, "inplace")
+	assertNoSessionRecord(t, repo.ID, "root")
 }

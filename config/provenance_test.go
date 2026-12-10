@@ -247,32 +247,6 @@ gemini = "repo/gemini"
 	assert.False(t, ok, "a missing map leaf must not masquerade as an empty configured value")
 }
 
-func TestResolveGlobalConfigPreservesLegacyRootAgentsAndReportsEachPath(t *testing.T) {
-	setupProvenanceTest(t, `
-schema_version = 1
-
-[root_agents."/work/one"]
-program = "codex"
-
-[root_agents."/work/two"]
-program = "claude"
-`)
-
-	resolved, err := ResolveGlobalConfig()
-	require.NoError(t, err)
-	require.Len(t, resolved.RootAgents, 2)
-	assert.Equal(t, "codex", resolved.RootAgents["/work/one"].Program)
-	assert.Equal(t, "claude", resolved.RootAgents["/work/two"].Program)
-
-	value := requireResolvedValue(t, resolved, "root_agents")
-	for _, path := range []string{"/work/one", "/work/two"} {
-		origin, present := value.Origins[path]
-		require.True(t, present)
-		assert.Equal(t, SourceGlobal.String(), origin.Layer)
-		assert.Equal(t, "root_agents[\""+path+"\"]", origin.KeyPath)
-	}
-}
-
 func TestResolveConfigExplainsLegacyAndExplicitEmptyRepoValue(t *testing.T) {
 	repoRoot := setupProvenanceTest(t, "schema_version = 1\ndefault_program = \"claude\"\n")
 	writeLegacyRepoConfig(t, RepoIDFromRoot(repoRoot), &RepoConfig{

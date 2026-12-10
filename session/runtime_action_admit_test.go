@@ -30,7 +30,6 @@ func runtimeActionAdmissionViews() map[string]LifecycleView {
 		"dead":             {Title: "s", Liveness: LiveDead, Started: true},
 		"limit":            {Title: "s", Liveness: LiveLimitReached, Started: true},
 		"limit-unstarted":  {Title: "s", Liveness: LiveLimitReached},
-		"reserved-root":    {Title: RootSessionTitle, Liveness: LiveRunning, Started: true},
 		"mission-pending":  {Title: "s", Liveness: LiveRunning, Started: true, PendingHandoffMission: true},
 		"teardown-pending": {Title: "s", Liveness: LiveRunning, Started: true, RebuildTeardownPending: true},
 	}
@@ -93,10 +92,6 @@ func TestRuntimeActionRefusalText(t *testing.T) {
 	err := swap.ValidateRuntimeAction(RuntimeActionRestoreArchived)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "committed account swap")
-
-	root := LifecycleView{Title: RootSessionTitle, Liveness: LiveRunning, Started: true}
-	require.EqualError(t, root.ValidateRuntimeAction(RuntimeActionHandoff),
-		`session "root" is the daemon-managed root agent and cannot be handed off`)
 
 	running := LifecycleView{Title: "s", Liveness: LiveRunning, Started: true}
 	require.EqualError(t, running.ValidateRuntimeAction(RuntimeActionRecoverLost),

@@ -27,9 +27,9 @@ func parseConfig(data []byte, prettyConfigPath string) (*Config, error) {
 }
 
 // parseConfigForConversion is the frozen JSON reader on the one path that is
-// about to replace config.json with config.toml. The conversion emits one
-// write-aware root_agents notice after its atomic TOML write; suppressing the
-// generic read-only notice here avoids two contradictory warnings.
+// about to replace config.json with config.toml. The removal notice the TOML
+// load right after emits covers any stale root-agent keys; suppressing the
+// read-only notice here avoids two contradictory warnings.
 func parseConfigForConversion(data []byte, prettyConfigPath string) (*Config, error) {
 	return parseConfigJSON(data, prettyConfigPath, false, false)
 }
@@ -55,7 +55,7 @@ func parseConfigJSON(data []byte, prettyConfigPath string, warnRootAgents, warnS
 		warnRemovedAutoYes(metadata.shape, "config file "+prettyConfigPath)
 		warnRemovedBacklog(metadata.shape, "config file "+prettyConfigPath)
 		if warnRootAgents {
-			warnLegacyRootAgents(metadata.shape, prettyConfigPath)
+			warnRemovedRootAgent(metadata.shape, "config file "+prettyConfigPath)
 		}
 		warnLegacyConfigAliases(metadata.shape, prettyConfigPath, FormatJSON)
 	}
@@ -125,7 +125,7 @@ func parseConfigTOML(data []byte, prettyConfigPath string) (*Config, error) {
 		config.Appearance = migratedAppearance(metadata.shape)
 		warnRemovedAutoYes(metadata.shape, "config file "+prettyConfigPath)
 		warnRemovedBacklog(metadata.shape, "config file "+prettyConfigPath)
-		warnLegacyRootAgents(metadata.shape, prettyConfigPath)
+		warnRemovedRootAgent(metadata.shape, "config file "+prettyConfigPath)
 		warnLegacyConfigAliases(metadata.shape, prettyConfigPath, FormatTOML)
 	}
 	warnUnknownTomlKeys(decodedData, prettyConfigPath)

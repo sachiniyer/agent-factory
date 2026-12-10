@@ -346,17 +346,6 @@ func TestConfigListExplainJSONContainsEveryProjectResolution(t *testing.T) {
 	}
 }
 
-func TestConfigListExplainLabelsRootAgentMigrationShapes(t *testing.T) {
-	_, _ = setupConfigExplainCommandTest(t, "schema_version = 1\n")
-	t.Chdir(t.TempDir())
-	setConfigListReadFlags(t, "", true, false)
-
-	output, err := runConfigListForTest(t)
-	require.NoError(t, err)
-	assert.Contains(t, output, "root_agents: legacy path map")
-	assert.Contains(t, output, "root_agent: current project profile")
-}
-
 func TestConfigExplainPreservesSelectedPathSpellingForEverySourceReference(t *testing.T) {
 	container := t.TempDir()
 	realParent := filepath.Join(container, "real")
@@ -405,10 +394,9 @@ codex = "repo/codex"
 	repo, err := config.RepoFromPath(repoRoot)
 	require.NoError(t, err)
 	wantPaths := map[string]string{
-		config.SourceGlobal.String():         filepath.Join(home, config.TomlConfigFileName),
-		config.SourceLegacyRepo.String():     filepath.Join(home, "repos", repo.ID, config.ConfigFileName),
-		config.SourceRepoShared.String():     filepath.Join(repoRoot, config.InRepoConfigDirName, config.TomlConfigFileName),
-		string(config.RootAgentSourceLegacy): filepath.Join(home, config.TomlConfigFileName),
+		config.SourceGlobal.String():     filepath.Join(home, config.TomlConfigFileName),
+		config.SourceLegacyRepo.String(): filepath.Join(home, "repos", repo.ID, config.ConfigFileName),
+		config.SourceRepoShared.String(): filepath.Join(repoRoot, config.InRepoConfigDirName, config.TomlConfigFileName),
 	}
 	assertSource := func(layer, path string) {
 		t.Helper()

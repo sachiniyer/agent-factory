@@ -374,23 +374,15 @@ type Config struct {
 	// only for the same reason as Appearance — a cloned repository must not
 	// choose the operator's display settings.
 	Web WebConfig `json:"web,omitempty" toml:"web,omitempty"`
-	// RootAgents opts specific repositories into an always-ensured "root"
-	// session (#1106): for each entry the daemon creates a reserved session
-	// titled "root" in-place at the repo root (the `af sessions create
-	// --here` shape — no worktree or branch is created, and killing it never
-	// touches the working tree) and re-creates it if its tmux vanishes.
-	// Keys are repository paths (a leading ~ is expanded); values configure
-	// the agent profile. Deliberately GLOBAL-ONLY and default-empty: an
-	// in-repo config must never be able to opt a machine into an always-on
-	// agent just by being cloned.
+	// RootAgents held the removed always-ensured root agent's per-repo opt-ins
+	// (#1106, removed in #8247). The field remains so a config that still
+	// declares the map keeps loading; nothing reads it. `af config migrate`
+	// drops the key.
 	RootAgents map[string]RootAgentConfig `json:"root_agents,omitempty" toml:"root_agents,omitempty"`
-	// RootAgent is the canonical singleton root-agent profile (#2216 Phase 6),
-	// the successor to the path-keyed RootAgents map. As a GLOBAL default it
-	// applies to registered projects only (never by scanning disk for repos);
-	// the built-in Enabled=false keeps root agents opt-in. A per-project personal
-	// override (ProjectConfig.RootAgent) and the legacy RootAgents entries layer
-	// with it in config.ResolveRootAgent. Its structured value is accepted as
-	// compact JSON by `af config set root_agent`.
+	// RootAgent held the removed singleton root-agent profile (#2216 Phase 6,
+	// removed in #8247). The field remains so a config that still declares
+	// [root_agent] keeps loading; nothing reads it. `af config migrate` drops
+	// the table.
 	RootAgent RootAgent `json:"root_agent,omitempty" toml:"root_agent,omitempty"`
 	// LimitPatterns optionally overrides, per agent, the built-in usage-limit
 	// banner-detection regex (#1146) so drifting vendor banners can be patched
@@ -680,14 +672,21 @@ func (c *Config) KeymapOverrides() map[string][]string {
 	return c.keyOverrides
 }
 
-// RootAgentConfig is the per-repo agent profile for an always-ensured root
-// session (#1106).
+// RootAgentConfig is the per-repo agent profile of the removed always-ensured
+// root agent (#1106, removed in #8247). The type remains only so a config file
+// that still carries a [root_agents] entry keeps loading; nothing reads it.
 type RootAgentConfig struct {
-	// Program is the command the root session runs. Unlike default_program
-	// it may be a full command string; a bare agent enum name (e.g.
-	// "claude") still resolves through program_overrides like any session
-	// program. Empty selects the default root profile: the repo's resolved
-	// "claude" command with --dangerously-skip-permissions ensured.
+	// Program is the command the root session ran. Inert since #8247.
+	Program string `json:"program,omitempty" toml:"program,omitempty"`
+}
+
+// RootAgent is the singleton root-agent profile of the removed [root_agent]
+// table (#2216 Phase 6, removed in #8247). The type remains only so a global or
+// personal-project config that still declares the table keeps loading; nothing
+// reads it. Enabled deliberately lacks omitempty — it always had, so an old
+// file's `enabled = false` round-trips exactly.
+type RootAgent struct {
+	Enabled bool   `json:"enabled" toml:"enabled"`
 	Program string `json:"program,omitempty" toml:"program,omitempty"`
 }
 

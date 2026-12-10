@@ -193,42 +193,6 @@ func TestCreateSessionCheckpointKeepsFirstWriteBareIdentity(t *testing.T) {
 	}
 }
 
-// TestEnsureRootAgentsCreatesRootAtBareCloneWorktree is the BOOT-time half of
-// the #3361 identity rule: the registered checkout remains the root agent's
-// in-place workspace, while its row and daemon key use the bare repository's
-// identity. TestEnsureRootAgentsReattributesBareCloneWorktreeCreate
-// (rootagent_reattribution_test.go) is its ensure-cadence twin; the two must
-// agree on both halves, which is the parity #3299 owns.
-func TestEnsureRootAgentsCreatesRootAtBareCloneWorktree(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
-	seen := installOptionsRecordingBackend(t)
-	_, bare, worktree := setupBareCloneWorktree3358(t)
-
-	project := registerTestProject(t, worktree)
-	writePersonalRootAgent(t, project.ID, "enabled = true\nprogram = \"/opt/bare-root\"")
-	manager, err := NewManager(config.DefaultConfig())
-	if err != nil {
-		t.Fatalf("NewManager: %v", err)
-	}
-	manager.ensureRootAgentsAndWait()
-
-	if len(*seen) != 1 {
-		t.Fatalf("enabled bare-clone worktree project got %d creates, want 1", len(*seen))
-	}
-	if got := (*seen)[0].Path; got != worktree {
-		t.Fatalf("root workspace = %q, want registered worktree %q", got, worktree)
-	}
-	if got := (*seen)[0].Program; got != "/opt/bare-root" {
-		t.Fatalf("root program = %q, want personal program", got)
-	}
-	manager.mu.Lock()
-	root := manager.instances[daemonInstanceKey(config.RepoIDFromRoot(bare), session.RootSessionTitle)]
-	manager.mu.Unlock()
-	if root == nil {
-		t.Fatalf("root not keyed under bare repository identity %s", config.RepoIDFromRoot(bare))
-	}
-}
-
 // TestWarnLegacyBareCloneTasksNamesStrandedAutomation pins the #3358 review
 // finding on the AUTOMATION half of the identity transition. A task created
 // from a bare clone's linked worktree before the fix retained the unrelated

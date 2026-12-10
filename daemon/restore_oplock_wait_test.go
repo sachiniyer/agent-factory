@@ -323,13 +323,12 @@ func TestRestore_DeleteFenceRaisedDuringTheOpLockWaitRefusesTheRestore(t *testin
 
 			mutationReached := make(chan struct{})
 			resumeDelete := make(chan struct{})
-			orig := deregisterRootAgents
-			deregisterRootAgents = func(...string) ([]string, error) {
+			deleteProjectPreMutationHookForTest = func() error {
 				close(mutationReached)
 				<-resumeDelete
-				return nil, errors.New("forced stop before mutation")
+				return errors.New("forced stop before mutation")
 			}
-			t.Cleanup(func() { deregisterRootAgents = orig })
+			t.Cleanup(func() { deleteProjectPreMutationHookForTest = nil })
 
 			deleteDone := make(chan error, 1)
 			go func() {

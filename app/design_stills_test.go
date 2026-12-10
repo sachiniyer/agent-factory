@@ -184,7 +184,7 @@ func TestDesignDriverScenes(t *testing.T) {
 					}
 				case "confirmation-external", "confirmation-reused":
 					impact := &session.WorktreeCleanupImpact{RemoveWorktree: scene == "confirmation-reused"}
-					h.confirmAction(killConfirmMessage(inst.Title, "", false, impact), nil)
+					h.confirmAction(killConfirmMessage(inst.Title, "", impact), nil)
 				case "interactive-help":
 					h.showHelpScreen(helpTypeInteractive{}, nil)
 				case "sandbox-restore":
@@ -196,7 +196,7 @@ func TestDesignDriverScenes(t *testing.T) {
 					pane.HandleKeyPress(tea.KeyMsg{Type: tea.KeyTab})
 					pane.HandleKeyPress(tea.KeyMsg{Type: tea.KeyRight})
 				case "confirmation":
-					h.confirmAction(killConfirmMessage(inst.Title, "", false, &session.WorktreeCleanupImpact{RemoveWorktree: true, DeleteBranch: true}), nil)
+					h.confirmAction(killConfirmMessage(inst.Title, "", &session.WorktreeCleanupImpact{RemoveWorktree: true, DeleteBranch: true}), nil)
 				case "confirmation-scroll":
 					// A destructive confirm whose risk text overflows the window:
 					// the body pages, the footer counts what is hidden in each

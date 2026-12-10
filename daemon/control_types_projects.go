@@ -12,11 +12,9 @@ import (
 // DeleteProjectRequest asks the daemon to delete a project — a repo grouping of
 // sessions (#1735). Every regular live session is archived (worktree relocated,
 // branch/state preserved, restorable via RestoreArchived); in-place/external
-// sessions are torn down. The repo's root_agents opt-in is removed, as is any
-// durable registration whose root matches RepoPath, and the always-on root agent
-// (if any) is stopped. The user's real git repo is never touched. Restoring an
-// archived session makes the repo active again, but does not restore its
-// registration or root opt-in.
+// sessions are torn down, as is any durable registration whose root matches
+// RepoPath. The user's real git repo is never touched. Restoring an archived
+// session makes the repo active again, but does not restore its registration.
 //
 // RepoPath is the repo root (the stable project id clients group by:
 // worktree.repo_path). RepoID is the precomputed id; when either is omitted the
@@ -47,8 +45,8 @@ type DeleteProjectResponse struct {
 	// ArchivedCount is how many live sessions were archived (restorable).
 	ArchivedCount int `json:"archived_count"`
 	// KilledCount is how many live sessions could not be archived and were torn
-	// down instead — only in-place/external worktrees (the root agent, `--here`
-	// sessions), whose kill never touches the user's tree or branch.
+	// down instead — only in-place/external worktrees (`--here` sessions),
+	// whose kill never touches the user's tree or branch.
 	KilledCount int `json:"killed_count"`
 	// Deregistered reports whether the durable project record was removed.
 	Deregistered bool `json:"deregistered"`

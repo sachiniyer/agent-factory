@@ -147,7 +147,7 @@ func opIsTeardown(op InFlightOp) bool {
 // a worktree the daemon cannot reach, and Restore's live recheck would refuse
 // — both verbs fail on press exactly like the #2500 fence above, so the flag
 // hides them for the outage's duration while Kill stays available.
-func lifecycleActionFor(id, title string, liveness Liveness, op InFlightOp, startupStateUnknown, userKilled, pendingAccountSwap, pendingSwapCommitted, unreachable, pruned bool) LifecycleAction {
+func lifecycleActionFor(id string, liveness Liveness, op InFlightOp, startupStateUnknown, userKilled, pendingAccountSwap, pendingSwapCommitted, unreachable, pruned bool) LifecycleAction {
 	// A pruned row's worktree is gone by design: restore would refuse it by naming
 	// the kept branch, so projecting the verb offers a control that can never
 	// succeed (#5189).
@@ -171,13 +171,6 @@ func lifecycleActionFor(id, title string, liveness Liveness, op InFlightOp, star
 		if (liveness == LiveLost || liveness == LiveDead) && pendingSwapCommitted {
 			return LifecycleActionRestore
 		}
-		return LifecycleActionNone
-	}
-	// The daemon refuses archive and restore of the reserved root session
-	// unconditionally (daemon/archive.go, daemon/restore.go), so projecting either
-	// verb offers a control that can never succeed (#5406). Same shared-predicate
-	// treatment as the handoff refusal (#2436).
-	if IsReservedTitle(title) {
 		return LifecycleActionNone
 	}
 	switch liveness {
@@ -235,7 +228,7 @@ func canKillFor(id string, op InFlightOp) bool {
 func (i *Instance) LifecycleAction() LifecycleAction {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
-	return lifecycleActionFor(i.ID, i.Title, i.liveness, i.inFlightOp, i.startupStateUnknown, i.userKilled, i.pendingAccountSwap != nil, i.pendingAccountSwapCommittedLocked(), i.unreachableDataLocked() != nil, !i.prune.prunedAt.IsZero())
+	return lifecycleActionFor(i.ID, i.liveness, i.inFlightOp, i.startupStateUnknown, i.userKilled, i.pendingAccountSwap != nil, i.pendingAccountSwapCommittedLocked(), i.unreachableDataLocked() != nil, !i.prune.prunedAt.IsZero())
 }
 
 // CanKill reports whether interactive clients may offer explicit teardown for

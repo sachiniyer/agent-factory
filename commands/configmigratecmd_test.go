@@ -40,8 +40,8 @@ func runConfigMigrate(t *testing.T) (string, error) {
 	return out.String(), err
 }
 
-// bothDeprecationsConfig carries a migratable key AND the one key that has no
-// in-file migration — the exact shape of the config in the bug report.
+// bothDeprecationsConfig carries a migratable key AND a removed key — the
+// shape a real stale root-agent config takes.
 const bothDeprecationsConfig = `schema_version = 1
 listen_addr = '0.0.0.0:8443'
 require_token = false
@@ -50,46 +50,45 @@ require_token = false
 [root_agents.'/home/me/one']
 `
 
-// TestConfigMigrateReportsMigratedAndLeftInPlace pins the report for the config
-// #3624 was filed about: one un-rewritable key does NOT block the migration
-// that is available. The aliases move, root_agents is reported with the manual
-// step, and the command succeeds — a refusal here would leave the reader with
-// nothing.
-func TestConfigMigrateReportsMigratedAndLeftInPlace(t *testing.T) {
+// TestConfigMigrateReportsMigratedAndRemoved pins the report for the stale
+// root-agent config shape: the aliases move and the removed root_agents table
+// is excised in the same run — the removal does not block the migration that
+// is available, and the command succeeds.
+func TestConfigMigrateReportsMigratedAndRemoved(t *testing.T) {
 	path := migrateHome(t, bothDeprecationsConfig)
 
 	out, err := runConfigMigrate(t)
 	require.NoError(t, err, "an un-migratable key must not fail the run")
 
-	assert.Contains(t, out, "migrated 2 keys in "+path)
+	assert.Contains(t, out, "migrated 2 keys and removed 1 key in "+path)
 	assert.Contains(t, out, "backup "+path+".bak")
 	assert.Contains(t, out, "  listen_addr → network.listen_addr")
 	assert.Contains(t, out, "  require_token → network.require_token")
 	assert.Contains(t, out, "--- "+path)
-	assert.Contains(t, out, "-listen_addr = '0.0.0.0:8443'")
 	assert.Contains(t, out, "+[network]")
+	assert.Contains(t, out, "-[root_agents.'/home/me/one']",
+		"the diff shows the removed table leaving")
 	assert.Contains(t, out, "the effective configuration is unchanged")
 	assert.Contains(t, out, path+".bak holds the original",
 		"the recovery hint must name the backup this run wrote, which availableBackupPath numbers when one already exists")
 	assert.Less(t, strings.Index(out, "the effective configuration is unchanged"), strings.Index(out, "--- "+path),
 		"the summary must frame the diff, not follow it — a moved key renders as a removed and an added line, "+
 			"so a reader who meets the raw diff first is alarmed before they are told what it means")
-	assert.Contains(t, out,
-		"left in place — root_agents has no in-file migration · register the path as a project, then run `af config migrate` again — or set enabled = true plus the optional program in its personal [root_agent] and remove its root_agents entry by hand")
-	assert.Contains(t, out, "  /home/me/one")
-	assert.Contains(t, out, "  /home/me/two")
+	assert.Contains(t, out, "root_agents → removed",
+		"the removed key is reported as removed, with the reason")
+	assert.Contains(t, out, "#8247")
 
-	// And the file itself: aliases moved, root_agents untouched.
+	// And the file itself: aliases moved, root_agents excised.
 	content, err := os.ReadFile(path)
 	require.NoError(t, err)
 	assert.Contains(t, string(content), "[network]")
-	assert.Contains(t, string(content), "[root_agents.'/home/me/one']")
+	assert.NotContains(t, string(content), "root_agents")
 }
 
-// TestConfigMigrateSecondRunIsIdempotentAndStillNamesRootAgents pins the
-// re-run: it says there was nothing to migrate, and still ends by naming the
-// one deprecation that remains and what to do about it.
-func TestConfigMigrateSecondRunIsIdempotentAndStillNamesRootAgents(t *testing.T) {
+// TestConfigMigrateSecondRunIsIdempotent pins the re-run: after the aliases
+// moved and root_agents was excised, it says there was nothing to migrate and
+// names nothing left.
+func TestConfigMigrateSecondRunIsIdempotent(t *testing.T) {
 	path := migrateHome(t, bothDeprecationsConfig)
 
 	_, err := runConfigMigrate(t)
@@ -102,7 +101,7 @@ func TestConfigMigrateSecondRunIsIdempotentAndStillNamesRootAgents(t *testing.T)
 	assert.Contains(t, out, "nothing to migrate in "+path)
 	assert.NotContains(t, out, "migrated ")
 	assert.NotContains(t, out, "backup ")
-	assert.Contains(t, out, "left in place — root_agents has no in-file migration · register the path as a project, then run `af config migrate` again — or set enabled = true plus the optional program in its personal [root_agent] and remove its root_agents entry by hand")
+	assert.NotContains(t, out, "removed")
 
 	after, err := os.ReadFile(path)
 	require.NoError(t, err)
@@ -159,8 +158,9 @@ func TestConfigMigrateJSONEnvelope(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(out), &envelope), "output was %q", out)
 	assert.Empty(t, envelope.Error)
 	assert.Len(t, envelope.Data.Migrated, 2)
-	require.Len(t, envelope.Data.Left, 1)
-	assert.Equal(t, "root_agents", envelope.Data.Left[0].Key)
+	require.Len(t, envelope.Data.Removed, 1)
+	assert.Equal(t, "root_agents", envelope.Data.Removed[0])
+	assert.Empty(t, envelope.Data.Left)
 	assert.NotEmpty(t, envelope.Data.Backup)
 }
 

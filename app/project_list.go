@@ -16,7 +16,7 @@ import (
 
 // The cross-repo project list the ctrl+p switcher and the sidebar Projects
 // section share: the buildProjectList* derivation unions the daemon's session
-// snapshot with the project registry and the root_agents opt-ins into ranked,
+// snapshot with the project registry into ranked,
 // counted overlay.Project rows, and the refreshSidebarProjects*/applySidebarProjects
 // funnel installs (or merges, under a degraded read) the built list into the
 // Projects section. The picker's verbs and the switch commit live in
@@ -30,15 +30,15 @@ var projectSnapshotFetchTimeout = 3 * time.Second
 
 // buildProjectListWithSnapshotStatus derives the project list with zero
 // config: it fetches the daemon's cross-repo session snapshot and groups it by
-// repo root for the session counts, then unions in the root_agents opt-ins and
-// the active project. Used where the list is wanted NOW — the ctrl+p picker
+// repo root for the session counts, then unions in the registry and the
+// active project. Used where the list is wanted NOW — the ctrl+p picker
 // and the Projects section's synchronous refresh (launch, project switch,
 // add/delete/rebind completion); the background poll rebuilds the section from
 // buildProjectListFrom on data it already fetched off-loop.
 //
 // The second return covers only the registry read. The third is the snapshot
 // fetch's error, a first-class degraded state of its own: the union still
-// renders (registry, active root, root_agents), but every project's
+// renders (registry, active root), but every project's
 // SessionCount/InPlaceCount in it is silently zeroed, so a confirm dialog built
 // from those counts can claim "It has no live sessions" for a project whose
 // live sessions the daemon will still archive and tear down (#1973/#1985).
@@ -81,7 +81,7 @@ func (m *home) buildProjectListWithSnapshotStatusResolving(extra []string) ([]ov
 
 // buildProjectListFrom derives the project list from an already-fetched cross-repo
 // session snapshot: it groups the sessions by repo root for the counts, then
-// unions in the root_agents opt-ins and the active project so repos with no live
+// unions in the registry and the active project so repos with no live
 // session still appear. Names are the repo basename; ties break by root. Split
 // out from buildProjectListWithSnapshotStatus so the background poll can reuse
 // the all-repos data it already fetched off-loop rather than issuing a second
@@ -123,7 +123,7 @@ func (m *home) buildProjectListFromCountedResolving(data []session.InstanceData,
 
 // buildProjectListFromView derives the project list from the session snapshot
 // and one registry view: the registry's records, and the canonical spelling of
-// every root and root_agents key, all read before anything here runs. It reads
+// every root and extra path, all read before anything here runs. It reads
 // neither the registry nor any root's spelling itself (#7397 review R1).
 func (m *home) buildProjectListFromView(data []session.InstanceData, view *projectRegistryView) ([]overlay.Project, bool, []projectPathProbeBudget) {
 	type projectAggregate struct {
@@ -158,11 +158,6 @@ func (m *home) buildProjectListFromView(data []session.InstanceData, view *proje
 			delete(m.projectPathResolutions, project.Root)
 		}
 		paths = append(paths, project.Root)
-	}
-	if m.appConfig != nil {
-		for path := range m.appConfig.RootAgents {
-			paths = append(paths, config.ExpandTilde(path))
-		}
 	}
 	paths = append(paths, m.repoRoot)
 	resolvedPaths, probeBudgets := m.resolveProjectPaths(paths)
@@ -228,19 +223,18 @@ func (m *home) buildProjectListFromView(data []session.InstanceData, view *proje
 		}
 	}
 
-	// The #2456 union: derived (live sessions above) ∪ registry ∪ root_agents. The
-	// registry (config.ListProjects, the #2355 durable project store the daemon writes
-	// via RegisterProject) is what NEW adds land in; the root_agents opt-in is kept in
-	// the union for repos registered before the add-verb rewire, so an existing opt-in
-	// keeps its switcher entry. Both are on-disk config read in-process here, exactly
-	// as the counts above come from the daemon's session snapshot passed in.
+	// The #2456 union: derived (live sessions above) ∪ registry. The registry
+	// (config.ListProjects, the #2355 durable project store the daemon writes via
+	// RegisterProject) is what NEW adds land in. It is on-disk config read
+	// in-process here, exactly as the counts above come from the daemon's session
+	// snapshot passed in.
 	// A registration is a durable claim about a PATH, so it may only lend a
 	// repository's identity to the union once Git vouches for that exact
 	// workspace and its checkout marker (#3358 review). Without the proof a
 	// registered nested checkout that lost its .git metadata, or a path taken
 	// over by another checkout, resolves upward into an unrelated enclosing
 	// repository and merges its row here — where switching opens that foreign
-	// checkout and delete-project aims at its sessions and root-agent state.
+	// checkout and delete-project aims at its sessions.
 	//
 	// An unproven entry is not dropped: it falls back to the identity hashed
 	// from its own recorded root, exactly as a retained session row does above,
@@ -254,9 +248,6 @@ func (m *home) buildProjectListFromView(data []session.InstanceData, view *proje
 	// rebinds — and its path_exists flag, so the picker can offer rebind only
 	// where there is a registration to move and flag a checkout that is gone.
 	registryRecordByRow := make(map[string]config.Project, len(registeredProjects))
-	// recordedIdentities remembers which identity each registry row lent to a
-	// path, so the root_agents union below can ask rather than re-hash.
-	recordedIdentities := make(map[string]string, len(registeredProjects))
 	for _, project := range registeredProjects {
 		if project.Root == "" {
 			continue
@@ -289,7 +280,7 @@ func (m *home) buildProjectListFromView(data []session.InstanceData, view *proje
 			}
 			rootPriority = 0
 		}
-		// Keyed by the CANONICAL spelling: a root_agents key is written by a
+		// Keyed by the CANONICAL spelling: a project root is written by a
 		// human, through whatever symlink they had, while a record stores the
 		// path registration resolved (#2110's rule — macOS `/var` ->
 		// `/private/var` makes the two unequal every time).
@@ -299,54 +290,8 @@ func (m *home) buildProjectListFromView(data []session.InstanceData, view *proje
 		// mount (NFS/FUSE/dead sshfs) has already degraded to its cleaned
 		// spelling instead of hanging the event loop this derivation runs on
 		// (#7272).
-		recordedIdentities[view.spellings.canonical(project.Root)] = resolved.id
 		registryRecordByRow[resolved.id] = project
 		ensure(resolved, rootPriority)
-	}
-	if m.appConfig != nil {
-		for path := range m.appConfig.RootAgents {
-			expanded := config.ExpandTilde(path)
-			resolved := resolvePath(expanded)
-			// A root_agents key is a PATH, and an unresolvable one falls back
-			// to its own hash — which is no longer any project's identity now
-			// that a registered project is addressed by the identity it
-			// RECORDED (#3530 review id 3916912933). Unioned under that hash it
-			// becomes a second row for one project: zero sessions, nothing to
-			// open, and a delete that is refused because delete-project
-			// normalizes the same path back to the recorded identity.
-			//
-			// Only the FALLBACK defers to the record. A key whose path Git
-			// still resolves belongs to the repository actually there, exactly
-			// as rootAgentKeyMatchesRepo reads it — availability is not
-			// identity, and a stale row must not claim a live checkout.
-			//
-			// The active workspace is excluded explicitly: its resolution is
-			// pre-seeded from the identity opening the home already
-			// established, so it carries no probe timestamp and would
-			// otherwise look like a fallback.
-			priority := 2
-			// Only a probe that ANSWERED "not a repository" may hand this key
-			// to a registry row (#3530 review id 3918120760). A timed-out probe
-			// leaves resolvedAt zero exactly as a genuinely absent path does,
-			// and the daemon will apply this key to whatever repository is
-			// actually there — so deferring on an unanswered probe hides a live
-			// occupant behind a stale row and sends delete-project an
-			// inconsistent id/path pair.
-			if resolved.answeredNotARepo && expanded != m.repoRoot {
-				if recorded, ok := recordedIdentities[view.spellings.canonical(expanded)]; ok && recorded != "" {
-					resolved.id = recorded
-					// Identity and root SPELLING are separate decisions, the
-					// same split an unproven registry row makes above (#3530
-					// review id 3917445677). This key's path is the one that
-					// could not be resolved, so it must not outrank a live
-					// session's workspace for what the user is shown and
-					// switched to — the row would collapse correctly and then
-					// name a directory that is not there.
-					priority = 0
-				}
-			}
-			ensure(resolved, priority)
-		}
 	}
 	// The active workspace is the best selectable spelling and wins over a
 	// registry or session snapshot that names another linked worktree.

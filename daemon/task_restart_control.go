@@ -56,8 +56,7 @@ func (s *controlServer) RestartTask(req RestartTaskRequest, resp *RestartTaskRes
 	}
 	target := task.CanonicalTargetSession(tsk.TargetSession)
 	if tsk.Enabled && target != "" && s.manager != nil {
-		validation := s.manager.prepareTaskTargetValidation(tsk.RepoID, target, true)
-		if err := s.manager.validateEnabledTaskTarget(*tsk, validation); err != nil {
+		if err := s.manager.validateEnabledTaskTarget(*tsk); err != nil {
 			return fmt.Errorf("watch task %q was not restarted because its target relationship is unsafe: %w", tsk.ID, err)
 		}
 	}

@@ -34,9 +34,6 @@ type emitterForm int
 const (
 	// emitterQuoted: the prefix is followed directly by a %q token.
 	emitterQuoted emitterForm = iota
-	// emitterRootAgentProgram: the %q token follows " (in-place, program "
-	// later on the same line, closing with ")".
-	emitterRootAgentProgram
 	// emitterRawTail: the command follows " (output: <path>): " — a %q token
 	// reaching end of line, else the raw tail bounded by the next AF record.
 	emitterRawTail
@@ -52,7 +49,6 @@ var logEmitters = []struct {
 	form   emitterForm
 }{
 	{prefix: "post-worktree hook ", form: emitterQuoted},
-	{prefix: "ensured root agent for ", form: emitterRootAgentProgram},
 	{prefix: "running post-worktree hook in ", form: emitterRawTail},
 }
 
@@ -73,9 +69,8 @@ func (logShellEmitter) trigger(text string) bool {
 
 func (logShellEmitter) decode(e *Engine, text string, _ Provenance, depth int) transformResult {
 	const (
-		rootAgentProgramOpen = " (in-place, program "
-		outputOpen           = " (output: "
-		commandSep           = "): "
+		outputOpen = " (output: "
+		commandSep = "): "
 	)
 	var res transformResult
 	for lineStart := 0; lineStart < len(text); {
@@ -99,17 +94,6 @@ func (logShellEmitter) decode(e *Engine, text string, _ Provenance, depth int) t
 			case emitterQuoted:
 				quotedStart := lineStart + prefixAt + len(emitter.prefix)
 				if quotedStart < contentEnd && text[quotedStart] == '"' {
-					res.rewrites = append(res.rewrites,
-						shellQuotedRewrite(e, text, quotedStart, contentEnd, depth)...)
-				}
-			case emitterRootAgentProgram:
-				program := strings.LastIndex(line, rootAgentProgramOpen)
-				if program <= prefixAt {
-					continue
-				}
-				quotedStart := lineStart + program + len(rootAgentProgramOpen)
-				quotedEnd := GoQuotedEnd(text[:contentEnd], quotedStart)
-				if quotedEnd >= 0 && text[quotedEnd:contentEnd] == ")" {
 					res.rewrites = append(res.rewrites,
 						shellQuotedRewrite(e, text, quotedStart, contentEnd, depth)...)
 				}

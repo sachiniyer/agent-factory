@@ -571,6 +571,20 @@ func ResolveMainRepoRoot(path string) (string, error) {
 	return resolveMainRepoRoot("-C", path)
 }
 
+// PathIsDeterminatelyFree reports that no repository owns path, on evidence
+// rather than on a failure: git answered that it is not inside a repository, or
+// the path itself is provably gone. Every other failure leaves the question
+// open — see normalizeDeleteProjectPath, which refuses to act on one.
+func PathIsDeterminatelyFree(path string, probeErr error) bool {
+	if errors.Is(probeErr, ErrNotGitRepository) {
+		return true
+	}
+	if _, err := os.Stat(path); err != nil && PathDeterminatelyAbsent(err) {
+		return true
+	}
+	return false
+}
+
 // RepoIDFromRoot computes a repo ID from an absolute repo root path.
 func RepoIDFromRoot(root string) string {
 	hash := sha256.Sum256([]byte(root))

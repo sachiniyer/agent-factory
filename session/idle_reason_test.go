@@ -74,14 +74,6 @@ func TestIdleReasonForUsesOnlyMechanicalFacts(t *testing.T) {
 			want: IdleReasonProcessExited,
 		},
 		{
-			name: "recognized recreate notice is pending",
-			data: InstanceData{
-				Liveness:            LiveReady,
-				RootRecreateContext: RootRecreateContextFresh,
-			},
-			want: IdleReasonRecreatePending,
-		},
-		{
 			name: "prompt was mechanically not delivered",
 			data: InstanceData{
 				Liveness:                 LiveReady,
@@ -158,13 +150,6 @@ func TestIdleReasonForUsesOnlyMechanicalFacts(t *testing.T) {
 		{
 			name: "ready without prompt evidence stays unspecified",
 			data: InstanceData{Liveness: LiveReady},
-		},
-		{
-			name: "unknown recreate value is not interpreted",
-			data: InstanceData{
-				Liveness:            LiveReady,
-				RootRecreateContext: RootRecreateContext("future-value"),
-			},
 		},
 		{
 			name: "unknown delivery value is not interpreted even after churn",

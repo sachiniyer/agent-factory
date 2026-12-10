@@ -75,23 +75,6 @@ func (m *Manager) repoSessionTitlesLocked(repoID string, inFlightOnly bool) []st
 	return titles
 }
 
-// deregisterRootAgents is the durable root_agents removal DeleteProject runs. A
-// package var so tests can force a persist failure in isolation (exercising the
-// #1740-review fatal-on-config-failure path) without disturbing the real config.
-var deregisterRootAgents = config.DeregisterRootAgentsForRepo
-
-// deleteProjectPreSweepHookForTest, when non-nil, runs immediately before the
-// durable root_agents sweep decides which identities to remove. That window —
-// after the selectors and the claimant were resolved, before the locked config
-// mutation — is where a checkout appearing at an absent recorded root makes the
-// path's hash somebody else's (#3530 review id 3917445672), and nothing else
-// can hold it open: in a real daemon the two are microseconds apart.
-var deleteProjectPreSweepHookForTest func()
-
-// deleteProjectPostSuppressHookForTest, when non-nil, runs once suppression is
-// in place and before the archive loop tears the repository's sessions down.
-var deleteProjectPostSuppressHookForTest func()
-
 // deleteProjectPostClaimantHookForTest, when non-nil, runs after the claimant
 // scan and before the identity-transition check that follows it. That ordering
 // is #3530 review id 3917929613's subject — a checkout REAPPEARING while the
@@ -107,6 +90,14 @@ var deleteProjectPostClaimantHookForTest func()
 // land in m.instances between the two: the exact escape the post-deregister
 // re-scan below exists to catch. Microseconds apart in a real daemon.
 var deleteProjectPreDeregisterHookForTest func()
+
+// deleteProjectPreMutationHookForTest, when non-nil, runs after the delete's
+// lifecycle fence is installed (and its release deferred) and before the task
+// preflight — the "parked mid-delete with the fence up" state a concurrent
+// create or restore must refuse under. A non-nil return aborts the delete
+// before any mutation, so a test can also pin that a stopped delete releases
+// its fence.
+var deleteProjectPreMutationHookForTest func() error
 
 // DeleteProjectResult reports what DeleteProject did so the control server can
 // publish one archived/killed event per affected session (plus a
@@ -145,13 +136,10 @@ func deleteProjectFailure(result DeleteProjectResult, err error) error {
 //     to the archive dir, branch + state preserved) so it stays restorable via
 //     RestoreArchived. Already-archived rows are left untouched — they are the
 //     restorable state this delete preserves.
-//   - An in-place/external worktree session (the always-on root agent, or an
-//     `af sessions create --here` session) cannot be archived — archive relocates
-//     the worktree, unsupported for the user's own checkout — so it is torn down
+//   - An in-place/external worktree session (an `af sessions create --here`
+//     session) cannot be archived — archive relocates the worktree, unsupported
+//     for the user's own checkout — so it is torn down
 //     instead. That teardown never touches the user's tree or branch (#1107).
-//   - The repo's root_agents opt-in is dropped (in-memory suppression for this
-//     daemon's life + removed from config on disk) so the project does not linger
-//     empty in the picker and no always-on root respawns.
 //   - A durable project registration whose root matches RepoPath — or whose root
 //     the daemon resolves from a RepoID-only request — is removed after every
 //     session settles, so a registered-but-sessionless project also disappears.
@@ -159,8 +147,8 @@ func deleteProjectFailure(result DeleteProjectResult, err error) error {
 // The user's real git repository is never touched. Because the active-projects
 // list is derived from LIVE sessions, archiving them all removes the project from
 // it; restoring any archived session makes the repo active again, but does not
-// restore its durable registration or root_agents opt-in. Idempotent: deleting an
-// unknown project archives nothing, drops no opt-in or registration, and returns
+// restore its durable registration. Idempotent: deleting an
+// unknown project archives nothing, drops no registration, and returns
 // a zero-count success; a registered project with no sessions is deregistered.
 func (m *Manager) DeleteProject(req DeleteProjectRequest) (DeleteProjectResult, error) {
 	target, err := m.resolveDeleteProjectTarget(req)
@@ -193,10 +181,6 @@ type deleteProjectTarget struct {
 	// question, or when none could be this project's.
 	unattributedRecordRoot    string
 	unattributedRecordProject string
-	// carryWorkspace is repoPath resolved for comparison with a held root
-	// carry's workspace (retireRootCarriesAtLocked). Resolved here, before
-	// taskTargetMu, because resolving touches the filesystem (#3361).
-	carryWorkspace string
 	// absentBelonging is the verdict of the absent-recorded-root ownership
 	// scan (#7854): every live repository identity the evidence could clear
 	// of owning the row's root. Nil unless the row is a legacy record whose
@@ -319,135 +303,27 @@ func (m *Manager) deleteProject(resolved deleteProjectTarget) (DeleteProjectResu
 		m.mu.Unlock()
 	}()
 
-	// A task-target refusal is predictable and must precede BOTH stores this
-	// operation mutates. Discovering it inside the later archive loop used to
-	// remove root_agents and suppress respawn before returning the error. The
-	// caller then had neither a deleted project nor its previous lifecycle
-	// configuration. taskTargetMu keeps this preflight stable through the loop.
+	if deleteProjectPreMutationHookForTest != nil {
+		if err := deleteProjectPreMutationHookForTest(); err != nil {
+			return result, err
+		}
+	}
+
+	// A task-target refusal is predictable and must precede the archive loop
+	// this operation runs. taskTargetMu keeps this preflight stable through it.
 	//
 	// Every identity the delete fences is checked (#7829 R1), not only the one
-	// the request was addressed by: a legacy row's opt-in and its tasks can sit
-	// under the historical path-hash while the request names the derived id,
-	// and sweeping that opt-in while an enabled task targets its root strands
-	// the task behind a successful delete.
+	// the request was addressed by: a legacy row's tasks can sit under the
+	// historical path-hash while the request names the derived id.
 	taskTargets, err := m.preflightDeleteProjectTaskTargets(repoID, fenced[1:]...)
 	if err != nil {
 		return result, err
-	}
-
-	// Durably drop the repo's root_agents opt-in FIRST, before mutating ANY state,
-	// and treat a failed write as FATAL to the whole delete (#1740 review): if this
-	// removal fails, a daemon restart would re-register the root and the project
-	// would REAPPEAR — so reporting success would be a lie. Persisting before any
-	// in-memory change also keeps the failure ATOMIC: on error nothing is archived
-	// AND no in-memory suppression is left behind, so a failed delete leaves the
-	// project fully intact. A project with no opt-in is a nil, nil no-op.
-	// BOTH identities in ONE durable mutation (#3299 review rounds 6-7): a
-	// re-attributed project's legacy key spelled as the unavailable recorded
-	// path matches only its derived hash, and two separate writes could
-	// remove one opt-in and then fail — falsifying the nothing-was-changed
-	// guarantee below.
-	// root_agents keys are PATHS, and the matcher resolves them to a canonical
-	// identity — so a delete targeting a provisional id would sweep nothing and
-	// leave the durable opt-in to start the root again on the next daemon run
-	// (#3530 review id 3914971851).
-	//
-	// The PATH decides this, not the identity (#3530 review ids 3916379565,
-	// 3916757161). A root_agents key is a path, and rootAgentKeyMatchesRepo
-	// falls back to hashing one it cannot resolve — so a stale key spelled as
-	// this project's recorded root answers to that path's hash and to nothing
-	// else, whenever the recorded root is not its repository's identity root.
-	// Master swept it by accident, because it addressed such a project BY that
-	// hash; addressing the project as itself is what made the sweep have to say
-	// so out loud.
-	//
-	// And the hash is supplied ONLY while the recorded root does not resolve
-	// (review id 3917445672). That is not an optimisation: a repository
-	// appearing there legitimately OWNS that id, so supplying it once a
-	// checkout is present would sweep the occupant's own opt-in on behalf of a
-	// delete that targeted this project. The check runs here, immediately
-	// before the locked write, rather than at selector time — as late as it can
-	// be, though check-then-act cannot be made atomic and a checkout appearing
-	// inside that window is the residue this states rather than hides.
-	if deleteProjectPreSweepHookForTest != nil {
-		deleteProjectPreSweepHookForTest()
-	}
-	optInIDs := []string{repoID}
-	if repoPath != "" {
-		if pathID := config.RepoIDFromRoot(filepath.Clean(repoPath)); pathID != repoID {
-			// An ANSWER is required, not merely a failure (#3530 review id
-			// 3918379027, #3500's rule). A killed or unstartable git says
-			// nothing about what occupies the path, and a repository that is
-			// there OWNS this hash — so acting on an unanswered probe would
-			// delete a live occupant's own opt-in on behalf of this project.
-			// A DETERMINATE verdict, not merely an answered failure (#3530
-			// review id 3919490145): dubious ownership or unreadable metadata
-			// exits normally, and a replacement checkout that owns this hash
-			// would have its own opt-in swept on behalf of the stale project.
-			if _, err := config.RepoFromPath(repoPath); err != nil && config.PathIsDeterminatelyFree(repoPath, err) {
-				optInIDs = append(optInIDs, pathID)
-			}
-		}
-	}
-	if removed, cfgErr := deregisterRootAgents(optInIDs...); cfgErr != nil {
-		return result, fmt.Errorf("delete project %s: could not durably remove its root_agents opt-in — the project would reappear on daemon restart, so nothing was changed; retry: %w", repoID, cfgErr)
-	} else if len(removed) > 0 {
-		m.info().Printf("delete project %s: removed %d root_agents opt-in(s): %v", repoID, len(removed), removed)
 	}
 
 	// The repo's durable #2355 registry record is dropped LATER, only after every
 	// session it promised to archive is actually archived (#2549): deregistering here,
 	// before the archive, is what let a session still finishing its create survive as a
 	// live orphan in a repo no longer in the registry. See the archive loop below.
-
-	// The durable removal succeeded, so now apply the in-memory suppression that
-	// stops the ensure loop re-creating the always-on root (m.cfg is immutable
-	// after start). Doing it before the teardown guarantees no poll tick respawns
-	// the root we are about to tear down; doing it only AFTER the persist means a
-	// failed write above never leaves a dangling suppression (#1740 review).
-	// The tombstone records WHOSE delete this was, so a later proven
-	// mismatch can release it only for the deleted claimant itself (#3299
-	// review round 15). Resolved before the lock — see deleteProjectTarget.
-	// Re-check the recorded root as late as the sweep (PR #7853 review
-	// R5/R12): the derived selector matched only while that root was
-	// determinately free, and path-keyed carry retirement and create-ticket
-	// withdrawal may run only on the same verdict the optInIDs sweep above
-	// required. A root that now resolves belongs to whoever occupies it, and
-	// an INCONCLUSIVE probe cannot show the derived id still names this row
-	// rather than a live occupant — so in either case the path-keyed reach is
-	// dropped and only the identity-keyed legs run.
-	carryWorkspace := resolved.carryWorkspace
-	if config.IsDerivedRepoID(repoID) && repoPath != "" {
-		if _, err := config.RepoFromPath(repoPath); err == nil || !config.PathIsDeterminatelyFree(repoPath, err) {
-			carryWorkspace = ""
-		}
-	}
-	m.suppressRootAgent(repoID, carryWorkspace, resolved.claimantProjectID)
-	// Stamp the HISTORICAL identity too (#7181), mirroring the fenced list and
-	// the optInIDs durable sweep above. A repository main-rooted at the recorded
-	// path has this id as its real one, and the ensure sweep consults the
-	// tombstone under that real id — so without this stamp, a restored checkout
-	// could have its root created before the re-attribution probe moved the
-	// derived tombstone across. The probe's attribution-pending gate is not a
-	// reliable bridge: a settled negative carries no candidate, so the gate is
-	// open between retries, and one slow probe inverts the probe-vs-sweep
-	// timing for good. The stamp is a STAND-IN for the identity the probe has
-	// not established, and it keeps that probe's evidence — see
-	// suppressHistoricalRootAgent.
-	if historical != "" {
-		m.suppressHistoricalRootAgent(historical, repoID, resolved.claimantProjectID)
-	}
-	if deleteProjectPostSuppressHookForTest != nil {
-		deleteProjectPostSuppressHookForTest()
-	}
-	// A re-attribution probe for the deleted project is deliberately LEFT
-	// RUNNING (#3299 review rounds 9-11, converged): while its marker read
-	// is unfinished, the attribution-pending gate fails the candidate repo
-	// closed — which doubles as this delete's suppression — and its eventual
-	// completion publishes the reattributedFrom alias that carries the
-	// tombstones above to the real identity. Retiring or exempting the probe
-	// (both tried) opened a window where an in-memory legacy entry could
-	// resurrect the deleted root before the alias existed.
 
 	// Archive/kill every live session for the repo BEFORE removing its durable identity,
 	// so no session outlives the project's registry entry (#2549). The phase-1 gate above
@@ -771,7 +647,6 @@ func (m *Manager) preflightDeleteProjectTaskTargets(repoID string, extraFenced .
 	repoIDs := append([]string{repoID}, extraFenced...)
 	m.mu.Lock()
 	titleSet := make(map[string]struct{})
-	hasRoot := make(map[string]bool, len(repoIDs))
 	for key, instance := range m.instances {
 		rid, title := splitDaemonInstanceKey(key)
 		if instance == nil || instance.GetLiveness() == session.LiveArchived {
@@ -780,33 +655,10 @@ func (m *Manager) preflightDeleteProjectTaskTargets(repoID string, extraFenced .
 		for _, id := range repoIDs {
 			if rid == id {
 				titleSet[title] = struct{}{}
-				hasRoot[id] = hasRoot[id] || title == session.RootSessionTitle
 			}
 		}
 	}
 	m.mu.Unlock()
-	// An enabled root is part of the project's effective live-session set even
-	// while its process is momentarily absent: the ensure loop will recreate it,
-	// and task delivery waits for that same promise. Include the reserved target
-	// before the empty-roster return, or DeleteProject can suppress re-creation
-	// and strand a root-targeted task behind a title ordinary auto-create refuses.
-	// For this consumer UNKNOWN behaves like yes (#3264): a fail-closed repo
-	// (unloadable personal config, unlistable registry) reports
-	// willMaterialize=false, but deleting through that answer would drop the
-	// root_agents opt-in and leave the enabled task stranded the moment the
-	// config becomes readable again — the exact hazard this preflight refuses.
-	// Each fenced identity gets the verdict under ITS OWN id: a legacy row's
-	// path-keyed opt-in materializes under the historical hash, not the derived
-	// id the request was addressed by.
-	for _, id := range repoIDs {
-		if hasRoot[id] {
-			continue
-		}
-		switch m.rootAgentMaterializeVerdictFor(id).reason {
-		case rootAgentWillMaterialize, rootAgentRegistryUnreadable, rootAgentPersonalUnreadable, rootAgentProjectUnresolved, rootAgentRecordsUnreadable, rootAgentAttributionPending, rootAgentLegacyProbeUnanswered, rootAgentProjectRootProbeUnanswered:
-			titleSet[session.RootSessionTitle] = struct{}{}
-		}
-	}
 	titles := make([]string, 0, len(titleSet))
 	for title := range titleSet {
 		titles = append(titles, title)
@@ -841,103 +693,6 @@ func (m *Manager) preflightDeleteProjectTaskTargets(repoID string, extraFenced .
 		return nil, fmt.Errorf("delete project %s: enabled task(s) target session(s) it must remove: %s; disable or retarget them, then delete the project again; nothing was changed", repoID, strings.Join(blockers, "; "))
 	}
 	return taskTargets, nil
-}
-
-// suppressRootAgent marks repoID's project as deleted for the rest of this
-// daemon's life so the ensure loop stops (re-)creating its always-on root agent,
-// and clears the kill-grace record so no stale grace window survives (#1735). The
-// ensure loop is keyed by config path, not repoID, so the deletedRootRepos check
-// (which resolves each path to its repoID) is where suppression takes effect.
-//
-// It also retires every held root carry for repoID (rootagent_carry.go). The
-// ensure loop clears a candidate's carry only when it visits that candidate,
-// and a candidate in backoff goes unvisited for minutes. If the tombstone is
-// released in that time — a different clone proven at the same path — a
-// legacy root_agents carry, which has no checkout to tell the two apart,
-// would bring the deleted project's conversation and tabs back into the
-// unrelated clone (#7090 review). Retiring them is also what a root create in
-// flight finds at its commit, and refuses on (rootCommitRefusalLocked, #7182).
-// carryWorkspace retires carries held at the deleted path under any identity
-// (retireRootCarriesAtLocked). It also withdraws every root create in flight
-// for the repository, so none that began before the delete commits after it
-// (withdrawRootCreateTicketsLocked, PR #7190 review F1/F2).
-func (m *Manager) suppressRootAgent(repoID, carryWorkspace, claimantProjectID string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.deletedRootRepos[repoID] = claimantProjectID
-	// A direct stamp replaces any historical stand-in here: it is this
-	// identity's own delete, released by evidence filed under this identity.
-	delete(m.deletedRootEvidence, repoID)
-	delete(m.rootKilledAt, repoID)
-	m.retireRootCarriesLocked(repoID)
-	m.retireRootCarriesAtLocked(carryWorkspace)
-	m.withdrawRootCreateTicketsLocked(repoID, carryWorkspace)
-}
-
-// suppressHistoricalRootAgent stamps historicalID, the identity a derived-id
-// delete's recorded path hashes to, as a STAND-IN for the identity the deleted
-// project's re-attribution probe has not established yet (#7181), and records
-// derivedID as where the evidence that releases it lives.
-//
-// The pointer is the point (PR #7189, review thread 4554400603). A repository
-// later main-rooted at the recorded path has historicalID as its real id, and
-// the probe files its proof that this occupant is a different clone under
-// derivedID, the id the deleted record is filed under — never under
-// historicalID. A stamp that looked for disproof only under its own id would
-// keep the occupant's root down for the rest of the daemon's life on behalf of
-// a dead third party. promoteRecordedIdentity ends the stand-in once the probe
-// does establish the project's identity.
-//
-// Two cases stamp nothing:
-//
-//   - No claimant. Release needs the deleted claimant's own record to disprove
-//     (deletedClaimDisproven), so an unclaimed stand-in — an unregistered
-//     path, a row whose checkout could not be proven — could never be lifted.
-//     rootDeletionTombstoneApplies already declines that trade for an
-//     unclaimed tombstone: suppressing a possibly unrelated live repository
-//     for the daemon's life is worse than a root this run recreates, whose
-//     durable opt-in is already gone.
-//   - A tombstone already at historicalID, which is left exactly as it is, the
-//     way promoteRecordedIdentity treats one at its destination. It belongs to
-//     a delete of whatever owned that identity, and re-pointing it here would
-//     let this project's evidence release that delete.
-func (m *Manager) suppressHistoricalRootAgent(historicalID, derivedID, claimantProjectID string) {
-	if claimantProjectID == "" {
-		return
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if _, stamped := m.deletedRootRepos[historicalID]; stamped {
-		return
-	}
-	m.deletedRootRepos[historicalID] = claimantProjectID
-	if m.deletedRootEvidence == nil {
-		m.deletedRootEvidence = make(map[string]string)
-	}
-	m.deletedRootEvidence[historicalID] = derivedID
-	delete(m.rootKilledAt, historicalID)
-	m.retireRootCarriesLocked(historicalID)
-	m.withdrawRootCreateTicketsLocked(historicalID, "")
-}
-
-// retireHistoricalStandInsLocked ends every stand-in stamped on behalf of
-// recordedID now that its probe has established the deleted project's
-// identity as realID. A stand-in AT realID is proven to be that project's own
-// identity, so it stays as an ordinary tombstone and stops consulting evidence
-// that is leaving unresolvedRoots. One anywhere else was a guess the proof has
-// just refuted, and with its evidence gone nothing could ever release it — it
-// would suppress whatever repository is later main-rooted at the recorded
-// path. m.mu must be held.
-func (m *Manager) retireHistoricalStandInsLocked(recordedID, realID string) {
-	for id, evidenceID := range m.deletedRootEvidence {
-		if evidenceID != recordedID {
-			continue
-		}
-		delete(m.deletedRootEvidence, id)
-		if id != realID {
-			delete(m.deletedRootRepos, id)
-		}
-	}
 }
 
 // boundedRecordRootAbsentTimeout bounds one recorded-root stat taken while

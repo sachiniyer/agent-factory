@@ -714,8 +714,8 @@ response does not carry any of the fields below. With it:
   sessions in that project, the same values `af config get --repo` prints.
   Each row a non-global layer supplies carries two more fields:
   - **`scope`** (string, omitted on global rows) names that layer: `project` (the
-    checked-in `.agent-factory/config.toml` or the legacy per-repo file, or a
-    `root_agent` the project resolves itself), `personal` (the machine-local
+    checked-in `.agent-factory/config.toml` or the legacy per-repo file),
+    `personal` (the machine-local
     per-project layer `af config set --project` writes), `project+personal` (a
     table whose entries came from both), or `personal-ignored` (a personal value
     is stored but not applied, so `value` is still the global value — today only

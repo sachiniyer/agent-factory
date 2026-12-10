@@ -149,16 +149,9 @@ func drainDaemon(
 	joinBudget := min(drainJoinBudget, drainRemaining(deadline))
 	joined = joinWithin(joinBudget, func() {
 		wg.Wait()
-		// The poll loop is out, so no further root-agent create can be launched; wait
-		// for one that already is (#3721). JOINED, never cancelled — a create torn
-		// down mid-provision is the half-created session the always-ensure loop has
-		// no way to reconcile — and BEFORE the final SaveInstances, so a create that
-		// lands late is persisted rather than overwritten by a save that predates it.
-		m.abandonRootProgramDriftInspectionsForShutdown()
-		m.waitRootAgentCreatesForShutdown()
-		// RPCs and the poll are gone, and root creates are joined. No detached durable
-		// writer may now be admitted; let pre-destructive and permanently stalled work
-		// stand down, and join any mutation already admitted through its targeted persist.
+		// RPCs and the poll are gone. No detached durable writer may now be
+		// admitted; let pre-destructive and permanently stalled work stand down,
+		// and join any mutation already admitted through its targeted persist.
 		m.stopAndWaitBackgroundMutationsForShutdown()
 	})
 	if !joined {

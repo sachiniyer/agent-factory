@@ -1,11 +1,11 @@
 package config
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 
 	"github.com/aymanbagabas/go-udiff"
@@ -29,16 +29,14 @@ import (
 //   - It refuses rather than choose. A key written in BOTH spellings with
 //     DIFFERENT values has no migration that does not pick a value for the
 //     reader, so the whole run refuses, names the key, and writes nothing.
-//   - It leaves what it cannot rewrite, and says so. A root_agents entry whose
-//     path is ALREADY a registered project moves to that project's personal
-//     [root_agent] (#6957), writing only the leaves the effective profile
-//     needs and dropping the entry — the resolved profile is compared before
-//     and after, so it is identical either way. Entries for unregistered
-//     paths are reported with the manual step and left exactly where they
-//     are (registering a project is durable state this file's migration does
-//     not get to invent), and entries that cannot be proven safe are left
-//     with the cause named: one un-rewritable key must not block the
-//     migration that is available.
+//   - It leaves what it cannot rewrite, and says so. A deprecated key with no
+//     in-file migration is reported with its manual step and left exactly
+//     where it is.
+//   - It removes what no longer exists. A removed feature's keys — today the
+//     root agent's root_agents and [root_agent] (#8247) — have no successor
+//     spelling to carry them to and nothing that still reads them, so the
+//     migration's job is deletion: the whole table is excised in whatever
+//     form it was written and the removal is reported alongside the moves.
 //   - The readers of the old spellings stay, so an older config keeps loading and
 //     the running configuration is untouched. The reverse is narrower and worth
 //     stating plainly: the GROUPED spellings have only been read since #3354
@@ -97,11 +95,9 @@ type MigrationResult struct {
 	Backup string `json:"backup,omitempty"`
 	// Migrated lists the keys that moved to their current spelling.
 	Migrated []MigratedKey `json:"migrated"`
-	// MigratedRootAgents lists the legacy root_agents entries moved into a
-	// registered project's personal [root_agent] — the per-entry form of the
-	// same guarantee, since the map holds one entry per path rather than one
-	// deprecated key.
-	MigratedRootAgents []MigratedRootAgent `json:"migrated_root_agents,omitempty"`
+	// Removed lists the removed-feature keys the run deleted outright —
+	// there was no successor spelling to move them to (#8247).
+	Removed []string `json:"removed,omitempty"`
 	// Left lists the deprecated keys that have no in-file migration and so
 	// stayed exactly where they were, each with the step that ends it.
 	Left []UnmigratedKey `json:"left,omitempty"`
@@ -120,23 +116,14 @@ type MigrationResult struct {
 
 // Changed reports whether the run rewrote the file.
 func (r *MigrationResult) Changed() bool {
-	return r != nil && (len(r.Migrated) > 0 || len(r.MigratedRootAgents) > 0)
+	return r != nil && (len(r.Migrated) > 0 || len(r.Removed) > 0)
 }
 
-// MigratedRootAgent is one root_agents entry `af config migrate` moved into a
-// registered project's personal [root_agent] (#6957). Path is the map key
-// exactly as the file spelled it; PersonalWritten reports whether the
-// project's [root_agent] needed new leaves — false when the project's own
-// profile already produced the identical effective result, so only the legacy
-// entry was dropped. Profile is the effective root-agent profile the daemon
-// resolves for the project, identical on both sides of the write.
-type MigratedRootAgent struct {
-	Path            string    `json:"path"`
-	ProjectID       string    `json:"project"`
-	PersonalConfig  string    `json:"personal_config"`
-	PersonalWritten bool      `json:"personal_written"`
-	Profile         RootAgent `json:"profile"`
-}
+// removedConfigKeys lists the removed features' config keys migrate strips
+// outright — they are inert, so the migration's job is deletion rather than a
+// spelling move. The load-time notice for each names this verb; removed.go's
+// table owns the notice itself.
+var removedConfigKeys = []string{LegacyRootAgentsKey, "root_agent"}
 
 // MigratedKey is one deprecated key rewritten to its current spelling.
 type MigratedKey struct {
@@ -233,32 +220,9 @@ func migrateConfigFile(locked lockedTarget) (*MigrationResult, error) {
 	var exempt []string
 	for _, deprecation := range configDeprecations() {
 		if !deprecation.migratable() {
-			if deprecation.key != LegacyRootAgentsKey {
-				if left, ok := unmigratedKey(deprecation, metadata.shape); ok {
-					result.Left = append(result.Left, left)
-				}
-				continue
+			if left, ok := unmigratedKey(deprecation, metadata.shape); ok {
+				result.Left = append(result.Left, left)
 			}
-			// root_agents is migrated entry by entry rather than as one key:
-			// every entry whose path already names a registered project moves
-			// into that project's personal [root_agent] (#6957). The probes
-			// and personal writes this makes run under the same lock
-			// discipline the daemon's cleanup uses (deregisterRootAgentsLocked
-			// resolves and writes under it), and the personal writes land
-			// before the global file is committed so no failure leaves a
-			// project whose root agent silently changed.
-			ctx, cancel := context.WithTimeout(context.Background(), migrateRootAgentsProbeBudget)
-			var migrated []MigratedRootAgent
-			var left []UnmigratedKey
-			var removedExempt []string
-			content, migrated, left, removedExempt, err = migrateLegacyRootAgents(ctx, content, beforeCfg, metadata.shape)
-			cancel()
-			if err != nil {
-				return nil, err
-			}
-			result.MigratedRootAgents = append(result.MigratedRootAgents, migrated...)
-			result.Left = append(result.Left, left...)
-			exempt = append(exempt, removedExempt...)
 			continue
 		}
 		alias := *deprecation.alias
@@ -332,6 +296,26 @@ func migrateConfigFile(locked lockedTarget) (*MigrationResult, error) {
 		effective, _ := CurrentValue(beforeCfg, alias.canonical)
 		result.Migrated = append(result.Migrated, MigratedKey{From: alias.legacy, To: alias.canonical, Value: effective})
 	}
+	// A removed feature's keys are stripped outright, in whatever spelling the
+	// file happens to carry — [table] headers, sub-tables, root-level dotted
+	// keys and inline assignments all define the same table. They name
+	// themselves as exemptions for the rewrite guard, since the values they
+	// held are inert by definition and their decode is expected to change.
+	for _, key := range removedConfigKeys {
+		if _, present := metadata.shape[key]; !present {
+			continue
+		}
+		updated, removed, err := removeTOMLTopLevelTable(content, key)
+		if err != nil {
+			return nil, err
+		}
+		if !removed {
+			return nil, unremovableKeyError(key, prettyPath)
+		}
+		content = updated
+		result.Removed = append(result.Removed, key)
+		exempt = append(exempt, key)
+	}
 	if !result.Changed() {
 		// "Nothing to migrate" is a claim about a file, so it has to be about
 		// the right one. Only the write confirms otherwise, and this path never
@@ -344,23 +328,18 @@ func migrateConfigFile(locked lockedTarget) (*MigrationResult, error) {
 
 	// The rewritten file must load, and must load to the SAME configuration.
 	// This is the whole safety claim of a spelling migration, so it is asserted
-	// against the parsed result rather than argued from the edit. The
-	// root_agents entries the run removed are named as the intended changes —
-	// their successors are the personal [root_agent] writes, not in-file ones.
+	// against the parsed result rather than argued from the edit. The removed
+	// keys are named as the intended changes — their values were inert.
 	//
 	// A rewrite can also empty the document outright: a config that held only
-	// root_agents entries has nothing left once they move. Deleting the file
+	// removed keys has nothing left once they are excised. Deleting the file
 	// is NOT the answer — an effectively empty config.toml is a load error, a
 	// deletion leaves a config.toml symlink dangling (RefuseDanglingConfigLink
 	// refuses it), and it un-shadows a legacy config.json the TOML was
-	// authoritative over. The table the entries lived in stays behind, empty:
-	// a valid, loadable document that still means "no root_agents".
+	// authoritative over. The schema_version stamp every other writer leaves
+	// plays that role here: a valid, loadable document carrying no settings.
 	if isEffectivelyEmptyToml([]byte(content)) {
-		if trimmed := strings.TrimRight(content, "\n"); trimmed != "" {
-			content = trimmed + "\n[root_agents]\n"
-		} else {
-			content = "[root_agents]\n"
-		}
+		content = setTOMLScalar(strings.TrimRight(content, "\n")+"\n", "", SchemaVersionField, strconv.Itoa(GlobalConfigSchemaVersion))
 	}
 	afterCfg, err := parseConfigTOML([]byte(content), prettyPath)
 	if err != nil {

@@ -61,7 +61,7 @@ func TestReserveCreate_InPlaceOnConfiguredRemoteBackendRefusesBeforeAnyRename(t 
 
 // TestReserveCreate_InPlaceOnLocalRepoStillReservesTheTitle is the
 // non-regression half: the guard must not touch the ordinary in-place create,
-// which is how the daemon's own root agent is made.
+// which is how an `af sessions create --here` session is made.
 func TestReserveCreate_InPlaceOnLocalRepoStillReservesTheTitle(t *testing.T) {
 	manager, repoID, repoPath := newStatusTestManager(t)
 
@@ -80,33 +80,26 @@ func TestReserveCreate_InPlaceOnLocalRepoStillReservesTheTitle(t *testing.T) {
 	assert.Nil(t, renamed)
 }
 
-// TestReserveCreate_RootAgentSurvivesARemoteBackendRepo pins the one in-place
-// caller that is not a user request: the daemon's always-ensured root agent.
-//
-// A root agent is documented as the `af sessions create --here` shape — in-place
-// at the repo root, no worktree, no branch — so it is local by construction. Left
-// to resolve the repo's `backend` key it would have been read as a docker/ssh/hook
-// create, which before #2778 silently produced a root running in a sandbox clone
-// that could not see the working tree its record claimed, and after #2778 would
-// have taken the always-on guarantee away from those repos instead.
-//
-// The reserved title makes this a real root create rather than a lookalike.
-func TestReserveCreate_RootAgentSurvivesARemoteBackendRepo(t *testing.T) {
+// TestReserveCreate_InPlaceRootTitleSurvivesARemoteBackendRepo pins two #8247
+// properties at once: "root" is an ordinary title, so the create below is just
+// `af sessions create --here` — in-place at the repo root, no worktree, no
+// branch — and an explicit local backend keeps it local even in a repo whose
+// config selects a sandbox backend.
+func TestReserveCreate_InPlaceRootTitleSurvivesARemoteBackendRepo(t *testing.T) {
 	manager, repoID, repoPath := newStatusTestManager(t)
 	writeRepoBackendConfig(t, repoPath, map[string]any{"backend": "docker"})
 
 	repo, title, release, _, err := manager.reserveCreate(CreateSessionRequest{
-		RepoPath:      repoPath,
-		Title:         session.RootSessionTitle,
-		Program:       "claude",
-		InPlace:       true,
-		Backend:       string(session.BackendLocal),
-		allowReserved: true,
+		RepoPath: repoPath,
+		Title:    "root",
+		Program:  "claude",
+		InPlace:  true,
+		Backend:  string(session.BackendLocal),
 	})
-	require.NoError(t, err, "the daemon's in-place root agent must still be creatable in a repo whose config selects a sandbox backend")
+	require.NoError(t, err, "an ordinary in-place session titled root must be creatable in a repo whose config selects a sandbox backend")
 	require.NotNil(t, release)
 	defer release()
 
 	assert.Equal(t, repoID, repo.ID)
-	assert.Equal(t, session.RootSessionTitle, title)
+	assert.Equal(t, "root", title)
 }

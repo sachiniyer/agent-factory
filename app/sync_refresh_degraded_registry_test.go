@@ -31,7 +31,6 @@ import (
 // shadow the next poll merges from keeps the durable identity.
 func TestSyncRefreshDegradedRegistryKeepsRegistryRows(t *testing.T) {
 	h := newTestHome(t)
-	h.appConfig.RootAgents = map[string]config.RootAgentConfig{}
 	// repo B is a genuinely registered checkout with NO live sessions — the row
 	// only the durable registry supplies, and the one a degraded read cannot
 	// prove absent.

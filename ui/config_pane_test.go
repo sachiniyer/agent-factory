@@ -172,8 +172,6 @@ func TestConfigPaneFormerlyImmutableKeysRoundTrip(t *testing.T) {
 	want.ProgramOverrides["codex"] = "codex --model gpt-5"
 	want.SessionEnvPassthrough = []string{"AF_TEST_ONE", "AF_TEST_TWO"}
 	want.LimitPatterns = map[string]string{"claude": "usage limit reached"}
-	want.RootAgents = map[string]config.RootAgentConfig{"/tmp/repo": {Program: "codex"}}
-	want.RootAgent = config.RootAgent{Enabled: true, Program: "codex"}
 	want.Keys = map[string]any{"quit": "Q"}
 
 	for _, key := range []string{
@@ -181,8 +179,6 @@ func TestConfigPaneFormerlyImmutableKeysRoundTrip(t *testing.T) {
 		"session_env_passthrough",
 		"sandbox_agent_config",
 		"limit_patterns",
-		"root_agents",
-		"root_agent",
 		"keys",
 	} {
 		t.Run(key, func(t *testing.T) {

@@ -875,11 +875,10 @@ func (m *Manager) prepareRuntimeForAccountSwap(key string, instance *session.Ins
 //     fires.
 //
 // The appends that bypass tabSpawnBlockedLocked do not reopen it either:
-// restoreLocalTabs replays a persisted roster, which for a committed swap is the
-// one admission proved carried no VS Code tab; restoreCarriedTabs belongs to the
-// root-agent heal, and a reserved title is refused a limit resume outright; and
-// metadataTabsFrom stages TabNeedsMetadataOnly kinds only, while a VS Code tab
-// is TabNeedsLocalWorktreeRead.
+// restoreLocalTabs replays a persisted roster, which for a committed swap is
+// the one admission proved carried no VS Code tab; and metadataTabsFrom stages
+// TabNeedsMetadataOnly kinds only, while a VS Code tab is
+// TabNeedsLocalWorktreeRead.
 //
 // The early return is safe for the same reason the tab roster is the predicate:
 // an editor exists only for a session that still has a vscode tab, an invariant

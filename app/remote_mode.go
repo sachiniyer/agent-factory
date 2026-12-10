@@ -347,8 +347,9 @@ func remoteRepoContext(root, repoID string) *config.RepoContext {
 }
 
 // buildRemoteProjectList derives the switcher rows from the target's registry
-// and the session snapshot it served. There is no root_agents union (that is a
-// LOCAL config key) and no path probing: identity is the registry's own.
+// and the session snapshot it served. There is no local-config union (the
+// registry is the remote machine's) and no path probing: identity is the
+// registry's own.
 func (m *home) buildRemoteProjectList(data []session.InstanceData) ([]overlay.Project, bool) {
 	// The cached registry, never a dial: this runs on the event loop. A failed
 	// refresh leaves the last good rows and reports the registry as degraded.

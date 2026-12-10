@@ -102,7 +102,7 @@ func checkPendingAccountSwaps(ctx *scanContext, report *Report, health daemon.He
 		}
 		report.Warn(sectionDaemon, "pending account swap",
 			fmt.Sprintf("session %q at %s has a %s account swap to %q pending for at least %s%s",
-				inst.Title, rootSessionDisplayPath(inst), kind, pending.To, now.Sub(pendingSince).Round(time.Second), gone),
+				inst.Title, sessionDisplayPath(inst), kind, pending.To, now.Sub(pendingSince).Round(time.Second), gone),
 			strings.Join(pendingSwapRemedies(inst), ", or "), false)
 	}
 }

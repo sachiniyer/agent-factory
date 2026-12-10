@@ -71,10 +71,19 @@ func TestSetProjectConfigValueRejectsGlobalOnlyKey(t *testing.T) {
 
 func TestSetProjectConfigValueRejectsGlobalOnlyStructuredKey(t *testing.T) {
 	_, _, project := registeredTestProject(t)
-	_, err := SetProjectConfigValue(project.ID, "root_agents", "x")
+	_, err := SetProjectConfigValue(project.ID, "hosts", "x")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "global setting")
-	require.Contains(t, err.Error(), "af config set root_agents")
+	require.Contains(t, err.Error(), "af config set hosts")
+}
+
+func TestSetProjectConfigValueRefusesRemovedRootAgentKeys(t *testing.T) {
+	_, _, project := registeredTestProject(t)
+	for _, key := range []string{"root_agents", "root_agent"} {
+		_, err := SetProjectConfigValue(project.ID, key, "x")
+		require.Error(t, err, "config set %s must be refused", key)
+		assert.Equal(t, RemovedRootAgentMessage, err.Error())
+	}
 }
 
 func TestSetProjectConfigValueValidatesValue(t *testing.T) {
@@ -210,78 +219,6 @@ func TestUnsetProjectConfigStructuredTable(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotContains(t, string(data), "program_overrides")
 	assert.Contains(t, string(data), "branch_prefix = \"feat/\"", "unrelated personal keys survive")
-}
-
-func TestSetProjectConfigValueRootAgentPreservesOmittedEnabled(t *testing.T) {
-	_, _, project := registeredTestProject(t)
-
-	res, err := SetProjectConfigValue(project.ID, "root_agent", `{"program":"codex"}`)
-	require.NoError(t, err)
-	assert.Equal(t, `{"program":"codex"}`, res.Value)
-
-	path, _ := ProjectConfigTomlPath(project.ID)
-	data, err := os.ReadFile(path)
-	require.NoError(t, err)
-	assert.NotContains(t, string(data), "enabled", "an omitted field must keep inheriting from lower layers")
-
-	cfg, err := LoadProjectConfig(project.ID)
-	require.NoError(t, err)
-	layer := cfg.RootAgentLayer()
-	require.NotNil(t, layer)
-	assert.False(t, layer.EnabledSet)
-	assert.Equal(t, "codex", layer.Value.Program)
-	resolved := ResolveRootAgent(RootAgentInputs{
-		Global:   &RootAgentLayer{Value: RootAgent{Enabled: true}, EnabledSet: true},
-		Personal: layer,
-	})
-	assert.True(t, resolved.RootAgent.Enabled, "the omitted personal field must inherit global enabled=true")
-}
-
-func TestSetProjectConfigValueRootAgentReportsMergedProfile(t *testing.T) {
-	_, _, project := registeredTestProject(t)
-	writePersonalConfig(t, project.ID, "[root_agent]\nenabled = false\nprogram = \"custom\"\n")
-
-	res, err := SetProjectConfigValue(project.ID, "root_agent", `{"enabled":true}`)
-	require.NoError(t, err)
-	assert.JSONEq(t, `{"enabled":true,"program":"custom"}`, res.Value)
-
-	res, err = SetProjectConfigValue(project.ID, "root_agent", `{"enabled":false,"program":"next"}`)
-	require.NoError(t, err)
-	assert.JSONEq(t, `{"enabled":false,"program":"next"}`, res.Value)
-}
-
-func TestSetProjectConfigValueRootAgentReadbackOmitsUnknownMembers(t *testing.T) {
-	_, _, project := registeredTestProject(t)
-	writePersonalConfig(t, project.ID, "[root_agent]\nenabled = false\nprogram = \"custom\"\nfuture_policy = \"keep\"\n")
-
-	res, err := SetProjectConfigValue(project.ID, "root_agent", `{"enabled":true}`)
-	require.NoError(t, err)
-	assert.JSONEq(t, `{"enabled":true,"program":"custom"}`, res.Value)
-	assert.NotContains(t, res.Value, "future_policy")
-
-	_, err = SetProjectConfigValue(project.ID, "root_agent", res.Value)
-	require.NoError(t, err, "the reported value must be accepted by config set")
-	path, err := ProjectConfigTomlPath(project.ID)
-	require.NoError(t, err)
-	data, err := os.ReadFile(path)
-	require.NoError(t, err)
-	assert.Contains(t, string(data), `future_policy = 'keep'`)
-}
-
-func TestSetProjectConfigValueRootAgentReadbackFailureDoesNotWrite(t *testing.T) {
-	_, _, project := registeredTestProject(t)
-	writePersonalConfig(t, project.ID, "[root_agent]\nenabled = false\nfuture_policy = nan\n")
-	path, err := ProjectConfigTomlPath(project.ID)
-	require.NoError(t, err)
-	before, err := os.ReadFile(path)
-	require.NoError(t, err)
-
-	_, err = SetProjectConfigValue(project.ID, "root_agent", `{"enabled":true}`)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "no changes written")
-	after, readErr := os.ReadFile(path)
-	require.NoError(t, readErr)
-	assert.Equal(t, before, after)
 }
 
 func TestUnsetProjectConfigAbsentKeyIsNoOp(t *testing.T) {

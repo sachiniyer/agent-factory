@@ -213,13 +213,12 @@ func TestReserveCreate_RefusesWhenAProjectDeleteWasAlreadyRunningAtTheSample(t *
 
 	inDelete := make(chan struct{})
 	releaseDelete := make(chan struct{})
-	prevDeregister := deregisterRootAgents
-	deregisterRootAgents = func(ids ...string) ([]string, error) {
+	deleteProjectPreMutationHookForTest = func() error {
 		close(inDelete)
 		<-releaseDelete
-		return prevDeregister(ids...)
+		return nil
 	}
-	t.Cleanup(func() { deregisterRootAgents = prevDeregister })
+	t.Cleanup(func() { deleteProjectPreMutationHookForTest = nil })
 
 	deleted := make(chan error, 1)
 	go func() {

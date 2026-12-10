@@ -857,7 +857,7 @@ to global defaults. Run "af config list" to see every key. Scalar values print
 bare; comma-list leaves (network.cors_allowed_origins, network.allowed_hosts,
 limit_account_candidates, account_handoff.exclude_sessions) print comma-joined
 in the form "af config set" accepts back; other composite values
-(program_overrides, root_agents, limit_patterns, keys) print as JSON. A comma-list
+(program_overrides, limit_patterns, keys) print as JSON. A comma-list
 leaf whose value the comma form cannot represent without loss — an element
 containing a comma, surrounding whitespace, or a control character, or an element
 the per-key leaf validator rejects (e.g. account_handoff.exclude_sessions titles
@@ -966,17 +966,10 @@ converted to config.toml on the way in, exactly as any af start would convert it
 
 Running it twice is safe: the second run finds nothing to migrate.
 
-root_agents is migrated entry by entry, not as one key. Every entry whose
-path is already a registered project moves into that project's personal
-[root_agent]: the leaves the effective profile needs (an empty entry means
-enabled, plus an optional program) are written when the project's own profile
-does not already produce the identical result, and the legacy entry is
-dropped. The resolved profile is compared before and after, so a project that
-was enabled stays enabled and one that was disabled stays disabled. Entries
-for paths that are not registered projects are reported and left exactly
-where they are — registering a project is durable state this file's migration
-does not get to invent — and so is any entry that cannot be proven safe to
-move, with the cause named beside it.
+It also deletes the config keys of REMOVED features. Today that is the root
+agent's root_agents and [root_agent] tables (#8247): nothing reads them any
+more, so the migration excises the whole table in whatever spelling it was
+written and reports the removal alongside the moves.
 
 One thing it will not do:
 
@@ -1025,10 +1018,6 @@ Settable keys:
   default_accounts.<agent>   registered account name a new session for that agent runs as
   session_env_passthrough    compact JSON array of exact environment variable names
   sandbox_agent_config       compact JSON array of agent:file entries (claude:settings.json, claude:CLAUDE.md, claude:.claude.json, codex:config.toml, codex:AGENTS.md) placed in a sandbox session's account scope
-  root_agents                compact JSON object keyed by repository path
-  root_agent                 compact JSON object with enabled and optional program
-  root_agent.enabled         true | false
-  root_agent.program         full command string for the singleton root agent
   keys                       compact JSON object of TUI action-to-key rebinds
   web                        compact JSON object of browser-terminal display preferences
   web.terminal_font_size_phone   number in [4, 32] — xterm font size at the phone breakpoint (default 6.5)
@@ -1114,7 +1103,7 @@ With --project <id-or-path> the value is written to a registered project's
 machine-local config instead of the global file, as a personal override that
 beats the checked-in in-repo value on this machine and is never committed. Only
 the preference keys the manifest admits per project are accepted there
-(default_program, program_overrides, program_overrides.<agent>, default_accounts, default_accounts.<agent>, root_agent, root_agent.enabled, root_agent.program, branch_prefix, on_archive_command, limit_account_candidates, account_handoff, account_handoff.<leaf>); a global-only key
+(default_program, program_overrides, program_overrides.<agent>, default_accounts, default_accounts.<agent>, branch_prefix, on_archive_command, limit_account_candidates, account_handoff, account_handoff.<leaf>); a global-only key
 is rejected with the location it actually belongs to. One caveat: a
 per-project branch_prefix is accepted and stored but ignored for now — the
 global prefix applies to every project until #4539 lands the real feature.
@@ -1126,8 +1115,6 @@ Examples:
   af config set auto_update false
   af config set appearance dark
   af config set session_env_passthrough '["HTTP_PROXY","NO_PROXY"]'
-  af config set root_agent.enabled true --project .
-  af config set root_agent.program "codex --profile work" --project .
   af config set keys '{"quit":"Q"}'
   af config set web.terminal_font_size_phone 8
   af config set web.terminal_font_size_desktop 14
@@ -1911,14 +1898,13 @@ Delete a project for a git repository and remove its live sessions.
 
 Every regular worktree session is archived (its tmux is torn down and its
 worktree moved to the archive dir, but its branch and uncommitted changes are
-preserved). The always-on root agent (if any) is stopped and its root-agent
-opt-in removed. In-place sessions (the root agent, 'af sessions create --here')
-are torn down instead of archived — their cleanup never touches your working
-tree or branch.
+preserved). In-place sessions ('af sessions create --here') are torn down
+instead of archived — their cleanup never touches your working tree or
+branch.
 
 The durable project registration, if any, is removed so the project leaves the
 project list. Restoring an archived session makes its repository active again,
-but does not restore the durable registration or root-agent opt-in.
+but does not restore the durable registration.
 
 Your real git repository is never touched. To undo a mis-click, restore any
 archived session with 'af sessions restore <title>'.
@@ -2338,9 +2324,8 @@ or unit for a different AF home is never touched.
 
 KEEPS your real git repositories (working tree, .git, and your own branches),
 and KEEPS the daemon configuration (config.toml: network.listen_addr, defaults,
-root_agents, update_channel, and per-repo config). After the wipe the
-supervised daemon restarts with empty session/task state and the same config;
-root_agents in config re-register, which is intended.
+update_channel, and per-repo config). After the wipe the
+supervised daemon restarts with empty session/task state and the same config.
 
 This is IRREVERSIBLE. You will be asked to type WIPE to confirm. Pass --yes
 (or --force) to skip the prompt for scripted use; when stdin is not a terminal
@@ -3058,8 +3043,7 @@ With --all, broadcast a single prompt to every live session in scope:
     af sessions send-prompt --all "<prompt>"
 
 Broadcast scope defaults to the current repo (honoring --repo). Pass --all-repos
-to broadcast across every repo. The reserved root session is excluded unless
---include-root is given. Delivery is best-effort per session: unreachable (Lost,
+to broadcast across every repo. Delivery is best-effort per session: unreachable (Lost,
 Dead) and Archived sessions are skipped and reported, and one failure never
 aborts the rest. The command prints a JSON summary whose delivery observations
 are delivered / not-delivered / sent-unverified / could-not-confirm, alongside
@@ -3074,11 +3058,11 @@ af sessions send-prompt <title> <prompt> [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--all` |  | Broadcast the prompt to every live session in scope (current repo by default; excludes the reserved root session) |
+| `--all` |  | Broadcast the prompt to every live session in scope (current repo by default) |
 | `--all-repos` |  | With --all, broadcast across every repo instead of only the current/--repo one |
 | `--create` |  | Auto-create the session if it doesn't exist |
 | `--host` | `string` | With --create: place a NEWLY created session on a host from your global `hosts` list, over ssh (see `af sessions backends`). If the session already exists the prompt is sent to it unchanged |
-| `--include-root` |  | With --all, also deliver to the reserved root session (excluded by default) |
+| `--include-root` |  | Deprecated no-op, accepted for compatibility: every session is included |
 | `--program` | `string` | Program to run when creating a new session (one of: claude, codex, aider, gemini, amp, opencode, devin; defaults to config default) |
 | `--prompt` | `string` | The prompt to send (alias for the positional <prompt>, matching 'sessions create --prompt') |
 

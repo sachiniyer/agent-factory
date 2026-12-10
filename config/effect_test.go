@@ -88,25 +88,6 @@ func TestKeyEffectClassClassifiesDottedLeavesByBase(t *testing.T) {
 	}
 }
 
-// TestRootAgentEffectNoticeNamesLiveSessionAdoption is issue #4087's missing
-// half: restarting applies the frozen profile, but it still adopts an existing
-// root unchanged, so the save notice must name both actions a program edit needs.
-func TestRootAgentEffectNoticeNamesLiveSessionAdoption(t *testing.T) {
-	for _, key := range []string{"root_agent", "root_agent.enabled", "root_agent.program", "root_agents"} {
-		notice := EffectNotice(key, ApplyOutcome{DaemonApply: DaemonApplyApplied})
-		if !strings.HasPrefix(notice, "Saved — this setting takes effect on the next daemon start.") {
-			t.Errorf("%s lost the existing next-start sentence: %q", key, notice)
-		}
-		if !strings.Contains(notice, " · ") ||
-			!strings.Contains(notice, "already-running root session is adopted as-is") ||
-			!strings.Contains(notice, "changing its program") ||
-			!strings.Contains(notice, "disabling it") ||
-			!strings.Contains(notice, "removing its enabling entry") {
-			t.Errorf("%s does not name the live-root adoption requirement: %q", key, notice)
-		}
-	}
-}
-
 // TestEffectNoticeReportsAFailedListenerRebindAsDeferred is the #3397 contract: a
 // key whose live rebind FAILED is not live, whatever its effect class says, because
 // bind-new-before-close left the old listener serving. The notice must not
@@ -320,7 +301,7 @@ func TestApplyOutcomeStatusForKey(t *testing.T) {
 			// promised an effect the invalid file cannot deliver (#4247).
 			name:    "startup-only key reports the failed reload that will also break its next start",
 			outcome: ApplyOutcome{DaemonApply: DaemonApplyFailed},
-			key:     "root_agents",
+			key:     "watcher_events_per_minute",
 			want:    ApplyStatusFailed,
 		},
 		{
@@ -329,7 +310,7 @@ func TestApplyOutcomeStatusForKey(t *testing.T) {
 			// file, so the next start reads this save's value.
 			name:    "startup-only key stays deferred when the apply is merely unconfirmed",
 			outcome: ApplyOutcome{DaemonApply: DaemonApplyUnconfirmed},
-			key:     "root_agents",
+			key:     "watcher_events_per_minute",
 			want:    ApplyStatusDeferred,
 		},
 		{
