@@ -148,3 +148,22 @@ func TestMailSelfSession_NoTmuxIsHuman(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, data)
 }
+
+// `root` is an ordinary session title since the root agent was removed
+// (#8250): the send help must name a session title, human, or a group — never
+// "root" as a special recipient (#8260). Checked on all three places `af mail
+// send --help` and `af mail --help` get their wording from.
+func TestMailSendHelp_DoesNotNameRootAsSpecialRecipient(t *testing.T) {
+	toFlag := mailSendCmd.Flags().Lookup("to")
+	require.NotNil(t, toFlag)
+	for _, text := range []struct{ name, help string }{
+		{"mail send Short (the `af mail --help` send line)", mailSendCmd.Short},
+		{"mail send Long", mailSendCmd.Long},
+		{"--to flag usage", toFlag.Usage},
+	} {
+		assert.NotContainsf(t, text.help, "root", "%s must not name \"root\" as a special recipient", text.name)
+		assert.Containsf(t, text.help, "human", "%s must still name human", text.name)
+	}
+	assert.Contains(t, mailSendCmd.Long, "@idle")
+	assert.Contains(t, mailSendCmd.Long, "@program:")
+}

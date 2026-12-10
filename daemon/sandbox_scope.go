@@ -233,7 +233,12 @@ func (s *controlServer) archiveSessionScoped(ctx context.Context, req *ArchiveSe
 		}
 		return nil
 	}
-	return s.archiveSessionGuarded(ctx, req, resp, guard)
+	err = s.archiveSessionGuarded(ctx, req, resp, guard)
+	// The Instance in the response is the manager's row: a sandbox gets the
+	// same projection the snapshot paths give it (projectSandboxCreateResponse
+	// is the create-side precedent, #5888).
+	resp.Instance = sandboxSafeInstanceData(resp.Instance)
+	return err
 }
 
 // --- tab verbs: the credential's own session only ---------------------------

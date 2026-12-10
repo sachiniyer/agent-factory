@@ -363,7 +363,7 @@ func TestRunLimitedReapsOnlyTheMemberHoldingThePipe(t *testing.T) {
 		err error
 	)
 	require.True(t, returnsWithinExec(sandboxOrphanGuard, func() {
-		out, err = p.RunLimited(10*time.Second, "true", 1<<20)
+		out, err = p.RunLimited(10*time.Second, "true", nil, 1<<20)
 	}), "RunLimited must return once WaitDelay has passed")
 	pids := stub.planted(t)
 	require.Len(t, pids, 2)

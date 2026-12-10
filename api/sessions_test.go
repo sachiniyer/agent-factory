@@ -1318,19 +1318,20 @@ func runCmdCaptureStdout(t *testing.T, cmd *cobra.Command, args []string) ([]byt
 }
 
 // TestSessionsArchive_HonorsRepoScopingAndReturnsPath: `af sessions archive`
-// passes the resolved --repo scope to the daemon and emits the JSON contract
-// {ok, title, archived_path}.
+// passes the resolved --repo scope to the daemon and prints the archived
+// session's record plus archived_path (#8260).
 func TestSessionsArchive_HonorsRepoScopingAndReturnsPath(t *testing.T) {
 	repoID := setupRepoForCmd(t)
 
 	var gotReq daemon.ArchiveSessionRequest
 	prev := archiveSessionViaDaemon
-	archiveSessionViaDaemon = func(req daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, error) {
+	archiveSessionViaDaemon = func(req daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, session.InstanceData, error) {
 		gotReq = req
 		if req.RepoID == "" {
-			return "", nil, errors.New("RepoID empty: --repo scoping was dropped")
+			return "", nil, session.InstanceData{}, errors.New("RepoID empty: --repo scoping was dropped")
 		}
-		return "/home/u/.agent-factory/archived/" + req.RepoID + "/worker", nil, nil
+		return "/home/u/.agent-factory/archived/" + req.RepoID + "/worker", nil,
+			session.InstanceData{Title: "worker", Status: session.Archived, Liveness: session.LiveArchived}, nil
 	}
 	defer func() { archiveSessionViaDaemon = prev }()
 
@@ -1347,9 +1348,6 @@ func TestSessionsArchive_HonorsRepoScopingAndReturnsPath(t *testing.T) {
 	var parsed map[string]any
 	if err := json.Unmarshal(out, &parsed); err != nil {
 		t.Fatalf("output is not JSON (%q): %v", string(out), err)
-	}
-	if parsed["ok"] != true {
-		t.Fatalf("JSON ok = %v, want true", parsed["ok"])
 	}
 	if parsed["title"] != "worker" {
 		t.Fatalf("JSON title = %v, want worker", parsed["title"])

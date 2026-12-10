@@ -99,9 +99,9 @@ func TestSessionsArchiveSelfOutsideTmuxDoesNotTouchSessions(t *testing.T) {
 		return []session.InstanceData{{ID: "unrelated-id", Title: "other", TmuxName: "af_other"}}, nil
 	})
 	previous := archiveSessionViaDaemon
-	archiveSessionViaDaemon = func(daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, error) {
+	archiveSessionViaDaemon = func(daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, session.InstanceData, error) {
 		archives++
-		return "/archived/other", nil, nil
+		return "/archived/other", nil, session.InstanceData{}, nil
 	}
 	t.Cleanup(func() { archiveSessionViaDaemon = previous })
 	sessionsArchiveSelf = true

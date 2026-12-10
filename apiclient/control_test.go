@@ -88,7 +88,7 @@ func TestControlRoundTrips(t *testing.T) {
 		c := routeServer(t, "ArchiveSession", func([]byte) apiproto.Envelope {
 			return apiproto.Success(daemon.ArchiveSessionResponse{ArchivedPath: "/arch/alpha"})
 		})
-		path, _, err := c.ArchiveSession(daemon.ArchiveSessionRequest{Title: "alpha"})
+		path, _, _, err := c.ArchiveSession(daemon.ArchiveSessionRequest{Title: "alpha"})
 		if err != nil || path != "/arch/alpha" {
 			t.Fatalf("ArchiveSession = %q, %v; want /arch/alpha", path, err)
 		}
@@ -102,12 +102,28 @@ func TestControlRoundTrips(t *testing.T) {
 				ArchivedWorkspace: want,
 			})
 		})
-		path, ws, err := c.ArchiveSession(daemon.ArchiveSessionRequest{Title: "alpha"})
+		path, ws, _, err := c.ArchiveSession(daemon.ArchiveSessionRequest{Title: "alpha"})
 		if err != nil || path != "/arch/alpha" {
 			t.Fatalf("ArchiveSession = %q, %v; want /arch/alpha", path, err)
 		}
 		if ws == nil || ws.Host != want.Host || ws.Dir != want.Dir {
 			t.Fatalf("ArchiveSession workspace = %+v, want %+v", ws, want)
+		}
+	})
+
+	t.Run("ArchiveSession returns the committed record", func(t *testing.T) {
+		c := routeServer(t, "ArchiveSession", func([]byte) apiproto.Envelope {
+			return apiproto.Success(daemon.ArchiveSessionResponse{
+				ArchivedPath: "/arch/alpha",
+				Instance:     session.InstanceData{ID: "sess_1", Title: "alpha", Status: session.Archived, Liveness: session.LiveArchived},
+			})
+		})
+		_, _, inst, err := c.ArchiveSession(daemon.ArchiveSessionRequest{Title: "alpha"})
+		if err != nil {
+			t.Fatalf("ArchiveSession: %v", err)
+		}
+		if inst.Title != "alpha" || inst.Liveness != session.LiveArchived {
+			t.Fatalf("ArchiveSession record = %+v, want the archived row (#8260)", inst)
 		}
 	})
 
@@ -124,7 +140,7 @@ func TestControlRoundTrips(t *testing.T) {
 				},
 			})
 		})
-		path, _, err := c.ArchiveSession(daemon.ArchiveSessionRequest{Title: "alpha"})
+		path, _, _, err := c.ArchiveSession(daemon.ArchiveSessionRequest{Title: "alpha"})
 		if path != "/arch/alpha" || !IsMutationCommitted(err) {
 			t.Fatalf("ArchiveSession = %q, %T %v; want path plus committed warning", path, err, err)
 		}

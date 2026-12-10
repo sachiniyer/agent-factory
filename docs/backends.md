@@ -1650,7 +1650,36 @@ config, so the host's own login is neither read nor replaced.
   credential at the size cap is accepted.
   Replacement is atomic, mode 0600, credential files only. Teardown writes back one
   last time, then removes the scope. A refresh that loses the race stays on the host
-  and is discarded with the session; fan-out to live sessions is not built yet.
+  and is discarded with the session.
+- **Refreshes reach every live session on the account.** On a ticker the daemon
+  reconciles each live session's scope: the bounded pull commits a refresh its
+  agent wrote, and where the registry then holds something newer — another
+  session's committed refresh — it is pushed into this scope. A pull commit is
+  gated twice before it can land: the pulled file must look like a refresh of
+  that account — it must parse as the agent's format and carry the same
+  identity fields as the registry copy, so garbage or another account's token
+  is refused, logged, and never reaches a sibling session — and the host must
+  still hold the live send licence, so a host taken off the list keeps a
+  reachable, removable scope but commits nothing and is sent nothing new. The
+  push is
+  conditional and lossless: the host moves each destination aside, re-proves
+  the displaced file's digest against what the pull observed, then links the
+  staged copy into the emptied path — atomic no-clobber, with the same
+  guarantee on filesystems without hard links (a noclobber create, never a
+  rename that could clobber) — so
+  an agent write at any point in the window either fails the re-proof or wins
+  the path back. No host-side write is ever silently clobbered: the
+  stale-never-wins rule runs in both directions. A credential the agent
+  deleted from its scope is restored the
+  same way (absence needs no proof, since nothing is overwritten). Each session
+  converges independently under its own lock, the registry is the hub, and first
+  committer wins; propagation takes on the order of a reconcile tick rather than
+  a session lifetime. A reconcile never runs during a teardown, a swap, or any moment
+  the account's identity is in doubt (an in-flight swap's durable record fences
+  it), and a workspace rebuilt after a daemon restart re-arms its baseline
+  wherever host and registry already agree — where they diverge and no
+  baseline can order them, the registry is the designated authority and the
+  scope converges to its copy, so a file can never silently stop syncing.
 - **`handoff --account` and limit failover work on a listed host.** The new account is
   staged beside the live scope while the old agent still runs; the agent-server then
   stops the agent, moves the old scope aside, moves the new one into place and starts
@@ -1705,6 +1734,10 @@ config, so the host's own login is neither read nor replaced.
 - **Sessions on one host share its ssh user**, so they can read each other's
   workspaces and synced credentials, exactly as local worktrees share one user
   today. A Unix user per session is a later hardening, not part of this contract.
+- **The scope is the agent's config root on the host,** so its per-path state —
+  claude's `projects/`, codex's `sessions/` — lands inside the session dir with
+  it, never in the remote user's global agent config, and leaves the host with
+  the scope at teardown.
 
 **Operator-selected agent config.** The global-only `sandbox_agent_config` key
 (`agent:file` entries from a closed set: `claude:settings.json`, `claude:CLAUDE.md`,
@@ -1721,9 +1754,14 @@ skip is not silent: the session row carries one `agent:file: <reason>` entry per
 skipped file in `agent_config_skipped`, surfaced on `af sessions get`, the TUI row,
 and the web view until a later provision or account swap places every file.
 
-Not yet built: fanning a refresh out to every live session on the same account
-(providers that rotate refresh tokens log the others out), write-back on a timer or
-after a daemon restart.
+For `provision_cmd` (remote-hook) hosts — not `[hosts.<name>]` entries, so an
+account is never synced to one — the opt-in is a `[hook_credentials]` table
+holding exactly two booleans, settable only in the global config or a personal
+project config (a checked-in value is a load error): `push` lends push
+credentials to hook sandboxes — built; see
+[Push credentials (provision_cmd hook sandboxes)](#push-credentials-provision_cmd-hook-sandboxes)
+below — and `agent` (not yet built) gates agent-credential sync to
+`provision_cmd` hosts for whichever agent the session runs.
 
 ## Push credentials (listed hosts)
 
@@ -2058,13 +2096,32 @@ What the sandbox host needs, and what af does to it:
   `Snapshot` returns the caller's project (the sandbox-safe projection
   withholds the tmux name and the repository paths), and every other admitted
   route is bounded by its handler to the caller's own project.
-- **Daemon restart.** The agent-server is started with `nohup`, so it
-  outlives a daemon restart on the host, and on start the daemon tries to
-  reattach to it in the background (`ReattachSandbox`): it re-dials the tunnel
-  and rebinds the same agent-server, with no re-provision. What happens next
-  depends on the row:
-  - **Reattach succeeds.** The row is live again with the same agent-server.
-    Nothing is pushed, replaced or restarted.
+- **Daemon restart.** The agent-server is launched detached — under a
+  `systemd-run --user` scope where the host runs a *persistent* systemd user
+  manager (lingering on: logind otherwise stops `user@UID.service` ~10s after
+  the uid's last session closes and takes the scope — and the agent-server —
+  with it, which is exactly what this detach exists to survive — so hosts
+  whose user does not linger, set with `loginctl enable-linger`, fall through
+  to the `setsid`+`nohup` arm used everywhere else) — so it outlives both the
+  provisioning ssh session and a daemon restart on the host. On start the
+  daemon tries to reattach to it in the background (`ReattachSandbox`): it
+  re-dials the tunnel and rebinds the same agent-server, with no re-provision.
+  When the answering server is a different build than the daemon — the row's
+  runtime outlived an `af upgrade` — it is upgraded in place through the same
+  restart path: the daemon's binary is staged, the old process is stopped the
+  way a crash stops it (SIGKILL, so the workspace and tmux server it adopted
+  are untouched), the persisted launch is replayed against the staged build,
+  and the surviving tmux session is re-adopted with the agent's process and
+  conversation intact. The skew check is "different build", so an `af
+  downgrade` converges skewed servers DOWN the same way — it is as
+  destructive to the running rows as an upgrade. A build that cannot be
+  staged binds the old server rather than kill it; note a `sandbox.binary`
+  pin is itself the staged build, so a pinned row never upgrades in place —
+  the skip warning names the pin, and the remedy is to update or unset it.
+  What happens next depends on the row:
+  - **Reattach succeeds.** The row is live again with the same agent-server —
+    same version, or the in-place upgrade above left the new build serving it.
+    Nothing is pushed, re-cloned or re-run.
   - **The agent-server crashed but its host is still up** (the host answered
     over a working transport but the agent-server did not, leaving the
     worktree and tmux server the agent runs in alive). When the row recorded
