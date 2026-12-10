@@ -390,7 +390,7 @@ func TestStartAgentServerPrependsTheSessionDirToPATH(t *testing.T) {
 	// adopted login PATH (#7770).
 	assert.Contains(t, launch, `PATH='/home/u/.af-sessions/sess':"$PATH" AF_SESSION_PATH_DIR='/home/u/.af-sessions/sess' nohup `)
 	assert.Contains(t, launch, `PATH='/home/u/.af-sessions/sess':"$PATH" AF_SESSION_PATH_DIR='/home/u/.af-sessions/sess' systemd-run `)
-	assert.True(t, strings.HasSuffix(launch, `echo "$af_pid"`))
+	assert.True(t, strings.HasSuffix(launch, `echo "$_af_pid"`))
 	assert.True(t, strings.Index(launch, "PATH=") < strings.Index(launch, "nohup"),
 		"the prefix must sit left of nohup so it lands in the server's environment")
 }

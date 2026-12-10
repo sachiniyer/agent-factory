@@ -30,7 +30,7 @@ func TestStartAgentServerDetachesWithSystemdOrSetsidWhenAvailable(t *testing.T) 
 	w := &sandboxWorkspace{shell: p, SessionDir: "/d", spec: ProvisionSpec{Title: "s"}}
 	require.NoError(t, w.startAgentServer(time.Second))
 	assert.Contains(t, launch, "systemd-run --user --scope", "the scope is the preferred detach")
-	assert.Contains(t, launch, "$rt/systemd/private", "the systemd user manager must be probed, not assumed")
+	assert.Contains(t, launch, "$_af_rt/systemd/private", "the systemd user manager must be probed, not assumed")
 	assert.Contains(t, launch, "command -v systemd-run", "systemd-run must be probed, not assumed")
 	// The scope arm also requires linger: a non-lingering user manager dies
 	// ~10s after the uid's last logind session closes — taking the scope with
@@ -78,14 +78,14 @@ func TestInjectedNameSurvivesTheLaunchPreamble(t *testing.T) {
 	}}
 	w := &sandboxWorkspace{shell: p, SessionDir: "/d", spec: ProvisionSpec{Title: "s"}}
 	require.NoError(t, w.startAgentServer(time.Second))
-	const scratch = `_af_d=; if command -v setsid >/dev/null 2>&1; then _af_d=setsid; fi;`
+	const scratch = `_af_d=; if command -v setsid >/dev/null 2>&1; then _af_d=setsid; fi`
 	assert.Contains(t, launch, scratch, "the setsid scratch must be namespaced so injection can never collide with it")
-	for _, scratch := range []string{"_af_pid=", "_af_expected=", "_af_uid=", "_af_rt=", "_af_sd=", "_af_n=", "_af_i=", "_af_left", "_af_f in", "_af_tp=", "_af_s=$(cat", "_af_linger=", "_af_nx=", "_af_h=$("} {
-		assert.Contains(t, launch, scratch, "every launch scratch must be namespaced: %s", scratch)
+	for _, frag := range []string{"_af_pid=", "_af_expected=", "_af_uid=", "_af_rt=", "_af_sd=", "_af_n=", "_af_i=", "_af_left", "_af_f in", "_af_tp=", "_af_s=$(cat", "_af_linger=", "_af_nx=", "_af_h=$("} {
+		assert.Contains(t, launch, frag, "every launch scratch must be namespaced: %s", frag)
 	}
 
 	out, err := exec.Command("sh", "-c",
-		"set -a && . "+shellQuote(envFile)+" && set +a || exit 1; "+scratch+" env | grep '^d='").Output()
+		"set -a && . "+shellQuote(envFile)+" && set +a || exit 1; "+scratch+"; env | grep '^d='").Output()
 	require.NoError(t, err)
 	assert.Equal(t, "d=operator-value", strings.TrimSpace(string(out)),
 		"an injected name the launcher scratches over must still carry the operator's value")
@@ -379,7 +379,7 @@ func TestLaunchFallsBackToSetsidWithoutAUserManagerSocket(t *testing.T) {
 // The refusal path, driven for real: the shim forks the payload child but
 // holds it off the CPU for a second, so the pidfile poll expires while a
 // LIVE, never-yet-scheduled scope child exists — the forked-child case a
-// bare `kill -9 "$sd"` could never reach (killing the systemd-run client
+// bare `kill -9 "$_af_sd"` could never reach (killing the systemd-run client
 // does not propagate into the scope). The launch must refuse AND no process
 // naming this session dir may be left standing: the straggler either found
 // the cancel sentinel or was identity-killed off the pidfile it published.
