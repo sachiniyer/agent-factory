@@ -341,6 +341,41 @@ Because the session is driven through a real `af agent-server`, a remote-hook se
 - **Preview / liveness / prompt delivery** go over the same REST surface.
 - The agent-server drives the terminal surface, so a remote session gets its Agent tab with no per-config gating. A current agent-server advertises a `tab-api` feature, which lifts `TabManagement` for the remote workspace and runs **shell and process tabs on the session's host** (the daemon keeps a tmux-less roster row whose data plane is the id-addressed stream); only an older host lacking that advertisement keeps the daemon-side-worktree refusal for those PTY-backed kinds. A VS Code tab runs on the session's host and is relayed to the daemon (needs the `editor` health feature); an external HTTPS web tab is metadata-only and is admitted; a **loopback** web target is admitted through the agent-server's port relay (`--port` previews the workspace's own loopback). A **docs** tab is admitted on every backend — it edits a proposal in the daemon's own store, so the workspace's location does not matter. The remaining refusals are the web-target checks that precede the scheme test: browser-loopback shorthands such as `http://127.1` and unspecified addresses such as `http://0.0.0.0` are refused (an HTTPS variant of either is refused too, because the host check runs before the scheme), and beyond those only external **plain-HTTP** targets remain refused (see [backends.md](backends.md)).
 
+## Push credentials (`provision_cmd` only)
+
+A `provision_cmd` session can be lent the daemon machine's GitHub login — the
+same mechanism as [push credentials on a listed host](backends.md#push-credentials-listed-hosts),
+opted in per project instead of per host:
+
+```bash
+af config set hook_credentials.push true                         # every project
+af config set --project /path/to/repo hook_credentials.push true # one project
+```
+
+Off by default; set `false` to turn it back off. Both writes go to the
+machine-local config — a checked-in value is a load error, so a repository can
+never opt itself in.
+
+**What it trusts.** While the session is live, anything inside that sandbox —
+the agent, the scripts it runs, anything it leaves running — can use the
+daemon's GitHub authority **for that session's own origin repository**: `git
+push`, and `gh` carrying the full login. af's own provision-time clone is lent
+it too, which is what lets a private https GitHub origin clone. The credential
+is fetched per use over the session's af callback (for the clone, straight from
+the daemon over the ssh channel af is running); it is never written to a file,
+an argument, a log, or the provision JSON on the sandbox. Kill, archive and
+reap end access at once — a request from a dead session's callback is refused.
+
+Because the sandbox is made for the one session and retired with it, sessions
+created by *another* session (an agent dispatching lanes) get credentials under
+the same project opt-in — the per-host creator rule that listed hosts keep does
+not apply here.
+
+**`launch_cmd` sessions are not covered.** That contract hands the transport
+and the workspace to your script — af neither clones nor wires a callback into
+it, and `hook_credentials.push` changes nothing there. Your script keeps owning
+whatever authentication its clone and its `git push` need.
+
 ## Archive and restore
 
 Durability lives in **GitHub, not the sandbox** (the epic's push/pull-branch model), identical to docker (an `ssh`/`sandbox` session preserves its workspace by default instead):

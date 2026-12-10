@@ -3,7 +3,10 @@ package daemon
 import (
 	"context"
 	"errors"
+	"os"
+	"strings"
 
+	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/pushcred"
 	"github.com/sachiniyer/agent-factory/session"
 )
@@ -62,7 +65,7 @@ const pushCredentialUsername = "x-access-token"
 const (
 	refusePushOverMainListener = "push credentials are answered only over the session's own af callback socket"
 	refusePushNotLive          = "push credentials are answered only for a live off-box session"
-	refusePushNotLicensed      = "push credentials are not enabled for this session's host: the operator sets push_credentials = true on the listed host (or sandbox.push_credentials = true for the sandbox.ssh target)"
+	refusePushNotLicensed      = "push credentials are not enabled for this session's placement: the operator sets push_credentials = true on the listed host, sandbox.push_credentials = true for the sandbox.ssh target, or hook_credentials.push = true in the project's config for a provision_cmd hook sandbox"
 	refusePushNoOrigin         = "push credentials cover an https GitHub origin, and this session's origin is not one"
 	refusePushOtherRepo        = "push credentials cover only this session's own origin repository"
 	refusePushAutoPreserve     = "push credentials are withheld while af runs an automatic preserve-push for this session"
@@ -177,15 +180,28 @@ func (m *Manager) authorizePushCredential(ask pushAsk) (pushcred.Origin, pushPas
 	if _, err := m.pushCredentialRow(ask.owner, inst); err != nil {
 		return pushcred.Origin{}, none, err
 	}
-	if !inst.OperatorCreated() {
-		return pushcred.Origin{}, none, sandboxRefusal(refusePushSandboxCreated)
-	}
 	backend := instanceBackendType(inst)
-	if backend != "ssh" && backend != "sandbox" {
+	if backend != "ssh" && backend != "sandbox" && backend != "remote" {
 		return pushcred.Origin{}, none, sandboxRefusal(refusePushNotLicensed)
 	}
+	// The creator rule belongs to machines that outlive a session: code that
+	// ran on an opted-in machine before its session came from anywhere, so only
+	// operator-made sessions are lent credentials there. A provision_cmd hook
+	// sandbox is made FOR its session and dies with it — the taint model's
+	// whole premise is absent — so the rule takes its hook form instead: a
+	// session another session created is lent only when its creator passed the
+	// push-eligibility check the scoped create stamps on the row at create time
+	// (#8267 review, P2-1) — evaluated whatever the licence read then, so a
+	// lane dispatched while the licence was off stays refused if it is turned
+	// on. The stamp is durable provenance, not a live re-check: an eligible
+	// creator that later loses its standing keeps the lanes it dispatched
+	// (they answer under their own licence, liveness and taint gates), and a
+	// row written before the stamp existed has none — it fails closed.
+	if !(inst.OperatorCreated() || (backend == "remote" && inst.CreatorPushEligible())) {
+		return pushcred.Origin{}, none, sandboxRefusal(refusePushSandboxCreated)
+	}
 	placement, ok := instancePushPlacement(inst)
-	if !ok || !placement.Licensed(m.Config(), backend) {
+	if !ok || !m.placementLicensed(inst, placement, backend) {
 		return pushcred.Origin{}, none, sandboxRefusal(refusePushNotLicensed)
 	}
 	machine := placement.Machine.Identity()
@@ -253,7 +269,7 @@ func (m *Manager) pushStillLive(ask pushAsk, pass pushPass) error {
 	if err := m.grantRefusal(ask.owner, pass.machine, " at the final check"); err != nil {
 		return err
 	}
-	if !pass.placement.Licensed(m.Config(), pass.backend) {
+	if !m.placementLicensed(pass.inst, pass.placement, pass.backend) {
 		return sandboxRefusal(refusePushNotLicensed)
 	}
 	if m.pushCreds.autoPushFenced(inst.ID, pass.placement.CallbackRef) {
@@ -266,4 +282,191 @@ func (m *Manager) pushStillLive(ask pushAsk, pass pushPass) error {
 		return sandboxRefusal(refusePushNotLive)
 	}
 	return nil
+}
+
+// repoConfigFor resolves the configuration of the repository at root the same
+// way the session package's runtimes resolve it — RepoFromPath first, so a
+// linked worktree or a path inside the checkout lands on the right identity.
+// A var so tests can license a session without writing config files.
+var repoConfigFor = func(root string) (*config.ResolvedConfig, error) {
+	repo, err := config.RepoFromPath(root)
+	if err != nil {
+		return nil, err
+	}
+	return config.ResolveConfigForRepo(repo)
+}
+
+// hookPushLicenceForRoot reports whether the project owning root opts its
+// provision_cmd hook sandboxes into push credentials (hook_credentials.push),
+// resolved live on every read — a config write needs no restart, and the
+// licence's disappearance withholds the next answer rather than the one after.
+func hookPushLicenceForRoot(root string) bool {
+	if strings.TrimSpace(root) == "" {
+		return false
+	}
+	resolved, err := repoConfigFor(root)
+	return err == nil && resolved != nil && resolved.HookCredentials.Push
+}
+
+// hookPushLicensed is hookPushLicenceForRoot for the session's own repository:
+// the project licence is the ONLY licence a hook placement knows — there is no
+// machine-level opt-in because the machine itself is per-session.
+func (m *Manager) hookPushLicensed(inst *session.Instance) bool {
+	if inst == nil {
+		return false
+	}
+	return hookPushLicenceForRoot(inst.Path)
+}
+
+// placementLicensed is PushPlacement.Licensed with each licence resolved the
+// way its placement kind needs it: the global file for ssh/sandbox, and the
+// session's own project for a provision_cmd hook sandbox.
+func (m *Manager) placementLicensed(inst *session.Instance, p session.PushPlacement, backend string) bool {
+	hookLicensed := false
+	if p.Hook && backend == "remote" {
+		hookLicensed = m.hookPushLicensed(inst)
+	}
+	return p.Licensed(m.Config(), backend, hookLicensed)
+}
+
+// --- the provision-time fetch ------------------------------------------------
+//
+// pushCredentialForProvision answers the ONE credential request that runs
+// before its session's callback carrier exists: a provision_cmd hook sandbox's
+// clone (#5571). It is not a route — the caller is the daemon's own provision
+// loop, which mintForProvision gave the session.PushCredentialSource seam — so
+// the route's carrier checks do not apply (the daemon is the carrier), and the
+// clone URL is the session's own origin by construction rather than a value a
+// remote host chose. What remains is the route's gate set, re-checked live:
+//
+//   - the row exists AND provisioning it is legitimate — a pending create (the
+//     clone runs before the row commits; the pending row is how the fetch knows
+//     the session exists) or a tracked row mid-reprovision on the remote
+//     backend, neither resting nor being deleted;
+//   - the session's project licenses hook sandboxes;
+//   - the clone URL parses as an HTTPS GitHub origin;
+//   - no taint or unconfirmed ledger entry blocks it;
+//   - the minted callback grant still stands — the fetch exists to feed a
+//     workspace that will live under the grant's lifetime;
+//   - and after the (possibly seconds-long) token read the gates still stand:
+//     row live, grant minted, licence on — the route's post-read recheck.
+//
+// The session itself is authenticated by the ssh channel the clone rides, not
+// by a credential it presents — which is what the in-session route's
+// carriedByOwnForward is the remote-side proof of.
+func (m *Manager) pushCredentialForProvision(ctx context.Context, owner, cloneURL string) (string, error) {
+	pending, inst, err := m.provisionPushRow(owner)
+	if err != nil {
+		return "", err
+	}
+	origin, ok := pushcred.ParseOrigin(cloneURL, os.Getenv("GH_HOST"))
+	if !ok {
+		return "", sandboxRefusal(refusePushNoOrigin)
+	}
+	// The licence is the session's project's — the tracked row's checkout, or
+	// the pending row's recorded identity path. Nothing else qualifies it.
+	licenceRoot := ""
+	switch {
+	case inst != nil:
+		licenceRoot = inst.Path
+	case pending.ID != "":
+		licenceRoot = pending.Worktree.RepoPath
+	}
+	if !hookPushLicenceForRoot(licenceRoot) {
+		return "", sandboxRefusal(refusePushNotLicensed)
+	}
+	if !m.pushTaintsRestored() {
+		return "", sandboxRefusal(refusePushTaintsLoading)
+	}
+	// A hook sandbox names no machine — the empty identity taints nothing and
+	// shares nothing; what grantRefusal still enforces is the unconfirmed
+	// ledger, which withholds everywhere by design.
+	if err := m.grantRefusal(owner, session.MachineIdentity{}, " during its provision"); err != nil {
+		return "", err
+	}
+	ref := m.sandboxTokens.refFor(owner)
+	if ref == "" {
+		return "", sandboxRefusal(refusePushNotLive)
+	}
+	if inst != nil && m.pushCreds.autoPushFenced(inst.ID, ref) {
+		return "", sandboxRefusal(refusePushAutoPreserve)
+	}
+	token, err := m.pushCreds.token(ctx, origin)
+	if errors.Is(err, pushcred.ErrNoLogin) {
+		return "", sandboxRefusal(refusePushNoLogin)
+	}
+	if err != nil {
+		return "", err
+	}
+	// The token read can take seconds; the answer is authorized only if the
+	// gates still stand after it — row live, grant minted, licence on, and no
+	// unconfirmed ledger entry recorded during the read — the same recheck the
+	// route applies through pushStillLive after its read.
+	if _, _, err := m.provisionPushRow(owner); err != nil {
+		return "", err
+	}
+	if m.sandboxTokens.refFor(owner) == "" {
+		return "", sandboxRefusal(refusePushNotLive)
+	}
+	if !hookPushLicenceForRoot(licenceRoot) {
+		return "", sandboxRefusal(refusePushNotLicensed)
+	}
+	if err := m.grantRefusal(owner, session.MachineIdentity{}, " during its provision"); err != nil {
+		return "", err
+	}
+	m.info().Printf("push credential: answered session %s's provision-time clone for https://%s/%s", owner, origin.Host, origin.Path)
+	return token, nil
+}
+
+// provisionPushRow is the row lookup the provision-time fetch is gated on. The
+// pending create is admitted — its clone runs before the row commits, and the
+// caller is that row's own provisioner, the only code holding the seam. A
+// tracked row qualifies only on the remote backend (a restore's re-provision
+// reaches the same clone) and only while it is not deleting; a resting row is
+// admitted only mid-restore, when its OpRestoring fence is the authorized
+// in-flight reprovision itself rather than a settled inert state.
+func (m *Manager) provisionPushRow(owner string) (pending session.InstanceData, inst *session.Instance, err error) {
+	m.mu.Lock()
+	inst, _ = m.trackedSessionByIDLocked(owner)
+	if inst == nil {
+		for _, p := range m.pendingCreates {
+			if p.ID == owner {
+				pending = p
+				break
+			}
+		}
+	}
+	m.mu.Unlock()
+	switch {
+	case inst != nil:
+		if instanceBackendType(inst) != "remote" {
+			return session.InstanceData{}, nil, sandboxRefusal(refusePushNotLicensed)
+		}
+		// The creator rule's hook form, same as the route's: a sandbox-created
+		// row is lent only on its stamped create-time verdict — a lane
+		// dispatched while the licence was off does not gain a credentialed
+		// RE-provision when the licence turns on (#8267 review, P2-1).
+		if !inst.OperatorCreated() && !inst.CreatorPushEligible() {
+			return session.InstanceData{}, nil, sandboxRefusal(refusePushSandboxCreated)
+		}
+		if inst.GetStatus() == session.Deleting {
+			return session.InstanceData{}, nil, sandboxRefusal(refusePushNotLive)
+		}
+		// A restore's re-provision reaches this same clone while the row is
+		// still fenced: LiveLost + OpRestoring is the explicitly authorized
+		// in-flight reprovision — a settled resting row is not.
+		if inst.IsResting() && inst.GetInFlightOp() != session.OpRestoring {
+			return session.InstanceData{}, nil, sandboxRefusal(refusePushNotLive)
+		}
+		return session.InstanceData{}, inst, nil
+	case pending.ID != "":
+		// The pending row was stamped by the same create gate: an ineligible
+		// creator's lane admitted while the licence was off reaches this clone
+		// only if the licence lands mid-create — the stamp still refuses it.
+		if !(pending.CreatedByOperator && pending.CreatedBySandbox == "") && !pending.CreatorPushEligible {
+			return session.InstanceData{}, nil, sandboxRefusal(refusePushSandboxCreated)
+		}
+		return pending, nil, nil
+	}
+	return session.InstanceData{}, nil, sandboxRefusal(refusePushNotLive)
 }

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -197,4 +198,21 @@ func TestMailSendHelp_DoesNotNameRootAsSpecialRecipient(t *testing.T) {
 	}
 	assert.Contains(t, mailSendCmd.Long, "@idle")
 	assert.Contains(t, mailSendCmd.Long, "@program:")
+}
+
+// --payload must render its metavar `json` on every verb that takes it:
+// pflag takes the FIRST back-quoted word in a flag's usage as the metavar,
+// so a `done` in backticks rendered `--payload done` on the finish verbs
+// (#8254 play-test F1). The verb names stay out of the usage prose.
+func TestMailFinishHelp_PayloadMetavarIsJson(t *testing.T) {
+	for name, cmd := range map[string]*cobra.Command{
+		"send":    mailSendCmd,
+		"done":    mailDoneCmd,
+		"failed":  mailFailedCmd,
+		"blocked": mailBlockedCmd,
+	} {
+		usage := cmd.Flags().FlagUsages()
+		assert.Containsf(t, usage, "--payload json", "af mail %s --help must show `--payload json`", name)
+		assert.NotContainsf(t, usage, "--payload "+name, "the verb name is prose, not the metavar")
+	}
 }

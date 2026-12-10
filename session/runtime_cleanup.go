@@ -224,6 +224,15 @@ type HookRuntimeCleanupData struct {
 	// written before W11 — those cannot rebind a launch_cmd transport after
 	// a restart (unchanged from today).
 	Endpoint *HookEndpointData `json:"endpoint,omitempty"`
+
+	// CallbackRef and CallbackReverse are the callback half of the runtime
+	// identity (#5571 W3.6), as SandboxRuntimeCleanupData carries it: the
+	// reference the sandbox's callback credential derives from and the `-R`
+	// spec its forward uses. Only a provision_cmd session holds either — the
+	// launch_cmd contract is never granted a callback — and both are absent on
+	// rows with no grant or written before the fields.
+	CallbackRef     string `json:"callback_ref,omitempty"`
+	CallbackReverse string `json:"callback_reverse,omitempty"`
 }
 
 // HookEndpointData is the persisted form of the endpoint launch_cmd echoes

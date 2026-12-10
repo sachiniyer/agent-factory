@@ -1091,6 +1091,9 @@ Settable keys:
                              the whole list is replaced; elements cannot contain commas, brackets, or quotes (use the
                              whole-table JSON form for titles containing those characters)
   global_agent_skills        true | false
+  hook_credentials           compact JSON object of credential opt-ins for remote_hooks provision_cmd sandboxes
+  hook_credentials.push      true | false  (let this project's provision_cmd hook sandboxes clone a private https origin,
+                             git push and run gh as you; fetched per use over the session's callback, never stored)
   docker.mount_agent_credentials  true | false  (let a docker session mount the operator's credential for that session's own agent, read-only)
   ssh.host_key_verification  strict | accept-new | insecure  (how the ssh backend verifies a remote host key; strict is the default)
   network.cors_allowed_origins  comma-separated browser origins (scheme://host[:port]) allowed to call the API cross-origin, or "" to allow none — the whole list is replaced
@@ -1120,7 +1123,7 @@ With --project <id-or-path> the value is written to a registered project's
 machine-local config instead of the global file, as a personal override that
 beats the checked-in in-repo value on this machine and is never committed. Only
 the preference keys the manifest admits per project are accepted there
-(default_program, program_overrides, program_overrides.<agent>, default_accounts, default_accounts.<agent>, branch_prefix, on_archive_command, limit_account_candidates, account_handoff, account_handoff.<leaf>); a global-only key
+(default_program, program_overrides, program_overrides.<agent>, default_accounts, default_accounts.<agent>, branch_prefix, on_archive_command, limit_account_candidates, account_handoff, account_handoff.<leaf>, hook_credentials, hook_credentials.push); a global-only key
 is rejected with the location it actually belongs to. One caveat: a
 per-project branch_prefix is accepted and stored but ignored for now — the
 global prefix applies to every project until #4539 lands the real feature.
@@ -1513,6 +1516,13 @@ accumulate silently on a machine running agent-factory:
     daemon runs the probe, doctor does not dial the host. The probe is the
     one thing a default run can write: under accept-new host-key
     verification its ssh can pin a newly learned key
+  - disk free space on the filesystems backing the AF home and the session
+    worktree parent (one row per filesystem — a home and a worktree parent on
+    the same mount fold into one row naming both). The row warns when free
+    drops below 15% or 20 GiB and fails when it drops below 5% or 5 GiB; the
+    fail contributes to the exit code. A missing directory or a mount that
+    does not answer the bounded probe surfaces as an advisory warn rather
+    than a false clean bill
 
 The version-skew check exists because a skewed daemon fails quietly: it keeps
 answering while rejecting fields a newer client sends, which surfaces as
@@ -1855,7 +1865,7 @@ af mail blocked [--summary <text> | --summary-file <path>] [--payload <json>] [f
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--payload` | `string` | Machine-readable JSON object (max 8 KiB); the `done` convention for code lanes is {"pr":<n>,"head":"<sha>","report":"<path>"} |
+| `--payload` | `string` | Machine-readable `json` object (max 8 KiB); the done convention for code lanes is {"pr":<n>,"head":"<sha>","report":"<path>"} |
 | `--summary` | `string` | Report text sent with the finish |
 | `--summary-file` | `string` | Read the report text from a file; - reads stdin |
 
@@ -1915,7 +1925,7 @@ af mail done [--summary <text> | --summary-file <path>] [--payload <json>] [flag
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--payload` | `string` | Machine-readable JSON object (max 8 KiB); the `done` convention for code lanes is {"pr":<n>,"head":"<sha>","report":"<path>"} |
+| `--payload` | `string` | Machine-readable `json` object (max 8 KiB); the done convention for code lanes is {"pr":<n>,"head":"<sha>","report":"<path>"} |
 | `--summary` | `string` | Report text sent with the finish |
 | `--summary-file` | `string` | Read the report text from a file; - reads stdin |
 
@@ -1946,7 +1956,7 @@ af mail failed [--summary <text> | --summary-file <path>] [--payload <json>] [fl
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--payload` | `string` | Machine-readable JSON object (max 8 KiB); the `done` convention for code lanes is {"pr":<n>,"head":"<sha>","report":"<path>"} |
+| `--payload` | `string` | Machine-readable `json` object (max 8 KiB); the done convention for code lanes is {"pr":<n>,"head":"<sha>","report":"<path>"} |
 | `--summary` | `string` | Report text sent with the finish |
 | `--summary-file` | `string` | Read the report text from a file; - reads stdin |
 
@@ -2006,7 +2016,7 @@ af mail send --to <addr> [--body <text> | --body-file <path>] [flags]
 |------|------|-------------|
 | `--body` | `string` | Message body text |
 | `--body-file` | `string` | Read the message body from a file; - reads stdin |
-| `--payload` | `string` | Machine-readable JSON object (max 8 KiB) |
+| `--payload` | `string` | Machine-readable `json` object (max 8 KiB) |
 | `--reply-to` | `string` | Message id this answers |
 | `--subject` | `string` | Subject line (single line) |
 | `--to` | `string` | Recipient: a session title, human, or a group (@idle, @program:<name>) (required) |

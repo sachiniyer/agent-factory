@@ -26,9 +26,6 @@ export interface SyncLike {
   suspend?(): void;
   /** The delete landed: drop the sync and its draft. `keepDraft` when it failed. */
   abandon?(keepDraft?: boolean): void;
-  /** Flushes unsaved edits and resolves when they have landed ("saved") or cannot
-   *  ("blocked": a conflict, markers, or a failed save). */
-  whenSaved?(): Promise<"saved" | "blocked">;
   start(): Promise<void>;
   edit(text: string): void;
   remoteChanged(commit: string): void;
@@ -404,17 +401,6 @@ export async function runScenario(o: ScenarioOptions): Promise<Violation | null>
         flushing = false;
       }
     };
-    if (s.whenSaved) {
-      const rawWhenSaved = s.whenSaved.bind(s);
-      s.whenSaved = () => {
-        flushing = true; // whenSaved asks for a save right away, too
-        try {
-          return rawWhenSaved();
-        } finally {
-          flushing = false;
-        }
-      };
-    }
     self = s;
     storageOf.set(s, st);
     if (register) syncs.set(doc, s);
@@ -795,16 +781,17 @@ export async function runScenario(o: ScenarioOptions): Promise<Violation | null>
         if (excused.has(tok)) continue;
         // A later keystroke on the same line supersedes it: that one is not owed.
         if (![...typed.get(doc)!.values()].includes(tok)) continue;
-        if (!d.everHad(tok)) fail("flush-acted-on-unsaved-edit", `${doc}: ${tok} was typed before the flush but is not in the daemon (daemon ${JSON.stringify(d.text)}, pane ${JSON.stringify(syncs.get(doc)?.text)}, status ${syncs.get(doc)?.currentStatus}, verdict-path ${syncs.get(doc)?.whenSaved ? "whenSaved" : "none"})`);
+        if (!d.everHad(tok)) fail("flush-acted-on-unsaved-edit", `${doc}: ${tok} was typed before the flush but is not in the daemon (daemon ${JSON.stringify(d.text)}, pane ${JSON.stringify(syncs.get(doc)?.text)}, status ${syncs.get(doc)?.currentStatus})`);
       }
     };
     for (const [doc, sync] of live) {
-      if (!sync.whenSaved) {
-        check(doc); // an engine that cannot flush sends at once
-        continue;
-      }
-      void sync.whenSaved().then((verdict) => {
-        if (verdict === "saved") check(doc);
+      // Pump any unsaved edit now (as the old flush-and-wait entry did), then check
+      // the daemon holds it once the doc has landed clean. A blocked doc (a conflict,
+      // markers, gone, or a failed save) keeps its tokens.
+      sync.flush();
+      void sync.whenQuiet?.().then(() => {
+        const s = sync.currentStatus;
+        if (s === "saved" || s === "merged") check(doc);
       });
     }
   }
@@ -1000,20 +987,7 @@ export async function runScenario(o: ScenarioOptions): Promise<Violation | null>
       break;
     }
     await tick();
-    const doubted = typed.get(attached)!.get(line);
     userUndo(line);
-    // I10: a flush-all waits on whenSaved(). It must not say "saved" while the daemon still
-    // holds the save whose reply was lost, whatever the buffer shows: the pane would send
-    // that text to the agent.
-    const undone = syncs.get(attached);
-    if (undone?.whenSaved && doubted !== undefined) {
-      const doc = attached;
-      void undone.whenSaved().then((v) => {
-        if (v === "saved" && daemons.get(doc)!.text.split("\n")[line] === doubted && undone.text.split("\n")[line] !== doubted) {
-          fail("saved-reported-while-daemon-holds-undone-text", `${doc} line ${line}: whenSaved said saved but the daemon still holds ${doubted}`);
-        }
-      });
-    }
     const want = typed.get(attached)!.get(line);
     // Sometimes the page closes now, with the reply still lost, and the agent has edited
     // another line meanwhile: the draft's maybe-text is no longer the head, only contained
