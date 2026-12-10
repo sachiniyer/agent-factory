@@ -57,36 +57,98 @@ import (
 // workspaceSeedGitcDef is the shell function af's git in the seed runs
 // through: the checkout's repo-local config is not trusted, so hooksPath and
 // fsmonitor are pinned off for every call (no repo-configured exec may fire),
-// and the system/global config layers are dropped — the snapshot must behave
-// like the fresh checkout it replaces, which inherits none of the host's
-// ~/.gitconfig rewrites either. -c propagates through GIT_CONFIG_PARAMETERS
-// into submodule children.
-const workspaceSeedGitcDef = `gitc() { env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C "$d" "$@"; }
+// submodule recursion is pinned off (a fetch/checkout/status must never
+// descend into a submodule worktree on its own — the explicit submodule
+// commands below carry their own flags), and the system/global config layers
+// are dropped — the snapshot must behave like the fresh checkout it replaces,
+// which inherits none of the host's ~/.gitconfig rewrites either. -c and the
+// env pins propagate through GIT_CONFIG_PARAMETERS into submodule children.
+const workspaceSeedGitcDef = `gitc() { env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c submodule.recurse=false -C "$d" "$@"; }
 `
 
-// workspaceSeedConfigScrub rewrites the seed's repo-local config(s) to ONLY
-// the keys a fresh checkout legitimately holds. A blocklist cannot win here —
-// filter.*.clean/smudge, diff.*.textconv, merge.*.driver, core.pager,
-// core.editor, gpg.program, url.*.insteadOf, include*, credential.*.helper,
-// remote.*.uploadpack/receivepack/proxy/pushurl/push and more all reach exec
-// or redirect surfaces af's fetch/checkout/status will hit — so the config is
-// rebuilt instead of audited. `git config --file --list` is a pure file read:
-// it executes nothing, and --show-origin lets only entries that came FROM the
-// local file survive (include-supplied keys can never enter the rewrite).
+// workspaceSeedConfigScrub first refuses any registered submodule whose .git
+// pointer leaves the seed's own git dir, then rewrites EVERY config git can
+// read inside the seed to ONLY the keys a fresh checkout legitimately holds.
+// A blocklist cannot win here — filter.*.clean/smudge, diff.*.textconv,
+// merge.*.driver, core.pager, core.editor, gpg.program, url.*.insteadOf,
+// include*, credential.*.helper, remote.*.uploadpack/receivepack/proxy/
+// pushurl/push and more all reach exec or redirect surfaces af's
+// fetch/checkout/status/submodule calls will hit — so the config is rebuilt
+// instead of audited, and not just the top one: status descends into
+// initialized submodules (and recursive submodule commands always do), so
+// every config under $cdir/modules and every config.worktree gets the same
+// treatment. `git config --file --list` is a pure file read: it executes
+// nothing, and --show-origin lets only entries that came FROM that file
+// survive (include-supplied keys can never enter the rewrite).
 // submodule.*.update/ignore are deliberately absent — update may name a shell
-// command. A linked worktree's config.worktree gets the same treatment.
+// command. core.worktree stays: a relocated gitdir (a submodule's modules/
+// entry, a linked worktree's) needs it to find its checkout back.
 const workspaceSeedConfigScrub = `cdir=$(gitc rev-parse --git-common-dir 2>/dev/null)
 case "$cdir" in /*) ;; *) cdir="$d/$cdir";; esac
-for cfg in "$cdir/config" "$gd/config.worktree"; do
-  [ -f "$cfg" ] || continue
-  newcfg="$cfg.af-scrubbed"
-  : > "$newcfg" || continue
+preal=$(cd "$d" && pwd -P)
+creal=$(cd "$cdir" && pwd -P)
+# A registered submodule's .git FILE is a pointer — af's recursive submodule
+# commands and status's descent read the config it names, so it must resolve
+# under the common git dir whose configs the rewrite below normalizes. A
+# pointer outside — or an embedded .git directory, whose config is equally
+# unnormalized — would hand an unscrubbed exec surface to both.
+checkgitlinks() {
+  [ -f "$1/.gitmodules" ] || return 0
+  # name-only first, then a --get per name: the value could hold spaces a
+  # key<space>value split would mangle, and IFS must stay unset so a space in
+  # the submodule's own name does not truncate the key.
+  gitc config --file "$1/.gitmodules" --name-only --get-regexp '^submodule\..*\.path$' 2>/dev/null |
+  while IFS= read -r key; do
+    [ -n "$key" ] || continue
+    name=${key#submodule.}; name=${name%.path}
+    rel=$(gitc config --file "$1/.gitmodules" --get "submodule.$name.path" 2>/dev/null) || continue
+    [ -n "$rel" ] || continue
+    case $rel in /*|'..'|../*|*/../*|*/..)
+      echo "workspace_seed: submodule path escapes the checkout: $rel"; exit 1 ;;
+    esac
+    rp=$(cd "$1/$rel" 2>/dev/null && pwd -P) || continue
+    case $rp in "$preal"/*) ;; *)
+      echo "workspace_seed: submodule $rel resolves outside the checkout — declining"; exit 1 ;;
+    esac
+    gf="$rp/.git"
+    [ -e "$gf" ] || [ -L "$gf" ] || continue
+    if [ -d "$gf" ] && [ ! -L "$gf" ]; then
+      echo "workspace_seed: submodule $rel is an embedded repo, not an absorbed checkout — declining"; exit 1
+    fi
+    if [ -L "$gf" ]; then
+      tgt=$(cd -- "$gf" 2>/dev/null && pwd -P)
+    else
+      tgt=$(sed -n 's/^gitdir:[[:space:]]*//p' "$gf" | sed -n '1p')
+      case $tgt in /*) ;; *) tgt="$rp/$tgt";; esac
+      tgt=$(cd -- "$tgt" 2>/dev/null && pwd -P)
+    fi
+    case $tgt in "$creal"|"$creal/"*) ;; *)
+      echo "workspace_seed: $gf resolves outside the checkout's git dir — declining"; exit 1 ;;
+    esac
+    checkgitlinks "$rp" || exit 1
+  done
+}
+checkgitlinks "$d" || exit 1
+# The rewrite, over every config file git can reach: the common one, a
+# per-worktree config.worktree (the main worktree's sits beside it; a linked
+# worktree's lives under $cdir/worktrees/<name>/), and every initialized
+# submodule's config under $cdir/modules. A symlinked config's read is still
+# a pure file read, and mv replaces the link itself with a regular file.
+normcfg() {
+  cfg="$1"
+  [ -f "$cfg" ] || [ -L "$cfg" ] || return 0
+  cfgdir=${cfg%/*}
+  if [ ! -w "$cfgdir" ]; then
+    echo "workspace_seed: cannot normalize $cfg — its directory is not writable; declining"; return 1
+  fi
+  newcfg="$cfgdir/.af-normalized"
+  : > "$newcfg" || return 1
   env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git config --file "$cfg" --list --show-origin 2>/dev/null | \
   while IFS="$(printf '\t')" read -r src kv; do
     [ "$src" = "file:$cfg" ] || continue
     case "$kv" in *=*) v=${kv#*=};; *) v=true;; esac
     case "${kv%%=*}" in
-      core.repositoryformatversion|core.filemode|core.bare|\
+      core.repositoryformatversion|core.filemode|core.bare|core.worktree|\
 core.logallrefupdates|core.ignorecase|core.precomposeunicode|\
 extensions.*|remote.origin.url|remote.origin.fetch|\
 branch.*.remote|branch.*.merge|submodule.*.url|submodule.*.active)
@@ -94,7 +156,18 @@ branch.*.remote|branch.*.merge|submodule.*.url|submodule.*.active)
     esac
   done
   mv -f "$newcfg" "$cfg"
-done
+}
+{
+  printf '%s\n' "$cdir/config" "$cdir/config.worktree"
+  if [ -d "$cdir/worktrees" ]; then
+    find "$cdir/worktrees" -name 'config.worktree' \( -type f -o -type l \) -print
+  fi
+  if [ -d "$cdir/modules" ]; then
+    find "$cdir/modules" -name config \( -type f -o -type l \) -print
+  fi
+} | while IFS= read -r cfg; do
+  normcfg "$cfg" || { echo "workspace_seed: could not normalize $cfg — declining"; exit 1; }
+done || exit 1
 `
 
 // workspaceSeedLeaseRefusal is the adopt script's claim-stage refusal line —
@@ -122,7 +195,11 @@ case "$cdir" in /*) ;; *) cdir="$d/$cdir";; esac
 if [ ! -w "$d" ] || [ -z "$gd" ] || [ ! -w "$gd" ] || [ -z "$cdir" ] || [ ! -w "$cdir" ]; then echo NOWRITE; exit 0; fi
 if [ -f "$gd/%s" ]; then echo "LEASED $(cat "$gd/%s" 2>/dev/null)"; exit 0; fi
 %sif ! gitc remote get-url origin >/dev/null 2>&1; then echo NOORIGIN; exit 0; fi
-if [ -n "$(gitc status --porcelain -uno)" ]; then echo DIRTY; exit 0; fi
+# --ignore-submodules=dirty: the probe never scans submodule worktree
+# content (the rewrite above already removed every exec surface a descend
+# could hit, but there is no reason to stat it), while a recorded gitlink
+# whose HEAD drifted still reads as dirt.
+if [ -n "$(gitc status --porcelain -uno --ignore-submodules=dirty)" ]; then echo DIRTY; exit 0; fi
 # A URL that names a directory resolves to its canonical path right here on
 # the host, so a path crossing a symlink (/var to /private/var, a linked
 # checkout dir) compares equal to the same directory spelled differently.
