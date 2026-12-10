@@ -802,10 +802,11 @@ type agentCPUResponse struct {
 // pause_after. The workspace's process tree is NOT this server's own subtree:
 // tmux daemonizes (its server reparents to init), so the panes — every shell
 // tab, process tab and agent — hang under the workspace's tmux server, rooted
-// here by the instance's pinned (pid, startID) server evidence and verified
-// against the live snapshot so a recycled pid cannot pull a foreign tree in.
-// Pane roots are session leaders, so the walk unions each leader's session
-// members as well: a build orphaned to init still burns this workspace's CPU.
+// by the instance's pinned (pid, startID) server evidence and verified against
+// the live snapshot so a recycled pid cannot pull a foreign tree in.
+// proctree.WorkspaceTreeCPU owns the walk and the per-member accounting —
+// which reaped-children clocks are pane work and which are af's own
+// instrumentation churn.
 //
 // Any unreadable process fails the whole probe: an unmeasurable subtree is not
 // a quiet one. The caller treats a failure exactly like a missing route —
@@ -816,31 +817,6 @@ func (hs *headlessServer) TreeCPU(_ struct{}, resp *agentCPUResponse) error {
 	if err != nil {
 		return fmt.Errorf("cpu probe: %w", err)
 	}
-	seen := map[int]bool{}
-	var tree []proctree.Process
-	addTree := func(root int) {
-		for _, p := range proctree.TreeOf(snap, root) {
-			if !seen[p.PID] {
-				seen[p.PID] = true
-				tree = append(tree, p)
-			}
-		}
-	}
-	// The agent-server's own subtree is af instrumentation, not workspace
-	// work: its children are the probes af itself runs (tmux capture, status
-	// reads) every sweep tick. It is summed own-time-only below — including
-	// its reaped children would make the probe read its own noise as churn
-	// and never see a quiet tree.
-	var instrument []proctree.Process
-	for _, p := range proctree.TreeOf(snap, os.Getpid()) {
-		seen[p.PID] = true
-		instrument = append(instrument, p)
-	}
-	// The workspace half. Missing evidence, a server absent from the
-	// snapshot, or a pid that no longer names the recorded instance all mean
-	// the same thing: the pane tree cannot be positively identified — it may
-	// be quiet, or orphaned off the dead server and still busy. Unmeasurable
-	// is an error here too, for the same reason an unreadable proc is.
 	if hs.inst == nil {
 		return fmt.Errorf("cpu probe: no workspace instance is bound")
 	}
@@ -848,47 +824,19 @@ func (hs *headlessServer) TreeCPU(_ struct{}, resp *agentCPUResponse) error {
 	if !ok {
 		return fmt.Errorf("cpu probe: no tmux server identity was recorded for the workspace")
 	}
-	server, live := snap[serverPID]
-	if !live || server.StartID != serverStartID {
-		return fmt.Errorf("cpu probe: the workspace tmux server (pid %d) is gone or recycled — its pane tree cannot be identified", serverPID)
+	read := func(pid int, inclChildren bool) (time.Duration, error) {
+		if inclChildren {
+			return proctree.CPUTimeIncludingChildren(proctree.Process{PID: pid})
+		}
+		return proctree.CPUTime(proctree.Process{PID: pid})
 	}
-	addTree(serverPID)
-	// Pane descendants orphaned to init keep their pane root's kernel SID
-	// (proctree.Process.SID): union every session leader's members so they
-	// cannot escape measurement the way they escape the ppid walk.
-	for _, p := range append([]proctree.Process(nil), tree...) {
-		if p.SID <= 0 || p.SID != p.PID {
-			continue
-		}
-		for _, m := range proctree.SessionMembers(snap, p.SID) {
-			if !seen[m.PID] {
-				seen[m.PID] = true
-				tree = append(tree, m)
-			}
-		}
-	}
-	var total time.Duration
-	for _, p := range tree {
-		// IncludingChildren: a build that churns short-lived workers charges
-		// its CPU to the reaper (pane shell → tmux server) at wait(), so a
-		// runner exiting between samples still lands in the sum instead of
-		// reading as quiet (#5571 W11).
-		cpu, err := proctree.CPUTimeIncludingChildren(p)
-		if err != nil {
-			return fmt.Errorf("cpu probe: pid %d (%s): %w", p.PID, p.Comm, err)
-		}
-		total += cpu
-	}
-	for _, p := range instrument {
-		cpu, err := proctree.CPUTime(p)
-		if err != nil {
-			return fmt.Errorf("cpu probe: pid %d (%s): %w", p.PID, p.Comm, err)
-		}
-		total += cpu
+	total, processes, err := proctree.WorkspaceTreeCPU(snap, serverPID, serverStartID, os.Getpid(), read)
+	if err != nil {
+		return fmt.Errorf("cpu probe: %w", err)
 	}
 	resp.CPUSeconds = total.Seconds()
 	resp.AtUnix = time.Now().Unix()
-	resp.Processes = len(tree) + len(instrument)
+	resp.Processes = processes
 	return nil
 }
 

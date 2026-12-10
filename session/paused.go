@@ -190,9 +190,7 @@ func (i *Instance) RemoteStreamsActive() int { return i.remoteStreamsActive() }
 // the only kind the idle-pause evaluator ever suspends (#5571 W11 is scoped to
 // hook-provisioned sandboxes; docker/ssh keep their own lifecycle story).
 func (i *Instance) IsHookRemote() bool {
-	i.mu.RLock()
-	defer i.mu.RUnlock()
-	_, ok := i.backend.(*HookBackend)
+	_, ok := i.currentBackend().(*HookBackend)
 	return ok
 }
 
@@ -262,9 +260,7 @@ func (i *Instance) EnsureRemoteAwake(ctx context.Context, persist func(*Instance
 
 // hookProvisioner returns the provisioner of a remote-hook session, or nil.
 func (i *Instance) hookProvisioner() *hookProvisioner {
-	i.mu.RLock()
-	defer i.mu.RUnlock()
-	if be, ok := i.backend.(*HookBackend); ok {
+	if be, ok := i.currentBackend().(*HookBackend); ok {
 		return be.provisioner
 	}
 	return nil

@@ -90,6 +90,19 @@ var backendReadersUnderLock = map[string]bool{
 	"RuntimeMachine":                true,
 	"recordReprovisionPlacement":    true,
 	"DockerStagingDirClaim":         true,
+	// hookRunFacts / rebindHookTransport (#5571 W11) read i.backend inside the
+	// same i.mu.RLock section that snapshots the fields beside it (the
+	// provisioner whose env the hook script needs; the teardown and flag set
+	// bindProvisionResult re-consumes), so the read and its companions stay
+	// consistent — the PushCredentialPlacement shape.
+	"hookRunFacts":        true,
+	"rebindHookTransport": true,
+	// reattachSandbox (#5571 W11) — the resume path's internal entry — reads
+	// i.backend only inside stillCurrentLocked, the row-identity re-check it
+	// calls under i.mu twice (RLock before the orphan sweep, Lock when
+	// binding): the ReattachSandbox shape, on the path that bypasses its
+	// paused-row refusal.
+	"reattachSandbox": true,
 }
 
 // TestBackendFieldIsOnlyReadUnderLock is a source-level guard for #2096/#2165.

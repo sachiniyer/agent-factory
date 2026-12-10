@@ -219,6 +219,12 @@ var verbatimInstanceFields = map[string]string{
 	"Worktree.RelocationRecovery.CleanupLifecycle":   "bounded RelocationRecoveryState enum",
 	"Worktree.RelocationRecovery.MissingFencedState": "bounded RelocationRecoveryState enum",
 	"Worktree.RelocationRecovery.State":              "bounded RelocationRecoveryState enum",
+
+	// The idle-pause marker's reason (#5571 W11) is af-minted prose —
+	// session.pauseWindowText renders the configured window ("idle for 10m"),
+	// the same class as TabKinds[].Reason's daemon-authored text. The Since
+	// timestamp beside it carries no text.
+	"Paused.Reason": "af-minted pause reason (the configured idle window rendered by pauseWindowText), never user text",
 }
 
 // knownUnredactedFields are paths that DO reach a shared bundle verbatim and
