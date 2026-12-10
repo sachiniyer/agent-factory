@@ -375,20 +375,24 @@ if [ -f .gitmodules ]; then
   gitc submodule update --init --recursive || echo "warning: submodule update failed; the snapshot's submodule state is kept" >&2
 fi`, git.SeedUntrackedBaselineName)
 	if restoreBranch != "" {
-		return preamble + fmt.Sprintf(`# Fetch ONLY the archived branch, by explicit refspec — the same shape
-# fetchRestoreBranch uses for fresh checkouts. The snapshot's own fetch
-# config may name a branch origin has renamed away, and a configured-refspec
-# fetch first would die on the dead ref before this branch could be fetched.
+		return preamble + fmt.Sprintf(`# The rest of origin under the snapshot's own refspec — best effort, and
+# FIRST: the snapshot's fetch config is image content, so a preserved refspec
+# like +refs/heads/old:refs/remotes/origin/<branch> would map some other
+# branch onto the session branch's tracking ref. It must run before the
+# explicit fetch below — that fetch decides what origin/<branch> means, and
+# its forced refspec makes last write win. A renamed-away branch still dies
+# the configured fetch harmlessly: the explicit fetch is what restores need.
+# Never recurse into submodules: the snapshot's cached submodule URLs may not
+# carry the new gitlinks, so recursion aborts under set-e before sync can
+# correct it — update below fetches them after.
+gitc fetch --no-recurse-submodules origin 2>/dev/null || true
+# Fetch ONLY the archived branch, by explicit refspec — the same shape
+# fetchRestoreBranch uses for fresh checkouts. REQUIRED and last, so no
+# preserved refspec can overwrite the tracking ref it lands.
 if ! gitc fetch --no-recurse-submodules origin "+refs/heads/%s:refs/remotes/origin/%s" 2>/dev/null; then
   echo "the archived branch %s is not on origin; cannot restore into the seed" >&2
   exit 1
 fi
-# The rest of origin under the snapshot's own refspec — best effort, for
-# the same reason: a renamed-away branch is the seed's own quirk, not a
-# reason to refuse. Never recurse into submodules: the snapshot's cached
-# submodule URLs may not carry the new gitlinks, so recursion aborts under
-# set-e before sync can correct it — update below fetches them after.
-gitc fetch --no-recurse-submodules origin 2>/dev/null || true
 # Fully qualified refs in every comparison: a snapshot could carry a tag
 # with the session branch's name, and unqualified revs would resolve to the
 # tag — passing or failing the ancestry check on the wrong commit.
@@ -439,15 +443,17 @@ if [ -n "$defref" ]; then
     echo "origin advertised a default-branch name that is not a valid ref: $defref" >&2
     exit 1
   fi
+  # the rest of origin under the snapshot's own refspec — best effort, and
+  # FIRST for the same reason as the restore arm: a preserved refspec could
+  # map another branch onto origin/$defref, so it must run before the
+  # explicit fetch that decides the default's tracking ref
+  gitc fetch --no-recurse-submodules origin 2>/dev/null || true
   if ! gitc fetch --no-recurse-submodules origin "+refs/heads/$defref:refs/remotes/origin/$defref" 2>/dev/null; then
     echo "cannot fetch origin's advertised default $defref into the seed" >&2
     exit 1
   fi
   # the origin/HEAD a fresh checkout writes — fetch alone never updates it
   gitc symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/$defref" 2>/dev/null || true
-  # the rest of origin under the snapshot's own refspec — best effort:
-  # a renamed-away branch is the seed's quirk, not a reason to refuse
-  gitc fetch --no-recurse-submodules origin 2>/dev/null || true
 elif ! gitc fetch --no-recurse-submodules origin 2>/dev/null; then
   # no HEAD advertisement to fetch explicitly — the configured fetch IS
   # the required one

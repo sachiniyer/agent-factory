@@ -572,3 +572,42 @@ func TestAdoptWorkspaceSeedSuppressesSeedHooksPersistently(t *testing.T) {
 		assert.NoFileExists(t, fired(hook), "no planted hook may run on a later commit in the workspace")
 	}
 }
+
+// A preserved remote.origin.fetch is image content: +refs/heads/old:
+// refs/remotes/origin/main would re-map the default's tracking ref onto
+// another branch if the configured fetch ran after the explicit one. The
+// create arm fetches the configured refspec FIRST so the explicit $defref
+// fetch is the last write — the session must branch off main's real tip.
+func TestAdoptWorkspaceSeedDefrefFetchSurvivesAHostileRefspec(t *testing.T) {
+	origin, work, seed := newSeedRepo(t)
+	// A second branch whose tip is NOT main's — the mapping's payload.
+	gitIn(t, work, "checkout", "-q", "-b", "old")
+	writeFile(t, work, "old.go", "package main\n")
+	gitIn(t, work, "add", "old.go")
+	gitIn(t, work, "commit", "-q", "-m", "old tip")
+	gitIn(t, work, "push", "-q", "origin", "old")
+	gitIn(t, work, "checkout", "-q", "main")
+	oldTip := gitIn(t, origin, "rev-parse", "refs/heads/old")
+	mainTip := gitIn(t, origin, "rev-parse", "refs/heads/main")
+	require.NotEqual(t, oldTip, mainTip)
+
+	// The seed keeps its legit refspec AND carries the hostile extra mapping —
+	// the allowlist preserves remote.origin.fetch wholesale, which is exactly
+	// the surface this exercises.
+	gitIn(t, seed, "config", "--local", "--add", "remote.origin.fetch",
+		"+refs/heads/old:refs/remotes/origin/main")
+
+	w := &sandboxWorkspace{
+		shell: localShell{},
+		spec: ProvisionSpec{
+			CloneURL:      origin,
+			WorkspaceSeed: seed,
+			Branch:        "siyer/w11-seed",
+		},
+	}
+	require.NoError(t, w.adoptWorkspaceSeed(time.Minute, 10*time.Second))
+	assert.Equal(t, mainTip, gitIn(t, seed, "rev-parse", "refs/remotes/origin/main"),
+		"the explicit fetch lands last — the preserved refspec cannot divert the tracking ref")
+	assert.Equal(t, mainTip, gitIn(t, seed, "rev-parse", "HEAD"),
+		"the session branches off the advertised default's real tip")
+}
