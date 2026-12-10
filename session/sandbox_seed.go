@@ -192,18 +192,29 @@ git config --unset-all remote.origin.pushurl 2>/dev/null || true
 # HEAD, fetched by explicit refspec — before anything touches the snapshot's
 # own fetch config, which a --single-branch seed narrows to a branch origin
 # may have renamed away since; a configured-refspec fetch first would die
-# on the dead ref. The symbolic-ref then gives the seed the origin/HEAD a
-# fresh clone records — fetch alone never updates it.
+# on the dead ref. The fetch that produces the base is REQUIRED — if no
+# fetch can reach origin, the tracking refs are unverifiably stale and must
+# not quietly authorize the session (a cold clone would fail loudly here).
 defref=$(git ls-remote --symref origin HEAD 2>/dev/null | sed -n 's/^ref: refs\/heads\/\([^[:space:]]*\).*/\1/p' | head -n1)
 if [ -n "$defref" ]; then
-  git fetch --no-recurse-submodules origin "+refs/heads/$defref:refs/remotes/origin/$defref" >/dev/null 2>&1 || true
+  if ! git fetch --no-recurse-submodules origin "+refs/heads/$defref:refs/remotes/origin/$defref" 2>/dev/null; then
+    echo "cannot fetch origin's advertised default $defref into the seed" >&2
+    exit 1
+  fi
+  # the origin/HEAD a fresh clone writes — fetch alone never updates it
   git symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/$defref" 2>/dev/null || true
+  # the rest of origin under the snapshot's own refspec — best effort:
+  # a renamed-away branch is the seed's quirk, not a reason to refuse
+  git fetch --no-recurse-submodules origin 2>/dev/null || true
+elif ! git fetch --no-recurse-submodules origin 2>/dev/null; then
+  # no HEAD advertisement to fetch explicitly — the configured fetch IS
+  # the required one
+  echo "cannot reach origin; refusing to adopt the seed" >&2
+  exit 1
 fi
-# The rest of origin under the snapshot's own refspec — best effort, for
-# the same reason. --no-recurse-submodules on every fetch: cached submodule
-# URLs may not carry the new gitlinks, so recursion aborts under set-e
-# before sync can correct it — update below fetches them after.
-git fetch --no-recurse-submodules origin 2>/dev/null || true
+# --no-recurse-submodules on every fetch: cached submodule URLs may not
+# carry the new gitlinks, so recursion aborts under set-e before sync can
+# correct it — update below fetches them after.
 base=$(git rev-parse -q --verify origin/HEAD 2>/dev/null || \
   git rev-parse -q --verify origin/main 2>/dev/null || \
   git rev-parse -q --verify origin/master 2>/dev/null || true)

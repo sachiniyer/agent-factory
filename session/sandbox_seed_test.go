@@ -620,6 +620,32 @@ func TestAdoptWorkspaceSeedSurvivesARenamedDefaultBranch(t *testing.T) {
 		"the session branch is created from the remote's current default, not the dead ref")
 }
 
+// If origin is unreachable at adopt time, every remote-tracking ref in the
+// seed is unverifiably stale — a create must refuse rather than quietly
+// branch the session off the old snapshot commit, which is what a cold
+// clone's clone-failure reports.
+func TestAdoptWorkspaceSeedRefusesWhenOriginUnreachable(t *testing.T) {
+	_, _, seed := newSeedRepo(t)
+	// The seed verifies cleanly against its recorded URL, then the remote
+	// vanishes before the adopt fetches.
+	gone := filepath.Join(t.TempDir(), "missing.git")
+	gitIn(t, seed, "remote", "set-url", "origin", gone)
+	w := &sandboxWorkspace{
+		shell: localShell{},
+		spec: ProvisionSpec{
+			CloneURL:      gone,
+			WorkspaceSeed: seed,
+			Branch:        "siyer/w11-seed",
+		},
+	}
+	err := w.adoptWorkspaceSeed(time.Minute, 10*time.Second)
+	require.Error(t, err, "an unreachable origin must not authorize adopting stale refs")
+	assert.Contains(t, err.Error(), "cannot reach origin")
+	assert.NotEqual(t, "siyer/w11-seed",
+		gitIn(t, seed, "rev-parse", "--abbrev-ref", "HEAD"),
+		"no session branch was created from the stale snapshot")
+}
+
 // A snapshot can carry a tag with the session branch's name. Unqualified revs
 // resolve the tag first (refs/tags precedes refs/heads), so the restore arm's
 // equality and ancestry checks must name refs/heads and refs/remotes
@@ -908,6 +934,25 @@ func seedPipelineSpec() ProvisionSpec {
 	}
 }
 
+// scriptRunsAClone reports whether a provision script invokes `git clone` —
+// looking only at command lines, so a shell comment that mentions cloning
+// (the adopt script explains itself in clone terms) cannot read as a clone.
+func scriptRunsAClone(script string) bool {
+	for _, line := range strings.Split(script, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		if i := strings.Index(line, " #"); i >= 0 {
+			line = line[:i]
+		}
+		if strings.Contains(line, "clone ") {
+			return true
+		}
+	}
+	return false
+}
+
 // The headline: a provision_cmd that names workspace_seed is adopted, and the
 // clone that would otherwise run provably never does.
 func TestHookProvisionAdoptsTheSeedAndNeverClones(t *testing.T) {
@@ -924,7 +969,7 @@ func TestHookProvisionAdoptsTheSeedAndNeverClones(t *testing.T) {
 	for _, script := range pipe.scripts {
 		checked = checked || strings.Contains(script, "--is-inside-work-tree")
 		adopted = adopted || strings.Contains(script, "git fetch")
-		cloned = cloned || strings.Contains(script, "clone ")
+		cloned = cloned || scriptRunsAClone(script)
 	}
 	assert.True(t, checked, "the seed must be verified on the host before adoption")
 	assert.True(t, adopted, "the seed must be fetched and checked out in place")
@@ -964,7 +1009,7 @@ func TestHookProvisionRefusesUnadoptableSeeds(t *testing.T) {
 			for _, script := range pipe.scripts {
 				assert.NotContains(t, script, "git fetch",
 					"a refused seed is never fetched into")
-				assert.NotContains(t, script, "clone ",
+				assert.False(t, scriptRunsAClone(script),
 					"a refused seed fails the provision — it is not silently replaced by a clone")
 			}
 		})
@@ -1011,7 +1056,7 @@ func TestHookProvisionWithoutSeedClonesAsBefore(t *testing.T) {
 
 	var cloned, checked bool
 	for _, script := range pipe.scripts {
-		cloned = cloned || strings.Contains(script, "clone ")
+		cloned = cloned || scriptRunsAClone(script)
 		checked = checked || strings.Contains(script, "--is-inside-work-tree")
 	}
 	assert.True(t, cloned, "absent workspace_seed keeps the cold clone")
