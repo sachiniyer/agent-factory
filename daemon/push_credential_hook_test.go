@@ -409,10 +409,11 @@ func TestSandboxScopedCreate_TheCreateStampOutlivesTheLicenceFlip(t *testing.T) 
 		t.Run(name, func(t *testing.T) {
 			pf := newPushFixture(t)
 			pf.licenseHooks(t, false)
-			if creatorEligible {
-				pf.placeHook("me", "ref-me")
-			} else {
-				// me on a listed host the operator never licensed.
+			if !creatorEligible {
+				// me on a listed host the operator never licensed. The
+				// eligible arm keeps the fixture's licensed box1 placement —
+				// the creator's verdict is its own eligibility, not the
+				// child's licence, which is off for both arms here.
 				pf.placements["me"] = listedOn("box9", config.SSHConfig{Host: "box9.example"}, "ref-me")
 			}
 			code, out, called, captured := pf.scopedHookCreate(t, `{"title":"lane","backend":"hook"}`)

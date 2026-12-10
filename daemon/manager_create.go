@@ -169,6 +169,13 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 		Prompt:            req.Prompt,
 		Program:           req.Program,
 		Worktree:          session.GitWorktreeData{RepoPath: repo.IdentityPath()},
+		// The same provenance the committed row carries (NewInstance stamps it
+		// from InstanceOptions below): the provision-time clone fetch gates on
+		// it while this row is still pending, so an unset stamp here would
+		// refuse the create its own credential mid-provision.
+		CreatedBySandbox:    req.createdBySandbox,
+		CreatedByOperator:   req.createdBySandbox == "",
+		CreatorPushEligible: req.creatorPushEligible,
 	}
 	key := daemonInstanceKey(repo.ID, title)
 	// Bind the minted instance id onto the task's durable fire marker (#5503):
