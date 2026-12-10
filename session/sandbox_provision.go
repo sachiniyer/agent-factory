@@ -554,7 +554,12 @@ func (w *sandboxWorkspace) startAgentServer(timeout time.Duration) error {
 	// place rather than forking, and `$!` below is still the agent-server's own
 	// PID, which the reap-side argv[0] identity check depends on. Hosts without
 	// setsid (macOS) keep the nohup-only launch.
-	launch := fmt.Sprintf("d=; if command -v setsid >/dev/null 2>&1; then d=setsid; fi; PATH=%s:\"$PATH\" %s=%s nohup $d %s >%s 2>%s </dev/null & echo $!",
+	// The setsid scratch is _af_d, inside the `_af*` namespace remoteenv.DeniedName
+	// reserves from injection (#8236): a plain `d` can be an operator's injected
+	// name — the env file exports it under `set -a` — and this line's `d=setsid`
+	// would then carry the launcher scratch INTO the agent-server's environment,
+	// replacing the operator's value (Codex on the credential review).
+	launch := fmt.Sprintf("_af_d=; if command -v setsid >/dev/null 2>&1; then _af_d=setsid; fi; PATH=%s:\"$PATH\" %s=%s nohup $_af_d %s >%s 2>%s </dev/null & echo $!",
 		shellQuote(pathDir), SessionPathDirEnv, shellQuote(pathDir), filteredInner, shellQuote(w.BannerPath()), shellQuote(w.LogPath()))
 	// The runtime-identity env is unconditional — every W1.1 provision writes
 	// af-identity.env before this point. AF_TOKEN_REF must land in the
