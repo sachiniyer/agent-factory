@@ -8,7 +8,9 @@ package daemon
 //   - `from` is never taken from the request. The daemon stamps it from the
 //     caller's identity: a session claim (session_id, resolved like every
 //     other acting RPC — the local socket trusts its peer per technical.md)
-//     gets its own title; a sessionless caller gets `human`.
+//     gets its own title; a sessionless caller gets `human`; a sandbox
+//     credential's caller IS the session it is bound to (the scoped wrappers
+//     replace the claim, and a request `from` is refused outright).
 //   - A caller reads only mail addressed to it. CheckMail/ListMail answer the
 //     caller's own mailbox; GetMail returns a message only if the caller sent
 //     it or is in its recipients. Reading another address's mail is a named
@@ -514,9 +516,12 @@ func (s *controlServer) SendMail(req SendMailRequest, resp *SendMailResponse) er
 
 func (s *controlServer) sendMailScoped(ctx context.Context, req SendMailRequest, resp *SendMailResponse) error {
 	if owner, ok := sandboxOwner(ctx); ok {
-		// The bound credential IS the identity: the caller's own session and
-		// project replace whatever the request claimed, and naming a sender is
-		// refused outright.
+		// The bound credential IS the identity: the caller's own session
+		// replaces whatever the request claimed, naming a sender is refused
+		// outright, and the session's own project is the only scope.
+		if _, err := s.manager.sandboxProjectOf(owner); err != nil {
+			return err
+		}
 		if req.From != "" {
 			return &mailError{http.StatusForbidden, "a sandbox caller cannot name a sender — from is always the bound session"}
 		}
@@ -594,6 +599,9 @@ func (s *controlServer) CheckMail(req CheckMailRequest, resp *CheckMailResponse)
 
 func (s *controlServer) checkMailScoped(ctx context.Context, req CheckMailRequest, resp *CheckMailResponse) error {
 	if owner, ok := sandboxOwner(ctx); ok {
+		if _, err := s.manager.sandboxProjectOf(owner); err != nil {
+			return err
+		}
 		req.SessionID, req.RepoID, req.RepoPath = owner, "", ""
 	}
 	return s.checkMail(ctx, req, resp)
@@ -682,6 +690,9 @@ func (s *controlServer) ListMail(req ListMailRequest, resp *ListMailResponse) er
 
 func (s *controlServer) listMailScoped(ctx context.Context, req ListMailRequest, resp *ListMailResponse) error {
 	if owner, ok := sandboxOwner(ctx); ok {
+		if _, err := s.manager.sandboxProjectOf(owner); err != nil {
+			return err
+		}
 		req.SessionID, req.RepoID, req.RepoPath = owner, "", ""
 	}
 	return s.listMail(req, resp)
@@ -740,6 +751,9 @@ func (s *controlServer) GetMail(req GetMailRequest, resp *GetMailResponse) error
 
 func (s *controlServer) getMailScoped(ctx context.Context, req GetMailRequest, resp *GetMailResponse) error {
 	if owner, ok := sandboxOwner(ctx); ok {
+		if _, err := s.manager.sandboxProjectOf(owner); err != nil {
+			return err
+		}
 		req.SessionID, req.RepoID, req.RepoPath = owner, "", ""
 	}
 	return s.getMail(req, resp)

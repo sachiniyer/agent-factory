@@ -7,6 +7,7 @@ package api
 // either is a client-visible break these tests catch.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	"github.com/sachiniyer/agent-factory/apiclient"
 	"github.com/sachiniyer/agent-factory/daemon"
 	"github.com/sachiniyer/agent-factory/mail"
+	"github.com/sachiniyer/agent-factory/session"
 )
 
 func TestMailExitCode_MapsRefusalsByClass(t *testing.T) {
@@ -129,14 +131,43 @@ func TestMailFinishPayload_BadJSONIsUsageRefusal(t *testing.T) {
 	assert.Empty(t, payload)
 }
 
-func TestMailVerbGuard_RefusesRemoteTarget(t *testing.T) {
+// A remote target routes mail to the targeted daemon (#8235 PR 7): a
+// credential the daemon binds to a session claims that session's id — the
+// daemon stamps it again server-side, so the claim only has to agree.
+func TestMailRemoteCaller_BoundCredentialClaimsItsSession(t *testing.T) {
 	t.Setenv("AF_DAEMON_URL", "http://box.example:8443")
-	err := mailVerbGuard("af mail check")
+	t.Setenv("AF_DAEMON_TOKEN", "sandbox-token")
+	prev := callerSessionFn
+	callerSessionFn = func(context.Context) (session.InstanceData, bool, error) {
+		return session.InstanceData{ID: "sess-9", Title: "me"}, true, nil
+	}
+	t.Cleanup(func() { callerSessionFn = prev })
+
+	got, err := mailCaller()
+	require.NoError(t, err)
+	assert.Equal(t, "sess-9", got.sessionID)
+	assert.Empty(t, got.repoID, "the bound project is the daemon's answer, not a flag")
+}
+
+// An unbound credential against a remote target is the sessionless operator —
+// but this machine's cwd names no project there, so --repo is required
+// (resolved in the target's own registry). The refusal is a usage refusal,
+// exit 2 like the daemon's own request refusals.
+func TestMailRemoteCaller_UnboundCredentialNeedsRepo(t *testing.T) {
+	t.Setenv("AF_DAEMON_URL", "http://box.example:8443")
+	prev := callerSessionFn
+	callerSessionFn = func(context.Context) (session.InstanceData, bool, error) {
+		return session.InstanceData{}, false, nil
+	}
+	t.Cleanup(func() { callerSessionFn = prev })
+	prevRepo := repoFlag
+	repoFlag = ""
+	t.Cleanup(func() { repoFlag = prevRepo })
+
+	_, err := mailCaller()
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "local-only")
+	assert.Contains(t, err.Error(), "--repo is required")
 	assert.Contains(t, err.Error(), "http://box.example:8443")
-	// The remote-target refusal is a request refusal — exit 2, not the
-	// transport-failure 1 a plain error would take.
 	assert.Equal(t, 2, mailExitCode(err))
 }
 

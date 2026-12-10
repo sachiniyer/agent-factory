@@ -1883,7 +1883,7 @@
       },
       "verdict": "deliberate",
       "issue": "#8235",
-      "notes": "PR 2 of the agent-mailbox epic is local-only by contract: the store lives under <AF home>/mail/<repoID>/ on this machine's daemon, none of the routes is sandboxAllowed, and each verb refuses a remote --target in-verb (api/mail.go mailVerbGuard). The web cell is 'no' rather than a gap: the browser reaches these routes only after the epic's sandbox/web milestone wires the credential-bound caller identity, which is what a web caller would have to be. The tui cell is n/a — the mailbox's surfaces are the operator CLI and the in-pane agent verbs of the epic's later PRs; the design docs scope no TUI mail view. Sender identity is never request-supplied: the daemon stamps `from` from the resolved caller (a bound session's title, or human), so field_coverage records the CLI's `from` as a non-send by contract, not a missing option."
+      "notes": "PR 2 of the agent-mailbox epic built the store under <AF home>/mail/<repoID>/; PR 7 admitted all four routes to the sandbox callback scope, so the verbs follow --daemon-url/AF_DAEMON_URL like the other routed verbs — a bound credential is its bound session (exactly the identity a local session of the project holds), an operator credential the sessionless human. The web cell is 'no' rather than a gap: the browser reaches these routes only after the epic's web milestone wires a browser caller's identity. The tui cell is n/a — the mailbox's surfaces are the operator CLI and the in-pane agent verbs; the design docs scope no TUI mail view. Sender identity is never request-supplied: the daemon stamps `from` from the resolved caller (a bound session's title, or human), so field_coverage records the CLI's `from` as a non-send by contract, not a missing option."
     },
     {
       "id": "mail.completion",
@@ -1902,7 +1902,7 @@
       },
       "verdict": "deliberate",
       "issue": "#8235",
-      "notes": "PR 4 of the agent-mailbox epic: af mail done/failed/blocked close the calling session's open dispatch and mail its finish to the effective report_to — a session-only verb (a sessionless caller has no report_to and is refused naming `af mail send --to`). Local-only by the same contract as the mailbox routes: no sandboxAllowed and the verbs refuse a remote --target. The web cell is 'no' for the same reason mail.mailbox's is — a browser caller reaches it only after the epic's sandbox/web milestone binds the caller identity."
+      "notes": "PR 4 of the agent-mailbox epic: af mail done/failed/blocked close the calling session's open dispatch and mail its finish to the effective report_to — a session-only verb (a sessionless caller has no report_to and is refused naming `af mail send --to`). PR 7 admitted FinishDispatch to the sandbox callback scope with the mailbox routes: a bound credential reports and closes only its own session's dispatch. The web cell is 'no' for the same reason mail.mailbox's is — a browser caller reaches it only after the epic's web milestone binds the caller identity."
     }
   ],
   "ledger": {

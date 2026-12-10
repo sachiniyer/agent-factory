@@ -618,42 +618,52 @@ var httpRoutes = []HTTPRoute{
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.CheckpointProposal) },
 	},
 	// Agent mailbox (epic #8235 PR 2; design docs in the agent-mailbox
-	// proposal). Local only by contract: none of these is sandboxAllowed — the
-	// credential-bound identity and any off-box reach are a later milestone.
+	// proposal). Admitted to the sandbox scope in PR 7: a sandbox credential
+	// carries the identity its bound session would have locally — the *Scoped
+	// handlers replace the request's caller/scope fields with the owner and
+	// then run the SAME check a local session's request gets, with no
+	// sandbox-only narrowing beyond that. For a bound caller `from` is always
+	// the bound session (naming a sender is refused) and the mailbox read is
+	// that session's own.
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/SendMail",
-		Description: "Store a mail message into the project's mailbox. The daemon stamps `from` from the caller's identity — a bound session's title, or human — never from the request. `to` is a session title, human, or a group (@idle, @program:<name>).",
-		requestType: reflect.TypeOf(SendMailRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.sendMailScoped) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/SendMail",
+		Description:    "Store a mail message into the project's mailbox. The daemon stamps `from` from the caller's identity — a bound session's title, or human — never from the request. `to` is a session title, human, or a group (@idle, @program:<name>). A sandbox credential sends as its bound session, in that session's project.",
+		requestType:    reflect.TypeOf(SendMailRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.sendMailScoped) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/CheckMail",
-		Description: "Return the caller's own unhandled mail and mark it handled (peek leaves it unhandled). wait_ms long-polls, bounded, for the next matching message. Reads only the caller's own mailbox.",
-		requestType: reflect.TypeOf(CheckMailRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.checkMailScoped) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/CheckMail",
+		Description:    "Return the caller's own unhandled mail and mark it handled (peek leaves it unhandled). wait_ms long-polls, bounded, for the next matching message. Reads only the caller's own mailbox — for a sandbox credential, its bound session's.",
+		requestType:    reflect.TypeOf(CheckMailRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.checkMailScoped) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/ListMail",
-		Description: "List the caller's own mail, oldest first; filters: from, unhandled, since, limit. Reads only the caller's own mailbox.",
-		requestType: reflect.TypeOf(ListMailRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.listMailScoped) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/ListMail",
+		Description:    "List the caller's own mail, oldest first; filters: from, unhandled, since, limit. Reads only the caller's own mailbox — for a sandbox credential, its bound session's.",
+		requestType:    reflect.TypeOf(ListMailRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.listMailScoped) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/GetMail",
-		Description: "Return one message by id — only if the caller sent it or is among its recipients.",
-		requestType: reflect.TypeOf(GetMailRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.getMailScoped) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/GetMail",
+		Description:    "Return one message by id — only if the caller sent it or is among its recipients. For a sandbox credential the caller is its bound session.",
+		requestType:    reflect.TypeOf(GetMailRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.getMailScoped) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/FinishDispatch",
-		Description: "Close the calling session's current dispatch and mail its finish type (done|failed|blocked), summary and payload to the session's effective report_to, reply_to naming the dispatch. A sessionless caller is refused — it has no report_to.",
-		requestType: reflect.TypeOf(FinishDispatchRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.finishDispatchScoped) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/FinishDispatch",
+		Description:    "Close the calling session's current dispatch and mail its finish type (done|failed|blocked), summary and payload to the session's effective report_to, reply_to naming the dispatch. A sessionless caller is refused — it has no report_to. For a sandbox credential the calling session is the bound one.",
+		requestType:    reflect.TypeOf(FinishDispatchRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.finishDispatchScoped) },
 	},
 	// Tasks.
 	{

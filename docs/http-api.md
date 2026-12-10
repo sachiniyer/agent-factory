@@ -299,7 +299,11 @@ not list. They fall into three groups:
   on the network listener, get a refusal. Every route a sandbox credential may
   call accepts it only through its own session's ssh forward to that endpoint: the
   same credential sent through another session's forward, or to a listener with no
-  forward, is refused as unauthorized.
+  forward, is refused as unauthorized. The mail routes (`SendMail`, `CheckMail`,
+  `ListMail`, `GetMail`, `FinishDispatch`) are in that credential's scope: the
+  bound session IS the caller — `from` is always its title (a request `from` is
+  refused), the mailbox read is always its own, and the project is always its
+  own — the same rules a local session lives under, with nothing narrower.
 - **Non-RPC surfaces**, which speak something other than the envelope: the WebSocket
   planes `GET /v1/sessions/{id}/stream`, `GET /v1/sessions/{id}/stream-info` and
   `GET /v1/events`; the config-assistant trio on `/v1/config-assistant` and the
