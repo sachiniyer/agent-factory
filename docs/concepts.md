@@ -98,7 +98,7 @@ Full page: [Tasks](tasks.md).
 
 **An account is a named credential home for one agent.** Agent CLIs read their
 login from a directory; an account is such a directory that `af` creates and
-names, so a session can be pinned to a specific Claude, Codex, or Gemini login
+names, so a session can be pinned to a specific Claude, Codex, Gemini, or Devin login
 rather than whichever one your shell happens to have.
 
 ```bash

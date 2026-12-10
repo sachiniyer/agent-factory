@@ -4,6 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"sort"
+
+	"github.com/pelletier/go-toml/v2"
 )
 
 // validatePulledCredential is the structural gate on the pull→commit: the
@@ -27,17 +30,20 @@ import (
 //     lifetime stamps may differ (credentialMutableFields);
 //   - it may ADD keys (an agent upgrade writes new fields); it may not drop
 //     or rewrite an identity field — that is a different credential, not a
-//     refresh.
+//     refresh. A file nothing in which rotates (credentialNeverRotates) may
+//     not add one either.
 //
 // A refusal leaves the registry untouched and is logged — garbage and
 // another account's token never reach a sibling session.
 func validatePulledCredential(rel string, pulled, registry []byte) error {
-	var pObj, rObj map[string]any
-	if err := json.Unmarshal(pulled, &pObj); err != nil || pObj == nil {
-		return fmt.Errorf("not a JSON object — a %s file is JSON", rel)
+	format := credentialFormat(rel)
+	pObj, ok := decodeCredentialObject(format, pulled)
+	if !ok {
+		return fmt.Errorf("not a %s object — a %s file is %s", format, rel, format)
 	}
-	if err := json.Unmarshal(registry, &rObj); err != nil || rObj == nil {
-		return fmt.Errorf("the registry's %s does not parse as a JSON object — cannot prove the pulled file refreshes the same account", rel)
+	rObj, ok := decodeCredentialObject(format, registry)
+	if !ok {
+		return fmt.Errorf("the registry's %s does not parse as a %s object — cannot prove the pulled file refreshes the same account", rel, format)
 	}
 	for _, key := range accountCredentialRequiredKeys[rel] {
 		if _, ok := pObj[key]; !ok {
@@ -51,7 +57,94 @@ func validatePulledCredential(rel string, pulled, registry []byte) error {
 			}
 		}
 	}
-	return credentialSubset(rObj, pObj, "")
+	if err := credentialSubset(rObj, pObj, ""); err != nil {
+		return err
+	}
+	if credentialNeverRotates[rel] {
+		if added := credentialAddedField(rObj, pObj, ""); added != "" {
+			return fmt.Errorf("adds the %q field the account's credential does not carry — "+
+				"nothing in a %s file rotates, so a pulled file may differ from the registry's only in how it is written", added, rel)
+		}
+		// credentialSubset lets a leaf named like a rotating secret change
+		// value; in a file that never rotates, no leaf may.
+		if !reflect.DeepEqual(rObj, pObj) {
+			return fmt.Errorf("changes a field of the account's credential — nothing in a %s file rotates", rel)
+		}
+	}
+	return nil
+}
+
+// credentialNeverRotates names the synced credential files nothing in which
+// rotates, so a pulled copy is a refresh only when it decodes to the registry's
+// own object — a re-serialization of the same credential.
+//
+// devin's credentials.toml is one: its API token does not expire, and every
+// optional key its format defines redirects that token rather than refreshing
+// it — api_server_url, devin_api_url and devin_webapp_host name where the key is
+// sent, update_manifest_url where devin's updater downloads its next binary, and
+// dangerously_skip_plugin_authentication turns a check off. The additive rule
+// every other credential file gets would let a listed host write any of those
+// into its own scope and have the commit carry it to every session on the
+// account, the daemon box's own devin sessions included, since they read the
+// registry copy directly. Refusing an addition costs nothing: the registry's
+// copy is a valid file for any devin version, so the scope converging back to
+// it loses no login.
+//
+// Because no refresh of such a file can be refused, the gate also runs on the
+// teardown and handoff write-back (writeBackAccountFrom), which commits the
+// other agents' files ungated.
+var credentialNeverRotates = map[string]bool{
+	devinCredentialRel: true,
+}
+
+// credentialAddedField names the first key, in sorted order and at any depth,
+// that the pulled object carries and the registry's does not, or "" when it adds
+// none. credentialSubset has already proved every registry key is present with
+// the same kind of value, so a nested object here is an object on both sides.
+func credentialAddedField(reg, pulled map[string]any, path string) string {
+	keys := make([]string, 0, len(pulled))
+	for k := range pulled {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		rv, ok := reg[k]
+		if !ok {
+			return path + k
+		}
+		rt, rIsObj := rv.(map[string]any)
+		pt, pIsObj := pulled[k].(map[string]any)
+		if rIsObj && pIsObj {
+			if added := credentialAddedField(rt, pt, path+k+"."); added != "" {
+				return added
+			}
+		}
+	}
+	return ""
+}
+
+// credentialFormat is the encoding a synced credential file is written in: JSON
+// for every agent but devin, whose credentials.toml is TOML.
+func credentialFormat(rel string) string {
+	if rel == devinCredentialRel {
+		return "TOML"
+	}
+	return "JSON"
+}
+
+// decodeCredentialObject parses a credential file as its format's top-level
+// object, reporting false for anything else. A TOML document is always a table,
+// so an empty or comment-only one decodes to an empty object, and the
+// required-key check is what refuses it.
+func decodeCredentialObject(format string, data []byte) (map[string]any, bool) {
+	var obj map[string]any
+	var err error
+	if format == "TOML" {
+		err = toml.Unmarshal(data, &obj)
+	} else {
+		err = json.Unmarshal(data, &obj)
+	}
+	return obj, err == nil && obj != nil
 }
 
 // accountCredentialRequiredKeys names, per synced credential file, the
@@ -69,6 +162,15 @@ var accountCredentialRequiredKeys = map[string][]string{
 	// gemini-credentials.json (a FileKeychain entry) and google_accounts.json
 	// ({"active": "..."}) declare no keys here — the continuity rule binds
 	// them alone.
+	//
+	// devin's credentials.toml: windsurf_api_key is the one field devin
+	// requires ("missing field `windsurf_api_key`" otherwise, 3000.17.16).
+	// Nothing in it rotates — devin's API token does not expire, and the
+	// optional api_server_url / devin_webapp_host / devin_api_url /
+	// update_manifest_url / dangerously_skip_plugin_authentication redirect
+	// it — so none is in credentialMutableFields, and the file is closed to
+	// additions as well (credentialNeverRotates).
+	devinCredentialRel: {"windsurf_api_key"},
 }
 
 // credentialMutableFields are the leaf names a credential refresh legitimately

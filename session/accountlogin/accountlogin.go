@@ -187,7 +187,7 @@ func (s *Supervisor) Start(ctx context.Context, req Request) (Session, error) {
 		return Session{}, fmt.Errorf("cannot log in to an agent account without an agent-factory home")
 	}
 	// The agent's own invocation, or a refusal naming the agents that have one.
-	// This is the roster gate: amp, aider, opencode and devin have no verified
+	// This is the roster gate: amp, aider and opencode have no verified
 	// credential root AND no verified login command, and af guesses neither.
 	program, err := agentaccount.LoginProgram(req.Agent)
 	if err != nil {

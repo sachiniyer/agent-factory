@@ -110,7 +110,7 @@ import (
 //     the target identity's default credential root in every case — the
 //     same outcome `env -i codex` is refused for. The reach check names
 //     the account-capable agent programs (the accountConfigVars roster:
-//     claude/codex/gemini) at an identifier boundary inside any literal
+//     claude/codex/gemini/devin) at an identifier boundary inside any literal
 //     word, so `sudo -u root bash -lc codex` and `su -l -c 'codex' u`
 //     refuse too. Ordinary administration stays admitted: `sudo -u
 //     postgres psql`, `systemd-run --user --pty make`, `run0 uptime`,

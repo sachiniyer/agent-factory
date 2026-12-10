@@ -128,6 +128,8 @@ func LegacyLoginSessionName(agent, name string) string {
 //   - gemini: GEMINI_CLI_HOME is a HOME-like root — the bundle shadows homedir()
 //     and FileKeychain joins ".gemini" onto it (#3387) — so the credential stays
 //     one level down at <account>/.gemini/.
+//   - devin: XDG_DATA_HOME replaces ~/.local/share, so
+//     ~/.local/share/devin/credentials.toml becomes <account>/devin/credentials.toml.
 //
 // google_accounts.json is deliberately NOT here although the mount table lists
 // it: it records WHICH accounts the CLI knows, not that any of them is
@@ -139,6 +141,7 @@ var accountCredentialArtifacts = map[string][]string{
 		filepath.Join(".gemini", "oauth_creds.json"),
 		filepath.Join(".gemini", "gemini-credentials.json"),
 	},
+	"devin": {filepath.Join("devin", "credentials.toml")},
 }
 
 // AccountCredentialArtifacts returns the account-relative paths whose presence
@@ -279,6 +282,13 @@ func RegistrationNotices(agent, dir string) []string {
 				"credential, and an answer already in those files is left alone.",
 			filepath.Join(dir, ".gemini", geminiSettingsFile),
 			filepath.Join(dir, ".gemini", geminiTrustedFoldersFile)))
+	case "devin":
+		notices = append(notices, fmt.Sprintf(
+			"devin has no account variable of its own, so af points XDG_DATA_HOME at %s: this account keeps its "+
+				"credentials at %s and its own session history, and commands devin runs see that directory as "+
+				"their data home too (tools that keep data there, such as mise or uv, start empty). Settings and "+
+				"skills stay in your ~/.config/devin.",
+			dir, filepath.Join(dir, "devin", "credentials.toml")))
 	}
 	return notices
 }

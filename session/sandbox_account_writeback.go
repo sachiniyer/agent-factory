@@ -232,6 +232,10 @@ func (w *sandboxWorkspace) writeBackAccountFrom(dir string, timeout time.Duratio
 			continue
 		}
 		path := filepath.Join(w.spec.Account.Dir, filepath.FromSlash(rel))
+		// A file that never rotates passes the same in-lock gate every other
+		// credential takes: no refresh of it can be refused for changing
+		// nothing rotatable, while ungated the last write-back would commit
+		// exactly the redirect the reconcile refused (credentialNeverRotates).
 		swapped, refusal, err := commitPulledCredential(path, rel, synced, data)
 		if err != nil {
 			return res, fmt.Errorf("writing refreshed account %q back failed: %w", w.spec.Account.Name, err)

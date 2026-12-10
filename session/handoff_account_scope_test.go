@@ -25,10 +25,10 @@ import (
 // "work" — a different identity the user never selected. The two target classes
 // have different honest answers, and the session record is where they diverge:
 //
-//   - a target WITH account support (claude, codex, gemini) keeps the recorded
+//   - a target WITH account support (claude, codex, gemini, devin) keeps the recorded
 //     account, and the swap refuses unless the caller named the incoming
 //     agent's account — never a guess;
-//   - a target WITHOUT it (aider, amp, opencode, devin) has no namespace the
+//   - a target WITHOUT it (aider, amp, opencode) has no namespace the
 //     name could resolve in, so the record drops the scope in the same locked
 //     mutation that rewrites Program — the ledger records what was dropped.
 //
