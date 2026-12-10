@@ -255,7 +255,7 @@ That command is shell-quoted and safe to paste as-is, whatever your `delete_cmd`
 
 The same warning is logged whenever `delete_cmd` fails on a kill or an archive, where the sandbox certainly did exist.
 
-### `pause_cmd` / `resume_cmd` — the idle pause
+### Idle pause: pause_cmd and resume_cmd
 
 Providers' own idle auto-pause is unreliable for af sessions: once a sandbox sits on a VPN, its keepalive traffic counts as use and the provider never suspends it. So af decides idleness itself and calls your `pause_cmd` explicitly. Setting `pause_cmd` opts the repo's hook sessions into it; **both** `pause_cmd` and `resume_cmd` are required together — `pause_cmd` without `resume_cmd` is a config error, since a session af can suspend but never wake is a session it has lost.
 

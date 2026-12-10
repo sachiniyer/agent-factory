@@ -650,7 +650,7 @@ opaque rather than a vocabulary.
 
 ### Session pause state
 
-Two `<session>` fields report the [remote-hook idle pause](remote-hooks.md#pause_cmd--resume_cmd--the-idle-pause)
+Two `<session>` fields report the [remote-hook idle pause](remote-hooks.md#idle-pause-pause_cmd-and-resume_cmd)
 (#5571), which applies only to sessions on the `hook` backend whose repo
 configures `remote_hooks.pause_cmd`:
 
