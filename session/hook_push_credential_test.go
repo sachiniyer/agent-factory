@@ -210,8 +210,8 @@ func TestCloneWorkspace_LendsTheProvisionCredentialToARealGit(t *testing.T) {
 	require.NoError(t, w.cloneWorkspace(time.Minute, time.Minute))
 
 	require.NotEmpty(t, shell.scripts)
-	assert.Equal(t, 2, strings.Count(shell.scripts[0], "credential.https://github.com.helper="),
-		"the clone carries the empty helper reset AND the helper on -c (the repo config does not exist yet)")
+	assert.Equal(t, 3, strings.Count(shell.scripts[0], "credential.https://github.com.helper="),
+		"the clone carries three -c entries: gitCloneCommand's GH_TOKEN helper, the empty reset, and the provision helper (the repo config does not exist yet)")
 	assert.Contains(t, shell.scripts[0], "export "+hookCloneCredentialVar+"=$(cat)")
 	require.NotEmpty(t, shell.stdins)
 	assert.Equal(t, stubCloneToken, shell.stdins[0], "the credential crossed stdin")

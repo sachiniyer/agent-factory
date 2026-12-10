@@ -340,8 +340,10 @@ func TestSandboxScopedCreate_AHookCreateSkipsTheLicensedHostGate(t *testing.T) {
 func TestSandboxScopedCreate_ACredentialedLaneChecksItsCreator(t *testing.T) {
 	pf := newPushFixture(t)
 	pf.licenseHooks(t, true)
-	// me is the fixture's ssh session on an UNLICENSED listed host: ineligible,
-	// so its credentialed hook create is refused before anything provisions.
+	// Move me to a listed host the operator never opted into push
+	// credentials: ineligible, so its credentialed hook create is refused
+	// before anything provisions.
+	pf.placements["me"] = listedOn("box9", config.SSHConfig{Host: "box9.example"}, "ref-me")
 	code, out, called, _ := pf.scopedHookCreate(t, `{"title":"lane","backend":"hook"}`)
 	assert.NotEqual(t, http.StatusOK, code)
 	assert.Contains(t, out, refuseCredentialedHookCreateText)
