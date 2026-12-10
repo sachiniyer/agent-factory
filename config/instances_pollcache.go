@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/sachiniyer/agent-factory/log"
 )
@@ -35,6 +37,16 @@ import (
 // A signature hit therefore means the bytes parsed are the bytes on disk; any
 // write — atomic rename, in-place rewrite, metadata-only chmod — produces a
 // different signature and forces a full re-read, re-migrate, and re-parse.
+//
+// Almost any write. The filesystem stamps inode times at kernel-tick
+// granularity — 1ms at HZ=1000, 4ms at HZ=250, 10ms at HZ=100 — so a rewrite
+// landing inside the same tick as the stamped one leaves mtime and ctime
+// untouched, and a same-size one then reproduces the signature exactly
+// (#8284). git solves the identical problem for its index by treating a stat
+// match inside the granularity window as unverified ("racy") and comparing
+// content; the signature carries the same rule here: while its stamps sit
+// within one racy margin of the instant they were recorded, racy() flags it
+// and the caller must re-verify content instead of trusting the match.
 type RepoFileSignature struct {
 	dev     uint64
 	ino     uint64
@@ -49,6 +61,21 @@ type RepoFileSignature struct {
 // signature never compares equal to a real one, so callers may hand it around
 // without a separate validity flag.
 func (s RepoFileSignature) Known() bool { return s.known }
+
+// racy reports whether the signature's stamps are too fresh to trust on their
+// own (#8284). A write landing inside one filesystem tick of the stamped time
+// reproduces mtime and ctime, so while recordedAt — the observation-clock
+// instant this signature's content was last verified at — is within margin of
+// either stamp, the ambiguity window is still open: a rewrite could be hiding
+// under an identical signature and the content must be re-checked. Once a
+// verification happens a full margin past both stamps the tick that could
+// hide it has closed, and the signature attests the bytes by itself again. A
+// stamp dated after recordedAt is racy too — the most that proves is that
+// someone is forging times, which is a reason to verify, not to trust.
+func (s RepoFileSignature) racy(recordedAt int64, margin time.Duration) bool {
+	m := int64(margin)
+	return recordedAt-s.mtimeNS < m || recordedAt-s.ctimeNS < m
+}
 
 // statRepoFileSignature stats path and returns its signature, or the zero
 // signature if the stat fails or the platform has no Stat_t to read. Failing
@@ -76,10 +103,11 @@ func statRepoFileSignature(path string) RepoFileSignature {
 
 // RepoInstancesPollResult is one pass over every repo's instances.json: the
 // same triple LoadAllRepoInstancesReportingMissing returns, plus a signature
-// for every repo whose file was observed this call. Only signature-bearing
-// repos may be cached downstream; a repo whose file was missing, unreadable
-// under the stat, or rewritten mid-parse gets no signature, so nothing downstream
-// keys a cache to a state that cannot be re-verified next tick.
+// for every repo whose file was observed AND proven non-racy this call. Only
+// signature-bearing repos may be cached downstream; a repo whose file was
+// missing, unreadable under the stat, rewritten mid-parse, or whose stamps
+// still sit inside the racy margin gets no signature — so nothing downstream
+// keys a cache to a stamp a same-tick rewrite could still reproduce.
 type RepoInstancesPollResult struct {
 	Instances  map[string]json.RawMessage
 	Skipped    []RepoInstancesSkip
@@ -90,6 +118,17 @@ type RepoInstancesPollResult struct {
 type repoInstancesPollEntry struct {
 	sig RepoFileSignature
 	raw json.RawMessage
+	// contentHash is the SHA-256 of the file bytes raw was extracted from.
+	// While the entry is racy a signature match cannot attest the content —
+	// a same-tick rewrite would carry this exact signature — so the file is
+	// re-read and compared on this hash instead.
+	contentHash [sha256.Size]byte
+	// recordedAt is the observation-clock instant this content was last
+	// verified: at store, or at a racy re-verification that found the bytes
+	// unchanged. The entry stops being racy once recordedAt lands a full
+	// racyMargin past the signature's stamps, because the tick that could
+	// hide a rewrite of the same signature has closed by then.
+	recordedAt int64
 }
 
 // RepoInstancesFileCache is the per-repo file cache behind the daemon's
@@ -106,19 +145,47 @@ type repoInstancesPollEntry struct {
 // the corruption and reports it, as before), or "[]" for a missing/empty file.
 // Keeping the bytes means a downstream consumer that missed its own cache can
 // still parse a hit — and means a corrupt file keeps costing nothing per tick.
+//
+// Racy-timestamp handling (#8284), after git's index: while a cached entry's
+// signature sits inside one racy margin of when it was recorded, a signature
+// match no longer proves the bytes — a same-tick rewrite would carry the
+// identical signature — so the file is re-read and its content hash compared
+// instead. Each matching verification re-stamps recordedAt; once it lands a
+// full margin past the stamps the ambiguity tick has closed and the cheap
+// signature-only path resumes.
 type RepoInstancesFileCache struct {
 	mu      sync.Mutex
 	entries map[string]repoInstancesPollEntry
-	// hits and reads exist so tests and benchmarks can observe that an
-	// unchanged poll tick performs zero file reads.
+	// hits and reads exist so tests and benchmarks can observe that a
+	// non-racy unchanged poll tick performs zero file reads.
 	hits  atomic.Int64
 	reads atomic.Int64
+	// statSig, now and racyMargin are the seams tests use to drive the racy
+	// paths deterministically instead of depending on the host's HZ: a stat
+	// that pins inode times inside one tick simulates a coarse kernel clock
+	// (4ms at HZ=250), the controllable clock decides whether a record sits
+	// inside or past the margin, and the margin itself can be widened or
+	// zeroed outright.
+	statSig    func(path string) RepoFileSignature
+	now        func() time.Time
+	racyMargin time.Duration
 }
+
+// defaultRacyMargin is the inode-timestamp ambiguity window: the widest tick
+// a stock Linux kernel stamps at — 10ms at HZ=100, comfortably over HZ=250's
+// 4ms and HZ=1000's 1ms. A signature whose stamps are younger than this at
+// their last verification is re-checked by content, not trusted.
+const defaultRacyMargin = 10 * time.Millisecond
 
 // NewRepoInstancesFileCache returns an empty cache. One instance is meant to
 // live behind the daemon's poll loop; tests construct their own.
 func NewRepoInstancesFileCache() *RepoInstancesFileCache {
-	return &RepoInstancesFileCache{entries: make(map[string]repoInstancesPollEntry)}
+	return &RepoInstancesFileCache{
+		entries:    make(map[string]repoInstancesPollEntry),
+		statSig:    statRepoFileSignature,
+		now:        time.Now,
+		racyMargin: defaultRacyMargin,
+	}
 }
 
 // Stats reports cache hits and real file reads since the cache was created.
@@ -134,9 +201,10 @@ func (c *RepoInstancesFileCache) Stats() (hits, reads int64) {
 // content, aborts the whole load the way the standalone sweep did, while a
 // malformed file keeps producing its raw bytes for the daemon to name.
 //
-// Each poll that observes a file's signature unchanged returns the cached
-// extraction without touching the file, so a steady-state tick is
-// O(number of repo directories), not O(total records across them).
+// Each poll that observes a file's signature unchanged — and past its racy
+// margin — returns the cached extraction without touching the file, so a
+// steady-state tick is O(number of repo directories), not O(total records
+// across them).
 func (c *RepoInstancesFileCache) LoadAll() (RepoInstancesPollResult, error) {
 	dir, err := instancesDirPath()
 	if err != nil {
@@ -189,37 +257,76 @@ func (c *RepoInstancesFileCache) LoadAll() (RepoInstancesPollResult, error) {
 	return result, nil
 }
 
-// loadRepoFile produces the loader-visible bytes for one repo file: a cache
-// hit serves the recorded extraction, a miss performs today's full pipeline —
-// read, migrate-if-needed, extract — and caches its result under the file's
-// observed signature.
+// loadRepoFile produces the loader-visible bytes for one repo file: a
+// non-racy signature hit serves the recorded extraction, a racy one re-reads
+// the file and verifies the content hash — a same-tick rewrite would carry
+// the identical signature — and a miss performs today's full pipeline: read,
+// migrate-if-needed, extract, cached under the file's observed signature.
 func (c *RepoInstancesFileCache) loadRepoFile(repoID, path string) (json.RawMessage, bool, RepoFileSignature, error) {
-	pre := statRepoFileSignature(path)
+	observedAt := c.now()
+	pre := c.statSig(path)
 	if pre.Known() {
 		if ent, ok := c.get(path); ok && ent.sig == pre {
-			c.hits.Add(1)
-			return ent.raw, false, pre, nil
+			if !pre.racy(ent.recordedAt, c.racyMargin) {
+				c.hits.Add(1)
+				return ent.raw, false, pre, nil
+			}
+			return c.verifyRacy(repoID, path, pre, ent, observedAt)
 		}
 	}
 	data, rerr := os.ReadFile(path)
 	if rerr != nil {
-		if os.IsNotExist(rerr) {
-			return json.RawMessage("[]"), true, RepoFileSignature{}, nil
-		}
-		// The standalone migration sweep read every repo file BEFORE the
-		// loader ran, so a read failure never reached the loader's skip list —
-		// it aborted the whole refresh. This read stands in for that one, so
-		// its failure aborts the same way.
-		return nil, false, RepoFileSignature{}, fmt.Errorf("failed to migrate instances for repo %s: %w",
-			repoID, fmt.Errorf("failed to read repo instances: %w", rerr))
+		return readFailure(repoID, rerr)
 	}
 	c.reads.Add(1)
+	return c.ingest(repoID, path, data, pre, observedAt)
+}
+
+// readFailure gives the cold path and the racy re-verification one read-error
+// contract: a vanished file is a missing repo, and any other failure aborts
+// the whole load — the standalone migration sweep read every repo file BEFORE
+// the loader ran, so a read failure never reached the loader's skip list, it
+// aborted the whole refresh, and this read stands in for that one.
+func readFailure(repoID string, rerr error) (json.RawMessage, bool, RepoFileSignature, error) {
+	if os.IsNotExist(rerr) {
+		return json.RawMessage("[]"), true, RepoFileSignature{}, nil
+	}
+	return nil, false, RepoFileSignature{}, fmt.Errorf("failed to migrate instances for repo %s: %w",
+		repoID, fmt.Errorf("failed to read repo instances: %w", rerr))
+}
+
+// verifyRacy resolves a signature hit on a racy entry: while the stamps sit
+// inside the margin of their recording instant, a rewrite landing in their
+// tick would carry this exact signature, so the file is re-read and hashed
+// against the recorded content hash — the same thing git does when it
+// re-stats a racily clean index entry by content. A hash match re-attests the
+// cached extraction at this observation (touch advances recordedAt, which is
+// what eventually lets the entry leave the racy window); a mismatch is the
+// rewrite the racy path exists to catch, and the fresh bytes go through the
+// full pipeline rather than a second read.
+func (c *RepoInstancesFileCache) verifyRacy(repoID, path string, pre RepoFileSignature, ent repoInstancesPollEntry, observedAt time.Time) (json.RawMessage, bool, RepoFileSignature, error) {
+	data, rerr := os.ReadFile(path)
+	if rerr != nil {
+		return readFailure(repoID, rerr)
+	}
+	c.reads.Add(1)
+	if c.statSig(path) == pre && sha256.Sum256(data) == ent.contentHash {
+		c.hits.Add(1)
+		return ent.raw, false, c.touch(path, ent, observedAt), nil
+	}
+	return c.ingest(repoID, path, data, pre, observedAt)
+}
+
+// ingest runs the full pipeline — migrate-if-needed, extract — on file bytes
+// already read, then caches the result under pre. It backs both the cold path
+// and the racy path whose content check proved the stamps were lying.
+func (c *RepoInstancesFileCache) ingest(repoID, path string, data []byte, pre RepoFileSignature, observedAt time.Time) (json.RawMessage, bool, RepoFileSignature, error) {
 	if len(bytes.TrimSpace(data)) == 0 {
 		empty := json.RawMessage("[]")
-		return empty, false, c.store(path, pre, empty), nil
+		return empty, false, c.store(path, pre, data, empty, observedAt), nil
 	}
 	if !ProveJSONSchemaVersion(data, InstancesSchemaVersion) {
-		return c.migrateAndExtract(repoID, path, data, pre)
+		return c.migrateAndExtract(repoID, path, data, pre, observedAt)
 	}
 	instances, err := instancesArrayInCurrentEnvelope(data)
 	if err != nil {
@@ -227,9 +334,9 @@ func (c *RepoInstancesFileCache) loadRepoFile(repoID, path string) (json.RawMess
 		// all-repo loaders always returned the file's own bytes so the
 		// daemon's row decode is what names the corruption.
 		raw := json.RawMessage(data)
-		return raw, false, c.store(path, pre, raw), nil
+		return raw, false, c.store(path, pre, data, raw, observedAt), nil
 	}
-	return instances, false, c.store(path, pre, instances), nil
+	return instances, false, c.store(path, pre, data, instances, observedAt), nil
 }
 
 // migrateAndExtract is the cold path for bytes ProveJSONSchemaVersion did not
@@ -238,7 +345,7 @@ func (c *RepoInstancesFileCache) loadRepoFile(repoID, path string) (json.RawMess
 // standalone sweep ran it. The plan's Validate is swapped for the same
 // array-capturing form extractInstancesArray uses, so the envelope still decodes
 // exactly once (#3726).
-func (c *RepoInstancesFileCache) migrateAndExtract(repoID, path string, data []byte, pre RepoFileSignature) (json.RawMessage, bool, RepoFileSignature, error) {
+func (c *RepoInstancesFileCache) migrateAndExtract(repoID, path string, data []byte, pre RepoFileSignature, observedAt time.Time) (json.RawMessage, bool, RepoFileSignature, error) {
 	var captured json.RawMessage
 	validated := false
 	plan := NewInstancesSchemaMigrationPlan(path)
@@ -259,7 +366,7 @@ func (c *RepoInstancesFileCache) migrateAndExtract(repoID, path string, data []b
 			// the daemon the raw file bytes, whose row decode reports the
 			// corruption exactly as before.
 			raw := json.RawMessage(data)
-			return raw, false, c.store(path, pre, raw), nil
+			return raw, false, c.store(path, pre, data, raw, observedAt), nil
 		default:
 			return nil, false, RepoFileSignature{}, fmt.Errorf("failed to migrate instances for repo %s: %w", repoID, merr)
 		}
@@ -277,27 +384,60 @@ func (c *RepoInstancesFileCache) migrateAndExtract(repoID, path string, data []b
 	// The probe refused a file the full plan proved current — escaped keys or
 	// unusual formatting — and nothing was rewritten, so the stat bracket still
 	// describes the bytes that were parsed.
-	return captured, false, c.store(path, pre, captured), nil
+	return captured, false, c.store(path, pre, data, captured, observedAt), nil
 }
 
 // store records raw for path under pre, and returns the signature to report —
-// but only when the file still carries that signature AFTER the parse. The
-// bracket is what makes the cache correct: if the parse read stale bytes and a
-// write landed mid-flight, the post-parse stat disagrees with pre, nothing is
-// cached, and the next poll re-reads rather than serving a signature-attested
-// view of superseded content.
-func (c *RepoInstancesFileCache) store(path string, pre RepoFileSignature, raw json.RawMessage) RepoFileSignature {
+// but only when the file still carries that signature AFTER the parse AND the
+// signature is past its racy margin. The stat bracket is what makes the cache
+// correct: if the parse read stale bytes and a write landed mid-flight, the
+// post-parse stat disagrees with pre, nothing is cached, and the next poll
+// re-reads rather than serving a signature-attested view of superseded
+// content. The racy check is what makes the signature reportable: while its
+// stamps sit inside one margin of recordedAt, a same-tick rewrite could still
+// reproduce them — so downstream signature-keyed caches get no signature to
+// bind to these bytes until the window closes (#8284). contentHash covers the
+// file bytes themselves (data), not the extracted raw, so the racy path can
+// compare a fresh read against exactly what was parsed.
+func (c *RepoInstancesFileCache) store(path string, pre RepoFileSignature, data, raw json.RawMessage, observedAt time.Time) RepoFileSignature {
 	if !pre.Known() {
 		return RepoFileSignature{}
 	}
-	post := statRepoFileSignature(path)
+	post := c.statSig(path)
 	if post != pre {
 		return RepoFileSignature{}
 	}
+	recordedAt := observedAt.UnixNano()
 	c.mu.Lock()
-	c.entries[path] = repoInstancesPollEntry{sig: pre, raw: raw}
+	c.entries[path] = repoInstancesPollEntry{
+		sig:         pre,
+		raw:         raw,
+		contentHash: sha256.Sum256(data),
+		recordedAt:  recordedAt,
+	}
 	c.mu.Unlock()
+	if pre.racy(recordedAt, c.racyMargin) {
+		return RepoFileSignature{}
+	}
 	return pre
+}
+
+// touch re-attests a racy entry whose content just verified unchanged:
+// recordedAt advances to this observation — the mechanism that eventually
+// lets the entry leave the racy window — and the signature is handed back for
+// downstream reporting only once it does.
+func (c *RepoInstancesFileCache) touch(path string, ent repoInstancesPollEntry, observedAt time.Time) RepoFileSignature {
+	recordedAt := observedAt.UnixNano()
+	c.mu.Lock()
+	if cur, ok := c.entries[path]; ok && cur.sig == ent.sig {
+		cur.recordedAt = recordedAt
+		c.entries[path] = cur
+	}
+	c.mu.Unlock()
+	if ent.sig.racy(recordedAt, c.racyMargin) {
+		return RepoFileSignature{}
+	}
+	return ent.sig
 }
 
 func (c *RepoInstancesFileCache) get(path string) (repoInstancesPollEntry, bool) {
