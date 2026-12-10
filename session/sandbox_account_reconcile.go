@@ -141,16 +141,16 @@ func (w *sandboxWorkspace) reconcileAccount(timeout time.Duration, stop <-chan s
 			// CAS proves still current: a file that does not parse as the
 			// agent's format, or does not carry this account's identity, is
 			// refused and the scope converges back to the registry's good copy.
-			swapped, refusal, serr := commitPulledCredential(path, rel, synced, data)
+			commit, serr := commitPulledCredential(path, rel, synced, data)
 			if serr != nil {
 				return res, fmt.Errorf("writing refreshed account %q back failed: %w", w.spec.Account.Name, serr)
 			}
 			switch {
-			case refusal != nil:
+			case commit.refused != nil:
 				res.Skipped = append(res.Skipped, rel)
-				w.warnSkipped(rel, now, "account %q: not writing %s back — the pulled file is not a refresh of this account (%v); converging the scope to the registry's copy", w.spec.Account.Name, rel, refusal)
+				w.warnSkipped(rel, now, "account %q: not writing %s back — the pulled file is not a refresh of this account (%v); converging the scope to the registry's copy", w.spec.Account.Name, rel, commit.refused)
 				push[rel] = now
-			case !swapped:
+			case !commit.committed:
 				res.Skipped = append(res.Skipped, rel)
 				w.warnSkipped(rel, now, "account %q: not writing %s back — the registry's copy is no longer the version this session synced in; converging the scope to it", w.spec.Account.Name, rel)
 				push[rel] = now

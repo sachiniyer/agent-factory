@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"os"
@@ -75,7 +76,12 @@ func fakeGeminiCredFile(rel, token, accountID string) string {
 	case ".gemini/google_accounts.json":
 		return fmt.Sprintf(`{"active":%q}`, accountID)
 	case ".gemini/gemini-credentials.json":
-		return fmt.Sprintf(`{"token":"cr-%s","account":%q}`, token, accountID)
+		// The real file is ONE FileKeychain seal — "iv:authTag:ciphertext",
+		// hex — not the JSON map it decrypts to (a 16-byte iv, a 16-byte tag,
+		// a ciphertext). A refresh is a different seal of the same keychain,
+		// so the fixture derives its fields deterministically from the token.
+		sum := sha256.Sum256([]byte(token + ":" + accountID))
+		return fmt.Sprintf("%x:%x:%x", sum[:16], sum[:16], sum[:])
 	default: // .gemini/oauth_creds.json
 		return fakeGeminiOAuthCreds(token, accountID)
 	}

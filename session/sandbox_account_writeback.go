@@ -236,15 +236,15 @@ func (w *sandboxWorkspace) writeBackAccountFrom(dir string, timeout time.Duratio
 		// credential takes: no refresh of it can be refused for changing
 		// nothing rotatable, while ungated the last write-back would commit
 		// exactly the redirect the reconcile refused (credentialNeverRotates).
-		swapped, refusal, err := commitPulledCredential(path, rel, synced, data)
+		commit, err := commitPulledCredential(path, rel, synced, data)
 		if err != nil {
 			return res, fmt.Errorf("writing refreshed account %q back failed: %w", w.spec.Account.Name, err)
 		}
 		switch {
-		case refusal != nil:
+		case commit.refused != nil:
 			res.Skipped = append(res.Skipped, rel)
-			log.WarningLog.Printf("account %q: not writing %s back — the pulled file is not a refresh of this account (%v); the registry keeps its copy and the refused file is discarded with the session", w.spec.Account.Name, rel, refusal)
-		case !swapped:
+			log.WarningLog.Printf("account %q: not writing %s back — the pulled file is not a refresh of this account (%v); the registry keeps its copy and the refused file is discarded with the session", w.spec.Account.Name, rel, commit.refused)
+		case !commit.committed:
 			res.Skipped = append(res.Skipped, rel)
 			log.WarningLog.Printf("account %q: not writing %s back — the registry's copy is no longer the version this session synced in (another session refreshed it, or the account was removed); its refresh stays on the host and is discarded with the session", w.spec.Account.Name, rel)
 		default:
@@ -281,11 +281,17 @@ var registryLocks sync.Map // path -> *sync.Mutex
 //     reaches the registry whichever path carried it;
 //   - swaps the pulled bytes in, atomically.
 //
-// The verdict is (swapped, refusal, err): refusal names WHY the content gate
-// turned the file down — a verdict, not a failure. The registry keeps its copy,
-// the caller skips the file with a warning, and the teardown or handoff still
-// completes.
-func commitPulledCredential(path, rel, expected string, data []byte) (swapped bool, refusal error, err error) {
+// credentialCommit is commitPulledCredential's verdict for one file: a
+// refusal names WHY the content gate turned the file down — a verdict, not a
+// failure; the registry keeps its copy, the caller skips the file with a
+// warning, and the teardown or handoff still completes.
+type credentialCommit struct {
+	committed bool
+	refused   error
+}
+
+func commitPulledCredential(path, rel, expected string, data []byte) (credentialCommit, error) {
+	var v credentialCommit
 	mu, _ := registryLocks.LoadOrStore(path, &sync.Mutex{})
 	l := mu.(*sync.Mutex)
 	l.Lock()
@@ -293,20 +299,22 @@ func commitPulledCredential(path, rel, expected string, data []byte) (swapped bo
 	cur, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return false, nil, nil
+			return v, nil
 		}
-		return false, nil, err
+		return v, err
 	}
 	if accountVersion(cur) != expected {
-		return false, nil, nil
+		return v, nil
 	}
 	if refusal := validatePulledCredential(rel, data, cur); refusal != nil {
-		return false, refusal, nil
+		v.refused = refusal
+		return v, nil
 	}
 	if err := writeFileAtomic0600(path, data); err != nil {
-		return false, nil, err
+		return v, err
 	}
-	return true, nil, nil
+	v.committed = true
+	return v, nil
 }
 
 // removeAccount deletes the scoped account directory from the host.

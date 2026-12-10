@@ -649,10 +649,10 @@ func TestCommitPulledCredentialFailsClosedOnARegistryReadError(t *testing.T) {
 	path := filepath.Join(t.TempDir(), ".credentials.json")
 	require.NoError(t, os.Mkdir(path, 0o700)) // exists, unreadable as a file
 
-	swapped, refusal, err := commitPulledCredential(path, ".credentials.json",
+	commit, err := commitPulledCredential(path, ".credentials.json",
 		accountVersion([]byte(sharedCred("v0"))), []byte(sharedCred("fresh")))
-	assert.False(t, swapped)
-	assert.Nil(t, refusal, "a read error is not a gate verdict — it fails closed")
+	assert.False(t, commit.committed)
+	assert.Nil(t, commit.refused, "a read error is not a gate verdict — it fails closed")
 	require.Error(t, err)
 	entries, derr := os.ReadDir(path)
 	require.NoError(t, derr)
@@ -678,4 +678,65 @@ func TestTeardownWriteBackFailsClosedWhenTheRegistryCopyIsUnreadable(t *testing.
 	require.NoError(t, derr)
 	assert.Empty(t, entries, "nothing was committed")
 	assert.NoDirExists(t, w.AccountDir(), "teardown still removes the scope")
+}
+
+// gemini's THREE credential files each take their own gate on the teardown
+// write-back (#8287): a real refresh of each commits, so no file's refresh is
+// silently dropped — oauth_creds.json on the identity rule,
+// google_accounts.json on an added field, and the FileKeychain file on its
+// sealed-blob rule, which is all that can be proven about it.
+func TestTeardownWriteBackCommitsEveryGeminiRefresh(t *testing.T) {
+	refresh := map[string]string{
+		".gemini/oauth_creds.json":        fakeGeminiOAuthCreds("g-rotated", "acct-gem"),
+		".gemini/google_accounts.json":    `{"active":"acct-gem","old":["prev@example.com"]}`,
+		".gemini/gemini-credentials.json": fakeGeminiCredFile(".gemini/gemini-credentials.json", "g-resealed", "acct-gem"),
+	}
+	for _, rel := range accountCredentialRel["gemini"] {
+		t.Run(rel, func(t *testing.T) {
+			acct := writeAccount(t, "gemini", fakeGeminiOAuthCreds("g0", "acct-gem"))
+			// The other two files ride the same sync: seed them so the pull
+			// carries all three and only the refreshed one is news.
+			for _, other := range accountCredentialRel["gemini"] {
+				p := filepath.Join(acct.Dir, filepath.FromSlash(other))
+				if _, err := os.Stat(p); os.IsNotExist(err) {
+					require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o700))
+					require.NoError(t, os.WriteFile(p, []byte(fakeGeminiCredFile(other, "g0", "acct-gem")), 0o600))
+				}
+			}
+			w := workspaceOn(t, acct, "box1")
+			require.NoError(t, w.syncAccountIn(time.Minute))
+
+			require.NoError(t, os.WriteFile(filepath.Join(w.AccountDir(), filepath.FromSlash(rel)), []byte(refresh[rel]), 0o600))
+			require.NoError(t, w.teardownAccount(time.Minute))
+
+			got, err := os.ReadFile(filepath.Join(acct.Dir, filepath.FromSlash(rel)))
+			require.NoError(t, err)
+			assert.Equal(t, refresh[rel], string(got), "the refresh of %s committed", rel)
+		})
+	}
+}
+
+// The FileKeychain file's gate is a format proof — the only thing provable
+// about a seal — so the table pairs well-formed seals (commit) with everything
+// else (refuse): the JSON object the file does NOT contain, a two-field blob,
+// a non-hex field, a truncated ciphertext.
+func TestValidatePulledCredential_GeminiKeychainIsASealedBlob(t *testing.T) {
+	good := fakeGeminiCredFile(geminiKeychainRel, "g0", "acct-gem")
+	require.NoError(t, validatePulledCredential(geminiKeychainRel, []byte(good), []byte(good)),
+		"a well-formed seal is the only refresh this file can carry")
+	other := fakeGeminiCredFile(geminiKeychainRel, "g-OTHER", "acct-other")
+	require.NoError(t, validatePulledCredential(geminiKeychainRel, []byte(other), []byte(good)),
+		"and the gate cannot tell its seals apart — documented limit of an opaque blob")
+
+	for _, pulled := range []string{
+		`{"token":"cr-x","account":"a"}`, // the JSON the file does NOT hold
+		"not a credential file",
+		"deadbeef:cafebabe", // two fields, no ciphertext
+		"zz:beefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeef:aa",        // non-hex iv
+		"beefbeefbeefbeefbeefbeefbeefbeefbeefbeef:beefbeefbeefbeefbeefbeefbeefbeefbeefbeef:",    // empty ciphertext
+		"beefbeefbeefbeefbeefbeefbeefbeefbeefbeef:beefbeefbeefbeefbeefbeefbeefbeefbeefbeef:abc", // odd-length ciphertext
+	} {
+		require.Error(t, validatePulledCredential(geminiKeychainRel, []byte(pulled), []byte(good)),
+			"pulled %q must be refused", pulled)
+	}
 }
