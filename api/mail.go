@@ -193,9 +193,9 @@ func mailVerbGuard(verb string) error {
 	} else {
 		url = "the remote daemon at " + url
 	}
-	return fmt.Errorf("%s is local-only: the mailbox lives on this machine's daemon and cannot act on %s; "+
+	return mailUsage(fmt.Sprintf("%s is local-only: the mailbox lives on this machine's daemon and cannot act on %s; "+
 		"unset --daemon-url/AF_DAEMON_URL (and any saved target: af target clear) to act on this host, "+
-		"or run %s on the daemon host", verb, url, verb)
+		"or run %s on the daemon host", verb, url, verb))
 }
 
 // mailUsage marks a refusal raised before the request ever left this process
@@ -262,11 +262,10 @@ var mailRefusalLeads = []string{
 func runMail(verb string, fn func() (any, error)) error {
 	log.Initialize(false)
 	defer log.Close()
-	if err := mailVerbGuard(verb); err != nil {
-		return jsonError(err)
-	}
-	out, err := fn()
-	if err != nil {
+	// fail reports the error and exits by its class: a refusal is a 2 (the
+	// remote-target refusal included), the cap a 3, a transport fault the
+	// default 1. Guard and verb share it so neither path drifts.
+	fail := func(err error) error {
 		_ = jsonError(err)
 		if code := mailExitCode(err); code != 1 {
 			if envelopeOutput {
@@ -277,6 +276,13 @@ func runMail(verb string, fn func() (any, error)) error {
 			os.Exit(code)
 		}
 		return err
+	}
+	if err := mailVerbGuard(verb); err != nil {
+		return fail(err)
+	}
+	out, err := fn()
+	if err != nil {
+		return fail(err)
 	}
 	return jsonOut(out)
 }

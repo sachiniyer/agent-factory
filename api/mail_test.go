@@ -68,6 +68,9 @@ func TestMailVerbGuard_RefusesRemoteTarget(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "local-only")
 	assert.Contains(t, err.Error(), "http://box.example:8443")
+	// The remote-target refusal is a request refusal — exit 2, not the
+	// transport-failure 1 a plain error would take.
+	assert.Equal(t, 2, mailExitCode(err))
 }
 
 // Inside tmux, a pane identity that cannot be classified — a failed tmux
