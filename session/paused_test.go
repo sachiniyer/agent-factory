@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/sachiniyer/agent-factory/config"
+	sessiongit "github.com/sachiniyer/agent-factory/session/git"
 )
 
 // The idle-pause contract (#5571 W11): quiesce the transport, run pause_cmd,
@@ -133,13 +134,21 @@ func (fx *pauseFixture) launchStyleInstance(t *testing.T, httpSrv *httptest.Serv
 	}
 }
 
+// pausedFixtureInstance builds the smallest Instance whose storage projection
+// actually reloads: a real git worktree (FromInstanceData restores one for
+// every non-terminal row, local OR remote) plus a Ready liveness.
+func pausedFixtureInstance(t *testing.T, title string) *Instance {
+	t.Helper()
+	repo := initTempGitRepo(t)
+	gw, err := sessiongit.NewGitWorktreeFromStorage(repo, repo, title, "main", "", false, true)
+	require.NoError(t, err)
+	return &Instance{Title: title, Path: repo, gitWorktree: gw, liveness: LiveReady}
+}
+
 func TestPausedMarkerSurvivesStorageRoundTrip(t *testing.T) {
-	inst := &Instance{
-		Title:    "nap",
-		liveness: LiveReady,
-		paused:   &PausedData{Since: time.Now(), Reason: "idle for 15m"},
-		resuming: true, // transition state must never be persisted
-	}
+	inst := pausedFixtureInstance(t, "nap")
+	inst.paused = &PausedData{Since: time.Now(), Reason: "idle for 15m"}
+	inst.resuming = true // transition state must never be persisted
 	stored := inst.ToInstanceData().ForStorage()
 	require.NotNil(t, stored.Paused, "the pause marker is durable — a restart must keep the row paused")
 	assert.False(t, stored.Resuming, "resuming is transition state — a reloaded row is simply paused")
@@ -158,11 +167,8 @@ func TestPausedRemoteRowReloadsPausedNotLost(t *testing.T) {
 	// operational (#5571 W11): Lost is refused by the op guards BEFORE the
 	// resume gate, so a paused row left Lost could never be woken, only
 	// re-provisioned from origin — recovering a sandbox that still exists.
-	pausedInst := &Instance{
-		Title:    "nap",
-		liveness: LiveReady,
-		paused:   &PausedData{Since: time.Now(), Reason: "idle for 15m"},
-	}
+	pausedInst := pausedFixtureInstance(t, "nap")
+	pausedInst.paused = &PausedData{Since: time.Now(), Reason: "idle for 15m"}
 	pausedStored := pausedInst.ToInstanceData().ForStorage()
 	pausedStored.BackendType = "remote" // HookBackend.Type()
 	pausedRestored, err := FromInstanceData(pausedStored)
@@ -173,7 +179,7 @@ func TestPausedRemoteRowReloadsPausedNotLost(t *testing.T) {
 
 	// The marker is the discriminator: a live remote row still loads Lost for
 	// the reattach sweep, unchanged.
-	liveInst := &Instance{Title: "awake", liveness: LiveReady}
+	liveInst := pausedFixtureInstance(t, "awake")
 	liveStored := liveInst.ToInstanceData().ForStorage()
 	liveStored.BackendType = "remote"
 	liveRestored, err := FromInstanceData(liveStored)

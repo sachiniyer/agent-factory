@@ -338,6 +338,14 @@ func (i *Instance) quiesceRemoteTransport() {
 	i.mu.Lock()
 	srv := i.agentSrv
 	rc := i.remoteClient
+	// Preserve the advertised tab capability across the suspension (#5571
+	// W11): the advertisement cache rides agentSrv, which is about to be
+	// dropped — without the projection the tab-kind gate would refuse
+	// shell/process tabs before the op could reach the resume gate that
+	// wakes the host.
+	if i.offBoxTabAPILocked() {
+		i.projectedTabManagement = true
+	}
 	i.agentSrv = nil
 	i.remoteClient = nil
 	i.mu.Unlock()
@@ -598,12 +606,22 @@ func (i *Instance) rebindHookTransport() error {
 	if err := i.bindProvisionResult(res); err != nil {
 		return err
 	}
-	// Same boundary claims reattachSandbox makes on a positive answer: a
-	// launched row that just proved its endpoint is started again (a paused
-	// row reloads inert, and the sweep skips started=false), and Running is
-	// the conservative liveness until the sweep's first observation settles.
+	// Restore the roster the way reattachSandbox does on a positive answer:
+	// a reloaded row stages its surviving tabs in pendingMetadataTabs and
+	// starts empty — materialize them, seed the agent tab when nothing
+	// survived, and mark the row started so the sweep owns it again
+	// (a paused row reloads inert; the sweep skips started=false). Running
+	// is the conservative liveness until the first observation settles.
+	i.materializeRestorableTabs()
 	i.mu.Lock()
 	i.started = true
+	if len(i.Tabs) == 0 {
+		i.Tabs = []*Tab{newRemoteAgentTab()}
+		if i.reportedConversation.HasID() && i.setAgentConversationLocked(i.reportedConversation) {
+			i.conversationUnpersisted = true
+		}
+	}
+	i.appendPendingMetadataTabsLocked()
 	i.liveness = LiveRunning
 	i.touchLocked()
 	i.mu.Unlock()
