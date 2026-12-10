@@ -1091,7 +1091,7 @@ func TestHookProvisionRefusesUnadoptableSeeds(t *testing.T) {
 }
 
 // Seed state af cannot cheaply prove safe is never sanitized piecemeal: the
-// check's SUBMODULE/SPARSE verdicts decline into the cold clone the record
+// check's SUBMODULE/SPARSE/SYMREF verdicts decline into the cold clone the record
 // would have produced anyway — the provision succeeds, the adopt never
 // runs, and the workspace is af's own clone.
 func TestHookProvisionFallsBackToCloneOnADeclinedSeed(t *testing.T) {
@@ -1101,6 +1101,7 @@ func TestHookProvisionFallsBackToCloneOnADeclinedSeed(t *testing.T) {
 	}{
 		{"submodule state", "SUBMODULE an initialized .git/modules tree\n"},
 		{"sparse index", "SPARSE skip-worktree entries in the index (a sparse checkout)\n"},
+		{"symbolic ref", "SYMREF a symbolic ref in the snapshot\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, pipe := newSeedPipeline(t, seedPipelineSpec(), tc.verdict)

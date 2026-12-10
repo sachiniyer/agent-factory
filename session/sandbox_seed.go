@@ -32,6 +32,7 @@ import (
 //	DIRTY        — tracked or staged changes; untracked files do not count
 //	SUBMODULE <r>— the seed carries submodule state <r>
 //	SPARSE <r>   — the index carries skip-worktree (sparse) state <r>
+//	SYMREF <r>   — a snapshot-planted symbolic ref <r>
 //	OK <u> [<u>] — a clean, writable work tree; the last fields are the seed's
 //	              origin URL and this session's clone URL, each resolved to its
 //	              canonical path on the host when it names a directory (a
@@ -76,16 +77,19 @@ const workspaceSeedGitcDef = `gitc() { GIT_NO_REPLACE_OBJECTS=1 git -c core.hook
 
 // workspaceSeedDeclineProbe detects seed state af cannot cheaply prove safe —
 // declined into the cold clone rather than sanitized piecemeal, because a
-// seed is only an optimisation. Two kinds today: SUBMODULE state (an
+// seed is only an optimisation. Three kinds today: SUBMODULE state (an
 // initialized .git/modules tree, a .gitmodules file, a gitlink in the index
 // or in HEAD's tree — a second repository with its own config, hooks,
-// replace refs and gitdir indirection) and SPARSE state (skip-worktree bits
-// in the index outlive the scrub's removal of sparse config, so the adopted
-// checkout would silently miss tracked files a cold clone has). The reason
-// lands in $decline_why for the stage's own verdict line (the check emits
-// "$decline_kind $decline_why"; the adopt writes workspace_seed_fallback:).
-// The probe runs BEFORE the config scrub so a refused seed is left exactly
-// as found.
+// replace refs and gitdir indirection); SPARSE state (skip-worktree bits in
+// the index outlive the scrub's removal of sparse config, so the adopted
+// checkout would silently miss tracked files a cold clone has); and SYMREF
+// state (a symbolic ref af did not write — a planted remote-tracking or
+// branch symref resolves the fetch destinations and ancestry reads through
+// attacker-chosen indirection; only a clone's own origin/HEAD into
+// refs/remotes/origin/ is tolerated). The reason lands in $decline_why for
+// the stage's own verdict line (the check emits "$decline_kind $decline_why";
+// the adopt writes workspace_seed_fallback:). The probe runs BEFORE the
+// config scrub so a refused seed is left exactly as found.
 const workspaceSeedDeclineProbe = `decline_kind=""; decline_why=""
 if [ -d "$cdir/modules" ]; then decline_kind=SUBMODULE; decline_why="an initialized .git/modules tree";
 elif [ -f "$d/.gitmodules" ]; then decline_kind=SUBMODULE; decline_why="a .gitmodules file";
@@ -93,6 +97,27 @@ elif gitc ls-files -s | grep -q '^160000 '; then decline_kind=SUBMODULE; decline
 elif gitc cat-file -e "HEAD:.gitmodules" 2>/dev/null; then decline_kind=SUBMODULE; decline_why=".gitmodules in HEAD's tree";
 elif gitc ls-tree -r HEAD 2>/dev/null | grep -q '^160000 '; then decline_kind=SUBMODULE; decline_why="a gitlink in HEAD's tree";
 elif gitc ls-files -t | grep -q '^S '; then decline_kind=SPARSE; decline_why="skip-worktree entries in the index (a sparse checkout)";
+fi
+# Symbolic refs are the same class: a snapshot-planted symref — a remote-
+# tracking ref aimed at refs/heads/*, a branch name, a tag — resolves the
+# fetch destinations and ancestry/checkout reads through attacker-chosen
+# indirection (refs/remotes/origin/<b> → refs/heads/<b> overwrites the local
+# branch before the restore guard reads it). for-each-ref resolves and
+# hides a symref whose target is missing, so scan the loose ref files
+# instead — symrefs are never packed. A fresh clone writes exactly one —
+# origin/HEAD into the tracking namespace — tolerate only that.
+if [ -z "$decline_kind" ]; then
+  if [ -n "$(find "$cdir/refs" -type f 2>/dev/null | while read -r rf; do
+    IFS= read -r first < "$rf" 2>/dev/null || continue
+    case "$first" in ref:\ *) ;; *) continue ;; esac
+    case "$rf:${first#ref: }" in
+      */refs/remotes/origin/HEAD:refs/remotes/origin/*) ;;
+      *) echo "$rf" ;;
+    esac
+  done)" ]; then
+    decline_kind=SYMREF
+    decline_why="a symbolic ref in the snapshot — only a clone's own origin/HEAD may be one"
+  fi
 fi
 `
 
@@ -318,7 +343,7 @@ func (w *sandboxWorkspace) workspaceSeedCheckVerdict(seed, out string) error {
 		return fmt.Errorf("workspace_seed %q has uncommitted changes; a seed must be a pristine checkout, so a dirty one is refused rather than discarded",
 			seed)
 	}
-	for _, kind := range []string{"SUBMODULE", "SPARSE"} {
+	for _, kind := range []string{"SUBMODULE", "SPARSE", "SYMREF"} {
 		if verdict == kind || strings.HasPrefix(verdict, kind+" ") {
 			reason := strings.TrimSpace(strings.TrimPrefix(verdict, kind))
 			if reason == "" {

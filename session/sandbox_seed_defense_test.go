@@ -52,7 +52,8 @@ func TestAdoptScriptScrubsEveryExecSurface(t *testing.T) {
 	for _, want := range []string{
 		"workspace_seed_fallback:", "seed_decline", "rev_submod_why",
 		"^160000 ", "ls-tree -r", "$cdir/modules", "ls-files -t",
-		"resolves to a directory",
+		"resolves to a directory", `find "$cdir/refs"`, `ref: `,
+		"SYMREF", "refs/remotes/origin/HEAD",
 	} {
 		assert.Contains(t, s, want)
 	}
@@ -60,6 +61,7 @@ func TestAdoptScriptScrubsEveryExecSurface(t *testing.T) {
 	for _, want := range []string{
 		"status --porcelain -uno", "$decline_kind $decline_why", "$cdir/modules",
 		"ls-files -s", "^160000 ", "HEAD:.gitmodules", "ls-files -t",
+		`find "$cdir/refs"`, `ref: `,
 	} {
 		assert.Contains(t, check, want)
 	}
@@ -359,6 +361,29 @@ func TestAdoptWorkspaceSeedDeclinesSubmoduleState(t *testing.T) {
 				gitIn(t, seed, "update-index", "--skip-worktree", "main.go")
 			},
 			"skip-worktree entries in the index",
+		},
+		{
+			// A clone writes exactly one symref — origin/HEAD into
+			// refs/remotes/origin/ — and every passing seed fixture carries
+			// it. Anything else symbolic (a tracking ref aimed at
+			// refs/heads/*, a branch, a tag) resolves the adoption's fetch
+			// destinations and ancestry reads through planted indirection.
+			"tracking ref symlinked at a local branch",
+			func(t *testing.T, seed string) {
+				gitIn(t, seed, "branch", "planted")
+				gitIn(t, seed, "symbolic-ref", "refs/remotes/origin/main", "refs/heads/planted")
+			},
+			"symbolic ref",
+		},
+		{
+			// A symref whose target does not exist is invisible to
+			// for-each-ref (it resolves during iteration) — the probe scans
+			// the loose ref files, which never pack, instead.
+			"dangling tracking-ref symref",
+			func(t *testing.T, seed string) {
+				gitIn(t, seed, "symbolic-ref", "refs/remotes/origin/hooked", "refs/heads/gone")
+			},
+			"symbolic ref",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
