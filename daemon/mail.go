@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -265,20 +266,36 @@ func (s *controlServer) resolveMailCaller(sessionID, repoID, repoPath string) (m
 		return mailCaller{}, &mailError{http.StatusBadRequest, fmt.Sprintf(
 			"%s: mail needs a project — pass repo_id or repo_path (`af mail` uses --repo or the current directory's project)", MailBadRequestLead)}
 	}
-	if err := mailRegisteredProject(want); err != nil {
+	if err := s.mailKnownProject(want); err != nil {
 		return mailCaller{}, err
 	}
 	return mailCaller{addr: "human", repoID: want}, nil
 }
 
-// mailRegisteredProject refuses a sessionless scope that names no REGISTERED
-// project: a well-formed but unregistered repo_id — or a repo_path whose git
-// repo af never registered — would otherwise mint <AF home>/mail/<id>/ on
-// first use, stranding mail in a store no project owns. A session claim is
-// exempt by construction: a tracked session's project is registered by the
-// time the session exists. A registry read failure is not proof of absence —
-// it surfaces rather than mislabeling.
-func mailRegisteredProject(repoID string) error {
+// mailKnownProject decides whether a sessionless caller's repo id is one af
+// knows as a mail project. Session creation does NOT register a project, so
+// the registry alone cannot be the gate: an id is known when ANY of these
+// holds — a registered project carries it, the daemon tracks a session under
+// it (live or archived; both live in m.instances), or mail/<id>/ already
+// exists on disk. Only an id none of those owns is refused, and it is
+// refused BEFORE any store is opened — nothing is minted for a stranger.
+// A registry read failure is not proof of absence — it surfaces rather than
+// mislabeling, reached only when sessions and the store dir did not already
+// vouch for the id.
+func (s *controlServer) mailKnownProject(repoID string) error {
+	s.manager.mu.Lock()
+	for key := range s.manager.instances {
+		if rid, _ := splitDaemonInstanceKey(key); rid == repoID {
+			s.manager.mu.Unlock()
+			return nil
+		}
+	}
+	s.manager.mu.Unlock()
+	if home, err := config.GetConfigDir(); err == nil {
+		if st, err := os.Stat(filepath.Join(home, "mail", repoID)); err == nil && st.IsDir() {
+			return nil
+		}
+	}
 	projects, err := config.ListProjects()
 	if err != nil {
 		return fmt.Errorf("cannot read the project registry: %w", err)
@@ -289,7 +306,7 @@ func mailRegisteredProject(repoID string) error {
 		}
 	}
 	return &mailError{http.StatusNotFound, fmt.Sprintf(
-		"%s: no registered project has repo id %s — run `af projects list` to see the registered projects; a project registers when a session is created in it",
+		"%s: no registered project or session has repo id %s — run `af projects add <path>` or create a session in that project first",
 		MailUnknownProjectLead, repoID)}
 }
 

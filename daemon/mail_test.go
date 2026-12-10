@@ -216,11 +216,11 @@ func TestMail_HumanReadsOnlyHumanMail(t *testing.T) {
 	f.mustGet(t, GetMailRequest{RepoID: f.repoA, ID: toHuman.ID})
 }
 
-// A sessionless repo_id must name a REGISTERED project: a well-formed but
-// unregistered id used to mint <AF home>/mail/<id>/ on first use, stranding
+// A sessionless repo_id must name a KNOWN mail project: a well-formed but
+// never-seen id used to mint <AF home>/mail/<id>/ on first use, stranding
 // mail in a store no project owns. The same applies to a repo_path whose
-// git repo was never registered — the property is "no store for an
-// unregistered project", not just an id check.
+// git repo af never heard of — the property is "no store for an unknown
+// project", not just an id check.
 func TestMail_SessionlessRepoMustBeRegistered(t *testing.T) {
 	f := newMailFixture(t)
 
@@ -244,6 +244,37 @@ func TestMail_SessionlessRepoMustBeRegistered(t *testing.T) {
 
 	// The registered project still works for the human caller.
 	got := f.send(t, SendMailRequest{RepoID: f.repoA, To: "peer", Body: "x"})
+	assert.Equal(t, "human", got.From)
+}
+
+// The play-test's exact setup: sessions exist in a project af never
+// `projects add`-ed — session creation does not register a project — and the
+// registry staying empty must NOT lock the operator out. A tracked session
+// (live or archived) vouches for the id; send, check and list all work.
+func TestMail_SessionlessRepoKnownViaSessions(t *testing.T) {
+	f := newMailFixture(t)
+	// repoB is never registered — its only claim is the `foreign` session row.
+	got := f.send(t, SendMailRequest{RepoID: f.repoB, To: "human", Body: "operator only"})
+	assert.Equal(t, "human", got.From)
+
+	var check CheckMailResponse
+	require.NoError(t, f.cs.checkMail(context.Background(), CheckMailRequest{RepoID: f.repoB}, &check))
+	require.Len(t, check.Messages, 1)
+	assert.Equal(t, got.ID, check.Messages[0].ID)
+
+	var list ListMailResponse
+	require.NoError(t, f.cs.listMail(ListMailRequest{RepoID: f.repoB}, &list))
+	assert.Len(t, list.Messages, 1)
+}
+
+// An existing mail/<id>/ dir vouches the same way — a project whose store
+// outlives its registration and sessions is still a mail project.
+func TestMail_SessionlessRepoKnownViaExistingStore(t *testing.T) {
+	f := newMailFixture(t)
+	lonely := "zz-store-only-0001"
+	require.NoError(t, os.MkdirAll(
+		filepath.Join(os.Getenv("AGENT_FACTORY_HOME"), "mail", lonely), 0o700))
+	got := f.send(t, SendMailRequest{RepoID: lonely, To: "human", Body: "x"})
 	assert.Equal(t, "human", got.From)
 }
 
