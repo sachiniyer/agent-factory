@@ -240,8 +240,9 @@ func TestAdoptWorkspaceSeedScrubsHostileConfig(t *testing.T) {
 			"core.logallrefupdates", "core.ignorecase", "core.precomposeunicode",
 			"core.worktree",
 			// core.hooksPath is af's own post-rewrite suppression write,
-			// not a surviving plant — asserted to /dev/null below.
-			"core.hooksPath",
+			// not a surviving plant — asserted to /dev/null below. git
+			// --list prints key names all-lowercase.
+			"core.hookspath",
 			"remote.origin.url", "remote.origin.fetch":
 			return true
 		}
