@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -925,18 +926,27 @@ func newSeedPipeline(t *testing.T, spec ProvisionSpec, verdict string) (*hookPro
 				return []byte(verdict), nil
 			case strings.Contains(script, "mktemp -d"):
 				return []byte("/remote/session\n"), nil
+			case strings.Contains(script, "gitc fetch"):
+				// The seed ADOPT — checked BEFORE pwd -P: the adopt's
+				// canonicalization probe uses `pwd -P` too, so the
+				// session-dir answer must not claim it.
+				return nil, nil
 			case strings.Contains(script, "pwd -P"):
 				return []byte("/remote/session\n"), nil
 			case strings.Contains(script, "credential.") && strings.Contains(script, "config --local"):
 				return nil, nil
-			case strings.Contains(script, "gitc fetch"):
-				return nil, nil // the seed ADOPT
 			case strings.Contains(script, "clone "):
 				return nil, nil // a clone — recorded, asserted absent/present by the test
 			case strings.Contains(script, "config --local user.email"):
 				return nil, nil
 			case strings.HasPrefix(script, "uname -s; uname -m"):
-				return []byte("Linux\nx86_64\n"), nil
+				// Answer with THIS host's platform so the pipeline stages
+				// the daemon's own (fake) binary and its sha check reads as a
+				// cache hit — a foreign answer sends it to fetch the fake
+				// v0.0.0-seedtest release artifact, which 404s.
+				uname := map[string]string{"linux": "Linux", "darwin": "Darwin"}[runtime.GOOS]
+				mach := map[string]string{"amd64": "x86_64", "arm64": "arm64"}[runtime.GOARCH]
+				return []byte(uname + "\n" + mach + "\n"), nil
 			case strings.Contains(script, "sha256sum"):
 				return []byte(wantSHA + "\n"), nil
 			case strings.HasPrefix(script, "ln -sfn"):

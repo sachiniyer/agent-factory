@@ -56,14 +56,18 @@ import (
 
 // workspaceSeedGitcDef is the shell function af's git in the seed runs
 // through: the checkout's repo-local config is not trusted, so hooksPath and
-// fsmonitor are pinned off for every call (no repo-configured exec may fire),
-// submodule recursion is pinned off (a fetch/checkout/status must never
+// fsmonitor are pinned off for every call (no repo-configured exec may fire)
+// and submodule recursion is pinned off (a fetch/checkout/status must never
 // descend into a submodule worktree on its own — the explicit submodule
-// commands below carry their own flags), and the system/global config layers
-// are dropped — the snapshot must behave like the fresh checkout it replaces,
-// which inherits none of the host's ~/.gitconfig rewrites either. -c and the
-// env pins propagate through GIT_CONFIG_PARAMETERS into submodule children.
-const workspaceSeedGitcDef = `gitc() { env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c submodule.recurse=false -C "$d" "$@"; }
+// commands below carry their own flags). -c propagates through
+// GIT_CONFIG_PARAMETERS into submodule children. System and global config
+// are NOT dropped: they are the host admin's own layer — outside the
+// checkout the threat model distrusts — and legitimate hosts carry real
+// configuration there (safe.directory exemptions for bind-mounted mirrors,
+// corporate CAs, proxies, url.*.insteadOf mirrors) that the cold clone this
+// adopt replaces would read exactly the same way; the -c pins still outrank
+// every layer for the exec surfaces they name.
+const workspaceSeedGitcDef = `gitc() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c submodule.recurse=false -C "$d" "$@"; }
 `
 
 // workspaceSeedConfigScrub first refuses any registered submodule whose .git
@@ -145,7 +149,7 @@ normcfg() {
   # untrusted snapshot would otherwise redirect the truncation at a host
   # file — mktemp allocates a name the snapshot cannot have planted.
   newcfg=$(mktemp "$cfgdir/.af-normalized.XXXXXX") || return 1
-  env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git config --file "$cfg" --list --show-origin 2>/dev/null | \
+  git config --file "$cfg" --list --show-origin 2>/dev/null | \
   while IFS="$(printf '\t')" read -r src kv; do
     [ "$src" = "file:$cfg" ] || continue
     case "$kv" in *=*) v=${kv#*=};; *) v=true;; esac
@@ -179,8 +183,8 @@ done || exit 1
 const workspaceSeedLeaseRefusal = "the seed is already leased to a live session; refusing to re-branch its workspace"
 
 // workspaceSeedCheckScript reports the one-line verdict described above.
-// Every git call runs through gitc (env-neutralized, hooks and fsmonitor
-// pinned off), and the config is rewritten to the allowlist before `status`
+// Every git call runs through gitc (hooks, fsmonitor and submodule
+// recursion pinned off), and the config is rewritten to the allowlist before `status`
 // or any worktree-touching git call runs — a planted filter.*.clean would
 // execute on the status itself otherwise.
 func workspaceSeedCheckScript(seed, cloneURL string) string {
@@ -301,8 +305,10 @@ d=%s
 # Every git command af runs in the seed goes through gitc: the checkout is
 # the provisioner's and its config is NOT trusted, so hooksPath and fsmonitor
 # are pinned off for the whole adopt — no repo-configured exec fires here or
-# in the submodule children (-c propagates through GIT_CONFIG_PARAMETERS) —
-# and the system/global config layers are dropped for the same reason.
+# in the submodule children (-c propagates through GIT_CONFIG_PARAMETERS).
+# The host's system/global config is honored as a cold clone honors it —
+# safe.directory exemptions, CAs and proxies live there, outside the
+# untrusted checkout — while the checkout's own config is rebuilt below.
 %sgd=$(gitc rev-parse --absolute-git-dir)
 # The lease is claimed BEFORE anything else is touched: two sessions handed
 # the same seed would each re-branch the other's live workspace without it.

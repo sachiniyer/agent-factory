@@ -20,12 +20,13 @@ import (
 // The adopt script's config defense is an ALLOWLIST rewrite, not a key
 // blocklist: the snapshot's .git/config is rebuilt from only the keys a fresh
 // checkout legitimately holds, read first via `git config --file` (a pure
-// file read that executes nothing), and every af git call is env-neutralized
-// and pinned off hooks/fsmonitor.
+// file read that executes nothing), and every af git call pins the
+// repo-configured exec surfaces off. System/global config stays readable —
+// it is host-admin territory a cold clone also reads (the e2e's bind-mounted
+// origin needs a system safe.directory exemption to be reachable at all).
 func TestAdoptScriptScrubsEveryExecSurface(t *testing.T) {
 	s := workspaceSeedAdoptScript("/s", "sess/branch", "", "https://github.com/acme/widgets.git", "")
 	for _, want := range []string{
-		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
 		"core.hooksPath=/dev/null", "core.fsmonitor=false", "submodule.recurse=false",
 		"config --file \"$cfg\" --list --show-origin",
 		"core.repositoryformatversion|core.filemode|core.bare|core.worktree",
