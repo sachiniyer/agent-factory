@@ -181,6 +181,68 @@ func TestNoteDispatchNoticeRecordsOnceEver(t *testing.T) {
 	assert.ErrorIs(t, err, ErrNotFound)
 }
 
+// PublishDispatchNotice is the sweep's atomic gate: the daemon snapshots
+// OpenDispatches() outside the lock, so a finish (or a re-dispatch) can
+// retire the snapshot before the notice writes. The publish must re-check
+// under the store lock and refuse a stale snapshot — a stale notice over a
+// reported finish is exactly the mis-framing this op exists to kill (Codex
+// on #8254).
+func TestPublishDispatchNoticeRefusesAStaleSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	s := openAt(t, dir, time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC))
+	d := openTestDispatch(t, s, "sid-w1", "w1", "coord", DispatchViaCreate)
+
+	// The healthy publish: still this session's open record, unmarked.
+	notice := func() Message {
+		return Message{From: "daemon", To: "coord", Type: TypeStatus,
+			Recipients: []string{"coord"}, Subject: "s", Body: "b", ReplyTo: d.ID}
+	}
+	stored, published, err := s.PublishDispatchNotice(d.SessionID, d.ID, DispatchNoticeIdle, notice())
+	require.NoError(t, err)
+	require.True(t, published)
+	assert.Equal(t, d.ID, stored.ReplyTo)
+
+	// A second publish reports unmarked-and-false rather than double-sending.
+	_, published, err = s.PublishDispatchNotice(d.SessionID, d.ID, DispatchNoticeIdle, notice())
+	require.NoError(t, err)
+	assert.False(t, published, "the once-ever mark gates")
+
+	// The STALE snapshot: a finish lands (the worker reported), then the
+	// sweep's pre-finish snapshot tries to publish an ended notice — the
+	// store must refuse because d is no longer the session's open record.
+	_, closed, err := s.FinishDispatch(d.SessionID, string(TypeDone), "report-1")
+	require.NoError(t, err)
+	require.True(t, closed)
+	_, published, err = s.PublishDispatchNotice(d.SessionID, d.ID, DispatchNoticeEnded, notice())
+	require.NoError(t, err)
+	assert.False(t, published, "a finished dispatch must not take a late ended notice")
+
+	// Same protection against a SUPERSEDED snapshot: a re-dispatch opened a
+	// newer record — the old snapshot's notice must not land on the new lane.
+	d2, opened, err := s.OpenDispatch(Dispatch{SessionID: "sid-w2", Title: "w2", ReportTo: "coord", Via: DispatchViaSendPrompt})
+	require.NoError(t, err)
+	require.True(t, opened)
+	d3, err := s.Redispatch(Dispatch{SessionID: "sid-w2", Title: "w2", ReportTo: "coord", Via: DispatchViaBrief})
+	require.NoError(t, err)
+	require.NotEqual(t, d2.ID, d3.ID)
+	_, published, err = s.PublishDispatchNotice(d2.SessionID, d2.ID, DispatchNoticeIdle, notice())
+	require.NoError(t, err)
+	assert.False(t, published, "a superseded dispatch must not take its notice on the new lane")
+
+	// …but the CURRENT record can.
+	_, published, err = s.PublishDispatchNotice(d3.SessionID, d3.ID, DispatchNoticeIdle, notice())
+	require.NoError(t, err)
+	assert.True(t, published)
+
+	// Refusals on nonsense input.
+	_, published, err = s.PublishDispatchNotice("sid-w2", d3.ID, "bogus", notice())
+	assert.Error(t, err)
+	assert.False(t, published)
+	_, published, err = s.PublishDispatchNotice("sid-nobody", "ghost", DispatchNoticeIdle, notice())
+	require.NoError(t, err)
+	assert.False(t, published)
+}
+
 func TestDispatchEventsSurviveCompaction(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)

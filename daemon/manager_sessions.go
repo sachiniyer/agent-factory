@@ -555,6 +555,17 @@ func (m *Manager) sendPromptGuarded(req SendPromptRequest, guard func(inst *sess
 		return session.PromptCouldNotConfirm, notAttempted(fmt.Errorf(
 			"target session %q still owes the teardown of the runtime its rebuilt worktree replaced; prompt not delivered; its recovery retries on its own", req.Title))
 	}
+	// Every refusal above ran, so the send is about to transport: a send from
+	// another session or a task opens the target's dispatch HERE — before the
+	// byte crosses, on the resolved project and instance (never the request's
+	// optional scope, which an unscoped send leaves empty). Opening first is
+	// the ordering the completion contract needs (Codex on #8254): a finish
+	// landing mid-transport closes THIS record rather than reporting
+	// unlinked, and no post-send gap can mint an open dispatch behind a
+	// completion that already ran. If the transport then proves nothing
+	// arrived, the record this send opened is retired below — a pre-existing
+	// dispatch is never this send's to close.
+	dispatch, dispatchOpened := m.openSendDispatch(repoID, instance, req)
 	// Deliver through the agent-server (#1592 Phase 2 PR4), not the tmux-shaped
 	// Backend method — the daemon's delivery path is runtime-agnostic. SendPrompt
 	// is the reliable command path automated deliveries need. This crosses the
@@ -571,6 +582,9 @@ func (m *Manager) sendPromptGuarded(req SendPromptRequest, guard func(inst *sess
 	// honest could-not-confirm instead of waiting for the status poll.
 	if perr := m.persistSettlement(repoID, key, instance); perr != nil {
 		m.warn().Printf("prompt delivery evidence for %q: %v", instance.Title, perr)
+	}
+	if dispatchOpened && dispatchUndelivered(status, err) {
+		m.closeUndeliveredDispatch(repoID, dispatch.ID)
 	}
 	if err != nil {
 		// The adoption-discharge refusal is the ONE send-path error that is not

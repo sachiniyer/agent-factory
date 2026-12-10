@@ -20,6 +20,7 @@ package daemon
 
 import (
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/rpc"
 	"reflect"
@@ -265,57 +266,128 @@ func TestFinishDispatch_BadReportKeepsDispatch(t *testing.T) {
 
 // --- the open edges -------------------------------------------------------------
 
-// A send-prompt from a session or a task opens a dispatch on the target;
-// the same edge from nobody (a human's send-prompt, a bare DeliverPrompt)
-// opens nothing, and a second session-prompt to a working lane does not
-// displace the open one — steering stays inside the dispatch.
-func TestNoteSendDispatch_OpensOnlyForSessionOrTaskSenders(t *testing.T) {
+// The create edge: a session created WITH A PROMPT opens a dispatch only
+// when a session, a sandbox stamp, or a task id claimed the create — a
+// human's own create never dispatches even when it carries a prompt, and
+// TaskOrigin alone (daemon-internal automation) claims nothing.
+func TestNoteCreateDispatch_OpensOnlyForClaimedPromptedCreates(t *testing.T) {
+	f := newMailFixture(t)
+	data := func(title string) session.InstanceData {
+		inst := f.mkReportSession(t, f.repoA, title, "")
+		d := inst.ToInstanceData()
+		d.ReportTo = "me"
+		return d
+	}
+
+	// A human create with a prompt: no claim — no dispatch.
+	humanData := data("human-create")
+	f.mgr.noteCreateDispatch(f.repoA, humanData, CreateSessionRequest{Prompt: "work"})
+	f.assertNoDispatch(t, f.repoA, humanData.ID)
+
+	// Daemon-internal automation: TaskOrigin with no TaskID is not a claim.
+	autoData := data("auto-create")
+	f.mgr.noteCreateDispatch(f.repoA, autoData, CreateSessionRequest{Prompt: "work", TaskOrigin: true})
+	f.assertNoDispatch(t, f.repoA, autoData.ID)
+
+	// A session-claimed create with a prompt opens.
+	instSess := f.mkReportSession(t, f.repoA, "sess-create", "me")
+	f.mgr.noteCreateDispatch(f.repoA, instSess.ToInstanceData(), CreateSessionRequest{Prompt: "work", SessionID: f.me.ID})
+	d := f.mustDispatch(t, f.repoA, instSess.ID)
+	assert.Equal(t, mail.DispatchViaCreate, d.Via)
+	assert.Equal(t, "me", d.ReportTo)
+
+	// A task-spawned create with a prompt opens.
+	instTask := f.mkReportSession(t, f.repoA, "task-create", "me")
+	f.mgr.noteCreateDispatch(f.repoA, instTask.ToInstanceData(), CreateSessionRequest{Prompt: "work", TaskOrigin: true, TaskID: "task9"})
+	f.mustDispatch(t, f.repoA, instTask.ID)
+
+	// No prompt on the create — nothing to answer for.
+	instIdle := f.mkReportSession(t, f.repoA, "noprompt-create", "me")
+	f.mgr.noteCreateDispatch(f.repoA, instIdle.ToInstanceData(), CreateSessionRequest{SessionID: f.me.ID})
+	f.assertNoDispatch(t, f.repoA, instIdle.ID)
+}
+
+// A send-prompt from a session or a task opens a dispatch on the resolved
+// target; the same edge from nobody (a human's send-prompt, a bare
+// DeliverPrompt) opens nothing, and a second session-prompt to a working
+// lane does not displace the open one — steering stays inside the dispatch.
+func TestOpenSendDispatch_OpensOnlyForSessionOrTaskSenders(t *testing.T) {
 	f := newMailFixture(t)
 
 	// Human send-prompt: no claim — no dispatch.
-	f.mgr.noteSendDispatch(f.repoA, "peer", DeliverPromptRequest{Title: "peer"})
+	f.mgr.openSendDispatch(f.repoA, f.peer, SendPromptRequest{Title: "peer"})
+	f.assertNoDispatch(t, f.repoA, f.peer.ID)
+
+	// Daemon-internal automation (the account-handoff report) carries
+	// TaskOrigin with NO TaskID — machinery noise, not a task delivery.
+	f.mgr.openSendDispatch(f.repoA, f.peer, SendPromptRequest{TaskOrigin: true})
 	f.assertNoDispatch(t, f.repoA, f.peer.ID)
 
 	// A session's send-prompt opens the target's dispatch.
-	f.mgr.noteSendDispatch(f.repoA, "peer", DeliverPromptRequest{Title: "peer", SessionID: f.me.ID})
+	_, opened := f.mgr.openSendDispatch(f.repoA, f.peer, SendPromptRequest{SessionID: f.me.ID})
+	assert.True(t, opened)
 	d := f.mustDispatch(t, f.repoA, f.peer.ID)
 	assert.Equal(t, mail.DispatchViaSendPrompt, d.Via)
 	assert.Equal(t, "human", d.ReportTo, "peer's effective report_to is the projection: no stored value, no parent")
 
 	// A task-origin send-prompt also opens — on a lane holding none.
-	f.mgr.noteSendDispatch(f.repoA, "lurker", DeliverPromptRequest{Title: "lurker", TaskOrigin: true, TaskID: "task9"})
+	_, opened = f.mgr.openSendDispatch(f.repoA, f.lurker, SendPromptRequest{TaskOrigin: true, TaskID: "task9"})
+	assert.True(t, opened)
 	d2 := f.mustDispatch(t, f.repoA, f.lurker.ID)
 	assert.Equal(t, mail.DispatchViaSendPrompt, d2.Via)
 
-	// A second session-prompt to peer must NOT supersede the open dispatch.
-	f.mgr.noteSendDispatch(f.repoA, "peer", DeliverPromptRequest{Title: "peer", SessionID: f.me.ID})
-	d3 := f.mustDispatch(t, f.repoA, f.peer.ID)
+	// A second session-prompt to peer must NOT supersede the open dispatch —
+	// opened=false hands the caller the pre-existing record.
+	d3, opened := f.mgr.openSendDispatch(f.repoA, f.peer, SendPromptRequest{SessionID: f.me.ID})
+	assert.False(t, opened)
 	assert.Equal(t, d.ID, d3.ID, "steering a mid-job lane keeps its dispatch")
 }
 
-// The plain SendPrompt path (af sessions send-prompt without --create)
-// carries the same claim and opens the same dispatch — including when the
-// target is addressed by stable ID (broadcast/web shape).
-func TestNoteSendPromptDispatch_PlainSendOpens(t *testing.T) {
+// The send edge resolves on the resolved instance, not the request's scope —
+// an unscoped send (empty RepoID, resolved by sendPromptGuarded) still
+// records on the session it reached (Codex on #8254).
+func TestOpenSendDispatch_UsesResolvedInstanceNotRequestScope(t *testing.T) {
 	f := newMailFixture(t)
 
-	// Claim-less send: no dispatch.
-	f.mgr.noteSendPromptDispatch(f.repoA, SendPromptRequest{Title: "peer", RepoID: f.repoA})
+	// Request carries no repo id — the resolution already happened.
+	_, opened := f.mgr.openSendDispatch(f.repoA, f.peer, SendPromptRequest{SessionID: f.me.ID})
+	assert.True(t, opened)
+	f.mustDispatch(t, f.repoA, f.peer.ID)
+
+	// A nil instance (resolution failed) opens nothing.
+	_, opened = f.mgr.openSendDispatch(f.repoA, nil, SendPromptRequest{SessionID: f.me.ID})
+	assert.False(t, opened)
+}
+
+// A send that provably delivered nothing retires only the dispatch IT
+// opened — closeUndeliveredDispatch by dispatch id — while an ambiguous
+// verdict keeps it, and a dispatch the send did not open is never its to
+// close (Codex on #8254: an unopened/delivered send must not mint or
+// strand records).
+func TestDispatchUndelivered_ClosesOnlyWhatThisSendOpened(t *testing.T) {
+	f := newMailFixture(t)
+
+	// This send opens the dispatch.
+	d, opened := f.mgr.openSendDispatch(f.repoA, f.peer, SendPromptRequest{SessionID: f.me.ID})
+	assert.True(t, opened)
+
+	// The not-delivered verdict retires exactly this dispatch.
+	assert.True(t, dispatchUndelivered(session.PromptNotDelivered, nil))
+	f.mgr.closeUndeliveredDispatch(f.repoA, d.ID)
 	f.assertNoDispatch(t, f.repoA, f.peer.ID)
 
-	// Session-claimed send by title.
-	f.mgr.noteSendPromptDispatch(f.repoA, SendPromptRequest{Title: "peer", RepoID: f.repoA, SessionID: f.me.ID})
-	d := f.mustDispatch(t, f.repoA, f.peer.ID)
-	assert.Equal(t, mail.DispatchViaSendPrompt, d.Via)
+	// An ambiguous verdict keeps the dispatch.
+	assert.False(t, dispatchUndelivered(session.PromptSentUnverified, nil))
+	assert.False(t, dispatchUndelivered(session.PromptDelivered, nil))
+	d2, opened := f.mgr.openSendDispatch(f.repoA, f.peer, SendPromptRequest{SessionID: f.me.ID})
+	assert.True(t, opened)
+	assert.False(t, dispatchUndelivered(session.PromptCouldNotConfirm, fmt.Errorf("socket reply lost")))
 
-	// By stable ID (broadcast/web shape).
-	f.mgr.noteSendPromptDispatch(f.repoA, SendPromptRequest{ID: f.lurker.ID, RepoID: f.repoA, SessionID: f.me.ID})
-	d2 := f.mustDispatch(t, f.repoA, f.lurker.ID)
-	assert.Equal(t, mail.DispatchViaSendPrompt, d2.Via)
-
-	// Unknown target ID: nothing opens.
-	f.mgr.noteSendPromptDispatch(f.repoA, SendPromptRequest{ID: "ghost-id", RepoID: f.repoA, SessionID: f.me.ID})
-	f.assertNoDispatch(t, f.repoA, "ghost-id")
+	// A second send into the working lane does not own the record: even on a
+	// proven-miss verdict it must not close the pre-existing dispatch.
+	_, opened = f.mgr.openSendDispatch(f.repoA, f.peer, SendPromptRequest{SessionID: f.me.ID})
+	assert.False(t, opened)
+	assert.Equal(t, d2.ID, f.mustDispatch(t, f.repoA, f.peer.ID).ID)
 }
 
 // THE SOCKET HALF (Codex P1 on #8254): CallMail gates on mailMethods, but

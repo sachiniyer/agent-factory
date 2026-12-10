@@ -365,7 +365,7 @@ func (m *Manager) deliverPromptWithOutcome(req DeliverPromptRequest) (string, se
 		}
 		send := SendPromptRequest{
 			Title: req.Title, RepoID: repo.ID, Prompt: req.Prompt, TaskOrigin: req.TaskOrigin,
-			TaskID: req.TaskID,
+			TaskID: req.TaskID, SessionID: req.SessionID,
 		}
 		var guard func(*session.Instance, string) error
 		if req.SandboxOwner != "" {
@@ -379,9 +379,6 @@ func (m *Manager) deliverPromptWithOutcome(req DeliverPromptRequest) (string, se
 			}
 			return "", session.PromptCouldNotConfirm, false, session.InstanceData{}, err
 		}
-		// The prompt landed: a send from another session or a task opens the
-		// target's dispatch (#8235 PR 4).
-		m.noteSendDispatch(repo.ID, req.Title, req)
 		return "sent", deliveryStatus, false, session.InstanceData{}, nil
 	}
 
@@ -423,7 +420,7 @@ func (m *Manager) deliverPromptWithOutcome(req DeliverPromptRequest) (string, se
 			}
 			deliveryStatus, serr := m.SendPromptWithStatus(SendPromptRequest{
 				Title: req.Title, RepoID: repo.ID, Prompt: req.Prompt, TaskOrigin: req.TaskOrigin,
-				TaskID: req.TaskID,
+				TaskID: req.TaskID, SessionID: req.SessionID,
 			})
 			if serr != nil {
 				if errors.Is(serr, errTargetLimitReached) {
@@ -431,7 +428,6 @@ func (m *Manager) deliverPromptWithOutcome(req DeliverPromptRequest) (string, se
 				}
 				return "", session.PromptCouldNotConfirm, false, session.InstanceData{}, serr
 			}
-			m.noteSendDispatch(repo.ID, req.Title, req)
 			return "sent", deliveryStatus, false, session.InstanceData{}, nil
 		}
 		// A committed auto-create (#3357) provisioned a sandbox it could not

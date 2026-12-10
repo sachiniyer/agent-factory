@@ -10,7 +10,9 @@ package daemon
 //   - a session created WITH A PROMPT by another session or a task
 //     (noteCreateDispatch, run once the create commits);
 //   - a live session that received a send-prompt from another session or a
-//     task (noteSendDispatch, run after the prompt lands);
+//     task (openSendDispatch, run inside sendPromptGuarded before the
+//     prompt transports — opening first is the ordering the completion
+//     race needs);
 //   - a worker's report_to mailing it a new brief — type=message only —
 //     which supersedes the open dispatch and starts a new one, so a lane
 //     can be reused (noteMailBriefs).
@@ -34,6 +36,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -46,6 +49,7 @@ import (
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/mail"
 	"github.com/sachiniyer/agent-factory/session"
+	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
 // dispatchIdleNoticeAfter is how long an open dispatch's session must sit
@@ -85,7 +89,10 @@ func (m *Manager) noteCreateDispatch(repoID string, data session.InstanceData, r
 	if req.Prompt == "" {
 		return
 	}
-	if req.SessionID == "" && req.createdBySandbox == "" && !req.TaskOrigin && req.TaskID == "" {
+	// Session claim, sandbox stamp, or task id — TaskOrigin ALONE is not a
+	// claim: every task delivery carries TaskID, and TaskOrigin by itself
+	// only marks daemon-internal automation (same rule as openSendDispatch).
+	if req.SessionID == "" && req.createdBySandbox == "" && req.TaskID == "" {
 		return
 	}
 	if data.ID == "" || data.ReportTo == "" {
@@ -99,58 +106,79 @@ func (m *Manager) noteCreateDispatch(repoID string, data session.InstanceData, r
 	})
 }
 
-// noteSendDispatch opens a dispatch on a live session that just took a
-// send-prompt from another session or a task — the "send-prompt from another
-// session" edge, on the DeliverPrompt path. Unlike the brief edge it never
-// supersedes: steering a mid-job worker keeps it inside the dispatch it is
-// already owed.
-func (m *Manager) noteSendDispatch(repoID, title string, req DeliverPromptRequest) {
-	if req.SessionID == "" && !req.TaskOrigin && req.TaskID == "" {
-		return
+// openSendDispatch records the send edge's dispatch on the RESOLVED target
+// BEFORE its prompt transports — the "send-prompt from another session or a
+// task" edge, run inside sendPromptGuarded for every transport path (#8235
+// PR 4). Opening first is the ordering the completion race needs (Codex on
+// #8254): a finish landing while the prompt is in flight closes THIS record
+// rather than reporting unlinked, and nothing can leave an open dispatch
+// behind a completion that already ran. It never supersedes — steering a
+// mid-job lane keeps the record it owes — and the resolved instance (never
+// the request's optional repo/title spelling) keys the record, so an
+// unscoped or id-addressed send records on the session it actually reached.
+//
+// Returns the store's dispatch and whether THIS send opened it. The caller
+// closes the record back only when the send provably delivered nothing
+// (dispatchUndelivered): a pre-existing dispatch is never this send's to
+// retire, and an ambiguous verdict keeps its record because the work may
+// have landed.
+//
+// Failures are logged, never returned: the prompt is the payload and
+// bookkeeping must not strand it.
+func (m *Manager) openSendDispatch(repoID string, inst *session.Instance, req SendPromptRequest) (mail.Dispatch, bool) {
+	// The claim: a session's send carries SessionID; a task delivery carries
+	// TaskID. TaskOrigin ALONE is not a claim — it also marks daemon-internal
+	// automation that is not a task delivery (the account-handoff report),
+	// and machinery noise must never dispatch a lane.
+	if req.SessionID == "" && req.TaskID == "" {
+		return mail.Dispatch{}, false
 	}
-	m.mu.Lock()
-	inst := m.instances[daemonInstanceKey(repoID, title)]
-	m.mu.Unlock()
-	m.openSendDispatch(repoID, inst)
-}
-
-// noteSendPromptDispatch is the same edge on the plain SendPrompt path — `af
-// sessions send-prompt` without --create never touches DeliverPrompt, so its
-// own hook lands the open here (Codex on #8254). The caller claim travels as
-// SendPromptRequest.SessionID, stamped by the CLI from its own pane the same
-// way create's is.
-func (m *Manager) noteSendPromptDispatch(repoID string, req SendPromptRequest) {
-	if req.SessionID == "" && !req.TaskOrigin && req.TaskID == "" {
-		return
-	}
-	var inst *session.Instance
-	m.mu.Lock()
-	if req.ID != "" {
-		for key, candidate := range m.instances {
-			rid, _ := splitDaemonInstanceKey(key)
-			if rid == repoID && candidate.ID == req.ID {
-				inst = candidate
-				break
-			}
-		}
-	} else {
-		inst = m.instances[daemonInstanceKey(repoID, req.Title)]
-	}
-	m.mu.Unlock()
-	m.openSendDispatch(repoID, inst)
-}
-
-// openSendDispatch records the send-prompt open on the resolved target —
-// idempotently: a session already mid-dispatch keeps the record it owes.
-func (m *Manager) openSendDispatch(repoID string, inst *session.Instance) {
 	if inst == nil || inst.ID == "" {
-		return
+		return mail.Dispatch{}, false
 	}
 	data := inst.ToInstanceData()
-	m.openDispatchFor(repoID, mail.Dispatch{
+	box, err := m.mailStoreFor(repoID)
+	if err != nil {
+		log.WarningLog.Printf("mail dispatch: cannot open %q's mailbox for a dispatch record: %v", repoID, err)
+		return mail.Dispatch{}, false
+	}
+	d, opened, err := box.store.OpenDispatch(mail.Dispatch{
 		SessionID: inst.ID, Title: data.Title,
 		ReportTo: m.effectiveReportTo(repoID, data), Via: mail.DispatchViaSendPrompt,
 	})
+	if err != nil {
+		log.WarningLog.Printf("mail dispatch: could not record a dispatch for %q: %v", data.Title, err)
+		return mail.Dispatch{}, false
+	}
+	return d, opened
+}
+
+// dispatchUndelivered reports whether the transport PROVED nothing arrived:
+// the nil-error PromptNotDelivered verdict, or the two send-path errors the
+// delivery layer classifies as "no byte reached a pane"
+// (ErrDischargeRefusedDelivery, tmux.ErrSessionGone). Every other outcome —
+// a wire error, SentUnverified, CouldNotConfirm — is ambiguous and keeps the
+// dispatch, because the work may have landed and its notices stay honest.
+func dispatchUndelivered(status session.PromptDeliveryStatus, err error) bool {
+	if err == nil {
+		return status == session.PromptNotDelivered
+	}
+	return errors.Is(err, session.ErrDischargeRefusedDelivery) || errors.Is(err, tmux.ErrSessionGone)
+}
+
+// closeUndeliveredDispatch retires the record a just-sent prompt opened when
+// the transport proved nothing arrived — finished "undelivered", silently:
+// the sweep only notices OPEN dispatches, and a prompt that never landed
+// owes its dispatcher no report.
+func (m *Manager) closeUndeliveredDispatch(repoID, dispatchID string) {
+	box, err := m.mailStoreFor(repoID)
+	if err != nil {
+		log.WarningLog.Printf("mail dispatch: cannot open %q's mailbox to retire an undelivered send's dispatch: %v", repoID, err)
+		return
+	}
+	if _, _, err := box.store.CloseDispatch(dispatchID, mail.DispatchFinishUndelivered, ""); err != nil {
+		log.WarningLog.Printf("mail dispatch: could not close an undelivered send's dispatch %q: %v", dispatchID, err)
+	}
 }
 
 // briefRedisps computes the re-dispatches a type=message carries: each
@@ -493,7 +521,11 @@ func (m *Manager) sendDispatchEndedNotice(repoID string, box *mailBox, d mail.Di
 		m.closeEndedDispatch(box, d, d.EndedNoticeID)
 		return
 	}
-	stored, err := box.store.Append(mail.Message{
+	// The snapshot check raced nothing yet — but a finish can land between
+	// OpenDispatches() and this append. PublishDispatchNotice re-checks
+	// "still this session's open record, still unmarked" under the store
+	// lock, so a stale snapshot can never publish over a reported finish.
+	stored, published, err := box.store.PublishDispatchNotice(d.SessionID, d.ID, mail.DispatchNoticeEnded, mail.Message{
 		From:       "daemon",
 		To:         d.ReportTo,
 		Type:       mail.TypeFailed,
@@ -504,6 +536,9 @@ func (m *Manager) sendDispatchEndedNotice(repoID string, box *mailBox, d mail.Di
 	})
 	if err != nil {
 		log.WarningLog.Printf("mail dispatch: cannot send ended notice for %q: %v", d.Title, err)
+		return
+	}
+	if !published {
 		return
 	}
 	m.mailSignal(repoID)
@@ -525,9 +560,13 @@ func (m *Manager) closeEndedDispatch(box *mailBox, d mail.Dispatch, noticeMessag
 }
 
 // sendDispatchIdleNotice mails the one "idle without done" status the
-// dispatch may ever carry — from `daemon` to report_to — and marks it sent.
+// dispatch may ever carry — from `daemon` to report_to. The append and the
+// once-ever mark land in PublishDispatchNotice's one lock, re-validated
+// against the still-open record (Codex on #8254), so a finish that raced
+// the sweep's snapshot cannot be followed by a notice about the lane it
+// just closed.
 func (m *Manager) sendDispatchIdleNotice(repoID string, box *mailBox, d mail.Dispatch) {
-	stored, err := box.store.Append(mail.Message{
+	_, published, err := box.store.PublishDispatchNotice(d.SessionID, d.ID, mail.DispatchNoticeIdle, mail.Message{
 		From:       "daemon",
 		To:         d.ReportTo,
 		Type:       mail.TypeStatus,
@@ -541,8 +580,8 @@ func (m *Manager) sendDispatchIdleNotice(repoID string, box *mailBox, d mail.Dis
 		log.WarningLog.Printf("mail dispatch: cannot send idle notice for %q: %v", d.Title, err)
 		return
 	}
-	m.mailSignal(repoID)
-	if _, err := box.store.NoteDispatchNotice(d.ID, mail.DispatchNoticeIdle, stored.ID); err != nil {
-		log.WarningLog.Printf("mail dispatch: cannot mark idle notice for %q: %v", d.Title, err)
+	if !published {
+		return
 	}
+	m.mailSignal(repoID)
 }

@@ -421,6 +421,54 @@ func (s *Store) AppendWithDispatches(m Message, ds []Dispatch) (Message, error) 
 	return stored, werr
 }
 
+// DispatchFinishUndelivered is the close a just-opened dispatch gets when
+// the send that opened it provably never delivered — distinct from "ended"
+// (the session outlives the send) and from the worker finishes: nobody was
+// ever dispatched, so the record simply stops holding the lane open.
+const DispatchFinishUndelivered = "undelivered"
+
+// PublishDispatchNotice is the sweep's atomic "still the open dispatch?"
+// gate (Codex on #8254): the daemon snapshots OpenDispatches() outside the
+// store lock, so a finish or re-dispatch can retire the snapshot before the
+// notice writes. Under s.mu this re-checks that the session's CURRENT open
+// dispatch is still this id and the notice kind is still unmarked — then
+// appends the notice message and records its mark in the same critical
+// section FinishWithReport and AppendWithDispatches share. A stale or
+// already-marked snapshot publishes nothing: false, nil error.
+func (s *Store) PublishDispatchNotice(sessionID, dispatchID, notice string, m Message) (Message, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	id, ok := s.openBySession[sessionID]
+	if !ok || id != dispatchID {
+		return Message{}, false, nil
+	}
+	d := s.dispatches[id]
+	switch notice {
+	case DispatchNoticeEnded, DispatchNoticeIdle:
+	default:
+		return Message{}, false, fmt.Errorf("%w: dispatch notice %q", ErrInvalidAddress, notice)
+	}
+	if d.noticeMarked(notice) {
+		return Message{}, false, nil
+	}
+	stored, err := s.appendMessageLocked(m)
+	if err != nil {
+		return Message{}, false, err
+	}
+	at := s.now().UTC()
+	werr := s.appendDispatchEvent(dispatchEvent{
+		V: logVersion, Kind: kindDispatchNotice, ID: dispatchID,
+		Notice: notice, MessageID: stored.ID, At: at,
+	})
+	if werr != nil {
+		// Same landed-write contract as NoteDispatchNotice: the index fold
+		// already applied what the file holds — report the mark's real state
+		// so the caller never double-sends off a false "unrecorded".
+		return stored, d.noticeMarked(notice), werr
+	}
+	return stored, true, nil
+}
+
 // FinishWithReport is the completion contract's one-lock form: it stamps
 // reply_to with the session's open dispatch, appends the report, then closes
 // that dispatch as `finish` carrying the report's id — all under s.mu, so

@@ -58,9 +58,6 @@ func (s *controlServer) sendPrompt(req SendPromptRequest, resp *SendPromptRespon
 	if err != nil {
 		return err
 	}
-	// The prompt landed: a send from another session or a task opens the
-	// target's dispatch — the completion contract's send edge (#8235 PR 4).
-	s.manager.noteSendPromptDispatch(req.RepoID, req)
 	resp.OK = true
 	resp.Status = status
 	return nil
