@@ -283,6 +283,11 @@ type SendPromptRequest struct {
 	// loopback only — excluded from HTTP/JSON so a client cannot claim a
 	// task's verdict.
 	TaskID string `json:"-"`
+	// SessionID is the caller's session claim, same shape and resolution as
+	// DeliverPromptRequest.SessionID (#8235 PR 4): a send-prompt run inside
+	// another session's pane opens a dispatch on its target — the completion
+	// contract's send edge. Empty for the operator's own send.
+	SessionID string `json:"session_id,omitempty"`
 }
 
 type SendPromptResponse struct {

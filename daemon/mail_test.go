@@ -67,7 +67,7 @@ func (f *mailFixture) persistRows(t *testing.T, repoID string, insts ...*session
 	t.Helper()
 	var data []session.InstanceData
 	for _, i := range insts {
-		data = append(data, session.InstanceData{ID: i.ID, Title: i.Title, Path: f.repoPath, Status: session.Running})
+		data = append(data, session.InstanceData{ID: i.ID, Title: i.Title, Path: f.repoPath, Status: session.Running, ReportTo: i.ToInstanceData().ReportTo})
 	}
 	raw, err := json.Marshal(data)
 	require.NoError(t, err)

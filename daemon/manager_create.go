@@ -482,6 +482,14 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 	data := dispatchData(instance)
 	conversationToken := instance.AgentRuntimeToken()
 
+	// The completion contract (#8235 PR 4): a claimed, prompt-carrying create
+	// whose prompt was not PROVEN undelivered owes a dispatch (Codex on
+	// #8254). The mailbox resolves OUTSIDE the commit critical section so
+	// its open/load cost never runs under m.mu; the record itself lands
+	// inside it, before the worker becomes resolvable, so a FinishDispatch
+	// can never beat the record it must reference.
+	dispatchBox := m.createDispatchBox(repo.ID, req, data)
+
 	// Register the in-memory instance and persist it to disk inside the
 	// same critical section. The daemon refresh loop rebuilds
 	// session.Instance objects from disk for any key it does not already
@@ -507,6 +515,13 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 		// therefore never observe a newly created root without also seeing that
 		// its initial conversation capture is still pending.
 		m.startConversationCaptureLocked(repo.ID, key, instance, conversationCapture, conversationToken)
+		// The dispatch record lands in this same section: a worker whose
+		// prompt landed before registration can call FinishDispatch the
+		// moment its session resolves, and that resolution takes m.mu — so
+		// the record it must reply_to already exists or can never be seen.
+		if dispatchBox != nil {
+			m.recordCreateDispatch(dispatchBox, data)
+		}
 		return nil
 	}()
 	releaseLimitPublicationFence()
