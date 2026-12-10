@@ -127,19 +127,25 @@ func (w *sandboxWorkspace) restoreSessionBinaryLink(timeout time.Duration, befor
 // would take the worktree, the tmux server and the agent with it. The host's
 // own launch record is killed under the same check too: an agent-server the
 // row's pid field missed still owns the workspace either way.
-func (p *sandboxProvisioner) forceKillAgentServer() error {
+//
+// stopped reports whether the row's server was already signalled: once the
+// remotePID script succeeds the old server is gone, and a LATER failure —
+// the host record refusing to prove a pid — must not be read as "still
+// alive, safe to bind".
+func (p *sandboxProvisioner) forceKillAgentServer() (stopped bool, err error) {
 	afPath := p.sessionDir + "/" + sshAfBinaryName
 	if p.remotePID != "" {
 		out, err := p.Run(sshShortStepTimeout, remotePIDIdentityForceKillScript(p.remotePID, afPath, p.tokenRef), nil, true)
 		if err != nil {
-			return fmt.Errorf("the running agent-server could not be stopped for the upgrade: %s: %w", strings.TrimSpace(string(out)), err)
+			return false, fmt.Errorf("the running agent-server could not be stopped for the upgrade: %s: %w", strings.TrimSpace(string(out)), err)
 		}
+		stopped = true
 	}
 	out, err := p.Run(sshShortStepTimeout, remoteRecordedPIDForceKillScript(p.agentServerPIDPath(), p.remotePID, afPath, p.tokenRef), nil, true)
 	if err != nil {
-		return fmt.Errorf("the host's recorded agent-server could not be stopped for the upgrade: %s: %w", strings.TrimSpace(string(out)), err)
+		return stopped, fmt.Errorf("the host's recorded agent-server could not be stopped for the upgrade: %s: %w", strings.TrimSpace(string(out)), err)
 	}
-	return nil
+	return stopped, nil
 }
 
 // upgradeAgentServer replaces the live-but-skewed agent-server with the
@@ -168,15 +174,22 @@ func (p *sandboxProvisioner) upgradeAgentServer(expectedToken string, persist fu
 		p.adoptPending = wasPending
 		return fmt.Errorf("%w: the upgrade could not be recorded before the live server was stopped: %v", errAgentServerUpgradeSkipped, err)
 	}
-	if err := p.forceKillAgentServer(); err != nil {
+	stopped, err := p.forceKillAgentServer()
+	if err != nil {
 		// 75 (identity unprovable — kill refused) and 77 (the kill call
-		// itself failed) both mean the signal never left: the old server is
-		// still alive, so this is the same pre-stop posture as the skips
-		// above — bind the build it runs rather than fail the reattach over
-		// a retryable state. 78 stays hard: the signal DID leave and the
-		// process survived it, which is a different thing entirely.
+		// itself failed) mean the signal never left — but only when NO stop
+		// landed at all is the old server still alive to bind. Then this is
+		// the same pre-stop posture as the skips above, including restoring
+		// the adoption debt just persisted: nothing was spawned or stopped,
+		// so the row owes no adoption — leaving it recorded would make the
+		// next reattach run restart-adoption against the unchanged server
+		// and interrupt a task run for a runtime never replaced. 78 stays
+		// hard in either case: the signal DID leave and the process
+		// survived it, which is a different thing entirely.
 		var ee *exec.ExitError
-		if errors.As(err, &ee) && (ee.ExitCode() == 75 || ee.ExitCode() == 77) {
+		if errors.As(err, &ee) && (ee.ExitCode() == 75 || ee.ExitCode() == 77) && !stopped {
+			p.adoptPending = wasPending
+			_ = persist() // best-effort: the in-memory restore above is the half that must hold
 			return fmt.Errorf("%w: the running server refused or could not take the stop signal (exit %d) — it is still alive", errAgentServerUpgradeSkipped, ee.ExitCode())
 		}
 		return err

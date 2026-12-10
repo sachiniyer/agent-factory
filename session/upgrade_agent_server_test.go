@@ -226,6 +226,14 @@ func TestReattachBindsTheOldBuildWhenTheStopIsRefused(t *testing.T) {
 				assert.False(t, h.ran("echo relaunched"), "the old server was never stopped — no relaunch")
 				assert.NotNil(t, inst.remoteClient, "the still-alive old build binds")
 				assert.Equal(t, "4242", p.remotePID)
+				// Nothing was spawned or stopped, so the debt recorded
+				// before the stop attempt is rolled back — a stale
+				// adopt_pending would make the next reattach run
+				// restart-adoption against the unchanged server and
+				// interrupt a task run for a runtime never replaced.
+				assert.False(t, p.adoptPending)
+				assert.False(t, inst.backend.(*sandboxBackend).cleanup.AdoptPending,
+					"the durable record carries the restoration too")
 			} else {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tc.wantErr)
@@ -233,6 +241,25 @@ func TestReattachBindsTheOldBuildWhenTheStopIsRefused(t *testing.T) {
 			require.NotEmpty(t, h.killScripts, "the stop was attempted")
 		})
 	}
+}
+
+// The first force-kill landing (the row's own server stopped) and only the
+// host-recorded script then refusing is a PARTIAL stop: the old server is
+// dead, so degrading to "bind the old build" would bind a corpse. The
+// reattach must fail and let the next probe's crash path recover.
+func TestReattachFailsWhenTheRecordedStopIsRefusedAfterTheMainKill(t *testing.T) {
+	withDaemonVersion(t, "9.9.9")
+	inst, p, h := newLiveHost(t, agentServerProvedDead)
+	h.healthVersion = "1.0.0"
+	h.recordedKillExitCode = 75 // the first kill lands; only the record refuses
+	stageableBinary(t, p, h)
+
+	err := inst.ReattachSandbox()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "upgrade failed")
+	assert.False(t, h.ran("echo relaunched"), "no relaunch runs before the dead-server proof clears")
+	assert.Nil(t, inst.remoteClient, "a dead old server must not be bound")
+	require.Len(t, h.killScripts, 2, "both scripts ran: the main stop and the refused record check")
 }
 
 // A row that never recorded its launch cannot be safely replaced — it binds

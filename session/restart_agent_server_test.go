@@ -78,7 +78,10 @@ type crashedHost struct {
 	// script returns — a REAL *exec.ExitError produced by running sh — so a
 	// test can drive the refusal (75), kill-call failure (77) and
 	// survived-the-signal (78) exits the force-kill distinguishes.
-	killExitCode int
+	// recordedKillExitCode narrows that to the HOST-RECORDED script only
+	// (the one naming agent-server.pid), so a test can make the first kill
+	// land and the second refuse — the partial stop.
+	killExitCode, recordedKillExitCode int
 	// unameS/unameM are what the fake host's `uname -s; uname -m` answers.
 	// They default to THIS runner's platform spelled the way uname reports
 	// it: a hardcoded "Linux" on a darwin runner would probe a foreign
@@ -184,8 +187,12 @@ func newCrashedHost(t *testing.T, probe string) (*Instance, *sandboxProvisioner,
 			// assert WHICH signal the server got.
 			h.killScripts = append(h.killScripts, script)
 			h.events = append(h.events, "kill")
-			if h.killExitCode != 0 {
-				return nil, exec.Command("sh", "-c", fmt.Sprintf("exit %d", h.killExitCode)).Run()
+			code := h.killExitCode
+			if strings.Contains(script, "agent-server.pid") && h.recordedKillExitCode != 0 {
+				code = h.recordedKillExitCode
+			}
+			if code != 0 {
+				return nil, exec.Command("sh", "-c", fmt.Sprintf("exit %d", code)).Run()
 			}
 			return nil, nil
 		case strings.HasPrefix(script, "uname -s"):
