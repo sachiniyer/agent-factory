@@ -50,7 +50,9 @@ func TestParentTitleIndexSkipsIdlessRows(t *testing.T) {
 // daemon-side ignore of the unknown keys works the same direction: the
 // re-marshalled row carries no tree keys for an old reader to trip on.
 func TestInstanceDataOldRecordRoundTrips(t *testing.T) {
-	legacy := `{"id":"i1","title":"lone","path":"/repo","status":"idle"}`
+	// status is an int enum on disk — this is the exact shape a record
+	// written before the tree fields existed takes in instances.json.
+	legacy := `{"id":"i1","title":"lone","path":"/repo","status":1}`
 	var data InstanceData
 	require.NoError(t, json.Unmarshal([]byte(legacy), &data))
 	assert.Empty(t, data.ParentID)
