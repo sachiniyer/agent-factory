@@ -138,12 +138,12 @@ func (m *Manager) titlesCollide(a, b string) bool {
 // anything (#2415). Any new check belongs in one of the two halves rather than
 // inline here, so the pre-rename path picks it up automatically — a check added
 // only to this function is exactly how #2415 happened.
-func (m *Manager) validateTitleAvailableLocked(repoID, repoPath, title, program string, namespace runtimeNameNamespace, allowReserved bool, diskData []session.InstanceData, inPlace bool, remedyPath ...string) error {
+func (m *Manager) validateTitleAvailableLocked(repoID, repoPath, title, program string, namespace runtimeNameNamespace, diskData []session.InstanceData, inPlace bool, remedyPath ...string) error {
 	refusalPath := repoPath
 	if len(remedyPath) > 0 {
 		refusalPath = remedyPath[0]
 	}
-	if err := m.validateTitleShapeLocked(refusalPath, title, namespace, allowReserved); err != nil {
+	if err := m.validateTitleShapeLocked(refusalPath, title, namespace); err != nil {
 		return err
 	}
 	if err := m.findTitleRecordConflictLocked(repoID, repoPath, title, namespace, diskData); err != nil {
@@ -162,12 +162,12 @@ func (m *Manager) validateTitleAvailableLocked(repoID, repoPath, title, program 
 // It is not excluded from the tmux probe: archiving kills the session's pane, so
 // an archived row never owns a live tmux name, and anything the probe finds is a
 // genuine orphan the rename has no effect on.
-func (m *Manager) validateTitleClaimableLocked(repoID, repoPath, title, program string, namespace runtimeNameNamespace, allowReserved bool, diskData []session.InstanceData, ignore *session.Instance, inPlace bool, remedyPath ...string) error {
+func (m *Manager) validateTitleClaimableLocked(repoID, repoPath, title, program string, namespace runtimeNameNamespace, diskData []session.InstanceData, ignore *session.Instance, inPlace bool, remedyPath ...string) error {
 	refusalPath := repoPath
 	if len(remedyPath) > 0 {
 		refusalPath = remedyPath[0]
 	}
-	if err := m.validateTitleShapeLocked(refusalPath, title, namespace, allowReserved); err != nil {
+	if err := m.validateTitleShapeLocked(refusalPath, title, namespace); err != nil {
 		return err
 	}
 	return m.validateTitleNamespacesLocked(repoID, repoPath, title, program, namespace, diskData, ignore, inPlace)
@@ -175,7 +175,7 @@ func (m *Manager) validateTitleClaimableLocked(repoID, repoPath, title, program 
 
 // validateTitleShapeLocked rejects titles that are malformed for the selected
 // runtime namespace or reserved, independent of any existing session.
-func (m *Manager) validateTitleShapeLocked(repoPath, title string, namespace runtimeNameNamespace, allowReserved bool) error {
+func (m *Manager) validateTitleShapeLocked(repoPath, title string, namespace runtimeNameNamespace) error {
 	// Whitespace-only titles (e.g. "   ") are non-empty and so slip past a bare
 	// == "" check, creating sessions with effectively blank names (#973). Trim
 	// before the emptiness gate; the TUI naming flow applies the same check.
@@ -196,27 +196,6 @@ func (m *Manager) validateTitleShapeLocked(repoPath, title string, namespace run
 	// keep accepting Unicode titles.
 	if namespace == runtimeNamespaceRemoteHook && !session.RemoteHookTitleHasSpecificSlug(title) {
 		return fmt.Errorf("remote hook session title %q must retain at least one ASCII letter or digit after hook-name sanitization and truncation; add an ASCII component so it derives a specific hook name", title)
-	}
-	// The "root" title belongs to the daemon-managed root agent (#1106).
-	// Every creation path lands here — TUI, `af sessions create`, task
-	// spawns, DeliverPrompt auto-creates — so this single gate reserves the
-	// name everywhere. Only the daemon's own ensure loop passes
-	// allowReserved; title-base derivation (nextAvailableTitleLocked) never
-	// does, so a base of "root" skips to "root-2" instead of erroring.
-	//
-	// What is reserved is the NAME, not the spelling (#3732). The refusal asks
-	// session.ReservedTitleCollision, which also catches a title deriving the
-	// reserved tmux session name without looking like "root" — "ro ot", whose
-	// interior space toTmuxName deletes. That check belongs HERE, in the shape
-	// half, rather than in findTitleConflictLocked below: it compares against a
-	// constant rather than against any af record, so it is a refusal the
-	// archived-name-reuse rename can never clear, and validateTitleClaimableLocked
-	// must therefore see it too (#2415). The record scan still owns the other
-	// axis — a derived-name collision with an existing session, reserved or not.
-	if !allowReserved {
-		if err := session.ReservedTitleRefusalFor(title, repoPath); err != nil {
-			return err
-		}
 	}
 	return nil
 }

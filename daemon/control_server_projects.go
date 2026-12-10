@@ -16,8 +16,8 @@ import (
 
 // DeleteProject deletes a project (a repo grouping of sessions, #1735):
 // archive-then-remove, reversible. The manager archives every live session
-// (restorable), tears down in-place sessions (repo untouched), and drops the
-// repo's root_agents opt-in. It publishes one archived/killed event per affected
+// (restorable) and tears down in-place sessions (repo untouched). It publishes
+// one archived/killed event per affected
 // session — so every client's rail moves the sessions exactly as a per-session
 // archive/kill would — plus a projects-changed signal for clients keying a
 // projects view. On a partial failure it still publishes what DID happen before

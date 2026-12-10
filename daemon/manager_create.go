@@ -205,11 +205,7 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 		Program:                        req.Program,
 		Account:                        req.Account,
 		AccountSource:                  req.AccountSource,
-		ResumeConversation:             req.resumeConversation,
-		RestoreTabs:                    req.restoreTabs,
 		CreatedBySandbox:               req.createdBySandbox,
-		PendingRecreateNotice:          req.pendingRecreateNotice,
-		ConfigSnapshot:                 req.configSnapshot,
 		BranchPrefix:                   &frozenBranchPrefix,
 		ProvisionSessionEnvPassthrough: append([]string(nil), cfg.SessionEnvPassthrough...),
 		// Mints and revokes this session's credential, driven by the RUNTIME's
@@ -255,11 +251,6 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 		m.warn().Printf("create of session %q: could not journal the pending create (a crash-leftover would stay unprovable): %v", title, err)
 	}
 	instance, err := session.NewInstance(launchOpts)
-	if instance != nil && req.configSnapshot != nil {
-		// The create's reads answer from the snapshot primed before it (#7084);
-		// once the create returns, the session reads its config afresh.
-		defer instance.ReleaseConfigSnapshot()
-	}
 	// A create that does not finish must not leave a live credential behind
 	// (#3012 review). The mint happens INSIDE NewInstance, so a provisioning
 	// failure after it — or any later abandonment on this path — would otherwise
@@ -440,18 +431,6 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 	if instance.LimitReached() {
 		testHookCreateLimitObservedBeforePublication()
 	}
-	// A heal (the root-agent ensure loop replacing a record it just reaped) marks
-	// what became of the prior conversation, so a root that came back without its
-	// history says so on its row instead of only in the application log (#2629).
-	// Here, before the projection below, so the marker rides out on the create's
-	// own persist and EventSessionCreated rather than in a second write behind
-	// them. Never for an ordinary create: starting fresh is what those ARE.
-	if req.replacesReapedRecord {
-		outcome := instance.NoteRecreateContext()
-		if req.recreateOutcome != nil {
-			*req.recreateOutcome = outcome
-		}
-	}
 	data := instance.ToInstanceData()
 	conversationToken := instance.AgentRuntimeToken()
 
@@ -505,7 +484,7 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 	// by the ordinary lifecycle — KillSession and archive revoke it from here.
 	createCommitted = true
 	// Publish from the Manager, not only the control-server wrapper: task delivery
-	// and root-agent ensure call Manager.CreateSession directly. They announced the
+	// calls Manager.CreateSession directly. It announced the
 	// same pending row above and therefore must settle it on the same events plane.
 	m.publishEvent(agentproto.EventSessionCreated, data)
 
@@ -694,14 +673,6 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 	if deleting || m.projectDeleteMovedLocked(repo.ID, deleteSeq) {
 		return nil, "", nil, nil, projectDeleteRefusal(repo.ID, deleting)
 	}
-	// A root-agent create's own commit check, in this same section: the title
-	// reserved below is what DeleteProject's fence installation is serialized
-	// against (rootCommitRefusalLocked, #7182).
-	if req.rootCommitGuard != nil {
-		if err := req.rootCommitGuard(); err != nil {
-			return nil, "", nil, nil, err
-		}
-	}
 	if err := m.refreshLocked(); err != nil {
 		return nil, "", nil, nil, err
 	}
@@ -799,20 +770,20 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 		}
 		// And refuse for every other reason the rename cannot clear, still ahead
 		// of it (#2415). Freeing the title does not free an orphan tmux session of
-		// the same name, a hook slug another project owns, or the reserved "root"
-		// name — so validateTitleAvailableLocked below could refuse AFTER the
-		// rename had already relocated the archived worktree and rewritten its
-		// durable record, leaving exactly the state this function promises never to
+		// the same name or a hook slug another project owns — so
+		// validateTitleAvailableLocked below could refuse AFTER the rename had
+		// already relocated the archived worktree and rewritten its durable
+		// record, leaving exactly the state this function promises never to
 		// produce. Asking the record-independent half first turns those into
 		// side-effect-free refusals.
-		if err := m.refuseUnclaimableTitleReuseLocked(repo.ID, identityRoot, title, req.Program, nameNamespace, req.allowReserved, diskData, req.InPlace, workspace); err != nil {
+		if err := m.refuseUnclaimableTitleReuseLocked(repo.ID, identityRoot, title, req.Program, nameNamespace, diskData, req.InPlace, workspace); err != nil {
 			return nil, "", nil, nil, err
 		}
 		renamedArchived, err = m.renameArchivedForReuseLocked(repo.ID, identityRoot, title, req.Program, nameNamespace, &diskData)
 		if err != nil {
 			return nil, "", nil, nil, err
 		}
-		if err := m.validateTitleAvailableLocked(repo.ID, identityRoot, title, req.Program, nameNamespace, req.allowReserved, diskData, req.InPlace, workspace); err != nil {
+		if err := m.validateTitleAvailableLocked(repo.ID, identityRoot, title, req.Program, nameNamespace, diskData, req.InPlace, workspace); err != nil {
 			return nil, "", nil, nil, err
 		}
 	}

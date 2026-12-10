@@ -17,8 +17,7 @@ import (
 // must treat a value it does not know as "a non-global layer supplied this",
 // which is what keeps a future layer from breaking older clients.
 const (
-	// ScopeProject is a checked-in or legacy per-repo value, or a root_agent the
-	// project resolves itself (an ignored global, or a fail-closed profile).
+	// ScopeProject is a checked-in or legacy per-repo value.
 	ScopeProject = "project"
 	// ScopePersonal is the machine-local per-project layer.
 	ScopePersonal = "personal"
@@ -57,12 +56,8 @@ func EditorEntriesForRepo(repo *RepoContext, global *Config) (entries []ConfigEn
 	if err != nil {
 		return nil, "", err
 	}
-	values, err := RootAgentAwareResolution(resolved, repo.WorkspacePath(), false)
-	if err != nil {
-		return nil, "", err
-	}
-	byKey := make(map[string]ResolvedValue, len(values))
-	for _, v := range values {
+	byKey := make(map[string]ResolvedValue, len(resolved.Resolution))
+	for _, v := range resolved.Resolution {
 		byKey[v.Key] = v
 	}
 	entries = ManifestWithValues(global)
@@ -88,16 +83,10 @@ func editorEntryScope(rv ResolvedValue) string {
 	if PersonalBranchPrefixIgnored(rv) {
 		return ScopePersonalIgnored
 	}
-	// The project decided its own root_agent: the global table is dropped
-	// (unregistered, no legacy entry) or the profile failed closed. Either way
-	// the global value is not what applies here.
-	if rv.Key == "root_agent" && (RootAgentValueFailsClosed(rv) || RootAgentValueHasIgnoredGlobal(rv)) {
-		return ScopeProject
-	}
 	project, personal := false, false
 	mark := func(layer string) {
 		switch layer {
-		case SourceRepoShared.String(), SourceLegacyRepo.String(), string(RootAgentSourceLegacy):
+		case SourceRepoShared.String(), SourceLegacyRepo.String():
 			project = true
 		case SourceProjectPersonal.String():
 			personal = true

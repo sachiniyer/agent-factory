@@ -701,15 +701,10 @@ type Instance struct {
 
 	// carriedConversation is a conversation this instance's next launch should
 	// come up on instead of a new one, set before the agent tab holds a record.
-	// Two callers set it: the daemon's root-agent heal (#2616), through
-	// NewInstance's InstanceOptions.ResumeConversation, which reaps the vanished
-	// root's record and creates a replacement in place where every other Lost
-	// session is re-spawned on its own surviving record; and an in-sandbox
-	// agent-server handed the tab's record (SetResumeRecordedConversation:
-	// adopted and FirstTimeSetup launches). Either way it is the session's own
-	// recorded conversation, and a launch judges it as the tab's record is
-	// judged (#7209 review R2, #7222). Not consumed by a launch
-	// (root-recreate classification reads it afterwards); retired when the
+	// Its caller is an in-sandbox agent-server handed the tab's record
+	// (SetResumeRecordedConversation: adopted and FirstTimeSetup launches). It
+	// is the session's own recorded conversation, and a launch judges it as the
+	// tab's record is judged (#7209 review R2, #7222). Retired when the
 	// account changes (retireConversationsLocked, #6189). A
 	// REQUEST, not a fact: honored only when the resolved command can express it,
 	// and the session's conversation is whatever the launch committed to Tabs[0].
@@ -717,8 +712,7 @@ type Instance struct {
 	// launchStartedOnCarried records that the launch which committed Tabs[0]'s
 	// conversation started the agent ON carriedConversation's id, because no
 	// store held a transcript for it, rather than resuming it: the id survived
-	// and its history did not. Not persisted; the root heal's recreate
-	// classification reads it right after that launch (#7226 review R1).
+	// and its history did not.
 	launchStartedOnCarried bool
 
 	// reportedConversation is the last conversation a remote agent-server reported
@@ -751,35 +745,9 @@ type Instance struct {
 	// a failed write is retried on the next tick. Guarded by mu.
 	conversationUnpersisted bool
 
-	// carriedTabs is the tab roster a PREVIOUS record held, to be rebuilt onto
-	// this instance once its agent tab is live (#2628). It has the same single
-	// caller as carriedConversation — the root-agent heal, the one path that
-	// replaces the record instead of re-spawning into it — and exists for the
-	// same reason: the general Lost-restore path reconnects every persisted tab
-	// by name, so without this a root that had a terminal, a process, a web, or
-	// an editor tab comes back with only its agent tab after a tmux outage.
-	//
-	// Written once by NewInstance and consumed once by restoreCarriedTabs, which
-	// clears it under i.mu so a second launch of the same object cannot rebuild
-	// the same tabs twice.
-	carriedTabs []TabData
 	// pendingMetadataTabs stages tabs restored from a record whose workspace did not
 	// survive; see appendPendingMetadataTabsLocked for why they are staged (#3062).
 	pendingMetadataTabs []TabData
-
-	// carriedRecreateNotice is an UNACKNOWLEDGED re-create notice inherited from
-	// the record this create replaces (#2629). A root can lose its history and
-	// then have tmux die again before anyone opens its pane; the second heal
-	// classifies the second replacement, which answers a different question, so
-	// without this floor a clean second heal would erase the warning about the
-	// first. Write-once by NewInstance; read on every (re)classification.
-	carriedRecreateNotice RootRecreateContext
-
-	// rootRecreateContext is the one-shot note a re-created root carries when it
-	// did not demonstrably come back on its prior conversation (#2629). Set at
-	// first launch by noteRecreateContext, persisted, rendered on the row by
-	// every rail, and cleared the first time a client opens the session's pane.
-	rootRecreateContext RootRecreateContext
 
 	attention *Attention
 	// dialogHoldFlagged: see DialogHoldFlagged (dialog_hold.go). Persisted.

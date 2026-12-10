@@ -206,9 +206,8 @@ func warnLegacyConfigAliases(shape map[string]any, prettyPath string, format Con
 	for _, deprecation := range configDeprecations() {
 		alias := deprecation.alias
 		if alias == nil {
-			// root_agents has its own warning, with its own presence test (an
-			// empty map is not a configured legacy entry). warnLegacyRootAgents
-			// reads the same table for its remedy.
+			// A key with no in-file spelling move carries a manual step instead;
+			// its own warning machinery names it.
 			continue
 		}
 		if _, present := shape[alias.legacy]; !present {

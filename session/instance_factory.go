@@ -146,38 +146,6 @@ type InstanceOptions struct {
 	// created on, instead of one derived from BranchPrefix and the title. The
 	// in-sandbox agent-server sets it to the name the DAEMON chose (#5571 W2.4).
 	BranchName string
-	// ResumeConversation asks the first launch to come up on a provider
-	// conversation a previous record held, rather than starting a new one
-	// (#2616). Set only by the daemon's root-agent heal, which replaces the
-	// vanished root's record instead of re-spawning it; every other Lost session
-	// keeps its record and resumes through Recover. It is the vanished root's
-	// own record, never a stand-in, and the first launch judges it as any
-	// recorded conversation is judged (planCreateConversation, #7222). Empty
-	// for every ordinary create, which is why the fresh-injection path is
-	// unchanged.
-	ResumeConversation AgentConversationData
-	// ConfigSnapshot, when set, is a RestoreContext primed before the create:
-	// every instance-scoped project-config read the create makes — its launch
-	// program, its environment pass-through, its repository identity — answers
-	// from it instead of reading again. A caller that must not have the create
-	// refuse on an unknown config AFTER an irreversible step (the root heal's
-	// reap, #7084) primes it first. The caller releases it once the create is
-	// done (Instance.ReleaseConfigSnapshot); later reads resolve afresh.
-	ConfigSnapshot *RestoreContext
-	// RestoreTabs asks the first launch to rebuild the tab roster a previous
-	// record held, rather than coming up with only its agent tab (#2628). Set by
-	// the same single caller as ResumeConversation — the daemon's root-agent
-	// heal — because it has the same cause: replacing the record throws away
-	// state the general Lost-restore path keeps, and the tab list is the largest
-	// piece of it. Index 0 (the agent tab) is ignored: the launch spawns its own.
-	// Empty for every ordinary create, which still comes up with just the agent
-	// tab (#1100).
-	RestoreTabs []TabData
-	// PendingRecreateNotice carries an unacknowledged re-create notice from the
-	// record this create replaces (#2629), so a second heal cannot erase a
-	// warning about the first that nobody has seen yet. Set by the same single
-	// caller as the two fields above. Empty for every ordinary create.
-	PendingRecreateNotice RootRecreateContext
 	// RemoteAgentServer, when set, points the instance's AgentServer() at a REMOTE
 	// `af agent-server` reachable at the endpoint's authed URL (#1592 Phase 4)
 	// instead of the local in-process runtime. Validated at NewInstance (a bad URL
@@ -504,7 +472,7 @@ func resolveBackendKind(opts InstanceOptions, absPath string) (BackendKind, erro
 // and has no local worktree at all, so the two requests cannot both be honored.
 //
 // A sentinel rather than a bare message because the surfaces that offer in-place
-// (the CLI's --here, the daemon's create RPC, the root agent) need to tell this
+// (the CLI's --here, the daemon's create RPC) need to tell this
 // refusal apart from the provisioning-config errors it used to hide behind.
 var ErrInPlaceRemoteBackend = errors.New("an in-place session cannot run on a non-local backend")
 
@@ -905,9 +873,6 @@ func NewInstance(opts InstanceOptions) (*Instance, error) {
 		branchPrefix:          branchPrefix,
 		branchPrefixResolved:  opts.BranchPrefix != nil,
 		branchName:            strings.TrimSpace(opts.BranchName),
-		carriedConversation:   opts.ResumeConversation,
-		carriedTabs:           append([]TabData(nil), opts.RestoreTabs...),
-		carriedRecreateNotice: opts.PendingRecreateNotice,
 		backend:               backend,
 		remoteClient:          remoteClient,
 		runtimeTeardown:       res.Teardown,
@@ -917,9 +882,6 @@ func NewInstance(opts InstanceOptions) (*Instance, error) {
 		hostedRemotely:        opts.HostedRemotely,
 		advertisedFeatures:    opts.AdvertisedFeatures,
 		beforeWorktreeCreate:  opts.BeforeWorktreeCreate,
-	}
-	if opts.ConfigSnapshot != nil {
-		instance.restoreCtx.Store(opts.ConfigSnapshot)
 	}
 	return instance, nil
 }

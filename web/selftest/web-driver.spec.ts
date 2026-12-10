@@ -4150,10 +4150,12 @@ test("config: the editor renders from the manifest and writes through the real p
   await expect(branch.locator(".af-config-echo")).toHaveCount(0);
 
   // #3345 removes the read-only manifest class completely. These seven rows
-  // formerly carried the immutable marker; each now gets a real field and each save
-  // traverses SetConfigValue -> SetGlobalConfigValue -> ApplyConfig. Read the
-  // server's value back after every save: an echo alone would prove only that
-  // the POST returned, not that the refreshed pane can round-trip the result.
+  // formerly carried the immutable marker: the retired theme key and the
+  // removed root-agent keys (#8247) render no row at all, and each of the rest
+  // now gets a real field whose save traverses SetConfigValue ->
+  // SetGlobalConfigValue -> ApplyConfig. Read the server's value back after
+  // every save: an echo alone would prove only that the POST returned, not
+  // that the refreshed pane can round-trip the result.
   await expect(pane.locator(".af-config-readonly")).toHaveCount(0);
 
   const editJSON = async (key: string, change: (current: any) => any): Promise<void> => {
@@ -4170,14 +4172,13 @@ test("config: the editor renders from the manifest and writes through the real p
   };
 
   await expect(pane.locator('.af-config-row[data-key="theme"]')).toHaveCount(0);
+  // The removed root-agent keys decode as inert settings on disk — they are
+  // not rows the manifest can offer, exactly like the retired theme key.
+  await expect(pane.locator('.af-config-row[data-key="root_agents"]')).toHaveCount(0);
+  await expect(pane.locator('.af-config-row[data-key="root_agent"]')).toHaveCount(0);
   await editJSON("program_overrides", (value) => ({ ...value, devin: "devin --web-config-selftest" }));
   await editJSON("session_env_passthrough", (value) => [...value, "AF_WEB_CONFIG_SELFTEST"]);
   await editJSON("limit_patterns", (value) => ({ ...value, devin: "AF_WEB_CONFIG_LIMIT" }));
-  await editJSON("root_agents", (value) => ({
-    ...value,
-    "/tmp/af-web-config-selftest": { program: "codex --web-config-selftest" },
-  }));
-  await editJSON("root_agent", (value) => ({ ...value, enabled: false, program: "codex --web-config-selftest" }));
   await editJSON("keys", (value) => ({ ...value, quit: "Q" }));
 
   // Back to the sessions view for the flows that follow.

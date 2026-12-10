@@ -5,7 +5,6 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/sachiniyer/agent-factory/apiclient"
-	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/keys"
 	"github.com/sachiniyer/agent-factory/ui"
 	"github.com/sachiniyer/agent-factory/ui/layout"
@@ -157,10 +156,8 @@ func (m *home) deleteProjectCmd(msg startDeleteProjectMsg) tea.Cmd {
 }
 
 // handleProjectDeleted finalizes an async delete-project (#1735). On success it
-// drops the local root_agents opt-in mirror (the daemon removed it on disk; a
-// separate attached TUI reflects it on its next launch, matching how every other
-// daemon-side config and registry write is picked up) and refreshes the Projects
-// section so the now-empty project leaves the list immediately.
+// refreshes the Projects section so the now-empty project leaves the list
+// immediately.
 //
 // When the deleted project was the active one, it ALSO tears the running TUI out
 // of that scope and drops it into registry mode. The daemon has just archived
@@ -212,13 +209,6 @@ func (m *home) handleProjectDeleted(msg projectDeletedMsg) (tea.Model, tea.Cmd) 
 				fmt.Sprintf("deleting project '%s'", msg.name), "the projects list", msg.err))
 		}
 		return m, m.handleError(fmt.Errorf("failed to delete project '%s': %w", msg.name, msg.err))
-	}
-	if m.appConfig != nil && !isRemoteTarget() { // root_agents is this machine's config
-		for path := range m.appConfig.RootAgents {
-			if repo, err := config.RepoFromPath(config.ExpandTilde(path)); err == nil && repo.ID == msg.repoID {
-				delete(m.appConfig.RootAgents, path)
-			}
-		}
 	}
 	// Re-scope when the deleted project was the active one. Evaluated before
 	// any scope mutation and captured in rescoped because the teardown below

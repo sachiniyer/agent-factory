@@ -53,8 +53,8 @@ type settableKeySpec struct {
 	// while program_overrides.<agent> keeps its convenient scalar leaf writer.
 	structured bool
 	// subkeys admits a fixed set of scalar leaves below a structured table. It is
-	// distinct from dynamic: root_agent.enabled and root_agent.program are real
-	// schema fields, while an arbitrary root_agent.<name> must still be rejected.
+	// distinct from dynamic: web.terminal_font_size_phone is a real schema field,
+	// while an arbitrary web.<name> must still be rejected.
 	subkeys map[string]settableLeafSpec
 	// parent is populated only on a resolved fixed subkey. It carries the
 	// manifest/scoping key through the shared scalar writer without pretending
@@ -205,11 +205,6 @@ var settableKeySpecs = map[string]settableKeySpec{
 	}},
 	"session_env_passthrough": {structured: true},
 	"sandbox_agent_config":    {structured: true},
-	"root_agents":             {structured: true},
-	"root_agent": {structured: true, subkeys: map[string]settableLeafSpec{
-		"enabled": {kind: cfgBool},
-		"program": {kind: cfgString},
-	}},
 	// The browser client's display preferences (#5500). The leaf form —
 	// `af config set web.terminal_font_size_phone 8` — is what the web terminal's
 	// +/- controls write through SetConfigValue, and the compact-JSON whole-table

@@ -1,11 +1,11 @@
 package config
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 
 	"github.com/aymanbagabas/go-udiff"
@@ -29,16 +29,14 @@ import (
 //   - It refuses rather than choose. A key written in BOTH spellings with
 //     DIFFERENT values has no migration that does not pick a value for the
 //     reader, so the whole run refuses, names the key, and writes nothing.
-//   - It leaves what it cannot rewrite, and says so. A root_agents entry whose
-//     path is ALREADY a registered project moves to that project's personal
-//     [root_agent] (#6957), writing only the leaves the effective profile
-//     needs and dropping the entry — the resolved profile is compared before
-//     and after, so it is identical either way. Entries for unregistered
-//     paths are reported with the manual step and left exactly where they
-//     are (registering a project is durable state this file's migration does
-//     not get to invent), and entries that cannot be proven safe are left
-//     with the cause named: one un-rewritable key must not block the
-//     migration that is available.
+//   - It leaves what it cannot rewrite, and says so. A deprecated key with no
+//     in-file migration is reported with its manual step and left exactly
+//     where it is.
+//   - It removes what no longer exists. A removed feature's keys — today the
+//     root agent's root_agents and [root_agent] (#8247) — have no successor
+//     spelling to carry them to and nothing that still reads them, so the
+//     migration's job is deletion: the whole table is excised in whatever
+//     form it was written and the removal is reported alongside the moves.
 //   - The readers of the old spellings stay, so an older config keeps loading and
 //     the running configuration is untouched. The reverse is narrower and worth
 //     stating plainly: the GROUPED spellings have only been read since #3354
@@ -88,6 +86,73 @@ func MigrateGlobalConfig() (*MigrationResult, error) {
 	return result, nil
 }
 
+// PersonalConfigMigration is one personal per-project config the run examined:
+// either a result from the same machinery the global file gets, or the reason
+// that file could not be migrated (its warning — and the load-time notice —
+// stays until the cause is repaired and migrate is run again).
+type PersonalConfigMigration struct {
+	// Result is the file's migration outcome. Nil only when Err is set.
+	Result *MigrationResult `json:"result,omitempty"`
+	// Err is the per-file failure — a config that does not parse, a lock that
+	// could not be taken, a rewrite that refused. Carried rather than fatal so
+	// one broken file never blocks the rest of the registry.
+	Err string `json:"error,omitempty"`
+}
+
+// MigrateProjectPersonalConfigs runs the same migration across every reachable
+// personal per-project config (#8247): the deprecation warning those files
+// emit names `af config migrate` as the remedy, so the verb has to reach the
+// file the warning is about — otherwise following it never ends the warning.
+//
+// Personal configs live one per project under the registry directory. The
+// machinery is identical to the global file's — lock, backup, diff, re-parse,
+// drift check — with one deliberate difference in the emptied-document rule:
+// a personal file must never carry the schema_version stamp migrate uses to
+// keep an emptied GLOBAL file loadable (schema_version is not a personal key —
+// stamping it would make the file unloadable, which is the louder failure).
+// Per the personal loader's own contract — `af config unset` deletes an
+// emptied file — a file whose only content was removed keys is deleted
+// instead, and the delete is of the config.toml PATH: a symlinked one loses
+// only the link, its target left byte-identical, because migrate never
+// deletes or empties anything outside the project registry (#8247).
+// Registry-level failures (the directory cannot be listed) are the only fatal
+// ones.
+func MigrateProjectPersonalConfigs() ([]PersonalConfigMigration, error) {
+	registryDir, err := ProjectRegistryDir()
+	if err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(registryDir)
+	switch {
+	case os.IsNotExist(err):
+		return nil, nil // no registry, no personal configs — nothing to reach
+	case err != nil:
+		return nil, fmt.Errorf("cannot list the project registry for personal config migration: %w", err)
+	}
+	var out []PersonalConfigMigration
+	for _, entry := range entries {
+		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		path := filepath.Join(registryDir, entry.Name(), TomlConfigFileName)
+		if !fileExists(path) {
+			continue
+		}
+		var result *MigrationResult
+		lerr := withFollowedFileLock(path, func(locked lockedTarget) error {
+			var err error
+			result, err = migrateConfigFileWithPolicy(locked, migrateDocPersonal)
+			return err
+		})
+		if lerr != nil {
+			out = append(out, PersonalConfigMigration{Result: &MigrationResult{Path: path}, Err: lerr.Error()})
+			continue
+		}
+		out = append(out, PersonalConfigMigration{Result: result})
+	}
+	return out, nil
+}
+
 // MigrationResult is one `af config migrate` run.
 type MigrationResult struct {
 	// Path is the file that was examined, whether or not it changed.
@@ -97,11 +162,9 @@ type MigrationResult struct {
 	Backup string `json:"backup,omitempty"`
 	// Migrated lists the keys that moved to their current spelling.
 	Migrated []MigratedKey `json:"migrated"`
-	// MigratedRootAgents lists the legacy root_agents entries moved into a
-	// registered project's personal [root_agent] — the per-entry form of the
-	// same guarantee, since the map holds one entry per path rather than one
-	// deprecated key.
-	MigratedRootAgents []MigratedRootAgent `json:"migrated_root_agents,omitempty"`
+	// Removed lists the removed-feature keys the run deleted outright —
+	// there was no successor spelling to move them to (#8247).
+	Removed []string `json:"removed,omitempty"`
 	// Left lists the deprecated keys that have no in-file migration and so
 	// stayed exactly where they were, each with the step that ends it.
 	Left []UnmigratedKey `json:"left,omitempty"`
@@ -112,31 +175,37 @@ type MigrationResult struct {
 	// user's original aside, so a run that reports no migrated keys still has
 	// something to say for itself.
 	ConvertedFromJSON bool `json:"converted_from_json,omitempty"`
+	// DeletedFile records that the file was removed rather than rewritten:
+	// a personal project config whose only content was removed-feature keys is
+	// deleted per the personal loader's own emptied-file rule (#8247) — the
+	// schema_version stamp the global file gets is not a valid personal key.
+	DeletedFile bool `json:"deleted_file,omitempty"`
+	// RemovedLinkTarget names the file a removed LINK resolved to, when the
+	// emptied personal config was a symlink: the link is what migrate removes
+	// and this is the path it left byte-identical, so the report can say so.
+	// Empty when the removed path was a regular file, or nothing was removed.
+	RemovedLinkTarget string `json:"removed_link_target,omitempty"`
+	// Personal carries the per-project personal-config results when the run
+	// reached them — populated by the caller alongside the global result so
+	// the --json envelope keeps its top-level shape (#8247).
+	Personal []PersonalConfigMigration `json:"personal,omitempty"`
 	// Cautions are consequences of THIS migration the reader has to know about,
 	// not general advice — today, the one downgrade that costs a security
 	// setting rather than a convenience one.
 	Cautions []string `json:"cautions,omitempty"`
 }
 
-// Changed reports whether the run rewrote the file.
+// Changed reports whether the run rewrote (or, for a personal file, deleted)
+// the file.
 func (r *MigrationResult) Changed() bool {
-	return r != nil && (len(r.Migrated) > 0 || len(r.MigratedRootAgents) > 0)
+	return r != nil && (len(r.Migrated) > 0 || len(r.Removed) > 0 || r.DeletedFile)
 }
 
-// MigratedRootAgent is one root_agents entry `af config migrate` moved into a
-// registered project's personal [root_agent] (#6957). Path is the map key
-// exactly as the file spelled it; PersonalWritten reports whether the
-// project's [root_agent] needed new leaves — false when the project's own
-// profile already produced the identical effective result, so only the legacy
-// entry was dropped. Profile is the effective root-agent profile the daemon
-// resolves for the project, identical on both sides of the write.
-type MigratedRootAgent struct {
-	Path            string    `json:"path"`
-	ProjectID       string    `json:"project"`
-	PersonalConfig  string    `json:"personal_config"`
-	PersonalWritten bool      `json:"personal_written"`
-	Profile         RootAgent `json:"profile"`
-}
+// removedConfigKeys lists the removed features' config keys migrate strips
+// outright — they are inert, so the migration's job is deletion rather than a
+// spelling move. The load-time notice for each names this verb; removed.go's
+// table owns the notice itself.
+var removedConfigKeys = []string{LegacyRootAgentsKey, "root_agent"}
 
 // MigratedKey is one deprecated key rewritten to its current spelling.
 type MigratedKey struct {
@@ -180,9 +249,37 @@ var migrateBackupRaceHookForTest func()
 // use it to drive that window deterministically.
 var migrateWriteRaceHookForTest func()
 
+// migrateDocKind names which parser, rewrite guard and emptied-document rule
+// the migrated file answers to.
+type migrateDocKind int
+
+const (
+	// migrateDocGlobal is ~/.agent-factory/config.toml: validated as a
+	// complete global config, and stamped with schema_version when the
+	// migration empties it — an effectively empty config.toml is a load
+	// error, deleting it leaves a config.toml symlink dangling
+	// (RefuseDanglingConfigLink refuses it), and it un-shadows a legacy
+	// config.json the TOML was authoritative over.
+	migrateDocGlobal migrateDocKind = iota
+	// migrateDocPersonal is a per-project config.toml under the project
+	// registry: validated with the SAME parser and inheritance the personal
+	// loader applies (parseProjectConfig — leaf-level checks only; unwritten
+	// leaves inherit the global layer, so global-table ordering rules must
+	// not run here, #8247), and deleted when the migration empties it — the
+	// personal loader refuses an emptied file by contract, and
+	// `af config unset` removes one outright.
+	migrateDocPersonal
+)
+
 // migrateConfigFile is MigrateGlobalConfig's body, minus the lock and the
 // load precondition, so tests can drive it against a file directly.
 func migrateConfigFile(locked lockedTarget) (*MigrationResult, error) {
+	return migrateConfigFileWithPolicy(locked, migrateDocGlobal)
+}
+
+// migrateConfigFileWithPolicy is migrateConfigFile with the document's
+// semantics chosen by the caller — see migrateDocKind.
+func migrateConfigFileWithPolicy(locked lockedTarget, doc migrateDocKind) (*MigrationResult, error) {
 	// Read the file the caller's lock covers, not the path it was reached
 	// through: a path re-opened by name is resolved again by the kernel, so a
 	// config.toml link — or an AF home link above an ordinary one — that moved
@@ -223,7 +320,18 @@ func migrateConfigFile(locked lockedTarget) (*MigrationResult, error) {
 	if err != nil {
 		return nil, tomlParseError("config file "+prettyPath, err)
 	}
-	beforeCfg, err := parseLoadedConfigTOML([]byte(before), prettyPath, locked.link)
+	// The before-parse doubles as the load check: a file that does not parse
+	// under its own layer's rules is left exactly where it is, because a
+	// rewrite can no longer prove it changed nothing the user meant. Personal
+	// files take the personal parser — with its leaf-level validation and
+	// global-layer inheritance — so anything that loads also migrates (#8247).
+	var beforeCfg *Config
+	var beforePersonal *ProjectConfig
+	if doc == migrateDocPersonal {
+		beforePersonal, err = parseProjectConfig([]byte(before), locked.link)
+	} else {
+		beforeCfg, err = parseLoadedConfigTOML([]byte(before), prettyPath, locked.link)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("refusing to migrate: the current config does not load: %w", err)
 	}
@@ -233,32 +341,9 @@ func migrateConfigFile(locked lockedTarget) (*MigrationResult, error) {
 	var exempt []string
 	for _, deprecation := range configDeprecations() {
 		if !deprecation.migratable() {
-			if deprecation.key != LegacyRootAgentsKey {
-				if left, ok := unmigratedKey(deprecation, metadata.shape); ok {
-					result.Left = append(result.Left, left)
-				}
-				continue
+			if left, ok := unmigratedKey(deprecation, metadata.shape); ok {
+				result.Left = append(result.Left, left)
 			}
-			// root_agents is migrated entry by entry rather than as one key:
-			// every entry whose path already names a registered project moves
-			// into that project's personal [root_agent] (#6957). The probes
-			// and personal writes this makes run under the same lock
-			// discipline the daemon's cleanup uses (deregisterRootAgentsLocked
-			// resolves and writes under it), and the personal writes land
-			// before the global file is committed so no failure leaves a
-			// project whose root agent silently changed.
-			ctx, cancel := context.WithTimeout(context.Background(), migrateRootAgentsProbeBudget)
-			var migrated []MigratedRootAgent
-			var left []UnmigratedKey
-			var removedExempt []string
-			content, migrated, left, removedExempt, err = migrateLegacyRootAgents(ctx, content, beforeCfg, metadata.shape)
-			cancel()
-			if err != nil {
-				return nil, err
-			}
-			result.MigratedRootAgents = append(result.MigratedRootAgents, migrated...)
-			result.Left = append(result.Left, left...)
-			exempt = append(exempt, removedExempt...)
 			continue
 		}
 		alias := *deprecation.alias
@@ -332,6 +417,26 @@ func migrateConfigFile(locked lockedTarget) (*MigrationResult, error) {
 		effective, _ := CurrentValue(beforeCfg, alias.canonical)
 		result.Migrated = append(result.Migrated, MigratedKey{From: alias.legacy, To: alias.canonical, Value: effective})
 	}
+	// A removed feature's keys are stripped outright, in whatever spelling the
+	// file happens to carry — [table] headers, sub-tables, root-level dotted
+	// keys and inline assignments all define the same table. They name
+	// themselves as exemptions for the rewrite guard, since the values they
+	// held are inert by definition and their decode is expected to change.
+	for _, key := range removedConfigKeys {
+		if _, present := metadata.shape[key]; !present {
+			continue
+		}
+		updated, removed, err := removeTOMLTopLevelTable(content, key)
+		if err != nil {
+			return nil, err
+		}
+		if !removed {
+			return nil, unremovableKeyError(key, prettyPath)
+		}
+		content = updated
+		result.Removed = append(result.Removed, key)
+		exempt = append(exempt, key)
+	}
 	if !result.Changed() {
 		// "Nothing to migrate" is a claim about a file, so it has to be about
 		// the right one. Only the write confirms otherwise, and this path never
@@ -344,44 +449,61 @@ func migrateConfigFile(locked lockedTarget) (*MigrationResult, error) {
 
 	// The rewritten file must load, and must load to the SAME configuration.
 	// This is the whole safety claim of a spelling migration, so it is asserted
-	// against the parsed result rather than argued from the edit. The
-	// root_agents entries the run removed are named as the intended changes —
-	// their successors are the personal [root_agent] writes, not in-file ones.
+	// against the parsed result rather than argued from the edit. The removed
+	// keys are named as the intended changes — their values were inert.
 	//
 	// A rewrite can also empty the document outright: a config that held only
-	// root_agents entries has nothing left once they move. Deleting the file
-	// is NOT the answer — an effectively empty config.toml is a load error, a
-	// deletion leaves a config.toml symlink dangling (RefuseDanglingConfigLink
+	// removed keys has nothing left once they are excised. What an emptied
+	// document becomes is the document's rule (migrateDocKind): the global
+	// file gets the schema_version stamp every other writer leaves — deleting
+	// it is NOT the answer, an effectively empty config.toml is a load error,
+	// a deletion leaves a config.toml symlink dangling (RefuseDanglingConfigLink
 	// refuses it), and it un-shadows a legacy config.json the TOML was
-	// authoritative over. The table the entries lived in stays behind, empty:
-	// a valid, loadable document that still means "no root_agents".
+	// authoritative over. A personal file is deleted instead — its loader
+	// rejects a stamped file (schema_version is not a personal key) — and the
+	// delete unlinks the config.toml path itself: a link loses the link and
+	// its target keeps every byte, because nothing outside the project's own
+	// registry directory is ever deleted or emptied (#8247).
+	deleteFile := false
 	if isEffectivelyEmptyToml([]byte(content)) {
-		if trimmed := strings.TrimRight(content, "\n"); trimmed != "" {
-			content = trimmed + "\n[root_agents]\n"
-		} else {
-			content = "[root_agents]\n"
+		switch doc {
+		case migrateDocPersonal:
+			deleteFile = true
+		default:
+			content = setTOMLScalar(strings.TrimRight(content, "\n")+"\n", "", SchemaVersionField, strconv.Itoa(GlobalConfigSchemaVersion))
 		}
 	}
-	afterCfg, err := parseConfigTOML([]byte(content), prettyPath)
-	if err != nil {
-		return nil, fmt.Errorf("internal error: the migrated config would not load (no changes written): %w", err)
+	// The re-parse-before-write gate validates the rewritten bytes under the
+	// same rules a LOAD applies to this file — global semantics for the global
+	// config, personal semantics for a per-project one, so a file that loads
+	// cannot be refused by a rule its own loader never runs (#8247).
+	var afterCfg *Config
+	var afterPersonal *ProjectConfig
+	switch {
+	case deleteFile:
+		// The emptied personal document is being deleted, not rewritten — the
+		// drift check compares against the absent layer it leaves behind. (The
+		// empty content would not parse; the file-level rule rejects it.) That
+		// layer carries the same decode seed parseProjectConfig plants — an
+		// absent [account_handoff] resolves to the compiled table either way.
+		afterPersonal = &ProjectConfig{AccountHandoff: defaultAccountHandoffConfig()}
+	case doc == migrateDocPersonal:
+		if afterPersonal, err = parseProjectConfig([]byte(content), locked.link); err != nil {
+			return nil, fmt.Errorf("internal error: the migrated config would not load (no changes written): %w", err)
+		}
+	default:
+		if afterCfg, err = parseConfigTOML([]byte(content), prettyPath); err != nil {
+			return nil, fmt.Errorf("internal error: the migrated config would not load (no changes written): %w", err)
+		}
 	}
-	if diff := configRewriteDrift(beforeCfg, afterCfg, exempt...); diff != "" {
+	if doc == migrateDocPersonal {
+		if diff := projectRewriteDrift(beforePersonal, afterPersonal, exempt...); diff != "" {
+			return nil, fmt.Errorf("internal error: migrating %s would change %s (no changes written)", prettyPath, diff)
+		}
+	} else if diff := configRewriteDrift(beforeCfg, afterCfg, exempt...); diff != "" {
 		return nil, fmt.Errorf("internal error: migrating %s would change %s (no changes written)", prettyPath, diff)
 	}
 
-	// The backup belongs beside the file actually being rewritten. When
-	// config.toml is a symlink that is the target, not the link's directory:
-	// it is the copy a dotfiles `git status` will show, and putting it next to
-	// the link would scatter the two halves across two repositories (#3660).
-	// That target is the caller's pinned one, and both the availability check
-	// and the write below go through the directory the lock holds open —
-	// resolving a path again here could check one directory and write into
-	// another, over a backup somebody still needs (#3688, #3697).
-	backup, err := locked.availableBackupPath()
-	if err != nil {
-		return nil, err
-	}
 	// Both writes carry the ORIGINAL file's mode rather than a fresh default.
 	// An operator who deliberately made config.toml owner-only must not find it
 	// world-readable because they took a migration — widening a live file's
@@ -402,6 +524,66 @@ func migrateConfigFile(locked lockedTarget) (*MigrationResult, error) {
 	}
 	if migrateBackupRaceHookForTest != nil {
 		migrateBackupRaceHookForTest()
+	}
+	if deleteFile {
+		// The emptied personal file's last act removes the config.toml PATH
+		// ITSELF — the same os.Remove `af config unset --project` performs on
+		// an emptied file, because the only file migrate may delete or empty
+		// lives in <AF home>/projects/<id>/ and nowhere else (#8247). A regular
+		// file loses its only name; a LINK loses itself while its target —
+		// dotfiles/profile.toml, say — keeps every byte, stale [root_agent]
+		// included: af no longer reads that file, and emptying it would be
+		// rewriting the user's own dotfiles to answer a warning about ours.
+		// (The rewrite path is the other way a link survives this: the
+		// followed write strips the table IN the target, link preserved.)
+		//
+		// The backup lands beside the link for the same rule — inside the
+		// project registry, never next to a file the link merely pointed at.
+		backupPath, berr := availableBackupPath(locked.link + ".bak")
+		if berr != nil {
+			return nil, berr
+		}
+		if berr := AtomicWriteFile(backupPath, raw, mode); berr != nil {
+			return nil, fmt.Errorf("failed to write the backup %s (no changes written): %w", prettyHomePath(backupPath), berr)
+		}
+		if migrateWriteRaceHookForTest != nil {
+			migrateWriteRaceHookForTest()
+		}
+		if err := locked.confirm(); err != nil {
+			if rmErr := os.Remove(backupPath); rmErr != nil && !os.IsNotExist(rmErr) {
+				log.WarningLog.Printf("migrate: could not remove the backup %s after the file delete was refused: %v", prettyHomePath(backupPath), rmErr)
+			}
+			return nil, err
+		}
+		linkWasSymlink := false
+		if info, lerr := os.Lstat(locked.link); lerr == nil {
+			linkWasSymlink = info.Mode()&os.ModeSymlink != 0
+		}
+		if err := os.Remove(locked.link); err != nil {
+			if rmErr := os.Remove(backupPath); rmErr != nil && !os.IsNotExist(rmErr) {
+				log.WarningLog.Printf("migrate: could not remove the backup %s after the file delete failed: %v", prettyHomePath(backupPath), rmErr)
+			}
+			return nil, fmt.Errorf("failed to remove the emptied personal config %s (no changes written): %w", prettyPath, err)
+		}
+		result.Backup = backupPath
+		result.DeletedFile = true
+		if linkWasSymlink {
+			result.RemovedLinkTarget = locked.file
+		}
+		result.Diff = udiff.Unified(prettyPath, prettyPath, before, "")
+		return result, nil
+	}
+	// The backup belongs beside the file actually being rewritten. When
+	// config.toml is a symlink that is the target, not the link's directory:
+	// it is the copy a dotfiles `git status` will show, and putting it next to
+	// the link would scatter the two halves across two repositories (#3660).
+	// That target is the caller's pinned one, and both the availability check
+	// and the write below go through the directory the lock holds open —
+	// resolving a path again here could check one directory and write into
+	// another, over a backup somebody still needs (#3688, #3697).
+	backup, err := locked.availableBackupPath()
+	if err != nil {
+		return nil, err
 	}
 	// Into the directory the lock covers, by name. AtomicWriteFile would resolve
 	// the path afresh, so a home link repointed in the window between the
@@ -431,7 +613,9 @@ func migrateConfigFile(locked lockedTarget) (*MigrationResult, error) {
 	// should be the ordinary unified diff they already know how to read — and one
 	// this repo does not have to own a differ to produce.
 	result.Diff = udiff.Unified(prettyPath, prettyPath, before, content)
-	result.Cautions = downgradeCautions(result.Migrated, beforeCfg, prettyHomePath(backup))
+	if doc == migrateDocGlobal {
+		result.Cautions = downgradeCautions(result.Migrated, beforeCfg, prettyHomePath(backup))
+	}
 	return result, nil
 }
 

@@ -47,15 +47,15 @@ register — a clone can take a while, so the dialog closes and the project
 appears when it finishes. Click **Add project** to register it. **Cancel**
 leaves it unchanged. The switcher's
 **Delete project** asks for confirmation, then archives ordinary live sessions
-(restorable) and tears down in-place or external-worktree sessions, including
-the root agent, removing their session records (not restorable). Those in-place
+(restorable) and tears down in-place or external-worktree sessions, removing
+their session records (not restorable). Those in-place
 worktrees, branches, and uncommitted changes stay where they are. It removes the
 project registration while preserving the real repository.
 
 The **rail** lists the selected project's sessions. Click a row to select it and
 attach its terminal. The main pane shows that session's title and tabs. The rail count
-is the number of rows currently shown. The root agent is pinned first, then live
-sessions oldest first, then archived sessions newest first.
+is the number of rows currently shown. Live sessions come oldest first, then
+archived sessions newest first.
 
 The rail shows state by glyph only. Hover a row to read its state in words.
 
@@ -222,10 +222,6 @@ confirmation:
 - **Delete session** permanently tears down the session and removes its record. It removes
   Agent Factory-managed worktrees and deletes only branches created by Agent
   Factory. In-place or external worktrees and pre-existing branches are preserved.
-  The daemon-managed root is the exception: deleting it interrupts scheduled and
-  watch-task delivery to the root session until it self-heals (usually about two
-  minutes) or the daemon restarts; other scheduled and watch tasks keep running.
-  Disable it in [configuration](configuration.md#root-agents-always-ensured) to keep it down.
 
 Pending creation rows have no destructive actions. An action belongs to the row
 whose button you clicked, even when a different session is selected.

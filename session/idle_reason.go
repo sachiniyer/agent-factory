@@ -14,7 +14,6 @@ const (
 	IdleReasonProcessExited               IdleReason = "process-exited"
 	IdleReasonRestoreGaveUp               IdleReason = "restore-gave-up"
 	IdleReasonRestoreWaitingOnEnvironment IdleReason = "restore-waiting-on-environment"
-	IdleReasonRecreatePending             IdleReason = "recreate-pending"
 	IdleReasonPromptNotDelivered          IdleReason = "prompt-not-delivered"
 	IdleReasonDeliveryUnconfirmed         IdleReason = "delivery-unconfirmed"
 	IdleReasonNoPaneChangeSinceDelivery   IdleReason = "no-pane-change-since-delivery"
@@ -33,8 +32,6 @@ func (r IdleReason) Label() string {
 		return "restore gave up"
 	case IdleReasonRestoreWaitingOnEnvironment:
 		return "restore waiting on environment"
-	case IdleReasonRecreatePending:
-		return "recreate notice pending"
 	case IdleReasonPromptNotDelivered:
 		return "prompt not delivered"
 	case IdleReasonDeliveryUnconfirmed:
@@ -76,11 +73,6 @@ func IdleReasonFor(data InstanceData) IdleReason {
 		// The prompt/recreate evidence below only explains a settled Ready row.
 	default:
 		return IdleReasonNone
-	}
-
-	switch data.RootRecreateContext {
-	case RootRecreateContextFresh, RootRecreateContextUnknown:
-		return IdleReasonRecreatePending
 	}
 
 	attemptAt, status, churnAt :=
@@ -785,7 +777,6 @@ func (i *Instance) IdleReasonDetailSnapshot() (IdleReason, *LostRestoreFailure, 
 		UserKilled:               i.userKilled,
 		LostRestoreFailure:       cloneLostRestoreFailure(i.lostRestoreFailure),
 		LostRestoreWait:          cloneLostRestoreWait(i.lostRestoreWait),
-		RootRecreateContext:      i.rootRecreateContext,
 		LastPromptAttemptAt:      i.lastPromptAttemptAt,
 		LastPromptDeliveryStatus: i.lastPromptDeliveryStatus,
 		LastPaneChurnAt:          i.lastPaneChurnAt,

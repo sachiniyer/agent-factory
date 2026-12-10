@@ -529,15 +529,6 @@ func TestRestoreLostSessions_SkipsIneligible(t *testing.T) {
 		}
 	})
 
-	t.Run("reserved root", func(t *testing.T) {
-		manager, repoID, repoPath := newStatusTestManager(t)
-		backend := &recoverFakeBackend{FakeBackend: session.NewFakeBackend()}
-		registerStarted(t, manager, repoID, repoPath, session.RootSessionTitle, backend, true, session.Lost)
-		manager.RestoreLostSessions()
-		if got := backend.recoverCalls(); got != 0 {
-			t.Fatalf("the reserved root is EnsureRootAgents' job, got %d recover calls", got)
-		}
-	})
 }
 
 // raceBackend is a readyFakeBackend whose Recover and Kill can each be held

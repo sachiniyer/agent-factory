@@ -436,15 +436,8 @@ func (m *Manager) clearGhostCleanupStall(key, stableID string) {
 }
 
 // completeLateGhostKill applies the same observable tail as a synchronous ghost
-// kill after its identity-anchored worker removes the durable row. Root grace is
-// armed before publishing removal so observers cannot reinterpret it as live.
+// kill after its identity-anchored worker removes the durable row.
 func (m *Manager) completeLateGhostKill(repoID, title, stableID string) {
-	if session.IsReservedTitle(title) {
-		m.mu.Lock()
-		m.rootKilledAt[repoID] = nowFunc()
-		m.mu.Unlock()
-		m.info().Printf("root agent for repo %s: finished a late ghost kill; the ensure loop will re-create it in ~%s unless the repo is removed from root_agents", repoID, rootKillHealDelay)
-	}
 	m.publishEvent(agentproto.EventSessionKilled, session.InstanceData{ID: stableID, Title: title})
 }
 

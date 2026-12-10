@@ -51,8 +51,8 @@ type liveRepoIdentity struct {
 
 // suspectSession is the per-session detail a refusal names so the human can
 // find the session without a command: its worktree path, its stable session
-// id (#1195), and whether archive can even act on it — an in-place session,
-// a root agent, or a remote session has no worktree archive can relocate, so
+// id (#1195), and whether archive can even act on it — an in-place session
+// or a remote session has no worktree archive can relocate, so
 // archive.go refuses them outright and the refusal must not print that
 // command.
 type suspectSession struct {
@@ -565,7 +565,7 @@ func suspectRef(s absentRootSuspect) string {
 // when <root> provably hashes to this session's own key (repoFlagOK).
 // Otherwise the remedy names the session — title, stable session id and
 // worktree path — and points at the TUI or web UI, where it is listed. A
-// session archive cannot act on at all (an in-place session, a root agent,
+// session archive cannot act on at all (an in-place session
 // or a remote session has no worktree to relocate — archive.go refuses
 // them) gets no command: it must be stopped or removed by the user.
 func suspectRemedy(s absentRootSuspect) string {
@@ -579,12 +579,12 @@ func suspectRemedy(s absentRootSuspect) string {
 		// scoped to the project the daemon keys it under — naming that
 		// project is the #7965 follow-up (#7957 review R3).
 		if s.unarchivable {
-			return fmt.Sprintf("%s cannot be archived — in-place, root-agent and remote sessions have no worktree archive can relocate — so it must be stopped or removed; the TUI's session list shows it, and acting there resolves the session by its own id rather than its title", suspectRef(s))
+			return fmt.Sprintf("%s cannot be archived — in-place and remote sessions have no worktree archive can relocate — so it must be stopped or removed; the TUI's session list shows it, and acting there resolves the session by its own id rather than its title", suspectRef(s))
 		}
 		return fmt.Sprintf("archive %s from the TUI's session list, where acting on it resolves the session by its own id rather than its title", suspectRef(s))
 	}
 	if s.unarchivable {
-		return fmt.Sprintf("%s cannot be archived — in-place, root-agent and remote sessions have no worktree archive can relocate — so it must be stopped or removed by the user", suspectRef(s))
+		return fmt.Sprintf("%s cannot be archived — in-place and remote sessions have no worktree archive can relocate — so it must be stopped or removed by the user", suspectRef(s))
 	}
 	if s.repoFlagOK {
 		return fmt.Sprintf("archive %s from the TUI or web UI, where it is listed — or run %s",

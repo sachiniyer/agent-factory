@@ -44,9 +44,8 @@ func NewManager(cfg *config.Config) (*Manager, error) {
 // production defaults and nothing else.
 //
 // The options have to be applied by the CONSTRUCTOR rather than assigned to the
-// returned Manager, because warnings fire from the root-agent snapshot inside
-// this call — the fail-closed warning the singleton tests assert on is emitted
-// before NewManager returns, so a logger installed afterwards would miss it.
+// returned Manager, because warnings can fire inside this call — a logger
+// installed afterwards would miss them.
 func newManagerWithOptions(cfg *config.Config, opts managerOptions) (*Manager, error) {
 	manager, err := newManagerShellWithOptions(cfg, "", opts)
 	if err != nil {
@@ -111,74 +110,65 @@ func newManagerShellWithOptions(cfg *config.Config, transactionID string, opts m
 	vscode := newVSCodeSupervisor()
 	configAgents := newConfigAgentSupervisor()
 	accountLogins := accountlogin.New()
-	rootAgentLayers := buildRootAgentSnapshot(warnLoggerOr(opts.warnLog), errorLoggerOr(opts.errorLog), cfg)
+	// Durable project repo_id backfill (#3530): records written before the
+	// field existed get their verified identity persisted at daemon start;
+	// whatever cannot be written rides the owed latch the poll loop retries.
+	// Nil fence — nothing is serving yet, so no delete can hold an identity.
+	projectIdentityOwed := reconcileProjectIdentities(warnLoggerOr(opts.warnLog), errorLoggerOr(opts.errorLog), nil)
 	mgr := &Manager{
-		cfg:                       cfg,
-		warnLog:                   opts.warnLog,
-		infoLog:                   opts.infoLog,
-		errorLog:                  opts.errorLog,
-		listenTCP:                 opts.listenTCP,
-		previewSecret:             previewSecret,
-		previewOrigins:            newPreviewOriginRegistry(),
-		editorOriginSecret:        editorSecret,
-		editorLabels:              newEditorLabelIndex(),
-		editorPorts:               newEditorPortOrigins(),
-		pollReloadCh:              make(chan struct{}, 1),
-		ready:                     make(chan struct{}),
-		lifecycle:                 lifecycle,
-		storage:                   storage,
-		instances:                 make(map[string]*session.Instance),
-		pendingCreates:            make(map[string]session.InstanceData),
-		reservedTitles:            make(map[string]struct{}),
-		projectDeletes:            make(map[string]struct{}),
-		projectDeleteLastSeq:      make(map[string]uint64),
-		reservedTmuxNames:         make(map[string]string),
-		reservedRemoteNames:       make(map[string]struct{}),
-		reservedTaskRuns:          make(map[string]int),
-		ghostTaskRuns:             make(map[string]int),
-		repoStartLocks:            make(map[string]*sync.Mutex),
-		worktreeAdmissionLocks:    make(map[string]*sync.Mutex),
-		aliveObservations:         make(map[string]uint64),
-		targetLocks:               make(map[string]*sync.Mutex),
-		rootEnsureStates:          make(map[string]*rootEnsureState),
-		rootProgramDriftLogged:    make(map[string]bool),
-		rootProgramDriftInFlight:  make(map[string]int),
-		rootCreateRefusals:        make(map[string]rootCreateRefusal),
-		rootCreatesInFlight:       make(map[string]*rootCreateTicket),
-		rootKilledAt:              make(map[string]time.Time),
-		deletedRootRepos:          make(map[string]string),
-		killsInFlight:             make(map[string]struct{}),
-		killRetries:               make(map[string]*session.CleanupRetry),
-		ghostCleanupStalls:        make(map[string]string),
-		backgroundMutationStop:    make(chan struct{}),
-		restoresInFlight:          make(map[string]struct{}),
-		lostRestoreStates:         make(map[string]*lostRestoreState),
-		lostRestoreConfirmations:  make(map[string][]time.Time),
-		limitResumeStates:         make(map[string]*limitResumeState),
-		handoffRetryDue:           make(map[string]time.Time),
-		handoffReportCh:           make(chan handoffReportJob, 64),
-		settleOwed:                make(map[string]settleOwedEntry),
-		dischargeOwed:             make(map[string]dischargeRetryEntry),
-		remoteLossStates:          make(map[string]*remoteLossState),
-		taskRunTurnWatches:        make(map[string]*taskRunTurnWatchEntry),
-		unverifiedSendWatches:     make(map[string]map[string]*unverifiedSendWatch),
-		pendingSwapNoticeWatches:  make(map[string]*pendingSwapNoticeWatch),
-		stagedDraftWatches:        make(map[string]*stagedDraftWatch),
-		instanceOpLocks:           make(map[string]*sync.Mutex),
-		pausedPolls:               make(map[string]map[string]time.Time),
-		taskRunProbeDue:           make(map[string]time.Time),
-		rootHealAbsenceStreaks:    make(map[string]int),
-		rootHealAbsenceLastStrike: make(map[string]time.Time),
-		rootHealProbes:            make(map[string]*rootReattributionProbe),
-		rootHealProbeFailures:     make(map[string]int),
-		events:                    newEventsHub(),
-		vscode:                    vscode,
-		configAgents:              configAgents,
-		accountLogins:             accountLogins,
+		cfg:                      cfg,
+		warnLog:                  opts.warnLog,
+		infoLog:                  opts.infoLog,
+		errorLog:                 opts.errorLog,
+		listenTCP:                opts.listenTCP,
+		previewSecret:            previewSecret,
+		previewOrigins:           newPreviewOriginRegistry(),
+		editorOriginSecret:       editorSecret,
+		editorLabels:             newEditorLabelIndex(),
+		editorPorts:              newEditorPortOrigins(),
+		pollReloadCh:             make(chan struct{}, 1),
+		ready:                    make(chan struct{}),
+		lifecycle:                lifecycle,
+		storage:                  storage,
+		instances:                make(map[string]*session.Instance),
+		pendingCreates:           make(map[string]session.InstanceData),
+		reservedTitles:           make(map[string]struct{}),
+		projectDeletes:           make(map[string]struct{}),
+		projectIdentityOwed:      projectIdentityOwed,
+		projectDeleteLastSeq:     make(map[string]uint64),
+		reservedTmuxNames:        make(map[string]string),
+		reservedRemoteNames:      make(map[string]struct{}),
+		reservedTaskRuns:         make(map[string]int),
+		ghostTaskRuns:            make(map[string]int),
+		repoStartLocks:           make(map[string]*sync.Mutex),
+		worktreeAdmissionLocks:   make(map[string]*sync.Mutex),
+		aliveObservations:        make(map[string]uint64),
+		targetLocks:              make(map[string]*sync.Mutex),
+		killsInFlight:            make(map[string]struct{}),
+		killRetries:              make(map[string]*session.CleanupRetry),
+		ghostCleanupStalls:       make(map[string]string),
+		backgroundMutationStop:   make(chan struct{}),
+		restoresInFlight:         make(map[string]struct{}),
+		lostRestoreStates:        make(map[string]*lostRestoreState),
+		lostRestoreConfirmations: make(map[string][]time.Time),
+		limitResumeStates:        make(map[string]*limitResumeState),
+		handoffRetryDue:          make(map[string]time.Time),
+		handoffReportCh:          make(chan handoffReportJob, 64),
+		settleOwed:               make(map[string]settleOwedEntry),
+		dischargeOwed:            make(map[string]dischargeRetryEntry),
+		remoteLossStates:         make(map[string]*remoteLossState),
+		taskRunTurnWatches:       make(map[string]*taskRunTurnWatchEntry),
+		unverifiedSendWatches:    make(map[string]map[string]*unverifiedSendWatch),
+		pendingSwapNoticeWatches: make(map[string]*pendingSwapNoticeWatch),
+		stagedDraftWatches:       make(map[string]*stagedDraftWatch),
+		instanceOpLocks:          make(map[string]*sync.Mutex),
+		pausedPolls:              make(map[string]map[string]time.Time),
+		taskRunProbeDue:          make(map[string]time.Time),
+		events:                   newEventsHub(),
+		vscode:                   vscode,
+		configAgents:             configAgents,
+		accountLogins:            accountLogins,
 	}
-	// Publish the start-of-day root-agent snapshot; healRootAgentLayers is the
-	// only later writer, and it republishes wholesale (#3264).
-	mgr.rootAgentLayers.Store(&rootAgentLayers)
 	// Seed the hot-reloadable live config with the startup config (#2480). Config()
 	// reads it; ApplyConfig swaps it in place.
 	mgr.live.Store(&livePosturePublication{cfg: cfg})

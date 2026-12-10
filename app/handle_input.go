@@ -106,19 +106,6 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if runewidth.StringWidth(title) > 32 {
 			return m.refuseNamingTitle(fmt.Errorf("title cannot be longer than 32 characters"))
 		}
-		// "root" is reserved for the daemon-managed root agent (#1106). The
-		// daemon's reserveCreate is the authoritative gate; rejecting here
-		// keeps the user in the naming overlay instead of surfacing the
-		// error after submit, mirroring the #936 collision pre-check below.
-		//
-		// Ask the ADMISSION question, and ask it by RAISING the daemon's own
-		// refusal rather than wording a second one (#3756). What is reserved is
-		// the derived tmux name, not the spelling (#3732), so "ro ot" belongs
-		// here too — and a hand-copied message is exactly what let this check
-		// and the daemon drift into refusing different sets in the first place.
-		if err := session.ReservedTitleRefusalFor(title, instance.Path); err != nil {
-			return m.refuseNamingTitle(err)
-		}
 		for _, other := range m.store.GetInstances() {
 			if other == instance {
 				continue
@@ -674,14 +661,6 @@ func (m *home) suggestSessionName(naming *session.Instance) string {
 		prefix = m.appConfig.BranchPrefix
 	}
 	return namegen.Suggest(func(name string) bool {
-		// The same admission question the submit gate asks, for the same reason:
-		// a suggestion the create would refuse is not a suggestion. namegen emits
-		// no whitespace, so the two predicates cannot differ on anything it can
-		// produce today — but one file holding two answers to one question is the
-		// drift #3756 is about.
-		if session.ReservedTitleCollision(name) != "" {
-			return true
-		}
 		for _, other := range m.store.GetInstances() {
 			if other == naming {
 				continue

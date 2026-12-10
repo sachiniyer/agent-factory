@@ -1,7 +1,6 @@
 package daemon
 
 import (
-	"context"
 	"sync"
 	"testing"
 	"time"
@@ -18,7 +17,12 @@ import (
 // title) even before the session exists — so the path must re-check the defer
 // lease before sending, exactly like the fast "exists" path. Before the fix it
 // sent unconditionally, pasting an automated prompt into the attached pane.
-func TestDeliverPrompt_ReemergingRootDefersWhileAttached(t *testing.T) {
+// TestDeliverPrompt_RootTargetConcurrentCreateDefersWhileAttached is the
+// root-titled twin of TestDeliverPrompt_ConcurrentCreateDefersWhileAttached
+// (#8247): "root" is an ordinary title, so a delivery to a momentarily-absent
+// root whose create an outside creator is racing lands on the same
+// concurrent-create wait path — and re-checks the defer lease before sending.
+func TestDeliverPrompt_RootTargetConcurrentCreateDefersWhileAttached(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
 	rec := installRecordingBackend(t)
 	repoPath := setupControlRepo(t)
@@ -26,44 +30,60 @@ func TestDeliverPrompt_ReemergingRootDefersWhileAttached(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RepoFromPath: %v", err)
 	}
-	// The repo is opted into a root agent, so the ensure loop owns "root" and a
-	// momentarily-absent root routes through deliverToReemergingRoot.
-	manager, err := NewManager(rootTestConfig(repoPath, config.RootAgentConfig{}))
+	manager, err := NewManager(config.DefaultConfig())
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
 
+	key := daemonInstanceKey(repo.ID, "root")
+	manager.mu.Lock()
+	manager.reservedTitles[key] = struct{}{}
+	manager.mu.Unlock()
+
 	// A TUI attaches full-screen to root before it exists — the pause-poll lease
 	// is keyed by (repoID, title) and needs no live session.
-	manager.PauseStatusPollFor(repo.ID, session.RootSessionTitle, "", "")
+	manager.PauseStatusPollFor(repo.ID, "root", "", "")
 
-	// A short while into the delivery's wait, the ensure loop re-materializes root
-	// in place. The delivery must then DEFER (attached), not send.
+	var wg sync.WaitGroup
+	var status string
+	var deliverErr error
+	wg.Add(1)
 	go func() {
-		time.Sleep(50 * time.Millisecond)
-		if _, err := manager.CreateSession(context.Background(), CreateSessionRequest{
-			Title:         session.RootSessionTitle,
-			RepoPath:      repoPath,
-			Program:       "claude",
-			InPlace:       true,
-			allowReserved: true,
-		}); err != nil {
-			t.Errorf("background root (re-)create: %v", err)
-		}
+		defer wg.Done()
+		status, deliverErr = manager.DeliverPrompt(DeliverPromptRequest{
+			Title:              "root",
+			RepoPath:           repoPath,
+			Program:            "claude",
+			Prompt:             "monitor-event",
+			DeferWhileAttached: true,
+		})
 	}()
 
-	status, err := manager.DeliverPrompt(DeliverPromptRequest{
-		Title:              session.RootSessionTitle,
-		RepoPath:           repoPath,
-		Program:            "claude",
-		Prompt:             "monitor-event",
-		DeferWhileAttached: true,
-	})
+	// Give the delivery goroutine time to enter waitForTargetSession, then let
+	// the outside creator "finish": register the instance and drop the
+	// reservation.
+	time.Sleep(100 * time.Millisecond)
+
+	inst, err := session.NewInstance(session.InstanceOptions{Title: "root", Path: repoPath, Program: "claude"})
 	if err != nil {
-		t.Fatalf("a deferred re-emerging-root delivery must not error: %v", err)
+		t.Fatalf("NewInstance: %v", err)
+	}
+	inst.SetBackend(recordingBackend{readyFakeBackend{session.NewFakeBackend()}, rec})
+	inst.SetStartedForTest(true)
+	inst.SetStatusForTest(session.Running)
+	seedDiskInstance(t, repo.ID, "root", repoPath)
+	manager.mu.Lock()
+	manager.instances[key] = inst
+	delete(manager.reservedTitles, key)
+	manager.mu.Unlock()
+
+	wg.Wait()
+
+	if deliverErr != nil {
+		t.Fatalf("a deferred delivery must not error: %v", deliverErr)
 	}
 	if status != StatusDeferredAttached {
-		t.Fatalf("status = %q, want %q — the re-emerging-root path must honor DeferWhileAttached", status, StatusDeferredAttached)
+		t.Fatalf("status = %q, want %q — the concurrent-create wait path must honor DeferWhileAttached", status, StatusDeferredAttached)
 	}
 	if got := rec.snapshot(); len(got) != 0 {
 		t.Fatalf("a deferred delivery must NOT paste into the attached root pane, got %v", got)

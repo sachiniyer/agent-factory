@@ -25,19 +25,19 @@ func TestKillConfirmNamesAUserBranchThatSurvives(t *testing.T) {
 	}
 	impact := session.WorktreeCleanupImpact{Path: dir, Branch: "dev/beta", RemoveWorktree: true, DeleteBranch: true}
 	loss := assessKillLoss(impact)
-	msg := killConfirmMessage("beta", joinWarnings(loss.warnings), false, &impact)
+	msg := killConfirmMessage("beta", joinWarnings(loss.warnings), &impact)
 	assert.Contains(t, msg, "'feature/done-flag'")
 	assert.Contains(t, msg, "kept in the repo")
 
 	out, err := exec.Command("git", "-C", dir, "checkout", "-q", "dev/beta").CombinedOutput()
 	require.NoError(t, err, string(out))
-	msg = killConfirmMessage("beta", joinWarnings(assessKillLoss(impact).warnings), false, &impact)
+	msg = killConfirmMessage("beta", joinWarnings(assessKillLoss(impact).warnings), &impact)
 	assert.NotContains(t, msg, "kept in the repo", "HEAD on the owned branch: nothing extra survives")
 }
 
 // An unreadable HEAD is said, never guessed.
 func TestKillConfirmSaysWhenTheWorktreeBranchCannotBeRead(t *testing.T) {
 	impact := session.WorktreeCleanupImpact{Path: t.TempDir(), Branch: "dev/beta", RemoveWorktree: true, DeleteBranch: true}
-	msg := killConfirmMessage("beta", joinWarnings(assessKillLoss(impact).warnings), false, &impact)
+	msg := killConfirmMessage("beta", joinWarnings(assessKillLoss(impact).warnings), &impact)
 	assert.Contains(t, msg, "Could not read the worktree's current branch")
 }

@@ -66,11 +66,10 @@ type ProjectConfig struct {
 	// LimitAccountCandidates replaces the global account-swap candidate list for
 	// this project. It is machine-local identity policy, never checked in.
 	LimitAccountCandidates []string `toml:"limit_account_candidates,omitempty"`
-	// RootAgent is the personal per-project root-agent profile (#2216 Phase 6):
-	// whether THIS project keeps an always-ensured root session on this machine,
-	// and the command it runs. It is the highest-precedence root-agent layer, so
-	// it can enable, disable, or reprogram a root the global default or a legacy
-	// root_agents entry set — see config.ResolveRootAgent.
+	// RootAgent stays decodable so a stored [root_agent] table keeps this file
+	// valid — the removed feature's keys load but are inert (#8247), and the
+	// table is stripped from the allowlist-checked shape before the personal
+	// key check so a stale one cannot reject the file.
 	RootAgent RootAgent `toml:"root_agent,omitempty"`
 	// AccountHandoff is the personal per-project [account_handoff] layer
 	// (#6776): the leaves the resolution's MergeTableByField reads come from the
@@ -82,8 +81,8 @@ type ProjectConfig struct {
 	// result, not here.
 	AccountHandoff AccountHandoffConfig `toml:"account_handoff,omitempty"`
 
-	// unknownLeaves lists the [root_agent] leaves the typed decode dropped
-	// because no RootAgent field matches them; see UnknownLeaves.
+	// unknownLeaves lists the structured-table leaves the typed decode dropped
+	// because no field matches them; see UnknownLeaves.
 	unknownLeaves []InRepoUnknownLeaf
 
 	// setKeys records which top-level keys were present in the file so the
@@ -101,20 +100,8 @@ func (c *ProjectConfig) IsSet(key string) bool {
 	return c != nil && c.setKeys[key]
 }
 
-// RootAgentLayer extracts the personal per-project [root_agent] singleton layer,
-// or nil when the personal config did not declare [root_agent]. Presence of
-// `enabled` comes from the decoded shape so an explicit `enabled=false` (a
-// disabling override) is distinguished from absence.
-func (c *ProjectConfig) RootAgentLayer() *RootAgentLayer {
-	if c == nil {
-		return nil
-	}
-	shape, _ := c.source.topLevel("root_agent")
-	return rootAgentLayerFromShape(c.RootAgent, shape)
-}
-
-// UnknownLeaves reports the [root_agent] leaves the personal config's typed
-// decode dropped because no RootAgent field matches them, sorted by table then
+// UnknownLeaves reports the structured-table leaves the personal config's
+// typed decode dropped because no field matches them, sorted by table then
 // key. Empty for a clean file. Mirrors InRepoConfig.UnknownLeaves so af doctor
 // and tests can list personal unknown leaves the same way they list in-repo
 // [docker]/[ssh] ones; unlike the warning, which is emitted once per process,
@@ -133,21 +120,18 @@ func (c *ProjectConfig) UnknownLeaves() []InRepoUnknownLeaf {
 var projectPersonalAllowedKeys = manifestKeysForSource(SourceProjectPersonal)
 
 // projectPersonalAllowedTableLeaves mirrors inRepoAllowedTableLeaves for the
-// structured [root_agent] table this loader admits. root_agent is the only
+// structured tables this loader admits. account_handoff is the only
 // structured (struct-typed) table whose Sources admit SourceProjectPersonal —
 // program_overrides and default_accounts are free-form maps keyed by agent
 // name, so their leaves are dynamic, not struct fields — so this map has one
-// entry. The set is derived from RootAgent's struct tags the same way
-// inRepoAllowedTableLeaves derives DockerConfig/SSHConfig leaves, so adding a
-// field to RootAgent automatically admits it here. An unknown/typo'd leaf
-// (e.g. "enabld" for "enabled") earns a loud warn-only warning in
-// parseProjectConfig via the shared #4599 warnUnknownTableLeaf machinery,
-// matching the in-repo [docker]/[ssh] surface and the global strict probe —
-// before this map existed a typo'd leaf was silently dropped with no
-// diagnostic on the one root-agent surface (personal) that has no other
-// leaf-validation path.
+// entry. The set is derived from AccountHandoffConfig's struct tags the same
+// way inRepoAllowedTableLeaves derives DockerConfig/SSHConfig leaves, so
+// adding a field to the table automatically admits it here. An unknown/typo'd
+// leaf earns a loud warn-only warning in parseProjectConfig via the shared
+// #4599 warnUnknownTableLeaf machinery, matching the in-repo [docker]/[ssh]
+// surface and the global strict probe — without it a typo'd leaf would be
+// silently dropped with no diagnostic.
 var projectPersonalAllowedTableLeaves = map[string]map[string]bool{
-	"root_agent":      tableLeavesForType(reflect.TypeOf(RootAgent{})),
 	"account_handoff": tableLeavesForType(reflect.TypeOf(AccountHandoffConfig{})),
 }
 
@@ -238,6 +222,14 @@ func parseProjectConfig(data []byte, path string) (*ProjectConfig, error) {
 		warnRemovedBacklogValue(value, "personal project config "+prettyPath)
 		delete(metadata.shape, "backlog")
 	}
+	if value, present := metadata.shape["root_agent"]; present {
+		// The removed root agent (#8247): the notice fires once per file per
+		// process, and the key is stripped from the allowlist-checked shape so
+		// a stale table cannot reject the file — it decodes into the inert
+		// RootAgent field below, same as any unreferenced field.
+		warnRemovedRootAgentValue(value, "personal project config "+prettyPath)
+		delete(metadata.shape, "root_agent")
+	}
 	for key := range metadata.shape {
 		if !isProjectPersonalKey(key) {
 			return nil, fmt.Errorf("personal project config %s: %q cannot be set per project (allowed keys: %s)",
@@ -245,25 +237,23 @@ func parseProjectConfig(data []byte, path string) (*ProjectConfig, error) {
 		}
 	}
 
-	// Warn on unknown/typo'd leaves under the personal [root_agent] table —
+	// Warn on unknown/typo'd leaves under the personal structured tables —
 	// the same #4599 machinery the in-repo loader uses for [docker]/[ssh].
-	// The top-level allowlist above admits [root_agent], but the typed decode
+	// The top-level allowlist above admits these tables, but the typed decode
 	// below uses Go's non-strict unmarshalling, which silently discards any
-	// leaf not on RootAgent. A hand-edited `enabld = true` or
-	// `prograam = 'claude'` would otherwise parse with err = nil and yield a
-	// present-but-contributing-nothing layer (EnabledSet=false, zero-value
-	// profile) with no diagnostic: the global root-agent surface already
-	// warns via its strict DisallowUnknownFields probe, and root_agent admits
-	// no in-repo layer, so the personal layer was the only root-agent surface
-	// with no leaf-level check. Walk the shape's [root_agent] sub-table and
-	// warn via warnUnknownTableLeaf for any leaf not in the struct-tag-derived
+	// leaf not on the struct. A hand-edited `modde = 'live'` would otherwise
+	// parse with err = nil and yield a present-but-contributing-nothing leaf
+	// with no diagnostic: the global surface already warns via its strict
+	// DisallowUnknownFields probe, so the personal layer was the one surface
+	// with no leaf-level check. Walk each allowed table's sub-table and warn
+	// via warnUnknownTableLeaf for any leaf not in the struct-tag-derived
 	// allowlist. Per the owner's "warn now, reject later" decision the config
 	// still loads; only the silent drop of genuine typos is removed. The
 	// memoized one-per-(file,table,leaf) warning avoids repeating on the
 	// daemon's repeated loads. Case folding matches the typed decoder: the
 	// shape key's casing is preserved from the file, the lookup lowercases
-	// it so a spelling the decode accepts (e.g. Enabled) loads cleanly and
-	// the warning lands on genuine typos (e.g. "enabld", "prograam").
+	// it so a spelling the decode accepts loads cleanly and the warning lands
+	// on genuine typos.
 	var unknownLeaves []InRepoUnknownLeaf
 	for table, allowed := range projectPersonalAllowedTableLeaves {
 		raw, present := metadata.shape[table]
@@ -326,7 +316,6 @@ func parseProjectConfig(data []byte, path string) (*ProjectConfig, error) {
 	shellValues := shellValueSet{}
 	shellValues.addMap("program_overrides", cfg.ProgramOverrides, nil, "")
 	shellValues.add("on_archive_command", cfg.OnArchiveCommand)
-	shellValues.add("root_agent.program", cfg.RootAgent.Program)
 	shellValues.warnExecSeparator(prettyPath)
 
 	normalizedCandidates, err := normalizeLimitAccountCandidates(cfg.LimitAccountCandidates)
@@ -692,9 +681,6 @@ func ResolveRegisteredProjectRepoID(parent context.Context, project Project) (st
 // still agree. Keeping the identity root with the ID matters for bare
 // repositories addressed through linked worktrees.
 func ResolveRegisteredProjectRepo(parent context.Context, project Project) (*RepoContext, bool) {
-	if registeredProjectProofRaceHookForTest != nil {
-		registeredProjectProofRaceHookForTest()
-	}
 	ctx, cancel := context.WithTimeout(parent, registeredProjectProbeTimeout)
 	defer cancel()
 	root := project.Root
@@ -816,22 +802,7 @@ func ResolveProjectSelector(selector string) (Project, error) {
 		binding.root, selector)
 }
 
-// registeredProjectProofRaceHookForTest, when non-nil, runs at the top of
-// ResolveRegisteredProjectRepoID. Its callers resolve the same path a moment
-// earlier, and the window between those two probes is where the same MARKED
-// checkout can come to resolve under a different identity — its common
-// directory moved (#3530 review id 3919604357). Nothing else can hold that
-// window open.
-var registeredProjectProofRaceHookForTest func()
-
 // workspaceGitEntryHookForTest delays the parked .git stat inside
 // observeWorkspaceGitEntry, standing in for a workspace on an unresponsive
 // filesystem — the shape no local path can reproduce.
 var workspaceGitEntryHookForTest func()
-
-// SetRegisteredProjectProofRaceHookForTest installs hook for the duration of a
-// test in another package, and clears it afterwards.
-func SetRegisteredProjectProofRaceHookForTest(t interface{ Cleanup(func()) }, hook func()) {
-	registeredProjectProofRaceHookForTest = hook
-	t.Cleanup(func() { registeredProjectProofRaceHookForTest = nil })
-}

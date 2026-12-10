@@ -129,7 +129,6 @@ func (m *home) fetchSnapshotCmd() tea.Cmd {
 	allRepos := allReposSnapshotFetcher
 	liveArming := liveTaskArmingFetcher
 	registryGen := m.registryViewGen
-	rootAgentKeys := m.rootAgentKeys()
 	spellings := m.spellingCache()
 	return func() tea.Msg {
 		// The registry read runs beside the daemon fetches rather than after
@@ -143,7 +142,7 @@ func (m *home) fetchSnapshotCmd() tea.Cmd {
 			if isRemoteTarget() {
 				return
 			}
-			registry = readProjectRegistryView(rootAgentKeys, nil, spellings, true)
+			registry = readProjectRegistryView(nil, spellings, true)
 			registry.gen = registryGen
 			spellings.retain(registry.spellings)
 		}()

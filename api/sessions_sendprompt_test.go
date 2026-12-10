@@ -29,7 +29,6 @@ func resetSendPromptState(t *testing.T) {
 	prevCreate := sendPromptCreateFlag
 	prevAll := sendPromptAllFlag
 	prevAllRepos := sendPromptAllReposFlag
-	prevRoot := sendPromptIncludeRootFlag
 	prevRepo := repoFlag
 	t.Cleanup(func() {
 		clearSendPromptFlags()
@@ -38,7 +37,6 @@ func resetSendPromptState(t *testing.T) {
 		sendPromptCreateFlag = prevCreate
 		sendPromptAllFlag = prevAll
 		sendPromptAllReposFlag = prevAllRepos
-		sendPromptIncludeRootFlag = prevRoot
 		repoFlag = prevRepo
 	})
 	clearSendPromptFlags()
@@ -52,7 +50,6 @@ func clearSendPromptFlags() {
 	sendPromptCreateFlag = false
 	sendPromptAllFlag = false
 	sendPromptAllReposFlag = false
-	sendPromptIncludeRootFlag = false
 	for _, name := range sendPromptFlagNames {
 		if f := sessionsSendPromptCmd.Flags().Lookup(name); f != nil {
 			f.Changed = false

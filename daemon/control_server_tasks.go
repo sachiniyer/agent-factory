@@ -98,12 +98,8 @@ func (s *controlServer) addTask(ctx context.Context, req AddTaskRequest, resp *A
 				s.manager.taskTargetMu.Unlock()
 			}
 		}()
-		repoID := taskRepoIDForValidation(req.Task.ProjectPath)
-		validation := s.manager.prepareTaskTargetValidation(
-			repoID, req.Task.TargetSession, req.Task.Enabled,
-		)
 		validate = func(candidate task.Task) error {
-			return s.manager.validateEnabledTaskTarget(candidate, validation)
+			return s.manager.validateEnabledTaskTarget(candidate)
 		}
 	}
 	// The sandbox owner is the daemon's credential, never the caller's:
@@ -185,23 +181,6 @@ func (s *controlServer) updateTask(ctx context.Context, req UpdateTaskRequest, r
 			legacyPath = existing.ProjectPath
 			legacyRepoID = taskRepoIDForValidation(legacyPath)
 		}
-		validationRepoID := existing.RepoID
-		if req.Update.ProjectPath != nil {
-			validationRepoID = taskRepoIDForValidation(*req.Update.ProjectPath)
-		} else if validationRepoID == "" {
-			validationRepoID = legacyRepoID
-		}
-		validationTarget := existing.TargetSession
-		if req.Update.TargetSession != nil {
-			validationTarget = *req.Update.TargetSession
-		}
-		validationEnabled := existing.Enabled
-		if req.Update.Enabled != nil {
-			validationEnabled = *req.Update.Enabled
-		}
-		validation := s.manager.prepareTaskTargetValidation(
-			validationRepoID, validationTarget, validationEnabled,
-		)
 		validateTargetRelationship := req.Update.Enabled != nil ||
 			req.Update.TargetSession != nil || req.Update.ProjectPath != nil
 		validate = func(candidate task.Task) (string, error) {
@@ -209,7 +188,7 @@ func (s *controlServer) updateTask(ctx context.Context, req UpdateTaskRequest, r
 				candidate.RepoID = legacyRepoID
 			}
 			if validateTargetRelationship {
-				if err := s.manager.validateEnabledTaskTarget(candidate, validation); err != nil {
+				if err := s.manager.validateEnabledTaskTarget(candidate); err != nil {
 					return "", err
 				}
 			}

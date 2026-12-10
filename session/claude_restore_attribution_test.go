@@ -39,9 +39,6 @@ func TestNewerConversationIsEvidenceOnlyInADirectoryAfOwns(t *testing.T) {
 	inPlace := row(repo, worktree, false)
 	inPlace.inPlace = true
 	require.False(t, inPlace.newerConversationIsEvidence(worktree), "an `af sessions create --here` session")
-	root := row(repo, worktree, false)
-	root.Title = RootSessionTitle
-	require.False(t, root.newerConversationIsEvidence(worktree), "the root agent")
 	require.False(t, (&Instance{Title: "t"}).newerConversationIsEvidence(worktree), "no worktree")
 }
 
@@ -333,11 +330,6 @@ func TestACodexRowInTheUsersCheckoutResumesItsOwnThread(t *testing.T) {
 			gw, err := sessiongit.NewGitWorktreeFromStorage(t.TempDir(), checkout, "t", "main", "", true, false)
 			require.NoError(t, err)
 			return &Instance{Title: "t", Program: tmux.ProgramCodex, Path: checkout, gitWorktree: gw, Tabs: []*Tab{{Conversation: conv}}}
-		}},
-		{name: "the root agent", row: func(t *testing.T, checkout string, conv AgentConversationData) *Instance {
-			inst := staleResumeInstance(t, checkout, conv)
-			inst.Title = RootSessionTitle
-			return inst
 		}},
 		{name: "a --here session", row: func(t *testing.T, checkout string, conv AgentConversationData) *Instance {
 			inst := staleResumeInstance(t, checkout, conv)

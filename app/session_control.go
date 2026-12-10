@@ -377,7 +377,7 @@ var restoreSessionThroughDaemon = func(request daemon.RestoreSessionRequest) (st
 
 // deleteProjectThroughDaemon routes the TUI's delete-project verb (#1735)
 // through the daemon (the single writer): it archives the repo's live sessions
-// (restorable), tears down any in-place ones, and drops its root_agents opt-in.
+// (restorable), and tears down any in-place ones.
 // A package var so the app test suite can stub it without dialing a real daemon.
 var deleteProjectThroughDaemon = func(repoRoot, repoID string) (daemon.DeleteProjectResponse, error) {
 	var resp daemon.DeleteProjectResponse

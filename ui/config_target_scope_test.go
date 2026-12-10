@@ -273,16 +273,15 @@ func TestConfigPaneGlobalSaveReResolvesAMergedProjectRow(t *testing.T) {
 }
 
 // TestConfigPaneGlobalSaveReResolvesADependentProjectRow is the second Codex P2
-// on #7017: the edited row need not be the one that moves. root_agents is a
-// global-only map, but an entry keyed by this checkout is the legacy layer of
-// the project's root_agent, so saving it changes a DIFFERENT row's effective
-// value — which must not stay on screen until a reopen.
+// on #7017: the edited row need not be the one that moves. A global key like
+// default_program is the layer beneath the project-scoped composite row, so
+// saving it changes the SAME key's effective value in the project read —
+// which must not stay on screen until a reopen.
 func TestConfigPaneGlobalSaveReResolvesADependentProjectRow(t *testing.T) {
 	localTarget(t)
 	localPath, _ := seedLocalConfig(t)
 	repo := localScopeRepo(t, "post_worktree_commands = []\n")
-	legacy := "schema_version = 1\n\n[root_agents]\n\"" + repo.Root + "\" = { program = \"aider\" }\n"
-	if err := os.WriteFile(localPath, []byte(legacy), 0o644); err != nil {
+	if err := os.WriteFile(localPath, []byte("schema_version = 1\ndefault_program = \"aider\"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -293,8 +292,8 @@ func TestConfigPaneGlobalSaveReResolvesADependentProjectRow(t *testing.T) {
 	if scope == nil {
 		t.Fatalf("fixture: the project read must be honored, got location %q", location)
 	}
-	if got := entryValue(t, entries, "root_agent"); !strings.Contains(got, "aider") {
-		t.Fatalf("fixture: the legacy entry must supply root_agent's program, got %q", got)
+	if got := entryValue(t, entries, "default_program"); !strings.Contains(got, "aider") {
+		t.Fatalf("fixture: the global layer must supply the project's default_program, got %q", got)
 	}
 	c := NewConfigPane()
 	c.SetSize(200, 200)
@@ -302,16 +301,16 @@ func TestConfigPaneGlobalSaveReResolvesADependentProjectRow(t *testing.T) {
 	c.SetFocus(true)
 	c.showAdvanced = true
 	c.rebuildRows()
-	selectKey(t, c, "root_agents")
+	selectKey(t, c, "default_program")
 	c.HandleKeyPress(tea.KeyMsg{Type: tea.KeyEnter})
 	c.input.SetValue("")
-	typeInto(c, `{"`+repo.Root+`":{"program":"codex"}}`)
+	typeInto(c, `codex`)
 	c.HandleKeyPress(tea.KeyMsg{Type: tea.KeyEnter})
 	if c.statusIsError {
 		t.Fatalf("the global save failed: %s", c.status)
 	}
 
-	if got := entryValue(t, c.entries, "root_agent"); !strings.Contains(got, "codex") || strings.Contains(got, "aider") {
-		t.Errorf("after editing root_agents the project's root_agent row is %q, want the new program codex", got)
+	if got := entryValue(t, c.entries, "default_program"); !strings.Contains(got, "codex") || strings.Contains(got, "aider") {
+		t.Errorf("after the global edit the project's default_program row is %q, want the new value codex", got)
 	}
 }

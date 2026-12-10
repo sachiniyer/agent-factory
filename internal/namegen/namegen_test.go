@@ -4,14 +4,12 @@ import (
 	"regexp"
 	"strings"
 	"testing"
-
-	"github.com/sachiniyer/agent-factory/session"
 )
 
 // wordRe pins every wordlist entry to a single lowercase [a-z] word. This is the
 // property that lets a joined "adjective-noun" be used verbatim as a session
-// title: it sanitizes to itself as a git branch and a tmux name, and can never
-// equal the reserved "root" title or need trimming.
+// title: it sanitizes to itself as a git branch and a tmux name and never needs
+// trimming.
 var wordRe = regexp.MustCompile(`^[a-z]+$`)
 
 func TestWordlistsAreCleanSlugs(t *testing.T) {
@@ -27,9 +25,6 @@ func TestWordlistsAreCleanSlugs(t *testing.T) {
 			if !wordRe.MatchString(w) {
 				t.Errorf("%s %q is not a single lowercase [a-z] word", group.name, w)
 			}
-			if session.IsReservedTitle(w) {
-				t.Errorf("%s %q collides with the reserved root title", group.name, w)
-			}
 			if seen[w] {
 				t.Errorf("%s %q is duplicated in its list", group.name, w)
 			}
@@ -42,14 +37,12 @@ func TestWordlistsAreCleanSlugs(t *testing.T) {
 }
 
 // TestGeneratedNameIsNeverReserved is the belt-and-suspenders check that no
-// adjective-noun pair (not just the individual words) reads as the root title.
-func TestGeneratedNameIsNeverReserved(t *testing.T) {
+// TestGeneratedNameIsACleanSlug checks every adjective-noun pair (not just the
+// individual words) still sanitizes to itself.
+func TestGeneratedNameIsACleanSlug(t *testing.T) {
 	for _, a := range adjectives {
 		for _, n := range nouns {
 			name := a + "-" + n
-			if session.IsReservedTitle(name) {
-				t.Fatalf("generated name %q is reserved", name)
-			}
 			if !wordRe.MatchString(strings.ReplaceAll(name, "-", "")) {
 				t.Fatalf("generated name %q is not a clean slug", name)
 			}

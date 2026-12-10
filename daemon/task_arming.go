@@ -40,8 +40,7 @@ func (m *Manager) persistedTasksForArming(scope watchScope) (taskArmingSnapshot,
 		recordsVerdict := recordsArmingVerdictFor(candidate, scope)
 		target := task.CanonicalTargetSession(candidate.TargetSession)
 		if candidate.Enabled && target != "" {
-			validation := m.prepareTaskTargetValidation(candidate.RepoID, target, true)
-			if err := m.validateEnabledTaskTarget(candidate, validation); err != nil {
+			if err := m.validateEnabledTaskTarget(candidate); err != nil {
 				snapshot.refused = append(snapshot.refused, fmt.Errorf("persisted task %q was not armed because its target relationship is unsafe: %w", candidate.ID, err))
 				if recordsVerdict {
 					m.recordArmingStatus(candidate, notArmedStatus(err))

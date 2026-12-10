@@ -417,33 +417,6 @@ func TestRenderBriefingCoversEveryTierAndKey(t *testing.T) {
 	}
 }
 
-// TestRootAgentManifestDistinguishesLegacyMapFromCurrentProfile pins the copy
-// shared by the manifest, TUI/web editors, and config assistant. The two
-// permanent spellings must never be presented as unlabeled peer tables.
-func TestRootAgentManifestDistinguishesLegacyMapFromCurrentProfile(t *testing.T) {
-	entries := map[string]ManifestEntry{}
-	for _, entry := range Manifest() {
-		entries[entry.Key] = entry
-	}
-
-	if !strings.Contains(entries["root_agents"].Purpose, "Legacy path map") {
-		t.Errorf("root_agents purpose does not label the legacy path map: %q", entries["root_agents"].Purpose)
-	}
-	if !strings.Contains(entries["root_agent"].Purpose, "Current project profile") {
-		t.Errorf("root_agent purpose does not label the current project profile: %q", entries["root_agent"].Purpose)
-	}
-
-	briefing := RenderBriefing(DefaultConfig(), "/tmp/af/config.toml")
-	for _, want := range []string{"Legacy path map", "Current project profile"} {
-		if !strings.Contains(briefing, want) {
-			t.Errorf("briefing does not contain %q:\n%s", want, briefing)
-		}
-	}
-	if strings.Contains(briefing, "root_agents_by_path") {
-		t.Error("the migration must not introduce a third spelling")
-	}
-}
-
 // TestRenderBriefingShowsCurrentValues is the reason the briefing takes a *Config
 // at all: an agent asked to change a setting needs to know what it is NOW, not
 // just what it defaults to. It uses values that differ from every default, so a
@@ -456,7 +429,6 @@ func TestRenderBriefingShowsCurrentValues(t *testing.T) {
 	cfg.DaemonPollInterval = 4321
 	cfg.VSCodeServerBinary = "/opt/code-server/bin/code-server"
 	cfg.CORSAllowedOrigins = []string{"https://af.example.com"}
-	cfg.RootAgents = map[string]RootAgentConfig{"/home/me/myrepo": {}}
 
 	out := RenderBriefing(cfg, "/tmp/af/config.toml")
 
@@ -470,9 +442,6 @@ func TestRenderBriefingShowsCurrentValues(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("briefing is missing current value %q:\n%s", want, out)
 		}
-	}
-	if !strings.Contains(out, "/home/me/myrepo") {
-		t.Errorf("briefing does not render the current root_agents table:\n%s", out)
 	}
 
 	// An empty value must read as unset, not as a blank.
@@ -496,10 +465,6 @@ func TestRenderBriefingTellsAgentHowToSet(t *testing.T) {
 		"`af config set limit_patterns <value>`",
 		"`af config set appearance <value>`",
 		"`af config set session_env_passthrough <value>`",
-		"`af config set root_agents <value>`",
-		"`af config set root_agent <value>`",
-		"`af config set root_agent.enabled <value>`",
-		"`af config set root_agent.program <value>`",
 		"`af config set keys <value>`",
 	} {
 		if !strings.Contains(out, want) {

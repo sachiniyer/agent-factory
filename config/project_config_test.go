@@ -121,26 +121,6 @@ func TestCheckoutMarkerTimeoutReusesParkedRead(t *testing.T) {
 	require.Equal(t, project.CheckoutID, got, "a completed flight must release the path for a fresh healthy read")
 }
 
-func TestRootAgentInspectionPropagatesCompletedCheckoutProbeFailure(t *testing.T) {
-	_, repoRoot, _ := registeredTestProject(t)
-	cfg, err := LoadConfig()
-	require.NoError(t, err)
-	realGit, err := exec.LookPath("git")
-	require.NoError(t, err)
-	shimDir := t.TempDir()
-	shim := filepath.Join(shimDir, "git")
-	script := fmt.Sprintf("#!/bin/sh\nif [ \"$3\" = rev-parse ] && [ \"$4\" = --git-common-dir ] && [ \"$#\" -eq 4 ]; then exit 7; fi\nexec %q \"$@\"\n", realGit)
-	require.NoError(t, os.WriteFile(shim, []byte(script), 0o755))
-	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_, err = ResolveRootAgentInspectionSnapshotWithConfigContext(ctx, cfg, repoRoot, false)
-	require.Error(t, err, "a failed checkout probe must not read as an absent personal layer")
-	require.Contains(t, err.Error(), "exit status 7")
-	require.NotErrorIs(t, err, context.DeadlineExceeded)
-}
-
 func TestLoadProjectConfigAbsentIsNoLayer(t *testing.T) {
 	_, _, project := registeredTestProject(t)
 	cfg, err := LoadProjectConfig(project.ID)
@@ -266,13 +246,13 @@ func TestResolveProjectSelectorByLinkedWorktreeIdentity(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, first.ID, resolved.ID)
 
-	personal, err := SetProjectConfigValue(secondRoot, "root_agent", `{"enabled":true}`)
+	personal, err := SetProjectConfigValue(secondRoot, "default_program", "codex")
 	require.NoError(t, err)
 	require.Equal(t, first.ID, filepath.Base(filepath.Dir(personal.Path)))
 	config, err := LoadProjectConfig(first.ID)
 	require.NoError(t, err)
 	require.NotNil(t, config)
-	require.True(t, config.RootAgentLayer().Value.Enabled)
+	require.Equal(t, "codex", config.DefaultProgram)
 
 	unrelated := initProjectRegistryRepo(t, filepath.Join(base, "unrelated"))
 	_, err = ResolveProjectSelector(unrelated)
@@ -297,7 +277,7 @@ func TestResolveProjectSelectorRejectsCopiedCheckoutMarker(t *testing.T) {
 	require.Contains(t, err.Error(), "checkout marker "+project.CheckoutID+" appears at both")
 	require.Contains(t, err.Error(), "move or remove one copy; af will not choose between them")
 
-	_, err = SetProjectConfigValue(copyRoot, "root_agent", `{"enabled":true}`)
+	_, err = SetProjectConfigValue(copyRoot, "default_program", "codex")
 	require.Error(t, err)
 	after, readErr := os.ReadFile(personalPath)
 	require.NoError(t, readErr)

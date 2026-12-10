@@ -204,31 +204,6 @@ terminal_font_size_phone = 8
 	require.False(t, ok, "a leaf outside the schema must not project")
 }
 
-// TestRootAgentLeafGetUnchangedByWebScope proves the per-leaf origin walk the
-// web table added under resolveReplace did not rewire root_agent: its leaves
-// still project through the composite merge they always used.
-func TestRootAgentLeafGetUnchangedByWebScope(t *testing.T) {
-	repoRoot := setupProvenanceTest(t, `
-schema_version = 1
-
-[root_agent]
-enabled = true
-program = "claude"
-`)
-	resolved, err := ResolveConfig(repoRoot)
-	require.NoError(t, err)
-
-	enabled, ok := resolved.ResolvedValuePath("root_agent.enabled")
-	require.True(t, ok, "root_agent.enabled must still project")
-	require.Equal(t, true, enabled.Value)
-	require.NotNil(t, enabled.Winner)
-	require.Equal(t, SourceGlobal.String(), enabled.Winner.Layer)
-
-	program, ok := resolved.ResolvedValuePath("root_agent.program")
-	require.True(t, ok)
-	require.Equal(t, "claude", program.Value)
-}
-
 // TestWebFontSizeSettableOnlyGlobally pins the global-only rule: the personal
 // project layer must refuse the key rather than store a display preference a
 // cloned repository could impose on the operator.

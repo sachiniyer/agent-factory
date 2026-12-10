@@ -531,15 +531,6 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	if liveness == session.LiveLimitReached {
 		titleText = limitBadgePrefix(i, r.now()) + titleText
 	}
-	// A re-created root that did not come back on its prior conversation (#2629)
-	// is orthogonal to liveness too — the row is Ready and looks exactly like one
-	// that resumed cleanly, which is the whole bug. The note says which, until the
-	// user opens the pane and the daemon clears it. The wording comes from the
-	// shared session vocabulary, so the TUI and the web rail cannot render two
-	// different words for one fact.
-	if note := i.RootRecreateContext().Note(); note != "" {
-		titleText = "[" + note + "] " + titleText
-	}
 	// An incomplete archive stays exceptional after automatic Lost recovery.
 	// Unlike an operation toast, this prefix and the retained-source line below
 	// are derived on every render from the live snapshot, so they cannot expire.

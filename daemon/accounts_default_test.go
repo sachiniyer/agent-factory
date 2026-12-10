@@ -175,20 +175,6 @@ func TestNoDefaultIsAppliedForAnUnrecognizedProgram(t *testing.T) {
 	assert.Empty(t, req.Account)
 }
 
-// The daemon's always-ensured root agent is deliberately out of scope: its
-// command comes from `[root_agent]` config rather than an agent enum, and the
-// account boundary fails closed on a launch shape nobody has proven. A key set
-// about ordinary creates must not be able to stop a project's guaranteed session
-// from coming up.
-func TestTheReservedRootAgentCreateTakesNoProjectDefault(t *testing.T) {
-	_, repoPath, project := defaultAccountFixture(t, "codex", "work")
-	writeProjectAccounts(t, project, "[default_accounts]\ncodex = \"work\"\n")
-
-	req := CreateSessionRequest{Title: "root", RepoPath: repoPath, Program: "codex", allowReserved: true}
-	require.NoError(t, applyDefaultAccount(&config.Config{}, &req))
-	assert.Empty(t, req.Account, "the root agent keeps the identity it has always had")
-}
-
 // TestListAccountsReportsTheProjectDefaults is the catalog half: the pickers
 // preselect what the create will apply, from the same resolver, so the two cannot
 // disagree about which identity a create is about to use.

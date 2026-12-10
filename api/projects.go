@@ -155,14 +155,13 @@ var projectsDeleteCmd = &cobra.Command{
 
 Every regular worktree session is archived (its tmux is torn down and its
 worktree moved to the archive dir, but its branch and uncommitted changes are
-preserved). The always-on root agent (if any) is stopped and its root-agent
-opt-in removed. In-place sessions (the root agent, 'af sessions create --here')
-are torn down instead of archived — their cleanup never touches your working
-tree or branch.
+preserved). In-place sessions ('af sessions create --here') are torn down
+instead of archived — their cleanup never touches your working tree or
+branch.
 
 The durable project registration, if any, is removed so the project leaves the
 project list. Restoring an archived session makes its repository active again,
-but does not restore the durable registration or root-agent opt-in.
+but does not restore the durable registration.
 
 Your real git repository is never touched. To undo a mis-click, restore any
 archived session with 'af sessions restore <title>'.

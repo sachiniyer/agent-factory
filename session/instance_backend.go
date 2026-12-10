@@ -124,7 +124,7 @@ func (i *Instance) FailedCreateCleanupProvedClear() bool {
 
 // KillTrustingOwnLifecycleLock is Kill for the callers that hold this session's
 // exclusive lifecycle lock for their ENTIRE call: daemon's KillSession (#3413),
-// finishUserKill's tombstone retry (#3583), and reapDeadRoot's root-agent
+// finishUserKill's tombstone retry (#3583), and the archive-abort
 // teardown (#3699). What licenses the trust is the per-session op-lock held
 // unbroken across the teardown, a killsInFlight claim registered for its whole
 // duration, and the instance keeping its (repo, title) map slot until the

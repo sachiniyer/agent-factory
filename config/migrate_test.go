@@ -214,16 +214,17 @@ listen_addr = '127.0.0.1:8443'
 	assert.Equal(t, "127.0.0.1:8443", cfg.ListenAddr)
 }
 
-// TestMigrateLeavesRootAgentsInPlaceAndNamesTheStep is the reason migrate does
-// not refuse wholesale on an un-rewritable key. root_agents' successor is a
-// REGISTERED project's personal [root_agent], so migrating it would mean
-// inventing project registrations — state outside this file, and visible in the
-// project list. It is reported and left alone; the keys that can move still
-// move, because one un-rewritable key must not block an available migration.
-func TestMigrateLeavesRootAgentsInPlaceAndNamesTheStep(t *testing.T) {
+// TestMigrateRemovesTheRootAgentKeys pins #8247's migrate contract: the
+// removed feature's keys have no successor spelling, so the migration excises
+// them outright and reports them under Removed — the migratable keys in the
+// same file still move, and the file still loads.
+func TestMigrateRemovesTheRootAgentKeys(t *testing.T) {
 	const body = `schema_version = 1
 listen_addr = '0.0.0.0:8443'
 require_token = false
+
+[root_agent]
+enabled = true
 
 [root_agents.'/home/me/two']
 [root_agents.'/home/me/one']
@@ -235,33 +236,33 @@ program = 'codex'
 	require.NoError(t, err)
 
 	require.Len(t, result.Migrated, 2, "the migratable keys still migrate")
-	require.Len(t, result.Left, 1)
-	assert.Equal(t, LegacyRootAgentsKey, result.Left[0].Key)
-	assert.Equal(t, legacyRootAgentsManualStep, result.Left[0].Step)
-	assert.Equal(t, []string{"/home/me/one", "/home/me/two"}, result.Left[0].Detail,
-		"each legacy path is named, sorted, so the reader need not open the file")
+	assert.ElementsMatch(t, []string{LegacyRootAgentsKey, "root_agent"}, result.Removed,
+		"both removed keys are reported under Removed")
+	assert.Empty(t, result.Left)
 
 	content := readFile(t, path)
-	assert.Contains(t, content, "[root_agents.'/home/me/one']", "root_agents is left exactly where it was")
-	assert.Contains(t, content, "program = 'codex'")
+	assert.NotContains(t, content, "root_agents", "root_agents is excised from the file")
+	assert.NotContains(t, content, "root_agent", "[root_agent] is excised from the file")
+	assert.NotContains(t, content, "program = 'codex'",
+		"program was a leaf of the removed root_agents entry — it leaves with it")
 	assert.Contains(t, content, "[network]")
 
-	// It still loads, and still resolves the legacy entries.
+	// It still loads — the keys decode into their inert fields.
 	cfg, err := parseConfigTOML([]byte(content), path)
 	require.NoError(t, err)
-	assert.Contains(t, cfg.RootAgents, "/home/me/one")
 	assert.Equal(t, "0.0.0.0:8443", cfg.ListenAddr)
 }
 
-// TestMigrateReportsNoRootAgentsWhenTheMapIsEmpty keeps migrate's presence test
-// identical to the warning's: an empty [root_agents] table configures nothing,
-// warns about nothing, and so must not be reported as left behind either.
-func TestMigrateReportsNoRootAgentsWhenTheMapIsEmpty(t *testing.T) {
-	migrateHome(t, "schema_version = 1\nlisten_addr = '0.0.0.0:8443'\n\n[root_agents]\n")
+// TestMigrateRemovesAnEmptyRootAgentsTable: an empty [root_agents] table
+// configures nothing and warns about nothing, but the key's own presence is
+// enough to name it for removal — the migration strips it too.
+func TestMigrateRemovesAnEmptyRootAgentsTable(t *testing.T) {
+	path := migrateHome(t, "schema_version = 1\nlisten_addr = '0.0.0.0:8443'\n\n[root_agents]\n")
 
 	result, err := MigrateGlobalConfig()
 	require.NoError(t, err)
-	assert.Empty(t, result.Left)
+	assert.Contains(t, result.Removed, LegacyRootAgentsKey)
+	assert.NotContains(t, readFile(t, path), "root_agents")
 }
 
 // TestMigrateConvertsLegacyJSONFirst covers the format half of the ask. The
@@ -319,7 +320,6 @@ func TestConfigDeprecationsDeclareExactlyOneRemedy(t *testing.T) {
 	for _, alias := range configKeyAliases {
 		assert.True(t, seen[alias.legacy], "config alias %q is missing from the deprecation table", alias.legacy)
 	}
-	assert.True(t, seen[LegacyRootAgentsKey])
 }
 
 // TestDeprecatedKeyWarningsNameTheMigrateVerb is the other half of #3624. The
@@ -423,9 +423,6 @@ func TestDeprecatedKeysAreGlobalOnlySoMigrateNeedsNoScope(t *testing.T) {
 			repoRoot := t.TempDir()
 			t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
 			body := deprecation.key + " = 'x'\n"
-			if deprecation.key == LegacyRootAgentsKey {
-				body = "[" + deprecation.key + ".'/x']\n"
-			}
 			writeInRepoTomlConfig(t, repoRoot, body)
 			_, _, err := LoadInRepoConfig(repoRoot)
 			require.Error(t, err, "an in-repo config carrying a deprecated key must fail to load")
@@ -609,27 +606,27 @@ func TestMigrateCautionsWhenATokenRequirementMoves(t *testing.T) {
 	})
 }
 
-// TestRootAgentsWarningAndMigrateReportShareOneStep is the structural pin for
-// the drift the #3624 review caught. The warning's recipe and the migrate
-// report's manual step were separate strings for exactly one commit, and in
-// that commit they disagreed: the report gained "then remove its root_agents
-// entry" and the warning did not, so a reader following the WARNING would
-// register the project, write [root_agent], and still see the warning forever.
-//
-// They are now one literal. This fails if anyone splits them again.
-func TestRootAgentsWarningAndMigrateReportShareOneStep(t *testing.T) {
-	step := legacyRootAgentsDeprecation().migrationRemedy()
-	require.NotEmpty(t, step)
-	assert.Contains(t, legacyRootAgentsAdvice, step,
-		"the loader's warning must carry the same recipe the migrate report prints")
-	assert.Contains(t, step, "remove its root_agents entry",
-		"a recipe that stops before the removal leaves the warning it was meant to end")
+// TestRootAgentRemovalWarningAndMigrateReportShareOneMessage pins #8247's
+// surface contract: the once-per-start warning the loader emits for a stale
+// root-agent key names the same removal and `af config migrate` remedy the
+// migrate report acts on.
+func TestRootAgentRemovalWarningAndMigrateReportShareOneMessage(t *testing.T) {
+	assert.Contains(t, RemovedRootAgentMessage, "#8247")
+	assert.Contains(t, RemovedRootAgentMessage, "af config migrate",
+		"the refusal/deprecation message must name the verb that ends it")
 
-	// And the warning a reader actually sees carries it end to end.
+	// The warning a reader actually sees carries it.
 	warnings := captureLog(t, &aflog.WarningLog)
 	_, err := parseConfigTOML([]byte("schema_version = 1\n\n[root_agents.'/home/me/repo']\n"), "warn.toml")
 	require.NoError(t, err)
-	assert.Contains(t, warnings.String(), step)
+	assert.Contains(t, warnings.String(), RemovedRootAgentMessage)
+
+	// And migrate acts on it: the key is excised and reported under Removed.
+	path := migrateHome(t, "schema_version = 1\n\n[root_agents.'/home/me/repo']\n")
+	result, err := MigrateGlobalConfig()
+	require.NoError(t, err)
+	assert.Contains(t, result.Removed, LegacyRootAgentsKey)
+	assert.NotContains(t, readFile(t, path), "root_agents")
 }
 
 // TestMigratedValueIsTheEffectiveValue pins one meaning for MigratedKey.Value.

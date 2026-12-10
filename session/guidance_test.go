@@ -78,7 +78,7 @@ func TestGuidanceFollowsTheCapabilityProjection(t *testing.T) {
 			assert.Equal(t, hostStores, len(pluginSkills(g)) > 0, "the proposal skill")
 			if !hostStores && !tc.callbackUnavailable {
 				assert.NotContains(t, ref, "\n\n\n", "a dropped section must take its separating blank line with it")
-				assert.Contains(t, ref, "manage its login autostart.\n\nRoot-agent configuration", "tasks then root agent, one blank line")
+				assert.Contains(t, ref, "manage its login autostart.\n\nCreating or prompting a session:", "tasks then prompt guidance, one blank line")
 				assert.Contains(t, ref, "no code changes\".\n\nAsking for the user:", "body then attention, one blank line")
 			}
 		})

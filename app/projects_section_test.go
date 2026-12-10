@@ -173,7 +173,6 @@ func TestProjectsSection_SnapshotRefreshUpdatesRowsLive(t *testing.T) {
 	t.Cleanup(SetAllReposSnapshotFetcherForTest(func(context.Context) ([]session.InstanceData, error) {
 		return nil, nil
 	}))
-	h.appConfig.RootAgents = map[string]config.RootAgentConfig{}
 	h.repoRoot = "/repos/active"
 
 	mk := func(root string) session.InstanceData {
