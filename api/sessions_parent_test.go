@@ -61,6 +61,17 @@ func TestCreateDispatchFlagsValidatesReportTo(t *testing.T) {
 	assert.Empty(t, parent)
 }
 
+// --parent's help must render `--parent title`: pflag takes the first
+// back-quoted word in the usage string as the metavar (ahead of
+// Value.Type()), so `none` in backticks silently replaced the intended
+// metavar and disagreed with generated docs (#8253 play-test F6). Keep
+// `none` unquoted in the prose.
+func TestCreateHelpRendersParentTitleMetavar(t *testing.T) {
+	usage := sessionsCreateCmd.Flags().FlagUsages()
+	assert.Contains(t, usage, "--parent title", "--help must show `--parent title`")
+	assert.NotContains(t, usage, "--parent none", "the literal `none` belongs to the prose, not the metavar")
+}
+
 // The disk-fallback projection carries the same effective report_to the
 // snapshot stamps (#8253 F4): a record written before the tree fields
 // existed reads "human", a child without a stored value reads its parent's

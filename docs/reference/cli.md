@@ -2747,7 +2747,7 @@ af sessions create [title] [flags]
 | `--host` | `string` | Listed host to run the session on, by name from the global host list (af config set hosts …); implies --backend ssh. Run "af sessions backends" to see each host and whether it is usable |
 | `--in-place` |  | Alias for --here |
 | `--name` | `string` | Session title (alternative to positional <title>) |
-| `--parent` | `title` | Parent session for the tree, by title in the same project — pass `none` to force a top-level session (defaults to the session this was created from, else none) |
+| `--parent` | `title` | Parent session for the tree, by title in the same project — pass none to force a top-level session (defaults to the session this was created from, else none) |
 | `--program` | `string` | Program to run (one of: claude, codex, aider, gemini, amp, opencode, devin; defaults to config default) |
 | `--prompt` | `string` | Initial prompt to send |
 | `--report-to` | `string` | Mail address this session's completion traffic reports to (a session title in this project, or human; defaults to the parent, else human) |
