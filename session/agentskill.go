@@ -316,10 +316,10 @@ func ensureTargetSkillDir(target skillTarget, skillsBase func(root string) strin
 }
 
 // ensureDevinSkillDir writes the af skill into devin's home skills base,
-// $HOME/.config/devin/skills (verified via `devin skills paths`, #2410). Devin
-// has no account scoping, so unlike codex/gemini it takes no skillTarget: there
-// is one base, and it is the user's own. See ensureAfSkillDir for the consent
-// gate every base here goes through.
+// $HOME/.config/devin/skills (verified via `devin skills paths`, #2410). A devin
+// account scopes its DATA home (XDG_DATA_HOME), not this config home, so unlike
+// codex/gemini it takes no skillTarget: there is one base, and it is the user's
+// own. See ensureAfSkillDir for the consent gate every base here goes through.
 func ensureDevinSkillDir() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {

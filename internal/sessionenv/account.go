@@ -98,7 +98,13 @@ type Account struct {
 // variable is a HOME-like root and the credentials land at <dir>/.gemini/, not
 // directly in <dir> the way CLAUDE_CONFIG_DIR's do.
 //
-// amp, aider, opencode and devin are deliberately ABSENT, and #3387 replaced
+// devin 3000.17.16: XDG_DATA_HOME pointed at an empty directory reports "Not
+// logged in" while $HOME/.local/share/devin/credentials.toml holds a login. It
+// is a DATA-HOME root (<dir>/devin/credentials.toml), and the only lever devin
+// has — account_devin.go records the measurement and what the generic variable
+// costs.
+//
+// amp, aider and opencode are deliberately ABSENT, and #3387 replaced
 // "not tested" with a measured reason for each:
 //
 //   - amp: credentials are $XDG_DATA_HOME/amp/secrets.json. AMP_HOME is the
@@ -107,18 +113,19 @@ type Account struct {
 //     no credential.
 //   - opencode: OPENCODE_CONFIG and OPENCODE_CONFIG_DIR move config only;
 //     `opencode auth list` keeps reading $HOME/.local/share/opencode/auth.json.
-//   - devin: no DEVIN_* variable is referenced by the binary at all.
 //   - aider: no credential store to relocate; identity arrives per-invocation as
 //     API keys (flags, AIDER_*/provider env, or ~/.aider.conf.yml).
 //
 // Their only lever is a GENERIC XDG/HOME variable, which cannot express "this
-// agent's account" without relocating every other tool's state too. An agent
+// agent's account" without relocating every other tool's state too (devin's
+// entry accepts that cost; see account_devin.go). An agent
 // missing here reports unsupported rather than silently accepting an account
 // selection that would do nothing (#2983).
 var accountConfigVars = map[string]string{
 	"claude": "CLAUDE_CONFIG_DIR",
 	"codex":  "CODEX_HOME",
 	"gemini": "GEMINI_CLI_HOME",
+	"devin":  devinAccountRootVar,
 }
 
 // accountCredentialNames are the variables that carry an IDENTITY for an agent
@@ -166,6 +173,9 @@ var accountCredentialNames = map[string]map[string]struct{}{
 		"GEMINI_API_KEY", "GOOGLE_API_KEY",
 		"GOOGLE_APPLICATION_CREDENTIALS", "google_application_credentials",
 	),
+	// devin's ACP server reads it in place of the stored credential
+	// (account_devin.go).
+	"devin": nameSet("WINDSURF_API_KEY"),
 }
 
 // accountLateEnvironmentNames are the identity names af must leave DEFINED AND
@@ -489,7 +499,13 @@ func omitAccountLoaderFilledNames(agent string, entries []string) []string {
 // real gemini process carried GEMINI_CLI_HOME pointing at the account directory,
 // every identity name present and empty, and none of the ambient sentinels that
 // an unscoped control session beside it still had.
-var accountLaunchProvenAgents = nameSet("claude", "codex", "gemini")
+//
+// devin joined in #5571 on claude's terms: af appends its own words —
+// `--respect-workspace-trust false`, and `--process-model in-process` for an
+// account-scoped launch — at the TAIL of a bare `devin`, which
+// GenerateAccountLaunchProof declares positionally, so the boundary proves the
+// rewritten command rather than refusing it (pinned in account_devin_test.go).
+var accountLaunchProvenAgents = nameSet("claude", "codex", "gemini", "devin")
 
 // accountLaunchProofFollowUps records, per registration-only agent, the issue that
 // removes that state.

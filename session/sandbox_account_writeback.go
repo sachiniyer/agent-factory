@@ -227,6 +227,19 @@ func (w *sandboxWorkspace) writeBackAccountFrom(dir string, timeout time.Duratio
 			continue
 		}
 		path := filepath.Join(w.spec.Account.Dir, filepath.FromSlash(rel))
+		// A file that never rotates passes the reconcile's content gate here
+		// too: no refresh of it can be refused, so gating it loses nothing,
+		// while ungated, the last write-back would commit exactly the redirect
+		// the reconcile refused (credentialNeverRotates).
+		if credentialNeverRotates[rel] {
+			if cur, rerr := os.ReadFile(path); rerr == nil {
+				if verr := validatePulledCredential(rel, data, cur); verr != nil {
+					res.Skipped = append(res.Skipped, rel)
+					log.WarningLog.Printf("account %q: not writing %s back — the pulled file is not a refresh of this account (%v); the registry keeps its copy", w.spec.Account.Name, rel, verr)
+					continue
+				}
+			}
+		}
 		swapped, err := swapAccountCredential(path, synced, data)
 		if err != nil {
 			return res, fmt.Errorf("writing refreshed account %q back failed: %w", w.spec.Account.Name, err)

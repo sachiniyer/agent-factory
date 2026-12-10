@@ -153,7 +153,7 @@ for **that session's own agent** — and only that agent. The mapping is:
 | amp | `~/.local/share/amp/secrets.json` *(amp's stored API key; if you enabled amp's native keyring storage there is no file, so name `AMP_API_KEY` in `session_env_passthrough` instead)* |
 | opencode | `~/.local/share/opencode/auth.json` |
 | aider | *(none — authenticates via API-key env vars; name it in `session_env_passthrough`)* |
-| devin | `~/.config/devin/config.json` *(no effect unless your image also carries the devin CLI)* |
+| devin | `~/.local/share/devin/credentials.toml` *(no effect unless your image also carries the devin CLI)* |
 
 **Exactly one row applies per session** — the one for the session's resolved
 agent. A codex session is never handed the Claude token, and vice versa (a docker
@@ -1608,17 +1608,24 @@ See `examples/hooks/session-setup.sh` for a documented example covering
 On a host in the global host list (`[hosts.<name>]`), af copies the session's
 selected account into **that session's own scope** — `<session dir>/account` on the
 host — and points the agent at it with the agent's own variable (`CLAUDE_CONFIG_DIR`,
-`CODEX_HOME` or `GEMINI_CLI_HOME`). It never writes the remote user's global agent
+`CODEX_HOME` or `GEMINI_CLI_HOME`, and `XDG_DATA_HOME` for devin, which has no
+variable of its own). It never writes the remote user's global agent
 config, so the host's own login is neither read nor replaced.
 
 - **Only credential files travel** (claude `.credentials.json`, codex `auth.json`,
-  gemini's OAuth files) — not history, settings or skills (af's own
+  gemini's OAuth files, devin's `devin/credentials.toml`) — not history, settings or skills (af's own
   `agent-factory` skill is the exception: it rides the swap archive for codex and
   gemini when the session's provisioned policy snapshot grants
   `global_agent_skills` — a later live grant or revocation is not what the swap
   acts on, since a swap does not refresh that snapshot). They are sent over the
   ssh session's stdin as an archive, so no secret appears in a command line, a
   script or a log.
+- **devin runs in-process under an account.** Its scope is its data home, and devin
+  keeps its background daemon's socket there; under a `<session dir>/account` path
+  that socket can pass the platform's unix-socket length limit, which devin refuses
+  to start with. So an account-scoped devin launch adds `--process-model
+  in-process` (devin 3000.13.4 or newer), and the session's devin process ends with
+  its pane. Commands devin runs inherit the scope as `XDG_DATA_HOME` too.
 - **Only to a listed host.** The licence to send credentials is the host-list
   entry, which only the operator writes. A target a repository named (its `[ssh]`
   section) or a free-form `sandbox.ssh` command is refused before anything is sent.
@@ -1662,7 +1669,10 @@ config, so the host's own login is neither read nor replaced.
   gated twice before it can land: the pulled file must look like a refresh of
   that account — it must parse as the agent's format and carry the same
   identity fields as the registry copy, so garbage or another account's token
-  is refused, logged, and never reaches a sibling session — and the host must
+  is refused, logged, and never reaches a sibling session (devin's file, in which
+  nothing rotates, must decode to the registry copy exactly: every optional key
+  its format defines redirects the key or devin's updater, so an added one is
+  refused too, and the same check guards its last write-back at teardown) — and the host must
   still hold the live send licence, so a host taken off the list keeps a
   reachable, removable scope but commits nothing and is sent nothing new. The
   push is

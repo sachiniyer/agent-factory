@@ -400,9 +400,10 @@ func TestApplyAccount_DifferentAccountsGetDifferentRoots(t *testing.T) {
 // nothing while looking like it worked (#3387 measured both).
 //
 // gemini left this list in #3387 because its relocation was actually verified —
-// see accountConfigVars — which is the only way an agent may leave it.
+// see accountConfigVars — which is the only way an agent may leave it. devin
+// left it the same way in #5571 (account_devin.go).
 func TestApplyAccount_RefusesAnUnverifiedAgent(t *testing.T) {
-	for _, agent := range []string{"amp", "aider", "opencode", "devin", "unknown"} {
+	for _, agent := range []string{"amp", "aider", "opencode", "unknown"} {
 		_, err := ApplyAccount(nil, "", Account{Agent: agent, Name: "x", Dir: "/d"})
 		require.Error(t, err, "agent %q must refuse rather than accept an inert account selection", agent)
 		require.Contains(t, err.Error(), "does not support multiple accounts")
@@ -1035,7 +1036,7 @@ func TestApplyAccount_RefusesGeminiWhileACloudModeIsActive(t *testing.T) {
 // scoped to a gemini account was observed using the account directory while an
 // unscoped control beside it kept the ambient identity.
 func TestAccountRoster_LaunchProofIsASecondListThatAgreesToday(t *testing.T) {
-	for _, agent := range []string{"claude", "codex", "gemini"} {
+	for _, agent := range []string{"claude", "codex", "gemini", "devin"} {
 		_, supported := SupportsAccounts(agent)
 		require.True(t, supported, "%s must be on the account roster", agent)
 		require.True(t, AccountLaunchProven(agent), "%s launches under an account today", agent)
@@ -1053,8 +1054,8 @@ func TestAccountRoster_LaunchProofIsASecondListThatAgreesToday(t *testing.T) {
 	}
 
 	// And the summary carries no marker while they agree.
-	require.Equal(t, "claude, codex, gemini", AccountAgentsSummary())
-	require.Equal(t, []string{"claude", "codex", "gemini"}, AccountAgents())
+	require.Equal(t, "claude, codex, devin, gemini", AccountAgentsSummary())
+	require.Equal(t, []string{"claude", "codex", "devin", "gemini"}, AccountAgents())
 }
 
 // rosterAnUnprovenAgent puts an agent in the state no real agent is in today: on
@@ -1135,7 +1136,7 @@ func TestAccountRegistrationOnly_NamesItsFollowUp(t *testing.T) {
 func TestAccountAgentsSummary_NamesTheAlternativesInARefusal(t *testing.T) {
 	_, err := ApplyAccount(nil, "", Account{Agent: "aider", Name: "work", Dir: "/d"})
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "supported: claude, codex, gemini")
+	require.Contains(t, err.Error(), "supported: claude, codex, devin, gemini")
 
 	reason, ok := AccountRegistrationOnlyReason("aider")
 	require.False(t, ok, "an agent that is not on the roster at all is not registration-only")

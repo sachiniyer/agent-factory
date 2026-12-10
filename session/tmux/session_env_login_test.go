@@ -27,7 +27,7 @@ func registerLoginAccount(t *testing.T, agent, name string) string {
 // daemon host is headless and remote, so a login that opens a browser there — or
 // waits on an OAuth redirect to the daemon's own localhost — is one nobody can
 // finish. Each agent gets exactly the lever that selects its device-code path,
-// and codex gets none because its lever is a flag on the command.
+// and codex and devin get none because their lever is a flag on the command.
 func TestLoginPaneEnvironmentSelectsTheBrowserFreeFlow(t *testing.T) {
 	forceSessionEnvExecutable(t, "/opt/af")
 	forceNewSessionEnvMarkers(t, true)
@@ -53,6 +53,14 @@ func TestLoginPaneEnvironmentSelectsTheBrowserFreeFlow(t *testing.T) {
 		{
 			agent:   ProgramCodex,
 			program: "codex login --device-auth",
+			want:    nil,
+			absent:  []string{"NO_BROWSER", "BROWSER"},
+		},
+		{
+			// devin's lever is a flag too (--force-manual-token-flow); its
+			// account root is its data home, which the loop checks below.
+			agent:   ProgramDevin,
+			program: "devin auth login --force-manual-token-flow",
 			want:    nil,
 			absent:  []string{"NO_BROWSER", "BROWSER"},
 		},
