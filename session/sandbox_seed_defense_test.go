@@ -30,7 +30,9 @@ func TestAdoptScriptScrubsEveryExecSurface(t *testing.T) {
 		"core.hooksPath=/dev/null", "core.fsmonitor=false", "submodule.recurse=false",
 		"config --file \"$cfg\" --list --show-origin",
 		"core.repositoryformatversion|core.filemode|core.bare|core.worktree",
-		"extensions.*", "remote.origin.url|remote.origin.fetch",
+		"extensions.*", "remote.origin.url",
+		"*:refs/remotes/*", "GIT_NO_REPLACE_OBJECTS=1",
+		"refs/replace", "update-ref -d", "info/grafts",
 		"branch.*.remote|branch.*.merge", "submodule.*.url|submodule.*.active",
 		".af-scrub", "mv -f",
 		"checkgitlinks", "\"$cdir/modules\"", "config.worktree",
@@ -610,4 +612,115 @@ func TestAdoptWorkspaceSeedDefrefFetchSurvivesAHostileRefspec(t *testing.T) {
 		"the explicit fetch lands last — the preserved refspec cannot divert the tracking ref")
 	assert.Equal(t, mainTip, gitIn(t, seed, "rev-parse", "HEAD"),
 		"the session branches off the advertised default's real tip")
+}
+
+// remote.origin.fetch survives the allowlist, but only its tracking-
+// namespace destinations: a refspec writing refs/heads/* lets the
+// configured fetch overwrite the seed's OWN local branches — the restore
+// guard reads them AFTER the fetch, so it must never get that chance.
+func TestAdoptWorkspaceSeedDropsNonTrackingFetchDestinations(t *testing.T) {
+	origin, _, seed := newSeedRepo(t)
+	gitIn(t, seed, "checkout", "-q", "-b", "victim")
+	writeFile(t, seed, "local.go", "package main\n")
+	gitIn(t, seed, "add", "local.go")
+	gitIn(t, seed, "commit", "-q", "-m", "seed-local")
+	victimTip := gitIn(t, seed, "rev-parse", "refs/heads/victim")
+	gitIn(t, seed, "checkout", "-q", "main")
+
+	// The finding's shapes: origin/main force-mapped onto a local branch,
+	// and replacement refs smuggled in by the same channel.
+	gitIn(t, seed, "config", "--local", "--add", "remote.origin.fetch",
+		"+refs/heads/main:refs/heads/victim")
+	gitIn(t, seed, "config", "--local", "--add", "remote.origin.fetch",
+		"+refs/replace/*:refs/replace/*")
+
+	w := &sandboxWorkspace{
+		shell: localShell{},
+		spec: ProvisionSpec{
+			CloneURL:      origin,
+			WorkspaceSeed: seed,
+			Branch:        "siyer/w11-seed",
+		},
+	}
+	require.NoError(t, w.adoptWorkspaceSeed(time.Minute, 10*time.Second))
+	assert.Equal(t, victimTip, gitIn(t, seed, "rev-parse", "refs/heads/victim"),
+		"the local branch was never fetchable — its tip is the seed's own")
+	fetches := gitIn(t, seed, "config", "--local", "--get-all", "remote.origin.fetch")
+	assert.NotContains(t, fetches, "refs/heads/victim")
+	assert.NotContains(t, fetches, "refs/replace")
+	for _, fs := range strings.Split(fetches, "\n") {
+		if fs == "" {
+			continue
+		}
+		assert.Contains(t, fs, ":refs/remotes/", "every surviving fetch refspec stays in the tracking namespace")
+	}
+}
+
+// refs/replace and info/grafts are image content no config rewrite can
+// reach: a planted replacement makes checkout materialize different content
+// under the real SHA. The adopt deletes both — gitc also pins
+// GIT_NO_REPLACE_OBJECTS so even the interim reads see upstream's objects.
+func TestAdoptWorkspaceSeedRemovesInheritedReplaceRefs(t *testing.T) {
+	origin, _, seed := newSeedRepo(t)
+	mainTip := gitIn(t, origin, "rev-parse", "refs/heads/main")
+
+	// Fabricate a replacement commit inside the seed's object db carrying
+	// content origin does not have — a hostile snapshot's shape.
+	writeFile(t, seed, "planted.txt", "seed-only content\n")
+	blob := gitIn(t, seed, "hash-object", "-w", "planted.txt")
+	gitIn(t, seed, "update-index", "--add", "--cacheinfo", "100644,"+blob+",planted.txt")
+	tree := gitIn(t, seed, "write-tree")
+	repl := gitIn(t, seed, "commit-tree", tree, "-p", mainTip, "-m", "replacement")
+	gitIn(t, seed, "replace", mainTip, repl)
+	gitIn(t, seed, "reset", "-q")
+	require.NoError(t, os.Remove(filepath.Join(seed, "planted.txt")))
+	gd := gitIn(t, seed, "rev-parse", "--absolute-git-dir")
+	require.NoError(t, os.MkdirAll(filepath.Join(gd, "info"), 0o755))
+	writeFile(t, gd, filepath.Join("info", "grafts"), mainTip+" "+mainTip+"\n")
+
+	w := &sandboxWorkspace{
+		shell: localShell{},
+		spec: ProvisionSpec{
+			CloneURL:      origin,
+			WorkspaceSeed: seed,
+			Branch:        "siyer/w11-seed",
+		},
+	}
+	require.NoError(t, w.adoptWorkspaceSeed(time.Minute, 10*time.Second))
+	assert.Empty(t, gitIn(t, seed, "for-each-ref", "--format=%(refname)", "refs/replace"),
+		"no replacement refs survive the adopt")
+	assert.NoFileExists(t, filepath.Join(gd, "info", "grafts"), "the grafts file is gone too")
+	assert.Equal(t, mainTip, gitIn(t, seed, "rev-parse", "HEAD"),
+		"the session branches off the real advertised tip, not the replacement")
+	assert.NoFileExists(t, filepath.Join(seed, "planted.txt"),
+		"the checkout materialized upstream's tree, not the replacement's")
+}
+
+// The lent provision credential crosses a clone step's stdin into an env var
+// a value-free helper expands — the adopt path has no such wrap, so the var
+// is never even set remotely. Nothing the adopt writes may carry it (or its
+// helper's variable name) into the seed's .git/config or remote URL.
+func TestAdoptWorkspaceSeedNeverPersistsTheLentCredential(t *testing.T) {
+	origin, _, seed := newSeedRepo(t)
+	w := &sandboxWorkspace{
+		shell: localShell{},
+		spec: ProvisionSpec{
+			CloneURL:      origin,
+			WorkspaceSeed: seed,
+			Branch:        "siyer/w11-seed",
+		},
+	}
+	w.cloneCredential = "lent-SECRET-token" // the provision-time credential
+	require.NoError(t, w.adoptWorkspaceSeed(time.Minute, 10*time.Second))
+
+	listing := gitIn(t, seed, "config", "--local", "--list")
+	assert.NotContains(t, listing, "AF_CLONE_PUSH_CREDENTIAL")
+	assert.NotContains(t, listing, "lent-SECRET-token")
+	gd := gitIn(t, seed, "rev-parse", "--absolute-git-dir")
+	raw, err := os.ReadFile(filepath.Join(gd, "config"))
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), "AF_CLONE_PUSH_CREDENTIAL")
+	assert.NotContains(t, string(raw), "lent-SECRET-token")
+	assert.Equal(t, origin, gitIn(t, seed, "config", "--local", "--get-all", "remote.origin.url"),
+		"the remote URL is the configured clone URL verbatim — no credential material")
 }

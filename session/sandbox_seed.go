@@ -67,7 +67,7 @@ import (
 // corporate CAs, proxies, url.*.insteadOf mirrors) that the cold clone this
 // adopt replaces would read exactly the same way; the -c pins still outrank
 // every layer for the exec surfaces they name.
-const workspaceSeedGitcDef = `gitc() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c submodule.recurse=false -C "$d" "$@"; }
+const workspaceSeedGitcDef = `gitc() { GIT_NO_REPLACE_OBJECTS=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c submodule.recurse=false -C "$d" "$@"; }
 `
 
 // workspaceSeedConfigScrub first refuses any registered submodule whose .git
@@ -158,9 +158,18 @@ normcfg() {
     [ "$src" = "file:$cfg" ] || continue
     case "$kv" in *=*) v=${kv#*=};; *) v=true;; esac
     case "${kv%%=*}" in
+      remote.origin.fetch)
+        # Only tracking-namespace destinations survive. A refspec whose DST
+        # is outside refs/remotes/* — refs/heads/* overwriting the seed's own
+        # local branches (the session branch the restore guard reads AFTER a
+        # fetch), refs/replace/* smuggling replacement objects in — is not a
+        # shape a fresh checkout writes and is dropped outright.
+        case "$v" in *:refs/remotes/*)
+          gitc config --file "$newcfg" --add "remote.origin.fetch" "$v" ;;
+        esac ;;
       core.repositoryformatversion|core.filemode|core.bare|core.worktree|\
 core.logallrefupdates|core.ignorecase|core.precomposeunicode|\
-extensions.*|remote.origin.url|remote.origin.fetch|\
+extensions.*|remote.origin.url|\
 branch.*.remote|branch.*.merge|submodule.*.url|submodule.*.active)
         gitc config --file "$newcfg" --add "${kv%%=*}" "$v" ;;
     esac
@@ -185,6 +194,18 @@ branch.*.remote|branch.*.merge|submodule.*.url|submodule.*.active)
 } | while IFS= read -r cfg; do
   normcfg "$cfg" || { echo "workspace_seed: could not normalize $cfg — declining"; exit 1; }
 done || exit 1
+# Replace refs and grafts are not config keys — no rewrite reaches them, and
+# a planted refs/replace/<sha> makes every read (this probe, the checkout,
+# the agent's own git calls for the life of the workspace) materialize
+# different content under the real SHA. A fresh clone has none, so delete
+# them outright; GIT_NO_REPLACE_OBJECTS in gitc already covers the interim
+# and the fetch-destination filter above keeps new ones out.
+gitc for-each-ref --format='%(refname)' refs/replace 2>/dev/null | \
+while IFS= read -r rr; do
+  [ -z "$rr" ] && continue
+  gitc update-ref -d "$rr" || exit 1
+done || { echo "workspace_seed: could not drop inherited replace refs — declining"; exit 1; }
+rm -f "$cdir/info/grafts"
 `
 
 // workspaceSeedLeaseRefusal is the adopt script's claim-stage refusal line —
