@@ -44,7 +44,8 @@ func TestArchivePreserveRemovesSyncedAccountAfterWritingItBack(t *testing.T) {
 	inst, dir, registryCred := preservedSessionWithAccount(t, nil)
 	require.DirExists(t, filepath.Join(dir, "account"), "premise: the account is synced")
 	// The agent rotated its token on the host before the archive.
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "account", ".credentials.json"), []byte("rotated-before-archive"), 0o600))
+	rotated := fakeClaudeCred("rotated-before-archive", "acct-A")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "account", ".credentials.json"), []byte(rotated), 0o600))
 
 	loc, err := inst.ArchiveSandboxPreserving()
 	require.NoError(t, err)
@@ -53,7 +54,7 @@ func TestArchivePreserveRemovesSyncedAccountAfterWritingItBack(t *testing.T) {
 	assert.FileExists(t, filepath.Join(dir, "workspace", "work.txt"), "the workspace is preserved intact")
 	assert.NoDirExists(t, filepath.Join(dir, "account"), "an archive that keeps the workspace must not keep the credentials")
 	got, _ := os.ReadFile(registryCred)
-	assert.Equal(t, "rotated-before-archive", string(got), "the refresh is written back before the credentials are removed")
+	assert.Equal(t, rotated, string(got), "the refresh is written back before the credentials are removed")
 	assert.NotNil(t, inst.ArchivedWorkspace(), "the row records where the workspace lives")
 }
 

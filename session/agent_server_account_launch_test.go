@@ -78,7 +78,7 @@ func sessionEnvNames(args []string) map[string]int {
 // repo-controlled ambient state into ScopeAgentServerAccount reading exactly
 // like the operator's claim.
 func TestAccountBoundAgentServer_LoaderNamesRideSessionEnvOnly(t *testing.T) {
-	acct := writeAccount(t, "gemini", "gemini-cred")
+	acct := writeAccount(t, "gemini", testGeminiCred)
 	loader := sessionenv.AccountLoaderFilledNames("gemini")
 	require.NotEmpty(t, loader)
 	assertShape := func(t *testing.T, cmd string) {

@@ -136,30 +136,27 @@ func (w *sandboxWorkspace) reconcileAccount(timeout time.Duration, stop <-chan s
 				continue
 			}
 			// The digest and the CAS are an ORDERING proof only. The content
-			// gate decides whether the bytes may commit at all: a file that
-			// does not parse as the agent's format, or does not carry this
-			// account's identity, is refused and the scope converges back to
-			// the registry's good copy.
-			cur, rerr := os.ReadFile(path)
-			if rerr == nil {
-				if verr := validatePulledCredential(rel, data, cur); verr != nil {
-					res.Skipped = append(res.Skipped, rel)
-					w.warnSkipped(rel, now, "account %q: not writing %s back — the pulled file is not a refresh of this account (%v); converging the scope to the registry's copy", w.spec.Account.Name, rel, verr)
-					push[rel] = now
-					continue
-				}
-			}
-			swapped, serr := swapAccountCredential(path, synced, data)
+			// gate decides whether the bytes may commit at all — and it runs
+			// inside the shared commit, judged against the registry copy the
+			// CAS proves still current: a file that does not parse as the
+			// agent's format, or does not carry this account's identity, is
+			// refused and the scope converges back to the registry's good copy.
+			swapped, refusal, serr := commitPulledCredential(path, rel, synced, data)
 			if serr != nil {
 				return res, fmt.Errorf("writing refreshed account %q back failed: %w", w.spec.Account.Name, serr)
 			}
-			if swapped {
-				w.syncedVersion[rel] = now
-				res.Written++
-			} else {
+			switch {
+			case refusal != nil:
+				res.Skipped = append(res.Skipped, rel)
+				w.warnSkipped(rel, now, "account %q: not writing %s back — the pulled file is not a refresh of this account (%v); converging the scope to the registry's copy", w.spec.Account.Name, rel, refusal)
+				push[rel] = now
+			case !swapped:
 				res.Skipped = append(res.Skipped, rel)
 				w.warnSkipped(rel, now, "account %q: not writing %s back — the registry's copy is no longer the version this session synced in; converging the scope to it", w.spec.Account.Name, rel)
 				push[rel] = now
+			default:
+				w.syncedVersion[rel] = now
+				res.Written++
 			}
 		default:
 			// No baseline (restored workspace). Host and registry agreeing is

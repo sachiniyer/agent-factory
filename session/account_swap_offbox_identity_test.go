@@ -115,7 +115,7 @@ func TestSwapOffBoxAccountStaleRecordStillCreditsThisSwapsCommit(t *testing.T) {
 	assert.Equal(t, "third", acct, "this swap's own record proves its commit")
 	assert.Equal(t, secretThird, f.hostCred(t, "account"))
 	assert.NoDirExists(t, f.w.PrevAccountDir(), "the outgoing scope is removed only under this swap's terminal commit")
-	assert.Equal(t, "alt-refreshed-on-host", readOrEmpty(f.altReg), "the write-back still brings the outgoing account home")
+	assert.Equal(t, altCred("alt-refreshed-on-host"), readOrEmpty(f.altReg), "the write-back still brings the outgoing account home")
 	assert.Equal(t, secretThird, readOrEmpty(thirdReg))
 }
 
@@ -164,7 +164,7 @@ func TestSwapOffBoxAccountDelayedRequestCommitsUnderItsOwnIdentity(t *testing.T)
 	acct, _ := f.inst.AccountSelection()
 	assert.Equal(t, "third", acct)
 	assert.Equal(t, secretThird, f.hostCred(t, "account"))
-	assert.Equal(t, "alt-refreshed-on-host", readOrEmpty(f.altReg))
+	assert.Equal(t, altCred("alt-refreshed-on-host"), readOrEmpty(f.altReg))
 	assert.Equal(t, secretThird, readOrEmpty(thirdReg))
 }
 

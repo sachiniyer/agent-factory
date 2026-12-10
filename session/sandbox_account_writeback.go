@@ -106,6 +106,11 @@ func accountArchiveLimit(agent string) int64 {
 //     logged: a stale snapshot can never overwrite a fresher one, and a removed
 //     account is never resurrected. The check and the replacement happen under one
 //     lock per registry file.
+//   - CONTENT-GATED: the commit is commitPulledCredential — the same gate the
+//     periodic reconcile runs, inside the same CAS. Pulled bytes that are not a
+//     refresh of the account's registry copy are refused, logged and skipped,
+//     never committed — on the teardown and handoff paths exactly as on a
+//     reconcile tick (#8287).
 func (w *sandboxWorkspace) writeBackAccount(timeout time.Duration) (accountWriteBack, error) {
 	return w.writeBackAccountFrom(w.AccountDir(), timeout)
 }
@@ -227,17 +232,21 @@ func (w *sandboxWorkspace) writeBackAccountFrom(dir string, timeout time.Duratio
 			continue
 		}
 		path := filepath.Join(w.spec.Account.Dir, filepath.FromSlash(rel))
-		swapped, err := swapAccountCredential(path, synced, data)
+		swapped, refusal, err := commitPulledCredential(path, rel, synced, data)
 		if err != nil {
 			return res, fmt.Errorf("writing refreshed account %q back failed: %w", w.spec.Account.Name, err)
 		}
-		if !swapped {
+		switch {
+		case refusal != nil:
+			res.Skipped = append(res.Skipped, rel)
+			log.WarningLog.Printf("account %q: not writing %s back — the pulled file is not a refresh of this account (%v); the registry keeps its copy and the refused file is discarded with the session", w.spec.Account.Name, rel, refusal)
+		case !swapped:
 			res.Skipped = append(res.Skipped, rel)
 			log.WarningLog.Printf("account %q: not writing %s back — the registry's copy is no longer the version this session synced in (another session refreshed it, or the account was removed); its refresh stays on the host and is discarded with the session", w.spec.Account.Name, rel)
-			continue
+		default:
+			w.syncedVersion[rel] = now // later write-backs compare against what we wrote
+			res.Written++
 		}
-		w.syncedVersion[rel] = now // later write-backs compare against what we wrote
-		res.Written++
 	}
 	return res, nil
 }
@@ -247,10 +256,27 @@ func (w *sandboxWorkspace) writeBackAccountFrom(dir string, timeout time.Duratio
 // the atomic rename is a window of microseconds and loses at worst one refresh.
 var registryLocks sync.Map // path -> *sync.Mutex
 
-// swapAccountCredential replaces the registry file at path with data only while it
-// still holds the version expected. It reports whether it wrote. A missing file is
-// a mismatch: an account that was removed is never resurrected by a write-back.
-func swapAccountCredential(path, expected string, data []byte) (bool, error) {
+// commitPulledCredential is THE commit of pulled bytes into the account
+// registry — the periodic reconcile, teardown's write-back and the handoff's
+// outgoing-account write-back all land through it, so no commit path can skip
+// the content gate (#8287). Under the registry file's lock it
+//
+//   - reads the registry's copy — gone, or no longer the version expected, is a
+//     stale verdict: a removed account is never resurrected and a stale
+//     snapshot never overwrites a fresher one;
+//   - refuses pulled bytes that are not a refresh of THAT copy
+//     (validatePulledCredential). The digest and the CAS prove ORDERING only;
+//     the gate judges the very bytes the CAS just proved current, inside the
+//     same lock, so a refusal can never be outrun by a registry change between
+//     check and write — and garbage or another account's credential never
+//     reaches the registry whichever path carried it;
+//   - swaps the pulled bytes in, atomically.
+//
+// The verdict is (swapped, refusal, err): refusal names WHY the content gate
+// turned the file down — a verdict, not a failure. The registry keeps its copy,
+// the caller skips the file with a warning, and the teardown or handoff still
+// completes.
+func commitPulledCredential(path, rel, expected string, data []byte) (swapped bool, refusal error, err error) {
 	mu, _ := registryLocks.LoadOrStore(path, &sync.Mutex{})
 	l := mu.(*sync.Mutex)
 	l.Lock()
@@ -258,17 +284,20 @@ func swapAccountCredential(path, expected string, data []byte) (bool, error) {
 	cur, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return false, nil
+			return false, nil, nil
 		}
-		return false, err
+		return false, nil, err
 	}
 	if accountVersion(cur) != expected {
-		return false, nil
+		return false, nil, nil
+	}
+	if refusal := validatePulledCredential(rel, data, cur); refusal != nil {
+		return false, refusal, nil
 	}
 	if err := writeFileAtomic0600(path, data); err != nil {
-		return false, err
+		return false, nil, err
 	}
-	return true, nil
+	return true, nil, nil
 }
 
 // removeAccount deletes the scoped account directory from the host.

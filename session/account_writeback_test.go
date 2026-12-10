@@ -27,9 +27,16 @@ type sharedAccount struct {
 	a, b     *sandboxWorkspace
 }
 
+// sharedCred mints a structurally valid refresh of the account the fixture
+// registers: the same identity ("acct-shared"), rotating token — what the
+// pulled-content gate passes. A DIFFERENT accountID mints a foreign credential
+// the gate must refuse.
+func sharedCred(token string) string { return fakeClaudeCred(token, "acct-shared") }
+func otherCred(token string) string  { return fakeClaudeCred(token, "acct-other") }
+
 func newSharedAccount(t *testing.T) *sharedAccount {
 	t.Helper()
-	acct := writeAccount(t, "claude", "v0")
+	acct := writeAccount(t, "claude", sharedCred("v0"))
 	s := &sharedAccount{t: t, registry: filepath.Join(acct.Dir, ".credentials.json"),
 		a: workspaceOn(t, acct, "box1"), b: workspaceOn(t, acct, "box1")}
 	require.NoError(t, s.a.syncAccountIn(time.Minute))
@@ -40,7 +47,7 @@ func newSharedAccount(t *testing.T) *sharedAccount {
 // refresh is the agent on the host rotating its token inside its own scope.
 func (s *sharedAccount) refresh(w *sandboxWorkspace, token string) {
 	s.t.Helper()
-	require.NoError(s.t, os.WriteFile(filepath.Join(w.AccountDir(), ".credentials.json"), []byte(token), 0o600))
+	require.NoError(s.t, os.WriteFile(filepath.Join(w.AccountDir(), ".credentials.json"), []byte(sharedCred(token)), 0o600))
 }
 
 func (s *sharedAccount) reg() string {
@@ -68,14 +75,14 @@ func TestWriteBackInterleavingsNeverLetAStaleSnapshotWin(t *testing.T) {
 			res := s.writeBack(s.b) // B's host copy is still v0: not a refresh
 			assert.Zero(t, res.Written)
 			assert.Empty(t, res.Skipped, "an unchanged file is not news, so it is not even a conflict")
-			assert.Equal(t, "A1", s.reg(), "B's stale snapshot must not roll A's refresh back (#5864)")
+			assert.Equal(t, sharedCred("A1"), s.reg(), "B's stale snapshot must not roll A's refresh back (#5864)")
 		}},
 		{"B tears down first (unchanged), then A refreshes", func(t *testing.T, s *sharedAccount) {
 			assert.Zero(t, s.writeBack(s.b).Written)
-			assert.Equal(t, "v0", s.reg())
+			assert.Equal(t, sharedCred("v0"), s.reg())
 			s.refresh(s.a, "A1")
 			assert.Equal(t, 1, s.writeBack(s.a).Written)
-			assert.Equal(t, "A1", s.reg())
+			assert.Equal(t, sharedCred("A1"), s.reg())
 		}},
 		{"both refreshed: the second writer loses, visibly", func(t *testing.T, s *sharedAccount) {
 			s.refresh(s.a, "A1")
@@ -84,21 +91,21 @@ func TestWriteBackInterleavingsNeverLetAStaleSnapshotWin(t *testing.T) {
 			res := s.writeBack(s.b)
 			assert.Zero(t, res.Written)
 			assert.Equal(t, []string{".credentials.json"}, res.Skipped, "the skip is reported, not silent")
-			assert.Equal(t, "A1", s.reg(), "a fresher registry is never overwritten by an older baseline")
+			assert.Equal(t, sharedCred("A1"), s.reg(), "a fresher registry is never overwritten by an older baseline")
 		}},
 		{"the same, in the other order", func(t *testing.T, s *sharedAccount) {
 			s.refresh(s.a, "A1")
 			s.refresh(s.b, "B1")
 			assert.Equal(t, 1, s.writeBack(s.b).Written)
 			assert.Equal(t, []string{".credentials.json"}, s.writeBack(s.a).Skipped)
-			assert.Equal(t, "B1", s.reg())
+			assert.Equal(t, sharedCred("B1"), s.reg())
 		}},
 		{"a session keeps writing back from what it last wrote", func(t *testing.T, s *sharedAccount) {
 			s.refresh(s.a, "A1")
 			assert.Equal(t, 1, s.writeBack(s.a).Written)
 			s.refresh(s.a, "A2")
 			assert.Equal(t, 1, s.writeBack(s.a).Written, "the baseline advanced with the write")
-			assert.Equal(t, "A2", s.reg())
+			assert.Equal(t, sharedCred("A2"), s.reg())
 			assert.Zero(t, s.writeBack(s.a).Written, "and an unchanged file after that is not a refresh")
 		}},
 		{"the account was removed: never resurrected", func(t *testing.T, s *sharedAccount) {
@@ -115,13 +122,13 @@ func TestWriteBackInterleavingsNeverLetAStaleSnapshotWin(t *testing.T) {
 			res := s.writeBack(s.a)
 			assert.Zero(t, res.Written)
 			assert.Equal(t, []string{".credentials.json"}, res.Skipped)
-			assert.Equal(t, "v0", s.reg())
+			assert.Equal(t, sharedCred("v0"), s.reg())
 		}},
 		{"teardown goes through the same rule", func(t *testing.T, s *sharedAccount) {
 			s.refresh(s.a, "A1")
 			require.NoError(t, s.a.teardownAccount(time.Minute))
 			require.NoError(t, s.b.teardownAccount(time.Minute))
-			assert.Equal(t, "A1", s.reg())
+			assert.Equal(t, sharedCred("A1"), s.reg())
 			assert.NoDirExists(t, s.a.AccountDir())
 			assert.NoDirExists(t, s.b.AccountDir())
 		}},
@@ -151,7 +158,7 @@ func TestConcurrentTeardownsPickExactlyOneWinner(t *testing.T) {
 		wg.Wait()
 		assert.Equal(t, 1, results[0].Written+results[1].Written, "exactly one write-back lands")
 		assert.Equal(t, 1, len(results[0].Skipped)+len(results[1].Skipped), "the other is a reported skip")
-		assert.Contains(t, []string{"A1", "B1"}, s.reg())
+		assert.Contains(t, []string{sharedCred("A1"), sharedCred("B1")}, s.reg())
 	}
 }
 
@@ -174,11 +181,11 @@ func archiveOf(t *testing.T, files map[string][]byte, order []string) []byte {
 // A host that sends an oversized or truncated archive is refused whole, and the
 // registry is left exactly as it was — nothing is written until every entry parsed.
 func TestWriteBackRefusesAnOversizedOrTruncatedArchive(t *testing.T) {
-	acct := writeAccount(t, "gemini", "g0")
+	acct := writeAccount(t, "gemini", fakeGeminiOAuthCreds("g0", "acct-gem"))
 	creds := map[string][]byte{}
 	rels := accountCredentialRel["gemini"]
 	for _, rel := range rels {
-		creds[rel] = []byte("refreshed-" + filepath.Base(rel))
+		creds[rel] = []byte(fakeGeminiCredFile(rel, "refreshed", "acct-gem"))
 	}
 	good := archiveOf(t, creds, rels)
 
@@ -291,7 +298,7 @@ func TestRunLimitedAttachesCapturedStderrToExitError(t *testing.T) {
 // the captured stderr must also reach the error's own message — the same way
 // syncAccountIn and reap embed captured output — not only the Stderr field.
 func TestWriteBackSurfacesStderrFromAFailedReadBack(t *testing.T) {
-	acct := writeAccount(t, "claude", "v0")
+	acct := writeAccount(t, "claude", sharedCred("v0"))
 	// sshCmd fails the read-back with a marker on stderr, the way a real ssh
 	// failure ("Permission denied", "Connection refused") or a remote tar error
 	// would. buildRunCommand runs it through the real composition, so the marker
@@ -299,7 +306,7 @@ func TestWriteBackSurfacesStderrFromAFailedReadBack(t *testing.T) {
 	p := &sandboxProvisioner{sshCmd: "sh -c 'echo AF-READBACK-MARKER-9f3c >&2; exit 3'"}
 	w := &sandboxWorkspace{shell: p, SessionDir: "/s",
 		spec:          ProvisionSpec{Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target},
-		syncedVersion: map[string]string{".credentials.json": accountVersion([]byte("v0"))}}
+		syncedVersion: map[string]string{".credentials.json": accountVersion([]byte(sharedCred("v0")))}}
 	_, err := w.writeBackAccount(time.Second)
 	require.Error(t, err)
 
@@ -314,17 +321,17 @@ func TestWriteBackSurfacesStderrFromAFailedReadBack(t *testing.T) {
 
 	// A failed read-back never reaches the archive parser, so the registry is untouched.
 	got, _ := os.ReadFile(filepath.Join(acct.Dir, ".credentials.json"))
-	assert.Equal(t, "v0", string(got))
+	assert.Equal(t, sharedCred("v0"), string(got))
 }
 
 // A read-back that fails with no stderr keeps the bare message form — no empty
 // ": :" artifact is introduced by the detail embedding.
 func TestWriteBackKeepsTheBareMessageWhenStderrIsEmpty(t *testing.T) {
-	acct := writeAccount(t, "claude", "v0")
+	acct := writeAccount(t, "claude", sharedCred("v0"))
 	p := &sandboxProvisioner{sshCmd: "sh -c 'exit 3'"}
 	w := &sandboxWorkspace{shell: p, SessionDir: "/s",
 		spec:          ProvisionSpec{Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target},
-		syncedVersion: map[string]string{".credentials.json": accountVersion([]byte("v0"))}}
+		syncedVersion: map[string]string{".credentials.json": accountVersion([]byte(sharedCred("v0")))}}
 	_, err := w.writeBackAccount(time.Second)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `reading account "work-claude" back from the host failed: exit status 3`)
@@ -359,14 +366,14 @@ func TestRunLimitedKeepsCapturedStderrOnTimeout(t *testing.T) {
 // And it reaches the message the operator's warning log renders, with the same
 // framing a failed read-back gets.
 func TestWriteBackSurfacesStderrFromATimedOutReadBack(t *testing.T) {
-	acct := writeAccount(t, "claude", "v0")
+	acct := writeAccount(t, "claude", sharedCred("v0"))
 	// The marker is assembled by the command, so it exists only in what the
 	// command WROTE. The timeout message quotes sshCmd; a marker spelled out in
 	// sshCmd would be in the error whether or not the stderr was kept.
 	p := &sandboxProvisioner{sshCmd: "sh -c 'printf AF-READBACK-%s-7323 TIMEOUT-MARKER >&2; sleep 60'"}
 	w := &sandboxWorkspace{shell: p, SessionDir: "/s",
 		spec:          ProvisionSpec{Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target},
-		syncedVersion: map[string]string{".credentials.json": accountVersion([]byte("v0"))}}
+		syncedVersion: map[string]string{".credentials.json": accountVersion([]byte(sharedCred("v0")))}}
 	_, err := w.writeBackAccount(time.Second)
 	require.Error(t, err)
 	require.ErrorIs(t, err, context.DeadlineExceeded, "the read-back timed out, and still says so")
@@ -375,7 +382,7 @@ func TestWriteBackSurfacesStderrFromATimedOutReadBack(t *testing.T) {
 
 	// A timed-out read-back never reaches the archive parser, so the registry is untouched.
 	got, _ := os.ReadFile(filepath.Join(acct.Dir, ".credentials.json"))
-	assert.Equal(t, "v0", string(got))
+	assert.Equal(t, sharedCred("v0"), string(got))
 }
 
 // Reaching the bound through the shell interface is the same refusal.
@@ -389,7 +396,7 @@ func (overLimitShell) RunLimited(time.Duration, string, io.Reader, int64) ([]byt
 }
 
 func TestWriteBackUsesTheBoundedStreamWhenTheShellOffersIt(t *testing.T) {
-	acct := writeAccount(t, "claude", "v0")
+	acct := writeAccount(t, "claude", sharedCred("v0"))
 	w := &sandboxWorkspace{shell: overLimitShell{}, SessionDir: "/s", spec: ProvisionSpec{Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target}}
 	_, err := w.writeBackAccount(time.Second)
 	require.ErrorIs(t, err, ErrOutputOverLimit)
@@ -447,9 +454,9 @@ func TestReadAccountArchiveRefusesEveryHostileNameWhole(t *testing.T) {
 
 func TestHostileArchiveWritesNothingAnywhere(t *testing.T) {
 	outside := t.TempDir()
-	acct := writeAccount(t, "claude", "v0")
+	acct := writeAccount(t, "claude", sharedCred("v0"))
 	w := &sandboxWorkspace{SessionDir: "/s", spec: ProvisionSpec{Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target},
-		syncedVersion: map[string]string{".credentials.json": accountVersion([]byte("v0"))}}
+		syncedVersion: map[string]string{".credentials.json": accountVersion([]byte(sharedCred("v0")))}}
 	for _, name := range []string{"../" + filepath.Base(outside) + "/pwned", outside + "/pwned"} {
 		w.shell = fixedOutputShell{out: hostileArchive(t,
 			&tar.Header{Name: ".credentials.json", Mode: 0o600, Size: 5, Typeflag: tar.TypeReg},
@@ -457,7 +464,7 @@ func TestHostileArchiveWritesNothingAnywhere(t *testing.T) {
 		_, err := w.writeBackAccount(time.Second)
 		require.Error(t, err)
 		got, _ := os.ReadFile(filepath.Join(acct.Dir, ".credentials.json"))
-		assert.Equal(t, "v0", string(got), "not even the valid first entry is written")
+		assert.Equal(t, sharedCred("v0"), string(got), "not even the valid first entry is written")
 		entries, _ := os.ReadDir(outside)
 		assert.Empty(t, entries, "nothing is created outside the registry")
 	}
@@ -485,7 +492,7 @@ func TestWriteBackKeepsCredentialsWhenTarFails(t *testing.T) {
 	failingTar(t)
 	_, err := s.a.writeBackAccount(time.Minute)
 	require.Error(t, err, "tar's failure must fail the read — no limiter in the pipeline may mask it")
-	assert.Equal(t, "v0", s.reg(), "the existing credential is kept")
+	assert.Equal(t, sharedCred("v0"), s.reg(), "the existing credential is kept")
 }
 
 func TestWriteBackRefusesCorruptedContentWhateverTheTransportSaid(t *testing.T) {
@@ -495,25 +502,25 @@ func TestWriteBackRefusesCorruptedContentWhateverTheTransportSaid(t *testing.T) 
 		"NUL in the middle":                          []byte("ab\x00cd"),
 	} {
 		t.Run(name, func(t *testing.T) {
-			acct := writeAccount(t, "claude", "v0")
+			acct := writeAccount(t, "claude", sharedCred("v0"))
 			w := &sandboxWorkspace{SessionDir: "/s", spec: ProvisionSpec{Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target},
-				syncedVersion: map[string]string{".credentials.json": accountVersion([]byte("v0"))},
+				syncedVersion: map[string]string{".credentials.json": accountVersion([]byte(sharedCred("v0")))},
 				shell:         fixedOutputShell{out: archiveOf(t, map[string][]byte{".credentials.json": content}, []string{".credentials.json"})}}
 			_, err := w.writeBackAccount(time.Second)
 			require.Error(t, err)
 			got, _ := os.ReadFile(filepath.Join(acct.Dir, ".credentials.json"))
-			assert.Equal(t, "v0", string(got), "a valid credential is never replaced by corrupted content")
+			assert.Equal(t, sharedCred("v0"), string(got), "a valid credential is never replaced by corrupted content")
 		})
 	}
 }
 
 func TestWriteBackRefusesDuplicateAndUnterminatedArchives(t *testing.T) {
-	acct := writeAccount(t, "claude", "v0")
+	acct := writeAccount(t, "claude", sharedCred("v0"))
 	mk := func(out []byte) *sandboxWorkspace {
 		return &sandboxWorkspace{SessionDir: "/s", spec: ProvisionSpec{Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target},
-			syncedVersion: map[string]string{".credentials.json": accountVersion([]byte("v0"))}, shell: fixedOutputShell{out: out}}
+			syncedVersion: map[string]string{".credentials.json": accountVersion([]byte(sharedCred("v0")))}, shell: fixedOutputShell{out: out}}
 	}
-	one := map[string][]byte{".credentials.json": []byte("fresh")}
+	one := map[string][]byte{".credentials.json": []byte(sharedCred("fresh"))}
 	good := archiveOf(t, one, []string{".credentials.json"})
 
 	_, err := mk(archiveOf(t, one, []string{".credentials.json", ".credentials.json"})).writeBackAccount(time.Second)
@@ -524,9 +531,12 @@ func TestWriteBackRefusesDuplicateAndUnterminatedArchives(t *testing.T) {
 	require.ErrorContains(t, err, "end-of-archive")
 
 	got, _ := os.ReadFile(filepath.Join(acct.Dir, ".credentials.json"))
-	assert.Equal(t, "v0", string(got))
-	_, err = mk(good).writeBackAccount(time.Second)
+	assert.Equal(t, sharedCred("v0"), string(got))
+	res, err := mk(good).writeBackAccount(time.Second)
 	require.NoError(t, err, "control: the intact archive is accepted")
+	assert.Equal(t, 1, res.Written)
+	got, _ = os.ReadFile(filepath.Join(acct.Dir, ".credentials.json"))
+	assert.Equal(t, sharedCred("fresh"), string(got), "and its refresh commits")
 }
 
 // --- #5901: the bound is tar's own arithmetic, so a credential AT the cap fits.
@@ -556,15 +566,75 @@ func TestWriteBackAcceptsACredentialExactlyAtTheCap(t *testing.T) {
 	if _, err := exec.LookPath("tar"); err != nil {
 		t.Skip("no tar on this machine")
 	}
-	big := func(b byte) []byte { return bytes.Repeat([]byte{b}, accountSyncMaxFileBytes) }
-	acct := writeAccount(t, "claude", string(big('a')))
+	acct := writeAccount(t, "claude", fakeClaudeCredSized("a", "acct-cap", accountSyncMaxFileBytes))
 	w := workspaceOn(t, acct, "box1")
 	require.NoError(t, w.syncAccountIn(time.Minute), "sync-in admits a credential of exactly the cap")
-	require.NoError(t, os.WriteFile(filepath.Join(w.AccountDir(), ".credentials.json"), big('b'), 0o600))
+	refreshed := fakeClaudeCredSized("b", "acct-cap", accountSyncMaxFileBytes)
+	require.NoError(t, os.WriteFile(filepath.Join(w.AccountDir(), ".credentials.json"), []byte(refreshed), 0o600))
 
 	res, err := w.writeBackAccount(time.Minute)
 	require.NoError(t, err, "write-back must not refuse what sync-in admitted")
 	assert.Equal(t, 1, res.Written)
 	got, _ := os.ReadFile(filepath.Join(acct.Dir, ".credentials.json"))
-	assert.Equal(t, big('b'), got)
+	assert.Equal(t, refreshed, string(got))
+}
+
+// --- #8287: the commit into the registry is content-gated on EVERY path ---
+//
+// The periodic reconcile gated the pulled bytes; teardown's write-back and the
+// handoff's outgoing write-back committed the same bytes un-gated, so a remote
+// user — or a prompt-injected agent — could write another account's credential
+// or garbage into its own scope after the last reconcile tick and have it fan
+// out to every sibling session on the account. commitPulledCredential runs
+// validatePulledCredential inside the same CAS on every commit path now.
+
+// A pulled file that is not a refresh of THIS account does not commit at
+// teardown — exactly the refusal table the reconcile's gate is tested against.
+// The refusal names the account and the reason, never the refused bytes, and
+// teardown still removes the scope.
+func TestTeardownWriteBackRefusesNonCredentialContent(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		poison string
+	}{
+		{"not JSON", "not a credential file"},
+		{"JSON but wrong shape", `{"token":"garbage"}`},
+		{"another account's credential", otherCred("v2")},
+		{"dropped identity field", `{"claudeAiOauth":{"accessToken":"x","refreshToken":"r","expiresAt":4102444800000}}`},
+		{"rewritten plan", fakeClaudeCredWithPlan("v2", "acct-shared", "max")},
+		{"null token", `{"claudeAiOauth":{"accessToken":null,"refreshToken":"rt-v1","expiresAt":4102444800000,"accountUuid":"acct-shared","subscriptionType":"pro","scopes":["user:inference","user:profile"]}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			acct := writeAccount(t, "claude", sharedCred("v0"))
+			w := workspaceOn(t, acct, "box1")
+			require.NoError(t, w.syncAccountIn(time.Minute))
+			writeScopeCred(t, w, tc.poison)
+
+			buf := captureWarningLog(t)
+			require.NoError(t, w.teardownAccount(time.Minute),
+				"a refused write-back never blocks teardown")
+
+			assert.Equal(t, sharedCred("v0"), registryCred(t, w),
+				"the registry keeps its copy — the poisoned file dies with the session")
+			assert.NoDirExists(t, w.AccountDir(), "the scope is still removed")
+			out := buf.String()
+			assert.Contains(t, out, `"`+acct.Name+`"`, "the warning names the account")
+			assert.Contains(t, out, "not a refresh", "and the reason")
+			assert.NotContains(t, out, tc.poison, "never the refused bytes")
+		})
+	}
+}
+
+// The contrast arm: a real refresh — same account, rotating fields only —
+// still commits at teardown, so the gate refuses poison without wedging sync.
+func TestTeardownWriteBackCommitsALegitimateRefresh(t *testing.T) {
+	acct := writeAccount(t, "claude", sharedCred("v0"))
+	w := workspaceOn(t, acct, "box1")
+	require.NoError(t, w.syncAccountIn(time.Minute))
+	writeScopeCred(t, w, sharedCred("fresh"))
+
+	require.NoError(t, w.teardownAccount(time.Minute))
+	assert.Equal(t, sharedCred("fresh"), registryCred(t, w),
+		"a legitimate refresh still comes home")
+	assert.NoDirExists(t, w.AccountDir())
 }
