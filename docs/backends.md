@@ -1297,7 +1297,11 @@ the session's remote directory, and the agent-server's launch sources it — so
 an injected value can *override* the remote account's ambient value for the
 same name (that is the feature's property), while af's own identity and
 account pins still win their collisions. `hosts.<name>.remote_env` adds names
-for one listed host on top of the global `remote_env.names`. See
+for one listed host on top of the global `remote_env.names`. On adoption the
+set travels only when the workspace's recorded transport still resolves to the
+currently selected host entry — the global set is also refused outright when
+the session targets the repository's own `[ssh]` table rather than a listed
+host. See
 [configuration.md → Session environment isolation](configuration.md#session-environment-isolation).
 
 ### Requirements on the remote host

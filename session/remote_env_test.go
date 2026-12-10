@@ -354,6 +354,111 @@ func TestSSHRepoTargetRefusesGlobalRemoteEnv(t *testing.T) {
 	}
 }
 
+// Codex's reopen of the P1 finding on the #8236 credential review: the
+// recorded-transport comparison ran only when the selected entry carried its
+// own remote_env leaf, so a GLOBAL set slipped the check — a session first
+// provisioned on a repo-chosen [ssh] target, preserved, and adopted under a
+// config that selects a listed host kept listed != nil and rode its recorded
+// transport back to the repository's machine with the operator's values.
+// Every configured remote_env — the leaf OR the global set — must bind the
+// recorded destination before anything resolves or is sent.
+func TestSSHAdoptedGlobalRemoteEnvBindsRecordedTransport(t *testing.T) {
+	cfg := &config.ResolvedConfig{}
+	cfg.RemoteEnv.Names = []string{"NPM_TOKEN"}
+	cfg.Hosts = map[string]config.HostConfig{
+		"box": {Host: "box.example.com"},
+	}
+
+	// Repo-born: the recorded transport reaches the [ssh] target the
+	// repository chose; the listed entry resolves elsewhere. The global set
+	// must be refused, naming both machines — before any resolution or send.
+	spec := &ProvisionSpec{Host: "box", Adopt: &AdoptSpec{Transport: &RecordedTransport{
+		SSHCmd: "ssh -o BatchMode=yes repo-target.internal",
+		SSH: &SSHRuntimeCleanupData{
+			Config: config.SSHConfig{Host: "repo-target.internal"},
+		},
+	}}}
+	_, _, err := sshProvisionHost(spec, cfg)
+	if err == nil {
+		t.Fatal("global remote_env rode a recorded transport to a repo-chosen machine")
+	}
+	for _, want := range []string{"remote_env", "repo-target.internal", "box.example.com"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("refusal %q does not name %q", err, want)
+		}
+	}
+
+	// The entry resolving to the recorded machine makes the destination
+	// provable — the global set applies.
+	cfg.Hosts["box"] = config.HostConfig{Host: "repo-target.internal"}
+	if _, _, err := sshProvisionHost(spec, cfg); err != nil {
+		t.Fatalf("recorded-machine entry refused the global set: %v", err)
+	}
+
+	// A transport that cannot name its machine proves nothing — refused.
+	spec.Adopt = &AdoptSpec{Transport: &RecordedTransport{SSHCmd: "ssh repo-target.internal"}}
+	if _, _, err := sshProvisionHost(spec, cfg); err == nil {
+		t.Fatal("global remote_env proceeded on an unverifiable recorded transport")
+	}
+
+	// No remote_env configured anywhere: a repointed entry rides through the
+	// recorded transport as before — nothing to bind.
+	cfg.RemoteEnv.Names = nil
+	cfg.Hosts["box"] = config.HostConfig{Host: "box.example.com"}
+	spec.Adopt = &AdoptSpec{Transport: &RecordedTransport{
+		SSHCmd: "ssh -o BatchMode=yes repo-target.internal",
+		SSH: &SSHRuntimeCleanupData{
+			Config: config.SSHConfig{Host: "repo-target.internal"},
+		},
+	}}
+	if _, _, err := sshProvisionHost(spec, cfg); err != nil {
+		t.Fatalf("empty remote_env blocked the adoption: %v", err)
+	}
+}
+
+// The sandbox backend's authorized destination is the global sandbox.ssh
+// command itself: an adoption's recorded transport is licensed for the
+// remote_env set only while it is that very command. A repointed sandbox.ssh
+// leaves the recorded invocation reaching a machine the config no longer
+// selects — the operator's values must not follow it (#8236, Codex's reopen
+// of the P1 finding).
+func TestSandboxAdoptedRemoteEnvBindsRecordedTransport(t *testing.T) {
+	cfg := &config.ResolvedConfig{}
+	cfg.RemoteEnv.Names = []string{"NPM_TOKEN"}
+	cfg.SandboxSSH = "ssh -o BatchMode=yes sandbox.example.com"
+
+	// Repointed: sandbox.ssh now names a different command than the recorded
+	// transport — the global set is refused, naming both.
+	spec := ProvisionSpec{Adopt: &AdoptSpec{Transport: &RecordedTransport{
+		SSHCmd: "ssh -o BatchMode=yes old-sandbox.example.com",
+	}}}
+	err := sandboxAdoptedRemoteEnvError(spec, cfg)
+	if err == nil {
+		t.Fatal("global remote_env rode a recorded transport sandbox.ssh no longer names")
+	}
+	for _, want := range []string{"remote_env", "old-sandbox.example.com", "sandbox.example.com"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("refusal %q does not name %q", err, want)
+		}
+	}
+
+	// The recorded command still matching sandbox.ssh: the destination is the
+	// authorized one, so the set applies (whitespace differences are the same
+	// command).
+	spec.Adopt.Transport.SSHCmd = "  ssh -o BatchMode=yes sandbox.example.com  "
+	if err := sandboxAdoptedRemoteEnvError(spec, cfg); err != nil {
+		t.Fatalf("the recorded sandbox.ssh refused the global set: %v", err)
+	}
+
+	// No remote_env configured: a repointed sandbox.ssh adopts through the
+	// recorded transport as before.
+	cfg.RemoteEnv.Names = nil
+	spec.Adopt.Transport.SSHCmd = "ssh -o BatchMode=yes old-sandbox.example.com"
+	if err := sandboxAdoptedRemoteEnvError(spec, cfg); err != nil {
+		t.Fatalf("empty remote_env blocked the adoption: %v", err)
+	}
+}
+
 // The docker transport: a file-sourced name absent from the daemon's process
 // environment must still produce a bare `-e NAME` (resolved via the overlaid
 // client env) — and dockerEnvironment must carry the pair so docker's own

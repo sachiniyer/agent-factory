@@ -398,6 +398,20 @@ same name — that is the point of the feature — while af's own identity and
 account scope still win any collision with their pins. Names outside the
 injected set keep the ordinary passthrough rule.
 
+The set only ever travels to a target the operator chose. On `backend =
+"ssh"`, a session with no listed host is refused the global set outright —
+the repository's own `[ssh]` table picks that destination, and a repository
+chooses destinations for itself, never for the operator's credentials. And
+on either ssh backend, **adopting** a preserved workspace proves the
+destination before it sends: when any `remote_env` names are configured,
+the workspace's recorded transport must still resolve to the currently
+selected `[hosts.<name>]` entry — or literally be the current `sandbox.ssh`
+command for `backend = "sandbox"` — else the restore is refused, naming
+both the recorded and the configured destination (so a session first
+created on a repo `[ssh]` target earns the set only when the selected
+entry is pointed at its recorded machine, or the names are dropped, and
+the session restored again).
+
 `af sessions get <session>` shows the injected **names and their source**
 (`environment` or `file`) on the session row — never values. `af doctor`
 checks the same configuration: it resolves the env file's path and reports

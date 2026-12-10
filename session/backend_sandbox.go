@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/execgroup"
 	"github.com/sachiniyer/agent-factory/internal/runtimetoken"
 	"github.com/sachiniyer/agent-factory/log"
@@ -82,6 +83,9 @@ func (sandboxRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 		if spec.Adopt.Transport == nil || strings.TrimSpace(spec.Adopt.Transport.SSHCmd) == "" {
 			return ProvisionResult{}, errors.New("backend=sandbox: the archived row recorded no transport to reach its preserved workspace")
 		}
+		if aerr := sandboxAdoptedRemoteEnvError(spec, cfg); aerr != nil {
+			return ProvisionResult{}, aerr
+		}
 	} else {
 		if err := BackendConfigError(BackendSandbox, cfg); err != nil {
 			return ProvisionResult{}, err
@@ -124,6 +128,27 @@ func (sandboxRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 	}
 	res.RemoteEnv = remoteEnvEntries
 	return res, nil
+}
+
+// sandboxAdoptedRemoteEnvError refuses remote_env delivery on an adoption
+// whose recorded transport is not the destination the operator's current
+// sandbox.ssh names (#8236, Codex's reopen of the P1 finding). The recorded
+// command reaches the machine that held it at archive time whatever the
+// current config says, so a repointed sandbox.ssh would send the operator's
+// values to a machine the config no longer selects. The command IS the
+// destination here — a recorded ssh invocation that differs textually from
+// the current one cannot be proven to reach the authorized machine — and the
+// refusal runs before any name resolves or anything is sent.
+func sandboxAdoptedRemoteEnvError(spec ProvisionSpec, cfg *config.ResolvedConfig) error {
+	if spec.Adopt == nil || spec.Adopt.Transport == nil || len(cfg.RemoteEnv.Names) == 0 {
+		return nil
+	}
+	recorded := strings.TrimSpace(spec.Adopt.Transport.SSHCmd)
+	current := strings.TrimSpace(cfg.SandboxSSH)
+	if recorded == "" || recorded == current {
+		return nil
+	}
+	return fmt.Errorf("backend=sandbox: remote_env is not sent to this session's preserved workspace: the workspace's recorded transport runs %q, but sandbox.ssh now runs %q, and af cannot prove they reach the same machine. Point sandbox.ssh back at the recorded command or drop the remote_env names, and restore the session again. No injected values were sent, and the preserved workspace was left as it is", recorded, current)
 }
 
 // sandboxProvisioner holds one provisioning's state, for `backend = "sandbox"`
