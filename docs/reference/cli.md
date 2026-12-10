@@ -49,7 +49,7 @@ Run `af <command> --help` for the same information at the terminal. For a narrat
 - [`af mail`](#af-mail) — Send and read durable per-project mail between agents
 - [`af mail check`](#af-mail-check) — Read this address's unhandled mail and mark it handled
 - [`af mail list`](#af-mail-list) — List this address's mail without marking it handled
-- [`af mail send`](#af-mail-send) — Store a mail message to a session, root, human or a group
+- [`af mail send`](#af-mail-send) — Store a mail message to a session, human or a group
 - [`af mail show`](#af-mail-show) — Print one mail message by id
 - [`af projects`](#af-projects) — Manage projects and durable registrations
 - [`af projects add`](#af-projects-add) — Add a project: register a repo by path with a stable local identity
@@ -1814,7 +1814,7 @@ af mail
 
 - [`af mail check`](#af-mail-check) — Read this address's unhandled mail and mark it handled
 - [`af mail list`](#af-mail-list) — List this address's mail without marking it handled
-- [`af mail send`](#af-mail-send) — Store a mail message to a session, root, human or a group
+- [`af mail send`](#af-mail-send) — Store a mail message to a session, human or a group
 - [`af mail show`](#af-mail-show) — Print one mail message by id
 
 **Flags**
@@ -1891,11 +1891,11 @@ af mail list [flags]
 
 ## af mail send
 
-Store a mail message to a session, root, human or a group
+Store a mail message to a session, human or a group
 
 Store a mail message into the project's mailbox; "stored" is the whole delivery receipt — there is no delivered or read state to wait on.
 
---to is a session title, root, human, or a group: @idle, @program:<name>. A message body comes from --body or --body-file <path>; --body-file - reads stdin. The daemon stamps the sender from the caller's identity; there is no --from.
+--to is a session title, human, or a group: @idle, @program:<name>. A message body comes from --body or --body-file <path>; --body-file - reads stdin. The daemon stamps the sender from the caller's identity; there is no --from.
 
 ```
 af mail send --to <addr> [--body <text> | --body-file <path>] [flags]
@@ -1910,7 +1910,7 @@ af mail send --to <addr> [--body <text> | --body-file <path>] [flags]
 | `--payload` | `string` | Machine-readable JSON object (max 8 KiB) |
 | `--reply-to` | `string` | Message id this answers |
 | `--subject` | `string` | Subject line (single line) |
-| `--to` | `string` | Recipient: a session title, root, human, or a group (@idle, @program:<name>) (required) |
+| `--to` | `string` | Recipient: a session title, human, or a group (@idle, @program:<name>) (required) |
 | `--type` | `string` | Message type: "message" (default) or "status" |
 
 **Global flags**
@@ -2585,7 +2585,11 @@ re-hooked. A session run under a synced account starts a fresh conversation
 on that restore instead, since that account directory is removed on archive.
 If the host proves the workspace gone, restore re-provisions onto the
 recorded branch or fails. In-place (--here) sessions cannot be archived because af does not own
-their worktree. Local archives print the relocated worktree path on success.
+their worktree.
+
+On success the output is the archived session's record — the same JSON
+'af sessions get <title>' prints (status_name/liveness_name read "archived") —
+plus archived_path, the relocated worktree's location for a local archive.
 
 ```
 af sessions archive [title] [flags]

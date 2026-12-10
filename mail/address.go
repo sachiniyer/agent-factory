@@ -69,14 +69,14 @@ func ValidateAddress(addr string) error {
 }
 
 // ValidateConcreteAddress accepts any of the five concrete forms: a session
-// title, root, human, task:<id>, or daemon. It is the sender check — `from`
+// title, human, task:<id>, or daemon. It is the sender check — `from`
 // may be any concrete address, including the sender-only ones.
 func ValidateConcreteAddress(addr string) error {
 	return validateConcrete(addr, true)
 }
 
 // ValidateRecipient accepts the concrete addresses mail can be delivered
-// to: a session title, root, or human. Groups are refused (the daemon
+// to: a session title or human. Groups are refused (the daemon
 // expands them before storing), and so are the sender-only addresses —
 // mail stored to task:<id> or daemon could never be handled and would sit
 // against the unhandled cap forever.
@@ -109,7 +109,7 @@ func validateConcrete(addr string, allowSenderOnly bool) error {
 		return nil
 	}
 	// Everything else is a session title — which includes the reserved
-	// deliverable names root and human. af's title rules: non-blank after
+	// deliverable name human. af's title rules: non-blank after
 	// trimming, no control characters.
 	if strings.TrimSpace(addr) == "" {
 		return fmt.Errorf("%w: blank title", ErrInvalidAddress)
