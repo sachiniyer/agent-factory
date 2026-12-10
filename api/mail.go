@@ -596,7 +596,7 @@ func init() {
 	mailSendCmd.Flags().StringVar(&mailSendSubjectFlag, "subject", "", "Subject line (single line)")
 	mailSendCmd.Flags().StringVar(&mailSendBodyFlag, "body", "", "Message body text")
 	mailSendCmd.Flags().StringVar(&mailSendBodyFileFlag, "body-file", "", "Read the message body from a file; - reads stdin")
-	mailSendCmd.Flags().StringVar(&mailSendPayloadFlag, "payload", "", "Machine-readable JSON object (max 8 KiB)")
+	mailSendCmd.Flags().StringVar(&mailSendPayloadFlag, "payload", "", "Machine-readable `json` object (max 8 KiB)")
 	mailSendCmd.Flags().StringVar(&mailSendReplyToFlag, "reply-to", "", "Message id this answers")
 	mailSendCmd.MarkFlagsMutuallyExclusive("body", "body-file")
 
@@ -615,7 +615,7 @@ func init() {
 	for _, cmd := range []*cobra.Command{mailDoneCmd, mailFailedCmd, mailBlockedCmd} {
 		cmd.Flags().StringVar(&mailFinishSummaryFlag, "summary", "", "Report text sent with the finish")
 		cmd.Flags().StringVar(&mailFinishSummaryFileFlag, "summary-file", "", "Read the report text from a file; - reads stdin")
-		cmd.Flags().StringVar(&mailFinishPayloadFlag, "payload", "", "Machine-readable JSON object (max 8 KiB); the `done` convention for code lanes is {\"pr\":<n>,\"head\":\"<sha>\",\"report\":\"<path>\"}")
+		cmd.Flags().StringVar(&mailFinishPayloadFlag, "payload", "", "Machine-readable `json` object (max 8 KiB); the done convention for code lanes is {\"pr\":<n>,\"head\":\"<sha>\",\"report\":\"<path>\"}")
 		cmd.MarkFlagsMutuallyExclusive("summary", "summary-file")
 	}
 
