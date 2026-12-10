@@ -283,7 +283,11 @@ func TestInstanceReconcileSkipsAnInFlightOffBoxSwap(t *testing.T) {
 	require.NoError(t, inst.ReconcileSyncedAccount())
 	assert.Equal(t, testSecretA, registryCred(t, w), "nothing moves while the swap's identity is unproven")
 
+	// The fence lifts the way a settled swap presents it: the record is gone
+	// and the startup-unknown state it forced up is resolved too. Clearing
+	// only the record leaves the guard's StartupStateUnknown check in place.
 	inst.SetOffBoxSwapInFlightForTest(nil)
+	inst.startupStateUnknown = false
 	require.NoError(t, inst.ReconcileSyncedAccount())
 	assert.Equal(t, "rotated-under-fence", registryCred(t, w), "it reconciles once the fence clears")
 }
