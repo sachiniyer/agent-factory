@@ -913,8 +913,12 @@ make session-image        # builds af-session:local from scripts/container/Docke
 It is based on `node:22-trixie-slim` (glibc 2.41; Node 22 for the codex CLI) and
 **includes `claude` and `codex`** — the two agents this repo's sessions use. The
 Dockerfile carries commented, one-uncomment install lines for the other agents
-(`gemini`, `amp`, `opencode`, `aider`); `devin` is not installed because af
-forwards it no per-agent credentials. Override the tag with
+(`gemini`, `amp`, `opencode`, `aider`). `devin` has no such line: it is not an
+npm package (its installer keeps a versioned binary tree under
+`~/.local/share/devin`), so there is no one-line install to uncomment. An image
+that adds devin gets its login like the others, through
+`docker.mount_agent_credentials` (`~/.local/share/devin/credentials.toml`) or an
+account. Override the tag with
 `make session-image SESSION_IMAGE=my-org/af-runtime:latest`, then set that in the
 repo's `docker.image`. There is no registry step (bring-your-own, built locally).
 

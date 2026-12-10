@@ -728,14 +728,15 @@ func TestWarnDiscardedAccountEnvNames_ReportReadBackTrustsOnlyAfSet(t *testing.T
 	require.Less(t, len(out), 8192, "the read-back is bounded: an oversized report cannot flood the log")
 }
 
-// The notice is scoped to gemini account sessions (#7668): a claude scope's
-// identity file carries no detection block and its launch warns nothing.
+// The notice is scoped to gemini and devin account sessions (#7668, #8288
+// review): a claude scope's identity file carries no detection block and its
+// launch warns nothing.
 func TestAccountScrubEnv_NoDetectionBlockForNonGemini(t *testing.T) {
 	acct := writeAccount(t, "claude", testSecretA)
 	w := &sandboxWorkspace{shell: &recordingShell{}, SessionDir: "/s", program: "claude",
 		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target}}
 	require.NotContains(t, w.accountScrubEnv(), "af-discarded-env",
-		"the remote detection block is emitted for gemini account sessions only")
+		"the remote detection block is emitted for gemini and devin account sessions only")
 }
 
 // The read-back is WIRED, not just callable: startAgentServer emits the

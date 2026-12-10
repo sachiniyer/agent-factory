@@ -156,7 +156,7 @@ func (w *sandboxWorkspace) accountScrubEnv() string {
 	// `rm -f` first makes the report reflect THIS launch alone: it clears a
 	// stale file from the dir's previous life and a planted symlink alike
 	// (rm removes the link itself before `>` would follow it).
-	if discarded := sessionenv.AccountDiscardedEnvNames(w.spec.Account.Agent, w.spec.SessionEnvPassthrough); len(discarded) > 0 && w.spec.Account.Agent == discardedWarningAgent {
+	if discarded := sessionenv.AccountDiscardedEnvNames(w.spec.Account.Agent, w.spec.SessionEnvPassthrough); len(discarded) > 0 && discardedWarningAgents[w.spec.Account.Agent] {
 		report := shellQuote(w.DiscardedEnvReportPath())
 		b.WriteString("( rm -f " + report + "; _af_dropped=\n")
 		// The twin claim the scrub below performs: an unforwarded proxy

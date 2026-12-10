@@ -108,3 +108,13 @@ func TestApplyAccountEnvironment_AdmitsDevinsLoginCommand(t *testing.T) {
 	_, keptKey := envValue(out, "WINDSURF_API_KEY")
 	require.False(t, keptKey)
 }
+
+// The names-only discard notice (#7668) reports exactly devin's env credential.
+// Forwarding does not take it out of the set — the account replaces it whatever
+// the operator claimed — and the account root is injected, never discarded.
+func TestAccountDiscardedEnvNames_DevinIsItsKeyOnly(t *testing.T) {
+	require.Equal(t, []string{"WINDSURF_API_KEY"}, AccountDiscardedEnvNames("devin", nil))
+	require.Equal(t, []string{"WINDSURF_API_KEY"}, AccountDiscardedEnvNames("devin", []string{"WINDSURF_API_KEY"}),
+		"a forwarded identity name is still replaced by the account")
+	require.NotContains(t, AccountDiscardedEnvNames("devin", []string{"XDG_DATA_HOME"}), "XDG_DATA_HOME")
+}
