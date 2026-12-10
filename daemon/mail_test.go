@@ -19,6 +19,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -79,6 +81,11 @@ func newMailFixture(t *testing.T) *mailFixture {
 	const repoB = "zz-other-project-0001"
 
 	f := &mailFixture{cs: &controlServer{manager: mgr}, mgr: mgr, repoA: repoA, repoB: repoB, repoPath: repoPath}
+	// Register the project the way a real af home has it: sessionless (human)
+	// callers must name a REGISTERED project, and a project that has sessions
+	// is always registered in production.
+	_, err := config.RegisterProject(repoPath)
+	require.NoError(t, err)
 	f.me = f.mkSession(t, repoA, "me")
 	f.peer = f.mkSession(t, repoA, "peer")
 	f.lurker = f.mkSession(t, repoA, "lurker")
@@ -170,6 +177,37 @@ func TestMailRead_ForeignMailIsRefusedNotHidden(t *testing.T) {
 	// the empty list isn't hiding foreign mail).
 	require.NoError(t, f.cs.listMail(ListMailRequest{SessionID: f.lurker.ID}, &list))
 	assert.Empty(t, list.Messages)
+}
+
+// A sessionless repo_id must name a REGISTERED project: a well-formed but
+// unregistered id used to mint <AF home>/mail/<id>/ on first use, stranding
+// mail in a store no project owns. The same applies to a repo_path whose
+// git repo was never registered — the property is "no store for an
+// unregistered project", not just an id check.
+func TestMail_SessionlessRepoMustBeRegistered(t *testing.T) {
+	f := newMailFixture(t)
+
+	err := f.sendErr(t, SendMailRequest{RepoID: "zz-unregistered-1", To: "peer", Body: "x"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), MailUnknownProjectLead)
+	assert.Equal(t, 404, mailHTTPStatus(t, err))
+	assert.NoDirExists(t, filepath.Join(os.Getenv("AGENT_FACTORY_HOME"), "mail", "zz-unregistered-1"),
+		"no store may be created for an unregistered project")
+
+	// A repo_path that resolves but was never registered refuses the same way.
+	err = f.sendErr(t, SendMailRequest{RepoPath: setupControlRepo(t), To: "peer", Body: "x"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), MailUnknownProjectLead)
+
+	// A read refuses before a store exists too.
+	var check CheckMailResponse
+	err = f.cs.checkMail(context.Background(), CheckMailRequest{RepoID: "zz-unregistered-1"}, &check)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), MailUnknownProjectLead)
+
+	// The registered project still works for the human caller.
+	got := f.send(t, SendMailRequest{RepoID: f.repoA, To: "peer", Body: "x"})
+	assert.Equal(t, "human", got.From)
 }
 
 // Project scope: a session can never reach another project's store — not by

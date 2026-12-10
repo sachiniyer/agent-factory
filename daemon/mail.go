@@ -49,6 +49,7 @@ const (
 	MailBadRequestLead       = "invalid mail request"
 	MailDispatchedLead       = "@dispatched is not wired yet"
 	MailReservedTitleLead    = "session title collides with a reserved mail address"
+	MailUnknownProjectLead   = "unknown mail project"
 )
 
 // mailError is a refusal that carries its own HTTP status: rpcHandlerCtx
@@ -265,7 +266,32 @@ func (s *controlServer) resolveMailCaller(sessionID, repoID, repoPath string) (m
 		return mailCaller{}, &mailError{http.StatusBadRequest, fmt.Sprintf(
 			"%s: mail needs a project — pass repo_id or repo_path (`af mail` uses --repo or the current directory's project)", MailBadRequestLead)}
 	}
+	if err := mailRegisteredProject(want); err != nil {
+		return mailCaller{}, err
+	}
 	return mailCaller{addr: "human", repoID: want}, nil
+}
+
+// mailRegisteredProject refuses a sessionless scope that names no REGISTERED
+// project: a well-formed but unregistered repo_id — or a repo_path whose git
+// repo af never registered — would otherwise mint <AF home>/mail/<id>/ on
+// first use, stranding mail in a store no project owns. A session claim is
+// exempt by construction: a tracked session's project is registered by the
+// time the session exists. A registry read failure is not proof of absence —
+// it surfaces rather than mislabeling.
+func mailRegisteredProject(repoID string) error {
+	projects, err := config.ListProjects()
+	if err != nil {
+		return fmt.Errorf("cannot read the project registry: %w", err)
+	}
+	for _, p := range projects {
+		if p.RepoID == repoID {
+			return nil
+		}
+	}
+	return &mailError{http.StatusNotFound, fmt.Sprintf(
+		"%s: no registered project has repo id %s — run `af projects list` to see the registered projects; a project registers when a session is created in it",
+		MailUnknownProjectLead, repoID)}
 }
 
 // mailRepoScope resolves the project the request scoped to, from repo_id

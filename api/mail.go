@@ -243,6 +243,7 @@ var mailRefusalLeads = []string{
 	daemon.MailCrossProjectLead,
 	daemon.MailDispatchedLead,
 	daemon.MailReservedTitleLead,
+	daemon.MailUnknownProjectLead,
 	"the calling session",
 	"unknown mail type",
 	mail.ErrBodyTooLarge.Error(),
