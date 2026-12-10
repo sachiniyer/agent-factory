@@ -36,7 +36,9 @@ runs see that directory as their `XDG_DATA_HOME` too, so tools that keep data
 there (mise, uv-managed Pythons) start empty inside an account-scoped Devin
 session. Devin's settings and skills stay in `~/.config/devin`. An
 account-scoped Devin session runs with `--process-model in-process`, which
-needs Devin 3000.13.4 or newer.
+needs Devin 3000.13.4 or newer. Only the login travels to a listed host or
+sandbox, and its scope is removed when the session is archived, so a restored
+sandbox session starts a fresh Devin conversation, as does an account handoff.
 
 ### Log in
 

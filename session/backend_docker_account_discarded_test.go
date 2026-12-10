@@ -127,8 +127,8 @@ func TestWarnDiscardedAccountEnvNames_SkipsForwardedAndAmbient(t *testing.T) {
 		"a forwarded keep-if-set name is claimed — warning for it would be a false positive")
 	require.Contains(t, out, "NO_PROXY", "its unforwarded twin is still a discard")
 
-	// A non-gemini account session emits nothing — the notice is
-	// gemini-scoped (#7668).
+	// A claude account session emits nothing — the notice covers gemini and
+	// devin (#7668, #8288 review).
 	claude := &dockerProvisioner{
 		program:     tmux.ProgramClaude,
 		image:       "example.invalid/agent:latest",
@@ -152,4 +152,35 @@ func TestWarnDiscardedAccountEnvNames_SkipsForwardedAndAmbient(t *testing.T) {
 	buf3 := captureWarningLog(t)
 	p2.warnBlankedCredentialNames()
 	require.Empty(t, buf3.String())
+}
+
+// The docker half of devin's coverage (#8288 review P3-1): an image that bakes
+// in a WINDSURF_API_KEY has it pinned empty by the account launch, so its NAME
+// is reported under the no-remedy clause; the image's XDG_DATA_HOME is replaced
+// by the account root (/af-account), which is injected rather than discarded,
+// so it is not.
+func TestWarnDiscardedAccountEnvNames_NamesDevinsImageKey(t *testing.T) {
+	const imageKey = "s3cr3t-windsurf-image-key"
+	accountWarnDockerEnv(t, `["WINDSURF_API_KEY=`+imageKey+`","XDG_DATA_HOME=/root/.local/share","PATH=/bin"]`)
+
+	p := &dockerProvisioner{
+		program:     tmux.ProgramDevin,
+		image:       "example.invalid/agent:latest",
+		containerID: dockerCreatedID,
+		spec: ProvisionSpec{
+			Program: "devin", Title: "t",
+			Account: sessionenv.Account{Agent: "devin", Name: "work", Dir: "/acct"},
+		},
+	}
+	buf := captureWarningLog(t)
+	p.warnBlankedCredentialNames()
+	out := buf.String()
+
+	require.Contains(t, out, "account sessions always ignore")
+	require.Contains(t, out, "WINDSURF_API_KEY")
+	require.Contains(t, out, `agent "devin"`)
+	require.NotContains(t, out, imageKey, "names only, never a value")
+	require.NotContains(t, out, "XDG_DATA_HOME", "the account root is injected, not discarded")
+	require.NotContains(t, out, "session_env_passthrough",
+		"forwarding cannot restore an identity name, so no remedy is offered")
 }
