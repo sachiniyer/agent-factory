@@ -2,12 +2,10 @@ package session
 
 import (
 	"fmt"
-	"os"
 	"strconv"
 	"strings"
 
 	"github.com/sachiniyer/agent-factory/config"
-	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
@@ -507,28 +505,24 @@ func restoreRuntimeCleanupWithAccount(title, backendType string, data *RuntimeCl
 		}
 		cleanup.SessionEnvPassthrough = append([]string(nil), passthrough...)
 		cleanup.AuthSelectors = append([]string(nil), authSelectors...)
-		// Re-resolve the session's injected remote_env set from the recorded
-		// names + env-file path — the values were never persisted, so a
-		// delete_cmd rebuilt after a daemon restart must run the same
-		// resolution launch_cmd did or its provider auth silently vanishes
-		// (#8236, Codex round-7). A missing name is a named error here
-		// rather than a delete that fails one layer down; an empty set is
-		// the pre-field shape and resolves to nothing.
-		injected, err := remoteenv.Resolve(data.Hook.RemoteEnvNames, data.Hook.RemoteEnvFile, os.Environ())
-		if err != nil {
-			return nil, nil, fmt.Errorf("hook cleanup handle cannot re-resolve remote_env for delete_cmd: %w", err)
-		}
+		// Carry the session's injected remote_env names + env-file path — the
+		// values were never persisted — so the reap can re-resolve the same
+		// sources launch_cmd used (#8236, Codex round-7). Resolution is
+		// DEFERRED to each reap attempt, not the restore: a name or env file
+		// temporarily missing at restart must stay retryable rather than
+		// condemn the handle to unavailableRuntimeCleanup, and it fails the
+		// attempt as unknown-state so the record is retained (Codex round-8).
 		p := &hookProvisioner{
 			hooks: config.RemoteHooks{DeleteCmd: data.Hook.DeleteCmd},
 			spec: ProvisionSpec{
 				Title:                 title,
 				SessionEnvPassthrough: passthrough,
-				InjectedEnv:           injected,
 			},
 			slug:                  data.Hook.Slug,
 			program:               program,
 			authSelectors:         authSelectors,
 			authSelectorsResolved: data.Hook.AuthSelectorsResolved,
+			remoteEnvNames:        append([]string(nil), data.Hook.RemoteEnvNames...),
 			remoteEnvFile:         data.Hook.RemoteEnvFile,
 			launchStarted:         true,
 		}

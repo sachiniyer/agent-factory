@@ -140,14 +140,19 @@ func (hookRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 	if _, err := injectRemoteEnv(&spec, resolved, nil, "backend=hook", nil); err != nil {
 		return ProvisionResult{}, err
 	}
+	injectedNames := make([]string, 0, len(spec.InjectedEnv))
+	for _, v := range spec.InjectedEnv {
+		injectedNames = append(injectedNames, v.Name)
+	}
 	p := &hookProvisioner{
 		hooks: hooks,
 		spec:  spec,
 		slug:  Slugify(spec.Title),
-		// The env-file path the injected set resolved against — persisted
-		// (never the values) so a restored cleanup can re-resolve the same
-		// names for delete_cmd after a daemon restart.
-		remoteEnvFile: remoteEnvFilePath(resolved.RemoteEnv),
+		// The injected names + the env-file path they resolved against —
+		// persisted (never the values) so a cleanup rebuilt after a daemon
+		// restart re-resolves the same set for delete_cmd.
+		remoteEnvNames: injectedNames,
+		remoteEnvFile:  remoteEnvFilePath(resolved.RemoteEnv),
 		// The wire program is the configured name and flags — never af's
 		// auto-detected daemon path. The hook's agent-server resolves it on
 		// the host's login PATH (#5571).
@@ -445,11 +450,14 @@ type hookProvisioner struct {
 	authSelectors         []string
 	authSelectorsResolved bool
 
-	// remoteEnvFile is the env-file path the session's injected remote_env
-	// names resolved against — persisted in the cleanup handle (never the
-	// values) so a teardown rebuilt after a daemon restart can re-resolve
-	// the same names for delete_cmd (#8236, Codex round-7).
-	remoteEnvFile string
+	// remoteEnvNames + remoteEnvFile are the non-secret resolution metadata
+	// for the session's injected remote_env set — persisted in the cleanup
+	// handle (never the values). A teardown rebuilt after a daemon restart
+	// carries them with an EMPTY spec.InjectedEnv, and each reap attempt
+	// re-resolves the names against the same sources launch_cmd used so a
+	// transient env-file gap stays retryable (#8236, Codex round-8).
+	remoteEnvNames []string
+	remoteEnvFile  string
 
 	// launchStarted records that the kernel spawned launch_cmd — NOT that it
 	// succeeded. It gates the delete_cmd reap, so it must stay the weaker of the
@@ -502,10 +510,6 @@ func (p *hookProvisioner) provision() (ProvisionResult, error) {
 }
 
 func (p *hookProvisioner) cleanupData() *HookRuntimeCleanupData {
-	injectedNames := make([]string, 0, len(p.spec.InjectedEnv))
-	for _, v := range p.spec.InjectedEnv {
-		injectedNames = append(injectedNames, v.Name)
-	}
 	return &HookRuntimeCleanupData{
 		DeleteCmd:             p.hooks.DeleteCmd,
 		Slug:                  p.slug,
@@ -514,7 +518,7 @@ func (p *hookProvisioner) cleanupData() *HookRuntimeCleanupData {
 		AuthSelectors:         append([]string(nil), p.authSelectors...),
 		AuthSelectorsResolved: true,
 		SessionEnvPassthrough: append([]string(nil), p.spec.SessionEnvPassthrough...),
-		RemoteEnvNames:        injectedNames,
+		RemoteEnvNames:        append([]string(nil), p.remoteEnvNames...),
 		RemoteEnvFile:         p.remoteEnvFile,
 	}
 }
@@ -641,6 +645,25 @@ func (p *hookProvisioner) reap() error {
 		return nil
 	}
 	p.resolveAuthSelectors()
+	injectedEnv := p.spec.InjectedEnv
+	if len(injectedEnv) == 0 && len(p.remoteEnvNames) > 0 {
+		// A cleanup rebuilt after a daemon restart carries only the injected
+		// names + env-file path — never the values — so re-resolve them HERE,
+		// inside the retryable attempt, rather than at restore: a name or env
+		// file missing at restart is a transient gap the next poll must be
+		// allowed to recover from, not a malformed durable handle (#8236,
+		// Codex round-8). The failure composes ErrWorkspaceStateUnknown —
+		// delete_cmd never ran, nothing is proven, the record is retained
+		// and the latch stays open exactly like the timeout path below.
+		resolved, err := remoteenv.Resolve(p.remoteEnvNames, p.remoteEnvFile, os.Environ())
+		if err != nil {
+			reapErr := fmt.Errorf("backend=hook: delete_cmd for %q cannot re-resolve remote_env: %w", p.slug, err)
+			reapErr = fmt.Errorf("%w: %w", ErrWorkspaceStateUnknown, reapErr)
+			log.ErrorLog.Printf("%s", p.orphanWarning(reapErr))
+			return reapErr
+		}
+		injectedEnv = resolved
+	}
 	// runHookScript builds its timeout from context.Background(), NEVER a caller's
 	// context — and that is load-bearing here. reap's whole job is to run on the
 	// failure path, where the launch context is already cancelled or expired, and a
@@ -648,7 +671,7 @@ func (p *hookProvisioner) reap() error {
 	// spawn and the sandbox would leak in silence. That is the exact failure #1955 is
 	// about, reintroduced by the cleanup.
 	out, _, err := runHookScriptWithResolvedEnvironment(hookDeleteTimeout, p.hooks.DeleteCmd,
-		p.environmentAgent(), p.authSelectors, p.spec.SessionEnvPassthrough, p.spec.InjectedEnv, "--name", p.slug)
+		p.environmentAgent(), p.authSelectors, p.spec.SessionEnvPassthrough, injectedEnv, "--name", p.slug)
 	if err == nil {
 		p.reaped = true
 		p.reapErr = nil

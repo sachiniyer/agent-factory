@@ -1060,8 +1060,10 @@ func TestArchivedInertKillTombstoneDropsMarker(t *testing.T) {
 
 // A hook cleanup rebuilt after a daemon restart re-resolves the session's
 // injected remote_env names — the values were never persisted — so delete_cmd
-// keeps the provider auth launch_cmd had (#8236, Codex round-7). A name that
-// no longer resolves is a named restore error, not a credential-less delete.
+// keeps the provider auth launch_cmd had (#8236, Codex round-7). Resolution
+// is deferred to each reap attempt: a name that no longer resolves fails the
+// ATTEMPT by name as unknown-state (unlatched, record retained), and the next
+// attempt can succeed once the source recovers (Codex round-8).
 func TestHookCleanupRestoredReapResolvesInjectedEnv(t *testing.T) {
 	dir := t.TempDir()
 	envFile := filepath.Join(dir, "remote.env")
@@ -1070,8 +1072,11 @@ func TestHookCleanupRestoredReapResolvesInjectedEnv(t *testing.T) {
 	}
 
 	envDump := filepath.Join(dir, "delete-env.log")
+	retryDump := filepath.Join(dir, "delete-env-retry.log")
 	deleteCmd := filepath.Join(dir, "delete.sh")
-	script := "#!/bin/sh\nprintf '%s' \"${PROVIDER_TOKEN-NOTSET}\" > " + shellQuote(envDump) + "\n"
+	script := "#!/bin/sh\n" +
+		"printf '%s' \"${PROVIDER_TOKEN-NOTSET}\" > " + shellQuote(envDump) + "\n" +
+		"printf '%s' \"${PROVIDER_TOKEN_RETRYABLE-NOTSET}\" > " + shellQuote(retryDump) + "\n"
 	if err := os.WriteFile(deleteCmd, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -1100,21 +1105,39 @@ func TestHookCleanupRestoredReapResolvesInjectedEnv(t *testing.T) {
 			got, "file-sourced")
 	}
 
-	// A name that resolves nowhere must stop the restore with its name in
-	// the error — never a delete run that silently loses the credential.
-	_, _, err = restoreRuntimeCleanup("hook-injected-missing", "remote", &RuntimeCleanupData{
+	// A name nothing can resolve must fail the reap ATTEMPT by name — as
+	// unknown-state, never latched, never a credential-less delete — and
+	// exporting the name afterward must let the very next attempt through.
+	_, teardownMissing, err := restoreRuntimeCleanup("hook-injected-missing", "remote", &RuntimeCleanupData{
 		Hook: &HookRuntimeCleanupData{
 			DeleteCmd:      deleteCmd,
 			Slug:           "hook-injected-missing",
 			AgentResolved:  true,
-			RemoteEnvNames: []string{"DEFINITELY_MISSING_VAR"},
+			RemoteEnvNames: []string{"PROVIDER_TOKEN_RETRYABLE"},
 			RemoteEnvFile:  envFile,
 		},
 	})
-	if err == nil {
-		t.Fatal("restore accepted an injected name nothing can resolve")
+	if err != nil {
+		t.Fatalf("restore must not resolve eagerly: %v", err)
 	}
-	if !strings.Contains(err.Error(), "DEFINITELY_MISSING_VAR") {
-		t.Fatalf("unresolvable-name restore error must name the var, got: %v", err)
+	if err := teardownMissing(); err == nil {
+		t.Fatal("reap ran delete_cmd with an unresolvable injected name")
+	} else {
+		if !errors.Is(err, ErrWorkspaceStateUnknown) {
+			t.Fatalf("unresolvable-name reap error must be unknown-state (retryable), got: %v", err)
+		}
+		if !strings.Contains(err.Error(), "PROVIDER_TOKEN_RETRYABLE") {
+			t.Fatalf("unresolvable-name reap error must name the var, got: %v", err)
+		}
+	}
+	// The failed attempt did not latch: with the name now resolvable, the
+	// next poll re-resolves and runs delete_cmd instead of returning the
+	// remembered failure.
+	t.Setenv("PROVIDER_TOKEN_RETRYABLE", "recovered")
+	if err := teardownMissing(); err != nil {
+		t.Fatalf("reap must retry after a transient resolution failure: %v", err)
+	}
+	if got, err := os.ReadFile(retryDump); err != nil || string(got) != "recovered" {
+		t.Fatalf("recovered reap must deliver the resolved value, got %q err=%v", got, err)
 	}
 }
