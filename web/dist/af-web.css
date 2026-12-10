@@ -2221,6 +2221,24 @@ body[data-project-color] [data-af-theme=dark] {
 .af-modal-foot .af-danger {
   margin-top: 0;
 }
+.af-keys-open {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--af-space-1);
+  padding: var(--af-space-2);
+  background: transparent;
+  color: var(--af-ink-muted);
+  border: 0;
+  font: inherit;
+  font-size: var(--af-type-body);
+  cursor: pointer;
+}
+.af-keys-open[hidden] {
+  display: none;
+}
+.af-keys-open:hover:not(:disabled) {
+  color: var(--af-ink);
+}
 .af-keys-group-title {
   margin: var(--af-space-2) 0 var(--af-space-1);
   font-size: var(--af-type-caption);

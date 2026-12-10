@@ -2845,7 +2845,32 @@ body[data-project-color] [data-af-theme="dark"] {
 
 /* The `?` keys overlay (#8270): the generated legend of the keyboard model. Rows
  * are kbd chips left, description right — a denser version of docs/web.md's
- * keyboard reference, drawn from the same KEY_BINDINGS decideKey reads. */
+ * keyboard reference, drawn from the same KEY_BINDINGS decideKey reads. Its
+ * header button is nav-link quiet: a keyboard glyph plus muted text, no border
+ * or fill at rest, the shared appbar underline + ink on hover, and the generic
+ * :focus-visible ring. The [hidden] override is required — the button's own
+ * display would outrank the UA rule and un-hide it at phone widths. */
+.af-keys-open {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--af-space-1);
+  padding: var(--af-space-2);
+  background: transparent;
+  color: var(--af-ink-muted);
+  border: 0;
+  font: inherit;
+  font-size: var(--af-type-body);
+  cursor: pointer;
+}
+
+.af-keys-open[hidden] {
+  display: none;
+}
+
+.af-keys-open:hover:not(:disabled) {
+  color: var(--af-ink);
+}
+
 .af-keys-group-title {
   margin: var(--af-space-2) 0 var(--af-space-1);
   font-size: var(--af-type-caption);

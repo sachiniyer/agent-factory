@@ -1061,8 +1061,8 @@ function expiredTokenlessView(state: AppState, actions: Actions): HTMLElement {
  *  before appbarControls registers its own listener on the same query, so a
  *  breakpoint flip updates the flag before the disclosure re-checks content. */
 export function keysOpenButton(phone: MediaQueryList, onPress: () => void) {
-  const el = h("button", { type: "button", class: "af-ghost af-keys-open" }, "Keys");
-  el.title = "Keyboard shortcuts";
+  const el = h("button", { type: "button", class: "af-keys-open" }, icon("keyboard"), "Keys");
+  el.title = "Keyboard shortcuts (?)";
   el.setAttribute("aria-label", "Keyboard shortcuts");
   el.addEventListener("click", onPress);
   const syncHidden = () => { el.hidden = phone.matches; };

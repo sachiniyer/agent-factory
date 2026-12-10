@@ -7047,7 +7047,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "e553481bacd6";
+var CLIENT_VERSION = "4fe0ab0cc3ec";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -7895,6 +7895,19 @@ var GitBranch = [
   ["circle", { cx: "6", cy: "18", r: "3" }]
 ];
 
+// node_modules/lucide/dist/esm/icons/keyboard.mjs
+var Keyboard = [
+  ["path", { d: "M10 8h.01" }],
+  ["path", { d: "M12 12h.01" }],
+  ["path", { d: "M14 8h.01" }],
+  ["path", { d: "M16 12h.01" }],
+  ["path", { d: "M18 8h.01" }],
+  ["path", { d: "M6 8h.01" }],
+  ["path", { d: "M7 16h10" }],
+  ["path", { d: "M8 12h.01" }],
+  ["rect", { width: "20", height: "16", x: "2", y: "4", rx: "2" }]
+];
+
 // node_modules/lucide/dist/esm/icons/link.mjs
 var Link = [
   ["path", { d: "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" }],
@@ -8033,6 +8046,7 @@ var ICONS = {
   funnel: Funnel,
   "loader-circle": LoaderCircle,
   "git-branch": GitBranch,
+  keyboard: Keyboard,
   link: Link,
   menu: Menu,
   "octagon-x": OctagonX,
@@ -19940,8 +19954,8 @@ function expiredTokenlessView(state, actions2) {
   return scopeRecovery(h("main", { class: "af-login af-recovery af-recovery-login" }, ...children));
 }
 function keysOpenButton(phone, onPress) {
-  const el2 = h("button", { type: "button", class: "af-ghost af-keys-open" }, "Keys");
-  el2.title = "Keyboard shortcuts";
+  const el2 = h("button", { type: "button", class: "af-keys-open" }, icon("keyboard"), "Keys");
+  el2.title = "Keyboard shortcuts (?)";
   el2.setAttribute("aria-label", "Keyboard shortcuts");
   el2.addEventListener("click", onPress);
   const syncHidden = () => {
@@ -25021,6 +25035,7 @@ lucide/dist/esm/icons/folder-git-2.mjs:
 lucide/dist/esm/icons/folder.mjs:
 lucide/dist/esm/icons/funnel.mjs:
 lucide/dist/esm/icons/git-branch.mjs:
+lucide/dist/esm/icons/keyboard.mjs:
 lucide/dist/esm/icons/link.mjs:
 lucide/dist/esm/icons/loader-circle.mjs:
 lucide/dist/esm/icons/menu.mjs:
