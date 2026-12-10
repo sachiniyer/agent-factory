@@ -297,11 +297,12 @@ func (r *redactor) noteSession(d *session.InstanceData) {
 	r.noteTitle(d.Worktree.SessionName)
 	// The tree's two title-shaped fields (#8235 PR 3): Parent IS a resolved
 	// session title, and ReportTo is one whenever it is not a reserved
-	// literal ("human"/"root" are never user-authored). Registering them
+	// literal ("human" is never user-authored; "root" is an ordinary session
+	// title since the root agent was removed in #8250). Registering them
 	// scrubs the names from the log tail even when the parent or the
 	// report target is a session whose own row is not in the bundle.
 	r.noteTitle(d.Parent)
-	if d.ReportTo != "human" && d.ReportTo != "root" {
+	if d.ReportTo != "human" {
 		r.noteTitle(d.ReportTo)
 	}
 	// A sibling worktree path carries a sanitized and possibly truncated title
@@ -398,7 +399,7 @@ func (r *redactor) redactInstanceData(d *session.InstanceData) {
 	}
 	// Parent is the resolved parent TITLE (#8235 PR 3) — the same
 	// user-chosen text Title carries. ReportTo is a mail address that is
-	// either a reserved literal ("human"/"root") or a session title, both
+	// either the reserved literal "human" or a session title, both
 	// of them nameable by user text, so it takes the same marker. ParentID
 	// stays verbatim: it is a minted instance id like ID above, and it is
 	// what lets a bundle still correlate the child row with its parent
@@ -692,6 +693,15 @@ func (r *redactor) redactInstanceData(d *session.InstanceData) {
 	if d.Worktree.RelocationRecovery != nil {
 		d.Worktree.RelocationRecovery.AlternatePath =
 			r.collapsePathField(d.Worktree.RelocationRecovery.AlternatePath)
+	}
+	// The needs-operator mark (#8265): Path is the recorded worktree path —
+	// collapsePathField like every other. Refusal is af-authored refusal text
+	// quoting the path and the observed occupant — the same class as
+	// LostRestoreFailure.Error, so scrubDiagnostic. Kind is a bounded enum and
+	// Occupant a branch ref or af-minted occupant kind — classified verbatim.
+	if d.KillNeedsOperator != nil {
+		d.KillNeedsOperator.Path = r.collapsePathField(d.KillNeedsOperator.Path)
+		d.KillNeedsOperator.Refusal = r.scrubDiagnostic(d.KillNeedsOperator.Refusal)
 	}
 	// LostRestoreFailure.Error is af-authored — daemon/lostrestore.go stores the
 	// terminal error of the automatic restore loop — but every constructor that

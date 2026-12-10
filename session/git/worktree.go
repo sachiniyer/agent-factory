@@ -228,6 +228,15 @@ type GitWorktree struct {
 	// runs post_worktree_commands in it, exactly as a fresh linked worktree
 	// would.
 	seededWorkspace bool
+	// archiveNonce is the af-owned occupant nonce stamped into this worktree's
+	// registration leaf at archive time and recorded on the session row
+	// (#5189). Registered-only cleanup consults it when the recorded branch
+	// cannot vouch for the occupant: an agent that checked out another branch
+	// inside its own worktree leaves a genuine archive whose leaf still carries
+	// the nonce a `git worktree add` at the same path cannot reproduce (#8265).
+	// Empty on rows archived before the nonce existed and on live rows —
+	// the branch/occupant checks then apply unchanged.
+	archiveNonce string
 	// hooksCtx and hooksCancel control the lifetime of post-worktree hooks.
 	// Cancelling hooksCtx stops any in-flight hook commands so they don't
 	// outlive the worktree itself.
@@ -399,6 +408,20 @@ const SeedUntrackedBaselineName = "af-seed-untracked"
 // decide whether it is safe to delete the branch.
 func (g *GitWorktree) BranchCreatedByUs() bool {
 	return g.branchCreatedByUs
+}
+
+// SetArchiveNonce records the archive-occupant nonce restored from the session
+// row so registered-only cleanup can prove a branch-moved occupant (#8265).
+// Set at storage-restore time, before any cleanup runs; an empty value leaves
+// the branch/occupant checks in charge.
+func (g *GitWorktree) SetArchiveNonce(nonce string) {
+	g.archiveNonce = nonce
+}
+
+// ArchiveNonce returns the recorded archive-occupant nonce, or "" when this
+// worktree was never archived (or predates the stamp).
+func (g *GitWorktree) ArchiveNonce() string {
+	return g.archiveNonce
 }
 
 // NewGitWorktreeFromStorage restores a GitWorktree from persisted state.

@@ -329,7 +329,7 @@ never empty text. For other tabs, scrollback, or raw escapes, use
 **Response shapes.** These are not part of the generated request-field catalog,
 so they are documented here. `CreateSession` returns `{ "instance": <session> }`;
 `Snapshot` returns `{ "instances": [<session>…] }`;
-`ArchiveSession` returns `{ "ok": true, "archived_path": "…" }`;
+`ArchiveSession` returns `{ "ok": true, "archived_path": "…", "instance": <session> }` — `instance` is the committed post-archive row (the same projection `Snapshot` serves), so `status_name`/`liveness_name` read `archived` without a second read; `archived_workspace` names where an off-box session's work went, absent for a local archive.
 `RestoreArchived` returns `{ "ok": true, "worktree_path": "…" }`;
 `SendPrompt` returns `{ "ok": true, "status": "delivered" | "not-delivered" | "sent-unverified" | "could-not-confirm" }`;
 `sent-unverified` means the paste and Enter were accepted while a readable pane
@@ -448,7 +448,7 @@ same value, so a payload can be read without consulting Go source:
 |---------|------|------------|
 | `status` | `status_name` | `running`, `ready`, `loading`, `deleting`, `dead`, `lost`, `archived` |
 | `liveness` | `liveness_name` | `running`, `ready`, `lost`, `dead`, `archived`, `limit-reached` |
-| `tabs[].kind` | `tabs[].kind_name` | `agent`, `shell`, `process`, `web`, `vscode` |
+| `tabs[].kind` | `tabs[].kind_name` | `agent`, `shell`, `process`, `web`, `vscode`, `docs` |
 
 The twins are **always present** — never omitted, even when the integer beside
 them is (`liveness` carries `omitempty`) — and they are derived by whichever
@@ -606,8 +606,11 @@ survives a daemon restart because the obligation does. While it is present,
 competing lifecycle actions and tab spawns on the row are refused, and the
 refusal names the one admitted retry — `af sessions handoff --account <to> -- <title>`,
 which the pending-swap fence recognizes as the recorded transaction's retry
-rather than a new one. `af sessions retry-limit <title> --delivered` is a
-second admitted exit on any row whose delivery verdict is still confirmable
+rather than a new one. A committed **manual** swap whose mission was never
+delivered also admits a handoff to a *different* agent or account — that
+abandons the stranded transaction, retiring its ledger entry failed
+(never delivered). `af sessions retry-limit <title> --delivered` is another
+admitted exit on any row whose delivery verdict is still confirmable
 (ambiguous, or a recorded delivery whose settle a crash interrupted) — Running,
 Ready, LimitReached, and startup-unknown rows as well as a recorded Lost/Dead
 row — once the replacement panes have started, there is no kill tombstone, and

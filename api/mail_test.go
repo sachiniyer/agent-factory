@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -36,6 +37,7 @@ func TestMailExitCode_MapsRefusalsByClass(t *testing.T) {
 		{"dispatched not wired", fmt.Errorf("%s: it expands from each session's report_to", daemon.MailDispatchedLead), 2},
 		{"bad request", fmt.Errorf("%s: --wait can be at most 30m (wait_ms must be between 0 and 1800000)", daemon.MailBadRequestLead), 2},
 		{"reserved title", fmt.Errorf("%s: session title %q spells a reserved mail address", daemon.MailReservedTitleLead, "human"), 2},
+		{"sessionless finish", fmt.Errorf("%s: af mail done reports a session's completion — use `af mail send --to <addr>`", daemon.MailNoReportToLead), 2},
 		{"stale session claim", errors.New("the calling session \"ghost\" is not tracked by the daemon"), 2},
 		{"body too large", fmt.Errorf("%s: 70000 bytes; commit a file and send its path instead", mail.ErrBodyTooLarge), 2},
 		{"payload too large", fmt.Errorf("%s: 9000 bytes; commit a file and send its path instead", mail.ErrPayloadTooLarge), 2},
@@ -97,6 +99,36 @@ func TestMailListOrEmpty_PrintsBracketsNotNull(t *testing.T) {
 	assert.Contains(t, string(out), `"recipients": []`)
 }
 
+// The completion verbs (#8235 PR 4): all three hang off `af mail`, share the
+// report flags, and are local-only like every mail verb.
+func TestMailFinishVerbs_RegisteredAndFlagged(t *testing.T) {
+	for _, name := range []string{"done", "failed", "blocked"} {
+		cmd, _, err := MailCmd.Find([]string{name})
+		require.NoError(t, err)
+		require.Equal(t, name, cmd.Name(), "af mail %s must exist", name)
+		for _, flag := range []string{"summary", "summary-file", "payload"} {
+			assert.NotNilf(t, cmd.Flags().Lookup(flag), "af mail %s must take --%s", name, flag)
+		}
+	}
+}
+
+// A --payload that is not a JSON object is a request refusal (exit 2), the
+// same class the daemon's ErrPayloadNotObject maps to.
+func TestMailFinishPayload_BadJSONIsUsageRefusal(t *testing.T) {
+	for _, bad := range []string{"not json", "[1,2]", `"just a string"`, "null"} {
+		_, err := mailFinishPayload(bad)
+		require.Errorf(t, err, "payload %q must be refused", bad)
+		assert.Contains(t, err.Error(), "--payload is not a JSON object")
+		assert.Equal(t, 2, mailExitCode(err))
+	}
+	payload, err := mailFinishPayload(`{"pr":8254,"head":"abc","report":"r.md"}`)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"pr":8254,"head":"abc","report":"r.md"}`, string(payload))
+	payload, err = mailFinishPayload("")
+	require.NoError(t, err)
+	assert.Empty(t, payload)
+}
+
 func TestMailVerbGuard_RefusesRemoteTarget(t *testing.T) {
 	t.Setenv("AF_DAEMON_URL", "http://box.example:8443")
 	err := mailVerbGuard("af mail check")
@@ -147,4 +179,40 @@ func TestMailSelfSession_NoTmuxIsHuman(t *testing.T) {
 	data, err := mailSelfSession()
 	require.NoError(t, err)
 	assert.Nil(t, data)
+}
+
+// `root` is an ordinary session title since the root agent was removed
+// (#8250): the send help must name a session title, human, or a group — never
+// "root" as a special recipient (#8260). Checked on all three places `af mail
+// send --help` and `af mail --help` get their wording from.
+func TestMailSendHelp_DoesNotNameRootAsSpecialRecipient(t *testing.T) {
+	toFlag := mailSendCmd.Flags().Lookup("to")
+	require.NotNil(t, toFlag)
+	for _, text := range []struct{ name, help string }{
+		{"mail send Short (the `af mail --help` send line)", mailSendCmd.Short},
+		{"mail send Long", mailSendCmd.Long},
+		{"--to flag usage", toFlag.Usage},
+	} {
+		assert.NotContainsf(t, text.help, "root", "%s must not name \"root\" as a special recipient", text.name)
+		assert.Containsf(t, text.help, "human", "%s must still name human", text.name)
+	}
+	assert.Contains(t, mailSendCmd.Long, "@idle")
+	assert.Contains(t, mailSendCmd.Long, "@program:")
+}
+
+// --payload must render its metavar `json` on every verb that takes it:
+// pflag takes the FIRST back-quoted word in a flag's usage as the metavar,
+// so a `done` in backticks rendered `--payload done` on the finish verbs
+// (#8254 play-test F1). The verb names stay out of the usage prose.
+func TestMailFinishHelp_PayloadMetavarIsJson(t *testing.T) {
+	for name, cmd := range map[string]*cobra.Command{
+		"send":    mailSendCmd,
+		"done":    mailDoneCmd,
+		"failed":  mailFailedCmd,
+		"blocked": mailBlockedCmd,
+	} {
+		usage := cmd.Flags().FlagUsages()
+		assert.Containsf(t, usage, "--payload json", "af mail %s --help must show `--payload json`", name)
+		assert.NotContainsf(t, usage, "--payload "+name, "the verb name is prose, not the metavar")
+	}
 }

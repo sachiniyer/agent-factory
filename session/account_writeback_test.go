@@ -240,7 +240,7 @@ func TestRunLimitedKillsAnEndlessStreamAtTheBound(t *testing.T) {
 	var out []byte
 	var err error
 	go func() {
-		out, err = p.RunLimited(30*time.Second, "yes x", 4096)
+		out, err = p.RunLimited(30*time.Second, "yes x", nil, 4096)
 		close(done)
 	}()
 	select {
@@ -253,7 +253,7 @@ func TestRunLimitedKillsAnEndlessStreamAtTheBound(t *testing.T) {
 	assert.Less(t, time.Since(start), 15*time.Second)
 
 	// Within the bound it behaves like Run.
-	ok, err := p.RunLimited(30*time.Second, "printf hello", 4096)
+	ok, err := p.RunLimited(30*time.Second, "printf hello", nil, 4096)
 	require.NoError(t, err)
 	assert.Equal(t, "hello", string(ok))
 }
@@ -267,7 +267,7 @@ func TestRunLimitedKillsAnEndlessStreamAtTheBound(t *testing.T) {
 // "exit status N".
 func TestRunLimitedAttachesCapturedStderrToExitError(t *testing.T) {
 	p := &sandboxProvisioner{sshCmd: "sh -c"} // runs the script locally, same composition as ssh
-	out, err := p.RunLimited(30*time.Second, "echo AF-RUNLIMITED-MARKER-9f3c >&2; exit 3", 1<<20)
+	out, err := p.RunLimited(30*time.Second, "echo AF-RUNLIMITED-MARKER-9f3c >&2; exit 3", nil, 1<<20)
 	require.Error(t, err)
 	assert.Empty(t, out, "the marker is on stderr; nothing reaches stdout")
 
@@ -279,7 +279,7 @@ func TestRunLimitedAttachesCapturedStderrToExitError(t *testing.T) {
 		"the ssh/remote diagnostics must travel with the *exec.ExitError")
 
 	// A failure with nothing on stderr leaves Stderr unset: no spurious attachment.
-	_, err = p.RunLimited(30*time.Second, "exit 3", 1<<20)
+	_, err = p.RunLimited(30*time.Second, "exit 3", nil, 1<<20)
 	require.Error(t, err)
 	require.True(t, errors.As(err, &ee))
 	assert.Equal(t, 3, ee.ExitCode())
@@ -341,7 +341,7 @@ func TestWriteBackKeepsTheBareMessageWhenStderrIsEmpty(t *testing.T) {
 func TestRunLimitedKeepsCapturedStderrOnTimeout(t *testing.T) {
 	p := &sandboxProvisioner{sshCmd: "sh -c"} // runs the script locally, same composition as ssh
 	start := time.Now()
-	out, err := p.RunLimited(time.Second, "echo AF-RUNLIMITED-TIMEOUT-MARKER-7323 >&2; sleep 60", 1<<20)
+	out, err := p.RunLimited(time.Second, "echo AF-RUNLIMITED-TIMEOUT-MARKER-7323 >&2; sleep 60", nil, 1<<20)
 	require.Error(t, err)
 	assert.Less(t, time.Since(start), 30*time.Second, "the deadline ended the command, not the sleep")
 	assert.Empty(t, out, "the marker is on stderr; nothing reaches stdout")
@@ -351,7 +351,7 @@ func TestRunLimitedKeepsCapturedStderrOnTimeout(t *testing.T) {
 		"the bounded stderr must travel with the timeout, not be captured and dropped")
 
 	// A timeout with nothing on stderr carries none: no spurious attachment.
-	_, err = p.RunLimited(time.Second, "sleep 60", 1<<20)
+	_, err = p.RunLimited(time.Second, "sleep 60", nil, 1<<20)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Empty(t, accountReadBackStderr(err), "a timeout with no stderr attaches nothing")
 }
@@ -384,7 +384,7 @@ type overLimitShell struct{}
 func (overLimitShell) Run(time.Duration, string, io.Reader, bool) ([]byte, error) {
 	return nil, errors.New("unused")
 }
-func (overLimitShell) RunLimited(time.Duration, string, int64) ([]byte, error) {
+func (overLimitShell) RunLimited(time.Duration, string, io.Reader, int64) ([]byte, error) {
 	return nil, ErrOutputOverLimit
 }
 

@@ -367,6 +367,9 @@ func TestSessionsAttach_HonorsRepoScoping(t *testing.T) {
 func TestSessionsSendPrompt_HonorsRepoScoping(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	// A send-prompt claims the calling pane's session (#8235 PR 4): run as a
+	// sessionless caller regardless of where the suite executes.
+	t.Setenv("TMUX", "")
 
 	// Repo A is a real git repo so resolveRepoID(--repo) can compute its ID
 	// the same way the running CLI would.
@@ -793,9 +796,12 @@ func TestSessionsTabDelete_SurfacesDaemonError(t *testing.T) {
 
 // resetBroadcastFlags clears the send-prompt broadcast flags before a test and
 // restores their prior values on cleanup, so package-level flag state never
-// leaks between tests.
+// leaks between tests. TMUX is cleared like resetSendPromptState does (#8235):
+// a broadcast claims the calling pane's session, and a suite run inside an af
+// pane must not resolve the real caller.
 func resetBroadcastFlags(t *testing.T) {
 	t.Helper()
+	t.Setenv("TMUX", "")
 	prevAll := sendPromptAllFlag
 	prevAllRepos := sendPromptAllReposFlag
 	prevCreate := sendPromptCreateFlag
@@ -1318,19 +1324,20 @@ func runCmdCaptureStdout(t *testing.T, cmd *cobra.Command, args []string) ([]byt
 }
 
 // TestSessionsArchive_HonorsRepoScopingAndReturnsPath: `af sessions archive`
-// passes the resolved --repo scope to the daemon and emits the JSON contract
-// {ok, title, archived_path}.
+// passes the resolved --repo scope to the daemon and prints the archived
+// session's record plus archived_path (#8260).
 func TestSessionsArchive_HonorsRepoScopingAndReturnsPath(t *testing.T) {
 	repoID := setupRepoForCmd(t)
 
 	var gotReq daemon.ArchiveSessionRequest
 	prev := archiveSessionViaDaemon
-	archiveSessionViaDaemon = func(req daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, error) {
+	archiveSessionViaDaemon = func(req daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, session.InstanceData, error) {
 		gotReq = req
 		if req.RepoID == "" {
-			return "", nil, errors.New("RepoID empty: --repo scoping was dropped")
+			return "", nil, session.InstanceData{}, errors.New("RepoID empty: --repo scoping was dropped")
 		}
-		return "/home/u/.agent-factory/archived/" + req.RepoID + "/worker", nil, nil
+		return "/home/u/.agent-factory/archived/" + req.RepoID + "/worker", nil,
+			session.InstanceData{Title: "worker", Status: session.Archived, Liveness: session.LiveArchived}, nil
 	}
 	defer func() { archiveSessionViaDaemon = prev }()
 
@@ -1347,9 +1354,6 @@ func TestSessionsArchive_HonorsRepoScopingAndReturnsPath(t *testing.T) {
 	var parsed map[string]any
 	if err := json.Unmarshal(out, &parsed); err != nil {
 		t.Fatalf("output is not JSON (%q): %v", string(out), err)
-	}
-	if parsed["ok"] != true {
-		t.Fatalf("JSON ok = %v, want true", parsed["ok"])
 	}
 	if parsed["title"] != "worker" {
 		t.Fatalf("JSON title = %v, want worker", parsed["title"])

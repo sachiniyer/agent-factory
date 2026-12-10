@@ -16,5 +16,5 @@ func CallMail(method string, req, resp any) error {
 // instead (api/mail.go callMailRoute), so no caller may dial an
 // uncancellable wait here.
 var mailMethods = map[string]bool{
-	"SendMail": true, "ListMail": true, "GetMail": true,
+	"SendMail": true, "ListMail": true, "GetMail": true, "FinishDispatch": true,
 }

@@ -23,7 +23,7 @@ type SendMailRequest struct {
 	SessionID string `json:"session_id,omitempty"`
 	RepoID    string `json:"repo_id,omitempty"`
 	RepoPath  string `json:"repo_path,omitempty"`
-	// To is the address as sent: a session title, root, human, or a group
+	// To is the address as sent: a session title, human, or a group
 	// (@idle, @program:<name>, @dispatched). Required.
 	To string `json:"to"`
 	// Type is a mail.Type; empty means "message".
@@ -105,6 +105,38 @@ type GetMailRequest struct {
 }
 
 type GetMailResponse = mail.Message
+
+// FinishDispatchRequest is `af mail done|failed|blocked` (#8235 PR 4): the
+// caller's session closes its current dispatch and reports the finish type
+// to its effective report_to. Only a session caller may finish — a
+// sessionless caller has no report_to and is refused; a session carries one
+// by construction (the create stamps it, and an old row's effective default
+// resolves at read).
+type FinishDispatchRequest struct {
+	SessionID string `json:"session_id,omitempty"`
+	RepoID    string `json:"repo_id,omitempty"`
+	RepoPath  string `json:"repo_path,omitempty"`
+	// Type is the finish kind: done, failed, or blocked. Required.
+	Type string `json:"type"`
+	// Summary is the report text — the message's body. The `done` payload
+	// convention for code lanes is {"pr":…,"head":…,"report":…}, documented
+	// in api.md; it is carried, not enforced.
+	Summary string `json:"summary,omitempty"`
+	// Payload is an optional machine-readable JSON object (max 8 KiB).
+	Payload json.RawMessage `json:"payload,omitempty"`
+}
+
+type FinishDispatchResponse struct {
+	ID         string   `json:"id"`
+	To         string   `json:"to"`
+	From       string   `json:"from"`
+	Recipients []string `json:"recipients"`
+	// ReplyTo is the dispatch id the finish closed — empty when the caller's
+	// session held no open dispatch (a finish against nothing dispatched
+	// still reaches report_to, just without a dispatch to reference).
+	ReplyTo   string    `json:"reply_to,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+}
 
 func errUnknownMailMethod(method string) error {
 	return fmt.Errorf("internal: %q is not a mail route", method)

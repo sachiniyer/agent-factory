@@ -246,6 +246,7 @@ var mailRefusalLeads = []string{
 	daemon.MailDispatchedLead,
 	daemon.MailReservedTitleLead,
 	daemon.MailUnknownProjectLead,
+	daemon.MailNoReportToLead,
 	"the calling session",
 	"unknown mail type",
 	mail.ErrBodyTooLarge.Error(),
@@ -312,16 +313,20 @@ var (
 	mailListUnhandledFlag bool
 	mailListSinceFlag     time.Duration
 	mailListLimitFlag     int
+
+	mailFinishSummaryFlag     string
+	mailFinishSummaryFileFlag string
+	mailFinishPayloadFlag     string
 )
 
 // --- send ---------------------------------------------------------------------
 
 var mailSendCmd = &cobra.Command{
 	Use:   "send --to <addr> [--body <text> | --body-file <path>]",
-	Short: "Store a mail message to a session, root, human or a group",
+	Short: "Store a mail message to a session, human or a group",
 	Long: "Store a mail message into the project's mailbox; \"stored\" is the whole delivery " +
 		"receipt — there is no delivered or read state to wait on.\n\n" +
-		"--to is a session title, root, human, or a group: @idle, @program:<name>. A message " +
+		"--to is a session title, human, or a group: @idle, @program:<name>. A message " +
 		"body comes from --body or --body-file <path>; --body-file - reads stdin. The daemon " +
 		"stamps the sender from the caller's identity; there is no --from.",
 	Args: cobra.NoArgs,
@@ -467,6 +472,91 @@ var mailListCmd = &cobra.Command{
 	},
 }
 
+// --- done / failed / blocked -----------------------------------------------------
+
+// mailFinishCmd builds one completion-contract verb (#8235 PR 4): it sends
+// `done`, `failed`, or `blocked` to the calling session's effective
+// report_to, closing its current dispatch. There is no --to — the report
+// goes where the session's dispatch record points, which is the whole
+// contract: a session cannot choose who its completion reaches.
+func mailFinishCmd(kind mail.Type) *cobra.Command {
+	return &cobra.Command{
+		Use:   string(kind) + " [--summary <text> | --summary-file <path>] [--payload <json>]",
+		Short: "Report this session as " + string(kind) + " to its dispatcher",
+		Long: fmt.Sprintf("Close this session's current dispatch and send %q to its report_to — "+
+			"the address its dispatcher's notices and your report both reach.\n\n"+
+			"--summary (or --summary-file <path>; - reads stdin) is the report text. --payload carries "+
+			"a machine-readable JSON object (max 8 KiB). For a code lane's `done` the payload "+
+			"convention is {\"pr\": <n>, \"head\": \"<sha>\", \"report\": \"<path>\"} — documented, "+
+			"not enforced.\n\n"+
+			"Run inside an af session; outside one there is no report_to and the verb is refused "+
+			"(use `af mail send --to <addr>` to mail an address directly).", kind),
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runMail("af mail "+string(kind), func() (any, error) {
+				var summary string
+				switch {
+				case mailFinishSummaryFlag != "":
+					summary = mailFinishSummaryFlag
+				case mailFinishSummaryFileFlag != "":
+					var raw []byte
+					var err error
+					if mailFinishSummaryFileFlag == "-" {
+						raw, err = io.ReadAll(cmd.InOrStdin())
+					} else {
+						raw, err = os.ReadFile(mailFinishSummaryFileFlag)
+					}
+					if err != nil {
+						return nil, mailUsage(fmt.Sprintf("cannot read the summary from %s: %v", mailFinishSummaryFileFlag, err))
+					}
+					summary = string(raw)
+				}
+				payload, err := mailFinishPayload(mailFinishPayloadFlag)
+				if err != nil {
+					return nil, err
+				}
+				caller, err := mailCaller()
+				if err != nil {
+					return nil, err
+				}
+				var resp daemon.FinishDispatchResponse
+				err = callMailRoute("FinishDispatch", daemon.FinishDispatchRequest{
+					SessionID: caller.sessionID,
+					RepoID:    caller.repoID,
+					Type:      string(kind),
+					Summary:   summary,
+					Payload:   payload,
+				}, &resp)
+				resp.Recipients = mailListOrEmpty(resp.Recipients)
+				return resp, err
+			})
+		},
+	}
+}
+
+var (
+	mailDoneCmd    = mailFinishCmd(mail.TypeDone)
+	mailFailedCmd  = mailFinishCmd(mail.TypeFailed)
+	mailBlockedCmd = mailFinishCmd(mail.TypeBlocked)
+)
+
+// mailFinishPayload validates the --payload flag: empty stays empty, and
+// anything present must decode as a JSON object — the store enforces the
+// same shape, so catching it here fails before the call rather than after.
+func mailFinishPayload(flag string) (json.RawMessage, error) {
+	if flag == "" {
+		return nil, nil
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(flag), &obj); err != nil || obj == nil {
+		if err == nil {
+			err = fmt.Errorf("got a non-object value")
+		}
+		return nil, mailUsage(fmt.Sprintf("--payload is not a JSON object: %v", err))
+	}
+	return json.RawMessage(flag), nil
+}
+
 // --- show ---------------------------------------------------------------------
 
 var mailShowCmd = &cobra.Command{
@@ -500,13 +590,13 @@ func init() {
 	MailCmd.PersistentFlags().StringVar(&repoFlag, "repo", "", repoFlagUsage)
 	MailCmd.PersistentFlags().BoolVar(&envelopeOutput, "json", false, "Wrap output in the {data,error} JSON envelope (default: bare payload)")
 
-	mailSendCmd.Flags().StringVar(&mailSendToFlag, "to", "", "Recipient: a session title, root, human, or a group (@idle, @program:<name>) (required)")
+	mailSendCmd.Flags().StringVar(&mailSendToFlag, "to", "", "Recipient: a session title, human, or a group (@idle, @program:<name>) (required)")
 	_ = mailSendCmd.MarkFlagRequired("to")
 	mailSendCmd.Flags().StringVar(&mailSendTypeFlag, "type", "", `Message type: "message" (default) or "status"`)
 	mailSendCmd.Flags().StringVar(&mailSendSubjectFlag, "subject", "", "Subject line (single line)")
 	mailSendCmd.Flags().StringVar(&mailSendBodyFlag, "body", "", "Message body text")
 	mailSendCmd.Flags().StringVar(&mailSendBodyFileFlag, "body-file", "", "Read the message body from a file; - reads stdin")
-	mailSendCmd.Flags().StringVar(&mailSendPayloadFlag, "payload", "", "Machine-readable JSON object (max 8 KiB)")
+	mailSendCmd.Flags().StringVar(&mailSendPayloadFlag, "payload", "", "Machine-readable `json` object (max 8 KiB)")
 	mailSendCmd.Flags().StringVar(&mailSendReplyToFlag, "reply-to", "", "Message id this answers")
 	mailSendCmd.MarkFlagsMutuallyExclusive("body", "body-file")
 
@@ -522,5 +612,12 @@ func init() {
 	mailListCmd.Flags().DurationVar(&mailListSinceFlag, "since", 0, "Only mail created within this window (for example 1h or 30m)")
 	mailListCmd.Flags().IntVar(&mailListLimitFlag, "limit", 0, "Return at most this many messages (default: all matching)")
 
-	MailCmd.AddCommand(mailSendCmd, mailCheckCmd, mailListCmd, mailShowCmd)
+	for _, cmd := range []*cobra.Command{mailDoneCmd, mailFailedCmd, mailBlockedCmd} {
+		cmd.Flags().StringVar(&mailFinishSummaryFlag, "summary", "", "Report text sent with the finish")
+		cmd.Flags().StringVar(&mailFinishSummaryFileFlag, "summary-file", "", "Read the report text from a file; - reads stdin")
+		cmd.Flags().StringVar(&mailFinishPayloadFlag, "payload", "", "Machine-readable `json` object (max 8 KiB); the done convention for code lanes is {\"pr\":<n>,\"head\":\"<sha>\",\"report\":\"<path>\"}")
+		cmd.MarkFlagsMutuallyExclusive("summary", "summary-file")
+	}
+
+	MailCmd.AddCommand(mailSendCmd, mailCheckCmd, mailListCmd, mailShowCmd, mailDoneCmd, mailFailedCmd, mailBlockedCmd)
 }

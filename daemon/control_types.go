@@ -182,6 +182,13 @@ type ArchiveSessionResponse struct {
 	OK bool `json:"ok"`
 	// ArchivedPath is the new on-disk location of the relocated worktree.
 	ArchivedPath string `json:"archived_path"`
+	// Instance is the committed post-archive row, the same projection a
+	// Snapshot serves (#2680 already publishes it before the op lock releases).
+	// `af sessions archive` prints it so scripts see status/liveness "archived"
+	// without a second read (#8260). VALUE embed, never a pointer: gob elides
+	// zero values — a daemon that predates the field leaves it zero and the
+	// CLI falls back to its snapshot read-back.
+	Instance session.InstanceData `json:"instance,omitzero"`
 	// ArchivedWorkspace says where an off-box session's work lives after the
 	// archive: the preserved directory on its host, or the pushed branch (#5571
 	// W8.5). Absent for a local archive.
@@ -276,6 +283,11 @@ type SendPromptRequest struct {
 	// loopback only — excluded from HTTP/JSON so a client cannot claim a
 	// task's verdict.
 	TaskID string `json:"-"`
+	// SessionID is the caller's session claim, same shape and resolution as
+	// DeliverPromptRequest.SessionID (#8235 PR 4): a send-prompt run inside
+	// another session's pane opens a dispatch on its target — the completion
+	// contract's send edge. Empty for the operator's own send.
+	SessionID string `json:"session_id,omitempty"`
 }
 
 type SendPromptResponse struct {

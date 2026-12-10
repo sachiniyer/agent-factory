@@ -120,6 +120,11 @@ type Instance struct {
 	// It gates only the automatic retry loop; an explicit restore may replace the
 	// runtime and clear it at the live boundary.
 	lostRestoreFailure LostRestoreFailure
+	// killNeedsOperator is the durable mark for an interrupted kill whose
+	// cleanup refusal cannot complete without operator action (#8265). It
+	// surfaces in snapshots and `af doctor`; the in-memory kill retry retires
+	// the row while it stands. Guarded by mu.
+	killNeedsOperator *KillNeedsOperatorData
 	// rebuildTeardownPending records that a recovery rebuilt the worktree at a
 	// new identity but did not finish tearing down the sessions that survived
 	// the deletion. `rebuilt` inside respawnWithConversation is re-derived per

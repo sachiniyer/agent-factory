@@ -39,8 +39,8 @@ func TestSessionsArchive_SurfacesDaemonError(t *testing.T) {
 	setupRepoForCmd(t)
 
 	prev := archiveSessionViaDaemon
-	archiveSessionViaDaemon = func(daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, error) {
-		return "", nil, errors.New("cannot archive remote session")
+	archiveSessionViaDaemon = func(daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, session.InstanceData, error) {
+		return "", nil, session.InstanceData{}, errors.New("cannot archive remote session")
 	}
 	defer func() { archiveSessionViaDaemon = prev }()
 
@@ -57,8 +57,10 @@ func TestSessionsArchiveReportsCommittedHookWarningAsSuccess(t *testing.T) {
 	setupRepoForCmd(t)
 
 	prev := archiveSessionViaDaemon
-	archiveSessionViaDaemon = func(daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, error) {
-		return "/archive/worker", nil, committedArchiveWarningTestError{}
+	archiveSessionViaDaemon = func(daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, session.InstanceData, error) {
+		return "/archive/worker", nil, session.InstanceData{
+			Title: "worker", Status: session.Archived, Liveness: session.LiveArchived,
+		}, committedArchiveWarningTestError{}
 	}
 	defer func() { archiveSessionViaDaemon = prev }()
 
@@ -67,9 +69,72 @@ func TestSessionsArchiveReportsCommittedHookWarningAsSuccess(t *testing.T) {
 
 	var parsed map[string]any
 	require.NoError(t, json.Unmarshal(out, &parsed))
-	assert.Equal(t, true, parsed["ok"])
+	assert.Equal(t, "worker", parsed["title"])
 	assert.Equal(t, "/archive/worker", parsed["archived_path"])
-	assert.Contains(t, parsed["warning"], "on-archive hook")
+	warnings, ok := parsed["warnings"].([]any)
+	require.True(t, ok, "the committed outcome must be reported under warnings, not omitted")
+	require.Len(t, warnings, 1)
+	assert.Contains(t, warnings[0], "on-archive hook")
+}
+
+// TestSessionsArchive_PrintsArchivedRecord: the fix's headline contract
+// (#8260) — `af sessions archive` prints the archived session's JSON record,
+// the same shape `af sessions get` prints, so status/liveness read "archived"
+// and no follow-up get is needed. archived_path stays as the one member the
+// record itself cannot carry.
+func TestSessionsArchive_PrintsArchivedRecord(t *testing.T) {
+	setupRepoForCmd(t)
+
+	prev := archiveSessionViaDaemon
+	archiveSessionViaDaemon = func(daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, session.InstanceData, error) {
+		return "/archived/worker", nil, session.InstanceData{
+			ID: "sess_1", Title: "worker",
+			Status: session.Archived, Liveness: session.LiveArchived,
+		}, nil
+	}
+	defer func() { archiveSessionViaDaemon = prev }()
+
+	out, err := runCmdCaptureStdout(t, sessionsArchiveCmd, []string{"worker"})
+	require.NoError(t, err)
+
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal(out, &parsed))
+	assert.Equal(t, "worker", parsed["title"])
+	assert.Equal(t, "sess_1", parsed["id"])
+	assert.Equal(t, "archived", parsed["status_name"])
+	assert.Equal(t, "archived", parsed["liveness_name"])
+	assert.Equal(t, "/archived/worker", parsed["archived_path"])
+	assert.NotContains(t, parsed, "ok", "the record replaces the old {ok:true} summary")
+}
+
+// TestSessionsArchive_OldDaemonStillPrintsRecordViaReadBack: a daemon that
+// predates the response's record field returns an empty Instance; the snapshot
+// read-back must still produce the record so old-daemon output matches.
+func TestSessionsArchive_OldDaemonStillPrintsRecordViaReadBack(t *testing.T) {
+	setupRepoForCmd(t)
+
+	prev := archiveSessionViaDaemon
+	archiveSessionViaDaemon = func(daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, session.InstanceData, error) {
+		return "/archived/worker", nil, session.InstanceData{}, nil
+	}
+	defer func() { archiveSessionViaDaemon = prev }()
+
+	stubSnapshot(t, func(daemon.SnapshotRequest) ([]session.InstanceData, error) {
+		return []session.InstanceData{{
+			ID: "sess_1", Title: "worker",
+			Status: session.Archived, Liveness: session.LiveArchived,
+		}}, nil
+	})
+
+	out, err := runCmdCaptureStdout(t, sessionsArchiveCmd, []string{"worker"})
+	require.NoError(t, err)
+
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal(out, &parsed))
+	assert.Equal(t, "worker", parsed["title"])
+	assert.Equal(t, "archived", parsed["status_name"])
+	assert.Equal(t, "archived", parsed["liveness_name"])
+	assert.Equal(t, "/archived/worker", parsed["archived_path"])
 }
 
 func TestSessionsRestoreReportsIncompleteArchiveAsCommittedSuccess(t *testing.T) {
@@ -118,9 +183,10 @@ func TestSessionsArchiveSelf_ResolvesAndArchivesCurrentSession(t *testing.T) {
 
 	var gotReq daemon.ArchiveSessionRequest
 	prev := archiveSessionViaDaemon
-	archiveSessionViaDaemon = func(req daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, error) {
+	archiveSessionViaDaemon = func(req daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, session.InstanceData, error) {
 		gotReq = req
-		return "/home/u/.agent-factory/archived/" + req.RepoID + "/me", nil, nil
+		return "/home/u/.agent-factory/archived/" + req.RepoID + "/me", nil,
+			session.InstanceData{Title: "me", Status: session.Archived, Liveness: session.LiveArchived}, nil
 	}
 	defer func() { archiveSessionViaDaemon = prev }()
 
@@ -141,8 +207,8 @@ func TestSessionsArchiveSelf_ResolvesAndArchivesCurrentSession(t *testing.T) {
 	if err := json.Unmarshal(out, &parsed); err != nil {
 		t.Fatalf("output is not JSON (%q): %v", string(out), err)
 	}
-	if parsed["ok"] != true || parsed["title"] != "me" {
-		t.Fatalf("JSON ok/title wrong: %v", parsed)
+	if parsed["title"] != "me" {
+		t.Fatalf("JSON title wrong: %v", parsed)
 	}
 }
 
@@ -189,9 +255,9 @@ func TestSessionsArchiveSelf_ScopesByResolvedRepoNotCwd(t *testing.T) {
 
 	var gotReq daemon.ArchiveSessionRequest
 	prev := archiveSessionViaDaemon
-	archiveSessionViaDaemon = func(req daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, error) {
+	archiveSessionViaDaemon = func(req daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, session.InstanceData, error) {
 		gotReq = req
-		return "/archived/me", nil, nil
+		return "/archived/me", nil, session.InstanceData{Title: "me"}, nil
 	}
 	defer func() { archiveSessionViaDaemon = prev }()
 
@@ -227,9 +293,9 @@ func TestSessionsArchiveSelf_PreservesRecordedRepoIdentityInsideAncestor(t *test
 
 	var gotReq daemon.ArchiveSessionRequest
 	prev := archiveSessionViaDaemon
-	archiveSessionViaDaemon = func(req daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, error) {
+	archiveSessionViaDaemon = func(req daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, session.InstanceData, error) {
 		gotReq = req
-		return "/archived/me", nil, nil
+		return "/archived/me", nil, session.InstanceData{Title: "me"}, nil
 	}
 	t.Cleanup(func() { archiveSessionViaDaemon = prev })
 	sessionsArchiveSelf = true
@@ -294,9 +360,9 @@ func TestSessionsArchiveSelf_SendsStableIDForWorktreelessRow(t *testing.T) {
 
 	var gotReq daemon.ArchiveSessionRequest
 	prev := archiveSessionViaDaemon
-	archiveSessionViaDaemon = func(req daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, error) {
+	archiveSessionViaDaemon = func(req daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, session.InstanceData, error) {
 		gotReq = req
-		return "/archived/me", nil, nil
+		return "/archived/me", nil, session.InstanceData{ID: "sess_stable_id", Title: "me"}, nil
 	}
 	t.Cleanup(func() { archiveSessionViaDaemon = prev })
 	sessionsArchiveSelf = true
@@ -322,8 +388,9 @@ func TestSessionsArchive_ThreadsArchivedWorkspaceFromResponse(t *testing.T) {
 
 	want := &session.ArchivedWorkspaceData{Host: "box1", Dir: "/home/agent/.agent-factory/sessions/worker/worktree", Pushed: false}
 	prev := archiveSessionViaDaemon
-	archiveSessionViaDaemon = func(daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, error) {
-		return "/archived/worker", want, nil
+	archiveSessionViaDaemon = func(daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, session.InstanceData, error) {
+		return "/archived/worker", want,
+			session.InstanceData{Title: "worker", Status: session.Archived, Liveness: session.LiveArchived}, nil
 	}
 	defer func() { archiveSessionViaDaemon = prev }()
 
@@ -332,7 +399,7 @@ func TestSessionsArchive_ThreadsArchivedWorkspaceFromResponse(t *testing.T) {
 
 	var parsed map[string]any
 	require.NoError(t, json.Unmarshal(out, &parsed))
-	assert.Equal(t, true, parsed["ok"])
+	assert.Equal(t, "worker", parsed["title"])
 	assert.Equal(t, "/archived/worker", parsed["archived_path"])
 	ws, ok := parsed["archived_workspace"]
 	require.True(t, ok, "archived_workspace key must appear when the daemon response carries it")
@@ -368,8 +435,8 @@ func TestSessionsArchiveSelf_SurfacesArchivedWorkspaceFromResponseNotReadBack(t 
 
 	want := &session.ArchivedWorkspaceData{Host: "box1", Dir: "/home/agent/.agent-factory/sessions/me/worktree", Pushed: false}
 	prev := archiveSessionViaDaemon
-	archiveSessionViaDaemon = func(daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, error) {
-		return "/archived/me", want, nil
+	archiveSessionViaDaemon = func(daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, session.InstanceData, error) {
+		return "/archived/me", want, session.InstanceData{Title: "me", Status: session.Archived, Liveness: session.LiveArchived}, nil
 	}
 	defer func() { archiveSessionViaDaemon = prev }()
 
@@ -381,7 +448,6 @@ func TestSessionsArchiveSelf_SurfacesArchivedWorkspaceFromResponseNotReadBack(t 
 
 	var parsed map[string]any
 	require.NoError(t, json.Unmarshal(out, &parsed))
-	assert.Equal(t, true, parsed["ok"])
 	assert.Equal(t, "me", parsed["title"])
 	assert.Equal(t, "/archived/me", parsed["archived_path"])
 	ws, ok := parsed["archived_workspace"]
@@ -400,10 +466,10 @@ func TestSessionsArchiveSelf_SurfacesArchivedWorkspaceFromResponseNotReadBack(t 
 func TestSessionsArchive_FallsBackToReadBackForOlderDaemon(t *testing.T) {
 	setupRepoForCmd(t)
 
-	// Older daemon: response carries no ArchivedWorkspace.
+	// Older daemon: response carries neither the record nor ArchivedWorkspace.
 	prev := archiveSessionViaDaemon
-	archiveSessionViaDaemon = func(daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, error) {
-		return "/archived/worker", nil, nil
+	archiveSessionViaDaemon = func(daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, session.InstanceData, error) {
+		return "/archived/worker", nil, session.InstanceData{}, nil
 	}
 	defer func() { archiveSessionViaDaemon = prev }()
 
@@ -412,6 +478,8 @@ func TestSessionsArchive_FallsBackToReadBackForOlderDaemon(t *testing.T) {
 	stubSnapshot(t, func(daemon.SnapshotRequest) ([]session.InstanceData, error) {
 		return []session.InstanceData{{
 			Title:             "worker",
+			Status:            session.Archived,
+			Liveness:          session.LiveArchived,
 			ArchivedWorkspace: &session.ArchivedWorkspaceData{Host: "box1", Dir: "/home/agent/.agent-factory/sessions/worker/worktree"},
 		}}, nil
 	})
@@ -421,7 +489,8 @@ func TestSessionsArchive_FallsBackToReadBackForOlderDaemon(t *testing.T) {
 
 	var parsed map[string]any
 	require.NoError(t, json.Unmarshal(out, &parsed))
-	assert.Equal(t, true, parsed["ok"])
+	assert.Equal(t, "worker", parsed["title"],
+		"the record must come from the read-back fallback when the response omits it")
 	ws, ok := parsed["archived_workspace"]
 	require.True(t, ok, "archived_workspace must appear via the read-back fallback when the response omits it")
 	wsMap, ok := ws.(map[string]any)
@@ -438,8 +507,9 @@ func TestSessionsArchive_OmitsArchivedWorkspaceWhenNeitherSourceHasIt(t *testing
 	setupRepoForCmd(t)
 
 	prev := archiveSessionViaDaemon
-	archiveSessionViaDaemon = func(daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, error) {
-		return "/archived/worker", nil, nil
+	archiveSessionViaDaemon = func(daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, session.InstanceData, error) {
+		return "/archived/worker", nil,
+			session.InstanceData{Title: "worker", Status: session.Archived, Liveness: session.LiveArchived}, nil
 	}
 	defer func() { archiveSessionViaDaemon = prev }()
 
@@ -452,7 +522,7 @@ func TestSessionsArchive_OmitsArchivedWorkspaceWhenNeitherSourceHasIt(t *testing
 
 	var parsed map[string]any
 	require.NoError(t, json.Unmarshal(out, &parsed))
-	assert.Equal(t, true, parsed["ok"])
+	assert.Equal(t, "worker", parsed["title"])
 	_, ok := parsed["archived_workspace"]
 	assert.False(t, ok, "archived_workspace must be absent when neither the response nor the read-back carries it")
 }
@@ -465,8 +535,9 @@ func TestSessionsArchive_PushArchiveThreadsPushedWorkspace(t *testing.T) {
 
 	want := &session.ArchivedWorkspaceData{Pushed: true, Branch: "af/worker"}
 	prev := archiveSessionViaDaemon
-	archiveSessionViaDaemon = func(daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, error) {
-		return "/archived/worker", want, nil
+	archiveSessionViaDaemon = func(daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, session.InstanceData, error) {
+		return "/archived/worker", want,
+			session.InstanceData{Title: "worker", Status: session.Archived, Liveness: session.LiveArchived}, nil
 	}
 	defer func() { archiveSessionViaDaemon = prev }()
 

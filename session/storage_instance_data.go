@@ -645,6 +645,16 @@ type InstanceData struct {
 	// private staging field below is never serialized.
 	OriginalRuntimeCleanupStateUnknown *bool `json:"original_runtime_cleanup_state_unknown,omitempty"`
 	runtimeCleanup                     *RuntimeCleanupData
+	// KillNeedsOperator is the durable mark left when an interrupted kill's
+	// cleanup refuses in a way that cannot complete without operator action
+	// (#8265): the occupant at the recorded worktree path is not provably this
+	// session's, or its cleanup handle cannot be rebuilt at all. Persisted like
+	// the LostRestoreFailure durability class — the refusal is still true after
+	// a restart, so the row keeps saying so until a successful finish deletes
+	// the row or a transient-failure retry clears it. The daemon stops
+	// auto-retrying a marked row; an explicit `af sessions kill` or a daemon
+	// restart retries it once. `af doctor` lists marked rows.
+	KillNeedsOperator *KillNeedsOperatorData `json:"kill_needs_operator,omitempty"`
 	// KilledWithoutLiveRuntime is the inert-at-kill admission marker for a
 	// sandbox kill tombstone (docker/ssh/hook/remote) whose commit found no live
 	// off-box runtime to reap: the kill ran against an inert rebuild (nil

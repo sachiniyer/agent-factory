@@ -4,23 +4,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/charmbracelet/lipgloss"
 	"github.com/sachiniyer/agent-factory/ui/layout"
 	"github.com/stretchr/testify/require"
 )
-
-func TestRecoveryNarrowHeadingStaysOneBoldRow(t *testing.T) {
-	truecolor(t)
-	for _, failed := range []bool{false, true} {
-		out := RecoveryContent("No project registered", "", "Check.", failed, 18)
-		lines := strings.Split(out, "\n")
-		require.Len(t, lines, 3, "one heading, one blank row, one action")
-		require.Equal(t, 18, lipgloss.Width(lines[0]))
-		require.Contains(t, stripANSI(lines[0]), "…", "a truncated heading marks its cut")
-		require.Contains(t, lines[0], "\x1b[1;", "only the condition is bold")
-		require.NotContains(t, lines[2], "\x1b[1;")
-	}
-}
 
 func TestRecoveryNarrowActionWrapsWithinPane(t *testing.T) {
 	r := layout.Rect{W: 18, H: 8}

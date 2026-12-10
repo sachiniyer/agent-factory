@@ -623,7 +623,7 @@ var httpRoutes = []HTTPRoute{
 	{
 		Method:      http.MethodPost,
 		Path:        "/v1/SendMail",
-		Description: "Store a mail message into the project's mailbox. The daemon stamps `from` from the caller's identity — a bound session's title, or human — never from the request. `to` is a session title, root, human, or a group (@idle, @program:<name>).",
+		Description: "Store a mail message into the project's mailbox. The daemon stamps `from` from the caller's identity — a bound session's title, or human — never from the request. `to` is a session title, human, or a group (@idle, @program:<name>).",
 		requestType: reflect.TypeOf(SendMailRequest{}),
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.sendMailScoped) },
 	},
@@ -647,6 +647,13 @@ var httpRoutes = []HTTPRoute{
 		Description: "Return one message by id — only if the caller sent it or is among its recipients.",
 		requestType: reflect.TypeOf(GetMailRequest{}),
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.getMailScoped) },
+	},
+	{
+		Method:      http.MethodPost,
+		Path:        "/v1/FinishDispatch",
+		Description: "Close the calling session's current dispatch and mail its finish type (done|failed|blocked), summary and payload to the session's effective report_to, reply_to naming the dispatch. A sessionless caller is refused — it has no report_to.",
+		requestType: reflect.TypeOf(FinishDispatchRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.finishDispatchScoped) },
 	},
 	// Tasks.
 	{

@@ -193,6 +193,14 @@ func TestAfVersionOutputParsesTheVersionToken(t *testing.T) {
 	assert.False(t, ok)
 	_, ok = afVersionOutput("agent-factory version") // truncated
 	assert.False(t, ok)
+
+	// Transport noise shares the merged output — an ssh host-key warning
+	// (accept-new's first connect, insecure's every connect) must not hide
+	// the version line.
+	got, ok = afVersionOutput("Warning: Permanently added '[127.0.0.1]:32965' (ED25519) to the list of known hosts.\r\n" +
+		"agent-factory version 1.0.328\nhttps://github.com/sachiniyer/agent-factory/releases/tag/v1.0.328\n")
+	require.True(t, ok)
+	assert.Equal(t, "1.0.328", got)
 }
 
 // ---------------------------------------------------------------------------
@@ -382,14 +390,15 @@ func TestStartAgentServerPrependsTheSessionDirToPATH(t *testing.T) {
 	require.NoError(t, w.startAgentServer(sshShortStepTimeout))
 	assert.Equal(t, "4242", w.RemotePID)
 
-	// VAR=val prefix on `nohup` puts the dir in the server env only — the
-	// `& echo $!` tail is undisturbed (that's the PID the reap tracks). The dir
-	// arrives single-quoted (literal text — it is already resolved) while $PATH
-	// stays double-quoted to expand. The same dir rides AF_SESSION_PATH_DIR so
-	// the agent-server re-pins THIS entry on the pane's adopted login PATH
-	// (#7770) — and both assignments sit left of nohup.
+	// VAR=val prefixes on each detach arm put the dir in the server env only —
+	// the pid-reporting tail is undisturbed (that's the PID the reap tracks).
+	// The dir arrives single-quoted (literal text — it is already resolved)
+	// while $PATH stays double-quoted to expand. The same dir rides
+	// AF_SESSION_PATH_DIR so the agent-server re-pins THIS entry on the pane's
+	// adopted login PATH (#7770).
 	assert.Contains(t, launch, `PATH='/home/u/.af-sessions/sess':"$PATH" AF_SESSION_PATH_DIR='/home/u/.af-sessions/sess' nohup `)
-	assert.Contains(t, launch, `& echo $!`)
+	assert.Contains(t, launch, `PATH='/home/u/.af-sessions/sess':"$PATH" AF_SESSION_PATH_DIR='/home/u/.af-sessions/sess' systemd-run `)
+	assert.True(t, strings.HasSuffix(launch, `echo "$af_pid"`))
 	assert.True(t, strings.Index(launch, "PATH=") < strings.Index(launch, "nohup"),
 		"the prefix must sit left of nohup so it lands in the server's environment")
 }

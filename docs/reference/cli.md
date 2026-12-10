@@ -47,9 +47,12 @@ Run `af <command> --help` for the same information at the terminal. For a narrat
 - [`af hosts reset-trust`](#af-hosts-reset-trust) — Clear a host's push-credential taint after recreating or wiping its users
 - [`af keys`](#af-keys) — Show the effective TUI key bindings (defaults plus [keys] rebinds)
 - [`af mail`](#af-mail) — Send and read durable per-project mail between agents
+- [`af mail blocked`](#af-mail-blocked) — Report this session as blocked to its dispatcher
 - [`af mail check`](#af-mail-check) — Read this address's unhandled mail and mark it handled
+- [`af mail done`](#af-mail-done) — Report this session as done to its dispatcher
+- [`af mail failed`](#af-mail-failed) — Report this session as failed to its dispatcher
 - [`af mail list`](#af-mail-list) — List this address's mail without marking it handled
-- [`af mail send`](#af-mail-send) — Store a mail message to a session, root, human or a group
+- [`af mail send`](#af-mail-send) — Store a mail message to a session, human or a group
 - [`af mail show`](#af-mail-show) — Print one mail message by id
 - [`af projects`](#af-projects) — Manage projects and durable registrations
 - [`af projects add`](#af-projects-add) — Add a project: register a repo by path with a stable local identity
@@ -1511,6 +1514,13 @@ accumulate silently on a machine running agent-factory:
     daemon runs the probe, doctor does not dial the host. The probe is the
     one thing a default run can write: under accept-new host-key
     verification its ssh can pin a newly learned key
+  - disk free space on the filesystems backing the AF home and the session
+    worktree parent (one row per filesystem — a home and a worktree parent on
+    the same mount fold into one row naming both). The row warns when free
+    drops below 15% or 20 GiB and fails when it drops below 5% or 5 GiB; the
+    fail contributes to the exit code. A missing directory or a mount that
+    does not answer the bounded probe surfaces as an advisory warn rather
+    than a false clean bill
 
 The version-skew check exists because a skewed daemon fails quietly: it keeps
 answering while rejecting fields a newer client sends, which surfaces as
@@ -1813,9 +1823,12 @@ af mail
 
 **Subcommands**
 
+- [`af mail blocked`](#af-mail-blocked) — Report this session as blocked to its dispatcher
 - [`af mail check`](#af-mail-check) — Read this address's unhandled mail and mark it handled
+- [`af mail done`](#af-mail-done) — Report this session as done to its dispatcher
+- [`af mail failed`](#af-mail-failed) — Report this session as failed to its dispatcher
 - [`af mail list`](#af-mail-list) — List this address's mail without marking it handled
-- [`af mail send`](#af-mail-send) — Store a mail message to a session, root, human or a group
+- [`af mail send`](#af-mail-send) — Store a mail message to a session, human or a group
 - [`af mail show`](#af-mail-show) — Print one mail message by id
 
 **Flags**
@@ -1830,6 +1843,37 @@ af mail
 | Flag | Type | Description |
 |------|------|-------------|
 | `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af mail blocked
+
+Report this session as blocked to its dispatcher
+
+Close this session's current dispatch and send "blocked" to its report_to — the address its dispatcher's notices and your report both reach.
+
+--summary (or --summary-file <path>; - reads stdin) is the report text. --payload carries a machine-readable JSON object (max 8 KiB). For a code lane's `done` the payload convention is {"pr": <n>, "head": "<sha>", "report": "<path>"} — documented, not enforced.
+
+Run inside an af session; outside one there is no report_to and the verb is refused (use `af mail send --to <addr>` to mail an address directly).
+
+```
+af mail blocked [--summary <text> | --summary-file <path>] [--payload <json>] [flags]
+```
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--payload` | `string` | Machine-readable `json` object (max 8 KiB); the done convention for code lanes is {"pr":<n>,"head":"<sha>","report":"<path>"} |
+| `--summary` | `string` | Report text sent with the finish |
+| `--summary-file` | `string` | Read the report text from a file; - reads stdin |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af mail check
@@ -1851,6 +1895,68 @@ af mail check [flags]
 | `--peek` |  | Read without marking the messages handled |
 | `--type` | `stringSlice` | Only these message types, comma-separated |
 | `--wait` | `duration` | Hold the request until mail arrives or this duration ends (returns [] on timeout) (default `0s`) |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af mail done
+
+Report this session as done to its dispatcher
+
+Close this session's current dispatch and send "done" to its report_to — the address its dispatcher's notices and your report both reach.
+
+--summary (or --summary-file <path>; - reads stdin) is the report text. --payload carries a machine-readable JSON object (max 8 KiB). For a code lane's `done` the payload convention is {"pr": <n>, "head": "<sha>", "report": "<path>"} — documented, not enforced.
+
+Run inside an af session; outside one there is no report_to and the verb is refused (use `af mail send --to <addr>` to mail an address directly).
+
+```
+af mail done [--summary <text> | --summary-file <path>] [--payload <json>] [flags]
+```
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--payload` | `string` | Machine-readable `json` object (max 8 KiB); the done convention for code lanes is {"pr":<n>,"head":"<sha>","report":"<path>"} |
+| `--summary` | `string` | Report text sent with the finish |
+| `--summary-file` | `string` | Read the report text from a file; - reads stdin |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af mail failed
+
+Report this session as failed to its dispatcher
+
+Close this session's current dispatch and send "failed" to its report_to — the address its dispatcher's notices and your report both reach.
+
+--summary (or --summary-file <path>; - reads stdin) is the report text. --payload carries a machine-readable JSON object (max 8 KiB). For a code lane's `done` the payload convention is {"pr": <n>, "head": "<sha>", "report": "<path>"} — documented, not enforced.
+
+Run inside an af session; outside one there is no report_to and the verb is refused (use `af mail send --to <addr>` to mail an address directly).
+
+```
+af mail failed [--summary <text> | --summary-file <path>] [--payload <json>] [flags]
+```
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--payload` | `string` | Machine-readable `json` object (max 8 KiB); the done convention for code lanes is {"pr":<n>,"head":"<sha>","report":"<path>"} |
+| `--summary` | `string` | Report text sent with the finish |
+| `--summary-file` | `string` | Read the report text from a file; - reads stdin |
 
 **Global flags**
 
@@ -1892,11 +1998,11 @@ af mail list [flags]
 
 ## af mail send
 
-Store a mail message to a session, root, human or a group
+Store a mail message to a session, human or a group
 
 Store a mail message into the project's mailbox; "stored" is the whole delivery receipt — there is no delivered or read state to wait on.
 
---to is a session title, root, human, or a group: @idle, @program:<name>. A message body comes from --body or --body-file <path>; --body-file - reads stdin. The daemon stamps the sender from the caller's identity; there is no --from.
+--to is a session title, human, or a group: @idle, @program:<name>. A message body comes from --body or --body-file <path>; --body-file - reads stdin. The daemon stamps the sender from the caller's identity; there is no --from.
 
 ```
 af mail send --to <addr> [--body <text> | --body-file <path>] [flags]
@@ -1908,10 +2014,10 @@ af mail send --to <addr> [--body <text> | --body-file <path>] [flags]
 |------|------|-------------|
 | `--body` | `string` | Message body text |
 | `--body-file` | `string` | Read the message body from a file; - reads stdin |
-| `--payload` | `string` | Machine-readable JSON object (max 8 KiB) |
+| `--payload` | `string` | Machine-readable `json` object (max 8 KiB) |
 | `--reply-to` | `string` | Message id this answers |
 | `--subject` | `string` | Subject line (single line) |
-| `--to` | `string` | Recipient: a session title, root, human, or a group (@idle, @program:<name>) (required) |
+| `--to` | `string` | Recipient: a session title, human, or a group (@idle, @program:<name>) (required) |
 | `--type` | `string` | Message type: "message" (default) or "status" |
 
 **Global flags**
@@ -2586,7 +2692,11 @@ re-hooked. A session run under a synced account starts a fresh conversation
 on that restore instead, since that account directory is removed on archive.
 If the host proves the workspace gone, restore re-provisions onto the
 recorded branch or fails. In-place (--here) sessions cannot be archived because af does not own
-their worktree. Local archives print the relocated worktree path on success.
+their worktree.
+
+On success the output is the archived session's record — the same JSON
+'af sessions get <title>' prints (status_name/liveness_name read "archived") —
+plus archived_path, the relocated worktree's location for a local archive.
 
 ```
 af sessions archive [title] [flags]

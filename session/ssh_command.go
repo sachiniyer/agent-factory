@@ -603,6 +603,31 @@ func remoteRecordedPIDKillScript(pidFile, recordedPID, afPath, tokenRef string) 
 	return read + remotePIDIdentityFuncsExpr(`"$hp"`, afPath, tokenRef) + remotePIDIdentityKillBody
 }
 
+// remotePIDIdentityForceKillScript is the SIGKILL-only identity kill the
+// in-place agent-server upgrade uses (#5571 W1.4). The server it stops HAS
+// adopted its workspace, so the SIGTERM half of remotePIDIdentityKillBody —
+// which an agent-server answers by destroying that workspace — must never run:
+// the kill must be exactly what a crash is. Same prelude, same identity gates,
+// same refusal exits (75 unknown, 77/78 kill failures); only the grace period
+// and the post-SIGTERM re-probe are absent.
+func remotePIDIdentityForceKillScript(remotePID, afPath, tokenRef string) string {
+	return remotePIDIdentityFuncs(remotePID, afPath, tokenRef) + remotePIDIdentityForceKillBody
+}
+
+// remotePIDIdentityForceKillBody is remotePIDIdentityKillBody minus the
+// SIGTERM grace: identity proof, then straight to SIGKILL, then the same
+// bounded wait for the pid to vanish or be reused.
+const remotePIDIdentityForceKillBody = `if ! kill -0 "$pid" 2>/dev/null; then exit 0; fi; matches_session; matched=$?; if [ "$matched" -eq 1 ]; then exit 0; elif [ "$matched" -ne 0 ]; then kill -0 "$pid" 2>/dev/null || exit 0; exit 75; fi; kill -9 "$pid" 2>/dev/null || exit 77; i=0; while [ "$i" -lt 30 ]; do sleep 0.1; if gone; then exit 0; fi; i=$((i+1)); done; exit 78`
+
+// remoteRecordedPIDForceKillScript pairs remoteRecordedPIDKillScript's pidfile
+// read with the SIGKILL-only body, for the host-side launch record the upgrade
+// must also stop.
+func remoteRecordedPIDForceKillScript(pidFile, recordedPID, afPath, tokenRef string) string {
+	read := `hp=$(cat ` + shellQuote(pidFile) + ` 2>/dev/null); if [ -z "$hp" ] || [ "$hp" = ` + shellQuote(recordedPID) + ` ]; then exit 0; fi; ` +
+		`case "$hp" in *[!0-9]*|0*) exit 75 ;; esac; `
+	return read + remotePIDIdentityFuncsExpr(`"$hp"`, afPath, tokenRef) + remotePIDIdentityForceKillBody
+}
+
 // remotePIDIdentityFuncs is the shell prelude the identity kill and the identity
 // probe share: it defines matches_session, which answers whether the pid is still
 // the agent-server this row launched (argv[0] is the session's af and, when a ref

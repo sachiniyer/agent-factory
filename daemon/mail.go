@@ -51,6 +51,7 @@ const (
 	MailDispatchedLead       = "@dispatched is not wired yet"
 	MailReservedTitleLead    = "session title collides with a reserved mail address"
 	MailUnknownProjectLead   = "unknown mail project"
+	MailNoReportToLead       = "no report_to on a sessionless caller"
 )
 
 // mailError is a refusal that carries its own HTTP status: rpcHandlerCtx
@@ -387,7 +388,7 @@ func mailUnknownRecipient(addr string, titles []string) error {
 // expandMailAddress resolves the `to` address to concrete recipients. Groups
 // expand over this project's live sessions at send time; a title must name an
 // actual session in the project (archived/lost counts — mail waits for a
-// restore); root and human are always deliverable.
+// restore); human is always deliverable.
 func (s *controlServer) expandMailAddress(addr, repoID string) ([]string, error) {
 	if err := mail.ValidateAddress(addr); err != nil {
 		return nil, &mailError{http.StatusBadRequest, fmt.Sprintf("to: %v", err)}
@@ -533,7 +534,7 @@ func (s *controlServer) sendMail(req SendMailRequest, resp *SendMailResponse) er
 		return err
 	}
 	if req.To == "" {
-		return &mailError{http.StatusBadRequest, fmt.Sprintf("%s: to is required (a session title, root, human, or a group like @idle)", MailBadRequestLead)}
+		return &mailError{http.StatusBadRequest, fmt.Sprintf("%s: to is required (a session title, human, or a group like @idle)", MailBadRequestLead)}
 	}
 	msgType := mail.TypeMessage
 	if req.Type != "" {
@@ -553,7 +554,18 @@ func (s *controlServer) sendMail(req SendMailRequest, resp *SendMailResponse) er
 	if err != nil {
 		return err
 	}
-	stored, err := box.store.Append(mail.Message{
+	// The re-dispatch edge (#8235 PR 4): a type=message a recipient's own
+	// report_to sent is a new brief — it opens a fresh dispatch on that
+	// session, superseding any open one, so a lane can be reused. `human` is
+	// no exception: a session reporting to the operator is dispatched the
+	// same way. The dispatch records ride the SAME store call as the
+	// message: a worker waiting on CheckMail (or polling) must never see a
+	// brief whose dispatch is not yet written (Codex on #8254).
+	var redisps []mail.Dispatch
+	if msgType == mail.TypeMessage {
+		redisps = s.manager.briefRedisps(caller.repoID, caller.addr, recipients)
+	}
+	stored, err := box.store.AppendWithDispatches(mail.Message{
 		From:       caller.addr, // stamped, never req.From
 		To:         req.To,
 		Type:       msgType,
@@ -562,7 +574,7 @@ func (s *controlServer) sendMail(req SendMailRequest, resp *SendMailResponse) er
 		Body:       req.Body,
 		ReplyTo:    req.ReplyTo,
 		Payload:    req.Payload,
-	})
+	}, redisps)
 	if err != nil {
 		return mailStoreError(err)
 	}

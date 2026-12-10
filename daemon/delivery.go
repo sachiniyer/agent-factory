@@ -365,7 +365,7 @@ func (m *Manager) deliverPromptWithOutcome(req DeliverPromptRequest) (string, se
 		}
 		send := SendPromptRequest{
 			Title: req.Title, RepoID: repo.ID, Prompt: req.Prompt, TaskOrigin: req.TaskOrigin,
-			TaskID: req.TaskID,
+			TaskID: req.TaskID, SessionID: req.SessionID,
 		}
 		var guard func(*session.Instance, string) error
 		if req.SandboxOwner != "" {
@@ -420,7 +420,7 @@ func (m *Manager) deliverPromptWithOutcome(req DeliverPromptRequest) (string, se
 			}
 			deliveryStatus, serr := m.SendPromptWithStatus(SendPromptRequest{
 				Title: req.Title, RepoID: repo.ID, Prompt: req.Prompt, TaskOrigin: req.TaskOrigin,
-				TaskID: req.TaskID,
+				TaskID: req.TaskID, SessionID: req.SessionID,
 			})
 			if serr != nil {
 				if errors.Is(serr, errTargetLimitReached) {
