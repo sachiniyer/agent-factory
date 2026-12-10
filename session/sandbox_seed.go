@@ -128,8 +128,11 @@ cd %s
 # The seed's origin names the same repository but may carry a different
 # transport than the session's configured URL (ssh where the session is
 # https, with no ssh key to fetch it). Point it at that URL — exactly what
-# a fresh clone's origin would hold — before fetching.
+# a fresh clone's origin would hold — before fetching, and drop any pushurl
+# the snapshot carried: set-url touches only the fetch URL, while pushes are
+# this session's business.
 git remote set-url origin %s
+git config --unset-all remote.origin.pushurl 2>/dev/null || true
 git fetch origin
 # A --single-branch seed's fetch config names only the snapshot branch, so
 # the archived one is fetched by explicit refspec — the same shape
@@ -168,8 +171,10 @@ if [ -f .gitmodules ]; then git submodule update --init --recursive; fi`,
 cd %s
 # The seed's origin names the same repository but may carry a different
 # transport than the session's configured URL — repoint it at that URL
-# before fetching, matching a fresh clone's origin.
+# before fetching, matching a fresh clone's origin — and drop any pushurl
+# the snapshot carried, which set-url leaves untouched.
 git remote set-url origin %s
+git config --unset-all remote.origin.pushurl 2>/dev/null || true
 git fetch origin
 # origin/HEAD answers for any default-branch name; when the seed's fetch
 # config never wrote it (a narrowed --single-branch refspec), ask origin
