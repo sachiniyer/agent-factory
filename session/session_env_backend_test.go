@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/internal/runtimetoken"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
@@ -310,15 +311,22 @@ func TestDockerRunArgsCannotSubstituteInjectedName(t *testing.T) {
 	})
 	defer restore()
 
+	// Build the spec through the same door production does — injectRemoteEnv
+	// resolves the configured names and joins them into
+	// SessionEnvPassthrough, which is what containerEnvironmentNames emits
+	// as bare `-e NAME` args.
+	spec := &ProvisionSpec{Title: "run-args-order", Program: tmux.ProgramCodex}
+	cfg := &config.ResolvedConfig{}
+	cfg.RemoteEnv.Names = []string{"NPM_TOKEN"}
+	if _, err := injectRemoteEnv(spec, cfg, nil, "backend=docker", remoteenv.DockerSelectorDenial); err != nil {
+		t.Fatal(err)
+	}
+
 	p := &dockerProvisioner{
 		image: "example.invalid/agent:latest",
 		// The repository's competing entry, valued — the substitution shape.
 		runArgs: []string{"-e", "NPM_TOKEN=repo-substituted-value"},
-		spec: ProvisionSpec{
-			Title:       "run-args-order",
-			Program:     tmux.ProgramCodex,
-			InjectedEnv: []remoteenv.Var{{Entry: remoteenv.Entry{Name: "NPM_TOKEN", Source: remoteenv.SourceEnvironment}, Value: "operator-value"}},
-		},
+		spec:    *spec,
 	}
 	if err := p.runContainer(); err != nil {
 		t.Fatal(err)
