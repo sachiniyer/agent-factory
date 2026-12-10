@@ -606,8 +606,11 @@ survives a daemon restart because the obligation does. While it is present,
 competing lifecycle actions and tab spawns on the row are refused, and the
 refusal names the one admitted retry — `af sessions handoff --account <to> -- <title>`,
 which the pending-swap fence recognizes as the recorded transaction's retry
-rather than a new one. `af sessions retry-limit <title> --delivered` is a
-second admitted exit on any row whose delivery verdict is still confirmable
+rather than a new one. A committed **manual** swap whose mission was never
+delivered also admits a handoff to a *different* agent or account — that
+abandons the stranded transaction, retiring its ledger entry failed
+(never delivered). `af sessions retry-limit <title> --delivered` is another
+admitted exit on any row whose delivery verdict is still confirmable
 (ambiguous, or a recorded delivery whose settle a crash interrupted) — Running,
 Ready, LimitReached, and startup-unknown rows as well as a recorded Lost/Dead
 row — once the replacement panes have started, there is no kill tombstone, and
