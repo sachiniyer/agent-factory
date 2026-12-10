@@ -20,6 +20,9 @@ package daemon
 
 import (
 	"encoding/json"
+	"net"
+	"net/rpc"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -313,6 +316,42 @@ func TestNoteSendPromptDispatch_PlainSendOpens(t *testing.T) {
 	// Unknown target ID: nothing opens.
 	f.mgr.noteSendPromptDispatch(f.repoA, SendPromptRequest{ID: "ghost-id", RepoID: f.repoA, SessionID: f.me.ID})
 	f.assertNoDispatch(t, f.repoA, "ghost-id")
+}
+
+// THE SOCKET HALF (Codex P1 on #8254): CallMail gates on mailMethods, but
+// net/rpc only serves EXPORTED methods — an admitted name with no exported
+// entrypoint dies at the socket with "can't find method", invisible to the
+// in-process tests that call the handler directly. Every name the gate
+// admits must be a net/rpc-shaped method on controlServer.
+func TestMailMethods_AreAllServedByTheControlSocket(t *testing.T) {
+	cs := reflect.TypeOf(&controlServer{})
+	for name := range mailMethods {
+		m, ok := cs.MethodByName(name)
+		require.True(t, ok, "mailMethods admits %q but controlServer exports no %s — CallMail would die at the socket", name, name)
+		assert.Equal(t, 3, m.Type.NumIn(), "%s must take (req, resp) over the receiver", name)
+		assert.Equal(t, 1, m.Type.NumOut(), "%s must return error", name)
+	}
+}
+
+// And the real registration: the service answers FinishDispatch over a pipe
+// — the refusal proves the handler ran, not that rpc reported a missing
+// method.
+func TestFinishDispatch_ServedOverTheControlSocket(t *testing.T) {
+	f := newMailFixture(t)
+	server := rpc.NewServer()
+	require.NoError(t, server.RegisterName(controlServiceName, f.cs),
+		"the control service must expose FinishDispatch — it is the CLI's only path for af mail done|failed|blocked")
+	srvConn, cliConn := net.Pipe()
+	go server.ServeConn(srvConn)
+	client := rpc.NewClient(cliConn)
+	t.Cleanup(func() { _ = client.Close() })
+
+	var resp FinishDispatchResponse
+	err := client.Call(controlServiceName+".FinishDispatch",
+		FinishDispatchRequest{RepoID: f.repoA, Type: "done", Summary: "from the desk"}, &resp)
+	require.Error(t, err, "a sessionless finish must refuse")
+	assert.NotContains(t, err.Error(), "can't find method", "the socket must SERVE the verb, not report it missing")
+	assert.Contains(t, err.Error(), MailNoReportToLead, "the handler's own refusal, carried over gob")
 }
 
 func (f *mailFixture) mustDispatch(t *testing.T, repoID, sessionID string) mail.Dispatch {

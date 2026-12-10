@@ -195,6 +195,15 @@ func (m *Manager) openDispatchFor(repoID string, d mail.Dispatch) {
 
 // --- FinishDispatch -----------------------------------------------------------
 
+// FinishDispatch is the net/rpc entrypoint; the HTTP route uses
+// finishDispatchScoped so the request context reaches the sandbox-owner
+// check. Without this export CallMail("FinishDispatch") — the CLI's path for
+// `af mail done|failed|blocked` — dies at the socket with "can't find
+// method" (Codex on #8254).
+func (s *controlServer) FinishDispatch(req FinishDispatchRequest, resp *FinishDispatchResponse) error {
+	return s.finishDispatchScoped(context.Background(), req, resp)
+}
+
 // finishDispatchScoped binds the sandbox credential's owner like the other
 // mail routes: the bound session is the caller, whatever the request says.
 func (s *controlServer) finishDispatchScoped(ctx context.Context, req FinishDispatchRequest, resp *FinishDispatchResponse) error {
