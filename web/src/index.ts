@@ -107,6 +107,7 @@ import {
 import { confirmDeleteTabModal } from "./delete_tab_modal.js";
 import { InstallAffordance } from "./install.js";
 import { decideKey, type KeyboardFocus, type View } from "./nav.js";
+import { keysOverlay } from "./keys_overlay.js";
 import { shortcutRepeatGuard, tabCreateKey } from "./tab_create.js";
 import { defaultFilter, filterSessions, loadFilter, persistFilter, withKind } from "./filter.js";
 import { deleteProjectStatement, loadProjectChoice, persistProjectChoice, pickerProjects, projectSummaries, reconcileProject, sameDeleteProjectStatement, scopeToProject } from "./project.js";
@@ -1112,6 +1113,15 @@ function openModal(m: ModalHandle, focusCard = false, explicitInvoker?: ModalInv
     m.reactivate?.();
     if (focusCard) m.el.querySelector<HTMLElement>(".af-modal-card")?.focus({ preventScroll: true });
   });
+}
+
+/** Opens the `?` keys overlay (#8270): the static legend of the keyboard model,
+ *  generated from the same KEY_BINDINGS table decideKey dispatches on. Both entry
+ *  points land here — the `?` key (a nav-mode binding) and the appbar's Keys
+ *  button. focusCard puts focus inside the dialog (there is no field to focus),
+ *  and closeModal restores it on Escape / `?` / Close. */
+function openKeysOverlay(): void {
+  openModal(keysOverlay(() => closeModal()), true);
 }
 
 /** Opens the conversational config assistant (#2467): spawn-or-reuse, stream into a
@@ -3724,6 +3734,7 @@ const actions = {
   setConfigValue: applyConfigValue,
   stepTerminalFontSize: (delta: number) => stepTerminalFontSize(delta),
   openConfigAssistant: doOpenConfigAssistant,
+  openKeys: openKeysOverlay,
   explainConfig: explainConfigValue,
   registerAccount: doRegisterAccount,
   openAccountLogin: doOpenAccountLogin,
@@ -4317,6 +4328,9 @@ function onKeydown(e: KeyboardEvent): void {
   switch (action.kind) {
     case "closeModal":
       closeModal();
+      break;
+    case "openKeys":
+      openKeysOverlay();
       break;
     case "select":
       moveSelection(action.id);

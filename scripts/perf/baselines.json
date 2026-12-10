@@ -10,14 +10,14 @@
         "margin": 68876.8
     },
     "gzip_bytes": {
-        "baseline": 275801,
+        "baseline": 292384,
         "samples": [
-            275801,
-            275801,
-            275801
+            292384,
+            292384,
+            292384
         ],
         "stddev": 0,
-        "margin": 15784.8
+        "margin": 14619.2
     },
     "first_terminal_ms": {
         "baseline": 2870.4166666666665,
