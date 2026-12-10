@@ -1,6 +1,7 @@
 package git
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -120,9 +121,17 @@ func (g *GitWorktree) SnapshotAndPushBranch() (string, error) {
 		// never published (#5571 W11 review). A missing baseline — a seed
 		// adopted before the marker existed — keeps everything staged, which
 		// is the old behavior rather than a new refusal.
+		//
+		// GIT_LITERAL_PATHSPECS=1 because baseline entries are FILENAMES, not
+		// pathspecs: a baked `deps[1].tgz` otherwise glob-matches `deps1.tgz`
+		// and unstage a session-created file that was never part of the
+		// image, silently dropping it from the snapshot commit.
 		if g.seededWorkspace {
 			if baseline := g.seedUntrackedBaselinePath(); baseline != "" {
-				if _, err := g.runGitCommand(g.worktreePath, "reset", "-q", "--pathspec-from-file="+baseline, "--pathspec-file-nul"); err != nil {
+				env := append(g.gitCommandEnvironment(), "GIT_LITERAL_PATHSPECS=1")
+				if _, err := g.runGitCommandContextWithEnvironment(
+					context.Background(), g.worktreePath, env,
+					"reset", "-q", "--pathspec-from-file="+baseline, "--pathspec-file-nul"); err != nil {
 					return "", g.annotateGitWriteError(fmt.Errorf("failed to exclude the seed's pre-existing untracked files from the archive snapshot: %w", err), probeDir)
 				}
 			}

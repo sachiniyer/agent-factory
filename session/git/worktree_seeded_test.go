@@ -154,6 +154,35 @@ func TestSnapshotAndPushBranchSeededEmptyBaseline(t *testing.T) {
 		"an empty baseline must NOT unstage the session's work — the snapshot commit carries it")
 }
 
+// Baseline entries are FILENAMES, not pathspecs: `baked[1].txt` recorded at
+// adoption must not glob-match a session-created `baked1.txt` — otherwise the
+// reset unstages work that was never the image's and the snapshot commit
+// silently drops it. The exclusion runs under GIT_LITERAL_PATHSPECS.
+func TestSnapshotAndPushBranchSeededBaselineIsLiteralNotGlob(t *testing.T) {
+	repo, gw := seededCheckoutForTest(t, "sess/literal")
+	gd := seedGitDir(t, repo)
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "baked[1].txt"), []byte("// image\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(gd, SeedUntrackedBaselineName),
+		[]byte("baked[1].txt\x00"), 0o600))
+	// The session's own file — a glob reading of the baseline entry would
+	// match it too.
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "baked1.txt"), []byte("session work\n"), 0o644))
+
+	bare := filepath.Join(t.TempDir(), "origin.git")
+	runGit(t, repo, "clone", "--bare", "--quiet", repo, bare)
+	runGit(t, repo, "remote", "add", "origin", bare)
+
+	got, err := gw.SnapshotAndPushBranch()
+	require.NoError(t, err)
+	pushed := strings.TrimSpace(runGitOut(t, bare, "rev-parse", "refs/heads/"+got))
+	tree := runGitOut(t, bare, "ls-tree", "-r", "--name-only", pushed)
+	assert.Contains(t, tree, "baked1.txt",
+		"a session file whose name the baseline entry merely glob-matches must be snapshotted")
+	assert.NotContains(t, tree, "baked[1].txt", "the baked file itself is still excluded")
+	assert.Equal(t, archiveSnapshotMessage,
+		strings.TrimSpace(runGitOut(t, repo, "log", "-1", "--format=%s")))
+}
+
 // When every dirty path was already untracked at adoption, nothing remains
 // staged after the baseline exclusion — the push must still carry the
 // committed HEAD rather than fail on a nothing-to-commit snapshot.
