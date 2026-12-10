@@ -51,7 +51,12 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 	seen := map[int]bool{}
 	var tree []Process
 	for _, p := range TreeOf(snap, serverPID) {
-		if instrument[p.PID] || (p.PID != serverPID && p.SID == server.SID) {
+		// A job keeps the server's session; a pane leads its own. Only a
+		// POSITIVE session match excludes — where the server or the member's
+		// SID could not be read (sidUnknown, or a backend that does not fill
+		// it), nothing is provably a job and the member stays: undercounting
+		// a busy tree is the failure direction this probe must not take.
+		if instrument[p.PID] || (server.SID > 0 && p.PID != serverPID && p.SID == server.SID) {
 			continue
 		}
 		seen[p.PID] = true
