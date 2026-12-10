@@ -392,8 +392,9 @@ func (m *Manager) pushCredentialForProvision(ctx context.Context, owner, cloneUR
 		return "", err
 	}
 	// The token read can take seconds; the answer is authorized only if the
-	// gates still stand after it — row live, grant minted, licence on — the
-	// same recheck the route applies after its read.
+	// gates still stand after it — row live, grant minted, licence on, and no
+	// unconfirmed ledger entry recorded during the read — the same recheck the
+	// route applies through pushStillLive after its read.
 	if _, _, err := m.provisionPushRow(owner); err != nil {
 		return "", err
 	}
@@ -402,6 +403,9 @@ func (m *Manager) pushCredentialForProvision(ctx context.Context, owner, cloneUR
 	}
 	if !hookPushLicenceForRoot(licenceRoot) {
 		return "", sandboxRefusal(refusePushNotLicensed)
+	}
+	if err := m.grantRefusal(owner, session.MachineIdentity{}, " during its provision"); err != nil {
+		return "", err
 	}
 	m.info().Printf("push credential: answered session %s's provision-time clone for https://%s/%s", owner, origin.Host, origin.Path)
 	return token, nil
