@@ -694,6 +694,15 @@ func (r *redactor) redactInstanceData(d *session.InstanceData) {
 		d.Worktree.RelocationRecovery.AlternatePath =
 			r.collapsePathField(d.Worktree.RelocationRecovery.AlternatePath)
 	}
+	// The needs-operator mark (#8265): Path is the recorded worktree path —
+	// collapsePathField like every other. Refusal is af-authored refusal text
+	// quoting the path and the observed occupant — the same class as
+	// LostRestoreFailure.Error, so scrubDiagnostic. Kind is a bounded enum and
+	// Occupant a branch ref or af-minted occupant kind — classified verbatim.
+	if d.KillNeedsOperator != nil {
+		d.KillNeedsOperator.Path = r.collapsePathField(d.KillNeedsOperator.Path)
+		d.KillNeedsOperator.Refusal = r.scrubDiagnostic(d.KillNeedsOperator.Refusal)
+	}
 	// LostRestoreFailure.Error is af-authored — daemon/lostrestore.go stores the
 	// terminal error of the automatic restore loop — but every constructor that
 	// reaches it QUOTES an error from tmux or git, and those name the session's

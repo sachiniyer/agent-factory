@@ -181,3 +181,21 @@ func TestCleanupRegisteredOnly_CopiedPointerDoesNotBindToNonce(t *testing.T) {
 		"a nonce that verifies without binding the path is not proof of this occupant")
 	assert.DirExists(t, wt)
 }
+
+// A directory provably AT the path that carries no .git pointer is a
+// conclusive "not a linked worktree" — an identity refusal that retires the
+// kill as needs-operator, not a retryable unknown (#8265).
+func TestVerifyRegisteredWorktreeOccupant_MissingPointerIsIdentity(t *testing.T) {
+	sandboxHome(t)
+	repoRoot := createGitRepo(t)
+	runGit(t, repoRoot, "commit", "--allow-empty", "-m", "initial")
+
+	base := testguard.CanonicalTempDir(t)
+	dir := filepath.Join(base, "plain-dir")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+
+	err := VerifyRegisteredWorktreeOccupant(dir, repoRoot)
+	require.Error(t, err)
+	assert.True(t, IsWorktreeIdentityMismatch(err),
+		"a provably-present occupant with no .git pointer is conclusively not a worktree")
+}

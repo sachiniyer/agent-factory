@@ -617,6 +617,18 @@ func VerifyArchivedWorktreePointer(worktreePath string) error {
 func VerifyRegisteredWorktreeOccupant(worktreePath, repoPath string) error {
 	return boundedPointerCheck("occupant\x00"+repoPath, worktreePath, func(path string) error {
 		target, err := verifyWorktreePointerShape(path)
+		if errors.Is(err, os.ErrNotExist) {
+			// A missing .git pointer is a conclusive "not a linked worktree"
+			// only when the occupant directory itself resolved — the same
+			// ENOENT reports a dangling ancestor while it is dead, which is a
+			// failed observation, not absence (#8003 F2, #8265).
+			if _, serr := os.Stat(path); serr == nil {
+				return worktreeIdentityMismatchf(
+					"the occupant at %s carries no .git worktree pointer — it is not a linked worktree: %v",
+					path, err,
+				)
+			}
+		}
 		if err != nil {
 			return err
 		}
@@ -642,6 +654,17 @@ func VerifyRegisteredWorktreeOccupant(worktreePath, repoPath string) error {
 		// here — the occupant must be THE worktree its registration describes,
 		// not merely one under the right metadata root.
 		backpointer, err := readWorktreeBackpointer(target)
+		if errors.Is(err, os.ErrNotExist) {
+			// A leaf that exists but carries no gitdir backpointer is not a
+			// live registration, so the occupant's pointer binds nothing —
+			// conclusive, provided the leaf itself resolved (#8265).
+			if _, serr := os.Stat(target); serr == nil {
+				return worktreeIdentityMismatchf(
+					"worktree registration %s carries no gitdir backpointer — it is not a live registration: %v",
+					target, err,
+				)
+			}
+		}
 		if err != nil {
 			return err
 		}

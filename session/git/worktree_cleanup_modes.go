@@ -149,17 +149,18 @@ func (r *cleanupRun) registered() (yes bool, ok bool) {
 // different worktree of the same still-present origin parked at the archived
 // path would be accepted and deleted, dirty changes included.
 //
-// Two proofs are accepted, the stronger first: the af-owned archive nonce in
-// the registration leaf (#5189), which a `git worktree add` at the path cannot
-// reproduce and which survives the agent switching branches inside its own
-// worktree (#8265) — and, for rows archived before the nonce existed, the
-// registration's branch, the session-identifying fact git itself maintains.
-// The nonce replaces only the branch comparison; the occupant binding below
-// still runs either way, because the nonce proves the LEAF is the stamped
-// original's while only the leaf's backpointer proves the DIRECTORY at this
-// path is the worktree that leaf belongs to — a replacement directory that
-// copied the original's .git pointer verifies the nonce without binding the
-// path (#8265 review).
+// Three gates run in order: the occupant binding (the occupant's .git pointer
+// must resolve into THIS origin's metadata and its leaf's backpointer must
+// name it back — the listing alone is stale evidence about a replaced
+// directory), then the identity proofs. The af-owned archive nonce in the
+// registration leaf (#5189) is the stronger one — a `git worktree add` at the
+// path cannot reproduce it, and it survives the agent switching branches
+// inside its own worktree (#8265); for rows archived before the nonce existed
+// the registration's branch is the session-identifying fact git itself
+// maintains. A recorded nonce that fails to verify refuses regardless of the
+// branch: a re-created worktree CAN carry the same branch spelling, which is
+// what the nonce exists to distinguish.
+//
 // A different branch, a detached checkout, an UNLISTED occupant, or a probe
 // that could not answer all refuse and retain — an unlisted directory is not
 // provably the archive either, this mode may never RemoveAll it, and its only
@@ -211,61 +212,14 @@ func (r *cleanupRun) requireRegisteredBranchMatch() error {
 		r.errs = append(r.errs, refusal)
 		return refusal
 	}
-	nonceVerified := false
-	if r.g.archiveNonce != "" {
-		// For an archived row the af-owned nonce stamped into the registration
-		// leaf is the identity a `git worktree add` at this path cannot
-		// reproduce (#5189) — strictly stronger than the branch spelling below,
-		// which a re-created worktree CAN carry. It also admits the genuine
-		// archive whose agent switched branches inside its own worktree before
-		// the archive: the listing reports the moved branch while the leaf's
-		// nonce still proves the occupant (#8265). The zero archivedAt is fine —
-		// a recorded nonce never consults it.
-		if err := VerifyArchiveOccupant(r.g.worktreePath, r.g.archiveNonce, time.Time{}); err != nil {
-			r.unknown = true
-			var refusal error
-			if errors.Is(err, errWorktreeIdentityMismatch) {
-				refusal = worktreeIdentityMismatchOccupantf(branch,
-					"refusing to remove %s: %v; leaving it and the record in place",
-					r.g.worktreePath, err,
-				)
-			} else {
-				refusal = fmt.Errorf(
-					"cannot verify the archived worktree at %s: %w; leaving it and the record in place",
-					r.g.worktreePath, err,
-				)
-			}
-			r.errs = append(r.errs, refusal)
-			return refusal
-		}
-		nonceVerified = true
-	}
-	// A legacy archive persisted before branches were recorded has no branch
-	// to compare (#3278 review); ownership for those rests on the exact
-	// occupant/backpointer binding below, which needs no branch — refusing on
-	// an impossible "refs/heads/" match would make such rows undeletable. A
-	// nonce-verified occupant skips the comparison instead: the listing's
-	// branch may legitimately differ when the agent switched inside its own
-	// worktree before archiving (#8265).
-	if !nonceVerified && r.g.branchName != "" {
-		expected := "refs/heads/" + r.g.branchName
-		if branch != expected {
-			r.unknown = true
-			refusal := worktreeIdentityMismatchOccupantf(branch,
-				"refusing to remove %s: git registers it with branch %q, not this session's %q — it is not provably this session's worktree; leaving it and the record in place",
-				r.g.worktreePath, branch, expected,
-			)
-			r.errs = append(r.errs, refusal)
-			return refusal
-		}
-	}
-	// The listing is repo-side metadata and keeps reporting the recorded path
-	// and branch after the worktree was moved aside (git merely marks the
-	// entry prunable), so it is stale evidence about the OCCUPANT (#3278
-	// review). Require the occupant itself to carry a linked-worktree pointer
-	// INTO THIS origin's metadata — a genuine foreign repository's worktree
-	// parked at the path satisfies the generic shape — before anything
-	// destructive, the writer reap included, touches it.
+	// The occupant binding comes first: the listing is repo-side metadata and
+	// keeps reporting the recorded path and branch after the worktree was
+	// moved aside (git merely marks the entry prunable), so it is stale
+	// evidence about the OCCUPANT (#3278 review). Require the occupant itself
+	// to carry a linked-worktree pointer INTO THIS origin's metadata — a
+	// genuine foreign repository's worktree parked at the path satisfies the
+	// generic shape — and the leaf's backpointer to name it back, before
+	// anything destructive, the writer reap included, touches it.
 	if err := VerifyRegisteredWorktreeOccupant(r.g.worktreePath, r.g.repoPath); err != nil {
 		r.unknown = true
 		var refusal error
@@ -280,6 +234,63 @@ func (r *cleanupRun) requireRegisteredBranchMatch() error {
 				r.g.worktreePath, err,
 			)
 		}
+		r.errs = append(r.errs, refusal)
+		return refusal
+	}
+	// With the occupant bound, the identity proofs: a recorded nonce is the
+	// proof a `git worktree add` at this path cannot reproduce (#5189). It also
+	// admits the genuine archive whose agent switched branches inside its own
+	// worktree before the archive: the listing reports the moved branch while
+	// the leaf's nonce still proves the occupant (#8265). The zero archivedAt
+	// is fine — a recorded nonce never consults it.
+	var nonceIdentityErr error
+	if r.g.archiveNonce != "" {
+		switch err := VerifyArchiveOccupant(r.g.worktreePath, r.g.archiveNonce, time.Time{}); {
+		case err == nil:
+			// The nonce is the stronger proof — admit regardless of the
+			// registration's branch spelling.
+			return nil
+		case errors.Is(err, errWorktreeIdentityMismatch):
+			// Keep the verdict: if the branch also mismatches, the branch
+			// refusal names the concrete disagreement the operator sees; if
+			// the branch matches, the failed nonce is the ONLY thing standing
+			// between a re-created worktree and deletion, so it is the refusal.
+			nonceIdentityErr = err
+		default:
+			r.unknown = true
+			refusal := fmt.Errorf(
+				"cannot verify the archived worktree at %s: %w; leaving it and the record in place",
+				r.g.worktreePath, err,
+			)
+			r.errs = append(r.errs, refusal)
+			return refusal
+		}
+	}
+	// A legacy archive persisted before branches were recorded has no branch
+	// to compare (#3278 review); ownership for those rests on the exact
+	// occupant/backpointer binding above, which needs no branch — refusing on
+	// an impossible "refs/heads/" match would make such rows undeletable.
+	if r.g.branchName != "" {
+		expected := "refs/heads/" + r.g.branchName
+		if branch != expected {
+			r.unknown = true
+			refusal := worktreeIdentityMismatchOccupantf(branch,
+				"refusing to remove %s: git registers it with branch %q, not this session's %q — it is not provably this session's worktree; leaving it and the record in place",
+				r.g.worktreePath, branch, expected,
+			)
+			r.errs = append(r.errs, refusal)
+			return refusal
+		}
+	}
+	if nonceIdentityErr != nil {
+		// The branch comparison cannot save this occupant: a re-created
+		// worktree CAN carry the same branch spelling, and the recorded nonce
+		// is the evidence that distinguishes the genuine archive (#5189).
+		r.unknown = true
+		refusal := worktreeIdentityMismatchOccupantf(branch,
+			"refusing to remove %s: %v; leaving it and the record in place",
+			r.g.worktreePath, nonceIdentityErr,
+		)
 		r.errs = append(r.errs, refusal)
 		return refusal
 	}
