@@ -242,15 +242,13 @@ func accountReadBackStderr(err error) string {
 	return strings.Join(strings.Fields(string(captured)), " ")
 }
 
-// writeBackAccountFrom is writeBackAccount for a scope directory other than the
-// live one: the account handoff reads the OUTGOING account from the directory it
-// was rotated to, with the same allowlist, bound, validation and CAS.
-func (w *sandboxWorkspace) writeBackAccountFrom(dir string, timeout time.Duration) (accountWriteBack, error) {
-	var res accountWriteBack
-	apply, err := w.accountSyncApplies()
-	if err != nil || !apply {
-		return res, err
-	}
+// readBackAccountFiles is the streaming read-back half of writeBackAccountFrom:
+// it tars this agent's credential files that exist under dir on the host and
+// returns the parsed, allowlist-validated map. A scope that is already gone (a
+// repeated teardown) reads back as an empty map rather than an error. The bound
+// and the refusals are the write-back's own — the reconcile pass reads through
+// the same funnel.
+func (w *sandboxWorkspace) readBackAccountFiles(dir string, timeout time.Duration) (map[string][]byte, error) {
 	rels := accountCredentialRel[w.spec.Account.Agent]
 	limit := accountArchiveLimit(w.spec.Account.Agent)
 	quoted := make([]string, 0, len(rels))
@@ -267,6 +265,7 @@ func (w *sandboxWorkspace) writeBackAccountFrom(dir string, timeout time.Duratio
 		"list=$(for f in " + strings.Join(quoted, " ") + "; do [ -f \"$f\" ] && printf '%s\\n' \"$f\"; done); " +
 		"[ -n \"$list\" ] || exit 0; printf '%s\\n' \"$list\" | tar -cf - -T -"
 	var out []byte
+	var err error
 	if ls, ok := w.shell.(limitedShell); ok {
 		out, err = ls.RunLimited(timeout, script, limit)
 	} else {
@@ -277,19 +276,35 @@ func (w *sandboxWorkspace) writeBackAccountFrom(dir string, timeout time.Duratio
 	}
 	if err != nil {
 		if errors.Is(err, ErrOutputOverLimit) {
-			return res, fmt.Errorf("account %q write-back refused: the host sent more than the %d-byte bound: %w", w.spec.Account.Name, limit, err)
+			return nil, fmt.Errorf("account %q write-back refused: the host sent more than the %d-byte bound: %w", w.spec.Account.Name, limit, err)
 		}
 		if detail := accountReadBackStderr(err); detail != "" {
-			return res, fmt.Errorf("reading account %q back from the host failed: %s: %w", w.spec.Account.Name, detail, err)
+			return nil, fmt.Errorf("reading account %q back from the host failed: %s: %w", w.spec.Account.Name, detail, err)
 		}
-		return res, fmt.Errorf("reading account %q back from the host failed: %w", w.spec.Account.Name, err)
+		return nil, fmt.Errorf("reading account %q back from the host failed: %w", w.spec.Account.Name, err)
 	}
 	if len(out) == 0 {
-		return res, nil
+		return nil, nil
 	}
 	files, err := readAccountArchive(out, rels)
 	if err != nil {
-		return res, fmt.Errorf("account %q write-back refused: %w", w.spec.Account.Name, err)
+		return nil, fmt.Errorf("account %q write-back refused: %w", w.spec.Account.Name, err)
+	}
+	return files, nil
+}
+
+// writeBackAccountFrom is writeBackAccount for a scope directory other than the
+// live one: the account handoff reads the OUTGOING account from the directory it
+// was rotated to, with the same allowlist, bound, validation and CAS.
+func (w *sandboxWorkspace) writeBackAccountFrom(dir string, timeout time.Duration) (accountWriteBack, error) {
+	var res accountWriteBack
+	apply, err := w.accountSyncApplies()
+	if err != nil || !apply {
+		return res, err
+	}
+	files, err := w.readBackAccountFiles(dir, timeout)
+	if err != nil {
+		return res, err
 	}
 	names := make([]string, 0, len(files))
 	for rel := range files {

@@ -1650,7 +1650,25 @@ config, so the host's own login is neither read nor replaced.
   credential at the size cap is accepted.
   Replacement is atomic, mode 0600, credential files only. Teardown writes back one
   last time, then removes the scope. A refresh that loses the race stays on the host
-  and is discarded with the session; fan-out to live sessions is not built yet.
+  and is discarded with the session.
+- **Refreshes reach every live session on the account.** On a ticker the daemon
+  reconciles each live session's scope: the same bounded pull commits a refresh
+  its agent wrote, and where the registry then holds something newer — another
+  session's committed refresh — it is pushed into this scope. The push is
+  conditional: the host re-proves each file's content digest against what the
+  pull just observed before overwriting, so a host-side write in the window
+  between pull and push is never clobbered — the stale-never-wins rule runs in
+  both directions. A credential the agent deleted from its scope is restored the
+  same way (absence needs no proof, since nothing is overwritten). Each session
+  converges independently under its own lock, the registry is the hub, and first
+  committer wins; propagation takes on the order of a reconcile tick rather than
+  a session lifetime. The push asks the send licence again, so a host the
+  operator removed from the list still reads back and removes but is sent
+  nothing new. A reconcile never runs during a teardown, a swap, or any moment
+  the account's identity is in doubt (an in-flight swap's durable record fences
+  it), and a workspace rebuilt after a daemon restart re-arms its baseline
+  wherever host and registry already agree — a divergence with no baseline is
+  still skipped rather than guessed.
 - **`handoff --account` and limit failover work on a listed host.** The new account is
   staged beside the live scope while the old agent still runs; the agent-server then
   stops the agent, moves the old scope aside, moves the new one into place and starts
@@ -1705,6 +1723,10 @@ config, so the host's own login is neither read nor replaced.
 - **Sessions on one host share its ssh user**, so they can read each other's
   workspaces and synced credentials, exactly as local worktrees share one user
   today. A Unix user per session is a later hardening, not part of this contract.
+- **The scope is the agent's config root on the host,** so its per-path state —
+  claude's `projects/`, codex's `sessions/` — lands inside the session dir with
+  it, never in the remote user's global agent config, and leaves the host with
+  the scope at teardown.
 
 **Operator-selected agent config.** The global-only `sandbox_agent_config` key
 (`agent:file` entries from a closed set: `claude:settings.json`, `claude:CLAUDE.md`,
@@ -1721,9 +1743,11 @@ skip is not silent: the session row carries one `agent:file: <reason>` entry per
 skipped file in `agent_config_skipped`, surfaced on `af sessions get`, the TUI row,
 and the web view until a later provision or account swap places every file.
 
-Not yet built: fanning a refresh out to every live session on the same account
-(providers that rotate refresh tokens log the others out), write-back on a timer or
-after a daemon restart.
+Not yet built: an opt-in for `provision_cmd` (remote-hook) hosts — they are not
+`[hosts.<name>]` entries, so an account is never synced to one. The decided
+shape is a `[hook_credentials]` table with a boolean per agent, settable only
+in the global config or a personal project config (a checked-in value is a load
+error); see the tracking comment on #5571.
 
 ## Push credentials (listed hosts)
 

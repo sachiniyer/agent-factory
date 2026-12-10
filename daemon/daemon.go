@@ -754,6 +754,10 @@ func runDaemon(cfg *config.Config, upgradeTransactionID string) (retErr error) {
 	// The shadow decision engine runs on its own ~45s ticker for the same
 	// reason; it only reads the status snapshot the poll already produced.
 	startAccountHandoffEngineLoop(manager, stopCh, wg)
+	// The synced-account reconcile is what makes a refresh reach every live
+	// session on the account between teardowns (#3103): one bounded remote
+	// fan-out per tick, off the poll goroutine like every other remote pass.
+	startAccountReconcileLoop(manager, stopCh, wg)
 	// The report_to worker owns prompt delivery so sends never block the
 	// decision ticker (R15).
 	startHandoffReportLoop(manager, stopCh, wg)

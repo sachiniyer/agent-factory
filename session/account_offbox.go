@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/sachiniyer/agent-factory/log"
 )
 
 // Off-box accounts on listed hosts (#5571 W7.4).
@@ -188,4 +190,53 @@ func recordedAccountHost(opts InstanceOptions, resolvedListedHost string) string
 		return opts.Host
 	}
 	return resolvedListedHost
+}
+
+// ReconcileSyncedAccount runs one write-back/fan-out pass on the session's
+// synced account scope — the periodic middle of W7.3's refresh loop, so a
+// refresh any session commits reaches every other live session on the account.
+// It is a no-op for a session without a synced account, and safe at any
+// cadence: the pass re-asks the send licence before it pushes, and reads and
+// removes stay licensed by the recorded host alone.
+//
+// The pass runs under the provisioner's reapMu, the same lock the teardown and
+// the off-box swap hold, so it can never interleave with either. It declines —
+// rather than queues for — the moments when the account's identity is not
+// settled: an in-flight operation, the liveness-unknown recovery window, and
+// the durable in-flight swap record (its indeterminate arm is when the host's
+// live scope can no longer be proven to belong to the recorded account).
+// A skipped tick loses nothing: the next one re-derives everything.
+func (i *Instance) ReconcileSyncedAccount() error {
+	p := i.sandboxProvisioner()
+	if p == nil {
+		return nil
+	}
+	if !i.Started() || i.UserKilled() || i.StartupStateUnknown() ||
+		i.GetInFlightOp() != OpNone || i.InFlightOffBoxSwap() != nil {
+		return nil
+	}
+	p.reapMu.Lock()
+	defer p.reapMu.Unlock()
+	// The fence is re-read under the lock: a swap that fenced between the first
+	// check and this hold may have left the host's live scope unproven — and a
+	// swap that COMMITTED before this hold made the new account's scope the live
+	// one, which the pass then reads off spec exactly like any other tick.
+	if p.reaped || i.InFlightOffBoxSwap() != nil {
+		return nil
+	}
+	w := p.account
+	if w == nil || w.spec.Account.Dir == "" {
+		return nil
+	}
+	res, err := w.reconcileAccount(sshShortStepTimeout)
+	if err != nil {
+		log.WarningLog.Printf("reconciling synced account %q on %q failed: %v", w.spec.Account.Name, i.Title, err)
+		return err
+	}
+	if res.Written > 0 || len(res.Adopted) > 0 || len(res.Pushed) > 0 ||
+		len(res.Skipped) > 0 || len(res.PushSkipped) > 0 || res.PushErr != nil {
+		log.InfoLog.Printf("reconciled synced account %q on %q: wrote back %d, adopted %v, pushed %v, skipped %v, push-skipped %v, push error %v",
+			w.spec.Account.Name, i.Title, res.Written, res.Adopted, res.Pushed, res.Skipped, res.PushSkipped, res.PushErr)
+	}
+	return nil
 }

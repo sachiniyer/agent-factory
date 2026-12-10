@@ -1,0 +1,240 @@
+package session
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/sachiniyer/agent-factory/log"
+)
+
+// The reconcile pass that makes a refresh reach every live session (W7.3).
+//
+// #5805's write-back only moves a refreshed credential when the session that
+// holds it tears down or swaps: every OTHER live session on the same account
+// keeps the copy it synced in until it relaunches — so a refresh-token
+// rotation still logs them out, which is the #3103 problem this slice exists
+// to solve. The reconcile is the periodic middle of the loop, run per session
+// under the provisioner's reapMu (the same lock the teardown and the swap
+// hold, so it never races either):
+//
+//   - PULL: the read-back half of writeBackAccountFrom, judged by the same
+//     versioned compare-and-swap. A refresh the agent wrote into this
+//     session's scope commits to the registry while the registry still holds
+//     this session's baseline; a stale copy can never overwrite a newer one.
+//   - PUSH: the missing direction. When the registry holds something newer
+//     than this scope — a refresh another session committed — the registry's
+//     copy is sent into the scope, CONDITIONALLY: the remote script re-proves
+//     each destination's content digest against what the pull just observed
+//     before overwriting, so a host-side write in the seconds between pull and
+//     push is never clobbered. The "stale never wins" rule runs in both
+//     directions. A credential the scope lost entirely is restored the same
+//     way — absence needs no digest proof.
+//   - ADOPT: a workspace rebuilt after a daemon restart holds no baseline
+//     (restoreAccountWorkspace leaves syncedVersion nil). Where the host's
+//     copy still equals the registry's, that equality is proof enough: the
+//     session re-arms its baseline to the shared version and participates in
+//     write-back again. Where the two diverge, nothing can say which side is
+//     newer — the file is skipped, as it always has been.
+//
+// Convergence, not broadcast: each session pulls and pushes independently
+// under its own lock, the registry is the hub, and first committer wins. A
+// send still asks accountSendApplies — the live licence check against the
+// host list as it is then (#7342); a host taken off the list keeps its
+// read-back licence (accountSyncApplies) so its copy stays reachable and
+// removable, and gets nothing new.
+
+// accountReconcile is what one reconcile did.
+type accountReconcile struct {
+	// Written is how many refreshed files the pull committed to the registry.
+	Written int
+	// Skipped names files the host changed that were NOT written back: the
+	// registry moved on, or this process holds no baseline for them.
+	Skipped []string
+	// Adopted names files whose baseline a restored workspace re-armed: host
+	// copy and registry copy were already equal.
+	Adopted []string
+	// Pushed names files the registry's newer copy replaced in the scope.
+	Pushed []string
+	// PushSkipped names files marked for push that the script refused: the
+	// destination's digest no longer matched the pull's observation (the agent
+	// wrote again), or it could not be verified.
+	PushSkipped []string
+	// PushErr reports a push that never ran — the licence refused, or the
+	// transport failed. The pull half's results stay valid either way.
+	PushErr error
+}
+
+// reconcileAccount runs one pull+push pass over this session's synced scope.
+// The caller holds the provisioner's reapMu (or is a test).
+func (w *sandboxWorkspace) reconcileAccount(timeout time.Duration) (accountReconcile, error) {
+	var res accountReconcile
+	apply, err := w.accountSyncApplies()
+	if err != nil || !apply {
+		return res, err
+	}
+	rels := accountCredentialRel[w.spec.Account.Agent]
+	files, err := w.readBackAccountFiles(w.AccountDir(), timeout)
+	if err != nil {
+		return res, err
+	}
+	if w.syncedVersion == nil {
+		w.syncedVersion = map[string]string{}
+	}
+	// push records, per file marked for it, the digest the pull observed: the
+	// proof the remote script re-checks before it overwrites. "" is the
+	// observed-absent marker — restoring a file the scope lost needs no proof
+	// because nothing is overwritten.
+	push := map[string]string{}
+	names := make([]string, 0, len(files))
+	for rel := range files {
+		names = append(names, rel)
+	}
+	sort.Strings(names)
+	for _, rel := range names {
+		data := files[rel]
+		synced, known := w.syncedVersion[rel]
+		now := accountVersion(data)
+		switch {
+		case known && now == synced:
+			// The host never changed it. If the registry moved on — another
+			// session's refresh — the scope converges to it.
+			cur, rerr := os.ReadFile(filepath.Join(w.spec.Account.Dir, filepath.FromSlash(rel)))
+			if rerr == nil && accountVersion(cur) != synced {
+				push[rel] = now
+			}
+		case known:
+			swapped, serr := swapAccountCredential(filepath.Join(w.spec.Account.Dir, filepath.FromSlash(rel)), synced, data)
+			if serr != nil {
+				return res, fmt.Errorf("writing refreshed account %q back failed: %w", w.spec.Account.Name, serr)
+			}
+			if swapped {
+				w.syncedVersion[rel] = now
+				res.Written++
+			} else {
+				res.Skipped = append(res.Skipped, rel)
+				log.WarningLog.Printf("account %q: not writing %s back — the registry's copy is no longer the version this session synced in; converging the scope to it", w.spec.Account.Name, rel)
+				push[rel] = now
+			}
+		default:
+			// No baseline (restored workspace). Host and registry agreeing is
+			// proof enough to re-arm; a divergence cannot be judged.
+			cur, rerr := os.ReadFile(filepath.Join(w.spec.Account.Dir, filepath.FromSlash(rel)))
+			if rerr == nil && accountVersion(cur) == now {
+				w.syncedVersion[rel] = now
+				res.Adopted = append(res.Adopted, rel)
+			} else {
+				res.Skipped = append(res.Skipped, rel)
+				log.WarningLog.Printf("account %q: not writing %s back — this process holds no sync-in baseline for it", w.spec.Account.Name, rel)
+			}
+		}
+	}
+	// A credential the registry holds and the scope lost is restored. Only a
+	// rel the registry still has is marked — one that exists nowhere was never
+	// this session's to begin with.
+	for _, rel := range rels {
+		if _, onHost := files[rel]; onHost {
+			continue
+		}
+		if info, serr := os.Stat(filepath.Join(w.spec.Account.Dir, filepath.FromSlash(rel))); serr == nil && info.Mode().IsRegular() {
+			push[rel] = ""
+		}
+	}
+	if len(push) > 0 {
+		res.Pushed, res.PushSkipped, res.PushErr = w.pushAccountFiles(push, timeout)
+	}
+	sort.Strings(res.Skipped)
+	sort.Strings(res.Adopted)
+	return res, nil
+}
+
+// pushAccountFiles sends the registry's copy of each marked file into the
+// scope. expected maps every marked rel to the digest the pull observed on the
+// host ("" for an observed-absent file); the remote script overwrites only a
+// destination that still carries that digest, and reports per-file verdicts.
+// Applied files re-arm the baseline to the version pushed — the same bytes on
+// the same wire, as buildAccountArchive records them.
+func (w *sandboxWorkspace) pushAccountFiles(expected map[string]string, timeout time.Duration) (applied, skipped []string, err error) {
+	send, err := w.accountSendApplies()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !send {
+		return nil, nil, nil
+	}
+	rels := make([]string, 0, len(expected))
+	for rel := range expected {
+		rels = append(rels, rel)
+	}
+	sort.Strings(rels)
+	archive, versions, err := buildAccountArchive(w.spec.Account.Dir, rels, nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("account %q refresh fan-out failed: %w", w.spec.Account.Name, err)
+	}
+	if len(versions) == 0 {
+		// Every marked file fell out of the registry — nothing left to converge to.
+		return nil, rels, nil
+	}
+	var b strings.Builder
+	b.WriteString("umask 077\ndir=" + shellQuote(w.AccountDir()) + "\n" +
+		"[ -d \"$dir\" ] || exit 0\n" +
+		"stage=$(mktemp -d \"${TMPDIR:-/tmp}/af-acct-sync.XXXXXX\") || exit 1\n" +
+		"trap 'rm -rf \"$stage\"' EXIT HUP INT TERM\n" +
+		"tar -xf - -C \"$stage\" || exit 1\n" +
+		// The digest check is the freshness proof; pick the first tool that
+		// produces hex sha256 in `<sum> <file>` form. None installed means no
+		// destination can be proven — every present file is refused, and only
+		// restores (nothing to overwrite) still land.
+		"if command -v sha256sum >/dev/null 2>&1; then h() { sha256sum \"$1\" 2>/dev/null; }\n" +
+		"elif command -v shasum >/dev/null 2>&1; then h() { shasum -a 256 \"$1\" 2>/dev/null; }\n" +
+		"elif command -v openssl >/dev/null 2>&1; then h() { openssl dgst -sha256 -r \"$1\" 2>/dev/null; }\n" +
+		"else h() { :; }\nfi\nset --")
+	for _, rel := range rels {
+		if _, ok := versions[rel]; !ok {
+			continue // the registry dropped it after the mark; nothing to send
+		}
+		b.WriteString(" " + shellQuote(rel) + " " + shellQuote(expected[rel]))
+	}
+	b.WriteString("\nwhile [ $# -ge 2 ]; do\n" +
+		"  f=$1; want=$2; shift 2\n" +
+		"  src=\"$stage/$f\"; dst=\"$dir/$f\"; tmp=\"$dst.afsync.$$\"\n" +
+		"  if [ -f \"$dst\" ]; then\n" +
+		"    cur=$(h \"$dst\"); cur=${cur%% *}\n" +
+		"    if [ -z \"$cur\" ]; then echo \"unverifiable $f\"; continue; fi\n" +
+		"    if [ \"$cur\" != \"$want\" ]; then echo \"changed $f\"; continue; fi\n" +
+		"  else\n" +
+		"    mkdir -p \"$(dirname \"$dst\")\" || continue\n" +
+		"  fi\n" +
+		"  cp \"$src\" \"$tmp\" && mv \"$tmp\" \"$dst\" && echo \"applied $f\"; rm -f \"$tmp\"\n" +
+		"done\n")
+	out, err := w.shell.Run(timeout, b.String(), bytes.NewReader(archive), false)
+	if err != nil {
+		return nil, nil, fmt.Errorf("pushing account %q to the host failed: %s: %w", w.spec.Account.Name, strings.TrimSpace(string(out)), err)
+	}
+	// The report is host-controlled input: a verdict counts only for a rel
+	// this send marked, and only "applied" re-arms a baseline.
+	marked := map[string]bool{}
+	for rel := range expected {
+		marked[rel] = true
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 2 && fields[0] == "applied" && marked[fields[1]] {
+			if v, ok := versions[fields[1]]; ok {
+				w.syncedVersion[fields[1]] = v
+				applied = append(applied, fields[1])
+				delete(marked, fields[1])
+			}
+		}
+	}
+	for rel := range marked {
+		skipped = append(skipped, rel)
+	}
+	sort.Strings(applied)
+	sort.Strings(skipped)
+	return applied, skipped, nil
+}
