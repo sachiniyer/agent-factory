@@ -42,6 +42,7 @@ func (i *Instance) toInstanceDataLocked() InstanceData {
 		SetupHookFailed:          i.setupHookFailed,
 		LostRestoreFailure:       cloneLostRestoreFailure(i.lostRestoreFailure),
 		LostRestoreWait:          cloneLostRestoreWait(i.lostRestoreWait),
+		KillNeedsOperator:        cloneKillNeedsOperator(i.killNeedsOperator),
 		LostAgentGone:            i.liveness == LiveLost && i.lostAgentGone,
 		RebuildTeardownPending:   i.rebuildTeardownPending,
 		Unreachable:              i.unreachableDataLocked(),
@@ -521,6 +522,7 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 		setupHookFailed:          data.SetupHookFailed,
 		lostRestoreFailure:       lostRestoreFailureFromData(data.LostRestoreFailure),
 		lostRestoreWait:          lostRestoreWaitFromData(data.LostRestoreWait),
+		killNeedsOperator:        cloneKillNeedsOperator(data.KillNeedsOperator),
 		lostAgentGone:            liveness == LiveLost && data.LostAgentGone,
 		rebuildTeardownPending:   data.RebuildTeardownPending,
 		unreachableSince:         unreachableSinceFromData(data.Unreachable),
@@ -770,6 +772,10 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 			if err != nil {
 				return nil, fmt.Errorf("failed to restore git worktree: %w", err)
 			}
+			// The archived worktree's own occupant nonce is the identity proof
+			// registered-only cleanup accepts when the recorded branch moved
+			// inside the worktree before archive (#8265).
+			gw.SetArchiveNonce(data.ArchiveNonce)
 			if recovery := data.Worktree.RelocationRecovery; recovery != nil {
 				recoveryState, stateErr := runtimeRelocationRecoveryState(recovery)
 				if stateErr != nil {

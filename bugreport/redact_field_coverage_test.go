@@ -219,6 +219,20 @@ var verbatimInstanceFields = map[string]string{
 	"Worktree.RelocationRecovery.CleanupLifecycle":   "bounded RelocationRecoveryState enum",
 	"Worktree.RelocationRecovery.MissingFencedState": "bounded RelocationRecoveryState enum",
 	"Worktree.RelocationRecovery.State":              "bounded RelocationRecoveryState enum",
+
+	// The needs-operator mark (#8265). Kind is written only from session's
+	// KillNeedsOperator* constants ("identity"/"handle"); Occupant is the
+	// occupant's registered branch ref or an af-minted occupant kind
+	// ("unregistered directory", "a symlink") — the same branch-name policy as
+	// Branch above. Path is collapsed and Refusal scrubDiagnostic'd in
+	// redactInstanceData.
+	"KillNeedsOperator.Kind":     "bounded KillNeedsOperator* discriminator written only from session's named constants (#8265)",
+	"KillNeedsOperator.Occupant": "the occupant's registered branch ref or an af-minted occupant-kind word — same branch-name policy as Branch above; its Path is collapsed and its Refusal scrubDiagnostic'd in redactInstanceData",
+	// Same class as LostRestoreFailure.Error: daemon writes af's own refusal
+	// prose, which quotes the recorded path and observed occupant — sanitized
+	// by scrubDiagnostic rather than blanked because it is the only record of
+	// why the kill gave up (#8265).
+	"KillNeedsOperator.Refusal": "af-authored kill refusal text, sanitized by scrubDiagnostic in redactInstanceData (titles, tmux names, path roots, $HOME, username, credentials) rather than blanked, because it is the only record of why the kill gave up — same class as LostRestoreFailure.Error (#8265)",
 }
 
 // knownUnredactedFields are paths that DO reach a shared bundle verbatim and

@@ -186,6 +186,9 @@ func (s *controlServer) sendPromptScoped(ctx context.Context, req SendPromptRequ
 	}
 	req.ID, req.Title, req.RepoID = inst.ID, inst.Title, proj.repoID
 	req.TaskOrigin = false
+	// The bound session is the caller — its sends dispatch their targets like
+	// any session's send-prompt (#8235 PR 4).
+	req.SessionID = owner
 	if testHookSandboxAfterAuthorize != nil {
 		testHookSandboxAfterAuthorize()
 	}
