@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os/exec"
 	"strconv"
 	"syscall"
 	"time"
@@ -504,13 +505,8 @@ func (i *Instance) SuspendForIdlePause(hooks *config.RemoteHooks, window time.Du
 		// child survives in the group the script led (Setpgid in the runner),
 		// and left running it can still suspend the host AFTER this recovery
 		// clears the marker — the unmarked-suspended-host hole all over
-		// again. The pgid is fresh: the script just returned, so signalling
-		// the group it led is the same safe signal quiesceLaunchGroup makes
-		// for launch_cmd — an empty group answers ESRCH, which is the common
-		// case and not a failure.
-		if pauseCmd != nil && pauseCmd.Process != nil {
-			_ = syscall.Kill(-pauseCmd.Process.Pid, syscall.SIGKILL)
-		}
+		// again.
+		killHookScriptGroup(pauseCmd)
 		// The provider may have suspended anyway — a script that fails AFTER
 		// its suspend call leaves a host this row can never reach. Run
 		// resume_cmd first to wake a possibly-suspended host (it is the
@@ -519,12 +515,13 @@ func (i *Instance) SuspendForIdlePause(hooks *config.RemoteHooks, window time.Du
 		// because the marker is the only thing keeping an unreached host
 		// resumable across a daemon death anywhere in this recovery.
 		if hooks.ResumeCmd != "" {
-			if rout, _, rerr := runHookScriptWithResolvedEnvironment(hookResumeTimeout, hooks.ResumeCmd,
+			if rout, rcmd, rerr := runHookScriptWithResolvedEnvironment(hookResumeTimeout, hooks.ResumeCmd,
 				agent, selectors, passthrough, "--name", slug); rerr != nil {
+				killHookScriptGroup(rcmd)
 				log.WarningLog.Printf("session %q: pause_cmd failed (%v) AND resume_cmd could not confirm the host: %v%s — the sandbox may be left suspended", i.Title, err, rerr, hookOutputSuffix(rout.Combined()))
 			}
 		}
-		rebindErr := i.rebindHookTransport()
+		rebindErr := i.rebindHookTransport(persist)
 		if rebindErr != nil {
 			log.WarningLog.Printf("session %q: pause_cmd failed (%v) AND the transport could not be rebuilt: %v — the pause marker stays durable so the next operation still wakes the host", i.Title, err, rebindErr)
 		}
@@ -626,12 +623,18 @@ func (i *Instance) resumeRemote(persist func(*Instance) error) error {
 		return fmt.Errorf("session %q is paused but remote_hooks.resume_cmd is no longer configured — restore the key (or run delete_cmd and re-provision the session)", i.Title)
 	}
 	agent, selectors, passthrough, slug := i.hookRunFacts()
-	out, _, err := runHookScriptWithResolvedEnvironment(hookResumeTimeout, resumeCmd,
+	out, resumeProc, err := runHookScriptWithResolvedEnvironment(hookResumeTimeout, resumeCmd,
 		agent, selectors, passthrough, "--name", slug)
 	if err != nil {
+		// Same hole the failed pause_cmd quiesce closes: the script is dead
+		// but a provider CLI it spawned survives in its group, able to keep
+		// acting on the host — overlapping a retry's resume or finishing a
+		// wake after a kill deleted this row. Stop the group before the
+		// transition is released.
+		killHookScriptGroup(resumeProc)
 		return fmt.Errorf("session %q: resume_cmd failed: %w%s — the session stays paused; fix resume_cmd or the provider and retry", i.Title, err, hookOutputSuffix(out.Combined()))
 	}
-	if err := i.rebindHookTransport(); err != nil {
+	if err := i.rebindHookTransport(persist); err != nil {
 		return fmt.Errorf("session %q: resume_cmd succeeded but the session is still unreachable: %w — it stays paused; the next operation retries", i.Title, err)
 	}
 	// The host is provably alive again, so any earlier delete_cmd answer no
@@ -728,14 +731,42 @@ func (i *Instance) RemoteTreeCPU() (TreeCPUReading, error) {
 	return reading, nil
 }
 
+// killHookScriptGroup SIGKILLs the process group a failed hook script led
+// (Setpgid in the runner): the script itself just returned, but a provider
+// CLI it spawned survives in that group and can keep acting on the host
+// after the caller releases the transition. The pgid is fresh — the script
+// just exited — so signalling its group is the same safe signal
+// quiesceLaunchGroup makes for launch_cmd: an empty group answers ESRCH,
+// which is the common case and not a failure.
+func killHookScriptGroup(cmd *exec.Cmd) {
+	if cmd != nil && cmd.Process != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+}
+
 // rebindHookTransport re-establishes the transport a suspend (or a failed
 // pause_cmd) cut. For provision_cmd that is the ordinary sandbox reattach —
 // the spawn gate is lifted first so the re-dial may spawn. For launch_cmd
 // there is no tunnel to reattach: the endpoint the script printed at launch
 // is re-proven with an alive check and rebound, the same bound the reattach
 // performs for every other runtime.
-func (i *Instance) rebindHookTransport() error {
+func (i *Instance) rebindHookTransport(persist func(*Instance) error) error {
 	if p := i.hookTransportProvisioner(); p != nil {
+		// A W1.4 restart checkpoints the provisioner's live identity durably
+		// BEFORE it spawns — but only daemon-startup reattach installs that
+		// writer, so a provision_cmd row created since startup would restart
+		// a crashed agent-server with checkpoints that silently write
+		// nothing: a daemon that exits mid-resume then reloads a row naming
+		// the OLD server, which the next resume can neither reach nor
+		// replace (the pid file names the live replacement). Seed the writer
+		// from the transition's own persist when none was installed.
+		if persist != nil {
+			i.mu.Lock()
+			if p.persistIdentity == nil {
+				p.persistIdentity = persist
+			}
+			i.mu.Unlock()
+		}
 		p.resumeTransport()
 		if err := i.reattachSandbox(); err != nil {
 			return err

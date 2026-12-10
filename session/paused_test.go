@@ -632,7 +632,8 @@ func TestSuspendForIdlePausePersistsTheIntentBeforePauseCmd(t *testing.T) {
 }
 
 func TestEnsureRemoteAwakeResumeTimeoutIsActionable(t *testing.T) {
-	fx := newPauseFixture(t, "exit 0", "sleep 5\nexit 0")
+	pidFile := filepath.Join(t.TempDir(), "resume-child.pid")
+	fx := newPauseFixture(t, "exit 0", fmt.Sprintf("sleep 60 & echo $! > %q\nsleep 60", pidFile))
 	_, httpSrv := pauseWireServer(t)
 	inst := fx.launchStyleInstance(t, httpSrv)
 	paused, err := inst.SuspendForIdlePause(&config.RemoteHooks{PauseCmd: fx.pause}, 15*time.Minute, nil)
@@ -649,6 +650,18 @@ func TestEnsureRemoteAwakeResumeTimeoutIsActionable(t *testing.T) {
 	assert.Contains(t, err.Error(), "stays paused", "the error says what state the session is in")
 	assert.Contains(t, err.Error(), "retry", "the error says what to do")
 	assert.True(t, inst.IsPaused(), "a failed resume keeps the marker so the next op retries")
+
+	// The timed-out script's detached provider child must not survive the
+	// released transition — it could overlap the next retry's resume_cmd or
+	// finish a wake after a kill deleted the row.
+	raw, rerr := os.ReadFile(pidFile)
+	require.NoError(t, rerr, "the script spawned its detached child before the timeout")
+	childPID, cerr := strconv.Atoi(strings.TrimSpace(string(raw)))
+	require.NoError(t, cerr)
+	require.Eventually(t, func() bool {
+		return pidTerminated(childPID)
+	}, 3*time.Second, 50*time.Millisecond,
+		"the detached resume descendant survived the failed transition")
 }
 
 func TestKillOnAPausedSessionRunsOnlyDeleteCmd(t *testing.T) {
