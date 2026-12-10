@@ -194,40 +194,6 @@ func TestDeleteProject_RefusesWhileASessionIsMidCreate(t *testing.T) {
 	assert.Equal(t, registered.ID, projects[0].ID)
 }
 
-// TestDeleteProject_RemovesRootAgentsOptInAndSuppressesRespawn: when the repo has
-// a persisted root_agents opt-in, delete removes it from config on disk AND
-// suppresses the daemon from re-ensuring the always-on root for the rest of its
-// life; restoring an archived session still reconstitutes the project.
-func TestDeleteProject_RemovesRootAgentsOptInAndSuppressesRespawn(t *testing.T) {
-	manager, repoID, repoPath := newStatusTestManager(t)
-	registerArchivable(t, manager, repoID, repoPath, "worker")
-
-	// Seed a durable root_agents opt-in for this repo on disk.
-	seed := config.DefaultConfig()
-	seed.RootAgents = map[string]config.RootAgentConfig{repoPath: {}}
-	require.NoError(t, config.SaveConfig(seed))
-
-	result, err := manager.DeleteProject(DeleteProjectRequest{RepoID: repoID, RepoPath: repoPath})
-	require.NoError(t, err)
-	assert.Len(t, result.Archived, 1)
-
-	// The opt-in is gone from disk...
-	cfg, err := config.LoadConfig()
-	require.NoError(t, err)
-	assert.NotContains(t, cfg.RootAgents, repoPath, "the root_agents opt-in must be removed on disk")
-
-	// ...and the running daemon suppresses re-ensuring the root.
-	manager.mu.Lock()
-	_, suppressed := manager.deletedRootRepos[repoID]
-	manager.mu.Unlock()
-	assert.True(t, suppressed, "the ensure loop must be suppressed for the deleted repo")
-
-	// Reversible: restore reconstitutes the project in the active list.
-	_, _, err = manager.RestoreArchived(RestoreArchivedRequest{Title: "worker", RepoID: repoID})
-	require.NoError(t, err)
-	assert.True(t, liveProjectRoots(manager.Snapshot(repoID))[repoPath], "restore reconstitutes the project")
-}
-
 // TestDeleteProject_DerivesRepoIDFromPath: a request that carries only repo_path
 // (the web/CLI shape) still targets the right sessions — the daemon derives the
 // repo id from the path.
@@ -356,8 +322,8 @@ func TestRegisteredProjectRootForRepoID_RejectsReplacementCheckout(t *testing.T)
 }
 
 // TestDeleteProject_RejectsMismatchedRepoIDAndPath prevents a split-target
-// delete: RepoID selects the sessions/root-agent state, while RepoPath selects
-// the durable registry row. If they describe different projects, fail before
+// delete: RepoID selects the session set, while RepoPath selects the durable
+// registry row. If they describe different projects, fail before
 // either half is mutated instead of reporting success for a partial request.
 func TestDeleteProject_RejectsMismatchedRepoIDAndPath(t *testing.T) {
 	manager, repoID, repoPath := newStatusTestManager(t)
@@ -393,38 +359,6 @@ func TestDeleteProject_NonCanonicalPathStillMatches(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, result.Archived, 1, "a non-canonical path must still resolve to the real project's sessions")
 	assert.Empty(t, liveProjectRoots(manager.Snapshot(repoID)), "the project is gone, not silently missed")
-}
-
-// TestDeleteProject_RootAgentsWriteFailureIsFatal: if the durable root_agents
-// removal fails, DeleteProject must FAIL (never report success) and, because the
-// write is attempted before any teardown, leave the project intact — otherwise a
-// daemon restart would re-register the root and the "deleted" project would
-// reappear while the caller believed it was gone (#1740 review).
-func TestDeleteProject_RootAgentsWriteFailureIsFatal(t *testing.T) {
-	manager, repoID, repoPath := newStatusTestManager(t)
-	inst, src := registerArchivable(t, manager, repoID, repoPath, "worker")
-
-	orig := deregisterRootAgents
-	deregisterRootAgents = func(...string) ([]string, error) { return nil, fmt.Errorf("forced config write failure") }
-	t.Cleanup(func() { deregisterRootAgents = orig })
-
-	result, err := manager.DeleteProject(DeleteProjectRequest{RepoID: repoID, RepoPath: repoPath})
-	require.Error(t, err, "a failed root_agents write must surface as an error, not a silent success")
-	assert.Empty(t, result.Archived, "nothing is archived when the durable removal fails")
-
-	// The project is NOT gone: its session is still live and it still appears in
-	// the active list.
-	assert.NotEqual(t, session.Archived, inst.GetStatus(), "the session must remain live on a failed delete")
-	assert.True(t, exists(src), "the session's worktree must be untouched on a failed delete")
-	assert.True(t, liveProjectRoots(manager.Snapshot(repoID))[repoPath], "the project must remain in the active list on a failed delete")
-
-	// The failure is atomic: NO in-memory root-agent suppression is left behind, so
-	// a failed delete doesn't silently keep the always-on root from re-registering
-	// (#1740 review). The persist runs before any in-memory mutation.
-	manager.mu.Lock()
-	_, suppressed := manager.deletedRootRepos[repoID]
-	manager.mu.Unlock()
-	assert.False(t, suppressed, "a failed delete must leave no dangling root-agent suppression")
 }
 
 // TestDeleteProject_TildePathMatches: a request whose path is a literal "~/…"

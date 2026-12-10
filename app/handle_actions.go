@@ -325,7 +325,6 @@ func (m *home) handleKill() (tea.Model, tea.Cmd) {
 	// pending note and its confirm withheld, and killLossCheckedMsg completes it.
 	// Both checks skip for backends without a local worktree (e.g. remote hook
 	// sessions), which get their final dialog straight away.
-	reserved := session.IsReservedTitle(selectedTitle)
 	var cleanupImpact *session.WorktreeCleanupImpact
 	var loss killLossAssessment
 	// An unreachable row keeps Kill available — that is the deliberate escape
@@ -366,7 +365,7 @@ func (m *home) handleKill() (tea.Model, tea.Cmd) {
 			cleanupImpact = &impact
 		}
 		if hasWorktree && impact.RemoveWorktree && impact.Path != "" {
-			return m, m.openPendingKillConfirm(selectedTitle, reserved, cleanupImpact, loss, killAction)
+			return m, m.openPendingKillConfirm(selectedTitle, cleanupImpact, loss, killAction)
 		}
 	}
 	// An off-box workspace is measured where it lives: the daemon asks the
@@ -375,9 +374,9 @@ func (m *home) handleKill() (tea.Model, tea.Cmd) {
 	// unreachable row skips the measurement: its host cannot answer, and the
 	// notice above already says the loss cannot be known.
 	if selected.Capabilities().Workspace == session.WorkspaceRemote && !selected.IsArchived() && selected.UnreachableSnapshot() == nil {
-		return m, m.openPendingRemoteKillConfirm(selectedTitle, reserved, target, loss, killAction)
+		return m, m.openPendingRemoteKillConfirm(selectedTitle, target, loss, killAction)
 	}
-	return m, m.openKillConfirm(selectedTitle, reserved, cleanupImpact, loss, killAction)
+	return m, m.openKillConfirm(selectedTitle, cleanupImpact, loss, killAction)
 }
 
 // killInstanceCmd returns a tea.Cmd that performs the actual session teardown

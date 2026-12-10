@@ -237,10 +237,10 @@ func TestExactResumeJudgesACarriedConversationAsTheRecord(t *testing.T) {
 	assert.Equal(t, owned.Program, prepareResumeConversation(owned, owned.Program),
 		"a newer thread in a worktree af created for the session refuses the pin")
 
-	root := pinned(staleResumeInstance(t, workDir, AgentConversationData{}))
-	root.Title, root.inPlace = RootSessionTitle, true
-	assert.Contains(t, prepareResumeConversation(root, root.Program), "resume "+carriedID,
-		"in the user's own checkout a newer thread says nothing about the root")
+	here := pinned(staleResumeInstance(t, workDir, AgentConversationData{}))
+	here.inPlace = true
+	assert.Contains(t, prepareResumeConversation(here, here.Program), "resume "+carriedID,
+		"in the user's own checkout a newer thread says nothing about an in-place session")
 }
 
 // The adopted-launch existence check must look in the same store the pane

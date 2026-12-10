@@ -107,13 +107,10 @@ type InstanceData struct {
 	// does (session/handoff.go) — filtering on Program instead would drift from the
 	// guard on a wrapper-script session. Derived live and scrubbed before disk.
 	CurrentAgent string `json:"current_agent,omitempty"`
-	// IsRoot is the projection-only reserved-root decision shared by the TUI and web
-	// (#2513): the daemon's own session.IsReservedTitle applied to the title. It is
-	// projected so the web pins root to the top of the rail (and draws the
-	// demarcation rule) by CONSUMING the daemon's decision rather than
-	// re-implementing IsReservedTitle in TypeScript against a duplicated title
-	// constant — the exact one-concept-two-representations drift #2513 called out.
-	// Derived live by ToInstanceData and scrubbed before disk like CanKill/CanHandoff.
+	// IsRoot was the reserved-root decision (#2513, removed with the root agent
+	// in #8247). The field stays in the record type so an older instances.json's
+	// `is_root` decodes somewhere explicit instead of as an unexamined unknown
+	// key; nothing derives or reads it, and ForStorage keeps scrubbing it.
 	IsRoot bool `json:"is_root,omitempty"`
 	// ModelChange is the projection-only agent diagnostic carried to the CLI,
 	// TUI, and web row. It is derived from the live runtime's Observation and
@@ -279,6 +276,38 @@ type InstanceData struct {
 	// evidence still exists — the same load-time re-derivation the other
 	// rollback fences perform (RestoreRuntimeCleanupRollbackFence et al.).
 	TaskTargetSession bool `json:"task_target_session,omitempty"`
+	// ParentID is the stable session id of the session whose identity created
+	// this one — the tree half of the dispatch record (#8235 PR 3). The daemon
+	// stamps it at create: the claimed session for a create run inside an af
+	// pane, the task's added_by for a task-spawned session, the credential's
+	// owning session for a sandbox create, or the --parent override's resolved
+	// title — always another session in the same project. Empty makes the
+	// session top-level (an operator's own create). Stored by id rather than
+	// title because titles are reused after a kill: the read-time `parent`
+	// projection resolves it and reports empty once the parent is gone.
+	// omitempty + additive: a record written before the field decodes to
+	// top-level, exactly the pre-field reading; a binary that predates it
+	// ignores the key and erases it on its next durable write, which the
+	// tree's read-time resolution absorbs (the row reads parentless until a
+	// newer daemon re-stamps on a future write — there is no re-derivation,
+	// the stamp is provenance, not derivable fact).
+	ParentID string `json:"parent_id,omitempty"`
+	// ReportTo is the concrete mail address this session's completion traffic
+	// reports to — the report half of the dispatch record (#8235 PR 3): the
+	// --report-to override, else the parent's title, else "human" for a
+	// top-level session. Written once at create under PR 2's recipient rules
+	// (mail.ValidateRecipient); a send into a title that has since died waits
+	// for a recipient that may return, and re-pointing an orphaned report_to
+	// is a later PR (hierarchy.md "When a parent ends"). omitempty +
+	// additive: a pre-field record decodes empty, which the completion
+	// contract reads as "no address recorded".
+	ReportTo string `json:"report_to,omitempty"`
+	// Parent is ParentID resolved to the parent's TITLE at read time — what
+	// `af sessions get`/`list` show — empty when the parent is gone (killed,
+	// or its row unreadable). Projection-only like IsRoot: derived on each
+	// read against the same sibling row set and scrubbed by ForStorage so a
+	// stale title can never persist and be mistaken for the truth.
+	Parent string `json:"parent,omitempty"`
 	// PendingOnComplete records an on_complete teardown owed to this session's
 	// finished task run (#4162). The daemon files it BEFORE waiting on
 	// post-worktree hooks, so a shutdown that drops the in-flight lifecycle
@@ -518,20 +547,11 @@ type InstanceData struct {
 	// AgentConversation mirrors the Agent tab's provider conversation id for
 	// API/CLI consumers. The per-tab source of truth is TabData.Conversation.
 	AgentConversation *AgentConversationData `json:"agent_conversation,omitempty"`
-	// RootRecreateContext is the one-shot note a re-created root agent carries
-	// when it did not demonstrably come back on its prior conversation (#2629):
-	// the rails render it on the row so a root that lost its history is
-	// discoverable in `af`, not only in the application log.
-	//
-	// PERSISTED, unlike the projection-only diagnostics above — ForStorage
-	// deliberately leaves it alone. A root that came back amnesiac is still
-	// amnesiac after a daemon restart, and the restart is a likely part of the
-	// same outage; scrubbing it would erase the notice in exactly the situation
-	// that produced it. It is cleared instead by acknowledgement — the first
-	// time a client opens the session's pane. Additive + omitempty on the
-	// TaskRunActive rollforward precedent: a record written before this field
-	// decodes to no note.
-	RootRecreateContext RootRecreateContext `json:"root_recreate_context,omitempty"`
+	// RootRecreateContext was the re-created root's one-shot note (#2629,
+	// removed with the root agent in #8247). It stays in the record type so an
+	// older instances.json's `root_recreate_context` decodes somewhere explicit;
+	// nothing derives or reads it.
+	RootRecreateContext string `json:"root_recreate_context,omitempty"`
 	// Attention is the agent's own request for the user (`af sessions
 	// attention`). Persisted: a restart does not answer the question the agent
 	// asked.

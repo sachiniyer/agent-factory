@@ -32,11 +32,10 @@ func (i *Instance) toInstanceDataLocked() InstanceData {
 		Status:                   i.statusLocked(),
 		Liveness:                 i.liveness,
 		InFlightOp:               i.inFlightOp,
-		LifecycleAction:          lifecycleActionFor(i.ID, i.Title, i.liveness, i.inFlightOp, i.startupStateUnknown, i.userKilled, i.pendingAccountSwap != nil, i.pendingAccountSwapCommittedLocked(), i.unreachableDataLocked() != nil, !i.prune.prunedAt.IsZero()),
+		LifecycleAction:          lifecycleActionFor(i.ID, i.liveness, i.inFlightOp, i.startupStateUnknown, i.userKilled, i.pendingAccountSwap != nil, i.pendingAccountSwapCommittedLocked(), i.unreachableDataLocked() != nil, !i.prune.prunedAt.IsZero()),
 		CanKill:                  canKillFor(i.ID, i.inFlightOp),
 		CanHandoff:               i.canHandoffLocked(),
 		CurrentAgent:             i.currentAgentNameLocked(),
-		IsRoot:                   IsReservedTitle(i.Title),
 		ModelChange:              agentModelChangeForLiveness(i.agentModelChange, i.liveness),
 		ArchiveWarning:           i.archiveWarning,
 		CallbackUnavailable:      i.callbackUnavailable,
@@ -85,7 +84,6 @@ func (i *Instance) toInstanceDataLocked() InstanceData {
 		HandoffDeliveryStatus:    i.handoffDeliveryStatus,
 		UserKilled:               i.userKilled,
 		StartupStateUnknown:      i.startupStateUnknown,
-		RootRecreateContext:      i.rootRecreateContext,
 		Attention:                cloneAttention(i.attention),
 		DialogHoldFlagged:        i.dialogHoldFlagged,
 	}
@@ -228,6 +226,8 @@ func (i *Instance) toInstanceDataLocked() InstanceData {
 	data.BacklogItem = i.BacklogItem
 	data.CreatedBySandbox = i.createdBySandbox
 	data.CreatedByOperator = i.createdByOperator
+	data.ParentID = i.parentID
+	data.ReportTo = i.reportTo
 	gate := i.runGateActiveLocked()
 	data.TaskRunIdleEdgeHeld = gate && i.taskRunIdleEdgeHeld
 	data.TaskRunTurnGateHeld = gate && i.taskRunTurnGateHeld
@@ -424,6 +424,12 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 	data = data.RestoreOffBoxSwapInFlightRollbackFence()
 	data = data.restoreMissingHandoffMissionEvidence()
 	data = data.restoreMissingAccountSwapMissionEvidence()
+	// The root-agent markers decode into the record type only so an older
+	// instances.json has a landing spot (#8247). Nothing in memory may act on
+	// them: drop them here, before any projection (wire rows, UI pin/ack
+	// affordances) can re-emit the removed feature's signal.
+	data.IsRoot = false
+	data.RootRecreateContext = ""
 	id := data.ID
 	if id == "" {
 		// Legacy records predate stable session identity. Materialized instances
@@ -497,7 +503,7 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 		// finished run from an interrupted one.
 		taskRunActive:               data.TaskRunActive,
 		BacklogItem:                 data.BacklogItem,
-		provenance:                  provenance{createdBySandbox: data.CreatedBySandbox, createdByOperator: data.CreatedByOperator},
+		provenance:                  provenance{createdBySandbox: data.CreatedBySandbox, createdByOperator: data.CreatedByOperator, parentID: data.ParentID, reportTo: data.ReportTo},
 		taskRunInterrupted:          data.TaskRunInterrupted && !data.TaskRunActive,
 		taskRunInterruptedByRespawn: data.TaskRunInterrupted && !data.TaskRunActive && data.TaskRunInterruptedByRespawn,
 		taskRunInterruptedAt:        data.TaskRunInterruptedAt,
@@ -555,13 +561,8 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 		handoffDeliveryStatus:    data.HandoffDeliveryStatus,
 		userKilled:               data.UserKilled,
 		startupStateUnknown:      data.StartupStateUnknown,
-		// Survives the restart on purpose (#2629): a root that came back amnesiac
-		// is still amnesiac, and a daemon restart is a likely part of the same
-		// outage. An unrecognized value from a newer binary loads as-is and
-		// renders nothing, which is the rollforward-safe direction.
-		rootRecreateContext: data.RootRecreateContext,
-		attention:           cloneAttention(data.Attention),
-		dialogHoldFlagged:   data.DialogHoldFlagged,
+		attention:                cloneAttention(data.Attention),
+		dialogHoldFlagged:        data.DialogHoldFlagged,
 	}
 	// The restart twin of the live edge (#5278): a run persisted mid-flight
 	// whose prompt boundary reloads unbound AND whose last send verdict is a
@@ -892,8 +893,8 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 	// worktree moved to the global archive dir at archive time, so there is
 	// nothing to re-spawn or reconnect. Skipping Start leaves started=false and
 	// no tmux binding, which is exactly what makes the status poll (skips
-	// !Started), the Lost-restore loop (gates on ==Lost), and EnsureRootAgents
-	// pass it by — the session sits quiescent until an explicit RestoreArchived.
+	// !Started) and the Lost-restore loop (gates on ==Lost) pass it by — the
+	// session sits quiescent until an explicit RestoreArchived.
 	// This is also #970-consistent: a load must never itself un-archive a
 	// session (no worktree move, no spawn) as a side effect. gitWorktree is
 	// already bound above to the persisted (archived) path so restore knows

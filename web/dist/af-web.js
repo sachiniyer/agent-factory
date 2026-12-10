@@ -6617,9 +6617,6 @@ function rowStatus(s) {
 function isWorking(s) {
   return rowStatus(s).kind === "working";
 }
-function hasInFlightOp(s) {
-  return (s.in_flight_op ?? InFlightOp.None) !== InFlightOp.None;
-}
 function isRestoringLiveSession(s) {
   const lv = livenessOf(s);
   return (s.in_flight_op ?? InFlightOp.None) === InFlightOp.Restoring && (lv === Liveness.Lost || lv === Liveness.Dead);
@@ -6776,20 +6773,12 @@ function canHandoff(s) {
 function canProposal(s) {
   return !isArchived(s) && !isOffBoxWorkspace(s);
 }
-function isRootSession(s) {
-  return s.is_root === true;
-}
 function compareSessionsForRail(a, b) {
   const aArchived = isArchived(a);
   const aa = aArchived ? 1 : 0;
   const bb = isArchived(b) ? 1 : 0;
   if (aa !== bb) {
     return aa - bb;
-  }
-  const ar = isRootSession(a) ? 0 : 1;
-  const br = isRootSession(b) ? 0 : 1;
-  if (ar !== br) {
-    return ar - br;
   }
   const at = a.created_at ?? "";
   const bt = b.created_at ?? "";
@@ -6818,10 +6807,6 @@ function rowTitle(s) {
   }
   if (lv === Liveness.LimitReached) {
     title = limitBadgePrefix(s) + title;
-  }
-  const recreate = rootRecreateNote(s);
-  if (recreate) {
-    title = `[${recreate}] ` + title;
   }
   if (archiveWarningText(s) !== "") {
     title = "[archive incomplete] " + title;
@@ -6859,16 +6844,6 @@ function sessionWarningText(s) {
     agentConfigSkippedText(s),
     setupHookFailedText(s)
   ].filter((t) => t !== "").join(" \xB7 ");
-}
-function rootRecreateNote(s) {
-  switch (s.root_recreate_context) {
-    case "fresh":
-      return "fresh context";
-    case "unknown":
-      return "context unknown";
-    default:
-      return "";
-  }
 }
 function limitBadgePrefix(s) {
   if (!s.limit_reset_at) {
@@ -7072,7 +7047,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "1f40d5f08188";
+var CLIENT_VERSION = "9fdbf6ad257b";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -14319,34 +14294,10 @@ function confirmModal(opts) {
       if (message && card.isConnected) confirmBtn.focus();
     };
   }
-  let acknowledgment;
-  if (opts.action === "kill" && opts.isRoot) {
-    body.append(h(
-      "p",
-      { class: "af-modal-text af-modal-danger" },
-      `\u201C${opts.sessionTitle}\u201D is the daemon-managed root agent. Deleting it stops scheduled and watch-task delivery to it until it self-heals (usually about two minutes) or you restart the daemon.`
-    ));
-    acknowledgment = h("input", { type: "checkbox", class: "af-config-check", required: true });
-    body.append(h("label", { class: "af-modal-text" }, acknowledgment, " I understand that deleting this root session interrupts task delivery."));
-  }
   asForm(card, () => {
-    if (acknowledgment && !acknowledgment.checked) {
-      handle.setError("Acknowledge the interruption to root task delivery before deleting this session.");
-      return;
-    }
     handle.setError(null);
     opts.onConfirm();
   });
-  if (acknowledgment) {
-    const checkbox = acknowledgment;
-    const focusAcknowledgment = () => {
-      if (card.isConnected) (checkbox.disabled ? card : checkbox).focus({ preventScroll: true });
-    };
-    card.addEventListener("focus", () => {
-      if (!checkbox.disabled) focusAcknowledgment();
-    });
-    queueMicrotask(focusAcknowledgment);
-  }
   return handle;
 }
 function deleteProjectMessage(statement) {
@@ -19522,10 +19473,7 @@ function isOpenableSession(s) {
   if (typeof s.id !== "string" || s.id === "" || s.user_killed === true || s.startup_state_unknown === true || s.pending_account_swap !== void 0 || s.unreachable) {
     return false;
   }
-  if (isRestoringLiveSession(s)) {
-    return true;
-  }
-  return s.is_root === true && !hasInFlightOp(s);
+  return isRestoringLiveSession(s);
 }
 function retryActionForSession(s) {
   if (isPendingAgentHandoffDeliveryUnconfirmed(s) && s.startup_state_unknown === true && hasLimitWallLiveness(s)) {
@@ -21686,7 +21634,6 @@ var AppShell = class {
       managed.title,
       managed.lifecycle_action ?? null,
       managed.can_kill === true,
-      managed.is_root === true,
       this.pendingRestores?.has(managed.id) === true
     ]);
     if (sig !== this.headActionSig) {
@@ -22878,21 +22825,8 @@ function openConfirm(action, session, invoker = captureModalInvoker()) {
   const target = { id: session.id, title: session.title };
   const dialogGeneration = ++modalGeneration;
   const immediateRestore = action === "restore" && !restoreRequiresConfirmation(session);
-  const hasRootAcknowledgment = action === "kill" && session.is_root === true;
-  const refreshRootConsent = (latest) => {
-    if (action === "kill" && latest?.is_root === true && !hasRootAcknowledgment) {
-      openConfirm("kill", { ...session, title: latest.title, is_root: true }, invoker);
-      return true;
-    }
-    return false;
-  };
   const mountConfirmation = (m) => {
     openModal(m, true, invoker);
-    const refresh = () => {
-      refreshRootConsent(store.get().sessions.find((s) => s.id === target.id));
-    };
-    stopModalProjectionWatch = store.subscribe(refresh);
-    refresh();
   };
   const onConfirm = () => {
     const tok = token;
@@ -22904,7 +22838,6 @@ function openConfirm(action, session, invoker = captureModalInvoker()) {
       modal.setError("This session is no longer available to delete.");
       return;
     }
-    if (refreshRootConsent(latest)) return;
     if (action === "restore" && pendingRestores.has(target.id)) return;
     const m = modal;
     const requestGeneration = action === "restore" ? connectionGeneration : 0;
@@ -22994,7 +22927,6 @@ function openConfirm(action, session, invoker = captureModalInvoker()) {
         action,
         sessionTitle: target.title,
         immediateRestore,
-        isRoot: hasRootAcknowledgment,
         archived: isArchived(session),
         offBox: isOffBoxWorkspace(session),
         externalWorktree: session.worktree?.external_worktree === true,

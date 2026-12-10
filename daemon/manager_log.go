@@ -36,9 +36,9 @@ func (m *Manager) err() *stdlog.Logger {
 }
 
 // The three resolvers below exist separately from the accessors for the callers
-// that need them before a Manager exists: the root-agent snapshot is built
-// inside the constructor, and its diagnostics are the ones #3787's race report
-// actually names. loggerOr carries the nil rule once so the three cannot drift.
+// that need them before a Manager exists: constructor-time diagnostics are
+// emitted before callers can install a logger. loggerOr carries the nil rule
+// once so the three cannot drift.
 func loggerOr(logger, fallback *stdlog.Logger) *stdlog.Logger {
 	if logger == nil {
 		return fallback

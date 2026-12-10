@@ -611,17 +611,6 @@ func TestArchiveSession_PersistFailureKeepsIncompleteArchiveCommitted(t *testing
 	assert.False(t, record.ArchiveReport.Empty(), "the retained bytes must stay durably discoverable")
 }
 
-// TestArchiveSession_RejectsReservedRoot: the always-ensured root session cannot
-// be archived.
-func TestArchiveSession_RejectsReservedRoot(t *testing.T) {
-	manager, repoID, repoPath := newStatusTestManager(t)
-	registerArchivable(t, manager, repoID, repoPath, session.RootSessionTitle)
-
-	_, _, err := manager.ArchiveSession(ArchiveSessionRequest{Title: session.RootSessionTitle, RepoID: repoID})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "reserved")
-}
-
 // TestArchiveSession_RejectsAlreadyArchived: archiving an already-archived
 // session is an error, not a second move.
 func TestArchiveSession_RejectsAlreadyArchived(t *testing.T) {

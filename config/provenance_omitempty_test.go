@@ -1,7 +1,6 @@
 package config
 
 import (
-	"os"
 	"path/filepath"
 	"testing"
 
@@ -188,36 +187,4 @@ func TestJSONEquivalentAlignsStructMapOmitempty(t *testing.T) {
 		raw := map[string]any{"launch_cmd": "l", "delete_cmd": "d", "provision_cmd": ""}
 		assert.True(t, jsonEquivalent(raw, &RemoteHooks{LaunchCmd: "l", DeleteCmd: "d", ProvisionCmd: ""}))
 	})
-}
-
-// TestResolveConfigProvenanceRootAgentsEmptyProgramIsNotNormalization verifies
-// the same comparator symmetry holds for the composite (MergeMapByKey) path:
-// the legacy root_agents map has struct leaves (RootAgentConfig) whose Program
-// field is omitempty, and an explicit empty program must not be reported as a
-// per-leaf normalization. This locks in the root-cause fix so a future struct
-// leaf with an omitempty field cannot reintroduce the false positive on the
-// composite path, which shares the comparator with resolveReplace.
-func TestResolveConfigProvenanceRootAgentsEmptyProgramIsNotNormalization(t *testing.T) {
-	// root_agents is a global-only MergeMapByKey key with struct leaves
-	// (RootAgentConfig, whose Program field is omitempty). We reuse
-	// setupProvenanceTest to fix the env + produce a repoRoot temp dir, then
-	// overwrite the global config.toml with a [root_agents."<repoRoot>"] entry
-	// whose program is explicitly empty — the entry's key must name the very
-	// repoRoot ResolveConfig resolves, which is only known after setup.
-	repoRoot := setupProvenanceTest(t, "schema_version = 1\ndefault_program = \"claude\"\n")
-	home := os.Getenv("AGENT_FACTORY_HOME")
-	globalTOML := "schema_version = 1\ndefault_program = \"claude\"\n\n" +
-		"[root_agents.\"" + repoRoot + "\"]\nprogram = \"\"\n"
-	require.NoError(t, os.WriteFile(filepath.Join(home, TomlConfigFileName), []byte(globalTOML), 0644))
-
-	resolved, err := ResolveConfig(repoRoot)
-	require.NoError(t, err)
-	value := requireResolvedValue(t, resolved, "root_agents")
-	global := candidateForLayer(t, value, SourceGlobal)
-	assert.True(t, global.Present)
-	assert.NotContains(t, global.Reason, "load-time normalization changed",
-		"an explicitly empty omitempty program on a root_agents leaf must not be reported as normalization")
-	configured := global.Value.(map[string]any)
-	leaf := configured[repoRoot].(map[string]any)
-	assert.Equal(t, "", leaf["program"], "the explicit empty program is preserved by the shape decoder")
 }

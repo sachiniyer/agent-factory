@@ -552,22 +552,10 @@ export function canProposal(s: SessionData): boolean {
 
 
 /**
- * Whether a session is the reserved root agent (#2513). The web CONSUMES the
- * daemon-projected `is_root` decision (InstanceData.IsRoot — the daemon's own
- * session.IsReservedTitle, scrubbed by ForStorage) rather than re-deriving the
- * reserved-title rule in the browser, the same "consume the decision, don't
- * re-implement it" discipline as can_kill/can_handoff/lifecycle_action. Absence or
- * false fails closed (treated as not root).
- */
-export function isRootSession(s: SessionData): boolean {
-  return s.is_root === true;
-}
-
-/**
  * The rail's session comparator, a line-for-line mirror of the TUI sidebar
  * (ui/sidebar_model.go partitionByArchived, #1605; ui/store/order.go
- * LessInstanceOrder, #1144): the reserved root agent pins to the top, then live
- * rows, then the archived group last. The two dated groups order OPPOSITELY —
+ * LessInstanceOrder, #1144): live rows first, then the archived group last.
+ * The two dated groups order OPPOSITELY —
  * live rows are oldest-created first (the projection's stable order), while
  * archived rows are NEWEST-created first, so the archive reads as a
  * most-recent-on-top history, the inverse of the live tree (#1605). Title breaks
@@ -582,15 +570,6 @@ export function compareSessionsForRail(a: SessionData, b: SessionData): number {
   const bb = isArchived(b) ? 1 : 0;
   if (aa !== bb) {
     return aa - bb;
-  }
-  // Root pins to the top of its group by IDENTITY, before created_at — mirroring
-  // the TUI's LessInstanceOrder (a root re-ensure with a fresh created_at after a
-  // tmux death still leads). Root is live in practice, so this leaves it first of
-  // the live rows (#1144/#2513).
-  const ar = isRootSession(a) ? 0 : 1;
-  const br = isRootSession(b) ? 0 : 1;
-  if (ar !== br) {
-    return ar - br;
   }
   const at = a.created_at ?? "";
   const bt = b.created_at ?? "";
@@ -642,10 +621,6 @@ export function rowTitle(s: SessionData): string {
   }
   if (lv === Liveness.LimitReached) {
     title = limitBadgePrefix(s) + title;
-  }
-  const recreate = rootRecreateNote(s);
-  if (recreate) {
-    title = `[${recreate}] ` + title;
   }
   if (archiveWarningText(s) !== "") {
     title = "[archive incomplete] " + title;
@@ -725,21 +700,6 @@ export function sessionWarningText(s: SessionData): string {
     .join(" · ");
 }
 
-/** Mirrors session.RootRecreateContext.Note (session/root_recreate.go): the short
- *  note a re-created root carries when it did not demonstrably come back on its
- *  prior conversation (#2629). The switch is exhaustive over the values af writes
- *  and returns "" for anything else, so a value a newer daemon adds renders no
- *  note rather than a guessed one. */
-export function rootRecreateNote(s: SessionData): string {
-  switch (s.root_recreate_context) {
-    case "fresh":
-      return "fresh context";
-    case "unknown":
-      return "context unknown";
-    default:
-      return "";
-  }
-}
 
 /** Mirrors ui/tree/render.go:limitBadgePrefix: "[limit] resets <t> " when a reset
  *  time is known, else a bare "[limit] ". */

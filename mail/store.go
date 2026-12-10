@@ -453,7 +453,7 @@ func (s *Store) markAck(id, recipient, kind string) error {
 			// durable.
 			if s.unsynced {
 				if err := s.syncFile(s.path); err != nil {
-					return fmt.Errorf("mail record written but durability unconfirmed: %w", err)
+					return fmt.Errorf("%w: %w", ErrDurabilityUnconfirmed, err)
 				}
 				s.unsynced = false
 			}
@@ -505,7 +505,7 @@ func (s *Store) appendLine(line []byte) (landed bool, err error) {
 	case n >= len(rec):
 		s.size += int64(n)
 		s.unsynced = true
-		return true, fmt.Errorf("mail record written but durability unconfirmed: %w", werr)
+		return true, fmt.Errorf("%w: %w", ErrDurabilityUnconfirmed, werr)
 	default:
 		if n > 0 {
 			// The link check goes ahead of os.Truncate, which follows a

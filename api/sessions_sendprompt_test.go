@@ -22,14 +22,17 @@ var sendPromptFlagNames = []string{"prompt", "create", "program", "all", "all-re
 
 // resetSendPromptState restores the pre-test flag values on cleanup and starts
 // the test from defaults, so package-level flag state never leaks between tests.
+// TMUX is cleared for the same reason the create helpers clear it (#8235 PR 3):
+// `send-prompt --create` claims the calling pane's session, and a suite run
+// inside an af pane must not resolve the real caller.
 func resetSendPromptState(t *testing.T) {
 	t.Helper()
+	t.Setenv("TMUX", "")
 	prevPrompt := sendPromptPromptFlag
 	prevProgram := sendPromptProgramFlag
 	prevCreate := sendPromptCreateFlag
 	prevAll := sendPromptAllFlag
 	prevAllRepos := sendPromptAllReposFlag
-	prevRoot := sendPromptIncludeRootFlag
 	prevRepo := repoFlag
 	t.Cleanup(func() {
 		clearSendPromptFlags()
@@ -38,7 +41,6 @@ func resetSendPromptState(t *testing.T) {
 		sendPromptCreateFlag = prevCreate
 		sendPromptAllFlag = prevAll
 		sendPromptAllReposFlag = prevAllRepos
-		sendPromptIncludeRootFlag = prevRoot
 		repoFlag = prevRepo
 	})
 	clearSendPromptFlags()
@@ -52,7 +54,6 @@ func clearSendPromptFlags() {
 	sendPromptCreateFlag = false
 	sendPromptAllFlag = false
 	sendPromptAllReposFlag = false
-	sendPromptIncludeRootFlag = false
 	for _, name := range sendPromptFlagNames {
 		if f := sessionsSendPromptCmd.Flags().Lookup(name); f != nil {
 			f.Changed = false

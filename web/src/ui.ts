@@ -52,7 +52,6 @@ import {
   canProposal,
   compareSessionsForRail,
   isArchived,
-  hasInFlightOp,
   isCreating,
   isRestoringLiveSession,
   idleReasonDetail,
@@ -173,13 +172,10 @@ export function isActionableSession(s: SessionData): s is ActionableSession {
 }
 
 /** Whether a row may be opened (selected into a pane, attached, walked by j/k).
- *  Every lifecycle-actionable row can. The reserved root agent can too, though the
- *  daemon withholds archive/restore from it by design (#5406), so lifecycle_action
- *  alone would leave a healthy root unclickable. Opening is deliberately
- *  separate from the lifecycle verbs: those stay keyed to isActionableSession, so
- *  root never grows an Archive or Restore control.
+ *  Every lifecycle-actionable row can. Opening is deliberately separate from the
+ *  lifecycle verbs: those stay keyed to isActionableSession.
  *
- *  Two kinds of rows open despite carrying no verb, and both still fail closed
+ *  One kind of row opens despite carrying no verb, and it still fails closed
  *  on the same durable causes that make any other row inert (#4394):
  *
  *   - a live session under its own RESTORE (#8053): OpRestoring withholds
@@ -190,12 +186,7 @@ export function isActionableSession(s: SessionData): s is ActionableSession {
  *     this predicate, so dropping the row here is what tore a live shell pane
  *     down mid-keystroke and swallowed the input typed into it. Every OTHER op
  *     either has no live pane yet or is ending the one it has (#6104), so it
- *     still fences the row.
- *
- *   - the reserved root agent (#5406): "openable unless an op is in flight or
- *     it is gone" (#6104): the optimistic kill/archive projection sets
- *     in_flight_op but not user_killed, and it clears the verbs that keep
- *     ordinary rows inert, so root must read the op itself. */
+ *     still fences the row. */
 export function isOpenableSession(s: SessionData): s is SessionData & { id: string } {
   if (isActionableSession(s)) {
     return true;
@@ -210,10 +201,7 @@ export function isOpenableSession(s: SessionData): s is SessionData & { id: stri
   ) {
     return false;
   }
-  if (isRestoringLiveSession(s)) {
-    return true;
-  }
-  return s.is_root === true && !hasInFlightOp(s);
+  return isRestoringLiveSession(s);
 }
 
 export type RetryActionPresentation = {
@@ -3459,7 +3447,6 @@ export class AppShell {
       managed.title,
       managed.lifecycle_action ?? null,
       managed.can_kill === true,
-      managed.is_root === true,
       this.pendingRestores?.has(managed.id) === true,
     ]);
     if (sig !== this.headActionSig) {

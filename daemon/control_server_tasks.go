@@ -8,6 +8,7 @@ package daemon
 import (
 	"context"
 	"fmt"
+	"net/http"
 
 	"github.com/sachiniyer/agent-factory/agentproto"
 	"github.com/sachiniyer/agent-factory/config"
@@ -98,19 +99,30 @@ func (s *controlServer) addTask(ctx context.Context, req AddTaskRequest, resp *A
 				s.manager.taskTargetMu.Unlock()
 			}
 		}()
-		repoID := taskRepoIDForValidation(req.Task.ProjectPath)
-		validation := s.manager.prepareTaskTargetValidation(
-			repoID, req.Task.TargetSession, req.Task.Enabled,
-		)
 		validate = func(candidate task.Task) error {
-			return s.manager.validateEnabledTaskTarget(candidate, validation)
+			return s.manager.validateEnabledTaskTarget(candidate)
 		}
 	}
 	// The sandbox owner is the daemon's credential, never the caller's:
 	// resetStoreOwnedFields clears any client-supplied value and AddTaskChecked
 	// re-stamps this one. An empty owner is an operator-created task.
 	owner, _ := sandboxOwner(ctx)
-	created, err := task.AddTaskChecked(req.Task, taskActor(ctx, req.Actor), validate, owner)
+	// addedBy is the session-side provenance a task-spawned session parents
+	// under (#8235 PR 3): the credential's owner for a sandbox add, else the
+	// caller's session claim — resolved against the daemon's own rows like a
+	// create's claim, never the client's bytes. An unresolved claim refuses
+	// the add rather than recording an operator add for a pane-side caller.
+	addedBy := owner
+	if addedBy == "" && req.SessionID != "" && s.manager != nil {
+		_, _, _, id, _, err := s.manager.resolveActionSession(req.SessionID, "", "")
+		if err != nil {
+			return &mailError{http.StatusNotFound, fmt.Sprintf(
+				"%s %q is not tracked by the daemon — it may have been killed or archived; run outside a session to add the task as the operator (%v)",
+				CreateCallerMissLead, req.SessionID, err)}
+		}
+		addedBy = id
+	}
+	created, err := task.AddTaskChecked(req.Task, taskActor(ctx, req.Actor), validate, owner, addedBy)
 	if targetLocked {
 		s.manager.taskTargetMu.Unlock()
 		targetLocked = false
@@ -185,23 +197,6 @@ func (s *controlServer) updateTask(ctx context.Context, req UpdateTaskRequest, r
 			legacyPath = existing.ProjectPath
 			legacyRepoID = taskRepoIDForValidation(legacyPath)
 		}
-		validationRepoID := existing.RepoID
-		if req.Update.ProjectPath != nil {
-			validationRepoID = taskRepoIDForValidation(*req.Update.ProjectPath)
-		} else if validationRepoID == "" {
-			validationRepoID = legacyRepoID
-		}
-		validationTarget := existing.TargetSession
-		if req.Update.TargetSession != nil {
-			validationTarget = *req.Update.TargetSession
-		}
-		validationEnabled := existing.Enabled
-		if req.Update.Enabled != nil {
-			validationEnabled = *req.Update.Enabled
-		}
-		validation := s.manager.prepareTaskTargetValidation(
-			validationRepoID, validationTarget, validationEnabled,
-		)
 		validateTargetRelationship := req.Update.Enabled != nil ||
 			req.Update.TargetSession != nil || req.Update.ProjectPath != nil
 		validate = func(candidate task.Task) (string, error) {
@@ -209,7 +204,7 @@ func (s *controlServer) updateTask(ctx context.Context, req UpdateTaskRequest, r
 				candidate.RepoID = legacyRepoID
 			}
 			if validateTargetRelationship {
-				if err := s.manager.validateEnabledTaskTarget(candidate, validation); err != nil {
+				if err := s.manager.validateEnabledTaskTarget(candidate); err != nil {
 					return "", err
 				}
 			}

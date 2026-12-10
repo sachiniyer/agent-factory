@@ -94,8 +94,8 @@ func (c *Client) RestoreSession(req daemon.RestoreSessionRequest) (string, error
 }
 
 // DeleteProject asks the daemon to delete a project (#1735): archive its live
-// sessions (restorable), tear down in-place ones, and drop its root_agents
-// opt-in. Returns the daemon's response (archived/killed counts).
+// sessions (restorable) and tear down in-place ones. Returns the daemon's
+// response (archived/killed counts).
 func (c *Client) DeleteProject(req daemon.DeleteProjectRequest) (daemon.DeleteProjectResponse, error) {
 	var resp daemon.DeleteProjectResponse
 	err := c.call("DeleteProject", req, &resp)
@@ -530,7 +530,7 @@ func (c *Client) RegisterAccount(agent, name string) (daemon.RegisterAccountResp
 
 // RegisterProject registers a git checkout as a durable project through the
 // daemon (#2456) — the single-writer path the TUI's add-project action routes
-// through, replacing the legacy in-process root_agents write. The path is
+// through. The path is
 // resolved on the daemon's filesystem. HTTP twin of RegisterProject.
 func (c *Client) RegisterProject(path string) (config.Project, error) {
 	return c.registerProject(daemon.RegisterProjectRequest{Path: path})

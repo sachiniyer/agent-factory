@@ -476,6 +476,9 @@ func TestSessionsSendPrompt_CreateRoutesThroughDeliverPrompt(t *testing.T) {
 	const title = "captain"
 	const prompt = "triage the new issue"
 
+	// --create claims the calling pane's session (#8235 PR 3): run it as a
+	// sessionless caller regardless of where the suite is executed.
+	t.Setenv("TMUX", "")
 	prevRepoFlag := repoFlag
 	repoFlag = repoRoot
 	prevCreate := sendPromptCreateFlag
@@ -795,19 +798,16 @@ func resetBroadcastFlags(t *testing.T) {
 	t.Helper()
 	prevAll := sendPromptAllFlag
 	prevAllRepos := sendPromptAllReposFlag
-	prevRoot := sendPromptIncludeRootFlag
 	prevCreate := sendPromptCreateFlag
 	prevRepo := repoFlag
 	t.Cleanup(func() {
 		sendPromptAllFlag = prevAll
 		sendPromptAllReposFlag = prevAllRepos
-		sendPromptIncludeRootFlag = prevRoot
 		sendPromptCreateFlag = prevCreate
 		repoFlag = prevRepo
 	})
 	sendPromptAllFlag = false
 	sendPromptAllReposFlag = false
-	sendPromptIncludeRootFlag = false
 	sendPromptCreateFlag = false
 }
 
@@ -919,10 +919,10 @@ func TestSessionsSendPrompt_BroadcastHonorsRepoScoping(t *testing.T) {
 	}
 }
 
-// TestSessionsSendPrompt_BroadcastExcludesRoot verifies the broadcast excludes
-// the reserved root session by default (#1106) and includes it only when
-// --include-root is passed.
-func TestSessionsSendPrompt_BroadcastExcludesRoot(t *testing.T) {
+// TestSessionsSendPrompt_BroadcastIncludesARootTitledSession pins #8247: a
+// session titled "root" is an ordinary session, so a broadcast delivers to it
+// like every other — no reserved-title exclusion, no --include-root opt-in.
+func TestSessionsSendPrompt_BroadcastIncludesARootTitledSession(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
 
@@ -939,7 +939,7 @@ func TestSessionsSendPrompt_BroadcastExcludesRoot(t *testing.T) {
 	}
 	raw, err := json.Marshal([]session.InstanceData{
 		{Title: "alpha", Status: session.Ready},
-		{Title: session.RootSessionTitle, Status: session.Ready},
+		{Title: "root", Status: session.Ready},
 	})
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
@@ -948,72 +948,32 @@ func TestSessionsSendPrompt_BroadcastExcludesRoot(t *testing.T) {
 		t.Fatalf("save: %v", err)
 	}
 
-	// Default: root excluded.
-	t.Run("excluded by default", func(t *testing.T) {
-		resetBroadcastFlags(t)
-		repoFlag = repoRoot
-		var got []string
-		prevSend := sendPromptViaDaemon
-		sendPromptViaDaemon = func(req daemon.SendPromptRequest) (session.PromptDeliveryStatus, error) {
-			got = append(got, req.Title)
-			return session.PromptDelivered, nil
-		}
-		defer func() { sendPromptViaDaemon = prevSend }()
+	resetBroadcastFlags(t)
+	repoFlag = repoRoot
+	var got []string
+	prevSend := sendPromptViaDaemon
+	sendPromptViaDaemon = func(req daemon.SendPromptRequest) (session.PromptDeliveryStatus, error) {
+		got = append(got, req.Title)
+		return session.PromptDelivered, nil
+	}
+	defer func() { sendPromptViaDaemon = prevSend }()
 
-		res, err := runBroadcastCmd(t, []string{"hello"})
-		if err != nil {
-			t.Fatalf("broadcast returned error: %v", err)
+	res, err := runBroadcastCmd(t, []string{"hello"})
+	if err != nil {
+		t.Fatalf("broadcast returned error: %v", err)
+	}
+	if res.Delivered != 2 {
+		t.Fatalf("delivered = %d, want 2 (alpha + root)", res.Delivered)
+	}
+	var sawRoot bool
+	for _, title := range got {
+		if title == "root" {
+			sawRoot = true
 		}
-		if len(got) != 1 || got[0] != "alpha" {
-			t.Fatalf("delivered to %v, want only [alpha]", got)
-		}
-		if res.Delivered != 1 || res.Skipped != 1 {
-			t.Fatalf("counts = delivered %d / skipped %d, want 1/1", res.Delivered, res.Skipped)
-		}
-		var rootSkipped bool
-		for _, r := range res.Results {
-			if r.Title == session.RootSessionTitle {
-				if r.Status != "skipped" {
-					t.Fatalf("root status = %q, want skipped", r.Status)
-				}
-				rootSkipped = true
-			}
-		}
-		if !rootSkipped {
-			t.Fatalf("root session missing from results: %+v", res.Results)
-		}
-	})
-
-	// --include-root: root also gets the prompt.
-	t.Run("included with flag", func(t *testing.T) {
-		resetBroadcastFlags(t)
-		repoFlag = repoRoot
-		sendPromptIncludeRootFlag = true
-		var got []string
-		prevSend := sendPromptViaDaemon
-		sendPromptViaDaemon = func(req daemon.SendPromptRequest) (session.PromptDeliveryStatus, error) {
-			got = append(got, req.Title)
-			return session.PromptDelivered, nil
-		}
-		defer func() { sendPromptViaDaemon = prevSend }()
-
-		res, err := runBroadcastCmd(t, []string{"hello"})
-		if err != nil {
-			t.Fatalf("broadcast returned error: %v", err)
-		}
-		if res.Delivered != 2 {
-			t.Fatalf("delivered = %d, want 2 (alpha + root)", res.Delivered)
-		}
-		var sawRoot bool
-		for _, title := range got {
-			if title == session.RootSessionTitle {
-				sawRoot = true
-			}
-		}
-		if !sawRoot {
-			t.Fatalf("--include-root did not deliver to root; delivered to %v", got)
-		}
-	})
+	}
+	if !sawRoot {
+		t.Fatalf("the broadcast did not deliver to the session titled root; delivered to %v", got)
+	}
 }
 
 // TestSessionsSendPrompt_BroadcastToleratesLost verifies best-effort delivery:
@@ -1277,20 +1237,16 @@ func TestSessionsSendPrompt_BroadcastFlagWithoutAll(t *testing.T) {
 	cases := []struct {
 		name       string
 		allRepos   bool
-		includeRT  bool
 		args       []string
 		wantSubstr []string
 	}{
-		{"all-repos, one arg", true, false, []string{"prompt"}, []string{"--all-repos", "--all"}},
-		{"all-repos, two args", true, false, []string{"title", "prompt"}, []string{"--all-repos", "--all"}},
-		{"include-root, one arg", false, true, []string{"prompt"}, []string{"--include-root", "--all"}},
-		{"both flags", true, true, []string{"prompt"}, []string{"--all-repos and --include-root", "--all"}},
+		{"all-repos, one arg", true, []string{"prompt"}, []string{"--all-repos", "--all"}},
+		{"all-repos, two args", true, []string{"title", "prompt"}, []string{"--all-repos", "--all"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			resetBroadcastFlags(t)
 			sendPromptAllReposFlag = tc.allRepos
-			sendPromptIncludeRootFlag = tc.includeRT
 
 			// Exercise the command's Args validator directly — this is the hook
 			// cobra runs before RunE, and where the generic arity error would

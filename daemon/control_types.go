@@ -88,86 +88,37 @@ type CreateSessionRequest struct {
 	// Host picks a listed host (the global `hosts` table) for the session — the
 	// `--host` create flag. It selects the ssh runtime; empty means no pick.
 	Host string `json:"host,omitempty"`
-
-	// allowReserved lets the daemon's own root-agent ensure loop (#1106)
-	// create the reserved "root" title that reserveCreate rejects for
-	// everyone else. Deliberately unexported: net/rpc's gob encoding skips
-	// unexported fields, so no RPC client (TUI, CLI, API) can ever set it —
-	// only in-process daemon code can.
-	allowReserved bool
-
-	// rootCommitGuard, when set, is the root-agent create's commit check
-	// (rootCommitRefusalLocked). reserveCreate runs it under m.mu right after
-	// its delete-fence check and before it reserves the title — the section
-	// DeleteProject's fence installation is serialized against — so a root
-	// create whose carry a delete retired while it was in flight never commits
-	// (#7182). Unexported for allowReserved's reason.
-	rootCommitGuard func() error
-
-	// recreateOutcome, when set on a heal's create, receives what its launch
-	// did to the carried conversation: the classification the replacement's
-	// note was made from (Instance.NoteRecreateContext), so the daemon's log
-	// line reports the same answer the row shows (#7226 review R1). Unexported
-	// for allowReserved's reason.
-	recreateOutcome *session.RootRecreateContext
-
-	// resumeConversation carries a reaped record's provider conversation into its
-	// replacement (#2616). Set only by the root-agent ensure loop, which — unlike
-	// the general Lost-restore path — replaces the record rather than re-spawning
-	// into it, and would otherwise drop the one field that cannot be rebuilt.
-	//
-	// Unexported for the same reason as allowReserved: gob skips unexported
-	// fields, so no RPC client can hand the daemon a conversation id to launch a
-	// session on. Which conversation a session resumes is an assertion the daemon
-	// makes from its own records, never a claim a client gets to make — a
-	// settable one would let any caller point a new session at another session's
-	// transcript.
-	resumeConversation session.AgentConversationData
-
-	// restoreTabs carries a reaped record's tab roster into its replacement
-	// (#2628), the second thing the root-agent heal drops by replacing the record
-	// rather than re-spawning into it. The general Lost-restore path reconnects
-	// every persisted tab by name; without this, a root with a terminal, process,
-	// web, or editor tab comes back with a one-row tab strip after a tmux outage.
-	//
-	// Unexported for the same reason as resumeConversation: gob skips unexported
-	// fields, so no RPC client can hand the daemon a tab roster to launch a
-	// session with. Which tabs a session comes up with is either a create's own
-	// default (just the agent tab, #1100) or something the daemon rebuilds from
-	// its OWN records — never a list a client gets to inject, which would let a
-	// caller spawn arbitrary commands and proxy targets under a new session.
-	restoreTabs []session.TabData
+	// SessionID is the caller's session claim: the stable id of the af session
+	// whose pane the create ran inside (#8235 PR 3). The daemon resolves it
+	// exactly like the mail sender (resolveActionSession, the same resolution
+	// resolveMailCaller applies) and stamps the resolved session as the new
+	// session's parent — an unresolved claim refuses the create rather than
+	// silently landing it top-level. Exported and JSON-carried because it is a
+	// CLAIM inside the local trust model: the daemon resolves it against its
+	// own records, and the tree it feeds grants no authority (hierarchy.md) —
+	// claiming another session only re-points provenance the caller could
+	// name outright with Parent below.
+	SessionID string `json:"session_id,omitempty"`
+	// Parent overrides the identity-stamped parent — the `--parent` flag: the
+	// title of a session in the new session's project, or "none" to force it
+	// top-level. Empty means "stamp from the creator" — the SessionID claim,
+	// the task's added_by for a TaskID spawn, the sandbox credential's owner.
+	// Exported like SessionID: it names WHICH session should parent this one,
+	// which is a request, not an identity — the daemon's checks (the named
+	// session exists in this project, the link creates no cycle) are what make
+	// it legal, and a same-project parent is the only shape it can produce.
+	Parent string `json:"parent,omitempty"`
+	// ReportTo overrides the stamped completion-mail address — the
+	// `--report-to` flag: a concrete mail recipient under PR 2's rules
+	// (mail.ValidateRecipient — a session title in this project, root, or
+	// human). Empty defaults to the parent's title, or "human" when the
+	// session is top-level.
+	ReportTo string `json:"report_to,omitempty"`
 
 	// createdBySandbox is the session whose sandbox callback credential asked for
 	// this create (#5571 W7.8). Unexported, so no client can send or forge it: the
 	// scoped create stamps it from the credential that admitted the request.
 	createdBySandbox string
-
-	// replacesReapedRecord marks the create as a HEAL rather than a new session
-	// (#2629), so the launch can mark a root that did not come back on its prior
-	// conversation. It is separate from the two carries above because the heal
-	// that most needs the marker — a reaped root with no recorded conversation at
-	// all — carries nothing, and is otherwise indistinguishable from a first-ever
-	// create.
-	//
-	// Unexported like its siblings. A client-settable "this replaces a reaped
-	// record" would let a caller stamp an ordinary session with a notice about a
-	// history loss that never happened.
-	replacesReapedRecord bool
-
-	// pendingRecreateNotice carries an UNACKNOWLEDGED re-create notice from the
-	// record the heal just reaped (#2629), so a second tmux death before anyone
-	// opened the pane cannot erase the warning about the first. Unexported like
-	// its siblings: a client-settable one would let a caller stamp any session
-	// with a history-loss warning.
-	pendingRecreateNotice session.RootRecreateContext
-
-	// configSnapshot is the project config the root heal read BEFORE it reaped
-	// the dead root's record (#7084): the create answers every instance-scoped
-	// config read from it, so it cannot refuse on an unknown config after the
-	// carried conversation and tab roster are already gone. Unexported like its
-	// siblings — it is daemon state, never a client's.
-	configSnapshot *session.RestoreContext
 }
 
 type CreateSessionResponse struct {
@@ -374,6 +325,12 @@ type DeliverPromptRequest struct {
 	// leave it false so an explicit, user-initiated send always lands
 	// immediately.
 	DeferWhileAttached bool `json:"defer_while_attached,omitempty"`
+	// SessionID is the caller's session claim, same shape and resolution as
+	// CreateSessionRequest.SessionID (#8235 PR 3): when this call auto-creates
+	// its target (af sessions send-prompt --create), the create hangs under the
+	// claimed session rather than landing top-level. Ignored when the prompt
+	// lands in an existing session.
+	SessionID string `json:"session_id,omitempty"`
 }
 
 // DeliverPromptResponse reports how the prompt was handled. Status is "started"

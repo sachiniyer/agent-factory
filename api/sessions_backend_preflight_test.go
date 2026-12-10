@@ -72,6 +72,9 @@ func stubCreate(t *testing.T) **daemon.CreateSessionRequest {
 // measuring.
 func setCreateFlags(t *testing.T, name, repo, backend string) {
 	t.Helper()
+	// See setSessionsCreateFlags: the create's session claim must not resolve
+	// a caller's pane identity when the suite runs inside an af session.
+	t.Setenv("TMUX", "")
 	prevName, prevPrompt, prevProgram, prevBackend := createNameFlag, createPromptFlag, createProgramFlag, createBackendFlag
 	prevHere, prevInPlace, prevRepo := createHereFlag, createInPlaceFlag, repoFlag
 	createNameFlag, createPromptFlag, createProgramFlag, createBackendFlag = name, "", "", backend

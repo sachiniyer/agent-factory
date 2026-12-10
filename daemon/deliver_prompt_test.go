@@ -16,7 +16,6 @@ import (
 	"github.com/sachiniyer/agent-factory/internal/shellsuggest"
 	"github.com/sachiniyer/agent-factory/internal/testguard"
 	"github.com/sachiniyer/agent-factory/session"
-	sessiongit "github.com/sachiniyer/agent-factory/session/git"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1031,50 +1030,69 @@ func TestIsConcurrentCreateErr(t *testing.T) {
 	}
 }
 
-// TestDeliverPrompt_RootTargetWaitsForRecreationThenSends is the #1223
-// regression: a watch/monitor delivery to the daemon-managed root agent whose
-// tmux is momentarily absent (being re-materialized by the ensure loop) must
-// NOT fall through to auto-create — which the reserved-name guard rejects,
-// dropping the event with a misleading "pick another name" error. It must wait
-// for root to come back and then send into it, mirroring the concurrent-create
-// retry.
-func TestDeliverPrompt_RootTargetWaitsForRecreationThenSends(t *testing.T) {
+// TestDeliverPrompt_RootTargetWaitsForConcurrentCreateThenSends pins the #8247
+// delivery property: "root" is an ordinary title, so a delivery racing an
+// outside creator's reservation drops into the same wait-then-send path any
+// titled session gets — deliveries to root keep landing.
+func TestDeliverPrompt_RootTargetWaitsForConcurrentCreateThenSends(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
 	rec := installRecordingBackend(t)
 	repoPath := setupControlRepo(t)
-	// The repo is opted into a root agent, so the ensure loop owns "root".
-	manager, err := NewManager(rootTestConfig(repoPath, config.RootAgentConfig{}))
+	repo, err := config.RepoFromPath(repoPath)
+	if err != nil {
+		t.Fatalf("RepoFromPath: %v", err)
+	}
+	manager, err := NewManager(config.DefaultConfig())
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
 
-	// Root's tmux is momentarily absent. A short while into the delivery's wait,
-	// the ensure loop re-materializes it in place (allowReserved, as the daemon's
-	// own ensure path does). The delivery must then send into it.
+	// "root" is an ordinary title (#8247): an outside creator has RESERVED it
+	// but not yet finished creating the instance, so DeliverPrompt's
+	// reserveCreate sees a concurrent create and delivery drops into
+	// waitForTargetSession.
+	key := daemonInstanceKey(repo.ID, "root")
+	manager.mu.Lock()
+	manager.reservedTitles[key] = struct{}{}
+	manager.mu.Unlock()
+
+	var wg sync.WaitGroup
+	var status string
+	var deliverErr error
+	wg.Add(1)
 	go func() {
-		time.Sleep(50 * time.Millisecond)
-		if _, err := manager.CreateSession(context.Background(), CreateSessionRequest{
-			Title:         session.RootSessionTitle,
-			RepoPath:      repoPath,
-			Program:       "claude",
-			InPlace:       true,
-			allowReserved: true,
-		}); err != nil {
-			t.Errorf("background root (re-)create: %v", err)
-		}
+		defer wg.Done()
+		status, deliverErr = manager.DeliverPrompt(DeliverPromptRequest{
+			Title:    "root",
+			RepoPath: repoPath,
+			Program:  "claude",
+			Prompt:   "monitor-event",
+		})
 	}()
 
-	status, err := manager.DeliverPrompt(DeliverPromptRequest{
-		Title:    session.RootSessionTitle,
-		RepoPath: repoPath,
-		Program:  "claude",
-		Prompt:   "monitor-event",
-	})
+	// A short while into the delivery's wait, the outside creator finishes:
+	// register the instance (recording backend) and drop the reservation.
+	time.Sleep(100 * time.Millisecond)
+	inst, err := session.NewInstance(session.InstanceOptions{Title: "root", Path: repoPath, Program: "claude"})
 	if err != nil {
-		t.Fatalf("delivery to a momentarily-absent root must defer-then-send, not error: %v", err)
+		t.Fatalf("NewInstance: %v", err)
+	}
+	inst.SetBackend(recordingBackend{readyFakeBackend{session.NewFakeBackend()}, rec})
+	inst.SetStartedForTest(true)
+	inst.SetStatusForTest(session.Running)
+	seedDiskInstance(t, repo.ID, "root", repoPath)
+	manager.mu.Lock()
+	manager.instances[key] = inst
+	delete(manager.reservedTitles, key)
+	manager.mu.Unlock()
+
+	wg.Wait()
+
+	if deliverErr != nil {
+		t.Fatalf("delivery to a momentarily-absent root must wait-then-send, not error: %v", deliverErr)
 	}
 	if status != "sent" {
-		t.Fatalf("expected status \"sent\" (delivered into the re-materialized root), got %q", status)
+		t.Fatalf("expected status \"sent\" (delivered into the materialized root), got %q", status)
 	}
 
 	// The event landed in the root session, not dropped.
@@ -1082,19 +1100,26 @@ func TestDeliverPrompt_RootTargetWaitsForRecreationThenSends(t *testing.T) {
 	if len(got) != 1 || got[0] != "monitor-event" {
 		t.Fatalf("expected the monitor event delivered into root, got %v", got)
 	}
-	if findRootInstance(t, manager, repoPath) == nil {
-		t.Fatalf("root instance should be registered after recreation")
+	manager.mu.Lock()
+	registered := manager.instances[key]
+	manager.mu.Unlock()
+	if registered == nil {
+		t.Fatalf("root instance should be registered after the concurrent create finishes")
 	}
 }
 
-// TestDeliverPrompt_RootTargetAbsentSurfacesAccurateError pins the accurate-
-// error half of #1223: when the root does not come back within the wait bound,
-// the delivery surfaces a "being recreated" error rather than the misleading
-// reserved-name / "pick another name" one, and no event is delivered.
-func TestDeliverPrompt_RootTargetAbsentSurfacesAccurateError(t *testing.T) {
+// TestDeliverPrompt_AbsentTargetTimeoutIsPreFlight pins the generic wait bound:
+// a target whose concurrent create never finishes drops the delivery with a
+// timeout that still carries notDeliveredMarker, so the watcher refunds the
+// rate slot (#2501) rather than leaking the event's budget.
+func TestDeliverPrompt_AbsentTargetTimeoutIsPreFlight(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
 	rec := installRecordingBackend(t)
 	repoPath := setupControlRepo(t)
+	repo, err := config.RepoFromPath(repoPath)
+	if err != nil {
+		t.Fatalf("RepoFromPath: %v", err)
+	}
 
 	// Bound the wait tightly so the timeout path is exercised fast, not the real
 	// 30s. Restore after the test.
@@ -1102,136 +1127,32 @@ func TestDeliverPrompt_RootTargetAbsentSurfacesAccurateError(t *testing.T) {
 	targetDeliverWait = 150 * time.Millisecond
 	t.Cleanup(func() { targetDeliverWait = origWait })
 
-	manager, err := NewManager(rootTestConfig(repoPath, config.RootAgentConfig{}))
-	if err != nil {
-		t.Fatalf("NewManager: %v", err)
-	}
-
-	// Root never comes back during this delivery (no ensure/create fires).
-	_, err = manager.DeliverPrompt(DeliverPromptRequest{
-		Title:    session.RootSessionTitle,
-		RepoPath: repoPath,
-		Program:  "claude",
-		Prompt:   "monitor-event",
-	})
-	if err == nil {
-		t.Fatal("expected an error when root does not return within the wait bound")
-	}
-	if !strings.Contains(err.Error(), "being recreated") {
-		t.Fatalf("expected an accurate \"being recreated\" error, got: %v", err)
-	}
-	if strings.Contains(err.Error(), "reserved") || strings.Contains(err.Error(), "pick another name") {
-		t.Fatalf("must NOT surface the misleading reserved-name error for a root target, got: %v", err)
-	}
-	if got := rec.snapshot(); len(got) != 0 {
-		t.Fatalf("no event should be delivered on the timeout path, got %v", got)
-	}
-}
-
-// TestDeliverPrompt_ReservedRootUnconfiguredStillRejected pins that the #1223
-// special-case is narrow: a delivery to the reserved "root" title on a repo
-// that is NOT opted into root_agents still gets the reserved-name error — the
-// ensure loop will never materialize a root there, so waiting would be pointless
-// and the actionable "add it to root_agents" guidance must remain.
-func TestDeliverPrompt_ReservedRootUnconfiguredStillRejected(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
-	installRecordingBackend(t)
-	repoPath := setupControlRepo(t)
-
-	// No root_agents entry for this repo.
 	manager, err := NewManager(config.DefaultConfig())
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
 
-	start := time.Now()
+	// The outside creator never finishes: the reservation stays held, the
+	// session never materializes, and the wait elapses.
+	key := daemonInstanceKey(repo.ID, "root")
+	manager.mu.Lock()
+	manager.reservedTitles[key] = struct{}{}
+	manager.mu.Unlock()
+
 	_, err = manager.DeliverPrompt(DeliverPromptRequest{
-		Title:    session.RootSessionTitle,
+		Title:    "root",
 		RepoPath: repoPath,
 		Program:  "claude",
 		Prompt:   "monitor-event",
 	})
-	elapsed := time.Since(start)
 	if err == nil {
-		t.Fatal("expected the reserved-name error for an unconfigured root target")
+		t.Fatal("expected an error when the target does not materialize within the wait bound")
 	}
-	if !strings.Contains(err.Error(), "reserved") {
-		t.Fatalf("expected the reserved-name error, got: %v", err)
+	if !strings.Contains(err.Error(), "timed out waiting for target session") {
+		t.Fatalf("expected the wait timeout, got: %v", err)
 	}
-	// It must fail fast (the create path), not wait out the root recreation bound.
-	if elapsed > 5*time.Second {
-		t.Errorf("unconfigured reserved-root delivery took %v; must fail fast, not wait for a root that will never come", elapsed)
-	}
-}
-
-// TestDeliverPrompt_DeletedProjectRootStillRejected pins #1835: a project
-// deleted at runtime suppresses its root agent for the rest of the daemon's
-// life, so a delivery to the reserved "root" title must be treated exactly like
-// the unconfigured case above — fail fast with the reserved-name error. The
-// in-memory root_agents config is immutable and still lists the deleted repo, so
-// consulting it alone would wait out the recreation bound for a root the ensure
-// loop will never bring back, then blame the delay on a recreation that is not
-// happening.
-func TestDeliverPrompt_DeletedProjectRootStillRejected(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
-	installRecordingBackend(t)
-	repoPath := setupControlRepo(t)
-
-	// Bound the wait well under the real 30s: a regression waits it out in full,
-	// so this is what separates a fast rejection from a pointless wait.
-	origWait := targetDeliverWait
-	targetDeliverWait = 2 * time.Second
-	t.Cleanup(func() { targetDeliverWait = origWait })
-
-	manager, err := NewManager(rootTestConfig(repoPath, config.RootAgentConfig{}))
-	if err != nil {
-		t.Fatalf("NewManager: %v", err)
-	}
-	manager.ensureRootAgentsAndWait()
-	root := findRootInstance(t, manager, repoPath)
-	if root == nil {
-		t.Fatal("root should materialize before the project is deleted")
-	}
-	// The fake backend skips Provision, which is what attaches the in-place
-	// (external) worktree in production. Restore it so DeleteProject routes the
-	// root down its real tear-down path instead of trying to archive it.
-	gw, _, err := sessiongit.NewGitWorktreeInPlace(repoPath)
-	if err != nil {
-		t.Fatalf("NewGitWorktreeInPlace: %v", err)
-	}
-	root.SetGitWorktreeForTest(gw)
-
-	if _, err := manager.DeleteProject(DeleteProjectRequest{RepoPath: repoPath}); err != nil {
-		t.Fatalf("DeleteProject: %v", err)
-	}
-	if findRootInstance(t, manager, repoPath) != nil {
-		t.Fatal("the deleted project's root should be gone before the delivery under test")
-	}
-
-	start := time.Now()
-	_, err = manager.DeliverPrompt(DeliverPromptRequest{
-		Title:    session.RootSessionTitle,
-		RepoPath: repoPath,
-		Program:  "claude",
-		Prompt:   "monitor-event",
-	})
-	elapsed := time.Since(start)
-	if err == nil {
-		t.Fatal("expected a refusal for a deleted project's root target")
-	}
-	// Since #3264 the refusal names its cause instead of falling through to
-	// the reserved-name guard, whose "add it to root_agents" advice pointed at
-	// an opt-in the delete had just removed.
-	if !strings.Contains(err.Error(), "will not materialize") || !strings.Contains(err.Error(), "was deleted this daemon run") {
-		t.Fatalf("expected the cause-bearing refusal for a deleted project's root target, got: %v", err)
-	}
-	// The root is permanently suppressed, not coming back — saying otherwise
-	// sends the user looking for a recreation that will never happen.
-	if strings.Contains(err.Error(), "being recreated") {
-		t.Fatalf("a deleted project's root is not being recreated; error must not claim it is, got: %v", err)
-	}
-	if elapsed > targetDeliverWait/2 {
-		t.Errorf("deleted-project root delivery took %v; must fail fast, not wait out the %v recreation bound", elapsed, targetDeliverWait)
+	if got := rec.snapshot(); len(got) != 0 {
+		t.Fatalf("no event should be delivered on the timeout path, got %v", got)
 	}
 }
 

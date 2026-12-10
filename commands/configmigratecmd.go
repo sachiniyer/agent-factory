@@ -53,17 +53,18 @@ converted to config.toml on the way in, exactly as any af start would convert it
 
 Running it twice is safe: the second run finds nothing to migrate.
 
-root_agents is migrated entry by entry, not as one key. Every entry whose
-path is already a registered project moves into that project's personal
-[root_agent]: the leaves the effective profile needs (an empty entry means
-enabled, plus an optional program) are written when the project's own profile
-does not already produce the identical result, and the legacy entry is
-dropped. The resolved profile is compared before and after, so a project that
-was enabled stays enabled and one that was disabled stays disabled. Entries
-for paths that are not registered projects are reported and left exactly
-where they are — registering a project is durable state this file's migration
-does not get to invent — and so is any entry that cannot be proven safe to
-move, with the cause named beside it.
+It also deletes the config keys of REMOVED features. Today that is the root
+agent's root_agents and [root_agent] tables (#8247): nothing reads them any
+more, so the migration excises the whole table in whatever spelling it was
+written and reports the removal alongside the moves. The same removal runs
+across every reachable personal per-project config — a [root_agent] table
+there is stripped too, and a personal file left holding nothing else is
+deleted (its backup kept beside it), since the personal loader's own rule is
+that an emptied file does not stay behind. A personal file that is a symlink
+is never followed for deletion: the link itself is removed and the file it
+pointed at is left byte-identical — af stops reading it, so any keys it still
+holds are inert — with the backup kept beside the link inside the project
+registry.
 
 One thing it will not do:
 
@@ -86,12 +87,56 @@ host to migrate that host.`,
 		if err != nil {
 			return jsonWrapError(cmd, configJSONFlag, err)
 		}
+		personal, err := config.MigrateProjectPersonalConfigs()
+		if err != nil {
+			return jsonWrapError(cmd, configJSONFlag, err)
+		}
+		result.Personal = personal
 		if configJSONFlag {
 			return apiproto.WriteEnvelope(cmd.OutOrStdout(), apiproto.Success(result))
 		}
 		writeMigrationReport(cmd.OutOrStdout(), result)
+		writePersonalMigrationReport(cmd.OutOrStdout(), personal)
 		return nil
 	},
+}
+
+// writePersonalMigrationReport renders the personal per-project half of the
+// run: only files the migration touched (or could not) are named — a clean
+// file says nothing, since a project list can be long and the reader asked
+// about warnings, not a census.
+func writePersonalMigrationReport(w io.Writer, results []config.PersonalConfigMigration) {
+	if len(results) == 0 {
+		return
+	}
+	changed, failed, clean := 0, 0, 0
+	for _, pm := range results {
+		switch {
+		case pm.Err != "":
+			failed++
+			fmt.Fprintf(w, "\n%s — could not migrate (its warning stays; repair the cause and run it again): %s\n", prettyPath(pm.Result.Path), pm.Err)
+		case pm.Result.DeletedFile:
+			changed++
+			if pm.Result.RemovedLinkTarget != "" {
+				fmt.Fprintf(w, "\n%s — held only removed keys; removed the link · %s was left untouched · backup %s\n",
+					prettyPath(pm.Result.Path), prettyPath(pm.Result.RemovedLinkTarget), prettyPath(pm.Result.Backup))
+			} else {
+				fmt.Fprintf(w, "\n%s — held only removed keys; deleted · backup %s\n", prettyPath(pm.Result.Path), prettyPath(pm.Result.Backup))
+			}
+		case pm.Result.Changed():
+			changed++
+			fmt.Fprintf(w, "\n%s — migrated %s", prettyPath(pm.Result.Path), pluralKeys(len(pm.Result.Migrated)))
+			if len(pm.Result.Removed) > 0 {
+				fmt.Fprintf(w, " and removed %s", pluralKeys(len(pm.Result.Removed)))
+			}
+			fmt.Fprintf(w, " · backup %s\n", prettyPath(pm.Result.Backup))
+		default:
+			clean++
+		}
+	}
+	if changed == 0 && failed == 0 {
+		fmt.Fprintf(w, "\nnothing to migrate in %d personal project config(s)\n", clean)
+	}
 }
 
 // writeMigrationReport renders a finished migration for a human: what moved,
@@ -106,11 +151,11 @@ func writeMigrationReport(w io.Writer, result *config.MigrationResult) {
 	if !result.Changed() {
 		fmt.Fprintf(w, "nothing to migrate in %s\n", path)
 	} else {
-		moved := pluralKeys(len(result.Migrated))
-		if len(result.MigratedRootAgents) > 0 {
-			moved += " and " + pluralRootAgents(len(result.MigratedRootAgents))
+		moved := "migrated " + pluralKeys(len(result.Migrated))
+		if len(result.Removed) > 0 {
+			moved += " and removed " + pluralKeys(len(result.Removed))
 		}
-		fmt.Fprintf(w, "migrated %s in %s · backup %s\n\n", moved, path, prettyPath(result.Backup))
+		fmt.Fprintf(w, "%s in %s · backup %s\n\n", moved, path, prettyPath(result.Backup))
 		for _, migrated := range result.Migrated {
 			if migrated.Redundant {
 				fmt.Fprintf(w, "  %s → dropped · %s already carried the same value\n", migrated.From, migrated.To)
@@ -118,21 +163,8 @@ func writeMigrationReport(w io.Writer, result *config.MigrationResult) {
 			}
 			fmt.Fprintf(w, "  %s → %s\n", migrated.From, migrated.To)
 		}
-		for _, migrated := range result.MigratedRootAgents {
-			if migrated.PersonalWritten {
-				fmt.Fprintf(w, "  root_agents['%s'] → %s · wrote its personal [root_agent] at %s\n",
-					migrated.Path, migrated.ProjectID, prettyPath(migrated.PersonalConfig))
-				continue
-			}
-			fmt.Fprintf(w, "  root_agents['%s'] → %s · its personal [root_agent] already carried the profile — dropped\n",
-				migrated.Path, migrated.ProjectID)
-		}
-		if len(result.MigratedRootAgents) > 0 {
-			// The resolved profile is compared before and after, so the daemon's
-			// frozen-at-start root-agent configuration already matches: this is
-			// the one migration that changes behavior for nothing, running or
-			// not (#6957).
-			fmt.Fprintf(w, "\nthe effective root-agent profile of each migrated project is identical — a running daemon already ensures the same roots, so no restart is needed\n")
+		for _, removed := range result.Removed {
+			fmt.Fprintf(w, "  %s → removed · the feature is gone (#8247); the key was inert\n", removed)
 		}
 		// The summary goes ABOVE the diff, not below it. A moved key renders as a
 		// removed line and an added one, and the surrounding lines can shift with
@@ -166,15 +198,6 @@ func pluralKeys(n int) string {
 		return "1 key"
 	}
 	return fmt.Sprintf("%d keys", n)
-}
-
-// pluralRootAgents is pluralKeys for the root_agents map: a count of entries,
-// one per path, rather than of top-level keys.
-func pluralRootAgents(n int) string {
-	if n == 1 {
-		return "1 root_agents entry"
-	}
-	return fmt.Sprintf("%d root_agents entries", n)
 }
 
 func init() {

@@ -410,21 +410,18 @@ func (i *Instance) setLaunchStartedOnCarried(started bool) {
 }
 
 // planCreateConversation decides which conversation a launch comes up on.
-// A create carrying a previous record's conversation (#2616 — the root agent's
-// reap-and-recreate, the one heal that replaces the record instead of
-// re-spawning into it) resumes that conversation, exactly as
-// LocalBackend.respawn does for every other recovered session. Everything else
-// falls through to the ordinary fresh-injection plan, so no normal create
-// changes shape.
+// A create carrying a previous record's conversation resumes that conversation,
+// exactly as LocalBackend.respawn does for every other recovered session.
+// Everything else falls through to the ordinary fresh-injection plan, so no
+// normal create changes shape.
 //
 // The carry is honored only when the resolved command can actually express it.
 // ResumeProgramWithConversationID refuses when the recorded agent is not the one
-// the program will run (a root handed off to another agent, or a root_agents
-// program repointed) and when the command already pins its own
-// resume/session-id flag — both cases where forcing a resume would hand an id to
-// a provider that has never heard of it. Falling back to a fresh agent there is
-// the correct outcome; ensureRootAgent reports which of the two happened rather
-// than letting them read alike.
+// the program will run (a session handed off to another agent, or a repointed
+// program) and when the command already pins its own resume/session-id flag —
+// both cases where forcing a resume would hand an id to a provider that has
+// never heard of it. Falling back to a fresh agent there is the correct
+// outcome.
 //
 // freshID is the id a conversation that is not carried starts on, and each
 // caller states it. Only an instance's FIRST launch may pass the instance id:

@@ -159,11 +159,10 @@ The default has these properties:
   unlisted SSH create drops a *default* account with a logged warning and runs
   on the target's own credentials rather than refusing a preference nobody
   typed (an explicit `--account` is still refused there).
-- **A project's always-on `root` agent is deliberately not scoped by it.** Its
-  command comes from `[root_agent]` rather than an agent name, and a preference
-  set about ordinary creates must not be able to stop a project's guaranteed
-  session from starting. Scoping a root belongs beside the program it already
-  names.
+- **A project's `root` session is scoped like any other.** The root agent was
+  removed in [#8247](https://github.com/sachiniyer/agent-factory/issues/8247):
+  `root` is an ordinary title, and a preference set about ordinary creates
+  applies to it.
 
 Set it globally (`af config set default_accounts.codex work`, no `--project`) for
 a default everywhere. It is rejected from a repository's checked-in
@@ -952,7 +951,7 @@ tried to carry the conversation and why it could not, when:
   one it resumed (af follows a Codex session to a thread it starts with `/new`
   or resumes with `/resume`, so the swap carries the thread it followed). This
   applies only in a worktree af created for the session: in your own checkout
-  (`--here`, an adopted worktree, the root agent) your own agent files
+  (`--here` or an adopted worktree) your own agent files
   conversations there too, so a newer one says nothing about the session and
   af carries the recorded one, as a restore resumes it. For a worktree reached
   through a symlink, Claude can file conversations under the path as given or

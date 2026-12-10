@@ -9,7 +9,7 @@ import (
 // delete stamps: the transition counter, the per-repo last-seen sample, and the
 // single refusal every fence arm returns. Split from manager_create.go (#1145
 // file-length lint) along that concern — the fence's consumers live in
-// deleteproject.go, restore.go, rootagent_carry.go, prune_apply.go, and
+// deleteproject.go, restore.go, prune_apply.go, and
 // archive_restore.go, not in create alone.
 
 // stampProjectDeleteLocked records that this repo's delete fence just changed

@@ -419,9 +419,6 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 			return "", fmt.Errorf("cannot restore: %w", err)
 		}
 	}
-	if session.IsReservedTitle(instance.Title) {
-		return "", fmt.Errorf("cannot manually restore reserved session %q", title)
-	}
 	if !instance.Capabilities().Recover {
 		return "", fmt.Errorf("cannot restore remote session %q: reconnect is not supported", title)
 	}

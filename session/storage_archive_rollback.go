@@ -137,6 +137,10 @@ func (d InstanceData) ForStorage() InstanceData {
 	d.IsRoot = false
 	d.ModelChange = nil
 	d.IdleReason = IdleReasonNone
+	// The same derived-at-read class as IsRoot: Parent is ParentID resolved
+	// to a title against the read's own row set, so persisting it would store
+	// a stale answer — a killed parent's title would read back as present.
+	d.Parent = ""
 	// Derived from the backend on every snapshot, exactly like CanKill above, so
 	// persisting them stores a stale answer that a restart would recompute anyway —
 	// and these carry long, versioned refusal PROSE, which would sit in every

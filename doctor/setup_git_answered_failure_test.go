@@ -11,9 +11,9 @@ import (
 	"github.com/sachiniyer/agent-factory/config"
 )
 
-// The #3794 twin: the daemon's equivalent site (daemon/rootagent_repoprobe.go,
-// commit 71e09ae4) was fixed for this class of failure without updating the
-// doctor. An ANSWERED git failure — dubious ownership, an unreadable .git, an
+// The #3794 twin: the daemon's equivalent site (the removed
+// daemon/rootagent_repoprobe.go, commit 71e09ae4) was fixed for this class of
+// failure without updating the doctor. An ANSWERED git failure — dubious ownership, an unreadable .git, an
 // invalid .git file — is not a verdict about the path, so checkGit must not
 // report it as "not inside a git repository" with "git init" advice for a
 // checkout that already exists.
@@ -33,8 +33,8 @@ import (
 // gitfile pointing nowhere.
 //
 // Mirrors the daemon's answeredFailureRepo
-// (daemon/rootagent_answered_failure_test.go): the portable member of the class,
-// the way breakPersonalRootAgentToml is for #3241. chmod 000 needs a non-root
+// (the removed daemon/rootagent_answered_failure_test.go): the portable member
+// of the class. chmod 000 needs a non-root
 // runner and means nothing on Windows; a safe.directory rejection needs a
 // foreign owner. A .git file pointing nowhere runs everywhere. The returned
 // restore puts the real repository back.

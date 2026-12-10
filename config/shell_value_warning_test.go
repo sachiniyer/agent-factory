@@ -161,18 +161,6 @@ func TestWarnedShellValueKeys_EachOneActuallyWarns(t *testing.T) {
 			require.NoError(t, err)
 			return warnings.String()
 		},
-		"root_agent.program": func(t *testing.T) string {
-			warnings := captureLog(t, &aflog.WarningLog)
-			_, err := parseConfigTOML([]byte("[root_agent]\nenabled = true\nprogram = \"exec -- claude\"\n"), "global.toml")
-			require.NoError(t, err)
-			return warnings.String()
-		},
-		"root_agents": func(t *testing.T) string {
-			warnings := captureLog(t, &aflog.WarningLog)
-			_, err := parseConfigTOML([]byte("[root_agents.\"/home/me/repo\"]\nprogram = \"exec -- claude\"\n"), "global.toml")
-			require.NoError(t, err)
-			return warnings.String()
-		},
 		"post_worktree_commands": func(t *testing.T) string {
 			t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
 			repoRoot := t.TempDir()
@@ -230,39 +218,6 @@ func TestExecSeparatorWarning_SeesThroughARedirect(t *testing.T) {
 			assertExecSeparatorWarning(t, warnings.String(), "program_overrides.claude")
 		})
 	}
-}
-
-// TestExecSeparatorWarning_RootAgentProgram pins the fifth value. A root
-// session's program is taken verbatim from root_agent.program (or a legacy
-// root_agents entry) when set, and reaches the pane shell like any other
-// program — the consumer survey found the pane path but not both of its sources.
-func TestExecSeparatorWarning_RootAgentProgram(t *testing.T) {
-	t.Run("global singleton", func(t *testing.T) {
-		warnings := captureLog(t, &aflog.WarningLog)
-		_, err := parseConfigTOML([]byte("[root_agent]\nenabled = true\nprogram = \"exec -- claude\"\n"), "global.toml")
-		require.NoError(t, err)
-		assertExecSeparatorWarning(t, warnings.String(), "root_agent.program")
-	})
-
-	t.Run("legacy path-keyed entry names its path", func(t *testing.T) {
-		warnings := captureLog(t, &aflog.WarningLog)
-		_, err := parseConfigTOML([]byte("[root_agents.\"/home/me/repo\"]\nprogram = \"exec -- claude\"\n"), "global.toml")
-		require.NoError(t, err)
-		assertExecSeparatorWarning(t, warnings.String(), "root_agents")
-		assert.Contains(t, warnings.String(), "/home/me/repo",
-			"with several repos configured, the warning has to say which entry")
-	})
-
-	t.Run("personal project layer", func(t *testing.T) {
-		_, _, project := registeredTestProject(t)
-		writePersonalConfig(t, project.ID, "[root_agent]\nenabled = true\nprogram = \"exec -- claude\"\n")
-
-		warnings := captureLog(t, &aflog.WarningLog)
-		cfg, err := LoadProjectConfig(project.ID)
-		require.NoError(t, err)
-		require.NotNil(t, cfg)
-		assertExecSeparatorWarning(t, warnings.String(), "root_agent.program")
-	})
 }
 
 // TestExecSeparatorWarning_NamesTheShellAliasBehindADetectedValue pins the

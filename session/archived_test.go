@@ -267,8 +267,8 @@ func TestArchiveReportStorageProjectionMakesV10235KillRefuse(t *testing.T) {
 // TestFromInstanceData_ArchivedLoadsInert: an Archived record (#1028) loads
 // WITHOUT calling Start — no tmux is spawned or reconnected, the instance stays
 // started=false, and its gitWorktree is bound to the persisted (archived) path.
-// This is the invariant that makes the status poll, the Lost-restore loop, and
-// EnsureRootAgents all pass an archived session by; it is also #970-consistent
+// This is the invariant that makes the status poll and the Lost-restore loop
+// pass an archived session by; it is also #970-consistent
 // (a load never un-archives). Unlike the Lost path, the worktree directory need
 // not even exist on disk — inertness means nothing touches it at load.
 func TestFromInstanceData_ArchivedLoadsInert(t *testing.T) {

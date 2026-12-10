@@ -380,6 +380,15 @@ var controlMethodPolicies = map[string]probationPolicy{
 	"WriteProposalDoc":    blockedDuringProbation,
 	"PullProposalChanges": blockedDuringProbation,
 	"CheckpointProposal":  blockedDuringProbation,
+	// Mail reads answer during probation (same class as the proposal reads:
+	// the store is on disk, not in the candidate's memory). SendMail and
+	// CheckMail can both mutate the store — an append, and marking handled —
+	// so they wait like the other mutations: a candidate under validation
+	// must not leave behind mail its rolled-back predecessor never sent.
+	"SendMail":  blockedDuringProbation,
+	"CheckMail": blockedDuringProbation,
+	"ListMail":  allowedDuringProbation,
+	"GetMail":   allowedDuringProbation,
 }
 
 func TestControlServerProbationAdmissionLedger(t *testing.T) {

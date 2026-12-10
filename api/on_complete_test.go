@@ -53,9 +53,9 @@ func TestTasksKeepCanonicalizesOnCreateAndUpdate(t *testing.T) {
 	taskAddProgramFlag = "claude"
 	taskAddOnCompleteFlag = "keep"
 	sentAdd := daemonAddTask
-	daemonAddTask = func(tk task.Task, actor task.Actor) error {
+	daemonAddTask = func(tk task.Task, actor task.Actor, sessionID string) error {
 		assert.Equal(t, "keep", tk.OnComplete, "create sends the selected verb")
-		return sentAdd(tk, actor)
+		return sentAdd(tk, actor, sessionID)
 	}
 	require.NoError(t, tasksAddCmd.RunE(tasksAddCmd, nil))
 	stored, err := task.LoadTasks()

@@ -73,3 +73,31 @@ func TestLookGHSkipsNamedDirectoriesAndNonExecutables(t *testing.T) {
 		t.Fatalf("control: LookGH without skip = %q; want %q", got, shim)
 	}
 }
+
+// Codex P2 on #6442 (f58608647): a colon-bearing session dir leads the pane
+// PATH through a colon-free SYMLINK to itself (session.ensurePanePathDir), not
+// its own spelling. The skip comparison must resolve each entry, or the gh the
+// linked entry holds is the shim itself — and the shim execs itself forever.
+func TestLookGHSkipsADirectoryReachedOnlyThroughASymlink(t *testing.T) {
+	session := t.TempDir()
+	writeExecutable(t, session)
+	link := filepath.Join(t.TempDir(), "pane-path")
+	if err := os.Symlink(session, link); err != nil {
+		t.Fatal(err)
+	}
+	real := writeExecutable(t, filepath.Join(t.TempDir(), "real"))
+
+	list := strings.Join([]string{link, filepath.Dir(real)}, string(os.PathListSeparator))
+	got, err := LookGH(list, session)
+	if err != nil {
+		t.Fatalf("LookGH: %v", err)
+	}
+	if got != real {
+		t.Fatalf("LookGH = %q; want %q (the linked entry names the skipped directory by another spelling)", got, real)
+	}
+	// Anti-vacuous: without the skip the link's gh wins — it IS the shim,
+	// named through the link's own spelling.
+	if got, _ := LookGH(list); got != filepath.Join(link, GHProgramName) {
+		t.Fatalf("control: LookGH without skip = %q; want %q", got, filepath.Join(link, GHProgramName))
+	}
+}

@@ -46,6 +46,11 @@ Run `af <command> --help` for the same information at the terminal. For a narrat
 - [`af hosts remove`](#af-hosts-remove) — Drop a host from the list
 - [`af hosts reset-trust`](#af-hosts-reset-trust) — Clear a host's push-credential taint after recreating or wiping its users
 - [`af keys`](#af-keys) — Show the effective TUI key bindings (defaults plus [keys] rebinds)
+- [`af mail`](#af-mail) — Send and read durable per-project mail between agents
+- [`af mail check`](#af-mail-check) — Read this address's unhandled mail and mark it handled
+- [`af mail list`](#af-mail-list) — List this address's mail without marking it handled
+- [`af mail send`](#af-mail-send) — Store a mail message to a session, root, human or a group
+- [`af mail show`](#af-mail-show) — Print one mail message by id
 - [`af projects`](#af-projects) — Manage projects and durable registrations
 - [`af projects add`](#af-projects-add) — Add a project: register a repo by path with a stable local identity
 - [`af projects color`](#af-projects-color) — Set the display color of a registered project
@@ -142,6 +147,7 @@ af [flags]
 - [`af doctor`](#af-doctor) — Diagnose setup, daemon health, and leaked session resources
 - [`af hosts`](#af-hosts) — Add, list, check and remove sandbox hosts
 - [`af keys`](#af-keys) — Show the effective TUI key bindings (defaults plus [keys] rebinds)
+- [`af mail`](#af-mail) — Send and read durable per-project mail between agents
 - [`af projects`](#af-projects) — Manage projects and durable registrations
 - [`af proposal`](#af-proposal) — Write proposals together with agents
 - [`af quota`](#af-quota) — Show usage-limit status for each agent CLI
@@ -857,7 +863,7 @@ to global defaults. Run "af config list" to see every key. Scalar values print
 bare; comma-list leaves (network.cors_allowed_origins, network.allowed_hosts,
 limit_account_candidates, account_handoff.exclude_sessions) print comma-joined
 in the form "af config set" accepts back; other composite values
-(program_overrides, root_agents, limit_patterns, keys) print as JSON. A comma-list
+(program_overrides, limit_patterns, keys) print as JSON. A comma-list
 leaf whose value the comma form cannot represent without loss — an element
 containing a comma, surrounding whitespace, or a control character, or an element
 the per-key leaf validator rejects (e.g. account_handoff.exclude_sessions titles
@@ -966,17 +972,18 @@ converted to config.toml on the way in, exactly as any af start would convert it
 
 Running it twice is safe: the second run finds nothing to migrate.
 
-root_agents is migrated entry by entry, not as one key. Every entry whose
-path is already a registered project moves into that project's personal
-[root_agent]: the leaves the effective profile needs (an empty entry means
-enabled, plus an optional program) are written when the project's own profile
-does not already produce the identical result, and the legacy entry is
-dropped. The resolved profile is compared before and after, so a project that
-was enabled stays enabled and one that was disabled stays disabled. Entries
-for paths that are not registered projects are reported and left exactly
-where they are — registering a project is durable state this file's migration
-does not get to invent — and so is any entry that cannot be proven safe to
-move, with the cause named beside it.
+It also deletes the config keys of REMOVED features. Today that is the root
+agent's root_agents and [root_agent] tables (#8247): nothing reads them any
+more, so the migration excises the whole table in whatever spelling it was
+written and reports the removal alongside the moves. The same removal runs
+across every reachable personal per-project config — a [root_agent] table
+there is stripped too, and a personal file left holding nothing else is
+deleted (its backup kept beside it), since the personal loader's own rule is
+that an emptied file does not stay behind. A personal file that is a symlink
+is never followed for deletion: the link itself is removed and the file it
+pointed at is left byte-identical — af stops reading it, so any keys it still
+holds are inert — with the backup kept beside the link inside the project
+registry.
 
 One thing it will not do:
 
@@ -1025,10 +1032,6 @@ Settable keys:
   default_accounts.<agent>   registered account name a new session for that agent runs as
   session_env_passthrough    compact JSON array of exact environment variable names
   sandbox_agent_config       compact JSON array of agent:file entries (claude:settings.json, claude:CLAUDE.md, claude:.claude.json, codex:config.toml, codex:AGENTS.md) placed in a sandbox session's account scope
-  root_agents                compact JSON object keyed by repository path
-  root_agent                 compact JSON object with enabled and optional program
-  root_agent.enabled         true | false
-  root_agent.program         full command string for the singleton root agent
   keys                       compact JSON object of TUI action-to-key rebinds
   web                        compact JSON object of browser-terminal display preferences
   web.terminal_font_size_phone   number in [4, 32] — xterm font size at the phone breakpoint (default 6.5)
@@ -1114,7 +1117,7 @@ With --project <id-or-path> the value is written to a registered project's
 machine-local config instead of the global file, as a personal override that
 beats the checked-in in-repo value on this machine and is never committed. Only
 the preference keys the manifest admits per project are accepted there
-(default_program, program_overrides, program_overrides.<agent>, default_accounts, default_accounts.<agent>, root_agent, root_agent.enabled, root_agent.program, branch_prefix, on_archive_command, limit_account_candidates, account_handoff, account_handoff.<leaf>); a global-only key
+(default_program, program_overrides, program_overrides.<agent>, default_accounts, default_accounts.<agent>, branch_prefix, on_archive_command, limit_account_candidates, account_handoff, account_handoff.<leaf>); a global-only key
 is rejected with the location it actually belongs to. One caveat: a
 per-project branch_prefix is accepted and stored but ignored for now — the
 global prefix applies to every project until #4539 lands the real feature.
@@ -1126,8 +1129,6 @@ Examples:
   af config set auto_update false
   af config set appearance dark
   af config set session_env_passthrough '["HTTP_PROXY","NO_PROXY"]'
-  af config set root_agent.enabled true --project .
-  af config set root_agent.program "codex --profile work" --project .
   af config set keys '{"quit":"Q"}'
   af config set web.terminal_font_size_phone 8
   af config set web.terminal_font_size_desktop 14
@@ -1797,6 +1798,149 @@ af keys [flags]
 | `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
+## af mail
+
+Send and read durable per-project mail between agents
+
+The mailbox is how agents exchange messages without typing into each other's panes. Mail is stored durably per project; the daemon stamps the sender from the caller's identity — a session sends as its title, a terminal outside any af session as "human".
+
+Scope follows the shared project contract: --repo names a project, otherwise the current directory's project is used.
+
+```
+af mail
+```
+
+**Subcommands**
+
+- [`af mail check`](#af-mail-check) — Read this address's unhandled mail and mark it handled
+- [`af mail list`](#af-mail-list) — List this address's mail without marking it handled
+- [`af mail send`](#af-mail-send) — Store a mail message to a session, root, human or a group
+- [`af mail show`](#af-mail-show) — Print one mail message by id
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af mail check
+
+Read this address's unhandled mail and mark it handled
+
+Return the caller's unhandled mail, oldest first, and mark each message handled. Inside an af session the caller is that session; outside one it is "human". --peek reads without marking. --wait holds the request until mail arrives or the duration ends, and returns [] on timeout — coordinators use it in place of polling.
+
+```
+af mail check [flags]
+```
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--from` | `string` | Only mail sent by this address |
+| `--limit` | `int` | Return at most this many messages (default: all matching) (default `0`) |
+| `--peek` |  | Read without marking the messages handled |
+| `--type` | `stringSlice` | Only these message types, comma-separated |
+| `--wait` | `duration` | Hold the request until mail arrives or this duration ends (returns [] on timeout) (default `0s`) |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af mail list
+
+List this address's mail without marking it handled
+
+List the caller's own mail, oldest first, without marking anything handled — the read-only side for humans and debugging. Filters: --from, --unhandled, --since, --limit. --to names an address; it must be the caller's own — a caller reads only mail addressed to it.
+
+```
+af mail list [flags]
+```
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--from` | `string` | Only mail sent by this address |
+| `--limit` | `int` | Return at most this many messages (default: all matching) (default `0`) |
+| `--since` | `duration` | Only mail created within this window (for example 1h or 30m) (default `0s`) |
+| `--to` | `string` | Address whose mail to list; must be the caller's own |
+| `--unhandled` |  | Only mail the recipient has not handled |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af mail send
+
+Store a mail message to a session, root, human or a group
+
+Store a mail message into the project's mailbox; "stored" is the whole delivery receipt — there is no delivered or read state to wait on.
+
+--to is a session title, root, human, or a group: @idle, @program:<name>. A message body comes from --body or --body-file <path>; --body-file - reads stdin. The daemon stamps the sender from the caller's identity; there is no --from.
+
+```
+af mail send --to <addr> [--body <text> | --body-file <path>] [flags]
+```
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--body` | `string` | Message body text |
+| `--body-file` | `string` | Read the message body from a file; - reads stdin |
+| `--payload` | `string` | Machine-readable JSON object (max 8 KiB) |
+| `--reply-to` | `string` | Message id this answers |
+| `--subject` | `string` | Subject line (single line) |
+| `--to` | `string` | Recipient: a session title, root, human, or a group (@idle, @program:<name>) (required) |
+| `--type` | `string` | Message type: "message" (default) or "status" |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af mail show
+
+Print one mail message by id
+
+Print one stored message. The caller must have sent it or be among its recipients — anything else is a named refusal, not an empty answer.
+
+```
+af mail show <id>
+```
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
 ## af projects
 
 Manage projects and durable registrations
@@ -1911,14 +2055,13 @@ Delete a project for a git repository and remove its live sessions.
 
 Every regular worktree session is archived (its tmux is torn down and its
 worktree moved to the archive dir, but its branch and uncommitted changes are
-preserved). The always-on root agent (if any) is stopped and its root-agent
-opt-in removed. In-place sessions (the root agent, 'af sessions create --here')
-are torn down instead of archived — their cleanup never touches your working
-tree or branch.
+preserved). In-place sessions ('af sessions create --here') are torn down
+instead of archived — their cleanup never touches your working tree or
+branch.
 
 The durable project registration, if any, is removed so the project leaves the
 project list. Restoring an archived session makes its repository active again,
-but does not restore the durable registration or root-agent opt-in.
+but does not restore the durable registration.
 
 Your real git repository is never touched. To undo a mis-click, restore any
 archived session with 'af sessions restore <title>'.
@@ -2338,9 +2481,8 @@ or unit for a different AF home is never touched.
 
 KEEPS your real git repositories (working tree, .git, and your own branches),
 and KEEPS the daemon configuration (config.toml: network.listen_addr, defaults,
-root_agents, update_channel, and per-repo config). After the wipe the
-supervised daemon restarts with empty session/task state and the same config;
-root_agents in config re-register, which is intended.
+update_channel, and per-repo config). After the wipe the
+supervised daemon restarts with empty session/task state and the same config.
 
 This is IRREVERSIBLE. You will be asked to type WIPE to confirm. Pass --yes
 (or --force) to skip the prompt for scripted use; when stdin is not a terminal
@@ -2605,8 +2747,10 @@ af sessions create [title] [flags]
 | `--host` | `string` | Listed host to run the session on, by name from the global host list (af config set hosts …); implies --backend ssh. Run "af sessions backends" to see each host and whether it is usable |
 | `--in-place` |  | Alias for --here |
 | `--name` | `string` | Session title (alternative to positional <title>) |
+| `--parent` | `title` | Parent session for the tree, by title in the same project — pass none to force a top-level session (defaults to the session this was created from, else none) |
 | `--program` | `string` | Program to run (one of: claude, codex, aider, gemini, amp, opencode, devin; defaults to config default) |
 | `--prompt` | `string` | Initial prompt to send |
+| `--report-to` | `string` | Mail address this session's completion traffic reports to (a session title in this project, or human; defaults to the parent, else human) |
 
 **Global flags**
 
@@ -3058,8 +3202,7 @@ With --all, broadcast a single prompt to every live session in scope:
     af sessions send-prompt --all "<prompt>"
 
 Broadcast scope defaults to the current repo (honoring --repo). Pass --all-repos
-to broadcast across every repo. The reserved root session is excluded unless
---include-root is given. Delivery is best-effort per session: unreachable (Lost,
+to broadcast across every repo. Delivery is best-effort per session: unreachable (Lost,
 Dead) and Archived sessions are skipped and reported, and one failure never
 aborts the rest. The command prints a JSON summary whose delivery observations
 are delivered / not-delivered / sent-unverified / could-not-confirm, alongside
@@ -3074,11 +3217,11 @@ af sessions send-prompt <title> <prompt> [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--all` |  | Broadcast the prompt to every live session in scope (current repo by default; excludes the reserved root session) |
+| `--all` |  | Broadcast the prompt to every live session in scope (current repo by default) |
 | `--all-repos` |  | With --all, broadcast across every repo instead of only the current/--repo one |
-| `--create` |  | Auto-create the session if it doesn't exist |
+| `--create` |  | Auto-create the session if it doesn't exist (run from inside another session, the new session is placed under it in the tree) |
 | `--host` | `string` | With --create: place a NEWLY created session on a host from your global `hosts` list, over ssh (see `af sessions backends`). If the session already exists the prompt is sent to it unchanged |
-| `--include-root` |  | With --all, also deliver to the reserved root session (excluded by default) |
+| `--include-root` |  | Deprecated no-op, accepted for compatibility: every session is included |
 | `--program` | `string` | Program to run when creating a new session (one of: claude, codex, aider, gemini, amp, opencode, devin; defaults to config default) |
 | `--prompt` | `string` | The prompt to send (alias for the positional <prompt>, matching 'sessions create --prompt') |
 

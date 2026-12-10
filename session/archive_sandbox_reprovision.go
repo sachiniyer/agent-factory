@@ -67,6 +67,7 @@ func (i *Instance) reprovisionRemoteOpts(adopt *AdoptSpec, replacePreserved bool
 		Host:                  i.Host,
 		SessionEnvPassthrough: passthrough,
 		Adopt:                 adopt,
+		OperatorCreated:       i.OperatorCreated(),
 	}
 	if adopt != nil {
 		// Nothing is cloned or fetched when adopting.

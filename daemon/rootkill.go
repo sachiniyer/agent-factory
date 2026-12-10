@@ -104,8 +104,8 @@ func (m *Manager) persistKillTombstone(repoID string, instance *session.Instance
 
 // forgetKillRetry drops a session's retry state. The schedule describes ONE
 // tombstone, so it must not outlive it: the key is repo+title, and a later
-// session reusing that title — a recreated root agent especially — would
-// otherwise inherit a retired entry and never be finished at all.
+// session reusing that title would otherwise inherit a retired entry and
+// never be finished at all.
 func (m *Manager) forgetKillRetry(key string) {
 	m.mu.Lock()
 	delete(m.killRetries, key)
@@ -286,18 +286,6 @@ func (m *Manager) finishUserKill(repoID string, instance *session.Instance) {
 		delete(m.instances, key)
 		m.forgetSessionRuntimeStateLocked(repoID, instance)
 		removed = true
-	}
-	if session.IsReservedTitle(instance.Title) {
-		// Arm the grace window the interrupted KillSession never reached
-		// (#1844). Without this the ensure loop sees no rootKilledAt and
-		// re-creates the root on the next tick, so a kill that happened to be
-		// interrupted is honored for zero seconds while an uninterrupted one is
-		// honored for rootKillHealDelay. Timed from the finish, not the
-		// original kill: the tombstone records intent, not when it was formed,
-		// and re-arming here is what the surviving intent is owed. Still only a
-		// delay — the loop self-heals a configured root afterwards (#1223).
-		m.rootKilledAt[repoID] = nowFunc()
-		m.info().Printf("root agent for repo %s: finished an interrupted user kill; the ensure loop will re-create it in ~%s unless the repo is removed from root_agents", repoID, rootKillHealDelay)
 	}
 	m.mu.Unlock()
 	if removed {

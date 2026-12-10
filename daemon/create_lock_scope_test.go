@@ -205,21 +205,21 @@ func TestReserveCreate_RefusesACappedTaskRunBeforeResolvingTheBackend(t *testing
 // create that is already known to be impossible must not first wait on the
 // unbounded `git rev-parse` this change exists to keep off blocking paths.
 //
-// The delete is parked inside deregisterRootAgents, which runs after the fence is
-// installed, so a create that starts while it is parked necessarily samples with
-// the fence up — the state the test needs and cannot otherwise pin down.
+// The delete is parked inside its pre-mutation hook, which runs after the
+// fence is installed, so a create that starts while it is parked necessarily
+// samples with the fence up — the state the test needs and cannot otherwise
+// pin down.
 func TestReserveCreate_RefusesWhenAProjectDeleteWasAlreadyRunningAtTheSample(t *testing.T) {
 	manager, repoID, repoPath := newStatusTestManager(t)
 
 	inDelete := make(chan struct{})
 	releaseDelete := make(chan struct{})
-	prevDeregister := deregisterRootAgents
-	deregisterRootAgents = func(ids ...string) ([]string, error) {
+	deleteProjectPreMutationHookForTest = func() error {
 		close(inDelete)
 		<-releaseDelete
-		return prevDeregister(ids...)
+		return nil
 	}
-	t.Cleanup(func() { deregisterRootAgents = prevDeregister })
+	t.Cleanup(func() { deleteProjectPreMutationHookForTest = nil })
 
 	deleted := make(chan error, 1)
 	go func() {
@@ -229,7 +229,7 @@ func TestReserveCreate_RefusesWhenAProjectDeleteWasAlreadyRunningAtTheSample(t *
 	select {
 	case <-inDelete:
 	case <-time.After(20 * time.Second):
-		t.Fatal("the delete never reached its root-agent deregistration")
+		t.Fatal("the delete never reached its pre-mutation stage")
 	}
 	// The fence is up and the generation is already bumped. Anything the create
 	// samples from here carries the delete's post-bump value.

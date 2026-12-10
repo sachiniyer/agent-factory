@@ -25,10 +25,9 @@ var (
 	// so a user who learned that verb hit "unknown flag: --prompt" here — same
 	// concept, two shapes, two siblings in one noun group. Accepting both means
 	// either spelling works and no existing caller changes.
-	sendPromptPromptFlag      string
-	sendPromptAllFlag         bool
-	sendPromptAllReposFlag    bool
-	sendPromptIncludeRootFlag bool
+	sendPromptPromptFlag   string
+	sendPromptAllFlag      bool
+	sendPromptAllReposFlag bool
 )
 
 // promptFlagGiven reports whether --prompt was passed, empty value included.
@@ -130,8 +129,7 @@ With --all, broadcast a single prompt to every live session in scope:
     af sessions send-prompt --all "<prompt>"
 
 Broadcast scope defaults to the current repo (honoring --repo). Pass --all-repos
-to broadcast across every repo. The reserved root session is excluded unless
---include-root is given. Delivery is best-effort per session: unreachable (Lost,
+to broadcast across every repo. Delivery is best-effort per session: unreachable (Lost,
 Dead) and Archived sessions are skipped and reported, and one failure never
 aborts the rest. The command prints a JSON summary whose delivery observations
 are delivered / not-delivered / sent-unverified / could-not-confirm, alongside
@@ -237,12 +235,20 @@ can inspect per-session results.`,
 				}
 			}
 
+			// The claim hangs a --create'd session under the session whose
+			// pane asked for it (#8235 PR 3), exactly as sessions create
+			// stamps it; a caller outside an af session claims nothing.
+			sessionID, err := sendPromptSessionClaim()
+			if err != nil {
+				return jsonError(err)
+			}
 			_, status, err := deliverPromptViaDaemon(daemon.DeliverPromptRequest{
-				Title:    title,
-				RepoPath: workspace,
-				Program:  program,
-				Host:     sendPromptHostFlag,
-				Prompt:   prompt,
+				Title:     title,
+				RepoPath:  workspace,
+				Program:   program,
+				Host:      sendPromptHostFlag,
+				Prompt:    prompt,
+				SessionID: sessionID,
 			})
 			// A committed auto-create (the sandbox provisioned but start or
 			// teardown is unconfirmed, #3357) durably made the session. Report
@@ -348,9 +354,6 @@ func validateSendPromptFlags() error {
 		if sendPromptAllReposFlag {
 			needsAll = append(needsAll, "--all-repos")
 		}
-		if sendPromptIncludeRootFlag {
-			needsAll = append(needsAll, "--include-root")
-		}
 		if len(needsAll) > 0 {
 			return fmt.Errorf("%s can only be used with --all (broadcast mode); add --all to broadcast the prompt to every session in scope", strings.Join(needsAll, " and "))
 		}
@@ -369,8 +372,8 @@ func validateSendPromptFlags() error {
 // every live session in scope via the same daemon SendPrompt RPC the single-
 // target path uses. Scope defaults to the current repo (honoring --repo) so a
 // broadcast can never blast another repo's sessions (#761 data-loss class);
-// --all-repos opts into spanning every repo. The reserved root session is
-// excluded unless --include-root. Delivery is best-effort: a Lost/unreachable
+// --all-repos opts into spanning every repo. A session titled "root" is
+// delivered like every other (#8247). Delivery is best-effort: a Lost/unreachable
 // target is reported and skipped, a per-session send error is recorded, and
 // neither aborts the rest. The command exits 0 with a JSON summary regardless of
 // individual failures so callers inspect the per-session results.
@@ -423,18 +426,6 @@ func runBroadcast(prompt string) error {
 
 	result := broadcastResult{Prompt: prompt, Scope: scopeLabel, Results: []broadcastTarget{}}
 	for _, t := range targets {
-		// The reserved root session belongs to the maintainer agent (#1106):
-		// don't broadcast into it unless explicitly asked.
-		if session.IsReservedTitle(t.Title) && !sendPromptIncludeRootFlag {
-			result.Skipped++
-			result.Results = append(result.Results, broadcastTarget{
-				Title:  t.Title,
-				RepoID: t.RepoID,
-				Status: "skipped",
-				Reason: "reserved root session excluded; pass --include-root to broadcast to it",
-			})
-			continue
-		}
 		// Lost/Dead sessions have no live backing session to deliver into
 		// (#1108). Report them as skipped-unreachable instead of attempting a
 		// send that would only fail — the broadcast tolerates them cleanly.

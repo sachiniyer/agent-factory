@@ -37,7 +37,7 @@ func TestApplyDeliveryAlarms_RaisesAndClearsBanner(t *testing.T) {
 		Pending:       5,
 		Consecutive:   14,
 		Since:         since,
-		LastError:     "root agent is being recreated",
+		LastError:     "session is unreachable",
 	}})
 	require.True(t, changed, "a newly-raised alarm is a visible change")
 	require.True(t, h.alarmBanner.Active(), "the banner must be active")
@@ -59,7 +59,7 @@ func TestApplyDeliveryAlarms_RaisesAndClearsBanner(t *testing.T) {
 		Pending:       5,
 		Consecutive:   14,
 		Since:         since,
-		LastError:     "root agent is being recreated",
+		LastError:     "session is unreachable",
 	}}), "an unchanged alarm set reports no change")
 
 	// Delivery recovers: an empty alarm set clears the banner and its row.

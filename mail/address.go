@@ -11,7 +11,6 @@ import (
 //
 //	Concrete — one endpoint:
 //	  <session title>   a session in this repository; titles are unique per project
-//	  root              the repository's daemon-managed root agent (a reserved title)
 //	  human             the operator; mail to human shows in the web UI
 //	  task:<id>         a scheduled task — SENDER ONLY (task-run results)
 //	  daemon            the daemon itself — SENDER ONLY (failure notices)

@@ -79,7 +79,7 @@ type ManifestEntry struct {
 	// Settable reports whether the current global `af config set` accepts this
 	// whole key. Dynamic families (program_overrides, limit_patterns) and selected
 	// structured tables additionally retain leaf forms, e.g. `af config set
-	// program_overrides.claude …` and `af config set root_agent.enabled …`.
+	// program_overrides.claude …` and `af config set web.terminal_font_size_desktop …`.
 	// It is pinned against the real allowlist by TestManifestAgreesWithSettableKeys,
 	// so it can never become a claim the CLI does not honor. Global entries are
 	// uniformly true; false is reserved for repo-only keys outside these panes.
@@ -118,6 +118,12 @@ var manifestSkippedKeys = map[string]string{
 	// the number, and briefing an agent on it would invite setting a field that
 	// must only ever be moved by a migration.
 	"schema_version": "machine-managed migration bookkeeping, never user-set",
+	// The removed root agent's fields (#8247). They stay decodable so stale
+	// configs keep loading, but they set nothing: `af config set` refuses them
+	// and `af config migrate` removes them, so no editor or config agent should
+	// ever write them.
+	"root_agents": "removed feature kept decode-only for stale configs (#8247); refuse, never brief",
+	"root_agent":  "removed feature kept decode-only for stale configs (#8247); refuse, never brief",
 }
 
 // configManifest is the curated union table, in tier order (and, within a tier,
@@ -651,30 +657,6 @@ var configManifest = []ManifestEntry{
 		Sources:    sourceGlobalOnly,
 		Precedence: precedenceGlobal,
 		Merge:      MergeListReplace,
-		Formats:    formatTOMLJSON,
-	},
-	{
-		Key:        "root_agents",
-		Type:       "table",
-		Default:    "none",
-		Purpose:    "Legacy path map: repositories that always keep a session named root running · accepted forever for compatibility; use the current root_agent project profile for new configuration.",
-		Tier:       TierAdvanced,
-		Settable:   true,
-		Sources:    sourceGlobalOnly,
-		Precedence: precedenceGlobal,
-		Merge:      MergeMapByKey,
-		Formats:    formatTOMLJSON,
-	},
-	{
-		Key:        "root_agent",
-		Type:       "table",
-		Default:    "not enabled",
-		Purpose:    "Current project profile: whether a registered project keeps a session named root running, and the command it runs · set the whole table with compact JSON, or set enabled and program directly.",
-		Tier:       TierAdvanced,
-		Settable:   true,
-		Sources:    sourceGlobalPersonal,
-		Precedence: precedenceGlobalPersonal,
-		Merge:      MergeTableByField,
 		Formats:    formatTOMLJSON,
 	},
 	{

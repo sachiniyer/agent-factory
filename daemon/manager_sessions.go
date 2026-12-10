@@ -425,16 +425,6 @@ func (m *Manager) killSessionRequestedBy(req KillSessionRequest, requester strin
 		// cannot outlive the session it describes (#3031).
 		m.forgetSessionRuntimeStateLocked(repoID, instance)
 	}
-	if session.IsReservedTitle(req.Title) {
-		// An explicit kill is honored only briefly: the ensure loop suppresses
-		// re-creation for rootKillHealDelay, then self-heals a still-configured
-		// root (#1223). Config (root_agents) is the source of truth — removing
-		// the repo from it is the only permanent stop. Recorded even for
-		// unconfigured repos (harmless — the loop never visits them — and it
-		// keeps kill-vs-config-change ordering race-free).
-		m.rootKilledAt[repoID] = nowFunc()
-		m.info().Printf("root agent for repo %s killed by user; the ensure loop will re-create it in ~%s unless the repo is removed from root_agents", repoID, rootKillHealDelay)
-	}
 	m.mu.Unlock()
 	return resolved, nil
 }

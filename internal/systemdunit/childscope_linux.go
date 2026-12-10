@@ -37,7 +37,13 @@ var systemdRunNoExpandOption = sync.OnceValue(func() string {
 	return ""
 })
 
-func scopePreamble() []string {
+// ScopePreamble is the shared head of every `systemd-run --user --scope`
+// invocation this package builds: a quiet, collected transient scope, with
+// environment expansion disabled where the installed systemd-run supports
+// the switch — newer releases may rewrite ${NAME} in every child argument
+// unless it is. Callers append their own --unit=/--property= flags, the "--"
+// separator and the child argv.
+func ScopePreamble() []string {
 	args := []string{"--user", "--scope", "--quiet", "--collect"}
 	if option := systemdRunNoExpandOption(); option != "" {
 		args = append(args, option)
@@ -72,7 +78,7 @@ func newBoundChildCommandForUnit(unit, name string, args ...string) *exec.Cmd {
 	if !RunningDaemonProcess() {
 		return exec.Command(name, args...)
 	}
-	scopeArgs := append(scopePreamble(),
+	scopeArgs := append(ScopePreamble(),
 		"--property=BindsTo="+unit,
 		"--property=After="+unit,
 		"--property=KillMode=control-group",
@@ -122,7 +128,7 @@ func UnboundScopeArgv(unit, name string, args ...string) (string, []string) {
 	if !RunningDaemonProcess() || strings.TrimSpace(unit) == "" {
 		return name, args
 	}
-	scopeArgs := append(scopePreamble(),
+	scopeArgs := append(ScopePreamble(),
 		"--unit="+unit,
 		"--property=TimeoutStopSec="+HookScopeStopTimeout,
 		"--", name,

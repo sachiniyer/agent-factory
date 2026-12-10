@@ -221,8 +221,8 @@ func resolveReplace(entry ManifestEntry, result ResolvedValue, candidates []sour
 	// origin rather than fabricate one. Scoped to web deliberately — it is
 	// the only replace-merged table with fixed settable leaves, and a
 	// subkey walk over every replace-merged key would re-provenance tables
-	// no caller asked about. root_agent's leaves already project through
-	// resolveComposite under MergeTableByField.
+	// no caller asked about. The other structured tables' leaves already
+	// project through resolveComposite under MergeTableByField.
 	if entry.Key == "web" {
 		subkeys := settableKeySpecs[entry.Key].subkeys
 		origins := make(map[string]SourceRef, len(subkeys))
@@ -659,7 +659,7 @@ func pluralize(word string, count int) string {
 }
 
 // ResolvedValuePath returns either a top-level resolution or a dotted leaf
-// projection such as program_overrides.codex or root_agent.program. Only values with
+// projection such as program_overrides.codex. Only values with
 // a real per-leaf origin can be projected: borrowing a replace-table's winner
 // would fabricate a source for omitted fields materialized as zero values. A
 // leaf is projected from the already-resolved value and origins; it never runs

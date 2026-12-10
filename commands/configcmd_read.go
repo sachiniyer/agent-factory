@@ -2,7 +2,6 @@ package commands
 
 import (
 	"fmt"
-	"io"
 	"reflect"
 	"strings"
 	"text/tabwriter"
@@ -81,8 +80,6 @@ var globalConfigReadOrder = []string{
 	"upgrade_clear_unverifiable_artifacts",
 	"vscode_server_binary",
 	"appearance",
-	"root_agents",
-	"root_agent",
 	"limit_auto_resume",
 	"limit_account_candidates",
 	"global_agent_skills",
@@ -200,7 +197,7 @@ to global defaults. Run "af config list" to see every key. Scalar values print
 bare; comma-list leaves (network.cors_allowed_origins, network.allowed_hosts,
 limit_account_candidates, account_handoff.exclude_sessions) print comma-joined
 in the form "af config set" accepts back; other composite values
-(program_overrides, root_agents, limit_patterns, keys) print as JSON. A comma-list
+(program_overrides, limit_patterns, keys) print as JSON. A comma-list
 leaf whose value the comma form cannot represent without loss — an element
 containing a comma, surrounding whitespace, or a control character, or an element
 the per-key leaf validator rejects (e.g. account_handoff.exclude_sessions titles
@@ -233,7 +230,7 @@ is refused rather than ignored. Run it on the daemon host to ask about that host
 		}
 		warnDeprecatedConfigProjectAlias(cmd)
 
-		projectSelector, explicitProject, err := configReadProjectSelector(configGetRepoFlag, configGetProjectFlag)
+		projectSelector, _, err := configReadProjectSelector(configGetRepoFlag, configGetProjectFlag)
 		if err != nil {
 			return jsonWrapError(cmd, configJSONFlag, err)
 		}
@@ -242,54 +239,10 @@ is refused rather than ignored. Run it on the daemon host to ask about that host
 		if configGetExplainFlag || !globalAliasKey && (projectSelector != "" || strings.Contains(args[0], ".")) {
 			resolved, err := loadResolvedConfig(projectSelector)
 			if err != nil {
-				// The layered load fails on exactly the states the specialized
-				// root_agent resolution absorbs into a fail-closed explanation
-				// (#3264): an unloadable personal config, an unlistable project
-				// registry. For root_agent keys, degrade the surrounding
-				// explanation context to global scope and let the specialized
-				// value below answer; every other key keeps the loud error.
-				if !config.IsRootAgentExplainKey(args[0]) {
-					return jsonWrapError(cmd, configJSONFlag, err)
-				}
-				resolved, err = loadResolvedConfig("")
-				if err != nil {
-					return jsonWrapError(cmd, configJSONFlag, err)
-				}
-				// Keep the explanation header honest: the value shown below is
-				// resolved for the SELECTED repository even though the layered
-				// load degraded to global scope — a "global defaults" header
-				// would contradict the project-specific fail-closed candidates
-				// (#3264 review). projectSelector is non-empty here: a global
-				// load cannot fail on a project layer, so the degraded branch is
-				// only reachable with a repository in scope.
-				if abs, pathErr := config.ResolveUserPath(projectSelector); pathErr == nil {
-					if repo, repoErr := config.RepoFromPath(abs); repoErr == nil {
-						// selectedProjectDisplayRoot keeps the user-selected
-						// spelling, exactly as the normal load path does.
-						resolved.ProjectRoot = selectedProjectDisplayRoot(abs, repo.Root)
-					} else {
-						resolved.ProjectRoot = abs
-					}
-				}
+				return jsonWrapError(cmd, configJSONFlag, err)
 			}
 			value, ok := resolved.ResolvedValuePath(args[0])
-			// root_agent resolves through FOUR layers in the daemon
-			// (built-in/global/legacy/personal), but the generic resolver only
-			// knows its two singleton layers. Use the daemon's real four-layer
-			// resolution for both the concise value and --explain, or the two
-			// read modes can contradict each other (#2607). The specialized path
-			// also OWNS unknown-key detection for these keys: gating on the
-			// generic resolution first would reject valid fail-closed leaves —
-			// root_agent.program has no generic origin when no global program is
-			// configured, so the generic lookup reports it unknown before the
-			// fail-closed projector can answer (#3264 review).
-			if config.IsRootAgentExplainKey(args[0]) {
-				specialized, err := config.RootAgentExplainValue(projectSelector, args[0], explicitProject)
-				if err != nil {
-					return jsonWrapError(cmd, configJSONFlag, err)
-				}
-				value = specialized
-			} else if !ok {
+			if !ok {
 				return jsonWrapError(cmd, configJSONFlag, config.UnknownConfigKeyError(args[0]))
 			}
 			if configGetExplainFlag {
@@ -356,7 +309,7 @@ is refused rather than ignored. Run it on the daemon host to ask about that host
 		}
 		warnDeprecatedConfigProjectAlias(cmd)
 
-		projectSelector, explicitProject, err := configReadProjectSelector(configListRepoFlag, configListProjectFlag)
+		projectSelector, _, err := configReadProjectSelector(configListRepoFlag, configListProjectFlag)
 		if err != nil {
 			return jsonWrapError(cmd, configJSONFlag, err)
 		}
@@ -365,10 +318,7 @@ is refused rather than ignored. Run it on the daemon host to ask about that host
 			if err != nil {
 				return jsonWrapError(cmd, configJSONFlag, err)
 			}
-			values, err := config.RootAgentAwareResolution(resolved, projectSelector, explicitProject)
-			if err != nil {
-				return jsonWrapError(cmd, configJSONFlag, err)
-			}
+			values := resolved.Resolution
 			if configListExplainFlag {
 				if configJSONFlag {
 					output := configListExplanation{
@@ -377,10 +327,7 @@ is refused rather than ignored. Run it on the daemon host to ask about that host
 					}
 					return apiproto.WriteEnvelope(cmd.OutOrStdout(), apiproto.Success(output))
 				}
-				if err := writeConfigExplanations(cmd.OutOrStdout(), resolved, values); err != nil {
-					return err
-				}
-				return writeRootAgentShapeLegend(cmd.OutOrStdout())
+				return writeConfigExplanations(cmd.OutOrStdout(), resolved, values)
 			}
 			entries := configEntriesFromResolution(values)
 			if configJSONFlag {
@@ -390,10 +337,7 @@ is refused rather than ignored. Run it on the daemon host to ask about that host
 			for _, entry := range entries {
 				fmt.Fprintf(tw, "%s\t%s\n", entry.Key, formatConfigListValue(entry))
 			}
-			if err := tw.Flush(); err != nil {
-				return err
-			}
-			return writeRootAgentShapeLegend(cmd.OutOrStdout())
+			return tw.Flush()
 		}
 
 		entries, err := loadGlobalConfigEntries()
@@ -407,14 +351,6 @@ is refused rather than ignored. Run it on the daemon host to ask about that host
 		for _, e := range entries {
 			fmt.Fprintf(tw, "%s\t%s\n", e.Key, formatConfigListValue(e))
 		}
-		if err := tw.Flush(); err != nil {
-			return err
-		}
-		return writeRootAgentShapeLegend(cmd.OutOrStdout())
+		return tw.Flush()
 	},
-}
-
-func writeRootAgentShapeLegend(w io.Writer) error {
-	_, err := fmt.Fprintln(w, "# root_agents: legacy path map; root_agent: current project profile")
-	return err
 }

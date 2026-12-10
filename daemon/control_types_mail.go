@@ -1,0 +1,111 @@
+package daemon
+
+import (
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"github.com/sachiniyer/agent-factory/mail"
+)
+
+// The mailbox routes (#8235 PR 2). Every request names the CALLER with
+// SessionID (the stable instance id the client resolved via its own pane) or
+// nothing — a sessionless caller acts as `human`. RepoID/RepoPath carry the
+// project scope when the caller has no session to inherit it from; RepoPath is
+// a path on the daemon host.
+//
+// From is NEVER honored on any request. The daemon stamps the sender from the
+// resolved caller identity; the field exists in the wire shape only so a
+// sandbox-scoped caller (a later PR) can be refused for naming a sender at
+// all. A request that supplies it has it overwritten, not trusted.
+
+type SendMailRequest struct {
+	SessionID string `json:"session_id,omitempty"`
+	RepoID    string `json:"repo_id,omitempty"`
+	RepoPath  string `json:"repo_path,omitempty"`
+	// To is the address as sent: a session title, root, human, or a group
+	// (@idle, @program:<name>, @dispatched). Required.
+	To string `json:"to"`
+	// Type is a mail.Type; empty means "message".
+	Type string `json:"type,omitempty"`
+	// Subject and Body are the message text.
+	Subject string `json:"subject,omitempty"`
+	Body    string `json:"body,omitempty"`
+	// ReplyTo is the id of the message this one answers — a message id, not
+	// an address. Empty means the message replies to nothing.
+	ReplyTo string `json:"reply_to,omitempty"`
+	// Payload is an optional machine-readable JSON object (max 8 KiB).
+	Payload json.RawMessage `json:"payload,omitempty"`
+	// From is ignored — see the file comment. The daemon stamps it.
+	From string `json:"from,omitempty"`
+}
+
+type SendMailResponse struct {
+	ID         string   `json:"id"`
+	To         string   `json:"to"`
+	Recipients []string `json:"recipients"`
+	// CreatedAt is the message's stored instant — the same name every other
+	// mail shape uses for it (api.md: one field, one name, everywhere).
+	CreatedAt time.Time `json:"created_at"`
+	// From reports the sender the daemon stamped, so a caller can see who it
+	// was recorded as.
+	From string `json:"from"`
+}
+
+type CheckMailRequest struct {
+	SessionID string `json:"session_id,omitempty"`
+	RepoID    string `json:"repo_id,omitempty"`
+	RepoPath  string `json:"repo_path,omitempty"`
+	// Peek reads the unhandled mail without marking it handled.
+	Peek bool `json:"peek,omitempty"`
+	// WaitMs asks the handler to hold the request until a message for the
+	// caller arrives or the wait elapses; 0 returns immediately. Bounded.
+	WaitMs int64 `json:"wait_ms,omitempty"`
+	// Types limits the returned mail to these message types.
+	Types []string `json:"types,omitempty"`
+	// From limits the returned mail to this sender.
+	From string `json:"from,omitempty"`
+	// Limit caps how many messages are returned (0 = all matching).
+	Limit int `json:"limit,omitempty"`
+}
+
+type CheckMailResponse struct {
+	Messages []mail.Message `json:"messages"`
+}
+
+type ListMailRequest struct {
+	SessionID string `json:"session_id,omitempty"`
+	RepoID    string `json:"repo_id,omitempty"`
+	RepoPath  string `json:"repo_path,omitempty"`
+	// To limits the list to mail addressed to this concrete address; empty
+	// means the caller's own mail.
+	To string `json:"to,omitempty"`
+	// From limits the list to mail sent by this address.
+	From string `json:"from,omitempty"`
+	// Unhandled keeps only mail with at least one outstanding recipient —
+	// for the `to` address when set.
+	Unhandled bool `json:"unhandled,omitempty"`
+	// Since limits the list to mail created within this window, expressed as
+	// a Go duration string ("1h", "30m"); empty means no bound.
+	Since string `json:"since,omitempty"`
+	// Limit caps how many messages are returned (0 = all matching).
+	Limit int `json:"limit,omitempty"`
+}
+
+type ListMailResponse struct {
+	Messages []mail.Message `json:"messages"`
+}
+
+type GetMailRequest struct {
+	SessionID string `json:"session_id,omitempty"`
+	RepoID    string `json:"repo_id,omitempty"`
+	RepoPath  string `json:"repo_path,omitempty"`
+	// ID is the mail message id (a send response's `id`, or a list item's).
+	ID string `json:"id"`
+}
+
+type GetMailResponse = mail.Message
+
+func errUnknownMailMethod(method string) error {
+	return fmt.Errorf("internal: %q is not a mail route", method)
+}

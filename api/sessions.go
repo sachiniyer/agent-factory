@@ -442,7 +442,7 @@ pointing at one).`,
 
 		createTitle, err := resolveCreateTitle(args, createNameFlag)
 		if err != nil {
-			return jsonError(err)
+			return createFail(err)
 		}
 
 		// Trim the account flag so what is sent, what the daemon stores, and the
@@ -450,6 +450,14 @@ pointing at one).`,
 		// not a raw string the daemon's gates treat as absent while the record
 		// treats as present. Mirrors the Program normalization (#5123).
 		account := strings.TrimSpace(createAccountFlag)
+
+		// The tree's overrides and the session claim (#8235 PR 3): the pane's
+		// session is what hangs the new one under it, --parent and --report-to
+		// override the stamp.
+		reportTo, parent, sessionID, err := createDispatchFlags()
+		if err != nil {
+			return createFail(err)
+		}
 
 		inPlace := createHereFlag || createInPlaceFlag
 
@@ -479,9 +487,12 @@ pointing at one).`,
 			// A remote daemon owns the account and preflight answers (#5744).
 			ValidateFirst: apiclient.IsRemoteTarget(),
 			Host:          createHostFlag,
+			SessionID:     sessionID,
+			Parent:        parent,
+			ReportTo:      reportTo,
 		})
 		if err != nil {
-			return jsonError(err)
+			return createFail(err)
 		}
 
 		// An OLDER daemon does not know the account field and drops it silently,
@@ -870,13 +881,6 @@ func localCreateInputs(createTitle string, inPlace bool) (string, string, error)
 	workspace := repo.WorkspacePath()
 
 	if err := requireGitRepoWorkspace(workspace); err != nil {
-		return "", "", err
-	}
-
-	// Fail fast on the reserved root-agent title (#1106) before any daemon
-	// round trip, through the daemon's own refusal rather than a copy of its
-	// message: what is reserved is the derived tmux name, not the spelling (#3732).
-	if err := session.ReservedTitleRefusalFor(createTitle, workspace); err != nil {
 		return "", "", err
 	}
 

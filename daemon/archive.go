@@ -101,9 +101,6 @@ func (m *Manager) archiveSession(req ArchiveSessionRequest, taskTargets map[stri
 	// killsInFlight key, and the relocation key off the id-resolved identity,
 	// not the request's title. req is a value copy, so this is local.
 	req.Title = title
-	if session.IsReservedTitle(req.Title) {
-		return "", session.InstanceData{}, fmt.Errorf("cannot archive the reserved %q session", req.Title)
-	}
 	if instance == nil {
 		// A ghost disk record with no live instance has no in-memory worktree to
 		// relocate; there is nothing coherent to archive.

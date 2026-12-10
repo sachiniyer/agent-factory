@@ -114,7 +114,7 @@ type ConfigPane struct {
 	// the same read the app opens the pane with. A global write can move a
 	// project's effective value in ways no single row predicts — a merged map
 	// inherits the entries the project does not override, and a global-only
-	// key such as root_agents feeds another row's layer — so only a fresh read
+	// key feeds another row's layer — so only a fresh read
 	// knows what the project uses now. honored is the scope the read got.
 	reread func(repo *config.RepoContext) (entries []config.ConfigEntry, honored *config.RepoContext, err error)
 

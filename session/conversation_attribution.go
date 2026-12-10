@@ -15,7 +15,7 @@ import (
 //
 // Only a directory af owns exclusively attributes what is filed under it to
 // the session: a worktree af created for this session alone. An in-place row
-// (the root agent, an `af sessions create --here` session, an adopted external
+// (an `af sessions create --here` session or an adopted external
 // worktree) works in the user's own checkout, where the user's own agent, an
 // editor extension and any sibling in-place session file conversations too. A
 // newer one there says nothing about this row, and nothing there stands in
@@ -51,9 +51,9 @@ func (i *Instance) newerConversationCountsAgainstCarry(launchDir string) bool {
 // did not answer within its bound, and evidence is then false.
 func (i *Instance) newerConversationAttribution(launchDir string) (evidence, resolved bool) {
 	i.mu.RLock()
-	gw, inPlace, title := i.gitWorktree, i.inPlace, i.Title
+	gw, inPlace := i.gitWorktree, i.inPlace
 	i.mu.RUnlock()
-	if gw == nil || gw.IsExternalWorktree() || inPlace || IsReservedTitle(title) {
+	if gw == nil || gw.IsExternalWorktree() || inPlace {
 		return false, true
 	}
 	worktree, repo := gw.GetWorktreePath(), gw.GetRepoPath()

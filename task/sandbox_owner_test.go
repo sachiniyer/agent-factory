@@ -30,7 +30,7 @@ func TestAddTask_ClearsClientSuppliedSandboxOwner(t *testing.T) {
 		ID: "forgedowner", Name: "Forged owner", Prompt: "p", CronExpr: "20 * * * *",
 		ProjectPath: dir, Program: "claude", Enabled: true,
 		SandboxOwner: "attacker-session-id",
-	}, ActorAPI, nil, "")
+	}, ActorAPI, nil, "", "")
 	require.NoError(t, err)
 
 	assert.Empty(t, created.SandboxOwner, "the returned record must not carry a client-supplied sandbox_owner")
@@ -54,7 +54,7 @@ func TestAddTaskChecked_StampsSandboxOwnerFromParameter(t *testing.T) {
 		ID: "sandbox01", Name: "Sandbox task", Prompt: "p", CronExpr: "20 * * * *",
 		ProjectPath: dir, Program: "claude", Enabled: true,
 		SandboxOwner: "client-forged-owner",
-	}, ActorAPI, nil, "daemon-credential-owner")
+	}, ActorAPI, nil, "daemon-credential-owner", "")
 	require.NoError(t, err)
 	assert.Equal(t, "daemon-credential-owner", created.SandboxOwner,
 		"the daemon's sandboxOwner parameter overwrites any client-supplied value")
@@ -69,7 +69,7 @@ func TestAddTaskChecked_StampsSandboxOwnerFromParameter(t *testing.T) {
 		ID: "op01", Name: "Operator task", Prompt: "p", CronExpr: "20 * * * *",
 		ProjectPath: dir, Program: "claude", Enabled: true,
 		SandboxOwner: "client-forged-owner",
-	}, ActorAPI, nil, "")
+	}, ActorAPI, nil, "", "")
 	require.NoError(t, err)
 	assert.Empty(t, opCreated.SandboxOwner,
 		"an empty sandboxOwner parameter leaves no provenance — an operator-created task")

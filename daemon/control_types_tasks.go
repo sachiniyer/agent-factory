@@ -47,6 +47,12 @@ type AddTaskRequest struct {
 	// validated on their own machine; a REMOTE client cannot (the path is on the
 	// daemon's host), so the apiclient sets it for every remote target.
 	ValidatePath bool `json:"validate_path,omitempty"`
+	// SessionID is the caller's session claim — the stable id of the af session
+	// whose pane ran the add (#8235 PR 3) — resolved the way
+	// CreateSessionRequest.SessionID is so the daemon records it as the task's
+	// added_by, the record a task-spawned session's parent_id hangs from.
+	// Empty for an operator add (TUI, web, a terminal outside any session).
+	SessionID string `json:"session_id,omitempty"`
 }
 type AddTaskResponse struct {
 	OK bool `json:"ok"`

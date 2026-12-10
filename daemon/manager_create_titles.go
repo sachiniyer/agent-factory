@@ -44,15 +44,29 @@ func (m *Manager) branchForTitle(title string) string {
 	return git.BranchForTitle(m.cfg.BranchPrefix, title)
 }
 
+// reserveUnsampledDeleteSeq tells reserveCreateWithWorktreeAdmission to take
+// its own fence-transition sample. A create that resolved identity questions
+// ahead of admission — the tree's dispatch resolution runs its own repo
+// lookup — instead passes the sample it took before that lookup, so the
+// fence still covers the whole unlocked span.
+const reserveUnsampledDeleteSeq = ^uint64(0)
+
 // reserveCreate keeps the established unit-test seam free of a long-lived
 // reservation. Production uses reserveCreateForSession and holds admission from
 // its final observation through live-row publication.
 func (m *Manager) reserveCreate(req CreateSessionRequest) (*config.RepoContext, string, func(), *session.InstanceData, error) {
-	return m.reserveCreateWithWorktreeAdmission(req, false)
+	return m.reserveCreateWithWorktreeAdmission(req, false, reserveUnsampledDeleteSeq)
 }
 
 func (m *Manager) reserveCreateForSession(req CreateSessionRequest) (*config.RepoContext, string, func(), *session.InstanceData, error) {
-	return m.reserveCreateWithWorktreeAdmission(req, true)
+	return m.reserveCreateWithWorktreeAdmission(req, true, reserveUnsampledDeleteSeq)
+}
+
+// reserveCreateForSessionSampled is reserveCreateForSession carrying a
+// fence-transition sample taken earlier, so an admission that ran repo-keyed
+// work ahead of it stays inside the delete fence's window (#8253 review).
+func (m *Manager) reserveCreateForSessionSampled(req CreateSessionRequest, deleteSeq uint64) (*config.RepoContext, string, func(), *session.InstanceData, error) {
+	return m.reserveCreateWithWorktreeAdmission(req, true, deleteSeq)
 }
 
 // refuseHeldBranchReuseLocked refuses an explicit-title create BEFORE the
@@ -423,9 +437,7 @@ func (m *Manager) nextAvailableTitleLocked(repoID, repoPath, baseTitle, program 
 	// Shape errors belong to the base, not to any candidate's availability.
 	// Validate once before the suffix walk so controls do not burn all 10,000
 	// rungs and whitespace cannot turn into a punctuation-only "   -2" title.
-	// allowReserved stays true here because a base of "root" deliberately skips
-	// the reserved bare candidate and resolves to "root-2" below.
-	if err := m.validateTitleShapeLocked(repoPath, baseTitle, namespace, true); err != nil {
+	if err := m.validateTitleShapeLocked(repoPath, baseTitle, namespace); err != nil {
 		return "", err
 	}
 	// Session records are not the only thing that can make a candidate unusable
@@ -457,7 +469,7 @@ func (m *Manager) nextAvailableTitleLocked(repoID, repoPath, baseTitle, program 
 			skipped = append(skipped, heldRung{title: candidate, holder: strings.Join(holders, ", ")})
 			continue
 		}
-		err := m.validateTitleAvailableLocked(repoID, repoPath, candidate, program, namespace, false, diskData, inPlace)
+		err := m.validateTitleAvailableLocked(repoID, repoPath, candidate, program, namespace, diskData, inPlace)
 		if err == nil {
 			m.logHeldSuffixWalkLocked(baseTitle, candidate, skipped)
 			return candidate, nil

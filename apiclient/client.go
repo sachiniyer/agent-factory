@@ -337,8 +337,22 @@ func (c *Client) roundTrip(httpReq *http.Request, resp any) error {
 	// Status still wins over body decoding so malformed or zero-shaped proxy
 	// responses can never become a successful call.
 	if httpResp.StatusCode == http.StatusNotFound {
-		if routeNotServed404(raw, httpReq.URL.Path, c.remoteTransport == nil) {
+		local := c.remoteTransport == nil
+		if routeNotServed404(raw, httpReq.URL.Path, local) {
 			return &RouteNotServedError{Route: httpReq.URL.Path, Detail: notServedDetail(raw)}
+		}
+		// A 404 the catch-all did not write is the handler's own refusal when
+		// the answer provably came from the daemon: the socket has no other
+		// candidate, and remote the daemon_rejected marker carries the proof.
+		// Decoding through the ordinary envelope path keeps the refusal's own
+		// text and the caller's classification of it; anything else — a proxy
+		// page, a remote envelope without the marker — leaves the request's
+		// outcome unconfirmed rather than misnamed.
+		var env struct {
+			Error *apiproto.EnvelopeError `json:"error"`
+		}
+		if json.Unmarshal(raw, &env) == nil && env.Error != nil && (local || env.Error.DaemonRejected) {
+			return interpretEnvelopeError(httpReq.URL.Path, httpResp.StatusCode, env.Error)
 		}
 		return &UnconfirmedHTTPResponseError{
 			Route: httpReq.URL.Path, Status: httpResp.StatusCode, Detail: notServedDetail(raw),

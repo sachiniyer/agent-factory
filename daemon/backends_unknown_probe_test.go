@@ -20,7 +20,7 @@ import (
 // re-read's git probe goes unanswered. The real git must already have been used
 // for repo setup before this is installed.
 //
-// Mirrors daemon/rootagent_repoprobe_test.go's installUnanswerableGit pattern:
+// Mirrors api/repo_probe_narration_test.go's installUnanswerableGit pattern:
 // a signalled death has a negative exit code, so probeWentUnanswered classifies
 // it as unanswered, and RepoFromPath wraps the error with ErrRepoProbeUnanswered.
 func installKillingGitShim(t *testing.T) {

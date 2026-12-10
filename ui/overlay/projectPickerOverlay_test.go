@@ -1264,7 +1264,7 @@ func TestMergePreservingSessionRowsReplacedRootKeepsTheLiveSession(t *testing.T)
 // TestMergePreservingSessionRowsBothFailedKeepsLastKnownCounts pins the #4888
 // review finding on the zero-count graft: when the session snapshot AND the
 // registry read both fail, fresh carries synthesized zero-count fallback rows
-// (root_agents, the active workspace). If one shares a preserved row's RepoID,
+// (the active workspace). If one shares a preserved row's RepoID,
 // the graft must graft the IDENTITY while keeping the preserved row's
 // last-known counts — no successful snapshot exists to prove them zero.
 func TestMergePreservingSessionRowsBothFailedKeepsLastKnownCounts(t *testing.T) {
@@ -1272,7 +1272,7 @@ func TestMergePreservingSessionRowsBothFailedKeepsLastKnownCounts(t *testing.T) 
 		{Name: "alpha", Root: "/repos/alpha", RepoID: "repo-alpha", RegistryID: "prj_aaa", RegistryRoot: "/repos/alpha", RegistryCheckoutID: "chk_a", SessionCount: 4, InPlaceCount: 1},
 	}
 	fresh := []Project{
-		// The synthesized fallback row root_agents/active produced — no
+		// The synthesized fallback row the workspace produced — no
 		// registry identity, no real counts.
 		{Name: "alpha", Root: "/repos/alpha", RepoID: "repo-alpha"},
 	}

@@ -195,11 +195,6 @@ export interface SessionData {
    *  silently, and a UI reporting an identity the session does not have is the
    *  exact failure the feature exists to prevent. */
   account?: string;
-  /** Daemon-owned reserved-root decision (#2513): true for the always-on root
-   *  agent. The web pins root to the top of the rail and draws the demarcation rule
-   *  by CONSUMING this decision (session.IsReservedTitle, projected) rather than
-   *  re-matching the title in the browser; absence/false fails closed (not root). */
-  is_root?: boolean;
   /** Live, projection-only model diagnostic; never restored from instances.json. */
   model_change?: AgentModelChange;
   /** Bounded warning for an archive whose complete retained report is storage-only.
@@ -246,13 +241,6 @@ export interface SessionData {
   last_prompt_delivery_status?: PromptDeliveryStatus;
   /** RFC3339 time when the daemon most recently observed pane bytes change. */
   last_pane_churn_at?: string;
-  /** One-shot note on a re-created root agent that did not demonstrably come back
-   *  on its prior conversation (#2629): "fresh" when its context is provably gone,
-   *  "unknown" when the resolved command selects its own conversation so af cannot
-   *  say. The daemon clears it the first time any client opens the session's pane.
-   *  An unrecognized value renders no note — a newer daemon must never make this
-   *  rail invent one. */
-  root_recreate_context?: "fresh" | "unknown";
   /** Usage-limit reset time (RFC3339), present only for a LimitReached row. */
   limit_reset_at?: string;
   /** Present while a committed identity change still owes its replacement mission. */

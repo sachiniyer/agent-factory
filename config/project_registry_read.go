@@ -61,8 +61,8 @@ func projectRegistryDirPresent(dir string) (bool, error) {
 // recovery (#3315 review): presence follows the registry path
 // (projectRegistryDirPresent), so a dangling symlink reads as absent-invalid
 // rather than empty, and an empty result is bound to a present registry by a
-// post-read check. Callers that can degrade per record (the daemon's
-// root-agent snapshot and heal) use this; callers for whom a partial view
+// post-read check. Callers that can degrade per record (the daemon's startup
+// snapshot and identity heal) use this; callers for whom a partial view
 // could fabricate an answer keep the strict ListProjects.
 func ListProjectsDetailed() ([]Project, []ProjectRecordFailure, []string, bool, error) {
 	dir, err := projectRegistryDir()
@@ -213,10 +213,9 @@ func loadProjectRecords(dir string) ([]projectRecord, error) {
 // real record was still visited — so it is returned in strays for a warning,
 // never as a failure; only a name that cannot be a record qualifies, since a
 // record directory clobbered into a file must read as a FAILED record. (Residue, accepted with the rule: a failed record's
-// root path is inside the unreadable record, so its suppression cannot be
-// keyed to a repo — a legacy root_agents entry for that same repo still
-// resolves from its own key. The wrong-scope alternative, turning one bad
-// record into a machine-wide root-agent outage, is what #3297 removes.)
+// root path is inside the unreadable record, so its suppression is keyed
+// per-record — the wrong-scope alternative, turning one bad record into a
+// machine-wide outage, is what #3297 removes.)
 func loadProjectRecordsDetailed(dir string) (records []projectRecord, failures []ProjectRecordFailure, strays []string, err error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -395,9 +394,6 @@ func ReconcileProjectRepoID(projectID, repoID string, stillWanted func() bool) (
 		// backfill passes.
 		if stillWanted != nil && !stillWanted() {
 			declined = true
-			if identityWriteDeclinedHookForTest != nil {
-				identityWriteDeclinedHookForTest()
-			}
 			return nil
 		}
 		for _, record := range records {
@@ -426,20 +422,6 @@ func ReconcileProjectRepoID(projectID, repoID string, stillWanted func() bool) (
 		return false, ErrIdentityWriteDeclined
 	}
 	return wrote, err
-}
-
-// identityWriteDeclinedHookForTest, when non-nil, runs the moment a write is
-// declined under the registry lock. It exists for one interleaving: a caller
-// whose predicate said no can have its reason disappear before the caller acts
-// on the decline (#3530 review id 3920258558), and that window is a few
-// instructions wide in a real daemon.
-var identityWriteDeclinedHookForTest func()
-
-// SetIdentityWriteDeclinedHookForTest installs hook for the duration of a test
-// in another package, and clears it afterwards.
-func SetIdentityWriteDeclinedHookForTest(t interface{ Cleanup(func()) }, hook func()) {
-	identityWriteDeclinedHookForTest = hook
-	t.Cleanup(func() { identityWriteDeclinedHookForTest = nil })
 }
 
 // ProjectCheckoutMatchesContext is ProjectCheckoutMatches with caller-owned

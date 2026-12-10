@@ -27,7 +27,7 @@ type Project struct {
 	Root         string
 	SessionCount int
 	// InPlaceCount is how many of SessionCount's live sessions sit on an
-	// in-place/external worktree (`af sessions create --here`, the root agent).
+	// in-place/external worktree (`af sessions create --here`).
 	// Delete-project cannot archive those — it tears them down (#1973) — so the
 	// confirmation must state the real archived-vs-torn-down split before the
 	// user consents. Derived from the same cross-repo snapshot as SessionCount.
@@ -137,7 +137,7 @@ type ProjectPickerOverlay struct {
 	// of presenting the list as complete.
 	degraded bool
 	// snapshotDegraded marks a failed cross-repo session snapshot fetch: the
-	// rows still render from the registry/active/root_agents union, but every
+	// rows still render from the registry/active union, but every
 	// project's live SessionCount/InPlaceCount is silently zeroed (the fetch
 	// that populates them never answered). The destructive D path gates on
 	// this — those zeroed counts are exactly what would let

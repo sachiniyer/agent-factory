@@ -449,28 +449,16 @@ func TestTaskMutations_LegacyTaskScopeStillValidatesTarget(t *testing.T) {
 
 // TestDeleteProject_TaskBlockerIsPreflight preserves the project's lifecycle
 // configuration when a predictable blocker makes deletion impossible. The
-// root-agent opt-in and in-memory respawn policy must be unchanged.
+// session's liveness and its worktree must be unchanged.
 func TestDeleteProject_TaskBlockerIsPreflight(t *testing.T) {
 	manager, repoID, repoPath := newStatusTestManager(t)
 	inst, source := registerArchivable(t, manager, repoID, repoPath, "worker")
 	require.NoError(t, task.AddTask(archiveTargetTask("delete01", "Deletion Blocker", repoPath, "worker", true)))
 
-	seed := config.DefaultConfig()
-	seed.RootAgents = map[string]config.RootAgentConfig{repoPath: {}}
-	require.NoError(t, config.SaveConfig(seed))
-
 	result, err := manager.DeleteProject(DeleteProjectRequest{RepoID: repoID, RepoPath: repoPath})
 	require.Error(t, err)
 	assert.Empty(t, result.Archived)
 	assert.Contains(t, err.Error(), "Deletion Blocker")
-
-	cfg, loadErr := config.LoadConfig()
-	require.NoError(t, loadErr)
-	assert.Contains(t, cfg.RootAgents, repoPath, "task refusal must precede durable root-agent removal")
-	manager.mu.Lock()
-	_, suppressed := manager.deletedRootRepos[repoID]
-	manager.mu.Unlock()
-	assert.False(t, suppressed, "task refusal must precede in-memory root-agent suppression")
 	assert.Equal(t, session.LiveReady, inst.GetLiveness())
 	_, statErr := os.Stat(source)
 	assert.NoError(t, statErr)
@@ -488,13 +476,12 @@ func TestDeleteProject_FencesCreateAfterTaskPreflight(t *testing.T) {
 
 	mutationReached := make(chan struct{})
 	resumeDelete := make(chan struct{})
-	orig := deregisterRootAgents
-	deregisterRootAgents = func(...string) ([]string, error) {
+	deleteProjectPreMutationHookForTest = func() error {
 		close(mutationReached)
 		<-resumeDelete
-		return nil, errors.New("forced stop before mutation")
+		return errors.New("forced stop before mutation")
 	}
-	t.Cleanup(func() { deregisterRootAgents = orig })
+	t.Cleanup(func() { deleteProjectPreMutationHookForTest = nil })
 
 	deleteDone := make(chan error, 1)
 	go func() {
@@ -584,13 +571,12 @@ func TestProjectDeleteAndRestoreAdmissionAreMutuallyExclusive(t *testing.T) {
 
 			mutationReached := make(chan struct{})
 			resumeDelete := make(chan struct{})
-			orig := deregisterRootAgents
-			deregisterRootAgents = func(...string) ([]string, error) {
+			deleteProjectPreMutationHookForTest = func() error {
 				close(mutationReached)
 				<-resumeDelete
-				return nil, errors.New("forced stop before mutation")
+				return errors.New("forced stop before mutation")
 			}
-			t.Cleanup(func() { deregisterRootAgents = orig })
+			t.Cleanup(func() { deleteProjectPreMutationHookForTest = nil })
 
 			deleteDone := make(chan error, 1)
 			go func() {
@@ -632,7 +618,7 @@ func TestDeleteProject_RefusesClaimedArchivedRestore(t *testing.T) {
 }
 
 func TestDeleteProject_TargetedExternalSessionsArePreflightBlockers(t *testing.T) {
-	for _, title := range []string{session.RootSessionTitle, "inplace"} {
+	for _, title := range []string{"root", "inplace"} {
 		t.Run(title, func(t *testing.T) {
 			manager, repoID, repoPath := newStatusTestManager(t)
 			gw, err := sessiongit.NewGitWorktreeFromStorage(repoPath, repoPath, title, "master", "", true, false)
@@ -649,55 +635,16 @@ func TestDeleteProject_TargetedExternalSessionsArePreflightBlockers(t *testing.T
 			require.NoError(t, manager.storage.SaveInstances(manager.InstancesSnapshot()))
 			require.NoError(t, task.AddTask(archiveTargetTask("external1", "External Target", repoPath, title, true)))
 
-			seed := config.DefaultConfig()
-			seed.RootAgents = map[string]config.RootAgentConfig{repoPath: {}}
-			require.NoError(t, config.SaveConfig(seed))
-
 			result, err := manager.DeleteProject(DeleteProjectRequest{RepoID: repoID, RepoPath: repoPath})
 			require.Error(t, err, "deletion must not silently remove an enabled task target")
 			assert.Empty(t, result.Killed)
 			assert.Contains(t, err.Error(), "External Target")
-			cfg, loadErr := config.LoadConfig()
-			require.NoError(t, loadErr)
-			assert.Contains(t, cfg.RootAgents, repoPath, "blocker must precede root-agent mutation")
 			manager.mu.Lock()
 			_, stillTracked := manager.instances[daemonInstanceKey(repoID, title)]
 			manager.mu.Unlock()
 			assert.True(t, stillTracked)
 		})
 	}
-}
-
-func TestDeleteProject_AbsentConfiguredRootTargetIsPreflightBlocker(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
-	repoPath := setupControlRepo(t)
-	repo, err := config.RepoFromPath(repoPath)
-	require.NoError(t, err)
-	cfg := config.DefaultConfig()
-	cfg.RootAgents = map[string]config.RootAgentConfig{repoPath: {}}
-	require.NoError(t, config.SaveConfig(cfg))
-	manager, err := NewManager(cfg)
-	require.NoError(t, err)
-	require.True(t, manager.repoRootAgentWillMaterialize(repo.ID))
-	manager.mu.Lock()
-	_, rootLoaded := manager.instances[daemonInstanceKey(repo.ID, session.RootSessionTitle)]
-	manager.mu.Unlock()
-	require.False(t, rootLoaded, "precondition: configured root is momentarily absent")
-	require.NoError(t, task.AddTask(archiveTargetTask(
-		"rootgone", "Absent Root Target", repoPath, session.RootSessionTitle, true,
-	)))
-
-	result, err := manager.DeleteProject(DeleteProjectRequest{RepoID: repo.ID, RepoPath: repoPath})
-	require.Error(t, err, "deletion must not strand a task behind the reserved root title")
-	assert.Empty(t, result.Archived)
-	assert.Contains(t, err.Error(), "Absent Root Target")
-	stored, loadErr := config.LoadConfig()
-	require.NoError(t, loadErr)
-	assert.Contains(t, stored.RootAgents, repoPath, "blocker must precede root-agent config removal")
-	manager.mu.Lock()
-	_, suppressed := manager.deletedRootRepos[repo.ID]
-	manager.mu.Unlock()
-	assert.False(t, suppressed, "blocker must precede in-memory root suppression")
 }
 
 func TestDeleteProject_LoadsTaskTargetsOnce(t *testing.T) {

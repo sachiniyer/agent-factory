@@ -85,12 +85,11 @@ var killLossCheck = assessKillLoss
 // dialog is still open, so a cancelled dialog — or a newer one for another
 // press — never receives a stale assessment.
 type killLossCheckedMsg struct {
-	dialog   *overlay.ConfirmationOverlay
-	title    string
-	reserved bool
-	impact   *session.WorktreeCleanupImpact
-	loss     killLossAssessment
-	action   tea.Cmd
+	dialog *overlay.ConfirmationOverlay
+	title  string
+	impact *session.WorktreeCleanupImpact
+	loss   killLossAssessment
+	action tea.Cmd
 }
 
 // openPendingKillConfirm opens the kill confirmation before its loss checks
@@ -98,25 +97,25 @@ type killLossCheckedMsg struct {
 // cleanup impact); the confirm is withheld until the checks land, because the
 // bare prompt may only show with positive evidence that nothing unmerged is lost
 // (#2022). It returns the cmd that runs the checks.
-func (m *home) openPendingKillConfirm(title string, reserved bool, impact *session.WorktreeCleanupImpact, base killLossAssessment, action tea.Cmd) tea.Cmd {
+func (m *home) openPendingKillConfirm(title string, impact *session.WorktreeCleanupImpact, base killLossAssessment, action tea.Cmd) tea.Cmd {
 	// Read the seam here, on the event loop: reading it inside the cmd goroutine
 	// would race a parallel test's swap (#960 PR 4 race-fix class).
 	check := killLossCheck
 	worktree := *impact
-	return m.openPendingKillConfirmWith(title, reserved, impact, base, action, func() killLossAssessment { return check(worktree) })
+	return m.openPendingKillConfirmWith(title, impact, base, action, func() killLossAssessment { return check(worktree) })
 }
 
 // openPendingRemoteKillConfirm is openPendingKillConfirm for an off-box
 // session: its workspace is on another host, so the loss is measured by the
 // session's agent-server through the daemon (#5571 W8.2) instead of by git on
 // this machine's disk.
-func (m *home) openPendingRemoteKillConfirm(title string, reserved bool, target sessionActionTarget, base killLossAssessment, action tea.Cmd) tea.Cmd {
+func (m *home) openPendingRemoteKillConfirm(title string, target sessionActionTarget, base killLossAssessment, action tea.Cmd) tea.Cmd {
 	check := remoteKillLossCheck
-	return m.openPendingKillConfirmWith(title, reserved, nil, base, action, func() killLossAssessment { return check(target) })
+	return m.openPendingKillConfirmWith(title, nil, base, action, func() killLossAssessment { return check(target) })
 }
 
-func (m *home) openPendingKillConfirmWith(title string, reserved bool, impact *session.WorktreeCleanupImpact, base killLossAssessment, action tea.Cmd, measure func() killLossAssessment) tea.Cmd {
-	cmd := m.confirmAction(killConfirmMessage(title, "", reserved, impact), action)
+func (m *home) openPendingKillConfirmWith(title string, impact *session.WorktreeCleanupImpact, base killLossAssessment, action tea.Cmd, measure func() killLossAssessment) tea.Cmd {
+	cmd := m.confirmAction(killConfirmMessage(title, "", impact), action)
 	dialog := m.confirmationOverlay
 	dialog.SetPending(killCheckPendingNote)
 	return tea.Batch(cmd, func() tea.Msg {
@@ -129,12 +128,11 @@ func (m *home) openPendingKillConfirmWith(title string, reserved bool, impact *s
 		}
 		loss.remote = loss.remote || base.remote
 		return killLossCheckedMsg{
-			dialog:   dialog,
-			title:    title,
-			reserved: reserved,
-			impact:   impact,
-			loss:     loss,
-			action:   action,
+			dialog: dialog,
+			title:  title,
+			impact: impact,
+			loss:   loss,
+			action: action,
 		}
 	})
 }
@@ -228,17 +226,17 @@ func (m *home) handleKillLossChecked(msg killLossCheckedMsg) (tea.Model, tea.Cmd
 	if m.state != stateConfirm || m.confirmationOverlay != msg.dialog {
 		return m, nil
 	}
-	return m, m.openKillConfirm(msg.title, msg.reserved, msg.impact, msg.loss, msg.action)
+	return m, m.openKillConfirm(msg.title, msg.impact, msg.loss, msg.action)
 }
 
 // openKillConfirm opens the complete kill confirmation for an assessed loss.
-func (m *home) openKillConfirm(title string, reserved bool, impact *session.WorktreeCleanupImpact, loss killLossAssessment, action tea.Cmd) tea.Cmd {
+func (m *home) openKillConfirm(title string, impact *session.WorktreeCleanupImpact, loss killLossAssessment, action tea.Cmd) tea.Cmd {
 	if loss.severe != "" {
 		// The severe consequence and any dirty-worktree warning are the critical
 		// content the user is consenting to; they must render in full or the
 		// overlay refuses the confirm (#1973). Only the recovery hint — genuine
 		// elaboration — goes in the clippable detail.
-		critical := killConfirmMessage(title, joinWarnings(append([]string{loss.severe}, loss.warnings...)), reserved, impact)
+		critical := killConfirmMessage(title, joinWarnings(append([]string{loss.severe}, loss.warnings...)), impact)
 		archiveKey := keys.GlobalKeyBindings[keys.KeyArchive].Help().Key
 		detail := killArchiveHint(loss.remote, archiveKey)
 		cmd := m.confirmActionWithDetail(critical, detail, action)
@@ -246,15 +244,7 @@ func (m *home) openKillConfirm(title string, reserved bool, impact *session.Work
 		return cmd
 	}
 
-	cmd := m.confirmAction(killConfirmMessage(title, joinWarnings(loss.warnings), reserved, impact), action)
-	if reserved {
-		// Break the muscle-memory D+y reflex on the daemon-managed singleton
-		// (#1238): a distinct confirm key means a reflexive 'y' — the ordinary
-		// kill confirmation — is ignored, so the user has to read the warning
-		// and press the named key before root is torn down.
-		m.confirmationOverlay.SetConfirmKey(rootKillConfirmKey)
-	}
-	return cmd
+	return m.confirmAction(killConfirmMessage(title, joinWarnings(loss.warnings), impact), action)
 }
 
 // killArchiveHint is the recovery hint under a severe kill dialog, true to the

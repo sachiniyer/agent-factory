@@ -83,6 +83,14 @@ var verbTargetClass = map[string]string{
 	"af proposal start":      classRouted,
 	"af proposal write":      classRouted,
 
+	// The mailbox is local-only in #8235 PR 2: the store lives on this
+	// machine's daemon and the sandbox callback wiring is a later milestone,
+	// so each verb refuses a remote target itself (api/mail.go mailVerbGuard).
+	"af mail send":  classRefusedInVerb,
+	"af mail check": classRefusedInVerb,
+	"af mail list":  classRefusedInVerb,
+	"af mail show":  classRefusedInVerb,
+
 	"af quota":             classRouted,
 	"af daemon status":     classRouted, // the target's health route
 	"af config set":        classRouted, // global form; --project refuses in-verb
@@ -125,6 +133,10 @@ var verbTargetClass = map[string]string{
 	"af ssh-relay":       classLocal,
 	"af gen-docs":        classLocal,
 	"af hook-guard-tmux": classLocal,
+	// W7.8: run on the SANDBOX host by git and the gh shim; each dials its own
+	// session's callback socket, never a --daemon-url target.
+	"af internal git-credential": classLocal,
+	"af internal gh-shim":        classLocal,
 }
 
 func collectLeaves(c *cobra.Command, out *[]string) {

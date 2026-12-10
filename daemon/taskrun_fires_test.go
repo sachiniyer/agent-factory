@@ -848,7 +848,7 @@ func TestTaskFireResidue_RejectsArmingVerdicts(t *testing.T) {
 		want   bool
 	}{
 		{"arming-cleared empty status", "", false},
-		{"arming refusal", notArmedPrefix + "root agent policy disabled", false},
+		{"arming refusal", notArmedPrefix + "target relationship is unsafe", false},
 		{"shutdown abort", taskStatusAbortedShutdown, false},
 		{"other abort", "aborted: superseded", false},
 		{"reconcile failure", "errored: " + errTaskFireReconcile.Error(), false},

@@ -86,7 +86,7 @@ var errNotAttempted = errors.New("delivery not attempted")
 // The marker used to be a PROSE invariant every call site had to remember, and
 // two messages that read fine to a human broke it by saying "event not
 // delivered" instead (#3477) — silently costing the watcher its rate-slot refund
-// on the root-agent paths. A substring contract cannot be enforced by a comment,
+// on those paths. A substring contract cannot be enforced by a comment,
 // so it is enforced here, at the one constructor every pre-flight failure passes
 // through: whatever a call site writes, the wire text is refundable. Call sites
 // should still SPELL the marker where it reads naturally (most already do, and
@@ -204,9 +204,9 @@ func (e *targetBackedOffError) Is(target error) bool {
 
 // deferWhileAttached reports whether an automated delivery must be held because a
 // TUI is attached full-screen to the target (#1586). Every SendPrompt delivery
-// path routes through this: the fast "exists" path AND both wait-then-send paths
-// (the concurrent-create retry here and the re-emerging-root path in
-// rootagent.go). A TUI can attach during either wait — PauseStatusPoll leases by
+// path routes through this: the fast "exists" path AND the wait-then-send path
+// (the concurrent-create retry here). A TUI can attach during the wait —
+// PauseStatusPoll leases by
 // (repoID, title) even before the session exists — so all three must re-check the
 // lease right before sending, or an automated prompt pastes into the pane the
 // user is typing in (#1638). Only automated deliveries set DeferWhileAttached; a
@@ -389,15 +389,6 @@ func (m *Manager) deliverPromptWithOutcome(req DeliverPromptRequest) (string, se
 			"the target session no longer exists; a sandbox-created task never creates one"), notDeliveredMarker))
 	}
 
-	// If the absent target is this repo's daemon-managed root agent — only
-	// momentarily gone while the ensure loop re-materializes it — wait for it to
-	// return and send into it, rather than falling through to auto-create (which
-	// the reserved-name guard would reject, dropping the event with a misleading
-	// "pick another name" error; #1223).
-	if status, deliveryStatus, handled, rerr := m.deliverToReemergingRoot(repo, req); handled {
-		return status, deliveryStatus, false, session.InstanceData{}, rerr
-	}
-
 	// The session is absent and, because deliveries to this target serialize on
 	// the per-target lock, no other in-daemon delivery is creating it. Validate
 	// and create through one boundary-owning helper so task provenance covers
@@ -526,6 +517,11 @@ func (m *Manager) createMissingPromptTarget(req DeliverPromptRequest) (_ session
 		// reloads the task's CURRENT policy, so this records that intent at
 		// creation and carries it across such an edit.
 		TaskTargetSession: true,
+		// The caller's session claim (#8235 PR 3): a send-prompt --create run
+		// inside an af pane hangs the auto-created session under that session;
+		// a task delivery carries no claim — its parent comes from the task's
+		// added_by inside the create's dispatch resolution.
+		SessionID: req.SessionID,
 	})
 }
 

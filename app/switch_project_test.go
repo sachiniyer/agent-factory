@@ -123,7 +123,9 @@ func TestBuildProjectListCachesResolvedPathsAcrossPolls(t *testing.T) {
 	h.repoRoot = repoRoot
 	h.repoID = config.RepoIDFromRoot(repoRoot)
 	cachedRoot := initTestGitRepo(t)
-	h.appConfig.RootAgents = map[string]config.RootAgentConfig{cachedRoot: {}}
+	if _, err := config.RegisterProject(cachedRoot); err != nil {
+		t.Fatalf("RegisterProject: %v", err)
+	}
 
 	poll := func() (budgeted []string, cachedAt time.Time, cached bool) {
 		t.Helper()
@@ -209,7 +211,6 @@ func TestBuildProjectListGivesInactivePathsIndependentResolutionBudgets(t *testi
 	h := newTestHome(t)
 	h.repoRoot = ""
 	h.repoID = ""
-	h.appConfig.RootAgents = map[string]config.RootAgentConfig{}
 	_, err := config.RegisterProject(registeredRoot)
 	require.NoError(t, err)
 
@@ -284,7 +285,6 @@ func TestBuildProjectListInvalidatesVanishedRegisteredWorktree(t *testing.T) {
 	h := newTestHome(t)
 	h.repoRoot = ""
 	h.repoID = ""
-	h.appConfig.RootAgents = map[string]config.RootAgentConfig{}
 	_, err := config.RegisterProject(registeredRoot)
 	require.NoError(t, err)
 	data := []session.InstanceData{{
@@ -332,7 +332,6 @@ func TestBuildProjectListRevalidatesPresentReplacementCheckout(t *testing.T) {
 	h := newTestHome(t)
 	h.repoRoot = ""
 	h.repoID = ""
-	h.appConfig.RootAgents = map[string]config.RootAgentConfig{}
 	_, err := config.RegisterProject(registeredRoot)
 	require.NoError(t, err)
 	data := []session.InstanceData{{
@@ -370,6 +369,173 @@ func TestBuildProjectListRevalidatesPresentReplacementCheckout(t *testing.T) {
 	}, liveWorkspaceUnresolved, liveRoot, projectPathScanTimeout)
 	assert.True(t, projectWithCountHasRoot(second, 1, liveRoot),
 		"an expired registry resolution must not lend the bare identity to a replacement checkout")
+}
+
+// TestBuildProjectListRecordsAnUnansweredProbeOutcome pins one ledger class
+// (#8247 review): a probe that spends its whole budget without answering is
+// recorded as unanswered, and the picker's rebind affordances read that class
+// rather than collapsing it into "nothing is there".
+//
+// The probed path is a registry record's root — the same source
+// buildProjectListFromView hands resolveProjectPaths for every registered
+// project — so the class is pinned on the fixture the poll actually carries.
+func TestBuildProjectListRecordsAnUnansweredProbeOutcome(t *testing.T) {
+	h := newTestHome(t)
+	h.repoRoot = ""
+	h.repoID = ""
+
+	registeredRoot := initTestGitRepo(t)
+	project, err := config.RegisterProject(registeredRoot)
+	require.NoError(t, err)
+
+	// The path still holds a live workspace, and every probe for it stalls
+	// past the budget — indistinguishable from absence by resolvedAt alone.
+	// The stand-in sleeps for an order of magnitude longer than the budget, so
+	// the outcome is deterministic in the right direction: a probe that never
+	// reached git is unanswered too, which is the same verdict this asserts.
+	realGit, err := exec.LookPath("git")
+	require.NoError(t, err)
+	binDir := t.TempDir()
+	wrapper := filepath.Join(binDir, "git")
+	require.NoError(t, os.WriteFile(wrapper, []byte("#!/bin/sh\ncase \" $* \" in\n  *\"$AF_STALLED_PROJECT\"*) /bin/sleep 2; exit 1 ;;\nesac\nexec \"$AF_REAL_GIT\" \"$@\"\n"), 0o755))
+	t.Setenv("AF_STALLED_PROJECT", project.Root)
+	t.Setenv("AF_REAL_GIT", realGit)
+	t.Setenv("PATH", binDir)
+
+	projects, degraded, budgets := h.buildProjectListFromCounted(nil)
+	require.False(t, degraded)
+	require.Equal(t, probeOutcomeUnanswered, probeOutcomeFor(t, budgets, project.Root),
+		"the stalled stand-in must leave the probe unanswered")
+	found := false
+	for _, p := range projects {
+		if p.RepoID == project.RepoID {
+			found = true
+		}
+	}
+	assert.True(t, found,
+		"an unanswered probe is not evidence that the path is gone, so the record keeps "+
+			"its own row under the identity it recorded: got %+v", projects)
+}
+
+// TestBuildProjectListRecordsAnOperationalProbeFailure pins the second ledger
+// class: git ran, completed, and exited without a verdict — dubious ownership,
+// an unreadable .git — which is not an answer about the path being free.
+//
+// The probe has to REACH git for the class to exist at all: a probe cancelled
+// by its own budget leaves exactly the fallback an operational failure leaves,
+// so asserting only the fallback makes this a duplicate of the unanswered test
+// whenever the runner is slow enough (#3765). The ledger's outcome is what
+// separates them, so an unanswered probe is a poll that did not exercise the
+// case — retried, not failed. Nothing caches a failed probe, so polling again
+// is a fresh attempt at the same question rather than a reread of a settled one.
+func TestBuildProjectListRecordsAnOperationalProbeFailure(t *testing.T) {
+	h := newTestHome(t)
+	h.repoRoot = ""
+	h.repoID = ""
+
+	registeredRoot := initTestGitRepo(t)
+	project, err := config.RegisterProject(registeredRoot)
+	require.NoError(t, err)
+
+	// git COMPLETES, with an operational failure rather than a verdict about
+	// the path: exit 128 and a message that is not the not-a-repository one.
+	realGit, err := exec.LookPath("git")
+	require.NoError(t, err)
+	binDir := t.TempDir()
+	wrapper := filepath.Join(binDir, "git")
+	require.NoError(t, os.WriteFile(wrapper, []byte("#!/bin/sh\ncase \" $* \" in\n  *\"$AF_BROKEN_PROJECT\"*) echo \"fatal: detected dubious ownership in repository\" >&2; exit 128 ;;\nesac\nexec \"$AF_REAL_GIT\" \"$@\"\n"), 0o755))
+	t.Setenv("AF_BROKEN_PROJECT", project.Root)
+	t.Setenv("AF_REAL_GIT", realGit)
+	t.Setenv("PATH", binDir)
+
+	var projects []overlay.Project
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		var degraded bool
+		var budgets []projectPathProbeBudget
+		projects, degraded, budgets = h.buildProjectListFromCounted(nil)
+		require.False(t, degraded)
+		outcome := probeOutcomeFor(t, budgets, project.Root)
+		if outcome == probeOutcomeUnanswered {
+			require.True(t, time.Now().Before(deadline),
+				"git never ran inside the %s budget, so the operational failure this test is about was never produced",
+				projectPathScanTimeout)
+			time.Sleep(20 * time.Millisecond)
+			continue
+		}
+		require.Equal(t, probeOutcomeFailed, outcome,
+			"the stand-in must COMPLETE with an operational failure — the state this test "+
+				"distinguishes from the cancelled probe next door")
+		break
+	}
+
+	found := false
+	for _, p := range projects {
+		if p.RepoID == project.RepoID {
+			found = true
+		}
+	}
+	assert.True(t, found,
+		"an operational git failure is not a verdict that the path is free, so the record "+
+			"keeps its own row under the identity it recorded: got %+v", projects)
+}
+
+// TestBuildProjectListRecordsANotARepositoryAnswer pins the determinately-free
+// ledger class: git ran, completed, and ANSWERED that the path is outside any
+// repository.
+//
+// It is deliberately not the same fact as the resolution's answeredNotARepo,
+// which a provably absent directory satisfies through fsprobe.Stat with git
+// having said nothing at all. That one is a verdict about the PATH; this is a
+// fact about the PROBE, and the seam exists to keep them apart — so the
+// git-answered half needs an assertion of its own rather than borrowing the
+// path verdict's.
+func TestBuildProjectListRecordsANotARepositoryAnswer(t *testing.T) {
+	h := newTestHome(t)
+	h.repoRoot = ""
+	h.repoID = ""
+
+	registeredRoot := initTestGitRepo(t)
+	project, err := config.RegisterProject(registeredRoot)
+	require.NoError(t, err)
+
+	// Take the repository away while its directory stays: git then ANSWERS
+	// that the recorded root is outside any repository. The fixture is the
+	// whole difficulty, so it is ASSERTED rather than assumed —
+	// config.gitMetadataMayExist walks every ancestor for a .git before git's
+	// diagnostic is read as a verdict, so a temp dir that happens to sit inside
+	// a checkout resolves to that enclosing repository and the probe comes
+	// back resolved — an outcome no retry below could ever turn into the one
+	// under test.
+	require.NoError(t, os.RemoveAll(filepath.Join(project.Root, ".git")))
+	_, err = config.RepoFromPath(project.Root)
+	require.ErrorIs(t, err, config.ErrNotGitRepository,
+		"fixture must be a path git ANSWERS is outside any repository, and %s is not: "+
+			"an ancestor holds .git, or GIT_DIR is set", project.Root)
+
+	// Retry-shaped for the same reason the operational-failure test is: git has
+	// to run AND answer inside the path's own budget for the verdict to exist,
+	// and a probe cancelled before that comes back unanswered. An unanswered
+	// probe is a poll that did not exercise the case, not a failure of it.
+	// Nothing caches an answered negative (resolveProjectPaths keeps it out of
+	// projectPathResolutions on purpose), so each poll genuinely re-probes.
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		_, degraded, budgets := h.buildProjectListFromCounted(nil)
+		require.False(t, degraded)
+		outcome := probeOutcomeFor(t, budgets, project.Root)
+		if outcome == probeOutcomeUnanswered {
+			require.True(t, time.Now().Before(deadline),
+				"git never answered inside the %s budget, so the not-a-repository verdict "+
+					"this test is about was never produced", projectPathScanTimeout)
+			time.Sleep(20 * time.Millisecond)
+			continue
+		}
+		require.Equal(t, probeOutcomeNotARepository, outcome,
+			"git answered that %s is outside any repository, so the probe must be recorded "+
+				"as that ANSWER rather than as an operational failure: got %s", project.Root, outcome)
+		break
+	}
 }
 
 // liveWorkspaceUnresolved names the one poll outcome the two-poll registry
@@ -949,7 +1115,7 @@ func TestTaskCreateAfterFailedResolveUsesGlobalProgram(t *testing.T) {
 }
 
 // TestBuildProjectListUnionsSourcesWithCounts: the picker list unions the
-// cross-repo session snapshot (with counts), the root_agents opt-ins, and the
+// cross-repo session snapshot (with counts), the durable registry, and the
 // active project, deduped by repo root.
 func TestBuildProjectListUnionsSourcesWithCounts(t *testing.T) {
 	h := newTestHome(t)
@@ -964,7 +1130,6 @@ func TestBuildProjectListUnionsSourcesWithCounts(t *testing.T) {
 		}
 		return []session.InstanceData{mk(repoWithSessions), mk(repoWithSessions)}, nil
 	}))
-	h.appConfig.RootAgents = map[string]config.RootAgentConfig{}
 
 	got, _, _ := h.buildProjectListWithSnapshotStatus()
 	byRoot := map[string]overlay.Project{}
@@ -989,7 +1154,7 @@ func TestBuildProjectListUnionsSourcesWithCounts(t *testing.T) {
 
 // TestBuildProjectListUnionsTheRegistry pins the #2456 union: a repo registered in
 // the durable project registry (config.RegisterProject) shows in the switcher even
-// with no live session and no root_agents opt-in — the read side that makes the
+// with no live session — the read side that makes the
 // TUI add-project affordance observable.
 func TestBuildProjectListUnionsTheRegistry(t *testing.T) {
 	h := newTestHome(t)
@@ -997,7 +1162,6 @@ func TestBuildProjectListUnionsTheRegistry(t *testing.T) {
 	t.Cleanup(SetAllReposSnapshotFetcherForTest(func(context.Context) ([]session.InstanceData, error) {
 		return nil, nil // no live sessions anywhere
 	}))
-	h.appConfig.RootAgents = map[string]config.RootAgentConfig{}
 
 	// A registered-but-sessionless repo (the sandboxed AGENT_FACTORY_HOME keeps this
 	// hermetic — the registry is empty until this write).
@@ -1049,7 +1213,7 @@ func TestHandleAddProjectRegistersAndSwitches(t *testing.T) {
 	h.state = stateSwitchProject
 
 	// The add-project verb now writes through the daemon (the single writer, #2456
-	// step 3), not the in-process root_agents, and does so OFF the event loop (the
+	// step 3), not an in-process config opt-in, and does so OFF the event loop (the
 	// register is a daemon round-trip). There is no real daemon in the app suite, so
 	// stub the seam — recording the path AND applying the daemon's effect
 	// (config.RegisterProject) so the durable-registry assertion is faithful.
@@ -1085,8 +1249,8 @@ func TestHandleAddProjectRegistersAndSwitches(t *testing.T) {
 	require.NoError(t, done.err)
 	assert.Equal(t, repoRoot, registeredPath, "the add must forward the resolved root to the daemon")
 
-	// Persisted into the durable registry (the #2355 store), NOT the legacy
-	// root_agents, so it appears in the switcher union next launch.
+	// Persisted into the durable registry (the #2355 store), so it appears in
+	// the switcher union next launch.
 	projects, err := config.ListProjects()
 	require.NoError(t, err)
 	found := false
@@ -1132,7 +1296,6 @@ func TestBuildProjectListReportsDegradedRegistry(t *testing.T) {
 	t.Cleanup(SetAllReposSnapshotFetcherForTest(func(context.Context) ([]session.InstanceData, error) {
 		return nil, nil
 	}))
-	h.appConfig.RootAgents = map[string]config.RootAgentConfig{}
 
 	// A healthy (absent) registry is not degraded.
 	_, degraded, _ := h.buildProjectListWithSnapshotStatus()
@@ -1158,7 +1321,7 @@ func TestBuildProjectListReportsDegradedRegistry(t *testing.T) {
 // its directory survives inside an outer repository resolves UPWARD through the
 // generic path resolver, so the switcher would add or merge a Projects row for a
 // repository the user never registered — switching opens that foreign checkout,
-// and deleting the row aims delete-project at its sessions and root-agent state.
+// and deleting the row aims delete-project at its sessions and registry record.
 //
 // The union must union the entry only under an identity Git actually vouches for
 // (config.ResolveRegisteredProjectRepoID: exact workspace plus checkout marker,
@@ -1170,7 +1333,6 @@ func TestBuildProjectListRequiresProvenRegisteredCheckoutIdentity(t *testing.T) 
 	t.Cleanup(SetAllReposSnapshotFetcherForTest(func(context.Context) ([]session.InstanceData, error) {
 		return nil, nil
 	}))
-	h.appConfig.RootAgents = map[string]config.RootAgentConfig{}
 
 	outer := initTestGitRepo(t)
 	nested := filepath.Join(outer, "nested")
@@ -1210,258 +1372,4 @@ func TestBuildProjectListRequiresProvenRegisteredCheckoutIdentity(t *testing.T) 
 		"an unproven registration must not lend the enclosing repository a Projects row")
 	assert.Contains(t, ids, config.RepoIDFromRoot(filepath.Clean(project.Root)),
 		"the registration keeps its own recorded-root identity rather than vanishing")
-}
-
-// TestBuildProjectListMergesAStaleOptInIntoItsRecordedProject pins #3530 review
-// id 3916912933.
-//
-// A root_agents key is a PATH, and an unresolvable one falls back to its own
-// hash. Once a registered project is addressed by the identity it RECORDED —
-// which for a bare clone's linked workspace is the bare directory, not the
-// path — that hash is nobody's identity, so the switcher rendered a second row
-// for the same project: zero sessions, nothing to open, and a delete that
-// delete-project refuses because it normalizes the same path back to the
-// recorded identity.
-func TestBuildProjectListMergesAStaleOptInIntoItsRecordedProject(t *testing.T) {
-	_, bare, registeredRoot, _ := setupBareProjectWorktrees(t)
-	h := newTestHome(t)
-	h.repoRoot = ""
-	h.repoID = ""
-
-	project, err := config.RegisterProject(registeredRoot)
-	require.NoError(t, err)
-	require.Equal(t, config.RepoIDFromRoot(bare), project.RepoID,
-		"fixture must record an identity that is not the recorded path's hash")
-	// The registered workspace goes away, and its root_agents opt-in — keyed by
-	// that same path — is all that is left of it in the config.
-	require.NoError(t, os.RemoveAll(registeredRoot))
-	h.appConfig.RootAgents = map[string]config.RootAgentConfig{registeredRoot: {}}
-
-	projects, degraded := h.buildProjectListFrom(nil)
-	require.False(t, degraded)
-	require.Len(t, projects, 1,
-		"one project must not split into a registry row and a path-hash row: %+v", projects)
-	assert.Equal(t, config.RepoIDFromRoot(bare), projects[0].RepoID,
-		"the surviving row is the one the record vouches for")
-}
-
-// TestBuildProjectListKeepsALiveWorkspaceOverAStaleOptIn pins #3530 review id
-// 3917445677 — the limit of the merge above.
-//
-// Identity and root SPELLING are separate decisions. Remapping the stale
-// root_agents key onto the record's identity collapses the duplicate row
-// correctly, but the key's path is the one that could not be resolved: at
-// priority 2 it overrode the live workspace a session had already contributed,
-// so the switcher displayed — and switched to — a directory that is not there.
-func TestBuildProjectListKeepsALiveWorkspaceOverAStaleOptIn(t *testing.T) {
-	_, bare, registeredRoot, liveRoot := setupBareProjectWorktrees(t)
-	h := newTestHome(t)
-	h.repoRoot = ""
-	h.repoID = ""
-
-	_, err := config.RegisterProject(registeredRoot)
-	require.NoError(t, err)
-	require.NoError(t, os.RemoveAll(registeredRoot))
-	h.appConfig.RootAgents = map[string]config.RootAgentConfig{registeredRoot: {}}
-
-	projects, degraded := h.buildProjectListFrom([]session.InstanceData{{
-		Title: "live", Path: liveRoot,
-		Worktree: session.GitWorktreeData{RepoPath: bare, WorktreePath: liveRoot},
-	}})
-	require.False(t, degraded)
-	require.Len(t, projects, 1, "one project, whatever spelling wins: %+v", projects)
-	assert.Equal(t, liveRoot, projects[0].Root,
-		"an unresolved opt-in path must not outrank the workspace this project's live session is using")
-	assert.Equal(t, 1, projects[0].SessionCount)
-}
-
-// TestBuildProjectListKeepsAnOccupantWhenItsProbeTimesOut pins #3530 review id
-// 3918120760 — the limit of the recorded-identity remap.
-//
-// A timed-out probe leaves the resolution looking exactly like a genuinely
-// absent path. Deferring to a stale registry row on that basis hands a key the
-// daemon will apply to whatever is actually at that path to the old project's
-// identity instead, so the picker can hide a live repository behind the old row
-// and send delete-project an id and a path that name different things.
-//
-// The registered root here is a bare clone's linked workspace, so the record's
-// identity and its path's hash differ by construction — without that the two
-// candidate answers are the same value and the assertion cannot discriminate.
-func TestBuildProjectListKeepsAnOccupantWhenItsProbeTimesOut(t *testing.T) {
-	_, bare, registeredRoot, _ := setupBareProjectWorktrees(t)
-	h := newTestHome(t)
-	h.repoRoot = ""
-	h.repoID = ""
-
-	project, err := config.RegisterProject(registeredRoot)
-	require.NoError(t, err)
-	require.Equal(t, config.RepoIDFromRoot(bare), project.RepoID)
-	pathID := config.RepoIDFromRoot(filepath.Clean(registeredRoot))
-	require.NotEqual(t, project.RepoID, pathID,
-		"fixture must use a recorded root that is not the repository's identity root")
-	h.appConfig.RootAgents = map[string]config.RootAgentConfig{registeredRoot: {}}
-
-	// The path still holds a live workspace, and every probe for it stalls past
-	// the budget — indistinguishable from absence by resolvedAt alone.
-	realGit, err := exec.LookPath("git")
-	require.NoError(t, err)
-	binDir := t.TempDir()
-	wrapper := filepath.Join(binDir, "git")
-	require.NoError(t, os.WriteFile(wrapper, []byte("#!/bin/sh\ncase \" $* \" in\n  *\"$AF_STALLED_PROJECT\"*) /bin/sleep 2; exit 1 ;;\nesac\nexec \"$AF_REAL_GIT\" \"$@\"\n"), 0o755))
-	t.Setenv("AF_STALLED_PROJECT", registeredRoot)
-	t.Setenv("AF_REAL_GIT", realGit)
-	t.Setenv("PATH", binDir)
-
-	projects, degraded, budgets := h.buildProjectListFromCounted(nil)
-	require.False(t, degraded)
-	// The half of the pair this test owns, now stated rather than assumed: the
-	// probe spent its whole budget without answering. Its neighbour asserts the
-	// opposite outcome on the same fallback, so the two can no longer collapse
-	// into each other under load (#3765). Deterministic in the right direction —
-	// the stand-in sleeps for an order of magnitude longer than the budget, and
-	// a stand-in that never starts at all is unanswered too.
-	require.Equal(t, probeOutcomeUnanswered, probeOutcomeFor(t, budgets, registeredRoot),
-		"the stalled stand-in must leave the probe unanswered")
-	found := false
-	for _, project := range projects {
-		if project.RepoID == pathID {
-			found = true
-		}
-	}
-	assert.True(t, found,
-		"an unanswered probe is not evidence that the path is gone, so its root_agents key must keep the identity the daemon will resolve for it rather than borrowing the registry row's: got %+v", projects)
-}
-
-// TestBuildProjectListKeepsAnOccupantWhenGitFailsOperationally pins #3530
-// review id 3919195017 — the limit of the "answered negative" rule.
-//
-// Git exiting normally is not the same as git ANSWERING that the path is free:
-// dubious ownership, an unreadable .git and other operational failures all
-// complete. Treating them alike hands a live occupant's path-keyed opt-in to a
-// stale registry row, which is what the answered-verdict test above forbids for
-// a timeout.
-func TestBuildProjectListKeepsAnOccupantWhenGitFailsOperationally(t *testing.T) {
-	_, bare, registeredRoot, _ := setupBareProjectWorktrees(t)
-	h := newTestHome(t)
-	h.repoRoot = ""
-	h.repoID = ""
-
-	project, err := config.RegisterProject(registeredRoot)
-	require.NoError(t, err)
-	require.Equal(t, config.RepoIDFromRoot(bare), project.RepoID)
-	pathID := config.RepoIDFromRoot(filepath.Clean(registeredRoot))
-	require.NotEqual(t, project.RepoID, pathID)
-	h.appConfig.RootAgents = map[string]config.RootAgentConfig{registeredRoot: {}}
-
-	// git COMPLETES, with an operational failure rather than a verdict about
-	// the path: exit 128 and a message that is not the not-a-repository one.
-	realGit, err := exec.LookPath("git")
-	require.NoError(t, err)
-	binDir := t.TempDir()
-	wrapper := filepath.Join(binDir, "git")
-	require.NoError(t, os.WriteFile(wrapper, []byte("#!/bin/sh\ncase \" $* \" in\n  *\"$AF_BROKEN_PROJECT\"*) echo \"fatal: detected dubious ownership in repository\" >&2; exit 128 ;;\nesac\nexec \"$AF_REAL_GIT\" \"$@\"\n"), 0o755))
-	t.Setenv("AF_BROKEN_PROJECT", registeredRoot)
-	t.Setenv("AF_REAL_GIT", realGit)
-	t.Setenv("PATH", binDir)
-
-	// The probe has to REACH git for this test to be about anything. A probe
-	// cancelled by its own budget leaves exactly the fallback an operational
-	// failure leaves, so asserting only the fallback made this a duplicate of
-	// the timeout test above whenever the runner was slow enough — it passed,
-	// for that test's reason, and the distinction #3530 asked for went
-	// unchecked (#3765). The ledger's outcome is what separates them: git ran
-	// and exited without a verdict, versus never having answered at all.
-	//
-	// An unanswered probe is therefore a poll that did not exercise the case,
-	// not a failure of it. Nothing caches a failed probe, so polling again is a
-	// fresh attempt at the same question rather than a reread of a settled one.
-	var projects []overlay.Project
-	deadline := time.Now().Add(15 * time.Second)
-	for {
-		var degraded bool
-		var budgets []projectPathProbeBudget
-		projects, degraded, budgets = h.buildProjectListFromCounted(nil)
-		require.False(t, degraded)
-		outcome := probeOutcomeFor(t, budgets, registeredRoot)
-		if outcome == probeOutcomeUnanswered {
-			require.True(t, time.Now().Before(deadline),
-				"git never ran inside the %s budget, so the operational failure this test is about was never produced",
-				projectPathScanTimeout)
-			time.Sleep(20 * time.Millisecond)
-			continue
-		}
-		require.Equal(t, probeOutcomeFailed, outcome,
-			"the stand-in must COMPLETE with an operational failure — the state this test "+
-				"distinguishes from the cancelled probe next door")
-		break
-	}
-
-	found := false
-	for _, project := range projects {
-		if project.RepoID == pathID {
-			found = true
-		}
-	}
-	assert.True(t, found,
-		"an operational git failure is not a verdict that the path is free, so its root_agents key must keep the identity the daemon will resolve for it: got %+v", projects)
-}
-
-// TestBuildProjectListRecordsANotARepositoryAnswer covers the fourth ledger
-// outcome, and the only one no test reached when the seam landed (#3785): git
-// ran, completed, and ANSWERED that the path is outside any repository.
-//
-// It is deliberately not the same fact as the resolution's answeredNotARepo,
-// which a provably absent directory satisfies through os.Stat with git having
-// said nothing at all. That one is a verdict about the PATH; this is a fact
-// about the PROBE, and the seam exists to keep them apart — so the git-answered
-// half needs an assertion of its own rather than borrowing the path verdict's.
-//
-// The sibling occupant tests drive the other two failure branches: a stand-in
-// that sleeps past the budget (unanswered) and one that exits 128 with a
-// message that is not the not-a-repository diagnostic (ran and failed). Neither
-// uses a path git answers about, which is why this branch went unasserted.
-func TestBuildProjectListRecordsANotARepositoryAnswer(t *testing.T) {
-	h := newTestHome(t)
-
-	// The fixture is the whole difficulty, so it is ASSERTED rather than
-	// assumed — the mirror of the nesting check
-	// TestBuildProjectListRetainsMismatchedRecordedIdentity makes for the
-	// opposite property. config.gitMetadataMayExist walks EVERY ancestor for a
-	// .git before git's diagnostic is read as a verdict, so a temp dir that
-	// happens to sit inside a checkout resolves to that enclosing repository
-	// and the probe comes back resolved — an outcome no retry below could ever
-	// turn into the one under test. On such a host this fails here, naming the
-	// path, instead of looking like a broken classifier.
-	outsider := t.TempDir()
-	_, err := config.RepoFromPath(outsider)
-	require.ErrorIs(t, err, config.ErrNotGitRepository,
-		"fixture must be a path git ANSWERS is outside any repository, and %s is not: "+
-			"an ancestor holds .git, or GIT_DIR is set", outsider)
-	h.appConfig.RootAgents = map[string]config.RootAgentConfig{outsider: {}}
-
-	// Retry-shaped for the same reason the operational-failure test is: git has
-	// to run AND answer inside the path's own budget for the verdict to exist,
-	// and a probe cancelled before that comes back unanswered. An unanswered
-	// probe is a poll that did not exercise the case, not a failure of it.
-	// Asserting the answer without this is the shape #3710 → #3720 and
-	// #3761 → #3764 removed — a positive that depends on winning a 150ms fork.
-	// Nothing caches an answered negative (resolveProjectPaths keeps it out of
-	// projectPathResolutions on purpose), so each poll genuinely re-probes.
-	deadline := time.Now().Add(15 * time.Second)
-	for {
-		_, degraded, budgets := h.buildProjectListFromCounted(nil)
-		require.False(t, degraded)
-		outcome := probeOutcomeFor(t, budgets, outsider)
-		if outcome == probeOutcomeUnanswered {
-			require.True(t, time.Now().Before(deadline),
-				"git never answered inside the %s budget, so the not-a-repository verdict "+
-					"this test is about was never produced", projectPathScanTimeout)
-			time.Sleep(20 * time.Millisecond)
-			continue
-		}
-		require.Equal(t, probeOutcomeNotARepository, outcome,
-			"git answered that %s is outside any repository, so the probe must be recorded "+
-				"as that ANSWER rather than as an operational failure: got %s", outsider, outcome)
-		break
-	}
 }

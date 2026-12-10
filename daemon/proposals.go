@@ -9,10 +9,11 @@ import (
 	"github.com/sachiniyer/agent-factory/session"
 )
 
-// routeServices holds the service behind the proposal routes; proposals also
-// runs the poll-time doc scan.
+// routeServices holds the services behind the proposal and mail routes.
 type routeServices struct {
 	proposals proposalState
+	// mailStores lazily opens one mail.Store per repo id (daemon/mail.go).
+	mailStores mailRegistry
 }
 
 // proposalState holds the manager's proposal service. It is created on first

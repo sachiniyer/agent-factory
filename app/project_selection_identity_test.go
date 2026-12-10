@@ -29,8 +29,8 @@ import (
 
 // projectSelectionHome is a home scoped to a real active repository whose
 // project switch completes without a daemon: the incoming project's snapshot
-// and the cross-repo list both answer empty, and no root_agents opt-in adds
-// rows of its own. The active repository is load-bearing, not decoration: the
+// and the cross-repo list both answer empty, and no extra registry project
+// adds rows of its own. The active repository is load-bearing, not decoration: the
 // rail draws no Projects section for a single project (layout.Grid), so a
 // registry with one project and no active one leaves nothing to focus.
 func projectSelectionHome(t *testing.T) *home {
@@ -47,7 +47,6 @@ func projectSelectionHome(t *testing.T) *home {
 	t.Cleanup(SetAllReposSnapshotFetcherForTest(func(context.Context) ([]session.InstanceData, error) {
 		return nil, nil
 	}))
-	h.appConfig.RootAgents = map[string]config.RootAgentConfig{}
 	resizeHome(h, 120, 40)
 	return h
 }

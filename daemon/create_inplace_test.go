@@ -20,7 +20,7 @@ import (
 // goroutines at once: one ensure pass can enable roots for two repos, and since
 // #3721 each of those creates runs on its own goroutine. READS of the returned
 // slice are not locked and do not need to be — a test reads it after joining
-// the creates (ensureRootAgentsAndWait, or a create that returned), and that
+// the creates (after a create-batch join, or a create that returned), and that
 // join is the happens-before edge. Reading it while a create is still in flight
 // is a race whatever this mutex does, so do not.
 func installOptionsRecordingBackend(t *testing.T) *[]session.InstanceOptions {

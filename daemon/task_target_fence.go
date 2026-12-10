@@ -71,34 +71,14 @@ func (m *Manager) loadEnabledTaskTargets(repoID string) (map[string][]task.Task,
 	return targets, nil
 }
 
-// taskTargetValidationContext carries the root-agent reachability verdict that
-// can require git resolution. Control callers prepare it while holding
-// taskTargetMu but before entering the tasks-file lock; validators must not
-// shell out there. The verdict keeps the refusal's CAUSE (#3264), so the
-// validator's message can name the thing to fix instead of guessing.
-type taskTargetValidationContext struct {
-	rootRepoID  string
-	rootVerdict rootAgentMaterializeVerdict
-}
-
-func (m *Manager) prepareTaskTargetValidation(repoID, target string, enabled bool) taskTargetValidationContext {
-	ctx := taskTargetValidationContext{}
-	if enabled && repoID != "" && session.IsReservedTitle(target) {
-		ctx.rootRepoID = repoID
-		ctx.rootVerdict = m.rootAgentMaterializeVerdictFor(repoID)
-	}
-	return ctx
-}
-
 // validateEnabledTaskTarget is the task-writer side of taskTargetMu's fence.
-// Missing ordinary targets remain legal (delivery auto-creates them), but a
-// reserved target needs a proven daemon materialization path. A known target
+// Missing targets remain legal (delivery auto-creates them), but a known target
 // that is archiving or already archived would retry forever and is refused
 // before the task-store commit. RepoID has already been derived by the checked
 // add path or supplied from a freshly resolved legacy update. Unknown identity
 // stays unknown for enabled targeted writes; accepting it would bypass every
 // repository-scoped lifecycle check.
-func (m *Manager) validateEnabledTaskTarget(t task.Task, ctx taskTargetValidationContext) error {
+func (m *Manager) validateEnabledTaskTarget(t task.Task) error {
 	target := task.CanonicalTargetSession(t.TargetSession)
 	if !t.Enabled || target == "" {
 		return nil
@@ -111,32 +91,6 @@ func (m *Manager) validateEnabledTaskTarget(t task.Task, ctx taskTargetValidatio
 	}
 	if t.RepoID == "" {
 		return fmt.Errorf("cannot determine project identity for enabled task %q target %q; nothing was changed", t.ID, target)
-	}
-	// Reserved root delivery is safe only while the daemon owns its future, not
-	// merely because a process happens to exist now. A disabled root-agent policy
-	// deliberately leaves a surviving live root alone, but will not recreate it
-	// after the next kill/outage; accepting a task there would defer the permanent
-	// failure until that disappearance.
-	// The admission predicate, because that is what the delivery auto-create
-	// will ask: a target deriving the reserved tmux name ("ro ot") can no more
-	// materialize than a reserved spelling can (#3732). Refusing at the task
-	// write keeps a task that could only fail on every run from being committed
-	// at all — the arm below reports it, and does so without consulting ctx,
-	// which prepareTaskTargetValidation only fills for the exact spelling.
-	if session.ReservedTitleCollision(target) != "" {
-		if target != session.RootSessionTitle {
-			return fmt.Errorf("cannot enable task %q: reserved target session %q cannot materialize under that spelling; use %q exactly; nothing was changed", t.ID, target, session.RootSessionTitle)
-		}
-		if ctx.rootRepoID != t.RepoID {
-			return fmt.Errorf("cannot enable task %q: could not determine whether reserved target session %q will materialize because its project identity changed during validation; retry; nothing was changed", t.ID, target)
-		}
-		if ctx.rootVerdict.reason != rootAgentWillMaterialize {
-			// The refusal names its cause (#3264): "af could not establish
-			// that the root will materialize" with a guess-list sent users
-			// re-registering projects whose actual blocker was an unparseable
-			// personal config or an unlistable registry.
-			return fmt.Errorf("cannot enable task %q: target session %q is reserved for the daemon-managed root agent, and %s; or choose a different target; nothing was changed", t.ID, target, rootAgentUnavailableDetail(ctx.rootVerdict))
-		}
 	}
 	m.mu.Lock()
 	instance := m.instances[daemonInstanceKey(t.RepoID, target)]

@@ -27,9 +27,8 @@ type Manager struct {
 	// exits holding the home (#7440). Zero-value safe.
 	reattachRuns joinedRuns
 	// cfg is the FROZEN startup config. It is read only by the keys that
-	// deliberately do NOT hot-reload: root_agents (its next-daemon-start contract,
-	// manager.go's deletedRootRepos, carved out of #2480 pending #2216) and
-	// branch_prefix (the title-reservation helpers). The network listener keys used
+	// deliberately do NOT hot-reload: branch_prefix (the title-reservation
+	// helpers). The network listener keys used
 	// to read it too; #2480 PR2 made them applied-live (livePosture per
 	// request; listen_addr/preview_listen_addr rebind in place). Everything
 	// hot-reloadable reads live via
@@ -224,6 +223,14 @@ type Manager struct {
 	// reuse or reservation mutation. This closes the preflight-to-first-mutation
 	// gap without holding m.mu across config, task, or archive I/O.
 	projectDeletes map[string]struct{}
+	// projectIdentityOwed latches the durable repo_id backfill writes the boot
+	// pass proved but could not persist (#3530, kept from the root-agent
+	// snapshot when the feature was removed in #8247 — the write is generic,
+	// it only rode in on that file). The poll loop's healProjectIdentities
+	// retries them on the projectIdentityNextAttempt failure backoff.
+	projectIdentityOwed        map[string]projectIdentityOwedEntry
+	projectIdentityNextAttempt time.Time
+	projectIdentityFailures    int
 	// projectDeleteSeq counts every project-delete fence TRANSITION — install and
 	// remove alike — across all repos, and projectDeleteLastSeq records the value
 	// each repo's most recent transition was stamped with. A create samples the
@@ -317,142 +324,6 @@ type Manager struct {
 	// the rest in arrival order instead of racing creation and dropping the
 	// losers' prompts (#865). Lazily populated like repoStartLocks.
 	targetLocks map[string]*sync.Mutex
-	// rootEnsureStates tracks per-candidate retry state for the root-agent
-	// ensure loop (#1106), keyed by the root_agents config key (the repo path as
-	// written in config.json) for a legacy entry, or by the registered project's
-	// resolved root path for a singleton-only candidate (#2216 Phase 6).
-	rootEnsureStates map[string]*rootEnsureState
-	// rootProgramDriftLogged deduplicates the adopted-command warning by resolved
-	// repository identity. Two legacy paths can share one repo while retaining
-	// independent retry states; they must still produce only one warning. Guarded
-	// by mu and retained for the Manager's lifetime.
-	rootProgramDriftLogged map[string]bool
-	// rootProgramDriftConfigEpoch invalidates configured-command resolutions on
-	// every ApplyConfig. That boundary covers global and project-scoped live
-	// writes alike; guarded by mu.
-	rootProgramDriftConfigEpoch uint64
-	// Async inspection state: consumers may join; shutdown abandons uncancellable reads.
-	rootProgramDriftInFlight map[string]int
-	rootProgramDriftWG       sync.WaitGroup
-	rootProgramDriftStopping bool
-	// rootCreateRefusals holds each repo's standing create-boundary identity
-	// refusal (#3714): the outcome class of the most recent identity proof at
-	// a root create, and when it was taken. Keyed by REPO ID — the key
-	// rootAgentMaterializeVerdictFor asks with, and the one key two
-	// root_agents spellings of a single repository share — rather than by
-	// rootEnsureStates' candidate key. Guarded by mu, and written from the
-	// create boundary rather than from the poll goroutine as such, so #3721's
-	// off-poll create writes it unchanged.
-	rootCreateRefusals map[string]rootCreateRefusal
-	// rootCreatesInFlight marks the repos (by repo ID) whose root-agent create is
-	// running on its own goroutine right now (#3721), so the next ensure tick
-	// neither waits for it nor starts a second one. Keyed by REPO rather than by
-	// the state key above, because two root_agents spellings of one repository are
-	// two states and one repo — see launchRootCreate. Guarded by mu; set with the
-	// launch and cleared by the create's own deferred exit, whatever ends it. The
-	// value is that create's ticket (rootagent_carry.go): what a delete withdraws,
-	// and the workspace the shutdown wait names instead of a repo-ID hash.
-	rootCreatesInFlight map[string]*rootCreateTicket
-	// rootCreateWG counts those goroutines, so shutdown can JOIN them instead of
-	// abandoning a half-provisioned session (waitRootAgentCreates). A WaitGroup is
-	// internally synchronized and needs no lock of its own; the Add nonetheless
-	// happens under mu beside the mark above, so a launch and its accounting are
-	// one decision rather than two. Every Add therefore precedes its Wait, which
-	// is the ordering a reused WaitGroup requires: the poll loop is the only
-	// launcher, and shutdown waits only once that loop has exited.
-	rootCreateWG sync.WaitGroup
-	// rootAgentLayers is the root-agent configuration snapshot every resolution
-	// reads (#2216 Phase 6): the global [root_agent] layer, each registered
-	// project's personal layer and resolved root, the fail-closed unknowns
-	// (#3241/#3247), and the legacy dedup set — one immutable value, republished
-	// wholesale through this atomic pointer, never mutated in place.
-	// Immutability moved from the FIELDS to the VALUE when #3264 added the
-	// safe-direction self-heal: healRootAgentLayers may replace the snapshot
-	// with one carrying FEWER unknowns (a registry that lists again, a personal
-	// config that loads again), so readers Load() once and see a consistent
-	// snapshot, lock-free, exactly as before. Config EDITS remain
-	// restart-to-apply; only a read that failed at daemon start heals mid-run,
-	// by being read successfully for the first time.
-	rootAgentLayers atomic.Pointer[rootAgentSnapshot]
-	// rootHealFailures/rootHealNextAttempt pace the personal-config, reconcile,
-	// and legacy root_agents retries on the shared ensure backoff
-	// (rootEnsureBackoffFor, injectable nowFunc). The registry arm paces on
-	// its OWN clock, rootHealRegistryNextAttempt — NOT the shared one a legacy
-	// narrowing resets to now: its two-strike discipline (#3315) needs two
-	// reads SPACED by a cadence (the personal absence streak carries its own
-	// spacing, rootHealAbsenceLastStrike, for the same reason). Guarded by
-	// m.mu, like rootEnsureStates.
-	//
-	// rootHealRegistryStreak/rootHealRegistryProjects and
-	// rootHealAbsenceStreaks are the two-strike counters: registry recovery
-	// publishes on the second consecutive MATCHING present-and-listable
-	// snapshot, and an ENOENT personal config heals to "removed" on the
-	// second consecutive dir-present observation.
-	rootHealFailures            int
-	rootHealNextAttempt         time.Time
-	rootHealRegistryFailures    int
-	rootHealRegistryNextAttempt time.Time
-	rootHealRegistryStreak      int
-	rootHealRegistryProjects    []config.Project
-	rootHealAbsenceStreaks      map[string]int
-	// rootHealAbsenceLastStrike stamps each project's most recent ENOENT
-	// strike. The two-strike release requires the strikes to be SPACED by at
-	// least one backoff base regardless of what the shared retry clock does —
-	// a sibling healing in the same pass resets that clock to now, and
-	// without per-project spacing the second strike could land one poll tick
-	// later (#3299 review round 9).
-	rootHealAbsenceLastStrike map[string]time.Time
-	// rootHealProbes holds the in-flight asynchronous re-attribution probes,
-	// keyed by the unresolved entry's derived repo ID (#3299 review): the
-	// probes fork git against recorded roots that were just absent — exactly
-	// the paths most likely to sit on a stalled network mount — so they run
-	// off the poll goroutine, and the heal pass consumes only completed
-	// results. Guarded by mu; each probe's fields are written solely by its
-	// goroutine before done is closed.
-	rootHealProbes map[string]*rootReattributionProbe
-	// rootHealProbeFailures counts consecutive negative probe outcomes per
-	// unresolved entry, driving that entry's OWN retry backoff: a stalled
-	// sibling keeps the heal pass on the hot per-tick cadence, and without
-	// per-entry pacing every completed-negative sibling would respawn its
-	// git probe on each of those ticks (#3299 review round 7). Poll
-	// goroutine only.
-	rootHealProbeFailures map[string]int
-	// rootHealPassSeq numbers the heal passes. A probe carries the pass that
-	// spawned it, and a result is only consumed by that same pass: a probe
-	// finishing after its pass's grace expired describes a filesystem from a
-	// previous cadence, and publishing it later would attribute a checkout
-	// nobody has re-verified (#3299 review round 4).
-	//
-	// It is also the CLOCK the snapshot's identity verdicts are dated against
-	// (#3611): each consumed probe result stamps its record with the pass that
-	// established it, and a consumer needing current evidence — the deletion
-	// tombstone's release rule — compares the two. Written only by the poll
-	// goroutine, but under mu, because that comparison is read from whatever
-	// goroutine is asking for a verdict.
-	rootHealPassSeq uint64
-	// rootKilledAt records repos (by repo ID) whose root agent was explicitly
-	// killed, and WHEN. The ensure loop honors the kill only for
-	// rootKillHealDelay, then self-heals a still-configured root (#1223): config
-	// (root_agents), not a runtime kill, decides whether an always-on root runs.
-	rootKilledAt map[string]time.Time
-	// deletedRootRepos records repos (by repo ID) whose project was deleted at
-	// runtime (#1735), so the ensure loop STOPS re-creating their always-on root
-	// agent even though m.cfg is immutable in memory after start. DeleteProject
-	// also removes the repo from root_agents ON DISK, so a restart drops it for
-	// good; this set suppresses the respawn for the rest of the running daemon's
-	// life (a re-added project's root materializes on restart, not mid-run).
-	// The value is the deleted claimant's project ID ("" when the delete
-	// targeted an unregistered repo, e.g. a path occupant): a later PROVEN
-	// mismatch releases the tombstone only when the disproven claimant IS the
-	// deleted one (#3299 review round 15), so an occupant's own deletion can
-	// never be released by a dead third party's mismatch. It also scopes an
-	// ALIAS tombstone to the record that owns the alias (#3299 review id
-	// 3884615898). Since #3611 that mismatch must also be CURRENT: a verdict
-	// nobody has re-proved is unknown rather than disproof, and unknown holds.
-	// deletedRootEvidence maps a historical stand-in to the derived id holding
-	// its release evidence (suppressHistoricalRootAgent). Both guarded by m.mu.
-	deletedRootRepos    map[string]string
-	deletedRootEvidence map[string]string
 	// deferredTaskLifecycle parks a task's declared on_complete verb (#2595) for a
 	// session whose run finished while a TUI was attached, mapping the session's
 	// daemon key to the stable id of the session that finished. The paused poll
@@ -493,7 +364,7 @@ type Manager struct {
 	// ordinary kill/archive operations already in progress.
 	restoresInFlight map[string]struct{}
 	// lostRestoreStates tracks per-session retry state for the Lost-session
-	// restore loop (#1108 PR 2) — the general sibling of rootEnsureStates. Keyed
+	// restore loop (#1108 PR 2). Keyed
 	// by stableSessionKey (the stable instance ID), NOT by daemon instance key:
 	// an episode describes one runtime's failures, so a later session that merely
 	// reuses the title must not inherit them (#2868).

@@ -72,6 +72,10 @@ func TestProvenShellGrammarRecognizesPathnameExpansion(t *testing.T) {
 	}
 }
 
+// The emitter is gone with the root agent (#8247) but the redactor keeps
+// recognizing the historical line forever: append-only logs written by older
+// versions still ship via bugreport's collectLog tail, and the program field
+// they hold can carry private paths.
 func TestScrubLogRecognizesRootAgentProgramShellField(t *testing.T) {
 	r := &redactor{}
 	r.noteRepoRoot(siblingLeakRepo)

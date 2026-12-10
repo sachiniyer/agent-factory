@@ -34,7 +34,7 @@ func setupResolveTest(t *testing.T, globalConfig string) string {
 func captureLog(t *testing.T, logger **stdlog.Logger) *logtest.Buffer {
 	t.Helper()
 	resetRemovedAutoYesWarnings()
-	resetLegacyRootAgentsWarnings()
+	resetRemovedRootAgentWarnings()
 	resetConfigAliasWarnings()
 	resetShellValueWarnings()
 	resetUnknownTableLeafWarnings()
