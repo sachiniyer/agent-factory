@@ -134,19 +134,34 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 			memberProcs = append(memberProcs, p)
 		}
 	}
+	// Build the two indexes once, not per member: TreeOf and SessionMembers
+	// each rebuild theirs over the whole snapshot on every call, so running
+	// them inside the expansion made a sample quadratic — hundreds of MB and
+	// half a second on a 3,000-process build tree, on every tick. Direct
+	// children and same-session pids are all the expansion needs; the queue
+	// itself walks the descendants deeper as they become members.
+	children := make(map[int][]int, len(snap))
+	bySID := make(map[int][]int, len(snap))
+	for pid, p := range snap {
+		children[p.PPID] = append(children[p.PPID], pid)
+		if p.SID > 0 {
+			bySID[p.SID] = append(bySID[p.SID], pid)
+		}
+	}
 	for i := 0; i < len(memberProcs); i++ {
 		p := memberProcs[i]
-		var more []Process
-		for _, d := range TreeOf(snap, p.PID) {
-			more = append(more, d)
+		admit := func(pid int) {
+			if !seen[pid] {
+				seen[pid] = true
+				memberProcs = append(memberProcs, snap[pid])
+			}
+		}
+		for _, pid := range children[p.PID] {
+			admit(pid)
 		}
 		if p.SID > 0 && p.SID == p.PID {
-			more = append(more, SessionMembers(snap, p.SID)...)
-		}
-		for _, m := range more {
-			if !seen[m.PID] {
-				seen[m.PID] = true
-				memberProcs = append(memberProcs, m)
+			for _, pid := range bySID[p.SID] {
+				admit(pid)
 			}
 		}
 	}
