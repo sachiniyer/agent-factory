@@ -2,8 +2,12 @@ package session
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -295,4 +299,40 @@ func TestRedactHookOutputTokensRedactsSerializedObjectsInsideArrays(t *testing.T
 	assert.Equal(t,
 		`{"logs":["[INFO] starting","[REDACTED]"]}`,
 		redactHookOutputTokens(`{"logs":["[INFO] starting","error: {\"token\":\"array-prose-secret\"}"]}`))
+}
+
+// Codex on the #8236 credential review: the closed-set policy only knows
+// fields NAMED token — a hook diagnostic that echoes an injected credential
+// inside an ordinary string (`{"error":"provider rejected <value>"}`) kept it
+// verbatim, and the value rode the captured output into the returned error or
+// daemon log. The runner now scrubs the very values it overlaid into the
+// hook's environment, in either stream, before the capture leaves it.
+func TestHookRunnerScrubsInjectedValuesFromCapturedOutput(t *testing.T) {
+	const secret = "prov-live-secret-9f4c2e"
+	script := filepath.Join(t.TempDir(), "hook.sh")
+	require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\n"+
+		`echo '{"error":"provider rejected `+secret+`"}'`+"\n"+
+		`echo 'quota trace `+secret+` again' >&2`+"\n"), 0o700))
+
+	out, _, err := runHookScriptWithResolvedEnvironment(time.Minute, script, "", nil, nil,
+		[]remoteenv.Var{{Entry: remoteenv.Entry{Name: "PROVIDER_TOKEN", Source: remoteenv.SourceFile}, Value: secret}})
+	require.NoError(t, err)
+	for _, stream := range [][]byte{out.Stdout, out.Stderr} {
+		assert.NotContains(t, string(stream), secret,
+			"an injected value must not survive in captured hook output")
+		assert.Contains(t, string(stream), hookOutputRedaction)
+	}
+	// The surrounding diagnostic keeps its context — the value alone is cut.
+	assert.Contains(t, string(out.Stdout), "provider rejected")
+	assert.Contains(t, string(out.Stderr), "quota trace")
+
+	// And the direct helper honours the longest-first ordering so a value
+	// that is a suffix of another cannot leave its tail visible.
+	scrubbed := redactHookInjectedValues(
+		[]byte("x super-secret-value and secret-value y"),
+		[]remoteenv.Var{
+			{Entry: remoteenv.Entry{Name: "SHORT"}, Value: "secret-value"},
+			{Entry: remoteenv.Entry{Name: "LONG"}, Value: "super-secret-value"},
+		})
+	assert.Equal(t, "x "+hookOutputRedaction+" and "+hookOutputRedaction+" y", string(scrubbed))
 }

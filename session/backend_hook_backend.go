@@ -409,7 +409,14 @@ func runHookScriptWithResolvedEnvironment(timeout time.Duration, name, agent str
 	if readErr != nil && runErr == nil {
 		return hookScriptOutput{}, cmd, fmt.Errorf("reading the hook output failed: %w", readErr)
 	}
-	return hookScriptOutput{Stdout: stdout, Stderr: stderr}, cmd, runErr
+	// A hook that echoes an injected value — a provider diagnostic carrying
+	// the credential it was called with — must not persist it: every
+	// consumer of this output (error suffixes, daemon logs, the launch-stdout
+	// contract) sees only the scrubbed copy (#8236, Codex review).
+	return hookScriptOutput{
+		Stdout: redactHookInjectedValues(stdout, injected),
+		Stderr: redactHookInjectedValues(stderr, injected),
+	}, cmd, runErr
 }
 
 func createHookOutputFiles() (*os.File, *os.File, func(), error) {
