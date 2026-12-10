@@ -129,6 +129,27 @@ func TestAccountReconcilePushNeverClobbersAConcurrentHostWrite(t *testing.T) {
 	assert.Equal(t, "rotated-v2", scopeCred(t, b))
 }
 
+// The install is lossless, not just conditional: a destination that a host
+// write occupied anywhere inside the check-and-replace window is refused
+// (ln's atomic no-clobber), and whatever the host wrote stays in place.
+func TestAccountPushNeverClobbersAWriteInsideTheWindow(t *testing.T) {
+	a, b := syncedPair(t, testSecretA)
+	writeScopeCred(t, a, "rotated-v2")
+	_, err := a.reconcileAccount(time.Minute)
+	require.NoError(t, err)
+
+	// Mark the file for RESTORE ("" = the pull observed it absent), then put
+	// a fresh agent write where the pull saw nothing — the state at install
+	// time when the agent recreated its file inside the window.
+	writeScopeCred(t, b, "write-inside-window")
+	applied, skipped, err := b.pushAccountFiles(map[string]string{testCredRel: ""}, time.Minute)
+	require.NoError(t, err)
+	assert.Empty(t, applied)
+	assert.Equal(t, []string{testCredRel}, skipped)
+	assert.Equal(t, "write-inside-window", scopeCred(t, b), "a file created inside the window wins the path")
+	assert.Equal(t, "rotated-v2", registryCred(t, b), "the registry is untouched")
+}
+
 // A scope restored after a daemon restart carries no baseline. Where host and
 // registry still agree, the first reconcile re-arms it and write-backs work
 // from then on; where they diverge, neither side can be proven newer, and the

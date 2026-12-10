@@ -28,12 +28,15 @@ import (
 //     this session's baseline; a stale copy can never overwrite a newer one.
 //   - PUSH: the missing direction. When the registry holds something newer
 //     than this scope — a refresh another session committed — the registry's
-//     copy is sent into the scope, CONDITIONALLY: the remote script re-proves
-//     each destination's content digest against what the pull just observed
-//     before overwriting, so a host-side write in the seconds between pull and
-//     push is never clobbered. The "stale never wins" rule runs in both
-//     directions. A credential the scope lost entirely is restored the same
-//     way — absence needs no digest proof.
+//     copy is sent into the scope, CONDITIONALLY and LOSSLESSLY: the remote
+//     script displaces each destination aside first, re-proves the displaced
+//     inode against the digest the pull observed, then links the staged copy
+//     into the emptied path — rename and hard-link, the two atomic primitives
+//     every remote shell has. An agent write at ANY point — atomic rename or
+//     in-place, before or during — either fails a digest check or wins the
+//     path back; no host-side write is ever silently clobbered. The "stale
+//     never wins" rule runs in both directions. A credential the scope lost
+//     entirely is restored the same way — absence needs no digest proof.
 //   - ADOPT: a workspace rebuilt after a daemon restart holds no baseline
 //     (restoreAccountWorkspace leaves syncedVersion nil). Where the host's
 //     copy still equals the registry's, that equality is proof enough: the
@@ -61,8 +64,9 @@ type accountReconcile struct {
 	// Pushed names files the registry's newer copy replaced in the scope.
 	Pushed []string
 	// PushSkipped names files marked for push that the script refused: the
-	// destination's digest no longer matched the pull's observation (the agent
-	// wrote again), or it could not be verified.
+	// destination's digest no longer matched the pull's observation, a
+	// concurrent agent write won the destination path back mid-install, or
+	// the file could not be verified.
 	PushSkipped []string
 	// PushErr reports a push that never ran — the licence refused, or the
 	// transport failed. The pull half's results stay valid either way.
@@ -192,7 +196,16 @@ func (w *sandboxWorkspace) pushAccountFiles(expected map[string]string, timeout 
 		"if command -v sha256sum >/dev/null 2>&1; then h() { sha256sum \"$1\" 2>/dev/null; }\n" +
 		"elif command -v shasum >/dev/null 2>&1; then h() { shasum -a 256 \"$1\" 2>/dev/null; }\n" +
 		"elif command -v openssl >/dev/null 2>&1; then h() { openssl dgst -sha256 -r \"$1\" 2>/dev/null; }\n" +
-		"else h() { :; }\nfi\nset --")
+		"else h() { :; }\nfi\n" +
+		// install links the staged copy into the destination — a hard link, so
+		// the call FAILS rather than overwrite anything that landed first, and
+		// the empty-path check before it shrinks that refusal to the syscall.
+		// The mv fallback is only for filesystems without hard links.
+		"install() { ln \"$1\" \"$2\" 2>/dev/null || { [ ! -e \"$2\" ] && mv \"$1\" \"$2\"; }; }\n" +
+		// putback restores a displaced file while the path is still empty; a
+		// file the agent wrote into the gap always wins over what we moved.
+		"putback() { [ -e \"$dst\" ] || ln \"$1\" \"$dst\" 2>/dev/null; rm -f \"$1\"; }\n" +
+		"set --")
 	for _, rel := range rels {
 		if _, ok := versions[rel]; !ok {
 			continue // the registry dropped it after the mark; nothing to send
@@ -201,15 +214,30 @@ func (w *sandboxWorkspace) pushAccountFiles(expected map[string]string, timeout 
 	}
 	b.WriteString("\nwhile [ $# -ge 2 ]; do\n" +
 		"  f=$1; want=$2; shift 2\n" +
-		"  src=\"$stage/$f\"; dst=\"$dir/$f\"; tmp=\"$dst.afsync.$$\"\n" +
+		"  src=\"$stage/$f\"; dst=\"$dir/$f\"; tmp=\"$dst.afsync.$$\"; q=\"$dst.afq.$$\"\n" +
 		"  if [ -f \"$dst\" ]; then\n" +
 		"    cur=$(h \"$dst\"); cur=${cur%% *}\n" +
 		"    if [ -z \"$cur\" ]; then echo \"unverifiable $f\"; continue; fi\n" +
 		"    if [ \"$cur\" != \"$want\" ]; then echo \"changed $f\"; continue; fi\n" +
+		// Displace-then-verify. The checked file is moved aside FIRST and the
+		// displaced inode re-proved: an atomic rename by the agent in that gap
+		// moves a different inode to q; an in-place writer holding the moved
+		// inode's fd changes what h(q) reads. Either way the digest catches it
+		// and putback returns the path to the newer content.
+		"    if ! mv \"$dst\" \"$q\"; then echo \"changed $f\"; continue; fi\n" +
+		"    cur=$(h \"$q\"); cur=${cur%% *}\n" +
+		"    if [ \"$cur\" != \"$want\" ]; then putback \"$q\"; echo \"changed $f\"; continue; fi\n" +
+		"    if ! cp \"$src\" \"$tmp\"; then putback \"$q\"; rm -f \"$tmp\"; echo \"io $f\"; continue; fi\n" +
+		// The path was emptied by the displace: anything at dst now is newer
+		// than the check and wins. ln's no-clobber is what closes the gap.
+		"    if [ ! -e \"$dst\" ] && install \"$tmp\" \"$dst\"; then rm -f \"$q\" \"$tmp\"; echo \"applied $f\"\n" +
+		"    else putback \"$q\"; rm -f \"$tmp\"; echo \"changed $f\"; fi\n" +
 		"  else\n" +
 		"    mkdir -p \"$(dirname \"$dst\")\" || continue\n" +
+		"    if cp \"$src\" \"$tmp\" 2>/dev/null && install \"$tmp\" \"$dst\"; then rm -f \"$tmp\"; echo \"applied $f\"\n" +
+		"    elif [ -e \"$dst\" ]; then rm -f \"$tmp\"; echo \"changed $f\"\n" +
+		"    else rm -f \"$tmp\"; echo \"io $f\"; fi\n" +
 		"  fi\n" +
-		"  cp \"$src\" \"$tmp\" && mv \"$tmp\" \"$dst\" && echo \"applied $f\"; rm -f \"$tmp\"\n" +
 		"done\n")
 	out, err := w.shell.Run(timeout, b.String(), bytes.NewReader(archive), false)
 	if err != nil {

@@ -1655,10 +1655,13 @@ config, so the host's own login is neither read nor replaced.
   reconciles each live session's scope: the same bounded pull commits a refresh
   its agent wrote, and where the registry then holds something newer — another
   session's committed refresh — it is pushed into this scope. The push is
-  conditional: the host re-proves each file's content digest against what the
-  pull just observed before overwriting, so a host-side write in the window
-  between pull and push is never clobbered — the stale-never-wins rule runs in
-  both directions. A credential the agent deleted from its scope is restored the
+  conditional and lossless: the host moves each destination aside, re-proves
+  the displaced file's digest against what the pull observed, then links the
+  staged copy into the emptied path — rename and hard-link, both atomic — so
+  an agent write at any point in the window either fails the re-proof or wins
+  the path back. No host-side write is ever silently clobbered: the
+  stale-never-wins rule runs in both directions. A credential the agent
+  deleted from its scope is restored the
   same way (absence needs no proof, since nothing is overwritten). Each session
   converges independently under its own lock, the registry is the hub, and first
   committer wins; propagation takes on the order of a reconcile tick rather than
