@@ -350,6 +350,13 @@ func (m *Manager) ensureRemoteAwake(repoID string, inst *session.Instance) error
 			return nil
 		}
 		return persistInstanceData(repoID, i.ToInstanceData())
+	}, func(i *session.Instance) {
+		// The resume owner just marked the row resuming — publish it before
+		// resume_cmd's provider wait, since the completion event below lands
+		// only after resuming has already cleared and the sweep skips
+		// transitioning rows: without this edge a client shows [paused]
+		// through a whole cold resume.
+		m.publishSessionTransition(repoID, i)
 	})
 	if !(was || inst.PauseTransitioning() || inst.IsPaused()) {
 		return err

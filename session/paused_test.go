@@ -342,7 +342,7 @@ func TestEnsureRemoteAwakeResumesAPausedSessionOnce(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, paused)
 
-	require.NoError(t, inst.EnsureRemoteAwake(t.Context(), nil))
+	require.NoError(t, inst.EnsureRemoteAwake(t.Context(), nil, nil))
 	assert.False(t, inst.IsPaused())
 	assert.Equal(t, 1, fx.runCount(t, "resume-ran.log"), "resume_cmd ran exactly once")
 	inst.mu.RLock()
@@ -351,8 +351,41 @@ func TestEnsureRemoteAwakeResumesAPausedSessionOnce(t *testing.T) {
 	assert.NotNil(t, rc, "the transport was rebound for the op to proceed")
 
 	// A second op on the awake row is a no-op — resume_cmd must not re-run.
-	require.NoError(t, inst.EnsureRemoteAwake(t.Context(), nil))
+	require.NoError(t, inst.EnsureRemoteAwake(t.Context(), nil, nil))
 	assert.Equal(t, 1, fx.runCount(t, "resume-ran.log"))
+}
+
+func TestEnsureRemoteAwakeAnnouncesResumingBeforeResumeCmd(t *testing.T) {
+	// resume_cmd spins on a release file so the started hook's invocation is
+	// provably inside the provider wait — the edge an event-driven client
+	// needs to stop showing [paused] for a minutes-long cold resume.
+	release := filepath.Join(t.TempDir(), "resume-release")
+	fx := newPauseFixture(t, "exit 0",
+		fmt.Sprintf("while [ ! -f %q ]; do sleep 0.05; done; exit 0", release))
+	_, httpSrv := pauseWireServer(t)
+	inst := fx.launchStyleInstance(t, httpSrv)
+	paused, err := inst.SuspendForIdlePause(&config.RemoteHooks{PauseCmd: fx.pause, ResumeCmd: fx.resume}, 15*time.Minute, nil)
+	require.NoError(t, err)
+	require.True(t, paused)
+
+	announced := make(chan bool, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- inst.EnsureRemoteAwake(t.Context(), nil, func(i *Instance) {
+			announced <- i.IsResuming()
+		})
+	}()
+
+	select {
+	case resuming := <-announced:
+		assert.True(t, resuming, "the started edge fires after the resuming flag goes up")
+		assert.False(t, fx.ran(t, "resume-ran.log"), "the started edge precedes resume_cmd's provider wait")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the started hook never fired on the resume owner")
+	}
+	require.NoError(t, os.WriteFile(release, []byte("go"), 0o644))
+	require.NoError(t, <-done)
+	assert.False(t, inst.IsPaused())
 }
 
 func TestEnsureRemoteAwakeConcurrentResumesCoalesce(t *testing.T) {
@@ -368,7 +401,7 @@ func TestEnsureRemoteAwakeConcurrentResumesCoalesce(t *testing.T) {
 	errs := make(chan error, 8)
 	for n := 0; n < 8; n++ {
 		wg.Add(1)
-		go func() { defer wg.Done(); errs <- inst.EnsureRemoteAwake(t.Context(), nil) }()
+		go func() { defer wg.Done(); errs <- inst.EnsureRemoteAwake(t.Context(), nil, nil) }()
 	}
 	wg.Wait()
 	close(errs)
@@ -395,14 +428,14 @@ func TestEnsureRemoteAwakeWaitersShareAFailedResume(t *testing.T) {
 	require.True(t, paused)
 
 	done := make(chan error, 1)
-	go func() { done <- inst.EnsureRemoteAwake(t.Context(), nil) }()
+	go func() { done <- inst.EnsureRemoteAwake(t.Context(), nil, nil) }()
 	require.Eventually(t, func() bool { return fx.ran(t, "resume-ran.log") },
 		2*time.Second, 10*time.Millisecond, "the resume owner entered resume_cmd")
 	var wg sync.WaitGroup
 	errs := make(chan error, 7)
 	for n := 0; n < 7; n++ {
 		wg.Add(1)
-		go func() { defer wg.Done(); errs <- inst.EnsureRemoteAwake(t.Context(), nil) }()
+		go func() { defer wg.Done(); errs <- inst.EnsureRemoteAwake(t.Context(), nil, nil) }()
 	}
 	// A beat for the waiters to reach their park on the gate, then release
 	// the script — a parked waiter joins the in-flight attempt, and only an
@@ -440,7 +473,7 @@ func TestEnsureRemoteAwakeKilledMidResumeTearsTheHostDown(t *testing.T) {
 	inst.mu.Unlock()
 
 	done := make(chan error, 1)
-	go func() { done <- inst.EnsureRemoteAwake(t.Context(), nil) }()
+	go func() { done <- inst.EnsureRemoteAwake(t.Context(), nil, nil) }()
 	require.Eventually(t, func() bool { return fx.ran(t, "resume-ran.log") },
 		2*time.Second, 10*time.Millisecond, "the resume owner entered resume_cmd")
 
@@ -543,7 +576,7 @@ func TestEnsureRemoteAwakeResumeTimeoutIsActionable(t *testing.T) {
 	hookResumeTimeout = 150 * time.Millisecond
 	t.Cleanup(func() { hookResumeTimeout = old })
 
-	err = inst.EnsureRemoteAwake(t.Context(), nil)
+	err = inst.EnsureRemoteAwake(t.Context(), nil, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "resume_cmd", "the error names what failed")
 	assert.Contains(t, err.Error(), "stays paused", "the error says what state the session is in")
@@ -579,7 +612,7 @@ func TestEnsureRemoteAwakeStampsContactOnTheAwakePath(t *testing.T) {
 	_, httpSrv := pauseWireServer(t)
 	inst := fx.launchStyleInstance(t, httpSrv)
 	assert.True(t, inst.LastExternalContact().IsZero())
-	require.NoError(t, inst.EnsureRemoteAwake(t.Context(), nil))
+	require.NoError(t, inst.EnsureRemoteAwake(t.Context(), nil, nil))
 	assert.WithinDuration(t, time.Now(), inst.LastExternalContact(), 30*time.Second,
 		"every gated op stamps the contact that keeps the session out of the idle window")
 }
