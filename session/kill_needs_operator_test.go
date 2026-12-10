@@ -84,13 +84,20 @@ func TestKillNeedsOperatorMarkRoundTripsThroughInstanceData(t *testing.T) {
 	assert.Equal(t, "refs/heads/agent/other", got.Occupant)
 	assert.Equal(t, "occupant refuses", got.Refusal)
 
-	// The durable copy carries it and restores it.
+	// The durable copy carries it and restores it. A sandbox backend type
+	// keeps FromInstanceData off the local-worktree restore path, which a
+	// bare test row cannot satisfy.
 	data := inst.ToInstanceData()
 	require.NotNil(t, data.KillNeedsOperator)
 	got.Refusal = "mutated copy"
 	assert.NotEqual(t, "mutated copy", inst.KillNeedsOperator().Refusal,
 		"the getter hands out a clone")
-	restored, err := FromInstanceData(data)
+	restored, err := FromInstanceData(InstanceData{
+		ID:                data.ID,
+		Title:             data.Title,
+		BackendType:       "docker",
+		KillNeedsOperator: data.KillNeedsOperator,
+	})
 	require.NoError(t, err)
 	require.NotNil(t, restored.KillNeedsOperator())
 	assert.Equal(t, "occupant refuses", restored.KillNeedsOperator().Refusal)
