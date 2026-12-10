@@ -62,7 +62,7 @@ func (c *Client) KillSessionKept(ctx context.Context, req daemon.KillSessionRequ
 // crosses to another host and the kill dialog waits on it.
 func (c *Client) WorkspaceFacts(ctx context.Context, req daemon.WorkspaceFactsRequest) (daemon.WorkspaceFactsResponse, error) {
 	var resp daemon.WorkspaceFactsResponse
-	err := c.callCtx(ctx, "WorkspaceFacts", req, &resp)
+	err := c.callCtxMin(ctx, resumeAwareFloor(), "WorkspaceFacts", req, &resp)
 	return resp, err
 }
 
@@ -74,7 +74,7 @@ func (c *Client) WorkspaceFacts(ctx context.Context, req daemon.WorkspaceFactsRe
 // snapshot read-back whose sandbox projection strips the field (#5804).
 func (c *Client) ArchiveSession(req daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, error) {
 	var resp daemon.ArchiveSessionResponse
-	err := c.call("ArchiveSession", req, &resp)
+	err := c.callCtxMin(context.Background(), resumeAwareFloor(), "ArchiveSession", req, &resp)
 	// call() classifies a committed outcome generically; this only keeps the
 	// payload, which a committed archive still needs to report where it landed.
 	if err != nil && !IsMutationCommitted(err) {
@@ -179,7 +179,7 @@ func (c *Client) ConfirmHandoffDelivery(req daemon.ConfirmHandoffDeliveryRequest
 // actually performed (outgoing agent, incoming agent, attribution boundary).
 func (c *Client) HandoffSession(req daemon.HandoffSessionRequest) (daemon.HandoffSessionResponse, error) {
 	var resp daemon.HandoffSessionResponse
-	err := c.call(daemon.AccountAwareHandoffMethod, req, &resp)
+	err := c.callCtxMin(context.Background(), resumeAwareFloor(), daemon.AccountAwareHandoffMethod, req, &resp)
 	if IsRouteNotServed(err) {
 		return daemon.HandoffSessionResponse{}, daemon.ErrAccountHandoffUnsupported
 	}

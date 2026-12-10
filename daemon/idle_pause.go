@@ -12,6 +12,7 @@ import (
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session"
+	"github.com/sachiniyer/agent-factory/task"
 )
 
 // The idle-pause evaluator (#5571 W11). Once per status tick it asks, for every
@@ -226,8 +227,45 @@ func (m *Manager) evaluateIdlePause(repoID string, inst *session.Instance) {
 		log.DebugLog.Printf("session %q: idle-pause CPU breakdown:%s", inst.Title, b.String())
 		return
 	}
+	// The awaiting-input leg: an agent with no working-indicator matcher can
+	// only prove it is between turns by SHOWING its input frame — a silent,
+	// low-CPU mid-turn wait (a network-bound fetch, a held lock) settles
+	// Ready on the churn exactly like awaiting input does, and pausing one
+	// suspends a host whose work is still outstanding (#5571 W11 lifecycle
+	// review). Agents the matcher covers already keep liveness honest on
+	// their own chrome; the others need positive evidence of awaiting input
+	// at suspend time — never pause on absence of evidence.
+	if !task.PublishesWorkingContent(inst.ResolvedAgent()) && !m.agentPaneAwaitingInput(inst) {
+		reset("agent shows no provable awaiting-input frame")
+		return
+	}
 	reset("")
 	m.suspendIdleSession(repoID, inst, rc.RemoteHooks, window)
+}
+
+// agentPaneAwaitingInput captures the session's agent pane once and answers
+// whether it shows the resolved agent's input frame — the positive evidence
+// an agent without a working-indicator matcher must produce before a suspend
+// (#5571 W11). A capture error, a missing agent tab, or a program with no
+// provable idle frame (gemini, custom programs) all answer false: pause is
+// conservative-off for them, never pause on absence of evidence.
+func (m *Manager) agentPaneAwaitingInput(inst *session.Instance) bool {
+	agent := inst.ResolvedAgent()
+	tabID := ""
+	for _, t := range inst.GetTabs() {
+		if t.Kind == session.TabKindAgent {
+			tabID = t.ID
+			break
+		}
+	}
+	if tabID == "" {
+		return false
+	}
+	snap, err := inst.AgentServer().PreviewByID(tabID, false)
+	if err != nil {
+		return false
+	}
+	return task.AwaitingInputContent(snap.Content, agent)
 }
 
 // suspendIdleSession launches the suspend on the background-mutation budget —

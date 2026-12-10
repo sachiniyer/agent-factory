@@ -358,7 +358,8 @@ func ampFrameBottomRule(content string) (string, bool) {
 // IsWorkingContent instead of the churn. Everything else has only the churn.
 func PublishesWorkingContent(agent string) bool {
 	switch agent {
-	case tmux.ProgramAmp, tmux.ProgramOpencode, tmux.ProgramClaude:
+	case tmux.ProgramAmp, tmux.ProgramOpencode, tmux.ProgramClaude,
+		tmux.ProgramCodex, tmux.ProgramDevin:
 		return true
 	}
 	return false
@@ -441,9 +442,55 @@ func IsWorkingContent(content, agent string) bool {
 		// held a byte-identical pane for a full poll mid-turn and read Ready.
 		// See isClaudeWorkingContent for how the read stays on the live frame.
 		return isClaudeWorkingContent(content)
+	case tmux.ProgramCodex, tmux.ProgramDevin:
+		// Codex and devin draw a timed status row while a turn runs —
+		// codex 0.163.0's "• Working (Ns • esc to interrupt)", devin's
+		// "Thinking · Ns (esc twice to interrupt)" — plus codex's older bare
+		// hint below the composer (#6879). The timers make the churn
+		// inference honest for them already, but chrome is strictly better
+		// evidence than pixels moving, and it keeps their in-turn answer
+		// correct through any silent repaint gap. submittedTurnContent is
+		// the codebase's scoped busy answer for exactly these indicators;
+		// presence suffices for "definitely working" here — a stale row in
+		// scrollback over-holds Running, which errs toward never pausing,
+		// the safe direction (#5571 W11 lifecycle review).
+		return submittedTurnContent(content, agent)
 	default:
 		return false
 	}
+}
+
+// AwaitingInputContent reports whether the captured pane shows POSITIVE
+// evidence that the given agent is between turns and blocked on input — the
+// counterpart of IsWorkingContent for agents that draw no in-turn indicator
+// (#5571 W11 lifecycle review). The idle-pause evaluator asks it only for
+// agents PublishesWorkingContent cannot answer: for them "the pane is quiet"
+// cannot distinguish awaiting input from a silent mid-turn wait, so a pause
+// requires the agent's own input frame to be on screen. Agents with no
+// provable idle frame — gemini (its composer stays on screen mid-turn) and
+// every unknown program — answer false: pause is conservative-off for them,
+// never pause on absence of evidence.
+//
+// aider's evidence is its input prompt at the pane tail: aider is a stdio
+// REPL, so a bare "> " cursor line is drawn only while it blocks on input —
+// mid-turn the tail is streamed output or tool text. Tailing the last
+// non-blank line (not a whole-pane substring like isReadyContent's) is the
+// strictness: scrollback above keeps its old prompts harmlessly, while an
+// echo of the submitted prompt is never the LAST line once output follows.
+func AwaitingInputContent(content, agent string) bool {
+	if agent != tmux.ProgramAider {
+		return false
+	}
+	plain := paneAnsiEscape.ReplaceAllString(content, "")
+	lines := strings.Split(plain, "\n")
+	for j := len(lines) - 1; j >= 0; j-- {
+		line := strings.TrimRight(lines[j], " \t")
+		if line == "" {
+			continue
+		}
+		return line == ">"
+	}
+	return false
 }
 
 // isDocTrustPrompt reports whether content shows the documentation-link trust

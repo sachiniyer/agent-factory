@@ -810,14 +810,17 @@ type agentCPUMember struct {
 }
 
 // TreeCPU is the evidence route the daemon's idle-pause evaluator samples over
-// pause_after. The workspace's process tree is the pane set alone: tmux
-// daemonizes (its server reparents to init), so the panes — every shell tab,
-// process tab and agent — hang under the workspace's tmux server, rooted by
-// the instance's pinned (pid, startID) server evidence and verified against
-// the live snapshot so a recycled pid cannot pull a foreign tree in.
-// proctree.WorkspaceTreeCPU owns the membership — the agent-server, the tmux
-// server, and everything af spawns to observe are excluded by construction,
-// since none of them carry a pane session.
+// pause_after. The workspace's process tree is the pane set plus the subtrees
+// this server supervises outside the panes: tmux daemonizes (its server
+// reparents to init), so the panes — every shell tab, process tab and agent —
+// hang under the workspace's tmux server, rooted by the instance's pinned
+// (pid, startID) server evidence and verified against the live snapshot so a
+// recycled pid cannot pull a foreign tree in; while code-server's subtree
+// (its language servers, debug sessions and integrated-terminal builds —
+// work that outlives a closed browser tab) hangs under this server.
+// proctree.WorkspaceTreeCPU owns the membership — the agent-server process
+// itself, the tmux server, and af's own probe execs are excluded by
+// construction, since none of them carry workspace work.
 //
 // Any unreadable process fails the whole probe: an unmeasurable subtree is not
 // a quiet one. The caller treats a failure exactly like a missing route —
@@ -835,7 +838,7 @@ func (hs *headlessServer) TreeCPU(_ struct{}, resp *agentCPUResponse) error {
 	if !ok {
 		return fmt.Errorf("cpu probe: no tmux server identity was recorded for the workspace")
 	}
-	total, members, err := proctree.WorkspaceTreeCPU(snap, serverPID, serverStartID,
+	total, members, err := proctree.WorkspaceTreeCPU(snap, serverPID, serverStartID, os.Getpid(),
 		func(pid int) (time.Duration, error) {
 			return proctree.CPUTimeIncludingChildren(proctree.Process{PID: pid})
 		})

@@ -14,14 +14,21 @@ type TreeCPUMember struct {
 	CPU     time.Duration
 }
 
-// WorkspaceTreeCPU sums the CPU clock of the processes running INSIDE a
-// workspace's panes — the agent and everything it spawned — the tree the
-// idle-pause evaluator measures (#5571 W11). af's own machinery is excluded
-// by construction, not by subtraction:
+// WorkspaceTreeCPU sums the CPU clock of the workspace's processes — the
+// pane tree the idle-pause evaluator measures (#5571 W11) plus the subtrees
+// the agent-server supervises OUTSIDE the panes (code-server and everything
+// it spawns: language servers, debug sessions, builds run in the integrated
+// terminal — server-side work that outlives a closed browser tab). af's own
+// machinery is excluded by construction, not by subtraction:
 //
-//   - the agent-server and its subtree are never reached. Panes hang under
-//     the workspace's tmux server, which daemonized out of any af ancestry —
-//     they were never the agent-server's children;
+//   - the agent-server process itself is never counted — only its
+//     CHILDREN's subtrees are, so the server's own poll/probe CPU stays out;
+//   - the probes af runs to observe stay out twice over: they are
+//     `exec tmux …` children of the agent-server, and a DIRECT child of the
+//     agent-server carrying comm "tmux" is by construction af's own probe —
+//     a user's tmux server is never the agent-server's child (the workspace
+//     server is the one being walked, and a user-spawned server forks under
+//     a pane shell, inside a pane's subtree);
 //   - the tmux server itself contributes nothing. Its own CPU is the probe
 //     traffic it services — capture-pane, display-message, list-panes on
 //     every sweep tick — plus its reaped jobs: instrumentation, not pane
@@ -29,42 +36,47 @@ type TreeCPUMember struct {
 //   - tmux jobs (run-shell, pipe-pane, if-shell, #() formats) never enter:
 //     a pane member is exactly a process carrying a PANE root's session id
 //     or a pane root's descendant, and a job child keeps the server's
-//     session (job.c — unlike forkpty's login_tty, it never calls setsid);
-//   - the probes af runs to observe stay outside for the same reason: they
-//     are agent-server children, and nothing af spawns adopts a pane
-//     session.
+//     session (job.c — unlike forkpty's login_tty, it never calls setsid).
 //
 // A pane root is a direct child of the tmux server that leads its own
 // session — the forkpty shape tmux gives every pane. A job looks different
 // at every point of its life, and a pane caught before its setsid reads as
 // a job that tick: it simply contributes nothing until it exists, which is
-// the safe direction. Each pane's members are the union of its root's
-// subtree (a pane process that setsid'd keeps its ppid ancestry) and its
-// session (a pane process orphaned to init keeps the pane's SID), each
-// counted children-inclusive — a build's exited compilers charge their CPU
-// to the pane shell at wait(), which is the signal this sum exists for.
+// the safe direction. Each member root's contribution is the union of its
+// subtree (a member that setsid'd keeps its ppid ancestry) and its session
+// (a member orphaned to init keeps the root's SID), each counted
+// children-inclusive — a build's exited compilers charge their CPU to the
+// parent at wait(), which is the signal this sum exists for.
 //
-// The server is pinned by (pid, startID): absent from the snapshot or a
-// mismatched start stamp makes the pane set unidentifiable — the panes could
-// be quiet or orphaned-and-busy, so the honest answer is an error, matching
-// the unmeasurable-is-not-quiet contract every member's clock read carries.
+// The tmux server is pinned by (pid, startID): absent from the snapshot or
+// a mismatched start stamp makes the pane set unidentifiable — the panes
+// could be quiet or orphaned-and-busy, so the honest answer is an error,
+// matching the unmeasurable-is-not-quiet contract every member's clock read
+// carries. agentPID is the calling agent-server's own pid — its identity is
+// not pinned because the caller is definitionally alive.
 //
 // read(pid) is the per-process clock: production passes
 // CPUTimeIncludingChildren; tests pass a fabricated table, which is what
 // pins the membership without a live process tree.
-func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64, read func(pid int) (time.Duration, error)) (total time.Duration, members []TreeCPUMember, err error) {
+func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64, agentPID int, read func(pid int) (time.Duration, error)) (total time.Duration, members []TreeCPUMember, err error) {
 	server, live := snap[serverPID]
 	if !live || server.StartID != serverStartID {
 		return 0, nil, fmt.Errorf("the workspace tmux server (pid %d) is gone or recycled — its pane tree cannot be identified", serverPID)
 	}
-	seen := map[int]bool{}
+	seen := map[int]bool{agentPID: true}
 	var memberProcs []Process
-	// The walk AND the union both grow the member set, so scan it as a queue:
-	// a member that leads its own session (a setsid'd pane descendant) unions
-	// its own members in turn — the same reparented-to-init coverage a pane
-	// root gets, one hop down.
 	for _, p := range snap {
+		// Pane roots: direct children of the tmux server that lead their own
+		// session — the forkpty shape.
 		if p.PPID == serverPID && p.SID > 0 && p.SID == p.PID && !seen[p.PID] {
+			seen[p.PID] = true
+			memberProcs = append(memberProcs, p)
+			continue
+		}
+		// Agent-server children: the supervised-outside-panes subtree roots
+		// (code-server et al.) — except af's own probe execs, which are
+		// direct children carrying comm "tmux".
+		if p.PPID == agentPID && p.Comm != "tmux" && !seen[p.PID] {
 			seen[p.PID] = true
 			memberProcs = append(memberProcs, p)
 		}

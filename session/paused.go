@@ -381,8 +381,11 @@ func (i *Instance) quiesceRemoteTransport() {
 }
 
 // SuspendForIdlePause runs the idle pause (#5571 W11): verify the row is
-// still pause-eligible inside the gate, quiesce the transport, run
-// pause_cmd, then record the durable marker. persist is the daemon's
+// still pause-eligible inside the gate, persist the durable marker FIRST —
+// a suspend that cannot be recorded is refused outright, because a daemon
+// death after quiesce would otherwise reload an unmarked row over a
+// suspended host, probe it absent, and let automatic recovery destroy it —
+// then quiesce the transport and run pause_cmd. persist is the daemon's
 // instances.json checkpoint writer; nil leaves the marker in memory (tests).
 //
 // The eligibility re-check is what keeps an operation from being paused out
@@ -391,10 +394,10 @@ func (i *Instance) quiesceRemoteTransport() {
 // gated op's contact — so a fresh lastExternalContact, a live stream, or a
 // kill that raced in all abort the suspend BEFORE the transport is cut.
 //
-// On a pause_cmd failure the transport is rebuilt and the session is left
-// running with a warning — af cannot tell whether the provider heard the
-// script at all, so claiming the pause would risk a row that reads paused
-// over a host that is not. Returns (paused, err).
+// On a pause_cmd failure the recovery runs resume_cmd, rebuilds the
+// transport, and only then clears the durable marker — af cannot tell
+// whether the provider heard the script at all, so the intent stays durable
+// until the host is provably reachable again. Returns (paused, err).
 func (i *Instance) SuspendForIdlePause(hooks *config.RemoteHooks, window time.Duration, persist func(*Instance) error) (bool, error) {
 	if hooks == nil || hooks.PauseCmd == "" {
 		return false, nil
@@ -433,14 +436,47 @@ func (i *Instance) SuspendForIdlePause(hooks *config.RemoteHooks, window time.Du
 
 	// Still-eligible check inside the gate: the window between the
 	// evaluator's verdict and this point admits a landing op, a subscribing
-	// client, or a kill — and a pause taken over any of them either parks a
-	// live client behind a dead transport or papers over a teardown.
+	// client, a kill, or a turn the agent started since — a pause taken over
+	// any of them either parks a live client behind a dead transport, papers
+	// over a teardown, or suspends a host whose work is still outstanding.
 	i.mu.RLock()
 	userKilled := i.userKilled
 	freshContact := time.Since(i.lastExternalContact) < window
+	stillIdle := i.liveness == LiveReady
 	i.mu.RUnlock()
-	if userKilled || freshContact || i.remoteStreamsActive() > 0 {
+	if userKilled || freshContact || i.remoteStreamsActive() > 0 || !stillIdle {
 		return false, nil
+	}
+
+	// Durable intent BEFORE the destructive steps (#5571 W11): the marker is
+	// persisted while the transport is still up, so a daemon that dies
+	// anywhere in quiesce or pause_cmd — including the whole pause_cmd
+	// runtime — reloads a PAUSED row over its host. A paused row is never
+	// probed (the sweep short-circuits on it), so the suspended host can
+	// never read as never-provisioned and license the automatic reap that
+	// destroys user work; the next op's resume gate runs resume_cmd, which
+	// is a no-op on a still-running host. Without the write the window is
+	// fatal: the row reloads unpaused over a suspended host, the probe
+	// answers "not provisioned," and recovery reaps it.
+	i.mu.Lock()
+	if i.userKilled {
+		i.mu.Unlock()
+		return false, nil
+	}
+	i.paused = &PausedData{Since: time.Now(), Reason: "idle for " + pauseWindowText(window)}
+	i.touchLocked()
+	i.mu.Unlock()
+	if persist != nil {
+		if perr := persist(i); perr != nil {
+			// The intent could not be made durable — refuse the suspend rather
+			// than recreate the unmarked-suspended-host hole. Nothing has been
+			// cut or run yet, so the refusal is a plain clear of the marker.
+			i.mu.Lock()
+			i.paused = nil
+			i.touchLocked()
+			i.mu.Unlock()
+			return false, fmt.Errorf("session %q: the pause marker could not be persisted (%v) — the suspension was refused, not run", i.Title, perr)
+		}
 	}
 
 	// Steps 1–2 of the contract: quiesce, then close the tunnel.
@@ -452,10 +488,12 @@ func (i *Instance) SuspendForIdlePause(hooks *config.RemoteHooks, window time.Du
 		agent, selectors, passthrough, "--name", slug)
 	if err != nil {
 		// The provider may have suspended anyway — a script that fails AFTER
-		// its suspend call leaves a host this row can never reach: no marker
-		// is installed, so no resume gate will ever fire for it. Run
+		// its suspend call leaves a host this row can never reach. Run
 		// resume_cmd first to wake a possibly-suspended host (it is the
-		// provider's own API, not the dead transport), THEN rebuild.
+		// provider's own API, not the dead transport), THEN rebuild the
+		// transport, and only then clear the durable intent — in that order,
+		// because the marker is the only thing keeping an unreached host
+		// resumable across a daemon death anywhere in this recovery.
 		if hooks.ResumeCmd != "" {
 			if rout, _, rerr := runHookScriptWithResolvedEnvironment(hookResumeTimeout, hooks.ResumeCmd,
 				agent, selectors, passthrough, "--name", slug); rerr != nil {
@@ -463,59 +501,36 @@ func (i *Instance) SuspendForIdlePause(hooks *config.RemoteHooks, window time.Du
 			}
 		}
 		if rerr := i.rebindHookTransport(); rerr != nil {
-			log.WarningLog.Printf("session %q: pause_cmd failed (%v) AND the transport could not be rebuilt: %v — the session is left running but may need attention", i.Title, err, rerr)
+			log.WarningLog.Printf("session %q: pause_cmd failed (%v) AND the transport could not be rebuilt: %v — the pause marker stays durable so the next operation still wakes the host", i.Title, err, rerr)
 		} else {
+			i.mu.Lock()
+			i.paused = nil
+			i.touchLocked()
+			i.mu.Unlock()
+			if persist != nil {
+				if cerr := persist(i); cerr != nil {
+					log.WarningLog.Printf("session %q: the failed pause's marker-clear could not be persisted: %v — a restart will resume a live host once", i.Title, cerr)
+				}
+			}
 			log.WarningLog.Printf("session %q: pause_cmd failed; reconnected and left running: %v", i.Title, err)
 		}
 		return false, fmt.Errorf("pause_cmd failed for session %q: %w%s", i.Title, err, hookOutputSuffix(out.Combined()))
 	}
 
-	// Step 4: the durable marker. A kill that landed while the script ran
-	// owns the row now — its teardown already deletes the host — so the
-	// marker is not installed over a tombstone.
+	// A kill that landed while the script ran owns the row now — its
+	// teardown already deletes the host — so the pause is not reported over
+	// a tombstone. The marker's durability is already the kill's own
+	// overwrite's problem, not ours.
 	i.mu.Lock()
 	if i.userKilled {
 		i.mu.Unlock()
 		return false, nil
 	}
-	i.paused = &PausedData{Since: time.Now(), Reason: "idle for " + pauseWindowText(window)}
 	i.touchLocked()
 	i.mu.Unlock()
 	// A paused row is deliberately silent, not an outage — drop any live
 	// unreachable observation the flag so surfaces and the debounce agree.
 	i.ClearUnreachable()
-	if persist != nil {
-		if perr := persist(i); perr != nil {
-			// A suspended host whose marker never reached disk is lost on the
-			// next restart: the row reloads unpaused-and-unreachable, and no
-			// resume gate will ever fire for it. Undo the suspension now —
-			// while the hook facts are in hand — rather than carry a pause the
-			// durable record cannot recover.
-			rundone := false
-			if hooks.ResumeCmd != "" {
-				rout, _, rerr := runHookScriptWithResolvedEnvironment(hookResumeTimeout, hooks.ResumeCmd,
-					agent, selectors, passthrough, "--name", slug)
-				if rerr != nil {
-					log.WarningLog.Printf("session %q: pause checkpoint failed (%v) AND resume_cmd could not undo it: %v%s", i.Title, perr, rerr, hookOutputSuffix(rout.Combined()))
-				} else {
-					rundone = true
-				}
-			}
-			if rundone {
-				i.mu.Lock()
-				i.paused = nil
-				i.touchLocked()
-				i.mu.Unlock()
-				if berr := i.rebindHookTransport(); berr != nil {
-					log.WarningLog.Printf("session %q: pause undone after a failed checkpoint, but the transport could not be rebuilt: %v", i.Title, berr)
-				}
-				return false, fmt.Errorf("session %q: paused but the marker could not be persisted (%v) — the suspension was undone", i.Title, perr)
-			}
-			// The undo failed or had no script: keep the in-memory marker — a
-			// live resume gate this run beats a suspended host with no path.
-			log.WarningLog.Printf("session %q: paused but the marker could not be persisted: %v — the pause is held in memory only and will not survive a restart", i.Title, perr)
-		}
-	}
 	log.InfoLog.Printf("session %q: paused idle remote sandbox via pause_cmd (%s)", i.Title, i.paused.Reason)
 	return true, nil
 }

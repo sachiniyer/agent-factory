@@ -281,7 +281,9 @@ func TestSuspendForIdlePauseFailureReconnects(t *testing.T) {
 	inst := fx.launchStyleInstance(t, httpSrv)
 	hooks := &config.RemoteHooks{PauseCmd: fx.pause, ResumeCmd: fx.resume}
 
-	paused, err := inst.SuspendForIdlePause(hooks, 15*time.Minute, nil)
+	var persisted []InstanceData
+	persist := func(i *Instance) error { persisted = append(persisted, i.ToInstanceData()); return nil }
+	paused, err := inst.SuspendForIdlePause(hooks, 15*time.Minute, persist)
 	require.Error(t, err)
 	assert.False(t, paused)
 	assert.Contains(t, err.Error(), "pause_cmd")
@@ -292,6 +294,9 @@ func TestSuspendForIdlePauseFailureReconnects(t *testing.T) {
 	assert.NotNil(t, rc, "the transport was rebuilt after the failed pause")
 	assert.Equal(t, 1, fx.runCount(t, "resume-ran.log"),
 		"resume_cmd runs after a failed pause — the provider may have suspended the host before its script failed")
+	require.Len(t, persisted, 2, "the durable intent lands before pause_cmd and is cleared only after the host is reachable")
+	assert.NotNil(t, persisted[0].Paused, "intent persisted before the destructive step")
+	assert.Nil(t, persisted[1].Paused, "marker-clear persisted after the transport was rebuilt")
 }
 
 func TestSuspendForIdlePauseRefusesARecentContact(t *testing.T) {
@@ -451,10 +456,11 @@ func TestEnsureRemoteAwakeKilledMidResumeTearsTheHostDown(t *testing.T) {
 		"the resumed host's delete_cmd teardown ran again — no sandbox left running unowned")
 }
 
-func TestSuspendForIdlePauseUndoesWhenTheMarkerCannotPersist(t *testing.T) {
-	// A pause whose durable marker never lands is undone while the hook
-	// facts are in hand: a suspended host behind an unmarked row could
-	// never be woken after a restart.
+func TestSuspendForIdlePauseRefusesWhenTheMarkerCannotPersist(t *testing.T) {
+	// A pause whose durable marker cannot be written is REFUSED, not run and
+	// undone: the marker is the only thing keeping a suspended host
+	// resumable across a daemon death, so the transport is never cut and
+	// pause_cmd never runs when the write fails.
 	fx := newPauseFixture(t, "exit 0", "exit 0")
 	_, httpSrv := pauseWireServer(t)
 	inst := fx.launchStyleInstance(t, httpSrv)
@@ -463,9 +469,66 @@ func TestSuspendForIdlePauseUndoesWhenTheMarkerCannotPersist(t *testing.T) {
 	paused, err := inst.SuspendForIdlePause(&config.RemoteHooks{PauseCmd: fx.pause, ResumeCmd: fx.resume}, 15*time.Minute, persist)
 	require.Error(t, err)
 	assert.False(t, paused)
-	assert.False(t, inst.IsPaused(), "the suspension was undone — nothing paused is left to reload")
-	assert.Equal(t, 1, fx.runCount(t, "resume-ran.log"),
-		"resume_cmd undid the suspension the checkpoint could not keep")
+	assert.False(t, inst.IsPaused(), "the refused suspend installs no marker")
+	assert.Equal(t, 0, fx.runCount(t, "pause-ran.log"),
+		"pause_cmd never ran — the refusal precedes every destructive step")
+	assert.Equal(t, 0, fx.runCount(t, "resume-ran.log"), "nothing was suspended, so nothing needed undoing")
+	inst.mu.RLock()
+	rc := inst.remoteClient
+	inst.mu.RUnlock()
+	assert.NotNil(t, rc, "the transport was never cut")
+}
+
+func TestSuspendForIdlePausePersistsTheIntentBeforePauseCmd(t *testing.T) {
+	// The lifecycle P1: a daemon death anywhere in quiesce or pause_cmd must
+	// reload a PAUSED row — the marker is persisted while the transport is
+	// still up, so the suspended host can never read as never-provisioned
+	// and license an automatic reap. pause_cmd spins on a release file so
+	// the checkpoint provably lands mid-script: without the reorder the
+	// persist would fire only after the script exits and this capture would
+	// time out.
+	release := filepath.Join(t.TempDir(), "pause-release")
+	fx := newPauseFixture(t,
+		fmt.Sprintf("while [ ! -f %q ]; do sleep 0.05; done; exit 0", release), "exit 0")
+	_, httpSrv := pauseWireServer(t)
+	inst := fx.launchStyleInstance(t, httpSrv)
+	// The reloaded half needs the row's worktree to restore — attach a real
+	// one before the suspend so the captured checkpoint carries it.
+	gw, gerr := sessiongit.NewGitWorktreeFromStorage(fx.repo, fx.repo, "pause-me", "main", "", false, true)
+	require.NoError(t, gerr)
+	inst.gitWorktree = gw
+
+	durable := make(chan InstanceData, 1)
+	persist := func(i *Instance) error {
+		durable <- i.ToInstanceData()
+		return nil
+	}
+	done := make(chan struct{})
+	var paused bool
+	var err error
+	go func() {
+		defer close(done)
+		paused, err = inst.SuspendForIdlePause(&config.RemoteHooks{PauseCmd: fx.pause, ResumeCmd: fx.resume}, 15*time.Minute, persist)
+	}()
+
+	var data InstanceData
+	select {
+	case data = <-durable:
+		require.NotNil(t, data.Paused, "the durable intent must exist while pause_cmd is still running")
+		assert.False(t, data.Paused.Since.IsZero())
+	case <-time.After(5 * time.Second):
+		t.Fatal("no checkpoint landed while pause_cmd was still running — the marker is not durable before the destructive step")
+	}
+	require.NoError(t, os.WriteFile(release, []byte("go"), 0o644))
+	<-done
+	require.NoError(t, err)
+	require.True(t, paused)
+
+	// The restart half of the contract: the captured row reloads paused —
+	// resumable through the ordinary gate, never a probeAbsent reap.
+	reloaded, rerr := FromInstanceData(data)
+	require.NoError(t, rerr)
+	require.True(t, reloaded.IsPaused(), "a mid-suspend crash reloads paused, never lost")
 }
 
 func TestEnsureRemoteAwakeResumeTimeoutIsActionable(t *testing.T) {
