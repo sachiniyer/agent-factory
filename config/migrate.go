@@ -86,6 +86,83 @@ func MigrateGlobalConfig() (*MigrationResult, error) {
 	return result, nil
 }
 
+// PersonalConfigMigration is one personal per-project config the run examined:
+// either a result from the same machinery the global file gets, or the reason
+// that file could not be migrated (its warning — and the load-time notice —
+// stays until the cause is repaired and migrate is run again).
+type PersonalConfigMigration struct {
+	// Result is the file's migration outcome. Nil only when Err is set.
+	Result *MigrationResult `json:"result,omitempty"`
+	// Err is the per-file failure — a config that does not parse, a lock that
+	// could not be taken, a rewrite that refused. Carried rather than fatal so
+	// one broken file never blocks the rest of the registry.
+	Err string `json:"error,omitempty"`
+}
+
+// MigrateProjectPersonalConfigs runs the same migration across every reachable
+// personal per-project config (#8247): the deprecation warning those files
+// emit names `af config migrate` as the remedy, so the verb has to reach the
+// file the warning is about — otherwise following it never ends the warning.
+//
+// Personal configs live one per project under the registry directory. The
+// machinery is identical to the global file's — lock, backup, diff, re-parse,
+// drift check — with one deliberate difference in the emptied-document rule:
+// a personal file must never carry the schema_version stamp migrate uses to
+// keep an emptied GLOBAL file loadable (schema_version is not a personal key —
+// stamping it would make the file unloadable, which is the louder failure).
+// Per the personal loader's own contract — `af config unset` deletes an
+// emptied file — a file whose only content was removed keys is deleted
+// instead. Registry-level failures (the directory cannot be listed) are the
+// only fatal ones.
+func MigrateProjectPersonalConfigs() ([]PersonalConfigMigration, error) {
+	registryDir, err := ProjectRegistryDir()
+	if err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(registryDir)
+	switch {
+	case os.IsNotExist(err):
+		return nil, nil // no registry, no personal configs — nothing to reach
+	case err != nil:
+		return nil, fmt.Errorf("cannot list the project registry for personal config migration: %w", err)
+	}
+	var out []PersonalConfigMigration
+	for _, entry := range entries {
+		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		path := filepath.Join(registryDir, entry.Name(), TomlConfigFileName)
+		if !fileExists(path) {
+			continue
+		}
+		var result *MigrationResult
+		lerr := withFollowedFileLock(path, func(locked lockedTarget) error {
+			var err error
+			result, err = migrateConfigFileWithPolicy(locked, emptiedDocDelete)
+			return err
+		})
+		if lerr != nil {
+			out = append(out, PersonalConfigMigration{Result: &MigrationResult{Path: path}, Err: lerr.Error()})
+			continue
+		}
+		out = append(out, PersonalConfigMigration{Result: result})
+	}
+	return out, nil
+}
+
+// emptiedDocRule picks what the migration does when removing keys leaves the
+// file effectively empty. The global file stamps schema_version (a contentless
+// config.toml is a load error, and deleting it could dangle a config.toml
+// symlink or un-shadow a legacy config.json); a personal file is deleted
+// instead, exactly as `af config unset` removes one — schema_version is not a
+// personal key, so stamping it would poison the file for the personal loader.
+type emptiedDocRule int
+
+const (
+	emptiedDocStamp emptiedDocRule = iota
+	emptiedDocDelete
+)
+
 // MigrationResult is one `af config migrate` run.
 type MigrationResult struct {
 	// Path is the file that was examined, whether or not it changed.
@@ -108,15 +185,25 @@ type MigrationResult struct {
 	// user's original aside, so a run that reports no migrated keys still has
 	// something to say for itself.
 	ConvertedFromJSON bool `json:"converted_from_json,omitempty"`
+	// DeletedFile records that the file was removed rather than rewritten:
+	// a personal project config whose only content was removed-feature keys is
+	// deleted per the personal loader's own emptied-file rule (#8247) — the
+	// schema_version stamp the global file gets is not a valid personal key.
+	DeletedFile bool `json:"deleted_file,omitempty"`
+	// Personal carries the per-project personal-config results when the run
+	// reached them — populated by the caller alongside the global result so
+	// the --json envelope keeps its top-level shape (#8247).
+	Personal []PersonalConfigMigration `json:"personal,omitempty"`
 	// Cautions are consequences of THIS migration the reader has to know about,
 	// not general advice — today, the one downgrade that costs a security
 	// setting rather than a convenience one.
 	Cautions []string `json:"cautions,omitempty"`
 }
 
-// Changed reports whether the run rewrote the file.
+// Changed reports whether the run rewrote (or, for a personal file, deleted)
+// the file.
 func (r *MigrationResult) Changed() bool {
-	return r != nil && (len(r.Migrated) > 0 || len(r.Removed) > 0)
+	return r != nil && (len(r.Migrated) > 0 || len(r.Removed) > 0 || r.DeletedFile)
 }
 
 // removedConfigKeys lists the removed features' config keys migrate strips
@@ -170,6 +257,12 @@ var migrateWriteRaceHookForTest func()
 // migrateConfigFile is MigrateGlobalConfig's body, minus the lock and the
 // load precondition, so tests can drive it against a file directly.
 func migrateConfigFile(locked lockedTarget) (*MigrationResult, error) {
+	return migrateConfigFileWithPolicy(locked, emptiedDocStamp)
+}
+
+// migrateConfigFileWithPolicy is migrateConfigFile with the emptied-document
+// rule chosen by the caller — see emptiedDocRule.
+func migrateConfigFileWithPolicy(locked lockedTarget, emptied emptiedDocRule) (*MigrationResult, error) {
 	// Read the file the caller's lock covers, not the path it was reached
 	// through: a path re-opened by name is resolved again by the kernel, so a
 	// config.toml link — or an AF home link above an ordinary one — that moved
@@ -332,17 +425,31 @@ func migrateConfigFile(locked lockedTarget) (*MigrationResult, error) {
 	// keys are named as the intended changes — their values were inert.
 	//
 	// A rewrite can also empty the document outright: a config that held only
-	// removed keys has nothing left once they are excised. Deleting the file
-	// is NOT the answer — an effectively empty config.toml is a load error, a
-	// deletion leaves a config.toml symlink dangling (RefuseDanglingConfigLink
+	// removed keys has nothing left once they are excised. What an emptied
+	// document becomes is the caller's choice (emptiedDocRule): the global
+	// file gets the schema_version stamp every other writer leaves — deleting
+	// it is NOT the answer, an effectively empty config.toml is a load error,
+	// a deletion leaves a config.toml symlink dangling (RefuseDanglingConfigLink
 	// refuses it), and it un-shadows a legacy config.json the TOML was
-	// authoritative over. The schema_version stamp every other writer leaves
-	// plays that role here: a valid, loadable document carrying no settings.
+	// authoritative over. A personal file is deleted instead — its loader
+	// rejects a stamped file (schema_version is not a personal key) and
+	// `af config unset` already deletes emptied personal files.
+	deleteFile := false
 	if isEffectivelyEmptyToml([]byte(content)) {
-		content = setTOMLScalar(strings.TrimRight(content, "\n")+"\n", "", SchemaVersionField, strconv.Itoa(GlobalConfigSchemaVersion))
+		switch emptied {
+		case emptiedDocDelete:
+			deleteFile = true
+		default:
+			content = setTOMLScalar(strings.TrimRight(content, "\n")+"\n", "", SchemaVersionField, strconv.Itoa(GlobalConfigSchemaVersion))
+		}
 	}
-	afterCfg, err := parseConfigTOML([]byte(content), prettyPath)
-	if err != nil {
+	var afterCfg *Config
+	if deleteFile {
+		// The emptied document is being deleted, not rewritten — the drift
+		// check compares against the defaults it leaves behind. (The empty
+		// content would not parse; the file-level rule rejects it.)
+		afterCfg = DefaultConfig()
+	} else if afterCfg, err = parseConfigTOML([]byte(content), prettyPath); err != nil {
 		return nil, fmt.Errorf("internal error: the migrated config would not load (no changes written): %w", err)
 	}
 	if diff := configRewriteDrift(beforeCfg, afterCfg, exempt...); diff != "" {
@@ -392,6 +499,21 @@ func migrateConfigFile(locked lockedTarget) (*MigrationResult, error) {
 	}
 	if migrateWriteRaceHookForTest != nil {
 		migrateWriteRaceHookForTest()
+	}
+	if deleteFile {
+		// The emptied personal file's last act: the backup above preserves the
+		// bytes, and unlinking through the pinned directory removes the file
+		// the lock names — not whatever the path happens to resolve to now.
+		if err := locked.removeSibling(locked.link); err != nil {
+			if rmErr := locked.removeSibling(backup); rmErr != nil && !os.IsNotExist(rmErr) {
+				log.WarningLog.Printf("migrate: could not remove the backup %s after the file delete failed: %v", prettyHomePath(backup), rmErr)
+			}
+			return nil, fmt.Errorf("failed to remove the emptied personal config %s (no changes written): %w", prettyPath, err)
+		}
+		result.Backup = backup
+		result.DeletedFile = true
+		result.Diff = udiff.Unified(prettyPath, prettyPath, before, content)
+		return result, nil
 	}
 	if err := locked.write([]byte(bom+content), mode); err != nil {
 		// Confirming above narrows that window; it cannot close it, and the

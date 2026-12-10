@@ -481,29 +481,45 @@ func TestSnapshotPoll_DoesNotApplyARegistryViewOlderThanTheLoops(t *testing.T) {
 	requireRegistryRowsKept(t, h.sidebarProjects, both, nil)
 }
 
-// TestProjectUnion_DoesNotReprobeASlowRootAgentKeyOnTheLoop: a root_agents key
-// on a mount that answers, but slowly — inside the bound, past the probe
-// window. The loop resolves it the first time it sees it; after that its reads
-// take the cached spelling and never wait on that mount again.
-func TestProjectUnion_DoesNotReprobeASlowRegisteredRootOnTheLoop(t *testing.T) {
+// TestProjectUnion_DoesNotReprobeASlowExtraPathOnTheLoop: an extra union path
+// (a rebind follow-path) on a mount that answers, but slowly — inside the
+// bound, past the probe window. The loop resolves it the first time it sees
+// it; after that its reads take the cached spelling and never wait on that
+// mount again.
+func TestProjectUnion_DoesNotReprobeASlowExtraPathOnTheLoop(t *testing.T) {
 	h := newUnionHome(t)
-	key := initTestGitRepo(t)
-	if _, err := config.RegisterProject(key); err != nil {
-		t.Fatalf("RegisterProject: %v", err)
+	key := filepath.Join(t.TempDir(), "agents")
+	require.NoError(t, os.Mkdir(key, 0o755))
+
+	// Every read also opens the key's Git probe — a non-repo directory whose
+	// "not a repository" verdict resolveProjectPaths deliberately never
+	// caches, so the probe re-opens on every read. One that misses its window
+	// falls back to a bounded stat of the key as the absence check
+	// (probeProjectPath): a mount lookup this test does not assert about,
+	// whose firing depends on how fast Git happens to be that day (#7612).
+	// Answer it at once so the count reads the key's spelling resolves alone —
+	// the cache, not the probe, is the property under test.
+	repoProbe := projectPathRepoProbe
+	projectPathRepoProbe = func(ctx context.Context, path string) (*config.RepoContext, error) {
+		if onStalledMount([]string{key}, path) {
+			return nil, config.ErrNotGitRepository
+		}
+		return repoProbe(ctx, path)
 	}
+	t.Cleanup(func() { projectPathRepoProbe = repoProbe })
 
 	var loop sync.WaitGroup
 	t.Cleanup(loop.Wait)
 	mount := mountForUnionTest(t, []string{key}, unionBound, unionBound*6/10)
 
 	onLoopWithin(t, &loop, 2*unionBound, "the loop's first read", func() {
-		h.buildProjectListFromCounted(nil)
+		h.buildProjectListFromCountedResolving(nil, []string{key})
 	})
 	learned := mount.lookups.Load()
 	require.Positive(t, learned, "premise: the first read resolved the key")
 	for read := 2; read <= 4; read++ {
 		elapsed := onLoopWithin(t, &loop, unionBound/2, "a later read on the loop", func() {
-			h.buildProjectListFromCounted(nil)
+			h.buildProjectListFromCountedResolving(nil, []string{key})
 		})
 		t.Logf("read %d held Update for %s", read, elapsed)
 	}

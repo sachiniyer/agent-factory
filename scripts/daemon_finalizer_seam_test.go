@@ -106,9 +106,11 @@ func TestDaemonFinalizerSeamLintOverTheRealTree(t *testing.T) {
 	}
 
 	// Satisfied vacuously if every swap were deleted, so count the helper's uses:
-	// the four tests that stub finalizer seams today make seven calls between them.
-	if uses := strings.Count(files[ghostTests], "stubLateGhostSeam(t, "); uses < 7 {
-		t.Errorf("found %d stubLateGhostSeam calls in %s, want at least 7. If a test legitimately "+
+	// the tests that stub finalizer seams today make six calls between them —
+	// lowered from seven in #8247, which removed the root-agent kill test that
+	// held the seventh stubLateGhostSeam call.
+	if uses := strings.Count(files[ghostTests], "stubLateGhostSeam(t, "); uses < 6 {
+		t.Errorf("found %d stubLateGhostSeam calls in %s, want at least 6. If a test legitimately "+
 			"stopped stubbing a finalizer seam, lower this number in the same commit and say why",
 			uses, ghostTests)
 	}

@@ -969,7 +969,11 @@ Running it twice is safe: the second run finds nothing to migrate.
 It also deletes the config keys of REMOVED features. Today that is the root
 agent's root_agents and [root_agent] tables (#8247): nothing reads them any
 more, so the migration excises the whole table in whatever spelling it was
-written and reports the removal alongside the moves.
+written and reports the removal alongside the moves. The same removal runs
+across every reachable personal per-project config — a [root_agent] table
+there is stripped too, and a personal file left holding nothing else is
+deleted (its backup kept beside it), since the personal loader's own rule is
+that an emptied file does not stay behind.
 
 One thing it will not do:
 

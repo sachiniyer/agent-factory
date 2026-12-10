@@ -223,6 +223,14 @@ type Manager struct {
 	// reuse or reservation mutation. This closes the preflight-to-first-mutation
 	// gap without holding m.mu across config, task, or archive I/O.
 	projectDeletes map[string]struct{}
+	// projectIdentityOwed latches the durable repo_id backfill writes the boot
+	// pass proved but could not persist (#3530, kept from the root-agent
+	// snapshot when the feature was removed in #8247 — the write is generic,
+	// it only rode in on that file). The poll loop's healProjectIdentities
+	// retries them on the projectIdentityNextAttempt failure backoff.
+	projectIdentityOwed        map[string]projectIdentityOwedEntry
+	projectIdentityNextAttempt time.Time
+	projectIdentityFailures    int
 	// projectDeleteSeq counts every project-delete fence TRANSITION — install and
 	// remove alike — across all repos, and projectDeleteLastSeq records the value
 	// each repo's most recent transition was stamped with. A create samples the

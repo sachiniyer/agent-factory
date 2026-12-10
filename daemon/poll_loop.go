@@ -42,6 +42,11 @@ func startInstancePollLoop(manager *Manager, pollInterval time.Duration, stopCh 
 			// and the TUI renders it from Snapshot instead of computing its own.
 			manager.RefreshStatuses()
 
+			// Retry the durable project repo_id backfill writes the startup
+			// pass owed (#3530): runs on the shared ensure-cadence backoff and
+			// touches no filesystem when nothing is owed.
+			manager.healProjectIdentities()
+
 			// Best-effort restore of Lost sessions (#1108): every session whose
 			// tmux vanished with no kill on record. Runs after RefreshStatuses
 			// (which marks them Lost). Backoff-throttled per session.

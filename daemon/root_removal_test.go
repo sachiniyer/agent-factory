@@ -65,8 +65,8 @@ func TestRefreshDaemonInstances_AdoptsAMasterFormatRootRowInPlace(t *testing.T) 
 			"id":    "conv-legacy-root",
 		},
 		"tabs": []map[string]any{
-			{"id": "tab_agent", "name": "Agent", "kind": "agent"},
-			{"id": "tab_shell", "name": "shell", "kind": "shell", "command": "sh"},
+			{"id": "tab_agent", "name": "Agent", "kind": session.TabKindAgent},
+			{"id": "tab_shell", "name": "shell", "kind": session.TabKindShell, "command": "sh"},
 		},
 		"future_root_heal_state": "survives-as-unknown",
 	}

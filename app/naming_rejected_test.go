@@ -89,11 +89,6 @@ func TestHandleStateNewEveryTitleRefusalArmsRetype(t *testing.T) {
 			notice: "cannot be longer than 32 characters",
 		},
 		{
-			name:   "reserved root title",
-			title:  "root",
-			notice: "is reserved for the daemon-managed root agent",
-		},
-		{
 			name:  "exact duplicate",
 			title: "alpha",
 			setup: func(t *testing.T, h *home) {

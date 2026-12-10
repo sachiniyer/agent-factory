@@ -110,6 +110,11 @@ func newManagerShellWithOptions(cfg *config.Config, transactionID string, opts m
 	vscode := newVSCodeSupervisor()
 	configAgents := newConfigAgentSupervisor()
 	accountLogins := accountlogin.New()
+	// Durable project repo_id backfill (#3530): records written before the
+	// field existed get their verified identity persisted at daemon start;
+	// whatever cannot be written rides the owed latch the poll loop retries.
+	// Nil fence — nothing is serving yet, so no delete can hold an identity.
+	projectIdentityOwed := reconcileProjectIdentities(warnLoggerOr(opts.warnLog), errorLoggerOr(opts.errorLog), nil)
 	mgr := &Manager{
 		cfg:                      cfg,
 		warnLog:                  opts.warnLog,
@@ -129,6 +134,7 @@ func newManagerShellWithOptions(cfg *config.Config, transactionID string, opts m
 		pendingCreates:           make(map[string]session.InstanceData),
 		reservedTitles:           make(map[string]struct{}),
 		projectDeletes:           make(map[string]struct{}),
+		projectIdentityOwed:      projectIdentityOwed,
 		projectDeleteLastSeq:     make(map[string]uint64),
 		reservedTmuxNames:        make(map[string]string),
 		reservedRemoteNames:      make(map[string]struct{}),
