@@ -130,10 +130,16 @@ echo "PRESENT $wt"`, shellQuote(dir), shellQuote(branch), shellQuote(oldPID))
 }
 
 // parseAdoptVerdict reads the proof's output. gone is true only for an explicit
-// GONE; every unrecognised or partial output is an error, never a gone.
-func parseAdoptVerdict(out string) (worktree string, gone bool, err error) {
+// GONE; every unrecognised or partial output is an error, never a gone. The
+// PRESENT payload is protocol and is parsed raw — an injected value inside the
+// reported path (USER=alice → /home/alice/…) must reach adoptedWorktree intact —
+// while the verdict text the error arms embed is scrubbed first (#8236).
+func parseAdoptVerdict(out string, injected []remoteenv.Var) (worktree string, gone bool, err error) {
 	lines := strings.Split(strings.TrimSpace(out), "\n")
 	last := strings.TrimSpace(lines[len(lines)-1])
+	scrub := func(s string) string {
+		return string(remoteenv.ScrubInjectedValues([]byte(s), injected))
+	}
 	switch {
 	case last == "GONE":
 		return "", true, nil
@@ -144,11 +150,11 @@ func parseAdoptVerdict(out string) (worktree string, gone bool, err error) {
 		}
 		return wt, false, nil
 	case strings.HasPrefix(last, "RUNNING "):
-		return "", false, fmt.Errorf("the previous agent-server (pid %s) is still running over the preserved workspace; not starting a second one beside it", strings.TrimSpace(strings.TrimPrefix(last, "RUNNING ")))
+		return "", false, fmt.Errorf("the previous agent-server (pid %s) is still running over the preserved workspace; not starting a second one beside it", scrub(strings.TrimSpace(strings.TrimPrefix(last, "RUNNING "))))
 	case strings.HasPrefix(last, "OTHER "):
-		return "", false, errors.New(strings.TrimSpace(strings.TrimPrefix(last, "OTHER ")))
+		return "", false, errors.New(scrub(strings.TrimSpace(strings.TrimPrefix(last, "OTHER "))))
 	}
-	return "", false, fmt.Errorf("the host's answer about the preserved workspace was not understood: %q", last)
+	return "", false, fmt.Errorf("the host's answer about the preserved workspace was not understood: %q", scrub(last))
 }
 
 // adoptWorkspace verifies the preserved workspace and returns the worktree to
@@ -160,11 +166,11 @@ func (w *sandboxWorkspace) adoptWorkspace(timeout time.Duration) (string, error)
 	if err != nil {
 		return "", fmt.Errorf("cannot confirm the preserved workspace at %s (the host could not be asked: %s): %w", a.SessionDir, strings.TrimSpace(string(out)), err)
 	}
-	// The verdict's OWN text is embedded in the refusals parseAdoptVerdict
-	// composes (RUNNING pid, OTHER detail, an ununderstood answer) — parse
-	// the scrubbed form so a host echo of an injected value cannot reach
-	// them (#8236).
-	wt, gone, err := parseAdoptVerdict(string(remoteenv.ScrubInjectedValues(out, w.spec.InjectedEnv)))
+	// The verdict text the refusals embed (RUNNING pid, OTHER detail, an
+	// ununderstood answer) is scrubbed inside parseAdoptVerdict; the PRESENT
+	// payload itself is protocol and must be parsed raw — an injected value
+	// in the reported path would otherwise corrupt adoptedWorktree (#8236).
+	wt, gone, err := parseAdoptVerdict(string(out), w.spec.InjectedEnv)
 	if gone {
 		return "", fmt.Errorf("%w: %s", ErrPreservedWorkspaceGone, a.SessionDir)
 	}

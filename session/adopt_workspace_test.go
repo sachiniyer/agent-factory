@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -176,13 +177,39 @@ func TestAdoptProofRefusesWhatItCannotProve(t *testing.T) {
 
 func TestParseAdoptVerdictNeverReadsGarbageAsGone(t *testing.T) {
 	for _, out := range []string{"", "\n", "Permission denied", "GONE-ish", "PRESENT", "PRESENT   ", "OTHER"} {
-		_, gone, err := parseAdoptVerdict(out)
+		_, gone, err := parseAdoptVerdict(out, nil)
 		assert.False(t, gone, "%q", out)
 		assert.Error(t, err, "%q", out)
 	}
-	_, gone, err := parseAdoptVerdict("motd noise\nGONE\n")
+	_, gone, err := parseAdoptVerdict("motd noise\nGONE\n", nil)
 	assert.True(t, gone)
 	assert.NoError(t, err)
+}
+
+// Codex on the #8236 scrub: an injected value inside the reported path is
+// protocol — scrubbing it would corrupt adoptedWorktree — while the verdict
+// text the refusals embed must still never carry the value.
+func TestParseAdoptVerdictParsesRawPathAndScrubsErrorText(t *testing.T) {
+	const planted = "alice-token-SECRET-4"
+	injected := []remoteenv.Var{{
+		Entry: remoteenv.Entry{Name: "USER", Source: remoteenv.SourceFile},
+		Value: planted,
+	}}
+
+	wt, gone, err := parseAdoptVerdict("PRESENT /home/"+planted+"/session/worktree", injected)
+	require.NoError(t, err)
+	assert.False(t, gone)
+	assert.Equal(t, "/home/"+planted+"/session/worktree", wt,
+		"the PRESENT path is protocol and reaches adoptedWorktree byte-exact")
+
+	_, _, err = parseAdoptVerdict("OTHER the worktree /home/"+planted+"/x is missing", injected)
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), planted)
+	assert.Contains(t, err.Error(), remoteenv.ScrubMarker)
+
+	_, _, err = parseAdoptVerdict("RUNNING pid-of-"+planted, injected)
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), planted)
 }
 
 func TestAgentServerCommandCarriesTheAdoptedWorktree(t *testing.T) {
@@ -723,8 +750,8 @@ func TestFailedAdoptionRemovesTheStagedEnvFile(t *testing.T) {
 
 	p := &sandboxProvisioner{
 		sessionDir: dir, sshCmd: "ssh recorded-host", tokenRef: "new-ref",
-		// This attempt staged the file — the flag writeRemoteEnv's success
-		// sets — so its teardown owns removing it.
+		// This attempt reached the env-file write — the flag armed ahead of
+		// the stream — so its teardown owns removing even a partial file.
 		remoteEnvStaged: true,
 		spec:            ProvisionSpec{Adopt: &AdoptSpec{SessionDir: dir, Branch: "b"}},
 		runCommandFn: func(d time.Duration, script string, stdin io.Reader, combined bool) ([]byte, error) {

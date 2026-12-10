@@ -195,11 +195,11 @@ type sandboxProvisioner struct {
 	// detached and running. reap() uses this to fail closed on an empty post-launch
 	// PID rather than `rm -rf`-ing the workspace of a possibly-running server.
 	launchAttempted bool
-	// remoteEnvStaged records that THIS provision wrote af-remote.env — the
-	// bound on abandonAdoption's removal: only an attempt that staged the
-	// file removes it, so a refused-early or replayed abandon never issues
-	// the remote rm at all (a slow transport would otherwise pay its step
-	// timeout per caller).
+	// remoteEnvStaged records that THIS provision attempted the af-remote.env
+	// write — armed before the stream begins so a disconnect leaving a partial
+	// file is covered — and bounds abandonAdoption's removal: an attempt that
+	// never reached the write issues no remote rm (a slow transport would
+	// otherwise pay its step timeout per caller).
 	remoteEnvStaged bool
 
 	// The reattach half of the runtime identity (#5571 W1.1), recorded at
@@ -436,11 +436,13 @@ func (p *sandboxProvisioner) provision() (ProvisionResult, error) {
 		return ProvisionResult{}, p.sandboxWriteErr(err)
 	}
 	// #8236: the operator's env file, before the launch that sources it —
-	// same stdin/umask-077 channel as the callback env above.
+	// same stdin/umask-077 channel as the callback env above. Arm the
+	// abandon-path cleanup BEFORE the write begins: a disconnect mid-write
+	// can leave a partial file the unarmed guard would preserve.
+	p.remoteEnvStaged = len(w.spec.InjectedEnv) > 0
 	if err := w.writeRemoteEnv(sshShortStepTimeout); err != nil {
 		return ProvisionResult{}, p.sandboxWriteErr(err)
 	}
-	p.remoteEnvStaged = len(w.spec.InjectedEnv) > 0
 	// W7.3: the session-scoped account, before the agent-server can launch the
 	// agent. Refuses (sending nothing) when the target is not a listed host.
 	if err := w.syncAccountIn(sshProvisionStepTimeout); err != nil {
