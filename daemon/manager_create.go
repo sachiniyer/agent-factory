@@ -96,6 +96,11 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 	// which is exact for an explicit-title create (its committed title is
 	// the request's or the create refuses) and right under title_base too,
 	// where a same-named parent is the session the suffix steps around.
+	//
+	// The repo lookup is itself an unlocked span the project-delete fence
+	// must cover, so the transition counter is sampled before it and carried
+	// into the reservation (Codex review on #8253).
+	deleteSeq := m.projectDeleteSeqNow()
 	newID := session.NewInstanceID()
 	if req.RepoPath == "" {
 		return session.InstanceData{}, fmt.Errorf("repo path is required")
@@ -110,7 +115,7 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 	}
 
 	reservationBoundaryDelegated = true
-	repo, title, release, renamedArchived, err := m.reserveCreateForSession(req)
+	repo, title, release, renamedArchived, err := m.reserveCreateForSessionSampled(req, deleteSeq)
 	if err != nil {
 		return session.InstanceData{}, err
 	}
@@ -558,7 +563,7 @@ func (m *Manager) admitTaskRunFast(repoID, taskID string, limit int) error {
 // Production never reassigns it.
 var repoFromPathForCreate = config.RepoFromPath
 
-func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, holdWorktreeAdmission bool) (_ *config.RepoContext, _ string, _ func(), _ *session.InstanceData, retErr error) {
+func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, holdWorktreeAdmission bool, preSampledDeleteSeq uint64) (_ *config.RepoContext, _ string, _ func(), _ *session.InstanceData, retErr error) {
 	reservationCommitted := false
 	defer func() {
 		if !reservationCommitted {
@@ -582,7 +587,16 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 	// below returns. That is why the counter is global and only the STAMP is per
 	// repo — the sample needs no identity, while the later comparison still has
 	// one, so another project's delete never refuses this create.
-	deleteSeq := m.projectDeleteSeqNow()
+	//
+	// A caller that already ran repo-keyed work ahead of this function — the
+	// create-tree dispatch resolution resolves the same repo for its own
+	// refusals — passes the sample it took before THAT lookup instead
+	// (reserveCreateForSessionSampled); the fence window has to cover every
+	// unlocked span, not only this function's.
+	deleteSeq := preSampledDeleteSeq
+	if deleteSeq == reserveUnsampledDeleteSeq {
+		deleteSeq = m.projectDeleteSeqNow()
+	}
 
 	repo, err := repoFromPathForCreate(req.RepoPath)
 	if err != nil {
