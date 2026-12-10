@@ -888,8 +888,8 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 	// worktree moved to the global archive dir at archive time, so there is
 	// nothing to re-spawn or reconnect. Skipping Start leaves started=false and
 	// no tmux binding, which is exactly what makes the status poll (skips
-	// !Started), the Lost-restore loop (gates on ==Lost), and EnsureRootAgents
-	// pass it by — the session sits quiescent until an explicit RestoreArchived.
+	// !Started) and the Lost-restore loop (gates on ==Lost) pass it by — the
+	// session sits quiescent until an explicit RestoreArchived.
 	// This is also #970-consistent: a load must never itself un-archive a
 	// session (no worktree move, no spawn) as a side effect. gitWorktree is
 	// already bound above to the persisted (archived) path so restore knows

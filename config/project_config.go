@@ -681,9 +681,6 @@ func ResolveRegisteredProjectRepoID(parent context.Context, project Project) (st
 // still agree. Keeping the identity root with the ID matters for bare
 // repositories addressed through linked worktrees.
 func ResolveRegisteredProjectRepo(parent context.Context, project Project) (*RepoContext, bool) {
-	if registeredProjectProofRaceHookForTest != nil {
-		registeredProjectProofRaceHookForTest()
-	}
 	ctx, cancel := context.WithTimeout(parent, registeredProjectProbeTimeout)
 	defer cancel()
 	root := project.Root
@@ -805,22 +802,7 @@ func ResolveProjectSelector(selector string) (Project, error) {
 		binding.root, selector)
 }
 
-// registeredProjectProofRaceHookForTest, when non-nil, runs at the top of
-// ResolveRegisteredProjectRepoID. Its callers resolve the same path a moment
-// earlier, and the window between those two probes is where the same MARKED
-// checkout can come to resolve under a different identity — its common
-// directory moved (#3530 review id 3919604357). Nothing else can hold that
-// window open.
-var registeredProjectProofRaceHookForTest func()
-
 // workspaceGitEntryHookForTest delays the parked .git stat inside
 // observeWorkspaceGitEntry, standing in for a workspace on an unresponsive
 // filesystem — the shape no local path can reproduce.
 var workspaceGitEntryHookForTest func()
-
-// SetRegisteredProjectProofRaceHookForTest installs hook for the duration of a
-// test in another package, and clears it afterwards.
-func SetRegisteredProjectProofRaceHookForTest(t interface{ Cleanup(func()) }, hook func()) {
-	registeredProjectProofRaceHookForTest = hook
-	t.Cleanup(func() { registeredProjectProofRaceHookForTest = nil })
-}

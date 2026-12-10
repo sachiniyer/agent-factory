@@ -60,7 +60,11 @@ written and reports the removal alongside the moves. The same removal runs
 across every reachable personal per-project config — a [root_agent] table
 there is stripped too, and a personal file left holding nothing else is
 deleted (its backup kept beside it), since the personal loader's own rule is
-that an emptied file does not stay behind.
+that an emptied file does not stay behind. A personal file that is a symlink
+is never followed for deletion: the link itself is removed and the file it
+pointed at is left byte-identical — af stops reading it, so any keys it still
+holds are inert — with the backup kept beside the link inside the project
+registry.
 
 One thing it will not do:
 
@@ -113,7 +117,12 @@ func writePersonalMigrationReport(w io.Writer, results []config.PersonalConfigMi
 			fmt.Fprintf(w, "\n%s — could not migrate (its warning stays; repair the cause and run it again): %s\n", prettyPath(pm.Result.Path), pm.Err)
 		case pm.Result.DeletedFile:
 			changed++
-			fmt.Fprintf(w, "\n%s — held only removed keys; deleted · backup %s\n", prettyPath(pm.Result.Path), prettyPath(pm.Result.Backup))
+			if pm.Result.RemovedLinkTarget != "" {
+				fmt.Fprintf(w, "\n%s — held only removed keys; removed the link · %s was left untouched · backup %s\n",
+					prettyPath(pm.Result.Path), prettyPath(pm.Result.RemovedLinkTarget), prettyPath(pm.Result.Backup))
+			} else {
+				fmt.Fprintf(w, "\n%s — held only removed keys; deleted · backup %s\n", prettyPath(pm.Result.Path), prettyPath(pm.Result.Backup))
+			}
 		case pm.Result.Changed():
 			changed++
 			fmt.Fprintf(w, "\n%s — migrated %s", prettyPath(pm.Result.Path), pluralKeys(len(pm.Result.Migrated)))

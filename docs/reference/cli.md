@@ -973,7 +973,11 @@ written and reports the removal alongside the moves. The same removal runs
 across every reachable personal per-project config — a [root_agent] table
 there is stripped too, and a personal file left holding nothing else is
 deleted (its backup kept beside it), since the personal loader's own rule is
-that an emptied file does not stay behind.
+that an emptied file does not stay behind. A personal file that is a symlink
+is never followed for deletion: the link itself is removed and the file it
+pointed at is left byte-identical — af stops reading it, so any keys it still
+holds are inert — with the backup kept beside the link inside the project
+registry.
 
 One thing it will not do:
 

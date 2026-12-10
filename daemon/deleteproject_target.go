@@ -274,8 +274,7 @@ func claimantForRecord(p config.Project) string {
 // It is a method because re-attribution aliasing (#3299) has to be resolved
 // with those probes rather than after them: the alias decides WHICH identity
 // the delete targets, and the occupant check that guards it is itself a Git
-// probe. m.rootAgentLayers is an atomic pointer, so reading the snapshot here
-// takes no lock and keeps #3361's pre-lock boundary intact.
+// probe.
 func (m *Manager) resolveDeleteProjectTarget(req DeleteProjectRequest) (deleteProjectTarget, error) {
 	repoID := strings.TrimSpace(req.RepoID)
 	repoPath := strings.TrimSpace(req.RepoPath)

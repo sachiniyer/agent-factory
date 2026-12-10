@@ -2,6 +2,9 @@ package config
 
 import (
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -232,21 +235,74 @@ func removedRootAgentKey(key string) bool {
 
 // warnRemovedRootAgent fires the once-per-source upgrade warning when a decoded
 // global config still declares either root-agent key, in any spelling the
-// source shape records. A [root_agent] table counts on presence alone — the
-// file asked for the feature even with defaults — while [root_agents] needs a
-// real entry, matching how the legacy feature defined "configured".
+// source shape records.
 func warnRemovedRootAgent(shape map[string]any, source string) {
-	present := false
+	if shapeHoldsRemovedRootAgent(shape) {
+		warnRemovedRootAgentAt(source)
+	}
+}
+
+// shapeHoldsRemovedRootAgent reports whether a decoded source shape still
+// declares a removed root-agent key. A [root_agent] table counts on presence
+// alone — the file asked for the feature even with defaults — while
+// [root_agents] needs a real entry, matching how the legacy feature defined
+// "configured".
+func shapeHoldsRemovedRootAgent(shape map[string]any) bool {
 	if table, ok := shape["root_agent"].(map[string]any); ok && table != nil {
-		present = true
+		return true
 	}
 	if entries, ok := shape[LegacyRootAgentsKey].(map[string]any); ok && len(entries) > 0 {
-		present = true
+		return true
 	}
-	if !present {
-		return
+	return false
+}
+
+// RemovedRootAgentKeyFiles lists every config file on this machine that still
+// holds a removed root-agent key — the global config.toml and config.json, and
+// each reachable personal project config. The keys are inert: the loader
+// ignores them and warns once into the agent-factory log, so a user who never
+// edits config never learns af config migrate exists. af doctor and
+// af config validate call this to name the files and the remedy where someone
+// actually looks. A file that cannot be read or parsed is skipped — the
+// loader's own diagnostics own that failure, and a guess here would name a
+// file that may not hold the keys at all.
+func RemovedRootAgentKeyFiles() ([]string, error) {
+	var files []string
+	if dir, err := GetConfigDir(); err == nil {
+		files = appendRemovedRootAgentKeyFile(files, filepath.Join(dir, TomlConfigFileName), FormatTOML)
+		files = appendRemovedRootAgentKeyFile(files, filepath.Join(dir, ConfigFileName), FormatJSON)
 	}
-	warnRemovedRootAgentAt(source)
+	registryDir, err := ProjectRegistryDir()
+	if err != nil {
+		return files, fmt.Errorf("could not sweep the project registry for stale root-agent keys: %w", err)
+	}
+	entries, err := os.ReadDir(registryDir)
+	switch {
+	case err == nil:
+	case errors.Is(err, os.ErrNotExist):
+		return files, nil
+	default:
+		return files, fmt.Errorf("could not sweep the project registry for stale root-agent keys: %w", err)
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		files = appendRemovedRootAgentKeyFile(files, filepath.Join(registryDir, entry.Name(), TomlConfigFileName), FormatTOML)
+	}
+	return files, nil
+}
+
+func appendRemovedRootAgentKeyFile(files []string, path string, format ConfigFormat) []string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return files
+	}
+	metadata, err := metadataForSource(data, path, format)
+	if err != nil || !shapeHoldsRemovedRootAgent(metadata.shape) {
+		return files
+	}
+	return append(files, path)
 }
 
 // warnRemovedRootAgentValue is warnRemovedRootAgent for the personal project

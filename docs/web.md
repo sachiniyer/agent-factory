@@ -222,9 +222,6 @@ confirmation:
 - **Delete session** permanently tears down the session and removes its record. It removes
   Agent Factory-managed worktrees and deletes only branches created by Agent
   Factory. In-place or external worktrees and pre-existing branches are preserved.
-  The daemon-managed root is the exception: deleting it interrupts scheduled and
-  watch-task delivery while it is being restored; other scheduled and watch
-  tasks keep running.
 
 Pending creation rows have no destructive actions. An action belongs to the row
 whose button you clicked, even when a different session is selected.

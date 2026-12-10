@@ -371,6 +371,173 @@ func TestBuildProjectListRevalidatesPresentReplacementCheckout(t *testing.T) {
 		"an expired registry resolution must not lend the bare identity to a replacement checkout")
 }
 
+// TestBuildProjectListRecordsAnUnansweredProbeOutcome pins one ledger class
+// (#8247 review): a probe that spends its whole budget without answering is
+// recorded as unanswered, and the picker's rebind affordances read that class
+// rather than collapsing it into "nothing is there".
+//
+// The probed path is a registry record's root — the same source
+// buildProjectListFromView hands resolveProjectPaths for every registered
+// project — so the class is pinned on the fixture the poll actually carries.
+func TestBuildProjectListRecordsAnUnansweredProbeOutcome(t *testing.T) {
+	h := newTestHome(t)
+	h.repoRoot = ""
+	h.repoID = ""
+
+	registeredRoot := initTestGitRepo(t)
+	project, err := config.RegisterProject(registeredRoot)
+	require.NoError(t, err)
+
+	// The path still holds a live workspace, and every probe for it stalls
+	// past the budget — indistinguishable from absence by resolvedAt alone.
+	// The stand-in sleeps for an order of magnitude longer than the budget, so
+	// the outcome is deterministic in the right direction: a probe that never
+	// reached git is unanswered too, which is the same verdict this asserts.
+	realGit, err := exec.LookPath("git")
+	require.NoError(t, err)
+	binDir := t.TempDir()
+	wrapper := filepath.Join(binDir, "git")
+	require.NoError(t, os.WriteFile(wrapper, []byte("#!/bin/sh\ncase \" $* \" in\n  *\"$AF_STALLED_PROJECT\"*) /bin/sleep 2; exit 1 ;;\nesac\nexec \"$AF_REAL_GIT\" \"$@\"\n"), 0o755))
+	t.Setenv("AF_STALLED_PROJECT", project.Root)
+	t.Setenv("AF_REAL_GIT", realGit)
+	t.Setenv("PATH", binDir)
+
+	projects, degraded, budgets := h.buildProjectListFromCounted(nil)
+	require.False(t, degraded)
+	require.Equal(t, probeOutcomeUnanswered, probeOutcomeFor(t, budgets, project.Root),
+		"the stalled stand-in must leave the probe unanswered")
+	found := false
+	for _, p := range projects {
+		if p.RepoID == project.RepoID {
+			found = true
+		}
+	}
+	assert.True(t, found,
+		"an unanswered probe is not evidence that the path is gone, so the record keeps "+
+			"its own row under the identity it recorded: got %+v", projects)
+}
+
+// TestBuildProjectListRecordsAnOperationalProbeFailure pins the second ledger
+// class: git ran, completed, and exited without a verdict — dubious ownership,
+// an unreadable .git — which is not an answer about the path being free.
+//
+// The probe has to REACH git for the class to exist at all: a probe cancelled
+// by its own budget leaves exactly the fallback an operational failure leaves,
+// so asserting only the fallback makes this a duplicate of the unanswered test
+// whenever the runner is slow enough (#3765). The ledger's outcome is what
+// separates them, so an unanswered probe is a poll that did not exercise the
+// case — retried, not failed. Nothing caches a failed probe, so polling again
+// is a fresh attempt at the same question rather than a reread of a settled one.
+func TestBuildProjectListRecordsAnOperationalProbeFailure(t *testing.T) {
+	h := newTestHome(t)
+	h.repoRoot = ""
+	h.repoID = ""
+
+	registeredRoot := initTestGitRepo(t)
+	project, err := config.RegisterProject(registeredRoot)
+	require.NoError(t, err)
+
+	// git COMPLETES, with an operational failure rather than a verdict about
+	// the path: exit 128 and a message that is not the not-a-repository one.
+	realGit, err := exec.LookPath("git")
+	require.NoError(t, err)
+	binDir := t.TempDir()
+	wrapper := filepath.Join(binDir, "git")
+	require.NoError(t, os.WriteFile(wrapper, []byte("#!/bin/sh\ncase \" $* \" in\n  *\"$AF_BROKEN_PROJECT\"*) echo \"fatal: detected dubious ownership in repository\" >&2; exit 128 ;;\nesac\nexec \"$AF_REAL_GIT\" \"$@\"\n"), 0o755))
+	t.Setenv("AF_BROKEN_PROJECT", project.Root)
+	t.Setenv("AF_REAL_GIT", realGit)
+	t.Setenv("PATH", binDir)
+
+	var projects []overlay.Project
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		var degraded bool
+		var budgets []projectPathProbeBudget
+		projects, degraded, budgets = h.buildProjectListFromCounted(nil)
+		require.False(t, degraded)
+		outcome := probeOutcomeFor(t, budgets, project.Root)
+		if outcome == probeOutcomeUnanswered {
+			require.True(t, time.Now().Before(deadline),
+				"git never ran inside the %s budget, so the operational failure this test is about was never produced",
+				projectPathScanTimeout)
+			time.Sleep(20 * time.Millisecond)
+			continue
+		}
+		require.Equal(t, probeOutcomeFailed, outcome,
+			"the stand-in must COMPLETE with an operational failure — the state this test "+
+				"distinguishes from the cancelled probe next door")
+		break
+	}
+
+	found := false
+	for _, p := range projects {
+		if p.RepoID == project.RepoID {
+			found = true
+		}
+	}
+	assert.True(t, found,
+		"an operational git failure is not a verdict that the path is free, so the record "+
+			"keeps its own row under the identity it recorded: got %+v", projects)
+}
+
+// TestBuildProjectListRecordsANotARepositoryAnswer pins the determinately-free
+// ledger class: git ran, completed, and ANSWERED that the path is outside any
+// repository.
+//
+// It is deliberately not the same fact as the resolution's answeredNotARepo,
+// which a provably absent directory satisfies through fsprobe.Stat with git
+// having said nothing at all. That one is a verdict about the PATH; this is a
+// fact about the PROBE, and the seam exists to keep them apart — so the
+// git-answered half needs an assertion of its own rather than borrowing the
+// path verdict's.
+func TestBuildProjectListRecordsANotARepositoryAnswer(t *testing.T) {
+	h := newTestHome(t)
+	h.repoRoot = ""
+	h.repoID = ""
+
+	registeredRoot := initTestGitRepo(t)
+	project, err := config.RegisterProject(registeredRoot)
+	require.NoError(t, err)
+
+	// Take the repository away while its directory stays: git then ANSWERS
+	// that the recorded root is outside any repository. The fixture is the
+	// whole difficulty, so it is ASSERTED rather than assumed —
+	// config.gitMetadataMayExist walks every ancestor for a .git before git's
+	// diagnostic is read as a verdict, so a temp dir that happens to sit inside
+	// a checkout resolves to that enclosing repository and the probe comes
+	// back resolved — an outcome no retry below could ever turn into the one
+	// under test.
+	require.NoError(t, os.RemoveAll(filepath.Join(project.Root, ".git")))
+	_, err = config.RepoFromPath(project.Root)
+	require.ErrorIs(t, err, config.ErrNotGitRepository,
+		"fixture must be a path git ANSWERS is outside any repository, and %s is not: "+
+			"an ancestor holds .git, or GIT_DIR is set", project.Root)
+
+	// Retry-shaped for the same reason the operational-failure test is: git has
+	// to run AND answer inside the path's own budget for the verdict to exist,
+	// and a probe cancelled before that comes back unanswered. An unanswered
+	// probe is a poll that did not exercise the case, not a failure of it.
+	// Nothing caches an answered negative (resolveProjectPaths keeps it out of
+	// projectPathResolutions on purpose), so each poll genuinely re-probes.
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		_, degraded, budgets := h.buildProjectListFromCounted(nil)
+		require.False(t, degraded)
+		outcome := probeOutcomeFor(t, budgets, project.Root)
+		if outcome == probeOutcomeUnanswered {
+			require.True(t, time.Now().Before(deadline),
+				"git never answered inside the %s budget, so the not-a-repository verdict "+
+					"this test is about was never produced", projectPathScanTimeout)
+			time.Sleep(20 * time.Millisecond)
+			continue
+		}
+		require.Equal(t, probeOutcomeNotARepository, outcome,
+			"git answered that %s is outside any repository, so the probe must be recorded "+
+				"as that ANSWER rather than as an operational failure: got %s", project.Root, outcome)
+		break
+	}
+}
+
 // liveWorkspaceUnresolved names the one poll outcome the two-poll registry
 // tests above cannot read their assertion through, and it is about the RUNNER
 // rather than the registry: a poll holds an identity for the live workspace

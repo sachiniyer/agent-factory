@@ -506,7 +506,6 @@ work. The vocabulary is closed:
 | `process-exited` | The agent process is gone — the row's liveness is Lost or Dead. |
 | `restore-gave-up` | The process is gone and automatic Lost-session recovery has stopped — it exhausted its failed-attempt budget, it confirmed enough restore-and-die cycles to conclude the agent cannot stay up, or a requested archive left the row fenced because the user asked for the session to stop. See `lost_restore_failure` below for the verdicts. |
 | `restore-waiting-on-environment` | The process is gone and automatic Lost-session recovery is parked on an environmental failure — a condition outside the session itself, such as a full disk, not a session defect — and retries on a capped backoff without spending the structural attempt budget. See `lost_restore_wait` below. |
-| `recreate-pending` | A recognized recreate notice is waiting, unacknowledged, on the root session. |
 | `prompt-not-delivered` | The last prompt send observed that the prompt did not arrive. |
 | `delivery-unconfirmed` | The last send ended `sent-unverified` or `could-not-confirm` (uncertainty, not failure — see `SendPrompt` above), and no pane change has been observed since. |
 | `no-pane-change-since-delivery` | The last prompt was delivered, and the pane has not changed since. |

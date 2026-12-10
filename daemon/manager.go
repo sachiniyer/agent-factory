@@ -364,7 +364,7 @@ type Manager struct {
 	// ordinary kill/archive operations already in progress.
 	restoresInFlight map[string]struct{}
 	// lostRestoreStates tracks per-session retry state for the Lost-session
-	// restore loop (#1108 PR 2) — the general sibling of rootEnsureStates. Keyed
+	// restore loop (#1108 PR 2). Keyed
 	// by stableSessionKey (the stable instance ID), NOT by daemon instance key:
 	// an episode describes one runtime's failures, so a later session that merely
 	// reuses the title must not inherit them (#2868).

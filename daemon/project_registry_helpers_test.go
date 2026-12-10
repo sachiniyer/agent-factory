@@ -3,12 +3,10 @@ package daemon
 import (
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
 
 	"github.com/sachiniyer/agent-factory/config"
-	"github.com/sachiniyer/agent-factory/internal/testguard"
 )
 
 func registerTestProject(t *testing.T, repoPath string) config.Project {
@@ -69,57 +67,10 @@ func rewriteProjectRecord(t *testing.T, projectID string, mutate func(record map
 	}
 }
 
-func setRecordedRepoID(t *testing.T, projectID, repoID string) {
-	t.Helper()
-	rewriteProjectRecord(t, projectID, func(record map[string]any) {
-		record["repo_id"] = repoID
-	})
-}
-
 func clearRecordedRepoID(t *testing.T, projectID string) {
 	t.Helper()
 	rewriteProjectRecord(t, projectID, func(record map[string]any) {
 		delete(record, "repo_id")
 		record["schema_version"] = 1
 	})
-}
-
-// rewriteRecordRootForDeferral hand-edits a registered project's record to
-// point at a root that is not the repository's identity root. The public API
-// deliberately never writes one for a non-bare repo, so this is the only way to
-// build the deferred shape.
-func rewriteRecordRootForDeferral(t *testing.T, projectID, newRoot string) {
-	t.Helper()
-	rewriteProjectRecord(t, projectID, func(record map[string]any) {
-		record["root"] = newRoot
-		record["checkout_root"] = newRoot
-	})
-}
-
-// worktreeRecordedProject registers a repo whose main worktree is recorded as
-// the project's root while its identity root is the (shared) git dir — the
-// linked-worktree shape the deferred-identity paths reason about.
-func worktreeRecordedProject(t *testing.T) (worktree string, project config.Project, realID string) {
-	t.Helper()
-	parent := testguard.CanonicalTempDir(t)
-	repoPath := filepath.Join(parent, "repo")
-	if err := exec.Command("git", "init", repoPath).Run(); err != nil {
-		t.Fatalf("git init: %v", err)
-	}
-	for _, args := range [][]string{
-		{"-C", repoPath, "config", "user.email", "t@t"},
-		{"-C", repoPath, "config", "user.name", "t"},
-		{"-C", repoPath, "commit", "--allow-empty", "-m", "init"},
-	} {
-		if err := exec.Command("git", args...).Run(); err != nil {
-			t.Fatalf("git %v: %v", args, err)
-		}
-	}
-	worktree = filepath.Join(parent, "wt")
-	if err := exec.Command("git", "-C", repoPath, "worktree", "add", worktree).Run(); err != nil {
-		t.Fatalf("git worktree add: %v", err)
-	}
-	project = registerTestProject(t, repoPath)
-	rewriteRecordRootForDeferral(t, project.ID, worktree)
-	return worktree, project, repoID(t, worktree)
 }

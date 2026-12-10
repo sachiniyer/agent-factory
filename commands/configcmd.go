@@ -343,6 +343,11 @@ func printListenerAddr(cmd *cobra.Command, addr string) {
 type configValidateResult struct {
 	OK   bool   `json:"ok"`
 	Path string `json:"path"`
+	// RemovedRootAgentKeyFiles names every config file on the machine that
+	// still holds removed root-agent keys (#8247). The keys are inert, but the
+	// only other notice is a log line — validate is where a user checking a
+	// hand-edit looks.
+	RemovedRootAgentKeyFiles []string `json:"removed_root_agent_key_files,omitempty"`
 }
 
 var configValidateCmd = &cobra.Command{
@@ -381,22 +386,28 @@ host to check that host.`,
 		if err != nil {
 			return jsonWrapError(cmd, configJSONFlag, err)
 		}
+		// Best-effort: files still holding removed root-agent keys get a named
+		// notice so the warning is not confined to a log line (#8247). A sweep
+		// failure must not fail the verdict validate was asked for.
+		removedKeyFiles, _ := config.RemovedRootAgentKeyFiles()
 		if configJSONFlag {
 			return apiproto.WriteEnvelope(cmd.OutOrStdout(),
 				apiproto.Success(configValidateResult{
-					OK:   true,
-					Path: loaded.Path,
+					OK:                       true,
+					Path:                     loaded.Path,
+					RemovedRootAgentKeyFiles: removedKeyFiles,
 				}))
 		}
 		if loaded.EmptyStub {
 			fmt.Fprintf(cmd.OutOrStdout(), "config OK: %s is an empty stub — af runs on built-in defaults and leaves it untouched; write your settings or delete it to regenerate\n", prettyPath(loaded.Path))
-			return nil
-		}
-		if loaded.Missing {
+		} else if loaded.Missing {
 			fmt.Fprintln(cmd.OutOrStdout(), "config OK: no config file yet — af will write defaults on first start")
-			return nil
+		} else {
+			fmt.Fprintf(cmd.OutOrStdout(), "config OK: %s loads\n", prettyPath(loaded.Path))
 		}
-		fmt.Fprintf(cmd.OutOrStdout(), "config OK: %s loads\n", prettyPath(loaded.Path))
+		for _, path := range removedKeyFiles {
+			fmt.Fprintf(cmd.OutOrStdout(), "note: %s still holds removed root-agent keys (ignored on load) — run \"af config migrate\" to strip them\n", prettyPath(path))
+		}
 		return nil
 	},
 }

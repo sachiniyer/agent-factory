@@ -76,16 +76,15 @@ func TestMigrateProjectPersonalConfigsDeletesAnEmptiedFile(t *testing.T) {
 	assert.Contains(t, readFile(t, res.Result.Backup), "root_agent")
 }
 
-// TestMigrateProjectPersonalConfigsSymlinkedTargetDelete pins the symlink
-// policy for an emptied personal file (#8247): the link is followed and the
-// RESOLVED file is unlinked through the pinned directory — never a basename
-// re-derived inside it. A config.toml linked to dotfiles/profile.toml deletes
-// profile.toml, and the real config.toml sitting beside it — the file a
-// by-name derivation would hit — is byte-for-byte untouched. The link is left
-// dangling: the loader reads ENOENT as "no personal config", which is what
-// ends the warning, and `af config set --project` recreates the target if the
-// user wants the arrangement back.
-func TestMigrateProjectPersonalConfigsSymlinkedTargetDelete(t *testing.T) {
+// TestMigrateProjectPersonalConfigsSymlinkedLinkOnlyRemoval pins the symlink
+// policy for an emptied personal file (#8247): migrate deletes or empties
+// nothing outside <AF home>/projects/<id>/, so the removal unlinks the
+// config.toml PATH itself — the same os.Remove `af config unset --project`
+// performs on an emptied file. A config.toml linked to dotfiles/profile.toml
+// loses only the link; profile.toml keeps every byte, the stale [root_agent]
+// included — af no longer reads it — and the real config.toml sitting beside
+// it is untouched too. The backup lands beside the link, inside the registry.
+func TestMigrateProjectPersonalConfigsSymlinkedLinkOnlyRemoval(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("AGENT_FACTORY_HOME", home)
 	t.Setenv("SHELL", "/bin/sh")
@@ -93,8 +92,8 @@ func TestMigrateProjectPersonalConfigsSymlinkedTargetDelete(t *testing.T) {
 	dotfiles := filepath.Join(home, "dotfiles")
 	require.NoError(t, os.MkdirAll(dotfiles, 0o755))
 	target := filepath.Join(dotfiles, "profile.toml")
-	require.NoError(t, os.WriteFile(target, []byte("# the dotfiles copy\n[root_agent]\nenabled = true\n"), 0o644))
-	// The lookalike a basename-derived delete would hit instead.
+	targetBody := "# the dotfiles copy\n[root_agent]\nenabled = true\n"
+	require.NoError(t, os.WriteFile(target, []byte(targetBody), 0o644))
 	sibling := filepath.Join(dotfiles, TomlConfigFileName)
 	siblingBody := "[other]\nx = 1\n"
 	require.NoError(t, os.WriteFile(sibling, []byte(siblingBody), 0o644))
@@ -112,22 +111,32 @@ func TestMigrateProjectPersonalConfigsSymlinkedTargetDelete(t *testing.T) {
 	require.Empty(t, res.Err)
 	assert.True(t, res.Result.DeletedFile)
 	assert.Equal(t, link, res.Result.Path)
+	// The result names the untouched target so the report can say so —
+	// resolved on both sides, because a TempDir path may spell differently
+	// than the lock's resolved one (/var vs /private/var on darwin).
+	wantTarget, err := filepath.EvalSymlinks(target)
+	require.NoError(t, err)
+	gotTarget, err := filepath.EvalSymlinks(res.Result.RemovedLinkTarget)
+	require.NoError(t, err)
+	assert.Equal(t, wantTarget, gotTarget)
 
-	// The sibling a basename-derived delete would have hit is untouched.
+	// Nothing outside the project registry changed: the target AND the
+	// lookalike beside it are byte-identical.
+	assert.Equal(t, targetBody, readFile(t, target))
 	assert.Equal(t, siblingBody, readFile(t, sibling))
-	// The file that held [root_agent] is the resolved target — it is gone,
-	// and its bytes are preserved by the backup written beside it.
-	_, statErr := os.Stat(target)
-	assert.True(t, os.IsNotExist(statErr), "the emptied resolved target should be deleted")
-	assert.Equal(t, filepath.Dir(target), filepath.Dir(res.Result.Backup))
+	// Only the link went — and the personal layer with it. The backup stays
+	// inside the registry too, holding the pre-migration bytes.
+	_, statErr := os.Lstat(link)
+	assert.True(t, os.IsNotExist(statErr), "the config.toml link should be removed")
+	wantDir, err := filepath.EvalSymlinks(dir)
+	require.NoError(t, err)
+	gotDir, err := filepath.EvalSymlinks(filepath.Dir(res.Result.Backup))
+	require.NoError(t, err)
+	assert.Equal(t, wantDir, gotDir)
 	assert.Contains(t, readFile(t, res.Result.Backup), "root_agent")
-	// The dangling link is load-clean: ENOENT reads as no personal config.
-	if _, lerr := os.Lstat(link); lerr != nil {
-		t.Fatalf("the config.toml link should remain in place, dangling: %v", lerr)
-	}
 	cfg, lerr := LoadProjectConfig(projectID)
 	require.NoError(t, lerr)
-	assert.Nil(t, cfg, "a dangling personal config.toml must read as an absent layer")
+	assert.Nil(t, cfg, "a removed personal config.toml must read as an absent layer")
 }
 
 // TestMigrateProjectPersonalConfigsValidatesWithPersonalSemantics pins the
