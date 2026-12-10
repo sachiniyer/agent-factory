@@ -415,10 +415,14 @@ func setupGitRepo(t *testing.T) string {
 }
 
 func (h *harness) createSession(name string) instanceData {
-	out := h.run("sessions", "--repo", h.repo, "create", "--name", name, "--program", tmux.ProgramClaude)
+	return h.createSessionWithProgram(name, tmux.ProgramClaude)
+}
+
+func (h *harness) createSessionWithProgram(name, program string) instanceData {
+	out := h.run("sessions", "--repo", h.repo, "create", "--name", name, "--program", program)
 	var data instanceData
 	if err := json.Unmarshal([]byte(out), &data); err != nil {
-		h.t.Fatalf("parse create response: %v\n%s", err, out)
+		h.t.Fatalf("parse create response: %+v\n%s", err, out)
 	}
 	return data
 }

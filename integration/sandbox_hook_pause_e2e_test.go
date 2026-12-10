@@ -1,6 +1,7 @@
 package integration_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,8 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/testguard"
 	"github.com/sachiniyer/agent-factory/session"
+	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
 // TestSandboxHookPauseE2E is the W11 (sandbox parity #5571) proof that a
@@ -32,6 +35,13 @@ import (
 // at 100ms ticks, and answers `af sessions` CLI calls against the same
 // instanceData rows the surfaces project. pause_after is a short "10s" window
 // so the whole test fits the suite's budget.
+//
+// The pausing session runs as AIDER via a program_overrides entry pointing at
+// a fake `aider` binary — a recognised built-in with a provable awaiting-input
+// frame (a bare "> " tail), which is the positive evidence the evaluator's
+// no-matcher leg requires. A second session runs the shared claude→fake-agent
+// override, which resolves to no known agent: the test asserts it is never
+// auto-paused, pinning "no provable idle frame ⇒ conservative-off".
 //
 // CI only — runs in the Sandbox end-to-end workflow; the container image
 // carries curl and /proc (linux), which the resume contract and the STOP
@@ -63,19 +73,55 @@ func TestSandboxHookPauseE2E(t *testing.T) {
 		fmt.Sprintf(`{"backend":"hook","remote_hooks":{"launch_cmd":%q,"delete_cmd":%q,"pause_cmd":%q,"resume_cmd":%q,"pause_after":"10s"}}`,
 			launch, del, pause, resume), 0644)
 
+	// The pausing session runs as AIDER — a real built-in program with a
+	// provable awaiting-input frame, not a test-only evaluator bypass. The
+	// override's resolved command is what runtimeProgram records and
+	// DetectAgentFromCommand reads, so the fake's basename must be the agent
+	// name; the pane it paints is aider's real idle shape — the version banner
+	// plus a bare "> " input line at the tail, which is exactly the positive
+	// evidence task.AwaitingInputContent requires of a matcherless agent.
+	aiderFake := filepath.Join(h.home, "fakebin", "aider")
+	writeFile(t, aiderFake, "#!/bin/sh\nprintf 'Aider v0.0.0\\n> '\nexec cat\n", 0755)
+	cfgRaw, err := os.ReadFile(filepath.Join(h.home, config.ConfigFileName))
+	if err != nil {
+		t.Fatalf("read harness config: %v", err)
+	}
+	var cfg config.Config
+	if err := json.Unmarshal(cfgRaw, &cfg); err != nil {
+		t.Fatalf("parse harness config: %v", err)
+	}
+	cfg.ProgramOverrides[tmux.ProgramAider] = aiderFake
+	cfgOut, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	writeFile(t, filepath.Join(h.home, config.ConfigFileName), string(cfgOut), 0644)
+
 	h.startDaemon()
 
-	created := h.createSession("pauseme")
+	created := h.createSessionWithProgram("pauseme", tmux.ProgramAider)
 	title, slug := created.Title, session.Slugify(created.Title)
 	if title == "" || !mockHookServerAlive(state, slug) {
 		t.Fatalf("hook session did not provision an agent-server: %+v", created)
 	}
 	t.Logf("STEP 1: hook session %q up — launch_cmd provisioned an af agent-server", title)
 
+	// The contrast case: a session whose program resolves to no known agent
+	// (claude → fake-agent.sh, so ResolvedAgent is "") has no provable idle
+	// evidence at all — the evaluator must NEVER auto-pause it, however quiet
+	// and uncontacted it stays. Absence of evidence is not evidence.
+	custom := h.createSessionWithProgram("pauseme-custom", tmux.ProgramClaude)
+	customTitle := custom.Title
+	if customTitle == "" {
+		t.Fatalf("custom hook session did not provision: %+v", custom)
+	}
+
 	// --- idle window elapses → the daemon pauses the session -----------------
-	// Every leg holds: the fake agent sits at "❯ " (Ready), no client is
-	// attached, no op has targeted the session since create, and the remote's
-	// process tree is a parked `cat` — measurable and quiet.
+	// Every leg holds: the fake aider sits at its "> " prompt (the awaiting-
+	// input frame isReadyContent and the evaluator's no-matcher leg both
+	// prove), no client is attached, no op has targeted the session since
+	// create, and the remote's process tree is a parked `cat` — measurable
+	// and quiet.
 	waitUntil(t, 90*time.Second, "session reports paused in sessions list", func() bool {
 		for _, item := range h.listSessions() {
 			if item.Title == title && item.Paused != nil && item.Paused.Since != "" {
@@ -85,6 +131,21 @@ func TestSandboxHookPauseE2E(t *testing.T) {
 		return false
 	}, func() { t.Log(h.daemonLogTail()) })
 	t.Log("STEP 2: sessions list reports paused after the 10s idle window")
+
+	// The aider session is already paused — the evaluator is running and
+	// verdicts land — so holding the custom session unpaused across another
+	// full pause_after window proves the conservative-off rule, not merely a
+	// slow evaluator.
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, item := range h.listSessions() {
+			if item.Title == customTitle && item.Paused != nil {
+				t.Fatalf("custom-program session %q was auto-paused — no provable idle frame exists for it", customTitle)
+			}
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	t.Log("STEP 2b: custom-program session never auto-paused across the window")
 
 	pid := mockHookServerPID(t, state, slug)
 	waitUntil(t, 10*time.Second, "pause_cmd stopped the agent-server", func() bool {
