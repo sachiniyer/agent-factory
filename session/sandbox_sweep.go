@@ -146,6 +146,8 @@ func sweepHostsOf(rows []SweepRow) []*sweepHostState {
 			prov = b.provisioner
 		case *sshBackend:
 			prov = b.provisioner
+		case *HookBackend:
+			prov = b.sandbox
 		}
 		if prov == nil || prov.sessionDir == "" || !path.IsAbs(prov.sessionDir) {
 			continue

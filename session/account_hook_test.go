@@ -1,6 +1,7 @@
 package session
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -267,6 +268,8 @@ func TestRestoredHookSessionRebuildsItsAccountWorkspace(t *testing.T) {
 		DeleteCmd: "/bin/true", Slug: "restored", HasKnownHostsDir: true,
 		AccountSync: true, Host: "made.example", Port: 2222, User: "dev",
 		SessionDir: "/remote/sessions/restored", RepoRoot: repo,
+		TokenRef: "tok-ref", RemoteAddr: "127.0.0.1:41000",
+		RemotePID: "4242", AgentServerVersion: "1.2.3",
 	}}
 	backend, teardown, err := restoreRuntimeCleanupWithAccount("restored", "remote", data,
 		restoredAccount{Name: "work", Agent: "claude", Program: "claude"})
@@ -286,6 +289,14 @@ func TestRestoredHookSessionRebuildsItsAccountWorkspace(t *testing.T) {
 	assert.Contains(t, hook.sandbox.sshCmd, "StrictHostKeyChecking=yes",
 		"the rebuilt transport verifies the pin the record still owns")
 	assert.Contains(t, hook.sandbox.sshCmd, "dev@made.example")
+
+	// The W1.1 identity rides the record back too — the surviving agent-server
+	// can answer for the row (and settle an in-flight swap) instead of the
+	// session fencing forever behind ErrReattachIneligible.
+	assert.Same(t, hook.sandbox, reattachProvisioner(backend),
+		"an account-bearing hook session reattaches the way an ssh one does")
+	assert.Equal(t, "tok-ref", hook.sandbox.tokenRef)
+	assert.Equal(t, "127.0.0.1:41000", hook.sandbox.remoteAddr)
 }
 
 // And the tombstone edge: a record with no account-sync half restores the
@@ -352,4 +363,89 @@ func TestProvisionedHookSessionKeepsItsWorkspaceProvisioner(t *testing.T) {
 	inert := &Instance{backend: newHookProvisioner(hookState{}, "idle").provisionedBackend(nil)}
 	assert.Nil(t, inert.sandboxProvisioner(),
 		"a hook backend without a workspace answers nil — the unprovisioned-hook answer")
+}
+
+// hookRestoredFrom is restartedFrom's provision_cmd arm: a hook row reloaded
+// after a daemon restart gets its account workspace — and its W1.1 identity —
+// rebuilt from the persisted record alone (#5571 hook lane). The record's own
+// machine is the dialled target; the licence that provision set under is the
+// opt-in, so spec.AccountSyncHost stays empty.
+func hookRestoredFrom(t *testing.T, f *swapFixture) *Instance {
+	t.Helper()
+	data := &RuntimeCleanupData{Hook: &HookRuntimeCleanupData{
+		DeleteCmd: "/bin/true", Slug: "hooked", HasKnownHostsDir: true,
+		AccountSync: true, Host: "made.example", Port: 2222, User: "dev",
+		SessionDir: f.dir, RepoRoot: f.inst.Path,
+	}}
+	backend, _, err := restoreRuntimeCleanupWithAccount("swap", "remote", data,
+		restoredAccount{Name: "work", Agent: tmux.ProgramClaude, Program: tmux.ProgramClaude})
+	require.NoError(t, err)
+	p := backend.(*HookBackend).sandbox
+	require.NotNil(t, p, "the account-sync half of the record rebuilds the workspace provisioner")
+	p.runCommandFn = func(d time.Duration, script string, stdin io.Reader, combined bool) ([]byte, error) {
+		return localShell{}.Run(d, script, stdin, combined)
+	}
+	inst := &Instance{
+		Title: "swap", Path: f.inst.Path, Program: tmux.ProgramClaude,
+		Account: "work", accountAgent: tmux.ProgramClaude,
+		backend: backend, started: true, Tabs: []*Tab{newRemoteAgentTab()},
+	}
+	inst.agentSrv = f.srv
+	inst.SetOffBoxSwapPersist(func(*Instance) error { return nil })
+	return inst
+}
+
+// The reattached hook session re-derives the operator's sandbox_agent_config at
+// swap admission under its own licence (AccountSyncHook), the same rule the
+// listed-host arm keeps (#5571 hook lane): a record with no repo config to copy
+// from would otherwise stage a bare agent and the rotation would delete the
+// scope that held the provision-time copy.
+func TestAgentConfigSurvivesAnOffBoxAccountSwapOnARestoredHookSession(t *testing.T) {
+	f := newSwapFixture(t)
+	cfg, err := config.LoadConfig()
+	require.NoError(t, err)
+	cfg.SandboxAgentConfig = []string{"claude:settings.json", "claude:CLAUDE.md"}
+	require.NoError(t, config.SaveConfig(cfg))
+	optInHookAgent(t, true)
+
+	opHome := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(opHome, "settings.json"), []byte(`{"model":"opus"}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(opHome, "CLAUDE.md"), []byte("be terse"), 0o600))
+
+	inst := hookRestoredFrom(t, f)
+	w := inst.sandboxProvisioner().account
+	require.NotNil(t, w)
+	require.True(t, w.spec.AccountSyncHook)
+	require.Empty(t, w.spec.AccountSyncHost, "a hook session names no listed host — the opt-in is its licence")
+	require.Empty(t, w.spec.AgentConfigFiles, "the rebuild carries no provision-time selection")
+
+	hostScope := os.Getenv("CLAUDE_CONFIG_DIR")
+	t.Setenv("CLAUDE_CONFIG_DIR", opHome)
+	inst.agentSrv = hostEnvServer{f.srv, t, hostScope}
+
+	_, err = inst.SwapOffBoxAccount("alt", false, "")
+	require.NoError(t, err)
+
+	assert.Equal(t, secretAlt, f.hostCred(t, "account"), "the new account is live")
+	assert.Equal(t, `{"model":"opus"}`, readOrEmpty(filepath.Join(f.dir, "account", "settings.json")),
+		"the operator's model settings were re-derived and staged for the swapped-in account")
+	assert.Equal(t, "be terse", readOrEmpty(filepath.Join(f.dir, "account", "CLAUDE.md")))
+	assert.Equal(t, []string{"claude:settings.json", "claude:CLAUDE.md"},
+		inst.sandboxProvisioner().account.spec.AgentConfigFiles,
+		"the re-derived selection is retained on the workspace for any later swap")
+}
+
+// The other half of the same finding: a restored hook session whose opt-in was
+// revoked while the daemon was down refuses the swap at the send licence — the
+// same refuse-at-the-send rule the listed arm keeps, and the swap's staging
+// never touches the machine.
+func TestRestoredHookSessionSwapRefusesARevokedOptIn(t *testing.T) {
+	f := newSwapFixture(t)
+	inst := hookRestoredFrom(t, f)
+	optInHookAgent(t, false)
+
+	_, err := inst.SwapOffBoxAccount("alt", false, "")
+	require.ErrorContains(t, err, "hook_credentials.agent is off")
+	assert.Equal(t, secretWork, readOrEmpty(f.workReg), "A's registry copy is untouched")
+	assert.Equal(t, secretWork, f.hostCred(t, "account"), "and the scope still runs A")
 }

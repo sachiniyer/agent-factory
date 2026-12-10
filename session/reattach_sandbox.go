@@ -14,8 +14,8 @@ import (
 // runtime identity (#5571 W1.1) existed. Such rows keep today's inert path.
 var ErrReattachIneligible = errors.New("session has no reattachable runtime identity")
 
-// reattachProvisioner returns the provisioner of an ssh/sandbox backend that
-// persisted a complete runtime identity, or nil.
+// reattachProvisioner returns the provisioner of an ssh/sandbox/hook backend
+// that persisted a complete runtime identity, or nil.
 func reattachProvisioner(b Backend) *sandboxProvisioner {
 	var p *sandboxProvisioner
 	switch be := b.(type) {
@@ -23,6 +23,11 @@ func reattachProvisioner(b Backend) *sandboxProvisioner {
 		p = be.provisioner
 	case *sshBackend:
 		p = be.provisioner
+	case *HookBackend:
+		// The provision_cmd lane's workspace (#5571 hook lane): only a record
+		// that persisted the account-sync half carries this — a launch_cmd or
+		// accountless hook backend answers nil, exactly as before.
+		p = be.sandbox
 	}
 	if p == nil || p.tokenRef == "" || p.remoteAddr == "" || p.sessionDir == "" || p.sshCmd == "" {
 		return nil

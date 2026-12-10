@@ -227,6 +227,21 @@ type HookRuntimeCleanupData struct {
 	User        string `json:"user,omitempty"`
 	SessionDir  string `json:"session_dir,omitempty"`
 	RepoRoot    string `json:"repo_root,omitempty"`
+	// The reattach identity (#5571 W1.1), the same set SSHRuntimeCleanupData
+	// carries — see its fields for the contract. Written only with the
+	// account-sync half above: it is what lets a reloaded row re-dial the
+	// surviving agent-server and settle an in-flight account swap instead of
+	// fencing the session forever.
+	RemoteAddr         string `json:"remote_addr,omitempty"`
+	AgentServerVersion string `json:"agent_server_version,omitempty"`
+	TokenRef           string `json:"token_ref,omitempty"`
+	LaunchScript       string `json:"launch_script,omitempty"`
+	RemotePID          string `json:"remote_pid,omitempty"`
+	LaunchUnconfirmed  bool   `json:"launch_unconfirmed,omitempty"`
+	AdoptPending       bool   `json:"adopt_pending,omitempty"`
+	PanePathDir        string `json:"pane_path_dir,omitempty"`
+	CallbackRef        string `json:"callback_ref,omitempty"`
+	CallbackReverse    string `json:"callback_reverse,omitempty"`
 }
 
 type runtimeCleanupProvider interface {
@@ -504,6 +519,9 @@ func restoreRuntimeCleanupWithAccount(title, backendType string, data *RuntimeCl
 		if len(data.Hook.AuthSelectors) != 0 && !data.Hook.AuthSelectorsResolved {
 			return nil, nil, fmt.Errorf("hook cleanup handle has authentication selectors without a resolved policy marker")
 		}
+		if data.Hook.RemotePID != "" && !positivePID(data.Hook.RemotePID) {
+			return nil, nil, fmt.Errorf("hook cleanup handle has invalid remote pid %q", data.Hook.RemotePID)
+		}
 		authSelectors, err := sessionenv.NormalizeAuthSelectors(agent, data.Hook.AuthSelectors)
 		if err != nil {
 			return nil, nil, fmt.Errorf("hook cleanup handle has invalid authentication selector names: %w", err)
@@ -545,11 +563,20 @@ func restoreRuntimeCleanupWithAccount(title, backendType string, data *RuntimeCl
 			}
 			record := &hookProvisionRecord{Host: data.Hook.Host, Port: data.Hook.Port, User: data.Hook.User}
 			sp = &sandboxProvisioner{
-				spec:         ProvisionSpec{Title: title, RepoRoot: data.Hook.RepoRoot},
-				sshCmd:       hookProvisionSSHCommand(filepath.Join(dir, HookHostsPinFileName), record),
-				sessionDir:   data.Hook.SessionDir,
-				backendLabel: string(BackendHook),
+				spec:               ProvisionSpec{Title: title, RepoRoot: data.Hook.RepoRoot},
+				sshCmd:             hookProvisionSSHCommand(filepath.Join(dir, HookHostsPinFileName), record),
+				sessionDir:         data.Hook.SessionDir,
+				remotePID:          data.Hook.RemotePID,
+				remoteAddr:         data.Hook.RemoteAddr,
+				agentServerVersion: data.Hook.AgentServerVersion,
+				tokenRef:           data.Hook.TokenRef,
+				launchScript:       data.Hook.LaunchScript,
+				adoptPending:       data.Hook.AdoptPending,
+				panePathDir:        data.Hook.PanePathDir,
+				backendLabel:       string(BackendHook),
 			}
+			sp.restoreCallbackIdentity(data.Hook.CallbackRef, data.Hook.CallbackReverse)
+			sp.launchAttempted = data.Hook.LaunchUnconfirmed
 			sp.restoreHookAccountWorkspace(account, accountSyncTarget{
 				Host: data.Hook.Host, Port: data.Hook.Port, User: data.Hook.User})
 		}

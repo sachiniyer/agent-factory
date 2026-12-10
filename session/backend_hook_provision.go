@@ -393,6 +393,21 @@ func (p *hookProvisioner) provisionHost() (ProvisionResult, error) {
 		hb.cleanup.Host, hb.cleanup.Port, hb.cleanup.User = t.Host, t.Port, t.User
 		hb.cleanup.SessionDir = sp.sessionDir
 		hb.cleanup.RepoRoot = sp.spec.RepoRoot
+		// The W1.1 reattach identity, the same set SSHRuntimeCleanupData
+		// persists: without it a restart leaves an in-flight account swap
+		// unsettleable — the row would fence forever behind
+		// ErrReattachIneligible even while the agent-server that could confirm
+		// the swap still runs.
+		hb.cleanup.RemoteAddr = sp.remoteAddr
+		hb.cleanup.AgentServerVersion = sp.agentServerVersion
+		hb.cleanup.TokenRef = sp.tokenRef
+		hb.cleanup.LaunchScript = sp.launchScript
+		hb.cleanup.RemotePID = sp.remotePID
+		hb.cleanup.LaunchUnconfirmed = sp.launchAttempted
+		hb.cleanup.AdoptPending = sp.adoptPending
+		hb.cleanup.PanePathDir = sp.panePathDir
+		hb.cleanup.CallbackRef = sp.callbackRef
+		hb.cleanup.CallbackReverse = sp.callbackReverse()
 	}
 	removeKnownHostsOnFailure = false
 	return res, nil

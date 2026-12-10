@@ -54,7 +54,8 @@ func (m *Manager) reattachRestoredRuntimes() {
 			go func(key string, inst *session.Instance) {
 				defer wg.Done()
 				defer func() { <-sem }()
-				// Ineligible rows (local, docker, hook, archived, tombstoned, or written
+				// Ineligible rows (local, docker, archived, tombstoned, hook
+				// sessions without a persisted workspace, or rows written
 				// before the runtime identity existed) return immediately.
 				opLock, _, lockErr := m.lockSessionOperationWithin(key, "reattach", inst.Title)
 				if lockErr != nil {
