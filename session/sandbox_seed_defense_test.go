@@ -208,6 +208,13 @@ func TestAdoptWorkspaceSeedScrubsHostileConfig(t *testing.T) {
 		[]byte("[core]\n\tpager = touch "+fired("wt-pager")+
 			"\n[filter \"evil\"]\n\tclean = touch "+fired("wt-clean")+"\n"), 0o644))
 
+	// A predictable temp name inside the untrusted snapshot is an attack
+	// surface: a planted .af-normalized symlink once redirected the rewrite's
+	// truncation at a host file. mktemp allocates the name instead.
+	precious := filepath.Join(markers, "precious")
+	require.NoError(t, os.WriteFile(precious, []byte("keep me\n"), 0o644))
+	require.NoError(t, os.Symlink(precious, filepath.Join(seedGitDir, ".af-normalized")))
+
 	w := &sandboxWorkspace{
 		shell: localShell{},
 		spec: ProvisionSpec{
@@ -272,6 +279,10 @@ func TestAdoptWorkspaceSeedScrubsHostileConfig(t *testing.T) {
 	} {
 		assert.NoFileExists(t, fired(name), "no repo-configured exec may run during the adopt")
 	}
+	content, err := os.ReadFile(precious)
+	require.NoError(t, err)
+	assert.Equal(t, "keep me\n", string(content),
+		"the planted temp-name symlink's target is never written through")
 }
 
 // An initialized submodule keeps its OWN config under .git/modules/<name>/

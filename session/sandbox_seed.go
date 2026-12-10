@@ -141,8 +141,10 @@ normcfg() {
   if [ ! -w "$cfgdir" ]; then
     echo "workspace_seed: cannot normalize $cfg — its directory is not writable; declining"; return 1
   fi
-  newcfg="$cfgdir/.af-normalized"
-  : > "$newcfg" || return 1
+  # mktemp, not a fixed name: a planted .af-normalized symlink inside the
+  # untrusted snapshot would otherwise redirect the truncation at a host
+  # file — mktemp allocates a name the snapshot cannot have planted.
+  newcfg=$(mktemp "$cfgdir/.af-normalized.XXXXXX") || return 1
   env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git config --file "$cfg" --list --show-origin 2>/dev/null | \
   while IFS="$(printf '\t')" read -r src kv; do
     [ "$src" = "file:$cfg" ] || continue
