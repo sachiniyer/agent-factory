@@ -595,5 +595,17 @@ func (i *Instance) rebindHookTransport() error {
 		SetupHookFailed:     i.setupHookFailed,
 	}
 	i.mu.RUnlock()
-	return i.bindProvisionResult(res)
+	if err := i.bindProvisionResult(res); err != nil {
+		return err
+	}
+	// Same boundary claims reattachSandbox makes on a positive answer: a
+	// launched row that just proved its endpoint is started again (a paused
+	// row reloads inert, and the sweep skips started=false), and Running is
+	// the conservative liveness until the sweep's first observation settles.
+	i.mu.Lock()
+	i.started = true
+	i.liveness = LiveRunning
+	i.touchLocked()
+	i.mu.Unlock()
+	return nil
 }

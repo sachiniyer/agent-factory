@@ -152,6 +152,48 @@ func TestPausedMarkerSurvivesStorageRoundTrip(t *testing.T) {
 	assert.Equal(t, "idle for 15m", snap.Reason)
 }
 
+func TestPausedRemoteRowReloadsPausedNotLost(t *testing.T) {
+	// The sandbox-row load path forces every live remote record INERT+Lost for
+	// the reattach sweep — but a PAUSED row must come back paused and
+	// operational (#5571 W11): Lost is refused by the op guards BEFORE the
+	// resume gate, so a paused row left Lost could never be woken, only
+	// re-provisioned from origin — recovering a sandbox that still exists.
+	pausedInst := &Instance{
+		Title:    "nap",
+		liveness: LiveReady,
+		paused:   &PausedData{Since: time.Now(), Reason: "idle for 15m"},
+	}
+	pausedStored := pausedInst.ToInstanceData().ForStorage()
+	pausedStored.BackendType = "remote" // HookBackend.Type()
+	pausedRestored, err := FromInstanceData(pausedStored)
+	require.NoError(t, err)
+	assert.True(t, pausedRestored.IsPaused(), "a daemon restart keeps a paused session paused")
+	assert.Equal(t, LiveReady, pausedRestored.GetLiveness(),
+		"the recorded liveness stands — the resume gate must reach this row")
+
+	// The marker is the discriminator: a live remote row still loads Lost for
+	// the reattach sweep, unchanged.
+	liveInst := &Instance{Title: "awake", liveness: LiveReady}
+	liveStored := liveInst.ToInstanceData().ForStorage()
+	liveStored.BackendType = "remote"
+	liveRestored, err := FromInstanceData(liveStored)
+	require.NoError(t, err)
+	assert.False(t, liveRestored.IsPaused())
+	assert.Equal(t, LiveLost, liveRestored.GetLiveness(),
+		"a live remote row still awaits reattach behind the Lost label")
+
+	// A corrupt record — paused marker over a Lost liveness — is promoted to
+	// the operational claim rather than stranded: resume_cmd is the honest
+	// witness to whether the host still exists.
+	corrupt := pausedStored
+	corrupt.Liveness = LiveLost
+	corruptRestored, err := FromInstanceData(corrupt)
+	require.NoError(t, err)
+	assert.True(t, corruptRestored.IsPaused())
+	assert.Equal(t, LiveReady, corruptRestored.GetLiveness(),
+		"paused over Lost promotes to the wakable claim")
+}
+
 func TestSuspendForIdlePauseQuiescesThenRunsPauseCmd(t *testing.T) {
 	fx := newPauseFixture(t, "exit 0", "exit 0")
 	_, httpSrv := pauseWireServer(t)

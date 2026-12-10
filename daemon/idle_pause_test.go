@@ -111,14 +111,20 @@ type cpuScriptServer struct {
 func newCPUScriptServer(t *testing.T, readings []map[string]any) *cpuScriptServer {
 	c := &cpuScriptServer{readings: readings}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/v1/agent/cpu", func(w http.ResponseWriter, r *http.Request) {
-		n := int(c.calls.Add(1)) - 1
-		if n >= len(c.readings) {
-			n = len(c.readings) - 1
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": c.readings[n], "error": nil})
-	})
+	// nil readings means NO /v1/agent/cpu route at all — the unknown-CPU
+	// contract's honest shape (an old agent-server lacks it), not a scripted
+	// error. Registering the pattern unconditionally and re-registering in the
+	// test panics on the duplicate pattern instead.
+	if readings != nil {
+		mux.HandleFunc("/v1/agent/cpu", func(w http.ResponseWriter, r *http.Request) {
+			n := int(c.calls.Add(1)) - 1
+			if n >= len(c.readings) {
+				n = len(c.readings) - 1
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": c.readings[n], "error": nil})
+		})
+	}
 	mux.HandleFunc("/v1/agent/alive", func(w http.ResponseWriter, r *http.Request) {
 		c.alive.Add(1)
 		w.Header().Set("Content-Type", "application/json")
@@ -197,8 +203,6 @@ func TestIdlePauseEvaluatorUnknownCPUNeverPauses(t *testing.T) {
 	// The agent-server does not serve /v1/agent/cpu — the probe errors, and an
 	// unmeasurable tree is never a quiet one.
 	srv := newCPUScriptServer(t, nil)
-	srv.srv.Config.Handler.(*http.ServeMux).Handle("/v1/agent/cpu",
-		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) }))
 	inst := fx.hookInstance(t, srv, "mystery")
 	inst.SetStatusForTest(session.Ready)
 	m := &Manager{cfg: &config.Config{}, instances: map[string]*session.Instance{}}

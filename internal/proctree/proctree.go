@@ -454,6 +454,22 @@ func CPUTime(p Process) (time.Duration, error) {
 	return cpu, nil
 }
 
+// CPUTimeIncludingChildren returns CPUTime plus the CPU of children the
+// process already reaped — the kernel's cutime+cstime, accumulated at wait()
+// and therefore immune to the worker vanishing between samples. The
+// idle-pause probe wants it (#5571 W11): a build that churns short-lived
+// runners must not read quiet because each runner died before the next
+// sample — its CPU landed on the parent that waited it, which is in the
+// tree. On platforms with no children counters the answer is CPUTime's
+// own-only value: the sum sees less there, never wrongly more.
+func CPUTimeIncludingChildren(p Process) (time.Duration, error) {
+	cpu, err := readCPUTimeWithChildren(p.PID)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %v", ErrCPUUnknown, err)
+	}
+	return cpu, nil
+}
+
 // CPUFraction returns the process's lifetime-average CPU usage as a fraction
 // of one core (1.0 = a full core since it started), plus its age in seconds.
 // A brand new process (age < 1s) reports 0 to avoid a noisy division.

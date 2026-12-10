@@ -860,7 +860,11 @@ func (hs *headlessServer) TreeCPU(_ struct{}, resp *agentCPUResponse) error {
 	}
 	var total time.Duration
 	for _, p := range tree {
-		cpu, err := proctree.CPUTime(p)
+		// IncludingChildren: a build that churns short-lived workers charges
+		// its CPU to the reaper (pane shell → tmux server) at wait(), so a
+		// runner exiting between samples still lands in the sum instead of
+		// reading as quiet (#5571 W11).
+		cpu, err := proctree.CPUTimeIncludingChildren(p)
 		if err != nil {
 			return fmt.Errorf("cpu probe: pid %d (%s): %w", p.PID, p.Comm, err)
 		}

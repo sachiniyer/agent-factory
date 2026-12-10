@@ -253,3 +253,20 @@ func (m *Manager) ensureRemoteAwake(repoID string, inst *session.Instance) error
 	}
 	return err
 }
+
+// kickRemoteAwake is ensureRemoteAwake owned by the daemon instead of the
+// caller (#5571 W11): the WS attach paths cannot block their ~10s handshake
+// budget on a minutes-long cold resume, so they refuse fast and the wake runs
+// here on the background-mutation budget. The resume singleflight coalesces
+// repeated kicks, and a wait on an in-flight transition parks on the same
+// gate the refused caller would have blocked on — bounded by the transition's
+// own timeout, not the client's.
+func (m *Manager) kickRemoteAwake(repoID string, inst *session.Instance) {
+	if _, ok := m.beginBackgroundMutation(); !ok {
+		return
+	}
+	go func() {
+		defer m.backgroundMutationWG.Done()
+		_ = m.ensureRemoteAwake(repoID, inst)
+	}()
+}

@@ -920,7 +920,25 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 	// remote backend with no live agent-server client.
 	if isSandboxBackendType(data.BackendType) {
 		instance.mu.Lock()
-		if instance.liveness != LiveLost {
+		switch {
+		case instance.paused != nil && !instance.userKilled && !instance.startupStateUnknown:
+			// A paused row is deliberately suspended — it must reload paused,
+			// never Lost (#5571 W11). Lost is refused by every op guard BEFORE
+			// the resume gate (send-prompt, attach, preview all reject a Lost
+			// target upstream of ensureRemoteAwake) and by the transport-side
+			// reattach guard as well — so Lost would park a resumable sandbox
+			// on the recovery path forever. The recorded liveness stands
+			// (Ready by the pause contract); a record that somehow reads
+			// Lost/Dead under the marker is promoted to the operational claim
+			// the resume path needs — resume_cmd reports the host's true
+			// state, not this label. Killed tombstones and unknown-state rows
+			// keep their loss: a teardown retry or an unknowable row must not
+			// look wakable.
+			if instance.liveness == LiveLost || instance.liveness == LiveDead {
+				instance.assignLivenessLocked(LiveReady)
+				instance.touchLocked()
+			}
+		case instance.liveness != LiveLost:
 			instance.assignLivenessLocked(LiveLost)
 			instance.touchLocked()
 		}

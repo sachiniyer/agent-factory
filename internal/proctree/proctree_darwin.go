@@ -307,6 +307,14 @@ func readCPUTime(pid int) (time.Duration, error) {
 	return time.Duration(ti.TotalUser + ti.TotalSystem), nil
 }
 
+// readCPUTimeWithChildren is the darwin answer to the linux read's cutime +
+// cstime — which is no answer at all: PROC_PIDTASKINFO carries no children
+// counters, so it falls back to own-time. A caller counting a whole tree's
+// churn (CPUTimeIncludingChildren) sees less here, never wrongly more.
+func readCPUTimeWithChildren(pid int) (time.Duration, error) {
+	return readCPUTime(pid)
+}
+
 // readWorkingDir reads pid's cwd from proc_info(PROC_PIDVNODEPATHINFO), the
 // darwin equivalent of reading Linux's /proc/<pid>/cwd symlink (#2050).
 //
