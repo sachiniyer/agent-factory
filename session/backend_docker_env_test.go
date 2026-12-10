@@ -351,7 +351,7 @@ func TestAgentGitConfigFile_BareNameResolvesAgainstTheCLIEnv(t *testing.T) {
 func TestDockerProvisioningDiagnosticsScrubInjectedValues(t *testing.T) {
 	const planted = "git-ssh-helper-SECRET-9x"
 	t.Cleanup(SetDockerExecForTest(func(_ context.Context, _ []string, args ...string) ([]byte, error) {
-		if args[0] == "exec" {
+		if args[0] == "exec" && strings.Contains(args[len(args)-1], "git clone") {
 			return []byte("fatal: cannot exec '" + planted + "': No such file or directory\n"), dockerExecExitErr(128)
 		}
 		return []byte("a protocol answer that legitimately contains " + planted + "\n"), nil

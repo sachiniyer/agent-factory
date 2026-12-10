@@ -582,7 +582,7 @@ func TestSandboxRunScrubsInjectedValuesFromFailedCommand(t *testing.T) {
 	p.runCommandFn = func(_ time.Duration, _ string, _ io.Reader, _ bool) ([]byte, error) {
 		return []byte("denied by " + planted), errors.New("exit status 1")
 	}
-	lim, err := p.RunLimited(time.Second, "true", 1<<20)
+	lim, err := p.RunLimited(time.Second, "true", nil, 1<<20)
 	if err == nil {
 		t.Fatal("the seeded failure must return")
 	}
