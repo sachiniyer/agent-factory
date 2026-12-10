@@ -318,10 +318,10 @@ var (
 
 var mailSendCmd = &cobra.Command{
 	Use:   "send --to <addr> [--body <text> | --body-file <path>]",
-	Short: "Store a mail message to a session, root, human or a group",
+	Short: "Store a mail message to a session, human or a group",
 	Long: "Store a mail message into the project's mailbox; \"stored\" is the whole delivery " +
 		"receipt — there is no delivered or read state to wait on.\n\n" +
-		"--to is a session title, root, human, or a group: @idle, @program:<name>. A message " +
+		"--to is a session title, human, or a group: @idle, @program:<name>. A message " +
 		"body comes from --body or --body-file <path>; --body-file - reads stdin. The daemon " +
 		"stamps the sender from the caller's identity; there is no --from.",
 	Args: cobra.NoArgs,
@@ -500,7 +500,7 @@ func init() {
 	MailCmd.PersistentFlags().StringVar(&repoFlag, "repo", "", repoFlagUsage)
 	MailCmd.PersistentFlags().BoolVar(&envelopeOutput, "json", false, "Wrap output in the {data,error} JSON envelope (default: bare payload)")
 
-	mailSendCmd.Flags().StringVar(&mailSendToFlag, "to", "", "Recipient: a session title, root, human, or a group (@idle, @program:<name>) (required)")
+	mailSendCmd.Flags().StringVar(&mailSendToFlag, "to", "", "Recipient: a session title, human, or a group (@idle, @program:<name>) (required)")
 	_ = mailSendCmd.MarkFlagRequired("to")
 	mailSendCmd.Flags().StringVar(&mailSendTypeFlag, "type", "", `Message type: "message" (default) or "status"`)
 	mailSendCmd.Flags().StringVar(&mailSendSubjectFlag, "subject", "", "Subject line (single line)")

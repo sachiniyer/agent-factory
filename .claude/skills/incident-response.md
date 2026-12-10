@@ -22,7 +22,7 @@ lost sessions as recoverable until proven otherwise.
    Codex session af didn't see switch threads (af follows a Codex `/new` it
    saw, so the recorded id stays current then), also starts fresh, rather
    than continuing the wrong thread; in your own checkout
-   (`--here`, or the root agent) your own agent files conversations there
+   (`--here`) your own agent files conversations there
    too, so a newer one says nothing and the recorded conversation resumes
    regardless. A Codex session whose recorded id is missing or cannot be
    confirmed also starts fresh. Amp still resumes its recorded id via

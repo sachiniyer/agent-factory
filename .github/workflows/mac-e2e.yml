@@ -52,10 +52,65 @@ jobs:
           cache: true
 
       # tmux is not preinstalled on the macOS runners. Homebrew's tmux is what
-      # Mac users have, so the journey runs against it.
-      - name: Install tmux (macOS)
-        if: runner.os == 'macOS'
+      # Mac users have, so the arm64 leg runs against it. On Intel brew is no
+      # answer (#8257): Homebrew dropped x86_64 bottles, `brew install tmux`
+      # builds tmux and six dependencies from source, and that alone exceeds
+      # the job's 25-minute timeout. The Intel leg instead installs prebuilt
+      # osx-64 packages from conda-forge. Nothing floats: the environment is
+      # an @EXPLICIT lockfile (.github/tmux-osx-64.lock) that lists every
+      # package URL with its sha256, and micromamba verifies each archive it
+      # downloads against the fragment in the file.
+      - name: Install tmux (macOS, arm64)
+        if: matrix.os == 'macos-15'
         run: brew install tmux
+
+      # The micromamba binary is fetched ahead of the action so its checksum
+      # can gate its first run — a release asset is mutable, so the pinned
+      # sha256 is what makes the download trustworthy.
+      - name: Install micromamba (macOS, Intel)
+        if: matrix.os == 'macos-15-intel'
+        env:
+          MICROMAMBA_VERSION: "2.10.0-0"
+          MICROMAMBA_SHA256: "8421462a1ef1df9f7acd114f9e2a24c1332ce4f4e29f44465b4acb44e2755172"
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/micromamba-bin"
+          curl -fsSL "https://github.com/mamba-org/micromamba-releases/releases/download/$MICROMAMBA_VERSION/micromamba-osx-64.tar.bz2" \
+            | tar -xj -C "$HOME/micromamba-bin" bin/micromamba
+          echo "$MICROMAMBA_SHA256  $HOME/micromamba-bin/bin/micromamba" | shasum -a 256 -c -
+
+      - name: Install tmux (macOS, Intel)
+        id: micromamba
+        if: matrix.os == 'macos-15-intel'
+        uses: mamba-org/setup-micromamba@f457c30a868e4760d3a6fcea5f25dc655b8edf39 # v3.2.1
+        with:
+          download-micromamba: false
+          micromamba-binary-path: ~/micromamba-bin/bin/micromamba
+          environment-name: ci-tmux
+          environment-file: ${{ github.workspace }}/.github/tmux-osx-64.lock
+          init-shell: 'none'
+
+      # Expose only tmux on PATH: the env also ships openssl, tput and other
+      # tools that must not shadow the system ones later steps run, so link
+      # just bin/tmux into a fresh directory and put that on PATH — the
+      # binary resolves its libraries relative to its real path, so the
+      # symlink still finds the env's lib. The sha256 is the one the locked
+      # tmux package's info/paths.json records for bin/tmux (path_type
+      # hardlink: installed verbatim, no prefix rewriting); `tmux -V` shows
+      # the version the journey runs.
+      - name: Put tmux on PATH and verify it (macOS, Intel)
+        if: matrix.os == 'macos-15-intel'
+        env:
+          CI_TMUX_ENV: ${{ steps.micromamba.outputs.environment-path }}
+          TMUX_BIN_SHA256: "78bdb12e1552a5d2895554c8bf7ea592ac93770180c831457fa8758cb8f1a6f0"
+        run: |
+          set -euo pipefail
+          echo "$TMUX_BIN_SHA256  $CI_TMUX_ENV/bin/tmux" | shasum -a 256 -c -
+          tmux_bin_dir="$RUNNER_TEMP/tmux-bin"
+          mkdir -p "$tmux_bin_dir"
+          ln -s "$CI_TMUX_ENV/bin/tmux" "$tmux_bin_dir/tmux"
+          echo "$tmux_bin_dir" >> "$GITHUB_PATH"
+          "$tmux_bin_dir/tmux" -V
 
       - name: Install tmux (Linux)
         if: runner.os == 'Linux'

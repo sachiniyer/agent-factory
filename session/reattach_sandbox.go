@@ -201,6 +201,48 @@ func (i *Instance) reattachSandbox() error {
 		}
 		adopt = true
 	}
+	// The agent-server that answered may still be an OLDER build than the
+	// daemon: the row's runtime outlives the daemon that provisioned it, so an
+	// `af upgrade` leaves a skew the version gate would never have launched.
+	// The same restart path replaces it in place (#5571 W1.4) — the workspace,
+	// the tmux server and the agent's own process are the surviving side's,
+	// not the process's being swapped.
+	if aliveErr == nil {
+		if h, herr := rc.health(); agentServerVersionSkewed(h, herr) {
+			uerr := p.upgradeAgentServer(token, persistIdentity)
+			if p.adoptPending {
+				_ = persistIdentity() // a process may have been spawned, whether or not the upgrade completed
+			}
+			switch {
+			case uerr == nil:
+				log.InfoLog.Printf("sandbox runtime: session %q: upgraded its agent-server in place to %s (pid %s, %s)", i.Title, DaemonVersion(), p.remotePID, p.remoteAddr)
+				// The probe's tunnel forwards to the killed server's port —
+				// dead. dial() opens a fresh generation, which overwrites
+				// p.tunnel without stopping it, so the old ssh child is dropped
+				// here rather than leaked for the daemon's remaining lifetime.
+				p.abandonUnadoptedTunnel()
+				// Nothing has asked the fresh server to touch the workspace yet,
+				// so one this attempt cannot even reach is stopped rather than
+				// left to answer a later probe.
+				if endpoint, rc, aliveErr, err = dial(); err != nil || aliveErr != nil {
+					p.stopUnadoptedServer()
+					_ = persistIdentity()
+					return fmt.Errorf("reattach %q: the upgraded agent-server did not answer: %w", i.Title, errors.Join(err, aliveErr))
+				}
+				adopt = true
+			case errors.Is(uerr, errAgentServerUpgradeSkipped):
+				// The old server was never stopped, so the row binds the build
+				// it already runs — a working agent on an older build beats a
+				// dead one, and the next reattach retries the upgrade.
+				log.WarningLog.Printf("sandbox runtime: session %q: the agent-server stays on its older build: %v", i.Title, uerr)
+			default:
+				// The live server was stopped and the replacement did not take:
+				// bind nothing — the next probe's crash path owns the recovery.
+				p.abandonUnadoptedTunnel()
+				return fmt.Errorf("reattach %q: the in-place agent-server upgrade failed: %w", i.Title, uerr)
+			}
+		}
+	}
 	// Staged shell/process rows (a daemon restart leaves only these) join the
 	// roster the restarted server is handed; idempotent, so a retry is a no-op.
 	i.materializeRestorableTabs()
