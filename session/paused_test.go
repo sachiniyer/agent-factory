@@ -192,6 +192,20 @@ func TestPausedRemoteRowReloadsPausedNotLost(t *testing.T) {
 	assert.True(t, corruptRestored.IsPaused())
 	assert.Equal(t, LiveReady, corruptRestored.GetLiveness(),
 		"paused over Lost promotes to the wakable claim")
+
+	// Restart → full checkpoint → restart: the reloaded row is inert
+	// (started=false), which is the exact shape the checkpoint's not-started
+	// gate used to drop — the wholesale rewrite would erase the row and the
+	// marker with it. The paused marker is durable retention, so the row
+	// survives every checkpoint as paused.
+	group := snapshotInstancesForCheckpoint([]*Instance{pausedRestored})
+	require.Len(t, group.group, 1,
+		"a full checkpoint retains the reloaded paused row")
+	require.NotNil(t, group.group[0].Paused, "the marker survives the wholesale rewrite")
+	reloaded, err := FromInstanceData(group.group[0])
+	require.NoError(t, err)
+	assert.True(t, reloaded.IsPaused(), "paused survives restart → checkpoint → restart")
+	assert.Equal(t, LiveReady, reloaded.GetLiveness())
 }
 
 func TestSuspendForIdlePauseQuiescesThenRunsPauseCmd(t *testing.T) {

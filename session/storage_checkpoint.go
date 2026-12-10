@@ -61,8 +61,13 @@ func snapshotInstancesForCheckpoint(instances []*Instance) checkpointSnapshot {
 		}
 
 		pendingTabs := len(data.PendingTabs) > 0
+		// The paused marker is durable retention in its own right (#5571 W11):
+		// a reloaded paused row is INERT (started=false), so without this claim
+		// the not-started gate below drops it and the wholesale rewrite erases
+		// a still-suspended sandbox's only durable record.
 		durableRetention := pendingHandoff || unknownRuntimeCleanup ||
-			unresolvedRelocation || archiveReportPending || pendingArchiveSandbox
+			unresolvedRelocation || archiveReportPending || pendingArchiveSandbox ||
+			data.Paused != nil
 		lostSandbox := lostSandboxRecord(data)
 		if (status == Loading || status == Deleting) && !durableRetention {
 			continue
