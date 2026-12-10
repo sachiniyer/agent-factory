@@ -685,6 +685,35 @@ func TestAdoptWorkspaceSeedRestoreIsNotTagShadowed(t *testing.T) {
 		"the divergent tip is left in place when the restore refuses")
 }
 
+// A seed-local tag named `origin/HEAD` (tags resolve ahead of remote-tracking
+// refs in rev-parse) must not pick the create base: the script names
+// refs/remotes/origin/* explicitly, so the session still branches off the tip
+// the required fetch just wrote — never off whatever the snapshot tagged.
+func TestAdoptWorkspaceSeedCreateIgnoresSeedLocalOriginHeadTag(t *testing.T) {
+	origin, work, seed := newSeedRepo(t)
+	// Move origin's default ahead of the commit the snapshot will tag.
+	gitIn(t, work, "checkout", "-q", "main")
+	writeFile(t, work, "newer.go", "package main\n")
+	gitIn(t, work, "add", "newer.go")
+	gitIn(t, work, "commit", "-q", "-m", "newer default")
+	gitIn(t, work, "push", "-q", "origin", "main")
+	newTip := gitIn(t, work, "rev-parse", "HEAD")
+	// The shadow: a tag spelling the remote-tracking ref's name, at the OLD tip.
+	gitIn(t, seed, "tag", "origin/HEAD", "HEAD")
+
+	w := &sandboxWorkspace{
+		shell: localShell{},
+		spec: ProvisionSpec{
+			CloneURL:      origin,
+			WorkspaceSeed: seed,
+			Branch:        "siyer/w11-seed",
+		},
+	}
+	require.NoError(t, w.adoptWorkspaceSeed(time.Minute, 10*time.Second))
+	assert.Equal(t, newTip, gitIn(t, seed, "rev-parse", "HEAD"),
+		"the session branch is created from the fetched default, not the shadowing tag")
+}
+
 // "/srv/x" and "/srv/x.git" are different repositories on a filesystem: a seed
 // whose origin differs only by the .git suffix must not pass the origin check.
 func TestAdoptWorkspaceSeedRefusesAGitSuffixOnlyMismatch(t *testing.T) {

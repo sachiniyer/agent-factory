@@ -215,9 +215,12 @@ fi
 # --no-recurse-submodules on every fetch: cached submodule URLs may not
 # carry the new gitlinks, so recursion aborts under set-e before sync can
 # correct it — update below fetches them after.
-base=$(git rev-parse -q --verify origin/HEAD 2>/dev/null || \
-  git rev-parse -q --verify origin/main 2>/dev/null || \
-  git rev-parse -q --verify origin/master 2>/dev/null || true)
+# Qualified refs only: an unqualified origin/HEAD would resolve a
+# seed-local tag or branch of that name ahead of the remote-tracking ref
+# the fetch just refreshed, silently branching the session off wrong work.
+base=$(git rev-parse -q --verify refs/remotes/origin/HEAD 2>/dev/null || \
+  git rev-parse -q --verify refs/remotes/origin/main 2>/dev/null || \
+  git rev-parse -q --verify refs/remotes/origin/master 2>/dev/null || true)
 if [ -z "$base" ]; then
   echo "the seed's origin has no default branch to create %s from" >&2
   exit 1
