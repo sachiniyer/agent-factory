@@ -754,14 +754,18 @@ func TestPendingAccountSwapFencesArchiveAndHandoffButAllowsDelivery(t *testing.T
 		"a durable identity change must fence new credential-bearing panes until replacement completes")
 }
 
-// TestPendingAccountSwapHandoffAdmitsOnlySameTargetRetry is the #4393 deadlock
-// regression: a session whose committed account swap never delivered is
-// permanently bricked — every lifecycle action refuses on the pending marker,
-// and the refusal's own remedy ("retry that account swap") is itself a refused
-// lifecycle action. A handoff naming the swap's committed account (agent
-// explicit or inherited) IS that retry: the pending-swap axis cannot refuse it.
-// Every other axis — and every other target — still applies.
-func TestPendingAccountSwapHandoffAdmitsOnlySameTargetRetry(t *testing.T) {
+// TestPendingAccountSwapHandoffAdmitsRetryAndRedirect is the #4393 deadlock
+// regression and its #8145 sibling: a session whose committed account swap
+// never delivered must not be bricked — every lifecycle action refuses on the
+// pending marker, and the refusal's own remedy ("retry that account swap") is
+// itself a refused lifecycle action. A handoff naming the swap's committed
+// account (agent explicit or inherited) IS that retry: the pending-swap axis
+// cannot refuse it. A handoff naming a DIFFERENT agent or account is the
+// abandon #8145 admits — the stranded transaction is superseded by one the
+// operator chose instead, and its commit's conclusive teardown is what proves
+// the failed replacement ended before the pending record is released. Every
+// other axis still applies.
+func TestPendingAccountSwapHandoffAdmitsRetryAndRedirect(t *testing.T) {
 	newPending := func() *Instance {
 		inst := accountSwapTestInstance("claude")
 		_, err := inst.SelectAccountForHandoff("ambient", "work", "claude", "claude", false, HandoffReasonManual, "", "continue the mission")
@@ -778,11 +782,17 @@ func TestPendingAccountSwapHandoffAdmitsOnlySameTargetRetry(t *testing.T) {
 	require.NoError(t, retry.ValidateHandoffRuntimeAction("claude", "work"),
 		"an explicit agent equal to the recorded one is the same retry")
 
-	// A different account, a different agent, or no account at all is another
-	// transaction the committed swap still owns.
-	require.ErrorContains(t, newPending().ValidateHandoffRuntimeAction("", "personal"), "account swap")
-	require.ErrorContains(t, newPending().ValidateHandoffRuntimeAction("codex", "work"), "account swap")
-	require.ErrorContains(t, newPending().ValidateHandoffRuntimeAction("", ""), "account swap")
+	// A different account, a different agent, or both is the #8145 redirect:
+	// the stranded swap admits it as the honest abandon — the new
+	// transaction's own committed teardown is what proves the failed
+	// replacement ended before the pending record is released. A request
+	// naming NO account is still a refused lifecycle action.
+	require.NoError(t, newPending().ValidateHandoffRuntimeAction("", "personal"),
+		"a handoff to a different account is the abandon #8145 admits")
+	require.NoError(t, newPending().ValidateHandoffRuntimeAction("codex", "work"),
+		"a different agent under the committed account is still a different transaction")
+	require.ErrorContains(t, newPending().ValidateHandoffRuntimeAction("", ""), "account swap",
+		"a handoff naming no account carries no retry or abandon")
 
 	// A redirected swap (`--to aider` resolving to codex) commits a codex
 	// pane while Program records the requested aider enum. The retry the
@@ -798,11 +808,12 @@ func TestPendingAccountSwapHandoffAdmitsOnlySameTargetRetry(t *testing.T) {
 		"the retry may name the requested enum even though the committed pane runs codex")
 	require.NoError(t, redirected.ValidateHandoffRuntimeAction(tmux.ProgramCodex, "work"),
 		"or the resolved agent the pane actually runs")
-	require.ErrorContains(t, redirected.ValidateHandoffRuntimeAction(tmux.ProgramGemini, "work"), "account swap",
-		"a third agent names another transaction and stays fenced")
+	require.NoError(t, redirected.ValidateHandoffRuntimeAction(tmux.ProgramGemini, "work"),
+		"a third agent names a new transaction — the #8145 redirect the stranded swap admits")
 
-	// The same goes for an automatic swap: its committed target is retryable,
-	// and only that target.
+	// An automatic swap has no ledger entry to retire as failed, so the
+	// abandon stays manual-only: its committed target is retryable, and only
+	// that target.
 	auto := accountSwapTestInstance("claude")
 	_, err := auto.SelectAccountAutomatically("ambient", "work")
 	require.NoError(t, err)
@@ -838,6 +849,196 @@ func TestPendingAccountSwapHandoffAdmitsOnlySameTargetRetry(t *testing.T) {
 	busy := newPending()
 	busy.inFlightOp = OpReplacing
 	require.ErrorContains(t, busy.ValidateHandoffRuntimeAction("", "work"), "busy")
+}
+
+// TestPendingAccountSwapHandoffAdmitsRedirectAfterFailedReplacementStart is the
+// #8145 regression in its reported shape: a committed manual account swap whose
+// replacement never delivered its mission — the replacement agent exited at
+// start and the mission send returned no positive verdict — must not strand the
+// session behind the pending-swap fence where `retry-limit --delivered` is the
+// only way out. A handoff naming a DIFFERENT agent or account is the honest
+// abandon the stranded swap admits; the new transaction's committed teardown —
+// which runs before its identity checkpoint replaces the pending record — is
+// what proves the failed replacement ended, so no second lifecycle action ever
+// overlaps a replacement that may still be starting.
+func TestPendingAccountSwapHandoffAdmitsRedirectAfterFailedReplacementStart(t *testing.T) {
+	newStranded := func() *Instance {
+		inst := accountSwapTestInstance("claude")
+		_, err := inst.SelectAccountForHandoff("ambient", "work", "claude", "claude", false, HandoffReasonManual, "", "continue the mission")
+		require.NoError(t, err)
+		inst.inFlightOp = OpNone
+		// The reported strand: the replacement's panes were spawned, so the
+		// send's could-not-confirm verdict is the last durable word — the
+		// agent exited on its own error before the mission could land.
+		inst.pendingAccountSwap.ReplacementPanesStarted = true
+		inst.pendingAccountSwap.MissionDeliveryStatus = PromptCouldNotConfirm
+		return inst
+	}
+
+	// The retry arm is unchanged by the verdict: naming the committed account
+	// — agent explicit or inherited — still admits the transaction's own
+	// recovery.
+	retry := newStranded()
+	require.NoError(t, retry.ValidateHandoffRuntimeAction("", "work"))
+	require.NoError(t, retry.ValidateHandoffRuntimeAction("claude", "work"))
+
+	// The abandon arm: a different account, a different agent, or both is a
+	// new transaction the stranded swap now admits.
+	require.NoError(t, newStranded().ValidateHandoffRuntimeAction("", "personal"),
+		"a different account is the redirect #8145 admits")
+	require.NoError(t, newStranded().ValidateHandoffRuntimeAction("codex", "work"),
+		"a different agent under the committed account is still a different transaction")
+	require.NoError(t, newStranded().ValidateHandoffRuntimeAction("codex", "personal"),
+		"a different agent under a different account is the same abandon")
+	require.ErrorContains(t, newStranded().ValidateHandoffRuntimeAction("", ""), "account swap",
+		"a handoff naming no account carries no retry or abandon")
+
+	// A delivered verdict belongs to the confirm path, never the abandon: the
+	// replacement already received its mission, so the transaction may only
+	// retire delivered — a redirect must not overwrite that answer with
+	// "failed".
+	delivered := newStranded()
+	delivered.pendingAccountSwap.MissionDeliveryStatus = PromptDelivered
+	require.ErrorContains(t, delivered.ValidateHandoffRuntimeAction("", "personal"), "account swap")
+	require.ErrorContains(t, delivered.ValidateHandoffRuntimeAction("codex", "work"), "account swap")
+	require.NoError(t, delivered.ValidateHandoffRuntimeAction("", "work"),
+		"the committed retry remains admitted regardless of the verdict")
+
+	// The pre-spawn wedge — the blind-teardown strand where no replacement
+	// ever started — is the same abandon: ReplacementPanesStarted stays
+	// false and no mission was ever attempted.
+	preSpawn := accountSwapTestInstance("claude")
+	_, err := preSpawn.SelectAccountForHandoff("ambient", "work", "claude", "claude", false, HandoffReasonManual, "", "continue the mission")
+	require.NoError(t, err)
+	preSpawn.inFlightOp = OpNone
+	require.NoError(t, preSpawn.ValidateHandoffRuntimeAction("", "personal"))
+	require.NoError(t, preSpawn.ValidateHandoffRuntimeAction("codex", "work"))
+}
+
+// TestPendingAccountSwapHandoffRedirectMarksSupersededSwapFailed is the record
+// half of #8145: the redirect's identity commit retires the stranded swap's
+// ledger entry as FAILED — never delivered — carrying the conversation
+// outcome its pending record still held, and installs the redirect's own
+// pending transaction in its place. `retry-limit --delivered` can never
+// answer the superseded swap delivered: the pending record it would confirm
+// no longer exists, and the ledger entry says the transaction failed.
+func TestPendingAccountSwapHandoffRedirectMarksSupersededSwapFailed(t *testing.T) {
+	inst := accountSwapTestInstance("claude")
+	_, err := inst.SelectAccountForHandoff("ambient", "work", "claude", "claude", false, HandoffReasonManual, "", "continue the mission")
+	require.NoError(t, err)
+	inst.inFlightOp = OpNone
+	inst.pendingAccountSwap.ReplacementPanesStarted = true
+	inst.pendingAccountSwap.MissionDeliveryStatus = PromptCouldNotConfirm
+	inst.pendingAccountSwap.CarriedConversationID = "carried-id"
+	inst.pendingAccountSwap.CarrySourceAccount = "ambient"
+
+	// The redirect's commit, fenced the way handoffAccount's swap is.
+	inst.inFlightOp = OpRespawning
+	_, err = inst.SelectAccountForHandoff("work", "personal", "codex", "codex", true, HandoffReasonManual, "", "continue the mission")
+	require.NoError(t, err)
+
+	h := inst.Tabs[0].Handoffs
+	require.Len(t, h, 2)
+	require.Equal(t, "work", h[0].ToAccount)
+	require.NotEmpty(t, h[0].Failed,
+		"the superseded swap must retire failed, never delivered")
+	require.Contains(t, h[0].Failed, `"personal"`,
+		"the failed verdict names the handoff that superseded it")
+	require.True(t, h[0].Conversation.Carried,
+		"the superseded entry keeps the conversation outcome its record held")
+	require.Empty(t, h[1].Failed, "the redirect's own entry is not failed")
+	require.Equal(t, "personal", h[1].ToAccount)
+
+	_, to, pending := inst.PendingAccountSwap()
+	require.True(t, pending)
+	require.Equal(t, "personal", to,
+		"the pending record is the redirect's own transaction, not the abandoned one")
+}
+
+// TestPendingAccountSwapHandoffRedirectRollbackRestoresSupersededSwap pins the
+// unwind half of #8145: a redirect whose identity checkpoint fails to persist
+// rolls back through RevertHandoff + RestoreAccountSelectionUnderResumeFence —
+// and the stranded swap it superseded must come back WHOLE: its ledger entry
+// unmarked, because the handoff the mark named no longer exists, and its
+// pending record restored, because the abandoned transaction's delivery
+// obligation was never the redirect's to lose.
+func TestPendingAccountSwapHandoffRedirectRollbackRestoresSupersededSwap(t *testing.T) {
+	inst := accountSwapTestInstance("claude")
+	_, err := inst.SelectAccountForHandoff("ambient", "work", "claude", "claude", false, HandoffReasonManual, "", "continue the mission")
+	require.NoError(t, err)
+	inst.inFlightOp = OpNone
+	inst.pendingAccountSwap.ReplacementPanesStarted = true
+	inst.pendingAccountSwap.MissionDeliveryStatus = PromptCouldNotConfirm
+
+	// The redirect's commit, fenced the way handoffAccount's swap is.
+	inst.inFlightOp = OpRespawning
+	swap, err := inst.SelectAccountForHandoff("work", "personal", "codex", "codex", true, HandoffReasonManual, "", "continue the mission")
+	require.NoError(t, err)
+
+	// The checkpoint's persist then failed: the rollback pair the daemon's
+	// settle closure runs, in its order.
+	previousConversation := swap.From
+	require.NoError(t, inst.RevertHandoff(swap))
+	require.NoError(t, inst.RestoreAccountSelectionUnderResumeFence(
+		"work", "claude", false, previousConversation, swap.SupersededPending()))
+
+	h := inst.Tabs[0].Handoffs
+	require.Len(t, h, 1,
+		"the rolled-back redirect's own entry is gone with its transaction")
+	require.Empty(t, h[0].Failed,
+		"the stranded swap's entry is unmarked — the superseding handoff never committed")
+	_, to, pending := inst.PendingAccountSwap()
+	require.True(t, pending,
+		"the stranded swap's own obligation returns with the rollback")
+	require.Equal(t, "work", to)
+	require.True(t, inst.pendingAccountSwap.Manual)
+	require.Equal(t, PromptCouldNotConfirm, inst.pendingAccountSwap.MissionDeliveryStatus,
+		"the restored record keeps the verdict its delivery attempt reached")
+	require.True(t, inst.pendingAccountSwap.ReplacementPanesStarted)
+}
+
+// TestValidateManualAccountSwapSameLabelRedirectUsesIncomingNamespace pins the
+// namespace discriminator of #8145 (Codex review): a redirect to a DIFFERENT
+// agent may reuse the superseded manual swap's account label
+// (pending.To == name). Before the fix, launch preflight forced the superseded
+// record's namespace over the incoming launch's whenever the labels matched,
+// and refuseAccountAgentDrift refused the new agent's launch — re-wedging the
+// exact escape the redirect arm admits. The committed retry, which revalidates
+// with manual=false, must keep consulting the recorded namespace
+// (TestValidateAccountSwapCommittedRetryUsesRecordedNamespace above).
+func TestValidateManualAccountSwapSameLabelRedirectUsesIncomingNamespace(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("AGENT_FACTORY_HOME", home)
+	cfg := config.DefaultConfig()
+	cfg.ProgramOverrides = map[string]string{tmux.ProgramCodex: "codex"}
+	require.NoError(t, config.SaveConfig(cfg))
+	_, err := agentaccount.Register(home, tmux.ProgramClaude, "work")
+	require.NoError(t, err)
+	_, err = agentaccount.Register(home, tmux.ProgramCodex, "work")
+	require.NoError(t, err)
+
+	inst := accountSwapTestInstance(tmux.ProgramClaude)
+	inst.Path = initTempGitRepo(t)
+	gw, err := sessiongit.NewGitWorktreeFromStorage(inst.Path, inst.Path, inst.Title, "main", "", false, true)
+	require.NoError(t, err)
+	inst.SetGitWorktreeForTest(gw)
+	// The stranded committed swap: claude -> account work, never delivered.
+	_, err = inst.SelectAccountForHandoff("", "work", tmux.ProgramClaude, tmux.ProgramClaude, false,
+		HandoffReasonManual, "head", "")
+	require.NoError(t, err)
+	require.Equal(t, tmux.ProgramClaude, inst.PendingAccountSwapAgent())
+
+	// codex binary shim for the launch preflight.
+	bin := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(bin, tmux.ProgramCodex), []byte("#!/bin/sh\nexit 0\n"), 0o700))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	// The redirect: --to codex --account work — same label, different agent.
+	require.NoError(t, inst.ValidateManualAccountSwap("work", tmux.ProgramCodex, true),
+		"a same-label cross-agent redirect must resolve in the incoming agent's registry")
+	require.NotNil(t, inst.accountSwapLaunch)
+	require.True(t, strings.HasPrefix(inst.accountSwapLaunch.program, tmux.ProgramCodex),
+		"the redirect launches the incoming agent, got %q", inst.accountSwapLaunch.program)
 }
 
 // TestPendingAccountSwapRecoveryAdmitsTheCommittedRetryOnAGoneRuntime is the

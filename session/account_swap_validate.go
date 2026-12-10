@@ -274,7 +274,19 @@ func (i *Instance) validateAccountSwapPlan(name, agent string, crossAgent, manua
 	// record takes the matching write below.
 	var reminted, blindResumed, startOnUnfiled bool
 	if carry == nil {
-		if pending != nil && pending.To == name && pending.ConversationID != "" {
+		// pending.To == name alone does NOT make this the committed
+		// transaction's retry: a #8145 redirect to a different agent may
+		// reuse the superseded swap's account label. Redirects only ever
+		// arrive through the fresh MANUAL admission (manual=true over a
+		// manual pending); the committed retry revalidates through
+		// ValidateAccountSwap with manual=false and must keep consulting the
+		// recorded namespace so drifted pane evidence still refuses (#4430
+		// round 6). The superseded record's conversation id lives in ITS
+		// agent's store, so a cross-agent redirect plans a fresh id anyway.
+		committedRetry := pending != nil && pending.To == name &&
+			!(manual && pending.Manual && pending.AccountAgent != "" &&
+				pending.AccountAgent != sessionenv.AgentForCommand(resolvedProgram))
+		if committedRetry && pending.ConversationID != "" {
 			// A re-launch of a committed replacement: its id may already name a
 			// transcript in the target account's store (#7214).
 			launchProgram, conversation, reminted, blindResumed, startOnUnfiled = i.committedConversationLaunch(
@@ -309,12 +321,25 @@ func (i *Instance) validateAccountSwapPlan(name, agent string, crossAgent, manua
 		// manual transaction records its namespace on the pending data; the
 		// automatic one's record is the durable pin the commit itself
 		// installed on the instance.
-		accountNamespace = pending.AccountAgent
-		if accountNamespace == "" {
-			accountNamespace = i.AccountAgent()
+		//
+		// EXCEPT the #8145 redirect: a different agent may reuse the
+		// superseded manual swap's account label (pending.To == name) on the
+		// fresh manual admission (manual=true). That request is a new
+		// transaction, not the record's retry — applying the superseded
+		// namespace would scope-name an account in the OLD agent's registry
+		// and refuseAccountAgentDrift would then refuse the incoming launch,
+		// re-wedging the exact escape the redirect arm admits. The
+		// discriminator is manual-only namespace disagreement: the committed
+		// retry revalidates with manual=false and keeps the recorded pin.
+		committedNS := pending.AccountAgent
+		if committedNS == "" {
+			committedNS = i.AccountAgent()
 		}
-		if accountNamespace == "" {
-			accountNamespace = sessionenv.AgentForCommand(resolvedProgram)
+		if !(manual && pending.Manual && committedNS != "" && committedNS != accountNamespace) {
+			accountNamespace = committedNS
+			if accountNamespace == "" {
+				accountNamespace = sessionenv.AgentForCommand(resolvedProgram)
+			}
 		}
 	}
 	// The CANDIDATE account and program, not the still-recorded fields: validation

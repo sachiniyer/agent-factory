@@ -593,8 +593,9 @@ func (i *Instance) tabSpawnBlockedLocked() error {
 	}
 	if i.accountSwapLaunch != nil || i.pendingAccountSwap != nil {
 		if pending := i.pendingAccountSwap; pending != nil {
-			return fmt.Errorf("cannot add a tab while session %q has %s in progress; retry it with %s or wait for it to settle",
-				i.Title, accountSwapSpan(pending.From, pending.To), accountSwapRetryCommand(i.Title, pending.To))
+			return fmt.Errorf("cannot add a tab while session %q has %s in progress; retry it with %s%s or wait for it to settle",
+				i.Title, accountSwapSpan(pending.From, pending.To),
+				accountSwapRetryCommand(i.Title, pending.To), accountSwapRedirectHint(pending.Manual))
 		}
 		return fmt.Errorf("cannot add a tab while session %q has an account swap in progress", i.Title)
 	}

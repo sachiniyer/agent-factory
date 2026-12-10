@@ -10,16 +10,24 @@ import (
 // that names its target. A committed account swap fences every other lifecycle
 // action, but a request carrying that swap's own account and agent is the retry
 // the refusal's message advertises — the pending-swap axis alone cannot refuse
-// it (#4393). Every other axis still applies, and a request naming a different
-// account or agent remains a new transaction the pending swap still owns.
+// it (#4393). A request naming a DIFFERENT agent or account is the redirect a
+// stranded committed swap still admits (#8145): the replacement that never
+// delivered its mission cannot wedge the row behind `retry-limit --delivered`
+// as the only way out, and the redirect's own committed teardown — which runs
+// before its identity checkpoint replaces the pending record — is what proves
+// the failed replacement ended, so no second lifecycle action overlaps a
+// replacement that may still be starting. Every other axis still applies.
 func (i *Instance) ValidateHandoffRuntimeAction(agent, account string) error {
 	i.mu.RLock()
 	view := i.lifecycleViewLocked()
-	if view.PendingAccountSwap && i.pendingAccountSwapRetryTargetLocked(agent, account) {
+	if view.PendingAccountSwap &&
+		(i.pendingAccountSwapRetryTargetLocked(agent, account) ||
+			i.pendingAccountSwapRedirectTargetLocked(agent, account)) {
 		// Recovery owns this exact committed transaction, including the
 		// post-commit blind-teardown wedge and a row whose runtime provably
-		// died under the pending swap (#8022). LiveReady is the shape
-		// RuntimeActionHandoff admits for a replacement retry.
+		// died under the pending swap (#8022) — and the redirect is the
+		// abandon #8145 admits for a replacement that never delivered.
+		// LiveReady is the shape RuntimeActionHandoff admits for either.
 		view = committedSwapRecoveryView(view, LiveReady)
 	}
 	i.mu.RUnlock()
@@ -56,6 +64,26 @@ func (i *Instance) pendingAccountSwapRetryTargetLocked(agent, account string) bo
 		return false
 	}
 	return true
+}
+
+// pendingAccountSwapRedirectTargetLocked reports whether agent and account
+// name the redirect a stranded committed manual swap admits (#8145): a
+// different target than the pending record's own retry, on a request carrying
+// an account, over a swap whose replacement mission was never delivered. A
+// delivered verdict belongs to the confirm path — its transaction may only
+// retire delivered, so a redirect must not overwrite that answer with
+// "failed". The record's account still being the session's pin is the same
+// commitment proof the retry check requires. Only a manual swap qualifies:
+// it is the kind whose ledger entry retires as failed at the redirect's own
+// commit (supersedePendingAccountSwapLocked), and an automatic swap's record
+// owns its own recovery. Callers hold i.mu.
+func (i *Instance) pendingAccountSwapRedirectTargetLocked(agent, account string) bool {
+	pending := i.pendingAccountSwap
+	if pending == nil || !pending.Manual || pending.To != i.Account ||
+		strings.TrimSpace(account) == "" || pending.MissionDeliveryStatus == PromptDelivered {
+		return false
+	}
+	return !i.pendingAccountSwapRetryTargetLocked(agent, account)
 }
 
 // pendingAccountSwapCommittedLocked is the session-domain mirror of the
@@ -136,6 +164,16 @@ func (i *Instance) SelectAccountForHandoff(from, name, target, effectiveAgent st
 	}
 	entry.FromAccount, entry.ToAccount = from, name
 	i.Tabs[0].Handoffs[len(i.Tabs[0].Handoffs)-1] = entry.AgentHandoff
+	// A redirect (#8145) abandons the stranded committed swap this checkpoint
+	// replaces: retire its ledger entry failed — never delivered — before the
+	// record that proved it is overwritten. The failed replacement's end was
+	// already proven by the conclusive teardown the daemon's commit ran before
+	// this point (prepareRuntimeForAccountSwap); what this records is that the
+	// abandoned transaction never delivered, so it can never read as
+	// delivered after the pending record is gone. The pre-mark entry and
+	// pending clone ride the token so a checkpoint rollback restores them.
+	entry.supersededIndex, entry.supersededEntry, entry.supersededPending =
+		i.supersedePendingAccountSwapLocked(target, name)
 	if _, err := i.selectAccountLocked(from, name, effectiveAgent, false); err != nil {
 		return HandoffSwap{}, err
 	}
@@ -164,6 +202,51 @@ func (i *Instance) SelectAccountForHandoff(from, name, target, effectiveAgent st
 	// review R1).
 	i.pendingAccountSwap.CrossAgent = &crossAgent
 	return entry, nil
+}
+
+// supersedePendingAccountSwapLocked retires the stranded committed swap a
+// redirect handoff is replacing — the abandon #8145 admits — as FAILED, never
+// delivered: its ledger entry keeps the conversation outcome its pending
+// record still held and gains the reason the transaction ended, so the
+// abandoned swap cannot read as a completed handoff after its record is gone
+// and `retry-limit --delivered` can never answer it delivered — the record it
+// would confirm no longer exists.
+//
+// It runs after this commit's own entry landed and before selectAccountLocked
+// overwrites the pending record, so the superseded transaction's entry is the
+// one just before the new trailing entry: a committed manual swap exists only
+// because its commit appended exactly that entry, and the pending fence has
+// refused every entry in between. The ToAccount guard confirms the pairing —
+// a swap that committed no ledger entry is not this manual transaction's.
+//
+// The returned index, pre-mark entry, and pending clone ride the HandoffSwap
+// token so a rolled-back checkpoint restores both: a failed redirect must not
+// leave the abandoned transaction marked as superseded by a handoff that no
+// longer exists, nor lose the delivery obligation its record still owned.
+// index is -1 and the other values empty when nothing was superseded. The
+// caller holds i.mu.
+func (i *Instance) supersedePendingAccountSwapLocked(agent, account string) (int, AgentHandoff, *AccountSwapData) {
+	pending := i.pendingAccountSwap
+	if pending == nil || !pending.Manual || len(i.Tabs) == 0 {
+		return -1, AgentHandoff{}, nil
+	}
+	h := i.Tabs[0].Handoffs
+	if len(h) < 2 || h[len(h)-2].ToAccount != pending.To {
+		return -1, AgentHandoff{}, nil
+	}
+	index := len(h) - 2
+	original := h[index]
+	old := &h[index]
+	old.Conversation = HandoffConversation{
+		Carried:          pending.CarriedConversationID != "",
+		CarryFailure:     pending.CarryFallback,
+		ResumeUnverified: pending.ResumeUnverifiedReason,
+	}
+	old.Failed = fmt.Sprintf(
+		"superseded by a handoff to %s account %q before its replacement delivered its mission",
+		agent, account)
+	i.touchLocked()
+	return index, original, cloneAccountSwapData(pending)
 }
 
 // PendingAccountSwapAgent reports the account namespace the committed manual
