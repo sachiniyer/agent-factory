@@ -120,26 +120,39 @@ func (i *Instance) prepareKillTeardown(trustLiveGeneration bool) (teardownKill, 
 					if errors.Is(statErr, os.ErrNotExist) {
 						return nil
 					}
-					return fmt.Errorf(
-						"%w: the archived worktree's state at %s could not be established (%v) — kill the session again once the path answers",
-						ErrWorkspaceStateUnknown, gw.GetWorktreePath(), statErr,
-					)
+					return &workspaceStateUnknownRefusal{
+						msg: fmt.Sprintf(
+							"the archived worktree's state at %s could not be established (%v) — kill the session again once the path answers",
+							gw.GetWorktreePath(), statErr,
+						),
+						cause: statErr,
+					}
 				}
 				// A genuine archive is a real directory, never a symlink —
 				// and cleanup's own first probe FOLLOWS links, so a symlink
 				// occupant pointing into a stalled mount would wedge the kill
-				// under its operation lock (#3278 review). Refuse it here.
+				// under its operation lock (#3278 review). Refuse it here —
+				// and mark it as the not-provably-this-session's class: no
+				// retry turns a planted symlink into the archive (#8265).
 				if info.Mode()&os.ModeSymlink != 0 {
-					return fmt.Errorf(
-						"%w: the occupant at %s is a symlink, not the archived directory — refusing to enter cleanup through it",
-						ErrWorkspaceStateUnknown, gw.GetWorktreePath(),
-					)
+					return &workspaceStateUnknownRefusal{
+						msg: fmt.Sprintf(
+							"the occupant at %s is a symlink, not the archived directory — refusing to enter cleanup through it",
+							gw.GetWorktreePath(),
+						),
+						cause: git.WorktreeIdentityMismatchOccupantf("a symlink",
+							"the occupant at %s is a symlink, not the archived directory — refusing to enter cleanup through it",
+							gw.GetWorktreePath()),
+					}
 				}
 				if err := git.CheckRepoPresentForRelocation(gw.GetRepoPath()); err != nil {
-					return fmt.Errorf(
-						"%w: origin repo state for this archived worktree changed or could not be established after kill admission — kill the session again to re-establish cleanup authorization: %v",
-						ErrWorkspaceStateUnknown, err,
-					)
+					return &workspaceStateUnknownRefusal{
+						msg: fmt.Sprintf(
+							"origin repo state for this archived worktree changed or could not be established after kill admission — kill the session again to re-establish cleanup authorization: %v",
+							err,
+						),
+						cause: err,
+					}
 				}
 				return nil
 			}}, noop, nil
@@ -308,10 +321,13 @@ func (m teardownKill) handleWorktree(gw *git.GitWorktree, title string) (teardow
 		// does not append the sentinel a second time. Mirrors the
 		// workspaceStateUnknownRefusal the deletion-boundary probe already uses
 		// in teardown_kill_boundary.go.
-		return stateUnknown, &workspaceStateUnknownRefusal{msg: fmt.Sprintf(
-			"kill %q git worktree cleanup could not establish the workspace state, so the session state is kept for retry: %v",
-			title, err,
-		)}
+		return stateUnknown, &workspaceStateUnknownRefusal{
+			msg: fmt.Sprintf(
+				"kill %q git worktree cleanup could not establish the workspace state, so the session state is kept for retry: %v",
+				title, err,
+			),
+			cause: err,
+		}
 	}
 	if err != nil {
 		log.WarningLog.Printf("kill %q: git worktree cleanup failed: %v", title, err)
@@ -533,8 +549,13 @@ func (teardownArchive) finalize(i *Instance, _ []closedTab, gw *git.GitWorktree)
 	if gw != nil {
 		if nonce, err := git.StampArchiveNonce(gw.GetWorktreePath()); err != nil {
 			log.WarningLog.Printf("archive %q: %v (prune will judge it by the legacy predate rule)", i.Title, err)
+			gw.SetArchiveNonce("")
 		} else {
 			i.prune.nonce = nonce
+			// Keep the worktree's cached nonce in step: a restored-and-
+			// re-archived row would otherwise verify its genuine new leaf
+			// against the nonce the PREVIOUS archive recorded (#8265).
+			gw.SetArchiveNonce(nonce)
 		}
 	}
 	// Reduce to the tabs an un-archive can actually bring back: the agent tab

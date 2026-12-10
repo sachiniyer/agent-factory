@@ -489,7 +489,7 @@
         "pointer": "commands/root.go:224,251,260; api/apicmd.go:26"
       },
       "verdict": "deliberate",
-      "notes": "af version/keys/debug/api are introspection verbs for humans and scripts at a shell, and cobra's built-in `af help` / `--help` / `--version` are the same class. The TUI's ? overlay covers the keys half for its own surface; the web has neither, since a GUI's affordances are the help. cobra adds the built-ins lazily at Execute() time, so the derivation inits them before walking — see docs/dev/surface-parity.md."
+      "notes": "af version/keys/debug/api are introspection verbs for humans and scripts at a shell, and cobra's built-in `af help` / `--help` / `--version` are the same class. The TUI's ? overlay covers the keys half for its own surface; the web has neither, since a GUI's affordances are the help. cobra adds the built-ins lazily at Execute() time, so the derivation inits them before walking — see docs/dev/surface-parity.md. Reported for adjudication in #8270: the 'affordances are the help' reason covers visible controls but not the web's own keyboard model (nav.ts j/k, Enter, 1-9, t/T, w, [/], ctrl+], Alt+j/k/w — handled keys no in-app surface names; docs/web.md's keyboard reference is the only enumeration). Whether the web gains a keys help surface or stays docs-only is the maintainer's call there; until then the verdict and statuses stand."
     },
     {
       "id": "meta.internal",

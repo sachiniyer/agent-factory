@@ -1,9 +1,11 @@
 package git
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // Cleanup removes the worktree and associated branch. It reports whether it
@@ -145,13 +147,27 @@ func (r *cleanupRun) registered() (yes bool, ok bool) {
 // path is THIS session's before the registered-only archive mode acts on it
 // (#3278 review). `git worktree remove -f` trusts the registration alone, so a
 // different worktree of the same still-present origin parked at the archived
-// path would be accepted and deleted, dirty changes included. The
-// registration's branch is the session-identifying fact git itself maintains;
-// a different branch, a detached checkout, an UNLISTED occupant, or a probe
+// path would be accepted and deleted, dirty changes included.
+//
+// Three gates run in order: the occupant binding (the occupant's .git pointer
+// must resolve into THIS origin's metadata and its leaf's backpointer must
+// name it back — the listing alone is stale evidence about a replaced
+// directory), then the identity proofs. The af-owned archive nonce in the
+// registration leaf (#5189) is the stronger one — a `git worktree add` at the
+// path cannot reproduce it, and it survives the agent switching branches
+// inside its own worktree (#8265); for rows archived before the nonce existed
+// the registration's branch is the session-identifying fact git itself
+// maintains. A recorded nonce that fails to verify refuses regardless of the
+// branch: a re-created worktree CAN carry the same branch spelling, which is
+// what the nonce exists to distinguish.
+//
+// A different branch, a detached checkout, an UNLISTED occupant, or a probe
 // that could not answer all refuse and retain — an unlisted directory is not
 // provably the archive either, this mode may never RemoveAll it, and its only
 // possible end state is retention, so nothing destructive (the writer reap
-// included) should touch it first.
+// included) should touch it first. The identity refusals carry
+// errWorktreeIdentityMismatch so the kill retry can mark the row
+// needs-operator; the cannot-verify refusals stay retryable.
 func (r *cleanupRun) requireRegisteredBranchMatch() error {
 	// -z: NUL-delimited records (#3278 review) — a repository or worktree
 	// parent containing a newline would otherwise truncate the listed path
@@ -189,22 +205,82 @@ func (r *cleanupRun) requireRegisteredBranchMatch() error {
 	}
 	if !listed {
 		r.unknown = true
-		refusal := fmt.Errorf(
+		refusal := worktreeIdentityMismatchOccupantf("unregistered directory",
 			"refusing to act on %s: git does not register it as a worktree, so it is not provably this session's archive; leaving it and the record in place",
 			r.g.worktreePath,
 		)
 		r.errs = append(r.errs, refusal)
 		return refusal
 	}
+	// The occupant binding comes first: the listing is repo-side metadata and
+	// keeps reporting the recorded path and branch after the worktree was
+	// moved aside (git merely marks the entry prunable), so it is stale
+	// evidence about the OCCUPANT (#3278 review). Require the occupant itself
+	// to carry a linked-worktree pointer INTO THIS origin's metadata — a
+	// genuine foreign repository's worktree parked at the path satisfies the
+	// generic shape — and the leaf's backpointer to name it back, before
+	// anything destructive, the writer reap included, touches it.
+	if err := VerifyRegisteredWorktreeOccupant(r.g.worktreePath, r.g.repoPath); err != nil {
+		r.unknown = true
+		var refusal error
+		if errors.Is(err, errWorktreeIdentityMismatch) {
+			refusal = worktreeIdentityMismatchOccupantf(branch,
+				"refusing to act on %s: its occupant does not carry this worktree's linkage (%v) — the registration is stale evidence about a replaced directory; leaving it and the record in place",
+				r.g.worktreePath, err,
+			)
+		} else {
+			refusal = fmt.Errorf(
+				"refusing to act on %s: its occupant does not carry this worktree's linkage (%w) — the registration is stale evidence about a replaced directory; leaving it and the record in place",
+				r.g.worktreePath, err,
+			)
+		}
+		r.errs = append(r.errs, refusal)
+		return refusal
+	}
+	// With the occupant bound, the identity proofs: a recorded nonce is the
+	// proof a `git worktree add` at this path cannot reproduce (#5189). It also
+	// admits the genuine archive whose agent switched branches inside its own
+	// worktree before the archive: the listing reports the moved branch while
+	// the leaf's nonce still proves the occupant (#8265). The zero archivedAt
+	// is fine — a recorded nonce never consults it.
+	var nonceIdentityErr error
+	if r.g.archiveNonce != "" {
+		switch err := VerifyArchiveOccupant(r.g.worktreePath, r.g.archiveNonce, time.Time{}); {
+		case err == nil:
+			// The nonce is the stronger proof — admit regardless of the
+			// registration's branch spelling. One guard first: the nonce
+			// identifies the DIRECTORY, but cannot rescue a commit that lives
+			// only in the registration leaf's reflog, which the remove deletes
+			// with the leaf (#8265 review).
+			if err := r.refuseUnreachableDetachedHead(); err != nil {
+				return err
+			}
+			return nil
+		case errors.Is(err, errWorktreeIdentityMismatch):
+			// Keep the verdict: if the branch also mismatches, the branch
+			// refusal names the concrete disagreement the operator sees; if
+			// the branch matches, the failed nonce is the ONLY thing standing
+			// between a re-created worktree and deletion, so it is the refusal.
+			nonceIdentityErr = err
+		default:
+			r.unknown = true
+			refusal := fmt.Errorf(
+				"cannot verify the archived worktree at %s: %w; leaving it and the record in place",
+				r.g.worktreePath, err,
+			)
+			r.errs = append(r.errs, refusal)
+			return refusal
+		}
+	}
 	// A legacy archive persisted before branches were recorded has no branch
 	// to compare (#3278 review); ownership for those rests on the exact
-	// occupant/backpointer binding below, which needs no branch — refusing on
+	// occupant/backpointer binding above, which needs no branch — refusing on
 	// an impossible "refs/heads/" match would make such rows undeletable.
 	if r.g.branchName != "" {
 		expected := "refs/heads/" + r.g.branchName
 		if branch != expected {
 			r.unknown = true
-			refusal := fmt.Errorf(
+			refusal := worktreeIdentityMismatchOccupantf(branch,
 				"refusing to remove %s: git registers it with branch %q, not this session's %q — it is not provably this session's worktree; leaving it and the record in place",
 				r.g.worktreePath, branch, expected,
 			)
@@ -212,23 +288,74 @@ func (r *cleanupRun) requireRegisteredBranchMatch() error {
 			return refusal
 		}
 	}
-	// The listing is repo-side metadata and keeps reporting the recorded path
-	// and branch after the worktree was moved aside (git merely marks the
-	// entry prunable), so it is stale evidence about the OCCUPANT (#3278
-	// review). Require the occupant itself to carry a linked-worktree pointer
-	// INTO THIS origin's metadata — a genuine foreign repository's worktree
-	// parked at the path satisfies the generic shape — before anything
-	// destructive, the writer reap included, touches it.
-	if err := VerifyRegisteredWorktreeOccupant(r.g.worktreePath, r.g.repoPath); err != nil {
+	if nonceIdentityErr != nil {
+		// The branch comparison cannot save this occupant: a re-created
+		// worktree CAN carry the same branch spelling, and the recorded nonce
+		// is the evidence that distinguishes the genuine archive (#5189).
 		r.unknown = true
-		refusal := fmt.Errorf(
-			"refusing to act on %s: its occupant does not carry this worktree's linkage (%v) — the registration is stale evidence about a replaced directory; leaving it and the record in place",
-			r.g.worktreePath, err,
+		refusal := worktreeIdentityMismatchOccupantf(branch,
+			"refusing to remove %s: %v; leaving it and the record in place",
+			r.g.worktreePath, nonceIdentityErr,
 		)
 		r.errs = append(r.errs, refusal)
 		return refusal
 	}
 	return nil
+}
+
+// refuseUnreachableDetachedHead conserves the one casualty a nonce admission
+// adds (#8265 review): an agent that detached HEAD inside its own worktree and
+// committed there leaves the commit reachable only through the registration
+// leaf's reflog, which `git worktree remove` deletes with the leaf. When HEAD
+// is detached at a commit no ref contains, refuse as needs-operator and name
+// the sha so the operator knows what to rescue. Only the nonce path calls
+// this: a branch-admitted occupant's commits are reachable through the ref
+// the branch check already matched.
+func (r *cleanupRun) refuseUnreachableDetachedHead() error {
+	headRef, err := r.git("-C", r.g.worktreePath, "rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil {
+		r.unknown = true
+		refusal := fmt.Errorf(
+			"cannot establish whether the archived worktree at %s is detached at an unrecoverable commit: %w; leaving it and the record in place",
+			r.g.worktreePath, err,
+		)
+		r.errs = append(r.errs, refusal)
+		return refusal
+	}
+	if strings.TrimSpace(headRef) != "HEAD" {
+		return nil // attached — its commits are reachable through the ref
+	}
+	sha, err := r.git("-C", r.g.worktreePath, "rev-parse", "HEAD")
+	if err != nil {
+		r.unknown = true
+		refusal := fmt.Errorf(
+			"cannot establish the detached commit of the archived worktree at %s: %w; leaving it and the record in place",
+			r.g.worktreePath, err,
+		)
+		r.errs = append(r.errs, refusal)
+		return refusal
+	}
+	commit := strings.TrimSpace(sha)
+	containing, err := r.git("for-each-ref", "--contains", commit)
+	if err != nil {
+		r.unknown = true
+		refusal := fmt.Errorf(
+			"cannot establish whether the detached commit %s of the archived worktree at %s is reachable: %w; leaving it and the record in place",
+			commit, r.g.worktreePath, err,
+		)
+		r.errs = append(r.errs, refusal)
+		return refusal
+	}
+	if strings.TrimSpace(containing) != "" {
+		return nil
+	}
+	r.unknown = true
+	refusal := worktreeIdentityMismatchOccupantf(commit,
+		"refusing to remove %s: its HEAD is detached at %s, which no ref contains — the commit survives only in this worktree's registration metadata and the removal would destroy the only path to it; rescue it (git branch or tag it at that commit), then kill again; leaving it and the record in place",
+		r.g.worktreePath, commit,
+	)
+	r.errs = append(r.errs, refusal)
+	return refusal
 }
 
 // worktreeListedBranchBounded finds the listing entry for worktreePath and its

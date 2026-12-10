@@ -680,7 +680,7 @@ func unavailableRuntimeCleanup(instance *Instance, data InstanceData, cause erro
 			lead = fmt.Sprintf("session %q's recorded cleanup handle for backend %q could not be rebuilt (%v), so af cannot prove its runtime's state; not proceeding on a guess. ",
 				title, backendType, cause)
 		}
-		return &unusableCleanupRefusal{msg: lead + cleanupRecordManualWayOut(id, title, ws, handle, committed)}
+		return &unusableCleanupRefusal{msg: lead + cleanupRecordManualWayOut(id, title, ws, handle, committed), cause: cause}
 	}
 }
 
