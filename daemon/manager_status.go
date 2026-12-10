@@ -200,6 +200,7 @@ func (m *Manager) refreshInstanceStatus(repoID string, instance *session.Instanc
 	if instance.PauseTransitioning() {
 		m.clearRemoteLoss(key)
 		instance.ClearUnreachable()
+		m.announceResumingEdge(repoID, instance)
 		return
 	}
 	manualSwap, _ := instance.PendingManualAccountSwap()

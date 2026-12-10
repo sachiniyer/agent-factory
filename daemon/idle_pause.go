@@ -321,6 +321,42 @@ func (m *Manager) publishSessionTransition(repoID string, inst *session.Instance
 	m.publishEvent(agentproto.EventSessionUpdated, data)
 }
 
+// announceResumingEdge publishes the resuming edge the sweep is otherwise
+// responsible for silencing (#5571 W11): refreshInstanceStatus skips
+// transitioning rows entirely, so a row inside resume_cmd's minutes-long
+// provider wait is invisible — a connected client shows [paused] through the
+// whole cold resume. The sweep calls this on every transitioning tick; it
+// emits ONCE per resume, on the edge, because the transition's own completion
+// publish carries the [resuming]→awake flip. The registry re-check inside
+// publishSessionTransition shares m.mu with every kill's row removal, so the
+// edge can never land over a tombstone — and a row killed mid-resume is
+// removed before the next sweep tick would even ask.
+func (m *Manager) announceResumingEdge(repoID string, inst *session.Instance) {
+	if !inst.IsResuming() {
+		return
+	}
+	key := daemonInstanceKey(repoID, inst.Title)
+	m.mu.Lock()
+	if m.instances[key] != inst || m.resumingAnnounced[key] {
+		m.mu.Unlock()
+		return
+	}
+	if m.resumingAnnounced == nil {
+		m.resumingAnnounced = map[string]bool{}
+	}
+	m.resumingAnnounced[key] = true
+	m.mu.Unlock()
+	m.publishSessionTransition(repoID, inst)
+}
+
+// clearResumingAnnounce drops the edge memory so the next pause/resume cycle
+// announces afresh; called where the transition completes.
+func (m *Manager) clearResumingAnnounce(repoID string, inst *session.Instance) {
+	m.mu.Lock()
+	delete(m.resumingAnnounced, daemonInstanceKey(repoID, inst.Title))
+	m.mu.Unlock()
+}
+
 // ensureRemoteAwake is the daemon's resume gate (#5571 W11): every operation
 // that needs a session's remote calls it after resolving and refusing cheaply,
 // and proceeds only on nil. On an awake row it returns immediately; on a
@@ -350,17 +386,13 @@ func (m *Manager) ensureRemoteAwake(repoID string, inst *session.Instance) error
 			return nil
 		}
 		return persistInstanceData(repoID, i.ToInstanceData())
-	}, func(i *session.Instance) {
-		// The resume owner just marked the row resuming — publish it before
-		// resume_cmd's provider wait, since the completion event below lands
-		// only after resuming has already cleared and the sweep skips
-		// transitioning rows: without this edge a client shows [paused]
-		// through a whole cold resume.
-		m.publishSessionTransition(repoID, i)
 	})
 	if !(was || inst.PauseTransitioning() || inst.IsPaused()) {
 		return err
 	}
+	// The transition completed — drop the sweep's edge memory before the
+	// completion publish so a later cycle announces again.
+	m.clearResumingAnnounce(repoID, inst)
 	m.publishSessionTransition(repoID, inst)
 	return err
 }

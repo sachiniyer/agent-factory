@@ -234,12 +234,7 @@ type pauseTransition struct {
 // ctx bounds only the WAIT for an in-flight transition — resume_cmd itself
 // runs on hookResumeTimeout so an operation's abandoned client cannot
 // SIGKILL a provider resume mid-flight.
-//
-// started, when non-nil, runs once on the OWNING caller the moment the
-// transition's resuming flag goes up — before resume_cmd's provider wait —
-// so a daemon can publish the intermediate state to event-driven clients
-// that would otherwise show [paused] through a minutes-long cold resume.
-func (i *Instance) EnsureRemoteAwake(ctx context.Context, persist func(*Instance) error, started func(*Instance)) error {
+func (i *Instance) EnsureRemoteAwake(ctx context.Context, persist func(*Instance) error) error {
 	i.NoteExternalContact()
 	for {
 		i.pauseGateMu.Lock()
@@ -256,7 +251,7 @@ func (i *Instance) EnsureRemoteAwake(ctx context.Context, persist func(*Instance
 			transition := &pauseTransition{done: make(chan struct{})}
 			i.pauseGate = transition
 			i.pauseGateMu.Unlock()
-			err := i.resumeRemote(persist, started)
+			err := i.resumeRemote(persist)
 			i.pauseGateMu.Lock()
 			transition.err = err
 			close(transition.done)
@@ -560,7 +555,7 @@ func pauseWindowText(window time.Duration) string {
 // marker is cleared only after the transport answers — a resume whose rebind
 // fails keeps the row paused so the next op retries the whole transition,
 // which is what makes a cold worker's mid-resume failure self-healing.
-func (i *Instance) resumeRemote(persist func(*Instance) error, started func(*Instance)) error {
+func (i *Instance) resumeRemote(persist func(*Instance) error) error {
 	i.mu.Lock()
 	i.resuming = true
 	i.mu.Unlock()
@@ -569,14 +564,6 @@ func (i *Instance) resumeRemote(persist func(*Instance) error, started func(*Ins
 		i.resuming = false
 		i.mu.Unlock()
 	}()
-	// The transition is announced BEFORE resume_cmd's minutes-long provider
-	// wait: until now the row was only observable as paused, and the status
-	// sweep skips transitioning rows, so without this edge an event-driven
-	// client shows [paused] through the whole cold resume instead of the
-	// [resuming] the InstanceData projection already carries.
-	if started != nil {
-		started(i)
-	}
 
 	hooks, err := i.pauseHooks()
 	if err != nil {

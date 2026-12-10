@@ -369,10 +369,7 @@ func TestEnsureRemoteAwakeKillMidResumeNeverRepublishes(t *testing.T) {
 	require.NoError(t, os.WriteFile(goFile, []byte("go"), 0o644))
 
 	require.Error(t, <-done, "a resume that outlived its row reports the kill, not a success")
-	// Drain the hub: the only event this row may legitimately carry is the
-	// PRE-kill "resuming" edge — published while the row was alive, before
-	// the kill landed. Anything that lacks that edge's shape (resuming with
-	// the marker still set) was published over the tombstone.
+	// Drain the hub: nothing for this row may have been published.
 	resurrected := false
 	drain := time.After(300 * time.Millisecond)
 drainLoop:
@@ -381,12 +378,7 @@ drainLoop:
 		case ev := <-evCh:
 			var peek map[string]any
 			if json.Unmarshal(ev.Data, &peek) == nil {
-				if title, _ := peek["title"].(string); title != "ghost" {
-					continue
-				}
-				resuming, _ := peek["resuming"].(bool)
-				_, hasMarker := peek["paused"]
-				if !resuming || !hasMarker {
+				if title, _ := peek["title"].(string); title == "ghost" {
 					resurrected = true
 					break drainLoop
 				}
@@ -395,7 +387,7 @@ drainLoop:
 			break drainLoop
 		}
 	}
-	assert.False(t, resurrected, "session.updated over the tombstone resurrected the killed row")
+	assert.False(t, resurrected, "session.updated resurrected the killed row")
 	// And the row's record was not rewritten underneath the delete.
 	raw, err := config.LoadRepoInstances(fx.repoID)
 	require.NoError(t, err)
@@ -418,4 +410,56 @@ func TestStatusSweepShortCircuitsAPausedRow(t *testing.T) {
 	assert.True(t, inst.IsPaused(), "the sweep left the paused row paused")
 	assert.NotEqual(t, session.LiveLost, inst.GetLiveness(), "paused is never read as an outage")
 	assert.Equal(t, int32(0), srv.alive.Load(), "the sweep probed nothing on a paused row")
+}
+
+// A row inside resume_cmd's provider wait is invisible to the events plane
+// unless the sweep publishes the transition state — refreshInstanceStatus's
+// own skip is what hides it. The edge fires once per resume: the completion
+// publish carries the resuming→awake flip, and a killed row is removed before
+// it could ever be announced.
+func TestRefreshInstanceStatusPublishesTheResumingEdgeOnce(t *testing.T) {
+	fx := newIdlePauseFixture(t, "60ms", "exit 0", "exit 0")
+	srv := newCPUScriptServer(t, nil)
+	inst := fx.hookInstance(t, srv, "riser")
+	inst.SetStatusForTest(session.Ready)
+	inst.ReconcilePaused(&session.PausedData{Since: time.Now(), Reason: "idle for 15m"})
+	inst.ReconcileResuming(true)
+	key := daemonInstanceKey(fx.repoID, inst.Title)
+	m := &Manager{cfg: &config.Config{}, instances: map[string]*session.Instance{key: inst}, events: newEventsHub()}
+	subID, evCh := m.events.subscribe()
+	t.Cleanup(func() { m.events.unsubscribe(subID) })
+
+	m.refreshInstanceStatus(fx.repoID, inst)
+	m.refreshInstanceStatus(fx.repoID, inst) // a second transitioning tick stays silent
+	var got []map[string]any
+	drain := time.After(500 * time.Millisecond)
+drained:
+	for {
+		select {
+		case ev := <-evCh:
+			var peek map[string]any
+			require.NoError(t, json.Unmarshal(ev.Data, &peek))
+			got = append(got, peek)
+		case <-drain:
+			break drained
+		}
+	}
+	require.Len(t, got, 1, "the resuming edge publishes exactly once per transition")
+	assert.Equal(t, "riser", got[0]["title"])
+	assert.Equal(t, true, got[0]["resuming"])
+
+	// The transition's completion drops the edge memory, so the next
+	// pause/resume cycle announces afresh.
+	inst.ReconcileResuming(false)
+	m.clearResumingAnnounce(fx.repoID, inst)
+	inst.ReconcileResuming(true)
+	m.refreshInstanceStatus(fx.repoID, inst)
+	select {
+	case ev := <-evCh:
+		var peek map[string]any
+		require.NoError(t, json.Unmarshal(ev.Data, &peek))
+		assert.Equal(t, true, peek["resuming"], "a second cycle re-announces resuming")
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("no resuming edge on the second pause/resume cycle")
+	}
 }
