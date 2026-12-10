@@ -33,6 +33,7 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"net/http"
@@ -100,8 +101,9 @@ func (m *Manager) noteCreateDispatch(repoID string, data session.InstanceData, r
 
 // noteSendDispatch opens a dispatch on a live session that just took a
 // send-prompt from another session or a task — the "send-prompt from another
-// session" edge. Unlike the brief edge it never supersedes: steering a
-// mid-job worker keeps it inside the dispatch it is already owed.
+// session" edge, on the DeliverPrompt path. Unlike the brief edge it never
+// supersedes: steering a mid-job worker keeps it inside the dispatch it is
+// already owed.
 func (m *Manager) noteSendDispatch(repoID, title string, req DeliverPromptRequest) {
 	if req.SessionID == "" && !req.TaskOrigin && req.TaskID == "" {
 		return
@@ -109,6 +111,38 @@ func (m *Manager) noteSendDispatch(repoID, title string, req DeliverPromptReques
 	m.mu.Lock()
 	inst := m.instances[daemonInstanceKey(repoID, title)]
 	m.mu.Unlock()
+	m.openSendDispatch(repoID, inst)
+}
+
+// noteSendPromptDispatch is the same edge on the plain SendPrompt path — `af
+// sessions send-prompt` without --create never touches DeliverPrompt, so its
+// own hook lands the open here (Codex on #8254). The caller claim travels as
+// SendPromptRequest.SessionID, stamped by the CLI from its own pane the same
+// way create's is.
+func (m *Manager) noteSendPromptDispatch(repoID string, req SendPromptRequest) {
+	if req.SessionID == "" && !req.TaskOrigin && req.TaskID == "" {
+		return
+	}
+	var inst *session.Instance
+	m.mu.Lock()
+	if req.ID != "" {
+		for key, candidate := range m.instances {
+			rid, _ := splitDaemonInstanceKey(key)
+			if rid == repoID && candidate.ID == req.ID {
+				inst = candidate
+				break
+			}
+		}
+	} else {
+		inst = m.instances[daemonInstanceKey(repoID, req.Title)]
+	}
+	m.mu.Unlock()
+	m.openSendDispatch(repoID, inst)
+}
+
+// openSendDispatch records the send-prompt open on the resolved target —
+// idempotently: a session already mid-dispatch keeps the record it owes.
+func (m *Manager) openSendDispatch(repoID string, inst *session.Instance) {
 	if inst == nil || inst.ID == "" {
 		return
 	}
@@ -119,13 +153,16 @@ func (m *Manager) noteSendDispatch(repoID, title string, req DeliverPromptReques
 	})
 }
 
-// noteMailBriefs implements the re-dispatch edge: a type=message the
-// recipient's OWN report_to sent it is a new brief, so each recipient whose
-// effective report_to is the sender gets a fresh dispatch — any prior open
-// one closing as superseded. A brief to a session that reports elsewhere
-// touches nothing — including most human sends, since only a session whose
-// report_to IS `human` is re-dispatched by one.
-func (m *Manager) noteMailBriefs(repoID, fromAddr string, box *mailBox, recipients []string) {
+// briefRedisps computes the re-dispatches a type=message carries: each
+// recipient whose EFFECTIVE report_to is the sender gets a fresh dispatch —
+// any open one superseding — because a brief from report_to is a
+// re-dispatch, not traffic. The store writes them inside the same critical
+// section as the message (Store.AppendWithDispatches), so a worker can
+// never see the brief before its dispatch exists. A brief to a session
+// that reports elsewhere opens nothing — including most human sends, since
+// only a session whose report_to IS `human` is re-dispatched by one.
+func (m *Manager) briefRedisps(repoID, fromAddr string, recipients []string) []mail.Dispatch {
+	var out []mail.Dispatch
 	for _, r := range recipients {
 		m.mu.Lock()
 		inst := m.instances[daemonInstanceKey(repoID, r)]
@@ -137,13 +174,12 @@ func (m *Manager) noteMailBriefs(repoID, fromAddr string, box *mailBox, recipien
 		if m.effectiveReportTo(repoID, data) != fromAddr {
 			continue
 		}
-		if _, err := box.store.Redispatch(mail.Dispatch{
+		out = append(out, mail.Dispatch{
 			SessionID: inst.ID, Title: data.Title,
 			ReportTo: fromAddr, Via: mail.DispatchViaBrief,
-		}); err != nil {
-			log.WarningLog.Printf("mail dispatch: could not record re-dispatch for %q: %v", r, err)
-		}
+		})
 	}
+	return out
 }
 
 func (m *Manager) openDispatchFor(repoID string, d mail.Dispatch) {
@@ -168,13 +204,11 @@ func (s *controlServer) finishDispatchScoped(ctx context.Context, req FinishDisp
 	return s.finishDispatch(req, resp)
 }
 
-// finishDispatch closes the calling session's open dispatch and mails its
-// finish type to the effective report_to. Ordering is deliberate: the
-// dispatch closes BEFORE the message is appended. A crash between the two
-// loses the report (the worker retries and the report still lands, without
-// a dispatch to reference) — while the reverse order would leave an open
-// dispatch carrying a done it never referenced, and the sweep would later
-// send the coordinator a false "ended without reporting".
+// finishDispatch mails the calling session's finish type to the effective
+// report_to and closes its open dispatch — one store-level op
+// (Store.FinishWithReport) that appends the report BEFORE the close: a crash
+// mid-op leaves an open dispatch whose report exists (retry relinks it),
+// never a durable "done" close behind a report that never landed.
 func (s *controlServer) finishDispatch(req FinishDispatchRequest, resp *FinishDispatchResponse) error {
 	if err := s.requireStateMutationAdmission(); err != nil {
 		return err
@@ -209,31 +243,20 @@ func (s *controlServer) finishDispatch(req FinishDispatchRequest, resp *FinishDi
 		return err
 	}
 
-	report := mail.Message{
+	// The store's one-lock op: reply_to is stamped from the open dispatch,
+	// the report appends, then the dispatch closes — atomically, so the
+	// store's own refusals (validation, the unhandled cap) leave the
+	// dispatch open for the worker's corrected retry (Codex on #8254). A
+	// session holding none finishes with reply_to empty — the report still
+	// reaches report_to, just without a dispatch to reference.
+	stored, _, _, err := box.store.FinishWithReport(sessionID, string(msgType), mail.Message{
 		From:       caller.addr,
 		To:         reportTo,
 		Type:       msgType,
 		Recipients: []string{reportTo},
 		Body:       req.Summary,
 		Payload:    req.Payload,
-	}
-	// Validate BEFORE the close: an unappendable report (an over-large
-	// payload, a fixable mistake) must not consume the dispatch it was meant
-	// to close — the worker fixes the call and finishes again.
-	if err := mail.ValidateMessage(&report); err != nil {
-		return mailStoreError(err)
-	}
-	// Close the dispatch BEFORE the report append (ordering note above). A
-	// session holding none finishes with reply_to empty — the report still
-	// reaches report_to, just without a dispatch to reference.
-	closed, hasClosed, err := box.store.FinishDispatch(sessionID, string(msgType), "")
-	if err != nil {
-		return mailStoreError(err)
-	}
-	if hasClosed {
-		report.ReplyTo = closed.ID
-	}
-	stored, err := box.store.Append(report)
+	})
 	if err != nil {
 		return mailStoreError(err)
 	}
@@ -381,8 +404,17 @@ func (m *Manager) dispatchSessionState(repoID string, d mail.Dispatch) (endedRea
 	}
 	m.mu.Unlock()
 	if inst == nil {
-		// Kill removes the row: a dispatch's session leaving the tracked set
-		// is the ended transition the notice names.
+		// "Missing" is a kill only when the session's own record is gone too:
+		// a repo whose load the daemon skipped (#603) keeps rows off
+		// m.instances without ending them, and a row that failed to
+		// materialize is likewise absent in memory but present on disk. Both
+		// defer — the ended notice must wait for a view that actually saw the
+		// session leave, or a false "ended without reporting" fires on a
+		// still-running worker and permanently closes its dispatch (Codex on
+		// #8254). Kill REMOVES the row, so persisted-absence is the signal.
+		if m.dispatchRepoSkipped(repoID) || dispatchSessionPersisted(repoID, d.SessionID) {
+			return "", false
+		}
 		return "was killed", false
 	}
 	view := inst.LifecycleView()
@@ -400,6 +432,42 @@ func (m *Manager) dispatchSessionState(repoID string, d mail.Dispatch) (endedRea
 		return "", false
 	}
 	return "", view.Activity() == session.ActivityIdle
+}
+
+// dispatchRepoSkipped reports whether the repo's session view is flagged
+// incomplete — instances.json corrupted/unreadable or its rows failed to
+// materialize — so a dispatch's session missing from m.instances is not yet
+// evidence it ended.
+func (m *Manager) dispatchRepoSkipped(repoID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, sr := range m.skippedRepos {
+		if sr.RepoID == repoID {
+			return true
+		}
+	}
+	return false
+}
+
+// dispatchSessionPersisted reports whether the session's ROW still exists in
+// the repo's instances.json: the disk check a missing-in-memory session must
+// pass before "was killed" is honest. A read that fails is conservatively
+// "present" — an undecidable view must not mint a false ended notice.
+func dispatchSessionPersisted(repoID, sessionID string) bool {
+	raw, err := config.LoadRepoInstances(repoID)
+	if err != nil {
+		return true
+	}
+	var rows []session.InstanceData
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		return true
+	}
+	for _, r := range rows {
+		if r.ID == sessionID {
+			return true
+		}
+	}
+	return false
 }
 
 // sendDispatchEndedNotice mails the "ended without reporting" failure — a

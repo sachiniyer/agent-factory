@@ -242,6 +242,31 @@ func TestNoteSendDispatch_OpensOnlyForSessionOrTaskSenders(t *testing.T) {
 	assert.Equal(t, d.ID, d3.ID, "steering a mid-job lane keeps its dispatch")
 }
 
+// The plain SendPrompt path (af sessions send-prompt without --create)
+// carries the same claim and opens the same dispatch — including when the
+// target is addressed by stable ID (broadcast/web shape).
+func TestNoteSendPromptDispatch_PlainSendOpens(t *testing.T) {
+	f := newMailFixture(t)
+
+	// Claim-less send: no dispatch.
+	f.mgr.noteSendPromptDispatch(f.repoA, SendPromptRequest{Title: "peer", RepoID: f.repoA})
+	f.assertNoDispatch(t, f.repoA, f.peer.ID)
+
+	// Session-claimed send by title.
+	f.mgr.noteSendPromptDispatch(f.repoA, SendPromptRequest{Title: "peer", RepoID: f.repoA, SessionID: f.me.ID})
+	d := f.mustDispatch(t, f.repoA, f.peer.ID)
+	assert.Equal(t, mail.DispatchViaSendPrompt, d.Via)
+
+	// By stable ID (broadcast/web shape).
+	f.mgr.noteSendPromptDispatch(f.repoA, SendPromptRequest{ID: f.lurker.ID, RepoID: f.repoA, SessionID: f.me.ID})
+	d2 := f.mustDispatch(t, f.repoA, f.lurker.ID)
+	assert.Equal(t, mail.DispatchViaSendPrompt, d2.Via)
+
+	// Unknown target ID: nothing opens.
+	f.mgr.noteSendPromptDispatch(f.repoA, SendPromptRequest{ID: "ghost-id", RepoID: f.repoA, SessionID: f.me.ID})
+	f.assertNoDispatch(t, f.repoA, "ghost-id")
+}
+
 func (f *mailFixture) mustDispatch(t *testing.T, repoID, sessionID string) mail.Dispatch {
 	t.Helper()
 	box, err := f.mgr.mailStoreFor(repoID)
@@ -384,6 +409,55 @@ func TestSweepDispatchNotices_IdleOnce(t *testing.T) {
 	}, &resp))
 	assert.Equal(t, d.ID, resp.ReplyTo)
 	assert.Empty(t, box.store.OpenDispatches())
+}
+
+// THE DEFERRAL RULE (Codex on #8254): a session missing from m.instances is
+// only "was killed" when the persisted row is gone too AND the repo's view is
+// complete. A skipped repo (corrupted/unreadable load) or a still-persisted
+// row that failed to materialize must DEFER the ended notice — a false
+// "ended" on a live worker permanently closes its dispatch.
+func TestSweepDispatchNotices_SkippedOrUnmaterializedDefers(t *testing.T) {
+	f := newMailFixture(t)
+	worker := f.mkReportSession(t, f.repoA, "worker", "me")
+	f.persistRows(t, f.repoA, f.me, f.peer, f.lurker, worker)
+	f.openDispatch(t, f.repoA, worker, "me", mail.DispatchViaCreate)
+
+	// Case 1: row still persisted, instance dropped from memory (failed to
+	// materialize) — defer, dispatch stays open, no notice.
+	f.dropSession(f.repoA, "worker")
+	f.mgr.sweepDispatchNotices()
+	assert.Empty(t, f.mailTo(t, f.repoA, "me"), "persisted row still exists — must defer, not report ended")
+	f.mustDispatch(t, f.repoA, worker.ID)
+
+	// Case 2: row removed from disk too — the genuine kill.
+	f.persistRows(t, f.repoA, f.me, f.peer, f.lurker) // worker no longer persisted
+	f.mgr.sweepDispatchNotices()
+	msgs := f.mailTo(t, f.repoA, "me")
+	require.Len(t, msgs, 1, "once the row is gone, the ended notice fires")
+	assert.Equal(t, mail.TypeFailed, msgs[0].Type)
+}
+
+func TestSweepDispatchNotices_SkippedRepoDefers(t *testing.T) {
+	f := newMailFixture(t)
+	worker := f.mkReportSession(t, f.repoA, "worker", "me")
+	f.openDispatch(t, f.repoA, worker, "me", mail.DispatchViaCreate)
+
+	// Repo flagged skipped (corrupted load) + instance absent → defer.
+	f.dropSession(f.repoA, "worker")
+	f.mgr.mu.Lock()
+	f.mgr.skippedRepos = []SkippedRepo{{RepoID: f.repoA, Reason: SkippedRepoReasonCorruptedInstancesJSON}}
+	f.mgr.mu.Unlock()
+	f.mgr.sweepDispatchNotices()
+	assert.Empty(t, f.mailTo(t, f.repoA, "me"), "a skipped repo's missing rows are not kills")
+	f.mustDispatch(t, f.repoA, worker.ID)
+
+	// Once the view is complete again and the row is genuinely gone, the
+	// notice fires.
+	f.mgr.mu.Lock()
+	f.mgr.skippedRepos = nil
+	f.mgr.mu.Unlock()
+	f.mgr.sweepDispatchNotices()
+	assert.Len(t, f.mailTo(t, f.repoA, "me"), 1)
 }
 
 // Activity resets the clock: an idle streak followed by work must restart

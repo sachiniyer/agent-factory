@@ -554,7 +554,18 @@ func (s *controlServer) sendMail(req SendMailRequest, resp *SendMailResponse) er
 	if err != nil {
 		return err
 	}
-	stored, err := box.store.Append(mail.Message{
+	// The re-dispatch edge (#8235 PR 4): a type=message a recipient's own
+	// report_to sent is a new brief — it opens a fresh dispatch on that
+	// session, superseding any open one, so a lane can be reused. `human` is
+	// no exception: a session reporting to the operator is dispatched the
+	// same way. The dispatch records ride the SAME store call as the
+	// message: a worker waiting on CheckMail (or polling) must never see a
+	// brief whose dispatch is not yet written (Codex on #8254).
+	var redisps []mail.Dispatch
+	if msgType == mail.TypeMessage {
+		redisps = s.manager.briefRedisps(caller.repoID, caller.addr, recipients)
+	}
+	stored, err := box.store.AppendWithDispatches(mail.Message{
 		From:       caller.addr, // stamped, never req.From
 		To:         req.To,
 		Type:       msgType,
@@ -563,19 +574,11 @@ func (s *controlServer) sendMail(req SendMailRequest, resp *SendMailResponse) er
 		Body:       req.Body,
 		ReplyTo:    req.ReplyTo,
 		Payload:    req.Payload,
-	})
+	}, redisps)
 	if err != nil {
 		return mailStoreError(err)
 	}
 	s.manager.mailSignal(caller.repoID)
-	// The re-dispatch edge (#8235 PR 4): a type=message a recipient's own
-	// report_to sent is a new brief — it opens a fresh dispatch on that
-	// session, superseding any open one, so a lane can be reused. `human` is
-	// no exception: a session reporting to the operator is dispatched the
-	// same way.
-	if msgType == mail.TypeMessage {
-		s.manager.noteMailBriefs(caller.repoID, caller.addr, box, recipients)
-	}
 	resp.ID = stored.ID
 	resp.To = stored.To
 	resp.From = stored.From

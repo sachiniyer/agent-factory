@@ -6,6 +6,7 @@ package mail
 // covered by store_test.go; these cover the dispatch index's own rules.
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -226,6 +227,99 @@ func TestDispatchEventsSurviveCompaction(t *testing.T) {
 	again, err := s2.NoteDispatchNotice(closedSess.ID, DispatchNoticeEnded, "dup")
 	require.NoError(t, err)
 	assert.False(t, again)
+}
+
+// The store's one-lock finish (Codex on #8254): the report carries the open
+// dispatch's id, the close records the report's id, and a store-side refusal
+// — an over-cap mailbox, a bad payload — leaves the dispatch OPEN for the
+// corrected retry. A finish with no open dispatch still lands the report.
+func TestFinishWithReport(t *testing.T) {
+	dir := t.TempDir()
+	s := openAt(t, dir, time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC))
+	d := openTestDispatch(t, s, "sid-w1", "w1", "coord", DispatchViaCreate)
+
+	stored, closed, hasClosed, err := s.FinishWithReport("sid-w1", string(TypeDone), Message{
+		From: "w1", To: "coord", Recipients: []string{"coord"},
+		Type: TypeDone, Body: "shipped",
+	})
+	require.NoError(t, err)
+	require.True(t, hasClosed)
+	assert.Equal(t, d.ID, stored.ReplyTo, "the report references the dispatch")
+	assert.Equal(t, stored.ID, closed.FinishMessageID, "the close references the report")
+	assert.Equal(t, string(TypeDone), closed.Finish)
+	assert.Empty(t, s.OpenDispatches())
+
+	// No open dispatch: the report still lands, unlinked.
+	stored, _, hasClosed, err = s.FinishWithReport("sid-w1", string(TypeFailed), Message{
+		From: "w1", To: "coord", Recipients: []string{"coord"},
+		Type: TypeFailed, Body: "gave up",
+	})
+	require.NoError(t, err)
+	assert.False(t, hasClosed)
+	assert.Empty(t, stored.ReplyTo)
+}
+
+func TestFinishWithReport_RefusalsLeaveDispatchOpen(t *testing.T) {
+	dir := t.TempDir()
+	s := openAt(t, dir, time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC))
+	d := openTestDispatch(t, s, "sid-w1", "w1", "coord", DispatchViaCreate)
+	before := len(s.List(ListFilter{}))
+
+	// Cap refusal.
+	s.unhandled = MaxUnhandledMessages
+	_, _, _, err := s.FinishWithReport("sid-w1", string(TypeDone), Message{
+		From: "w1", To: "coord", Recipients: []string{"coord"}, Type: TypeDone,
+	})
+	require.ErrorIs(t, err, ErrUnhandledCap)
+	got, ok := s.OpenDispatchForSession("sid-w1")
+	require.True(t, ok)
+	assert.Equal(t, d.ID, got.ID, "a refused report must not consume the dispatch")
+	assert.Len(t, s.List(ListFilter{}), before, "no report landed")
+	s.unhandled = 0
+
+	// Validation refusal — payload that is not a JSON object.
+	_, _, _, err = s.FinishWithReport("sid-w1", string(TypeDone), Message{
+		From: "w1", To: "coord", Recipients: []string{"coord"}, Type: TypeDone,
+		Payload: json.RawMessage("[1]"),
+	})
+	require.ErrorIs(t, err, ErrPayloadNotObject)
+	got, ok = s.OpenDispatchForSession("sid-w1")
+	require.True(t, ok)
+	assert.Equal(t, d.ID, got.ID)
+	assert.Len(t, s.List(ListFilter{}), before)
+}
+
+// The re-dispatch edge's atomic form: the brief and the new dispatch are
+// visible together — the message is readable AND the superseded dispatch is
+// closed in the same store read, because both wrote under one lock.
+func TestAppendWithDispatches(t *testing.T) {
+	dir := t.TempDir()
+	s := openAt(t, dir, time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC))
+	first := openTestDispatch(t, s, "sid-w1", "w1", "coord", DispatchViaCreate)
+
+	stored, err := s.AppendWithDispatches(testMessage(), []Dispatch{
+		{SessionID: "sid-w1", Title: "w1", ReportTo: "coord", Via: DispatchViaBrief},
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, stored.ID)
+
+	open := s.OpenDispatches()
+	require.Len(t, open, 1)
+	assert.NotEqual(t, first.ID, open[0].ID, "the brief superseded the open dispatch")
+	assert.Equal(t, DispatchViaBrief, open[0].Via)
+
+	// A refused message carries no dispatch records at all.
+	second := open[0]
+	_, err = s.AppendWithDispatches(Message{
+		From: "coord", To: "w1", Recipients: []string{"w1"},
+		Type: TypeMessage, Payload: json.RawMessage("nope"),
+	}, []Dispatch{
+		{SessionID: "sid-w1", Title: "w1", ReportTo: "coord", Via: DispatchViaBrief},
+	})
+	require.Error(t, err)
+	cur, ok := s.OpenDispatchForSession("sid-w1")
+	require.True(t, ok)
+	assert.Equal(t, second.ID, cur.ID, "a refused brief must not supersede or reopen")
 }
 
 func TestValidateDispatchOpenRefusesMissingPieces(t *testing.T) {

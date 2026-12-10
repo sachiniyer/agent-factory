@@ -181,8 +181,10 @@ func (s *Store) applyDispatchEvent(line []byte) {
 
 // appendDispatchEvent writes and indexes one dispatch line. It shares
 // appendLine's durability contract: a record that landed in full is indexed
-// even when its fsync failed, so a later torn-tail recovery never disagrees
-// with the file about what exists.
+// even when its fsync failed — the file already holds the complete line a
+// later Open would load, so the index must not disagree with the file about
+// what exists. applyDispatchEvent is exactly load's fold, so the write path
+// and the read path can never index the same line differently.
 func (s *Store) appendDispatchEvent(ev dispatchEvent) error {
 	line, err := json.Marshal(ev)
 	if err != nil {
@@ -192,6 +194,7 @@ func (s *Store) appendDispatchEvent(ev dispatchEvent) error {
 	if werr != nil && !landed {
 		return werr
 	}
+	s.applyDispatchEvent(line)
 	return werr
 }
 
@@ -240,6 +243,11 @@ func (s *Store) OpenDispatch(d Dispatch) (stored Dispatch, opened bool, err erro
 func (s *Store) Redispatch(d Dispatch) (Dispatch, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.redispatchLocked(d)
+}
+
+// redispatchLocked is Redispatch under a caller-held s.mu.
+func (s *Store) redispatchLocked(d Dispatch) (Dispatch, error) {
 	if err := validateDispatchOpen(d); err != nil {
 		return Dispatch{}, err
 	}
@@ -266,11 +274,7 @@ func (s *Store) recordDispatchOpen(d Dispatch) (Dispatch, error) {
 	}); err != nil {
 		return Dispatch{}, err
 	}
-	stored := d
-	s.dispatches[stored.ID] = &stored
-	s.dispatchOrder = append(s.dispatchOrder, &stored)
-	s.openBySession[stored.SessionID] = stored.ID
-	return stored, nil
+	return *s.dispatches[d.ID], nil
 }
 
 // FinishDispatch closes the session's open dispatch as one of the worker's
@@ -303,23 +307,16 @@ func (s *Store) CloseDispatch(dispatchID, finish, messageID string) (Dispatch, b
 	return closed, err == nil, err
 }
 
-// recordDispatchClose appends the dispatch_end event and marks the record
-// closed in the index.
+// recordDispatchClose appends the dispatch_end event; applyDispatchEvent
+// inside it marks the index's record closed — including on the
+// landed-but-unsynced error return, which returns *d still closed.
 func (s *Store) recordDispatchClose(d *Dispatch, finish, messageID string) (Dispatch, error) {
 	at := s.now().UTC()
-	if err := s.appendDispatchEvent(dispatchEvent{
+	err := s.appendDispatchEvent(dispatchEvent{
 		V: logVersion, Kind: kindDispatchEnd, ID: d.ID,
 		Finish: finish, MessageID: messageID, At: at,
-	}); err != nil {
-		return *d, err
-	}
-	d.ClosedAt = at
-	d.Finish = finish
-	d.FinishMessageID = messageID
-	if s.openBySession[d.SessionID] == d.ID {
-		delete(s.openBySession, d.SessionID)
-	}
-	return *d, nil
+	})
+	return *d, err
 }
 
 // OpenDispatchForSession returns the session's open dispatch, if it holds one.
@@ -378,17 +375,85 @@ func (s *Store) NoteDispatchNotice(dispatchID, notice, messageID string) (bool, 
 		V: logVersion, Kind: kindDispatchNotice, ID: dispatchID,
 		Notice: notice, MessageID: messageID, At: at,
 	}); err != nil {
-		return false, err
-	}
-	switch notice {
-	case DispatchNoticeEnded:
-		d.EndedNoticeID = messageID
-		d.EndedNoticeAt = at
-	case DispatchNoticeIdle:
-		d.IdleNoticeID = messageID
-		d.IdleNoticeAt = at
+		// A landed-but-unsynced mark is still indexed (appendDispatchEvent's
+		// contract): report whether the mark holds so the daemon's error
+		// handling never double-reads "recorded" as "unrecorded".
+		return d.noticeMarked(notice), err
 	}
 	return true, nil
+}
+
+// noticeMarked reports whether the index record already carries the notice —
+// the read appendDispatchEvent's own fold just made current.
+func (d *Dispatch) noticeMarked(notice string) bool {
+	switch notice {
+	case DispatchNoticeEnded:
+		return d.EndedNoticeID != ""
+	case DispatchNoticeIdle:
+		return d.IdleNoticeID != ""
+	}
+	return false
+}
+
+// AppendWithDispatches appends a message AND the dispatch records that ride
+// it — the re-dispatch edge's atomic form (#8235 PR 4): a brief must become
+// visible to its worker only WITH its new dispatch already recorded, under
+// the same lock CheckMail's read and FinishDispatch take. Otherwise a worker
+// racing the gap could see the brief, call done, and finish the superseded
+// dispatch (or nothing) before the new one exists. Each d supersedes its
+// session's open dispatch and opens anew — Redispatch's fold, batched under
+// one lock. The message lands first; a crash between it and a dispatch
+// record leaves a readable brief whose supersede may lag, never an open
+// dispatch for a brief that does not exist.
+func (s *Store) AppendWithDispatches(m Message, ds []Dispatch) (Message, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stored, err := s.appendMessageLocked(m)
+	if err != nil {
+		return Message{}, err
+	}
+	var werr error
+	for _, d := range ds {
+		if _, rerr := s.redispatchLocked(d); rerr != nil && werr == nil {
+			werr = rerr
+		}
+	}
+	return stored, werr
+}
+
+// FinishWithReport is the completion contract's one-lock form: it stamps
+// reply_to with the session's open dispatch, appends the report, then closes
+// that dispatch as `finish` carrying the report's id — all under s.mu, so
+// the store's OWN refusals (validation, the unhandled cap) land BEFORE the
+// close and leave the dispatch open for the worker's corrected retry. A
+// session holding no open dispatch still reports — hasClosed false, reply_to
+// empty.
+//
+// The report appends BEFORE the close on purpose: a crash after its fsync
+// but inside the close leaves an open dispatch whose report exists (the
+// worker finishes again and the link lands); the reverse order would close
+// `done` and then risk losing the report itself, which no retry can recover.
+func (s *Store) FinishWithReport(sessionID, finish string, m Message) (stored Message, closed Dispatch, hasClosed bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if id, ok := s.openBySession[sessionID]; ok {
+		m.ReplyTo = id
+	}
+	stored, err = s.appendMessageLocked(m)
+	if err != nil {
+		return Message{}, Dispatch{}, false, err
+	}
+	id, ok := s.openBySession[sessionID]
+	if !ok {
+		return stored, Dispatch{}, false, nil
+	}
+	closed, err = s.recordDispatchClose(s.dispatches[id], finish, stored.ID)
+	if err != nil {
+		// The report is durable — a landed-but-unsynced close is already
+		// indexed closed, an unlanded one stays open for the retry.
+		return stored, closed, !closed.Open(), err
+	}
+	return stored, closed, true, nil
 }
 
 // rewriteDispatchEvents folds the index's dispatch records back into the

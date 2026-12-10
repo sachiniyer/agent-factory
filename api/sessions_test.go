@@ -367,6 +367,9 @@ func TestSessionsAttach_HonorsRepoScoping(t *testing.T) {
 func TestSessionsSendPrompt_HonorsRepoScoping(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	// A send-prompt claims the calling pane's session (#8235 PR 4): run as a
+	// sessionless caller regardless of where the suite executes.
+	t.Setenv("TMUX", "")
 
 	// Repo A is a real git repo so resolveRepoID(--repo) can compute its ID
 	// the same way the running CLI would.
@@ -793,9 +796,12 @@ func TestSessionsTabDelete_SurfacesDaemonError(t *testing.T) {
 
 // resetBroadcastFlags clears the send-prompt broadcast flags before a test and
 // restores their prior values on cleanup, so package-level flag state never
-// leaks between tests.
+// leaks between tests. TMUX is cleared like resetSendPromptState does (#8235):
+// a broadcast claims the calling pane's session, and a suite run inside an af
+// pane must not resolve the real caller.
 func resetBroadcastFlags(t *testing.T) {
 	t.Helper()
+	t.Setenv("TMUX", "")
 	prevAll := sendPromptAllFlag
 	prevAllRepos := sendPromptAllReposFlag
 	prevCreate := sendPromptCreateFlag

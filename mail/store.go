@@ -380,7 +380,14 @@ func appendBytes(path string, rec []byte) error {
 func (s *Store) Append(m Message) (Message, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.appendMessageLocked(m)
+}
 
+// appendMessageLocked is Append under a caller-held s.mu — the shared body
+// the compound store ops (AppendWithDispatches, FinishWithReport) run inside
+// their own critical sections so a message and the dispatch records riding
+// it commit atomically for any reader.
+func (s *Store) appendMessageLocked(m Message) (Message, error) {
 	if err := validateMessage(&m); err != nil {
 		return Message{}, err
 	}
@@ -615,12 +622,6 @@ func syncNewDirEntries(dir string, syncDirFn func(string) error) error {
 	}
 	return nil
 }
-
-// ValidateMessage enforces the store's bounds without appending — the
-// FinishDispatch caller's preflight: it must refuse an unappendable report
-// BEFORE closing the dispatch, or a fixable mistake (an over-large payload)
-// would consume the record it meant to close.
-func ValidateMessage(m *Message) error { return validateMessage(m) }
 
 // validateMessage enforces the bounds before anything is stored. Every
 // refusal carries a typed error the RPC layer can map (api.md's error
