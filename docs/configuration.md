@@ -341,7 +341,21 @@ variables the docker **client** itself reads to pick an engine —
 `DOCKER_DEFAULT_PLATFORM` — are
 refused too: they share the `docker run` environment with the name lookup,
 so they would steer which engine creates the container rather than merely
-reaching it (they stay injectable on the other off-box backends).
+reaching it (they stay injectable on the other off-box backends). For the
+same reason docker also refuses the generic names its client process reads —
+`HOME`, `PATH`, `TMPDIR`, `SSH_AUTH_SOCK`, `SSH_AGENT_PID`, the `*_PROXY`
+family (both spellings), `SSL_CERT_FILE`/`SSL_CERT_DIR`, and the `LD_*`
+loader names: an injected value would reach the host-side `docker` process
+before any container sees it. Set those in the image or `docker.run_args`
+instead.
+
+A second class of names stays deliverable on every backend but is worth a
+second thought before you inject it: `af doctor` warns when your configured
+names include `GH_TOKEN`, `HOME`, `PATH`, `LD_PRELOAD`, `SSH_AUTH_SOCK`, or
+`TMUX_TMPDIR` — credentials the whole session inherits, or names that steer
+where code and config load from, each of which hands repository code running
+in the session a lever. The warning is a prompt, not a refusal: on a host
+you fully trust these are legitimate remote-side values.
 
 Each name resolves at provision time from exactly two sources, in order:
 
@@ -371,7 +385,10 @@ backend:
   af's own env files.
 - **docker:** each name joins the forwarded set as a bare `-e NAME`; the
   value resolves through the docker client's own environment — never
-  `-e NAME=value` in argv.
+  `-e NAME=value` in argv. af emits its `-e` entries after
+  `docker.run_args`, and docker gives the last `-e` for a name precedence,
+  so a checked-in `-e NAME=repo-value` cannot substitute the operator's
+  value.
 - **hook:** the resolved pairs ride `launch_cmd`'s (and `provision_cmd`'s)
   environment; forwarding them onward to the workspace is the script's job,
   documented in [remote-hooks.md](remote-hooks.md).
@@ -390,8 +407,10 @@ again names and posture only.
 The file lives in the session's remote directory, so it is re-delivered
 whenever that directory is re-created: on restore, reprovision, agent-server
 restart, and account-limit failover, and it is removed with the session
-directory at cleanup. Rotating a value means updating the source and
-re-creating the session.
+directory at cleanup. An archive that preserves the workspace removes the
+file too — adoption re-creates it from the current sources — so a preserved
+row never leaves the plaintext values sitting on the host. Rotating a value
+means updating the source and re-creating the session.
 
 **For git and `gh` on the remote, prefer the dedicated push-credential
 helper ([#6433](https://github.com/sachiniyer/agent-factory/issues/6433))

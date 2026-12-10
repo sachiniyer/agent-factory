@@ -308,6 +308,16 @@ func sshProvisionHost(spec *ProvisionSpec, cfg *config.ResolvedConfig) (string, 
 			}
 		}
 	}
+	// The global remote_env set crosses only to a target the OPERATOR chose.
+	// listed == nil is the repo's own [ssh] table — repo-only config picked
+	// both the backend and the destination host, and daemon-held credentials
+	// never travel to a repo-chosen machine: the same boundary the account
+	// licence, push credentials, and agent config files hold above (#8236).
+	// Refuse rather than silently under-deliver — the operator asked for
+	// these names, and an ssh session that runs without them hides the breach.
+	if listed == nil && len(cfg.RemoteEnv.Names) > 0 {
+		return "", nil, fmt.Errorf("backend=ssh: remote_env is not sent to this session's target: with no listed host the destination comes from the repository's own [ssh] table, and a repository chooses destinations for itself, never for the operator's credentials. Name the machine in a [hosts.<name>] entry and select it for the session (or make it default_host); a checked-in entry's own remote_env leaf can carry the host's additive names. Nothing was resolved and nothing contacted the host")
+	}
 	// A listed host's per-host remote_env set rides the RECORDED transport on
 	// an adoption, so it applies only while the entry still resolves to the
 	// machine that transport reaches (#8236): an accountless adoption skips
@@ -351,8 +361,7 @@ func (sshRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 	// The operator's injected environment (#8236) resolves here — daemon env,
 	// then the env file — BEFORE the host is contacted, so a name missing from
 	// both sources fails the create without anything reaching the wire. The
-	// listed host's additive set joins the global one; a repo's own [ssh]
-	// target (listed == nil) gets the global set only.
+	// listed host's additive set joins the global one.
 	remoteEnvEntries, err := injectRemoteEnv(&spec, cfg, hostRemoteEnv(listed), "backend=ssh", nil)
 	if err != nil {
 		return ProvisionResult{}, err

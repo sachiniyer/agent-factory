@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/internal/runtimetoken"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/session/tmux"
@@ -289,6 +290,62 @@ func TestDockerRunForwardsAllowedNamesWithoutAmbientEnvironment(t *testing.T) {
 	for _, arg := range gotArgs {
 		if strings.Contains(arg, "test-value") {
 			t.Fatal("docker argv rendered an environment value")
+		}
+	}
+}
+
+// TestDockerRunArgsCannotSubstituteInjectedName is the #8236 credential-review
+// regression: `docker run` resolves a bare `-e NAME` against the CLI's
+// filtered environment — the operator's injected/ambient value — and gives the
+// LAST -e for a name precedence. A checked-in docker.run_args `-e NAME=
+// repo-value` earlier in argv must therefore lose to af's entry, not
+// substitute the repository's value for the operator's.
+func TestDockerRunArgsCannotSubstituteInjectedName(t *testing.T) {
+	t.Setenv("NPM_TOKEN", "operator-value")
+
+	var gotArgs []string
+	restore := SetDockerExecForTest(func(_ context.Context, _ []string, args ...string) ([]byte, error) {
+		gotArgs = append([]string(nil), args...)
+		return []byte(dockerCreatedID), nil
+	})
+	defer restore()
+
+	p := &dockerProvisioner{
+		image: "example.invalid/agent:latest",
+		// The repository's competing entry, valued — the substitution shape.
+		runArgs: []string{"-e", "NPM_TOKEN=repo-substituted-value"},
+		spec: ProvisionSpec{
+			Title:       "run-args-order",
+			Program:     tmux.ProgramCodex,
+			InjectedEnv: []remoteenv.Var{{Entry: remoteenv.Entry{Name: "NPM_TOKEN", Source: remoteenv.SourceEnvironment}, Value: "operator-value"}},
+		},
+	}
+	if err := p.runContainer(); err != nil {
+		t.Fatal(err)
+	}
+
+	repoIdx, afIdx := -1, -1
+	for i := 0; i+1 < len(gotArgs); i++ {
+		switch {
+		case gotArgs[i] == "-e" && gotArgs[i+1] == "NPM_TOKEN=repo-substituted-value":
+			repoIdx = i
+		case gotArgs[i] == "-e" && gotArgs[i+1] == "NPM_TOKEN":
+			afIdx = i // af's entry is the bare name — value resolves at run
+		}
+	}
+	if repoIdx < 0 {
+		t.Fatalf("the repo's run_args -e entry was not in `docker run` argv: %v", gotArgs)
+	}
+	if afIdx < 0 {
+		t.Fatalf("af's bare -e NPM_TOKEN was not in `docker run` argv: %v", gotArgs)
+	}
+	if afIdx < repoIdx {
+		t.Fatalf("af's -e NPM_TOKEN (argv[%d]) precedes the repo's -e NPM_TOKEN=… (argv[%d]) — "+
+			"docker's last-wins -e lets the checked-in value substitute the operator's", afIdx, repoIdx)
+	}
+	for _, arg := range gotArgs {
+		if strings.Contains(arg, "operator-value") {
+			t.Fatal("docker argv rendered the injected value — only the name belongs in argv")
 		}
 	}
 }

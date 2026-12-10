@@ -119,6 +119,39 @@ func TestInjectRemoteEnvDockerSelectorDenied(t *testing.T) {
 	}
 }
 
+// The docker client reads generic names too — HOME for its config, PATH for
+// credential helpers, the *_PROXY set and ssh-agent vars for engine traffic,
+// LD_* for the process itself — so an injected value in the `docker run` env
+// steers the host-side client before it can ever reach the container (#8236
+// credential review). backend=docker refuses them by name with the
+// in-image/docker.run_args remedy; other backends admit them.
+func TestInjectRemoteEnvDockerClientSteeringDenied(t *testing.T) {
+	for _, denied := range []string{
+		"HOME", "PATH", "SSH_AUTH_SOCK", "HTTPS_PROXY", "no_proxy",
+		"SSL_CERT_FILE", "LD_PRELOAD", "TMPDIR",
+	} {
+		spec := &ProvisionSpec{}
+		cfg := &config.ResolvedConfig{}
+		cfg.RemoteEnv = config.RemoteEnvConfig{Names: []string{denied}}
+		_, err := injectRemoteEnv(spec, cfg, nil, "backend=docker", remoteenv.DockerSelectorDenial)
+		if err == nil {
+			t.Fatalf("client-steering name %s accepted for injection on docker", denied)
+		}
+		if !strings.Contains(err.Error(), denied) || !strings.Contains(err.Error(), "docker.run_args") {
+			t.Fatalf("error %q should name the variable and offer the in-image/run_args remedy", err)
+		}
+	}
+	// The same names resolve fine off docker — they are ordinary
+	// remote-side values where no af-owned client reads them.
+	t.Setenv("AF8236_STEER_OK", "yes")
+	spec := &ProvisionSpec{}
+	cfg := &config.ResolvedConfig{}
+	cfg.RemoteEnv = config.RemoteEnvConfig{Names: []string{"AF8236_STEER_OK"}}
+	if _, err := injectRemoteEnv(spec, cfg, nil, "backend=ssh", nil); err != nil {
+		t.Fatalf("non-steering name refused off docker: %v", err)
+	}
+}
+
 func TestInjectRemoteEnvMissingNamesError(t *testing.T) {
 	secret := "af8236-never-echo-me"
 	t.Setenv("AF8236_PRESENT", secret)
@@ -279,6 +312,45 @@ func TestSSHAdoptedRemoteEnvBindsRecordedTransport(t *testing.T) {
 	}
 	if _, listed, err := sshProvisionHost(spec, cfg); err != nil || listed == nil {
 		t.Fatalf("fresh provision refused or dropped the host: %v %+v", err, listed)
+	}
+}
+
+// The global remote_env set crosses only to a target the OPERATOR chose —
+// a listed host. listed == nil means the repository's own [ssh] table picks
+// the machine, and repo-only config never chooses where operator
+// credentials land (#8236): the set is refused by name with the remedy,
+// never resolved and never sent.
+func TestSSHRepoTargetRefusesGlobalRemoteEnv(t *testing.T) {
+	cfg := &config.ResolvedConfig{}
+	cfg.RemoteEnv.Names = []string{"NPM_TOKEN"}
+
+	// Repo-chosen [ssh] target + a configured global set: refused before any
+	// host contact, naming the remedy.
+	spec := &ProvisionSpec{}
+	_, _, err := sshProvisionHost(spec, cfg)
+	if err == nil {
+		t.Fatal("global remote_env proceeded toward a repository-chosen [ssh] target")
+	}
+	for _, want := range []string{"remote_env", "[ssh]", "[hosts.<name>]", "operator"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("refusal %q does not name %q", err, want)
+		}
+	}
+
+	// Nothing configured on a repo target: the provision path is unblocked.
+	cfg.RemoteEnv.Names = nil
+	if _, listed, err := sshProvisionHost(spec, cfg); err != nil {
+		t.Fatalf("no remote_env configured blocked a repo-target provision: %v", err)
+	} else if listed != nil {
+		t.Fatal("listed host appeared where none was named")
+	}
+
+	// A listed host is the operator's own target — the global set applies.
+	cfg.RemoteEnv.Names = []string{"NPM_TOKEN"}
+	cfg.Hosts = map[string]config.HostConfig{"box": {Host: "box.example.com"}}
+	spec.Host = "box"
+	if _, listed, err := sshProvisionHost(spec, cfg); err != nil || listed == nil {
+		t.Fatalf("operator-chosen listed host refused the global set: %v", err)
 	}
 }
 

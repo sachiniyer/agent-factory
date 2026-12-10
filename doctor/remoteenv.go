@@ -78,7 +78,7 @@ func checkRemoteEnv(report *Report, cfg *config.Config) {
 			envSet[name] = struct{}{}
 		}
 	}
-	var envSrc, fileSrc, missing []string
+	var envSrc, fileSrc, missing, dangerous []string
 	for _, name := range names {
 		if _, ok := envSet[name]; ok {
 			envSrc = append(envSrc, name)
@@ -87,6 +87,18 @@ func checkRemoteEnv(report *Report, cfg *config.Config) {
 		} else {
 			missing = append(missing, name)
 		}
+		if reason, ok := remoteenv.DangerousInjectedNames[name]; ok {
+			dangerous = append(dangerous, name+" ("+reason+")")
+		}
+	}
+	if len(dangerous) > 0 {
+		// A WARN, not a refusal: these names steer credentials or code
+		// loading for everything repository code can reach in the session,
+		// but each is also a legitimate value on a host the operator trusts
+		// (#8236 credential review). Names only — never a value.
+		report.Warn(sectionRemote, "remote_env dangerous names",
+			strings.Join(dangerous, " · "),
+			"drop the name unless the sandbox/host is fully trusted — anything repository code runs there inherits it", false)
 	}
 	summary := fmt.Sprintf("%d name(s)", len(names))
 	var sources []string

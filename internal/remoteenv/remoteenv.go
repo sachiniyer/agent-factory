@@ -115,13 +115,67 @@ var dockerClientSelectorNames = map[string]bool{
 	"DOCKER_DEFAULT_PLATFORM": true, // platform the CLI requests for run/pull
 }
 
+// dockerClientSteerNames are the non-DOCKER_* variables the docker client
+// PROCESS still reads: HOME locates ~/.docker/config.json, PATH finds its
+// docker-credential-* helpers and cli plugins, SSH_AUTH_SOCK/SSH_AGENT_PID
+// authenticate an ssh:// engine transport, the *_PROXY family routes tcp
+// engine traffic, SSL_CERT_FILE/SSL_CERT_DIR verify its TLS, TMPDIR places
+// its temp files, and the LD_* family injects code into the client itself.
+// They carry the same structural risk the selector list denies — the `docker
+// run` env block is the client env before it is the -e lookup, so an injected
+// value cannot reach the container without first steering the client that
+// creates it (#8236 credential review). On every other backend the same
+// names are ordinary remote-side values.
+var dockerClientSteerNames = map[string]bool{
+	"HOME":            true, // ~/.docker/config.json — registry auth and context store
+	"PATH":            true, // docker-credential-* helpers, docker-cli-plugin-* discovery
+	"TMPDIR":          true, // client temp files (context tars, credential helper exec)
+	"SSH_AUTH_SOCK":   true, // ssh:// engine transport auth
+	"SSH_AGENT_PID":   true, // ssh:// engine transport auth
+	"HTTP_PROXY":      true, // tcp engine API traffic
+	"HTTPS_PROXY":     true, // tcp engine API traffic
+	"ALL_PROXY":       true, // tcp engine API traffic
+	"NO_PROXY":        true, // proxy bypass list for engine traffic
+	"FTP_PROXY":       true, // tcp engine API traffic
+	"http_proxy":      true, // Go's transport reads the lowercase forms too
+	"https_proxy":     true,
+	"all_proxy":       true,
+	"no_proxy":        true,
+	"ftp_proxy":       true,
+	"SSL_CERT_FILE":   true, // TLS verification of a tcp engine endpoint
+	"SSL_CERT_DIR":    true,
+	"LD_PRELOAD":      true, // code injection into the client process
+	"LD_LIBRARY_PATH": true,
+	"LD_AUDIT":        true,
+}
+
 // DockerSelectorDenial explains why name may not be injected on
 // backend=docker — "" when it may.
 func DockerSelectorDenial(name string) string {
 	if dockerClientSelectorNames[name] {
 		return "af's own docker client reads it for engine/context selection — injected into the `docker run` env it steers which engine creates the container, not just what the container sees; rename it"
 	}
+	if dockerClientSteerNames[name] {
+		return "af's own docker client reads it for host-side operation — injected into the `docker run` env it steers the client that creates the container (credential helpers, ssh transport, proxying, TLS, or the process itself), not just what the container sees; set it in the image or docker.run_args instead"
+	}
 	return ""
+}
+
+// DangerousInjectedNames are names that stay DELIVERABLE — the operator
+// decides — but whose injection hands repository code a lever worth a
+// doctor warning (#8236 credential review): credentials the container
+// inherits wholesale, or names that steer where code and config load from.
+// Doctor warns; a create does not refuse, because each is also a
+// legitimate remote-side value on a trusted host. A name docker denies
+// outright (the steer list above) stays dangerous here too — the docker
+// refusal fires first on that backend.
+var DangerousInjectedNames = map[string]string{
+	"GH_TOKEN":      "GitHub credential — the container's git/gh inherit it wholesale",
+	"HOME":          "redirects credential and config lookup for everything in the session",
+	"PATH":          "chooses which binaries resolve — repository code can shadow af's and the agent's commands",
+	"LD_PRELOAD":    "loads code into every process in the session",
+	"SSH_AUTH_SOCK": "points ssh at an agent socket — a repo-reachable path lets repository code sign with the operator's keys",
+	"TMUX_TMPDIR":   "relocates the tmux socket directory — a repo-reachable path can offer a forged server",
 }
 
 // Resolve turns an effective name list into valued variables: each name is

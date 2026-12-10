@@ -395,6 +395,10 @@ func (i *Instance) rollbackAdoption(w *ArchivedWorkspaceData) {
 		stopErr = i.confirmServerStopped()
 	}
 	i.releaseSyncedAccount()
+	// The env file with the plaintext injected values goes back to preserved
+	// state too — removed like the account credentials; the next adoption
+	// re-creates it (#8236).
+	i.removeInjectedEnvFile()
 	i.stopRemoteTransport()
 	i.revokeSandboxCredential()
 	i.mu.Lock()

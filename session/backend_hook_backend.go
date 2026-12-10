@@ -649,20 +649,20 @@ func (p *hookProvisioner) reap() error {
 	if len(injectedEnv) == 0 && len(p.remoteEnvNames) > 0 {
 		// A cleanup rebuilt after a daemon restart carries only the injected
 		// names + env-file path — never the values — so re-resolve them HERE,
-		// inside the retryable attempt, rather than at restore: a name or env
-		// file missing at restart is a transient gap the next poll must be
-		// allowed to recover from, not a malformed durable handle (#8236,
-		// Codex round-8). The failure composes ErrWorkspaceStateUnknown —
-		// delete_cmd never ran, nothing is proven, the record is retained
-		// and the latch stays open exactly like the timeout path below.
+		// inside the attempt, where a transient gap can recover (#8236,
+		// Codex round-8). But the re-resolution is BEST-EFFORT, never a gate:
+		// delete_cmd owns the session's teardown and needs no injected values
+		// to run, so a permanently-removed name or env file must not strand
+		// billable infrastructure behind retries that can never succeed
+		// (#8236 credential review). A failure logs loudly and reaps on
+		// without the injected set — the one outcome the remote cannot
+		// survive is delete_cmd not running.
 		resolved, err := remoteenv.Resolve(p.remoteEnvNames, p.remoteEnvFile, os.Environ())
 		if err != nil {
-			reapErr := fmt.Errorf("backend=hook: delete_cmd for %q cannot re-resolve remote_env: %w", p.slug, err)
-			reapErr = fmt.Errorf("%w: %w", ErrWorkspaceStateUnknown, reapErr)
-			log.ErrorLog.Printf("%s", p.orphanWarning(reapErr))
-			return reapErr
+			log.ErrorLog.Printf("backend=hook: delete_cmd for %q runs WITHOUT its remote_env: %v", p.slug, err)
+		} else {
+			injectedEnv = resolved
 		}
-		injectedEnv = resolved
 	}
 	// runHookScript builds its timeout from context.Background(), NEVER a caller's
 	// context — and that is load-bearing here. reap's whole job is to run on the

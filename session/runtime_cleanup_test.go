@@ -1072,11 +1072,11 @@ func TestHookCleanupRestoredReapResolvesInjectedEnv(t *testing.T) {
 	}
 
 	envDump := filepath.Join(dir, "delete-env.log")
-	retryDump := filepath.Join(dir, "delete-env-retry.log")
+	missingDump := filepath.Join(dir, "delete-env-missing.log")
 	deleteCmd := filepath.Join(dir, "delete.sh")
 	script := "#!/bin/sh\n" +
 		"printf '%s' \"${PROVIDER_TOKEN-NOTSET}\" > " + shellQuote(envDump) + "\n" +
-		"printf '%s' \"${PROVIDER_TOKEN_RETRYABLE-NOTSET}\" > " + shellQuote(retryDump) + "\n"
+		"printf '%s' \"${PROVIDER_TOKEN_PERMANENTLY_GONE-NOTSET}\" > " + shellQuote(missingDump) + "\n"
 	if err := os.WriteFile(deleteCmd, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -1105,39 +1105,29 @@ func TestHookCleanupRestoredReapResolvesInjectedEnv(t *testing.T) {
 			got, "file-sourced")
 	}
 
-	// A name nothing can resolve must fail the reap ATTEMPT by name — as
-	// unknown-state, never latched, never a credential-less delete — and
-	// exporting the name afterward must let the very next attempt through.
+	// A name nothing can resolve must NOT strand the delete: the re-resolve
+	// is best-effort, so delete_cmd still runs — without the injected set —
+	// and the reap completes rather than retrying forever (#8236 credential
+	// review: a permanently-removed env file must never leak the remote).
 	_, teardownMissing, err := restoreRuntimeCleanup("hook-injected-missing", "remote", &RuntimeCleanupData{
 		Hook: &HookRuntimeCleanupData{
 			DeleteCmd:      deleteCmd,
 			Slug:           "hook-injected-missing",
 			AgentResolved:  true,
-			RemoteEnvNames: []string{"PROVIDER_TOKEN_RETRYABLE"},
+			RemoteEnvNames: []string{"PROVIDER_TOKEN_PERMANENTLY_GONE"},
 			RemoteEnvFile:  envFile,
 		},
 	})
 	if err != nil {
 		t.Fatalf("restore must not resolve eagerly: %v", err)
 	}
-	if err := teardownMissing(); err == nil {
-		t.Fatal("reap ran delete_cmd with an unresolvable injected name")
-	} else {
-		if !errors.Is(err, ErrWorkspaceStateUnknown) {
-			t.Fatalf("unresolvable-name reap error must be unknown-state (retryable), got: %v", err)
-		}
-		if !strings.Contains(err.Error(), "PROVIDER_TOKEN_RETRYABLE") {
-			t.Fatalf("unresolvable-name reap error must name the var, got: %v", err)
-		}
-	}
-	// The failed attempt did not latch: with the name now resolvable, the
-	// next poll re-resolves and runs delete_cmd instead of returning the
-	// remembered failure.
-	t.Setenv("PROVIDER_TOKEN_RETRYABLE", "recovered")
 	if err := teardownMissing(); err != nil {
-		t.Fatalf("reap must retry after a transient resolution failure: %v", err)
+		t.Fatalf("an unresolvable injected name must not block delete_cmd: %v", err)
 	}
-	if got, err := os.ReadFile(retryDump); err != nil || string(got) != "recovered" {
-		t.Fatalf("recovered reap must deliver the resolved value, got %q err=%v", got, err)
+	if _, err := os.Stat(envDump); err != nil {
+		t.Fatalf("delete_cmd did not run at all: %v", err)
+	}
+	if got, err := os.ReadFile(missingDump); err != nil || string(got) != "NOTSET" {
+		t.Fatalf("delete_cmd must run without the unresolvable name, got %q err=%v", got, err)
 	}
 }

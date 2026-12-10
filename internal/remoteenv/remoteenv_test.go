@@ -361,6 +361,14 @@ func TestDockerSelectorDenial(t *testing.T) {
 		"DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS", "DOCKER_TLS_VERIFY",
 		"DOCKER_CERT_PATH", "DOCKER_API_VERSION", "DOCKER_CONFIG",
 		"DOCKER_DEFAULT_PLATFORM",
+		// The client PROCESS reads these too — the `docker run` env is the
+		// client env before it is the -e lookup, so injected they steer the
+		// host-side client, not the container (#8236 credential review).
+		"HOME", "PATH", "TMPDIR", "SSH_AUTH_SOCK", "SSH_AGENT_PID",
+		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "FTP_PROXY",
+		"http_proxy", "https_proxy", "no_proxy",
+		"SSL_CERT_FILE", "SSL_CERT_DIR",
+		"LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT",
 	} {
 		if DockerSelectorDenial(denied) == "" {
 			t.Fatalf("%s should carry a docker denial reason", denied)
@@ -369,7 +377,7 @@ func TestDockerSelectorDenial(t *testing.T) {
 			t.Fatalf("%s must stay injectable on non-docker backends — the denial is docker-scoped", denied)
 		}
 	}
-	for _, ok := range []string{"DOCKER_CLI_HINTS", "DOCKER_BUILDKIT", "MY_TOKEN"} {
+	for _, ok := range []string{"DOCKER_CLI_HINTS", "DOCKER_BUILDKIT", "MY_TOKEN", "GH_TOKEN"} {
 		if DockerSelectorDenial(ok) != "" {
 			t.Fatalf("%s should be allowed on docker", ok)
 		}

@@ -197,6 +197,12 @@ the ssh host itself the file delivery described in
 [configuration.md → Session environment isolation](configuration.md#session-environment-isolation)
 applies instead and this paragraph's manual step is unnecessary.
 
+`delete_cmd` receives the same injected set when it is resolvable — but its
+delivery is **best-effort**: teardown never gates on resolving `[remote_env]`
+values, so after a daemon restart with a removed env file or dropped name the
+script runs without them. Write `delete_cmd` to need nothing from the injected
+set — it owns cleanup for a slug, not the session's environment.
+
 **stdout (the endpoint JSON, and nothing else):**
 
 ```json
