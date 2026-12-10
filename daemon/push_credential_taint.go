@@ -436,6 +436,7 @@ func (m *Manager) refuseLicensingTainted(req SetConfigValueRequest) error {
 	if e := req.HostsEdit; e != nil && e.Op == config.HostsEditAdd && e.Host != nil {
 		newlyLicensed(e.Name, *e.Host)
 	}
+	hookLicensed := false
 	switch config.CanonicalConfigKey(strings.TrimSpace(req.Key)) {
 	case "hosts":
 		var hosts map[string]config.HostConfig
@@ -452,9 +453,25 @@ func (m *Manager) refuseLicensingTainted(req SetConfigValueRequest) error {
 		if cur.SandboxPushCredentials && strings.TrimSpace(req.Value) != strings.TrimSpace(cur.SandboxSSH) {
 			targets = append(targets, target{sandboxTrustTarget, session.RuntimeMachine{SandboxSSH: req.Value}})
 		}
+	case "hook_credentials.push":
+		// Hook placements name no machine — a provision_cmd sandbox is made
+		// for its session — so there is no per-machine arm here. What the
+		// write newly licenses is every registered project's hook placements,
+		// and the unconfirmed ledger withholds everywhere by design: a write
+		// that turns the licence on while one exists gets the same refusal
+		// (and the same clear instructions) a machine licence does (#8267
+		// credential review, P3-2).
+		if on, _ := strconv.ParseBool(strings.TrimSpace(req.Value)); on && !cur.HookCredentials.Push {
+			hookLicensed = true
+		}
 	}
-	if len(targets) == 0 {
+	if len(targets) == 0 && !hookLicensed {
 		return nil
+	}
+	// licensed names what the refused write was opting in, for the messages.
+	licensed := "every project's provision_cmd hook sandboxes"
+	if len(targets) > 0 {
+		licensed = targets[0].name
 	}
 	for _, t := range targets {
 		if taints := m.pushCreds.taintsFor(t.machine.Identity()); len(taints) > 0 {
@@ -465,7 +482,7 @@ func (m *Manager) refuseLicensingTainted(req SetConfigValueRequest) error {
 	// another machine than any of these: none is licensed while one exists.
 	thin, err := m.pushCreds.taints.unconfirmed()
 	if err != nil {
-		return fmt.Errorf("refusing to opt %s into push credentials: the ledger of tainted machines can't be read: %w", targets[0].name, err)
+		return fmt.Errorf("refusing to opt %s into push credentials: the ledger of tainted machines can't be read: %w", licensed, err)
 	}
 	if len(thin) > 0 {
 		ids := make([]string, 0, len(thin))
@@ -473,7 +490,7 @@ func (m *Manager) refuseLicensingTainted(req SetConfigValueRequest) error {
 			ids = append(ids, t.ID)
 		}
 		return fmt.Errorf("refusing to opt %s into push credentials: %s. Once you have recreated or wiped the users of the machine it ran on, clear it with `af hosts reset-trust --entry %s`",
-			targets[0].name, thin[0], strings.Join(ids, " --entry "))
+			licensed, thin[0], strings.Join(ids, " --entry "))
 	}
 	return nil
 }

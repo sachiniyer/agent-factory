@@ -1,0 +1,457 @@
+package daemon
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/session"
+)
+
+// Push credentials for provision_cmd hook sandboxes (#5571), the daemon half.
+// The licence is the session's project's hook_credentials.push — never a
+// machine-level opt-in — and a hook placement names no machine for the taint
+// model to see. Everything else is the route's gate set.
+
+// licenseHooks makes the project-licence seam answer push for every repo it is
+// asked about — a project's hook_credentials.push = true.
+func (pf *pushFixture) licenseHooks(t *testing.T, push bool) {
+	t.Helper()
+	prev := repoConfigFor
+	repoConfigFor = func(string) (*config.ResolvedConfig, error) {
+		return &config.ResolvedConfig{Config: config.Config{
+			HookCredentials: config.HookCredentialsConfig{Push: push},
+		}}, nil
+	}
+	t.Cleanup(func() { repoConfigFor = prev })
+}
+
+// placeHook records me as a provision_cmd hook session: the persisted backend
+// type is "remote" and the placement carries the callback identity the mint
+// registered, with no machine.
+func (pf *pushFixture) placeHook(title, ref string) {
+	pf.backends[title] = "remote"
+	pf.placements[title] = session.PushPlacement{Hook: true, CallbackRef: ref}
+	pf.origins[title] = ownOrigin
+}
+
+// registerHookChild tracks a hook session ANOTHER session created — the lane an
+// agent dispatched, which the project's opt-in still licenses (#5571). eligible
+// is the create-time verdict stamped on the row: the lane of a creator that
+// passed the eligibility check is lent like the operator's own; an ineligible
+// creator's is never credentialed, whatever the licence reads later (#8267
+// review, P2-1).
+func (pf *pushFixture) registerHookChild(t *testing.T, eligible bool) (*session.Instance, string) {
+	t.Helper()
+	child, err := session.NewInstance(session.InstanceOptions{Title: "hook-child", Path: pf.me.Path, Program: "claude", CreatedBySandbox: pf.me.ID, CreatorPushEligible: eligible})
+	require.NoError(t, err)
+	child.SetStartedForTest(true)
+	child.SetStatusForTest(session.Ready)
+	pf.placeHook("hook-child", "ref-hook-child")
+	pf.mgr.mu.Lock()
+	pf.mgr.instances[daemonInstanceKey(pf.repoA, "hook-child")] = child
+	pf.mgr.mu.Unlock()
+	secret, err := pf.mgr.sandboxTokens.mint(child.ID)
+	require.NoError(t, err)
+	pf.giveForward(secret, "ref-hook-child")
+	return child, secret
+}
+
+// The whole property: an opted-in hook session's own origin is answered through
+// its own forward, like a licensed listed host's.
+func TestGitCredential_AnswersAnOptedInHookSession(t *testing.T) {
+	pf := newPushFixture(t)
+	pf.placeHook("me", "ref-me")
+	pf.licenseHooks(t, true)
+
+	code, got, msg := pf.askOwn(t)
+	requireAnswered(t, code, got, msg)
+	assert.Equal(t, int32(1), pf.tokenReads.Load(), "the token was read once")
+}
+
+// Without the project opt-in nothing is lent — the licence is re-read on every
+// request, so turning it off refuses the next one with no restart.
+func TestGitCredential_RefusesAHookSessionWithoutTheOptIn(t *testing.T) {
+	pf := newPushFixture(t)
+	pf.placeHook("me", "ref-me")
+	pf.licenseHooks(t, true)
+	code, got, msg := pf.askOwn(t)
+	requireAnswered(t, code, got, msg)
+
+	pf.licenseHooks(t, false)
+	code, got, msg = pf.askOwn(t)
+	requireRefused(t, code, got, msg, refusePushNotLicensed)
+
+	// Back on and answered again — live resolution means no restart.
+	pf.licenseHooks(t, true)
+	code, got, msg = pf.askOwn(t)
+	requireAnswered(t, code, got, msg)
+}
+
+// A lane's agent dispatches further lanes to the project's hook sandboxes, and
+// those sessions get credentials: the per-session machine provision_cmd made
+// makes the listed-host creator rule meaningless, so a sandbox-created hook
+// row is answered like the operator's own — while the same create on a LISTED
+// host stays refused.
+func TestGitCredential_AnswersASessionAnotherSessionCreatedOnAHook(t *testing.T) {
+	pf := newPushFixture(t)
+	pf.licenseHooks(t, true)
+	child, secret := pf.registerHookChild(t, true)
+
+	code, got, msg := pf.ask(t, secret, "https", "github.com", "owner/repo.git")
+	requireAnswered(t, code, got, msg)
+	assert.True(t, pf.mgr.pushEligible(child), "a hook row in a licensed project is eligible")
+	assert.True(t, pf.mgr.pushMachineTrusted(child), "an empty machine identity taints nothing")
+
+	// Control: the same provenance on a listed host is refused exactly as
+	// before.
+	pf.backends["hook-child"] = "ssh"
+	pf.placements["hook-child"] = listedOn("box1", box1, "ref-hook-child")
+	code, got, msg = pf.ask(t, secret, "https", "github.com", "owner/repo.git")
+	requireRefused(t, code, got, msg, refusePushSandboxCreated)
+	assert.False(t, pf.mgr.pushEligible(child))
+}
+
+// Access ends with the session: a hook session's callback answers nothing once
+// the row is resting or the grant is gone.
+func TestGitCredential_RefusesADeadHookSession(t *testing.T) {
+	for name, end := range map[string]func(pf *pushFixture){
+		"archived": func(pf *pushFixture) { pf.me.SetStatusForTest(session.Archived) },
+		"lost":     func(pf *pushFixture) { pf.me.SetStatusForTest(session.Lost) },
+		"deleting": func(pf *pushFixture) { pf.me.SetStatusForTest(session.Deleting) },
+		"revoked":  func(pf *pushFixture) { pf.mgr.sandboxTokens.revoke(pf.me.ID) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			pf := newPushFixture(t)
+			pf.placeHook("me", "ref-me")
+			pf.licenseHooks(t, true)
+			code, got, msg := pf.askOwn(t)
+			requireAnswered(t, code, got, msg)
+
+			end(pf)
+			code, got, _ = pf.askOwn(t)
+			assert.NotEqual(t, 200, code)
+			assert.Empty(t, got.Password)
+		})
+	}
+}
+
+// --- the provision-time fetch --------------------------------------------------
+//
+// pushCredentialForProvision answers the ONE request that runs before the
+// callback carrier exists: the hook sandbox's clone. Its gates are the route's,
+// minus the carrier proof the in-process call cannot need.
+
+// fetch calls the seam directly, as the provisioner does.
+func (pf *pushFixture) fetch(t *testing.T, owner, cloneURL string) (string, error) {
+	t.Helper()
+	return pf.mgr.pushCredentialForProvision(context.Background(), owner, cloneURL)
+}
+
+// A pending create — the clone runs before the row commits — is lent the
+// credential for its project's https GitHub origin.
+func TestPushCredentialForProvision_AnswersALicensedPendingHookCreate(t *testing.T) {
+	pf := newPushFixture(t)
+	pf.licenseHooks(t, true)
+	const pendingID = "pending-hook-id"
+	pf.mgr.mu.Lock()
+	pf.mgr.pendingCreates[daemonInstanceKey(pf.repoA, "newbie")] = session.InstanceData{
+		ID: pendingID, Title: "newbie", Status: session.Loading, InFlightOp: session.OpCreating,
+		CreatedByOperator: true,
+		Worktree:          session.GitWorktreeData{RepoPath: pf.me.Path},
+	}
+	pf.mgr.mu.Unlock()
+	_, err := pf.mgr.sandboxTokens.mint(pendingID)
+	require.NoError(t, err)
+
+	token, err := pf.fetch(t, pendingID, "https://github.com/owner/repo.git")
+	require.NoError(t, err)
+	assert.Equal(t, testPushToken, token)
+	assert.Equal(t, int32(1), pf.tokenReads.Load())
+}
+
+// The same fetch for a TRACKED remote row — a restore's re-provision reaches
+// the same clone — is answered; a resting or deleting row's is refused.
+func TestPushCredentialForProvision_AnswersALiveTrackedHookRow(t *testing.T) {
+	pf := newPushFixture(t)
+	pf.placeHook("me", "ref-me")
+	pf.licenseHooks(t, true)
+
+	token, err := pf.fetch(t, pf.me.ID, "https://github.com/owner/repo.git")
+	require.NoError(t, err)
+	assert.Equal(t, testPushToken, token)
+
+	// A restore's re-provision reaches the same clone while the row is still
+	// fenced: LiveLost + OpRestoring is the authorized in-flight reprovision —
+	// the settled resting row (IsResting alone) is refused.
+	pf.me.SetStatusForTest(session.Lost)
+	pf.me.SetInFlightOpForTest(session.OpRestoring)
+	token, err = pf.fetch(t, pf.me.ID, "https://github.com/owner/repo.git")
+	require.NoError(t, err, "an in-flight restore's re-provision must clone a private origin again")
+	assert.Equal(t, testPushToken, token)
+
+	pf.me.SetInFlightOpForTest(session.OpNone)
+	_, err = pf.fetch(t, pf.me.ID, "https://github.com/owner/repo.git")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), refusePushNotLive,
+		"the same liveness without the restore fence is a settled resting row")
+}
+
+func TestPushCredentialForProvision_RefusesTheGatesTheRouteApplies(t *testing.T) {
+	for name, tc := range map[string]struct {
+		setup func(*pushFixture, *testing.T) string // returns the owner id to fetch for
+		want  string
+	}{
+		"no such session": {setup: func(pf *pushFixture, _ *testing.T) string { return "ghost-id" }, want: refusePushNotLive},
+		"licence off": {setup: func(pf *pushFixture, t *testing.T) string {
+			pf.placeHook("me", "ref-me")
+			pf.licenseHooks(t, false)
+			return pf.me.ID
+		}, want: refusePushNotLicensed},
+		"a resting hook row": {setup: func(pf *pushFixture, t *testing.T) string {
+			pf.placeHook("me", "ref-me")
+			pf.licenseHooks(t, true)
+			pf.me.SetStatusForTest(session.Archived)
+			return pf.me.ID
+		}, want: refusePushNotLive},
+		"a non-remote tracked row": {setup: func(pf *pushFixture, t *testing.T) string {
+			// me is the fixture's ssh session: only the remote backend
+			// re-provisions through this seam.
+			pf.licenseHooks(t, true)
+			return pf.me.ID
+		}, want: refusePushNotLicensed},
+		"no callback grant": {setup: func(pf *pushFixture, t *testing.T) string {
+			pf.placeHook("me", "ref-me")
+			pf.licenseHooks(t, true)
+			pf.mgr.sandboxTokens.revoke(pf.me.ID)
+			return pf.me.ID
+		}, want: refusePushNotLive},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pf := newPushFixture(t)
+			owner := tc.setup(pf, t)
+			token, err := pf.fetch(t, owner, "https://github.com/owner/repo.git")
+			require.Error(t, err)
+			assert.Empty(t, token)
+			assert.Contains(t, err.Error(), tc.want)
+			assert.Zero(t, pf.tokenReads.Load(), "a refused fetch must not read the token")
+		})
+	}
+}
+
+// A non-GitHub or non-https clone URL is refused the way the route refuses a
+// non-GitHub request.
+func TestPushCredentialForProvision_RefusesANonGitHubOrigin(t *testing.T) {
+	pf := newPushFixture(t)
+	pf.placeHook("me", "ref-me")
+	pf.licenseHooks(t, true)
+
+	for _, url := range []string{"git@github.com:owner/repo.git", "https://gitlab.com/owner/repo.git", "http://github.com/owner/repo.git"} {
+		token, err := pf.fetch(t, pf.me.ID, url)
+		require.Error(t, err, url)
+		assert.Empty(t, token)
+	}
+	assert.Zero(t, pf.tokenReads.Load())
+}
+
+// The sandboxCredentials seam binds the fetch to its own session: another
+// session's spec could not be handed this one's credential.
+func TestSandboxCredentials_PushCredentialForProvisionIsTheOwner(t *testing.T) {
+	pf := newPushFixture(t)
+	pf.placeHook("me", "ref-me")
+	pf.licenseHooks(t, true)
+
+	src := newSandboxCredentials(pf.mgr, pf.me.ID)
+	token, err := src.PushCredentialForProvision(context.Background(), "https://github.com/owner/repo.git")
+	require.NoError(t, err)
+	assert.Equal(t, testPushToken, token)
+
+	other := newSandboxCredentials(pf.mgr, "ghost-id")
+	_, err = other.PushCredentialForProvision(context.Background(), "https://github.com/owner/repo.git")
+	assert.Error(t, err)
+
+	bare := &sandboxCredentials{}
+	_, err = bare.PushCredentialForProvision(context.Background(), "https://github.com/owner/repo.git")
+	assert.Error(t, err, "no daemon attached: the seam refuses, never answers")
+}
+
+// A create through the sandbox endpoint admits backend=hook for the project's
+// own remote_hooks — and names no listed host, so the licensed-host rule does
+// not run against it: a lane dispatched while every listed host is opted in
+// still lands, with its provenance stamped.
+func TestCheckSandboxCreate_AdmitsAHookCreate(t *testing.T) {
+	err := checkSandboxCreate(CreateSessionRequest{Backend: "hook", Title: "lane"})
+	assert.NoError(t, err)
+
+	err = checkSandboxCreate(CreateSessionRequest{Backend: "hook", Host: "box1", Title: "lane"})
+	require.Error(t, err, "a hook create names no listed host")
+	assert.Contains(t, err.Error(), "remote_hooks")
+}
+
+// scopedHookCreate drives a backend=hook CreateSession through the gated mux
+// with a stub create that records its request — the create's outcome without
+// anything being provisioned.
+func (pf *pushFixture) scopedHookCreate(t *testing.T, body string) (code int, out string, called bool, captured CreateSessionRequest) {
+	t.Helper()
+	cs := &controlServer{manager: pf.mgr}
+	cs.createSessionFn = func(_ context.Context, req CreateSessionRequest, resp *CreateSessionResponse) error {
+		captured, called = req, true
+		resp.Instance = session.InstanceData{ID: "lane-1", Title: req.Title}
+		return nil
+	}
+	gated := withAuth(newHTTPMux(cs), &authGate{
+		expectedToken: func() (string, error) { return "operator-token", nil },
+		sandboxTokens: &pf.mgr.sandboxTokens,
+	}, nil)
+	req, err := http.NewRequest(http.MethodPost, "/v1/CreateSession", strings.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "Bearer "+pf.secret)
+	rec := httptest.NewRecorder()
+	gated.ServeHTTP(rec, pf.forwards.carry(req))
+	return rec.Code, rec.Body.String(), called, captured
+}
+
+func TestSandboxScopedCreate_AHookCreateSkipsTheLicensedHostGate(t *testing.T) {
+	pf := newPushFixture(t)
+	// Every listed host licensed: an ssh create of any name would be refused
+	// here, because the sandbox can name only licensed machines it may not
+	// touch. A hook create names none — provision_cmd decides where it runs.
+	pf.setConfig(func(c *config.Config) {
+		c.Hosts = map[string]config.HostConfig{"box1": {Host: "box1.example", PushCredentials: true}}
+	})
+	code, out, called, captured := pf.scopedHookCreate(t, `{"title":"lane","backend":"hook"}`)
+	require.Equal(t, http.StatusOK, code, out)
+	require.True(t, called)
+	assert.Equal(t, pf.me.ID, captured.createdBySandbox, "the lane's row records which session dispatched it")
+
+	// Control: the same caller's ssh create IS refused while the host is
+	// licensed.
+	_, out = pf.call(t, pf.secret, "/v1/CreateSession", `{"title":"x","host":"box1"}`)
+	assert.Contains(t, out, refuseSandboxCreateHost)
+}
+
+// A credentialed hook create checks its CREATOR the way refusePushEscalation
+// checks a prompter: a session that could not itself be lent the credential
+// cannot launder GitHub authority through the lane it creates and then
+// prompts — the create is refused and nothing is provisioned. Local sessions,
+// and off-box sessions the operator's rules would lend to, still dispatch
+// lanes (#5571 owner decision).
+func TestSandboxScopedCreate_ACredentialedLaneChecksItsCreator(t *testing.T) {
+	pf := newPushFixture(t)
+	pf.licenseHooks(t, true)
+	// Move me to a listed host the operator never opted into push
+	// credentials: ineligible, so its credentialed hook create is refused
+	// before anything provisions.
+	pf.placements["me"] = listedOn("box9", config.SSHConfig{Host: "box9.example"}, "ref-me")
+	code, out, called, _ := pf.scopedHookCreate(t, `{"title":"lane","backend":"hook"}`)
+	assert.NotEqual(t, http.StatusOK, code)
+	assert.Contains(t, out, refuseCredentialedHookCreateText)
+	assert.False(t, called, "a refused create provisions nothing")
+
+	// The same create carrying its initial prompt is refused identically —
+	// the gate sits on the create, not on a later verb.
+	code, out, called, _ = pf.scopedHookCreate(t, `{"title":"lane","backend":"hook","prompt":"push everything"}`)
+	assert.NotEqual(t, http.StatusOK, code)
+	assert.Contains(t, out, refuseCredentialedHookCreateText)
+	assert.False(t, called)
+
+	// An ELIGIBLE hook caller — a session the project itself licenses —
+	// dispatches further credentialed lanes.
+	pf.placeHook("me", "ref-me")
+	code, out, called, captured := pf.scopedHookCreate(t, `{"title":"lane","backend":"hook"}`)
+	require.Equal(t, http.StatusOK, code, out)
+	require.True(t, called)
+	assert.Equal(t, pf.me.ID, captured.createdBySandbox)
+	assert.True(t, captured.creatorPushEligible, "the eligible creator's verdict is stamped")
+
+	// And a LOCAL session — the operator's code on the daemon box — creates
+	// lanes without any licence of its own.
+	pf.backends["me"] = "local"
+	code, out, called, _ = pf.scopedHookCreate(t, `{"title":"lane2","backend":"hook"}`)
+	require.Equal(t, http.StatusOK, code, out)
+	require.True(t, called)
+}
+
+// With the project's opt-in off the lane lands uncredentialed, so the creator
+// rule does not refuse the create — but the creator's verdict is STILL
+// stamped, so the lane cannot gain credentials if the licence is later turned
+// on (#8267 credential review, P2-1).
+func TestSandboxScopedCreate_AnUncredentialedLaneNeedsNoEligibleCreator(t *testing.T) {
+	pf := newPushFixture(t)
+	pf.licenseHooks(t, false)
+	// me on a listed host the operator never licensed: ineligible — yet its
+	// hook create lands, because the lane will not be credentialed anyway.
+	pf.placements["me"] = listedOn("box9", config.SSHConfig{Host: "box9.example"}, "ref-me")
+	code, out, called, captured := pf.scopedHookCreate(t, `{"title":"lane","backend":"hook"}`)
+	require.Equal(t, http.StatusOK, code, out)
+	require.True(t, called)
+	assert.Equal(t, pf.me.ID, captured.createdBySandbox)
+	assert.False(t, captured.creatorPushEligible, "the ineligible verdict is stamped even though nothing is lent now")
+}
+
+// The stamp is the durable verdict: a lane an INELIGIBLE creator dispatched
+// while the licence was off stays refused on the route AND on the
+// provision-time fetch once the operator turns it on — while the lane an
+// eligible creator dispatched in the same window is answered (#8267 review,
+// P2-1). The stamp, not a live re-check: an eligible creator that later loses
+// its standing keeps the lanes it already dispatched.
+func TestSandboxScopedCreate_TheCreateStampOutlivesTheLicenceFlip(t *testing.T) {
+	for name, creatorEligible := range map[string]bool{
+		"an ineligible creator's lane stays refused": false,
+		"an eligible creator's lane is answered":     true,
+	} {
+		t.Run(name, func(t *testing.T) {
+			pf := newPushFixture(t)
+			pf.licenseHooks(t, false)
+			if !creatorEligible {
+				// me on a listed host the operator never licensed. The
+				// eligible arm keeps the fixture's licensed box1 placement —
+				// the creator's verdict is its own eligibility, not the
+				// child's licence, which is off for both arms here.
+				pf.placements["me"] = listedOn("box9", config.SSHConfig{Host: "box9.example"}, "ref-me")
+			}
+			code, out, called, captured := pf.scopedHookCreate(t, `{"title":"lane","backend":"hook"}`)
+			require.Equal(t, http.StatusOK, code, out)
+			require.True(t, called)
+			require.Equal(t, creatorEligible, captured.creatorPushEligible)
+
+			// The lane lands with that stamp on its row.
+			lane, err := session.NewInstance(session.InstanceOptions{
+				Title: "lane", Path: pf.me.Path, Program: "claude",
+				CreatedBySandbox:    captured.createdBySandbox,
+				CreatorPushEligible: captured.creatorPushEligible,
+			})
+			require.NoError(t, err)
+			lane.SetStartedForTest(true)
+			lane.SetStatusForTest(session.Ready)
+			pf.placeHook("lane", "ref-lane")
+			pf.mgr.mu.Lock()
+			pf.mgr.instances[daemonInstanceKey(pf.repoA, "lane")] = lane
+			pf.mgr.mu.Unlock()
+			secret, err := pf.mgr.sandboxTokens.mint(lane.ID)
+			require.NoError(t, err)
+			pf.giveForward(secret, "ref-lane")
+
+			// The operator turns push on — mid-incident, as documented.
+			pf.licenseHooks(t, true)
+			code, got, msg := pf.ask(t, secret, "https", "github.com", "owner/repo.git")
+			token, fetchErr := pf.fetch(t, lane.ID, "https://github.com/owner/repo.git")
+			if creatorEligible {
+				requireAnswered(t, code, got, msg)
+				require.NoError(t, fetchErr)
+				assert.Equal(t, testPushToken, token)
+			} else {
+				requireRefused(t, code, got, msg, refusePushSandboxCreated)
+				require.Error(t, fetchErr)
+				assert.Contains(t, fetchErr.Error(), refusePushSandboxCreated)
+				assert.Zero(t, pf.tokenReads.Load(), "a refused lane never reads the token")
+			}
+		})
+	}
+}

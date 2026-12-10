@@ -648,6 +648,13 @@ var httpRoutes = []HTTPRoute{
 		requestType: reflect.TypeOf(GetMailRequest{}),
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.getMailScoped) },
 	},
+	{
+		Method:      http.MethodPost,
+		Path:        "/v1/FinishDispatch",
+		Description: "Close the calling session's current dispatch and mail its finish type (done|failed|blocked), summary and payload to the session's effective report_to, reply_to naming the dispatch. A sessionless caller is refused — it has no report_to.",
+		requestType: reflect.TypeOf(FinishDispatchRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.finishDispatchScoped) },
+	},
 	// Tasks.
 	{
 		Method:      http.MethodPost,

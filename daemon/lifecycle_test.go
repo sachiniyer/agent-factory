@@ -389,6 +389,9 @@ var controlMethodPolicies = map[string]probationPolicy{
 	"CheckMail": blockedDuringProbation,
 	"ListMail":  allowedDuringProbation,
 	"GetMail":   allowedDuringProbation,
+	// FinishDispatch mutates twice — the report append and the dispatch
+	// close — so it waits like the other mutations (#8235 PR 4).
+	"FinishDispatch": blockedDuringProbation,
 }
 
 func TestControlServerProbationAdmissionLedger(t *testing.T) {

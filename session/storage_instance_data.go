@@ -59,10 +59,16 @@ type InstanceData struct {
 	// drops these fields) and is treated like a sandbox-created one, failing
 	// closed: an operator re-creates it to make it eligible (security review of
 	// #6433, N1). omitempty + additive.
-	CreatedByOperator bool   `json:"created_by_operator,omitempty"`
-	Title             string `json:"title"`
-	Path              string `json:"path"`
-	Branch            string `json:"branch"`
+	CreatedByOperator bool `json:"created_by_operator,omitempty"`
+	// CreatorPushEligible is the create-time verdict on a sandbox creator's
+	// push eligibility (#8267 review, P2-1): stamped at EVERY sandbox hook
+	// create — whatever the licence read then — so a lane dispatched while
+	// hook_credentials.push was off cannot gain credentials when it is turned
+	// on. Only ever set with CreatedBySandbox. omitempty + additive.
+	CreatorPushEligible bool   `json:"creator_push_eligible,omitempty"`
+	Title               string `json:"title"`
+	Path                string `json:"path"`
+	Branch              string `json:"branch"`
 	// Status is the legacy single-axis status int (#1195). Still written for one
 	// release for rollback safety and read as the fallback source for records
 	// that predate the `liveness` field. New code should read Liveness.

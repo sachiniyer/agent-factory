@@ -121,6 +121,10 @@ var keyEffectClasses = map[string]EffectClass{
 	// --project write never reaches the daemon, and its notice says what happens
 	// instead (projectConfigEffectNotice in commands/configcmd.go).
 	"account_handoff": EffectAppliedLive,
+	// The push-credential gate re-resolves the session's own project config on
+	// every credential request (#5571), so a save is in force for the very next
+	// ask — same live posture as the hosts/sandbox opt-ins beside it.
+	"hook_credentials": EffectAppliedLive,
 	// Next daemon start — the daemon reads these once, at startup.
 	"branch_prefix": EffectNextDaemonStart,
 	// The watcher supervisor snapshots this cap when the daemon constructs it;

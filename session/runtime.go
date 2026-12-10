@@ -193,19 +193,44 @@ type ProvisionSpec struct {
 	// carries an account by mount and has no host).
 	AccountHost string
 	// PushCredentials is the operator's opt-in to push credentials for this
-	// provision's target (#5571 W7.8): set only by a runtime, from global config —
+	// provision's target (#5571 W7.8): set only by a runtime, from config —
 	// the ssh runtime from the listed host's push_credentials, the sandbox runtime
-	// from sandbox.push_credentials. It licenses WIRING only (the workspace's
-	// credential helper and the gh shim); the daemon re-checks the live licence
-	// on every credential request, so this is never what grants a token.
+	// from sandbox.push_credentials, and the provision_cmd hook runtime from the
+	// session's project's hook_credentials.push. It licenses WIRING only (the
+	// workspace's credential helper and the gh shim); the daemon re-checks the
+	// live licence on every credential request, so this is never what grants a
+	// token.
 	PushCredentials bool
 	// OperatorCreated marks a session whose row records that the operator
 	// created it (Instance.OperatorCreated). Only such a session is wired for push
-	// credentials: a sandbox-created one and one of unknown provenance never are,
-	// whatever the host's opt-in says, because eligibility comes only from an
-	// operator decision (#5571 W7.8, security reviews of #6433). Positive, so a
-	// spec built anywhere without it fails closed.
+	// credentials on a listed host or the free-form sandbox target: a
+	// sandbox-created one and one of unknown provenance never are, whatever the
+	// host's opt-in says, because eligibility there comes only from an operator
+	// decision (#5571 W7.8, security reviews of #6433). Positive, so a spec built
+	// anywhere without it fails closed. A HookProvision spec is exempt by the
+	// same decision: its sandbox is provisioned per session by the operator's
+	// own provision_cmd and dies with it, so a session another session created
+	// is licensed like the operator's own.
 	OperatorCreated bool
+	// HookProvision marks a provision that runs the remote_hooks provision_cmd
+	// contract (#5571): the only hook form whose workspace af provisions
+	// (clone, staged binary, supervised tunnel — the shared provisioner), so
+	// the only one a callback credential — and, when the project opted in,
+	// push credentials — can be carried into. launch_cmd never sets it: that
+	// contract's script owns the transport and the workspace. The hook runtime
+	// sets it once it has resolved that remote_hooks names provision_cmd.
+	HookProvision bool
+	// PushCredentialSource answers the ONE credential request that runs before
+	// its session's callback carrier exists: the provision-time clone of a
+	// hook-provisioned sandbox (#5571). The daemon installs it through
+	// mintForProvision; the call is in-process (the daemon's own provision loop
+	// on its own seam), so the route's carrier checks do not apply — the daemon
+	// is the carrier. Its other gates are the route's, re-checked live: the
+	// session row exists, the project licenses hook sandboxes, the origin is the
+	// session's own HTTPS GitHub origin, and no taint blocks it. The token
+	// reaches the clone through its stdin and environment only — never the
+	// sandbox's disk, argv, logs or the provision record.
+	PushCredentialSource PushCredentialSource
 	// AgentConfigFiles is the operator's sandbox_agent_config selection (#5571
 	// W7.7), as "<agent>:<file>" entries, copied from the global config by the ssh
 	// runtime. It is placed only where AccountSyncHost licenses a sync.
@@ -408,11 +433,16 @@ func (k BackendKind) CarriesAccount() bool {
 // delivers the #2999 callback credential into the workspace.
 //
 // Narrower than ProvisionsOffBox on purpose (#3012 review). Only the ssh and
-// sandbox provisioners call writeCallbackEnv; docker and hook do not read the
-// spec fields at all. Minting for them would have been strictly harmful — the
-// create would newly fail whenever require_token was off, and buy the agent
-// nothing when it succeeded, because nothing carries the credential in. A
-// capability nobody delivers must not impose its precondition.
+// sandbox provisioners call writeCallbackEnv; docker does not read the spec
+// fields at all. Minting for it would have been strictly harmful — the create
+// would newly fail whenever require_token was off, and buy the agent nothing
+// when it succeeded, because nothing carries the credential in. A capability
+// nobody delivers must not impose its precondition.
+//
+// The hook kind is the conditional case: only its provision_cmd form shares
+// the provisioner that injects, and whether a given create runs that form
+// depends on the repo's remote_hooks, which a kind-level answer cannot see —
+// mintForProvision makes the per-spec check (its hook arm).
 func (k BackendKind) InjectsSandboxCallback() bool {
 	return k == BackendSSH || k == BackendSandbox
 }

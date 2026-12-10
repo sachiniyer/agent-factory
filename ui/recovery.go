@@ -8,12 +8,6 @@ import (
 	"github.com/sachiniyer/agent-factory/ui/theme"
 )
 
-// RecoveryContent uses the generated roles for a condition and one next action.
-// Details wrap in body ink; only a failure heading uses the dead role.
-func RecoveryContent(condition, detail, action string, failed bool, width int) string {
-	return recoveryContent(condition, detail, action, failed, width, theme.Styles())
-}
-
 func recoveryContent(condition, detail, action string, failed bool, width int, styles theme.StyleSet) string {
 	if width < 1 {
 		return ""

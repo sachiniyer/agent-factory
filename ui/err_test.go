@@ -523,7 +523,7 @@ func TestErrBoxExpandsTabsForWidthBudget(t *testing.T) {
 // truncated with runewidth.Truncate, so a 2-cell (on xansi) heart passed
 // its 1-cell budget and was returned whole — the very under-reporting
 // statusLine inherits. The fix lets the helper be called from any caller
-// (RecoveryContent uses it too) without exporting the bug.
+// (recoveryContent uses it too) without exporting the bug.
 func TestTruncateStatusTextFitsContractMeasure(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

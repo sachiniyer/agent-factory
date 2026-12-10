@@ -212,6 +212,12 @@ var keyDiff = map[string]func(a, b *config.Config) bool{
 	"account_handoff": func(a, b *config.Config) bool {
 		return !reflect.DeepEqual(a.AccountHandoff, b.AccountHandoff)
 	},
+	// The push-credential gate re-resolves the session's project config on every
+	// credential request (#5571 hook slice), so a changed [hook_credentials] is
+	// in force for the next ask, not pending.
+	"hook_credentials": func(a, b *config.Config) bool {
+		return !reflect.DeepEqual(a.HookCredentials, b.HookCredentials)
+	},
 	// EffectNextDaemonStart keys — read once at startup.
 	"branch_prefix": func(a, b *config.Config) bool { return a.BranchPrefix != b.BranchPrefix },
 	// The watcher supervisor snapshots this cap when the daemon constructs it

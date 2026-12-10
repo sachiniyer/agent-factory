@@ -486,7 +486,10 @@ func migrateConfigFileWithPolicy(locked lockedTarget, doc migrateDocKind) (*Migr
 		// empty content would not parse; the file-level rule rejects it.) That
 		// layer carries the same decode seed parseProjectConfig plants — an
 		// absent [account_handoff] resolves to the compiled table either way.
-		afterPersonal = &ProjectConfig{AccountHandoff: defaultAccountHandoffConfig()}
+		afterPersonal = &ProjectConfig{
+			AccountHandoff:  defaultAccountHandoffConfig(),
+			HookCredentials: defaultHookCredentialsConfig(),
+		}
 	case doc == migrateDocPersonal:
 		if afterPersonal, err = parseProjectConfig([]byte(content), locked.link); err != nil {
 			return nil, fmt.Errorf("internal error: the migrated config would not load (no changes written): %w", err)
