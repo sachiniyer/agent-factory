@@ -134,11 +134,16 @@ cd %s
 # this session's business.
 git remote set-url origin %s
 git config --unset-all remote.origin.pushurl 2>/dev/null || true
-git fetch origin
+# Never let fetch recurse into submodules: the snapshot's cached submodule
+# URLs may name a remote the new gitlinks are not on, so recursion fetches a
+# ref the old remote does not have and fails under set-e before the sync can
+# correct it. Submodule objects are fetched after checkout + sync, matching
+# what cloning does — it fetches no submodule objects at all.
+git fetch --no-recurse-submodules origin
 # A --single-branch seed's fetch config names only the snapshot branch, so
 # the archived one is fetched by explicit refspec — the same shape
 # fetchRestoreBranch uses for fresh clones — not by the configured fetch.
-if ! git fetch origin "+refs/heads/%s:refs/remotes/origin/%s" 2>/dev/null; then
+if ! git fetch --no-recurse-submodules origin "+refs/heads/%s:refs/remotes/origin/%s" 2>/dev/null; then
   echo "the archived branch %s is not on origin; cannot restore into the seed" >&2
   exit 1
 fi
@@ -182,15 +187,18 @@ cd %s
 # the snapshot carried, which set-url leaves untouched.
 git remote set-url origin %s
 git config --unset-all remote.origin.pushurl 2>/dev/null || true
-git fetch origin
+# --no-recurse-submodules on every fetch: the snapshot's cached submodule
+# URLs may not carry the new gitlinks, so recursion aborts under set-e
+# before sync can correct it. Submodule objects come from update below.
+git fetch --no-recurse-submodules origin
 # Fetch updates branch refs but never origin/HEAD: a snapshot taken before
 # origin's default branch changed still names the old one — and a narrowed
 # --single-branch refspec may not even carry the current default. Ask the
 # remote which branch HEAD advertises, fetch it explicitly when the seed
-# lacks it, and repoint origin/HEAD at it — what a fresh clone records.
+# lacks it, and repoint origin/HEAD at it — exactly what cloning records.
 defref=$(git ls-remote --symref origin HEAD 2>/dev/null | sed -n 's/^ref: refs\/heads\/\([^[:space:]]*\).*/\1/p' | head -n1)
 if [ -n "$defref" ]; then
-  git fetch origin "+refs/heads/$defref:refs/remotes/origin/$defref" >/dev/null 2>&1 || true
+  git fetch --no-recurse-submodules origin "+refs/heads/$defref:refs/remotes/origin/$defref" >/dev/null 2>&1 || true
   git symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/$defref" 2>/dev/null || true
 fi
 base=$(git rev-parse -q --verify origin/HEAD 2>/dev/null || \
@@ -220,8 +228,8 @@ func (w *sandboxWorkspace) adoptWorkspaceSeed(cloneTimeout, shortTimeout time.Du
 	// gives a leading double-slash an implementation-defined meaning),
 	// "/a/./b", "/a/../b", "/a//b" and a trailing "/" are all refused rather
 	// than adopted under a path af normalized away.
-	if len(seed) < 2 || seed[0] != '/' || strings.Contains(seed, "\\") ||
-		filepath.Clean(seed) != seed {
+	if len(seed) < 2 || seed[0] != '/' || seed[1] == '/' || seed[1] == '\\' ||
+		strings.Contains(seed, "\\") || filepath.Clean(seed) != seed {
 		return fmt.Errorf("workspace_seed %q is not a clean absolute path on the provisioned host", seed)
 	}
 	out, err := w.shell.Run(shortTimeout, workspaceSeedCheckScript(seed), nil, false)

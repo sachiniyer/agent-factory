@@ -524,7 +524,7 @@ func TestAdoptWorkspaceSeedRefusesADifferentOrigin(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not this session's origin")
 	for _, script := range shell.scripts {
-		assert.NotContains(t, script, "git fetch origin",
+		assert.NotContains(t, script, "git fetch",
 			"a refused seed is never fetched into")
 	}
 	assert.Empty(t, w.seedPath)
@@ -806,7 +806,7 @@ func newSeedPipeline(t *testing.T, spec ProvisionSpec, verdict string) (*hookPro
 				return []byte("/remote/session\n"), nil
 			case strings.Contains(script, "credential.") && strings.Contains(script, "config --local"):
 				return nil, nil
-			case strings.Contains(script, "git fetch origin"):
+			case strings.Contains(script, "git fetch"):
 				return nil, nil // the seed ADOPT
 			case strings.Contains(script, "clone "):
 				return nil, nil // a clone — recorded, asserted absent/present by the test
@@ -888,7 +888,7 @@ func TestHookProvisionAdoptsTheSeedAndNeverClones(t *testing.T) {
 	var checked, adopted, cloned bool
 	for _, script := range pipe.scripts {
 		checked = checked || strings.Contains(script, "--is-inside-work-tree")
-		adopted = adopted || strings.Contains(script, "git fetch origin")
+		adopted = adopted || strings.Contains(script, "git fetch")
 		cloned = cloned || strings.Contains(script, "clone ")
 	}
 	assert.True(t, checked, "the seed must be verified on the host before adoption")
@@ -927,7 +927,7 @@ func TestHookProvisionRefusesUnadoptableSeeds(t *testing.T) {
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.errContains)
 			for _, script := range pipe.scripts {
-				assert.NotContains(t, script, "git fetch origin",
+				assert.NotContains(t, script, "git fetch",
 					"a refused seed is never fetched into")
 				assert.NotContains(t, script, "clone ",
 					"a refused seed fails the provision — it is not silently replaced by a clone")
@@ -949,7 +949,7 @@ func TestHookProvisionRestoreChecksOutTheArchivedBranchInTheSeed(t *testing.T) {
 
 	adopt := ""
 	for _, script := range pipe.scripts {
-		if strings.Contains(script, "git fetch origin") {
+		if strings.Contains(script, "git fetch") {
 			adopt = script
 		}
 	}
@@ -958,6 +958,10 @@ func TestHookProvisionRestoreChecksOutTheArchivedBranchInTheSeed(t *testing.T) {
 		"the restore arm verifies the archived ref exists on origin")
 	assert.Contains(t, adopt, "'siyer/w11-archived'",
 		"and checks the archived branch out in the seed")
+	assert.Contains(t, adopt, "--no-recurse-submodules",
+		"fetch never recurses into submodules before their URLs are synced")
+	assert.Contains(t, adopt, "submodule sync",
+		"and cached submodule URLs are synced before update asks them for objects")
 }
 
 // Without workspace_seed the record is today's record: the pipeline cold-clones
