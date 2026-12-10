@@ -149,8 +149,35 @@ var callMailRoute = func(method string, req, resp any) error {
 		return err
 	}
 	defer client.CloseIdleConnections()
-	return client.CallMail(method, req, resp)
+
+	// EnsureDaemon returns when the CONTROL socket answers ping; the HTTP
+	// listener binds and the session restore complete after that, so against
+	// a cold daemon this call can land in the startup window (Codex on
+	// #8248). Retry exactly the two provably-safe failures — a request that
+	// never left the process (TransportError.NotSent, e.g. an unbound
+	// socket) and the daemon's own lifecycle admission refusal, which is
+	// answered before the handler runs — inside one bounded window. An
+	// uncertain outcome, like a long poll cut mid-wait, is never replayed:
+	// its marks may have landed.
+	deadline := time.Now().Add(mailCheckAdmissionWait)
+	for {
+		err = client.CallMail(method, req, resp)
+		if err == nil ||
+			(!daemon.IsDaemonAdmissionRetryable(err) && !apiclient.IsTransportErrorNotSent(err)) ||
+			!time.Now().Before(deadline) {
+			return err
+		}
+		time.Sleep(mailCheckAdmissionPoll)
+	}
 }
+
+// mailCheckAdmissionWait bounds how long a cold-starting daemon gets to
+// finish binding its HTTP listener and restoring sessions before `af mail
+// check` reports the refusal; mailCheckAdmissionPoll is the retry cadence.
+const (
+	mailCheckAdmissionWait = 15 * time.Second
+	mailCheckAdmissionPoll = 250 * time.Millisecond
+)
 
 // mailVerbGuard refuses a remote target in-verb (classRefusedInVerb): the
 // mailbox lives on this machine's daemon until the sandbox callback wiring

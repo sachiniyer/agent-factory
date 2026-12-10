@@ -199,6 +199,16 @@ type mailCaller struct {
 	repoID string
 }
 
+// mailAddressableTitle reports whether a session title may own a mailbox
+// identity — the one rule both caller resolution and group expansion apply.
+// "human" is a deliverable ADDRESS but a session carrying that title would
+// impersonate the operator; a title that is no deliverable recipient at all
+// (a sender-only form like daemon or task:<id>, or a group spelling) can
+// never be stamped or expanded to.
+func mailAddressableTitle(title string) bool {
+	return title != "human" && mail.ValidateRecipient(title) == nil
+}
+
 // resolveMailCaller turns the request's identity/scope fields into the
 // caller's stamped address and project. A session_id claim resolves against
 // the tracked sessions exactly like the other acting RPCs — the local socket
@@ -226,7 +236,7 @@ func (s *controlServer) resolveMailCaller(sessionID, repoID, repoPath string) (m
 		// permits those spellings (mail/address.go documents them as creatable
 		// but unaddressable); the mailbox refuses the identity itself. "root"
 		// stays deliverable: whoever owns the title owns the address.
-		if title == "human" || mail.ValidateRecipient(title) != nil {
+		if !mailAddressableTitle(title) {
 			return mailCaller{}, &mailError{http.StatusConflict, fmt.Sprintf(
 				"%s: session title %q spells a reserved mail address — a session's title is its mail identity, and titles cannot change; recreate the session under another title to use mail",
 				MailReservedTitleLead, title)}
@@ -359,6 +369,13 @@ func (s *controlServer) expandMailAddress(addr, repoID string) ([]string, error)
 	switch {
 	case addr == "@idle":
 		for _, instance := range s.liveMailSessions(repoID) {
+			// A session with a reserved-identity title can never read the
+			// mail a group send would give it — resolveMailCaller refuses the
+			// identity — and a sender-only spelling (daemon, task:<id>) makes
+			// Store.Append reject the whole broadcast. Neither may expand.
+			if !mailAddressableTitle(instance.Title) {
+				continue
+			}
 			if instance.LifecycleView().Activity() == session.ActivityIdle {
 				titles = append(titles, instance.Title)
 			}
@@ -367,6 +384,9 @@ func (s *controlServer) expandMailAddress(addr, repoID string) ([]string, error)
 	case strings.HasPrefix(addr, "@program:"):
 		name := strings.TrimPrefix(addr, "@program:")
 		for _, instance := range s.liveMailSessions(repoID) {
+			if !mailAddressableTitle(instance.Title) {
+				continue
+			}
 			if instance.AgentProgram() == name {
 				titles = append(titles, instance.Title)
 			}

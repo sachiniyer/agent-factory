@@ -278,6 +278,33 @@ func TestMailSend_GroupExpansion(t *testing.T) {
 	assert.Len(t, check.Messages, 1, "me got only the @program copy — it was not idle for @idle")
 }
 
+// A session whose title spells a reserved identity — "human", or a
+// sender-only form like daemon / task:<id> — can never read its mailbox
+// (resolveMailCaller refuses it), and a sender-only recipient makes
+// Store.Append refuse the whole broadcast. Group expansion therefore skips
+// those sessions: @program:<name> and @idle deliver to the addressable
+// members only (Codex on #8248).
+func TestMailSend_GroupExpansionSkipsReservedTitles(t *testing.T) {
+	f := newMailFixture(t)
+	daemonish := f.mkSession(t, f.repoA, "daemon")
+	operatorish := f.mkSession(t, f.repoA, "human")
+	f.persistRows(t, f.repoA, f.me, f.peer, f.lurker, daemonish, operatorish)
+
+	got := f.send(t, SendMailRequest{SessionID: f.me.ID, To: "@program:claude", Body: "roll call"})
+	assert.ElementsMatch(t, []string{"me", "peer", "lurker"}, got.Recipients,
+		"the daemon/human-titled sessions expand to nothing the store would refuse or they could not read")
+
+	daemonish.SetStatusForTest(session.Ready)
+	operatorish.SetStatusForTest(session.Ready)
+	f.peer.SetStatusForTest(session.Ready)
+	got = f.send(t, SendMailRequest{SessionID: f.me.ID, To: "@idle", Body: "who is free"})
+	assert.ElementsMatch(t, []string{"peer"}, got.Recipients)
+
+	var check CheckMailResponse
+	require.NoError(t, f.cs.checkMail(context.Background(), CheckMailRequest{SessionID: f.peer.ID}, &check))
+	assert.Len(t, check.Messages, 2, "peer got both group copies")
+}
+
 func TestMailSend_BoundsAreRefusedCleanly(t *testing.T) {
 	f := newMailFixture(t)
 
