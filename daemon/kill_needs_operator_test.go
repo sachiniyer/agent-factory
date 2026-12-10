@@ -141,14 +141,21 @@ func TestKillNeedsOperator_ExplicitKillRetriesOnce(t *testing.T) {
 		"each retirement is reported once per retry cycle — the storm never returns")
 }
 
-// The "current record has a different instance identity" refusal can never
-// heal — the durable row's stable id cannot change back to the tombstoned
-// instance's — so its booking must retire as needs-operator on the first
-// attempt, not pace identical retries forever (#8265 review P2-1). A recreate
-// writing a same-title row while the tombstone stood is the refusal's
-// real-world trigger.
+// A same-titled durable row carrying a different stable id can never become
+// this tombstoned instance's again — the condition cannot heal — so whatever
+// the finish books for it must retire as needs-operator on the first attempt
+// rather than pace identical retries forever (#8265 review P2-1). The poll's
+// finish meets the refusal at its settled-teardown persist first; the
+// !deleted booking right after it is the same class now too.
 func TestFinishUserKill_DifferentInstanceIdentityRetires(t *testing.T) {
-	manager, repoID, _, inst, _ := archivedRecordFreeInstance(t, "id-mismatch")
+	manager, logs, repoID, repoPath := newStatusTestManagerCapturingLogs(t)
+	inst, _ := registerArchivable(t, manager, repoID, repoPath, "id-mismatch")
+	inst.SetBackend(&recoverFakeBackend{FakeBackend: session.NewFakeBackend()})
+	_, _, err := manager.ArchiveSession(ArchiveSessionRequest{Title: "id-mismatch", RepoID: repoID})
+	require.NoError(t, err)
+
+	// A recreate wrote a same-title row with a different stable id while the
+	// tombstone stood.
 	inst.MarkUserKilled()
 	data := inst.ToInstanceData().ForStorage()
 	data.ID = "a-different-stable-id"
@@ -157,21 +164,28 @@ func TestFinishUserKill_DifferentInstanceIdentityRetires(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, config.LoadState().SaveInstances(repoID, raw))
 
-	// The poll's finishUserKill tears the archive down cleanly, then the
-	// record delete finds the identity refusal and books it.
+	// The site's own refusal is the needs-operator class.
+	assert.True(t, session.KillCleanupNeedsOperator(differentInstanceIdentityRefusal()),
+		"the !deleted booking must be a needs-operator refusal")
+
 	manager.RefreshStatuses()
 
 	require.NotNil(t, inst.KillNeedsOperator(),
 		"the permanent identity refusal must mark the instance needs-operator")
 	assert.Equal(t, session.KillNeedsOperatorHandle, inst.KillNeedsOperator().Kind)
-	rec := persistedInstanceByTitle(t, repoID, "id-mismatch")
-	require.NotNil(t, rec.KillNeedsOperator, "the mark must persist on the row")
+	assert.Contains(t, inst.KillNeedsOperator().Refusal, "identity changed in storage")
+	// The row on disk is the REPLACEMENT's: the mark must never be written
+	// onto a different instance's record.
+	assert.Nil(t, persistedInstanceByTitle(t, repoID, "id-mismatch").KillNeedsOperator,
+		"the mark must not clobber the replacement row")
 	manager.mu.Lock()
 	retry := manager.killRetries[daemonInstanceKey(repoID, "id-mismatch")]
 	manager.mu.Unlock()
 	require.NotNil(t, retry)
 	assert.True(t, retry.Retired(), "a refusal that cannot heal retires on first booking")
 	assert.Equal(t, 1, retry.Failures())
+	assert.Equal(t, 1, strings.Count(logs.warnings.String()+logs.errors.String(),
+		"cannot be completed by retrying"), "the retirement is reported once")
 }
 
 // A repo-gone kill-admission refusal is permanent — a plain directory at the

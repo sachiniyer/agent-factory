@@ -618,7 +618,7 @@ func VerifyRegisteredWorktreeOccupant(worktreePath, repoPath string) error {
 	return boundedPointerCheck("occupant\x00"+repoPath, worktreePath, func(path string) error {
 		target, err := verifyWorktreePointerShape(path)
 		if err != nil {
-			return err
+			return pointerGoneIsIdentityMismatch(path, err)
 		}
 		// The origin's REAL metadata directory, not the `.git` pathname: a
 		// separate-git-dir origin redirects it, and comparing against the
@@ -880,22 +880,31 @@ func readBoundedPointerLineFd(f *os.File, label, displayPath string) (string, er
 func verifyWorktreePointerShape(worktreePath string) (string, error) {
 	pointerPath := filepath.Join(worktreePath, ".git")
 	target, err := readGitdirPointerFile("archived worktree pointer", pointerPath, worktreePath)
+	if err != nil {
+		return "", err
+	}
+	return requireWorktreesLeafGitdir(pointerPath, target)
+}
+
+// pointerGoneIsIdentityMismatch maps the shared shape check's .git ENOENT to
+// the identity class — but only when the occupant directory itself resolved,
+// so a conclusive "not a linked worktree" is told apart from the same ENOENT
+// reporting a dangling ancestor while it is dead (a failed observation, not
+// absence — #8003 F2, #8265). It is a per-verifier rule rather than living in
+// verifyWorktreePointerShape because the listing-miss arbiter
+// (probeMissedOccupantRegistration) reads the same ENOENT as
+// errOccupantPointerGone — ambiguous evidence its absence proof resolves —
+// and must keep seeing it.
+func pointerGoneIsIdentityMismatch(worktreePath string, err error) error {
 	if errors.Is(err, os.ErrNotExist) {
-		// A missing .git pointer is a conclusive "not a linked worktree" only
-		// when the occupant directory itself resolved — the same ENOENT
-		// reports a dangling ancestor while it is dead, which is a failed
-		// observation, not absence (#8003 F2, #8265).
 		if _, serr := os.Stat(worktreePath); serr == nil {
-			return "", worktreeIdentityMismatchf(
+			return worktreeIdentityMismatchf(
 				"the occupant at %s carries no .git worktree pointer — it is not a linked worktree: %v",
 				worktreePath, err,
 			)
 		}
 	}
-	if err != nil {
-		return "", err
-	}
-	return requireWorktreesLeafGitdir(pointerPath, target)
+	return err
 }
 
 func requireWorktreesLeafGitdir(pointerPath, target string) (string, error) {
@@ -950,7 +959,7 @@ func bareMetadataLayout(repoPath string, stat func(string) (os.FileInfo, error))
 func verifyArchivedWorktreePointer(worktreePath string) error {
 	target, err := verifyWorktreePointerShape(worktreePath)
 	if err != nil {
-		return err
+		return pointerGoneIsIdentityMismatch(worktreePath, err)
 	}
 	pointerPath := filepath.Join(worktreePath, ".git")
 	// A gitdir that still exists cannot be told apart from a live foreign

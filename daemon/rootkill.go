@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/sachiniyer/agent-factory/agentproto"
@@ -125,6 +126,14 @@ func (m *Manager) forgetKillRetry(key string) {
 // The record is retained either way; retiring stops the retrying, not the
 // retention.
 func (m *Manager) noteKillRetryFailure(repoID, key string, instance *session.Instance, err error) {
+	// The durable row's stable id belonging to a different instance is as
+	// permanent as the refusals the classifier already retires — no retry
+	// supplies an id that was never this instance's — so a persist or delete
+	// refusal carrying errStorageIdentityChanged books the needs-operator
+	// class too, wherever in the finish the swap surfaced (#8265 review).
+	if errors.Is(err, errStorageIdentityChanged) {
+		err = fmt.Errorf("%w: %v", session.ErrCleanupHandleUnusable, err)
+	}
 	title := instance.Title
 	m.mu.Lock()
 	retry := m.killRetries[key]
