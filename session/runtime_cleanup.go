@@ -1,6 +1,7 @@
 package session
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -566,24 +567,42 @@ func restoreRuntimeCleanupWithAccount(title, backendType string, data *RuntimeCl
 			ep := *data.Hook.Endpoint
 			p.endpoint = &AgentServerEndpoint{URL: ep.URL, Token: ep.Token}
 		}
+		var sp *sandboxProvisioner
 		if data.Hook.Transport != nil {
 			// The provision_cmd transport survives a restart (#5571 W11): the
 			// inner provisioner rebuilds so a paused — or simply never-rebound —
 			// row can reattach its still-running sandbox instead of being
 			// declared dead. Its error text names the hook contract, not
 			// sandbox_ssh.
-			sp := restoredSandboxProvisioner(title, data.Hook.Transport, account)
+			sp = restoredSandboxProvisioner(title, data.Hook.Transport, account)
 			sp.backendLabel = string(BackendHook)
 			p.transport = sp
 		}
-		teardown := p.reap
+		hookReap := p.reap
 		if data.Hook.HasKnownHostsDir {
 			// A provision_cmd session, which pinned one host key under
 			// hook-hosts/<slug>. Finish that half of the teardown too, or a kill that
 			// outlives its daemon reaps the machine and orphans the pin forever
 			// (#3454). See restoredHookProvisionTeardown for why the directory is
 			// resolved per attempt rather than here.
-			teardown = restoredHookProvisionTeardown(p.reap, p.slug, title)
+			hookReap = restoredHookProvisionTeardown(p.reap, p.slug, title)
+		}
+		teardown := hookReap
+		if sp != nil {
+			// Compose transport teardown in too, mirroring provisionHost's
+			// teardown: a kill or archive of a reattached row must reap the
+			// workspace AND stop the tunnel child/supervisor a reattach built —
+			// delete_cmd alone destroys the host while the local ssh keeps
+			// retrying it until the daemon exits. And as on the live path, a
+			// conclusive delete_cmd outranks an unknown workspace reap.
+			teardown = func() error {
+				sandboxErr := sp.reap()
+				hookErr := hookReap()
+				if hookErr == nil {
+					return nil
+				}
+				return errors.Join(sandboxErr, hookErr)
+			}
 		}
 		return &HookBackend{
 			provisioner: p,

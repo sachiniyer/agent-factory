@@ -220,11 +220,12 @@ func TestIdlePauseEvaluatorUnknownCPUNeverPauses(t *testing.T) {
 func TestIdlePauseEvaluatorBusyTreeBlocksThePause(t *testing.T) {
 	fx := newIdlePauseFixture(t, "60ms", "exit 0", "exit 0")
 	base := time.Now().Add(-time.Minute)
-	// Two samples across the window: the clock advanced 60s of CPU in 60ms of
-	// wall — a tree running a build flat out.
+	// Two samples across the window: the clock advanced 60s of CPU in 2s of
+	// wall — a tree running a build flat out. at_unix carries whole seconds,
+	// so the samples must be at least a second apart for a nonzero span.
 	srv := newCPUScriptServer(t, []map[string]any{
 		cpuReading(100, base),
-		cpuReading(160, base.Add(60*time.Millisecond)),
+		cpuReading(160, base.Add(2*time.Second)),
 	})
 	inst := fx.hookInstance(t, srv, "builder")
 	inst.SetStatusForTest(session.Ready)
@@ -243,9 +244,11 @@ func TestIdlePauseEvaluatorSuspendsAfterTheWindow(t *testing.T) {
 	fx := newIdlePauseFixture(t, "60ms", "exit 0", "exit 0")
 	base := time.Now().Add(-time.Minute)
 	// The tree's clock barely moved across the window — a genuinely idle host.
+	// at_unix carries whole seconds, so the samples must be at least a second
+	// apart for a nonzero span.
 	srv := newCPUScriptServer(t, []map[string]any{
 		cpuReading(100, base),
-		cpuReading(100.0005, base.Add(60*time.Millisecond)),
+		cpuReading(100.0005, base.Add(2*time.Second)),
 	})
 	inst := fx.hookInstance(t, srv, "sleeper")
 	inst.SetStatusForTest(session.Ready)
