@@ -573,6 +573,22 @@ func (i *Instance) resumeRemote(persist func(*Instance) error) error {
 		return fmt.Errorf("session %q: resume_cmd succeeded but the session is still unreachable: %w — it stays paused; the next operation retries", i.Title, err)
 	}
 	i.mu.Lock()
+	if i.userKilled {
+		// A kill landed while resume_cmd ran and already owns this row's
+		// teardown — which may have fired BEFORE this resume brought the host
+		// back up. Run the same teardown again so the sandbox is never left
+		// running unowned; the killed row takes no marker-clear and no
+		// checkpoint. delete_cmd is the host's own delete contract — re-running
+		// it after the host is already gone is the provider's no-op.
+		td := i.runtimeTeardown
+		i.mu.Unlock()
+		if td != nil {
+			if terr := td(); terr != nil {
+				log.WarningLog.Printf("session %q: teardown of a host resumed under a kill failed: %v", i.Title, terr)
+			}
+		}
+		return fmt.Errorf("session %q was killed while it resumed — the resumed host was torn back down", i.Title)
+	}
 	i.paused = nil
 	i.touchLocked()
 	i.mu.Unlock()
@@ -653,7 +669,11 @@ func (i *Instance) RemoteTreeCPU() (TreeCPUReading, error) {
 func (i *Instance) rebindHookTransport() error {
 	if p := i.hookTransportProvisioner(); p != nil {
 		p.resumeTransport()
-		return i.reattachSandbox()
+		if err := i.reattachSandbox(); err != nil {
+			return err
+		}
+		i.warmBoundServerFeatures()
+		return nil
 	}
 	hp := i.hookProvisioner()
 	if hp == nil {
@@ -706,15 +726,22 @@ func (i *Instance) rebindHookTransport() error {
 	i.liveness = LiveRunning
 	i.touchLocked()
 	i.mu.Unlock()
-	// Warm the fresh server's feature advertisement before returning: the
-	// rebind replaced remoteClient, so a lazily-built remoteAgentServer would
-	// answer offBoxTabAPI()'s dispatch "unknown" and send a shell/process tab
-	// create down the local-spawn path — which fails its missing-tmux
-	// precondition — while the preserved projectedTabManagement admitted the
-	// op at preflight. One health fetch here lands the bound server's real
-	// verdict in the cached server the spawn dispatch consults.
+	i.warmBoundServerFeatures()
+	return nil
+}
+
+// warmBoundServerFeatures resolves the freshly bound server's feature
+// advertisement before a rebind returns: bindProvisionResult replaced
+// remoteClient and cleared agentSrv, so a lazily-built remoteAgentServer
+// answers offBoxTabAPI()'s dispatch "unknown" and sends a shell/process tab
+// create down the local-spawn path — which fails its missing-tmux
+// precondition — while the preserved projectedTabManagement admitted the op
+// at preflight. One health fetch lands the bound server's real verdict in
+// the cached server the spawn dispatch consults. The provision_cmd arm
+// needs it as much as launch_cmd: its roster restore only warms the verdict
+// when surviving tabs provoke it.
+func (i *Instance) warmBoundServerFeatures() {
 	if rs, ok := i.AgentServer().(*remoteAgentServer); ok {
 		rs.featureVerdict(tabAPIFeature)
 	}
-	return nil
 }

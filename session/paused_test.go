@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -412,6 +413,42 @@ func TestEnsureRemoteAwakeWaitersShareAFailedResume(t *testing.T) {
 	assert.Equal(t, 1, fx.runCount(t, "resume-ran.log"),
 		"waiters share the failed resume's error rather than each running it")
 	assert.True(t, inst.IsPaused(), "a failed resume keeps the marker — a later op may still retry")
+}
+
+func TestEnsureRemoteAwakeKilledMidResumeTearsTheHostDown(t *testing.T) {
+	// resume_cmd spins on a release file so the kill provably lands
+	// mid-resume: the kill's own teardown may have fired before the resume
+	// brought the host back up — the resume must run it again rather than
+	// leave the sandbox running unowned.
+	goFile := filepath.Join(t.TempDir(), "resume-go")
+	fx := newPauseFixture(t, "exit 0",
+		fmt.Sprintf("while [ ! -f %q ]; do sleep 0.05; done; exit 0", goFile))
+	_, httpSrv := pauseWireServer(t)
+	inst := fx.launchStyleInstance(t, httpSrv)
+	paused, err := inst.SuspendForIdlePause(&config.RemoteHooks{PauseCmd: fx.pause}, 15*time.Minute, nil)
+	require.NoError(t, err)
+	require.True(t, paused)
+
+	var toreDown atomic.Int32
+	inst.mu.Lock()
+	inst.runtimeTeardown = func() error { toreDown.Add(1); return nil }
+	inst.mu.Unlock()
+
+	done := make(chan error, 1)
+	go func() { done <- inst.EnsureRemoteAwake(t.Context(), nil) }()
+	require.Eventually(t, func() bool { return fx.ran(t, "resume-ran.log") },
+		2*time.Second, 10*time.Millisecond, "the resume owner entered resume_cmd")
+
+	// The kill: tombstone plus whatever teardown it committed before the
+	// resume answered. The resume must close what it brought back.
+	inst.MarkUserKilled()
+	require.NoError(t, os.WriteFile(goFile, []byte("go"), 0o644))
+
+	err = <-done
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "killed")
+	assert.Equal(t, int32(1), toreDown.Load(),
+		"the resumed host's delete_cmd teardown ran again — no sandbox left running unowned")
 }
 
 func TestSuspendForIdlePauseUndoesWhenTheMarkerCannotPersist(t *testing.T) {

@@ -166,13 +166,6 @@ func (m *Manager) evaluateIdlePause(repoID string, inst *session.Instance) {
 		reset("account swap pending")
 		return
 	}
-	// The no-contact leg: an op's EnsureRemoteAwake stamp inside the window
-	// disqualifies. A zero stamp reads as ancient — a freshly loaded row
-	// starts its window from observation, not from a synthetic contact.
-	if since := time.Since(inst.LastExternalContact()); since < window {
-		reset("op contact inside the window")
-		return
-	}
 	// The no-clients leg: any live PTY subscriber or open relay on the remote
 	// server disqualifies.
 	if n := inst.RemoteStreamsActive(); n > 0 {
@@ -194,6 +187,15 @@ func (m *Manager) evaluateIdlePause(repoID string, inst *session.Instance) {
 		return
 	}
 	ev := prev.(idlePauseEvidence)
+	// The no-contact leg, evaluated against the measured span rather than the
+	// wall: a contact stamped inside the window invalidates it and the window
+	// reopens on the next tick — an idle session pauses ~pause_after after its
+	// last op, not ~2×pause_after. A zero stamp reads as ancient: a freshly
+	// loaded row starts its window from observation, not a synthetic contact.
+	if inst.LastExternalContact().After(ev.observedAt) {
+		reset("op contact inside the measured window")
+		return
+	}
 	if now.Sub(ev.observedAt) < window {
 		return // window still open — conditions keep holding
 	}
@@ -259,9 +261,26 @@ func (m *Manager) suspendIdleSession(repoID string, inst *session.Instance, hook
 			// them so a post-resume dial is fresh rather than reusing a dead
 			// relay conn.
 			m.evictRelayTransport(daemonInstanceKey(repoID, inst.Title))
-			m.publishEvent(agentproto.EventSessionUpdated, inst.ToInstanceData())
+			m.publishSessionTransition(repoID, inst)
 		}
 	}()
+}
+
+// publishSessionTransition publishes the whole-row update a pause/resume
+// edge carries — unless the row is already gone or killed. The registry
+// check and the publish share m.mu with every kill's row removal: either
+// this event precedes the removal (and so the session.killed announcement)
+// or the check sees the row gone. A session.updated for a deleted row
+// upserts it back on the events plane; the same ordering
+// refreshInstanceStatusPublishingOutage keeps (#5571 W11).
+func (m *Manager) publishSessionTransition(repoID string, inst *session.Instance) {
+	data := inst.ToInstanceData()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.instances[daemonInstanceKey(repoID, inst.Title)] != inst || inst.UserKilled() {
+		return
+	}
+	m.publishEvent(agentproto.EventSessionUpdated, data)
 }
 
 // ensureRemoteAwake is the daemon's resume gate (#5571 W11): every operation
@@ -286,11 +305,18 @@ func (m *Manager) ensureRemoteAwake(repoID string, inst *session.Instance) error
 		rowLock := m.rowWriteLockForRepo(repoID)
 		rowLock.Lock()
 		defer rowLock.Unlock()
+		// A kill that landed mid-resume already deleted this row — writing
+		// the marker-clear payload back resurrects it on disk while nothing
+		// owns the sandbox the resume brought up.
+		if i.UserKilled() {
+			return nil
+		}
 		return persistInstanceData(repoID, i.ToInstanceData())
 	})
-	if was || inst.PauseTransitioning() || inst.IsPaused() {
-		m.publishEvent(agentproto.EventSessionUpdated, inst.ToInstanceData())
+	if !(was || inst.PauseTransitioning() || inst.IsPaused()) {
+		return err
 	}
+	m.publishSessionTransition(repoID, inst)
 	return err
 }
 

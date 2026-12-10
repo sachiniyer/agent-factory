@@ -337,6 +337,66 @@ func TestIdlePauseEvaluatorSkipsATaskRun(t *testing.T) {
 	assert.False(t, have)
 }
 
+// A kill committed while a background resume waits on resume_cmd owns the
+// row: the wake must never republish the deleted row over session.updated
+// (a thin client would upsert it back), never rewrite the row's record, and
+// never report the resume as success — running delete_cmd still wins.
+func TestEnsureRemoteAwakeKillMidResumeNeverRepublishes(t *testing.T) {
+	goFile := filepath.Join(t.TempDir(), "resume-go")
+	fx := newIdlePauseFixture(t, "60ms", "exit 0",
+		fmt.Sprintf("while [ ! -f %q ]; do sleep 0.05; done; exit 0", goFile))
+	srv := newCPUScriptServer(t, nil)
+	inst := fx.hookInstance(t, srv, "ghost")
+	inst.SetStatusForTest(session.Ready)
+	inst.ReconcilePaused(&session.PausedData{Since: time.Now(), Reason: "idle for 15m"})
+	fx.seedStorage(t, inst)
+	key := daemonInstanceKey(fx.repoID, inst.Title)
+	m := &Manager{cfg: &config.Config{}, instances: map[string]*session.Instance{key: inst}, events: newEventsHub()}
+	subID, evCh := m.events.subscribe()
+	t.Cleanup(func() { m.events.unsubscribe(subID) })
+
+	done := make(chan error, 1)
+	go func() { done <- m.ensureRemoteAwake(fx.repoID, inst) }()
+	require.Eventually(t, func() bool { return fx.ran(t, "resume-ran.log") },
+		2*time.Second, 10*time.Millisecond, "the background resume entered resume_cmd")
+
+	// The kill: tombstone, registry removal — what a real kill commits before
+	// it announces session.killed.
+	inst.MarkUserKilled()
+	m.mu.Lock()
+	delete(m.instances, key)
+	m.mu.Unlock()
+	require.NoError(t, os.WriteFile(goFile, []byte("go"), 0o644))
+
+	require.Error(t, <-done, "a resume that outlived its row reports the kill, not a success")
+	// Drain the hub: nothing for this row may have been published.
+	resurrected := false
+	drain := time.After(300 * time.Millisecond)
+drainLoop:
+	for {
+		select {
+		case ev := <-evCh:
+			var peek map[string]any
+			if json.Unmarshal(ev.Data, &peek) == nil {
+				if title, _ := peek["title"].(string); title == "ghost" {
+					resurrected = true
+					break drainLoop
+				}
+			}
+		case <-drain:
+			break drainLoop
+		}
+	}
+	assert.False(t, resurrected, "session.updated resurrected the killed row")
+	// And the row's record was not rewritten underneath the delete.
+	raw, err := config.LoadRepoInstances(fx.repoID)
+	require.NoError(t, err)
+	var rows []session.InstanceData
+	require.NoError(t, json.Unmarshal(raw, &rows))
+	require.Len(t, rows, 1)
+	require.NotNil(t, rows[0].Paused, "the stored row kept its pause marker — no unpaused ghost was written")
+}
+
 func TestStatusSweepShortCircuitsAPausedRow(t *testing.T) {
 	fx := newIdlePauseFixture(t, "50ms", "exit 0", "exit 0")
 	srv := newCPUScriptServer(t, nil)
