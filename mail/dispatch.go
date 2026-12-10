@@ -27,6 +27,7 @@ package mail
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -252,9 +253,16 @@ func (s *Store) redispatchLocked(d Dispatch) (Dispatch, error) {
 		return Dispatch{}, err
 	}
 	if id, ok := s.openBySession[d.SessionID]; ok {
-		if _, err := s.recordDispatchClose(s.dispatches[id], DispatchFinishSuperseded, ""); err != nil {
+		closed, err := s.recordDispatchClose(s.dispatches[id], DispatchFinishSuperseded, "")
+		if err != nil && closed.Open() {
+			// The supersede did NOT land — writing the reopen now would leave
+			// two opens racing to close on the next replay, so the old record
+			// stands and the error reports.
 			return Dispatch{}, err
 		}
+		// A landed-but-unsynced supersede IS already applied: the reopen may
+		// proceed, and its own durability verdict reports normally (Codex on
+		// #8254 — an early return here stranded the close without its open).
 	}
 	return s.recordDispatchOpen(d)
 }
@@ -408,17 +416,21 @@ func (d *Dispatch) noticeMarked(notice string) bool {
 func (s *Store) AppendWithDispatches(m Message, ds []Dispatch) (Message, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	stored, err := s.appendMessageLocked(m)
-	if err != nil {
-		return Message{}, err
+	stored, werr := s.appendMessageLocked(m)
+	if werr != nil && stored.ID == "" {
+		return Message{}, werr
 	}
-	var werr error
+	// A landed-but-unsynced message is already in the log and index — a
+	// polling worker can read it — so its dispatch records must still land:
+	// returning early on the durability error would leave the new brief
+	// answerable with no open dispatch behind it (Codex on #8254).
+	var derr error
 	for _, d := range ds {
-		if _, rerr := s.redispatchLocked(d); rerr != nil && werr == nil {
-			werr = rerr
+		if _, rerr := s.redispatchLocked(d); rerr != nil && derr == nil {
+			derr = rerr
 		}
 	}
-	return stored, werr
+	return stored, errors.Join(werr, derr)
 }
 
 // DispatchFinishUndelivered is the close a just-opened dispatch gets when
@@ -488,20 +500,23 @@ func (s *Store) FinishWithReport(sessionID, finish string, m Message) (stored Me
 		m.ReplyTo = id
 	}
 	stored, err = s.appendMessageLocked(m)
-	if err != nil {
+	if err != nil && stored.ID == "" {
 		return Message{}, Dispatch{}, false, err
 	}
+	// A landed-but-unsynced report is already readable — the close must still
+	// land with it, or the lane stays open behind a report the dispatcher
+	// can already see (same rule as AppendWithDispatches).
 	id, ok := s.openBySession[sessionID]
 	if !ok {
-		return stored, Dispatch{}, false, nil
+		return stored, Dispatch{}, false, err
 	}
-	closed, err = s.recordDispatchClose(s.dispatches[id], finish, stored.ID)
-	if err != nil {
+	closed, cerr := s.recordDispatchClose(s.dispatches[id], finish, stored.ID)
+	if cerr != nil {
 		// The report is durable — a landed-but-unsynced close is already
 		// indexed closed, an unlanded one stays open for the retry.
-		return stored, closed, !closed.Open(), err
+		return stored, closed, !closed.Open(), errors.Join(err, cerr)
 	}
-	return stored, closed, true, nil
+	return stored, closed, true, err
 }
 
 // rewriteDispatchEvents folds the index's dispatch records back into the

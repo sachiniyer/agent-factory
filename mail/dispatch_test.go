@@ -7,6 +7,8 @@ package mail
 
 import (
 	"encoding/json"
+	"errors"
+	"os"
 	"testing"
 	"time"
 
@@ -241,6 +243,48 @@ func TestPublishDispatchNoticeRefusesAStaleSnapshot(t *testing.T) {
 	_, published, err = s.PublishDispatchNotice("sid-nobody", "ghost", DispatchNoticeIdle, notice())
 	require.NoError(t, err)
 	assert.False(t, published)
+}
+
+// A brief write that LANDED but could not be confirmed durable must still
+// run its dispatch bookkeeping: the message is already readable in the
+// index, so skipping the records would leave the new brief answerable with
+// no open dispatch behind it (Codex on #8254). The durability error still
+// reports — only rejected writes return before the records.
+func TestAppendWithDispatches_LandedErrorStillRecords(t *testing.T) {
+	dir := t.TempDir()
+	s := openAt(t, dir, time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC))
+	old := openTestDispatch(t, s, "sid-w1", "w1", "coord", DispatchViaCreate)
+
+	injected := errors.New("injected sync failure")
+	s.appendRec = func(path string, rec []byte) (int, error) {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return 0, err
+		}
+		n, _ := f.Write(rec) // lands in full; fsync is what "fails"
+		_ = f.Close()
+		return n, injected
+	}
+
+	stored, err := s.AppendWithDispatches(testMessage(), []Dispatch{
+		{SessionID: "sid-w1", Title: "w1", ReportTo: "coord", Via: DispatchViaBrief},
+	})
+	require.ErrorIs(t, err, ErrDurabilityUnconfirmed, "the durability verdict still reports")
+	require.NotEmpty(t, stored.ID, "the landed message's identity comes back")
+
+	// The bookkeeping ran anyway: the old dispatch superseded, the new lane open.
+	got, ok := s.OpenDispatchForSession("sid-w1")
+	require.True(t, ok)
+	assert.NotEqual(t, old.ID, got.ID)
+	assert.Equal(t, DispatchViaBrief, got.Via)
+
+	// And a REJECTED write (validation failure — nothing landed) skips them.
+	_, err = s.AppendWithDispatches(Message{}, []Dispatch{
+		{SessionID: "sid-w2", Title: "w2", ReportTo: "coord", Via: DispatchViaBrief},
+	})
+	assert.Error(t, err)
+	_, ok = s.OpenDispatchForSession("sid-w2")
+	assert.False(t, ok, "a rejected message records no dispatch")
 }
 
 func TestDispatchEventsSurviveCompaction(t *testing.T) {
