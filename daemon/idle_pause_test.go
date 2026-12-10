@@ -369,7 +369,10 @@ func TestEnsureRemoteAwakeKillMidResumeNeverRepublishes(t *testing.T) {
 	require.NoError(t, os.WriteFile(goFile, []byte("go"), 0o644))
 
 	require.Error(t, <-done, "a resume that outlived its row reports the kill, not a success")
-	// Drain the hub: nothing for this row may have been published.
+	// Drain the hub: the only event this row may legitimately carry is the
+	// PRE-kill "resuming" edge — published while the row was alive, before
+	// the kill landed. Anything that lacks that edge's shape (resuming with
+	// the marker still set) was published over the tombstone.
 	resurrected := false
 	drain := time.After(300 * time.Millisecond)
 drainLoop:
@@ -378,7 +381,12 @@ drainLoop:
 		case ev := <-evCh:
 			var peek map[string]any
 			if json.Unmarshal(ev.Data, &peek) == nil {
-				if title, _ := peek["title"].(string); title == "ghost" {
+				if title, _ := peek["title"].(string); title != "ghost" {
+					continue
+				}
+				resuming, _ := peek["resuming"].(bool)
+				_, hasMarker := peek["paused"]
+				if !resuming || !hasMarker {
 					resurrected = true
 					break drainLoop
 				}
@@ -387,7 +395,7 @@ drainLoop:
 			break drainLoop
 		}
 	}
-	assert.False(t, resurrected, "session.updated resurrected the killed row")
+	assert.False(t, resurrected, "session.updated over the tombstone resurrected the killed row")
 	// And the row's record was not rewritten underneath the delete.
 	raw, err := config.LoadRepoInstances(fx.repoID)
 	require.NoError(t, err)

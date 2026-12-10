@@ -358,8 +358,7 @@ func ampFrameBottomRule(content string) (string, bool) {
 // IsWorkingContent instead of the churn. Everything else has only the churn.
 func PublishesWorkingContent(agent string) bool {
 	switch agent {
-	case tmux.ProgramAmp, tmux.ProgramOpencode, tmux.ProgramClaude,
-		tmux.ProgramCodex, tmux.ProgramDevin:
+	case tmux.ProgramAmp, tmux.ProgramOpencode, tmux.ProgramClaude:
 		return true
 	}
 	return false
@@ -442,19 +441,6 @@ func IsWorkingContent(content, agent string) bool {
 		// held a byte-identical pane for a full poll mid-turn and read Ready.
 		// See isClaudeWorkingContent for how the read stays on the live frame.
 		return isClaudeWorkingContent(content)
-	case tmux.ProgramCodex, tmux.ProgramDevin:
-		// Codex and devin draw a timed status row while a turn runs —
-		// codex 0.163.0's "• Working (Ns • esc to interrupt)", devin's
-		// "Thinking · Ns (esc twice to interrupt)" — plus codex's older bare
-		// hint below the composer (#6879). The timers make the churn
-		// inference honest for them already, but chrome is strictly better
-		// evidence than pixels moving, and it keeps their in-turn answer
-		// correct through any silent repaint gap. submittedTurnContent is
-		// the codebase's scoped busy answer for exactly these indicators;
-		// presence suffices for "definitely working" here — a stale row in
-		// scrollback over-holds Running, which errs toward never pausing,
-		// the safe direction (#5571 W11 lifecycle review).
-		return submittedTurnContent(content, agent)
 	default:
 		return false
 	}
@@ -477,8 +463,21 @@ func IsWorkingContent(content, agent string) bool {
 // non-blank line (not a whole-pane substring like isReadyContent's) is the
 // strictness: scrollback above keeps its old prompts harmlessly, while an
 // echo of the submitted prompt is never the LAST line once output follows.
+//
+// codex's and devin's evidence is subtler because their input frames are NOT
+// turn-exclusive — the "›"/"❭" composer is drawn while a turn runs (queued
+// input is accepted). What separates between-turns from mid-turn is the
+// in-flight chrome that accompanies the composer only during a turn —
+// codex's "• Working (Ns • esc to interrupt)" or older bare hint, devin's
+// "Thinking · Ns (esc twice to interrupt)". So: the agent's ready frame AND
+// no submitted-turn indicator on screen. A stale Working row still answers
+// busy — the safe direction (#5571 W11 lifecycle review).
 func AwaitingInputContent(content, agent string) bool {
-	if agent != tmux.ProgramAider {
+	switch agent {
+	case tmux.ProgramCodex, tmux.ProgramDevin:
+		return isReadyContent(content, agent) && !submittedTurnContent(content, agent)
+	case tmux.ProgramAider:
+	default:
 		return false
 	}
 	plain := paneAnsiEscape.ReplaceAllString(content, "")
