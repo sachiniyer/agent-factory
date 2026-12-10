@@ -1,6 +1,8 @@
 package session
 
 import (
+	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -723,4 +725,92 @@ func TestAdoptWorkspaceSeedNeverPersistsTheLentCredential(t *testing.T) {
 	assert.NotContains(t, string(raw), "lent-SECRET-token")
 	assert.Equal(t, origin, gitIn(t, seed, "config", "--local", "--get-all", "remote.origin.url"),
 		"the remote URL is the configured clone URL verbatim — no credential material")
+}
+
+// The lent provision credential authenticates the adopt's fetches exactly
+// like the clone path — an exported variable the value-free helper reads —
+// carried to every git call as GIT_CONFIG_* environment config: live for
+// that command only, written to NO config file, remote URL or store.
+type adoptCredShell struct {
+	scripts []string
+	stdin   []string
+}
+
+func (c *adoptCredShell) Run(_ time.Duration, script string, stdin io.Reader, _ bool) ([]byte, error) {
+	c.scripts = append(c.scripts, script)
+	body := ""
+	if stdin != nil {
+		b, _ := io.ReadAll(stdin)
+		body = string(b)
+	}
+	c.stdin = append(c.stdin, body)
+	if strings.Contains(script, "--is-inside-work-tree") {
+		return []byte("OK\thttps://github.com/acme/widgets.git\thttps://github.com/acme/widgets.git\n"), nil
+	}
+	return nil, nil
+}
+
+type fakePushCredentialSource struct{ pass string }
+
+func (f fakePushCredentialSource) PushCredentialForProvision(context.Context, string) (string, error) {
+	return f.pass, nil
+}
+
+func TestAdoptWorkspaceSeedForwardsProvisionCredentialTransiently(t *testing.T) {
+	sh := &adoptCredShell{}
+	w := &sandboxWorkspace{
+		shell: sh,
+		spec: ProvisionSpec{
+			CloneURL:             "https://github.com/acme/widgets.git",
+			WorkspaceSeed:        "/opt/seeds/widgets",
+			Branch:               "siyer/w11-seed",
+			HookProvision:        true,
+			PushCredentials:      true,
+			PushCredentialSource: fakePushCredentialSource{"lent-token-42"},
+		},
+	}
+	require.NoError(t, w.adoptWorkspaceSeed(time.Minute, 10*time.Second))
+	require.Len(t, sh.scripts, 2, "check then adopt")
+	check, adopt := sh.scripts[0], sh.scripts[1]
+
+	// The adopt — and only the adopt — carries the credential: stdin feeds
+	// the exported var, GIT_CONFIG_* env pairs carry the value-free helper
+	// to every git call the script runs.
+	assert.NotContains(t, check, "AF_CLONE_PUSH_CREDENTIAL")
+	assert.Equal(t, "lent-token-42", sh.stdin[1])
+	assert.Empty(t, sh.stdin[0])
+	assert.Contains(t, adopt, "export AF_CLONE_PUSH_CREDENTIAL=$(cat)")
+	assert.Contains(t, adopt, "export GIT_TERMINAL_PROMPT=0")
+	assert.Contains(t, adopt, "export GIT_CONFIG_COUNT=2")
+	assert.Contains(t, adopt, "credential.https://github.com.helper")
+	assert.Contains(t, adopt, "export GIT_CONFIG_VALUE_0=''",
+		"the inherited helper list is reset before ours — a global store helper never sees the token")
+
+	// The persist half: nothing the adopt WRITES may carry the lent token —
+	// no config --add line, URL or file content may mention the var or value.
+	for _, line := range strings.Split(adopt, "\n") {
+		if strings.Contains(line, "--add") || strings.Contains(line, "--replace-all") {
+			assert.NotContains(t, line, "AF_CLONE_PUSH_CREDENTIAL")
+			assert.NotContains(t, line, "lent-token-42")
+		}
+	}
+}
+
+// The GIT_CONFIG_* pair the adopt emits is not decorative: on a real git,
+// `git credential fill` — the exact lookup a fetch performs — runs the
+// helper and gets the lent token back. And the repo's local config stays
+// empty: env config is runtime-only.
+func TestSeedAdoptEnvCredentialPairFeedsGitCredentialFlow(t *testing.T) {
+	repo := t.TempDir()
+	gitIn(t, repo, "init", "-q", ".")
+	exports := credentialEnvExports("https://github.com/acme/widgets.git")
+	require.Contains(t, exports, "GIT_CONFIG_COUNT=2")
+	script := "export AF_CLONE_PUSH_CREDENTIAL=lent-token-42\nexport GIT_TERMINAL_PROMPT=0\n" +
+		exports + "printf 'protocol=https\nhost=github.com\n\n' | git credential fill"
+	out, err := (localShell{}).Run(time.Minute, script, nil, true)
+	require.NoError(t, err, string(out))
+	assert.Contains(t, string(out), "password=lent-token-42",
+		"git's credential lookup — the one fetch performs — is answered by the lent token")
+	assert.NotContains(t, gitIn(t, repo, "config", "--local", "--list"), "credential",
+		"the env pair is runtime-only — the repo config holds no helper at all")
 }

@@ -536,9 +536,16 @@ func (w *sandboxWorkspace) adoptWorkspaceSeed(cloneTimeout, shortTimeout time.Du
 	if w.spec.RestoreBranch != "" {
 		checkout = w.spec.RestoreBranch
 	}
-	out, err = w.shell.Run(cloneTimeout,
-		workspaceSeedAdoptScript(seed, checkout, w.spec.RestoreBranch, w.spec.CloneURL,
-			gitPersistCredentialCommand(w.spec.CloneURL, seed)), nil, true)
+	w.provisionCredential()
+	adoptScript := workspaceSeedAdoptScript(seed, checkout, w.spec.RestoreBranch, w.spec.CloneURL,
+		gitPersistCredentialCommand(w.spec.CloneURL, seed))
+	if w.cloneCredential != "" {
+		// The adopt's fetches authenticate exactly like the clone path — see
+		// credentialEnvExports for the transient mechanism.
+		adoptScript = credentialEnvExports(w.spec.CloneURL) + adoptScript
+	}
+	script, stdin := w.credentialedGitScript(adoptScript)
+	out, err = w.shell.Run(cloneTimeout, script, stdin, true)
 	if err != nil {
 		// The claim is the script's first mutation and its ONLY refusal that
 		// leaves the lease in somebody else's hands: a failure carrying the
