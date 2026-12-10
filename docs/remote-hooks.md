@@ -292,7 +292,7 @@ Two rules, and they are the whole contract:
 
 ## Capabilities and the agent-server
 
-Because the session is driven through a real `af agent-server`, a remote-hook session matches local and docker/ssh on the capabilities listed below — with shell/process tabs version-gated on the agent-server's build, and one exception: handoff in place is offered for `ssh` and `sandbox` sessions only (`handoffInPlaceBackend`), so a hook session cannot hand off its agent in place:
+Because the session is driven through a real `af agent-server`, a remote-hook session matches local and docker/ssh on the capabilities listed below — with shell/process tabs version-gated on the agent-server's build, and one exception: handoff in place needs the shared provisioner that only a `provision_cmd` session keeps, so a `launch_cmd` hook session cannot hand off its agent in place:
 
 - **Attach / input / resize** happen client-side over the agent-server's `ws://` PTY stream — there is no hook attach proxy or preview-capture loop anymore.
 - **Preview / liveness / prompt delivery** go over the same REST surface.
