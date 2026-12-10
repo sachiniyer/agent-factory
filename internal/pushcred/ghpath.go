@@ -31,6 +31,7 @@ func LookGH(pathList string, skip ...string) (string, error) {
 	for _, dir := range skip {
 		if dir != "" {
 			skipped[filepath.Clean(dir)] = true
+			skipped[resolvedDir(dir)] = true
 		}
 	}
 	for _, dir := range filepath.SplitList(pathList) {
@@ -38,7 +39,11 @@ func LookGH(pathList string, skip ...string) (string, error) {
 			continue
 		}
 		dir = filepath.Clean(dir)
-		if skipped[dir] {
+		// The comparison must hold for a PATH entry that only LINKS to a
+		// skipped directory: a colon-bearing session dir puts a colon-free
+		// symlink to itself on the pane PATH (session.ensurePanePathDir), and a
+		// lexical match alone would let the shim resolve to itself.
+		if skipped[dir] || skipped[resolvedDir(dir)] {
 			continue
 		}
 		candidate := filepath.Join(dir, GHProgramName)
@@ -47,6 +52,17 @@ func LookGH(pathList string, skip ...string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("%w (relative PATH entries are never searched)", ErrGHNotFound)
+}
+
+// resolvedDir is dir's physical spelling — what LookGH's skip comparison needs
+// for a PATH entry that is a symlink to a skipped directory. dir itself when
+// the resolution fails (a directory that does not exist cannot hold a gh
+// anyway).
+func resolvedDir(dir string) string {
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return dir
 }
 
 // executableFile reports whether path is a regular file this process may
