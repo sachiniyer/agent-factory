@@ -165,10 +165,30 @@ var callMailRoute = func(method string, req, resp any) error {
 		if err == nil ||
 			(!daemon.IsDaemonAdmissionRetryable(err) && !apiclient.IsTransportErrorNotSent(err)) ||
 			!time.Now().Before(deadline) {
-			return err
+			return mailRouteError(method, err)
 		}
 		time.Sleep(mailCheckAdmissionPoll)
 	}
+}
+
+// mailRouteError reclassifies a RouteNotServedError the handler actually
+// produced. On the local socket apiclient reads EVERY 404 as the mux
+// catch-all ("daemon does not serve /v1/CheckMail"), but a mail handler can
+// legitimately answer 404 — the unknown-project refusal — and its envelope
+// carries the refusal's own text. Only the catch-all's exact `unknown route
+// "/v1/<Method>"` message means "this daemon predates mail"; any other 404
+// body is a refusal the handler ran and answered, surfaced verbatim so it
+// keeps its own text and exit code like the other verbs.
+func mailRouteError(method string, err error) error {
+	var notServed *apiclient.RouteNotServedError
+	if !errors.As(err, &notServed) {
+		return err
+	}
+	if notServed.Detail == "" ||
+		notServed.Detail == fmt.Sprintf("unknown route %q", "/v1/"+method) {
+		return err
+	}
+	return errors.New(notServed.Detail)
 }
 
 // mailCheckAdmissionWait bounds how long a cold-starting daemon gets to
