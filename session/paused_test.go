@@ -1,6 +1,7 @@
 package session
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -277,7 +278,7 @@ func TestSuspendForIdlePauseFailureReconnects(t *testing.T) {
 	fx := newPauseFixture(t, "exit 1", "exit 0")
 	_, httpSrv := pauseWireServer(t)
 	inst := fx.launchStyleInstance(t, httpSrv)
-	hooks := &config.RemoteHooks{PauseCmd: fx.pause}
+	hooks := &config.RemoteHooks{PauseCmd: fx.pause, ResumeCmd: fx.resume}
 
 	paused, err := inst.SuspendForIdlePause(hooks, 15*time.Minute, nil)
 	require.Error(t, err)
@@ -288,8 +289,8 @@ func TestSuspendForIdlePauseFailureReconnects(t *testing.T) {
 	rc := inst.remoteClient
 	inst.mu.RUnlock()
 	assert.NotNil(t, rc, "the transport was rebuilt after the failed pause")
-	assert.False(t, fx.ran(t, "resume-ran.log"),
-		"resume_cmd does not run after a failed pause — the host never slept")
+	assert.Equal(t, 1, fx.runCount(t, "resume-ran.log"),
+		"resume_cmd runs after a failed pause — the provider may have suspended the host before its script failed")
 }
 
 func TestSuspendForIdlePauseRefusesARecentContact(t *testing.T) {
@@ -371,6 +372,63 @@ func TestEnsureRemoteAwakeConcurrentResumesCoalesce(t *testing.T) {
 	assert.Equal(t, 1, fx.runCount(t, "resume-ran.log"),
 		"concurrent resumes coalesce into one transition")
 	assert.False(t, inst.IsPaused())
+}
+
+func TestEnsureRemoteAwakeWaitersShareAFailedResume(t *testing.T) {
+	// resume_cmd spins on a release file then fails: the owner runs the ONE
+	// transition while the waiters are provably parked on it — they must all
+	// take that attempt's error, not queue their own ten-minute retries
+	// behind the same provider outage.
+	goFile := filepath.Join(t.TempDir(), "resume-go")
+	fx := newPauseFixture(t, "exit 0",
+		fmt.Sprintf("while [ ! -f %q ]; do sleep 0.05; done; exit 1", goFile))
+	_, httpSrv := pauseWireServer(t)
+	inst := fx.launchStyleInstance(t, httpSrv)
+	paused, err := inst.SuspendForIdlePause(&config.RemoteHooks{PauseCmd: fx.pause}, 15*time.Minute, nil)
+	require.NoError(t, err)
+	require.True(t, paused)
+
+	done := make(chan error, 1)
+	go func() { done <- inst.EnsureRemoteAwake(t.Context(), nil) }()
+	require.Eventually(t, func() bool { return fx.ran(t, "resume-ran.log") },
+		2*time.Second, 10*time.Millisecond, "the resume owner entered resume_cmd")
+	var wg sync.WaitGroup
+	errs := make(chan error, 7)
+	for n := 0; n < 7; n++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); errs <- inst.EnsureRemoteAwake(t.Context(), nil) }()
+	}
+	// A beat for the waiters to reach their park on the gate, then release
+	// the script — a parked waiter joins the in-flight attempt, and only an
+	// op arriving after release claims a new one.
+	time.Sleep(150 * time.Millisecond)
+	require.NoError(t, os.WriteFile(goFile, []byte("go"), 0o644))
+	require.Error(t, <-done)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.Error(t, err)
+	}
+	assert.Equal(t, 1, fx.runCount(t, "resume-ran.log"),
+		"waiters share the failed resume's error rather than each running it")
+	assert.True(t, inst.IsPaused(), "a failed resume keeps the marker — a later op may still retry")
+}
+
+func TestSuspendForIdlePauseUndoesWhenTheMarkerCannotPersist(t *testing.T) {
+	// A pause whose durable marker never lands is undone while the hook
+	// facts are in hand: a suspended host behind an unmarked row could
+	// never be woken after a restart.
+	fx := newPauseFixture(t, "exit 0", "exit 0")
+	_, httpSrv := pauseWireServer(t)
+	inst := fx.launchStyleInstance(t, httpSrv)
+
+	persist := func(*Instance) error { return errors.New("disk full") }
+	paused, err := inst.SuspendForIdlePause(&config.RemoteHooks{PauseCmd: fx.pause, ResumeCmd: fx.resume}, 15*time.Minute, persist)
+	require.Error(t, err)
+	assert.False(t, paused)
+	assert.False(t, inst.IsPaused(), "the suspension was undone — nothing paused is left to reload")
+	assert.Equal(t, 1, fx.runCount(t, "resume-ran.log"),
+		"resume_cmd undid the suspension the checkpoint could not keep")
 }
 
 func TestEnsureRemoteAwakeResumeTimeoutIsActionable(t *testing.T) {
