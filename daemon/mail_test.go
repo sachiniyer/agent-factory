@@ -433,6 +433,16 @@ func TestMailCheck_WaitWakesOnSend(t *testing.T) {
 	}
 }
 
+// The wait bound names the CLI flag's real cap, not a raw millisecond count.
+func TestMailCheck_WaitBoundNamesTheFlagCap(t *testing.T) {
+	f := newMailFixture(t)
+	var resp CheckMailResponse
+	err := f.cs.checkMail(context.Background(), CheckMailRequest{SessionID: f.peer.ID, WaitMs: maxMailWaitMs + 1}, &resp)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--wait can be at most 30m")
+	assert.Equal(t, 400, mailHTTPStatus(t, err))
+}
+
 func TestMailCheck_WaitTimesOutToEmpty(t *testing.T) {
 	f := newMailFixture(t)
 	var resp CheckMailResponse

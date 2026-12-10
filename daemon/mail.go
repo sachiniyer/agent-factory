@@ -567,7 +567,7 @@ func (s *controlServer) checkMail(ctx context.Context, req CheckMailRequest, res
 	}
 	if req.WaitMs < 0 || req.WaitMs > maxMailWaitMs {
 		return &mailError{http.StatusBadRequest, fmt.Sprintf(
-			"%s: wait_ms must be between 0 and %d", MailBadRequestLead, maxMailWaitMs)}
+			"%s: --wait can be at most 30m (wait_ms must be between 0 and %d)", MailBadRequestLead, maxMailWaitMs)}
 	}
 	if req.Limit < 0 {
 		return &mailError{http.StatusBadRequest, fmt.Sprintf("%s: limit cannot be negative", MailBadRequestLead)}

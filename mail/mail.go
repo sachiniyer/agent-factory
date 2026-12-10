@@ -76,7 +76,7 @@ var (
 	ErrBodyTooLarge         = errors.New("mail body exceeds the 64 KiB limit")
 	ErrPayloadTooLarge      = errors.New("mail payload exceeds the 8 KiB limit")
 	ErrPayloadNotObject     = errors.New("mail payload is not a JSON object")
-	ErrSubjectNotSingleLine = errors.New("mail subject must be a single line")
+	ErrSubjectNotSingleLine = errors.New("mail subject must be a single line — put the detail in --body")
 	ErrUnhandledCap         = errors.New("mail store is at the 10,000 unhandled-message cap")
 	ErrUnknownType          = errors.New("unknown mail message type")
 	ErrNotFound             = errors.New("mail message not found")

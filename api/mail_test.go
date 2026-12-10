@@ -33,7 +33,7 @@ func TestMailExitCode_MapsRefusalsByClass(t *testing.T) {
 		{"foreign mailbox list", fmt.Errorf("%s: the caller is \"lurker\"", daemon.MailForeignMailboxLead), 2},
 		{"cross project", fmt.Errorf("%s: session \"me\" belongs to project abc", daemon.MailCrossProjectLead), 2},
 		{"dispatched not wired", fmt.Errorf("%s: it expands from each session's report_to", daemon.MailDispatchedLead), 2},
-		{"bad request", fmt.Errorf("%s: wait_ms must be between 0 and 1800000", daemon.MailBadRequestLead), 2},
+		{"bad request", fmt.Errorf("%s: --wait can be at most 30m (wait_ms must be between 0 and 1800000)", daemon.MailBadRequestLead), 2},
 		{"reserved title", fmt.Errorf("%s: session title %q spells a reserved mail address", daemon.MailReservedTitleLead, "human"), 2},
 		{"stale session claim", errors.New("the calling session \"ghost\" is not tracked by the daemon"), 2},
 		{"body too large", fmt.Errorf("%s: 70000 bytes; commit a file and send its path instead", mail.ErrBodyTooLarge), 2},
