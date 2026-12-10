@@ -57,12 +57,6 @@ func (m *Manager) runSessionTeardownGuard(guard sessionTeardownGuard, key string
 }
 
 func (m *Manager) killSessionRequestedBy(req KillSessionRequest, requester string, guard sessionTeardownGuard, register requesterTargetRegistrar) (session.InstanceData, error) {
-	if req.ForgetRecord {
-		// Routing guard: the record-only escape hatch is served by
-		// ForgetSessionRecord — the kill path tears the session down, which
-		// is exactly what the flag contracts not to do.
-		return session.InstanceData{}, fmt.Errorf("kill of session %q: a ForgetRecord request reached the ordinary kill path — route it to ForgetSessionRecord", req.Title)
-	}
 	instance, repoID, title, resolvedID, data, err := m.resolveActionSession(req.ID, req.Title, req.RepoID)
 	if err != nil {
 		return session.InstanceData{}, err

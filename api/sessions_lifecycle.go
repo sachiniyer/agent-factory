@@ -92,7 +92,7 @@ inspect and remove by hand.`,
 		// hangup would otherwise kill the caller before the reply (#5182).
 		defer ignoreTeardownHangup()()
 		if forgetRecord {
-			info, err := killSessionForgetViaDaemon(daemon.KillSessionRequest{ID: id, Title: title, RepoID: scope.RepoID, ForgetRecord: true})
+			info, err := killSessionForgetViaDaemon(daemon.ForgetSessionRecordRequest{ID: id, Title: title, RepoID: scope.RepoID})
 			warning := ""
 			if err != nil && apiclient.IsMutationCommitted(err) {
 				warning = err.Error()

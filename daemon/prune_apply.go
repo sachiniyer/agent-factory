@@ -194,10 +194,12 @@ func (m *Manager) pruneApply(req PruneSessionsRequest, resp PruneSessionsRespons
 		// identity grounds has its af record dropped while its directory is
 		// left in place. A forget that fails keeps the row in skipped with
 		// the failure named; a forgotten row leaves the skipped list — it
-		// was not "untouched".
+		// was not "untouched". The pass honors the same bound-Only set the
+		// candidate pass does: a confirmed plan forgets exactly the rows it
+		// displayed (#8286 Codex).
 		kept := make([]PruneSkippedEntry, 0, len(skipped))
 		for _, s := range skipped {
-			if !s.Forgettable {
+			if !s.Forgettable || (bound && !only[s.ID]) {
 				kept = append(kept, s)
 				continue
 			}

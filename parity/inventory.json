@@ -2043,6 +2043,7 @@
       "POST /v1/DeliverPrompt": "-",
       "POST /v1/GetConfig": "config.read",
       "POST /v1/ExplainConfig": "config.explain",
+      "POST /v1/ForgetSessionRecord": "session.kill",
       "POST /v1/HandoffReset": "handoff.mover-rails",
       "POST /v1/HandoffSession": "session.handoff",
       "POST /v1/HandoffStatus": "handoff.mover-rails",
@@ -2744,13 +2745,6 @@
           }
         }
       },
-      "KillSessionRequest": {
-        "tui": {
-          "forget_record": {
-            "ok": "The #8265 escape hatch is a deliberate CLI-only verb shape: --forget-record drops af's record for rows af cannot otherwise kill, gated on an operator-facing text contract (workspace path, occupant, left-in-place note). The TUI's kill is a per-session keypress on a selected live row — it has no reachable forgettable state, and the doctor remedy names the CLI command when a row needs it."
-          }
-        }
-      },
       "RestoreSessionRequest": {
         "cli": {
           "expected_daemon_boot_id": {
@@ -3227,11 +3221,6 @@
       "ArchiveSession": {
         "push": {
           "ok": "Opt-in: the default archive preserves the workspace and publishes nothing (W8.5); publishing the branch before the sandbox is reaped is an explicit CLI choice (`sessions archive --push`). The TUI and web archive actions take the default until the restore half (W8.6) makes the pushed path a pickable choice."
-        }
-      },
-      "KillSession": {
-        "forget_record": {
-          "ok": "The web kill acts on a selected live row — a state `kill --forget-record` (#8265) refuses by design, since the flag exists only for rows af cannot otherwise kill. The escape hatch is a deliberate CLI-only verb; the doctor remedy names the command for the rows that need it."
         }
       },
       "CreateTab": {

@@ -221,6 +221,18 @@ var httpRoutes = []HTTPRoute{
 		requestType: reflect.TypeOf(KillSessionRequest{}),
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtxPtr(cs.killSession) },
 	},
+	// A distinct route, not a flag on KillSession (#8265): the route's
+	// existence is the capability check, so a pre-flag daemon answers 404 —
+	// definitive proof the escape hatch is unsupported — instead of ignoring
+	// an unknown field and running the real kill the caller meant to avoid
+	// (#8286 Codex).
+	{
+		Method:      http.MethodPost,
+		Path:        "/v1/ForgetSessionRecord",
+		Description: "`af sessions kill --forget-record`: drop af's session record for a row af cannot otherwise kill; touches nothing on disk — no delete, move, worktree removal, branch deletion or registration change.",
+		requestType: reflect.TypeOf(ForgetSessionRecordRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.ForgetSessionRecord) },
+	},
 	{
 		Method:         http.MethodPost,
 		sandboxAllowed: true,

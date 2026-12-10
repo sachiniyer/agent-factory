@@ -187,12 +187,19 @@ func applyPrunePlan(cmd *cobra.Command, req daemon.PruneSessionsRequest, plan da
 		}
 	}
 	// The apply is bound to exactly the plan the user saw: the sessions it listed
-	// plus any interrupted prune it will finish.
+	// plus any interrupted prune it will finish AND every forgettable skip the
+	// forget pass will drop records for. Without the forgettable ids the daemon's
+	// bound-only gate would see them as unconfirmed — and an apply whose plan was
+	// nothing BUT forgets would send an EMPTY Only, which the daemon reads as an
+	// unrestricted plan-and-apply (#8286 Codex).
 	var only []string
 	for _, c := range plan.Candidates {
 		only = append(only, c.ID)
 	}
 	for _, sk := range interrupted {
+		only = append(only, sk.ID)
+	}
+	for _, sk := range forgettable {
 		only = append(only, sk.ID)
 	}
 	return pruneSessionsViaDaemon(daemon.PruneSessionsRequest{

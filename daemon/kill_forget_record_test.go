@@ -56,8 +56,8 @@ func TestForgetSessionRecord_NeedsOperatorRowForgotten(t *testing.T) {
 		"repo":     treeFingerprint(t, repoPath),
 	}
 
-	data, info, err := manager.ForgetSessionRecord(KillSessionRequest{
-		Title: "needs-op", RepoID: repoID, ForgetRecord: true,
+	data, info, err := manager.ForgetSessionRecord(ForgetSessionRecordRequest{
+		Title: "needs-op", RepoID: repoID,
 	})
 	require.NoError(t, err)
 	require.NotNil(t, info)
@@ -89,8 +89,8 @@ func TestForgetSessionRecord_LiveRowRefused(t *testing.T) {
 	manager, repoID, repoPath := newStatusTestManager(t)
 	_, wtPath := registerArchivable(t, manager, repoID, repoPath, "live-row")
 
-	_, info, err := manager.ForgetSessionRecord(KillSessionRequest{
-		Title: "live-row", RepoID: repoID, ForgetRecord: true,
+	_, info, err := manager.ForgetSessionRecord(ForgetSessionRecordRequest{
+		Title: "live-row", RepoID: repoID,
 	})
 	require.Error(t, err)
 	assert.Nil(t, info)
@@ -113,8 +113,8 @@ func TestForgetSessionRecord_GhostRowByStableID(t *testing.T) {
 		Liveness: session.LiveDead,
 	})
 
-	data, info, err := manager.ForgetSessionRecord(KillSessionRequest{
-		ID: "stable-ghost-1", RepoID: repoID, ForgetRecord: true,
+	data, info, err := manager.ForgetSessionRecord(ForgetSessionRecordRequest{
+		ID: "stable-ghost-1", RepoID: repoID,
 	})
 	require.NoError(t, err)
 	require.NotNil(t, info)
@@ -138,8 +138,8 @@ func TestForgetSessionRecord_IdentityRefusedArchiveForgotten(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(archivedPath, "foreign.txt"), []byte("not af's"), 0644))
 	before := treeFingerprint(t, archivedPath)
 
-	_, info, err := manager.ForgetSessionRecord(KillSessionRequest{
-		Title: "id-refused", RepoID: repoID, ForgetRecord: true,
+	_, info, err := manager.ForgetSessionRecord(ForgetSessionRecordRequest{
+		Title: "id-refused", RepoID: repoID,
 	})
 	require.NoError(t, err)
 	require.NotNil(t, info)
@@ -167,7 +167,7 @@ func TestPruneForgetRecord_DryRunMarksAndApplyForgets(t *testing.T) {
 
 	// Dry run: listed as a forgettable skip, nothing changes.
 	dry, err := manager.PruneSessions(PruneSessionsRequest{
-		RepoID: repoID, OlderThan: "1ms", ForgetRecord: true,
+		RepoID: repoID, OlderThan: "1ms",
 	})
 	require.NoError(t, err)
 	require.Empty(t, dry.Candidates)
@@ -180,7 +180,7 @@ func TestPruneForgetRecord_DryRunMarksAndApplyForgets(t *testing.T) {
 
 	// Apply: the record is dropped, the directory and branch stay.
 	applied, err := manager.PruneSessions(PruneSessionsRequest{
-		RepoID: repoID, OlderThan: "1ms", Apply: true, ForgetRecord: true,
+		RepoID: repoID, OlderThan: "1ms", Apply: true,
 	})
 	require.NoError(t, err)
 	require.Empty(t, applied.Pruned)
@@ -212,4 +212,39 @@ func TestPruneForgetRecord_ApplyWithoutFlagKeepsSkips(t *testing.T) {
 	require.Empty(t, applied.Forgotten)
 	require.Len(t, applied.Skipped, 1)
 	assert.False(t, diskRowGone(t, repoID, "prune-noforget"), "without the flag the record stays")
+}
+
+// TestPruneForgetRecord_ApplyBoundOnlyKeepsUnconfirmedRows: an apply bound to
+// a confirmed plan (Only) must not forget rows outside that plan — a skip
+// that became forgettable after the confirmation keeps its record (#8286
+// Codex).
+func TestPruneForgetRecord_ApplyBoundOnlyKeepsUnconfirmedRows(t *testing.T) {
+	manager, repoID, _, inst, archivedPath := seedPrunableArchive(t, "bound-forget")
+	rowID := inst.ToInstanceData().ID
+
+	require.NoError(t, os.RemoveAll(archivedPath))
+	require.NoError(t, os.MkdirAll(archivedPath, 0755))
+	before := treeFingerprint(t, archivedPath)
+
+	// Bound to a plan that names only an unrelated id: the identity-skipped
+	// row is NOT confirmed, so the forget pass must leave it untouched.
+	applied, err := manager.PruneSessions(PruneSessionsRequest{
+		RepoID: repoID, OlderThan: "1ms", Apply: true, ForgetRecord: true,
+		Only: []string{"some-other-session"},
+	})
+	require.NoError(t, err)
+	require.Empty(t, applied.Forgotten, "an unconfirmed row must never be forgotten")
+	assert.False(t, diskRowGone(t, repoID, "bound-forget"), "an unconfirmed row keeps its record")
+	assert.Equal(t, before, treeFingerprint(t, archivedPath))
+
+	// Bound to the plan that DID confirm the row: it is forgotten.
+	applied, err = manager.PruneSessions(PruneSessionsRequest{
+		RepoID: repoID, OlderThan: "1ms", Apply: true, ForgetRecord: true,
+		Only: []string{rowID},
+	})
+	require.NoError(t, err)
+	require.Len(t, applied.Forgotten, 1, "the confirmed row is forgotten")
+	assert.Equal(t, "bound-forget", applied.Forgotten[0].Title)
+	assert.True(t, diskRowGone(t, repoID, "bound-forget"))
+	assert.Equal(t, before, treeFingerprint(t, archivedPath), "the directory is left in place")
 }

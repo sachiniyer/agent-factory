@@ -96,6 +96,37 @@ func TestForgetKillVerdictData_ArchivedWithAbsentTreeIsKillable(t *testing.T) {
 	assert.Contains(t, detail, "killed normally")
 }
 
+// An archived OFF-BOX row (docker/ssh/sandbox/hook) records no local worktree
+// — its kill settles the record through the backend's own teardown, so the
+// verdict refuses it as killable, not eligible (#8286 Codex).
+func TestForgetKillVerdictData_OffBoxArchivedIsKillable(t *testing.T) {
+	data := &InstanceData{
+		Title:       "offbox",
+		BackendType: "docker",
+		Status:      Archived,
+		Liveness:    LiveArchived,
+	}
+	verdict, detail, _ := ForgetKillVerdictData(data)
+	assert.Equal(t, ForgetKillKillable, verdict)
+	assert.Contains(t, detail, "af sessions kill")
+}
+
+// The materialized twin: a docker archived row loads with NO daemon-side
+// worktree handle — the verdict must classify, never dereference the nil
+// worktree (#8286 Codex repro).
+func TestForgetKillVerdict_OffBoxArchivedMaterializedIsKillable(t *testing.T) {
+	inst, err := FromInstanceData(InstanceData{
+		Title:       "offbox",
+		BackendType: "docker",
+		Status:      Archived,
+		Liveness:    LiveArchived,
+	})
+	require.NoError(t, err)
+	verdict, detail, _ := inst.ForgetKillVerdict()
+	assert.Equal(t, ForgetKillKillable, verdict)
+	assert.Contains(t, detail, "af sessions kill")
+}
+
 // A tombstoned row with no af-owned local worktree in its record settles its
 // kill without a cleanup — killable, not a forget target.
 func TestForgetKillVerdictData_TombstoneWithoutWorktreeIsKillable(t *testing.T) {

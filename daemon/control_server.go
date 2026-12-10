@@ -711,22 +711,6 @@ func (s *controlServer) killSession(ctx context.Context, req *KillSessionRequest
 	// collision could point at a different (or gone) session (#1592 Phase 5 PR5 +
 	// follow-up: the write-path analogue of the id-keyed read/stream paths).
 	// The HEAD is read before teardown removes the worktree (#6233).
-	if req.ForgetRecord {
-		// The #8265 record-only escape hatch: no teardown runs, so no HEAD
-		// pre-read (keptBranchBeforeKill) applies and nothing the editor/
-		// sandbox fences own is touched — the verdict and the record drop are
-		// the whole operation.
-		forgotten, info, err := s.manager.ForgetSessionRecord(*req)
-		if !resp.record(err) {
-			return err
-		}
-		resp.OK = true
-		resp.ForgetRecord = info
-		// session.killed means the durable row and the authoritative map entry
-		// disappeared — exactly what the forget did.
-		s.manager.publishEvent(agentproto.EventSessionKilled, session.InstanceData{ID: forgotten.ID, Title: forgotten.Title})
-		return nil
-	}
 	kept := s.manager.keptBranchBeforeKill(*req)
 	killed, err := s.manager.killSessionRequestedBy(*req, rpcRequester(ctx), nil, track.register)
 	resp.KeptBranch = kept
@@ -742,6 +726,35 @@ func (s *controlServer) killSession(ctx context.Context, req *KillSessionRequest
 	if err == nil {
 		s.manager.publishEvent(agentproto.EventSessionKilled, session.InstanceData{ID: killed.ID, Title: killed.Title})
 	}
+	return nil
+}
+
+// ForgetSessionRecord is `af sessions kill --forget-record` (#8265): the
+// record-only drop for rows af cannot otherwise kill. It is a DISTINCT method
+// — not a flag on KillSession — because the method name is the capability
+// check: a daemon that predates it answers method-not-found, so a caller
+// asking for "nothing on disk" can never end up running the real kill an
+// ignored flag would have unleashed (#8286 Codex).
+//
+// No teardown-requester tracking applies: no teardown runs, so no HEAD
+// pre-read (keptBranchBeforeKill) and nothing the editor/sandbox fences own
+// is touched — the verdict and the record drop are the whole operation.
+func (s *controlServer) ForgetSessionRecord(req ForgetSessionRecordRequest, resp *ForgetSessionRecordResponse) error {
+	if err := s.requireStateMutationAdmission(); err != nil {
+		return err
+	}
+	if err := validateRPCRepoID(req.RepoID); err != nil {
+		return err
+	}
+	forgotten, info, err := s.manager.ForgetSessionRecord(req)
+	if !resp.record(err) {
+		return err
+	}
+	resp.OK = true
+	resp.ForgetRecord = info
+	// session.killed means the durable row and the authoritative map entry
+	// disappeared — exactly what the forget did.
+	s.manager.publishEvent(agentproto.EventSessionKilled, session.InstanceData{ID: forgotten.ID, Title: forgotten.Title})
 	return nil
 }
 

@@ -86,6 +86,7 @@ var auditedRequests = map[string]reflect.Type{
 	"DeleteProjectRequest":          reflect.TypeOf(daemon.DeleteProjectRequest{}),
 	"DeliverPromptRequest":          reflect.TypeOf(daemon.DeliverPromptRequest{}),
 	"ExplainConfigRequest":          reflect.TypeOf(daemon.ExplainConfigRequest{}),
+	"ForgetSessionRecordRequest":    reflect.TypeOf(daemon.ForgetSessionRecordRequest{}),
 	"GetConfigRequest":              reflect.TypeOf(daemon.GetConfigRequest{}),
 	"HandoffResetRequest":           reflect.TypeOf(daemon.HandoffResetRequest{}),
 	"HandoffSessionRequest":         reflect.TypeOf(daemon.HandoffSessionRequest{}),

@@ -60,7 +60,7 @@ func routedKillSession(req daemon.KillSessionRequest) (session.KeptBranch, error
 	return kept, remoteMutationError("kill", err)
 }
 
-func routedKillSessionForget(req daemon.KillSessionRequest) (*daemon.ForgetRecordInfo, error) {
+func routedKillSessionForget(req daemon.ForgetSessionRecordRequest) (*daemon.ForgetRecordInfo, error) {
 	if !apiclient.IsRemoteTarget() {
 		return daemon.KillSessionForget(req)
 	}

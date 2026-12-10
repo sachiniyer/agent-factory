@@ -142,21 +142,44 @@ type KillSessionRequest struct {
 	// paths (#1592 Phase 5 PR5). Retained TUI actions send it; one-shot CLI
 	// callers resolve by repo-scoped title.
 	ID string `json:"id"`
-	// ForgetRecord asks for the #8265 escape hatch: drop af's session record —
-	// the instance row, tombstone, and the kill-retry/needs-operator
-	// bookkeeping — and NOTHING on disk (no delete, move or `git worktree
-	// remove`; no branch deletion; no registration change). Only rows af
-	// cannot otherwise kill are eligible: the needs-operator mark, tombstoned
-	// or archived rows whose kill refuses on worktree identity, and lost or
-	// dead rows. Live rows and rows a plain kill settles are refused — the
-	// flag is never a lazy kill. `af sessions kill --forget-record` sends it;
-	// no other surface does.
-	ForgetRecord bool `json:"forget_record,omitempty"`
 	// No force field: kill always destroys the session since the unmerged-work
 	// guard was dropped (#1579). The CLI `--force` flag is accepted as a no-op
 	// but is never sent to the daemon, so the request shape exposes no
 	// misleading "safer kill" knob. Use ArchiveSession to keep a session
 	// restorable instead.
+	//
+	// The #8265 record-only escape hatch is deliberately NOT a flag on this
+	// request: a flag is silently ignored by a daemon that predates it, and a
+	// caller asking for "nothing on disk" would get a REAL kill — the exact
+	// opposite of the contract. It is its own method, ForgetSessionRecord, so
+	// a pre-flag daemon answers method-not-found instead of tearing the
+	// session down (the same argument as RebindProjectGuarded, #4822).
+}
+
+// ForgetSessionRecordRequest is the `af sessions kill --forget-record` verb
+// (#8265): drop af's session record — the instance row, tombstone, and the
+// kill-retry/needs-operator bookkeeping — and NOTHING on disk (no delete, move
+// or `git worktree remove`; no branch deletion; no registration change). Only
+// rows af cannot otherwise kill are eligible: the needs-operator mark,
+// tombstoned or archived rows whose kill refuses on worktree identity, and
+// lost or dead rows. Live rows and rows a plain kill settles are refused —
+// the verb is never a lazy kill. Only the CLI sends it.
+type ForgetSessionRecordRequest struct {
+	Title  string `json:"title"`
+	RepoID string `json:"repo_id"`
+	// ID is the session's stable id; see KillSessionRequest.ID. The ghost rows
+	// this verb serves are reachable only by stable id — refresh refuses to
+	// materialize them — so the daemon falls back to an on-disk scan.
+	ID string `json:"id"`
+}
+
+// ForgetSessionRecordResponse reports the forget's left-in-place detail.
+type ForgetSessionRecordResponse struct {
+	OK bool `json:"ok"`
+	// ForgetRecord carries the left-in-place report: the workspace the record
+	// drop did not touch, the occupant observed there, and the contract note.
+	ForgetRecord *ForgetRecordInfo `json:"forget_record,omitempty"`
+	MutationOutcome
 }
 
 // ForgetRecordInfo reports what a `kill --forget-record` left behind: the
@@ -175,9 +198,6 @@ type KillSessionResponse struct {
 	// KeptBranch is a branch af does not own that the worktree was on when the
 	// kill ran; it and its commits are left in the repo (#6233).
 	KeptBranch session.KeptBranch `json:"kept_branch,omitempty"`
-	// ForgetRecord carries the left-in-place report when the request asked for
-	// the #8265 record-only drop; empty for an ordinary kill.
-	ForgetRecord *ForgetRecordInfo `json:"forget_record,omitempty"`
 	MutationOutcome
 }
 

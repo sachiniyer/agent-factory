@@ -32,12 +32,12 @@ import (
 // and in JSON — the whole contract of the flag stated once.
 const forgetRecordNote = "left in place — inspect and remove by hand"
 
-// ForgetSessionRecord implements KillSessionRequest.ForgetRecord. Same
+// ForgetSessionRecord implements the ForgetSessionRecord verb (#8265). Same
 // resolution and the same exclusive-admission prelude as
 // killSessionRequestedBy, then the verdict, then the record drop. It returns
 // the resolved stable identity and the ForgetRecordInfo the response carries;
 // a refusal returns a nil info.
-func (m *Manager) ForgetSessionRecord(req KillSessionRequest) (session.InstanceData, *ForgetRecordInfo, error) {
+func (m *Manager) ForgetSessionRecord(req ForgetSessionRecordRequest) (session.InstanceData, *ForgetRecordInfo, error) {
 	instance, repoID, title, resolvedID, data, err := m.resolveActionSession(req.ID, req.Title, req.RepoID)
 	if err != nil && req.ID != "" && errors.Is(err, errSessionNotFound) {
 		// The in-memory id arm cannot reach a ghost row, and the

@@ -65,6 +65,16 @@ func (i *Instance) ForgetKillVerdict() (verdict ForgetKillVerdict, detail, occup
 		case LiveLost, LiveDead:
 			return ForgetKillEligible, "the session is lost/dead — af cannot otherwise kill it", ""
 		case LiveArchived:
+			// An off-box archived row (docker/ssh/sandbox/hook) materializes
+			// WITHOUT a daemon-side worktree — its gw is nil and its kill
+			// drops the record through the backend's own teardown, not the
+			// identity-refusing worktree probes this flag exists for. The
+			// same holds for a local row whose record names no af-owned
+			// worktree: its kill settles the record. Refusing as killable
+			// keeps the flag from becoming a lazy kill (#8286 Codex).
+			if gw == nil || gw.IsExternalWorktree() || gw.GetRepoPath() == "" || caps.Workspace != WorkspaceLocalWorktree {
+				return ForgetKillKillable, "this session can be killed normally — use `af sessions kill`", ""
+			}
 			return forgetArchivedVerdict(gw.GetWorktreePath(), gw.GetRepoPath(), &data)
 		default:
 			return ForgetKillKillable, "the session is live — use `af sessions kill`", ""
@@ -86,6 +96,13 @@ func ForgetKillVerdictData(data *InstanceData) (verdict ForgetKillVerdict, detai
 		case LiveLost, LiveDead:
 			return ForgetKillEligible, "the session is lost/dead — af cannot otherwise kill it", ""
 		case LiveArchived:
+			// An off-box or otherwise worktree-less archived row (a
+			// docker/ssh/sandbox/hook session records no local worktree) has
+			// a kill that settles the record through the backend's own
+			// teardown — never the identity refusal this flag serves.
+			if data.Worktree.RepoPath == "" || data.Worktree.WorktreePath == "" || data.Worktree.ExternalWorktree {
+				return ForgetKillKillable, "the record names no af-owned local worktree — its kill settles without a cleanup; use `af sessions kill`", ""
+			}
 			return forgetArchivedVerdict(data.Worktree.WorktreePath, data.Worktree.RepoPath, data)
 		default:
 			return ForgetKillKillable, "the session is live — use `af sessions kill`", ""

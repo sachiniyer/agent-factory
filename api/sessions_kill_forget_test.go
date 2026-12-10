@@ -43,9 +43,9 @@ func TestSessionsKill_ForgetRecordRoutesToForgetSeam(t *testing.T) {
 	}
 	t.Cleanup(func() { killSessionViaDaemon = prevKill })
 
-	var gotReq daemon.KillSessionRequest
+	var gotReq daemon.ForgetSessionRecordRequest
 	prev := killSessionForgetViaDaemon
-	killSessionForgetViaDaemon = func(req daemon.KillSessionRequest) (*daemon.ForgetRecordInfo, error) {
+	killSessionForgetViaDaemon = func(req daemon.ForgetSessionRecordRequest) (*daemon.ForgetRecordInfo, error) {
 		gotReq = req
 		return &daemon.ForgetRecordInfo{
 			WorkspacePath: "/home/u/repo-wt",
@@ -60,7 +60,6 @@ func TestSessionsKill_ForgetRecordRoutesToForgetSeam(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, killCalled, "--forget-record must never reach the destructive kill seam")
 	assert.Equal(t, "unprovable", gotReq.Title)
-	assert.True(t, gotReq.ForgetRecord)
 
 	var parsed map[string]any
 	require.NoError(t, json.Unmarshal(out, &parsed))
@@ -77,9 +76,9 @@ func TestSessionsKill_ForgetRecordByID(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
 	setKillForgetFlagForTest(t, "stable-123")
 
-	var gotReq daemon.KillSessionRequest
+	var gotReq daemon.ForgetSessionRecordRequest
 	prev := killSessionForgetViaDaemon
-	killSessionForgetViaDaemon = func(req daemon.KillSessionRequest) (*daemon.ForgetRecordInfo, error) {
+	killSessionForgetViaDaemon = func(req daemon.ForgetSessionRecordRequest) (*daemon.ForgetRecordInfo, error) {
 		gotReq = req
 		return &daemon.ForgetRecordInfo{WorkspacePath: "/wt", Occupant: "unregistered", Note: "left in place — inspect and remove by hand"}, nil
 	}
@@ -89,7 +88,6 @@ func TestSessionsKill_ForgetRecordByID(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "stable-123", gotReq.ID)
 	assert.Empty(t, gotReq.Title)
-	assert.True(t, gotReq.ForgetRecord)
 }
 
 // A daemon refusal (live or killable row, unproven verdict) passes through as
@@ -99,7 +97,7 @@ func TestSessionsKill_ForgetRecordRefusalPassesThrough(t *testing.T) {
 	setKillForgetFlagForTest(t, "")
 
 	prev := killSessionForgetViaDaemon
-	killSessionForgetViaDaemon = func(daemon.KillSessionRequest) (*daemon.ForgetRecordInfo, error) {
+	killSessionForgetViaDaemon = func(daemon.ForgetSessionRecordRequest) (*daemon.ForgetRecordInfo, error) {
 		return nil, errors.New(`kill --forget-record of session "live" refused: the session is live — use ` + "`af sessions kill`")
 	}
 	t.Cleanup(func() { killSessionForgetViaDaemon = prev })
@@ -129,12 +127,12 @@ func TestSessionsPrune_ForgetRecordFlagReachesDaemon(t *testing.T) {
 
 	_, err := runCmdCaptureStdout(t, sessionsPruneCmd, nil)
 	require.NoError(t, err)
-	assert.True(t, gotReq.ForgetRecord)
 	assert.True(t, gotReq.All)
 }
 
-// The apply request keeps forget-record AND binds deletions to the confirmed
-// plan's candidate ids — forgettable skipped rows are not deletion targets.
+// The apply request keeps forget-record AND binds the whole confirmed plan —
+// candidates AND forgettable skips — into Only (#8286 Codex): a forgettable
+// row absent from Only would be refused by the daemon's bound-plan gate.
 func TestApplyPrunePlan_ForgetRecordCarriedWithBoundPlan(t *testing.T) {
 	prevYes := sessionsPruneYesFlag
 	sessionsPruneYesFlag = true
@@ -159,5 +157,37 @@ func TestApplyPrunePlan_ForgetRecordCarriedWithBoundPlan(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, gotReq.Apply)
 	assert.True(t, gotReq.ForgetRecord, "the apply must carry forget_record so the daemon drops the marked records")
-	assert.Equal(t, []string{"cand-1"}, gotReq.Only, "deletion stays bound to the confirmed candidates")
+	assert.ElementsMatch(t, []string{"cand-1", "skip-1"}, gotReq.Only,
+		"the confirmed plan binds candidates AND forgettable skips — the daemon's bound gate forgets nothing outside it")
+}
+
+// A plan holding ONLY forgettable skips still binds a non-empty Only
+// (#8286 Codex): an empty Only is an unrestricted plan-and-apply on the
+// daemon, which could delete archives that became prunable after the
+// confirmation the operator never gave.
+func TestApplyPrunePlan_OnlyForgettableSkipsBindOnly(t *testing.T) {
+	prevYes := sessionsPruneYesFlag
+	sessionsPruneYesFlag = true
+	t.Cleanup(func() { sessionsPruneYesFlag = prevYes })
+
+	var gotReq daemon.PruneSessionsRequest
+	prev := pruneSessionsViaDaemon
+	pruneSessionsViaDaemon = func(req daemon.PruneSessionsRequest) (daemon.PruneSessionsResponse, error) {
+		gotReq = req
+		return daemon.PruneSessionsResponse{OK: true}, nil
+	}
+	t.Cleanup(func() { pruneSessionsViaDaemon = prev })
+
+	plan := daemon.PruneSessionsResponse{
+		Skipped: []daemon.PruneSkippedEntry{
+			{ID: "forget-1", Title: "identity-refused", Forgettable: true},
+			{ID: "keep-1", Title: "dirty-worktree"},
+		},
+	}
+	_, err := applyPrunePlan(sessionsPruneCmd,
+		daemon.PruneSessionsRequest{RepoID: "r1", OlderThan: "720h", ForgetRecord: true}, plan)
+	require.NoError(t, err)
+	assert.True(t, gotReq.Apply)
+	assert.Equal(t, []string{"forget-1"}, gotReq.Only,
+		"a forget-only plan must still bind Only — empty means unrestricted to the daemon")
 }
