@@ -51,6 +51,7 @@ const (
 	MailDispatchedLead       = "@dispatched is not wired yet"
 	MailReservedTitleLead    = "session title collides with a reserved mail address"
 	MailUnknownProjectLead   = "unknown mail project"
+	MailNoReportToLead       = "no report_to on a sessionless caller"
 )
 
 // mailError is a refusal that carries its own HTTP status: rpcHandlerCtx
@@ -567,6 +568,14 @@ func (s *controlServer) sendMail(req SendMailRequest, resp *SendMailResponse) er
 		return mailStoreError(err)
 	}
 	s.manager.mailSignal(caller.repoID)
+	// The re-dispatch edge (#8235 PR 4): a type=message a recipient's own
+	// report_to sent is a new brief — it opens a fresh dispatch on that
+	// session, superseding any open one, so a lane can be reused. `human` is
+	// no exception: a session reporting to the operator is dispatched the
+	// same way.
+	if msgType == mail.TypeMessage {
+		s.manager.noteMailBriefs(caller.repoID, caller.addr, box, recipients)
+	}
 	resp.ID = stored.ID
 	resp.To = stored.To
 	resp.From = stored.From

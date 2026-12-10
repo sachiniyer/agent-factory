@@ -1,0 +1,471 @@
+package daemon
+
+// The completion contract's daemon half (#8235 PR 4): dispatch bookkeeping
+// and the two notices. Design: docs/dev/proposals/.../agent-mailbox/
+// technical.md "Dispatch and the completion contract".
+//
+// A dispatch is durable bookkeeping in the project's mail store
+// (mail.Dispatch), opened by exactly three edges:
+//
+//   - a session created WITH A PROMPT by another session or a task
+//     (noteCreateDispatch, run once the create commits);
+//   - a live session that received a send-prompt from another session or a
+//     task (noteSendDispatch, run after the prompt lands);
+//   - a worker's report_to mailing it a new brief — type=message only —
+//     which supersedes the open dispatch and starts a new one, so a lane
+//     can be reused (noteMailBriefs).
+//
+// It closes through FinishDispatch (the worker's done/failed/blocked) or
+// through the notices sweep below.
+//
+// THE HARD RULE: a notice fires only for a session holding an OPEN dispatch
+// this code recorded. A session nobody dispatched — a pre-upgrade row, a
+// human's own session, a lane that never got a brief — is never scanned for
+// one: the sweep iterates the store's open-dispatch set, and nothing
+// pre-existing lives in it. The effective report_to a pre-field row
+// projects (#8253 F4) therefore can never turn an upgrade into a notice
+// flood — the projection only decides where a REAL dispatch's mail goes.
+//
+// Each notice is once per dispatch ever: the notice event in the log is the
+// dedupe record, so a restart cannot resend one. The 20-minute idle clock
+// is in-memory on purpose — a restart delays an idle notice, and the
+// durable mark is what keeps it singular.
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"time"
+
+	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/log"
+	"github.com/sachiniyer/agent-factory/mail"
+	"github.com/sachiniyer/agent-factory/session"
+)
+
+// dispatchIdleNoticeAfter is how long an open dispatch's session must sit
+// continuously idle before the daemon reports "idle without done" to
+// report_to — the 20 minutes the design fixes (technical.md, decided
+// 2026-12-09). A var like the other sweep tunables so a test can shorten it.
+var dispatchIdleNoticeAfter = 20 * time.Minute
+
+// effectiveReportTo resolves the address the session's finish mail reports
+// to — the stored report_to when the row carries one (every row this
+// codebase's create wrote does), else the parent's resolved title, else
+// "human" — the same projection sessions get/list apply at read (#8253 F4).
+// A session always resolves to something deliverable, so FinishDispatch
+// never meets an empty address.
+func (m *Manager) effectiveReportTo(repoID string, data session.InstanceData) string {
+	if data.ReportTo != "" {
+		return data.ReportTo
+	}
+	if data.ParentID != "" {
+		if title, _, ok := m.sessionRowByID(repoID, data.ParentID); ok && mailAddressableTitle(title) {
+			return title
+		}
+	}
+	return "human"
+}
+
+// --- the open edges -----------------------------------------------------------
+
+// noteCreateDispatch opens a dispatch on a just-committed create when the
+// session was handed a prompt by another session or a task — the "created
+// with a prompt" edge. A human's own create (no claim, no task provenance)
+// never dispatches: prompt or not, nobody is owed a report.
+//
+// Failures are logged, never returned: the session itself already committed
+// and refusing the create over bookkeeping would strand the prompt.
+func (m *Manager) noteCreateDispatch(repoID string, data session.InstanceData, req CreateSessionRequest) {
+	if req.Prompt == "" {
+		return
+	}
+	if req.SessionID == "" && req.createdBySandbox == "" && !req.TaskOrigin && req.TaskID == "" {
+		return
+	}
+	if data.ID == "" || data.ReportTo == "" {
+		// A create this code wrote always stamps both; the guard only keeps
+		// a hypothetical unreportable row from minting an unanswerable record.
+		return
+	}
+	m.openDispatchFor(repoID, mail.Dispatch{
+		SessionID: data.ID, Title: data.Title,
+		ReportTo: data.ReportTo, Via: mail.DispatchViaCreate,
+	})
+}
+
+// noteSendDispatch opens a dispatch on a live session that just took a
+// send-prompt from another session or a task — the "send-prompt from another
+// session" edge. Unlike the brief edge it never supersedes: steering a
+// mid-job worker keeps it inside the dispatch it is already owed.
+func (m *Manager) noteSendDispatch(repoID, title string, req DeliverPromptRequest) {
+	if req.SessionID == "" && !req.TaskOrigin && req.TaskID == "" {
+		return
+	}
+	m.mu.Lock()
+	inst := m.instances[daemonInstanceKey(repoID, title)]
+	m.mu.Unlock()
+	if inst == nil || inst.ID == "" {
+		return
+	}
+	data := inst.ToInstanceData()
+	m.openDispatchFor(repoID, mail.Dispatch{
+		SessionID: inst.ID, Title: data.Title,
+		ReportTo: m.effectiveReportTo(repoID, data), Via: mail.DispatchViaSendPrompt,
+	})
+}
+
+// noteMailBriefs implements the re-dispatch edge: a type=message the
+// recipient's OWN report_to sent it is a new brief, so each recipient whose
+// effective report_to is the sender gets a fresh dispatch — any prior open
+// one closing as superseded. A brief to a session that reports elsewhere
+// touches nothing — including most human sends, since only a session whose
+// report_to IS `human` is re-dispatched by one.
+func (m *Manager) noteMailBriefs(repoID, fromAddr string, box *mailBox, recipients []string) {
+	for _, r := range recipients {
+		m.mu.Lock()
+		inst := m.instances[daemonInstanceKey(repoID, r)]
+		m.mu.Unlock()
+		if inst == nil || inst.ID == "" {
+			continue
+		}
+		data := inst.ToInstanceData()
+		if m.effectiveReportTo(repoID, data) != fromAddr {
+			continue
+		}
+		if _, err := box.store.Redispatch(mail.Dispatch{
+			SessionID: inst.ID, Title: data.Title,
+			ReportTo: fromAddr, Via: mail.DispatchViaBrief,
+		}); err != nil {
+			log.WarningLog.Printf("mail dispatch: could not record re-dispatch for %q: %v", r, err)
+		}
+	}
+}
+
+func (m *Manager) openDispatchFor(repoID string, d mail.Dispatch) {
+	box, err := m.mailStoreFor(repoID)
+	if err != nil {
+		log.WarningLog.Printf("mail dispatch: cannot open %q's mailbox for a dispatch record: %v", repoID, err)
+		return
+	}
+	if _, _, err := box.store.OpenDispatch(d); err != nil {
+		log.WarningLog.Printf("mail dispatch: could not record a dispatch for %q: %v", d.Title, err)
+	}
+}
+
+// --- FinishDispatch -----------------------------------------------------------
+
+// finishDispatchScoped binds the sandbox credential's owner like the other
+// mail routes: the bound session is the caller, whatever the request says.
+func (s *controlServer) finishDispatchScoped(ctx context.Context, req FinishDispatchRequest, resp *FinishDispatchResponse) error {
+	if owner, ok := sandboxOwner(ctx); ok {
+		req.SessionID, req.RepoID, req.RepoPath = owner, "", ""
+	}
+	return s.finishDispatch(req, resp)
+}
+
+// finishDispatch closes the calling session's open dispatch and mails its
+// finish type to the effective report_to. Ordering is deliberate: the
+// dispatch closes BEFORE the message is appended. A crash between the two
+// loses the report (the worker retries and the report still lands, without
+// a dispatch to reference) — while the reverse order would leave an open
+// dispatch carrying a done it never referenced, and the sweep would later
+// send the coordinator a false "ended without reporting".
+func (s *controlServer) finishDispatch(req FinishDispatchRequest, resp *FinishDispatchResponse) error {
+	if err := s.requireStateMutationAdmission(); err != nil {
+		return err
+	}
+	msgType := mail.Type(req.Type)
+	if msgType != mail.TypeDone && msgType != mail.TypeFailed && msgType != mail.TypeBlocked {
+		return &mailError{http.StatusBadRequest, fmt.Sprintf(
+			"%s: type %q must be done, failed, or blocked — af mail done|failed|blocked",
+			MailBadRequestLead, req.Type)}
+	}
+	caller, err := s.resolveMailCaller(req.SessionID, req.RepoID, req.RepoPath)
+	if err != nil {
+		return err
+	}
+	// A sessionless caller is `human`, which holds no report_to — there is
+	// nobody to report to and no dispatch to close. The refusal names the
+	// verb a sessionless caller actually wants (api.md "Errors").
+	if caller.addr == "human" {
+		return &mailError{http.StatusConflict, fmt.Sprintf(
+			"%s: af mail %s reports a session's completion to its report_to — outside an af session there is no report_to; to mail an address directly, use `af mail send --to <addr>`",
+			MailNoReportToLead, msgType)}
+	}
+	// resolveMailCaller proved the claim resolves; resolve again for the
+	// stable id the dispatch index is keyed on.
+	inst, _, _, sessionID, _, err := s.manager.resolveActionSession(req.SessionID, "", "")
+	if err != nil {
+		return err
+	}
+	reportTo := s.manager.effectiveReportTo(caller.repoID, inst.ToInstanceData())
+	box, err := s.manager.mailStoreFor(caller.repoID)
+	if err != nil {
+		return err
+	}
+
+	report := mail.Message{
+		From:       caller.addr,
+		To:         reportTo,
+		Type:       msgType,
+		Recipients: []string{reportTo},
+		Body:       req.Summary,
+		Payload:    req.Payload,
+	}
+	// Validate BEFORE the close: an unappendable report (an over-large
+	// payload, a fixable mistake) must not consume the dispatch it was meant
+	// to close — the worker fixes the call and finishes again.
+	if err := mail.ValidateMessage(&report); err != nil {
+		return mailStoreError(err)
+	}
+	// Close the dispatch BEFORE the report append (ordering note above). A
+	// session holding none finishes with reply_to empty — the report still
+	// reaches report_to, just without a dispatch to reference.
+	closed, hasClosed, err := box.store.FinishDispatch(sessionID, string(msgType), "")
+	if err != nil {
+		return mailStoreError(err)
+	}
+	if hasClosed {
+		report.ReplyTo = closed.ID
+	}
+	stored, err := box.store.Append(report)
+	if err != nil {
+		return mailStoreError(err)
+	}
+	s.manager.mailSignal(caller.repoID)
+	resp.ID = stored.ID
+	resp.To = stored.To
+	resp.From = stored.From
+	resp.Recipients = stored.Recipients
+	resp.ReplyTo = stored.ReplyTo
+	resp.CreatedAt = stored.CreatedAt
+	return nil
+}
+
+// --- the notices sweep -------------------------------------------------------
+
+// sweepDispatchNotices is the poll-tick pass over every OPEN dispatch any
+// repo's mail store recorded: it sends the "ended without reporting" and
+// "idle without done" notices, once per dispatch, to the dispatch's
+// snapshotted report_to. Called from RefreshStatuses; a no-op until the
+// daemon's session restore completes (m.instances is not honest before
+// then, and "session absent from the map" is itself an ended signal).
+func (m *Manager) sweepDispatchNotices() {
+	if !m.Ready() {
+		return
+	}
+	repoIDs, err := m.dispatchRepoIDs()
+	if err != nil {
+		log.WarningLog.Printf("mail dispatch: cannot enumerate mail projects: %v", err)
+		return
+	}
+	open := map[string]struct{}{}
+	for _, repoID := range repoIDs {
+		box, err := m.mailStoreFor(repoID)
+		if err != nil {
+			log.WarningLog.Printf("mail dispatch: cannot open %q's mailbox for the notice sweep: %v", repoID, err)
+			continue
+		}
+		for _, d := range box.store.OpenDispatches() {
+			open[d.ID] = struct{}{}
+			m.noteDispatch(repoID, box, d)
+		}
+	}
+	// Retire idle timers for dispatches that closed since the last tick —
+	// the map keys a timer per OPEN dispatch id, and a closed one must not
+	// hold a streak a same-named successor could inherit.
+	m.mu.Lock()
+	for id := range m.dispatchIdleSince {
+		if _, ok := open[id]; !ok {
+			delete(m.dispatchIdleSince, id)
+		}
+	}
+	m.mu.Unlock()
+}
+
+// dispatchRepoIDs lists the projects whose mail stores the sweep must open:
+// every repo holding a tracked session (live or archived rows — an archived
+// session's open dispatch still reports), plus every repo with a mail
+// directory on disk, so a dispatch whose whole fleet was killed still
+// reaches its ended notice.
+func (m *Manager) dispatchRepoIDs() ([]string, error) {
+	seen := map[string]struct{}{}
+	m.mu.Lock()
+	for key := range m.instances {
+		rid, _ := splitDaemonInstanceKey(key)
+		seen[rid] = struct{}{}
+	}
+	m.mu.Unlock()
+	home, err := config.GetConfigDir()
+	if err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(filepath.Join(home, "mail"))
+	if err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("list mail directories: %w", err)
+	}
+	for _, e := range entries {
+		if e.IsDir() && config.ValidateRepoID(e.Name()) == nil {
+			seen[e.Name()] = struct{}{}
+		}
+	}
+	return slices.Sorted(maps.Keys(seen)), nil
+}
+
+// noteDispatch checks one open dispatch against its session's current state
+// and sends whichever notice is owed, once.
+func (m *Manager) noteDispatch(repoID string, box *mailBox, d mail.Dispatch) {
+	reason, idle := m.dispatchSessionState(repoID, d)
+	if reason != "" {
+		m.sendDispatchEndedNotice(repoID, box, d, reason)
+		m.mu.Lock()
+		delete(m.dispatchIdleSince, d.ID)
+		m.mu.Unlock()
+		return
+	}
+	if idle && d.IdleNoticeID == "" {
+		// The idle clock is in-memory: a restart re-arms it (delaying the
+		// notice), while the durable mark is what keeps it singular.
+		m.mu.Lock()
+		if m.dispatchIdleSince == nil {
+			m.dispatchIdleSince = map[string]time.Time{}
+		}
+		since, tracked := m.dispatchIdleSince[d.ID]
+		if !tracked {
+			m.dispatchIdleSince[d.ID] = nowFunc()
+			m.mu.Unlock()
+			return
+		}
+		m.mu.Unlock()
+		if nowFunc().Sub(since) >= dispatchIdleNoticeAfter {
+			m.sendDispatchIdleNotice(repoID, box, d)
+		}
+		return
+	}
+	if idle {
+		// Notice already sent for this dispatch — nothing more to time.
+		return
+	}
+	// Not idle — any recorded idle streak resets (the notice clock measures
+	// CONTINUOUS idleness).
+	m.mu.Lock()
+	delete(m.dispatchIdleSince, d.ID)
+	m.mu.Unlock()
+}
+
+// dispatchSessionState answers the two questions the sweep asks of an open
+// dispatch's session: the ended transition to report ("" when the session
+// is still tracked and live), and whether it is idle right now.
+//
+// "Ended" is exactly the transitions the contract names: the record is gone
+// (kill removes it), or it carries the kill tombstone, or it is archived,
+// dead, or lost past the restore-attempt window — the durable give-up the
+// restore loop stamps. A Lost session still inside its restore attempts is
+// not ended: recovery may still return it, and a revival must never find a
+// failure notice already sent.
+func (m *Manager) dispatchSessionState(repoID string, d mail.Dispatch) (endedReason string, idle bool) {
+	m.mu.Lock()
+	var inst *session.Instance
+	for key, candidate := range m.instances {
+		rid, _ := splitDaemonInstanceKey(key)
+		if rid != repoID || candidate.ID != d.SessionID {
+			continue
+		}
+		inst = candidate
+		break
+	}
+	m.mu.Unlock()
+	if inst == nil {
+		// Kill removes the row: a dispatch's session leaving the tracked set
+		// is the ended transition the notice names.
+		return "was killed", false
+	}
+	view := inst.LifecycleView()
+	switch {
+	case view.UserKilled:
+		return "was killed", false
+	case view.Liveness == session.LiveArchived:
+		return "was archived", false
+	case view.Liveness == session.LiveDead:
+		return "ended — the session is dead (its backing tmux/worktree vanished)", false
+	case view.Liveness == session.LiveLost:
+		if view.LostRestoreGaveUp {
+			return "stayed lost past the restore-attempt window", false
+		}
+		return "", false
+	}
+	return "", view.Activity() == session.ActivityIdle
+}
+
+// sendDispatchEndedNotice mails the "ended without reporting" failure — a
+// `failed` from `daemon` to report_to naming the session and its transition
+// — then closes the dispatch as ended. Send first, mark after: the reverse
+// would let a crash between them swallow the only notice a dispatcher ever
+// gets; a resend after a crashed mark risks one duplicate, which a missing
+// notice never risks.
+func (m *Manager) sendDispatchEndedNotice(repoID string, box *mailBox, d mail.Dispatch, reason string) {
+	if d.EndedNoticeID != "" {
+		// The notice is already durable; a leftover open dispatch just needs
+		// its close (for example, when a crash landed the mark but not the
+		// end event).
+		m.closeEndedDispatch(box, d, d.EndedNoticeID)
+		return
+	}
+	stored, err := box.store.Append(mail.Message{
+		From:       "daemon",
+		To:         d.ReportTo,
+		Type:       mail.TypeFailed,
+		Recipients: []string{d.ReportTo},
+		Subject:    fmt.Sprintf("session %s ended without reporting", d.Title),
+		Body:       fmt.Sprintf("session %q %s while holding an open dispatch — it never sent done or failed. The dispatch (%s) is now closed.", d.Title, reason, d.ID),
+		ReplyTo:    d.ID,
+	})
+	if err != nil {
+		log.WarningLog.Printf("mail dispatch: cannot send ended notice for %q: %v", d.Title, err)
+		return
+	}
+	m.mailSignal(repoID)
+	m.closeEndedDispatch(box, d, stored.ID)
+}
+
+// closeEndedDispatch retires an ended dispatch through the same dispatch_end
+// record a worker's finish writes, marked finish="ended" and carrying the
+// notice's message id. The close is keyed by DISPATCH id, never by session:
+// a re-dispatch may already hold the session's open slot, and closing by
+// session would retire the wrong record.
+func (m *Manager) closeEndedDispatch(box *mailBox, d mail.Dispatch, noticeMessageID string) {
+	if _, err := box.store.NoteDispatchNotice(d.ID, mail.DispatchNoticeEnded, noticeMessageID); err != nil {
+		log.WarningLog.Printf("mail dispatch: cannot mark ended notice for %q: %v", d.Title, err)
+	}
+	if _, _, err := box.store.CloseDispatch(d.ID, mail.DispatchFinishEnded, noticeMessageID); err != nil {
+		log.WarningLog.Printf("mail dispatch: cannot close ended dispatch for %q: %v", d.Title, err)
+	}
+}
+
+// sendDispatchIdleNotice mails the one "idle without done" status the
+// dispatch may ever carry — from `daemon` to report_to — and marks it sent.
+func (m *Manager) sendDispatchIdleNotice(repoID string, box *mailBox, d mail.Dispatch) {
+	stored, err := box.store.Append(mail.Message{
+		From:       "daemon",
+		To:         d.ReportTo,
+		Type:       mail.TypeStatus,
+		Recipients: []string{d.ReportTo},
+		Subject:    fmt.Sprintf("session %s is idle without reporting done", d.Title),
+		Body: fmt.Sprintf("session %q has been idle for over %s holding an open dispatch (%s) and has not sent done or failed — it may be waiting on a question.",
+			d.Title, dispatchIdleNoticeAfter, d.ID),
+		ReplyTo: d.ID,
+	})
+	if err != nil {
+		log.WarningLog.Printf("mail dispatch: cannot send idle notice for %q: %v", d.Title, err)
+		return
+	}
+	m.mailSignal(repoID)
+	if _, err := box.store.NoteDispatchNotice(d.ID, mail.DispatchNoticeIdle, stored.ID); err != nil {
+		log.WarningLog.Printf("mail dispatch: cannot mark idle notice for %q: %v", d.Title, err)
+	}
+}

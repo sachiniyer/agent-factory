@@ -536,6 +536,12 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 	// same pending row above and therefore must settle it on the same events plane.
 	m.publishEvent(agentproto.EventSessionCreated, data)
 
+	// The completion contract (#8235 PR 4): a session created WITH A PROMPT by
+	// another session or a task opens a dispatch — the record its report_to's
+	// notices and the worker's done/failed/blocked ride on. Logged-only on
+	// failure: the create committed, and bookkeeping cannot uncommit it.
+	m.noteCreateDispatch(repo.ID, data, req)
+
 	return data, nil
 }
 

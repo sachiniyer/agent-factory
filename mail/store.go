@@ -60,9 +60,10 @@ const logFileName = "mail.jsonl"
 // newer daemon is survivable for this daemon rather than a wedge.
 const logVersion = 1
 
-// Event kinds. "message" carries a whole message; the other two carry
-// (message id, recipient, time) and fold into the message's per-recipient
-// HandledAt/NudgedAt at load.
+// Event kinds. "message" carries a whole message; "handled" and "nudged"
+// carry (message id, recipient, time) and fold into the message's
+// per-recipient HandledAt/NudgedAt at load. The three dispatch_* kinds are
+// the completion-contract record (mail/dispatch.go, #8235 PR 4).
 const (
 	kindMessage = "message"
 	kindHandled = "handled"
@@ -109,12 +110,18 @@ type Store struct {
 	dir  string
 	path string
 
-	mu        sync.Mutex
-	order     []*Message          // creation order; ids sort the same way
-	byID      map[string]*Message // order's index
-	unhandled int                 // messages with ≥1 recipient who has not handled
-	skipped   int                 // lines load could not use (corrupt, unknown version/kind, orphan)
-	size      int64               // bytes of mail.jsonl ending on a complete-record boundary
+	mu    sync.Mutex
+	order []*Message          // creation order; ids sort the same way
+	byID  map[string]*Message // order's index
+	// dispatches is the completion-contract index (#8235 PR 4): every
+	// recorded dispatch by id, the open ones keyed again by session id.
+	// Rebuilt from the same log at Open, rewritten by the same compaction.
+	dispatches    map[string]*Dispatch
+	dispatchOrder []*Dispatch // open order, like order
+	openBySession map[string]string
+	unhandled     int   // messages with ≥1 recipient who has not handled
+	skipped       int   // lines load could not use (corrupt, unknown version/kind, orphan)
+	size          int64 // bytes of mail.jsonl ending on a complete-record boundary
 	// writeBlocked refuses every append once a torn record could neither be
 	// truncated nor re-aligned: the file does not end on a record boundary,
 	// so an O_APPEND write would glue a valid, acknowledged record onto the
@@ -177,14 +184,16 @@ func Open(dir string) (*Store, error) {
 // load that must fail its recovery to exercise writeBlocked.
 func newStore(dir string) *Store {
 	return &Store{
-		dir:       dir,
-		path:      filepath.Join(dir, logFileName),
-		byID:      make(map[string]*Message),
-		truncate:  os.Truncate,
-		appendRec: appendRecordSynced,
-		appendRaw: appendBytes,
-		syncFile:  fsyncFile,
-		now:       time.Now,
+		dir:           dir,
+		path:          filepath.Join(dir, logFileName),
+		byID:          make(map[string]*Message),
+		dispatches:    make(map[string]*Dispatch),
+		openBySession: make(map[string]string),
+		truncate:      os.Truncate,
+		appendRec:     appendRecordSynced,
+		appendRaw:     appendBytes,
+		syncFile:      fsyncFile,
+		now:           time.Now,
 	}
 }
 
@@ -278,6 +287,8 @@ func (s *Store) applyLine(line []byte) {
 		}
 		s.order = append(s.order, m)
 		s.byID[m.ID] = m
+	case kindDispatchOpen, kindDispatchEnd, kindDispatchNotice:
+		s.applyDispatchEvent(line)
 	case kindHandled, kindNudged:
 		var ev recipientEvent
 		if err := json.Unmarshal(line, &ev); err != nil || ev.ID == "" || ev.Recipient == "" || ev.At.IsZero() {
@@ -605,6 +616,12 @@ func syncNewDirEntries(dir string, syncDirFn func(string) error) error {
 	return nil
 }
 
+// ValidateMessage enforces the store's bounds without appending — the
+// FinishDispatch caller's preflight: it must refuse an unappendable report
+// BEFORE closing the dispatch, or a fixable mistake (an over-large payload)
+// would consume the record it meant to close.
+func ValidateMessage(m *Message) error { return validateMessage(m) }
+
 // validateMessage enforces the bounds before anything is stored. Every
 // refusal carries a typed error the RPC layer can map (api.md's error
 // table), and its message names the fix.
@@ -796,6 +813,12 @@ func (s *Store) Compact(retention time.Duration) (CompactResult, error) {
 			buf.Write(ack)
 			buf.WriteByte('\n')
 		}
+	}
+	// Dispatch records ride along unconditionally: they are few and small,
+	// and the open set plus notice marks are the once-per-dispatch dedupe a
+	// rewrite must never drop.
+	if err := s.rewriteDispatchEvents(&buf); err != nil {
+		return res, err
 	}
 
 	if err := config.AtomicWriteFileRefusingLink(s.path, buf.Bytes(), 0o600); err != nil {

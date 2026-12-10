@@ -379,6 +379,9 @@ func (m *Manager) deliverPromptWithOutcome(req DeliverPromptRequest) (string, se
 			}
 			return "", session.PromptCouldNotConfirm, false, session.InstanceData{}, err
 		}
+		// The prompt landed: a send from another session or a task opens the
+		// target's dispatch (#8235 PR 4).
+		m.noteSendDispatch(repo.ID, req.Title, req)
 		return "sent", deliveryStatus, false, session.InstanceData{}, nil
 	}
 
@@ -428,6 +431,7 @@ func (m *Manager) deliverPromptWithOutcome(req DeliverPromptRequest) (string, se
 				}
 				return "", session.PromptCouldNotConfirm, false, session.InstanceData{}, serr
 			}
+			m.noteSendDispatch(repo.ID, req.Title, req)
 			return "sent", deliveryStatus, false, session.InstanceData{}, nil
 		}
 		// A committed auto-create (#3357) provisioned a sandbox it could not

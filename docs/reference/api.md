@@ -76,6 +76,7 @@ Request fields are the JSON keys of each route's request body; a `—` means the
 | `POST` | `/v1/CheckMail` | `session_id`, `repo_id`, `repo_path`, `peek`, `wait_ms`, `types`, `from`, `limit` | Return the caller's own unhandled mail and mark it handled (peek leaves it unhandled). wait_ms long-polls, bounded, for the next matching message. Reads only the caller's own mailbox. |
 | `POST` | `/v1/ListMail` | `session_id`, `repo_id`, `repo_path`, `to`, `from`, `unhandled`, `since`, `limit` | List the caller's own mail, oldest first; filters: from, unhandled, since, limit. Reads only the caller's own mailbox. |
 | `POST` | `/v1/GetMail` | `session_id`, `repo_id`, `repo_path`, `id` | Return one message by id — only if the caller sent it or is among its recipients. |
+| `POST` | `/v1/FinishDispatch` | `session_id`, `repo_id`, `repo_path`, `type`, `summary`, `payload` | Close the calling session's current dispatch and mail its finish type (done\|failed\|blocked), summary and payload to the session's effective report_to, reply_to naming the dispatch. A sessionless caller is refused — it has no report_to. |
 | `POST` | `/v1/ListOnComplete` | — | List task spawned-session lifecycle choices and consequences, least destructive first. |
 | `POST` | `/v1/ListTasks` | — | List every task across all repos. |
 | `POST` | `/v1/AddTask` | `task`, `actor`, `validate_path`, `session_id` | Append a new task and re-arm the scheduler; an enabled archived/archiving target_session is refused before commit. |
