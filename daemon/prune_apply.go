@@ -189,6 +189,28 @@ func (m *Manager) pruneApply(req PruneSessionsRequest, resp PruneSessionsRespons
 			}
 		}
 	}
+	if req.ForgetRecord {
+		// The --forget-record pass (#8265): every row the verdict refused on
+		// identity grounds has its af record dropped while its directory is
+		// left in place. A forget that fails keeps the row in skipped with
+		// the failure named; a forgotten row leaves the skipped list — it
+		// was not "untouched".
+		kept := make([]PruneSkippedEntry, 0, len(skipped))
+		for _, s := range skipped {
+			if !s.Forgettable {
+				kept = append(kept, s)
+				continue
+			}
+			forgotten, err := m.pruneForgetRecord(s)
+			if err != nil {
+				s.Reason += "; --forget-record kept the record: " + err.Error()
+				kept = append(kept, s)
+				continue
+			}
+			resp.Forgotten = append(resp.Forgotten, *forgotten)
+		}
+		skipped = kept
+	}
 	resp.Skipped = skipped
 	sort.Slice(resp.Skipped, func(a, b int) bool {
 		if resp.Skipped[a].RepoID != resp.Skipped[b].RepoID {

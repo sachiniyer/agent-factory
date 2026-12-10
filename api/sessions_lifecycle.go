@@ -20,7 +20,7 @@ import (
 // the other session verbs, so tests substitute them from one place.
 
 var sessionsKillCmd = &cobra.Command{
-	Use:   "kill <title>",
+	Use:   "kill [title]",
 	Short: "Permanently delete a session and af-owned resources",
 	Long: `Permanently delete the session record and stop its terminals. Remove only
 worktrees and branches owned by af; user-owned resources stay.
@@ -30,11 +30,41 @@ For normal "done with this session" cleanup, prefer:
 
 Deletion is permanent. Uncommitted or unmerged work in af-owned resources may
 be lost. Archive instead to keep the session restorable.
---force is accepted but has no effect (kept for backward compatibility).`,
-	Args: cobra.ExactArgs(1),
+--force is accepted but has no effect (kept for backward compatibility).
+--id targets a session by its stable id instead of <title>.
+
+--forget-record drops ONLY af's session record — the instance row, tombstone
+and kill-retry bookkeeping — and nothing on disk: no delete, no move, no
+'git worktree remove', no branch deletion, no registration change. It is the
+escape hatch for rows af cannot otherwise kill (a kill that refuses on
+worktree identity, the needs-operator state, lost or dead sessions): a live
+or cleanly killable session is refused, so the flag never becomes a lazy
+kill. The workspace path, its occupant and a left-in-place note are printed —
+inspect and remove by hand.`,
+	Args: cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		log.Initialize(false)
 		defer log.Close()
+
+		title := ""
+		if len(args) == 1 {
+			title = args[0]
+		}
+		id, err := cmd.Flags().GetString("id")
+		if err != nil {
+			return jsonError(err)
+		}
+		forgetRecord, err := cmd.Flags().GetBool("forget-record")
+		if err != nil {
+			return jsonError(err)
+		}
+		display := title
+		if display == "" {
+			display = id
+		}
+		if display == "" {
+			return jsonError(fmt.Errorf("a session <title> or --id is required"))
+		}
 
 		// Honor --repo scoping (#761). An empty repoID preserves the prior
 		// all-repo search; a non-empty one confines the kill to that repo so a
@@ -61,12 +91,34 @@ be lost. Archive instead to keep the session restorable.
 		// is running inside closes the pane's pty under it, and the kernel
 		// hangup would otherwise kill the caller before the reply (#5182).
 		defer ignoreTeardownHangup()()
-		kept, err := killSessionViaDaemon(daemon.KillSessionRequest{Title: args[0], RepoID: scope.RepoID})
+		if forgetRecord {
+			info, err := killSessionForgetViaDaemon(daemon.KillSessionRequest{ID: id, Title: title, RepoID: scope.RepoID, ForgetRecord: true})
+			warning := ""
+			if err != nil && apiclient.IsMutationCommitted(err) {
+				warning = err.Error()
+			} else if err != nil {
+				return jsonError(scope.nameMiss(display, err))
+			}
+			result := map[string]any{"ok": true}
+			if warning != "" {
+				result["warning"] = warning
+			}
+			if info != nil {
+				result["workspace_path"] = info.WorkspacePath
+				result["occupant"] = info.Occupant
+				result["note"] = info.Note
+				if info.Detail != "" {
+					result["detail"] = info.Detail
+				}
+			}
+			return jsonOut(result)
+		}
+		kept, err := killSessionViaDaemon(daemon.KillSessionRequest{ID: id, Title: title, RepoID: scope.RepoID})
 		warning := ""
 		if err != nil && apiclient.IsMutationCommitted(err) {
 			warning = err.Error()
 		} else if err != nil {
-			return jsonError(scope.nameMiss(args[0], err))
+			return jsonError(scope.nameMiss(display, err))
 		}
 
 		result := map[string]any{"ok": true}

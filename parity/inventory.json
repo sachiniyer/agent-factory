@@ -2351,7 +2351,9 @@
       "af sessions handoff --help": "meta.discovery",
       "af sessions handoff --to": "session.handoff",
       "af sessions kill --force": "session.kill",
+      "af sessions kill --forget-record": "session.kill",
       "af sessions kill --help": "meta.discovery",
+      "af sessions kill --id": "session.kill",
       "af sessions list --all": "session.list",
       "af sessions list --help": "meta.discovery",
       "af sessions list --limit": "session.list.filters",
@@ -2366,6 +2368,7 @@
       "af sessions preview --tab-name": "session.preview-tab",
       "af sessions prune --all": "session.prune",
       "af sessions prune --apply": "session.prune",
+      "af sessions prune --forget-record": "session.prune",
       "af sessions prune --yes": "session.prune",
       "af sessions prune --help": "meta.discovery",
       "af sessions prune --older-than": "session.prune",
@@ -2742,9 +2745,9 @@
         }
       },
       "KillSessionRequest": {
-        "cli": {
-          "id": {
-            "ok": "The CLI resolves one session by title under --repo scoping and dispatches it in the same call — a one-shot command has no retained intent boundary for a stable id to protect, the same contract RestoreSession/ResumeFromLimit/HandoffSession already declare `ok`. `sessions archive --self` is the exception that does send the resolved row's id: the caller's own identity cannot come from the arguments."
+        "tui": {
+          "forget_record": {
+            "ok": "The #8265 escape hatch is a deliberate CLI-only verb shape: --forget-record drops af's record for rows af cannot otherwise kill, gated on an operator-facing text contract (workspace path, occupant, left-in-place note). The TUI's kill is a per-session keypress on a selected live row — it has no reachable forgettable state, and the doctor remedy names the CLI command when a row needs it."
           }
         }
       },
@@ -3226,6 +3229,11 @@
           "ok": "Opt-in: the default archive preserves the workspace and publishes nothing (W8.5); publishing the branch before the sandbox is reaped is an explicit CLI choice (`sessions archive --push`). The TUI and web archive actions take the default until the restore half (W8.6) makes the pushed path a pickable choice."
         }
       },
+      "KillSession": {
+        "forget_record": {
+          "ok": "The web kill acts on a selected live row — a state `kill --forget-record` (#8265) refuses by design, since the flag exists only for rows af cannot otherwise kill. The escape hatch is a deliberate CLI-only verb; the doctor remedy names the command for the rows that need it."
+        }
+      },
       "CreateTab": {
         "url": {
           "gap": "session.tab.create.web"
@@ -3410,6 +3418,10 @@
     "synonyms": {
       "af sessions create name": "title"
     },
-    "declared": {}
+    "declared": {
+      "af sessions id": {
+        "ok": "The operands are different kinds: `set-conversation <id>` is the conversation id the verb SETS (its payload — a positional, like send-prompt's message), while `kill --id` selects WHICH session to act on, an alternative spelling of the <title> operand kill already has. Kill cannot take a second positional without ambiguity; set-conversation's id is the value, not the selector."
+      }
+    }
   }
 }

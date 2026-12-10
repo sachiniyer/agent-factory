@@ -142,6 +142,16 @@ type KillSessionRequest struct {
 	// paths (#1592 Phase 5 PR5). Retained TUI actions send it; one-shot CLI
 	// callers resolve by repo-scoped title.
 	ID string `json:"id"`
+	// ForgetRecord asks for the #8265 escape hatch: drop af's session record —
+	// the instance row, tombstone, and the kill-retry/needs-operator
+	// bookkeeping — and NOTHING on disk (no delete, move or `git worktree
+	// remove`; no branch deletion; no registration change). Only rows af
+	// cannot otherwise kill are eligible: the needs-operator mark, tombstoned
+	// or archived rows whose kill refuses on worktree identity, and lost or
+	// dead rows. Live rows and rows a plain kill settles are refused — the
+	// flag is never a lazy kill. `af sessions kill --forget-record` sends it;
+	// no other surface does.
+	ForgetRecord bool `json:"forget_record,omitempty"`
 	// No force field: kill always destroys the session since the unmerged-work
 	// guard was dropped (#1579). The CLI `--force` flag is accepted as a no-op
 	// but is never sent to the daemon, so the request shape exposes no
@@ -149,11 +159,25 @@ type KillSessionRequest struct {
 	// restorable instead.
 }
 
+// ForgetRecordInfo reports what a `kill --forget-record` left behind: the
+// workspace path it did not touch, the occupant the verdict observed there
+// (a checked-out branch, or "unregistered"), and the note that states the
+// contract. Detail carries the refusal that established eligibility.
+type ForgetRecordInfo struct {
+	WorkspacePath string `json:"workspace_path"`
+	Occupant      string `json:"occupant"`
+	Note          string `json:"note"`
+	Detail        string `json:"detail,omitempty"`
+}
+
 type KillSessionResponse struct {
 	OK bool `json:"ok"`
 	// KeptBranch is a branch af does not own that the worktree was on when the
 	// kill ran; it and its commits are left in the repo (#6233).
 	KeptBranch session.KeptBranch `json:"kept_branch,omitempty"`
+	// ForgetRecord carries the left-in-place report when the request asked for
+	// the #8265 record-only drop; empty for an ordinary kill.
+	ForgetRecord *ForgetRecordInfo `json:"forget_record,omitempty"`
 	MutationOutcome
 }
 

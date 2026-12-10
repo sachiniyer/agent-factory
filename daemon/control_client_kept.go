@@ -13,3 +13,15 @@ func KillSessionKept(req KillSessionRequest) (session.KeptBranch, error) {
 	}
 	return resp.KeptBranch, err // success (nil) OR committed path → caller classifies via IsMutationCommitted
 }
+
+// KillSessionForget is the local-socket half of `kill --forget-record`
+// (#8265): the response's left-in-place report — workspace, occupant, note —
+// kept on the committed path too.
+func KillSessionForget(req KillSessionRequest) (*ForgetRecordInfo, error) {
+	var resp KillSessionResponse
+	err := callDaemon("KillSession", req, &resp)
+	if err != nil && !isMutationCommitted(err) {
+		return nil, err
+	}
+	return resp.ForgetRecord, err
+}

@@ -30,11 +30,12 @@ var SessionsCmd = &cobra.Command{
 }
 
 var (
-	createSessionViaDaemon  = routedCreateSession
-	killSessionViaDaemon    = routedKillSession
-	archiveSessionViaDaemon = routedArchiveSession
-	restoreSessionViaDaemon = routedRestoreSession
-	pruneSessionsViaDaemon  = func(req daemon.PruneSessionsRequest) (daemon.PruneSessionsResponse, error) {
+	createSessionViaDaemon     = routedCreateSession
+	killSessionViaDaemon       = routedKillSession
+	killSessionForgetViaDaemon = routedKillSessionForget
+	archiveSessionViaDaemon    = routedArchiveSession
+	restoreSessionViaDaemon    = routedRestoreSession
+	pruneSessionsViaDaemon     = func(req daemon.PruneSessionsRequest) (daemon.PruneSessionsResponse, error) {
 		// A remote --daemon-url/AF_DAEMON_URL target must receive the prune —
 		// the local control socket would report THIS host's archives for a
 		// command the operator aimed elsewhere (#5136 review).

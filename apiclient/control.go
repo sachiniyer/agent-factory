@@ -57,6 +57,16 @@ func (c *Client) KillSessionKept(ctx context.Context, req daemon.KillSessionRequ
 	return resp.KeptBranch, err
 }
 
+// KillSessionForget is the `kill --forget-record` call (#8265): it returns the
+// response's left-in-place report — the workspace the record drop did not
+// touch, its occupant, and the note — which a refused or pre-flag daemon
+// leaves nil.
+func (c *Client) KillSessionForget(ctx context.Context, req daemon.KillSessionRequest) (*daemon.ForgetRecordInfo, error) {
+	var resp daemon.KillSessionResponse
+	err := c.callCtx(ctx, "KillSession", req, &resp)
+	return resp.ForgetRecord, err
+}
+
 // WorkspaceFacts asks the daemon to measure an off-box session's workspace for
 // its kill confirmation (#5571 W8.2). It takes a ctx because the measurement
 // crosses to another host and the kill dialog waits on it.

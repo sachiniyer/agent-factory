@@ -711,6 +711,22 @@ func (s *controlServer) killSession(ctx context.Context, req *KillSessionRequest
 	// collision could point at a different (or gone) session (#1592 Phase 5 PR5 +
 	// follow-up: the write-path analogue of the id-keyed read/stream paths).
 	// The HEAD is read before teardown removes the worktree (#6233).
+	if req.ForgetRecord {
+		// The #8265 record-only escape hatch: no teardown runs, so no HEAD
+		// pre-read (keptBranchBeforeKill) applies and nothing the editor/
+		// sandbox fences own is touched — the verdict and the record drop are
+		// the whole operation.
+		forgotten, info, err := s.manager.ForgetSessionRecord(*req)
+		if !resp.record(err) {
+			return err
+		}
+		resp.OK = true
+		resp.ForgetRecord = info
+		// session.killed means the durable row and the authoritative map entry
+		// disappeared — exactly what the forget did.
+		s.manager.publishEvent(agentproto.EventSessionKilled, session.InstanceData{ID: forgotten.ID, Title: forgotten.Title})
+		return nil
+	}
 	kept := s.manager.keptBranchBeforeKill(*req)
 	killed, err := s.manager.killSessionRequestedBy(*req, rpcRequester(ctx), nil, track.register)
 	resp.KeptBranch = kept
