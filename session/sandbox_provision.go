@@ -522,6 +522,25 @@ func (w *sandboxWorkspace) startAgentServer(timeout time.Duration) error {
 	if err != nil {
 		return err
 	}
+	if len(w.spec.InjectedEnv) > 0 {
+		// #8236 + W14: the injected env file is sourced INSIDE the detached
+		// child's own command — never the launching script's environment. A
+		// `systemd-run --user --scope` unit does not reliably inherit the
+		// caller's environment, and whatever it does carry is serialized
+		// into the unit's Environment properties (readable over the user's
+		// D-Bus): an outer-script source either misses the scope arm or
+		// publishes the credentials. Inside the child's command the file
+		// reaches the agent-server identically under BOTH arms — and the
+		// launcher script itself never holds the values. The identity file
+		// is re-sourced AFTER it inside the child, so af's identity/account
+		// pins still win a name collision exactly as the outer sourcing
+		// ordered them. `|| exit 1` stays fail-closed: a missing env file
+		// fails the child before the agent-server ever runs.
+		filteredInner = "sh -c " +
+			shellQuote("set -a && . "+shellQuote(w.RemoteEnvPath())+" && set +a || exit 1; "+
+				"set -a && . "+shellQuote(w.IdentityEnvPath())+" && set +a || exit 1; exec \"$@\"") +
+			" sh " + filteredInner
+	}
 	// Put the session dir — which holds the `af` symlink — on the
 	// agent-server's PATH so the agent pane inherits `af` through the env
 	// filter (PATH rides the allowlist) and in-sandbox `af` commands work
@@ -603,13 +622,13 @@ func (w *sandboxWorkspace) startAgentServer(timeout time.Duration) error {
 	// rm never clears a predecessor's sentinel out from under a straggler.
 	cancel := shellQuote(w.launchPIDPath()+"-cancel.") + "$$"
 	// Every scratch variable in this script lives in the _af* namespace
-	// remoteenv.DeniedName reserves from injection (#8236): the env file the
-	// launch sources under `set -a` can export ANY non-reserved name —
-	// d, af_pid, rt, sd, i, n, h, f, s, tp, left, linger, nx, uid, expected —
-	// and a colliding scratch assignment keeps the export attribute and
-	// delivers the launcher's value, not the operator's, into the
-	// agent-server's environment (Codex on the credential review). Function
-	// names (sd_live, owns) are not variables — nothing can inject them.
+	// remoteenv.DeniedName reserves from injection (#8236): no `set -a`
+	// source runs in this launching shell (the injected env file is sourced
+	// inside the detached child's command), but the launcher still delivers
+	// its environment to a setsid child — keeping every assignment a name
+	// the operator can never inject removes the whole collision class for
+	// good. Function names (sd_live, owns) are not variables — nothing can
+	// inject them.
 	launch := "_af_pid=\n" +
 		"sd_live() { kill -0 \"$1\" 2>/dev/null || return 1; _af_s=$(cat \"/proc/$1/stat\" 2>/dev/null) || return 0; _af_s=${_af_s##*) }; case \"$_af_s\" in \"Z \"*) return 1 ;; esac; return 0; }\n" +
 		"_af_expected=" + shellQuote(w.SessionDir+"/"+sshAfBinaryName) + "\n" +
@@ -666,18 +685,13 @@ func (w *sandboxWorkspace) startAgentServer(timeout time.Duration) error {
 	// /proc/<pid>/environ probe can bind the live process to the row. Same
 	// `set -a`/`;`/`|| exit 1` contract the callback source below documents.
 	launch = "set -a && . " + shellQuote(w.IdentityEnvPath()) + " && set +a || exit 1; " + w.accountLaunchGuard() + launch
-	if len(w.spec.InjectedEnv) > 0 {
-		// #8236: the operator's env file is sourced BEFORE af's own identity
-		// file, so an injected value beats the host account's ambient
-		// environment (the property) while af's identity/account pins — the
-		// scope pointer the guard checks — always win a name collision. The
-		// values arrive in the agent-server's exec environment, and the
-		// merged SessionEnvPassthrough list names them to --session-env and
-		// the wrap's extras, so the pane and tab environments inherit them.
-		// Same `set -a`/`;`/`|| exit 1` contract the identity source above
-		// documents.
-		launch = "set -a && . " + shellQuote(w.RemoteEnvPath()) + " && set +a || exit 1; " + launch
-	}
+	// #8236: the operator's env file is sourced INSIDE the detached child's
+	// command (the filteredInner wrap above), never here — see that comment
+	// for why an outer-script source cannot reach a scope child and must not
+	// sit in systemd-run's serialized environment either. The merged
+	// SessionEnvPassthrough list still names the injected set to
+	// --session-env and the wrap's extras, so the pane and tab environments
+	// inherit them from the exec'd agent-server.
 	if w.spec.CallbackToken != "" {
 		// Sourced into the shell that launches the agent-server, so the variables
 		// are in its ENVIRONMENT rather than its argv. AF_DAEMON_URL and

@@ -194,6 +194,12 @@ type sandboxProvisioner struct {
 	// detached and running. reap() uses this to fail closed on an empty post-launch
 	// PID rather than `rm -rf`-ing the workspace of a possibly-running server.
 	launchAttempted bool
+	// remoteEnvStaged records that THIS provision wrote af-remote.env — the
+	// bound on abandonAdoption's removal: only an attempt that staged the
+	// file removes it, so a refused-early or replayed abandon never issues
+	// the remote rm at all (a slow transport would otherwise pay its step
+	// timeout per caller).
+	remoteEnvStaged bool
 
 	// The reattach half of the runtime identity (#5571 W1.1), recorded at
 	// provision so the backend's cleanup handle — and therefore the persisted
@@ -433,6 +439,7 @@ func (p *sandboxProvisioner) provision() (ProvisionResult, error) {
 	if err := w.writeRemoteEnv(sshShortStepTimeout); err != nil {
 		return ProvisionResult{}, p.sandboxWriteErr(err)
 	}
+	p.remoteEnvStaged = len(w.spec.InjectedEnv) > 0
 	// W7.3: the session-scoped account, before the agent-server can launch the
 	// agent. Refuses (sending nothing) when the target is not a listed host.
 	if err := w.syncAccountIn(sshProvisionStepTimeout); err != nil {

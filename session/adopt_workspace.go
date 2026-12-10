@@ -217,9 +217,11 @@ func (p *sandboxProvisioner) abandonAdoption(cause error) error {
 	// copy. The archive removed the file when the workspace was preserved
 	// (#8236) and the next adoption re-stages it, so the row goes back
 	// exactly as the archive left it: workspace intact, values file gone.
-	// Unconditional like the archive's removal — `rm -f` a missing file is
-	// a no-op — and best-effort like the account teardown above.
-	if p.sessionDir != "" {
+	// remoteEnvStaged is the bound — only an attempt that staged the file
+	// issues the remote rm: abandonAdoption's callers are not deduplicated,
+	// and every replay paying the transport's step timeout is the hang
+	// TestAbandonAdoptionLocksReapMuAroundStopTunnel would otherwise run up.
+	if p.remoteEnvStaged {
 		if _, rerr := p.Run(sshShortStepTimeout, "rm -f "+shellQuote(p.sessionDir+"/"+RemoteEnvFileName), nil, false); rerr != nil {
 			log.WarningLog.Printf("sandbox runtime: removing %s from %q after a failed adoption: %v", RemoteEnvFileName, p.sessionDir, rerr)
 		}

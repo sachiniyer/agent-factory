@@ -723,7 +723,10 @@ func TestFailedAdoptionRemovesTheStagedEnvFile(t *testing.T) {
 
 	p := &sandboxProvisioner{
 		sessionDir: dir, sshCmd: "ssh recorded-host", tokenRef: "new-ref",
-		spec: ProvisionSpec{Adopt: &AdoptSpec{SessionDir: dir, Branch: "b"}},
+		// This attempt staged the file — the flag writeRemoteEnv's success
+		// sets — so its teardown owns removing it.
+		remoteEnvStaged: true,
+		spec:            ProvisionSpec{Adopt: &AdoptSpec{SessionDir: dir, Branch: "b"}},
 		runCommandFn: func(d time.Duration, script string, stdin io.Reader, combined bool) ([]byte, error) {
 			return localShell{}.Run(d, script, stdin, combined)
 		},
@@ -731,6 +734,22 @@ func TestFailedAdoptionRemovesTheStagedEnvFile(t *testing.T) {
 	require.Error(t, p.provisionFailure(errors.New("banner never appeared")))
 	assert.NoFileExists(t, envFile, "a failed adoption must not leave the plaintext injected values on the host")
 	assert.FileExists(t, filepath.Join(workspace, "work.txt"), "the preserved workspace itself is untouched")
+
+	// An abandon that never staged the file issues no remote rm at all —
+	// replayed callers on a slow transport must not each pay its timeout.
+	ran := false
+	unstaged := &sandboxProvisioner{
+		sessionDir: dir, sshCmd: "ssh recorded-host", tokenRef: "new-ref",
+		spec: ProvisionSpec{Adopt: &AdoptSpec{SessionDir: dir, Branch: "b"}},
+		runCommandFn: func(d time.Duration, script string, stdin io.Reader, combined bool) ([]byte, error) {
+			if strings.Contains(script, RemoteEnvFileName) {
+				ran = true
+			}
+			return localShell{}.Run(d, script, stdin, combined)
+		},
+	}
+	require.Error(t, unstaged.provisionFailure(errors.New("refused early")))
+	assert.False(t, ran, "an attempt that never staged the file must not issue the remote rm")
 }
 
 // The double failure: the adopting provision fails AND its server cannot be

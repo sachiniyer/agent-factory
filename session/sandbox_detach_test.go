@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -55,40 +56,61 @@ func TestStartAgentServerDetachesWithSystemdOrSetsidWhenAvailable(t *testing.T) 
 	assert.Equal(t, "4242", w.RemotePID)
 }
 
-// Codex on the #8236 credential review: every scratch variable in the launch
-// script — d, af_pid, rt, sd, i, n, h, f, s, tp, left, linger, nx, uid,
-// expected — is a valid injectable name, and the env file exports it under
-// `set -a`, so a bare scratch assignment would keep the export attribute and
-// deliver the launcher scratch INTO the agent-server's environment, silently
-// replacing the operator's value. The whole scratch set lives in the `_af*`
-// namespace injection can never name. The replay below runs the launch's own
-// composition in a real shell: source the env file under `set -a`, run the
-// scratch line, and read what the exec environment carries.
+// #8236 + W14: the injected env file is sourced INSIDE the detached child's
+// own command — a `sh -c` preamble wrapped around the filtered agent-server
+// argv — because a `systemd-run --user --scope` unit does not reliably
+// inherit the launcher's environment (and whatever it does carry sits in the
+// unit's serialized Environment, readable over the user's D-Bus). Inside the
+// child the source reaches the agent-server identically under BOTH arms and
+// never enters the launching script's environment at all. The replay below
+// runs the child's own preamble in a real shell.
 func TestInjectedNameSurvivesTheLaunchPreamble(t *testing.T) {
 	dir := t.TempDir()
 	envFile := filepath.Join(dir, "af-remote.env")
 	require.NoError(t, os.WriteFile(envFile, []byte("d=operator-value\n"), 0o600))
+	identityFile := filepath.Join(dir, sshIdentityEnvName)
+	require.NoError(t, os.WriteFile(identityFile, []byte("AF_TOKEN_REF='ref'\n"), 0o600))
 
-	// The generated launch must carry the namespaced scratch — this pins the
-	// replay's literal to production text.
 	var launch string
 	p := &sandboxProvisioner{runCommandFn: func(_ time.Duration, script string, _ io.Reader, _ bool) ([]byte, error) {
 		launch = script
 		return []byte("4242\n"), nil
 	}}
-	w := &sandboxWorkspace{shell: p, SessionDir: "/d", spec: ProvisionSpec{Title: "s"}}
+	w := &sandboxWorkspace{shell: p, SessionDir: dir, spec: ProvisionSpec{Title: "s",
+		InjectedEnv: []remoteenv.Var{{Entry: remoteenv.Entry{Name: "d", Source: remoteenv.SourceFile}, Value: "operator-value"}}}}
 	require.NoError(t, w.startAgentServer(time.Second))
+
+	// Both detach arms carry the same child argv, so the inner source lands
+	// under the systemd scope AND the setsid fallback — and the env path's
+	// first mention sits after the scope arm's exec, i.e. inside the child
+	// argv: the launching script itself never sources the file (a scope unit
+	// could not see it and would have serialized it for the D-Bus anyway).
+	preamble := "set -a && . " + shellQuote(w.RemoteEnvPath()) + " && set +a || exit 1; " +
+		"set -a && . " + shellQuote(w.IdentityEnvPath()) + " && set +a || exit 1; exec \"$@\""
+	child := "sh -c " + shellQuote(preamble) + " sh "
+	assert.Equal(t, 2, strings.Count(launch, child), "the injected-env child wrap must ride BOTH detach arms")
+	firstEnv := strings.Index(launch, "af-remote.env")
+	require.NotEqual(t, -1, firstEnv)
+	assert.Greater(t, firstEnv, strings.Index(launch, `exec nohup "$@"`),
+		"the env path's first mention must be inside the detached child's argv, not an outer-script source")
+
+	// Replay the child's own preamble in a real shell with $@ = env: the
+	// injected name reaches the exec'd process's environment, and the
+	// identity file re-sourced after it still lands its pins.
+	out, err := exec.Command("sh", "-c", child+"env").Output()
+	require.NoError(t, err)
+	assert.Contains(t, string(out), "d=operator-value\n",
+		"the injected name must reach the detached child's environment")
+	assert.Contains(t, string(out), "AF_TOKEN_REF=ref\n",
+		"the identity re-source after the injected file must still land af's pins")
+
+	// Scratch stays namespaced: nothing in the launcher may collide with an
+	// injectable name if a future change ever sources inside it again.
 	const scratch = `_af_d=; if command -v setsid >/dev/null 2>&1; then _af_d=setsid; fi`
-	assert.Contains(t, launch, scratch, "the setsid scratch must be namespaced so injection can never collide with it")
+	assert.Contains(t, launch, scratch, "the setsid scratch stays namespaced so injection can never collide with it")
 	for _, frag := range []string{"_af_pid=", "_af_expected=", "_af_uid=", "_af_rt=", "_af_sd=", "_af_n=", "_af_i=", "_af_left", "_af_f in", "_af_tp=", "_af_s=$(cat", "_af_linger=", "_af_nx=", "_af_h=$("} {
 		assert.Contains(t, launch, frag, "every launch scratch must be namespaced: %s", frag)
 	}
-
-	out, err := exec.Command("sh", "-c",
-		"set -a && . "+shellQuote(envFile)+" && set +a || exit 1; "+scratch+"; env | grep '^d='").Output()
-	require.NoError(t, err)
-	assert.Equal(t, "d=operator-value", strings.TrimSpace(string(out)),
-		"an injected name the launcher scratches over must still carry the operator's value")
 }
 
 // A scope launch that was accepted but never reports its pid must not leave an
