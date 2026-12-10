@@ -140,3 +140,44 @@ func TestVerifyArchiveOccupant_UnreadableNonceIsRetryableNotIdentity(t *testing.
 	assert.False(t, IsWorktreeIdentityMismatch(err),
 		"an unreadable nonce is a retryable failure, not identity proof")
 }
+
+// A replacement directory that copied the genuine archive's `.git` pointer
+// resolves to the stamped leaf, so the nonce matches — but the leaf's
+// backpointer still names the original, not this occupant. The nonce proof
+// must not skip the binding check (#8265 Codex P2).
+func TestCleanupRegisteredOnly_CopiedPointerDoesNotBindToNonce(t *testing.T) {
+	sandboxHome(t)
+	repoRoot := createGitRepo(t)
+	runGit(t, repoRoot, "commit", "--allow-empty", "-m", "initial")
+
+	base := testguard.CanonicalTempDir(t)
+	orig := filepath.Join(base, "orig")
+	wt := filepath.Join(base, "wt")
+	runGit(t, repoRoot, "worktree", "add", "-b", "siyer/orig", orig)
+	runGit(t, repoRoot, "worktree", "add", "-b", "siyer/other", wt)
+	nonce, err := StampArchiveNonce(orig)
+	require.NoError(t, err)
+
+	// The occupant at the archived path borrows the original's pointer: wt's
+	// .git now names orig's leaf, whose backpointer still names orig — the
+	// listing keeps wt registered through its own leaf all the same.
+	pointer, err := os.ReadFile(filepath.Join(orig, ".git"))
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(wt, ".git"), pointer, 0o644))
+
+	gw := &GitWorktree{
+		repoPath:          repoRoot,
+		worktreePath:      wt,
+		branchName:        "siyer/orig",
+		branchCreatedByUs: true,
+	}
+	gw.SetArchiveNonce(nonce)
+
+	state, err := gw.CleanupRegisteredOnly()
+
+	assert.Equal(t, CleanupStateUnknown, state)
+	require.Error(t, err)
+	assert.True(t, IsWorktreeIdentityMismatch(err),
+		"a nonce that verifies without binding the path is not proof of this occupant")
+	assert.DirExists(t, wt)
+}

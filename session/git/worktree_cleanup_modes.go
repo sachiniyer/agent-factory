@@ -154,6 +154,12 @@ func (r *cleanupRun) registered() (yes bool, ok bool) {
 // reproduce and which survives the agent switching branches inside its own
 // worktree (#8265) — and, for rows archived before the nonce existed, the
 // registration's branch, the session-identifying fact git itself maintains.
+// The nonce replaces only the branch comparison; the occupant binding below
+// still runs either way, because the nonce proves the LEAF is the stamped
+// original's while only the leaf's backpointer proves the DIRECTORY at this
+// path is the worktree that leaf belongs to — a replacement directory that
+// copied the original's .git pointer verifies the nonce without binding the
+// path (#8265 review).
 // A different branch, a detached checkout, an UNLISTED occupant, or a probe
 // that could not answer all refuse and retain — an unlisted directory is not
 // provably the archive either, this mode may never RemoveAll it, and its only
@@ -205,6 +211,7 @@ func (r *cleanupRun) requireRegisteredBranchMatch() error {
 		r.errs = append(r.errs, refusal)
 		return refusal
 	}
+	nonceVerified := false
 	if r.g.archiveNonce != "" {
 		// For an archived row the af-owned nonce stamped into the registration
 		// leaf is the identity a `git worktree add` at this path cannot
@@ -231,13 +238,16 @@ func (r *cleanupRun) requireRegisteredBranchMatch() error {
 			r.errs = append(r.errs, refusal)
 			return refusal
 		}
-		return nil
+		nonceVerified = true
 	}
 	// A legacy archive persisted before branches were recorded has no branch
 	// to compare (#3278 review); ownership for those rests on the exact
 	// occupant/backpointer binding below, which needs no branch — refusing on
-	// an impossible "refs/heads/" match would make such rows undeletable.
-	if r.g.branchName != "" {
+	// an impossible "refs/heads/" match would make such rows undeletable. A
+	// nonce-verified occupant skips the comparison instead: the listing's
+	// branch may legitimately differ when the agent switched inside its own
+	// worktree before archiving (#8265).
+	if !nonceVerified && r.g.branchName != "" {
 		expected := "refs/heads/" + r.g.branchName
 		if branch != expected {
 			r.unknown = true
