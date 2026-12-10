@@ -52,10 +52,44 @@ jobs:
           cache: true
 
       # tmux is not preinstalled on the macOS runners. Homebrew's tmux is what
-      # Mac users have, so the journey runs against it.
-      - name: Install tmux (macOS)
-        if: runner.os == 'macOS'
+      # Mac users have, so the arm64 leg runs against it. On Intel brew is no
+      # answer (#8257): Homebrew dropped x86_64 bottles, `brew install tmux`
+      # builds tmux and six dependencies from source, and that alone exceeds
+      # the job's 25-minute timeout. The Intel leg instead installs a prebuilt
+      # osx-64 tmux from conda-forge, pinned to an exact version+build; the
+      # next step verifies the installed binary's checksum.
+      - name: Install tmux (macOS, arm64)
+        if: matrix.os == 'macos-15'
         run: brew install tmux
+
+      - name: Install tmux (macOS, Intel)
+        id: micromamba
+        if: matrix.os == 'macos-15-intel'
+        uses: mamba-org/setup-micromamba@f457c30a868e4760d3a6fcea5f25dc655b8edf39 # v3.2.1
+        with:
+          micromamba-version: '2.10.0-0'
+          environment-name: ci-tmux
+          init-shell: 'none'
+          create-args: >-
+            tmux=3.8_=hc40d260_2
+            --channel conda-forge
+
+      # setup-micromamba activates environments through shell rc files, which
+      # the non-login shells GitHub runs steps in never read — put the env's
+      # bin dir on PATH for every later step directly. The sha256 is the one
+      # the pinned package's info/paths.json records for bin/tmux (path_type
+      # hardlink: installed verbatim, no prefix rewriting), confirmed against
+      # the published archive; `tmux -V` shows the version the journey runs.
+      - name: Put tmux on PATH and verify it (macOS, Intel)
+        if: matrix.os == 'macos-15-intel'
+        env:
+          TMUX_BIN_SHA256: 78bdb12e1552a5d2895554c8bf7ea592ac93770180c831457fa8758cb8f1a6f0
+        run: |
+          set -euo pipefail
+          env_bin="${{ steps.micromamba.outputs.environment-path }}/bin"
+          echo "$env_bin" >> "$GITHUB_PATH"
+          echo "$TMUX_BIN_SHA256  $env_bin/tmux" | shasum -a 256 -c -
+          "$env_bin/tmux" -V
 
       - name: Install tmux (Linux)
         if: runner.os == 'Linux'
