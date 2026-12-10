@@ -5,6 +5,7 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -21,20 +22,46 @@ import (
 // output, under the provision's pinned DOCKER_CONTEXT when one was resolved —
 // absent on paths that never provisioned (reap, teardown), which re-resolve
 // the current context as they always did.
+//
+// On a FAILED call the output is scrubbed of this session's injected values
+// before it returns (#8236, Codex): output paired with a nonzero exit is
+// diagnostic-grade — every caller embeds it in an error or log — while a
+// successful call's output is protocol (inspect payloads, mount tables,
+// endpoint answers) and must stay byte-exact. A scrubbed clone stderr like
+// `fatal: cannot exec '<GIT_SSH value>'` can then never smuggle the injected
+// helper into the error cloneWorkspace returns.
 func (p *dockerProvisioner) docker(timeout time.Duration, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	return dockerExec(ctx, p.dockerEnvironment(), args...)
+	out, err := dockerExec(ctx, p.dockerEnvironment(), args...)
+	if err != nil {
+		out = remoteenv.ScrubInjectedValues(out, p.spec.InjectedEnv)
+	}
+	return out, err
 }
 
 // dockerRun is docker for the `docker run` call alone — the only CLI
 // invocation whose env block may carry injected pairs and synthesized
 // twins (the bare `-e NAME` args resolve through it; see
-// dockerRunEnvironment).
+// dockerRunEnvironment). The same failed-call scrub applies: `docker run`'s
+// diagnostics can echo the engine's complaint about a container-bound name.
 func (p *dockerProvisioner) dockerRun(timeout time.Duration, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	return dockerExec(ctx, p.dockerRunEnvironment(), args...)
+	out, err := dockerExec(ctx, p.dockerRunEnvironment(), args...)
+	if err != nil {
+		out = remoteenv.ScrubInjectedValues(out, p.spec.InjectedEnv)
+	}
+	return out, err
+}
+
+// diagOut renders subprocess output for an error or log line — trimmed and
+// scrubbed of the session's injected values (#8236). The failed-call half is
+// handled inside docker/dockerRun themselves; this is for the inverse: a
+// successful call whose answer was not understood, which embeds the raw
+// answer in the refusal.
+func (p *dockerProvisioner) diagOut(out []byte) string {
+	return string(remoteenv.ScrubInjectedValues(bytes.TrimSpace(out), p.spec.InjectedEnv))
 }
 
 func (p *dockerProvisioner) agentName() string {

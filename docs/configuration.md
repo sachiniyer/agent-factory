@@ -381,8 +381,10 @@ backend:
 
 - **ssh and sandbox:** the resolved pairs stream over the ssh channel's
   stdin into a `0600` file in the session's remote directory (`af-remote.env`,
-  created under `umask 077`) and the agent-server's launch sources it before
-  af's own env files.
+  created under `umask 077`), and the detached agent-server's own command
+  sources it — af's identity file re-sourced after it — so the values reach
+  the agent-server under both the systemd scope and setsid launch paths
+  while never entering the launching script's environment.
 - **docker:** each name joins the forwarded set as a bare `-e NAME`; the
   value resolves through the docker client's own environment — never
   `-e NAME=value` in argv. af emits its `-e` entries after
@@ -392,6 +394,13 @@ backend:
 - **hook:** the resolved pairs ride `launch_cmd`'s (and `provision_cmd`'s)
   environment; forwarding them onward to the workspace is the script's job,
   documented in [remote-hooks.md](remote-hooks.md).
+
+The return path is held too: every backend scrubs captured subprocess output
+of the session's injected values before it can reach an error, a log line,
+or an API response — a remote helper that echoes one verbatim (git's
+`fatal: cannot exec '<GIT_SSH value>'`) reports `[REDACTED]` instead.
+Values under four bytes are skipped: a token that short cannot be told apart
+from ordinary text, and no credential is three bytes long.
 
 An injected value **overrides** the remote account's ambient value for the
 same name — that is the point of the feature — while af's own identity and

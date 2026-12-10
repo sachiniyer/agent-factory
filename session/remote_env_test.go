@@ -1,10 +1,14 @@
 package session
 
 import (
+	"errors"
+	"io"
 	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/remoteenv"
@@ -524,5 +528,78 @@ func TestDockerReassertSeesInjectedSelectorClaim(t *testing.T) {
 	}
 	if !slices.Contains(entries, "GIT_SSH_COMMAND") {
 		t.Fatalf("the reseated twin GIT_SSH_COMMAND must still emit a bare -e for the injected claim: %v", entries)
+	}
+}
+
+// Codex on the #8236 credential review: a remote helper that echoes an
+// injected value in its complaint — `fatal: cannot exec '<GIT_SSH value>'` —
+// must not carry the value back inside the returned output or the stderr an
+// error type carries: the ssh/sandbox transport's Run and RunLimited scrub
+// every failed command's captured output and its error-attached stderr.
+// A successful command's output is protocol and stays byte-exact.
+func TestSandboxRunScrubsInjectedValuesFromFailedCommand(t *testing.T) {
+	const planted = "provider-token-SECRET-17"
+	injected := []remoteenv.Var{{
+		Entry: remoteenv.Entry{Name: "PROVIDER_TOKEN", Source: remoteenv.SourceFile},
+		Value: planted,
+	}}
+	p := &sandboxProvisioner{
+		spec: ProvisionSpec{InjectedEnv: injected},
+		runCommandFn: func(_ time.Duration, _ string, _ io.Reader, _ bool) ([]byte, error) {
+			return []byte("fatal: cannot exec '" + planted + "'"), errors.New("exit status 128")
+		},
+	}
+
+	out, err := p.Run(time.Second, "git clone origin", nil, false)
+	if err == nil {
+		t.Fatal("the seeded failure must return")
+	}
+	if strings.Contains(string(out), planted) {
+		t.Fatalf("a failed command's output echoed the injected value: %s", out)
+	}
+	if !strings.Contains(string(out), remoteenv.ScrubMarker) {
+		t.Fatalf("the injected value was dropped rather than marked: %s", out)
+	}
+
+	// The stderr channel an *exec.ExitError or capturedStderrError carries —
+	// the bytes accountReadBackStderr and the chown error text read back —
+	// is scrubbed too.
+	ee := dockerExecExitErr(1)
+	ee.Stderr = []byte("remote helper refused: " + planted)
+	p.runCommandFn = func(_ time.Duration, _ string, _ io.Reader, _ bool) ([]byte, error) {
+		return nil, ee
+	}
+	_, err = p.Run(time.Second, "true", nil, false)
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("the ExitError must survive the scrub: %v", err)
+	}
+	if strings.Contains(string(exitErr.Stderr), planted) {
+		t.Fatalf("error-carried stderr echoed the injected value: %s", exitErr.Stderr)
+	}
+
+	// RunLimited holds the same contract over both return paths.
+	p.runCommandFn = func(_ time.Duration, _ string, _ io.Reader, _ bool) ([]byte, error) {
+		return []byte("denied by " + planted), errors.New("exit status 1")
+	}
+	lim, err := p.RunLimited(time.Second, "true", 1<<20)
+	if err == nil {
+		t.Fatal("the seeded failure must return")
+	}
+	if strings.Contains(string(lim), planted) {
+		t.Fatalf("RunLimited echoed the injected value on failure: %s", lim)
+	}
+
+	// Protocol stays byte-exact: a successful command whose answer happens to
+	// contain the value is NOT rewritten — the scrub is diagnostic-only.
+	p.runCommandFn = func(_ time.Duration, _ string, _ io.Reader, _ bool) ([]byte, error) {
+		return []byte("answer containing " + planted + "\n"), nil
+	}
+	ok, err := p.Run(time.Second, "pwd -P", nil, false)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(string(ok), planted) {
+		t.Fatalf("successful output is protocol and must stay byte-exact: %s", ok)
 	}
 }

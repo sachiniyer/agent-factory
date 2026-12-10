@@ -57,7 +57,7 @@ func (w *sandboxWorkspace) probeRemotePlatform(timeout time.Duration) (remotePla
 	}
 	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
 	if len(lines) < 2 {
-		return remotePlatform{}, fmt.Errorf("uname on the remote returned %q, expected a system line and a machine line", strings.TrimSpace(string(out)))
+		return remotePlatform{}, fmt.Errorf("uname on the remote returned %q, expected a system line and a machine line", w.diagOut(out))
 	}
 	plat, ok := remotePlatformForUname(lines[0], lines[1])
 	if !ok {
@@ -332,7 +332,7 @@ func (w *sandboxWorkspace) verifyRemoteBinary(timeout time.Duration, cand remote
 	}
 	got, ok := afVersionOutput(strings.TrimSpace(string(out)))
 	if !ok {
-		return fmt.Errorf("%s at %s printed no recognizable version: %q", cand.label, w.AfPath(), strings.TrimSpace(string(out)))
+		return fmt.Errorf("%s at %s printed no recognizable version: %q", cand.label, w.AfPath(), w.diagOut(out))
 	}
 	if want := DaemonVersion(); want != "" && got != want {
 		return fmt.Errorf("%s at %s reports version %s but the daemon is %s — refusing to launch a mismatched agent-server", cand.label, w.AfPath(), got, want)

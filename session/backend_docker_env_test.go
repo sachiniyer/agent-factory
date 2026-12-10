@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 	"github.com/stretchr/testify/require"
@@ -339,4 +340,42 @@ func TestAgentGitConfigFile_BareNameResolvesAgainstTheCLIEnv(t *testing.T) {
 			"a forwarded host-empty claim keeps GIT_CONFIG_GLOBAL defined-empty — the image ENV must not fill it")
 		require.Empty(t, file)
 	})
+}
+
+// Codex on the #8236 credential review: a file-sourced GIT_SSH that git
+// echoes verbatim — `fatal: cannot exec '<value>'` — must never survive into
+// the error cloneWorkspace returns. Every FAILED docker call scrubs the
+// session's injected values out of its captured output before it returns
+// (docker/dockerRun do this at the seam), and the success-side "answer not
+// understood" embeds go through diagOut. Protocol output stays byte-exact.
+func TestDockerProvisioningDiagnosticsScrubInjectedValues(t *testing.T) {
+	const planted = "git-ssh-helper-SECRET-9x"
+	t.Cleanup(SetDockerExecForTest(func(_ context.Context, _ []string, args ...string) ([]byte, error) {
+		if args[0] == "exec" {
+			return []byte("fatal: cannot exec '" + planted + "': No such file or directory\n"), dockerExecExitErr(128)
+		}
+		return []byte("a protocol answer that legitimately contains " + planted + "\n"), nil
+	}))
+	p := &dockerProvisioner{spec: ProvisionSpec{
+		InjectedEnv: []remoteenv.Var{{
+			Entry: remoteenv.Entry{Name: "GIT_SSH", Source: remoteenv.SourceFile},
+			Value: planted,
+		}},
+	}}
+
+	out, err := p.execSessionSh(dockerShortStepTimeout, "git clone origin")
+	require.Error(t, err)
+	require.NotContains(t, string(out), planted,
+		"a failed call's output must not echo the injected value into the error that embeds it")
+	require.Contains(t, string(out), remoteenv.ScrubMarker)
+
+	// A successful call's output is protocol, not diagnostics: it reaches the
+	// caller byte-exact, and only the diagnostic render — the "answer was not
+	// understood" embeds — scrubs.
+	ok, err := p.execSessionSh(dockerShortStepTimeout, "pwd -P")
+	require.NoError(t, err)
+	require.Contains(t, string(ok), planted, "protocol output is not rewritten")
+	require.NotContains(t, p.diagOut(ok), planted,
+		"the diagnostic render of successful output scrubs it too")
+	require.Contains(t, p.diagOut(ok), remoteenv.ScrubMarker)
 }

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session/git"
 )
@@ -159,7 +160,11 @@ func (w *sandboxWorkspace) adoptWorkspace(timeout time.Duration) (string, error)
 	if err != nil {
 		return "", fmt.Errorf("cannot confirm the preserved workspace at %s (the host could not be asked: %s): %w", a.SessionDir, strings.TrimSpace(string(out)), err)
 	}
-	wt, gone, err := parseAdoptVerdict(string(out))
+	// The verdict's OWN text is embedded in the refusals parseAdoptVerdict
+	// composes (RUNNING pid, OTHER detail, an ununderstood answer) — parse
+	// the scrubbed form so a host echo of an injected value cannot reach
+	// them (#8236).
+	wt, gone, err := parseAdoptVerdict(string(remoteenv.ScrubInjectedValues(out, w.spec.InjectedEnv)))
 	if gone {
 		return "", fmt.Errorf("%w: %s", ErrPreservedWorkspaceGone, a.SessionDir)
 	}

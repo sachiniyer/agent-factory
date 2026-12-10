@@ -383,3 +383,51 @@ func TestDockerSelectorDenial(t *testing.T) {
 		}
 	}
 }
+
+// ScrubInjectedValues is the single scrubber every backend's error/log/API
+// boundary applies (#8236, Codex): pinned here over the value shapes the
+// transports actually see.
+func TestScrubInjectedValues(t *testing.T) {
+	injected := []Var{
+		{Entry: Entry{Name: "PROVIDER_TOKEN", Source: SourceFile}, Value: "prov-live-secret-9f4c2e"},
+		{Entry: Entry{Name: "GIT_SSH", Source: SourceFile}, Value: "/opt/secret-ssh-wrapper"},
+		{Entry: Entry{Name: "TINY", Source: SourceFile}, Value: "abc"},
+		{Entry: Entry{Name: "EMPTY", Source: SourceFile}, Value: ""},
+	}
+	out := ScrubInjectedValues(
+		[]byte("fatal: cannot exec '/opt/secret-ssh-wrapper'\nerror: provider rejected prov-live-secret-9f4c2e\nabc stays\n"),
+		injected)
+	got := string(out)
+	for _, leaked := range []string{"prov-live-secret-9f4c2e", "/opt/secret-ssh-wrapper"} {
+		if strings.Contains(got, leaked) {
+			t.Fatalf("injected value %q survived the scrub: %s", leaked, got)
+		}
+	}
+	if !strings.Contains(got, ScrubMarker) {
+		t.Fatalf("scrubbed values must leave the marker, not silence: %s", got)
+	}
+	if !strings.Contains(got, "abc stays") {
+		t.Fatalf("a sub-4-byte value must NOT be scrubbed — it cannot be told apart from ordinary text: %s", got)
+	}
+
+	// Longest-first: a value that is a suffix of another cannot leave its
+	// tail visible after the shorter one is replaced first.
+	overlap := ScrubInjectedValues(
+		[]byte("x super-secret-value and secret-value y"),
+		[]Var{
+			{Entry: Entry{Name: "SHORT", Source: SourceFile}, Value: "secret-value"},
+			{Entry: Entry{Name: "LONG", Source: SourceFile}, Value: "super-secret-value"},
+		})
+	want := "x " + ScrubMarker + " and " + ScrubMarker + " y"
+	if string(overlap) != want {
+		t.Fatalf("overlapping values must scrub longest-first: got %q want %q", overlap, want)
+	}
+
+	// No injected set, no rewrite — and nil inputs are safe.
+	if string(ScrubInjectedValues([]byte("plain"), nil)) != "plain" {
+		t.Fatal("an empty injected set must leave the stream alone")
+	}
+	if ScrubInjectedValues(nil, injected) != nil {
+		t.Fatal("nil stream must stay nil")
+	}
+}

@@ -16,6 +16,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/execgroup"
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/internal/runtimetoken"
 	"github.com/sachiniyer/agent-factory/log"
 )
@@ -569,9 +570,33 @@ func (p *sandboxProvisioner) sandboxErr(err error) error {
 // another ssh flag.
 func (p *sandboxProvisioner) Run(timeout time.Duration, script string, stdin io.Reader, combined bool) ([]byte, error) {
 	if p.runCommandFn != nil {
-		return p.runCommandFn(timeout, script, stdin, combined)
+		return p.scrubRunDiag(p.runCommandFn(timeout, script, stdin, combined))
 	}
-	return p.runCommand(timeout, script, stdin, combined)
+	return p.scrubRunDiag(p.runCommand(timeout, script, stdin, combined))
+}
+
+// scrubRunDiag renders a failed remote command's captured output
+// diagnostic-grade (#8236): bytes paired with an error are embedded in the
+// error, a log line, or an API surface, so the session's injected values are
+// scrubbed out of them — and out of the stderr an *exec.ExitError or
+// capturedStderrError carries, the second channel accountReadBackStderr and
+// the chown error text read back. A remote helper that echoes an injected
+// value in its complaint (`fatal: cannot exec '<GIT_SSH value>'`) can then
+// never smuggle it into a returned error. Successful output stays
+// byte-exact — it is protocol, not diagnostics.
+func (p *sandboxProvisioner) scrubRunDiag(out []byte, err error) ([]byte, error) {
+	if err == nil || len(p.spec.InjectedEnv) == 0 {
+		return out, err
+	}
+	out = remoteenv.ScrubInjectedValues(out, p.spec.InjectedEnv)
+	if ee, ok := err.(*exec.ExitError); ok && len(ee.Stderr) > 0 {
+		ee.Stderr = remoteenv.ScrubInjectedValues(ee.Stderr, p.spec.InjectedEnv)
+	}
+	var captured *capturedStderrError
+	if errors.As(err, &captured) && len(captured.stderr) > 0 {
+		captured.stderr = remoteenv.ScrubInjectedValues(captured.stderr, p.spec.InjectedEnv)
+	}
+	return out, err
 }
 
 func (p *sandboxProvisioner) runCommand(timeout time.Duration, script string, stdin io.Reader, combined bool) ([]byte, error) {

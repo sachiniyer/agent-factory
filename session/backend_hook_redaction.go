@@ -3,39 +3,24 @@ package session
 import (
 	"bytes"
 	"encoding/json"
-	"sort"
 	"strings"
 
 	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 )
 
-const hookOutputRedaction = "[REDACTED]"
+const hookOutputRedaction = remoteenv.ScrubMarker
 
 // redactHookInjectedValues removes this run's injected values from captured
-// hook output before the output leaves the runner (#8236, Codex review). The
-// closed-set token policy below guards values af does NOT know: an endpoint's
-// "token" field, or an unparseable payload whole. The injected set is the
-// opposite — af resolved these values itself, so a hook diagnostic that
-// echoes one verbatim (`{"error":"provider rejected <value>"}`) is scrubbed
-// literally, in either stream, however it was shaped. Replacement is exact
-// byte-for-byte, longest value first so overlapping values cannot leave a
-// shared suffix visible; a zero-length value has nothing to hide and is
-// skipped rather than rewriting every byte.
+// hook output before the output leaves the runner (#8236, Codex review) —
+// the hook backend's slice of the one scrubber every backend shares:
+// remoteenv.ScrubInjectedValues. The closed-set token policy below guards
+// values af does NOT know: an endpoint's "token" field, or an unparseable
+// payload whole. The injected set is the opposite — af resolved these
+// values itself, so a hook diagnostic that echoes one verbatim
+// (`{"error":"provider rejected <value>"}`) is scrubbed literally, in either
+// stream, however it was shaped.
 func redactHookInjectedValues(stream []byte, injected []remoteenv.Var) []byte {
-	if len(stream) == 0 || len(injected) == 0 {
-		return stream
-	}
-	values := make([][]byte, 0, len(injected))
-	for _, v := range injected {
-		if b := []byte(v.Value); len(b) > 0 {
-			values = append(values, b)
-		}
-	}
-	sort.Slice(values, func(i, j int) bool { return len(values[i]) > len(values[j]) })
-	for _, value := range values {
-		stream = bytes.ReplaceAll(stream, value, []byte(hookOutputRedaction))
-	}
-	return stream
+	return remoteenv.ScrubInjectedValues(stream, injected)
 }
 
 // redactHookOutputTokens applies a closed-set policy to hook output that will

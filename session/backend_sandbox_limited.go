@@ -58,7 +58,7 @@ func (p *sandboxProvisioner) RunLimited(timeout time.Duration, script string, li
 		if err == nil && int64(len(out)) > limit {
 			return nil, ErrOutputOverLimit
 		}
-		return out, err
+		return p.scrubRunDiag(out, err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -94,11 +94,11 @@ func (p *sandboxProvisioner) RunLimited(timeout time.Duration, script string, li
 		// diagnostic matters most (#7323).
 		timedOut := fmt.Errorf("%q timed out after %s: %w", p.sshCmd, timeout, ctx.Err())
 		if stderr.Len() > 0 {
-			return out.buf.Bytes(), &capturedStderrError{err: timedOut, stderr: stderr.Bytes()}
+			return p.scrubRunDiag(out.buf.Bytes(), &capturedStderrError{err: timedOut, stderr: stderr.Bytes()})
 		}
-		return out.buf.Bytes(), timedOut
+		return p.scrubRunDiag(out.buf.Bytes(), timedOut)
 	}
-	return out.buf.Bytes(), err
+	return p.scrubRunDiag(out.buf.Bytes(), err)
 }
 
 // capturedStderrError carries the bounded stderr of a command whose failure is

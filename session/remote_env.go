@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"strings"
@@ -116,6 +117,15 @@ func hostRemoteEnv(listed *config.HostConfig) []string {
 // RemoteEnvPath is the absolute session-dir path the env file is written to.
 func (w *sandboxWorkspace) RemoteEnvPath() string {
 	return w.SessionDir + "/" + RemoteEnvFileName
+}
+
+// diagOut renders remote subprocess output for an error or log line —
+// trimmed and scrubbed of the session's injected values (#8236). The
+// failed-call half is handled inside sandboxProvisioner.Run itself; this is
+// for the inverse: a successful call whose answer was not understood gets
+// embedded in the refusal.
+func (w *sandboxWorkspace) diagOut(out []byte) string {
+	return string(remoteenv.ScrubInjectedValues(bytes.TrimSpace(out), w.spec.InjectedEnv))
 }
 
 // remoteEnvScriptBody renders the file's contents: one shell-quoted

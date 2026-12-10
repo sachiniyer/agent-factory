@@ -289,13 +289,13 @@ func (p *dockerProvisioner) probeResolvedDestinations(mounts [][2]string) ([]str
 	want := 3 + len(mounts)
 	parts := bytes.SplitN(out, []byte{0}, want)
 	if len(parts) < want {
-		return nil, nil, false, fmt.Errorf("probe answer not understood: %q", string(out))
+		return nil, nil, false, fmt.Errorf("probe answer not understood: %q", p.diagOut(out))
 	}
 	resolved := make([]string, 0, len(dsts))
 	for i := 0; i < len(dsts); i++ {
 		dir, ok := bytes.CutSuffix(parts[i], []byte("\n"))
 		if !ok || len(dir) == 0 || dir[0] != '/' {
-			return nil, nil, false, fmt.Errorf("probe answer not understood: %q", string(out))
+			return nil, nil, false, fmt.Errorf("probe answer not understood: %q", p.diagOut(out))
 		}
 		resolved = append(resolved, string(dir)+"/"+path.Base(dsts[i]))
 	}
@@ -759,7 +759,7 @@ func (p *dockerProvisioner) verifyWriteTargets() error {
 	}
 	parts := bytes.SplitN(out, []byte{0}, 3)
 	if len(parts) < 3 || len(parts[2]) == 0 {
-		return dockerStepErr(fmt.Errorf("backend=docker: the container mount table answer was not understood, so af's files are not written: %q", string(out)), dockerOpLocal)
+		return dockerStepErr(fmt.Errorf("backend=docker: the container mount table answer was not understood, so af's files are not written: %q", p.diagOut(out)), dockerOpLocal)
 	}
 	// Each resolved field must end in exactly the newline pwd -P prints —
 	// remove that one byte and keep the rest verbatim. An empty or
@@ -769,7 +769,7 @@ func (p *dockerProvisioner) verifyWriteTargets() error {
 	for i, field := range parts[:2] {
 		dir, ok := bytes.CutSuffix(field, []byte("\n"))
 		if !ok || len(dir) == 0 || dir[0] != '/' {
-			return dockerStepErr(fmt.Errorf("backend=docker: the container mount table answer was not understood, so af's files are not written: %q", string(out)), dockerOpLocal)
+			return dockerStepErr(fmt.Errorf("backend=docker: the container mount table answer was not understood, so af's files are not written: %q", p.diagOut(out)), dockerOpLocal)
 		}
 		realDirs[i] = string(dir)
 	}

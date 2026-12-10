@@ -25,6 +25,7 @@
 package remoteenv
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"sort"
@@ -421,4 +422,38 @@ func SortedNames(vars []Var) []string {
 	names := Names(vars)
 	sort.Strings(names)
 	return names
+}
+
+// ScrubMarker is the text ScrubInjectedValues substitutes for an injected
+// value wherever one appears in captured subprocess output (#8236).
+const ScrubMarker = "[REDACTED]"
+
+// scrubMinValueLen is the smallest injected value ScrubInjectedValues
+// replaces: values shorter than this are skipped. A token of one to three
+// bytes cannot be told apart from ordinary text — scrubbing an injected
+// "x" or "on" would mangle every diagnostic that mentions it — and no
+// credential is three bytes long.
+const scrubMinValueLen = 4
+
+// ScrubInjectedValues replaces every injected value that appears in stream
+// with ScrubMarker — the single scrubber each backend's error, log and API
+// boundary applies so a subprocess diagnostic can never echo one of the
+// operator's injected secrets (the values af resolved itself, so an exact
+// closed set). Replacement is byte-for-byte, longest value first so a value
+// that is a suffix of another cannot leave its tail visible.
+func ScrubInjectedValues(stream []byte, injected []Var) []byte {
+	if len(stream) == 0 || len(injected) == 0 {
+		return stream
+	}
+	values := make([][]byte, 0, len(injected))
+	for _, v := range injected {
+		if b := []byte(v.Value); len(b) >= scrubMinValueLen {
+			values = append(values, b)
+		}
+	}
+	sort.Slice(values, func(i, j int) bool { return len(values[i]) > len(values[j]) })
+	for _, value := range values {
+		stream = bytes.ReplaceAll(stream, value, []byte(ScrubMarker))
+	}
+	return stream
 }
