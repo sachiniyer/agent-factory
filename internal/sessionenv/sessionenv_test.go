@@ -397,6 +397,15 @@ func TestAgentServerProgramAcceptsOnlyGeneratedGrammar(t *testing.T) {
 			t.Fatalf("--adopt-worktree %q must be rejected: only an absolute path is bound", bad)
 		}
 	}
+	withSeed := append(append([]string(nil), withBranch...), "--seed-worktree", "/seed")
+	if got, ok := agentServerProgram(withSeed); !ok || got != "opencode --model test" {
+		t.Fatalf("handoff binding a pre-seeded workspace = (%q, %v), want (opencode command, true)", got, ok)
+	}
+	for _, bad := range []string{"", "relative", "-rf"} {
+		if _, ok := agentServerProgram(append(append([]string(nil), base...), "--seed-worktree", bad)); ok {
+			t.Fatalf("--seed-worktree %q must be rejected: only an absolute path is bound", bad)
+		}
+	}
 	malformed := append(append([]string(nil), base...), "--program-resolved")
 	if got, ok := agentServerProgram(malformed); ok || got != "" {
 		t.Fatalf("malformed handoff = (%q, %v), want no program", got, ok)

@@ -14,6 +14,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/hooklog"
+	"github.com/sachiniyer/agent-factory/internal/runtimetoken"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session/tmux"
@@ -435,6 +436,17 @@ func setupOverlayDirFor(i *Instance) string {
 		return ""
 	}
 	if i.hostedRemotely {
+		if i.seedWorktree != "" {
+			// The workspace's parent is the provisioner's snapshot area, not
+			// af's session dir: deriving the staging dir from i.Path would
+			// stage the payload beside the seed (and read it back from
+			// there). The session dir is the directory the agent-server's
+			// own binary lives in (#5571 W11).
+			if dir, err := runtimetoken.SessionDir(); err == nil {
+				return filepath.Join(dir, setupStagingRootName)
+			}
+			return ""
+		}
 		return filepath.Dir(i.Path) + "/" + setupStagingRootName
 	}
 	return localSetupPayloadDir(i.ID)

@@ -333,6 +333,51 @@ func TestSandboxReapScriptRemovesThePanePathIndirection(t *testing.T) {
 		"a colon-free session dir has no indirection to remove")
 }
 
+// The seeded workspace's lease release is keyed to ACQUISITION, not just the
+// branch the file prints: a same-named sibling refused at the check or at
+// the adopt's own noclobber claim must not delete the live holder's lease
+// and open the snapshot to a second adopter mid-run.
+func TestSandboxReapScriptReleasesOnlyAClaimedSeedLease(t *testing.T) {
+	spec := ProvisionSpec{WorkspaceSeed: "/opt/seed", Branch: "siyer/x"}
+
+	unclaimed, _ := (&sandboxProvisioner{
+		sessionDir: "/remote/af-session",
+		spec:       spec,
+	}).reapScript("a1b2c3d4")
+	assert.NotContains(t, unclaimed, "af-seed-lease",
+		"an attempt that never claimed the lease releases nothing — a refused sibling leaves the holder's file alone")
+
+	claimed, _ := (&sandboxProvisioner{
+		sessionDir:    "/remote/af-session",
+		seedLeaseHeld: true,
+		spec:          spec,
+	}).reapScript("a1b2c3d4")
+	assert.Contains(t, claimed, "af-seed-lease")
+	assert.Contains(t, claimed, `= 'siyer/x'`,
+		"the release still content-guards on this session's branch")
+
+	// A restore claims the lease under the archived branch's name, not the
+	// session branch's — the release names the same one.
+	restored, _ := (&sandboxProvisioner{
+		sessionDir:    "/remote/af-session",
+		seedLeaseHeld: true,
+		spec:          ProvisionSpec{WorkspaceSeed: "/opt/seed", Branch: "siyer/x", RestoreBranch: "siyer/x-arch"},
+	}).reapScript("a1b2c3d4")
+	assert.Contains(t, restored, `= 'siyer/x-arch'`)
+
+	// A reap rebuilt from the persisted cleanup record after a daemon
+	// restart has no spec branches — the record's seedLeaseBranch is what
+	// the content guard compares against.
+	fromRecord, _ := (&sandboxProvisioner{
+		sessionDir:      "/remote/af-session",
+		seedLeaseHeld:   true,
+		seedLeaseBranch: "siyer/x-arch",
+		spec:            ProvisionSpec{WorkspaceSeed: "/opt/seed"},
+	}).reapScript("a1b2c3d4")
+	assert.Contains(t, fromRecord, `= 'siyer/x-arch'`,
+		"a restarted reap still satisfies the lease's branch-name guard")
+}
+
 // A forward that cannot bind must kill the child rather than leave it up:
 // without ExitOnForwardFailure, ssh stays up after a FAILED bind and the
 // readiness probe connects to whatever already held the endpoint — reporting

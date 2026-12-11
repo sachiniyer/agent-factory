@@ -9,11 +9,12 @@ import (
 )
 
 // The sandboxWorkspace path accessors — every file af places under the remote
-// session dir, kept beside the provision steps that write them.
+// session dir, kept beside the provision steps that write them. WorkspacePath
+// lives in sandbox_seed.go: an adopted seed overrides the fixed clone subdir
+// with the seed's own path.
 
-func (w *sandboxWorkspace) WorkspacePath() string { return w.SessionDir + "/" + sshWorkspaceSubdir }
-func (w *sandboxWorkspace) AfPath() string        { return w.SessionDir + "/" + sshAfBinaryName }
-func (w *sandboxWorkspace) BannerPath() string    { return w.SessionDir + "/" + sshBannerName }
+func (w *sandboxWorkspace) AfPath() string     { return w.SessionDir + "/" + sshAfBinaryName }
+func (w *sandboxWorkspace) BannerPath() string { return w.SessionDir + "/" + sshBannerName }
 
 // launchPIDPath is the scratch file the detached launch's systemd-scope child
 // publishes its own pid through (tmp+mv): systemd-run --scope forks the

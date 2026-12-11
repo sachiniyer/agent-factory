@@ -2225,6 +2225,7 @@
       "af agent-server --program": "meta.internal",
       "af agent-server --program-resolved": "meta.internal",
       "af agent-server --repo": "meta.internal",
+      "af agent-server --seed-worktree": "meta.internal",
       "af agent-server --session-env": "meta.internal",
       "af agent-server --session-env-empty": "meta.internal",
       "af agent-server --title": "meta.internal",

@@ -38,6 +38,40 @@ func (i *Instance) adoptExistingWorktree() error {
 	if err != nil {
 		return fmt.Errorf("cannot adopt the existing workspace: %w", err)
 	}
+	if i.seedWorktree != "" {
+		// A seeded workspace is bound BY CONTRACT: the provisioning daemon
+		// verified the checkout and switched it to this session's branch before
+		// launching the agent-server (provision_cmd's "workspace_seed", #5571
+		// W11), so the adopt after an agent-server restart is a re-bind, not a
+		// discovery. There is no registered worktree to enumerate — the seed is
+		// its repo's own checkout — and nothing to rebuild when it is missing:
+		// the seed belongs to the provisioner, so a checkout that is gone or on
+		// another branch refuses rather than being replaced or adopted onto
+		// unknown state.
+		switch gw.ProbeWorktreePresence() {
+		case git.WorktreePresencePresent:
+			current, cerr := gw.CheckedOutBranch()
+			if cerr != nil {
+				return fmt.Errorf("cannot adopt the seeded workspace at %s: its checked-out branch could not be read: %w",
+					gw.GetWorktreePath(), cerr)
+			}
+			if current != branch {
+				return fmt.Errorf("cannot adopt the seeded workspace at %s: it is on branch %q, not this session's %q — leaving it untouched",
+					gw.GetWorktreePath(), current, branch)
+			}
+		default:
+			return fmt.Errorf("cannot adopt the seeded workspace at %s: it is gone or unreadable — the seed belongs to the provisioner and is never rebuilt by af",
+				gw.GetWorktreePath())
+		}
+		i.mu.Lock()
+		i.setGitWorktreeLocked(gw)
+		if i.Branch != branch {
+			i.Branch = branch
+			i.touchLocked()
+		}
+		i.mu.Unlock()
+		return nil
+	}
 	if !inPlace {
 		// The worktree is wherever git has the session's branch, not wherever
 		// placement would put a new one: the derivation avoids an occupied path.

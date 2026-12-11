@@ -219,6 +219,15 @@ type GitWorktree struct {
 	// itself (via setupNewWorktree). When false, Cleanup() must NOT delete the
 	// branch because it pre-existed and likely contains user work.
 	branchCreatedByUs bool
+	// seededWorkspace is true when this worktree is a pre-seeded checkout a
+	// remote provision adopted (provision_cmd's "workspace_seed", #5571 W11,
+	// NewGitWorktreeSeeded). The checkout and its branch belong to the
+	// provisioner's snapshot, so Cleanup() must not remove either — like an
+	// externalWorktree — but it IS the session's workspace, so unlike an
+	// externalWorktree Setup() still applies the staged setup payload and
+	// runs post_worktree_commands in it, exactly as a fresh linked worktree
+	// would.
+	seededWorkspace bool
 	// archiveNonce is the af-owned occupant nonce stamped into this worktree's
 	// registration leaf at archive time and recorded on the session row
 	// (#5189). Registered-only cleanup consults it when the recorded branch
@@ -371,6 +380,36 @@ func (g *GitWorktree) SetHooksDoneForTest(done chan struct{}) {
 func (g *GitWorktree) IsExternalWorktree() bool {
 	return g.externalWorktree
 }
+
+// IsSeededWorkspace returns true if this worktree is an adopted pre-seeded
+// checkout — af's session workspace in content, the provisioner's snapshot in
+// ownership (#5571 W11).
+func (g *GitWorktree) IsSeededWorkspace() bool {
+	return g.seededWorkspace
+}
+
+// SeedLeaseFileName is the adoption lease a hook provision leaves in the
+// seed's git directory: the file names the session branch holding the
+// checkout, so a second concurrent adopt refuses rather than re-branching a
+// live session's workspace (#5571 W11 review). It is released by cleanup —
+// and by the daemon-side reap on a failed provision — only when its content
+// is that session's own branch.
+const SeedLeaseFileName = "af-seed-lease"
+
+// SeedUntrackedBaselineName is the NUL-separated list of paths that were
+// untracked in the seed at adoption — the image's baked outputs — recorded
+// by the adopt script so SnapshotAndPushBranch can keep them out of the
+// snapshot commit instead of publishing the image's files (and any baked
+// secrets) to origin.
+const SeedUntrackedBaselineName = "af-seed-untracked"
+
+// SeedUntrackedHashesName is the sibling manifest the adopt writes next to
+// the baseline: one LF-separated `git hash-object` line per baseline path,
+// in the same order. Archive unstages only baseline entries whose content
+// still hashes the same — a session edit to an image-shipped file is work
+// to snapshot, not a baked output to hide. Absent on seeds adopted before
+// it existed, where every baseline path still counts as unchanged.
+const SeedUntrackedHashesName = "af-seed-untracked-hashes"
 
 // BranchCreatedByUs returns true if this session created the underlying
 // branch (rather than reusing a pre-existing one). Cleanup() uses this to
@@ -816,6 +855,104 @@ func NewGitWorktreeInPlace(repoPath string) (*GitWorktree, string, error) {
 	g.baseCommitSHA = strings.TrimSpace(head)
 
 	return g, g.branchName, nil
+}
+
+// NewGitWorktreeSeeded binds a GitWorktree to a pre-seeded checkout the
+// provisioning daemon adopted on a remote host (provision_cmd's
+// "workspace_seed", #5571 W11): the daemon already verified it, fetched
+// origin, and checked out branchName in it before starting the agent-server,
+// so there is no worktree to add — the seed IS the session's workspace.
+//
+// Its ownership semantics sit between a fresh linked worktree and an
+// external one: the tree and branch are the provisioner's to keep (Cleanup()
+// leaves both in place, like externalWorktree), yet it is af's workspace, so
+// Setup() still lands the staged setup payload and runs post_worktree_commands
+// exactly as a clone's linked worktree would. branchCreatedByUs stays true —
+// the adopting provision created the branch in the seed at af's request — so
+// the bookkeeping keeps the "this session's branch" meaning without granting
+// deletion authority (Cleanup never reaches it for a seeded workspace).
+//
+// worktreePath must be the checkout's root: the verify script on the daemon
+// side refuses anything else, and bound paths are filesystem facts, not
+// re-derived.
+func NewGitWorktreeSeeded(worktreePath, sessionName, branchName string) (*GitWorktree, error) {
+	if worktreePath == "" {
+		return nil, fmt.Errorf("worktree path is empty")
+	}
+	repo, err := config.RepoFromPath(worktreePath)
+	if err != nil {
+		return nil, fmt.Errorf("a seeded workspace must be a git checkout: %w", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	g := &GitWorktree{
+		repoPath:          repo.IdentityPath(),
+		worktreePath:      worktreePath,
+		worktreeDir:       filepath.Dir(worktreePath),
+		sessionName:       sessionName,
+		branchName:        branchName,
+		branchCreatedByUs: true,
+		seededWorkspace:   true,
+		hooksCtx:          ctx,
+		hooksCancel:       cancel,
+	}
+	// The checkout the daemon adopted must still answer as a working tree:
+	// inside-the-repo metadata, or a path that stops being a work tree
+	// between provision and launch, is a refusal, not a workspace.
+	inside, err := g.runGitCommand(worktreePath, "rev-parse", "--is-inside-work-tree")
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("failed to verify the seeded workspace: %w", err)
+	}
+	if strings.TrimSpace(inside) != "true" {
+		cancel()
+		return nil, fmt.Errorf("the seeded workspace %s is repository metadata, not a working tree", worktreePath)
+	}
+	// And it must BE the checkout's root — the daemon's verify script refuses
+	// a subdirectory, so reaching one here means the handoff was spoofed or
+	// the checkout moved; the overlay payload and post-worktree hooks all run
+	// at worktreePath, which must be the tree's top.
+	top, err := g.runGitCommand(worktreePath, "rev-parse", "--show-toplevel")
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("failed to verify the seeded workspace: %w", err)
+	}
+	resolved, err := filepath.EvalSymlinks(worktreePath)
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("failed to verify the seeded workspace: %w", err)
+	}
+	if strings.TrimSpace(top) != resolved {
+		cancel()
+		return nil, fmt.Errorf("the seeded workspace %s is inside the checkout rooted at %s, not the root itself", worktreePath, strings.TrimSpace(top))
+	}
+	// And it must be ON this session's branch — the one checkout fact af
+	// itself established in the seed (the daemon's adopt checked it out
+	// before launch, and the restart re-bind requires it). A seed that
+	// moved branches between provision and bind — a second adoption, or
+	// anything host-side — is refused rather than running setup hooks and
+	// the agent there, which archive --push would then publish onto this
+	// branch's name.
+	current, err := g.CheckedOutBranch()
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("failed to verify the seeded workspace's branch: %w", err)
+	}
+	if current != branchName {
+		cancel()
+		return nil, fmt.Errorf("the seeded workspace %s is on branch %q, not this session's %q", worktreePath, current, branchName)
+	}
+	return g, nil
+}
+
+// CheckedOutBranch is the branch the worktree's HEAD currently names ("HEAD"
+// when detached). A seeded-workspace adopt proves the seed is still on the
+// session's branch — the only checkout fact af itself established in it.
+func (g *GitWorktree) CheckedOutBranch() (string, error) {
+	out, err := g.runGitCommand(g.worktreePath, "rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(out), nil
 }
 
 // GetWorktreePath returns the path to the worktree

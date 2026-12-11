@@ -703,6 +703,14 @@ type Instance struct {
 	// setup; restored instances don't need it (the persisted
 	// external_worktree flag carries the semantics from then on).
 	inPlace bool
+	// seedWorktree is the pre-seeded checkout the provisioning daemon adopted
+	// for this session (provision_cmd's "workspace_seed", #5571 W11) — set
+	// only inside the agent-server that received it via --seed-worktree. When
+	// non-empty the worktree handle binds that path through
+	// NewGitWorktreeSeeded rather than deriving an af-created linked-worktree
+	// placement: the seed IS the session's workspace, on a branch the
+	// provision's adopt step already checked out there.
+	seedWorktree string
 	// branchPrefix is the caller-resolved snapshot for a fresh local worktree.
 	// branchPrefixResolved distinguishes an explicit empty prefix from a legacy
 	// direct constructor that should resolve the value when provisioning begins.

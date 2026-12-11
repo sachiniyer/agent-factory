@@ -50,6 +50,32 @@ func (w *sandboxWorkspace) credentialedGitScript(script string) (string, io.Read
 		strings.NewReader(w.cloneCredential)
 }
 
+// credentialEnvExports renders the GIT_CONFIG_* export lines that carry the
+// value-free credential helper to EVERY git call in a script — git's
+// env-based -c equivalent, live only for that command's duration. The seed
+// adopt's fetches authenticate this way: unlike the clone's argv -c pair
+// (one command), an adopt script runs many git calls through gitc, so the
+// pair rides the environment instead. NOTHING lands in the seed's
+// .git/config, its remote URL or a credential store — the env dies with the
+// script. The empty first pair resets inherited helpers, so a host-side
+// credential.helper=store never receives the token (#5571).
+// Empty when the clone URL is not an HTTPS GitHub one.
+func credentialEnvExports(cloneURL string) string {
+	key, _, ok := githubCredentialContext(cloneURL)
+	if !ok {
+		return ""
+	}
+	kv, helperOK := hookCloneCredentialPair(cloneURL)
+	if !helperOK {
+		return ""
+	}
+	return "export GIT_CONFIG_COUNT=2\n" +
+		"export GIT_CONFIG_KEY_0=" + shellQuote(key) + "\n" +
+		"export GIT_CONFIG_VALUE_0=''\n" +
+		"export GIT_CONFIG_KEY_1=" + shellQuote(key) + "\n" +
+		"export GIT_CONFIG_VALUE_1=" + shellQuote(strings.TrimPrefix(kv, key+"=")) + "\n"
+}
+
 // persistCredentialCommand is gitPersistCredentialCommand for the ordinary
 // transports. A credentialed hook provision persists a helper reading its OWN
 // provision credential's variable instead, so the restore-branch and seed
