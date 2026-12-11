@@ -808,6 +808,7 @@ func TestSandboxAddNeverShadowsAnOperatorTask(t *testing.T) {
 // the original author: they change no launchable content.
 func TestSandboxUpdateTaskRestampsOwnerOnExecutableEdits(t *testing.T) {
 	f := newScopeFixture(t)
+	f.useScheduler()
 	require.NoError(t, task.AddTask(task.Task{
 		ID: "t-op", Prompt: "operator prompt", CronExpr: "0 * * * *", ProjectPath: f.me.Path, RepoID: f.repoA,
 	}))

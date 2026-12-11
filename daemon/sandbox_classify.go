@@ -184,11 +184,19 @@ var sandboxStringClasses = map[reflect.Type]map[string]fieldSpec{
 	},
 	// The prune accounting: session identities and titles are the caller's own
 	// project's rows; repo ids and reason/warning text stay withheld.
-	reflect.TypeFor[PruneSessionsResponse]():      {"older_than": callerText, "warnings": withheld},
-	reflect.TypeFor[PruneCandidate]():             {"id": closedVocab("session id"), "title": callerText, "repo_id": withheld, "branch": callerText},
-	reflect.TypeFor[PruneSkippedEntry]():          {"id": closedVocab("session id"), "title": callerText, "repo_id": withheld, "reason": withheld},
-	reflect.TypeFor[PrunedEntry]():                {"id": closedVocab("session id"), "title": callerText, "repo_id": withheld, "branch": callerText},
-	reflect.TypeFor[PruneIncompleteEntry]():       {"id": closedVocab("session id"), "title": callerText, "repo_id": withheld, "step": withheld, "reason": withheld},
+	reflect.TypeFor[PruneSessionsResponse](): {"older_than": callerText, "warnings": withheld},
+	reflect.TypeFor[PruneCandidate]():        {"id": closedVocab("session id"), "title": callerText, "repo_id": withheld, "branch": callerText},
+	reflect.TypeFor[PruneSkippedEntry]():     {"id": closedVocab("session id"), "title": callerText, "repo_id": withheld, "reason": withheld},
+	reflect.TypeFor[PrunedEntry]():           {"id": closedVocab("session id"), "title": callerText, "repo_id": withheld, "branch": callerText},
+	reflect.TypeFor[PruneIncompleteEntry]():  {"id": closedVocab("session id"), "title": callerText, "repo_id": withheld, "step": withheld, "reason": withheld},
+	// A forgotten row's trail: the workspace path it names is a daemon-host
+	// path, the occupant/tmux/detail strings are daemon-composed verdict text —
+	// everything past the row's own identity is withheld.
+	reflect.TypeFor[PruneForgottenEntry](): {
+		"id": closedVocab("session id"), "title": callerText, "repo_id": withheld,
+		"workspace_path": withheld, "host": callerText, "backend": closedVocab("backend enum"),
+		"occupant": withheld, "tmux_sessions": withheld, "note": withheld, "detail": withheld,
+	},
 	reflect.TypeFor[SuggestSessionNameResponse](): {"name": closedVocab("namegen wordlist")},
 	// The capability pickers a create's flow consults. Wire values and enums are
 	// closed; host names are the caller's own --host vocabulary; labels, reasons,
