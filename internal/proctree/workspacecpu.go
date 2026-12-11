@@ -445,6 +445,7 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 		// growth net of the deferred claims still covers it.
 		for parent, pc := range probeReads {
 			available := pc.Kids - memberClock[parent].Kids - deferredSpent[parent]
+			var claimed time.Duration
 			for mkey := range memberIdx {
 				if ledger.Carried[mkey].Parent != parent {
 					continue
@@ -457,7 +458,17 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 					me.Absorbed = true
 					ledger.Carried[mkey] = me
 					available -= me.CPU
+					claimed += me.CPU
 				}
+			}
+			// Reconciled member folds spent real counter growth: record them
+			// in the parent's shared claims like the settle's, or a sibling
+			// settling next tick re-spends the same increase and a still-
+			// active tree reads flat.
+			if claimed > 0 {
+				pe := ledger.Carried[parent]
+				pe.KidsClaimed += claimed
+				ledger.Carried[parent] = pe
 			}
 		}
 		// Reconcile descendants of absorbed members against the same shared

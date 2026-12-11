@@ -540,6 +540,103 @@ func TestWorkspaceTreeCPU_AbsorbRereadDoesNotRecountALiveChild(t *testing.T) {
 	}
 }
 
+// The reconcile that retires a live-sampled member's carry spends real
+// counter growth — the fold it proved inside the retained reread posted into
+// the parent's reaped-children counter. That spend must be recorded in the
+// parent's shared fold claims like a settled pending child's, or the growth
+// stays unexplained and a sibling settling NEXT tick passes its own window
+// check on it — retiring a carry that never rode inside the charge (#5571
+// W11).
+//
+// PRE-FIX BEHAVIOR THIS REPRODUCES: a member folded during the reread leaves
+// its growth unclaimed; a third sibling reaped by init on the next sample is
+// then suppressed against the same spent growth, dropping its contribution
+// while the pane beside it is doing real work.
+func TestWorkspaceTreeCPU_LiveSampledFoldClaimIsRecorded(t *testing.T) {
+	ledger := &TreeLedger{}
+	first := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
+		130: {PID: 130, PPID: 120, SID: 120, StartID: 13, Comm: "compiler"},
+		140: {PID: 140, PPID: 120, SID: 120, StartID: 14, Comm: "linker"},
+		150: {PID: 150, PPID: 120, SID: 120, StartID: 15, Comm: "test"},
+		160: {PID: 160, PPID: 100, SID: 160, StartID: 16, Comm: "sh"},
+	}
+	entries := map[int]ProcClock{
+		120: {StartID: 12},
+		130: {StartID: 13, CPU: 100 * time.Second},
+		140: {StartID: 14},
+		150: {StartID: 15},
+		160: {StartID: 16},
+	}
+	reaped := false
+	read := func(pid int) (ProcClock, error) {
+		if pid == 130 && reaped {
+			// The probe finds the compiler gone AND the parent has since
+			// reaped it AND the linker: the member loop already read the
+			// parent's pre-fold clock, so the reread's 250s holds both
+			// folds on top of the member charges.
+			entries[120] = ProcClock{StartID: 12, CPU: 250 * time.Second, Kids: 200 * time.Second}
+			delete(entries, 140)
+			return ProcClock{}, fmt.Errorf("pid %d is gone", pid)
+		}
+		c, ok := entries[pid]
+		if !ok {
+			return ProcClock{}, fmt.Errorf("pid %d is gone", pid)
+		}
+		return c, nil
+	}
+
+	total1, _, err := WorkspaceTreeCPU(first, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("first sample: %v", err)
+	}
+	if total1 != 100*time.Second {
+		t.Fatalf("first total = %v, want 100s", total1)
+	}
+
+	// The compiler departs; the linker dies under the snapshot and is reaped
+	// by the shell in the probe gap. The test binary does 50s of real work.
+	reaped = true
+	entries[140] = ProcClock{StartID: 14, CPU: 100 * time.Second}
+	entries[150] = ProcClock{StartID: 15, CPU: 50 * time.Second}
+	second := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
+		140: {PID: 140, PPID: 120, SID: 120, StartID: 14, Comm: "linker"},
+		150: {PID: 150, PPID: 120, SID: 120, StartID: 15, Comm: "test"},
+		160: {PID: 160, PPID: 100, SID: 160, StartID: 16, Comm: "sh"},
+	}
+	total2, _, err := WorkspaceTreeCPU(second, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("second sample: %v", err)
+	}
+	if total2 != 250*time.Second {
+		t.Fatalf("second total = %v, want 250s — linker 100 + test 50 + the deferred compiler fold 100", total2)
+	}
+	if got := ledger.Carried[TreeProcKey{PID: 120, StartID: 12}].KidsClaimed; got != 200*time.Second {
+		t.Fatalf("parent KidsClaimed = %v, want 200s — the deferred fold AND the reconciled member fold are both spent", got)
+	}
+
+	// The test binary exits and is reaped by INIT — its 50s never posts into
+	// the shell's counter, so its carry is legitimate. The 200s the earlier
+	// claims spent must NOT cover it. The second pane does 100s of new work.
+	delete(entries, 150)
+	entries[160] = ProcClock{StartID: 16, CPU: 100 * time.Second}
+	third := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
+		160: {PID: 160, PPID: 100, SID: 160, StartID: 16, Comm: "sh"},
+	}
+	total3, _, err := WorkspaceTreeCPU(third, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("third sample: %v", err)
+	}
+	if total3 != 400*time.Second {
+		t.Fatalf("third total = %v, want 400s — shell charge 250 + pane work 100 + the init-reaped carry 50", total3)
+	}
+}
+
 // The symmetric residue of the race fix: a departed member whose probe
 // fails but whose parent's reaped-children counter does NOT show the fold
 // is not provably absorbed — a transient read failure, a recycled parent
