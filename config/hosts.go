@@ -56,6 +56,11 @@ type HostConfig struct {
 	// backend = "ssh" does. When on, af still pins the connection to one machine,
 	// but host-key checking is ssh's own, exactly as for sandbox.ssh.
 	UseSSHConfig bool `json:"use_ssh_config,omitempty" toml:"use_ssh_config,omitempty"`
+	// RemoteEnv is this host's additive set of injected environment names
+	// (#8236): it merges over the global remote_env.names for a session placed
+	// on this listed host. Exact POSIX names only, same admission rule as the
+	// global list — and values are never part of the entry.
+	RemoteEnv []string `json:"remote_env,omitempty" toml:"remote_env,omitempty"`
 	// PushCredentials opts this host into push credentials (#5571 W7.8): a
 	// session placed here can `git push` its origin and run `gh` as the operator.
 	// The token is the daemon box's own GitHub login, fetched by the session over
@@ -141,6 +146,9 @@ func ValidateHostEntry(name string, entry HostConfig) error {
 		if !strings.HasPrefix(v, "/") {
 			return fmt.Errorf("hosts.%s.%s %q must be an absolute path (starting with '/'; '~' is not expanded)", name, field, v)
 		}
+	}
+	if err := ValidateRemoteEnvNames("hosts."+name+".remote_env", entry.RemoteEnv); err != nil {
+		return err
 	}
 	return nil
 }

@@ -252,3 +252,42 @@ func TestDevinAccountTeardownRefusesARedirect(t *testing.T) {
 		})
 	}
 }
+
+// The #7668 notice covers devin (#8288 review P3-1): the host user's own
+// WINDSURF_API_KEY is replaced by the identity file's empty pin, so the
+// detection block — which runs before that pin — reports its NAME, and the
+// launch names it to the operator. The host's XDG_DATA_HOME is replaced too, but
+// it is the account root the identity file injects, never a discard, so it is
+// not reported. No value reaches the report or the log.
+func TestDevinAccountScrubEnv_ReportsTheHostsKeyByNameOnly(t *testing.T) {
+	const hostKey = "s3cr3t-windsurf-host-key"
+	acct := writeAccount(t, tmux.ProgramDevin, devinCredV1)
+	dir := t.TempDir()
+	w := &sandboxWorkspace{shell: localShell{}, SessionDir: dir, program: "devin",
+		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target}}
+	scrub := w.accountScrubEnv()
+	require.Contains(t, scrub, discardedEnvReportName, "a devin scope carries the detection block")
+	require.Less(t, strings.Index(scrub, "${WINDSURF_API_KEY+x}"), strings.Index(scrub, "\nWINDSURF_API_KEY="),
+		"the probe must run before the pin — after it the answer is always 'set'")
+
+	envFile := filepath.Join(dir, "af-identity.env")
+	require.NoError(t, os.WriteFile(envFile, []byte(scrub), 0o600))
+	cmd := exec.Command("sh", "-c", "set -a && . "+shellQuote(envFile)+" && set +a")
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "WINDSURF_API_KEY=" + hostKey, "XDG_DATA_HOME=/home/hostuser/.local/share"}
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+
+	report, err := os.ReadFile(filepath.Join(dir, discardedEnvReportName))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"WINDSURF_API_KEY"}, strings.Fields(string(report)))
+	assert.NotContains(t, string(report), hostKey, "the report is names-only")
+
+	buf := captureWarningLog(t)
+	w.warnDiscardedAccountEnvNames(time.Minute)
+	logged := buf.String()
+	assert.Contains(t, logged, "account sessions always ignore")
+	assert.Contains(t, logged, "WINDSURF_API_KEY")
+	assert.Contains(t, logged, `agent "devin"`)
+	assert.NotContains(t, logged, hostKey)
+	assert.NotContains(t, logged, "XDG_DATA_HOME")
+}

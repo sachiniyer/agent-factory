@@ -95,7 +95,7 @@ func TestAccountHandoffRunsOnAReattachedSession(t *testing.T) {
 	back, err := w.writeBackAccount(time.Minute)
 	require.NoError(t, err)
 	assert.Equal(t, 1, back.Written, "B's baseline was recorded by the swap")
-	assert.Equal(t, "alt-refreshed", readOrEmpty(f.altReg))
+	assert.Equal(t, altCred("alt-refreshed"), readOrEmpty(f.altReg))
 }
 
 // Nothing is rebuilt without the evidence for it, and the session behaves as

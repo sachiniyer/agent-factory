@@ -115,7 +115,7 @@ func TestSwapOffBoxAccountDoubleFailureIsIndeterminate(t *testing.T) {
 	assert.Equal(t, secretAlt, f.hostCred(t, "account"+accountNextSuffix+".test-swap-1"), "B's credential is still staged in .next")
 
 	// A's refreshed credentials are stranded in .prev and never written back.
-	assert.Equal(t, "work-refreshed-on-host", f.hostCred(t, "account"+accountPrevSuffix),
+	assert.Equal(t, workCred("work-refreshed-on-host"), f.hostCred(t, "account"+accountPrevSuffix),
 		"A's refresh is stranded in .prev")
 	assert.Equal(t, secretWork, readOrEmpty(f.workReg),
 		"nothing is written back from a scope of unknown identity")

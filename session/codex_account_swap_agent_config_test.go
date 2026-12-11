@@ -20,6 +20,14 @@ import (
 // codexCredFile is codex's credential file (accountCredentialRel[codex]).
 const codexCredFile = "auth.json"
 
+// The two codex accounts' auth.json contents — structurally valid OAuth
+// fixtures (fakeCodexAuth lives in sandbox_account_test.go): the claude
+// fixture's shape would be refused by auth.json's own gate on any write-back.
+var (
+	codexSecretWork = fakeCodexAuth("tok-work", "acct-work")
+	codexSecretAlt  = fakeCodexAuth("tok-alt", "acct-alt")
+)
+
 // codexSwapServer is the codex analogue of acctSwapServer: it runs the REAL
 // scope rotation for codex (newScopeRotation(ProgramCodex) reads CODEX_HOME) on
 // the host directory. acctSwapServer.swap() is hardcoded to claude, so a codex
@@ -97,8 +105,8 @@ func TestCodexAgentConfigSurvivesFreshSwap(t *testing.T) {
 	require.NoError(t, err)
 	altDir, err := agentaccount.Register(home, tmux.ProgramCodex, "alt")
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(workDir, codexCredFile), []byte(secretWork), 0o600))
-	require.NoError(t, os.WriteFile(filepath.Join(altDir, codexCredFile), []byte(secretAlt), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(workDir, codexCredFile), []byte(codexSecretWork), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(altDir, codexCredFile), []byte(codexSecretAlt), 0o600))
 
 	repo := initTempGitRepo(t)
 	runGit(t, repo, "remote", "add", "origin", "https://example.invalid/fixture.git")
@@ -141,7 +149,7 @@ func TestCodexAgentConfigSurvivesFreshSwap(t *testing.T) {
 	got := readOrEmpty(filepath.Join(dir, "account", "config.toml"))
 	assert.Contains(t, got, "cli_auth_credentials_store = 'file'", "file credential store forced through the swap")
 	assert.NotContains(t, got, "keyring")
-	assert.Equal(t, secretAlt, readOrEmpty(filepath.Join(dir, "account", codexCredFile)), "codex credential swapped in")
+	assert.Equal(t, codexSecretAlt, readOrEmpty(filepath.Join(dir, "account", codexCredFile)), "codex credential swapped in")
 }
 
 // The other half of the restored-workspace gate (Codex P2): a session that was
@@ -162,8 +170,8 @@ func TestCodexFreshSwapKeepsAnEmptyProvisionSelection(t *testing.T) {
 	require.NoError(t, err)
 	altDir, err := agentaccount.Register(home, tmux.ProgramCodex, "alt")
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(workDir, codexCredFile), []byte(secretWork), 0o600))
-	require.NoError(t, os.WriteFile(filepath.Join(altDir, codexCredFile), []byte(secretAlt), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(workDir, codexCredFile), []byte(codexSecretWork), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(altDir, codexCredFile), []byte(codexSecretAlt), 0o600))
 
 	repo := initTempGitRepo(t)
 	runGit(t, repo, "remote", "add", "origin", "https://example.invalid/fixture.git")
@@ -204,7 +212,7 @@ func TestCodexFreshSwapKeepsAnEmptyProvisionSelection(t *testing.T) {
 	assert.Empty(t, readOrEmpty(filepath.Join(dir, "account", "config.toml")),
 		"a fresh workspace with an empty provision-time selection gains no files from a later global setting")
 	assert.Empty(t, p.account.spec.AgentConfigFiles, "the provision-time selection stays empty")
-	assert.Equal(t, secretAlt, readOrEmpty(filepath.Join(dir, "account", codexCredFile)), "codex credential still swapped in")
+	assert.Equal(t, codexSecretAlt, readOrEmpty(filepath.Join(dir, "account", codexCredFile)), "codex credential still swapped in")
 }
 
 // The restore-then-swap regression for codex: a reattached session re-derives
@@ -226,8 +234,8 @@ func TestCodexAgentConfigSurvivesSwapOnAReattachedSession(t *testing.T) {
 	require.NoError(t, err)
 	altDir, err := agentaccount.Register(home, tmux.ProgramCodex, "alt")
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(workDir, codexCredFile), []byte(secretWork), 0o600))
-	require.NoError(t, os.WriteFile(filepath.Join(altDir, codexCredFile), []byte(secretAlt), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(workDir, codexCredFile), []byte(codexSecretWork), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(altDir, codexCredFile), []byte(codexSecretAlt), 0o600))
 
 	repo := initTempGitRepo(t)
 	runGit(t, repo, "remote", "add", "origin", "https://example.invalid/fixture.git")
@@ -282,7 +290,7 @@ func TestCodexAgentConfigSurvivesSwapOnAReattachedSession(t *testing.T) {
 	assert.Equal(t, "file", tree[codexCredStoreKey], "file credential store forced (keyring would re-expose the machine-wide identity)")
 	assert.Equal(t, "o3", tree["model"], "the rest of the operator's config is kept")
 	assert.NotContains(t, got, "keyring")
-	assert.Equal(t, secretAlt, readOrEmpty(filepath.Join(dir, "account", codexCredFile)), "codex credential swapped in")
+	assert.Equal(t, codexSecretAlt, readOrEmpty(filepath.Join(dir, "account", codexCredFile)), "codex credential swapped in")
 	assert.Equal(t, []string{"codex:config.toml"}, rp.account.spec.AgentConfigFiles,
 		"the re-derived selection is retained on the restored workspace for any later swap")
 }

@@ -556,6 +556,25 @@ func (w *sandboxWorkspace) startAgentServer(timeout time.Duration) error {
 	if err != nil {
 		return err
 	}
+	if len(w.spec.InjectedEnv) > 0 {
+		// #8236 + W14: the injected env file is sourced INSIDE the detached
+		// child's own command — never the launching script's environment. A
+		// `systemd-run --user --scope` unit does not reliably inherit the
+		// caller's environment, and whatever it does carry is serialized
+		// into the unit's Environment properties (readable over the user's
+		// D-Bus): an outer-script source either misses the scope arm or
+		// publishes the credentials. Inside the child's command the file
+		// reaches the agent-server identically under BOTH arms — and the
+		// launcher script itself never holds the values. The identity file
+		// is re-sourced AFTER it inside the child, so af's identity/account
+		// pins still win a name collision exactly as the outer sourcing
+		// ordered them. `|| exit 1` stays fail-closed: a missing env file
+		// fails the child before the agent-server ever runs.
+		filteredInner = "sh -c " +
+			shellQuote("set -a && . "+shellQuote(w.RemoteEnvPath())+" && set +a || exit 1; "+
+				"set -a && . "+shellQuote(w.IdentityEnvPath())+" && set +a || exit 1; exec \"$@\"") +
+			" sh " + filteredInner
+	}
 	// Put the session dir — which holds the `af` symlink — on the
 	// agent-server's PATH so the agent pane inherits `af` through the env
 	// filter (PATH rides the allowlist) and in-sandbox `af` commands work
@@ -636,61 +655,77 @@ func (w *sandboxWorkspace) startAgentServer(timeout time.Duration) error {
 	// never confuse it with a later attempt's — and a later attempt's own
 	// rm never clears a predecessor's sentinel out from under a straggler.
 	cancel := shellQuote(w.launchPIDPath()+"-cancel.") + "$$"
-	launch := "af_pid=\n" +
-		"sd_live() { kill -0 \"$1\" 2>/dev/null || return 1; s=$(cat \"/proc/$1/stat\" 2>/dev/null) || return 0; s=${s##*) }; case \"$s\" in \"Z \"*) return 1 ;; esac; return 0; }\n" +
-		"expected=" + shellQuote(w.SessionDir+"/"+sshAfBinaryName) + "\n" +
-		"owns() { [ -r \"/proc/$1/cmdline\" ] || return 2; tr '\\000' '\\n' < \"/proc/$1/cmdline\" 2>/dev/null | grep -qxF -- \"$expected\"; }\n" +
-		"uid=$(id -u 2>/dev/null); rt=\"${XDG_RUNTIME_DIR:-/run/user/$uid}\"\n" +
-		"[ -S \"$rt/systemd/private\" ] || rt=\"/run/user/$uid\"\n" +
-		"if [ -S \"$rt/systemd/private\" ] && command -v systemd-run >/dev/null 2>&1; then\n" +
-		"  linger=${AF_LINGER_FILE:-/var/lib/systemd/linger/$(id -un 2>/dev/null)}\n" +
-		"  if [ -f \"$linger\" ] || [ \"$(loginctl show-user -p Linger 2>/dev/null)\" = \"Linger=yes\" ]; then\n" +
-		"    nx=--expand-environment=no\n" +
-		"    if h=$(systemd-run --help 2>/dev/null); then case \"$h\" in *--expand-environment=*) ;; *) nx=;; esac; fi\n" +
+	// Every scratch variable in this script lives in the _af* namespace
+	// remoteenv.DeniedName reserves from injection (#8236): no `set -a`
+	// source runs in this launching shell (the injected env file is sourced
+	// inside the detached child's command), but the launcher still delivers
+	// its environment to a setsid child — keeping every assignment a name
+	// the operator can never inject removes the whole collision class for
+	// good. Function names (sd_live, owns) are not variables — nothing can
+	// inject them.
+	launch := "_af_pid=\n" +
+		"sd_live() { kill -0 \"$1\" 2>/dev/null || return 1; _af_s=$(cat \"/proc/$1/stat\" 2>/dev/null) || return 0; _af_s=${_af_s##*) }; case \"$_af_s\" in \"Z \"*) return 1 ;; esac; return 0; }\n" +
+		"_af_expected=" + shellQuote(w.SessionDir+"/"+sshAfBinaryName) + "\n" +
+		"owns() { [ -r \"/proc/$1/cmdline\" ] || return 2; tr '\\000' '\\n' < \"/proc/$1/cmdline\" 2>/dev/null | grep -qxF -- \"$_af_expected\"; }\n" +
+		"_af_uid=$(id -u 2>/dev/null); _af_rt=\"${XDG_RUNTIME_DIR:-/run/user/$_af_uid}\"\n" +
+		"[ -S \"$_af_rt/systemd/private\" ] || _af_rt=\"/run/user/$_af_uid\"\n" +
+		"if [ -S \"$_af_rt/systemd/private\" ] && command -v systemd-run >/dev/null 2>&1; then\n" +
+		"  _af_linger=${AF_LINGER_FILE:-/var/lib/systemd/linger/$(id -un 2>/dev/null)}\n" +
+		"  if [ -f \"$_af_linger\" ] || [ \"$(loginctl show-user -p Linger 2>/dev/null)\" = \"Linger=yes\" ]; then\n" +
+		"    _af_nx=--expand-environment=no\n" +
+		"    if _af_h=$(systemd-run --help 2>/dev/null); then case \"$_af_h\" in *--expand-environment=*) ;; *) _af_nx=;; esac; fi\n" +
 		"    rm -f " + launchPid + " " + launchPid + ".tmp " + cancel + "\n" +
-		"    XDG_RUNTIME_DIR=\"$rt\" PATH=" + shellQuote(pathDir) + ":\"$PATH\" " + SessionPathDirEnv + "=" + shellQuote(pathDir) +
-		" systemd-run --user --scope --quiet $nx --unit=" + systemdUnitPart(w.SessionDir) + "-$$" +
+		"    XDG_RUNTIME_DIR=\"$_af_rt\" PATH=" + shellQuote(pathDir) + ":\"$PATH\" " + SessionPathDirEnv + "=" + shellQuote(pathDir) +
+		" systemd-run --user --scope --quiet $_af_nx --unit=" + systemdUnitPart(w.SessionDir) + "-$$" +
 		" -- sh -c 'echo \"$$\" > \"$1.tmp\" && mv -f \"$1.tmp\" \"$1\" && shift && [ ! -f \"$1\" ] && shift && exec nohup \"$@\"' sh " + launchPid + " " + cancel + " " + filteredInner +
 		" >" + shellQuote(w.BannerPath()) + " 2>" + shellQuote(w.LogPath()) + " </dev/null &\n" +
-		"    sd=$!\n" +
-		"    n=0\n" +
-		"    while [ ! -s " + launchPid + " ] && sd_live \"$sd\"; do n=$((n+1)); [ \"$n\" -gt \"${AF_LAUNCH_PID_POLL:-100}\" ] && break; sleep 0.1; done\n" +
-		"    if [ -s " + launchPid + " ]; then af_pid=$(cat " + launchPid + "); rm -f " + launchPid + " " + launchPid + ".tmp; fi\n" +
-		"    if [ -z \"$af_pid\" ]; then\n" +
-		"      if [ -s " + launchPid + ".tmp ] || sd_live \"$sd\"; then\n" +
+		"    _af_sd=$!\n" +
+		"    _af_n=0\n" +
+		"    while [ ! -s " + launchPid + " ] && sd_live \"$_af_sd\"; do _af_n=$((_af_n+1)); [ \"$_af_n\" -gt \"${AF_LAUNCH_PID_POLL:-100}\" ] && break; sleep 0.1; done\n" +
+		"    if [ -s " + launchPid + " ]; then _af_pid=$(cat " + launchPid + "); rm -f " + launchPid + " " + launchPid + ".tmp; fi\n" +
+		"    if [ -z \"$_af_pid\" ]; then\n" +
+		"      if [ -s " + launchPid + ".tmp ] || sd_live \"$_af_sd\"; then\n" +
 		// Sentinel first: a child still pre-check exits on it; one already
 		// past it published its pid and the re-read below reaches it.
-		"        : > " + cancel + "; kill -9 \"$sd\" 2>/dev/null\n" +
-		"        i=0\n" +
-		"        while [ \"$i\" -lt 20 ]; do left=\n" +
-		"          for f in " + launchPid + " " + launchPid + ".tmp; do\n" +
-		"            tp=$(cat \"$f\" 2>/dev/null)\n" +
-		"            case \"$tp\" in ''|*[!0-9]*|0*) ;; *)\n" +
-		"              if kill -0 \"$tp\" 2>/dev/null; then owns \"$tp\" && kill -9 \"$tp\" 2>/dev/null || left=1; fi ;; esac\n" +
+		"        : > " + cancel + "; kill -9 \"$_af_sd\" 2>/dev/null\n" +
+		"        _af_i=0\n" +
+		"        while [ \"$_af_i\" -lt 20 ]; do _af_left=\n" +
+		"          for _af_f in " + launchPid + " " + launchPid + ".tmp; do\n" +
+		"            _af_tp=$(cat \"$_af_f\" 2>/dev/null)\n" +
+		"            case \"$_af_tp\" in ''|*[!0-9]*|0*) ;; *)\n" +
+		"              if kill -0 \"$_af_tp\" 2>/dev/null; then owns \"$_af_tp\" && kill -9 \"$_af_tp\" 2>/dev/null || _af_left=1; fi ;; esac\n" +
 		"          done\n" +
-		"          [ -z \"$left\" ] && break\n" +
-		"          sleep 0.1; i=$((i+1))\n" +
+		"          [ -z \"$_af_left\" ] && break\n" +
+		"          sleep 0.1; _af_i=$((_af_i+1))\n" +
 		"        done\n" +
 		"        rm -f " + launchPid + " " + launchPid + ".tmp\n" +
 		"        echo \"af: the agent-server's systemd user scope was accepted but its pid could not be proven — the scope and its child were torn down\"\n" +
 		"        exit 1\n" +
 		"      fi\n" +
-		"      wait \"$sd\" 2>/dev/null\n" +
+		"      wait \"$_af_sd\" 2>/dev/null\n" +
 		"    fi\n" +
 		"  fi\n" +
 		"fi\n" +
-		"if [ -z \"$af_pid\" ]; then\n" +
-		"  d=; if command -v setsid >/dev/null 2>&1; then d=setsid; fi\n" +
-		"  PATH=" + shellQuote(pathDir) + ":\"$PATH\" " + SessionPathDirEnv + "=" + shellQuote(pathDir) + " nohup $d " + filteredInner +
-		" >" + shellQuote(w.BannerPath()) + " 2>>" + shellQuote(w.LogPath()) + " </dev/null & af_pid=$!\n" +
+		"if [ -z \"$_af_pid\" ]; then\n" +
+		"  _af_d=; if command -v setsid >/dev/null 2>&1; then _af_d=setsid; fi\n" +
+		"  PATH=" + shellQuote(pathDir) + ":\"$PATH\" " + SessionPathDirEnv + "=" + shellQuote(pathDir) + " nohup $_af_d " + filteredInner +
+		" >" + shellQuote(w.BannerPath()) + " 2>>" + shellQuote(w.LogPath()) + " </dev/null & _af_pid=$!\n" +
 		"fi\n" +
-		"echo \"$af_pid\""
+		"echo \"$_af_pid\""
+
 	// The runtime-identity env is unconditional — every W1.1 provision writes
 	// af-identity.env before this point. AF_TOKEN_REF must land in the
 	// agent-server's exec-time environment so the persisted identity's host-side
 	// /proc/<pid>/environ probe can bind the live process to the row. Same
 	// `set -a`/`;`/`|| exit 1` contract the callback source below documents.
 	launch = "set -a && . " + shellQuote(w.IdentityEnvPath()) + " && set +a || exit 1; " + w.accountLaunchGuard() + launch
+	// #8236: the operator's env file is sourced INSIDE the detached child's
+	// command (the filteredInner wrap above), never here — see that comment
+	// for why an outer-script source cannot reach a scope child and must not
+	// sit in systemd-run's serialized environment either. The merged
+	// SessionEnvPassthrough list still names the injected set to
+	// --session-env and the wrap's extras, so the pane and tab environments
+	// inherit them from the exec'd agent-server.
 	if w.spec.CallbackToken != "" {
 		// Sourced into the shell that launches the agent-server, so the variables
 		// are in its ENVIRONMENT rather than its argv. AF_DAEMON_URL and
@@ -851,12 +886,12 @@ func (w *sandboxWorkspace) readBanner(pollTimeout, pollInterval, stepTimeout tim
 		if liveness == remoteProcDead {
 			logOut, _ := w.shell.Run(stepTimeout, "cat "+shellQuote(w.LogPath()), nil, true)
 			return bannerJSON{}, fmt.Errorf("af agent-server (pid %s) exited before reporting a startup banner; remote log:\n%s",
-				w.RemotePID, strings.TrimSpace(string(logOut)))
+				w.RemotePID, strings.TrimSpace(w.diagOut(logOut)))
 		}
 		if time.Now().After(deadline) {
 			logOut, _ := w.shell.Run(stepTimeout, "cat "+shellQuote(w.LogPath()), nil, true)
 			return bannerJSON{}, fmt.Errorf("af agent-server did not report a startup banner within %s; remote log:\n%s",
-				pollTimeout, strings.TrimSpace(string(logOut)))
+				pollTimeout, strings.TrimSpace(w.diagOut(logOut)))
 		}
 		time.Sleep(pollInterval)
 	}

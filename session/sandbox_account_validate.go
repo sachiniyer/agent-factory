@@ -1,10 +1,12 @@
 package session
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"reflect"
 	"sort"
+	"strings"
 
 	"github.com/pelletier/go-toml/v2"
 )
@@ -36,6 +38,13 @@ import (
 // A refusal leaves the registry untouched and is logged — garbage and
 // another account's token never reach a sibling session.
 func validatePulledCredential(rel string, pulled, registry []byte) error {
+	if rel == geminiKeychainRel {
+		// This file is not decodable into fields at all: the whole document is
+		// ONE AES-256-GCM seal, so its own format check is the only gate that
+		// exists for it (see validateGeminiKeychainBlob for what that can and
+		// cannot prove).
+		return validateGeminiKeychainBlob(pulled)
+	}
 	format := credentialFormat(rel)
 	pObj, ok := decodeCredentialObject(format, pulled)
 	if !ok {
@@ -90,11 +99,60 @@ func validatePulledCredential(rel string, pulled, registry []byte) error {
 // copy is a valid file for any devin version, so the scope converging back to
 // it loses no login.
 //
-// Because no refresh of such a file can be refused, the gate also runs on the
-// teardown and handoff write-back (writeBackAccountFrom), which commits the
-// other agents' files ungated.
+// The extra strictness costs nothing on any path: commitPulledCredential runs
+// this same gate inside the write-back CAS on every commit path (#8287), so a
+// never-rotates file's refreshes still commit and its redirects still refuse.
 var credentialNeverRotates = map[string]bool{
 	devinCredentialRel: true,
+}
+
+// geminiKeychainRel is gemini's FileKeychain file — and it is unlike every
+// other synced credential: the WHOLE file is one AES-256-GCM seal,
+// "<ivHex>:<authTagHex>:<ciphertextHex>" (gemini-cli's FileKeychain at
+// packages/core/src/services/fileKeychain.ts). The service→account→password
+// map lives INSIDE the ciphertext, sealed with a key scrypt-derived from the
+// WRITING machine's hostname+username — so nothing the gate can do locally
+// distinguishes a real re-seal (a refresh) from another account's file: there
+// is no JSON, no field, no claim to read. What it CAN prove is the sealed
+// format itself, and that is the rule — a pulled file that is not a
+// well-formed seal is garbage the registry never holds; one that is, commits
+// as a refresh, with the residual transplant risk documented in #8287's review
+// (same-hostname+username siblings are the only sessions that could ever
+// decrypt it anyway).
+const geminiKeychainRel = ".gemini/gemini-credentials.json"
+
+// validateGeminiKeychainBlob is the complete gate for the FileKeychain file:
+// three lowercase-hex fields — a GCM IV (12 or 16 bytes, per gemini-cli's own
+// compatibility tests), a 16-byte auth tag, and a non-empty even-length
+// ciphertext.
+func validateGeminiKeychainBlob(data []byte) error {
+	blob := strings.TrimSpace(string(data))
+	parts := strings.Split(blob, ":")
+	if len(parts) != 3 {
+		return fmt.Errorf("not a FileKeychain seal — a %s file is one \"iv:authTag:ciphertext\" blob", geminiKeychainRel)
+	}
+	hexN := func(s string, n ...int) bool {
+		for _, want := range n {
+			if len(s) == want {
+				_, err := hex.DecodeString(s)
+				return err == nil
+			}
+		}
+		return false
+	}
+	switch {
+	case !hexN(parts[0], 24, 32):
+		return fmt.Errorf("the FileKeychain seal's iv is not a 12- or 16-byte hex field")
+	case !hexN(parts[1], 32):
+		return fmt.Errorf("the FileKeychain seal's auth tag is not a 16-byte hex field")
+	case len(parts[2]) == 0 || len(parts[2])%2 != 0:
+		return fmt.Errorf("the FileKeychain seal's ciphertext is not even-length hex")
+	default:
+		if _, err := hex.DecodeString(parts[2]); err != nil {
+			return fmt.Errorf("the FileKeychain seal's ciphertext is not hex")
+		}
+	}
+	return nil
 }
 
 // credentialAddedField names the first key, in sorted order and at any depth,
@@ -159,9 +217,9 @@ var accountCredentialRequiredKeys = map[string][]string{
 	".gemini/oauth_creds.json": {"access_token", "refresh_token"},
 	// Codex's auth.json is checked in code: it must carry OPENAI_API_KEY or a
 	// tokens object (API-key and OAuth logins differ in shape).
-	// gemini-credentials.json (a FileKeychain entry) and google_accounts.json
-	// ({"active": "..."}) declare no keys here — the continuity rule binds
-	// them alone.
+	// google_accounts.json ({"active": "..."}) declares no keys here — the
+	// continuity rule binds it alone; gemini-credentials.json declares none
+	// because it is not decodable at all (geminiKeychainRel below).
 	//
 	// devin's credentials.toml: windsurf_api_key is the one field devin
 	// requires ("missing field `windsurf_api_key`" otherwise, 3000.17.16).

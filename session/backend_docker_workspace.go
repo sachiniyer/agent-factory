@@ -56,17 +56,18 @@ func (p *dockerProvisioner) trustWorkspaceDirectories() error {
 	if len(p.credentialMounts) > 0 || p.spec.Account.Dir != "" {
 		if claimed := p.afGitConfigClaims(p.forwardedEnvNames()); afGitConfigActive(claimed) {
 			if file, ok := p.agentGitConfigFile(); ok {
-				agentFile := shellQuote(file)
-				agentMkdir, agentSuffix := "", ""
 				if claimed["GIT_CONFIG_GLOBAL"] {
-					// The agent's global is the operator's file under this
-					// claim — absent- or read-only-mounted like af's side.
-					agentMkdir = fmt.Sprintf(`mkdir -p "$(dirname %s)" 2>/dev/null || true; `, agentFile)
-					agentSuffix = " 2>/dev/null || true"
+					// The claim IS the agent's global — the env-referenced
+					// write below already marks that exact file, so a second
+					// embedded write is a duplicate that would only drop a
+					// possibly injected path into the host's docker exec argv
+					// (Codex round-7 #8236).
+					script = `mkdir -p "$(dirname "$GIT_CONFIG_GLOBAL")" 2>/dev/null || true; git config --file "$GIT_CONFIG_GLOBAL" --add safe.directory "*" 2>/dev/null || true`
+				} else {
+					script = fmt.Sprintf(
+						`mkdir -p "$(dirname "$GIT_CONFIG_GLOBAL")" 2>/dev/null || true; git config --file "$GIT_CONFIG_GLOBAL" --add safe.directory "*" 2>/dev/null || true; git config --file %s --add safe.directory "*"`,
+						shellQuote(file))
 				}
-				script = fmt.Sprintf(
-					`mkdir -p "$(dirname "$GIT_CONFIG_GLOBAL")" 2>/dev/null || true; git config --file "$GIT_CONFIG_GLOBAL" --add safe.directory "*" 2>/dev/null || true; %sgit config --file %s --add safe.directory "*"`,
-					agentMkdir, agentFile) + agentSuffix
 			} else {
 				script = `mkdir -p "$(dirname "$GIT_CONFIG_GLOBAL")" 2>/dev/null || true; git config --file "$GIT_CONFIG_GLOBAL" --add safe.directory "*" 2>/dev/null || true`
 				log.WarningLog.Printf(

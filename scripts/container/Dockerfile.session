@@ -50,8 +50,10 @@ RUN git config --system user.name "AF Session" \
 # State plainly what is and is not in this image:
 #   INCLUDED:            claude, codex
 #   NOT included (opt in below): gemini, amp, opencode, aider
-#   devin:               not installed — af forwards it no per-agent credentials,
-#                        and there is no standard local-CLI credential model for it.
+#   devin:               not installed — it is not an npm package (its installer keeps
+#                        a versioned binary tree under ~/.local/share/devin), so there
+#                        is no one-line opt-in. An image that adds it gets its login like
+#                        the others: docker.mount_agent_credentials or an account.
 RUN npm install -g @anthropic-ai/claude-code @openai/codex \
     && npm cache clean --force
 

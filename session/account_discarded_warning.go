@@ -22,17 +22,22 @@ import (
 	"github.com/sachiniyer/agent-factory/log"
 )
 
-// discardedWarningAgent is the agent the notice exists for (#7668): the
-// gemini account boundary is where the claimed set is wide enough that a
-// silently-dropped operator value was the reported surprise.
-const discardedWarningAgent = "gemini"
+// discardedWarningAgents are the agents the notice exists for. gemini's
+// account boundary is where the claimed set is wide enough that a
+// silently-dropped operator value was the reported surprise (#7668). devin's
+// is WINDSURF_API_KEY, the env credential devin documents: an operator who
+// forwards it for unscoped devin sessions and then selects an account must be
+// told the account replaced it (#8288 review). The account root itself is
+// never in the set — AccountDiscardedEnvNames leaves it out because the
+// account injects it — so devin's ambient XDG_DATA_HOME is not reported.
+var discardedWarningAgents = map[string]bool{"gemini": true, "devin": true}
 
 // logDiscardedAccountEnvNames emits the notice for `named` — the names a
 // backend already proved were set in its own source environment AND will
 // not be delivered — partitioned by whether the passthrough remedy can
 // restore them.
 func logDiscardedAccountEnvNames(backend, agent, source string, named []string) {
-	if len(named) == 0 || agent != discardedWarningAgent {
+	if len(named) == 0 || !discardedWarningAgents[agent] {
 		return
 	}
 	restorable := make(map[string]struct{})
@@ -67,7 +72,7 @@ func logDiscardedAccountEnvNames(backend, agent, source string, named []string) 
 // what this session's own classification produced.
 func discardSetForWarning(agent string, passthrough []string) map[string]struct{} {
 	set := make(map[string]struct{})
-	if agent != discardedWarningAgent {
+	if !discardedWarningAgents[agent] {
 		return set
 	}
 	for _, name := range sessionenv.AccountDiscardedEnvNames(agent, passthrough) {
