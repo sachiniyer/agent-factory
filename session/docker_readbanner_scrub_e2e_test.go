@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"os/exec"
 	"strings"
@@ -42,9 +43,12 @@ func startLogTestContainer(t *testing.T) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "docker", "run", "-d", "--rm", "busybox:latest", "sh", "-c", "sleep 3600").CombinedOutput()
+	cmd := exec.CommandContext(ctx, "docker", "run", "-d", "--rm", "busybox:latest", "sh", "-c", "sleep 3600")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
-		t.Skipf("could not start a busybox container for the real-docker e2e (image pull or daemon issue): %s\n%s", err, out)
+		t.Skipf("could not start a busybox container for the real-docker e2e (image pull or daemon issue): %s\n%s", err, stderr.String())
 	}
 	id := strings.TrimSpace(string(out))
 	t.Cleanup(func() {
