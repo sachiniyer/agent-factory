@@ -1883,7 +1883,7 @@
       },
       "verdict": "deliberate",
       "issue": "#8235",
-      "notes": "PR 2 of the agent-mailbox epic built the store under <AF home>/mail/<repoID>/; PR 7 admitted all four routes to the sandbox callback scope, so the verbs follow --daemon-url/AF_DAEMON_URL like the other routed verbs — a bound credential is its bound session (exactly the identity a local session of the project holds), an operator credential the sessionless human. The web cell is 'no' rather than a gap: the browser reaches these routes only after the epic's web milestone wires a browser caller's identity. The tui cell is n/a — the mailbox's surfaces are the operator CLI and the in-pane agent verbs; the design docs scope no TUI mail view. Sender identity is never request-supplied: the daemon stamps `from` from the resolved caller (a bound session's title, or human), so field_coverage records the CLI's `from` as a non-send by contract, not a missing option."
+      "notes": "PR 2 of the agent-mailbox epic built the store under <AF home>/mail/<repoID>/; PR 7 admitted all four routes to the sandbox callback scope, so the verbs follow --daemon-url/AF_DAEMON_URL like the other routed verbs — a bound credential is its bound session (exactly the identity a local session of the project holds), an operator credential the sessionless human. The web cell is 'no' rather than a gap: the browser reaches these routes only after the epic's web milestone wires a browser caller's identity. The tui cell is n/a — the mailbox's surfaces are the operator CLI and the in-pane agent verbs; the design docs scope no TUI mail view. Sender identity is never request-supplied: the daemon stamps `from` from the resolved caller (a bound session's title, or human), so field_coverage records the CLI's `from` as a non-send by contract, not a missing option. Project scope is repo_id where the client knows it — a remote target's --repo may instead ride repo_path verbatim, since this machine's filesystem cannot resolve a path that means something only on the daemon's host (Codex on PR 7)."
     },
     {
       "id": "mail.completion",
@@ -3100,40 +3100,13 @@
         "cli": {
           "from": {
             "ok": "From is never honored — the daemon stamps the sender from the resolved caller identity, a bound session's title or human (daemon/mail.go resolveMailCaller). The wire field exists so a sandbox-bound caller can be refused for naming a sender at all; the operator CLI never sends it."
-          },
-          "repo_path": {
-            "ok": "The CLI scopes by repo_id: mailCaller resolves --repo or the current directory's project client-side and sends the id. repo_path exists for a caller that holds only a daemon-host path (the sandbox callback, a later epic PR)."
           }
         }
       },
-      "CheckMailRequest": {
-        "cli": {
-          "repo_path": {
-            "ok": "The CLI scopes by repo_id: mailCaller resolves --repo or the current directory's project client-side and sends the id. repo_path exists for a caller that holds only a daemon-host path (the sandbox callback, a later epic PR)."
-          }
-        }
-      },
-      "ListMailRequest": {
-        "cli": {
-          "repo_path": {
-            "ok": "The CLI scopes by repo_id: mailCaller resolves --repo or the current directory's project client-side and sends the id. repo_path exists for a caller that holds only a daemon-host path (the sandbox callback, a later epic PR)."
-          }
-        }
-      },
-      "GetMailRequest": {
-        "cli": {
-          "repo_path": {
-            "ok": "The CLI scopes by repo_id: mailCaller resolves --repo or the current directory's project client-side and sends the id. repo_path exists for a caller that holds only a daemon-host path (the sandbox callback, a later epic PR)."
-          }
-        }
-      },
-      "FinishDispatchRequest": {
-        "cli": {
-          "repo_path": {
-            "ok": "The CLI scopes by repo_id: mailCaller resolves --repo or the current directory's project client-side and sends the id. repo_path exists for a caller that holds only a daemon-host path (the sandbox callback, a later epic PR)."
-          }
-        }
-      }
+      "CheckMailRequest": {},
+      "ListMailRequest": {},
+      "GetMailRequest": {},
+      "FinishDispatchRequest": {}
     },
     "web_rpcs": {
       "SetAttention": {
