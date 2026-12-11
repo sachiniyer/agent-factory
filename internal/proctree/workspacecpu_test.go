@@ -942,3 +942,69 @@ func TestWorkspaceTreeCPU_GenerationFoldsShareOneBudgetDomain(t *testing.T) {
 		t.Fatal("140's fold is proven inside the sampled charge — it must be absorbed")
 	}
 }
+
+func TestWorkspaceTreeCPU_DepartedParentFoldCarriesTheDescendantOnce(t *testing.T) {
+	ledger := &TreeLedger{}
+	first := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
+		130: {PID: 130, PPID: 120, SID: 120, StartID: 13, Comm: "make"},
+		140: {PID: 140, PPID: 130, SID: 120, StartID: 14, Comm: "cc1"},
+	}
+	entries := map[int]ProcClock{
+		120: {StartID: 12},
+		130: {StartID: 13, CPU: time.Second},
+		140: {StartID: 14, CPU: 100 * time.Second},
+	}
+	read := func(pid int) (ProcClock, error) {
+		c, ok := entries[pid]
+		if !ok {
+			return ProcClock{}, fmt.Errorf("pid %d is gone", pid)
+		}
+		return c, nil
+	}
+	total1, _, err := WorkspaceTreeCPU(first, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("first sample: %v", err)
+	}
+	if total1 != 101*time.Second {
+		t.Fatalf("first total = %v, want 101s", total1)
+	}
+
+	// The build waits on the compiler and exits: 130's reaped-children
+	// counter took 140's 100s post-sample, then the shell's wait() on 130
+	// transferred the build's WHOLE children-inclusive total (101s) into
+	// the shell's charge. 140's carried entry must retire against that
+	// proven residue — its fold already arrived inside 130's.
+	delete(entries, 130)
+	delete(entries, 140)
+	entries[120] = ProcClock{StartID: 12, CPU: 101 * time.Second, Kids: 101 * time.Second}
+	second := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
+	}
+	total2, _, err := WorkspaceTreeCPU(second, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("second sample: %v", err)
+	}
+	if total2 != 101*time.Second {
+		t.Fatalf("second total = %v, want 101s — 140's fold rode inside 130's absorbed transfer; counting its carry again double-books it", total2)
+	}
+	if e := ledger.Carried[TreeProcKey{PID: 140, StartID: 14}]; !e.Absorbed {
+		t.Fatal("140's fold is proven inside 130's transferred charge — it must be absorbed")
+	}
+	if e := ledger.Carried[TreeProcKey{PID: 130, StartID: 13}]; e.ResidueClaimed != 100*time.Second {
+		t.Fatalf("130's residue claim = %v, want 100s spent by 140", e.ResidueClaimed)
+	}
+
+	// Sample 3: the shell keeps working — the retired descendants must not
+	// resurface.
+	entries[120] = ProcClock{StartID: 12, CPU: 121 * time.Second, Kids: 101 * time.Second}
+	total3, _, err := WorkspaceTreeCPU(second, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("third sample: %v", err)
+	}
+	if total3 != 121*time.Second {
+		t.Fatalf("third total = %v, want 121s — retired descendants stay retired", total3)
+	}
+}

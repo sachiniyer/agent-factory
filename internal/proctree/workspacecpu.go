@@ -106,6 +106,15 @@ type TreeLedger struct {
 // baseline horizon those claims were measured against: the residue check
 // and the spent amount must share one domain, so the window reaches back
 // to the oldest baseline any claim — earlier or current — used.
+//
+// Residue lives on an ABSORBED member's own entry: when the member's
+// fold was proven into a live parent's counter, the wait() receipt moved
+// the member's whole children-inclusive total — including members it
+// reaped after its last live sample (a build that waited on its compiler
+// before exiting). Residue is the proven growth beyond this member's own
+// carried charge — headroom its departed descendants' folds rode inside.
+// ResidueClaimed accumulates the descendant CPU already retired against
+// it, so one residue increase cannot cover two descendants across ticks.
 type CarriedCPU struct {
 	CPU             time.Duration
 	Parent          TreeProcKey
@@ -113,6 +122,8 @@ type CarriedCPU struct {
 	Absorbed        bool
 	KidsClaimed     time.Duration
 	KidsClaimedBase time.Duration
+	Residue         time.Duration
+	ResidueClaimed  time.Duration
 }
 
 // TreeProcKey pins a carried contribution to one process lifetime: a pid
@@ -296,6 +307,15 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 		//     still answers with its final clock (and the same startID — a
 		//     recycled pid answers differently), a reaped pid is gone. It
 		//     stays counted while it is only dead.
+		//   - A truly reaped member whose last-seen parent is itself a
+		//     departed member has no live counter to prove its fold against
+		//     — but the parent's own absorption transferred a
+		//     children-inclusive total that can hold the child (wait()
+		//     posts the parent's whole subtree total, not its last-seen
+		//     charge). Such a child claims against the parent's recorded
+		//     Residue — growth the parent's absorption proved beyond its
+		//     own charge — and is suppressed only while that residue still
+		//     has room.
 		//   - A truly reaped member is suppressed only when its last-seen
 		//     parent is ALIVE and a FRESH reading of it proves the fold: the
 		//     member-loop parent clock can predate the wait() — a reap
@@ -318,6 +338,7 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 		// that holds only ONE of them, losing the other's contribution
 		// entirely (a busy tree reading idle).
 		pending := map[TreeProcKey][]TreeProcKey{}
+		var departed []TreeProcKey
 		for key, e := range ledger.Carried {
 			if _, live := memberIdx[key]; live || e.Absorbed {
 				continue
@@ -352,6 +373,13 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 					pe := ledger.Carried[e.Parent]
 					pe.CPU = pc.CPU
 					ledger.Carried[e.Parent] = pe
+					// The transferred fold is the member's children-
+					// inclusive total at wait() — larger than e.CPU when
+					// the member reaped descendants after its last live
+					// sample. Record that proven overhang as Residue so
+					// descendants carried under THIS member can be
+					// retired against it instead of being counted twice.
+					e.Residue = pc.Kids - e.ParentKids - e.CPU
 					e.Absorbed = true
 					ledger.Carried[key] = e
 					pending[e.Parent] = append(pending[e.Parent], key)
@@ -359,6 +387,7 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 				}
 			}
 			total += e.CPU
+			departed = append(departed, key)
 		}
 		// Settle each parent's fold budget. The member-loop reading holds
 		// memberClock Kids of reaped-child CPU; an absorbed child whose own
@@ -409,6 +438,29 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 			pe.KidsClaimed = attributed
 			pe.KidsClaimedBase = minBase
 			ledger.Carried[parent] = pe
+		}
+		// Reconcile descendants of absorbed members: a child carried under
+		// a departed member whose own fold was already proven into a live
+		// counter may have ridden inside that transferred subtree total —
+		// adding it again double-books the work (a build waiting on its
+		// compiler before exiting leaves exactly this shape). The child's
+		// claim is bounded by the parent's recorded Residue — the growth
+		// the absorption proved beyond the parent's own charge — shared
+		// across every descendant claiming this sample or an earlier one
+		// via ResidueClaimed, so one residue increase cannot retire two
+		// descendants. A residue that cannot cover the child leaves it
+		// carried — an unproven nested fold still counts once.
+		for _, key := range departed {
+			e := ledger.Carried[key]
+			pe, ok := ledger.Carried[e.Parent]
+			if !ok || !pe.Absorbed || pe.Residue-pe.ResidueClaimed < e.CPU {
+				continue
+			}
+			pe.ResidueClaimed += e.CPU
+			ledger.Carried[e.Parent] = pe
+			e.Absorbed = true
+			ledger.Carried[key] = e
+			total -= e.CPU
 		}
 	}
 	return total, members, nil
