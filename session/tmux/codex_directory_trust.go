@@ -40,6 +40,14 @@ type codexDirectoryTrustWording struct {
 // Windows sandbox hint extends the footer to "enter continue and create
 // sandbox · esc …" (the old modal's hint keeps its article: "… create a
 // sandbox...").
+//
+// rust-v0.174.0 added a fourth cancel action, StartupOverview — the one a
+// plain `codex` launch now gets — which paints "Back to Agent Command
+// Center" and extends the back footer with " · ^c quit" whenever the pane is
+// wide enough to fit it (trust_directory.rs: the hint is added only if it
+// fits in the area's width less four). Without those footers the 0.174
+// startup modal matched no clause, the pane read clear, and its "›" row read
+// as the composer (#8341).
 var codexDirectoryTrustModalDeclines = []string{
 	"2.Quit",
 	"2.BacktoAgentCommandCenter",
@@ -53,13 +61,17 @@ var codexDirectoryTrustModalFooters = []string{
 	"entercontinueandcreatesandbox·escquit",
 	"entercontinueandcreatesandbox·escback",
 	"entercontinueandcreatesandbox·esccancel",
+	"entercontinue·escback·^cquit",
+	"entercontinueandcreatesandbox·escback·^cquit",
 }
 
 // codexDirectoryTrustWordings is every directory-trust wording a supported
 // Codex release paints, checked in upstream
 // codex-rs/tui/src/onboarding/trust_directory.rs at every stable tag from
-// rust-v0.144.6 through rust-v0.171.0: the first wording covers
-// rust-v0.144.6–rust-v0.155.x, the rest rust-v0.156.0 on.
+// rust-v0.144.6 through rust-v0.171.0, and at rust-v0.172.0, rust-v0.173.0,
+// rust-v0.174.0, rust-v0.177.2 and rust-v0.179.0-alpha.1 for #8341: the
+// first wording covers rust-v0.144.6–rust-v0.155.x, the rest rust-v0.156.0
+// on.
 var codexDirectoryTrustWordings = []codexDirectoryTrustWording{
 	{
 		// rust-v0.144.6 through rust-v0.155.x: "> You are in <cwd>" then
@@ -384,11 +396,11 @@ func codexDirectoryTrustCompleteModal(content string) *codexDirectoryTrustWordin
 //	  2. No, quit
 //	Press enter to continue
 //
-//	Folder access                                          (0.156.0–0.171.0)
+//	Folder access                                          (0.156.0 on)
 //	Trust this folder? Codex can read, edit, and run files here, …
 //	› 1. Trust and continue
-//	  2. Quit
-//	enter continue · esc quit
+//	  2. Quit                    (2. Back to Agent Command Center, 0.174.0 on)
+//	enter continue · esc quit    (enter continue · esc back · ^c quit)
 //
 // This modal is on the config-agent delivery path before the real composer.
 // Its selected option uses the SAME `›` glyph as Codex's composer, so the old

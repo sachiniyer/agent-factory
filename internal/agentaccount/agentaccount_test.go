@@ -507,3 +507,136 @@ func TestReserveName_DoesNotPoisonTheNameWhenTheOwnerWriteFails(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "work", string(owner), "a successful registration must record its owner")
 }
+
+// Selected must REFUSE a case-variant of a registered name on every platform,
+// not only where the filesystem folds case.
+//
+// The uniform identity rule this package documents is enforced on the write
+// side (Register refuses `Work` once `work` exists via the case-folded
+// reservation). Until Selected consulted that same reservation it relied on
+// os.Lstat of a path built from the CALLER's spelling, which resolves a
+// case-variant onto the registered directory on a case-insensitive filesystem
+// — so `Selected(home, "codex", "Work")` returned an Account{name: "Work"} that
+// was never registered, on exactly the platforms where that is most dangerous.
+// The reservation is the filesystem-independent record of the canonical owner,
+// and Selected now consults it: the variant is refused uniformly (#3057).
+func TestSelected_RefusesACaseVariantOfARegisteredAccount(t *testing.T) {
+	home := t.TempDir()
+	if _, err := Register(home, "codex", "work"); err != nil {
+		t.Fatalf("register work: %v", err)
+	}
+
+	// Each case-only variant of the registered name is refused with the SAME
+	// collision message Register produces, on EVERY filesystem.
+	for _, variant := range []string{"Work", "WORK", "wOrK"} {
+		account, err := Selected(home, "codex", variant)
+		if err == nil {
+			t.Fatalf("Selected(%q) succeeded with %v: a case-variant of the registered name "+
+				"\"work\" must be refused, not returned as a distinct identity", variant, account)
+		}
+		if !strings.Contains(err.Error(), "collides with existing account") {
+			t.Fatalf("Selected(%q) error %q does not name the collision", variant, err)
+		}
+		if !strings.Contains(err.Error(), "work") {
+			t.Fatalf("Selected(%q) error %q does not name the registered owner %q", variant, err, "work")
+		}
+	}
+
+	// The canonical spelling still selects cleanly, with the canonical Name —
+	// the collision guard must not break the ordinary path, and the returned
+	// identity must be the spelling that was registered.
+	account, err := Selected(home, "codex", "work")
+	require.NoError(t, err)
+	require.Equal(t, "work", account.Name)
+}
+
+// Selected must refuse a case-variant even when a directory under the variant
+// spelling DOES exist — the scenario on a case-insensitive filesystem, where
+// os.Lstat resolves the variant onto the registered directory.
+//
+// On Linux (case-sensitive) this is reproduced by registering `work` and then
+// creating the `Work` directory by hand: with the old Lstat-only check, Lstat
+// of `<home>/accounts/codex/Work` succeeded and Selected returned an
+// Account{Name: "Work"} identity that was never registered. The reservation
+// owns the canonical spelling check-then-Lstat cannot, so the variant is
+// refused regardless of what the filesystem reports for the directory (#3057).
+func TestSelected_RefusesACaseVariantEvenWhenTheVariantDirectoryExists(t *testing.T) {
+	home := t.TempDir()
+	if _, err := Register(home, "codex", "work"); err != nil {
+		t.Fatalf("register work: %v", err)
+	}
+	// Stand in for what a case-insensitive filesystem does at lookup time:
+	// resolve the variant spelling to a real directory. On Linux this creates
+	// a distinct `Work` directory; on macOS/Windows the lookup already folds.
+	variantDir := filepath.Join(home, DirName, "codex", "Work")
+	require.NoError(t, os.MkdirAll(variantDir, 0o700))
+
+	account, err := Selected(home, "codex", "Work")
+	if err == nil {
+		t.Fatalf("Selected(Work) returned %v where the Work directory exists: the case-variant "+
+			"must be refused by the reservation, not accepted because Lstat found a directory", account)
+	}
+	if !strings.Contains(err.Error(), "collides with existing account") {
+		t.Fatalf("the refusal must name the collision, got: %v", err)
+	}
+}
+
+// The case-collision check is per-AGENT: account names live in per-agent
+// namespaces, so `codex/work` and `claude/Work` are different accounts and each
+// must select cleanly under its own spelling. The reservation lives under
+// `accounts/<agent>/.names`, so consulting it must not bleed one agent's
+// canonical spellings into another agent's selection.
+func TestSelected_CaseVariantDoesNotCollideAcrossAgents(t *testing.T) {
+	home := t.TempDir()
+	if _, err := Register(home, "codex", "work"); err != nil {
+		t.Fatalf("register codex/work: %v", err)
+	}
+	if _, err := Register(home, "claude", "Work"); err != nil {
+		t.Fatalf("register claude/Work: %v", err)
+	}
+
+	// Each agent's own spelling selects cleanly — the agents do not share a
+	// reservation, so neither is refused for the other's canonical form.
+	for _, tc := range []struct{ agent, name string }{
+		{"codex", "work"},
+		{"claude", "Work"},
+	} {
+		account, err := Selected(home, tc.agent, tc.name)
+		require.NoError(t, err, "agent %s", tc.agent)
+		require.Equal(t, tc.name, account.Name)
+	}
+
+	// And a case-variant is refused within an agent even though the same spelling
+	// is canonical for the other agent: `Work` is registered for claude but is a
+	// variant of `work` for codex, so it must be refused for codex.
+	if _, err := Selected(home, "codex", "Work"); err == nil {
+		t.Fatal("Selected(codex, Work) succeeded: codex has only \"work\", so Work is a " +
+			"case-variant and must be refused even though claude owns that spelling")
+	}
+	if _, err := Selected(home, "claude", "work"); err == nil {
+		t.Fatal("Selected(claude, work) succeeded: claude has only \"Work\", so work is a " +
+			"case-variant and must be refused even though codex owns that spelling")
+	}
+}
+
+// LoggedIn shares Selected's read path and honours the same case-collision
+// rule. Its gap is not independently reachable (every production caller passes
+// a name from Register or List), but the read path must honour the uniform rule
+// as defense-in-depth, so a case-variant is refused with the collision message
+// rather than answered "logged in" about a name that was never registered.
+func TestLoggedIn_RefusesACaseVariantOfARegisteredAccount(t *testing.T) {
+	home := t.TempDir()
+	if _, err := Register(home, "codex", "work"); err != nil {
+		t.Fatalf("register work: %v", err)
+	}
+	if _, err := LoggedIn(home, "codex", "Work"); err == nil {
+		t.Fatal("LoggedIn(Work) succeeded: a case-variant of the registered name must be " +
+			"refused, and must not report the registered account's login state as the variant's")
+	}
+	// The canonical spelling still answers, and an unregistered name (no
+	// reservation, no directory) still refuses with the "not registered" path —
+	// the collision guard must not break either.
+	loggedIn, err := LoggedIn(home, "codex", "work")
+	require.NoError(t, err)
+	require.False(t, loggedIn, "a freshly registered account with no credential is not logged in")
+}

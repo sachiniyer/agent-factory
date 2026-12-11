@@ -145,3 +145,64 @@ func TestValidatePulledCredential_RefusesIdentityAndCorruption(t *testing.T) {
 		[]byte(`{"active":"me@example.com","old":["prev@example.com"]}`), []byte(`{"active":"me@example.com","old":[]}`)),
 		"google_accounts.json's history list may change while the active account stays")
 }
+
+// #8330: gemini's .gemini/oauth_creds.json names its account only inside the
+// id_token JWT (its "sub"/"email" claim). No top-level field of the file is on
+// the identity allowlist, so before the id_token binding a token file for a
+// different Google account passed the gate on shape and secrets alone, committed
+// into the registry, and fanned out to every sibling — the exact accidental
+// account switch the gate exists to refuse. The gate now decodes the id_token
+// and refuses a token whose account claim differs.
+func TestValidatePulledCredential_GeminiOAuthBindsAccountInIDToken(t *testing.T) {
+	reg := fakeGeminiOAuthCreds("g0", "acct-gem")
+
+	// A real refresh of the SAME account: tokens and stamps rotate, but the
+	// id_token keeps the account's sub/email. Commits.
+	require.NoError(t, validatePulledCredential(".gemini/oauth_creds.json",
+		[]byte(fakeGeminiOAuthCreds("g-rotated", "acct-gem")), []byte(reg)),
+		"rotating tokens while the id_token keeps the same account is one refresh")
+
+	// A re-auth to a DIFFERENT Google account: new tokens AND an id_token whose
+	// account claim belongs to the other account. Refused — the foreign token
+	// file no longer commits on shape alone.
+	other := fakeGeminiOAuthCreds("g-other", "acct-OTHER")
+	require.NotEqual(t, reg, other)
+	err := validatePulledCredential(".gemini/oauth_creds.json", []byte(other), []byte(reg))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "identity claim")
+	assert.Contains(t, err.Error(), "id_token")
+
+	// Only "sub" flips (email kept): still another account, and still refused.
+	subFlipped := geminiOAuthCredsJSON("at-x", geminiIDTokenWith("acct-OTHER", "acct-gem"))
+	require.NotEqual(t, reg, subFlipped)
+	err = validatePulledCredential(".gemini/oauth_creds.json", []byte(subFlipped), []byte(reg))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `"sub"`)
+
+	// The paired identity file google_accounts.json is refused on its own
+	// ("active" changed) — the divergent per-file verdict the bug report hinged
+	// on. With the id_token binding, the token file is refused TOO, so neither
+	// half commits: no mixed registry state.
+	ga := `{"active":"acct-gem","old":[]}`
+	otherGA := `{"active":"acct-OTHER","old":["acct-gem"]}`
+	err = validatePulledCredential(".gemini/google_accounts.json", []byte(otherGA), []byte(ga))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `changes the identity field "active"`)
+
+	// A pulled token file that drops its id_token (or carries one with no account
+	// claim) loses the claim the registry copy binds on — a refresh keeps it,
+	// so dropping it is corruption, not a refresh.
+	dropped := strings.Replace(reg, `,"id_token":`+strconv.Quote(geminiIDToken("acct-gem")), "", 1)
+	require.NotContains(t, dropped, "id_token")
+	err = validatePulledCredential(".gemini/oauth_creds.json", []byte(dropped), []byte(reg))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "id_token carries no account claim")
+
+	// A registry copy that carries no account claim (an older login shape) is
+	// not bound by this rule — the file falls to the rest of the gate, the way
+	// a format that names no account at all does, and a refresh still commits.
+	claimlessReg := geminiOAuthCredsJSON("g0", geminiIDTokenWith("", ""))
+	require.NoError(t, validatePulledCredential(".gemini/oauth_creds.json",
+		[]byte(geminiOAuthCredsJSON("g-rotated", geminiIDTokenWith("", ""))), []byte(claimlessReg)),
+		"a registry copy that names no account is not bound by the id_token rule")
+}

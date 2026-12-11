@@ -462,6 +462,23 @@ func TestReadAccountArchiveRefusesEveryHostileNameWhole(t *testing.T) {
 	}
 }
 
+// #8341: the codex seed appends folder trust to config.toml in the REMOTE
+// scope. Only auth.json may ride back to a codex account's registry, so an
+// archive carrying the seeded config — beside the credential or alone — is
+// refused whole.
+func TestReadAccountArchiveRefusesTheSeededCodexConfig(t *testing.T) {
+	valid := &tar.Header{Name: "auth.json", Mode: 0o600, Size: 4, Typeflag: tar.TypeReg}
+	seeded := &tar.Header{Name: "config.toml", Mode: 0o600, Size: 1, Typeflag: tar.TypeReg}
+	for _, order := range [][]*tar.Header{{seeded}, {valid, seeded}, {seeded, valid}} {
+		_, err := readAccountArchive(hostileArchive(t, order...), accountCredentialRel["codex"])
+		require.Error(t, err, "the seeded config.toml must never reach the registry")
+	}
+	got, err := readAccountArchive(hostileArchive(t, valid), accountCredentialRel["codex"])
+	require.NoError(t, err)
+	assert.Len(t, got, 1)
+	assert.Contains(t, got, "auth.json")
+}
+
 func TestHostileArchiveWritesNothingAnywhere(t *testing.T) {
 	wholeCopySync(t)
 	outside := t.TempDir()
@@ -749,11 +766,197 @@ func TestValidatePulledCredential_GeminiKeychainIsASealedBlob(t *testing.T) {
 		`{"token":"cr-x","account":"a"}`, // the JSON the file does NOT hold
 		"not a credential file",
 		"deadbeef:cafebabe", // two fields, no ciphertext
-		"zz:beefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeef:aa",        // non-hex iv
+		"zz:beefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeef:aa",    // non-hex iv
 		"beefbeefbeefbeefbeefbeefbeefbeefbeefbeef:beefbeefbeefbeefbeefbeefbeefbeefbeefbeef:",    // empty ciphertext
 		"beefbeefbeefbeefbeefbeefbeefbeefbeefbeef:beefbeefbeefbeefbeefbeefbeefbeefbeefbeef:abc", // odd-length ciphertext
 	} {
 		require.Error(t, validatePulledCredential(geminiKeychainRel, []byte(pulled), []byte(good)),
 			"pulled %q must be refused", pulled)
 	}
+}
+
+// A symlink at a credential rel is honest host state: the read-back's [ -f ] follows
+// it, so without the [ ! -L ] exclusion tar would archive it as a TypeSymlink member
+// and readAccountArchive would refuse the whole archive — killing every write-back
+// and reconcile pass (commit 2c9d53ca). The read-back must exclude the symlink so it
+// reads back as a per-file absence, while a regular file at the same rel is still read.
+func TestReadBackAccountFilesExcludesASymlinkedCredential(t *testing.T) {
+	if _, err := exec.LookPath("tar"); err != nil {
+		t.Skip("no tar on this machine")
+	}
+	acct := writeAccount(t, "claude", secretV1)
+	w := workspaceOn(t, acct, "box1")
+	require.NoError(t, w.syncAccountIn(time.Minute))
+
+	scopePath := filepath.Join(w.AccountDir(), ".credentials.json")
+	original, err := os.ReadFile(scopePath)
+	require.NoError(t, err)
+
+	// A symlink to a regular file holding the content it synced in.
+	target := filepath.Join(t.TempDir(), "real-credentials.json")
+	require.NoError(t, os.WriteFile(target, original, 0o600))
+	require.NoError(t, os.Remove(scopePath))
+	require.NoError(t, os.Symlink(target, scopePath))
+
+	// The symlinked rel reads back as absent — no symlink member reaches the
+	// archive parser, so no whole-archive refusal.
+	files, err := w.readBackAccountFiles(w.AccountDir(), time.Minute)
+	require.NoError(t, err, "a symlinked credential path is excluded, not refused")
+	assert.NotContains(t, files, ".credentials.json",
+		"the symlinked rel must not appear in the read-back map")
+
+	// Control: a regular file at the same rel is still read back, with its
+	// content, so the exclusion is a per-file skip — not a blanket refusal.
+	require.NoError(t, os.Remove(scopePath))
+	require.NoError(t, os.WriteFile(scopePath, []byte(secretV2), 0o600))
+	files, err = w.readBackAccountFiles(w.AccountDir(), time.Minute)
+	require.NoError(t, err)
+	assert.Equal(t, []byte(secretV2), files[".credentials.json"], "a regular file is read back as before")
+
+	// And a scope that is entirely gone still reads back as nothing, not an error.
+	require.NoError(t, os.RemoveAll(w.AccountDir()))
+	files, err = w.readBackAccountFiles(w.AccountDir(), time.Minute)
+	require.NoError(t, err)
+	assert.Nil(t, files, "a missing scope reads back as an empty map, not an error")
+}
+
+// --- #8330: an in-session gemini re-auth to another Google account must not
+// switch sibling sessions ---
+
+// geminiFile reads one of gemini's credential files from dir (a registry or
+// scope dir), the way scopeCred/registryCred do for claude's single file.
+func geminiFile(t *testing.T, dir, rel string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(rel)))
+	require.NoError(t, err)
+	return string(b)
+}
+
+// writeGeminiFile writes one of gemini's credential files into dir (a scope or
+// registry dir), the same way writeScopeCred writes claude's.
+func writeGeminiFile(t *testing.T, dir, rel, data string) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, filepath.FromSlash(rel)), []byte(data), 0o600))
+}
+
+// seedGeminiFiles seeds the registry with every credential file gemini defines
+// (writeAccount only writes the first), each structurally valid for accountID,
+// the way a real login would land them all in the account dir.
+func seedGeminiFiles(t *testing.T, dir, token, accountID string) {
+	t.Helper()
+	for _, rel := range accountCredentialRel["gemini"] {
+		p := filepath.Join(dir, filepath.FromSlash(rel))
+		if _, err := os.Stat(p); os.IsNotExist(err) {
+			require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o700))
+			require.NoError(t, os.WriteFile(p, []byte(fakeGeminiCredFile(rel, token, accountID)), 0o600))
+		}
+	}
+}
+
+// On the periodic reconcile path: re-authenticating gemini to a different
+// Google account in one session rewrites oauth_creds.json (other account's
+// tokens + id_token) and google_accounts.json (active switched). Before the
+// id_token binding (#8330), the per-file verdict let the foreign token file
+// commit while its paired google_accounts.json was refused, leaving the registry
+// with the other account's tokens over the original account's identity, and
+// fanning those tokens out to every sibling. The gate now refuses the token
+// file on its own id_token claim, so neither file commits, the registry keeps
+// the original account, and no sibling is switched.
+func TestAccountReconcileRefusesAGeminiAccountSwitch(t *testing.T) {
+	// A shared gemini account synced into two sibling sessions.
+	acct := writeAccount(t, "gemini", fakeGeminiOAuthCreds("g0", "acct-gem"))
+	seedGeminiFiles(t, acct.Dir, "g0", "acct-gem")
+	a := workspaceOn(t, acct, "box1")
+	b := workspaceOn(t, acct, "box1")
+	require.NoError(t, a.syncAccountIn(time.Minute))
+	require.NoError(t, b.syncAccountIn(time.Minute))
+
+	// In session A, the user re-authenticates gemini to ANOTHER Google account:
+	// gemini-cli rewrites both credential files with the other account's identity.
+	writeGeminiFile(t, a.AccountDir(), ".gemini/oauth_creds.json", fakeGeminiOAuthCreds("g-other", "acct-OTHER"))
+	writeGeminiFile(t, a.AccountDir(), ".gemini/google_accounts.json", `{"active":"acct-OTHER","old":["acct-gem"]}`)
+
+	// A's reconcile: the foreign oauth_creds.json is refused (its id_token names
+	// another account), the foreign google_accounts.json is refused (active
+	// changed), and the registry keeps the original account on BOTH files — no
+	// mixed state, no committed foreign token.
+	res, err := a.reconcileAccount(time.Minute, nil)
+	require.NoError(t, err)
+	assert.Equal(t, 0, res.Written, "the foreign token file must not commit")
+	assert.ElementsMatch(t, []string{".gemini/google_accounts.json", ".gemini/oauth_creds.json"}, res.Skipped)
+	assert.Equal(t, fakeGeminiOAuthCreds("g0", "acct-gem"), geminiFile(t, acct.Dir, ".gemini/oauth_creds.json"),
+		"the registry keeps the original account's tokens")
+	assert.Equal(t, `{"active":"acct-gem"}`, geminiFile(t, acct.Dir, ".gemini/google_accounts.json"),
+		"the registry keeps the original account identity — no mixed state")
+
+	// A's scope converges back to the registry's original copies: the refused
+	// foreign files do not survive the tick.
+	assert.Equal(t, fakeGeminiOAuthCreds("g0", "acct-gem"), geminiFile(t, a.AccountDir(), ".gemini/oauth_creds.json"),
+		"the foreign token is converged back out of A's scope")
+
+	// The sibling is unchanged: its next reconcile pushes nothing new — the
+	// foreign tokens never reached the registry, so they never reach a sibling.
+	res, err = b.reconcileAccount(time.Minute, nil)
+	require.NoError(t, err)
+	assert.Empty(t, res.Pushed, "no foreign token reached the sibling")
+	assert.Equal(t, fakeGeminiOAuthCreds("g0", "acct-gem"), geminiFile(t, b.AccountDir(), ".gemini/oauth_creds.json"),
+		"the sibling stays on the original account's tokens")
+	assert.Equal(t, `{"active":"acct-gem"}`, geminiFile(t, b.AccountDir(), ".gemini/google_accounts.json"),
+		"the sibling stays on the original account")
+}
+
+// On the teardown write-back path: the same re-auth flows through the same
+// commit gate (#8287), so the foreign token file is refused there too — it
+// dies with the session instead of committing, and the registry keeps the
+// original account on both files. A refused write-back never blocks teardown.
+func TestTeardownWriteBackRefusesAGeminiAccountSwitch(t *testing.T) {
+	acct := writeAccount(t, "gemini", fakeGeminiOAuthCreds("g0", "acct-gem"))
+	seedGeminiFiles(t, acct.Dir, "g0", "acct-gem")
+	w := workspaceOn(t, acct, "box1")
+	require.NoError(t, w.syncAccountIn(time.Minute))
+
+	// Re-auth to another Google account: both files rewritten in the scope.
+	writeGeminiFile(t, w.AccountDir(), ".gemini/oauth_creds.json", fakeGeminiOAuthCreds("g-other", "acct-OTHER"))
+	writeGeminiFile(t, w.AccountDir(), ".gemini/google_accounts.json", `{"active":"acct-OTHER","old":["acct-gem"]}`)
+
+	buf := captureWarningLog(t)
+	require.NoError(t, w.teardownAccount(time.Minute), "a refused write-back never blocks teardown")
+
+	// The registry keeps the original account on both files — no mixed state.
+	assert.Equal(t, fakeGeminiOAuthCreds("g0", "acct-gem"), geminiFile(t, acct.Dir, ".gemini/oauth_creds.json"),
+		"the foreign token dies with the session; the registry keeps the original account's tokens")
+	assert.Equal(t, `{"active":"acct-gem"}`, geminiFile(t, acct.Dir, ".gemini/google_accounts.json"),
+		"the registry keeps the original account identity too")
+	assert.NoDirExists(t, w.AccountDir(), "the scope is still removed")
+
+	out := buf.String()
+	assert.Contains(t, out, "not a refresh", "the refusal is logged")
+	assert.Contains(t, out, "oauth_creds.json", "the token file's refusal is named")
+	assert.NotContains(t, out, "g-other", "never the refused bytes")
+}
+
+// The contrast arm: a real refresh of the SAME gemini account — tokens rotate
+// but the id_token keeps the account's sub/email — still commits and reaches a
+// sibling, so the id_token binding refuses the accidental switch without wedging
+// the legitimate refresh it was written for.
+func TestAccountReconcileCommitsALegitGeminiRefreshToASibling(t *testing.T) {
+	acct := writeAccount(t, "gemini", fakeGeminiOAuthCreds("g0", "acct-gem"))
+	seedGeminiFiles(t, acct.Dir, "g0", "acct-gem")
+	a := workspaceOn(t, acct, "box1")
+	b := workspaceOn(t, acct, "box1")
+	require.NoError(t, a.syncAccountIn(time.Minute))
+	require.NoError(t, b.syncAccountIn(time.Minute))
+
+	// A rotates its tokens; the id_token keeps the same account claim.
+	writeGeminiFile(t, a.AccountDir(), ".gemini/oauth_creds.json", fakeGeminiOAuthCreds("g-rotated", "acct-gem"))
+
+	res, err := a.reconcileAccount(time.Minute, nil)
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.Written, "the refresh of the same account commits")
+	assert.Equal(t, fakeGeminiOAuthCreds("g-rotated", "acct-gem"), geminiFile(t, acct.Dir, ".gemini/oauth_creds.json"))
+
+	res, err = b.reconcileAccount(time.Minute, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{".gemini/oauth_creds.json"}, res.Pushed, "the refresh reaches the sibling")
+	assert.Equal(t, fakeGeminiOAuthCreds("g-rotated", "acct-gem"), geminiFile(t, b.AccountDir(), ".gemini/oauth_creds.json"))
 }

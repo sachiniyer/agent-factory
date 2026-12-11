@@ -211,12 +211,15 @@ func TestAFailedBaselineIsRetakenOnceTheStoreHeals(t *testing.T) {
 }
 
 // TestAgentServerCaptureSaysWhyItCouldNotAttribute is the #7124 review's F5:
-// the in-sandbox agent-server's one-shot capture goes through the same
-// chokepoint, and a row it cannot attribute must not be silent there either.
+// the in-sandbox agent-server's capture goes through the same chokepoint, and
+// a row it cannot attribute must not be silent there either. Since #8341 the
+// capture re-asks until it records an id, so the same failure is warned once,
+// not once per re-ask.
 func TestAgentServerCaptureSaysWhyItCouldNotAttribute(t *testing.T) {
 	_, inst, _, _, snap, _ := activePaneCodexRow(t)
+	shrinkAgentServerCaptureForTest(t)
 	warnings := captureWarnings(t)
-	hs := &headlessServer{inst: inst}
+	hs := captureTestServer(t, inst)
 
 	hs.captureCodexConversation(snap)
 	require.Eventually(t, func() bool {
@@ -224,12 +227,14 @@ func TestAgentServerCaptureSaysWhyItCouldNotAttribute(t *testing.T) {
 		return strings.Contains(out, "agent-server") && strings.Contains(out, "codex-worker") &&
 			strings.Contains(out, "restoring this session starts a fresh conversation")
 	}, 3*time.Second, 20*time.Millisecond, "the agent-server must log why it recorded nothing")
+	time.Sleep(10 * agentServerCaptureRearm)
 	require.False(t, inst.AgentConversation().HasID())
+	out := warnings.String()
+	require.Equal(t, 1, strings.Count(out, "restoring this session starts a fresh conversation"),
+		"a failure that repeats on every re-ask is warned once:\n%s", out)
 	// #7131 R2: the host refuses set-conversation for a row that runs off this
 	// host, and the in-sandbox agent-server serves no such route, so the warning
-	// must not name that repair — nor promise a retry its one-shot capture
-	// never makes.
-	out := warnings.String()
+	// must not name that repair, nor the daemon loop's promise of one.
 	require.NotContains(t, out, "set-conversation", "the sandbox warning names a repair that would be refused")
-	require.NotContains(t, out, "Until it can", "the one-shot capture never tries again")
+	require.NotContains(t, out, "Until it can", "the daemon loop's wording, which names that repair")
 }

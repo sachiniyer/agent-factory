@@ -26,12 +26,15 @@ package remoteenv
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strings"
 	"syscall"
 
+	"github.com/sachiniyer/agent-factory/internal/fsprobe"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 )
 
@@ -298,38 +301,127 @@ func Overlay(environ []string, vars []Var) []string {
 	return append(out, Pairs(vars)...)
 }
 
+// PostureError reports that the operator env file's filesystem posture is
+// unsafe to hold operator secrets — a symlink, a non-regular file, a foreign
+// owner, or a group/world-readable (or unreadable) mode. ReadEnvFile and
+// CheckEnvFile return it distinctly from a parse failure so surfaces (doctor)
+// can give the right remediation: a posture failure means the file af was
+// pointed at is not safe to hold the injected credentials, while a parse
+// failure means an accepted file's contents are malformed. Either way the
+// error names the file and its posture, never a value the file held.
+type PostureError struct {
+	msg string
+}
+
+func (e *PostureError) Error() string { return e.msg }
+
+// checkEnvFileInfo applies the env file's ownership and permission policy to
+// an os.FileInfo produced by a descriptor-relative stat — the fstat of the
+// inode that was actually opened (or, for CheckEnvFile, the Lstat of the
+// path, after the symlink is already refused). The leaf-symlink refusal is
+// the guarded open's job (O_NOFOLLOW) in the read path; checkEnvFileInfo
+// carries only the owner and mode policy the two callers share, so the same
+// "owned by the daemon's user, readable by nobody else" rule can never drift
+// between the path-level check and the descriptor-level read.
+func checkEnvFileInfo(path string, info os.FileInfo) error {
+	if stat, ok := info.Sys().(*syscall.Stat_t); ok && int(stat.Uid) != os.Geteuid() {
+		return &PostureError{msg: fmt.Sprintf("operator env file %q is owned by uid %d, not the daemon's user (uid %d)", path, stat.Uid, os.Geteuid())}
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return &PostureError{msg: fmt.Sprintf("operator env file %q is group- or world-accessible (mode %04o); it must be mode 0600 or stricter — run `chmod 600 %s`", path, info.Mode().Perm(), path)}
+	}
+	return nil
+}
+
+// classifyOpenError turns a guarded-open failure into the env file's posture
+// vocabulary: a leaf symlink (refused at open by O_NOFOLLOW with ELOOP), a
+// non-regular file swapped in for a regular one after a listing
+// (*fsprobe.NonRegularError), and a permission denial (EACCES — a
+// foreign-owned 0600 file the daemon cannot read) are all PostureErrors,
+// since the open itself enforces who may hold the secret. Any other open
+// error is the file-cannot-be-read refusal. classifyOpenError never inspects
+// the file's contents.
+func classifyOpenError(path string, err error) error {
+	switch {
+	case errors.Is(err, syscall.ELOOP):
+		return &PostureError{msg: fmt.Sprintf("operator env file %q is a symlink; it must be a regular file owned by the daemon's user", path)}
+	case errors.Is(err, syscall.EACCES):
+		return &PostureError{msg: fmt.Sprintf("operator env file %q cannot be opened (permission denied); it must be a regular file owned by the daemon's user and mode 0600 or stricter", path)}
+	}
+	var nre *fsprobe.NonRegularError
+	if errors.As(err, &nre) {
+		return &PostureError{msg: fmt.Sprintf("operator env file %q is not a regular file", path)}
+	}
+	return fmt.Errorf("operator env file %q cannot be read: %w", path, err)
+}
+
+// openEnvFile opens the operator env file with a single guarded open and
+// validates its posture on the opened descriptor — the open-then-fstat pattern
+// internal/fsprobe ships for every sensitive read (#8236 security review):
+// O_NOFOLLOW refuses a symlink planted at the leaf at open time rather than
+// following it into another file's contents, O_NONBLOCK keeps a FIFO planted
+// there from wedging the open, a non-regular file swapped in after a listing
+// is refused with *fsprobe.NonRegularError on the descriptor's own fstat, and
+// the owner/mode policy then runs on that same fstat. The inode validated is
+// therefore the inode read, closing the stat-then-open TOCTOU an
+// Lstat-then-ReadFile pair leaves open to a concurrent symlink swap by another
+// local user with write access to the file's directory. The returned file is
+// ready to read; the caller closes it.
+func openEnvFile(path string) (*os.File, error) {
+	file, info, err := fsprobe.OpenRegular(path, fsprobe.RegularStat())
+	if err != nil {
+		return nil, classifyOpenError(path, err)
+	}
+	if err := checkEnvFileInfo(path, info); err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	return file, nil
+}
+
 // CheckEnvFile refuses an operator env file that cannot hold secrets safely:
-// it must be a regular file (a symlink is refused outright — Lstat, not Stat),
-// owned by the daemon's own user, and readable by nobody else (mode 0600 or
-// stricter). An ambiguous file fails closed because a permissive one silently
-// widens who can read — or plant — the injected credentials.
+// it must be a regular file (a symlink is refused outright — Lstat, not Stat,
+// so the check does not require read access to diagnose posture), owned by the
+// daemon's own user, and readable by nobody else (mode 0600 or stricter). An
+// ambiguous file fails closed because a permissive one silently widens who can
+// read — or plant — the injected credentials.
+//
+// CheckEnvFile is a path-level posture hint: it does not open the file, and it
+// does NOT guard against a concurrent swap of the path between this check and
+// a later read. A caller that needs the file's contents MUST use ReadEnvFile,
+// which opens once and validates the opened descriptor — never a separate
+// os.ReadFile paired with this check, which would reintroduce the
+// stat-then-open race the read path was hardened to close.
 func CheckEnvFile(path string) error {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return fmt.Errorf("operator env file %q cannot be read: %w", path, err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("operator env file %q is a symlink; it must be a regular file owned by the daemon's user", path)
+		return &PostureError{msg: fmt.Sprintf("operator env file %q is a symlink; it must be a regular file owned by the daemon's user", path)}
 	}
 	if !info.Mode().IsRegular() {
-		return fmt.Errorf("operator env file %q is not a regular file", path)
+		return &PostureError{msg: fmt.Sprintf("operator env file %q is not a regular file", path)}
 	}
-	if stat, ok := info.Sys().(*syscall.Stat_t); ok && int(stat.Uid) != os.Geteuid() {
-		return fmt.Errorf("operator env file %q is owned by uid %d, not the daemon's user (uid %d)", path, stat.Uid, os.Geteuid())
-	}
-	if info.Mode().Perm()&0o077 != 0 {
-		return fmt.Errorf("operator env file %q is group- or world-accessible (mode %04o); it must be mode 0600 or stricter — run `chmod 600 %s`", path, info.Mode().Perm(), path)
-	}
-	return nil
+	return checkEnvFileInfo(path, info)
 }
 
-// ReadEnvFile checks the file's safety posture and returns its parsed
-// KEY=value pairs.
+// ReadEnvFile opens the operator env file with a single guarded open, validates
+// its safety posture on the opened descriptor, and returns its parsed
+// KEY=value pairs. The open carries O_NOFOLLOW (a symlink at the leaf is
+// refused at open time rather than followed into another file's contents) and
+// the owner/mode policy runs on the descriptor's own fstat — the inode
+// validated is the inode read, closing the stat-then-open TOCTOU an
+// Lstat-then-ReadFile pair left open to a concurrent symlink swap by another
+// local user with write access to the file's directory (#8236 security review,
+// matching internal/fsprobe.OpenRegular's use for transcript reads).
 func ReadEnvFile(path string) (map[string]string, error) {
-	if err := CheckEnvFile(path); err != nil {
+	file, err := openEnvFile(path)
+	if err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(path)
+	defer file.Close()
+	data, err := io.ReadAll(file)
 	if err != nil {
 		return nil, fmt.Errorf("operator env file %q cannot be read: %w", path, err)
 	}

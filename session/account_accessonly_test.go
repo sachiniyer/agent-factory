@@ -331,3 +331,47 @@ func TestSwapOffBoxAccount_RotatingLoginsSwapAccessOnly(t *testing.T) {
 	assert.Equal(t, []string{credFile}, rec.Pushed)
 	assert.Equal(t, accessOnly(t, "claude", refreshed), f.hostCred(t, "account"))
 }
+
+// The #8366 symlink, on a rotating login (#8340): a credential rel the scope
+// holds as a symlink is excluded from the read-back, so the pass never dies on
+// it, and — the rotating half — nothing is ever taken back through it, even a
+// full login the symlink points at. A registry refresh still reaches the
+// sibling scope, and a regular file laid down at the rel converges to the
+// registry's access-only copy.
+func TestAccountReconcileToleratesASymlinkedCredentialPath_Rotating(t *testing.T) {
+	noRefreshOnSend(t)
+	a, b := syncedPair(t, secretV1)
+
+	scopePath := filepath.Join(b.AccountDir(), testCredRel)
+	target := filepath.Join(t.TempDir(), "real-credentials.json")
+	require.NoError(t, os.WriteFile(target, []byte(secretV2), 0o600))
+	require.NoError(t, os.Remove(scopePath))
+	require.NoError(t, os.Symlink(target, scopePath))
+
+	res, err := b.reconcileAccount(time.Minute, nil)
+	require.NoError(t, err, "a symlinked credential path must not kill the reconcile pass")
+	require.NoError(t, res.PushErr)
+	assert.Equal(t, 0, res.Written)
+	assert.Equal(t, secretV1, registryCred(t, b), "nothing is taken back through the symlink")
+
+	// The broker's refresh lands in the registry and reaches a.
+	writeRegistryCred(t, a, secretV2)
+	res, err = a.reconcileAccount(time.Minute, nil)
+	require.NoError(t, err)
+	require.NoError(t, res.PushErr)
+	assert.Equal(t, accessOnly(t, "claude", secretV2), scopeCred(t, a))
+
+	// b keeps passing every tick while the symlink stands.
+	res, err = b.reconcileAccount(time.Minute, nil)
+	require.NoError(t, err, "the symlinked scope's pass keeps succeeding every tick")
+	require.NoError(t, res.PushErr)
+
+	// A regular file at the rel — even a full login — rejoins and converges.
+	require.NoError(t, os.Remove(scopePath))
+	writeScopeCred(t, b, secretV1)
+	res, err = b.reconcileAccount(time.Minute, nil)
+	require.NoError(t, err)
+	assert.Equal(t, 0, res.Written)
+	assert.Equal(t, accessOnly(t, "claude", secretV2), scopeCred(t, b), "the scope converges to the registry's access-only copy")
+	assert.Equal(t, secretV2, registryCred(t, b), "and the registry keeps the refresh only it holds")
+}

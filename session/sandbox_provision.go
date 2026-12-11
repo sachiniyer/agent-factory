@@ -367,8 +367,9 @@ func (w *sandboxWorkspace) writeRuntimeIdentity(timeout time.Duration) error {
 		// executable attribution before starting (RequireAttributedAccountProgram).
 		envBody += AccountScopeAgentEnv + "=" + shellQuote(w.spec.Account.Agent) + "\n"
 		// The pane-facing name for the same scope dir: the agent pane's exec
-		// shim reads it to seed claude's first-run acceptance into the scope —
-		// the one place the remote worktree path exists (#8296).
+		// shim reads it to seed the agent's first-run acceptance into the scope
+		// (claude's, #8296; codex's folder trust, #8341) — the one place the
+		// remote worktree path exists.
 		envBody += sessionenv.AccountScopeDirEnv + "=" + shellQuote(value) + "\n"
 	}
 	envScript := "umask 077 && cat > " + shellQuote(w.IdentityEnvPath())
@@ -779,8 +780,8 @@ func (w *sandboxWorkspace) agentServerCommand() (string, error) {
 		// pane never inherits it.
 		extras = append(extras, AccountScopeAgentEnv)
 		// The scope dir rides BOTH channels: --session-env admits it into the
-		// pane's environment (the pane's exec shim uses it to seed claude's
-		// first-run acceptance, #8296), and extras carries it through the
+		// pane's environment (the pane's exec shim uses it to seed the agent's
+		// first-run acceptance, #8296 #8341), and extras carries it through the
 		// agent-server's own re-exec filter so the name has a value to forward.
 		args = append(args, "--session-env", sessionenv.AccountScopeDirEnv)
 		extras = append(extras, sessionenv.AccountScopeDirEnv)
