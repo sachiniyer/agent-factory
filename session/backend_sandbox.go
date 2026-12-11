@@ -319,6 +319,15 @@ type sandboxProvisioner struct {
 	// the next generation's channel lazily, like stoppedCh.
 	paused   bool
 	pausedCh chan struct{}
+	// supervisorExits holds the exit channel of every supervisor started on
+	// this provisioner that may still be running; suspendTransport moves them
+	// to retiredSupervisorExits, and resumeTransport joins those before it
+	// lifts paused (#8333). The token retires a loop at its gates, but only
+	// the join proves it has left them: a retired loop still inside its
+	// readiness probe or its stale-callback-socket cleanup would otherwise act
+	// on the resumed host. Guarded by reapMu.
+	supervisorExits        []chan struct{}
+	retiredSupervisorExits []chan struct{}
 
 	// runCtx, when set, parents every command Run starts, so cancelling it kills
 	// the ssh process group. nil means context.Background (a create, which must

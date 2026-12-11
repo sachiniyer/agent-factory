@@ -36,7 +36,7 @@ func (p *sandboxProvisioner) startTunnel(remoteAddr string) (*AgentServerEndpoin
 	// ssh that cannot establish at all is a provision failure (reaped as one),
 	// not an outage to retry — the re-dial loop exists for transports that die
 	// AFTER they once worked.
-	go p.superviseTunnel()
+	p.startSupervisor()
 	return p.tunnelEndpoint(""), nil
 }
 

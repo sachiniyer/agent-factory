@@ -342,7 +342,7 @@ func (i *Instance) reattachSandbox() error {
 		return fmt.Errorf("reattach %q: %w", i.Title, err)
 	}
 	if p.startTunnelFn == nil {
-		go p.superviseTunnel()
+		p.startSupervisor()
 	}
 	i.mu.Lock()
 	if !i.started {
