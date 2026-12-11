@@ -72,6 +72,12 @@ func createExitCode(err error) int {
 	if errors.As(err, &usage) {
 		return 2
 	}
+	// A remote refusal's class rides the envelope code — the sandbox scrub
+	// may have replaced the message the leads below would match.
+	var outcome *apiclient.MailOutcomeError
+	if errors.As(err, &outcome) {
+		return 2
+	}
 	msg := err.Error()
 	for _, lead := range createRefusalLeads {
 		if strings.Contains(msg, lead) {
