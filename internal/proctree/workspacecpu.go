@@ -409,15 +409,24 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 			}
 			window -= minBase
 			attributed := pe.KidsClaimed
+			var deferred time.Duration
 			for _, k := range sorted {
 				e := ledger.Carried[k]
 				if memberClock[parent].Kids-e.ParentKids >= e.CPU && attributed+e.CPU <= window {
 					attributed += e.CPU
 					continue
 				}
+				// Proven on the post-probe read but the member-loop charge
+				// predates its fold — the child's counter growth is SPENT
+				// either way: it posted into the same cumulative counter
+				// the window measures, just after the parent was sampled.
+				// Credit it once AND record the claim in KidsClaimed, or a
+				// sibling settling later spends the same counter increase
+				// a second time and a still-active tree reads flat.
+				deferred += e.CPU
 				total += e.CPU
 			}
-			pe.KidsClaimed = attributed
+			pe.KidsClaimed = attributed + deferred
 			pe.KidsClaimedBase = minBase
 			ledger.Carried[parent] = pe
 		}

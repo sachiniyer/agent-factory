@@ -1066,3 +1066,95 @@ func TestWorkspaceTreeCPU_SiblingFoldIsNotTheDepartedParentsResidue(t *testing.T
 		t.Fatal("140 was reaped by init, not by 130 — its carry must not be absorbed")
 	}
 }
+
+// A fold proven on the post-probe read but NOT inside the member-loop charge
+// — the reap landed between them — is credited once at settle. Its counter
+// growth is spent just the same: it posted into the parent's cumulative
+// reaped-children counter after the parent was sampled, so the claim must be
+// recorded in KidsClaimed like a covered sibling's. Without the record the
+// growth stays unexplained, and a later sibling's own window check passes on
+// it — retiring a carry that never rode inside the charge (#5571 W11).
+//
+// PRE-FIX BEHAVIOR THIS REPRODUCES: two children reaped after the parent's
+// member read are absorbed without claims; a third sibling reaped by init
+// then spends the same growth and is suppressed, dropping 100s of real work.
+func TestWorkspaceTreeCPU_DeferredFoldClaimsItsSpentGrowth(t *testing.T) {
+	ledger := &TreeLedger{}
+	first := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
+		130: {PID: 130, PPID: 120, SID: 120, StartID: 13, Comm: "make"},
+		131: {PID: 131, PPID: 120, SID: 120, StartID: 15, Comm: "link"},
+		140: {PID: 140, PPID: 120, SID: 120, StartID: 14, Comm: "cc1"},
+	}
+	entries := map[int]ProcClock{
+		120: {StartID: 12},
+		130: {StartID: 13, CPU: 100 * time.Second},
+		131: {StartID: 15, CPU: 100 * time.Second},
+		140: {StartID: 14},
+	}
+	reaped := false
+	read := func(pid int) (ProcClock, error) {
+		if reaped && (pid == 130 || pid == 131) {
+			// The wait() lands here: the probe discovers each reap AND the
+			// folds post into the parent's counter — AFTER the member loop
+			// already read the parent's pre-fold clock.
+			entries[120] = ProcClock{StartID: 12, CPU: 200 * time.Second, Kids: 200 * time.Second}
+			return ProcClock{}, fmt.Errorf("pid %d is gone", pid)
+		}
+		c, ok := entries[pid]
+		if !ok {
+			return ProcClock{}, fmt.Errorf("pid %d is gone", pid)
+		}
+		return c, nil
+	}
+
+	total1, _, err := WorkspaceTreeCPU(first, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("first sample: %v", err)
+	}
+	if total1 != 200*time.Second {
+		t.Fatalf("first total = %v, want 200s", total1)
+	}
+
+	// Both builds exit; the shell reaps them in the gap between its own
+	// member-loop read and the carries' post-probe reads. The third child
+	// does 100s of work meanwhile.
+	reaped = true
+	entries[140] = ProcClock{StartID: 14, CPU: 100 * time.Second}
+	second := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
+		140: {PID: 140, PPID: 120, SID: 120, StartID: 14, Comm: "cc1"},
+	}
+	total2, _, err := WorkspaceTreeCPU(second, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("second sample: %v", err)
+	}
+	if total2 != 300*time.Second {
+		t.Fatalf("second total = %v, want 300s — sibling 100 + the two deferred folds 200", total2)
+	}
+	if got := ledger.Carried[TreeProcKey{PID: 120, StartID: 12}].KidsClaimed; got != 200*time.Second {
+		t.Fatalf("parent KidsClaimed = %v, want 200s — the deferred folds' growth is spent too", got)
+	}
+
+	// The third child exits and is reaped by INIT — its 100s never posts
+	// into the shell's counter, so its carry is legitimate. The 200s of
+	// unexplained-at-the-time growth the deferred folds left must NOT cover
+	// it: they were claimed when they were credited.
+	delete(entries, 140)
+	third := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
+	}
+	total3, _, err := WorkspaceTreeCPU(third, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("third sample: %v", err)
+	}
+	if total3 != 300*time.Second {
+		t.Fatalf("third total = %v, want 300s — shell charge 200 + the init-reaped carry 100; the spent growth must not absorb it", total3)
+	}
+	if e := ledger.Carried[TreeProcKey{PID: 140, StartID: 14}]; !e.Absorbed {
+		t.Fatal("the init-reaped child is still proven against the post-probe window — absorbed, then credited at settle")
+	}
+}

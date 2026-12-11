@@ -25,9 +25,10 @@ func reattachProvisioner(b Backend) *sandboxProvisioner {
 	case *sshBackend:
 		p = be.provisioner
 	case *HookBackend:
-		// The provision_cmd lane's workspace (#5571 hook lane): only a record
-		// that persisted the account-sync half carries this — a launch_cmd or
-		// accountless hook backend answers nil, exactly as before.
+		// The provision_cmd lane's transport (#5571 W11): any record that
+		// persisted the machine + session dir restores this — account rows
+		// and accountless ones alike, the latter so a paused row's resume
+		// can re-dial. A launch_cmd or pre-field record answers nil.
 		p = be.sandbox
 	}
 	if p == nil || p.tokenRef == "" || p.remoteAddr == "" || p.sessionDir == "" || p.sshCmd == "" {

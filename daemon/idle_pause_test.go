@@ -412,6 +412,63 @@ func TestStatusSweepShortCircuitsAPausedRow(t *testing.T) {
 	assert.Equal(t, int32(0), srv.alive.Load(), "the sweep probed nothing on a paused row")
 }
 
+// A status probe ADMITTED before the pause boundary can settle AFTER the
+// client was dropped: the paused row's deadRemoteAgentServer answers every
+// call with the not-provisioned sentinel, which settleRemoteProbeFailure
+// otherwise reads as conclusive absence — debounce, then a Lost verdict,
+// then a destructive re-provision over a deliberately suspended host
+// (#5571 W11). The settlement re-checks the pause boundary itself; the
+// sweep's entry check alone has a race window across the suspend.
+//
+// PRE-FIX BEHAVIOR THIS REPRODUCES: the sentinel fed the debounce and, once
+// durable, an Alive() answer of probeAbsent transitioned the paused row to
+// LiveLost — which RestoreLostSessions then re-provisioned.
+func TestSettleRemoteProbeFailureSkipsAPausedRow(t *testing.T) {
+	fx := newIdlePauseFixture(t, "50ms", "exit 0", "exit 0")
+	srv := newCPUScriptServer(t, nil)
+	inst := fx.hookInstance(t, srv, "settling")
+	inst.SetStatusForTest(session.Ready)
+	inst.SetStartedForTest(true)
+	inst.ReconcilePaused(&session.PausedData{Since: time.Now(), Reason: "idle for 15m"})
+	key := daemonInstanceKey(fx.repoID, inst.Title)
+	m := &Manager{cfg: &config.Config{}, instances: map[string]*session.Instance{key: inst},
+		remoteLossStates: map[string]*remoteLossState{}}
+
+	m.settleRemoteProbeFailure(fx.repoID, key, inst, nil,
+		session.AgentObservationGeneration{}, inst.GetLiveness(),
+		time.Time{}, "", 0, session.ErrRemoteSandboxNotProvisioned)
+
+	assert.True(t, inst.IsPaused(), "the paused row stayed paused")
+	assert.NotEqual(t, session.LiveLost, inst.GetLiveness(),
+		"a deliberate suspend can never settle into a Lost verdict")
+	assert.Empty(t, m.remoteLossStates,
+		"the sentinel must not feed the failure debounce either")
+}
+
+// The restore side of the same boundary: a Lost verdict that somehow already
+// sits on a paused row — settled by a probe admitted before the pause, say —
+// is not a restore door. af suspended the host deliberately, so the mark is
+// stale evidence the pause machinery owns; only an op's EnsureRemoteAwake
+// moves the row from here (#5571 W11). restoreLostSession's own gate, not
+// just the sweep's entry checks, owns that decision.
+func TestRestoreLostSessionSkipsAPausedRow(t *testing.T) {
+	fx := newIdlePauseFixture(t, "50ms", "exit 0", "exit 0")
+	srv := newCPUScriptServer(t, nil)
+	inst := fx.hookInstance(t, srv, "paused-lost")
+	inst.SetStartedForTest(true)
+	inst.SetStatusForTest(session.Lost)
+	inst.ReconcilePaused(&session.PausedData{Since: time.Now(), Reason: "idle for 15m"})
+	key := daemonInstanceKey(fx.repoID, inst.Title)
+	m := &Manager{cfg: &config.Config{}, instances: map[string]*session.Instance{key: inst},
+		lostRestoreStates: map[string]*lostRestoreState{}}
+
+	m.restoreLostSession(key, fx.repoID, inst)
+	assert.Empty(t, m.lostRestoreStates,
+		"a paused row's Lost verdict never opens a restore episode")
+	assert.True(t, inst.IsPaused(), "the row stayed paused — restore did not touch it")
+	assert.Equal(t, session.LiveLost, inst.GetLiveness())
+}
+
 // A row inside resume_cmd's provider wait is invisible to the events plane
 // unless the sweep publishes the transition state — refreshInstanceStatus's
 // own skip is what hides it. The edge fires once per resume: the completion

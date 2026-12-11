@@ -396,32 +396,21 @@ func (p *hookProvisioner) provisionHost() (ProvisionResult, error) {
 	// re-dials it — and it snapshots the identity into the persisted
 	// cleanup handle for a daemon restart.
 	res.Backend = p.provisionedBackend(sp)
-	if hb, ok := res.Backend.(*HookBackend); ok && sp.account != nil {
-		// The account workspace survives a daemon restart only if its identity
-		// does: persist the record's machine, the remote session dir and the
-		// licence's repo root, so restore can rebuild the provisioner and the
-		// write-back channel with it (#5571 hook lane). The transport fields
-		// are the record's OWN spelling — what hookProvisionSSHCommand dialled
-		// — not spec.AccountSyncTarget's normalized form: a case-sensitive Host
-		// block in the operator's ssh_config resolves user/identity on the
-		// verbatim name, and restoring the lowercased target would lose it
-		// (#8272 review). The licence's comparison target is re-derived from
-		// these fields on restore.
-		hb.cleanup.AccountSync = true
+	if hb, ok := res.Backend.(*HookBackend); ok && sp != nil {
+		// The provision_cmd transport survives a daemon restart only if its
+		// identity does (#5571 W11): the record's machine, the remote session
+		// dir and the W1.1 reattach identity let a reloaded row re-dial the
+		// still-running agent-server — and let a PAUSED row re-dial it on
+		// resume (a paused accountless row has no endpoint to rebind instead,
+		// so without this record its wake fails forever). The transport
+		// fields are the record's OWN spelling — what hookProvisionSSHCommand
+		// dialled — not spec.AccountSyncTarget's normalized form: a
+		// case-sensitive Host block in the operator's ssh_config resolves
+		// user/identity on the verbatim name, and restoring the lowercased
+		// target would lose it (#8272 review). The licence's comparison
+		// target is re-derived from these fields on restore.
 		hb.cleanup.Host, hb.cleanup.Port, hb.cleanup.User = pinned.Host, pinned.Port, pinned.User
 		hb.cleanup.SessionDir = sp.sessionDir
-		hb.cleanup.RepoRoot = sp.spec.RepoRoot
-		// The creator verdict is durable provenance the rebuilt workspace spec
-		// must keep (#8272 credential review, P2-1): without it a restart would
-		// rearm an ineligible lane's sends the stamp exists to refuse.
-		hb.cleanup.OperatorCreated = sp.spec.OperatorCreated
-		hb.cleanup.CreatorAccountEligible = sp.spec.CreatorAccountEligible
-		// The W1.1 reattach identity, the same set SSHRuntimeCleanupData
-		// persists: without it a restart leaves an in-flight account swap
-		// unsettleable — the row would fence forever behind
-		// ErrReattachIneligible even while the agent-server that could confirm
-		// the swap still runs. The callback pair provisionedBackend persists
-		// under the same sp-non-nil guard is the rest of that identity.
 		hb.cleanup.RemoteAddr = sp.remoteAddr
 		hb.cleanup.AgentServerVersion = sp.agentServerVersion
 		hb.cleanup.TokenRef = sp.tokenRef
@@ -430,6 +419,20 @@ func (p *hookProvisioner) provisionHost() (ProvisionResult, error) {
 		hb.cleanup.LaunchUnconfirmed = sp.launchAttempted
 		hb.cleanup.AdoptPending = sp.adoptPending
 		hb.cleanup.PanePathDir = sp.panePathDir
+		if sp.account != nil {
+			// The account workspace's half of the same record (#5571 hook
+			// lane): restore rebuilds the write-back channel and re-reads
+			// the licence's repo root on every send, and the creator
+			// verdict is durable provenance the rebuilt spec must keep —
+			// without it a restart would rearm an ineligible lane's sends
+			// (#8272 credential review, P2-1). The callback pair
+			// provisionedBackend persists under the same guard is the
+			// rest of that identity.
+			hb.cleanup.AccountSync = true
+			hb.cleanup.RepoRoot = sp.spec.RepoRoot
+			hb.cleanup.OperatorCreated = sp.spec.OperatorCreated
+			hb.cleanup.CreatorAccountEligible = sp.spec.CreatorAccountEligible
+		}
 	}
 	removeKnownHostsOnFailure = false
 	return res, nil
