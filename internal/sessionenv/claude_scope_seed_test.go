@@ -107,6 +107,7 @@ func TestMergeClaudeFirstRun_MergesIntoExistingFile(t *testing.T) {
 // A file af cannot parse is the operator's or a declared sandbox_agent_config
 // file: leave it alone rather than clobber it (#8296).
 func TestMergeClaudeFirstRun_LeavesCorruptFileAlone(t *testing.T) {
+	captureClaudeSeedWarnings(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, claudeConfigFile)
 	require.NoError(t, os.WriteFile(path, []byte(`{"projects": [not json`), 0o600))
