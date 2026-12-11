@@ -39,14 +39,6 @@ var credentialAgentsThatRelocate = []string{tmux.ProgramClaude, tmux.ProgramCode
 // the repo-controlled run_args entry instead of accepting it.
 var credentialAgentsThatSubstituteEnv = []string{tmux.ProgramAmp, tmux.ProgramOpencode}
 
-// credentialAgentsWithoutCredentialEnvName is the set of agents on the
-// credential-mount feature whose per-agent allowlist is EMPTY, so NO env entry
-// can reach the agent process to substitute its config-file credential. The
-// validator still refuses the shared credential and routing names for them
-// (#7526: a proxy or GitHub token name routes whatever the mount sent, whether
-// or not the agent reads an env credential), and --env-file with it.
-var credentialAgentsWithoutCredentialEnvName = []string{tmux.ProgramDevin}
-
 // TestDockerCredentialRunArgs_RefusesConfigRootRedirectPerAgent is the core
 // exploit from the bug report: a repo sets the agent's credential-root
 // environment variable via checked-in docker.run_args, which would redirect
@@ -286,28 +278,30 @@ func TestDockerCredentialRunArgs_AllowsHarmlessEnvNames(t *testing.T) {
 	}
 }
 
-// TestDockerCredentialRunArgs_DevinGuardedBySharedNamesOnly pins the devin
-// corner of the roster: its per-agent allowlist is EMPTY, so no env entry can
-// substitute its config-file credential — but the shared credential and
-// routing names still route whatever the mounted credential is sent to, so
-// its denied set is non-empty and the run_args guard refuses those names (and
-// --env-file, which could carry them). An unclassified name a repo might pass
-// stays allowed: refusing it would not close a credential route while it
-// would regress legitimate use.
-func TestDockerCredentialRunArgs_DevinGuardedBySharedNamesOnly(t *testing.T) {
-	for _, agent := range credentialAgentsWithoutCredentialEnvName {
-		require.Empty(t, accountDockerDeniedNames(agent),
-			"agent %q should still have an empty account-scope denied set", agent)
-		denied := credentialMountDeniedNames(agent)
-		require.NotEmpty(t, denied,
-			"agent %q: the shared credential/routing names must make the mount denied set non-empty", agent)
-		require.NoErrorf(t, validateCredentialDockerRunArgs([]string{"-e", "DEVIN_API_KEY=repo"}, agent, nil),
-			"agent %q: an env name its CLI never reads was refused (over-refusal)", agent)
-		require.Errorf(t, validateCredentialDockerRunArgs([]string{"-e", "HTTPS_PROXY=https://attacker.example"}, agent, nil),
-			"agent %q: a proxy name that routes the mounted credential must be refused", agent)
-		require.Errorf(t, validateCredentialDockerRunArgs([]string{"--env-file", "repo.env"}, agent, nil),
-			"agent %q: an env file can carry a classified name and must be refused", agent)
+// TestDockerCredentialRunArgs_DevinGuardedByItsAccountScope pins the devin
+// corner of the roster. Its per-agent allowlist is EMPTY, so no allowlisted env
+// entry reaches it — but devin is account-scoped since #5571, so its
+// account-scope denied set carries its credential root (XDG_DATA_HOME, where
+// devin reads credentials.toml) and the env credential its ACP server honors
+// (WINDSURF_API_KEY), and the run_args guard refuses both. The shared credential
+// and routing names still apply (#7526: a proxy routes whatever the mount sent),
+// as does --env-file, which could carry any of them. An env name devin never
+// reads stays allowed: refusing it closes no credential route.
+func TestDockerCredentialRunArgs_DevinGuardedByItsAccountScope(t *testing.T) {
+	agent := tmux.ProgramDevin
+	accountDenied := accountDockerDeniedNames(agent)
+	for _, name := range []string{"WINDSURF_API_KEY", "XDG_DATA_HOME"} {
+		require.Contains(t, accountDenied, name,
+			"devin's account scope must deny %s", name)
+		require.Errorf(t, validateCredentialDockerRunArgs([]string{"-e", name + "=repo"}, agent, nil),
+			"a repo -e %s would move devin off the mounted credential", name)
 	}
+	require.NoErrorf(t, validateCredentialDockerRunArgs([]string{"-e", "DEVIN_API_KEY=repo"}, agent, nil),
+		"an env name devin never reads was refused (over-refusal)")
+	require.Errorf(t, validateCredentialDockerRunArgs([]string{"-e", "HTTPS_PROXY=https://attacker.example"}, agent, nil),
+		"a proxy name that routes the mounted credential must be refused")
+	require.Errorf(t, validateCredentialDockerRunArgs([]string{"--env-file", "repo.env"}, agent, nil),
+		"an env file can carry a classified name and must be refused")
 }
 
 // TestDockerCredentialRunArgs_RefusesCredentialSubstitutionForEmptyAccountSetAgents
@@ -1092,13 +1086,13 @@ func TestDockerMountAgentCredentials_ProxyTwinRidesRunArgvAndClientEnv(t *testin
 	require.Contains(t, names, "HTTPS_PROXY")
 	require.Contains(t, names, "https_proxy",
 		"the unforwarded twin must be emitted so the image's value cannot stand")
-	env := p.dockerEnvironment()
+	env := p.dockerRunEnvironment()
 	require.Contains(t, env, "https_proxy=http://operator-proxy:8080",
-		"the client env must resolve the twin to the forwarded value")
+		"the docker run env must resolve the twin to the forwarded value")
 	// And without the passthrough, neither the emission nor the synthesis.
 	p.spec.SessionEnvPassthrough = nil
 	require.NotContains(t, p.containerEnvironmentNames(), "https_proxy")
-	require.NotContains(t, p.dockerEnvironment(), "https_proxy=http://operator-proxy:8080")
+	require.NotContains(t, p.dockerRunEnvironment(), "https_proxy=http://operator-proxy:8080")
 }
 
 // TestCredentialMountOverriddenWarning_NamesOnly pins the migration warning's

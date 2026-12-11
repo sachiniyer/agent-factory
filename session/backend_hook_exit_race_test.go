@@ -145,7 +145,7 @@ func TestHookScript_ExitZeroAtDeadlineReportsSuccess(t *testing.T) {
 		}
 	}
 
-	out, cmd, err := runHookScriptWithResolvedEnvironment(time.Minute, script, "", nil, nil)
+	out, cmd, err := runHookScriptWithResolvedEnvironment(time.Minute, script, "", nil, nil, nil)
 	require.True(t, guardFired,
 		"seam did not observe script-exit followed by Cancel — the test exercised nothing")
 	require.NotNil(t, cmd)
@@ -222,7 +222,7 @@ func TestHookScript_NonzeroExitAtDeadlineSurfacesItsExitError(t *testing.T) {
 		}
 	}
 
-	_, _, err = runHookScriptWithResolvedEnvironment(time.Minute, script, "", nil, nil)
+	_, _, err = runHookScriptWithResolvedEnvironment(time.Minute, script, "", nil, nil, nil)
 	require.True(t, windowOpened,
 		"seam did not observe script-exit followed by Cancel — the test exercised nothing")
 	require.Error(t, err, "a script that exited 23 failed, whatever the clock did")
@@ -243,7 +243,7 @@ func TestHookScript_StillRunningAtDeadlineReportsDeadline(t *testing.T) {
 	script := writeHookScript(t, filepath.Join(t.TempDir(), "hook.sh"), "sleep 30")
 
 	start := time.Now()
-	_, _, err := runHookScriptWithResolvedEnvironment(200*time.Millisecond, script, "", nil, nil)
+	_, _, err := runHookScriptWithResolvedEnvironment(200*time.Millisecond, script, "", nil, nil, nil)
 
 	require.Error(t, err, "a script that never finished must be reported")
 	assert.True(t, errors.Is(err, context.DeadlineExceeded),

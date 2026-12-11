@@ -14,7 +14,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/execgroup"
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/internal/runtimetoken"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session/git"
@@ -83,6 +85,9 @@ func (sandboxRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 		if spec.Adopt.Transport == nil || strings.TrimSpace(spec.Adopt.Transport.SSHCmd) == "" {
 			return ProvisionResult{}, errors.New("backend=sandbox: the archived row recorded no transport to reach its preserved workspace")
 		}
+		if aerr := sandboxAdoptedRemoteEnvError(spec, cfg); aerr != nil {
+			return ProvisionResult{}, aerr
+		}
 	} else {
 		if err := BackendConfigError(BackendSandbox, cfg); err != nil {
 			return ProvisionResult{}, err
@@ -90,6 +95,14 @@ func (sandboxRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 		if spec.CloneURL == "" {
 			return ProvisionResult{}, missingOriginError(BackendSandbox, spec.RepoRoot)
 		}
+	}
+	// The operator's injected environment (#8236): sandbox.ssh is a bare ssh
+	// command, never a host-list entry, so only the global set applies. Resolve
+	// before the host is contacted — a missing name is a create-time error that
+	// leaves nothing on the wire.
+	remoteEnvEntries, err := injectRemoteEnv(&spec, cfg, nil, "backend=sandbox", nil)
+	if err != nil {
+		return ProvisionResult{}, err
 	}
 	afBin, err := sshSelfBinary()
 	if err != nil {
@@ -115,7 +128,29 @@ func (sandboxRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 	if err != nil {
 		return p.failedProvision(err)
 	}
+	res.RemoteEnv = remoteEnvEntries
 	return res, nil
+}
+
+// sandboxAdoptedRemoteEnvError refuses remote_env delivery on an adoption
+// whose recorded transport is not the destination the operator's current
+// sandbox.ssh names (#8236, Codex's reopen of the P1 finding). The recorded
+// command reaches the machine that held it at archive time whatever the
+// current config says, so a repointed sandbox.ssh would send the operator's
+// values to a machine the config no longer selects. The command IS the
+// destination here — a recorded ssh invocation that differs textually from
+// the current one cannot be proven to reach the authorized machine — and the
+// refusal runs before any name resolves or anything is sent.
+func sandboxAdoptedRemoteEnvError(spec ProvisionSpec, cfg *config.ResolvedConfig) error {
+	if spec.Adopt == nil || spec.Adopt.Transport == nil || len(cfg.RemoteEnv.Names) == 0 {
+		return nil
+	}
+	recorded := strings.TrimSpace(spec.Adopt.Transport.SSHCmd)
+	current := strings.TrimSpace(cfg.SandboxSSH)
+	if recorded == "" || recorded == current {
+		return nil
+	}
+	return fmt.Errorf("backend=sandbox: remote_env is not sent to this session's preserved workspace: the workspace's recorded transport runs %q, but sandbox.ssh now runs %q, and af cannot prove they reach the same machine. Point sandbox.ssh back at the recorded command or drop the remote_env names, and restore the session again. No injected values were sent, and the preserved workspace was left as it is", recorded, current)
 }
 
 // sandboxProvisioner holds one provisioning's state, for `backend = "sandbox"`
@@ -161,6 +196,12 @@ type sandboxProvisioner struct {
 	// detached and running. reap() uses this to fail closed on an empty post-launch
 	// PID rather than `rm -rf`-ing the workspace of a possibly-running server.
 	launchAttempted bool
+	// remoteEnvStaged records that THIS provision attempted the af-remote.env
+	// write — armed before the stream begins so a disconnect leaving a partial
+	// file is covered — and bounds abandonAdoption's removal: an attempt that
+	// never reached the write issues no remote rm (a slow transport would
+	// otherwise pay its step timeout per caller).
+	remoteEnvStaged bool
 
 	// The reattach half of the runtime identity (#5571 W1.1), recorded at
 	// provision so the backend's cleanup handle — and therefore the persisted
@@ -430,6 +471,14 @@ func (p *sandboxProvisioner) provision() (ProvisionResult, error) {
 	if err := w.writeCallbackEnv(sshShortStepTimeout); err != nil {
 		return ProvisionResult{}, p.sandboxWriteErr(err)
 	}
+	// #8236: the operator's env file, before the launch that sources it —
+	// same stdin/umask-077 channel as the callback env above. Arm the
+	// abandon-path cleanup BEFORE the write begins: a disconnect mid-write
+	// can leave a partial file the unarmed guard would preserve.
+	p.remoteEnvStaged = len(w.spec.InjectedEnv) > 0
+	if err := w.writeRemoteEnv(sshShortStepTimeout); err != nil {
+		return ProvisionResult{}, p.sandboxWriteErr(err)
+	}
 	// W7.3: the session-scoped account, before the agent-server can launch the
 	// agent. Refuses (sending nothing) when the target is not a listed host.
 	if err := w.syncAccountIn(sshProvisionStepTimeout); err != nil {
@@ -562,9 +611,33 @@ func (p *sandboxProvisioner) sandboxErr(err error) error {
 // another ssh flag.
 func (p *sandboxProvisioner) Run(timeout time.Duration, script string, stdin io.Reader, combined bool) ([]byte, error) {
 	if p.runCommandFn != nil {
-		return p.runCommandFn(timeout, script, stdin, combined)
+		return p.scrubRunDiag(p.runCommandFn(timeout, script, stdin, combined))
 	}
-	return p.runCommand(timeout, script, stdin, combined)
+	return p.scrubRunDiag(p.runCommand(timeout, script, stdin, combined))
+}
+
+// scrubRunDiag renders a failed remote command's captured output
+// diagnostic-grade (#8236): bytes paired with an error are embedded in the
+// error, a log line, or an API surface, so the session's injected values are
+// scrubbed out of them — and out of the stderr an *exec.ExitError or
+// capturedStderrError carries, the second channel accountReadBackStderr and
+// the chown error text read back. A remote helper that echoes an injected
+// value in its complaint (`fatal: cannot exec '<GIT_SSH value>'`) can then
+// never smuggle it into a returned error. Successful output stays
+// byte-exact — it is protocol, not diagnostics.
+func (p *sandboxProvisioner) scrubRunDiag(out []byte, err error) ([]byte, error) {
+	if err == nil || len(p.spec.InjectedEnv) == 0 {
+		return out, err
+	}
+	out = remoteenv.ScrubInjectedValues(out, p.spec.InjectedEnv)
+	if ee, ok := err.(*exec.ExitError); ok && len(ee.Stderr) > 0 {
+		ee.Stderr = remoteenv.ScrubInjectedValues(ee.Stderr, p.spec.InjectedEnv)
+	}
+	var captured *capturedStderrError
+	if errors.As(err, &captured) && len(captured.stderr) > 0 {
+		captured.stderr = remoteenv.ScrubInjectedValues(captured.stderr, p.spec.InjectedEnv)
+	}
+	return out, err
 }
 
 func (p *sandboxProvisioner) runCommand(timeout time.Duration, script string, stdin io.Reader, combined bool) ([]byte, error) {

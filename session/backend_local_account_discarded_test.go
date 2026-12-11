@@ -8,6 +8,7 @@ package session
 // Provision once at firstTimeSetup — removing that call must fail).
 
 import (
+	"os"
 	"os/exec"
 	"testing"
 
@@ -93,8 +94,9 @@ func TestProvision_WarnsDiscardedAccountEnvNamesOnFirstSetup(t *testing.T) {
 	require.NotContains(t, buf2.String(), "account sessions always ignore")
 }
 
-// An ambient (no-account) session and a non-gemini account session emit
-// nothing — the notice is the gemini account boundary's (#7668).
+// An ambient (no-account) session and an account session for an agent the
+// notice does not cover emit nothing — the notice is the gemini and devin
+// account boundaries' (#7668, #8288 review).
 func TestWarnDiscardedLocalAccountEnvNames_ScopeGates(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
 	t.Setenv("GEMINI_API_KEY", "k")
@@ -106,6 +108,40 @@ func TestWarnDiscardedLocalAccountEnvNames_ScopeGates(t *testing.T) {
 	} {
 		buf := captureWarningLog(t)
 		warnDiscardedLocalAccountEnvNames(inst)
-		require.Empty(t, buf.String(), "the notice runs for gemini account sessions only")
+		require.Empty(t, buf.String(), "the notice runs for gemini and devin account sessions only")
 	}
+}
+
+// devin's discard set is WINDSURF_API_KEY, the env credential devin documents
+// (#8288 review P3-1). An operator who forwards it for unscoped devin sessions
+// and then selects an account must be told the account ignores it — names only,
+// under the no-remedy clause, because forwarding is exactly what they already
+// did. The account root is injected rather than discarded, so an ambient
+// XDG_DATA_HOME is never named.
+func TestWarnDiscardedLocalAccountEnvNames_NamesDevinsForwardedKey(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	t.Setenv("WINDSURF_API_KEY", "s3cr3t-windsurf-do-not-log")
+	t.Setenv("XDG_DATA_HOME", "/home/op/s3cr3t-data-home")
+
+	i := &Instance{Title: "d", Program: "devin", Account: "work", backend: &LocalBackend{},
+		sessionEnvPassthrough: []string{"WINDSURF_API_KEY"}}
+	buf := captureWarningLog(t)
+	warnDiscardedLocalAccountEnvNames(i)
+	out := buf.String()
+
+	require.Contains(t, out, "account sessions always ignore")
+	require.Contains(t, out, `agent "devin"`)
+	require.Contains(t, out, "WINDSURF_API_KEY", "a forwarded key the account replaces must be named")
+	require.NotContains(t, out, "s3cr3t-windsurf-do-not-log", "names only, never a value")
+	require.NotContains(t, out, "XDG_DATA_HOME", "the account root is injected, not discarded")
+	require.NotContains(t, out, "s3cr3t-data-home")
+	require.NotContains(t, out, "session_env_passthrough",
+		"forwarding cannot restore an identity name, so no remedy is offered")
+
+	// Unset, nothing is named: the notice reports what the environment set.
+	t.Setenv("WINDSURF_API_KEY", "")
+	require.NoError(t, os.Unsetenv("WINDSURF_API_KEY"))
+	buf = captureWarningLog(t)
+	warnDiscardedLocalAccountEnvNames(i)
+	require.Empty(t, buf.String())
 }

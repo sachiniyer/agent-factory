@@ -198,6 +198,15 @@ type HookRuntimeCleanupData struct {
 	AuthSelectors         []string `json:"auth_selectors,omitempty"`
 	AuthSelectorsResolved bool     `json:"auth_selectors_resolved,omitempty"`
 	SessionEnvPassthrough []string `json:"session_env_passthrough,omitempty"`
+	// RemoteEnvNames is the session's injected remote_env name list and
+	// RemoteEnvFile the env-file path they resolved against (#8236) — the
+	// non-secret resolution metadata a restored cleanup needs, never the
+	// values. A reap rebuilt after a daemon restart re-resolves the names
+	// against the SAME sources so delete_cmd keeps the provider auth
+	// launch_cmd had; records written before the fields restore with an
+	// empty set and reap exactly as they did before (Codex round-7).
+	RemoteEnvNames []string `json:"remote_env_names,omitempty"`
+	RemoteEnvFile  string   `json:"remote_env_file,omitempty"`
 	// HasKnownHostsDir marks a session provisioned through provision_cmd, which
 	// pins one host key per session under hook-hosts/<slug> and OWNS that
 	// directory. It is what lets a teardown rebuilt after a daemon restart drop
@@ -518,6 +527,13 @@ func restoreRuntimeCleanupWithAccount(title, backendType string, data *RuntimeCl
 		}
 		cleanup.SessionEnvPassthrough = append([]string(nil), passthrough...)
 		cleanup.AuthSelectors = append([]string(nil), authSelectors...)
+		// Carry the session's injected remote_env names + env-file path — the
+		// values were never persisted — so the reap can re-resolve the same
+		// sources launch_cmd used (#8236, Codex round-7). Resolution is
+		// DEFERRED to each reap attempt, not the restore: a name or env file
+		// temporarily missing at restart must stay retryable rather than
+		// condemn the handle to unavailableRuntimeCleanup, and it fails the
+		// attempt as unknown-state so the record is retained (Codex round-8).
 		p := &hookProvisioner{
 			hooks: config.RemoteHooks{DeleteCmd: data.Hook.DeleteCmd},
 			spec: ProvisionSpec{
@@ -528,6 +544,8 @@ func restoreRuntimeCleanupWithAccount(title, backendType string, data *RuntimeCl
 			program:               program,
 			authSelectors:         authSelectors,
 			authSelectorsResolved: data.Hook.AuthSelectorsResolved,
+			remoteEnvNames:        append([]string(nil), data.Hook.RemoteEnvNames...),
+			remoteEnvFile:         data.Hook.RemoteEnvFile,
 			launchStarted:         true,
 		}
 		teardown := p.reap

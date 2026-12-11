@@ -1,6 +1,7 @@
 package session
 
 import (
+	"errors"
 	"os"
 	"strings"
 
@@ -424,9 +425,36 @@ func injectSystemPromptWithEnv(resolved string, target skillTarget, caps guidanc
 		// rejection of a repeated flag — is shared with the config-agent launch path
 		// through tmux.EnsureDevinWorkspaceTrustSuppressed, one place so the two
 		// launch paths cannot drift (#2435; the #729/#2097/#2416 drift class).
-		return tmux.EnsureDevinWorkspaceTrustSuppressed(resolved)
+		command := tmux.EnsureDevinWorkspaceTrustSuppressed(resolved)
+		if devinLaunchAccountScoped(target) {
+			command = tmux.EnsureDevinInProcess(command)
+		}
+		return command
 	}
 	return resolved
+}
+
+// devinLaunchAccountScoped reports whether a devin launch runs under an af
+// account scope, which runs it in-process (tmux.EnsureDevinInProcess says why).
+// The launch is built on either side of the boundary, and each side has its
+// own evidence:
+//
+//   - On the daemon, a scoped launch's skill target is the account directory.
+//     af follows no config root for an UNSCOPED devin — tmux.ConfigRootFromCommand
+//     has no devin entry — so a resolved root can only be the session's account.
+//   - In a docker container, the agent-server's data home is the account
+//     directory af mounted from the host (errMountedAccountRoot).
+//   - In an ssh or hook sandbox, the identity file names the scope's agent to
+//     the agent-server (AccountScopeAgentEnv).
+//
+// The daemon side matters to the account boundary as well as to devin: the
+// flag is appended before accountLaunchProof compares the command with its
+// base, so it is declared as a generated argument like the trust flag.
+func devinLaunchAccountScoped(target skillTarget) bool {
+	if target.root != "" || errors.Is(target.why, errMountedAccountRoot) {
+		return true
+	}
+	return os.Getenv(AccountScopeAgentEnv) == tmux.ProgramDevin
 }
 
 // opencodeExportedConfigReachesPane reports whether a user's EXPORTED

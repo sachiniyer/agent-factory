@@ -557,7 +557,7 @@ func (p *dockerProvisioner) readMountTable(home, workspace string) (realHome, re
 	}
 	lines := strings.SplitN(string(out), "\n", 3)
 	if len(lines) < 3 || !strings.HasPrefix(lines[0], "/") || !strings.HasPrefix(lines[1], "/") || strings.TrimSpace(lines[2]) == "" {
-		return "", "", "", dockerStepErr(fmt.Errorf("backend=docker: the container mount table answer was not understood, so the session HOME is not chowned: %q", strings.TrimSpace(string(out))), dockerOpLocal)
+		return "", "", "", dockerStepErr(fmt.Errorf("backend=docker: the container mount table answer was not understood, so the session HOME is not chowned: %q", p.diagOut(out)), dockerOpLocal)
 	}
 	return strings.TrimSpace(lines[0]), strings.TrimSpace(lines[1]), lines[2], nil
 }
@@ -576,7 +576,7 @@ func (p *dockerProvisioner) readMountTableFor(dir string) (realDir, mountinfo st
 	}
 	lines := strings.SplitN(string(out), "\n", 2)
 	if len(lines) < 2 || !strings.HasPrefix(lines[0], "/") || strings.TrimSpace(lines[1]) == "" {
-		return "", "", dockerStepErr(fmt.Errorf("backend=docker: the container mount table answer was not understood, so %s is not chowned: %q", dir, strings.TrimSpace(string(out))), dockerOpLocal)
+		return "", "", dockerStepErr(fmt.Errorf("backend=docker: the container mount table answer was not understood, so %s is not chowned: %q", dir, p.diagOut(out)), dockerOpLocal)
 	}
 	return strings.TrimSpace(lines[0]), lines[1], nil
 }

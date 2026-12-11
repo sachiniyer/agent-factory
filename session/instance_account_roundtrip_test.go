@@ -307,7 +307,7 @@ func TestAccountScoping_RefusesUnsupportedCombinations(t *testing.T) {
 	unrostered.Program = "aider"
 	err := refuseUnsupportedAccountAgent(unrostered, unrostered.Path)
 	require.Error(t, err, "an agent with no verified credential root must refuse")
-	require.Contains(t, err.Error(), "account scoping supports claude, codex, gemini",
+	require.Contains(t, err.Error(), "account scoping supports claude, codex, devin, gemini",
 		"the error must name what does work, with each agent's state")
 
 	// No account selected leaves every path untouched.

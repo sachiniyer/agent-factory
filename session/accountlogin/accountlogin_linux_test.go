@@ -294,7 +294,7 @@ func TestLoginRefusesAgentsWithNoVerifiedFlow(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", home)
 	supervisor := New()
 	t.Cleanup(supervisor.Stop)
-	for _, agent := range []string{"amp", "aider", "opencode", "devin"} {
+	for _, agent := range []string{"amp", "aider", "opencode"} {
 		if _, err := supervisor.Start(context.Background(), Request{Home: home, Agent: agent, Name: "work"}); err == nil {
 			t.Fatalf("login for %q was accepted", agent)
 		}

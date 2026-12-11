@@ -56,6 +56,7 @@ func checkEnvironment(ctx *scanContext, report *Report, cfg *config.Config) {
 	checkTmuxEnvironment(report)
 	checkTmuxServerState(ctx, report)
 	checkAgentBinariesImpl(ctx, cfg, report)
+	checkRemoteEnv(report, cfg)
 }
 
 func reportConfigValidity(report *Report, load config.ReadOnlyConfigLoad, err error) {

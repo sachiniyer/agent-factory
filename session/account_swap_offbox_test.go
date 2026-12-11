@@ -21,10 +21,19 @@ import (
 
 // Account handoff for a session on a listed host (#5571 W7.6).
 
-const (
-	secretWork = "token-for-work"
-	secretAlt  = "token-for-alt"
-	credFile   = ".credentials.json"
+const credFile = ".credentials.json"
+
+// workCred/altCred mint structurally valid .credentials.json refreshes of the
+// fixture's two claude accounts — the same account identity each time,
+// rotating token — so the write-back's content gate passes exactly what a real
+// refresh carries and refuses everything else (fakeClaudeCred lives in
+// sandbox_account_test.go).
+func workCred(token string) string { return fakeClaudeCred(token, "acct-work") }
+func altCred(token string) string  { return fakeClaudeCred(token, "acct-alt") }
+
+var (
+	secretWork = workCred("tok-work")
+	secretAlt  = altCred("tok-alt")
 )
 
 // acctSwapServer is the sandbox's agent-server, as far as the rotation goes: it
@@ -372,9 +381,24 @@ func (f *swapFixture) hostCred(t *testing.T, scope string) string {
 	return string(b)
 }
 
+// refreshOnHost is the agent rotating its token inside the live scope: a real
+// refresh of whichever account the scope carries NOW — the accountUuid of the
+// credential already there, so a refresh minted after a swap (whose spec may
+// live on a different workspace than f.w) is still of the account the host
+// runs.
 func (f *swapFixture) refreshOnHost(t *testing.T, token string) {
 	t.Helper()
-	require.NoError(t, os.WriteFile(filepath.Join(f.w.AccountDir(), credFile), []byte(token), 0o600))
+	cur := f.hostCred(t, "account")
+	var cred string
+	switch {
+	case containsStr(cur, "acct-work"):
+		cred = workCred(token)
+	case containsStr(cur, "acct-alt"):
+		cred = altCred(token)
+	default:
+		t.Fatalf("refreshOnHost: the live scope's credential carries no fixture account: %q", cur)
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(f.w.AccountDir(), credFile), []byte(cred), 0o600))
 }
 
 func TestSwapOffBoxAccountRotatesTheScopeAndWritesTheOldAccountBack(t *testing.T) {
@@ -386,13 +410,13 @@ func TestSwapOffBoxAccountRotatesTheScopeAndWritesTheOldAccountBack(t *testing.T
 
 	// B was staged beside the live scope while A was still the live one: the agent
 	// is stopped between the two, never with B under it.
-	assert.Equal(t, "work-refreshed-on-host", f.srv.atCall.live, "A is still live when the agent-server is asked")
+	assert.Equal(t, workCred("work-refreshed-on-host"), f.srv.atCall.live, "A is still live when the agent-server is asked")
 	assert.Equal(t, secretAlt, f.srv.atCall.next, "B is staged before the agent is stopped")
 
 	assert.Equal(t, secretAlt, f.hostCred(t, "account"), "the live scope now holds B")
 	assert.NoDirExists(t, f.stagedDir())
 	assert.NoDirExists(t, f.w.PrevAccountDir(), "nothing of A is left on the host")
-	assert.Equal(t, "work-refreshed-on-host", readOrEmpty(f.workReg), "A's refresh came home before A was removed")
+	assert.Equal(t, workCred("work-refreshed-on-host"), readOrEmpty(f.workReg), "A's refresh came home before A was removed")
 	assert.Equal(t, 1, res.WrittenBack)
 	assert.NoError(t, res.CleanupErr)
 
@@ -407,8 +431,49 @@ func TestSwapOffBoxAccountRotatesTheScopeAndWritesTheOldAccountBack(t *testing.T
 	back, err := f.w.writeBackAccount(time.Minute)
 	require.NoError(t, err)
 	assert.Equal(t, 1, back.Written)
-	assert.Equal(t, "alt-refreshed", readOrEmpty(f.altReg))
-	assert.Equal(t, "work-refreshed-on-host", readOrEmpty(f.workReg), "and A's registry copy is untouched by B's session")
+	assert.Equal(t, altCred("alt-refreshed"), readOrEmpty(f.altReg))
+	assert.Equal(t, workCred("work-refreshed-on-host"), readOrEmpty(f.workReg), "and A's registry copy is untouched by B's session")
+}
+
+// The handoff's OUTGOING write-back rides the same content gate as the
+// reconcile and the teardown (#8287): whatever A's scope carries when the
+// agent is stopped is offered to A's registry copy — a real refresh commits,
+// another account's credential or garbage is refused with a named warning, and
+// the refusal never blocks the swap itself.
+func TestSwapOffBoxAccountGatesTheOutgoingWriteBack(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		outgoing  string
+		committed bool
+	}{
+		{"a legitimate refresh commits", workCred("work-refreshed-on-host"), true},
+		{"another account's credential is refused", altCred("moved-token"), false},
+		{"garbage is refused", "definitely not a credential", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSwapFixture(t)
+			writeScopeCred(t, f.w, tc.outgoing)
+
+			buf := captureWarningLog(t)
+			res, err := f.inst.SwapOffBoxAccount("alt", false, "")
+			require.NoError(t, err, "a refused outgoing write-back never blocks the swap")
+
+			assert.Equal(t, secretAlt, f.hostCred(t, "account"), "the swap itself still lands")
+			if tc.committed {
+				assert.Equal(t, tc.outgoing, readOrEmpty(f.workReg))
+				assert.Equal(t, 1, res.WrittenBack)
+				assert.NotContains(t, buf.String(), "not a refresh")
+			} else {
+				assert.Equal(t, 0, res.WrittenBack)
+				assert.Equal(t, secretWork, readOrEmpty(f.workReg),
+					"the registry keeps A's copy — the refused file dies with the rotated scope")
+				out := buf.String()
+				assert.Contains(t, out, `"work"`, "the warning names the account")
+				assert.Contains(t, out, "not a refresh", "and the reason")
+				assert.NotContains(t, out, tc.outgoing, "never the refused bytes")
+			}
+		})
+	}
 }
 
 func TestSwapOffBoxAccountAutomaticSelectionIsRecorded(t *testing.T) {
@@ -619,11 +684,11 @@ func TestSwapOffBoxAccountLostResponseAfterRotationRecordsTheNewAccount(t *testi
 	assert.Equal(t, "alt", acct, "recorded identity matches the running one")
 	assert.Equal(t, secretAlt, f.hostCred(t, "account"))
 	assert.NoDirExists(t, f.w.PrevAccountDir())
-	assert.Equal(t, "work-refreshed-on-host", readOrEmpty(f.workReg), "A's refresh still came home")
+	assert.Equal(t, workCred("work-refreshed-on-host"), readOrEmpty(f.workReg), "A's refresh still came home")
 
 	// Teardown must not push B's credentials over A's registry copy.
 	require.NoError(t, f.w.teardownAccount(time.Minute))
-	assert.Equal(t, "work-refreshed-on-host", readOrEmpty(f.workReg))
+	assert.Equal(t, workCred("work-refreshed-on-host"), readOrEmpty(f.workReg))
 }
 
 func TestSwapOffBoxAccountLostResponseBeforeRotationKeepsTheOldAccount(t *testing.T) {

@@ -695,6 +695,15 @@ operator to wonder why the workspace is missing its setup. See
 [backends.md](backends.md#session-setup-hook-setup_commands) for the hook
 contract.
 
+**`remote_env`** (array of `{"name": "…", "source": "environment"|"file"}`,
+omitted when empty) — the durable provision record of the operator's
+`[remote_env]` variables injected into this off-box session (#8236): one entry
+per injected name with the source its value resolved from. The record carries
+no value by construction — the field is the only form of a resolved variable
+any API or stored row is allowed to show, and `af sessions get` prints it
+unchanged. See
+[configuration.md → Session environment isolation](configuration.md#session-environment-isolation).
+
 ### Config reads
 
 `POST /v1/GetConfig` returns every user-facing config key as a `ConfigEntry`

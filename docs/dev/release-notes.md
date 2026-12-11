@@ -8,6 +8,19 @@ Read [Release process](release-process.md) first for channels and versioning.
 Use the [release testing plan](release-testing-plan.md) for validation, then
 consult the relevant notes below when preparing the announcement.
 
+## `docker.mount_agent_credentials`: devin sessions now mount devin's real login (#8288)
+
+- With the grant on (`docker.mount_agent_credentials`, or its flat alias
+  `docker_mount_agent_credentials`), a docker devin session without an account
+  used to mount `~/.config/devin/config.json`. That is a settings file and
+  carries no credential, so the grant gave devin nothing. The session now
+  mounts `~/.local/share/devin/credentials.toml`, the file devin logs in from.
+- **Upgrade effect:** an operator who turned the grant on while it did nothing
+  for devin now delivers a live devin API key into those sessions' containers,
+  which run the image the repository chooses. Review those images before
+  upgrading, or turn the grant off. Account-scoped devin sessions mount the
+  account instead and are unaffected.
+
 ## `session_env_passthrough`: a `GIT_CONFIG_COUNT` forward without its pairs is neutralized, not delivered live
 
 - A pass-through list that forwards `GIT_CONFIG_COUNT` while it resolves to a

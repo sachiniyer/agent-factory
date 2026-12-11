@@ -99,7 +99,7 @@ and confirm with Enter to archive it.
 - **Task** — a prompt the daemon delivers on its own, on a cron schedule or on
   each line a watch command prints.
 - **Account** — a named credential home for an agent, so a session can be pinned
-  to a specific Claude, Codex, or Gemini login instead of your default one.
+  to a specific Claude, Codex, Gemini, or Devin login instead of your default one.
 
 Each of those is one page in [Concepts](docs/concepts.md).
 

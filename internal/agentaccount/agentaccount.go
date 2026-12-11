@@ -69,6 +69,12 @@ var nameRule = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 //     absent: empty means "run the agent itself", absent means "af knows of no
 //     flow", and the two must not collapse. `af accounts add gemini` has printed
 //     exactly this invocation since #3609.
+//   - devin 3000.17.16: `devin auth login --help` lists --force-manual-token-flow
+//     ("Skip browser-based auth and paste a token manually · Useful for remote
+//     or SSH sessions where the localhost redirect won't work"). Bare `auth
+//     login` opens a login-method menu; with the flag it prints a sign-in URL
+//     and reads the pasted code — codex's device-code shape, the one a remote
+//     operator can finish (#5571).
 //
 // An agent added to accountConfigVars without an entry here gets no printed
 // command rather than a guessed one (#3057 review).
@@ -76,6 +82,7 @@ var loginCommands = map[string][]string{
 	"claude": {"auth", "login"},
 	"codex":  {"login", "--device-auth"},
 	"gemini": {},
+	"devin":  {"auth", "login", "--force-manual-token-flow"},
 }
 
 // ErrUnsupportedAgent reports an agent whose credential relocation was never
