@@ -107,6 +107,38 @@ func TestSecureAFHomeRefusalForReadOnly_DefaultHomeReadOnlyFSIsRefused(t *testin
 	assert.Contains(t, err.Error(), "read-only")
 }
 
+// TestSecureAFHomeRefusalForReadOnly_RootAgainstForeignOwnedDefaultIsNotRefused
+// closes the privileged-caller divergence: root (uid 0) can chmod a default home
+// it does not own, so secureAFHomeForPath boots against a foreign-owned default
+// (it leans on os.Chmod's own EPERM, which root never hits) and the diagnostic
+// must agree — the ownership refusal is for an UNPRIVILEGED non-owner only.
+// withSelfUID(0) stages root; the home's real owner is the running user, so the
+// uid comparison reads foreign (0 != os.Getuid) yet the refusal is suppressed.
+// (When the runner itself is root the home is root-owned and the comparison does
+// not read foreign — the same staging limit every seam here has.)
+func TestSecureAFHomeRefusalForReadOnly_RootAgainstForeignOwnedDefaultIsNotRefused(t *testing.T) {
+	afHome := stageConcreteDefault(t, "default_program = 'claude'\n")
+	withSelfUID(t, 0)
+	withReadOnlyFS(t, false)
+
+	assert.NoError(t, secureAFHomeRefusalForReadOnly(afHome),
+		"root can chmod a foreign-owned default; the diagnostic must not refuse what startup accepts")
+}
+
+// TestSecureAFHomeRefusalForReadOnly_RootReadOnlyFSIsStillRefused pins that the
+// privileged-caller exemption is ownership-only: a read-only filesystem defeats
+// chmod for everyone, root included (EROFS), so the read-only refusal still
+// fires under uid 0.
+func TestSecureAFHomeRefusalForReadOnly_RootReadOnlyFSIsStillRefused(t *testing.T) {
+	afHome := stageConcreteDefault(t, "default_program = 'claude'\n")
+	withSelfUID(t, 0)
+	withReadOnlyFS(t, true)
+
+	err := secureAFHomeRefusalForReadOnly(afHome)
+	require.Error(t, err, "EROFS defeats chmod even for root; the read-only refusal must still fire")
+	assert.Contains(t, err.Error(), "read-only")
+}
+
 // TestSecureAFHomeRefusalForReadOnly_CustomHomeIsNeverRefused pins the no-false-
 // refusal side for custom homes: secureAFHomeForPath leaves a custom
 // AGENT_FACTORY_HOME alone (broad caller-owned directories like "~" are
@@ -167,6 +199,32 @@ func TestSecureAFHomeRefusalForReadOnly_AliasSymlinkIntoForeignDefaultIsRefused(
 	require.Error(t, err, "an alias into a foreign-owned concrete default is refused at startup; the diagnostic must agree")
 	assert.Contains(t, err.Error(), "failed to secure config directory")
 	assert.Contains(t, err.Error(), "does not own it")
+}
+
+// TestSecureAFHomeRefusalForReadOnly_AliasSymlinkIntoSecuredDefaultIsNotRefused
+// closes the alias-needs-no-chmod divergence: when AGENT_FACTORY_HOME is a
+// symlink INTO the concrete default and that target already has mode 0700,
+// secureAFHomeForPath returns from its symlink branch without chmoding — so the
+// home boots even on a read-only filesystem, and the read-only refusal this
+// predicts would refuse a state startup accepts. Mirroring startup's
+// alias-and-mode condition keeps the diagnostic in agreement. (The complementary
+// foreign-owned-alias case at mode 0755 above still refuses: a non-0700 alias
+// target makes startup chmod.)
+func TestSecureAFHomeRefusalForReadOnly_AliasSymlinkIntoSecuredDefaultIsNotRefused(t *testing.T) {
+	fastShell(t)
+	userHome := t.TempDir()
+	afHome := filepath.Join(userHome, ".agent-factory")
+	require.NoError(t, os.Mkdir(afHome, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(afHome, TomlConfigFileName), []byte("default_program = 'claude'\n"), 0o644))
+	t.Setenv("HOME", userHome)
+	aliasBase := t.TempDir()
+	alias := filepath.Join(aliasBase, "af-alias")
+	require.NoError(t, os.Symlink(afHome, alias))
+	t.Setenv("AGENT_FACTORY_HOME", alias)
+	withReadOnlyFS(t, true) // even read-only: startup would not chmod a 0700 alias target
+
+	assert.NoError(t, secureAFHomeRefusalForReadOnly(alias),
+		"a 0700 alias target needs no chmod; the diagnostic must not refuse what startup boots unchanged")
 }
 
 // TestSecureAFHomeRefusalForReadOnly_MissingHomeIsNotRefused: a missing home is

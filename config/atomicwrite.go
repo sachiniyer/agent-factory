@@ -469,6 +469,20 @@ var afHomeReadOnlyFS = afHomeReadOnlyFSProbe
 //   - the repair target's filesystem is mounted read-only (os.Chmod returns EROFS,
 //     even for its owner — the uid check alone cannot catch this).
 //
+// The ownership band is a chmod-refusal only for an UNPRIVILEGED caller: root
+// (uid 0, and on Linux any holder of CAP_FOWNER) can chmod a dir it does not own,
+// so os.Chmod never returns EPERM and secureAFHomeForPath boots against a
+// foreign-owned default — the uid comparison is skipped for uid 0 to match that.
+// CAP_FOWNER on a non-root caller is a narrower residual this predictor does not
+// probe, the way the uid check is a predictor rather than the chmod itself.
+//
+// Neither band applies when startup would not chmod at all. secureAFHomeForPath's
+// symlink branch returns without chmod when the alias target already has mode
+// 0700 — so an alias into a 0700 default boots on a read-only filesystem or under
+// a foreign owner. Mirroring that condition here (the configured home a symlink
+// whose target is a 0700 directory) keeps the prediction from refusing a state
+// startup accepts, the inverse of the divergence this predictor exists to close.
+//
 // On a platform where afHomeReadOnlyFSProbe cannot identify a read-only mount the
 // uid check stands as the only predictor: never refusing a state startup might
 // accept on read-only grounds there, conservative the way singleton_lock_fs_other
@@ -492,9 +506,23 @@ func secureAFHomeRefusalForReadOnly(configDir string) error {
 		// path report Missing or its own error.
 		return nil
 	}
-	if st, ok := info.Sys().(*syscall.Stat_t); ok && afHomeSelfUID() != int(st.Uid) {
+	// Mirror secureAFHomeForPath's symlink branch: when the configured home is an
+	// alias symlink whose target already has mode 0700, startup returns from that
+	// branch without chmoding — so neither the foreign-ownership nor the
+	// read-only-filesystem refusal this predicts applies, and predicting one
+	// would refuse a state startup boots on (the inverse divergence). Only the
+	// alias direction is covered: the default name itself being a symlink is
+	// custom ownership (concreteDefaultAFHome returned "" above) and is never
+	// repaired.
+	if homeInfo, homeErr := os.Lstat(absHome); homeErr == nil && homeInfo.Mode()&os.ModeSymlink != 0 {
+		if target, statErr := os.Stat(absHome); statErr == nil && target.IsDir() && target.Mode().Perm() == 0o700 {
+			return nil
+		}
+	}
+	selfUID := afHomeSelfUID()
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && selfUID != 0 && selfUID != int(st.Uid) {
 		return fmt.Errorf("failed to secure config directory: af would chmod %s to 0700 at startup, but the current user (uid %d) does not own it (owner uid %d); fix the directory ownership (e.g. `sudo chown -R $(id -u) %s`), or set AGENT_FACTORY_HOME to a directory you own",
-			prettyHomePath(repairTarget), afHomeSelfUID(), st.Uid, prettyHomePath(repairTarget))
+			prettyHomePath(repairTarget), selfUID, st.Uid, prettyHomePath(repairTarget))
 	}
 	if readOnly, statErr := afHomeReadOnlyFS(repairTarget); statErr == nil && readOnly {
 		return fmt.Errorf("failed to secure config directory: af would chmod %s to 0700 at startup, but its filesystem is mounted read-only; remount it read-write, or set AGENT_FACTORY_HOME to a directory on a writable filesystem",
