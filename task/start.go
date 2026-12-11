@@ -285,12 +285,16 @@ func WaitForReadyAndSubmitPrompt(
 	}
 
 	if prompt != "" {
-		status, err := instance.SendPromptWithEvidence(prompt, time.Now)
+		var attemptedAt time.Time
+		status, err := instance.SendPromptWithEvidence(prompt, func() time.Time {
+			attemptedAt = time.Now()
+			return attemptedAt
+		})
 		if err != nil {
 			return status, fmt.Errorf("%w: %w", ErrPromptDelivery, err)
 		}
 		// The agent's own mid-turn chrome serves two verdicts here (#4429,
-		// #5219): for sent-unverified it is the one positive delivery proof
+		// #5219): for an unproven send it is the one positive delivery proof
 		// left, and for delivered on a TASK RUN it is the run's turn boundary
 		// when the scoped indicator can appear before the daemon's first poll
 		// — a daemon watcher's first sight of it already present can never be
@@ -301,12 +305,23 @@ func WaitForReadyAndSubmitPrompt(
 		// so chrome in this window is this submission's work starting. A miss
 		// claims nothing; signatureless agents have no chrome to find, so
 		// they skip the watch as well.
+		//
+		// Unproven covers could-not-confirm as well as sent-unverified (#8318).
+		// A remote runtime reports its in-sandbox observation over the wire, and
+		// a send whose pane observation was unavailable there still starts the
+		// agent's turn: the turn chrome is the same proof whichever of the two
+		// the observation fell short with, exactly as the task re-verification
+		// already treats them (#6819). The promotion is also written onto the
+		// session's own record, bound to this send's attempt instant, because
+		// that record — not this return value — is what `af sessions create`
+		// warns from and `whoami` reports.
+		unproven := status == session.PromptSentUnverified || status == session.PromptCouldNotConfirm
 		if turnSignaturedAgent(instance.ResolvedAgent()) &&
-			(status == session.PromptSentUnverified ||
-				(status == session.PromptDelivered && instance.RunGateActive())) &&
+			(unproven || (status == session.PromptDelivered && instance.RunGateActive())) &&
 			submittedTurnVisible(ctx, instanceReadinessTarget{inst: instance}) {
 			instance.RecordTaskRunTurn(time.Now())
-			if status == session.PromptSentUnverified {
+			if unproven {
+				instance.PromoteRecordedPromptDelivered(attemptedAt)
 				return session.PromptDelivered, nil
 			}
 		}
