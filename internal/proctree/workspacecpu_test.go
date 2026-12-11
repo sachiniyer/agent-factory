@@ -756,3 +756,92 @@ func TestWorkspaceTreeCPU_SiblingFoldsShareTheParentsBudget(t *testing.T) {
 		t.Fatalf("total = %v, want 400s — the member charge holds one fold (150s parent) + sibling 150s + the uncovered child 100s", total2)
 	}
 }
+
+// The fold budget is per parent and must persist ACROSS samples: a child
+// absorbed last tick consumed part of the parent's Kids growth — the same
+// growth cannot cover a second sibling absorbed this tick, or that sibling's
+// CPU is silently dropped from the sum (#5571 W11). The parent's carried
+// entry now tracks KidsClaimed so spent budget stays spent.
+//
+// Three-snapshot repro: 130's fold lands before sample 2's member read and
+// is absorbed against it; 140 stays a zombie through sample 2 and is reaped
+// in sample 3's gap — its fold is in the parent's reread but NOT in the
+// sampled charge, whose only fold is already spent by 130. Crediting it
+// against that spent growth loses its 100s while a sibling pane works.
+//
+// PRE-FIX BEHAVIOR THIS REPRODUCES: attributed reset each sample, so 140 was
+// suppressed against 130's already-consumed Kids growth — totals stayed
+// 250 → 300 where the real totals were 250 → 400.
+func TestWorkspaceTreeCPU_FoldBudgetPersistsAcrossSamples(t *testing.T) {
+	ledger := &TreeLedger{}
+	first := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
+		130: {PID: 130, PPID: 120, SID: 120, StartID: 13, Comm: "cc1"},
+		140: {PID: 140, PPID: 120, SID: 120, StartID: 14, Comm: "cc2"},
+		150: {PID: 150, PPID: 100, SID: 150, StartID: 15, Comm: "sh"},
+	}
+	entries := map[int]ProcClock{
+		120: {StartID: 12, CPU: 50 * time.Second},
+		130: {StartID: 13, CPU: 100 * time.Second},
+		140: {StartID: 14, CPU: 100 * time.Second},
+		150: {StartID: 15, CPU: 50 * time.Second},
+	}
+	secondFoldPosted := false
+	read := func(pid int) (ProcClock, error) {
+		c, ok := entries[pid]
+		if !ok {
+			if pid == 140 && !secondFoldPosted {
+				// 140's wait() lands in the gap after the member loop.
+				secondFoldPosted = true
+				entries[120] = ProcClock{StartID: 12, CPU: 250 * time.Second, Kids: 200 * time.Second}
+			}
+			return ProcClock{}, fmt.Errorf("pid %d is gone", pid)
+		}
+		return c, nil
+	}
+	total1, _, err := WorkspaceTreeCPU(first, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("first sample: %v", err)
+	}
+	if total1 != 300*time.Second {
+		t.Fatalf("first total = %v, want 300s", total1)
+	}
+
+	// Sample 2: 130 reaped before the member read (Kids=100 in the sampled
+	// charge); 140 is a zombie — still answering with its final clock.
+	entries[120] = ProcClock{StartID: 12, CPU: 150 * time.Second, Kids: 100 * time.Second}
+	delete(entries, 130)
+	second := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
+		150: {PID: 150, PPID: 100, SID: 150, StartID: 15, Comm: "sh"},
+	}
+	total2, _, err := WorkspaceTreeCPU(second, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("zombie sample: %v", err)
+	}
+	if total2 != 300*time.Second {
+		t.Fatalf("second total = %v, want 300s — parent (with 130's fold) + sibling + the zombie's final clock", total2)
+	}
+	if e := ledger.Carried[TreeProcKey{PID: 130, StartID: 13}]; !e.Absorbed {
+		t.Fatal("premise: 130's pre-sample fold must be absorbed")
+	}
+
+	// Sample 3: the zombie is gone for real — its wait() lands in the gap
+	// between the member read (still Kids=100) and the carry probe, so the
+	// reread shows Kids=200. 130's absorption already spent 100 of the
+	// shared counter; the residue cannot cover 140 too.
+	delete(entries, 140)
+	entries[150] = ProcClock{StartID: 15, CPU: 150 * time.Second}
+	total3, _, err := WorkspaceTreeCPU(second, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("gap-reap sample: %v", err)
+	}
+	if total3 != 400*time.Second {
+		t.Fatalf("third total = %v, want 400s — parent + working sibling + 140's once-credited fold", total3)
+	}
+	if e := ledger.Carried[TreeProcKey{PID: 140, StartID: 14}]; !e.Absorbed {
+		t.Fatal("140's fold is proven — it must still be marked absorbed")
+	}
+}

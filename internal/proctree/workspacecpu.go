@@ -97,11 +97,18 @@ type TreeLedger struct {
 // children-inclusive reading demonstrably folded: it never contributes
 // again, because the parent's own frozen total already holds it when the
 // parent later exits.
+//
+// KidsClaimed lives on the PARENT's own entry: the cumulative CPU of
+// absorbed children already charged against this parent's member-loop
+// reaped-children counter. A fold budget spent by an earlier sample must
+// stay spent — resetting it lets the same Kids growth cover a second
+// sibling whose fold is not in the charge at all.
 type CarriedCPU struct {
-	CPU        time.Duration
-	Parent     TreeProcKey
-	ParentKids time.Duration
-	Absorbed   bool
+	CPU         time.Duration
+	Parent      TreeProcKey
+	ParentKids  time.Duration
+	Absorbed    bool
+	KidsClaimed time.Duration
 }
 
 // TreeProcKey pins a carried contribution to one process lifetime: a pid
@@ -261,7 +268,12 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 			} else {
 				parent = TreeProcKey{PID: p.PPID}
 			}
-			ledger.Carried[key] = CarriedCPU{CPU: m.CPU, Parent: parent, ParentKids: memberClock[parent].Kids}
+			ledger.Carried[key] = CarriedCPU{
+				CPU:         m.CPU,
+				Parent:      parent,
+				ParentKids:  memberClock[parent].Kids,
+				KidsClaimed: ledger.Carried[key].KidsClaimed,
+			}
 			if p.SID > 0 && p.SID != server.SID && p.SID != agentSID {
 				ledger.SIDs[p.SID] = struct{}{}
 			}
@@ -347,7 +359,10 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 		// memberClock Kids of reaped-child CPU; an absorbed child whose own
 		// window shows its full fold is COVERED — but only while the shared
 		// counter's residue (growth since the oldest sibling baseline) still
-		// has room. Whatever the residue cannot cover is credited once here.
+		// has room after EVERY prior claim, including siblings absorbed on
+		// earlier samples: their spending persists in the parent's
+		// KidsClaimed, or one counter increase gets reused across ticks.
+		// Whatever the residue cannot cover is credited once here.
 		for parent, kids := range pending {
 			sorted := append([]TreeProcKey(nil), kids...)
 			sort.Slice(sorted, func(a, b int) bool {
@@ -368,7 +383,7 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 				}
 			}
 			window -= minBase
-			var attributed time.Duration
+			attributed := ledger.Carried[parent].KidsClaimed
 			for _, k := range sorted {
 				e := ledger.Carried[k]
 				if memberClock[parent].Kids-e.ParentKids >= e.CPU && attributed+e.CPU <= window {
@@ -377,6 +392,9 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 				}
 				total += e.CPU
 			}
+			pe := ledger.Carried[parent]
+			pe.KidsClaimed = attributed
+			ledger.Carried[parent] = pe
 		}
 	}
 	return total, members, nil
