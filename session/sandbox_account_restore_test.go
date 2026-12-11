@@ -64,6 +64,7 @@ func TestReattachedSessionRegainsItsAccountWorkspaceFromTheRow(t *testing.T) {
 // restart stays on the host rather than replacing the registry's copy on the
 // strength of a version this process never recorded.
 func TestRestoredAccountWorkspaceWritesNothingBack(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	f.refreshOnHost(t, "refreshed-before-restart")
 	w := restartedFrom(t, f, "box1").sandboxProvisioner().account
@@ -79,6 +80,7 @@ func TestRestoredAccountWorkspaceWritesNothingBack(t *testing.T) {
 // copy is untouched (no baseline), and B's own baseline is recorded for the
 // session's later refreshes.
 func TestAccountHandoffRunsOnAReattachedSession(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	inst := restartedFrom(t, f, "box1")
 
@@ -147,6 +149,7 @@ func TestSandboxCleanupHandleCarriesTheAccountHost(t *testing.T) {
 // the swapped-in account runs with the operator's model settings and
 // instructions, as it did at provision.
 func TestAgentConfigSurvivesAnOffBoxAccountSwapOnAReattachedSession(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	// The operator's global sandbox_agent_config — the closed, repo-tamper-safe
 	// selection provision copies into spec.AgentConfigFiles. restoreAccountWorkspace
@@ -190,6 +193,7 @@ func TestAgentConfigSurvivesAnOffBoxAccountSwapOnAReattachedSession(t *testing.T
 // as before: the re-derivation mirrors provision, which sets AgentConfigFiles
 // only from the operator's global selection.
 func TestNoAgentConfigIsStagedOnAReattachedSessionWhenNoneIsDeclared(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	opHome := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(opHome, "settings.json"), []byte(`{"model":"opus"}`), 0o600))

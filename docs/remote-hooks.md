@@ -414,8 +414,10 @@ Because the session is driven through a real `af agent-server`, a remote-hook se
 A `provision_cmd` machine af makes is eligible for the same per-session
 **account sync** a host in the global `[hosts.<name>]` list carries (#5571):
 the session's registered account is placed into the session's own scope at
-provision, refreshed back to the registry while the session lives, and removed
-at teardown. A hook machine is not a listed host, so it needs its own opt-in —
+provision, kept in step with the registry while the session lives, and removed
+at teardown. A claude or codex account arrives as an access-token-only copy that
+the daemon keeps fresh; see
+[backends.md](backends.md#session-scoped-account-sync-listed-hosts). A hook machine is not a listed host, so it needs its own opt-in —
 `[hook_credentials] agent`, set in the global config or narrowed per project in
 its personal project config (`af config set --project <path>
 hook_credentials.agent false`); a checked-in value is a load error, because

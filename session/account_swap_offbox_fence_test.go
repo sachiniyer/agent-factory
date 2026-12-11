@@ -75,6 +75,7 @@ func TestScopeRotationRechecksTheBindingAtTheRename(t *testing.T) {
 // stopped — and names the way out: a daemon restart re-asks the host for THIS
 // swap's verdict, `af sessions kill` removes the row (#7793).
 func TestSwapOffBoxAccountFencedSessionAdmitsNoNewSwap(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	f.srv.loseResponse = errors.New("remote agent-server: context deadline exceeded")
 	f.srv.statusErr = errors.New("remote agent-server: connection reset")
@@ -108,6 +109,7 @@ func TestSwapOffBoxAccountFencedSessionAdmitsNoNewSwap(t *testing.T) {
 // indeterminate answer keeps the fence and the record, and pane liveness
 // alone never clears either.
 func TestSwapOffBoxAccountReconcileSwapUnfencesOnAVerdict(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	f.srv.loseResponse = errors.New("remote agent-server: context deadline exceeded")
 	f.srv.statusErr = errors.New("remote agent-server: connection reset")
@@ -169,6 +171,7 @@ func TestSwapOffBoxAccountFencedSessionHasNoUnfenceVerb_KnownGap7797(t *testing.
 // credentials it leaves behind come off the host through an ordered remote
 // rm rather than sitting for teardown (#7788).
 func TestSwapOffBoxAccountOldServerDefiniteRefusalRemovesTheStage(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	f.srv.anonymous = true
 	f.srv.wrapAnswered = true

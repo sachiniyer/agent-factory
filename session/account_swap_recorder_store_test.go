@@ -161,6 +161,7 @@ func (f *swapFixture) restartAgentServerRecorder(t *testing.T) {
 // (#7793). Without the rehydrate the row would fence through every restart
 // forever.
 func TestDiscardVerdictReplaysAcrossAnAgentServerRestart(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	f.srv.rec.store = newAccountSwapStore(filepath.Join(t.TempDir(), accountSwapRecordMarkerName("key")))
 	f.srv.holdNext = 1 // the request crossed but is still queued server-side
@@ -200,6 +201,7 @@ func TestDiscardVerdictReplaysAcrossAnAgentServerRestart(t *testing.T) {
 // forever (#7793). This is the commit-settled variant the bug report's direct
 // reproduction isolates.
 func TestCommittedVerdictReplaysAcrossAnAgentServerRestart(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	f.srv.rec.store = newAccountSwapStore(filepath.Join(t.TempDir(), accountSwapRecordMarkerName("key")))
 	f.srv.loseResponse = errors.New("remote agent-server: POST /v1/agent/swap-account: context deadline exceeded")
@@ -498,6 +500,7 @@ func TestCrashBetweenTheTombstoneAndNoteStagedDiscardedRehydratesAsRolledBack(t 
 // which fenced where this head settles. No row is worse than master except
 // row 9, whose fence is the deliberate P2 straggler protection above.
 func TestSwapRestartReconcileSettlesEveryCrashPointToTheHostsProvenVerdictOrFencesNoWorseThanMaster(t *testing.T) {
+	wholeCopySync(t)
 	// disk is the recorder's durable record the crash leaves — what the
 	// restarted agent-server rehydrates from. zero + clearDisk means the
 	// crash left no record (a cleared store, or no prior swap).

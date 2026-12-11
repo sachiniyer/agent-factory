@@ -39,7 +39,7 @@ func startAccountBrokerLoop(m *Manager, stopCh <-chan struct{}, wg *sync.WaitGro
 		log.WarningLog.Printf("credential broker disabled: cannot resolve the agent-factory home: %v", err)
 		return
 	}
-	broker := credbroker.New(home)
+	broker := credbroker.Shared(home)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()

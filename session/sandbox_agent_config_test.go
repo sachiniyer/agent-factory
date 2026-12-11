@@ -266,7 +266,7 @@ func TestAgentConfigSurvivesAnOffBoxAccountSwap(t *testing.T) {
 	_, err := f.inst.SwapOffBoxAccount("alt", false, "")
 	require.NoError(t, err)
 
-	assert.Equal(t, secretAlt, f.hostCred(t, "account"), "the new account is live")
+	assert.Equal(t, accessOnly(t, "claude", secretAlt), f.hostCred(t, "account"), "the new account is live, access-only (#8340)")
 	assert.Equal(t, `{"model":"opus"}`, readOrEmpty(filepath.Join(f.dir, "account", "settings.json")), "the model settings came along")
 	assert.Equal(t, "be terse", readOrEmpty(filepath.Join(f.dir, "account", "CLAUDE.md")), "and the instructions")
 }

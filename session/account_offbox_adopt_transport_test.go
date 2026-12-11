@@ -159,6 +159,7 @@ func TestAdoptionSendsNoAccountWhenTheLicenceResolvesAnotherListedHost(t *testin
 // licensed host syncs exactly as before — for a row pinned to it and for an
 // empty-host row that default_host still resolves to it.
 func TestAdoptionSyncsTheAccountWhenTheRecordedHostIsTheLicensedHost(t *testing.T) {
+	wholeCopySync(t)
 	for name, rowHost := range map[string]string{"a row pinned to box1": "box1", "an empty-host row under default_host = box1": ""} {
 		t.Run(name, func(t *testing.T) {
 			hosts := twoListedHosts(t.TempDir())

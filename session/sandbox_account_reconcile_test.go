@@ -65,6 +65,7 @@ func syncedPair(t *testing.T, secret string) (*sandboxWorkspace, *sandboxWorkspa
 // The headline property: a refresh written on one session reaches every other
 // live session on the account, via the registry, without either tearing down.
 func TestAccountReconcilePropagatesARefreshToLiveSessions(t *testing.T) {
+	wholeCopySync(t)
 	a, b := syncedPair(t, secretV1)
 
 	// A's agent rotates its token on the host.
@@ -96,6 +97,7 @@ func TestAccountReconcilePropagatesARefreshToLiveSessions(t *testing.T) {
 // poison the registry, and the pass then converges the scope to the registry's
 // fresher copy. The stale copy never wins, in either direction.
 func TestAccountReconcileStaleCopyNeverWins(t *testing.T) {
+	wholeCopySync(t)
 	a, b := syncedPair(t, secretV1)
 	writeScopeCred(t, a, secretV2)
 	_, err := a.reconcileAccount(time.Minute, nil)
@@ -117,6 +119,7 @@ func TestAccountReconcileStaleCopyNeverWins(t *testing.T) {
 // observation and the write is refused, never clobbered — the same
 // stale-never-wins rule guarding the host side of the window.
 func TestAccountReconcilePushNeverClobbersAConcurrentHostWrite(t *testing.T) {
+	wholeCopySync(t)
 	a, b := syncedPair(t, secretV1)
 	writeScopeCred(t, a, secretV2)
 	_, err := a.reconcileAccount(time.Minute, nil)
@@ -143,6 +146,7 @@ func TestAccountReconcilePushNeverClobbersAConcurrentHostWrite(t *testing.T) {
 // write occupied anywhere inside the check-and-replace window is refused
 // (install's atomic no-clobber), and whatever the host wrote stays in place.
 func TestAccountPushNeverClobbersAWriteInsideTheWindow(t *testing.T) {
+	wholeCopySync(t)
 	a, b := syncedPair(t, secretV1)
 	writeScopeCred(t, a, secretV2)
 	_, err := a.reconcileAccount(time.Minute, nil)
@@ -213,6 +217,7 @@ func TestAccountPushPutbackRestoresWhenLnFails(t *testing.T) {
 // credential bytes (P2-a): the next pass sweeps its own suffixes before it
 // stages anything.
 func TestAccountPushSweepsItsLeftoverQuarantineFiles(t *testing.T) {
+	wholeCopySync(t)
 	a, b := syncedPair(t, secretV1)
 	writeScopeCred(t, a, secretV2)
 	_, err := a.reconcileAccount(time.Minute, nil)
@@ -238,6 +243,7 @@ func TestAccountPushSweepsItsLeftoverQuarantineFiles(t *testing.T) {
 // registry — the designated authority — converges the scope and the file
 // rejoins sync rather than staying dead for the session (P2-b).
 func TestAccountReconcileAdoptsARestoredWorkspace(t *testing.T) {
+	wholeCopySync(t)
 	_, b := syncedPair(t, secretV1)
 
 	// Simulate B rebuilt post-restart: same scope on the host, no baseline.
@@ -284,6 +290,7 @@ func TestAccountReconcileAdoptsARestoredWorkspace(t *testing.T) {
 // are all refused, logged, and the scope converges back to the registry's good
 // copy — the poison never reaches a sibling session through the registry.
 func TestAccountReconcileRefusesNonCredentialContent(t *testing.T) {
+	wholeCopySync(t)
 	for _, tc := range []struct {
 		name   string
 		poison string
@@ -331,6 +338,7 @@ func TestAccountReconcileRefusesNonCredentialContent(t *testing.T) {
 // A credential the agent deleted from its scope is restored from the registry —
 // absence needs no freshness proof because nothing is overwritten.
 func TestAccountReconcileRestoresADeletedCredential(t *testing.T) {
+	wholeCopySync(t)
 	_, b := syncedPair(t, secretV1)
 	require.NoError(t, os.Remove(filepath.Join(b.AccountDir(), testCredRel)))
 
@@ -360,6 +368,7 @@ func TestAccountReconcileAfterTeardownIsANoOp(t *testing.T) {
 // pull must NOT commit into the registry, its scope converges to nothing, and
 // the teardown write-back is refused the same way — only cleanup remains.
 func TestAccountReconcileDelistedHostReadsButIsSentNothing(t *testing.T) {
+	wholeCopySync(t)
 	a, b := syncedPair(t, secretV1)
 	writeScopeCred(t, a, secretV2)
 	_, err := a.reconcileAccount(time.Minute, nil)
@@ -395,6 +404,7 @@ func TestAccountReconcileDelistedHostReadsButIsSentNothing(t *testing.T) {
 // session being killed mid-reconcile must not start a credential send after
 // its stop fired.
 func TestAccountReconcileHonoursTheStopBeforePush(t *testing.T) {
+	wholeCopySync(t)
 	a, b := syncedPair(t, secretV1)
 	writeScopeCred(t, a, secretV2)
 	_, err := a.reconcileAccount(time.Minute, nil)
@@ -412,6 +422,7 @@ func TestAccountReconcileHonoursTheStopBeforePush(t *testing.T) {
 // The Instance-level pass: a started session's refresh is pulled to the
 // registry by the same call the daemon loop makes.
 func TestInstanceReconcileSyncedAccountPullsARefresh(t *testing.T) {
+	wholeCopySync(t)
 	acct := writeAccount(t, tmux.ProgramClaude, secretV1)
 	dir := t.TempDir()
 	p := &sandboxProvisioner{sessionDir: dir}
@@ -440,6 +451,7 @@ func TestInstanceReconcileSyncedAccountPullsARefresh(t *testing.T) {
 // record never reconciles — the host's live scope may no longer belong to the
 // recorded account.
 func TestInstanceReconcileSkipsAnInFlightOffBoxSwap(t *testing.T) {
+	wholeCopySync(t)
 	acct := writeAccount(t, tmux.ProgramClaude, secretV1)
 	dir := t.TempDir()
 	p := &sandboxProvisioner{sessionDir: dir}

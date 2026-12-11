@@ -230,6 +230,7 @@ var scopeSkillAgents = []struct {
 // scope must hold af's skill when the agent-server is asked to rotate, so the
 // relaunched agent reads its guidance from the scope it lands in.
 func TestSwapOffBoxAccountStagesTheAfSkill(t *testing.T) {
+	wholeCopySync(t)
 	for _, tc := range scopeSkillAgents {
 		t.Run(tc.agent, func(t *testing.T) {
 			f := newScopeSkillFixture(t, tc.agent, true)
@@ -256,6 +257,7 @@ func TestSwapOffBoxAccountStagesTheAfSkill(t *testing.T) {
 // staged scope carries no skill file at all, just as provision's scope never
 // got one.
 func TestSwapOffBoxAccountStagesNoSkillWhenDeclined(t *testing.T) {
+	wholeCopySync(t)
 	for _, tc := range scopeSkillAgents {
 		t.Run(tc.agent, func(t *testing.T) {
 			f := newScopeSkillFixture(t, tc.agent, false)
@@ -276,6 +278,7 @@ func TestSwapOffBoxAccountStagesNoSkillWhenDeclined(t *testing.T) {
 // A swap that fails before the rotation must leave the outgoing live scope —
 // including the guidance its agent is still reading — exactly as it was.
 func TestSwapOffBoxAccountStageFailureKeepsTheOutgoingSkill(t *testing.T) {
+	wholeCopySync(t)
 	for _, tc := range scopeSkillAgents {
 		t.Run(tc.agent, func(t *testing.T) {
 			f := newScopeSkillFixture(t, tc.agent, true)
@@ -304,6 +307,7 @@ func TestSwapOffBoxAccountStageFailureKeepsTheOutgoingSkill(t *testing.T) {
 // skill is intact for the agent that is still running, and the staged copy —
 // which is what the next swap's staging would replace anyway — is gone.
 func TestSwapOffBoxAccountRolledBackSwapKeepsTheOutgoingSkill(t *testing.T) {
+	wholeCopySync(t)
 	for _, tc := range scopeSkillAgents {
 		t.Run(tc.agent, func(t *testing.T) {
 			f := newScopeSkillFixture(t, tc.agent, true)
@@ -354,6 +358,7 @@ func (f *scopeSkillFixture) runRelaunchSkillEnsure(t *testing.T) {
 // Staging from the live config (what master does here) writes a skill the
 // relaunch then deletes: the flap the issue names.
 func TestSwapOffBoxAccountStagesWithTheSnapshotConsentFlippedToGranted(t *testing.T) {
+	wholeCopySync(t)
 	for _, tc := range scopeSkillAgents {
 		t.Run(tc.agent, func(t *testing.T) {
 			f := newScopeSkillFixture(t, tc.agent, false) // create shipped a declined snapshot
@@ -381,6 +386,7 @@ func TestSwapOffBoxAccountStagesWithTheSnapshotConsentFlippedToGranted(t *testin
 // skill lands and stays. On the live config (master), the staged scope gets
 // nothing while the relaunch writes it back — the same flap, reversed.
 func TestSwapOffBoxAccountStagesWithTheSnapshotConsentFlippedToDeclined(t *testing.T) {
+	wholeCopySync(t)
 	for _, tc := range scopeSkillAgents {
 		t.Run(tc.agent, func(t *testing.T) {
 			f := newScopeSkillFixture(t, tc.agent, true) // create shipped a granted snapshot
@@ -413,6 +419,7 @@ func TestSwapOffBoxAccountStagesWithTheSnapshotConsentFlippedToDeclined(t *testi
 // written `== globalSkillDeclined` would stage the skill on an unreadable
 // answer and fail every variant below.
 func TestSwapOffBoxAccountUnknownConsentStagesNoSkillAndSaysSo(t *testing.T) {
+	wholeCopySync(t)
 	variants := []struct {
 		name       string
 		prep       func(t *testing.T, f *scopeSkillFixture)
@@ -492,6 +499,7 @@ func TestSwapOffBoxAccountUnknownConsentStagesNoSkillAndSaysSo(t *testing.T) {
 // None of it may reach a skip entry, a row, or a warning (#7644 R1): the
 // entry's reason is fixed daemon-local text, asserted here in its exact form.
 func TestSwapOffBoxAccountUnknownConsentEntryCarriesNoHostBytes(t *testing.T) {
+	wholeCopySync(t)
 	for _, tc := range scopeSkillAgents {
 		t.Run(tc.agent, func(t *testing.T) {
 			f := newScopeSkillFixture(t, tc.agent, true)
@@ -525,6 +533,7 @@ func TestSwapOffBoxAccountUnknownConsentEntryCarriesNoHostBytes(t *testing.T) {
 // restart would re-install — so a reattached session's swap stages with the
 // same answer as anywhere else.
 func TestSwapOffBoxAccountOnARestoredWorkspaceStagesWithTheShippedPolicy(t *testing.T) {
+	wholeCopySync(t)
 	for _, tc := range scopeSkillAgents {
 		t.Run(tc.agent, func(t *testing.T) {
 			f := newScopeSkillFixture(t, tc.agent, true)

@@ -1676,7 +1676,29 @@ config, so the host's own login is neither read nor replaced.
   host. The comparison is on the entry's text, not on a resolved address: if DNS
   re-points a name while its entry stays unchanged, af does not detect it, and a
   running session keeps using the address it was provisioned on.
-- **Refreshes are written back — as a versioned compare-and-swap from a bounded
+- **claude and codex get an access-token-only copy, and the daemon refreshes it.**
+  These two agents replace their refresh token on every refresh and revoke the
+  whole login when a used one is presented again, so every extra copy that can
+  refresh is a way to log all of them out (#8340). Their off-box scopes therefore
+  never receive a refresh token. Every send (at create, restore, handoff, and the
+  reconcile's push) carries the registry file with every refresh token removed:
+  for claude, the login's and each MCP server's; for codex, `refresh_token` is
+  blanked, because its format requires the key. A send whose file cannot be
+  reduced this way is refused. While any off-box scope carries the account, a
+  paused one included, the daemon refreshes the registry copy 30 minutes before
+  the access token expires. It uses the agent's own token request and the agent's
+  own lock, and a successful refresh is pushed into every scope within seconds.
+  A sync-in or handoff that finds the token close to expiry refreshes it first.
+  A paused sandbox gets the current copy when it resumes, before the operation
+  that woke it reaches the agent. Nothing a scope writes to these files comes
+  back: the scope converges to the registry's copy, and teardown and handoff
+  write nothing back. When the last off-box scope on an account goes away, the
+  daemon stops refreshing it, with no final refresh, and local sessions refresh
+  it themselves again. An MCP server logged in inside the scope lasts one token
+  lifetime, then needs logging in again. The daemon does not refresh claude on
+  macOS, which keeps its live login in the Keychain, or codex with
+  `cli_auth_credentials_store` set to anything but `file`.
+- **Other agents' refreshes are written back — as a versioned compare-and-swap from a bounded
   stream.** af remembers the version (a content digest) of each credential file it
   synced into the session. A file the agent did not change is never written back, and
   a changed one replaces the registry copy only while the registry still holds the
@@ -1697,7 +1719,8 @@ config, so the host's own login is neither read nor replaced.
 - **Refreshes reach every live session on the account.** On a ticker the daemon
   reconciles each live session's scope: the bounded pull commits a refresh its
   agent wrote, and where the registry then holds something newer — another
-  session's committed refresh — it is pushed into this scope. A pull commit is
+  session's committed refresh, or the daemon's own refresh of a claude or codex
+  login — it is pushed into this scope. A pull commit is
   gated twice before it can land: the pulled file must look like a refresh of
   that account — it must parse as the agent's format and carry the same
   identity fields as the registry copy, so garbage or another account's token
@@ -1730,7 +1753,8 @@ config, so the host's own login is neither read nor replaced.
   staged beside the live scope while the old agent still runs; the agent-server then
   stops the agent, moves the old scope aside, moves the new one into place and starts
   the agent again, so the old agent never writes into the new account's files. The old
-  account is written back (the same compare-and-swap) and removed. The agent keeps its
+  account is written back (the same compare-and-swap; nothing comes back for claude
+  or codex) and removed. The agent keeps its
   identity environment from launch, so the swap is within the **same agent** — a
   cross-agent `--to` with `--account` is refused. The replacement starts a **fresh
   conversation** (a transcript lives in the old account's store) and is told so, with
@@ -1809,7 +1833,7 @@ config (a checked-in value is a load error): `push` lends push credentials to
 hook sandboxes — see
 [Push credentials (provision_cmd hook sandboxes)](#push-credentials-provision_cmd-hook-sandboxes)
 below — and `agent` lends the session's registered account — synced in at
-provision, refreshed back to the registry while the session lives, removed at
+provision, kept in step with the registry while the session lives, removed at
 teardown — for whichever agent the session runs.
 
 ## Push credentials (listed hosts)

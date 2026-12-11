@@ -149,7 +149,7 @@ func TestCodexAgentConfigSurvivesFreshSwap(t *testing.T) {
 	got := readOrEmpty(filepath.Join(dir, "account", "config.toml"))
 	assert.Contains(t, got, "cli_auth_credentials_store = 'file'", "file credential store forced through the swap")
 	assert.NotContains(t, got, "keyring")
-	assert.Equal(t, codexSecretAlt, readOrEmpty(filepath.Join(dir, "account", codexCredFile)), "codex credential swapped in")
+	assert.Equal(t, accessOnly(t, "codex", codexSecretAlt), readOrEmpty(filepath.Join(dir, "account", codexCredFile)), "codex credential swapped in, access-only (#8340)")
 }
 
 // The other half of the restored-workspace gate (Codex P2): a session that was
@@ -212,7 +212,7 @@ func TestCodexFreshSwapKeepsAnEmptyProvisionSelection(t *testing.T) {
 	assert.Empty(t, readOrEmpty(filepath.Join(dir, "account", "config.toml")),
 		"a fresh workspace with an empty provision-time selection gains no files from a later global setting")
 	assert.Empty(t, p.account.spec.AgentConfigFiles, "the provision-time selection stays empty")
-	assert.Equal(t, codexSecretAlt, readOrEmpty(filepath.Join(dir, "account", codexCredFile)), "codex credential still swapped in")
+	assert.Equal(t, accessOnly(t, "codex", codexSecretAlt), readOrEmpty(filepath.Join(dir, "account", codexCredFile)), "codex credential still swapped in, access-only (#8340)")
 }
 
 // The restore-then-swap regression for codex: a reattached session re-derives
@@ -290,7 +290,7 @@ func TestCodexAgentConfigSurvivesSwapOnAReattachedSession(t *testing.T) {
 	assert.Equal(t, "file", tree[codexCredStoreKey], "file credential store forced (keyring would re-expose the machine-wide identity)")
 	assert.Equal(t, "o3", tree["model"], "the rest of the operator's config is kept")
 	assert.NotContains(t, got, "keyring")
-	assert.Equal(t, codexSecretAlt, readOrEmpty(filepath.Join(dir, "account", codexCredFile)), "codex credential swapped in")
+	assert.Equal(t, accessOnly(t, "codex", codexSecretAlt), readOrEmpty(filepath.Join(dir, "account", codexCredFile)), "codex credential swapped in, access-only (#8340)")
 	assert.Equal(t, []string{"codex:config.toml"}, rp.account.spec.AgentConfigFiles,
 		"the re-derived selection is retained on the restored workspace for any later swap")
 }

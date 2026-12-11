@@ -248,7 +248,9 @@ func recordedAccountHost(opts InstanceOptions, resolvedListedHost string) string
 // the durable in-flight swap record (its indeterminate arm is when the host's
 // live scope can no longer be proven to belong to the recorded account). A
 // paused host declines too: it is unreachable by construction, and a refresh
-// committed while it slept still lands on the first tick after its resume.
+// committed while it slept still lands on the first tick after its resume — for
+// a claude or codex login, whose scope cannot refresh itself, the resume pushes
+// it before the waking operation proceeds (pushSyncedAccountOnWake, #8340).
 // A skipped tick loses nothing: the next one re-derives everything.
 func (i *Instance) ReconcileSyncedAccount(stop <-chan struct{}) error {
 	p := i.sandboxProvisioner()

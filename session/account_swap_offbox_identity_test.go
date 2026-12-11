@@ -22,7 +22,7 @@ import (
 // identity. These tests run two swaps through ONE agent-server recorder, the
 // stale-record shape the single-swap tests never produce.
 
-const secretThird = "token-for-third"
+var secretThird = fakeClaudeCred("token-for-third", "acct-third")
 
 // registerThird adds the second swap's incoming account to the fixture's
 // registry.
@@ -68,6 +68,7 @@ func (f *swapFixture) seedUnknown(t *testing.T) {
 // "incoming" once .next is gone — are both attributed to the WRONG swap: the
 // row stays on alt, which is what the host still runs.
 func TestSwapOffBoxAccountStaleCommittedWithLeftoverPrevKeepsTheOldAccount(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	f.failPrevCleanup(t, func() {
 		_, err := f.inst.SwapOffBoxAccount("alt", false, "")
@@ -98,6 +99,7 @@ func TestSwapOffBoxAccountStaleCommittedWithLeftoverPrevKeepsTheOldAccount(t *te
 // one that was lost — after the host genuinely rotated. The record now names
 // this swap's id, which IS admissible proof of commit.
 func TestSwapOffBoxAccountStaleRecordStillCreditsThisSwapsCommit(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	f.failPrevCleanup(t, func() {
 		_, err := f.inst.SwapOffBoxAccount("alt", false, "")
@@ -121,6 +123,7 @@ func TestSwapOffBoxAccountStaleRecordStillCreditsThisSwapsCommit(t *testing.T) {
 
 // A stale rolled_back record says the same thing about this swap: not committed.
 func TestSwapOffBoxAccountStaleRolledBackKeepsTheOldAccount(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	f.srv.failAfter = errors.New("the new agent did not start")
 	_, err := f.inst.SwapOffBoxAccount("alt", false, "")
@@ -147,6 +150,7 @@ func TestSwapOffBoxAccountStaleRolledBackKeepsTheOldAccount(t *testing.T) {
 // the earlier fix read it would have credited it before it was terminal; the
 // record cannot.
 func TestSwapOffBoxAccountDelayedRequestCommitsUnderItsOwnIdentity(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	f.failPrevCleanup(t, func() {
 		_, err := f.inst.SwapOffBoxAccount("alt", false, "")
@@ -173,6 +177,7 @@ func TestSwapOffBoxAccountDelayedRequestCommitsUnderItsOwnIdentity(t *testing.T)
 // terminal record either, or that swap's evidence would read as a rollback the
 // host never did. The host keeps the old account.
 func TestSwapOffBoxAccountDelayedRequestAfterTheDiscardOnlyRollsBack(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	f.failPrevCleanup(t, func() {
 		_, err := f.inst.SwapOffBoxAccount("alt", false, "")
@@ -220,6 +225,7 @@ func TestSwapOffBoxAccountStaleUnknownIsIndeterminate(t *testing.T) {
 // commit — even when this swap really committed and its response was lost. The
 // row fences: indeterminate, never a stale-shape commit.
 func TestSwapOffBoxAccountAnonymousCommittedIsIndeterminate(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	f.srv.anonymous = true
 	thirdReg := f.registerThird(t)
@@ -244,6 +250,7 @@ func TestSwapOffBoxAccountAnonymousCommittedIsIndeterminate(t *testing.T) {
 // with, so the reconcile fences — and leaves the staged scope for teardown —
 // rather than reaching for an unordered remote rm (#7773 R2).
 func TestSwapOffBoxAccountAnonymousStaleCommittedFencesKeepingTheStage(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	f.failPrevCleanup(t, func() {
 		_, err := f.inst.SwapOffBoxAccount("alt", false, "")
@@ -268,6 +275,7 @@ func TestSwapOffBoxAccountAnonymousStaleCommittedFencesKeepingTheStage(t *testin
 // no serialized discard to bound it — so the session fences rather than risk
 // a later commit it cannot attribute.
 func TestSwapOffBoxAccountAnonymousRolledBackIsIndeterminate(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	f.srv.anonymous = true
 	f.srv.failAfter = errors.New("the new agent did not start")
@@ -326,6 +334,7 @@ func TestSwapOffBoxAccountNoRecordWithContradictingMarkersIsIndeterminate(t *tes
 // Either way it can only roll back — it can never rotate another swap's scope
 // in under its own id.
 func TestSwapOffBoxAccountHeldRequestCannotRotateALaterSwapsStage(t *testing.T) {
+	wholeCopySync(t)
 	for _, restart := range []bool{false, true} {
 		name := "the discard's tombstone refuses it"
 		if restart {
@@ -371,6 +380,7 @@ func TestSwapOffBoxAccountHeldRequestCannotRotateALaterSwapsStage(t *testing.T) 
 // rotation in flight finishes and the discard finds nothing to remove, or the
 // discard finishes and the queued request can only roll back.
 func TestSwapOffBoxAccountDiscardAndRotationAreSerialized(t *testing.T) {
+	wholeCopySync(t)
 	// The request's response was lost, and the request itself is in flight
 	// when the reconcile reaches for the discard: the discard must wait out
 	// the rotation, not walk the directory under it.
@@ -585,6 +595,7 @@ func TestDiscardAccountNextInPlaceRemovesOnlyItsOwnStage(t *testing.T) {
 // The session env the rotation needs is still the live scope after swap #1: the
 // second swap's staging and rotation read it the same way the first's did.
 func TestSwapOffBoxAccountSecondSwapStagesAgainstTheNewLiveScope(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	_, err := f.inst.SwapOffBoxAccount("alt", false, "")
 	require.NoError(t, err)

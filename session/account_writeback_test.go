@@ -65,6 +65,7 @@ func (s *sharedAccount) writeBack(w *sandboxWorkspace) accountWriteBack {
 }
 
 func TestWriteBackInterleavingsNeverLetAStaleSnapshotWin(t *testing.T) {
+	wholeCopySync(t)
 	for _, tc := range []struct {
 		name string
 		run  func(t *testing.T, s *sharedAccount)
@@ -140,6 +141,7 @@ func TestWriteBackInterleavingsNeverLetAStaleSnapshotWin(t *testing.T) {
 // Two teardowns racing, both holding a refresh: exactly one wins, whole — the
 // registry is never a mix and never lost.
 func TestConcurrentTeardownsPickExactlyOneWinner(t *testing.T) {
+	wholeCopySync(t)
 	for i := 0; i < 25; i++ {
 		s := newSharedAccount(t)
 		s.refresh(s.a, "A1")
@@ -298,6 +300,7 @@ func TestRunLimitedAttachesCapturedStderrToExitError(t *testing.T) {
 // the captured stderr must also reach the error's own message — the same way
 // syncAccountIn and reap embed captured output — not only the Stderr field.
 func TestWriteBackSurfacesStderrFromAFailedReadBack(t *testing.T) {
+	wholeCopySync(t)
 	acct := writeAccount(t, "claude", sharedCred("v0"))
 	// sshCmd fails the read-back with a marker on stderr, the way a real ssh
 	// failure ("Permission denied", "Connection refused") or a remote tar error
@@ -327,6 +330,7 @@ func TestWriteBackSurfacesStderrFromAFailedReadBack(t *testing.T) {
 // A read-back that fails with no stderr keeps the bare message form — no empty
 // ": :" artifact is introduced by the detail embedding.
 func TestWriteBackKeepsTheBareMessageWhenStderrIsEmpty(t *testing.T) {
+	wholeCopySync(t)
 	acct := writeAccount(t, "claude", sharedCred("v0"))
 	p := &sandboxProvisioner{sshCmd: "sh -c 'exit 3'"}
 	w := &sandboxWorkspace{shell: p, SessionDir: "/s",
@@ -366,6 +370,7 @@ func TestRunLimitedKeepsCapturedStderrOnTimeout(t *testing.T) {
 // And it reaches the message the operator's warning log renders, with the same
 // framing a failed read-back gets.
 func TestWriteBackSurfacesStderrFromATimedOutReadBack(t *testing.T) {
+	wholeCopySync(t)
 	acct := writeAccount(t, "claude", sharedCred("v0"))
 	// The marker is assembled by the command, so it exists only in what the
 	// command WROTE. The timeout message quotes sshCmd; a marker spelled out in
@@ -396,6 +401,7 @@ func (overLimitShell) RunLimited(time.Duration, string, io.Reader, int64) ([]byt
 }
 
 func TestWriteBackUsesTheBoundedStreamWhenTheShellOffersIt(t *testing.T) {
+	wholeCopySync(t)
 	acct := writeAccount(t, "claude", sharedCred("v0"))
 	w := &sandboxWorkspace{shell: overLimitShell{}, SessionDir: "/s", spec: ProvisionSpec{Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target}}
 	_, err := w.writeBackAccount(time.Second)
@@ -457,6 +463,7 @@ func TestReadAccountArchiveRefusesEveryHostileNameWhole(t *testing.T) {
 }
 
 func TestHostileArchiveWritesNothingAnywhere(t *testing.T) {
+	wholeCopySync(t)
 	outside := t.TempDir()
 	acct := writeAccount(t, "claude", sharedCred("v0"))
 	w := &sandboxWorkspace{SessionDir: "/s", spec: ProvisionSpec{Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target},
@@ -491,6 +498,7 @@ func failingTar(t *testing.T) {
 }
 
 func TestWriteBackKeepsCredentialsWhenTarFails(t *testing.T) {
+	wholeCopySync(t)
 	s := newSharedAccount(t)
 	s.refresh(s.a, "A1-refreshed")
 	failingTar(t)
@@ -500,6 +508,7 @@ func TestWriteBackKeepsCredentialsWhenTarFails(t *testing.T) {
 }
 
 func TestWriteBackRefusesCorruptedContentWhateverTheTransportSaid(t *testing.T) {
+	wholeCopySync(t)
 	for name, content := range map[string][]byte{
 		"zero-padded (a file that shrank under tar)": append([]byte("{\"t\":1}"), make([]byte, 64)...),
 		"empty (truncated to nothing)":               {},
@@ -519,6 +528,7 @@ func TestWriteBackRefusesCorruptedContentWhateverTheTransportSaid(t *testing.T) 
 }
 
 func TestWriteBackRefusesDuplicateAndUnterminatedArchives(t *testing.T) {
+	wholeCopySync(t)
 	acct := writeAccount(t, "claude", sharedCred("v0"))
 	mk := func(out []byte) *sandboxWorkspace {
 		return &sandboxWorkspace{SessionDir: "/s", spec: ProvisionSpec{Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target},
@@ -567,6 +577,7 @@ func TestAccountArchiveLimitIsTarsRealArithmetic(t *testing.T) {
 }
 
 func TestWriteBackAcceptsACredentialExactlyAtTheCap(t *testing.T) {
+	wholeCopySync(t)
 	if _, err := exec.LookPath("tar"); err != nil {
 		t.Skip("no tar on this machine")
 	}
@@ -597,6 +608,7 @@ func TestWriteBackAcceptsACredentialExactlyAtTheCap(t *testing.T) {
 // The refusal names the account and the reason, never the refused bytes, and
 // teardown still removes the scope.
 func TestTeardownWriteBackRefusesNonCredentialContent(t *testing.T) {
+	wholeCopySync(t)
 	for _, tc := range []struct {
 		name   string
 		poison string
@@ -631,6 +643,7 @@ func TestTeardownWriteBackRefusesNonCredentialContent(t *testing.T) {
 // The contrast arm: a real refresh — same account, rotating fields only —
 // still commits at teardown, so the gate refuses poison without wedging sync.
 func TestTeardownWriteBackCommitsALegitimateRefresh(t *testing.T) {
+	wholeCopySync(t)
 	acct := writeAccount(t, "claude", sharedCred("v0"))
 	w := workspaceOn(t, acct, "box1")
 	require.NoError(t, w.syncAccountIn(time.Minute))
@@ -666,6 +679,7 @@ func TestCommitPulledCredentialFailsClosedOnARegistryReadError(t *testing.T) {
 // the failure (a warning alone would hide an unreadable registry), the pulled
 // refresh commits nothing, and the scope is still removed.
 func TestTeardownWriteBackFailsClosedWhenTheRegistryCopyIsUnreadable(t *testing.T) {
+	wholeCopySync(t)
 	acct := writeAccount(t, "claude", sharedCred("v0"))
 	w := workspaceOn(t, acct, "box1")
 	require.NoError(t, w.syncAccountIn(time.Minute))
