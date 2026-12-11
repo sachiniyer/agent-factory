@@ -102,6 +102,8 @@ func TestValidatePulledCredential_RefusesIdentityAndCorruption(t *testing.T) {
 		{"claude refresh token dropped", ".credentials.json", claudeReg,
 			strings.Replace(claudeReg, `"refreshToken":"sk-ant-ort01-OLD",`, "", 1),
 			`drops the "claudeAiOauth.refreshToken" secret`},
+		{"codex API key dropped", "auth.json", `{"OPENAI_API_KEY":"sk-valid"}`, `{"tokens":{}}`,
+			`drops the "OPENAI_API_KEY" secret`},
 		{"codex access token dropped", "auth.json", codexReg,
 			strings.Replace(fakeCodexAuth("t1", "acct-codex"), `"access_token":"at-t1",`, "", 1),
 			`drops the "tokens.access_token" secret`},

@@ -288,12 +288,13 @@ var accountCredentialRequiredKeys = map[string][]string{
 // claude's file can also hold per-MCP-server OAuth entries with secrets of the
 // same names, and removing such a server legitimately drops its entry. Only
 // what the registry copy holds, non-null, binds the pulled file, so a login of
-// another shape (codex's API-key login has no tokens object) is never wedged.
+// another shape is never wedged: codex's API-key login holds OPENAI_API_KEY and
+// no tokens object, its OAuth login tokens and a null OPENAI_API_KEY.
 // gemini's oauth_creds.json needs no entry: its two secrets are its required
 // keys (accountCredentialRequiredKeys).
 var credentialSecretPaths = map[string][]string{
 	".credentials.json": {"claudeAiOauth.accessToken", "claudeAiOauth.refreshToken"},
-	"auth.json":         {"tokens.access_token", "tokens.refresh_token", "tokens.id_token"},
+	"auth.json":         {"OPENAI_API_KEY", "tokens.access_token", "tokens.refresh_token", "tokens.id_token"},
 }
 
 // credentialDroppedSecret names the first secret path of rel's file that the
