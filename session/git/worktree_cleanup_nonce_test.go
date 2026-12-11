@@ -200,6 +200,92 @@ func TestVerifyRegisteredWorktreeOccupant_MissingPointerIsIdentity(t *testing.T)
 		"a provably-present occupant with no .git pointer is conclusively not a worktree")
 }
 
+// A regular file occupying the recorded worktree path cannot host a `.git`
+// pointer — opening <path>/.git fails with ENOTDIR, not ENOENT. Before the
+// fix pointerGoneIsIdentityMismatch matched only os.ErrNotExist, so the raw
+// ENOTDIR escaped classification and the kill retry treated it as a retryable
+// "cannot verify" forever (#8266 follow-up). A file-shaped occupant is
+// conclusive "not a linked worktree": the refusal must carry the identity
+// sentinel so the kill retires the retry and stamps needs-operator.
+func TestVerifyRegisteredWorktreeOccupant_FileOccupantIsIdentity(t *testing.T) {
+	sandboxHome(t)
+	repoRoot := createGitRepo(t)
+	runGit(t, repoRoot, "commit", "--allow-empty", "-m", "initial")
+
+	base := testguard.CanonicalTempDir(t)
+	file := filepath.Join(base, "plain-file")
+	require.NoError(t, os.WriteFile(file, []byte("not a worktree"), 0o644))
+
+	err := VerifyRegisteredWorktreeOccupant(file, repoRoot)
+	require.Error(t, err)
+	assert.True(t, IsWorktreeIdentityMismatch(err),
+		"a file at the worktree path is conclusively not a linked worktree")
+}
+
+// Control for the file-occupant fix: a file in an ANCESTOR of the recorded path
+// (not the leaf) makes the `.git` open fail with the same ENOTDIR, but the
+// worktree path itself does not resolve — the error was reported while the
+// ancestor was dead, a failed observation rather than a conclusive occupant
+// verdict. It must stay retryable so the kill does not retire on a transient
+// dangling-ancestor state (#8003 F2, #8265).
+func TestVerifyRegisteredWorktreeOccupant_DanglingAncestorStaysRetryable(t *testing.T) {
+	sandboxHome(t)
+	repoRoot := createGitRepo(t)
+	runGit(t, repoRoot, "commit", "--allow-empty", "-m", "initial")
+
+	base := testguard.CanonicalTempDir(t)
+	// A regular file ABOVE the leaf: the leaf path sits below a non-directory
+	// component, so os.Stat of the leaf returns ENOTDIR too (it cannot resolve).
+	ancestor := filepath.Join(base, "ancestor-file")
+	require.NoError(t, os.WriteFile(ancestor, []byte("blocks the path"), 0o644))
+	dangling := filepath.Join(ancestor, "wt")
+
+	err := VerifyRegisteredWorktreeOccupant(dangling, repoRoot)
+	require.Error(t, err)
+	assert.False(t, IsWorktreeIdentityMismatch(err),
+		"a dangling ancestor is a failed observation, not conclusive — stays retryable")
+}
+
+// End-to-end through the real kill flow (#8266 follow-up): a registered
+// worktree whose directory was replaced by a regular file at exactly the
+// recorded path. git still lists the registration (prunable — "gitdir file
+// points to a non-existent location"), so the occupant-binding check is reached
+// with listed=true, and the file makes <path>/.git open fail with ENOTDIR.
+// Before the fix the raw ENOTDIR escaped classification, so CleanupRegisteredOnly
+// returned a retryable refusal forever — invisible to af doctor, never retired.
+// The refusal must carry the identity sentinel so the kill retry retires and
+// marks the row needs-operator, and the file occupant must be left untouched.
+func TestCleanupRegisteredOnly_FileOccupantIsIdentity(t *testing.T) {
+	sandboxHome(t)
+	repoRoot := createGitRepo(t)
+	runGit(t, repoRoot, "commit", "--allow-empty", "-m", "initial")
+
+	base := testguard.CanonicalTempDir(t)
+	wt := filepath.Join(base, "wt")
+	runGit(t, repoRoot, "worktree", "add", "-b", "siyer/orig", wt)
+
+	// Replace the worktree directory with a regular file at the same path.
+	require.NoError(t, os.RemoveAll(wt))
+	require.NoError(t, os.WriteFile(wt, []byte("not a worktree"), 0o644))
+
+	gw := &GitWorktree{
+		repoPath:          repoRoot,
+		worktreePath:      wt,
+		branchName:        "siyer/orig",
+		branchCreatedByUs: true,
+	}
+
+	state, err := gw.CleanupRegisteredOnly()
+
+	assert.Equal(t, CleanupStateUnknown, state, "the file-shaped occupant is retained")
+	require.Error(t, err)
+	assert.True(t, IsWorktreeIdentityMismatch(err),
+		"a file at the worktree path must retire the kill as needs-operator, not retry forever")
+	fi, ferr := os.Stat(wt)
+	require.NoError(t, ferr, "the file occupant is left in place")
+	assert.False(t, fi.IsDir(), "nothing unprovable is deleted")
+}
+
 // A nonce-admitted archive whose agent detached HEAD and committed inside its
 // own worktree holds a commit reachable only through the registration leaf's
 // reflog — which `git worktree remove` destroys with the leaf. The nonce

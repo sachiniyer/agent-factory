@@ -142,6 +142,7 @@ func (m *Manager) keepIncompleteArchiveCommitted(
 			archivedPath, persistErr)), hookErr)
 	}
 	archived := instance.ToInstanceData()
+	m.fillArchivedTreeProjection(&archived)
 	m.publishEvent(agentproto.EventSessionArchived, archived)
 	committedErr := archiveCommittedWarning(instance, hookErr, fmt.Errorf(
 		"archive was kept committed because rolling its incomplete copy back would omit retained files; %w", cause,
@@ -195,6 +196,7 @@ func (m *Manager) keepUnrollableArchiveCommitted(
 			fmt.Errorf("the committed archive also could not be written durably: %w", persistErr)), hookErr)
 	}
 	archived := instance.ToInstanceData()
+	m.fillArchivedTreeProjection(&archived)
 	m.publishEvent(agentproto.EventSessionArchived, archived)
 	committedErr := archiveCommittedWarning(instance, hookErr, cause)
 	m.warn().Printf("%v", committedErr)

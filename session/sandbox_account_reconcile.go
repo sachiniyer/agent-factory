@@ -50,9 +50,9 @@ import (
 // Convergence, not broadcast: each session pulls and pushes independently
 // under its own lock, the registry is the hub, and first committer wins. A
 // pull COMMIT is gated twice: the pulled bytes must look like a refresh of
-// this account — parse as the agent's format and carry the same account
-// identity as the registry copy (validatePulledCredential) — and the host
-// must still hold the live send licence (accountSendApplies, #7342). A host
+// this account — parse as the agent's format, keep its values' types, and
+// name the same account as the registry copy (validatePulledCredential) — and
+// the host must still hold the live send licence (accountSendApplies, #7342). A host
 // taken off the list keeps its read-back licence (accountSyncApplies) so its
 // copy stays reachable and removable, but commits nothing and gets nothing
 // new: once delisted, the only credential channel left is teardown.

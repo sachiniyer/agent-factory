@@ -8,8 +8,11 @@ package api
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 
+	"github.com/sachiniyer/agent-factory/apiclient"
+	"github.com/sachiniyer/agent-factory/apiproto"
 	"github.com/sachiniyer/agent-factory/daemon"
 	"github.com/sachiniyer/agent-factory/session"
 	"github.com/stretchr/testify/assert"
@@ -29,6 +32,24 @@ func TestCreateExitCodeMapsRefusalsTo2(t *testing.T) {
 		err := errors.New("create failed: " + lead + ": details here")
 		assert.Equal(t, 2, createExitCode(err), "lead %q must exit 2", lead)
 	}
+}
+
+// A remote create refusal arrives as an envelope code, not a message the
+// leads can match — the sandbox scrub replaces daemon-composed error text
+// with "the request was not accepted" while keeping error.code. The code
+// still maps to the documented exit 2, so a sandbox caller can tell a
+// refusal (never retry) from a transport failure (retry). Mirrors
+// TestMailExitCode_MapsRemoteOutcomeCodes: the same envelope shape maps to
+// 2 under both verbs.
+func TestCreateExitCode_MapsRemoteOutcomeCodes(t *testing.T) {
+	// The exact shape a sandbox-credentialed create refusal comes back as:
+	// the scrubbed message plus the mail_refusal code.
+	assert.Equal(t, 2, createExitCode(&apiclient.MailOutcomeError{
+		Code: apiproto.ErrorCodeMailRefusal, Message: "the request was not accepted"}))
+	// Wrapped the way remoteMutationError would leave it — errors.As must
+	// see through the wrap.
+	assert.Equal(t, 2, createExitCode(fmt.Errorf("af sessions create: %w", &apiclient.MailOutcomeError{
+		Code: apiproto.ErrorCodeMailRefusal, Message: "the request was not accepted"})))
 }
 
 func TestCreateExitCodeMapsUsageErrorTo2(t *testing.T) {

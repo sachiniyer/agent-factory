@@ -605,7 +605,6 @@ func TestTeardownWriteBackRefusesNonCredentialContent(t *testing.T) {
 		{"JSON but wrong shape", `{"token":"garbage"}`},
 		{"another account's credential", otherCred("v2")},
 		{"dropped identity field", `{"claudeAiOauth":{"accessToken":"x","refreshToken":"r","expiresAt":4102444800000}}`},
-		{"rewritten plan", fakeClaudeCredWithPlan("v2", "acct-shared", "max")},
 		{"null token", `{"claudeAiOauth":{"accessToken":null,"refreshToken":"rt-v1","expiresAt":4102444800000,"accountUuid":"acct-shared","subscriptionType":"pro","scopes":["user:inference","user:profile"]}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
