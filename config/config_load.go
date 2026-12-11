@@ -233,6 +233,20 @@ func LoadConfigReadOnly() (ReadOnlyConfigLoad, error) {
 	tomlPath := filepath.Join(configDir, TomlConfigFileName)
 	prettyTomlPath := prettyHomePath(tomlPath)
 
+	// Predict startup's secureAFHomeForPath refusal WITHOUT performing the chmod
+	// it predicts. loadConfig secures the default AF home (chmod 0700) before
+	// reading anything and refuses when that cannot be done; this read-only path
+	// did not, so `af config validate`/`af doctor` reported success on a home af
+	// refused to start on — a state this used to sail past the way a dangling
+	// link does, and for the same reason: a diagnostic that disagrees with the
+	// thing it diagnoses is worse than no diagnostic (#3660 review). Only the
+	// concrete default home is chmod-repaired at startup, so a custom home, a
+	// default-name symlink, or a missing home neither diverges nor is refused
+	// here — exactly the homes secureAFHomeForPath leaves alone.
+	if err := secureAFHomeRefusalForReadOnly(configDir); err != nil {
+		return ReadOnlyConfigLoad{Path: tomlPath}, err
+	}
+
 	// The same refusal the startup path makes, and for a sharper reason here: a
 	// dangling link reads as ENOENT, which this would report as Missing — so
 	// `af config validate` would exit 0 and `af doctor` would advise starting af

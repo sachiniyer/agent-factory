@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sachiniyer/agent-factory/config"
 	"github.com/spf13/cobra"
 )
 
@@ -316,3 +317,42 @@ func TestConfigValidateHelpDescribesAdvisorySuccess(t *testing.T) {
 		}
 	}
 }
+
+// TestConfigValidateSurfacesAHomeSecurityRefusalAsFailure pins the bug's
+// headline at the command: when LoadConfigReadOnly refuses — here a default AF
+// home af would refuse to secure at startup — `af config validate` must exit
+// non-zero with that error and must NOT print "config OK". Before the fix the
+// refusal state sailed past the read-only loader as a healthy config, so
+// validate printed "config OK" and exited 0 on a state af refused to start on.
+//
+// The refusal itself is unit-tested directly in package config (a real
+// foreign-owned home cannot be staged without a second user); this pins the
+// command wiring: a diagnostic refusal surfaces as a non-zero exit, not a
+// false OK.
+func TestConfigValidateSurfacesAHomeSecurityRefusalAsFailure(t *testing.T) {
+	prev := configValidateLoadReadOnly
+	configValidateLoadReadOnly = func() (config.ReadOnlyConfigLoad, error) {
+		return config.ReadOnlyConfigLoad{Path: "/home/x/.agent-factory/config.toml"},
+			&homeSecurityRefusal{msg: "failed to secure config directory: af would chmod /home/x/.agent-factory to 0700 at startup, but the current user does not own it"}
+	}
+	t.Cleanup(func() { configValidateLoadReadOnly = prev })
+
+	cmd := &cobra.Command{}
+	var out, errOut bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&errOut)
+	err := configValidateCmd.RunE(cmd, nil)
+	if err == nil {
+		t.Fatal("validate must FAIL (non-zero exit) when LoadConfigReadOnly refuses the home security state")
+	}
+	if strings.Contains(out.String(), "config OK") {
+		t.Errorf("validate must not print OK for a state af refuses to start on, got stdout: %q", out.String())
+	}
+}
+
+// homeSecurityRefusal is a stand-in error for the refusal LoadConfigReadOnly now
+// returns for an unsecureable default AF home, so this test does not depend on
+// the production error wording or on staging a foreign-owned home.
+type homeSecurityRefusal struct{ msg string }
+
+func (e *homeSecurityRefusal) Error() string { return e.msg }
