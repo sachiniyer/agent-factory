@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -116,6 +117,30 @@ func TestGitCredential_AnswersASessionAnotherSessionCreatedOnAHook(t *testing.T)
 	code, got, msg = pf.ask(t, secret, "https", "github.com", "owner/repo.git")
 	requireRefused(t, code, got, msg, refusePushSandboxCreated)
 	assert.False(t, pf.mgr.pushEligible(child))
+}
+
+// A live row's OWN pre-archive push is what the route answers (#8298): the
+// archive raises BeginArchive's OpArchiving fence BEFORE the push runs, and
+// that fence composes to the same Deleting a kill does — so until the gate
+// admitted the op, the session's own archive push was refused as not-live.
+// The killing row's identical composed projection stays refused.
+func TestGitCredential_AnswersWhileItsOwnArchiveIsInFlight(t *testing.T) {
+	t.Run("hook sandbox", func(t *testing.T) {
+		pf := newPushFixture(t)
+		pf.placeHook("me", "ref-me")
+		pf.licenseHooks(t, true)
+		require.NoError(t, pf.me.Transition(session.BeginArchive()))
+		require.Equal(t, session.Deleting, pf.me.GetStatus(),
+			"precondition: the in-flight archive composes to the same Deleting a kill does")
+		code, got, msg := pf.askOwn(t)
+		requireAnswered(t, code, got, msg)
+	})
+	t.Run("listed host", func(t *testing.T) {
+		pf := newPushFixture(t)
+		require.NoError(t, pf.me.Transition(session.BeginArchive()))
+		code, got, msg := pf.askOwn(t)
+		requireAnswered(t, code, got, msg)
+	})
 }
 
 // Access ends with the session: a hook session's callback answers nothing once
@@ -454,4 +479,59 @@ func TestSandboxScopedCreate_TheCreateStampOutlivesTheLicenceFlip(t *testing.T) 
 			}
 		})
 	}
+}
+
+// The #8298 reproduction end to end: `af sessions archive --push` on a hook
+// sandbox asks for the lent credential WHILE the archive fence stands — the
+// push runs inside the sandbox under OpArchiving, which composes to Deleting —
+// and the archive must complete: branch pushed, sandbox reaped, row committed
+// Archived. Before the gate admitted the op, the ask came back refusePushNotLive
+// and the whole archive failed at its push.
+func TestArchiveRemoteSession_AHookSessionWithPushLendingArchives(t *testing.T) {
+	pf := newPushFixture(t)
+	pf.licenseHooks(t, true)
+
+	var archiveCalls, killCalls atomic.Int32
+	var askErr atomic.Value // string: what the in-sandbox push got from the route
+	var hookSecret string   // minted for the instance once it registers; read at request time
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/agent/archive":
+			archiveCalls.Add(1)
+			// The pre-archive push's credential ask, issued exactly as the
+			// in-sandbox helper issues it: over the session's own forward,
+			// while the archive fence it sits inside stands.
+			code, _, msg := pf.ask(t, hookSecret, "https", "github.com", "owner/repo.git")
+			if code != http.StatusOK {
+				askErr.Store(msg)
+				http.Error(w, "the push was refused its lent credential", http.StatusInternalServerError)
+				return
+			}
+			writeSandboxProbeEnvelope(w, map[string]any{"branch": "af/hook-lane"})
+		case "/v1/agent/kill":
+			killCalls.Add(1)
+			writeSandboxProbeEnvelope(w, struct{}{})
+		default:
+			http.Error(w, "unexpected path "+r.URL.Path, http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	inst, _, reap := registerStartedRemoteWithReap(t, pf.mgr, pf.repoA, pf.me.Path, "hook-lane", srv.URL, session.Ready)
+	pf.placeHook("hook-lane", "ref-hook-lane")
+	secret, err := pf.mgr.sandboxTokens.mint(inst.ID)
+	require.NoError(t, err)
+	hookSecret = secret
+	pf.giveForward(hookSecret, "ref-hook-lane")
+
+	archivedPath, archived, err := pf.mgr.ArchiveSession(ArchiveSessionRequest{Title: "hook-lane", RepoID: pf.repoA, Push: true})
+	require.NoError(t, err)
+	assert.Empty(t, askErr.Load(), "the credential ask inside the archive was refused")
+	assert.Equal(t, "af/hook-lane", archivedPath, "the pushed branch is the remote archive's location")
+	assert.Equal(t, session.Archived, archived.Status)
+	assert.Equal(t, int32(1), archiveCalls.Load(), "the pre-archive push ran")
+	assert.Equal(t, int32(1), pf.tokenReads.Load(), "the lent credential was minted for the push")
+	assert.Equal(t, int32(1), killCalls.Load())
+	assert.Equal(t, 1, reap.count(), "the sandbox was reaped after the push landed")
 }

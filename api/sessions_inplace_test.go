@@ -67,7 +67,7 @@ func TestSessionsCreate_HereSetsInPlace(t *testing.T) {
 		{name: "plain", wantInPlace: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+			useTempConfig(t)
 			silenceStdio(t)
 
 			repoRoot := filepath.Join(t.TempDir(), "repo")
@@ -105,7 +105,7 @@ func TestSessionsCreate_HereSetsInPlace(t *testing.T) {
 }
 
 func TestSessionsCreateAcceptsAmpProgram(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	silenceStdio(t)
 
 	repoRoot := filepath.Join(t.TempDir(), "repo")
@@ -142,7 +142,7 @@ func TestSessionsCreateAcceptsAmpProgram(t *testing.T) {
 // --repo flag, cwd not a repo) must fail with a message that names --here and
 // the git-repo requirement rather than a generic create failure.
 func TestSessionsCreate_HereOutsideRepoErrors(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	silenceStdio(t)
 
 	// Run from a directory that is not a git repository.
@@ -174,7 +174,7 @@ func TestSessionsCreate_HereOutsideRepoErrors(t *testing.T) {
 }
 
 func TestSessionsCreatePreflightErrorSkipsDaemon(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	// See setSessionsCreateFlags: run the create sessionless.
 	t.Setenv("TMUX", "")
 	silenceStdio(t)

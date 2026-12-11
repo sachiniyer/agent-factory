@@ -135,7 +135,7 @@ func TestSessionsCreate_ArchivedRowReachesDaemon(t *testing.T) {
 	// End-to-end: `af sessions create <title>` over a title held only by an
 	// archived session must NOT abort at the pre-check, and must reach the
 	// daemon so it can rename the archived row aside and allow reuse.
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	silenceStdio(t)
 
 	repoRoot := filepath.Join(t.TempDir(), "repo")
@@ -180,7 +180,7 @@ func TestSessionsCreate_ArchivedRowReachesDaemon(t *testing.T) {
 func TestSessionsCreate_LiveRowStillAbortsBeforeDaemon(t *testing.T) {
 	// No regression: a title held by a live session must still abort at the
 	// pre-check with "already exists" and never reach the daemon.
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	silenceStdio(t)
 
 	repoRoot := filepath.Join(t.TempDir(), "repo")
