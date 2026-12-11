@@ -2,6 +2,7 @@ package git
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -101,7 +102,19 @@ func (g *GitWorktree) SnapshotAndPushBranch() (string, error) {
 	// rather than `all` because we only need that boolean: `normal` reports an
 	// untracked directory as one `?? dir/` entry instead of walking every file
 	// beneath it, which is the same answer for less work on a big tree.
-	status, err := g.runGitCommand(g.worktreePath, "status", "--porcelain", "--untracked-files=normal")
+	// An adopted seed's image can carry ignore rules af never wrote — a
+	// shipped .gitignore or the image builder's own — so a session file that
+	// merely MATCHES them would be invisible without --ignored, never reach
+	// the add below, and die with the workspace (#8262 delta P2.1).
+	// `traditional` keeps ignored dirs collapsed to one `!! dir/` entry —
+	// the boolean the gate needs without walking every file. A non-seeded
+	// worktree's ignore rules are the user's own intent, so the plain probe
+	// stands there.
+	statusArgs := []string{"status", "--porcelain", "--untracked-files=normal"}
+	if g.seededWorkspace {
+		statusArgs = append(statusArgs, "--ignored=traditional")
+	}
+	status, err := g.runGitCommand(g.worktreePath, statusArgs...)
 	if err != nil {
 		return "", g.annotateGitWriteError(fmt.Errorf("failed to check worktree status before archive push: %w", err), probeDir)
 	}
@@ -110,17 +123,29 @@ func (g *GitWorktree) SnapshotAndPushBranch() (string, error) {
 		// created is user content and must be snapshotted like everything
 		// else — filtering probe-shaped names out of `add` would silently
 		// drop a user file whose only sin is its name (#5295 review).
-		if _, err := g.runGitCommand(g.worktreePath, "add", "-A"); err != nil {
+		// `add -Af` in the seeded arm: files matching image ignore rules are
+		// staged too — the baseline unstage below separates baked outputs
+		// from session work by content, so nothing the session wrote can
+		// hide behind an image rule.
+		addArgs := []string{"add", "-A"}
+		if g.seededWorkspace {
+			addArgs = []string{"add", "-Af"}
+		}
+		if _, err := g.runGitCommand(g.worktreePath, addArgs...); err != nil {
 			return "", g.annotateGitWriteError(fmt.Errorf("failed to stage uncommitted work before archive push: %w", err), probeDir)
 		}
-		// A seeded workspace's `add -A` also swept up the IMAGE's untracked
+		// A seeded workspace's `add -Af` also swept up the IMAGE's untracked
 		// outputs — the snapshot's baked node_modules/dist (and anything else
 		// .gitignore never covered, possibly baked secrets). Those belong to
 		// the provisioner's image, not to this session's branch on origin:
 		// unstage the recorded at-adoption baseline before committing so it is
-		// never published (#5571 W11 review). A missing baseline — a seed
+		// never published (#5571 W11 review). The baseline is content-aware:
+		// only paths whose bytes still hash to the recorded image value are
+		// unstaged — a session edit to an image-shipped file stays staged as
+		// work to snapshot (#8262 delta P2.3). A missing baseline — a seed
 		// adopted before the marker existed — keeps everything staged, which
-		// is the old behavior rather than a new refusal.
+		// is the old behavior rather than a new refusal; a baseline with no
+		// sibling hash manifest (pre-P2.3 adoption) unstages every path.
 		//
 		// GIT_LITERAL_PATHSPECS=1 because baseline entries are FILENAMES, not
 		// pathspecs: a baked `deps[1].tgz` otherwise glob-matches `deps1.tgz`
@@ -128,11 +153,18 @@ func (g *GitWorktree) SnapshotAndPushBranch() (string, error) {
 		// image, silently dropping it from the snapshot commit.
 		if g.seededWorkspace {
 			if baseline := g.seedUntrackedBaselinePath(); baseline != "" {
+				unchanged, err := g.seedBaselineUnchangedPaths(baseline)
+				if err != nil {
+					return "", g.annotateGitWriteError(fmt.Errorf("failed to compare the seed's untracked baseline against current content: %w", err), probeDir)
+				}
 				env := append(g.gitCommandEnvironment(), "GIT_LITERAL_PATHSPECS=1")
-				if _, err := g.runGitCommandContextWithEnvironment(
-					context.Background(), g.worktreePath, env,
-					"reset", "-q", "--pathspec-from-file="+baseline, "--pathspec-file-nul"); err != nil {
-					return "", g.annotateGitWriteError(fmt.Errorf("failed to exclude the seed's pre-existing untracked files from the archive snapshot: %w", err), probeDir)
+				for off := 0; off < len(unchanged); off += 200 {
+					end := min(off+200, len(unchanged))
+					args := append([]string{"reset", "-q", "--"}, unchanged[off:end]...)
+					if _, err := g.runGitCommandContextWithEnvironment(
+						context.Background(), g.worktreePath, env, args...); err != nil {
+						return "", g.annotateGitWriteError(fmt.Errorf("failed to exclude the seed's pre-existing untracked files from the archive snapshot: %w", err), probeDir)
+					}
 				}
 			}
 		}
@@ -228,6 +260,68 @@ func (g *GitWorktree) seedUntrackedBaselinePath() string {
 		return ""
 	}
 	return baseline
+}
+
+// seedBaselineUnchangedPaths reduces a recorded untracked baseline to the
+// paths whose current content is still exactly what the image carried. The
+// sibling hash manifest (`<baseline>` + "-hashes" — one `git hash-object`
+// line per baseline path, same order) is the comparison: a path whose bytes
+// now hash differently was edited by the session, and work like that must
+// stay staged for the snapshot commit rather than be unstaged as a baked
+// output. Missing hashes (a seed adopted before the manifest existed)
+// unstage everything — the pre-manifest behavior. A path that can no longer
+// be hashed — deleted by the session, unreadable — also stays staged:
+// biasing toward archiving beats losing work on an uncertain answer.
+func (g *GitWorktree) seedBaselineUnchangedPaths(baseline string) ([]string, error) {
+	raw, err := os.ReadFile(baseline)
+	if err != nil {
+		return nil, err
+	}
+	paths := strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00")
+	hashesRaw, err := os.ReadFile(baseline + "-hashes")
+	if errors.Is(err, os.ErrNotExist) {
+		return paths, nil // adopted before the hash manifest existed
+	}
+	if err != nil {
+		return nil, err
+	}
+	recorded := strings.Split(strings.TrimSpace(string(hashesRaw)), "\n")
+	unchanged := make([]string, 0, len(paths))
+	const chunk = 200
+	for off := 0; off < len(paths); off += chunk {
+		end := off + chunk
+		if end > len(paths) {
+			end = len(paths)
+		}
+		if off >= len(recorded) {
+			break // paths beyond the manifest's count stay staged
+		}
+		args := append([]string{"hash-object", "--"}, paths[off:end]...)
+		out, err := g.runGitCommand(g.worktreePath, args...)
+		if err == nil {
+			got := strings.Split(strings.TrimSpace(out), "\n")
+			if len(got) == end-off {
+				for i, h := range got {
+					if strings.TrimSpace(h) == strings.TrimSpace(recorded[off+i]) {
+						unchanged = append(unchanged, paths[off+i])
+					}
+				}
+				continue
+			}
+		}
+		// A batch can fail on one deleted file — isolate per path so the
+		// rest still unstage and the missing file's deletion stays staged.
+		for i, p := range paths[off:end] {
+			if off+i >= len(recorded) {
+				break
+			}
+			h, e := g.runGitCommand(g.worktreePath, "hash-object", "--", p)
+			if e == nil && strings.TrimSpace(h) == strings.TrimSpace(recorded[off+i]) {
+				unchanged = append(unchanged, p)
+			}
+		}
+	}
+	return unchanged, nil
 }
 
 func (g *GitWorktree) revParse(rev string) string {

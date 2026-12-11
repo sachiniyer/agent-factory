@@ -403,6 +403,14 @@ const SeedLeaseFileName = "af-seed-lease"
 // secrets) to origin.
 const SeedUntrackedBaselineName = "af-seed-untracked"
 
+// SeedUntrackedHashesName is the sibling manifest the adopt writes next to
+// the baseline: one LF-separated `git hash-object` line per baseline path,
+// in the same order. Archive unstages only baseline entries whose content
+// still hashes the same — a session edit to an image-shipped file is work
+// to snapshot, not a baked output to hide. Absent on seeds adopted before
+// it existed, where every baseline path still counts as unchanged.
+const SeedUntrackedHashesName = "af-seed-untracked-hashes"
+
 // BranchCreatedByUs returns true if this session created the underlying
 // branch (rather than reusing a pre-existing one). Cleanup() uses this to
 // decide whether it is safe to delete the branch.

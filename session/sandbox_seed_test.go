@@ -1,6 +1,7 @@
 package session
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -531,9 +532,12 @@ func TestAdoptWorkspaceSeedRefusesUncommittedChanges(t *testing.T) {
 	}
 	err := w.adoptWorkspaceSeed(time.Minute, 10*time.Second)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "has uncommitted changes")
+	assert.Contains(t, err.Error(), "uncommitted changes")
+	var fb *seedFallbackError
+	assert.True(t, errors.As(err, &fb),
+		"a dirty seed is a legitimate-but-unusable state — the provisioner gets the clone")
 	assert.Equal(t, before, gitIn(t, seed, "rev-parse", "HEAD"),
-		"a refused seed is left exactly as found")
+		"a declined seed is left exactly as found")
 	assert.Empty(t, w.seedPath)
 }
 
@@ -776,7 +780,10 @@ func TestAdoptWorkspaceSeedRefusesMissingAndRelativePaths(t *testing.T) {
 	}
 	err := w.adoptWorkspaceSeed(time.Minute, 10*time.Second)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "does not exist")
+	assert.Contains(t, err.Error(), "no longer exists")
+	var fb *seedFallbackError
+	assert.True(t, errors.As(err, &fb),
+		"a seed the image rotated away gets the clone, not a failed provision")
 
 	w.spec.WorkspaceSeed = "relative/seed"
 	err = w.adoptWorkspaceSeed(time.Minute, 10*time.Second)
@@ -820,18 +827,26 @@ func TestWorkspaceSeedCheckVerdictRefusals(t *testing.T) {
 		name     string
 		verdict  string
 		contains string
+		fallback bool
 	}{
-		{"missing", "MISSING\n", "does not exist"},
-		{"not a directory", "NOTDIR\n", "is not a directory"},
-		{"not a work tree", "NOTREPO\n", "is not a git working tree"},
-		{"not the root", "NOTROOT /srv/seed\n", "checkout's root"},
-		{"not the root, no root", "NOTROOT\n", "checkout's root"},
-		{"unwritable", "NOWRITE\n", "is not writable"},
-		{"leased, named", "LEASED siyer/other-session\n", "already adopted by the live session on branch \"siyer/other-session\""},
-		{"leased, unnamed", "LEASED\n", "already adopted by a live session"},
-		{"no origin", "NOORIGIN\n", "has no origin remote"},
-		{"dirty", "DIRTY\n", "has uncommitted changes"},
-		{"garbled", "all your base\n", "was not understood"},
+		{"missing", "MISSING\n", "no longer exists", true},
+		{"not a directory", "NOTDIR\n", "is not a directory", false},
+		{"not a work tree", "NOTREPO\n", "is not a git working tree", false},
+		{"not the root", "NOTROOT /srv/seed\n", "checkout's root", false},
+		{"not the root, no root", "NOTROOT\n", "checkout's root", false},
+		{"unwritable", "NOWRITE\n", "is not writable", false},
+		{"leased, named", "LEASED siyer/other-session\n", "already adopted by the live session on branch \"siyer/other-session\"", true},
+		{"leased, unnamed", "LEASED\n", "already adopted by a live session", true},
+		{"no origin", "NOORIGIN\n", "no origin remote", true},
+		{"dirty", "DIRTY\n", "uncommitted changes", true},
+		{"linked worktree", "LINKED a linked worktree or redirected gitdir\n", "linked worktree", true},
+		{"alternates", "ALTERNATES an objects/info/alternates\n", "objects/info/alternates", true},
+		{"shallow", "SHALLOW a shallow clone\n", "shallow clone", true},
+		{"mid-operation", "MIDOP a mid-operation state\n", "mid-operation", true},
+		{"submodule", "SUBMODULE an initialized .git/modules tree\n", ".git/modules", true},
+		{"sparse", "SPARSE skip-worktree entries in the index\n", "skip-worktree", true},
+		{"symref", "SYMREF a symbolic ref in the snapshot\n", "symbolic ref", true},
+		{"garbled", "all your base\n", "was not understood", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -840,6 +855,12 @@ func TestWorkspaceSeedCheckVerdictRefusals(t *testing.T) {
 			assert.Contains(t, err.Error(), tc.contains)
 			assert.Contains(t, err.Error(), "/workspace/detail",
 				"every refusal names the seed path it was asked about")
+			var fb *seedFallbackError
+			assert.Equal(t, tc.fallback, errors.As(err, &fb),
+				"fallback semantics: only the clone-worthy states return seedFallbackError")
+			if tc.fallback {
+				assert.Contains(t, err.Error(), "falling back to a clean clone")
+			}
 		})
 	}
 }
@@ -1008,8 +1029,9 @@ func seedPipelineSpec() ProvisionSpec {
 }
 
 // scriptRunsAClone reports whether a provision script invokes `git clone` —
-// looking only at command lines, so a shell comment that mentions cloning
-// (the adopt script explains itself in clone terms) cannot read as a clone.
+// looking only at command lines, so a shell comment or a quoted decline
+// reason that mentions cloning (the probe and adopt scripts explain
+// themselves in clone terms) cannot read as a clone.
 func scriptRunsAClone(script string) bool {
 	for _, line := range strings.Split(script, "\n") {
 		line = strings.TrimSpace(line)
@@ -1019,7 +1041,7 @@ func scriptRunsAClone(script string) bool {
 		if i := strings.Index(line, " #"); i >= 0 {
 			line = line[:i]
 		}
-		if strings.Contains(line, "clone ") {
+		if strings.Contains(line, "git ") && strings.Contains(line, " clone ") {
 			return true
 		}
 	}
@@ -1063,13 +1085,10 @@ func TestHookProvisionRefusesUnadoptableSeeds(t *testing.T) {
 		seed        string
 		errContains string
 	}{
-		{"missing path", "MISSING\n", "/workspace/detail", "does not exist"},
 		{"relative path", "", "workspace/detail", "not a clean absolute path"},
-		{"dirty seed", "DIRTY\n", "/workspace/detail", "has uncommitted changes"},
+		{"not a directory", "NOTDIR\n", "/workspace/detail", "is not a directory"},
 		{"not a work tree", "NOTREPO\n", "/workspace/detail", "is not a git working tree"},
 		{"unwritable", "NOWRITE\n", "/workspace/detail", "is not writable"},
-		{"leased seed", "LEASED siyer/other\n", "/workspace/detail", "already adopted by the live session"},
-		{"no origin", "NOORIGIN\n", "/workspace/detail", "has no origin remote"},
 		{"origin mismatch", "OK git@gitlab.com:acme/widgets.git\n", "/workspace/detail", "not this session's origin"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1090,10 +1109,11 @@ func TestHookProvisionRefusesUnadoptableSeeds(t *testing.T) {
 	}
 }
 
-// Seed state af cannot cheaply prove safe is never sanitized piecemeal: the
-// check's SUBMODULE/SPARSE/SYMREF verdicts decline into the cold clone the record
-// would have produced anyway — the provision succeeds, the adopt never
-// runs, and the workspace is af's own clone.
+// A seed is only an optimisation: any verdict naming state af cannot cheaply
+// prove safe — the whole decline probe — or a legitimate-but-unusable answer
+// (missing, dirty, no origin, another session's live lease) declines into the
+// cold clone the record would have produced anyway: the provision succeeds,
+// the adopt never runs, and the workspace is af's own clone.
 func TestHookProvisionFallsBackToCloneOnADeclinedSeed(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -1102,6 +1122,14 @@ func TestHookProvisionFallsBackToCloneOnADeclinedSeed(t *testing.T) {
 		{"submodule state", "SUBMODULE an initialized .git/modules tree\n"},
 		{"sparse index", "SPARSE skip-worktree entries in the index (a sparse checkout)\n"},
 		{"symbolic ref", "SYMREF a symbolic ref in the snapshot\n"},
+		{"linked worktree", "LINKED a linked worktree or redirected gitdir\n"},
+		{"alternates", "ALTERNATES an objects/info/alternates\n"},
+		{"shallow clone", "SHALLOW a shallow clone\n"},
+		{"mid-operation", "MIDOP a mid-operation state (merge, cherry-pick or rebase in progress)\n"},
+		{"missing", "MISSING\n"},
+		{"dirty", "DIRTY\n"},
+		{"no origin", "NOORIGIN\n"},
+		{"leased", "LEASED siyer/other\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, pipe := newSeedPipeline(t, seedPipelineSpec(), tc.verdict)

@@ -54,6 +54,12 @@ func TestAdoptScriptScrubsEveryExecSurface(t *testing.T) {
 		"^160000 ", "ls-tree -r", "$cdir/modules", "ls-files -t",
 		"resolves to a directory", `find "$cdir/refs"`, `ref: `,
 		"SYMREF", "refs/remotes/origin/HEAD",
+		"LINKED", "$d/.git", "$gd/commondir",
+		"ALTERNATES", "objects/info/alternates",
+		"SHALLOW", "$cdir/shallow",
+		"MIDOP", "MERGE_HEAD", "rebase-merge",
+		"af-seed-untracked-hashes", "hash-object --",
+		"info/exclude", "info/attributes",
 	} {
 		assert.Contains(t, s, want)
 	}
@@ -62,6 +68,8 @@ func TestAdoptScriptScrubsEveryExecSurface(t *testing.T) {
 		"status --porcelain -uno", "$decline_kind $decline_why", "$cdir/modules",
 		"ls-files -s", "^160000 ", "HEAD:.gitmodules", "ls-files -t",
 		`find "$cdir/refs"`, `ref: `,
+		"$d/.git", "$gd/commondir", "objects/info/alternates", "$cdir/shallow",
+		"MERGE_HEAD", "info/exclude",
 	} {
 		assert.Contains(t, check, want)
 	}
@@ -110,8 +118,11 @@ func TestAdoptWorkspaceSeedLeaseRefusesSecondAdopt(t *testing.T) {
 	err = w2.adoptWorkspaceSeed(time.Minute, 10*time.Second)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "already adopted by the live session on branch \"siyer/w11-seed\"")
+	var fb *seedFallbackError
+	assert.True(t, errors.As(err, &fb),
+		"a live session's workspace is untouchable — but the second provisioner gets the clone, not a failure")
 	assert.Len(t, shell.scripts, 1,
-		"a leased seed is refused at the check — the adopt never runs")
+		"a leased seed is declined at the check — the adopt never runs")
 	assert.Empty(t, w2.seedPath)
 	assert.False(t, w2.seedLeaseHeld,
 		"a refused claim owns no lease — its reap must not release the holder's")
@@ -138,9 +149,61 @@ func TestAdoptWorkspaceSeedRefusesAPreLeasedSeed(t *testing.T) {
 	err := w.adoptWorkspaceSeed(time.Minute, 10*time.Second)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "other/session")
+	var fb *seedFallbackError
+	assert.True(t, errors.As(err, &fb), "a held lease is a clone-fallback decline, not a failed provision")
 	assert.Empty(t, w.seedPath)
 	assert.False(t, w.seedLeaseHeld,
-		"refused at the check — this attempt owns no lease")
+		"declined at the check — this attempt owns no lease")
+}
+
+// A lease planted in the check-to-adopt window hits the script's own
+// noclobber claim — the same clone-fallback decline at the second gate, with
+// one difference: the planted lease names the OTHER session, so it must stay
+// put (seed_decline's rm is for this attempt's own claim only).
+func TestAdoptWorkspaceSeedLeaseRaceStillFallsBack(t *testing.T) {
+	origin, _, seed := newSeedRepo(t)
+	gd := gitIn(t, seed, "rev-parse", "--absolute-git-dir")
+	lease := filepath.Join(gd, "af-seed-lease")
+
+	shell := &leasePlantingShell{lease: lease, holder: "other/session\n"}
+	w := &sandboxWorkspace{
+		shell: shell,
+		spec: ProvisionSpec{
+			CloneURL:      origin,
+			WorkspaceSeed: seed,
+			Branch:        "siyer/w11-seed",
+		},
+	}
+	err := w.adoptWorkspaceSeed(time.Minute, 10*time.Second)
+	require.Error(t, err)
+	var fb *seedFallbackError
+	assert.True(t, errors.As(err, &fb),
+		"losing the lease race falls back to the clone like a held lease does")
+	assert.Contains(t, err.Error(), "already leased to a live session")
+	assert.False(t, w.seedLeaseHeld,
+		"the failed claim owns no lease — the reap must not release the holder's")
+	content, rerr := os.ReadFile(lease)
+	require.NoError(t, rerr, "the winning session's lease is left alone")
+	assert.Equal(t, "other/session\n", string(content))
+}
+
+// leasePlantingShell plants a lease after the FIRST remote command — the
+// check — so the adopt's noclobber claim meets a lease the check did not
+// see: the check-to-adopt race window made concrete.
+type leasePlantingShell struct {
+	localShell
+	lease   string
+	holder  string
+	planted bool
+}
+
+func (s *leasePlantingShell) Run(timeout time.Duration, script string, stdin io.Reader, combined bool) ([]byte, error) {
+	out, err := s.localShell.Run(timeout, script, stdin, combined)
+	if !s.planted {
+		s.planted = true
+		_ = os.WriteFile(s.lease, []byte(s.holder), 0o644)
+	}
+	return out, err
 }
 
 // A failure AFTER the lease claim still owns the lease: the refusal line is
@@ -395,6 +458,59 @@ func TestAdoptWorkspaceSeedDeclinesSubmoduleState(t *testing.T) {
 			},
 			"symbolic ref",
 		},
+		{
+			// A .git FILE is a linked worktree: its repo metadata lives in
+			// the parent's gitdir and is shared with every sibling — the
+			// scrub and repoint would rewrite state af does not own. The
+			// seed IS the linked worktree here.
+			"linked worktree (.git file)",
+			func(t *testing.T, seed string) {
+				parent := filepath.Dir(seed)
+				wtp := filepath.Join(parent, "wtp")
+				gitIn(t, parent, "init", "-q", "-b", "main", "wtp")
+				gitIn(t, wtp, "config", "user.email", "t@t")
+				gitIn(t, wtp, "config", "user.name", "t")
+				gitIn(t, wtp, "commit", "-qm", "x", "--allow-empty")
+				require.NoError(t, os.RemoveAll(seed))
+				gitIn(t, wtp, "worktree", "add", seed)
+			},
+			"linked worktree",
+		},
+		{
+			// objects/info/alternates borrows another repo's object store —
+			// gone on a re-imaged host, it kills local-object reads
+			// mid-session.
+			"objects alternates",
+			func(t *testing.T, seed string) {
+				gd := gitIn(t, seed, "rev-parse", "--absolute-git-dir")
+				require.NoError(t, os.MkdirAll(filepath.Join(gd, "objects", "info"), 0o755))
+				require.NoError(t, os.WriteFile(
+					filepath.Join(gd, "objects", "info", "alternates"),
+					[]byte("/other/repo/objects\n"), 0o644))
+			},
+			"objects/info/alternates",
+		},
+		{
+			// A --depth clone's fetch/push semantics diverge from a cold
+			// clone's — the adopted workspace would behave unlike the
+			// clone it replaced.
+			"shallow clone",
+			func(t *testing.T, seed string) {
+				gd := gitIn(t, seed, "rev-parse", "--absolute-git-dir")
+				require.NoError(t, os.WriteFile(filepath.Join(gd, "shallow"), []byte("deadbeef\n"), 0o644))
+			},
+			"shallow clone",
+		},
+		{
+			// An in-flight merge marker would steer the agent's first
+			// commit — mid-op state is not a workspace af can claim.
+			"merge in progress",
+			func(t *testing.T, seed string) {
+				gd := gitIn(t, seed, "rev-parse", "--absolute-git-dir")
+				require.NoError(t, os.WriteFile(filepath.Join(gd, "MERGE_HEAD"), []byte("deadbeef\n"), 0o644))
+			},
+			"mid-operation state",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var origin, seed string
@@ -590,6 +706,19 @@ func TestAdoptWorkspaceSeedRecordsUntrackedBaseline(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, ".gitignore\x00baked.js\x00ignored/x\x00node_modules/dep/index.js\x00", string(raw),
 		"the NUL-separated untracked set — ignored paths are baseline content too")
+
+	// The sibling hash manifest parallels the baseline one LF-separated
+	// hash-object line per path — the archive unstages only paths whose
+	// content still matches what the image carried.
+	hashesRaw, err := os.ReadFile(filepath.Join(gd, "af-seed-untracked-hashes"))
+	require.NoError(t, err)
+	hashes := strings.Split(strings.TrimSpace(string(hashesRaw)), "\n")
+	paths := strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00")
+	require.Len(t, hashes, len(paths), "one recorded hash per baseline path, same order")
+	for i, p := range paths {
+		assert.Equal(t, strings.TrimSpace(gitIn(t, seed, "hash-object", p)), hashes[i],
+			"the manifest records each path's at-adoption content hash")
+	}
 }
 
 // The checkout's .git/hooks is image content too: an executable hook planted

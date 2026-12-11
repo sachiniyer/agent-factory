@@ -183,6 +183,106 @@ func TestSnapshotAndPushBranchSeededBaselineIsLiteralNotGlob(t *testing.T) {
 		strings.TrimSpace(runGitOut(t, repo, "log", "-1", "--format=%s")))
 }
 
+// The baseline is content-aware (delta P2.3): a path whose bytes still hash
+// to the recorded image value is a baked output and unstages, but a session
+// EDIT to an image-shipped file is work — it stays staged and is snapshotted.
+// A baseline path the session deleted stays staged too: biasing toward
+// archiving beats losing work on an uncertain answer.
+func TestSnapshotAndPushBranchSeededBaselineContentAware(t *testing.T) {
+	repo, gw := seededCheckoutForTest(t, "sess/contentaware")
+	gd := seedGitDir(t, repo)
+
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "untouched.js"), []byte("// image\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "edited.js"), []byte("// image\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "removed.js"), []byte("// image\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(gd, SeedUntrackedBaselineName),
+		[]byte("untouched.js\x00edited.js\x00removed.js\x00"), 0o600))
+	hashes := ""
+	for _, p := range []string{"untouched.js", "edited.js", "removed.js"} {
+		hashes += strings.TrimSpace(runGitOut(t, repo, "hash-object", p)) + "\n"
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(gd, SeedUntrackedHashesName), []byte(hashes), 0o600))
+
+	// The session edits one baseline file and deletes another.
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "edited.js"), []byte("// session edit\n"), 0o644))
+	require.NoError(t, os.Remove(filepath.Join(repo, "removed.js")))
+
+	bare := filepath.Join(t.TempDir(), "origin.git")
+	runGit(t, repo, "clone", "--bare", "--quiet", repo, bare)
+	runGit(t, repo, "remote", "add", "origin", bare)
+
+	got, err := gw.SnapshotAndPushBranch()
+	require.NoError(t, err)
+	pushed := strings.TrimSpace(runGitOut(t, bare, "rev-parse", "refs/heads/"+got))
+	tree := runGitOut(t, bare, "ls-tree", "-r", "--name-only", pushed)
+	assert.NotContains(t, tree, "untouched.js", "content-identical to the image: still a baked output")
+	assert.Contains(t, tree, "edited.js",
+		"a session edit to an image file is work — it must be snapshotted")
+	assert.NotContains(t, tree, "removed.js",
+		"an unhashable baseline path stays staged — a no-op for a deleted file, and it must not break the batch's other paths")
+	assert.Equal(t, "// session edit",
+		strings.TrimSpace(runGitOut(t, bare, "show", pushed+":edited.js")),
+		"the pushed file carries the session's content, not the image's")
+	assert.Equal(t, archiveSnapshotMessage,
+		strings.TrimSpace(runGitOut(t, repo, "log", "-1", "--format=%s")))
+}
+
+// A baseline with no sibling hash manifest is a pre-P2.3 adoption: every
+// recorded path unstages exactly as before.
+func TestSnapshotAndPushBranchSeededBaselineNoHashManifest(t *testing.T) {
+	repo, gw := seededCheckoutForTest(t, "sess/nomanifest")
+	gd := seedGitDir(t, repo)
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "baked.js"), []byte("// image\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(gd, SeedUntrackedBaselineName), []byte("baked.js\x00"), 0o600))
+	// The session edits the image file — with no manifest there is nothing to
+	// compare against, so the old all-or-nothing unstage stands.
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "baked.js"), []byte("// session edit\n"), 0o644))
+
+	bare := filepath.Join(t.TempDir(), "origin.git")
+	runGit(t, repo, "clone", "--bare", "--quiet", repo, bare)
+	runGit(t, repo, "remote", "add", "origin", bare)
+
+	got, err := gw.SnapshotAndPushBranch()
+	require.NoError(t, err)
+	pushed := strings.TrimSpace(runGitOut(t, bare, "rev-parse", "refs/heads/"+got))
+	tree := runGitOut(t, bare, "ls-tree", "-r", "--name-only", pushed)
+	assert.NotContains(t, tree, "baked.js",
+		"a pre-manifest baseline unstages every recorded path — the old behavior")
+}
+
+// A seed's image can carry ignore rules af never wrote (delta P2.1): a
+// session file that merely MATCHES the image's .gitignore is invisible to a
+// plain status probe and to `add -A` — it must still reach the snapshot.
+func TestSnapshotAndPushBranchSeededStagesIgnoredSessionFiles(t *testing.T) {
+	repo, gw := seededCheckoutForTest(t, "sess/ignored")
+	gd := seedGitDir(t, repo)
+
+	// The image ships a .gitignore covering dist/, and a baked dist output —
+	// recorded in the baseline so the image's own file still unstages.
+	require.NoError(t, os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("dist/\n"), 0o644))
+	runGit(t, repo, "add", ".gitignore")
+	runGit(t, repo, "commit", "-q", "-m", "image gitignore")
+	require.NoError(t, os.MkdirAll(filepath.Join(repo, "dist"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "dist", "image.js"), []byte("// baked\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(gd, SeedUntrackedBaselineName), []byte("dist/image.js\x00"), 0o600))
+
+	// The session writes its own file under the ignored dir.
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "dist", "app.js"), []byte("// session\n"), 0o644))
+
+	bare := filepath.Join(t.TempDir(), "origin.git")
+	runGit(t, repo, "clone", "--bare", "--quiet", repo, bare)
+	runGit(t, repo, "remote", "add", "origin", bare)
+
+	got, err := gw.SnapshotAndPushBranch()
+	require.NoError(t, err)
+	pushed := strings.TrimSpace(runGitOut(t, bare, "rev-parse", "refs/heads/"+got))
+	tree := runGitOut(t, bare, "ls-tree", "-r", "--name-only", pushed)
+	assert.Contains(t, tree, "dist/app.js",
+		"session work must not hide behind an image ignore rule")
+	assert.NotContains(t, tree, "dist/image.js",
+		"the image's own ignored output still unstages via the baseline")
+}
+
 // When every dirty path was already untracked at adoption, nothing remains
 // staged after the baseline exclusion — the push must still carry the
 // committed HEAD rather than fail on a nothing-to-commit snapshot.

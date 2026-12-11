@@ -203,7 +203,11 @@ type sandboxProvisioner struct {
 	// attempt claimed the seed's adoption lease. The reap releases the lease
 	// only under this flag — a same-named sibling refused at the check or at
 	// the adopt's own claim must leave the live holder's file alone.
+	// seedLeaseBranch is the branch the lease names, restored from the
+	// cleanup record after a daemon restart (the spec's Branch fields are
+	// empty there) — live provisioners leave it empty and derive from spec.
 	seedLeaseHeld      bool
+	seedLeaseBranch    string
 	persistIdentity    func(*Instance) error
 	remoteAddr         string
 	agentServerVersion string
@@ -515,6 +519,9 @@ func (p *sandboxProvisioner) provision() (ProvisionResult, error) {
 				CallbackReverse:    p.callbackReverse(),
 				AccountSyncHost:    p.accountSyncHost(),
 				PanePathDir:        p.panePathDir,
+				WorkspaceSeed:      p.spec.WorkspaceSeed,
+				SeedLeaseHeld:      p.seedLeaseHeld,
+				SeedLeaseBranch:    p.seedLeaseBranchOf(),
 			},
 		},
 		Endpoint: endpoint,
@@ -898,6 +905,9 @@ func (p *sandboxProvisioner) reapScript(nonce string) (script, expect string) {
 		leaseBranch := p.spec.Branch
 		if p.spec.RestoreBranch != "" {
 			leaseBranch = p.spec.RestoreBranch
+		}
+		if leaseBranch == "" {
+			leaseBranch = p.seedLeaseBranch
 		}
 		lease := "\"$sgd\"/" + git.SeedLeaseFileName
 		seedRelease = "; sgd=$(git -C " + shellQuote(p.spec.WorkspaceSeed) + " rev-parse --absolute-git-dir 2>/dev/null)" +

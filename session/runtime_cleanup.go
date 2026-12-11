@@ -88,6 +88,17 @@ type SandboxRuntimeCleanupData struct {
 	// the field, which teardown handles by removing nothing — the same
 	// pre-field leak posture as the reattach fields above.
 	PanePathDir string `json:"pane_path_dir,omitempty"`
+	// WorkspaceSeed, SeedLeaseHeld and SeedLeaseBranch carry the adopted
+	// seed's lease across a daemon restart (#8262 delta P3.5): the seed path
+	// the lease file lives under (re-resolved at reap), whether THIS
+	// provision actually claimed it, and the branch the lease names. The
+	// reap's release is gated on all three — without them a restarted daemon
+	// could only re-derive the branch from the spec, which a restored
+	// provisioner no longer holds, so the stale lease would refuse every
+	// later adoption. All absent on non-seeded rows and rows predating them.
+	WorkspaceSeed   string `json:"workspace_seed,omitempty"`
+	SeedLeaseHeld   bool   `json:"seed_lease_held,omitempty"`
+	SeedLeaseBranch string `json:"seed_lease_branch,omitempty"`
 }
 
 type DockerRuntimeCleanupData struct {
@@ -462,7 +473,10 @@ func restoreRuntimeCleanupWithAccount(title, backendType string, data *RuntimeCl
 			launchScript:       data.Sandbox.LaunchScript,
 			adoptPending:       data.Sandbox.AdoptPending,
 			panePathDir:        data.Sandbox.PanePathDir,
+			seedLeaseHeld:      data.Sandbox.SeedLeaseHeld,
+			seedLeaseBranch:    data.Sandbox.SeedLeaseBranch,
 		}
+		p.spec.WorkspaceSeed = data.Sandbox.WorkspaceSeed
 		p.restoreCallbackIdentity(data.Sandbox.CallbackRef, data.Sandbox.CallbackReverse)
 		p.launchAttempted = data.Sandbox.LaunchUnconfirmed
 		// A sandbox command names no listed entry's machine, so there is no target

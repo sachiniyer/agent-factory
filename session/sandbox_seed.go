@@ -31,22 +31,32 @@ import (
 //	NOORIGIN     — a work tree with no origin remote
 //	DIRTY        — tracked or staged changes; untracked files do not count
 //	SUBMODULE <r>— the seed carries submodule state <r>
-//	SPARSE <r>   — the index carries skip-worktree (sparse) state <r>
+//	SPARSE <r>   — the index carries bits that lie about content <r>
 //	SYMREF <r>   — a snapshot-planted symbolic ref <r>
+//	LINKED <r>   — a linked worktree (a .git file/symlink or commondir
+//	              indirection): the repo metadata is shared with a parent
+//	              the scrub and repoint must not rewrite <r>
+//	ALTERNATES <r>— objects/info/alternates borrows another repo's store <r>
+//	SHALLOW <r>  — a shallow clone: fetch/push depth diverges from a cold
+//	              clone's <r>
+//	MIDOP <r>    — a merge/cherry-pick/rebase is in progress <r>
 //	OK <u> [<u>] — a clean, writable work tree; the last fields are the seed's
 //	              origin URL and this session's clone URL, each resolved to its
 //	              canonical path on the host when it names a directory (a
 //	              symlinked /var must compare equal to its /private/var target)
 //
-// A verdict other than OK refuses the ADOPTION: a seed is the provisioner's
-// promise of a pristine snapshot checkout, so anything unexpected — a dirty
-// tree, a different origin, a path the user cannot write, a live sibling
-// session — means something is wrong on the host, and refusing beats adopting
-// it. SUBMODULE/SPARSE refuse differently: that state cannot be cheaply
-// proven safe, and a seed is only an optimisation, so the provision falls
-// back to the cold clone instead of sanitizing it piecemeal.
-// Git's own diagnostics go to stderr, which the caller folds into the error
-// rather than discarding.
+// A verdict other than OK declines the ADOPTION in one of two ways. Most
+// non-OK verdicts — the whole decline probe (SUBMODULE/SPARSE/SYMREF/
+// LINKED/ALTERNATES/SHALLOW/MIDOP) plus the legitimate-but-unusable states
+// (MISSING, NOORIGIN, DIRTY, LEASED) — fall back to the cold clone: a seed
+// is only an optimisation, so the clone the record would have produced
+// anyway is always the right answer when adoption cannot proceed, and the
+// reason is logged rather than failing the provision. The hard refuses that
+// remain are truth violations — a different repository (MISMATCH), a path
+// that is not the checkout it claims (NOTDIR/NOTREPO/NOTROOT), or a checkout
+// the user cannot write (NOWRITE) — where a clone would mask a broken
+// record. Git's own diagnostics go to stderr, which the caller folds into
+// the error rather than discarding.
 //
 // The adopt script then claims the seed's single-session lease, scrubs the
 // repo-local config the snapshot carried (the checkout is not trusted — see
@@ -77,23 +87,36 @@ const workspaceSeedGitcDef = `gitc() { GIT_NO_REPLACE_OBJECTS=1 git -c core.hook
 
 // workspaceSeedDeclineProbe detects seed state af cannot cheaply prove safe —
 // declined into the cold clone rather than sanitized piecemeal, because a
-// seed is only an optimisation. Three kinds today: SUBMODULE state (an
-// initialized .git/modules tree, a .gitmodules file, a gitlink in the index
-// or in HEAD's tree — a second repository with its own config, hooks,
-// replace refs and gitdir indirection); SPARSE state (index bits that lie
-// about content: skip-worktree outlives the scrub's removal of sparse
-// config so the adopted checkout misses files a cold clone has, and
-// assume-unchanged makes status report a modified file clean forever);
-// and SYMREF
-// state (a symbolic ref af did not write — a planted remote-tracking or
-// branch symref resolves the fetch destinations and ancestry reads through
-// attacker-chosen indirection; only a clone's own origin/HEAD into
-// refs/remotes/origin/ is tolerated). The reason lands in $decline_why for
-// the stage's own verdict line (the check emits "$decline_kind $decline_why";
-// the adopt writes workspace_seed_fallback:). The probe runs BEFORE the
-// config scrub so a refused seed is left exactly as found.
+// seed is only an optimisation. LINKED state (a .git file/symlink or
+// commondir indirection: the repo metadata is shared with a parent repo,
+// and the scrub/repoint/fetches below would rewrite state the parent and
+// its sibling worktrees own); SUBMODULE state (an initialized .git/modules
+// tree, a .gitmodules file, a gitlink in the index or in HEAD's tree — a
+// second repository with its own config, hooks, replace refs and gitdir
+// indirection); SPARSE state (index bits that lie about content:
+// skip-worktree outlives the scrub's removal of sparse config so the
+// adopted checkout misses files a cold clone has, and assume-unchanged
+// makes status report a modified file clean forever); ALTERNATES state
+// (objects/info/alternates couples the workspace to another repo's object
+// store); SHALLOW state (a --depth clone's fetch/push semantics diverge
+// from a cold clone's); MIDOP state (merge/cherry-pick/rebase markers that
+// would steer the agent's first commit); and SYMREF state (a symbolic ref
+// af did not write — a planted remote-tracking or branch symref resolves
+// the fetch destinations and ancestry reads through attacker-chosen
+// indirection; only a clone's own origin/HEAD into refs/remotes/origin/ is
+// tolerated). The reason lands in $decline_why for the stage's own verdict
+// line (the check emits "$decline_kind $decline_why"; the adopt writes
+// workspace_seed_fallback:). The probe runs BEFORE the config scrub so a
+// refused seed is left exactly as found.
 const workspaceSeedDeclineProbe = `decline_kind=""; decline_why=""
-if [ -d "$cdir/modules" ]; then decline_kind=SUBMODULE; decline_why="an initialized .git/modules tree";
+# A .git FILE or symlink — or a commondir pointer inside the gitdir — is a
+# linked worktree: the repo metadata is SHARED with the parent repo and its
+# sibling worktrees, so the scrub, the origin repoint and the fetches below
+# would rewrite state the parent owns. There is no per-worktree way to
+# isolate that — decline into the clone.
+if [ -f "$d/.git" ] || [ -L "$d/.git" ] || [ -f "$gd/commondir" ]; then
+  decline_kind=LINKED; decline_why="a linked worktree or redirected gitdir — its repo metadata is shared with a parent af must not rewrite";
+elif [ -d "$cdir/modules" ]; then decline_kind=SUBMODULE; decline_why="an initialized .git/modules tree";
 elif [ -f "$d/.gitmodules" ]; then decline_kind=SUBMODULE; decline_why="a .gitmodules file";
 elif gitc ls-files -s | grep -q '^160000 '; then decline_kind=SUBMODULE; decline_why="a gitlink recorded in the index";
 elif gitc cat-file -e "HEAD:.gitmodules" 2>/dev/null; then decline_kind=SUBMODULE; decline_why=".gitmodules in HEAD's tree";
@@ -103,6 +126,17 @@ elif gitc ls-files -t | grep -q '^S '; then decline_kind=SPARSE; decline_why="sk
 # and the bit survives adoption, hiding that file from archive's gate
 # forever. -v lowercases the tag for it (H cached -> h).
 elif gitc ls-files -v | grep -q '^[a-z] '; then decline_kind=SPARSE; decline_why="assume-unchanged entries in the index — status would report a modified seed clean";
+# A --shared/--reference seed borrows another repo's object store: absent
+# on a re-imaged host every local-object read dies mid-session, and present
+# it couples this workspace's survival to that repo's gc forever.
+elif [ -s "$cdir/objects/info/alternates" ]; then decline_kind=ALTERNATES; decline_why="an objects/info/alternates — the seed borrows another repo's object store";
+# A --depth seed carries shallow semantics a cold clone never has: history
+# reads, fetch and push depth all diverge.
+elif [ -f "$cdir/shallow" ]; then decline_kind=SHALLOW; decline_why="a shallow clone — its fetch/push depth diverges from a cold clone's";
+# Mid-operation marker state survives a clean tree — CHERRY_PICK_HEAD alone
+# would steer the agent's first commit.
+elif [ -e "$gd/MERGE_HEAD" ] || [ -e "$gd/CHERRY_PICK_HEAD" ] || [ -e "$gd/REVERT_HEAD" ] || [ -e "$gd/REBASE_HEAD" ] || [ -d "$gd/rebase-merge" ] || [ -d "$gd/rebase-apply" ] || [ -e "$gd/sequencer" ]; then
+  decline_kind=MIDOP; decline_why="a mid-operation state (merge, cherry-pick or rebase in progress)";
 fi
 # Symbolic refs are the same class: a snapshot-planted symref — a remote-
 # tracking ref aimed at refs/heads/*, a branch name, a tag — resolves the
@@ -213,13 +247,19 @@ while IFS= read -r rr; do
   [ -z "$rr" ] && continue
   gitc update-ref -d "$rr" || exit 1
 done || { echo "workspace_seed: could not drop inherited replace refs — declining"; exit 1; }
-rm -f "$cdir/info/grafts"
+# info/exclude and info/attributes are the image's LOCAL rules: a fresh
+# clone carries neither (exclude is template comments, attributes nothing),
+# and keeping them would let image ignore rules hide session files from
+# archive --push's add or skew checkout fidelity vs. the cold clone.
+rm -f "$cdir/info/grafts" "$cdir/info/exclude" "$cdir/info/attributes"
 `
 
 // workspaceSeedLeaseRefusal is the adopt script's claim-stage refusal line —
-// the ONLY line that distinguishes "another session holds the lease" from a
-// post-claim failure. adoptWorkspaceSeed greps for it to decide whether this
-// attempt owns the lease its teardown may later release.
+// printed on the workspace_seed_fallback marker so losing the lease race gets
+// the clone, not a failed provision. It is also the ONLY line that
+// distinguishes "another session holds the lease" from a post-claim failure:
+// adoptWorkspaceSeed greps for it to decide whether this attempt owns the
+// lease its teardown may later release.
 const workspaceSeedLeaseRefusal = "the seed is already leased to a live session; refusing to re-branch its workspace"
 
 // workspaceSeedCheckScript reports the one-line verdict described above.
@@ -272,7 +312,7 @@ type seedFallbackError struct {
 }
 
 func (e *seedFallbackError) Error() string {
-	return fmt.Sprintf("workspace_seed %q has %s; falling back to a clean clone", e.seed, e.reason)
+	return fmt.Sprintf("workspace_seed %q: %s; falling back to a clean clone", e.seed, e.reason)
 }
 
 // workspaceSeedFallbackMarker is the adopt script's stderr prefix for a
@@ -281,6 +321,20 @@ func (e *seedFallbackError) Error() string {
 // submodule state the fetched target revision carries). Other declines stay
 // hard failures.
 const workspaceSeedFallbackMarker = "workspace_seed_fallback:"
+
+// seedLeaseBranchOf is the branch this attempt's adoption lease names — the
+// session branch on a create, the archived one on a restore. Persisted in
+// the cleanup record so a restarted reap can still satisfy the lease's
+// content guard; the in-memory field covers the restored-record path.
+func (p *sandboxProvisioner) seedLeaseBranchOf() string {
+	if p.seedLeaseBranch != "" {
+		return p.seedLeaseBranch
+	}
+	if p.spec.RestoreBranch != "" {
+		return p.spec.RestoreBranch
+	}
+	return p.spec.Branch
+}
 
 // workspaceSeedFallbackReason extracts the marker's reason from an adopt
 // run's combined output — "" when the run declined for another reason.
@@ -320,12 +374,14 @@ func (w *sandboxWorkspace) workspaceSeedCheckVerdict(seed, out string) error {
 		return nil
 	}
 	if strings.HasPrefix(verdict, "LEASED") {
+		// A live session's workspace is untouchable — but a seed is only an
+		// optimisation, so the second session gets the clone, not a failed
+		// provision.
+		reason := "already adopted by a live session"
 		if holder := strings.TrimSpace(strings.TrimPrefix(verdict, "LEASED")); holder != "" {
-			return fmt.Errorf("workspace_seed %q is already adopted by the live session on branch %q — a seed serves one concurrent session; refusing to re-branch its workspace",
-				seed, holder)
+			reason = fmt.Sprintf("already adopted by the live session on branch %q", holder)
 		}
-		return fmt.Errorf("workspace_seed %q is already adopted by a live session — a seed serves one concurrent session; refusing to re-branch its workspace",
-			seed)
+		return &seedFallbackError{seed: seed, reason: reason}
 	}
 	if strings.HasPrefix(verdict, "NOTROOT") {
 		if root := strings.TrimSpace(strings.TrimPrefix(verdict, "NOTROOT")); root != "" {
@@ -334,22 +390,24 @@ func (w *sandboxWorkspace) workspaceSeedCheckVerdict(seed, out string) error {
 		return fmt.Errorf("workspace_seed %q is inside a git work tree but not at its root — it must name the checkout's root", seed)
 	}
 	switch verdict {
+	// The legitimate-but-unusable states fall back to the clone too: a
+	// tweaked golden image, an init+fetch seed with no origin, or a seed the
+	// image rotated away between archive and restore all give the clone the
+	// same workspace it would have built — refusing buys nothing.
 	case "MISSING":
-		return fmt.Errorf("workspace_seed %q does not exist on the provisioned host", seed)
+		return &seedFallbackError{seed: seed, reason: "no longer exists on the provisioned host"}
+	case "NOORIGIN":
+		return &seedFallbackError{seed: seed, reason: fmt.Sprintf("no origin remote to compare against this session's %q", w.spec.CloneURL)}
+	case "DIRTY":
+		return &seedFallbackError{seed: seed, reason: "uncommitted changes"}
 	case "NOTDIR":
 		return fmt.Errorf("workspace_seed %q is not a directory", seed)
 	case "NOTREPO":
 		return fmt.Errorf("workspace_seed %q is not a git working tree", seed)
 	case "NOWRITE":
 		return fmt.Errorf("workspace_seed %q is not writable by the ssh user", seed)
-	case "NOORIGIN":
-		return fmt.Errorf("workspace_seed %q has no origin remote to compare against this session's %q",
-			seed, w.spec.CloneURL)
-	case "DIRTY":
-		return fmt.Errorf("workspace_seed %q has uncommitted changes; a seed must be a pristine checkout, so a dirty one is refused rather than discarded",
-			seed)
 	}
-	for _, kind := range []string{"SUBMODULE", "SPARSE", "SYMREF"} {
+	for _, kind := range []string{"SUBMODULE", "SPARSE", "SYMREF", "LINKED", "ALTERNATES", "SHALLOW", "MIDOP"} {
 		if verdict == kind || strings.HasPrefix(verdict, kind+" ") {
 			reason := strings.TrimSpace(strings.TrimPrefix(verdict, kind))
 			if reason == "" {
@@ -397,7 +455,10 @@ case "$cdir" in /*) ;; *) cdir="$d/$cdir";; esac
 # into the cold clone rather than a piecemeal sanitization or a failed
 # provision. seed_decline is the adopt stage's marker for it; rev_submod_why
 # probes a fetched revision the check could not see.
-seed_decline() { echo "workspace_seed_fallback: $1" >&2; exit 1; }
+# seed_decline drops THIS attempt's own lease before exiting: a declined
+# seed must not stay named-leased to a session that never adopted it — on a
+# persistent host that would brick it for every later session.
+seed_decline() { rm -f "$gd/%s"; echo "workspace_seed_fallback: $1" >&2; exit 1; }
 rev_submod_why() {
   gitc cat-file -e "$1:.gitmodules" 2>/dev/null && { echo ".gitmodules in the revision to check out"; return 0; }
   gitc ls-tree -r "$1" 2>/dev/null | grep -q '^160000 ' && { echo "a gitlink in the revision to check out"; return 0; }
@@ -410,7 +471,10 @@ rev_submod_why() {
 # session's branch; teardown (and the daemon-side reap on a failed
 # provision) releases it only when the file names that branch.
 ( set -C; printf '%%s\n' %s > "$gd/%s" ) 2>/dev/null || {
-  echo "%s" >&2
+  # Losing the race for the lease is a decline, not a failure — and the
+  # lease stays PUT: it names the other session's live workspace, so the
+  # marker line goes out directly rather than through seed_decline's rm.
+  echo "workspace_seed_fallback: %s" >&2
   exit 1
 }
 # The check probed the same state too, but the check-to-adopt window lets a
@@ -432,8 +496,8 @@ gitc config --local --replace-all remote.origin.url %s
 # to "no hooks" for every git call in the workspace forever after — the same
 # state a fresh clone's sample-only hooks dir is in.
 gitc config --local --replace-all core.hooksPath /dev/null
-`, d, d, workspaceSeedGitcDef, b, git.SeedLeaseFileName, workspaceSeedLeaseRefusal,
-		workspaceSeedDeclineProbe, workspaceSeedConfigScrub, u)
+`, d, d, workspaceSeedGitcDef, git.SeedLeaseFileName, b, git.SeedLeaseFileName,
+		workspaceSeedLeaseRefusal, workspaceSeedDeclineProbe, workspaceSeedConfigScrub, u)
 	if persistCmd != "" {
 		// Same credential-helper persistence the clone writes (#5571 W2.6),
 		// re-added AFTER the scrub so it is the only helper in the file: the
@@ -450,7 +514,20 @@ gitc config --local --replace-all core.hooksPath /dev/null
 # publishing them (and any baked secrets) to origin. NO --exclude-standard:
 # an ignored .env is image content too, and a session that later edits the
 # ignore rules must not resurrect it into the push as if it were new work.
-gitc ls-files --others -z > "$gd/%s"`, git.SeedUntrackedBaselineName)
+gitc ls-files --others -z > "$gd/%s"
+# Parallel content hashes, same order: archive unstages only baseline paths
+# whose content is still exactly what the image carried — a session edit to
+# an image-shipped file is work to archive, not a baked output to hide.
+if [ -s "$gd/%s" ]; then
+  # xargs cannot call the gitc shell function — plain git here is fine:
+  # hash-object is a pure content read, no exec surface the pins exist for.
+  xargs -0 -n 200 git -C "$d" hash-object -- < "$gd/%s" > "$gd/%s" 2>/dev/null || : > "$gd/%s"
+else
+  : > "$gd/%s"
+fi`, git.SeedUntrackedBaselineName,
+		git.SeedUntrackedBaselineName, git.SeedUntrackedBaselineName,
+		git.SeedUntrackedHashesName, git.SeedUntrackedHashesName,
+		git.SeedUntrackedHashesName)
 	if restoreBranch != "" {
 		return preamble + fmt.Sprintf(`# The rest of origin under the snapshot's own refspec — best effort, and
 # FIRST: the snapshot's fetch config is image content, so a preserved refspec
@@ -508,7 +585,14 @@ fi`,
 # on the dead ref. The fetch that produces the base is REQUIRED — if no
 # fetch can reach origin, the tracking refs are unverifiably stale and must
 # not quietly authorize the session (a cold checkout would fail loudly here).
-defref=$(gitc ls-remote --symref origin HEAD 2>/dev/null | sed -n 's/^ref: refs\/heads\/\([^[:space:]]*\).*/\1/p' | head -n1)
+# One ls-remote answers the default-branch question: the HEAD symref when
+# the remote advertises it, else a bare main/master advertisement — the
+# next-best truth a remote with no HEAD naming can offer.
+lsremote=$(gitc ls-remote --symref origin 2>/dev/null || true)
+defref=$(printf '%%s\n' "$lsremote" | sed -n 's/^ref: refs\/heads\/\([^[:space:]]*\).*/\1/p' | head -n1)
+if [ -z "$defref" ]; then
+  defref=$(printf '%%s\n' "$lsremote" | awk '$2=="refs/heads/main"||$2=="refs/heads/master"{print substr($2,12);exit}')
+fi
 if [ -n "$defref" ]; then
   # The advertised name is remote-controlled text interpolated into ref
   # arguments below — it must be a plain portable branch name AND a legal
@@ -536,10 +620,16 @@ if [ -n "$defref" ]; then
   # the origin/HEAD a fresh checkout writes — fetch alone never updates it
   gitc symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/$defref" 2>/dev/null || true
 elif ! gitc fetch --no-recurse-submodules origin 2>/dev/null; then
-  # no HEAD advertisement to fetch explicitly — the configured fetch IS
+  # no advertised default to fetch explicitly — the configured fetch IS
   # the required one
   echo "cannot reach origin; refusing to adopt the seed" >&2
   exit 1
+else
+  # The remote answers but names no default at all: the only base left is
+  # the snapshot's own tracking refs — honest staleness af cannot verify
+  # against anything. Decline into the clone, which answers the same remote
+  # its own way.
+  seed_decline "origin advertises no default branch — the only base would be the snapshot's own tracking refs"
 fi
 # --no-recurse-submodules on every fetch: a submodule-bearing target is
 # declined into the clone fallback below rather than fetched into.
@@ -632,8 +722,9 @@ func (w *sandboxWorkspace) adoptWorkspaceSeed(cloneTimeout, shortTimeout time.Du
 // sameGitRemoteURL reports whether two remote URLs name the same repository
 // after normalization — scheme and user-info dropped (the ssh and https
 // spellings of one GitHub repo are the same repo), scp-style (host:path) and
-// bare local paths covered. For HOSTED spellings ".git" and "/" suffixes fold,
-// since they change nothing about which repository the URL reaches; for a
+// bare local paths covered. For HOSTED spellings ".git" and "/" suffixes and
+// case fold — hosted services name repositories case-insensitively, and
+// spelling the same repo "GitHub.com/Org/Repo" twice must not refuse; for a
 // filesystem path they do NOT — /srv/repo and /srv/repo.git can be two
 // repositories, and folding them would authorize adopting the wrong checkout.
 // Two URLs that normalize to nothing never match: an unclassifiable answer
@@ -663,7 +754,7 @@ func normalizeGitRemoteURL(raw string) string {
 		if parsed.Host == "" {
 			return ""
 		}
-		return strings.ToLower(parsed.Host) + "/" + trimRemoteSuffixes(strings.TrimPrefix(parsed.Path, "/"))
+		return strings.ToLower(parsed.Host) + "/" + strings.ToLower(trimRemoteSuffixes(strings.TrimPrefix(parsed.Path, "/")))
 	}
 	// scp form [user@]host:path — no "/" may precede the ":", or it is a bare
 	// path like /repo.git or ./x:y that a colon test would misread as a host.
@@ -672,7 +763,7 @@ func normalizeGitRemoteURL(raw string) string {
 		if at := strings.LastIndex(host, "@"); at >= 0 {
 			host = host[at+1:]
 		}
-		return strings.ToLower(host) + "/" + trimRemoteSuffixes(u[i+1:])
+		return strings.ToLower(host) + "/" + strings.ToLower(trimRemoteSuffixes(u[i+1:]))
 	}
 	// A bare local path is the same identity class as file://.
 	return fileRemoteIdentity(u)

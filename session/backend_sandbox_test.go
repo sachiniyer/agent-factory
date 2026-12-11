@@ -364,6 +364,18 @@ func TestSandboxReapScriptReleasesOnlyAClaimedSeedLease(t *testing.T) {
 		spec:          ProvisionSpec{WorkspaceSeed: "/opt/seed", Branch: "siyer/x", RestoreBranch: "siyer/x-arch"},
 	}).reapScript("a1b2c3d4")
 	assert.Contains(t, restored, `= 'siyer/x-arch'`)
+
+	// A reap rebuilt from the persisted cleanup record after a daemon
+	// restart has no spec branches — the record's seedLeaseBranch is what
+	// the content guard compares against.
+	fromRecord, _ := (&sandboxProvisioner{
+		sessionDir:      "/remote/af-session",
+		seedLeaseHeld:   true,
+		seedLeaseBranch: "siyer/x-arch",
+		spec:            ProvisionSpec{WorkspaceSeed: "/opt/seed"},
+	}).reapScript("a1b2c3d4")
+	assert.Contains(t, fromRecord, `= 'siyer/x-arch'`,
+		"a restarted reap still satisfies the lease's branch-name guard")
 }
 
 // A forward that cannot bind must kill the child rather than leave it up:
