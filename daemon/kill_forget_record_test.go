@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -419,4 +420,226 @@ func TestPruneForgetRecord_ApplyPublishesKilledEvent(t *testing.T) {
 	got := drainNextSessionEvent(t, ch, agentproto.EventSessionKilled)
 	assert.Equal(t, rowID, got.ID, "clients drop the row by stable id")
 	assert.Equal(t, "prune-evt", got.Title)
+}
+
+// --- #8286 maintainer review round: the tmux probe, the ghost-cleanup-stall
+// fence on the prune twin, the ghost pending-prune fence, honesty when the
+// drop declines, and the durable log line. ---
+
+// stubForgetRecordMaterialization forces every disk row to stay a ghost: the
+// verdict and the probe then run over the seeded row's fields verbatim.
+func stubForgetRecordMaterialization(t *testing.T) {
+	t.Helper()
+	prev := fromInstanceDataForRefresh
+	fromInstanceDataForRefresh = func(session.InstanceData, *session.RestoreContext) (*session.Instance, error) {
+		return nil, fmt.Errorf("cannot materialize")
+	}
+	t.Cleanup(func() { fromInstanceDataForRefresh = prev })
+}
+
+// stubForgetTmuxProbe answers the forget's recorded-tmux-name probe: a name
+// in answers reports (exists, known); anything else reports dead.
+func stubForgetTmuxProbe(t *testing.T, answers map[string][2]bool) {
+	t.Helper()
+	prev := forgetProbeTmuxByName
+	forgetProbeTmuxByName = func(name string) (bool, bool) {
+		if a, ok := answers[name]; ok {
+			return a[0], a[1]
+		}
+		return false, true
+	}
+	t.Cleanup(func() { forgetProbeTmuxByName = prev })
+}
+
+// TestForgetSessionRecord_LiveRecordedTmuxRefuses pins the tmux-blindness fix
+// (#8286 review P2-2): a ghost row whose recorded tab session still answers
+// has-session may still be running its agent — the forget refuses, names the
+// live handle, and keeps the record.
+func TestForgetSessionRecord_LiveRecordedTmuxRefuses(t *testing.T) {
+	manager, repoID, repoPath := newStatusTestManager(t)
+	stubForgetRecordMaterialization(t)
+	seedDiskInstanceData(t, repoID, session.InstanceData{
+		ID:       "tmux-ghost",
+		Title:    "tmux-live",
+		Path:     repoPath,
+		Status:   session.Dead,
+		Liveness: session.LiveDead,
+		TmuxName: "af_tmux-live",
+		Tabs:     []session.TabData{{ID: "tab-1", TmuxName: "af_tmux-live-tab"}},
+	})
+	stubForgetTmuxProbe(t, map[string][2]bool{"af_tmux-live-tab": {true, true}})
+
+	_, info, err := manager.ForgetSessionRecord(ForgetSessionRecordRequest{
+		ID: "tmux-ghost", RepoID: repoID,
+	})
+	require.Error(t, err)
+	assert.Nil(t, info)
+	assert.Contains(t, err.Error(), "af_tmux-live-tab", "the refusal names the live tmux session")
+	assert.Contains(t, err.Error(), "kill-session", "the refusal names the by-hand remedy")
+	assert.False(t, diskRowGone(t, repoID, "tmux-live"), "a refused forget keeps the record")
+}
+
+// TestForgetSessionRecord_UnprobeableTmuxRefuses: a has-session that cannot
+// answer — a wedged server — is not proof of death. The forget refuses rather
+// than strand a maybe-live agent, the same conservative read PaneState takes.
+func TestForgetSessionRecord_UnprobeableTmuxRefuses(t *testing.T) {
+	manager, repoID, repoPath := newStatusTestManager(t)
+	stubForgetRecordMaterialization(t)
+	seedDiskInstanceData(t, repoID, session.InstanceData{
+		ID:       "tmux-ghost-2",
+		Title:    "tmux-wedged",
+		Path:     repoPath,
+		Status:   session.Dead,
+		Liveness: session.LiveDead,
+		TmuxName: "af_tmux-wedged",
+	})
+	stubForgetTmuxProbe(t, map[string][2]bool{"af_tmux-wedged": {false, false}})
+
+	_, _, err := manager.ForgetSessionRecord(ForgetSessionRecordRequest{
+		ID: "tmux-ghost-2", RepoID: repoID,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "af_tmux-wedged")
+	assert.Contains(t, err.Error(), "could not be probed")
+	assert.False(t, diskRowGone(t, repoID, "tmux-wedged"))
+}
+
+// TestForgetSessionRecord_DeadTmuxHandlesReported: every recorded handle that
+// answered not-live is listed on the report — the operator sees exactly what
+// the forget proved before it dropped the row's bookkeeping.
+func TestForgetSessionRecord_DeadTmuxHandlesReported(t *testing.T) {
+	manager, repoID, repoPath := newStatusTestManager(t)
+	stubForgetRecordMaterialization(t)
+	seedDiskInstanceData(t, repoID, session.InstanceData{
+		ID:       "tmux-ghost-3",
+		Title:    "tmux-dead",
+		Path:     repoPath,
+		Status:   session.Dead,
+		Liveness: session.LiveDead,
+		TmuxName: "af_tmux-dead",
+		Tabs:     []session.TabData{{ID: "tab-1", TmuxName: "af_tmux-dead-tab"}},
+		PendingTabCleanup: []session.TabCleanupData{
+			{TabID: "tab-2", TmuxName: "af_tmux-dead-pending"},
+		},
+	})
+	stubForgetTmuxProbe(t, nil)
+
+	_, info, err := manager.ForgetSessionRecord(ForgetSessionRecordRequest{
+		ID: "tmux-ghost-3", RepoID: repoID,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, info)
+	assert.ElementsMatch(t,
+		[]string{"af_tmux-dead", "af_tmux-dead-tab", "af_tmux-dead-pending"},
+		info.TmuxSessions, "every recorded handle is reported probed-not-live")
+	assert.True(t, diskRowGone(t, repoID, "tmux-dead"))
+}
+
+// TestPruneForgetRecord_GhostCleanupStallRefuses pins the missing fence
+// (#8286 review P2-1): a ghost row whose prior descriptor cleanup is still
+// running must not be forgotten mid-flight — the worker's checkpoint would
+// resurrect it. The prune twin takes the same stall fence the flag does.
+func TestPruneForgetRecord_GhostCleanupStallRefuses(t *testing.T) {
+	manager, repoID, repoPath := newStatusTestManager(t)
+	stubForgetRecordMaterialization(t)
+	seedDiskInstanceData(t, repoID, session.InstanceData{
+		ID:       "stall-ghost",
+		Title:    "stalled",
+		Path:     repoPath,
+		Status:   session.Dead,
+		Liveness: session.LiveDead,
+	})
+	manager.markGhostCleanupStalled(daemonInstanceKey(repoID, "stalled"), "stall-ghost")
+
+	_, err := manager.pruneForgetRecord(PruneSkippedEntry{
+		ID: "stall-ghost", Title: "stalled", RepoID: repoID,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "still running")
+	assert.False(t, diskRowGone(t, repoID, "stalled"), "a fenced forget keeps the record")
+}
+
+// TestForgetSessionRecord_PruneIntentGhostRefused is the daemon half of the
+// pending-prune fence (#8286 review P2-3): a ghost row carrying a durable
+// prune intent refuses with the finish-the-prune remedy and keeps its record.
+func TestForgetSessionRecord_PruneIntentGhostRefused(t *testing.T) {
+	manager, repoID, repoPath := newStatusTestManager(t)
+	stubForgetRecordMaterialization(t)
+	seedDiskInstanceData(t, repoID, session.InstanceData{
+		ID:       "intent-ghost",
+		Title:    "mid-prune",
+		Path:     repoPath,
+		Status:   session.Dead,
+		Liveness: session.LiveDead,
+		PruneIntent: &session.PruneIntentData{
+			WorktreePath:  repoPath + "/.wt",
+			TombstonePath: repoPath + "/.af-tombstone",
+			Head:          "abc",
+			Branch:        "af/mid-prune",
+		},
+	})
+
+	_, _, err := manager.ForgetSessionRecord(ForgetSessionRecordRequest{
+		ID: "intent-ghost", RepoID: repoID,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "prune of this archive is in flight")
+	assert.False(t, diskRowGone(t, repoID, "mid-prune"))
+}
+
+// TestForgetSessionRecord_DeclinedDropReportsError pins the honesty fix
+// (#8286 review P3-1): when the durable row's identity has changed under the
+// fence and the delete is declined, the call must surface an error — ok:true
+// plus a session.killed event for a drop that never ran is a lie clients act
+// on.
+func TestForgetSessionRecord_DeclinedDropReportsError(t *testing.T) {
+	manager, repoID, repoPath := newStatusTestManager(t)
+	inst, _ := registerArchivable(t, manager, repoID, repoPath, "gone-mid")
+	inst.SetKillNeedsOperator(&session.KillNeedsOperatorData{
+		Kind:    session.KillNeedsOperatorIdentity,
+		Refusal: "refused",
+		At:      time.Now(),
+	})
+	// The durable row is a DIFFERENT record than the confirmed instance — the
+	// non-empty replacement id declines the stable-id-guarded delete.
+	seedDiskInstanceData(t, repoID, session.InstanceData{
+		ID:       "replaced-record",
+		Title:    "gone-mid",
+		Path:     repoPath,
+		Status:   session.Dead,
+		Liveness: session.LiveDead,
+	})
+
+	_, info, err := manager.ForgetSessionRecord(ForgetSessionRecordRequest{
+		Title: "gone-mid", RepoID: repoID,
+	})
+	require.Error(t, err, "a declined drop is an error, not ok:true")
+	assert.Nil(t, info)
+	assert.Contains(t, err.Error(), "already gone")
+	assert.False(t, diskRowGone(t, repoID, "gone-mid"), "the replacement record stays")
+}
+
+// TestForgetSessionRecord_SuccessLogsDurableLine pins the durable-trace
+// requirement (#8286 review P3-3): a completed forget leaves a daemon-log
+// line naming the id, title, workspace and branch — after the record is gone
+// that line is the only handle on the orphaned workspace.
+func TestForgetSessionRecord_SuccessLogsDurableLine(t *testing.T) {
+	manager, logs, repoID, repoPath := newStatusTestManagerCapturingLogs(t)
+	inst, wtPath := registerArchivable(t, manager, repoID, repoPath, "logged")
+	inst.SetKillNeedsOperator(&session.KillNeedsOperatorData{
+		Kind:    session.KillNeedsOperatorIdentity,
+		Refusal: "refused",
+		At:      time.Now(),
+	})
+
+	_, _, err := manager.ForgetSessionRecord(ForgetSessionRecordRequest{
+		Title: "logged", RepoID: repoID,
+	})
+	require.NoError(t, err)
+	line := logs.info.String()
+	assert.Contains(t, line, "forget-record")
+	assert.Contains(t, line, "logged")
+	assert.Contains(t, line, inst.ID, "the line names the stable id")
+	assert.Contains(t, line, wtPath, "the line names the orphaned workspace")
+	assert.Contains(t, line, "af/logged", "the line names the kept branch")
 }

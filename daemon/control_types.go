@@ -190,14 +190,18 @@ type ForgetSessionRecordResponse struct {
 // it was placed on and Backend the runtime type, while WorkspacePath is the
 // workspace directory ON THAT HOST (empty when the runtime keeps none af can
 // name — a docker container's filesystem) — never the daemon's local project
-// checkout (#8286 Codex).
+// checkout (#8286 Codex). TmuxSessions lists the recorded tmux handles the
+// drop probed before running — every one answered not-live, or the forget
+// would have refused (#8286 review P2-2). A remote row's handles live on its
+// host's tmux server, which af does not probe — they are not listed.
 type ForgetRecordInfo struct {
-	WorkspacePath string `json:"workspace_path"`
-	Host          string `json:"host,omitempty"`
-	Backend       string `json:"backend,omitempty"`
-	Occupant      string `json:"occupant"`
-	Note          string `json:"note"`
-	Detail        string `json:"detail,omitempty"`
+	WorkspacePath string   `json:"workspace_path"`
+	Host          string   `json:"host,omitempty"`
+	Backend       string   `json:"backend,omitempty"`
+	Occupant      string   `json:"occupant"`
+	TmuxSessions  []string `json:"tmux_sessions,omitempty"`
+	Note          string   `json:"note"`
+	Detail        string   `json:"detail,omitempty"`
 }
 
 type KillSessionResponse struct {

@@ -89,6 +89,15 @@ func (i *Instance) ForgetKillVerdict() (verdict ForgetKillVerdict, detail, occup
 // selection (manager_persist_ghost.go) the way ForgetKillVerdict mirrors
 // prepareKillTeardown.
 func ForgetKillVerdictData(data *InstanceData) (verdict ForgetKillVerdict, detail, occupant string) {
+	if data.PruneIntent != nil {
+		// A durable prune intent is a deletion already committed mid-flight —
+		// the rename may have moved the worktree to TombstonePath, so the
+		// verdict cannot prove what the record's paths even name, and dropping
+		// the record strands the intent permanently. The ghost path has no
+		// instance fence (killPruneFence no-ops on nil) to catch this; the
+		// verdict itself must (#8286 review P2-3).
+		return ForgetKillUnproven, "a prune of this archive is in flight — finish or retry it with `af sessions prune --apply`", ""
+	}
 	if mark := data.KillNeedsOperator; mark != nil {
 		return ForgetKillEligible, mark.Refusal, mark.Occupant
 	}

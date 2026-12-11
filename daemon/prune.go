@@ -168,7 +168,10 @@ type PruneForgottenEntry struct {
 	Host     string `json:"host,omitempty"`
 	Backend  string `json:"backend,omitempty"`
 	Occupant string `json:"occupant"`
-	Note     string `json:"note"`
+	// TmuxSessions lists the recorded tmux handles probed not-live before the
+	// drop — see ForgetRecordInfo (#8286 review P2-2).
+	TmuxSessions []string `json:"tmux_sessions,omitempty"`
+	Note         string   `json:"note"`
 	// Detail carries the refusal that established the row's eligibility.
 	Detail string `json:"detail,omitempty"`
 }

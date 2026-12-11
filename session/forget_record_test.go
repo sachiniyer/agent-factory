@@ -297,3 +297,31 @@ func TestForgetRecordWorkspace_OffBoxNeverReportsLocalCheckout(t *testing.T) {
 	assert.Empty(t, p.Location, "a container's filesystem is no path af can name")
 	assert.Empty(t, p.Host)
 }
+
+// TestForgetKillVerdictData_PruneIntentInFlightIsUnproven pins the pending-
+// prune fence (#8286 review P2-3): a ghost row carrying a durable prune
+// intent has a deletion already committed mid-flight — its recorded paths
+// may already be renamed under TombstonePath — so the verdict is UNPROVEN
+// with the finish-the-prune remedy, for tombstoned and lost/dead rows alike.
+func TestForgetKillVerdictData_PruneIntentInFlightIsUnproven(t *testing.T) {
+	intent := &PruneIntentData{
+		WorktreePath:  "/repo/wt",
+		TombstonePath: "/repo/.af-tombstone-x",
+		Head:          "abc123",
+		Branch:        "af/x",
+	}
+	for _, shape := range []struct {
+		name string
+		data InstanceData
+	}{
+		{"lost ghost", InstanceData{Title: "x", Status: Lost, Liveness: LiveLost, PruneIntent: intent}},
+		{"tombstoned", InstanceData{Title: "x", UserKilled: true, PruneIntent: intent}},
+	} {
+		t.Run(shape.name, func(t *testing.T) {
+			verdict, detail, _ := ForgetKillVerdictData(&shape.data)
+			assert.Equal(t, ForgetKillUnproven, verdict)
+			assert.Contains(t, detail, "prune --apply",
+				"the remedy is to finish or retry the in-flight prune, not to forget its record")
+		})
+	}
+}

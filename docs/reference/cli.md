@@ -3013,8 +3013,11 @@ and kill-retry bookkeeping — and nothing on disk: no delete, no move, no
 escape hatch for rows af cannot otherwise kill (a kill that refuses on
 worktree identity, the needs-operator state, lost or dead sessions): a live
 or cleanly killable session is refused, so the flag never becomes a lazy
-kill. The workspace path, its occupant and a left-in-place note are printed —
-inspect and remove by hand. For an off-box session (ssh, sandbox, docker,
+kill. Before dropping the record af probes every recorded tmux handle — a
+still-live session or a prune already in flight refuses the forget, since
+dropping the record would strand them. The workspace path, its occupant, the
+probed tmux handles and a left-in-place note are printed — inspect and remove
+by hand. For an off-box session (ssh, sandbox, docker,
 hook) the workspace lives on its runtime: the report names the host and the
 directory on it, never the daemon's local checkout.
 

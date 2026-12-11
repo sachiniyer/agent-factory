@@ -11,6 +11,7 @@ import (
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session"
 	sessiongit "github.com/sachiniyer/agent-factory/session/git"
+	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
 // `af sessions kill --forget-record` (#8265): the owner-decided escape hatch
@@ -31,6 +32,20 @@ import (
 // forgetRecordNote is the left-in-place note the response carries, in text
 // and in JSON — the whole contract of the flag stated once.
 const forgetRecordNote = "left in place — inspect and remove by hand"
+
+// forgetProbeTmuxByName is the bounded has-session probe the forget runs over
+// a row's recorded tmux handles before dropping its record — the verdict is
+// deliberately worktree-only, so this is where a verifiably-live agent stops
+// the record drop (#8286 review P2-2). Package var so tests can answer
+// without a real tmux server; production probes the real names. A recorded
+// name outside af's prefix is not this row's handle — the same guard
+// ghostKillTmuxByName keeps for kills — and answers dead.
+var forgetProbeTmuxByName = func(sanitizedName string) (exists, known bool) {
+	if !strings.HasPrefix(sanitizedName, tmux.TmuxPrefix) {
+		return false, true
+	}
+	return tmux.NewTmuxSessionFromSanitizedName(sanitizedName, "").ProbeSession()
+}
 
 // ForgetSessionRecord implements the ForgetSessionRecord verb (#8265). Same
 // resolution and the same exclusive-admission prelude as
@@ -92,6 +107,15 @@ func (m *Manager) ForgetSessionRecord(req ForgetSessionRecordRequest) (session.I
 	if err := m.killPruneFence(repoID, title, instance); err != nil {
 		return session.InstanceData{}, nil, err
 	}
+	// Re-check the ghost stall INSIDE the fence: the admission-time check
+	// above ran before the op-lock wait, and a stall can activate in the gap
+	// (#8286 review P2-1).
+	if instance == nil && data != nil && m.ghostCleanupStallActive(key, targetID) {
+		return session.InstanceData{}, nil, fmt.Errorf(
+			"kill --forget-record of session %q was not run because its prior descriptor cleanup is still running in this daemon process; restart the daemon before retrying",
+			title,
+		)
+	}
 
 	var (
 		verdict  session.ForgetKillVerdict
@@ -115,6 +139,14 @@ func (m *Manager) ForgetSessionRecord(req ForgetSessionRecordRequest) (session.I
 	info, err := m.forgetSessionRecordDrop(repoID, title, key, targetID, instance, data, detail, occupant)
 	if err != nil {
 		return resolved, nil, fmt.Errorf("kill --forget-record of session %q could not delete its record: %w", title, err)
+	}
+	if info == nil {
+		// deleteSessionRecord declined the delete — the durable row's identity
+		// changed under the fence. Nothing was dropped, so report nothing:
+		// ok:true plus a session.killed event for a drop that never ran is the
+		// lie the prune twin already refuses (#8286 review P3-1).
+		return resolved, nil, fmt.Errorf(
+			"kill --forget-record of session %q could not delete its record: the record was already gone", title)
 	}
 	return resolved, info, nil
 }
@@ -154,6 +186,43 @@ func (m *Manager) forgetSessionRecordDrop(repoID, title, key, targetID string, i
 		}
 	}
 
+	// The verdict is worktree-only by design, but a row eligible for this flag
+	// — tombstoned, marked, or a lost/dead ghost — may still own a LIVE tmux
+	// handle: the retry-storm class the flag serves is exactly "pane teardown
+	// kept failing". Probe every recorded tmux name before dropping the row's
+	// only bookkeeping (#8286 review P2-2). A live answer refuses outright;
+	// an unanswerable probe (a wedged server) is not proof of death, the same
+	// conservative read PaneState/pane-may-be-live takes everywhere else.
+	tmuxNames := ghostTmuxNames(&evidence)
+	probedNames := tmuxNames
+	if placement != nil && placement.Remote() {
+		// The handles live on the remote host's tmux server — a local
+		// has-session answers a different question, and a coincidental local
+		// match would falsely refuse. af probes nothing off-box; the names
+		// are still logged (unprobed) on the durable line below.
+		probedNames = nil
+	}
+	var liveTmux, unprobedTmux []string
+	for _, name := range probedNames {
+		exists, known := forgetProbeTmuxByName(name)
+		switch {
+		case exists && known:
+			liveTmux = append(liveTmux, name)
+		case !known:
+			unprobedTmux = append(unprobedTmux, name)
+		}
+	}
+	if len(liveTmux) > 0 {
+		return nil, fmt.Errorf(
+			"the row's recorded tmux session(s) %s still answer has-session — an agent may still be running there; kill the pane(s) by hand (`tmux kill-session -t %s`) or retry the ordinary `af sessions kill`, then re-run the forget",
+			strings.Join(liveTmux, ", "), liveTmux[0])
+	}
+	if len(unprobedTmux) > 0 {
+		return nil, fmt.Errorf(
+			"the row's recorded tmux session(s) %s could not be probed — the tmux server may be wedged, so af cannot prove the agent is dead; check `tmux has-session -t %s` by hand and retry",
+			strings.Join(unprobedTmux, ", "), unprobedTmux[0])
+	}
+
 	// The one choke point, with a nil teardown error: the verdict above is
 	// the proof that nothing on disk is af's to tear down, so the record is
 	// all that goes.
@@ -167,7 +236,10 @@ func (m *Manager) forgetSessionRecordDrop(repoID, title, key, targetID string, i
 	}
 
 	m.mu.Lock()
-	if current := m.instances[key]; current == nil || current == instance || stableIDMatchesForDaemon(current.ID, targetID) {
+	// An empty targetID is a wildcard under stableIDMatchesForDaemon — a
+	// forget of a legacy no-id record must not untrack whatever live same-key
+	// entry a racing title-reuse just tracked (#8286 review P3-2).
+	if current := m.instances[key]; current == nil || current == instance || (targetID != "" && current.ID == targetID) {
 		delete(m.instances, key)
 	}
 	// The record's bookkeeping dies with it, for a ghost as well as a
@@ -182,11 +254,38 @@ func (m *Manager) forgetSessionRecordDrop(repoID, title, key, targetID string, i
 	delete(m.ghostCleanupStalls, key)
 	m.mu.Unlock()
 
+	// A durable line for the completed drop (#8286 review P3-3): the record is
+	// gone after this, so the daemon log is the only lasting trace of WHERE
+	// the orphaned workspace lives — the RPC response and the session.killed
+	// event are ephemeral.
+	branch := evidence.Worktree.BranchName
+	if branch == "" {
+		branch = evidence.Branch
+	}
+	remote := ""
+	switch {
+	case workspaceHost != "" && workspaceBackend != "":
+		remote = fmt.Sprintf(" on host %s (backend %s)", workspaceHost, workspaceBackend)
+	case workspaceHost != "":
+		remote = fmt.Sprintf(" on host %s", workspaceHost)
+	case workspaceBackend != "":
+		remote = fmt.Sprintf(" (backend %s)", workspaceBackend)
+	}
+	unprobedRemote := ""
+	if len(tmuxNames) > len(probedNames) {
+		unprobedRemote = fmt.Sprintf("; %d remote tmux handle(s) recorded but not probed — they live on the host: %s",
+			len(tmuxNames)-len(probedNames), strings.Join(tmuxNames, ", "))
+	}
+	m.info().Printf(
+		"forget-record dropped the af record for session %q (stable id %s, repo %s): workspace left at %s%s, branch %s kept, %d recorded tmux handle(s) probed not-live%s — inspect and remove by hand",
+		title, targetID, repoID, workspacePath, remote, branch, len(probedNames), unprobedRemote)
+
 	return &ForgetRecordInfo{
 		WorkspacePath: workspacePath,
 		Host:          workspaceHost,
 		Backend:       workspaceBackend,
 		Occupant:      occupant,
+		TmuxSessions:  probedNames,
 		Detail:        detail,
 		Note:          forgetRecordNote,
 	}, nil
@@ -234,6 +333,15 @@ func (m *Manager) pruneForgetRecord(entry PruneSkippedEntry) (*PruneForgottenEnt
 	if err := m.killPruneFence(rid, title, instance); err != nil {
 		return nil, err
 	}
+	// A ghost row whose late descriptor cleanup is still running must not be
+	// forgotten mid-flight — the worker's checkpoint would resurrect the row
+	// (or delete it out from under a completed "forgotten" report, lying about
+	// an event already published). The same fence ForgetSessionRecord takes,
+	// inside the prune lock's own critical section (#8286 review P2-1).
+	if instance == nil && data != nil && m.ghostCleanupStallActive(key, targetID) {
+		return nil, fmt.Errorf(
+			"the row's prior descriptor cleanup is still running in this daemon process; restart the daemon before retrying")
+	}
 
 	var (
 		verdict  session.ForgetKillVerdict
@@ -263,6 +371,7 @@ func (m *Manager) pruneForgetRecord(entry PruneSkippedEntry) (*PruneForgottenEnt
 		Host:          info.Host,
 		Backend:       info.Backend,
 		Occupant:      info.Occupant,
+		TmuxSessions:  info.TmuxSessions,
 		Note:          info.Note,
 		Detail:        info.Detail,
 	}, nil
