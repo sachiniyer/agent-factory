@@ -115,15 +115,22 @@ type CreateSessionRequest struct {
 	// session is top-level.
 	ReportTo string `json:"report_to,omitempty"`
 
-	// createdBySandbox is the session whose sandbox callback credential asked for
-	// this create (#5571 W7.8). Unexported, so no client can send or forge it: the
-	// scoped create stamps it from the credential that admitted the request.
-	createdBySandbox string
+	// CreatedBySandbox is the session whose sandbox callback credential asked
+	// for this create (#5571 W7.8). json:"-" so an HTTP client cannot send or
+	// forge it — the scoped create stamps it from the credential that admitted
+	// the request — while gob still carries it across the control socket for
+	// the daemon's own task-spawn create: a sandbox-owned task spawning its
+	// target must keep the provenance on the wire, the same boundary TaskID
+	// and TaskRepoID above already cross (gob encodes exported fields; the
+	// socket caller holds operator authority either way).
+	CreatedBySandbox string `json:"-"`
 	// creatorPushEligible is the create-time verdict on that creator's push
 	// eligibility (#8267 review, P2-1): stamped on EVERY sandbox hook create —
 	// whatever the licence read then — so a lane dispatched while push was off
-	// stays refused if the licence is later turned on. Unexported for the same
-	// reason as createdBySandbox: only createSessionScoped may write it.
+	// stays refused if the licence is later turned on. Unexported so it cannot
+	// ride either transport: the create path derives it server-side from
+	// CreatedBySandbox and the resolved backend — which is also how a
+	// gob-delivered request (where this field is dropped) still gets stamped.
 	creatorPushEligible bool
 }
 

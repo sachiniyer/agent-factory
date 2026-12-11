@@ -160,7 +160,7 @@ func TestSandboxScopedCreateStampsItsProvenance(t *testing.T) {
 	rec := httptest.NewRecorder()
 	gated.ServeHTTP(rec, pf.forwards.carry(req))
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-	assert.Equal(t, pf.me.ID, captured.createdBySandbox, "the created session's row must record which sandbox created it")
+	assert.Equal(t, pf.me.ID, captured.CreatedBySandbox, "the created session's row must record which sandbox created it")
 }
 
 // eligiblePeer makes the fixture's "peer" (a sandbox-backend session in the

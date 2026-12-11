@@ -501,7 +501,7 @@ func (m *Manager) createMissingPromptTarget(req DeliverPromptRequest) (_ session
 		// --create and a sandbox-owned task's auto-created target record the
 		// sandbox session as their creator, so the row says who made it and the
 		// generic credential-lending rules apply to the placement.
-		createdBySandbox: req.SandboxOwner,
+		CreatedBySandbox: req.SandboxOwner,
 	})
 }
 

@@ -239,6 +239,27 @@ func (m *Manager) refuseCredentialedHookCreate(owner string) error {
 	return sandboxRefusal(refuseCredentialedHookCreateText)
 }
 
+// hookVerdictForSandboxCreate reports whether req is a create carrying sandbox
+// provenance onto a hook placement — and, when it is, the creator's
+// eligibility verdict. The kind is RESOLVED against the project's own
+// configuration the way the create resolves it, not matched on the request's
+// backend string: an explicit --backend hook, a --force-remote, and an empty
+// backend the repo's `backend` key resolves to hook all land on the same
+// placement, and a repo-config default must not slip the verdict.
+func (m *Manager) hookVerdictForSandboxCreate(req CreateSessionRequest, workspace string) (error, bool) {
+	if req.CreatedBySandbox == "" {
+		return nil, false
+	}
+	kind, err := createBackendKind(req, workspace)
+	if err != nil || kind != session.BackendHook {
+		// A kind that cannot be resolved is the create's own refusal, reported
+		// ahead of any mutation the reservation applies — the verdict adds
+		// nothing to it.
+		return nil, false
+	}
+	return m.refuseCredentialedHookCreate(req.CreatedBySandbox), true
+}
+
 // pushMachineTrusted reports whether inst's machine is identified and carries no
 // taint (Codex P1 on #6433): an eligible caller on a tainted machine is driven by
 // whatever the taint stands for, which must not reach a clean peer's credential

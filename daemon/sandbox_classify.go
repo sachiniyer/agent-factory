@@ -107,9 +107,10 @@ var sandboxStringClasses = map[reflect.Type]map[string]fieldSpec{
 		"unschedulable_reason": closedVocab("unschedulable reason enum"),
 		"arming":               closedVocab("arming enum"),
 		// Withheld by the projection but still reachable from the type: the
-		// daemon's absolute path, the bound repo identity, internal provenance,
-		// and the free-form audit trail.
-		"project_path": withheld, "repo_id": withheld, "sandbox_owner": withheld, "audit": withheld,
+		// daemon's absolute path, the bound repo identity, and internal
+		// provenance. The audit trail is withheld too, but it is a slice, not a
+		// string field — nothing to classify.
+		"project_path": withheld, "repo_id": withheld, "sandbox_owner": withheld,
 	},
 	reflect.TypeFor[SnapshotResponse](): {"boot_id": closedVocab("daemon boot id"), "caller": closedVocab("session id")},
 	// The paging cursor is never returned to a sandbox (HandleSnapshot withholds
@@ -174,7 +175,12 @@ var sandboxStringClasses = map[reflect.Type]map[string]fieldSpec{
 	// The capability pickers a create's flow consults. Wire values and enums are
 	// closed; host names are the caller's own --host vocabulary; labels, reasons,
 	// notes and the ssh address are daemon/operator text — withheld.
-	reflect.TypeFor[ListBackendsResponse](): {"default": closedVocab("backend enum"), "default_reason": withheld, "default_host": callerText},
+	reflect.TypeFor[ListBackendsResponse](): {
+		"default":        closedVocab("backend enum"),
+		"default_status": closedVocab("backend availability enum"),
+		"default_reason": withheld,
+		"default_host":   callerText,
+	},
 	reflect.TypeFor[BackendOption](): {
 		"name": closedVocab("backend enum"), "label": withheld,
 		"status": closedVocab("backend availability enum"), "reason": withheld,

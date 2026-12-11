@@ -146,7 +146,7 @@ func deliverTaskPromptRun(t *task.Task, prompt string, deferWhileAttached bool, 
 			// A session a sandbox-owned task spawns records the sandbox as its
 			// creator — the same provenance a sandbox's own create carries, so the
 			// row says who made it and the generic credential-lending rules apply.
-			createdBySandbox: t.SandboxOwner,
+			CreatedBySandbox: t.SandboxOwner,
 		})
 		if err != nil {
 			// The task is at its cap: nothing was created, and this is not a failure.

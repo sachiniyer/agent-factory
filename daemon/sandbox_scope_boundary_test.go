@@ -361,6 +361,13 @@ func cloneJSONMap(m map[string]any) map[string]any {
 	return out
 }
 
+// jsonQuoted renders s as a JSON string literal, for splicing into inline
+// request bodies.
+func jsonQuoted(s string) string {
+	raw, _ := json.Marshal(s)
+	return string(raw)
+}
+
 // DIFFERENTIAL, driven from the REQUEST TYPES: a response never depends on whether
 // a caller-supplied string is in the host layout (#6014 review: the scrub made a
 // guessed path an existence oracle). For every admitted route, every settable
@@ -419,7 +426,7 @@ func TestSandboxScope_ResponsesDoNotDependOnCallerInputMembership(t *testing.T) 
 		"/v1/ListOnComplete":     {{"empty", map[string]any{}}},
 		"/v1/ListTasks":          {{"empty", map[string]any{}}},
 		"/v1/AddTask": {{"cron to a peer", map[string]any{"task": map[string]any{
-			"prompt": "p", "cron_expr": "0 * * * *", "target_session": "peer"}}}},
+			"id": "t-base", "prompt": "p", "cron_expr": "0 * * * *", "target_session": "peer"}}}},
 		"/v1/UpdateTask": {{"rename own task", map[string]any{
 			"id": "t-mine", "update": map[string]any{"name": "x"}}}},
 		"/v1/TriggerTask": {{"own task", map[string]any{"id": "t-mine"}}},
@@ -450,23 +457,36 @@ func TestSandboxScope_ResponsesDoNotDependOnCallerInputMembership(t *testing.T) 
 	stamp := regexp.MustCompile(`\d{4}-\d{2}-\d{2}T[0-9:.+\-Z]+`)
 	hexish := regexp.MustCompile(`[0-9a-f]{8,}`)
 	clock := regexp.MustCompile(`"operation_clock_ms":\d+`)
+	ordinal := regexp.MustCompile(`"ordinal":\d+`)
 	normalize := func(out, guess string) string {
 		esc, _ := json.Marshal(guess)
 		out = strings.ReplaceAll(out, guess, "<G>")
 		out = strings.ReplaceAll(out, string(esc[1:len(esc)-1]), "<G>")
 		out = strings.ReplaceAll(out, hostlayout.Withheld, "<W>")
 		out = stamp.ReplaceAllString(out, "<T>")
-		// The snapshot's operation clock advances between any two reads.
+		// The snapshot's operation clock advances between any two reads, and a
+		// task's ordinal counts every add the test performs — both are state,
+		// not answers about the guess.
 		out = clock.ReplaceAllString(out, `"operation_clock_ms":0`)
+		out = ordinal.ReplaceAllString(out, `"ordinal":0`)
 		return hexish.ReplaceAllString(out, "<hex>")
 	}
-	// A removal that succeeds consumes its task, so the second guess would be
-	// answered about a task that no longer exists — a difference of STATE, not of
-	// the guess. Restore the fixture's own task before every call.
-	ensureMine := func() {
-		if _, err := task.GetTask("t-mine"); err != nil {
-			addStoreTask(t, task.Task{ID: "t-mine", Prompt: "p", CronExpr: "0 * * * *", TargetSession: "peer", ProjectPath: f.me.Path})
+	// A call that mutates — a kill consuming the peer, an update rewriting
+	// t-mine, a removal deleting it — must not leak into the next guess's
+	// answer: the field under test is compared against the SAME world, or a
+	// difference of state masquerades as a difference of the guess. Restore
+	// the fixture's task and the peer before every call.
+	resetWorld := func() {
+		// t-mine is restored to its canonical row; t-base is the AddTask
+		// base's id — a successful add consumes it the way a kill consumes
+		// the peer.
+		for _, id := range []string{"t-mine", "t-base"} {
+			if _, err := task.GetTask(id); err == nil {
+				require.NoError(t, task.RemoveTask(id, task.ProjectExpectation{}))
+			}
 		}
+		addStoreTask(t, task.Task{ID: "t-mine", Prompt: "p", CronExpr: "0 * * * *", TargetSession: "peer", ProjectPath: f.me.Path})
+		f.restorePeer(t)
 	}
 
 	routes := make([]string, 0, len(requestTypes))
@@ -486,9 +506,9 @@ func TestSandboxScope_ResponsesDoNotDependOnCallerInputMembership(t *testing.T) 
 					require.NoError(t, err)
 					return string(raw)
 				}
-				ensureMine()
+				resetWorld()
 				codeA, outA := f.call(t, f.secret, route, mk(guessA))
-				ensureMine()
+				resetWorld()
 				codeB, outB := f.call(t, f.secret, route, mk(guessB))
 				where := fmt.Sprintf("%s [%s] field %s", route, base.name, strings.Join(path, "."))
 				assert.Equalf(t, codeA, codeB, "%s: the status depends on whether the guess is in the layout", where)
@@ -503,8 +523,10 @@ func TestSandboxScope_ResponsesDoNotDependOnCallerInputMembership(t *testing.T) 
 
 	// A later read must not depend on it either: the stored text a sandbox
 	// supplied comes back verbatim whether or not it is in the layout.
-	for _, guess := range []string{guessA, guessB} {
-		_, out := f.call(t, f.secret, "/v1/AddTask", `{"task":{"prompt":"`+guess+`","cron_expr":"0 * * * *","target_session":"peer"}}`)
+	for i, guess := range []string{guessA, guessB} {
+		_, out := f.call(t, f.secret, "/v1/AddTask", fmt.Sprintf(
+			`{"task":{"id":"t-store-%d","prompt":%s,"cron_expr":"0 * * * *","target_session":"peer"}}`,
+			i, jsonQuoted(guess)))
 		assert.Contains(t, out, guess, "the stored prompt comes back as supplied")
 		_, list := f.call(t, f.secret, "/v1/ListTasks", `{}`)
 		assert.Contains(t, list, guess, "and so does a later listing")
@@ -693,8 +715,14 @@ func TestSandboxScope_NoAdmittedRouteStreams(t *testing.T) {
 	for _, rt := range servedHTTPRoutes() {
 		if rt.sandboxAllowed {
 			assert.Equalf(t, http.MethodPost, rt.Method, "%s is admitted to the sandbox scope but is not a request/response POST RPC", rt.Path)
-			for _, streaming := range []string{"stream", "attach", "events", "ws"} {
+			for _, streaming := range []string{"stream", "attach", "events"} {
 				assert.NotContainsf(t, strings.ToLower(rt.Path), streaming, "%s looks like a streaming route", rt.Path)
+			}
+			// A "ws" check must compare path SEGMENTS: "previewsession" carries
+			// those letters inside a word, and it is a bounded request/response
+			// read, not a websocket.
+			for _, seg := range strings.Split(strings.ToLower(rt.Path), "/") {
+				assert.NotEqualf(t, "ws", seg, "%s looks like a websocket route", rt.Path)
 			}
 			// "/v1/Preview" is the streaming pane route and stays refused; the
 			// admitted /v1/PreviewSession is a bounded request/response read of

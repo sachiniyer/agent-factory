@@ -140,7 +140,7 @@ func (pf *pushFixture) track(t *testing.T, data session.InstanceData) *session.I
 
 // Under parity a licensed-machine create is the caller's to make — the same
 // create a local agent runs. The licensed consequence is generic, not
-// create-time: the row's createdBySandbox stamp feeds the placement recorder
+// create-time: the row's CreatedBySandbox stamp feeds the placement recorder
 // and taints the machine for the GitCredential route. Nothing in the scope
 // layer refuses by host name — licensed, aliased or unlisted alike.
 func TestSandboxCreatesOnAPushLicensedMachineAreParityCreates(t *testing.T) {

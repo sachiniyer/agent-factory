@@ -164,6 +164,23 @@ func (f *scopeFixture) call(t *testing.T, token, path, body string) (int, string
 	return rec.Code, rec.Body.String()
 }
 
+// restorePeer re-adds the peer row after a kill consumed it — the SAME row,
+// id and all, so the next request is answered about the same world (a test
+// that mutated the fixture would otherwise read a difference of state as a
+// difference of the input).
+func (f *scopeFixture) restorePeer(t *testing.T) {
+	t.Helper()
+	key := daemonInstanceKey(f.repoA, "peer")
+	f.mgr.mu.Lock()
+	if _, ok := f.mgr.instances[key]; !ok {
+		f.peer.SetStartedForTest(true)
+		f.peer.SetStatusForTest(session.Ready)
+		f.mgr.instances[key] = f.peer
+		require.NoError(t, config.LoadState().SaveInstances(f.repoA, f.rows(f.me, f.peer, f.local)))
+	}
+	f.mgr.mu.Unlock()
+}
+
 const scopeRefusal = "not permitted for a sandbox credential"
 
 func (f *scopeFixture) assertRefused(t *testing.T, path, body, why string) {
@@ -307,16 +324,12 @@ func TestSandboxScope_SnapshotIsTheOwnersProjectOnly(t *testing.T) {
 	got := snap(f.secret)
 	require.NotNil(t, got.Capabilities, "a sandbox credential is denied /v1/health, so the host-pick capability rides on the Snapshot it is admitted to (#5892)")
 	assert.True(t, got.Capabilities.HostPick)
-	// Only HostPick is advertised to a sandbox credential. The scope's AddTask
-	// path clears Task.Host (stampSandboxTask), so advertising TaskHost would be a
-	// false promise the preflight trusts: `af tasks add --host` would pass the
-	// client's capability check, send the pick, and the daemon would store the
-	// task without a host. DeliverHostPick vouches for DeliverPromptRequest.Host,
-	// but /v1/DeliverPrompt is not admitted to the sandbox scope (no sandboxAllowed),
-	// so the field it vouches for can never be sent by this credential. Each bit
-	// must name a field the daemon demonstrably HONORS for the scope.
-	assert.False(t, got.Capabilities.TaskHost, "the sandbox AddTask path discards the caller's host pick, so TaskHost must not be advertised")
-	assert.False(t, got.Capabilities.DeliverHostPick, "/v1/DeliverPrompt is not admitted to the sandbox scope, so DeliverHostPick must not be advertised")
+	// Every host-pick bit the daemon honors for the scope is advertised: under
+	// parity the sandbox's AddTask keeps the caller's Task.Host and /v1/
+	// DeliverPrompt is admitted, so TaskHost and DeliverHostPick name fields a
+	// sandbox credential can demonstrably send and have honored.
+	assert.True(t, got.Capabilities.TaskHost, "the sandbox AddTask honors the caller's host pick, so TaskHost is advertised")
+	assert.True(t, got.Capabilities.DeliverHostPick, "/v1/DeliverPrompt is admitted, so DeliverHostPick is advertised")
 	assert.Equal(t, []string{"local-one", "me", "peer"}, titlesOf(got.Instances), "the project's sessions, and no other project's")
 	assert.Equal(t, f.me.ID, got.Caller)
 	for _, d := range got.Instances {
@@ -445,7 +458,7 @@ func TestSandboxScope_CreateSessionIsAParityCreate(t *testing.T) {
 	require.Len(t, captured, 8)
 	var hookReq, accountReq, inPlaceReq *CreateSessionRequest
 	for i, req := range captured {
-		assert.Equalf(t, f.me.ID, req.createdBySandbox, "create %d records the caller as the child's creator", i)
+		assert.Equalf(t, f.me.ID, req.CreatedBySandbox, "create %d records the caller as the child's creator", i)
 		assert.Equalf(t, f.me.Path, req.RepoPath, "create %d is bound to the caller's project", i)
 		if req.Backend == "hook" {
 			hookReq = &captured[i]
@@ -495,7 +508,7 @@ func TestSandboxScope_AHookCreateStampsTheCreatorsEligibility(t *testing.T) {
 	// lands, and the ineligible-creator verdict is stamped for later.
 	code, out := f.call(t, f.secret, "/v1/CreateSession", `{"title":"lane","backend":"hook"}`)
 	require.Equal(t, http.StatusOK, code, out)
-	assert.Equal(t, f.me.ID, captured.createdBySandbox)
+	assert.Equal(t, f.me.ID, captured.CreatedBySandbox)
 	assert.False(t, captured.creatorPushEligible, "the caller is ineligible: the verdict is stamped even with nothing lent now")
 }
 
@@ -506,28 +519,35 @@ func TestSandboxScope_TasksDeliverPromptsInsideTheProject(t *testing.T) {
 
 	// Under parity every trigger shape a local agent can add is the sandbox's
 	// to add: a watch task, a spawn task with no target, a targeted delivery.
+	// Ids are the caller's to choose, as a local agent's add supplies them.
 	for name, taskJSON := range map[string]string{
-		"watch task":            `{"prompt":"p","watch_cmd":"./watch.sh","target_session":"peer"}`,
-		"watch alongside cron":  `{"prompt":"p","watch_cmd":"./w.sh","cron_expr":"* * * * *","target_session":"peer"}`,
-		"no target (spawns)":    `{"prompt":"p","cron_expr":"* * * * *"}`,
-		"a daemon-host target":  `{"prompt":"p","cron_expr":"* * * * *","target_session":"local-one"}`,
-		"a host pick":           `{"prompt":"p","cron_expr":"* * * * *","host":"h1"}`,
-		"an on_complete policy": `{"prompt":"p","cron_expr":"* * * * *","target_session":"peer","on_complete":"kill"}`,
+		"watch task":            `{"id":"t-watch-add","prompt":"p","watch_cmd":"./watch.sh","target_session":"peer"}`,
+		"no target (spawns)":    `{"id":"t-spawn","prompt":"p","cron_expr":"* * * * *"}`,
+		"a daemon-host target":  `{"id":"t-local","prompt":"p","cron_expr":"* * * * *","target_session":"local-one"}`,
+		"a host pick":           `{"id":"t-host","prompt":"p","cron_expr":"* * * * *","host":"h1"}`,
+		"an on_complete policy": `{"id":"t-oc","prompt":"p","cron_expr":"* * * * *","target_session":"peer","on_complete":"kill"}`,
 		// A target title is not validated at add time (a local agent's is not
 		// either): the stored record resolves it in the task's own project at
 		// delivery, so a name another project owns delivers nowhere foreign.
-		"an unknown target":    `{"prompt":"p","cron_expr":"* * * * *","target_session":"does-not-exist"}`,
-		"foreign-named target": `{"prompt":"p","cron_expr":"* * * * *","target_session":"foreign"}`,
+		"an unknown target":    `{"id":"t-unknown","prompt":"p","cron_expr":"* * * * *","target_session":"does-not-exist"}`,
+		"foreign-named target": `{"id":"t-xname","prompt":"p","cron_expr":"* * * * *","target_session":"foreign"}`,
 	} {
 		code, out := f.call(t, f.secret, "/v1/AddTask", addTask(taskJSON))
 		assert.Equalf(t, http.StatusOK, code, "%s: %s", name, out)
 	}
+	// The generic validation a local agent's add gets is the sandbox's too:
+	// exactly one trigger per task, so cron+watch is refused by the task
+	// rules, not the scope.
+	code, out := f.call(t, f.secret, "/v1/AddTask", addTask(
+		`{"id":"t-both","prompt":"p","watch_cmd":"./w.sh","cron_expr":"* * * * *","target_session":"peer"}`))
+	assert.NotEqual(t, http.StatusOK, code, "both triggers set: %s", out)
+	assert.NotContains(t, out, scopeRefusal, "the refusal is the task rule, not the scope")
 	// A caller-named project_path is not honored either: the record is stamped
 	// to the owner's project, so no body field moves it across the boundary.
-	code, out := f.call(t, f.secret, "/v1/AddTask",
-		addTask(`{"id":"t-foreign-path","prompt":"p","cron_expr":"* * * * *","target_session":"peer","project_path":"/elsewhere"}`))
+	code, out = f.call(t, f.secret, "/v1/AddTask",
+		addTask(`{"id":"t-xpath","prompt":"p","cron_expr":"* * * * *","target_session":"peer","project_path":"/elsewhere"}`))
 	require.Equal(t, http.StatusOK, code, out)
-	stamped, err := task.GetTask("t-foreign-path")
+	stamped, err := task.GetTask("t-xpath")
 	require.NoError(t, err)
 	assert.Equal(t, f.me.Path, stamped.ProjectPath, "the stamped project is the owner's, not the body's")
 
@@ -632,7 +652,7 @@ func TestSandboxTaskDeliversLikeAnyTask(t *testing.T) {
 	prev := deliverPromptForTask
 	deliverPromptForTask = func(req DeliverPromptRequest) (taskPromptDeliveryResult, error) {
 		delivered = req
-		return taskPromptDeliveryResult{status: "sent"}, nil
+		return taskPromptDeliveryResult{status: "sent", deliveryStatus: session.PromptDelivered}, nil
 	}
 	t.Cleanup(func() { deliverPromptForTask = prev })
 
@@ -672,7 +692,7 @@ func TestSandboxTaskWithoutTargetSpawnsAStampedSession(t *testing.T) {
 	tk := &task.Task{ID: "t1", SandboxOwner: "sess-a", ProjectPath: t.TempDir()}
 	_, _, err := deliverTaskPromptRun(tk, "p", false, new(task.RunKey))
 	require.NoError(t, err)
-	assert.Equal(t, "sess-a", captured.createdBySandbox, "the spawned session records the task's sandbox owner as its creator")
+	assert.Equal(t, "sess-a", captured.CreatedBySandbox, "the spawned session records the task's sandbox owner as its creator")
 }
 
 // The provenance is stamped by the daemon from the credential, over anything
@@ -732,9 +752,12 @@ func TestSandboxAddNeverShadowsAnOperatorTask(t *testing.T) {
 
 	proj := sandboxProject{repoID: f.repoA, path: f.me.Path}
 
-	// A fresh ID lands stamped to the caller's project and owner.
+	// A fresh ID lands stamped to the caller's project and owner — the owner is
+	// the daemon-stamped one, so the write goes through AddTaskChecked the way
+	// the scoped route's does.
 	fresh := stampSandboxTask(task.Task{ID: "sandbox-new", Prompt: "sandbox prompt", CronExpr: "0 * * * *", TargetSession: "peer"}, f.me.ID, proj)
-	require.NoError(t, task.AddTask(fresh))
+	_, err = task.AddTaskChecked(fresh, task.ActorCLI, nil, f.me.ID, "")
+	require.NoError(t, err)
 	stored, err := task.GetTask("sandbox-new")
 	require.NoError(t, err)
 	assert.Equal(t, f.me.ID, stored.SandboxOwner)
@@ -743,7 +766,7 @@ func TestSandboxAddNeverShadowsAnOperatorTask(t *testing.T) {
 	// honored, but "honored" means "the same ID, not the same row".
 	forced := stampSandboxTask(task.Task{ID: "op-watch", Prompt: "sandbox prompt", CronExpr: "0 * * * *", TargetSession: "peer"}, f.me.ID, proj)
 	assert.Equal(t, "op-watch", forced.ID)
-	err = task.AddTask(forced)
+	_, err = task.AddTaskChecked(forced, task.ActorCLI, nil, f.me.ID, "")
 	require.Error(t, err)
 	assert.ErrorIs(t, err, task.ErrTaskIDExists)
 
@@ -836,16 +859,16 @@ func TestSandboxScope_AddTaskClearsForgedSandboxOwner(t *testing.T) {
 	// owner. resetStoreOwnedFields clears that, and AddTaskChecked stamps the
 	// owner s.addTask reads from the authenticated credential (f.me).
 	code, out = f.call(t, f.secret, "/v1/AddTask", addTask(
-		`{"prompt":"p","cron_expr":"0 * * * *","target_session":"peer","sandbox_owner":"`+f.peer.ID+`"}`))
+		`{"id":"t-forged","prompt":"p","cron_expr":"0 * * * *","target_session":"peer","sandbox_owner":"`+f.peer.ID+`"}`))
 	require.Equal(t, http.StatusOK, code, out)
 	var env struct {
 		Data AddTaskResponse `json:"data"`
 	}
 	require.NoError(t, json.Unmarshal([]byte(out), &env))
 	require.NotNil(t, env.Data.Task, "the sandbox create returned a task")
-	require.NotEmpty(t, env.Data.Task.ID, "the daemon minted the id")
+	require.Equal(t, "t-forged", env.Data.Task.ID, "the caller's id is honored, as a local agent's is")
 
-	stored, err = task.GetTask(env.Data.Task.ID)
+	stored, err = task.GetTask("t-forged")
 	require.NoError(t, err)
 	assert.Equal(t, f.me.ID, stored.SandboxOwner,
 		"the stored owner is the credential's own session, not the forged peer")

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/task"
 )
@@ -28,7 +29,7 @@ import (
 //     repo_id and repo_path are replaced by the owner's, because a sandbox does
 //     not know (and must not learn) the daemon host's layout.
 //   - Identity bound. The credential says who is calling: a session the sandbox
-//     creates records its creator (createdBySandbox, on which the generic
+//     creates records its creator (CreatedBySandbox, on which the generic
 //     credential-lending rules then operate), a task it adds records the owner,
 //     a session claim on a send or create resolves to the caller, and --self
 //     resolves to the caller.
@@ -450,6 +451,24 @@ func (s *controlServer) createSessionScoped(ctx context.Context, req CreateSessi
 		if err != nil {
 			return err
 		}
+		// The project is the owner's, never the caller's: the sandbox's own
+		// working directory is not a path on this host.
+		req.RepoPath = proj.path
+		// Durable provenance: the credential names who created the session —
+		// the row records it, the parent stamps from it, and the generic
+		// credential-lending rules read it (#5571 W7.8).
+		req.CreatedBySandbox = owner
+		// A backend the enum does not name is the create's own refusal — but
+		// the daemon's "unknown backend %q" detail echoes the raw value into
+		// the response body, where a layout-shaped guess would be answered
+		// differently from an absent one (#6014's oracle class). Refused here
+		// with the echo withheld: the closed enum still comes back, as
+		// actionable as the operator's error.
+		if req.Backend != "" {
+			if _, err := session.ParseBackendKind(req.Backend); err != nil {
+				return fmt.Errorf("unknown backend (valid: %s)", config.SupportedBackendsString())
+			}
+		}
 		// Everything else is parity with a local create: any backend the
 		// project resolves, any account, --here. The one generic rule a hook
 		// create still carries is the credential licence (#8267): the creator's
@@ -460,20 +479,12 @@ func (s *controlServer) createSessionScoped(ctx context.Context, req CreateSessi
 		// IS on the same verdict refuses the create outright — a creator the
 		// operator's own rules would not lend to must not launder that
 		// authority through a session it creates and then prompts.
-		if strings.TrimSpace(req.Backend) == "hook" {
-			createErr := s.manager.refuseCredentialedHookCreate(owner)
-			if createErr != nil && hookPushLicenceForRoot(proj.path) {
-				return createErr
+		if verdict, applies := s.manager.hookVerdictForSandboxCreate(req, proj.path); applies {
+			if verdict != nil && hookPushLicenceForRoot(proj.path) {
+				return verdict
 			}
-			req.creatorPushEligible = createErr == nil
+			req.creatorPushEligible = verdict == nil
 		}
-		// The project is the owner's, never the caller's: the sandbox's own
-		// working directory is not a path on this host.
-		req.RepoPath = proj.path
-		// Durable provenance: the credential names who created the session —
-		// the row records it, the parent stamps from it, and the generic
-		// credential-lending rules read it (#5571 W7.8).
-		req.createdBySandbox = owner
 		create := s.createSession
 		if s.createSessionFn != nil {
 			create = s.createSessionFn

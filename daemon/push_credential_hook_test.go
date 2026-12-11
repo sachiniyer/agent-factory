@@ -1,9 +1,14 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
+	"encoding/gob"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -289,7 +294,7 @@ func TestSandboxScopedCreate_AdmitsAHookCreate(t *testing.T) {
 	code, out, called, captured := pf.scopedCreate(t, `{"title":"lane","backend":"hook"}`)
 	require.Equal(t, http.StatusOK, code, out)
 	require.True(t, called)
-	assert.Equal(t, pf.me.ID, captured.createdBySandbox, "the lane's row records which session dispatched it")
+	assert.Equal(t, pf.me.ID, captured.CreatedBySandbox, "the lane's row records which session dispatched it")
 }
 
 // scopedCreate drives a CreateSession through the gated mux with a stub create
@@ -317,7 +322,7 @@ func (pf *pushFixture) scopedCreate(t *testing.T, body string) (code int, out st
 
 // Under parity a licensed-host create is the caller's to make: the sandbox
 // names a machine the way a local agent does, and the consequence lands in
-// the GENERIC machinery — the createdBySandbox stamp taints the licensed
+// the GENERIC machinery — the CreatedBySandbox stamp taints the licensed
 // machine through the placement recorder, not a create-time refusal. Both
 // the hook create and the ssh create reach the same stub.
 func TestSandboxScopedCreate_ALicensedHostCreateIsParityCreate(t *testing.T) {
@@ -328,7 +333,7 @@ func TestSandboxScopedCreate_ALicensedHostCreateIsParityCreate(t *testing.T) {
 	code, out, called, captured := pf.scopedCreate(t, `{"title":"lane","backend":"hook"}`)
 	require.Equal(t, http.StatusOK, code, out)
 	require.True(t, called)
-	assert.Equal(t, pf.me.ID, captured.createdBySandbox, "the lane's row records which session dispatched it")
+	assert.Equal(t, pf.me.ID, captured.CreatedBySandbox, "the lane's row records which session dispatched it")
 
 	// Control: the same caller's ssh create on the licensed host also lands —
 	// parity. The stamp on its request is what taints the machine in the real
@@ -336,7 +341,7 @@ func TestSandboxScopedCreate_ALicensedHostCreateIsParityCreate(t *testing.T) {
 	code, out, called, captured = pf.scopedCreate(t, `{"title":"x","host":"box1"}`)
 	require.Equal(t, http.StatusOK, code, out)
 	require.True(t, called)
-	assert.Equal(t, pf.me.ID, captured.createdBySandbox)
+	assert.Equal(t, pf.me.ID, captured.CreatedBySandbox)
 	assert.Equal(t, "box1", captured.Host, "the host pick reaches the create verbatim")
 }
 
@@ -371,7 +376,7 @@ func TestSandboxScopedCreate_ACredentialedLaneChecksItsCreator(t *testing.T) {
 	code, out, called, captured := pf.scopedCreate(t, `{"title":"lane","backend":"hook"}`)
 	require.Equal(t, http.StatusOK, code, out)
 	require.True(t, called)
-	assert.Equal(t, pf.me.ID, captured.createdBySandbox)
+	assert.Equal(t, pf.me.ID, captured.CreatedBySandbox)
 	assert.True(t, captured.creatorPushEligible, "the eligible creator's verdict is stamped")
 
 	// And a LOCAL session — the operator's code on the daemon box — creates
@@ -395,7 +400,7 @@ func TestSandboxScopedCreate_AnUncredentialedLaneNeedsNoEligibleCreator(t *testi
 	code, out, called, captured := pf.scopedCreate(t, `{"title":"lane","backend":"hook"}`)
 	require.Equal(t, http.StatusOK, code, out)
 	require.True(t, called)
-	assert.Equal(t, pf.me.ID, captured.createdBySandbox)
+	assert.Equal(t, pf.me.ID, captured.CreatedBySandbox)
 	assert.False(t, captured.creatorPushEligible, "the ineligible verdict is stamped even though nothing is lent now")
 }
 
@@ -428,7 +433,7 @@ func TestSandboxScopedCreate_TheCreateStampOutlivesTheLicenceFlip(t *testing.T) 
 			// The lane lands with that stamp on its row.
 			lane, err := session.NewInstance(session.InstanceOptions{
 				Title: "lane", Path: pf.me.Path, Program: "claude",
-				CreatedBySandbox:    captured.createdBySandbox,
+				CreatedBySandbox:    captured.CreatedBySandbox,
 				CreatorPushEligible: captured.creatorPushEligible,
 			})
 			require.NoError(t, err)
@@ -458,4 +463,85 @@ func TestSandboxScopedCreate_TheCreateStampOutlivesTheLicenceFlip(t *testing.T) 
 			}
 		})
 	}
+}
+
+// writeRepoBackend gives the fixture's project an in-repo backend selection —
+// the .agent-factory/config.json a repo carries — so a create's backend kind
+// resolves from repo config rather than from the request's backend field.
+func (pf *pushFixture) writeRepoBackend(t *testing.T, backend string) {
+	t.Helper()
+	dir := filepath.Join(pf.me.Path, config.InRepoConfigDirName)
+	require.NoError(t, os.MkdirAll(dir, 0755))
+	data, err := json.Marshal(map[string]string{"backend": backend})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, config.ConfigFileName), data, 0644))
+}
+
+// The verdict reads the RESOLVED backend, not the request's literal field: a
+// repo whose config selects hook makes an empty-backend create a credentialed
+// hook create — the licence refuses an ineligible creator's, and the verdict
+// stamps whatever the licence reads (#5571 review: matching the literal
+// backend string let a repo-config hook placement slip the gate).
+func TestSandboxScopedCreate_ARepoConfiguredHookCarriesTheVerdict(t *testing.T) {
+	pf := newPushFixture(t)
+	pf.writeRepoBackend(t, "hook")
+	// me on a listed host the operator never licensed: ineligible.
+	pf.placements["me"] = listedOn("box9", config.SSHConfig{Host: "box9.example"}, "ref-me")
+
+	// Licence ON: refused before anything provisions — no backend field was
+	// sent, yet the resolved kind is still hook.
+	pf.licenseHooks(t, true)
+	code, out, called, _ := pf.scopedCreate(t, `{"title":"lane"}`)
+	assert.NotEqual(t, http.StatusOK, code)
+	assert.Contains(t, out, refuseCredentialedHookCreateText)
+	assert.False(t, called)
+
+	// Licence OFF: the create lands but keeps the ineligible verdict stamp, so
+	// the lane cannot gain credentials if the licence is later turned on.
+	pf.licenseHooks(t, false)
+	code, out, called, captured := pf.scopedCreate(t, `{"title":"lane"}`)
+	require.Equal(t, http.StatusOK, code, out)
+	require.True(t, called)
+	assert.Equal(t, pf.me.ID, captured.CreatedBySandbox)
+	assert.False(t, captured.creatorPushEligible, "the ineligible verdict stamps even through a repo-config kind")
+}
+
+// The verdict is derived at the create boundary, not trusted from the wire: a
+// create that arrives carrying only sandbox provenance — the control-socket
+// shape a task spawn takes, or the in-process shape a send-prompt --create
+// auto-create takes, where the unexported verdict field cannot ride — gets the
+// same evaluation. The licence refusal lands before provisioning, and the
+// stamp lands on the row either way.
+func TestCreateSession_ASandboxProvenanceCreateDerivesTheVerdict(t *testing.T) {
+	pf := newPushFixture(t)
+	pf.writeRepoBackend(t, "hook")
+	pf.placements["me"] = listedOn("box9", config.SSHConfig{Host: "box9.example"}, "ref-me")
+
+	req := CreateSessionRequest{Title: "lane", RepoPath: pf.me.Path, CreatedBySandbox: pf.me.ID}
+
+	pf.licenseHooks(t, true)
+	_, err := pf.mgr.CreateSession(context.Background(), req)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), refuseCredentialedHookCreateText)
+
+	pf.licenseHooks(t, false)
+	data, err := pf.mgr.CreateSession(context.Background(), req)
+	require.NoError(t, err)
+	assert.Equal(t, pf.me.ID, data.CreatedBySandbox)
+	assert.False(t, data.CreatedByOperator)
+	assert.False(t, data.CreatorPushEligible, "the ineligible verdict is derived server-side — it cannot ride the wire")
+}
+
+// The provenance rides gob: a task spawn's create crosses the control socket,
+// where an unexported field silently decodes empty — the spawned row then
+// records operator-created and gains push eligibility it was never granted
+// (#5571 Codex P1 on taskrun.go). The round-trip pins the field on the wire;
+// creatorPushEligible stays off it — derived at the create boundary instead.
+func TestCreateSessionRequest_SandboxProvenanceSurvivesGob(t *testing.T) {
+	var buf bytes.Buffer
+	require.NoError(t, gob.NewEncoder(&buf).Encode(CreateSessionRequest{CreatedBySandbox: "sess-a"}))
+	var got CreateSessionRequest
+	require.NoError(t, gob.NewDecoder(&buf).Decode(&got))
+	assert.Equal(t, "sess-a", got.CreatedBySandbox)
+	assert.False(t, got.creatorPushEligible, "the verdict does not ride the wire — the create derives it server-side")
 }
