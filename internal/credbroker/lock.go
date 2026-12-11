@@ -2,6 +2,7 @@ package credbroker
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -9,6 +10,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/sachiniyer/agent-factory/internal/agentaccount"
 )
 
 // Claude's refresh lock (#8340 design note §4).
@@ -57,6 +60,12 @@ func acquireClaudeLock(dir string, now func() time.Time) (func(), bool, error) {
 		}
 		if !errors.Is(err, fs.ErrExist) {
 			return nil, false, err
+		}
+		if agentaccount.Registered(lock) {
+			// An account registered under the lock's name: claude and the broker
+			// can never take this lock, and reclaiming it would delete the
+			// account. Say so instead of removing it.
+			return nil, false, fmt.Errorf("%s is a registered claude account, and claude uses that path as %s's refresh lock; af will not remove it, so rename one of the two accounts", filepath.Base(lock), filepath.Base(real))
 		}
 		info, serr := os.Lstat(lock)
 		if errors.Is(serr, fs.ErrNotExist) {
