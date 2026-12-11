@@ -1784,6 +1784,19 @@ config, so the host's own login is neither read nor replaced.
   claude's `projects/`, codex's `sessions/` — lands inside the session dir with
   it, never in the remote user's global agent config, and leaves the host with
   the scope at teardown.
+- **Codex starts on its own workspace's trust, and nothing more.** The scope
+  holds only `auth.json`, so before codex starts af appends one table to the
+  scope's `config.toml` — `[projects."<the session's workspace>"]`
+  `trust_level = "trusted"` — after anything `sandbox_agent_config` placed there,
+  and never over an entry already present. That is the trust af would otherwise
+  answer on codex's folder-trust screen. Nothing approval- or hook-related is
+  seeded, and none of it rides back to the account. Codex's hooks review and its
+  approval prompts still appear unless the codex command itself opts out —
+  `--dangerously-bypass-hook-trust` skips the review, `-a never` (or
+  `--dangerously-bypass-approvals-and-sandbox`) the prompts — which you set with
+  `program_overrides.codex`; af never adds either. While one of those screens is
+  up, af holds prompt delivery and sends no key: a send is refused with the
+  reason, and a create whose prompt cannot be delivered fails with it.
 
 **Operator-selected agent config.** The global-only `sandbox_agent_config` key
 (`agent:file` entries from a closed set: `claude:settings.json`, `claude:CLAUDE.md`,
