@@ -30,6 +30,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/apiproto"
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/mail"
 	"github.com/sachiniyer/agent-factory/session"
@@ -66,6 +67,18 @@ type mailError struct {
 
 func (e *mailError) Error() string   { return e.msg }
 func (e *mailError) HTTPStatus() int { return e.status }
+
+// APIErrorCode puts the refusal's exit-code class on the HTTP envelope. The
+// sandbox response scrub may replace the message text, never the code, so a
+// remote `af mail` still maps the refusal to its documented exit code when
+// the leads above did not survive the trip. The cap is the only 507 the
+// mailbox emits, so the status IS the category here.
+func (e *mailError) APIErrorCode() string {
+	if e.status == http.StatusInsufficientStorage {
+		return apiproto.ErrorCodeMailUnhandledCap
+	}
+	return apiproto.ErrorCodeMailRefusal
+}
 
 // mailStoreError maps the store's typed errors (mail/mail.go) onto the HTTP
 // statuses api.md's error table fixes: limits 413, malformed input 400, a

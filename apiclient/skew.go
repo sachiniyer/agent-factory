@@ -127,6 +127,15 @@ func interpretEnvelopeError(route string, status int, envErr *apiproto.EnvelopeE
 		if envErr.DaemonRejected && !gatewayStatus {
 			return &apiproto.LifecycleRefusal{Code: envErr.Code, Message: envErr.Message}
 		}
+	case apiproto.ErrorCodeMailRefusal, apiproto.ErrorCodeMailUnhandledCap:
+		// A mail refusal's leads are daemon-composed text — the sandbox
+		// response scrub can replace them, so the code is the category that
+		// survives; `af mail` maps it back to its documented exit code
+		// (#8235 PR 7). It is a considered refusal like the others:
+		// daemon_rejected provenance, never a retry.
+		if envErr.DaemonRejected && !gatewayStatus {
+			return &MailOutcomeError{Code: envErr.Code, Message: envErr.Message}
+		}
 	default:
 		if m := unknownFieldPattern.FindStringSubmatch(envErr.Message); m != nil {
 			return &VersionSkewError{Field: m[1], Detail: envErr.Message}
@@ -162,6 +171,17 @@ var _ apiproto.StoredIDCarrier = (*mutationCommittedError)(nil)
 func IsMutationCommitted(err error) bool {
 	return apiproto.IsMutationCommitted(err)
 }
+
+// MailOutcomeError is a mail route's refusal category decoded from the
+// envelope code: mail_refusal or mail_unhandled_cap. The message may be the
+// daemon's text or, for a sandbox credential, the scrub's fixed replacement —
+// the CODE is the contract, and api/mail.go's exit-code mapping reads it.
+type MailOutcomeError struct {
+	Code    string
+	Message string
+}
+
+func (e *MailOutcomeError) Error() string { return e.Message }
 
 // RouteNotServedError reports that the daemon's 404 catch-all answered a
 // /v1 route this client called. The catch-all's own sentence proves the route

@@ -12,6 +12,8 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/sachiniyer/agent-factory/apiclient"
+	"github.com/sachiniyer/agent-factory/apiproto"
+	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/daemon"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/mail"
@@ -48,10 +50,15 @@ var MailCmd = &cobra.Command{
 // --- identity ----------------------------------------------------------------
 
 // mailIdentity is what the client puts on the wire: a claimed session id, or
-// nothing plus a project scope for the `human` caller.
+// nothing plus a project scope for the `human` caller. The scope is the
+// repository identity the daemon keys its mail store by — sent as repo_id
+// when the client knows it, as repo_path for the daemon to resolve on its
+// own host when the client cannot (a remote target's paths are not this
+// machine's).
 type mailIdentity struct {
 	sessionID string
 	repoID    string
+	repoPath  string
 }
 
 // mailCaller resolves who the invocation acts as. Inside an af session pane
@@ -117,8 +124,8 @@ func mailSessionID(data *session.InstanceData) string {
 // a sandbox — IS the caller: the claim only has to agree, since the daemon
 // binds the session again server-side. An unbound credential is the operator
 // acting as `human`, the same sessionless identity the local socket's peer
-// gets — but its project must be named and resolved in the TARGET daemon's
-// registry, because this machine's cwd and registry mean nothing there.
+// gets — but its project must be named for the TARGET daemon to resolve,
+// because this machine's cwd and registry mean nothing there.
 func mailRemoteCaller() (mailIdentity, error) {
 	row, ok, err := pollCredentialBoundCaller()
 	if err != nil {
@@ -132,11 +139,53 @@ func mailRemoteCaller() (mailIdentity, error) {
 			"--repo is required against the daemon at %s: this machine's current directory names no project on that host",
 			apiclient.RemoteTargetURL()))
 	}
-	id, err := resolveRemoteProjectSelector(repoFlag)
+	repoID, repoPath, err := mailRemoteRepoScope(repoFlag)
 	if err != nil {
 		return mailIdentity{}, err
 	}
-	return mailIdentity{repoID: id}, nil
+	return mailIdentity{repoID: repoID, repoPath: repoPath}, nil
+}
+
+// mailRemoteRepoScope resolves --repo for a remote target into the identity
+// the mail wire scopes by: the REPOSITORY id the daemon keys its mail store
+// and session registry by — not the prj_… registry id
+// resolveRemoteProjectSelector answers for the project-admin routes. A prj_
+// selector looks the project up in the target's own registry and takes its
+// durable recorded RepoID (mailProjectRepoScope); a path selector goes on
+// the wire verbatim as repo_path — this machine's filesystem cannot resolve
+// it, so the daemon resolves it on its own host, exactly as the request
+// contract intends.
+func mailRemoteRepoScope(selector string) (repoID, repoPath string, err error) {
+	if config.ValidateProjectID(selector) != nil {
+		p, err := remoteProjectPath(selector)
+		if err != nil {
+			return "", "", err
+		}
+		return "", p, nil
+	}
+	projects, err := routedListProjects()
+	if err != nil {
+		return "", "", err
+	}
+	return mailProjectRepoScope(selector, projects)
+}
+
+// mailProjectRepoScope picks the mail wire scope of a registered project in
+// the target daemon's registry: its durable RepoID when one is written down
+// (#3530), else its recorded root sent as repo_path for the daemon to
+// resolve. A prj_ id the registry does not carry is a usage refusal.
+func mailProjectRepoScope(selector string, projects []config.Project) (string, string, error) {
+	for _, p := range projects {
+		if p.ID == selector {
+			if p.RepoID != "" {
+				return p.RepoID, "", nil
+			}
+			return "", p.Root, nil
+		}
+	}
+	return "", "", mailUsage(fmt.Sprintf(
+		"%s is not a project registered on the daemon at %s; run `af projects list` to see its projects",
+		selector, apiclient.RemoteTargetURL()))
 }
 
 // --- routing & exit codes -------------------------------------------------------
@@ -264,6 +313,15 @@ func mailUsage(msg string) error { return &mailUsageError{msg} }
 func mailExitCode(err error) int {
 	var usage *mailUsageError
 	if errors.As(err, &usage) {
+		return 2
+	}
+	// A remote refusal's class rides the envelope code — the sandbox scrub
+	// may have replaced the message the leads below would match.
+	var outcome *apiclient.MailOutcomeError
+	if errors.As(err, &outcome) {
+		if outcome.Code == apiproto.ErrorCodeMailUnhandledCap {
+			return 3
+		}
 		return 2
 	}
 	msg := err.Error()
@@ -417,6 +475,7 @@ var mailSendCmd = &cobra.Command{
 			err = callMailRoute("SendMail", daemon.SendMailRequest{
 				SessionID: caller.sessionID,
 				RepoID:    caller.repoID,
+				RepoPath:  caller.repoPath,
 				To:        mailSendToFlag,
 				Type:      msgType,
 				Subject:   mailSendSubjectFlag,
@@ -456,6 +515,7 @@ var mailCheckCmd = &cobra.Command{
 			if err := callMailRoute("CheckMail", daemon.CheckMailRequest{
 				SessionID: caller.sessionID,
 				RepoID:    caller.repoID,
+				RepoPath:  caller.repoPath,
 				Peek:      mailCheckPeekFlag,
 				WaitMs:    mailCheckWaitFlag.Milliseconds(),
 				Types:     mailCheckTypesFlag,
@@ -499,6 +559,7 @@ var mailListCmd = &cobra.Command{
 			if err := callMailRoute("ListMail", daemon.ListMailRequest{
 				SessionID: caller.sessionID,
 				RepoID:    caller.repoID,
+				RepoPath:  caller.repoPath,
 				To:        mailListToFlag,
 				From:      mailListFromFlag,
 				Unhandled: mailListUnhandledFlag,
@@ -563,6 +624,7 @@ func mailFinishCmd(kind mail.Type) *cobra.Command {
 				err = callMailRoute("FinishDispatch", daemon.FinishDispatchRequest{
 					SessionID: caller.sessionID,
 					RepoID:    caller.repoID,
+					RepoPath:  caller.repoPath,
 					Type:      string(kind),
 					Summary:   summary,
 					Payload:   payload,
@@ -615,6 +677,7 @@ var mailShowCmd = &cobra.Command{
 			if err := callMailRoute("GetMail", daemon.GetMailRequest{
 				SessionID: caller.sessionID,
 				RepoID:    caller.repoID,
+				RepoPath:  caller.repoPath,
 				ID:        args[0],
 			}, &resp); err != nil {
 				return nil, err

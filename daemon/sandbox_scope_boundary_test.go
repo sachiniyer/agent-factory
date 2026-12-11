@@ -538,7 +538,9 @@ func TestSandboxScope_StoreThenReadDoesNotDependOnMembership(t *testing.T) {
 
 	// Mail is a write/read pair too (#8235 PR 7): subject, body and payload are
 	// stored by the send and read back by list and get, so they come back
-	// verbatim whether or not the text is in the host layout.
+	// verbatim whether or not the text is in the host layout — and a caller's
+	// payload KEYS are caller text too: scrubbing a layout-shaped key would
+	// corrupt the payload and oracle the layout (Codex on PR 7).
 	for _, guess := range []string{guessA, guessB} {
 		code, out := f.call(t, f.secret, "/v1/SendMail",
 			`{"to":"me","subject":"`+guess+`","body":"`+guess+`","payload":{"k":"`+guess+`"}}`)
@@ -553,6 +555,15 @@ func TestSandboxScope_StoreThenReadDoesNotDependOnMembership(t *testing.T) {
 		require.NoError(t, json.Unmarshal([]byte(out), &env))
 		_, got := f.call(t, f.secret, "/v1/GetMail", `{"id":"`+env.Data.ID+`"}`)
 		assert.Contains(t, got, guess, "and so does the single-message read")
+
+		// The guess appears ONLY as a payload object key — the read can
+		// contain it at all only if keys come back verbatim.
+		code, out = f.call(t, f.secret, "/v1/SendMail",
+			`{"to":"me","subject":"s","body":"b","payload":{"`+guess+`":1}}`)
+		require.Equalf(t, http.StatusOK, code, "the key carrier send must succeed: %s", out)
+		require.NoError(t, json.Unmarshal([]byte(out), &env))
+		_, got = f.call(t, f.secret, "/v1/GetMail", `{"id":"`+env.Data.ID+`"}`)
+		assert.Contains(t, got, guess, "a payload's own keys come back verbatim")
 	}
 	assert.Emptyf(t, scrubHits(), "the backstop scrub changed a success body: the projection or the classification let a layout-shaped string through")
 

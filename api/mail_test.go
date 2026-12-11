@@ -17,6 +17,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/sachiniyer/agent-factory/apiclient"
+	"github.com/sachiniyer/agent-factory/apiproto"
+	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/daemon"
 	"github.com/sachiniyer/agent-factory/mail"
 	"github.com/sachiniyer/agent-factory/session"
@@ -169,6 +171,53 @@ func TestMailRemoteCaller_UnboundCredentialNeedsRepo(t *testing.T) {
 	assert.Contains(t, err.Error(), "--repo is required")
 	assert.Contains(t, err.Error(), "http://box.example:8443")
 	assert.Equal(t, 2, mailExitCode(err))
+}
+
+// The mail wire scopes by the REPOSITORY id, not the prj_… registry id a
+// project-admin route would take: a prj_ selector resolves to the project's
+// recorded RepoID (or its root as repo_path when nothing was written down),
+// and a path goes on the wire verbatim for the daemon to resolve on ITS host
+// (Codex on PR 7).
+func TestMailRemoteRepoScope_ResolvesToRepositoryIdentity(t *testing.T) {
+	t.Setenv("AF_DAEMON_URL", "http://box.example:8443")
+	projects := []config.Project{
+		{ID: "prj_a1", Root: "/repo/alpha", RepoID: "repo_alpha"},
+		{ID: "prj_b2", Root: "/repo/beta"}, // never resolved — no RepoID recorded
+	}
+
+	id, path, err := mailProjectRepoScope("prj_a1", projects)
+	require.NoError(t, err)
+	assert.Equal(t, "repo_alpha", id)
+	assert.Empty(t, path)
+
+	id, path, err = mailProjectRepoScope("prj_b2", projects)
+	require.NoError(t, err)
+	assert.Empty(t, id)
+	assert.Equal(t, "/repo/beta", path, "an unresolved record sends its root for the daemon to resolve")
+
+	_, _, err = mailProjectRepoScope("prj_zz", projects)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not a project registered")
+	assert.Equal(t, 2, mailExitCode(err), "a bad selector is a usage refusal")
+
+	// A path selector never consults the registry — it is sent as repo_path.
+	id, path, err = mailRemoteRepoScope("/anywhere/on/the/remote/host")
+	require.NoError(t, err)
+	assert.Empty(t, id)
+	assert.Equal(t, "/anywhere/on/the/remote/host", path)
+}
+
+// A remote mail refusal arrives as an envelope code, not a message the
+// leads can match — the sandbox scrub replaces daemon-composed error text.
+// The code still maps to the documented exit codes.
+func TestMailExitCode_MapsRemoteOutcomeCodes(t *testing.T) {
+	assert.Equal(t, 2, mailExitCode(&apiclient.MailOutcomeError{
+		Code: apiproto.ErrorCodeMailRefusal, Message: "the request was not accepted"}))
+	assert.Equal(t, 3, mailExitCode(&apiclient.MailOutcomeError{
+		Code: apiproto.ErrorCodeMailUnhandledCap, Message: "the daemon could not complete this request"}))
+	// Wrapped the way remoteMutationError would leave it.
+	assert.Equal(t, 2, mailExitCode(fmt.Errorf("af mail: %w", &apiclient.MailOutcomeError{
+		Code: apiproto.ErrorCodeMailRefusal, Message: "x"})))
 }
 
 // Inside tmux, a pane identity that cannot be classified — a failed tmux
