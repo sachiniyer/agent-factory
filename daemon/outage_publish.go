@@ -37,12 +37,6 @@ func (m *Manager) refreshInstanceStatusPublishingOutage(repoID string, instance 
 	repoStartLock := m.startLockForRepo(repoID)
 	repoStartLock.Lock()
 	defer repoStartLock.Unlock()
-	// Re-read under the lock, same ordering domain as the poll's own publish, so
-	// the last event on the wire is the newest state.
-	data := instance.ToInstanceData()
-	if data.InFlightOp != session.OpNone {
-		return
-	}
 	// The refresh above can be what finishes a kill, and a kill can commit while
 	// it runs. A session.updated published after session.killed makes a thin
 	// client upsert the row back from a whole-row payload (#5723). The registry
@@ -53,7 +47,20 @@ func (m *Manager) refreshInstanceStatusPublishingOutage(repoID string, instance 
 	key := daemonInstanceKey(repoID, instance.Title)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// Re-read under the locks, same ordering domain as the poll's own publish,
+	// so the last event on the wire is the newest state. The snapshot and the
+	// write share the repo row-write lock — the pause checkpoint's ordering
+	// domain — so this reconciliation writer cannot land an older whole-row
+	// image over a pause marker (#5571 W11).
+	rowLock := m.rowWriteLockForRepo(repoID)
+	rowLock.Lock()
+	data := instance.ToInstanceData()
+	if data.InFlightOp != session.OpNone {
+		rowLock.Unlock()
+		return
+	}
 	if m.instances[key] != instance || instance.UserKilled() {
+		rowLock.Unlock()
 		return
 	}
 	if tabsChanged {
@@ -65,6 +72,7 @@ func (m *Manager) refreshInstanceStatusPublishingOutage(repoID string, instance 
 			m.warn().Printf("off-box tab reconciliation for %q could not be persisted: %v", instance.Title, err)
 		}
 	}
+	rowLock.Unlock()
 	m.publishEvent(agentproto.EventSessionUpdated, data)
 }
 

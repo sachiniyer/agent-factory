@@ -57,3 +57,49 @@ func TestRefreshStatusPublishingOutage_NoUpdatedAfterTheRowIsGone(t *testing.T) 
 		t.Fatalf("published %d session.updated for a row no longer registered — a late event resurrects a killed session", got)
 	}
 }
+
+// TestRefreshStatusPublishingOutage_SerializesWithTheRowWriteLock is the #5571
+// W11 finding on the reconciliation side: this writer snapshots and persists a
+// whole row under the start lock and m.mu only, so a pause checkpoint holding
+// the row-write lock could be overtaken by an older snapshot landing after it —
+// erasing the durable pause marker. The snapshot+persist must join the row
+// lock's ordering domain.
+//
+// The deterministic check is the blocking itself: hold the row lock and the
+// reconciliation cannot reach its write.
+//
+// PRE-FIX BEHAVIOR THIS REPRODUCES: the writer took only the start lock and
+// m.mu, so it completed while the row lock was held.
+func TestRefreshStatusPublishingOutage_SerializesWithTheRowWriteLock(t *testing.T) {
+	withRemoteLossThresholds(t, 3, time.Minute, time.Second)
+	manager, repoID, repoPath := newStatusTestManager(t)
+	inst, _ := registerStartedRemote(t, manager, repoID, repoPath, "outage-rowlock", "http://127.0.0.1:1", session.Running)
+
+	rowLock := manager.rowWriteLockForRepo(repoID)
+	rowLock.Lock()
+
+	done := make(chan struct{})
+	go func() {
+		manager.refreshInstanceStatusPublishingOutage(repoID, inst)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		rowLock.Unlock()
+		t.Fatal("the reconciliation published while a pause checkpoint held the row lock: " +
+			"its snapshot+write is not serialized against pause/resume checkpoints, so a stale " +
+			"unpaused payload can land after the marker")
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	rowLock.Unlock()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the reconciliation never finished after the row lock was released")
+	}
+	if inst.UnreachableSnapshot() == nil {
+		t.Fatal("premise: the unanswered probe must raise the unreachable flag")
+	}
+}
