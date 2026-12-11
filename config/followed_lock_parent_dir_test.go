@@ -708,3 +708,91 @@ func TestMigratePersonalConfigDeleteRefusesAMismatchedLinkDir(t *testing.T) {
 	assert.NoFileExists(t, filepath.Join(second, ProjectRegistryDirName, projectID, TomlConfigFileName+".bak"),
 		"no backup reached the mismatched link directory")
 }
+
+// TestMigratePersonalConfigDeleteTakebackCannotFollowAMovedHome is the refused
+// delete's take-back half of the pinned delete: the repoint lands between the
+// backup write and the confirm — after the locked home's registry already
+// holds the new .bak. The path-based os.Remove(backupPath) this replaced
+// resolved the moved home and unlinked whatever then sat at that name — here,
+// the OTHER home's only backup, deleted by an operation whose error says
+// nothing was written. The take-back lands through the pinned link directory,
+// in the directory the backup was actually written into.
+func TestMigratePersonalConfigDeleteTakebackCannotFollowAMovedHome(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	const projectID = "prj_dddddddddddddddddddddddddddddddd"
+	const doomed = "[root_agent]\nenabled = true\n"
+	configLink, home, first, second := retargetablePersonalHome(t, projectID, doomed)
+
+	// The backup the retargeted home already holds — the file a path-based
+	// take-back removes once the home link no longer names first's registry.
+	precious := filepath.Join(second, ProjectRegistryDirName, projectID, TomlConfigFileName+".bak")
+	require.NoError(t, os.WriteFile(precious, []byte("# do not lose me\n"), 0o644))
+
+	// The repoint lands between the delete branch's backup write and its
+	// confirm — the window migrateWriteRaceHookForTest exists to drive.
+	migrateWriteRaceHookForTest = func() { retargetHome(t, home, second) }
+	t.Cleanup(func() { migrateWriteRaceHookForTest = nil })
+
+	err := withFollowedFileLock(configLink, func(locked lockedTarget) error {
+		_, mErr := migrateConfigFileWithPolicy(locked, migrateDocPersonal)
+		return mErr
+	})
+	require.Error(t, err, "the confirm after the retarget must refuse the delete — the home no longer names the locked directory")
+
+	assert.Equal(t, "# do not lose me\n", readString(t, precious),
+		"a backup in a home this operation never locked must survive — the take-back lands through the pinned directory")
+	// The locked home keeps its config and the lock this acquisition created;
+	// our own backup was taken back out of the directory it was written into.
+	assert.Equal(t, []string{TomlConfigFileName, TomlConfigFileName + ".lock"},
+		entryNames(t, filepath.Join(first, ProjectRegistryDirName, projectID)),
+		"a refusal that says nothing was written takes its own backup back out of the locked directory")
+	assert.Equal(t, []string{TomlConfigFileName, TomlConfigFileName + ".bak"},
+		entryNames(t, filepath.Join(second, ProjectRegistryDirName, projectID)),
+		"and nothing of the delete reached the retargeted home")
+}
+
+// TestMigratePersonalConfigDeleteLinkOnlyTakesBackItsLock drives the repointed-
+// home delete for a symlinked config through withFollowedFileLock, the layer
+// the pinFollowedTarget callers above bypass — so the .lock the followed lock
+// creates beside the symlink's TARGET is really there to be taken back. A
+// delete that removes only the link must leave the target's directory as it
+// found it: <target>.lock was created for a write that never came, and the
+// link-only path takes it back out (#8247), while the registry keeps nothing
+// but the delete's own backup.
+func TestMigratePersonalConfigDeleteLinkOnlyTakesBackItsLock(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	const projectID = "prj_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	const doomed = "[root_agent]\nenabled = true\n"
+	configLink, home, first, second, target := retargetablePersonalSymlink(t, projectID, doomed)
+	targetBody := readString(t, target)
+
+	migrateDeleteRaceHookForTest = func() { retargetHome(t, home, second) }
+	t.Cleanup(func() { migrateDeleteRaceHookForTest = nil })
+
+	var result *MigrationResult
+	err := withFollowedFileLock(configLink, func(locked lockedTarget) error {
+		res, mErr := migrateConfigFileWithPolicy(locked, migrateDocPersonal)
+		result = res
+		return mErr
+	})
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.True(t, result.DeletedFile)
+
+	// The link is gone from the locked home's registry — through linkDirFD,
+	// not the moved home — and only its backup remains there: the followed
+	// lock put its .lock beside the TARGET, not in the registry.
+	assert.Equal(t, []string{TomlConfigFileName + ".bak"},
+		entryNames(t, filepath.Join(first, ProjectRegistryDirName, projectID)),
+		"the registry holds the delete's backup and nothing else")
+	assert.Equal(t, targetBody, readString(t, target),
+		"the link's dotfiles target keeps every byte")
+	assert.NoFileExists(t, target+".lock",
+		"the .lock the followed lock created beside the target for a write that never came is taken back out (#8247)")
+	assert.Equal(t, []string{TomlConfigFileName},
+		entryNames(t, filepath.Join(second, ProjectRegistryDirName, projectID)),
+		"the retargeted home's registry is untouched")
+	assert.Equal(t, "[other]\nx = 1\n",
+		readString(t, filepath.Join(second, ProjectRegistryDirName, projectID, TomlConfigFileName)),
+		"and its active config is byte-identical")
+}
