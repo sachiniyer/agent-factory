@@ -348,6 +348,13 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 		pending := map[TreeProcKey][]TreeProcKey{}
 		probeReads := map[TreeProcKey]ProcClock{}
 		departedPending := map[TreeProcKey][]TreeProcKey{}
+		// Two passes, because Carried is a map: every zombie clock is
+		// refreshed BEFORE any child's absorption is judged (Codex
+		// 4883943445). Judging a reaped child against a departed parent
+		// whose probe has not run yet reads the STALE Kids and carries the
+		// child next to the parent's soon-refreshed fold — counting it twice
+		// whenever map order walks the child first.
+		var reaped []TreeProcKey
 		for key, e := range ledger.Carried {
 			if _, live := memberIdx[key]; live || e.Absorbed {
 				continue
@@ -368,6 +375,10 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 				total += c.CPU
 				continue
 			}
+			reaped = append(reaped, key)
+		}
+		for _, key := range reaped {
+			e := ledger.Carried[key]
 			if _, live := memberIdx[e.Parent]; live {
 				// Retire the entry only on PROOF: the parent's reaped-
 				// children counter grew by this member's CPU since the
