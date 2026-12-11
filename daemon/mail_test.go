@@ -746,3 +746,62 @@ func TestMailCheck_UnwrittenAckStopsTheClaim(t *testing.T) {
 	assert.Equal(t, "one", check.Messages[0].Body)
 	assert.Equal(t, 1, box.store.UnhandledCount(), "only the unwritten message remains")
 }
+
+// A send whose record landed but never fsynced IS stored — AppendWithDispatches
+// indexes a landed line on purpose (mail/mail.go) — so the send must answer the
+// stored id plus the committed-outcome warning and still wake waiters, never a
+// bare failure that loses the id and invites a retry duplicating the accepted
+// message (#8302). The seam appends for real, exactly as a landed line does,
+// then reports the unconfirmed durability.
+func TestMailSend_LandedUnsyncedAppendStillReportsStored(t *testing.T) {
+	f := newMailFixture(t)
+
+	// Open the repo's box so a generation channel exists to capture.
+	_, err := f.mgr.mailStoreFor(f.repoA)
+	require.NoError(t, err)
+	gen := f.mgr.mailGeneration(f.repoA)
+	require.NotNil(t, gen)
+
+	prev := mailAppendWithDispatches
+	t.Cleanup(func() { mailAppendWithDispatches = prev })
+	mailAppendWithDispatches = func(b *mailBox, m mail.Message, ds []mail.Dispatch) (mail.Message, error) {
+		stored, err := b.store.AppendWithDispatches(m, ds)
+		require.NoError(t, err)
+		return stored, fmt.Errorf("%w: injected fsync failure", mail.ErrDurabilityUnconfirmed)
+	}
+
+	var resp SendMailResponse
+	require.NoError(t, f.cs.sendMail(SendMailRequest{SessionID: f.me.ID, To: "peer", Body: "landed"}, &resp))
+	require.NotEmpty(t, resp.ID, "a landed send must still answer the stored id")
+	committed, warning := resp.CommittedOutcome()
+	require.True(t, committed, "the send must report committed-with-warning, not a bare failure")
+	assert.Contains(t, warning, "durability unconfirmed")
+	assert.Equal(t, "peer", resp.To)
+	assert.Equal(t, "me", resp.From)
+	assert.Equal(t, []string{"peer"}, resp.Recipients)
+
+	// The accepted message wakes long-pollers: the pre-send generation closed.
+	select {
+	case <-gen:
+	case <-time.After(3 * time.Second):
+		t.Fatal("a landed-but-unsynced send did not wake the repo's mail generation")
+	}
+
+	// And the record really is delivered: the recipient's check claims it —
+	// a retry that appended a second copy would deliver it twice.
+	var check CheckMailResponse
+	require.NoError(t, f.cs.checkMail(context.Background(), CheckMailRequest{SessionID: f.peer.ID}, &check))
+	require.Len(t, check.Messages, 1)
+	assert.Equal(t, resp.ID, check.Messages[0].ID)
+	assert.Equal(t, "landed", check.Messages[0].Body)
+}
+
+// mailStoreError's backstop: the landed-but-unsynced sentinel maps to the
+// committed carrier — classified mutation_committed, never an opaque 500
+// (#8302). sendMail/finishDispatch intercept it first; this is the fallback
+// that keeps a bare leak from any future path honest.
+func TestMailStoreError_DurabilityUnconfirmedIsCommitted(t *testing.T) {
+	err := mailStoreError(fmt.Errorf("%w: fsync: disk went away", mail.ErrDurabilityUnconfirmed))
+	assert.True(t, isMutationCommitted(err), "a bare durability leak must classify committed, not opaque-500")
+	assert.ErrorContains(t, err, "durability unconfirmed")
+}
