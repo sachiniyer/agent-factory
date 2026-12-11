@@ -497,6 +497,7 @@ func TestReconcileSyncedAccountWithoutAnAccountIsSilent(t *testing.T) {
 // loop keeps converging the rest, while the whole-archive refusal stays intact for a
 // genuinely hostile sender.
 func TestAccountReconcileToleratesASymlinkedCredentialPath(t *testing.T) {
+	wholeCopySync(t)
 	a, b := syncedPair(t, secretV1)
 
 	// Replace b's credential with a symlink to a regular file holding the content
