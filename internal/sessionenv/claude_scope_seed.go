@@ -188,9 +188,9 @@ func mergeClaudeStateFile(path string, mutate func(map[string]any)) bool {
 	if err != nil {
 		return false
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return false
-	}
+	// No MkdirAll: seedClaudeScopeDir only runs where .credentials.json
+	// already exists, so the scope dir is present — and a bare MkdirAll
+	// under the AF home is refused anyway (#1093, bare_mkdirall_test).
 	tmp := path + ".af-seed.tmp"
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return false
