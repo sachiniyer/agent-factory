@@ -376,9 +376,13 @@ an argument, a log, or the provision JSON on the sandbox. Kill, archive and
 reap end access at once — a request from a dead session's callback is refused.
 
 Because the sandbox is made for the one session and retired with it, sessions
-created by *another* session (an agent dispatching lanes) get credentials under
-the same project opt-in — the per-host creator rule that listed hosts keep does
-not apply here.
+created by *another* session (an agent dispatching lanes — a sandbox session's
+own callback credential can run `af sessions create --backend hook` in its
+project, the same create a local agent can run) get credentials under the same
+project opt-in — the per-host creator rule that listed hosts keep does not
+apply here. In its place is a creator-eligibility stamp: a lane an ineligible
+session dispatched is not lent credentials, and while the licence is on an
+ineligible creator cannot run the hook create at all.
 
 **`launch_cmd` sessions are not covered.** That contract hands the transport
 and the workspace to your script — af neither clones nor wires a callback into

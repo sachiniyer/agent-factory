@@ -109,13 +109,21 @@ const refuseAgentHookCreateNoRecordedHostText = "this project lends its provisio
 // the account when it turns on. While the licence IS on the same verdict
 // refuses the create outright: a creator that could not itself hold the
 // account must not launder it through a session it creates and then prompts.
-func (m *Manager) gateAgentCredentialedHookCreate(req *CreateSessionRequest) error {
-	if req.createdBySandbox == "" || strings.TrimSpace(req.Backend) != "hook" ||
-		strings.TrimSpace(req.Account) == "" {
+func (m *Manager) gateAgentCredentialedHookCreate(req *CreateSessionRequest, workspace string) error {
+	if req.CreatedBySandbox == "" || strings.TrimSpace(req.Account) == "" {
 		return nil
 	}
-	createErr := m.refuseAgentCredentialedHookCreate(req.createdBySandbox)
-	if createErr != nil && hookAgentLicenceForRoot(req.RepoPath) {
+	// The kind is RESOLVED against the project's own configuration — an
+	// explicit --backend hook, a --force-remote, and an empty backend the
+	// repo's `backend` key resolves to hook all land on the same placement,
+	// and a repo-config default must not slip the verdict (the same boundary
+	// hookVerdictForSandboxCreate guards).
+	kind, err := createBackendKind(*req, workspace)
+	if err != nil || kind != session.BackendHook {
+		return nil
+	}
+	createErr := m.refuseAgentCredentialedHookCreate(req.CreatedBySandbox)
+	if createErr != nil && hookAgentLicenceForRoot(workspace) {
 		return createErr
 	}
 	req.creatorAccountEligible = createErr == nil

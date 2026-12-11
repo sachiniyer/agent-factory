@@ -95,7 +95,7 @@ func createDispatchOpens(req CreateSessionRequest, data session.InstanceData) bo
 	if req.Prompt == "" {
 		return false
 	}
-	if req.SessionID == "" && req.createdBySandbox == "" && req.TaskID == "" {
+	if req.SessionID == "" && req.CreatedBySandbox == "" && req.TaskID == "" {
 		return false
 	}
 	if data.ID == "" || data.ReportTo == "" {

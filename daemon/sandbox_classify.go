@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"strings"
 
+	"github.com/sachiniyer/agent-factory/apiproto"
 	"github.com/sachiniyer/agent-factory/mail"
 	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/task"
@@ -91,11 +92,26 @@ var sandboxStringClasses = map[reflect.Type]map[string]fieldSpec{
 		// guessed host as a layout existence oracle.
 		"host": callerText,
 	},
-	// The projected task (sandboxSafeTask). last_run_status is projected to the
-	// closed head of the status (sandboxRunStatusHead): the rest is free-form.
+	// The projected task (sandboxSafeTask), now the parity projection: it keeps
+	// every field a local agent's `af tasks` view carries, withholding the
+	// daemon's path/repo identity, internal provenance, and the audit trail;
+	// last_run_status is projected to its closed head (sandboxRunStatusHead).
 	reflect.TypeFor[task.Task](): {
 		"id": closedVocab("task id"), "name": callerText, "prompt": callerText, "cron_expr": callerText,
 		"target_session": callerText, "last_run_status": closedVocab("run status heads"),
+		"watch_cmd": callerText, "on_complete": closedVocab("on_complete enum"),
+		// Host is the listed-host name the caller may pick with --host — caller
+		// text it sends back, like a session row's host.
+		"host": callerText, "program": closedVocab("supported agent names"),
+		"last_run_target": callerText, "last_run_id": closedVocab("session id"),
+		"added_by":             closedVocab("session id"),
+		"unschedulable_reason": closedVocab("unschedulable reason enum"),
+		"arming":               closedVocab("arming enum"),
+		// Withheld by the projection but still reachable from the type: the
+		// daemon's absolute path, the bound repo identity, and internal
+		// provenance. The audit trail is withheld too, but it is a slice, not a
+		// string field — nothing to classify.
+		"project_path": withheld, "repo_id": withheld, "sandbox_owner": withheld,
 	},
 	reflect.TypeFor[SnapshotResponse](): {"boot_id": closedVocab("daemon boot id"), "caller": closedVocab("session id")},
 	// The paging cursor is never returned to a sandbox (HandleSnapshot withholds
@@ -141,6 +157,71 @@ var sandboxStringClasses = map[reflect.Type]map[string]fieldSpec{
 		"id": closedVocab("mail message id"), "to": callerText, "from": callerText,
 		"recipients": callerText, "reply_to": closedVocab("mail message id"),
 	},
+	// --- parity verbs -----------------------------------------------------------
+	// A branch af does not own, left in the repo by a kill/restore: a branch name
+	// is caller text, like the projected row's branch.
+	reflect.TypeFor[session.KeptBranch]():      {"name": callerText},
+	reflect.TypeFor[RestoreArchivedResponse](): {"worktree_path": withheld},
+	reflect.TypeFor[RestoreSessionResponse]():  {"worktree_path": withheld},
+	// The agent pane's own text: the session's output, not the daemon's.
+	reflect.TypeFor[PreviewSessionResponse](): {"text": callerText},
+	// Reason strings are daemon-composed outcome text — withheld like warning.
+	reflect.TypeFor[ResumeFromLimitResponse]():        {"reason": withheld},
+	reflect.TypeFor[ConfirmHandoffDeliveryResponse](): {"reason": withheld},
+	// What the replacement can read of the previous conversation: carry/fresh
+	// reasons are daemon-composed text.
+	reflect.TypeFor[session.HandoffConversation](): {"carry_failure": withheld, "resume_unverified": withheld},
+	reflect.TypeFor[HandoffSessionResponse](): {
+		// from_account is the operator's account name, daemon-read; to_account is
+		// the account the caller named in the request.
+		"from_account": withheld, "to_account": callerText,
+		"from": closedVocab("supported agent names"), "to": closedVocab("supported agent names"),
+		"head_sha": closedVocab("git sha"),
+	},
+	reflect.TypeFor[DeliverPromptResponse](): {
+		"status":          closedVocab("deliver status enum"),
+		"delivery_status": closedVocab("delivery status enum"),
+	},
+	// The prune accounting: session identities and titles are the caller's own
+	// project's rows; repo ids and reason/warning text stay withheld.
+	reflect.TypeFor[PruneSessionsResponse](): {"older_than": callerText, "warnings": withheld},
+	reflect.TypeFor[PruneCandidate]():        {"id": closedVocab("session id"), "title": callerText, "repo_id": withheld, "branch": callerText},
+	reflect.TypeFor[PruneSkippedEntry]():     {"id": closedVocab("session id"), "title": callerText, "repo_id": withheld, "reason": withheld},
+	reflect.TypeFor[PrunedEntry]():           {"id": closedVocab("session id"), "title": callerText, "repo_id": withheld, "branch": callerText},
+	reflect.TypeFor[PruneIncompleteEntry]():  {"id": closedVocab("session id"), "title": callerText, "repo_id": withheld, "step": withheld, "reason": withheld},
+	// A forgotten row's trail: the workspace path it names is a daemon-host
+	// path, the occupant/tmux/detail strings are daemon-composed verdict text —
+	// everything past the row's own identity is withheld.
+	reflect.TypeFor[PruneForgottenEntry](): {
+		"id": closedVocab("session id"), "title": callerText, "repo_id": withheld,
+		"workspace_path": withheld, "host": callerText, "backend": closedVocab("backend enum"),
+		"occupant": withheld, "tmux_sessions": withheld, "note": withheld, "detail": withheld,
+	},
+	reflect.TypeFor[SuggestSessionNameResponse](): {"name": closedVocab("namegen wordlist")},
+	// The capability pickers a create's flow consults. Wire values and enums are
+	// closed; host names are the caller's own --host vocabulary; labels, reasons,
+	// notes and the ssh address are daemon/operator text — withheld.
+	reflect.TypeFor[ListBackendsResponse](): {
+		"default":        closedVocab("backend enum"),
+		"default_status": closedVocab("backend availability enum"),
+		"default_reason": withheld,
+		"default_host":   callerText,
+	},
+	reflect.TypeFor[BackendOption](): {
+		"name": closedVocab("backend enum"), "label": withheld,
+		"status": closedVocab("backend availability enum"), "reason": withheld,
+		"callback_unavailable_reason": withheld,
+		"readiness":                   closedVocab("host readiness enum"), "note": withheld,
+	},
+	reflect.TypeFor[HostOption](): {
+		"name": callerText, "address": withheld,
+		"status": closedVocab("backend availability enum"), "reason": withheld,
+		"readiness": closedVocab("host readiness enum"), "note": withheld,
+	},
+	reflect.TypeFor[ListProgramsResponse]():            {"default": closedVocab("supported agent names")},
+	reflect.TypeFor[ProgramOption]():                   {"name": closedVocab("supported agent names")},
+	reflect.TypeFor[apiproto.ListOnCompleteResponse](): {},
+	reflect.TypeFor[apiproto.OnCompleteOption]():       {"value": closedVocab("on_complete enum"), "hint": withheld},
 }
 
 // sandboxRunStatusHeads is the closed vocabulary of a task run status's head (the
@@ -174,24 +255,42 @@ func sandboxRunStatusHead(status string) string {
 // scope. The boundary walks a response by it, and a test requires an entry for
 // every admitted route.
 var sandboxResponseTypes = map[string]reflect.Type{
-	"/v1/Snapshot":       reflect.TypeFor[SnapshotResponse](),
-	"/v1/SendPrompt":     reflect.TypeFor[SendPromptResponse](),
-	"/v1/SetAttention":   reflect.TypeFor[SetAttentionResponse](),
-	"/v1/ArchiveSession": reflect.TypeFor[ArchiveSessionResponse](),
-	"/v1/CreateSession":  reflect.TypeFor[CreateSessionResponse](),
-	"/v1/CreateTab":      reflect.TypeFor[CreateTabResponse](),
-	"/v1/CloseTab":       reflect.TypeFor[CloseTabResponse](),
-	"/v1/RenameTab":      reflect.TypeFor[RenameTabResponse](),
-	"/v1/ReorderTab":     reflect.TypeFor[ReorderTabResponse](),
-	"/v1/ListTasks":      reflect.TypeFor[ListTasksResponse](),
-	"/v1/AddTask":        reflect.TypeFor[AddTaskResponse](),
-	"/v1/RemoveTask":     reflect.TypeFor[RemoveTaskResponse](),
-	"/v1/GitCredential":  reflect.TypeFor[GitCredentialResponse](),
-	"/v1/SendMail":       reflect.TypeFor[SendMailResponse](),
-	"/v1/CheckMail":      reflect.TypeFor[CheckMailResponse](),
-	"/v1/ListMail":       reflect.TypeFor[ListMailResponse](),
-	"/v1/GetMail":        reflect.TypeFor[GetMailResponse](),
-	"/v1/FinishDispatch": reflect.TypeFor[FinishDispatchResponse](),
+	"/v1/Snapshot":               reflect.TypeFor[SnapshotResponse](),
+	"/v1/SendPrompt":             reflect.TypeFor[SendPromptResponse](),
+	"/v1/SetAttention":           reflect.TypeFor[SetAttentionResponse](),
+	"/v1/ArchiveSession":         reflect.TypeFor[ArchiveSessionResponse](),
+	"/v1/CreateSession":          reflect.TypeFor[CreateSessionResponse](),
+	"/v1/CreateTab":              reflect.TypeFor[CreateTabResponse](),
+	"/v1/CloseTab":               reflect.TypeFor[CloseTabResponse](),
+	"/v1/RenameTab":              reflect.TypeFor[RenameTabResponse](),
+	"/v1/ReorderTab":             reflect.TypeFor[ReorderTabResponse](),
+	"/v1/ListTasks":              reflect.TypeFor[ListTasksResponse](),
+	"/v1/AddTask":                reflect.TypeFor[AddTaskResponse](),
+	"/v1/RemoveTask":             reflect.TypeFor[RemoveTaskResponse](),
+	"/v1/GitCredential":          reflect.TypeFor[GitCredentialResponse](),
+	"/v1/KillSession":            reflect.TypeFor[KillSessionResponse](),
+	"/v1/RestoreArchived":        reflect.TypeFor[RestoreArchivedResponse](),
+	"/v1/RestoreSession":         reflect.TypeFor[RestoreSessionResponse](),
+	"/v1/PreviewSession":         reflect.TypeFor[PreviewSessionResponse](),
+	"/v1/ResumeFromLimit":        reflect.TypeFor[ResumeFromLimitResponse](),
+	"/v1/ConfirmHandoffDelivery": reflect.TypeFor[ConfirmHandoffDeliveryResponse](),
+	"/v1/SetConversation":        reflect.TypeFor[SetConversationResponse](),
+	"/v1/HandoffSession":         reflect.TypeFor[HandoffSessionResponse](),
+	"/v1/HandoffSessionV2":       reflect.TypeFor[HandoffSessionResponse](),
+	"/v1/PruneSessions":          reflect.TypeFor[PruneSessionsResponse](),
+	"/v1/DeliverPrompt":          reflect.TypeFor[DeliverPromptResponse](),
+	"/v1/ListBackends":           reflect.TypeFor[ListBackendsResponse](),
+	"/v1/ListPrograms":           reflect.TypeFor[ListProgramsResponse](),
+	"/v1/SuggestSessionName":     reflect.TypeFor[SuggestSessionNameResponse](),
+	"/v1/ListOnComplete":         reflect.TypeFor[apiproto.ListOnCompleteResponse](),
+	"/v1/UpdateTask":             reflect.TypeFor[UpdateTaskResponse](),
+	"/v1/TriggerTask":            reflect.TypeFor[TriggerTaskResponse](),
+	"/v1/RestartTask":            reflect.TypeFor[RestartTaskResponse](),
+	"/v1/SendMail":               reflect.TypeFor[SendMailResponse](),
+	"/v1/CheckMail":              reflect.TypeFor[CheckMailResponse](),
+	"/v1/ListMail":               reflect.TypeFor[ListMailResponse](),
+	"/v1/GetMail":                reflect.TypeFor[GetMailResponse](),
+	"/v1/FinishDispatch":         reflect.TypeFor[FinishDispatchResponse](),
 }
 
 // jsonField is one JSON-visible field of a struct type, with the struct type that
