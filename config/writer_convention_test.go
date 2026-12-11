@@ -64,6 +64,15 @@ var writerConventionExemptions = map[string]writerExemption{
 	// resolve the path afresh and, after a retarget, take out an unrelated
 	// backup in a directory this operation never locked (#3697 review).
 	"filelock.go:removeSibling:golang.org/x/sys/unix.Unlinkat": {calls: 1, reason: "undoes the pinned handle's own backup, inside the directory it was written in; a path-based remove could delete a different directory's file"},
+	// The delete branch's link-side counterparts to removeSibling. Both are
+	// pinned to the link's directory (the project registry for a symlinked
+	// personal config) so a repointed AGENT_FACTORY_HOME cannot redirect the
+	// unlink of the link itself — or the backup beside it — into another home
+	// in the confirm-to-delete window. The path-based os.Remove these replaced
+	// re-resolved the home at call time and could delete another home's active
+	// config; the fd cannot be moved (#8247).
+	"filelock_link.go:removeLink:golang.org/x/sys/unix.Unlinkat":        {calls: 1, reason: "unlinks the LINK itself through the link's pinned directory; os.Remove would re-resolve the home and could delete another home's config after a retarget"},
+	"filelock_link.go:removeLinkSibling:golang.org/x/sys/unix.Unlinkat": {calls: 1, reason: "undoes the delete-branch backup written beside the link, inside the pinned link directory; a path-based remove could delete a different directory's file"},
 	// The conversion's config.json → config.json.bak move. It renames a sibling
 	// of the locked config.toml, so os.Rename (the path-based spelling the
 	// conversion was first written with) resolved both ends through the home
