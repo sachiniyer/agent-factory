@@ -35,10 +35,12 @@ import (
 // written back.
 
 // sandboxAgentConfigEntries reports the files this provision places operator config:
-// an account-scoped session on a licensed host with declared entries for its agent.
+// an account-scoped session on a licensed target (a listed host, or a
+// provision_cmd hook sandbox its project opted in) with declared entries for
+// its agent.
 func (w *sandboxWorkspace) sandboxAgentConfigEntries() []string {
 	if len(w.spec.AgentConfigFiles) == 0 || w.spec.Account.Dir == "" ||
-		strings.TrimSpace(w.spec.AccountSyncHost) == "" {
+		(strings.TrimSpace(w.spec.AccountSyncHost) == "" && !w.spec.AccountSyncHook) {
 		return nil
 	}
 	var files []string

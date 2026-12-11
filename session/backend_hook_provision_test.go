@@ -140,6 +140,7 @@ func TestHookProvisionSSHCommandEmitsOnlyKnownOptions(t *testing.T) {
 		"RemoteCommand":         "7.6",
 		"StrictHostKeyChecking": "1.2",
 		"BatchMode":             "1.2",
+		"ForwardAgent":          "1.2",
 	}
 
 	// BOTH shapes: a full record emits `-p` and `user@host`; a minimal one emits

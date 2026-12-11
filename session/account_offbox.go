@@ -45,6 +45,27 @@ func listedAccountHost(kind BackendKind, repoRoot, pick string) (string, bool, e
 	return name, true, nil
 }
 
+// hookAccountCarried reports whether a hook session in the project owning
+// repoRoot may carry an account: the project opted in via
+// [hook_credentials] agent — the licence that stands in for a listed host
+// here, resolved live the same way — AND the project is on the provision_cmd
+// contract, the one mode af itself provisions on the hook's behalf (#2847).
+// A launch_cmd-only project has no synced scope to put the account in, so it
+// is not carried whatever the opt-in says.
+//
+// The pick is unused: a hook session names no host — provision_cmd decides
+// where it runs. A non-nil error is the same "licence undeterminable" as
+// listedAccountHost's, and must likewise be surfaced rather than read as a
+// determined refusal (#7078).
+func hookAccountCarried(repoRoot string) (bool, error) {
+	cfg, err := resolveRepoConfig(repoRoot)
+	if err != nil {
+		return false, err
+	}
+	return cfg.HookCredentials.Agent &&
+		cfg.RemoteHooks != nil && cfg.RemoteHooks.UsesProvisionCmd(), nil
+}
+
 // accountCarried reports whether a session of this kind placed by pick can carry
 // its account: docker (a mount, #3082) or ssh on a listed host (a synced scope,
 // W7.3). A non-nil error means the answer could not be determined because the
@@ -77,7 +98,26 @@ func accountCarriedHost(kind BackendKind, repoRoot, pick string) (host string, c
 	if kind.CarriesAccount() {
 		return "", true, nil
 	}
+	if kind == BackendHook {
+		carried, err := hookAccountCarried(repoRoot)
+		return "", carried, err
+	}
 	return listedAccountHost(kind, repoRoot, pick)
+}
+
+// AccountCarriedForType is accountCarried keyed the way the daemon keeps its
+// sessions — by the persisted backend discriminator (sandboxBackendKindForType:
+// "ssh", "sandbox", "docker", "remote"). The daemon's creator-eligibility rules
+// ask it whether a caller's own placement could carry an account under the live
+// licence (accountHoldable); a type that maps to no off-box runtime — local —
+// is not answered here at all (false, nil): the box the operator's own code
+// runs on is the callers' early case, not this function's concern.
+func AccountCarriedForType(t, repoRoot, pick string) (bool, error) {
+	kind, ok := sandboxBackendKindForType(t)
+	if !ok {
+		return false, nil
+	}
+	return accountCarried(kind, repoRoot, pick)
 }
 
 // pinAccountHost holds an account-bearing ssh provision to the host its account

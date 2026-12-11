@@ -319,7 +319,10 @@ func (s *controlServer) createSessionScoped(ctx context.Context, req CreateSessi
 		}
 		// While a host is push-licensed, no code the operator did not place runs
 		// on it (#5571 W7.8): sessions on one host share its ssh user. A hook
-		// create names no listed host — its provision_cmd decides where it runs.
+		// create names no listed host — its provision_cmd decides where it
+		// runs. The account half of its boundary is checked inside
+		// createSession (refuseAgentCredentialedHookCreate), where the resolved
+		// account is known; the push half stamps here.
 		if strings.TrimSpace(req.Backend) != "hook" {
 			if err := s.manager.refuseSandboxCreateOnLicensedHost(req.Host); err != nil {
 				return err

@@ -438,3 +438,63 @@ func TestAccountSyncTargetKeepsATrailingDot(t *testing.T) {
 		assert.NotEqual(t, target(pair[0]), target(pair[1]), "%q and %q are not one destination", pair[0], pair[1])
 	}
 }
+
+// The creator rule's caller-side half asks the SAME question as a send — not
+// "does the name still resolve" but "does it still name the machine this
+// session's transport is recorded dialling". An ssh caller whose [hosts]
+// entry was repointed away from its workspace is not holdable (Codex P1 on
+// the hook lane).
+func TestAccountPlacementSendLicenceIsTheCallersOwnDestinationCompare(t *testing.T) {
+	box1 := oneListedHost["box1"]
+	caller := func(t *testing.T, host string) *Instance {
+		t.Helper()
+		p := &sandboxProvisioner{spec: ProvisionSpec{Title: "caller", AccountSyncTarget: box1Target}}
+		return &Instance{Title: "caller", Host: host,
+			backend: &sshBackend{provisioner: p, cleanup: &SSHRuntimeCleanupData{}}}
+	}
+
+	t.Run("unchanged entry", func(t *testing.T) {
+		saveBox1(t, box1)
+		require.NoError(t, caller(t, "box1").AccountPlacementSendLicence())
+	})
+	t.Run("re-addressed", func(t *testing.T) {
+		e := box1
+		e.Host = "other-machine.example"
+		saveBox1(t, e)
+		err := caller(t, "box1").AccountPlacementSendLicence()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "[hosts.box1] now names dev@other-machine.example")
+	})
+	t.Run("removed", func(t *testing.T) {
+		saveDefaultHost(t, map[string]config.HostConfig{"box2": {Host: "box2.example", User: "dev"}}, "")
+		assert.ErrorContains(t, caller(t, "box1").AccountPlacementSendLicence(),
+			`host "box1" is no longer in the global host list`)
+	})
+	t.Run("no recorded destination", func(t *testing.T) {
+		saveBox1(t, box1)
+		inst := &Instance{Title: "caller", Host: "box1",
+			backend: &sshBackend{provisioner: &sandboxProvisioner{}}}
+		assert.ErrorContains(t, inst.AccountPlacementSendLicence(),
+			"did not record where its transport connects")
+	})
+	t.Run("no listed host", func(t *testing.T) {
+		saveBox1(t, box1)
+		assert.ErrorContains(t, caller(t, "").AccountPlacementSendLicence(), "names no listed host")
+	})
+
+	// A restored row whose spec never carried the target still answers from the
+	// persisted ssh cleanup handle — the same record the reap keeps.
+	t.Run("restored from the cleanup handle", func(t *testing.T) {
+		saveBox1(t, box1)
+		p := &sandboxProvisioner{spec: ProvisionSpec{Title: "caller"}}
+		inst := &Instance{Title: "caller", Host: "box1",
+			backend: &sshBackend{provisioner: p, cleanup: &SSHRuntimeCleanupData{
+				Config: config.SSHConfig{Host: "box1.example", User: "dev"}}}}
+		require.NoError(t, inst.AccountPlacementSendLicence())
+
+		e := box1
+		e.Host = "other-machine.example"
+		saveBox1(t, e)
+		assert.ErrorContains(t, inst.AccountPlacementSendLicence(), "[hosts.box1] now names")
+	})
+}

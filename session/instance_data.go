@@ -227,6 +227,7 @@ func (i *Instance) toInstanceDataLocked() InstanceData {
 	data.BacklogItem = i.BacklogItem
 	data.CreatedBySandbox = i.createdBySandbox
 	data.CreatedByOperator = i.createdByOperator
+	data.CreatorAccountEligible = i.creatorAccountEligible
 	data.CreatorPushEligible = i.creatorPushEligible
 	data.ParentID = i.parentID
 	data.ReportTo = i.reportTo
@@ -505,7 +506,7 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 		// finished run from an interrupted one.
 		taskRunActive:               data.TaskRunActive,
 		BacklogItem:                 data.BacklogItem,
-		provenance:                  provenance{createdBySandbox: data.CreatedBySandbox, createdByOperator: data.CreatedByOperator, creatorPushEligible: data.CreatorPushEligible, parentID: data.ParentID, reportTo: data.ReportTo},
+		provenance:                  provenance{createdBySandbox: data.CreatedBySandbox, createdByOperator: data.CreatedByOperator, creatorAccountEligible: data.CreatorAccountEligible, creatorPushEligible: data.CreatorPushEligible, parentID: data.ParentID, reportTo: data.ReportTo},
 		taskRunInterrupted:          data.TaskRunInterrupted && !data.TaskRunActive,
 		taskRunInterruptedByRespawn: data.TaskRunInterrupted && !data.TaskRunActive && data.TaskRunInterruptedByRespawn,
 		taskRunInterruptedAt:        data.TaskRunInterruptedAt,

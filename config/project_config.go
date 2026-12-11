@@ -81,7 +81,7 @@ type ProjectConfig struct {
 	// result, not here.
 	AccountHandoff AccountHandoffConfig `toml:"account_handoff,omitempty"`
 	// HookCredentials is the personal per-project [hook_credentials] layer
-	// (#5571): whose GitHub authority a provision_cmd sandbox may borrow is
+	// (#5571): whose credentials a provision_cmd sandbox may borrow is
 	// identity policy, so it lives beside account_handoff — machine-local,
 	// never checked in — and merges leaf-wise over the global table.
 	HookCredentials HookCredentialsConfig `toml:"hook_credentials,omitempty"`
