@@ -665,9 +665,10 @@ func (i *Instance) resumeRemote(persist func(*Instance) error) error {
 		}
 	}
 	log.InfoLog.Printf("session %q: resumed remote sandbox via resume_cmd", i.Title)
-	// A paused scope takes no reconcile and holds no refresh token: the
-	// operation that woke it must find the current access token there, so
-	// the push lands before this gate releases it (#8340).
+	// A paused scope takes no reconcile while the daemon's broker keeps
+	// refreshing its account, and it holds no refresh token of its own: the
+	// operation that woke it must find the current access token there, so the
+	// push lands before this gate releases it (#8340).
 	i.pushSyncedAccountOnWake()
 	return nil
 }
