@@ -279,9 +279,12 @@ if [ -z "$root" ] || [ "$root" != "$(cd "$d" && pwd -P)" ]; then echo "NOTROOT $
 gd=$(gitc rev-parse --absolute-git-dir 2>/dev/null)
 cdir=$(gitc rev-parse --git-common-dir 2>/dev/null)
 case "$cdir" in /*) ;; *) cdir="$d/$cdir";; esac
-if [ ! -w "$d" ] || [ -z "$gd" ] || [ ! -w "$gd" ] || [ -z "$cdir" ] || [ ! -w "$cdir" ]; then echo NOWRITE; exit 0; fi
 if [ -f "$gd/%s" ]; then echo "LEASED $(cat "$gd/%s" 2>/dev/null)"; exit 0; fi
+# LEASED and the decline probe answer BEFORE the writability gate: all of
+# them fall back to the clone anyway, and a leased or shared-metadata seed
+# on a read-only gitdir must decline, not hard-refuse the provision.
 %sif [ -n "$decline_kind" ]; then echo "$decline_kind $decline_why"; exit 0; fi
+if [ ! -w "$d" ] || [ -z "$gd" ] || [ ! -w "$gd" ] || [ -z "$cdir" ] || [ ! -w "$cdir" ]; then echo NOWRITE; exit 0; fi
 %sif ! gitc remote get-url origin >/dev/null 2>&1; then echo NOORIGIN; exit 0; fi
 if [ -n "$(gitc status --porcelain -uno)" ]; then echo DIRTY; exit 0; fi
 # A URL that names a directory resolves to its canonical path right here on
