@@ -124,6 +124,15 @@ type CreateSessionRequest struct {
 	// and TaskRepoID above already cross (gob encodes exported fields; the
 	// socket caller holds operator authority either way).
 	CreatedBySandbox string `json:"-"`
+	// creatorAccountEligible is the create-time verdict on that creator's
+	// account eligibility (#8272 credential review, P2-1): stamped on EVERY
+	// sandbox hook create — whatever the licence read then — so a lane
+	// dispatched while hook_credentials.agent was off stays refused if the
+	// licence is later turned on. Unexported so it cannot ride either
+	// transport: the create path derives it server-side from CreatedBySandbox
+	// and the resolved backend, the same derivation creatorPushEligible below
+	// follows — which is also how a gob-delivered request still gets stamped.
+	creatorAccountEligible bool
 	// creatorPushEligible is the create-time verdict on that creator's push
 	// eligibility (#8267 review, P2-1): stamped on EVERY sandbox hook create —
 	// whatever the licence read then — so a lane dispatched while push was off

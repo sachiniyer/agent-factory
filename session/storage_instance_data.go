@@ -60,6 +60,13 @@ type InstanceData struct {
 	// closed: an operator re-creates it to make it eligible (security review of
 	// #6433, N1). omitempty + additive.
 	CreatedByOperator bool `json:"created_by_operator,omitempty"`
+	// CreatorAccountEligible is the create-time verdict on a sandbox creator's
+	// account eligibility (#8272 credential review, P2-1): stamped at EVERY
+	// sandbox hook create — whatever the licence read then — so a lane
+	// dispatched while hook_credentials.agent was off cannot gain the account
+	// when it is turned on. Only ever set with CreatedBySandbox; a record
+	// without it fails closed alongside the licence. omitempty + additive.
+	CreatorAccountEligible bool `json:"creator_account_eligible,omitempty"`
 	// CreatorPushEligible is the create-time verdict on a sandbox creator's
 	// push eligibility (#8267 review, P2-1): stamped at EVERY sandbox hook
 	// create — whatever the licence read then — so a lane dispatched while

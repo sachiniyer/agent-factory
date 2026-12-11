@@ -451,6 +451,10 @@ func (s *controlServer) createSessionScoped(ctx context.Context, req CreateSessi
 		if err != nil {
 			return err
 		}
+		// The hook lane's account rule is checked inside createSession
+		// (gateAgentCredentialedHookCreate), where the resolved account and
+		// backend kind are known; the push half stamps below and re-derives
+		// there.
 		// The project is the owner's, never the caller's: the sandbox's own
 		// working directory is not a path on this host.
 		req.RepoPath = proj.path

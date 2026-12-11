@@ -278,7 +278,7 @@ func TestUnprovenAgentCommandIsRefusedBeforeAnySync(t *testing.T) {
 		CloneURL: "https://example.invalid/fixture.git",
 		Account:  sessionenv.Account{Agent: tmux.ProgramClaude, Name: "work", Dir: f.accountDir},
 	}
-	require.NoError(t, validateRemoteAccountProgram(mustResolve(t, f.repo), &spec))
+	require.NoError(t, validateRemoteAccountProgram(mustResolve(t, f.repo), &spec, BackendSSH))
 }
 
 func mustResolve(t *testing.T, repo string) *config.ResolvedConfig {

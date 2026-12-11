@@ -197,12 +197,21 @@ func hookProvisionSSHCommand(knownHostsPath string, record *hookProvisionRecord)
 		// and the whole transport ceasing to run.
 		//
 		// All-upside, unlike the other config-injected directives this command leaves
-		// unpinned (SendEnv, ForwardAgent): RemoteCommand=none is the documented
+		// unpinned (SendEnv, which stays unpinned deliberately: -o cannot clear it —
+		// list options accumulate, and only -F none would exclude it — and it needs
+		// AcceptEnv on the remote sshd to take effect at all, while accountScrubEnv
+		// re-scopes the account identity vars inside the launch env regardless):
+		// RemoteCommand=none is the documented
 		// default (no command), the transport never wants a config-injected one, and
 		// no hook workflow depends on it — af's commands are one-shot scripts, not
 		// interactive sessions. It arrived in OpenSSH 7.6, beneath the 8.5 floor
 		// KnownHostsCommand=none above already requires, so it costs no version.
 		"-o", "RemoteCommand=none",
+		// ForwardAgent=yes under a broad Host block would hand the operator's
+		// ssh-agent signing oracle to whatever machine the repo's provision_cmd
+		// chose to return — a trust shape listed hosts never carry, since the
+		// operator names those. af's remote scripts never need agent forwarding.
+		"-o", "ForwardAgent=no",
 		"-o", "StrictHostKeyChecking=yes",
 		// The script vouches for the key, so there is nobody to ask. Refuse
 		// rather than hang forever on a prompt no unattended provision can answer.
@@ -297,6 +306,27 @@ func (p *hookProvisioner) provisionHost() (ProvisionResult, error) {
 	if err != nil {
 		return ProvisionResult{}, fmt.Errorf("backend=hook: provision_cmd returned an unusable address: %w", err)
 	}
+	// The machine this session's transport logs in to, recorded the way a listed
+	// host's target is (accountSendLicence, #7342): there is no listed name to
+	// re-resolve — provision_cmd made this machine for this session — so the
+	// record's own host/port/user is the whole identity. The live licence check
+	// below asks the OTHER half of the ssh question: does the project still opt
+	// in (hook_credentials.agent). Asked before the transport exists, so a
+	// refused send never runs a remote command — the same refuse-before-contact
+	// ordering sshProvisionHost keeps.
+	if port == 0 {
+		port = sshDefaultPort
+	}
+	p.spec.AccountSyncTarget = accountSyncTarget{
+		Host: strings.ToLower(host),
+		Port: port,
+		User: strings.TrimSpace(record.User),
+	}
+	if p.spec.Account.Dir != "" {
+		if lerr := accountSendLicence(p.spec); lerr != nil {
+			return ProvisionResult{}, fmt.Errorf("backend=hook: %w", lerr)
+		}
+	}
 	dir, err := hookProvisionSessionDir(p.slug)
 	if err != nil {
 		return ProvisionResult{}, fmt.Errorf("backend=hook: %w", err)
@@ -362,6 +392,41 @@ func (p *hookProvisioner) provisionHost() (ProvisionResult, error) {
 	}
 	res.Teardown = teardown
 	res.Backend = p.provisionedBackend(sp)
+	if hb, ok := res.Backend.(*HookBackend); ok && sp.account != nil {
+		// The account workspace survives a daemon restart only if its identity
+		// does: persist the record's machine, the remote session dir and the
+		// licence's repo root, so restore can rebuild the provisioner and the
+		// write-back channel with it (#5571 hook lane). The transport fields
+		// are the record's OWN spelling — what hookProvisionSSHCommand dialled
+		// — not spec.AccountSyncTarget's normalized form: a case-sensitive Host
+		// block in the operator's ssh_config resolves user/identity on the
+		// verbatim name, and restoring the lowercased target would lose it
+		// (#8272 review). The licence's comparison target is re-derived from
+		// these fields on restore.
+		hb.cleanup.AccountSync = true
+		hb.cleanup.Host, hb.cleanup.Port, hb.cleanup.User = pinned.Host, pinned.Port, pinned.User
+		hb.cleanup.SessionDir = sp.sessionDir
+		hb.cleanup.RepoRoot = sp.spec.RepoRoot
+		// The creator verdict is durable provenance the rebuilt workspace spec
+		// must keep (#8272 credential review, P2-1): without it a restart would
+		// rearm an ineligible lane's sends the stamp exists to refuse.
+		hb.cleanup.OperatorCreated = sp.spec.OperatorCreated
+		hb.cleanup.CreatorAccountEligible = sp.spec.CreatorAccountEligible
+		// The W1.1 reattach identity, the same set SSHRuntimeCleanupData
+		// persists: without it a restart leaves an in-flight account swap
+		// unsettleable — the row would fence forever behind
+		// ErrReattachIneligible even while the agent-server that could confirm
+		// the swap still runs. The callback pair provisionedBackend persists
+		// under the same sp-non-nil guard is the rest of that identity.
+		hb.cleanup.RemoteAddr = sp.remoteAddr
+		hb.cleanup.AgentServerVersion = sp.agentServerVersion
+		hb.cleanup.TokenRef = sp.tokenRef
+		hb.cleanup.LaunchScript = sp.launchScript
+		hb.cleanup.RemotePID = sp.remotePID
+		hb.cleanup.LaunchUnconfirmed = sp.launchAttempted
+		hb.cleanup.AdoptPending = sp.adoptPending
+		hb.cleanup.PanePathDir = sp.panePathDir
+	}
 	removeKnownHostsOnFailure = false
 	return res, nil
 }
@@ -438,6 +503,13 @@ func restoredHookProvisionTeardown(reap func() error, slug, title string) func()
 // Split out so a test drives the real constructor rather than a restatement of
 // it: asserting on a hand-built HookBackend would pass even if provisionHost
 // returned the sandbox one.
+//
+// sp is the sandboxProvisioner the transport was provisioned through — the
+// session's account workspace, tunnel and remote directory live on it. The
+// backend retains it so the reconcile sweep, the account handoff, the archive's
+// credential release and the teardown all reach the same workspace the
+// provision synced into (Instance.sandboxProvisioner). launch_cmd sessions
+// have none — a nil sp is the unprovisioned-hook answer.
 func (p *hookProvisioner) provisionedBackend(sp *sandboxProvisioner) Backend {
 	cleanup := p.cleanupData()
 	// The one place this claim is made, and the only path entitled to make it:
@@ -467,6 +539,7 @@ func (p *hookProvisioner) provisionedBackend(sp *sandboxProvisioner) Backend {
 		remoteAgentBackend: remoteAgentBackend{resolvedProgram: p.environmentProgram()},
 		provisioner:        p,
 		cleanup:            cleanup,
+		sandbox:            sp,
 	}
 }
 

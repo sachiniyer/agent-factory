@@ -15,8 +15,8 @@ import (
 // runtime identity (#5571 W1.1) existed. Such rows keep today's inert path.
 var ErrReattachIneligible = errors.New("session has no reattachable runtime identity")
 
-// reattachProvisioner returns the provisioner of an ssh/sandbox backend that
-// persisted a complete runtime identity, or nil.
+// reattachProvisioner returns the provisioner of an ssh/sandbox/hook backend
+// that persisted a complete runtime identity, or nil.
 func reattachProvisioner(b Backend) *sandboxProvisioner {
 	var p *sandboxProvisioner
 	switch be := b.(type) {
@@ -24,6 +24,11 @@ func reattachProvisioner(b Backend) *sandboxProvisioner {
 		p = be.provisioner
 	case *sshBackend:
 		p = be.provisioner
+	case *HookBackend:
+		// The provision_cmd lane's workspace (#5571 hook lane): only a record
+		// that persisted the account-sync half carries this — a launch_cmd or
+		// accountless hook backend answers nil, exactly as before.
+		p = be.sandbox
 	}
 	if p == nil || p.tokenRef == "" || p.remoteAddr == "" || p.sessionDir == "" || p.sshCmd == "" {
 		return nil
@@ -295,13 +300,23 @@ func (i *Instance) ReattachSandbox() error {
 	priorCallbackReason := i.callbackUnavailable
 	priorAgentConfigSkipped := append([]string(nil), i.agentConfigSkipped...)
 	priorSetupHookFailed := i.setupHookFailed
+	loaderTeardown := i.runtimeTeardown
 	priorRemoteEnv := append([]remoteenv.Entry(nil), i.remoteEnvEntries...)
 	i.mu.Unlock()
 	if !stillCurrent {
 		p.abandonUnadoptedTunnel()
 		return ErrReattachIneligible
 	}
-	if err := i.bindProvisionResult(ProvisionResult{Backend: b, Endpoint: endpoint, Teardown: p.reap, CallbackUnavailable: priorCallbackReason, AgentConfigSkipped: priorAgentConfigSkipped, SetupHookFailed: priorSetupHookFailed, RemoteEnv: priorRemoteEnv}); err != nil {
+	teardown := p.reap
+	if _, isHook := b.(*HookBackend); isHook && loaderTeardown != nil {
+		// A hook row's teardown is the COMPOSITE the loader installed — the
+		// workspace reaper first, then delete_cmd and the known-hosts pin
+		// removal. Binding p.reap alone would drop the machine teardown: a
+		// reattached session killed later would reap its scope and leak the
+		// provisioned machine forever.
+		teardown = loaderTeardown
+	}
+	if err := i.bindProvisionResult(ProvisionResult{Backend: b, Endpoint: endpoint, Teardown: teardown, CallbackUnavailable: priorCallbackReason, AgentConfigSkipped: priorAgentConfigSkipped, SetupHookFailed: priorSetupHookFailed, RemoteEnv: priorRemoteEnv}); err != nil {
 		p.abandonUnadoptedTunnel()
 		return fmt.Errorf("reattach %q: %w", i.Title, err)
 	}

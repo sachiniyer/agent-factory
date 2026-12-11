@@ -172,12 +172,47 @@ func (hookRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 		// ask — the table is per-project only).
 		p.spec.HookProvision = true
 		p.spec.PushCredentials = resolved.HookCredentials.Push
+		// AccountSyncHook is set HERE, on the resolved proof of the contract, so
+		// a spec field never stands in for it: only this path — never launch_cmd —
+		// is a provision af performs on the hook's behalf. It records the account-
+		// sync licence the project's own config grants (#5571): the session's
+		// project's opt-in, never the global file's alone — a personal project
+		// layer narrows or widens it per project, and every send re-reads it.
+		// AgentConfigFiles rides the same licence exactly as it does a listed
+		// host's: the operator's declared agent config is placed into the synced
+		// scope and nowhere else (W7.7).
+		p.spec.AccountSyncHook = resolved.HookCredentials.Agent
+		if p.spec.AccountSyncHook {
+			p.spec.AgentConfigFiles = append([]string(nil), resolved.Config.SandboxAgentConfig...)
+		}
+		// BEFORE provision_cmd runs or a credential is sent: the resolved agent
+		// command must be one af PROVES honours the account scope — the same
+		// predicate sshRuntime.Provision applies to a listed host. A
+		// program_overrides wrapper that sets CODEX_HOME itself would otherwise
+		// replace the scoped variable at launch while the session reported the
+		// selected account, and the launch guard cannot see the command-local
+		// assignment in time to keep the account off the machine.
+		if p.spec.Account.Dir != "" {
+			if err := validateRemoteAccountProgram(resolved, &p.spec, BackendHook); err != nil {
+				return ProvisionResult{}, err
+			}
+		}
 		res, err := p.provisionHostOrReap()
 		if err != nil {
 			return res, err
 		}
 		res.RemoteEnv = remoteenv.Entries(spec.InjectedEnv)
 		return res, nil
+	}
+	// The account admission (accountCarriedHost) read this project as a
+	// provision_cmd contract at create time; the contract the runtime just
+	// resolved may have changed since. launch_cmd owns the sandbox's own
+	// credentials — nothing on this path consumes spec.Account — so falling
+	// through would run the session under whatever the hook supplies while its
+	// row still reports the selected account (#8272 review). Refuse rather
+	// than misreport.
+	if p.spec.Account.Dir != "" {
+		return ProvisionResult{}, fmt.Errorf("backend=hook: this project's hooks no longer use provision_cmd — launch_cmd supplies the sandbox's own credentials and cannot carry the session's account; restore provision_cmd or create the session without an account")
 	}
 	res, err := p.provisionOrReap()
 	if err != nil {
@@ -852,6 +887,14 @@ type HookBackend struct {
 	// identity. Both are nil for an ordinary inert backend.
 	provisioner *hookProvisioner
 	cleanup     *HookRuntimeCleanupData
+	// sandbox is the sandboxProvisioner a provision_cmd session's transport was
+	// built through (#2847). It owns the remote workspace — the synced account
+	// scope, the tunnel, the launch state — so the reconcile sweep, an off-box
+	// account handoff, the archive's credential release and the teardown all go
+	// through it exactly as they do on ssh/sandbox (Instance.sandboxProvisioner
+	// reaches it). nil on a launch_cmd session and on a rebuilt tombstone: those
+	// paths compose no ssh transport, so they have no workspace to answer for.
+	sandbox *sandboxProvisioner
 }
 
 var _ Backend = (*HookBackend)(nil)

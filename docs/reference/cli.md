@@ -1092,6 +1092,9 @@ Settable keys:
                              whole-table JSON form for titles containing those characters)
   global_agent_skills        true | false
   hook_credentials           compact JSON object of credential opt-ins for remote_hooks provision_cmd sandboxes
+  hook_credentials.agent     true | false  (let this project's provision_cmd hook sandboxes carry the session's
+                             registered account: synced in at provision, refreshed back to the registry while the
+                             session lives, removed at teardown)
   hook_credentials.push      true | false  (let this project's provision_cmd hook sandboxes clone a private https origin,
                              git push and run gh as you; fetched per use over the session's callback, never stored)
   docker.mount_agent_credentials  true | false  (let a docker session mount the operator's credential for that session's own agent, read-only)
@@ -1123,7 +1126,7 @@ With --project <id-or-path> the value is written to a registered project's
 machine-local config instead of the global file, as a personal override that
 beats the checked-in in-repo value on this machine and is never committed. Only
 the preference keys the manifest admits per project are accepted there
-(default_program, program_overrides, program_overrides.<agent>, default_accounts, default_accounts.<agent>, branch_prefix, on_archive_command, limit_account_candidates, account_handoff, account_handoff.<leaf>, hook_credentials, hook_credentials.push); a global-only key
+(default_program, program_overrides, program_overrides.<agent>, default_accounts, default_accounts.<agent>, branch_prefix, on_archive_command, limit_account_candidates, account_handoff, account_handoff.<leaf>, hook_credentials, hook_credentials.agent, hook_credentials.push); a global-only key
 is rejected with the location it actually belongs to. One caveat: a
 per-project branch_prefix is accepted and stored but ignored for now — the
 global prefix applies to every project until #4539 lands the real feature.

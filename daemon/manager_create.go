@@ -131,6 +131,15 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 		}
 		req.creatorPushEligible = verdict == nil
 	}
+	// The hook lane's account rule (#8272): eligibility is evaluated and
+	// stamped on EVERY sandbox hook create that names an account — resolved
+	// above, before the dispatch record — whatever the licence reads; the
+	// same verdict refuses the create outright while the licence is on
+	// (#8272 credential review, P2-1). Before reserveCreate commits a
+	// worktree or a machine, so a refusal costs nothing.
+	if err := m.gateAgentCredentialedHookCreate(&req, dispatchRepo.WorkspacePath()); err != nil {
+		return session.InstanceData{}, err
+	}
 
 	reservationBoundaryDelegated = true
 	repo, title, release, renamedArchived, err := m.reserveCreateForSessionSampled(req, deleteSeq)
@@ -268,6 +277,7 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 		Account:                        req.Account,
 		AccountSource:                  req.AccountSource,
 		CreatedBySandbox:               req.CreatedBySandbox,
+		CreatorAccountEligible:         req.creatorAccountEligible,
 		CreatorPushEligible:            req.creatorPushEligible,
 		BranchPrefix:                   &frozenBranchPrefix,
 		ProvisionSessionEnvPassthrough: append([]string(nil), cfg.SessionEnvPassthrough...),

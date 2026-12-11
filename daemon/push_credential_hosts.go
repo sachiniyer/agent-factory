@@ -30,7 +30,7 @@ import (
 //
 // A sandbox credential's create needs no rule of its own here: under parity it
 // lands a session the way a local agent's does, and the child its create
-// places is stamped createdBySandbox — the generic "code the operator did not
+// places is stamped CreatedBySandbox — the generic "code the operator did not
 // place" placement above, which taints a licensed machine through
 // session.PlacementRecorder before any of it runs.
 
