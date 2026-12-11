@@ -115,22 +115,31 @@ type CreateSessionRequest struct {
 	// session is top-level.
 	ReportTo string `json:"report_to,omitempty"`
 
-	// createdBySandbox is the session whose sandbox callback credential asked for
-	// this create (#5571 W7.8). Unexported, so no client can send or forge it: the
-	// scoped create stamps it from the credential that admitted the request.
-	createdBySandbox string
+	// CreatedBySandbox is the session whose sandbox callback credential asked
+	// for this create (#5571 W7.8). json:"-" so an HTTP client cannot send or
+	// forge it — the scoped create stamps it from the credential that admitted
+	// the request — while gob still carries it across the control socket for
+	// the daemon's own task-spawn create: a sandbox-owned task spawning its
+	// target must keep the provenance on the wire, the same boundary TaskID
+	// and TaskRepoID above already cross (gob encodes exported fields; the
+	// socket caller holds operator authority either way).
+	CreatedBySandbox string `json:"-"`
 	// creatorAccountEligible is the create-time verdict on that creator's
 	// account eligibility (#8272 credential review, P2-1): stamped on EVERY
 	// sandbox hook create — whatever the licence read then — so a lane
 	// dispatched while hook_credentials.agent was off stays refused if the
-	// licence is later turned on. Unexported for the same reason as
-	// createdBySandbox: only createSession may write it.
+	// licence is later turned on. Unexported so it cannot ride either
+	// transport: the create path derives it server-side from CreatedBySandbox
+	// and the resolved backend, the same derivation creatorPushEligible below
+	// follows — which is also how a gob-delivered request still gets stamped.
 	creatorAccountEligible bool
 	// creatorPushEligible is the create-time verdict on that creator's push
 	// eligibility (#8267 review, P2-1): stamped on EVERY sandbox hook create —
 	// whatever the licence read then — so a lane dispatched while push was off
-	// stays refused if the licence is later turned on. Unexported for the same
-	// reason as createdBySandbox: only createSessionScoped may write it.
+	// stays refused if the licence is later turned on. Unexported so it cannot
+	// ride either transport: the create path derives it server-side from
+	// CreatedBySandbox and the resolved backend — which is also how a
+	// gob-delivered request (where this field is dropped) still gets stamped.
 	creatorPushEligible bool
 }
 
@@ -394,8 +403,9 @@ type DeliverPromptRequest struct {
 	TaskID string `json:"-"`
 	// SandboxOwner is the sandbox session that created the task being delivered
 	// (task.Task.SandboxOwner, #5571 W3.5). Daemon-internal like TaskRepoID: it
-	// rides the gob loopback only. When set the delivery is re-authorized against
-	// the owner's project and NEVER auto-creates its target.
+	// rides the gob loopback only. It is provenance, not a constraint: when the
+	// delivery auto-creates its target the row records the sandbox as creator,
+	// exactly as a create through the sandbox credential would.
 	SandboxOwner string `json:"-"`
 	// DeferWhileAttached is set by the automated task-delivery path (cron +
 	// watch) so DeliverPrompt holds the send when a TUI is attached full-screen

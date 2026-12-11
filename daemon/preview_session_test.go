@@ -171,13 +171,16 @@ func TestPreviewSessionErr(t *testing.T) {
 	}
 }
 
-// PreviewSession is in the public catalogue and, like Preview, out of the
-// sandbox scope: a sandbox must not read another session's screen.
-func TestPreviewSession_IsPublicAndNotSandboxed(t *testing.T) {
+// PreviewSession is in the public catalogue and admitted to the sandbox scope
+// under parity: a sandbox reads its own project's agent panes the way a local
+// agent does (#5571). The scoped handler rewrites the target to the session
+// the caller's credential is authorized for, so the admission cannot carry a
+// foreign project's pane.
+func TestPreviewSession_IsPublicAndSandboxScoped(t *testing.T) {
 	for _, r := range HTTPRoutes() {
 		if r.Path == "/v1/PreviewSession" {
-			if sandboxAllowedPath(r.Path) {
-				t.Fatal("/v1/PreviewSession must not be reachable with a sandbox credential")
+			if !sandboxAllowedPath(r.Path) {
+				t.Fatal("/v1/PreviewSession is a bounded session read the sandbox scope admits")
 			}
 			return
 		}

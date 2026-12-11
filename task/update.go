@@ -54,6 +54,11 @@ type TaskUpdate struct {
 	ProjectPath *string `json:"project_path,omitempty"`
 	Program     *string `json:"program,omitempty"`
 	Enabled     *bool   `json:"enabled,omitempty"`
+	// SandboxOwner re-stamps a task's spawn provenance when a patch rewrites
+	// what a run launches: set by the daemon's scoped /v1/UpdateTask path on
+	// an executable edit — never from the wire (json:"-"), so a client can
+	// neither forge an owner nor keep one the edit made untrue.
+	SandboxOwner *string `json:"-"`
 }
 
 // GobEncode/GobDecode route TaskUpdate through JSON on the net/rpc gob control
@@ -125,6 +130,12 @@ func (u TaskUpdate) apply(t Task) Task {
 	}
 	if u.Enabled != nil {
 		t.Enabled = *u.Enabled
+	}
+	// Daemon-internal provenance (json:"-"): the scoped update path stamps the
+	// caller on an executable edit, so a run this rewritten task spawns records
+	// who authored its definition rather than the row's original owner.
+	if u.SandboxOwner != nil {
+		t.SandboxOwner = *u.SandboxOwner
 	}
 	// Canonicalize the MERGED target, unconditionally — never gated on
 	// u.TargetSession != nil (#1892). Gating it there left the original defect live
