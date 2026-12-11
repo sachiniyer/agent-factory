@@ -150,6 +150,14 @@ restart` of its unit).
 Retry the request, and it reaches the successor. Classify the refusal by its
 code, never by `error.message`, whose wording may change.
 
+`error.code: "mail_refusal"` and `error.code: "mail_unhandled_cap"` (always
+with `daemon_rejected: true`) are the mail routes' refusal categories — the
+same classes `af mail`'s exit codes map: `mail_unhandled_cap` is the
+10,000-unhandled store cap (status `507`); every other `mailError` is
+`mail_refusal`. A sandbox credential's response scrub may replace
+`error.message`, so the code — not the text — is the contract a remote
+caller classifies by.
+
 ## Status codes
 
 | Status | Meaning |
@@ -299,7 +307,11 @@ not list. They fall into three groups:
   on the network listener, get a refusal. Every route a sandbox credential may
   call accepts it only through its own session's ssh forward to that endpoint: the
   same credential sent through another session's forward, or to a listener with no
-  forward, is refused as unauthorized.
+  forward, is refused as unauthorized. The mail routes (`SendMail`, `CheckMail`,
+  `ListMail`, `GetMail`, `FinishDispatch`) are in that credential's scope: the
+  bound session IS the caller — `from` is always its title (a request `from` is
+  refused), the mailbox read is always its own, and the project is always its
+  own — the same rules a local session lives under, with nothing narrower.
 - **Non-RPC surfaces**, which speak something other than the envelope: the WebSocket
   planes `GET /v1/sessions/{id}/stream`, `GET /v1/sessions/{id}/stream-info` and
   `GET /v1/events`; the config-assistant trio on `/v1/config-assistant` and the
@@ -320,7 +332,8 @@ not list. They fall into three groups:
 `lines` lines (default 40) of the session's agent tab as plain text. Escape sequences
 and control characters other than newline and tab are removed, and trailing blank
 rows are dropped. It is read only and sits behind the same authentication as every
-other route; it does not accept the scoped sandbox credential. `id` is the session's
+other route; a scoped sandbox credential may call it for sessions inside its own
+project, like the rest of its bounded surface. `id` is the session's
 stable id (`id` in a `Snapshot` row); a title does not resolve. An unknown id, an
 archived session, a session that is not running, and one being deleted are errors,
 never empty text. For other tabs, scrollback, or raw escapes, use
@@ -385,7 +398,7 @@ stored record — the daemon sets it before reloading schedules and, unlike
 fields (`arming`, `next_run_at`) that the next sentence attributes to every
 returned task; and a sandbox-credential `AddTask` receives a narrowed
 projection (`sandboxSafeTask`) that withholds persisted fields such as
-`project_path`, `repo_id`, `host`, and `program`. The request `task` field of
+`project_path`, `repo_id`, `sandbox_owner`, and the audit trail. The request `task` field of
 `AddTask` is a full task object — the CLI/TUI build and validate it, and the
 daemon re-validates and owns the write. `UpdateTask` instead takes a target `id`
 and a FIELD-LEVEL `update` patch carrying only the fields to change (e.g.

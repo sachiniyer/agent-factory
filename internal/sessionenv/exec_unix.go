@@ -302,6 +302,12 @@ func execInvocation(args []string) error {
 	// would make every git invocation fail fatally; the exec shim is the last
 	// point that can neutralize it before the agent inherits the environment.
 	environ = neutralizeGitConfigCountForExec(environ)
+	// A remote synced-account session carries only .credentials.json in its
+	// scope; seed claude's first-run acceptance here — the last Go code before
+	// exec, and the only place the pane's real worktree cwd is known for the
+	// projects[] trust key (#8296). Best-effort: a failed seed never refuses
+	// the launch, the dialog gate holds the screen instead.
+	maybeSeedClaudeScope(environ, command)
 	// tmux runs shell-command through the system shell, not the user's login
 	// shell. Keep that POSIX contract: program overrides and injected commands
 	// commonly use assignment prefixes, redirects, and quoting that fish/tcsh

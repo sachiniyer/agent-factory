@@ -8,7 +8,9 @@ package daemon
 //   - `from` is never taken from the request. The daemon stamps it from the
 //     caller's identity: a session claim (session_id, resolved like every
 //     other acting RPC — the local socket trusts its peer per technical.md)
-//     gets its own title; a sessionless caller gets `human`.
+//     gets its own title; a sessionless caller gets `human`; a sandbox
+//     credential's caller IS the session it is bound to (the scoped wrappers
+//     replace the claim, and a request `from` is refused outright).
 //   - A caller reads only mail addressed to it. CheckMail/ListMail answer the
 //     caller's own mailbox; GetMail returns a message only if the caller sent
 //     it or is in its recipients. Reading another address's mail is a named
@@ -28,6 +30,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/apiproto"
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/mail"
 	"github.com/sachiniyer/agent-factory/session"
@@ -65,11 +68,28 @@ type mailError struct {
 func (e *mailError) Error() string   { return e.msg }
 func (e *mailError) HTTPStatus() int { return e.status }
 
+// APIErrorCode puts the refusal's exit-code class on the HTTP envelope. The
+// sandbox response scrub may replace the message text, never the code, so a
+// remote `af mail` still maps the refusal to its documented exit code when
+// the leads above did not survive the trip. The cap is the only 507 the
+// mailbox emits, so the status IS the category here.
+func (e *mailError) APIErrorCode() string {
+	if e.status == http.StatusInsufficientStorage {
+		return apiproto.ErrorCodeMailUnhandledCap
+	}
+	return apiproto.ErrorCodeMailRefusal
+}
+
 // mailStoreError maps the store's typed errors (mail/mail.go) onto the HTTP
 // statuses api.md's error table fixes: limits 413, malformed input 400, a
-// missing message or non-recipient read 404, the unhandled cap 507.
+// missing message or non-recipient read 404, the unhandled cap 507. A
+// landed-but-unsynced record is no refusal at all — it maps to the committed
+// carrier so a bare leak is classified mutation_committed rather than an
+// opaque 500 (#8302).
 func mailStoreError(err error) error {
 	switch {
+	case errors.Is(err, mail.ErrDurabilityUnconfirmed):
+		return &mutationCommittedError{err: err}
 	case errors.Is(err, mail.ErrUnhandledCap):
 		return &mailError{http.StatusInsufficientStorage, err.Error()}
 	case errors.Is(err, mail.ErrBodyTooLarge), errors.Is(err, mail.ErrPayloadTooLarge):
@@ -156,6 +176,14 @@ func (b *mailBox) claimUnhandled(addr string, filter mail.UnhandledFilter, mark 
 // written, and a landed-but-unsynced one — without forcing a disk fault.
 var mailMarkHandled = func(b *mailBox, id, recipient string) error {
 	return b.store.MarkHandled(id, recipient)
+}
+
+// mailAppendWithDispatches is sendMail's store call as the same var seam:
+// the test appends for real — the record lands and indexes exactly as a
+// landed line does — then reports the unconfirmed fsync, so the landed-but-
+// unsynced class is exercised without a disk fault (#8302).
+var mailAppendWithDispatches = func(b *mailBox, m mail.Message, ds []mail.Dispatch) (mail.Message, error) {
+	return b.store.AppendWithDispatches(m, ds)
 }
 
 // mailStoreFor returns the repo's mailbox, opening it under <AF
@@ -514,9 +542,12 @@ func (s *controlServer) SendMail(req SendMailRequest, resp *SendMailResponse) er
 
 func (s *controlServer) sendMailScoped(ctx context.Context, req SendMailRequest, resp *SendMailResponse) error {
 	if owner, ok := sandboxOwner(ctx); ok {
-		// The bound credential IS the identity: the caller's own session and
-		// project replace whatever the request claimed, and naming a sender is
-		// refused outright.
+		// The bound credential IS the identity: the caller's own session
+		// replaces whatever the request claimed, naming a sender is refused
+		// outright, and the session's own project is the only scope.
+		if _, err := s.manager.sandboxProjectOf(owner); err != nil {
+			return err
+		}
 		if req.From != "" {
 			return &mailError{http.StatusForbidden, "a sandbox caller cannot name a sender — from is always the bound session"}
 		}
@@ -565,7 +596,7 @@ func (s *controlServer) sendMail(req SendMailRequest, resp *SendMailResponse) er
 	if msgType == mail.TypeMessage {
 		redisps = s.manager.briefRedisps(caller.repoID, caller.addr, recipients)
 	}
-	stored, err := box.store.AppendWithDispatches(mail.Message{
+	stored, err := mailAppendWithDispatches(box, mail.Message{
 		From:       caller.addr, // stamped, never req.From
 		To:         req.To,
 		Type:       msgType,
@@ -576,7 +607,18 @@ func (s *controlServer) sendMail(req SendMailRequest, resp *SendMailResponse) er
 		Payload:    req.Payload,
 	}, redisps)
 	if err != nil {
-		return mailStoreError(err)
+		// ErrDurabilityUnconfirmed is the landed-but-unsynced class
+		// (mail/mail.go): the record IS stored and indexed, so the send
+		// answers the stored message below — plus the committed-outcome
+		// marker saying the fsync was never confirmed — rather than a bare
+		// failure that loses the id, skips the wake, and invites a retry
+		// that duplicates the accepted message (#8302). The claim side
+		// treats the same class the same way (claimUnhandled).
+		if !errors.Is(err, mail.ErrDurabilityUnconfirmed) || stored.ID == "" {
+			return mailStoreError(err)
+		}
+		resp.Code = apiproto.ErrorCodeMutationCommitted
+		resp.Warning = err.Error()
 	}
 	s.manager.mailSignal(caller.repoID)
 	resp.ID = stored.ID
@@ -594,6 +636,9 @@ func (s *controlServer) CheckMail(req CheckMailRequest, resp *CheckMailResponse)
 
 func (s *controlServer) checkMailScoped(ctx context.Context, req CheckMailRequest, resp *CheckMailResponse) error {
 	if owner, ok := sandboxOwner(ctx); ok {
+		if _, err := s.manager.sandboxProjectOf(owner); err != nil {
+			return err
+		}
 		req.SessionID, req.RepoID, req.RepoPath = owner, "", ""
 	}
 	return s.checkMail(ctx, req, resp)
@@ -682,6 +727,9 @@ func (s *controlServer) ListMail(req ListMailRequest, resp *ListMailResponse) er
 
 func (s *controlServer) listMailScoped(ctx context.Context, req ListMailRequest, resp *ListMailResponse) error {
 	if owner, ok := sandboxOwner(ctx); ok {
+		if _, err := s.manager.sandboxProjectOf(owner); err != nil {
+			return err
+		}
 		req.SessionID, req.RepoID, req.RepoPath = owner, "", ""
 	}
 	return s.listMail(req, resp)
@@ -740,6 +788,9 @@ func (s *controlServer) GetMail(req GetMailRequest, resp *GetMailResponse) error
 
 func (s *controlServer) getMailScoped(ctx context.Context, req GetMailRequest, resp *GetMailResponse) error {
 	if owner, ok := sandboxOwner(ctx); ok {
+		if _, err := s.manager.sandboxProjectOf(owner); err != nil {
+			return err
+		}
 		req.SessionID, req.RepoID, req.RepoPath = owner, "", ""
 	}
 	return s.getMail(req, resp)

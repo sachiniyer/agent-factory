@@ -46,6 +46,15 @@ func (t *TmuxSession) CheckAndHandleTrustPrompt() (held bool) {
 		// the empty composer of its kind, so its draft rows are never a
 		// dialog's (claudeScreenOf, #7464).
 		screen := claudeScreenOf(content)
+		// First-run screens hold before every answerable dialog: a fresh config
+		// dir's theme/login/security screens and the bypass-permissions
+		// acceptance are all screens af never answers — "No, exit" is the
+		// bypass dialog's preselected row, and an automated Enter must never
+		// confirm it (#8296). The scope seed prevents them; this clause is the
+		// fail-closed net when the seed missed or the flow changed.
+		if verdict := claudeFirstRunScreenOf(screen); verdict != claudeFirstRunNone {
+			return true
+		}
 		if claudeTrustPromptPresent(screen) {
 			// A composer's closing rule under the dialog's footer: the dialog
 			// is in a draft whose prompt the pane is too short to show. Hold,

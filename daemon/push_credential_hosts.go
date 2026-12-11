@@ -23,12 +23,16 @@ import (
 // operator reset (`af hosts reset-trust`) clears it (push_credential_taint.go).
 // Here are the rules that read it:
 //
-//   - a sandbox credential never creates a session on a licensed machine
-//     (refuseSandboxCreateOnLicensedHost);
 //   - a tainted machine gets no push credential (authorizePushCredential);
 //   - licensing a tainted machine is refused up front (refuseLicensingTainted);
 //   - `af hosts check` and `af doctor` show each taint, with the session that
 //     made it as context (fillPushCredentialBlockers).
+//
+// A sandbox credential's create needs no rule of its own here: under parity it
+// lands a session the way a local agent's does, and the child its create
+// places is stamped CreatedBySandbox — the generic "code the operator did not
+// place" placement above, which taints a licensed machine through
+// session.PlacementRecorder before any of it runs.
 
 const (
 	refusePushHostTainted  = "push credentials are withheld: code the operator didn't place has run as this host's user. `af hosts check` on the daemon box says which, and `af hosts reset-trust` clears it once the user is recreated or wiped"
@@ -36,7 +40,6 @@ const (
 	// refusePushUnconfirmedFmt takes the entry ids, joined for one reset command.
 	refusePushUnconfirmedFmt = "push credentials are withheld on every host while af's ledger holds a placement it couldn't place on an identified machine: once that machine's users are recreated or wiped, run `af hosts reset-trust --entry %s` on the daemon box"
 	refusePushTaintsLoading  = "push credentials are withheld while af records where its restored sessions run; try again in a moment"
-	refuseSandboxCreateHost  = "a sandbox credential can create sessions only on a listed host the operator makes available to it"
 )
 
 // trackedInstances is every row the manager tracks, collected under m.mu and
@@ -69,32 +72,6 @@ func pushLicensedMachines(cfg *config.Config) []session.RuntimeMachine {
 		out = append(out, session.RuntimeMachine{SandboxSSH: cfg.SandboxSSH})
 	}
 	return out
-}
-
-// refuseSandboxCreateOnLicensedHost is the create half of the rule: a sandbox
-// credential's create names a listed host (checkSandboxCreate), and is refused
-// when that host is licensed or may stand for a licensed machine (Shares, which
-// refuses what it cannot show to differ). The host is looked up exactly as the
-// create's own chooseListedHost does (trimmed, by name).
-//
-// The refusal is one generic text, the same as for a host that is not listed
-// at all, so a sandbox cannot use it to learn which names are licensed.
-func (m *Manager) refuseSandboxCreateOnLicensedHost(host string) error {
-	cfg := m.Config()
-	if cfg == nil {
-		return sandboxRefusal(refuseSandboxCreateHost)
-	}
-	entry, ok := cfg.Hosts[strings.TrimSpace(host)]
-	if !ok || entry.PushCredentials {
-		return sandboxRefusal(refuseSandboxCreateHost)
-	}
-	target := session.HostMachine(entry)
-	for _, lm := range pushLicensedMachines(cfg) {
-		if lm.Shares(target) {
-			return sandboxRefusal(refuseSandboxCreateHost)
-		}
-	}
-	return nil
 }
 
 // fillPushCredentialBlockers adds, to each listed host's result and to the

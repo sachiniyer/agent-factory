@@ -204,7 +204,15 @@ func scrubSandboxValue(v any, t reflect.Type, caller bool) any {
 			} else if mapElem != nil {
 				childType = mapElem
 			}
-			out[scrubSandboxString(k)] = scrubSandboxValue(child, childType, childCaller)
+			// A caller-originated subtree is caller text end to end — keys
+			// included (mail.Message.payload's decoded object). Scrubbing a
+			// caller's own key would make the answer depend on whether their
+			// key is in the host layout: corruption AND an existence oracle.
+			key := k
+			if !caller {
+				key = scrubSandboxString(k)
+			}
+			out[key] = scrubSandboxValue(child, childType, childCaller)
 		}
 		return out
 	default:

@@ -32,6 +32,9 @@ import (
 //     listed host with push_credentials = true, or the free-form sandbox.ssh
 //     target with sandbox.push_credentials = true. Read live, so turning either
 //     off stops the next answer. A repository's own [ssh] target never qualifies.
+//     "Live" includes the row's own in-flight archive: BeginArchive's OpArchiving
+//     composes to Deleting before the pre-archive push runs, and that push is
+//     what the route answers; a killing row's identical projection stays refused.
 //   - ONLY the session's own origin: the request's host and owner/repo must equal
 //     the DAEMON checkout's https GitHub origin. Nothing the host reports is
 //     trusted; it is only compared.
@@ -278,7 +281,16 @@ func (m *Manager) pushStillLive(ask pushAsk, pass pushPass) error {
 	if _, err := m.pushCredentialRow(ask.owner, inst); err != nil {
 		return err
 	}
-	if inst.IsResting() || inst.GetStatus() == session.Deleting || !m.sandboxTokens.stillGrants(ask.owner, ask.grant) {
+	// Deleting is the composed projection of BOTH teardown ops, and only one of
+	// them refuses here. OpKilling is the session ending: nothing it asks for is
+	// lent to. OpArchiving is the row's own in-flight archive — BeginArchive
+	// raises the fence BEFORE the pre-archive push runs and leaves liveness live
+	// until CommitArchive, so the push's credential request arrives on a row that
+	// reads exactly like this — and answering it is what the route is for, the
+	// same shape as the in-flight reprovision provisionPushRow admits on
+	// OpRestoring.
+	deleting := inst.GetStatus() == session.Deleting && inst.GetInFlightOp() != session.OpArchiving
+	if inst.IsResting() || deleting || !m.sandboxTokens.stillGrants(ask.owner, ask.grant) {
 		return sandboxRefusal(refusePushNotLive)
 	}
 	return nil

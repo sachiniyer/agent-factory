@@ -16,8 +16,9 @@ import (
 //
 // From is NEVER honored on any request. The daemon stamps the sender from the
 // resolved caller identity; the field exists in the wire shape only so a
-// sandbox-scoped caller (a later PR) can be refused for naming a sender at
-// all. A request that supplies it has it overwritten, not trusted.
+// sandbox-scoped caller can be refused for naming a sender at all (PR 7: a
+// bound credential's sender is always its bound session). A request that
+// supplies it has it overwritten, not trusted.
 
 type SendMailRequest struct {
 	SessionID string `json:"session_id,omitempty"`
@@ -50,6 +51,11 @@ type SendMailResponse struct {
 	// From reports the sender the daemon stamped, so a caller can see who it
 	// was recorded as.
 	From string `json:"from"`
+	// MutationOutcome carries the landed-but-unsynced send: the record is
+	// stored and indexed but its fsync was never confirmed (mail's
+	// ErrDurabilityUnconfirmed). The id rides above, so a caller dedupes
+	// against it instead of retrying into a duplicate (#8302).
+	MutationOutcome
 }
 
 type CheckMailRequest struct {
@@ -136,6 +142,10 @@ type FinishDispatchResponse struct {
 	// still reaches report_to, just without a dispatch to reference).
 	ReplyTo   string    `json:"reply_to,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
+	// MutationOutcome carries the landed-but-unsynced finish, exactly as on
+	// SendMailResponse: the report is stored and indexed but its fsync was
+	// never confirmed (#8302).
+	MutationOutcome
 }
 
 func errUnknownMailMethod(method string) error {

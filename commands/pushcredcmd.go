@@ -206,7 +206,16 @@ var hostCredentialFill = func(sessionDir string, req pushcred.CredentialRequest)
 	cmd := exec.CommandContext(ctx, "git", "credential", "fill")
 	cmd.Dir = "/"
 	cmd.Env = env
-	cmd.Stdin = strings.NewReader("protocol=" + req.Protocol + "\nhost=" + req.Host + "\npath=" + req.Path + "\n\n")
+	// The helpers are asked exactly as git asked af: username= rides along
+	// when git sent one (the push URL's user, or credential.<url>.username),
+	// or username-keying helpers — store, cache, osxkeychain, GCM — could
+	// answer the FIRST credential for the host instead of this push's
+	// account (#8301).
+	frame := "protocol=" + req.Protocol + "\nhost=" + req.Host + "\npath=" + req.Path + "\n"
+	if req.Username != "" {
+		frame += "username=" + req.Username + "\n"
+	}
+	cmd.Stdin = strings.NewReader(frame + "\n")
 	cmd.Stderr = io.Discard
 	out, err := cmd.Output()
 	if err != nil {

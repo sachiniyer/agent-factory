@@ -1093,6 +1093,9 @@ Settable keys:
                              whole-table JSON form for titles containing those characters)
   global_agent_skills        true | false
   hook_credentials           compact JSON object of credential opt-ins for remote_hooks provision_cmd sandboxes
+  hook_credentials.agent     true | false  (let this project's provision_cmd hook sandboxes carry the session's
+                             registered account: synced in at provision, refreshed back to the registry while the
+                             session lives, removed at teardown)
   hook_credentials.push      true | false  (let this project's provision_cmd hook sandboxes clone a private https origin,
                              git push and run gh as you; fetched per use over the session's callback, never stored)
   docker.mount_agent_credentials  true | false  (let a docker session mount the operator's credential for that session's own agent, read-only)
@@ -1124,7 +1127,7 @@ With --project <id-or-path> the value is written to a registered project's
 machine-local config instead of the global file, as a personal override that
 beats the checked-in in-repo value on this machine and is never committed. Only
 the preference keys the manifest admits per project are accepted there
-(default_program, program_overrides, program_overrides.<agent>, default_accounts, default_accounts.<agent>, branch_prefix, on_archive_command, limit_account_candidates, account_handoff, account_handoff.<leaf>, hook_credentials, hook_credentials.push); a global-only key
+(default_program, program_overrides, program_overrides.<agent>, default_accounts, default_accounts.<agent>, branch_prefix, on_archive_command, limit_account_candidates, account_handoff, account_handoff.<leaf>, hook_credentials, hook_credentials.agent, hook_credentials.push); a global-only key
 is rejected with the location it actually belongs to. One caveat: a
 per-project branch_prefix is accepted and stored but ignored for now — the
 global prefix applies to every project until #4539 lands the real feature.
@@ -1543,10 +1546,9 @@ exit code: 1 means unresolved actionable issues remain or a check did not finish
 looking. Advisory warnings alone do not fail the run.
 
 Rows can also carry INFO: a deliberate unknown — something visible but not
-comparable, like a root session the daemon adopted rather than launched, whose
-resolved runtime command therefore was never recorded. An INFO row is neither a
-problem nor an unfinished check; it appears in the report and in summary.info
-in --json output, and never contributes to the exit code.
+comparable. An INFO row is neither a problem nor an unfinished check; it
+appears in the report and in summary.info in --json output, and never
+contributes to the exit code.
 
 A check that stops early — for example, the temp-home sweep hits a candidate
 budget on a machine with a very large temp dir — now exits 1 even if it found
@@ -1816,7 +1818,7 @@ af keys [flags]
 
 Send and read durable per-project mail between agents
 
-The mailbox is how agents exchange messages without typing into each other's panes. Mail is stored durably per project; the daemon stamps the sender from the caller's identity — a session sends as its title, a terminal outside any af session as "human".
+The mailbox is how agents exchange messages without typing into each other's panes. Mail is stored durably per project; the daemon stamps the sender from the caller's identity — a session sends as its title, a terminal outside any af session as "human", and a sandbox's callback credential as the session it is bound to.
 
 Scope follows the shared project contract: --repo names a project, otherwise the current directory's project is used.
 
@@ -3009,9 +3011,24 @@ For normal "done with this session" cleanup, prefer:
 Deletion is permanent. Uncommitted or unmerged work in af-owned resources may
 be lost. Archive instead to keep the session restorable.
 --force is accepted but has no effect (kept for backward compatibility).
+--id targets a session by its stable id instead of <title>.
+
+--forget-record drops ONLY af's session record — the instance row, tombstone
+and kill-retry bookkeeping — and nothing on disk: no delete, no move, no
+'git worktree remove', no branch deletion, no registration change. It is the
+escape hatch for rows af cannot otherwise kill (a kill that refuses on
+worktree identity, the needs-operator state, lost or dead sessions): a live
+or cleanly killable session is refused, so the flag never becomes a lazy
+kill. Before dropping the record af probes every recorded tmux handle — a
+still-live session or a prune already in flight refuses the forget, since
+dropping the record would strand them. The workspace path, its occupant, the
+probed tmux handles and a left-in-place note are printed — inspect and remove
+by hand. For an off-box session (ssh, sandbox, docker,
+hook) the workspace lives on its runtime: the report names the host and the
+directory on it, never the daemon's local checkout.
 
 ```
-af sessions kill <title> [flags]
+af sessions kill [title] [flags]
 ```
 
 **Flags**
@@ -3019,6 +3036,8 @@ af sessions kill <title> [flags]
 | Flag | Type | Description |
 |------|------|-------------|
 | `--force` |  | Deprecated no-op, accepted for compatibility: kill always destroys the session (use 'af sessions archive' to keep it restorable) |
+| `--forget-record` |  | Drop ONLY af's session record for a session af cannot otherwise kill — nothing on disk is deleted, moved or deregistered; the workspace is left in place to inspect and remove by hand |
+| `--id` | `string` | Target the session by its stable id instead of <title> |
 
 **Global flags**
 
@@ -3142,6 +3161,13 @@ ignored files are skipped with their reasons. A session whose origin
 repository is gone is refused too: the archived tree may be the work's last
 copy, so it is reported, not counted reclaimable.
 
+--forget-record marks the skips taken on IDENTITY grounds — the occupant at
+the recorded archive path is not provably the session's. On a dry run it only
+marks them ("forgettable": true). With --apply those rows' af records are
+dropped while their directories are left in place, and the run lists them
+under "forgotten" — the prune counterpart of 'af sessions kill
+--forget-record' (#8265).
+
 Bytes are ALLOCATED disk space, not apparent file size — sparse holes and
 hard links whose other end lives outside the tree are not counted. It is an
 upper bound on what a reclaim frees: extents shared with a copy-on-write
@@ -3162,6 +3188,7 @@ af sessions prune --older-than <duration> [--repo <path> | --all] [--apply [--ye
 |------|------|-------------|
 | `--all` |  | Span every project instead of only the current/--repo one |
 | `--apply` |  | Delete the archived worktrees the dry run lists (the branch is kept; the row stays as a pruned tombstone) |
+| `--forget-record` |  | Mark skips taken on identity grounds; with --apply, drop those rows' af records while leaving their directories in place |
 | `--older-than` | `string` | Report sessions archived longer than this duration ago (required, for example 30d or 720h for thirty days) |
 | `--yes` |  | With --apply: skip the confirmation prompt (required when stdin is not a terminal) |
 

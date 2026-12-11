@@ -135,6 +135,14 @@ func TestSnapshotNoSpawn_NoDaemon_FallsBackSignal(t *testing.T) {
 	// Point the config-dir resolver at an empty home so New() resolves a socket
 	// path that no daemon is serving.
 	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	// Pin the remote-target inputs empty: an ambient AF_DAEMON_URL/TOKEN (a live
+	// callback env exports them) would make this a remote dial that returns a
+	// connect error, not the ErrDaemonUnavailable the local socket gives (#8298).
+	prevURL, prevToken := FlagDaemonURL, FlagDaemonToken
+	FlagDaemonURL, FlagDaemonToken = "", ""
+	t.Cleanup(func() { FlagDaemonURL, FlagDaemonToken = prevURL, prevToken })
+	t.Setenv("AF_DAEMON_URL", "")
+	t.Setenv("AF_DAEMON_TOKEN", "")
 
 	got, _, err := SnapshotNoSpawn(daemon.SnapshotRequest{})
 	if !errors.Is(err, daemon.ErrDaemonUnavailable) {

@@ -45,6 +45,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/apiproto"
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/mail"
@@ -95,7 +96,7 @@ func createDispatchOpens(req CreateSessionRequest, data session.InstanceData) bo
 	if req.Prompt == "" {
 		return false
 	}
-	if req.SessionID == "" && req.createdBySandbox == "" && req.TaskID == "" {
+	if req.SessionID == "" && req.CreatedBySandbox == "" && req.TaskID == "" {
 		return false
 	}
 	if data.ID == "" || data.ReportTo == "" {
@@ -263,17 +264,6 @@ func (m *Manager) briefTargetRow(repoID, title string) (session.InstanceData, bo
 	return *row, true
 }
 
-func (m *Manager) openDispatchFor(repoID string, d mail.Dispatch) {
-	box, err := m.mailStoreFor(repoID)
-	if err != nil {
-		log.WarningLog.Printf("mail dispatch: cannot open %q's mailbox for a dispatch record: %v", repoID, err)
-		return
-	}
-	if _, _, err := box.store.OpenDispatch(d); err != nil {
-		log.WarningLog.Printf("mail dispatch: could not record a dispatch for %q: %v", d.Title, err)
-	}
-}
-
 // --- FinishDispatch -----------------------------------------------------------
 
 // FinishDispatch is the net/rpc entrypoint; the HTTP route uses
@@ -289,6 +279,9 @@ func (s *controlServer) FinishDispatch(req FinishDispatchRequest, resp *FinishDi
 // mail routes: the bound session is the caller, whatever the request says.
 func (s *controlServer) finishDispatchScoped(ctx context.Context, req FinishDispatchRequest, resp *FinishDispatchResponse) error {
 	if owner, ok := sandboxOwner(ctx); ok {
+		if _, err := s.manager.sandboxProjectOf(owner); err != nil {
+			return err
+		}
 		req.SessionID, req.RepoID, req.RepoPath = owner, "", ""
 	}
 	return s.finishDispatch(req, resp)
@@ -339,7 +332,7 @@ func (s *controlServer) finishDispatch(req FinishDispatchRequest, resp *FinishDi
 	// dispatch open for the worker's corrected retry (Codex on #8254). A
 	// session holding none finishes with reply_to empty — the report still
 	// reaches report_to, just without a dispatch to reference.
-	stored, _, _, err := box.store.FinishWithReport(sessionID, string(msgType), mail.Message{
+	stored, _, _, err := mailFinishWithReport(box, sessionID, string(msgType), mail.Message{
 		From:       caller.addr,
 		To:         reportTo,
 		Type:       msgType,
@@ -348,7 +341,15 @@ func (s *controlServer) finishDispatch(req FinishDispatchRequest, resp *FinishDi
 		Payload:    req.Payload,
 	})
 	if err != nil {
-		return mailStoreError(err)
+		// The same landed-but-unsynced class sendMail handles: the report IS
+		// stored and indexed, so the finish answers the stored message plus
+		// the committed-outcome marker — never a bare failure that loses the
+		// id and invites a retry that duplicates the report (#8302).
+		if !errors.Is(err, mail.ErrDurabilityUnconfirmed) || stored.ID == "" {
+			return mailStoreError(err)
+		}
+		resp.Code = apiproto.ErrorCodeMutationCommitted
+		resp.Warning = err.Error()
 	}
 	s.manager.mailSignal(caller.repoID)
 	resp.ID = stored.ID
@@ -358,6 +359,13 @@ func (s *controlServer) finishDispatch(req FinishDispatchRequest, resp *FinishDi
 	resp.ReplyTo = stored.ReplyTo
 	resp.CreatedAt = stored.CreatedAt
 	return nil
+}
+
+// mailFinishWithReport is finishDispatch's store call as the same var seam
+// mailAppendWithDispatches gives sendMail: the test finishes for real — the
+// report lands and indexes — then reports the unconfirmed fsync (#8302).
+var mailFinishWithReport = func(b *mailBox, sessionID, finish string, m mail.Message) (mail.Message, mail.Dispatch, bool, error) {
+	return b.store.FinishWithReport(sessionID, finish, m)
 }
 
 // --- the notices sweep -------------------------------------------------------

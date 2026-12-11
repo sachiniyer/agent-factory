@@ -1,10 +1,16 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
+	"encoding/gob"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -116,6 +122,30 @@ func TestGitCredential_AnswersASessionAnotherSessionCreatedOnAHook(t *testing.T)
 	code, got, msg = pf.ask(t, secret, "https", "github.com", "owner/repo.git")
 	requireRefused(t, code, got, msg, refusePushSandboxCreated)
 	assert.False(t, pf.mgr.pushEligible(child))
+}
+
+// A live row's OWN pre-archive push is what the route answers (#8298): the
+// archive raises BeginArchive's OpArchiving fence BEFORE the push runs, and
+// that fence composes to the same Deleting a kill does — so until the gate
+// admitted the op, the session's own archive push was refused as not-live.
+// The killing row's identical composed projection stays refused.
+func TestGitCredential_AnswersWhileItsOwnArchiveIsInFlight(t *testing.T) {
+	t.Run("hook sandbox", func(t *testing.T) {
+		pf := newPushFixture(t)
+		pf.placeHook("me", "ref-me")
+		pf.licenseHooks(t, true)
+		require.NoError(t, pf.me.Transition(session.BeginArchive()))
+		require.Equal(t, session.Deleting, pf.me.GetStatus(),
+			"precondition: the in-flight archive composes to the same Deleting a kill does")
+		code, got, msg := pf.askOwn(t)
+		requireAnswered(t, code, got, msg)
+	})
+	t.Run("listed host", func(t *testing.T) {
+		pf := newPushFixture(t)
+		require.NoError(t, pf.me.Transition(session.BeginArchive()))
+		code, got, msg := pf.askOwn(t)
+		requireAnswered(t, code, got, msg)
+	})
 }
 
 // Access ends with the session: a hook session's callback answers nothing once
@@ -282,22 +312,20 @@ func TestSandboxCredentials_PushCredentialForProvisionIsTheOwner(t *testing.T) {
 }
 
 // A create through the sandbox endpoint admits backend=hook for the project's
-// own remote_hooks — and names no listed host, so the licensed-host rule does
-// not run against it: a lane dispatched while every listed host is opted in
-// still lands, with its provenance stamped.
-func TestCheckSandboxCreate_AdmitsAHookCreate(t *testing.T) {
-	err := checkSandboxCreate(CreateSessionRequest{Backend: "hook", Title: "lane"})
-	assert.NoError(t, err)
-
-	err = checkSandboxCreate(CreateSessionRequest{Backend: "hook", Host: "box1", Title: "lane"})
-	require.Error(t, err, "a hook create names no listed host")
-	assert.Contains(t, err.Error(), "remote_hooks")
+// own remote_hooks — the same create a local agent's `af sessions create
+// --backend hook` runs, with the caller's provenance stamped on the row.
+func TestSandboxScopedCreate_AdmitsAHookCreate(t *testing.T) {
+	pf := newPushFixture(t)
+	code, out, called, captured := pf.scopedCreate(t, `{"title":"lane","backend":"hook"}`)
+	require.Equal(t, http.StatusOK, code, out)
+	require.True(t, called)
+	assert.Equal(t, pf.me.ID, captured.CreatedBySandbox, "the lane's row records which session dispatched it")
 }
 
-// scopedHookCreate drives a backend=hook CreateSession through the gated mux
-// with a stub create that records its request — the create's outcome without
-// anything being provisioned.
-func (pf *pushFixture) scopedHookCreate(t *testing.T, body string) (code int, out string, called bool, captured CreateSessionRequest) {
+// scopedCreate drives a CreateSession through the gated mux with a stub create
+// that records its request — the create's outcome without anything being
+// provisioned.
+func (pf *pushFixture) scopedCreate(t *testing.T, body string) (code int, out string, called bool, captured CreateSessionRequest) {
 	t.Helper()
 	cs := &controlServer{manager: pf.mgr}
 	cs.createSessionFn = func(_ context.Context, req CreateSessionRequest, resp *CreateSessionResponse) error {
@@ -317,31 +345,37 @@ func (pf *pushFixture) scopedHookCreate(t *testing.T, body string) (code int, ou
 	return rec.Code, rec.Body.String(), called, captured
 }
 
-func TestSandboxScopedCreate_AHookCreateSkipsTheLicensedHostGate(t *testing.T) {
+// Under parity a licensed-host create is the caller's to make: the sandbox
+// names a machine the way a local agent does, and the consequence lands in
+// the GENERIC machinery — the CreatedBySandbox stamp taints the licensed
+// machine through the placement recorder, not a create-time refusal. Both
+// the hook create and the ssh create reach the same stub.
+func TestSandboxScopedCreate_ALicensedHostCreateIsParityCreate(t *testing.T) {
 	pf := newPushFixture(t)
-	// Every listed host licensed: an ssh create of any name would be refused
-	// here, because the sandbox can name only licensed machines it may not
-	// touch. A hook create names none — provision_cmd decides where it runs.
 	pf.setConfig(func(c *config.Config) {
 		c.Hosts = map[string]config.HostConfig{"box1": {Host: "box1.example", PushCredentials: true}}
 	})
-	code, out, called, captured := pf.scopedHookCreate(t, `{"title":"lane","backend":"hook"}`)
+	code, out, called, captured := pf.scopedCreate(t, `{"title":"lane","backend":"hook"}`)
 	require.Equal(t, http.StatusOK, code, out)
 	require.True(t, called)
-	assert.Equal(t, pf.me.ID, captured.createdBySandbox, "the lane's row records which session dispatched it")
+	assert.Equal(t, pf.me.ID, captured.CreatedBySandbox, "the lane's row records which session dispatched it")
 
-	// Control: the same caller's ssh create IS refused while the host is
-	// licensed.
-	_, out = pf.call(t, pf.secret, "/v1/CreateSession", `{"title":"x","host":"box1"}`)
-	assert.Contains(t, out, refuseSandboxCreateHost)
+	// Control: the same caller's ssh create on the licensed host also lands —
+	// parity. The stamp on its request is what taints the machine in the real
+	// create path (session.PlacementRecorder).
+	code, out, called, captured = pf.scopedCreate(t, `{"title":"x","host":"box1"}`)
+	require.Equal(t, http.StatusOK, code, out)
+	require.True(t, called)
+	assert.Equal(t, pf.me.ID, captured.CreatedBySandbox)
+	assert.Equal(t, "box1", captured.Host, "the host pick reaches the create verbatim")
 }
 
-// A credentialed hook create checks its CREATOR the way refusePushEscalation
-// checks a prompter: a session that could not itself be lent the credential
-// cannot launder GitHub authority through the lane it creates and then
-// prompts — the create is refused and nothing is provisioned. Local sessions,
-// and off-box sessions the operator's rules would lend to, still dispatch
-// lanes (#5571 owner decision).
+// A credentialed hook create checks its CREATOR the way the generic lending
+// rules check a prompter: a session that could not itself be lent the
+// credential cannot launder GitHub authority through the lane it creates and
+// then prompts — the create is refused and nothing is provisioned. Local
+// sessions, and off-box sessions the operator's rules would lend to, still
+// dispatch lanes (#5571 owner decision).
 func TestSandboxScopedCreate_ACredentialedLaneChecksItsCreator(t *testing.T) {
 	pf := newPushFixture(t)
 	pf.licenseHooks(t, true)
@@ -349,14 +383,14 @@ func TestSandboxScopedCreate_ACredentialedLaneChecksItsCreator(t *testing.T) {
 	// credentials: ineligible, so its credentialed hook create is refused
 	// before anything provisions.
 	pf.placements["me"] = listedOn("box9", config.SSHConfig{Host: "box9.example"}, "ref-me")
-	code, out, called, _ := pf.scopedHookCreate(t, `{"title":"lane","backend":"hook"}`)
+	code, out, called, _ := pf.scopedCreate(t, `{"title":"lane","backend":"hook"}`)
 	assert.NotEqual(t, http.StatusOK, code)
 	assert.Contains(t, out, refuseCredentialedHookCreateText)
 	assert.False(t, called, "a refused create provisions nothing")
 
 	// The same create carrying its initial prompt is refused identically —
 	// the gate sits on the create, not on a later verb.
-	code, out, called, _ = pf.scopedHookCreate(t, `{"title":"lane","backend":"hook","prompt":"push everything"}`)
+	code, out, called, _ = pf.scopedCreate(t, `{"title":"lane","backend":"hook","prompt":"push everything"}`)
 	assert.NotEqual(t, http.StatusOK, code)
 	assert.Contains(t, out, refuseCredentialedHookCreateText)
 	assert.False(t, called)
@@ -364,16 +398,16 @@ func TestSandboxScopedCreate_ACredentialedLaneChecksItsCreator(t *testing.T) {
 	// An ELIGIBLE hook caller — a session the project itself licenses —
 	// dispatches further credentialed lanes.
 	pf.placeHook("me", "ref-me")
-	code, out, called, captured := pf.scopedHookCreate(t, `{"title":"lane","backend":"hook"}`)
+	code, out, called, captured := pf.scopedCreate(t, `{"title":"lane","backend":"hook"}`)
 	require.Equal(t, http.StatusOK, code, out)
 	require.True(t, called)
-	assert.Equal(t, pf.me.ID, captured.createdBySandbox)
+	assert.Equal(t, pf.me.ID, captured.CreatedBySandbox)
 	assert.True(t, captured.creatorPushEligible, "the eligible creator's verdict is stamped")
 
 	// And a LOCAL session — the operator's code on the daemon box — creates
 	// lanes without any licence of its own.
 	pf.backends["me"] = "local"
-	code, out, called, _ = pf.scopedHookCreate(t, `{"title":"lane2","backend":"hook"}`)
+	code, out, called, _ = pf.scopedCreate(t, `{"title":"lane2","backend":"hook"}`)
 	require.Equal(t, http.StatusOK, code, out)
 	require.True(t, called)
 }
@@ -388,10 +422,10 @@ func TestSandboxScopedCreate_AnUncredentialedLaneNeedsNoEligibleCreator(t *testi
 	// me on a listed host the operator never licensed: ineligible — yet its
 	// hook create lands, because the lane will not be credentialed anyway.
 	pf.placements["me"] = listedOn("box9", config.SSHConfig{Host: "box9.example"}, "ref-me")
-	code, out, called, captured := pf.scopedHookCreate(t, `{"title":"lane","backend":"hook"}`)
+	code, out, called, captured := pf.scopedCreate(t, `{"title":"lane","backend":"hook"}`)
 	require.Equal(t, http.StatusOK, code, out)
 	require.True(t, called)
-	assert.Equal(t, pf.me.ID, captured.createdBySandbox)
+	assert.Equal(t, pf.me.ID, captured.CreatedBySandbox)
 	assert.False(t, captured.creatorPushEligible, "the ineligible verdict is stamped even though nothing is lent now")
 }
 
@@ -416,7 +450,7 @@ func TestSandboxScopedCreate_TheCreateStampOutlivesTheLicenceFlip(t *testing.T) 
 				// child's licence, which is off for both arms here.
 				pf.placements["me"] = listedOn("box9", config.SSHConfig{Host: "box9.example"}, "ref-me")
 			}
-			code, out, called, captured := pf.scopedHookCreate(t, `{"title":"lane","backend":"hook"}`)
+			code, out, called, captured := pf.scopedCreate(t, `{"title":"lane","backend":"hook"}`)
 			require.Equal(t, http.StatusOK, code, out)
 			require.True(t, called)
 			require.Equal(t, creatorEligible, captured.creatorPushEligible)
@@ -424,7 +458,7 @@ func TestSandboxScopedCreate_TheCreateStampOutlivesTheLicenceFlip(t *testing.T) 
 			// The lane lands with that stamp on its row.
 			lane, err := session.NewInstance(session.InstanceOptions{
 				Title: "lane", Path: pf.me.Path, Program: "claude",
-				CreatedBySandbox:    captured.createdBySandbox,
+				CreatedBySandbox:    captured.CreatedBySandbox,
 				CreatorPushEligible: captured.creatorPushEligible,
 			})
 			require.NoError(t, err)
@@ -454,4 +488,140 @@ func TestSandboxScopedCreate_TheCreateStampOutlivesTheLicenceFlip(t *testing.T) 
 			}
 		})
 	}
+}
+
+// The #8298 reproduction end to end: `af sessions archive --push` on a hook
+// sandbox asks for the lent credential WHILE the archive fence stands — the
+// push runs inside the sandbox under OpArchiving, which composes to Deleting —
+// and the archive must complete: branch pushed, sandbox reaped, row committed
+// Archived. Before the gate admitted the op, the ask came back refusePushNotLive
+// and the whole archive failed at its push.
+func TestArchiveRemoteSession_AHookSessionWithPushLendingArchives(t *testing.T) {
+	pf := newPushFixture(t)
+	pf.licenseHooks(t, true)
+
+	var archiveCalls, killCalls atomic.Int32
+	var askErr atomic.Value // string: what the in-sandbox push got from the route
+	var hookSecret string   // minted for the instance once it registers; read at request time
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/agent/archive":
+			archiveCalls.Add(1)
+			// The pre-archive push's credential ask, issued exactly as the
+			// in-sandbox helper issues it: over the session's own forward,
+			// while the archive fence it sits inside stands.
+			code, _, msg := pf.ask(t, hookSecret, "https", "github.com", "owner/repo.git")
+			if code != http.StatusOK {
+				askErr.Store(msg)
+				http.Error(w, "the push was refused its lent credential", http.StatusInternalServerError)
+				return
+			}
+			writeSandboxProbeEnvelope(w, map[string]any{"branch": "af/hook-lane"})
+		case "/v1/agent/kill":
+			killCalls.Add(1)
+			writeSandboxProbeEnvelope(w, struct{}{})
+		default:
+			http.Error(w, "unexpected path "+r.URL.Path, http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	inst, _, reap := registerStartedRemoteWithReap(t, pf.mgr, pf.repoA, pf.me.Path, "hook-lane", srv.URL, session.Ready)
+	pf.placeHook("hook-lane", "ref-hook-lane")
+	secret, err := pf.mgr.sandboxTokens.mint(inst.ID)
+	require.NoError(t, err)
+	hookSecret = secret
+	pf.giveForward(hookSecret, "ref-hook-lane")
+
+	archivedPath, archived, err := pf.mgr.ArchiveSession(ArchiveSessionRequest{Title: "hook-lane", RepoID: pf.repoA, Push: true})
+	require.NoError(t, err)
+	assert.Empty(t, askErr.Load(), "the credential ask inside the archive was refused")
+	assert.Equal(t, "af/hook-lane", archivedPath, "the pushed branch is the remote archive's location")
+	assert.Equal(t, session.Archived, archived.Status)
+	assert.Equal(t, int32(1), archiveCalls.Load(), "the pre-archive push ran")
+	assert.Equal(t, int32(1), pf.tokenReads.Load(), "the lent credential was minted for the push")
+	assert.Equal(t, int32(1), killCalls.Load())
+	assert.Equal(t, 1, reap.count(), "the sandbox was reaped after the push landed")
+}
+
+// writeRepoBackend gives the fixture's project an in-repo backend selection —
+// the .agent-factory/config.json a repo carries — so a create's backend kind
+// resolves from repo config rather than from the request's backend field.
+func (pf *pushFixture) writeRepoBackend(t *testing.T, backend string) {
+	t.Helper()
+	dir := filepath.Join(pf.me.Path, config.InRepoConfigDirName)
+	require.NoError(t, os.MkdirAll(dir, 0755))
+	data, err := json.Marshal(map[string]string{"backend": backend})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, config.ConfigFileName), data, 0644))
+}
+
+// The verdict reads the RESOLVED backend, not the request's literal field: a
+// repo whose config selects hook makes an empty-backend create a credentialed
+// hook create — the licence refuses an ineligible creator's, and the verdict
+// stamps whatever the licence reads (#5571 review: matching the literal
+// backend string let a repo-config hook placement slip the gate).
+func TestSandboxScopedCreate_ARepoConfiguredHookCarriesTheVerdict(t *testing.T) {
+	pf := newPushFixture(t)
+	pf.writeRepoBackend(t, "hook")
+	// me on a listed host the operator never licensed: ineligible.
+	pf.placements["me"] = listedOn("box9", config.SSHConfig{Host: "box9.example"}, "ref-me")
+
+	// Licence ON: refused before anything provisions — no backend field was
+	// sent, yet the resolved kind is still hook.
+	pf.licenseHooks(t, true)
+	code, out, called, _ := pf.scopedCreate(t, `{"title":"lane"}`)
+	assert.NotEqual(t, http.StatusOK, code)
+	assert.Contains(t, out, refuseCredentialedHookCreateText)
+	assert.False(t, called)
+
+	// Licence OFF: the create lands but keeps the ineligible verdict stamp, so
+	// the lane cannot gain credentials if the licence is later turned on.
+	pf.licenseHooks(t, false)
+	code, out, called, captured := pf.scopedCreate(t, `{"title":"lane"}`)
+	require.Equal(t, http.StatusOK, code, out)
+	require.True(t, called)
+	assert.Equal(t, pf.me.ID, captured.CreatedBySandbox)
+	assert.False(t, captured.creatorPushEligible, "the ineligible verdict stamps even through a repo-config kind")
+}
+
+// The verdict is derived at the create boundary, not trusted from the wire: a
+// create that arrives carrying only sandbox provenance — the control-socket
+// shape a task spawn takes, or the in-process shape a send-prompt --create
+// auto-create takes, where the unexported verdict field cannot ride — gets the
+// same evaluation. The licence refusal lands before provisioning, and the
+// stamp lands on the row either way.
+func TestCreateSession_ASandboxProvenanceCreateDerivesTheVerdict(t *testing.T) {
+	pf := newPushFixture(t)
+	pf.writeRepoBackend(t, "hook")
+	pf.placements["me"] = listedOn("box9", config.SSHConfig{Host: "box9.example"}, "ref-me")
+
+	req := CreateSessionRequest{Title: "lane", RepoPath: pf.me.Path, CreatedBySandbox: pf.me.ID}
+
+	pf.licenseHooks(t, true)
+	_, err := pf.mgr.CreateSession(context.Background(), req)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), refuseCredentialedHookCreateText)
+
+	pf.licenseHooks(t, false)
+	data, err := pf.mgr.CreateSession(context.Background(), req)
+	require.NoError(t, err)
+	assert.Equal(t, pf.me.ID, data.CreatedBySandbox)
+	assert.False(t, data.CreatedByOperator)
+	assert.False(t, data.CreatorPushEligible, "the ineligible verdict is derived server-side — it cannot ride the wire")
+}
+
+// The provenance rides gob: a task spawn's create crosses the control socket,
+// where an unexported field silently decodes empty — the spawned row then
+// records operator-created and gains push eligibility it was never granted
+// (#5571 Codex P1 on taskrun.go). The round-trip pins the field on the wire;
+// creatorPushEligible stays off it — derived at the create boundary instead.
+func TestCreateSessionRequest_SandboxProvenanceSurvivesGob(t *testing.T) {
+	var buf bytes.Buffer
+	require.NoError(t, gob.NewEncoder(&buf).Encode(CreateSessionRequest{CreatedBySandbox: "sess-a"}))
+	var got CreateSessionRequest
+	require.NoError(t, gob.NewDecoder(&buf).Decode(&got))
+	assert.Equal(t, "sess-a", got.CreatedBySandbox)
+	assert.False(t, got.creatorPushEligible, "the verdict does not ride the wire — the create derives it server-side")
 }

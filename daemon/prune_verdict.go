@@ -52,9 +52,16 @@ func (m *Manager) pruneVerdict(repoID string, instance *session.Instance, cutoff
 	// deletion-boundary refusals run here, so a foreign-path occupant or a dirty
 	// worktree shows as skipped in the dry run instead of appearing prunable and
 	// refusing only after --apply.
-	head, reason := pruneFilesystemRefusal(data)
+	head, reason, identity := pruneFilesystemRefusal(data)
 	if reason != "" {
-		return skip(reason)
+		_, entry, warns := skip(reason)
+		if identity {
+			// The refusal carried the worktree-identity sentinel before its
+			// flattening into Reason — the class `prune --forget-record`
+			// drops the record for (#8265).
+			entry.Forgettable = true
+		}
+		return PruneCandidate{}, entry, warns
 	}
 	worktreeBytes, sizeErr := session.DirSizeBytes(data.Worktree.WorktreePath)
 	if sizeErr != nil {

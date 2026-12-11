@@ -280,6 +280,13 @@ func (i *Instance) retireLaunchScript() {
 		if be.provisioner != nil {
 			be.provisioner.launchScript = ""
 		}
+	case *HookBackend:
+		if be.cleanup != nil {
+			be.cleanup.LaunchScript = ""
+		}
+		if be.sandbox != nil {
+			be.sandbox.launchScript = ""
+		}
 	}
 }
 
@@ -299,6 +306,12 @@ func refreshRuntimeIdentity(b Backend, p *sandboxProvisioner) {
 			be.cleanup.PanePathDir, be.cleanup.LaunchScript = p.panePathDir, p.launchScript
 		}
 	case *sshBackend:
+		if be.cleanup != nil {
+			be.cleanup.RemotePID, be.cleanup.RemoteAddr, be.cleanup.AgentServerVersion = p.remotePID, p.remoteAddr, p.agentServerVersion
+			be.cleanup.AdoptPending = p.adoptPending
+			be.cleanup.PanePathDir, be.cleanup.LaunchScript = p.panePathDir, p.launchScript
+		}
+	case *HookBackend:
 		if be.cleanup != nil {
 			be.cleanup.RemotePID, be.cleanup.RemoteAddr, be.cleanup.AgentServerVersion = p.remotePID, p.remoteAddr, p.agentServerVersion
 			be.cleanup.AdoptPending = p.adoptPending

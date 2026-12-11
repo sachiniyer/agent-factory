@@ -34,12 +34,11 @@ func setConversationConfig(t *testing.T) {
 
 // A session whose workspace runs off-box (ssh, sandbox, docker, remote) keeps
 // its Codex rollout store on the remote host, where the daemon cannot read it.
-// The validator refuses before any store access — this is the constraint that
-// makes set-conversation unservable for the sandbox scope's off-box targets
-// (#6805): every backend authorizeSandboxSession admits reconstructs with
-// WorkspaceRemote, so the authorized set and the validatable set have an empty
-// intersection. The route was removed from the sandbox scope rather than
-// admitting a verb no sandbox-credentialed request can complete.
+// The validator refuses before any store access — this is the refusal the
+// sandbox scope's set-conversation route surfaces for its off-box targets
+// (#6805, #5571 parity): a sandbox-credentialed request reaches every session
+// in its own project, but only a local-backend one has a rollout store the
+// daemon can inspect, so the remote workspace is where serving must stop.
 func TestValidateSettableConversation_RefusesRemoteWorkspace(t *testing.T) {
 	setConversationConfig(t)
 	workDir := t.TempDir()

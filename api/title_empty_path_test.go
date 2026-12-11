@@ -37,7 +37,7 @@ func saveOneRepoInstances(t *testing.T, repoID string, rows ...session.InstanceD
 // two distinct repoIDs. Before the fix the helper re-keyed on Path, so
 // DedupeSorted dropped both empty values and collapsed the count to zero.
 func TestDiskRepoPathsForTitle_CountsDistinctReposByRepoIDNotPath(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	saveOneRepoInstances(t, "repo-alpha", session.InstanceData{Title: "foo", Path: "", BackendType: "docker"})
 	saveOneRepoInstances(t, "repo-beta", session.InstanceData{Title: "foo", Path: "", BackendType: "docker"})
 
@@ -72,7 +72,7 @@ func TestDiskRepoPathsForTitle_CountsDistinctReposByRepoIDNotPath(t *testing.T) 
 // repoID map key — sees both and reports ErrAmbiguousTitle instead of silently
 // returning one of them.
 func TestGetSessionByTitle_AmbiguousFromSnapshotEmptyPath(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	// The daemon snapshot would serve both rows; seed the underlying disk so the
 	// local widening backstop reads the same state the daemon loaded.
 	saveOneRepoInstances(t, "repo-alpha", session.InstanceData{Title: "foo", Path: "", BackendType: "docker"})
@@ -108,7 +108,7 @@ func TestGetSessionByTitle_AmbiguousFromSnapshotEmptyPath(t *testing.T) {
 // the widening must still flag the cross-project ambiguity rather than resolve
 // to the one restored row.
 func TestGetSessionByTitle_SnapshotUnionsDiskRowsEmptyPath(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	saveOneRepoInstances(t, "repo-alpha", session.InstanceData{Title: "foo", Path: "", BackendType: "docker"})
 	saveOneRepoInstances(t, "repo-beta", session.InstanceData{Title: "foo", Path: "", BackendType: "docker"})
 	// The daemon only restored repo-alpha's session (refresh skipped repo-beta's
@@ -131,7 +131,7 @@ func TestGetSessionByTitle_SnapshotUnionsDiskRowsEmptyPath(t *testing.T) {
 // via the bare-title convenience. The widening finds exactly one repo, so no
 // ambiguity is reported.
 func TestGetSessionByTitle_UniqueEmptyPathMatchResolves(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	saveOneRepoInstances(t, "repo-alpha", session.InstanceData{Title: "foo", Path: "", BackendType: "docker"})
 	stubSnapshot(t, func(daemon.SnapshotRequest) ([]session.InstanceData, error) {
 		return []session.InstanceData{{Title: "foo", Path: "", BackendType: "docker"}}, nil
@@ -159,7 +159,7 @@ func TestGetSessionByTitle_UniqueEmptyPathMatchResolves(t *testing.T) {
 // behavior so a future daemon-side fix is a visible behavior change, not a
 // silent one.
 func TestGetSessionByTitle_RemoteEmptyPathKnownLimitation(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	remoteTarget(t)
 	// Even if the local disk happens to hold the same shape, a remote lookup
 	// must never consult it (TestGetSessionByTitle_RemoteIgnoresLocalDisk).
@@ -191,7 +191,7 @@ func TestGetSessionByTitle_RemoteEmptyPathKnownLimitation(t *testing.T) {
 // holder must be retained in the project count (via its non-empty Path) so the
 // collision is still flagged.
 func TestGetSessionByTitle_PendingSnapshotHolderNotOnDiskCollidesWithDisk(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	// The persisted twin in repo-beta (its worktree/tmux is gone, so refresh
 	// skipped it and it never reached the snapshot, but it is on disk).
 	saveOneRepoInstances(t, "repo-beta", session.InstanceData{Title: "foo", Path: "/repos/beta", BackendType: "docker"})
@@ -221,7 +221,7 @@ func TestGetSessionByTitle_PendingSnapshotHolderNotOnDiskCollidesWithDisk(t *tes
 // must not double-count it. The holder's Path matches a disk row's Path, so it
 // is not added as a synthetic id and a unique title still resolves.
 func TestGetSessionByTitle_SnapshotHolderOnDiskDoesNotOverCount(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	saveOneRepoInstances(t, "repo-alpha", session.InstanceData{Title: "foo", Path: "/repos/alpha", BackendType: "docker"})
 	stubSnapshot(t, func(daemon.SnapshotRequest) ([]session.InstanceData, error) {
 		return []session.InstanceData{{Title: "foo", Path: "/repos/alpha", BackendType: "docker"}}, nil

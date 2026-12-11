@@ -8,22 +8,32 @@ import (
 	"testing"
 )
 
-func TestReadCredentialRequestTakesTheThreeFieldsGitSends(t *testing.T) {
-	in := "capability[]=authtype\nprotocol=https\nhost=github.com\npath=owner/repo.git\nwwwauth[]=Basic realm=\"GitHub\"\n\nignored=after-blank\n"
+func TestReadCredentialRequestTakesTheFieldsGitSends(t *testing.T) {
+	in := "capability[]=authtype\nprotocol=https\nhost=github.com\npath=owner/repo.git\nusername=beta\nwwwauth[]=Basic realm=\"GitHub\"\n\nignored=after-blank\n"
 	got, err := ReadCredentialRequest(strings.NewReader(in))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != (CredentialRequest{Protocol: "https", Host: "github.com", Path: "owner/repo.git"}) {
+	if got != (CredentialRequest{Protocol: "https", Host: "github.com", Path: "owner/repo.git", Username: "beta"}) {
+		t.Fatalf("ReadCredentialRequest = %+v", got)
+	}
+
+	// Git omits username= when it has none; the field stays empty.
+	got, err = ReadCredentialRequest(strings.NewReader("protocol=https\nhost=github.com\n\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != (CredentialRequest{Protocol: "https", Host: "github.com"}) {
 		t.Fatalf("ReadCredentialRequest = %+v", got)
 	}
 }
 
 func TestReadCredentialRequestRefusesMalformedInput(t *testing.T) {
 	for name, in := range map[string]string{
-		"repeated host": "protocol=https\nhost=github.com\nhost=evil.example\n\n",
-		"no equals":     "protocol https\n\n",
-		"oversize":      "path=" + strings.Repeat("a", maxRequestBytes+10) + "\n\n",
+		"repeated host":     "protocol=https\nhost=github.com\nhost=evil.example\n\n",
+		"repeated username": "protocol=https\nhost=github.com\nusername=a\nusername=b\n\n",
+		"no equals":         "protocol https\n\n",
+		"oversize":          "path=" + strings.Repeat("a", maxRequestBytes+10) + "\n\n",
 	} {
 		if got, err := ReadCredentialRequest(strings.NewReader(in)); err == nil {
 			t.Errorf("%s: ReadCredentialRequest = %+v, want a refusal", name, got)

@@ -115,15 +115,31 @@ type CreateSessionRequest struct {
 	// session is top-level.
 	ReportTo string `json:"report_to,omitempty"`
 
-	// createdBySandbox is the session whose sandbox callback credential asked for
-	// this create (#5571 W7.8). Unexported, so no client can send or forge it: the
-	// scoped create stamps it from the credential that admitted the request.
-	createdBySandbox string
+	// CreatedBySandbox is the session whose sandbox callback credential asked
+	// for this create (#5571 W7.8). json:"-" so an HTTP client cannot send or
+	// forge it — the scoped create stamps it from the credential that admitted
+	// the request — while gob still carries it across the control socket for
+	// the daemon's own task-spawn create: a sandbox-owned task spawning its
+	// target must keep the provenance on the wire, the same boundary TaskID
+	// and TaskRepoID above already cross (gob encodes exported fields; the
+	// socket caller holds operator authority either way).
+	CreatedBySandbox string `json:"-"`
+	// creatorAccountEligible is the create-time verdict on that creator's
+	// account eligibility (#8272 credential review, P2-1): stamped on EVERY
+	// sandbox hook create — whatever the licence read then — so a lane
+	// dispatched while hook_credentials.agent was off stays refused if the
+	// licence is later turned on. Unexported so it cannot ride either
+	// transport: the create path derives it server-side from CreatedBySandbox
+	// and the resolved backend, the same derivation creatorPushEligible below
+	// follows — which is also how a gob-delivered request still gets stamped.
+	creatorAccountEligible bool
 	// creatorPushEligible is the create-time verdict on that creator's push
 	// eligibility (#8267 review, P2-1): stamped on EVERY sandbox hook create —
 	// whatever the licence read then — so a lane dispatched while push was off
-	// stays refused if the licence is later turned on. Unexported for the same
-	// reason as createdBySandbox: only createSessionScoped may write it.
+	// stays refused if the licence is later turned on. Unexported so it cannot
+	// ride either transport: the create path derives it server-side from
+	// CreatedBySandbox and the resolved backend — which is also how a
+	// gob-delivered request (where this field is dropped) still gets stamped.
 	creatorPushEligible bool
 }
 
@@ -153,6 +169,61 @@ type KillSessionRequest struct {
 	// but is never sent to the daemon, so the request shape exposes no
 	// misleading "safer kill" knob. Use ArchiveSession to keep a session
 	// restorable instead.
+	//
+	// The #8265 record-only escape hatch is deliberately NOT a flag on this
+	// request: a flag is silently ignored by a daemon that predates it, and a
+	// caller asking for "nothing on disk" would get a REAL kill — the exact
+	// opposite of the contract. It is its own method, ForgetSessionRecord, so
+	// a pre-flag daemon answers method-not-found instead of tearing the
+	// session down (the same argument as RebindProjectGuarded, #4822).
+}
+
+// ForgetSessionRecordRequest is the `af sessions kill --forget-record` verb
+// (#8265): drop af's session record — the instance row, tombstone, and the
+// kill-retry/needs-operator bookkeeping — and NOTHING on disk (no delete, move
+// or `git worktree remove`; no branch deletion; no registration change). Only
+// rows af cannot otherwise kill are eligible: the needs-operator mark,
+// tombstoned or archived rows whose kill refuses on worktree identity, and
+// lost or dead rows. Live rows and rows a plain kill settles are refused —
+// the verb is never a lazy kill. Only the CLI sends it.
+type ForgetSessionRecordRequest struct {
+	Title  string `json:"title"`
+	RepoID string `json:"repo_id"`
+	// ID is the session's stable id; see KillSessionRequest.ID. The ghost rows
+	// this verb serves are reachable only by stable id — refresh refuses to
+	// materialize them — so the daemon falls back to an on-disk scan.
+	ID string `json:"id"`
+}
+
+// ForgetSessionRecordResponse reports the forget's left-in-place detail.
+type ForgetSessionRecordResponse struct {
+	OK bool `json:"ok"`
+	// ForgetRecord carries the left-in-place report: the workspace the record
+	// drop did not touch, the occupant observed there, and the contract note.
+	ForgetRecord *ForgetRecordInfo `json:"forget_record,omitempty"`
+	MutationOutcome
+}
+
+// ForgetRecordInfo reports what a `kill --forget-record` left behind: the
+// workspace path it did not touch, the occupant the verdict observed there
+// (a checked-out branch, or "unregistered"), and the note that states the
+// contract. Detail carries the refusal that established eligibility. For an
+// off-box row the workspace lives on its runtime: Host names the listed host
+// it was placed on and Backend the runtime type, while WorkspacePath is the
+// workspace directory ON THAT HOST (empty when the runtime keeps none af can
+// name — a docker container's filesystem) — never the daemon's local project
+// checkout (#8286 Codex). TmuxSessions lists the recorded tmux handles the
+// drop probed before running — every one answered not-live, or the forget
+// would have refused (#8286 review P2-2). A remote row's handles live on its
+// host's tmux server, which af does not probe — they are not listed.
+type ForgetRecordInfo struct {
+	WorkspacePath string   `json:"workspace_path"`
+	Host          string   `json:"host,omitempty"`
+	Backend       string   `json:"backend,omitempty"`
+	Occupant      string   `json:"occupant"`
+	TmuxSessions  []string `json:"tmux_sessions,omitempty"`
+	Note          string   `json:"note"`
+	Detail        string   `json:"detail,omitempty"`
 }
 
 type KillSessionResponse struct {
@@ -332,8 +403,9 @@ type DeliverPromptRequest struct {
 	TaskID string `json:"-"`
 	// SandboxOwner is the sandbox session that created the task being delivered
 	// (task.Task.SandboxOwner, #5571 W3.5). Daemon-internal like TaskRepoID: it
-	// rides the gob loopback only. When set the delivery is re-authorized against
-	// the owner's project and NEVER auto-creates its target.
+	// rides the gob loopback only. It is provenance, not a constraint: when the
+	// delivery auto-creates its target the row records the sandbox as creator,
+	// exactly as a create through the sandbox credential would.
 	SandboxOwner string `json:"-"`
 	// DeferWhileAttached is set by the automated task-delivery path (cron +
 	// watch) so DeliverPrompt holds the send when a TUI is attached full-screen

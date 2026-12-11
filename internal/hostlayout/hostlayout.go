@@ -145,7 +145,11 @@ func (x *Index) replacer() *strings.Replacer {
 		}
 		return pats[i] < pats[j]
 	})
-	pairs := make([]string, 0, 2*len(pats))
+	// The capacity hint is len(pats), not 2*len(pats): the pair count is exactly
+	// twice the pattern count, but a size expression is a multiplication an
+	// attacker-influenced length could push past MaxInt (CodeQL
+	// go/allocation-size-overflow). append's own growth is overflow-safe.
+	pairs := make([]string, 0, len(pats))
 	for _, p := range pats {
 		pairs = append(pairs, p, Withheld)
 	}

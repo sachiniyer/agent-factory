@@ -95,6 +95,7 @@ func TestRepoFromFlagBareTilde(t *testing.T) {
 // Targeting is destructive, so a corrupted path here does not merely error — it
 // aims the request at the wrong project.
 func TestResolveProjectDeleteTargetExpandsTilde(t *testing.T) {
+	localTarget(t) // a remote target forwards the path raw; the local resolve is under test
 	repoRoot := initRepoUnderHome(t, "proj")
 
 	req, name, err := resolveProjectDeleteTarget([]string{"~/proj"})
@@ -117,6 +118,7 @@ func TestResolveProjectDeleteTargetExpandsTilde(t *testing.T) {
 // (a moved/removed project). It must still expand the tilde: the fallback path
 // is what the daemon sweeps, so "<cwd>/~/gone" would sweep the wrong entry.
 func TestResolveProjectDeleteTargetTildeNonRepoFallback(t *testing.T) {
+	localTarget(t) // a remote target forwards the path raw; the local resolve is under test
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 

@@ -27,6 +27,7 @@ package store
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"sync/atomic"
 
@@ -574,7 +575,21 @@ func (o *OpenPane) Tab() int { return int(o.tab.Load()) }
 
 // SetTab stores the pane's tab index. Range clamping against the bound
 // instance's tab count stays with the TabbedWindow, mirroring SetActiveTab.
-func (o *OpenPane) SetTab(idx int) { o.tab.Store(int32(idx)) }
+func (o *OpenPane) SetTab(idx int) { o.tab.Store(tabIndex32(idx)) }
+
+// tabIndex32 bounds a caller-supplied tab index to int32 before the atomic
+// store: an index is small by construction, but a corrupt value must saturate
+// at the limits rather than wrap into a wrong — possibly negative — index
+// (CodeQL go/incorrect-integer-conversion).
+func tabIndex32(idx int) int32 {
+	if idx < math.MinInt32 {
+		return math.MinInt32
+	}
+	if idx > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int32(idx)
+}
 
 // OpenPanes returns the open panes in workspace (left-to-right) order. The
 // returned slice shares the projection's backing array — read it inline on
@@ -609,7 +624,7 @@ func (p *Projection) AddOpenPane(instance *session.Instance, tab int) *OpenPane 
 	}
 	p.paneIDSeq++
 	pane := &OpenPane{id: p.paneIDSeq, instance: instance}
-	pane.tab.Store(int32(tab))
+	pane.tab.Store(tabIndex32(tab))
 	p.openPanes = append(p.openPanes, pane)
 	p.TouchOpenPane(pane)
 	p.bump()
@@ -715,5 +730,5 @@ func (p *Projection) ActiveTab() int {
 // the selected instance's tab count stays with the TabbedWindow, which knows
 // how tab slots are labeled and padded.
 func (p *Projection) SetActiveTab(idx int) {
-	p.activeTab.Store(int32(idx))
+	p.activeTab.Store(tabIndex32(idx))
 }

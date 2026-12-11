@@ -12,6 +12,8 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/sachiniyer/agent-factory/apiclient"
+	"github.com/sachiniyer/agent-factory/apiproto"
+	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/daemon"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/mail"
@@ -19,15 +21,20 @@ import (
 )
 
 // The `af mail` CLI (#8235 PR 2): send/check/list/show against the local
-// daemon's mailbox. The sender is NEVER a flag — the daemon stamps it from
-// the caller's identity (api.md "Sender identity"): a session sends as its
-// own title, a terminal outside any af session as `human`.
+// daemon's mailbox, or — under a remote target — the targeted daemon's
+// (#8235 PR 7): a sandbox session's AF_DAEMON_URL/AF_DAEMON_TOKEN reaches
+// the callback routes with the same identity guarantees the local socket
+// gives. The sender is NEVER a flag — the daemon stamps it from the caller's
+// identity (api.md "Sender identity"): a session sends as its own title, a
+// terminal outside any af session as `human`, a credential bound to a
+// session as that session.
 //
 // Identity follows the proposal model: the client resolves its own pane to a
 // session and claims session_id; the local socket trusts the claim exactly as
 // it does for send-prompt and `archive --self` today. The daemon resolves the
 // claim and stamps the canonical title — the wire field can only ever narrow
-// the caller to a real session it could already act on.
+// the caller to a real session it could already act on. A bound credential's
+// claim is replaced server-side by the session it is bound to.
 
 var MailCmd = &cobra.Command{
 	Use:   "mail",
@@ -35,7 +42,7 @@ var MailCmd = &cobra.Command{
 	Long: "The mailbox is how agents exchange messages without typing into each other's " +
 		"panes. Mail is stored durably per project; the daemon stamps the sender from the " +
 		"caller's identity — a session sends as its title, a terminal outside any af session " +
-		"as \"human\".\n\n" +
+		"as \"human\", and a sandbox's callback credential as the session it is bound to.\n\n" +
 		"Scope follows the shared project contract: --repo names a project, otherwise the " +
 		"current directory's project is used.",
 }
@@ -43,10 +50,15 @@ var MailCmd = &cobra.Command{
 // --- identity ----------------------------------------------------------------
 
 // mailIdentity is what the client puts on the wire: a claimed session id, or
-// nothing plus a project scope for the `human` caller.
+// nothing plus a project scope for the `human` caller. The scope is the
+// repository identity the daemon keys its mail store by — sent as repo_id
+// when the client knows it, as repo_path for the daemon to resolve on its
+// own host when the client cannot (a remote target's paths are not this
+// machine's).
 type mailIdentity struct {
 	sessionID string
 	repoID    string
+	repoPath  string
 }
 
 // mailCaller resolves who the invocation acts as. Inside an af session pane
@@ -57,6 +69,9 @@ type mailIdentity struct {
 // human — a mail stamped "human" when the caller was really a session
 // misattributes the sender.
 func mailCaller() (mailIdentity, error) {
+	if apiclient.IsRemoteTarget() {
+		return mailRemoteCaller()
+	}
 	data, err := mailSelfSession()
 	if err != nil {
 		return mailIdentity{}, err
@@ -104,11 +119,81 @@ func mailSessionID(data *session.InstanceData) string {
 	return data.ID
 }
 
+// mailRemoteCaller resolves the caller against a remote target. A credential
+// bound to a session — the AF_DAEMON_URL/AF_DAEMON_TOKEN pair af injects into
+// a sandbox — IS the caller: the claim only has to agree, since the daemon
+// binds the session again server-side. An unbound credential is the operator
+// acting as `human`, the same sessionless identity the local socket's peer
+// gets — but its project must be named for the TARGET daemon to resolve,
+// because this machine's cwd and registry mean nothing there.
+func mailRemoteCaller() (mailIdentity, error) {
+	row, ok, err := pollCredentialBoundCaller()
+	if err != nil {
+		return mailIdentity{}, err
+	}
+	if ok {
+		return mailIdentity{sessionID: row.ID}, nil
+	}
+	if repoFlag == "" {
+		return mailIdentity{}, mailUsage(fmt.Sprintf(
+			"--repo is required against the daemon at %s: this machine's current directory names no project on that host",
+			apiclient.RemoteTargetURL()))
+	}
+	repoID, repoPath, err := mailRemoteRepoScope(repoFlag)
+	if err != nil {
+		return mailIdentity{}, err
+	}
+	return mailIdentity{repoID: repoID, repoPath: repoPath}, nil
+}
+
+// mailRemoteRepoScope resolves --repo for a remote target into the identity
+// the mail wire scopes by: the REPOSITORY id the daemon keys its mail store
+// and session registry by — not the prj_… registry id
+// resolveRemoteProjectSelector answers for the project-admin routes. A prj_
+// selector looks the project up in the target's own registry and takes its
+// durable recorded RepoID (mailProjectRepoScope); a path selector goes on
+// the wire verbatim as repo_path — this machine's filesystem cannot resolve
+// it, so the daemon resolves it on its own host, exactly as the request
+// contract intends.
+func mailRemoteRepoScope(selector string) (repoID, repoPath string, err error) {
+	if config.ValidateProjectID(selector) != nil {
+		p, err := remoteProjectPath(selector)
+		if err != nil {
+			return "", "", err
+		}
+		return "", p, nil
+	}
+	projects, err := routedListProjects()
+	if err != nil {
+		return "", "", err
+	}
+	return mailProjectRepoScope(selector, projects)
+}
+
+// mailProjectRepoScope picks the mail wire scope of a registered project in
+// the target daemon's registry: its durable RepoID when one is written down
+// (#3530), else its recorded root sent as repo_path for the daemon to
+// resolve. A prj_ id the registry does not carry is a usage refusal.
+func mailProjectRepoScope(selector string, projects []config.Project) (string, string, error) {
+	for _, p := range projects {
+		if p.ID == selector {
+			if p.RepoID != "" {
+				return p.RepoID, "", nil
+			}
+			return "", p.Root, nil
+		}
+	}
+	return "", "", mailUsage(fmt.Sprintf(
+		"%s is not a project registered on the daemon at %s; run `af projects list` to see its projects",
+		selector, apiclient.RemoteTargetURL()))
+}
+
 // --- routing & exit codes -------------------------------------------------------
 
 // callMailRoute reaches the local daemon's mailbox, starting the daemon when
-// needed. Mail is local-only this PR: a remote target is refused by
-// mailVerbGuard before a call ever gets here.
+// needed — or the targeted daemon's under a remote target (#8235 PR 7):
+// there is no remote gob control socket, so every mail verb then rides the
+// HTTP listener a sandbox credential is admitted to.
 //
 // CheckMail alone rides the HTTP socket rather than the control socket: it is
 // the one verb whose handler mutates the store — marking handled — AFTER a
@@ -118,6 +203,9 @@ func mailSessionID(data *session.InstanceData) string {
 // nobody read; the HTTP route ties the handler's context to the connection,
 // so a disconnect aborts the wait before the marks (Codex on #8248).
 var callMailRoute = func(method string, req, resp any) error {
+	if apiclient.IsRemoteTarget() {
+		return remoteMailCall(method, req, resp)
+	}
 	if method != "CheckMail" {
 		return daemon.CallMail(method, req, resp)
 	}
@@ -159,6 +247,30 @@ const (
 	mailCheckAdmissionPoll = 250 * time.Millisecond
 )
 
+// remoteMailCall drives one mail verb against the targeted daemon. Every
+// other routed verb's rules hold (api/sessionsremote.go): never spawn or
+// dial a local daemon, and name an uncertain mutation outcome rather than
+// re-send. A check --wait can run its full wait_ms on the daemon, so the
+// request deadline gets the wait as its floor plus slack for the reply to
+// come back.
+func remoteMailCall(method string, req, resp any) error {
+	c, err := remoteSessionClient()
+	if err != nil {
+		return err
+	}
+	defer c.CloseIdleConnections()
+	var floor time.Duration
+	if r, ok := req.(daemon.CheckMailRequest); ok {
+		floor = time.Duration(r.WaitMs)*time.Millisecond + mailRemoteWaitSlack
+	}
+	err = c.CallMailWait(floor, method, req, resp)
+	return remoteMutationError("af mail", err)
+}
+
+// mailRemoteWaitSlack gives a remote `check --wait` response room to come
+// back after the daemon's own wait deadline fires.
+const mailRemoteWaitSlack = 15 * time.Second
+
 // mailListOrEmpty normalizes a response's list field to non-nil so every
 // mail verb prints `[]` for "nothing to show", never `null`. Gob decoding
 // loses the empty-vs-nil distinction the store kept, and JSON output is the
@@ -181,25 +293,6 @@ func mailMessagesOrEmpty(msgs []mail.Message) []mail.Message {
 	return msgs
 }
 
-// mailVerbGuard refuses a remote target in-verb (classRefusedInVerb): the
-// mailbox lives on this machine's daemon until the sandbox callback wiring
-// lands, so --daemon-url must not read or write this machine's mail while
-// claiming to act elsewhere.
-func mailVerbGuard(verb string) error {
-	if !apiclient.IsRemoteTarget() {
-		return nil
-	}
-	url := apiclient.RemoteTargetURL()
-	if url == "" {
-		url = "the configured remote daemon"
-	} else {
-		url = "the remote daemon at " + url
-	}
-	return mailUsage(fmt.Sprintf("%s is local-only: the mailbox lives on this machine's daemon and cannot act on %s; "+
-		"unset --daemon-url/AF_DAEMON_URL (and any saved target: af target clear) to act on this host, "+
-		"or run %s on the daemon host", verb, url, verb))
-}
-
 // mailUsage marks a refusal raised before the request ever left this process
 // — a bad flag value, an unresolvable project — which exits like the daemon's
 // own request refusals rather than like a transport failure.
@@ -220,6 +313,15 @@ func mailUsage(msg string) error { return &mailUsageError{msg} }
 func mailExitCode(err error) int {
 	var usage *mailUsageError
 	if errors.As(err, &usage) {
+		return 2
+	}
+	// A remote refusal's class rides the envelope code — the sandbox scrub
+	// may have replaced the message the leads below would match.
+	var outcome *apiclient.MailOutcomeError
+	if errors.As(err, &outcome) {
+		if outcome.Code == apiproto.ErrorCodeMailUnhandledCap {
+			return 3
+		}
 		return 2
 	}
 	msg := err.Error()
@@ -259,16 +361,36 @@ var mailRefusalLeads = []string{
 	mail.ErrUnknownType.Error(),
 }
 
+// mailCommitted reports a committed send/finish as success-with-warning: the
+// daemon answered the stored message (id and all) plus the committed-outcome
+// marker — durability unconfirmed — which both transports rebuild as an
+// error carrying apiproto's marker. Reporting the response with its warning
+// filled (never the bare error) is what stops a retry from duplicating the
+// accepted record (#8302) — the same classification `af sessions kill` gives
+// a committed teardown. When only the marker arrived — an error envelope
+// carries no body — the warning takes the error's own text.
+func mailCommitted(outcome *daemon.MutationOutcome, err error) error {
+	if err != nil && apiclient.IsMutationCommitted(err) {
+		if outcome.Code == "" {
+			outcome.Code = apiproto.ErrorCodeMutationCommitted
+		}
+		if outcome.Warning == "" {
+			outcome.Warning = err.Error()
+		}
+		return nil
+	}
+	return err
+}
+
 // runMail is the proposal-model wrapper: initialize logging, run the verb,
 // print JSON out or the JSON error. Non-1 exits follow the af doctor pattern:
 // silence cobra, close the log mode-aware, then os.Exit — an os.Exit skips
 // defers, and a skipped log.Close would drop the "wrote logs to" hint.
-func runMail(verb string, fn func() (any, error)) error {
+func runMail(fn func() (any, error)) error {
 	log.Initialize(false)
 	defer log.Close()
-	// fail reports the error and exits by its class: a refusal is a 2 (the
-	// remote-target refusal included), the cap a 3, a transport fault the
-	// default 1. Guard and verb share it so neither path drifts.
+	// fail reports the error and exits by its class: a refusal is a 2, the
+	// cap a 3, a transport fault the default 1.
 	fail := func(err error) error {
 		_ = jsonError(err)
 		if code := mailExitCode(err); code != 1 {
@@ -280,9 +402,6 @@ func runMail(verb string, fn func() (any, error)) error {
 			os.Exit(code)
 		}
 		return err
-	}
-	if err := mailVerbGuard(verb); err != nil {
-		return fail(err)
 	}
 	out, err := fn()
 	if err != nil {
@@ -331,7 +450,7 @@ var mailSendCmd = &cobra.Command{
 		"stamps the sender from the caller's identity; there is no --from.",
 	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return runMail("af mail send", func() (any, error) {
+		return runMail(func() (any, error) {
 			msgType := mailSendTypeFlag
 			if msgType == "" {
 				msgType = string(mail.TypeMessage)
@@ -377,6 +496,7 @@ var mailSendCmd = &cobra.Command{
 			err = callMailRoute("SendMail", daemon.SendMailRequest{
 				SessionID: caller.sessionID,
 				RepoID:    caller.repoID,
+				RepoPath:  caller.repoPath,
 				To:        mailSendToFlag,
 				Type:      msgType,
 				Subject:   mailSendSubjectFlag,
@@ -385,7 +505,7 @@ var mailSendCmd = &cobra.Command{
 				Payload:   payload,
 			}, &resp)
 			resp.Recipients = mailListOrEmpty(resp.Recipients)
-			return resp, err
+			return resp, mailCommitted(&resp.MutationOutcome, err)
 		})
 	},
 }
@@ -401,7 +521,7 @@ var mailCheckCmd = &cobra.Command{
 		"duration ends, and returns [] on timeout — coordinators use it in place of polling.",
 	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return runMail("af mail check", func() (any, error) {
+		return runMail(func() (any, error) {
 			if mailCheckWaitFlag < 0 {
 				return nil, mailUsage("--wait cannot be negative — pass a duration like 30s or 5m")
 			}
@@ -416,6 +536,7 @@ var mailCheckCmd = &cobra.Command{
 			if err := callMailRoute("CheckMail", daemon.CheckMailRequest{
 				SessionID: caller.sessionID,
 				RepoID:    caller.repoID,
+				RepoPath:  caller.repoPath,
 				Peek:      mailCheckPeekFlag,
 				WaitMs:    mailCheckWaitFlag.Milliseconds(),
 				Types:     mailCheckTypesFlag,
@@ -440,7 +561,7 @@ var mailListCmd = &cobra.Command{
 		"mail addressed to it.",
 	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return runMail("af mail list", func() (any, error) {
+		return runMail(func() (any, error) {
 			if mailListLimitFlag < 0 {
 				return nil, mailUsage("--limit cannot be negative")
 			}
@@ -459,6 +580,7 @@ var mailListCmd = &cobra.Command{
 			if err := callMailRoute("ListMail", daemon.ListMailRequest{
 				SessionID: caller.sessionID,
 				RepoID:    caller.repoID,
+				RepoPath:  caller.repoPath,
 				To:        mailListToFlag,
 				From:      mailListFromFlag,
 				Unhandled: mailListUnhandledFlag,
@@ -493,7 +615,7 @@ func mailFinishCmd(kind mail.Type) *cobra.Command {
 			"(use `af mail send --to <addr>` to mail an address directly).", kind),
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runMail("af mail "+string(kind), func() (any, error) {
+			return runMail(func() (any, error) {
 				var summary string
 				switch {
 				case mailFinishSummaryFlag != "":
@@ -523,12 +645,13 @@ func mailFinishCmd(kind mail.Type) *cobra.Command {
 				err = callMailRoute("FinishDispatch", daemon.FinishDispatchRequest{
 					SessionID: caller.sessionID,
 					RepoID:    caller.repoID,
+					RepoPath:  caller.repoPath,
 					Type:      string(kind),
 					Summary:   summary,
 					Payload:   payload,
 				}, &resp)
 				resp.Recipients = mailListOrEmpty(resp.Recipients)
-				return resp, err
+				return resp, mailCommitted(&resp.MutationOutcome, err)
 			})
 		},
 	}
@@ -566,7 +689,7 @@ var mailShowCmd = &cobra.Command{
 		"recipients — anything else is a named refusal, not an empty answer.",
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return runMail("af mail show", func() (any, error) {
+		return runMail(func() (any, error) {
 			caller, err := mailCaller()
 			if err != nil {
 				return nil, err
@@ -575,6 +698,7 @@ var mailShowCmd = &cobra.Command{
 			if err := callMailRoute("GetMail", daemon.GetMailRequest{
 				SessionID: caller.sessionID,
 				RepoID:    caller.repoID,
+				RepoPath:  caller.repoPath,
 				ID:        args[0],
 			}, &resp); err != nil {
 				return nil, err

@@ -26,6 +26,7 @@ func stubSetAttention(t *testing.T) *[]daemon.SetAttentionRequest {
 // at all for a remote one, whose repos the client's cwd says nothing about.
 func TestSessionsAttention_ScopesTheTitleLikeOtherRoutedVerbs(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	localTarget(t) // the local half resolves first; remoteTarget re-pins below
 	repo := t.TempDir()
 	require.NoError(t, exec.Command("git", "init", repo).Run())
 	t.Chdir(repo)

@@ -264,6 +264,55 @@ func TestFinishDispatch_BadReportKeepsDispatch(t *testing.T) {
 	assert.Equal(t, d.ID, resp.ReplyTo)
 }
 
+// A finish whose report landed but never fsynced IS stored — the same
+// landed-but-unsynced class sendMail handles (#8302) — so the response
+// carries the stored id plus the committed-outcome warning and waiters still
+// wake, never a bare failure that loses the id and invites a retry
+// duplicating the report. The seam finishes for real, then reports the
+// unconfirmed durability.
+func TestFinishDispatch_LandedUnsyncedReportStillReportsStored(t *testing.T) {
+	f := newMailFixture(t)
+	worker := f.mkReportSession(t, f.repoA, "worker", "me")
+
+	// Open the repo's box so a generation channel exists to capture.
+	_, err := f.mgr.mailStoreFor(f.repoA)
+	require.NoError(t, err)
+	gen := f.mgr.mailGeneration(f.repoA)
+	require.NotNil(t, gen)
+
+	prev := mailFinishWithReport
+	t.Cleanup(func() { mailFinishWithReport = prev })
+	mailFinishWithReport = func(b *mailBox, sessionID, finish string, m mail.Message) (mail.Message, mail.Dispatch, bool, error) {
+		stored, closed, hasClosed, err := b.store.FinishWithReport(sessionID, finish, m)
+		require.NoError(t, err)
+		return stored, closed, hasClosed, fmt.Errorf("%w: injected fsync failure", mail.ErrDurabilityUnconfirmed)
+	}
+
+	var resp FinishDispatchResponse
+	require.NoError(t, f.cs.finishDispatch(FinishDispatchRequest{
+		SessionID: worker.ID, Type: "done", Summary: "shipped",
+	}, &resp))
+	require.NotEmpty(t, resp.ID, "a landed finish must still answer the stored id")
+	committed, warning := resp.CommittedOutcome()
+	require.True(t, committed, "the finish must report committed-with-warning, not a bare failure")
+	assert.Contains(t, warning, "durability unconfirmed")
+	assert.Equal(t, "me", resp.To)
+	assert.Equal(t, "worker", resp.From)
+
+	// The accepted report wakes long-pollers: the pre-finish generation closed.
+	select {
+	case <-gen:
+	case <-time.After(3 * time.Second):
+		t.Fatal("a landed-but-unsynced finish did not wake the repo's mail generation")
+	}
+
+	// And the stored report is really delivered: report_to's check claims it.
+	msgs := f.mailTo(t, f.repoA, "me")
+	require.Len(t, msgs, 1)
+	assert.Equal(t, resp.ID, msgs[0].ID)
+	assert.Equal(t, "shipped", msgs[0].Body)
+}
+
 // --- the open edges -------------------------------------------------------------
 
 // The create edge: a session created WITH A PROMPT opens a dispatch only

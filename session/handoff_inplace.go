@@ -270,8 +270,10 @@ func (i *Instance) replaceRuntimeProgram(program string) {
 }
 
 // handoffInPlaceBackend says which off-box backends hand off in place: the ones
-// whose agent-server this slice drives and whose provisioner is shared (ssh and
-// sandbox). docker embeds the same remote backend but is not a parity goal here.
+// whose agent-server this slice drives and whose provisioner is shared (ssh,
+// sandbox, and the hook backend's "remote" — a provision_cmd session keeps the
+// same sandboxProvisioner). docker embeds the same remote backend but is not a
+// parity goal here.
 func handoffInPlaceBackend(backendType string) bool {
-	return backendType == "ssh" || backendType == "sandbox"
+	return backendType == "ssh" || backendType == "sandbox" || backendType == "remote"
 }

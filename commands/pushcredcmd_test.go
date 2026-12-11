@@ -58,13 +58,14 @@ func TestGitCredentialHelperAnswersFromTheSessionsOwnCallback(t *testing.T) {
 	fake := &fakePushClient{resp: daemon.GitCredentialResponse{Username: "x-access-token", Password: shimTestToken}}
 	dir := pushSessionDir(t, fake)
 	var out, errw bytes.Buffer
-	in := "capability[]=authtype\nprotocol=https\nhost=github.com\npath=owner/repo.git\n\n"
+	in := "capability[]=authtype\nprotocol=https\nhost=github.com\npath=owner/repo.git\nusername=beta\n\n"
 	require.NoError(t, runGitCredential(strings.NewReader(in), &out, &errw, dir, "get"))
 	assert.Equal(t, "username=x-access-token\npassword="+shimTestToken+"\n", out.String())
 	assert.Empty(t, errw.String())
 	assert.Equal(t, "unix://"+dir+"/cb.sock", fake.gotURL, "the helper dials the session's own callback")
 	assert.Equal(t, "sbx-callback", fake.gotToken)
-	assert.Equal(t, []daemon.GitCredentialRequest{{Protocol: "https", Host: "github.com", Path: "owner/repo.git"}}, fake.reqs)
+	assert.Equal(t, []daemon.GitCredentialRequest{{Protocol: "https", Host: "github.com", Path: "owner/repo.git"}}, fake.reqs,
+		"git's username= is only for the host-helper fallback, never the daemon request (#8301)")
 }
 
 func TestGitCredentialHelperQuitsOnEveryRefusal(t *testing.T) {
@@ -225,11 +226,13 @@ func TestGitCredentialHelperFallsBackToTheHostsOwnLogin(t *testing.T) {
 		return "host-user", "host-own-token", true
 	}
 	var out, errw bytes.Buffer
-	require.NoError(t, runGitCredential(strings.NewReader("protocol=https\nhost=github.com\npath=owner/repo.git\n\n"), &out, &errw, dir, "get"))
+	in := "protocol=https\nhost=github.com\npath=owner/repo.git\nusername=beta\n\n"
+	require.NoError(t, runGitCredential(strings.NewReader(in), &out, &errw, dir, "get"))
 	assert.Equal(t, "username=host-user\npassword=host-own-token\n", out.String())
 	assert.Contains(t, errw.String(), "using the host's own git login")
 	assert.Contains(t, errw.String(), "automatic preserve-push")
-	assert.Equal(t, pushcred.CredentialRequest{Protocol: "https", Host: "github.com", Path: "owner/repo.git"}, asked)
+	assert.Equal(t, pushcred.CredentialRequest{Protocol: "https", Host: "github.com", Path: "owner/repo.git", Username: "beta"}, asked,
+		"git's username= must reach the host-helper fallback verbatim (#8301)")
 }
 
 func TestGitCredentialHelperAnswersNothingInsideTheFallback(t *testing.T) {
@@ -240,6 +243,35 @@ func TestGitCredentialHelperAnswersNothingInsideTheFallback(t *testing.T) {
 	require.NoError(t, runGitCredential(strings.NewReader("protocol=https\nhost=github.com\npath=o/r\n\n"), &out, &errw, dir, "get"))
 	assert.Empty(t, out.String(), "no recursion and no operator token inside the host-login fallback")
 	assert.Empty(t, fake.reqs)
+}
+
+// #8301: git's username= must ride to the host helpers — a store keyed by
+// username answers the account the push named, not the host's first
+// credential for the host.
+func TestHostCredentialFillPassesGitsUsernameToTheHostHelpers(t *testing.T) {
+	home := t.TempDir()
+	stored := filepath.Join(home, "creds")
+	require.NoError(t, os.WriteFile(stored, []byte(
+		"https://alpha:alpha-token@github.com\nhttps://beta:beta-token@github.com\n"), 0o600))
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(home, ".gitconfig"))
+	require.NoError(t, os.WriteFile(filepath.Join(home, ".gitconfig"), []byte("[credential]\n\thelper = store --file="+stored+"\n"), 0o644))
+
+	user, pass, ok := hostCredentialFill("", pushcred.CredentialRequest{
+		Protocol: "https", Host: "github.com", Path: "owner/repo.git", Username: "beta",
+	})
+	require.True(t, ok)
+	assert.Equal(t, "beta", user)
+	assert.Equal(t, "beta-token", pass, "a username-keying host helper must be asked for the account git named")
+
+	// Git sent no username: the host's first match answers, exactly as before af.
+	user, _, ok = hostCredentialFill("", pushcred.CredentialRequest{
+		Protocol: "https", Host: "github.com", Path: "owner/repo.git",
+	})
+	require.True(t, ok)
+	assert.Equal(t, "alpha", user)
 }
 
 // The real fallback: the host user's global helper answers, and the workspace's

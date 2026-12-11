@@ -164,7 +164,7 @@ func TestResolveCreateDispatchSandboxParentForeignIsUniformMiss(t *testing.T) {
 	m, repo := dispatchFixture(t)
 	seedDispatchSession(m, "repoB", "maker-id", "maker")
 	req := CreateSessionRequest{Parent: "maker"}
-	req.createdBySandbox = "owner-id"
+	req.CreatedBySandbox = "owner-id"
 	_, err := m.resolveCreateDispatch(req, repo, "child", "new-id-1")
 	require.Error(t, err)
 	assert.ErrorContains(t, err, CreateParentMissLead)
@@ -212,7 +212,7 @@ func TestResolveCreateDispatchSandboxCreateParentsUnderOwner(t *testing.T) {
 	m, repo := dispatchFixture(t)
 	seedDispatchSession(m, repo.ID, "owner-id", "owner")
 	req := CreateSessionRequest{}
-	req.createdBySandbox = "owner-id"
+	req.CreatedBySandbox = "owner-id"
 	d, err := m.resolveCreateDispatch(req, repo, "child", "new-id-1")
 	require.NoError(t, err)
 	assert.Equal(t, "owner-id", d.parentID)

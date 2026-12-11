@@ -519,6 +519,24 @@ func (i *Instance) CheckAndHandleTrustPrompt() bool {
 	return i.currentBackend().CheckAndHandleTrustPrompt(i)
 }
 
+// heldDialogRefusal is the error a send reports when CheckAndHandleTrustPrompt
+// left the pane held: what the gate is waiting on, and where a person answers
+// it. The subject comes from the gate's own closed vocabulary
+// (HeldTrustSubject), never from pane text (#8296).
+func (i *Instance) heldDialogRefusal() error {
+	subject := ""
+	i.mu.RLock()
+	ts := i.tmuxLocked()
+	i.mu.RUnlock()
+	if ts != nil {
+		subject = ts.HeldTrustSubject()
+	}
+	if subject == "" {
+		subject = "a trust or setup screen it is holding"
+	}
+	return fmt.Errorf("prompt not delivered: af is holding %s — answer it in the session's agent tab, then resend", subject)
+}
+
 // Capabilities returns the backing runtime's capability descriptor (#1592
 // Phase 1). A nil backend (a not-yet-initialised instance) reports local
 // full parity: the UI treats a backend-less instance as a capable local

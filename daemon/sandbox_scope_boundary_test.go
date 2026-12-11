@@ -113,6 +113,40 @@ func TestSandboxScope_NoResponseCarriesTheDaemonHostLayout(t *testing.T) {
 			`{"task":{"prompt":"p","watch_cmd":"./w.sh","target_session":"peer"}}`,
 			`{"task":{"prompt":"p","cron_expr":"0 * * * *","target_session":"does-not-exist"}}`,
 		},
+		"/v1/UpdateTask": {
+			`{"id":"t-foreign","update":{"name":"x"}}`,
+			`{"id":"t-watch","update":{"name":"x"}}`,
+			`{"id":"no-such-task","update":{"name":"x"}}`,
+			// A project_path patch is never consulted — a sandbox cannot name a
+			// daemon host path — so the request carries one and the answer must
+			// still withhold both paths.
+			`{"id":"` + mine.ID + `","update":{"name":"x","project_path":"` + otherPath + `"}}`,
+		},
+		"/v1/TriggerTask": {`{"id":"t-foreign"}`, `{"id":"t-watch"}`, `{"id":"no-such-task"}`},
+		"/v1/RestartTask": {`{"id":"t-foreign"}`, `{"id":"t-watch"}`, `{"id":"no-such-task"}`},
+		// The remaining session verbs share the one authorization: name a
+		// project session, a foreign one, a missing one, and nothing.
+		"/v1/KillSession":            {`{"title":"peer"}`, `{"title":"foreign"}`, `{"title":"does-not-exist"}`, `{}`},
+		"/v1/RestoreArchived":        {`{"title":"peer"}`, `{"title":"foreign"}`, `{"title":"does-not-exist"}`},
+		"/v1/RestoreSession":         {`{"title":"peer"}`, `{"title":"foreign"}`, `{"title":"does-not-exist"}`},
+		"/v1/PreviewSession":         {`{"id":"` + f.peer.ID + `"}`, `{"id":"` + f.other.ID + `"}`, `{"id":"no-such"}`},
+		"/v1/ResumeFromLimit":        {`{"title":"peer"}`, `{"title":"foreign"}`, `{"title":"does-not-exist"}`},
+		"/v1/ConfirmHandoffDelivery": {`{"title":"peer"}`, `{"title":"foreign"}`, `{"title":"does-not-exist"}`},
+		"/v1/SetConversation":        {`{"title":"peer","conversation_id":"x"}`, `{"title":"foreign","conversation_id":"x"}`},
+		"/v1/HandoffSession":         {`{"title":"peer","to":"codex"}`, `{"title":"foreign","to":"codex"}`},
+		"/v1/HandoffSessionV2":       {`{"title":"peer","to":"codex"}`, `{"title":"foreign","to":"codex"}`},
+		"/v1/PruneSessions":          {`{"older_than":"30d"}`, `{"older_than":"30d","repo_id":"` + f.repoB + `"}`, `{"older_than":"30d","all":true}`},
+		// DeliverPrompt's repo_path is replaced by the owner's project, so the
+		// request names another project's path and the answer must not carry it.
+		"/v1/DeliverPrompt": {
+			`{"title":"peer","repo_path":"` + otherPath + `","prompt":"x"}`,
+			`{"title":"peer","prompt":"x"}`, `{"title":"does-not-exist","prompt":"x"}`,
+		},
+		// The repo the lookup answers for is the owner's, never the caller's.
+		"/v1/ListBackends":       {`{}`, `{"repo_path":"` + otherPath + `"}`},
+		"/v1/ListPrograms":       {`{}`, `{"repo_path":"` + otherPath + `"}`},
+		"/v1/SuggestSessionName": {`{}`},
+		"/v1/ListOnComplete":     {`{}`},
 		// Over this fixture's main-listener gate every push-credential request is
 		// refused before anything is read (push_credential_test.go drives the
 		// dedicated endpoint); the refusal must carry no layout either.
@@ -126,6 +160,23 @@ func TestSandboxScope_NoResponseCarriesTheDaemonHostLayout(t *testing.T) {
 			// host path included (#5893): it must never be consulted for a sandbox.
 			`{"id":"t-foreign","expect":{"enforce":true,"project_path":""}}`,
 			`{"id":"` + mine.ID + `","expect":{"enforce":true,"project_path":""}}`,
+		},
+		// Mail: the bound session is the caller. A claim naming another session
+		// or project is replaced by the owner; naming a sender is refused.
+		"/v1/SendMail": {
+			`{"to":"peer","subject":"s","body":"hi"}`,
+			`{"to":"peer","body":"hi","from":"ghost"}`,
+			`{"to":"foreign","body":"hi"}`,
+			`{"to":"peer","body":"hi","session_id":"` + f.other.ID + `","repo_id":"` + f.repoB + `"}`,
+			`{"to":"human","body":"hi"}`,
+		},
+		"/v1/CheckMail": {`{}`, `{"peek":true}`, `{"wait_ms":50}`, `{"session_id":"` + f.other.ID + `","repo_id":"` + f.repoB + `"}`},
+		"/v1/ListMail":  {`{}`, `{"to":"me"}`, `{"to":"peer"}`, `{"to":"` + otherPath + `"}`},
+		"/v1/GetMail":   {`{"id":"no-such-id"}`, `{"id":"no-such-id","session_id":"` + f.other.ID + `"}`},
+		"/v1/FinishDispatch": {
+			`{"type":"done","summary":"shipped"}`,
+			`{"type":"bogus"}`,
+			`{"type":"done","session_id":"` + f.other.ID + `","repo_id":"` + f.repoB + `"}`,
 		},
 	}
 
@@ -251,19 +302,42 @@ func scrubWatch(t *testing.T) func() []string {
 
 // requestTypes is the request type of every route admitted to the sandbox scope.
 var requestTypes = map[string]reflect.Type{
-	"/v1/Snapshot":       reflect.TypeFor[SnapshotRequest](),
-	"/v1/SendPrompt":     reflect.TypeFor[SendPromptRequest](),
-	"/v1/SetAttention":   reflect.TypeFor[SetAttentionRequest](),
-	"/v1/ArchiveSession": reflect.TypeFor[ArchiveSessionRequest](),
-	"/v1/CreateSession":  reflect.TypeFor[CreateSessionRequest](),
-	"/v1/CreateTab":      reflect.TypeFor[CreateTabRequest](),
-	"/v1/CloseTab":       reflect.TypeFor[CloseTabRequest](),
-	"/v1/RenameTab":      reflect.TypeFor[RenameTabRequest](),
-	"/v1/ReorderTab":     reflect.TypeFor[ReorderTabRequest](),
-	"/v1/ListTasks":      reflect.TypeFor[ListTasksRequest](),
-	"/v1/AddTask":        reflect.TypeFor[AddTaskRequest](),
-	"/v1/RemoveTask":     reflect.TypeFor[RemoveTaskRequest](),
-	"/v1/GitCredential":  reflect.TypeFor[GitCredentialRequest](),
+	"/v1/Snapshot":               reflect.TypeFor[SnapshotRequest](),
+	"/v1/SendPrompt":             reflect.TypeFor[SendPromptRequest](),
+	"/v1/SetAttention":           reflect.TypeFor[SetAttentionRequest](),
+	"/v1/ArchiveSession":         reflect.TypeFor[ArchiveSessionRequest](),
+	"/v1/CreateSession":          reflect.TypeFor[CreateSessionRequest](),
+	"/v1/CreateTab":              reflect.TypeFor[CreateTabRequest](),
+	"/v1/CloseTab":               reflect.TypeFor[CloseTabRequest](),
+	"/v1/RenameTab":              reflect.TypeFor[RenameTabRequest](),
+	"/v1/ReorderTab":             reflect.TypeFor[ReorderTabRequest](),
+	"/v1/PreviewSession":         reflect.TypeFor[PreviewSessionRequest](),
+	"/v1/KillSession":            reflect.TypeFor[KillSessionRequest](),
+	"/v1/RestoreArchived":        reflect.TypeFor[RestoreArchivedRequest](),
+	"/v1/RestoreSession":         reflect.TypeFor[RestoreSessionRequest](),
+	"/v1/ResumeFromLimit":        reflect.TypeFor[ResumeFromLimitRequest](),
+	"/v1/ConfirmHandoffDelivery": reflect.TypeFor[ConfirmHandoffDeliveryRequest](),
+	"/v1/SetConversation":        reflect.TypeFor[SetConversationRequest](),
+	"/v1/HandoffSession":         reflect.TypeFor[HandoffSessionRequest](),
+	"/v1/HandoffSessionV2":       reflect.TypeFor[HandoffSessionRequest](),
+	"/v1/PruneSessions":          reflect.TypeFor[PruneSessionsRequest](),
+	"/v1/DeliverPrompt":          reflect.TypeFor[DeliverPromptRequest](),
+	"/v1/ListBackends":           reflect.TypeFor[ListBackendsRequest](),
+	"/v1/ListPrograms":           reflect.TypeFor[ListProgramsRequest](),
+	"/v1/SuggestSessionName":     reflect.TypeFor[SuggestSessionNameRequest](),
+	"/v1/ListOnComplete":         reflect.TypeFor[ListOnCompleteRequest](),
+	"/v1/ListTasks":              reflect.TypeFor[ListTasksRequest](),
+	"/v1/AddTask":                reflect.TypeFor[AddTaskRequest](),
+	"/v1/UpdateTask":             reflect.TypeFor[UpdateTaskRequest](),
+	"/v1/TriggerTask":            reflect.TypeFor[TriggerTaskRequest](),
+	"/v1/RestartTask":            reflect.TypeFor[RestartTaskRequest](),
+	"/v1/RemoveTask":             reflect.TypeFor[RemoveTaskRequest](),
+	"/v1/GitCredential":          reflect.TypeFor[GitCredentialRequest](),
+	"/v1/SendMail":               reflect.TypeFor[SendMailRequest](),
+	"/v1/CheckMail":              reflect.TypeFor[CheckMailRequest](),
+	"/v1/ListMail":               reflect.TypeFor[ListMailRequest](),
+	"/v1/GetMail":                reflect.TypeFor[GetMailRequest](),
+	"/v1/FinishDispatch":         reflect.TypeFor[FinishDispatchRequest](),
 }
 
 // stringFieldPaths lists the JSON path of every settable string field of t,
@@ -309,6 +383,13 @@ func cloneJSONMap(m map[string]any) map[string]any {
 	return out
 }
 
+// jsonQuoted renders s as a JSON string literal, for splicing into inline
+// request bodies.
+func jsonQuoted(s string) string {
+	raw, _ := json.Marshal(s)
+	return string(raw)
+}
+
 // DIFFERENTIAL, driven from the REQUEST TYPES: a response never depends on whether
 // a caller-supplied string is in the host layout (#6014 review: the scrub made a
 // guessed path an existence oracle). For every admitted route, every settable
@@ -343,12 +424,43 @@ func TestSandboxScope_ResponsesDoNotDependOnCallerInputMembership(t *testing.T) 
 		"/v1/CloseTab":       {{"own session", map[string]any{"id": f.me.ID, "tab_name": "nope"}}},
 		"/v1/RenameTab":      {{"own session", map[string]any{"id": f.me.ID, "tab_name": "nope", "new_name": "n"}}},
 		"/v1/ReorderTab":     {{"own session", map[string]any{"id": f.me.ID, "tab_name": "nope"}}},
-		"/v1/ListTasks":      {{"empty", map[string]any{}}},
+		"/v1/PreviewSession": {{"a peer", map[string]any{"id": f.peer.ID}}},
+		"/v1/KillSession":    {{"a peer", map[string]any{"title": "peer"}}},
+		"/v1/RestoreArchived": {{"a peer", map[string]any{"title": "peer"}},
+			{"unknown", map[string]any{"title": "nope"}}},
+		"/v1/RestoreSession": {{"a peer", map[string]any{"title": "peer"}},
+			{"unknown", map[string]any{"title": "nope"}}},
+		"/v1/ResumeFromLimit":        {{"a peer", map[string]any{"title": "peer"}}},
+		"/v1/ConfirmHandoffDelivery": {{"a peer", map[string]any{"title": "peer"}}},
+		"/v1/SetConversation": {{"own session", map[string]any{
+			"id": f.me.ID, "conversation_id": "x"}}},
+		"/v1/HandoffSession":   {{"a peer", map[string]any{"title": "peer", "to": "codex"}}},
+		"/v1/HandoffSessionV2": {{"a peer", map[string]any{"title": "peer", "to": "codex"}}},
+		"/v1/PruneSessions":    {{"dry run", map[string]any{"older_than": "30d"}}},
+		// DeliverPrompt's absent-target arm auto-creates — the fixture's instant
+		// backend keeps that a fake provisioning, and the scoped wrapper rewrites
+		// repo_path to the owner's project before it is read.
+		"/v1/DeliverPrompt": {{"existing peer", map[string]any{
+			"title": "peer", "prompt": "x"}}},
+		"/v1/ListBackends":       {{"empty", map[string]any{}}},
+		"/v1/ListPrograms":       {{"empty", map[string]any{}}},
+		"/v1/SuggestSessionName": {{"empty", map[string]any{}}},
+		"/v1/ListOnComplete":     {{"empty", map[string]any{}}},
+		"/v1/ListTasks":          {{"empty", map[string]any{}}},
 		"/v1/AddTask": {{"cron to a peer", map[string]any{"task": map[string]any{
-			"prompt": "p", "cron_expr": "0 * * * *", "target_session": "peer"}}}},
-		"/v1/RemoveTask": {{"own task", map[string]any{"id": "t-mine"}}},
+			"id": "t-base", "prompt": "p", "cron_expr": "0 * * * *", "target_session": "peer"}}}},
+		"/v1/UpdateTask": {{"rename own task", map[string]any{
+			"id": "t-mine", "update": map[string]any{"name": "x"}}}},
+		"/v1/TriggerTask": {{"own task", map[string]any{"id": "t-mine"}}},
+		"/v1/RestartTask": {{"own task", map[string]any{"id": "t-mine"}}},
+		"/v1/RemoveTask":  {{"own task", map[string]any{"id": "t-mine"}}},
 		"/v1/GitCredential": {{"own origin", map[string]any{
 			"protocol": "https", "host": "github.com", "path": "owner/repo.git"}}},
+		"/v1/SendMail":       {{"to a peer", map[string]any{"to": "peer", "body": "hi"}}},
+		"/v1/CheckMail":      {{"empty", map[string]any{}}},
+		"/v1/ListMail":       {{"empty", map[string]any{}}},
+		"/v1/GetMail":        {{"missing id", map[string]any{"id": "no-such-id"}}},
+		"/v1/FinishDispatch": {{"done", map[string]any{"type": "done"}}},
 	}
 	for _, host := range []string{"", "h1"} {
 		for _, backend := range []string{"", "ssh", "local", "docker", "sandbox"} {
@@ -371,24 +483,41 @@ func TestSandboxScope_ResponsesDoNotDependOnCallerInputMembership(t *testing.T) 
 
 	stamp := regexp.MustCompile(`\d{4}-\d{2}-\d{2}T[0-9:.+\-Z]+`)
 	hexish := regexp.MustCompile(`[0-9a-f]{8,}`)
+	// Mail ids are ULIDs (mail/id.go): 26 chars from a digits+uppercase
+	// alphabet, leading char 0-7 — a new one per stored message, so successful
+	// send/finish answers need it normalized too.
+	ulid := regexp.MustCompile(`[0-7][0-9A-HJKMNP-TVWXYZ]{25}`)
 	clock := regexp.MustCompile(`"operation_clock_ms":\d+`)
+	ordinal := regexp.MustCompile(`"ordinal":\d+`)
 	normalize := func(out, guess string) string {
 		esc, _ := json.Marshal(guess)
 		out = strings.ReplaceAll(out, guess, "<G>")
 		out = strings.ReplaceAll(out, string(esc[1:len(esc)-1]), "<G>")
 		out = strings.ReplaceAll(out, hostlayout.Withheld, "<W>")
 		out = stamp.ReplaceAllString(out, "<T>")
-		// The snapshot's operation clock advances between any two reads.
+		// The snapshot's operation clock advances between any two reads, and a
+		// task's ordinal counts every add the test performs — both are state,
+		// not answers about the guess.
 		out = clock.ReplaceAllString(out, `"operation_clock_ms":0`)
-		return hexish.ReplaceAllString(out, "<hex>")
+		out = ordinal.ReplaceAllString(out, `"ordinal":0`)
+		return hexish.ReplaceAllString(ulid.ReplaceAllString(out, "<U>"), "<hex>")
 	}
-	// A removal that succeeds consumes its task, so the second guess would be
-	// answered about a task that no longer exists — a difference of STATE, not of
-	// the guess. Restore the fixture's own task before every call.
-	ensureMine := func() {
-		if _, err := task.GetTask("t-mine"); err != nil {
-			addStoreTask(t, task.Task{ID: "t-mine", Prompt: "p", CronExpr: "0 * * * *", TargetSession: "peer", ProjectPath: f.me.Path})
+	// A call that mutates — a kill consuming the peer, an update rewriting
+	// t-mine, a removal deleting it — must not leak into the next guess's
+	// answer: the field under test is compared against the SAME world, or a
+	// difference of state masquerades as a difference of the guess. Restore
+	// the fixture's task and the peer before every call.
+	resetWorld := func() {
+		// t-mine is restored to its canonical row; t-base is the AddTask
+		// base's id — a successful add consumes it the way a kill consumes
+		// the peer.
+		for _, id := range []string{"t-mine", "t-base"} {
+			if _, err := task.GetTask(id); err == nil {
+				require.NoError(t, task.RemoveTask(id, task.ProjectExpectation{}))
+			}
 		}
+		addStoreTask(t, task.Task{ID: "t-mine", Prompt: "p", CronExpr: "0 * * * *", TargetSession: "peer", ProjectPath: f.me.Path})
+		f.restorePeer(t)
 	}
 
 	routes := make([]string, 0, len(requestTypes))
@@ -408,9 +537,9 @@ func TestSandboxScope_ResponsesDoNotDependOnCallerInputMembership(t *testing.T) 
 					require.NoError(t, err)
 					return string(raw)
 				}
-				ensureMine()
+				resetWorld()
 				codeA, outA := f.call(t, f.secret, route, mk(guessA))
-				ensureMine()
+				resetWorld()
 				codeB, outB := f.call(t, f.secret, route, mk(guessB))
 				where := fmt.Sprintf("%s [%s] field %s", route, base.name, strings.Join(path, "."))
 				assert.Equalf(t, codeA, codeB, "%s: the status depends on whether the guess is in the layout", where)
@@ -425,8 +554,10 @@ func TestSandboxScope_ResponsesDoNotDependOnCallerInputMembership(t *testing.T) 
 
 	// A later read must not depend on it either: the stored text a sandbox
 	// supplied comes back verbatim whether or not it is in the layout.
-	for _, guess := range []string{guessA, guessB} {
-		_, out := f.call(t, f.secret, "/v1/AddTask", `{"task":{"prompt":"`+guess+`","cron_expr":"0 * * * *","target_session":"peer"}}`)
+	for i, guess := range []string{guessA, guessB} {
+		_, out := f.call(t, f.secret, "/v1/AddTask", fmt.Sprintf(
+			`{"task":{"id":"t-store-%d","prompt":%s,"cron_expr":"0 * * * *","target_session":"peer"}}`,
+			i, jsonQuoted(guess)))
 		assert.Contains(t, out, guess, "the stored prompt comes back as supplied")
 		_, list := f.call(t, f.secret, "/v1/ListTasks", `{}`)
 		assert.Contains(t, list, guess, "and so does a later listing")
@@ -504,6 +635,36 @@ func TestSandboxScope_StoreThenReadDoesNotDependOnMembership(t *testing.T) {
 		}
 	}
 	require.Greater(t, checked, 40, "the store-then-read matrix shrank unexpectedly (%d cases)", checked)
+
+	// Mail is a write/read pair too (#8235 PR 7): subject, body and payload are
+	// stored by the send and read back by list and get, so they come back
+	// verbatim whether or not the text is in the host layout — and a caller's
+	// payload KEYS are caller text too: scrubbing a layout-shaped key would
+	// corrupt the payload and oracle the layout (Codex on PR 7).
+	for _, guess := range []string{guessA, guessB} {
+		code, out := f.call(t, f.secret, "/v1/SendMail",
+			`{"to":"me","subject":"`+guess+`","body":"`+guess+`","payload":{"k":"`+guess+`"}}`)
+		require.Equalf(t, http.StatusOK, code, "the carrier send must succeed: %s", out)
+		_, list := f.call(t, f.secret, "/v1/ListMail", `{}`)
+		assert.Contains(t, list, guess, "stored subject/body/payload come back as supplied")
+		var env struct {
+			Data struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(out), &env))
+		_, got := f.call(t, f.secret, "/v1/GetMail", `{"id":"`+env.Data.ID+`"}`)
+		assert.Contains(t, got, guess, "and so does the single-message read")
+
+		// The guess appears ONLY as a payload object key — the read can
+		// contain it at all only if keys come back verbatim.
+		code, out = f.call(t, f.secret, "/v1/SendMail",
+			`{"to":"me","subject":"s","body":"b","payload":{"`+guess+`":1}}`)
+		require.Equalf(t, http.StatusOK, code, "the key carrier send must succeed: %s", out)
+		require.NoError(t, json.Unmarshal([]byte(out), &env))
+		_, got = f.call(t, f.secret, "/v1/GetMail", `{"id":"`+env.Data.ID+`"}`)
+		assert.Contains(t, got, guess, "a payload's own keys come back verbatim")
+	}
 	assert.Emptyf(t, scrubHits(), "the backstop scrub changed a success body: the projection or the classification let a layout-shaped string through")
 
 	// The one daemon-composed string that can embed caller text, a delivery alarm,
@@ -595,7 +756,10 @@ func TestSandboxStringFieldsAreAllClassified(t *testing.T) {
 				assert.Emptyf(t, spec.vocab, "%s.%s names a vocabulary but is not classDaemon", owner.Name(), name)
 			}
 			f, ok := fields[name]
-			assert.Truef(t, ok && isStringKind(f.typ), "sandboxStringClasses names %s.%s, which is not a string field", owner.Name(), name)
+			// A class on a json.RawMessage field applies to its whole decoded
+			// subtree (mail.Message.payload), so a RawMessage is classable too.
+			assert.Truef(t, ok && (isStringKind(f.typ) || f.typ == reflect.TypeFor[json.RawMessage]()),
+				"sandboxStringClasses names %s.%s, which is not a string or raw-JSON field", owner.Name(), name)
 		}
 	}
 }
@@ -615,9 +779,20 @@ func TestSandboxScope_NoAdmittedRouteStreams(t *testing.T) {
 	for _, rt := range servedHTTPRoutes() {
 		if rt.sandboxAllowed {
 			assert.Equalf(t, http.MethodPost, rt.Method, "%s is admitted to the sandbox scope but is not a request/response POST RPC", rt.Path)
-			for _, streaming := range []string{"stream", "attach", "events", "preview", "ws"} {
+			for _, streaming := range []string{"stream", "attach", "events"} {
 				assert.NotContainsf(t, strings.ToLower(rt.Path), streaming, "%s looks like a streaming route", rt.Path)
 			}
+			// A "ws" check must compare path SEGMENTS: "previewsession" carries
+			// those letters inside a word, and it is a bounded request/response
+			// read, not a websocket.
+			for _, seg := range strings.Split(strings.ToLower(rt.Path), "/") {
+				assert.NotEqualf(t, "ws", seg, "%s looks like a websocket route", rt.Path)
+			}
+			// "/v1/Preview" is the streaming pane route and stays refused; the
+			// admitted /v1/PreviewSession is a bounded request/response read of
+			// the agent tab's last lines — the substring check would name it
+			// without the exact-match guard.
+			assert.NotEqualf(t, "/v1/Preview", rt.Path, "%s is the streaming preview route", rt.Path)
 		}
 	}
 }
@@ -687,9 +862,11 @@ func TestSandboxRemoveTaskIsAtomicWithItsAuthorization(t *testing.T) {
 			require.NoError(t, task.RemoveTask("t-race", task.ProjectExpectation{}))
 			addStoreTask(t, task.Task{ID: "t-race", Prompt: "p", CronExpr: "0 * * * *", TargetSession: "foreign", ProjectPath: otherPath})
 		},
-		"converted to a watch task": func(t *testing.T, f *scopeFixture, otherPath string) {
+		"rebound to no resolvable project": func(t *testing.T, f *scopeFixture, otherPath string) {
 			require.NoError(t, task.RemoveTask("t-race", task.ProjectExpectation{}))
-			addStoreTask(t, task.Task{ID: "t-race", Prompt: "p", WatchCmd: "./w.sh", ProjectPath: f.me.Path})
+			// An unresolvable ProjectPath leaves the retained RepoID empty, and a
+			// task with no project binding fails the in-project check closed.
+			addStoreTask(t, task.Task{ID: "t-race", Prompt: "p", WatchCmd: "./w.sh", ProjectPath: "/srv/definitely-not-a-repo-4f2c"})
 		},
 	}
 	for name, interleave := range cases {
@@ -771,21 +948,20 @@ func TestSandboxSessionStillAuthorized(t *testing.T) {
 	defer func() { instanceBackendType = prev }()
 	instanceBackendType = func(i *session.Instance) string { return f.backends[i.Title] }
 
-	assert.NoError(t, sandboxSessionStillAuthorized(f.peer, f.peer.ID), "the authorized, off-box session")
+	assert.NoError(t, sandboxSessionStillAuthorized(f.peer, f.peer.ID), "the authorized project session")
+	assert.NoError(t, sandboxSessionStillAuthorized(f.local, f.local.ID), "any backend in the caller's project is reachable — parity")
 	assert.Error(t, sandboxSessionStillAuthorized(nil, f.peer.ID), "gone")
 	assert.Error(t, sandboxSessionStillAuthorized(f.other, f.peer.ID), "another session now holds the slot")
-	assert.Error(t, sandboxSessionStillAuthorized(f.local, f.local.ID), "now (or always) a daemon-host session")
 	assert.Error(t, sandboxSessionStillAuthorized(f.peer, ""), "no authorized id means nothing is authorized")
 	assert.Error(t, f.mgr.sandboxSessionGuard(f.peer.ID, f.repoA)(f.peer, f.repoB), "resolved in another project")
 }
 
 // --- (3) the created id is returned -------------------------------------------
 
-var mintedTaskID = regexp.MustCompile(`^[0-9a-f]{8}$`)
-
-// A sandbox AddTask discards the caller's id and mints its own, so the response
-// must carry it: the caller's get and remove then address the stored task (#5890).
-func TestSandboxAddTaskReturnsTheMintedID(t *testing.T) {
+// A sandbox AddTask stores the caller's record as a local agent's add does —
+// caller-chosen ids included — and the response names the stored id, so the
+// caller's later get and remove address it (#5890).
+func TestSandboxAddTaskReturnsTheStoredID(t *testing.T) {
 	f := newScopeFixture(t)
 	f.useScheduler()
 	code, out := f.call(t, f.secret, "/v1/AddTask",
@@ -796,16 +972,13 @@ func TestSandboxAddTaskReturnsTheMintedID(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal([]byte(out), &env))
 	require.NotNil(t, env.Data.Task, "the response carries the stored record: %s", out)
-	id := env.Data.Task.ID
-	require.Regexp(t, mintedTaskID, id, "the response names the daemon-minted id: %s", out)
+	assert.Equal(t, "caller-chosen", env.Data.Task.ID)
 	assert.Empty(t, env.Data.Task.ProjectPath, "the stored record is the sandbox-safe projection")
 	assert.Empty(t, env.Data.Task.RepoID)
-	assert.NotEqual(t, "caller-chosen", id)
 
 	_, list := f.call(t, f.secret, "/v1/ListTasks", `{}`)
-	assert.Contains(t, list, id, "the returned id addresses the stored task")
-	assert.NotContains(t, list, "caller-chosen")
-	code, out = f.call(t, f.secret, "/v1/RemoveTask", fmt.Sprintf(`{"id":%q}`, id))
+	assert.Contains(t, list, "caller-chosen", "the returned id addresses the stored task")
+	code, out = f.call(t, f.secret, "/v1/RemoveTask", `{"id":"caller-chosen"}`)
 	assert.Equal(t, http.StatusOK, code, out)
 }
 

@@ -68,6 +68,13 @@ func applyNamedAccountScope(environ []string, agent, account, command string, pr
 	if err != nil {
 		return nil, fmt.Errorf("scope session to account %q: %w", account, err)
 	}
+	// A fresh account dir can hold only credentials; merge claude's first-run
+	// acceptance (onboarding, project trust for the pane's cwd, bypass when the
+	// command requests it) so the scoped agent does not stall on setup screens
+	// (#8296). Best-effort: the dialog gate holds anything the seed misses.
+	if scope.Agent == "claude" {
+		seedClaudeScopeDir(scope.Dir, command)
+	}
 	return scoped, nil
 }
 

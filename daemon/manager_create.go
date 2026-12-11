@@ -114,6 +114,33 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 		return session.InstanceData{}, err
 	}
 
+	// The hook credential-licence verdict for a create carrying sandbox
+	// provenance (#8267) is evaluated HERE — the one boundary every such
+	// create crosses. The scoped HTTP wrapper reaches it through create, but
+	// the two spawn paths never touch that wrapper (a task-spawned target
+	// arrives over the control socket, a send-prompt --create auto-create
+	// through deliverPromptWithOutcome), and creatorPushEligible cannot ride
+	// gob anyway — an unexported field drops off the request — so the verdict
+	// is derived server-side from the carried provenance, not trusted from
+	// the wire. While the licence is on, an ineligible creator is refused
+	// before the reservation's mutations; whatever the licence reads, the
+	// verdict stamps the row.
+	if verdict, applies := m.hookVerdictForSandboxCreate(req, dispatchRepo.WorkspacePath()); applies {
+		if verdict != nil && hookPushLicenceForRoot(dispatchRepo.WorkspacePath()) {
+			return session.InstanceData{}, verdict
+		}
+		req.creatorPushEligible = verdict == nil
+	}
+	// The hook lane's account rule (#8272): eligibility is evaluated and
+	// stamped on EVERY sandbox hook create that names an account — resolved
+	// above, before the dispatch record — whatever the licence reads; the
+	// same verdict refuses the create outright while the licence is on
+	// (#8272 credential review, P2-1). Before reserveCreate commits a
+	// worktree or a machine, so a refusal costs nothing.
+	if err := m.gateAgentCredentialedHookCreate(&req, dispatchRepo.WorkspacePath()); err != nil {
+		return session.InstanceData{}, err
+	}
+
 	reservationBoundaryDelegated = true
 	repo, title, release, renamedArchived, err := m.reserveCreateForSessionSampled(req, deleteSeq)
 	if err != nil {
@@ -173,8 +200,8 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 		// from InstanceOptions below): the provision-time clone fetch gates on
 		// it while this row is still pending, so an unset stamp here would
 		// refuse the create its own credential mid-provision.
-		CreatedBySandbox:    req.createdBySandbox,
-		CreatedByOperator:   req.createdBySandbox == "",
+		CreatedBySandbox:    req.CreatedBySandbox,
+		CreatedByOperator:   req.CreatedBySandbox == "",
 		CreatorPushEligible: req.creatorPushEligible,
 	}
 	key := daemonInstanceKey(repo.ID, title)
@@ -249,7 +276,8 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 		Program:                        req.Program,
 		Account:                        req.Account,
 		AccountSource:                  req.AccountSource,
-		CreatedBySandbox:               req.createdBySandbox,
+		CreatedBySandbox:               req.CreatedBySandbox,
+		CreatorAccountEligible:         req.creatorAccountEligible,
 		CreatorPushEligible:            req.creatorPushEligible,
 		BranchPrefix:                   &frozenBranchPrefix,
 		ProvisionSessionEnvPassthrough: append([]string(nil), cfg.SessionEnvPassthrough...),

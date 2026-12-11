@@ -47,7 +47,7 @@ func seedTwoReposSharingTitle(t *testing.T) {
 // repo paths, never resolve one. The all-repos scan walks a Go map, so "first
 // match" was nondeterministic across runs.
 func TestFindInstanceByTitle_AmbiguousAcrossRepos(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	seedTwoReposSharingTitle(t)
 
 	_, _, err := findInstanceByTitle("foo")
@@ -70,7 +70,7 @@ func TestFindInstanceByTitle_AmbiguousAcrossRepos(t *testing.T) {
 // TestFindInstanceByTitle_UniqueTitleStillResolves keeps the bare-title
 // convenience for the common single-match case.
 func TestFindInstanceByTitle_UniqueTitleStillResolves(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	seedTwoReposSharingTitle(t)
 
 	data, repoID, err := findInstanceByTitle("only-alpha")
@@ -85,7 +85,7 @@ func TestFindInstanceByTitle_UniqueTitleStillResolves(t *testing.T) {
 // TestFindInstanceByTitleInScope_RepoDisambiguates verifies --repo picks the
 // intended repo's session when both hold the title.
 func TestFindInstanceByTitleInScope_RepoDisambiguates(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	seedTwoReposSharingTitle(t)
 
 	for _, tc := range []struct{ repoID, wantPath string }{
@@ -106,7 +106,7 @@ func TestFindInstanceByTitleInScope_RepoDisambiguates(t *testing.T) {
 // TestFindInstanceByTitle_NotFoundUnchanged guards that adding the ambiguity
 // branch did not disturb the clean-miss sentinel callers rely on (#861).
 func TestFindInstanceByTitle_NotFoundUnchanged(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	seedTwoReposSharingTitle(t)
 
 	_, _, err := findInstanceByTitle("nope")
@@ -125,7 +125,7 @@ func TestFindInstanceByTitle_NotFoundUnchanged(t *testing.T) {
 // projects" would name a single repo twice and send the user chasing a --repo
 // flag that cannot help.
 func TestFindInstanceByTitle_DuplicateRowsInOneRepoAreNotAmbiguous(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	dupJSON, err := json.Marshal([]session.InstanceData{
 		{Title: "foo", Path: "/repos/alpha"},
 		{Title: "foo", Path: "/repos/alpha"},
@@ -152,7 +152,7 @@ func TestFindInstanceByTitle_DuplicateRowsInOneRepoAreNotAmbiguous(t *testing.T)
 // remote for a repo ID it does not have — and the remote read path has no disk
 // fallback — turning a working bare-title lookup into a spurious not-found.
 func TestResolveLookupScope_RemoteIsNotScopedByClientCwd(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	// cwd is a real git repo, so CurrentRepo() would happily produce a scope.
 	repo := t.TempDir()
 	if err := exec.Command("git", "init", repo).Run(); err != nil {
@@ -201,7 +201,7 @@ func TestResolveLookupScope_RemoteIsNotScopedByClientCwd(t *testing.T) {
 // against a remote daemon the request must carry no RepoID, so a bare title that
 // resolved before this change keeps resolving.
 func TestSessionsGet_RemoteSendsUnscopedRequest(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	repo := t.TempDir()
 	if err := exec.Command("git", "init", repo).Run(); err != nil {
 		t.Fatalf("git init: %v", err)
@@ -241,7 +241,7 @@ func TestSessionsGet_RemoteSendsUnscopedRequest(t *testing.T) {
 // only would be invisible, and a bare `sessions get foo` would name the wrong
 // project.
 func TestGetSessionByTitle_SnapshotUnionsDiskRows(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	// The daemon can only restore repo alpha's session.
 	stubSnapshot(t, func(daemon.SnapshotRequest) ([]session.InstanceData, error) {
 		return []session.InstanceData{{Title: "foo", Path: "/repos/alpha"}}, nil
@@ -268,7 +268,7 @@ func TestGetSessionByTitle_SnapshotUnionsDiskRows(t *testing.T) {
 // target's sessions have nothing to do with this machine's instances.json, so a
 // same-titled LOCAL session must never make a remote lookup ambiguous.
 func TestGetSessionByTitle_RemoteIgnoresLocalDisk(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	remoteTarget(t)
 	stubSnapshot(t, func(daemon.SnapshotRequest) ([]session.InstanceData, error) {
 		return []session.InstanceData{{Title: "foo", Path: "/remote/alpha"}}, nil
@@ -289,7 +289,7 @@ func TestGetSessionByTitle_RemoteIgnoresLocalDisk(t *testing.T) {
 // (the one `sessions get` actually takes when a daemon is up), not just the disk
 // fallback exercised above.
 func TestGetSessionByTitle_AmbiguousFromSnapshot(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	stubSnapshot(t, func(req daemon.SnapshotRequest) ([]session.InstanceData, error) {
 		return []session.InstanceData{
 			{Title: "foo", Path: "/repos/alpha"},
@@ -331,7 +331,7 @@ func TestGetSessionByTitle_AmbiguousFromSnapshot(t *testing.T) {
 // name. errTitleNotFound must survive inside it so the send-prompt exists
 // check still classifies the miss as clean (#861).
 func TestFindInstanceByTitle_UnscopedMissExplainsNoScope(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	seedTwoReposSharingTitle(t)
 
 	_, _, err := findInstanceByTitle("nope")
@@ -357,7 +357,7 @@ func TestFindInstanceByTitle_UnscopedMissExplainsNoScope(t *testing.T) {
 // project still holds there resolves — the same bare-title convenience a
 // daemon-down lookup grants.
 func TestGetSessionByTitle_SnapshotMissUnionsDiskRows(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	// The daemon's snapshot knows only someone-else: repo-alpha's row failed
 	// to restore at startup (worktree/tmux gone), so it never reached the
 	// projection — but it IS still held by a project. Its persisted LiveReady
@@ -386,7 +386,7 @@ func TestGetSessionByTitle_SnapshotMissUnionsDiskRows(t *testing.T) {
 // still refuse to pick — reporting the collision beats claiming "no project
 // holds it" in EITHER direction.
 func TestGetSessionByTitle_SnapshotMissAmbiguityFromDisk(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	seedTwoReposSharingTitle(t)
 	stubSnapshot(t, func(daemon.SnapshotRequest) ([]session.InstanceData, error) {
 		return []session.InstanceData{{Title: "someone-else", Path: "/repos/x"}}, nil
@@ -411,7 +411,7 @@ func TestGetSessionByTitle_SnapshotMissAmbiguityFromDisk(t *testing.T) {
 // the miss says no project holds it and why the lookup was unscoped — never a
 // bare "not found" pointing at the name.
 func TestGetSessionByTitle_SnapshotMissExplainsNoScope(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	seedTwoReposSharingTitle(t)
 	stubSnapshot(t, func(daemon.SnapshotRequest) ([]session.InstanceData, error) {
 		return []session.InstanceData{{Title: "someone-else", Path: "/repos/alpha"}}, nil
@@ -436,7 +436,7 @@ func TestGetSessionByTitle_SnapshotMissExplainsNoScope(t *testing.T) {
 // repository" is the wrong story — the miss names the daemon it searched and
 // the --repo that scopes the next lookup.
 func TestGetSessionByTitle_RemoteMissNamesDaemon(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	remoteTarget(t)
 	stubSnapshot(t, func(daemon.SnapshotRequest) ([]session.InstanceData, error) {
 		return []session.InstanceData{{Title: "someone-else", Path: "/remote/alpha"}}, nil
@@ -464,7 +464,7 @@ func TestGetSessionByTitle_RemoteMissNamesDaemon(t *testing.T) {
 // repo the miss keeps its bare not-found shape — the outside-repo explanation
 // only applies where project context was actually absent.
 func TestGetSessionByTitleInScope_ScopedMissStaysBare(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	stubSnapshot(t, func(daemon.SnapshotRequest) ([]session.InstanceData, error) {
 		return []session.InstanceData{{Title: "someone-else", Path: "/repos/alpha"}}, nil
 	})
@@ -484,7 +484,7 @@ func TestGetSessionByTitleInScope_ScopedMissStaysBare(t *testing.T) {
 // the daemon's scoped resolver (findInstanceDataByTitle) makes after an
 // in-memory miss.
 func TestGetSessionByTitleInScope_SnapshotMissUnionsDiskRows(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	saveOneRepoInstances(t, "repo-alpha", session.InstanceData{Title: "ghost", Path: "/repos/alpha", BackendType: "docker", Liveness: session.LiveReady})
 	stubSnapshot(t, func(daemon.SnapshotRequest) ([]session.InstanceData, error) {
 		return []session.InstanceData{{Title: "someone-else", Path: "/repos/alpha"}}, nil
@@ -513,7 +513,7 @@ func TestGetSessionByTitleInScope_SnapshotMissUnionsDiskRows(t *testing.T) {
 // explains that no project context scoped it — so `[]` cannot be misread as
 // "all sessions are gone".
 func TestSessionsList_OutsideRepoPrintsScopeHintOnStderr(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	resetScopeFlags(t)
 	warn := captureWarnWriter(t)
 	stubSnapshot(t, func(daemon.SnapshotRequest) ([]session.InstanceData, error) {
@@ -545,7 +545,7 @@ func TestSessionsList_OutsideRepoPrintsScopeHintOnStderr(t *testing.T) {
 // the breadth is deliberate — the hint exists only for a scope the user did
 // not choose.
 func TestSessionsList_ExplicitAllPrintsNoHint(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	resetScopeFlags(t)
 	warn := captureWarnWriter(t)
 	stubSnapshot(t, func(daemon.SnapshotRequest) ([]session.InstanceData, error) {
@@ -592,7 +592,7 @@ func TestSessionsList_InsideRepoPrintsNoHint(t *testing.T) {
 // JSON on a SUCCESSFUL command (#3169). The hint waits for #3511's structural
 // channel like every other caveat.
 func TestSessionsList_HintSuppressedUnderJSON(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	resetScopeFlags(t)
 	warn := captureWarnWriter(t)
 	stubSnapshot(t, func(daemon.SnapshotRequest) ([]session.InstanceData, error) {
@@ -615,7 +615,7 @@ func TestSessionsList_HintSuppressedUnderJSON(t *testing.T) {
 // just searched every project, so its miss gets the same no-project-holds-it
 // clause plus the verb's own --create affordance.
 func TestSendPrompt_UnscopedMissExplainsNoScope(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	resetSendPromptState(t)
 	resetScopeFlags(t)
 	seedTwoReposSharingTitle(t)
@@ -637,7 +637,7 @@ func TestSendPrompt_UnscopedMissExplainsNoScope(t *testing.T) {
 // `af sessions get nope` run from outside a repository must surface the
 // scope-explaining miss, not a bare not-found pointing at the name.
 func TestSessionsGet_OutsideRepoMissExplainsNoScope(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	resetScopeFlags(t)
 	silenceCobraOutput()
 	seedTwoReposSharingTitle(t)
