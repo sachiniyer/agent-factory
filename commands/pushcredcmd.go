@@ -32,6 +32,15 @@ import (
 // pushCredentialTimeout bounds one fetch. The daemon may run `gh auth token`.
 const pushCredentialTimeout = 30 * time.Second
 
+// hostCredentialWaitDelay bounds straggler descendants of the host fallback's
+// `git credential fill` after the context kills the direct git child: a
+// credential helper that backgrounded a child inherits cmd.Output()'s stdout
+// capture pipe and keeps its read end open, so without WaitDelay the call blocks
+// on pipe EOF past the deadline — until every pipe-holder exits, forever if one
+// never does (#1967/#2043). A bare exec.ErrWaitDelay means git exited 0 and
+// stdout was captured, so it is treated as success below.
+const hostCredentialWaitDelay = 2 * time.Second
+
 // pushCredentialClient is what the two commands need from apiclient; a seam so
 // a test can stand in for the daemon.
 type pushCredentialClient interface {
@@ -217,8 +226,9 @@ var hostCredentialFill = func(sessionDir string, req pushcred.CredentialRequest)
 	}
 	cmd.Stdin = strings.NewReader(frame + "\n")
 	cmd.Stderr = io.Discard
+	cmd.WaitDelay = hostCredentialWaitDelay
 	out, err := cmd.Output()
-	if err != nil {
+	if err != nil && !(errors.Is(err, exec.ErrWaitDelay) && len(out) > 0) {
 		return "", "", false
 	}
 	for _, line := range strings.Split(string(out), "\n") {
