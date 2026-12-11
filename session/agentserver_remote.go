@@ -835,3 +835,84 @@ func (c *remoteAgentClient) dialStream(ctx context.Context, tab int, tabID strin
 func (c *remoteAgentClient) dialStreamByID(ctx context.Context, tabID string) (*websocket.Conn, error) {
 	return c.dialStream(ctx, 0, tabID, 0)
 }
+
+// --- the idle-pause surface (#5571 W11) -------------------------------------
+
+// activeStreams counts what the idle-pause evaluator calls "a client
+// attached": live PTY subscribers on every broker plane plus open loopback
+// relays. Broker maps can alias the same *ptyBroker under two keys (an
+// ordinal-bound broker joined by its id), so the dedupe is required for the
+// count to be exact.
+func (s *remoteAgentServer) activeStreams() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := len(s.relays)
+	seen := map[*ptyBroker]bool{}
+	add := func(b *ptyBroker) {
+		if b != nil && !seen[b] {
+			seen[b] = true
+			n += b.liveSubscribers()
+		}
+	}
+	for _, b := range s.brokers {
+		add(b)
+	}
+	for _, b := range s.idBrokers {
+		add(b)
+	}
+	for _, b := range s.ordBound {
+		add(b)
+	}
+	return n
+}
+
+// quiesce drops everything the remote transport was fanning out — every open
+// relay conn, and every broker's capture upstream that has no subscribers —
+// the first half of the suspend's "stop af's own probes, keepalives and
+// port-forwards" step (#5571 W11). maybeStopCapture re-checks the subscriber
+// count itself, so a client that out-raced the eligibility gate keeps its
+// capture and the tunnel kill below severs it instead.
+func (s *remoteAgentServer) quiesce() {
+	s.closeRelays()
+	s.mu.Lock()
+	seen := map[*ptyBroker]bool{}
+	var brokers []*ptyBroker
+	collect := func(b *ptyBroker) {
+		if b != nil && !seen[b] {
+			seen[b] = true
+			brokers = append(brokers, b)
+		}
+	}
+	for _, b := range s.brokers {
+		collect(b)
+	}
+	for _, b := range s.idBrokers {
+		collect(b)
+	}
+	for _, b := range s.ordBound {
+		collect(b)
+	}
+	s.mu.Unlock()
+	for _, b := range brokers {
+		b.maybeStopCapture()
+	}
+}
+
+// closeIdleConnections drops the client's pooled keep-alive conns — the
+// suspend's "no keepalive traffic" step: a parked idle conn would keep the
+// TCP session (and its ssh-channel chatter) alive past pause_cmd.
+func (c *remoteAgentClient) closeIdleConnections() {
+	c.transport.CloseIdleConnections()
+}
+
+// treeCPU samples the remote process tree's cumulative CPU time — the
+// evaluator's "the session's remote process tree is quiet" evidence
+// (#5571 W11). Unknown is an ERROR, never a zero: a build we cannot measure
+// must read as unmeasurable, not idle.
+func (c *remoteAgentClient) treeCPU() (agentCPUResp, error) {
+	var resp agentCPUResp
+	if err := c.call("/v1/agent/cpu", struct{}{}, &resp); err != nil {
+		return agentCPUResp{}, err
+	}
+	return resp, nil
+}

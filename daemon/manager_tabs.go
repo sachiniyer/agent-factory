@@ -142,6 +142,19 @@ func (m *Manager) CreateTab(req CreateTabRequest) (CreateTabResponse, error) {
 	case isShell:
 		effectiveKind = session.TabKindShell
 	}
+	// A paused row carries no capability evidence after a restart: ForStorage
+	// scrubs the derived advertisement the suspend projected, and startup
+	// reattach deliberately skips paused rows, so nothing re-warms it —
+	// refusing a dynamically-gated kind on that blank slate would also block
+	// the wake gate below forever. Wake first: the rebind refreshes the
+	// bound server's real advertisement, and the refuse then answers
+	// honestly. A NON-paused row keeps refuse-first: a refused kind must
+	// never pay for a wake it cannot use.
+	if instance.IsPaused() {
+		if err := m.ensureRemoteAwake(repoID, instance); err != nil {
+			return CreateTabResponse{}, err
+		}
+	}
 	if err := instance.Capabilities().RefuseTabKind(effectiveKind, webURL); err != nil {
 		return CreateTabResponse{}, fmt.Errorf("cannot create a tab on session %q: %w", title, err)
 	}
@@ -149,6 +162,13 @@ func (m *Manager) CreateTab(req CreateTabRequest) (CreateTabResponse, error) {
 		if err := requireProposal(repoID, req.Proposal); err != nil {
 			return CreateTabResponse{}, err
 		}
+	}
+	// Resume a paused row before the spawn reaches its remote (#5571 W11): the
+	// kind refusals above are answered from capabilities alone, so a refused
+	// kind never wakes the host — an admitted one must. A row woken above is
+	// already awake, so this is a no-op on that path.
+	if err := m.ensureRemoteAwake(repoID, instance); err != nil {
+		return CreateTabResponse{}, err
 	}
 
 	// Serialize the tab spawn against an archive/kill/restore teardown+move for

@@ -33,7 +33,16 @@ var (
 	WarningLog *log.Logger
 	InfoLog    *log.Logger
 	ErrorLog   *log.Logger
+	// DebugLog is the opt-in diagnostic channel: Initialize points it at the
+	// log only when AF_DEBUG_LOG is set in this process's environment, and it
+	// stays on the discard sink otherwise. It exists for evidence too
+	// voluminous for the steady-state logs — per-process breakdowns,
+	// per-tick internals — never for a verdict that must always be findable.
+	DebugLog *log.Logger
 )
+
+// debugLogEnv is the environment variable that arms DebugLog at Initialize.
+const debugLogEnv = "AF_DEBUG_LOG"
 
 // dirty is set the first time anything is written at WARNING or ERROR level in
 // the current run. Close only prints the "wrote logs to ..." note when the run
@@ -69,9 +78,10 @@ func init() {
 	InfoLog = log.New(redactedLogSink(io.Discard), "", 0)
 	WarningLog = log.New(dirtyWriter{redactedLogSink(io.Discard)}, "", 0)
 	ErrorLog = log.New(dirtyWriter{redactedLogSink(io.Discard)}, "", 0)
+	DebugLog = log.New(redactedLogSink(io.Discard), "", 0)
 }
 
-// route points the three loggers at one sink, with the INFO/WARNING/ERROR
+// route points the loggers at one sink, with the INFO/WARNING/ERROR/DEBUG
 // prefixes and the shared flags. WARNING and ERROR keep their dirtyWriter so a
 // write still marks the run dirty. Pointers are never reassigned (see init).
 func route(sink io.Writer, daemon bool) {
@@ -89,6 +99,17 @@ func route(sink io.Writer, daemon bool) {
 	ErrorLog.SetOutput(dirtyWriter{redactedLogSink(sink)})
 	ErrorLog.SetPrefix(fmt.Sprintf(fmtS, "ERROR:"))
 	ErrorLog.SetFlags(flags)
+	// DebugLog joins the sink only under AF_DEBUG_LOG — it is the
+	// per-tick/per-process channel, too voluminous to keep always-on. It
+	// does not wrap dirtyWriter: a debug line is diagnostics, never the
+	// reason a run reports its log path.
+	debugSink := io.Discard
+	if os.Getenv(debugLogEnv) != "" {
+		debugSink = sink
+	}
+	DebugLog.SetOutput(redactedLogSink(debugSink))
+	DebugLog.SetPrefix(fmt.Sprintf(fmtS, "DEBUG:"))
+	DebugLog.SetFlags(flags)
 }
 
 // CaptureOutput redirects one of the package loggers to w for the test and

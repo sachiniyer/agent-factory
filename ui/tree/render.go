@@ -545,6 +545,17 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	if i.UnreachableSnapshot() != nil {
 		titleText = "[unreachable] " + titleText
 	}
+	// A paused row (#5571 W11) reads the same way — static text, full contrast:
+	// the sandbox is deliberately suspended, not gone, and the marker says so.
+	// "resuming" wins while the wake is in flight so the row says which way the
+	// state is moving rather than where it was.
+	if p := i.PausedSnapshot(); p != nil {
+		if i.IsResuming() {
+			titleText = "[resuming] " + titleText
+		} else {
+			titleText = "[paused] " + titleText
+		}
+	}
 	// A verified post-safety-dialog model change is orthogonal to liveness: the
 	// session can keep working and otherwise look healthy. Add it LAST so it is
 	// the outermost prefix; narrow rails retain the reason before lower-priority
@@ -646,7 +657,30 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	restoreFailed := false
 	restoreWaiting := false
 	unreachableRow := false
-	if u := i.UnreachableSnapshot(); u != nil {
+	pausedRow := false
+	if p := i.PausedSnapshot(); p != nil {
+		// The pause detail leads like the outage detail does (#5571 W11): it
+		// explains why nothing on this row is moving — the sandbox is
+		// suspended, and every other fact may be as of the pause. "resuming"
+		// names the in-flight wake; both render unselected because the state
+		// is the row's whole story while it lasts.
+		var detail string
+		if i.IsResuming() {
+			detail = "resuming paused sandbox"
+		} else {
+			detail = fmt.Sprintf("paused %s", formatPaneChurnAge(p.Since, r.now())+" ago")
+			if p.Reason != "" {
+				detail += idleDetailSeparator + p.Reason
+			}
+		}
+		if branch != "" {
+			description = detail + " · " + branch
+		} else {
+			description = detail
+		}
+		pausedRow = true
+	}
+	if u := i.UnreachableSnapshot(); !pausedRow && u != nil {
 		// The outage detail outranks branch and idle detail alike: it explains
 		// why every other fact on the row may be stale, so it leads like a
 		// restore outcome does and the branch trails it (#5571 W1.3).
@@ -665,7 +699,7 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 		unreachableRow = true
 		descS = descS.Foreground(archiveWarningColor)
 	}
-	if reason, restoreFailure, restoreWait, churnAt := i.IdleReasonDetailSnapshot(); !unreachableRow && reason != session.IdleReasonNone {
+	if reason, restoreFailure, restoreWait, churnAt := i.IdleReasonDetailSnapshot(); !unreachableRow && !pausedRow && reason != session.IdleReasonNone {
 		detail := idleReasonDetail(reason, churnAt, r.now())
 		if reason == session.IdleReasonRestoreGaveUp && restoreFailure != nil {
 			detail = restoreFailure.Detail()
@@ -702,7 +736,7 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	// trails. It outranks the ordinary idle detail — the way the web's
 	// attention bucket tops operatorKind — but yields to the staleness and
 	// restore reports above, which explain the row itself.
-	if attentionText != "" && !unreachableRow && !restoreFailed && !restoreWaiting {
+	if attentionText != "" && !unreachableRow && !pausedRow && !restoreFailed && !restoreWaiting {
 		if branch != "" {
 			description = attentionText + idleDetailSeparator + branch
 		} else {
@@ -716,7 +750,7 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	// code subtracted 3 to reserve the ASCII "..." tail — now that the tail is
 	// a single cell, that over-reserved 2 cells and mis-truncated at narrow
 	// widths (#1772 review).
-	if !selected && !expanded && archiveWarning == "" && callbackWarning == "" && len(agentConfigSkipped) == 0 && !restoreFailed && !restoreWaiting && !unreachableRow {
+	if !selected && !expanded && archiveWarning == "" && callbackWarning == "" && len(agentConfigSkipped) == 0 && !restoreFailed && !restoreWaiting && !unreachableRow && !pausedRow {
 		description = ""
 	}
 	branchWidth := runewidth.StringWidth(description)

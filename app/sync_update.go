@@ -58,6 +58,15 @@ func (m *home) updateInstanceFromSnapshot(inst *session.Instance, d session.Inst
 	if inst.ReconcileUnreachable(d.Unreachable) {
 		changed = true
 	}
+	// The pause marker is the same projection class (#5571 W11): durable on the
+	// daemon's row, mirrored here so an already-open rail shows the pause the
+	// moment it lands — and the resuming edge while an op waits out the wake.
+	if inst.ReconcilePaused(d.Paused) {
+		changed = true
+	}
+	if inst.ReconcileResuming(d.Resuming) {
+		changed = true
+	}
 	// Mirror the daemon's authoritative LIVENESS onto the row (#960 PR 5, #1195):
 	// the daemon poll computes Running/Ready/Lost/Archived/LimitReached (the #935
 	// liveness) and the TUI renders it. Applied UNCONDITIONALLY — daemon liveness

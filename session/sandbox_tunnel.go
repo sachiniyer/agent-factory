@@ -196,6 +196,12 @@ func StopAllSandboxTunnels() {
 // supervisor can tell a re-dial that must abort from one that should retry.
 var errTunnelOwnerStopped = errors.New("the tunnel's owner is already stopping")
 
+// errTunnelPaused is the spawn gate's answer while the provisioner is
+// suspended for an idle pause (#5571 W11): like errTunnelOwnerStopped it is
+// an abort-not-retry for the supervisor, but reversible — resumeTransport
+// lifts it and the reattach re-dials.
+var errTunnelPaused = errors.New("the tunnel's owner is paused")
+
 // tunnelChild is one generation of the supervised ssh transport: the spawned
 // child, its lifeline pipes when it runs under the watch lifeline, and the
 // reaper broadcast announcing its single cmd.Wait() result.
@@ -245,7 +251,7 @@ func newTunnelChild(cmd *exec.Cmd, ll *tunnelLifeline) *tunnelChild {
 // The generation dir is ensured on every spawn, not just the first: the pinned
 // socketPath never moves, so a dir deleted mid-life must be re-established
 // under the verified root before ssh's bind lands in it (#7503).
-func (p *sandboxProvisioner) provisionTunnelChild() (*tunnelChild, error) {
+func (p *sandboxProvisioner) provisionTunnelChild(pausedCh chan struct{}) (*tunnelChild, error) {
 	p.reapMu.Lock()
 	defer p.reapMu.Unlock()
 	if _, err := tunnelGenerationDir(); err != nil {
@@ -259,6 +265,20 @@ func (p *sandboxProvisioner) provisionTunnelChild() (*tunnelChild, error) {
 	if p.stopped {
 		killTunnel(child)
 		return nil, errTunnelOwnerStopped
+	}
+	// Generation check under the same hold that publishes: a suspend that
+	// either ran before this lock landed or runs while it is held retires the
+	// caller's capture, so the spawn is killed un-published rather than left
+	// a live child the succeeding supervisor does not track (#5571 W11).
+	select {
+	case <-pausedCh:
+		killTunnel(child)
+		return nil, errTunnelPaused
+	default:
+	}
+	if p.paused {
+		killTunnel(child)
+		return nil, errTunnelPaused
 	}
 	p.setTunnel(child)
 	return child, nil
@@ -660,6 +680,19 @@ func (p *sandboxProvisioner) stoppedChanLocked() chan struct{} {
 	return p.stoppedCh
 }
 
+// pausedChanLocked returns the current supervisor generation's pause token —
+// the channel suspendTransport closes exactly once per suspend. It is built
+// lazily like stoppedCh: each superviseTunnel captures the channel current at
+// its start, so a suspend between two generations retires the first even after
+// resumeTransport lifts the flag — the retired supervisor's own capture stays
+// closed while the successor's fresh channel reads open.
+func (p *sandboxProvisioner) pausedChanLocked() chan struct{} {
+	if p.pausedCh == nil {
+		p.pausedCh = make(chan struct{})
+	}
+	return p.pausedCh
+}
+
 // tunnelMonitor is the supervisor goroutine's episode state. The healthy-timer
 // callback and the loop itself both touch it, so its fields sit behind mu; the
 // loop reads the published generation from the provisioner under reapMu — the
@@ -718,6 +751,7 @@ func (m *tunnelMonitor) noteEvent(err error) {
 func (p *sandboxProvisioner) superviseTunnel() {
 	p.reapMu.Lock()
 	stoppedCh := p.stoppedChanLocked()
+	pausedCh := p.pausedChanLocked()
 	p.reapMu.Unlock()
 
 	m := &tunnelMonitor{p: p}
@@ -733,9 +767,18 @@ func (p *sandboxProvisioner) superviseTunnel() {
 		p.reapMu.Lock()
 		child := p.tunnel
 		stopped := p.stopped
+		paused := p.paused
 		p.reapMu.Unlock()
-		if stopped {
+		if stopped || paused {
 			return
+		}
+		select {
+		case <-pausedCh:
+			// Retired generation: the suspend that closed our token already
+			// lifted again or is still latched — either way the successor
+			// supervisor owns re-dialing now, and this loop must never spawn.
+			return
+		default:
 		}
 
 		if child == nil {
@@ -752,11 +795,18 @@ func (p *sandboxProvisioner) superviseTunnel() {
 			case <-stoppedCh:
 				timer.Stop()
 				return
+			case <-pausedCh:
+				// The suspend can land mid-backoff and its resume can lift
+				// the flag again before the timer fires — waking on the
+				// generation token is the only check that retires this loop
+				// whatever the flag reads when it wakes.
+				timer.Stop()
+				return
 			}
 			p.clearStaleCallbackSocket()
-			next, err := p.provisionTunnelChild()
+			next, err := p.provisionTunnelChild(pausedCh)
 			switch {
-			case errors.Is(err, errTunnelOwnerStopped):
+			case errors.Is(err, errTunnelOwnerStopped), errors.Is(err, errTunnelPaused):
 				return
 			case err != nil:
 				m.noteEvent(err)
@@ -798,8 +848,9 @@ func (p *sandboxProvisioner) superviseTunnel() {
 				p.setTunnel(nil)
 			}
 			stopped := p.stopped
+			paused := p.paused
 			p.reapMu.Unlock()
-			if stopped {
+			if stopped || paused {
 				return
 			}
 			m.mu.Lock()
@@ -830,4 +881,54 @@ func (p *sandboxProvisioner) clearStaleCallbackSocket() {
 		return
 	}
 	_, _ = p.Run(sshShortStepTimeout, "rm -f -- "+shellQuote(sock), nil, true)
+}
+
+// suspendTransport drops the live tunnel generation WITHOUT latching the
+// provisioner stopped (#5571 W11): the idle-pause path uses it where a reap
+// would use stopTunnel. The differences from stopTunnel are all load-bearing:
+//
+//   - stopped is NOT set and stoppedCh is NOT closed — a stopped provisioner
+//     is spent forever (a reap may have run), while a paused one must take a
+//     tunnel again the moment resumeTransport lifts the latch.
+//   - paused IS set first, so the supervisor's every decision point — the
+//     loop top, the re-dial gate in provisionTunnelChild, the death path —
+//     exits instead of re-dialing the generation this call just killed. The
+//     flag alone is not enough for a supervisor asleep in backoff when the
+//     resume has already lifted it again: pausedCh, the generation token the
+//     incumbent captured at start, is closed here and nilled, so its every
+//     gate still reads retired while the successor's fresh token stays open.
+//
+// The tunnel is unregistered for the same reason: a paused row owns no live
+// child, and daemon-exit's StopAllSandboxTunnels must not run stopTunnel over
+// it — that stop latches stopped, which would poison the resume on the
+// provisioner that outlives it in memory.
+func (p *sandboxProvisioner) suspendTransport() {
+	p.reapMu.Lock()
+	defer p.reapMu.Unlock()
+	unregisterSandboxTunnel(p)
+	p.paused = true
+	// Retire the incumbent supervisor's generation token before the flag can
+	// lift again: a supervisor parked in re-dial backoff holds its capture
+	// and must exit on it even once resume has flipped paused back to false.
+	if p.pausedCh != nil {
+		close(p.pausedCh)
+		p.pausedCh = nil
+	}
+	killTunnel(p.tunnel)
+	p.setTunnel(nil)
+	// The dead generation's socket is unlinked here exactly as stopTunnel does —
+	// hygiene inside this daemon's own generation dir (#7495): the -L re-dial
+	// at resume re-binds the same pinned path through StreamLocalBindUnlink.
+	p.removeTunnelSocketLocked()
+}
+
+// resumeTransport lifts the pause latch suspendTransport set, so the next
+// provisionTunnelChild may spawn again. The caller then re-dials and
+// re-registers the tunnel through the ordinary reattach path — suspend only
+// cut the transport; the provisioner's remote identity (addr, token ref,
+// forwards) is untouched.
+func (p *sandboxProvisioner) resumeTransport() {
+	p.reapMu.Lock()
+	p.paused = false
+	p.reapMu.Unlock()
 }

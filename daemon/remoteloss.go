@@ -444,6 +444,20 @@ func (m *Manager) settleRemoteProbeFailure(
 		// an unexplained local error is not evidence of death. Leave it be.
 		return
 	}
+	// A probe ADMITTED before the pause boundary can land after the client
+	// was dropped: the paused row's deadRemoteAgentServer answers every call
+	// with the not-provisioned sentinel, which this function otherwise reads
+	// as conclusive absence — feeding the debounce, then Lost, then a
+	// re-provision over a deliberately suspended host. Re-check the pause
+	// boundary at SETTLEMENT, not just admission: the pause machinery owns
+	// the row's state from here, and only an op's EnsureRemoteAwake (or a
+	// kill's teardown) moves it again. Clearing the episode mirrors the
+	// sweep's own PauseTransitioning arm.
+	if instance.PauseTransitioning() || instance.IsPaused() {
+		m.clearRemoteLoss(key)
+		instance.ClearUnreachable()
+		return
+	}
 	// Record the outage on the row FIRST (#5571 W1.3): the flag is an
 	// observation, not a verdict, so it belongs to every unanswered remote
 	// probe — including the Lost row's below (Lost+unreachable is the honest

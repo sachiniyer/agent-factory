@@ -542,6 +542,13 @@ type hookProvisioner struct {
 	// provisioner was rebuilt for a Kill/archive rather than the launch itself.
 	launchPgid int
 
+	// endpoint records the {url,token} launch_cmd printed (#5571 W11): a
+	// resume after an idle-pause rebinds through it, and it persists on the
+	// cleanup handle so a daemon restart can rebuild the same transport.
+	// nil on the provision_cmd path, whose transport is the backend's
+	// sandbox field.
+	endpoint *AgentServerEndpoint
+
 	// Reap memoizes only an attempt that COMPLETED — a success or a delete_cmd that
 	// ANSWERED with an error. A TIMEOUT deliberately does NOT latch: it leaves the
 	// remote workspace state unknown, so the daemon must retain the record and
@@ -563,6 +570,10 @@ func (p *hookProvisioner) provision() (ProvisionResult, error) {
 	if err != nil {
 		return ProvisionResult{}, err
 	}
+	// Recorded before cleanupData() runs below so the endpoint rides the
+	// persisted handle: a resume after a suspend — or a daemon restart —
+	// rebinds through it (#5571 W11).
+	p.endpoint = ep
 	teardown := p.reap
 	log.InfoLog.Printf("hook runtime: session %q provisioned via launch_cmd, agent-server at %s", p.spec.Title, ep.URL)
 	return ProvisionResult{
@@ -588,6 +599,7 @@ func (p *hookProvisioner) cleanupData() *HookRuntimeCleanupData {
 		AuthSelectors:         append([]string(nil), p.authSelectors...),
 		AuthSelectorsResolved: true,
 		SessionEnvPassthrough: append([]string(nil), p.spec.SessionEnvPassthrough...),
+		Endpoint:              hookEndpointData(p.endpoint),
 		RemoteEnvNames:        append([]string(nil), p.remoteEnvNames...),
 		RemoteEnvFile:         p.remoteEnvFile,
 	}
@@ -715,25 +727,7 @@ func (p *hookProvisioner) reap() error {
 		return nil
 	}
 	p.resolveAuthSelectors()
-	injectedEnv := p.spec.InjectedEnv
-	if len(injectedEnv) == 0 && len(p.remoteEnvNames) > 0 {
-		// A cleanup rebuilt after a daemon restart carries only the injected
-		// names + env-file path — never the values — so re-resolve them HERE,
-		// inside the attempt, where a transient gap can recover (#8236,
-		// Codex round-8). But the re-resolution is BEST-EFFORT, never a gate:
-		// delete_cmd owns the session's teardown and needs no injected values
-		// to run, so a permanently-removed name or env file must not strand
-		// billable infrastructure behind retries that can never succeed
-		// (#8236 credential review). A failure logs loudly and reaps on
-		// without the injected set — the one outcome the remote cannot
-		// survive is delete_cmd not running.
-		resolved, err := remoteenv.Resolve(p.remoteEnvNames, p.remoteEnvFile, os.Environ())
-		if err != nil {
-			log.ErrorLog.Printf("backend=hook: delete_cmd for %q runs WITHOUT its remote_env: %v", p.slug, err)
-		} else {
-			injectedEnv = resolved
-		}
-	}
+	injectedEnv := p.injectedEnvForScript()
 	// runHookScript builds its timeout from context.Background(), NEVER a caller's
 	// context — and that is load-bearing here. reap's whole job is to run on the
 	// failure path, where the launch context is already cancelled or expired, and a
@@ -768,6 +762,21 @@ func (p *hookProvisioner) reap() error {
 	p.reapErr = reapErr
 	log.ErrorLog.Printf("%s", p.orphanWarning(reapErr))
 	return reapErr
+}
+
+// unlatchReap drops the memoized delete_cmd answer: the latch records "the
+// host was deleted as of that call", and a resume_cmd that just brought the
+// sandbox back invalidates it — a teardown that runs now must reach the
+// provider again, not read the pre-revive answer. resumeRemote calls this
+// once the rebound transport proves the host is up, which is exactly the
+// moment the kill-during-resume compensation path can face a resurrected
+// runtime the first delete_cmd already reported gone (#5571 W11). reapMu
+// serializes the drop against a reap in flight.
+func (p *hookProvisioner) unlatchReap() {
+	p.reapMu.Lock()
+	p.reaped = false
+	p.reapErr = nil
+	p.reapMu.Unlock()
 }
 
 // quiesceLaunchGroup SIGKILLs launch_cmd's process group and waits for it to
@@ -836,6 +845,29 @@ func (p *hookProvisioner) quiesceLaunchGroup() {
 		}
 		time.Sleep(hookQuiescePoll)
 	}
+}
+
+// injectedEnvForScript is the operator remote_env set the hook contract
+// hands every script — pause_cmd/resume_cmd take the same environment
+// delete_cmd does, so all three resolve it here. The provision spec's own
+// answer is read first; a cleanup rebuilt after a daemon restart carries
+// only the injected names + env-file path — never the values — so those
+// re-resolve HERE, inside the attempt, where a transient gap can recover
+// (#8236, Codex round-8). The re-resolution is BEST-EFFORT, never a gate:
+// a permanently-removed name or env file must not strand a script that
+// needs only names to run — the one outcome the remote cannot survive is
+// the script not running.
+func (p *hookProvisioner) injectedEnvForScript() []remoteenv.Var {
+	injectedEnv := p.spec.InjectedEnv
+	if len(injectedEnv) == 0 && len(p.remoteEnvNames) > 0 {
+		resolved, err := remoteenv.Resolve(p.remoteEnvNames, p.remoteEnvFile, os.Environ())
+		if err != nil {
+			log.ErrorLog.Printf("backend=hook: %q runs WITHOUT its remote_env: %v", p.slug, err)
+		} else {
+			injectedEnv = resolved
+		}
+	}
+	return injectedEnv
 }
 
 func (p *hookProvisioner) environmentProgram() string {

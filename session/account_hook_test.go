@@ -323,6 +323,42 @@ func TestRestoredHookSessionWithoutAccountSyncStaysInert(t *testing.T) {
 	assert.Nil(t, hook.sandbox)
 }
 
+// The ACCOUNTLess provision_cmd tombstone is different: the record still
+// carried the transport identity (#5571 W11) — the machine, its remote
+// session dir, the reattach fields — so a restart rebuilds the inner
+// provisioner WITHOUT an account workspace. A paused row's resume re-dials
+// through it; without the record its wake failed forever behind "no agent-
+// server endpoint" (there is no launch_cmd endpoint to fall back to either).
+//
+// PRE-FIX BEHAVIOR THIS REPRODUCES: the record's transport fields persisted
+// only under the AccountSync gate and the restore built the provisioner only
+// for AccountSync rows, so an accountless paused session reloaded with
+// sandbox=nil and could never resume.
+func TestRestoredHookSessionWithoutAccountRebuildsItsTransport(t *testing.T) {
+	listBox1(t)
+	data := &RuntimeCleanupData{Hook: &HookRuntimeCleanupData{
+		DeleteCmd: "/bin/true", Slug: "plain-remote", HasKnownHostsDir: true,
+		Host: "Made.Example", Port: 2222, User: "dev",
+		SessionDir: "/remote/sessions/plain-remote",
+		TokenRef:   "tok-ref", RemoteAddr: "127.0.0.1:41001",
+		RemotePID: "4343", AgentServerVersion: "1.2.3",
+	}}
+	backend, teardown, err := restoreRuntimeCleanupWithAccount("plain-remote", "remote", data, restoredAccount{})
+	require.NoError(t, err)
+	require.NotNil(t, teardown)
+	hook, ok := backend.(*HookBackend)
+	require.True(t, ok)
+	require.NotNil(t, hook.sandbox, "the transport identity alone rebuilds the provisioner")
+	assert.Nil(t, hook.sandbox.account, "no AccountSync record — no workspace and no sends")
+	assert.Same(t, hook.sandbox, reattachProvisioner(backend),
+		"a paused accountless row resumes by re-dialling through it")
+	assert.Equal(t, "tok-ref", hook.sandbox.tokenRef)
+	assert.Equal(t, "127.0.0.1:41001", hook.sandbox.remoteAddr)
+	assert.Equal(t, "/remote/sessions/plain-remote", hook.sandbox.sessionDir)
+	assert.Contains(t, hook.sandbox.sshCmd, "dev@Made.Example",
+		"the rebuilt transport dials the record's verbatim spelling")
+}
+
 // A provision that would carry an account runs the SAME command-shape proof
 // the ssh runtime does: a program_overrides command that sets the agent's own
 // identity variable is refused before provision_cmd runs — the account never

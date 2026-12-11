@@ -83,7 +83,7 @@ func (c *Client) KillSessionForget(ctx context.Context, req daemon.ForgetSession
 // crosses to another host and the kill dialog waits on it.
 func (c *Client) WorkspaceFacts(ctx context.Context, req daemon.WorkspaceFactsRequest) (daemon.WorkspaceFactsResponse, error) {
 	var resp daemon.WorkspaceFactsResponse
-	err := c.callCtx(ctx, "WorkspaceFacts", req, &resp)
+	err := c.callCtxMin(ctx, resumeAwareFloor(), "WorkspaceFacts", req, &resp)
 	return resp, err
 }
 
@@ -98,7 +98,7 @@ func (c *Client) WorkspaceFacts(ctx context.Context, req daemon.WorkspaceFactsRe
 // read-back.
 func (c *Client) ArchiveSession(req daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, session.InstanceData, error) {
 	var resp daemon.ArchiveSessionResponse
-	err := c.call("ArchiveSession", req, &resp)
+	err := c.callCtxMin(context.Background(), resumeAwareFloor(), "ArchiveSession", req, &resp)
 	// call() classifies a committed outcome generically; this only keeps the
 	// payload, which a committed archive still needs to report where it landed.
 	if err != nil && !IsMutationCommitted(err) {
@@ -219,7 +219,7 @@ func (c *Client) ConfirmHandoffDelivery(req daemon.ConfirmHandoffDeliveryRequest
 // actually performed (outgoing agent, incoming agent, attribution boundary).
 func (c *Client) HandoffSession(req daemon.HandoffSessionRequest) (daemon.HandoffSessionResponse, error) {
 	var resp daemon.HandoffSessionResponse
-	err := c.call(daemon.AccountAwareHandoffMethod, req, &resp)
+	err := c.callCtxMin(context.Background(), resumeAwareFloor(), daemon.AccountAwareHandoffMethod, req, &resp)
 	if IsRouteNotServed(err) {
 		return daemon.HandoffSessionResponse{}, daemon.ErrAccountHandoffUnsupported
 	}
@@ -239,7 +239,7 @@ func (c *Client) HandoffSession(req daemon.HandoffSessionRequest) (daemon.Handof
 // caller cannot accidentally discard the destructive-addressing handle.
 func (c *Client) CreateTab(req daemon.CreateTabRequest) (daemon.CreateTabResponse, error) {
 	var resp daemon.CreateTabResponse
-	err := c.call("CreateTab", req, &resp)
+	err := c.callCtxMin(context.Background(), resumeAwareFloor(), "CreateTab", req, &resp)
 	// call() classifies a committed outcome generically; keep the payload on
 	// that path — a spawned tab whose rollback could not prove it absent
 	// (#3237) still has a minted identity the caller may need to target.
@@ -253,7 +253,7 @@ func (c *Client) CreateTab(req daemon.CreateTabRequest) (daemon.CreateTabRespons
 // name of the tab that was closed.
 func (c *Client) CloseTab(req daemon.CloseTabRequest) (string, error) {
 	var resp daemon.CloseTabResponse
-	if err := c.call("CloseTab", req, &resp); err != nil {
+	if err := c.callCtxMin(context.Background(), resumeAwareFloor(), "CloseTab", req, &resp); err != nil {
 		return "", err
 	}
 	return resp.Name, nil
@@ -265,7 +265,7 @@ func (c *Client) CloseTab(req daemon.CloseTabRequest) (string, error) {
 // caller must render and what the other tab verbs now address the tab by.
 func (c *Client) RenameTab(req daemon.RenameTabRequest) (string, error) {
 	var resp daemon.RenameTabResponse
-	if err := c.call("RenameTab", req, &resp); err != nil {
+	if err := c.callCtxMin(context.Background(), resumeAwareFloor(), "RenameTab", req, &resp); err != nil {
 		return "", err
 	}
 	return resp.Name, nil
@@ -279,7 +279,7 @@ func (c *Client) RenameTab(req daemon.RenameTabRequest) (string, error) {
 // roster through one method.
 func (c *Client) ReorderTab(req daemon.ReorderTabRequest) (daemon.ReorderTabResponse, error) {
 	var resp daemon.ReorderTabResponse
-	if err := c.call("ReorderTab", req, &resp); err != nil {
+	if err := c.callCtxMin(context.Background(), resumeAwareFloor(), "ReorderTab", req, &resp); err != nil {
 		return daemon.ReorderTabResponse{}, err
 	}
 	return resp, nil
@@ -579,6 +579,17 @@ func (c *Client) RegisterProject(path string) (config.Project, error) {
 // registerURLSlack is the transport margin added to the daemon's clone budget.
 const registerURLSlack = time.Minute
 
+// resumeAwareFloor is the REST budget floor for the synchronous calls that
+// can land on a paused sandbox and wait out its wake inside the request —
+// resume_cmd's contract budget (session.RemoteResumeBudget) plus the
+// transport rebind and the op's own work after it. A request that outlives
+// the generic REST bound this way does not report a failure for work the
+// daemon still completes, where a retry would then duplicate it (#5571 W11).
+// Read per call: the budget var is test-shrinkable.
+func resumeAwareFloor() time.Duration {
+	return session.RemoteResumeBudget() + time.Minute
+}
+
 // RegisterProjectURL asks the daemon to clone a git URL on ITS host, with its
 // credentials, under its projects_root, and register the checkout (W9.10).
 func (c *Client) RegisterProjectURL(url string) (config.Project, error) {
@@ -667,7 +678,12 @@ func IsProjectRebound(err error) bool {
 // manufactured "delivered".
 func (c *Client) SendPrompt(req daemon.SendPromptRequest) (session.PromptDeliveryStatus, error) {
 	var resp daemon.SendPromptResponse
-	if err := c.call("SendPrompt", req, &resp); err != nil {
+	// A prompt to a paused sandbox waits out the wake inside the request —
+	// resume_cmd's contract budget plus the transport rebind and the delivery
+	// after it — so this call's floor clears the resume contract rather than
+	// reporting a failure for a prompt the daemon still delivers (a retry
+	// would then duplicate it) (#5571 W11).
+	if err := c.callCtxMin(context.Background(), resumeAwareFloor(), "SendPrompt", req, &resp); err != nil {
 		return session.PromptCouldNotConfirm, err
 	}
 	if !resp.Status.Valid() {

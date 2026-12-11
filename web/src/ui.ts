@@ -55,6 +55,7 @@ import {
   isCreating,
   isRestoringLiveSession,
   idleReasonDetail,
+  pausedDetail,
   unreachableDetail,
   isLimitReached,
   hasLimitWallLiveness,
@@ -3921,14 +3922,20 @@ export function sessionRow(
   const title = h("div", { class: "af-row-title" }, rowTitle(s));
   // The outage detail outranks the idle reason: it explains why every other
   // fact on the row may be stale, so it renders even on unselected rows — the
-  // TUI keeps it for the same reason (#5571 W1.3).
-  const outageDetail = unreachableDetail(s);
+  // TUI keeps it for the same reason (#5571 W1.3). The pause detail sits in
+  // the same slot (#5571 W11): a suspended row's stillness is its story.
+  const pauseDetailText = pausedDetail(s);
+  const outageDetail = pauseDetailText !== "" ? pauseDetailText : unreachableDetail(s);
   const idleDetail = outageDetail === "" ? idleReasonDetail(s) : outageDetail;
   const branchParts: Array<Node | string> = [];
   if ((selected || outageDetail !== "") && idleDetail) {
     const idle = h("span", { class: "af-idle-reason" }, idleDetail);
     idle.dataset.idleReason = s.idle_reason ?? "";
-    if (outageDetail !== "" && s.unreachable) {
+    if (pauseDetailText !== "" && s.paused?.since && !s.resuming) {
+      // Repaint hook: refreshIdleReasonAges re-ages the pause like the outage.
+      idle.dataset.pausedSince = s.paused.since;
+      idle.dataset.pausedReason = s.paused.reason ?? "";
+    } else if (outageDetail !== "" && s.unreachable) {
       // Repaint hook: refreshIdleReasonAges re-ages the outage without a
       // session event, exactly like the pane-churn arm below.
       idle.dataset.unreachableSince = s.unreachable.since ?? "";
@@ -4035,6 +4042,17 @@ export function sessionRow(
 /** Patch relative pane ages without waiting for a session event or rebuilding
  * the rail. The row's branch, controls, selection, and scroll position survive. */
 export function refreshIdleReasonAges(root: ParentNode, now: Date = new Date()): void {
+  for (const idle of root.querySelectorAll<HTMLElement>(".af-idle-reason[data-paused-since]")) {
+    const detail = pausedDetail(
+      {
+        paused: { since: idle.dataset.pausedSince, reason: idle.dataset.pausedReason },
+      } as SessionData,
+      now,
+    );
+    if (detail !== "") {
+      idle.textContent = detail;
+    }
+  }
   for (const idle of root.querySelectorAll<HTMLElement>(".af-idle-reason[data-unreachable-since]")) {
     const detail = unreachableDetail(
       {

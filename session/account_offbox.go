@@ -245,7 +245,9 @@ func recordedAccountHost(opts InstanceOptions, resolvedListedHost string) string
 // rather than queues for — the moments when the account's identity is not
 // settled: an in-flight operation, the liveness-unknown recovery window, and
 // the durable in-flight swap record (its indeterminate arm is when the host's
-// live scope can no longer be proven to belong to the recorded account).
+// live scope can no longer be proven to belong to the recorded account). A
+// paused host declines too: it is unreachable by construction, and a refresh
+// committed while it slept still lands on the first tick after its resume.
 // A skipped tick loses nothing: the next one re-derives everything.
 func (i *Instance) ReconcileSyncedAccount(stop <-chan struct{}) error {
 	p := i.sandboxProvisioner()
@@ -253,7 +255,7 @@ func (i *Instance) ReconcileSyncedAccount(stop <-chan struct{}) error {
 		return nil
 	}
 	if !i.Started() || i.UserKilled() || i.StartupStateUnknown() ||
-		i.GetInFlightOp() != OpNone || i.InFlightOffBoxSwap() != nil {
+		i.GetInFlightOp() != OpNone || i.InFlightOffBoxSwap() != nil || i.IsPaused() {
 		return nil
 	}
 	p.reapMu.Lock()

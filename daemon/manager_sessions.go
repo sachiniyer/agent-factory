@@ -573,6 +573,16 @@ func (m *Manager) sendPromptGuarded(req SendPromptRequest, guard func(inst *sess
 		return session.PromptCouldNotConfirm, notAttempted(fmt.Errorf(
 			"target session %q still owes the teardown of the runtime its rebuilt worktree replaced; prompt not delivered; its recovery retries on its own", req.Title))
 	}
+	// Resume a paused row before any byte heads for the transport (#5571 W11):
+	// the send is the op that wakes it, not the other way around. A resume
+	// failure never reached a pane — refundable like every refusal above.
+	// This must also precede the dispatch open below: a paused row cannot
+	// accept a send at all, and an early return here must not leak a dispatch
+	// that no transport ever carried.
+	if err := m.ensureRemoteAwake(repoID, instance); err != nil {
+		releaseObservationFence()
+		return session.PromptCouldNotConfirm, notAttempted(err)
+	}
 	// Every refusal above ran, so the send is about to transport: a send from
 	// another session or a task opens the target's dispatch HERE — before the
 	// byte crosses, on the resolved project and instance (never the request's

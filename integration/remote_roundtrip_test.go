@@ -263,6 +263,12 @@ done
 PIDFILE="$STATE/$NAME/pid"
 if [ -f "$PIDFILE" ]; then
   PID="$(cat "$PIDFILE")"
+  # A SIGSTOP'd process never runs its TERM handler — pending signals only
+  # deliver after SIGCONT. A paused session killed without a resume reaches
+  # this script with the agent-server still stopped, so un-freeze it first or
+  # the reap below times out (#5571 W11: kill on a paused session runs only
+  # delete_cmd).
+  kill -CONT "$PID" 2>/dev/null || true
   kill "$PID" 2>/dev/null || true
   # Keep the pidfile until the process is confirmed gone: tests poll it via
   # mockHookServerAlive to prove the agent-server actually exited, and removing

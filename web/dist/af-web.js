@@ -6599,6 +6599,21 @@ function unreachableDetail(s, now = /* @__PURE__ */ new Date()) {
   }
   return `unreachable ${formatPaneChurnAge(since, now)} ago \xB7 ${u.error}`;
 }
+function pausedDetail(s, now = /* @__PURE__ */ new Date()) {
+  const p = s.paused;
+  if (!p) {
+    return "";
+  }
+  if (s.resuming) {
+    return "resuming paused sandbox";
+  }
+  const since = p.since ? new Date(p.since) : null;
+  if (!since || Number.isNaN(since.getTime())) {
+    return "";
+  }
+  const reason = p.reason?.trim() ?? "";
+  return reason === "" ? `paused ${formatPaneChurnAge(since, now)} ago` : `paused ${formatPaneChurnAge(since, now)} ago \xB7 ${reason}`;
+}
 function formatPaneChurnAge(churn, now) {
   return formatDuration(now.getTime() - churn.getTime());
 }
@@ -6813,6 +6828,9 @@ function rowTitle(s) {
   }
   if (s.unreachable?.since && s.unreachable?.error) {
     title = "[unreachable] " + title;
+  }
+  if (s.paused) {
+    title = (s.resuming ? "[resuming] " : "[paused] ") + title;
   }
   if (s.model_change) {
     title = "[model changed] " + title;
@@ -7047,7 +7065,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "ef9214af9a3b";
+var CLIENT_VERSION = "337354acc1e0";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -22005,13 +22023,17 @@ function sessionRow(s, selected, openSession, buildActions, previous) {
   const killable = isKillableSession(s);
   const managed = isActionableSession(s) || killable;
   const title = h("div", { class: "af-row-title" }, rowTitle(s));
-  const outageDetail = unreachableDetail(s);
+  const pauseDetailText = pausedDetail(s);
+  const outageDetail = pauseDetailText !== "" ? pauseDetailText : unreachableDetail(s);
   const idleDetail = outageDetail === "" ? idleReasonDetail(s) : outageDetail;
   const branchParts = [];
   if ((selected || outageDetail !== "") && idleDetail) {
     const idle = h("span", { class: "af-idle-reason" }, idleDetail);
     idle.dataset.idleReason = s.idle_reason ?? "";
-    if (outageDetail !== "" && s.unreachable) {
+    if (pauseDetailText !== "" && s.paused?.since && !s.resuming) {
+      idle.dataset.pausedSince = s.paused.since;
+      idle.dataset.pausedReason = s.paused.reason ?? "";
+    } else if (outageDetail !== "" && s.unreachable) {
       idle.dataset.unreachableSince = s.unreachable.since ?? "";
       idle.dataset.unreachableError = s.unreachable.error ?? "";
     } else if (s.last_pane_churn_at) {
@@ -22090,6 +22112,17 @@ function sessionRow(s, selected, openSession, buildActions, previous) {
   return row;
 }
 function refreshIdleReasonAges(root2, now = /* @__PURE__ */ new Date()) {
+  for (const idle of root2.querySelectorAll(".af-idle-reason[data-paused-since]")) {
+    const detail = pausedDetail(
+      {
+        paused: { since: idle.dataset.pausedSince, reason: idle.dataset.pausedReason }
+      },
+      now
+    );
+    if (detail !== "") {
+      idle.textContent = detail;
+    }
+  }
   for (const idle of root2.querySelectorAll(".af-idle-reason[data-unreachable-since]")) {
     const detail = unreachableDetail(
       {

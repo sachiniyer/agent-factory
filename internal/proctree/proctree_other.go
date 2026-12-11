@@ -50,6 +50,14 @@ func readCPUTime(int) (time.Duration, error) {
 	return 0, ErrUnsupportedPlatform
 }
 
+func readCPUTimeWithChildren(int) (time.Duration, error) {
+	return 0, ErrUnsupportedPlatform
+}
+
+func readCPUClock(int) (ProcClock, error) {
+	return ProcClock{}, ErrUnsupportedPlatform
+}
+
 func readUID(int) (int, bool) {
 	return 0, false
 }

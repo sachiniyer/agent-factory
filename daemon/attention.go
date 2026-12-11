@@ -103,8 +103,17 @@ func (m *Manager) SetAttention(req SetAttentionRequest) (string, string, error) 
 			return "", "", fmt.Errorf("session %q is lost, dead, archived, or at a usage limit: %w", title, err)
 		}
 	}
+	// Snapshot and persist under the repo row-write lock, the innermost leaf:
+	// the pause/resume checkpoints (#5571 W11) write under that lock alone, so
+	// without it a snapshot taken before a pause commit could land after it and
+	// erase the durable marker while the provider sits suspended — a restart
+	// then reloads an unmarked Lost row nothing can resume.
+	rowLock := m.rowWriteLockForRepo(repoID)
+	rowLock.Lock()
 	data := instance.ToInstanceData()
-	if err := persistInstanceData(repoID, data); err != nil {
+	err = persistInstanceData(repoID, data)
+	rowLock.Unlock()
+	if err != nil {
 		instance.RestoreAttention(previous)
 		return "", "", fmt.Errorf("save attention for session %q: %w", title, err)
 	}
@@ -187,8 +196,15 @@ func (m *Manager) clearAttentionNow(instance *session.Instance, setAt time.Time)
 	if !cleared {
 		return
 	}
+	// Same shared ordering domain as SetAttention: snapshot+persist under the
+	// row-write lock so a pause checkpoint can never be overwritten by an
+	// older whole-row payload (#5571 W11).
+	rowLock := m.rowWriteLockForRepo(repoID)
+	rowLock.Lock()
 	data := instance.ToInstanceData()
-	if err := persistInstanceData(repoID, data); err != nil {
+	err := persistInstanceData(repoID, data)
+	rowLock.Unlock()
+	if err != nil {
 		instance.RestoreAttention(previous)
 		m.warn().Printf("could not clear the attention request on session %q: %v", instance.Title, err)
 		return

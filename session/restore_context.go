@@ -4,6 +4,7 @@ import (
 	"sync"
 
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
 // A RestoreContext shares the repository and config resolution of ONE batch of
@@ -215,3 +216,8 @@ func (c *RestoreContext) ResolveConfigForRepo(repo *config.RepoContext) (*config
 func (i *Instance) restoreContext() *RestoreContext {
 	return i.restoreCtx.Load()
 }
+
+// restoreTmuxSession constructs a tmux session for an exact persisted name. It
+// is a package var (not a direct call) so restore-survival tests can inject
+// mock-backed sessions and stay hermetic; production uses the real constructor.
+var restoreTmuxSession = tmux.NewTmuxSessionFromSanitizedName

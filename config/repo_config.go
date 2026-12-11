@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 const RepoConfigFileName = "config.json"
@@ -40,6 +41,25 @@ type RemoteHooks struct {
 	ProvisionCmd string `json:"provision_cmd,omitempty" toml:"provision_cmd,omitempty"`
 	// DeleteCmd reaps the provisioned sandbox. Invoked with --name <slug>.
 	DeleteCmd string `json:"delete_cmd" toml:"delete_cmd"`
+
+	// PauseCmd suspends the provisioned sandbox after the session has been
+	// continuously idle for pause_after (#5571 W11). Optional: without it the
+	// session is never paused and behavior is unchanged. Invoked with the same
+	// arguments as delete_cmd (--name <slug> …); progress goes to stderr. af
+	// pauses only a genuinely idle session — agent awaiting input, no client
+	// attached, no operation in flight, quiet remote process tree — and decides
+	// idleness itself because provider-side auto-pause cannot see through VPN
+	// keepalive traffic.
+	PauseCmd string `json:"pause_cmd,omitempty" toml:"pause_cmd,omitempty"`
+	// ResumeCmd wakes a paused sandbox, invoked with the same arguments as
+	// delete_cmd. It must exit 0 only once the host is reachable again — af
+	// runs it lazily, before the first operation that needs the remote, and a
+	// paused sandbox cannot be woken over its own network.
+	ResumeCmd string `json:"resume_cmd,omitempty" toml:"resume_cmd,omitempty"`
+	// PauseAfter is the continuous-idle window before pause_cmd runs, in Go
+	// duration syntax ("15m", "1h30m"). Empty defaults to DefaultHookPauseAfter
+	// when pause_cmd is set; "0" disables pausing.
+	PauseAfter string `json:"pause_after,omitempty" toml:"pause_after,omitempty"`
 
 	// The keys below were REMOVED in #1592 Phase 4 PR7 when the hook backend
 	// migrated to provision-and-expose. They are retained ONLY as tripwire
@@ -101,7 +121,67 @@ func (h RemoteHooks) Validate() error {
 	if strings.TrimSpace(h.DeleteCmd) == "" {
 		return fmt.Errorf("remote_hooks.delete_cmd is required")
 	}
+	pause := strings.TrimSpace(h.PauseCmd) != ""
+	resume := strings.TrimSpace(h.ResumeCmd) != ""
+	switch {
+	case pause && !resume:
+		// A paused sandbox cannot be woken over its own network — ssh just
+		// hangs — so without the provider-API resume path a pause would wedge
+		// the session permanently. Refuse the config rather than let the first
+		// pause discover that.
+		return fmt.Errorf("remote_hooks.resume_cmd is required when remote_hooks.pause_cmd is set — " +
+			"a paused sandbox cannot be reached over its own network, so af needs the provider-API " +
+			"resume path before it may pause anything (see docs/remote-hooks.md)")
+	case !pause && resume:
+		return fmt.Errorf("remote_hooks.resume_cmd is set without remote_hooks.pause_cmd — " +
+			"nothing would ever pause; set pause_cmd or remove resume_cmd")
+	}
+	if _, err := h.PauseAfterDuration(); err != nil {
+		return err
+	}
+	if !pause && strings.TrimSpace(h.PauseAfter) != "" {
+		return fmt.Errorf("remote_hooks.pause_after is set without remote_hooks.pause_cmd — " +
+			"nothing would ever pause; set pause_cmd or remove pause_after")
+	}
 	return nil
+}
+
+// DefaultHookPauseAfter is the continuous-idle window pause_after defaults to
+// when pause_cmd is configured without it (#5571 W11).
+const DefaultHookPauseAfter = 15 * time.Minute
+
+// PauseAfterDuration parses pause_after. An empty value means the default when
+// pause_cmd is set and "disabled" when it is not; "0" disables explicitly.
+func (h RemoteHooks) PauseAfterDuration() (time.Duration, error) {
+	raw := strings.TrimSpace(h.PauseAfter)
+	if raw == "" {
+		if strings.TrimSpace(h.PauseCmd) == "" {
+			return 0, nil
+		}
+		return DefaultHookPauseAfter, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("remote_hooks.pause_after %q is not a duration af understands "+
+			"(try \"15m\", \"1h30m\", or \"0\" to disable): %w", h.PauseAfter, err)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("remote_hooks.pause_after must be >= 0, got %q", h.PauseAfter)
+	}
+	return d, nil
+}
+
+// IdlePause reports the idle window pausing should use and whether it is
+// enabled: pause_cmd configured, pause_after valid and nonzero.
+func (h RemoteHooks) IdlePause() (window time.Duration, ok bool) {
+	if strings.TrimSpace(h.PauseCmd) == "" {
+		return 0, false
+	}
+	d, err := h.PauseAfterDuration()
+	if err != nil || d <= 0 {
+		return 0, false
+	}
+	return d, true
 }
 
 // UsesProvisionCmd reports whether this repo is on the ssh-host contract (#2847)
@@ -136,6 +216,8 @@ func (h RemoteHooks) resolveCommandPaths(repoRoot string) *RemoteHooks {
 	h.LaunchCmd = resolveHookCommandPath(repoRoot, h.LaunchCmd)
 	h.ProvisionCmd = resolveHookCommandPath(repoRoot, h.ProvisionCmd)
 	h.DeleteCmd = resolveHookCommandPath(repoRoot, h.DeleteCmd)
+	h.PauseCmd = resolveHookCommandPath(repoRoot, h.PauseCmd)
+	h.ResumeCmd = resolveHookCommandPath(repoRoot, h.ResumeCmd)
 	return &h
 }
 

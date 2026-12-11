@@ -30,6 +30,14 @@ func (m *Manager) restoreLostSession(key, repoID string, inst *session.Instance)
 	if inst == nil || !lostSessionWantsRestore(inst.LifecycleView()) {
 		return
 	}
+	// A paused — or mid-pause/resume — row's Lost verdict is not a restore
+	// door: af cut its transport deliberately, and the probe that read that
+	// deliberate absence cannot license a re-provision over the suspended
+	// workspace (#5571 W11). The pause machinery owns the row; only an op's
+	// EnsureRemoteAwake wakes it, and a kill's teardown ends it.
+	if inst.PauseTransitioning() || inst.IsPaused() {
+		return
+	}
 	// A row that still owes a preserved workspace (#5571 W8.6) is restored only by
 	// an explicit restore. Its refusals are decisions about work that may exist
 	// nowhere else (a workspace the host proved gone, an origin that cannot be

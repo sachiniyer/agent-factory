@@ -442,6 +442,55 @@ func dropExempted(procs []Process, exempt func(Process) bool) []Process {
 // and only one of them means the caller may stop looking.
 var ErrCPUUnknown = errors.New("proctree: cpu time is not readable for this process")
 
+// CPUTimeIncludingChildren returns the process's cumulative user+system CPU
+// time plus the CPU of children it already reaped — the kernel's
+// cutime+cstime, accumulated at wait() and therefore immune to the worker
+// vanishing between samples. The idle-pause probe wants it (#5571 W11): a
+// build that churns short-lived runners must not read quiet because each
+// runner died before the next sample — its CPU landed on the parent that
+// waited it, which is in the tree. On platforms with no children counters
+// the answer is the own-only value: the sum sees less there, never wrongly
+// more. ErrCPUUnknown marks the unmeasurable answer, same as CPUFraction.
+func CPUTimeIncludingChildren(p Process) (time.Duration, error) {
+	cpu, err := readCPUTimeWithChildren(p.PID)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %v", ErrCPUUnknown, err)
+	}
+	return cpu, nil
+}
+
+// ProcClock is one read of a process's lifetime identity and cumulative
+// CPU: StartID is the stable half of the (pid, StartID) pair — a pid
+// recycled between samples cannot impersonate the process that was
+// measured — and CPU is the including-children counter
+// CPUTimeIncludingChildren serves. Kids is the reaped-children component
+// alone (Linux cutime+cstime): it jumps exactly at wait(), which is how a
+// departed member's contribution is PROVEN folded into a parent's counted
+// reading rather than assumed. Platforms with no children counters leave
+// it zero — a fold there is never provable, and an unproven fold is never
+// suppressed. On Linux a zombie still answers: its stat persists and its
+// clock is final, which is exactly how "exited but not yet reaped" is
+// told apart from "gone" — the former's CPU has not folded into its
+// parent.
+type ProcClock struct {
+	StartID uint64
+	CPU     time.Duration
+	Kids    time.Duration
+}
+
+// CPUClock reads pid's identity and including-children CPU in one shot —
+// the idle-pause probe's per-member clock AND its zombie check. On
+// platforms whose identity read refuses a zombie the zombie answers
+// unknown: the caller treats it as already reaped, never as invented work.
+// ErrCPUUnknown marks the unmeasurable answer, same as CPUFraction.
+func CPUClock(p Process) (ProcClock, error) {
+	c, err := readCPUClock(p.PID)
+	if err != nil {
+		return ProcClock{}, fmt.Errorf("%w: %v", ErrCPUUnknown, err)
+	}
+	return c, nil
+}
+
 // CPUFraction returns the process's lifetime-average CPU usage as a fraction
 // of one core (1.0 = a full core since it started), plus its age in seconds.
 // A brand new process (age < 1s) reports 0 to avoid a noisy division.

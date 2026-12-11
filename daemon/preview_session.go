@@ -66,7 +66,25 @@ func (s *controlServer) PreviewSession(req PreviewSessionRequest, resp *PreviewS
 		return fmt.Errorf("session %q is being deleted", req.ID)
 	case instance.IsArchived():
 		return fmt.Errorf("session %q is archived; restore it to preview it", req.ID)
-	case !instance.Started():
+	case !instance.Started() && !instance.PauseTransitioning():
+		return fmt.Errorf("session %q is not running; restore or start it to preview it", req.ID)
+	}
+	// Resume a paused row before the capture (#5571 W11): preview is one of
+	// the ops that wakes the session rather than one that may ride a suspended
+	// one — and it must run before the Started check and the agent-tab
+	// lookup: a reloaded paused row is inert with an empty roster, and the
+	// rebind is what marks it started and materializes its tabs. The wake is
+	// a mutation riding a read-admitted route, so during upgrade probation it
+	// takes mutation admission's answer instead.
+	if instance.PauseTransitioning() && m.lifecycle != nil {
+		if aerr := m.lifecycle.mutationAdmissionError(); aerr != nil {
+			return aerr
+		}
+	}
+	if err := m.ensureRemoteAwake(repoID, instance); err != nil {
+		return err
+	}
+	if !instance.Started() {
 		return fmt.Errorf("session %q is not running; restore or start it to preview it", req.ID)
 	}
 	tabID := ""

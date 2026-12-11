@@ -235,32 +235,100 @@ func parseStat(pid int, data []byte) (Process, int, error) {
 // readCPUTime returns pid's cumulative user+system CPU from /proc/<pid>/stat
 // fields 14 and 15.
 func readCPUTime(pid int) (time.Duration, error) {
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	u, s, _, _, err := readCPUTimes(pid)
 	if err != nil {
 		return 0, err
 	}
+	return ticksToDuration(u + s), nil
+}
+
+// readCPUTimeWithChildren adds pid's cutime and cstime (fields 16 and 17): the
+// CPU the kernel folded into this process at wait() for children it already
+// reaped — immune to a worker exiting between samples, which is the caller
+// CPUTimeIncludingChildren serves.
+func readCPUTimeWithChildren(pid int) (time.Duration, error) {
+	u, s, cu, cs, err := readCPUTimes(pid)
+	if err != nil {
+		return 0, err
+	}
+	return ticksToDuration(u + s + cu + cs), nil
+}
+
+// readCPUClock is readCPUTimeWithChildren plus the starttime in the same
+// /proc/<pid>/stat parse — and unlike parseStat it does NOT filter zombies:
+// a zombie's stat still answers and its clock is final, which is exactly
+// the "exited but unreaped" evidence the idle-pause probe needs.
+func readCPUClock(pid int) (ProcClock, error) {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return ProcClock{}, err
+	}
 	close_ := bytes.LastIndexByte(data, ')')
 	if close_ < 0 || close_+2 > len(data) {
-		return 0, fmt.Errorf("malformed stat for pid %d", pid)
+		return ProcClock{}, fmt.Errorf("malformed stat for pid %d", pid)
 	}
 	fields := strings.Fields(string(data[close_+2:]))
-	// stat field N lives at fields[N-3]; 14 is utime and 15 is stime.
+	// stat field N lives at fields[N-3]: 14 utime, 15 stime, 16 cutime,
+	// 17 cstime, 22 starttime.
 	const (
-		idxUtime = 14 - 3
-		idxStime = 15 - 3
+		idxUtime  = 14 - 3
+		idxStime  = 15 - 3
+		idxCutime = 16 - 3
+		idxCstime = 17 - 3
+		idxStart  = 22 - 3
 	)
-	if len(fields) <= idxStime {
-		return 0, fmt.Errorf("truncated stat for pid %d", pid)
+	if len(fields) <= idxStart {
+		return ProcClock{}, fmt.Errorf("truncated stat for pid %d", pid)
 	}
-	utime, err := strconv.ParseUint(fields[idxUtime], 10, 64)
+	var u, s, cu, cs, start uint64
+	for idx, dst := range map[int]*uint64{
+		idxUtime: &u, idxStime: &s, idxCutime: &cu, idxCstime: &cs, idxStart: &start,
+	} {
+		if *dst, err = strconv.ParseUint(fields[idx], 10, 64); err != nil {
+			return ProcClock{}, fmt.Errorf("bad stat field %d for pid %d: %w", idx+3, pid, err)
+		}
+	}
+	return ProcClock{StartID: start, CPU: ticksToDuration(u + s + cu + cs), Kids: ticksToDuration(cu + cs)}, nil
+}
+
+func readCPUTimes(pid int) (utime, stime, cutime, cstime uint64, err error) {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
-		return 0, fmt.Errorf("bad utime for pid %d: %w", pid, err)
+		return 0, 0, 0, 0, err
 	}
-	stime, err := strconv.ParseUint(fields[idxStime], 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("bad stime for pid %d: %w", pid, err)
+	close_ := bytes.LastIndexByte(data, ')')
+	if close_ < 0 || close_+2 > len(data) {
+		return 0, 0, 0, 0, fmt.Errorf("malformed stat for pid %d", pid)
 	}
-	return time.Duration(float64(utime+stime) / clkTck * float64(time.Second)), nil
+	fields := strings.Fields(string(data[close_+2:]))
+	// stat field N lives at fields[N-3]; 14 is utime, 15 stime, 16 cutime,
+	// 17 cstime.
+	const (
+		idxUtime  = 14 - 3
+		idxStime  = 15 - 3
+		idxCutime = 16 - 3
+		idxCstime = 17 - 3
+	)
+	if len(fields) <= idxCstime {
+		return 0, 0, 0, 0, fmt.Errorf("truncated stat for pid %d", pid)
+	}
+	if utime, err = strconv.ParseUint(fields[idxUtime], 10, 64); err != nil {
+		return 0, 0, 0, 0, fmt.Errorf("bad utime for pid %d: %w", pid, err)
+	}
+	if stime, err = strconv.ParseUint(fields[idxStime], 10, 64); err != nil {
+		return 0, 0, 0, 0, fmt.Errorf("bad stime for pid %d: %w", pid, err)
+	}
+	if cutime, err = strconv.ParseUint(fields[idxCutime], 10, 64); err != nil {
+		return 0, 0, 0, 0, fmt.Errorf("bad cutime for pid %d: %w", pid, err)
+	}
+	if cstime, err = strconv.ParseUint(fields[idxCstime], 10, 64); err != nil {
+		return 0, 0, 0, 0, fmt.Errorf("bad cstime for pid %d: %w", pid, err)
+	}
+	return utime, stime, cutime, cstime, nil
+}
+
+func ticksToDuration(ticks uint64) time.Duration {
+	return time.Duration(float64(ticks) / clkTck * float64(time.Second))
 }
 
 // readUID returns the uid owning pid, from the ownership of its /proc

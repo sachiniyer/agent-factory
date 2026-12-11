@@ -26,6 +26,13 @@ const relayTransportIdleTimeout = 30 * time.Second
 // a session restored onto a new runtime is reached on its new connection rather
 // than the torn-down one.
 func (m *Manager) relayTransport(instance *session.Instance, repoID, title string) (*http.Transport, error) {
+	// Resume a paused row before its relay is resolved (#5571 W11): serving a
+	// loopback web tab is an op that wakes the session, and the dialer this
+	// returns re-resolves AgentServer per dial — so it rides the live server
+	// the resume installs without a rebind here.
+	if err := m.ensureRemoteAwake(repoID, instance); err != nil {
+		return nil, err
+	}
 	if _, ok := instance.AgentServer().(session.LoopbackRelayer); !ok {
 		return nil, fmt.Errorf("this session's workspace is off-box and its runtime has no port relay, so a loopback web tab cannot be served (a daemon-host port would be the wrong machine)")
 	}

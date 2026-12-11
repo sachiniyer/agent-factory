@@ -426,6 +426,15 @@ type Manager struct {
 	// settles Lost once they are durable. Guarded by m.mu; entries are dropped the
 	// moment a probe succeeds.
 	remoteLossStates map[string]*remoteLossState
+	// resumingAnnounced is the edge memory for the sweep's resuming-state
+	// publish (#5571 W11): the sweep skips transitioning rows entirely, so a
+	// row mid-resume is otherwise silent for minutes — but publishing every
+	// tick would spam the events plane. One publish per transition edge, keyed
+	// by daemon instance key; ensureRemoteAwake clears it when the transition
+	// completes so a later pause/resume cycle re-announces. Rows removed by a
+	// kill leave only the dead flag — the sweep never iterates them, so the
+	// edge can never land over a tombstone. Guarded by m.mu.
+	resumingAnnounced map[string]bool
 	// instanceOpLocks serializes the mutually-exclusive per-session
 	// operations — kill teardown and Lost-recovery — by daemon instance key.
 	// killsInFlight alone is a point-in-time signal; this lock is what makes

@@ -79,6 +79,16 @@ func (m *Manager) persistKillTombstone(repoID string, instance *session.Instance
 	// true). A commit point another writer can silently roll back is not one.
 	repoStartLock := m.startLockForRepo(repoID)
 	repoStartLock.Lock()
+	// The row-write lock joins the hold: the pause/resume checkpoints
+	// (#5571 W11) snapshot and persist under it WITHOUT the start lock, so a
+	// tombstone written only under the start lock could be overtaken by a
+	// pause callback that snapshotted userKilled=false — erasing the commit
+	// point on disk. Row-write is the innermost leaf, so taking it inside
+	// the start lock is the documented direction; the snapshot, the write,
+	// AND the in-memory mark all live inside it now, so a serialized pause
+	// write either lands before (and this write wins) or reads the mark.
+	rowLock := m.rowWriteLockForRepo(repoID)
+	rowLock.Lock()
 	// The SNAPSHOT is taken under the lock too, not just the mark. Reading it
 	// outside would leave the same window one step earlier: a poll could persist
 	// between the read and this acquire, and our write would clobber its record with
@@ -96,6 +106,7 @@ func (m *Manager) persistKillTombstone(repoID string, instance *session.Instance
 	if err == nil && instance != nil {
 		instance.MarkUserKilled()
 	}
+	rowLock.Unlock()
 	repoStartLock.Unlock()
 	if err != nil {
 		m.warn().Printf("failed to persist kill tombstone for %q: %v", d.Title, err)

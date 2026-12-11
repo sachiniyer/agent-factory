@@ -187,7 +187,7 @@ func streamDialErrorDetail(resp *http.Response) string {
 // ownership state of whichever pane happened to render before it.
 func (c *Client) PreviewSnapshot(req daemon.PreviewRequest) (daemon.PreviewResponse, error) {
 	var resp daemon.PreviewResponse
-	if err := c.call("Preview", req, &resp); err != nil {
+	if err := c.callCtxMin(context.Background(), resumeAwareFloor(), "Preview", req, &resp); err != nil {
 		return daemon.PreviewResponse{}, err
 	}
 	return resp, nil

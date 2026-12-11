@@ -512,6 +512,28 @@ func TestHookReapAnsweredErrorIsKnownStateAndLatches(t *testing.T) {
 		"an answered-error reap latches — delete_cmd is not re-run")
 }
 
+// TestHookReapUnlatchReRunsDeleteAfterResume is the kill-mid-resume guarantee
+// (#5571 W11): a latch from the FIRST teardown is stale the moment resume_cmd
+// revives the host, so the compensation teardown must reach delete_cmd again —
+// a replayed "already deleted" answer would leave the revived sandbox running
+// unowned.
+func TestHookReapUnlatchReRunsDeleteAfterResume(t *testing.T) {
+	shrinkHookTimeouts(t, 5*time.Second, 5*time.Second)
+	h := newHookState(t, "exit 0\n", "exit 0\n")
+	p := newHookProvisioner(h, "resume revive unlatch")
+	p.launchStarted = true
+
+	require.NoError(t, p.reap())
+	assert.Equal(t, 1, h.deleteRunCount(t), "the kill's delete_cmd ran")
+	require.NoError(t, p.reap())
+	assert.Equal(t, 1, h.deleteRunCount(t), "the latch replays the first answer")
+
+	p.unlatchReap()
+	require.NoError(t, p.reap())
+	assert.Equal(t, 2, h.deleteRunCount(t),
+		"a teardown after a proven resume reaches the provider again")
+}
+
 // TestHookProvisionFailureWithReapTimeoutPreservesUnknownSentinel locks #2529
 // review P3-a: when provisioning fails AND the reap then times out, the provision
 // error must keep reapErr's ErrWorkspaceStateUnknown sentinel classifiable

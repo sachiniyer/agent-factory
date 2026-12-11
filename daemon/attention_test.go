@@ -12,6 +12,48 @@ import (
 	"github.com/sachiniyer/agent-factory/session"
 )
 
+// TestSetAttentionSerializesWithTheRowWriteLock is the #5571 W11 finding on
+// the metadata-writer side: the pause/resume checkpoints snapshot and persist
+// under the repo row-write lock ALONE, so a SetAttention whose snapshot ran
+// before a pause commit but persisted after it would overwrite the durable
+// marker — a suspended host reloading as an unmarked Lost row nothing resumes.
+//
+// The fix must put the whole-row snapshot+persist under that same lock. The
+// deterministic check is the blocking itself: hold the row lock and the
+// mutation cannot reach its write.
+//
+// PRE-FIX BEHAVIOR THIS REPRODUCES: SetAttention took only opLock+startLock,
+// so its persist completed while the row lock was held.
+func TestSetAttentionSerializesWithTheRowWriteLock(t *testing.T) {
+	backend := &raceBackend{}
+	manager, repoID, _ := installRaceBackend(t, backend, "attn-rowlock")
+
+	rowLock := manager.rowWriteLockForRepo(repoID)
+	rowLock.Lock()
+
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := manager.SetAttention(SetAttentionRequest{
+			Title: "attn-rowlock", RepoID: repoID, Reason: "needs you",
+		})
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		rowLock.Unlock()
+		t.Fatalf("SetAttention persisted while a pause checkpoint held the row lock (err=%v): "+
+			"its whole-row write is not serialized against pause/resume checkpoints, so a stale "+
+			"unpaused payload can land after the marker", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	rowLock.Unlock()
+	if err := <-done; err != nil {
+		t.Fatalf("SetAttention: %v", err)
+	}
+}
+
 func TestIsTypedInputIgnoresTerminalReplies(t *testing.T) {
 	cases := map[string]bool{
 		"a":                        true,

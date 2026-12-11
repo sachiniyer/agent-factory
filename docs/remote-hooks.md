@@ -149,6 +149,12 @@ backend = "hook"
 # One of provision_cmd (preferred) or launch_cmd — see above.
 provision_cmd = "./.agent-factory/hooks/provision.sh"
 delete_cmd = "./.agent-factory/hooks/delete.sh"
+
+# Optional idle pause — see "Idle pause" below. Both scripts or neither;
+# pause_after defaults to "15m" once pause_cmd is set, and "0" disables.
+pause_cmd = "./.agent-factory/hooks/pause.sh"
+resume_cmd = "./.agent-factory/hooks/resume.sh"
+pause_after = "15m"
 ```
 
 (The in-repo file may also be named `config.json` for compatibility with older `af` versions — see [configuration.md](configuration.md#in-repo-file-name-configtoml-or-configjson). The JSON block further down this page is `launch_cmd` **output**, not config.)
@@ -316,12 +322,49 @@ That command is shell-quoted and safe to paste as-is, whatever your `delete_cmd`
 
 The same warning is logged whenever `delete_cmd` fails on a kill or an archive, where the sandbox certainly did exist.
 
+### Idle pause: pause_cmd and resume_cmd
+
+Providers' own idle auto-pause is unreliable for af sessions: once a sandbox sits on a VPN, its keepalive traffic counts as use and the provider never suspends it. So af decides idleness itself and calls your `pause_cmd` explicitly. Setting `pause_cmd` opts the repo's hook sessions into it; **both** `pause_cmd` and `resume_cmd` are required together — `pause_cmd` without `resume_cmd` is a config error, since a session af can suspend but never wake is a session it has lost.
+
+Both scripts take the same `--name <slug>` argument as `delete_cmd`, write progress to **stderr**, and exit 0 on success. `pause_cmd` puts the machine to sleep however your provider does it; **`resume_cmd` must not exit 0 until the host is reachable again** — af dials it immediately after, and a resume that reports early is a resume that fails. Memory, processes, and files surviving the pause is the provider's contract, and every mainstream suspend implementation keeps them.
+
+**What af does around the scripts.** When the idle verdict (below) lands, af first records the session **paused** on disk — the durable intent precedes every destructive step, so a daemon death mid-suspend can never strand a suspended host behind an unmarked row — *then* quiesces the session (stops its own probes and keepalives, closes the PTY brokers and relays, and shuts the ssh tunnel a `provision_cmd` session rides), then runs `pause_cmd`. A paused row is never probed and never reported lost; it sleeps until something needs it. Any operation that reaches for the remote — attach, preview, send-prompt, a tab create or close, task or mail delivery, handoff, restore, archive — first waits out any transition in flight, then runs `resume_cmd`, rebuilds the transport, and proceeds. Concurrent callers share one resume; the row shows `resuming` in the interim. **Kill is the exception**: `delete_cmd` closes a paused host without waking it — so a delete script that health-checks or drains the host before destroying it must tolerate (or first wake) a suspended machine; af deliberately never resumes for a kill.
+
+**`pause_after`** is the quiet window the idle verdict must hold for, end to end: it defaults to `"15m"` when `pause_cmd` is set, and **only an explicit `"0"` disables pausing** — leaving the key unset does not turn the feature off. The verdict is deliberately strict — every one of these must hold continuously for the window:
+
+- the agent is idle by af's own detection (Ready, not working). Agents af has no in-turn indicator for must instead *show* provable awaiting-input evidence when the window closes: aider's bare `> ` line at the pane tail, or codex/devin's composer with no in-flight row beside it — a silent mid-turn wait draws neither. An agent with no provable idle evidence (gemini, custom programs) is **never auto-paused**;
+- no client is attached or streaming any tab (TUI attach, web pane, terminal or shell tab, VS Code relay, web tab proxy);
+- no af operation has targeted the session (send-prompt, preview, tab ops, task or mail delivery, handoff);
+- the remote process tree is quiet — CPU below a small threshold across the whole window, measured by the agent-server over the panes plus the subtrees it supervises outside them (code-server and its language servers, debug sessions, and integrated-terminal builds). **If CPU cannot be measured af does not pause**, so a running build or test always wins — including one still running in the VS Code terminal after its tab closes. Two blind spots are worth knowing: on **macOS-hosted sandboxes** the kernel gives no reaped-children accounting, so a build whose workers are born and die entirely inside `pause_after` can measure as quiet; and work that self-daemonizes out of any af-visible parentage (`setsid` + reparent, `docker compose` containers, `systemd-run`, supervisor-managed daemons) is invisible to the walk from userspace;
+- no provision, restore, handoff, archive, kill, or pause/resume transition is in flight.
+
+Any leg that flickers restarts the window. If `pause_cmd` fails af reconnects the transport and leaves the session running, with a warning in the log — a failed pause is a stayed-awake session, never a stuck one. A `resume_cmd` that exhausts its timeout surfaces an actionable error to the operation that asked; the session stays paused for the next attempt.
+
+**`launch_cmd` sessions pause too.** For `provision_cmd` sessions af owns the transport and closes it for you; for `launch_cmd` the transport is yours — af drops its client connections and re-proves the endpoint's liveness after `resume_cmd`, but a tunnel your launch script backgrounded keeps running while the host sleeps (it is a local process, so this is usually correct; if yours should die with the host, have `pause_cmd` kill it and `resume_cmd` restart it).
+
+```bash
+#!/usr/bin/env bash
+# pause.sh — suspend the sandbox; exit 0 once the provider confirms it sleeps.
+while [[ $# -gt 0 ]]; do case $1 in --name) NAME="$2"; shift 2 ;; *) shift ;; esac; done
+myprovider suspend "$NAME" --wait >&2
+```
+
+```bash
+#!/usr/bin/env bash
+# resume.sh — wake the sandbox; exit 0 ONLY once ssh/agent-server answers again.
+while [[ $# -gt 0 ]]; do case $1 in --name) NAME="$2"; shift 2 ;; *) shift ;; esac; done
+myprovider resume "$NAME" --wait >&2   # cold workers can take minutes — see timeouts
+myprovider wait-healthy "$NAME" >&2
+```
+
 ### Script timeouts
 
 | Script | Budget |
 |---|---|
 | `launch_cmd` | 5 minutes |
 | `delete_cmd` | 60 seconds |
+| `pause_cmd` | 2 minutes |
+| `resume_cmd` | 10 minutes |
 
 A script that exceeds its budget is killed and the operation fails.
 

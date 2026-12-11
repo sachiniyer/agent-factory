@@ -446,6 +446,81 @@ func IsWorkingContent(content, agent string) bool {
 	}
 }
 
+// AwaitingInputContent reports whether the captured pane shows POSITIVE
+// evidence that the given agent is between turns and blocked on input — the
+// counterpart of IsWorkingContent for agents that draw no in-turn indicator
+// (#5571 W11 lifecycle review). The idle-pause evaluator asks it of EVERY
+// agent (#8317): the liveness verdict is a cached read that a capture race
+// or an undrawn indicator can leave stale through a whole tool call, so the
+// agent's own between-turns frame must be on screen for a pause to proceed —
+// never pause on absence of evidence.
+//
+// aider's evidence is its input prompt at the pane tail: aider is a stdio
+// REPL, so a bare "> " cursor line is drawn only while it blocks on input —
+// mid-turn the tail is streamed output or tool text. Tailing the last
+// non-blank line (not a whole-pane substring like isReadyContent's) is the
+// strictness: scrollback above keeps its old prompts harmlessly, while an
+// echo of the submitted prompt is never the LAST line once output follows.
+//
+// codex's and devin's evidence is subtler because their input frames are NOT
+// turn-exclusive — the "›"/"❭" composer is drawn while a turn runs (queued
+// input is accepted). What separates between-turns from mid-turn is the
+// in-flight chrome that accompanies the composer only during a turn —
+// codex's "• Working (Ns • esc to interrupt)" or older bare hint, devin's
+// "Thinking · Ns (esc twice to interrupt)". So: the agent's ready frame AND
+// no submitted-turn indicator on screen. A stale Working row still answers
+// busy — the safe direction (#5571 W11 lifecycle review).
+//
+// claude, opencode and amp are the same shape: their composer/frame stays
+// drawn while a turn runs, so presence alone cannot answer — between-turns
+// is the frame PLUS the absence of the in-turn chrome isWorkingContent
+// matches. An agent mid permission dialog replaces the composer outright —
+// no frame pair, no provable idle frame, refuse (the turn is parked
+// mid-flight, not awaiting the next prompt). Agents with no provable idle
+// frame — gemini and every unknown program — answer false.
+func AwaitingInputContent(content, agent string) bool {
+	switch agent {
+	case tmux.ProgramCodex, tmux.ProgramDevin:
+		return isReadyContent(content, agent) && !submittedTurnContent(content, agent)
+	case tmux.ProgramClaude:
+		lines := strings.Split(paneAnsiEscape.ReplaceAllString(content, ""), "\n")
+		if _, _, ok := claudeComposer(lines); !ok {
+			return false
+		}
+		return !isClaudeWorkingContent(content)
+	case tmux.ProgramOpencode:
+		lines, ruleIdx, ok := opencodeFrameLines(content)
+		if !ok {
+			return false
+		}
+		for _, line := range lines[ruleIdx+1:] {
+			if opencodeWorkingIndicator.MatchString(line) {
+				return false
+			}
+		}
+		return true
+	case tmux.ProgramAmp:
+		rule, ok := ampFrameBottomRule(content)
+		if !ok {
+			return false
+		}
+		return !ampWorkingIndicator.MatchString(rule)
+	case tmux.ProgramAider:
+	default:
+		return false
+	}
+	plain := paneAnsiEscape.ReplaceAllString(content, "")
+	lines := strings.Split(plain, "\n")
+	for j := len(lines) - 1; j >= 0; j-- {
+		line := strings.TrimRight(lines[j], " \t")
+		if line == "" {
+			continue
+		}
+		return line == ">"
+	}
+	return false
+}
+
 // isDocTrustPrompt reports whether content shows the documentation-link trust
 // dialog shared by aider/gemini (and surfaced by claude).
 //

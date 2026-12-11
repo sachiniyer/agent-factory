@@ -140,7 +140,10 @@ func (p *sandboxProvisioner) openTunnel(remoteAddr string) (string, error) {
 	// a StopAllSandboxTunnels stop can never interleave between a born child
 	// and its publication — and a child born after that stop already ran is
 	// killed by its own spawner rather than left registered to nothing.
-	child, err := p.provisionTunnelChild()
+	p.reapMu.Lock()
+	pausedCh := p.pausedChanLocked()
+	p.reapMu.Unlock()
+	child, err := p.provisionTunnelChild(pausedCh)
 	if err != nil {
 		return "", fmt.Errorf("backend=%s: starting the ssh tunnel failed: %w", p.label(), err)
 	}

@@ -25,9 +25,10 @@ func reattachProvisioner(b Backend) *sandboxProvisioner {
 	case *sshBackend:
 		p = be.provisioner
 	case *HookBackend:
-		// The provision_cmd lane's workspace (#5571 hook lane): only a record
-		// that persisted the account-sync half carries this — a launch_cmd or
-		// accountless hook backend answers nil, exactly as before.
+		// The provision_cmd lane's transport (#5571 W11): any record that
+		// persisted the machine + session dir restores this — account rows
+		// and accountless ones alike, the latter so a paused row's resume
+		// can re-dial. A launch_cmd or pre-field record answers nil.
 		p = be.sandbox
 	}
 	if p == nil || p.tokenRef == "" || p.remoteAddr == "" || p.sessionDir == "" || p.sshCmd == "" {
@@ -48,6 +49,26 @@ func reattachProvisioner(b Backend) *sandboxProvisioner {
 // loader produced it (inert, Lost), so a later attempt or the existing
 // restore path still works. ErrReattachIneligible means nothing was tried.
 func (i *Instance) ReattachSandbox() error {
+	i.mu.Lock()
+	paused := i.paused != nil || i.pausing || i.resuming
+	i.mu.Unlock()
+	if paused {
+		// A paused row is NOT an unbound one that needs a transport — its
+		// transport was cut deliberately, and only an op-driven resume
+		// (EnsureRemoteAwake → rebindHookTransport → reattachSandbox) may
+		// rebuild it. Letting the restart sweep dial a suspended host would
+		// stall on ssh's connect timeout AND could bind a live client over
+		// the pause marker if an external actor woke it.
+		return ErrReattachIneligible
+	}
+	return i.reattachSandbox()
+}
+
+// reattachSandbox is the shared reattach body: the startup sweep reaches it
+// through ReattachSandbox's eligibility check, and the idle-pause resume
+// reaches it directly — a paused row is BY DEFINITION unbound with its
+// teardown retained, which is what the eligibility check below requires.
+func (i *Instance) reattachSandbox() error {
 	i.mu.Lock()
 	b := i.backend
 	// A startup-unknown row is inert and ineligible — except when it carries an

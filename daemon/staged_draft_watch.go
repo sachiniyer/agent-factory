@@ -389,8 +389,17 @@ func (m *Manager) raiseStagedDraftAttention(repoID string, instance *session.Ins
 	if err != nil {
 		return false // the session moved out of a live, attention-eligible state
 	}
+	// Snapshot and persist under the repo row-write lock, the innermost
+	// leaf — the pause/resume checkpoints (#5571 W11) write under that lock
+	// alone, so a snapshot taken before a pause commit could land after it
+	// and erase the durable marker: a suspended host reloading as an
+	// unmarked Lost row nothing can resume.
+	rowLock := m.rowWriteLockForRepo(repoID)
+	rowLock.Lock()
 	data := instance.ToInstanceData()
-	if err := persistInstanceData(repoID, data); err != nil {
+	err = persistInstanceData(repoID, data)
+	rowLock.Unlock()
+	if err != nil {
 		instance.RestoreAttention(previous)
 		m.warn().Printf("session %q: could not persist the staged-draft attention flag: %v", instance.Title, err)
 		return false
