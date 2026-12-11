@@ -788,6 +788,41 @@ func TestSandboxAddNeverShadowsAnOperatorTask(t *testing.T) {
 	assert.Equal(t, 1, count, "exactly one task owns the id")
 }
 
+// An operator-authored task rewritten by a sandbox keeps honest spawn
+// provenance (Codex P1 on the rewrite path): an executable edit — a new
+// prompt, a cleared target — makes the sandbox the creator of whatever the
+// task then spawns, so a hook-backend project's licence verdict applies to it
+// exactly as a direct create's does. Left at the row's original owner, the
+// spawned session would record operator-created and launder a credentialed
+// hook create an ineligible caller is refused outright. Metadata edits keep
+// the original author: they change no launchable content.
+func TestSandboxUpdateTaskRestampsOwnerOnExecutableEdits(t *testing.T) {
+	f := newScopeFixture(t)
+	require.NoError(t, task.AddTask(task.Task{
+		ID: "t-op", Prompt: "operator prompt", CronExpr: "0 * * * *", ProjectPath: f.me.Path, RepoID: f.repoA,
+	}))
+
+	update := func(body string) *task.Task {
+		code, out := f.call(t, f.secret, "/v1/UpdateTask", body)
+		require.Equal(t, http.StatusOK, code, out)
+		stored, err := task.GetTask("t-op")
+		require.NoError(t, err)
+		return stored
+	}
+
+	stored := update(`{"id":"t-op","update":{"name":"renamed","cron_expr":"5 * * * *","enabled":true}}`)
+	assert.Empty(t, stored.SandboxOwner, "metadata edits keep the operator's authorship")
+
+	stored = update(`{"id":"t-op","update":{"prompt":"sandbox prompt"}}`)
+	assert.Equal(t, f.me.ID, stored.SandboxOwner,
+		"the executable edit re-stamps the task's spawn provenance to the caller")
+	assert.Equal(t, "sandbox prompt", stored.Prompt)
+
+	stored = update(`{"id":"t-op","update":{"target_session":""}}`)
+	assert.Equal(t, f.me.ID, stored.SandboxOwner,
+		"clearing the target — turning delivery into spawn-per-run — is executable too")
+}
+
 // A send the scoped route authorized is still pinned to the authorized ID:
 // sandboxSessionGuard re-verifies under the send's op lock that the instance it
 // is about to type into is the one the authorization resolved — a session

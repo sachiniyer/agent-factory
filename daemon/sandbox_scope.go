@@ -718,6 +718,19 @@ func (s *controlServer) updateTaskScoped(ctx context.Context, req UpdateTaskRequ
 		return err
 	}
 	req.Update.ProjectPath = nil
+	// An executable edit — what a run launches (prompt, watch_cmd), where it
+	// lands (target_session, host), or what governs the session it spawns
+	// (program, on_complete) — makes the sandbox the spawn's creator. Left at
+	// the row's original owner, an operator task rewritten by a sandbox would
+	// stamp operator-created onto a session the sandbox authored: in a
+	// hook-backend project under the licence, a credentialed create the
+	// caller's own direct create refuses would sail through the spawn (Codex
+	// P1). Metadata edits — name, cron schedule, enabled, the caps — change
+	// no launchable content and keep the original author.
+	if u := req.Update; u.Prompt != nil || u.WatchCmd != nil || u.TargetSession != nil ||
+		u.Host != nil || u.Program != nil || u.OnComplete != nil {
+		req.Update.SandboxOwner = &owner
+	}
 	req.Expect = task.ExpectProject(existing)
 	req.Actor = fmt.Sprintf("sandbox session %s", owner)
 	if testHookSandboxRemoveAfterPrecheck != nil {
