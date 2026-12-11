@@ -3,8 +3,8 @@ package session
 import (
 	"fmt"
 
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/session/git"
-	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
 // ToInstanceData converts an Instance to its serializable form
@@ -40,6 +40,7 @@ func (i *Instance) toInstanceDataLocked() InstanceData {
 		CallbackUnavailable:      i.callbackUnavailable,
 		AgentConfigSkipped:       append([]string(nil), i.agentConfigSkipped...),
 		SetupHookFailed:          i.setupHookFailed,
+		RemoteEnv:                append([]remoteenv.Entry(nil), i.remoteEnvEntries...),
 		LostRestoreFailure:       cloneLostRestoreFailure(i.lostRestoreFailure),
 		LostRestoreWait:          cloneLostRestoreWait(i.lostRestoreWait),
 		KillNeedsOperator:        cloneKillNeedsOperator(i.killNeedsOperator),
@@ -522,6 +523,7 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 		callbackUnavailable:    data.CallbackUnavailable,
 		agentConfigSkipped:     append([]string(nil), data.AgentConfigSkipped...),
 		setupHookFailed:        data.SetupHookFailed,
+		remoteEnvEntries:       append([]remoteenv.Entry(nil), data.RemoteEnv...),
 		lostRestoreFailure:     lostRestoreFailureFromData(data.LostRestoreFailure),
 		lostRestoreWait:        lostRestoreWaitFromData(data.LostRestoreWait),
 		killNeedsOperator:      cloneKillNeedsOperator(data.KillNeedsOperator),
@@ -992,8 +994,3 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 
 	return instance, nil
 }
-
-// restoreTmuxSession constructs a tmux session for an exact persisted name. It
-// is a package var (not a direct call) so restore-survival tests can inject
-// mock-backed sessions and stay hermetic; production uses the real constructor.
-var restoreTmuxSession = tmux.NewTmuxSessionFromSanitizedName

@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
@@ -821,10 +822,15 @@ func credentialMountImagePATH(imageEnv []string) string {
 // pin an incomplete count forward requires.
 func (p *dockerProvisioner) containerEnvironmentNames() []string {
 	source := os.Environ()
+	// #8236: make every injected name look present so DockerForwardNames emits
+	// its bare `-e NAME` — a file-sourced name is absent from the daemon's
+	// environment but still travels, resolving to the injected pair
+	// dockerRunEnvironment overlays onto the run env. Values stay out of argv.
+	source = remoteenv.Overlay(source, p.spec.InjectedEnv)
 	names := sessionenv.DockerForwardNames(source, p.agentName(), p.spec.SessionEnvPassthrough)
 	// A forwarded proxy spelling claims its case twin too: emit the twin so the
 	// image's value for it cannot survive (the twin resolves to the forwarded
-	// value through dockerEnvironment's synthesized entries). Scoped to the
+	// value through dockerRunEnvironment's synthesized entries). Scoped to the
 	// credential-mount path — on the account path the same rule lands at the
 	// account boundary instead, where applyAccount reseats the absent twin to
 	// the forwarded spelling's value (#7665), and a plain session's env stays

@@ -166,7 +166,7 @@ func TestProvisionPreambleCarriesEveryAfEmission(t *testing.T) {
 		ambientVals := map[string]string{}
 		var ambient []string
 		// af's own keep literals outrank the -e entry for the same name
-		// — the keep args sit ahead in `env -i` and the emission leg
+		// — the literals sit in `env -i`'s argv and the emission leg
 		// skips them — so an af -e for a pinned name resolves the pin's
 		// value, which is also af's own. Which literal actually stands is
 		// claim-dependent (a claimed GIT_CONFIG_SYSTEM suppresses the
@@ -177,8 +177,8 @@ func TestProvisionPreambleCarriesEveryAfEmission(t *testing.T) {
 			var head string
 			for _, clause := range strings.Split(
 				mirror.trustPathUnpinnedScript("true"), "; ") {
-				if h, ok := strings.CutPrefix(clause, "set -- env -i "); ok {
-					head = h
+				if i := strings.Index(clause, "exec env -i "); i >= 0 {
+					head = clause[i+len("exec env -i "):]
 					break
 				}
 			}

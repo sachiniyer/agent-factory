@@ -86,7 +86,7 @@ token and no login screen.
     ---
 
     A named credential home for an agent, so a session runs as a specific
-    Claude, Codex, or Gemini login instead of your ambient one.
+    Claude, Codex, Gemini, or Devin login instead of your ambient one.
 
     [:octicons-arrow-right-24: Accounts and usage limits](usage-limits.md)
 

@@ -57,9 +57,12 @@ var agentCredentialFiles = map[string][]string{
 	// AMP_API_KEY (via session_env_passthrough) is the only way in.
 	tmux.ProgramAmp:      {".local/share/amp/secrets.json"},
 	tmux.ProgramOpencode: {".local/share/opencode/auth.json"},
-	// devin is a cloud agent; config.json holds its settings but the session
-	// image ships no devin CLI, so this is a no-op until an image adds devin.
-	tmux.ProgramDevin: {".config/devin/config.json"},
+	// devin keeps its login in $XDG_DATA_HOME/devin/credentials.toml (devin
+	// 3000.17.16, internal/sessionenv/account_devin.go). ~/.config/devin/config.json
+	// is its SETTINGS file and carries no credential: with only that file present
+	// devin reports "Not logged in". The session image ships no devin CLI, so this
+	// is inert until an image adds it.
+	tmux.ProgramDevin: {".local/share/" + devinCredentialRel},
 }
 
 // The two volume modes an agent-credential bind mount can carry. Both are

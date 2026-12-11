@@ -369,7 +369,7 @@ func TestAccountsAddJSONRegistrationOnlyAgreesWithList(t *testing.T) {
 // catches the bug: an agent on the roster without a launch proof is
 // registration-only, so `add --json` must report registration_only:true — not
 // the uncomputed false the add path once emitted. No real agent is in that
-// state today (claude, codex, and gemini are all launch-proven), so the test
+// state today (claude, codex, gemini, and devin are all launch-proven), so the test
 // rosters a throwaway agent the way internal/sessionenv's own tests do.
 func TestAccountsAddJSONReportsRegistrationOnlyForUnprovenAgent(t *testing.T) {
 	restore := sessionenv.RosterUnprovenAgentForTest("probeagent", "PROBEAGENT_HOME",

@@ -215,6 +215,11 @@ var verbatimInstanceFields = map[string]string{
 	// labels beside it (From/To) are user-picked and redacted in redact.go.
 	"OffBoxSwapInFlight.SwapID": "crypto-random swap id minted by session.accountSwapID (#7793), never derived from user text; the account labels beside it are redacted",
 
+	// The injected-env provenance enum (#8236): af mints it from the fixed
+	// Source* constants in internal/remoteenv (currently "env"/"file"), never
+	// user text. The variable NAME beside it is operator-chosen and redacted.
+	"RemoteEnv[].Source": "bounded provenance enum (remoteenv.SourceEnv/SourceFile), af-minted; the operator-chosen Name beside it is redacted",
+
 	"Worktree.RelocationRecovery.CleanupGeneration":  "minted cleanup-generation token",
 	"Worktree.RelocationRecovery.CleanupLifecycle":   "bounded RelocationRecoveryState enum",
 	"Worktree.RelocationRecovery.MissingFencedState": "bounded RelocationRecoveryState enum",

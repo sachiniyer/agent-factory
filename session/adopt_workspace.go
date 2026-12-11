@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session/git"
 )
@@ -129,10 +130,16 @@ echo "PRESENT $wt"`, shellQuote(dir), shellQuote(branch), shellQuote(oldPID))
 }
 
 // parseAdoptVerdict reads the proof's output. gone is true only for an explicit
-// GONE; every unrecognised or partial output is an error, never a gone.
-func parseAdoptVerdict(out string) (worktree string, gone bool, err error) {
+// GONE; every unrecognised or partial output is an error, never a gone. The
+// PRESENT payload is protocol and is parsed raw — an injected value inside the
+// reported path (USER=alice → /home/alice/…) must reach adoptedWorktree intact —
+// while the verdict text the error arms embed is scrubbed first (#8236).
+func parseAdoptVerdict(out string, injected []remoteenv.Var) (worktree string, gone bool, err error) {
 	lines := strings.Split(strings.TrimSpace(out), "\n")
 	last := strings.TrimSpace(lines[len(lines)-1])
+	scrub := func(s string) string {
+		return string(remoteenv.ScrubInjectedValues([]byte(s), injected))
+	}
 	switch {
 	case last == "GONE":
 		return "", true, nil
@@ -143,11 +150,11 @@ func parseAdoptVerdict(out string) (worktree string, gone bool, err error) {
 		}
 		return wt, false, nil
 	case strings.HasPrefix(last, "RUNNING "):
-		return "", false, fmt.Errorf("the previous agent-server (pid %s) is still running over the preserved workspace; not starting a second one beside it", strings.TrimSpace(strings.TrimPrefix(last, "RUNNING ")))
+		return "", false, fmt.Errorf("the previous agent-server (pid %s) is still running over the preserved workspace; not starting a second one beside it", scrub(strings.TrimSpace(strings.TrimPrefix(last, "RUNNING "))))
 	case strings.HasPrefix(last, "OTHER "):
-		return "", false, errors.New(strings.TrimSpace(strings.TrimPrefix(last, "OTHER ")))
+		return "", false, errors.New(scrub(strings.TrimSpace(strings.TrimPrefix(last, "OTHER "))))
 	}
-	return "", false, fmt.Errorf("the host's answer about the preserved workspace was not understood: %q", last)
+	return "", false, fmt.Errorf("the host's answer about the preserved workspace was not understood: %q", scrub(last))
 }
 
 // adoptWorkspace verifies the preserved workspace and returns the worktree to
@@ -159,7 +166,11 @@ func (w *sandboxWorkspace) adoptWorkspace(timeout time.Duration) (string, error)
 	if err != nil {
 		return "", fmt.Errorf("cannot confirm the preserved workspace at %s (the host could not be asked: %s): %w", a.SessionDir, strings.TrimSpace(string(out)), err)
 	}
-	wt, gone, err := parseAdoptVerdict(string(out))
+	// The verdict text the refusals embed (RUNNING pid, OTHER detail, an
+	// ununderstood answer) is scrubbed inside parseAdoptVerdict; the PRESENT
+	// payload itself is protocol and must be parsed raw — an injected value
+	// in the reported path would otherwise corrupt adoptedWorktree (#8236).
+	wt, gone, err := parseAdoptVerdict(string(out), w.spec.InjectedEnv)
 	if gone {
 		return "", fmt.Errorf("%w: %s", ErrPreservedWorkspaceGone, a.SessionDir)
 	}
@@ -209,6 +220,21 @@ func (p *sandboxProvisioner) abandonAdoption(cause error) error {
 	if p.account != nil {
 		if aerr := p.account.teardownAccount(sshShortStepTimeout); aerr != nil {
 			log.WarningLog.Printf("sandbox runtime: account teardown for %q: %v", p.sessionDir, aerr)
+		}
+	}
+	// The env file this attempt staged before the step that failed:
+	// af-remote.env carries the operator's injected values in plaintext, and
+	// an abandoned adoption preserves the workspace — not the credential
+	// copy. The archive removed the file when the workspace was preserved
+	// (#8236) and the next adoption re-stages it, so the row goes back
+	// exactly as the archive left it: workspace intact, values file gone.
+	// remoteEnvStaged is the bound — only an attempt that staged the file
+	// issues the remote rm: abandonAdoption's callers are not deduplicated,
+	// and every replay paying the transport's step timeout is the hang
+	// TestAbandonAdoptionLocksReapMuAroundStopTunnel would otherwise run up.
+	if p.remoteEnvStaged {
+		if _, rerr := p.Run(sshShortStepTimeout, "rm -f "+shellQuote(p.sessionDir+"/"+RemoteEnvFileName), nil, false); rerr != nil {
+			log.WarningLog.Printf("sandbox runtime: removing %s from %q after a failed adoption: %v", RemoteEnvFileName, p.sessionDir, rerr)
 		}
 	}
 	if len(cleanup) > 0 {
@@ -395,6 +421,10 @@ func (i *Instance) rollbackAdoption(w *ArchivedWorkspaceData) {
 		stopErr = i.confirmServerStopped()
 	}
 	i.releaseSyncedAccount()
+	// The env file with the plaintext injected values goes back to preserved
+	// state too — removed like the account credentials; the next adoption
+	// re-creates it (#8236).
+	i.removeInjectedEnvFile()
 	i.stopRemoteTransport()
 	i.revokeSandboxCredential()
 	i.mu.Lock()

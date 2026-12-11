@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/log"
 )
 
@@ -318,26 +319,27 @@ func (i *Instance) unlatchHookReap() {
 // hookRunFacts assembles the environment and slug a hook script runs under —
 // the same facts delete_cmd's reap composes, so pause_cmd/resume_cmd get the
 // contract's "same arguments as delete_cmd".
-func (i *Instance) hookRunFacts() (agent string, selectors, passthrough []string, slug string) {
+func (i *Instance) hookRunFacts() (agent string, selectors, passthrough []string, injected []remoteenv.Var, slug string) {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 	be, ok := i.backend.(*HookBackend)
 	if !ok || be.provisioner == nil {
-		return "", nil, nil, Slugify(i.Title)
+		return "", nil, nil, nil, Slugify(i.Title)
 	}
 	p := be.provisioner
 	// resolveAuthSelectors lazily materializes the selector list; the reap
 	// serializes the same call under reapMu, so take it here too.
 	p.reapMu.Lock()
 	p.resolveAuthSelectors()
-	agent, selectors, passthrough, slug = p.environmentAgent(),
+	agent, selectors, passthrough, injected, slug = p.environmentAgent(),
 		append([]string(nil), p.authSelectors...),
-		append([]string(nil), p.spec.SessionEnvPassthrough...), p.slug
+		append([]string(nil), p.spec.SessionEnvPassthrough...),
+		p.injectedEnvForScript(), p.slug
 	p.reapMu.Unlock()
 	if slug == "" {
 		slug = Slugify(i.Title)
 	}
-	return agent, selectors, passthrough, slug
+	return agent, selectors, passthrough, injected, slug
 }
 
 // pauseHooks re-resolves this session's repo config so pause/resume read the
@@ -497,9 +499,9 @@ func (i *Instance) SuspendForIdlePause(hooks *config.RemoteHooks, window time.Du
 	i.quiesceRemoteTransport()
 
 	// Step 3: pause_cmd, same --name <slug> argument shape delete_cmd gets.
-	agent, selectors, passthrough, slug := i.hookRunFacts()
+	agent, selectors, passthrough, injected, slug := i.hookRunFacts()
 	out, pauseCmd, err := runHookScriptWithResolvedEnvironment(hookPauseTimeout, hooks.PauseCmd,
-		agent, selectors, passthrough, "--name", slug)
+		agent, selectors, passthrough, injected, "--name", slug)
 	if err != nil {
 		// A failed pause_cmd is killed only at the SCRIPT — its provider CLI
 		// child survives in the group the script led (Setpgid in the runner),
@@ -516,9 +518,9 @@ func (i *Instance) SuspendForIdlePause(hooks *config.RemoteHooks, window time.Du
 		// resumable across a daemon death anywhere in this recovery.
 		if hooks.ResumeCmd != "" {
 			if rout, rcmd, rerr := runHookScriptWithResolvedEnvironment(hookResumeTimeout, hooks.ResumeCmd,
-				agent, selectors, passthrough, "--name", slug); rerr != nil {
+				agent, selectors, passthrough, injected, "--name", slug); rerr != nil {
 				killHookScriptGroup(rcmd)
-				log.WarningLog.Printf("session %q: pause_cmd failed (%v) AND resume_cmd could not confirm the host: %v%s — the sandbox may be left suspended", i.Title, err, rerr, hookOutputSuffix(rout.Combined()))
+				log.WarningLog.Printf("session %q: pause_cmd failed (%v) AND resume_cmd could not confirm the host: %v%s — the sandbox may be left suspended", i.Title, err, rerr, hookOutputSuffix(rout.CombinedDiagnostic()))
 			}
 		}
 		rebindErr := i.rebindHookTransport(persist)
@@ -558,7 +560,7 @@ func (i *Instance) SuspendForIdlePause(hooks *config.RemoteHooks, window time.Du
 			}
 			log.WarningLog.Printf("session %q: pause_cmd failed; reconnected and left running: %v", i.Title, err)
 		}
-		return false, fmt.Errorf("pause_cmd failed for session %q: %w%s", i.Title, err, hookOutputSuffix(out.Combined()))
+		return false, fmt.Errorf("pause_cmd failed for session %q: %w%s", i.Title, err, hookOutputSuffix(out.CombinedDiagnostic()))
 	}
 
 	// A kill that landed while the script ran owns the row now — its
@@ -622,9 +624,9 @@ func (i *Instance) resumeRemote(persist func(*Instance) error) error {
 	if resumeCmd == "" {
 		return fmt.Errorf("session %q is paused but remote_hooks.resume_cmd is no longer configured — restore the key (or run delete_cmd and re-provision the session)", i.Title)
 	}
-	agent, selectors, passthrough, slug := i.hookRunFacts()
+	agent, selectors, passthrough, injected, slug := i.hookRunFacts()
 	out, resumeProc, err := runHookScriptWithResolvedEnvironment(hookResumeTimeout, resumeCmd,
-		agent, selectors, passthrough, "--name", slug)
+		agent, selectors, passthrough, injected, "--name", slug)
 	if err != nil {
 		// Same hole the failed pause_cmd quiesce closes: the script is dead
 		// but a provider CLI it spawned survives in its group, able to keep
@@ -632,7 +634,7 @@ func (i *Instance) resumeRemote(persist func(*Instance) error) error {
 		// wake after a kill deleted this row. Stop the group before the
 		// transition is released.
 		killHookScriptGroup(resumeProc)
-		return fmt.Errorf("session %q: resume_cmd failed: %w%s — the session stays paused; fix resume_cmd or the provider and retry", i.Title, err, hookOutputSuffix(out.Combined()))
+		return fmt.Errorf("session %q: resume_cmd failed: %w%s — the session stays paused; fix resume_cmd or the provider and retry", i.Title, err, hookOutputSuffix(out.CombinedDiagnostic()))
 	}
 	if err := i.rebindHookTransport(persist); err != nil {
 		return fmt.Errorf("session %q: resume_cmd succeeded but the session is still unreachable: %w — it stays paused; the next operation retries", i.Title, err)
@@ -801,6 +803,10 @@ func (i *Instance) rebindHookTransport(persist func(*Instance) error) error {
 		CallbackUnavailable: i.callbackUnavailable,
 		AgentConfigSkipped:  append([]string(nil), i.agentConfigSkipped...),
 		SetupHookFailed:     i.setupHookFailed,
+		// Nothing re-injects remote_env on a resume — the recorded entries
+		// are still the truth of what the sandbox runs with, the same class
+		// of carried provision evidence as the rows above (#8241).
+		RemoteEnv: append([]remoteenv.Entry(nil), i.remoteEnvEntries...),
 	}
 	i.mu.RUnlock()
 	if err := i.bindProvisionResult(res); err != nil {

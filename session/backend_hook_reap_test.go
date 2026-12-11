@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/internal/shellsuggest"
 	"github.com/sachiniyer/agent-factory/internal/testguard"
 	"github.com/stretchr/testify/assert"
@@ -1243,4 +1244,33 @@ func TestHookLaunchIsBounded(t *testing.T) {
 	case <-time.After(20 * time.Second):
 		t.Fatal("launch hung past its timeout: the launch bound does not fire")
 	}
+}
+
+// A file-sourced remote_env value must reach delete_cmd exactly as it reaches
+// launch_cmd: the provider credentials a launch authenticates with are the
+// ones its delete authenticates with. With nil injected the launch could
+// create the sandbox and the reap could never authenticate to delete it —
+// billable infrastructure left behind (Codex round-7 #8236).
+func TestHookDeleteReceivesInjectedEnv(t *testing.T) {
+	h := newHookState(t, "", "")
+	envDump := filepath.Join(h.dir, "delete-env.log")
+	// delete.sh additionally records whether the injected token arrived.
+	writeHookScript(t, h.delete, fmt.Sprintf(`
+echo "$name" >> '%s'/delete-ran.log
+printf '%%s' "${PROVIDER_TOKEN-NOTSET}" > '%s'
+rm -rf '%s'/sandboxes/"$name" 2>/dev/null || true
+`, h.dir, envDump, h.dir))
+
+	p := newHookProvisioner(h, "injected-delete")
+	p.spec.InjectedEnv = []remoteenv.Var{{
+		Entry: remoteenv.Entry{Name: "PROVIDER_TOKEN", Source: remoteenv.SourceFile},
+		Value: "file-sourced-token",
+	}}
+	p.launchStarted = true
+
+	require.NoError(t, p.reap())
+	content, err := os.ReadFile(envDump)
+	require.NoError(t, err)
+	assert.Equal(t, "file-sourced-token", string(content),
+		"delete_cmd must see the same resolved remote_env values launch_cmd does")
 }

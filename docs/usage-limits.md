@@ -14,7 +14,7 @@ own login flow puts the material there.
 
 ### Credential directories
 
-Accounts are registered separately for Claude, Codex, and Gemini. The directory
+Accounts are registered separately for Claude, Codex, Gemini, and Devin. The directory
 is under `accounts/<agent>/<name>` in the AF home; the same name for two agents
 does not share a login. `af accounts add <agent> <name>` prints the directory
 path, which has these per-agent meanings:
@@ -24,10 +24,21 @@ path, which has these per-agent meanings:
 | Claude | `CLAUDE_CONFIG_DIR` | The config directory itself |
 | Codex | `CODEX_HOME` | The config directory itself |
 | Gemini | `GEMINI_CLI_HOME` | A home-like root; Gemini appends `.gemini/` |
+| Devin | `XDG_DATA_HOME` | A data home; Devin keeps `devin/credentials.toml` under it |
 
 Point Gemini at the printed root, never its nested `.gemini` directory. af
 recognizes either `<root>/.gemini/oauth_creds.json` or
 `<root>/.gemini/gemini-credentials.json` as a credential artifact.
+
+Devin has no account variable of its own, so its account is a whole data home:
+the account keeps its own credentials and session history, and commands Devin
+runs see that directory as their `XDG_DATA_HOME` too, so tools that keep data
+there (mise, uv-managed Pythons) start empty inside an account-scoped Devin
+session. Devin's settings and skills stay in `~/.config/devin`. An
+account-scoped Devin session runs with `--process-model in-process`, which
+needs Devin 3000.13.4 or newer. Only the login travels to a listed host or
+sandbox, and its scope is removed when the session is archived, so a restored
+sandbox session starts a fresh Devin conversation, as does an account handoff.
 
 ### Log in
 
@@ -44,6 +55,7 @@ terminal.
 af accounts login claude work
 af accounts login codex work
 af accounts login gemini work
+af accounts login devin work
 af accounts list
 ```
 
@@ -56,6 +68,7 @@ are using. The flows differ:
 | Claude | `claude auth login` with `BROWSER=true`, a no-op browser opener | Open the printed URL and paste the authorization code into the pane if prompted |
 | Codex | `codex login --device-auth` | Open the verification URL and enter the device code there while the CLI polls |
 | Gemini | `gemini` with `NO_BROWSER=true` | Open the URL, sign in, then paste the authorization code at the terminal prompt |
+| Devin | `devin auth login --force-manual-token-flow` | Open the printed sign-in URL, then paste the code it gives you into the pane |
 
 Afterwards, af reports whether a credential file exists. It checks presence,
 never reads the secret; presence is not proof that a token is still valid.
@@ -94,6 +107,7 @@ The equivalent manual setup is:
 CODEX_HOME=$(af accounts add codex work) codex login --device-auth
 CLAUDE_CONFIG_DIR=$(af accounts add claude work) BROWSER=true claude auth login
 GEMINI_CLI_HOME=$(af accounts add gemini work) NO_BROWSER=true gemini
+XDG_DATA_HOME=$(af accounts add devin work) devin auth login --force-manual-token-flow
 ```
 
 Use the managed login to get af's identity environment isolation too: it
@@ -628,7 +642,7 @@ chosen account, and an ambient session becomes pinned to that account. For an
 ambient session, `--to <agent>` without `--account` keeps the replacement ambient.
 A session already scoped to an account must specify a target account when
 changing to an agent whose resolved command supports accounts (claude, codex,
-gemini as shipped); omitting it does not bypass the pin. Handing it to a target
+gemini, devin as shipped); omitting it does not bypass the pin. Handing it to a target
 whose resolved command has no account support drops the scope instead, and the
 response reports the drop on `from_account`. Capability follows the resolved
 command rather than the enum, so `program_overrides` moves a target between the

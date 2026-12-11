@@ -21,6 +21,7 @@ func TestLoginProgram_IsTheAgentsOwnInvocation(t *testing.T) {
 		"claude": "claude auth login",
 		"codex":  "codex login --device-auth",
 		"gemini": "gemini",
+		"devin":  "devin auth login --force-manual-token-flow",
 	} {
 		got, err := LoginProgram(agent)
 		if err != nil {
@@ -37,7 +38,7 @@ func TestLoginProgram_IsTheAgentsOwnInvocation(t *testing.T) {
 // (#3057), and the refusal has to say which agents CAN, or the operator is left
 // guessing which of the seven works.
 func TestLoginProgram_RefusesAgentsWithNoLoginCommand(t *testing.T) {
-	for _, agent := range []string{"amp", "aider", "opencode", "devin", "", "nonesuch"} {
+	for _, agent := range []string{"amp", "aider", "opencode", "", "nonesuch"} {
 		program, err := LoginProgram(agent)
 		if err == nil {
 			t.Fatalf("LoginProgram(%q) = %q, want a refusal", agent, program)
@@ -45,7 +46,7 @@ func TestLoginProgram_RefusesAgentsWithNoLoginCommand(t *testing.T) {
 		if !errors.Is(err, ErrUnsupportedAgent) {
 			t.Fatalf("LoginProgram(%q) error %v is not ErrUnsupportedAgent", agent, err)
 		}
-		for _, want := range []string{"claude", "codex", "gemini"} {
+		for _, want := range []string{"claude", "codex", "gemini", "devin"} {
 			if !strings.Contains(err.Error(), want) {
 				t.Fatalf("LoginProgram(%q) error %q does not name the agent %q that can log in", agent, err, want)
 			}
@@ -79,6 +80,7 @@ func TestLoggedIn_ReadsTheAgentsOwnArtifact(t *testing.T) {
 		"claude": ".credentials.json",
 		"codex":  "auth.json",
 		"gemini": ".gemini/gemini-credentials.json",
+		"devin":  "devin/credentials.toml",
 	} {
 		home := t.TempDir()
 		dir, err := Register(home, agent, "work")
@@ -365,6 +367,23 @@ func TestLoginSessionName_ProducesTmuxStableRunes(t *testing.T) {
 			if !(strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-", r)) {
 				t.Fatalf("LoginSessionName(%q) produced non-stable rune %q in %q", name, r, got)
 			}
+		}
+	}
+}
+
+// TestRegistrationNotices_DevinNamesWhatItsDataHomeMoves is the operator's one
+// warning about devin's account variable: it is the generic XDG_DATA_HOME, so
+// commands devin runs see the account as their data home too. The notice names
+// the variable, where the credential lands, and that settings stay put.
+func TestRegistrationNotices_DevinNamesWhatItsDataHomeMoves(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "accounts", "devin", "work")
+	notices := RegistrationNotices("devin", dir)
+	if len(notices) != 1 {
+		t.Fatalf("RegistrationNotices(devin) = %q, want exactly one notice", notices)
+	}
+	for _, want := range []string{"XDG_DATA_HOME", filepath.Join(dir, "devin", "credentials.toml"), "~/.config/devin"} {
+		if !strings.Contains(notices[0], want) {
+			t.Fatalf("devin's notice %q does not name %q", notices[0], want)
 		}
 	}
 }

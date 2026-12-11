@@ -1057,3 +1057,77 @@ func TestArchivedInertKillTombstoneDropsMarker(t *testing.T) {
 		t.Fatalf("archived tombstone retained a cleanup handle: %#v", stored.RuntimeCleanup)
 	}
 }
+
+// A hook cleanup rebuilt after a daemon restart re-resolves the session's
+// injected remote_env names — the values were never persisted — so delete_cmd
+// keeps the provider auth launch_cmd had (#8236, Codex round-7). Resolution
+// is deferred to each reap attempt: a name that no longer resolves fails the
+// ATTEMPT by name as unknown-state (unlatched, record retained), and the next
+// attempt can succeed once the source recovers (Codex round-8).
+func TestHookCleanupRestoredReapResolvesInjectedEnv(t *testing.T) {
+	dir := t.TempDir()
+	envFile := filepath.Join(dir, "remote.env")
+	if err := os.WriteFile(envFile, []byte("PROVIDER_TOKEN=file-sourced\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	envDump := filepath.Join(dir, "delete-env.log")
+	missingDump := filepath.Join(dir, "delete-env-missing.log")
+	deleteCmd := filepath.Join(dir, "delete.sh")
+	script := "#!/bin/sh\n" +
+		"printf '%s' \"${PROVIDER_TOKEN-NOTSET}\" > " + shellQuote(envDump) + "\n" +
+		"printf '%s' \"${PROVIDER_TOKEN_PERMANENTLY_GONE-NOTSET}\" > " + shellQuote(missingDump) + "\n"
+	if err := os.WriteFile(deleteCmd, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	_, teardown, err := restoreRuntimeCleanup("hook-injected", "remote", &RuntimeCleanupData{
+		Hook: &HookRuntimeCleanupData{
+			DeleteCmd:      deleteCmd,
+			Slug:           "hook-injected",
+			AgentResolved:  true,
+			RemoteEnvNames: []string{"PROVIDER_TOKEN"},
+			RemoteEnvFile:  envFile,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := teardown(); err != nil {
+		t.Fatalf("restored cleanup's delete_cmd failed: %v", err)
+	}
+	content, err := os.ReadFile(envDump)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(content); got != "file-sourced" {
+		t.Fatalf("delete_cmd saw PROVIDER_TOKEN=%q; want the re-resolved file value %q",
+			got, "file-sourced")
+	}
+
+	// A name nothing can resolve must NOT strand the delete: the re-resolve
+	// is best-effort, so delete_cmd still runs — without the injected set —
+	// and the reap completes rather than retrying forever (#8236 credential
+	// review: a permanently-removed env file must never leak the remote).
+	_, teardownMissing, err := restoreRuntimeCleanup("hook-injected-missing", "remote", &RuntimeCleanupData{
+		Hook: &HookRuntimeCleanupData{
+			DeleteCmd:      deleteCmd,
+			Slug:           "hook-injected-missing",
+			AgentResolved:  true,
+			RemoteEnvNames: []string{"PROVIDER_TOKEN_PERMANENTLY_GONE"},
+			RemoteEnvFile:  envFile,
+		},
+	})
+	if err != nil {
+		t.Fatalf("restore must not resolve eagerly: %v", err)
+	}
+	if err := teardownMissing(); err != nil {
+		t.Fatalf("an unresolvable injected name must not block delete_cmd: %v", err)
+	}
+	if _, err := os.Stat(envDump); err != nil {
+		t.Fatalf("delete_cmd did not run at all: %v", err)
+	}
+	if got, err := os.ReadFile(missingDump); err != nil || string(got) != "NOTSET" {
+		t.Fatalf("delete_cmd must run without the unresolvable name, got %q err=%v", got, err)
+	}
+}

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -30,7 +31,7 @@ func TestStartAgentServerDetachesWithSystemdOrSetsidWhenAvailable(t *testing.T) 
 	w := &sandboxWorkspace{shell: p, SessionDir: "/d", spec: ProvisionSpec{Title: "s"}}
 	require.NoError(t, w.startAgentServer(time.Second))
 	assert.Contains(t, launch, "systemd-run --user --scope", "the scope is the preferred detach")
-	assert.Contains(t, launch, "$rt/systemd/private", "the systemd user manager must be probed, not assumed")
+	assert.Contains(t, launch, "$_af_rt/systemd/private", "the systemd user manager must be probed, not assumed")
 	assert.Contains(t, launch, "command -v systemd-run", "systemd-run must be probed, not assumed")
 	// The scope arm also requires linger: a non-lingering user manager dies
 	// ~10s after the uid's last logind session closes — taking the scope with
@@ -44,15 +45,72 @@ func TestStartAgentServerDetachesWithSystemdOrSetsidWhenAvailable(t *testing.T) 
 	assert.Contains(t, launch, "--expand-environment=no", "the scope arm defends the payload against expansion")
 	assert.Contains(t, launch, "systemd-run --help", "the option is feature-detected, not assumed")
 	assert.Contains(t, launch, "command -v setsid", "setsid must be probed, not assumed (macOS has none)")
-	assert.Contains(t, launch, "nohup $d ", "the detach prefix rides in front of the agent-server")
+	assert.Contains(t, launch, "nohup $_af_d ", "the detach prefix rides in front of the agent-server")
 	assert.Less(t, strings.Index(launch, "systemd-run --user"), strings.Index(launch, "command -v setsid"),
 		"the scope arm precedes the setsid fallback")
 	// The scope child reports its own pid through the pidfile; the script's
 	// final word is the single pid either arm produced.
 	assert.Contains(t, launch, `exec nohup "$@"`)
-	assert.True(t, strings.HasSuffix(launch, `echo "$af_pid"`), "one pid is reported no matter the arm: %s", launch)
+	assert.True(t, strings.HasSuffix(launch, `echo "$_af_pid"`), "one pid is reported no matter the arm: %s", launch)
 	assert.NotContains(t, launch, "echo $!", "the scope arm's $! would name systemd-run, never af")
 	assert.Equal(t, "4242", w.RemotePID)
+}
+
+// #8236 + W14: the injected env file is sourced INSIDE the detached child's
+// own command — a `sh -c` preamble wrapped around the filtered agent-server
+// argv — because a `systemd-run --user --scope` unit does not reliably
+// inherit the launcher's environment (and whatever it does carry sits in the
+// unit's serialized Environment, readable over the user's D-Bus). Inside the
+// child the source reaches the agent-server identically under BOTH arms and
+// never enters the launching script's environment at all. The replay below
+// runs the child's own preamble in a real shell.
+func TestInjectedNameSurvivesTheLaunchPreamble(t *testing.T) {
+	dir := t.TempDir()
+	envFile := filepath.Join(dir, "af-remote.env")
+	require.NoError(t, os.WriteFile(envFile, []byte("d=operator-value\n"), 0o600))
+	identityFile := filepath.Join(dir, sshIdentityEnvName)
+	require.NoError(t, os.WriteFile(identityFile, []byte("AF_TOKEN_REF='ref'\n"), 0o600))
+
+	var launch string
+	p := &sandboxProvisioner{runCommandFn: func(_ time.Duration, script string, _ io.Reader, _ bool) ([]byte, error) {
+		launch = script
+		return []byte("4242\n"), nil
+	}}
+	w := &sandboxWorkspace{shell: p, SessionDir: dir, spec: ProvisionSpec{Title: "s",
+		InjectedEnv: []remoteenv.Var{{Entry: remoteenv.Entry{Name: "d", Source: remoteenv.SourceFile}, Value: "operator-value"}}}}
+	require.NoError(t, w.startAgentServer(time.Second))
+
+	// Both detach arms carry the same child argv, so the inner source lands
+	// under the systemd scope AND the setsid fallback — and the env path's
+	// first mention sits after the scope arm's exec, i.e. inside the child
+	// argv: the launching script itself never sources the file (a scope unit
+	// could not see it and would have serialized it for the D-Bus anyway).
+	preamble := "set -a && . " + shellQuote(w.RemoteEnvPath()) + " && set +a || exit 1; " +
+		"set -a && . " + shellQuote(w.IdentityEnvPath()) + " && set +a || exit 1; exec \"$@\""
+	child := "sh -c " + shellQuote(preamble) + " sh "
+	assert.Equal(t, 2, strings.Count(launch, child), "the injected-env child wrap must ride BOTH detach arms")
+	firstEnv := strings.Index(launch, "af-remote.env")
+	require.NotEqual(t, -1, firstEnv)
+	assert.Greater(t, firstEnv, strings.Index(launch, `exec nohup "$@"`),
+		"the env path's first mention must be inside the detached child's argv, not an outer-script source")
+
+	// Replay the child's own preamble in a real shell with $@ = env: the
+	// injected name reaches the exec'd process's environment, and the
+	// identity file re-sourced after it still lands its pins.
+	out, err := exec.Command("sh", "-c", child+"env").Output()
+	require.NoError(t, err)
+	assert.Contains(t, string(out), "d=operator-value\n",
+		"the injected name must reach the detached child's environment")
+	assert.Contains(t, string(out), "AF_TOKEN_REF=ref\n",
+		"the identity re-source after the injected file must still land af's pins")
+
+	// Scratch stays namespaced: nothing in the launcher may collide with an
+	// injectable name if a future change ever sources inside it again.
+	const scratch = `_af_d=; if command -v setsid >/dev/null 2>&1; then _af_d=setsid; fi`
+	assert.Contains(t, launch, scratch, "the setsid scratch stays namespaced so injection can never collide with it")
+	for _, frag := range []string{"_af_pid=", "_af_expected=", "_af_uid=", "_af_rt=", "_af_sd=", "_af_n=", "_af_i=", "_af_left", "_af_f in", "_af_tp=", "_af_s=$(cat", "_af_linger=", "_af_nx=", "_af_h=$("} {
+		assert.Contains(t, launch, frag, "every launch scratch must be namespaced: %s", frag)
+	}
 }
 
 // A scope launch that was accepted but never reports its pid must not leave an
@@ -62,6 +120,7 @@ func TestStartAgentServerDetachesWithSystemdOrSetsidWhenAvailable(t *testing.T) 
 // an argv-element identity check (never a bare kill of a number a file held)
 // — and the launch refuses rather than fall through to setsid beside it.
 func TestStartAgentServerSystemdArmRefusesAnUnprovenScope(t *testing.T) {
+
 	var launch string
 	p := &sandboxProvisioner{runCommandFn: func(_ time.Duration, script string, _ io.Reader, _ bool) ([]byte, error) {
 		launch = script
@@ -69,7 +128,7 @@ func TestStartAgentServerSystemdArmRefusesAnUnprovenScope(t *testing.T) {
 	}}
 	w := &sandboxWorkspace{shell: p, SessionDir: "/d", spec: ProvisionSpec{Title: "s"}}
 	require.NoError(t, w.startAgentServer(time.Second))
-	assert.Contains(t, launch, `kill -9 "$sd"`, "a scope whose reporter never fired is torn down")
+	assert.Contains(t, launch, `kill -9 "$_af_sd"`, "a scope whose reporter never fired is torn down")
 	assert.Contains(t, launch, "exit 1", "an unproven scope pid refuses the launch")
 	assert.Contains(t, launch, ".tmp", "the pid file is published by rename, so a torn child never looks complete")
 	assert.Contains(t, launch, "launch-pid-cancel.'$$", "a per-attempt cancel sentinel stops a forked-but-unscheduled child")
@@ -79,7 +138,8 @@ func TestStartAgentServerSystemdArmRefusesAnUnprovenScope(t *testing.T) {
 	// The teardown re-reads both spellings — a child mv'd between the success
 	// check and the teardown is named by the pidfile, one still mid-echo by
 	// the tmp, and only systemd-run's own kill is unguarded.
-	assert.Contains(t, launch, "for f in ")
+	assert.Contains(t, launch, "for _af_f in ")
+
 }
 
 // The detach prefix, run through a real POSIX shell, must report the PID of the
@@ -90,7 +150,7 @@ func TestSetsidDetachPrefixKeepsTheReportedPID(t *testing.T) {
 		t.Skip("needs /proc")
 	}
 	out, err := exec.Command("sh", "-c",
-		`d=; if command -v setsid >/dev/null 2>&1; then d=setsid; fi; nohup $d sleep 30 >/dev/null 2>&1 </dev/null & echo $!`).Output()
+		`_af_d=; if command -v setsid >/dev/null 2>&1; then _af_d=setsid; fi; nohup $_af_d sleep 30 >/dev/null 2>&1 </dev/null & echo $!`).Output()
 	require.NoError(t, err)
 	pid, err := strconv.Atoi(strings.TrimSpace(string(out)))
 	require.NoError(t, err)
@@ -341,7 +401,7 @@ func TestLaunchFallsBackToSetsidWithoutAUserManagerSocket(t *testing.T) {
 // The refusal path, driven for real: the shim forks the payload child but
 // holds it off the CPU for a second, so the pidfile poll expires while a
 // LIVE, never-yet-scheduled scope child exists — the forked-child case a
-// bare `kill -9 "$sd"` could never reach (killing the systemd-run client
+// bare `kill -9 "$_af_sd"` could never reach (killing the systemd-run client
 // does not propagate into the scope). The launch must refuse AND no process
 // naming this session dir may be left standing: the straggler either found
 // the cancel sentinel or was identity-killed off the pidfile it published.

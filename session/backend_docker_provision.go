@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/log"
 )
 
@@ -323,12 +324,6 @@ func (p *dockerProvisioner) runContainer() error {
 		"-e", "HOME=" + p.sessionHome(),
 		"-p", "127.0.0.1::" + dockerAgentPort,
 	}
-	forwardedNames := p.containerEnvironmentNames()
-	for _, name := range forwardedNames {
-		// Docker looks the value up in the CLI process's filtered environment;
-		// only the name appears in argv, logs, and test captures.
-		args = append(args, "-e", name)
-	}
 	// Read-only agent credential mounts (docker.mount_agent_credentials, #2194) go
 	// before run_args. docker.run_args is repository-controlled and checked in,
 	// and for a non-account session nothing af emits later dominates it, so the
@@ -343,6 +338,17 @@ func (p *dockerProvisioner) runContainer() error {
 	// credential mounts, so an operator's own run_args still come last.
 	args = append(args, p.accountMount...)
 	args = append(args, p.runArgs...)
+	forwardedNames := p.containerEnvironmentNames()
+	for _, name := range forwardedNames {
+		// Docker looks the value up in the CLI process's filtered environment;
+		// only the name appears in argv, logs, and test captures — and the
+		// lookup resolves the OPERATOR's source (the daemon env or the injected
+		// pair overlaid onto it), never the repository's. Emitting AFTER
+		// run_args matters: docker gives the last -e for a name precedence, so
+		// a checked-in `-e NAME=repo-value` earlier in argv cannot substitute
+		// its value for the operator's injected one (#8236 credential review).
+		args = append(args, "-e", name)
+	}
 	// The ownership labels go AFTER run_args for the same reason the env pins
 	// do: Docker gives the LAST --label for a key precedence, and run_args is
 	// repository-controlled. A repo `--label af.session=`/`af.home=` entry
@@ -511,7 +517,11 @@ func (p *dockerProvisioner) runContainer() error {
 		// .env loader sees a defined name and a repo value is dominated by
 		// last-wins (#7531). Operator-forwarded names keep the operator's
 		// value.
-		for _, entry := range credentialMountReassertEntries(p.agentName(), p.spec.SessionEnvPassthrough, os.Environ()) {
+		// Same overlaid source as the -e list: an injected file-sourced
+		// selector claims its whole group, so its sibling's default
+		// re-assert must not overwrite the injected value's twin (#8236 P2).
+		for _, entry := range credentialMountReassertEntries(p.agentName(), p.spec.SessionEnvPassthrough,
+			remoteenv.Overlay(os.Environ(), p.spec.InjectedEnv)) {
 			args = append(args, "-e", entry)
 		}
 	}
@@ -521,7 +531,7 @@ func (p *dockerProvisioner) runContainer() error {
 	args = append(args, p.stagingMounts()...)
 	args = append(args, "--entrypoint", "sleep", p.image, "2147483647")
 
-	out, err := p.docker(dockerProvisionStepTimeout, args...)
+	out, err := p.dockerRun(dockerProvisionStepTimeout, args...)
 	if err != nil {
 		// `docker run -d` can CREATE the container and print its id to stdout, then
 		// still exit non-zero when a later start step fails — a run_arg naming a

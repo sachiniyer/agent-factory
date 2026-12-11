@@ -2,7 +2,6 @@ package session
 
 import (
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -18,19 +17,9 @@ import (
 
 const testCredRel = ".credentials.json"
 
-// fakeClaudeCred is a structurally valid .credentials.json the validator
-// accepts: a claudeAiOauth object whose rotating secrets change with the
-// token, while the account's identity fields (accountUuid, subscriptionType,
-// scopes) stay fixed for a given accountID — exactly what a real refresh of
-// one account looks like.
-func fakeClaudeCred(token, accountID string) string {
-	return fmt.Sprintf(`{"claudeAiOauth":{"accessToken":%q,"refreshToken":"rt-%s","expiresAt":4102444800000,"accountUuid":%q,"subscriptionType":"pro","scopes":["user:inference","user:profile"]}}`,
-		token, token, accountID)
-}
-
-// testSecretA-shaped credentials for this file's tests: account "acct-1" is
-// what syncedPair registers; account "acct-2" is a DIFFERENT account whose
-// token must never commit.
+// Credentials for this file's tests: account "acct-1" is what syncedPair
+// registers; a DIFFERENT accountID mints another account whose token must
+// never commit (fakeClaudeCred lives in sandbox_account_test.go).
 var (
 	secretV1 = fakeClaudeCred("v1", "acct-1")
 	secretV2 = fakeClaudeCred("v2", "acct-1")
@@ -338,11 +327,6 @@ func TestAccountReconcileRefusesNonCredentialContent(t *testing.T) {
 	res, err = b.reconcileAccount(time.Minute, nil)
 	require.NoError(t, err)
 	assert.Contains(t, scopeCred(t, b), "addedByUpgrade", "and it reaches siblings")
-}
-
-func fakeClaudeCredWithPlan(token, accountID, plan string) string {
-	return fmt.Sprintf(`{"claudeAiOauth":{"accessToken":%q,"refreshToken":"rt-%s","expiresAt":4102444800000,"accountUuid":%q,"subscriptionType":%q,"scopes":["user:inference","user:profile"]}}`,
-		token, token, accountID, plan)
 }
 
 // A credential the agent deleted from its scope is restored from the registry —
