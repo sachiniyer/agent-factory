@@ -344,6 +344,19 @@ func TestTick_ConcurrentPassesRefreshOnce(t *testing.T) {
 	require.ElementsMatch(t, []Outcome{OutcomeRefreshed, OutcomeIdle}, outcomes)
 }
 
+// No test anywhere — this package's, session's, the daemon's — can make the
+// broker contact a real provider: without an injected endpoint the refresh is
+// refused before any request is built.
+func TestTick_ATestBinaryNeverReachesARealEndpoint(t *testing.T) {
+	h := newHarness(t, nil)
+	acct := h.account(t, Claude, "work", claudeCredentialJSON("SECRET-a", "SECRET-r", h.clock.now().Add(time.Minute)))
+	before := credentialBytes(t, acct)
+	res := h.broker.Tick(context.Background(), acct)
+	require.Equal(t, OutcomeUnsupported, res.Outcome)
+	require.Contains(t, res.Status.Message, "test binary")
+	require.Equal(t, before, credentialBytes(t, acct))
+}
+
 func TestOAuthErrorCodeIsSanitized(t *testing.T) {
 	require.Equal(t, "invalid_grant", oauthErrorCode([]byte(`{"error":"invalid_grant"}`)))
 	require.Equal(t, "refresh_token_reused", oauthErrorCode([]byte(`{"error":{"code":"refresh_token_reused","message":"SECRET-x"}}`)))

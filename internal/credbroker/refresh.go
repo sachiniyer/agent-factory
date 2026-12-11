@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"testing"
 	"time"
 )
 
@@ -70,8 +71,15 @@ func (b *Broker) endpointFor(agent string, cred credential) (tokenEndpoint, erro
 			ep.clientID = clientID
 		}
 	}
-	if override, ok := b.endpoints[agent]; ok {
+	override, injected := b.endpoints[agent]
+	if injected {
 		ep.url = override
+	} else if testing.Testing() {
+		// A test binary never reaches a real token endpoint. Session and
+		// daemon tests sync fixture credentials, and one whose expiry falls
+		// inside the lead would otherwise send its fake refresh token to the
+		// provider. Only an endpoint a test injected is reachable.
+		return tokenEndpoint{}, errors.New("this is a test binary, and a test binary never contacts a real token endpoint")
 	}
 	return ep, nil
 }
