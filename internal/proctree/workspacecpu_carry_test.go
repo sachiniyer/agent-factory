@@ -662,3 +662,113 @@ func TestWorkspaceTreeCPU_DeferredFoldClaimsItsSpentGrowth(t *testing.T) {
 		t.Fatal("the init-reaped child is still proven against the post-probe window — absorbed, then credited at settle")
 	}
 }
+
+// Two children, ONE reap inside the parent's own sampled counter: cc2
+// exits first and drops below the zombie cutoff while make's counter is
+// still empty, make then reaps cc1 while BOTH are still sampled (the
+// live arm claims that 100s), and finally make exits without waiting on
+// the zombie — init reaps it in the gap. cc2's per-entry proof
+// (parent Kids - baseline >= its CPU) reuses the SAME 100s growth cc1
+// already spent: pe.KidsClaimed must carry that spend into the departed
+// settle, or the growth covers both children and the zombie's real 100s
+// is silently lost (#5571 W11).
+//
+// PRE-FIX BEHAVIOR THIS REPRODUCES: the departed-parent arm ignored
+// KidsClaimed entirely — cc2 absorbed against the spent growth and a
+// pane doing fresh work alongside read a flat total, authorizing an idle
+// suspension over a live workspace.
+func TestWorkspaceTreeCPU_DepartedParentSharesItsFoldBudgetAcrossChildren(t *testing.T) {
+	ledger := &TreeLedger{}
+	first := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
+		130: {PID: 130, PPID: 120, SID: 120, StartID: 13, Comm: "make"},
+		140: {PID: 140, PPID: 130, SID: 120, StartID: 14, Comm: "cc1"},
+		150: {PID: 150, PPID: 130, SID: 120, StartID: 15, Comm: "cc2"},
+		160: {PID: 160, PPID: 100, SID: 160, StartID: 16, Comm: "sh"},
+	}
+	entries := map[int]ProcClock{
+		120: {StartID: 12},
+		130: {StartID: 13, CPU: time.Second},
+		140: {StartID: 14, CPU: 100 * time.Second},
+		150: {StartID: 15, CPU: 100 * time.Second},
+		160: {StartID: 16},
+	}
+	read := func(pid int) (ProcClock, error) {
+		c, ok := entries[pid]
+		if !ok {
+			return ProcClock{}, fmt.Errorf("pid %d is gone", pid)
+		}
+		return c, nil
+	}
+	total1, _, err := WorkspaceTreeCPU(first, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("first sample: %v", err)
+	}
+	if total1 != 201*time.Second {
+		t.Fatalf("first total = %v, want 201s", total1)
+	}
+
+	// cc2 exits first — a zombie below the snapshot cutoff — while make's
+	// counter is still EMPTY: its carry's baseline (ParentKids) is the
+	// pre-fold 0, so make's later fold satisfies its per-entry window.
+	second := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
+		130: {PID: 130, PPID: 120, SID: 120, StartID: 13, Comm: "make"},
+		140: {PID: 140, PPID: 130, SID: 120, StartID: 14, Comm: "cc1"},
+		160: {PID: 160, PPID: 100, SID: 160, StartID: 16, Comm: "sh"},
+	}
+	total2, _, err := WorkspaceTreeCPU(second, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("second sample: %v", err)
+	}
+	if total2 != 201*time.Second {
+		t.Fatalf("second total = %v, want 201s — the zombie still answers its own read", total2)
+	}
+
+	// cc1 exits and make reaps it while BOTH are sampled: make's own Kids
+	// lands the 100s fold; the live arm absorbs cc1 and records the spend
+	// on make's entry. cc2 keeps answering as a zombie.
+	delete(entries, 140)
+	entries[130] = ProcClock{StartID: 13, CPU: 101 * time.Second, Kids: 100 * time.Second}
+	third := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
+		130: {PID: 130, PPID: 120, SID: 120, StartID: 13, Comm: "make"},
+		160: {PID: 160, PPID: 100, SID: 160, StartID: 16, Comm: "sh"},
+	}
+	total3, _, err := WorkspaceTreeCPU(third, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("third sample: %v", err)
+	}
+	if total3 != 201*time.Second {
+		t.Fatalf("third total = %v, want 201s — cc1's fold is inside make's charge, cc2 still carried fresh", total3)
+	}
+	if got := ledger.Carried[TreeProcKey{PID: 130, StartID: 13}].KidsClaimed; got != 100*time.Second {
+		t.Fatalf("make KidsClaimed = %v, want 100s — cc1's fold already spent the counter growth", got)
+	}
+
+	// make exits WITHOUT waiting on the zombie and init reaps it — cc2's
+	// 100s never posts anywhere. The shell's wait() transfers make's 201s
+	// children-inclusive total; the other pane burns 100s of fresh work.
+	delete(entries, 130)
+	delete(entries, 150)
+	entries[120] = ProcClock{StartID: 12, CPU: 102 * time.Second, Kids: 201 * time.Second}
+	entries[160] = ProcClock{StartID: 16, CPU: 100 * time.Second}
+	fourth := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
+		160: {PID: 160, PPID: 100, SID: 160, StartID: 16, Comm: "sh"},
+	}
+	total4, _, err := WorkspaceTreeCPU(fourth, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("fourth sample: %v", err)
+	}
+	if total4 != 302*time.Second {
+		t.Fatalf("fourth total = %v, want 302s — shell 102 + pane 100 + cc2's init-reaped 100; the spent fold must not cover it", total4)
+	}
+	if e := ledger.Carried[TreeProcKey{PID: 150, StartID: 15}]; e.Absorbed {
+		t.Fatal("make's only observed fold was already claimed by cc1 — cc2's carry must stand")
+	}
+}

@@ -337,6 +337,7 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 		// entirely (a busy tree reading idle).
 		pending := map[TreeProcKey][]TreeProcKey{}
 		probeReads := map[TreeProcKey]ProcClock{}
+		departedPending := map[TreeProcKey][]TreeProcKey{}
 		for key, e := range ledger.Carried {
 			if _, live := memberIdx[key]; live || e.Absorbed {
 				continue
@@ -389,13 +390,14 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 			// sampled at all, and that ambiguity must read as UNKNOWN
 			// rather than as the descendant's transfer — a fold assumed
 			// transferred when init actually reaped the child silently
-			// authorizes idle suspension over real work. Unproven
-			// contributions stay carried: the sum errs upward, never below
-			// the work the tree still owns.
+			// authorizes idle suspension over real work. Proven claims go
+			// to the per-parent settle below — one counter increase must
+			// never cover two departed siblings; unproven contributions
+			// stay carried: the sum errs upward, never below the work the
+			// tree still owns.
 			if pe, ok := ledger.Carried[e.Parent]; ok &&
 				pe.Kids-e.ParentKids >= e.CPU {
-				e.Absorbed = true
-				ledger.Carried[key] = e
+				departedPending[e.Parent] = append(departedPending[e.Parent], key)
 				continue
 			}
 			total += e.CPU
@@ -460,6 +462,54 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 			pe.KidsClaimedBase = minBase
 			ledger.Carried[parent] = pe
 			deferredSpent[parent] = deferred
+		}
+		// Settle each DEPARTED parent's fold budget the same way: pe.Kids is
+		// that parent's frozen last-live reaped-children counter, and one
+		// increase in it can never cover two children — the parent reaped a
+		// first child while a second was still a zombie, then exited without
+		// waiting, and the second child's per-entry proof reuses the SAME
+		// growth. Claims draw on the parent's persisted KidsClaimed (earlier
+		// samples' spends stay spent) and the window reaches the oldest
+		// baseline any claim used, exactly like the live arm. A child the
+		// budget cannot cover keeps its carry — the growth is ambiguous
+		// between siblings, never proof it was THAT child's fold.
+		for parent, kids := range departedPending {
+			sorted := append([]TreeProcKey(nil), kids...)
+			sort.Slice(sorted, func(a, b int) bool {
+				ea, eb := ledger.Carried[sorted[a]], ledger.Carried[sorted[b]]
+				if ea.ParentKids != eb.ParentKids {
+					return ea.ParentKids < eb.ParentKids
+				}
+				if ea.CPU != eb.CPU {
+					return ea.CPU > eb.CPU
+				}
+				return sorted[a].PID < sorted[b].PID
+			})
+			pe := ledger.Carried[parent]
+			minBase := pe.Kids
+			for _, k := range sorted {
+				if b := ledger.Carried[k].ParentKids; b < minBase {
+					minBase = b
+				}
+			}
+			if pe.KidsClaimed > 0 && pe.KidsClaimedBase < minBase {
+				minBase = pe.KidsClaimedBase
+			}
+			window := pe.Kids - minBase
+			attributed := pe.KidsClaimed
+			for _, k := range sorted {
+				e := ledger.Carried[k]
+				if pe.Kids-e.ParentKids >= e.CPU && attributed+e.CPU <= window {
+					attributed += e.CPU
+					e.Absorbed = true
+					ledger.Carried[k] = e
+					continue
+				}
+				total += e.CPU
+			}
+			pe.KidsClaimed = attributed
+			pe.KidsClaimedBase = minBase
+			ledger.Carried[parent] = pe
 		}
 		// Reconcile live-sampled children of each proven parent against the
 		// retained reread: a member that died under the snapshot and was
