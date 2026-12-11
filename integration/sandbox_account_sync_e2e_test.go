@@ -177,8 +177,17 @@ func TestSandboxAccountSyncE2E(t *testing.T) {
 	waitFor(t, "the next refresh to reach session B", 90*time.Second, func() bool {
 		return scopeCred(dirB) == scoped("e2e-rotated-v3")
 	})
-	if got := host.exec(t, "grep -rl refreshToken /root/.af-sessions 2>/dev/null"); got != "" {
+	// No refresh token reached the host. Searched by VALUE everywhere: every
+	// refresh token this test ever wrote — the registry's and the one written
+	// inside A's scope — starts "rt-e2e-", which nothing but a leak can put on
+	// the host. The key NAME cannot be searched for outside the account scopes:
+	// the af binary the provisioner installs at <sessionDir>/af handles claude's
+	// credential format and carries "refreshToken" as a string literal.
+	if got := host.exec(t, "grep -rl 'rt-e2e-' /root/.af-sessions /root/.claude 2>/dev/null"); got != "" {
 		t.Fatalf("a refresh token reached the host: %s", got)
+	}
+	if got := host.exec(t, "grep -rl refreshToken /root/.af-sessions/*/account 2>/dev/null"); got != "" {
+		t.Fatalf("an account scope on the host holds a refresh token key: %s", got)
 	}
 
 	// --- kill B: nothing of the account remains on the host --------------------
