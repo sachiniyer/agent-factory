@@ -97,6 +97,10 @@ type headlessServer struct {
 	cpuLedgerStart uint64
 	// editor is the workspace's code-server supervisor (W5.4), created on first use.
 	editor agentEditor
+	// captureStop ends the re-arming Codex conversation captures (#8341) on
+	// shutdown; nil on a server a test built by hand.
+	captureStop     chan struct{}
+	captureStopOnce sync.Once
 }
 
 // tabKeeper is the tab-roster surface the /v1/agent/tab-* routes bind to
@@ -383,7 +387,8 @@ func RunAgentServer(opts AgentServerOptions, stdout io.Writer) error {
 		title:   opts.Title,
 		events:  newEventsHub(),
 		// The workspace's crash-stable editor identity (#6092): repo + title.
-		repoPath: opts.RepoPath,
+		repoPath:    opts.RepoPath,
+		captureStop: make(chan struct{}),
 	}
 
 	// A previous agent-server for this workspace may have been killed hard and left
@@ -452,6 +457,7 @@ func RunAgentServer(opts AgentServerOptions, stdout io.Writer) error {
 	// tmux session or worktree is orphaned. Durability of in-progress work is the
 	// driving daemon's job (archive = push branch, epic §5), not the agent-server's.
 	_ = closeTCP.close()
+	hs.stopConversationCaptures()
 	if err := hs.stopEditor(); err != nil {
 		log.WarningLog.Printf("agent-server: workspace editor teardown on shutdown: %v", err)
 	}

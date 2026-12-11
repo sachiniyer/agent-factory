@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/sachiniyer/agent-factory/session"
+	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
 // MaxTrustPromptAttempts and trustPromptRetryDelay are THE trust-prompt
@@ -93,10 +94,26 @@ type TrustPromptTarget interface {
 // is followed by a fresh readiness wait before the next check; the loop ends
 // when the pane shows no dialog. A nil ctx is treated as context.Background().
 func DismissTrustPrompt(ctx context.Context, target TrustPromptTarget) error {
+	return dismissTrustPrompt(ctx, target, true)
+}
+
+// dismissTrustPrompt is DismissTrustPrompt for a launch that may have nothing
+// to deliver. With delivering false, a hold on a screen only the user answers
+// (TrustPromptHoldKindReporter, tmux.DialogHoldAwaitsUser) ends the loop
+// without error: no prompt will be typed, so the screen stays for the user,
+// and spending the budget on it would only fail a create whose pane was fine
+// to hand over — codex's hooks review on a repository with project hooks
+// (#8341). With delivering true it holds and spends the budget as before.
+func dismissTrustPrompt(ctx context.Context, target TrustPromptTarget, delivering bool) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	for attempts := 0; target.CheckAndHandleTrustPrompt(); attempts++ {
+		if !delivering {
+			if reporter, ok := target.(TrustPromptHoldKindReporter); ok && tmux.DialogHoldAwaitsUser(reporter.TrustPromptHoldKind()) {
+				return nil
+			}
+		}
 		if attempts+1 >= MaxTrustPromptAttempts {
 			return trustPromptBudgetError(target)
 		}
@@ -123,15 +140,26 @@ type TrustPromptHoldReporter interface {
 	TrustPromptHold() string
 }
 
+// TrustPromptHoldKindReporter is a TrustPromptTarget that can say what kind of
+// screen its gate held on its last check, settled or not, "" for none.
+type TrustPromptHoldKindReporter interface {
+	TrustPromptHoldKind() tmux.DialogHoldKind
+}
+
 // trustPromptBudgetError is the error for a spent dismissal budget. When the
 // target's gate reports a settled hold, the error names it. The caller tears
-// the pane down on this error, so the advice is to retry in a wider pane —
-// never to answer the dialog, which is gone by the time this is read.
+// the pane down on this error, so the advice is to retry in a wider pane, or
+// for a screen no width clears, the way to start without it — never to answer
+// the dialog, which is gone by the time this is read.
 func trustPromptBudgetError(target TrustPromptTarget) error {
 	if reporter, ok := target.(TrustPromptHoldReporter); ok {
 		if held := reporter.TrustPromptHold(); held != "" {
-			return fmt.Errorf("trust prompt did not dismiss after %d attempts: af was waiting on %s — widen the pane or window and retry",
-				MaxTrustPromptAttempts, held)
+			var kind tmux.DialogHoldKind
+			if kinds, ok := target.(TrustPromptHoldKindReporter); ok {
+				kind = kinds.TrustPromptHoldKind()
+			}
+			return fmt.Errorf("trust prompt did not dismiss after %d attempts: af was waiting on %s — %s",
+				MaxTrustPromptAttempts, held, tmux.DialogHoldCreateRemedy(kind))
 		}
 	}
 	return fmt.Errorf("trust prompt did not dismiss after %d attempts", MaxTrustPromptAttempts)
@@ -151,6 +179,10 @@ func (t instanceTrustTarget) TrustPromptHold() string {
 		return hold.Subject()
 	}
 	return ""
+}
+
+func (t instanceTrustTarget) TrustPromptHoldKind() tmux.DialogHoldKind {
+	return t.inst.HeldDialogKind()
 }
 
 // StartAndSendPromptWithConversationCapture is the canonical way to start an
@@ -276,7 +308,7 @@ func WaitForReadyAndSubmitPrompt(
 		return session.PromptCouldNotConfirm, fmt.Errorf("%w: %w", ErrAgentReadiness, err)
 	}
 
-	if err := DismissTrustPrompt(ctx, instanceTrustTarget{instanceReadinessTarget{inst: instance}}); err != nil {
+	if err := dismissTrustPrompt(ctx, instanceTrustTarget{instanceReadinessTarget{inst: instance}}, prompt != ""); err != nil {
 		return session.PromptCouldNotConfirm, fmt.Errorf("%w: %w", ErrAgentReadiness, err)
 	}
 

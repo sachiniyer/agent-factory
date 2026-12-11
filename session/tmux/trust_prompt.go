@@ -311,6 +311,18 @@ func (t *TmuxSession) CheckAndHandleTrustPrompt() (held bool) {
 				return true
 			}
 		}
+		// The startup hooks review and the approval overlay: screens af never
+		// answers, each of which takes a typed prompt as its answer — a digit
+		// or Enter picks a hooks option, "y", "p" or Enter approves a command
+		// (#8341). Held on the same hidden-cursor oracle, whole or painting,
+		// and no key is sent: the answer is the user's, or the launch
+		// command's own opt-in (codex_blocking_screens.go).
+		if codexHooksReviewOf(content) || codexApprovalOverlayOf(content) {
+			cursor, err := t.readPaneCursorState()
+			if err != nil || !cursor.Visible {
+				return true
+			}
+		}
 	case ProgramGemini:
 		// Gemini CLI's folder-trust dialog (#7162): answered by label with
 		// "Trust folder", held while it paints and while Gemini relaunches

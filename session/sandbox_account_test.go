@@ -625,6 +625,25 @@ func TestAccountScopeMarkerReachesTheAgentServerOnly(t *testing.T) {
 	assert.NotContains(t, pcmd, sessionenv.AccountScopeDirEnv)
 }
 
+// A codex account's synced scope is CODEX_HOME, and the pane-facing scope dir
+// names the same directory: the exec shim seeds codex's folder trust only when
+// the two agree (#8341), so both must land with one value and both must reach
+// the pane.
+func TestCodexAccountScopeDirIsTheCodexHome(t *testing.T) {
+	acct := writeAccount(t, "codex", `{"OPENAI_API_KEY":"sk-fixture"}`)
+	sh := &recordingShell{}
+	w := &sandboxWorkspace{shell: sh, SessionDir: t.TempDir(), tokenRef: "ref", agentServerToken: "tok", program: "codex",
+		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target}}
+	require.NoError(t, w.writeRuntimeIdentity(time.Second))
+	assert.Contains(t, sh.stdin[1], "CODEX_HOME='"+w.AccountDir()+"'")
+	assert.Contains(t, sh.stdin[1], sessionenv.AccountScopeDirEnv+"='"+w.AccountDir()+"'")
+
+	cmd, err := w.agentServerCommand()
+	require.NoError(t, err)
+	assert.Contains(t, cmd, "--session-env CODEX_HOME")
+	assert.Contains(t, cmd, "--session-env "+sessionenv.AccountScopeDirEnv)
+}
+
 // A cloud-authentication selector in the HOST's environment must not route an
 // account-scoped agent to that provider's credentials (wrong identity, wrong
 // billing). The local path refuses an active selector; the daemon cannot see the
