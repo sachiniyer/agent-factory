@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/sachiniyer/agent-factory/internal/agentaccount"
 )
 
 // The table is the agents' own constants (see tokenEndpoints): a change to any
@@ -148,6 +150,33 @@ func TestTick_BreaksAnAbandonedClaudeLock(t *testing.T) {
 	require.Equal(t, 1, ep.calls())
 	_, err := os.Stat(lock)
 	require.True(t, os.IsNotExist(err))
+}
+
+// A registered account named like the lock is an account, not a lock: the
+// broker never removes it, however old, and reports the conflict instead of
+// refreshing (#8340).
+func TestTick_NeverReclaimsARegisteredAccountNamedLikeTheLock(t *testing.T) {
+	ep := newFakeTokenEndpoint(t, claudeReply("SECRET-new", "SECRET-new-r", 3600, ""))
+	h := newHarness(t, map[string]string{Claude: ep.srv.URL})
+	_, err := agentaccount.Register(h.home, Claude, "work")
+	require.NoError(t, err)
+	acct := h.account(t, Claude, "work", claudeCredentialJSON("SECRET-a", "SECRET-r", h.clock.now().Add(time.Minute)))
+	sibling, err := agentaccount.Register(h.home, Claude, "work.lock")
+	require.NoError(t, err)
+	require.Equal(t, lockPath(t, acct), sibling)
+	for _, age := range []time.Duration{time.Second, 2 * time.Minute} {
+		stamp := h.clock.now().Add(-age)
+		require.NoError(t, os.Chtimes(sibling, stamp, stamp))
+
+		res := h.broker.Tick(context.Background(), acct)
+		require.Equal(t, OutcomeFailed, res.Outcome)
+		require.Contains(t, res.Status.Message, "work.lock is a registered claude account")
+		require.Zero(t, ep.calls(), "nothing is sent while the lock cannot be taken")
+		info, err := os.Stat(sibling)
+		require.NoError(t, err, "the registered account is never removed")
+		require.True(t, info.IsDir())
+		h.clock.advance(time.Hour) // past the failure backoff
+	}
 }
 
 // The lock is claude's protocol: while the broker holds it, a claude process

@@ -468,6 +468,14 @@ func reservedBy(root, name string) bool {
 	return err == nil && strings.TrimSpace(string(owner)) == name
 }
 
+// Registered reports whether dir is a registered account's directory, by the
+// reservation Register records beside it. The credential broker asks before it
+// reclaims an abandoned claude refresh lock: `work.lock` registered beside
+// `work` is an account, not a lock, and must never be removed (#8340).
+func Registered(dir string) bool {
+	return reservedBy(filepath.Dir(dir), filepath.Base(dir))
+}
+
 // Resolve picks the account for a session: an explicit --account, else the
 // project default, else the global one. Same precedence as every other key, so
 // there is nothing new for an operator to learn.
