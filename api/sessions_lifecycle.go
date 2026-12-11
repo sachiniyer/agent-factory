@@ -63,6 +63,14 @@ directory on it, never the daemon's local checkout.`,
 		if err != nil {
 			return jsonError(err)
 		}
+		// --id targets a session by its stable id instead of <title>; the two are
+		// mutually exclusive, mirroring the archive command's --self/<title>
+		// guard. The daemon's resolver treats a non-empty id as authoritative
+		// and ignores the title, so forwarding both would silently destroy the
+		// id-named session while the user named a different <title>.
+		if title != "" && id != "" {
+			return jsonError(fmt.Errorf("cannot combine --id with a <title> argument; --id targets the session by its stable id"))
+		}
 		display := title
 		if display == "" {
 			display = id
