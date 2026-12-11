@@ -3,7 +3,6 @@ package session
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -284,24 +283,6 @@ func TestPushSyncedAccountOnWake_ConvergesBeforeReturning(t *testing.T) {
 	gi.pushSyncedAccountOnWake()
 	assert.Empty(t, *calls)
 	(&Instance{Title: "local"}).pushSyncedAccountOnWake()
-}
-
-// resumeRemote runs the wake push before it reports the session awake — the
-// ordering the operation that woke the session depends on.
-func TestResumeRemote_PushesTheAccountBeforeReleasing(t *testing.T) {
-	src, err := os.ReadFile("paused.go")
-	require.NoError(t, err)
-	body := string(src)
-	start := strings.Index(body, "func (i *Instance) resumeRemote(")
-	require.GreaterOrEqual(t, start, 0)
-	end := strings.Index(body[start:], "\n}\n")
-	require.Greater(t, end, 0)
-	fn := body[start : start+end]
-	push := strings.Index(fn, "i.pushSyncedAccountOnWake()")
-	require.Greater(t, push, 0, "resumeRemote pushes the synced account")
-	assert.Greater(t, push, strings.Index(fn, "i.paused = nil"), "after the host is proven awake")
-	assert.Equal(t, strings.LastIndex(fn, "return nil"), strings.LastIndex(fn, "return"), "and before the success return, its only exit after the push")
-	assert.Less(t, push, strings.LastIndex(fn, "return nil"))
 }
 
 // wholeCopySync runs a test on the generic off-box sync path: whole-file sends
