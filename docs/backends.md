@@ -1790,8 +1790,10 @@ config, so the host's own login is neither read nor replaced.
 `claude:.claude.json`, `codex:config.toml`, `codex:AGENTS.md`) lists agent
 personalization af places in that same scope — read from the operator's own agent
 home on the daemon machine, written beside the synced credentials, one way, and
-removed with them. It applies only on a listed host and only to an account-scoped
-session; a repository can never set it. A copied codex `config.toml` is rewritten to
+removed with them. It applies only to an account-scoped session whose target
+licenses account sync — a listed host, or a `provision_cmd` hook sandbox its
+project opted in via `[hook_credentials] agent` (see below); a repository can
+never set it. A copied codex `config.toml` is rewritten to
 the file credential store so it cannot override the session's account. A declared
 file af cannot place — missing, unreadable, not a regular file, unparsable, or
 pushing the placement archive over its 64 MiB bound — is skipped rather than
