@@ -164,6 +164,8 @@ var auditedMkdir = map[string]struct {
 		"Creates the launch-capability socket's private directory one level under os.TempDir() (a short path, since sun_path is 104 bytes), never under the AF home; the system temp dir is the existing parent, so a missing parent is ENOENT (fail closed), not recreated. Callers verify the result is a real 0700 directory owned by this uid before binding."},
 	"internal/agentaccount/agentaccount.go:Register": {1,
 		"Creates one account beneath accounts/<agent>, whose parent is created through guarded afhome.MkdirAll; ENOENT if gone."},
+	"internal/credbroker/lock.go:acquireClaudeLock": {1,
+		"Creates claude's own refresh lock, <account dir>.lock, as the sibling of an existing account directory (proper-lockfile's protocol, #8340); filepath.EvalSymlinks has just resolved that account directory, so its parent exists, and a gone parent is ENOENT, never re-created."},
 	"internal/upgradetxn/install_lock.go:ensureLockRoot": {1,
 		"Creates upgrade/ directly beneath the existing AF home; Mkdir returns ENOENT if that parent is gone."},
 	"internal/upgradetxn/storage_metadata.go:prepareMetadataParents": {1,

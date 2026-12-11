@@ -421,14 +421,36 @@ func List(home, agent string) ([]string, error) {
 		}
 		return nil, err
 	}
+	present := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		present[entry.Name()] = true
+	}
 	var names []string
 	for _, entry := range entries {
-		if entry.IsDir() && ValidateName(entry.Name()) == nil {
-			names = append(names, entry.Name())
+		if !entry.IsDir() || ValidateName(entry.Name()) != nil {
+			continue
 		}
+		if isRefreshLockOf(entry.Name(), present) {
+			continue
+		}
+		names = append(names, entry.Name())
 	}
 	sort.Strings(names)
 	return names, nil
+}
+
+// isRefreshLockOf reports whether name is claude's refresh lock for an account
+// beside it rather than an account of its own. Claude Code locks its config
+// directory with proper-lockfile, which makes the SIBLING directory
+// `<dir>.lock` while it refreshes — for an account that is
+// accounts/claude/<name>.lock — and af's credential broker takes the same lock
+// (#8340). Without this, `work.lock` would flash into the account list, and
+// into the handoff candidates read from it, for the second a refresh takes. A
+// directory named `<x>.lock` with no account `<x>` beside it is still an
+// account: the name rule admits it.
+func isRefreshLockOf(name string, present map[string]bool) bool {
+	base, ok := strings.CutSuffix(name, ".lock")
+	return ok && base != "" && present[base]
 }
 
 // Resolve picks the account for a session: an explicit --account, else the

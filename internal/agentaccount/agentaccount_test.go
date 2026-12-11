@@ -144,6 +144,22 @@ func TestList_EmptyOnAFreshHomeAndSortedAfterRegistration(t *testing.T) {
 	require.Equal(t, []string{"alpha", "zulu"}, names)
 }
 
+// claude's refresh lock — and the credential broker's, which takes the same one
+// (#8340) — is the sibling directory `<account>.lock`. It must never be listed
+// as an account of its own; a `<x>.lock` with no `<x>` beside it still is one.
+func TestList_SkipsAClaudeRefreshLockBesideItsAccount(t *testing.T) {
+	home := t.TempDir()
+	dir, err := Register(home, "claude", "work")
+	require.NoError(t, err)
+	require.NoError(t, os.Mkdir(dir+".lock", 0o700))
+	_, err = Register(home, "claude", "solo.lock")
+	require.NoError(t, err)
+
+	names, err := List(home, "claude")
+	require.NoError(t, err)
+	require.Equal(t, []string{"solo.lock", "work"}, names)
+}
+
 // Same precedence as every other key, and an empty result means "none".
 func TestResolve_PrefersExplicitThenProjectThenGlobal(t *testing.T) {
 	require.Equal(t, "flag", Resolve("flag", "project", "global"))

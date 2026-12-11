@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/internal/credbroker"
 	"github.com/sachiniyer/agent-factory/log"
 )
 
@@ -287,6 +288,34 @@ func (i *Instance) ReconcileSyncedAccount(stop <-chan struct{}) error {
 			w.spec.Account.Name, i.Title, res.Skipped, res.PushSkipped, res.PushErr)
 	}
 	return nil
+}
+
+// BrokeredAccount reports the rotating account (claude or codex) this session's
+// off-box synced scope carries, for the daemon's credential broker (#8340): an
+// account backing at least one live off-box scope is refreshed by the daemon
+// ahead of expiry, because every off-box copy of a rotating login is another
+// refresher holding the same refresh token.
+//
+// A paused or asleep scope still counts — its copy is still out there, and the
+// registry must be fresh when it resumes. A session without a synced scope, one
+// whose provisioner was reaped, or one carrying a non-rotating account reports
+// false. The read never waits: when the provisioner's reapMu is busy (a
+// reconcile, a swap or a teardown in flight) it reports false for this call,
+// and the broker's next tick asks again.
+func (i *Instance) BrokeredAccount() (credbroker.Account, bool) {
+	p := i.sandboxProvisioner()
+	if p == nil || !p.reapMu.TryLock() {
+		return credbroker.Account{}, false
+	}
+	defer p.reapMu.Unlock()
+	if p.reaped || p.account == nil {
+		return credbroker.Account{}, false
+	}
+	acct := p.account.spec.Account
+	if acct.Dir == "" || !credbroker.Rotating(acct.Agent) {
+		return credbroker.Account{}, false
+	}
+	return credbroker.Account{Agent: acct.Agent, Name: acct.Name, Dir: acct.Dir}, true
 }
 
 // reconcileWarnQuiet is the throttle on the pass-level reconcile warnings: a
