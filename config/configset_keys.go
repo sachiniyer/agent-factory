@@ -205,6 +205,14 @@ var settableKeySpecs = map[string]settableKeySpec{
 	}},
 	"session_env_passthrough": {structured: true},
 	"sandbox_agent_config":    {structured: true},
+	// The operator's off-box injection set (#8236): names is a POSIX-name list
+	// (comma-separated on the CLI like every list leaf), file a daemon-local
+	// path to the operator env file. Values never enter config — a leaf write
+	// can only ever name a variable or point at the file that holds it.
+	"remote_env": {structured: true, subkeys: map[string]settableLeafSpec{
+		"names": {kind: cfgStringList, validate: validateRemoteEnvNamesValue},
+		"file":  {kind: cfgString},
+	}},
 	// The browser client's display preferences (#5500). The leaf form —
 	// `af config set web.terminal_font_size_phone 8` — is what the web terminal's
 	// +/- controls write through SetConfigValue, and the compact-JSON whole-table

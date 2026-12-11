@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -176,13 +177,39 @@ func TestAdoptProofRefusesWhatItCannotProve(t *testing.T) {
 
 func TestParseAdoptVerdictNeverReadsGarbageAsGone(t *testing.T) {
 	for _, out := range []string{"", "\n", "Permission denied", "GONE-ish", "PRESENT", "PRESENT   ", "OTHER"} {
-		_, gone, err := parseAdoptVerdict(out)
+		_, gone, err := parseAdoptVerdict(out, nil)
 		assert.False(t, gone, "%q", out)
 		assert.Error(t, err, "%q", out)
 	}
-	_, gone, err := parseAdoptVerdict("motd noise\nGONE\n")
+	_, gone, err := parseAdoptVerdict("motd noise\nGONE\n", nil)
 	assert.True(t, gone)
 	assert.NoError(t, err)
+}
+
+// Codex on the #8236 scrub: an injected value inside the reported path is
+// protocol — scrubbing it would corrupt adoptedWorktree — while the verdict
+// text the refusals embed must still never carry the value.
+func TestParseAdoptVerdictParsesRawPathAndScrubsErrorText(t *testing.T) {
+	const planted = "alice-token-SECRET-4"
+	injected := []remoteenv.Var{{
+		Entry: remoteenv.Entry{Name: "USER", Source: remoteenv.SourceFile},
+		Value: planted,
+	}}
+
+	wt, gone, err := parseAdoptVerdict("PRESENT /home/"+planted+"/session/worktree", injected)
+	require.NoError(t, err)
+	assert.False(t, gone)
+	assert.Equal(t, "/home/"+planted+"/session/worktree", wt,
+		"the PRESENT path is protocol and reaches adoptedWorktree byte-exact")
+
+	_, _, err = parseAdoptVerdict("OTHER the worktree /home/"+planted+"/x is missing", injected)
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), planted)
+	assert.Contains(t, err.Error(), remoteenv.ScrubMarker)
+
+	_, _, err = parseAdoptVerdict("RUNNING pid-of-"+planted, injected)
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), planted)
 }
 
 func TestAgentServerCommandCarriesTheAdoptedWorktree(t *testing.T) {
@@ -706,6 +733,50 @@ func TestAbandonAdoptionRemovesThePanePathIndirection(t *testing.T) {
 		assert.NotContains(t, s, ".af-path",
 			"a link serving a server that may still run must not be pulled from under it")
 	}
+}
+
+// Codex on the #8236 credential review: an adopting provision stages
+// af-remote.env before the steps that can fail (account sync, launch,
+// banner). The abandoned-adoption cleanup preserves the workspace — but the
+// plaintext values file must go back to the state the archive left it in:
+// removed. The workspace itself is untouched.
+func TestFailedAdoptionRemovesTheStagedEnvFile(t *testing.T) {
+	dir := t.TempDir()
+	envFile := filepath.Join(dir, "af-remote.env")
+	require.NoError(t, os.WriteFile(envFile, []byte("NPM_TOKEN=op-value\n"), 0o600))
+	workspace := filepath.Join(dir, "workspace")
+	require.NoError(t, os.MkdirAll(workspace, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(workspace, "work.txt"), []byte("preserved"), 0o644))
+
+	p := &sandboxProvisioner{
+		sessionDir: dir, sshCmd: "ssh recorded-host", tokenRef: "new-ref",
+		// This attempt reached the env-file write — the flag armed ahead of
+		// the stream — so its teardown owns removing even a partial file.
+		remoteEnvStaged: true,
+		spec:            ProvisionSpec{Adopt: &AdoptSpec{SessionDir: dir, Branch: "b"}},
+		runCommandFn: func(d time.Duration, script string, stdin io.Reader, combined bool) ([]byte, error) {
+			return localShell{}.Run(d, script, stdin, combined)
+		},
+	}
+	require.Error(t, p.provisionFailure(errors.New("banner never appeared")))
+	assert.NoFileExists(t, envFile, "a failed adoption must not leave the plaintext injected values on the host")
+	assert.FileExists(t, filepath.Join(workspace, "work.txt"), "the preserved workspace itself is untouched")
+
+	// An abandon that never staged the file issues no remote rm at all —
+	// replayed callers on a slow transport must not each pay its timeout.
+	ran := false
+	unstaged := &sandboxProvisioner{
+		sessionDir: dir, sshCmd: "ssh recorded-host", tokenRef: "new-ref",
+		spec: ProvisionSpec{Adopt: &AdoptSpec{SessionDir: dir, Branch: "b"}},
+		runCommandFn: func(d time.Duration, script string, stdin io.Reader, combined bool) ([]byte, error) {
+			if strings.Contains(script, RemoteEnvFileName) {
+				ran = true
+			}
+			return localShell{}.Run(d, script, stdin, combined)
+		},
+	}
+	require.Error(t, unstaged.provisionFailure(errors.New("refused early")))
+	assert.False(t, ran, "an attempt that never staged the file must not issue the remote rm")
 }
 
 // The double failure: the adopting provision fails AND its server cannot be

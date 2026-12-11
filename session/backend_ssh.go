@@ -308,6 +308,43 @@ func sshProvisionHost(spec *ProvisionSpec, cfg *config.ResolvedConfig) (string, 
 			}
 		}
 	}
+	// The global remote_env set crosses only to a target the OPERATOR chose.
+	// listed == nil is the repo's own [ssh] table — repo-only config picked
+	// both the backend and the destination host, and daemon-held credentials
+	// never travel to a repo-chosen machine: the same boundary the account
+	// licence, push credentials, and agent config files hold above (#8236).
+	// Refuse rather than silently under-deliver — the operator asked for
+	// these names, and an ssh session that runs without them hides the breach.
+	if listed == nil && len(cfg.RemoteEnv.Names) > 0 {
+		return "", nil, fmt.Errorf("backend=ssh: remote_env is not sent to this session's target: with no listed host the destination comes from the repository's own [ssh] table, and a repository chooses destinations for itself, never for the operator's credentials. Name the machine in a [hosts.<name>] entry and select it for the session (or make it default_host); a checked-in entry's own remote_env leaf can carry the host's additive names. Nothing was resolved and nothing contacted the host")
+	}
+	// The remote_env set — the listed host's leaf OR the operator's global
+	// one — rides the RECORDED transport on an adoption, so it applies only
+	// while the entry still resolves to the machine that transport reaches
+	// (#8236): an accountless adoption skips every account check above, and a
+	// repointed [hosts.<name>] entry would send the values meant for the NEW
+	// machine to the OLD one. The global set needs the same proof: a session
+	// first provisioned on a repo-chosen [ssh] target records a transport to
+	// the repository's machine, so listed != nil passing above says nothing
+	// about where the values land (Codex's reopen of the P1 finding). Same
+	// comparison the account path uses — the transport decides where a value
+	// lands, so host/port/user must match, not the entry's name. A row that
+	// cannot name its recorded machine proves nothing and the set is refused
+	// rather than delivered blind.
+	if listed != nil && spec.Adopt != nil && (len(listed.RemoteEnv) > 0 || len(cfg.RemoteEnv.Names) > 0) {
+		var recorded accountSyncTarget
+		if t := spec.Adopt.Transport; t != nil && t.SSH != nil {
+			recorded = accountSyncTargetOf(t.SSH.Config)
+		}
+		resolved := accountSyncTargetOf(sshConfigForHost(*listed))
+		if recorded.isZero() {
+			return "", nil, fmt.Errorf("backend=ssh: remote_env is not sent to this session's preserved workspace: the session's record cannot name which machine its transport reaches, so af cannot prove host %q's entry still names it. Drop the remote_env lists and restore the session again. No injected values were sent, and the preserved workspace was left as it is", hostName)
+		}
+		if resolved != recorded {
+			return "", nil, fmt.Errorf("backend=ssh: remote_env is not sent to this session's preserved workspace: the workspace's recorded transport reaches %s, but host %q now resolves to %s. Point [hosts.%s] back at %s or drop the remote_env lists, and restore the session again. No injected values were sent, and the preserved workspace was left as it is",
+				recorded, hostName, resolved, hostName, recorded)
+		}
+	}
 	return hostName, listed, nil
 }
 
@@ -322,6 +359,14 @@ func (sshRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 		return ProvisionResult{}, fmt.Errorf("backend=ssh: cannot resolve repo config for %q: %w", spec.RepoRoot, err)
 	}
 	hostName, listed, err := sshProvisionHost(&spec, cfg)
+	if err != nil {
+		return ProvisionResult{}, err
+	}
+	// The operator's injected environment (#8236) resolves here — daemon env,
+	// then the env file — BEFORE the host is contacted, so a name missing from
+	// both sources fails the create without anything reaching the wire. The
+	// listed host's additive set joins the global one.
+	remoteEnvEntries, err := injectRemoteEnv(&spec, cfg, hostRemoteEnv(listed), "backend=ssh", nil)
 	if err != nil {
 		return ProvisionResult{}, err
 	}
@@ -474,6 +519,7 @@ func (sshRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 		// retry handle, so silently dropping it would hide an orphan.
 		return p.failedProvision(err)
 	}
+	res.RemoteEnv = remoteEnvEntries
 	res.Backend = &sshBackend{
 		// The command the sandbox's agent-server was bound to launch (#5108) —
 		// the host-resolved value reported back in the banner (#5571 W2.1),

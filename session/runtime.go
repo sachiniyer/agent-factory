@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 )
 
@@ -238,6 +239,13 @@ type ProvisionSpec struct {
 	// for the agent. Sandboxed runtimes pass names, never values, to their
 	// version-matched agent-server.
 	SessionEnvPassthrough []string
+	// InjectedEnv carries the operator's resolved remote_env variables —
+	// name, value and source — for an off-box provision to deliver (#8236).
+	// It is the ONLY place a resolved value lives: the row, the API, logs and
+	// argv all carry the name+source projection instead (ProvisionResult.
+	// RemoteEnv). A runtime that writes a launch-time environment reads it
+	// here; local runtimes never do, so local sessions are unchanged.
+	InjectedEnv []remoteenv.Var
 }
 
 // ProvisionResult is what a Runtime hands back: the in-process Backend that
@@ -293,6 +301,11 @@ type ProvisionResult struct {
 	// The in-sandbox overlay half reports its own failures through the launch
 	// response and joins this note on the instance.
 	SetupHookFailed string
+	// RemoteEnv is the name+source projection of the operator env variables
+	// this provision injected (#8236) — which names af resolved and whether
+	// each came from the daemon environment or the env file, never a value.
+	// Persisted and refreshed by every reprovision like AgentConfigSkipped.
+	RemoteEnv []remoteenv.Entry
 }
 
 // Runtime is the provision-and-expose seam (#1592 Phase 4 PR3): given a session

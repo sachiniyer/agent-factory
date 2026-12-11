@@ -7047,7 +7047,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "1a14e3463bac";
+var CLIENT_VERSION = "ef9214af9a3b";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -9061,7 +9061,8 @@ var COMMA_LIST_KEYS = /* @__PURE__ */ new Set([
   "account_handoff.exclude_sessions",
   "limit_account_candidates",
   "network.allowed_hosts",
-  "network.cors_allowed_origins"
+  "network.cors_allowed_origins",
+  "remote_env.names"
 ]);
 function commaJoinStringList(value) {
   if (!value.every((elem) => typeof elem === "string")) {

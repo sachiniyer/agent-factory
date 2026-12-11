@@ -128,6 +128,15 @@ credential-helper resources deliberately with `docker.run_args`, or set the
 global `docker.mount_agent_credentials` grant (below); host paths and native
 keyrings are not implicitly mounted into a container.
 
+The global-only `[remote_env]` table (#8236) injects operator-chosen variables
+into a docker session by the same name-only channel: each resolved name joins
+the forwarded set as a bare `-e NAME`, and docker resolves the value in the
+client's own environment — which the daemon overlays the injected pairs onto —
+so no value ever reaches the `docker run` command line. That includes names
+whose value lives only in the operator env file: they are absent from the
+daemon's process environment, yet still arrive. See
+[configuration.md → Session environment isolation](configuration.md#session-environment-isolation).
+
 ### Agent credentials in a container
 
 Most agents authenticate from a **file in the daemon user's home** (an OAuth
@@ -1286,6 +1295,19 @@ global `session_env_passthrough` list are sent to the remote as names only; if a
 matching variable exists in the remote account's environment, the agent may
 inherit it. A local token is never copied to the SSH host implicitly.
 
+The one deliberate exception is the operator's `[remote_env]` set (#8236): the
+resolved pairs stream over the ssh channel's stdin into a `0600` env file in
+the session's remote directory, and the agent-server's launch sources it — so
+an injected value can *override* the remote account's ambient value for the
+same name (that is the feature's property), while af's own identity and
+account pins still win their collisions. `hosts.<name>.remote_env` adds names
+for one listed host on top of the global `remote_env.names`. On adoption the
+set travels only when the workspace's recorded transport still resolves to the
+currently selected host entry — the global set is also refused outright when
+the session targets the repository's own `[ssh]` table rather than a listed
+host. See
+[configuration.md → Session environment isolation](configuration.md#session-environment-isolation).
+
 ### Requirements on the remote host
 
 - An SSH server you can log into with a key, permitting **TCP forwarding**
@@ -1445,6 +1467,12 @@ the host. The file carries `global_agent_skills`, `worktree_root`, `branch_prefi
 `post_worktree_commands` as the daemon sees them — uncommitted `.agent-factory`
 edits and hooks saved in the TUI included. It never carries `sandbox.ssh`, `hosts`,
 `move_cmd` or accounts.
+
+Operator-chosen `[remote_env]` values (#8236) travel by a separate channel —
+never through the policy file: the resolved pairs stream over the session's
+connection stdin into a `0600` env file in the session directory, which the
+agent-server's launch sources. The same mechanism delivers on `backend =
+"ssh"` and on a hook `provision_cmd` whose ssh host af provisions itself.
 
 
 ### Inspect a sandbox session's work

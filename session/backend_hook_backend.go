@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/internal/shellsuggest"
 	"github.com/sachiniyer/agent-factory/log"
@@ -130,10 +131,28 @@ func (hookRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 		return ProvisionResult{}, fmt.Errorf("backend=hook: %w", err)
 	}
 	hooks := *resolved.RemoteHooks
+	// The operator's injected environment (#8236): hooks have no listed host,
+	// so only the global set applies — resolved before launch_cmd/provision_cmd
+	// run, so a missing name is a create-time error that runs nothing on the
+	// operator's infrastructure. Delivery is through the hook's own process
+	// environment — never argv — and forwarding onward is the script's job
+	// (docs/remote-hooks.md).
+	if _, err := injectRemoteEnv(&spec, resolved, nil, "backend=hook", nil); err != nil {
+		return ProvisionResult{}, err
+	}
+	injectedNames := make([]string, 0, len(spec.InjectedEnv))
+	for _, v := range spec.InjectedEnv {
+		injectedNames = append(injectedNames, v.Name)
+	}
 	p := &hookProvisioner{
 		hooks: hooks,
 		spec:  spec,
 		slug:  Slugify(spec.Title),
+		// The injected names + the env-file path they resolved against —
+		// persisted (never the values) so a cleanup rebuilt after a daemon
+		// restart re-resolves the same set for delete_cmd.
+		remoteEnvNames: injectedNames,
+		remoteEnvFile:  remoteEnvFilePath(resolved.RemoteEnv),
 		// The wire program is the configured name and flags — never af's
 		// auto-detected daemon path. The hook's agent-server resolves it on
 		// the host's login PATH (#5571).
@@ -156,9 +175,19 @@ func (hookRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 		// ask — the table is per-project only).
 		p.spec.HookProvision = true
 		p.spec.PushCredentials = resolved.HookCredentials.Push
-		return p.provisionHostOrReap()
+		res, err := p.provisionHostOrReap()
+		if err != nil {
+			return res, err
+		}
+		res.RemoteEnv = remoteenv.Entries(spec.InjectedEnv)
+		return res, nil
 	}
-	return p.provisionOrReap()
+	res, err := p.provisionOrReap()
+	if err != nil {
+		return res, err
+	}
+	res.RemoteEnv = remoteenv.Entries(spec.InjectedEnv)
+	return res, nil
 }
 
 // provisionOrReap provisions and, on ANY failure, reaps whatever launch_cmd may
@@ -235,10 +264,18 @@ func (p *hookProvisioner) manualReapCommand() string {
 
 // hookScriptOutput is one hook script's captured output, kept per-stream because
 // the endpoint contract is a STDOUT contract (docs/remote-hooks.md). Combined is
-// only for diagnostics, where both streams are worth showing.
+// only for diagnostics, where both streams are worth showing — and where the
+// injected set must be scrubbed: Stdout/Stderr stay RAW for protocol parsing
+// (an injected PORT=8080 must not corrupt the echoed http://…:8080 endpoint
+// that launch() parses), so diagnostics go through CombinedDiagnostic, which
+// removes exactly the values this run overlaid (#8236, Codex review).
 type hookScriptOutput struct {
 	Stdout []byte
 	Stderr []byte
+	// injected is the remote_env set this run overlaid into the hook's
+	// environment — kept so every diagnostic copy can scrub exactly the
+	// values af put there rather than guessing at credential shapes.
+	injected []remoteenv.Var
 }
 
 // Combined renders both streams for an error message. Interleaving is not
@@ -256,6 +293,22 @@ func (o hookScriptOutput) Combined() []byte {
 	combined = append(combined, bytes.TrimRight(o.Stderr, "\n")...)
 	combined = append(combined, '\n')
 	return append(combined, o.Stdout...)
+}
+
+// CombinedDiagnostic is the combined output scrubbed of this run's injected
+// values — the only copy error strings and logs may use. The raw Combined is
+// protocol data: a value the hook legitimately echoed inside its endpoint
+// (an injected PORT inside a URL) must survive there or the parse fails and
+// the freshly provisioned resource is reaped as a "failure" (#8236, Codex).
+func (o hookScriptOutput) CombinedDiagnostic() []byte {
+	return redactHookInjectedValues(o.Combined(), o.injected)
+}
+
+// DiagnosticSlice scrubs the same injected values out of a slice of the raw
+// streams — the contract violation's offending excerpt, which error strings
+// show but parseHookEndpoint extracted from the raw stdout.
+func (o hookScriptOutput) DiagnosticSlice(raw string) string {
+	return string(redactHookInjectedValues([]byte(raw), o.injected))
 }
 
 // runHookScriptWithResolvedEnvironment runs one hook script under a timeout and
@@ -294,7 +347,17 @@ func (o hookScriptOutput) Combined() []byte {
 // endpoint (#2637). Two regular files keep every property the comment above is
 // about — still no pipe, still nothing a surviving tunnel can hold open — while
 // letting launch read the stream the docs actually promise.
-func runHookScriptWithResolvedEnvironment(timeout time.Duration, name, agent string, authSelectors, passthrough []string, args ...string) (hookScriptOutput, *exec.Cmd, error) {
+// injected carries the operator's resolved remote_env pairs (#8236) into the
+// script's environment — overlaid AFTER the policy filter so a file-sourced
+// name (absent from the daemon's environment) still arrives, and an
+// env-sourced one re-states itself identically. The values sit in the
+// process's environment block: in argv they would be visible to `ps`, which
+// is exactly the leak class this feature exists under. Every environment-
+// contract hook receives them — launch_cmd, provision_cmd, and delete_cmd
+// alike, because the provider credentials a launch authenticates with are
+// the same ones its delete must authenticate with (Codex round-7 #8236:
+// file-sourced tokens used to vanish on the reap path and leak the sandbox).
+func runHookScriptWithResolvedEnvironment(timeout time.Duration, name, agent string, authSelectors, passthrough []string, injected []remoteenv.Var, args ...string) (hookScriptOutput, *exec.Cmd, error) {
 	makeContext := hookScriptMakeContext
 	if makeContext == nil {
 		makeContext = func(timeout time.Duration) (context.Context, context.CancelFunc) {
@@ -318,7 +381,7 @@ func runHookScriptWithResolvedEnvironment(timeout time.Duration, name, agent str
 	if err != nil {
 		return hookScriptOutput{}, nil, fmt.Errorf("resolving the hook environment policy failed: %w", err)
 	}
-	cmd.Env = filtered
+	cmd.Env = remoteenv.Overlay(filtered, injected)
 	cmd.Stdout = stdoutFile
 	cmd.Stderr = stderrFile
 	// Lead a process group so that a FAILED launch's descendants can be torn down
@@ -380,7 +443,11 @@ func runHookScriptWithResolvedEnvironment(timeout time.Duration, name, agent str
 	if readErr != nil && runErr == nil {
 		return hookScriptOutput{}, cmd, fmt.Errorf("reading the hook output failed: %w", readErr)
 	}
-	return hookScriptOutput{Stdout: stdout, Stderr: stderr}, cmd, runErr
+	// The streams stay raw — Stdout is protocol data for the endpoint parse.
+	// The injected set rides the struct so every DIAGNOSTIC copy
+	// (CombinedDiagnostic, DiagnosticSlice) scrubs exactly those values
+	// (#8236, Codex review).
+	return hookScriptOutput{Stdout: stdout, Stderr: stderr, injected: injected}, cmd, runErr
 }
 
 func createHookOutputFiles() (*os.File, *os.File, func(), error) {
@@ -420,6 +487,15 @@ type hookProvisioner struct {
 	// safe to persist in the durable cleanup handle.
 	authSelectors         []string
 	authSelectorsResolved bool
+
+	// remoteEnvNames + remoteEnvFile are the non-secret resolution metadata
+	// for the session's injected remote_env set — persisted in the cleanup
+	// handle (never the values). A teardown rebuilt after a daemon restart
+	// carries them with an EMPTY spec.InjectedEnv, and each reap attempt
+	// re-resolves the names against the same sources launch_cmd used so a
+	// transient env-file gap stays retryable (#8236, Codex round-8).
+	remoteEnvNames []string
+	remoteEnvFile  string
 
 	// launchStarted records that the kernel spawned launch_cmd — NOT that it
 	// succeeded. It gates the delete_cmd reap, so it must stay the weaker of the
@@ -480,6 +556,8 @@ func (p *hookProvisioner) cleanupData() *HookRuntimeCleanupData {
 		AuthSelectors:         append([]string(nil), p.authSelectors...),
 		AuthSelectorsResolved: true,
 		SessionEnvPassthrough: append([]string(nil), p.spec.SessionEnvPassthrough...),
+		RemoteEnvNames:        append([]string(nil), p.remoteEnvNames...),
+		RemoteEnvFile:         p.remoteEnvFile,
 	}
 }
 
@@ -514,7 +592,7 @@ func (p *hookProvisioner) launch() (*AgentServerEndpoint, error) {
 	}
 
 	out, cmd, err := runHookScriptWithResolvedEnvironment(hookLaunchTimeout, p.hooks.LaunchCmd,
-		p.environmentAgent(), p.authSelectors, p.spec.SessionEnvPassthrough, args...)
+		p.environmentAgent(), p.authSelectors, p.spec.SessionEnvPassthrough, p.spec.InjectedEnv, args...)
 
 	// Gate the reap on whether launch_cmd STARTED, not on whether it succeeded
 	// (#1955). A script that creates a VM and then times out or exits non-zero
@@ -548,7 +626,7 @@ func (p *hookProvisioner) launch() (*AgentServerEndpoint, error) {
 		// it. The path is added AFTER, so #1946's diagnostic detail and #1955's
 		// contract both hold.
 		return nil, fmt.Errorf("launch_cmd failed (%s): %w%s", p.hooks.LaunchCmd, err,
-			hookOutputSuffix(out.Combined()))
+			hookOutputSuffix(out.CombinedDiagnostic()))
 	}
 
 	endpoint, sawJSON, violation := parseHookEndpoint(string(out.Stdout))
@@ -564,16 +642,16 @@ func (p *hookProvisioner) launch() (*AgentServerEndpoint, error) {
 			"stdout carries the {\"url\",\"token\"} endpoint JSON and nothing else. Redirect every other "+
 			"writer off it — start a tunnel as `mytunnel >/dev/null 2>&1 &`, or send it to a file — and "+
 			"write progress to stderr instead. See docs/remote-hooks.md%s",
-			p.hooks.LaunchCmd, hookStdoutExcerpt(violation.offending), hookOutputSuffix(out.Combined()))
+			p.hooks.LaunchCmd, hookStdoutExcerpt(out.DiagnosticSlice(violation.offending)), hookOutputSuffix(out.CombinedDiagnostic()))
 	}
 	if !sawJSON {
 		return nil, fmt.Errorf("launch_cmd (%s) exited 0 but printed no {\"url\",\"token\"} JSON on stdout "+
-			"(see docs/remote-hooks.md for the recipe)%s", p.hooks.LaunchCmd, hookOutputSuffix(out.Combined()))
+			"(see docs/remote-hooks.md for the recipe)%s", p.hooks.LaunchCmd, hookOutputSuffix(out.CombinedDiagnostic()))
 	}
 	return nil, fmt.Errorf("launch_cmd (%s) exited 0 and printed JSON on stdout, but it is not the endpoint record; "+
 		"it must echo the af agent-server's {\"url\",\"token\"} with both non-empty "+
 		"(see docs/remote-hooks.md for the recipe)%s",
-		p.hooks.LaunchCmd, hookOutputSuffix(out.Combined()))
+		p.hooks.LaunchCmd, hookOutputSuffix(out.CombinedDiagnostic()))
 }
 
 // reap runs delete_cmd to tear down whatever launch_cmd provisioned, idempotently
@@ -605,6 +683,25 @@ func (p *hookProvisioner) reap() error {
 		return nil
 	}
 	p.resolveAuthSelectors()
+	injectedEnv := p.spec.InjectedEnv
+	if len(injectedEnv) == 0 && len(p.remoteEnvNames) > 0 {
+		// A cleanup rebuilt after a daemon restart carries only the injected
+		// names + env-file path — never the values — so re-resolve them HERE,
+		// inside the attempt, where a transient gap can recover (#8236,
+		// Codex round-8). But the re-resolution is BEST-EFFORT, never a gate:
+		// delete_cmd owns the session's teardown and needs no injected values
+		// to run, so a permanently-removed name or env file must not strand
+		// billable infrastructure behind retries that can never succeed
+		// (#8236 credential review). A failure logs loudly and reaps on
+		// without the injected set — the one outcome the remote cannot
+		// survive is delete_cmd not running.
+		resolved, err := remoteenv.Resolve(p.remoteEnvNames, p.remoteEnvFile, os.Environ())
+		if err != nil {
+			log.ErrorLog.Printf("backend=hook: delete_cmd for %q runs WITHOUT its remote_env: %v", p.slug, err)
+		} else {
+			injectedEnv = resolved
+		}
+	}
 	// runHookScript builds its timeout from context.Background(), NEVER a caller's
 	// context — and that is load-bearing here. reap's whole job is to run on the
 	// failure path, where the launch context is already cancelled or expired, and a
@@ -612,7 +709,7 @@ func (p *hookProvisioner) reap() error {
 	// spawn and the sandbox would leak in silence. That is the exact failure #1955 is
 	// about, reintroduced by the cleanup.
 	out, _, err := runHookScriptWithResolvedEnvironment(hookDeleteTimeout, p.hooks.DeleteCmd,
-		p.environmentAgent(), p.authSelectors, p.spec.SessionEnvPassthrough, "--name", p.slug)
+		p.environmentAgent(), p.authSelectors, p.spec.SessionEnvPassthrough, injectedEnv, "--name", p.slug)
 	if err == nil {
 		p.reaped = true
 		p.reapErr = nil
@@ -620,7 +717,7 @@ func (p *hookProvisioner) reap() error {
 		return nil
 	}
 	reapErr := fmt.Errorf("backend=hook: delete_cmd failed for %q: %s: %w", p.slug,
-		strings.TrimSpace(redactHookOutputTokens(string(out.Combined()))), err)
+		strings.TrimSpace(redactHookOutputTokens(string(out.CombinedDiagnostic()))), err)
 	if errors.Is(err, context.DeadlineExceeded) {
 		// A timeout is proof of NOTHING: delete_cmd was SIGKILLed mid-reap, so the
 		// remote workspace may still be running. Mark it unknown-state so

@@ -647,11 +647,11 @@ func TestDockerMountAgentCredentials_SelectorTwinRidesRunArgvAndClientEnv(t *tes
 	}
 	require.Contains(t, p.containerEnvironmentNames(), "GIT_SSH_COMMAND",
 		"the unforwarded sibling must be emitted so the image's value cannot stand")
-	require.Contains(t, p.dockerEnvironment(), "GIT_SSH_COMMAND=/op-ssh",
-		"the client env must resolve the sibling to the operator's forwarded program")
+	require.Contains(t, p.dockerRunEnvironment(), "GIT_SSH_COMMAND=/op-ssh",
+		"the docker run env must resolve the sibling to the operator's forwarded program")
 	p.spec.SessionEnvPassthrough = nil
 	require.NotContains(t, p.containerEnvironmentNames(), "GIT_SSH_COMMAND")
-	require.NotContains(t, p.dockerEnvironment(), "GIT_SSH_COMMAND=/op-ssh")
+	require.NotContains(t, p.dockerRunEnvironment(), "GIT_SSH_COMMAND=/op-ssh")
 }
 
 // TestCredentialMountOverriddenWarning_NamesReassertedToo is the R2(b)

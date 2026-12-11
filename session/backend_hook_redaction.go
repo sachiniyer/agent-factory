@@ -4,9 +4,24 @@ import (
 	"bytes"
 	"encoding/json"
 	"strings"
+
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 )
 
-const hookOutputRedaction = "[REDACTED]"
+const hookOutputRedaction = remoteenv.ScrubMarker
+
+// redactHookInjectedValues removes this run's injected values from captured
+// hook output before the output leaves the runner (#8236, Codex review) —
+// the hook backend's slice of the one scrubber every backend shares:
+// remoteenv.ScrubInjectedValues. The closed-set token policy below guards
+// values af does NOT know: an endpoint's "token" field, or an unparseable
+// payload whole. The injected set is the opposite — af resolved these
+// values itself, so a hook diagnostic that echoes one verbatim
+// (`{"error":"provider rejected <value>"}`) is scrubbed literally, in either
+// stream, however it was shaped.
+func redactHookInjectedValues(stream []byte, injected []remoteenv.Var) []byte {
+	return remoteenv.ScrubInjectedValues(stream, injected)
+}
 
 // redactHookOutputTokens applies a closed-set policy to hook output that will
 // be persisted in an error:
