@@ -86,7 +86,7 @@ func TestRepoHasLiveInstanceTitle_DeletingRowStillAborts(t *testing.T) {
 // it on the next save, reaping it). Mirrors bug_confirm_test.go's archived-row
 // test.
 func TestSessionsCreate_LoadingGhostReachesDaemon(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	silenceStdio(t)
 
 	repoRoot := filepath.Join(t.TempDir(), "repo")
@@ -134,7 +134,7 @@ func TestSessionsCreate_LoadingGhostReachesDaemon(t *testing.T) {
 // "already exists" and never reach the daemon. The Loading skip must not widen
 // into a Deleting skip at the call site.
 func TestSessionsCreate_DeletingRowStillAbortsBeforeDaemon(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	silenceStdio(t)
 
 	repoRoot := filepath.Join(t.TempDir(), "repo")

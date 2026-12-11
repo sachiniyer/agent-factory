@@ -303,6 +303,7 @@ func TestTasksAdd_EchoesResolvedProject(t *testing.T) {
 func TestTasksAdd_RefusesCloneInsideAfHome(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("AGENT_FACTORY_HOME", home)
+	localTarget(t)
 	resetAddFlags(t)
 	resetScopeFlags(t)
 	stubDaemon(t)
@@ -338,6 +339,7 @@ func TestTasksAdd_RefusesCloneInsideAfHome(t *testing.T) {
 func TestSessionsCreate_RefusesCloneInsideAfHome(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("AGENT_FACTORY_HOME", home)
+	localTarget(t)
 	silenceStdio(t)
 
 	clone := filepath.Join(home, "runtime", "detail-dlq-monitor")
@@ -365,6 +367,7 @@ func TestSessionsCreate_RefusesCloneInsideAfHome(t *testing.T) {
 func TestSessionsSendPromptCreate_RefusesCloneInsideAfHome(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("AGENT_FACTORY_HOME", home)
+	localTarget(t)
 	resetSendPromptState(t)
 	silenceStdio(t)
 
@@ -390,6 +393,7 @@ func TestSessionsSendPromptCreate_RefusesCloneInsideAfHome(t *testing.T) {
 func TestSessionsCreate_ExplicitRepoInsideAfHomeIsAllowed(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("AGENT_FACTORY_HOME", home)
+	localTarget(t)
 	silenceStdio(t)
 
 	clone := filepath.Join(home, "runtime", "deliberate")
@@ -415,6 +419,7 @@ func TestSessionsCreate_ExplicitRepoInsideAfHomeIsAllowed(t *testing.T) {
 func TestTasksAdd_ExplicitRepoInsideAfHomeIsAllowed(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("AGENT_FACTORY_HOME", home)
+	localTarget(t)
 	resetAddFlags(t)
 	resetScopeFlags(t)
 	stubDaemon(t)
@@ -442,6 +447,7 @@ func TestTasksAdd_ExplicitRepoInsideAfHomeIsAllowed(t *testing.T) {
 func TestTasksAdd_SessionWorktreeInsideAfHomeIsAllowed(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("AGENT_FACTORY_HOME", home)
+	localTarget(t)
 	resetAddFlags(t)
 	resetScopeFlags(t)
 	stubDaemon(t)
@@ -474,6 +480,7 @@ func TestGuardProjectBinding_IgnoresProjectsOutsideAfHome(t *testing.T) {
 func TestGuardProjectBinding_UsesBareIdentityOutsideAfHome(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("AGENT_FACTORY_HOME", home)
+	localTarget(t)
 	identity := filepath.Join(t.TempDir(), "origin.git")
 	workspace := filepath.Join(home, "worktrees", "bare-session")
 	repo := &config.RepoContext{

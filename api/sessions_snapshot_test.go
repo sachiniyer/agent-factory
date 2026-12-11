@@ -24,6 +24,21 @@ func remoteTarget(t *testing.T) {
 	t.Cleanup(func() { apiclient.FlagDaemonURL = prev })
 }
 
+// localTarget pins every remote-target input empty for the duration of a test:
+// the flag and both AF_DAEMON_* spellings. A test that assumes the local unix
+// socket must not silently become a remote dial when the environment exports
+// AF_DAEMON_URL/AF_DAEMON_TOKEN — a live callback env does exactly that (#8298).
+// The saved target is left alone: it lives under AGENT_FACTORY_HOME, which the
+// calling fixtures already redirect to a temp dir.
+func localTarget(t *testing.T) {
+	t.Helper()
+	prevURL, prevToken := apiclient.FlagDaemonURL, apiclient.FlagDaemonToken
+	apiclient.FlagDaemonURL, apiclient.FlagDaemonToken = "", ""
+	t.Cleanup(func() { apiclient.FlagDaemonURL, apiclient.FlagDaemonToken = prevURL, prevToken })
+	t.Setenv("AF_DAEMON_URL", "")
+	t.Setenv("AF_DAEMON_TOKEN", "")
+}
+
 // stubSnapshot swaps snapshotViaDaemon for the duration of a test so the
 // list/get/whoami read paths can be exercised against a canned daemon snapshot
 // (or a forced ErrDaemonUnavailable) without a live daemon (#1029 PR 2). The
@@ -65,7 +80,7 @@ func titlesOf(data []session.InstanceData) []string {
 // live snapshot verbatim (scoping the request by repoID) and never consults
 // disk when a daemon is reachable.
 func TestListSessions_DaemonUp(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 
 	// Disk holds DIFFERENT data so a result matching the snapshot proves the
 	// live path won and disk was not read.
@@ -98,7 +113,7 @@ func TestListSessions_DaemonUp(t *testing.T) {
 // the list path falls back to disk, aggregates across repos, and sorts the
 // result by the daemon's (repoID, title) key so both sources agree.
 func TestListSessions_DiskFallbackNoDaemon(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	stubSnapshot(t, daemonUnavailable)
 
 	// Two repos, titles deliberately out of order within and across repos.
@@ -131,7 +146,7 @@ func TestListSessions_DiskFallbackNoDaemon(t *testing.T) {
 // TestListSessions_DiskFallbackRepoScoped verifies the repo-scoped disk fallback
 // reads only the requested repo and sorts by title.
 func TestListSessions_DiskFallbackRepoScoped(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	stubSnapshot(t, daemonUnavailable)
 
 	aJSON, err := json.Marshal([]session.InstanceData{{Title: "z"}, {Title: "m"}, {Title: "a"}})
@@ -155,7 +170,7 @@ func TestListSessions_DiskFallbackRepoScoped(t *testing.T) {
 }
 
 func TestListSessions_DiskFallbackSanitizesArchiveStorageMetadata(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	stubSnapshot(t, daemonUnavailable)
 	branchCreatedByUs := true
 	stored := session.InstanceData{
@@ -253,7 +268,7 @@ func TestListSessions_DiskFallbackRestoresRelocationRecoveryOriginals(t *testing
 
 	for _, tc := range shapes {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+			useTempConfig(t)
 			stubSnapshot(t, daemonUnavailable)
 
 			stored := session.InstanceData{
@@ -315,7 +330,7 @@ func TestListSessions_DiskFallbackRestoresRelocationRecoveryOriginals(t *testing
 }
 
 func TestListSessions_DiskFallbackProjectsIdleReason(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	stubSnapshot(t, daemonUnavailable)
 
 	stored := session.InstanceData{
@@ -343,7 +358,7 @@ func TestListSessions_DiskFallbackProjectsIdleReason(t *testing.T) {
 }
 
 func TestDirectDiskFallbacksProjectIdleReason(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	attemptedAt := time.Date(2026, 8, 10, 12, 0, 0, 0, time.UTC)
 	stored := session.InstanceData{
 		Title:                    "worker",
@@ -378,7 +393,7 @@ func TestDirectDiskFallbacksProjectIdleReason(t *testing.T) {
 // TestListSessions_DiskFallbackCorruptLoud verifies the loud corrupt-file
 // behavior (#730) is preserved on the disk fallback path.
 func TestListSessions_DiskFallbackCorruptLoud(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	_ = captureWarnings(t)
 	stubSnapshot(t, daemonUnavailable)
 
@@ -402,7 +417,7 @@ func TestListSessions_DiskFallbackCorruptLoud(t *testing.T) {
 // daemon's own in-memory-miss-then-disk resolver — and that a title held by
 // neither reports the not-found sentinel.
 func TestGetSessionByTitle_DaemonUp(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	// Disk holds a title the snapshot does not: the snapshot-miss disk union
 	// must resolve it.
 	diskJSON, err := json.Marshal([]session.InstanceData{{Title: "ghost"}})
@@ -444,7 +459,7 @@ func TestGetSessionByTitle_DaemonUp(t *testing.T) {
 // TestGetSessionByTitle_DiskFallback verifies get falls back to the disk scan
 // when no daemon is reachable.
 func TestGetSessionByTitle_DiskFallback(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	stubSnapshot(t, daemonUnavailable)
 
 	diskJSON, err := json.Marshal([]session.InstanceData{{Title: "findme"}})
@@ -467,7 +482,7 @@ func TestGetSessionByTitle_DiskFallback(t *testing.T) {
 // TestWhoamiSession_DaemonUp verifies whoami matches TmuxName against the live
 // snapshot.
 func TestWhoamiSession_DaemonUp(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	// Disk holds a different TmuxName so a match must have come from the snapshot.
 	diskJSON, err := json.Marshal([]session.InstanceData{{Title: "d", TmuxName: "af_disk"}})
 	if err != nil {
@@ -496,7 +511,7 @@ func TestWhoamiSession_DaemonUp(t *testing.T) {
 // TestWhoamiSession_DiskFallback verifies whoami falls back to the disk scan
 // when no daemon is reachable.
 func TestWhoamiSession_DiskFallback(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	stubSnapshot(t, daemonUnavailable)
 
 	diskJSON, err := json.Marshal([]session.InstanceData{{Title: "mine", TmuxName: "af_mine_agent"}})
@@ -548,6 +563,7 @@ func TestSnapshotRead_RemoteVsLocalBranch(t *testing.T) {
 	})
 
 	t.Run("local permits disk fallback", func(t *testing.T) {
+		localTarget(t)
 		stubSnapshot(t, func(daemon.SnapshotRequest) ([]session.InstanceData, error) { return nil, snapErr })
 		_, _, fallBack, err := snapshotRead(daemon.SnapshotRequest{})
 		if !errors.Is(err, snapErr) {
@@ -580,7 +596,7 @@ func TestSnapshotRead_RemoteVsLocalBranch(t *testing.T) {
 // TestGetSessionByTitleInScope_RemoteTargetSurfacesError verifies a remote 401
 // surfaces even though a matching session sits on local disk (#1679, #1681).
 func TestGetSessionByTitleInScope_RemoteTargetSurfacesError(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	remoteTarget(t)
 
 	authErr := errors.New("unauthorized: invalid bearer token")
@@ -606,7 +622,7 @@ func TestGetSessionByTitleInScope_RemoteTargetSurfacesError(t *testing.T) {
 // TestGetSessionByTitleInScope_RemoteTargetSurfacesNetworkError verifies an
 // unreachable remote daemon surfaces its network error, not "instance not found".
 func TestGetSessionByTitleInScope_RemoteTargetSurfacesNetworkError(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	remoteTarget(t)
 
 	netErr := errors.New("dial tcp 10.0.0.1:443: connect: connection refused")
@@ -630,7 +646,7 @@ func TestGetSessionByTitleInScope_RemoteTargetSurfacesNetworkError(t *testing.T)
 // (unix-socket) target still falls back to disk on snapshot error exactly as
 // before — the fix must not disturb local behavior.
 func TestGetSessionByTitleInScope_LocalDiskFallbackUnchanged(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	// FlagDaemonURL empty => local target.
 	stubSnapshot(t, daemonUnavailable)
 
@@ -651,7 +667,7 @@ func TestGetSessionByTitleInScope_LocalDiskFallbackUnchanged(t *testing.T) {
 // TestWhoamiSession_RemoteTargetSurfacesError verifies whoami surfaces a remote
 // 401 even though a matching TmuxName sits on local disk (#1681).
 func TestWhoamiSession_RemoteTargetSurfacesError(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	remoteTarget(t)
 
 	authErr := errors.New("unauthorized: invalid bearer token")
@@ -674,7 +690,7 @@ func TestWhoamiSession_RemoteTargetSurfacesError(t *testing.T) {
 // TestWhoamiSession_RemoteTargetSurfacesNetworkError verifies an unreachable
 // remote daemon surfaces its network error from whoami, not "no session found".
 func TestWhoamiSession_RemoteTargetSurfacesNetworkError(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	remoteTarget(t)
 
 	netErr := errors.New("dial tcp 10.0.0.1:443: connect: connection refused")
@@ -698,7 +714,7 @@ func TestWhoamiSession_RemoteTargetSurfacesNetworkError(t *testing.T) {
 // resolves whoami from disk on snapshot error (mirrors TestWhoamiSession_DiskFallback,
 // paired here with the remote cases to document the intended contrast).
 func TestWhoamiSession_LocalDiskFallbackUnchanged(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	// FlagDaemonURL empty => local target.
 	stubSnapshot(t, daemonUnavailable)
 

@@ -162,6 +162,7 @@ func usesPromptFlag(argv []string) bool {
 func TestSendPromptDeliveryHonorsPromptFlag(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 	resetSendPromptState(t)
 	silenceCLIOutput(t)
 
@@ -239,6 +240,7 @@ func TestSendPromptDeliveryHonorsPromptFlag(t *testing.T) {
 func TestSendPromptReportsClosedDeliveryOutcome(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 	resetSendPromptState(t)
 
 	repoRoot := filepath.Join(tmp, "repo")
@@ -319,6 +321,7 @@ func silenceCLIOutput(t *testing.T) {
 func TestSessionsSendPrompt_BroadcastCarriesStableID(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 	resetBroadcastFlags(t)
 
 	repoRoot := filepath.Join(tmp, "repo")
