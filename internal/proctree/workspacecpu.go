@@ -307,7 +307,7 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 				total += c.CPU
 				continue
 			}
-			if pi, live := memberIdx[e.Parent]; live {
+			if _, live := memberIdx[e.Parent]; live {
 				// Retire the entry only on PROOF: the parent's reaped-
 				// children counter grew by this member's CPU since the
 				// member's last live reading — the wait() that reaped it
@@ -318,8 +318,22 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 				if pc, perr := read(e.Parent.PID); perr == nil &&
 					pc.StartID == e.Parent.StartID &&
 					pc.Kids-e.ParentKids >= e.CPU {
-					total += pc.CPU - members[pi].CPU
-					members[pi].CPU = pc.CPU
+					// But do not charge the parent AT pc: that reading was
+					// taken after the member loop, so folds that posted in
+					// between can belong to members this sample already
+					// counted — a live-sampled child reaped in the gap
+					// would then enter the sum twice. Credit e's own
+					// contribution instead, and only when the parent's
+					// SAMPLED reading demonstrably lacks it: a fold posts
+					// atomically, so Kids growth below e.CPU before the
+					// member-loop read cannot contain it at all — the fold
+					// landed in the gap and none of it is counted yet. The
+					// fresh pc still updates the parent's carried entry —
+					// when it exits, its frozen total rightly contains
+					// every fold.
+					if memberClock[e.Parent].Kids-e.ParentKids < e.CPU {
+						total += e.CPU
+					}
 					pe := ledger.Carried[e.Parent]
 					pe.CPU = pc.CPU
 					ledger.Carried[e.Parent] = pe
