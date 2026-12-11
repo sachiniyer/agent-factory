@@ -539,3 +539,81 @@ func TestWorkspaceTreeCPU_UnreadableMemberIsUnknown(t *testing.T) {
 		t.Fatalf("err = %v, want the member's read failure", err)
 	}
 }
+
+// TestWorkspaceTreeCPU_MemberReadsAreParentFirst is the live-member half of
+// the reap race (#5571 W11): the member list inherits map order, so a child
+// could be read before its member parent — a reap between the two reads then
+// charges the child's CPU once live AND once folded into the parent's
+// children-inclusive clock, and the parent's already-incremented Kids makes
+// the duplication invisible to the carry. The fix reads members in ancestor
+// order, so the parent's clock is sampled before the child's.
+//
+// PRE-FIX BEHAVIOR THIS REPRODUCES: map order is uncontrolled — with enough
+// members it eventually puts the descendant first, and the injected reap
+// between the reads produces the phantom sum the finding reported.
+func TestWorkspaceTreeCPU_MemberReadsAreParentFirst(t *testing.T) {
+	snap := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},   // pane root
+		130: {PID: 130, PPID: 120, SID: 120, StartID: 13, Comm: "make"}, // subtree member
+		140: {PID: 140, PPID: 130, SID: 120, StartID: 14, Comm: "cc1"},  // deeper member
+		200: {PID: 200, PPID: 1, SID: 200, StartID: 15, Comm: "orphan"}, // remembered member, no member ancestor
+		999: {PID: 999, PPID: 1, SID: 999, Comm: "unrelated"},
+	}
+	ledger := &TreeLedger{SIDs: map[int]struct{}{120: {}, 200: {}}}
+	var order []int
+	read := func(pid int) (ProcClock, error) {
+		order = append(order, pid)
+		return ProcClock{StartID: uint64(pid), CPU: time.Second}, nil
+	}
+	if _, _, err := WorkspaceTreeCPU(snap, 100, 7, 10, ledger, read); err != nil {
+		t.Fatalf("sample: %v", err)
+	}
+	at := map[int]int{}
+	for i, pid := range order {
+		at[pid] = i
+	}
+	for _, pair := range [][2]int{{120, 130}, {130, 140}} {
+		if at[pair[0]] > at[pair[1]] {
+			t.Fatalf("read order %v puts member %d before its member parent %d — a reap between the reads counts the child twice", order, pair[1], pair[0])
+		}
+	}
+
+	// The mid-loop interleave the ordering buys: the parent reads first
+	// (pre-fold), the reap lands and the child's read fails — the sample
+	// refuses rather than reporting 130+140 counted twice.
+	reaped := map[int]bool{}
+	read = func(pid int) (ProcClock, error) {
+		if pid == 120 {
+			reaped[140] = true // wait() lands after the parent's read
+		}
+		if reaped[pid] {
+			return ProcClock{}, fmt.Errorf("pid %d is gone", pid)
+		}
+		return ProcClock{StartID: uint64(pid), CPU: time.Second}, nil
+	}
+	if _, _, err := WorkspaceTreeCPU(snap, 100, 7, 10, ledger, read); err == nil {
+		t.Fatal("a child reaped between its member parent's read and its own must fail the sample, not be double-counted")
+	}
+
+	// And the zombie shape of the same gap: the child still answers with
+	// its final clock, so it counts once — and the parent's Kids recorded
+	// with its live sample stays pre-fold, so next tick's carry can still
+	// prove where the child's CPU went.
+	read = func(pid int) (ProcClock, error) {
+		if pid == 120 {
+			reaped[140] = true
+		}
+		if reaped[pid] {
+			return ProcClock{StartID: 14, CPU: 42 * time.Second}, nil // zombie: final clock, same StartID
+		}
+		return ProcClock{StartID: uint64(pid), CPU: time.Second}, nil
+	}
+	total, _, err := WorkspaceTreeCPU(snap, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("zombie mid-loop sample: %v", err)
+	}
+	if total != 45*time.Second {
+		t.Fatalf("total = %v, want 45s (120/130/200 live + the zombie's final 42s counted once)", total)
+	}
+}

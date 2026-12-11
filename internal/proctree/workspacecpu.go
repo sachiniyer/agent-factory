@@ -2,6 +2,7 @@ package proctree
 
 import (
 	"fmt"
+	"sort"
 	"time"
 )
 
@@ -195,6 +196,41 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 			}
 		}
 	}
+	// Read members parent-first. memberProcs inherits map order from the
+	// snapshot walk, so a child can land before its parent: a reap landing
+	// between the two reads then counts the child once live AND once folded
+	// into the parent's children-inclusive clock (and the parent's recorded
+	// Kids baseline is already post-fold, so the carry can never detect it
+	// either). With parents read first a mid-loop reap lands either before
+	// the parent's read — the child then answers as a zombie with its final
+	// clock, counted once, or is gone and errors the sample, the safe
+	// direction — or after both reads, where the fold is provable next tick
+	// against the pre-fold Kids baseline. Depth is the count of member
+	// ancestors, which puts every member ahead of its member descendants.
+	memberSet := make(map[int]struct{}, len(memberProcs))
+	for _, p := range memberProcs {
+		memberSet[p.PID] = struct{}{}
+	}
+	depth := make(map[int]int, len(memberProcs))
+	for _, p := range memberProcs {
+		// A ppid chain cannot cycle in a real snapshot; the chain guard is
+		// for fabricated tables only.
+		chain := map[int]bool{p.PID: true}
+		for ppid := p.PPID; ppid > 0 && !chain[ppid]; {
+			chain[ppid] = true
+			if _, member := memberSet[ppid]; member {
+				depth[p.PID]++
+			}
+			q, ok := snap[ppid]
+			if !ok {
+				break
+			}
+			ppid = q.PPID
+		}
+	}
+	sort.SliceStable(memberProcs, func(a, b int) bool {
+		return depth[memberProcs[a].PID] < depth[memberProcs[b].PID]
+	})
 	var memberIdx map[TreeProcKey]int
 	var memberClock map[TreeProcKey]ProcClock
 	if ledger != nil {
