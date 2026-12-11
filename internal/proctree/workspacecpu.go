@@ -106,15 +106,6 @@ type TreeLedger struct {
 // baseline horizon those claims were measured against: the residue check
 // and the spent amount must share one domain, so the window reaches back
 // to the oldest baseline any claim — earlier or current — used.
-//
-// Residue lives on an ABSORBED member's own entry: when the member's
-// fold was proven into a live parent's counter, the wait() receipt moved
-// the member's whole children-inclusive total — including members it
-// reaped after its last live sample (a build that waited on its compiler
-// before exiting). Residue is the proven growth beyond this member's own
-// carried charge — headroom its departed descendants' folds rode inside.
-// ResidueClaimed accumulates the descendant CPU already retired against
-// it, so one residue increase cannot cover two descendants across ticks.
 type CarriedCPU struct {
 	CPU             time.Duration
 	Parent          TreeProcKey
@@ -122,8 +113,6 @@ type CarriedCPU struct {
 	Absorbed        bool
 	KidsClaimed     time.Duration
 	KidsClaimedBase time.Duration
-	Residue         time.Duration
-	ResidueClaimed  time.Duration
 }
 
 // TreeProcKey pins a carried contribution to one process lifetime: a pid
@@ -373,13 +362,6 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 					pe := ledger.Carried[e.Parent]
 					pe.CPU = pc.CPU
 					ledger.Carried[e.Parent] = pe
-					// The transferred fold is the member's children-
-					// inclusive total at wait() — larger than e.CPU when
-					// the member reaped descendants after its last live
-					// sample. Record that proven overhang as Residue so
-					// descendants carried under THIS member can be
-					// retired against it instead of being counted twice.
-					e.Residue = pc.Kids - e.ParentKids - e.CPU
 					e.Absorbed = true
 					ledger.Carried[key] = e
 					pending[e.Parent] = append(pending[e.Parent], key)
@@ -439,25 +421,33 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 			pe.KidsClaimedBase = minBase
 			ledger.Carried[parent] = pe
 		}
-		// Reconcile descendants of absorbed members: a child carried under
-		// a departed member whose own fold was already proven into a live
-		// counter may have ridden inside that transferred subtree total —
-		// adding it again double-books the work (a build waiting on its
-		// compiler before exiting leaves exactly this shape). The child's
-		// claim is bounded by the parent's recorded Residue — the growth
-		// the absorption proved beyond the parent's own charge — shared
-		// across every descendant claiming this sample or an earlier one
-		// via ResidueClaimed, so one residue increase cannot retire two
-		// descendants. A residue that cannot cover the child leaves it
+		// Reconcile descendants of absorbed members against the same shared
+		// window: a child carried under a departed member whose fold was
+		// proven into a live counter may have ridden inside that
+		// transferred subtree total (a build waiting on its compiler before
+		// exiting posts the build's whole children-inclusive total into
+		// the reaper's charge). The only room such a fold could occupy is
+		// the counter's UNEXPLAINED growth — the window minus every claim
+		// already attributed to direct children, this sample or earlier —
+		// so the claim draws on the same KidsClaimed ledger: charging it
+		// against the parent's raw growth would let a SIBLING's fold stand
+		// in as the residue and silently lose a child that died under a
+		// different reaper. A pool that cannot cover the child leaves it
 		// carried — an unproven nested fold still counts once.
 		for _, key := range departed {
 			e := ledger.Carried[key]
 			pe, ok := ledger.Carried[e.Parent]
-			if !ok || !pe.Absorbed || pe.Residue-pe.ResidueClaimed < e.CPU {
+			if !ok || !pe.Absorbed {
 				continue
 			}
-			pe.ResidueClaimed += e.CPU
-			ledger.Carried[e.Parent] = pe
+			gc, live := memberClock[pe.Parent]
+			ge, gok := ledger.Carried[pe.Parent]
+			if !live || !gok ||
+				gc.Kids-ge.KidsClaimedBase-ge.KidsClaimed < e.CPU {
+				continue
+			}
+			ge.KidsClaimed += e.CPU
+			ledger.Carried[pe.Parent] = ge
 			e.Absorbed = true
 			ledger.Carried[key] = e
 			total -= e.CPU

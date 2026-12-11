@@ -993,8 +993,8 @@ func TestWorkspaceTreeCPU_DepartedParentFoldCarriesTheDescendantOnce(t *testing.
 	if e := ledger.Carried[TreeProcKey{PID: 140, StartID: 14}]; !e.Absorbed {
 		t.Fatal("140's fold is proven inside 130's transferred charge — it must be absorbed")
 	}
-	if e := ledger.Carried[TreeProcKey{PID: 130, StartID: 13}]; e.ResidueClaimed != 100*time.Second {
-		t.Fatalf("130's residue claim = %v, want 100s spent by 140", e.ResidueClaimed)
+	if e := ledger.Carried[TreeProcKey{PID: 120, StartID: 12}]; e.KidsClaimed != 101*time.Second {
+		t.Fatalf("120's claims = %v, want 101s (1s build + 100s compiler through it)", e.KidsClaimed)
 	}
 
 	// Sample 3: the shell keeps working — the retired descendants must not
@@ -1006,5 +1006,63 @@ func TestWorkspaceTreeCPU_DepartedParentFoldCarriesTheDescendantOnce(t *testing.
 	}
 	if total3 != 121*time.Second {
 		t.Fatalf("third total = %v, want 121s — retired descendants stay retired", total3)
+	}
+}
+
+func TestWorkspaceTreeCPU_SiblingFoldIsNotTheDepartedParentsResidue(t *testing.T) {
+	ledger := &TreeLedger{}
+	first := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
+		130: {PID: 130, PPID: 120, SID: 120, StartID: 13, Comm: "make"},
+		140: {PID: 140, PPID: 130, SID: 120, StartID: 14, Comm: "cc1"},
+		150: {PID: 150, PPID: 120, SID: 120, StartID: 15, Comm: "cc2"},
+		160: {PID: 160, PPID: 100, SID: 160, StartID: 16, Comm: "sh"},
+	}
+	entries := map[int]ProcClock{
+		120: {StartID: 12},
+		130: {StartID: 13, CPU: time.Second},
+		140: {StartID: 14, CPU: 100 * time.Second},
+		150: {StartID: 15, CPU: 100 * time.Second},
+		160: {StartID: 16},
+	}
+	read := func(pid int) (ProcClock, error) {
+		c, ok := entries[pid]
+		if !ok {
+			return ProcClock{}, fmt.Errorf("pid %d is gone", pid)
+		}
+		return c, nil
+	}
+	total1, _, err := WorkspaceTreeCPU(first, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("first sample: %v", err)
+	}
+	if total1 != 201*time.Second {
+		t.Fatalf("first total = %v, want 201s", total1)
+	}
+
+	// The build exits WITHOUT waiting on 140 — the compiler is adopted and
+	// reaped by init, so its 100s is lost to every member and its carry is
+	// legitimate. The shell's 101s Kids growth is 130(1s) + 150(100s): the
+	// sibling's fold must NOT stand in as 130's residue for 140 to claim.
+	delete(entries, 130)
+	delete(entries, 140)
+	delete(entries, 150)
+	entries[120] = ProcClock{StartID: 12, CPU: 101 * time.Second, Kids: 101 * time.Second}
+	entries[160] = ProcClock{StartID: 16, CPU: 100 * time.Second}
+	second := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
+		160: {PID: 160, PPID: 100, SID: 160, StartID: 16, Comm: "sh"},
+	}
+	total2, _, err := WorkspaceTreeCPU(second, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("second sample: %v", err)
+	}
+	if total2 != 301*time.Second {
+		t.Fatalf("second total = %v, want 301s — shell 101 + pane 100 + compiler carry 100; the sibling fold must not retire 140", total2)
+	}
+	if e := ledger.Carried[TreeProcKey{PID: 140, StartID: 14}]; e.Absorbed {
+		t.Fatal("140 was reaped by init, not by 130 — its carry must not be absorbed")
 	}
 }
