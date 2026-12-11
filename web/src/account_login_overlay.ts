@@ -98,7 +98,7 @@ export function openAccountLogin(opts: {
     "p",
     { class: "af-assistant-note" },
     `Running ${login.program} on the daemon host with this account's credential directory. ` +
-      "af never reads the credential. The pane prints a URL and a device code · sign in on any device, " +
+      "af never handles your sign-in. The pane prints a URL and a device code · sign in on any device, " +
       "then paste the code back here.",
   );
   const termHost = h("div", { class: "af-assistant-term" });
