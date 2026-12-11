@@ -200,7 +200,7 @@ func TestSnapshotAndPushBranchSeededBaselineContentAware(t *testing.T) {
 		[]byte("untouched.js\x00edited.js\x00removed.js\x00"), 0o600))
 	hashes := ""
 	for _, p := range []string{"untouched.js", "edited.js", "removed.js"} {
-		hashes += strings.TrimSpace(runGitOut(t, repo, "hash-object", "--no-filters", p)) + "\n"
+		hashes += "644:" + strings.TrimSpace(runGitOut(t, repo, "hash-object", "--no-filters", p)) + "\n"
 	}
 	require.NoError(t, os.WriteFile(filepath.Join(gd, SeedUntrackedHashesName), []byte(hashes), 0o600))
 
@@ -243,7 +243,7 @@ func TestSnapshotAndPushBranchSeededBaselineSymlinkIdentity(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(gd, SeedUntrackedBaselineName),
 		[]byte("active\x00one.cfg\x00two.cfg\x00"), 0o600))
 	fileHash := func(p string) string {
-		return strings.TrimSpace(runGitOut(t, repo, "hash-object", "--no-filters", p))
+		return "644:" + strings.TrimSpace(runGitOut(t, repo, "hash-object", "--no-filters", p))
 	}
 	require.NoError(t, os.WriteFile(filepath.Join(gd, SeedUntrackedHashesName),
 		[]byte("link:"+hex.EncodeToString([]byte("one.cfg"))+"\n"+fileHash("one.cfg")+"\n"+fileHash("two.cfg")+"\n"), 0o600))
@@ -280,7 +280,7 @@ func TestSnapshotAndPushBranchSeededBaselineIgnoresAttributes(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(repo, "image.env"), []byte("TOKEN=baked\r\n"), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(gd, SeedUntrackedBaselineName), []byte("image.env\x00"), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(gd, SeedUntrackedHashesName),
-		[]byte(strings.TrimSpace(runGitOut(t, repo, "hash-object", "--no-filters", "image.env"))+"\n"), 0o600))
+		[]byte("644:"+strings.TrimSpace(runGitOut(t, repo, "hash-object", "--no-filters", "image.env"))+"\n"), 0o600))
 
 	// The session adds an attribute rule that would change a FILTERED hash of
 	// the identical bytes.
@@ -299,6 +299,33 @@ func TestSnapshotAndPushBranchSeededBaselineIgnoresAttributes(t *testing.T) {
 	assert.Contains(t, tree, ".gitattributes", "the session's own change still publishes")
 }
 
+// A session chmod on an image file is work too (Codex #8262): git records
+// the owner-exec bit (100755 vs 100644), so a mode-only change must compare
+// different and stay staged — unstaging it would silently drop the change
+// when the sandbox is reaped.
+func TestSnapshotAndPushBranchSeededBaselineExecBit(t *testing.T) {
+	repo, gw := seededCheckoutForTest(t, "sess/execbit")
+	gd := seedGitDir(t, repo)
+
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "image.sh"), []byte("#!/bin/sh\ntrue\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(gd, SeedUntrackedBaselineName), []byte("image.sh\x00"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(gd, SeedUntrackedHashesName),
+		[]byte("644:"+strings.TrimSpace(runGitOut(t, repo, "hash-object", "--no-filters", "image.sh"))+"\n"), 0o600))
+
+	// Identical bytes, but the session makes it executable.
+	require.NoError(t, os.Chmod(filepath.Join(repo, "image.sh"), 0o755))
+
+	bare := filepath.Join(t.TempDir(), "origin.git")
+	runGit(t, repo, "clone", "--bare", "--quiet", repo, bare)
+	runGit(t, repo, "remote", "add", "origin", bare)
+
+	got, err := gw.SnapshotAndPushBranch()
+	require.NoError(t, err)
+	pushed := strings.TrimSpace(runGitOut(t, bare, "rev-parse", "refs/heads/"+got))
+	assert.Contains(t, runGitOut(t, bare, "ls-tree", pushed, "image.sh"), "100755",
+		"the mode change is session work — it publishes as 100755, not dropped as unchanged image content")
+}
+
 // A manifest shorter than its baseline (a truncated or partial write) must
 // not panic the comparison and must not unstage what it cannot vouch for:
 // the covered path still unstages, and every path beyond the manifest's
@@ -312,7 +339,7 @@ func TestSnapshotAndPushBranchSeededBaselineTruncatedManifest(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(gd, SeedUntrackedBaselineName),
 		[]byte("covered.js\x00beyond.js\x00"), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(gd, SeedUntrackedHashesName),
-		[]byte(strings.TrimSpace(runGitOut(t, repo, "hash-object", "covered.js"))+"\n"), 0o600))
+		[]byte("644:"+strings.TrimSpace(runGitOut(t, repo, "hash-object", "--no-filters", "covered.js"))+"\n"), 0o600))
 
 	bare := filepath.Join(t.TempDir(), "origin.git")
 	runGit(t, repo, "clone", "--bare", "--quiet", repo, bare)

@@ -648,9 +648,15 @@ gitc ls-files --others -z > "$gd/%s"
 #   symlink      -> "link:" + hex of the literal target (hash-object would
 #                   FOLLOW the link, so a retargeted link to identical
 #                   content would falsely compare unchanged)
-#   regular file -> hash-object --no-filters (raw bytes; a session-added
-#                   .gitattributes eol= rule must not make identical bytes
-#                   hash differently and publish a baked secret)
+#   regular file -> "755:"/"644:" + hash-object --no-filters. Raw bytes
+#                   (a session-added .gitattributes eol= rule must not make
+#                   identical bytes hash differently and publish a baked
+#                   secret) plus the OWNER-exec bit — git records 100755 vs
+#                   100644, so a session chmod +x on an image script is
+#                   work to archive, not an unchanged entry to drop. The
+#                   bit is probed with find -perm -0100: test -x answers
+#                   for the CALLING user, while git keys on S_IXUSR —
+#                   adopt (shell) and archive (Go) must read the same bit.
 #   anything else -> AF_UNHASHABLE (fifo/socket/dir: unreadable, unhashable
 #                   without blocking — it stays staged, the archive-side
 #                   bias toward keeping uncertain work)
@@ -666,7 +672,8 @@ if [ -s "$gd/%s" ]; then
     if [ -L "./$p" ]; then
       t=$(readlink "./$p" 2>/dev/null) && h=link:$(printf %%s "$t" | od -An -v -tx1 | tr -d " \n") || h=AF_UNHASHABLE
     elif [ -f "./$p" ]; then
-      h=$(git hash-object --no-filters -- "./$p" 2>/dev/null) || h=AF_UNHASHABLE
+      if [ -n "$(find "./$p" -perm -0100 2>/dev/null)" ]; then m=755; else m=644; fi
+      h=$(git hash-object --no-filters -- "./$p" 2>/dev/null) && h="$m:$h" || h=AF_UNHASHABLE
     else
       h=AF_UNHASHABLE
     fi

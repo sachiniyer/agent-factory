@@ -60,6 +60,7 @@ func TestAdoptScriptScrubsEveryExecSurface(t *testing.T) {
 		"SHALLOW", "$cdir/shallow",
 		"MIDOP", "MERGE_HEAD", "rebase-merge",
 		"af-seed-untracked-hashes", "hash-object --", "AF_UNHASHABLE",
+		"-perm -0100",
 		"info/exclude", "info/attributes",
 	} {
 		assert.Contains(t, s, want)
@@ -717,8 +718,8 @@ func TestAdoptWorkspaceSeedRecordsUntrackedBaseline(t *testing.T) {
 	paths := strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00")
 	require.Len(t, hashes, len(paths), "one recorded hash per baseline path, same order")
 	for i, p := range paths {
-		assert.Equal(t, strings.TrimSpace(gitIn(t, seed, "hash-object", "--no-filters", p)), hashes[i],
-			"the manifest records each path's at-adoption raw-bytes hash")
+		assert.Equal(t, "644:"+strings.TrimSpace(gitIn(t, seed, "hash-object", "--no-filters", p)), hashes[i],
+			"the manifest records each path's mode-prefixed raw-bytes hash")
 	}
 }
 
@@ -770,8 +771,8 @@ func TestAdoptWorkspaceSeedUnhashableBaselinePathKeepsManifest(t *testing.T) {
 			assert.Equal(t, "AF_UNHASHABLE", hashes[i],
 				"an unhashable baseline path records the sentinel — it can never match, so it stays staged")
 		default:
-			assert.Equal(t, strings.TrimSpace(gitIn(t, seed, "hash-object", "--no-filters", p)), hashes[i],
-				"the other baseline paths keep their real raw-bytes exclusion hash")
+			assert.Equal(t, "644:"+strings.TrimSpace(gitIn(t, seed, "hash-object", "--no-filters", p)), hashes[i],
+				"the other baseline paths keep their real mode-prefixed raw-bytes exclusion hash")
 		}
 	}
 }

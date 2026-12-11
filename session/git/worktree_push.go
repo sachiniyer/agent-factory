@@ -274,9 +274,12 @@ func (g *GitWorktree) seedUntrackedBaselinePath() string {
 //     retarget to a different file with identical bytes would falsely
 //     compare unchanged and the new link would be unstaged as baked
 //     (Codex #8262).
-//   - regular file  -> `git hash-object --no-filters` — raw bytes, so a
-//     session-added .gitattributes eol= rule cannot make identical bytes
-//     hash differently and publish a baked file (Codex #8262).
+//   - regular file  -> "755:"/"644:" + `git hash-object --no-filters` —
+//     raw bytes, so a session-added .gitattributes eol= rule cannot make
+//     identical bytes hash differently and publish a baked file, plus the
+//     owner-exec bit (S_IXUSR — the same bit the adopt probes with find
+//     -perm -0100), because git records 100755 vs 100644 and a session
+//     chmod +x on an image script is work to archive (Codex #8262).
 //   - anything else -> unset: matches nothing, stays staged. The adopt
 //     writes AF_UNHASHABLE for it.
 //
@@ -315,6 +318,7 @@ func (g *GitWorktree) seedBaselineUnchangedPaths(baseline string) ([]string, err
 		// files share one batched hash-object per chunk.
 		tokens := make([]string, end-off)
 		fileIdx := make([]int, 0, end-off)
+		modes := make([]string, end-off)
 		for i, p := range paths[off:end] {
 			abs := filepath.Join(g.worktreePath, p)
 			info, lerr := os.Lstat(abs)
@@ -326,6 +330,10 @@ func (g *GitWorktree) seedBaselineUnchangedPaths(baseline string) ([]string, err
 				}
 			case info.Mode().IsRegular():
 				fileIdx = append(fileIdx, i)
+				modes[i] = "644:"
+				if info.Mode().Perm()&0o100 != 0 {
+					modes[i] = "755:"
+				}
 			}
 		}
 		if len(fileIdx) > 0 {
@@ -338,7 +346,7 @@ func (g *GitWorktree) seedBaselineUnchangedPaths(baseline string) ([]string, err
 			got := strings.Split(strings.TrimSpace(out), "\n")
 			if herr == nil && len(got) == len(fileIdx) {
 				for j, h := range got {
-					tokens[fileIdx[j]] = strings.TrimSpace(h)
+					tokens[fileIdx[j]] = modes[fileIdx[j]] + strings.TrimSpace(h)
 				}
 			} else {
 				// A batch can fail on one deleted file — isolate per path so
@@ -346,7 +354,7 @@ func (g *GitWorktree) seedBaselineUnchangedPaths(baseline string) ([]string, err
 				for _, i := range fileIdx {
 					h, e := g.runGitCommand(g.worktreePath, "hash-object", "--no-filters", "--", paths[off+i])
 					if e == nil {
-						tokens[i] = strings.TrimSpace(h)
+						tokens[i] = modes[i] + strings.TrimSpace(h)
 					}
 				}
 			}
