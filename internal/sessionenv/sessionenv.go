@@ -602,7 +602,10 @@ func allowedNames(source []string, agent, command string, extras []string) map[s
 }
 
 func allowedNamesWithAuthSelectors(agent string, selectors, extras []string) map[string]struct{} {
-	allowed := make(map[string]struct{}, len(commonNames)+len(extras)+16)
+	// No capacity hint: sizing the map by arithmetic on caller-controlled
+	// lengths is an overflow surface (CodeQL go/allocation-size-overflow) and
+	// the set is small — growth is cheaper than a guarded size expression.
+	allowed := make(map[string]struct{})
 	for name := range commonNames {
 		allowed[name] = struct{}{}
 	}
