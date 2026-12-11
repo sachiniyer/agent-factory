@@ -270,8 +270,10 @@ func (g *GitWorktree) seedUntrackedBaselinePath() string {
 // stay staged for the snapshot commit rather than be unstaged as a baked
 // output. Missing hashes (a seed adopted before the manifest existed)
 // unstage everything — the pre-manifest behavior. A path that can no longer
-// be hashed — deleted by the session, unreadable — also stays staged:
-// biasing toward archiving beats losing work on an uncertain answer.
+// be hashed — deleted by the session, unreadable — also stays staged, as
+// does one whose recorded line is the AF_UNHASHABLE sentinel the adopt
+// writes for content it could not hash: biasing toward archiving beats
+// losing work on an uncertain answer.
 func (g *GitWorktree) seedBaselineUnchangedPaths(baseline string) ([]string, error) {
 	raw, err := os.ReadFile(baseline)
 	if err != nil {
@@ -302,6 +304,9 @@ func (g *GitWorktree) seedBaselineUnchangedPaths(baseline string) ([]string, err
 			got := strings.Split(strings.TrimSpace(out), "\n")
 			if len(got) == end-off {
 				for i, h := range got {
+					if off+i >= len(recorded) {
+						break // a truncated manifest answers for nothing beyond it
+					}
 					if strings.TrimSpace(h) == strings.TrimSpace(recorded[off+i]) {
 						unchanged = append(unchanged, paths[off+i])
 					}

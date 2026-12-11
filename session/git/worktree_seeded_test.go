@@ -227,6 +227,35 @@ func TestSnapshotAndPushBranchSeededBaselineContentAware(t *testing.T) {
 		strings.TrimSpace(runGitOut(t, repo, "log", "-1", "--format=%s")))
 }
 
+// A manifest shorter than its baseline (a truncated or partial write) must
+// not panic the comparison and must not unstage what it cannot vouch for:
+// the covered path still unstages, and every path beyond the manifest's
+// reach stays staged as uncertain work.
+func TestSnapshotAndPushBranchSeededBaselineTruncatedManifest(t *testing.T) {
+	repo, gw := seededCheckoutForTest(t, "sess/truncmanifest")
+	gd := seedGitDir(t, repo)
+
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "covered.js"), []byte("// image\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "beyond.js"), []byte("// image\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(gd, SeedUntrackedBaselineName),
+		[]byte("covered.js\x00beyond.js\x00"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(gd, SeedUntrackedHashesName),
+		[]byte(strings.TrimSpace(runGitOut(t, repo, "hash-object", "covered.js"))+"\n"), 0o600))
+
+	bare := filepath.Join(t.TempDir(), "origin.git")
+	runGit(t, repo, "clone", "--bare", "--quiet", repo, bare)
+	runGit(t, repo, "remote", "add", "origin", bare)
+
+	got, err := gw.SnapshotAndPushBranch()
+	require.NoError(t, err)
+	pushed := strings.TrimSpace(runGitOut(t, bare, "rev-parse", "refs/heads/"+got))
+	tree := runGitOut(t, bare, "ls-tree", "-r", "--name-only", pushed)
+	assert.NotContains(t, tree, "covered.js",
+		"the path the manifest vouches for still unstages")
+	assert.Contains(t, tree, "beyond.js",
+		"a path beyond the manifest's reach stays staged — uncertain work is archived, not dropped")
+}
+
 // A baseline with no sibling hash manifest is a pre-P2.3 adoption: every
 // recorded path unstages exactly as before.
 func TestSnapshotAndPushBranchSeededBaselineNoHashManifest(t *testing.T) {

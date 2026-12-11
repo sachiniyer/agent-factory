@@ -640,19 +640,28 @@ gitc config --local --replace-all core.hooksPath /dev/null
 # an ignored .env is image content too, and a session that later edits the
 # ignore rules must not resurrect it into the push as if it were new work.
 gitc ls-files --others -z > "$gd/%s"
-# Parallel content hashes, same order: archive unstages only baseline paths
-# whose content is still exactly what the image carried — a session edit to
-# an image-shipped file is work to archive, not a baked output to hide.
+# Parallel content hashes, one LF line per baseline path IN ORDER: archive
+# unstages only baseline paths whose content is still exactly what the
+# image carried — a session edit to an image-shipped file is work to
+# archive, not a baked output to hide. One unhashable file (a dangling
+# symlink, an unreadable path) must not fail a 200-path batch into a
+# truncated manifest — a truncated manifest matches nothing and archive
+# then publishes every baked file. The per-path guard writes AF_UNHASHABLE
+# instead, which keeps the line count aligned and matches no real hash, so
+# the path stays staged — the archive-side bias toward keeping uncertain
+# work. xargs cannot call the gitc shell function, and hash-object is a
+# pure content read with no exec surface the pins exist for: plain git is
+# fine. The sh -c per batch keeps this POSIX (read has no -d in POSIX sh).
 if [ -s "$gd/%s" ]; then
-  # xargs cannot call the gitc shell function — plain git here is fine:
-  # hash-object is a pure content read, no exec surface the pins exist for.
-  xargs -0 -n 200 git -C "$d" hash-object -- < "$gd/%s" > "$gd/%s" 2>/dev/null || : > "$gd/%s"
+  xargs -0 sh -c 'sd=$1; shift; for p in "$@"; do
+    h=$(git -C "$sd" hash-object -- "$p" 2>/dev/null) || h=AF_UNHASHABLE
+    printf "%%s\n" "$h"
+  done' sh "$d" < "$gd/%s" > "$gd/%s"
 else
   : > "$gd/%s"
 fi`, git.SeedUntrackedBaselineName,
 		git.SeedUntrackedBaselineName, git.SeedUntrackedBaselineName,
-		git.SeedUntrackedHashesName, git.SeedUntrackedHashesName,
-		git.SeedUntrackedHashesName)
+		git.SeedUntrackedHashesName, git.SeedUntrackedHashesName)
 	if restoreBranch != "" {
 		return preamble + fmt.Sprintf(`# The rest of origin under the snapshot's own refspec — best effort, and
 # FIRST: the snapshot's fetch config is image content, so a preserved refspec
@@ -847,13 +856,15 @@ func (w *sandboxWorkspace) adoptWorkspaceSeed(cloneTimeout, shortTimeout time.Du
 // sameGitRemoteURL reports whether two remote URLs name the same repository
 // after normalization — scheme and user-info dropped (the ssh and https
 // spellings of one GitHub repo are the same repo), scp-style (host:path) and
-// bare local paths covered. For HOSTED spellings ".git" and "/" suffixes and
-// case fold — hosted services name repositories case-insensitively, and
-// spelling the same repo "GitHub.com/Org/Repo" twice must not refuse; for a
-// filesystem path they do NOT — /srv/repo and /srv/repo.git can be two
-// repositories, and folding them would authorize adopting the wrong checkout.
-// Two URLs that normalize to nothing never match: an unclassifiable answer
-// cannot authorize adopting a checkout.
+// bare local paths covered. For HOSTED spellings the host always folds
+// (DNS is case-insensitive); the PATH folds case and the ".git" suffix only
+// on services known to name repositories case-insensitively — on a generic
+// HTTP or SSH remote the path is a literal filesystem path where
+// "/ORIGIN.git" and "/origin.git" are different repositories, and folding
+// them would authorize adopting the wrong checkout (Codex #8262). For a
+// filesystem path nothing folds either — /srv/repo and /srv/repo.git can
+// be two repositories. Two URLs that normalize to nothing never match: an
+// unclassifiable answer cannot authorize adopting a checkout.
 func sameGitRemoteURL(a, b string) bool {
 	na, nb := normalizeGitRemoteURL(a), normalizeGitRemoteURL(b)
 	return na != "" && na == nb
@@ -879,7 +890,7 @@ func normalizeGitRemoteURL(raw string) string {
 		if parsed.Host == "" {
 			return ""
 		}
-		return strings.ToLower(parsed.Host) + "/" + strings.ToLower(trimRemoteSuffixes(strings.TrimPrefix(parsed.Path, "/")))
+		return hostRepoIdentity(parsed.Host, strings.TrimPrefix(parsed.Path, "/"))
 	}
 	// scp form [user@]host:path — no "/" may precede the ":", or it is a bare
 	// path like /repo.git or ./x:y that a colon test would misread as a host.
@@ -888,10 +899,40 @@ func normalizeGitRemoteURL(raw string) string {
 		if at := strings.LastIndex(host, "@"); at >= 0 {
 			host = host[at+1:]
 		}
-		return strings.ToLower(host) + "/" + strings.ToLower(trimRemoteSuffixes(u[i+1:]))
+		return hostRepoIdentity(host, u[i+1:])
 	}
 	// A bare local path is the same identity class as file://.
 	return fileRemoteIdentity(u)
+}
+
+// caseInsensitiveRepoHosts are the hosted services whose repository
+// identifiers are case-insensitive and where "repo" names "repo.git" — the
+// path is an identifier there, not a filesystem path. Every other remote's
+// path is literal: only its trailing slashes fold.
+var caseInsensitiveRepoHosts = []string{
+	"github.com", "www.github.com",
+	"gitlab.com", "www.gitlab.com",
+	"bitbucket.org", "www.bitbucket.org",
+}
+
+// hostRepoIdentity reduces a hosted remote to "host/path". Host case always
+// folds — DNS is case-insensitive. The path is folded case-insensitively and
+// stripped of its ".git" suffix only on caseInsensitiveRepoHosts; a generic
+// HTTP or SSH remote serves literal filesystem paths, where case and ".git"
+// distinguish different repositories and folding them would authorize
+// adopting the wrong checkout.
+func hostRepoIdentity(host, path string) string {
+	h := strings.ToLower(host)
+	if h == "" {
+		return ""
+	}
+	p := strings.TrimLeft(path, "/")
+	for _, known := range caseInsensitiveRepoHosts {
+		if h == known {
+			return h + "/" + strings.ToLower(trimRemoteSuffixes(p))
+		}
+	}
+	return h + "/" + strings.TrimRight(p, "/")
 }
 
 // fileRemoteIdentity is the normalized identity of a filesystem remote path:

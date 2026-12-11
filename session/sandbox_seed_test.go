@@ -887,6 +887,23 @@ func TestSameGitRemoteURL(t *testing.T) {
 		// (hosted-URL equivalence does not apply to paths).
 		{"/srv/checkouts/widgets.git", "file:///srv/checkouts/widgets", false},
 		{"/srv/checkouts/widgets", "/srv/checkouts/widgets.git", false},
+		// Case-insensitive repository identities fold on the services that
+		// document it — GitHub/GitLab/Bitbucket — spelling the same repo
+		// "Org/Repo" two ways must not refuse a legitimate seed.
+		{"https://github.com/ACME/Widgets.git", "git@github.com:acme/widgets.git", true},
+		{"https://gitlab.com/Acme/Widgets.git", "git@gitlab.com:acme/widgets", true},
+		{"git@bitbucket.org:ACME/widgets.git", "https://bitbucket.org/acme/widgets.git", true},
+		// On a generic HTTP or SSH remote the path is a LITERAL filesystem
+		// path: case and ".git" distinguish different repositories, and
+		// folding them would authorize adopting the wrong checkout.
+		{"https://git.internal/ORIGIN.git", "https://git.internal/origin.git", false},
+		{"git@git.internal:ORG/repo.git", "git@git.internal:org/repo.git", false},
+		{"git@git.internal:org/repo", "git@git.internal:org/repo.git", false},
+		{"https://git.internal/org/repo", "https://git.internal/org/repo.git", false},
+		// Host case still folds everywhere — DNS is case-insensitive — and
+		// so does a trailing slash on the literal path.
+		{"https://GIT.internal/org/repo.git", "https://git.internal/org/repo.git", true},
+		{"git@GIT.internal:org/repo/", "git@git.internal:org/repo", true},
 		{"git@github.com:acme/widgets.git", "git@gitlab.com:acme/widgets.git", false},
 		{"https://github.com/acme/widgets.git", "https://github.com/acme/other.git", false},
 		{"", "https://github.com/acme/widgets.git", false},
