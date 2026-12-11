@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/internal/afhome"
@@ -96,6 +97,52 @@ func StatusPath(home, agent, name string) (string, error) {
 		return "", errors.New("no agent-factory home")
 	}
 	return filepath.Join(home, StatusDirName, agent, name+".json"), nil
+}
+
+// Summary is the one line every surface renders for a status: its label, then
+// why — "refresh failed: HTTP 503", "login required: …".
+func (s Status) Summary() string {
+	msg := strings.TrimPrefix(s.Message, s.State.Label()+": ")
+	if msg == "" {
+		return s.State.Label()
+	}
+	return s.State.Label() + ": " + msg
+}
+
+// Current returns acct's recorded status only while it still describes the
+// account as it is now, so a surface never shows a verdict about a login that
+// has since changed: the broker stopped refreshing it when its last off-box
+// scope went away, and the agent or a fresh login rewrote the file since.
+//
+//   - A verdict about a credential file (CredentialVersion set) is current while
+//     the file still holds exactly those bytes. The file is read to digest it,
+//     under the same bound the broker reads it with; nothing of it is kept.
+//   - "login required" because the file was missing is current while it still
+//     is.
+//   - A verdict about the platform or the agent's own config (claude on macOS,
+//     codex's credential store) carries no version and stays current.
+func Current(home string, acct Account) (Status, bool, error) {
+	st, ok, err := ReadStatus(home, acct.Agent, acct.Name)
+	if err != nil || !ok {
+		return Status{}, false, err
+	}
+	rel, _ := CredentialFile(acct.Agent)
+	data, readErr := readCredential(filepath.Join(acct.Dir, rel))
+	switch {
+	case st.CredentialVersion != "":
+		if readErr != nil || digest(data) != st.CredentialVersion {
+			return Status{}, false, nil
+		}
+	case st.State == StateLoginRequired:
+		if !errors.Is(readErr, fs.ErrNotExist) {
+			return Status{}, false, nil
+		}
+	case st.State == StateOK:
+		// An ok status from before versions were recorded cannot be tied to
+		// the file; say nothing rather than vouch for a login it never saw.
+		return Status{}, false, nil
+	}
+	return st, true, nil
 }
 
 // ReadStatus returns the broker's recorded status for one account, and false

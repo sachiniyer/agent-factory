@@ -17,8 +17,8 @@ import (
 // says which variable points it at the account — and until now it only PRINTED
 // them for the operator to paste. This file is what lets af RUN that invocation.
 //
-// The design principle does not change and is what bounds everything here: af
-// never reads, stores, or forwards the credential. It sets one variable, hands
+// The design principle does not change and is what bounds everything here: the
+// login never reads, stores, or forwards the credential. It sets one variable, hands
 // the terminal to the agent's own flow, and afterwards asks the FILESYSTEM
 // whether the agent wrote its own artifact — by stat, never by open. Anything
 // that parses or persists a token belongs in the agent, not in af.

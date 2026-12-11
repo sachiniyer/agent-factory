@@ -8,9 +8,12 @@ or resume automatically.
 ## Accounts
 
 An **account** is one of an agent's logged-in identities, held as a directory
-the agent CLI treats as its home. `af` never reads, stores, or forwards the
-credential itself: it decides which directory a session sees, and the agent's
-own login flow puts the material there.
+the agent CLI treats as its home. `af` never logs in for you: the agent's own
+login flow puts the credential there, and `af` decides which directory a session
+sees. `af` handles the credential itself only to carry an account to a session
+on a listed host or hook sandbox, and to refresh a claude or codex account while
+such a session carries it (see "Refresh of off-box claude and codex accounts"
+below).
 
 ### Credential directories
 
@@ -476,6 +479,41 @@ a`, `make CODEX_HOME=1 install`, `prog --setenv CODEX_HOME /o codex`,
 master. Closing that gap — protected-name words inside commands the gate
 does not model — is #7603's job, planned against a common-command corpus
 pinned to master's verdicts.
+
+### Refresh of off-box claude and codex accounts
+
+claude and codex replace their refresh token on every refresh, and the provider
+revokes the whole login when a used one is presented again. Two copies of one
+login that can both refresh therefore log each other out, and every session on a
+listed host or a hook sandbox holds a copy (#8340). So while a claude or codex
+account backs at least one such session, paused ones included:
+
+- The off-box copy carries no refresh token of any kind: not the login's, and
+  not an MCP server's. An MCP server logged in inside the sandbox lasts one
+  token lifetime, then needs logging in again.
+- The daemon refreshes the account in the registry 30 minutes before its access
+  token expires. It sends the agent's own token request, holds claude's own
+  refresh lock while it does, and commits only if no one else wrote the file
+  in the meantime. Every off-box copy then receives the new access token within
+  seconds.
+- Nothing an off-box session writes to that login comes back to the registry.
+
+`af accounts list` adds a last column when the refresh needs attention, and
+`--json` carries the verdict under `refresh`, healthy ones included:
+
+| Column | Meaning |
+| --- | --- |
+| `refresh failed: …` | The token endpoint or the network failed. The daemon retries after 1 minute, doubling up to 10, and logs each new reason once. |
+| `login required: …` | The provider no longer accepts the refresh token. Run `af accounts login <agent> <name>`; the verdict holds until the credential file changes. |
+| `refresh unsupported: …` | The daemon cannot refresh this login: an unknown file format, claude on macOS (its live login is in the Keychain), or codex with `cli_auth_credentials_store` other than `file`. |
+
+A verdict is shown only while it still describes the credential file the account
+holds. When the last off-box session on an account ends, the daemon stops
+refreshing it, with no final refresh, and local sessions refresh the login
+themselves again, exactly as they did before. Local-only accounts are never
+refreshed by the daemon. The status lives in
+`<AF_HOME>/account-broker/<agent>/<name>.json` (mode 0600) and holds no token
+material.
 
 ### Docker and backend boundaries
 

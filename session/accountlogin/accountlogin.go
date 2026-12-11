@@ -21,7 +21,7 @@
 // hard-errors outside a git repo.
 //
 // THE DESIGN PRINCIPLE, unchanged from #3051/#2983 and what bounds everything
-// here: af never reads, stores, or forwards the credential. It sets one
+// here: the login never reads, stores, or forwards the credential. It sets one
 // variable, hands the terminal to the agent's own flow, and afterwards asks the
 // filesystem — by stat — whether the agent wrote its own artifact.
 package accountlogin
