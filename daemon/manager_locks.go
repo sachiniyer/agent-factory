@@ -28,7 +28,14 @@ import "sync"
 //
 // Audit, path by path (the order each takes):
 //
-//	CreateSession        start -> admission (bounded) -> m.mu
+//	CreateSession        admission (bounded; a local create takes it while it
+//	                     reserves its title) -> start -> m.mu. That start wait
+//	                     runs under admission, against the order above, so any
+//	                     path holding start that then waits on admission must
+//	                     bound the wait. An off-box create takes no admission and
+//	                     holds start only around its local bookkeeping — never
+//	                     across its remote provision, clone, agent start or
+//	                     teardown (createStartLock, #8342)
 //	kill                 claim -> op -> start (persists)
 //	archive              op -> start (persists)
 //	prune apply, resume  op -> start -> claim; takes NO admission (it selects no

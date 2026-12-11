@@ -152,6 +152,14 @@ type Task struct {
 	// rows written before they existed — a row without a key accepts any writer.
 	LastRunID        string     `json:"last_run_id,omitempty"`
 	LastRunStartedAt *time.Time `json:"last_run_started_at,omitempty"`
+	// LastFailedRunAt / LastFailedRunStatus are the most recent run that failed
+	// (#8342): the instant and the "errored: …" status it recorded. Unlike
+	// LastRunAt/LastRunStatus they are not overwritten by a later run — only by
+	// a newer failure — so a lost fire stays visible in `af tasks get`/`list`
+	// after the next tick reports "started". Daemon-owned, never patchable, and
+	// cleared on create (resetStoreOwnedFields).
+	LastFailedRunAt     *time.Time `json:"last_failed_run_at,omitempty"`
+	LastFailedRunStatus string     `json:"last_failed_run_status,omitempty"`
 	// DroppedEvents is the cumulative count of watch-source events discarded by
 	// the per-minute delivery cap. It is daemon-owned history, not a task
 	// definition field: create clears a client-supplied value and updates cannot
@@ -762,6 +770,9 @@ func updateTaskStatusLocked(taskID string, lastRunAt *time.Time, lastRunStatus s
 				if mutate != nil {
 					mutate(&tasks[i])
 				}
+				// A failed run outcome is also kept as the task's last
+				// failed run, which later runs do not overwrite (#8342).
+				noteFailedRun(&tasks[i], lastRunAt, lastRunStatus)
 				row = i
 				found = true
 				break

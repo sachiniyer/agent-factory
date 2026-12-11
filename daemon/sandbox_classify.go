@@ -104,7 +104,9 @@ var sandboxStringClasses = map[reflect.Type]map[string]fieldSpec{
 		// text it sends back, like a session row's host.
 		"host": callerText, "program": closedVocab("supported agent names"),
 		"last_run_target": callerText, "last_run_id": closedVocab("session id"),
-		"added_by":             closedVocab("session id"),
+		// The last failed run's status is projected to its head like
+		// last_run_status (#8342).
+		"last_failed_run_status": closedVocab("run status heads"), "added_by": closedVocab("session id"),
 		"unschedulable_reason": closedVocab("unschedulable reason enum"),
 		"arming":               closedVocab("arming enum"),
 		// Withheld by the projection but still reachable from the type: the

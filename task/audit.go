@@ -258,6 +258,8 @@ func changedFields(before, after Task) []string {
 //   - LastRunTarget: the session a delivery's verdict was stamped against (#6590).
 //     A restarted daemon re-arms an unproven send's re-verification on it, so a
 //     forged title could credit another session's turn to this task (#7059).
+//   - LastFailedRunAt / LastFailedRunStatus: the most recent failed run (#8342).
+//     A forged value would report a failure that never happened.
 //   - DroppedEvents: watcher-owned delivery history. A forged value would claim
 //     af discarded source events that it never observed.
 //   - TargetLostRefusals: delivery-owned refusal history (#8150). A forged value
@@ -298,6 +300,7 @@ func (t *Task) resetStoreOwnedFields(now time.Time) {
 	t.LastRunStatus = ""
 	t.LastRunTarget = ""
 	t.LastRunID, t.LastRunStartedAt = "", nil
+	t.LastFailedRunAt, t.LastFailedRunStatus = nil, ""
 	t.DroppedEvents = 0
 	t.TargetLostRefusals = 0
 	t.SandboxOwner = ""

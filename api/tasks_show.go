@@ -120,6 +120,7 @@ func renderTaskShow(w io.Writer, t task.Task, now time.Time, daemonURL string) {
 		row("Next run", next)
 	}
 	row("Last run", describeLastRun(t))
+	row("Last failure", describeLastFailure(t))
 	row("Schedule", describeScheduleHealth(t, now, daemonURL != ""))
 	row("Project", t.ProjectPath)
 	row("Daemon", daemonURL)
@@ -176,6 +177,20 @@ func describeLastRun(t task.Task) string {
 		out += " · " + t.LastRunStatus
 	}
 	return out
+}
+
+// describeLastFailure is the most recent failed run (#8342) once a later run
+// has replaced it as the last run — the miss a "started" next tick used to
+// erase. While the failure is still the last run, the Last run row already
+// says so and this one stays empty rather than repeat it.
+func describeLastFailure(t task.Task) string {
+	if t.LastFailedRunAt == nil {
+		return ""
+	}
+	if t.LastRunAt != nil && t.LastRunAt.Equal(*t.LastFailedRunAt) && t.LastRunStatus == t.LastFailedRunStatus {
+		return ""
+	}
+	return t.LastFailedRunAt.Format(showTimeFormat) + " · " + t.LastFailedRunStatus
 }
 
 // describeScheduleHealth is the overdue verdict with the evidence behind it.

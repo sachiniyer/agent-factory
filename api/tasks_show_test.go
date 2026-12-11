@@ -331,3 +331,33 @@ func TestTasksShow_FlagsAFarOutNextRun(t *testing.T) {
 	renderTaskShow(&out, tsk, time.Date(2026, time.September, 24, 12, 0, 0, 0, time.Local), "")
 	assert.NotContains(t, out.String(), "in 11 months")
 }
+
+// TestTasksShow_LastFailureOutlivesTheNextRun is #8342 on the human view: a
+// fire lost to a failed create is replaced as the last run by the next tick's
+// "started", and the Last failure row is what still names the miss. While the
+// failure IS the last run, the Last run row already says so and the failure row
+// stays out of the way.
+func TestTasksShow_LastFailureOutlivesTheNextRun(t *testing.T) {
+	missed := time.Date(2026, time.December, 11, 0, 35, 30, 0, time.Local)
+	const why = "errored: failed to start task session: prompt not delivered: cannot create session: timed out after 30s waiting for another worktree operation in this repository; retry after that operation finishes"
+
+	tsk := showFixture()
+	next := time.Date(2026, time.December, 11, 1, 35, 4, 0, time.Local)
+	tsk.LastRunAt, tsk.LastRunStatus = &next, "started"
+	tsk.LastFailedRunAt, tsk.LastFailedRunStatus = &missed, why
+
+	var out bytes.Buffer
+	renderTaskShow(&out, tsk, time.Date(2026, time.December, 11, 1, 40, 0, 0, time.Local), "")
+	got := out.String()
+	assert.Contains(t, got, "Last run       2026-12-11 01:35 · started")
+	assert.Contains(t, got, "Last failure   2026-12-11 00:35 · "+why,
+		"the miss must stay on the page after the next run:\n%s", got)
+
+	// The failure is still the last run: one row is enough.
+	tsk.LastRunAt, tsk.LastRunStatus = &missed, why
+	out.Reset()
+	renderTaskShow(&out, tsk, time.Date(2026, time.December, 11, 0, 40, 0, 0, time.Local), "")
+	got = out.String()
+	assert.Contains(t, got, "Last run       2026-12-11 00:35 · "+why)
+	assert.NotContains(t, got, "Last failure", "the failure is the last run; repeating it adds nothing:\n%s", got)
+}

@@ -601,8 +601,8 @@ func (s *controlServer) listTasksScoped(ctx context.Context, req ListTasksReques
 // SandboxOwner and the audit trail — the daemon's absolute path, the retained
 // project identity, internal provenance, and free-form actor text. The rest is
 // the task itself, the same shape a local agent's `af tasks list` returns,
-// except last_run_status which is projected to its closed head (the tail is
-// free-form daemon text that can embed a path).
+// except last_run_status and last_failed_run_status, which are projected to
+// their closed heads (the tail is free-form daemon text that can embed a path).
 func sandboxSafeTask(t task.Task) task.Task {
 	return task.Task{
 		ID:                      t.ID,
@@ -622,6 +622,8 @@ func sandboxSafeTask(t task.Task) task.Task {
 		LastRunTarget:           t.LastRunTarget,
 		LastRunID:               t.LastRunID,
 		LastRunStartedAt:        t.LastRunStartedAt,
+		LastFailedRunAt:         t.LastFailedRunAt,
+		LastFailedRunStatus:     sandboxRunStatusHead(t.LastFailedRunStatus),
 		AddedBy:                 t.AddedBy,
 		Overdue:                 t.Overdue,
 		MissedOccurrences:       t.MissedOccurrences,
