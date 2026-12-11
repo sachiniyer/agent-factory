@@ -99,17 +99,21 @@ done
 
 // cpuScriptServer is the session's agent-server: /v1/agent/cpu answers the
 // scripted cumulative-clock readings in order (repeating the last), /v1/agent
-// /alive answers up. Reading the tree's clock from the SERVER's own at_unix
-// means two samples never depend on clock agreement between af and the host.
+// /alive answers up, and /v1/agent/preview answers the scripted pane content
+// the awaiting-input leg reads (#8317). Reading the tree's clock from the
+// SERVER's own at_unix means two samples never depend on clock agreement
+// between af and the host.
 type cpuScriptServer struct {
 	readings []map[string]any
 	calls    atomic.Int32
 	srv      *httptest.Server
 	alive    atomic.Int32
+	pane     atomic.Value // string — the scripted agent-pane content
 }
 
 func newCPUScriptServer(t *testing.T, readings []map[string]any) *cpuScriptServer {
 	c := &cpuScriptServer{readings: readings}
+	c.pane.Store("")
 	mux := http.NewServeMux()
 	// nil readings means NO /v1/agent/cpu route at all — the unknown-CPU
 	// contract's honest shape (an old agent-server lacks it), not a scripted
@@ -125,6 +129,11 @@ func newCPUScriptServer(t *testing.T, readings []map[string]any) *cpuScriptServe
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": c.readings[n], "error": nil})
 		})
 	}
+	mux.HandleFunc("/v1/agent/preview", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		pane, _ := c.pane.Load().(string)
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"content": pane}, "error": nil})
+	})
 	mux.HandleFunc("/v1/agent/alive", func(w http.ResponseWriter, r *http.Request) {
 		c.alive.Add(1)
 		w.Header().Set("Content-Type", "application/json")
@@ -240,6 +249,19 @@ func TestIdlePauseEvaluatorBusyTreeBlocksThePause(t *testing.T) {
 	assert.False(t, have, "a busy tree resets the window, it does not pause")
 }
 
+// The claude awaiting-input frame: composer live, a finished-turn summary
+// above it and no "esc to interrupt" below — what AwaitingInputContent
+// accepts as positive between-turns evidence (#8317).
+const claudeIdlePane = "✻ Baked for 10m 46s · done 10:54 PM\n" +
+	"────────────────────────────────────────\n" +
+	"❯ \n" +
+	"────────────────────────────────────────\n" +
+	"  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 2 agents\n"
+
+func (fx *idlePauseFixture) agentTab(inst *session.Instance) {
+	inst.Tabs = []*session.Tab{{ID: "tab-agent", Name: "agent", Kind: session.TabKindAgent}}
+}
+
 func TestIdlePauseEvaluatorSuspendsAfterTheWindow(t *testing.T) {
 	fx := newIdlePauseFixture(t, "60ms", "exit 0", "exit 0")
 	base := time.Now().Add(-time.Minute)
@@ -250,7 +272,9 @@ func TestIdlePauseEvaluatorSuspendsAfterTheWindow(t *testing.T) {
 		cpuReading(100, base),
 		cpuReading(100.0005, base.Add(2*time.Second)),
 	})
+	srv.pane.Store(claudeIdlePane)
 	inst := fx.hookInstance(t, srv, "sleeper")
+	fx.agentTab(inst)
 	inst.SetStatusForTest(session.Ready)
 	fx.seedStorage(t, inst)
 	m := &Manager{cfg: &config.Config{}, instances: map[string]*session.Instance{}}
@@ -271,6 +295,78 @@ func TestIdlePauseEvaluatorSuspendsAfterTheWindow(t *testing.T) {
 	require.NoError(t, json.Unmarshal(raw, &rows))
 	require.Len(t, rows, 1)
 	require.NotNil(t, rows[0].Paused, "the pause marker survives the checkpoint")
+}
+
+// #8317: a remote claude was reported idle 20s into a running tool call while
+// its pane still showed the in-turn chrome. The LiveReady leg can be fooled —
+// the suspend-time pane read must not be: a pane that cannot positively show
+// the between-turns frame refuses the pause, matcher-covered agent or not.
+func TestIdlePauseEvaluatorNeverPausesAMidTurnClaude(t *testing.T) {
+	fx := newIdlePauseFixture(t, "60ms", "exit 0", "exit 0")
+	base := time.Now().Add(-time.Minute)
+	srv := newCPUScriptServer(t, []map[string]any{
+		cpuReading(100, base),
+		cpuReading(100.0005, base.Add(2*time.Second)),
+	})
+	// The pane as #8317 observed it: spinner row above the composer,
+	// "esc to interrupt" in the footer — a turn in flight.
+	srv.pane.Store("✻ Flibbertigibbeting… (23s · ↓ 625 tokens)\n" +
+		"────────────────────────────────────────\n" +
+		"❯ \n" +
+		"────────────────────────────────────────\n" +
+		"  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt · ← 2 agents\n")
+	inst := fx.hookInstance(t, srv, "midturn")
+	fx.agentTab(inst)
+	inst.SetStatusForTest(session.Ready) // the misread: Ready while a tool runs
+	fx.seedStorage(t, inst)
+	m := &Manager{cfg: &config.Config{}, instances: map[string]*session.Instance{}}
+
+	fx.evalOnce(m, inst)
+	time.Sleep(80 * time.Millisecond)
+	fx.evalOnce(m, inst)
+
+	m.backgroundMutationWG.Wait()
+	assert.False(t, inst.IsPaused(), "a pane still showing in-turn chrome must refuse the pause")
+	assert.False(t, fx.ran(t, "pause-ran.log"))
+	_, have := idlePauseEvidenceMap.Load(inst)
+	assert.False(t, have, "the awaiting-input leg resets the window")
+}
+
+// The CPU-quiet variant of the same gap: a tool call that burns nothing
+// (sleep, a held network wait) leaves the rate under threshold — but the
+// process it spawned is a member the window-open baseline never had.
+func TestIdlePauseEvaluatorNeverPausesOnTreeGrowth(t *testing.T) {
+	fx := newIdlePauseFixture(t, "60ms", "exit 0", "exit 0")
+	base := time.Now().Add(-time.Minute)
+	srv := newCPUScriptServer(t, []map[string]any{
+		{"cpu_seconds": 100, "at_unix": base.Unix(), "processes": 2,
+			"members": []map[string]any{
+				{"pid": 10, "comm": "node", "cpu_seconds": 60},
+				{"pid": 11, "comm": "sh", "cpu_seconds": 40},
+			}},
+		{"cpu_seconds": 100.0005, "at_unix": base.Add(2 * time.Second).Unix(), "processes": 3,
+			"members": []map[string]any{
+				{"pid": 10, "comm": "node", "cpu_seconds": 60},
+				{"pid": 11, "comm": "sh", "cpu_seconds": 40},
+				{"pid": 42, "comm": "sleep", "cpu_seconds": 0},
+			}},
+	})
+	srv.pane.Store(claudeIdlePane)
+	inst := fx.hookInstance(t, srv, "quiet-tool")
+	fx.agentTab(inst)
+	inst.SetStatusForTest(session.Ready)
+	fx.seedStorage(t, inst)
+	m := &Manager{cfg: &config.Config{}, instances: map[string]*session.Instance{}}
+
+	fx.evalOnce(m, inst) // opens the window on the 2-process baseline
+	time.Sleep(80 * time.Millisecond)
+	fx.evalOnce(m, inst) // sleep(pid 42) is a member the baseline never had
+
+	m.backgroundMutationWG.Wait()
+	assert.False(t, inst.IsPaused(), "a tree that gained a process inside the window is not quiescent")
+	assert.False(t, fx.ran(t, "pause-ran.log"))
+	_, have := idlePauseEvidenceMap.Load(inst)
+	assert.False(t, have, "the tree-composition leg resets the window")
 }
 
 func TestIdlePauseEvaluatorResetsOnAFlicker(t *testing.T) {

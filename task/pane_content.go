@@ -449,12 +449,10 @@ func IsWorkingContent(content, agent string) bool {
 // AwaitingInputContent reports whether the captured pane shows POSITIVE
 // evidence that the given agent is between turns and blocked on input — the
 // counterpart of IsWorkingContent for agents that draw no in-turn indicator
-// (#5571 W11 lifecycle review). The idle-pause evaluator asks it only for
-// agents PublishesWorkingContent cannot answer: for them "the pane is quiet"
-// cannot distinguish awaiting input from a silent mid-turn wait, so a pause
-// requires the agent's own input frame to be on screen. Agents with no
-// provable idle frame — gemini (its composer stays on screen mid-turn) and
-// every unknown program — answer false: pause is conservative-off for them,
+// (#5571 W11 lifecycle review). The idle-pause evaluator asks it of EVERY
+// agent (#8317): the liveness verdict is a cached read that a capture race
+// or an undrawn indicator can leave stale through a whole tool call, so the
+// agent's own between-turns frame must be on screen for a pause to proceed —
 // never pause on absence of evidence.
 //
 // aider's evidence is its input prompt at the pane tail: aider is a stdio
@@ -472,10 +470,41 @@ func IsWorkingContent(content, agent string) bool {
 // "Thinking · Ns (esc twice to interrupt)". So: the agent's ready frame AND
 // no submitted-turn indicator on screen. A stale Working row still answers
 // busy — the safe direction (#5571 W11 lifecycle review).
+//
+// claude, opencode and amp are the same shape: their composer/frame stays
+// drawn while a turn runs, so presence alone cannot answer — between-turns
+// is the frame PLUS the absence of the in-turn chrome isWorkingContent
+// matches. An agent mid permission dialog replaces the composer outright —
+// no frame pair, no provable idle frame, refuse (the turn is parked
+// mid-flight, not awaiting the next prompt). Agents with no provable idle
+// frame — gemini and every unknown program — answer false.
 func AwaitingInputContent(content, agent string) bool {
 	switch agent {
 	case tmux.ProgramCodex, tmux.ProgramDevin:
 		return isReadyContent(content, agent) && !submittedTurnContent(content, agent)
+	case tmux.ProgramClaude:
+		lines := strings.Split(paneAnsiEscape.ReplaceAllString(content, ""), "\n")
+		if _, _, ok := claudeComposer(lines); !ok {
+			return false
+		}
+		return !isClaudeWorkingContent(content)
+	case tmux.ProgramOpencode:
+		lines, ruleIdx, ok := opencodeFrameLines(content)
+		if !ok {
+			return false
+		}
+		for _, line := range lines[ruleIdx+1:] {
+			if opencodeWorkingIndicator.MatchString(line) {
+				return false
+			}
+		}
+		return true
+	case tmux.ProgramAmp:
+		rule, ok := ampFrameBottomRule(content)
+		if !ok {
+			return false
+		}
+		return !ampWorkingIndicator.MatchString(rule)
 	case tmux.ProgramAider:
 	default:
 		return false

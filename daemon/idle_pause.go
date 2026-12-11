@@ -29,8 +29,12 @@ import (
 //   - no af operation has targeted the session (the lastExternalContact stamp
 //     every gated op leaves);
 //   - the remote process tree is quiet — CPU below a small threshold measured
-//     across the whole window by the agent-server's /v1/agent/cpu clock. A
-//     reading that cannot be taken is "unknown", and unknown NEVER pauses;
+//     across the whole window by the agent-server's /v1/agent/cpu clock, AND
+//     the tree's process set has not grown since the window opened (a
+//     CPU-quiet tool call burns nothing yet proves the agent mid-turn, #8317).
+//     A reading that cannot be taken is "unknown", and unknown NEVER pauses;
+//   - the agent pane positively shows its own between-turns frame at suspend
+//     time — required of every agent, matcher-covered or not (#8317);
 //   - nothing lifecycle-y is in flight — no op, task run, pending swap, kill
 //     intent, or mid-pause/resume transition.
 //
@@ -188,6 +192,24 @@ func (m *Manager) evaluateIdlePause(repoID string, inst *session.Instance) {
 		return
 	}
 	ev := prev.(idlePauseEvidence)
+	// The tree-composition leg (#8317): a member that was not in the
+	// window-open baseline is work the cumulative CPU clock can miss — a
+	// CPU-quiet tool call (sleep, a held network wait, a hung lock) burns
+	// nothing yet proves the workspace is not quiescent. Departures are
+	// fine: the carry machinery already folds their cost into the counter.
+	// The set diff applies only when the baseline captured the whole tree
+	// (the wire caps the member list); the count check always applies.
+	newMember := ""
+	if len(ev.cpuStart.Members) == ev.cpuStart.Processes {
+		newMember = newTreeMember(ev.cpuStart.Members, cpu.Members)
+	}
+	if cpu.Processes > ev.cpuStart.Processes || newMember != "" {
+		if newMember == "" {
+			newMember = fmt.Sprintf("tree grew %d -> %d processes", ev.cpuStart.Processes, cpu.Processes)
+		}
+		reset(fmt.Sprintf("workspace tree gained a process: %s", newMember))
+		return
+	}
 	// The no-contact leg, evaluated against the measured span rather than the
 	// wall: a contact stamped inside the window invalidates it and the window
 	// reopens on the next tick — an idle session pauses ~pause_after after its
@@ -227,15 +249,17 @@ func (m *Manager) evaluateIdlePause(repoID string, inst *session.Instance) {
 		log.DebugLog.Printf("session %q: idle-pause CPU breakdown:%s", inst.Title, b.String())
 		return
 	}
-	// The awaiting-input leg: an agent with no working-indicator matcher can
-	// only prove it is between turns by SHOWING its input frame — a silent,
-	// low-CPU mid-turn wait (a network-bound fetch, a held lock) settles
-	// Ready on the churn exactly like awaiting input does, and pausing one
-	// suspends a host whose work is still outstanding (#5571 W11 lifecycle
-	// review). Agents the matcher covers already keep liveness honest on
-	// their own chrome; the others need positive evidence of awaiting input
-	// at suspend time — never pause on absence of evidence.
-	if !task.PublishesWorkingContent(inst.ResolvedAgent()) && !m.agentPaneAwaitingInput(inst) {
+	// The awaiting-input leg — required of EVERY agent (#8317): the LiveReady
+	// leg above is the cached verdict of the pane poll, and a capture race or
+	// an indicator the classifier missed can hold it Ready through a whole
+	// tool call (a remote claude was reported idle 20s into a running Bash
+	// tool with its spinner on screen). A fresh capture that must positively
+	// show the agent's own between-turns frame is evidence independent of
+	// that verdict: for claude/amp/opencode it is the live frame with NO
+	// in-turn chrome, for codex/devin/aider their ready frames, and anything
+	// else — or any read error — answers false. Never pause on absence of
+	// evidence.
+	if !m.agentPaneAwaitingInput(inst) {
 		reset("agent shows no provable awaiting-input frame")
 		return
 	}
@@ -243,12 +267,33 @@ func (m *Manager) evaluateIdlePause(repoID string, inst *session.Instance) {
 	m.suspendIdleSession(repoID, inst, rc.RemoteHooks, window)
 }
 
+// newTreeMember names the first current member that the window-open baseline
+// does not contain — a PID that is new, or a PID now running a different comm
+// (recycled). Baseline/current are the wire's member lists; "" means the
+// current set is wholly inside the baseline.
+func newTreeMember(baseline, current []session.TreeCPUMemberSample) string {
+	if len(baseline) == 0 || len(current) == 0 {
+		return ""
+	}
+	base := make(map[int]string, len(baseline))
+	for _, m := range baseline {
+		base[m.PID] = m.Comm
+	}
+	for _, m := range current {
+		if c, ok := base[m.PID]; !ok || c != m.Comm {
+			return fmt.Sprintf("%s(pid %d)", m.Comm, m.PID)
+		}
+	}
+	return ""
+}
+
 // agentPaneAwaitingInput captures the session's agent pane once and answers
 // whether it shows the resolved agent's input frame — the positive evidence
-// an agent without a working-indicator matcher must produce before a suspend
-// (#5571 W11). A capture error, a missing agent tab, or a program with no
-// provable idle frame (gemini, custom programs) all answer false: pause is
-// conservative-off for them, never pause on absence of evidence.
+// EVERY agent must produce before a suspend (#5571 W11, widened to
+// matcher-covered agents by #8317). A capture error, a missing agent tab,
+// in-turn chrome on the live frame, or a program with no provable idle frame
+// (gemini, custom programs) all answer false: pause is conservative-off for
+// them, never pause on absence of evidence.
 func (m *Manager) agentPaneAwaitingInput(inst *session.Instance) bool {
 	agent := inst.ResolvedAgent()
 	tabID := ""
