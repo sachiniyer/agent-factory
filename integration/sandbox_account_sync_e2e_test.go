@@ -11,19 +11,25 @@ import (
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/daemon"
 	"github.com/sachiniyer/agent-factory/internal/agentaccount"
+	"github.com/sachiniyer/agent-factory/internal/credbroker"
 	"github.com/sachiniyer/agent-factory/internal/testguard"
 )
 
 // TestSandboxAccountSyncE2E is the W7.3 regression net for session-scoped
 // account sync on a listed host (#5571, #3103): a real `af --daemon` runs two
-// sessions on a containerized sshd under ONE fake account, and the reconcile
-// loop moves a refresh from one live session's scope to the other's through the
-// registry — while never touching the remote user's global agent config — then
-// removes the scope when each session dies.
+// sessions on a containerized sshd under ONE fake claude account, and the
+// reconcile loop fans a registry refresh out to every live session's scope —
+// while never touching the remote user's global agent config — then removes the
+// scope when each session dies.
 //
-// The credentials are fakes the test writes itself; the agent is the container's
-// stub `claude`, so the "refresh" is the test writing the file on the host,
-// exactly where the agent would.
+// claude rotates its refresh token, so since #8340 every scope holds an
+// access-token-only copy (credbroker.AccessOnly) and the daemon's credential
+// broker is the one refresher: a refresh lands in the REGISTRY and is pushed
+// out, and nothing a scope writes is ever taken back. The credentials are
+// fakes the test writes itself, with an expiry in 2100 so the broker never
+// finds one due; the registry "refresh" is the test writing the file exactly
+// where the broker commits it, and the scope-side write is the test writing
+// where the sandboxed agent would.
 //
 // CI only (.github/workflows/sandbox-e2e.yml); SKIPS cleanly without docker.
 func TestSandboxAccountSyncE2E(t *testing.T) {
@@ -73,6 +79,21 @@ func TestSandboxAccountSyncE2E(t *testing.T) {
 		return `{"claudeAiOauth":{"accessToken":"` + token + `","refreshToken":"rt-` + token + `","expiresAt":4102444800000,"accountUuid":"e2e-acct-1"}}`
 	}
 	writeFile(t, registryCredPath, cred("e2e-fake-v1"), 0600)
+	// What a scope may hold: the registry's copy with every refresh token gone.
+	scoped := func(token string) string {
+		t.Helper()
+		out, err := credbroker.AccessOnly("claude", []byte(cred(token)))
+		if err != nil {
+			t.Fatalf("derive the access-only copy: %v", err)
+		}
+		if strings.Contains(string(out), "refreshToken") || strings.Contains(string(out), "rt-") {
+			t.Fatalf("the access-only copy still carries a refresh token")
+		}
+		return string(out)
+	}
+	scopeCred := func(dir string) string {
+		return host.exec(t, "cat "+dir+"/.credentials.json 2>/dev/null")
+	}
 
 	h := &harness{t: t, bin: afBin, home: home, repo: repo}
 	t.Cleanup(func() { stopDaemons(t, afBin, home) })
@@ -103,8 +124,8 @@ func TestSandboxAccountSyncE2E(t *testing.T) {
 		return scopeDir("sync-a") != ""
 	})
 	dirA := scopeDir("sync-a")
-	if got := host.exec(t, "cat "+dirA+"/.credentials.json"); got != cred("e2e-fake-v1") {
-		t.Fatalf("the synced credential on the host is %q", got)
+	if got := scopeCred(dirA); got != scoped("e2e-fake-v1") {
+		t.Fatalf("the synced credential on the host is not the registry's access-only copy (refresh token present: %t)", strings.Contains(got, "refreshToken"))
 	}
 	if got := host.exec(t, "cat /root/.claude/.credentials.json 2>/dev/null"); got != "" {
 		t.Fatalf("the remote user's global agent config was written: %q", got)
@@ -119,14 +140,27 @@ func TestSandboxAccountSyncE2E(t *testing.T) {
 	})
 	dirB := scopeDir("sync-b")
 
-	// --- a refresh on A reaches the registry, then B, without a teardown ------
-	host.execOK(t, "printf '%s' '"+strings.ReplaceAll(cred("e2e-rotated-v2"), "'", "'\\''")+"' > "+dirA+"/.credentials.json")
-	waitFor(t, "the refresh to be written back to the registry", 90*time.Second, func() bool {
-		raw, err := os.ReadFile(registryCredPath)
-		return err == nil && strings.Contains(string(raw), "e2e-rotated-v2")
+	// --- a write inside A's scope is never taken back --------------------------
+	// An agent rewrite or a login made inside the sandbox carries a refresh
+	// token: the registry must never receive it, and A's scope converges back
+	// to the registry's access-only copy.
+	host.execOK(t, "printf '%s' '"+strings.ReplaceAll(cred("e2e-scope-write"), "'", "'\\''")+"' > "+dirA+"/.credentials.json")
+	waitFor(t, "session A's scope to converge back to the registry's copy", 90*time.Second, func() bool {
+		return scopeCred(dirA) == scoped("e2e-fake-v1")
 	})
-	waitFor(t, "the refresh to fan out to session B", 90*time.Second, func() bool {
-		return strings.Contains(host.exec(t, "cat "+dirB+"/.credentials.json 2>/dev/null"), "e2e-rotated-v2")
+	if raw, err := os.ReadFile(registryCredPath); err != nil || string(raw) != cred("e2e-fake-v1") {
+		t.Fatalf("the registry changed after a scope-side write (read error %v)", err)
+	}
+
+	// --- a refresh in the registry reaches A and B, without a teardown ---------
+	// The broker commits a refresh to the registry; the reconcile pushes its
+	// access-only copy to every scope on the account.
+	writeFile(t, registryCredPath, cred("e2e-rotated-v2"), 0600)
+	waitFor(t, "the registry's refresh to reach session A", 90*time.Second, func() bool {
+		return scopeCred(dirA) == scoped("e2e-rotated-v2")
+	})
+	waitFor(t, "the registry's refresh to reach session B", 90*time.Second, func() bool {
+		return scopeCred(dirB) == scoped("e2e-rotated-v2")
 	})
 
 	// --- kill A: its scope leaves the host -------------------------------------
@@ -134,13 +168,18 @@ func TestSandboxAccountSyncE2E(t *testing.T) {
 	waitFor(t, "session A's scope to be removed on kill", 60*time.Second, func() bool {
 		return host.exec(t, "ls -d /root/.af-sessions/sync-a.*/account 2>/dev/null") == ""
 	})
-	// The fan-out still works with A gone: B's own rotation round-trips and
-	// lands back in the registry.
-	host.execOK(t, "printf '%s' '"+strings.ReplaceAll(cred("e2e-rotated-v3"), "'", "'\\''")+"' > "+dirB+"/.credentials.json")
-	waitFor(t, "session B's refresh to be written back", 90*time.Second, func() bool {
-		raw, err := os.ReadFile(registryCredPath)
-		return err == nil && strings.Contains(string(raw), "e2e-rotated-v3")
+	// The fan-out still works with A gone, and killing A took nothing back:
+	// the registry still holds the refresh token only it ever had.
+	if raw, err := os.ReadFile(registryCredPath); err != nil || string(raw) != cred("e2e-rotated-v2") {
+		t.Fatalf("killing session A changed the registry (read error %v)", err)
+	}
+	writeFile(t, registryCredPath, cred("e2e-rotated-v3"), 0600)
+	waitFor(t, "the next refresh to reach session B", 90*time.Second, func() bool {
+		return scopeCred(dirB) == scoped("e2e-rotated-v3")
 	})
+	if got := host.exec(t, "grep -rl refreshToken /root/.af-sessions 2>/dev/null"); got != "" {
+		t.Fatalf("a refresh token reached the host: %s", got)
+	}
 
 	// --- kill B: nothing of the account remains on the host --------------------
 	post("/v1/KillSession", daemon.KillSessionRequest{Title: "sync-b", RepoID: config.RepoIDForPath(repo)}, &daemon.KillSessionResponse{})
