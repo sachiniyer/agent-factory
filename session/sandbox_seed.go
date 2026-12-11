@@ -110,7 +110,10 @@ const workspaceSeedGitcDef = `gitc() { GIT_NO_REPLACE_OBJECTS=1 git -c core.hook
 // makes status report a modified file clean forever); FILTERED state
 // (repo-configured filter.* drivers — status runs the clean filter to
 // re-hash a stat-dirty file, and a read-only check can neither pin that
-// exec nor trust the verdict it writes); ALTERNATES state
+// exec nor trust the verdict it writes); PARTIAL state (a --filter
+// clone — the scrub removes its promisor config, stranding the objects
+// it never fetched and landing a checkout with files absent);
+// ALTERNATES state
 // (objects/info/alternates couples the workspace to another repo's object
 // store); SHALLOW state (a --depth clone's fetch/push semantics diverge
 // from a cold clone's); MIDOP state (merge/cherry-pick/rebase markers that
@@ -152,6 +155,15 @@ elif gitc ls-files -v | grep -q '^[a-z] '; then decline_kind=SPARSE; decline_why
 # filter.* is the host's own layer a cold clone reads identically.
 elif [ -n "$(gitc config --local --includes --get-regexp '^filter\.' 2>/dev/null; gitc config --worktree --includes --get-regexp '^filter\.' 2>/dev/null)" ]; then
   decline_kind=FILTERED; decline_why="repo-configured filter drivers — status's clean-filter exec cannot be pinned read-only";
+# A --filter partial clone couples the workspace to a promisor remote for
+# objects it never fetched — and the config scrub drops remote.*.promisor
+# and remote.*.partialclonefilter, so the omitted blobs can NEVER be
+# retrieved: checkout reports success with the filtered files absent and
+# reported deleted. A cold clone materializes them all. The config keys
+# say it outright; the *.promisor pack markers catch a seed whose config
+# was already stripped.
+elif [ -n "$(find "$cdir/objects/pack" -name '*.promisor' -print -quit 2>/dev/null)" ] || [ -n "$(gitc config --local --includes --get-regexp '^(remote\..*\.(promisor|partialclonefilter)|extensions\.partialclone)$' 2>/dev/null; gitc config --worktree --includes --get-regexp '^(remote\..*\.(promisor|partialclonefilter)|extensions\.partialclone)$' 2>/dev/null)" ]; then
+  decline_kind=PARTIAL; decline_why="a partial clone — its omitted objects can never be lazily fetched once the promisor config is scrubbed";
 # A --shared/--reference seed borrows another repo's object store: absent
 # on a re-imaged host every local-object read dies mid-session, and present
 # it couples this workspace's survival to that repo's gc forever.
@@ -565,7 +577,7 @@ func (w *sandboxWorkspace) workspaceSeedCheckVerdict(seed, out string) error {
 	case "NOWRITE":
 		return fmt.Errorf("workspace_seed %q is not writable by the ssh user", seed)
 	}
-	for _, kind := range []string{"SUBMODULE", "SPARSE", "SYMREF", "LINKED", "ALTERNATES", "SHALLOW", "MIDOP", "EMBEDDED", "FILTERED"} {
+	for _, kind := range []string{"SUBMODULE", "SPARSE", "SYMREF", "LINKED", "ALTERNATES", "SHALLOW", "MIDOP", "EMBEDDED", "FILTERED", "PARTIAL"} {
 		if verdict == kind || strings.HasPrefix(verdict, kind+" ") {
 			reason := strings.TrimSpace(strings.TrimPrefix(verdict, kind))
 			if reason == "" {

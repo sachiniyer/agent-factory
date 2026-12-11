@@ -61,6 +61,7 @@ func TestAdoptScriptScrubsEveryExecSurface(t *testing.T) {
 		"SHALLOW", "$cdir/shallow",
 		"MIDOP", "MERGE_HEAD", "rebase-merge",
 		"FILTERED", "--includes", `^filter\.`,
+		"PARTIAL", "promisor", "partialclonefilter",
 		"af-seed-untracked-hashes", "hash-object --", "AF_UNHASHABLE",
 		"-perm -0100",
 		"info/exclude", "info/attributes",
@@ -75,6 +76,7 @@ func TestAdoptScriptScrubsEveryExecSurface(t *testing.T) {
 		`find "$cdir/refs"`, `ref: `,
 		"$d/.git", "$gd/commondir", "objects/info/alternates", "$cdir/shallow",
 		"MERGE_HEAD", "FILTERED", "--includes", `^filter\.`,
+		"PARTIAL", "promisor",
 	} {
 		assert.Contains(t, check, want)
 	}
@@ -486,6 +488,29 @@ func TestAdoptWorkspaceSeedDeclinesSubmoduleState(t *testing.T) {
 					filepath.Join(seed, "main.go"), time.Now(), time.Now()))
 			},
 			"filter drivers",
+		},
+		{
+			// A --filter clone's promisor config is the ONLY way its
+			// omitted objects can ever be fetched — the scrub drops it,
+			// and checkout then lands files absent and reported deleted.
+			"partial clone config",
+			func(t *testing.T, seed string) {
+				gitIn(t, seed, "config", "--local", "remote.origin.promisor", "true")
+				gitIn(t, seed, "config", "--local", "remote.origin.partialclonefilter", "blob:none")
+			},
+			"partial clone",
+		},
+		{
+			// The *.promisor pack marker catches a partial seed whose
+			// config was already stripped — the object state itself says it.
+			"promisor pack marker",
+			func(t *testing.T, seed string) {
+				gd := gitIn(t, seed, "rev-parse", "--absolute-git-dir")
+				require.NoError(t, os.WriteFile(
+					filepath.Join(gd, "objects", "pack", "pack-deadbeef.promisor"),
+					[]byte("origin\n"), 0o644))
+			},
+			"partial clone",
 		},
 		{
 			// A clone writes exactly one symref — origin/HEAD into

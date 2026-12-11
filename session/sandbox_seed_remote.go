@@ -55,18 +55,18 @@ func normalizeGitRemoteURL(raw string) string {
 		if parsed.Host == "" {
 			return ""
 		}
-		return hostRepoIdentity(parsed.Host, parsed.Path, sshHomeRelativePath(parsed.Scheme, parsed.Path))
+		return hostRepoIdentity(parsed.Host, parsed.User.Username(), parsed.Path, sshHomeRelativePath(parsed.Scheme, parsed.Path))
 	}
 	// scp form [user@]host:path — no "/" may precede the ":", or it is a bare
 	// path like /repo.git or ./x:y that a colon test would misread as a host.
 	if i := strings.Index(u, ":"); i > 0 && !strings.Contains(u[:i], "/") {
-		host := u[:i]
+		host, user := u[:i], ""
 		if at := strings.LastIndex(host, "@"); at >= 0 {
-			host = host[at+1:]
+			user, host = host[:at], host[at+1:]
 		}
 		// scp paths without a leading "/" are relative to the remote user's
 		// home — a different repository than the same path spelled absolute.
-		return hostRepoIdentity(host, u[i+1:], !strings.HasPrefix(u[i+1:], "/"))
+		return hostRepoIdentity(host, user, u[i+1:], !strings.HasPrefix(u[i+1:], "/"))
 	}
 	// A bare local path is the same identity class as file://.
 	return fileRemoteIdentity(u)
@@ -101,12 +101,14 @@ var caseInsensitiveRepoHosts = []string{
 // HTTP or SSH remote serves literal filesystem paths, where case and ".git"
 // distinguish different repositories and folding them would authorize
 // adopting the wrong checkout. On a generic remote, `relative` splits
-// home-relative spellings (scp "host:repo", ssh "//host/~/repo") into their
-// own namespace — "host/~/repo" — from absolute paths — "host//repo" — so
-// the two spellings can never compare equal where they name different
-// server directories; the distinction does not exist on a hosted service
+// home-relative spellings (scp "host:repo", ssh "//host/~/repo") from
+// absolute paths — "host//repo" — so the two spellings can never compare
+// equal where they name different server directories. Home-relative
+// identity keeps the effective home OWNER — "host/~user/repo" — because
+// "alice@h:repo" and "bob@h:repo" are different repositories under
+// different homes; the distinction does not exist on a hosted service
 // (the path is a slug there, not a filesystem path) and is ignored.
-func hostRepoIdentity(host, path string, relative bool) string {
+func hostRepoIdentity(host, user, path string, relative bool) string {
 	h := strings.ToLower(host)
 	if h == "" {
 		return ""
@@ -118,14 +120,18 @@ func hostRepoIdentity(host, path string, relative bool) string {
 		}
 	}
 	if relative {
-		// The spellings of "the caller's own home" fold: "~/x" and "./x"
-		// resolve to the same directory a bare relative path lands in.
-		// "~u/x" is a DIFFERENT user's home and keeps its ~u component.
+		// The spellings of the caller's OWN home fold: "~/x" and "./x"
+		// resolve to the same directory the bare scp path lands in — the
+		// login user's home, so `user` stays the owner. "~u/x" names u's
+		// home whoever connects: u overrides `user` as the owner.
+		owner := user
 		p = strings.TrimPrefix(p, "./")
 		if strings.HasPrefix(p, "~/") {
-			p = strings.TrimPrefix(p, "~/")
+			p = p[2:]
+		} else if strings.HasPrefix(p, "~") {
+			owner, p, _ = strings.Cut(p[1:], "/")
 		}
-		return h + "/~/" + strings.TrimRight(p, "/")
+		return h + "/~" + owner + "/" + strings.TrimRight(p, "/")
 	}
 	return h + "//" + strings.TrimRight(p, "/")
 }

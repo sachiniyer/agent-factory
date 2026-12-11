@@ -846,6 +846,7 @@ func TestWorkspaceSeedCheckVerdictRefusals(t *testing.T) {
 		{"submodule", "SUBMODULE an initialized .git/modules tree\n", ".git/modules", true},
 		{"embedded", "EMBEDDED an embedded checkout in the workspace\n", "embedded checkout", true},
 		{"filtered", "FILTERED repo-configured filter drivers\n", "filter drivers", true},
+		{"partial", "PARTIAL a partial clone\n", "partial clone", true},
 		{"sparse", "SPARSE skip-worktree entries in the index\n", "skip-worktree", true},
 		{"symref", "SYMREF a symbolic ref in the snapshot\n", "symbolic ref", true},
 		{"garbled", "all your base\n", "was not understood", false},
@@ -918,12 +919,21 @@ func TestSameGitRemoteURL(t *testing.T) {
 		{"git@github.com:acme/widgets.git", "ssh://git@github.com/acme/widgets.git", true},
 		// The home spellings DO fold with each other: "~/x", "./x" and
 		// scp's bare path all land in the caller's own home; "~u/x" is a
-		// different user's home and keeps its qualifier.
+		// different user's home and keeps its qualifier. And the LOGIN
+		// user is part of a relative path's identity — alice@h:r and
+		// bob@h:r resolve under different homes (Codex #8262).
 		{"git@git.internal:~/repo.git", "git@git.internal:repo.git", true},
 		{"git@git.internal:./repo.git", "git@git.internal:repo.git", true},
 		{"git@git.internal:repo.git", "ssh://git@git.internal/~/repo.git", true},
 		{"git@git.internal:~ops/repo.git", "ssh://git@git.internal/~ops/repo.git", true},
 		{"git@git.internal:~ops/repo.git", "git@git.internal:repo.git", false},
+		{"alice@git.internal:repo.git", "bob@git.internal:repo.git", false},
+		{"alice@git.internal:repo.git", "ssh://alice@git.internal/~/repo.git", true},
+		{"alice@git.internal:repo.git", "ssh://bob@git.internal/~/repo.git", false},
+		// "~u/x" overrides the connection user — it names u's home
+		// whoever logs in, so it matches u's own bare scp path.
+		{"alice@git.internal:~bob/repo.git", "bob@git.internal:repo.git", true},
+		{"git@git.internal:repo.git", "ssh://git.internal/~/repo.git", false},
 		{"git@github.com:acme/widgets.git", "git@gitlab.com:acme/widgets.git", false},
 		{"https://github.com/acme/widgets.git", "https://github.com/acme/other.git", false},
 		{"", "https://github.com/acme/widgets.git", false},
