@@ -1429,4 +1429,60 @@ func TestClassifyWatchStop_ManualSwapPreRespawnCrashStaysWorking(t *testing.T) {
 		"a manual swap parked at the incoming identity's limit still reports usage-limited")
 }
 
+// An in-flight off-box swap record (#7793) marks a row whose swap request crossed
+// to the host but whose verdict was never reconciled — the daemon-died-mid-swap
+// case the durable record exists for. The fence restore forces StartupStateUnknown
+// on the storage-backed read paths, so fleet watch gets a row with both
+// OffBoxSwapInFlight!=nil and StartupStateUnknown=true. Without an explicit arm
+// the row fell into the generic startup-unknown branch and was reported as a
+// terminal `unknown` with "remove it explicitly" advice — telling a driver to
+// kill a session whose swap may still commit, the precise outcome the durable
+// record exists to prevent. Match session.ClassifyActivity, which checks the
+// record ahead of its own startup-unknown arm: a settling row reports pending,
+// not the terminal verdict an unrelated startup-unknown row gets.
+func TestClassifyWatchStop_OffBoxSwapInFlightIsWorkingNotUnknown(t *testing.T) {
+	// The row shape a daemon restart mid-swap produces: the durable record is
+	// present and the fence has forced StartupStateUnknown up. LiveLost is the
+	// liveness the daemon reload restore leaves on an unresolved sandbox row.
+	fenced := withLiveness("s", session.LiveLost)
+	fenced.StartupStateUnknown = true
+	fenced.OffBoxSwapInFlight = &session.InFlightOffBoxSwapData{SwapID: "swap-1"}
+
+	activity, _ := session.ClassifyActivity(fenced)
+	reason, detail := classifyWatchStop(fenced)
+	require.Equal(t, session.ActivityPending, activity,
+		"sanity: the shared classifier holds the slot pending for a settling off-box swap")
+	require.Equal(t, watchWorking, reason,
+		"classifyWatchStop=%s; a settling off-box swap row must report working, not the terminal unknown a startup-unknown row gets (ClassifyActivity=%s)", reason, activity)
+	require.Empty(t, detail, "a working row carries no stop detail — no remove-it advice")
+
+	// The watcher holds it as working: neither the --include-current baseline
+	// nor an edge into the fenced row emits a stop event a driver might act on.
+	w := newFleetWatcher(true)
+	require.Empty(t, w.observe([]session.InstanceData{fenced}),
+		"a fenced off-box swap row must not be reported as a stop in the starting snapshot")
+
+	// A daemon restart mid-watch flips working -> fenced: the watcher must keep
+	// polling rather than exiting with a terminal `unknown` stop event.
+	w2 := newFleetWatcher(false)
+	require.Empty(t, w2.observe([]session.InstanceData{fleetRunning("s")}),
+		"the baseline working session establishes no transition")
+	restarted := fleetRunning("s")
+	restarted.StartupStateUnknown = true
+	restarted.OffBoxSwapInFlight = &session.InFlightOffBoxSwapData{SwapID: "swap-2"}
+	require.Empty(t, w2.observe([]session.InstanceData{restarted}),
+		"a session going fenced mid-swap must not be reported as a stop edge")
+
+	// A committed kill still outranks the in-flight swap record, matching
+	// ClassifyActivity's ordering (UserKilled is checked before OffBoxSwapInFlight).
+	killed := withLiveness("s", session.LiveReady)
+	killed.OffBoxSwapInFlight = &session.InFlightOffBoxSwapData{SwapID: "swap-3"}
+	killed.UserKilled = true
+	require.Equal(t, watchStopKilled, mustReason(classifyWatchStop(killed)),
+		"a kill is terminal even while an off-box swap is in flight")
+	activityK, _ := session.ClassifyActivity(killed)
+	require.Equal(t, session.ActivityTerminal, activityK,
+		"sanity: ClassifyActivity agrees a kill is terminal over an in-flight swap")
+}
+
 func mustReason(r watchStopReason, _ string) watchStopReason { return r }

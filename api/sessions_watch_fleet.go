@@ -155,6 +155,23 @@ func classifyWatchStop(d session.InstanceData) (watchStopReason, string) {
 		(d.Liveness == session.LiveRunning || d.Liveness == session.LiveReady) {
 		return watchWorking, ""
 	}
+	// An in-flight off-box swap (#7793) is a settling row, not a settled
+	// startup-unknown one: its request crossed to the host and may still commit
+	// there, so the row is never idle — and never a terminal unknown — until
+	// the record's own definite verdict clears it or `af sessions kill`
+	// removes it. The fence restore deliberately forces StartupStateUnknown on
+	// the storage-backed read paths for exactly this record (a rolling-back
+	// binary loads it inert), so without this arm the row falls into the
+	// generic startup-unknown branch below and fleet watch reports a terminal
+	// `unknown` with "remove it explicitly" advice — telling a driver to kill a
+	// session whose swap may still commit, which is the precise outcome the
+	// durable record exists to prevent. Match session.ClassifyActivity, which
+	// checks this record ahead of its own startup-unknown arm for the same
+	// reason: a settling row reports pending, not the terminal verdict an
+	// unrelated startup-unknown row gets.
+	if d.OffBoxSwapInFlight != nil {
+		return watchWorking, ""
+	}
 	if d.StartupStateUnknown {
 		return watchStopUnknown,
 			"af could not confirm which runtime owns this workspace; inspect it and remove it explicitly before retrying"
