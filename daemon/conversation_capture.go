@@ -57,6 +57,16 @@ func (m *Manager) startConversationCaptureLocked(repoID, key string, inst *sessi
 	if token.Agent() != tmux.ProgramCodex {
 		return false
 	}
+	// A row whose agent runs off this host has no Codex store or process here
+	// to read: the sandbox's agent-server captures its id and Snapshot reports
+	// it (#5571 W7.2). Armed here, the loop asked every ten seconds a question
+	// this daemon can never answer, and its one warning — af has no launch
+	// record of the agent's process; record it with set-conversation, which
+	// is refused off-host — was the line #8341 quoted. The deferred arm
+	// already declines such a row (its baseline binds no store).
+	if inst.Capabilities().Workspace != session.WorkspaceLocalWorktree {
+		return false
+	}
 	if inst.AgentRuntimeToken() != token {
 		// The caller's token is already history; whoever replaced the runtime
 		// arms its own capture.

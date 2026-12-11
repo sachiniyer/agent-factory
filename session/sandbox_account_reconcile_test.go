@@ -487,3 +487,60 @@ func TestReconcileSyncedAccountWithoutAnAccountIsSilent(t *testing.T) {
 	inst := &Instance{Title: "t", backend: &sshBackend{provisioner: p}, started: true}
 	require.NoError(t, inst.ReconcileSyncedAccount(nil))
 }
+
+// A symlink at a credential rel is honest host state every other half of the loop
+// accepts (the launch guard's [ -f ], the push's [ -f ]/sha256sum, the restore-mark's
+// os.Stat.IsRegular all follow it). The read-back used to list it with [ -f ] and tar
+// it as a TypeSymlink member, which readAccountArchive refuses whole — killing the
+// reconcile pass every tick for the session's life (commit 2c9d53ca). Excluding the
+// symlink up front reads it back as a per-file absence, so the pass completes and the
+// loop keeps converging the rest, while the whole-archive refusal stays intact for a
+// genuinely hostile sender.
+func TestAccountReconcileToleratesASymlinkedCredentialPath(t *testing.T) {
+	a, b := syncedPair(t, secretV1)
+
+	// Replace b's credential with a symlink to a regular file holding the content
+	// it synced in — honest host state a dotfile manager or setup hook might plant
+	// inside the session's scope.
+	scopePath := filepath.Join(b.AccountDir(), testCredRel)
+	target := filepath.Join(t.TempDir(), "real-credentials.json")
+	require.NoError(t, os.WriteFile(target, []byte(secretV1), 0o600))
+	require.NoError(t, os.Remove(scopePath))
+	require.NoError(t, os.Symlink(target, scopePath))
+
+	// The pass must NOT fail: the symlinked rel is excluded from the read-back, so
+	// no hostile-looking symlink member reaches the archive parser, and the pass
+	// runs to its commit/push phases instead of dying in the pull.
+	res, err := b.reconcileAccount(time.Minute, nil)
+	require.NoError(t, err, "a symlinked credential path must not kill the whole reconcile pass")
+	require.NoError(t, res.PushErr)
+	assert.Equal(t, 0, res.Written, "the symlinked rel reads as absent — nothing is pulled through it")
+
+	// A refresh committed by another session propagates through the loop without
+	// the symlinked scope aborting the pass.
+	writeScopeCred(t, a, secretV2)
+	res, err = a.reconcileAccount(time.Minute, nil)
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.Written)
+	assert.Equal(t, secretV2, registryCred(t, a), "the refresh reaches the registry")
+
+	// b's pass keeps succeeding every tick — the loop no longer dies on the
+	// symlink. The symlinked credential is treated as a host write that wins the
+	// path: the push's digest check sees the symlink's content, not the "" restore
+	// marker, so it refuses to clobber it and the file keeps its stale copy. The
+	// pass itself completes cleanly, so every other credential file still converges.
+	res, err = b.reconcileAccount(time.Minute, nil)
+	require.NoError(t, err, "the symlinked scope's pass keeps succeeding every tick")
+	require.NoError(t, res.PushErr)
+	assert.Equal(t, secretV2, registryCred(t, b), "the registry keeps the refresh a committed")
+
+	// Remove the symlink and lay down a regular file: the scope re-joins sync on
+	// the next pass, proving the exclusion is a per-file skip, not a permanent
+	// dead state for the rel.
+	require.NoError(t, os.Remove(scopePath))
+	writeScopeCred(t, b, secretV2)
+	res, err = b.reconcileAccount(time.Minute, nil)
+	require.NoError(t, err)
+	assert.Equal(t, 0, res.Written, "an unchanged regular file is not a refresh")
+	assert.Equal(t, secretV2, scopeCred(t, b), "a regular file at the rel converges normally")
+}
