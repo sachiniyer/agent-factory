@@ -140,10 +140,7 @@ func (hookRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 	if _, err := injectRemoteEnv(&spec, resolved, nil, "backend=hook", nil); err != nil {
 		return ProvisionResult{}, err
 	}
-	injectedNames := make([]string, 0, len(spec.InjectedEnv))
-	for _, v := range spec.InjectedEnv {
-		injectedNames = append(injectedNames, v.Name)
-	}
+	injectedNames := remoteenv.Names(spec.InjectedEnv)
 	p := &hookProvisioner{
 		hooks: hooks,
 		spec:  spec,

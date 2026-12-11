@@ -263,17 +263,6 @@ func (m *Manager) briefTargetRow(repoID, title string) (session.InstanceData, bo
 	return *row, true
 }
 
-func (m *Manager) openDispatchFor(repoID string, d mail.Dispatch) {
-	box, err := m.mailStoreFor(repoID)
-	if err != nil {
-		log.WarningLog.Printf("mail dispatch: cannot open %q's mailbox for a dispatch record: %v", repoID, err)
-		return
-	}
-	if _, _, err := box.store.OpenDispatch(d); err != nil {
-		log.WarningLog.Printf("mail dispatch: could not record a dispatch for %q: %v", d.Title, err)
-	}
-}
-
 // --- FinishDispatch -----------------------------------------------------------
 
 // FinishDispatch is the net/rpc entrypoint; the HTTP route uses
