@@ -394,6 +394,16 @@ func (s *localAgentServer) SendPromptWithStatus(prompt string) (PromptDeliverySt
 	if err := s.inst.refuseInputWhileRebuildTeardownPending(); err != nil {
 		return PromptNotDelivered, err
 	}
+	// A launch dialog or first-run screen still owning the pane swallows the
+	// whole paste, and the trailing Enter can confirm whatever is preselected —
+	// including "No, exit" on the bypass-permissions screen (#8296). This is
+	// the same gate the create path and the daemon's poll run; it answers only
+	// what af proved safe and holds everything else. For a remote synced-account
+	// session this is the ONLY gate: the daemon's own CheckAndHandleTrustPrompt
+	// is a no-op off-box, so the refusal must live in-sandbox.
+	if s.inst.CheckAndHandleTrustPrompt() {
+		return PromptNotDelivered, s.inst.heldDialogRefusal()
+	}
 	if err := s.inst.NoteAdoptionDelivery(); err != nil {
 		return PromptNotDelivered, err
 	}

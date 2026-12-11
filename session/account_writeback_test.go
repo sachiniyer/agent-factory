@@ -425,12 +425,16 @@ func hostileArchive(t *testing.T, entries ...*tar.Header) []byte {
 func TestReadAccountArchiveRefusesEveryHostileNameWhole(t *testing.T) {
 	valid := &tar.Header{Name: ".credentials.json", Mode: 0o600, Size: 4, Typeflag: tar.TypeReg}
 	for name, hostile := range map[string]*tar.Header{
-		"dot-dot":                {Name: "../x", Mode: 0o600, Size: 1, Typeflag: tar.TypeReg},
-		"deep dot-dot":           {Name: "../../etc/x", Mode: 0o600, Size: 1, Typeflag: tar.TypeReg},
-		"dot-slash dotdot":       {Name: "./../x", Mode: 0o600, Size: 1, Typeflag: tar.TypeReg},
-		"absolute":               {Name: "/etc/x", Mode: 0o600, Size: 1, Typeflag: tar.TypeReg},
-		"nested absolute":        {Name: "/home/u/.claude/.credentials.json", Mode: 0o600, Size: 1, Typeflag: tar.TypeReg},
-		"unlisted":               {Name: "settings.json", Mode: 0o600, Size: 1, Typeflag: tar.TypeReg},
+		"dot-dot":          {Name: "../x", Mode: 0o600, Size: 1, Typeflag: tar.TypeReg},
+		"deep dot-dot":     {Name: "../../etc/x", Mode: 0o600, Size: 1, Typeflag: tar.TypeReg},
+		"dot-slash dotdot": {Name: "./../x", Mode: 0o600, Size: 1, Typeflag: tar.TypeReg},
+		"absolute":         {Name: "/etc/x", Mode: 0o600, Size: 1, Typeflag: tar.TypeReg},
+		"nested absolute":  {Name: "/home/u/.claude/.credentials.json", Mode: 0o600, Size: 1, Typeflag: tar.TypeReg},
+		"unlisted":         {Name: "settings.json", Mode: 0o600, Size: 1, Typeflag: tar.TypeReg},
+		// #8296: the seed writes .claude.json into the REMOTE scope, but the
+		// credential allowlist is the only thing that may ever ride back —
+		// the seeded state file must never reach the registry.
+		"seeded state file":      {Name: ".claude.json", Mode: 0o600, Size: 1, Typeflag: tar.TypeReg},
 		"symlink":                {Name: "link", Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"},
 		"symlink by listed name": {Name: ".credentials.json", Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"},
 		"hardlink":               {Name: "h", Typeflag: tar.TypeLink, Linkname: ".credentials.json"},

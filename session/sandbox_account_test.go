@@ -561,16 +561,24 @@ func TestAccountScopeMarkerReachesTheAgentServerOnly(t *testing.T) {
 		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target}}
 	require.NoError(t, w.writeRuntimeIdentity(time.Second))
 	assert.Contains(t, sh.stdin[1], AccountScopeAgentEnv+"='claude'", "the identity file marks the launch account-scoped")
+	assert.Contains(t, sh.stdin[1], sessionenv.AccountScopeDirEnv+"='"+w.AccountDir()+"'",
+		"the pane-facing scope dir lands in the identity file for the exec shim's first-run seed (#8296)")
 
 	cmd, err := w.agentServerCommand()
 	require.NoError(t, err)
 	assert.Equal(t, 1, strings.Count(cmd, AccountScopeAgentEnv), "named once, as an extra")
 	assert.NotContains(t, cmd, "--session-env "+AccountScopeAgentEnv)
+	// The scope dir, unlike the marker, rides BOTH channels: an extra so the
+	// agent-server's re-exec filter keeps it, and --session-env so the pane
+	// inherits it (#8296).
+	assert.Equal(t, 2, strings.Count(cmd, sessionenv.AccountScopeDirEnv), "extra plus --session-env")
+	assert.Contains(t, cmd, "--session-env "+sessionenv.AccountScopeDirEnv)
 
 	plain := &sandboxWorkspace{shell: &recordingShell{}, SessionDir: "/s", program: "claude", spec: ProvisionSpec{Title: "t"}}
 	pcmd, err := plain.agentServerCommand()
 	require.NoError(t, err)
 	assert.NotContains(t, pcmd, AccountScopeAgentEnv)
+	assert.NotContains(t, pcmd, sessionenv.AccountScopeDirEnv)
 }
 
 // A cloud-authentication selector in the HOST's environment must not route an
