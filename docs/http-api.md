@@ -303,8 +303,11 @@ not list. They fall into three groups:
   `GitCredential` answers only a sandbox
   session's own callback credential, only on the dedicated sandbox callback
   endpoint, and only for that session's own origin on a host the operator opted in
-  with `push_credentials`; the operator's token, and a sandbox credential presented
-  on the network listener, get a refusal. Every route a sandbox credential may
+  with `push_credentials` (or, for a `provision_cmd` hook sandbox, where the
+  project opted in via `hook_credentials.push` — see
+  [backends.md](backends.md#push-credentials-provision_cmd-hook-sandboxes));
+  the operator's token, and a sandbox credential presented on the network
+  listener, get a refusal. Every route a sandbox credential may
   call accepts it only through its own session's ssh forward to that endpoint: the
   same credential sent through another session's forward, or to a listener with no
   forward, is refused as unauthorized. The mail routes (`SendMail`, `CheckMail`,
