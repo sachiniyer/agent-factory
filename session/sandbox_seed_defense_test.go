@@ -739,6 +739,11 @@ func TestAdoptWorkspaceSeedUnhashableBaselinePathKeepsManifest(t *testing.T) {
 		filepath.Join(seed, "dangling.link")))
 	writeFile(t, seed, "unreadable.bin", "\x00\x01")
 	require.NoError(t, os.Chmod(filepath.Join(seed, "unreadable.bin"), 0o000))
+	// A chmod-0 file is unreadable only for a NON-root process — uid 0
+	// bypasses the permission bits and hash-object succeeds, which is the
+	// same correct outcome: the file's real hash, not a sentinel.
+	_, unreadableErr := os.ReadFile(filepath.Join(seed, "unreadable.bin"))
+	unreadable := unreadableErr != nil
 
 	w := &sandboxWorkspace{
 		shell: localShell{},
@@ -768,8 +773,13 @@ func TestAdoptWorkspaceSeedUnhashableBaselinePathKeepsManifest(t *testing.T) {
 			assert.Equal(t, "link:"+hex.EncodeToString([]byte("/nonexistent/af-seed-dangling-target")),
 				hashes[i], "a symlink's identity is its literal target, not the content it resolves to")
 		case "unreadable.bin":
-			assert.Equal(t, "AF_UNHASHABLE", hashes[i],
-				"an unhashable baseline path records the sentinel — it can never match, so it stays staged")
+			if unreadable {
+				assert.Equal(t, "AF_UNHASHABLE", hashes[i],
+					"an unhashable baseline path records the sentinel — it can never match, so it stays staged")
+			} else {
+				assert.Equal(t, "644:"+strings.TrimSpace(gitIn(t, seed, "hash-object", "--no-filters", p)),
+					hashes[i], "running as root the file reads fine — the manifest records its real hash")
+			}
 		default:
 			assert.Equal(t, "644:"+strings.TrimSpace(gitIn(t, seed, "hash-object", "--no-filters", p)), hashes[i],
 				"the other baseline paths keep their real mode-prefixed raw-bytes exclusion hash")
