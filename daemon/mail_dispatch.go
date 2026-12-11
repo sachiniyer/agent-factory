@@ -278,6 +278,9 @@ func (s *controlServer) FinishDispatch(req FinishDispatchRequest, resp *FinishDi
 // mail routes: the bound session is the caller, whatever the request says.
 func (s *controlServer) finishDispatchScoped(ctx context.Context, req FinishDispatchRequest, resp *FinishDispatchResponse) error {
 	if owner, ok := sandboxOwner(ctx); ok {
+		if _, err := s.manager.sandboxProjectOf(owner); err != nil {
+			return err
+		}
 		req.SessionID, req.RepoID, req.RepoPath = owner, "", ""
 	}
 	return s.finishDispatch(req, resp)
