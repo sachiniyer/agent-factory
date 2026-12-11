@@ -15,6 +15,7 @@ import (
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/autoupdate"
 	"github.com/sachiniyer/agent-factory/log"
+	"github.com/sachiniyer/agent-factory/session/git"
 )
 
 // remotePlatform is the OS/arch pair a sandbox host reports through uname —
@@ -233,7 +234,7 @@ func (p *sandboxProvisioner) remoteBinaryCandidates(ctx context.Context, plat re
 // cache for a session (#5571 W2.2).
 // Shared means concurrent creates may both install; the tmp+mv publish inside
 // installRemoteBinary is what keeps either from ever serving a partial file.
-const remoteBinDir = ".af-bin"
+const remoteBinDir = git.RuntimeBinDirName
 
 // remoteSHA256Script reports the sha256 of a remote file, portably across the
 // three hash tools a bare host might have. Empty output means the file is

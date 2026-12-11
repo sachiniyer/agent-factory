@@ -128,12 +128,31 @@ func (g *GitWorktree) SnapshotAndPushBranch() (string, error) {
 		// staged too — the baseline unstage below separates baked outputs
 		// from session work by content, so nothing the session wrote can
 		// hide behind an image rule.
+		//
+		// The seeded sweep never stages af's own runtime dirs (#8332): a
+		// seed whose worktree contains $HOME/.af-sessions — a home or
+		// dotfiles checkout — would otherwise publish the callback tokens
+		// and runtime identity af writes there AFTER adoption, which the
+		// at-adoption baseline below cannot know about.
 		addArgs := []string{"add", "-A"}
+		var runtimeExcludes []string
 		if g.seededWorkspace {
-			addArgs = []string{"add", "-Af"}
+			runtimeExcludes = seedRuntimeExcludes(g.worktreePath, seedRuntimeRoots())
+			addArgs = seedRuntimeAddArgs(runtimeExcludes)
 		}
 		if _, err := g.runGitCommand(g.worktreePath, addArgs...); err != nil {
 			return "", g.annotateGitWriteError(fmt.Errorf("failed to stage uncommitted work before archive push: %w", err), probeDir)
+		}
+		// The exclusion above keeps the sweep out, but an agent's own
+		// `git add` may already have staged a runtime file: unstage those
+		// paths too, so the snapshot commit never carries one.
+		if len(runtimeExcludes) > 0 {
+			env := append(g.gitCommandEnvironment(), "GIT_LITERAL_PATHSPECS=1")
+			args := append([]string{"reset", "-q", "--"}, runtimeExcludes...)
+			if _, err := g.runGitCommandContextWithEnvironment(
+				context.Background(), g.worktreePath, env, args...); err != nil {
+				return "", g.annotateGitWriteError(fmt.Errorf("failed to keep af's runtime files out of the archive snapshot: %w", err), probeDir)
+			}
 		}
 		// A seeded workspace's `add -Af` also swept up the IMAGE's untracked
 		// outputs — the snapshot's baked node_modules/dist (and anything else

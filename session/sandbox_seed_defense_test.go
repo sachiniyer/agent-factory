@@ -29,7 +29,7 @@ import (
 // it is host-admin territory a cold clone also reads (the e2e's bind-mounted
 // origin needs a system safe.directory exemption to be reachable at all).
 func TestAdoptScriptScrubsEveryExecSurface(t *testing.T) {
-	s := workspaceSeedAdoptScript("/s", "sess/branch", "", "https://github.com/acme/widgets.git", "")
+	s := workspaceSeedAdoptScript("/s", "sess/branch", "", "https://github.com/acme/widgets.git", "", `"$HOME/.af-sessions"`)
 	for _, want := range []string{
 		"core.hooksPath=/dev/null", "core.fsmonitor=false", "submodule.recurse=false",
 		"config --file \"$cfg\" --list --show-origin",
@@ -68,7 +68,7 @@ func TestAdoptScriptScrubsEveryExecSurface(t *testing.T) {
 	} {
 		assert.Contains(t, s, want)
 	}
-	check := workspaceSeedCheckScript("/s", "https://github.com/acme/widgets.git")
+	check := workspaceSeedCheckScript("/s", "https://github.com/acme/widgets.git", `"$HOME/.af-sessions"`)
 	for _, want := range []string{
 		"status --porcelain -uno", "$decline_kind $decline_why", "$cdir/modules",
 		"EMBEDDED", "ls-files --others -z", "core.untrackedCache=false",

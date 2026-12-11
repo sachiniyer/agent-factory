@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/session/git"
 )
 
 // The SSH remote-machine runtime (#1592 Phase 4 PR5) — the first-class remote
@@ -65,7 +66,7 @@ const (
 	// sshSessionRoot is the remote directory (relative to the login home) under
 	// which each session's per-session dir is mktemp'd. Documented in
 	// docs/backends.md so operators know where to sweep an orphan.
-	sshSessionRoot = ".af-sessions"
+	sshSessionRoot = git.RuntimeSessionRootName
 	// sshWorkspaceSubdir is the clone destination inside the per-session dir; the
 	// agent-server runs against it (--repo) and its LOCAL backend creates the
 	// session's git worktree + branch off it, just like a local session.

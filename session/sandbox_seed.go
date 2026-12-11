@@ -44,6 +44,8 @@ import (
 //	SHALLOW <r>  — a shallow clone: fetch/push depth diverges from a cold
 //	              clone's <r>
 //	MIDOP <r>    — a merge/cherry-pick/rebase is in progress <r>
+//	RUNTIME <r>  — the workspace contains af's own runtime session root or
+//	              is $HOME (or an ancestor of it) <r>
 //	OK <u> [<u>] — a clean, writable work tree; the last fields are the seed's
 //	              origin URL and this session's clone URL, each resolved to its
 //	              canonical path on the host when it names a directory (a
@@ -51,7 +53,7 @@ import (
 //
 // A verdict other than OK declines the ADOPTION in one of two ways. Most
 // non-OK verdicts — the whole decline probe (SUBMODULE/EMBEDDED/SPARSE/
-// SYMREF/LINKED/ALTERNATES/SHALLOW/MIDOP) plus the legitimate-but-unusable
+// SYMREF/LINKED/ALTERNATES/SHALLOW/MIDOP/RUNTIME) plus the legitimate-but-unusable
 // states
 // (MISSING, NOORIGIN, DIRTY, LEASED) — fall back to the cold clone: a seed
 // is only an optimisation, so the clone the record would have produced
@@ -104,6 +106,10 @@ const workspaceSeedGitcDef = `gitc() { GIT_NO_REPLACE_OBJECTS=1 git -c core.hook
 // indirection); EMBEDDED state (an untracked embedded checkout — the same
 // second-repository state as SUBMODULE, minus the registration; archive
 // would publish it as a gitlink whose contents no clone can fetch);
+// RUNTIME state (the workspace contains af's own runtime session root, or
+// is $HOME or an ancestor of it — a home or dotfiles checkout: the files
+// af writes there after adoption, callback tokens included, would sit in
+// the worktree archive --push sweeps, #8332);
 // SPARSE state (index bits that lie about content:
 // skip-worktree outlives the scrub's removal of sparse config so the
 // adopted checkout misses files a cold clone has, and assume-unchanged
@@ -126,12 +132,32 @@ const workspaceSeedGitcDef = `gitc() { GIT_NO_REPLACE_OBJECTS=1 git -c core.hook
 // workspace_seed_fallback:). The probe is reads-only — the check stage
 // mutates nothing at all, and in the adopt it runs before the config scrub.
 const workspaceSeedDeclineProbe = `decline_kind=""; decline_why=""
+# af_inside answers whether a path lies in the workspace or IS it — both
+# sides physical, so a symlinked $HOME compares as the directory it names.
+# A path that does not exist yet keeps its spelling.
+seed_phys=$(cd "$d" 2>/dev/null && pwd -P) || seed_phys=""
+af_inside() {
+  p=$1
+  [ -n "$p" ] && [ -n "$seed_phys" ] || return 1
+  if [ -d "$p" ]; then p=$(cd "$p" 2>/dev/null && pwd -P) || return 1; fi
+  [ "$seed_phys" = / ] && return 0
+  case "$p/" in "$seed_phys"/*) return 0 ;; esac
+  return 1
+}
+# af's own runtime session root inside the workspace — or the workspace
+# being $HOME or one of its ancestors, which holds the default root and the
+# binary cache beside it — puts every file af writes there after adoption
+# (callback tokens, the runtime identity, synced accounts) in the tree
+# archive --push sweeps. Decline into the clone, whose workspace lives in
+# the session dir instead (#8332).
+if af_inside "$af_root" || af_inside "$HOME"; then
+  decline_kind=RUNTIME; decline_why="the workspace holds af's runtime session directory — it is the home directory, an ancestor of it, or contains the session root";
+elif [ -f "$d/.git" ] || [ -L "$d/.git" ] || [ -f "$gd/commondir" ]; then
 # A .git FILE or symlink — or a commondir pointer inside the gitdir — is a
 # linked worktree: the repo metadata is SHARED with the parent repo and its
 # sibling worktrees, so the scrub, the origin repoint and the fetches below
 # would rewrite state the parent owns. There is no per-worktree way to
 # isolate that — decline into the clone.
-if [ -f "$d/.git" ] || [ -L "$d/.git" ] || [ -f "$gd/commondir" ]; then
   decline_kind=LINKED; decline_why="a linked worktree or redirected gitdir — its repo metadata is shared with a parent af must not rewrite";
 elif [ -d "$cdir/modules" ]; then decline_kind=SUBMODULE; decline_why="an initialized .git/modules tree";
 elif [ -f "$d/.gitmodules" ]; then decline_kind=SUBMODULE; decline_why="a .gitmodules file";
@@ -316,9 +342,14 @@ const workspaceSeedLeaseRefusal = "the seed is already leased to a live session;
 // GIT_NO_REPLACE_OBJECTS covering the reads) so the unscrubbed config
 // cannot make the verdict lie; the config rewrite itself happens in the
 // adopt, after the lease claim serializes the two attempts.
-func workspaceSeedCheckScript(seed, cloneURL string) string {
+//
+// sessionRoot is the shell word naming the root the provision mktemp's its
+// session dir under (sessionRootDir) — the decline probe's RUNTIME verdict
+// compares it against the seed.
+func workspaceSeedCheckScript(seed, cloneURL, sessionRoot string) string {
 	return fmt.Sprintf(
 		`d=%s
+af_root=%s
 if [ ! -e "$d" ]; then echo MISSING; exit 0; fi
 if [ ! -d "$d" ]; then echo NOTDIR; exit 0; fi
 %sif ! gitc rev-parse --is-inside-work-tree >/dev/null 2>&1; then echo NOTREPO; exit 0; fi
@@ -348,7 +379,7 @@ canonurl() {
   )
 }
 printf 'OK\t%%s\t%%s\n' "$(canonurl "$(gitc remote get-url origin)")" "$(canonurl %s)"`,
-		shellQuote(seed), workspaceSeedGitcDef, git.SeedLeaseFileName, git.SeedLeaseFileName,
+		shellQuote(seed), sessionRoot, workspaceSeedGitcDef, git.SeedLeaseFileName, git.SeedLeaseFileName,
 		workspaceSeedDeclineProbe, shellQuote(cloneURL))
 }
 
@@ -577,7 +608,7 @@ func (w *sandboxWorkspace) workspaceSeedCheckVerdict(seed, out string) error {
 	case "NOWRITE":
 		return fmt.Errorf("workspace_seed %q is not writable by the ssh user", seed)
 	}
-	for _, kind := range []string{"SUBMODULE", "SPARSE", "SYMREF", "LINKED", "ALTERNATES", "SHALLOW", "MIDOP", "EMBEDDED", "FILTERED", "PARTIAL"} {
+	for _, kind := range []string{"SUBMODULE", "SPARSE", "SYMREF", "LINKED", "ALTERNATES", "SHALLOW", "MIDOP", "EMBEDDED", "FILTERED", "PARTIAL", "RUNTIME"} {
 		if verdict == kind || strings.HasPrefix(verdict, kind+" ") {
 			reason := strings.TrimSpace(strings.TrimPrefix(verdict, kind))
 			if reason == "" {
@@ -600,7 +631,9 @@ func (w *sandboxWorkspace) workspaceSeedCheckVerdict(seed, out string) error {
 // would lose work af cannot see. On a fresh create the branch is created at
 // the default-branch head, and a leftover local branch of that name makes
 // checkout fail loudly rather than attach to state from a different session.
-func workspaceSeedAdoptScript(seed, branch, restoreBranch, cloneURL, persistCmd string) string {
+//
+// sessionRoot is the shell word sessionRootDir gives, as for the check.
+func workspaceSeedAdoptScript(seed, branch, restoreBranch, cloneURL, persistCmd, sessionRoot string) string {
 	d := shellQuote(seed)
 	b := shellQuote(branch)
 	u := shellQuote(cloneURL)
@@ -610,6 +643,7 @@ func workspaceSeedAdoptScript(seed, branch, restoreBranch, cloneURL, persistCmd 
 	preamble := fmt.Sprintf(`set -e
 cd %s
 d=%s
+af_root=%s
 # Every git command af runs in the seed goes through gitc: the checkout is
 # the provisioner's and its config is NOT trusted, so hooksPath and fsmonitor
 # are pinned off for the whole adopt — no repo-configured exec fires here or
@@ -667,7 +701,7 @@ gitc config --local --replace-all remote.origin.url %s
 # to "no hooks" for every git call in the workspace forever after — the same
 # state a fresh clone's sample-only hooks dir is in.
 gitc config --local --replace-all core.hooksPath /dev/null
-`, d, d, workspaceSeedGitcDef, git.SeedLeaseFileName, b, git.SeedLeaseFileName,
+`, d, d, sessionRoot, workspaceSeedGitcDef, git.SeedLeaseFileName, b, git.SeedLeaseFileName,
 		workspaceSeedLeaseRefusal, workspaceSeedDeclineProbe, workspaceSeedConfigScrub, u)
 	if persistCmd != "" {
 		// Same credential-helper persistence the clone writes (#5571 W2.6),
@@ -886,7 +920,7 @@ func (w *sandboxWorkspace) adoptWorkspaceSeed(cloneTimeout, shortTimeout time.Du
 		strings.Contains(seed, "\\") || filepath.Clean(seed) != seed {
 		return fmt.Errorf("workspace_seed %q is not a clean absolute path on the provisioned host", seed)
 	}
-	out, err := w.shell.Run(shortTimeout, workspaceSeedCheckScript(seed, w.spec.CloneURL), nil, false)
+	out, err := w.shell.Run(shortTimeout, workspaceSeedCheckScript(seed, w.spec.CloneURL, sessionRootDir(w.spec)), nil, false)
 	if err != nil {
 		return fmt.Errorf("checking workspace_seed %q on the remote failed: %s: %w",
 			seed, strings.TrimSpace(string(out)), err)
@@ -903,7 +937,7 @@ func (w *sandboxWorkspace) adoptWorkspaceSeed(cloneTimeout, shortTimeout time.Du
 	}
 	w.provisionCredential()
 	adoptScript := workspaceSeedAdoptScript(seed, checkout, w.spec.RestoreBranch, w.spec.CloneURL,
-		gitPersistCredentialCommand(w.spec.CloneURL, seed))
+		gitPersistCredentialCommand(w.spec.CloneURL, seed), sessionRootDir(w.spec))
 	if w.cloneCredential != "" {
 		// The adopt's fetches authenticate exactly like the clone path — see
 		// credentialEnvExports for the transient mechanism.
