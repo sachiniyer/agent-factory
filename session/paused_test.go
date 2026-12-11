@@ -139,8 +139,12 @@ func (fx *pauseFixture) launchStyleInstance(t *testing.T, httpSrv *httptest.Serv
 }
 
 // pausedFixtureInstance builds the smallest Instance whose storage projection
-// actually reloads: a real git worktree (FromInstanceData restores one for
-// every non-terminal row, local OR remote) plus a Ready liveness.
+// carries a full worktree payload plus a Ready liveness. Pause is a
+// hook-sandbox state, so callers stamp the stored row's BackendType "remote"
+// (HookBackend.Type()) before reloading it: FromInstanceData then loads it
+// through the inert sandbox branch. Reloaded as a local row it would instead
+// go through Start(false) and re-spawn a tmux pane with no program, which
+// tmux can retire before the attach check (#8331).
 func pausedFixtureInstance(t *testing.T, title string) *Instance {
 	t.Helper()
 	repo := initTempGitRepo(t)
@@ -156,6 +160,7 @@ func TestPausedMarkerSurvivesStorageRoundTrip(t *testing.T) {
 	stored := inst.ToInstanceData().ForStorage()
 	require.NotNil(t, stored.Paused, "the pause marker is durable — a restart must keep the row paused")
 	assert.False(t, stored.Resuming, "resuming is transition state — a reloaded row is simply paused")
+	stored.BackendType = "remote" // HookBackend.Type(): the only backend that pauses
 	restored, err := FromInstanceData(stored)
 	require.NoError(t, err)
 	assert.True(t, restored.IsPaused(), "a daemon restart keeps a paused session paused, not lost")
