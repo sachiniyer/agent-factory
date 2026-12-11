@@ -72,6 +72,19 @@ type lockedTarget struct {
 	// withFollowedFileLock, which closes it once the body has returned; copies
 	// of a lockedTarget never outlive that.
 	dirFD int
+	// linkDirFD is the directory holding the LINK path (t.link) itself, opened
+	// at acquisition when the locked file is a symlink. dirFD pins the resolved
+	// target's directory; for a personal config that is a symlink the link lives
+	// in a SEPARATE directory (the project registry) the delete branch must be
+	// able to unlink from. A path-based os.Remove(t.link) resolves the home
+	// link at call time, so a repointed AGENT_FACTORY_HOME in the
+	// confirm-to-delete window could redirect the unlink to another home's
+	// config (#8247). Opening that directory once, before the lock wait, makes
+	// the delete land through a fd a retarget cannot move — the same shape
+	// dirFD gives the write. It is zero when the locked file is a regular
+	// file, because then t.link and t.file share one directory and dirFD
+	// already pins it; the link helpers fall back to dirFD in that case.
+	linkDirFD int
 }
 
 // confirm reports that link still resolves to the file the lock was taken on
@@ -465,7 +478,12 @@ func withFollowedFileLock(path string, fn func(lockedTarget) error) error {
 	}
 	// Close whatever fd the target holds when the body returns, not the one it was
 	// first pinned with: acquiring the lock may re-pin a replaced directory.
-	defer func() { _ = unix.Close(locked.dirFD) }()
+	defer func() {
+		_ = unix.Close(locked.dirFD)
+		if locked.linkDirFD != 0 {
+			_ = unix.Close(locked.linkDirFD)
+		}
+	}()
 	// withLock's openat(O_CREAT) creates <name>.lock in the pinned directory
 	// whether or not the body writes anything there. Record whether it already
 	// existed so a body whose only change was outside the directory — deleting
@@ -525,14 +543,34 @@ func pinFollowedTarget(path string) (lockedTarget, func(), error) {
 	if err != nil {
 		return lockedTarget{}, nil, err
 	}
+	// When the locked file is a symlink, the link itself lives in a different
+	// directory than its resolved target (a per-project config.toml pointing
+	// into dotfiles, say). The delete branch unlinks the LINK, so it needs that
+	// directory pinned too — opening it at call time, after confirm, would
+	// re-resolve the home link and could open another home's directory in the
+	// confirm-to-delete window (#8247). A regular file's link IS its file, so
+	// dirFD already covers it and no second open is made.
+	linkDirFD := 0
+	if target != path {
+		linkDirFD, err = openPinnedDir(filepath.Dir(path))
+		if err != nil {
+			_ = unix.Close(dirFD)
+			return lockedTarget{}, nil, err
+		}
+	}
 	// Only for naming that end in a refusal; the identity comparison uses the
 	// fd, so a directory that cannot be spelled resolvably is not a failure.
 	dirResolved := dir
 	if resolved, evalErr := filepath.EvalSymlinks(dir); evalErr == nil {
 		dirResolved = resolved
 	}
-	locked := lockedTarget{link: path, file: target, name: filepath.Base(target), dir: dir, dirResolved: dirResolved, dirFD: dirFD}
-	return locked, func() { _ = unix.Close(dirFD) }, nil
+	locked := lockedTarget{link: path, file: target, name: filepath.Base(target), dir: dir, dirResolved: dirResolved, dirFD: dirFD, linkDirFD: linkDirFD}
+	return locked, func() {
+		_ = unix.Close(dirFD)
+		if linkDirFD != 0 {
+			_ = unix.Close(linkDirFD)
+		}
+	}, nil
 }
 
 // openPinnedDir holds a directory open for the critical section.

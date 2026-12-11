@@ -447,3 +447,214 @@ func TestFollowedLockDoesNotRequireAReadableConfigDirectory(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(got), "unreadable/")
 }
+
+// retargetablePersonalHome stages the #8247 delete hazard under a symlinked AF
+// home: a per-project personal config that holds only removed keys (so migrate's
+// delete branch fires), under a home link a stow/chezmoi run can repoint in the
+// confirm-to-delete window the pinned delete must survive.
+//
+// Both real homes carry a config.toml for the same project id under their own
+// registry: the doomed [root_agent]-only file in the first, and an active
+// personal config in the second — the file a path-based os.Remove would unlink
+// instead of ours after a retarget. It returns the config link (the path
+// through the home symlink migrate is given), the home link, and the two real
+// home directories.
+func retargetablePersonalHome(t *testing.T, projectID, doomedBody string) (configLink, home, first, second string) {
+	t.Helper()
+	root := t.TempDir()
+	first = filepath.Join(root, "A")
+	second = filepath.Join(root, "B")
+	for _, dir := range []string{first, second} {
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, ProjectRegistryDirName, projectID), 0o755))
+	}
+	require.NoError(t, os.WriteFile(
+		filepath.Join(first, ProjectRegistryDirName, projectID, TomlConfigFileName),
+		[]byte(doomedBody), 0o644))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(second, ProjectRegistryDirName, projectID, TomlConfigFileName),
+		[]byte("[other]\nx = 1\n"), 0o644))
+	home = filepath.Join(root, "af-home")
+	require.NoError(t, os.Symlink(first, home))
+	configLink = filepath.Join(home, ProjectRegistryDirName, projectID, TomlConfigFileName)
+	// The premise, asserted rather than assumed: config.toml is a regular file,
+	// so resolveWriteTarget returns the path unchanged and the #3688 file-level
+	// pin has nothing to pin — only the directory pin can catch a move.
+	resolved, err := resolveWriteTarget(configLink)
+	require.NoError(t, err)
+	require.Equal(t, configLink, resolved,
+		"premise: config.toml is a regular file, so resolveWriteTarget returns the path unchanged")
+	return configLink, home, first, second
+}
+
+// retargetablePersonalSymlink is the symlinked-config variant of the same
+// hazard: the per-project config.toml is itself a symlink into a dotfiles
+// directory, so the lock's dirFD pins the TARGET's directory (dotfiles) while
+// the link the delete removes lives in the project registry. A path-based
+// os.Remove(locked.link) after a home repoint would resolve through the moved
+// home and unlink the OTHER home's config; removeLink through linkDirFD cannot.
+func retargetablePersonalSymlink(t *testing.T, projectID, doomedBody string) (configLink, home, first, second, target string) {
+	t.Helper()
+	root := t.TempDir()
+	first = filepath.Join(root, "A")
+	second = filepath.Join(root, "B")
+	dotfiles := filepath.Join(root, "dotfiles")
+	for _, dir := range []string{first, second} {
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, ProjectRegistryDirName, projectID), 0o755))
+	}
+	target = filepath.Join(dotfiles, "profile.toml")
+	require.NoError(t, os.MkdirAll(dotfiles, 0o755))
+	require.NoError(t, os.WriteFile(target, []byte(doomedBody), 0o644))
+	// The other home's active config — a regular file a path-based delete would
+	// unlink after a retarget.
+	require.NoError(t, os.WriteFile(
+		filepath.Join(second, ProjectRegistryDirName, projectID, TomlConfigFileName),
+		[]byte("[other]\nx = 1\n"), 0o644))
+	home = filepath.Join(root, "af-home")
+	require.NoError(t, os.Symlink(first, home))
+	configLink = filepath.Join(home, ProjectRegistryDirName, projectID, TomlConfigFileName)
+	require.NoError(t, os.Symlink(target, filepath.Join(first, ProjectRegistryDirName, projectID, TomlConfigFileName)))
+	return configLink, home, first, second, target
+}
+
+// TestMigratePersonalConfigDeleteIsPinnedAgainstARepointedHome is the #8247 fix:
+// the emptied personal config's delete goes through the pinned link directory fd,
+// so a home symlink repointed in the confirm-to-delete window the confirm guard
+// cannot close cannot redirect the unlink into another home's active config the
+// way the path-based os.Remove this replaced did.
+//
+// Every other window in this machinery has a race hook; this one had none, which
+// is why it could not be tested. migrateDeleteRaceHookForTest drives the window
+// between the final confirm and the delete.
+func TestMigratePersonalConfigDeleteIsPinnedAgainstARepointedHome(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	const projectID = "prj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const doomed = "[root_agent]\nenabled = true\n"
+
+	t.Run("a regular file under a repointed home deletes the locked file, not the retarget", func(t *testing.T) {
+		configLink, home, first, second := retargetablePersonalHome(t, projectID, doomed)
+
+		migrateDeleteRaceHookForTest = func() { retargetHome(t, home, second) }
+		t.Cleanup(func() { migrateDeleteRaceHookForTest = nil })
+
+		target, release, err := pinFollowedTarget(configLink)
+		require.NoError(t, err)
+		t.Cleanup(release)
+
+		result, err := migrateConfigFileWithPolicy(target, migrateDocPersonal)
+		require.NoError(t, err)
+		require.True(t, result.DeletedFile)
+		assert.Empty(t, result.RemovedLinkTarget, "a regular file is not a link, even after a retarget")
+
+		// The pinned delete removed the FIRST home's config — the one the lock
+		// covers — and left the retargeted home's active config alone. The
+		// path-based os.Remove this replaced resolved <home> through `second`
+		// and would have deleted THAT config while `first`'s survived.
+		assertRegularFileGone(t, filepath.Join(first, ProjectRegistryDirName, projectID, TomlConfigFileName),
+			"the locked home's emptied personal config must be deleted through the pinned fd")
+		assert.FileExists(t, filepath.Join(second, ProjectRegistryDirName, projectID, TomlConfigFileName),
+			"another home's active personal config must survive — the path-based delete this replaced would have unlinked it")
+		assert.Equal(t, "[other]\nx = 1\n",
+			readString(t, filepath.Join(second, ProjectRegistryDirName, projectID, TomlConfigFileName)),
+			"and it must be byte-identical, not emptied or rewritten")
+
+		// The backup landed beside the link in the LOCKED directory, never in
+		// the retarget. A path-based backup write would have resolved the home
+		// through `second` and clobbered a file there.
+		assert.FileExists(t, filepath.Join(first, ProjectRegistryDirName, projectID, TomlConfigFileName+".bak"),
+			"the delete-branch backup lands in the locked directory")
+		assert.NoFileExists(t, filepath.Join(second, ProjectRegistryDirName, projectID, TomlConfigFileName+".bak"),
+			"and nothing of the backup reached the retargeted home")
+		assert.Contains(t,
+			readString(t, filepath.Join(first, ProjectRegistryDirName, projectID, TomlConfigFileName+".bak")),
+			"root_agent", "the backup holds the pre-migration bytes")
+	})
+
+	t.Run("a symlinked config under a repointed home deletes the link, not the retarget", func(t *testing.T) {
+		configLink, home, first, second, target := retargetablePersonalSymlink(t, projectID, doomed)
+		targetBody := readString(t, target)
+
+		migrateDeleteRaceHookForTest = func() { retargetHome(t, home, second) }
+		t.Cleanup(func() { migrateDeleteRaceHookForTest = nil })
+
+		target2, release, err := pinFollowedTarget(configLink)
+		require.NoError(t, err)
+		t.Cleanup(release)
+
+		result, err := migrateConfigFileWithPolicy(target2, migrateDocPersonal)
+		require.NoError(t, err)
+		require.True(t, result.DeletedFile)
+
+		// linkWasSymlink comes from the PIN (locked.file != locked.link), not a
+		// post-confirm Lstat that would stats `second`'s regular config and
+		// report false. The RemovedLinkTarget and the lock-file cleanup both
+		// depend on this classification.
+		require.NotEmpty(t, result.RemovedLinkTarget,
+			"linkWasSymlink is the acquisition's pinned classification, not a post-confirm Lstat of the (now retargeted) path")
+		wantTarget, err := filepath.EvalSymlinks(target)
+		require.NoError(t, err)
+		gotTarget, err := filepath.EvalSymlinks(result.RemovedLinkTarget)
+		require.NoError(t, err)
+		assert.Equal(t, wantTarget, gotTarget, "RemovedLinkTarget names the symlink's pinned target")
+
+		// The LINK was unlinked from the locked directory (first's registry),
+		// not the retarget's. os.Remove would have resolved <home> through
+		// `second` and deleted THAT config.toml (a regular file).
+		assertRegularFileGone(t, filepath.Join(first, ProjectRegistryDirName, projectID, TomlConfigFileName),
+			"the locked home's config.toml link must be removed through the pinned fd")
+		assert.FileExists(t, filepath.Join(second, ProjectRegistryDirName, projectID, TomlConfigFileName),
+			"another home's active personal config must survive the pinned link delete")
+		// The link's target — the dotfiles file the link pointed at — keeps
+		// every byte: migrate deletes the link, never the target it points at.
+		assert.Equal(t, targetBody, readString(t, target),
+			"the symlink's target is untouched")
+		// The backup sits beside the link in the locked registry directory.
+		assert.FileExists(t, filepath.Join(first, ProjectRegistryDirName, projectID, TomlConfigFileName+".bak"),
+			"the delete-branch backup lands beside the link in the locked directory")
+		assert.NoFileExists(t, filepath.Join(second, ProjectRegistryDirName, projectID, TomlConfigFileName+".bak"),
+			"and nothing reached the retargeted home")
+	})
+}
+
+// TestMigratePersonalConfigDeleteBackupLandsInTheLockedDirectory is the
+// delete-branch backup's counterpart to TestMigrationBackupLandsInTheLockedDirectory
+// for the rewrite path: the .bak is written through the pinned link directory,
+// so a home repointed between the confirm and the backup write cannot land the
+// copy beside another home's config — where the cleanup for a refused delete
+// would then take it out.
+func TestMigratePersonalConfigDeleteBackupLandsInTheLockedDirectory(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	const projectID = "prj_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	const doomed = "[root_agent]\nenabled = true\n"
+	configLink, home, first, second := retargetablePersonalHome(t, projectID, doomed)
+
+	// The backup the retargeted home already holds — the only copy of it.
+	precious := filepath.Join(second, ProjectRegistryDirName, projectID, TomlConfigFileName+".bak")
+	require.NoError(t, os.WriteFile(precious, []byte("# do not lose me\n"), 0o644))
+
+	migrateBackupRaceHookForTest = func() { retargetHome(t, home, second) }
+	t.Cleanup(func() { migrateBackupRaceHookForTest = nil })
+
+	err := withFollowedFileLock(configLink, func(locked lockedTarget) error {
+		_, mErr := migrateConfigFileWithPolicy(locked, migrateDocPersonal)
+		return mErr
+	})
+
+	require.Error(t, err, "the confirm after the retarget must refuse the delete — the home no longer names the locked directory")
+	// The retargeted home's precious backup survived: a path-based backup write
+	// would have resolved the home through `second`, landed on top of it, and the
+	// cleanup for the refused delete would have deleted it.
+	assert.Equal(t, "# do not lose me\n", readString(t, precious),
+		"a backup in a directory this operation never locked must survive untouched")
+	assert.Equal(t, []string{TomlConfigFileName, TomlConfigFileName + ".bak"}, entryNames(t, filepath.Join(second, ProjectRegistryDirName, projectID)),
+		"and nothing of ours is left behind there either")
+	// The refusal takes our own backup back out of the locked directory; the
+	// original config and the lock this acquisition created are all that remain.
+	assert.Equal(t, []string{TomlConfigFileName, TomlConfigFileName + ".lock"}, entryNames(t, filepath.Join(first, ProjectRegistryDirName, projectID)),
+		"the refusal says nothing was written, so our own backup is taken back out of the locked directory")
+}
+
+func assertRegularFileGone(t *testing.T, path, msg string) {
+	t.Helper()
+	_, err := os.Lstat(path)
+	assert.True(t, os.IsNotExist(err), "%s: %v", msg, err)
+}

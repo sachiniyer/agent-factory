@@ -249,6 +249,14 @@ var migrateBackupRaceHookForTest func()
 // use it to drive that window deterministically.
 var migrateWriteRaceHookForTest func()
 
+// migrateDeleteRaceHookForTest, when non-nil, runs after the final confirm and
+// before the emptied personal config is deleted — the window in which a home
+// link repoint made the path-based os.Remove that used to live here unlink
+// another home's config. Pinned deletion closes it, but the hook keeps it
+// reachable by a test the way migrateWriteRaceHookForTest pins the write window.
+// It runs only on the delete branch of migrateConfigFileWithPolicy.
+var migrateDeleteRaceHookForTest func()
+
 // migrateDocKind names which parser, rewrite guard and emptied-document rule
 // the migrated file answers to.
 type migrateDocKind int
@@ -530,10 +538,10 @@ func migrateConfigFileWithPolicy(locked lockedTarget, doc migrateDocKind) (*Migr
 	}
 	if deleteFile {
 		// The emptied personal file's last act removes the config.toml PATH
-		// ITSELF — the same os.Remove `af config unset --project` performs on
-		// an emptied file, because the only file migrate may delete or empty
-		// lives in <AF home>/projects/<id>/ and nowhere else (#8247). A regular
-		// file loses its only name; a LINK loses itself while its target —
+		// ITSELF — the same path `af config unset --project` removes for an
+		// emptied file, because the only file migrate may delete or empty lives
+		// in <AF home>/projects/<id>/ and nowhere else (#8247). A regular file
+		// loses its only name; a LINK loses itself while its target —
 		// dotfiles/profile.toml, say — keeps every byte, stale [root_agent]
 		// included: af no longer reads that file, and emptying it would be
 		// rewriting the user's own dotfiles to answer a warning about ours.
@@ -542,28 +550,40 @@ func migrateConfigFileWithPolicy(locked lockedTarget, doc migrateDocKind) (*Migr
 		//
 		// The backup lands beside the link for the same rule — inside the
 		// project registry, never next to a file the link merely pointed at.
-		backupPath, berr := availableBackupPath(locked.link + ".bak")
+		//
+		// Both the backup and the delete go through the pinned directory fd, not
+		// a path the home link can redirect. os.Remove, AtomicWriteFile and
+		// availableBackupPath each resolve the AF-home path afresh at call time,
+		// so a symlinked AGENT_FACTORY_HOME repointed in the confirm-to-delete
+		// window would send the unlink and the backup into another home — the
+		// same lost-update shape the rest of this lock's body pins itself
+		// against (#3697, #8247). The link-side helpers land beside the link
+		// through linkFD, which is dirFD for a regular file and the separately
+		// pinned linkDirFD for a symlink; linkWasSymlink is the acquisition's
+		// pinned classification rather than a post-confirm Lstat that can stat
+		// a file the link moved to.
+		backupPath, berr := locked.availableLinkBackupPath()
 		if berr != nil {
 			return nil, berr
 		}
-		if berr := AtomicWriteFile(backupPath, raw, mode); berr != nil {
+		if berr := locked.writeLinkSibling(backupPath, raw, mode); berr != nil {
 			return nil, fmt.Errorf("failed to write the backup %s (no changes written): %w", prettyHomePath(backupPath), berr)
 		}
 		if migrateWriteRaceHookForTest != nil {
 			migrateWriteRaceHookForTest()
 		}
 		if err := locked.confirm(); err != nil {
-			if rmErr := os.Remove(backupPath); rmErr != nil && !os.IsNotExist(rmErr) {
+			if rmErr := locked.removeLinkSibling(backupPath); rmErr != nil && !os.IsNotExist(rmErr) {
 				log.WarningLog.Printf("migrate: could not remove the backup %s after the file delete was refused: %v", prettyHomePath(backupPath), rmErr)
 			}
 			return nil, err
 		}
-		linkWasSymlink := false
-		if info, lerr := os.Lstat(locked.link); lerr == nil {
-			linkWasSymlink = info.Mode()&os.ModeSymlink != 0
+		if migrateDeleteRaceHookForTest != nil {
+			migrateDeleteRaceHookForTest()
 		}
-		if err := os.Remove(locked.link); err != nil {
-			if rmErr := os.Remove(backupPath); rmErr != nil && !os.IsNotExist(rmErr) {
+		linkWasSymlink := locked.file != locked.link
+		if err := locked.removeLink(); err != nil {
+			if rmErr := locked.removeLinkSibling(backupPath); rmErr != nil && !os.IsNotExist(rmErr) {
 				log.WarningLog.Printf("migrate: could not remove the backup %s after the file delete failed: %v", prettyHomePath(backupPath), rmErr)
 			}
 			return nil, fmt.Errorf("failed to remove the emptied personal config %s (no changes written): %w", prettyPath, err)
