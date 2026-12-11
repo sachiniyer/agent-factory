@@ -820,10 +820,11 @@ func TestWorkspaceTreeCPU_MemberReadsAreParentFirst(t *testing.T) {
 		999: {PID: 999, PPID: 1, SID: 999, Comm: "unrelated"},
 	}
 	ledger := &TreeLedger{SIDs: map[int]struct{}{120: {}, 200: {}}}
+	start := map[int]uint64{100: 7, 120: 12, 130: 13, 140: 14, 200: 15}
 	var order []int
 	read := func(pid int) (ProcClock, error) {
 		order = append(order, pid)
-		return ProcClock{StartID: uint64(pid), CPU: time.Second}, nil
+		return ProcClock{StartID: start[pid], CPU: time.Second}, nil
 	}
 	if _, _, err := WorkspaceTreeCPU(snap, 100, 7, 10, ledger, read); err != nil {
 		t.Fatalf("sample: %v", err)
@@ -849,7 +850,7 @@ func TestWorkspaceTreeCPU_MemberReadsAreParentFirst(t *testing.T) {
 		if reaped[pid] {
 			return ProcClock{}, fmt.Errorf("pid %d is gone", pid)
 		}
-		return ProcClock{StartID: uint64(pid), CPU: time.Second}, nil
+		return ProcClock{StartID: start[pid], CPU: time.Second}, nil
 	}
 	if _, _, err := WorkspaceTreeCPU(snap, 100, 7, 10, ledger, read); err == nil {
 		t.Fatal("a child reaped between its member parent's read and its own must fail the sample, not be double-counted")
@@ -866,7 +867,7 @@ func TestWorkspaceTreeCPU_MemberReadsAreParentFirst(t *testing.T) {
 		if reaped[pid] {
 			return ProcClock{StartID: 14, CPU: 42 * time.Second}, nil // zombie: final clock, same StartID
 		}
-		return ProcClock{StartID: uint64(pid), CPU: time.Second}, nil
+		return ProcClock{StartID: start[pid], CPU: time.Second}, nil
 	}
 	total, _, err := WorkspaceTreeCPU(snap, 100, 7, 10, ledger, read)
 	if err != nil {

@@ -772,3 +772,57 @@ func TestWorkspaceTreeCPU_DepartedParentSharesItsFoldBudgetAcrossChildren(t *tes
 		t.Fatal("make's only observed fold was already claimed by cc1 — cc2's carry must stand")
 	}
 }
+
+// A PID recycled between Snapshot and the clock read returns the
+// REPLACEMENT's StartID — attributing its fresh counter to the
+// snapshotted member charges near-zero under the original's key and,
+// worse, overwrites the accumulated carry so the lost work never comes
+// back. The mismatched read must be rejected so the carry path keeps
+// counting the original's last real reading (#5571 W11).
+//
+// PRE-FIX BEHAVIOR THIS REPRODUCES: a 100-second pane whose PID is
+// replaced reads 0s under its own key — totals drop to the sibling
+// pane's 100s alone and the carry is rewritten to zero.
+func TestWorkspaceTreeCPU_RecycledMemberPIDKeepsItsCarry(t *testing.T) {
+	ledger := &TreeLedger{}
+	snap := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
+		160: {PID: 160, PPID: 100, SID: 160, StartID: 16, Comm: "sh"},
+	}
+	entries := map[int]ProcClock{
+		100: {StartID: 7},
+		120: {StartID: 12, CPU: 100 * time.Second},
+		160: {StartID: 16},
+	}
+	read := func(pid int) (ProcClock, error) {
+		c, ok := entries[pid]
+		if !ok {
+			return ProcClock{}, fmt.Errorf("pid %d is gone", pid)
+		}
+		return c, nil
+	}
+	total1, _, err := WorkspaceTreeCPU(snap, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("first sample: %v", err)
+	}
+	if total1 != 100*time.Second {
+		t.Fatalf("first total = %v, want 100s", total1)
+	}
+
+	// PID 120 is recycled between the snapshot and the clock reads: the
+	// same stale snapshot shape is re-fed, but read(120) now answers the
+	// REPLACEMENT process — fresh counter, different StartID.
+	entries[120] = ProcClock{StartID: 999}
+	entries[160] = ProcClock{StartID: 16, CPU: 100 * time.Second}
+	total2, _, err := WorkspaceTreeCPU(snap, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("second sample: %v", err)
+	}
+	if total2 != 200*time.Second {
+		t.Fatalf("second total = %v, want 200s — the original's 100s carry stands next to the sibling's fresh work", total2)
+	}
+	if got := ledger.Carried[TreeProcKey{PID: 120, StartID: 12}].CPU; got != 100*time.Second {
+		t.Fatalf("original's carry = %v, want its last real 100s — the replacement's zero must not overwrite it", got)
+	}
+}

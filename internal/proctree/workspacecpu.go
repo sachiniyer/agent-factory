@@ -260,6 +260,16 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 		if rerr != nil {
 			return 0, nil, fmt.Errorf("pid %d (%s): %w", p.PID, p.Comm, rerr)
 		}
+		if p.StartID != 0 && c.StartID != p.StartID {
+			// Linux recycled the PID between Snapshot and this read: c is
+			// the REPLACEMENT's clock — crediting it to the snapshotted
+			// member would charge a near-zero counter under the original's
+			// key and overwrite an accumulated carry, cancelling real work.
+			// Treat the member as gone this sample: no charge, no ledger
+			// write — the carry path counts the original's last reading
+			// (the probe's own StartID check rejects the replacement too).
+			continue
+		}
 		total += c.CPU
 		if ledger != nil {
 			key := TreeProcKey{PID: p.PID, StartID: p.StartID}
