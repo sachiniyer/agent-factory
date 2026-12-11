@@ -1,9 +1,6 @@
 package sessionenv
 
 import (
-	"encoding/json"
-	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -112,19 +109,36 @@ func claudeBypassRequested(command string) bool {
 // overwritten beyond what the seed owns — a declared claude:.claude.json from
 // sandbox_agent_config keeps its content, and a corrupt file is left alone
 // rather than clobbered. Returns true when a file was written.
+//
+// For a LOCAL named-account session dir is the operator's real account
+// registry, shared by every session on that account, so the whole merge runs
+// under the scope's seed lock (#8314). A lock that cannot be had within
+// claudeSeedLockWait skips seeding: the dialog gate still protects delivery.
 func mergeClaudeFirstRun(dir, projectDir string, bypass bool) bool {
 	if strings.TrimSpace(dir) == "" || strings.TrimSpace(projectDir) == "" {
 		return false
 	}
+	unlock, err := lockClaudeScope(dir, claudeSeedLockWait)
+	if err != nil {
+		warnClaudeSeed("%v", err)
+		return false
+	}
+	defer unlock()
 	wrote := false
-	if mergeClaudeStateFile(filepath.Join(dir, claudeConfigFile), func(doc map[string]any) {
+	if mergeClaudeStateFile(filepath.Join(dir, claudeConfigFile), func(doc map[string]any) bool {
+		projects, ok := childMap(doc, "projects")
+		if !ok {
+			return false
+		}
+		project, ok := childMap(projects, projectDir)
+		if !ok {
+			return false
+		}
 		setDefault(doc, "hasCompletedOnboarding", true)
 		setDefault(doc, "theme", "dark")
 		if bypass {
 			doc["bypassPermissionsModeAccepted"] = true
 		}
-		projects := childMap(doc, "projects")
-		project := childMap(projects, projectDir)
 		setDefault(project, "allowedTools", []any{})
 		setDefault(project, "history", []any{})
 		setDefault(project, "hasTrustDialogAccepted", true)
@@ -132,12 +146,14 @@ func mergeClaudeFirstRun(dir, projectDir string, bypass bool) bool {
 		if bypass {
 			project["bypassPermissionsModeAccepted"] = true
 		}
+		return true
 	}) {
 		wrote = true
 	}
 	if bypass {
-		if mergeClaudeStateFile(filepath.Join(dir, claudeSettingsFile), func(doc map[string]any) {
+		if mergeClaudeStateFile(filepath.Join(dir, claudeSettingsFile), func(doc map[string]any) bool {
 			doc["skipDangerousModePermissionPrompt"] = true
+			return true
 		}) {
 			wrote = true
 		}
@@ -153,51 +169,16 @@ func setDefault(doc map[string]any, key string, value any) {
 	}
 }
 
-// childMap returns doc[key] as a map, creating it when absent or replacing a
-// non-map value (claude tolerates the canonical map shape; a scalar at this
-// key would be rewritten by claude on its next save anyway).
-func childMap(doc map[string]any, key string) map[string]any {
-	if child, ok := doc[key].(map[string]any); ok {
-		return child
+// childMap returns doc[key] as a map, creating it when absent. A present value
+// of any other shape answers false: it is not claude's layout, so the seed
+// leaves the file alone rather than replace what someone else wrote there.
+func childMap(doc map[string]any, key string) (map[string]any, bool) {
+	value, present := doc[key]
+	if !present {
+		child := map[string]any{}
+		doc[key] = child
+		return child, true
 	}
-	child := map[string]any{}
-	doc[key] = child
-	return child
-}
-
-// mergeClaudeStateFile applies mutate to the JSON object at path and writes
-// it back atomically with 0600. A missing file starts from an empty object;
-// a present-but-unreadable or non-object file is left untouched.
-func mergeClaudeStateFile(path string, mutate func(map[string]any)) bool {
-	doc := map[string]any{}
-	if data, err := os.ReadFile(path); err == nil {
-		var parsed any
-		if err := json.Unmarshal(data, &parsed); err != nil {
-			return false
-		}
-		obj, ok := parsed.(map[string]any)
-		if !ok {
-			return false
-		}
-		doc = obj
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return false
-	}
-	mutate(doc)
-	data, err := json.Marshal(doc)
-	if err != nil {
-		return false
-	}
-	// No MkdirAll: seedClaudeScopeDir only runs where .credentials.json
-	// already exists, so the scope dir is present — and a bare MkdirAll
-	// under the AF home is refused anyway (#1093, bare_mkdirall_test).
-	tmp := path + ".af-seed.tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return false
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return false
-	}
-	return true
+	child, ok := value.(map[string]any)
+	return child, ok
 }
