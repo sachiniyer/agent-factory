@@ -1,6 +1,7 @@
 package doctor
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -52,17 +53,28 @@ func checkRemoteEnv(report *Report, cfg *config.Config) {
 	}
 	// The env file's posture is checked whenever the table names one — and it
 	// is a FAIL, not a warn: an unsafe file is exactly the state a create
-	// would refuse for.
+	// would refuse for. ReadEnvFile opens once with O_NOFOLLOW and validates
+	// the opened descriptor's fstat, so doctor inspects the same inode it
+	// parses — never a path state a concurrent symlink swap raced past (the
+	// single guarded open, #8236 security review). A *remoteenv.PostureError
+	// means the file af was pointed at is not safe to hold secrets (a
+	// symlink, a foreign owner, a group/world-readable mode, or one the
+	// daemon cannot read); any other error is a parse failure of an accepted
+	// file. The two get distinct remediations so the operator knows whether
+	// to fix the file or its situation.
 	fileValues := map[string]string(nil)
 	if path := config.ExpandTilde(strings.TrimSpace(re.File)); path != "" {
-		if err := remoteenv.CheckEnvFile(path); err != nil {
+		values, err := remoteenv.ReadEnvFile(path)
+		var posture *remoteenv.PostureError
+		switch {
+		case err == nil:
+			fileValues = values
+		case errors.As(err, &posture):
 			report.Fail(sectionRemote, "remote_env file", err.Error(),
-				"chmod 600 the file and make sure it is a regular file owned by the daemon's user")
-		} else if values, err := remoteenv.ReadEnvFile(path); err != nil {
+				"chmod 600 the file and make sure it is a regular file owned by the daemon's user, not a symlink")
+		default:
 			report.Fail(sectionRemote, "remote_env file", err.Error(),
 				"fix the file — every line must be NAME=value or a comment")
-		} else {
-			fileValues = values
 		}
 	}
 	if len(names) == 0 {
