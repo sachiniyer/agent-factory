@@ -1,0 +1,10 @@
+name: "af CodeQL config"
+
+# web/dist is checked-in build output: af's own web UI compiled from web/src
+# plus vendored/minified third-party bundles like lazy/mermaid-frame.html.
+# Findings there either duplicate web/src or live in code upstream owns, so
+# they cannot be fixed here — scan the source (web/src) instead, which this
+# does NOT exclude.
+paths-ignore:
+  - web/dist
+  - web/dist/**
