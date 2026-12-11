@@ -826,3 +826,59 @@ func TestWorkspaceTreeCPU_RecycledMemberPIDKeepsItsCarry(t *testing.T) {
 		t.Fatalf("original's carry = %v, want its last real 100s — the replacement's zero must not overwrite it", got)
 	}
 }
+
+// Codex finding 4883712009: a parent that waits on its child and then becomes
+// a ZOMBIE before the next snapshot must retain its final reaped-children
+// counter — the zombie still answers its own read, and its Kids is the only
+// evidence that can prove the child's fold sits inside the parent's final
+// children-inclusive charge. Keeping the stale live Kids would carry the
+// child again: 1s parent + 100s reaped child reads 201s.
+func TestWorkspaceTreeCPU_ZombieParentRetainsItsFinalChildrenCounter(t *testing.T) {
+	ledger := &TreeLedger{}
+	first := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
+		130: {PID: 130, PPID: 120, SID: 120, StartID: 13, Comm: "make"},
+		140: {PID: 140, PPID: 130, SID: 120, StartID: 14, Comm: "cc1"},
+	}
+	entries := map[int]ProcClock{
+		120: {StartID: 12},
+		130: {StartID: 13, CPU: time.Second},
+		140: {StartID: 14, CPU: 100 * time.Second},
+	}
+	read := func(pid int) (ProcClock, error) {
+		c, ok := entries[pid]
+		if !ok {
+			return ProcClock{}, fmt.Errorf("pid %d is gone", pid)
+		}
+		return c, nil
+	}
+	total1, _, err := WorkspaceTreeCPU(first, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("first sample: %v", err)
+	}
+	if total1 != 101*time.Second {
+		t.Fatalf("first total = %v, want 101s", total1)
+	}
+
+	// make waits on cc1 (its reaped-children counter lands the 100s fold)
+	// and dies before the next snapshot — still answerable as a zombie:
+	// its final clock is children-inclusive AND its Kids holds the reap.
+	// cc1 is gone entirely (make reaped it before dying).
+	delete(entries, 140)
+	entries[130] = ProcClock{StartID: 13, CPU: 101 * time.Second, Kids: 100 * time.Second}
+	second := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
+	}
+	total2, _, err := WorkspaceTreeCPU(second, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("second sample: %v", err)
+	}
+	if total2 != 101*time.Second {
+		t.Fatalf("second total = %v, want 101s — cc1's fold is provably inside make's zombie-final counter", total2)
+	}
+	if got := ledger.Carried[TreeProcKey{PID: 130, StartID: 13}].Kids; got != 100*time.Second {
+		t.Fatalf("zombie Kids = %v, want the retained 100s final counter", got)
+	}
+}

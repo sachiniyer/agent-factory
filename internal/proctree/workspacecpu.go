@@ -355,8 +355,15 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 			if c, rerr := read(key.PID); rerr == nil && c.StartID == key.StartID {
 				// The zombie's clock is final but newer than the entry's —
 				// keep the fresher reading or a later reap falls back to a
-				// STALE carry and the loss cancels a sibling's work.
+				// STALE carry and the loss cancels a sibling's work. Kids is
+				// retained too: a reap the zombie performed between its last
+				// live sample and its death posts into its reaped-children
+				// counter, which freezes with it — and the departed settle
+				// below is the only place that can still see it. Leaving the
+				// stale live value there makes a provably-folded child's
+				// carry unprovable and counts it twice (Codex 4883712009).
 				e.CPU = c.CPU
+				e.Kids = c.Kids
 				ledger.Carried[key] = e
 				total += c.CPU
 				continue
@@ -474,7 +481,9 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 			deferredSpent[parent] = deferred
 		}
 		// Settle each DEPARTED parent's fold budget the same way: pe.Kids is
-		// that parent's frozen last-live reaped-children counter, and one
+		// that parent's frozen reaped-children counter — its last live
+		// reading, or its zombie-final one when the probe above refreshed it —
+		// and one
 		// increase in it can never cover two children — the parent reaped a
 		// first child while a second was still a zombie, then exited without
 		// waiting, and the second child's per-entry proof reuses the SAME
