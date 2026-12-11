@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -66,10 +68,49 @@ func fakeCodexAuth(token, accountID string) string {
 }
 
 // fakeGeminiOAuthCreds is a structurally valid .gemini/oauth_creds.json: scope,
-// token_type and aud stay fixed per account; the tokens and their stamps rotate.
+// token_type and aud stay fixed per account; the tokens and their stamps rotate;
+// and the id_token carries a Google id_token JWT whose "sub"/"email" claim names
+// the account (derived from accountID), which a refresh keeps and a re-login to
+// another Google account rewrites — so a token minted for a different accountID
+// carries a different account claim and is refused by the content gate.
 func fakeGeminiOAuthCreds(token, accountID string) string {
-	return fmt.Sprintf(`{"access_token":"at-%s","refresh_token":"rt-%s","scope":"https://www.googleapis.com/auth/cloud-platform","token_type":"Bearer","expiry_date":4102444800000,"id_token":"id-%s","aud":%q}`,
-		token, token, token, accountID)
+	return geminiOAuthCredsJSON(token, geminiIDToken(accountID))
+}
+
+// geminiOAuthCredsJSON builds a .gemini/oauth_creds.json with a caller-chosen
+// id_token, so a test can vary the JWT's account claim independently of the
+// rotating tokens. The wheel it turns is the content gate's id_token binding.
+func geminiOAuthCredsJSON(token, idToken string) string {
+	return fmt.Sprintf(`{"access_token":"at-%s","refresh_token":"rt-%s","scope":"https://www.googleapis.com/auth/cloud-platform","token_type":"Bearer","expiry_date":4102444800000,"id_token":%q,"aud":"32555940559.apps.googleusercontent.com"}`,
+		token, token, idToken)
+}
+
+// geminiIDToken is a structurally valid Google id_token JWT whose payload
+// carries the account's "sub" and "email" claims, both derived from accountID.
+// The content gate decodes the JWT payload to bind which Google account the
+// tokens authenticate as (#8330); it does not verify the signature, so a fixed
+// signature segment is enough for a fixture. The claims are derived from
+// accountID so a refresh of the SAME account keeps them, while a token minted
+// for a different accountID carries different claims.
+func geminiIDToken(accountID string) string {
+	return geminiIDTokenWith(accountID, accountID)
+}
+
+// geminiIDTokenWith builds a Google id_token JWT carrying the given sub and
+// email claims, so a test can flip one independent of the other.
+func geminiIDTokenWith(sub, email string) string {
+	enc := func(m map[string]any) string {
+		b, _ := json.Marshal(m)
+		return base64.RawURLEncoding.EncodeToString(b)
+	}
+	header := enc(map[string]any{"alg": "RS256", "typ": "JWT"})
+	payload := enc(map[string]any{
+		"iss":   "https://accounts.google.com",
+		"aud":   "32555940559.apps.googleusercontent.com",
+		"email": email,
+		"sub":   sub,
+	})
+	return header + "." + payload + ".fixed-signature"
 }
 
 // fakeGeminiCredFile mints a structurally valid version of whichever of
