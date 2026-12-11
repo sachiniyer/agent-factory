@@ -72,6 +72,18 @@ type lockedTarget struct {
 	// withFollowedFileLock, which closes it once the body has returned; copies
 	// of a lockedTarget never outlive that.
 	dirFD int
+	// linkDirFD pins filepath.Dir(link) for the same span, but only when the
+	// link lives somewhere dir does not already reach — when link's last
+	// component is a symlink into another directory. The emptied-personal-
+	// config delete removes the LINK itself, which a path-based unlink resolves
+	// at call time: an AF-home symlink repointed in the confirm-to-delete
+	// window would send it into another home's registry (#8300). Opening the
+	// directory inside the critical section would re-resolve that same path at
+	// the worst possible moment, so the pin is taken at acquisition, beside
+	// dirFD. It is -1 whenever filepath.Dir(link) is dir's own spelling —
+	// dirFD then covers the link's parent too — and is closed by the same
+	// defer that owns dirFD.
+	linkDirFD int
 }
 
 // confirm reports that link still resolves to the file the lock was taken on
@@ -406,6 +418,11 @@ func (t lockedTarget) removeSibling(path string) error {
 	return nil
 }
 
+// The LINK-side helpers — linkParentFD, linkSiblingOccupied, writeLinkSibling,
+// removeLinkSibling, linkIsSymlink, removeLink — live in filelock_link.go. They
+// serve the one operation that touches the link's side of the arrangement: the
+// migration's emptied-personal-config delete (#8247, #8300).
+
 // renameSibling renames a sibling of the locked file — the conversion's
 // config.json → config.json.bak move — inside the pinned directory. A
 // path-based os.Rename resolves both ends of the move through the home link at
@@ -465,7 +482,12 @@ func withFollowedFileLock(path string, fn func(lockedTarget) error) error {
 	}
 	// Close whatever fd the target holds when the body returns, not the one it was
 	// first pinned with: acquiring the lock may re-pin a replaced directory.
-	defer func() { _ = unix.Close(locked.dirFD) }()
+	defer func() {
+		_ = unix.Close(locked.dirFD)
+		if locked.linkDirFD >= 0 {
+			_ = unix.Close(locked.linkDirFD)
+		}
+	}()
 	// withLock's openat(O_CREAT) creates <name>.lock in the pinned directory
 	// whether or not the body writes anything there. Record whether it already
 	// existed so a body whose only change was outside the directory — deleting
@@ -531,8 +553,28 @@ func pinFollowedTarget(path string) (lockedTarget, func(), error) {
 	if resolved, evalErr := filepath.EvalSymlinks(dir); evalErr == nil {
 		dirResolved = resolved
 	}
-	locked := lockedTarget{link: path, file: target, name: filepath.Base(target), dir: dir, dirResolved: dirResolved, dirFD: dirFD}
-	return locked, func() { _ = unix.Close(dirFD) }, nil
+	locked := lockedTarget{link: path, file: target, name: filepath.Base(target), dir: dir, dirResolved: dirResolved, dirFD: dirFD, linkDirFD: -1}
+	// A body may delete the LINK rather than rewrite file — the migration's
+	// emptied-personal-config path — and a link into another directory does not
+	// live inside dir. Pin its directory now, at acquisition: opening it inside
+	// the critical section would resolve the path again at the very moment a
+	// repointed AF home decides whose config.toml the delete unlinks (#8300).
+	// When the spellings match, dirFD already covers the link's parent and the
+	// second fd is left unopened (-1).
+	if linkDir := filepath.Dir(path); linkDir != dir {
+		linkDirFD, linkErr := openPinnedDir(linkDir)
+		if linkErr != nil {
+			_ = unix.Close(dirFD)
+			return lockedTarget{}, nil, linkErr
+		}
+		locked.linkDirFD = linkDirFD
+	}
+	return locked, func() {
+		_ = unix.Close(dirFD)
+		if locked.linkDirFD >= 0 {
+			_ = unix.Close(locked.linkDirFD)
+		}
+	}, nil
 }
 
 // openPinnedDir holds a directory open for the critical section.

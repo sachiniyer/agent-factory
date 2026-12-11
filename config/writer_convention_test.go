@@ -64,6 +64,16 @@ var writerConventionExemptions = map[string]writerExemption{
 	// resolve the path afresh and, after a retarget, take out an unrelated
 	// backup in a directory this operation never locked (#3697 review).
 	"filelock.go:removeSibling:golang.org/x/sys/unix.Unlinkat": {calls: 1, reason: "undoes the pinned handle's own backup, inside the directory it was written in; a path-based remove could delete a different directory's file"},
+	// The emptied-personal-config delete's two removals on the LINK's side
+	// (#8300). The file the lock covers may live in a different directory than
+	// the link the user named — when config.toml is a symlink into dotfiles —
+	// so the link's parent is pinned separately (linkDirFD) and the delete,
+	// like every other disk effect in the followed lock, lands through an fd:
+	// a home repointed in the confirm-to-delete window cannot redirect either
+	// of these to another home's registry the way a path resolved at call time
+	// would.
+	"filelock_link.go:removeLinkSibling:golang.org/x/sys/unix.Unlinkat": {calls: 1, reason: "takes back the emptied-personal-config backup after a refused or failed delete, inside the link's pinned directory — a path-based remove could delete another home's file at that name after a mid-operation repoint"},
+	"filelock_link.go:removeLink:golang.org/x/sys/unix.Unlinkat":        {calls: 1, reason: "the emptied personal config's own unlink of the config.toml PATH, through the fd pinning the directory the link lives in — a path-based remove could delete another home's config.toml after a mid-operation repoint"},
 	// The conversion's config.json → config.json.bak move. It renames a sibling
 	// of the locked config.toml, so os.Rename (the path-based spelling the
 	// conversion was first written with) resolved both ends through the home
