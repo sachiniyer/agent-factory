@@ -97,6 +97,14 @@ func TestValidatePulledCredential_RefusesIdentityAndCorruption(t *testing.T) {
 			`changes the type of the "last_refresh" field`},
 		{"claude required key dropped", ".credentials.json", claudeReg, `{"mcpOAuth":{}}`,
 			`missing "claudeAiOauth"`},
+		{"claude login emptied", ".credentials.json", claudeReg, `{"claudeAiOauth":{}}`,
+			`drops the "claudeAiOauth.accessToken" secret`},
+		{"claude refresh token dropped", ".credentials.json", claudeReg,
+			strings.Replace(claudeReg, `"refreshToken":"sk-ant-ort01-OLD",`, "", 1),
+			`drops the "claudeAiOauth.refreshToken" secret`},
+		{"codex access token dropped", "auth.json", codexReg,
+			strings.Replace(fakeCodexAuth("t1", "acct-codex"), `"access_token":"at-t1",`, "", 1),
+			`drops the "tokens.access_token" secret`},
 		{"claude expiry changes type", ".credentials.json", claudeReg,
 			strings.Replace(claudeReg, `"expiresAt":1765400000000`, `"expiresAt":"soon"`, 1),
 			`changes the type of the "claudeAiOauth.expiresAt" field`},
@@ -120,8 +128,16 @@ func TestValidatePulledCredential_RefusesIdentityAndCorruption(t *testing.T) {
 		})
 	}
 
-	// The contrast arms: the same files refreshed in place still commit.
+	// The contrast arms: the same files refreshed in place still commit, and so
+	// does removing an MCP server's OAuth entry from claude's file — its secrets
+	// share the login's names but are not the login (credentialSecretPaths).
 	require.NoError(t, validatePulledCredential("auth.json", []byte(fakeCodexAuth("t1", "acct-codex")), []byte(codexReg)))
+	withMCP := strings.Replace(claudeReg, `{"claudeAiOauth"`,
+		`{"mcpOAuth":{"srv|1":{"serverName":"srv","accessToken":"m-at","refreshToken":"m-rt","expiresAt":1}},"claudeAiOauth"`, 1)
+	require.NotEqual(t, claudeReg, withMCP)
+	require.NoError(t, validatePulledCredential(".credentials.json",
+		[]byte(strings.Replace(withMCP, `"srv|1":{"serverName":"srv","accessToken":"m-at","refreshToken":"m-rt","expiresAt":1}`, "", 1)), []byte(withMCP)),
+		"an MCP server's entry may go")
 	require.NoError(t, validatePulledCredential(".gemini/google_accounts.json",
 		[]byte(`{"active":"me@example.com","old":["prev@example.com"]}`), []byte(`{"active":"me@example.com","old":[]}`)),
 		"google_accounts.json's history list may change while the active account stays")

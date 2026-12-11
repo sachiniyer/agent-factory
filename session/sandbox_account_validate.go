@@ -20,6 +20,8 @@ import (
 //
 //   - it parses as the agent's format, a top-level object carrying the keys
 //     that format is defined around (accountCredentialRequiredKeys);
+//   - it keeps the secrets the login authenticates with
+//     (credentialSecretPaths): a refresh rewrites them, it never drops one;
 //   - every value it shares with the registry copy keeps its JSON type: a
 //     string that became a null, a number or an object is a corrupted
 //     credential, and the fan-out would log every sibling out with it (a
@@ -32,7 +34,8 @@ import (
 // stamp describing their lifetime (expiresAt, last_refresh,
 // subscriptionTypeVerifiedAt, …), plan metadata (subscriptionType,
 // rateLimitTier) and grant lists (scopes). A refresh may add keys, the way an
-// agent upgrade extends its file, and may drop keys that name no account.
+// agent upgrade extends its file, and may drop keys that are neither identity
+// nor a secret the login authenticates with.
 // Treating every unknown scalar as identity — the rule before #8319 — refused
 // claude's own refresh as soon as it restamped subscriptionTypeVerifiedAt, and
 // the scope then converged to the registry's pre-refresh copy, whose refresh
@@ -86,7 +89,13 @@ func validatePulledCredential(rel string, pulled, registry []byte) error {
 	if credentialNeverRotates[rel] {
 		return credentialUnchanged(rel, rObj, pObj)
 	}
-	return credentialSameAccount(rel, rObj, pObj, "")
+	if err := credentialSameAccount(rel, rObj, pObj, ""); err != nil {
+		return err
+	}
+	if dropped := credentialDroppedSecret(rel, rObj, pObj); dropped != "" {
+		return fmt.Errorf("drops the %q secret the account's credential authenticates with — a corrupted credential, not a refresh of the same account", dropped)
+	}
+	return nil
 }
 
 // credentialNeverRotates names the synced credential files nothing in which
@@ -271,6 +280,53 @@ var accountCredentialRequiredKeys = map[string][]string{
 	devinCredentialRel: {"windsurf_api_key"},
 }
 
+// credentialSecretPaths name, per synced credential file and by dotted path,
+// the secrets a login authenticates with. A refresh rewrites each one; a pulled
+// file that drops one the registry copy holds is corrupted — committing it
+// would fan an unusable login out to every sibling — so it is refused, the way
+// a secret that turned null or changed type is. They are paths, not leaf names:
+// claude's file can also hold per-MCP-server OAuth entries with secrets of the
+// same names, and removing such a server legitimately drops its entry. Only
+// what the registry copy holds, non-null, binds the pulled file, so a login of
+// another shape (codex's API-key login has no tokens object) is never wedged.
+// gemini's oauth_creds.json needs no entry: its two secrets are its required
+// keys (accountCredentialRequiredKeys).
+var credentialSecretPaths = map[string][]string{
+	".credentials.json": {"claudeAiOauth.accessToken", "claudeAiOauth.refreshToken"},
+	"auth.json":         {"tokens.access_token", "tokens.refresh_token", "tokens.id_token"},
+}
+
+// credentialDroppedSecret names the first secret path of rel's file that the
+// registry object holds, non-null, and the pulled object does not hold at all,
+// or "" when the pulled object keeps every one.
+func credentialDroppedSecret(rel string, reg, pulled map[string]any) string {
+	for _, path := range credentialSecretPaths[rel] {
+		if rv, ok := credentialAtPath(reg, path); !ok || rv == nil {
+			continue
+		}
+		if _, ok := credentialAtPath(pulled, path); !ok {
+			return path
+		}
+	}
+	return ""
+}
+
+// credentialAtPath looks a dotted path up through nested objects, reporting
+// whether every step of it is present.
+func credentialAtPath(obj map[string]any, path string) (any, bool) {
+	var cur any = obj
+	for _, k := range strings.Split(path, ".") {
+		m, ok := cur.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		if cur, ok = m[k]; !ok {
+			return nil, false
+		}
+	}
+	return cur, true
+}
+
 // credentialIdentityFields are the leaf names, at any depth of any synced
 // credential file, that NAME an account: account, user and organization ids,
 // email addresses, and the OAuth client a login was issued to. A refresh never
@@ -302,7 +358,8 @@ var credentialFileIdentityFields = map[string][]string{
 // registry object holds that the pulled object also holds keeps its JSON type,
 // recursively, and every identity field the registry object carries is present
 // in the pulled object with an equal value. Anything else may change, be added,
-// or be dropped. A registry null may be filled in with any value — it held
+// or be dropped — except a secret the login authenticates with, which
+// credentialDroppedSecret refuses after this walk. A registry null may be filled in with any value — it held
 // nothing a sibling could lose, and an identity field held as null names no
 // account — but a value never becomes null or another type.
 func credentialSameAccount(rel string, reg, pulled map[string]any, path string) error {
