@@ -172,6 +172,17 @@ func (m *Manager) keepIncompleteArchiveCommitted(
 // and a committed marker would let DeleteProject deregister the project on top
 // of it. So the durable write is retried here, and only its success claims
 // committed; a second failure keeps the plain shape callers refuse-and-retry on.
+//
+// That durability gate applies to the plain double-failure shape too. The
+// unresolved-identity branch takes its own whole-row persist to serialize the
+// in-memory RelocationRecovery record — the only writer of the marker that
+// keeps a restarted row inert. A failed write used to be discarded by a
+// best-effort persistInstance, the identical undurable-claim bug #3448 fixed
+// for keepIncompleteArchiveCommitted's sibling path: the pre-archive live row
+// stayed the only on-disk state, a restart reloaded an ordinary live session,
+// and the lost-session loop could re-spawn the agent and orphan the archived
+// tree — with the operator told only the rollback cause. The persist error is
+// now joined into the returned failure with the callers' restart wording.
 func (m *Manager) keepUnrollableArchiveCommitted(
 	repoID, archivedPath string,
 	instance *session.Instance,
@@ -180,7 +191,22 @@ func (m *Manager) keepUnrollableArchiveCommitted(
 ) (string, session.InstanceData, error) {
 	if _, _, unresolved := instance.GetWorktreeRelocationCandidates(); unresolved ||
 		instance.GetWorktreePath() != archivedPath {
-		m.persistInstance(repoID, instance)
+		// This branch is the only writer of the unresolved relocation recovery
+		// record to disk: a whole-row persist carries the in-memory
+		// RelocationRecovery that keeps a restarted row inert. A failed write
+		// leaves the pre-archive live row — with no recovery record — as the
+		// only on-disk state, so a restart reloads an ordinary live session and
+		// the lost-session loop can re-spawn the agent, orphaning the archived
+		// tree. Surface the persist error alongside the cause, the same
+		// durability gate the sibling below and the callers in archive.go apply
+		// (#3335 review): the best-effort persistInstance whose error was
+		// discarded here is the identical undurable-claim bug #3448 fixed for
+		// keepIncompleteArchiveCommitted.
+		if persistErr := m.persistInstanceErr(repoID, instance); persistErr != nil {
+			cause = errors.Join(cause, fmt.Errorf(
+				"its unresolved worktree location could not be recorded on disk — a daemon restart may re-spawn the agent without the recovery record: %w",
+				persistErr))
+		}
 		// Plain shape, so no committed warning carries the hook failure here: this
 		// return owes the operator the same truth the committed one below does.
 		return "", session.InstanceData{}, failedArchiveWithHook(instance.Title, cause, hookErr)
