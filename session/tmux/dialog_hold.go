@@ -51,6 +51,22 @@ const (
 	DialogHoldBypass DialogHoldKind = "bypass"
 	// DialogHoldOther: any other hold, and any kind this build does not know.
 	DialogHoldOther DialogHoldKind = "other"
+	// The codex holds (#8341). DialogHoldCodexTrust: codex's folder-trust
+	// screen in a shape af does not answer — still painting, cut short by
+	// the pane, or a restricted variant with no row that grants trust.
+	DialogHoldCodexTrust DialogHoldKind = "codex-trust"
+	// DialogHoldCodexHooks: codex's startup review of the repository's
+	// hooks. af never answers it: trusting hooks lets them run outside the
+	// sandbox, which is the user's call or the launch command's
+	// --dangerously-bypass-hook-trust.
+	DialogHoldCodexHooks DialogHoldKind = "codex-hooks"
+	// DialogHoldCodexApproval: codex asking to approve a command, an edit or
+	// a permission mid-run. af never answers it and raises no notice for it
+	// — it is the agent's ordinary question, not a launch dialog — but a
+	// send refused into it names it.
+	DialogHoldCodexApproval DialogHoldKind = "codex-approval"
+	// DialogHoldCodexOther: any other codex screen the gate holds.
+	DialogHoldCodexOther DialogHoldKind = "codex-other"
 )
 
 // dialogHoldSubjects is the whole vocabulary of a hold's subject.
@@ -63,6 +79,26 @@ var dialogHoldSubjects = map[DialogHoldKind]string{
 	DialogHoldFirstRun:         "a first-run setup screen it won't answer on its own",
 	DialogHoldBypass:           "a bypass-permissions acceptance it won't answer on its own",
 	DialogHoldOther:            "a Claude Code dialog it can't read",
+	DialogHoldCodexTrust:       "a Codex folder-trust screen it can't answer",
+	DialogHoldCodexHooks:       "a Codex hooks review it won't answer on its own",
+	DialogHoldCodexApproval:    "a Codex approval prompt it won't answer on its own",
+	DialogHoldCodexOther:       "a Codex screen it can't read",
+}
+
+// DialogHoldAwaitsUser reports whether kind is a screen only a person (or the
+// launch command's own opt-in) answers, which neither waiting nor a wider pane
+// clears: codex's hooks review and approval prompt. A launch with nothing to
+// deliver can leave one on screen for the user instead of spending its
+// dismissal budget on it (#8341).
+func DialogHoldAwaitsUser(kind DialogHoldKind) bool {
+	return kind == DialogHoldCodexHooks || kind == DialogHoldCodexApproval
+}
+
+// dialogHoldRaisesNotice reports whether a settled hold of kind becomes a
+// notice. A codex approval prompt is the agent's ordinary mid-run question,
+// which the session's own status already shows.
+func dialogHoldRaisesNotice(kind DialogHoldKind) bool {
+	return kind != DialogHoldCodexApproval
 }
 
 // KnownDialogHoldKind returns kind when it is one of the set, and
@@ -90,13 +126,44 @@ func DialogHoldSubject(kind DialogHoldKind, width, height int) string {
 
 // dialogHoldLiveRemedy is the advice for a session that is still running, so
 // its pane is there to answer. A failed create's pane is gone, and its error
-// gives its own advice.
-const dialogHoldLiveRemedy = "Widen the pane, or answer it in the session's agent tab."
+// gives its own advice. A screen that awaits the user is not one a wider pane
+// clears, so its advice is only to answer it.
+const (
+	dialogHoldLiveRemedy       = "Widen the pane, or answer it in the session's agent tab."
+	dialogHoldLiveAnswerRemedy = "Answer it in the session's agent tab."
+)
 
 // DialogHoldReason is the hold as one line for a live session's attention
 // signal, built from the same closed set.
 func DialogHoldReason(kind DialogHoldKind, width, height int) string {
-	return "af is waiting on " + DialogHoldSubject(kind, width, height) + ". " + dialogHoldLiveRemedy
+	remedy := dialogHoldLiveRemedy
+	if DialogHoldAwaitsUser(KnownDialogHoldKind(kind)) {
+		remedy = dialogHoldLiveAnswerRemedy
+	}
+	return "af is waiting on " + DialogHoldSubject(kind, width, height) + ". " + remedy
+}
+
+// DialogHoldCreateRemedy is the advice a create gives when its dismissal
+// budget ran out on a hold of kind. The pane is torn down on that error, so
+// it never says to answer the screen there.
+func DialogHoldCreateRemedy(kind DialogHoldKind) string {
+	switch KnownDialogHoldKind(kind) {
+	case DialogHoldCodexHooks:
+		return "create the session without a prompt and answer the review in its agent tab, or start codex with --dangerously-bypass-hook-trust, and retry"
+	case DialogHoldCodexApproval:
+		return "answer it in the session's agent tab and retry"
+	}
+	return "widen the pane or window and retry"
+}
+
+// DialogHoldSendHint is what a send refused into a hold of kind adds to "answer
+// it in the session's agent tab, then resend", or "": the launch command's own
+// opt-in for a screen a sandbox would otherwise stop on at every start.
+func DialogHoldSendHint(kind DialogHoldKind) string {
+	if KnownDialogHoldKind(kind) == DialogHoldCodexHooks {
+		return "codex skips this review only when its command carries --dangerously-bypass-hook-trust"
+	}
+	return ""
 }
 
 // DialogHoldNotice says the trust gate has held a dialog it will not answer,
@@ -267,17 +334,24 @@ func (t *TmuxSession) DialogHoldNotice() (DialogHoldNotice, bool) {
 // HeldTrustSubject names what the trust gate is holding RIGHT NOW, from the
 // last held poll's own reading — a capture-free lookup for a send that just
 // refused into the hold and needs the reason without another tmux call
-// (#8296). Empty when the pane is not held or the hold is not a claude
-// dialog the readers named.
+// (#8296). Empty when the pane is not held or the hold is not a claude or
+// codex screen the readers named.
 func (t *TmuxSession) HeldTrustSubject() string {
-	if DetectAgentFromCommand(t.programCmd()) != ProgramClaude {
-		return ""
-	}
-	kind := t.dialogHold.holdKind()
+	kind := t.HeldDialogKind()
 	if kind == "" {
 		return ""
 	}
 	return DialogHoldSubject(kind, 0, 0)
+}
+
+// HeldDialogKind is the kind of what the trust gate is holding RIGHT NOW, ""
+// when the pane is not held or the agent is not one whose holds are named.
+func (t *TmuxSession) HeldDialogKind() DialogHoldKind {
+	switch DetectAgentFromCommand(t.programCmd()) {
+	case ProgramClaude, ProgramCodex:
+		return t.dialogHold.holdKind()
+	}
+	return ""
 }
 
 // recordDialogHold runs after CheckAndHandleTrustPrompt has decided, with the
@@ -290,7 +364,8 @@ func (t *TmuxSession) HeldTrustSubject() string {
 // once per settle time while a notice is up: a hold whose capture keeps
 // changing costs no tmux call beyond the gate's own capture (#7648).
 func (t *TmuxSession) recordDialogHold(content string, keysBefore uint64, held bool) {
-	if DetectAgentFromCommand(t.programCmd()) != ProgramClaude {
+	program := DetectAgentFromCommand(t.programCmd())
+	if program != ProgramClaude && program != ProgramCodex {
 		return
 	}
 	if !held || t.dialogKeysSent() != keysBefore {
@@ -298,7 +373,21 @@ func (t *TmuxSession) recordDialogHold(content string, keysBefore uint64, held b
 		return
 	}
 	now := claudeTrustNow()
-	kind := claudeDialogHoldKind(claudeScreenOf(content))
+	var kind DialogHoldKind
+	if program == ProgramCodex {
+		kind = codexDialogHoldKind(content)
+	} else {
+		kind = claudeDialogHoldKind(claudeScreenOf(content))
+	}
+	if !dialogHoldRaisesNotice(kind) {
+		// Named for a refused send, never timed: a notice another screen
+		// raised before this one is withdrawn with the clock.
+		t.dialogHold.clear()
+		t.dialogHold.mu.Lock()
+		t.dialogHold.lastKind = kind
+		t.dialogHold.mu.Unlock()
+		return
+	}
 	t.dialogHold.mu.Lock()
 	t.dialogHold.lastKind = kind
 	t.dialogHold.mu.Unlock()
@@ -426,6 +515,25 @@ func claudeDialogHoldKind(screen visibleText) DialogHoldKind {
 		return DialogHoldMCPPartial
 	}
 	return DialogHoldOther
+}
+
+// codexDialogHoldKind names what CheckAndHandleTrustPrompt's codex branch
+// held on this capture, from the same readers. The screens are each the
+// pane's last content, so at most one of them reads true; anything else the
+// branch holds — the safety-buffering or update picker mid-answer, or a
+// failed read — is DialogHoldCodexOther.
+func codexDialogHoldKind(content string) DialogHoldKind {
+	switch {
+	case codexHooksReviewOf(content):
+		return DialogHoldCodexHooks
+	case codexApprovalOverlayOf(content):
+		return DialogHoldCodexApproval
+	case codexDirectoryTrustCompleteModal(content) != nil,
+		codexDirectoryTrustTrailingRows(content),
+		codexDirectoryTrustQuestionTail(content):
+		return DialogHoldCodexTrust
+	}
+	return DialogHoldCodexOther
 }
 
 // paneIdentity is the pane's process, size, and its tmux session's creation

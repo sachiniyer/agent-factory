@@ -178,6 +178,25 @@ func LoggedIn(home, agent, name string) (bool, error) {
 	if err := refuseSymlinkedAncestor(home, dir); err != nil {
 		return false, err
 	}
+	// Same case-collision guard as Selected. A case-variant of a registered name
+	// resolves onto the registered directory on a case-insensitive filesystem,
+	// so without consulting the reservation LoggedIn would answer "logged in"
+	// about a name that was never registered — and report the variant account's
+	// credential state as though it belonged to a different identity. Every
+	// production caller passes a name that already went through Register or List,
+	// so this is defense-in-depth rather than a reachable gap, but the read
+	// path must honour the same uniform rule as the write path (#3057 review).
+	owner, err := reservedOwner(home, agent, name)
+	if err != nil {
+		return false, err
+	}
+	if owner != "" && owner != name {
+		return false, fmt.Errorf(
+			"account %q collides with existing account %q for %s: account names must differ by more than case, "+
+				"because macOS and Windows filesystems treat them as one directory and both accounts would share "+
+				"a single identity",
+			name, owner, agent)
+	}
 	info, err := os.Lstat(dir)
 	if err != nil || !info.IsDir() {
 		return false, fmt.Errorf(

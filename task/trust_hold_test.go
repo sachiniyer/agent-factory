@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
 // heldTrustTarget is a pane whose trust gate holds a dialog on every check.
@@ -75,5 +77,64 @@ func TestIssue7635SpentTrustBudgetWithoutAHoldKeepsItsMessage(t *testing.T) {
 	}
 	if err := DismissTrustPrompt(context.Background(), plainTrustTarget{inner: &heldTrustTarget{held: "ignored"}}); err == nil || err.Error() != want {
 		t.Fatalf("a target that cannot report a hold: error = %v, want %q", err, want)
+	}
+}
+
+// kindTrustTarget is a heldTrustTarget whose gate also names the kind of what
+// it holds, as a live instance's does.
+type kindTrustTarget struct {
+	*heldTrustTarget
+	kind tmux.DialogHoldKind
+}
+
+func (t kindTrustTarget) TrustPromptHoldKind() tmux.DialogHoldKind { return t.kind }
+
+// #8341: codex's hooks review is a screen only the user — or the launch
+// command's own --dangerously-bypass-hook-trust — answers. A launch with
+// nothing to deliver hands it over at first sight instead of failing a
+// create whose pane was fine; a launch with a prompt still holds the whole
+// budget and fails with advice that fits a screen no width clears.
+func TestIssue8341ScreenOnlyTheUserAnswersEndsANoPromptLaunch(t *testing.T) {
+	compressTrustTiming(t)
+	hooks := kindTrustTarget{&heldTrustTarget{held: "a Codex hooks review it won't answer on its own (pane 100×32)"}, tmux.DialogHoldCodexHooks}
+
+	if err := dismissTrustPrompt(context.Background(), hooks, false); err != nil {
+		t.Fatalf("nothing to deliver: the hooks review is handed over, got %v", err)
+	}
+	if hooks.checks != 1 {
+		t.Fatalf("checks = %d, want 1: no budget is spent on a screen only the user answers", hooks.checks)
+	}
+
+	hooks.checks = 0
+	err := dismissTrustPrompt(context.Background(), hooks, true)
+	if err == nil {
+		t.Fatal("a prompt to deliver must never be typed into the hooks review")
+	}
+	if hooks.checks != MaxTrustPromptAttempts {
+		t.Fatalf("checks = %d, want the unchanged budget of %d", hooks.checks, MaxTrustPromptAttempts)
+	}
+	const want = "trust prompt did not dismiss after 20 attempts: af was waiting on a Codex hooks review it won't answer on its own (pane 100×32) — " +
+		"create the session without a prompt and answer the review in its agent tab, or start codex with --dangerously-bypass-hook-trust, and retry"
+	if err.Error() != want {
+		t.Fatalf("error = %q\n want   %q", err, want)
+	}
+	if err := DismissTrustPrompt(context.Background(), hooks); err == nil {
+		t.Fatal("the exported loop is the delivering one")
+	}
+}
+
+// Every other hold keeps master's loop with or without a prompt: a folder-
+// trust dialog may still clear, or be answered, within the budget.
+func TestIssue8341OtherHoldsStillSpendTheBudgetWithoutAPrompt(t *testing.T) {
+	compressTrustTiming(t)
+	for _, kind := range []tmux.DialogHoldKind{"", tmux.DialogHoldFolderUnreadable, tmux.DialogHoldFirstRun, tmux.DialogHoldBypass, tmux.DialogHoldCodexTrust, tmux.DialogHoldCodexOther} {
+		target := kindTrustTarget{&heldTrustTarget{held: "a folder-trust dialog it can't read (pane 60×12)"}, kind}
+		err := dismissTrustPrompt(context.Background(), target, false)
+		if err == nil || target.checks != MaxTrustPromptAttempts {
+			t.Fatalf("kind %q: err = %v after %d checks, want the budget spent and a failure", kind, err, target.checks)
+		}
+		if !strings.HasSuffix(err.Error(), "— widen the pane or window and retry") {
+			t.Fatalf("kind %q keeps master's advice: %q", kind, err)
+		}
 	}
 }

@@ -252,6 +252,14 @@ func (m *Manager) forgetSessionRecordDrop(repoID, title, key, targetID string, i
 		delete(m.worktreeMissingUndurable, rk)
 	}
 	delete(m.ghostCleanupStalls, key)
+	// The schedule dies with the tombstone it describes, on both forget paths:
+	// killRetries is keyed by repo+title, and a later session reusing that
+	// title would otherwise inherit a retired entry and never be finished at
+	// all (#8286 — the prune twin ran this tail without this line, leaking the
+	// schedule the RPC path's defer was clearing). The RPC path's defer still
+	// covers its refusal/decline cases, where the operator is actively
+	// managing the row and no record was dropped here.
+	delete(m.killRetries, key)
 	m.mu.Unlock()
 
 	// A durable line for the completed drop (#8286 review P3-3): the record is

@@ -1,6 +1,7 @@
 package session
 
 import (
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -28,7 +29,10 @@ import (
 //     registry null may be filled in — it held nothing to lose);
 //   - it names the SAME account: each field that names an account
 //     (credentialIdentityFields, credentialFileIdentityFields) that the
-//     registry copy carries is present with the same value.
+//     registry copy carries is present with the same value. Gemini's
+//     oauth_creds.json names its account only inside the id_token JWT, an
+//     opaque string the allowlist walk cannot reach, so the gate decodes that
+//     JWT and binds its account claim the same way (credentialGeminiOAuthIdentity).
 //
 // Everything else may change on a refresh (#8319): the rotating secrets, every
 // stamp describing their lifetime (expiresAt, last_refresh,
@@ -91,6 +95,11 @@ func validatePulledCredential(rel string, pulled, registry []byte) error {
 	}
 	if err := credentialSameAccount(rel, rObj, pObj, ""); err != nil {
 		return err
+	}
+	if rel == geminiOAuthCredsRel {
+		if err := credentialGeminiOAuthIdentity(rObj, pObj); err != nil {
+			return err
+		}
 	}
 	if dropped := credentialDroppedSecret(rel, rObj, pObj); dropped != "" {
 		return fmt.Errorf("drops the %q secret the account's credential authenticates with — a corrupted credential, not a refresh of the same account", dropped)
@@ -175,6 +184,15 @@ func credentialChangedField(reg, pulled map[string]any, path string) string {
 // decrypt it anyway).
 const geminiKeychainRel = ".gemini/gemini-credentials.json"
 
+// geminiOAuthCredsRel is gemini's Google OAuth2 token file. Unlike every other
+// synced credential, the account its tokens authenticate as is not named by any
+// top-level field the identity allowlist matches: it lives only inside the
+// id_token JWT, an opaque string to a JSON walk. validatePulledCredential binds
+// it by decoding that JWT (see credentialGeminiOAuthIdentity), so a token file
+// for another Google account is refused the way a changed account_id is — the
+// accidental account switch the gate exists to prevent (#8330).
+const geminiOAuthCredsRel = ".gemini/oauth_creds.json"
+
 // validateGeminiKeychainBlob is the complete gate for the FileKeychain file:
 // three lowercase-hex fields — a GCM IV (12 or 16 bytes, per gemini-cli's own
 // compatibility tests), a 16-byte auth tag, and a non-empty even-length
@@ -207,6 +225,96 @@ func validateGeminiKeychainBlob(data []byte) error {
 		}
 	}
 	return nil
+}
+
+// geminiOAuthIdentityFields are the claim names inside .gemini/oauth_creds.json's
+// id_token JWT that name the Google account the tokens authenticate as: "sub" is
+// the stable Google account id, "email" the account's address. The gate reads
+// them out of the JWT payload (decodeJWTClaims) because the identity allowlist's
+// leaf-name walk cannot reach them — the id_token is an opaque string to a JSON
+// walk, and the file's account identity is sealed inside it.
+var geminiOAuthIdentityFields = []string{"sub", "email"}
+
+// credentialGeminiOAuthIdentity binds the account a .gemini/oauth_creds.json
+// token file authenticates as. The file's account identity lives only inside
+// its id_token JWT (geminiOAuthIdentityFields) — no top-level field the
+// identity allowlist names carries it — so credentialSameAccount's walk proves
+// nothing about which Google account the file belongs to, and without this
+// binding a re-authentication to another account inside one session commits a
+// foreign token file into the registry and fans it out to every sibling (#8330).
+//
+// The id_token payloads of the registry and the pulled copy are decoded (no
+// signature verification — the goal is only to read the account claim, not to
+// prove the token's provenance; the registry copy is already trusted). A pulled
+// file whose claim names a DIFFERENT account is refused the way a changed
+// account_id is. A pulled file whose id_token carries no account claim when the
+// registry copy's does is refused too: a refresh keeps the JWT the login
+// issued, and losing it is corruption, not a refresh. A registry copy that
+// carries none (an older login shape) is not bound by this rule — the file
+// falls to the rest of the gate, the way a format that names no account at all
+// does.
+func credentialGeminiOAuthIdentity(reg, pulled map[string]any) error {
+	rClaims, bound := geminiOAuthClaims(reg)
+	if !bound {
+		return nil
+	}
+	pClaims, ok := geminiOAuthClaims(pulled)
+	if !ok {
+		return fmt.Errorf("the id_token carries no account claim — a refresh of this account's tokens keeps the one the login issued; not a refresh of the same account")
+	}
+	for _, claim := range geminiOAuthIdentityFields {
+		rv := rClaims[claim]
+		if rv == nil {
+			continue
+		}
+		if pv := pClaims[claim]; !reflect.DeepEqual(rv, pv) {
+			return fmt.Errorf("changes the identity claim %q in the id_token — not a refresh of the same account", claim)
+		}
+	}
+	return nil
+}
+
+// geminiOAuthClaims decodes the id_token JWT payload of a .gemini/oauth_creds.json
+// object and reports whether it carries any account-identity claim the gate
+// binds on (geminiOAuthIdentityFields).
+func geminiOAuthClaims(obj map[string]any) (map[string]any, bool) {
+	tok, ok := obj["id_token"].(string)
+	if !ok || tok == "" {
+		return nil, false
+	}
+	claims, ok := decodeJWTClaims(tok)
+	if !ok {
+		return nil, false
+	}
+	for _, claim := range geminiOAuthIdentityFields {
+		if claims[claim] != nil {
+			return claims, true
+		}
+	}
+	return nil, false
+}
+
+// decodeJWTClaims decodes the payload of a compact-serialization JWT (the
+// middle, base64url-without-padding segment) as a JSON object, WITHOUT verifying
+// the signature. The content gate uses it only to read an account-identity
+// claim, not to prove the token's provenance: the registry copy is already
+// trusted, and the gate's contract is to refuse a pulled copy that names a
+// DIFFERENT account. ok is false when the token is not a three-segment JWT or
+// its payload is not a JSON object.
+func decodeJWTClaims(token string) (map[string]any, bool) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 || parts[1] == "" {
+		return nil, false
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil, false
+	}
+	var claims map[string]any
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return nil, false
+	}
+	return claims, claims != nil
 }
 
 // credentialAddedField names the first key, in sorted order and at any depth,

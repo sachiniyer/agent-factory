@@ -358,6 +358,37 @@ func reserveName(home, agent, name string) (string, error) {
 		path)
 }
 
+// reservedOwner reads the reservation for name's case-folded form and returns
+// the spelling that owns it, or "" when no reservation exists.
+//
+// reserveName writes the canonical owner into the SAME .names/<lower(name)>
+// file on every filesystem, so it is the filesystem-independent record of which
+// spelling was registered. The readers (Selected, LoggedIn) need exactly that
+// record: os.Lstat on a path built from the CALLER's spelling resolves a
+// case-variant onto the registered directory on a case-insensitive filesystem
+// (macOS and Windows default to that), so "Lstat found a directory" reads as
+// "this name was registered" when it was a different spelling that was. The
+// reservation is what Register itself consults to keep the write side uniform,
+// and these readers consult the same record to keep the read side uniform too
+// (#3057 review).
+//
+// An ownerless reservation (an interrupted write left it empty) reports "" and
+// is not treated as a collision: only a DIFFERENT, non-empty owner is. An
+// ownerless reservation is already a poison condition reserveName surfaces at
+// registration time; refusing here for "" would make a half-written account
+// unselectable under a message about case, which it is not.
+func reservedOwner(home, agent, name string) (string, error) {
+	path := filepath.Join(home, DirName, agent, reservationDir, strings.ToLower(name))
+	recorded, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", nil
+		}
+		return "", fmt.Errorf("read account reservation %s: %w", path, err)
+	}
+	return strings.TrimSpace(string(recorded)), nil
+}
+
 func refuseSymlinkedAncestor(home, dir string) error {
 	relative, err := filepath.Rel(home, dir)
 	if err != nil {
@@ -516,6 +547,27 @@ func Selected(home, agent, name string) (sessionenv.Account, error) {
 	// run where the decision is made (#3057 review).
 	if err := refuseSymlinkedAncestor(home, dir); err != nil {
 		return sessionenv.Account{}, err
+	}
+	// The reservation is the filesystem-independent record of which spelling was
+	// registered, written by reserveName on every platform. os.Lstat alone would
+	// resolve a case-variant of a registered name onto the SAME directory on a
+	// case-insensitive filesystem (macOS and Windows default to that), so
+	// "Work" would find "work"'s directory and be returned as a distinct
+	// identity that was never registered — the silent-wrong-identity outcome this
+	// whole feature exists to prevent, reached through the read path rather than
+	// the write path. Consulting the reservation makes Selected refuse on EVERY
+	// platform, the way Register already does, rather than probing the
+	// filesystem's case behaviour (#3057 review).
+	owner, err := reservedOwner(home, agent, name)
+	if err != nil {
+		return sessionenv.Account{}, err
+	}
+	if owner != "" && owner != name {
+		return sessionenv.Account{}, fmt.Errorf(
+			"account %q collides with existing account %q for %s: account names must differ by more than case, "+
+				"because macOS and Windows filesystems treat them as one directory and both accounts would share "+
+				"a single identity",
+			name, owner, agent)
 	}
 	// Lstat, matching Register and List. os.Stat follows a symlink, so a launch
 	// would authenticate through a path the registry never created and that `af

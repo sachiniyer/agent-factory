@@ -375,3 +375,19 @@ func TestIssue7635AttentionOriginIsAPersistedFactNotItsText(t *testing.T) {
 		t.Fatalf("after a dismissal: key %q, owned %v; want the key kept and no owned request", key, owned)
 	}
 }
+
+// #8341: a remote codex session's hold reaches the daemon by its own kind —
+// the sandbox's gate is the only one a remote session has — and the daemon
+// shows codex's words with the advice that fits the screen.
+func TestIssue8341WireCodexHoldKeepsItsKind(t *testing.T) {
+	obs := snapshotFrom(t, map[string]any{"content": "held", "captured": true, "dialog_hold": map[string]any{
+		"kind": "codex-hooks", "width": 100, "height": 32, "since": "2026-12-11T12:00:00Z", "key": testHoldKey,
+	}})
+	if obs.DialogHold == nil || obs.DialogHold.Kind != tmux.DialogHoldCodexHooks {
+		t.Fatalf("hold = %+v, want the codex hooks kind kept", obs.DialogHold)
+	}
+	const want = "af is waiting on a Codex hooks review it won't answer on its own (pane 100×32). Answer it in the session's agent tab."
+	if got := obs.DialogHold.Reason(); got != want {
+		t.Fatalf("reason = %q, want %q", got, want)
+	}
+}

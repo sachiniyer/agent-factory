@@ -9,9 +9,10 @@ import (
 // AccountScopeDirEnv names the environment variable a remote account-bound
 // launch places in the pane's admitted environment naming THIS session's
 // synced account scope directory (<sessionDir>/account). The pane's exec
-// shim reads it to seed claude's first-run acceptance into the scope before
-// exec — the only place the remote worktree path exists (the daemon cannot
-// predict the worktree the in-sandbox agent-server creates later, #8296).
+// shim reads it to seed the agent's first-run acceptance into the scope before
+// exec — claude's (#8296) and codex's folder trust (#8341) — the only place
+// the remote worktree path exists (the daemon cannot predict the worktree the
+// in-sandbox agent-server creates later).
 const AccountScopeDirEnv = "AF_ACCOUNT_SCOPE_DIR"
 
 // claudeBypassFlag mirrors config.DetectedClaudePermissionsFlag. config
