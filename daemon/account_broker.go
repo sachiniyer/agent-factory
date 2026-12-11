@@ -56,29 +56,78 @@ func startAccountBrokerLoop(m *Manager, stopCh <-chan struct{}, wg *sync.WaitGro
 	}()
 }
 
-// brokeredAccounts is the broker's account set: every rotating account carried
-// by a live off-box synced scope, paused scopes included, once each.
-func (m *Manager) brokeredAccounts() []credbroker.Account {
+// brokerRow is one live off-box session row and its key, for the verdict.
+type brokerRow struct {
+	key  string
+	inst *session.Instance
+}
+
+// brokerPass is one tick's view of the broker's set: every rotating account
+// carried by a live off-box synced scope, paused scopes included, once each;
+// the rows that carry each; and the off-box rows that carry none, whose
+// verdict is cleared. A row whose provisioner was busy this tick is in
+// neither, so its verdict stands until a tick can look.
+type brokerPass struct {
+	accounts []credbroker.Account
+	rows     map[string][]brokerRow
+	none     []brokerRow
+}
+
+func (m *Manager) brokerPassNow() brokerPass {
 	m.mu.Lock()
-	var remote []*session.Instance
-	for _, inst := range m.instances {
+	var remote []brokerRow
+	for key, inst := range m.instances {
 		if inst.Capabilities().Workspace == session.WorkspaceRemote {
-			remote = append(remote, inst)
+			remote = append(remote, brokerRow{key: key, inst: inst})
 		}
 	}
 	m.mu.Unlock()
+	pass := brokerPass{rows: map[string][]brokerRow{}}
 	byDir := map[string]credbroker.Account{}
-	for _, inst := range remote {
-		if acct, ok := inst.BrokeredAccount(); ok {
+	for _, row := range remote {
+		acct, ok, busy := row.inst.BrokeredAccountProbe()
+		switch {
+		case ok:
 			byDir[acct.Dir] = acct
+			pass.rows[acct.Dir] = append(pass.rows[acct.Dir], row)
+		case !busy:
+			pass.none = append(pass.none, row)
 		}
 	}
-	out := make([]credbroker.Account, 0, len(byDir))
 	for _, acct := range byDir {
-		out = append(out, acct)
+		pass.accounts = append(pass.accounts, acct)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Dir < out[j].Dir })
-	return out
+	sort.Slice(pass.accounts, func(i, j int) bool { return pass.accounts[i].Dir < pass.accounts[j].Dir })
+	return pass
+}
+
+// brokerVerdictNote is what a row shows for a broker status: the summary when
+// it needs attention, else nothing.
+func brokerVerdictNote(st credbroker.Status) string {
+	if st.State == "" || st.State == credbroker.StateOK {
+		return ""
+	}
+	return st.Summary()
+}
+
+// noteBrokerVerdict puts the broker's verdict on each row that carries the
+// account and publishes the rows it changed. Never persisted: the field is
+// projection-only, re-derived every tick. A row that left the manager since
+// the pass looked is not published — session.updated replaces a client's
+// projection, and a stale one would bring a killed row back.
+func (m *Manager) noteBrokerVerdict(rows []brokerRow, note string) {
+	for _, row := range rows {
+		if !row.inst.ReconcileAccountRefresh(note) {
+			continue
+		}
+		m.mu.Lock()
+		tracked := m.instances[row.key] == row.inst
+		m.mu.Unlock()
+		if tracked {
+			repoID, _ := splitDaemonInstanceKey(row.key)
+			m.publishSessionSnapshot(repoID, row.inst)
+		}
+	}
 }
 
 // brokerSyncedAccounts runs one broker pass per brokered account, each on its
@@ -88,13 +137,17 @@ func (m *Manager) brokeredAccounts() []credbroker.Account {
 // after shutdown fired, and one in flight is never cancelled mid-request — a
 // cancelled exchange the provider completed would strand the new refresh token
 // with the old one already spent. The exchange is bounded by the agent's own
-// timeout (15s claude, 45s codex).
+// timeout (15s claude, 45s codex). Each pass leaves its verdict on the rows
+// that carry the account, so a failing refresh shows on the session before its
+// access token runs out.
 func (m *Manager) brokerSyncedAccounts(b *credbroker.Broker) {
-	for _, acct := range m.brokeredAccounts() {
+	pass := m.brokerPassNow()
+	m.noteBrokerVerdict(pass.none, "")
+	for _, acct := range pass.accounts {
 		if _, busy := accountBrokersActive.LoadOrStore(acct.Dir, struct{}{}); busy {
 			continue
 		}
-		acct := acct
+		acct, rows := acct, pass.rows[acct.Dir]
 		launched := m.launchBackgroundMutation(func(stop <-chan struct{}) {
 			defer accountBrokersActive.Delete(acct.Dir)
 			select {
@@ -103,6 +156,7 @@ func (m *Manager) brokerSyncedAccounts(b *credbroker.Broker) {
 			default:
 			}
 			res := b.Tick(context.Background(), acct)
+			m.noteBrokerVerdict(rows, brokerVerdictNote(res.Status))
 			if res.Outcome != credbroker.OutcomeRefreshed {
 				return
 			}

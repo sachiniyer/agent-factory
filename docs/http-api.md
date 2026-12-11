@@ -693,10 +693,11 @@ before proceeding; `kill` is the exception and never resumes first.
 ### Session warnings
 
 Session objects also carry daemon-projected warnings as additive,
-omitted-when-empty fields. Three are single strings — `archive_warning` (an
+omitted-when-empty fields. Four are single strings — `archive_warning` (an
 incomplete archive's bounded notice), `callback_unavailable` (why the session
-has no af callback), and `setup_hook_failed` (why a session's non-blocking
-daemon-side setup did not fully run) — and one is a list:
+has no af callback), `setup_hook_failed` (why a session's non-blocking
+daemon-side setup did not fully run), and `account_refresh` (why the daemon
+cannot keep the session's synced account logged in) — and one is a list:
 
 **`agent_config_skipped`** (array of strings, omitted when empty) — one
 `agent:file: <reason>` entry per declared [`sandbox_agent_config`](backends.md#ssh-backend)
@@ -733,6 +734,20 @@ so every surface can render `af setup hook failed: …` rather than leaving the
 operator to wonder why the workspace is missing its setup. See
 [backends.md](backends.md#session-setup-hook-setup_commands) for the hook
 contract.
+
+**`account_refresh`** (string, omitted when empty) — the daemon credential
+broker's verdict on the claude or codex account an off-box session (a listed
+host or hook sandbox) carries, while it needs attention (#8340). It starts with
+its label: `refresh failed: …` (the token endpoint or the network failed; the
+daemon retries), `login required: …` (the provider no longer accepts the
+refresh token; log the account in again with `af accounts login`), or
+`refresh unsupported: …` (the daemon cannot refresh this login). Such a session
+holds no refresh token of its own, so its access token runs out within the hour
+of the last good refresh. Unlike the notes above, the field is not persisted:
+the daemon re-derives it every minute, and it clears when the refresh recovers.
+Every surface renders it under the `af account ` prefix (`af account refresh
+failed: …`). See
+[usage-limits.md](usage-limits.md#refresh-of-off-box-claude-and-codex-accounts).
 
 **`remote_env`** (array of `{"name": "…", "source": "environment"|"file"}`,
 omitted when empty) — the durable provision record of the operator's

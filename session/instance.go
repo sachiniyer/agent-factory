@@ -451,6 +451,14 @@ type Instance struct {
 	// onto client projections by ReconcileSetupHookFailed; surfaces render it
 	// under SetupHookFailedPrefix. Mutex-protected; see setup_hook_failed.go.
 	setupHookFailed string
+	// accountRefresh is the daemon credential broker's verdict on this
+	// session's synced claude or codex account, when it needs attention
+	// (#8340): "refresh failed: …", "login required: …" or "refresh
+	// unsupported: …". Projection-only — the daemon's broker loop sets it on
+	// every off-box row it refreshes for, ForStorage drops it, and clients
+	// mirror it by ReconcileAccountRefresh; surfaces render it under
+	// AccountRefreshPrefix. Mutex-protected; see account_refresh_note.go.
+	accountRefresh string
 	// remoteEnvEntries is the name+source projection of the operator env
 	// variables provision injected (#8236) — which names af resolved and
 	// whether each came from the daemon environment or the env file. The type

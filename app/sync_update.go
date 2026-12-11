@@ -174,6 +174,12 @@ func (m *home) updateInstanceFromSnapshot(inst *session.Instance, d session.Inst
 	if inst.ReconcileSetupHookFailed(d.SetupHookFailed) {
 		changed = true
 	}
+	// The credential broker's verdict on the session's synced account (#8340)
+	// is the same class, re-derived by the daemon every minute while liveness
+	// stays Ready/Running.
+	if inst.ReconcileAccountRefresh(d.AccountRefresh) {
+		changed = true
+	}
 	// Automatic restore can exhaust its attempts while liveness stays Lost. Mirror
 	// that durable terminal axis independently so an already-open TUI surfaces the
 	// reason immediately rather than only after cold-start materialization.

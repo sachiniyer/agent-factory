@@ -141,6 +141,11 @@ func (d InstanceData) ForStorage() InstanceData {
 	// to a title against the read's own row set, so persisting it would store
 	// a stale answer — a killed parent's title would read back as present.
 	d.Parent = ""
+	// Same class again (#8340): the broker's verdict is re-derived every
+	// minute from the account's credential file, so a persisted one would read
+	// back after a restart as a failure the account may long have recovered
+	// from.
+	d.AccountRefresh = ""
 	// Derived from the backend on every snapshot, exactly like CanKill above, so
 	// persisting them stores a stale answer that a restart would recompute anyway —
 	// and these carry long, versioned refusal PROSE, which would sit in every

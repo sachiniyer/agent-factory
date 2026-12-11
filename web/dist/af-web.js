@@ -6855,12 +6855,18 @@ function setupHookFailedText(s) {
   const note = s.setup_hook_failed?.trim() ?? "";
   return note === "" ? "" : SETUP_HOOK_FAILED_PREFIX + note;
 }
+var ACCOUNT_REFRESH_PREFIX = "af account ";
+function accountRefreshText(s) {
+  const note = s.account_refresh?.trim() ?? "";
+  return note === "" ? "" : ACCOUNT_REFRESH_PREFIX + note;
+}
 function sessionWarningText(s) {
   return [
     archiveWarningText(s),
     callbackUnavailableText(s),
     agentConfigSkippedText(s),
-    setupHookFailedText(s)
+    setupHookFailedText(s),
+    accountRefreshText(s)
   ].filter((t) => t !== "").join(" \xB7 ");
 }
 function limitBadgePrefix(s) {
@@ -7065,7 +7071,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "337354acc1e0";
+var CLIENT_VERSION = "45fb89ffa464";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",

@@ -38,6 +38,8 @@ import {
   sessionWarningText,
   SETUP_HOOK_FAILED_PREFIX,
   setupHookFailedText,
+  ACCOUNT_REFRESH_PREFIX,
+  accountRefreshText,
 } from "./status.js";
 import { InFlightOp, Liveness, Status, type SessionData } from "./types.js";
 
@@ -452,6 +454,25 @@ test("the persistent banner includes a setup-hook failure with the other notices
       }),
     ),
     "af callback unavailable: require_token is false · af setup hook failed: entry 1 failed: exit status 3",
+  );
+});
+
+test("the broker's account-refresh verdict renders under the shared prefix (#8340)", () => {
+  assert.equal(ACCOUNT_REFRESH_PREFIX, "af account ");
+  assert.equal(
+    accountRefreshText(sess({ account_refresh: "login required: log in again with af accounts login claude work" })),
+    "af account login required: log in again with af accounts login claude work",
+  );
+  assert.equal(accountRefreshText(sess({ account_refresh: "  " })), "");
+  assert.equal(accountRefreshText(sess({})), "");
+  assert.equal(
+    sessionWarningText(
+      sess({
+        setup_hook_failed: "entry 1 failed: exit status 3",
+        account_refresh: "refresh failed: the token endpoint did not answer",
+      }),
+    ),
+    "af setup hook failed: entry 1 failed: exit status 3 · af account refresh failed: the token endpoint did not answer",
   );
 });
 

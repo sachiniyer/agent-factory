@@ -230,6 +230,13 @@ export interface SessionData {
    *  failed:" prefix; absent means the hook ran clean (or the session has
    *  none). */
   setup_hook_failed?: string;
+  /** The daemon credential broker's verdict on the session's synced claude or
+   *  codex account when it needs attention (#8340): "refresh failed: …",
+   *  "login required: …" or "refresh unsupported: …". Re-derived by the daemon
+   *  every minute; surfaces render it under the "af account " prefix. Absent
+   *  while the account refreshes cleanly, or when the session is not an
+   *  off-box scope of a claude or codex account. */
+  account_refresh?: string;
   /** Daemon-derived explanation for a non-working row. Every value is established
    *  from lifecycle/delivery/churn facts; absence means af cannot say why. */
   idle_reason?: IdleReason;
