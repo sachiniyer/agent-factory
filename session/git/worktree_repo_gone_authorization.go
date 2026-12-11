@@ -886,25 +886,27 @@ func verifyWorktreePointerShape(worktreePath string) (string, error) {
 	return requireWorktreesLeafGitdir(pointerPath, target)
 }
 
-// pointerGoneIsIdentityMismatch maps the shared shape check's .git ENOENT to
-// the identity class — but only when the occupant directory itself resolved,
-// so a conclusive "not a linked worktree" is told apart from the same ENOENT
-// reporting a dangling ancestor while it is dead (a failed observation, not
-// absence — #8003 F2, #8265). It is a per-verifier rule rather than living in
-// verifyWorktreePointerShape because the listing-miss arbiter
-// (probeMissedOccupantRegistration) reads the same ENOENT as
-// errOccupantPointerGone — ambiguous evidence its absence proof resolves —
-// and must keep seeing it.
+// pointerGoneIsIdentityMismatch maps the shared shape check's .git ENOENT, or
+// ENOTDIR from a non-directory occupant, to the identity class — but only when
+// the occupant itself resolved, so a conclusive "not a linked worktree" is
+// told apart from the same errno reporting a dangling ancestor while it is
+// dead (a failed observation, not absence — #8003 F2, #8265). It is a
+// per-verifier rule rather than living in verifyWorktreePointerShape because
+// the listing-miss arbiter (probeMissedOccupantRegistration) reads the same
+// ENOENT as errOccupantPointerGone — ambiguous evidence its absence proof
+// resolves — and must keep seeing it.
 func pointerGoneIsIdentityMismatch(worktreePath string, err error) error {
-	if errors.Is(err, os.ErrNotExist) {
-		if _, serr := os.Stat(worktreePath); serr == nil {
-			return worktreeIdentityMismatchf(
-				"the occupant at %s carries no .git worktree pointer — it is not a linked worktree: %v",
-				worktreePath, err,
-			)
-		}
+	if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, unix.ENOTDIR) {
+		return err
 	}
-	return err
+	info, serr := os.Stat(worktreePath)
+	if serr != nil || (errors.Is(err, unix.ENOTDIR) && info.IsDir()) {
+		return err
+	}
+	return worktreeIdentityMismatchf(
+		"the occupant at %s carries no .git worktree pointer — it is not a linked worktree: %v",
+		worktreePath, err,
+	)
 }
 
 func requireWorktreesLeafGitdir(pointerPath, target string) (string, error) {
