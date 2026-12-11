@@ -488,8 +488,9 @@ func TestWorkspaceTreeCPU_AbsorbRereadDoesNotRecountALiveChild(t *testing.T) {
 			// since reaped BOTH children: the member loop already read the
 			// parent (50s, Kids 0) and the still-live linker (100s), so the
 			// reread's 250s clock folds the linker on top of its member
-			// charge.
+			// charge — and the linker itself no longer answers either.
 			entries[120] = ProcClock{StartID: 12, CPU: 250 * time.Second, Kids: 200 * time.Second}
+			delete(entries, 140)
 			return ProcClock{}, fmt.Errorf("pid %d is gone", pid)
 		}
 		c, ok := entries[pid]
@@ -518,6 +519,24 @@ func TestWorkspaceTreeCPU_AbsorbRereadDoesNotRecountALiveChild(t *testing.T) {
 	}
 	if e := ledger.Carried[TreeProcKey{PID: 130, StartID: 13}]; !e.Absorbed {
 		t.Fatal("the departed child must still be marked absorbed — its fold is proven")
+	}
+	if e := ledger.Carried[TreeProcKey{PID: 140, StartID: 14}]; !e.Absorbed {
+		t.Fatal("the reaped linker's carry must be retired against the fold it rode inside the retained reread")
+	}
+
+	// Now the parent and the linker are both gone. The linker's 100s is
+	// inside the parent's frozen 250s carry; its own entry must not spend
+	// it a second time.
+	delete(entries, 120)
+	third := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+	}
+	total, _, err = WorkspaceTreeCPU(third, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("departed-parent sample: %v", err)
+	}
+	if total != 250*time.Second {
+		t.Fatalf("total = %v, want 250s — the parent carry already holds the linker's fold; recounting it reads 100s of phantom work", total)
 	}
 }
 

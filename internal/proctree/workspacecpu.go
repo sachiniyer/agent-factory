@@ -327,6 +327,7 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 		// that holds only ONE of them, losing the other's contribution
 		// entirely (a busy tree reading idle).
 		pending := map[TreeProcKey][]TreeProcKey{}
+		probeReads := map[TreeProcKey]ProcClock{}
 		var departed []TreeProcKey
 		for key, e := range ledger.Carried {
 			if _, live := memberIdx[key]; live || e.Absorbed {
@@ -365,6 +366,7 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 					e.Absorbed = true
 					ledger.Carried[key] = e
 					pending[e.Parent] = append(pending[e.Parent], key)
+					probeReads[e.Parent] = pc
 					continue
 				}
 			}
@@ -379,6 +381,7 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 		// earlier samples: their spending persists in the parent's
 		// KidsClaimed, or one counter increase gets reused across ticks.
 		// Whatever the residue cannot cover is credited once here.
+		deferredSpent := map[TreeProcKey]time.Duration{}
 		for parent, kids := range pending {
 			sorted := append([]TreeProcKey(nil), kids...)
 			sort.Slice(sorted, func(a, b int) bool {
@@ -429,6 +432,33 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 			pe.KidsClaimed = attributed + deferred
 			pe.KidsClaimedBase = minBase
 			ledger.Carried[parent] = pe
+			deferredSpent[parent] = deferred
+		}
+		// Reconcile live-sampled children of each proven parent against the
+		// retained reread: a member that died under the snapshot and was
+		// reaped by this parent before the probe had its fold land inside pc
+		// — the member-loop charge counted it live AND the parent's frozen
+		// entry now carries it, double-counting it the moment the parent
+		// exits first. Retire such a carry only on the two-legged proof:
+		// the member itself no longer answers (a zombie's clock is final
+		// but UNfolded — it keeps its carry) AND the counter's post-read
+		// growth net of the deferred claims still covers it.
+		for parent, pc := range probeReads {
+			available := pc.Kids - memberClock[parent].Kids - deferredSpent[parent]
+			for mkey := range memberIdx {
+				if ledger.Carried[mkey].Parent != parent {
+					continue
+				}
+				if c, rerr := read(mkey.PID); rerr == nil && c.StartID == mkey.StartID {
+					continue
+				}
+				me := ledger.Carried[mkey]
+				if available >= me.CPU {
+					me.Absorbed = true
+					ledger.Carried[mkey] = me
+					available -= me.CPU
+				}
+			}
 		}
 		// Reconcile descendants of absorbed members against the same shared
 		// window: a child carried under a departed member whose fold was
