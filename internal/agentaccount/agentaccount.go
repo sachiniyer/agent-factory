@@ -452,14 +452,56 @@ func List(home, agent string) ([]string, error) {
 		}
 		return nil, err
 	}
+	present := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		present[entry.Name()] = true
+	}
 	var names []string
 	for _, entry := range entries {
-		if entry.IsDir() && ValidateName(entry.Name()) == nil {
-			names = append(names, entry.Name())
+		if !entry.IsDir() || ValidateName(entry.Name()) != nil {
+			continue
 		}
+		if agent == claudeAgent && isRefreshLockOf(entry.Name(), present) && !reservedBy(root, entry.Name()) {
+			continue
+		}
+		names = append(names, entry.Name())
 	}
 	sort.Strings(names)
 	return names, nil
+}
+
+// claudeAgent is the one agent whose refresh lock is a sibling directory of
+// its account.
+const claudeAgent = "claude"
+
+// isRefreshLockOf reports whether name could be claude's refresh lock for an
+// account beside it. Claude Code locks its config directory with
+// proper-lockfile, which makes the SIBLING directory `<dir>.lock` while it
+// refreshes — for an account that is accounts/claude/<name>.lock — and af's
+// credential broker takes the same lock (#8340). Without the skip, `work.lock`
+// would flash into the account list, and into the handoff candidates read from
+// it, for the second a refresh takes. Only claude has the convention, and a
+// directory that Register created is never one: see reservedBy.
+func isRefreshLockOf(name string, present map[string]bool) bool {
+	base, ok := strings.CutSuffix(name, ".lock")
+	return ok && base != "" && present[base]
+}
+
+// reservedBy reports whether the account name was registered: Register records
+// every account's spelling under .names before it creates the directory, and a
+// refresh lock is made by a bare mkdir that records nothing. So `work.lock`
+// registered beside `work` is still listed.
+func reservedBy(root, name string) bool {
+	owner, err := os.ReadFile(filepath.Join(root, reservationDir, strings.ToLower(name)))
+	return err == nil && strings.TrimSpace(string(owner)) == name
+}
+
+// Registered reports whether dir is a registered account's directory, by the
+// reservation Register records beside it. The credential broker asks before it
+// reclaims an abandoned claude refresh lock: `work.lock` registered beside
+// `work` is an account, not a lock, and must never be removed (#8340).
+func Registered(dir string) bool {
+	return reservedBy(filepath.Dir(dir), filepath.Base(dir))
 }
 
 // Resolve picks the account for a session: an explicit --account, else the

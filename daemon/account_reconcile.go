@@ -75,6 +75,14 @@ func startAccountReconcileLoop(m *Manager, stopCh <-chan struct{}, wg *sync.Wait
 // own active-set so a reconcile in flight neither stacks nor blocks a probe.
 // Sessions without a synced account return instantly inside the pass.
 func (m *Manager) reconcileSyncedAccounts() {
+	m.reconcileSyncedAccountsWhere(nil)
+}
+
+// reconcileSyncedAccountsWhere is reconcileSyncedAccounts over the live remote
+// sessions keep admits (all of them when keep is nil): the credential broker
+// runs it for one account right after a refresh, so the new token reaches that
+// account's off-box scopes in seconds rather than on the next tick (#8340).
+func (m *Manager) reconcileSyncedAccountsWhere(keep func(*session.Instance) bool) {
 	m.mu.Lock()
 	var remote []*session.Instance
 	for _, inst := range m.instances {
@@ -83,6 +91,15 @@ func (m *Manager) reconcileSyncedAccounts() {
 		}
 	}
 	m.mu.Unlock()
+	if keep != nil {
+		kept := remote[:0]
+		for _, inst := range remote {
+			if keep(inst) {
+				kept = append(kept, inst)
+			}
+		}
+		remote = kept
+	}
 	if len(remote) == 0 {
 		return
 	}

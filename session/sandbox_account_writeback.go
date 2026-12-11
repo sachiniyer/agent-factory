@@ -13,10 +13,10 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/credbroker"
 	"github.com/sachiniyer/agent-factory/log"
 )
 
@@ -262,11 +262,6 @@ func (w *sandboxWorkspace) writeBackAccountFrom(dir string, timeout time.Duratio
 	return res, nil
 }
 
-// registryLocks serializes the compare-and-swap per registry file, within the
-// daemon. A write by another process (`af accounts login`) between the check and
-// the atomic rename is a window of microseconds and loses at worst one refresh.
-var registryLocks sync.Map // path -> *sync.Mutex
-
 // commitPulledCredential is THE commit of pulled bytes into the account
 // registry — the periodic reconcile, teardown's write-back and the handoff's
 // outgoing-account write-back all land through it, so no commit path can skip
@@ -299,10 +294,12 @@ type credentialCommit struct {
 
 func commitPulledCredential(path, rel, expected string, data []byte) (credentialCommit, error) {
 	var v credentialCommit
-	mu, _ := registryLocks.LoadOrStore(path, &sync.Mutex{})
-	l := mu.(*sync.Mutex)
-	l.Lock()
-	defer l.Unlock()
+	// The per-file commit lock is credbroker's, shared with the credential
+	// broker's own commit (#8340), so a pulled refresh and a brokered one never
+	// interleave within the daemon. A write by another process (`af accounts
+	// login`) between the check and the atomic rename is a window of
+	// microseconds and loses at worst one refresh.
+	defer credbroker.LockFile(path)()
 	cur, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {

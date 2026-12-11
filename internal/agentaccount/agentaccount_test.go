@@ -144,6 +144,49 @@ func TestList_EmptyOnAFreshHomeAndSortedAfterRegistration(t *testing.T) {
 	require.Equal(t, []string{"alpha", "zulu"}, names)
 }
 
+// claude's refresh lock — and the credential broker's, which takes the same one
+// (#8340) — is the sibling directory `<account>.lock`. It must never be listed
+// as an account of its own; a `<x>.lock` with no `<x>` beside it still is one.
+func TestList_SkipsAClaudeRefreshLockBesideItsAccount(t *testing.T) {
+	home := t.TempDir()
+	dir, err := Register(home, "claude", "work")
+	require.NoError(t, err)
+	require.NoError(t, os.Mkdir(dir+".lock", 0o700))
+	_, err = Register(home, "claude", "solo.lock")
+	require.NoError(t, err)
+
+	names, err := List(home, "claude")
+	require.NoError(t, err)
+	require.Equal(t, []string{"solo.lock", "work"}, names)
+}
+
+// A `<x>.lock` account that was registered beside `<x>` is an account, not a
+// lock: Register's reservation tells the two apart (#8340 review).
+func TestList_KeepsARegisteredLockNamedAccountBesideItsBase(t *testing.T) {
+	home := t.TempDir()
+	_, err := Register(home, "claude", "work")
+	require.NoError(t, err)
+	_, err = Register(home, "claude", "work.lock")
+	require.NoError(t, err)
+	names, err := List(home, "claude")
+	require.NoError(t, err)
+	require.Equal(t, []string{"work", "work.lock"}, names)
+}
+
+// The sibling-lock convention is claude's alone: no other agent's listing
+// skips anything.
+func TestList_OnlyClaudeSkipsSiblingLocks(t *testing.T) {
+	for _, agent := range []string{"codex", "gemini"} {
+		home := t.TempDir()
+		dir, err := Register(home, agent, "work")
+		require.NoError(t, err)
+		require.NoError(t, os.Mkdir(dir+".lock", 0o700))
+		names, err := List(home, agent)
+		require.NoError(t, err)
+		require.Equal(t, []string{"work", "work.lock"}, names, agent)
+	}
+}
+
 // Same precedence as every other key, and an empty result means "none".
 func TestResolve_PrefersExplicitThenProjectThenGlobal(t *testing.T) {
 	require.Equal(t, "flag", Resolve("flag", "project", "global"))

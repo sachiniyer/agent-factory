@@ -312,6 +312,16 @@ func RegistrationNotices(agent, dir string) []string {
 	return notices
 }
 
+// CodexCredentialStore reads the account's cli_auth_credentials_store setting
+// from its config.toml: (value, found, error), exactly as codexCredentialStore
+// reports it. The credential broker (#8340) asks it before refreshing a codex
+// account, because a store other than "file" means codex does not keep the
+// login in auth.json, so a refresh written there would race the one codex
+// keeps elsewhere.
+func CodexCredentialStore(dir string) (string, bool, error) {
+	return codexCredentialStore(filepath.Join(dir, "config.toml"))
+}
+
 // codexCredentialStore reads ONE setting out of an account's codex config.
 //
 // It reports (value, found, error). A missing file is the ordinary case for a

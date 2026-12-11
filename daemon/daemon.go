@@ -758,6 +758,10 @@ func runDaemon(cfg *config.Config, upgradeTransactionID string) (retErr error) {
 	// session on the account between teardowns (#3103): one bounded remote
 	// fan-out per tick, off the poll goroutine like every other remote pass.
 	startAccountReconcileLoop(manager, stopCh, wg)
+	// The credential broker is the single refresher for every claude or codex
+	// account backing an off-box scope, so no two copies of one rotating login
+	// ever spend its refresh token (#8340).
+	startAccountBrokerLoop(manager, stopCh, wg)
 	// The report_to worker owns prompt delivery so sends never block the
 	// decision ticker (R15).
 	startHandoffReportLoop(manager, stopCh, wg)
