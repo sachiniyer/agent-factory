@@ -607,14 +607,20 @@ func (s *controlServer) sendMail(req SendMailRequest, resp *SendMailResponse) er
 		Payload:    req.Payload,
 	}, redisps)
 	if err != nil {
-		// ErrDurabilityUnconfirmed is the landed-but-unsynced class
-		// (mail/mail.go): the record IS stored and indexed, so the send
-		// answers the stored message below — plus the committed-outcome
-		// marker saying the fsync was never confirmed — rather than a bare
-		// failure that loses the id, skips the wake, and invites a retry
-		// that duplicates the accepted message (#8302). The claim side
-		// treats the same class the same way (claimUnhandled).
-		if !errors.Is(err, mail.ErrDurabilityUnconfirmed) || stored.ID == "" {
+		// A non-empty stored.ID means the message landed and was indexed —
+		// whether the follow-up that failed is its own fsync
+		// (ErrDurabilityUnconfirmed, the landed-but-unsynced class) or a
+		// dispatch record riding the same call that failed to land (a plain
+		// "append mail record" error, the errors.Join composition the store
+		// returns from AppendWithDispatches). Answer the stored id plus the
+		// committed-outcome marker either way, so a retry dedupes against the
+		// returned id rather than appending a duplicate — the #8302 contract
+		// that the prior error.Is-only guard broke for the dispatch-record
+		// class, dropping the id, skipping the wake, and inviting the
+		// duplicate it existed to prevent. Only an empty id is a genuine
+		// failure (nothing landed). The claim side treats the same landed
+		// class the same way (claimUnhandled).
+		if stored.ID == "" {
 			return mailStoreError(err)
 		}
 		resp.Code = apiproto.ErrorCodeMutationCommitted

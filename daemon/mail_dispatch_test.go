@@ -20,6 +20,7 @@ package daemon
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/rpc"
@@ -307,6 +308,61 @@ func TestFinishDispatch_LandedUnsyncedReportStillReportsStored(t *testing.T) {
 	}
 
 	// And the stored report is really delivered: report_to's check claims it.
+	msgs := f.mailTo(t, f.repoA, "me")
+	require.Len(t, msgs, 1)
+	assert.Equal(t, resp.ID, msgs[0].ID)
+	assert.Equal(t, "shipped", msgs[0].Body)
+}
+
+// The composition #8302's guard missed on the finish side: the report lands
+// and is indexed, but the dispatch close riding the same store call fails
+// with a PLAIN error (errors.Join(nil, cerr), not ErrDurabilityUnconfirmed).
+// The finish must still answer the stored id plus the committed-outcome
+// marker, wake waiters, and let a retry dedupe against the id — never a bare
+// failure that drops the id and invites a duplicate report. The seam drives
+// the real composition: the report and its close really land, then a plain
+// error stands in for the unlanded close's "append mail record" class.
+func TestFinishDispatch_LandedReportWithPlainFollowupErrorReportsStored(t *testing.T) {
+	f := newMailFixture(t)
+	worker := f.mkReportSession(t, f.repoA, "worker", "me")
+	f.openDispatch(t, f.repoA, worker, "me", mail.DispatchViaCreate)
+
+	_, err := f.mgr.mailStoreFor(f.repoA)
+	require.NoError(t, err)
+	gen := f.mgr.mailGeneration(f.repoA)
+	require.NotNil(t, gen)
+
+	prev := mailFinishWithReport
+	t.Cleanup(func() { mailFinishWithReport = prev })
+	mailFinishWithReport = func(b *mailBox, sessionID, finish string, m mail.Message) (mail.Message, mail.Dispatch, bool, error) {
+		stored, closed, hasClosed, ferr := b.store.FinishWithReport(sessionID, finish, m)
+		require.NoError(t, ferr)
+		require.NotEmpty(t, stored.ID)
+		// The report LANDED; the dispatch close riding the same call failed
+		// to land — a plain error, NOT the ErrDurabilityUnconfirmed class.
+		return stored, closed, hasClosed, errors.New("append mail record: injected ENOSPC")
+	}
+
+	var resp FinishDispatchResponse
+	require.NoError(t, f.cs.finishDispatch(FinishDispatchRequest{
+		SessionID: worker.ID, Type: "done", Summary: "shipped",
+	}, &resp))
+	require.NotEmpty(t, resp.ID, "a landed report must still answer the stored id even with a plain follow-up error")
+	committed, warning := resp.CommittedOutcome()
+	require.True(t, committed, "a landed report with a plain follow-up error must report committed-with-warning, not a bare failure")
+	assert.Contains(t, warning, "append mail record")
+	assert.Equal(t, "me", resp.To)
+	assert.Equal(t, "worker", resp.From)
+
+	// The accepted report wakes long-pollers: the pre-finish generation closed.
+	select {
+	case <-gen:
+	case <-time.After(3 * time.Second):
+		t.Fatal("a landed finish with a plain follow-up error did not wake the repo's mail generation")
+	}
+
+	// And the stored report is really delivered — a retry that appended a
+	// second copy would deliver it twice.
 	msgs := f.mailTo(t, f.repoA, "me")
 	require.Len(t, msgs, 1)
 	assert.Equal(t, resp.ID, msgs[0].ID)
