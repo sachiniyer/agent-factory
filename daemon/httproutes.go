@@ -221,6 +221,18 @@ var httpRoutes = []HTTPRoute{
 		requestType: reflect.TypeOf(KillSessionRequest{}),
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtxPtr(cs.killSession) },
 	},
+	// A distinct route, not a flag on KillSession (#8265): the route's
+	// existence is the capability check, so a pre-flag daemon answers 404 —
+	// definitive proof the escape hatch is unsupported — instead of ignoring
+	// an unknown field and running the real kill the caller meant to avoid
+	// (#8286 Codex).
+	{
+		Method:      http.MethodPost,
+		Path:        "/v1/ForgetSessionRecord",
+		Description: "`af sessions kill --forget-record`: drop af's session record for a row af cannot otherwise kill; touches nothing on disk — no delete, move, worktree removal, branch deletion or registration change.",
+		requestType: reflect.TypeOf(ForgetSessionRecordRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.ForgetSessionRecord) },
+	},
 	{
 		Method:         http.MethodPost,
 		sandboxAllowed: true,
@@ -245,6 +257,13 @@ var httpRoutes = []HTTPRoute{
 		Description: "`af sessions prune`: without apply, a strictly read-only listing of the old archived sessions a reclaim would remove and the allocated bytes each would free; with apply, deletes the worktrees that same verdict lists (optionally bound to a confirmed plan by session id), keeps each branch and leaves a pruned tombstone row.",
 		requestType: reflect.TypeOf(PruneSessionsRequest{}),
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.PruneSessions) },
+	},
+	{
+		Method:      http.MethodPost,
+		Path:        "/v1/PruneSessionsForgetRecord",
+		Description: "Forget-record twin of PruneSessions (#8286): requires forget_record and exists only on daemons that honor forget_record/forget_only — a pre-flag daemon answers the marked 404, which clients map to an upgrade refusal rather than let a forget-only apply arrive with an empty only and read as unrestricted.",
+		requestType: reflect.TypeOf(PruneSessionsRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.PruneSessionsForgetRecord) },
 	},
 	{
 		Method:      http.MethodPost,

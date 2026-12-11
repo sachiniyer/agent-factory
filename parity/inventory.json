@@ -2043,6 +2043,7 @@
       "POST /v1/DeliverPrompt": "-",
       "POST /v1/GetConfig": "config.read",
       "POST /v1/ExplainConfig": "config.explain",
+      "POST /v1/ForgetSessionRecord": "session.kill",
       "POST /v1/HandoffReset": "handoff.mover-rails",
       "POST /v1/HandoffSession": "session.handoff",
       "POST /v1/HandoffStatus": "handoff.mover-rails",
@@ -2058,6 +2059,7 @@
       "POST /v1/ListTasks": "task.list",
       "POST /v1/PreviewSession": "session.preview",
       "POST /v1/PruneSessions": "session.prune",
+      "POST /v1/PruneSessionsForgetRecord": "session.prune",
       "POST /v1/QuotaReport": "quota.usage-report",
       "POST /v1/RegisterAccount": "session.accounts",
       "POST /v1/RegisterProject": "project.add",
@@ -2351,7 +2353,9 @@
       "af sessions handoff --help": "meta.discovery",
       "af sessions handoff --to": "session.handoff",
       "af sessions kill --force": "session.kill",
+      "af sessions kill --forget-record": "session.kill",
       "af sessions kill --help": "meta.discovery",
+      "af sessions kill --id": "session.kill",
       "af sessions list --all": "session.list",
       "af sessions list --help": "meta.discovery",
       "af sessions list --limit": "session.list.filters",
@@ -2366,6 +2370,7 @@
       "af sessions preview --tab-name": "session.preview-tab",
       "af sessions prune --all": "session.prune",
       "af sessions prune --apply": "session.prune",
+      "af sessions prune --forget-record": "session.prune",
       "af sessions prune --yes": "session.prune",
       "af sessions prune --help": "meta.discovery",
       "af sessions prune --older-than": "session.prune",
@@ -2741,13 +2746,6 @@
         "tui": {
           "tab_index": {
             "ok": "The TUI passes stable TabID when available and TabName as the explicit compatibility fallback; it never needs the shifting ordinal fallback."
-          }
-        }
-      },
-      "KillSessionRequest": {
-        "cli": {
-          "id": {
-            "ok": "The CLI resolves one session by title under --repo scoping and dispatches it in the same call — a one-shot command has no retained intent boundary for a stable id to protect, the same contract RestoreSession/ResumeFromLimit/HandoffSession already declare `ok`. `sessions archive --self` is the exception that does send the resolved row's id: the caller's own identity cannot come from the arguments."
           }
         }
       },
@@ -3389,6 +3387,10 @@
     "synonyms": {
       "af sessions create name": "title"
     },
-    "declared": {}
+    "declared": {
+      "af sessions id": {
+        "ok": "The operands are different kinds: `set-conversation <id>` is the conversation id the verb SETS (its payload — a positional, like send-prompt's message), while `kill --id` selects WHICH session to act on, an alternative spelling of the <title> operand kill already has. Kill cannot take a second positional without ambiguity; set-conversation's id is the value, not the selector."
+      }
+    }
   }
 }

@@ -203,6 +203,21 @@ func ArchiveSession(req ArchiveSessionRequest) (string, *session.ArchivedWorkspa
 	return resp.ArchivedPath, resp.ArchivedWorkspace, resp.Instance, err
 }
 
+// ErrPruneForgetUnsupported is returned for a prune request carrying
+// ForgetRecord sent to a daemon that predates it: that daemon drops
+// forget_record/forget_only as unknown fields — and an apply bound only by
+// forget_only would arrive with only EMPTY, which it reads as an
+// UNRESTRICTED plan-and-apply (#8286). Refusing, with a message that names
+// the upgrade path, beats believing the record removals were honored.
+var ErrPruneForgetUnsupported = errors.New("this daemon predates prune --forget-record — upgrade it and run `af daemon restart`; nothing was deleted or forgotten")
+
+// callPruneSessionsRPC sends a prune under the method name the request's
+// flags picked. A var so tests can stand in a pre-flag daemon's "can't find
+// method" answer without a real socket.
+var callPruneSessionsRPC = func(method string, req PruneSessionsRequest, resp *PruneSessionsResponse) daemonCallAttempt {
+	return callDaemonNoEnsureAttemptUntil(method, req, resp, time.Time{})
+}
+
 // PruneSessions asks the daemon to evaluate archived sessions against a
 // prune request (#5136). Without req.Apply it is a strictly read-only dry-run
 // listing; with it, the daemon deletes what that listing names (#5189).
@@ -213,10 +228,25 @@ func ArchiveSession(req ArchiveSessionRequest) (string, *session.ArchivedWorkspa
 // only; a dial that never reached the handler reports as ErrDaemonUnavailable
 // (raw dial errors would leak socket paths into user-facing output), while a
 // handler-side error — validation, readiness — stays verbatim.
+//
+// A request carrying ForgetRecord goes to PruneSessionsForgetRecord: the
+// METHOD NAME is the capability check, atomic with the mutation (#8286) —
+// the same argument as RebindProjectGuarded (#4822). A pre-flag daemon
+// answers "can't find method" — definitive proof it would have decoded the
+// request without forget_only — which maps to ErrPruneForgetUnsupported. No
+// Ping probe decides: a probe is never affine with the mutation it predicts
+// (#4888 review).
 func PruneSessions(req PruneSessionsRequest) (PruneSessionsResponse, error) {
+	method := "PruneSessions"
+	if req.ForgetRecord {
+		method = "PruneSessionsForgetRecord"
+	}
 	var resp PruneSessionsResponse
-	attempt := callDaemonNoEnsureAttemptUntil("PruneSessions", req, &resp, time.Time{})
+	attempt := callPruneSessionsRPC(method, req, &resp)
 	if attempt.err != nil {
+		if method == "PruneSessionsForgetRecord" && isRPCMethodNotFoundErr(attempt.err) {
+			return PruneSessionsResponse{}, ErrPruneForgetUnsupported
+		}
 		if !attempt.requestStarted {
 			// Only a daemon that is absent (no socket, connection refused) is
 			// "unavailable". A socket path that cannot be formed or a permission

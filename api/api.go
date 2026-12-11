@@ -844,6 +844,8 @@ func init() {
 	// variable: Cobra still accepts existing scripts' flag, but no mutable state
 	// can imply that it affects the always-destructive kill operation.
 	sessionsKillCmd.Flags().Bool("force", false, "Deprecated no-op, accepted for compatibility: kill always destroys the session (use 'af sessions archive' to keep it restorable)")
+	sessionsKillCmd.Flags().String("id", "", "Target the session by its stable id instead of <title>")
+	sessionsKillCmd.Flags().Bool("forget-record", false, "Drop ONLY af's session record for a session af cannot otherwise kill — nothing on disk is deleted, moved or deregistered; the workspace is left in place to inspect and remove by hand")
 	sessionsArchiveCmd.Flags().BoolVar(&sessionsArchiveSelf, "self", false, "Archive the current session (resolved via whoami); use from inside a session when your work is done")
 	sessionsArchiveCmd.Flags().BoolVar(&sessionsArchivePush, "push", false, "Push an ssh/sandbox session's branch to origin before archiving. Without it nothing is published: the agent stops and the workspace stays on its host (docker and hook sessions always push)")
 
@@ -922,6 +924,8 @@ func init() {
 		"With --apply: skip the confirmation prompt (required when stdin is not a terminal)")
 	sessionsPruneCmd.Flags().BoolVar(&sessionsPruneAllFlag, "all", false,
 		"Span every project instead of only the current/--repo one")
+	sessionsPruneCmd.Flags().BoolVar(&sessionsPruneForgetRecordFlag, "forget-record", false,
+		"Mark skips taken on identity grounds; with --apply, drop those rows' af records while leaving their directories in place")
 	SessionsCmd.AddCommand(sessionsPruneCmd)
 	SessionsCmd.AddCommand(sessionsAttachCmd)
 	SessionsCmd.AddCommand(sessionsWhoamiCmd)
