@@ -456,6 +456,23 @@ func TestReadAccountArchiveRefusesEveryHostileNameWhole(t *testing.T) {
 	}
 }
 
+// #8341: the codex seed appends folder trust to config.toml in the REMOTE
+// scope. Only auth.json may ride back to a codex account's registry, so an
+// archive carrying the seeded config — beside the credential or alone — is
+// refused whole.
+func TestReadAccountArchiveRefusesTheSeededCodexConfig(t *testing.T) {
+	valid := &tar.Header{Name: "auth.json", Mode: 0o600, Size: 4, Typeflag: tar.TypeReg}
+	seeded := &tar.Header{Name: "config.toml", Mode: 0o600, Size: 1, Typeflag: tar.TypeReg}
+	for _, order := range [][]*tar.Header{{seeded}, {valid, seeded}, {seeded, valid}} {
+		_, err := readAccountArchive(hostileArchive(t, order...), accountCredentialRel["codex"])
+		require.Error(t, err, "the seeded config.toml must never reach the registry")
+	}
+	got, err := readAccountArchive(hostileArchive(t, valid), accountCredentialRel["codex"])
+	require.NoError(t, err)
+	assert.Len(t, got, 1)
+	assert.Contains(t, got, "auth.json")
+}
+
 func TestHostileArchiveWritesNothingAnywhere(t *testing.T) {
 	outside := t.TempDir()
 	acct := writeAccount(t, "claude", sharedCred("v0"))

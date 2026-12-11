@@ -308,6 +308,10 @@ func execInvocation(args []string) error {
 	// projects[] trust key (#8296). Best-effort: a failed seed never refuses
 	// the launch, the dialog gate holds the screen instead.
 	maybeSeedClaudeScope(environ, command)
+	// The same scope for codex holds only auth.json; trust the pane's own
+	// workspace in it so codex does not stop on its folder-trust screen
+	// (#8341). Nothing approval- or hook-related is seeded.
+	maybeSeedCodexScope(environ, command)
 	// tmux runs shell-command through the system shell, not the user's login
 	// shell. Keep that POSIX contract: program overrides and injected commands
 	// commonly use assignment prefixes, redirects, and quoting that fish/tcsh
