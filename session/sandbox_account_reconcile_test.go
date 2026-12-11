@@ -292,7 +292,6 @@ func TestAccountReconcileRefusesNonCredentialContent(t *testing.T) {
 		{"JSON but wrong shape", `{"token":"garbage"}`},
 		{"another account's credential", fakeClaudeCred("v2", "acct-2")},
 		{"dropped identity field", `{"claudeAiOauth":{"accessToken":"x","refreshToken":"r","expiresAt":4102444800000}}`},
-		{"rewritten plan", fakeClaudeCredWithPlan("v2", "acct-1", "max")},
 		// The identity fields all match but the token's type changed — a
 		// corrupted credential, not a refresh; committing it would log every
 		// sibling out.

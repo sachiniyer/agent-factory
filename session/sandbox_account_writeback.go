@@ -277,8 +277,8 @@ var registryLocks sync.Map // path -> *sync.Mutex
 //     (validatePulledCredential). The digest and the CAS prove ORDERING only;
 //     the gate judges the very bytes the CAS just proved current, inside the
 //     same lock, so a refusal can never be outrun by a registry change between
-//     check and write — and garbage or another account's credential never
-//     reaches the registry whichever path carried it;
+//     check and write — and garbage, or a credential that names another
+//     account, never reaches the registry whichever path carried it;
 //   - swaps the pulled bytes in, atomically.
 //
 // credentialCommit is commitPulledCredential's verdict for one file: a

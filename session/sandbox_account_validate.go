@@ -5,38 +5,55 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/pelletier/go-toml/v2"
 )
 
-// validatePulledCredential is the structural gate on the pull→commit: the
-// digest and the CAS prove ORDERING — which copy is newer — but nothing about
-// what the bytes ARE. Before this gate, the only content check a pulled file
-// passed was "non-empty, no NUL": any listed host's user could write garbage,
-// or another account's token, into their own scope and the pull would
-// CAS-commit it into the registry — from where the reconcile fans it out into
-// every sibling session's scope within a tick. A live fan-out needs a content
-// gate, not just an ordering one.
+// validatePulledCredential is the content gate on the pull→commit: the digest
+// and the CAS prove ORDERING — which copy is newer — but nothing about what the
+// bytes ARE. A committed file fans out to every sibling session on the account
+// within a tick, so before it reaches the registry it must look like a REFRESH
+// of the account's registry copy:
 //
-// A pulled file is committed only when it looks like a REFRESH of the
-// account's registry copy:
+//   - it parses as the agent's format, a top-level object carrying the keys
+//     that format is defined around (accountCredentialRequiredKeys);
+//   - every value it shares with the registry copy keeps its JSON type: a
+//     string that became a null, a number or an object is a corrupted
+//     credential, and the fan-out would log every sibling out with it (a
+//     registry null may be filled in — it held nothing to lose);
+//   - it names the SAME account: each field that names an account
+//     (credentialIdentityFields, credentialFileIdentityFields) that the
+//     registry copy carries is present with the same value.
 //
-//   - it parses as the agent's format — a JSON object carrying the defining
-//     keys of that credential file (accountCredentialRequiredKeys);
-//   - it holds the SAME account identity: every scalar the registry copy
-//     carries that is not a rotating secret must be present and equal on the
-//     pulled side, recursively — account ids, emails, client ids, plans and
-//     scopes do not change on a refresh; only the rotating secrets and their
-//     lifetime stamps may differ (credentialMutableFields);
-//   - it may ADD keys (an agent upgrade writes new fields); it may not drop
-//     or rewrite an identity field — that is a different credential, not a
-//     refresh. A file nothing in which rotates (credentialNeverRotates) may
-//     not add one either.
+// Everything else may change on a refresh (#8319): the rotating secrets, every
+// stamp describing their lifetime (expiresAt, last_refresh,
+// subscriptionTypeVerifiedAt, …), plan metadata (subscriptionType,
+// rateLimitTier) and grant lists (scopes). A refresh may add keys, the way an
+// agent upgrade extends its file, and may drop keys that name no account.
+// Treating every unknown scalar as identity — the rule before #8319 — refused
+// claude's own refresh as soon as it restamped subscriptionTypeVerifiedAt, and
+// the scope then converged to the registry's pre-refresh copy, whose refresh
+// token the refresh had already spent: the account was logged out.
 //
-// A refusal leaves the registry untouched and is logged — garbage and
-// another account's token never reach a sibling session.
+// What the gate defends, and what it does not. Under the sandbox parity model
+// (#5571) a sandbox is the user's own compute, running their own agent, so
+// the gate guards against CORRUPTION — garbage, a truncated or mistyped file —
+// and an ACCIDENTAL account switch: a login to another account inside one
+// session must not silently replace the credential every sibling uses. It is
+// not a defence against a hostile sandbox. Whoever can write the scope can
+// write a well-formed file that keeps the registry's identity fields and
+// carries other secrets, and a format that names no account at all —
+// claude's .credentials.json, in the shape Claude Code writes it — is checked
+// for corruption only. Two files keep stricter rules: devin's
+// credentials.toml, nothing in which rotates (credentialNeverRotates), and
+// gemini's FileKeychain file, an opaque seal whose format is the only thing
+// provable about it (geminiKeychainRel).
+//
+// A refusal leaves the registry untouched and is logged — garbage, and a
+// credential that names another account, never reach a sibling session.
 func validatePulledCredential(rel string, pulled, registry []byte) error {
 	if rel == geminiKeychainRel {
 		// This file is not decodable into fields at all: the whole document is
@@ -66,21 +83,10 @@ func validatePulledCredential(rel string, pulled, registry []byte) error {
 			}
 		}
 	}
-	if err := credentialSubset(rObj, pObj, ""); err != nil {
-		return err
-	}
 	if credentialNeverRotates[rel] {
-		if added := credentialAddedField(rObj, pObj, ""); added != "" {
-			return fmt.Errorf("adds the %q field the account's credential does not carry — "+
-				"nothing in a %s file rotates, so a pulled file may differ from the registry's only in how it is written", added, rel)
-		}
-		// credentialSubset lets a leaf named like a rotating secret change
-		// value; in a file that never rotates, no leaf may.
-		if !reflect.DeepEqual(rObj, pObj) {
-			return fmt.Errorf("changes a field of the account's credential — nothing in a %s file rotates", rel)
-		}
+		return credentialUnchanged(rel, rObj, pObj)
 	}
-	return nil
+	return credentialSameAccount(rel, rObj, pObj, "")
 }
 
 // credentialNeverRotates names the synced credential files nothing in which
@@ -104,6 +110,45 @@ func validatePulledCredential(rel string, pulled, registry []byte) error {
 // never-rotates file's refreshes still commit and its redirects still refuse.
 var credentialNeverRotates = map[string]bool{
 	devinCredentialRel: true,
+}
+
+// credentialUnchanged is the whole gate for a file nothing in which rotates
+// (credentialNeverRotates): the pulled object must decode to the registry's —
+// no key dropped, no value changed, at any depth, and no key added. It names
+// the first difference it finds, in sorted key order.
+func credentialUnchanged(rel string, reg, pulled map[string]any) error {
+	if diff := credentialChangedField(reg, pulled, ""); diff != "" {
+		return fmt.Errorf("%s — nothing in a %s file rotates", diff, rel)
+	}
+	if added := credentialAddedField(reg, pulled, ""); added != "" {
+		return fmt.Errorf("adds the %q field the account's credential does not carry — "+
+			"nothing in a %s file rotates, so a pulled file may differ from the registry's only in how it is written", added, rel)
+	}
+	return nil
+}
+
+// credentialChangedField describes the first registry key, in sorted order and
+// at any depth, that the pulled object drops or holds a different value for, or
+// returns "" when every registry value is present and equal.
+func credentialChangedField(reg, pulled map[string]any, path string) string {
+	for _, k := range sortedCredentialKeys(reg) {
+		pv, ok := pulled[k]
+		if !ok {
+			return fmt.Sprintf("drops the %q field the account's credential carries", path+k)
+		}
+		rt, rIsObj := reg[k].(map[string]any)
+		pt, pIsObj := pv.(map[string]any)
+		if rIsObj && pIsObj {
+			if diff := credentialChangedField(rt, pt, path+k+"."); diff != "" {
+				return diff
+			}
+			continue
+		}
+		if !reflect.DeepEqual(reg[k], pv) {
+			return fmt.Sprintf("changes the %q field", path+k)
+		}
+	}
+	return ""
 }
 
 // geminiKeychainRel is gemini's FileKeychain file — and it is unlike every
@@ -157,15 +202,10 @@ func validateGeminiKeychainBlob(data []byte) error {
 
 // credentialAddedField names the first key, in sorted order and at any depth,
 // that the pulled object carries and the registry's does not, or "" when it adds
-// none. credentialSubset has already proved every registry key is present with
-// the same kind of value, so a nested object here is an object on both sides.
+// none. credentialChangedField has already proved every registry key is present
+// with an equal value, so a nested object here is an object on both sides.
 func credentialAddedField(reg, pulled map[string]any, path string) string {
-	keys := make([]string, 0, len(pulled))
-	for k := range pulled {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
+	for _, k := range sortedCredentialKeys(pulled) {
 		rv, ok := reg[k]
 		if !ok {
 			return path + k
@@ -226,63 +266,109 @@ var accountCredentialRequiredKeys = map[string][]string{
 	// Nothing in it rotates — devin's API token does not expire, and the
 	// optional api_server_url / devin_webapp_host / devin_api_url /
 	// update_manifest_url / dangerously_skip_plugin_authentication redirect
-	// it — so none is in credentialMutableFields, and the file is closed to
-	// additions as well (credentialNeverRotates).
+	// it — so the file is closed to every change and every addition
+	// (credentialNeverRotates).
 	devinCredentialRel: {"windsurf_api_key"},
 }
 
-// credentialMutableFields are the leaf names a credential refresh legitimately
-// rewrites: the rotating secrets themselves and the stamps that describe their
-// lifetime. Every other scalar is identity and must match.
-var credentialMutableFields = map[string]bool{
-	"access_token": true, "accessToken": true,
-	"refresh_token": true, "refreshToken": true,
-	"id_token": true, "token": true, "oauth_token": true,
-	"expires": true, "expiresAt": true, "expires_at": true,
-	"expires_in": true, "expiry": true, "expiry_date": true, "expiryDate": true,
-	"last_refresh": true, "lastRefresh": true,
-	"issued_at": true, "iat": true, "created": true, "created_at": true,
-	"updated_at": true, "timestamp": true, "date": true, "session_state": true,
+// credentialIdentityFields are the leaf names, at any depth of any synced
+// credential file, that NAME an account: account, user and organization ids,
+// email addresses, and the OAuth client a login was issued to. A refresh never
+// rewrites one, so a pulled file that changes or drops one the registry copy
+// carries is another account's credential, not a refresh of this one. The list
+// is deliberately explicit (#8319): every field not on it may change on a
+// refresh, so a field an agent adds later can never wedge the sync the way an
+// unknown stamp did. Today codex's auth.json is the file that carries one
+// (tokens.account_id); the others are the spellings an agent's file would use.
+var credentialIdentityFields = map[string]bool{
+	"account_id": true, "accountId": true,
+	"account_uuid": true, "accountUuid": true,
+	"organization_id": true, "organizationId": true,
+	"organization_uuid": true, "organizationUuid": true,
+	"user_id": true, "userId": true,
+	"email": true, "emailAddress": true, "email_address": true,
+	"client_id": true,
 }
 
-// credentialSubset requires every value the registry object holds to still be
-// present in the pulled object and compatible: nested objects recurse with the
-// same rule, arrays must be identical (a refresh does not reorder grants), and
-// scalars must be equal unless the leaf names a rotating secret.
-func credentialSubset(reg, pulled map[string]any, path string) error {
-	for k, rv := range reg {
+// credentialFileIdentityFields are identity fields whose name is too generic to
+// be identity in every file, by dotted path within the one file that defines
+// them: gemini's google_accounts.json records the signed-in account's email as
+// "active", and it changes only when the user switches account.
+var credentialFileIdentityFields = map[string][]string{
+	".gemini/google_accounts.json": {"active"},
+}
+
+// credentialSameAccount is the gate for a file that rotates: every value the
+// registry object holds that the pulled object also holds keeps its JSON type,
+// recursively, and every identity field the registry object carries is present
+// in the pulled object with an equal value. Anything else may change, be added,
+// or be dropped. A registry null may be filled in with any value — it held
+// nothing a sibling could lose, and an identity field held as null names no
+// account — but a value never becomes null or another type.
+func credentialSameAccount(rel string, reg, pulled map[string]any, path string) error {
+	for _, k := range sortedCredentialKeys(reg) {
+		rv, field := reg[k], path+k
 		pv, ok := pulled[k]
 		if !ok {
-			return fmt.Errorf("drops the %q field the account's credential carries", path+k)
+			if id := credentialIdentityWithin(rel, rv, field, k); id != "" {
+				return fmt.Errorf("drops the identity field %q — not a refresh of the same account", id)
+			}
+			continue
 		}
-		switch rt := rv.(type) {
-		case map[string]any:
-			pt, ok := pv.(map[string]any)
-			if !ok {
-				return fmt.Errorf("replaces the %q object with a non-object", path+k)
+		if credentialIsIdentity(rel, field, k) {
+			if rv != nil && !reflect.DeepEqual(rv, pv) {
+				return fmt.Errorf("changes the identity field %q — not a refresh of the same account", field)
 			}
-			if err := credentialSubset(rt, pt, path+k+"."); err != nil {
+			continue
+		}
+		if rv != nil && reflect.TypeOf(rv) != reflect.TypeOf(pv) {
+			return fmt.Errorf("changes the type of the %q field — a corrupted credential, not a refresh of the same account", field)
+		}
+		if rt, ok := rv.(map[string]any); ok {
+			if err := credentialSameAccount(rel, rt, pv.(map[string]any), field+"."); err != nil {
 				return err
-			}
-		case []any:
-			if !reflect.DeepEqual(rv, pv) {
-				return fmt.Errorf("rewrites the %q list — not a refresh of the same account", path+k)
-			}
-		default:
-			if credentialMutableFields[k] {
-				// A rotating secret may take any new VALUE — but it keeps
-				// its JSON type: a pulled null, object or number where the
-				// registry held a string is not a refresh, it is a corrupted
-				// credential the fan-out would carry to every sibling.
-				if reflect.TypeOf(rv) != reflect.TypeOf(pv) {
-					return fmt.Errorf("changes the type of the rotating field %q — not a refresh of the same account", path+k)
-				}
-				continue
-			}
-			if !reflect.DeepEqual(rv, pv) {
-				return fmt.Errorf("changes the identity field %q — not a refresh of the same account", path+k)
 			}
 		}
 	}
 	return nil
+}
+
+// credentialIsIdentity reports whether the field at dotted path field, whose
+// leaf name is k, names the account in file rel.
+func credentialIsIdentity(rel, field, k string) bool {
+	return credentialIdentityFields[k] || slices.Contains(credentialFileIdentityFields[rel], field)
+}
+
+// credentialIdentityWithin names the first identity field, in sorted order, at
+// or below a value the pulled object dropped — the value itself when it is one,
+// or one inside it when it is an object — or "" when the dropped value names no
+// account. Dropping codex's whole tokens object drops its account_id with it.
+func credentialIdentityWithin(rel string, v any, field, k string) string {
+	if credentialIsIdentity(rel, field, k) {
+		if v == nil {
+			return ""
+		}
+		return field
+	}
+	obj, ok := v.(map[string]any)
+	if !ok {
+		return ""
+	}
+	for _, ck := range sortedCredentialKeys(obj) {
+		if id := credentialIdentityWithin(rel, obj[ck], field+"."+ck, ck); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+// sortedCredentialKeys is obj's keys in sorted order, so a refusal names the
+// same field on every run.
+func sortedCredentialKeys(obj map[string]any) []string {
+	keys := make([]string, 0, len(obj))
+	for k := range obj {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
