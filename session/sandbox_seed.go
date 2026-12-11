@@ -79,15 +79,18 @@ import (
 // fsmonitor are pinned off for every call (no repo-configured exec may fire)
 // and submodule recursion is pinned off (a fetch/checkout/status must never
 // descend into a submodule worktree on its own — every fetch below also
-// carries --no-recurse-submodules). -c propagates through
-// GIT_CONFIG_PARAMETERS into submodule children. System and global config
-// are NOT dropped: they are the host admin's own layer — outside the
-// checkout the threat model distrusts — and legitimate hosts carry real
-// configuration there (safe.directory exemptions for bind-mounted mirrors,
-// corporate CAs, proxies, url.*.insteadOf mirrors) that the cold clone this
-// adopt replaces would read exactly the same way; the -c pins still outrank
-// every layer for the exec surfaces they name.
-const workspaceSeedGitcDef = `gitc() { GIT_NO_REPLACE_OBJECTS=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c submodule.recurse=false -C "$d" "$@"; }
+// carries --no-recurse-submodules). The untracked cache is pinned too: a
+// stale cache the image carried would hand `ls-files --others` a made-up
+// answer — the EMBEDDED probe and the untracked baseline both read that
+// enumeration. -c propagates through GIT_CONFIG_PARAMETERS into submodule
+// children. System and global config are NOT dropped: they are the host
+// admin's own layer — outside the checkout the threat model distrusts —
+// and legitimate hosts carry real configuration there (safe.directory
+// exemptions for bind-mounted mirrors, corporate CAs, proxies,
+// url.*.insteadOf mirrors) that the cold clone this adopt replaces would
+// read exactly the same way; the -c pins still outrank every layer for the
+// exec surfaces they name.
+const workspaceSeedGitcDef = `gitc() { GIT_NO_REPLACE_OBJECTS=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.untrackedCache=false -c submodule.recurse=false -C "$d" "$@"; }
 `
 
 // workspaceSeedDeclineProbe detects seed state af cannot cheaply prove safe —
@@ -104,7 +107,10 @@ const workspaceSeedGitcDef = `gitc() { GIT_NO_REPLACE_OBJECTS=1 git -c core.hook
 // SPARSE state (index bits that lie about content:
 // skip-worktree outlives the scrub's removal of sparse config so the
 // adopted checkout misses files a cold clone has, and assume-unchanged
-// makes status report a modified file clean forever); ALTERNATES state
+// makes status report a modified file clean forever); FILTERED state
+// (repo-configured filter.* drivers — status runs the clean filter to
+// re-hash a stat-dirty file, and a read-only check can neither pin that
+// exec nor trust the verdict it writes); ALTERNATES state
 // (objects/info/alternates couples the workspace to another repo's object
 // store); SHALLOW state (a --depth clone's fetch/push semantics diverge
 // from a cold clone's); MIDOP state (merge/cherry-pick/rebase markers that
@@ -114,8 +120,8 @@ const workspaceSeedGitcDef = `gitc() { GIT_NO_REPLACE_OBJECTS=1 git -c core.hook
 // indirection; only a clone's own origin/HEAD into refs/remotes/origin/ is
 // tolerated). The reason lands in $decline_why for the stage's own verdict
 // line (the check emits "$decline_kind $decline_why"; the adopt writes
-// workspace_seed_fallback:). The probe runs BEFORE the config scrub so a
-// refused seed is left exactly as found.
+// workspace_seed_fallback:). The probe is reads-only — the check stage
+// mutates nothing at all, and in the adopt it runs before the config scrub.
 const workspaceSeedDeclineProbe = `decline_kind=""; decline_why=""
 # A .git FILE or symlink — or a commondir pointer inside the gitdir — is a
 # linked worktree: the repo metadata is SHARED with the parent repo and its
@@ -138,6 +144,14 @@ elif gitc ls-files -t | grep -q '^S '; then decline_kind=SPARSE; decline_why="sk
 # and the bit survives adoption, hiding that file from archive's gate
 # forever. -v lowercases the tag for it (H cached -> h).
 elif gitc ls-files -v | grep -q '^[a-z] '; then decline_kind=SPARSE; decline_why="assume-unchanged entries in the index — status would report a modified seed clean";
+# filter.* drivers in the seed's own config are the one exec surface a
+# READ-ONLY check cannot pin: status re-hashes a stat-dirty file through
+# the clean filter, so the seed's own command would exec mid-check and its
+# output answers the dirty verdict — both unverifiable. Repo scope only
+# (local + worktree config and their include chains): a global/system
+# filter.* is the host's own layer a cold clone reads identically.
+elif [ -n "$(gitc config --local --includes --get-regexp '^filter\.' 2>/dev/null; gitc config --worktree --includes --get-regexp '^filter\.' 2>/dev/null)" ]; then
+  decline_kind=FILTERED; decline_why="repo-configured filter drivers — status's clean-filter exec cannot be pinned read-only";
 # A --shared/--reference seed borrows another repo's object store: absent
 # on a re-imaged host every local-object read dies mid-session, and present
 # it couples this workspace's survival to that repo's gc forever.
@@ -174,7 +188,13 @@ fi
 `
 
 // workspaceSeedConfigScrub rewrites EVERY config file git can read inside
-// the seed to ONLY the keys a fresh checkout legitimately holds. A blocklist
+// the seed to ONLY the keys a fresh checkout legitimately holds. It runs
+// ONLY inside the adopt, AFTER the lease claim — never in the check: the
+// check must be strictly read-only, because two provisions can verify the
+// same seed concurrently, and a losing provision's scrub running after the
+// winner claimed and configured would delete the live session's committer
+// identity and credential helper. The lease claim is the serialization
+// point: whoever holds it owns the checkout's config. A blocklist
 // cannot win here — filter.*.clean/smudge, diff.*.textconv, merge.*.driver,
 // core.pager, core.editor, gpg.program, url.*.insteadOf, include*,
 // credential.*.helper, remote.*.uploadpack/receivepack/proxy/pushurl/push
@@ -275,11 +295,15 @@ rm -f "$cdir/info/grafts" "$cdir/info/exclude" "$cdir/info/attributes"
 const workspaceSeedLeaseRefusal = "the seed is already leased to a live session; refusing to re-branch its workspace"
 
 // workspaceSeedCheckScript reports the one-line verdict described above.
-// Every git call runs through gitc (hooks, fsmonitor and submodule
-// recursion pinned off), the submodule probe runs BEFORE anything mutates
-// (a refused seed is left exactly as found), and the config is rewritten to
-// the allowlist before `status` or any worktree-touching git call runs — a
-// planted filter.*.clean would execute on the status itself otherwise.
+// It is STRICTLY READ-ONLY — no config rewrite, no ref delete, no info/
+// removal — because two provisions can verify the same seed concurrently:
+// a slower loser's mutation landing after the winner claimed the lease and
+// configured the workspace would delete the live session's committer
+// identity and credential helper. Every git call runs through gitc (hooks,
+// fsmonitor, the untracked cache and submodule recursion pinned off, and
+// GIT_NO_REPLACE_OBJECTS covering the reads) so the unscrubbed config
+// cannot make the verdict lie; the config rewrite itself happens in the
+// adopt, after the lease claim serializes the two attempts.
 func workspaceSeedCheckScript(seed, cloneURL string) string {
 	return fmt.Sprintf(
 		`d=%s
@@ -297,7 +321,7 @@ if [ -f "$gd/%s" ]; then echo "LEASED $(cat "$gd/%s" 2>/dev/null)"; exit 0; fi
 # on a read-only gitdir must decline, not hard-refuse the provision.
 %sif [ -n "$decline_kind" ]; then echo "$decline_kind $decline_why"; exit 0; fi
 if [ ! -w "$d" ] || [ -z "$gd" ] || [ ! -w "$gd" ] || [ -z "$cdir" ] || [ ! -w "$cdir" ]; then echo NOWRITE; exit 0; fi
-%sif ! gitc remote get-url origin >/dev/null 2>&1; then echo NOORIGIN; exit 0; fi
+if ! gitc remote get-url origin >/dev/null 2>&1; then echo NOORIGIN; exit 0; fi
 if [ -n "$(gitc status --porcelain -uno)" ]; then echo DIRTY; exit 0; fi
 # A URL that names a directory resolves to its canonical path right here on
 # the host, so a path crossing a symlink (/var to /private/var, a linked
@@ -313,7 +337,7 @@ canonurl() {
 }
 printf 'OK\t%%s\t%%s\n' "$(canonurl "$(gitc remote get-url origin)")" "$(canonurl %s)"`,
 		shellQuote(seed), workspaceSeedGitcDef, git.SeedLeaseFileName, git.SeedLeaseFileName,
-		workspaceSeedDeclineProbe, workspaceSeedConfigScrub, shellQuote(cloneURL))
+		workspaceSeedDeclineProbe, shellQuote(cloneURL))
 }
 
 // seedFallbackError is a seed refusal that falls back to the cold clone: the
@@ -541,7 +565,7 @@ func (w *sandboxWorkspace) workspaceSeedCheckVerdict(seed, out string) error {
 	case "NOWRITE":
 		return fmt.Errorf("workspace_seed %q is not writable by the ssh user", seed)
 	}
-	for _, kind := range []string{"SUBMODULE", "SPARSE", "SYMREF", "LINKED", "ALTERNATES", "SHALLOW", "MIDOP", "EMBEDDED"} {
+	for _, kind := range []string{"SUBMODULE", "SPARSE", "SYMREF", "LINKED", "ALTERNATES", "SHALLOW", "MIDOP", "EMBEDDED", "FILTERED"} {
 		if verdict == kind || strings.HasPrefix(verdict, kind+" ") {
 			reason := strings.TrimSpace(strings.TrimPrefix(verdict, kind))
 			if reason == "" {
@@ -615,8 +639,9 @@ rev_submod_why() {
 # hostile host plant it — probe again before anything else runs.
 %sif [ -n "$decline_kind" ]; then seed_decline "$decline_why"; fi
 # Rebuild the config to the allowlist BEFORE the first fetch/checkout —
-# the check already rewrote it, but the check-to-adopt window lets a hostile
-# host re-plant keys, so the rewrite is idempotent and repeated.
+# the check is read-only by design (a losing concurrent provision must not
+# strip this attempt's live config), so this run of the scrub is the only
+# one, and the lease above already serialized the adopters.
 %s# Exactly one origin URL — the session's configured one, what a fresh
 # checkout's origin would hold: the snapshot's url value survived the
 # allowlist but may spell a transport the session's credentials cannot

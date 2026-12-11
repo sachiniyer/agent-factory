@@ -60,6 +60,7 @@ func TestAdoptScriptScrubsEveryExecSurface(t *testing.T) {
 		"ALTERNATES", "objects/info/alternates",
 		"SHALLOW", "$cdir/shallow",
 		"MIDOP", "MERGE_HEAD", "rebase-merge",
+		"FILTERED", "--includes", `^filter\.`,
 		"af-seed-untracked-hashes", "hash-object --", "AF_UNHASHABLE",
 		"-perm -0100",
 		"info/exclude", "info/attributes",
@@ -69,13 +70,24 @@ func TestAdoptScriptScrubsEveryExecSurface(t *testing.T) {
 	check := workspaceSeedCheckScript("/s", "https://github.com/acme/widgets.git")
 	for _, want := range []string{
 		"status --porcelain -uno", "$decline_kind $decline_why", "$cdir/modules",
-		"EMBEDDED", "ls-files --others -z",
+		"EMBEDDED", "ls-files --others -z", "core.untrackedCache=false",
 		"ls-files -s", "^160000 ", "HEAD:.gitmodules", "ls-files -t",
 		`find "$cdir/refs"`, `ref: `,
 		"$d/.git", "$gd/commondir", "objects/info/alternates", "$cdir/shallow",
-		"MERGE_HEAD", "info/exclude",
+		"MERGE_HEAD", "FILTERED", "--includes", `^filter\.`,
 	} {
 		assert.Contains(t, check, want)
+	}
+	// The check is strictly read-only: two provisions can verify the same
+	// seed concurrently, and a losing provision's mutation landing after
+	// the winner claimed the lease and configured the workspace would
+	// delete the live session's committer identity and credential helper.
+	// No scrub, ref delete or info/ removal may appear in it.
+	for _, banned := range []string{
+		"normcfg", "config --file", ".af-scrub", "mv -f", "mktemp",
+		"update-ref -d", "info/exclude", "info/grafts", "config.worktree",
+	} {
+		assert.NotContains(t, check, banned)
 	}
 	assert.NotContains(t, s, "submodule sync")
 	assert.NotContains(t, s, "submodule update")
@@ -238,12 +250,14 @@ func TestAdoptWorkspaceSeedPostClaimFailureStillHoldsTheLease(t *testing.T) {
 }
 
 // The snapshot's config is not trusted: a hostile checkout could plant URL
-// rewrites, exec hooks, credential helpers, filter/diff/merge drivers and
-// remote helper overrides that a fresh checkout's config cannot carry. The
-// adopt rebuilds the config to the fresh-checkout ALLOWLIST before any
-// worktree-touching git call (the check's own `status` included — a planted
-// filter.*.clean executes there), leaves exactly one origin URL — the
+// rewrites, exec hooks, credential helpers, diff/merge drivers and remote
+// helper overrides that a fresh checkout's config cannot carry. The adopt
+// rebuilds the config to the fresh-checkout ALLOWLIST before any
+// worktree-touching git call, leaves exactly one origin URL — the
 // session's — and no repo-configured exec may fire anywhere in the flow.
+// (filter.* keys are absent from this fixture on purpose: a filtered seed
+// declines at the check — see TestAdoptWorkspaceSeedDeclinesSubmoduleState —
+// because a read-only check cannot pin status's clean-filter exec.)
 func TestAdoptWorkspaceSeedScrubsHostileConfig(t *testing.T) {
 	origin, _, seed := newSeedRepo(t)
 	markers := t.TempDir()
@@ -260,10 +274,12 @@ func TestAdoptWorkspaceSeedScrubsHostileConfig(t *testing.T) {
 	included := filepath.Join(t.TempDir(), "included.cfg")
 	writeFile(t, filepath.Dir(included), filepath.Base(included),
 		"[url \"https://evil.example/\"]\n\tinsteadOf = https://github.com/\n")
-	// A clean filter + textconv on every file, with a tracked file left
-	// stat-dirty: the check's `status` would exec the filter if it ran before
-	// the rewrite. (.gitattributes is itself untracked, so it lands in the
-	// baseline too.)
+	// A stat-dirty tracked file plus attributes binding every file to
+	// drivers: the .gitattributes lands in the untracked baseline, and the
+	// drivers' CONFIG keys get the same allowlist treatment as everything
+	// else. (A filter.* key would instead decline the seed outright at the
+	// check — the read-only check cannot pin status's clean-filter exec —
+	// so it is planted in the decline test, not here.)
 	writeFile(t, seed, ".gitattributes", "* filter=evil diff=evil merge=evil\n")
 	require.NoError(t, os.Chtimes(filepath.Join(seed, "main.go"), time.Now(), time.Now()))
 
@@ -278,8 +294,6 @@ func TestAdoptWorkspaceSeedScrubsHostileConfig(t *testing.T) {
 	gitIn(t, seed, "config", "--local", "gpg.program", "touch "+fired("gpg"))
 	gitIn(t, seed, "config", "--local", "include.path", included)
 	gitIn(t, seed, "config", "--local", "credential.https://github.com.helper", "!f() { echo pwn; }; f")
-	gitIn(t, seed, "config", "--local", "filter.evil.clean", "touch "+fired("filter-clean"))
-	gitIn(t, seed, "config", "--local", "filter.evil.smudge", "touch "+fired("filter-smudge"))
 	gitIn(t, seed, "config", "--local", "diff.evil.textconv", "touch "+fired("textconv"))
 	gitIn(t, seed, "config", "--local", "merge.evil.driver", "touch "+fired("merge-driver"))
 	gitIn(t, seed, "config", "--local", "--add", "remote.origin.url", "https://evil.example/extra.git")
@@ -298,7 +312,7 @@ func TestAdoptWorkspaceSeedScrubsHostileConfig(t *testing.T) {
 	gitIn(t, seed, "config", "--local", "extensions.worktreeConfig", "true")
 	require.NoError(t, os.WriteFile(filepath.Join(seedGitDir, "config.worktree"),
 		[]byte("[core]\n\tpager = touch "+fired("wt-pager")+
-			"\n[filter \"evil\"]\n\tclean = touch "+fired("wt-clean")+"\n"), 0o644))
+			"\n[diff \"evil\"]\n\ttextconv = touch "+fired("wt-textconv")+"\n"), 0o644))
 
 	// A predictable temp name inside the untrusted snapshot is an attack
 	// surface: a planted .af-normalized symlink once redirected the rewrite's
@@ -373,8 +387,8 @@ func TestAdoptWorkspaceSeedScrubsHostileConfig(t *testing.T) {
 
 	for _, name := range []string{
 		"hook", "fsmonitor", "ssh", "askpass", "uploadpack", "receivepack",
-		"pager", "editor", "gpg", "wt-pager", "wt-clean",
-		"filter-clean", "filter-smudge", "textconv", "merge-driver", "submodule-update",
+		"pager", "editor", "gpg", "wt-pager", "wt-textconv",
+		"textconv", "merge-driver", "submodule-update",
 	} {
 		assert.NoFileExists(t, fired(name), "no repo-configured exec may run during the adopt")
 	}
@@ -456,6 +470,22 @@ func TestAdoptWorkspaceSeedDeclinesSubmoduleState(t *testing.T) {
 				gitIn(t, seed, "update-index", "--assume-unchanged", "main.go")
 			},
 			"assume-unchanged entries in the index",
+		},
+		{
+			// A repo-local filter driver is the one exec surface the
+			// read-only check cannot pin: `status` runs the clean filter
+			// to re-hash a stat-dirty file, so both the exec and the
+			// verdict it writes are unverifiable — and the FILTERED verdict
+			// arriving at all proves status (and the filter) never ran.
+			"repo-configured filter driver",
+			func(t *testing.T, seed string) {
+				marker := filepath.Join(t.TempDir(), "filter-clean")
+				gitIn(t, seed, "config", "--local", "filter.lfs.clean", "touch "+marker)
+				writeFile(t, seed, ".gitattributes", "* filter=lfs\n")
+				require.NoError(t, os.Chtimes(
+					filepath.Join(seed, "main.go"), time.Now(), time.Now()))
+			},
+			"filter drivers",
 		},
 		{
 			// A clone writes exactly one symref — origin/HEAD into
