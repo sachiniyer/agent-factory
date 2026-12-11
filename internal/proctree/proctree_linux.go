@@ -242,20 +242,8 @@ func readCPUTime(pid int) (time.Duration, error) {
 	return ticksToDuration(u + s), nil
 }
 
-// readCPUTimeWithChildren adds pid's cutime and cstime (fields 16 and 17): the
-// CPU the kernel folded into this process at wait() for children it already
-// reaped — immune to a worker exiting between samples, which is the caller
-// CPUTimeIncludingChildren serves.
-func readCPUTimeWithChildren(pid int) (time.Duration, error) {
-	u, s, cu, cs, err := readCPUTimes(pid)
-	if err != nil {
-		return 0, err
-	}
-	return ticksToDuration(u + s + cu + cs), nil
-}
-
-// readCPUClock is readCPUTimeWithChildren plus the starttime in the same
-// /proc/<pid>/stat parse — and unlike parseStat it does NOT filter zombies:
+// readCPUClock is the including-children CPU read plus the starttime in the
+// same /proc/<pid>/stat parse — and unlike parseStat it does NOT filter zombies:
 // a zombie's stat still answers and its clock is final, which is exactly
 // the "exited but unreaped" evidence the idle-pause probe needs.
 func readCPUClock(pid int) (ProcClock, error) {

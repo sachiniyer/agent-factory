@@ -310,7 +310,7 @@ func readCPUTime(pid int) (time.Duration, error) {
 // readCPUTimeWithChildren is the darwin answer to the linux read's cutime +
 // cstime — which is no answer at all: PROC_PIDTASKINFO carries no children
 // counters, so it falls back to own-time. A caller counting a whole tree's
-// churn (CPUTimeIncludingChildren) sees less here, never wrongly more.
+// churn (CPUClock) sees less here, never wrongly more.
 func readCPUTimeWithChildren(pid int) (time.Duration, error) {
 	return readCPUTime(pid)
 }
