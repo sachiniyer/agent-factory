@@ -205,6 +205,11 @@ func (r *sandboxTokenRegistry) stillGrants(sessionID, secret string) bool {
 func (r *sandboxTokenRegistry) revoke(sessionID string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// Cleared before the bySession early return: a refused mint records
+	// mintRefused without creating a bySession entry, so the !ok branch would
+	// otherwise leave the refusal marker set and the fetch would keep treating
+	// the revoked session as authorized (#8267). A teardown is not a refusal.
+	delete(r.mintRefused, sessionID)
 	secret, ok := r.bySession[sessionID]
 	if !ok {
 		return
@@ -212,7 +217,6 @@ func (r *sandboxTokenRegistry) revoke(sessionID string) {
 	delete(r.bySecret, secret)
 	delete(r.bySession, sessionID)
 	delete(r.refBySession, sessionID)
-	delete(r.mintRefused, sessionID) // a teardown is not a refusal
 }
 
 // invalidationCount is the fence a mint compares across its window. A change

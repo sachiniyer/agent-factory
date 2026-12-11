@@ -413,7 +413,7 @@ func (m *Manager) pushCredentialForProvision(ctx context.Context, owner, cloneUR
 			return "", sandboxRefusal(refusePushNotLive)
 		}
 	}
-	if ref != "" && inst != nil && m.pushCreds.autoPushFenced(inst.ID, ref) {
+	if inst != nil && m.pushCreds.autoPushFenced(inst.ID, ref) {
 		return "", sandboxRefusal(refusePushAutoPreserve)
 	}
 	token, err := m.pushCreds.token(ctx, origin)
