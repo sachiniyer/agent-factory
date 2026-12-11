@@ -8,6 +8,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
@@ -295,4 +296,74 @@ func TestMailFinishHelp_PayloadMetavarIsJson(t *testing.T) {
 		assert.Containsf(t, usage, "--payload json", "af mail %s --help must show `--payload json`", name)
 		assert.NotContainsf(t, usage, "--payload "+name, "the verb name is prose, not the metavar")
 	}
+}
+
+// committedMailTestError stands in for the committed outcome both transports
+// rebuild: MutationCommitted() bool is the marker apiclient.IsMutationCommitted
+// reads.
+type committedMailTestError struct{ msg string }
+
+func (e committedMailTestError) Error() string           { return e.msg }
+func (e committedMailTestError) MutationCommitted() bool { return true }
+
+// `af mail send` on a landed-but-unsynced store reports the stored id with the
+// warning — committed, clean exit — instead of failing: the record IS indexed
+// and will be delivered, so a hard failure would invite a retry that
+// duplicates the accepted message (#8302). The seam answers the way a current
+// daemon's gob reply does: response fields set plus the committed marker.
+func TestMailSend_DurabilityUnconfirmedReportsStoredWithWarning(t *testing.T) {
+	setupRepoForCmd(t)
+	// Hermetic caller resolution: no tmux means the human caller, whatever
+	// pane the test runs inside.
+	t.Setenv("TMUX", "")
+
+	prevRoute := callMailRoute
+	t.Cleanup(func() { callMailRoute = prevRoute })
+	callMailRoute = func(method string, req, resp any) error {
+		require.Equal(t, "SendMail", method)
+		r := resp.(*daemon.SendMailResponse)
+		r.ID = "01LANDED"
+		r.To = "peer"
+		r.From = "human"
+		r.Recipients = []string{"peer"}
+		r.Code = apiproto.ErrorCodeMutationCommitted
+		r.Warning = "mail record landed but durability unconfirmed: fsync: injected"
+		return committedMailTestError{r.Warning}
+	}
+
+	prevTo, prevBody := mailSendToFlag, mailSendBodyFlag
+	mailSendToFlag, mailSendBodyFlag = "peer", "hi"
+	t.Cleanup(func() { mailSendToFlag, mailSendBodyFlag = prevTo, prevBody })
+
+	out, err := runCmdCaptureStdout(t, mailSendCmd, nil)
+	require.NoError(t, err, "a committed send must not exit as a failure — the record is stored")
+
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal(out, &parsed))
+	assert.Equal(t, "01LANDED", parsed["id"], "the stored message id must reach the caller")
+	assert.Equal(t, "mutation_committed", parsed["code"])
+	assert.Contains(t, parsed["warning"], "durability unconfirmed")
+}
+
+// mailCommitted leaves a daemon-supplied warning untouched, fills warning and
+// code from the error when only the marker arrived (an error envelope carries
+// no body), and passes a plain failure through unchanged.
+func TestMailCommitted_FillsWarningOnlyWhenEmpty(t *testing.T) {
+	var resp daemon.SendMailResponse
+
+	require.NoError(t, mailCommitted(&resp.MutationOutcome, nil))
+
+	resp.Code = apiproto.ErrorCodeMutationCommitted
+	resp.Warning = "daemon's own text"
+	require.NoError(t, mailCommitted(&resp.MutationOutcome, committedMailTestError{"client-side text"}))
+	assert.Equal(t, "daemon's own text", resp.Warning)
+
+	resp = daemon.SendMailResponse{}
+	require.NoError(t, mailCommitted(&resp.MutationOutcome, committedMailTestError{"flattened text"}))
+	assert.Equal(t, apiproto.ErrorCodeMutationCommitted, resp.Code)
+	assert.Equal(t, "flattened text", resp.Warning)
+
+	plain := errors.New("instance not found")
+	assert.Equal(t, plain, mailCommitted(&resp.MutationOutcome, plain),
+		"a non-committed failure must stay a hard failure")
 }

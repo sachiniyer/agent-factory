@@ -82,9 +82,14 @@ func (e *mailError) APIErrorCode() string {
 
 // mailStoreError maps the store's typed errors (mail/mail.go) onto the HTTP
 // statuses api.md's error table fixes: limits 413, malformed input 400, a
-// missing message or non-recipient read 404, the unhandled cap 507.
+// missing message or non-recipient read 404, the unhandled cap 507. A
+// landed-but-unsynced record is no refusal at all — it maps to the committed
+// carrier so a bare leak is classified mutation_committed rather than an
+// opaque 500 (#8302).
 func mailStoreError(err error) error {
 	switch {
+	case errors.Is(err, mail.ErrDurabilityUnconfirmed):
+		return &mutationCommittedError{err: err}
 	case errors.Is(err, mail.ErrUnhandledCap):
 		return &mailError{http.StatusInsufficientStorage, err.Error()}
 	case errors.Is(err, mail.ErrBodyTooLarge), errors.Is(err, mail.ErrPayloadTooLarge):
@@ -171,6 +176,14 @@ func (b *mailBox) claimUnhandled(addr string, filter mail.UnhandledFilter, mark 
 // written, and a landed-but-unsynced one — without forcing a disk fault.
 var mailMarkHandled = func(b *mailBox, id, recipient string) error {
 	return b.store.MarkHandled(id, recipient)
+}
+
+// mailAppendWithDispatches is sendMail's store call as the same var seam:
+// the test appends for real — the record lands and indexes exactly as a
+// landed line does — then reports the unconfirmed fsync, so the landed-but-
+// unsynced class is exercised without a disk fault (#8302).
+var mailAppendWithDispatches = func(b *mailBox, m mail.Message, ds []mail.Dispatch) (mail.Message, error) {
+	return b.store.AppendWithDispatches(m, ds)
 }
 
 // mailStoreFor returns the repo's mailbox, opening it under <AF
@@ -583,7 +596,7 @@ func (s *controlServer) sendMail(req SendMailRequest, resp *SendMailResponse) er
 	if msgType == mail.TypeMessage {
 		redisps = s.manager.briefRedisps(caller.repoID, caller.addr, recipients)
 	}
-	stored, err := box.store.AppendWithDispatches(mail.Message{
+	stored, err := mailAppendWithDispatches(box, mail.Message{
 		From:       caller.addr, // stamped, never req.From
 		To:         req.To,
 		Type:       msgType,
@@ -594,7 +607,18 @@ func (s *controlServer) sendMail(req SendMailRequest, resp *SendMailResponse) er
 		Payload:    req.Payload,
 	}, redisps)
 	if err != nil {
-		return mailStoreError(err)
+		// ErrDurabilityUnconfirmed is the landed-but-unsynced class
+		// (mail/mail.go): the record IS stored and indexed, so the send
+		// answers the stored message below — plus the committed-outcome
+		// marker saying the fsync was never confirmed — rather than a bare
+		// failure that loses the id, skips the wake, and invites a retry
+		// that duplicates the accepted message (#8302). The claim side
+		// treats the same class the same way (claimUnhandled).
+		if !errors.Is(err, mail.ErrDurabilityUnconfirmed) || stored.ID == "" {
+			return mailStoreError(err)
+		}
+		resp.Code = apiproto.ErrorCodeMutationCommitted
+		resp.Warning = err.Error()
 	}
 	s.manager.mailSignal(caller.repoID)
 	resp.ID = stored.ID

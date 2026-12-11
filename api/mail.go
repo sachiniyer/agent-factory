@@ -361,6 +361,27 @@ var mailRefusalLeads = []string{
 	mail.ErrUnknownType.Error(),
 }
 
+// mailCommitted reports a committed send/finish as success-with-warning: the
+// daemon answered the stored message (id and all) plus the committed-outcome
+// marker — durability unconfirmed — which both transports rebuild as an
+// error carrying apiproto's marker. Reporting the response with its warning
+// filled (never the bare error) is what stops a retry from duplicating the
+// accepted record (#8302) — the same classification `af sessions kill` gives
+// a committed teardown. When only the marker arrived — an error envelope
+// carries no body — the warning takes the error's own text.
+func mailCommitted(outcome *daemon.MutationOutcome, err error) error {
+	if err != nil && apiclient.IsMutationCommitted(err) {
+		if outcome.Code == "" {
+			outcome.Code = apiproto.ErrorCodeMutationCommitted
+		}
+		if outcome.Warning == "" {
+			outcome.Warning = err.Error()
+		}
+		return nil
+	}
+	return err
+}
+
 // runMail is the proposal-model wrapper: initialize logging, run the verb,
 // print JSON out or the JSON error. Non-1 exits follow the af doctor pattern:
 // silence cobra, close the log mode-aware, then os.Exit — an os.Exit skips
@@ -484,7 +505,7 @@ var mailSendCmd = &cobra.Command{
 				Payload:   payload,
 			}, &resp)
 			resp.Recipients = mailListOrEmpty(resp.Recipients)
-			return resp, err
+			return resp, mailCommitted(&resp.MutationOutcome, err)
 		})
 	},
 }
@@ -630,7 +651,7 @@ func mailFinishCmd(kind mail.Type) *cobra.Command {
 					Payload:   payload,
 				}, &resp)
 				resp.Recipients = mailListOrEmpty(resp.Recipients)
-				return resp, err
+				return resp, mailCommitted(&resp.MutationOutcome, err)
 			})
 		},
 	}
