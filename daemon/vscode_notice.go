@@ -62,6 +62,11 @@ func writeTabNoticePage(w http.ResponseWriter, title, message string, retry bool
 // a clickable link, so the install hint's URL is actionable from the pane. The
 // escape happens FIRST and the anchor is built from the escaped text, so no part
 // of message can inject markup.
+//
+// The href attribute gets url percent-encoded for '"' specifically: the escape
+// already removed every literal quote, but the attribute's safety is stated
+// where the value is embedded in quotes, not left riding on the escaper keeping
+// that promise (CodeQL go/unsafe-quoting).
 func htmlLinkify(message string) string {
 	escaped := html.EscapeString(message)
 	start := strings.Index(escaped, "https://")
@@ -73,5 +78,6 @@ func htmlLinkify(message string) string {
 		end++
 	}
 	url := escaped[start:end]
-	return escaped[:start] + `<a href="` + url + `" target="_blank" rel="noopener noreferrer">` + url + `</a>` + escaped[end:]
+	href := strings.ReplaceAll(url, `"`, "%22")
+	return escaped[:start] + `<a href="` + href + `" target="_blank" rel="noopener noreferrer">` + url + `</a>` + escaped[end:]
 }
