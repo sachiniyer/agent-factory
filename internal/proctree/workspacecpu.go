@@ -294,6 +294,13 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 		//     read failure, a recycled parent pid, or a platform without
 		//     children counters (Kids stays zero there: the carry persists
 		//     — the sum sees more there, never wrongly less).
+		// Absorptions proven this sample are collected per parent and settled
+		// after the loop: siblings draw on the same reaped-children counter,
+		// and each per-entry proof can reuse one Kids increase — two departed
+		// children of one parent could each be suppressed against a counter
+		// that holds only ONE of them, losing the other's contribution
+		// entirely (a busy tree reading idle).
+		pending := map[TreeProcKey][]TreeProcKey{}
 		for key, e := range ledger.Carried {
 			if _, live := memberIdx[key]; live || e.Absorbed {
 				continue
@@ -318,31 +325,58 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 				if pc, perr := read(e.Parent.PID); perr == nil &&
 					pc.StartID == e.Parent.StartID &&
 					pc.Kids-e.ParentKids >= e.CPU {
-					// But do not charge the parent AT pc: that reading was
-					// taken after the member loop, so folds that posted in
-					// between can belong to members this sample already
-					// counted — a live-sampled child reaped in the gap
-					// would then enter the sum twice. Credit e's own
-					// contribution instead, and only when the parent's
-					// SAMPLED reading demonstrably lacks it: a fold posts
-					// atomically, so Kids growth below e.CPU before the
-					// member-loop read cannot contain it at all — the fold
-					// landed in the gap and none of it is counted yet. The
-					// fresh pc still updates the parent's carried entry —
-					// when it exits, its frozen total rightly contains
-					// every fold.
-					if memberClock[e.Parent].Kids-e.ParentKids < e.CPU {
-						total += e.CPU
-					}
+					// The fresh pc still updates the parent's carried entry
+					// — when it exits, its frozen total rightly contains
+					// every fold. How much of the member charge's own fold
+					// window covers THIS child is settled per parent below:
+					// charging e here (or recharging the parent at pc, whose
+					// gap folds may belong to a live-sampled member) would
+					// count siblings against the same growth.
 					pe := ledger.Carried[e.Parent]
 					pe.CPU = pc.CPU
 					ledger.Carried[e.Parent] = pe
 					e.Absorbed = true
 					ledger.Carried[key] = e
+					pending[e.Parent] = append(pending[e.Parent], key)
 					continue
 				}
 			}
 			total += e.CPU
+		}
+		// Settle each parent's fold budget. The member-loop reading holds
+		// memberClock Kids of reaped-child CPU; an absorbed child whose own
+		// window shows its full fold is COVERED — but only while the shared
+		// counter's residue (growth since the oldest sibling baseline) still
+		// has room. Whatever the residue cannot cover is credited once here.
+		for parent, kids := range pending {
+			sorted := append([]TreeProcKey(nil), kids...)
+			sort.Slice(sorted, func(a, b int) bool {
+				ea, eb := ledger.Carried[sorted[a]], ledger.Carried[sorted[b]]
+				if ea.ParentKids != eb.ParentKids {
+					return ea.ParentKids < eb.ParentKids
+				}
+				if ea.CPU != eb.CPU {
+					return ea.CPU > eb.CPU
+				}
+				return sorted[a].PID < sorted[b].PID
+			})
+			window := memberClock[parent].Kids
+			minBase := window
+			for _, k := range sorted {
+				if b := ledger.Carried[k].ParentKids; b < minBase {
+					minBase = b
+				}
+			}
+			window -= minBase
+			var attributed time.Duration
+			for _, k := range sorted {
+				e := ledger.Carried[k]
+				if memberClock[parent].Kids-e.ParentKids >= e.CPU && attributed+e.CPU <= window {
+					attributed += e.CPU
+					continue
+				}
+				total += e.CPU
+			}
 		}
 	}
 	return total, members, nil

@@ -680,3 +680,79 @@ func TestWorkspaceTreeCPU_MemberReadsAreParentFirst(t *testing.T) {
 		t.Fatalf("total = %v, want 45s (120/130/200 live + the zombie's final 42s counted once)", total)
 	}
 }
+
+// Two departed children sharing one member parent: the per-entry Kids proof
+// can reuse the same counter increase for BOTH entries — the parent's member-
+// loop sample holds only ONE child's fold (Kids=100 over the baseline), yet
+// each child's check against the post-gap reread (Kids=200) passes, and both
+// carries were suppressed — the second child's CPU vanished from the sum,
+// reading a busy sibling as idle (#5571 W11). The settle must reconcile the
+// SHARED counter's growth: the member charge holds one fold, so the other
+// child is credited once.
+//
+// PRE-FIX BEHAVIOR THIS REPRODUCES: both entries passed their individual
+// Kids proof and were suppressed — totals stayed 200s while the sibling
+// pane burned 100s.
+func TestWorkspaceTreeCPU_SiblingFoldsShareTheParentsBudget(t *testing.T) {
+	ledger := &TreeLedger{}
+	first := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
+		130: {PID: 130, PPID: 120, SID: 120, StartID: 13, Comm: "cc1"},
+		140: {PID: 140, PPID: 120, SID: 120, StartID: 14, Comm: "cc2"},
+		150: {PID: 150, PPID: 100, SID: 150, StartID: 15, Comm: "sh"},
+	}
+	entries := map[int]ProcClock{
+		120: {StartID: 12, CPU: 50 * time.Second},
+		130: {StartID: 13, CPU: 100 * time.Second},
+		140: {StartID: 14, CPU: 100 * time.Second},
+		150: {StartID: 15, CPU: 50 * time.Second},
+	}
+	read := func(pid int) (ProcClock, error) {
+		c, ok := entries[pid]
+		if !ok {
+			return ProcClock{}, fmt.Errorf("pid %d is gone", pid)
+		}
+		return c, nil
+	}
+	total1, _, err := WorkspaceTreeCPU(first, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("first sample: %v", err)
+	}
+	if total1 != 300*time.Second {
+		t.Fatalf("first total = %v, want 300s", total1)
+	}
+
+	// Both children die. The parent's member-loop read sees only ONE fold
+	// (Kids=100: 130's wait() posted before the sample); the other's posts
+	// during the carry probes, so the reread shows Kids=200. The sibling
+	// pane accumulates 100s of real work in the same interval.
+	delete(entries, 130)
+	delete(entries, 140)
+	second := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
+		150: {PID: 150, PPID: 100, SID: 150, StartID: 15, Comm: "sh"},
+	}
+	// The member loop reads the parent pre-second-reap; the FIRST failed
+	// child probe then posts the second fold.
+	entries[120] = ProcClock{StartID: 12, CPU: 150 * time.Second, Kids: 100 * time.Second}
+	entries[150] = ProcClock{StartID: 15, CPU: 150 * time.Second}
+	read = func(pid int) (ProcClock, error) {
+		c, ok := entries[pid]
+		if !ok {
+			if pid == 130 || pid == 140 {
+				entries[120] = ProcClock{StartID: 12, CPU: 250 * time.Second, Kids: 200 * time.Second}
+			}
+			return ProcClock{}, fmt.Errorf("pid %d is gone", pid)
+		}
+		return c, nil
+	}
+	total2, _, err := WorkspaceTreeCPU(second, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("raced sample: %v", err)
+	}
+	if total2 != 400*time.Second {
+		t.Fatalf("total = %v, want 400s — the member charge holds one fold (150s parent) + sibling 150s + the uncovered child 100s", total2)
+	}
+}
