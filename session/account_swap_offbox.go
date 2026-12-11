@@ -257,7 +257,10 @@ func (w *sandboxWorkspace) stageAccountNext(timeout time.Duration, acct sessione
 	if _, scoped := scopeDiscoveredSkillRel(acct.Agent); scoped {
 		consent, consentErr = w.swapSkillConsent(timeout)
 	}
-	archive, versions, err := buildAccountArchive(acct.Dir, accountCredentialRel[acct.Agent], accountStageSeed(acct.Agent, consent))
+	// The incoming login is refreshed first if it is near expiry, then reduced
+	// to its access-only copy like every other send (#8340).
+	refreshBeforeOffBoxSend(acct)
+	archive, versions, err := buildAccountArchive(acct.Agent, acct.Dir, accountCredentialRel[acct.Agent], accountStageSeed(acct.Agent, consent))
 	if err != nil {
 		return nil, nil, err
 	}

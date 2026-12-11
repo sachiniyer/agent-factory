@@ -209,7 +209,7 @@ func TestSwapOffBoxAccountReportsSkippedConfig(t *testing.T) {
 		"the row carries the staged scope's skip list")
 	assert.Equal(t, `{"model":"opus"}`, readOrEmpty(filepath.Join(f.dir, "account", "settings.json")),
 		"the placeable file still landed in the new scope")
-	assert.Equal(t, secretAlt, f.hostCred(t, "account"), "the new account is live")
+	assert.Equal(t, accessOnly(t, "claude", secretAlt), f.hostCred(t, "account"), "the new account is live, access-only (#8340)")
 }
 
 // A swap whose staged scope placed everything clears whatever the previous

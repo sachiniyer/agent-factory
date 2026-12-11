@@ -58,6 +58,7 @@ func TestAdoptionSendsNoAccountToAHostEntryThatWasReAddressed(t *testing.T) {
 // A change that does not move the machine does not refuse: the same address,
 // user and port under a new identity file and host-key posture still syncs.
 func TestAdoptionStillSyncsWhenOnlyTheIdentityFileOrPostureChanged(t *testing.T) {
+	wholeCopySync(t)
 	hosts := twoListedHosts(t.TempDir())
 	f := newListedFixture(t, hosts)
 	writeInRepoConfig(t, f.repo, map[string]any{"backend": "ssh"})
@@ -104,6 +105,7 @@ func accountWrites(scripts []string) []string {
 // account handoff (manual or limit failover) must not send the INCOMING account
 // to the machine the session is on.
 func TestAccountHandoffSendsNothingAfterItsHostEntryIsRemovedOrReAddressed(t *testing.T) {
+	wholeCopySync(t)
 	for name, edit := range map[string]func(map[string]config.HostConfig) map[string]config.HostConfig{
 		"the entry is removed":      func(map[string]config.HostConfig) map[string]config.HostConfig { return nil },
 		"the entry is re-addressed": reAddressed,
@@ -129,6 +131,7 @@ func TestAccountHandoffSendsNothingAfterItsHostEntryIsRemovedOrReAddressed(t *te
 
 // Control for shape 2: with the entry unchanged the handoff runs.
 func TestAccountHandoffStillRunsWhenItsHostEntryIsUnchanged(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	inst := restartedFrom(t, f, "box1")
 	scripts := recordHostCommands(inst)
@@ -144,6 +147,7 @@ func TestAccountHandoffStillRunsWhenItsHostEntryIsUnchanged(t *testing.T) {
 // has since removed from the list must still be readable back and removable:
 // teardown reaches the recorded machine and takes them off it.
 func TestTeardownStillRemovesTheAccountFromAHostThatLeftTheHostList(t *testing.T) {
+	wholeCopySync(t)
 	for name, edit := range map[string]func(map[string]config.HostConfig) map[string]config.HostConfig{
 		"the entry is removed":      func(map[string]config.HostConfig) map[string]config.HostConfig { return nil },
 		"the entry is re-addressed": reAddressed,
@@ -280,6 +284,7 @@ func TestAccountSendLicenceIsTheHostListAtTheSend(t *testing.T) {
 // The other senders ask the same question at their own send: the handoff's
 // staging (after admission already passed) and the operator's agent config.
 func TestEverySenderIsLicensedAtItsOwnSend(t *testing.T) {
+	wholeCopySync(t)
 	t.Run("staging the incoming account", func(t *testing.T) {
 		f := newSwapFixture(t)
 		require.NoError(t, f.inst.ValidateOffBoxAccountSwap("alt"), "premise: admission passes while the entry is unchanged")

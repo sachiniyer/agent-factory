@@ -201,8 +201,14 @@ func newOffBoxLimitedFixture(t *testing.T) (*Manager, string, string, *session.I
 	require.NoError(t, err)
 	altDir, err := agentaccount.Register(home, tmux.ProgramClaude, "alt")
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(workDir, ".credentials.json"), []byte("token-for-work"), 0o600))
-	require.NoError(t, os.WriteFile(filepath.Join(altDir, ".credentials.json"), []byte("token-for-alt"), 0o600))
+	// claude-shaped logins: an off-box scope receives the access-only copy of
+	// a claude credential, so a file that is not one is refused (#8340). The
+	// expiry is in 2100, so no send finds the login due for a refresh.
+	claudeLogin := func(token string) []byte {
+		return []byte(`{"claudeAiOauth":{"accessToken":"` + token + `","refreshToken":"rt-` + token + `","expiresAt":4102444800000,"accountUuid":"acct-` + token + `"}}`)
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(workDir, ".credentials.json"), claudeLogin("token-for-work"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(altDir, ".credentials.json"), claudeLogin("token-for-alt"), 0o600))
 
 	sessionDir := t.TempDir()
 	srv := newOffBoxAgentServer(t, sessionDir)

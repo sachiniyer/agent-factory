@@ -202,6 +202,7 @@ func TestAccountSyncOnlyToAListedHost(t *testing.T) {
 }
 
 func TestAccountSyncLandsInTheSessionScopeOnly(t *testing.T) {
+	wholeCopySync(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	acctA := writeAccount(t, "claude", testSecretA)
@@ -234,6 +235,7 @@ func TestAccountSyncLandsInTheSessionScopeOnly(t *testing.T) {
 }
 
 func TestAccountRefreshOnTheHostFlowsBack(t *testing.T) {
+	wholeCopySync(t)
 	acct := writeAccount(t, "claude", testSecretA)
 	w := workspaceOn(t, acct, "box1")
 	require.NoError(t, w.syncAccountIn(time.Minute))
@@ -257,6 +259,7 @@ func TestAccountRefreshOnTheHostFlowsBack(t *testing.T) {
 }
 
 func TestAccountTeardownWritesBackThenRemoves(t *testing.T) {
+	wholeCopySync(t)
 	acct := writeAccount(t, "codex", fakeCodexAuth("token-1", "acct-codex"))
 	w := workspaceOn(t, acct, "box1")
 	require.NoError(t, w.syncAccountIn(time.Minute))
@@ -274,6 +277,7 @@ func TestAccountTeardownWritesBackThenRemoves(t *testing.T) {
 // The archive comes from the HOST and is untrusted: a name off the allowlist, a
 // traversal or a link must refuse the whole write-back and write nothing.
 func TestAccountWriteBackRefusesAHostileArchive(t *testing.T) {
+	wholeCopySync(t)
 	acct := writeAccount(t, "claude", testSecretA)
 	for name, hdr := range map[string]*tar.Header{
 		"traversal": {Name: "../../evil", Mode: 0o600, Size: 1, Typeflag: tar.TypeReg},

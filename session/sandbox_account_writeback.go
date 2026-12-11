@@ -206,6 +206,11 @@ func (w *sandboxWorkspace) writeBackAccountFrom(dir string, timeout time.Duratio
 	if err != nil || !apply {
 		return res, err
 	}
+	if offBoxRotating(w.spec.Account.Agent) {
+		// Nothing to take back: the scope holds an access-only copy the daemon
+		// derived, and the refresh happens in the registry (#8340).
+		return res, nil
+	}
 	files, err := w.readBackAccountFiles(dir, timeout)
 	if err != nil {
 		return res, err
@@ -310,6 +315,10 @@ func commitPulledCredential(path, rel, expected string, data []byte) (credential
 	if accountVersion(cur) != expected {
 		return v, nil
 	}
+	if rotatingCredentialRel(rel) {
+		v.refused = errRotatingWriteBack
+		return v, nil
+	}
 	if refusal := validatePulledCredential(rel, data, cur); refusal != nil {
 		v.refused = refusal
 		return v, nil
@@ -332,8 +341,9 @@ func (w *sandboxWorkspace) removeAccount(timeout time.Duration) error {
 	return nil
 }
 
-// teardownAccount is the account's part of a teardown: a last write-back, then
-// removal. Write-back failure never blocks the removal — credentials left on a
+// teardownAccount is the account's part of a teardown: a last write-back (none
+// for a claude or codex login, whose scope holds only an access-only copy,
+// #8340), then removal. Write-back failure never blocks the removal — credentials left on a
 // host are the worse outcome than a lost refresh — and is reported alongside it.
 func (w *sandboxWorkspace) teardownAccount(timeout time.Duration) error {
 	if w.spec.Account.Dir == "" {
@@ -359,7 +369,12 @@ func (w *sandboxWorkspace) teardownAccount(timeout time.Duration) error {
 	}
 }
 
-func buildAccountArchive(dir string, rels []string, seed map[string][]byte) ([]byte, map[string]string, error) {
+// buildAccountArchive tars the account's credential files that exist under dir,
+// plus the scope seed, for a send to the host, and returns each credential's
+// version as sent. agent decides what crosses: a rotating agent's credential (claude, codex)
+// is reduced to its access-token-only copy before it is written, so no send
+// path can put a refresh token on the wire (offBoxCredential, #8340).
+func buildAccountArchive(agent, dir string, rels []string, seed map[string][]byte) ([]byte, map[string]string, error) {
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
 	versions := map[string]string{}
@@ -373,6 +388,9 @@ func buildAccountArchive(dir string, rels []string, seed map[string][]byte) ([]b
 		}
 		if len(data) > accountSyncMaxFileBytes {
 			return nil, nil, fmt.Errorf("account credential %s is %d bytes, over the %d-byte sync bound", rel, len(data), accountSyncMaxFileBytes)
+		}
+		if data, err = offBoxCredential(agent, rel, data); err != nil {
+			return nil, nil, err
 		}
 		if err := tw.WriteHeader(&tar.Header{Name: rel, Mode: 0o600, Size: int64(len(data)), Typeflag: tar.TypeReg}); err != nil {
 			return nil, nil, err

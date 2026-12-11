@@ -81,7 +81,7 @@ func checkListedHosts(ctx *scanContext, report *Report, cfg *config.Config, heal
 // reportHookCredentialOptIn shows the global [hook_credentials] opt-in and its
 // scope (#5571): while it is on, a provision_cmd hook sandbox in a licensed
 // project carries the session's registered account in a per-session synced
-// scope — synced in at provision, refreshed back to the registry while the
+// scope — synced in at provision, kept in step with the registry while the
 // session lives, removed at teardown — or is lent the daemon's GitHub
 // authority for that session's own origin (push). A personal project value
 // narrows or widens each per project (`af config get --project <path>

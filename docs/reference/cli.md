@@ -1094,8 +1094,8 @@ Settable keys:
   global_agent_skills        true | false
   hook_credentials           compact JSON object of credential opt-ins for remote_hooks provision_cmd sandboxes
   hook_credentials.agent     true | false  (let this project's provision_cmd hook sandboxes carry the session's
-                             registered account: synced in at provision, refreshed back to the registry while the
-                             session lives, removed at teardown)
+                             registered account: synced in at provision, kept in step with the registry while the
+                             session lives, removed at teardown; claude and codex get an access-token-only copy)
   hook_credentials.push      true | false  (let this project's provision_cmd hook sandboxes clone a private https origin,
                              git push and run gh as you; fetched per use over the session's callback, never stored)
   docker.mount_agent_credentials  true | false  (let a docker session mount the operator's credential for that session's own agent, read-only)

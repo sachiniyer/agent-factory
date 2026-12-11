@@ -1,7 +1,6 @@
 package session
 
 import (
-	"github.com/sachiniyer/agent-factory/internal/credbroker"
 	"github.com/sachiniyer/agent-factory/log"
 )
 
@@ -9,9 +8,10 @@ import (
 // (claude, codex) to the registry's current copy before the operation that
 // woke it proceeds (#8340). A paused host takes no reconcile, but the daemon's
 // credential broker keeps refreshing the account while it sleeps — a paused
-// scope still counts — so the copy it wakes with may hold a refresh token the
-// broker has already spent. The operation that woke it (a prompt, a task, a
-// mail delivery) must not reach the agent before the current copy does.
+// scope still counts — so the access token it slept with may have lapsed, and
+// its copy holds no refresh token to renew it (offBoxCredential). The
+// operation that woke it (a prompt, a task, a mail delivery) must not reach the
+// agent before the current copy does.
 //
 // A failed push is logged and does not fail the resume: the host is awake,
 // and the reconcile loop retries on its next tick.
@@ -26,9 +26,12 @@ func (i *Instance) pushSyncedAccountOnWake() {
 		return
 	}
 	w := p.account
-	if w == nil || w.spec.Account.Dir == "" || !credbroker.Rotating(w.spec.Account.Agent) {
+	if w == nil || w.spec.Account.Dir == "" || !offBoxRotating(w.spec.Account.Agent) {
 		return
 	}
+	// The scope holds an access-only copy and cannot renew it: a login near
+	// expiry is refreshed first, then pushed.
+	refreshBeforeOffBoxSend(w.spec.Account)
 	res, err := w.reconcileAccount(sshShortStepTimeout, nil)
 	switch {
 	case err != nil:

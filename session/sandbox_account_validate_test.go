@@ -51,6 +51,7 @@ func TestValidatePulledCredential_ClaudeRefreshRestampingVerifiedAtCommits(t *te
 // The end-to-end shape of #8319: the sandbox's refresh writes back and reaches
 // a sibling, instead of converging the scope to the spent pre-refresh copy.
 func TestAccountReconcileCommitsARealClaudeRefresh(t *testing.T) {
+	wholeCopySync(t)
 	reg := realClaudeCred("OLD", 1765400000000, 1765390000000, "max", "default_claude_max_20x")
 	a, b := syncedPair(t, reg)
 	refreshed := realClaudeCred("NEW", 1765428800000, 1765414000000, "max", "default_claude_max_20x")

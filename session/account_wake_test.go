@@ -14,6 +14,7 @@ import (
 // the wake converges the scope to the registry before the operation that woke
 // it proceeds, so the agent never resumes on a spent refresh token (#8340).
 func TestPushSyncedAccountOnWake_ConvergesToTheRegistry(t *testing.T) {
+	noRefreshOnSend(t)
 	acct := writeAccount(t, "claude", testSecretA)
 	w := workspaceOn(t, acct, "box1")
 	require.NoError(t, w.syncAccountIn(time.Minute))
@@ -23,7 +24,7 @@ func TestPushSyncedAccountOnWake_ConvergesToTheRegistry(t *testing.T) {
 	refreshed := fakeClaudeCred("WHILE-ASLEEP", "acct-A")
 	writeRegistryCred(t, w, refreshed)
 	inst.pushSyncedAccountOnWake()
-	assert.Equal(t, refreshed, scopeCred(t, w))
+	assert.Equal(t, accessOnly(t, "claude", refreshed), scopeCred(t, w), "as its access-only copy")
 
 	// The broker does not refresh gemini, so its scope is left to the loop.
 	gem := writeAccount(t, "gemini", testGeminiCred)

@@ -118,7 +118,10 @@ func (w *sandboxWorkspace) syncAccountIn(timeout time.Duration) error {
 	if err != nil || !apply {
 		return err
 	}
-	archive, versions, err := buildAccountArchive(w.spec.Account.Dir, accountCredentialRel[w.spec.Account.Agent], accountScopeSeed(w.spec.Account.Agent))
+	// A rotating login near expiry is refreshed before its access-only copy is
+	// derived: the scope cannot renew what it receives (#8340).
+	refreshBeforeOffBoxSend(w.spec.Account)
+	archive, versions, err := buildAccountArchive(w.spec.Account.Agent, w.spec.Account.Dir, accountCredentialRel[w.spec.Account.Agent], accountScopeSeed(w.spec.Account.Agent))
 	if err != nil {
 		return err
 	}

@@ -41,6 +41,7 @@ func preservedSessionWithAccount(t *testing.T, run func(time.Duration, string, i
 // W8.5 x W7.3: a preserving archive keeps the workspace on its host, but not the
 // synced credentials — and a refresh the agent wrote there is written back first.
 func TestArchivePreserveRemovesSyncedAccountAfterWritingItBack(t *testing.T) {
+	wholeCopySync(t)
 	inst, dir, registryCred := preservedSessionWithAccount(t, nil)
 	require.DirExists(t, filepath.Join(dir, "account"), "premise: the account is synced")
 	// The agent rotated its token on the host before the archive.

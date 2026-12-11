@@ -402,6 +402,7 @@ func (f *swapFixture) refreshOnHost(t *testing.T, token string) {
 }
 
 func TestSwapOffBoxAccountRotatesTheScopeAndWritesTheOldAccountBack(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	f.refreshOnHost(t, "work-refreshed-on-host") // the agent rotated A's token before the swap
 
@@ -441,6 +442,7 @@ func TestSwapOffBoxAccountRotatesTheScopeAndWritesTheOldAccountBack(t *testing.T
 // another account's credential or garbage is refused with a named warning, and
 // the refusal never blocks the swap itself.
 func TestSwapOffBoxAccountGatesTheOutgoingWriteBack(t *testing.T) {
+	wholeCopySync(t)
 	for _, tc := range []struct {
 		name      string
 		outgoing  string
@@ -487,6 +489,7 @@ func TestSwapOffBoxAccountAutomaticSelectionIsRecorded(t *testing.T) {
 // Every refusal is decided before anything is staged or stopped, and each leaves
 // the session exactly as it was.
 func TestSwapOffBoxAccountRefusalsCostNothing(t *testing.T) {
+	wholeCopySync(t)
 	for _, tc := range []struct {
 		name string
 		to   string
@@ -527,6 +530,7 @@ func TestSwapOffBoxAccountRefusalsCostNothing(t *testing.T) {
 }
 
 func TestSwapOffBoxAccountFailureInsideTheHostLeavesTheOldAccount(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	f.srv.failAfter = errors.New("the new agent did not start")
 
@@ -672,6 +676,7 @@ func TestScopeRotationRefusesAScopeAfDidNotMake(t *testing.T) {
 // The call's response is lost AFTER the host rotated. The session must come to
 // record the account the host actually runs, not "still the old one".
 func TestSwapOffBoxAccountLostResponseAfterRotationRecordsTheNewAccount(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	f.refreshOnHost(t, "work-refreshed-on-host")
 	f.srv.loseResponse = errors.New("remote agent-server: POST /v1/agent/swap-account: context deadline exceeded")
@@ -692,6 +697,7 @@ func TestSwapOffBoxAccountLostResponseAfterRotationRecordsTheNewAccount(t *testi
 }
 
 func TestSwapOffBoxAccountLostResponseBeforeRotationKeepsTheOldAccount(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	f.srv.loseBefore = errors.New("remote agent-server: POST /v1/agent/swap-account: connection reset")
 
@@ -888,6 +894,7 @@ func TestSameAgentRestartIsAdmittedOnlyForTheAccountSwap(t *testing.T) {
 // commit discards an obligation (mission text AND delivery verdict) nothing
 // else records.
 func TestOffBoxAccountSwapRefusedWhileAMissionIsOwed(t *testing.T) {
+	wholeCopySync(t)
 	t.Run("admission refuses and preserves the owed mission and verdict", func(t *testing.T) {
 		f := newSwapFixture(t)
 		const mission = "ORIGINAL MISSION BRIEF"

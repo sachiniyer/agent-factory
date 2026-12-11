@@ -60,6 +60,7 @@ func TestSwapOffBoxAccountRecordsTheInFlightSwapBeforeSending(t *testing.T) {
 // A session with no durable write behind it refuses to send at all — an
 // unrecorded request is exactly the hole the record exists to close.
 func TestSwapOffBoxAccountRefusesToSendUnrecorded(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	f.inst.SetOffBoxSwapPersist(nil)
 
@@ -73,6 +74,7 @@ func TestSwapOffBoxAccountRefusesToSendUnrecorded(t *testing.T) {
 // same protocol the lost-response path runs — a status read, then the
 // serialized discard when the first read cannot attribute the answer.
 func TestInFlightSwapReconcileSettlesTheHeldRequest(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	f.srv.holdNext = 1 // the request crossed but is still queued server-side
 
@@ -284,6 +286,7 @@ func TestInFlightSwapRecordPersistsWithTheRollbackFence(t *testing.T) {
 // never produced, so nothing unordered can create the path the queued
 // request's rename later consumes (#7793 P3).
 func TestSwapOffBoxAccountStagesAtTheSwapsOwnPath(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 
 	_, err := f.inst.SwapOffBoxAccount("alt", false, "")
@@ -335,6 +338,7 @@ func TestScopeRotationConsumesOnlyTheSwapsOwnStage(t *testing.T) {
 // a committed record belonging to a different swap is not this swap's commit —
 // the staged scope is discarded and the row keeps its account.
 func TestReconcileSwapSettlesOnlyTheRecordedID(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	f.srv.holdNext = 1
 	_, err := f.inst.SwapOffBoxAccount("alt", false, "")
@@ -371,6 +375,7 @@ func TestReconcileSwapSettlesOnlyTheRecordedID(t *testing.T) {
 // sends the scoped flag it ignores. Skew in THIS direction must not break a
 // swap that was safe before (#7793 review).
 func TestSwapOffBoxAccountStagesAtTheSharedPathOnALegacyServer(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	f.srv.scoped = false // a previous-release server
 
@@ -389,6 +394,7 @@ func TestSwapOffBoxAccountStagesAtTheSharedPathOnALegacyServer(t *testing.T) {
 // shared-path guess against a scoped-only future server would orphan
 // credentials the swap then cannot reach.
 func TestSwapOffBoxAccountRefusesWhenTheStagingProtocolIsUnreadable(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	f.srv.scopedErr = errors.New("remote agent-server: connection refused")
 
@@ -504,6 +510,7 @@ func TestInFlightSwapRecordHoldsItsSlotAcrossBothProjections(t *testing.T) {
 // which would fire on_complete — and the staging's skipped-config evidence
 // rides the record back onto the row rather than vanishing.
 func TestReconciledCommitEndsTheUnreplayedRunAndRestoresTheSkipList(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	f.srv.loseResponse = errors.New("remote agent-server: context deadline exceeded")
 	f.srv.statusErr = errors.New("remote agent-server: connection reset")
@@ -543,6 +550,7 @@ func TestReconciledCommitEndsTheUnreplayedRunAndRestoresTheSkipList(t *testing.T
 // "none" that a stage-less, prev-less host can never tell from "still queued",
 // which would fence the row through every restart forever.
 func TestDiscardVerdictReplaysAcrossALostCheckpoint(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	f.srv.holdNext = 1 // the request crossed but is still queued server-side
 

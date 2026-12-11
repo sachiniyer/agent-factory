@@ -47,6 +47,15 @@ import (
 //     unprovable, so the scope converges to the registry's copy and the file
 //     rejoins sync instead of staying dead for the rest of the session.
 //
+// claude and codex are the exception to PULL (#8340): their scopes hold an
+// access-token-only copy (offBoxCredential), the daemon's credential broker
+// refreshes the registry, and nothing a scope writes into those files is ever
+// committed. Every comparison is against what a send would put on the wire now
+// (registryWireVersion), so the broker's refresh is pushed like any other
+// registry change, and a scope whose copy differs for any other reason — an
+// agent rewrite, a login inside the sandbox, a whole copy synced before
+// access-only sends — converges to the registry's copy.
+//
 // Convergence, not broadcast: each session pulls and pushes independently
 // under its own lock, the registry is the hub, and first committer wins. A
 // pull COMMIT is gated twice: the pulled bytes must look like a refresh of
@@ -116,6 +125,7 @@ func (w *sandboxWorkspace) reconcileAccount(timeout time.Duration, stop <-chan s
 		names = append(names, rel)
 	}
 	sort.Strings(names)
+	rotating := offBoxRotating(w.spec.Account.Agent)
 	for _, rel := range names {
 		data := files[rel]
 		path := filepath.Join(w.spec.Account.Dir, filepath.FromSlash(rel))
@@ -124,8 +134,38 @@ func (w *sandboxWorkspace) reconcileAccount(timeout time.Duration, stop <-chan s
 		switch {
 		case known && now == synced:
 			// The host never changed it. If the registry moved on — another
-			// session's refresh — the scope converges to it.
-			if cur, rerr := os.ReadFile(path); rerr == nil && accountVersion(cur) != synced {
+			// session's refresh, or the broker's — the scope converges to it.
+			// The comparison is against what a send would put on the wire
+			// now, so a rotating login is compared as its access-only copy.
+			want, present, werr := w.registryWireVersion(rel)
+			switch {
+			case werr != nil && present:
+				w.warnSkipped(rel, "unsendable:"+now, "account %q: not refreshing %s in the scope: %v", w.spec.Account.Name, rel, werr)
+			case werr == nil && present && want != synced:
+				push[rel] = now
+			}
+		case rotating:
+			// The scope's copy of a rotating login changed, or a restored
+			// workspace holds no baseline for it. Nothing comes back from an
+			// off-box scope (#8340): a copy that already equals what the
+			// registry would send re-arms the baseline, and anything else —
+			// an agent rewrite, a login made inside the scope, a copy synced
+			// before access-only sends — converges to the registry's copy.
+			want, present, werr := w.registryWireVersion(rel)
+			if werr == nil && present && now == want {
+				w.syncedVersion[rel] = now
+				if !known {
+					res.Adopted = append(res.Adopted, rel)
+				}
+				continue
+			}
+			res.Skipped = append(res.Skipped, rel)
+			if werr != nil {
+				w.warnSkipped(rel, now, "account %q: %s in the off-box scope differs from the registry, which cannot be sent: %v", w.spec.Account.Name, rel, werr)
+				continue
+			}
+			w.warnSkipped(rel, now, "account %q: %s in the off-box scope differs from the registry's access-only copy; af never takes a %s login back from an off-box scope (the daemon refreshes it), so the scope converges to the registry's copy", w.spec.Account.Name, rel, w.spec.Account.Agent)
+			if present {
 				push[rel] = now
 			}
 		case known:
@@ -252,7 +292,7 @@ func (w *sandboxWorkspace) pushAccountFiles(expected map[string]string, timeout 
 		rels = append(rels, rel)
 	}
 	sort.Strings(rels)
-	archive, versions, err := buildAccountArchive(w.spec.Account.Dir, rels, nil)
+	archive, versions, err := buildAccountArchive(w.spec.Account.Agent, w.spec.Account.Dir, rels, nil)
 	if err != nil {
 		return nil, nil, fmt.Errorf("account %q refresh fan-out failed: %w", w.spec.Account.Name, err)
 	}

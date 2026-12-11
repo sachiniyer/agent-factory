@@ -449,6 +449,7 @@ func hookRestoredFrom(t *testing.T, f *swapFixture) *Instance {
 // from would otherwise stage a bare agent and the rotation would delete the
 // scope that held the provision-time copy.
 func TestAgentConfigSurvivesAnOffBoxAccountSwapOnARestoredHookSession(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	cfg, err := config.LoadConfig()
 	require.NoError(t, err)
@@ -488,6 +489,7 @@ func TestAgentConfigSurvivesAnOffBoxAccountSwapOnARestoredHookSession(t *testing
 // same refuse-at-the-send rule the listed arm keeps, and the swap's staging
 // never touches the machine.
 func TestRestoredHookSessionSwapRefusesARevokedOptIn(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	inst := hookRestoredFrom(t, f)
 	optInHookAgent(t, false)

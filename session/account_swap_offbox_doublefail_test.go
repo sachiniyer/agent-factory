@@ -95,6 +95,7 @@ func TestScopeRotationSingleFailureRollsBack(t *testing.T) {
 // return ErrAccountSwapIndeterminate instead of discarding .next and asserting
 // the old account is live.
 func TestSwapOffBoxAccountDoubleFailureIsIndeterminate(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	f.refreshOnHost(t, "work-refreshed-on-host") // A's token was rotated before the swap
 	// The real remote transport wraps an agent-server refusal as
