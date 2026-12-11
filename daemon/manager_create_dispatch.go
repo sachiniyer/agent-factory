@@ -106,10 +106,10 @@ func (m *Manager) resolveCreateDispatch(req CreateSessionRequest, repo *config.R
 		// (hierarchy.md: the tree records who asked). An operator-added task,
 		// a deleted one, or an adder outside this project yields no parent.
 		parentID, parentTitle = m.taskAddedByParent(req.TaskID, repo.ID)
-	case req.createdBySandbox != "":
+	case req.CreatedBySandbox != "":
 		// A sandbox create's parent is the session its credential is bound
 		// to — the credential IS the claim, so it needs no resolution.
-		parentID, parentTitle = m.parentBySessionID(req.createdBySandbox, repo.ID)
+		parentID, parentTitle = m.parentBySessionID(req.CreatedBySandbox, repo.ID)
 	case req.SessionID != "":
 		id, ptitle, err := m.claimedCreateParent(req.SessionID, repo.ID)
 		if err != nil {
@@ -243,7 +243,7 @@ func (m *Manager) createParentMiss(req CreateSessionRequest, repo *config.RepoCo
 	// versus 404 — would let it probe session titles outside its project,
 	// since ScrubbedSandboxResponses sanitizes the message but keeps the
 	// status. For its creates the miss is all a foreign title can be.
-	if req.createdBySandbox == "" {
+	if req.CreatedBySandbox == "" {
 		m.mu.Lock()
 		for key, inst := range m.instances {
 			if inst == nil || inst.Title != req.Parent {

@@ -114,11 +114,11 @@ func runSandboxTasksAdd(t *testing.T, url, host string) error {
 	})
 }
 
-// With the truthful HostPick-only projection (what the daemon ships for a
-// sandbox credential after the fix), `af tasks add --host` is REFUSED at the
-// preflight before anything is sent: the snapshot's snapshot-level TaskHost bit
-// is false, so the host-pick gate fails closed and no task is created. This is
-// the designed fail-closed protection the bit was introduced to produce.
+// The preflight is keyed on the bit, not the route: if a daemon ever ships a
+// HostPick-only projection — one that would take the pick on create but not on
+// a task — `af tasks add --host` is REFUSED before anything is sent and no
+// task is created. The real sandbox projection advertises all three bits now
+// (local-agent parity, #5571); this pins the fail-closed arm of the contract.
 func TestSandboxTasksAddHostIsRefusedWhenOnlyHostPickIsAdvertised(t *testing.T) {
 	srv, url := newReproServer(t, &daemon.SnapshotCapabilities{HostPick: true})
 
@@ -134,14 +134,10 @@ func TestSandboxTasksAddHostIsRefusedWhenOnlyHostPickIsAdvertised(t *testing.T) 
 	assert.GreaterOrEqual(t, srv.snapshotCount(), 1, "the preflight read the capabilities from /v1/Snapshot")
 }
 
-// Anti-vacuous and forward-looking guard: the moment a sandbox Snapshot
-// advertises TaskHost, the SAME preflight passes and the host pick is sent on
-// the wire to /v1/AddTask. The daemon's sandbox AddTask path then clears
-// Task.Host (stampSandboxTask) and returns success, so the pick is silently
-// dropped — which is exactly why advertising TaskHost is a false claim for the
-// scope. If sandbox-scoped task host picks are ever wanted for real, the stamp
-// must honor the field and this test's pick ends up honored; until then it pins
-// that the projection — not any other code — gates whether the pick is sent.
+// The shipped projection: the daemon's sandbox Snapshot advertises all three
+// host-pick bits (local-agent parity, #5571), so the preflight passes and the
+// host pick goes on the wire to /v1/AddTask. The daemon then honors it —
+// stampSandboxTask leaves the caller's Task.Host alone and the run uses it.
 func TestSandboxTasksAddHostIsSentWhenTaskHostIsAdvertised(t *testing.T) {
 	srv, url := newReproServer(t, &daemon.SnapshotCapabilities{
 		HostPick: true, DeliverHostPick: true, TaskHost: true,

@@ -128,11 +128,6 @@ func deliverTaskPromptRun(t *task.Task, prompt string, deferWhileAttached bool, 
 	// A retarget closes the old park episode wherever this attempt lands
 	// (#7843): the announced park named the session the delivery was held for.
 	taskParkedDeliveries.noteRetarget(t.ID, target)
-	if target == "" && t.SandboxOwner != "" {
-		// A sandbox-created task never spawns a session: that would run on the
-		// daemon host. Skip the run with a recorded reason, never fall back.
-		return "", false, notAttempted(sandboxRefusal("a sandbox-created task has no target session; it never starts one"))
-	}
 	if target == "" {
 		data, err := createSessionForTask(CreateSessionRequest{
 			TitleBase:  task.TaskRunBaseTitle(*t),
@@ -148,6 +143,10 @@ func deliverTaskPromptRun(t *task.Task, prompt string, deferWhileAttached bool, 
 			// opted in, leaving the gate inert.
 			TaskID:            t.ID,
 			MaxConcurrentRuns: t.MaxConcurrentRuns,
+			// A session a sandbox-owned task spawns records the sandbox as its
+			// creator — the same provenance a sandbox's own create carries, so the
+			// row says who made it and the generic credential-lending rules apply.
+			CreatedBySandbox: t.SandboxOwner,
 		})
 		if err != nil {
 			// The task is at its cap: nothing was created, and this is not a failure.
@@ -206,8 +205,8 @@ func deliverTaskPromptRun(t *task.Task, prompt string, deferWhileAttached bool, 
 		// observed — can arm the daemon's re-verification feed against this
 		// run's recorded status (#6590, #6819).
 		TaskID: t.ID,
-		// Re-checked at the daemon boundary on EVERY firing, and a missing target
-		// is never created (#5571 W3.5).
+		// Provenance only: when the delivery creates the missing target, the
+		// row records the sandbox that owned the task as the session's creator.
 		SandboxOwner: t.SandboxOwner,
 		// An automated delivery (cron fire or watch event): hold it while a TUI is
 		// attached to the target so it never pastes into and submits the user's

@@ -77,28 +77,31 @@ func TestSandboxAllowedPath_DeniesTheOperatorOnlyVerbs(t *testing.T) {
 		"Snapshot is admitted because its handler constrains to the caller's project; if it is being "+
 			"withdrawn, remove its entry from sandboxConstrainedRoutes too")
 	for _, path := range []string{
-		// DeliverPrompt runs instructions through every agent on the machine.
-		"/v1/DeliverPrompt",
-		// Read-only, and still host reconnaissance: ListProjects returns the
-		// operator's absolute project roots and ListDirectory walks the daemon's
-		// filesystem at an arbitrary path.
+		// Host reconnaissance: ListProjects returns the operator's absolute
+		// project roots and ListDirectory walks the daemon's filesystem at an
+		// arbitrary path.
 		"/v1/ListProjects",
 		"/v1/ListDirectory",
-		// The same oracle, quieter: both take a caller-supplied repo_path and
-		// answer through config.RepoFromPath, which wraps git's own stderr.
-		"/v1/ListBackends",
-		"/v1/ListPrograms",
-		// Parameterless, and still an oracle across ALL repos' live titles.
-		"/v1/SuggestSessionName",
+		// Operator authority over the daemon host: project registration, global
+		// config, accounts, and the handoff rails.
+		"/v1/RegisterProject",
+		"/v1/RebindProject",
+		"/v1/DeleteProject",
 		"/v1/SetConfigValue",
 		"/v1/UnsetConfigValue",
-		"/v1/DeleteProject",
-		"/v1/KillSession",
-		// W3.5: a task patch, trigger or restart can turn a prompt-delivery task
-		// into one that runs on the daemon host.
-		"/v1/UpdateTask",
-		"/v1/TriggerTask",
-		"/v1/RestartTask",
+		"/v1/GetConfig",
+		"/v1/ExplainConfig",
+		"/v1/ListAccounts",
+		"/v1/RegisterAccount",
+		"/v1/AccountLogin",
+		"/v1/CheckHost",
+		"/v1/ResetPushTrust",
+		"/v1/QuotaReport",
+		"/v1/HandoffStatus",
+		"/v1/HandoffReset",
+		"/v1/StartProposal",
+		// The streaming pane route: the scope admits only request/response RPC.
+		"/v1/Preview",
 	} {
 		assert.Falsef(t, sandboxAllowedPath(path), "%s must never be reachable with a sandbox credential", path)
 	}
@@ -132,19 +135,21 @@ func TestAuthGate_SandboxCredentialIsScopedAndRevocable(t *testing.T) {
 
 	assert.True(t, admits(gate, request("/v1/TestOnlyAdmitted", secret)),
 		"a sandbox credential must authorize a route its scope admits")
-	assert.False(t, admits(gate, request("/v1/SuggestSessionName", secret)),
-		"and must not authorize the route withdrawn as an activity oracle")
-	assert.False(t, admits(gate, request("/v1/DeliverPrompt", secret)),
-		"a sandbox credential must NOT reach DeliverPrompt")
-	// W3.5 admits SendPrompt and CreateSession at the gate; the handlers bound
-	// them to the owner's project (daemon/sandbox_scope.go), pinned by
-	// sandbox_scope_test.go.
+	assert.False(t, admits(gate, request("/v1/ListProjects", secret)),
+		"and must not authorize the route that returns the operator's project roots")
+	assert.False(t, admits(gate, request("/v1/ListDirectory", secret)),
+		"nor the one that walks the daemon's filesystem at a caller-named path")
+	// The session/tab/task route families are admitted at the gate under
+	// parity; the scoped handlers bind them to the owner's project
+	// (daemon/sandbox_scope.go), pinned by sandbox_scope_test.go.
 	assert.True(t, admits(gate, request("/v1/SendPrompt", secret)),
 		"SendPrompt is admitted at the gate and scoped to the project by its handler")
 	assert.True(t, admits(gate, request("/v1/CreateSession", secret)),
-		"CreateSession is admitted at the gate and bounded to a listed host by its handler")
-	assert.False(t, admits(gate, request("/v1/ListBackends", secret)),
-		"nor ListBackends, whose caller-supplied repo_path is a host path oracle")
+		"CreateSession is admitted at the gate and bound to the project by its handler")
+	assert.True(t, admits(gate, request("/v1/DeliverPrompt", secret)),
+		"DeliverPrompt is admitted — a sandbox task delivers like an operator's")
+	assert.True(t, admits(gate, request("/v1/ListBackends", secret)),
+		"ListBackends is admitted — its response is projected, not an oracle")
 
 	// The operator's own token is unaffected by any of this.
 	assert.True(t, admits(gate, request("/v1/DeliverPrompt", "operator-token")))
