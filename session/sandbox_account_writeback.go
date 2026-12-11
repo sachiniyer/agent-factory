@@ -158,8 +158,15 @@ func (w *sandboxWorkspace) readBackAccountFiles(dir string, timeout time.Duratio
 	// was read ("padding with zeros", exit 1) fails the whole read instead of
 	// arriving as a structurally valid archive (#5902). There is no limiter in the
 	// pipeline to mask it — the bound is enforced locally, as the stream is read.
+	// A symlinked credential path is excluded up front: [ -f ] follows it, so tar
+	// without -h would archive it as a TypeSymlink member, which readAccountArchive
+	// rejects whole — fail-closed for a hostile archive, but a single honest host
+	// symlink (a dotfile manager, a setup hook) would otherwise kill the entire
+	// reconcile pass every tick. Excluding it reads back as a per-file absence,
+	// which the per-file convergence logic handles, and a symlink member can then
+	// only come from a hostile sender, so the whole-archive refusal stays intact.
 	script := "cd " + shellQuote(dir) + " 2>/dev/null || exit 0; " +
-		"list=$(for f in " + strings.Join(quoted, " ") + "; do [ -f \"$f\" ] && printf '%s\\n' \"$f\"; done); " +
+		"list=$(for f in " + strings.Join(quoted, " ") + "; do [ -f \"$f\" ] && [ ! -L \"$f\" ] && printf '%s\\n' \"$f\"; done); " +
 		"[ -n \"$list\" ] || exit 0; printf '%s\\n' \"$list\" | tar -cf - -T -"
 	var out []byte
 	var err error
