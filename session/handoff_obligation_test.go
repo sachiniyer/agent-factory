@@ -89,6 +89,33 @@ func TestIdleEdgeDoesNotEndTheRunWhileAMissionIsOwed(t *testing.T) {
 	})
 }
 
+// A restart-restored PAUSED row reads started=false — the reattach pass skips
+// suspended rows on purpose — and the handoff gate's started check must not
+// refuse it before the caller's ensureRemoteAwake wake can rebind the runtime
+// the handoff moves (#5571 W11). The paused marker is the proof a runtime
+// exists to replace; an unstarted row WITHOUT it still refuses.
+func TestHandoffAdmitsARestoredPausedRow(t *testing.T) {
+	inst, err := NewInstance(InstanceOptions{Title: "paused", Path: t.TempDir(), Program: "claude"})
+	require.NoError(t, err)
+	inst.SetBackend(NewFakeBackend())
+	inst.SetStatusForTest(Running)
+	// started stays false — the daemon restart's reattach skipped this row.
+	inst.ReconcilePaused(&PausedData{Since: time.Now(), Reason: "idle for 10m"})
+
+	require.NoError(t, inst.ValidateRuntimeAction(RuntimeActionHandoff),
+		"a paused row's runtime is suspended on the host, not absent — the wake rebinds it")
+	require.NoError(t, inst.ValidateHandoffRuntimeAction("gemini", ""),
+		"the account-aware entry point admits it too")
+
+	// The same row without its marker is the plain not-running refusal.
+	unpaused, err := NewInstance(InstanceOptions{Title: "idle", Path: t.TempDir(), Program: "claude"})
+	require.NoError(t, err)
+	unpaused.SetBackend(NewFakeBackend())
+	unpaused.SetStatusForTest(Running)
+	require.ErrorContains(t, unpaused.ValidateRuntimeAction(RuntimeActionHandoff),
+		"is not running and cannot be handed off")
+}
+
 // A second handoff must not start while the first one's mission is unresolved:
 // SetPendingHandoffMission would overwrite the mission and its verdict, and
 // nothing else records that obligation. The op axis cannot carry this, because

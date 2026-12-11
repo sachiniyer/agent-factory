@@ -1125,6 +1125,72 @@ func TestWorkspaceTreeCPU_DepartedParentFoldCarriesTheDescendantOnce(t *testing.
 	}
 }
 
+// The same transfer traverses EVERY hop of the exit chain, not just two: a
+// shell reaping a nested build tree (make → submake → compiler, each waiting
+// on its child) folds the whole subtree into its charge at once, so the
+// descendant reconcile must climb the absorbed ancestors to the live counter
+// — stopping at the immediate grandparent leaves the compiler's own carry
+// standing on top of the transferred total (#5571 W11).
+//
+// PRE-FIX BEHAVIOR THIS REPRODUCES: the compiler's carry survives while the
+// shell's sampled charge already holds its fold, reading 202s where 102s of
+// work exists.
+func TestWorkspaceTreeCPU_NestedTransferReconcilesThroughTheWholeChain(t *testing.T) {
+	ledger := &TreeLedger{}
+	first := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
+		130: {PID: 130, PPID: 120, SID: 120, StartID: 13, Comm: "make"},
+		140: {PID: 140, PPID: 130, SID: 120, StartID: 14, Comm: "submake"},
+		150: {PID: 150, PPID: 140, SID: 120, StartID: 15, Comm: "cc1"},
+	}
+	entries := map[int]ProcClock{
+		120: {StartID: 12, CPU: time.Second},
+		130: {StartID: 13, CPU: time.Second},
+		140: {StartID: 14},
+		150: {StartID: 15, CPU: 100 * time.Second},
+	}
+	read := func(pid int) (ProcClock, error) {
+		c, ok := entries[pid]
+		if !ok {
+			return ProcClock{}, fmt.Errorf("pid %d is gone", pid)
+		}
+		return c, nil
+	}
+	total1, _, err := WorkspaceTreeCPU(first, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("first sample: %v", err)
+	}
+	if total1 != 102*time.Second {
+		t.Fatalf("first total = %v, want 102s", total1)
+	}
+
+	// make waits on submake, which waits on the compiler: the whole tree
+	// exits and the shell's wait() transfers make's entire 102s
+	// children-inclusive total. Every descendant's fold rode inside.
+	delete(entries, 130)
+	delete(entries, 140)
+	delete(entries, 150)
+	entries[120] = ProcClock{StartID: 12, CPU: 102 * time.Second, Kids: 102 * time.Second}
+	second := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
+	}
+	total2, _, err := WorkspaceTreeCPU(second, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("second sample: %v", err)
+	}
+	if total2 != 102*time.Second {
+		t.Fatalf("second total = %v, want 102s — the transferred subtree covers every descendant once", total2)
+	}
+	if e := ledger.Carried[TreeProcKey{PID: 150, StartID: 15}]; !e.Absorbed {
+		t.Fatal("the compiler's fold rode inside the whole absorbed chain — it must be absorbed")
+	}
+	if e := ledger.Carried[TreeProcKey{PID: 140, StartID: 14}]; !e.Absorbed {
+		t.Fatal("the submake's fold rode inside make's transferred total — it must be absorbed")
+	}
+}
+
 func TestWorkspaceTreeCPU_SiblingFoldIsNotTheDepartedParentsResidue(t *testing.T) {
 	ledger := &TreeLedger{}
 	first := map[int]Process{

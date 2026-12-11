@@ -201,8 +201,15 @@ func (v LifecycleView) refuseRuntimeAction(action RuntimeAction) runtimeActionRe
 		}
 		switch v.Liveness {
 		case LiveRunning, LiveReady, LiveLimitReached:
-			// A live, idle, or limit-parked agent has a runtime to replace.
-			if !v.Started {
+			// A live, idle, or limit-parked agent has a runtime to replace —
+			// and so does a PAUSED row: its runtime is suspended on the host,
+			// not absent, and the caller's ensureRemoteAwake wake rebinds it
+			// before the swap reaches the remote (#5571 W11). A restart-
+			// restored paused row reads started=false for exactly this
+			// reason — the reattach pass skips suspended rows on purpose —
+			// so gating on Started alone would refuse the only row shape a
+			// pause-aware handoff was built to move.
+			if !v.Started && !v.Paused {
 				return runtimeActionHandoffNotRunning
 			}
 		case LiveArchived:

@@ -476,31 +476,66 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 		// proven into a live counter may have ridden inside that
 		// transferred subtree total (a build waiting on its compiler before
 		// exiting posts the build's whole children-inclusive total into
-		// the reaper's charge). The only room such a fold could occupy is
-		// the counter's UNEXPLAINED growth — the window minus every claim
+		// the reaper's charge — and each hop of a shell→make→submake chain
+		// carries the next). The only room such a fold could occupy is the
+		// counter's UNEXPLAINED growth — the window minus every claim
 		// already attributed to direct children, this sample or earlier —
 		// so the claim draws on the same KidsClaimed ledger: charging it
 		// against the parent's raw growth would let a SIBLING's fold stand
 		// in as the residue and silently lose a child that died under a
 		// different reaper. A pool that cannot cover the child leaves it
 		// carried — an unproven nested fold still counts once.
+		depSet := make(map[TreeProcKey]bool, len(departed))
+		for _, k := range departed {
+			depSet[k] = true
+		}
+		depDepth := func(key TreeProcKey) int {
+			// Parents ahead of their descendants: a child's chain-walk only
+			// climbs ABSORBED ancestors, so a hop settled inside this same
+			// pass must already be marked when the child reaches it.
+			n := 0
+			seen := map[TreeProcKey]bool{}
+			for cur := ledger.Carried[key].Parent; depSet[cur] && !seen[cur]; {
+				seen[cur] = true
+				n++
+				cur = ledger.Carried[cur].Parent
+			}
+			return n
+		}
+		sort.SliceStable(departed, func(a, b int) bool {
+			return depDepth(departed[a]) < depDepth(departed[b])
+		})
 		for _, key := range departed {
 			e := ledger.Carried[key]
-			pe, ok := ledger.Carried[e.Parent]
-			if !ok || !pe.Absorbed {
-				continue
+			// Climb the chain of ABSORBED ancestors to the live counter
+			// their folds posted into — the transfer traverses as many
+			// ancestry edges as the exit chain is deep, so the proof is the
+			// TOP hop's pool, not the immediate grandparent's.
+			seen := map[TreeProcKey]bool{e.Parent: true}
+			for cur := e.Parent; ; {
+				pe, ok := ledger.Carried[cur]
+				if !ok || !pe.Absorbed {
+					break // the fold never traveled a counted counter
+				}
+				if _, live := memberClock[pe.Parent]; !live {
+					cur = pe.Parent
+					if !seen[cur] {
+						seen[cur] = true
+						continue
+					}
+					break
+				}
+				gc := memberClock[pe.Parent]
+				ge := ledger.Carried[pe.Parent]
+				if gc.Kids-ge.KidsClaimedBase-ge.KidsClaimed >= e.CPU {
+					ge.KidsClaimed += e.CPU
+					ledger.Carried[pe.Parent] = ge
+					e.Absorbed = true
+					ledger.Carried[key] = e
+					total -= e.CPU
+				}
+				break
 			}
-			gc, live := memberClock[pe.Parent]
-			ge, gok := ledger.Carried[pe.Parent]
-			if !live || !gok ||
-				gc.Kids-ge.KidsClaimedBase-ge.KidsClaimed < e.CPU {
-				continue
-			}
-			ge.KidsClaimed += e.CPU
-			ledger.Carried[pe.Parent] = ge
-			e.Absorbed = true
-			ledger.Carried[key] = e
-			total -= e.CPU
 		}
 	}
 	return total, members, nil

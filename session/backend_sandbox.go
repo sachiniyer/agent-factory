@@ -299,7 +299,17 @@ type sandboxProvisioner struct {
 	// re-dialing — without touching stopped, which must stay one-way because a
 	// stopped provisioner may already have been reaped. resumeTransport lifts
 	// it so the reattach can re-dial. Guarded by reapMu.
-	paused bool
+	//
+	// pausedCh is the generation token the flag alone cannot be: a supervisor
+	// asleep in re-dial backoff would wake after resume lifted the flag and
+	// spawn against the NEW supervisor's generation — two live supervisors,
+	// one provisioner. suspendTransport closes the channel the incumbent
+	// captured and nils it; every gate that supervisor passes — the backoff
+	// select, the loop top, the spawn gate — reads its OWN capture and exits
+	// on close even once paused reads false again. pausedChanLocked builds
+	// the next generation's channel lazily, like stoppedCh.
+	paused   bool
+	pausedCh chan struct{}
 
 	// runCtx, when set, parents every command Run starts, so cancelling it kills
 	// the ssh process group. nil means context.Background (a create, which must
