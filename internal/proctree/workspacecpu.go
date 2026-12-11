@@ -102,13 +102,17 @@ type TreeLedger struct {
 // absorbed children already charged against this parent's member-loop
 // reaped-children counter. A fold budget spent by an earlier sample must
 // stay spent — resetting it lets the same Kids growth cover a second
-// sibling whose fold is not in the charge at all.
+// sibling whose fold is not in the charge at all. KidsClaimedBase is the
+// baseline horizon those claims were measured against: the residue check
+// and the spent amount must share one domain, so the window reaches back
+// to the oldest baseline any claim — earlier or current — used.
 type CarriedCPU struct {
-	CPU         time.Duration
-	Parent      TreeProcKey
-	ParentKids  time.Duration
-	Absorbed    bool
-	KidsClaimed time.Duration
+	CPU             time.Duration
+	Parent          TreeProcKey
+	ParentKids      time.Duration
+	Absorbed        bool
+	KidsClaimed     time.Duration
+	KidsClaimedBase time.Duration
 }
 
 // TreeProcKey pins a carried contribution to one process lifetime: a pid
@@ -269,10 +273,11 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 				parent = TreeProcKey{PID: p.PPID}
 			}
 			ledger.Carried[key] = CarriedCPU{
-				CPU:         m.CPU,
-				Parent:      parent,
-				ParentKids:  memberClock[parent].Kids,
-				KidsClaimed: ledger.Carried[key].KidsClaimed,
+				CPU:             m.CPU,
+				Parent:          parent,
+				ParentKids:      memberClock[parent].Kids,
+				KidsClaimed:     ledger.Carried[key].KidsClaimed,
+				KidsClaimedBase: ledger.Carried[key].KidsClaimedBase,
 			}
 			if p.SID > 0 && p.SID != server.SID && p.SID != agentSID {
 				ledger.SIDs[p.SID] = struct{}{}
@@ -382,8 +387,17 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 					minBase = b
 				}
 			}
+			pe := ledger.Carried[parent]
+			// Prior claims were measured against the baseline floor of THEIR
+			// settle — the residue check and the spent amount must share one
+			// domain, so the window reaches back to the oldest baseline any
+			// claim used. Without that horizon a second generation's claim
+			// would spend counter growth that is only new to ITS baseline.
+			if pe.KidsClaimed > 0 && pe.KidsClaimedBase < minBase {
+				minBase = pe.KidsClaimedBase
+			}
 			window -= minBase
-			attributed := ledger.Carried[parent].KidsClaimed
+			attributed := pe.KidsClaimed
 			for _, k := range sorted {
 				e := ledger.Carried[k]
 				if memberClock[parent].Kids-e.ParentKids >= e.CPU && attributed+e.CPU <= window {
@@ -392,8 +406,8 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 				}
 				total += e.CPU
 			}
-			pe := ledger.Carried[parent]
 			pe.KidsClaimed = attributed
+			pe.KidsClaimedBase = minBase
 			ledger.Carried[parent] = pe
 		}
 	}

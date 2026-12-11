@@ -180,7 +180,19 @@ func (m *Manager) WebTabTarget(sessionID, tabID string) (webTabTarget, error) {
 	// (#5571 W11). The wake gates inside relayTransport/remoteEditorTarget
 	// only see rows that get this far.
 	if instance.IsHookRemote() {
-		if err := m.ensureRemoteAwake(repoID, instance); err != nil {
+		// The wake is synchronous — the tab lookup below depends on it —
+		// but it must still be visible to drainDaemon: a shutdown racing
+		// the resume could take its terminal checkpoint while this handler
+		// rebuilds a tunnel and persists the row, and the provider script
+		// outlives the daemon itself. Register just the wake portion as a
+		// background mutation — the proxy connection that follows is
+		// long-lived and must not hold the drain open (#5571 W11).
+		if _, ok := m.beginBackgroundMutation(); !ok {
+			return webTabTarget{}, fmt.Errorf("session %q is paused and the daemon is shutting down; cannot resume it", sessionID)
+		}
+		err := m.ensureRemoteAwake(repoID, instance)
+		m.backgroundMutationWG.Done()
+		if err != nil {
 			return webTabTarget{}, err
 		}
 	}

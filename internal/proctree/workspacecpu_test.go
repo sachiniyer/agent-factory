@@ -845,3 +845,100 @@ func TestWorkspaceTreeCPU_FoldBudgetPersistsAcrossSamples(t *testing.T) {
 		t.Fatal("140's fold is proven — it must still be marked absorbed")
 	}
 }
+
+// Generations of children under one long-lived parent: an earlier absorbed
+// child leaves KidsClaimed spent against ITS baseline horizon — a newer
+// child's larger ParentKids baseline must not shrink the residue window
+// below what the prior claims already used, or the new child's fold is
+// credited on top of a charge that already contains it (#5571 W11).
+//
+// Repro: 130's fold is absorbed on sample 2; the fresh 140 child is sampled
+// live on sample 3 (baseline Kids=100) and reaped before sample 4's member
+// read (Kids=200, both folds inside). The window must span back to the
+// prior claim's baseline — 200, not the 100 the new baseline alone would
+// leave — so 140 is covered rather than double-counted.
+//
+// PRE-FIX BEHAVIOR THIS REPRODUCES: the window excluded the prior claims'
+// baseline domain, so 140 was credited again — totals ran 300 → 400 → 550
+// for 300 → 350 → 450 of real work, and the phantom's disappearance later
+// cancels genuine growth.
+func TestWorkspaceTreeCPU_GenerationFoldsShareOneBudgetDomain(t *testing.T) {
+	ledger := &TreeLedger{}
+	first := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
+		130: {PID: 130, PPID: 120, SID: 120, StartID: 13, Comm: "cc1"},
+		150: {PID: 150, PPID: 100, SID: 150, StartID: 15, Comm: "sh"},
+	}
+	entries := map[int]ProcClock{
+		120: {StartID: 12, CPU: 50 * time.Second},
+		130: {StartID: 13, CPU: 100 * time.Second},
+		150: {StartID: 15, CPU: 50 * time.Second},
+	}
+	read := func(pid int) (ProcClock, error) {
+		c, ok := entries[pid]
+		if !ok {
+			return ProcClock{}, fmt.Errorf("pid %d is gone", pid)
+		}
+		return c, nil
+	}
+	total1, _, err := WorkspaceTreeCPU(first, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("first sample: %v", err)
+	}
+	if total1 != 200*time.Second {
+		t.Fatalf("first total = %v, want 200s", total1)
+	}
+
+	// Sample 2: 130 exits and is reaped — its fold sits inside the member
+	// read (Kids=100) and is absorbed, spending that part of the counter.
+	delete(entries, 130)
+	entries[120] = ProcClock{StartID: 12, CPU: 150 * time.Second, Kids: 100 * time.Second}
+	second := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
+		150: {PID: 150, PPID: 100, SID: 150, StartID: 15, Comm: "sh"},
+	}
+	total2, _, err := WorkspaceTreeCPU(second, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("second sample: %v", err)
+	}
+	if total2 != 200*time.Second {
+		t.Fatalf("second total = %v, want 200s", total2)
+	}
+
+	// Sample 3: the next generation arrives — 140 is live-sampled with the
+	// parent's Kids already at 100, so its baseline is 100, not 0.
+	entries[140] = ProcClock{StartID: 14, CPU: 100 * time.Second}
+	third := map[int]Process{
+		100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+		120: {PID: 120, PPID: 100, SID: 120, StartID: 12, Comm: "sh"},
+		140: {PID: 140, PPID: 120, SID: 120, StartID: 14, Comm: "cc2"},
+		150: {PID: 150, PPID: 100, SID: 150, StartID: 15, Comm: "sh"},
+	}
+	total3, _, err := WorkspaceTreeCPU(third, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("third sample: %v", err)
+	}
+	if total3 != 300*time.Second {
+		t.Fatalf("third total = %v, want 300s", total3)
+	}
+
+	// Sample 4: 140 exits and is reaped BEFORE the member read — the sampled
+	// charge (Kids=200) already contains BOTH folds. The budget's baseline
+	// domain must reach back to the prior claim's floor so 140's 100s is
+	// covered, not credited on top.
+	delete(entries, 140)
+	entries[120] = ProcClock{StartID: 12, CPU: 250 * time.Second, Kids: 200 * time.Second}
+	entries[150] = ProcClock{StartID: 15, CPU: 150 * time.Second}
+	total4, _, err := WorkspaceTreeCPU(second, 100, 7, 10, ledger, read)
+	if err != nil {
+		t.Fatalf("fourth sample: %v", err)
+	}
+	if total4 != 400*time.Second {
+		t.Fatalf("fourth total = %v, want 400s — parent 250 (both folds inside) + working sibling 150; 140's fold must not be counted again", total4)
+	}
+	if e := ledger.Carried[TreeProcKey{PID: 140, StartID: 14}]; !e.Absorbed {
+		t.Fatal("140's fold is proven inside the sampled charge — it must be absorbed")
+	}
+}
