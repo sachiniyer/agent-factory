@@ -27,19 +27,19 @@ import (
 
 // The scope table, pinned exactly. A route joins it only by a deliberate edit
 // here AND an owner constraint in sandboxConstrainedRoutes. Under parity the
-// table is the session, tab and task route families a local agent's af
+// table is the session, tab, task and mail route families a local agent's af
 // reaches; what stays out is every route that is operator authority by nature
-// (accounts, config, the project registry, proposals, mail, daemon state).
+// (accounts, config, the project registry, proposals, daemon state).
 func TestSandboxScopeTableIsPinned(t *testing.T) {
 	want := []string{
-		"/v1/AddTask", "/v1/ArchiveSession", "/v1/CloseTab", "/v1/ConfirmHandoffDelivery",
-		"/v1/CreateSession", "/v1/CreateTab", "/v1/DeliverPrompt", "/v1/GitCredential",
-		"/v1/HandoffSession", "/v1/HandoffSessionV2", "/v1/KillSession", "/v1/ListBackends",
-		"/v1/ListOnComplete", "/v1/ListPrograms", "/v1/ListTasks", "/v1/PreviewSession",
-		"/v1/PruneSessions", "/v1/RemoveTask", "/v1/RenameTab", "/v1/ReorderTab",
-		"/v1/RestartTask", "/v1/RestoreArchived", "/v1/RestoreSession", "/v1/ResumeFromLimit",
-		"/v1/SendPrompt", "/v1/SetAttention", "/v1/SetConversation", "/v1/Snapshot",
-		"/v1/SuggestSessionName", "/v1/TriggerTask", "/v1/UpdateTask",
+		"/v1/AddTask", "/v1/ArchiveSession", "/v1/CheckMail", "/v1/CloseTab", "/v1/ConfirmHandoffDelivery",
+		"/v1/CreateSession", "/v1/CreateTab", "/v1/DeliverPrompt", "/v1/FinishDispatch", "/v1/GetMail",
+		"/v1/GitCredential", "/v1/HandoffSession", "/v1/HandoffSessionV2", "/v1/KillSession", "/v1/ListBackends",
+		"/v1/ListMail", "/v1/ListOnComplete", "/v1/ListPrograms", "/v1/ListTasks", "/v1/PreviewSession",
+		"/v1/PruneSessions", "/v1/RemoveTask", "/v1/RenameTab", "/v1/ReorderTab", "/v1/RestartTask",
+		"/v1/RestoreArchived", "/v1/RestoreSession", "/v1/ResumeFromLimit", "/v1/SendMail", "/v1/SendPrompt",
+		"/v1/SetAttention", "/v1/SetConversation", "/v1/Snapshot", "/v1/SuggestSessionName", "/v1/TriggerTask",
+		"/v1/UpdateTask",
 	}
 	var got []string
 	for path := range sandboxAllowedPaths {
@@ -65,8 +65,6 @@ func TestSandboxScopeTableIsPinned(t *testing.T) {
 		"/v1/DetachProposal", "/v1/AddProposalDoc", "/v1/RemoveProposalDoc",
 		"/v1/ReadProposalDoc", "/v1/SaveProposalDoc", "/v1/WriteProposalDoc",
 		"/v1/PullProposalChanges", "/v1/CheckpointProposal",
-		// Mail and dispatch: the operator's message bus.
-		"/v1/SendMail", "/v1/CheckMail", "/v1/ListMail", "/v1/GetMail", "/v1/FinishDispatch",
 		// Handoff admin, streaming previews, daemon lifecycle and poll leases.
 		"/v1/HandoffStatus", "/v1/HandoffReset", "/v1/Preview", "/v1/WorkspaceFacts",
 		"/v1/PauseStatusPoll", "/v1/ResumeStatusPoll", "/v1/health",
@@ -100,6 +98,10 @@ func newScopeFixture(t *testing.T) *scopeFixture {
 	// reaches provision through session.New — keep them on the fake backend so
 	// a parity test can exercise the auto-create path without touching tmux.
 	installInstantBackend(t)
+	// The fixture's manager serves like a running daemon: the mail handlers'
+	// requireManagerReady gate is real, and a not-ready fixture would answer
+	// every route with the startup refusal instead of exercising it.
+	mgr.readyOnce.Do(func() { close(mgr.ready) })
 	const repoB = "zz-other-project-0001"
 
 	backends := map[string]string{}
@@ -258,6 +260,11 @@ func TestSandboxScope_SnapshotResolvesPendingCallerAndFlagsGone(t *testing.T) {
 		"add a task":        {"/v1/AddTask", `{"task":{"prompt":"p","cron_expr":"* * * * *","target_session":"peer"}}`},
 		"list tasks":        {"/v1/ListTasks", `{}`},
 		"remove a task":     {"/v1/RemoveTask", `{"id":"t-x"}`},
+		"send mail":         {"/v1/SendMail", `{"to":"peer","body":"x"}`},
+		"check mail":        {"/v1/CheckMail", `{}`},
+		"list mail":         {"/v1/ListMail", `{}`},
+		"get mail":          {"/v1/GetMail", `{"id":"x"}`},
+		"finish a dispatch": {"/v1/FinishDispatch", `{"type":"done"}`},
 	} {
 		code, out := f.call(t, pendingSecret, tc[0], tc[1])
 		assert.Containsf(t, out, scopeRefusal,
@@ -627,7 +634,7 @@ func TestSandboxScope_DeniedRoutesNeverReachAHandler(t *testing.T) {
 	for _, path := range []string{
 		"/v1/GetConfig", "/v1/SetConfigValue", "/v1/ListAccounts", "/v1/RegisterAccount", "/v1/AccountLogin",
 		"/v1/ListProjects", "/v1/ListDirectory", "/v1/RegisterProject", "/v1/DeleteProject",
-		"/v1/StartProposal", "/v1/SendMail", "/v1/QuotaReport", "/v1/ResetPushTrust",
+		"/v1/StartProposal", "/v1/QuotaReport", "/v1/ResetPushTrust",
 	} {
 		code, _ := f.call(t, f.secret, path, `{}`)
 		assert.Equalf(t, http.StatusUnauthorized, code, "%s must be refused at the gate for a sandbox credential", path)

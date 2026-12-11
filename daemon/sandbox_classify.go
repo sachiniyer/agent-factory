@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/sachiniyer/agent-factory/apiproto"
+	"github.com/sachiniyer/agent-factory/mail"
 	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/task"
 )
@@ -139,6 +140,23 @@ var sandboxStringClasses = map[reflect.Type]map[string]fieldSpec{
 		"username": closedVocab("GitHub's fixed token username"),
 		"password": fieldSpec{class: classCredential},
 	},
+	// Mail (#8235 PR 7). A stored message is caller text end to end — the
+	// sender chose to, subject, body, reply_to, payload and the recipients;
+	// `from` is stamped but only ever repeats a session's caller-chosen title
+	// (or "human"). Ids and the type enum are the closed vocabularies. payload
+	// is a json.RawMessage — the class applies to its whole decoded subtree.
+	reflect.TypeFor[mail.Message](): {
+		"id": closedVocab("mail message id"), "type": closedVocab("mail type enum"),
+		"from": callerText, "to": callerText, "recipients": callerText,
+		"subject": callerText, "body": callerText, "reply_to": callerText, "payload": callerText,
+	},
+	reflect.TypeFor[SendMailResponse](): {
+		"id": closedVocab("mail message id"), "to": callerText, "from": callerText, "recipients": callerText,
+	},
+	reflect.TypeFor[FinishDispatchResponse](): {
+		"id": closedVocab("mail message id"), "to": callerText, "from": callerText,
+		"recipients": callerText, "reply_to": closedVocab("mail message id"),
+	},
 	// --- parity verbs -----------------------------------------------------------
 	// A branch af does not own, left in the repo by a kill/restore: a branch name
 	// is caller text, like the projected row's branch.
@@ -260,6 +278,11 @@ var sandboxResponseTypes = map[string]reflect.Type{
 	"/v1/UpdateTask":             reflect.TypeFor[UpdateTaskResponse](),
 	"/v1/TriggerTask":            reflect.TypeFor[TriggerTaskResponse](),
 	"/v1/RestartTask":            reflect.TypeFor[RestartTaskResponse](),
+	"/v1/SendMail":               reflect.TypeFor[SendMailResponse](),
+	"/v1/CheckMail":              reflect.TypeFor[CheckMailResponse](),
+	"/v1/ListMail":               reflect.TypeFor[ListMailResponse](),
+	"/v1/GetMail":                reflect.TypeFor[GetMailResponse](),
+	"/v1/FinishDispatch":         reflect.TypeFor[FinishDispatchResponse](),
 }
 
 // jsonField is one JSON-visible field of a struct type, with the struct type that

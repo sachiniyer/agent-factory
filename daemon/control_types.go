@@ -160,6 +160,61 @@ type KillSessionRequest struct {
 	// but is never sent to the daemon, so the request shape exposes no
 	// misleading "safer kill" knob. Use ArchiveSession to keep a session
 	// restorable instead.
+	//
+	// The #8265 record-only escape hatch is deliberately NOT a flag on this
+	// request: a flag is silently ignored by a daemon that predates it, and a
+	// caller asking for "nothing on disk" would get a REAL kill — the exact
+	// opposite of the contract. It is its own method, ForgetSessionRecord, so
+	// a pre-flag daemon answers method-not-found instead of tearing the
+	// session down (the same argument as RebindProjectGuarded, #4822).
+}
+
+// ForgetSessionRecordRequest is the `af sessions kill --forget-record` verb
+// (#8265): drop af's session record — the instance row, tombstone, and the
+// kill-retry/needs-operator bookkeeping — and NOTHING on disk (no delete, move
+// or `git worktree remove`; no branch deletion; no registration change). Only
+// rows af cannot otherwise kill are eligible: the needs-operator mark,
+// tombstoned or archived rows whose kill refuses on worktree identity, and
+// lost or dead rows. Live rows and rows a plain kill settles are refused —
+// the verb is never a lazy kill. Only the CLI sends it.
+type ForgetSessionRecordRequest struct {
+	Title  string `json:"title"`
+	RepoID string `json:"repo_id"`
+	// ID is the session's stable id; see KillSessionRequest.ID. The ghost rows
+	// this verb serves are reachable only by stable id — refresh refuses to
+	// materialize them — so the daemon falls back to an on-disk scan.
+	ID string `json:"id"`
+}
+
+// ForgetSessionRecordResponse reports the forget's left-in-place detail.
+type ForgetSessionRecordResponse struct {
+	OK bool `json:"ok"`
+	// ForgetRecord carries the left-in-place report: the workspace the record
+	// drop did not touch, the occupant observed there, and the contract note.
+	ForgetRecord *ForgetRecordInfo `json:"forget_record,omitempty"`
+	MutationOutcome
+}
+
+// ForgetRecordInfo reports what a `kill --forget-record` left behind: the
+// workspace path it did not touch, the occupant the verdict observed there
+// (a checked-out branch, or "unregistered"), and the note that states the
+// contract. Detail carries the refusal that established eligibility. For an
+// off-box row the workspace lives on its runtime: Host names the listed host
+// it was placed on and Backend the runtime type, while WorkspacePath is the
+// workspace directory ON THAT HOST (empty when the runtime keeps none af can
+// name — a docker container's filesystem) — never the daemon's local project
+// checkout (#8286 Codex). TmuxSessions lists the recorded tmux handles the
+// drop probed before running — every one answered not-live, or the forget
+// would have refused (#8286 review P2-2). A remote row's handles live on its
+// host's tmux server, which af does not probe — they are not listed.
+type ForgetRecordInfo struct {
+	WorkspacePath string   `json:"workspace_path"`
+	Host          string   `json:"host,omitempty"`
+	Backend       string   `json:"backend,omitempty"`
+	Occupant      string   `json:"occupant"`
+	TmuxSessions  []string `json:"tmux_sessions,omitempty"`
+	Note          string   `json:"note"`
+	Detail        string   `json:"detail,omitempty"`
 }
 
 type KillSessionResponse struct {

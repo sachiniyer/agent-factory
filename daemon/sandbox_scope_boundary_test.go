@@ -161,6 +161,23 @@ func TestSandboxScope_NoResponseCarriesTheDaemonHostLayout(t *testing.T) {
 			`{"id":"t-foreign","expect":{"enforce":true,"project_path":""}}`,
 			`{"id":"` + mine.ID + `","expect":{"enforce":true,"project_path":""}}`,
 		},
+		// Mail: the bound session is the caller. A claim naming another session
+		// or project is replaced by the owner; naming a sender is refused.
+		"/v1/SendMail": {
+			`{"to":"peer","subject":"s","body":"hi"}`,
+			`{"to":"peer","body":"hi","from":"ghost"}`,
+			`{"to":"foreign","body":"hi"}`,
+			`{"to":"peer","body":"hi","session_id":"` + f.other.ID + `","repo_id":"` + f.repoB + `"}`,
+			`{"to":"human","body":"hi"}`,
+		},
+		"/v1/CheckMail": {`{}`, `{"peek":true}`, `{"wait_ms":50}`, `{"session_id":"` + f.other.ID + `","repo_id":"` + f.repoB + `"}`},
+		"/v1/ListMail":  {`{}`, `{"to":"me"}`, `{"to":"peer"}`, `{"to":"` + otherPath + `"}`},
+		"/v1/GetMail":   {`{"id":"no-such-id"}`, `{"id":"no-such-id","session_id":"` + f.other.ID + `"}`},
+		"/v1/FinishDispatch": {
+			`{"type":"done","summary":"shipped"}`,
+			`{"type":"bogus"}`,
+			`{"type":"done","session_id":"` + f.other.ID + `","repo_id":"` + f.repoB + `"}`,
+		},
 	}
 
 	// Completeness: a route admitted to the scope without a row here fails, so the
@@ -316,6 +333,11 @@ var requestTypes = map[string]reflect.Type{
 	"/v1/RestartTask":            reflect.TypeFor[RestartTaskRequest](),
 	"/v1/RemoveTask":             reflect.TypeFor[RemoveTaskRequest](),
 	"/v1/GitCredential":          reflect.TypeFor[GitCredentialRequest](),
+	"/v1/SendMail":               reflect.TypeFor[SendMailRequest](),
+	"/v1/CheckMail":              reflect.TypeFor[CheckMailRequest](),
+	"/v1/ListMail":               reflect.TypeFor[ListMailRequest](),
+	"/v1/GetMail":                reflect.TypeFor[GetMailRequest](),
+	"/v1/FinishDispatch":         reflect.TypeFor[FinishDispatchRequest](),
 }
 
 // stringFieldPaths lists the JSON path of every settable string field of t,
@@ -434,6 +456,11 @@ func TestSandboxScope_ResponsesDoNotDependOnCallerInputMembership(t *testing.T) 
 		"/v1/RemoveTask":  {{"own task", map[string]any{"id": "t-mine"}}},
 		"/v1/GitCredential": {{"own origin", map[string]any{
 			"protocol": "https", "host": "github.com", "path": "owner/repo.git"}}},
+		"/v1/SendMail":       {{"to a peer", map[string]any{"to": "peer", "body": "hi"}}},
+		"/v1/CheckMail":      {{"empty", map[string]any{}}},
+		"/v1/ListMail":       {{"empty", map[string]any{}}},
+		"/v1/GetMail":        {{"missing id", map[string]any{"id": "no-such-id"}}},
+		"/v1/FinishDispatch": {{"done", map[string]any{"type": "done"}}},
 	}
 	for _, host := range []string{"", "h1"} {
 		for _, backend := range []string{"", "ssh", "local", "docker", "sandbox"} {
@@ -456,6 +483,10 @@ func TestSandboxScope_ResponsesDoNotDependOnCallerInputMembership(t *testing.T) 
 
 	stamp := regexp.MustCompile(`\d{4}-\d{2}-\d{2}T[0-9:.+\-Z]+`)
 	hexish := regexp.MustCompile(`[0-9a-f]{8,}`)
+	// Mail ids are ULIDs (mail/id.go): 26 chars from a digits+uppercase
+	// alphabet, leading char 0-7 — a new one per stored message, so successful
+	// send/finish answers need it normalized too.
+	ulid := regexp.MustCompile(`[0-7][0-9A-HJKMNP-TVWXYZ]{25}`)
 	clock := regexp.MustCompile(`"operation_clock_ms":\d+`)
 	ordinal := regexp.MustCompile(`"ordinal":\d+`)
 	normalize := func(out, guess string) string {
@@ -469,7 +500,7 @@ func TestSandboxScope_ResponsesDoNotDependOnCallerInputMembership(t *testing.T) 
 		// not answers about the guess.
 		out = clock.ReplaceAllString(out, `"operation_clock_ms":0`)
 		out = ordinal.ReplaceAllString(out, `"ordinal":0`)
-		return hexish.ReplaceAllString(out, "<hex>")
+		return hexish.ReplaceAllString(ulid.ReplaceAllString(out, "<U>"), "<hex>")
 	}
 	// A call that mutates — a kill consuming the peer, an update rewriting
 	// t-mine, a removal deleting it — must not leak into the next guess's
@@ -604,6 +635,36 @@ func TestSandboxScope_StoreThenReadDoesNotDependOnMembership(t *testing.T) {
 		}
 	}
 	require.Greater(t, checked, 40, "the store-then-read matrix shrank unexpectedly (%d cases)", checked)
+
+	// Mail is a write/read pair too (#8235 PR 7): subject, body and payload are
+	// stored by the send and read back by list and get, so they come back
+	// verbatim whether or not the text is in the host layout — and a caller's
+	// payload KEYS are caller text too: scrubbing a layout-shaped key would
+	// corrupt the payload and oracle the layout (Codex on PR 7).
+	for _, guess := range []string{guessA, guessB} {
+		code, out := f.call(t, f.secret, "/v1/SendMail",
+			`{"to":"me","subject":"`+guess+`","body":"`+guess+`","payload":{"k":"`+guess+`"}}`)
+		require.Equalf(t, http.StatusOK, code, "the carrier send must succeed: %s", out)
+		_, list := f.call(t, f.secret, "/v1/ListMail", `{}`)
+		assert.Contains(t, list, guess, "stored subject/body/payload come back as supplied")
+		var env struct {
+			Data struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(out), &env))
+		_, got := f.call(t, f.secret, "/v1/GetMail", `{"id":"`+env.Data.ID+`"}`)
+		assert.Contains(t, got, guess, "and so does the single-message read")
+
+		// The guess appears ONLY as a payload object key — the read can
+		// contain it at all only if keys come back verbatim.
+		code, out = f.call(t, f.secret, "/v1/SendMail",
+			`{"to":"me","subject":"s","body":"b","payload":{"`+guess+`":1}}`)
+		require.Equalf(t, http.StatusOK, code, "the key carrier send must succeed: %s", out)
+		require.NoError(t, json.Unmarshal([]byte(out), &env))
+		_, got = f.call(t, f.secret, "/v1/GetMail", `{"id":"`+env.Data.ID+`"}`)
+		assert.Contains(t, got, guess, "a payload's own keys come back verbatim")
+	}
 	assert.Emptyf(t, scrubHits(), "the backstop scrub changed a success body: the projection or the classification let a layout-shaped string through")
 
 	// The one daemon-composed string that can embed caller text, a delivery alarm,
@@ -695,7 +756,10 @@ func TestSandboxStringFieldsAreAllClassified(t *testing.T) {
 				assert.Emptyf(t, spec.vocab, "%s.%s names a vocabulary but is not classDaemon", owner.Name(), name)
 			}
 			f, ok := fields[name]
-			assert.Truef(t, ok && isStringKind(f.typ), "sandboxStringClasses names %s.%s, which is not a string field", owner.Name(), name)
+			// A class on a json.RawMessage field applies to its whole decoded
+			// subtree (mail.Message.payload), so a RawMessage is classable too.
+			assert.Truef(t, ok && (isStringKind(f.typ) || f.typ == reflect.TypeFor[json.RawMessage]()),
+				"sandboxStringClasses names %s.%s, which is not a string or raw-JSON field", owner.Name(), name)
 		}
 	}
 }

@@ -17,10 +17,11 @@ import (
 )
 
 var (
-	sessionsPruneAllFlag      bool
-	sessionsPruneOlderThanStr string
-	sessionsPruneApplyFlag    bool
-	sessionsPruneYesFlag      bool
+	sessionsPruneAllFlag          bool
+	sessionsPruneOlderThanStr     string
+	sessionsPruneApplyFlag        bool
+	sessionsPruneYesFlag          bool
+	sessionsPruneForgetRecordFlag bool
 
 	// pruneStdinIsTTY and pruneConfirmIn are seams for the confirmation prompt.
 	pruneStdinIsTTY           = func() bool { return term.IsTerminal(int(os.Stdin.Fd())) }
@@ -61,6 +62,13 @@ archives whose move is incomplete, and worktrees still holding uncommitted or
 ignored files are skipped with their reasons. A session whose origin
 repository is gone is refused too: the archived tree may be the work's last
 copy, so it is reported, not counted reclaimable.
+
+--forget-record marks the skips taken on IDENTITY grounds — the occupant at
+the recorded archive path is not provably the session's. On a dry run it only
+marks them ("forgettable": true). With --apply those rows' af records are
+dropped while their directories are left in place, and the run lists them
+under "forgotten" — the prune counterpart of 'af sessions kill
+--forget-record' (#8265).
 
 Bytes are ALLOCATED disk space, not apparent file size — sparse holes and
 hard links whose other end lives outside the tree are not counted. It is an
@@ -104,9 +112,10 @@ refuses with guidance; pass --daemon-url or start af first.`,
 		}
 
 		req := daemon.PruneSessionsRequest{
-			RepoID:    repoID,
-			All:       sessionsPruneAllFlag,
-			OlderThan: sessionsPruneOlderThanStr,
+			RepoID:       repoID,
+			All:          sessionsPruneAllFlag,
+			OlderThan:    sessionsPruneOlderThanStr,
+			ForgetRecord: sessionsPruneForgetRecordFlag,
 		}
 		resp, err := pruneSessionsViaDaemon(req)
 		if err == nil && sessionsPruneApplyFlag {
@@ -139,16 +148,21 @@ refuses with guidance; pass --daemon-url or start af first.`,
 // listed (Only) — never re-scanned into something larger.
 func applyPrunePlan(cmd *cobra.Command, req daemon.PruneSessionsRequest, plan daemon.PruneSessionsResponse) (daemon.PruneSessionsResponse, error) {
 	// An interrupted prune is part of the plan: apply finishes it from its durable
-	// intent, whatever age the row now reads as.
-	var interrupted []daemon.PruneSkippedEntry
+	// intent, whatever age the row now reads as. So is a forgettable skip:
+	// --forget-record drops those rows' records on the apply.
+	var interrupted, forgettable []daemon.PruneSkippedEntry
 	for _, sk := range plan.Skipped {
 		if sk.Interrupted {
 			interrupted = append(interrupted, sk)
 		}
+		if req.ForgetRecord && sk.Forgettable {
+			forgettable = append(forgettable, sk)
+		}
 	}
-	if len(plan.Candidates) == 0 && len(interrupted) == 0 {
-		// Nothing to delete: report the plan (and why every session was skipped)
-		// without asking for a confirmation that would guard nothing.
+	if len(plan.Candidates) == 0 && len(interrupted) == 0 && len(forgettable) == 0 {
+		// Nothing to delete or forget: report the plan (and why every session
+		// was skipped) without asking for a confirmation that would guard
+		// nothing.
 		return plan, nil
 	}
 	if !sessionsPruneYesFlag {
@@ -163,23 +177,34 @@ func applyPrunePlan(cmd *cobra.Command, req daemon.PruneSessionsRequest, plan da
 		for _, sk := range interrupted {
 			_, _ = fmt.Fprintf(out, "  %s  (finish an interrupted prune)\n", sk.Title)
 		}
+		for _, sk := range forgettable {
+			_, _ = fmt.Fprintf(out, "  %s  (forget af's record only — its directory is left in place)\n", sk.Title)
+		}
 		_, _ = fmt.Fprint(out, "Delete them? [y/N] ")
 		line, _ := bufio.NewReader(pruneConfirmIn).ReadString('\n')
 		if a := strings.ToLower(strings.TrimSpace(line)); a != "y" && a != "yes" {
 			return daemon.PruneSessionsResponse{}, fmt.Errorf("not confirmed; nothing was deleted")
 		}
 	}
-	// The apply is bound to exactly the plan the user saw: the sessions it listed
-	// plus any interrupted prune it will finish.
-	var only []string
+	// The apply is bound to exactly the plan the user saw, through TWO id sets:
+	// candidates plus interrupted prunes go in Only (worktree deletion), and
+	// forgettable skips go in ForgetOnly (record removal only). The two are
+	// never merged — a row confirmed for forget-only must not become eligible
+	// for worktree deletion if it drifts into a prunable verdict before the
+	// apply lands — and a forget-only plan still binds, since an apply with
+	// BOTH sets empty would read as unrestricted (#8286 Codex).
+	var only, forgetOnly []string
 	for _, c := range plan.Candidates {
 		only = append(only, c.ID)
 	}
 	for _, sk := range interrupted {
 		only = append(only, sk.ID)
 	}
+	for _, sk := range forgettable {
+		forgetOnly = append(forgetOnly, sk.ID)
+	}
 	return pruneSessionsViaDaemon(daemon.PruneSessionsRequest{
 		RepoID: req.RepoID, All: req.All, OlderThan: req.OlderThan,
-		Apply: true, Only: only,
+		Apply: true, Only: only, ForgetOnly: forgetOnly, ForgetRecord: req.ForgetRecord,
 	})
 }

@@ -477,7 +477,14 @@ func distinguishListingMiss(porcelain, worktreePath, repoPath string, missAuthor
 	leaf, occupantErr := probeMissedOccupantRegistration(worktreePath, repoPath)
 	switch {
 	case occupantErr == nil:
-		return fmt.Errorf(
+		// The evidence arms of this arbitration carry the identity sentinel
+		// (#8265): a miss the occupant's own state contradicts is "not provably
+		// this session's" — evidence, not a probe failure — so the kill retry
+		// marks the row needs-operator and `kill --forget-record` serves it.
+		// The probe arms below (unidentified root, incomplete listing,
+		// unexaminable linkage) stay unclassified: an outage that ends can
+		// still heal on the next attempt.
+		return worktreeIdentityMismatchOccupantf(leaf,
 			"git's worktree listing did not match the recorded spelling for %s, but the occupant still carries "+
 				"this worktree's linkage into registration %s — likely a symlinked-ancestor retarget; cannot "+
 				"determine whether git deregistered it, so the directory, the registration and the record are "+
@@ -505,7 +512,7 @@ func distinguishListingMiss(porcelain, worktreePath, repoPath string, missAuthor
 		// this path while being silently dropped (an unreadable admin gitdir).
 		if missAuthorizesDelete {
 			if colliding := listingBasenameCollision(porcelain, worktreePath); colliding != "" {
-				return fmt.Errorf(
+				return worktreeIdentityMismatchOccupantf(colliding,
 					"git's worktree listing did not match the recorded spelling for %s and the admin leaf the "+
 						"occupant's .git names is gone, but the listing still names %s with the same leaf name — "+
 						"a gone leaf cannot distinguish this worktree's deregistration from a same-repository "+
@@ -538,7 +545,7 @@ func distinguishListingMiss(porcelain, worktreePath, repoPath string, missAuthor
 		// branch, which backstops a wrongly settled record.
 		if missAuthorizesDelete {
 			if colliding := listingBasenameCollision(porcelain, worktreePath); colliding != "" {
-				return fmt.Errorf(
+				return worktreeIdentityMismatchOccupantf(colliding,
 					"git's worktree listing did not match the recorded spelling for %s and the occupant carries "+
 						"no .git pointer — it is either an unrelated directory or a git worktree whose pointer was "+
 						"removed — while the listing still names %s with the same leaf name, so the pointer's "+
@@ -563,7 +570,16 @@ func distinguishListingMiss(porcelain, worktreePath, repoPath string, missAuthor
 		}
 		return nil
 	case errors.Is(occupantErr, errWorktreeIdentityMismatch):
-		return fmt.Errorf(
+		// The probe returns no leaf under this root on this arm — the occupant
+		// vouches for a DIFFERENT linkage (another repository's metadata, or a
+		// registration describing another path) — so name WHO is there from the
+		// occupant itself: its checked-out branch, else the kind the surfaces
+		// report.
+		occupant := "a foreign worktree"
+		if branch, ok := OccupantBranchAt(worktreePath); ok {
+			occupant = branch
+		}
+		return worktreeIdentityMismatchOccupantf(occupant,
 			"git's worktree listing did not match the recorded spelling for %s, but the occupant still vouches "+
 				"for this worktree's linkage: %v — likely a symlinked-ancestor retarget; cannot determine "+
 				"whether git deregistered it, so the directory, the registration and the record are left in "+

@@ -416,14 +416,6 @@ func asciiLetter(r rune) bool {
 	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
 }
 
-// SortedNames returns the names of a resolved set in sorted order — the
-// deterministic form for display rows and tests.
-func SortedNames(vars []Var) []string {
-	names := Names(vars)
-	sort.Strings(names)
-	return names
-}
-
 // ScrubMarker is the text ScrubInjectedValues substitutes for an injected
 // value wherever one appears in captured subprocess output (#8236).
 const ScrubMarker = "[REDACTED]"

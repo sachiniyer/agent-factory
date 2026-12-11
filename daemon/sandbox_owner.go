@@ -126,4 +126,13 @@ var sandboxConstrainedRoutes = map[string]string{
 	"/v1/ListOnComplete":         "none beyond the credential: the answer is the shared enum",
 	"/v1/SetAttention":           "target must be a session in the caller's project (naming nothing means the caller)",
 	"/v1/GitCredential":          "the caller's own live session only, over the dedicated sandbox endpoint only, on a host the operator opted in, for exactly that session's own https GitHub origin",
+	// Mail: the bound credential IS the caller (#8235 PR 7) — the same
+	// identity a local session of the project holds, with no further
+	// narrowing: the owner replaces the request's session/repo scope fields
+	// and the shared handler rules apply unchanged.
+	"/v1/SendMail":       "from is the bound session's title (a request `from` is refused); the project is the bound session's own; `to` resolves in it like a local session's send — titles, human, and groups alike",
+	"/v1/CheckMail":      "reads only the bound session's own mailbox; wait_ms stays bounded as for a local caller",
+	"/v1/ListMail":       "lists only the bound session's own mailbox; `to` may name only the caller",
+	"/v1/GetMail":        "only messages the bound session sent or received",
+	"/v1/FinishDispatch": "closes only the bound session's own dispatch and reports to that session's effective report_to",
 }

@@ -83,7 +83,7 @@ func TestSandboxAllowedPath_DeniesTheOperatorOnlyVerbs(t *testing.T) {
 		"/v1/ListProjects",
 		"/v1/ListDirectory",
 		// Operator authority over the daemon host: project registration, global
-		// config, accounts, the handoff rails, and the mail plane.
+		// config, accounts, and the handoff rails.
 		"/v1/RegisterProject",
 		"/v1/RebindProject",
 		"/v1/DeleteProject",
@@ -99,10 +99,6 @@ func TestSandboxAllowedPath_DeniesTheOperatorOnlyVerbs(t *testing.T) {
 		"/v1/QuotaReport",
 		"/v1/HandoffStatus",
 		"/v1/HandoffReset",
-		"/v1/SendMail",
-		"/v1/CheckMail",
-		"/v1/ListMail",
-		"/v1/GetMail",
 		"/v1/StartProposal",
 		// The streaming pane route: the scope admits only request/response RPC.
 		"/v1/Preview",

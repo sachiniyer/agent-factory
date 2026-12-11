@@ -263,17 +263,6 @@ func (m *Manager) briefTargetRow(repoID, title string) (session.InstanceData, bo
 	return *row, true
 }
 
-func (m *Manager) openDispatchFor(repoID string, d mail.Dispatch) {
-	box, err := m.mailStoreFor(repoID)
-	if err != nil {
-		log.WarningLog.Printf("mail dispatch: cannot open %q's mailbox for a dispatch record: %v", repoID, err)
-		return
-	}
-	if _, _, err := box.store.OpenDispatch(d); err != nil {
-		log.WarningLog.Printf("mail dispatch: could not record a dispatch for %q: %v", d.Title, err)
-	}
-}
-
 // --- FinishDispatch -----------------------------------------------------------
 
 // FinishDispatch is the net/rpc entrypoint; the HTTP route uses
@@ -289,6 +278,9 @@ func (s *controlServer) FinishDispatch(req FinishDispatchRequest, resp *FinishDi
 // mail routes: the bound session is the caller, whatever the request says.
 func (s *controlServer) finishDispatchScoped(ctx context.Context, req FinishDispatchRequest, resp *FinishDispatchResponse) error {
 	if owner, ok := sandboxOwner(ctx); ok {
+		if _, err := s.manager.sandboxProjectOf(owner); err != nil {
+			return err
+		}
 		req.SessionID, req.RepoID, req.RepoPath = owner, "", ""
 	}
 	return s.finishDispatch(req, resp)

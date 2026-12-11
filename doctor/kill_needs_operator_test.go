@@ -54,6 +54,36 @@ func TestCheckKillNeedsOperatorListsTheMarkedRow(t *testing.T) {
 		"the remedy must target the reported session's project, not the caller's cwd")
 }
 
+// The remedy names `af sessions kill --forget-record` (#8265): when the
+// occupant should simply be left for hand cleanup, that flag drops af's
+// record alone without touching the workspace — the check must point the
+// operator at it, scoped to the row's own project.
+func TestCheckKillNeedsOperatorRemedyNamesForgetRecord(t *testing.T) {
+	report := runKillNeedsOperatorCheck(func() ([]session.InstanceData, error) {
+		return []session.InstanceData{{
+			ID:         "rec-ab12",
+			Title:      "stuck kill",
+			UserKilled: true,
+			Worktree:   session.GitWorktreeData{RepoPath: "/srv/projects/repo"},
+			KillNeedsOperator: &session.KillNeedsOperatorData{
+				Kind:    session.KillNeedsOperatorIdentity,
+				Path:    "/home/u/.agent-factory/archived/abc/stuck kill",
+				Refusal: "refusing to act on it",
+				At:      time.Now(),
+			},
+		}}, nil
+	}, daemon.HealthStatus{})
+
+	rows := findCheckRows(report, "kill needs operator")
+	require.Len(t, rows, 1)
+	require.Contains(t, rows[0].Remediation, "kill --repo /srv/projects/repo --forget-record",
+		"the remedy names the forget-record escape hatch, project-scoped")
+	require.Contains(t, rows[0].Remediation, "stuck kill",
+		"the remedy's command ends with the session title")
+	require.Contains(t, rows[0].Remediation, "leave the workspace in place and drop only af's record",
+		"the remedy explains the flag keeps the workspace and drops only the record")
+}
+
 // Unmarked rows raise nothing — the check only surfaces the marked fleet.
 func TestCheckKillNeedsOperatorSkipsUnmarkedRows(t *testing.T) {
 	report := runKillNeedsOperatorCheck(func() ([]session.InstanceData, error) {

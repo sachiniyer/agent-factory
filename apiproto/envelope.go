@@ -94,6 +94,16 @@ const ErrorCodeTabGone = "tab_gone"
 // re-read the registry and let the user decide again.
 const ErrorCodeProjectRebound = "project_rebound"
 
+// ErrorCodeMailRefusal is a mail route's refusal category on the wire
+// (#8235 PR 7): the leads the exit-2 mapping matches on locally
+// (daemon/mail.go) are daemon-composed text a sandbox scrub may replace, so
+// the code carries the class for a remote caller.
+const ErrorCodeMailRefusal = "mail_refusal"
+
+// ErrorCodeMailUnhandledCap says the mailbox's 10,000-unhandled cap refused
+// the store — the distinct exit-3 class api.md's error table fixes.
+const ErrorCodeMailUnhandledCap = "mail_unhandled_cap"
+
 // Success wraps a payload as a successful Envelope (Error nil).
 func Success(data any) Envelope {
 	return Envelope{Data: data, Error: nil}
