@@ -341,11 +341,16 @@ func (s *controlServer) finishDispatch(req FinishDispatchRequest, resp *FinishDi
 		Payload:    req.Payload,
 	})
 	if err != nil {
-		// The same landed-but-unsynced class sendMail handles: the report IS
-		// stored and indexed, so the finish answers the stored message plus
-		// the committed-outcome marker — never a bare failure that loses the
-		// id and invites a retry that duplicates the report (#8302).
-		if !errors.Is(err, mail.ErrDurabilityUnconfirmed) || stored.ID == "" {
+		// The same landed class sendMail handles: a non-empty stored.ID
+		// means the report landed and was indexed — whether the failed
+		// follow-up is its own fsync (ErrDurabilityUnconfirmed) or the
+		// dispatch close that rode the same call (a plain "append mail
+		// record" error, the errors.Join composition FinishWithReport
+		// returns). Answer the stored message plus the committed-outcome
+		// marker either way, so a retry dedupes against the id rather than
+		// duplicating the report — never a bare failure that loses the id
+		// (#8302). Only an empty id is a genuine failure.
+		if stored.ID == "" {
 			return mailStoreError(err)
 		}
 		resp.Code = apiproto.ErrorCodeMutationCommitted
