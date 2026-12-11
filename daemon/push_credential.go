@@ -358,10 +358,16 @@ func (m *Manager) placementLicensed(inst *session.Instance, p session.PushPlacem
 //   - the session's project licenses hook sandboxes;
 //   - the clone URL parses as an HTTPS GitHub origin;
 //   - no taint or unconfirmed ledger entry blocks it;
-//   - the minted callback grant still stands — the fetch exists to feed a
-//     workspace that will live under the grant's lifetime;
+//   - the minted callback grant still stands, OR the mint was refused — the
+//     fetch exists to feed the clone, which needs the GitHub token regardless
+//     of the callback's availability. A refused mint (endpoint down, fence
+//     invalidated) is tracked so the fetch can distinguish it from a REVOKED
+//     grant: a revocation tears the session down and must withhold the token,
+//     a refusal degrades to callback-less and the clone still authenticates
+//     (#5571 W3.1, #8267);
 //   - and after the (possibly seconds-long) token read the gates still stand:
-//     row live, grant minted, licence on — the route's post-read recheck.
+//     row live, grant minted or refused, licence on — the route's post-read
+//     recheck.
 //
 // The session itself is authenticated by the ssh channel the clone rides, not
 // by a credential it presents — which is what the in-session route's
@@ -398,9 +404,16 @@ func (m *Manager) pushCredentialForProvision(ctx context.Context, owner, cloneUR
 	}
 	ref := m.sandboxTokens.refFor(owner)
 	if ref == "" {
-		return "", sandboxRefusal(refusePushNotLive)
+		// ref is empty either because the mint was REFUSED (endpoint down,
+		// fence invalidated — recorded in mintRefused) or because the grant
+		// was REVOKED (teardown). A refusal degrades: the clone still needs
+		// the GitHub token and the session provisions without callback
+		// (#5571 W3.1, #8267). A revocation is a teardown — withhold.
+		if !m.sandboxTokens.mintWasRefused(owner) {
+			return "", sandboxRefusal(refusePushNotLive)
+		}
 	}
-	if inst != nil && m.pushCreds.autoPushFenced(inst.ID, ref) {
+	if ref != "" && inst != nil && m.pushCreds.autoPushFenced(inst.ID, ref) {
 		return "", sandboxRefusal(refusePushAutoPreserve)
 	}
 	token, err := m.pushCreds.token(ctx, origin)
@@ -411,13 +424,15 @@ func (m *Manager) pushCredentialForProvision(ctx context.Context, owner, cloneUR
 		return "", err
 	}
 	// The token read can take seconds; the answer is authorized only if the
-	// gates still stand after it — row live, grant minted, licence on, and no
-	// unconfirmed ledger entry recorded during the read — the same recheck the
-	// route applies through pushStillLive after its read.
+	// gates still stand after it — row live, grant minted or refused, licence
+	// on, and no unconfirmed ledger entry recorded during the read — the same
+	// recheck the route applies through pushStillLive after its read. A
+	// revocation during the read clears mintRefused (revoke clears it), so the
+	// refused-mint allowance does not survive a teardown.
 	if _, _, err := m.provisionPushRow(owner); err != nil {
 		return "", err
 	}
-	if m.sandboxTokens.refFor(owner) == "" {
+	if m.sandboxTokens.refFor(owner) == "" && !m.sandboxTokens.mintWasRefused(owner) {
 		return "", sandboxRefusal(refusePushNotLive)
 	}
 	if !hookPushLicenceForRoot(licenceRoot) {

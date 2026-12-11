@@ -65,6 +65,15 @@ type sandboxTokenRegistry struct {
 	// the callback identity its runtime's own tunnel carries, which the gate
 	// requires of every request the credential presents (carriedByOwnForward).
 	refBySession map[string]string
+	// mintRefused records sessions whose callback mint was attempted and REFUSED
+	// — the endpoint was down, or the fence invalidated — so the provision-time
+	// clone fetch (pushCredentialForProvision) can distinguish a refused mint
+	// (refBySession empty because the mint returned before adopt) from a
+	// revocation (refBySession empty because revoke cleared it). The
+	// provision-time clone needs the GitHub token regardless of the callback's
+	// availability: the degrade contract says a refused mint produces a
+	// callback-less session, not a failed provision (#5571 W3.1, #8267).
+	mintRefused map[string]struct{}
 }
 
 // mint issues a fresh credential for sessionID, replacing and thereby revoking
@@ -125,7 +134,32 @@ func (r *sandboxTokenRegistry) adopt(sessionID, ref string, ensureKey bool) (str
 	r.bySecret[secret] = sessionID
 	r.bySession[sessionID] = secret
 	r.refBySession[sessionID] = ref
+	delete(r.mintRefused, sessionID) // a successful mint supersedes a prior refusal
 	return secret, nil
+}
+
+// markMintRefused records that a session's callback mint was attempted and
+// refused — the endpoint was down, or the fence invalidated — so the
+// provision-time clone fetch can allow the GitHub token on the remaining gates
+// alone (the clone is independent of the callback's availability). Cleared by
+// adopt (a subsequent successful mint supersedes it) and revoke (a teardown is
+// not a refusal).
+func (r *sandboxTokenRegistry) markMintRefused(sessionID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.mintRefused == nil {
+		r.mintRefused = map[string]struct{}{}
+	}
+	r.mintRefused[sessionID] = struct{}{}
+}
+
+// mintWasRefused reports whether sessionID's callback mint was refused and has
+// not since succeeded (adopt) or been torn down (revoke).
+func (r *sandboxTokenRegistry) mintWasRefused(sessionID string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	_, ok := r.mintRefused[sessionID]
+	return ok
 }
 
 // refFor is the ref sessionID's current credential derives from; empty when it
@@ -178,6 +212,7 @@ func (r *sandboxTokenRegistry) revoke(sessionID string) {
 	delete(r.bySecret, secret)
 	delete(r.bySession, sessionID)
 	delete(r.refBySession, sessionID)
+	delete(r.mintRefused, sessionID) // a teardown is not a refusal
 }
 
 // invalidationCount is the fence a mint compares across its window. A change
@@ -208,6 +243,7 @@ func errSandboxEndpointDown() error {
 func (m *Manager) mintSandboxCallbackFenced(fence uint64, sessionID string) (sandboxGrant, error) {
 	socket, err := m.sandboxEndpointOrRefusal()
 	if err != nil {
+		m.sandboxTokens.markMintRefused(sessionID)
 		return sandboxGrant{}, err
 	}
 	// Revalidate-and-refuse rather than lock, deliberately. Holding the listener
@@ -221,6 +257,10 @@ func (m *Manager) mintSandboxCallbackFenced(fence uint64, sessionID string) (san
 	}
 	if m.sandboxTokens.invalidationCount() != fence {
 		m.sandboxTokens.revoke(sessionID)
+		// revoke clears mintRefused (it clears everything for the session), so
+		// re-mark: the mint refused after the fence check failed, and the
+		// provision-time clone must still be allowed to fetch.
+		m.sandboxTokens.markMintRefused(sessionID)
 		return sandboxGrant{}, errSandboxCallbackInvalidated(socket)
 	}
 	return sandboxGrant{Token: token, Ref: ref, Socket: socket, fence: fence}, nil
