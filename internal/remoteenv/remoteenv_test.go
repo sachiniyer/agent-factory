@@ -2,9 +2,14 @@ package remoteenv
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 )
 
@@ -430,4 +435,236 @@ func TestScrubInjectedValues(t *testing.T) {
 	if ScrubInjectedValues(nil, injected) != nil {
 		t.Fatal("nil stream must stay nil")
 	}
+}
+
+// TestReadEnvFileReturnsValuesFromSafeFile is the control for the read path:
+// a 0600 regular file owned by the daemon's user opens once, validates on the
+// descriptor, and returns its parsed pairs.
+func TestReadEnvFileReturnsValuesFromSafeFile(t *testing.T) {
+	path := writeEnvFile(t, 0o600, "A=good\nB=two\n")
+	values, err := ReadEnvFile(path)
+	if err != nil {
+		t.Fatalf("a 0600 daemon-owned file was refused: %v", err)
+	}
+	if values["A"] != "good" || values["B"] != "two" {
+		t.Fatalf("got %v", values)
+	}
+}
+
+// TestReadEnvFileRefusesALeafSymlink is the core TOCTOU regression guard: a
+// symlink planted at the env-file path must be refused at open time (O_NOFOLLOW
+// → ELOOP), never followed into the target file's contents the way the old
+// os.ReadFile re-open did. A reverted ReadEnvFile that re-opens the path with
+// os.ReadFile would follow this symlink and return {A:evil} — that is exactly
+// the regression this test pins.
+func TestReadEnvFileRefusesALeafSymlink(t *testing.T) {
+	dir := t.TempDir()
+	evil := filepath.Join(dir, "evil")
+	if err := os.WriteFile(evil, []byte("A=evil\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "operator.env")
+	if err := os.Symlink(evil, link); err != nil {
+		t.Fatal(err)
+	}
+	values, err := ReadEnvFile(link)
+	if err == nil {
+		t.Fatalf("ReadEnvFile followed a leaf symlink and returned %v — it must refuse the symlink at open (O_NOFOLLOW), never read the target", values)
+	}
+	if values != nil {
+		t.Fatalf("a refused read must return no values, got %v", values)
+	}
+	var posture *PostureError
+	if !errors.As(err, &posture) {
+		t.Fatalf("a symlink refusal must be a *PostureError so doctor gives the posture remediation, got %T: %v", err, err)
+	}
+	if !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("the refusal must name the symlink contract, got: %v", err)
+	}
+}
+
+// TestReadEnvFileRefusesAFIFO proves the open refuses a non-regular file
+// planted at the path (here a FIFO) without wedging — the same guarded-open
+// guarantee internal/fsprobe.OpenRegular gives transcript reads. A FIFO is
+// the shape a planted "regular-looking" swap cannot take: O_NONBLOCK keeps the
+// open from blocking, and the descriptor fstat refuses it as non-regular.
+func TestReadEnvFileRefusesAFIFO(t *testing.T) {
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "operator.env")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Defense in depth: if a future regression reintroduces a blocking read on
+	// the FIFO, open it for writing non-blocking on cleanup so the reader
+	// cannot hang the test runner.
+	t.Cleanup(func() {
+		if f, err := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0); err == nil {
+			_ = f.Close()
+		}
+		_ = os.Remove(fifo)
+	})
+	values, err := ReadEnvFile(fifo)
+	if err == nil {
+		t.Fatalf("ReadEnvFile opened a FIFO and returned %v — it must refuse a non-regular file on the descriptor's fstat", values)
+	}
+	if values != nil {
+		t.Fatalf("a refused read must return no values, got %v", values)
+	}
+	var posture *PostureError
+	if !errors.As(err, &posture) {
+		t.Fatalf("a FIFO refusal must be a *PostureError, got %T: %v", err, err)
+	}
+	if !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("the refusal must name the regular-file contract, got: %v", err)
+	}
+}
+
+// TestReadEnvFileRefusesGroupReadable proves the descriptor fstat still enforces
+// the mode posture the Lstat-based check did: a group/world-readable file is
+// refused even though it opens fine, because the inode inspected is the inode
+// read, and the file the descriptor pinned is the one whose mode is checked.
+func TestReadEnvFileRefusesGroupReadable(t *testing.T) {
+	path := writeEnvFile(t, 0o640, "A=1\n")
+	_, err := ReadEnvFile(path)
+	if err == nil {
+		t.Fatal("a group-readable env file was accepted")
+	}
+	var posture *PostureError
+	if !errors.As(err, &posture) {
+		t.Fatalf("a group-readable refusal must be a *PostureError, got %T: %v", err, err)
+	}
+	if strings.Contains(err.Error(), "A=1") {
+		t.Fatalf("the error leaked the file's contents")
+	}
+	if !strings.Contains(err.Error(), "group-") {
+		t.Fatalf("the refusal must name the group/world-accessible posture, got: %v", err)
+	}
+}
+
+// TestReadEnvFileRefusesDirectory proves a directory at the path is refused as a
+// non-regular file on the descriptor's fstat — the open succeeds (a dir opens
+// O_RDONLY) but the fstat refuses it.
+func TestReadEnvFileRefusesDirectory(t *testing.T) {
+	values, err := ReadEnvFile(t.TempDir())
+	if err == nil {
+		t.Fatalf("a directory was accepted: %v", values)
+	}
+	var posture *PostureError
+	if !errors.As(err, &posture) {
+		t.Fatalf("a directory refusal must be a *PostureError, got %T: %v", err, err)
+	}
+	if !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("the refusal must name the regular-file contract, got: %v", err)
+	}
+}
+
+// TestReadEnvFileNeverEchoesContent mirrors the parse-path guarantee for a
+// posture refusal: a malformed line that may itself be a secret is never
+// echoed in the error. The open validates posture without inspecting contents,
+// and a parse failure names the line number only.
+func TestReadEnvFileNeverEchoesContent(t *testing.T) {
+	secret := "sk-ant-secret-DO-NOT-LEAK-remoteenv"
+	// A malformed line (no '=') carries the secret; the parse error must name
+	// the line number, never the line.
+	path := writeEnvFile(t, 0o600, secret+"\n")
+	_, err := ReadEnvFile(path)
+	if err == nil {
+		t.Fatal("a malformed line should fail to parse")
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("a parse error leaked the secret value: %q", err)
+	}
+	var posture *PostureError
+	if errors.As(err, &posture) {
+		t.Fatalf("a parse failure of an accepted file must not be a PostureError: %v", err)
+	}
+}
+
+// TestReadEnvFileSurvivesSymlinkSwapRace is the headline TOCTOU regression: a
+// concurrent local attacker who can atomically rename a symlink over the env
+// file's path between the check and the read must never get ReadEnvFile to
+// return the symlink target's contents. The old Lstat-then-os.ReadFile pair
+// left that window open (a few hundred reader iterations sufficed to leak
+// A=evil under contention); the single guarded open closes it — the symlink is
+// refused at open time, and the fstat that validates posture runs on the same
+// descriptor that is read, so the inode validated is the inode returned.
+//
+// The hard guarantee is zero evil reads over a contended run. A successful
+// read in this race can only ever be the real file's contents (A=good); the
+// symlink state is answered as a refusal (a *PostureError), never followed.
+func TestReadEnvFileSurvivesSymlinkSwapRace(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "operator.env")
+	evil := filepath.Join(dir, "evil")
+	if err := os.WriteFile(evil, []byte("A=evil\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Seed the target as the real file so it is never absent at the start.
+	if err := os.WriteFile(target, []byte("A=good\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	stop := make(chan struct{})
+	var readersWG, togglersWG sync.WaitGroup
+
+	// Each toggler owns its own staging files so they never collide off the
+	// target: it atomically renames a symlink→evil and a real A=good file
+	// over the shared target path. Because rename(2) atomically replaces the
+	// destination, the target is always some file (real or symlink) and never
+	// absent — exactly the leaf swap an Lstat-then-ReadFile reader raced past.
+	const togglers = 4
+	for i := 0; i < togglers; i++ {
+		link := filepath.Join(dir, fmt.Sprintf("link%d", i))
+		real := filepath.Join(dir, fmt.Sprintf("real%d", i))
+		togglersWG.Add(1)
+		go func(link, real string) {
+			defer togglersWG.Done()
+			// The toggler runs until the readers are done: rename(2) atomically
+			// replaces the destination, so the target is always some file.
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				_ = os.Remove(link)
+				_ = os.Symlink(evil, link)  // link -> evil (attacker payload)
+				_ = os.Rename(link, target) // target = symlink (attack state)
+				_ = os.WriteFile(real, []byte("A=good\n"), 0o600)
+				_ = os.Rename(real, target) // target = real (safe state)
+			}
+		}(link, real)
+	}
+
+	const readers = 4
+	const iters = 1000
+	var evilSeen, goodSeen, refused atomic.Int64
+	for r := 0; r < readers; r++ {
+		readersWG.Add(1)
+		go func() {
+			defer readersWG.Done()
+			for i := 0; i < iters; i++ {
+				vals, err := ReadEnvFile(target)
+				switch {
+				case err != nil:
+					// A refusal (symlink at open, or a swap caught mid-check)
+					// is the safe outcome: the swap was caught, not followed.
+					refused.Add(1)
+				case vals["A"] == "evil":
+					evilSeen.Add(1)
+				case vals["A"] == "good":
+					goodSeen.Add(1)
+				}
+			}
+		}()
+	}
+	readersWG.Wait()
+	close(stop)
+	togglersWG.Wait()
+
+	if evil := evilSeen.Load(); evil != 0 {
+		t.Fatalf("TOCTOU: ReadEnvFile returned the symlink target's contents (A=evil) %d time(s) over %d reads — the single guarded open followed a swapped symlink",
+			evil, readers*iters)
+	}
+	t.Logf("reads=%d good=%d refused=%d evil=%d (evil must be 0)", readers*iters, goodSeen.Load(), refused.Load(), evilSeen.Load())
 }
