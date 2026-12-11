@@ -509,6 +509,46 @@ func TestEnsureRemoteAwakeKilledMidResumeTearsTheHostDown(t *testing.T) {
 		"the resumed host's delete_cmd teardown ran again — no sandbox left running unowned")
 }
 
+func TestEnsureRemoteAwakeKilledResumeTearsDownEvenWhenRebindFails(t *testing.T) {
+	// The rebind CANNOT succeed for the killed row — the sandbox reattach
+	// refuses userKilled and the endpoint is dead — so the compensation
+	// cannot ride only the success path: a provider wake that finished
+	// after the kill's delete_cmd would leave the revived sandbox running
+	// unowned. resume_cmd spins on a release file so the kill and the
+	// endpoint's death provably land mid-resume.
+	goFile := filepath.Join(t.TempDir(), "resume-go")
+	fx := newPauseFixture(t, "exit 0",
+		fmt.Sprintf("while [ ! -f %q ]; do sleep 0.05; done; exit 0", goFile))
+	_, httpSrv := pauseWireServer(t)
+	inst := fx.launchStyleInstance(t, httpSrv)
+	paused, err := inst.SuspendForIdlePause(&config.RemoteHooks{PauseCmd: fx.pause, ResumeCmd: fx.resume}, 15*time.Minute, nil)
+	require.NoError(t, err)
+	require.True(t, paused)
+
+	var toreDown atomic.Int32
+	inst.mu.Lock()
+	inst.runtimeTeardown = func() error { toreDown.Add(1); return nil }
+	inst.mu.Unlock()
+
+	done := make(chan error, 1)
+	go func() { done <- inst.EnsureRemoteAwake(t.Context(), nil) }()
+	require.Eventually(t, func() bool { return fx.ran(t, "resume-ran.log") },
+		2*time.Second, 10*time.Millisecond, "the resume owner entered resume_cmd")
+
+	// The kill lands AND the endpoint dies before the wake finishes — the
+	// rebind can only fail from here, yet the revived host must still be
+	// torn down.
+	inst.MarkUserKilled()
+	httpSrv.Close()
+	require.NoError(t, os.WriteFile(goFile, []byte("go"), 0o644))
+
+	err = <-done
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "killed")
+	assert.Equal(t, int32(1), toreDown.Load(),
+		"the compensating teardown ran despite the failed rebind — no revived host left over a deleted row")
+}
+
 func TestSuspendForIdlePauseKillDuringRecoveryTearsDownTheRecoveredHost(t *testing.T) {
 	// Codex on the failed-pause recovery arm: it runs resume_cmd + rebind
 	// DIRECTLY, bypassing resumeRemote's kill-tombstone compensation — a kill

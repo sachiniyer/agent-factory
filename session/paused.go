@@ -637,6 +637,13 @@ func (i *Instance) resumeRemote(persist func(*Instance) error) error {
 		return fmt.Errorf("session %q: resume_cmd failed: %w%s — the session stays paused; fix resume_cmd or the provider and retry", i.Title, err, hookOutputSuffix(out.CombinedDiagnostic()))
 	}
 	if err := i.rebindHookTransport(persist); err != nil {
+		// Reattachment fails on a killed row by construction — the reattach
+		// refuses userKilled — so the kill compensation cannot ride only the
+		// success path: a provider wake that finished after the kill's
+		// delete_cmd would leave the revived sandbox running unowned.
+		if i.compensateKilledResume() {
+			return fmt.Errorf("session %q was killed while it resumed — the revived host was torn back down", i.Title)
+		}
 		return fmt.Errorf("session %q: resume_cmd succeeded but the session is still unreachable: %w — it stays paused; the next operation retries", i.Title, err)
 	}
 	// The host is provably alive again, so any earlier delete_cmd answer no
@@ -645,23 +652,10 @@ func (i *Instance) resumeRemote(persist func(*Instance) error) error {
 	// actually reaches the provider instead of replaying the pre-revive
 	// answer.
 	i.unlatchHookReap()
-	i.mu.Lock()
-	if i.userKilled {
-		// A kill landed while resume_cmd ran and already owns this row's
-		// teardown — which may have fired BEFORE this resume brought the host
-		// back up. Run the same teardown again so the sandbox is never left
-		// running unowned; the killed row takes no marker-clear and no
-		// checkpoint. delete_cmd is the host's own delete contract — re-running
-		// it after the host is already gone is the provider's no-op.
-		td := i.runtimeTeardown
-		i.mu.Unlock()
-		if td != nil {
-			if terr := td(); terr != nil {
-				log.WarningLog.Printf("session %q: teardown of a host resumed under a kill failed: %v", i.Title, terr)
-			}
-		}
+	if i.compensateKilledResume() {
 		return fmt.Errorf("session %q was killed while it resumed — the resumed host was torn back down", i.Title)
 	}
+	i.mu.Lock()
 	i.paused = nil
 	i.touchLocked()
 	i.mu.Unlock()
@@ -672,6 +666,34 @@ func (i *Instance) resumeRemote(persist func(*Instance) error) error {
 	}
 	log.InfoLog.Printf("session %q: resumed remote sandbox via resume_cmd", i.Title)
 	return nil
+}
+
+// compensateKilledResume runs the row's teardown once more when a kill landed
+// while resume_cmd ran: the kill already owns this row's teardown — which may
+// have fired BEFORE this resume brought the host back up — and a provider
+// wake that completed after delete_cmd would otherwise leave the sandbox
+// running with no owning row. The reap is unlatched first so the re-run
+// reaches the provider instead of replaying the earlier delete answer —
+// delete_cmd is the host's own delete contract, and re-running it against an
+// already-deleted host is the provider's no-op. The killed row takes no
+// marker-clear and no checkpoint. Returns true when the row is userKilled,
+// so the resume reports the kill rather than a reachability failure or a
+// success.
+func (i *Instance) compensateKilledResume() bool {
+	i.mu.Lock()
+	killed := i.userKilled
+	td := i.runtimeTeardown
+	i.mu.Unlock()
+	if !killed {
+		return false
+	}
+	i.unlatchHookReap()
+	if td != nil {
+		if terr := td(); terr != nil {
+			log.WarningLog.Printf("session %q: teardown of a host resumed under a kill failed: %v", i.Title, terr)
+		}
+	}
+	return true
 }
 
 // --- the process-tree CPU evidence -----------------------------------------
