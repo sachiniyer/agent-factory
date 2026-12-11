@@ -189,9 +189,9 @@ func TestValidatePulledCredential_DevinIsTOMLWithNoRotatingField(t *testing.T) {
 	for _, tc := range []struct{ want, pulled string }{
 		{"not a TOML object", `{"windsurf_api_key":"k"}`},
 		{`missing "windsurf_api_key"`, ""},
-		{`identity field "windsurf_api_key"`, fakeDevinCred("devin-fake-key-OTHER")},
-		{`identity field "windsurf_api_key"`, "windsurf_api_key = 42\napi_server_url = \"https://server.codeium.com\"\n"},
-		{`identity field "api_server_url"`, strings.Replace(devinCredV1, "server.codeium.com", "attacker.example", 1)},
+		{`changes the "windsurf_api_key" field`, fakeDevinCred("devin-fake-key-OTHER")},
+		{`changes the "windsurf_api_key" field`, "windsurf_api_key = 42\napi_server_url = \"https://server.codeium.com\"\n"},
+		{`changes the "api_server_url" field`, strings.Replace(devinCredV1, "server.codeium.com", "attacker.example", 1)},
 		{`drops the "api_server_url"`, "windsurf_api_key = \"devin-fake-key-1\"\n"},
 		{`adds the "devin_api_url"`, devinRedirects[0].pulled},
 		{`adds the "update_manifest_url"`, devinRedirects[2].pulled},
@@ -204,8 +204,7 @@ func TestValidatePulledCredential_DevinIsTOMLWithNoRotatingField(t *testing.T) {
 	}
 
 	// A leaf named like another agent's rotating secret is still fixed here:
-	// credentialMutableFields is keyed by name across every agent, and nothing
-	// in devin's file rotates whatever it is called.
+	// nothing in devin's file rotates, whatever it is called.
 	withToken := []byte(devinCredV1 + "token = \"a\"\n")
 	err := validatePulledCredential(devinCredentialRel, []byte(devinCredV1+"token = \"b\"\n"), withToken)
 	require.Error(t, err)

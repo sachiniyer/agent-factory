@@ -29,16 +29,19 @@ import (
 // (validatePulledCredential); one minted for a different account does not.
 
 // fakeClaudeCred is a structurally valid .credentials.json: a claudeAiOauth
-// object whose rotating secrets change with the token, while the account's
-// identity fields (accountUuid, subscriptionType, scopes) stay fixed for a
-// given accountID — exactly what a real refresh of one account looks like.
+// object whose rotating secrets change with the token, while its accountUuid —
+// an identity field (credentialIdentityFields) — stays fixed for a given
+// accountID, so a token minted for another accountID is another account's
+// credential. The plan metadata (subscriptionType, scopes) is the same for
+// every token, though a refresh may change it (#8319).
 func fakeClaudeCred(token, accountID string) string {
 	return fmt.Sprintf(`{"claudeAiOauth":{"accessToken":%q,"refreshToken":"rt-%s","expiresAt":4102444800000,"accountUuid":%q,"subscriptionType":"pro","scopes":["user:inference","user:profile"]}}`,
 		token, token, accountID)
 }
 
-// fakeClaudeCredWithPlan is fakeClaudeCred with a caller-chosen plan tier — an
-// identity field, so the gate treats a changed plan as a different account.
+// fakeClaudeCredWithPlan is fakeClaudeCred with a caller-chosen plan tier —
+// plan metadata, not identity, so a refresh that changes it still commits
+// (#8319).
 func fakeClaudeCredWithPlan(token, accountID, plan string) string {
 	return fmt.Sprintf(`{"claudeAiOauth":{"accessToken":%q,"refreshToken":"rt-%s","expiresAt":4102444800000,"accountUuid":%q,"subscriptionType":%q,"scopes":["user:inference","user:profile"]}}`,
 		token, token, accountID, plan)
@@ -46,8 +49,8 @@ func fakeClaudeCredWithPlan(token, accountID, plan string) string {
 
 // fakeClaudeCredSized is fakeClaudeCred padded to exactly size bytes with a
 // fixed filler field, so a bound test can put a real credential AT the cap:
-// the pad is identity (identical for every token of one account), never a
-// rotating secret.
+// the pad is identical for every token of one account, never a rotating
+// secret.
 func fakeClaudeCredSized(token, accountID string, size int) string {
 	open := fmt.Sprintf(`{"claudeAiOauth":{"accessToken":%q,"refreshToken":"rt-%s","expiresAt":4102444800000,"accountUuid":%q,"subscriptionType":"pro","scopes":["user:inference","user:profile"],"pad":"`,
 		token, token, accountID)
@@ -63,7 +66,7 @@ func fakeCodexAuth(token, accountID string) string {
 }
 
 // fakeGeminiOAuthCreds is a structurally valid .gemini/oauth_creds.json: scope,
-// token_type and aud carry the identity; the tokens and their stamps rotate.
+// token_type and aud stay fixed per account; the tokens and their stamps rotate.
 func fakeGeminiOAuthCreds(token, accountID string) string {
 	return fmt.Sprintf(`{"access_token":"at-%s","refresh_token":"rt-%s","scope":"https://www.googleapis.com/auth/cloud-platform","token_type":"Bearer","expiry_date":4102444800000,"id_token":"id-%s","aud":%q}`,
 		token, token, token, accountID)
